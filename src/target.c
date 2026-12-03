@@ -155,6 +155,11 @@ void target_parse(Target *t, Parser *p)
     t->machine = bounded(p, UINT16_MAX);
     t->flags = bounded(p, UINT32_MAX);
     expect(p, ";");
+    expect(p, "reloc.call");
+    t->call_reloc = bounded(p, UINT32_MAX);
+    if (!t->call_reloc)
+        fail(loc, "call relocation type must be nonzero", NULL);
+    expect(p, ";");
     expect(p, "stack");
     t->stack = bounded(p, 63);
     t->alignment = bounded(p, 256);

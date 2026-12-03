@@ -58,7 +58,7 @@ typedef struct {
 
 typedef struct {
     char name[NAME_SIZE];
-    unsigned machine, flags;
+    unsigned machine, flags, call_reloc;
     unsigned stack, alignment, result, link, scratch[2];
     unsigned args[MAX_REG_ARGS], argc;
     unsigned instruction_count, rule_count;
@@ -109,6 +109,7 @@ typedef struct {
     Location loc;
     char name[NAME_SIZE];
     Type result;
+    int declared;
     unsigned argc, definitions, blocks, operations;
     Definition def[MAX_VALUES];
     Block block[MAX_BLOCKS];
@@ -132,7 +133,7 @@ typedef struct {
 } Fixup;
 
 typedef struct {
-    size_t size;
+    size_t size, entry_size;
     unsigned fix_count;
     unsigned char bytes[MAX_CODE];
     Fixup fixups[MAX_FIXUPS];
@@ -141,6 +142,7 @@ typedef struct {
 _Noreturn void fail(Location loc, const char *message, const char *detail);
 void *host_resize(void *old, size_t size);
 char *host_read(const char *path);
+unsigned char *host_read_binary(const char *path, size_t *size);
 void host_write(const char *path, const void *bytes, size_t size, int executable);
 
 void parser_init(Parser *p, const char *path, const char *source);
@@ -161,9 +163,13 @@ int ir_function(const Module *m, const char *name);
 int ir_block(const Function *f, const char *name);
 int ir_value(const Function *f, const char *name);
 
-void compile(Code *code, Module *module, const Target *target, int executable);
+void compile(Code *code, Module *module, const Target *target, int executable, int relocatable);
+void code_start(Code *code, const Target *target);
+void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to);
 void put_le(unsigned char *dst, uint64_t value, unsigned width);
 void elf_write(const char *path, const Target *target, const Module *module,
                const Code *code, int executable);
+void elf_link(const Target *target, Module *symbols, Code *code,
+              const char *const *paths, unsigned count);
 
 #endif

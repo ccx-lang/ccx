@@ -168,7 +168,7 @@ static Kind operation(Parser *p, Function *f, int block)
     return op->kind;
 }
 
-static void function(Parser *p, Module *m)
+static void function(Parser *p, Module *m, int declared)
 {
     Function *f;
     if (m->count == MAX_FUNCS)
@@ -183,6 +183,11 @@ static void function(Parser *p, Module *m)
     f->argc = params(p, f, -1);
     expect(p, "->");
     f->result = type(p);
+    f->declared = declared;
+    if (declared) {
+        expect(p, ";");
+        return;
+    }
     expect(p, "{");
     do {
         Block *b;
@@ -328,9 +333,12 @@ void ir_parse(Module *m, Parser *p)
     expect(p, "target");
     name(p, m->target);
     do {
-        expect(p, "func");
-        function(p, m);
+        int declared = take(p, "extern");
+        if (!declared)
+            expect(p, "func");
+        function(p, m, declared);
     } while (*p->text);
     for (i = 0; i < m->count; ++i)
-        validate(m, &m->functions[i]);
+        if (!m->functions[i].declared)
+            validate(m, &m->functions[i]);
 }

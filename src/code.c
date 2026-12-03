@@ -245,28 +245,51 @@ static void generate(Emitter *e, const Module *m)
     f->size = e->code->size - f->offset;
 }
 
-void compile(Code *code, Module *m, const Target *target, int executable)
+void code_start(Code *code, const Target *target)
 {
-    Emitter e = {0};
+    Location loc = {0};
+    Emitter e = {code, target, NULL, 0, 0, 0};
+    emit(&e, "call", loc, 0, 0);
+    emit(&e, "exit.code", loc, 0, 0);
+    emit(&e, "exit", loc, 0, 0);
+    code->entry_size = code->size;
+}
+
+void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to)
+{
+    Emitter e = {code, target, NULL, 0, 0, 0};
+    patch(&e, "call", loc, from, to, 0, 0);
+}
+
+void compile(Code *code, Module *m, const Target *target, int executable, int relocatable)
+{
+    Emitter e = {code, target, NULL, 0, 0, 0};
     unsigned i;
-    e.code = code;
-    e.target = target;
+    int main_id = -1;
     if (executable) {
         Location loc = {0};
-        int main_id = ir_function(m, "main");
-        if (main_id < 0 || m->functions[main_id].argc || m->functions[main_id].result != I32)
+        main_id = ir_function(m, "main");
+        if (main_id < 0 || m->functions[main_id].declared ||
+            m->functions[main_id].argc || m->functions[main_id].result != I32)
             fail(loc, "executable entry requires main() -> i32", NULL);
-        forward(&e, "call", loc, (unsigned)main_id, 1);
-        emit(&e, "exit.code", loc, 0, 0);
-        emit(&e, "exit", loc, 0, 0);
+        code_start(code, target);
     }
     for (i = 0; i < m->count; ++i) {
         e.function = &m->functions[i];
+        if (e.function->declared)
+            continue;
         e.reserve = e.frame = e.save_link = 0;
         generate(&e, m);
     }
+    if (relocatable)
+        return;
+    if (executable)
+        code_patch_call(code, target, (Location){0}, 0, m->functions[main_id].offset);
     for (i = 0; i < code->fix_count; ++i) {
         const Fixup *fix = &code->fixups[i];
-        patch(&e, fix->rule, fix->loc, fix->offset, m->functions[fix->target].offset, 0, 0);
+        const Function *callee = &m->functions[fix->target];
+        if (callee->declared)
+            fail(fix->loc, "unresolved call; emit an object and link its definition", callee->name);
+        code_patch_call(code, target, fix->loc, fix->offset, callee->offset);
     }
 }

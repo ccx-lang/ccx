@@ -21,16 +21,32 @@ static int safe_target_name(const char *id)
     return *id && strspn(id, allowed) == strlen(id);
 }
 
+static void choose_target(const char *id, const char *path)
+{
+    char default_path[sizeof "targets/" + NAME_SIZE + sizeof ".target"];
+    if (!path) {
+        if (!id || !safe_target_name(id) || strlen(id) >= NAME_SIZE)
+            fail((Location){0}, "expected a valid target ID or --target-file", id);
+        strcpy(default_path, "targets/");
+        strcat(default_path, id);
+        strcat(default_path, ".target");
+        path = default_path;
+    }
+    load_target(path);
+    if (id && strcmp(id, target.name))
+        fail((Location){path, 1, 1}, "target description does not match requested target", id);
+}
+
 int main(int argc, char **argv)
 {
-    const char *target_path = NULL, *target_id = NULL, *out = NULL, *input = NULL;
+    const char *target_path = NULL, *target_id = NULL, *out = NULL, *input;
+    const char *inputs[MAX_FUNCS], *mode = NULL;
     const char *format = "obj";
     Location loc = {0};
     Parser p;
-    char default_path[sizeof "targets/" + NAME_SIZE + sizeof ".target"];
     char *source;
     int arg, exe;
-    unsigned i;
+    unsigned i, count = 0;
 
     if (argc == 4 && !strcmp(argv[1], "target") && !strcmp(argv[2], "check")) {
         load_target(argv[3]);
@@ -38,8 +54,8 @@ int main(int argc, char **argv)
     }
     for (arg = 1; arg < argc; ++arg) {
         const char *option = argv[arg];
-        if (!strcmp(option, "--input=ir")) {
-            continue;
+        if (!strncmp(option, "--input=", 8) && !mode) {
+            mode = option + 8;
         } else if (!strncmp(option, "--target=", 9) && !target_id) {
             target_id = option + 9;
         } else if (!strncmp(option, "--target-file=", 14) && !target_path) {
@@ -48,18 +64,33 @@ int main(int argc, char **argv)
             format = option + 7;
         } else if (!strcmp(option, "-o") && !out && arg + 1 < argc) {
             out = argv[++arg];
-        } else if (*option != '-' && !input) {
-            input = option;
+        } else if (*option != '-' && count < MAX_FUNCS) {
+            inputs[count++] = option;
         } else {
             fail(loc, "unsupported or duplicate argument", option);
         }
     }
-    if (!input || !out)
+    if (!count || !out)
         fail(loc, "usage",
-             "ccx --input=ir [--target=ID] [--target-file=FILE] --emit=obj|exe|bin INPUT -o OUTPUT");
+             "ccx --input=ir|obj [--target=ID] [--target-file=FILE] --emit=obj|exe|bin INPUT... -o OUTPUT");
     exe = !strcmp(format, "exe");
     if (!exe && strcmp(format, "obj") && strcmp(format, "bin"))
         fail(loc, "unsupported output format", format);
+    input = inputs[0];
+    if (!mode) {
+        size_t len = strlen(input);
+        mode = len >= 2 && !strcmp(input + len - 2, ".o") ? "obj" : "ir";
+    }
+    if (!strcmp(mode, "obj")) {
+        if (!exe)
+            fail(loc, "object linking requires --emit=exe", NULL);
+        choose_target(target_id, target_path);
+        elf_link(&target, &module, &code, inputs, count);
+        elf_write(out, &target, &module, &code, 1);
+        return 0;
+    }
+    if (strcmp(mode, "ir") || count != 1)
+        fail(loc, "IR compilation takes exactly one IR file", mode);
     source = host_read(input);
     parser_init(&p, input, source);
     ir_parse(&module, &p);
@@ -67,21 +98,11 @@ int main(int argc, char **argv)
 
     if (target_id && strcmp(module.target, target_id))
         fail((Location){input, 1, 1}, "IR target does not match requested target", target_id);
-    if (!target_path) {
-        if (!safe_target_name(module.target))
-            fail((Location){input, 1, 1}, "invalid target name", module.target);
-        strcpy(default_path, "targets/");
-        strcat(default_path, module.target);
-        strcat(default_path, ".target");
-        target_path = default_path;
-    }
-    load_target(target_path);
-    if (strcmp(module.target, target.name))
-        fail((Location){target_path, 1, 1}, "target description does not match IR", module.target);
+    choose_target(module.target, target_path);
     if (exe && ir_function(&module, "_start") >= 0)
         fail((Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
 
-    compile(&code, &module, &target, exe);
+    compile(&code, &module, &target, exe, !strcmp(format, "obj"));
     if (!strcmp(format, "bin"))
         host_write(out, code.bytes, code.size, 0);
     else

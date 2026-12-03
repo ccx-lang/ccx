@@ -172,6 +172,17 @@ isa rv64im schema 1 {
 
 ## 交付顺序与验收
 
+现有宿主版支持 RV64 的整数 IR、函数调用、块参数、分支及静态 ELF。文本 IR 以 `extern @name(%arg: i32) -> i32;` 声明其他对象提供的函数。对象输出记录 `R_RISCV_JAL` 调用重定位及函数签名，内置链接器检查目标、签名、重复定义和未定义引用。可运行以下命令验证当前实现。
+
+```sh
+make check
+./ccx --input=ir --emit=obj caller.ir -o caller.o
+./ccx --input=ir --emit=obj callee.ir -o callee.o
+./ccx --target=riscv64-linux-lp64 --emit=exe caller.o callee.o -o demo
+```
+
+当前 IR 的函数参数与返回值使用 `i32` 或 `i64`，入口是 `main() -> i32`。全局数据地址、C 前端和后续阶段按下表推进。
+
 | 里程碑 | 成果和验收 |
 | --- | --- |
 | 1. IR 到 RV64 机器码 | 手写 IR 经过描述生成已知机器码。在 Linux RV64 上运行含整数运算、控制流和调用的 ELF。覆盖立即数边界、跨对象调用与全局地址、超出寄存器数的实参、栈帧和错误输入。 |
