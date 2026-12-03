@@ -117,6 +117,7 @@ def fuzz(clang, cli, report, runs):
         ("c", b"C", ROOT / "tests/members.c"),
         ("callbacks", b"C", ROOT / "tests/callbacks.c"),
         ("arrays", b"C", ROOT / "tests/arrays.c"),
+        ("byval", b"C", ROOT / "tests/byval.c"),
         ("object", b"E", seed),
     ):
         (corpus / name).write_bytes(kind + path.read_bytes())

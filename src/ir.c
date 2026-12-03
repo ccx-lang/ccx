@@ -62,6 +62,27 @@ const char *ir_type_name(Type t)
     return names[t];
 }
 
+int valid_byval(Byval b)
+{
+    return b.size && b.size <= MAX_BYVAL && b.alignment && b.alignment <= 8 &&
+           !(b.alignment & (b.alignment - 1)) && !(b.size % b.alignment);
+}
+
+static Type parameter_type(Parser *p, Byval *byval)
+{
+    Location loc = p->loc;
+    if (!take(p, "byval"))
+        return type(p);
+    expect(p, "(");
+    byval->size = bounded(p, MAX_BYVAL);
+    expect(p, ",");
+    byval->alignment = bounded(p, 8);
+    expect(p, ")");
+    if (!valid_byval(*byval))
+        fail(loc, "invalid byval size or alignment", NULL);
+    return PTR;
+}
+
 unsigned ir_define(Function *f, Location loc, const char *id, Type t, int block, int order)
 {
     Definition *def;
@@ -91,13 +112,16 @@ static unsigned params(Parser *p, Function *f, int block)
         char id[NAME_SIZE];
         Location loc = p->loc;
         Type t;
+        Byval byval = {0};
         if (count == MAX_ARGS)
             fail(loc, "too many parameters", NULL);
         expect(p, "%");
         name(p, id);
         expect(p, ":");
-        t = type(p);
-        ir_define(f, loc, id, t, block, -1);
+        t = parameter_type(p, &byval);
+        if (block >= 0 && byval.size)
+            fail(loc, "byval is only permitted on function parameters", NULL);
+        f->def[ir_define(f, loc, id, t, block, -1)].byval = byval;
         count++;
     } while (take(p, ","));
     expect(p, ")");
@@ -177,7 +201,7 @@ static void parse_call(Parser *p, Operation *op)
                 unsigned i = op->argc;
                 if (i == MAX_ARGS)
                     fail(p->loc, "too many indirect call arguments", NULL);
-                op->arg_types[i] = type(p);
+                op->arg_types[i] = parameter_type(p, &op->arg_byval[i]);
                 value(p, &op->args[i]);
                 op->argc++;
             } while (take(p, ","));
@@ -194,6 +218,8 @@ static Kind operation(Parser *p, Function *f, int block)
         op->kind = RET;
         if (f->result != VOID)
             value(p, &op->args[0]);
+    } else if (take(p, "unreachable")) {
+        op->kind = UNREACHABLE;
     } else if (take(p, "br")) {
         op->kind = BR;
         edge(p, &op->edges[0]);
@@ -336,7 +362,7 @@ static void function(Parser *p, Module *m, int declared, int internal)
         b->first = f->operations;
         do {
             last = operation(p, f, (int)f->blocks);
-        } while (last != RET && last != BR && last != CBR);
+        } while (last != RET && last != BR && last != CBR && last != UNREACHABLE);
         b->end = f->operations;
         f->blocks++;
     } while (!take(p, "}"));

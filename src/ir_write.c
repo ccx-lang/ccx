@@ -57,6 +57,19 @@ static void args(Text *t, const Value *values, unsigned count)
     add(t, ")");
 }
 
+static void param_type(Text *t, Type type, Byval byval)
+{
+    if (!byval.size) {
+        add(t, ir_type_name(type));
+        return;
+    }
+    add(t, "byval(");
+    decimal(t, byval.size);
+    add(t, ", ");
+    decimal(t, byval.alignment);
+    add(t, ")");
+}
+
 static void params(Text *t, const Definition *defs, unsigned count)
 {
     unsigned i;
@@ -67,7 +80,7 @@ static void params(Text *t, const Definition *defs, unsigned count)
         add(t, "%");
         add(t, defs[i].name);
         add(t, ": ");
-        add(t, ir_type_name(defs[i].type));
+        param_type(t, defs[i].type, defs[i].byval);
     }
     add(t, ")");
 }
@@ -121,7 +134,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         for (i = 0; i < op->argc; ++i) {
             if (i)
                 add(t, ", ");
-            add(t, ir_type_name(op->arg_types[i]));
+            param_type(t, op->arg_types[i], op->arg_byval[i]);
             add(t, " ");
             value(t, &op->args[i]);
         }
@@ -134,6 +147,9 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
             add(t, " ");
             value(t, &op->args[0]);
         }
+        break;
+    case UNREACHABLE:
+        add(t, "unreachable");
         break;
     case BR:
         add(t, "br ");

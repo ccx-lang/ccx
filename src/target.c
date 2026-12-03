@@ -138,7 +138,10 @@ void target_parse(Target *t, Parser *p)
         unsigned inputs;
     } required[] = {
         {"const", 2}, {"const.more", 2}, {"shift8", 1}, {"adjust", 1}, {"load", 2},
-        {"store", 2}, {"stack.addr", 2}, {"mem.load.i32", 2}, {"mem.load.i64", 2},
+        {"store", 2}, {"stack.addr", 2}, {"stack.addr.dynamic", 1}, {"adjust.dynamic", 1},
+        {"stack.store.i8", 2}, {"mem.addr.dynamic", 2},
+        {"mem.load.off.i8u", 3}, {"mem.load.off.i64", 3},
+        {"mem.load.i32", 2}, {"mem.load.i64", 2},
         {"mem.store.i32", 2}, {"mem.store.i64", 2}, {"trunc.i32", 1}, {"sext.i64", 1},
         {"mem.load.i8s", 2}, {"mem.load.i8u", 2}, {"mem.store.i8", 2},
         {"narrow.i8.high", 1}, {"narrow.i8s.low", 1}, {"narrow.i8u.low", 1},
@@ -146,7 +149,7 @@ void target_parse(Target *t, Parser *p)
         {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2}, {"cmp.lt.u", 2},
         {"return", 0}, {"call", 1}, {"call.indirect", 1}, {"jump", 1},
         {"addr.high", 2}, {"addr.low", 2},
-        {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}
+        {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}, {"trap", 0}
     };
     unsigned i, j;
     uint64_t regs = 0;
@@ -197,6 +200,11 @@ void target_parse(Target *t, Parser *p)
     else
         expect(p, "unsigned");
     expect(p, ";");
+    expect(p, "abi.aggregate");
+    t->aggregate_words = bounded(p, 2);
+    if (!t->aggregate_words)
+        fail(loc, "aggregate word limit must be positive", NULL);
+    expect(p, ";");
     expect(p, "args");
     while (!take(p, ";")) {
         if (t->argc == MAX_REG_ARGS)
@@ -212,6 +220,7 @@ void target_parse(Target *t, Parser *p)
     expect(p, "scratch");
     t->scratch[0] = bounded(p, 63);
     t->scratch[1] = bounded(p, 63);
+    t->scratch[2] = bounded(p, 63);
     expect(p, ";");
 
     regs = UINT64_C(1) << t->stack;
@@ -227,7 +236,7 @@ void target_parse(Target *t, Parser *p)
     if (t->result == t->link || t->result == t->stack)
         fail(loc, "result register overlaps stack or link register", NULL);
     regs |= UINT64_C(1) << t->result;
-    for (i = 0; i < 2; ++i) {
+    for (i = 0; i < 3; ++i) {
         uint64_t bit = UINT64_C(1) << t->scratch[i];
         if (regs & bit)
             fail(loc, "overlapping scratch register", NULL);

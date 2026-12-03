@@ -401,6 +401,64 @@ fi
 grep -q "enumerator is outside the range of int" "$tmp/error"
 test ! -e "$tmp/rejected"
 
+"$ccx" --emit=ir tests/byval.c -o "$tmp/byval.ir"
+grep -q 'byval(12, 4)' "$tmp/byval.ir"
+grep -q 'icall i32 .*byval(2, 1)' "$tmp/byval.ir"
+"$ccx" --emit=exe "$tmp/byval.ir" -o "$tmp/byval_from_ir"
+"$ccx" --emit=exe tests/byval.c -o "$tmp/byval"
+cmp "$tmp/byval" "$tmp/byval_from_ir"
+
+cat > "$tmp/byval_caller.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+extern @callee(%arg: byval(12, 4)) -> i32;
+func @main() -> i32 {
+entry:
+  %object = alloc 12, 4
+  %answer = call i32 @callee(%object)
+  ret %answer
+}
+IR
+cat > "$tmp/byval_callee.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @callee(%arg: byval(16, 8)) -> i32 {
+entry:
+  ret 42
+}
+IR
+"$ccx" --emit=obj "$tmp/byval_caller.ir" -o "$tmp/byval_caller.o"
+"$ccx" --emit=obj "$tmp/byval_callee.ir" -o "$tmp/byval_callee.o"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/byval_caller.o" "$tmp/byval_callee.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "incompatible linked function signatures: callee" "$tmp/error"
+sed 's/byval(16, 8)/byval(16, 3)/' "$tmp/byval_callee.ir" > "$tmp/byval_invalid.ir"
+if "$ccx" --emit=obj "$tmp/byval_invalid.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "invalid byval size or alignment" "$tmp/error"
+
+cat > "$tmp/stop.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @stop() -> void {
+entry:
+  unreachable
+}
+IR
+"$ccx" --emit=ir tests/noreturn.c -o "$tmp/noreturn.ir"
+grep -q '^  unreachable$' "$tmp/noreturn.ir"
+"$ccx" --emit=obj "$tmp/noreturn.ir" -o "$tmp/noreturn.o"
+"$ccx" --emit=obj "$tmp/stop.ir" -o "$tmp/stop.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/noreturn.o" "$tmp/stop.o" -o "$tmp/noreturn"
+printf '_Noreturn void stop(void) { return; }\n' > "$tmp/invalid_noreturn.c"
+if "$ccx" --emit=obj "$tmp/invalid_noreturn.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "_Noreturn function cannot return" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 run_target()
 {
     bin=$1
@@ -428,4 +486,6 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/signed_char"
     run_target "$tmp/includes_test"
     run_target "$tmp/arrays"
+    run_target "$tmp/byval"
+    run_target "$tmp/noreturn"
 fi

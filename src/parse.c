@@ -78,7 +78,8 @@ void next(Parser *p)
         (p->c_mode && ((*start == ':' && *p->cursor == ':') ||
         (*p->cursor == '=' && strchr("=!<>+-", *start)) ||
         ((*start == '<' || *start == '>') && *p->cursor == *start) ||
-        ((*start == '&' || *start == '|') && *p->cursor == *start)))) {
+        ((*start == '&' || *start == '|' || *start == '+' || *start == '-') &&
+         *p->cursor == *start)))) {
         advance(p);
     } else if (letter(*start) || digit(*start) ||
                (!p->c_mode && *start == '-' && digit(*p->cursor))) {

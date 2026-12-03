@@ -7,10 +7,11 @@ reloc.addr 23 24 12;
 stack 2 16;
 layout 4 8 8;
 char unsigned;
+abi.aggregate 2;
 args 10 11 12 13 14 15 16 17;
 result 10;
 link 1;
-scratch 5 6;
+scratch 5 6 7;
 
 insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn auipc 0x17 (u 5 0, s 20 0) { 7 5 0 0; 12 20 1 0; }
@@ -38,6 +39,7 @@ insn jal 0x6f (u 5 0, s 21 1) { 7 5 0 0; 21 10 1 1; 20 1 1 11; 12 8 1 12; 31 1 1
 insn jalr 0x67 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn beq 0x63 (u 5 0, u 5 0, s 13 1) { 15 5 0 0; 20 5 1 0; 8 4 2 1; 25 6 2 5; 7 1 2 11; 31 1 2 12; }
 insn ecall 0x73 () {}
+insn ebreak 0x00100073 () {}
 
 rule const addi ($0, 0, $1);
 rule addr.high auipc ($0, $1);
@@ -45,9 +47,15 @@ rule addr.low addi ($0, $0, $1);
 rule const.more addi ($0, $0, $1);
 rule shift8 slli ($0, $0, 8);
 rule adjust addi (2, 2, $0);
+rule adjust.dynamic add (2, 2, $0);
 rule load ld ($0, 2, $1);
 rule store sd ($0, 2, $1);
 rule stack.addr addi ($0, 2, $1);
+rule stack.addr.dynamic add ($0, 2, $0);
+rule stack.store.i8 sb ($0, 2, $1);
+rule mem.addr.dynamic add ($0, $1, $0);
+rule mem.load.off.i8u lbu ($0, $1, $2);
+rule mem.load.off.i64 ld ($0, $1, $2);
 rule mem.load.i32 lw ($0, $1, 0);
 rule mem.load.i64 ld ($0, $1, 0);
 rule mem.store.i32 sw ($0, $1, 0);
@@ -74,6 +82,7 @@ rule jump jal (0, $0);
 rule branch.zero beq ($0, 0, $1);
 rule exit.code addi (17, 0, 93);
 rule exit ecall ();
+rule trap ebreak ();
 
 rule add.wrap.i32.imm addiw ($0, $1, $2);
 rule add.wrap.i32.reg addw ($0, $1, $2);

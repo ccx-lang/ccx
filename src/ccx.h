@@ -10,6 +10,7 @@
 #define MAX_OPERANDS 4
 #define MAX_REG_ARGS 16
 #define MAX_ARGS 32
+#define MAX_BYVAL 4096
 #define MAX_FUNCS 64
 #define MAX_GLOBALS 128
 #define MAX_GLOBAL_SIZE (32 * 1024 * 1024)
@@ -80,7 +81,8 @@ typedef struct {
     char name[NAME_SIZE];
     unsigned machine, flags, call_reloc;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits;
-    unsigned stack, alignment, result, link, scratch[2];
+    unsigned stack, alignment, result, link, scratch[3];
+    unsigned aggregate_words;
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
@@ -91,7 +93,8 @@ typedef struct {
 
 typedef enum { I32, I64, PTR, VOID } Type;
 typedef enum {
-    BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS
+    BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS,
+    UNREACHABLE
 } Kind;
 
 typedef struct {
@@ -107,6 +110,10 @@ typedef struct {
 } Edge;
 
 typedef struct {
+    unsigned size, alignment;
+} Byval;
+
+typedef struct {
     Location loc;
     Kind kind;
     char name[NAME_SIZE];
@@ -116,6 +123,7 @@ typedef struct {
     unsigned size, alignment;
     Value callee;
     Type arg_types[MAX_ARGS];
+    Byval arg_byval[MAX_ARGS];
     Value args[MAX_ARGS];
     Edge edges[2];
 } Operation;
@@ -125,6 +133,7 @@ typedef struct {
     char name[NAME_SIZE];
     Type type;
     int block, order;
+    Byval byval;
 } Definition;
 
 typedef struct {
@@ -137,7 +146,7 @@ typedef struct {
     Location loc;
     char name[NAME_SIZE];
     Type result;
-    int declared, internal;
+    int declared, internal, no_return;
     unsigned argc, definitions, blocks, operations;
     Definition def[MAX_VALUES];
     Block block[MAX_BLOCKS];
@@ -217,6 +226,7 @@ uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Loc
 void ir_parse(Module *m, Parser *p);
 void ir_validate(const Module *m);
 const char *ir_type_name(Type type);
+int valid_byval(Byval layout);
 unsigned ir_define(Function *f, Location loc, const char *id, Type type, int block, int order);
 Operation *ir_append(Function *f, Location loc, Kind kind);
 void ir_write(const char *path, const Module *m);

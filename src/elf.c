@@ -4,7 +4,7 @@
 
 enum {
     ELF_HEADER = 64, PROGRAM_HEADER = 56, SECTION_HEADER = 64, SYMBOL = 24, RELA = 24,
-    TYPE_BYTES = 2 + MAX_ARGS, FN_TYPES = TYPE_BYTES + 8,
+    ARG_TYPE_BYTES = 4, TYPE_BYTES = 2 + MAX_ARGS * ARG_TYPE_BYTES, FN_TYPES = TYPE_BYTES + 8,
     LOAD_ADDRESS = 0x10000, PAGE = 4096, OBJECT_TEXT = 64, EXE_TEXT = 256,
     TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES
 };
@@ -42,8 +42,12 @@ static void signature(unsigned char out[FN_TYPES], const Function *f)
     memset(out, 0, FN_TYPES);
     out[0] = (unsigned char)f->argc;
     out[1] = (unsigned char)f->result;
-    for (i = 0; i < f->argc; ++i)
-        out[2 + i] = (unsigned char)f->def[i].type;
+    for (i = 0; i < f->argc; ++i) {
+        unsigned char *param = out + 2 + i * ARG_TYPE_BYTES;
+        param[0] = (unsigned char)f->def[i].type;
+        param[1] = (unsigned char)f->def[i].byval.alignment;
+        put_le(param + 2, f->def[i].byval.size, 2);
+    }
     put_le(out + TYPE_BYTES, f->abi_shape, 8);
 }
 
@@ -373,9 +377,14 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
     uint64_t shape = get_le(type + TYPE_BYTES, 8);
     if (argc > MAX_ARGS || type[1] > VOID || shape > INT64_MAX)
         fail(loc, "malformed linked function signature", name);
-    for (i = 0; i < MAX_ARGS; ++i)
-        if (i < argc ? type[2 + i] >= VOID : type[2 + i] != 0)
+    for (i = 0; i < MAX_ARGS; ++i) {
+        const unsigned char *param = type + 2 + i * ARG_TYPE_BYTES;
+        Byval byval = {(unsigned)get_le(param + 2, 2), param[1]};
+        if (i < argc ? param[0] >= VOID ||
+                        ((byval.size || byval.alignment) && (param[0] != PTR || !valid_byval(byval)))
+                     : get_le(param, ARG_TYPE_BYTES) != 0)
             fail(loc, "malformed linked parameter type", name);
+    }
     if (!strcmp(name, "_start"))
         fail(loc, "symbol reserved by executable startup", name);
     if (!internal && external_global(module, name) >= 0)
@@ -404,8 +413,11 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
     f->result = (Type)type[1];
     if (shape)
         f->abi_shape = shape;
-    for (i = 0; i < argc; ++i)
-        f->def[i].type = (Type)type[2 + i];
+    for (i = 0; i < argc; ++i) {
+        const unsigned char *param = type + 2 + i * ARG_TYPE_BYTES;
+        f->def[i].type = (Type)param[0];
+        f->def[i].byval = (Byval){(unsigned)get_le(param + 2, 2), param[1]};
+    }
     f->loc = loc;
     f->declared = declared;
     f->internal = internal;

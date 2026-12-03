@@ -256,6 +256,17 @@ static void method_name(char out[NAME_SIZE], const char *tag, const char *name, 
     strcat(out, name);
 }
 
+static Type argument_type(Frontend *c, CType t, Byval *byval, Location loc)
+{
+    if (kind(c, t) == C_RECORD) {
+        byval->size = layout(c, t, &byval->alignment, loc);
+        if (!valid_byval(*byval))
+            fail(loc, "aggregate argument exceeds the supported ABI size or alignment", NULL);
+        return PTR;
+    }
+    return lower_type(c, t, loc);
+}
+
 static int add_function(Frontend *c, Location loc, const char *symbol, const Prototype *sig)
 {
     Function *f;
@@ -282,8 +293,10 @@ static int add_function(Frontend *c, Location loc, const char *symbol, const Pro
     strcpy(f->name, symbol);
     for (a = 0; a < sig->argc; ++a) {
         char id_name[NAME_SIZE];
+        Byval b = {0};
+        Type t = argument_type(c, sig->args[a], &b, loc);
         numbered(id_name, 'a', a);
-        ir_define(f, loc, id_name, lower_type(c, sig->args[a], loc), -1, -1);
+        f->def[ir_define(f, loc, id_name, t, -1, -1)].byval = b;
     }
     return id;
 }
@@ -781,6 +794,15 @@ static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, Location l
 static Expr assignment(Frontend *c);
 static Expr expression(Frontend *c);
 
+static Value call_argument(Frontend *c, Expr actual, CType type, Location loc)
+{
+    if (kind(c, type) != C_RECORD)
+        return convert(c, actual, type, loc);
+    if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
+        fail(loc, "by-value argument requires a compatible structure", NULL);
+    return actual.value;
+}
+
 static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Expr *receiver,
                  const Value *callee, Location loc)
 {
@@ -798,7 +820,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
             if (a == sig->argc)
                 fail(p->loc, "too many function arguments", symbol);
             actual = assignment(c);
-            args[a] = convert(c, actual, sig->args[a], loc);
+            args[a] = call_argument(c, actual, sig->args[a], loc);
             a++;
         } while (take(p, ","));
         expect(p, ")");
@@ -812,7 +834,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     if (callee) {
         op->callee = *callee;
         for (a = 0; a < sig->argc; ++a)
-            op->arg_types[a] = lower_type(c, sig->args[a], loc);
+            op->arg_types[a] = argument_type(c, sig->args[a], &op->arg_byval[a], loc);
     } else {
         strcpy(op->name, symbol);
     }
@@ -822,7 +844,13 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
 
 static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc)
 {
-    return call(c, &c->prototypes[id], c->module->functions[id].name, receiver, NULL, loc);
+    const Function *f = &c->module->functions[id];
+    Expr e = call(c, &c->prototypes[id], f->name, receiver, NULL, loc);
+    if (f->no_return) {
+        append(c, loc, UNREACHABLE);
+        block_end(c);
+    }
+    return e;
 }
 
 static Expr call_indirect(Frontend *c, Expr fn, Location loc)
@@ -1092,17 +1120,41 @@ static Expr primary(Frontend *c)
 }
 
 static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, Location loc);
+static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, Location loc);
+static int modifiable(Frontend *c, CType type);
+
+static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, Location loc)
+{
+    Expr old, one, new_value;
+    Value updated;
+    if (!dest.lvalue || !modifiable(c, dest.type) ||
+        (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
+        fail(loc, "increment requires a modifiable integer or pointer object", NULL);
+    old = rvalue(dest.type, load(c, dest, loc));
+    one = rvalue(scalar(c, C_INT), integer(loc, 1));
+    new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc);
+    updated = convert(c, new_value, dest.type, loc);
+    store(c, dest, updated, loc);
+    return postfix ? old : rvalue(dest.type, updated);
+}
 
 static Expr postfix(Frontend *c)
 {
     Expr base = primary(c);
     Parser *p = c->p;
-    while (is(c, ".") || is(c, "->") || is(c, "(") || is(c, "[")) {
+    while (is(c, ".") || is(c, "->") || is(c, "(") || is(c, "[") ||
+           is(c, "++") || is(c, "--")) {
         Location loc = p->loc;
         int arrow;
         char id[NAME_SIZE];
         Member *m;
         Record *r;
+        if (is(c, "++") || is(c, "--")) {
+            int subtract = p->text[0] == '-';
+            next(p);
+            base = increment(c, base, subtract, 1, loc);
+            continue;
+        }
         if (is(c, "(")) {
             base = call_indirect(c, base, loc);
             continue;
@@ -1200,6 +1252,11 @@ static Expr unary(Frontend *c)
     if (take(p, "!")) {
         Expr e = decay(c, unary(c));
         return compute(c, COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+    }
+    if (is(c, "++") || is(c, "--")) {
+        int subtract = p->text[0] == '-';
+        next(p);
+        return increment(c, unary(c), subtract, 0, loc);
     }
     if (is(c, "-") || is(c, "+")) {
         int negate = take(p, "-");
@@ -1630,6 +1687,10 @@ static void statement(Frontend *c)
         if (kind(c, c->proto->result) != C_VOID)
             v = convert(c, expression(c), c->proto->result, loc);
         expect(p, ";");
+        if (c->block < 0)
+            return;
+        if (c->fn->no_return)
+            fail(loc, "_Noreturn function cannot return", c->fn->name);
         op = append(c, loc, RET);
         op->args[0] = v;
         block_end(c);
@@ -1694,15 +1755,23 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
     f->loc = loc;
     block_enter(c, block_new(c, loc));
     for (i = 0; i < decl->type.argc; ++i) {
+        CType t = decl->params[i].type;
+        Value incoming = named_value(loc, f->def[i].name);
         Expr dest;
         if (!decl->params[i].name[0])
             fail(loc, "parameter name required in definition", f->name);
-        dest = object(c, decl->params[i].type, loc);
+        if (f->def[i].byval.size) {
+            dest = (Expr){t, incoming, 1};
+        } else {
+            dest = object(c, t, loc);
+            store(c, dest, incoming, loc);
+        }
         local(c, decl->params[i].name, dest, 0, scope, loc);
-        store(c, dest, named_value(loc, f->def[i].name), loc);
     }
     compound(c, scope);
     if (c->block >= 0) {
+        if (f->no_return)
+            fail(loc, "control reaches end of _Noreturn function", f->name);
         if (f->result != VOID && strcmp(f->name, "main"))
             fail(loc, "control reaches end of non-void function", f->name);
         append(c, loc, RET)->args[0] = integer(loc, 0);
@@ -1820,20 +1889,32 @@ static void external(Frontend *c)
     Declarator decl;
     char id_text[NAME_SIZE], symbol[NAME_SIZE];
     Location loc = c->p->loc;
-    int id, declared, internal, alias;
+    int id, declared = 0, internal = 0, alias = 0, no_return = 0;
     CType base, type;
-    internal = take(c->p, "static");
-    declared = take(c->p, "extern");
-    alias = take(c->p, "typedef");
+    while (is(c, "_Noreturn") || is(c, "static") || is(c, "extern") || is(c, "typedef")) {
+        if (take(c->p, "_Noreturn"))
+            no_return = 1;
+        else if (take(c->p, "static"))
+            internal++;
+        else if (take(c->p, "extern"))
+            declared++;
+        else if (take(c->p, "typedef"))
+            alias++;
+    }
     if (internal + declared + alias > 1)
         fail(loc, "conflicting storage classes", NULL);
     base = base_type(c, 1);
     if (alias) {
+        if (no_return)
+            fail(loc, "_Noreturn requires a function declaration", NULL);
         typedef_names(c, base, 0, 1);
         return;
     }
-    if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && take(c->p, ";"))
+    if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && take(c->p, ";")) {
+        if (no_return)
+            fail(loc, "_Noreturn requires a function declaration", NULL);
         return;
+    }
     type = declarator(c, base, id_text, 1);
     if (take(c->p, "::")) {
         int index = tag_id(c, id_text);
@@ -1855,6 +1936,8 @@ static void external(Frontend *c)
         if (!strncmp(id_text, "__ccx_m_", 8))
             fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
+            if (no_return)
+                fail(loc, "_Noreturn requires a function declaration", id_text);
             global_declaration(c, id_text, type, declared, internal, loc);
             while (take(c->p, ",")) {
                 type = declarator(c, base, id_text, 1);
@@ -1879,6 +1962,14 @@ static void external(Frontend *c)
     }
     id = add_function(c, loc, symbol, &decl.type);
     c->module->functions[id].internal = internal;
+    if (no_return) {
+        Function *f = &c->module->functions[id];
+        unsigned i;
+        for (i = 0; i < f->operations; ++i)
+            if (f->op[i].kind == RET)
+                fail(loc, "_Noreturn function cannot return", f->name);
+        f->no_return = 1;
+    }
     if (!take(c->p, ";"))
         definition(c, (unsigned)id, &decl, loc);
 }
@@ -1953,8 +2044,14 @@ static uint64_t hash_prototype(Frontend *c, uint64_t hash, const Prototype *decl
     unsigned a;
     hash = hash_type(c, hash, decl->result);
     hash = hash_byte(hash, decl->argc);
-    for (a = 0; a < decl->argc; ++a)
+    for (a = 0; a < decl->argc; ++a) {
         hash = hash_type(c, hash, decl->args[a]);
+        if (kind(c, decl->args[a]) == C_RECORD) {
+            const Record *r = &c->records[c->types[decl->args[a]].ref];
+            if (r->name[0])
+                hash = hash_record(c, hash, r);
+        }
+    }
     return (hash & (uint64_t)INT64_MAX) | 1;
 }
 
