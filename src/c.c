@@ -51,6 +51,8 @@ typedef struct {
     int lvalue;
 } Expr;
 
+enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2 };
+
 typedef struct {
     char name[NAME_SIZE];
     Expr object;
@@ -285,12 +287,12 @@ static void method_name(char out[NAME_SIZE], const char *tag, const char *name, 
     strcat(out, name);
 }
 
-static Type argument_type(Frontend *c, CType t, Byval *byval, Location loc)
+static Type abi_type(Frontend *c, CType t, Byval *byval, Location loc)
 {
     if (kind(c, t) == C_RECORD) {
         byval->size = layout(c, t, &byval->alignment, loc);
         if (!valid_byval(*byval))
-            fail(loc, "aggregate argument exceeds the supported ABI size or alignment", NULL);
+            fail(loc, "aggregate exceeds the supported ABI size or alignment", NULL);
         return PTR;
     }
     return lower_type(c, t, loc);
@@ -318,13 +320,13 @@ static int add_function(Frontend *c, Location loc, const char *symbol, const Pro
     f->loc = loc;
     f->declared = 1;
     f->argc = sig->argc;
-    f->result = lower_type(c, sig->result, loc);
+    f->result = abi_type(c, sig->result, &f->return_layout, loc);
     strcpy(f->name, symbol);
     for (a = 0; a < sig->argc; ++a) {
         char id_name[NAME_SIZE];
         unsigned index;
         Byval b = {0};
-        Type t = argument_type(c, sig->args[a], &b, loc);
+        Type t = abi_type(c, sig->args[a], &b, loc);
         numbered(id_name, 'a', a);
         index = ir_define(f, loc, id_name, t, -1, -1);
         f->def[index].byval = b;
@@ -858,6 +860,8 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     Value args[MAX_ARGS];
     unsigned a = 0;
     Operation *op;
+    Byval layout = {0};
+    Expr dest;
     Type t;
     if (receiver)
         args[a++] = convert(c, *receiver, sig->args[0], loc);
@@ -875,18 +879,26 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     }
     if (a != sig->argc)
         fail(loc, "too few function arguments", symbol);
-    t = lower_type(c, sig->result, loc);
+    t = abi_type(c, sig->result, &layout, loc);
+    if (layout.size)
+        dest = object(c, sig->result, loc);
     op = append(c, loc, callee ? ICALL : CALL);
+    op->return_layout = layout;
     op->type = t;
     op->argc = a;
     if (callee) {
         op->callee = *callee;
         for (a = 0; a < sig->argc; ++a)
-            op->arg_types[a] = argument_type(c, sig->args[a], &op->arg_byval[a], loc);
+            op->arg_types[a] = abi_type(c, sig->args[a], &op->arg_byval[a], loc);
     } else {
         strcpy(op->name, symbol);
     }
     memcpy(op->args, args, sig->argc * sizeof *args);
+    if (layout.size) {
+        op->destination = dest.value;
+        dest.lvalue = AGGREGATE_TEMPORARY;
+        return dest;
+    }
     return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
 }
 
@@ -1336,7 +1348,7 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, Locatio
 {
     Expr old, one, new_value;
     Value updated;
-    if (!dest.lvalue || !modifiable(c, dest.type) ||
+    if (dest.lvalue != LVALUE || !modifiable(c, dest.type) ||
         (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
         fail(loc, "increment requires a modifiable integer or pointer object", NULL);
     old = rvalue(dest.type, load(c, dest, loc));
@@ -1491,7 +1503,7 @@ static Expr unary(Frontend *c)
     }
     if (take(p, "&")) {
         Expr e = unary(c);
-        if (!e.lvalue && kind(c, e.type) != C_FUNCTION)
+        if (e.lvalue != LVALUE && kind(c, e.type) != C_FUNCTION)
             fail(loc, "address-of requires an lvalue", NULL);
         return rvalue(pointer(c, e.type), e.value);
     }
@@ -1648,9 +1660,10 @@ static Expr merge(Frontend *c, unsigned id, CType type, Location loc)
     Block *block = &c->fn->block[id];
     numbered(value, 'v', c->fn->definitions);
     block->argc = 1;
-    block->param_base = ir_define(c->fn, loc, value, lower_type(c, type, loc), (int)id, -1);
+    int aggregate = kind(c, type) == C_RECORD;
+    block->param_base = ir_define(c->fn, loc, value, aggregate ? PTR : lower_type(c, type, loc), (int)id, -1);
     block_enter(c, id);
-    return rvalue(type, named_value(loc, value));
+    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_TEMPORARY : 0};
 }
 
 static void jump_value(Frontend *c, unsigned id, Value v, Location loc)
@@ -1698,6 +1711,8 @@ static CType conditional_type(Frontend *c, Expr yes, Expr no, Location loc)
         return promoted(c, yes.type, no.type);
     if (a == C_VOID && b == C_VOID)
         return scalar(c, C_VOID);
+    if (a == C_RECORD && qualification(c, yes.type, 0) == qualification(c, no.type, 0))
+        return qualification(c, yes.type, 0);
     if (a == C_POINTER && b == C_POINTER)
         return common_pointer(c, yes.type, no.type, 0, loc);
     if (a == C_POINTER && null_constant(c, no))
@@ -1712,7 +1727,7 @@ static void conditional_result(Frontend *c, Expr value, CType type, unsigned joi
     if (kind(c, type) == C_VOID)
         jump(c, join, loc);
     else
-        jump_value(c, join, convert(c, value, type, loc), loc);
+        jump_value(c, join, call_argument(c, value, type, loc), loc);
 }
 
 static Expr conditional(Frontend *c)
@@ -1752,13 +1767,36 @@ static Expr conditional(Frontend *c)
     return test;
 }
 
+static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, Location loc)
+{
+    CType byte = scalar(c, C_UCHAR), wide = scalar(c, C_ULONG);
+    unsigned loop = block_new(c, loc), step = block_new(c, loc), end = block_new(c, loc);
+    Expr offset, next_offset, test, from, to;
+    jump_value(c, loop, integer(loc, 0), loc);
+    offset = merge(c, loop, wide, loc);
+    from = (Expr){byte, pointer_add(c, source.value, offset.value, loc), LVALUE};
+    to = (Expr){byte, pointer_add(c, dest.value, offset.value, loc), LVALUE};
+    store(c, to, load(c, from, loc), loc);
+    next_offset = compute(c, BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
+    test = compute(c, COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
+    branch(c, test, end, step, loc);
+    block_enter(c, step);
+    jump_value(c, loop, next_offset.value, loc);
+    block_enter(c, end);
+}
+
 static void copy_object(Frontend *c, Expr dest, Expr source, Location loc)
 {
     CKind k = kind(c, dest.type);
     if (k == C_RECORD || k == C_ARRAY) {
-        unsigned i;
+        unsigned i, alignment, size;
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
             fail(loc, "aggregate copy requires a compatible object", NULL);
+        size = layout(c, dest.type, &alignment, loc);
+        if (size >= 64) {
+            copy_bytes(c, dest, source, size, loc);
+            return;
+        }
         if (k == C_ARRAY) {
             for (i = 0; i < c->types[dest.type].extent; ++i)
                 copy_object(c, array_object(c, dest, i, loc), array_object(c, source, i, loc), loc);
@@ -1813,14 +1851,14 @@ static Expr assignment(Frontend *c)
             return lhs;
         next(c->p);
     }
-    if (!lhs.lvalue || kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
+    if (lhs.lvalue != LVALUE || kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
         fail(loc, "assignment requires a modifiable lvalue", NULL);
     rhs = assignment(c);
     if (symbol[0])
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
-        return (Expr){lhs.type, lhs.value, 0};
+        return (Expr){lhs.type, lhs.value, AGGREGATE_TEMPORARY};
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
@@ -2284,7 +2322,7 @@ static void statement(Frontend *c)
         Value v = integer(loc, 0);
         Operation *op;
         if (kind(c, c->proto->result) != C_VOID)
-            v = convert(c, expression(c), c->proto->result, loc);
+            v = call_argument(c, expression(c), c->proto->result, loc);
         expect(p, ";");
         if (c->block < 0)
             return;

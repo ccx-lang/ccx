@@ -120,6 +120,7 @@ def fuzz(clang, cli, report, runs):
         ("callbacks", b"C", ROOT / "tests/callbacks.c"),
         ("arrays", b"C", ROOT / "tests/arrays.c"),
         ("byval", b"C", ROOT / "tests/byval.c"),
+        ("aggregate-returns", b"C", ROOT / "tests/aggregate_returns.c"),
         ("macros", b"C", ROOT / "tests/macros.c"),
         ("control", b"C", ROOT / "tests/noreturn.c"),
         ("object", b"E", seed),

@@ -218,7 +218,11 @@ static void parse_call(Parser *p, Operation *op)
     op->kind = take(p, "icall") ? ICALL : CALL;
     if (op->kind == CALL)
         expect(p, "call");
-    op->type = type(p);
+    op->type = parameter_type(p, &op->return_layout);
+    if (op->return_layout.size) {
+        value(p, &op->destination);
+        expect(p, ",");
+    }
     if (op->kind == CALL) {
         expect(p, "@");
         name(p, op->name);
@@ -273,8 +277,8 @@ static Kind operation(Parser *p, Function *f, int block)
         operands(p, op);
     } else if (!strcmp(p->text, "call") || !strcmp(p->text, "icall")) {
         parse_call(p, op);
-        if (op->type != VOID)
-            fail(op->loc, "standalone call requires void return", op->name);
+        if (op->type != VOID && !op->return_layout.size)
+            fail(op->loc, "standalone call requires void or a result destination", op->name);
     } else {
         char id[NAME_SIZE];
         Type result;
@@ -283,6 +287,8 @@ static Kind operation(Parser *p, Function *f, int block)
         expect(p, "=");
         if (!strcmp(p->text, "call") || !strcmp(p->text, "icall")) {
             parse_call(p, op);
+            if (op->return_layout.size)
+                fail(op->loc, "aggregate call uses a result destination", op->name);
         } else if (take(p, "addr")) {
             op->kind = ADDRESS;
             op->type = PTR;
@@ -371,7 +377,7 @@ static void function(Parser *p, Module *m, int declared, int internal)
     m->count++;
     f->argc = params(p, f, -1);
     expect(p, "->");
-    f->result = type(p);
+    f->result = parameter_type(p, &f->return_layout);
     if (take(p, "abi")) {
         int64_t shape = number(p);
         if (shape <= 0)
@@ -624,12 +630,18 @@ static void validate(const Module *m, const Function *f)
                 callee = &m->functions[id];
                 if (callee->internal && callee->declared)
                     fail(op->loc, "undefined internal symbol", op->name);
-                if (op->type != callee->result || op->argc != callee->argc)
+                if (op->type != callee->result || op->argc != callee->argc ||
+                    op->return_layout.size != callee->return_layout.size ||
+                    op->return_layout.alignment != callee->return_layout.alignment)
                     fail(op->loc, "call does not match function signature", op->name);
+                if (op->return_layout.size)
+                    check_value(f, &dom[b], b, i, &op->destination, PTR);
                 for (a = 0; a < op->argc; ++a)
                     check_value(f, &dom[b], b, i, &op->args[a], callee->def[a].type);
             } else if (op->kind == ICALL) {
                 check_value(f, &dom[b], b, i, &op->callee, PTR);
+                if (op->return_layout.size)
+                    check_value(f, &dom[b], b, i, &op->destination, PTR);
                 for (a = 0; a < op->argc; ++a)
                     check_value(f, &dom[b], b, i, &op->args[a], op->arg_types[a]);
             } else if (op->kind == RET && f->result != VOID) {

@@ -221,6 +221,11 @@ void target_parse(Target *t, Parser *p)
     expect(p, "result");
     t->result = bounded(p, 63);
     expect(p, ";");
+    t->second_result = 64;
+    if (take(p, "result.second")) {
+        t->second_result = bounded(p, 63);
+        expect(p, ";");
+    }
     expect(p, "link");
     t->link = bounded(p, 63);
     expect(p, ";");
@@ -243,6 +248,12 @@ void target_parse(Target *t, Parser *p)
     if (t->result == t->link || t->result == t->stack)
         fail(loc, "result register overlaps stack or link register", NULL);
     regs |= UINT64_C(1) << t->result;
+    if (t->second_result < 64) {
+        if (t->second_result == t->result || t->second_result == t->link ||
+            t->second_result == t->stack)
+            fail(loc, "second result register overlaps a reserved register", NULL);
+        regs |= UINT64_C(1) << t->second_result;
+    }
     for (i = 0; i < 3; ++i) {
         uint64_t bit = UINT64_C(1) << t->scratch[i];
         if (regs & bit)

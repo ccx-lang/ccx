@@ -4,7 +4,8 @@
 
 enum {
     ELF_HEADER = 64, PROGRAM_HEADER = 56, SECTION_HEADER = 64, SYMBOL = 24, RELA = 24,
-    ARG_TYPE_BYTES = 4, TYPE_BYTES = 2 + MAX_ARGS * ARG_TYPE_BYTES, FN_TYPES = TYPE_BYTES + 8,
+    ARG_TYPE_BYTES = 4, TYPE_BYTES = 2 + MAX_ARGS * ARG_TYPE_BYTES,
+    LEGACY_FN_TYPES = TYPE_BYTES + 8, FN_TYPES = LEGACY_FN_TYPES + 4,
     LOAD_ADDRESS = 0x10000, PAGE = 4096, OBJECT_TEXT = 64, EXE_TEXT = 256,
     TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES,
     RELADATA, RELARODATA
@@ -50,6 +51,8 @@ static void signature(unsigned char out[FN_TYPES], const Function *f)
         put_le(param + 2, f->def[i].byval.size, 2);
     }
     put_le(out + TYPE_BYTES, f->abi_shape, 8);
+    put_le(out + LEGACY_FN_TYPES, f->return_layout.size, 2);
+    out[LEGACY_FN_TYPES + 2] = (unsigned char)f->return_layout.alignment;
 }
 
 static size_t align_to(size_t offset, unsigned alignment)
@@ -157,7 +160,7 @@ void elf_write(const char *path, const Target *target, const Module *module,
     size_t anchors = 0;
     size_t rela_size, profile_size = executable ? 0 : target_name_size + 4;
     size_t data_rela[STORAGE_COUNT], data_rela_size[STORAGE_COUNT] = {0};
-    size_t type_size;
+    size_t type_size, type_stride = LEGACY_FN_TYPES;
     int writable = code->data[DATA].size || code->data[BSS].size;
     unsigned char *image, *table;
 
@@ -187,7 +190,10 @@ void elf_write(const char *path, const Target *target, const Module *module,
     }
     plan_symbols(&plan, module, code, anchors, executable);
     sym_size = plan.count * SYMBOL;
-    type_size = executable ? 0 : (plan.count - plan.first_named) * FN_TYPES;
+    for (i = 0; i < module->count; ++i)
+        if (plan.functions[i] && module->functions[i].return_layout.size)
+            type_stride = FN_TYPES;
+    type_size = executable ? 0 : (plan.count - plan.first_named) * type_stride;
     for (i = 0; i < module->count; ++i) {
         const Function *f = &module->functions[i];
         if (plan.functions[i]) {
@@ -321,8 +327,11 @@ void elf_write(const char *path, const Target *target, const Module *module,
         memcpy(image + strtab + next_name, f->name, length);
         symbol(image + symtab + id * SYMBOL, next_name, f->internal ? 0x02 : 0x12,
                f->declared ? 0 : TEXT, f->declared ? 0 : text_addr + f->offset, f->size);
-        if (!executable)
-            signature(image + types + (id - plan.first_named) * FN_TYPES, f);
+        if (!executable) {
+            unsigned char sig[FN_TYPES];
+            signature(sig, f);
+            memcpy(image + types + (id - plan.first_named) * type_stride, sig, type_stride);
+        }
         next_name += length;
     }
     for (i = 0; i < module->global_count; ++i) {
@@ -336,8 +345,11 @@ void elf_write(const char *path, const Target *target, const Module *module,
         memcpy(image + strtab + next_name, g->name, length);
         symbol(image + symtab + id * SYMBOL, next_name, g->internal ? 0x01 : 0x11,
                g->declared ? 0 : nr, g->declared ? 0 : value, g->declared ? 0 : g->size);
-        if (!executable)
-            global_signature(image + types + (id - plan.first_named) * FN_TYPES, g);
+        if (!executable) {
+            unsigned char sig[FN_TYPES];
+            global_signature(sig, g);
+            memcpy(image + types + (id - plan.first_named) * type_stride, sig, type_stride);
+        }
         next_name += length;
     }
     host_write(path, image, image_size, executable);
@@ -414,8 +426,11 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
     Function *f;
     unsigned i, argc = type[0];
     uint64_t shape = get_le(type + TYPE_BYTES, 8);
-    if (argc > MAX_ARGS || type[1] > VOID || shape > INT64_MAX)
+    Byval returns = {(unsigned)get_le(type + LEGACY_FN_TYPES, 2), type[LEGACY_FN_TYPES + 2]};
+    if (argc > MAX_ARGS || type[1] > VOID || shape > INT64_MAX || type[LEGACY_FN_TYPES + 3])
         fail(loc, "malformed linked function signature", name);
+    if ((returns.size || returns.alignment) && (type[1] != PTR || !valid_byval(returns)))
+        fail(loc, "malformed linked aggregate return", name);
     for (i = 0; i < MAX_ARGS; ++i) {
         const unsigned char *param = type + 2 + i * ARG_TYPE_BYTES;
         Byval byval = {(unsigned)get_le(param + 2, 2), param[1]};
@@ -432,7 +447,8 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
         unsigned char previous[FN_TYPES];
         f = &module->functions[id];
         signature(previous, f);
-        if (memcmp(previous, type, TYPE_BYTES) ||
+        if (memcmp(previous, type, TYPE_BYTES) || f->return_layout.size != returns.size ||
+            f->return_layout.alignment != returns.alignment ||
             (f->abi_shape && shape && f->abi_shape != shape))
             fail(loc, "incompatible linked function signatures", name);
         if (shape)
@@ -450,6 +466,7 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
     }
     f->argc = argc;
     f->result = (Type)type[1];
+    f->return_layout = returns;
     if (shape)
         f->abi_shape = shape;
     ir_reserve_definitions(f, argc, loc);
@@ -651,7 +668,7 @@ static void link_object(const Target *target, Module *module, Code *code,
     Span table, text, syms, strings, relocs, profile, types;
     LinkedSymbol ids[MAX_FUNCS + MAX_GLOBALS];
     LinkedData data[STORAGE_COUNT];
-    size_t first_named = 2, first_global, symbols, start = code->size, i;
+    size_t first_named = 2, first_global, symbols, start = code->size, i, type_stride;
     size_t target_name_size = strlen(target->name) + 1;
 
     if (memcmp(header, "\177ELF\2\1\1", 7) || get_le(header + 16, 2) != 1 ||
@@ -678,8 +695,9 @@ static void link_object(const Target *target, Module *module, Code *code,
         fail(loc, "invalid ELF symbol table", NULL);
     while (first_named < first_global && !syms.bytes[first_named * SYMBOL + 4])
         first_named++;
+    type_stride = types.size == (symbols - first_named) * LEGACY_FN_TYPES ? LEGACY_FN_TYPES : FN_TYPES;
     if (symbols - first_named > MAX_FUNCS + MAX_GLOBALS ||
-        types.size != (symbols - first_named) * FN_TYPES)
+        types.size != (symbols - first_named) * type_stride)
         fail(loc, "invalid ELF symbol table", NULL);
     section_meta = section_header(table, RELATEXT);
     if (get_le(section_meta + 40, 4) != SYMTAB || get_le(section_meta + 44, 4) != TEXT ||
@@ -692,13 +710,14 @@ static void link_object(const Target *target, Module *module, Code *code,
     link_sections(table, file, code, data, loc);
     for (i = first_named; i < symbols; ++i) {
         const unsigned char *s = syms.bytes + i * SYMBOL;
-        const unsigned char *sig = types.bytes + (i - first_named) * FN_TYPES;
+        unsigned char sig[FN_TYPES] = {0};
         unsigned section = (unsigned)get_le(s + 6, 2);
         unsigned binding = s[4] >> 4, kind = s[4] & 15;
         int internal = i < first_global;
         uint64_t offset = get_le(s + 8, 8), size = get_le(s + 16, 8);
         const char *name = symbol_name(strings, get_le(s, 4), loc);
         LinkedSymbol *mapped = &ids[i - first_named];
+        memcpy(sig, types.bytes + (i - first_named) * type_stride, type_stride);
         if (binding != (internal ? 0u : 1u) || (internal && !section))
             fail(loc, "invalid ELF symbol binding", name);
         if (kind == 1) {

@@ -13,14 +13,14 @@
 #define MAX_ARGS 32
 #define MAX_BYVAL 4096
 #define MAX_FUNCS 512
-#define MAX_GLOBALS 1024
+#define MAX_GLOBALS 2048
 #define MAX_GLOBAL_SIZE (32 * 1024 * 1024)
 #define MAX_INITIALIZED_DATA (2 * 1024 * 1024)
 #define MAX_BLOCKS 256
 #define MAX_VALUES 4096
 #define MAX_IR_OPS 4096
 #define MAX_STACK_OBJECT (64 * 1024)
-#define MAX_CODE (512 * 1024)
+#define MAX_CODE (1024 * 1024)
 #define MAX_FIXUPS (MAX_CODE / 4)
 #define MAX_DATA_RELOCS 4096
 
@@ -86,7 +86,7 @@ typedef struct {
     char name[NAME_SIZE];
     unsigned machine, flags, call_reloc;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
-    unsigned stack, alignment, result, link, scratch[3];
+    unsigned stack, alignment, result, second_result, link, scratch[3];
     unsigned aggregate_words;
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
@@ -126,7 +126,8 @@ typedef struct {
     unsigned result;
     unsigned argc;
     unsigned size, alignment;
-    Value callee;
+    Value callee, destination;
+    Byval return_layout;
     Type arg_types[MAX_ARGS];
     Byval arg_byval[MAX_ARGS];
     Value args[MAX_ARGS];
@@ -151,6 +152,7 @@ typedef struct {
     Location loc;
     char name[NAME_SIZE];
     Type result;
+    Byval return_layout;
     int declared, internal, no_return;
     unsigned argc, definitions, blocks, operations;
     Definition *def;

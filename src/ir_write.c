@@ -99,13 +99,23 @@ static void operands(Text *t, const Operation *op)
     value(t, &op->args[1]);
 }
 
+static void call_result(Text *t, const Operation *op)
+{
+    param_type(t, op->type, op->return_layout);
+    if (op->return_layout.size) {
+        add(t, " ");
+        value(t, &op->destination);
+        add(t, ",");
+    }
+}
+
 static void emit_operation(Text *t, const Function *f, const Operation *op)
 {
     const char *type = ir_type_name(op->type);
     add(t, "  ");
     if (op->kind == BINARY || op->kind == ALLOC || op->kind == PTRADD || op->kind == PTRDIFF ||
         op->kind == LOAD || op->kind == COMPARE || op->kind == CAST || op->kind == ADDRESS ||
-        ((op->kind == CALL || op->kind == ICALL) && op->type != VOID)) {
+        ((op->kind == CALL || op->kind == ICALL) && op->type != VOID && !op->return_layout.size)) {
         add(t, "%");
         add(t, f->def[op->result].name);
         add(t, " = ");
@@ -119,7 +129,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         break;
     case CALL:
         add(t, "call ");
-        add(t, type);
+        call_result(t, op);
         add(t, " @");
         add(t, op->name);
         args(t, op->args, op->argc);
@@ -127,7 +137,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
     case ICALL: {
         unsigned i;
         add(t, "icall ");
-        add(t, type);
+        call_result(t, op);
         add(t, " ");
         value(t, &op->callee);
         add(t, "(");
@@ -267,7 +277,7 @@ void ir_write(const char *path, const Module *m)
         add(&t, f->name);
         params(&t, f->def, f->argc);
         add(&t, " -> ");
-        add(&t, ir_type_name(f->result));
+        param_type(&t, f->result, f->return_layout);
         if (f->abi_shape) {
             add(&t, " abi ");
             decimal(&t, (int64_t)f->abi_shape);

@@ -9,6 +9,7 @@ typedef struct {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
+    unsigned return_slot;
     unsigned *objects;
     unsigned parameters[MAX_ARGS];
 } Emitter;
@@ -207,14 +208,14 @@ static unsigned argument_words(const Target *t, Byval b)
 typedef struct {
     Byval byval[MAX_ARGS];
     unsigned copies[MAX_ARGS];
-    unsigned space;
+    unsigned space, return_copy;
 } CallLayout;
 
 static CallLayout call_layout(Emitter *e, const Operation *op, const Module *m)
 {
     CallLayout layout = {0};
     const Function *f = op->kind == CALL ? &m->functions[ir_function(m, op->name)] : NULL;
-    unsigned a, words = 0;
+    unsigned a, words = byval_indirect(e->target, op->return_layout);
     for (a = 0; a < op->argc; ++a) {
         layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
         words += argument_words(e->target, layout.byval[a]);
@@ -226,6 +227,10 @@ static CallLayout call_layout(Emitter *e, const Operation *op, const Module *m)
             layout.copies[a] = layout.space;
             layout.space += align_up(b.size, 8);
         }
+    }
+    if (op->return_layout.size && !byval_indirect(e->target, op->return_layout)) {
+        layout.return_copy = layout.space;
+        layout.space += align_up(op->return_layout.size, 8);
     }
     return layout;
 }
@@ -256,11 +261,43 @@ static void copy_argument(Emitter *e, const Value *arg, Byval b, unsigned dest)
     }
 }
 
+static void copy_memory(Emitter *e, Location loc, Byval object)
+{
+    unsigned src = e->target->scratch[0], dest = e->target->scratch[1], val = e->target->scratch[2];
+    unsigned i = 0;
+    while (i < object.size) {
+        int byte = object.alignment < 8 || object.size - i < 8;
+        unsigned step = byte ? 1 : 8;
+        emit(e, byte ? "mem.load.i8u" : "mem.load.i64", loc, val, src);
+        emit(e, byte ? "mem.store.i8" : "mem.store.i64", loc, val, dest);
+        i += step;
+        if (i < object.size) {
+            emit(e, "const.more", loc, src, step);
+            emit(e, "const.more", loc, dest, step);
+        }
+    }
+}
+
+static unsigned result_register(const Target *t, Location loc, unsigned word)
+{
+    if (!word)
+        return t->result;
+    if (t->second_result == 64)
+        fail(loc, "target lacks a second aggregate return register", t->name);
+    return t->second_result;
+}
+
 static void call(Emitter *e, const Operation *op, const Module *module)
 {
     const Target *target = e->target;
     CallLayout layout = call_layout(e, op, module);
+    int indirect = byval_indirect(target, op->return_layout);
     unsigned a, word = 0;
+    if (indirect) {
+        if (!target->argc)
+            fail(op->loc, "target lacks an aggregate return pointer register", target->name);
+        read_value(e, &op->destination, target->args[word++]);
+    }
     for (a = 0; a < op->argc; ++a) {
         Byval b = layout.byval[a];
         unsigned n = argument_words(target, b), i;
@@ -284,8 +321,38 @@ static void call(Emitter *e, const Operation *op, const Module *module)
     } else {
         forward(e, op->loc, (unsigned)ir_function(module, op->name), FIX_CALL);
     }
-    if (op->type != VOID)
+    if (op->return_layout.size) {
+        if (!indirect) {
+            unsigned i;
+            for (i = 0; i < argument_words(target, op->return_layout); ++i)
+                stack_store(e, op->loc, result_register(target, op->loc, i), layout.return_copy + i * 8, 0);
+            stack_address(e, op->loc, target->scratch[0], layout.return_copy);
+            read_value(e, &op->destination, target->scratch[1]);
+            copy_memory(e, op->loc, op->return_layout);
+        }
+    } else if (op->type != VOID) {
         stack_store(e, op->loc, target->result, slot(e, op->result), 0);
+    }
+}
+
+static void return_value(Emitter *e, const Operation *op)
+{
+    const Target *t = e->target;
+    const Function *f = e->function;
+    Byval layout = f->return_layout;
+    if (!layout.size) {
+        if (f->result != VOID)
+            read_value(e, &op->args[0], t->result);
+    } else if (byval_indirect(t, layout)) {
+        read_value(e, &op->args[0], t->scratch[0]);
+        stack_load(e, op->loc, t->scratch[1], e->return_slot);
+        copy_memory(e, op->loc, layout);
+    } else {
+        unsigned i;
+        copy_argument(e, &op->args[0], layout, e->return_slot);
+        for (i = 0; i < argument_words(t, layout); ++i)
+            stack_load(e, op->loc, result_register(t, op->loc, i), e->return_slot + i * 8);
+    }
 }
 
 static void memory(Emitter *e, const Operation *op)
@@ -344,6 +411,11 @@ static void incoming_parameters(Emitter *e)
     const Target *t = e->target;
     const Function *f = e->function;
     unsigned a, word = 0;
+    if (byval_indirect(t, f->return_layout)) {
+        if (!t->argc)
+            fail(f->loc, "target lacks an aggregate return pointer register", t->name);
+        stack_store(e, f->loc, t->args[word++], e->return_slot, 0);
+    }
     for (a = 0; a < f->argc; ++a) {
         Byval b = f->def[a].byval;
         unsigned n = argument_words(t, b), i;
@@ -386,6 +458,10 @@ static void generate(Emitter *e, const Module *m)
             e->reserve = size;
     }
     e->frame = slot(e, f->definitions) + 8 * e->save_link;
+    if (f->return_layout.size) {
+        e->return_slot = e->frame;
+        e->frame += byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
+    }
     for (a = 0; a < f->argc; ++a) {
         Byval b = f->def[a].byval;
         if (!b.size || byval_indirect(t, b))
@@ -425,8 +501,7 @@ static void generate(Emitter *e, const Module *m)
                 call(e, op, m);
                 break;
             case RET:
-                if (f->result != VOID)
-                    read_value(e, &op->args[0], t->result);
+                return_value(e, op);
                 if (e->save_link)
                     stack_load(e, op->loc, t->link, slot(e, f->definitions));
                 if (e->frame)
@@ -501,7 +576,9 @@ static void generate(Emitter *e, const Module *m)
 void code_start(Code *code, const Target *target)
 {
     Location loc = {0};
-    Emitter e = {.code = code, .target = target};
+    Emitter e = {0};
+    e.code = code;
+    e.target = target;
     emit(&e, "call", loc, 0, 0);
     emit(&e, "exit.code", loc, 0, 0);
     emit(&e, "exit", loc, 0, 0);
@@ -510,7 +587,9 @@ void code_start(Code *code, const Target *target)
 
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to)
 {
-    Emitter e = {.code = code, .target = target};
+    Emitter e = {0};
+    e.code = code;
+    e.target = target;
     patch(&e, "call", loc, from, to, 0, 0);
 }
 
@@ -523,10 +602,12 @@ void code_bind_main(Code *code, const Target *target, const Function *main)
          main->def[1].byval.size)))
         fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", NULL);
     if (main->argc) {
-        Emitter e = {.code = code, .target = target};
+        Emitter e = {0};
         if (target->argc < 2)
             fail(loc, "executable entry requires two argument registers", target->name);
         /* Keep the return address set by _start's call to this trampoline. */
+        e.code = code;
+        e.target = target;
         entry = code->size;
         emit(&e, "entry.argc", loc, target->args[0], target->stack);
         emit(&e, "entry.argv", loc, target->args[1], target->stack);
@@ -537,7 +618,7 @@ void code_bind_main(Code *code, const Target *target, const Function *main)
 
 static void bind_syscall(Code *code, const Target *target, Function *f, Location loc)
 {
-    Emitter e = {.code = code, .target = target};
+    Emitter e = {0};
     unsigned arg;
     if (!f->declared || strcmp(f->name, "__ccx_syscall6"))
         return;
@@ -548,6 +629,8 @@ static void bind_syscall(Code *code, const Target *target, Function *f, Location
             fail(loc, "invalid runtime syscall signature", f->name);
     if (target->argc < f->argc)
         fail(loc, "runtime syscall requires seven argument registers", target->name);
+    e.code = code;
+    e.target = target;
     f->offset = code->size;
     emit(&e, "syscall.number", loc, target->args[6], 0);
     emit(&e, "syscall.enter", loc, 0, 0);
@@ -695,9 +778,11 @@ size_t code_data(Code *code, Storage storage, Location loc, const unsigned char 
 
 void compile(Code *code, Module *m, const Target *target, int executable, int relocatable)
 {
-    Emitter e = {.code = code, .target = target};
+    Emitter e = {0};
     unsigned i;
     int main_id = -1;
+    e.code = code;
+    e.target = target;
     if (!executable && !relocatable && m->global_count)
         fail((Location){0}, "raw code output does not include global storage; use ELF output", NULL);
     if (executable) {

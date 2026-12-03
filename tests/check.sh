@@ -497,6 +497,32 @@ fi
 grep -q 'target lacks an absolute data relocation' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+"$ccx" --emit=ir tests/aggregate_returns.c -o "$tmp/aggregate_returns.ir"
+grep -q 'call byval(16, 8) %[a-z0-9]*, @pair' "$tmp/aggregate_returns.ir"
+grep -q 'icall byval(3, 1)' "$tmp/aggregate_returns.ir"
+"$ccx" --emit=exe "$tmp/aggregate_returns.ir" -o "$tmp/aggregate_returns_from_ir"
+"$ccx" --emit=exe tests/aggregate_returns.c -o "$tmp/aggregate_returns"
+(printf '#define CALLER_ONLY 1\n'; cat tests/aggregate_returns.c) > "$tmp/aggregate_caller.c"
+(printf '#define CALLEE_ONLY 1\n'; cat tests/aggregate_returns.c) > "$tmp/aggregate_callee.c"
+"$ccx" --emit=obj "$tmp/aggregate_caller.c" -o "$tmp/aggregate_caller.o"
+"$ccx" --emit=obj "$tmp/aggregate_callee.c" -o "$tmp/aggregate_callee.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/aggregate_caller.o" "$tmp/aggregate_callee.o" -o "$tmp/aggregate_linked"
+
+cat > "$tmp/mismatched_aggregate.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @pair(%a: i32, %b: i32) -> ptr {
+entry:
+  ret 0
+}
+IR
+"$ccx" --emit=obj "$tmp/mismatched_aggregate.ir" -o "$tmp/mismatched_aggregate.o"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/aggregate_caller.o" "$tmp/mismatched_aggregate.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'incompatible linked function signatures: pair' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 "$ccx" --emit=ir tests/byval.c -o "$tmp/byval.ir"
 grep -q 'byval(12, 4)' "$tmp/byval.ir"
 grep -q 'icall i32 .*byval(2, 1)' "$tmp/byval.ir"
@@ -695,6 +721,9 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/data_reloc_reversed"
     run_target "$tmp/data_reloc_direct"
     run_target "$tmp/byval"
+    run_target "$tmp/aggregate_returns"
+    run_target "$tmp/aggregate_returns_from_ir"
+    run_target "$tmp/aggregate_linked"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"
     run_target "$tmp/runtime_bootstrap"
