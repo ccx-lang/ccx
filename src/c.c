@@ -987,15 +987,11 @@ static int character_constant(Parser *p)
     return (int)value;
 }
 
-static Expr string_literal(Frontend *c)
+static unsigned char *string_bytes(Parser *p, unsigned *length)
 {
-    Parser *p = c->p;
     Location loc = p->loc;
-    unsigned size = 0, capacity = 0, index = c->module->global_count;
+    unsigned size = 0, capacity = 0;
     unsigned char *data = NULL;
-    Global *g;
-    if (index == MAX_GLOBALS)
-        fail(loc, "too many global objects for string literal", NULL);
     do {
         const unsigned char *s = (const unsigned char *)p->token_start + 1;
         const unsigned char *end = s + p->token_size - 2;
@@ -1009,10 +1005,23 @@ static Expr string_literal(Frontend *c)
             data[size++] = (unsigned char)literal_byte(&s, end, p->loc);
         }
         next(p);
-    } while (is(c, "\""));
+    } while (!strcmp(p->text, "\""));
     if (!data)
         data = host_resize(NULL, 1);
     data[size++] = 0;
+    *length = size;
+    return data;
+}
+
+static Expr string_literal(Frontend *c)
+{
+    Location loc = c->p->loc;
+    unsigned size, index = c->module->global_count;
+    unsigned char *data;
+    Global *g;
+    if (index == MAX_GLOBALS)
+        fail(loc, "too many global objects for string literal", NULL);
+    data = string_bytes(c->p, &size);
     g = &c->module->globals[c->module->global_count++];
     memset(g, 0, sizeof *g);
     strcpy(g->name, "ccx.string.");
@@ -1846,9 +1855,90 @@ static int zero_list(Parser *p)
     return 1;
 }
 
+static unsigned char *array_string(Frontend *c, Parser *p, CType type, unsigned *length)
+{
+    Parser look = *p;
+    int braced = take(&look, "{");
+    unsigned char *data;
+    unsigned bound = c->types[type].extent;
+    if (!character_type(c, array_element(c, type)) || strcmp(look.text, "\""))
+        return NULL;
+    data = string_bytes(&look, length);
+    if (bound && *length - 1 > bound)
+        fail(p->loc, "string initializer exceeds array bound", NULL);
+    if (braced) {
+        take(&look, ",");
+        expect(&look, "}");
+    }
+    *p = look;
+    return data;
+}
+
+static unsigned initializer_elements(Parser *p, Location loc)
+{
+    unsigned depth = 0, count = 0;
+    int element = 0;
+    expect(p, "{");
+    while (p->text[0]) {
+        if (!depth && take(p, "}")) {
+            count += element;
+            if (!count)
+                fail(loc, "empty initializer cannot determine array size", NULL);
+            return count;
+        }
+        if (!depth && take(p, ",")) {
+            if (!element)
+                fail(p->loc, "missing array initializer element", NULL);
+            count++;
+            element = 0;
+            continue;
+        }
+        if (!strcmp(p->text, "{") || !strcmp(p->text, "(") || !strcmp(p->text, "["))
+            depth++;
+        else if (!strcmp(p->text, "}") || !strcmp(p->text, ")") || !strcmp(p->text, "]")) {
+            if (!depth)
+                fail(p->loc, "invalid array initializer", NULL);
+            depth--;
+        }
+        element = 1;
+        next(p);
+    }
+    fail(loc, "unterminated array initializer", NULL);
+}
+
+static CType complete_array(Frontend *c, CType type, Location loc)
+{
+    CTypeInfo info = c->types[type];
+    Parser look;
+    unsigned count;
+    unsigned char *data;
+    if (info.kind != C_ARRAY || info.extent)
+        return type;
+    look = *c->p;
+    data = array_string(c, &look, type, &count);
+    if (data)
+        host_resize(data, 0);
+    else
+        count = initializer_elements(&look, loc);
+    return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
+}
+
 static void initialize(Frontend *c, Expr dest, Location loc)
 {
     Parser *p = c->p;
+    if (kind(c, dest.type) == C_ARRAY) {
+        unsigned size;
+        unsigned char *data = array_string(c, p, dest.type, &size);
+        if (data) {
+            unsigned i;
+            for (i = 0; i < c->types[dest.type].extent; ++i) {
+                Expr element = array_object(c, dest, i, loc);
+                store(c, element, integer(loc, i < size ? data[i] : 0), loc);
+            }
+            host_resize(data, 0);
+            return;
+        }
+    }
     if (!take(p, "{")) {
         if (kind(c, dest.type) == C_ARRAY)
             fail(loc, "array initializer requires braces", NULL);
@@ -1971,10 +2061,14 @@ static void declaration(Frontend *c, unsigned scope)
             entry->global_index = (int)index;
             global_declaration(c, symbol, type, 0, 1, loc);
         } else {
-            Expr dest = object(c, type, loc);
-            local(c, name_text, dest, 0, scope, loc);
-            if (take(c->p, "="))
+            int initialized = take(c->p, "=");
+            CType allocation = initialized ? complete_array(c, type, loc) : type;
+            Expr dest = object(c, allocation, loc);
+            Local *entry = local(c, name_text, dest, 0, scope, loc);
+            entry->object.type = type;
+            if (initialized)
                 initialize(c, dest, loc);
+            entry->object.type = allocation;
         }
     } while (take(c->p, ","));
     expect(c->p, ";");
@@ -2277,7 +2371,18 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
 static void global_init(Frontend *c, CType type, unsigned char *bytes, Location loc)
 {
     Parser *p = c->p;
-    int braced = take(p, "{");
+    int braced;
+    if (kind(c, type) == C_ARRAY) {
+        unsigned size;
+        unsigned char *data = array_string(c, p, type, &size);
+        if (data) {
+            unsigned bound = c->types[type].extent;
+            memcpy(bytes, data, size <= bound ? size : bound);
+            host_resize(data, 0);
+            return;
+        }
+    }
+    braced = take(p, "{");
     if (kind(c, type) == C_ARRAY) {
         CType elem = array_element(c, type);
         unsigned alignment, step = layout(c, elem, &alignment, loc);
@@ -2336,10 +2441,14 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
                                Location loc)
 {
     Module *m = c->module;
-    unsigned alignment, size = layout(c, type, &alignment, loc);
+    unsigned alignment, size;
+    CType declared_type = type;
     int index = ir_global(m, id);
     int initialized = take(c->p, "=");
     Global *g;
+    if (initialized)
+        type = complete_array(c, type, loc);
+    size = layout(c, type, &alignment, loc);
     if (!strcmp(id, "_start"))
         fail(loc, "symbol reserved by executable startup", id);
     if (ir_function(m, id) >= 0)
@@ -2356,7 +2465,7 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
         g->declared = 1;
         g->internal = internal;
         g->storage = readonly_object(c, type) ? RODATA : BSS;
-        c->global_types[index] = type;
+        c->global_types[index] = declared_type;
     } else {
         g = &m->globals[index];
         if (c->global_types[index] != type)
@@ -2377,6 +2486,7 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
     }
     if (initialized || !external)
         g->declared = 0;
+    c->global_types[index] = type;
 }
 
 static void external(Frontend *c)

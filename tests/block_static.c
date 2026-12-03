@@ -6,7 +6,7 @@ static int tick(void)
 
 static int alternate(void)
 {
-    static const int count[2] = {20, 21};
+    static const int count[] = {20, 21};
     return count[1];
 }
 

@@ -377,6 +377,20 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=exe tests/arrays.c -o "$tmp/arrays"
 "$ccx" --emit=exe "$tmp/arrays.ir" -o "$tmp/arrays_from_ir"
 cmp "$tmp/arrays" "$tmp/arrays_from_ir"
+"$ccx" --emit=ir tests/array_initializers.c -o "$tmp/array_initializers.ir"
+"$ccx" --emit=exe tests/array_initializers.c -o "$tmp/array_initializers"
+"$ccx" --emit=exe "$tmp/array_initializers.ir" -o "$tmp/array_initializers_from_ir"
+printf 'char bad[1] = "long";\n' > "$tmp/bad_string_array.c"
+if "$ccx" --emit=obj "$tmp/bad_string_array.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'string initializer exceeds array bound' "$tmp/error"
+printf 'int bad[] = { sizeof bad };\n' > "$tmp/incomplete_array.c"
+if "$ccx" --emit=obj "$tmp/incomplete_array.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'incomplete array or object size exceeds limit' "$tmp/error"
+test ! -e "$tmp/rejected"
 "$ccx" --emit=ir tests/bitwise.c -o "$tmp/bitwise.ir"
 "$ccx" --emit=exe tests/bitwise.c -o "$tmp/bitwise"
 "$ccx" --emit=exe "$tmp/bitwise.ir" -o "$tmp/bitwise_from_ir"
@@ -634,6 +648,8 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/signed_char"
     run_target "$tmp/includes_test"
     run_target "$tmp/arrays"
+    run_target "$tmp/array_initializers"
+    run_target "$tmp/array_initializers_from_ir"
     run_target "$tmp/bitwise"
     run_target "$tmp/switch"
     run_target "$tmp/switch_from_ir"
