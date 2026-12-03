@@ -4,6 +4,7 @@ endian little;
 elf 243 0;
 reloc.call 17;
 stack 2 16;
+layout 4 8 8;
 args 10 11 12 13 14 15 16 17;
 result 10;
 link 1;
@@ -20,6 +21,11 @@ insn mul 0x02000033 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn mulw 0x0200003b (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn ld 0x3003 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn sd 0x3023 (u 5 0, u 5 0, s 12 0) { 20 5 0 0; 15 5 1 0; 7 5 2 0; 25 7 2 5; }
+insn lw 0x2003 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
+insn sw 0x2023 (u 5 0, u 5 0, s 12 0) { 20 5 0 0; 15 5 1 0; 7 5 2 0; 25 7 2 5; }
+insn slt 0x2033 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
+insn sltu 0x3033 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
+insn sltiu 0x3013 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn jal 0x6f (u 5 0, s 21 1) { 7 5 0 0; 21 10 1 1; 20 1 1 11; 12 8 1 12; 31 1 1 20; }
 insn jalr 0x67 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn beq 0x63 (u 5 0, u 5 0, s 13 1) { 15 5 0 0; 20 5 1 0; 8 4 2 1; 25 6 2 5; 7 1 2 11; 31 1 2 12; }
@@ -31,6 +37,17 @@ rule shift8 slli ($0, $0, 8);
 rule adjust addi (2, 2, $0);
 rule load ld ($0, 2, $1);
 rule store sd ($0, 2, $1);
+rule stack.addr addi ($0, 2, $1);
+rule mem.load.i32 lw ($0, $1, 0);
+rule mem.load.i64 ld ($0, $1, 0);
+rule mem.store.i32 sw ($0, $1, 0);
+rule mem.store.i64 sd ($0, $1, 0);
+rule trunc.i32 addiw ($0, $0, 0);
+rule sext.i64 addiw ($0, $0, 0);
+rule cmp.diff sub ($0, $0, $1);
+rule cmp.eqz sltiu ($0, $0, 1);
+rule cmp.nz sltu ($0, 0, $0);
+rule cmp.lt.s slt ($0, $0, $1);
 rule return jalr (0, 1, 0);
 rule call jal (1, $0);
 rule jump jal (0, $0);

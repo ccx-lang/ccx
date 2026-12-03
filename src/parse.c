@@ -28,9 +28,19 @@ void next(Parser *p)
     size_t size;
     for (;;) {
         char c = *p->cursor;
-        if (c == '#' || (c == '/' && p->cursor[1] == '/')) {
+        if ((!p->c_mode && c == '#') || (c == '/' && p->cursor[1] == '/')) {
             while (*p->cursor && *p->cursor != '\n')
                 advance(p);
+        } else if (p->c_mode && c == '/' && p->cursor[1] == '*') {
+            Location loc = {p->loc.path, p->line, p->column};
+            advance(p);
+            advance(p);
+            while (*p->cursor && (*p->cursor != '*' || p->cursor[1] != '/'))
+                advance(p);
+            if (!*p->cursor)
+                fail(loc, "unterminated comment", NULL);
+            advance(p);
+            advance(p);
         } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
             advance(p);
         } else {
@@ -45,11 +55,16 @@ void next(Parser *p)
         return;
     }
     advance(p);
-    if (*start == '-' && *p->cursor == '>') {
+    if ((*start == '-' && *p->cursor == '>') ||
+        (p->c_mode && ((*start == ':' && *p->cursor == ':') ||
+        (*p->cursor == '=' && strchr("=!<>+-", *start)) ||
+        ((*start == '&' || *start == '|') && *p->cursor == *start)))) {
         advance(p);
-    } else if (letter(*start) || digit(*start) || (*start == '-' && digit(*p->cursor))) {
+    } else if (letter(*start) || digit(*start) ||
+               (!p->c_mode && *start == '-' && digit(*p->cursor))) {
         while (letter(*p->cursor) || digit(*p->cursor) ||
-               *p->cursor == '.' || (*p->cursor == '-' && p->cursor[1] != '>'))
+               (!p->c_mode && (*p->cursor == '.' ||
+                (*p->cursor == '-' && p->cursor[1] != '>'))))
             advance(p);
     }
     size = (size_t)(p->cursor - start);
@@ -59,13 +74,24 @@ void next(Parser *p)
     p->text[size] = '\0';
 }
 
-void parser_init(Parser *p, const char *path, const char *source)
+static void init(Parser *p, const char *path, const char *source, int c_mode)
 {
     p->loc.path = path;
     p->cursor = source;
     p->line = 1;
     p->column = 1;
+    p->c_mode = c_mode;
     next(p);
+}
+
+void parser_init(Parser *p, const char *path, const char *source)
+{
+    init(p, path, source, 0);
+}
+
+void c_parser_init(Parser *p, const char *path, const char *source)
+{
+    init(p, path, source, 1);
 }
 
 int take(Parser *p, const char *text)

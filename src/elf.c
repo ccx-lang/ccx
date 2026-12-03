@@ -4,6 +4,7 @@
 
 enum {
     ELF_HEADER = 64, PROGRAM_HEADER = 56, SECTION_HEADER = 64, SYMBOL = 24, RELA = 24,
+    TYPE_BYTES = 2 + MAX_ARGS, FN_TYPES = TYPE_BYTES + 8,
     LOAD_ADDRESS = 0x10000, PAGE = 4096, OBJECT_TEXT = 64, EXE_TEXT = 256,
     TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, RELATEXT, PROFILE, TYPES
 };
@@ -35,13 +36,15 @@ static void symbol(unsigned char *p, size_t name, unsigned binding_and_type,
     put_le(p + 16, size, 8);
 }
 
-static uint64_t signature(const Function *f)
+static void signature(unsigned char out[FN_TYPES], const Function *f)
 {
-    uint64_t value = f->argc | (uint64_t)(f->result == I64) << 6;
     unsigned i;
+    memset(out, 0, FN_TYPES);
+    out[0] = (unsigned char)f->argc;
+    out[1] = (unsigned char)f->result;
     for (i = 0; i < f->argc; ++i)
-        value |= (uint64_t)(f->def[i].type == I64) << (7 + i);
-    return value;
+        out[2 + i] = (unsigned char)f->def[i].type;
+    put_le(out + TYPE_BYTES, f->abi_shape, 8);
 }
 
 void elf_write(const char *path, const Target *target, const Module *module,
@@ -59,7 +62,7 @@ void elf_write(const char *path, const Target *target, const Module *module,
     size_t shstrtab, rela, profile, types, shoff, image_size;
     size_t rela_size = executable ? 0 : code->fix_count * RELA;
     size_t profile_size = executable ? 0 : strlen(target->name) + 1;
-    size_t type_size = executable ? 0 : module->count * 8;
+    size_t type_size = executable ? 0 : module->count * FN_TYPES;
     unsigned sections = executable ? RELATEXT : TYPES + 1;
     unsigned char *image, *table;
 
@@ -77,7 +80,7 @@ void elf_write(const char *path, const Target *target, const Module *module,
     rela = align8(shstrtab + sizeof section_names);
     profile = rela + rela_size;
     types = align8(profile + profile_size);
-    shoff = types + type_size;
+    shoff = align8(types + type_size);
     image_size = shoff + sections * SECTION_HEADER;
     image = host_resize(NULL, image_size);
     memset(image, 0, image_size);
@@ -123,9 +126,9 @@ void elf_write(const char *path, const Target *target, const Module *module,
         put_le(table + RELATEXT * SECTION_HEADER + 56, RELA, 8);
         section(table + PROFILE * SECTION_HEADER, 44, 1, 0, 0, profile, profile_size, 1);
         memcpy(image + profile, target->name, profile_size);
-        section(table + TYPES * SECTION_HEADER, 56, 1, 0, 0, types, type_size, 8);
+        section(table + TYPES * SECTION_HEADER, 56, 1, 0, 0, types, type_size, 1);
         for (i = 0; i < module->count; ++i)
-            put_le(image + types + i * 8, signature(&module->functions[i]), 8);
+            signature(image + types + i * FN_TYPES, &module->functions[i]);
         for (i = 0; i < code->fix_count; ++i) {
             unsigned char *r = image + rela + i * RELA;
             const Fixup *fix = &code->fixups[i];
@@ -200,19 +203,29 @@ static const char *symbol_name(Span strings, uint64_t offset, Location loc)
 }
 
 static unsigned register_symbol(Module *module, const char *name, Location loc,
-                                int declared, size_t offset, size_t size, uint64_t type)
+                                int declared, size_t offset, size_t size,
+                                const unsigned char type[FN_TYPES])
 {
     int id = ir_function(module, name);
     Function *f;
-    unsigned i, argc = (unsigned)(type & 63);
-    if (argc > MAX_ARGS || type >> (7 + argc))
+    unsigned i, argc = type[0];
+    uint64_t shape = get_le(type + TYPE_BYTES, 8);
+    if (argc > MAX_ARGS || type[1] > VOID || shape > INT64_MAX)
         fail(loc, "malformed linked function signature", name);
+    for (i = 0; i < MAX_ARGS; ++i)
+        if (i < argc ? type[2 + i] >= VOID : type[2 + i] != 0)
+            fail(loc, "malformed linked parameter type", name);
     if (!strcmp(name, "_start"))
         fail(loc, "symbol reserved by executable startup", name);
     if (id >= 0) {
+        unsigned char previous[FN_TYPES];
         f = &module->functions[id];
-        if (signature(f) != type)
+        signature(previous, f);
+        if (memcmp(previous, type, TYPE_BYTES) ||
+            (f->abi_shape && shape && f->abi_shape != shape))
             fail(loc, "incompatible linked function signatures", name);
+        if (shape)
+            f->abi_shape = shape;
         if (declared)
             return (unsigned)id;
         if (!f->declared)
@@ -225,9 +238,11 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
         strcpy(f->name, name);
     }
     f->argc = argc;
-    f->result = (type >> 6) & 1 ? I64 : I32;
+    f->result = (Type)type[1];
+    if (shape)
+        f->abi_shape = shape;
     for (i = 0; i < argc; ++i)
-        f->def[i].type = (type >> (7 + i)) & 1 ? I64 : I32;
+        f->def[i].type = (Type)type[2 + i];
     f->loc = loc;
     f->declared = declared;
     f->offset = offset;
@@ -265,7 +280,7 @@ static void link_object(const Target *target, Module *module, Code *code,
     if (get_le(section_meta + 40, 4) != STRTAB || get_le(section_meta + 44, 4) != 2 ||
         get_le(section_meta + 56, 8) != SYMBOL ||
         syms.size < 2 * SYMBOL || syms.size > (MAX_FUNCS + 2) * SYMBOL || syms.size % SYMBOL ||
-        types.size != (syms.size / SYMBOL - 2) * 8)
+        types.size != (syms.size / SYMBOL - 2) * FN_TYPES)
         fail(loc, "invalid ELF symbol table", NULL);
     section_meta = section_header(table, RELATEXT);
     if (get_le(section_meta + 40, 4) != SYMTAB || get_le(section_meta + 44, 4) != TEXT ||
@@ -287,7 +302,7 @@ static void link_object(const Target *target, Module *module, Code *code,
             fail(loc, "unsupported or malformed ELF function symbol", name);
         ids[i / SYMBOL - 2] =
             register_symbol(module, name, loc, !kind, start + (size_t)offset, (size_t)size,
-                            get_le(types.bytes + (i / SYMBOL - 2) * 8, 8));
+                            types.bytes + (i / SYMBOL - 2) * FN_TYPES);
     }
     for (i = 0; i < relocs.size; i += RELA) {
         const unsigned char *r = relocs.bytes + i;
@@ -322,7 +337,7 @@ void elf_link(const Target *target, Module *symbols, Code *code,
     main_id = ir_function(symbols, "main");
     if (main_id < 0 || symbols->functions[main_id].declared)
         fail((Location){0}, "missing main definition", NULL);
-    if (signature(&symbols->functions[main_id]))
+    if (symbols->functions[main_id].argc || symbols->functions[main_id].result != I32)
         fail(symbols->functions[main_id].loc, "executable entry requires main() -> i32", NULL);
     code_patch_call(code, target, (Location){0}, 0, symbols->functions[main_id].offset);
     for (i = 0; i < code->fix_count; ++i) {

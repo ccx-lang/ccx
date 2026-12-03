@@ -172,16 +172,20 @@ isa rv64im schema 1 {
 
 ## 交付顺序与验收
 
-现有宿主版支持 RV64 的整数 IR、函数调用、块参数、分支及静态 ELF。文本 IR 以 `extern @name(%arg: i32) -> i32;` 声明其他对象提供的函数。对象输出记录 `R_RISCV_JAL` 调用重定位及函数签名，内置链接器检查目标、签名、重复定义和未定义引用。可运行以下命令验证当前实现。
+现有宿主版支持 RV64 的整数与指针 IR、栈对象、内存读写、函数调用、块参数、分支及静态 ELF。文本 IR 以 `extern @name(%arg: i32) -> i32;` 声明其他对象提供的函数。对象输出记录 `R_RISCV_JAL` 调用重定位及函数签名，内置链接器检查目标、签名、重复定义和未定义引用。C 前端已经支持显式接收者、静态方法调用、字段组合、局部结构体、`const`、标量参数与返回值，以及基本控制流。C 和文本 IR 经过同一个验证器。
 
 ```sh
 make check
+./ccx --target=riscv64-linux-lp64 --emit=ir tests/members.c -o members.ir
+./ccx --input=ir --emit=exe members.ir -o members
 ./ccx --input=ir --emit=obj caller.ir -o caller.o
 ./ccx --input=ir --emit=obj callee.ir -o callee.o
 ./ccx --target=riscv64-linux-lp64 --emit=exe caller.o callee.o -o demo
 ```
 
-当前 IR 的函数参数与返回值使用 `i32` 或 `i64`，入口是 `main() -> i32`。全局数据地址、C 前端和后续阶段按下表推进。
+内存 IR 使用 `%p = alloc 8, 4` 定义字节大小及对齐，`%q = ptradd %p, 4` 计算字段地址，`store i32 %q, 42` 和 `%v = load i32 %q` 访问对象。参数可用 `i32`、`i64` 或 `ptr`，返回类型另外支持 `void`，可执行入口继续使用 `main() -> i32`。成员函数的 IR 签名附加 `abi` 形状标识，保留跨文件检查所需的 C 签名和接收者布局信息。
+
+预处理、全局数据及地址重定位、数组、函数指针与聚合体参数 ABI 仍待实现。当前前端适合构建下面第二阶段的成员函数用例。
 
 | 里程碑 | 成果和验收 |
 | --- | --- |

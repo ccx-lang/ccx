@@ -1,0 +1,1240 @@
+#include "ccx.h"
+
+#include <string.h>
+
+enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64 };
+typedef enum { C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD } CKind;
+typedef unsigned CType;
+
+typedef struct {
+    CKind kind;
+    unsigned ref;
+    int qualified;
+} CTypeInfo;
+
+typedef struct {
+    char name[NAME_SIZE];
+    CType type;
+    unsigned offset;
+    int method;
+} Member;
+
+typedef struct {
+    char name[NAME_SIZE];
+    unsigned count, size, alignment;
+    int complete;
+    Member members[C_MEMBERS];
+} Record;
+
+typedef struct {
+    CType result;
+    unsigned argc;
+    CType args[MAX_ARGS];
+} Prototype;
+
+typedef struct {
+    char name[NAME_SIZE];
+    CType type;
+} Parameter;
+
+typedef struct {
+    Prototype type;
+    Parameter params[MAX_ARGS];
+} Declarator;
+
+typedef struct {
+    CType type;
+    Value value;
+    int lvalue;
+} Expr;
+
+typedef struct {
+    char name[NAME_SIZE];
+    Expr object;
+} Local;
+
+typedef struct {
+    Parser *p;
+    Module *module;
+    const Target *target;
+    CTypeInfo types[C_TYPES];
+    unsigned type_count, record_count;
+    Record records[C_RECORDS];
+    Prototype prototypes[MAX_FUNCS];
+    Local locals[MAX_VALUES];
+    unsigned local_count;
+    Function *fn;
+    Prototype *proto;
+    int block;
+} Frontend;
+
+static int is(Frontend *c, const char *token)
+{
+    return !strcmp(c->p->text, token);
+}
+
+static CType intern(Frontend *c, CKind kind, unsigned ref, int qualified)
+{
+    unsigned i;
+    for (i = 0; i < c->type_count; ++i) {
+        CTypeInfo t = c->types[i];
+        if (t.kind == kind && t.ref == ref && t.qualified == qualified)
+            return i;
+    }
+    if (i == C_TYPES)
+        fail(c->p->loc, "too many C types", NULL);
+    c->types[c->type_count++] = (CTypeInfo){kind, ref, qualified};
+    return i;
+}
+
+static CType scalar(Frontend *c, CKind kind)
+{
+    return intern(c, kind, 0, 0);
+}
+
+static CKind kind(Frontend *c, CType type)
+{
+    return c->types[type].kind;
+}
+
+static CType qualification(Frontend *c, CType type, int qualified)
+{
+    CTypeInfo t = c->types[type];
+    return intern(c, t.kind, t.ref, qualified);
+}
+
+static CType pointer(Frontend *c, CType type)
+{
+    return intern(c, C_POINTER, type, 0);
+}
+
+static CType pointed(Frontend *c, CType type, Location loc)
+{
+    if (kind(c, type) != C_POINTER)
+        fail(loc, "expected pointer operand", NULL);
+    return c->types[type].ref;
+}
+
+static Type lower_type(Frontend *c, CType type, Location loc)
+{
+    switch (kind(c, type)) {
+    case C_INT: return I32;
+    case C_LONG: return I64;
+    case C_POINTER: return PTR;
+    case C_VOID: return VOID;
+    case C_RECORD: fail(loc, "aggregate parameter or return is not supported", NULL);
+    }
+    fail(loc, "unrecognized C type", NULL);
+}
+
+static unsigned rounded(unsigned size, unsigned alignment)
+{
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+
+static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location loc)
+{
+    const Target *target = c->target;
+    Record *r;
+    switch (kind(c, type)) {
+    case C_INT: *alignment = target->int_align; return 4;
+    case C_LONG: *alignment = target->long_align; return 8;
+    case C_POINTER: *alignment = target->ptr_align; return 8;
+    case C_RECORD:
+        r = &c->records[c->types[type].ref];
+        if (!r->complete)
+            fail(loc, "incomplete structure type", r->name);
+        *alignment = r->alignment;
+        return r->size;
+    case C_VOID:
+        fail(loc, "object cannot have void type", NULL);
+    }
+    fail(loc, "unrecognized object type", NULL);
+}
+
+static int tag_id(Frontend *c, const char *tag)
+{
+    unsigned i;
+    for (i = 0; i < c->record_count; ++i)
+        if (!strcmp(c->records[i].name, tag))
+            return (int)i;
+    return -1;
+}
+
+static Member *member(Record *r, const char *name)
+{
+    unsigned i;
+    for (i = 0; i < r->count; ++i)
+        if (!strcmp(r->members[i].name, name))
+            return &r->members[i];
+    return NULL;
+}
+
+static void decimal(char *out, unsigned value)
+{
+    char digits[16];
+    unsigned n = 0;
+    do {
+        digits[n++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (n)
+        *out++ = digits[--n];
+    *out = 0;
+}
+
+static void numbered(char out[NAME_SIZE], char prefix, unsigned n)
+{
+    out[0] = prefix;
+    decimal(out + 1, n);
+}
+
+static void method_name(char out[NAME_SIZE], const char *tag, const char *name, Location loc)
+{
+    char tag_size[16], name_size[16];
+    decimal(tag_size, (unsigned)strlen(tag));
+    decimal(name_size, (unsigned)strlen(name));
+    if (sizeof "__ccx_m_" + 3 + strlen(tag_size) + strlen(tag) +
+        strlen(name_size) + strlen(name) > NAME_SIZE)
+        fail(loc, "method symbol is too long", name);
+    strcpy(out, "__ccx_m_");
+    strcat(out, tag_size);
+    strcat(out, "_");
+    strcat(out, tag);
+    strcat(out, "_");
+    strcat(out, name_size);
+    strcat(out, "_");
+    strcat(out, name);
+}
+
+static int add_function(Frontend *c, Location loc, const char *symbol, const Prototype *sig)
+{
+    Function *f;
+    unsigned a;
+    int id = ir_function(c->module, symbol);
+    if (id >= 0) {
+        Prototype *previous = &c->prototypes[id];
+        if (previous->result != sig->result || previous->argc != sig->argc)
+            fail(loc, "incompatible function declaration", symbol);
+        for (a = 0; a < sig->argc; ++a)
+            if (previous->args[a] != sig->args[a])
+                fail(loc, "incompatible function parameter type", symbol);
+        return id;
+    }
+    if (c->module->count == MAX_FUNCS)
+        fail(loc, "too many functions", NULL);
+    id = (int)c->module->count++;
+    c->prototypes[id] = *sig;
+    f = &c->module->functions[id];
+    f->loc = loc;
+    f->declared = 1;
+    f->argc = sig->argc;
+    f->result = lower_type(c, sig->result, loc);
+    strcpy(f->name, symbol);
+    for (a = 0; a < sig->argc; ++a) {
+        char id_name[NAME_SIZE];
+        numbered(id_name, 'a', a);
+        ir_define(f, loc, id_name, lower_type(c, sig->args[a], loc), -1, -1);
+    }
+    return id;
+}
+
+static CType base_type(Frontend *c, int file_scope);
+
+static CType declarator_type(Frontend *c, CType type)
+{
+    while (take(c->p, "*")) {
+        type = pointer(c, type);
+        if (take(c->p, "const"))
+            type = qualification(c, type, 1);
+    }
+    return type;
+}
+
+static int identifier(const char *s)
+{
+    char ch = *s;
+    return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+static void parameter_list(Frontend *c, Declarator *d, CType result)
+{
+    Parser *p = c->p;
+    memset(d, 0, sizeof *d);
+    d->type.result = qualification(c, result, 0);
+    expect(p, "(");
+    if (take(p, ")"))
+        return;
+    do {
+        CType t = declarator_type(c, base_type(c, 0));
+        unsigned a = d->type.argc;
+        if (kind(c, t) == C_VOID) {
+            if (a == 0 && take(p, ")"))
+                return;
+            fail(p->loc, "void must be the only parameter", NULL);
+        }
+        if (a == MAX_ARGS)
+            fail(p->loc, "too many C parameters", NULL);
+        d->params[a].type = t;
+        if (identifier(p->text))
+            name(p, d->params[a].name);
+        d->type.args[a] = qualification(c, t, 0);
+        d->type.argc++;
+    } while (take(p, ","));
+    expect(p, ")");
+}
+
+static void record_body(Frontend *c, Record *r, unsigned index)
+{
+    Parser *p = c->p;
+    unsigned size = 0, align = 1, data_members = 0;
+    if (r->complete || r->count)
+        fail(p->loc, "duplicate structure definition", r->name);
+    while (!take(p, "}")) {
+        Location loc = p->loc;
+        CType base = base_type(c, 0);
+        do {
+            Member *m;
+            char id[NAME_SIZE];
+            CType type = declarator_type(c, base);
+            name(p, id);
+            if (member(r, id))
+                fail(loc, "duplicate structure member", id);
+            if (r->count == C_MEMBERS)
+                fail(loc, "too many structure members", r->name);
+            m = &r->members[r->count++];
+            strcpy(m->name, id);
+            m->type = type;
+            m->method = -1;
+            if (is(c, "(")) {
+                Declarator decl;
+                char symbol[NAME_SIZE];
+                CType receiver;
+                parameter_list(c, &decl, type);
+                if (!decl.type.argc)
+                    fail(loc, "method requires an explicit receiver", id);
+                receiver = pointed(c, decl.type.args[0], loc);
+                if (kind(c, receiver) != C_RECORD || c->types[receiver].ref != index)
+                    fail(loc, "method receiver must point to its structure", id);
+                method_name(symbol, r->name, id, loc);
+                m->method = add_function(c, loc, symbol, &decl.type);
+            } else {
+                unsigned field_align, field_size = layout(c, type, &field_align, loc);
+                m->offset = rounded(size, field_align);
+                size = m->offset + field_size;
+                if (field_align > align)
+                    align = field_align;
+                data_members++;
+                if (size > 4096)
+                    fail(loc, "structure exceeds object size limit", r->name);
+            }
+        } while (take(p, ","));
+        expect(p, ";");
+    }
+    if (!data_members)
+        fail(p->loc, "structure requires at least one data member", r->name);
+    r->size = rounded(size, align);
+    r->alignment = align;
+    r->complete = 1;
+}
+
+static CType base_type(Frontend *c, int file_scope)
+{
+    Parser *p = c->p;
+    int qualified = take(p, "const");
+    CKind base;
+    unsigned ref = 0;
+    if (take(p, "int")) {
+        base = C_INT;
+    } else if (take(p, "long")) {
+        take(p, "int");
+        base = C_LONG;
+    } else if (take(p, "void")) {
+        base = C_VOID;
+    } else if (take(p, "struct")) {
+        char tag[NAME_SIZE];
+        int index;
+        name(p, tag);
+        index = tag_id(c, tag);
+        if (index < 0) {
+            if (c->record_count == C_RECORDS)
+                fail(p->loc, "too many structure types", tag);
+            index = (int)c->record_count++;
+            strcpy(c->records[index].name, tag);
+        }
+        if (take(p, "{")) {
+            if (!file_scope)
+                fail(p->loc, "structure definitions must be at file scope in this frontend", tag);
+            record_body(c, &c->records[index], (unsigned)index);
+        }
+        base = C_RECORD;
+        ref = (unsigned)index;
+    } else {
+        fail(p->loc, "expected C type", p->text);
+    }
+    if (take(p, "const"))
+        qualified = 1;
+    return intern(c, base, ref, qualified);
+}
+
+static Value named_value(Location loc, const char *name)
+{
+    Value v = {0};
+    v.loc = loc;
+    strcpy(v.name, name);
+    return v;
+}
+
+static Value integer(Location loc, int64_t n)
+{
+    Value v = {0};
+    v.loc = loc;
+    v.integer = n;
+    return v;
+}
+
+static Expr rvalue(CType type, Value value)
+{
+    return (Expr){type, value, 0};
+}
+
+static Operation *append(Frontend *c, Location loc, Kind k)
+{
+    if (c->block < 0)
+        fail(loc, "statement is unreachable in this frontend", NULL);
+    return ir_append(c->fn, loc, k);
+}
+
+static Value result(Frontend *c, Operation *op, Type type)
+{
+    char id[NAME_SIZE];
+    numbered(id, 'v', c->fn->definitions);
+    op->result = ir_define(c->fn, op->loc, id, type, c->block, (int)c->fn->operations - 1);
+    return named_value(op->loc, id);
+}
+
+static Expr object(Frontend *c, CType type, Location loc)
+{
+    unsigned align, size = layout(c, type, &align, loc);
+    Operation *op = append(c, loc, ALLOC);
+    op->type = PTR;
+    op->size = size;
+    op->alignment = align;
+    return (Expr){type, result(c, op, PTR), 1};
+}
+
+static Value load(Frontend *c, Expr e, Location loc)
+{
+    Operation *op;
+    Type t = lower_type(c, e.type, loc);
+    if (t == VOID)
+        fail(loc, "void expression has no value", NULL);
+    if (!e.lvalue)
+        return e.value;
+    op = append(c, loc, LOAD);
+    op->type = t;
+    op->args[0] = e.value;
+    return result(c, op, t);
+}
+
+static void store(Frontend *c, Expr dest, Value value, Location loc)
+{
+    Operation *op = append(c, loc, STORE);
+    op->type = lower_type(c, dest.type, loc);
+    op->args[0] = dest.value;
+    op->args[1] = value;
+}
+
+static Expr field_object(Frontend *c, Expr parent, const Member *m, Location loc)
+{
+    CType t = m->type;
+    Value addr = parent.value;
+    if (c->types[parent.type].qualified)
+        t = qualification(c, t, 1);
+    if (m->offset) {
+        Operation *op = append(c, loc, PTRADD);
+        op->type = PTR;
+        strcpy(op->name, "add.wrap.i64");
+        op->args[0] = addr;
+        op->args[1] = integer(loc, m->offset);
+        addr = result(c, op, PTR);
+    }
+    return (Expr){t, addr, parent.lvalue};
+}
+
+static int integer_type(Frontend *c, CType t)
+{
+    return kind(c, t) == C_INT || kind(c, t) == C_LONG;
+}
+
+static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
+{
+    CType from = qualification(c, expr.type, 0);
+    dest = qualification(c, dest, 0);
+    if (from == dest)
+        return load(c, expr, loc);
+    if (integer_type(c, from) && integer_type(c, dest)) {
+        Value v = load(c, expr, loc);
+        Type t = lower_type(c, dest, loc);
+        Operation *op = append(c, loc, CAST);
+        op->type = t;
+        op->args[0] = v;
+        return result(c, op, t);
+    }
+    if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER) {
+        CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
+        if ((!c->types[a].qualified || c->types[b].qualified) &&
+            (qualification(c, a, 0) == qualification(c, b, 0) ||
+             kind(c, a) == C_VOID || kind(c, b) == C_VOID))
+            return load(c, expr, loc);
+    }
+    if (kind(c, dest) == C_POINTER && integer_type(c, from) &&
+        !expr.lvalue && !expr.value.name[0] && !expr.value.integer)
+        return expr.value;
+    fail(loc, "incompatible C types or discarded const qualifier", NULL);
+}
+
+static unsigned block_new(Frontend *c, Location loc)
+{
+    Block *b;
+    unsigned i = c->fn->blocks;
+    if (i == MAX_BLOCKS)
+        fail(loc, "too many C control-flow blocks", NULL);
+    c->fn->blocks++;
+    b = &c->fn->block[i];
+    b->loc = loc;
+    numbered(b->name, 'b', i);
+    return i;
+}
+
+static void block_enter(Frontend *c, unsigned id)
+{
+    c->block = (int)id;
+    c->fn->block[id].first = c->fn->operations;
+}
+
+static void block_end(Frontend *c)
+{
+    c->fn->block[c->block].end = c->fn->operations;
+    c->block = -1;
+}
+
+static Operation *jump(Frontend *c, unsigned id, Location loc)
+{
+    Operation *op = append(c, loc, BR);
+    strcpy(op->edges[0].label, c->fn->block[id].name);
+    block_end(c);
+    return op;
+}
+
+static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, Location loc)
+{
+    Value truth = load(c, test, loc);
+    Operation *op = append(c, loc, CBR);
+    op->type = lower_type(c, test.type, loc);
+    op->args[0] = truth;
+    strcpy(op->edges[0].label, c->fn->block[yes].name);
+    strcpy(op->edges[1].label, c->fn->block[no].name);
+    block_end(c);
+}
+
+static Expr assignment(Frontend *c);
+static Expr expression(Frontend *c);
+
+static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc)
+{
+    Parser *p = c->p;
+    Prototype *sig = &c->prototypes[id];
+    Value args[MAX_ARGS];
+    unsigned a = 0;
+    Operation *op;
+    Type t;
+    if (receiver)
+        args[a++] = convert(c, *receiver, sig->args[0], loc);
+    expect(p, "(");
+    if (!take(p, ")")) {
+        do {
+            Expr actual;
+            if (a == sig->argc)
+                fail(p->loc, "too many function arguments", c->module->functions[id].name);
+            actual = assignment(c);
+            args[a] = convert(c, actual, sig->args[a], loc);
+            a++;
+        } while (take(p, ","));
+        expect(p, ")");
+    }
+    if (a != sig->argc)
+        fail(loc, "too few function arguments", c->module->functions[id].name);
+    t = lower_type(c, sig->result, loc);
+    op = append(c, loc, CALL);
+    op->type = t;
+    op->argc = a;
+    strcpy(op->name, c->module->functions[id].name);
+    memcpy(op->args, args, a * sizeof *args);
+    return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
+}
+
+static Expr primary(Frontend *c)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    if (take(p, "(")) {
+        Expr e = expression(c);
+        expect(p, ")");
+        return e;
+    }
+    if (identifier(p->text)) {
+        char id[NAME_SIZE];
+        unsigned i = c->local_count;
+        int f;
+        name(p, id);
+        while (i--)
+            if (!strcmp(c->locals[i].name, id))
+                return c->locals[i].object;
+        f = ir_function(c->module, id);
+        if (f >= 0 && is(c, "("))
+            return call_fn(c, (unsigned)f, NULL, loc);
+        fail(loc, "unknown C identifier", id);
+    }
+    if (p->text[0] >= '0' && p->text[0] <= '9') {
+        size_t length = strlen(p->text);
+        int is_long = p->text[length - 1] == 'l' || p->text[length - 1] == 'L';
+        int64_t n;
+        if (is_long)
+            p->text[length - 1] = 0;
+        n = number(p);
+        return rvalue(scalar(c, is_long || n > INT32_MAX ? C_LONG : C_INT), integer(loc, n));
+    }
+    fail(loc, "expected C expression", p->text);
+}
+
+static Expr postfix(Frontend *c)
+{
+    Expr base = primary(c);
+    Parser *p = c->p;
+    while (is(c, ".") || is(c, "->")) {
+        Location loc = p->loc;
+        int arrow = take(p, "->");
+        char id[NAME_SIZE];
+        Member *m;
+        Record *r;
+        if (arrow) {
+            CType inner = pointed(c, base.type, loc);
+            base = (Expr){inner, load(c, base, loc), 1};
+        } else {
+            expect(p, ".");
+        }
+        if (kind(c, base.type) != C_RECORD || !base.lvalue)
+            fail(loc, "member access requires an addressable structure", NULL);
+        name(p, id);
+        r = &c->records[c->types[base.type].ref];
+        if (!r->complete)
+            fail(loc, "incomplete structure type", r->name);
+        m = member(r, id);
+        if (!m)
+            fail(loc, "unknown structure member", id);
+        if (m->method >= 0) {
+            Expr receiver = rvalue(pointer(c, base.type), base.value);
+            if (!is(c, "("))
+                fail(loc, "method must be called", id);
+            base = call_fn(c, (unsigned)m->method, &receiver, loc);
+        } else {
+            base = field_object(c, base, m, loc);
+        }
+    }
+    return base;
+}
+
+static Expr compute(Frontend *c, Kind k, const char *name, CType t,
+                    Value a, Value b, Location loc)
+{
+    Operation *op = append(c, loc, k);
+    Type ir_type = lower_type(c, t, loc), out = k == COMPARE ? I32 : ir_type;
+    op->type = ir_type;
+    strcpy(op->name, name);
+    op->args[0] = a;
+    op->args[1] = b;
+    return rvalue(k == COMPARE ? scalar(c, C_INT) : t, result(c, op, out));
+}
+
+static Expr unary(Frontend *c)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    if (take(p, "sizeof")) {
+        CType t;
+        unsigned alignment, size;
+        expect(p, "(");
+        t = declarator_type(c, base_type(c, 0));
+        expect(p, ")");
+        size = layout(c, t, &alignment, loc);
+        return rvalue(scalar(c, C_LONG), integer(loc, size));
+    }
+    if (take(p, "&")) {
+        Expr e = unary(c);
+        if (!e.lvalue)
+            fail(loc, "address-of requires an lvalue", NULL);
+        return rvalue(pointer(c, e.type), e.value);
+    }
+    if (take(p, "*")) {
+        Expr e = unary(c);
+        CType t = pointed(c, e.type, loc);
+        return (Expr){t, load(c, e, loc), 1};
+    }
+    if (take(p, "!")) {
+        Expr e = unary(c);
+        return compute(c, COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+    }
+    if (is(c, "-") || is(c, "+")) {
+        int negate = take(p, "-");
+        Expr e;
+        Value v;
+        if (!negate)
+            expect(p, "+");
+        e = unary(c);
+        if (!integer_type(c, e.type))
+            fail(loc, "unary arithmetic requires an integer", NULL);
+        v = load(c, e, loc);
+        if (!negate)
+            return rvalue(e.type, v);
+        return compute(c, BINARY, kind(c, e.type) == C_INT ? "sub.wrap.i32" : "sub.wrap.i64",
+                       e.type, integer(loc, 0), v, loc);
+    }
+    return postfix(c);
+}
+
+static int precedence(const char *op)
+{
+    if (!strcmp(op, "||")) return 1;
+    if (!strcmp(op, "&&")) return 2;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 3;
+    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) return 4;
+    if (!strcmp(op, "+") || !strcmp(op, "-")) return 5;
+    if (!strcmp(op, "*")) return 6;
+    return 0;
+}
+
+static CType promoted(Frontend *c, CType a, CType b)
+{
+    return scalar(c, kind(c, a) == C_LONG || kind(c, b) == C_LONG ? C_LONG : C_INT);
+}
+
+static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, Location loc)
+{
+    CType t = promoted(c, left.type, right.type);
+    char opcode[NAME_SIZE];
+    Value a, b;
+    if (!integer_type(c, left.type) || !integer_type(c, right.type))
+        fail(loc, "arithmetic requires integer operands", symbol);
+    strcpy(opcode, *symbol == '+' ? "add.wrap." : *symbol == '-' ? "sub.wrap." : "mul.wrap.");
+    strcat(opcode, ir_type_name(lower_type(c, t, loc)));
+    a = convert(c, left, t, loc);
+    b = convert(c, right, t, loc);
+    return compute(c, BINARY, opcode, t, a, b, loc);
+}
+
+static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, Location loc)
+{
+    int equality = *symbol == '=' || *symbol == '!';
+    CType t;
+    Value a, b;
+    Expr answer;
+    if (integer_type(c, left.type) && integer_type(c, right.type))
+        t = promoted(c, left.type, right.type);
+    else if (equality && kind(c, left.type) == C_POINTER)
+        t = left.type;
+    else if (equality && kind(c, right.type) == C_POINTER)
+        t = right.type;
+    else
+        fail(loc, "unsupported comparison operand types", symbol);
+    a = convert(c, left, t, loc);
+    b = convert(c, right, t, loc);
+    if (equality)
+        return compute(c, COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
+    if (!strcmp(symbol, ">") || !strcmp(symbol, "<=")) {
+        Value saved = a;
+        a = b;
+        b = saved;
+    }
+    answer = compute(c, COMPARE, "lt.s", t, a, b, loc);
+    if (symbol[1] == '=')
+        answer = compute(c, COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
+    return answer;
+}
+
+static Expr merge(Frontend *c, unsigned id, CType type, Location loc)
+{
+    char value[NAME_SIZE];
+    Block *block = &c->fn->block[id];
+    numbered(value, 'v', c->fn->definitions);
+    block->argc = 1;
+    block->param_base = ir_define(c->fn, loc, value, lower_type(c, type, loc), (int)id, -1);
+    block_enter(c, id);
+    return rvalue(type, named_value(loc, value));
+}
+
+static void jump_value(Frontend *c, unsigned id, Value v, Location loc)
+{
+    Operation *op = jump(c, id, loc);
+    op->edges[0].argc = 1;
+    op->edges[0].args[0] = v;
+}
+
+static Expr binary_expr(Frontend *c, int minimum)
+{
+    Expr left = unary(c);
+    Parser *p = c->p;
+    int power;
+    while ((power = precedence(p->text)) >= minimum) {
+        Location loc = p->loc;
+        char symbol[NAME_SIZE];
+        Expr right;
+        strcpy(symbol, p->text);
+        next(p);
+        if (power <= 2) {
+            unsigned eval = block_new(c, loc), shortcut = block_new(c, loc), join = block_new(c, loc);
+            int disjunction = *symbol == '|';
+            branch(c, left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc);
+            block_enter(c, shortcut);
+            jump_value(c, join, integer(loc, disjunction), loc);
+            block_enter(c, eval);
+            right = binary_expr(c, power + 1);
+            right = compute(c, COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
+            jump_value(c, join, right.value, loc);
+            left = merge(c, join, scalar(c, C_INT), loc);
+        } else {
+            right = binary_expr(c, power + 1);
+            left = power >= 5 ? arithmetic(c, left, right, symbol, loc)
+                              : comparison(c, left, right, symbol, loc);
+        }
+    }
+    return left;
+}
+
+static Expr conditional(Frontend *c)
+{
+    Expr test = binary_expr(c, 1);
+    Location loc = c->p->loc;
+    if (take(c->p, "?")) {
+        unsigned yes = block_new(c, loc), no = block_new(c, loc), join = block_new(c, loc);
+        Expr first, second, value;
+        CType t;
+        int integers;
+        Value v;
+        branch(c, test, yes, no, loc);
+        block_enter(c, yes);
+        first = expression(c);
+        expect(c->p, ":");
+        integers = integer_type(c, first.type);
+        t = integers ? scalar(c, C_LONG) : qualification(c, first.type, 0);
+        v = convert(c, first, t, loc);
+        jump_value(c, join, v, loc);
+        block_enter(c, no);
+        second = conditional(c);
+        if (integers != integer_type(c, second.type))
+            fail(loc, "unsupported mixed conditional operands", NULL);
+        v = convert(c, second, t, loc);
+        jump_value(c, join, v, loc);
+        value = merge(c, join, t, loc);
+        if (integers && kind(c, first.type) == C_INT && kind(c, second.type) == C_INT) {
+            CType int_type = scalar(c, C_INT);
+            return rvalue(int_type, convert(c, value, int_type, loc));
+        }
+        return value;
+    }
+    return test;
+}
+
+static void copy_object(Frontend *c, Expr dest, Expr source, Location loc)
+{
+    if (kind(c, dest.type) == C_RECORD) {
+        Record *r = &c->records[c->types[dest.type].ref];
+        unsigned i;
+        if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
+            fail(loc, "aggregate copy requires a compatible structure object", NULL);
+        for (i = 0; i < r->count; ++i) {
+            Member *m = &r->members[i];
+            if (m->method < 0)
+                copy_object(c, field_object(c, dest, m, loc), field_object(c, source, m, loc), loc);
+        }
+    } else {
+        Value v = convert(c, source, dest.type, loc);
+        store(c, dest, v, loc);
+    }
+}
+
+static int modifiable(Frontend *c, CType type)
+{
+    const CTypeInfo info = c->types[type];
+    unsigned i;
+    if (info.qualified)
+        return 0;
+    if (info.kind == C_RECORD) {
+        const Record *r = &c->records[info.ref];
+        if (!r->complete)
+            return 0;
+        for (i = 0; i < r->count; ++i) {
+            const Member *m = &r->members[i];
+            if (m->method < 0 && !modifiable(c, m->type))
+                return 0;
+        }
+    }
+    return info.kind != C_VOID;
+}
+
+static Expr assignment(Frontend *c)
+{
+    Expr lhs = conditional(c), rhs;
+    Location loc = c->p->loc;
+    char op = c->p->text[0];
+    Value v;
+    if (!take(c->p, "=") && !take(c->p, "+=") && !take(c->p, "-="))
+        return lhs;
+    if (!lhs.lvalue || !modifiable(c, lhs.type))
+        fail(loc, "assignment requires a modifiable lvalue", NULL);
+    rhs = assignment(c);
+    if (op != '=') {
+        char symbol[2] = {op, 0};
+        rhs = arithmetic(c, lhs, rhs, symbol, loc);
+    }
+    if (kind(c, lhs.type) == C_RECORD) {
+        copy_object(c, lhs, rhs, loc);
+        return (Expr){lhs.type, lhs.value, 0};
+    }
+    v = convert(c, rhs, lhs.type, loc);
+    store(c, lhs, v, loc);
+    return rvalue(lhs.type, v);
+}
+
+static Expr expression(Frontend *c)
+{
+    Expr e = assignment(c);
+    while (take(c->p, ","))
+        e = assignment(c);
+    return e;
+}
+
+static void initialize_zero(Frontend *c, Expr dest, Location loc)
+{
+    if (kind(c, dest.type) == C_RECORD) {
+        Record *r = &c->records[c->types[dest.type].ref];
+        unsigned i;
+        for (i = 0; i < r->count; ++i)
+            if (r->members[i].method < 0)
+                initialize_zero(c, field_object(c, dest, &r->members[i], loc), loc);
+    } else {
+        store(c, dest, integer(loc, 0), loc);
+    }
+}
+
+static void initialize(Frontend *c, Expr dest, Location loc)
+{
+    Parser *p = c->p;
+    if (!take(p, "{")) {
+        copy_object(c, dest, assignment(c), loc);
+    } else if (kind(c, dest.type) != C_RECORD) {
+        copy_object(c, dest, assignment(c), loc);
+        take(p, ",");
+        expect(p, "}");
+    } else {
+        Record *r = &c->records[c->types[dest.type].ref];
+        unsigned i = 0;
+        int done = 0;
+        if (is(c, "0")) {
+            Parser look = *p;
+            next(&look);
+            take(&look, ",");
+            if (take(&look, "}")) {
+                *p = look;
+                initialize_zero(c, dest, loc);
+                return;
+            }
+        }
+        for (; i < r->count; ++i) {
+            Expr field;
+            if (r->members[i].method >= 0)
+                continue;
+            field = field_object(c, dest, &r->members[i], loc);
+            if (!done && take(p, "}"))
+                done = 1;
+            if (done) {
+                initialize_zero(c, field, loc);
+            } else {
+                initialize(c, field, loc);
+                if (!take(p, ",")) {
+                    expect(p, "}");
+                    done = 1;
+                }
+            }
+        }
+        if (!done)
+            expect(p, "}");
+    }
+}
+
+static int starts_type(Frontend *c)
+{
+    return is(c, "int") || is(c, "long") || is(c, "void") || is(c, "const") || is(c, "struct");
+}
+
+static void local(Frontend *c, const char *name, Expr object, unsigned scope, Location loc)
+{
+    unsigned i;
+    Local *l;
+    for (i = scope; i < c->local_count; ++i)
+        if (!strcmp(c->locals[i].name, name))
+            fail(loc, "duplicate local declaration", name);
+    if (c->local_count == MAX_VALUES)
+        fail(loc, "too many C locals", NULL);
+    l = &c->locals[c->local_count++];
+    strcpy(l->name, name);
+    l->object = object;
+}
+
+static void declaration(Frontend *c, unsigned scope)
+{
+    CType base = base_type(c, 0);
+    do {
+        Location loc = c->p->loc;
+        char name_text[NAME_SIZE];
+        CType type = declarator_type(c, base);
+        Expr dest;
+        name(c->p, name_text);
+        dest = object(c, type, loc);
+        local(c, name_text, dest, scope, loc);
+        if (take(c->p, "="))
+            initialize(c, dest, loc);
+    } while (take(c->p, ","));
+    expect(c->p, ";");
+}
+
+static void statement(Frontend *c);
+
+static void compound(Frontend *c, unsigned scope)
+{
+    expect(c->p, "{");
+    while (!take(c->p, "}")) {
+        if (starts_type(c))
+            declaration(c, scope);
+        else
+            statement(c);
+    }
+    c->local_count = scope;
+}
+
+static void statement(Frontend *c)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    if (is(c, "{")) {
+        compound(c, c->local_count);
+    } else if (take(p, "return")) {
+        Value v = integer(loc, 0);
+        Operation *op;
+        if (kind(c, c->proto->result) != C_VOID)
+            v = convert(c, expression(c), c->proto->result, loc);
+        expect(p, ";");
+        op = append(c, loc, RET);
+        op->args[0] = v;
+        block_end(c);
+    } else if (take(p, "if")) {
+        Expr test;
+        unsigned yes, no, join;
+        int live;
+        expect(p, "(");
+        test = expression(c);
+        expect(p, ")");
+        yes = block_new(c, loc);
+        no = block_new(c, loc);
+        branch(c, test, yes, no, loc);
+        block_enter(c, yes);
+        statement(c);
+        if (take(p, "else")) {
+            live = c->block >= 0;
+            join = live ? block_new(c, loc) : 0;
+            if (live)
+                jump(c, join, loc);
+            block_enter(c, no);
+            statement(c);
+            if (live) {
+                if (c->block >= 0)
+                    jump(c, join, loc);
+                block_enter(c, join);
+            }
+        } else {
+            if (c->block >= 0)
+                jump(c, no, loc);
+            block_enter(c, no);
+        }
+    } else if (take(p, "while")) {
+        Expr test;
+        unsigned head = block_new(c, loc), body = block_new(c, loc), done = block_new(c, loc);
+        jump(c, head, loc);
+        block_enter(c, head);
+        expect(p, "(");
+        test = expression(c);
+        expect(p, ")");
+        branch(c, test, body, done, loc);
+        block_enter(c, body);
+        statement(c);
+        if (c->block >= 0)
+            jump(c, head, loc);
+        block_enter(c, done);
+    } else if (!take(p, ";")) {
+        expression(c);
+        expect(p, ";");
+    }
+}
+
+static void definition(Frontend *c, unsigned id, const Declarator *decl, Location loc)
+{
+    unsigned i;
+    Function *f = &c->module->functions[id];
+    if (!f->declared)
+        fail(loc, "duplicate C function definition", f->name);
+    c->fn = f;
+    c->proto = &c->prototypes[id];
+    f->declared = 0;
+    f->loc = loc;
+    block_enter(c, block_new(c, loc));
+    for (i = 0; i < decl->type.argc; ++i) {
+        Expr dest;
+        if (!decl->params[i].name[0])
+            fail(loc, "parameter name required in definition", f->name);
+        dest = object(c, decl->params[i].type, loc);
+        local(c, decl->params[i].name, dest, 0, loc);
+        store(c, dest, named_value(loc, f->def[i].name), loc);
+    }
+    compound(c, 0);
+    if (c->block >= 0) {
+        if (f->result != VOID && strcmp(f->name, "main"))
+            fail(loc, "control reaches end of non-void function", f->name);
+        append(c, loc, RET)->args[0] = integer(loc, 0);
+        block_end(c);
+    }
+}
+
+static void external(Frontend *c)
+{
+    Declarator decl;
+    char id_text[NAME_SIZE], symbol[NAME_SIZE];
+    Location loc = c->p->loc;
+    int id;
+    CType base, type;
+    take(c->p, "extern");
+    base = base_type(c, 1);
+    if (kind(c, base) == C_RECORD && take(c->p, ";"))
+        return;
+    type = declarator_type(c, base);
+    name(c->p, id_text);
+    if (take(c->p, "::")) {
+        int index = tag_id(c, id_text);
+        Record *r;
+        Member *m;
+        if (index < 0 || !c->records[index].complete)
+            fail(loc, "unknown method structure tag", id_text);
+        r = &c->records[index];
+        name(c->p, id_text);
+        m = member(r, id_text);
+        if (!m || m->method < 0)
+            fail(loc, "method definition has no matching declaration", id_text);
+        strcpy(symbol, c->module->functions[m->method].name);
+    } else {
+        if (!strncmp(id_text, "__ccx_m_", 8))
+            fail(loc, "reserved method symbol prefix", id_text);
+        strcpy(symbol, id_text);
+    }
+    parameter_list(c, &decl, type);
+    id = add_function(c, loc, symbol, &decl.type);
+    if (!take(c->p, ";"))
+        definition(c, (unsigned)id, &decl, loc);
+}
+
+static uint64_t hash_byte(uint64_t hash, unsigned byte)
+{
+    return (hash ^ byte) * UINT64_C(1099511628211);
+}
+
+static uint64_t hash_size(uint64_t hash, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < 4; ++i)
+        hash = hash_byte(hash, (n >> (8 * i)) & 255);
+    return hash;
+}
+
+static uint64_t hash_string(uint64_t hash, const char *text)
+{
+    while (*text)
+        hash = hash_byte(hash, (unsigned char)*text++);
+    return hash_byte(hash, 0);
+}
+
+static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
+{
+    CTypeInfo t = c->types[type];
+    hash = hash_byte(hash, (unsigned)t.kind);
+    hash = hash_byte(hash, (unsigned)t.qualified);
+    if (t.kind == C_POINTER)
+        return hash_type(c, hash, t.ref);
+    if (t.kind == C_RECORD)
+        return hash_string(hash, c->records[t.ref].name);
+    return hash;
+}
+
+static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r)
+{
+    unsigned i;
+    hash = hash_string(hash, r->name);
+    hash = hash_size(hash, r->size);
+    hash = hash_size(hash, r->alignment);
+    for (i = 0; i < r->count; ++i) {
+        const Member *m = &r->members[i];
+        if (m->method >= 0)
+            continue;
+        hash = hash_string(hash, m->name);
+        hash = hash_size(hash, m->offset);
+        hash = hash_type(c, hash, m->type);
+        if (kind(c, m->type) == C_RECORD)
+            hash = hash_record(c, hash, &c->records[c->types[m->type].ref]);
+    }
+    return hash_byte(hash, 0);
+}
+
+static void method_shapes(Frontend *c)
+{
+    unsigned i, j, a;
+    for (i = 0; i < c->record_count; ++i) {
+        const Record *r = &c->records[i];
+        uint64_t layout_hash = hash_record(c, UINT64_C(14695981039346656037), r);
+        for (j = 0; j < r->count; ++j) {
+            int id = r->members[j].method;
+            const Prototype *decl;
+            uint64_t hash;
+            if (id < 0)
+                continue;
+            decl = &c->prototypes[id];
+            hash = hash_type(c, layout_hash, decl->result);
+            hash = hash_byte(hash, decl->argc);
+            for (a = 0; a < decl->argc; ++a)
+                hash = hash_type(c, hash, decl->args[a]);
+            c->module->functions[id].abi_shape = (hash & (uint64_t)INT64_MAX) | 1;
+        }
+    }
+}
+
+void c_parse(Module *m, const Target *t, Parser *p)
+{
+    Frontend *c = host_resize(NULL, sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->module = m;
+    c->p = p;
+    c->target = t;
+    strcpy(m->target, t->name);
+    while (p->text[0])
+        external(c);
+    if (!m->count)
+        fail(p->loc, "C translation unit has no functions", NULL);
+    method_shapes(c);
+    host_resize(c, 0);
+}

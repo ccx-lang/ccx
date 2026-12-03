@@ -9,6 +9,7 @@ typedef struct {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
+    unsigned objects[MAX_VALUES];
 } Emitter;
 
 void put_le(unsigned char *dst, uint64_t value, unsigned width)
@@ -144,7 +145,44 @@ static void call(Emitter *e, const Operation *op, const Module *module)
         }
     }
     forward(e, "call", op->loc, (unsigned)ir_function(module, op->name), 1);
-    emit(e, "store", op->loc, target->result, slot(e, op->result));
+    if (op->type != VOID)
+        emit(e, "store", op->loc, target->result, slot(e, op->result));
+}
+
+static void memory(Emitter *e, const Operation *op)
+{
+    unsigned a = e->target->scratch[0], b = e->target->scratch[1];
+    if (op->kind == ALLOC) {
+        emit(e, "stack.addr", op->loc, a, e->objects[op->result]);
+    } else {
+        read_value(e, &op->args[0], a);
+        if (op->kind == STORE) {
+            read_value(e, &op->args[1], b);
+            emit(e, op->type == I32 ? "mem.store.i32" : "mem.store.i64", op->loc, b, a);
+            return;
+        }
+        emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
+    }
+    emit(e, "store", op->loc, a, slot(e, op->result));
+}
+
+static void compare(Emitter *e, const Operation *op)
+{
+    unsigned a = e->target->scratch[0], b = e->target->scratch[1];
+    read_value(e, &op->args[0], a);
+    read_value(e, &op->args[1], b);
+    if (!strcmp(op->name, "lt.s")) {
+        emit(e, "cmp.lt.s", op->loc, a, b);
+    } else {
+        emit(e, "cmp.diff", op->loc, a, b);
+        emit(e, !strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
+    }
+    emit(e, "store", op->loc, a, slot(e, op->result));
+}
+
+static unsigned align_up(unsigned offset, unsigned alignment)
+{
+    return (offset + alignment - 1) & ~(alignment - 1);
 }
 
 static void edge(Emitter *e, const Edge *edge, Location loc)
@@ -185,8 +223,18 @@ static void generate(Emitter *e, const Module *m)
         if (size > e->reserve)
             e->reserve = size;
     }
-    e->frame = (slot(e, f->definitions) + 8 * e->save_link + t->alignment - 1) &
-               ~(t->alignment - 1);
+    e->frame = slot(e, f->definitions) + 8 * e->save_link;
+    for (i = 0; i < f->operations; ++i) {
+        const Operation *op = &f->op[i];
+        if (op->kind != ALLOC)
+            continue;
+        if (op->alignment > t->alignment)
+            fail(op->loc, "stack object alignment exceeds target frame alignment", NULL);
+        e->frame = align_up(e->frame, op->alignment);
+        e->objects[op->result] = e->frame;
+        e->frame += op->size;
+    }
+    e->frame = align_up(e->frame, t->alignment);
     if (e->frame)
         emit(e, "adjust", f->loc, -(int64_t)e->frame, 0);
     if (e->save_link)
@@ -204,13 +252,15 @@ static void generate(Emitter *e, const Module *m)
             const Operation *op = &f->op[i];
             switch (op->kind) {
             case BINARY:
+            case PTRADD:
                 binary(e, op);
                 break;
             case CALL:
                 call(e, op, m);
                 break;
             case RET:
-                read_value(e, &op->args[0], t->result);
+                if (f->result != VOID)
+                    read_value(e, &op->args[0], t->result);
                 if (e->save_link)
                     emit(e, "load", op->loc, t->link, slot(e, f->definitions));
                 if (e->frame)
@@ -228,6 +278,21 @@ static void generate(Emitter *e, const Module *m)
                 edge(e, &op->edges[0], op->loc);
                 patch(e, "branch.zero", op->loc, skip, e->code->size, t->scratch[0], 1);
                 edge(e, &op->edges[1], op->loc);
+                break;
+            }
+            case ALLOC:
+            case LOAD:
+            case STORE:
+                memory(e, op);
+                break;
+            case COMPARE:
+                compare(e, op);
+                break;
+            case CAST: {
+                unsigned reg = t->scratch[0];
+                read_value(e, &op->args[0], reg);
+                emit(e, op->type == I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
+                emit(e, "store", op->loc, reg, slot(e, op->result));
                 break;
             }
             }
@@ -248,7 +313,7 @@ static void generate(Emitter *e, const Module *m)
 void code_start(Code *code, const Target *target)
 {
     Location loc = {0};
-    Emitter e = {code, target, NULL, 0, 0, 0};
+    Emitter e = {.code = code, .target = target};
     emit(&e, "call", loc, 0, 0);
     emit(&e, "exit.code", loc, 0, 0);
     emit(&e, "exit", loc, 0, 0);
@@ -257,13 +322,13 @@ void code_start(Code *code, const Target *target)
 
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to)
 {
-    Emitter e = {code, target, NULL, 0, 0, 0};
+    Emitter e = {.code = code, .target = target};
     patch(&e, "call", loc, from, to, 0, 0);
 }
 
 void compile(Code *code, Module *m, const Target *target, int executable, int relocatable)
 {
-    Emitter e = {code, target, NULL, 0, 0, 0};
+    Emitter e = {.code = code, .target = target};
     unsigned i;
     int main_id = -1;
     if (executable) {

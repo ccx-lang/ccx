@@ -138,7 +138,10 @@ void target_parse(Target *t, Parser *p)
         unsigned inputs;
     } required[] = {
         {"const", 2}, {"const.more", 2}, {"shift8", 1}, {"adjust", 1}, {"load", 2},
-        {"store", 2}, {"return", 0}, {"call", 1}, {"jump", 1},
+        {"store", 2}, {"stack.addr", 2}, {"mem.load.i32", 2}, {"mem.load.i64", 2},
+        {"mem.store.i32", 2}, {"mem.store.i64", 2}, {"trunc.i32", 1}, {"sext.i64", 1},
+        {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2},
+        {"return", 0}, {"call", 1}, {"jump", 1},
         {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}
     };
     unsigned i, j;
@@ -165,6 +168,15 @@ void target_parse(Target *t, Parser *p)
     t->alignment = bounded(p, 256);
     if (t->alignment < 8 || (t->alignment & (t->alignment - 1)))
         fail(loc, "stack alignment must be a power of two of at least 8", NULL);
+    expect(p, ";");
+    expect(p, "layout");
+    t->int_align = bounded(p, 4);
+    t->long_align = bounded(p, 8);
+    t->ptr_align = bounded(p, 8);
+    if (!t->int_align || (t->int_align & (t->int_align - 1)) ||
+        !t->long_align || (t->long_align & (t->long_align - 1)) ||
+        !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
+        fail(loc, "invalid data-layout alignment", NULL);
     expect(p, ";");
     expect(p, "args");
     while (!take(p, ";")) {

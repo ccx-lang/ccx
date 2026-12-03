@@ -104,6 +104,54 @@ if "$ccx" target check "$tmp/bad.target" 2>"$tmp/error"; then
 fi
 grep -q "instruction fields overlap" "$tmp/error"
 
+"$ccx" --target=riscv64-linux-lp64 --emit=ir tests/members.c -o "$tmp/members.ir"
+"$ccx" --emit=exe "$tmp/members.ir" -o "$tmp/members_from_ir"
+"$ccx" --emit=exe tests/members.c -o "$tmp/members"
+cmp "$tmp/members" "$tmp/members_from_ir"
+
+cat > "$tmp/caller.c" <<'C'
+struct Box {
+    int value;
+    int read(const struct Box *self);
+};
+int main(void) {
+    const struct Box box = {42};
+    return box.read();
+}
+C
+cat > "$tmp/callee.c" <<'C'
+struct Box {
+    int value;
+    int read(const struct Box *self);
+};
+int Box::read(const struct Box *self) {
+    return self->value;
+}
+C
+"$ccx" --emit=obj "$tmp/caller.c" -o "$tmp/c_caller.o"
+"$ccx" --emit=obj "$tmp/callee.c" -o "$tmp/c_callee.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/c_callee.o" -o "$tmp/method_linked"
+sed 's/int value;/long value;/' "$tmp/callee.c" > "$tmp/layout.c"
+"$ccx" --emit=obj "$tmp/layout.c" -o "$tmp/layout.o"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/layout.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "incompatible linked function signatures: __ccx_m_3_Box_4_read" "$tmp/error"
+test ! -e "$tmp/rejected"
+
+sed 's/int read(const struct Box \*self);/int read(struct Box *self);/' "$tmp/caller.c" > "$tmp/bad_const.c"
+if "$ccx" --emit=obj "$tmp/bad_const.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "discarded const qualifier" "$tmp/error"
+test ! -e "$tmp/rejected"
+sed 's/box.read()/box.read(1)/' "$tmp/caller.c" > "$tmp/bad_arg.c"
+if "$ccx" --emit=obj "$tmp/bad_arg.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "too many function arguments" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 run_target()
 {
     bin=$1
@@ -120,4 +168,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/main"
     run_target "$tmp/linked"
     run_target "$tmp/reversed"
+    run_target "$tmp/members"
+    run_target "$tmp/members_from_ir"
+    run_target "$tmp/method_linked"
 fi

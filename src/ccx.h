@@ -29,6 +29,7 @@ typedef struct {
     const char *cursor;
     unsigned line;
     unsigned column;
+    int c_mode;
 } Parser;
 
 typedef struct {
@@ -60,14 +61,17 @@ typedef struct {
     char name[NAME_SIZE];
     unsigned machine, flags, call_reloc;
     unsigned stack, alignment, result, link, scratch[2];
+    unsigned int_align, long_align, ptr_align;
     unsigned args[MAX_REG_ARGS], argc;
     unsigned instruction_count, rule_count;
     Instruction instructions[MAX_INSNS];
     Rule rules[MAX_INSNS];
 } Target;
 
-typedef enum { I32, I64 } Type;
-typedef enum { BINARY, CALL, RET, BR, CBR } Kind;
+typedef enum { I32, I64, PTR, VOID } Type;
+typedef enum {
+    BINARY, CALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST
+} Kind;
 
 typedef struct {
     Location loc;
@@ -88,6 +92,7 @@ typedef struct {
     Type type;
     unsigned result;
     unsigned argc;
+    unsigned size, alignment;
     Value args[MAX_ARGS];
     Edge edges[2];
 } Operation;
@@ -116,6 +121,7 @@ typedef struct {
     Operation *op;
     unsigned op_capacity;
     size_t offset, size;
+    uint64_t abi_shape;
 } Function;
 
 typedef struct {
@@ -146,6 +152,7 @@ unsigned char *host_read_binary(const char *path, size_t *size);
 void host_write(const char *path, const void *bytes, size_t size, int executable);
 
 void parser_init(Parser *p, const char *path, const char *source);
+void c_parser_init(Parser *p, const char *path, const char *source);
 void next(Parser *p);
 int take(Parser *p, const char *text);
 void expect(Parser *p, const char *text);
@@ -159,6 +166,12 @@ int target_fits(const Target *t, const Rule *rule, const int64_t *args);
 uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Location loc);
 
 void ir_parse(Module *m, Parser *p);
+void ir_validate(const Module *m);
+const char *ir_type_name(Type type);
+unsigned ir_define(Function *f, Location loc, const char *id, Type type, int block, int order);
+Operation *ir_append(Function *f, Location loc, Kind kind);
+void ir_write(const char *path, const Module *m);
+void c_parse(Module *m, const Target *t, Parser *p);
 int ir_function(const Module *m, const char *name);
 int ir_block(const Function *f, const char *name);
 int ir_value(const Function *f, const char *name);

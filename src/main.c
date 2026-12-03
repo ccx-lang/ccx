@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     Location loc = {0};
     Parser p;
     char *source;
-    int arg, exe;
+    int arg, exe, emit_ir;
     unsigned i, count = 0;
 
     if (argc == 4 && !strcmp(argv[1], "target") && !strcmp(argv[2], "check")) {
@@ -72,14 +72,19 @@ int main(int argc, char **argv)
     }
     if (!count || !out)
         fail(loc, "usage",
-             "ccx --input=ir|obj [--target=ID] [--target-file=FILE] --emit=obj|exe|bin INPUT... -o OUTPUT");
+             "ccx --input=c|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin INPUT... -o OUTPUT");
     exe = !strcmp(format, "exe");
-    if (!exe && strcmp(format, "obj") && strcmp(format, "bin"))
+    emit_ir = !strcmp(format, "ir");
+    if (!exe && !emit_ir && strcmp(format, "obj") && strcmp(format, "bin"))
         fail(loc, "unsupported output format", format);
     input = inputs[0];
     if (!mode) {
         size_t len = strlen(input);
-        mode = len >= 2 && !strcmp(input + len - 2, ".o") ? "obj" : "ir";
+        mode = "ir";
+        if (len >= 2 && !strcmp(input + len - 2, ".o"))
+            mode = "obj";
+        else if (len >= 2 && !strcmp(input + len - 2, ".c"))
+            mode = "c";
     }
     if (!strcmp(mode, "obj")) {
         if (!exe)
@@ -89,24 +94,35 @@ int main(int argc, char **argv)
         elf_write(out, &target, &module, &code, 1);
         return 0;
     }
-    if (strcmp(mode, "ir") || count != 1)
-        fail(loc, "IR compilation takes exactly one IR file", mode);
+    if ((strcmp(mode, "ir") && strcmp(mode, "c")) || count != 1)
+        fail(loc, "compilation takes exactly one C or IR file", mode);
     source = host_read(input);
-    parser_init(&p, input, source);
-    ir_parse(&module, &p);
+    if (!strcmp(mode, "c")) {
+        choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
+        c_parser_init(&p, input, source);
+        c_parse(&module, &target, &p);
+    } else {
+        parser_init(&p, input, source);
+        ir_parse(&module, &p);
+        if (target_id && strcmp(module.target, target_id))
+            fail((Location){input, 1, 1}, "IR target does not match requested target", target_id);
+        choose_target(module.target, target_path);
+    }
+    ir_validate(&module);
     host_resize(source, 0);
 
-    if (target_id && strcmp(module.target, target_id))
-        fail((Location){input, 1, 1}, "IR target does not match requested target", target_id);
-    choose_target(module.target, target_path);
     if (exe && ir_function(&module, "_start") >= 0)
         fail((Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
 
-    compile(&code, &module, &target, exe, !strcmp(format, "obj"));
-    if (!strcmp(format, "bin"))
-        host_write(out, code.bytes, code.size, 0);
-    else
-        elf_write(out, &target, &module, &code, exe);
+    if (emit_ir) {
+        ir_write(out, &module);
+    } else {
+        compile(&code, &module, &target, exe, !strcmp(format, "obj"));
+        if (!strcmp(format, "bin"))
+            host_write(out, code.bytes, code.size, 0);
+        else
+            elf_write(out, &target, &module, &code, exe);
+    }
     for (i = 0; i < module.count; ++i)
         host_resize(module.functions[i].op, 0);
     return 0;

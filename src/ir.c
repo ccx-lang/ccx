@@ -33,11 +33,21 @@ static Type type(Parser *p)
 {
     if (take(p, "i32"))
         return I32;
-    expect(p, "i64");
-    return I64;
+    if (take(p, "i64"))
+        return I64;
+    if (take(p, "ptr"))
+        return PTR;
+    expect(p, "void");
+    return VOID;
 }
 
-static unsigned define(Function *f, Location loc, const char *id, Type t, int block, int order)
+const char *ir_type_name(Type t)
+{
+    static const char *const names[] = {"i32", "i64", "ptr", "void"};
+    return names[t];
+}
+
+unsigned ir_define(Function *f, Location loc, const char *id, Type t, int block, int order)
 {
     Definition *def;
     unsigned index = f->definitions;
@@ -45,6 +55,8 @@ static unsigned define(Function *f, Location loc, const char *id, Type t, int bl
         fail(loc, "too many SSA definitions", NULL);
     if (ir_value(f, id) >= 0)
         fail(loc, "duplicate SSA definition", id);
+    if (t == VOID)
+        fail(loc, "SSA definition cannot have void type", id);
     def = &f->def[f->definitions++];
     def->loc = loc;
     strcpy(def->name, id);
@@ -70,7 +82,7 @@ static unsigned params(Parser *p, Function *f, int block)
         name(p, id);
         expect(p, ":");
         t = type(p);
-        define(f, loc, id, t, block, -1);
+        ir_define(f, loc, id, t, block, -1);
         count++;
     } while (take(p, ","));
     expect(p, ")");
@@ -107,22 +119,48 @@ static void edge(Parser *p, Edge *e)
         e->argc = args(p, e->args);
 }
 
-static Kind operation(Parser *p, Function *f, int block)
+Operation *ir_append(Function *f, Location loc, Kind kind)
 {
     Operation *op;
     unsigned index = f->operations;
     if (index == MAX_IR_OPS)
-        fail(p->loc, "too many operations in function", f->name);
+        fail(loc, "too many operations in function", f->name);
     if (index == f->op_capacity) {
         f->op_capacity = index ? index * 2 : 8;
         f->op = host_resize(f->op, f->op_capacity * sizeof *f->op);
     }
     op = &f->op[f->operations++];
     memset(op, 0, sizeof *op);
-    op->loc = p->loc;
+    op->loc = loc;
+    op->kind = kind;
+    return op;
+}
+
+static void operands(Parser *p, Operation *op)
+{
+    value(p, &op->args[0]);
+    expect(p, ",");
+    value(p, &op->args[1]);
+}
+
+static void parse_call(Parser *p, Operation *op)
+{
+    op->kind = CALL;
+    op->type = type(p);
+    expect(p, "@");
+    name(p, op->name);
+    expect(p, "(");
+    op->argc = args(p, op->args);
+}
+
+static Kind operation(Parser *p, Function *f, int block)
+{
+    unsigned index = f->operations;
+    Operation *op = ir_append(f, p->loc, BINARY);
     if (take(p, "ret")) {
         op->kind = RET;
-        value(p, &op->args[0]);
+        if (f->result != VOID)
+            value(p, &op->args[0]);
     } else if (take(p, "br")) {
         op->kind = BR;
         edge(p, &op->edges[0]);
@@ -134,18 +172,51 @@ static Kind operation(Parser *p, Function *f, int block)
         edge(p, &op->edges[0]);
         expect(p, ",");
         edge(p, &op->edges[1]);
+    } else if (take(p, "store")) {
+        op->kind = STORE;
+        op->type = type(p);
+        operands(p, op);
+    } else if (take(p, "call")) {
+        parse_call(p, op);
+        if (op->type != VOID)
+            fail(op->loc, "standalone call requires void return", op->name);
     } else {
         char id[NAME_SIZE];
+        Type result;
         expect(p, "%");
         name(p, id);
         expect(p, "=");
         if (take(p, "call")) {
-            op->kind = CALL;
+            parse_call(p, op);
+        } else if (take(p, "alloc")) {
+            op->kind = ALLOC;
+            op->type = PTR;
+            op->size = bounded(p, 4096);
+            expect(p, ",");
+            op->alignment = bounded(p, 256);
+        } else if (take(p, "ptradd")) {
+            op->kind = PTRADD;
+            op->type = PTR;
+            strcpy(op->name, "add.wrap.i64");
+            operands(p, op);
+        } else if (take(p, "load")) {
+            op->kind = LOAD;
             op->type = type(p);
-            expect(p, "@");
+            value(p, &op->args[0]);
+        } else if (take(p, "cmp")) {
+            op->kind = COMPARE;
             name(p, op->name);
-            expect(p, "(");
-            op->argc = args(p, op->args);
+            op->type = type(p);
+            operands(p, op);
+        } else if (!strcmp(p->text, "sext") || !strcmp(p->text, "trunc")) {
+            int extending = take(p, "sext");
+            if (!extending)
+                expect(p, "trunc");
+            op->kind = CAST;
+            op->type = type(p);
+            if (op->type != (extending ? I64 : I32))
+                fail(op->loc, "invalid integer conversion destination", NULL);
+            value(p, &op->args[0]);
         } else {
             size_t length;
             op->kind = BINARY;
@@ -159,11 +230,10 @@ static Kind operation(Parser *p, Function *f, int block)
                 op->type = I64;
             else
                 fail(op->loc, "unsupported integer type", op->name);
-            value(p, &op->args[0]);
-            expect(p, ",");
-            value(p, &op->args[1]);
+            operands(p, op);
         }
-        op->result = define(f, op->loc, id, op->type, block, (int)index);
+        result = op->kind == COMPARE ? I32 : op->type;
+        op->result = ir_define(f, op->loc, id, result, block, (int)index);
     }
     return op->kind;
 }
@@ -183,6 +253,12 @@ static void function(Parser *p, Module *m, int declared)
     f->argc = params(p, f, -1);
     expect(p, "->");
     f->result = type(p);
+    if (take(p, "abi")) {
+        int64_t shape = number(p);
+        if (shape <= 0)
+            fail(f->loc, "invalid function ABI shape", f->name);
+        f->abi_shape = (uint64_t)shape;
+    }
     f->declared = declared;
     if (declared) {
         expect(p, ";");
@@ -208,7 +284,7 @@ static void function(Parser *p, Module *m, int declared)
         b->first = f->operations;
         do {
             last = operation(p, f, (int)f->blocks);
-        } while (last == BINARY || last == CALL);
+        } while (last != RET && last != BR && last != CBR);
         b->end = f->operations;
         f->blocks++;
     } while (!take(p, "}"));
@@ -271,9 +347,13 @@ static void check_value(const Function *f, uint64_t dom, unsigned block,
 {
     int index;
     const Definition *d;
+    if (expected == VOID)
+        fail(v->loc, "void is not an operand type", NULL);
     if (!v->name[0]) {
         if (expected == I32 && (v->integer < INT32_MIN || v->integer > INT32_MAX))
             fail(v->loc, "literal does not fit i32", NULL);
+        if (expected == PTR && v->integer)
+            fail(v->loc, "pointer literal must be null", NULL);
         return;
     }
     index = ir_value(f, v->name);
@@ -295,9 +375,26 @@ static void validate(const Module *m, const Function *f)
     for (b = 0; b < f->blocks; ++b) {
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
             const Operation *op = &f->op[i];
-            if (op->kind == BINARY) {
+            if (op->kind == BINARY || op->kind == COMPARE) {
                 check_value(f, dom[b], b, i, &op->args[0], op->type);
                 check_value(f, dom[b], b, i, &op->args[1], op->type);
+                if (op->kind == COMPARE && strcmp(op->name, "eq") &&
+                    strcmp(op->name, "ne") && (strcmp(op->name, "lt.s") || op->type == PTR))
+                    fail(op->loc, "unsupported comparison", op->name);
+            } else if (op->kind == ALLOC) {
+                if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
+                    fail(op->loc, "invalid stack object size or alignment", NULL);
+            } else if (op->kind == PTRADD) {
+                check_value(f, dom[b], b, i, &op->args[0], PTR);
+                check_value(f, dom[b], b, i, &op->args[1], I64);
+            } else if (op->kind == LOAD || op->kind == STORE) {
+                check_value(f, dom[b], b, i, &op->args[0], PTR);
+                if (op->kind == STORE)
+                    check_value(f, dom[b], b, i, &op->args[1], op->type);
+            } else if (op->kind == CAST) {
+                if (op->type != I32 && op->type != I64)
+                    fail(op->loc, "integer conversion requires integer types", NULL);
+                check_value(f, dom[b], b, i, &op->args[0], op->type == I32 ? I64 : I32);
             } else if (op->kind == CALL) {
                 int id = ir_function(m, op->name);
                 const Function *callee;
@@ -308,7 +405,7 @@ static void validate(const Module *m, const Function *f)
                     fail(op->loc, "call does not match function signature", op->name);
                 for (a = 0; a < op->argc; ++a)
                     check_value(f, dom[b], b, i, &op->args[a], callee->def[a].type);
-            } else if (op->kind == RET) {
+            } else if (op->kind == RET && f->result != VOID) {
                 check_value(f, dom[b], b, i, &op->args[0], f->result);
             } else if (op->kind == CBR) {
                 check_value(f, dom[b], b, i, &op->args[0], op->type);
@@ -327,7 +424,6 @@ static void validate(const Module *m, const Function *f)
 
 void ir_parse(Module *m, Parser *p)
 {
-    unsigned i;
     expect(p, "ir");
     expect(p, "1");
     expect(p, "target");
@@ -338,6 +434,11 @@ void ir_parse(Module *m, Parser *p)
             expect(p, "func");
         function(p, m, declared);
     } while (*p->text);
+}
+
+void ir_validate(const Module *m)
+{
+    unsigned i;
     for (i = 0; i < m->count; ++i)
         if (!m->functions[i].declared)
             validate(m, &m->functions[i]);
