@@ -54,7 +54,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     Expr object;
-    int alias;
+    int alias, global_index;
 } Local;
 
 typedef struct {
@@ -338,8 +338,8 @@ static int unsigned_type(Frontend *c, CType t);
 static CType promoted(Frontend *c, CType a, CType b);
 static Expr rvalue(CType type, Value value);
 static Value integer(Location loc, int64_t n);
-static void local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
-                  Location loc);
+static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
+                    Location loc);
 
 static CType declarator_type(Frontend *c, CType type)
 {
@@ -1280,6 +1280,8 @@ static Expr primary(Frontend *c)
         if (entry) {
             if (entry->alias)
                 fail(loc, "typedef name is not an expression", id);
+            if (entry->global_index >= 0)
+                return global_expr(c, (unsigned)entry->global_index, loc);
             return entry->object;
         }
         f = ir_global(c->module, id);
@@ -1901,18 +1903,18 @@ static void initialize(Frontend *c, Expr dest, Location loc)
 
 static int starts_type(Frontend *c)
 {
-    return is(c, "typedef") || type_token(c, c->p->text);
+    return is(c, "typedef") || is(c, "static") || type_token(c, c->p->text);
 }
 
-static void local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
-                  Location loc)
+static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
+                    Location loc)
 {
     unsigned i;
     Local *l;
     for (i = scope; i < c->local_count; ++i) {
         if (!strcmp(c->locals[i].name, name)) {
             if (alias && c->locals[i].alias && c->locals[i].object.type == object.type)
-                return;
+                return &c->locals[i];
             fail(loc, "duplicate local declaration", name);
         }
     }
@@ -1922,6 +1924,8 @@ static void local(Frontend *c, const char *name, Expr object, int alias, unsigne
     strcpy(l->name, name);
     l->object = object;
     l->alias = alias;
+    l->global_index = -1;
+    return l;
 }
 
 static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scope)
@@ -1942,9 +1946,13 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
     expect(c->p, ";");
 }
 
+static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,
+                               Location loc);
+
 static void declaration(Frontend *c, unsigned scope)
 {
     int alias = take(c->p, "typedef");
+    int static_storage = !alias && take(c->p, "static");
     CType base = base_type(c, 0);
     if (alias) {
         typedef_names(c, base, scope, 0);
@@ -1954,11 +1962,20 @@ static void declaration(Frontend *c, unsigned scope)
         Location loc = c->p->loc;
         char name_text[NAME_SIZE];
         CType type = declarator(c, base, name_text, 1);
-        Expr dest;
-        dest = object(c, type, loc);
-        local(c, name_text, dest, 0, scope, loc);
-        if (take(c->p, "="))
-            initialize(c, dest, loc);
+        if (static_storage) {
+            unsigned index = c->module->global_count;
+            char symbol[NAME_SIZE];
+            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1}, 0, scope, loc);
+            strcpy(symbol, "ccx.static.");
+            decimal(symbol + strlen(symbol), index);
+            entry->global_index = (int)index;
+            global_declaration(c, symbol, type, 0, 1, loc);
+        } else {
+            Expr dest = object(c, type, loc);
+            local(c, name_text, dest, 0, scope, loc);
+            if (take(c->p, "="))
+                initialize(c, dest, loc);
+        }
     } while (take(c->p, ","));
     expect(c->p, ";");
 }
@@ -2017,6 +2034,8 @@ static void for_statement(Frontend *c, Location loc)
     unsigned head, body;
     Loop loop;
     expect(p, "(");
+    if (is(c, "static"))
+        fail(p->loc, "static storage is invalid in a for initializer", NULL);
     if (starts_type(c)) {
         declaration(c, scope);
     } else if (!take(p, ";")) {

@@ -434,6 +434,21 @@ fi
 grep -q "enumerator is outside the range of int" "$tmp/error"
 test ! -e "$tmp/rejected"
 
+"$ccx" --emit=ir tests/block_static.c -o "$tmp/block_static.ir"
+grep -q 'local global @ccx.static.* bss' "$tmp/block_static.ir"
+grep -q 'local global @ccx.static.* rodata' "$tmp/block_static.ir"
+"$ccx" --emit=exe tests/block_static.c -o "$tmp/block_static"
+"$ccx" --emit=exe "$tmp/block_static.ir" -o "$tmp/block_static_from_ir"
+cat > "$tmp/bad_static.c" <<'C'
+int f(void) { return 42; }
+int g(void) { static int value = f(); return value; }
+C
+if "$ccx" --emit=obj "$tmp/bad_static.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'expected integer constant expression' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 "$ccx" --emit=ir tests/byval.c -o "$tmp/byval.ir"
 grep -q 'byval(12, 4)' "$tmp/byval.ir"
 grep -q 'icall i32 .*byval(2, 1)' "$tmp/byval.ir"
@@ -622,6 +637,8 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/bitwise"
     run_target "$tmp/switch"
     run_target "$tmp/switch_from_ir"
+    run_target "$tmp/block_static"
+    run_target "$tmp/block_static_from_ir"
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"
