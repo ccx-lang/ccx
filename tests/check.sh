@@ -459,6 +459,37 @@ fi
 grep -q "_Noreturn function cannot return" "$tmp/error"
 test ! -e "$tmp/rejected"
 
+cat > "$tmp/trap.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @trap() -> void {
+entry:
+  unreachable
+}
+IR
+"$ccx" -Iruntime/include --emit=obj src/parse.c -o "$tmp/own_parse.o"
+"$ccx" -Iruntime/include --emit=obj runtime/string.c -o "$tmp/runtime_string.o"
+"$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
+"$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
+cat > "$tmp/dead_edge.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @main() -> i32 {
+entry:
+  br join
+dead:
+  %unavailable = add.wrap.i32 40, 2
+  br join
+join:
+  ret %unavailable
+}
+IR
+if "$ccx" --emit=obj "$tmp/dead_edge.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "SSA definition does not dominate use" "$tmp/error"
+
 run_target()
 {
     bin=$1
@@ -488,4 +519,5 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/arrays"
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
+    run_target "$tmp/parser_bootstrap"
 fi

@@ -15,9 +15,9 @@
 #define MAX_GLOBALS 128
 #define MAX_GLOBAL_SIZE (32 * 1024 * 1024)
 #define MAX_INITIALIZED_DATA (2 * 1024 * 1024)
-#define MAX_BLOCKS 64
-#define MAX_VALUES 192
-#define MAX_IR_OPS 256
+#define MAX_BLOCKS 256
+#define MAX_VALUES 512
+#define MAX_IR_OPS 1024
 #define MAX_CODE (512 * 1024)
 #define MAX_FIXUPS (MAX_CODE / 4)
 
@@ -44,6 +44,8 @@ typedef struct {
     Location loc;
     char text[NAME_SIZE];
     const char *cursor;
+    const char *token_start;
+    size_t token_size;
     const char *path;
     const SourceLine *source_lines;
     unsigned source_line_count;
@@ -94,7 +96,7 @@ typedef struct {
 typedef enum { I32, I64, PTR, VOID } Type;
 typedef enum {
     BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS,
-    UNREACHABLE
+    UNREACHABLE, PTRDIFF
 } Kind;
 
 typedef struct {
@@ -237,6 +239,7 @@ int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);
 int ir_block(const Function *f, const char *name);
+int ir_block_reachable(const Function *f, unsigned index);
 int ir_value(const Function *f, const char *name);
 
 void compile(Code *code, Module *module, const Target *target, int executable, int relocatable);

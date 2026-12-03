@@ -103,7 +103,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
 {
     const char *type = ir_type_name(op->type);
     add(t, "  ");
-    if (op->kind == BINARY || op->kind == ALLOC || op->kind == PTRADD ||
+    if (op->kind == BINARY || op->kind == ALLOC || op->kind == PTRADD || op->kind == PTRDIFF ||
         op->kind == LOAD || op->kind == COMPARE || op->kind == CAST || op->kind == ADDRESS ||
         ((op->kind == CALL || op->kind == ICALL) && op->type != VOID)) {
         add(t, "%");
@@ -173,6 +173,10 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         break;
     case PTRADD:
         add(t, "ptradd ");
+        operands(t, op);
+        break;
+    case PTRDIFF:
+        add(t, "ptrdiff ");
         operands(t, op);
         break;
     case LOAD:

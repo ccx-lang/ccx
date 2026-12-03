@@ -95,10 +95,19 @@ typedef struct {
     size_t first_named, first_global, count;
 } SymbolPlan;
 
-static void plan_symbols(SymbolPlan *plan, const Module *module, size_t anchors, int executable)
+static void plan_symbols(SymbolPlan *plan, const Module *module, const Code *code,
+                         size_t anchors, int executable)
 {
+    unsigned char functions_used[MAX_FUNCS] = {0}, objects_used[MAX_GLOBALS] = {0};
     size_t i;
     int internal;
+    for (i = 0; i < code->fix_count && !executable; ++i) {
+        const Fixup *fix = &code->fixups[i];
+        if (fix->kind == FIX_OBJECT)
+            objects_used[fix->target] = 1;
+        else
+            functions_used[fix->target] = 1;
+    }
     plan->first_named = 2 + anchors;
     plan->count = plan->first_named;
     for (internal = 1; internal >= 0; --internal) {
@@ -109,12 +118,12 @@ static void plan_symbols(SymbolPlan *plan, const Module *module, size_t anchors,
         }
         for (i = 0; i < module->count; ++i) {
             const Function *f = &module->functions[i];
-            if (f->internal == internal && (!f->declared || (!internal && !executable)))
+            if (f->internal == internal && (!f->declared || functions_used[i]))
                 plan->functions[i] = plan->count++;
         }
         for (i = 0; i < module->global_count; ++i) {
             const Global *g = &module->globals[i];
-            if (g->internal == internal && (!g->declared || (!internal && !executable)))
+            if (g->internal == internal && (!g->declared || objects_used[i]))
                 plan->objects[i] = plan->count++;
         }
     }
@@ -164,7 +173,7 @@ void elf_write(const char *path, const Target *target, const Module *module,
         if (anchors)
             str_size += sizeof anchor_name;
     }
-    plan_symbols(&plan, module, anchors, executable);
+    plan_symbols(&plan, module, code, anchors, executable);
     sym_size = plan.count * SYMBOL;
     type_size = executable ? 0 : (plan.count - plan.first_named) * FN_TYPES;
     for (i = 0; i < module->count; ++i) {

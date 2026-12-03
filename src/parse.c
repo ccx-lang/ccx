@@ -60,15 +60,17 @@ void next(Parser *p)
     }
     p->loc.column = p->column;
     start = p->cursor;
+    p->token_start = start;
+    p->token_size = 0;
     if (!*start) {
         p->text[0] = '\0';
         return;
     }
     advance(p);
-    if (p->c_mode && *start == '\'') {
-        while (*p->cursor != '\'') {
+    if (p->c_mode && (*start == '\'' || *start == '"')) {
+        while (*p->cursor != *start) {
             if (!*p->cursor || *p->cursor == '\n' || *p->cursor == '\r')
-                fail(p->loc, "unterminated character constant", NULL);
+                fail(p->loc, "unterminated quoted literal", NULL);
             if (*p->cursor == '\\' && p->cursor[1])
                 advance(p);
             advance(p);
@@ -89,6 +91,12 @@ void next(Parser *p)
             advance(p);
     }
     size = (size_t)(p->cursor - start);
+    p->token_size = size;
+    if (p->c_mode && *start == '"') {
+        p->text[0] = '"';
+        p->text[1] = 0;
+        return;
+    }
     if (size >= sizeof p->text)
         fail(p->loc, "token exceeds length limit", NULL);
     memcpy(p->text, start, size);

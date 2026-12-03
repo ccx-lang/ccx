@@ -416,6 +416,7 @@ static void generate(Emitter *e, const Module *m)
             switch (op->kind) {
             case BINARY:
             case PTRADD:
+            case PTRDIFF:
                 binary(e, op);
                 break;
             case CALL:
@@ -465,7 +466,7 @@ static void generate(Emitter *e, const Module *m)
                     emit(e, "narrow.i8.high", op->loc, reg, 0);
                     emit(e, op->name[9] == 's' ? "narrow.i8s.low" : "narrow.i8u.low",
                          op->loc, reg, 0);
-                } else {
+                } else if (op->type == I32 || !strcmp(op->name, "sext")) {
                     emit(e, op->type == I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
                 }
                 stack_store(e, op->loc, reg, slot(e, op->result), 0);

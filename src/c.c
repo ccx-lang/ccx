@@ -58,6 +58,11 @@ typedef struct {
 } Local;
 
 typedef struct {
+    unsigned repeat;
+    int done;
+} Loop;
+
+typedef struct {
     Parser *p;
     Module *module;
     const Target *target;
@@ -74,6 +79,7 @@ typedef struct {
     unsigned local_count;
     Function *fn;
     Prototype *proto;
+    Loop *loop;
     int block;
 } Frontend;
 
@@ -89,6 +95,15 @@ static const Local *ordinary(Frontend *c, const char *id)
         if (!strcmp(c->locals[i].name, id))
             return &c->locals[i];
     return NULL;
+}
+
+static int type_token(Frontend *c, const char *token)
+{
+    const Local *entry = ordinary(c, token);
+    return !strcmp(token, "int") || !strcmp(token, "long") || !strcmp(token, "char") ||
+           !strcmp(token, "void") || !strcmp(token, "const") || !strcmp(token, "struct") ||
+           !strcmp(token, "enum") || !strcmp(token, "unsigned") || !strcmp(token, "signed") ||
+           (entry && entry->alias);
 }
 
 static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned extent, int qualified)
@@ -705,6 +720,25 @@ static int unsigned_type(Frontend *c, CType t)
     return k == C_UINT || k == C_ULONG;
 }
 
+static int null_constant(Frontend *c, Expr e)
+{
+    return integer_type(c, e.type) && !e.lvalue && !e.value.name[0] && !e.value.integer;
+}
+
+static CType common_pointer(Frontend *c, CType left, CType right, int relational, Location loc)
+{
+    CType a = pointed(c, left, loc), b = pointed(c, right, loc);
+    CType plain_a = qualification(c, a, 0), plain_b = qualification(c, b, 0);
+    int qualified = c->types[a].qualified || c->types[b].qualified;
+    if (plain_a == plain_b &&
+        (!relational || (kind(c, a) != C_VOID && kind(c, a) != C_FUNCTION)))
+        return pointer(c, qualification(c, plain_a, qualified));
+    if (!relational && (kind(c, a) == C_VOID || kind(c, b) == C_VOID) &&
+        kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION)
+        return pointer(c, qualification(c, scalar(c, C_VOID), qualified));
+    fail(loc, "incompatible pointer operands", NULL);
+}
+
 static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
 {
     expr = decay(c, expr);
@@ -740,8 +774,7 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
              (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION)))
             return load(c, expr, loc);
     }
-    if (kind(c, dest) == C_POINTER && integer_type(c, from) &&
-        !expr.lvalue && !expr.value.name[0] && !expr.value.integer)
+    if (kind(c, dest) == C_POINTER && null_constant(c, expr))
         return expr.value;
     fail(loc, "incompatible C types or discarded const qualifier", NULL);
 }
@@ -754,6 +787,7 @@ static unsigned block_new(Frontend *c, Location loc)
         fail(loc, "too many C control-flow blocks", NULL);
     c->fn->blocks++;
     b = &c->fn->block[i];
+    memset(b, 0, sizeof *b);
     b->loc = loc;
     numbered(b->name, 'b', i);
     return i;
@@ -877,25 +911,110 @@ static int64_t signed_bits(uint64_t n)
     return n <= INT64_MAX ? (int64_t)n : -1 - (int64_t)(UINT64_MAX - n);
 }
 
-static int character_constant(Parser *p)
+static int hex_digit(unsigned char c)
 {
-    const unsigned char *s = (const unsigned char *)p->text + 1;
-    size_t n = strlen(p->text);
-    int value = *s;
-    if (n == 3 && *s != '\\') {
-        next(p);
-        return value;
-    }
-    if (n == 4 && *s == '\\') {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static unsigned literal_byte(const unsigned char **input, const unsigned char *end, Location loc)
+{
+    const unsigned char *s = *input;
+    unsigned value;
+    if (s == end)
+        fail(loc, "missing character in literal", NULL);
+    value = *s++;
+    if (value == '\\') {
         const char escapes[] = "abfnrtv\\'\"?";
-        const char values[] = "\a\b\f\n\r\t\v\\'\"?";
-        const char *e = strchr(escapes, s[1]);
-        if (e || s[1] == '0') {
-            next(p);
-            return e ? values[e - escapes] : 0;
+        const unsigned char values[] = "\a\b\f\n\r\t\v\\'\"?";
+        const char *e;
+        if (s == end)
+            fail(loc, "incomplete escape sequence", NULL);
+        e = strchr(escapes, *s);
+        if (e) {
+            value = values[e - escapes];
+            s++;
+        } else if (*s == 'x') {
+            int d;
+            ++s;
+            value = 0;
+            if (s == end || hex_digit(*s) < 0)
+                fail(loc, "hexadecimal escape requires digits", NULL);
+            while (s != end && (d = hex_digit(*s)) >= 0) {
+                value = value * 16 + (unsigned)d;
+                if (value > 255)
+                    fail(loc, "escape exceeds byte range", NULL);
+                s++;
+            }
+        } else if (*s >= '0' && *s <= '7') {
+            unsigned n = 0;
+            value = 0;
+            while (s != end && n++ < 3 && *s >= '0' && *s <= '7')
+                value = value * 8 + (unsigned)(*s++ - '0');
+            if (value > 255)
+                fail(loc, "escape exceeds byte range", NULL);
+        } else {
+            fail(loc, "unsupported escape sequence", NULL);
         }
     }
-    fail(p->loc, "unsupported character constant", p->text);
+    *input = s;
+    return value;
+}
+
+static int character_constant(Parser *p)
+{
+    const unsigned char *s = (const unsigned char *)p->token_start + 1;
+    const unsigned char *end = s + p->token_size - 2;
+    unsigned value = literal_byte(&s, end, p->loc);
+    if (s != end)
+        fail(p->loc, "multi-byte character constants are not supported", NULL);
+    next(p);
+    return (int)value;
+}
+
+static Expr string_literal(Frontend *c)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    unsigned size = 0, capacity = 0, index = c->module->global_count;
+    unsigned char *data = NULL;
+    Global *g;
+    if (index == MAX_GLOBALS)
+        fail(loc, "too many global objects for string literal", NULL);
+    do {
+        const unsigned char *s = (const unsigned char *)p->token_start + 1;
+        const unsigned char *end = s + p->token_size - 2;
+        while (s != end) {
+            if (size == MAX_INITIALIZED_DATA - 1)
+                fail(loc, "string literal exceeds size limit", NULL);
+            if (size + 1 >= capacity) {
+                capacity = capacity ? capacity * 2 : 32;
+                data = host_resize(data, capacity);
+            }
+            data[size++] = (unsigned char)literal_byte(&s, end, p->loc);
+        }
+        next(p);
+    } while (is(c, "\""));
+    if (!data)
+        data = host_resize(NULL, 1);
+    data[size++] = 0;
+    g = &c->module->globals[c->module->global_count++];
+    memset(g, 0, sizeof *g);
+    strcpy(g->name, "ccx.string.");
+    decimal(g->name + strlen(g->name), index);
+    g->loc = loc;
+    g->size = size;
+    g->alignment = 1;
+    g->storage = RODATA;
+    g->internal = 1;
+    g->initial = data;
+    c->global_types[index] = intern_extent(c, C_ARRAY, scalar(c, C_CHAR), size, 0);
+    return global_expr(c, index, loc);
 }
 
 static Expr integer_literal(Frontend *c)
@@ -928,16 +1047,72 @@ static Expr constant_result(Frontend *c, CType type, uint64_t bits, Location loc
     return rvalue(type, integer(loc, value));
 }
 
-static Expr constant_sizeof(Frontend *c, Location loc)
+static int type_parenthesis(Frontend *c)
+{
+    Parser look = *c->p;
+    return take(&look, "(") && type_token(c, look.text);
+}
+
+static CType parenthesized_type(Frontend *c, Location loc)
 {
     char unused[NAME_SIZE] = {0};
     CType t;
-    unsigned alignment, size;
     expect(c->p, "(");
     t = declarator(c, base_type(c, 0), unused, 0);
     if (unused[0])
-        fail(loc, "sizeof type name cannot declare an identifier", unused);
+        fail(loc, "type name cannot declare an identifier", unused);
     expect(c->p, ")");
+    return t;
+}
+
+static Expr unary(Frontend *c);
+
+/* Parse and type-check an unevaluated operand before discarding the IR it produced. */
+static CType unevaluated_type(Frontend *c, Location loc)
+{
+    Function *previous = c->fn, *f = previous;
+    int active = c->block;
+    Block saved = {0};
+    unsigned operations, definitions, blocks;
+    unsigned globals = c->module->global_count;
+    int temporary = !f || active < 0;
+    CType t;
+    if (temporary) {
+        f = host_resize(NULL, sizeof *f);
+        memset(f, 0, sizeof *f);
+        c->fn = f;
+        block_enter(c, block_new(c, loc));
+    } else if (active >= 0) {
+        saved = f->block[active];
+    }
+    operations = f->operations;
+    definitions = f->definitions;
+    blocks = f->blocks;
+    t = unary(c).type;
+    while (c->module->global_count > globals) {
+        Global *g = &c->module->globals[--c->module->global_count];
+        host_resize(g->initial, 0);
+        memset(g, 0, sizeof *g);
+    }
+    if (!temporary) {
+        f->operations = operations;
+        f->definitions = definitions;
+        f->blocks = blocks;
+        if (active >= 0)
+            f->block[active] = saved;
+    } else {
+        host_resize(f->op, 0);
+        host_resize(f, 0);
+        c->fn = previous;
+    }
+    c->block = active;
+    return t;
+}
+
+static Expr size_of(Frontend *c, Location loc)
+{
+    CType t = type_parenthesis(c) ? parenthesized_type(c, loc) : unevaluated_type(c, loc);
+    unsigned alignment, size;
     size = layout(c, t, &alignment, loc);
     return rvalue(scalar(c, C_ULONG), integer(loc, size));
 }
@@ -970,7 +1145,7 @@ static Expr constant_unary(Frontend *c)
             result = rvalue(scalar(c, C_INT), integer(loc, !n));
         }
     } else if (take(p, "sizeof")) {
-        result = constant_sizeof(c, loc);
+        result = size_of(c, loc);
     } else if (p->text[0] == '\'') {
         result = rvalue(scalar(c, C_INT), integer(loc, character_constant(p)));
     } else if (p->text[0] >= '0' && p->text[0] <= '9') {
@@ -1116,6 +1291,8 @@ static Expr primary(Frontend *c)
         return integer_literal(c);
     if (p->text[0] == '\'')
         return rvalue(scalar(c, C_INT), integer(loc, character_constant(p)));
+    if (is(c, "\""))
+        return string_literal(c);
     fail(loc, "expected C expression", p->text);
 }
 
@@ -1138,9 +1315,8 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, Locatio
     return postfix ? old : rvalue(dest.type, updated);
 }
 
-static Expr postfix(Frontend *c)
+static Expr postfix_tail(Frontend *c, Expr base)
 {
-    Expr base = primary(c);
     Parser *p = c->p;
     while (is(c, ".") || is(c, "->") || is(c, "(") || is(c, "[") ||
            is(c, "++") || is(c, "--")) {
@@ -1232,12 +1408,55 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
     return rvalue(base.type, pointer_add(c, address, index, loc));
 }
 
+static void initialize(Frontend *c, Expr dest, Location loc);
+
+static Expr explicit_cast(Frontend *c, CType dest, Expr source, Location loc)
+{
+    CKind from, to = kind(c, dest);
+    Value v;
+    Operation *op;
+    source = decay(c, source);
+    from = kind(c, source.type);
+    if (to == C_VOID)
+        return rvalue(dest, integer(loc, 0));
+    if (from == C_POINTER && to == C_POINTER)
+        return rvalue(dest, load(c, source, loc));
+    if (from == C_POINTER && integer_type(c, dest)) {
+        CType wide = scalar(c, C_ULONG);
+        v = load(c, source, loc);
+        op = append(c, loc, CAST);
+        strcpy(op->name, "ptrtoint");
+        op->type = I64;
+        op->args[0] = v;
+        source = rvalue(wide, result(c, op, I64));
+    } else if (to == C_POINTER && integer_type(c, source.type)) {
+        v = convert(c, source, scalar(c, C_ULONG), loc);
+        op = append(c, loc, CAST);
+        strcpy(op->name, "inttoptr");
+        op->type = PTR;
+        op->args[0] = v;
+        return rvalue(dest, result(c, op, PTR));
+    }
+    if (!integer_type(c, source.type) || !integer_type(c, dest))
+        fail(loc, "unsupported scalar cast", NULL);
+    return rvalue(dest, convert(c, source, dest, loc));
+}
+
 static Expr unary(Frontend *c)
 {
     Parser *p = c->p;
     Location loc = p->loc;
     if (take(p, "sizeof"))
-        return constant_sizeof(c, loc);
+        return size_of(c, loc);
+    if (type_parenthesis(c)) {
+        CType t = parenthesized_type(c, loc);
+        if (is(c, "{")) {
+            Expr dest = object(c, t, loc);
+            initialize(c, dest, loc);
+            return postfix_tail(c, dest);
+        }
+        return explicit_cast(c, t, unary(c), loc);
+    }
     if (take(p, "&")) {
         Expr e = unary(c);
         if (!e.lvalue && kind(c, e.type) != C_FUNCTION)
@@ -1275,7 +1494,7 @@ static Expr unary(Frontend *c)
         return compute(c, BINARY, lower_type(c, e.type, loc) == I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                        e.type, integer(loc, 0), v, loc);
     }
-    return postfix(c);
+    return postfix_tail(c, primary(c));
 }
 
 static int precedence(const char *op)
@@ -1285,7 +1504,7 @@ static int precedence(const char *op)
     if (!strcmp(op, "==") || !strcmp(op, "!=")) return 3;
     if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) return 4;
     if (!strcmp(op, "+") || !strcmp(op, "-")) return 5;
-    if (!strcmp(op, "*")) return 6;
+    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 6;
     return 0;
 }
 
@@ -1304,13 +1523,34 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, L
     CType t = promoted(c, left.type, right.type);
     char opcode[NAME_SIZE];
     Value a, b;
+    left = decay(c, left);
+    right = decay(c, right);
+    if (*symbol == '-' && kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER) {
+        CType lt = qualification(c, pointed(c, left.type, loc), 0);
+        CType rt = qualification(c, pointed(c, right.type, loc), 0);
+        CType wide = scalar(c, C_LONG);
+        unsigned align, bytes = layout(c, lt, &align, loc);
+        Expr distance;
+        if (lt != rt)
+            fail(loc, "pointer subtraction requires compatible element types", NULL);
+        a = load(c, left, loc);
+        b = load(c, right, loc);
+        distance = compute(c, PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
+        return bytes == 1 ? distance :
+               compute(c, BINARY, "div.s.i64", wide, distance.value, integer(loc, bytes), loc);
+    }
     if ((*symbol == '+' || *symbol == '-') &&
         (kind(c, left.type) == C_POINTER || kind(c, right.type) == C_POINTER ||
          kind(c, left.type) == C_ARRAY || kind(c, right.type) == C_ARRAY))
         return pointer_arithmetic(c, left, right, *symbol == '-', loc);
     if (!integer_type(c, left.type) || !integer_type(c, right.type))
         fail(loc, "arithmetic requires integer operands", symbol);
-    strcpy(opcode, *symbol == '+' ? "add.wrap." : *symbol == '-' ? "sub.wrap." : "mul.wrap.");
+    if (*symbol == '/' || *symbol == '%') {
+        strcpy(opcode, *symbol == '/' ? "div." : "rem.");
+        strcat(opcode, unsigned_type(c, t) ? "u." : "s.");
+    } else {
+        strcpy(opcode, *symbol == '+' ? "add.wrap." : *symbol == '-' ? "sub.wrap." : "mul.wrap.");
+    }
     strcat(opcode, ir_type_name(lower_type(c, t, loc)));
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
@@ -1327,6 +1567,8 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, L
     right = decay(c, right);
     if (integer_type(c, left.type) && integer_type(c, right.type))
         t = promoted(c, left.type, right.type);
+    else if (kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER)
+        t = common_pointer(c, left.type, right.type, !equality, loc);
     else if (equality && kind(c, left.type) == C_POINTER)
         t = left.type;
     else if (equality && kind(c, right.type) == C_POINTER)
@@ -1342,7 +1584,8 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, L
         a = b;
         b = saved;
     }
-    answer = compute(c, COMPARE, unsigned_type(c, t) ? "lt.u" : "lt.s", t, a, b, loc);
+    answer = compute(c, COMPARE, kind(c, t) == C_POINTER || unsigned_type(c, t) ? "lt.u" : "lt.s",
+                     t, a, b, loc);
     if (symbol[1] == '=')
         answer = compute(c, COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
     return answer;
@@ -1397,36 +1640,63 @@ static Expr binary_expr(Frontend *c, int minimum)
     return left;
 }
 
+static CType conditional_type(Frontend *c, Expr yes, Expr no, Location loc)
+{
+    CKind a = kind(c, yes.type), b = kind(c, no.type);
+    if (integer_type(c, yes.type) && integer_type(c, no.type))
+        return promoted(c, yes.type, no.type);
+    if (a == C_VOID && b == C_VOID)
+        return scalar(c, C_VOID);
+    if (a == C_POINTER && b == C_POINTER)
+        return common_pointer(c, yes.type, no.type, 0, loc);
+    if (a == C_POINTER && null_constant(c, no))
+        return qualification(c, yes.type, 0);
+    if (b == C_POINTER && null_constant(c, yes))
+        return qualification(c, no.type, 0);
+    fail(loc, "unsupported conditional operands", NULL);
+}
+
+static void conditional_result(Frontend *c, Expr value, CType type, unsigned join, Location loc)
+{
+    if (kind(c, type) == C_VOID)
+        jump(c, join, loc);
+    else
+        jump_value(c, join, convert(c, value, type, loc), loc);
+}
+
 static Expr conditional(Frontend *c)
 {
     Expr test = binary_expr(c, 1);
     Location loc = c->p->loc;
     if (take(c->p, "?")) {
-        unsigned yes = block_new(c, loc), no = block_new(c, loc), join = block_new(c, loc);
-        Expr first, second, value;
+        unsigned yes = block_new(c, loc), no = block_new(c, loc), join;
+        int convert_yes = -1;
+        Expr first, second;
         CType t;
-        int integers;
-        Value v;
         branch(c, test, yes, no, loc);
         block_enter(c, yes);
         first = decay(c, expression(c));
         expect(c->p, ":");
-        integers = integer_type(c, first.type);
-        t = integers ? scalar(c, C_LONG) : qualification(c, first.type, 0);
-        v = convert(c, first, t, loc);
-        jump_value(c, join, v, loc);
+        if (c->block >= 0) {
+            convert_yes = (int)block_new(c, loc);
+            jump(c, (unsigned)convert_yes, loc);
+        }
         block_enter(c, no);
         second = decay(c, conditional(c));
-        if (integers != integer_type(c, second.type))
-            fail(loc, "unsupported mixed conditional operands", NULL);
-        v = convert(c, second, t, loc);
-        jump_value(c, join, v, loc);
-        value = merge(c, join, t, loc);
-        if (integers) {
-            CType common = promoted(c, first.type, second.type);
-            return rvalue(common, convert(c, value, common, loc));
+        t = conditional_type(c, first, second, loc);
+        if (c->block < 0 && convert_yes < 0)
+            return rvalue(t, integer(loc, 0));
+        join = block_new(c, loc);
+        if (c->block >= 0)
+            conditional_result(c, second, t, join, loc);
+        if (convert_yes >= 0) {
+            block_enter(c, (unsigned)convert_yes);
+            conditional_result(c, first, t, join, loc);
         }
-        return value;
+        if (kind(c, t) != C_VOID)
+            return merge(c, join, t, loc);
+        block_enter(c, join);
+        return rvalue(t, integer(loc, 0));
     }
     return test;
 }
@@ -1596,10 +1866,7 @@ static void initialize(Frontend *c, Expr dest, Location loc)
 
 static int starts_type(Frontend *c)
 {
-    const Local *entry = ordinary(c, c->p->text);
-    return is(c, "int") || is(c, "long") || is(c, "char") || is(c, "void") || is(c, "const") ||
-           is(c, "struct") || is(c, "enum") || is(c, "unsigned") || is(c, "signed") || is(c, "typedef") ||
-           (entry && entry->alias);
+    return is(c, "typedef") || type_token(c, c->p->text);
 }
 
 static void local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
@@ -1667,11 +1934,77 @@ static void compound(Frontend *c, unsigned scope)
 {
     expect(c->p, "{");
     while (!take(c->p, "}")) {
+        if (c->block < 0)
+            block_enter(c, block_new(c, c->p->loc));
         if (starts_type(c))
             declaration(c, scope);
         else
             statement(c);
     }
+    c->local_count = scope;
+}
+
+static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, Location loc)
+{
+    if (!test.lvalue && !test.value.name[0] && test.value.integer) {
+        jump(c, body, loc);
+    } else {
+        if (loop->done < 0)
+            loop->done = (int)block_new(c, loc);
+        branch(c, test, body, (unsigned)loop->done, loc);
+    }
+}
+
+static void loop_body(Frontend *c, Loop *loop, unsigned body, Location loc)
+{
+    Loop *previous = c->loop;
+    c->loop = loop;
+    block_enter(c, body);
+    statement(c);
+    if (c->block >= 0)
+        jump(c, loop->repeat, loc);
+    c->loop = previous;
+}
+
+static void finish_loop(Frontend *c, const Loop *loop)
+{
+    if (loop->done >= 0)
+        block_enter(c, (unsigned)loop->done);
+}
+
+static void for_statement(Frontend *c, Location loc)
+{
+    Parser *p = c->p;
+    unsigned scope = c->local_count;
+    unsigned head, body;
+    Loop loop;
+    expect(p, "(");
+    if (starts_type(c)) {
+        declaration(c, scope);
+    } else if (!take(p, ";")) {
+        expression(c);
+        expect(p, ";");
+    }
+    head = block_new(c, loc);
+    body = block_new(c, loc);
+    loop = (Loop){block_new(c, loc), -1};
+    jump(c, head, loc);
+    block_enter(c, head);
+    if (take(p, ";")) {
+        jump(c, body, loc);
+    } else {
+        Expr test = expression(c);
+        expect(p, ";");
+        conditional_loop(c, test, body, &loop, loc);
+    }
+    block_enter(c, loop.repeat);
+    if (!take(p, ")")) {
+        expression(c);
+        expect(p, ")");
+    }
+    jump(c, head, loc);
+    loop_body(c, &loop, body, loc);
+    finish_loop(c, &loop);
     c->local_count = scope;
 }
 
@@ -1723,20 +2056,46 @@ static void statement(Frontend *c)
                 jump(c, no, loc);
             block_enter(c, no);
         }
+    } else if (take(p, "for")) {
+        for_statement(c, loc);
     } else if (take(p, "while")) {
         Expr test;
-        unsigned head = block_new(c, loc), body = block_new(c, loc), done = block_new(c, loc);
-        jump(c, head, loc);
-        block_enter(c, head);
+        Loop loop = {block_new(c, loc), -1};
+        unsigned body = block_new(c, loc);
+        jump(c, loop.repeat, loc);
+        block_enter(c, loop.repeat);
         expect(p, "(");
         test = expression(c);
         expect(p, ")");
-        branch(c, test, body, done, loc);
-        block_enter(c, body);
-        statement(c);
-        if (c->block >= 0)
-            jump(c, head, loc);
-        block_enter(c, done);
+        conditional_loop(c, test, body, &loop, loc);
+        loop_body(c, &loop, body, loc);
+        finish_loop(c, &loop);
+    } else if (take(p, "do")) {
+        Loop loop = {block_new(c, loc), -1};
+        unsigned body = block_new(c, loc);
+        Expr test;
+        jump(c, body, loc);
+        loop_body(c, &loop, body, loc);
+        block_enter(c, loop.repeat);
+        expect(p, "while");
+        expect(p, "(");
+        test = expression(c);
+        expect(p, ")");
+        expect(p, ";");
+        conditional_loop(c, test, body, &loop, loc);
+        finish_loop(c, &loop);
+    } else if (is(c, "break") || is(c, "continue")) {
+        int breaking = take(p, "break");
+        int destination;
+        if (!breaking)
+            expect(p, "continue");
+        expect(p, ";");
+        if (!c->loop)
+            fail(loc, "loop control statement outside a loop", NULL);
+        if (breaking && c->loop->done < 0)
+            c->loop->done = (int)block_new(c, loc);
+        destination = breaking ? c->loop->done : (int)c->loop->repeat;
+        jump(c, (unsigned)destination, loc);
     } else if (!take(p, ";")) {
         expression(c);
         expect(p, ";");
@@ -1770,11 +2129,15 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
     }
     compound(c, scope);
     if (c->block >= 0) {
-        if (f->no_return)
-            fail(loc, "control reaches end of _Noreturn function", f->name);
-        if (f->result != VOID && strcmp(f->name, "main"))
-            fail(loc, "control reaches end of non-void function", f->name);
-        append(c, loc, RET)->args[0] = integer(loc, 0);
+        if (!ir_block_reachable(f, (unsigned)c->block)) {
+            append(c, loc, UNREACHABLE);
+        } else {
+            if (f->no_return)
+                fail(loc, "control reaches end of _Noreturn function", f->name);
+            if (f->result != VOID && strcmp(f->name, "main"))
+                fail(loc, "control reaches end of non-void function", f->name);
+            append(c, loc, RET)->args[0] = integer(loc, 0);
+        }
         block_end(c);
     }
 }

@@ -268,6 +268,11 @@ static Kind operation(Parser *p, Function *f, int block)
             op->type = PTR;
             strcpy(op->name, "add.wrap.i64");
             operands(p, op);
+        } else if (take(p, "ptrdiff")) {
+            op->kind = PTRDIFF;
+            op->type = I64;
+            strcpy(op->name, "sub.wrap.i64");
+            operands(p, op);
         } else if (take(p, "load")) {
             op->kind = LOAD;
             if (!strcmp(p->text, "i8s") || !strcmp(p->text, "i8u")) {
@@ -283,6 +288,12 @@ static Kind operation(Parser *p, Function *f, int block)
             name(p, op->name);
             op->type = type(p);
             operands(p, op);
+        } else if (!strcmp(p->text, "ptrtoint") || !strcmp(p->text, "inttoptr")) {
+            op->kind = CAST;
+            strcpy(op->name, p->text);
+            next(p);
+            op->type = type(p);
+            value(p, &op->args[0]);
         } else if (!strcmp(p->text, "sext") || !strcmp(p->text, "zext") ||
                    !strcmp(p->text, "trunc") || !strcmp(p->text, "narrow.i8s") ||
                    !strcmp(p->text, "narrow.i8u")) {
@@ -373,54 +384,101 @@ static unsigned edges(const Operation *op)
     return op->kind == CBR ? 2 : op->kind == BR;
 }
 
-static uint64_t bit(unsigned index)
+enum { SET_WORDS = (MAX_BLOCKS + 63) / 64 };
+
+typedef struct {
+    uint64_t word[SET_WORDS];
+} BlockSet;
+
+static int set_has(const BlockSet *set, unsigned n)
 {
-    return UINT64_C(1) << index;
+    return (set->word[n / 64] >> (n % 64)) & 1;
 }
 
-static void dominance(const Function *f, uint64_t dom[MAX_BLOCKS])
+static void set_add(BlockSet *set, unsigned n)
 {
-    uint64_t pred[MAX_BLOCKS] = {0};
-    uint64_t all = UINT64_MAX >> (64 - f->blocks);
-    uint64_t reachable = 1, old;
-    unsigned b, i, e;
+    set->word[n / 64] |= UINT64_C(1) << (n % 64);
+}
+
+static void reachable_blocks(const Function *f, BlockSet *result)
+{
     int changed;
+    memset(result, 0, sizeof *result);
+    set_add(result, 0);
+    do {
+        unsigned b;
+        changed = 0;
+        for (b = 0; b < f->blocks; ++b) {
+            const Block *block = &f->block[b];
+            const Operation *op;
+            unsigned e;
+            if (!set_has(result, b) || block->end <= block->first)
+                continue;
+            op = &f->op[block->end - 1];
+            for (e = 0; e < edges(op); ++e) {
+                int dest = ir_block(f, op->edges[e].label);
+                if (dest >= 0 && !set_has(result, (unsigned)dest)) {
+                    set_add(result, (unsigned)dest);
+                    changed = 1;
+                }
+            }
+        }
+    } while (changed);
+}
+
+int ir_block_reachable(const Function *f, unsigned index)
+{
+    BlockSet result;
+    reachable_blocks(f, &result);
+    return set_has(&result, index);
+}
+
+static void dominance(const Function *f, BlockSet *dom)
+{
+    BlockSet *pred = host_resize(NULL, f->blocks * sizeof *pred);
+    BlockSet reachable;
+    unsigned b, i, e, w;
+    int changed;
+    memset(pred, 0, f->blocks * sizeof *pred);
+    reachable_blocks(f, &reachable);
+    memset(&dom[0], 0, sizeof dom[0]);
+    set_add(&dom[0], 0);
     for (b = 0; b < f->blocks; ++b) {
         const Operation *op = &f->op[f->block[b].end - 1];
         for (e = 0; e < edges(op); ++e) {
             int dest = ir_block(f, op->edges[e].label);
             if (dest < 0)
                 fail(op->loc, "unknown branch destination", op->edges[e].label);
-            pred[dest] |= bit(b);
+            set_add(&pred[dest], b);
         }
-        dom[b] = b ? all : 1;
+        if (b && set_has(&reachable, b))
+            dom[b] = reachable;
+        else if (b)
+            memset(&dom[b], 255, sizeof dom[b]);
     }
-    do {
-        old = reachable;
-        for (b = 1; b < f->blocks; ++b)
-            if (pred[b] & reachable)
-                reachable |= bit(b);
-    } while (old != reachable);
-    for (b = 1; b < f->blocks; ++b)
-        if (!(reachable & bit(b)))
-            fail(f->block[b].loc, "unreachable block", f->block[b].name);
     do {
         changed = 0;
         for (b = 1; b < f->blocks; ++b) {
-            uint64_t result = all;
-            for (i = 0; i < f->blocks; ++i)
-                if (pred[b] & bit(i))
-                    result &= dom[i];
-            result |= bit(b);
-            if (result != dom[b]) {
+            BlockSet result = reachable;
+            if (!set_has(&reachable, b))
+                continue;
+            for (i = 0; i < f->blocks; ++i) {
+                if (!set_has(&pred[b], i) || !set_has(&reachable, i))
+                    continue;
+                for (w = 0; w < SET_WORDS; ++w)
+                    result.word[w] &= dom[i].word[w];
+            }
+            set_add(&result, b);
+            if (memcmp(&result, &dom[b], sizeof result)) {
                 dom[b] = result;
                 changed = 1;
             }
         }
     } while (changed);
+    host_resize(pred, 0);
 }
 
-static void check_value(const Function *f, uint64_t dom, unsigned block,
+static void check_value(const Function *f, const BlockSet *dom, unsigned block,
                         unsigned order, const Value *v, Type expected)
 {
     int index;
@@ -440,25 +498,25 @@ static void check_value(const Function *f, uint64_t dom, unsigned block,
     d = &f->def[index];
     if (d->type != expected)
         fail(v->loc, "SSA value has wrong type", v->name);
-    if (d->block >= 0 && (!(dom & bit((unsigned)d->block)) ||
+    if (d->block >= 0 && (!set_has(dom, (unsigned)d->block) ||
         ((unsigned)d->block == block && d->order >= (int)order)))
         fail(v->loc, "SSA definition does not dominate use", v->name);
 }
 
 static void validate(const Module *m, const Function *f)
 {
-    uint64_t dom[MAX_BLOCKS];
+    BlockSet *dom = host_resize(NULL, f->blocks * sizeof *dom);
     unsigned b, i, e, a;
     dominance(f, dom);
     for (b = 0; b < f->blocks; ++b) {
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
             const Operation *op = &f->op[i];
             if (op->kind == BINARY || op->kind == COMPARE) {
-                check_value(f, dom[b], b, i, &op->args[0], op->type);
-                check_value(f, dom[b], b, i, &op->args[1], op->type);
+                check_value(f, &dom[b], b, i, &op->args[0], op->type);
+                check_value(f, &dom[b], b, i, &op->args[1], op->type);
                 if (op->kind == COMPARE && strcmp(op->name, "eq") &&
-                    strcmp(op->name, "ne") &&
-                    ((strcmp(op->name, "lt.s") && strcmp(op->name, "lt.u")) || op->type == PTR))
+                    strcmp(op->name, "ne") && strcmp(op->name, "lt.u") &&
+                    (strcmp(op->name, "lt.s") || op->type == PTR))
                     fail(op->loc, "unsupported comparison", op->name);
             } else if (op->kind == ALLOC) {
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
@@ -472,17 +530,28 @@ static void validate(const Module *m, const Function *f)
                     (function >= 0 && m->functions[function].internal && m->functions[function].declared))
                     fail(op->loc, "undefined internal symbol", op->name);
             } else if (op->kind == PTRADD) {
-                check_value(f, dom[b], b, i, &op->args[0], PTR);
-                check_value(f, dom[b], b, i, &op->args[1], I64);
+                check_value(f, &dom[b], b, i, &op->args[0], PTR);
+                check_value(f, &dom[b], b, i, &op->args[1], I64);
+            } else if (op->kind == PTRDIFF) {
+                check_value(f, &dom[b], b, i, &op->args[0], PTR);
+                check_value(f, &dom[b], b, i, &op->args[1], PTR);
             } else if (op->kind == LOAD || op->kind == STORE) {
-                check_value(f, dom[b], b, i, &op->args[0], PTR);
+                check_value(f, &dom[b], b, i, &op->args[0], PTR);
                 if (op->kind == STORE)
-                    check_value(f, dom[b], b, i, &op->args[1], op->type);
+                    check_value(f, &dom[b], b, i, &op->args[1], op->type);
             } else if (op->kind == CAST) {
-                if (op->type != I32 && op->type != I64)
-                    fail(op->loc, "integer conversion requires integer types", NULL);
-                check_value(f, dom[b], b, i, &op->args[0],
-                            !strcmp(op->name, "trunc") ? I64 : I32);
+                Type input;
+                if (!strcmp(op->name, "inttoptr")) {
+                    if (op->type != PTR)
+                        fail(op->loc, "inttoptr requires a pointer result", NULL);
+                    input = I64;
+                } else {
+                    if (op->type != I32 && op->type != I64)
+                        fail(op->loc, "integer conversion requires integer result", NULL);
+                    input = !strcmp(op->name, "ptrtoint") ? PTR :
+                            !strcmp(op->name, "trunc") ? I64 : I32;
+                }
+                check_value(f, &dom[b], b, i, &op->args[0], input);
             } else if (op->kind == CALL) {
                 int id = ir_function(m, op->name);
                 const Function *callee;
@@ -494,15 +563,15 @@ static void validate(const Module *m, const Function *f)
                 if (op->type != callee->result || op->argc != callee->argc)
                     fail(op->loc, "call does not match function signature", op->name);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, dom[b], b, i, &op->args[a], callee->def[a].type);
+                    check_value(f, &dom[b], b, i, &op->args[a], callee->def[a].type);
             } else if (op->kind == ICALL) {
-                check_value(f, dom[b], b, i, &op->callee, PTR);
+                check_value(f, &dom[b], b, i, &op->callee, PTR);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, dom[b], b, i, &op->args[a], op->arg_types[a]);
+                    check_value(f, &dom[b], b, i, &op->args[a], op->arg_types[a]);
             } else if (op->kind == RET && f->result != VOID) {
-                check_value(f, dom[b], b, i, &op->args[0], f->result);
+                check_value(f, &dom[b], b, i, &op->args[0], f->result);
             } else if (op->kind == CBR) {
-                check_value(f, dom[b], b, i, &op->args[0], op->type);
+                check_value(f, &dom[b], b, i, &op->args[0], op->type);
             }
             for (e = 0; e < edges(op); ++e) {
                 const Edge *edge = &op->edges[e];
@@ -510,10 +579,11 @@ static void validate(const Module *m, const Function *f)
                 if (edge->argc != dest->argc)
                     fail(op->loc, "branch argument count does not match block", edge->label);
                 for (a = 0; a < edge->argc; ++a)
-                    check_value(f, dom[b], b, i, &edge->args[a], f->def[dest->param_base + a].type);
+                    check_value(f, &dom[b], b, i, &edge->args[a], f->def[dest->param_base + a].type);
             }
         }
     }
+    host_resize(dom, 0);
 }
 
 static void parse_global(Module *m, Parser *p, int declared, int internal)
