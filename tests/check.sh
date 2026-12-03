@@ -373,6 +373,34 @@ fi
 grep -q "includes_test.c:2:1: include file not found: <angle.h>" "$tmp/error"
 test ! -e "$tmp/rejected"
 
+"$ccx" --emit=ir tests/arrays.c -o "$tmp/arrays.ir"
+"$ccx" --emit=exe tests/arrays.c -o "$tmp/arrays"
+"$ccx" --emit=exe "$tmp/arrays.ir" -o "$tmp/arrays_from_ir"
+cmp "$tmp/arrays" "$tmp/arrays_from_ir"
+cat > "$tmp/vla.c" <<'C'
+int use(int n) { int array[n]; return array[0]; }
+C
+if "$ccx" --emit=obj "$tmp/vla.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "expected integer constant expression: n" "$tmp/error"
+printf 'int bad[12 / 0];\n' > "$tmp/bad_bound.c"
+if "$ccx" --emit=obj "$tmp/bad_bound.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "division by zero in constant expression" "$tmp/error"
+printf 'enum Bad { Overflow = 2147483647 + 1 };\n' > "$tmp/overflow.c"
+if "$ccx" --emit=obj "$tmp/overflow.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "signed overflow in constant expression" "$tmp/error"
+printf 'enum Bad { TooLarge = 4294967295U };\n' > "$tmp/large_enum.c"
+if "$ccx" --emit=obj "$tmp/large_enum.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "enumerator is outside the range of int" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 run_target()
 {
     bin=$1
@@ -399,4 +427,5 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/lp64"
     run_target "$tmp/signed_char"
     run_target "$tmp/includes_test"
+    run_target "$tmp/arrays"
 fi

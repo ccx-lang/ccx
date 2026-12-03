@@ -77,6 +77,7 @@ void next(Parser *p)
     } else if ((*start == '-' && *p->cursor == '>') ||
         (p->c_mode && ((*start == ':' && *p->cursor == ':') ||
         (*p->cursor == '=' && strchr("=!<>+-", *start)) ||
+        ((*start == '<' || *start == '>') && *p->cursor == *start) ||
         ((*start == '&' || *start == '|') && *p->cursor == *start)))) {
         advance(p);
     } else if (letter(*start) || digit(*start) ||
