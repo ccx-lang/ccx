@@ -102,7 +102,7 @@ static void parse_rule(Target *t, Parser *p)
     Rule *rule;
     unsigned i;
     const Instruction *insn;
-    if (t->rule_count == MAX_INSNS)
+    if (t->rule_count == MAX_RULES)
         fail(loc, "too many target rules", NULL);
     rule = &t->rules[t->rule_count];
     name(p, rule->name);

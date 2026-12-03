@@ -1477,34 +1477,45 @@ static Expr unary(Frontend *c)
         next(p);
         return increment(c, unary(c), subtract, 0, loc);
     }
-    if (is(c, "-") || is(c, "+")) {
-        int negate = take(p, "-");
+    if (is(c, "-") || is(c, "+") || is(c, "~")) {
+        char symbol = p->text[0];
         Expr e;
         Value v;
-        if (!negate)
-            expect(p, "+");
+        next(p);
         e = unary(c);
         if (!integer_type(c, e.type))
             fail(loc, "unary arithmetic requires an integer", NULL);
         v = load(c, e, loc);
-        if (character_type(c, e.type))
-            e.type = scalar(c, C_INT);
-        if (!negate)
+        e.type = promoted(c, e.type, scalar(c, C_INT));
+        if (symbol == '+')
             return rvalue(e.type, v);
+        if (symbol == '~')
+            return compute(c, BINARY, lower_type(c, e.type, loc) == I32 ? "xor.i32" : "xor.i64",
+                           e.type, v, integer(loc, -1), loc);
         return compute(c, BINARY, lower_type(c, e.type, loc) == I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                        e.type, integer(loc, 0), v, loc);
     }
     return postfix_tail(c, primary(c));
 }
 
+enum {
+    PREC_LOGICAL_OR = 1, PREC_LOGICAL_AND, PREC_BIT_OR, PREC_BIT_XOR, PREC_BIT_AND,
+    PREC_EQUALITY, PREC_RELATIONAL, PREC_SHIFT, PREC_ADDITIVE, PREC_MULTIPLICATIVE
+};
+
 static int precedence(const char *op)
 {
-    if (!strcmp(op, "||")) return 1;
-    if (!strcmp(op, "&&")) return 2;
-    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 3;
-    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) return 4;
-    if (!strcmp(op, "+") || !strcmp(op, "-")) return 5;
-    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 6;
+    if (!strcmp(op, "||")) return PREC_LOGICAL_OR;
+    if (!strcmp(op, "&&")) return PREC_LOGICAL_AND;
+    if (!strcmp(op, "|")) return PREC_BIT_OR;
+    if (!strcmp(op, "^")) return PREC_BIT_XOR;
+    if (!strcmp(op, "&")) return PREC_BIT_AND;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return PREC_EQUALITY;
+    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">="))
+        return PREC_RELATIONAL;
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return PREC_SHIFT;
+    if (!strcmp(op, "+") || !strcmp(op, "-")) return PREC_ADDITIVE;
+    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return PREC_MULTIPLICATIVE;
     return 0;
 }
 
@@ -1520,7 +1531,8 @@ static CType promoted(Frontend *c, CType a, CType b)
 
 static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, Location loc)
 {
-    CType t = promoted(c, left.type, right.type);
+    char oper = *symbol;
+    CType t = promoted(c, left.type, oper == '<' || oper == '>' ? scalar(c, C_INT) : right.type);
     char opcode[NAME_SIZE];
     Value a, b;
     left = decay(c, left);
@@ -1545,11 +1557,18 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, L
         return pointer_arithmetic(c, left, right, *symbol == '-', loc);
     if (!integer_type(c, left.type) || !integer_type(c, right.type))
         fail(loc, "arithmetic requires integer operands", symbol);
-    if (*symbol == '/' || *symbol == '%') {
-        strcpy(opcode, *symbol == '/' ? "div." : "rem.");
-        strcat(opcode, unsigned_type(c, t) ? "u." : "s.");
-    } else {
-        strcpy(opcode, *symbol == '+' ? "add.wrap." : *symbol == '-' ? "sub.wrap." : "mul.wrap.");
+    switch (oper) {
+    case '+': strcpy(opcode, "add.wrap."); break;
+    case '-': strcpy(opcode, "sub.wrap."); break;
+    case '*': strcpy(opcode, "mul.wrap."); break;
+    case '/': strcpy(opcode, unsigned_type(c, t) ? "div.u." : "div.s."); break;
+    case '%': strcpy(opcode, unsigned_type(c, t) ? "rem.u." : "rem.s."); break;
+    case '&': strcpy(opcode, "and."); break;
+    case '^': strcpy(opcode, "xor."); break;
+    case '|': strcpy(opcode, "or."); break;
+    case '<': strcpy(opcode, "shl."); break;
+    case '>': strcpy(opcode, unsigned_type(c, t) ? "shr.u." : "shr.s."); break;
+    default: fail(loc, "unsupported arithmetic operator", symbol);
     }
     strcat(opcode, ir_type_name(lower_type(c, t, loc)));
     a = convert(c, left, t, loc);
@@ -1620,7 +1639,7 @@ static Expr binary_expr(Frontend *c, int minimum)
         Expr right;
         strcpy(symbol, p->text);
         next(p);
-        if (power <= 2) {
+        if (power <= PREC_LOGICAL_AND) {
             unsigned eval = block_new(c, loc), shortcut = block_new(c, loc), join = block_new(c, loc);
             int disjunction = *symbol == '|';
             branch(c, left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc);
@@ -1633,8 +1652,8 @@ static Expr binary_expr(Frontend *c, int minimum)
             left = merge(c, join, scalar(c, C_INT), loc);
         } else {
             right = binary_expr(c, power + 1);
-            left = power >= 5 ? arithmetic(c, left, right, symbol, loc)
-                              : comparison(c, left, right, symbol, loc);
+            left = power == PREC_EQUALITY || power == PREC_RELATIONAL
+                 ? comparison(c, left, right, symbol, loc) : arithmetic(c, left, right, symbol, loc);
         }
     }
     return left;
@@ -1750,17 +1769,23 @@ static Expr assignment(Frontend *c)
 {
     Expr lhs = conditional(c), rhs;
     Location loc = c->p->loc;
-    char op = c->p->text[0];
+    const char *token = c->p->text;
+    size_t length = strlen(token);
+    char symbol[3] = {0};
     Value v;
-    if (!take(c->p, "=") && !take(c->p, "+=") && !take(c->p, "-="))
-        return lhs;
+    if (!take(c->p, "=")) {
+        if (length < 2 || length > 3 || token[length - 1] != '=')
+            return lhs;
+        memcpy(symbol, token, length - 1);
+        if (!precedence(symbol) || !strcmp(symbol, "<") || !strcmp(symbol, ">"))
+            return lhs;
+        next(c->p);
+    }
     if (!lhs.lvalue || kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
         fail(loc, "assignment requires a modifiable lvalue", NULL);
     rhs = assignment(c);
-    if (op != '=') {
-        char symbol[2] = {op, 0};
+    if (symbol[0])
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
-    }
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
         return (Expr){lhs.type, lhs.value, 0};

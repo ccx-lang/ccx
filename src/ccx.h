@@ -6,6 +6,7 @@
 
 #define NAME_SIZE 80
 #define MAX_INSNS 64
+#define MAX_RULES 128
 #define MAX_FIELDS 16
 #define MAX_OPERANDS 4
 #define MAX_REG_ARGS 16
@@ -90,7 +91,7 @@ typedef struct {
     unsigned args[MAX_REG_ARGS], argc;
     unsigned instruction_count, rule_count;
     Instruction instructions[MAX_INSNS];
-    Rule rules[MAX_INSNS];
+    Rule rules[MAX_RULES];
 } Target;
 
 typedef enum { I32, I64, PTR, VOID } Type;

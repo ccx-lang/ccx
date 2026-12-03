@@ -377,6 +377,10 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=exe tests/arrays.c -o "$tmp/arrays"
 "$ccx" --emit=exe "$tmp/arrays.ir" -o "$tmp/arrays_from_ir"
 cmp "$tmp/arrays" "$tmp/arrays_from_ir"
+"$ccx" --emit=ir tests/bitwise.c -o "$tmp/bitwise.ir"
+"$ccx" --emit=exe tests/bitwise.c -o "$tmp/bitwise"
+"$ccx" --emit=exe "$tmp/bitwise.ir" -o "$tmp/bitwise_from_ir"
+cmp "$tmp/bitwise" "$tmp/bitwise_from_ir"
 cat > "$tmp/vla.c" <<'C'
 int use(int n) { int array[n]; return array[0]; }
 C
@@ -517,6 +521,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/signed_char"
     run_target "$tmp/includes_test"
     run_target "$tmp/arrays"
+    run_target "$tmp/bitwise"
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"

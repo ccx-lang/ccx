@@ -78,11 +78,14 @@ void next(Parser *p)
         advance(p);
     } else if ((*start == '-' && *p->cursor == '>') ||
         (p->c_mode && ((*start == ':' && *p->cursor == ':') ||
-        (*p->cursor == '=' && strchr("=!<>+-", *start)) ||
+        (*p->cursor == '=' && strchr("=!<>+-*/%&^|", *start)) ||
         ((*start == '<' || *start == '>') && *p->cursor == *start) ||
         ((*start == '&' || *start == '|' || *start == '+' || *start == '-') &&
          *p->cursor == *start)))) {
         advance(p);
+        if (p->c_mode && (*start == '<' || *start == '>') &&
+            start[1] == *start && *p->cursor == '=')
+            advance(p);
     } else if (letter(*start) || digit(*start) ||
                (!p->c_mode && *start == '-' && digit(*p->cursor))) {
         while (letter(*p->cursor) || digit(*p->cursor) ||
