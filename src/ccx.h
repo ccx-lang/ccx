@@ -82,6 +82,7 @@ typedef struct {
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits;
     unsigned stack, alignment, result, link, scratch[2];
     unsigned int_align, long_align, ptr_align;
+    unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
     unsigned instruction_count, rule_count;
     Instruction instructions[MAX_INSNS];
@@ -193,6 +194,7 @@ typedef struct {
 _Noreturn void fail(Location loc, const char *message, const char *detail);
 void *host_resize(void *old, size_t size);
 char *host_read(const char *path);
+char *host_read_optional(const char *path);
 unsigned char *host_read_binary(const char *path, size_t *size);
 void host_write(const char *path, const void *bytes, size_t size, int executable);
 
@@ -203,6 +205,7 @@ int take(Parser *p, const char *text);
 void expect(Parser *p, const char *text);
 void name(Parser *p, char out[NAME_SIZE]);
 int64_t number(Parser *p);
+uint64_t c_number(Parser *p, int *is_unsigned, int *is_long);
 unsigned bounded(Parser *p, unsigned max);
 
 void target_parse(Target *t, Parser *p);
@@ -218,7 +221,7 @@ unsigned ir_define(Function *f, Location loc, const char *id, Type type, int blo
 Operation *ir_append(Function *f, Location loc, Kind kind);
 void ir_write(const char *path, const Module *m);
 void c_parse(Module *m, const Target *t, Parser *p);
-void c_preprocess(CSource *s, const char *path);
+void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count);
 void c_source_free(CSource *s);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);

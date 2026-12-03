@@ -65,7 +65,16 @@ void next(Parser *p)
         return;
     }
     advance(p);
-    if ((*start == '-' && *p->cursor == '>') ||
+    if (p->c_mode && *start == '\'') {
+        while (*p->cursor != '\'') {
+            if (!*p->cursor || *p->cursor == '\n' || *p->cursor == '\r')
+                fail(p->loc, "unterminated character constant", NULL);
+            if (*p->cursor == '\\' && p->cursor[1])
+                advance(p);
+            advance(p);
+        }
+        advance(p);
+    } else if ((*start == '-' && *p->cursor == '>') ||
         (p->c_mode && ((*start == ':' && *p->cursor == ':') ||
         (*p->cursor == '=' && strchr("=!<>+-", *start)) ||
         ((*start == '&' || *start == '|') && *p->cursor == *start)))) {
@@ -129,19 +138,9 @@ void name(Parser *p, char out[NAME_SIZE])
     next(p);
 }
 
-int64_t number(Parser *p)
+static uint64_t digits(const char *s, unsigned base, uint64_t max, const Parser *p)
 {
-    const char *s = p->text;
-    unsigned base = 10;
-    int negative = *s == '-';
     uint64_t value = 0;
-    uint64_t max = (uint64_t)INT64_MAX + (unsigned)negative;
-    if (negative)
-        s++;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        base = 16;
-        s += 2;
-    }
     if (!*s)
         fail(p->loc, "expected integer", p->text);
     for (; *s; ++s) {
@@ -158,10 +157,61 @@ int64_t number(Parser *p)
             fail(p->loc, "invalid or out-of-range integer", p->text);
         value = value * base + d;
     }
+    return value;
+}
+
+int64_t number(Parser *p)
+{
+    const char *s = p->text;
+    unsigned base = 10;
+    int negative = *s == '-';
+    uint64_t max = (uint64_t)INT64_MAX + (unsigned)negative;
+    uint64_t value;
+    if (negative)
+        s++;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+    }
+    value = digits(s, base, max, p);
     next(p);
     if (negative)
         return value == max ? INT64_MIN : -(int64_t)value;
     return (int64_t)value;
+}
+
+uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
+{
+    char *end = p->text + strlen(p->text);
+    unsigned base = p->text[0] == '0' ? 8 : 10;
+    const char *s = p->text;
+    uint64_t value;
+    *is_unsigned = 0;
+    *is_long = 0;
+    while (end > p->text && strchr("uUlL", end[-1])) {
+        char suffix = *--end;
+        if ((suffix == 'u' || suffix == 'U') && !*is_unsigned)
+            *is_unsigned = 1;
+        else if ((suffix == 'l' || suffix == 'L') && !*is_long)
+            *is_long = 1;
+        else
+            fail(p->loc, "unsupported integer suffix", p->text);
+    }
+    *end = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+    }
+    value = digits(s, base, UINT64_MAX, p);
+    if (!*is_unsigned && base != 10 &&
+        (value > INT64_MAX || (!*is_long && value > INT32_MAX && value <= UINT32_MAX)))
+        *is_unsigned = 1;
+    if (!*is_unsigned && value > INT64_MAX)
+        fail(p->loc, "signed integer literal is out of range", p->text);
+    if (value > (*is_unsigned ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX))
+        *is_long = 1;
+    next(p);
+    return value;
 }
 
 unsigned bounded(Parser *p, unsigned max)

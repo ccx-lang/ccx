@@ -140,7 +140,10 @@ void target_parse(Target *t, Parser *p)
         {"const", 2}, {"const.more", 2}, {"shift8", 1}, {"adjust", 1}, {"load", 2},
         {"store", 2}, {"stack.addr", 2}, {"mem.load.i32", 2}, {"mem.load.i64", 2},
         {"mem.store.i32", 2}, {"mem.store.i64", 2}, {"trunc.i32", 1}, {"sext.i64", 1},
-        {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2},
+        {"mem.load.i8s", 2}, {"mem.load.i8u", 2}, {"mem.store.i8", 2},
+        {"narrow.i8.high", 1}, {"narrow.i8s.low", 1}, {"narrow.i8u.low", 1},
+        {"zext.i64.high", 1}, {"zext.i64.low", 1},
+        {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2}, {"cmp.lt.u", 2},
         {"return", 0}, {"call", 1}, {"call.indirect", 1}, {"jump", 1},
         {"addr.high", 2}, {"addr.low", 2},
         {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}
@@ -187,6 +190,12 @@ void target_parse(Target *t, Parser *p)
         !t->long_align || (t->long_align & (t->long_align - 1)) ||
         !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
         fail(loc, "invalid data-layout alignment", NULL);
+    expect(p, ";");
+    expect(p, "char");
+    if (take(p, "signed"))
+        t->char_signed = 1;
+    else
+        expect(p, "unsigned");
     expect(p, ";");
     expect(p, "args");
     while (!take(p, ";")) {
@@ -266,7 +275,7 @@ static int64_t operand(const Rule *rule, const int64_t *args, unsigned index)
 
 unsigned target_layout(const Target *t)
 {
-    return (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
+    return (t->char_signed << 24) | (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
 }
 
 int target_fits(const Target *t, const Rule *rule, const int64_t *args)

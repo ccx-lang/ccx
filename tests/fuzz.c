@@ -79,6 +79,11 @@ char *host_read(const char *path)
     return copy;
 }
 
+char *host_read_optional(const char *path)
+{
+    return strcmp(path, "input.c") ? NULL : host_read(path);
+}
+
 void host_write(const char *path, const void *bytes, size_t size, int executable)
 {
     (void)bytes;
@@ -132,7 +137,7 @@ static void exercise(unsigned char kind)
     }
     if (kind == 'C') {
         CSource source = {0};
-        c_preprocess(&source, "input.c");
+        c_preprocess(&source, "input.c", NULL, 0);
         c_parser_init(&p, "input.c", &source);
         c_parse(&module, &target, &p);
     } else {

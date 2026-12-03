@@ -3,7 +3,10 @@
 #include <string.h>
 
 enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64 };
-typedef enum { C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION } CKind;
+typedef enum {
+    C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
+    C_CHAR, C_SCHAR, C_UCHAR
+} CKind;
 typedef unsigned CType;
 
 typedef struct {
@@ -51,6 +54,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     Expr object;
+    int alias;
 } Local;
 
 typedef struct {
@@ -74,6 +78,15 @@ typedef struct {
 static int is(Frontend *c, const char *token)
 {
     return !strcmp(c->p->text, token);
+}
+
+static const Local *ordinary(Frontend *c, const char *id)
+{
+    unsigned i = c->local_count;
+    while (i--)
+        if (!strcmp(c->locals[i].name, id))
+            return &c->locals[i];
+    return NULL;
 }
 
 static CType intern(Frontend *c, CKind kind, unsigned ref, int qualified)
@@ -100,6 +113,18 @@ static CKind kind(Frontend *c, CType type)
     return c->types[type].kind;
 }
 
+static int character_type(Frontend *c, CType t)
+{
+    CKind k = kind(c, t);
+    return k == C_CHAR || k == C_SCHAR || k == C_UCHAR;
+}
+
+static int character_signed(Frontend *c, CType t)
+{
+    CKind k = kind(c, t);
+    return k == C_SCHAR || (k == C_CHAR && c->target->char_signed);
+}
+
 static CType qualification(Frontend *c, CType type, int qualified)
 {
     CTypeInfo t = c->types[type];
@@ -121,8 +146,8 @@ static CType pointed(Frontend *c, CType type, Location loc)
 static Type lower_type(Frontend *c, CType type, Location loc)
 {
     switch (kind(c, type)) {
-    case C_INT: return I32;
-    case C_LONG: return I64;
+    case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: return I32;
+    case C_LONG: case C_ULONG: return I64;
     case C_POINTER: case C_FUNCTION: return PTR;
     case C_VOID: return VOID;
     case C_RECORD: fail(loc, "aggregate parameter or return is not supported", NULL);
@@ -140,8 +165,9 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location lo
     const Target *target = c->target;
     Record *r;
     switch (kind(c, type)) {
-    case C_INT: *alignment = target->int_align; return 4;
-    case C_LONG: *alignment = target->long_align; return 8;
+    case C_CHAR: case C_SCHAR: case C_UCHAR: *alignment = 1; return 1;
+    case C_INT: case C_UINT: *alignment = target->int_align; return 4;
+    case C_LONG: case C_ULONG: *alignment = target->long_align; return 8;
     case C_POINTER: *alignment = target->ptr_align; return 8;
     case C_RECORD:
         r = &c->records[c->types[type].ref];
@@ -348,6 +374,8 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 Declarator decl;
                 char symbol[NAME_SIZE];
                 CType receiver;
+                if (!r->name[0])
+                    fail(loc, "member methods require a named structure", id);
                 parameter_list(c, &decl, type);
                 if (!decl.type.argc)
                     fail(loc, "method requires an explicit receiver", id);
@@ -382,18 +410,29 @@ static CType base_type(Frontend *c, int file_scope)
     int qualified = take(p, "const");
     CKind base;
     unsigned ref = 0;
-    if (take(p, "int")) {
-        base = C_INT;
-    } else if (take(p, "long")) {
-        take(p, "int");
-        base = C_LONG;
+    if (is(c, "int") || is(c, "long") || is(c, "unsigned") || is(c, "signed") || is(c, "char")) {
+        int uns = take(p, "unsigned");
+        int sign = !uns && take(p, "signed");
+        int wide = take(p, "long");
+        if (wide && !uns && !sign) {
+            uns = take(p, "unsigned");
+            if (!uns)
+                take(p, "signed");
+        }
+        if (!wide && take(p, "char")) {
+            base = uns ? C_UCHAR : sign ? C_SCHAR : C_CHAR;
+        } else {
+            take(p, "int");
+            base = wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
+        }
     } else if (take(p, "void")) {
         base = C_VOID;
     } else if (take(p, "struct")) {
-        char tag[NAME_SIZE];
+        char tag[NAME_SIZE] = {0};
         int index;
-        name(p, tag);
-        index = tag_id(c, tag);
+        if (!is(c, "{"))
+            name(p, tag);
+        index = tag[0] ? tag_id(c, tag) : -1;
         if (index < 0) {
             if (c->record_count == C_RECORDS)
                 fail(p->loc, "too many structure types", tag);
@@ -401,14 +440,22 @@ static CType base_type(Frontend *c, int file_scope)
             strcpy(c->records[index].name, tag);
         }
         if (take(p, "{")) {
-            if (!file_scope)
-                fail(p->loc, "structure definitions must be at file scope in this frontend", tag);
+            if (!file_scope && tag[0])
+                fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
             record_body(c, &c->records[index], (unsigned)index);
         }
         base = C_RECORD;
         ref = (unsigned)index;
     } else {
-        fail(p->loc, "expected C type", p->text);
+        const Local *alias = ordinary(c, p->text);
+        CTypeInfo t;
+        if (!alias || !alias->alias)
+            fail(p->loc, "expected C type", p->text);
+        t = c->types[alias->object.type];
+        base = t.kind;
+        ref = t.ref;
+        qualified |= t.qualified;
+        next(p);
     }
     if (take(p, "const"))
         qualified = 1;
@@ -478,6 +525,8 @@ static Value load(Frontend *c, Expr e, Location loc)
         return e.value;
     op = append(c, loc, LOAD);
     op->type = t;
+    if (character_type(c, e.type))
+        strcpy(op->name, character_signed(c, e.type) ? "i8s" : "i8u");
     op->args[0] = e.value;
     return result(c, op, t);
 }
@@ -486,6 +535,8 @@ static void store(Frontend *c, Expr dest, Value value, Location loc)
 {
     Operation *op = append(c, loc, STORE);
     op->type = lower_type(c, dest.type, loc);
+    if (character_type(c, dest.type))
+        strcpy(op->name, "i8");
     op->args[0] = dest.value;
     op->args[1] = value;
 }
@@ -509,7 +560,14 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, Location loc
 
 static int integer_type(Frontend *c, CType t)
 {
-    return kind(c, t) == C_INT || kind(c, t) == C_LONG;
+    CKind k = kind(c, t);
+    return k == C_INT || k == C_UINT || k == C_LONG || k == C_ULONG || character_type(c, t);
+}
+
+static int unsigned_type(Frontend *c, CType t)
+{
+    CKind k = kind(c, t);
+    return k == C_UINT || k == C_ULONG;
 }
 
 static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
@@ -522,10 +580,22 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
     if (integer_type(c, from) && integer_type(c, dest)) {
         Value v = load(c, expr, loc);
         Type t = lower_type(c, dest, loc);
-        Operation *op = append(c, loc, CAST);
-        op->type = t;
-        op->args[0] = v;
-        return result(c, op, t);
+        Operation *op;
+        if (lower_type(c, from, loc) != t) {
+            op = append(c, loc, CAST);
+            op->type = t;
+            strcpy(op->name, t == I32 ? "trunc" : unsigned_type(c, from) ? "zext" : "sext");
+            op->args[0] = v;
+            v = result(c, op, t);
+        }
+        if (character_type(c, dest)) {
+            op = append(c, loc, CAST);
+            op->type = I32;
+            strcpy(op->name, character_signed(c, dest) ? "narrow.i8s" : "narrow.i8u");
+            op->args[0] = v;
+            v = result(c, op, I32);
+        }
+        return v;
     }
     if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER) {
         CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
@@ -651,6 +721,32 @@ static Expr global_expr(Frontend *c, unsigned index, Location loc)
     return (Expr){c->global_types[index], result(c, op, PTR), 1};
 }
 
+static int64_t signed_bits(uint64_t n)
+{
+    return n <= INT64_MAX ? (int64_t)n : -1 - (int64_t)(UINT64_MAX - n);
+}
+
+static int character_constant(Parser *p)
+{
+    const unsigned char *s = (const unsigned char *)p->text + 1;
+    size_t n = strlen(p->text);
+    int value = *s;
+    if (n == 3 && *s != '\\') {
+        next(p);
+        return value;
+    }
+    if (n == 4 && *s == '\\') {
+        const char escapes[] = "abfnrtv\\'\"?";
+        const char values[] = "\a\b\f\n\r\t\v\\'\"?";
+        const char *e = strchr(escapes, s[1]);
+        if (e || s[1] == '0') {
+            next(p);
+            return e ? values[e - escapes] : 0;
+        }
+    }
+    fail(p->loc, "unsupported character constant", p->text);
+}
+
 static Expr primary(Frontend *c)
 {
     Parser *p = c->p;
@@ -662,12 +758,15 @@ static Expr primary(Frontend *c)
     }
     if (identifier(p->text)) {
         char id[NAME_SIZE];
-        unsigned i = c->local_count;
+        const Local *entry;
         int f;
         name(p, id);
-        while (i--)
-            if (!strcmp(c->locals[i].name, id))
-                return c->locals[i].object;
+        entry = ordinary(c, id);
+        if (entry) {
+            if (entry->alias)
+                fail(loc, "typedef name is not an expression", id);
+            return entry->object;
+        }
         f = ir_global(c->module, id);
         if (f >= 0)
             return global_expr(c, (unsigned)f, loc);
@@ -684,14 +783,15 @@ static Expr primary(Frontend *c)
         fail(loc, "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9') {
-        size_t length = strlen(p->text);
-        int is_long = p->text[length - 1] == 'l' || p->text[length - 1] == 'L';
+        int uns, wide;
+        uint64_t bits = c_number(p, &uns, &wide);
+        CKind k = wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
         int64_t n;
-        if (is_long)
-            p->text[length - 1] = 0;
-        n = number(p);
-        return rvalue(scalar(c, is_long || n > INT32_MAX ? C_LONG : C_INT), integer(loc, n));
+        n = !wide && bits > INT32_MAX ? (int64_t)bits - INT64_C(4294967296) : signed_bits(bits);
+        return rvalue(scalar(c, k), integer(loc, n));
     }
+    if (p->text[0] == '\'')
+        return rvalue(scalar(c, C_INT), integer(loc, character_constant(p)));
     fail(loc, "expected C expression", p->text);
 }
 
@@ -760,7 +860,7 @@ static Expr unary(Frontend *c)
         t = declarator_type(c, base_type(c, 0));
         expect(p, ")");
         size = layout(c, t, &alignment, loc);
-        return rvalue(scalar(c, C_LONG), integer(loc, size));
+        return rvalue(scalar(c, C_ULONG), integer(loc, size));
     }
     if (take(p, "&")) {
         Expr e = unary(c);
@@ -787,9 +887,11 @@ static Expr unary(Frontend *c)
         if (!integer_type(c, e.type))
             fail(loc, "unary arithmetic requires an integer", NULL);
         v = load(c, e, loc);
+        if (character_type(c, e.type))
+            e.type = scalar(c, C_INT);
         if (!negate)
             return rvalue(e.type, v);
-        return compute(c, BINARY, kind(c, e.type) == C_INT ? "sub.wrap.i32" : "sub.wrap.i64",
+        return compute(c, BINARY, lower_type(c, e.type, loc) == I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                        e.type, integer(loc, 0), v, loc);
     }
     return postfix(c);
@@ -808,7 +910,12 @@ static int precedence(const char *op)
 
 static CType promoted(Frontend *c, CType a, CType b)
 {
-    return scalar(c, kind(c, a) == C_LONG || kind(c, b) == C_LONG ? C_LONG : C_INT);
+    CKind x = kind(c, a), y = kind(c, b);
+    if (x == C_ULONG || y == C_ULONG)
+        return scalar(c, C_ULONG);
+    if (x == C_LONG || y == C_LONG)
+        return scalar(c, C_LONG);
+    return scalar(c, x == C_UINT || y == C_UINT ? C_UINT : C_INT);
 }
 
 static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, Location loc)
@@ -850,7 +957,7 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, L
         a = b;
         b = saved;
     }
-    answer = compute(c, COMPARE, "lt.s", t, a, b, loc);
+    answer = compute(c, COMPARE, unsigned_type(c, t) ? "lt.u" : "lt.s", t, a, b, loc);
     if (symbol[1] == '=')
         answer = compute(c, COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
     return answer;
@@ -930,9 +1037,9 @@ static Expr conditional(Frontend *c)
         v = convert(c, second, t, loc);
         jump_value(c, join, v, loc);
         value = merge(c, join, t, loc);
-        if (integers && kind(c, first.type) == C_INT && kind(c, second.type) == C_INT) {
-            CType int_type = scalar(c, C_INT);
-            return rvalue(int_type, convert(c, value, int_type, loc));
+        if (integers) {
+            CType common = promoted(c, first.type, second.type);
+            return rvalue(common, convert(c, value, common, loc));
         }
         return value;
     }
@@ -1068,33 +1175,65 @@ static void initialize(Frontend *c, Expr dest, Location loc)
 
 static int starts_type(Frontend *c)
 {
-    return is(c, "int") || is(c, "long") || is(c, "void") || is(c, "const") || is(c, "struct");
+    const Local *entry = ordinary(c, c->p->text);
+    return is(c, "int") || is(c, "long") || is(c, "char") || is(c, "void") || is(c, "const") ||
+           is(c, "struct") || is(c, "unsigned") || is(c, "signed") || is(c, "typedef") ||
+           (entry && entry->alias);
 }
 
-static void local(Frontend *c, const char *name, Expr object, unsigned scope, Location loc)
+static void local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
+                  Location loc)
 {
     unsigned i;
     Local *l;
-    for (i = scope; i < c->local_count; ++i)
-        if (!strcmp(c->locals[i].name, name))
+    for (i = scope; i < c->local_count; ++i) {
+        if (!strcmp(c->locals[i].name, name)) {
+            if (alias && c->locals[i].alias && c->locals[i].object.type == object.type)
+                return;
             fail(loc, "duplicate local declaration", name);
+        }
+    }
     if (c->local_count == MAX_VALUES)
         fail(loc, "too many C locals", NULL);
     l = &c->locals[c->local_count++];
     strcpy(l->name, name);
     l->object = object;
+    l->alias = alias;
+}
+
+static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scope)
+{
+    do {
+        Location loc = c->p->loc;
+        char id[NAME_SIZE];
+        CType type = declarator(c, base, id, 1);
+        if (is(c, "(")) {
+            Declarator decl;
+            parameter_list(c, &decl, type);
+            type = function_type(c, &decl.type);
+        }
+        if (file_scope && (ir_global(c->module, id) >= 0 || ir_function(c->module, id) >= 0))
+            fail(loc, "typedef conflicts with an ordinary identifier", id);
+        local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
+    } while (take(c->p, ","));
+    expect(c->p, ";");
 }
 
 static void declaration(Frontend *c, unsigned scope)
 {
+    int alias = take(c->p, "typedef");
     CType base = base_type(c, 0);
+    if (alias) {
+        typedef_names(c, base, scope, 0);
+        return;
+    }
     do {
         Location loc = c->p->loc;
         char name_text[NAME_SIZE];
         CType type = declarator(c, base, name_text, 1);
         Expr dest;
         dest = object(c, type, loc);
-        local(c, name_text, dest, scope, loc);
+        local(c, name_text, dest, 0, scope, loc);
         if (take(c->p, "="))
             initialize(c, dest, loc);
     } while (take(c->p, ","));
@@ -1181,7 +1320,7 @@ static void statement(Frontend *c)
 
 static void definition(Frontend *c, unsigned id, const Declarator *decl, Location loc)
 {
-    unsigned i;
+    unsigned i, scope = c->local_count;
     Function *f = &c->module->functions[id];
     if (!f->declared)
         fail(loc, "duplicate C function definition", f->name);
@@ -1195,10 +1334,10 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
         if (!decl->params[i].name[0])
             fail(loc, "parameter name required in definition", f->name);
         dest = object(c, decl->params[i].type, loc);
-        local(c, decl->params[i].name, dest, 0, loc);
+        local(c, decl->params[i].name, dest, 0, scope, loc);
         store(c, dest, named_value(loc, f->def[i].name), loc);
     }
-    compound(c, 0);
+    compound(c, scope);
     if (c->block >= 0) {
         if (f->result != VOID && strcmp(f->name, "main"))
             fail(loc, "control reaches end of non-void function", f->name);
@@ -1218,13 +1357,21 @@ static int64_t initializer_integer(Frontend *c)
     if (take(p, "(")) {
         n = initializer_integer(c);
         expect(p, ")");
+    } else if (p->text[0] == '\'') {
+        n = character_constant(p);
     } else {
-        size_t length = strlen(p->text);
-        if (!length || p->text[0] < '0' || p->text[0] > '9')
+        uint64_t bits;
+        int uns, wide;
+        if (p->text[0] < '0' || p->text[0] > '9')
             fail(loc, "global initializer requires an integer constant", p->text);
-        if (p->text[length - 1] == 'l' || p->text[length - 1] == 'L')
-            p->text[length - 1] = 0;
-        n = number(p);
+        bits = c_number(p, &uns, &wide);
+        if (uns && negative) {
+            bits = UINT64_C(0) - bits;
+            if (!wide)
+                bits &= UINT32_MAX;
+            negative = 0;
+        }
+        n = signed_bits(bits);
     }
     if (negative && n == INT64_MIN)
         fail(loc, "integer initializer overflows", NULL);
@@ -1325,13 +1472,18 @@ static void external(Frontend *c)
     Declarator decl;
     char id_text[NAME_SIZE], symbol[NAME_SIZE];
     Location loc = c->p->loc;
-    int id, declared, internal;
+    int id, declared, internal, alias;
     CType base, type;
     internal = take(c->p, "static");
     declared = take(c->p, "extern");
-    if (internal && declared)
+    alias = take(c->p, "typedef");
+    if (internal + declared + alias > 1)
         fail(loc, "conflicting storage classes", NULL);
     base = base_type(c, 1);
+    if (alias) {
+        typedef_names(c, base, 0, 1);
+        return;
+    }
     if (kind(c, base) == C_RECORD && take(c->p, ";"))
         return;
     type = declarator(c, base, id_text, 1);
@@ -1350,12 +1502,16 @@ static void external(Frontend *c)
             fail(loc, "method definition has no matching declaration", id_text);
         strcpy(symbol, c->module->functions[m->method].name);
     } else {
+        if (ordinary(c, id_text))
+            fail(loc, "declaration conflicts with a typedef name", id_text);
         if (!strncmp(id_text, "__ccx_m_", 8))
             fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
             global_declaration(c, id_text, type, declared, internal, loc);
             while (take(c->p, ",")) {
                 type = declarator(c, base, id_text, 1);
+                if (ordinary(c, id_text))
+                    fail(loc, "declaration conflicts with a typedef name", id_text);
                 global_declaration(c, id_text, type, declared, internal, loc);
             }
             expect(c->p, ";");
@@ -1399,6 +1555,8 @@ static uint64_t hash_string(uint64_t hash, const char *text)
     return hash_byte(hash, 0);
 }
 
+static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r);
+
 static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
 {
     CTypeInfo t = c->types[type];
@@ -1414,8 +1572,10 @@ static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
         for (i = 0; i < sig->argc; ++i)
             hash = hash_type(c, hash, sig->args[i]);
     }
-    if (t.kind == C_RECORD)
-        return hash_string(hash, c->records[t.ref].name);
+    if (t.kind == C_RECORD) {
+        const Record *r = &c->records[t.ref];
+        return r->name[0] ? hash_string(hash, r->name) : hash_record(c, hash, r);
+    }
     return hash;
 }
 
@@ -1432,7 +1592,7 @@ static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r)
         hash = hash_string(hash, m->name);
         hash = hash_size(hash, m->offset);
         hash = hash_type(c, hash, m->type);
-        if (kind(c, m->type) == C_RECORD)
+        if (kind(c, m->type) == C_RECORD && c->records[c->types[m->type].ref].name[0])
             hash = hash_record(c, hash, &c->records[c->types[m->type].ref]);
     }
     return hash_byte(hash, 0);

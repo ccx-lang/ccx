@@ -6,6 +6,7 @@ reloc.call 17;
 reloc.addr 23 24 12;
 stack 2 16;
 layout 4 8 8;
+char unsigned;
 args 10 11 12 13 14 15 16 17;
 result 10;
 link 1;
@@ -15,6 +16,8 @@ insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn auipc 0x17 (u 5 0, s 20 0) { 7 5 0 0; 12 20 1 0; }
 insn addiw 0x1b (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn slli 0x1013 (u 5 0, u 5 0, u 6 0) { 7 5 0 0; 15 5 1 0; 20 6 2 0; }
+insn srli 0x5013 (u 5 0, u 5 0, u 6 0) { 7 5 0 0; 15 5 1 0; 20 6 2 0; }
+insn srai 0x40005013 (u 5 0, u 5 0, u 6 0) { 7 5 0 0; 15 5 1 0; 20 6 2 0; }
 insn add 0x33 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn addw 0x3b (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn sub 0x40000033 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
@@ -22,6 +25,9 @@ insn subw 0x4000003b (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn mul 0x02000033 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn mulw 0x0200003b (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
 insn ld 0x3003 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
+insn lb 0x03 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
+insn lbu 0x4003 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
+insn sb 0x23 (u 5 0, u 5 0, s 12 0) { 20 5 0 0; 15 5 1 0; 7 5 2 0; 25 7 2 5; }
 insn sd 0x3023 (u 5 0, u 5 0, s 12 0) { 20 5 0 0; 15 5 1 0; 7 5 2 0; 25 7 2 5; }
 insn lw 0x2003 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn sw 0x2023 (u 5 0, u 5 0, s 12 0) { 20 5 0 0; 15 5 1 0; 7 5 2 0; 25 7 2 5; }
@@ -46,12 +52,21 @@ rule mem.load.i32 lw ($0, $1, 0);
 rule mem.load.i64 ld ($0, $1, 0);
 rule mem.store.i32 sw ($0, $1, 0);
 rule mem.store.i64 sd ($0, $1, 0);
+rule mem.load.i8s lb ($0, $1, 0);
+rule mem.load.i8u lbu ($0, $1, 0);
+rule mem.store.i8 sb ($0, $1, 0);
+rule narrow.i8.high slli ($0, $0, 56);
+rule narrow.i8s.low srai ($0, $0, 56);
+rule narrow.i8u.low srli ($0, $0, 56);
 rule trunc.i32 addiw ($0, $0, 0);
 rule sext.i64 addiw ($0, $0, 0);
+rule zext.i64.high slli ($0, $0, 32);
+rule zext.i64.low srli ($0, $0, 32);
 rule cmp.diff sub ($0, $0, $1);
 rule cmp.eqz sltiu ($0, $0, 1);
 rule cmp.nz sltu ($0, 0, $0);
 rule cmp.lt.s slt ($0, $0, $1);
+rule cmp.lt.u sltu ($0, $0, $1);
 rule return jalr (0, 1, 0);
 rule call jal (1, $0);
 rule call.indirect jalr (1, $0, 0);

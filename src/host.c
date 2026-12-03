@@ -1,5 +1,6 @@
 #include "ccx.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -29,13 +30,15 @@ void *host_resize(void *old, size_t size)
     return ptr;
 }
 
-unsigned char *host_read_binary(const char *path, size_t *size)
+static unsigned char *read_binary(const char *path, size_t *size, int optional)
 {
     enum { MAX_INPUT = 16 * 1024 * 1024 };
     FILE *file = fopen(path, "rb");
     Location loc = {path, 0, 0};
     unsigned char *data;
     long length;
+    if (!file && optional && (errno == ENOENT || errno == ENOTDIR))
+        return NULL;
     if (!file)
         fail(loc, "cannot open input", NULL);
     if (fseek(file, 0, SEEK_END) || (length = ftell(file)) < 0 ||
@@ -49,15 +52,32 @@ unsigned char *host_read_binary(const char *path, size_t *size)
     return data;
 }
 
-char *host_read(const char *path)
+unsigned char *host_read_binary(const char *path, size_t *size)
+{
+    return read_binary(path, size, 0);
+}
+
+static char *read_text(const char *path, int optional)
 {
     size_t i, length;
-    unsigned char *data = host_read_binary(path, &length);
+    unsigned char *data = read_binary(path, &length, optional);
+    if (!data)
+        return NULL;
     for (i = 0; i < length; ++i) {
         if (!data[i])
             fail((Location){path, 0, 0}, "NUL in text input", NULL);
     }
     return (char *)data;
+}
+
+char *host_read(const char *path)
+{
+    return read_text(path, 0);
+}
+
+char *host_read_optional(const char *path)
+{
+    return read_text(path, 1);
 }
 
 void host_write(const char *path, const void *bytes, size_t size, int executable)

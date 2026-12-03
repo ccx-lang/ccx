@@ -333,6 +333,46 @@ fi
 grep -q "undefined internal symbol: missing" "$tmp/error"
 test ! -e "$tmp/rejected"
 
+"$ccx" -Iruntime/include --emit=ir tests/lp64.c -o "$tmp/lp64.ir"
+grep -q 'zext i64' "$tmp/lp64.ir"
+grep -q 'narrow.i8s i32' "$tmp/lp64.ir"
+grep -q 'load i8u' "$tmp/lp64.ir"
+"$ccx" -I runtime/include --emit=exe tests/lp64.c -o "$tmp/lp64"
+"$ccx" --emit=exe "$tmp/lp64.ir" -o "$tmp/lp64_from_ir"
+cmp "$tmp/lp64" "$tmp/lp64_from_ir"
+sed 's/^char unsigned;/char signed;/' targets/riscv64-linux-lp64.target > "$tmp/signed_char.target"
+if "$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/lp64.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "IR data layout does not match target" "$tmp/error"
+cat > "$tmp/signed_char.c" <<'C'
+int main(void) {
+    char byte = 255;
+    return byte + 43;
+}
+C
+"$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/signed_char.c" -o "$tmp/signed_char"
+
+mkdir "$tmp/includes" "$tmp/other_includes"
+printf '#define QUOTED 20\n' > "$tmp/quoted.h"
+printf '#define QUOTED 99\n' > "$tmp/includes/quoted.h"
+printf '#define ANGLE 21\n' > "$tmp/includes/angle.h"
+printf '#define ANGLE 99\n' > "$tmp/other_includes/angle.h"
+printf '#define ANGLE 99\n' > "$tmp/angle.h"
+printf '#define FALLBACK 1\n' > "$tmp/other_includes/fallback.h"
+cat > "$tmp/includes_test.c" <<'C'
+#include "quoted.h"
+#include <angle.h>
+#include "fallback.h"
+int main(void) { return QUOTED + ANGLE + FALLBACK; }
+C
+"$ccx" -I "$tmp/nonexistent" -I"$tmp/includes/" -I "$tmp/other_includes" --emit=exe "$tmp/includes_test.c" -o "$tmp/includes_test"
+if "$ccx" --emit=exe "$tmp/includes_test.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "includes_test.c:2:1: include file not found: <angle.h>" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 run_target()
 {
     bin=$1
@@ -356,4 +396,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/global_direct"
     run_target "$tmp/callbacks"
     run_target "$tmp/static_linked"
+    run_target "$tmp/lp64"
+    run_target "$tmp/signed_char"
+    run_target "$tmp/includes_test"
 fi

@@ -168,10 +168,14 @@ static void memory(Emitter *e, const Operation *op)
         read_value(e, &op->args[0], a);
         if (op->kind == STORE) {
             read_value(e, &op->args[1], b);
-            emit(e, op->type == I32 ? "mem.store.i32" : "mem.store.i64", op->loc, b, a);
+            emit(e, op->name[0] ? "mem.store.i8" : op->type == I32 ? "mem.store.i32" : "mem.store.i64",
+                 op->loc, b, a);
             return;
         }
-        emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
+        if (op->name[0])
+            emit(e, op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
+        else
+            emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
     }
     emit(e, "store", op->loc, a, slot(e, op->result));
 }
@@ -181,8 +185,8 @@ static void compare(Emitter *e, const Operation *op)
     unsigned a = e->target->scratch[0], b = e->target->scratch[1];
     read_value(e, &op->args[0], a);
     read_value(e, &op->args[1], b);
-    if (!strcmp(op->name, "lt.s")) {
-        emit(e, "cmp.lt.s", op->loc, a, b);
+    if (!strcmp(op->name, "lt.s") || !strcmp(op->name, "lt.u")) {
+        emit(e, op->name[3] == 's' ? "cmp.lt.s" : "cmp.lt.u", op->loc, a, b);
     } else {
         emit(e, "cmp.diff", op->loc, a, b);
         emit(e, !strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
@@ -302,7 +306,16 @@ static void generate(Emitter *e, const Module *m)
             case CAST: {
                 unsigned reg = t->scratch[0];
                 read_value(e, &op->args[0], reg);
-                emit(e, op->type == I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
+                if (!strcmp(op->name, "zext")) {
+                    emit(e, "zext.i64.high", op->loc, reg, 0);
+                    emit(e, "zext.i64.low", op->loc, reg, 0);
+                } else if (!strncmp(op->name, "narrow.i8", 9)) {
+                    emit(e, "narrow.i8.high", op->loc, reg, 0);
+                    emit(e, op->name[9] == 's' ? "narrow.i8s.low" : "narrow.i8u.low",
+                         op->loc, reg, 0);
+                } else {
+                    emit(e, op->type == I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
+                }
                 emit(e, "store", op->loc, reg, slot(e, op->result));
                 break;
             }

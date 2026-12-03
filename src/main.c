@@ -41,13 +41,14 @@ int main(int argc, char **argv)
 {
     const char *target_path = NULL, *target_id = NULL, *out = NULL, *input;
     const char *inputs[MAX_FUNCS], *mode = NULL;
+    const char *includes[64];
     const char *format = "obj";
     Location loc = {0};
     Parser p;
     CSource c_source = {0};
     char *source;
     int arg, exe, emit_ir;
-    unsigned i, count = 0;
+    unsigned i, count = 0, include_count = 0;
 
     if (argc == 4 && !strcmp(argv[1], "target") && !strcmp(argv[2], "check")) {
         load_target(argv[3]);
@@ -63,6 +64,13 @@ int main(int argc, char **argv)
             target_path = option + 14;
         } else if (!strncmp(option, "--emit=", 7)) {
             format = option + 7;
+        } else if (!strncmp(option, "-I", 2)) {
+            const char *directory = option + 2;
+            if (!*directory && arg + 1 < argc)
+                directory = argv[++arg];
+            if (!*directory || include_count == sizeof includes / sizeof includes[0])
+                fail(loc, "missing include directory or too many -I options", NULL);
+            includes[include_count++] = directory;
         } else if (!strcmp(option, "-o") && !out && arg + 1 < argc) {
             out = argv[++arg];
         } else if (*option != '-' && count < MAX_FUNCS) {
@@ -87,6 +95,8 @@ int main(int argc, char **argv)
         else if (len >= 2 && !strcmp(input + len - 2, ".c"))
             mode = "c";
     }
+    if (include_count && strcmp(mode, "c"))
+        fail(loc, "-I is only supported for C input", NULL);
     if (!strcmp(mode, "obj")) {
         if (!exe)
             fail(loc, "object linking requires --emit=exe", NULL);
@@ -101,7 +111,7 @@ int main(int argc, char **argv)
         fail(loc, "compilation takes exactly one C or IR file", mode);
     if (!strcmp(mode, "c")) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
-        c_preprocess(&c_source, input);
+        c_preprocess(&c_source, input, includes, include_count);
         c_parser_init(&p, input, &c_source);
         c_parse(&module, &target, &p);
     } else {

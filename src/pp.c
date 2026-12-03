@@ -12,6 +12,8 @@ typedef struct {
 
 typedef struct {
     CSource *out;
+    const char *const *directories;
+    unsigned directory_count;
     size_t used, capacity;
     unsigned line_capacity;
     unsigned macros;
@@ -260,32 +262,63 @@ static int simple_if(Preprocessor *p, const char *arg, Location loc)
     fail(loc, "unsupported preprocessor condition", arg);
 }
 
-static void process_file(Preprocessor *p, const char *path, unsigned depth);
+static void process_file(Preprocessor *p, const char *path, char *source, unsigned depth);
+
+static int try_include(Preprocessor *p, const char *dir, size_t prefix, int insert_slash,
+                       const char *name, size_t length, Location loc, unsigned depth)
+{
+    char *path, *source;
+    if (prefix + (size_t)insert_slash + length > 4096)
+        fail(loc, "include path exceeds length limit", NULL);
+    path = host_resize(NULL, prefix + (size_t)insert_slash + length + 1);
+    memcpy(path, dir, prefix);
+    if (insert_slash)
+        path[prefix++] = '/';
+    memcpy(path + prefix, name, length);
+    path[prefix + length] = 0;
+    source = host_read_optional(path);
+    if (!source) {
+        host_resize(path, 0);
+        return 0;
+    }
+    if (p->out->path_count == sizeof p->out->paths / sizeof p->out->paths[0])
+        fail(loc, "too many included files", NULL);
+    p->out->paths[p->out->path_count++] = path;
+    process_file(p, path, source, depth + 1);
+    return 1;
+}
 
 static void include_file(Preprocessor *p, const char *arg, Location loc, unsigned depth)
 {
     const char *end, *slash;
-    size_t prefix, length;
-    char *path;
-    if (*arg != '"')
-        fail(loc, "expected a quoted local include path", arg);
-    arg++;
-    end = strchr(arg, '"');
-    if (!end || end == arg || *space(end + 1))
-        fail(loc, "invalid quoted include path", arg);
-    if (p->out->path_count == sizeof p->out->paths / sizeof p->out->paths[0])
-        fail(loc, "too many included files", NULL);
-    slash = strrchr(loc.path, '/');
-    prefix = slash && arg[0] != '/' ? (size_t)(slash + 1 - loc.path) : 0;
-    length = (size_t)(end - arg);
-    if (prefix + length > 4096)
-        fail(loc, "include path exceeds length limit", NULL);
-    path = host_resize(NULL, prefix + length + 1);
-    memcpy(path, loc.path, prefix);
-    memcpy(path + prefix, arg, length);
-    path[prefix + length] = 0;
-    p->out->paths[p->out->path_count++] = path;
-    process_file(p, path, depth + 1);
+    size_t length;
+    unsigned i;
+    int quoted_path = *arg == '"';
+    if (!quoted_path && *arg != '<')
+        fail(loc, "expected a quoted or angle-bracket include path", arg);
+    end = strchr(arg + 1, quoted_path ? '"' : '>');
+    if (!end || end == arg + 1 || *space(end + 1))
+        fail(loc, "invalid include path", arg);
+    length = (size_t)(end - arg - 1);
+    if (arg[1] == '/') {
+        if (try_include(p, "", 0, 0, arg + 1, length, loc, depth))
+            return;
+    } else {
+        if (quoted_path) {
+            size_t prefix;
+            slash = strrchr(loc.path, '/');
+            prefix = slash ? (size_t)(slash + 1 - loc.path) : 0;
+            if (try_include(p, loc.path, prefix, 0, arg + 1, length, loc, depth))
+                return;
+        }
+        for (i = 0; i < p->directory_count; ++i) {
+            const char *dir = p->directories[i];
+            size_t n = strlen(dir);
+            if (try_include(p, dir, n, n && dir[n - 1] != '/', arg + 1, length, loc, depth))
+                return;
+        }
+    }
+    fail(loc, "include file not found", arg);
 }
 
 static int directive(Preprocessor *p, const char *line, Location loc, unsigned depth,
@@ -356,16 +389,15 @@ static int directive(Preprocessor *p, const char *line, Location loc, unsigned d
     return active;
 }
 
-static void process_file(Preprocessor *p, const char *path, unsigned depth)
+static void process_file(Preprocessor *p, const char *path, char *source, unsigned depth)
 {
-    char *source, *line;
+    char *line;
     const char *s;
     unsigned physical = 1, levels = 0;
     int active = 1, comment = 0;
     Conditional stack[MAX_DEPTH];
     if (depth == MAX_DEPTH)
         fail((Location){path, 0, 0}, "include nesting limit reached", NULL);
-    source = host_read(path);
     s = source;
     line = host_resize(NULL, strlen(source) + 1);
     while (*s) {
@@ -388,13 +420,15 @@ static void process_file(Preprocessor *p, const char *path, unsigned depth)
     host_resize(source, 0);
 }
 
-void c_preprocess(CSource *s, const char *path)
+void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count)
 {
     unsigned i;
     Preprocessor *p = host_resize(NULL, sizeof *p);
     memset(p, 0, sizeof *p);
     p->out = s;
-    process_file(p, path, 0);
+    p->directories = directories;
+    p->directory_count = count;
+    process_file(p, path, host_read(path), 0);
     if (!s->text)
         s->text = copy("", 0);
     for (i = 0; i < p->macros; ++i)

@@ -207,7 +207,12 @@ static Kind operation(Parser *p, Function *f, int block)
         edge(p, &op->edges[1]);
     } else if (take(p, "store")) {
         op->kind = STORE;
-        op->type = type(p);
+        if (take(p, "i8")) {
+            strcpy(op->name, "i8");
+            op->type = I32;
+        } else {
+            op->type = type(p);
+        }
         operands(p, op);
     } else if (!strcmp(p->text, "call") || !strcmp(p->text, "icall")) {
         parse_call(p, op);
@@ -239,17 +244,25 @@ static Kind operation(Parser *p, Function *f, int block)
             operands(p, op);
         } else if (take(p, "load")) {
             op->kind = LOAD;
-            op->type = type(p);
+            if (!strcmp(p->text, "i8s") || !strcmp(p->text, "i8u")) {
+                strcpy(op->name, p->text);
+                next(p);
+                op->type = I32;
+            } else {
+                op->type = type(p);
+            }
             value(p, &op->args[0]);
         } else if (take(p, "cmp")) {
             op->kind = COMPARE;
             name(p, op->name);
             op->type = type(p);
             operands(p, op);
-        } else if (!strcmp(p->text, "sext") || !strcmp(p->text, "trunc")) {
-            int extending = take(p, "sext");
-            if (!extending)
-                expect(p, "trunc");
+        } else if (!strcmp(p->text, "sext") || !strcmp(p->text, "zext") ||
+                   !strcmp(p->text, "trunc") || !strcmp(p->text, "narrow.i8s") ||
+                   !strcmp(p->text, "narrow.i8u")) {
+            int extending = !strcmp(p->text, "sext") || !strcmp(p->text, "zext");
+            strcpy(op->name, p->text);
+            next(p);
             op->kind = CAST;
             op->type = type(p);
             if (op->type != (extending ? I64 : I32))
@@ -418,7 +431,8 @@ static void validate(const Module *m, const Function *f)
                 check_value(f, dom[b], b, i, &op->args[0], op->type);
                 check_value(f, dom[b], b, i, &op->args[1], op->type);
                 if (op->kind == COMPARE && strcmp(op->name, "eq") &&
-                    strcmp(op->name, "ne") && (strcmp(op->name, "lt.s") || op->type == PTR))
+                    strcmp(op->name, "ne") &&
+                    ((strcmp(op->name, "lt.s") && strcmp(op->name, "lt.u")) || op->type == PTR))
                     fail(op->loc, "unsupported comparison", op->name);
             } else if (op->kind == ALLOC) {
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
@@ -441,7 +455,8 @@ static void validate(const Module *m, const Function *f)
             } else if (op->kind == CAST) {
                 if (op->type != I32 && op->type != I64)
                     fail(op->loc, "integer conversion requires integer types", NULL);
-                check_value(f, dom[b], b, i, &op->args[0], op->type == I32 ? I64 : I32);
+                check_value(f, dom[b], b, i, &op->args[0],
+                            !strcmp(op->name, "trunc") ? I64 : I32);
             } else if (op->kind == CALL) {
                 int id = ir_function(m, op->name);
                 const Function *callee;

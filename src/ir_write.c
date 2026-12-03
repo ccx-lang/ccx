@@ -161,13 +161,13 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         break;
     case LOAD:
         add(t, "load ");
-        add(t, type);
+        add(t, op->name[0] ? op->name : type);
         add(t, " ");
         value(t, &op->args[0]);
         break;
     case STORE:
         add(t, "store ");
-        add(t, type);
+        add(t, op->name[0] ? op->name : type);
         add(t, " ");
         operands(t, op);
         break;
@@ -180,7 +180,8 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         operands(t, op);
         break;
     case CAST:
-        add(t, op->type == I32 ? "trunc " : "sext ");
+        add(t, op->name);
+        add(t, " ");
         add(t, type);
         add(t, " ");
         value(t, &op->args[0]);
