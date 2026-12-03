@@ -48,8 +48,14 @@ int main(int argc, char **argv)
     CSource c_source = {0};
     char *source;
     int arg, exe, emit_ir;
-    unsigned i, count = 0, include_count = 0;
+    unsigned count = 0, include_count = 0;
 
+    if (argc >= 2 && !strcmp(argv[1], "build")) {
+        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "-o")))
+            fail(loc, "usage", "ccx build MANIFEST [-o OUTPUT]");
+        build_compiler(argv[2], argc == 5 ? argv[4] : NULL, &target, &module, &code);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "target") && !strcmp(argv[2], "check")) {
         load_target(argv[3]);
         return 0;
@@ -104,8 +110,7 @@ int main(int argc, char **argv)
         elf_link(&target, &module, &code, inputs, count);
         elf_write(out, &target, &module, &code, 1);
         ir_free_module(&module);
-        for (i = 0; i < STORAGE_COUNT; ++i)
-            host_resize(code.data[i].bytes, 0);
+        code_reset(&code);
         return 0;
     }
     if ((strcmp(mode, "ir") && strcmp(mode, "c")) || count != 1)
@@ -142,8 +147,7 @@ int main(int argc, char **argv)
             elf_write(out, &target, &module, &code, exe);
     }
     ir_free_module(&module);
-    for (i = 0; i < STORAGE_COUNT; ++i)
-        host_resize(code.data[i].bytes, 0);
+    code_reset(&code);
     c_source_free(&c_source);
     return 0;
 }

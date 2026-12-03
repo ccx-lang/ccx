@@ -573,6 +573,18 @@ static void generate(Emitter *e, const Module *m)
     host_resize(e->objects, 0);
 }
 
+void code_reset(Code *code)
+{
+    unsigned i;
+    for (i = 0; i < STORAGE_COUNT; ++i)
+        host_resize(code->data[i].bytes, 0);
+    memset(code->data, 0, sizeof code->data);
+    code->size = 0;
+    code->entry_size = 0;
+    code->fix_count = 0;
+    code->data_fix_count = 0;
+}
+
 void code_start(Code *code, const Target *target)
 {
     Location loc = {0};

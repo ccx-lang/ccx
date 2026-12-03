@@ -271,6 +271,7 @@ int ir_value(const Function *f, const char *name);
 
 void compile(Code *code, Module *module, const Target *target, int executable, int relocatable);
 void code_start(Code *code, const Target *target);
+void code_reset(Code *code);
 void code_bind_main(Code *code, const Target *target, const Function *main);
 void code_bind_runtime(Code *code, const Target *target, Module *m);
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to);
@@ -283,6 +284,17 @@ void code_check_address(const Target *target, Location loc, const unsigned char 
 size_t code_data(Code *code, Storage storage, Location loc, const unsigned char *bytes,
                  size_t size, unsigned alignment);
 void put_le(unsigned char *dst, uint64_t value, unsigned width);
+typedef struct {
+    const char *path;
+    unsigned char *bytes;
+    size_t size;
+} ElfImage;
+
+unsigned char *elf_image(const Target *target, const Module *module, Code *code,
+                         int executable, size_t *image_length);
+void elf_link_images(const Target *target, Module *symbols, Code *code,
+                     const ElfImage *images, unsigned count);
+void build_compiler(const char *manifest, const char *output, Target *t, Module *m, Code *code);
 void elf_write(const char *path, const Target *target, const Module *module,
                Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,

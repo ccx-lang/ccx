@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2
 CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
-SOURCES = src/main.c src/host.c src/parse.c src/target.c src/ir.c src/code.c src/elf.c src/c.c src/ir_write.c src/pp.c
+SOURCES = src/main.c src/host.c src/parse.c src/target.c src/ir.c src/code.c src/elf.c src/c.c src/ir_write.c src/pp.c src/build.c
 CORE_SOURCES = $(filter-out src/main.c,$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=

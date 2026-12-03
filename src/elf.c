@@ -140,8 +140,8 @@ static void plan_symbols(SymbolPlan *plan, const Module *module, const Code *cod
     }
 }
 
-void elf_write(const char *path, const Target *target, const Module *module,
-               Code *code, int executable)
+unsigned char *elf_image(const Target *target, const Module *module, Code *code,
+                         int executable, size_t *image_length)
 {
     static const char *const names[] = {
         "", ".text", ".symtab", ".strtab", ".shstrtab", ".data", ".rodata", ".bss",
@@ -352,7 +352,15 @@ void elf_write(const char *path, const Target *target, const Module *module,
         }
         next_name += length;
     }
-    host_write(path, image, image_size, executable);
+    *image_length = image_size;
+    return image;
+}
+
+void elf_write(const char *path, const Target *target, const Module *module, Code *code, int executable)
+{
+    size_t size;
+    unsigned char *image = elf_image(target, module, code, executable, &size);
+    host_write(path, image, size, executable);
     host_resize(image, 0);
 }
 
@@ -740,11 +748,19 @@ static void link_object(const Target *target, Module *module, Code *code,
     }
 }
 
+static void finish_link(const Target *target, Module *symbols, Code *code)
+{
+    int main_id = external_function(symbols, "main");
+    if (main_id < 0 || symbols->functions[main_id].declared)
+        fail((Location){0}, "missing main definition", NULL);
+    code_bind_main(code, target, &symbols->functions[main_id]);
+    code_bind_runtime(code, target, symbols);
+}
+
 void elf_link(const Target *target, Module *symbols, Code *code,
               const char *const *paths, unsigned count)
 {
     unsigned i;
-    int main_id;
     code_start(code, target);
     for (i = 0; i < count; ++i) {
         size_t size;
@@ -752,9 +768,17 @@ void elf_link(const Target *target, Module *symbols, Code *code,
         link_object(target, symbols, code, (Span){data, size}, (Location){paths[i], 0, 0});
         host_resize(data, 0);
     }
-    main_id = external_function(symbols, "main");
-    if (main_id < 0 || symbols->functions[main_id].declared)
-        fail((Location){0}, "missing main definition", NULL);
-    code_bind_main(code, target, &symbols->functions[main_id]);
-    code_bind_runtime(code, target, symbols);
+    finish_link(target, symbols, code);
+}
+
+void elf_link_images(const Target *target, Module *symbols, Code *code,
+                     const ElfImage *images, unsigned count)
+{
+    unsigned i;
+    code_start(code, target);
+    for (i = 0; i < count; ++i) {
+        const ElfImage *image = &images[i];
+        link_object(target, symbols, code, (Span){image->bytes, image->size}, (Location){image->path, 0, 0});
+    }
+    finish_link(target, symbols, code);
 }

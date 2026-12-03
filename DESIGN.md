@@ -170,6 +170,27 @@ isa rv64im schema 1 {
 
 编译器主体只调用项目定义的宿主接口，由宿主版或 Linux 自带运行时实现。Linux 版在链接器处理入口和运行时辅助符号时生成系统调用入口所需的对象。这样首次建种时，宿主版可以交叉生成 Linux 静态种子，静态种子也能用相同流程生成下一代。构建清单记录编译单元、内置头文件路径、目标包和输出，各阶段只改变负责执行构建的编译器文件。
 
+`ccx build MANIFEST [-o OUTPUT]` 读取构建清单，在进程内编译 C 翻译单元并链接内存中的 ELF 对象。每行指令后跟一个路径。`target` 指定目标描述，`include` 和 `source` 可重复并保留顺序，`output` 指定默认输出。`-o` 可覆盖默认输出。空行与以 `#` 开头的行被忽略，路径相对于运行目录。仓库的 [bootstrap.ccx](bootstrap.ccx) 列出 RV64 自举所需源码和项目自带头文件。
+
+在仓库根目录准备种子。仅首次需要宿主 C 工具链。
+
+```sh
+make
+mkdir -p build/bootstrap
+./ccx build bootstrap.ccx -o build/bootstrap/ccx-seed
+```
+
+在 Linux RV64 上用种子逐代重建。
+
+```sh
+build/bootstrap/ccx-seed build bootstrap.ccx -o build/bootstrap/ccx-stage1
+build/bootstrap/ccx-stage1 build bootstrap.ccx -o build/bootstrap/ccx-stage2
+build/bootstrap/ccx-stage2 build bootstrap.ccx -o build/bootstrap/ccx-stage3
+cmp build/bootstrap/ccx-stage2 build/bootstrap/ccx-stage3
+```
+
+已在 RV64 Linux 用户态模拟环境用同一清单生成种子与三个阶段，四份 ELF 字节一致。产物无动态解释器和动态段，自举系统调用跟踪没有发现创建或执行外部进程的调用。
+
 ## 交付顺序与验收
 
 现有宿主版支持 RV64 的整数与指针 IR、栈对象、内存读写、函数调用、块参数、分支及静态 ELF。文本 IR 以 `extern @name(%arg: i32) -> i32;` 声明其他对象提供的函数。对象输出记录 `R_RISCV_JAL` 调用重定位及函数签名，内置链接器检查目标、签名、重复定义和未定义引用。C 前端已经支持显式接收者、静态方法调用、字段组合、局部结构体、`const`、标量参数与返回值，以及基本控制流。C 和文本 IR 经过同一个验证器。
@@ -201,7 +222,7 @@ RV64 的整数聚合实参通过 IR 的 `byval(大小, 对齐)` 保留布局。�
 
 C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接调用 `_Noreturn` 函数会终止当前 IR 块，目标描述为 `unreachable` 提供陷阱指令。
 
-前端支持 `for`、`while`、`do while` 以及循环中的 `break` 和 `continue`，支持普通字符串、标量显式转换、指针差和整数除法。IR 支配检查按入口可达性处理控制流，允许不可达块存在。仓库自带的词法分析源码 `src/parse.c` 可由宿主版 `ccx` 编译为 RV64 对象，与 `runtime/string.c` 中的自带字节和字符串函数一起静态链接并运行测试。固定源码和目标包下，已在 RV64 Linux 用户态模拟环境用自产编译器逐代重建 Stage 2 和 Stage 3，两代静态 ELF 字节一致。首次验收用开发脚本调用编译器逐个处理翻译单元，构建清单驱动仍待接入。
+前端支持 `for`、`while`、`do while` 以及循环中的 `break` 和 `continue`，支持普通字符串、标量显式转换、指针差和整数除法。IR 支配检查按入口可达性处理控制流，允许不可达块存在。仓库自带的词法分析源码 `src/parse.c` 可由宿主版 `ccx` 编译为 RV64 对象，与 `runtime/string.c` 中的自带字节和字符串函数一起静态链接并运行测试。固定源码和目标包下，已在 RV64 Linux 用户态模拟环境用自产编译器逐代重建 Stage 2 和 Stage 3，两代静态 ELF 字节一致。构建清单驱动可在单进程内完成同一流程。
 
 运行时按位运算使用 `and.i32`、`or.i32`、`xor.i32` 及对应的 `i64` 规则。移位使用 `shl`、`shr.s`、`shr.u`，宽度由提升后的左操作数确定。RV64 的有符号右移扩展符号位，无符号右移补零。复合赋值只求值一次左操作数并将结果转换回左操作数的类型。
 

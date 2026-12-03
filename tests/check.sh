@@ -644,6 +644,32 @@ fi
 grep -q 'invalid runtime syscall signature' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+printf 'int manifest_value(void) { return 42; }\n' > "$tmp/manifest callee.c"
+cat > "$tmp/manifest_main.c" <<'C'
+#include <stdint.h>
+int manifest_value(void);
+int main(void) { return manifest_value() + UINT64_C(0); }
+C
+cat > "$tmp/build.ccx" <<EOF
+# Include order and source order are preserved.
+
+target targets/riscv64-linux-lp64.target
+include runtime/include
+source $tmp/manifest_main.c
+source $tmp/manifest callee.c
+output $tmp/manifest_default
+EOF
+"$ccx" build "$tmp/build.ccx" -o "$tmp/manifest_override"
+test ! -e "$tmp/manifest_default"
+"$ccx" build "$tmp/build.ccx"
+cmp "$tmp/manifest_default" "$tmp/manifest_override"
+printf '# invalid manifest\nunknown option\n' > "$tmp/bad_build.ccx"
+if "$ccx" build "$tmp/bad_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'bad_build.ccx:2:1: unknown manifest directive: unknown' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 cat > "$tmp/main_args.c" <<'C'
 int main(int argc, char **argv)
 {
@@ -729,5 +755,6 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/runtime_bootstrap"
     run_target "$tmp/macros"
     run_target "$tmp/main_args"
+    run_target "$tmp/manifest_override"
     run_target "$tmp/main_args_linked"
 fi
