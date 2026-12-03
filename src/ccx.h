@@ -12,13 +12,13 @@
 #define MAX_REG_ARGS 16
 #define MAX_ARGS 32
 #define MAX_BYVAL 4096
-#define MAX_FUNCS 64
+#define MAX_FUNCS 512
 #define MAX_GLOBALS 128
 #define MAX_GLOBAL_SIZE (32 * 1024 * 1024)
 #define MAX_INITIALIZED_DATA (2 * 1024 * 1024)
 #define MAX_BLOCKS 256
-#define MAX_VALUES 512
-#define MAX_IR_OPS 1024
+#define MAX_VALUES 4096
+#define MAX_IR_OPS 4096
 #define MAX_CODE (512 * 1024)
 #define MAX_FIXUPS (MAX_CODE / 4)
 
@@ -151,10 +151,10 @@ typedef struct {
     Type result;
     int declared, internal, no_return;
     unsigned argc, definitions, blocks, operations;
-    Definition def[MAX_VALUES];
-    Block block[MAX_BLOCKS];
+    Definition *def;
+    Block *block;
     Operation *op;
-    unsigned op_capacity;
+    unsigned def_capacity, block_capacity, op_capacity;
     size_t offset, size;
     uint64_t abi_shape;
 } Function;
@@ -230,8 +230,12 @@ void ir_parse(Module *m, Parser *p);
 void ir_validate(const Module *m);
 const char *ir_type_name(Type type);
 int valid_byval(Byval layout);
+void ir_reserve_definitions(Function *f, unsigned count, Location loc);
 unsigned ir_define(Function *f, Location loc, const char *id, Type type, int block, int order);
+Block *ir_append_block(Function *f, Location loc);
 Operation *ir_append(Function *f, Location loc, Kind kind);
+void ir_free_function(Function *f);
+void ir_free_module(Module *m);
 void ir_write(const char *path, const Module *m);
 void c_parse(Module *m, const Target *t, Parser *p);
 void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count);

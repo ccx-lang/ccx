@@ -103,6 +103,7 @@ int main(int argc, char **argv)
         choose_target(target_id, target_path);
         elf_link(&target, &module, &code, inputs, count);
         elf_write(out, &target, &module, &code, 1);
+        ir_free_module(&module);
         for (i = 0; i < STORAGE_COUNT; ++i)
             host_resize(code.data[i].bytes, 0);
         return 0;
@@ -140,10 +141,7 @@ int main(int argc, char **argv)
         else
             elf_write(out, &target, &module, &code, exe);
     }
-    for (i = 0; i < module.count; ++i)
-        host_resize(module.functions[i].op, 0);
-    for (i = 0; i < module.global_count; ++i)
-        host_resize(module.globals[i].initial, 0);
+    ir_free_module(&module);
     for (i = 0; i < STORAGE_COUNT; ++i)
         host_resize(code.data[i].bytes, 0);
     c_source_free(&c_source);

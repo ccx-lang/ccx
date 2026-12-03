@@ -472,6 +472,8 @@ entry:
 }
 IR
 "$ccx" -Iruntime/include --emit=obj src/parse.c -o "$tmp/own_parse.o"
+"$ccx" -Iruntime/include --emit=obj src/main.c -o "$tmp/own_main.o"
+"$ccx" -Iruntime/include --emit=obj src/pp.c -o "$tmp/own_pp.o"
 "$ccx" -Iruntime/include --emit=obj runtime/string.c -o "$tmp/runtime_string.o"
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"

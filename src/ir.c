@@ -83,22 +83,35 @@ static Type parameter_type(Parser *p, Byval *byval)
     return PTR;
 }
 
+void ir_reserve_definitions(Function *f, unsigned count, Location loc)
+{
+    if (count > MAX_VALUES)
+        fail(loc, "too many SSA definitions", NULL);
+    if (count > f->def_capacity) {
+        unsigned capacity = f->def_capacity ? f->def_capacity * 2 : 8;
+        if (capacity < count)
+            capacity = count;
+        f->def = host_resize(f->def, capacity * sizeof *f->def);
+        f->def_capacity = capacity;
+    }
+}
+
 unsigned ir_define(Function *f, Location loc, const char *id, Type t, int block, int order)
 {
     Definition *def;
     unsigned index = f->definitions;
-    if (index == MAX_VALUES)
-        fail(loc, "too many SSA definitions", NULL);
     if (ir_value(f, id) >= 0)
         fail(loc, "duplicate SSA definition", id);
     if (t == VOID)
         fail(loc, "SSA definition cannot have void type", id);
+    ir_reserve_definitions(f, index + 1, loc);
     def = &f->def[f->definitions++];
     def->loc = loc;
     strcpy(def->name, id);
     def->type = t;
     def->block = block;
     def->order = order;
+    def->byval = (Byval){0};
     return index;
 }
 
@@ -110,6 +123,7 @@ static unsigned params(Parser *p, Function *f, int block)
         return 0;
     do {
         char id[NAME_SIZE];
+        unsigned index;
         Location loc = p->loc;
         Type t;
         Byval byval = {0};
@@ -121,7 +135,8 @@ static unsigned params(Parser *p, Function *f, int block)
         t = parameter_type(p, &byval);
         if (block >= 0 && byval.size)
             fail(loc, "byval is only permitted on function parameters", NULL);
-        f->def[ir_define(f, loc, id, t, block, -1)].byval = byval;
+        index = ir_define(f, loc, id, t, block, -1);
+        f->def[index].byval = byval;
         count++;
     } while (take(p, ","));
     expect(p, ")");
@@ -156,6 +171,22 @@ static void edge(Parser *p, Edge *e)
     name(p, e->label);
     if (take(p, "("))
         e->argc = args(p, e->args);
+}
+
+Block *ir_append_block(Function *f, Location loc)
+{
+    Block *b;
+    unsigned index = f->blocks;
+    if (index == MAX_BLOCKS)
+        fail(loc, "too many basic blocks", f->name);
+    if (index == f->block_capacity) {
+        f->block_capacity = index ? index * 2 : 4;
+        f->block = host_resize(f->block, f->block_capacity * sizeof *f->block);
+    }
+    b = &f->block[f->blocks++];
+    memset(b, 0, sizeof *b);
+    b->loc = loc;
+    return b;
 }
 
 Operation *ir_append(Function *f, Location loc, Kind kind)
@@ -355,28 +386,43 @@ static void function(Parser *p, Module *m, int declared, int internal)
     }
     expect(p, "{");
     do {
+        unsigned index = f->blocks;
         Block *b;
         Kind last;
-        if (f->blocks == MAX_BLOCKS)
-            fail(p->loc, "too many basic blocks", f->name);
-        b = &f->block[f->blocks];
-        b->loc = p->loc;
+        b = ir_append_block(f, p->loc);
         name(p, b->name);
-        if (ir_block(f, b->name) >= 0)
+        if (ir_block(f, b->name) != (int)index)
             fail(b->loc, "duplicate basic block", b->name);
         b->param_base = f->definitions;
         if (!strcmp(p->text, "("))
-            b->argc = params(p, f, (int)f->blocks);
-        if (!f->blocks && b->argc)
+            b->argc = params(p, f, (int)index);
+        if (!index && b->argc)
             fail(b->loc, "entry block cannot have block parameters", b->name);
         expect(p, ":");
         b->first = f->operations;
         do {
-            last = operation(p, f, (int)f->blocks);
+            last = operation(p, f, (int)index);
         } while (last != RET && last != BR && last != CBR && last != UNREACHABLE);
         b->end = f->operations;
-        f->blocks++;
     } while (!take(p, "}"));
+}
+
+void ir_free_function(Function *f)
+{
+    host_resize(f->def, 0);
+    host_resize(f->block, 0);
+    host_resize(f->op, 0);
+    memset(f, 0, sizeof *f);
+}
+
+void ir_free_module(Module *m)
+{
+    unsigned i;
+    for (i = 0; i < m->count; ++i)
+        ir_free_function(&m->functions[i]);
+    for (i = 0; i < m->global_count; ++i)
+        host_resize(m->globals[i].initial, 0);
+    memset(m, 0, sizeof *m);
 }
 
 static unsigned edges(const Operation *op)

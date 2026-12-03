@@ -9,7 +9,7 @@ typedef struct {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
-    unsigned objects[MAX_VALUES];
+    unsigned *objects;
     unsigned parameters[MAX_ARGS];
 } Emitter;
 
@@ -369,6 +369,7 @@ static void generate(Emitter *e, const Module *m)
     size_t offsets[MAX_BLOCKS];
     unsigned i, b, a, first_fix = e->code->fix_count;
     f->offset = e->code->size;
+    e->objects = host_resize(NULL, f->definitions * sizeof *e->objects);
 
     for (i = 0; i < f->operations; ++i) {
         const Operation *op = &f->op[i];
@@ -494,6 +495,7 @@ static void generate(Emitter *e, const Module *m)
     }
     e->code->fix_count = a;
     f->size = e->code->size - f->offset;
+    host_resize(e->objects, 0);
 }
 
 void code_start(Code *code, const Target *target)

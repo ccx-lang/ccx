@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64 };
+enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64, C_LOCALS = 512 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
     C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM
@@ -75,7 +75,7 @@ typedef struct {
     Prototype function_types[C_TYPES];
     unsigned function_type_count;
     CType global_types[MAX_GLOBALS];
-    Local locals[MAX_VALUES];
+    Local locals[C_LOCALS];
     unsigned local_count;
     Function *fn;
     Prototype *proto;
@@ -308,10 +308,12 @@ static int add_function(Frontend *c, Location loc, const char *symbol, const Pro
     strcpy(f->name, symbol);
     for (a = 0; a < sig->argc; ++a) {
         char id_name[NAME_SIZE];
+        unsigned index;
         Byval b = {0};
         Type t = argument_type(c, sig->args[a], &b, loc);
         numbered(id_name, 'a', a);
-        f->def[ir_define(f, loc, id_name, t, -1, -1)].byval = b;
+        index = ir_define(f, loc, id_name, t, -1, -1);
+        f->def[index].byval = b;
     }
     return id;
 }
@@ -781,14 +783,8 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
 
 static unsigned block_new(Frontend *c, Location loc)
 {
-    Block *b;
     unsigned i = c->fn->blocks;
-    if (i == MAX_BLOCKS)
-        fail(loc, "too many C control-flow blocks", NULL);
-    c->fn->blocks++;
-    b = &c->fn->block[i];
-    memset(b, 0, sizeof *b);
-    b->loc = loc;
+    Block *b = ir_append_block(c->fn, loc);
     numbered(b->name, 'b', i);
     return i;
 }
@@ -1101,7 +1097,7 @@ static CType unevaluated_type(Frontend *c, Location loc)
         if (active >= 0)
             f->block[active] = saved;
     } else {
-        host_resize(f->op, 0);
+        ir_free_function(f);
         host_resize(f, 0);
         c->fn = previous;
     }
@@ -1906,7 +1902,7 @@ static void local(Frontend *c, const char *name, Expr object, int alias, unsigne
             fail(loc, "duplicate local declaration", name);
         }
     }
-    if (c->local_count == MAX_VALUES)
+    if (c->local_count == C_LOCALS)
         fail(loc, "too many C locals", NULL);
     l = &c->locals[c->local_count++];
     strcpy(l->name, name);

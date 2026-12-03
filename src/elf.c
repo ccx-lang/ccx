@@ -422,6 +422,7 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
     f->result = (Type)type[1];
     if (shape)
         f->abi_shape = shape;
+    ir_reserve_definitions(f, argc, loc);
     for (i = 0; i < argc; ++i) {
         const unsigned char *param = type + 2 + i * ARG_TYPE_BYTES;
         f->def[i].type = (Type)param[0];

@@ -116,8 +116,7 @@ static void ir_model(void)
     CHECK(module.functions[0].block[1].argc == 1);
     CHECK(module.functions[0].def[ir_value(&module.functions[0], "p")].type == PTR);
     CHECK(module.globals[0].initial[0] == 42 && module.globals[0].initial[3] == 0);
-    host_resize(module.functions[0].op, 0);
-    host_resize(module.globals[0].initial, 0);
+    ir_free_module(&module);
 }
 
 int main(int argc, char **argv)
