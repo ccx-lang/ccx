@@ -276,7 +276,7 @@ static Kind operation(Parser *p, Function *f, int block)
     return op->kind;
 }
 
-static void function(Parser *p, Module *m, int declared)
+static void function(Parser *p, Module *m, int declared, int internal)
 {
     Function *f;
     if (m->count == MAX_FUNCS)
@@ -298,6 +298,7 @@ static void function(Parser *p, Module *m, int declared)
         f->abi_shape = (uint64_t)shape;
     }
     f->declared = declared;
+    f->internal = internal;
     if (declared) {
         expect(p, ";");
         return;
@@ -423,8 +424,13 @@ static void validate(const Module *m, const Function *f)
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
                     fail(op->loc, "invalid stack object size or alignment", NULL);
             } else if (op->kind == ADDRESS) {
-                if (ir_global(m, op->name) < 0 && ir_function(m, op->name) < 0)
+                int object = ir_global(m, op->name);
+                int function = ir_function(m, op->name);
+                if (object < 0 && function < 0)
                     fail(op->loc, "unknown address symbol", op->name);
+                if ((object >= 0 && m->globals[object].internal && m->globals[object].declared) ||
+                    (function >= 0 && m->functions[function].internal && m->functions[function].declared))
+                    fail(op->loc, "undefined internal symbol", op->name);
             } else if (op->kind == PTRADD) {
                 check_value(f, dom[b], b, i, &op->args[0], PTR);
                 check_value(f, dom[b], b, i, &op->args[1], I64);
@@ -442,6 +448,8 @@ static void validate(const Module *m, const Function *f)
                 if (id < 0)
                     fail(op->loc, "undefined function", op->name);
                 callee = &m->functions[id];
+                if (callee->internal && callee->declared)
+                    fail(op->loc, "undefined internal symbol", op->name);
                 if (op->type != callee->result || op->argc != callee->argc)
                     fail(op->loc, "call does not match function signature", op->name);
                 for (a = 0; a < op->argc; ++a)
@@ -467,7 +475,7 @@ static void validate(const Module *m, const Function *f)
     }
 }
 
-static void parse_global(Module *m, Parser *p, int declared)
+static void parse_global(Module *m, Parser *p, int declared, int internal)
 {
     Global *g;
     unsigned i = 0;
@@ -490,6 +498,7 @@ static void parse_global(Module *m, Parser *p, int declared)
         g->storage = BSS;
     }
     g->declared = declared;
+    g->internal = internal;
     g->size = bounded(p, MAX_GLOBAL_SIZE);
     expect(p, ",");
     g->alignment = bounded(p, 4096);
@@ -525,13 +534,14 @@ void ir_parse(Module *m, Parser *p)
             fail(p->loc, "data-layout ID must be nonzero", NULL);
     }
     while (*p->text) {
+        int internal = take(p, "local");
         int declared = take(p, "extern");
         if (take(p, "global")) {
-            parse_global(m, p, declared);
+            parse_global(m, p, declared, internal);
         } else {
             if (!declared)
                 expect(p, "func");
-            function(p, m, declared);
+            function(p, m, declared, internal);
         }
     }
 }

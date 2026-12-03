@@ -207,7 +207,8 @@ void ir_write(const char *path, const Module *m)
     for (i = 0; i < m->global_count; ++i) {
         const Global *g = &m->globals[i];
         unsigned n = g->initial ? g->size : 0, index;
-        add(&t, g->declared ? "\nextern global @" : "\nglobal @");
+        add(&t, g->internal ? "\nlocal " : "\n");
+        add(&t, g->declared ? "extern global @" : "global @");
         add(&t, g->name);
         add(&t, " ");
         add(&t, ir_storage_name(g->storage));
@@ -230,7 +231,8 @@ void ir_write(const char *path, const Module *m)
     }
     for (i = 0; i < m->count; ++i) {
         const Function *f = &m->functions[i];
-        add(&t, f->declared ? "\nextern @" : "\nfunc @");
+        add(&t, f->internal ? "\nlocal " : "\n");
+        add(&t, f->declared ? "extern @" : "func @");
         add(&t, f->name);
         params(&t, f->def, f->argc);
         add(&t, " -> ");

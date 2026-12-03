@@ -438,7 +438,7 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
     if (executable) {
         Location loc = {0};
         main_id = ir_function(m, "main");
-        if (main_id < 0 || m->functions[main_id].declared ||
+        if (main_id < 0 || m->functions[main_id].declared || m->functions[main_id].internal ||
             m->functions[main_id].argc || m->functions[main_id].result != I32)
             fail(loc, "executable entry requires main() -> i32", NULL);
         code_start(code, target);

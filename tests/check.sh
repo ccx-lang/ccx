@@ -282,6 +282,57 @@ fi
 grep -q "SSA value has wrong type: not_pointer" "$tmp/error"
 test ! -e "$tmp/rejected"
 
+cat > "$tmp/static_left.c" <<'C'
+static int counter = 20;
+extern int counter;
+static int next(void);
+int next(void) { counter += 1; return counter; }
+static int unused(void);
+int left(void) {
+    int (*callback)(void) = &next;
+    return callback();
+}
+C
+cat > "$tmp/static_right.c" <<'C'
+static int counter = 20;
+static int next(void) { counter += 1; return counter; }
+int right(void) { return next(); }
+C
+cat > "$tmp/static_main.c" <<'C'
+extern int left(void);
+extern int right(void);
+int next(void) { return 0; }
+int main(void) { return left() + right() + next(); }
+C
+"$ccx" --emit=obj "$tmp/static_left.c" -o "$tmp/static_left.o"
+"$ccx" --emit=obj "$tmp/static_right.c" -o "$tmp/static_right.o"
+"$ccx" --emit=obj "$tmp/static_main.c" -o "$tmp/static_main.o"
+"$ccx" --emit=ir "$tmp/static_left.c" -o "$tmp/static_left.ir"
+grep -q '^local func @next(' "$tmp/static_left.ir"
+grep -q '^local global @counter ' "$tmp/static_left.ir"
+"$ccx" --emit=obj "$tmp/static_left.ir" -o "$tmp/static_left_from_ir.o"
+cmp "$tmp/static_left.o" "$tmp/static_left_from_ir.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/static_left.o" "$tmp/static_main.o" "$tmp/static_right.o" -o "$tmp/static_linked"
+cat > "$tmp/external_counter.c" <<'C'
+extern int counter;
+int main(void) { return counter; }
+C
+"$ccx" --emit=obj "$tmp/external_counter.c" -o "$tmp/external_counter.o"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/static_left.o" "$tmp/external_counter.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "undefined linked symbol: counter" "$tmp/error"
+test ! -e "$tmp/rejected"
+cat > "$tmp/undefined_static.c" <<'C'
+static int missing(void);
+int main(void) { return missing(); }
+C
+if "$ccx" --emit=obj "$tmp/undefined_static.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "undefined internal symbol: missing" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 run_target()
 {
     bin=$1
@@ -304,4 +355,5 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/global_linked"
     run_target "$tmp/global_direct"
     run_target "$tmp/callbacks"
+    run_target "$tmp/static_linked"
 fi

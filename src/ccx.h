@@ -136,7 +136,7 @@ typedef struct {
     Location loc;
     char name[NAME_SIZE];
     Type result;
-    int declared;
+    int declared, internal;
     unsigned argc, definitions, blocks, operations;
     Definition def[MAX_VALUES];
     Block block[MAX_BLOCKS];
@@ -153,7 +153,7 @@ typedef struct {
     char name[NAME_SIZE];
     unsigned size, alignment;
     Storage storage;
-    int declared;
+    int declared, internal;
     size_t offset;
     unsigned char *initial;
 } Global;

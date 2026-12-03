@@ -1273,7 +1273,8 @@ static void global_init(Frontend *c, CType type, unsigned char *bytes, Location 
     }
 }
 
-static void global_declaration(Frontend *c, const char *id, CType type, int external, Location loc)
+static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,
+                               Location loc)
 {
     Module *m = c->module;
     unsigned alignment, size = layout(c, type, &alignment, loc);
@@ -1294,12 +1295,15 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
         g->size = size;
         g->alignment = alignment;
         g->declared = 1;
+        g->internal = internal;
         g->storage = c->types[type].qualified ? RODATA : BSS;
         c->global_types[index] = type;
     } else {
         g = &m->globals[index];
         if (c->global_types[index] != type)
             fail(loc, "incompatible C global declaration", id);
+        if ((!external || internal) && internal != g->internal)
+            fail(loc, "conflicting global object linkage", id);
     }
     if (initialized) {
         if (g->initial)
@@ -1321,9 +1325,12 @@ static void external(Frontend *c)
     Declarator decl;
     char id_text[NAME_SIZE], symbol[NAME_SIZE];
     Location loc = c->p->loc;
-    int id, declared;
+    int id, declared, internal;
     CType base, type;
+    internal = take(c->p, "static");
     declared = take(c->p, "extern");
+    if (internal && declared)
+        fail(loc, "conflicting storage classes", NULL);
     base = base_type(c, 1);
     if (kind(c, base) == C_RECORD && take(c->p, ";"))
         return;
@@ -1332,6 +1339,8 @@ static void external(Frontend *c)
         int index = tag_id(c, id_text);
         Record *r;
         Member *m;
+        if (internal)
+            fail(loc, "member methods require external linkage", id_text);
         if (index < 0 || !c->records[index].complete)
             fail(loc, "unknown method structure tag", id_text);
         r = &c->records[index];
@@ -1344,10 +1353,10 @@ static void external(Frontend *c)
         if (!strncmp(id_text, "__ccx_m_", 8))
             fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
-            global_declaration(c, id_text, type, declared, loc);
+            global_declaration(c, id_text, type, declared, internal, loc);
             while (take(c->p, ",")) {
                 type = declarator(c, base, id_text, 1);
-                global_declaration(c, id_text, type, declared, loc);
+                global_declaration(c, id_text, type, declared, internal, loc);
             }
             expect(c->p, ";");
             return;
@@ -1357,7 +1366,15 @@ static void external(Frontend *c)
     if (ir_global(c->module, symbol) >= 0)
         fail(loc, "symbol is both a function and a global object", symbol);
     parameter_list(c, &decl, type);
+    id = ir_function(c->module, symbol);
+    if (id >= 0) {
+        int previous = c->module->functions[id].internal;
+        if (internal && !previous)
+            fail(loc, "conflicting function linkage", symbol);
+        internal = previous;
+    }
     id = add_function(c, loc, symbol, &decl.type);
+    c->module->functions[id].internal = internal;
     if (!take(c->p, ";"))
         definition(c, (unsigned)id, &decl, loc);
 }
