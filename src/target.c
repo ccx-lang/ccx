@@ -254,6 +254,11 @@ static int64_t operand(const Rule *rule, const int64_t *args, unsigned index)
     return rule->bindings[index];
 }
 
+unsigned target_layout(const Target *t)
+{
+    return (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
+}
+
 int target_fits(const Target *t, const Rule *rule, const int64_t *args)
 {
     const Instruction *insn = &t->instructions[rule->instruction];

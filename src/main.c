@@ -44,6 +44,7 @@ int main(int argc, char **argv)
     const char *format = "obj";
     Location loc = {0};
     Parser p;
+    CSource c_source = {0};
     char *source;
     int arg, exe, emit_ir;
     unsigned i, count = 0;
@@ -96,20 +97,24 @@ int main(int argc, char **argv)
     }
     if ((strcmp(mode, "ir") && strcmp(mode, "c")) || count != 1)
         fail(loc, "compilation takes exactly one C or IR file", mode);
-    source = host_read(input);
     if (!strcmp(mode, "c")) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
-        c_parser_init(&p, input, source);
+        c_preprocess(&c_source, input);
+        c_parser_init(&p, input, &c_source);
         c_parse(&module, &target, &p);
     } else {
+        source = host_read(input);
         parser_init(&p, input, source);
         ir_parse(&module, &p);
+        host_resize(source, 0);
         if (target_id && strcmp(module.target, target_id))
             fail((Location){input, 1, 1}, "IR target does not match requested target", target_id);
         choose_target(module.target, target_path);
+        if (module.layout && module.layout != target_layout(&target))
+            fail((Location){input, 1, 1}, "IR data layout does not match target", module.target);
+        module.layout = target_layout(&target);
     }
     ir_validate(&module);
-    host_resize(source, 0);
 
     if (exe && ir_function(&module, "_start") >= 0)
         fail((Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
@@ -125,5 +130,6 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < module.count; ++i)
         host_resize(module.functions[i].op, 0);
+    c_source_free(&c_source);
     return 0;
 }

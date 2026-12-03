@@ -41,13 +41,23 @@ void next(Parser *p)
                 fail(loc, "unterminated comment", NULL);
             advance(p);
             advance(p);
-        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
             advance(p);
         } else {
             break;
         }
     }
     p->loc.line = p->line;
+    p->loc.path = p->path;
+    if (p->source_lines && p->line <= p->source_line_count) {
+        SourceLine orig = p->source_lines[p->line - 1];
+        p->loc.path = orig.path;
+        p->loc.line = orig.line;
+    } else if (p->source_line_count && p->line == p->source_line_count + 1) {
+        SourceLine prev = p->source_lines[p->line - 2];
+        p->loc.path = prev.path;
+        p->loc.line = prev.line + 1;
+    }
     p->loc.column = p->column;
     start = p->cursor;
     if (!*start) {
@@ -74,24 +84,27 @@ void next(Parser *p)
     p->text[size] = '\0';
 }
 
-static void init(Parser *p, const char *path, const char *source, int c_mode)
+static void init(Parser *p, const char *path, const char *source, const CSource *mapped)
 {
     p->loc.path = path;
+    p->path = path;
+    p->source_lines = mapped ? mapped->lines : NULL;
+    p->source_line_count = mapped ? mapped->line_count : 0;
     p->cursor = source;
     p->line = 1;
     p->column = 1;
-    p->c_mode = c_mode;
+    p->c_mode = mapped != NULL;
     next(p);
 }
 
 void parser_init(Parser *p, const char *path, const char *source)
 {
-    init(p, path, source, 0);
+    init(p, path, source, NULL);
 }
 
-void c_parser_init(Parser *p, const char *path, const char *source)
+void c_parser_init(Parser *p, const char *path, const CSource *source)
 {
-    init(p, path, source, 1);
+    init(p, path, source->text, source);
 }
 
 int take(Parser *p, const char *text)

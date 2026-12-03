@@ -108,22 +108,41 @@ grep -q "instruction fields overlap" "$tmp/error"
 "$ccx" --emit=exe "$tmp/members.ir" -o "$tmp/members_from_ir"
 "$ccx" --emit=exe tests/members.c -o "$tmp/members"
 cmp "$tmp/members" "$tmp/members_from_ir"
+sed 's/layout 4 8 8;/layout 4 4 8;/' targets/riscv64-linux-lp64.target > "$tmp/different_layout.target"
+if "$ccx" --target-file="$tmp/different_layout.target" --emit=exe "$tmp/members.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "IR data layout does not match target" "$tmp/error"
+test ! -e "$tmp/rejected"
 
-cat > "$tmp/caller.c" <<'C'
+cat > "$tmp/box.h" <<'C'
+#ifndef BOX_H
+#define BOX_H
+#define BOX_VALUE \
+    42
+#define HAVE_BOX 1
 struct Box {
     int value;
     int read(const struct Box *self);
 };
+#endif
+C
+cat > "$tmp/caller.c" <<'C'
+#include "box.h"
+#include "box.h"
+#if !defined(BOX_H)
+#error header should define BOX_H
+#elif HAVE_BOX
 int main(void) {
-    const struct Box box = {42};
+    const struct Box box = {BOX_VALUE};
     return box.read();
 }
+#else
+#error header should enable Box
+#endif
 C
 cat > "$tmp/callee.c" <<'C'
-struct Box {
-    int value;
-    int read(const struct Box *self);
-};
+#include "box.h"
 int Box::read(const struct Box *self) {
     return self->value;
 }
@@ -131,7 +150,13 @@ C
 "$ccx" --emit=obj "$tmp/caller.c" -o "$tmp/c_caller.o"
 "$ccx" --emit=obj "$tmp/callee.c" -o "$tmp/c_callee.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/c_callee.o" -o "$tmp/method_linked"
-sed 's/int value;/long value;/' "$tmp/callee.c" > "$tmp/layout.c"
+if "$ccx" --target-file="$tmp/different_layout.target" --emit=exe "$tmp/c_caller.o" "$tmp/c_callee.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "object target profile does not match" "$tmp/error"
+test ! -e "$tmp/rejected"
+sed 's/int value;/long value;/' "$tmp/box.h" > "$tmp/layout.h"
+sed 's/"box.h"/"layout.h"/' "$tmp/callee.c" > "$tmp/layout.c"
 "$ccx" --emit=obj "$tmp/layout.c" -o "$tmp/layout.o"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/layout.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -139,7 +164,8 @@ fi
 grep -q "incompatible linked function signatures: __ccx_m_3_Box_4_read" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-sed 's/int read(const struct Box \*self);/int read(struct Box *self);/' "$tmp/caller.c" > "$tmp/bad_const.c"
+sed 's/int read(const struct Box \*self);/int read(struct Box *self);/' "$tmp/box.h" > "$tmp/non_const.h"
+sed 's/"box.h"/"non_const.h"/' "$tmp/caller.c" > "$tmp/bad_const.c"
 if "$ccx" --emit=obj "$tmp/bad_const.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -151,6 +177,16 @@ if "$ccx" --emit=obj "$tmp/bad_arg.c" -o "$tmp/rejected" 2>"$tmp/error"; then
 fi
 grep -q "too many function arguments" "$tmp/error"
 test ! -e "$tmp/rejected"
+
+cat > "$tmp/broken.h" <<'C'
+#define NAME x
+struct Broken { int NAME };
+C
+printf '#include "broken.h"\n' > "$tmp/broken.c"
+if "$ccx" --emit=obj "$tmp/broken.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "broken.h:2:.*expected token" "$tmp/error"
 
 run_target()
 {

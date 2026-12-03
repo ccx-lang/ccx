@@ -61,7 +61,8 @@ void elf_write(const char *path, const Target *target, const Module *module,
     size_t strtab;
     size_t shstrtab, rela, profile, types, shoff, image_size;
     size_t rela_size = executable ? 0 : code->fix_count * RELA;
-    size_t profile_size = executable ? 0 : strlen(target->name) + 1;
+    size_t target_name_size = strlen(target->name) + 1;
+    size_t profile_size = executable ? 0 : target_name_size + 4;
     size_t type_size = executable ? 0 : module->count * FN_TYPES;
     unsigned sections = executable ? RELATEXT : TYPES + 1;
     unsigned char *image, *table;
@@ -125,7 +126,8 @@ void elf_write(const char *path, const Target *target, const Module *module,
         put_le(table + RELATEXT * SECTION_HEADER + 44, TEXT, 4);
         put_le(table + RELATEXT * SECTION_HEADER + 56, RELA, 8);
         section(table + PROFILE * SECTION_HEADER, 44, 1, 0, 0, profile, profile_size, 1);
-        memcpy(image + profile, target->name, profile_size);
+        memcpy(image + profile, target->name, target_name_size);
+        put_le(image + profile + target_name_size, target_layout(target), 4);
         section(table + TYPES * SECTION_HEADER, 56, 1, 0, 0, types, type_size, 1);
         for (i = 0; i < module->count; ++i)
             signature(image + types + i * FN_TYPES, &module->functions[i]);
@@ -257,7 +259,7 @@ static void link_object(const Target *target, Module *module, Code *code,
     const unsigned char *section_meta;
     Span table, text, syms, strings, relocs, profile, types;
     unsigned ids[MAX_FUNCS];
-    size_t start = code->size, i, previous = 0;
+    size_t start = code->size, i, previous = 0, target_name_size = strlen(target->name) + 1;
     int64_t zero[MAX_OPERANDS] = {0};
     uint32_t placeholder = target_word(target, target_rule(target, "call"), zero, loc);
 
@@ -273,8 +275,9 @@ static void link_object(const Target *target, Module *module, Code *code,
     relocs = section_contents(file, table, RELATEXT, 4, loc);
     profile = section_contents(file, table, PROFILE, 1, loc);
     types = section_contents(file, table, TYPES, 1, loc);
-    if (profile.size != strlen(target->name) + 1 ||
-        memcmp(profile.bytes, target->name, profile.size))
+    if (profile.size != target_name_size + 4 ||
+        memcmp(profile.bytes, target->name, target_name_size) ||
+        get_le(profile.bytes + target_name_size, 4) != target_layout(target))
         fail(loc, "object target profile does not match", target->name);
     section_meta = section_header(table, SYMTAB);
     if (get_le(section_meta + 40, 4) != STRTAB || get_le(section_meta + 44, 4) != 2 ||

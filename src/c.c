@@ -1231,6 +1231,7 @@ void c_parse(Module *m, const Target *t, Parser *p)
     c->p = p;
     c->target = t;
     strcpy(m->target, t->name);
+    m->layout = target_layout(t);
     while (p->text[0])
         external(c);
     if (!m->count)

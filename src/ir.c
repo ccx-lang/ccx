@@ -428,6 +428,11 @@ void ir_parse(Module *m, Parser *p)
     expect(p, "1");
     expect(p, "target");
     name(p, m->target);
+    if (take(p, "layout")) {
+        m->layout = bounded(p, UINT32_MAX);
+        if (!m->layout)
+            fail(p->loc, "data-layout ID must be nonzero", NULL);
+    }
     do {
         int declared = take(p, "extern");
         if (!declared)

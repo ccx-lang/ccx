@@ -178,6 +178,10 @@ void ir_write(const char *path, const Module *m)
     unsigned i, b, o;
     add(&t, "ir 1\ntarget ");
     add(&t, m->target);
+    if (m->layout) {
+        add(&t, "\nlayout ");
+        decimal(&t, m->layout);
+    }
     add(&t, "\n");
     for (i = 0; i < m->count; ++i) {
         const Function *f = &m->functions[i];

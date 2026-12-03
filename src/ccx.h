@@ -24,9 +24,25 @@ typedef struct {
 } Location;
 
 typedef struct {
+    const char *path;
+    unsigned line;
+} SourceLine;
+
+typedef struct {
+    char *text;
+    SourceLine *lines;
+    unsigned line_count;
+    char *paths[128];
+    unsigned path_count;
+} CSource;
+
+typedef struct {
     Location loc;
     char text[NAME_SIZE];
     const char *cursor;
+    const char *path;
+    const SourceLine *source_lines;
+    unsigned source_line_count;
     unsigned line;
     unsigned column;
     int c_mode;
@@ -126,6 +142,7 @@ typedef struct {
 
 typedef struct {
     char target[NAME_SIZE];
+    unsigned layout;
     unsigned count;
     Function functions[MAX_FUNCS];
 } Module;
@@ -152,7 +169,7 @@ unsigned char *host_read_binary(const char *path, size_t *size);
 void host_write(const char *path, const void *bytes, size_t size, int executable);
 
 void parser_init(Parser *p, const char *path, const char *source);
-void c_parser_init(Parser *p, const char *path, const char *source);
+void c_parser_init(Parser *p, const char *path, const CSource *source);
 void next(Parser *p);
 int take(Parser *p, const char *text);
 void expect(Parser *p, const char *text);
@@ -161,6 +178,7 @@ int64_t number(Parser *p);
 unsigned bounded(Parser *p, unsigned max);
 
 void target_parse(Target *t, Parser *p);
+unsigned target_layout(const Target *t);
 const Rule *target_rule(const Target *t, const char *name);
 int target_fits(const Target *t, const Rule *rule, const int64_t *args);
 uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Location loc);
@@ -172,6 +190,8 @@ unsigned ir_define(Function *f, Location loc, const char *id, Type type, int blo
 Operation *ir_append(Function *f, Location loc, Kind kind);
 void ir_write(const char *path, const Module *m);
 void c_parse(Module *m, const Target *t, Parser *p);
+void c_preprocess(CSource *s, const char *path);
+void c_source_free(CSource *s);
 int ir_function(const Module *m, const char *name);
 int ir_block(const Function *f, const char *name);
 int ir_value(const Function *f, const char *name);
