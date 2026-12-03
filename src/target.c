@@ -179,6 +179,13 @@ void target_parse(Target *t, Parser *p)
         t->addr_lo_reloc == t->call_reloc)
         fail(loc, "invalid paired address relocation description", NULL);
     expect(p, ";");
+    if (take(p, "reloc.absolute")) {
+        t->absolute_reloc = bounded(p, UINT32_MAX);
+        if (!t->absolute_reloc || t->absolute_reloc == t->call_reloc ||
+            t->absolute_reloc == t->addr_hi_reloc || t->absolute_reloc == t->addr_lo_reloc)
+            fail(loc, "invalid absolute address relocation description", NULL);
+        expect(p, ";");
+    }
     expect(p, "stack");
     t->stack = bounded(p, 63);
     t->alignment = bounded(p, 256);

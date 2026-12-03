@@ -6,7 +6,8 @@ enum {
     ELF_HEADER = 64, PROGRAM_HEADER = 56, SECTION_HEADER = 64, SYMBOL = 24, RELA = 24,
     ARG_TYPE_BYTES = 4, TYPE_BYTES = 2 + MAX_ARGS * ARG_TYPE_BYTES, FN_TYPES = TYPE_BYTES + 8,
     LOAD_ADDRESS = 0x10000, PAGE = 4096, OBJECT_TEXT = 64, EXE_TEXT = 256,
-    TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES
+    TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES,
+    RELADATA, RELARODATA
 };
 
 static size_t align8(size_t offset)
@@ -108,6 +109,13 @@ static void plan_symbols(SymbolPlan *plan, const Module *module, const Code *cod
         else
             functions_used[fix->target] = 1;
     }
+    for (i = 0; i < code->data_fix_count && !executable; ++i) {
+        const DataFixup *fix = &code->data_fixups[i];
+        if (fix->function)
+            functions_used[fix->target] = 1;
+        else
+            objects_used[fix->target] = 1;
+    }
     plan->first_named = 2 + anchors;
     plan->count = plan->first_named;
     for (internal = 1; internal >= 0; --internal) {
@@ -134,12 +142,12 @@ void elf_write(const char *path, const Target *target, const Module *module,
 {
     static const char *const names[] = {
         "", ".text", ".symtab", ".strtab", ".shstrtab", ".data", ".rodata", ".bss",
-        ".rela.text", ".ccx.target", ".ccx.types"
+        ".rela.text", ".ccx.target", ".ccx.types", ".rela.data", ".rela.rodata"
     };
     const char start_name[] = "_start", anchor_name[] = ".Lccx_addr";
     SymbolPlan plan = {0};
-    unsigned name_offsets[TYPES + 1];
-    unsigned sections = executable ? RELATEXT : TYPES + 1;
+    unsigned name_offsets[RELARODATA + 1];
+    unsigned sections = executable ? RELATEXT : code->data_fix_count ? RELARODATA + 1 : TYPES + 1;
     size_t section_names_size = 0, target_name_size = strlen(target->name) + 1;
     size_t data_offset[STORAGE_COUNT], i, sym_size, next_name = 1, str_size = 1;
     size_t text = executable ? EXE_TEXT : OBJECT_TEXT;
@@ -148,6 +156,7 @@ void elf_write(const char *path, const Target *target, const Module *module,
     size_t end_rx, end_file, end_rw, symtab, strtab, shstrtab, rela, profile, types, shoff, image_size;
     size_t anchors = 0;
     size_t rela_size, profile_size = executable ? 0 : target_name_size + 4;
+    size_t data_rela[STORAGE_COUNT], data_rela_size[STORAGE_COUNT] = {0};
     size_t type_size;
     int writable = code->data[DATA].size || code->data[BSS].size;
     unsigned char *image, *table;
@@ -165,6 +174,7 @@ void elf_write(const char *path, const Target *target, const Module *module,
     symtab = align8(end_file);
     if (executable) {
         code_resolve(code, target, module, text, data_offset);
+        code_resolve_data(code, module, base, text, data_offset);
         str_size += sizeof start_name;
     } else {
         for (i = 0; i < code->fix_count; ++i)
@@ -172,6 +182,8 @@ void elf_write(const char *path, const Target *target, const Module *module,
                 anchors++;
         if (anchors)
             str_size += sizeof anchor_name;
+        for (i = 0; i < code->data_fix_count; ++i)
+            data_rela_size[code->data_fixups[i].storage] += RELA;
     }
     plan_symbols(&plan, module, code, anchors, executable);
     sym_size = plan.count * SYMBOL;
@@ -194,7 +206,9 @@ void elf_write(const char *path, const Target *target, const Module *module,
     rela = align8(shstrtab + section_names_size);
     profile = rela + rela_size;
     types = align8(profile + profile_size);
-    shoff = align8(types + type_size);
+    data_rela[DATA] = align8(types + type_size);
+    data_rela[RODATA] = data_rela[DATA] + data_rela_size[DATA];
+    shoff = data_rela[RODATA] + data_rela_size[RODATA];
     image_size = shoff + sections * SECTION_HEADER;
     image = host_resize(NULL, image_size);
     memset(image, 0, image_size);
@@ -273,6 +287,22 @@ void elf_write(const char *path, const Target *target, const Module *module,
                 relocation(image + r + RELA, fix->offset + 4, next_anchor++, target->addr_lo_reloc);
                 r += 2 * RELA;
             }
+        }
+    }
+    if (!executable && code->data_fix_count) {
+        for (i = DATA; i <= RODATA; ++i) {
+            unsigned nr = i == DATA ? RELADATA : RELARODATA;
+            unsigned char *sh = table + nr * SECTION_HEADER;
+            section(sh, name_offsets[nr], 4, 0, 0, data_rela[i], data_rela_size[i], 8);
+            put_le(sh + 40, SYMTAB, 4);
+            put_le(sh + 44, storage_section((Storage)i), 4);
+            put_le(sh + 56, RELA, 8);
+        }
+        for (i = 0; i < code->data_fix_count; ++i) {
+            const DataFixup *fix = &code->data_fixups[i];
+            size_t id = fix->function ? plan.functions[fix->target] : plan.objects[fix->target];
+            relocation(image + data_rela[fix->storage], fix->offset, id, target->absolute_reloc);
+            data_rela[fix->storage] += RELA;
         }
     }
     symbol(image + symtab + SYMBOL, 0, 3, TEXT, text_addr, 0);
@@ -586,11 +616,38 @@ static void link_relocations(const Target *target, Code *code, Location loc, Spa
     }
 }
 
+static void link_data_relocations(const Target *target, Code *code, Location loc, Span file,
+                                  Span table, Storage storage, const LinkedData *data,
+                                  const LinkedSymbol *ids, size_t first, size_t symbols)
+{
+    unsigned nr = storage == DATA ? RELADATA : RELARODATA;
+    Span relocs = section_contents(file, table, nr, 4, loc);
+    const unsigned char *section_meta = section_header(table, nr);
+    size_t i;
+    if (get_le(section_meta + 40, 4) != SYMTAB ||
+        get_le(section_meta + 44, 4) != storage_section(storage) ||
+        get_le(section_meta + 56, 8) != RELA || relocs.size % RELA)
+        fail(loc, "invalid ELF data relocation table", NULL);
+    for (i = 0; i < relocs.size; i += RELA) {
+        const unsigned char *r = relocs.bytes + i;
+        uint64_t offset = get_le(r, 8), info = get_le(r + 8, 8), index = info >> 32;
+        const LinkedSymbol *symbol;
+        if (!target->absolute_reloc || (uint32_t)info != target->absolute_reloc ||
+            get_le(r + 16, 8) || index < first || index >= symbols ||
+            offset > data->size || data->size - offset < 8)
+            fail(loc, "malformed ELF data relocation", NULL);
+        symbol = &ids[index - first];
+        code_add_data_fixup(code, target, (DataFixup){loc, data->offset + (size_t)offset,
+                            storage, symbol->id, symbol->kind == FIX_FUNCTION_ADDRESS});
+    }
+}
+
 static void link_object(const Target *target, Module *module, Code *code,
                         Span file, Location loc)
 {
     const unsigned char *header = range(file, 0, ELF_HEADER, loc).bytes;
     const unsigned char *section_meta;
+    unsigned sections = (unsigned)get_le(header + 60, 2);
     Span table, text, syms, strings, relocs, profile, types;
     LinkedSymbol ids[MAX_FUNCS + MAX_GLOBALS];
     LinkedData data[STORAGE_COUNT];
@@ -600,9 +657,9 @@ static void link_object(const Target *target, Module *module, Code *code,
     if (memcmp(header, "\177ELF\2\1\1", 7) || get_le(header + 16, 2) != 1 ||
         get_le(header + 18, 2) != target->machine || get_le(header + 20, 4) != 1 ||
         get_le(header + 48, 4) != target->flags || get_le(header + 52, 2) != ELF_HEADER ||
-        get_le(header + 58, 2) != SECTION_HEADER || get_le(header + 60, 2) != TYPES + 1)
+        get_le(header + 58, 2) != SECTION_HEADER || (sections != TYPES + 1 && sections != RELARODATA + 1))
         fail(loc, "expected a ccx ELF64 object for target", target->name);
-    table = range(file, get_le(header + 40, 8), (TYPES + 1) * SECTION_HEADER, loc);
+    table = range(file, get_le(header + 40, 8), sections * SECTION_HEADER, loc);
     text = section_contents(file, table, TEXT, 1, loc);
     syms = section_contents(file, table, SYMTAB, 2, loc);
     strings = section_contents(file, table, STRTAB, 3, loc);
@@ -658,6 +715,10 @@ static void link_object(const Target *target, Module *module, Code *code,
         }
     }
     link_relocations(target, code, loc, text, relocs, syms, ids, first_named, start);
+    if (sections == RELARODATA + 1) {
+        link_data_relocations(target, code, loc, file, table, DATA, &data[DATA], ids, first_named, symbols);
+        link_data_relocations(target, code, loc, file, table, RODATA, &data[RODATA], ids, first_named, symbols);
+    }
 }
 
 void elf_link(const Target *target, Module *symbols, Code *code,

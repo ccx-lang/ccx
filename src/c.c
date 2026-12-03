@@ -755,6 +755,15 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
     fail(loc, "incompatible pointer operands", NULL);
 }
 
+static int pointer_assignable(Frontend *c, CType dest, CType from, Location loc)
+{
+    CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
+    return (!c->types[a].qualified || c->types[b].qualified) &&
+           (qualification(c, a, 0) == qualification(c, b, 0) ||
+            (kind(c, a) == C_VOID && kind(c, b) != C_FUNCTION) ||
+            (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION));
+}
+
 static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
 {
     expr = decay(c, expr);
@@ -782,14 +791,9 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
         }
         return v;
     }
-    if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER) {
-        CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
-        if ((!c->types[a].qualified || c->types[b].qualified) &&
-            (qualification(c, a, 0) == qualification(c, b, 0) ||
-             (kind(c, a) == C_VOID && kind(c, b) != C_FUNCTION) ||
-             (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION)))
-            return load(c, expr, loc);
-    }
+    if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER &&
+        pointer_assignable(c, dest, from, loc))
+        return load(c, expr, loc);
     if (kind(c, dest) == C_POINTER && null_constant(c, expr))
         return expr.value;
     fail(loc, "incompatible C types or discarded const qualifier", NULL);
@@ -1013,7 +1017,7 @@ static unsigned char *string_bytes(Parser *p, unsigned *length)
     return data;
 }
 
-static Expr string_literal(Frontend *c)
+static unsigned string_object(Frontend *c)
 {
     Location loc = c->p->loc;
     unsigned size, index = c->module->global_count;
@@ -1033,6 +1037,13 @@ static Expr string_literal(Frontend *c)
     g->internal = 1;
     g->initial = data;
     c->global_types[index] = intern_extent(c, C_ARRAY, scalar(c, C_CHAR), size, 0);
+    return index;
+}
+
+static Expr string_literal(Frontend *c)
+{
+    Location loc = c->p->loc;
+    unsigned index = string_object(c);
     return global_expr(c, index, loc);
 }
 
@@ -2368,7 +2379,46 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
     }
 }
 
-static void global_init(Frontend *c, CType type, unsigned char *bytes, Location loc)
+static int static_address(Frontend *c, CType type, const Global *object,
+                          unsigned char *bytes, Location loc)
+{
+    Parser *p = c->p;
+    const char *symbol;
+    CType from;
+    int addressed = take(p, "&");
+    if (!addressed && is(c, "\"")) {
+        unsigned id = string_object(c);
+        symbol = c->module->globals[id].name;
+        from = pointer(c, array_element(c, c->global_types[id]));
+    } else if (identifier(p->text)) {
+        const Local *entry = ordinary(c, p->text);
+        int global = entry ? entry->global_index : ir_global(c->module, p->text);
+        int function = entry ? -1 : ir_function(c->module, p->text);
+        if (global >= 0 && (addressed || kind(c, c->global_types[global]) == C_ARRAY)) {
+            CType source = c->global_types[global];
+            symbol = c->module->globals[global].name;
+            from = pointer(c, addressed ? source : array_element(c, source));
+        } else if (function >= 0) {
+            symbol = c->module->functions[function].name;
+            from = pointer(c, function_type(c, &c->prototypes[function]));
+        } else if (addressed) {
+            fail(loc, "static pointer initializer requires a symbol with static storage", p->text);
+        } else {
+            return 0;
+        }
+        next(p);
+    } else if (addressed) {
+        fail(loc, "expected a symbol in static pointer initializer", NULL);
+    } else {
+        return 0;
+    }
+    if (!pointer_assignable(c, type, from, loc))
+        fail(loc, "incompatible static pointer initializer", symbol);
+    ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol);
+    return 1;
+}
+
+static void global_init(Frontend *c, CType type, Global *object, unsigned char *bytes, Location loc)
 {
     Parser *p = c->p;
     int braced;
@@ -2394,7 +2444,7 @@ static void global_init(Frontend *c, CType type, unsigned char *bytes, Location 
         for (;;) {
             if (i == count)
                 fail(p->loc, "too many array initializers", NULL);
-            global_init(c, elem, bytes + i++ * step, p->loc);
+            global_init(c, elem, object, bytes + i++ * step, p->loc);
             if (!take(p, ",") || is(c, "}"))
                 break;
         }
@@ -2410,7 +2460,7 @@ static void global_init(Frontend *c, CType type, unsigned char *bytes, Location 
             const Member *m = &r->members[i];
             if (m->method >= 0)
                 continue;
-            global_init(c, m->type, bytes + m->offset, p->loc);
+            global_init(c, m->type, object, bytes + m->offset, p->loc);
             if (!take(p, ","))
                 break;
             if (is(c, "}"))
@@ -2418,11 +2468,13 @@ static void global_init(Frontend *c, CType type, unsigned char *bytes, Location 
         }
         expect(p, "}");
     } else {
-        unsigned align, size = layout(c, type, &align, loc);
-        uint64_t value = constant_bits(c, constant_expression(c, 1));
-        if (kind(c, type) == C_POINTER && value != 0)
-            fail(loc, "only a null pointer is supported in a global pointer initializer", NULL);
-        put_le(bytes, value, size);
+        if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
+            unsigned align, size = layout(c, type, &align, loc);
+            uint64_t value = constant_bits(c, constant_expression(c, 1));
+            if (kind(c, type) == C_POINTER && value != 0)
+                fail(loc, "static pointer initializer requires a null constant or symbol address", NULL);
+            put_le(bytes, value, size);
+        }
         if (braced) {
             take(p, ",");
             expect(p, "}");
@@ -2480,7 +2532,7 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
             fail(loc, "global initializer exceeds size limit", id);
         g->initial = host_resize(NULL, size);
         memset(g->initial, 0, size);
-        global_init(c, type, g->initial, loc);
+        global_init(c, type, g, g->initial, loc);
         if (g->storage != RODATA)
             g->storage = DATA;
     }

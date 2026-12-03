@@ -211,7 +211,9 @@ C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接
 
 RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退出和内存分配。可执行链接遇到符合签名的 `__ccx_syscall6` 引用时，从目标规则生成系统调用入口。该入口把第七个 C 实参移入 Linux 系统调用号寄存器，再执行 `ecall`。门禁会用项目自产对象链接词法分析器、预处理器和运行时，在 RV64 上创建文件、读回并预处理。[Linux RV64 系统调用约定](https://github.com/torvalds/linux/blob/master/tools/include/nolibc/arch-riscv.h) · [Linux 系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)
 
-预处理仍需补齐跨逻辑行的宏调用、变参宏、递归宏的完整重扫规则和通用条件表达式。变长数组、聚合体返回 ABI 和符号地址的静态数据初始化也待实现。
+静态指针初始值可以引用字符串、静态对象的直接地址、数组首元素或函数。文本 IR 用 `reloc @table, 0, @name;` 表示在对象中写入符号地址。RV64 目标包声明绝对重定位类型，ELF 对象用 `.rela.data` 和 `.rela.rodata` 保留这些引用，链接时检查范围、重叠和未定义符号。当前支持零加数的直接符号地址。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
+
+预处理仍需补齐跨逻辑行的宏调用、变参宏、递归宏的完整重扫规则和通用条件表达式。变长数组、聚合体返回 ABI 和带加数的静态地址表达式也待实现。
 
 | 里程碑 | 成果和验收 |
 | --- | --- |

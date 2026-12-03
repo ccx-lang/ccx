@@ -21,6 +21,7 @@
 #define MAX_IR_OPS 4096
 #define MAX_CODE (512 * 1024)
 #define MAX_FIXUPS (MAX_CODE / 4)
+#define MAX_DATA_RELOCS 4096
 
 typedef struct {
     const char *path;
@@ -83,7 +84,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     unsigned machine, flags, call_reloc;
-    unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits;
+    unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
     unsigned stack, alignment, result, link, scratch[3];
     unsigned aggregate_words;
     unsigned int_align, long_align, ptr_align;
@@ -172,12 +173,20 @@ typedef struct {
 } Global;
 
 typedef struct {
+    Location loc;
+    char object[NAME_SIZE], symbol[NAME_SIZE];
+    unsigned offset;
+} DataRelocation;
+
+typedef struct {
     char target[NAME_SIZE];
     unsigned layout;
     unsigned count;
     Function functions[MAX_FUNCS];
     unsigned global_count;
     Global globals[MAX_GLOBALS];
+    DataRelocation *relocations;
+    unsigned relocation_count, relocation_capacity;
 } Module;
 
 typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS } FixKind;
@@ -196,10 +205,19 @@ typedef struct {
 } Data;
 
 typedef struct {
+    Location loc;
+    size_t offset;
+    Storage storage;
+    unsigned target;
+    int function;
+} DataFixup;
+
+typedef struct {
     size_t size, entry_size;
-    unsigned fix_count;
+    unsigned fix_count, data_fix_count;
     unsigned char bytes[MAX_CODE];
     Fixup fixups[MAX_FIXUPS];
+    DataFixup data_fixups[MAX_DATA_RELOCS];
     Data data[STORAGE_COUNT];
 } Code;
 
@@ -236,6 +254,7 @@ Block *ir_append_block(Function *f, Location loc);
 Operation *ir_append(Function *f, Location loc, Kind kind);
 void ir_free_function(Function *f);
 void ir_free_module(Module *m);
+void ir_data_relocation(Module *m, Location loc, const char *object, unsigned offset, const char *symbol);
 void ir_write(const char *path, const Module *m);
 void c_parse(Module *m, const Target *t, Parser *p);
 void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count);
@@ -254,6 +273,9 @@ void code_bind_runtime(Code *code, const Target *target, Module *m);
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to);
 void code_resolve(Code *code, const Target *target, const Module *module,
                   size_t text, const size_t storage[STORAGE_COUNT]);
+void code_add_data_fixup(Code *code, const Target *target, DataFixup fix);
+void code_resolve_data(Code *code, const Module *module, uint64_t base,
+                       size_t text, const size_t storage[STORAGE_COUNT]);
 void code_check_address(const Target *target, Location loc, const unsigned char *bytes);
 size_t code_data(Code *code, Storage storage, Location loc, const unsigned char *bytes,
                  size_t size, unsigned alignment);

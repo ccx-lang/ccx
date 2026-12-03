@@ -463,6 +463,40 @@ fi
 grep -q 'expected integer constant expression' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+printf 'int counter = 41;\nint increment(int value) { return value + 1; }\n' > "$tmp/data_reloc_defs.c"
+"$ccx" --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/data_reloc_defs.o"
+"$ccx" --emit=obj tests/data_relocations.c -o "$tmp/data_reloc.o"
+"$ccx" --emit=ir tests/data_relocations.c -o "$tmp/data_reloc.ir"
+grep -q 'reloc @address, 0, @counter;' "$tmp/data_reloc.ir"
+grep -q 'reloc @entries, 8, @increment;' "$tmp/data_reloc.ir"
+"$ccx" --emit=obj "$tmp/data_reloc.ir" -o "$tmp/data_reloc_from_ir.o"
+cmp "$tmp/data_reloc.o" "$tmp/data_reloc_from_ir.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/data_reloc.o" "$tmp/data_reloc_defs.o" -o "$tmp/data_reloc"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/data_reloc_defs.o" "$tmp/data_reloc_from_ir.o" -o "$tmp/data_reloc_reversed"
+cat "$tmp/data_reloc_defs.c" tests/data_relocations.c > "$tmp/direct_data_reloc.c"
+"$ccx" --emit=exe "$tmp/direct_data_reloc.c" -o "$tmp/data_reloc_direct"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/data_reloc.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'undefined linked symbol: counter' "$tmp/error"
+cat > "$tmp/bad_data_reloc.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+global @x data 4, 4 = {42};
+global @ptr rodata 8, 8;
+reloc @ptr, 1, @x;
+IR
+if "$ccx" --emit=obj "$tmp/bad_data_reloc.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'data relocation exceeds initialized storage' "$tmp/error"
+sed '/^reloc.absolute /d' targets/riscv64-linux-lp64.target > "$tmp/no_data_reloc.target"
+if "$ccx" --target-file="$tmp/no_data_reloc.target" --emit=obj "$tmp/data_reloc.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'target lacks an absolute data relocation' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 "$ccx" --emit=ir tests/byval.c -o "$tmp/byval.ir"
 grep -q 'byval(12, 4)' "$tmp/byval.ir"
 grep -q 'icall i32 .*byval(2, 1)' "$tmp/byval.ir"
@@ -534,6 +568,7 @@ IR
 "$ccx" -Iruntime/include --emit=obj src/pp.c -o "$tmp/own_pp.o"
 "$ccx" -Iruntime/include --emit=obj runtime/string.c -o "$tmp/runtime_string.o"
 "$ccx" -Iruntime/include --emit=obj src/ir_write.c -o "$tmp/own_ir_write.o"
+"$ccx" -Iruntime/include --emit=obj src/target.c -o "$tmp/own_target.o"
 "$ccx" -Iruntime/include --emit=obj tests/macros.c -o "$tmp/macros.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/macros.o" "$tmp/runtime_string.o" -o "$tmp/macros"
 cat > "$tmp/macro_errors.c" <<'C'
@@ -655,6 +690,9 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/switch_from_ir"
     run_target "$tmp/block_static"
     run_target "$tmp/block_static_from_ir"
+    run_target "$tmp/data_reloc"
+    run_target "$tmp/data_reloc_reversed"
+    run_target "$tmp/data_reloc_direct"
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"

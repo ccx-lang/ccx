@@ -535,32 +535,39 @@ void code_bind_main(Code *code, const Target *target, const Function *main)
     code_patch_call(code, target, loc, 0, entry);
 }
 
-void code_bind_runtime(Code *code, const Target *target, Module *m)
+static void bind_syscall(Code *code, const Target *target, Function *f, Location loc)
 {
     Emitter e = {.code = code, .target = target};
+    unsigned arg;
+    if (!f->declared || strcmp(f->name, "__ccx_syscall6"))
+        return;
+    if (f->result != I64 || f->argc != 7)
+        fail(loc, "invalid runtime syscall signature", f->name);
+    for (arg = 0; arg < f->argc; ++arg)
+        if (f->def[arg].type != I64)
+            fail(loc, "invalid runtime syscall signature", f->name);
+    if (target->argc < f->argc)
+        fail(loc, "runtime syscall requires seven argument registers", target->name);
+    f->offset = code->size;
+    emit(&e, "syscall.number", loc, target->args[6], 0);
+    emit(&e, "syscall.enter", loc, 0, 0);
+    emit(&e, "return", loc, 0, 0);
+    f->size = code->size - f->offset;
+    f->declared = 0;
+}
+
+void code_bind_runtime(Code *code, const Target *target, Module *m)
+{
     unsigned i;
     for (i = 0; i < code->fix_count; ++i) {
         const Fixup *fix = &code->fixups[i];
-        Function *f;
-        unsigned arg;
-        if (fix->kind != FIX_CALL && fix->kind != FIX_FUNCTION_ADDRESS)
-            continue;
-        f = &m->functions[fix->target];
-        if (!f->declared || strcmp(f->name, "__ccx_syscall6"))
-            continue;
-        if (f->result != I64 || f->argc != 7)
-            fail(fix->loc, "invalid runtime syscall signature", f->name);
-        for (arg = 0; arg < f->argc; ++arg)
-            if (f->def[arg].type != I64)
-                fail(fix->loc, "invalid runtime syscall signature", f->name);
-        if (target->argc < f->argc)
-            fail(fix->loc, "runtime syscall requires seven argument registers", target->name);
-        f->offset = code->size;
-        emit(&e, "syscall.number", fix->loc, target->args[6], 0);
-        emit(&e, "syscall.enter", fix->loc, 0, 0);
-        emit(&e, "return", fix->loc, 0, 0);
-        f->size = code->size - f->offset;
-        f->declared = 0;
+        if (fix->kind == FIX_CALL || fix->kind == FIX_FUNCTION_ADDRESS)
+            bind_syscall(code, target, &m->functions[fix->target], fix->loc);
+    }
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const DataFixup *fix = &code->data_fixups[i];
+        if (fix->function)
+            bind_syscall(code, target, &m->functions[fix->target], fix->loc);
     }
 }
 
@@ -591,30 +598,70 @@ void code_check_address(const Target *target, Location loc, const unsigned char 
         fail(loc, "invalid instructions in address relocation pair", NULL);
 }
 
+static size_t symbol_address(const Module *module, Location loc, unsigned target,
+                             int function, size_t text, const size_t storage[STORAGE_COUNT])
+{
+    if (function) {
+        const Function *f = &module->functions[target];
+        if (f->declared)
+            fail(loc, "undefined linked symbol", f->name);
+        return text + f->offset;
+    } else {
+        const Global *g = &module->globals[target];
+        if (g->declared)
+            fail(loc, "undefined linked symbol", g->name);
+        return storage[g->storage] + g->offset;
+    }
+}
+
 void code_resolve(Code *code, const Target *target, const Module *module, size_t text,
                   const size_t storage[STORAGE_COUNT])
 {
     unsigned i;
     for (i = 0; i < code->fix_count; ++i) {
         const Fixup *fix = &code->fixups[i];
-        size_t destination;
-        if (fix->kind == FIX_OBJECT) {
-            const Global *g = &module->globals[fix->target];
-            if (g->declared)
-                fail(fix->loc, "undefined linked symbol", g->name);
-            destination = storage[g->storage] + g->offset;
-        } else {
-            const Function *f = &module->functions[fix->target];
-            if (f->declared)
-                fail(fix->loc, "undefined linked symbol", f->name);
-            destination = text + f->offset;
-        }
+        size_t destination = symbol_address(module, fix->loc, fix->target, fix->kind != FIX_OBJECT,
+                                            text, storage);
         if (fix->kind == FIX_CALL) {
             code_patch_call(code, target, fix->loc, fix->offset, destination - text);
         } else {
             int64_t distance = (int64_t)destination - (int64_t)(text + fix->offset);
             address_words(target, fix->loc, code->bytes + fix->offset, distance);
         }
+    }
+}
+
+void code_add_data_fixup(Code *code, const Target *target, DataFixup fix)
+{
+    const unsigned char zero[8] = {0};
+    Data *data = &code->data[fix.storage];
+    unsigned i;
+    if (!target->absolute_reloc)
+        fail(fix.loc, "target lacks an absolute data relocation", target->name);
+    if (fix.storage == BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
+        fail(fix.loc, "absolute data relocation exceeds section size", NULL);
+    if (memcmp(data->bytes + fix.offset, zero, sizeof zero))
+        fail(fix.loc, "data relocation requires zero initial bytes", NULL);
+    if (code->data_fix_count == MAX_DATA_RELOCS)
+        fail(fix.loc, "too many linked data relocations", NULL);
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const DataFixup *other = &code->data_fixups[i];
+        if (other->storage == fix.storage && other->offset < fix.offset + sizeof zero &&
+            fix.offset < other->offset + sizeof zero)
+            fail(fix.loc, "overlapping absolute data relocations", NULL);
+    }
+    code->data_fixups[code->data_fix_count++] = fix;
+}
+
+void code_resolve_data(Code *code, const Module *module, uint64_t base,
+                       size_t text, const size_t storage[STORAGE_COUNT])
+{
+    unsigned i;
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const DataFixup *fix = &code->data_fixups[i];
+        size_t address = symbol_address(module, fix->loc, fix->target, fix->function,
+                                        text, storage);
+        put_le(code->data[fix->storage].bytes + fix->offset, base + address, 8);
     }
 }
 
@@ -666,15 +713,25 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
         e.reserve = e.frame = e.save_link = 0;
         generate(&e, m);
     }
-    if (executable) {
+    if (executable)
         code_bind_main(code, target, &m->functions[main_id]);
-        code_bind_runtime(code, target, m);
-    }
     for (i = 0; i < m->global_count; ++i) {
         Global *g = &m->globals[i];
         if (!g->declared)
             g->offset = code_data(code, g->storage, g->loc, g->initial, g->size, g->alignment);
     }
+    for (i = 0; i < m->relocation_count; ++i) {
+        const DataRelocation *reloc = &m->relocations[i];
+        const Global *g = &m->globals[ir_global(m, reloc->object)];
+        int id = ir_global(m, reloc->symbol);
+        int function = id < 0;
+        if (function)
+            id = ir_function(m, reloc->symbol);
+        code_add_data_fixup(code, target, (DataFixup){reloc->loc, g->offset + reloc->offset,
+                            g->storage, (unsigned)id, function});
+    }
+    if (executable)
+        code_bind_runtime(code, target, m);
     if (!executable && !relocatable) {
         const size_t storage[STORAGE_COUNT] = {0};
         code_resolve(code, target, m, 0, storage);

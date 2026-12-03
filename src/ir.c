@@ -422,7 +422,25 @@ void ir_free_module(Module *m)
         ir_free_function(&m->functions[i]);
     for (i = 0; i < m->global_count; ++i)
         host_resize(m->globals[i].initial, 0);
+    host_resize(m->relocations, 0);
     memset(m, 0, sizeof *m);
+}
+
+void ir_data_relocation(Module *m, Location loc, const char *object, unsigned offset, const char *symbol)
+{
+    DataRelocation *reloc;
+    unsigned index = m->relocation_count;
+    if (index == MAX_DATA_RELOCS)
+        fail(loc, "too many IR data relocations", NULL);
+    if (index == m->relocation_capacity) {
+        m->relocation_capacity = index ? index * 2 : 8;
+        m->relocations = host_resize(m->relocations, m->relocation_capacity * sizeof *m->relocations);
+    }
+    reloc = &m->relocations[m->relocation_count++];
+    reloc->loc = loc;
+    reloc->offset = offset;
+    strcpy(reloc->object, object);
+    strcpy(reloc->symbol, symbol);
 }
 
 static unsigned edges(const Operation *op)
@@ -679,6 +697,22 @@ static void parse_global(Module *m, Parser *p, int declared, int internal)
     expect(p, ";");
 }
 
+static void parse_data_relocation(Module *m, Parser *p)
+{
+    Location loc = p->loc;
+    char object[NAME_SIZE], symbol[NAME_SIZE];
+    unsigned offset;
+    expect(p, "@");
+    name(p, object);
+    expect(p, ",");
+    offset = bounded(p, MAX_INITIALIZED_DATA);
+    expect(p, ",");
+    expect(p, "@");
+    name(p, symbol);
+    expect(p, ";");
+    ir_data_relocation(m, loc, object, offset, symbol);
+}
+
 void ir_parse(Module *m, Parser *p)
 {
     expect(p, "ir");
@@ -691,8 +725,13 @@ void ir_parse(Module *m, Parser *p)
             fail(p->loc, "data-layout ID must be nonzero", NULL);
     }
     while (*p->text) {
-        int internal = take(p, "local");
-        int declared = take(p, "extern");
+        int internal, declared;
+        if (take(p, "reloc")) {
+            parse_data_relocation(m, p);
+            continue;
+        }
+        internal = take(p, "local");
+        declared = take(p, "extern");
         if (take(p, "global")) {
             parse_global(m, p, declared, internal);
         } else {
@@ -703,9 +742,42 @@ void ir_parse(Module *m, Parser *p)
     }
 }
 
+static void validate_data_relocations(const Module *m)
+{
+    unsigned i, j;
+    for (i = 0; i < m->relocation_count; ++i) {
+        const DataRelocation *reloc = &m->relocations[i];
+        int object = ir_global(m, reloc->object);
+        int data = ir_global(m, reloc->symbol);
+        int function = ir_function(m, reloc->symbol);
+        const Global *g;
+        if (object < 0)
+            fail(reloc->loc, "unknown data relocation destination", reloc->object);
+        g = &m->globals[object];
+        if (g->declared || g->storage == BSS || reloc->offset > g->size || g->size - reloc->offset < 8)
+            fail(reloc->loc, "data relocation exceeds initialized storage", reloc->object);
+        if ((data < 0 && function < 0) ||
+            (data >= 0 && m->globals[data].internal && m->globals[data].declared) ||
+            (function >= 0 && m->functions[function].internal && m->functions[function].declared))
+            fail(reloc->loc, "unknown data relocation symbol", reloc->symbol);
+        for (j = 0; j < i; ++j) {
+            const DataRelocation *other = &m->relocations[j];
+            if (!strcmp(other->object, reloc->object) &&
+                other->offset < reloc->offset + 8 && reloc->offset < other->offset + 8)
+                fail(reloc->loc, "overlapping data relocations", reloc->object);
+        }
+        if (g->initial) {
+            const unsigned char zero[8] = {0};
+            if (memcmp(g->initial + reloc->offset, zero, sizeof zero))
+                fail(reloc->loc, "data relocation requires zero initial bytes", reloc->object);
+        }
+    }
+}
+
 void ir_validate(const Module *m)
 {
     unsigned i;
+    validate_data_relocations(m);
     for (i = 0; i < m->global_count; ++i)
         if (ir_function(m, m->globals[i].name) >= 0)
             fail(m->globals[i].loc, "symbol is both a function and a global object", m->globals[i].name);

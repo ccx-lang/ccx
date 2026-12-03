@@ -111,6 +111,8 @@ def fuzz(clang, cli, report, runs):
     seed = report / "seed.o"
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}
     command([cli, "--emit=obj", "tests/compile.c", "-o", seed], log, env)
+    data_seed = report / "data-seed.o"
+    command([cli, "--emit=obj", "tests/data_relocations.c", "-o", data_seed], log, env)
     for name, kind, path in (
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
         ("ir", b"I", ROOT / "tests/rv64.ir"),
@@ -121,6 +123,7 @@ def fuzz(clang, cli, report, runs):
         ("macros", b"C", ROOT / "tests/macros.c"),
         ("control", b"C", ROOT / "tests/noreturn.c"),
         ("object", b"E", seed),
+        ("object-data", b"E", data_seed),
     ):
         (corpus / name).write_bytes(kind + path.read_bytes())
     command([binary, f"-runs={runs}", "-max_len=16384", "-timeout=10",

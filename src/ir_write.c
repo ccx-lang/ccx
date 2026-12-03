@@ -250,6 +250,16 @@ void ir_write(const char *path, const Module *m)
         }
         add(&t, ";\n");
     }
+    for (i = 0; i < m->relocation_count; ++i) {
+        const DataRelocation *reloc = &m->relocations[i];
+        add(&t, "\nreloc @");
+        add(&t, reloc->object);
+        add(&t, ", ");
+        decimal(&t, reloc->offset);
+        add(&t, ", @");
+        add(&t, reloc->symbol);
+        add(&t, ";\n");
+    }
     for (i = 0; i < m->count; ++i) {
         const Function *f = &m->functions[i];
         add(&t, f->internal ? "\nlocal " : "\n");
