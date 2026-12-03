@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Build and run the hosted compiler's development gates."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SOURCES = sorted((ROOT / "src").glob("*.c"))
+CORE = [path for path in SOURCES if path.name != "main.c"]
+WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
+MIN_LINES = 88
+MIN_BRANCHES = 70
+MUTATIONS = (
+    ("min-integer", "parse.c", "return value == max ? INT64_MIN :",
+     "return value == max ? INT64_MIN + 1 :", "lexer"),
+    ("immediate-upper-bound", "target.c", "&& value < top &&",
+     "&& value <= top &&", "encoding"),
+    ("object-alignment", "code.c", "(data->size + alignment - 1) & ~((size_t)alignment - 1)",
+     "data->size", "data"),
+)
+
+
+class GateError(Exception):
+    pass
+
+
+def executable(program, llvm_bin=None):
+    path = str(llvm_bin / program) if llvm_bin else program
+    found = shutil.which(path)
+    if not found:
+        raise GateError(f"required tool is unavailable: {path}")
+    return str(Path(found).resolve())
+
+
+def command(args, log, env=None, expected=0, output=None):
+    args = [str(arg) for arg in args]
+    with log.open("a") as record:
+        record.write(f"$ {shlex.join(args)}\n")
+        record.flush()
+        if output:
+            with output.open("wb") as stdout:
+                result = subprocess.run(args, cwd=ROOT, env=env, stdout=stdout, stderr=record,
+                                        check=False)
+        else:
+            result = subprocess.run(args, cwd=ROOT, env=env, stdout=record,
+                                    stderr=subprocess.STDOUT, check=False)
+        record.write(f"exit status {result.returncode}\n")
+    if result.returncode != expected:
+        raise GateError(f"expected exit status {expected}, got {result.returncode}. See {log}")
+
+
+def build(clang, sources, output, options, log):
+    link = shlex.split(os.environ.get("LDFLAGS", ""))
+    command([clang, *WARNINGS, *options, *sources, *link, "-o", output], log)
+
+
+def rv_runner(args):
+    runner = args.rv64_runner or os.environ.get("QEMU_RISCV64")
+    if runner:
+        return [executable(runner)]
+    if platform.system() == "Linux" and platform.machine() == "riscv64":
+        return []
+    if shutil.which("qemu-riscv64"):
+        return [executable("qemu-riscv64")]
+    raise GateError("RV64 execution is required. Supply --rv64-runner or install qemu-riscv64.")
+
+
+def coverage(cov, profdata, cli, unit, report):
+    log = report / "coverage.log"
+    profiles = sorted(report.glob("*.profraw"))
+    if not profiles:
+        raise GateError("no LLVM coverage profiles were produced")
+    merged = report / "merged.profdata"
+    command([profdata, "merge", "-sparse", *profiles, "-o", merged], log)
+    options = [cli, "-object", unit, "-instr-profile", merged,
+               r"-ignore-filename-regex=[/\\]tests[/\\]"]
+    summary = report / "coverage.json"
+    command([cov, "export", "-summary-only", *options], log, output=summary)
+    command([cov, "report", *options], log, output=report / "coverage.txt")
+    command([cov, "show", "-format=html", f"-output-dir={report / 'coverage'}",
+             *options], log)
+    totals = json.loads(summary.read_text())["data"][0]["totals"]
+    line = totals["lines"]["percent"]
+    branch = totals["branches"]["percent"]
+    message = f"coverage: {line:.2f}% lines, {branch:.2f}% branches"
+    print(message, flush=True)
+    if line < MIN_LINES or branch < MIN_BRANCHES:
+        raise GateError(f"{message}. Required {MIN_LINES}% lines and "
+                        f"{MIN_BRANCHES}% branches. See {summary}")
+
+
+def fuzz(clang, cli, report, runs):
+    log = report / "fuzz.log"
+    binary = report / "fuzz"
+    corpus = report / "corpus"
+    artifacts = report / "artifacts"
+    corpus.mkdir()
+    artifacts.mkdir()
+    build(clang, [ROOT / "tests/fuzz.c", *(p for p in CORE if p.name != "host.c")],
+          binary, ["-O1", "-g", "-fsanitize=fuzzer,address,undefined",
+                   "-fno-sanitize-recover=all"], log)
+    seed = report / "seed.o"
+    env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}
+    command([cli, "--emit=obj", "tests/compile.c", "-o", seed], log, env)
+    for name, kind, path in (
+        ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
+        ("ir", b"I", ROOT / "tests/rv64.ir"),
+        ("c", b"C", ROOT / "tests/members.c"),
+        ("object", b"E", seed),
+    ):
+        (corpus / name).write_bytes(kind + path.read_bytes())
+    command([binary, f"-runs={runs}", "-max_len=16384", "-timeout=10",
+             f"-artifact_prefix={artifacts}/", corpus], log)
+
+
+def mutations(clang, report):
+    for label, filename, old, new, case in MUTATIONS:
+        directory = report / "mutations" / label
+        directory.mkdir(parents=True)
+        sources = list(CORE)
+        original = ROOT / "src" / filename
+        text = original.read_text()
+        if text.count(old) != 1:
+            raise GateError(f"mutation {label} has a stale source anchor")
+        changed = directory / filename
+        changed.write_text(text.replace(old, new, 1))
+        sources[sources.index(original)] = changed
+        binary = directory / "unit"
+        build(clang, [ROOT / "tests/unit.c", *sources], binary, ["-O1"], directory / "build.log")
+        command([binary, case], directory / "test.log", expected=2)
+
+
+def run(args, report):
+    clang = executable("clang", args.llvm_bin)
+    cov = executable("llvm-cov", args.llvm_bin)
+    profdata = executable("llvm-profdata", args.llvm_bin)
+    runner = rv_runner(args)
+    cli = report / "ccx"
+    unit = report / "unit"
+    build_log = report / "build.log"
+    flags = ["-O1", "-g", "-fprofile-instr-generate", "-fcoverage-mapping"]
+    command([clang, "--version"], build_log)
+    build(clang, SOURCES, cli, flags, build_log)
+    build(clang, [ROOT / "tests/unit.c", *CORE], unit, flags, build_log)
+
+    print("Running unit tests and RV64 execution tests", flush=True)
+    env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "%p.profraw")}
+    if runner:
+        env["QEMU_RISCV64"] = runner[0]
+    command([unit], report / "unit.log", env)
+    command(["sh", "tests/check.sh", cli], report / "compile.log", env)
+    native = report / "reference"
+    rv = report / "rv64"
+    command([clang, *WARNINGS, "tests/compile.c", "-o", native], report / "compile.log")
+    command([cli, "--emit=exe", "tests/compile.c", "-o", rv], report / "compile.log", env)
+    command([native], report / "compile.log", expected=42)
+    command([*runner, rv], report / "compile.log", expected=42)
+
+    if args.compiler_under_test:
+        candidate = executable(args.compiler_under_test)
+        log = report / "candidate.log"
+        candidate_output = report / "candidate-rv64"
+        print(f"Running candidate compiler regressions for {candidate}", flush=True)
+        command(["sh", "tests/check.sh", candidate], log, env)
+        command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
+        command([*runner, candidate_output], log, expected=42)
+
+    print("Measuring LLVM line and branch coverage", flush=True)
+    coverage(cov, profdata, cli, unit, report)
+    print(f"Running {args.fuzz_runs} libFuzzer iterations with ASan and UBSan", flush=True)
+    fuzz(clang, cli, report, args.fuzz_runs)
+    print("Recompiling and checking curated source mutations", flush=True)
+    mutations(clang, report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--llvm-bin", type=lambda p: Path(p).resolve())
+    parser.add_argument("--rv64-runner", help="path to a program that runs a single RV64 ELF")
+    parser.add_argument("--compiler-under-test", help="compiler or wrapper to run extra regressions")
+    parser.add_argument("--fuzz-runs", type=int, default=20000)
+    args = parser.parse_args()
+    if args.fuzz_runs < 1:
+        parser.error("fuzz runs must be positive")
+    directory = ROOT / "build" / "quality"
+    directory.mkdir(parents=True, exist_ok=True)
+    report = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
+    print(f"Reports: {report}", flush=True)
+    try:
+        run(args, report)
+    except (GateError, OSError, ValueError, KeyError) as error:
+        print(f"Quality gate failed: {error}", file=sys.stderr)
+        return 1
+    print("Quality gate passed", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -206,3 +206,29 @@ ccx --target=riscv64-linux-lp64 --emit=exe demo.o -o demo
 ccx target check targets/riscv64-linux-lp64
 ccx build bootstrap.manifest
 ```
+
+## 开发门禁
+
+提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov` 和 `llvm-profdata` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
+
+```sh
+make quality
+make quality QUALITY_ARGS='--llvm-bin /path/to/llvm/bin --rv64-runner /path/to/rv64-runner'
+```
+
+在使用 Homebrew LLVM 20.1.8 且 Xcode 链接器报 `invalid r_symbolnum` 的环境，可为本次门禁指定经典链接器。
+
+```sh
+LDFLAGS=-Wl,-ld_classic make quality \
+  QUALITY_ARGS='--llvm-bin /opt/homebrew/opt/llvm/bin --rv64-runner /path/to/rv64-runner'
+```
+
+| 检查 | 通过条件 |
+| --- | --- |
+| C 单元测试 | 词法、指令编码边界、数据段对齐、IR 模型测试通过。 |
+| 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
+| LLVM 覆盖率 | 宿主版生产源码的行覆盖率至少 88%，分支覆盖率至少 70%。 |
+| libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |
+| 源码变异 | 单独重编译三个预定义变异，单元测试分别识别整数边界、立即数上限和数据对齐错误。 |
+
+每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。

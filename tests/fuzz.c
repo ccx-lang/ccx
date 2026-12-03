@@ -1,0 +1,163 @@
+#include "ccx.h"
+
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef union Allocation Allocation;
+union Allocation {
+    max_align_t alignment;
+    struct {
+        Allocation *next;
+        Allocation *prev;
+    } list;
+};
+
+static Allocation *allocations;
+static jmp_buf reject;
+static const uint8_t *input;
+static size_t input_size;
+static Target target, candidate;
+static Module module;
+static Code code;
+
+_Noreturn void fail(Location loc, const char *message, const char *detail)
+{
+    (void)loc;
+    (void)message;
+    (void)detail;
+    longjmp(reject, 1);
+}
+
+void *host_resize(void *old, size_t size)
+{
+    Allocation *node = old ? (Allocation *)old - 1 : NULL;
+    Allocation *prev = node ? node->list.prev : NULL;
+    Allocation *next = node ? node->list.next : allocations;
+    if (size > SIZE_MAX - sizeof *node)
+        abort();
+    if (size) {
+        node = realloc(node, sizeof *node + size);
+        if (!node)
+            abort();
+        node->list.prev = prev;
+        node->list.next = next;
+    } else if (node) {
+        free(node);
+        node = next;
+    } else {
+        return NULL;
+    }
+    if (prev)
+        prev->list.next = node;
+    else
+        allocations = node;
+    if (next)
+        next->list.prev = size ? node : prev;
+    return size ? node + 1 : NULL;
+}
+
+unsigned char *host_read_binary(const char *path, size_t *size)
+{
+    unsigned char *copy;
+    if (strcmp(path, "input.c") && strcmp(path, "input.o"))
+        fail((Location){0}, "fuzz input contains no auxiliary files", path);
+    copy = host_resize(NULL, input_size + 1);
+    memcpy(copy, input, input_size);
+    copy[input_size] = 0;
+    *size = input_size;
+    return copy;
+}
+
+char *host_read(const char *path)
+{
+    size_t size;
+    char *copy = (char *)host_read_binary(path, &size);
+    if (memchr(copy, 0, size))
+        fail((Location){0}, "NUL in text input", NULL);
+    return copy;
+}
+
+void host_write(const char *path, const void *bytes, size_t size, int executable)
+{
+    (void)bytes;
+    (void)size;
+    (void)executable;
+    if (strcmp(path, "output"))
+        abort();
+}
+
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    static char source[16384];
+    const char *path = "targets/riscv64-linux-lp64.target";
+    FILE *file = fopen(path, "rb");
+    Parser p;
+    size_t size;
+    (void)argc;
+    (void)argv;
+    if (!file)
+        abort();
+    size = fread(source, 1, sizeof source - 1, file);
+    if (ferror(file) || !feof(file) || fclose(file))
+        abort();
+    source[size] = 0;
+    if (setjmp(reject))
+        abort();
+    parser_init(&p, path, source);
+    target_parse(&target, &p);
+    return 0;
+}
+
+static void exercise(unsigned char kind)
+{
+    Parser p;
+    if (kind == 'T') {
+        const char *text = host_read("input.c");
+        memset(&candidate, 0, sizeof candidate);
+        parser_init(&p, "input.target", text);
+        target_parse(&candidate, &p);
+        return;
+    }
+    /* Only the used byte and fixup prefixes are read. */
+    code.size = code.entry_size = code.fix_count = 0;
+    memset(code.data, 0, sizeof code.data);
+    memset(&module, 0, sizeof module);
+    if (kind == 'E') {
+        const char *const paths[] = {"input.o"};
+        elf_link(&target, &module, &code, paths, 1);
+        elf_write("output", &target, &module, &code, 1);
+        return;
+    }
+    if (kind == 'C') {
+        CSource source = {0};
+        c_preprocess(&source, "input.c");
+        c_parser_init(&p, "input.c", &source);
+        c_parse(&module, &target, &p);
+    } else {
+        const char *text = host_read("input.c");
+        parser_init(&p, "input.ir", text);
+        ir_parse(&module, &p);
+        if (strcmp(module.target, target.name))
+            return;
+    }
+    ir_validate(&module);
+    compile(&code, &module, &target, 0, 1);
+    elf_write("output", &target, &module, &code, 0);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (!size || size > 16384)
+        return 0;
+    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'C' && data[0] != 'I')
+        return 0;
+    input = data + 1;
+    input_size = size - 1;
+    if (!setjmp(reject))
+        exercise(data[0]);
+    while (allocations)
+        host_resize(allocations + 1, 0);
+    return 0;
+}
