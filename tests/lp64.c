@@ -50,6 +50,10 @@ int main(void) {
             }
         }
     }
+    if (UINT64_C(18446744073709551615) != UINT64_MAX ||
+        INT64_C(4294967296) != 4294967296L) {
+        return 7;
+    }
     Result result = calculate(&state, end);
     return result;
 }

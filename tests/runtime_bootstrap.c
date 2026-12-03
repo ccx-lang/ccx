@@ -21,7 +21,8 @@ static int check_allocation(void)
 
 int main(int argc, char **argv)
 {
-    const char *contents = "#define BASE 40\n#ifdef BASE\nint answer = BASE + 2;\n#endif\n";
+    const char *contents = "#define BASE 40\n#define ADD(x, y) x + y\n"
+                           "#ifdef BASE\nint answer = ADD(BASE, 2);\n#endif\n";
     CSource source = {0};
     char *path, *text;
     unsigned char *binary;
@@ -47,7 +48,7 @@ int main(int argc, char **argv)
         return 3;
 
     c_parser_init(&parser, path, &source);
-    if (!valid || parser.loc.line != 3 || !take(&parser, "int") ||
+    if (!valid || parser.loc.line != 4 || !take(&parser, "int") ||
         !take(&parser, "answer") || !take(&parser, "=") ||
         number(&parser) != 40 || !take(&parser, "+") ||
         number(&parser) != 2 || !take(&parser, ";") || parser.text[0])

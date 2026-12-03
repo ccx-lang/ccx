@@ -187,7 +187,7 @@ make check
 
 可执行入口支持 `main() -> i32` 和 `main(i32, ptr) -> i32`。RV64 在带参数的入口通过目标包规则从初始栈加载 `argc` 和 `argv`，再跳转到 `main`，返回后由启动代码退出。[RISC-V Linux 启动代码](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/start.S)
 
-预处理已经支持对象式宏、续行、注释、头文件保护及简单条件。引号包含先查当前文件所在目录，再按 `-I` 顺序查找。尖括号包含按显式的 `-I` 顺序查找。文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
+预处理支持对象式宏、定参函数式宏、续行、注释、头文件保护及简单条件。定参宏支持参数展开、`#` 字符串化和 `##` 拼接。`<stdint.h>` 用这套机制定义 LP64 的 `INT64_C` 和 `UINT64_C`。引号包含先查当前文件所在目录，再按 `-I` 顺序查找。尖括号包含按显式的 `-I` 顺序查找。文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
 
 C 支持单层括号式函数指针声明，例如 `int (*callback)(int)`。普通字段、局部变量和参数可保存回调，调用按声明检查实参和返回类型。结构体回调字段使用普通 C 间接调用，成员方法调用继续传递显式声明的接收者。跨对象引用的函数可通过 `addr` 取地址。文本 IR 的 `%r = icall i32 %callback(i32 41)` 显式记录参数类型，RV64 目标包将其编码为带返回地址的间接跳转。
 
@@ -211,7 +211,7 @@ C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接
 
 RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退出和内存分配。可执行链接遇到符合签名的 `__ccx_syscall6` 引用时，从目标规则生成系统调用入口。该入口把第七个 C 实参移入 Linux 系统调用号寄存器，再执行 `ecall`。门禁会用项目自产对象链接词法分析器、预处理器和运行时，在 RV64 上创建文件、读回并预处理。[Linux RV64 系统调用约定](https://github.com/torvalds/linux/blob/master/tools/include/nolibc/arch-riscv.h) · [Linux 系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)
 
-函数式宏、完整条件表达式、变长数组、聚合体返回 ABI 和符号地址的静态数据初始化仍待实现。
+预处理仍需补齐跨逻辑行的宏调用、变参宏、递归宏的完整重扫规则和通用条件表达式。变长数组、聚合体返回 ABI 和符号地址的静态数据初始化也待实现。
 
 | 里程碑 | 成果和验收 |
 | --- | --- |

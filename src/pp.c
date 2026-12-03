@@ -6,15 +6,30 @@ enum { MAX_MACROS = 256, MAX_DEPTH = 64, MAX_EXPANSION = 4 * 1024 * 1024 };
 
 typedef struct {
     char name[NAME_SIZE];
-    char *body;
-    int expanding;
+    char *body, *parameters;
+    unsigned count;
+    int function_like, expanding;
 } Macro;
+
+typedef struct {
+    char *text;
+    size_t size, capacity;
+} Buffer;
+
+typedef struct Input {
+    const char *cursor;
+    struct Input *next;
+} Input;
+
+typedef struct {
+    Buffer raw, expanded;
+} Argument;
 
 typedef struct {
     CSource *out;
     const char *const *directories;
     unsigned directory_count;
-    size_t used, capacity;
+    Buffer text;
     unsigned line_capacity;
     unsigned macros;
     Macro macro[MAX_MACROS];
@@ -103,28 +118,30 @@ static void strip_comments(char *s, int *comment)
     }
 }
 
-static void emit(Preprocessor *p, const char *data, size_t n, Location loc)
+static void emit(Buffer *buffer, const char *data, size_t n, Location loc)
 {
-    if (n > MAX_EXPANSION - p->used)
+    if (!n)
+        return;
+    if (n > MAX_EXPANSION - buffer->size)
         fail(loc, "preprocessed source exceeds size limit", NULL);
-    if (n > p->capacity - p->used) {
-        size_t capacity = p->capacity ? p->capacity * 2 : 1024;
+    if (n > buffer->capacity - buffer->size) {
+        size_t capacity = buffer->capacity ? buffer->capacity * 2 : 128;
         if (capacity > MAX_EXPANSION)
             capacity = MAX_EXPANSION;
-        if (capacity < p->used + n)
-            capacity = p->used + n;
-        p->out->text = host_resize(p->out->text, capacity + 1);
-        p->capacity = capacity;
+        if (capacity < buffer->size + n)
+            capacity = buffer->size + n;
+        buffer->text = host_resize(buffer->text, capacity + 1);
+        buffer->capacity = capacity;
     }
-    memcpy(p->out->text + p->used, data, n);
-    p->used += n;
-    p->out->text[p->used] = 0;
+    memcpy(buffer->text + buffer->size, data, n);
+    buffer->size += n;
+    buffer->text[buffer->size] = 0;
 }
 
 static void end_line(Preprocessor *p, Location loc)
 {
     CSource *out = p->out;
-    emit(p, "\n", 1, loc);
+    emit(&p->text, "\n", 1, loc);
     if (out->line_count == p->line_capacity) {
         p->line_capacity = p->line_capacity ? p->line_capacity * 2 : 128;
         out->lines = host_resize(out->lines, p->line_capacity * sizeof *out->lines);
@@ -141,34 +158,252 @@ static Macro *lookup(Preprocessor *p, const char *name, size_t size)
     return NULL;
 }
 
-static void expand(Preprocessor *p, const char *s, Location loc, unsigned depth)
+static const char *token_end(const char *s)
+{
+    const char *end;
+    if (!*s)
+        return s;
+    end = s + 1;
+    if (letter(*s))
+        return word(s);
+    if (*s == '\'' || *s == '"')
+        return quoted(s);
+    if (digit(*s) || (*s == '.' && digit(*end))) {
+        while (letter(*end) || digit(*end) || *end == '.' ||
+               ((*end == '+' || *end == '-') && strchr("eEpP", end[-1])))
+            end++;
+        return end;
+    }
+    if ((*s == '<' || *s == '>') && *end == *s)
+        return end + 1 + (end[1] == '=');
+    if ((*end == '=' && strchr("=!<>+-*/%&|^", *s)) ||
+        (*end == *s && strchr("+-&|#:", *s)) || (*s == '-' && *end == '>'))
+        return end + 1;
+    if (*s == '.' && *end == '.' && end[1] == '.')
+        return end + 2;
+    return end;
+}
+
+static int paste(const char *s)
+{
+    return s[0] == '#' && s[1] == '#';
+}
+
+static int parameter(const Macro *m, const char *name, size_t size)
+{
+    unsigned i;
+    for (i = 0; i < m->count; ++i) {
+        const char *param = m->parameters + i * NAME_SIZE;
+        if (strlen(param) == size && !memcmp(param, name, size))
+            return (int)i;
+    }
+    return -1;
+}
+
+static size_t trimmed(const char *text, size_t size)
+{
+    while (size && !*space(text + size - 1))
+        size--;
+    return size;
+}
+
+static Input *opening_paren(Input *part, const char **opening)
+{
+    for (; part; part = part->next) {
+        const char *s = space(part->cursor);
+        if (*s) {
+            *opening = s;
+            return *s == '(' ? part : NULL;
+        }
+    }
+    return NULL;
+}
+
+static unsigned arguments(Input *input, const Macro *m, Argument args[MAX_ARGS], Location loc)
+{
+    unsigned count = 0, nesting = 0;
+    while (input) {
+        const char *s = input->cursor, *end;
+        if (!*s) {
+            input = input->next;
+            if (input && args[count].raw.size)
+                emit(&args[count].raw, " ", 1, loc);
+            continue;
+        }
+        end = token_end(s);
+        input->cursor = end;
+        if (!nesting && (*s == ',' || *s == ')')) {
+            if (*s == ')') {
+                const char *raw = args[count].raw.text;
+                return count || m->count || (raw && *space(raw)) ? count + 1 : 0;
+            }
+            if (++count == MAX_ARGS)
+                fail(loc, "too many macro arguments", m->name);
+            continue;
+        }
+        if (*s == '(')
+            nesting++;
+        else if (*s == ')')
+            nesting--;
+        emit(&args[count].raw, s, (size_t)(end - s), loc);
+    }
+    fail(loc, "unterminated macro invocation", m->name);
+}
+
+static void stringify(Buffer *out, const char *s, Location loc)
+{
+    emit(out, "\"", 1, loc);
+    s = space(s);
+    while (*s) {
+        const char *end = token_end(s), *next = space(end);
+        for (; s < end; ++s) {
+            if (*s == '\\' || *s == '"')
+                emit(out, "\\", 1, loc);
+            emit(out, s, 1, loc);
+        }
+        if (next != end && *next)
+            emit(out, " ", 1, loc);
+        s = next;
+    }
+    emit(out, "\"", 1, loc);
+}
+
+static void expand(Preprocessor *p, Buffer *out, Input *input, Location loc, unsigned depth);
+
+static const char *argument_text(Preprocessor *p, Argument *arg, int raw,
+                                 Location loc, unsigned depth)
+{
+    const char *text = arg->raw.text ? arg->raw.text : "";
+    if (raw)
+        return text;
+    if (!arg->expanded.text && *text) {
+        Input input = {text, NULL};
+        expand(p, &arg->expanded, &input, loc, depth + 1);
+    }
+    return arg->expanded.text ? arg->expanded.text : "";
+}
+
+static void append_operand(Buffer *out, const char *text, size_t len, int joining,
+                           size_t *previous, Location loc)
+{
+    size_t start, last = *previous;
+    const char *token = text;
+    if (!len) {
+        if (!joining)
+            *previous = SIZE_MAX;
+        return;
+    }
+    if (out->size && (!joining || last == SIZE_MAX))
+        emit(out, " ", 1, loc);
+    start = out->size;
+    emit(out, text, len, loc);
+    if (joining && last != SIZE_MAX) {
+        size_t first_end = start + (size_t)(token_end(token) - token);
+        if (token_end(out->text + last) != out->text + first_end)
+            fail(loc, "macro paste does not form a preprocessing token", NULL);
+        token = text + (first_end - start);
+    } else {
+        last = start;
+    }
+    while ((token = space(token)) < text + len) {
+        last = start + (size_t)(token - text);
+        token = token_end(token);
+    }
+    *previous = last;
+}
+
+static void replacement(Preprocessor *p, Buffer *out, const Macro *m, Argument *args,
+                        Location loc, unsigned depth)
+{
+    const char *s = space(m->body);
+    size_t previous = SIZE_MAX;
+    int joining = 0;
+    while (*s) {
+        const char *end = token_end(s), *text = s, *next = space(end);
+        size_t len = (size_t)(end - s);
+        int index;
+        Buffer quoted_arg = {0};
+        if (paste(s)) {
+            if (s == m->body || joining || !*next)
+                fail(loc, "invalid macro paste operator", m->name);
+            joining = 1;
+            s = next;
+            continue;
+        }
+        if (*s == '#' && m->function_like) {
+            end = token_end(next);
+            index = parameter(m, next, (size_t)(end - next));
+            if (index < 0)
+                fail(loc, "macro stringification requires a parameter", m->name);
+            stringify(&quoted_arg, argument_text(p, &args[index], 1, loc, depth), loc);
+            text = quoted_arg.text;
+            len = quoted_arg.size;
+            next = space(end);
+        } else if (letter(*s) && (index = parameter(m, s, len)) >= 0) {
+            text = space(argument_text(p, &args[index], joining || paste(next), loc, depth));
+            len = trimmed(text, strlen(text));
+        }
+        append_operand(out, text, len, joining, &previous, loc);
+        host_resize(quoted_arg.text, 0);
+        joining = 0;
+        s = next;
+    }
+}
+
+static void expand_macro(Preprocessor *p, Buffer *out, Input *input, Macro *m,
+                         Location loc, unsigned depth)
+{
+    Buffer body = {0};
+    const char *text = m->body;
+    Input part;
+    if (m->function_like) {
+        Argument args[MAX_ARGS] = {0};
+        unsigned i, count = arguments(input, m, args, loc);
+        if (count != m->count)
+            fail(loc, "wrong number of macro arguments", m->name);
+        replacement(p, &body, m, args, loc, depth);
+        for (i = 0; i < count; ++i) {
+            host_resize(args[i].raw.text, 0);
+            host_resize(args[i].expanded.text, 0);
+        }
+        text = body.text ? body.text : "";
+    } else if (strchr(text, '#')) {
+        replacement(p, &body, m, NULL, loc, depth);
+        text = body.text ? body.text : "";
+    }
+
+    part = (Input){text, input};
+    m->expanding = 1;
+    emit(out, " ", 1, loc);
+    expand(p, out, &part, loc, depth + 1);
+    emit(out, " ", 1, loc);
+    m->expanding = 0;
+    host_resize(body.text, 0);
+}
+
+static void expand(Preprocessor *p, Buffer *out, Input *input, Location loc, unsigned depth)
 {
     if (depth == MAX_DEPTH)
         fail(loc, "preprocessor expansion is too deeply nested", NULL);
-    while (*s) {
-        const char *end = s + 1;
-        if (letter(*s)) {
-            Macro *m;
-            end = word(s);
-            m = lookup(p, s, (size_t)(end - s));
-            if (m && !m->expanding) {
-                m->expanding = 1;
-                emit(p, " ", 1, loc);
-                expand(p, m->body, loc, depth + 1);
-                emit(p, " ", 1, loc);
-                m->expanding = 0;
-                s = end;
+    while (*input->cursor) {
+        const char *s = input->cursor, *end = token_end(s);
+        Macro *m = letter(*s) ? lookup(p, s, (size_t)(end - s)) : NULL;
+        input->cursor = end;
+        if (m && !m->expanding) {
+            const char *opening;
+            Input *part = m->function_like ? opening_paren(input, &opening) : input;
+            if (part) {
+                if (m->function_like) {
+                    Input *skip;
+                    for (skip = input; skip != part; skip = skip->next)
+                        skip->cursor += strlen(skip->cursor);
+                    part->cursor = opening + 1;
+                }
+                expand_macro(p, out, input, m, loc, depth);
                 continue;
             }
-        } else if (*s == '\'' || *s == '"') {
-            end = quoted(s);
-        } else if (digit(*s) || (*s == '.' && digit(s[1]))) {
-            while (letter(*end) || digit(*end) || *end == '.' ||
-                   ((*end == '+' || *end == '-') && strchr("eEpP", end[-1])))
-                end++;
         }
-        emit(p, s, (size_t)(end - s), loc);
-        s = end;
+        emit(out, s, (size_t)(end - s), loc);
     }
 }
 
@@ -182,18 +417,45 @@ static char *copy(const char *text, size_t n)
 
 static void define_macro(Preprocessor *p, const char *arg, Location loc)
 {
-    const char *end = word(arg), *body = space(end), *tail = body + strlen(body);
-    size_t length = (size_t)(end - arg);
+    const char *end = word(arg), *body = space(end);
+    size_t length = (size_t)(end - arg), size;
+    char parameters[MAX_ARGS][NAME_SIZE];
+    int function_like = *end == '(';
+    unsigned count = 0;
     Macro *m;
     if (!letter(*arg) || length >= NAME_SIZE)
         fail(loc, "invalid macro name", arg);
-    if (*end == '(')
-        fail(loc, "function-like macros are not supported yet", arg);
-    while (tail > body && !*space(tail - 1))
-        tail--;
+    if (function_like) {
+        body = space(end + 1);
+        if (*body != ')') {
+            for (;;) {
+                const char *tail = word(body);
+                size_t len = (size_t)(tail - body);
+                unsigned i;
+                if (!letter(*body) || len >= NAME_SIZE || count == MAX_ARGS)
+                    fail(loc, "invalid macro parameter list", arg);
+                memset(parameters[count], 0, NAME_SIZE);
+                memcpy(parameters[count], body, len);
+                for (i = 0; i < count; ++i)
+                    if (!strcmp(parameters[i], parameters[count]))
+                        fail(loc, "duplicate macro parameter", parameters[count]);
+                count++;
+                body = space(tail);
+                if (*body != ',')
+                    break;
+                body = space(body + 1);
+            }
+        }
+        if (*body != ')')
+            fail(loc, "invalid macro parameter list", arg);
+        body = space(body + 1);
+    }
+    size = trimmed(body, strlen(body));
     m = lookup(p, arg, length);
     if (m) {
-        if (strlen(m->body) != (size_t)(tail - body) || memcmp(m->body, body, (size_t)(tail - body)))
+        if (m->function_like != function_like || m->count != count ||
+            (count && memcmp(m->parameters, parameters, count * NAME_SIZE)) ||
+            strlen(m->body) != size || memcmp(m->body, body, size))
             fail(loc, "incompatible macro redefinition", arg);
         return;
     }
@@ -202,7 +464,10 @@ static void define_macro(Preprocessor *p, const char *arg, Location loc)
     m = &p->macro[p->macros++];
     memcpy(m->name, arg, length);
     m->name[length] = 0;
-    m->body = copy(body, (size_t)(tail - body));
+    m->body = copy(body, size);
+    m->parameters = count ? copy((const char *)&parameters, count * NAME_SIZE) : NULL;
+    m->count = count;
+    m->function_like = function_like;
     m->expanding = 0;
 }
 
@@ -253,7 +518,7 @@ static int simple_if(Preprocessor *p, const char *arg, Location loc)
         if (*space(end))
             break;
         m = lookup(p, arg, (size_t)(end - arg));
-        if (!m)
+        if (!m || m->function_like)
             return negate;
         if (++depth == MAX_DEPTH)
             fail(loc, "cyclic macro in preprocessor condition", arg);
@@ -379,6 +644,7 @@ static int directive(Preprocessor *p, const char *line, Location loc, unsigned d
         Macro *m = macro_argument(p, arg, loc);
         if (m) {
             host_resize(m->body, 0);
+            host_resize(m->parameters, 0);
             *m = p->macro[--p->macros];
         }
     } else if (!strcmp(command, "error")) {
@@ -409,7 +675,8 @@ static void process_file(Preprocessor *p, const char *path, char *source, unsign
         if (*first == '#') {
             active = directive(p, first, loc, depth, stack, &levels, active);
         } else if (active) {
-            expand(p, line, loc, 0);
+            Input input_line = {line, NULL};
+            expand(p, &p->text, &input_line, loc, 0);
             end_line(p, loc);
         }
     }
@@ -429,10 +696,11 @@ void c_preprocess(CSource *s, const char *path, const char *const *directories, 
     p->directories = directories;
     p->directory_count = count;
     process_file(p, path, host_read(path), 0);
-    if (!s->text)
-        s->text = copy("", 0);
-    for (i = 0; i < p->macros; ++i)
+    s->text = p->text.text ? p->text.text : copy("", 0);
+    for (i = 0; i < p->macros; ++i) {
         host_resize(p->macro[i].body, 0);
+        host_resize(p->macro[i].parameters, 0);
+    }
     host_resize(p, 0);
 }
 

@@ -504,6 +504,33 @@ IR
 "$ccx" -Iruntime/include --emit=obj src/main.c -o "$tmp/own_main.o"
 "$ccx" -Iruntime/include --emit=obj src/pp.c -o "$tmp/own_pp.o"
 "$ccx" -Iruntime/include --emit=obj runtime/string.c -o "$tmp/runtime_string.o"
+"$ccx" -Iruntime/include --emit=obj src/ir_write.c -o "$tmp/own_ir_write.o"
+"$ccx" -Iruntime/include --emit=obj tests/macros.c -o "$tmp/macros.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/macros.o" "$tmp/runtime_string.o" -o "$tmp/macros"
+cat > "$tmp/macro_errors.c" <<'C'
+#define JOIN(a, b) a ## b
+int bad = JOIN(+, *);
+C
+if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'macro paste does not form a preprocessing token' "$tmp/error"
+printf '#define F(a, a) a\n' > "$tmp/macro_errors.c"
+if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'duplicate macro parameter' "$tmp/error"
+printf '#define F(a, b) a+b\nint bad = F(1);\n' > "$tmp/macro_errors.c"
+if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'wrong number of macro arguments' "$tmp/error"
+printf '#define F(a) a\nint bad = F(1;\n' > "$tmp/macro_errors.c"
+if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'unterminated macro invocation' "$tmp/error"
+test ! -e "$tmp/rejected"
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
@@ -599,6 +626,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"
     run_target "$tmp/runtime_bootstrap"
+    run_target "$tmp/macros"
     run_target "$tmp/main_args"
     run_target "$tmp/main_args_linked"
 fi
