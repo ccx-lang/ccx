@@ -660,7 +660,7 @@ static Expr object(Frontend *c, CType type, Location loc)
 {
     unsigned align, size = layout(c, type, &align, loc);
     Operation *op;
-    if (size > 4096)
+    if (size > MAX_STACK_OBJECT)
         fail(loc, "local object exceeds the supported stack object size", NULL);
     op = append(c, loc, ALLOC);
     op->type = PTR;
@@ -1835,13 +1835,38 @@ static Expr expression(Frontend *c)
     return e;
 }
 
+static void clear_bytes(Frontend *c, Expr dest, unsigned size, Location loc)
+{
+    CType byte = scalar(c, C_UCHAR), address = pointer(c, byte);
+    Value limit = pointer_add(c, dest.value, integer(loc, size), loc), next_byte;
+    unsigned loop = block_new(c, loc), step = block_new(c, loc), end = block_new(c, loc);
+    Expr cursor, test;
+    jump_value(c, loop, dest.value, loc);
+    cursor = merge(c, loop, address, loc);
+    store(c, (Expr){byte, cursor.value, 1}, integer(loc, 0), loc);
+    next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
+    test = compute(c, COMPARE, "eq", address, next_byte, limit, loc);
+    branch(c, test, end, step, loc);
+    block_enter(c, step);
+    jump_value(c, loop, next_byte, loc);
+    block_enter(c, end);
+}
+
 static void initialize_zero(Frontend *c, Expr dest, Location loc)
 {
-    if (kind(c, dest.type) == C_ARRAY) {
+    CKind k = kind(c, dest.type);
+    if (k == C_ARRAY || k == C_RECORD) {
+        unsigned alignment, size = layout(c, dest.type, &alignment, loc);
+        if (size >= 64) {
+            clear_bytes(c, dest, size, loc);
+            return;
+        }
+    }
+    if (k == C_ARRAY) {
         unsigned i;
         for (i = 0; i < c->types[dest.type].extent; ++i)
             initialize_zero(c, array_object(c, dest, i, loc), loc);
-    } else if (kind(c, dest.type) == C_RECORD) {
+    } else if (k == C_RECORD) {
         Record *r = &c->records[c->types[dest.type].ref];
         unsigned i;
         for (i = 0; i < r->count; ++i)
@@ -1956,18 +1981,26 @@ static void initialize(Frontend *c, Expr dest, Location loc)
         copy_object(c, dest, assignment(c), loc);
     } else if (kind(c, dest.type) == C_ARRAY) {
         unsigned i = 0, count = c->types[dest.type].extent;
-        if (!zero_list(p)) {
-            for (;;) {
-                if (i == count)
-                    fail(p->loc, "too many array initializers", NULL);
-                initialize(c, array_object(c, dest, i++, loc), loc);
-                if (!take(p, ",") || is(c, "}"))
-                    break;
-            }
-            expect(p, "}");
+        if (zero_list(p)) {
+            initialize_zero(c, dest, loc);
+            return;
         }
-        while (i < count)
-            initialize_zero(c, array_object(c, dest, i++, loc), loc);
+        for (;;) {
+            if (i == count)
+                fail(p->loc, "too many array initializers", NULL);
+            initialize(c, array_object(c, dest, i++, loc), loc);
+            if (!take(p, ",") || is(c, "}"))
+                break;
+        }
+        expect(p, "}");
+        if (i < count) {
+            unsigned alignment, bytes = layout(c, array_element(c, dest.type), &alignment, loc);
+            if ((count - i) * bytes >= 64)
+                clear_bytes(c, array_object(c, dest, i, loc), (count - i) * bytes, loc);
+            else
+                while (i < count)
+                    initialize_zero(c, array_object(c, dest, i++, loc), loc);
+        }
     } else if (kind(c, dest.type) != C_RECORD) {
         copy_object(c, dest, assignment(c), loc);
         take(p, ",");

@@ -568,6 +568,7 @@ IR
 "$ccx" -Iruntime/include --emit=obj src/pp.c -o "$tmp/own_pp.o"
 "$ccx" -Iruntime/include --emit=obj runtime/string.c -o "$tmp/runtime_string.o"
 "$ccx" -Iruntime/include --emit=obj src/ir_write.c -o "$tmp/own_ir_write.o"
+"$ccx" -Iruntime/include --emit=obj src/ir.c -o "$tmp/own_ir.o"
 "$ccx" -Iruntime/include --emit=obj src/target.c -o "$tmp/own_target.o"
 "$ccx" -Iruntime/include --emit=obj tests/macros.c -o "$tmp/macros.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/macros.o" "$tmp/runtime_string.o" -o "$tmp/macros"
@@ -600,7 +601,7 @@ test ! -e "$tmp/rejected"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
 "$ccx" -Iruntime/include -Isrc --emit=obj runtime/linux.c -o "$tmp/runtime_linux.o"
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/runtime_bootstrap.c -o "$tmp/own_runtime_test.o"
-"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_runtime_test.o" "$tmp/own_pp.o" "$tmp/own_parse.o" "$tmp/runtime_linux.o" "$tmp/runtime_string.o" -o "$tmp/runtime_bootstrap"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_runtime_test.o" "$tmp/own_pp.o" "$tmp/own_parse.o" "$tmp/own_ir.o" "$tmp/runtime_linux.o" "$tmp/runtime_string.o" -o "$tmp/runtime_bootstrap"
 cat > "$tmp/bad_syscall.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64

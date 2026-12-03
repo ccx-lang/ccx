@@ -205,11 +205,11 @@ C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接
 
 运行时按位运算使用 `and.i32`、`or.i32`、`xor.i32` 及对应的 `i64` 规则。移位使用 `shl`、`shr.s`、`shr.u`，宽度由提升后的左操作数确定。RV64 的有符号右移扩展符号位，无符号右移补零。复合赋值只求值一次左操作数并将结果转换回左操作数的类型。
 
-每个编译单元最多容纳 512 个函数。IR 按需扩展每个函数的 SSA、基本块和操作表，当前上限分别为 4096 条定义、256 个块和 4096 条操作。门禁将命令行入口 `src/main.c` 和预处理器 `src/pp.c` 编译为 RV64 对象，用实际编译器源码覆盖表容量。
+每个模块最多容纳 512 个函数和 1024 个全局对象。自动对象最大为 64 KiB，大聚合的零初始化通过 IR 循环完成。IR 按需扩展每个函数的 SSA、基本块和操作表，当前上限分别为 4096 条定义、256 个块和 4096 条操作。门禁将命令行入口 `src/main.c` 和预处理器 `src/pp.c` 编译为 RV64 对象，用实际编译器源码覆盖表容量。
 
 前端支持整数 `switch`、`case` 和 `default`，按提升后的控制类型转换和去重。控制表达式只求值一次，分支沿源码顺序贯穿。`break` 退出最近的循环或选择语句，`continue` 作用于最近的循环。初版将分派降为 IR 比较链。跨过局部声明后使用该对象仍受 IR 支配检查限制。
 
-RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退出和内存分配。可执行链接遇到符合签名的 `__ccx_syscall6` 引用时，从目标规则生成系统调用入口。该入口把第七个 C 实参移入 Linux 系统调用号寄存器，再执行 `ecall`。门禁会用项目自产对象链接词法分析器、预处理器和运行时，在 RV64 上创建文件、读回并预处理。[Linux RV64 系统调用约定](https://github.com/torvalds/linux/blob/master/tools/include/nolibc/arch-riscv.h) · [Linux 系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)
+RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退出和内存分配。可执行链接遇到符合签名的 `__ccx_syscall6` 引用时，从目标规则生成系统调用入口。该入口把第七个 C 实参移入 Linux 系统调用号寄存器，再执行 `ecall`。门禁会用项目自产对象链接词法分析器、预处理器和运行时，在 RV64 上创建文件、读回并预处理，同时用自产的 IR 解析器解析并验证文本 IR。[Linux RV64 系统调用约定](https://github.com/torvalds/linux/blob/master/tools/include/nolibc/arch-riscv.h) · [Linux 系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)
 
 静态指针初始值可以引用字符串、静态对象的直接地址、数组首元素或函数。文本 IR 用 `reloc @table, 0, @name;` 表示在对象中写入符号地址。RV64 目标包声明绝对重定位类型，ELF 对象用 `.rela.data` 和 `.rela.rodata` 保留这些引用，链接时检查范围、重叠和未定义符号。当前支持零加数的直接符号地址。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
 

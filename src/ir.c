@@ -291,7 +291,7 @@ static Kind operation(Parser *p, Function *f, int block)
         } else if (take(p, "alloc")) {
             op->kind = ALLOC;
             op->type = PTR;
-            op->size = bounded(p, 4096);
+            op->size = bounded(p, MAX_STACK_OBJECT);
             expect(p, ",");
             op->alignment = bounded(p, 256);
         } else if (take(p, "ptradd")) {
