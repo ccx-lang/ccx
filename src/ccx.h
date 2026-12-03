@@ -11,6 +11,9 @@
 #define MAX_REG_ARGS 16
 #define MAX_ARGS 32
 #define MAX_FUNCS 64
+#define MAX_GLOBALS 128
+#define MAX_GLOBAL_SIZE (32 * 1024 * 1024)
+#define MAX_INITIALIZED_DATA (2 * 1024 * 1024)
 #define MAX_BLOCKS 64
 #define MAX_VALUES 192
 #define MAX_IR_OPS 256
@@ -76,6 +79,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     unsigned machine, flags, call_reloc;
+    unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits;
     unsigned stack, alignment, result, link, scratch[2];
     unsigned int_align, long_align, ptr_align;
     unsigned args[MAX_REG_ARGS], argc;
@@ -86,7 +90,7 @@ typedef struct {
 
 typedef enum { I32, I64, PTR, VOID } Type;
 typedef enum {
-    BINARY, CALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST
+    BINARY, CALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS
 } Kind;
 
 typedef struct {
@@ -140,26 +144,48 @@ typedef struct {
     uint64_t abi_shape;
 } Function;
 
+typedef enum { DATA, RODATA, BSS, STORAGE_COUNT } Storage;
+
+typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    unsigned size, alignment;
+    Storage storage;
+    int declared;
+    size_t offset;
+    unsigned char *initial;
+} Global;
+
 typedef struct {
     char target[NAME_SIZE];
     unsigned layout;
     unsigned count;
     Function functions[MAX_FUNCS];
+    unsigned global_count;
+    Global globals[MAX_GLOBALS];
 } Module;
+
+typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS } FixKind;
 
 typedef struct {
     Location loc;
     size_t offset;
-    const char *rule;
     unsigned target;
-    unsigned function;
+    FixKind kind;
 } Fixup;
+
+typedef struct {
+    size_t size, capacity;
+    unsigned alignment;
+    unsigned char *bytes;
+} Data;
 
 typedef struct {
     size_t size, entry_size;
     unsigned fix_count;
     unsigned char bytes[MAX_CODE];
     Fixup fixups[MAX_FIXUPS];
+    Data data[STORAGE_COUNT];
 } Code;
 
 _Noreturn void fail(Location loc, const char *message, const char *detail);
@@ -193,15 +219,22 @@ void c_parse(Module *m, const Target *t, Parser *p);
 void c_preprocess(CSource *s, const char *path);
 void c_source_free(CSource *s);
 int ir_function(const Module *m, const char *name);
+int ir_global(const Module *m, const char *name);
+const char *ir_storage_name(Storage storage);
 int ir_block(const Function *f, const char *name);
 int ir_value(const Function *f, const char *name);
 
 void compile(Code *code, Module *module, const Target *target, int executable, int relocatable);
 void code_start(Code *code, const Target *target);
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to);
+void code_resolve(Code *code, const Target *target, const Module *module,
+                  size_t text, const size_t storage[STORAGE_COUNT]);
+void code_check_address(const Target *target, Location loc, const unsigned char *bytes);
+size_t code_data(Code *code, Storage storage, Location loc, const unsigned char *bytes,
+                 size_t size, unsigned alignment);
 void put_le(unsigned char *dst, uint64_t value, unsigned width);
 void elf_write(const char *path, const Target *target, const Module *module,
-               const Code *code, int executable);
+               Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,
               const char *const *paths, unsigned count);
 

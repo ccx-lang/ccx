@@ -11,6 +11,21 @@ int ir_function(const Module *m, const char *name)
     return -1;
 }
 
+int ir_global(const Module *m, const char *name)
+{
+    unsigned i;
+    for (i = 0; i < m->global_count; ++i)
+        if (!strcmp(m->globals[i].name, name))
+            return (int)i;
+    return -1;
+}
+
+const char *ir_storage_name(Storage storage)
+{
+    static const char *const names[] = {"data", "rodata", "bss"};
+    return names[storage];
+}
+
 int ir_block(const Function *f, const char *name)
 {
     unsigned i;
@@ -188,6 +203,11 @@ static Kind operation(Parser *p, Function *f, int block)
         expect(p, "=");
         if (take(p, "call")) {
             parse_call(p, op);
+        } else if (take(p, "addr")) {
+            op->kind = ADDRESS;
+            op->type = PTR;
+            expect(p, "@");
+            name(p, op->name);
         } else if (take(p, "alloc")) {
             op->kind = ALLOC;
             op->type = PTR;
@@ -384,6 +404,9 @@ static void validate(const Module *m, const Function *f)
             } else if (op->kind == ALLOC) {
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
                     fail(op->loc, "invalid stack object size or alignment", NULL);
+            } else if (op->kind == ADDRESS) {
+                if (ir_global(m, op->name) < 0 && ir_function(m, op->name) < 0)
+                    fail(op->loc, "unknown address symbol", op->name);
             } else if (op->kind == PTRADD) {
                 check_value(f, dom[b], b, i, &op->args[0], PTR);
                 check_value(f, dom[b], b, i, &op->args[1], I64);
@@ -422,6 +445,52 @@ static void validate(const Module *m, const Function *f)
     }
 }
 
+static void parse_global(Module *m, Parser *p, int declared)
+{
+    Global *g;
+    unsigned i = 0;
+    Location loc = p->loc;
+    if (m->global_count == MAX_GLOBALS)
+        fail(loc, "too many global objects", NULL);
+    g = &m->globals[m->global_count];
+    g->loc = loc;
+    expect(p, "@");
+    name(p, g->name);
+    if (ir_global(m, g->name) >= 0)
+        fail(loc, "duplicate global object", g->name);
+    m->global_count++;
+    if (take(p, "data"))
+        g->storage = DATA;
+    else if (take(p, "rodata"))
+        g->storage = RODATA;
+    else {
+        expect(p, "bss");
+        g->storage = BSS;
+    }
+    g->declared = declared;
+    g->size = bounded(p, MAX_GLOBAL_SIZE);
+    expect(p, ",");
+    g->alignment = bounded(p, 4096);
+    if (!g->size || !g->alignment || (g->alignment & (g->alignment - 1)))
+        fail(loc, "invalid global object size or alignment", g->name);
+    if (take(p, "=")) {
+        if (g->declared || g->storage == BSS || g->size > MAX_INITIALIZED_DATA)
+            fail(loc, "invalid initializer for global object", g->name);
+        g->initial = host_resize(NULL, g->size);
+        memset(g->initial, 0, g->size);
+        expect(p, "{");
+        if (!take(p, "}")) {
+            do {
+                if (i == g->size)
+                    fail(p->loc, "too many initializer bytes", g->name);
+                g->initial[i++] = (unsigned char)bounded(p, 255);
+            } while (take(p, ","));
+            expect(p, "}");
+        }
+    }
+    expect(p, ";");
+}
+
 void ir_parse(Module *m, Parser *p)
 {
     expect(p, "ir");
@@ -433,17 +502,24 @@ void ir_parse(Module *m, Parser *p)
         if (!m->layout)
             fail(p->loc, "data-layout ID must be nonzero", NULL);
     }
-    do {
+    while (*p->text) {
         int declared = take(p, "extern");
-        if (!declared)
-            expect(p, "func");
-        function(p, m, declared);
-    } while (*p->text);
+        if (take(p, "global")) {
+            parse_global(m, p, declared);
+        } else {
+            if (!declared)
+                expect(p, "func");
+            function(p, m, declared);
+        }
+    }
 }
 
 void ir_validate(const Module *m)
 {
     unsigned i;
+    for (i = 0; i < m->global_count; ++i)
+        if (ir_function(m, m->globals[i].name) >= 0)
+            fail(m->globals[i].loc, "symbol is both a function and a global object", m->globals[i].name);
     for (i = 0; i < m->count; ++i)
         if (!m->functions[i].declared)
             validate(m, &m->functions[i]);

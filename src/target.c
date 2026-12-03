@@ -141,7 +141,7 @@ void target_parse(Target *t, Parser *p)
         {"store", 2}, {"stack.addr", 2}, {"mem.load.i32", 2}, {"mem.load.i64", 2},
         {"mem.store.i32", 2}, {"mem.store.i64", 2}, {"trunc.i32", 1}, {"sext.i64", 1},
         {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2},
-        {"return", 0}, {"call", 1}, {"jump", 1},
+        {"return", 0}, {"call", 1}, {"jump", 1}, {"addr.high", 2}, {"addr.low", 2},
         {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}
     };
     unsigned i, j;
@@ -162,6 +162,15 @@ void target_parse(Target *t, Parser *p)
     t->call_reloc = bounded(p, UINT32_MAX);
     if (!t->call_reloc)
         fail(loc, "call relocation type must be nonzero", NULL);
+    expect(p, ";");
+    expect(p, "reloc.addr");
+    t->addr_hi_reloc = bounded(p, UINT32_MAX);
+    t->addr_lo_reloc = bounded(p, UINT32_MAX);
+    t->addr_low_bits = bounded(p, 31);
+    if (!t->addr_hi_reloc || !t->addr_lo_reloc || !t->addr_low_bits ||
+        t->addr_hi_reloc == t->addr_lo_reloc || t->addr_hi_reloc == t->call_reloc ||
+        t->addr_lo_reloc == t->call_reloc)
+        fail(loc, "invalid paired address relocation description", NULL);
     expect(p, ";");
     expect(p, "stack");
     t->stack = bounded(p, 63);

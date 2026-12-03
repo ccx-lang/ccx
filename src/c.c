@@ -61,6 +61,7 @@ typedef struct {
     unsigned type_count, record_count;
     Record records[C_RECORDS];
     Prototype prototypes[MAX_FUNCS];
+    CType global_types[MAX_GLOBALS];
     Local locals[MAX_VALUES];
     unsigned local_count;
     Function *fn;
@@ -574,6 +575,15 @@ static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc
     return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
 }
 
+static Expr global_expr(Frontend *c, unsigned index, Location loc)
+{
+    Global *g = &c->module->globals[index];
+    Operation *op = append(c, loc, ADDRESS);
+    op->type = PTR;
+    strcpy(op->name, g->name);
+    return (Expr){c->global_types[index], result(c, op, PTR), 1};
+}
+
 static Expr primary(Frontend *c)
 {
     Parser *p = c->p;
@@ -591,6 +601,9 @@ static Expr primary(Frontend *c)
         while (i--)
             if (!strcmp(c->locals[i].name, id))
                 return c->locals[i].object;
+        f = ir_global(c->module, id);
+        if (f >= 0)
+            return global_expr(c, (unsigned)f, loc);
         f = ir_function(c->module, id);
         if (f >= 0 && is(c, "("))
             return call_fn(c, (unsigned)f, NULL, loc);
@@ -1114,14 +1127,123 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
     }
 }
 
+static int64_t initializer_integer(Frontend *c)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    int64_t n;
+    int negative = take(p, "-");
+    if (!negative)
+        take(p, "+");
+    if (take(p, "(")) {
+        n = initializer_integer(c);
+        expect(p, ")");
+    } else {
+        size_t length = strlen(p->text);
+        if (!length || p->text[0] < '0' || p->text[0] > '9')
+            fail(loc, "global initializer requires an integer constant", p->text);
+        if (p->text[length - 1] == 'l' || p->text[length - 1] == 'L')
+            p->text[length - 1] = 0;
+        n = number(p);
+    }
+    if (negative && n == INT64_MIN)
+        fail(loc, "integer initializer overflows", NULL);
+    return negative ? -n : n;
+}
+
+static void global_init(Frontend *c, CType type, unsigned char *bytes, Location loc)
+{
+    Parser *p = c->p;
+    int braced = take(p, "{");
+    if (kind(c, type) == C_RECORD) {
+        Record *r = &c->records[c->types[type].ref];
+        unsigned i;
+        if (!braced)
+            fail(loc, "global structure initializer requires braces", r->name);
+        if (is(c, "0")) {
+            Parser after = *p;
+            next(&after);
+            take(&after, ",");
+            if (take(&after, "}")) {
+                *p = after;
+                return;
+            }
+        }
+        for (i = 0; i < r->count; ++i) {
+            const Member *m = &r->members[i];
+            if (m->method >= 0)
+                continue;
+            global_init(c, m->type, bytes + m->offset, p->loc);
+            if (!take(p, ","))
+                break;
+            if (is(c, "}"))
+                break;
+        }
+        expect(p, "}");
+    } else {
+        unsigned align, size = layout(c, type, &align, loc);
+        int64_t value = initializer_integer(c);
+        if (kind(c, type) == C_POINTER && value != 0)
+            fail(loc, "only a null pointer is supported in a global pointer initializer", NULL);
+        put_le(bytes, (uint64_t)value, size);
+        if (braced) {
+            take(p, ",");
+            expect(p, "}");
+        }
+    }
+}
+
+static void global_declaration(Frontend *c, const char *id, CType type, int external, Location loc)
+{
+    Module *m = c->module;
+    unsigned alignment, size = layout(c, type, &alignment, loc);
+    int index = ir_global(m, id);
+    int initialized = take(c->p, "=");
+    Global *g;
+    if (!strcmp(id, "_start"))
+        fail(loc, "symbol reserved by executable startup", id);
+    if (ir_function(m, id) >= 0)
+        fail(loc, "symbol is both a function and a global object", id);
+    if (index < 0) {
+        if (m->global_count == MAX_GLOBALS)
+            fail(loc, "too many global objects", NULL);
+        index = (int)m->global_count++;
+        g = &m->globals[index];
+        strcpy(g->name, id);
+        g->loc = loc;
+        g->size = size;
+        g->alignment = alignment;
+        g->declared = 1;
+        g->storage = c->types[type].qualified ? RODATA : BSS;
+        c->global_types[index] = type;
+    } else {
+        g = &m->globals[index];
+        if (c->global_types[index] != type)
+            fail(loc, "incompatible C global declaration", id);
+    }
+    if (initialized) {
+        if (g->initial)
+            fail(loc, "duplicate C global initializer", id);
+        if (size > MAX_INITIALIZED_DATA)
+            fail(loc, "global initializer exceeds size limit", id);
+        g->initial = host_resize(NULL, size);
+        memset(g->initial, 0, size);
+        global_init(c, type, g->initial, loc);
+        if (g->storage != RODATA)
+            g->storage = DATA;
+    }
+    if (initialized || !external)
+        g->declared = 0;
+}
+
 static void external(Frontend *c)
 {
     Declarator decl;
     char id_text[NAME_SIZE], symbol[NAME_SIZE];
     Location loc = c->p->loc;
-    int id;
+    int id, declared;
     CType base, type;
-    take(c->p, "extern");
+    declared = take(c->p, "extern");
     base = base_type(c, 1);
     if (kind(c, base) == C_RECORD && take(c->p, ";"))
         return;
@@ -1142,8 +1264,20 @@ static void external(Frontend *c)
     } else {
         if (!strncmp(id_text, "__ccx_m_", 8))
             fail(loc, "reserved method symbol prefix", id_text);
+        if (!is(c, "(")) {
+            global_declaration(c, id_text, type, declared, loc);
+            while (take(c->p, ",")) {
+                type = declarator_type(c, base);
+                name(c->p, id_text);
+                global_declaration(c, id_text, type, declared, loc);
+            }
+            expect(c->p, ";");
+            return;
+        }
         strcpy(symbol, id_text);
     }
+    if (ir_global(c->module, symbol) >= 0)
+        fail(loc, "symbol is both a function and a global object", symbol);
     parameter_list(c, &decl, type);
     id = add_function(c, loc, symbol, &decl.type);
     if (!take(c->p, ";"))
@@ -1234,8 +1368,6 @@ void c_parse(Module *m, const Target *t, Parser *p)
     m->layout = target_layout(t);
     while (p->text[0])
         external(c);
-    if (!m->count)
-        fail(p->loc, "C translation unit has no functions", NULL);
     method_shapes(c);
     host_resize(c, 0);
 }

@@ -3,6 +3,7 @@ target riscv64-linux-lp64 1;
 endian little;
 elf 243 0;
 reloc.call 17;
+reloc.addr 23 24 12;
 stack 2 16;
 layout 4 8 8;
 args 10 11 12 13 14 15 16 17;
@@ -11,6 +12,7 @@ link 1;
 scratch 5 6;
 
 insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
+insn auipc 0x17 (u 5 0, s 20 0) { 7 5 0 0; 12 20 1 0; }
 insn addiw 0x1b (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
 insn slli 0x1013 (u 5 0, u 5 0, u 6 0) { 7 5 0 0; 15 5 1 0; 20 6 2 0; }
 insn add 0x33 (u 5 0, u 5 0, u 5 0) { 7 5 0 0; 15 5 1 0; 20 5 2 0; }
@@ -32,6 +34,8 @@ insn beq 0x63 (u 5 0, u 5 0, s 13 1) { 15 5 0 0; 20 5 1 0; 8 4 2 1; 25 6 2 5; 7 
 insn ecall 0x73 () {}
 
 rule const addi ($0, 0, $1);
+rule addr.high auipc ($0, $1);
+rule addr.low addi ($0, $0, $1);
 rule const.more addi ($0, $0, $1);
 rule shift8 slli ($0, $0, 8);
 rule adjust addi (2, 2, $0);

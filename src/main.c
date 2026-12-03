@@ -93,6 +93,8 @@ int main(int argc, char **argv)
         choose_target(target_id, target_path);
         elf_link(&target, &module, &code, inputs, count);
         elf_write(out, &target, &module, &code, 1);
+        for (i = 0; i < STORAGE_COUNT; ++i)
+            host_resize(code.data[i].bytes, 0);
         return 0;
     }
     if ((strcmp(mode, "ir") && strcmp(mode, "c")) || count != 1)
@@ -116,7 +118,7 @@ int main(int argc, char **argv)
     }
     ir_validate(&module);
 
-    if (exe && ir_function(&module, "_start") >= 0)
+    if (exe && (ir_function(&module, "_start") >= 0 || ir_global(&module, "_start") >= 0))
         fail((Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
 
     if (emit_ir) {
@@ -130,6 +132,10 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < module.count; ++i)
         host_resize(module.functions[i].op, 0);
+    for (i = 0; i < module.global_count; ++i)
+        host_resize(module.globals[i].initial, 0);
+    for (i = 0; i < STORAGE_COUNT; ++i)
+        host_resize(code.data[i].bytes, 0);
     c_source_free(&c_source);
     return 0;
 }

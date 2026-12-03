@@ -188,6 +188,57 @@ if "$ccx" --emit=obj "$tmp/broken.c" -o "$tmp/rejected" 2>"$tmp/error"; then
 fi
 grep -q "broken.h:2:.*expected token" "$tmp/error"
 
+cat > "$tmp/globals.h" <<'C'
+struct State {
+    long first;
+    int count;
+};
+extern struct State state;
+extern int counter;
+extern const long adjustment;
+C
+cat > "$tmp/globals.c" <<'C'
+#include "globals.h"
+struct State state;
+int counter;
+int counter = 6;
+const long adjustment = 16L;
+C
+cat > "$tmp/global_user.c" <<'C'
+#include "globals.h"
+int main(void) {
+    if (state.first || state.count) {
+        return 1;
+    }
+    int *value = &counter;
+    *value += 20;
+    state.count = *value + adjustment;
+    return state.count;
+}
+C
+"$ccx" --emit=obj "$tmp/globals.c" -o "$tmp/globals.o"
+"$ccx" --emit=obj "$tmp/global_user.c" -o "$tmp/global_user.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/global_user.o" "$tmp/globals.o" -o "$tmp/global_linked"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/global_user.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "undefined linked symbol: state" "$tmp/error"
+test ! -e "$tmp/rejected"
+cp "$tmp/global_user.o" "$tmp/bad_pair.o"
+section_table=$(od -An -tu8 -j 40 -N 8 "$tmp/bad_pair.o")
+relocations=$(od -An -tu8 -j "$((section_table + 8 * 64 + 24))" -N 8 "$tmp/bad_pair.o")
+printf '\000' | dd of="$tmp/bad_pair.o" bs=1 seek="$((relocations + 24 + 8))" conv=notrunc 2>/dev/null
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/bad_pair.o" "$tmp/globals.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "malformed ELF address relocation pair" "$tmp/error"
+test ! -e "$tmp/rejected"
+sed '/^#include /d' "$tmp/global_user.c" | cat "$tmp/globals.c" - > "$tmp/global_all.c"
+"$ccx" --emit=exe "$tmp/global_all.c" -o "$tmp/global_direct"
+"$ccx" --emit=ir "$tmp/global_all.c" -o "$tmp/global_all.ir"
+"$ccx" --emit=exe "$tmp/global_all.ir" -o "$tmp/global_from_ir"
+cmp "$tmp/global_direct" "$tmp/global_from_ir"
+
 run_target()
 {
     bin=$1
@@ -207,4 +258,6 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/members"
     run_target "$tmp/members_from_ir"
     run_target "$tmp/method_linked"
+    run_target "$tmp/global_linked"
+    run_target "$tmp/global_direct"
 fi

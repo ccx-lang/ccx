@@ -31,7 +31,7 @@ void *host_resize(void *old, size_t size)
 
 unsigned char *host_read_binary(const char *path, size_t *size)
 {
-    enum { MAX_SOURCE = 4 * 1024 * 1024 };
+    enum { MAX_INPUT = 16 * 1024 * 1024 };
     FILE *file = fopen(path, "rb");
     Location loc = {path, 0, 0};
     unsigned char *data;
@@ -39,8 +39,8 @@ unsigned char *host_read_binary(const char *path, size_t *size)
     if (!file)
         fail(loc, "cannot open input", NULL);
     if (fseek(file, 0, SEEK_END) || (length = ftell(file)) < 0 ||
-        length > MAX_SOURCE || fseek(file, 0, SEEK_SET))
-        fail(loc, "cannot read input size or file exceeds source limit", NULL);
+        length > MAX_INPUT || fseek(file, 0, SEEK_SET))
+        fail(loc, "cannot read input size or file exceeds input limit", NULL);
     data = host_resize(NULL, (size_t)length + 1);
     if (fread(data, 1, (size_t)length, file) != (size_t)length || fclose(file))
         fail(loc, "cannot read input", NULL);

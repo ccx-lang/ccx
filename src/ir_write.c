@@ -91,7 +91,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
     const char *type = ir_type_name(op->type);
     add(t, "  ");
     if (op->kind == BINARY || op->kind == ALLOC || op->kind == PTRADD ||
-        op->kind == LOAD || op->kind == COMPARE || op->kind == CAST ||
+        op->kind == LOAD || op->kind == COMPARE || op->kind == CAST || op->kind == ADDRESS ||
         (op->kind == CALL && op->type != VOID)) {
         add(t, "%");
         add(t, f->def[op->result].name);
@@ -168,6 +168,10 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         add(t, " ");
         value(t, &op->args[0]);
         break;
+    case ADDRESS:
+        add(t, "addr @");
+        add(t, op->name);
+        break;
     }
     add(t, "\n");
 }
@@ -183,6 +187,30 @@ void ir_write(const char *path, const Module *m)
         decimal(&t, m->layout);
     }
     add(&t, "\n");
+    for (i = 0; i < m->global_count; ++i) {
+        const Global *g = &m->globals[i];
+        unsigned n = g->initial ? g->size : 0, index;
+        add(&t, g->declared ? "\nextern global @" : "\nglobal @");
+        add(&t, g->name);
+        add(&t, " ");
+        add(&t, ir_storage_name(g->storage));
+        add(&t, " ");
+        decimal(&t, g->size);
+        add(&t, ", ");
+        decimal(&t, g->alignment);
+        while (n && !g->initial[n - 1])
+            n--;
+        if (n) {
+            add(&t, " = {");
+            for (index = 0; index < n; ++index) {
+                if (index)
+                    add(&t, ", ");
+                decimal(&t, g->initial[index]);
+            }
+            add(&t, "}");
+        }
+        add(&t, ";\n");
+    }
     for (i = 0; i < m->count; ++i) {
         const Function *f = &m->functions[i];
         add(&t, f->declared ? "\nextern @" : "\nfunc @");

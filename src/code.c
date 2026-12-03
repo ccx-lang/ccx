@@ -56,7 +56,7 @@ static void patch(Emitter *e, const char *rule, Location loc, size_t from, size_
            target_word(e->target, required(e->target, rule, loc), operands, loc), 4);
 }
 
-static void forward(Emitter *e, const char *rule, Location loc, unsigned target, unsigned function)
+static void forward(Emitter *e, Location loc, unsigned destination, FixKind kind)
 {
     Fixup *fix;
     if (e->code->fix_count == MAX_FIXUPS)
@@ -64,10 +64,15 @@ static void forward(Emitter *e, const char *rule, Location loc, unsigned target,
     fix = &e->code->fixups[e->code->fix_count++];
     fix->loc = loc;
     fix->offset = e->code->size;
-    fix->rule = rule;
-    fix->target = target;
-    fix->function = function;
-    emit(e, rule, loc, 0, 0);
+    fix->target = destination;
+    fix->kind = kind;
+    if (kind == FIX_BLOCK || kind == FIX_CALL) {
+        emit(e, kind == FIX_BLOCK ? "jump" : "call", loc, 0, 0);
+    } else {
+        unsigned reg = e->target->scratch[0];
+        emit(e, "addr.high", loc, reg, 0);
+        emit(e, "addr.low", loc, reg, 0);
+    }
 }
 
 static void literal(Emitter *e, Location loc, unsigned reg, int64_t integer)
@@ -144,7 +149,7 @@ static void call(Emitter *e, const Operation *op, const Module *module)
             emit(e, "store", op->loc, target->scratch[0], (a - target->argc) * 8);
         }
     }
-    forward(e, "call", op->loc, (unsigned)ir_function(module, op->name), 1);
+    forward(e, op->loc, (unsigned)ir_function(module, op->name), FIX_CALL);
     if (op->type != VOID)
         emit(e, "store", op->loc, target->result, slot(e, op->result));
 }
@@ -198,7 +203,7 @@ static void edge(Emitter *e, const Edge *edge, Location loc)
         emit(e, "load", loc, reg, 8 * i);
         emit(e, "store", loc, reg, slot(e, block->param_base + i));
     }
-    forward(e, "jump", loc, id, 0);
+    forward(e, loc, id, FIX_BLOCK);
 }
 
 static void generate(Emitter *e, const Module *m)
@@ -295,16 +300,25 @@ static void generate(Emitter *e, const Module *m)
                 emit(e, "store", op->loc, reg, slot(e, op->result));
                 break;
             }
+            case ADDRESS: {
+                int id = ir_global(m, op->name);
+                if (id >= 0)
+                    forward(e, op->loc, (unsigned)id, FIX_OBJECT);
+                else
+                    forward(e, op->loc, (unsigned)ir_function(m, op->name), FIX_FUNCTION_ADDRESS);
+                emit(e, "store", op->loc, t->scratch[0], slot(e, op->result));
+                break;
+            }
             }
         }
     }
     a = first_fix;
     for (i = first_fix; i < e->code->fix_count; ++i) {
         Fixup *fix = &e->code->fixups[i];
-        if (fix->function)
+        if (fix->kind != FIX_BLOCK)
             e->code->fixups[a++] = *fix;
         else
-            patch(e, fix->rule, fix->loc, fix->offset, offsets[fix->target], 0, 0);
+            patch(e, "jump", fix->loc, fix->offset, offsets[fix->target], 0, 0);
     }
     e->code->fix_count = a;
     f->size = e->code->size - f->offset;
@@ -326,11 +340,95 @@ void code_patch_call(Code *code, const Target *target, Location loc, size_t from
     patch(&e, "call", loc, from, to, 0, 0);
 }
 
+static void address_words(const Target *target, Location loc, unsigned char out[8],
+                          int64_t distance)
+{
+    int64_t unit = INT64_C(1) << target->addr_low_bits;
+    int64_t high = distance / unit, low = distance % unit;
+    int64_t operands[MAX_OPERANDS] = {target->scratch[0]};
+    if (low >= unit / 2) {
+        high++;
+        low -= unit;
+    } else if (low < -(unit / 2)) {
+        high--;
+        low += unit;
+    }
+    operands[1] = high;
+    put_le(out, target_word(target, required(target, "addr.high", loc), operands, loc), 4);
+    operands[1] = low;
+    put_le(out + 4, target_word(target, required(target, "addr.low", loc), operands, loc), 4);
+}
+
+void code_check_address(const Target *target, Location loc, const unsigned char *bytes)
+{
+    unsigned char expected[8];
+    address_words(target, loc, expected, 0);
+    if (memcmp(expected, bytes, sizeof expected))
+        fail(loc, "invalid instructions in address relocation pair", NULL);
+}
+
+void code_resolve(Code *code, const Target *target, const Module *module, size_t text,
+                  const size_t storage[STORAGE_COUNT])
+{
+    unsigned i;
+    for (i = 0; i < code->fix_count; ++i) {
+        const Fixup *fix = &code->fixups[i];
+        size_t destination;
+        if (fix->kind == FIX_OBJECT) {
+            const Global *g = &module->globals[fix->target];
+            if (g->declared)
+                fail(fix->loc, "undefined linked symbol", g->name);
+            destination = storage[g->storage] + g->offset;
+        } else {
+            const Function *f = &module->functions[fix->target];
+            if (f->declared)
+                fail(fix->loc, "undefined linked symbol", f->name);
+            destination = text + f->offset;
+        }
+        if (fix->kind == FIX_CALL) {
+            code_patch_call(code, target, fix->loc, fix->offset, destination - text);
+        } else {
+            int64_t distance = (int64_t)destination - (int64_t)(text + fix->offset);
+            address_words(target, fix->loc, code->bytes + fix->offset, distance);
+        }
+    }
+}
+
+size_t code_data(Code *code, Storage storage, Location loc, const unsigned char *bytes,
+                 size_t size, unsigned alignment)
+{
+    Data *data = &code->data[storage];
+    size_t offset = (data->size + alignment - 1) & ~((size_t)alignment - 1);
+    size_t limit = storage == BSS ? MAX_GLOBAL_SIZE : MAX_INITIALIZED_DATA;
+    if (offset > limit || size > limit - offset)
+        fail(loc, "global storage exceeds section size limit", ir_storage_name(storage));
+    if (alignment > data->alignment)
+        data->alignment = alignment;
+    if (storage != BSS && size) {
+        if (offset + size > data->capacity) {
+            size_t next = data->capacity ? data->capacity * 2 : 256;
+            if (next < offset + size)
+                next = offset + size;
+            data->bytes = host_resize(data->bytes, next);
+            data->capacity = next;
+        }
+        memset(data->bytes + data->size, 0, offset - data->size);
+        if (bytes)
+            memcpy(data->bytes + offset, bytes, size);
+        else
+            memset(data->bytes + offset, 0, size);
+    }
+    data->size = offset + size;
+    return offset;
+}
+
 void compile(Code *code, Module *m, const Target *target, int executable, int relocatable)
 {
     Emitter e = {.code = code, .target = target};
     unsigned i;
     int main_id = -1;
+    if (!executable && !relocatable && m->global_count)
+        fail((Location){0}, "raw code output does not include global storage; use ELF output", NULL);
     if (executable) {
         Location loc = {0};
         main_id = ir_function(m, "main");
@@ -346,15 +444,15 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
         e.reserve = e.frame = e.save_link = 0;
         generate(&e, m);
     }
-    if (relocatable)
-        return;
     if (executable)
         code_patch_call(code, target, (Location){0}, 0, m->functions[main_id].offset);
-    for (i = 0; i < code->fix_count; ++i) {
-        const Fixup *fix = &code->fixups[i];
-        const Function *callee = &m->functions[fix->target];
-        if (callee->declared)
-            fail(fix->loc, "unresolved call; emit an object and link its definition", callee->name);
-        code_patch_call(code, target, fix->loc, fix->offset, callee->offset);
+    for (i = 0; i < m->global_count; ++i) {
+        Global *g = &m->globals[i];
+        if (!g->declared)
+            g->offset = code_data(code, g->storage, g->loc, g->initial, g->size, g->alignment);
+    }
+    if (!executable && !relocatable) {
+        const size_t storage[STORAGE_COUNT] = {0};
+        code_resolve(code, target, m, 0, storage);
     }
 }

@@ -6,7 +6,7 @@ enum {
     ELF_HEADER = 64, PROGRAM_HEADER = 56, SECTION_HEADER = 64, SYMBOL = 24, RELA = 24,
     TYPE_BYTES = 2 + MAX_ARGS, FN_TYPES = TYPE_BYTES + 8,
     LOAD_ADDRESS = 0x10000, PAGE = 4096, OBJECT_TEXT = 64, EXE_TEXT = 256,
-    TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, RELATEXT, PROFILE, TYPES
+    TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES
 };
 
 static size_t align8(size_t offset)
@@ -47,26 +47,90 @@ static void signature(unsigned char out[FN_TYPES], const Function *f)
     put_le(out + TYPE_BYTES, f->abi_shape, 8);
 }
 
-void elf_write(const char *path, const Target *target, const Module *module,
-               const Code *code, int executable)
+static size_t align_to(size_t offset, unsigned alignment)
 {
-    static const char section_names[] =
-        "\0.text\0.symtab\0.strtab\0.shstrtab\0.rela.text\0.ccx.target\0.ccx.types";
-    const char start_name[] = "_start";
-    size_t i, next_name = 1, next_sym = 2, str_size = 1;
-    size_t text = executable ? EXE_TEXT : OBJECT_TEXT;
-    uint64_t text_addr = executable ? LOAD_ADDRESS + text : 0;
-    size_t symtab = align8(text + code->size);
-    size_t sym_size = (2 + (unsigned)executable) * SYMBOL;
-    size_t strtab;
-    size_t shstrtab, rela, profile, types, shoff, image_size;
-    size_t rela_size = executable ? 0 : code->fix_count * RELA;
-    size_t target_name_size = strlen(target->name) + 1;
-    size_t profile_size = executable ? 0 : target_name_size + 4;
-    size_t type_size = executable ? 0 : module->count * FN_TYPES;
+    return alignment ? (offset + alignment - 1) & ~((size_t)alignment - 1) : offset;
+}
+
+static unsigned storage_section(Storage storage)
+{
+    static const unsigned sections[STORAGE_COUNT] = {DATASEC, ROSEC, BSSSEC};
+    return sections[storage];
+}
+
+static void global_signature(unsigned char out[FN_TYPES], const Global *g)
+{
+    memset(out, 0, FN_TYPES);
+    put_le(out, g->size, 4);
+    put_le(out + 4, g->alignment, 4);
+    out[8] = g->storage == RODATA;
+}
+
+static void program(unsigned char *p, unsigned type, unsigned flags, size_t offset,
+                    size_t file_size, size_t mem_size, unsigned align)
+{
+    uint64_t address = type == 1 ? LOAD_ADDRESS + offset : 0;
+    put_le(p, type, 4);
+    put_le(p + 4, flags, 4);
+    put_le(p + 8, offset, 8);
+    put_le(p + 16, address, 8);
+    put_le(p + 24, address, 8);
+    put_le(p + 32, file_size, 8);
+    put_le(p + 40, mem_size, 8);
+    put_le(p + 48, align, 8);
+}
+
+static void relocation(unsigned char *r, size_t offset, size_t symbol_id, unsigned type)
+{
+    put_le(r, offset, 8);
+    put_le(r + 8, ((uint64_t)symbol_id << 32) | type, 8);
+}
+
+void elf_write(const char *path, const Target *target, const Module *module,
+               Code *code, int executable)
+{
+    static const char *const names[] = {
+        "", ".text", ".symtab", ".strtab", ".shstrtab", ".data", ".rodata", ".bss",
+        ".rela.text", ".ccx.target", ".ccx.types"
+    };
+    const char start_name[] = "_start", anchor_name[] = ".Lccx_addr";
+    unsigned name_offsets[TYPES + 1];
     unsigned sections = executable ? RELATEXT : TYPES + 1;
+    size_t section_names_size = 0, target_name_size = strlen(target->name) + 1;
+    size_t data_offset[STORAGE_COUNT], i, sym_size, next_name = 1, str_size = 1;
+    size_t text = executable ? EXE_TEXT : OBJECT_TEXT;
+    uint64_t base = executable ? LOAD_ADDRESS : 0;
+    uint64_t text_addr = executable ? base + text : 0;
+    size_t end_rx, end_file, end_rw, symtab, strtab, shstrtab, rela, profile, types, shoff, image_size;
+    size_t anchors = 0, next_sym, globals_begin;
+    size_t rela_size, profile_size = executable ? 0 : target_name_size + 4;
+    size_t type_size = executable ? 0 : (module->count + module->global_count) * FN_TYPES;
+    int writable = code->data[DATA].size || code->data[BSS].size;
     unsigned char *image, *table;
 
+    for (i = 0; i < sections; ++i) {
+        name_offsets[i] = (unsigned)section_names_size;
+        section_names_size += strlen(names[i]) + 1;
+    }
+    data_offset[RODATA] = align_to(text + code->size, code->data[RODATA].alignment);
+    end_rx = data_offset[RODATA] + code->data[RODATA].size;
+    data_offset[DATA] = align_to(end_rx, executable && writable ? PAGE : code->data[DATA].alignment);
+    end_file = data_offset[DATA] + code->data[DATA].size;
+    data_offset[BSS] = align_to(end_file, code->data[BSS].alignment);
+    end_rw = data_offset[BSS] + code->data[BSS].size;
+    symtab = align8(end_file);
+    if (executable) {
+        code_resolve(code, target, module, text, data_offset);
+        str_size += sizeof start_name;
+    } else {
+        for (i = 0; i < code->fix_count; ++i)
+            if (code->fixups[i].kind != FIX_CALL)
+                anchors++;
+        if (anchors)
+            str_size += sizeof anchor_name;
+    }
+    globals_begin = 2 + anchors;
+    sym_size = (globals_begin + (unsigned)executable) * SYMBOL;
     for (i = 0; i < module->count; ++i) {
         const Function *f = &module->functions[i];
         if (!executable || !f->declared) {
@@ -74,11 +138,17 @@ void elf_write(const char *path, const Target *target, const Module *module,
             sym_size += SYMBOL;
         }
     }
-    if (executable)
-        str_size += sizeof start_name;
+    for (i = 0; i < module->global_count; ++i) {
+        const Global *g = &module->globals[i];
+        if (!executable || !g->declared) {
+            str_size += strlen(g->name) + 1;
+            sym_size += SYMBOL;
+        }
+    }
+    rela_size = executable ? 0 : (code->fix_count + anchors) * RELA;
     strtab = symtab + sym_size;
     shstrtab = strtab + str_size;
-    rela = align8(shstrtab + sizeof section_names);
+    rela = align8(shstrtab + section_names_size);
     profile = rela + rela_size;
     types = align8(profile + profile_size);
     shoff = align8(types + type_size);
@@ -101,48 +171,78 @@ void elf_write(const char *path, const Target *target, const Module *module,
         unsigned char *phdr = image + ELF_HEADER;
         put_le(image + 32, ELF_HEADER, 8);
         put_le(image + 54, PROGRAM_HEADER, 2);
-        put_le(image + 56, 1, 2);
-        put_le(phdr, 1, 4);                  /* PT_LOAD */
-        put_le(phdr + 4, 5, 4);              /* PF_R | PF_X */
-        put_le(phdr + 16, LOAD_ADDRESS, 8);
-        put_le(phdr + 24, LOAD_ADDRESS, 8);
-        put_le(phdr + 32, text + code->size, 8);
-        put_le(phdr + 40, text + code->size, 8);
-        put_le(phdr + 48, PAGE, 8);
+        put_le(image + 56, writable ? 3 : 2, 2);
+        program(phdr, 1, 5, 0, end_rx, end_rx, PAGE);
+        phdr += PROGRAM_HEADER;
+        if (writable) {
+            program(phdr, 1, 6, data_offset[DATA], code->data[DATA].size,
+                    end_rw - data_offset[DATA], PAGE);
+            phdr += PROGRAM_HEADER;
+        }
+        program(phdr, 0x6474e551, 6, 0, 0, 0, 16); /* PT_GNU_STACK */
     }
     memcpy(image + text, code->bytes, code->size);
-    memcpy(image + shstrtab, section_names, sizeof section_names);
+    for (i = 0; i < STORAGE_COUNT; ++i)
+        if (i != BSS && code->data[i].size)
+            memcpy(image + data_offset[i], code->data[i].bytes, code->data[i].size);
+    for (i = 0; i < sections; ++i)
+        memcpy(image + shstrtab + name_offsets[i], names[i], strlen(names[i]) + 1);
     table = image + shoff;
-    section(table + TEXT * SECTION_HEADER, 1, 1, 6, text_addr, text, code->size, 4);
-    section(table + SYMTAB * SECTION_HEADER, 7, 2, 0, 0, symtab, sym_size, 8);
+    section(table + TEXT * SECTION_HEADER, name_offsets[TEXT], 1, 6, text_addr, text, code->size, 4);
+    section(table + SYMTAB * SECTION_HEADER, name_offsets[SYMTAB], 2, 0, 0, symtab, sym_size, 8);
     put_le(table + SYMTAB * SECTION_HEADER + 40, STRTAB, 4);
-    put_le(table + SYMTAB * SECTION_HEADER + 44, 2, 4); /* first global symbol */
+    put_le(table + SYMTAB * SECTION_HEADER + 44, globals_begin, 4);
     put_le(table + SYMTAB * SECTION_HEADER + 56, SYMBOL, 8);
-    section(table + STRTAB * SECTION_HEADER, 15, 3, 0, 0, strtab, str_size, 1);
-    section(table + SHSTRTAB * SECTION_HEADER, 23, 3, 0, 0, shstrtab, sizeof section_names, 1);
+    section(table + STRTAB * SECTION_HEADER, name_offsets[STRTAB], 3, 0, 0, strtab, str_size, 1);
+    section(table + SHSTRTAB * SECTION_HEADER, name_offsets[SHSTRTAB], 3, 0, 0,
+            shstrtab, section_names_size, 1);
+    for (i = 0; i < STORAGE_COUNT; ++i) {
+        unsigned nr = storage_section((Storage)i);
+        uint64_t address = executable && code->data[i].size ? base + data_offset[i] : 0;
+        section(table + nr * SECTION_HEADER, name_offsets[nr], i == BSS ? 8 : 1,
+                i == RODATA ? 2 : 3, address, data_offset[i], code->data[i].size,
+                code->data[i].alignment);
+    }
     if (!executable) {
-        section(table + RELATEXT * SECTION_HEADER, 33, 4, 0, 0, rela, rela_size, 8);
+        size_t next_anchor = 2, r = rela;
+        if (anchors) {
+            memcpy(image + strtab + next_name, anchor_name, sizeof anchor_name);
+            next_name += sizeof anchor_name;
+        }
+        section(table + RELATEXT * SECTION_HEADER, name_offsets[RELATEXT], 4, 0, 0, rela, rela_size, 8);
         put_le(table + RELATEXT * SECTION_HEADER + 40, SYMTAB, 4);
         put_le(table + RELATEXT * SECTION_HEADER + 44, TEXT, 4);
         put_le(table + RELATEXT * SECTION_HEADER + 56, RELA, 8);
-        section(table + PROFILE * SECTION_HEADER, 44, 1, 0, 0, profile, profile_size, 1);
+        section(table + PROFILE * SECTION_HEADER, name_offsets[PROFILE], 1, 0, 0,
+                profile, profile_size, 1);
         memcpy(image + profile, target->name, target_name_size);
         put_le(image + profile + target_name_size, target_layout(target), 4);
-        section(table + TYPES * SECTION_HEADER, 56, 1, 0, 0, types, type_size, 1);
+        section(table + TYPES * SECTION_HEADER, name_offsets[TYPES], 1, 0, 0, types, type_size, 1);
         for (i = 0; i < module->count; ++i)
             signature(image + types + i * FN_TYPES, &module->functions[i]);
+        for (i = 0; i < module->global_count; ++i)
+            global_signature(image + types + (module->count + i) * FN_TYPES, &module->globals[i]);
         for (i = 0; i < code->fix_count; ++i) {
-            unsigned char *r = image + rela + i * RELA;
             const Fixup *fix = &code->fixups[i];
-            put_le(r, fix->offset, 8);
-            put_le(r + 8, ((uint64_t)(fix->target + 2) << 32) | target->call_reloc, 8);
+            size_t id = globals_begin + fix->target;
+            if (fix->kind == FIX_OBJECT)
+                id += module->count;
+            if (fix->kind == FIX_CALL) {
+                relocation(image + r, fix->offset, id, target->call_reloc);
+                r += RELA;
+            } else {
+                symbol(image + symtab + next_anchor * SYMBOL, 1, 0, TEXT, fix->offset, 0);
+                relocation(image + r, fix->offset, id, target->addr_hi_reloc);
+                relocation(image + r + RELA, fix->offset + 4, next_anchor++, target->addr_lo_reloc);
+                r += 2 * RELA;
+            }
         }
     }
-
-    symbol(image + symtab + SYMBOL, 0, 3, 1, text_addr, 0);
+    symbol(image + symtab + SYMBOL, 0, 3, TEXT, text_addr, 0);
+    next_sym = globals_begin;
     if (executable) {
         memcpy(image + strtab + next_name, start_name, sizeof start_name);
-        symbol(image + symtab + next_sym++ * SYMBOL, next_name, 0x12, 1, text_addr,
+        symbol(image + symtab + next_sym++ * SYMBOL, next_name, 0x12, TEXT, text_addr,
                code->entry_size);
         next_name += sizeof start_name;
     }
@@ -154,6 +254,18 @@ void elf_write(const char *path, const Target *target, const Module *module,
         memcpy(image + strtab + next_name, f->name, length);
         symbol(image + symtab + next_sym++ * SYMBOL, next_name, 0x12, f->declared ? 0 : TEXT,
                f->declared ? 0 : text_addr + f->offset, f->size);
+        next_name += length;
+    }
+    for (i = 0; i < module->global_count; ++i) {
+        const Global *g = &module->globals[i];
+        size_t length = strlen(g->name) + 1;
+        unsigned nr = storage_section(g->storage);
+        size_t value = executable ? base + data_offset[g->storage] + g->offset : g->offset;
+        if (executable && g->declared)
+            continue;
+        memcpy(image + strtab + next_name, g->name, length);
+        symbol(image + symtab + next_sym++ * SYMBOL, next_name, 0x11, g->declared ? 0 : nr,
+               g->declared ? 0 : value, g->declared ? 0 : g->size);
         next_name += length;
     }
     host_write(path, image, image_size, executable);
@@ -252,16 +364,162 @@ static unsigned register_symbol(Module *module, const char *name, Location loc,
     return (unsigned)id;
 }
 
+static unsigned register_global(Module *module, const char *name, Location loc, int declared,
+                                Storage storage, size_t offset, unsigned size, unsigned alignment)
+{
+    int previous = ir_global(module, name);
+    Global *g;
+    if (!strcmp(name, "_start"))
+        fail(loc, "symbol reserved by executable startup", name);
+    if (ir_function(module, name) >= 0)
+        fail(loc, "symbol is both a function and a global object", name);
+    if (previous >= 0) {
+        g = &module->globals[previous];
+        if (g->size != size || g->alignment != alignment ||
+            (g->storage == RODATA) != (storage == RODATA))
+            fail(loc, "incompatible linked global objects", name);
+        if (declared)
+            return (unsigned)previous;
+        if (!g->declared)
+            fail(loc, "duplicate linked symbol", name);
+    } else {
+        if (module->global_count == MAX_GLOBALS)
+            fail(loc, "too many linked global objects", NULL);
+        previous = (int)module->global_count++;
+        g = &module->globals[previous];
+        strcpy(g->name, name);
+    }
+    g->loc = loc;
+    g->declared = declared;
+    g->size = size;
+    g->alignment = alignment;
+    g->storage = storage;
+    g->offset = offset;
+    return (unsigned)previous;
+}
+
+typedef struct {
+    size_t size, offset;
+    unsigned alignment;
+} LinkedData;
+
+typedef struct {
+    FixKind kind;
+    unsigned id;
+} LinkedSymbol;
+
+static void link_sections(Span table, Span file, Code *code,
+                          LinkedData data[STORAGE_COUNT], Location loc)
+{
+    unsigned i;
+    for (i = 0; i < STORAGE_COUNT; ++i) {
+        const unsigned char *sh = section_header(table, storage_section((Storage)i));
+        uint64_t size = get_le(sh + 32, 8), align = get_le(sh + 48, 8);
+        Span initialized = {0};
+        if (get_le(sh + 4, 4) != (i == BSS ? 8u : 1u) ||
+            get_le(sh + 8, 8) != (i == RODATA ? 2u : 3u) ||
+            align > PAGE || (size && !align) || (align && (align & (align - 1))) ||
+            size > (uint64_t)(i == BSS ? MAX_GLOBAL_SIZE : MAX_INITIALIZED_DATA))
+            fail(loc, "invalid ELF global section", ir_storage_name((Storage)i));
+        if (i != BSS)
+            initialized = range(file, get_le(sh + 24, 8), size, loc);
+        data[i].alignment = (unsigned)align;
+        data[i].size = (size_t)size;
+        data[i].offset = size ? code_data(code, (Storage)i, loc, initialized.bytes,
+                                          (size_t)size, (unsigned)align) : 0;
+    }
+}
+
+static unsigned link_global(Module *module, Location loc, const char *name, unsigned section,
+                            uint64_t offset, uint64_t size, const unsigned char *signature,
+                            const LinkedData data[STORAGE_COUNT])
+{
+    uint64_t declared_size = get_le(signature, 4), align = get_le(signature + 4, 4);
+    int readonly = signature[8];
+    Storage storage = readonly ? RODATA : BSS;
+    unsigned i;
+    if (!declared_size || declared_size > MAX_GLOBAL_SIZE || !align ||
+        align > PAGE || (align & (align - 1)) || readonly > 1)
+        fail(loc, "invalid ELF global object layout", name);
+    if (section) {
+        for (i = 0; i < STORAGE_COUNT && storage_section((Storage)i) != section; ++i)
+            continue;
+        if (i == STORAGE_COUNT || readonly != (i == RODATA) ||
+            data[i].alignment < align || offset % align || offset > data[i].size ||
+            size != declared_size || size > data[i].size - offset)
+            fail(loc, "invalid ELF global object placement", name);
+        storage = (Storage)i;
+        offset += data[i].offset;
+    } else if (offset || size) {
+        fail(loc, "invalid undefined ELF global object", name);
+    }
+    return register_global(module, name, loc, section == 0, storage, (size_t)offset,
+                           (unsigned)declared_size, (unsigned)align);
+}
+
+static void link_relocations(const Target *target, Code *code, Location loc, Span text,
+                             Span relocs, Span symbols, const LinkedSymbol *ids,
+                             size_t first, size_t start)
+{
+    size_t i, previous = 0;
+    int64_t zero[MAX_OPERANDS] = {0};
+    uint32_t placeholder = target_word(target, target_rule(target, "call"), zero, loc);
+    for (i = 0; i < relocs.size; i += RELA) {
+        const unsigned char *r = relocs.bytes + i;
+        uint64_t offset = get_le(r, 8), info = get_le(r + 8, 8), index = info >> 32;
+        unsigned type = (unsigned)(uint32_t)info;
+        size_t last = (size_t)offset;
+        LinkedSymbol s;
+        Fixup *fix;
+        if (get_le(r + 16, 8) || index < first || index >= symbols.size / SYMBOL ||
+            (i && offset <= previous) || offset % 4 || offset >= text.size)
+            fail(loc, "malformed ELF relocation", NULL);
+        s = ids[index - first];
+        if (type == target->call_reloc) {
+            if (s.kind != FIX_FUNCTION_ADDRESS || get_le(text.bytes + offset, 4) != placeholder)
+                fail(loc, "unsupported or malformed call relocation", NULL);
+            s.kind = FIX_CALL;
+        } else if (type == target->addr_hi_reloc) {
+            const unsigned char *lo, *anchor;
+            uint64_t lo_info, lo_index;
+            if (text.size - offset < 8 || relocs.size - i < 2 * RELA)
+                fail(loc, "incomplete ELF address relocation pair", NULL);
+            lo = r + RELA;
+            lo_info = get_le(lo + 8, 8);
+            lo_index = lo_info >> 32;
+            if (get_le(lo, 8) != offset + 4 || get_le(lo + 16, 8) ||
+                (uint32_t)lo_info != target->addr_lo_reloc || lo_index < 2 || lo_index >= first)
+                fail(loc, "malformed ELF address relocation pair", NULL);
+            anchor = symbols.bytes + lo_index * SYMBOL;
+            if (anchor[4] || get_le(anchor + 6, 2) != TEXT || get_le(anchor + 8, 8) != offset ||
+                get_le(anchor + 16, 8))
+                fail(loc, "address relocation does not reference its local high anchor", NULL);
+            code_check_address(target, loc, text.bytes + offset);
+            last += 4;
+            i += RELA;
+        } else {
+            fail(loc, "unsupported ELF relocation type", NULL);
+        }
+        if (code->fix_count == MAX_FIXUPS)
+            fail(loc, "too many linked relocations", NULL);
+        previous = last;
+        fix = &code->fixups[code->fix_count++];
+        fix->loc = loc;
+        fix->offset = start + (size_t)offset;
+        fix->target = s.id;
+        fix->kind = s.kind;
+    }
+}
+
 static void link_object(const Target *target, Module *module, Code *code,
                         Span file, Location loc)
 {
     const unsigned char *header = range(file, 0, ELF_HEADER, loc).bytes;
     const unsigned char *section_meta;
     Span table, text, syms, strings, relocs, profile, types;
-    unsigned ids[MAX_FUNCS];
-    size_t start = code->size, i, previous = 0, target_name_size = strlen(target->name) + 1;
-    int64_t zero[MAX_OPERANDS] = {0};
-    uint32_t placeholder = target_word(target, target_rule(target, "call"), zero, loc);
+    LinkedSymbol ids[MAX_FUNCS + MAX_GLOBALS];
+    LinkedData data[STORAGE_COUNT];
+    size_t first, symbols, start = code->size, i, target_name_size = strlen(target->name) + 1;
 
     if (memcmp(header, "\177ELF\2\1\1", 7) || get_le(header + 16, 2) != 1 ||
         get_le(header + 18, 2) != target->machine || get_le(header + 20, 4) != 1 ||
@@ -280,10 +538,11 @@ static void link_object(const Target *target, Module *module, Code *code,
         get_le(profile.bytes + target_name_size, 4) != target_layout(target))
         fail(loc, "object target profile does not match", target->name);
     section_meta = section_header(table, SYMTAB);
-    if (get_le(section_meta + 40, 4) != STRTAB || get_le(section_meta + 44, 4) != 2 ||
-        get_le(section_meta + 56, 8) != SYMBOL ||
-        syms.size < 2 * SYMBOL || syms.size > (MAX_FUNCS + 2) * SYMBOL || syms.size % SYMBOL ||
-        types.size != (syms.size / SYMBOL - 2) * FN_TYPES)
+    first = (size_t)get_le(section_meta + 44, 4);
+    symbols = syms.size / SYMBOL;
+    if (get_le(section_meta + 40, 4) != STRTAB || get_le(section_meta + 56, 8) != SYMBOL ||
+        syms.size % SYMBOL || first < 2 || first > symbols ||
+        symbols - first > MAX_FUNCS + MAX_GLOBALS || types.size != (symbols - first) * FN_TYPES)
         fail(loc, "invalid ELF symbol table", NULL);
     section_meta = section_header(table, RELATEXT);
     if (get_le(section_meta + 40, 4) != SYMTAB || get_le(section_meta + 44, 4) != TEXT ||
@@ -293,36 +552,30 @@ static void link_object(const Target *target, Module *module, Code *code,
         fail(loc, "object code exceeds size limit or is misaligned", NULL);
     memcpy(code->bytes + start, text.bytes, text.size);
     code->size += text.size;
-    for (i = 2 * SYMBOL; i < syms.size; i += SYMBOL) {
-        const unsigned char *s = syms.bytes + i;
-        unsigned kind = (unsigned)get_le(s + 6, 2);
+    link_sections(table, file, code, data, loc);
+    for (i = first; i < symbols; ++i) {
+        const unsigned char *s = syms.bytes + i * SYMBOL;
+        const unsigned char *sig = types.bytes + (i - first) * FN_TYPES;
+        unsigned section = (unsigned)get_le(s + 6, 2);
         uint64_t offset = get_le(s + 8, 8), size = get_le(s + 16, 8);
         const char *name = symbol_name(strings, get_le(s, 4), loc);
-        if (s[4] != 0x12 || (kind && kind != TEXT) ||
-            (kind && (!size || (offset | size) % 4 || offset >= text.size ||
-                      size > text.size - offset)) ||
-            (!kind && (offset || size)))
-            fail(loc, "unsupported or malformed ELF function symbol", name);
-        ids[i / SYMBOL - 2] =
-            register_symbol(module, name, loc, !kind, start + (size_t)offset, (size_t)size,
-                            types.bytes + (i / SYMBOL - 2) * FN_TYPES);
+        LinkedSymbol *mapped = &ids[i - first];
+        if (s[4] == 0x11) {
+            mapped->kind = FIX_OBJECT;
+            mapped->id = link_global(module, loc, name, section, offset, size, sig, data);
+        } else {
+            if (s[4] != 0x12 || (section && section != TEXT) ||
+                (section && (!size || (offset | size) % 4 || offset >= text.size ||
+                             size > text.size - offset)) || (!section && (offset || size)))
+                fail(loc, "unsupported or malformed ELF function symbol", name);
+            if (ir_global(module, name) >= 0)
+                fail(loc, "symbol is both a function and a global object", name);
+            mapped->kind = FIX_FUNCTION_ADDRESS;
+            mapped->id = register_symbol(module, name, loc, !section, start + (size_t)offset,
+                                         (size_t)size, sig);
+        }
     }
-    for (i = 0; i < relocs.size; i += RELA) {
-        const unsigned char *r = relocs.bytes + i;
-        uint64_t offset = get_le(r, 8), info = get_le(r + 8, 8), index = info >> 32;
-        Fixup *fix;
-        if ((uint32_t)info != target->call_reloc || get_le(r + 16, 8) ||
-            index < 2 || index >= syms.size / SYMBOL || (i && offset <= previous) ||
-            offset % 4 || offset >= text.size || get_le(text.bytes + offset, 4) != placeholder)
-            fail(loc, "unsupported or malformed call relocation", NULL);
-        if (code->fix_count == MAX_FIXUPS)
-            fail(loc, "too many linked relocations", NULL);
-        previous = (size_t)offset;
-        fix = &code->fixups[code->fix_count++];
-        fix->loc = loc;
-        fix->offset = start + previous;
-        fix->target = ids[index - 2];
-    }
+    link_relocations(target, code, loc, text, relocs, syms, ids, first, start);
 }
 
 void elf_link(const Target *target, Module *symbols, Code *code,
@@ -343,11 +596,4 @@ void elf_link(const Target *target, Module *symbols, Code *code,
     if (symbols->functions[main_id].argc || symbols->functions[main_id].result != I32)
         fail(symbols->functions[main_id].loc, "executable entry requires main() -> i32", NULL);
     code_patch_call(code, target, (Location){0}, 0, symbols->functions[main_id].offset);
-    for (i = 0; i < code->fix_count; ++i) {
-        const Fixup *fix = &code->fixups[i];
-        const Function *f = &symbols->functions[fix->target];
-        if (f->declared)
-            fail(fix->loc, "undefined linked symbol", f->name);
-        code_patch_call(code, target, fix->loc, fix->offset, f->offset);
-    }
 }
