@@ -187,7 +187,9 @@ make check
 
 预处理已经支持相对路径的引号头文件、对象式宏、续行、注释、头文件保护及简单条件。文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
 
-函数式宏、完整条件表达式、数组、函数指针、聚合体参数 ABI 和符号地址的静态数据初始化仍待实现。
+C 支持单层括号式函数指针声明，例如 `int (*callback)(int)`。普通字段、局部变量和参数可保存回调，调用按声明检查实参和返回类型。结构体回调字段使用普通 C 间接调用，成员方法调用继续传递显式声明的接收者。跨对象引用的函数可通过 `addr` 取地址。文本 IR 的 `%r = icall i32 %callback(i32 41)` 显式记录参数类型，RV64 目标包将其编码为带返回地址的间接跳转。
+
+函数式宏、完整条件表达式、数组、聚合体参数 ABI 和符号地址的静态数据初始化仍待实现。
 
 | 里程碑 | 成果和验收 |
 | --- | --- |

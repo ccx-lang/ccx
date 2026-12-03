@@ -3,7 +3,7 @@
 #include <string.h>
 
 enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64 };
-typedef enum { C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD } CKind;
+typedef enum { C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION } CKind;
 typedef unsigned CType;
 
 typedef struct {
@@ -61,6 +61,8 @@ typedef struct {
     unsigned type_count, record_count;
     Record records[C_RECORDS];
     Prototype prototypes[MAX_FUNCS];
+    Prototype function_types[C_TYPES];
+    unsigned function_type_count;
     CType global_types[MAX_GLOBALS];
     Local locals[MAX_VALUES];
     unsigned local_count;
@@ -121,7 +123,7 @@ static Type lower_type(Frontend *c, CType type, Location loc)
     switch (kind(c, type)) {
     case C_INT: return I32;
     case C_LONG: return I64;
-    case C_POINTER: return PTR;
+    case C_POINTER: case C_FUNCTION: return PTR;
     case C_VOID: return VOID;
     case C_RECORD: fail(loc, "aggregate parameter or return is not supported", NULL);
     }
@@ -147,8 +149,8 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location lo
             fail(loc, "incomplete structure type", r->name);
         *alignment = r->alignment;
         return r->size;
-    case C_VOID:
-        fail(loc, "object cannot have void type", NULL);
+    case C_VOID: case C_FUNCTION:
+        fail(loc, "type has no object layout", NULL);
     }
     fail(loc, "unrecognized object type", NULL);
 }
@@ -258,6 +260,8 @@ static int identifier(const char *s)
     return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
 }
 
+static CType declarator(Frontend *c, CType base, char id[NAME_SIZE], int required);
+
 static void parameter_list(Frontend *c, Declarator *d, CType result)
 {
     Parser *p = c->p;
@@ -267,22 +271,56 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
     if (take(p, ")"))
         return;
     do {
-        CType t = declarator_type(c, base_type(c, 0));
+        CType t;
         unsigned a = d->type.argc;
+        if (a == MAX_ARGS)
+            fail(p->loc, "too many C parameters", NULL);
+        t = declarator(c, base_type(c, 0), d->params[a].name, 0);
         if (kind(c, t) == C_VOID) {
-            if (a == 0 && take(p, ")"))
+            if (a == 0 && !d->params[a].name[0] && take(p, ")"))
                 return;
             fail(p->loc, "void must be the only parameter", NULL);
         }
-        if (a == MAX_ARGS)
-            fail(p->loc, "too many C parameters", NULL);
         d->params[a].type = t;
-        if (identifier(p->text))
-            name(p, d->params[a].name);
         d->type.args[a] = qualification(c, t, 0);
         d->type.argc++;
     } while (take(p, ","));
     expect(p, ")");
+}
+
+static CType function_type(Frontend *c, const Prototype *sig)
+{
+    unsigned i;
+    for (i = 0; i < c->function_type_count; ++i) {
+        const Prototype *existing = &c->function_types[i];
+        if (existing->result == sig->result && existing->argc == sig->argc &&
+            !memcmp(existing->args, sig->args, sig->argc * sizeof *sig->args))
+            return intern(c, C_FUNCTION, i, 0);
+    }
+    if (i == C_TYPES)
+        fail(c->p->loc, "too many function prototypes", NULL);
+    c->function_types[c->function_type_count++] = *sig;
+    return intern(c, C_FUNCTION, i, 0);
+}
+
+static CType declarator(Frontend *c, CType base, char id[NAME_SIZE], int required)
+{
+    Parser *p = c->p;
+    CType t = declarator_type(c, base);
+    if (take(p, "(")) {
+        Declarator d;
+        int qualified;
+        expect(p, "*");
+        qualified = take(p, "const");
+        if (required || identifier(p->text))
+            name(p, id);
+        expect(p, ")");
+        parameter_list(c, &d, t);
+        return qualification(c, pointer(c, function_type(c, &d.type)), qualified);
+    }
+    if (required || identifier(p->text))
+        name(p, id);
+    return t;
 }
 
 static void record_body(Frontend *c, Record *r, unsigned index)
@@ -297,8 +335,7 @@ static void record_body(Frontend *c, Record *r, unsigned index)
         do {
             Member *m;
             char id[NAME_SIZE];
-            CType type = declarator_type(c, base);
-            name(p, id);
+            CType type = declarator(c, base, id, 1);
             if (member(r, id))
                 fail(loc, "duplicate structure member", id);
             if (r->count == C_MEMBERS)
@@ -399,6 +436,13 @@ static Expr rvalue(CType type, Value value)
     return (Expr){type, value, 0};
 }
 
+static Expr decay_function(Frontend *c, Expr e)
+{
+    if (kind(c, e.type) == C_FUNCTION)
+        e.type = pointer(c, e.type);
+    return e;
+}
+
 static Operation *append(Frontend *c, Location loc, Kind k)
 {
     if (c->block < 0)
@@ -470,6 +514,7 @@ static int integer_type(Frontend *c, CType t)
 
 static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
 {
+    expr = decay_function(c, expr);
     CType from = qualification(c, expr.type, 0);
     dest = qualification(c, dest, 0);
     if (from == dest)
@@ -486,7 +531,8 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
         CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
         if ((!c->types[a].qualified || c->types[b].qualified) &&
             (qualification(c, a, 0) == qualification(c, b, 0) ||
-             kind(c, a) == C_VOID || kind(c, b) == C_VOID))
+             (kind(c, a) == C_VOID && kind(c, b) != C_FUNCTION) ||
+             (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION)))
             return load(c, expr, loc);
     }
     if (kind(c, dest) == C_POINTER && integer_type(c, from) &&
@@ -542,10 +588,10 @@ static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, Location l
 static Expr assignment(Frontend *c);
 static Expr expression(Frontend *c);
 
-static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc)
+static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Expr *receiver,
+                 const Value *callee, Location loc)
 {
     Parser *p = c->p;
-    Prototype *sig = &c->prototypes[id];
     Value args[MAX_ARGS];
     unsigned a = 0;
     Operation *op;
@@ -557,7 +603,7 @@ static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc
         do {
             Expr actual;
             if (a == sig->argc)
-                fail(p->loc, "too many function arguments", c->module->functions[id].name);
+                fail(p->loc, "too many function arguments", symbol);
             actual = assignment(c);
             args[a] = convert(c, actual, sig->args[a], loc);
             a++;
@@ -565,14 +611,35 @@ static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc
         expect(p, ")");
     }
     if (a != sig->argc)
-        fail(loc, "too few function arguments", c->module->functions[id].name);
+        fail(loc, "too few function arguments", symbol);
     t = lower_type(c, sig->result, loc);
-    op = append(c, loc, CALL);
+    op = append(c, loc, callee ? ICALL : CALL);
     op->type = t;
     op->argc = a;
-    strcpy(op->name, c->module->functions[id].name);
-    memcpy(op->args, args, a * sizeof *args);
+    if (callee) {
+        op->callee = *callee;
+        for (a = 0; a < sig->argc; ++a)
+            op->arg_types[a] = lower_type(c, sig->args[a], loc);
+    } else {
+        strcpy(op->name, symbol);
+    }
+    memcpy(op->args, args, sig->argc * sizeof *args);
     return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
+}
+
+static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc)
+{
+    return call(c, &c->prototypes[id], c->module->functions[id].name, receiver, NULL, loc);
+}
+
+static Expr call_indirect(Frontend *c, Expr fn, Location loc)
+{
+    CType type = kind(c, fn.type) == C_FUNCTION ? fn.type : pointed(c, fn.type, loc);
+    Value target;
+    if (kind(c, type) != C_FUNCTION)
+        fail(loc, "called pointer does not point to a function", NULL);
+    target = load(c, fn, loc);
+    return call(c, &c->function_types[c->types[type].ref], NULL, NULL, &target, loc);
 }
 
 static Expr global_expr(Frontend *c, unsigned index, Location loc)
@@ -605,8 +672,15 @@ static Expr primary(Frontend *c)
         if (f >= 0)
             return global_expr(c, (unsigned)f, loc);
         f = ir_function(c->module, id);
-        if (f >= 0 && is(c, "("))
-            return call_fn(c, (unsigned)f, NULL, loc);
+        if (f >= 0) {
+            Operation *op;
+            if (is(c, "("))
+                return call_fn(c, (unsigned)f, NULL, loc);
+            op = append(c, loc, ADDRESS);
+            op->type = PTR;
+            strcpy(op->name, id);
+            return rvalue(function_type(c, &c->prototypes[f]), result(c, op, PTR));
+        }
         fail(loc, "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9') {
@@ -625,12 +699,17 @@ static Expr postfix(Frontend *c)
 {
     Expr base = primary(c);
     Parser *p = c->p;
-    while (is(c, ".") || is(c, "->")) {
+    while (is(c, ".") || is(c, "->") || is(c, "(")) {
         Location loc = p->loc;
-        int arrow = take(p, "->");
+        int arrow;
         char id[NAME_SIZE];
         Member *m;
         Record *r;
+        if (is(c, "(")) {
+            base = call_indirect(c, base, loc);
+            continue;
+        }
+        arrow = take(p, "->");
         if (arrow) {
             CType inner = pointed(c, base.type, loc);
             base = (Expr){inner, load(c, base, loc), 1};
@@ -685,14 +764,14 @@ static Expr unary(Frontend *c)
     }
     if (take(p, "&")) {
         Expr e = unary(c);
-        if (!e.lvalue)
+        if (!e.lvalue && kind(c, e.type) != C_FUNCTION)
             fail(loc, "address-of requires an lvalue", NULL);
         return rvalue(pointer(c, e.type), e.value);
     }
     if (take(p, "*")) {
         Expr e = unary(c);
-        CType t = pointed(c, e.type, loc);
-        return (Expr){t, load(c, e, loc), 1};
+        CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
+        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION};
     }
     if (take(p, "!")) {
         Expr e = unary(c);
@@ -752,6 +831,8 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, L
     CType t;
     Value a, b;
     Expr answer;
+    left = decay_function(c, left);
+    right = decay_function(c, right);
     if (integer_type(c, left.type) && integer_type(c, right.type))
         t = promoted(c, left.type, right.type);
     else if (equality && kind(c, left.type) == C_POINTER)
@@ -836,14 +917,14 @@ static Expr conditional(Frontend *c)
         Value v;
         branch(c, test, yes, no, loc);
         block_enter(c, yes);
-        first = expression(c);
+        first = decay_function(c, expression(c));
         expect(c->p, ":");
         integers = integer_type(c, first.type);
         t = integers ? scalar(c, C_LONG) : qualification(c, first.type, 0);
         v = convert(c, first, t, loc);
         jump_value(c, join, v, loc);
         block_enter(c, no);
-        second = conditional(c);
+        second = decay_function(c, conditional(c));
         if (integers != integer_type(c, second.type))
             fail(loc, "unsupported mixed conditional operands", NULL);
         v = convert(c, second, t, loc);
@@ -1010,9 +1091,8 @@ static void declaration(Frontend *c, unsigned scope)
     do {
         Location loc = c->p->loc;
         char name_text[NAME_SIZE];
-        CType type = declarator_type(c, base);
+        CType type = declarator(c, base, name_text, 1);
         Expr dest;
-        name(c->p, name_text);
         dest = object(c, type, loc);
         local(c, name_text, dest, scope, loc);
         if (take(c->p, "="))
@@ -1247,8 +1327,7 @@ static void external(Frontend *c)
     base = base_type(c, 1);
     if (kind(c, base) == C_RECORD && take(c->p, ";"))
         return;
-    type = declarator_type(c, base);
-    name(c->p, id_text);
+    type = declarator(c, base, id_text, 1);
     if (take(c->p, "::")) {
         int index = tag_id(c, id_text);
         Record *r;
@@ -1267,8 +1346,7 @@ static void external(Frontend *c)
         if (!is(c, "(")) {
             global_declaration(c, id_text, type, declared, loc);
             while (take(c->p, ",")) {
-                type = declarator_type(c, base);
-                name(c->p, id_text);
+                type = declarator(c, base, id_text, 1);
                 global_declaration(c, id_text, type, declared, loc);
             }
             expect(c->p, ";");
@@ -1311,6 +1389,14 @@ static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
     hash = hash_byte(hash, (unsigned)t.qualified);
     if (t.kind == C_POINTER)
         return hash_type(c, hash, t.ref);
+    if (t.kind == C_FUNCTION) {
+        const Prototype *sig = &c->function_types[t.ref];
+        unsigned i;
+        hash = hash_type(c, hash, sig->result);
+        hash = hash_byte(hash, sig->argc);
+        for (i = 0; i < sig->argc; ++i)
+            hash = hash_type(c, hash, sig->args[i]);
+    }
     if (t.kind == C_RECORD)
         return hash_string(hash, c->records[t.ref].name);
     return hash;
@@ -1335,24 +1421,30 @@ static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r)
     return hash_byte(hash, 0);
 }
 
-static void method_shapes(Frontend *c)
+static uint64_t hash_prototype(Frontend *c, uint64_t hash, const Prototype *decl)
 {
-    unsigned i, j, a;
+    unsigned a;
+    hash = hash_type(c, hash, decl->result);
+    hash = hash_byte(hash, decl->argc);
+    for (a = 0; a < decl->argc; ++a)
+        hash = hash_type(c, hash, decl->args[a]);
+    return (hash & (uint64_t)INT64_MAX) | 1;
+}
+
+static void function_shapes(Frontend *c)
+{
+    const uint64_t basis = UINT64_C(14695981039346656037);
+    unsigned i, j;
+    for (i = 0; i < c->module->count; ++i)
+        c->module->functions[i].abi_shape = hash_prototype(c, basis, &c->prototypes[i]);
     for (i = 0; i < c->record_count; ++i) {
         const Record *r = &c->records[i];
-        uint64_t layout_hash = hash_record(c, UINT64_C(14695981039346656037), r);
+        uint64_t layout_hash = hash_record(c, basis, r);
         for (j = 0; j < r->count; ++j) {
             int id = r->members[j].method;
-            const Prototype *decl;
-            uint64_t hash;
-            if (id < 0)
-                continue;
-            decl = &c->prototypes[id];
-            hash = hash_type(c, layout_hash, decl->result);
-            hash = hash_byte(hash, decl->argc);
-            for (a = 0; a < decl->argc; ++a)
-                hash = hash_type(c, hash, decl->args[a]);
-            c->module->functions[id].abi_shape = (hash & (uint64_t)INT64_MAX) | 1;
+            if (id >= 0)
+                c->module->functions[id].abi_shape =
+                    hash_prototype(c, layout_hash, &c->prototypes[id]);
         }
     }
 }
@@ -1368,6 +1460,6 @@ void c_parse(Module *m, const Target *t, Parser *p)
     m->layout = target_layout(t);
     while (p->text[0])
         external(c);
-    method_shapes(c);
+    function_shapes(c);
     host_resize(c, 0);
 }

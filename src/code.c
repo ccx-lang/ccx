@@ -149,7 +149,12 @@ static void call(Emitter *e, const Operation *op, const Module *module)
             emit(e, "store", op->loc, target->scratch[0], (a - target->argc) * 8);
         }
     }
-    forward(e, op->loc, (unsigned)ir_function(module, op->name), FIX_CALL);
+    if (op->kind == ICALL) {
+        read_value(e, &op->callee, target->scratch[0]);
+        emit(e, "call.indirect", op->loc, target->scratch[0], 0);
+    } else {
+        forward(e, op->loc, (unsigned)ir_function(module, op->name), FIX_CALL);
+    }
     if (op->type != VOID)
         emit(e, "store", op->loc, target->result, slot(e, op->result));
 }
@@ -217,7 +222,7 @@ static void generate(Emitter *e, const Module *m)
     for (i = 0; i < f->operations; ++i) {
         const Operation *op = &f->op[i];
         unsigned size = 0;
-        if (op->kind == CALL) {
+        if (op->kind == CALL || op->kind == ICALL) {
             e->save_link = 1;
             size = stack_args(t, op->argc);
         } else if (op->kind == BR || op->kind == CBR) {
@@ -261,6 +266,7 @@ static void generate(Emitter *e, const Module *m)
                 binary(e, op);
                 break;
             case CALL:
+            case ICALL:
                 call(e, op, m);
                 break;
             case RET:

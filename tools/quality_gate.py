@@ -115,6 +115,7 @@ def fuzz(clang, cli, report, runs):
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
         ("ir", b"I", ROOT / "tests/rv64.ir"),
         ("c", b"C", ROOT / "tests/members.c"),
+        ("callbacks", b"C", ROOT / "tests/callbacks.c"),
         ("object", b"E", seed),
     ):
         (corpus / name).write_bytes(kind + path.read_bytes())

@@ -239,6 +239,49 @@ sed '/^#include /d' "$tmp/global_user.c" | cat "$tmp/globals.c" - > "$tmp/global
 "$ccx" --emit=exe "$tmp/global_all.ir" -o "$tmp/global_from_ir"
 cmp "$tmp/global_direct" "$tmp/global_from_ir"
 
+cat > "$tmp/increment.c" <<'C'
+int increment(int n) { return n + 2; }
+C
+"$ccx" --emit=obj "$tmp/increment.c" -o "$tmp/increment.o"
+"$ccx" --emit=obj tests/callbacks.c -o "$tmp/callbacks.o"
+"$ccx" --emit=ir tests/callbacks.c -o "$tmp/callbacks.ir"
+grep -q 'icall void' "$tmp/callbacks.ir"
+grep -q 'icall i32' "$tmp/callbacks.ir"
+"$ccx" --emit=obj "$tmp/callbacks.ir" -o "$tmp/callbacks_from_ir.o"
+cmp "$tmp/callbacks.o" "$tmp/callbacks_from_ir.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/callbacks"
+cat > "$tmp/callback_mismatch.c" <<'C'
+extern int call9(int (*callback)(long, int, int, int, int, int, int, int, int));
+int incompatible(void) { return call9(0); }
+C
+"$ccx" --emit=obj "$tmp/callback_mismatch.c" -o "$tmp/callback_mismatch.o"
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" "$tmp/callback_mismatch.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "incompatible linked function signatures: call9" "$tmp/error"
+test ! -e "$tmp/rejected"
+sed 's/(\*increment_ptr)(int)/(*increment_ptr)(long)/' tests/callbacks.c > "$tmp/wrong_callback.c"
+if "$ccx" --emit=obj "$tmp/wrong_callback.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "incompatible C types" "$tmp/error"
+test ! -e "$tmp/rejected"
+cat > "$tmp/bad_icall.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @main() -> i32 {
+entry:
+  %not_pointer = add.wrap.i32 1, 2
+  %answer = icall i32 %not_pointer(i32 41)
+  ret %answer
+}
+IR
+if "$ccx" --emit=obj "$tmp/bad_icall.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "SSA value has wrong type: not_pointer" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 run_target()
 {
     bin=$1
@@ -260,4 +303,5 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/method_linked"
     run_target "$tmp/global_linked"
     run_target "$tmp/global_direct"
+    run_target "$tmp/callbacks"
 fi

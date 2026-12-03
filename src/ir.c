@@ -160,12 +160,30 @@ static void operands(Parser *p, Operation *op)
 
 static void parse_call(Parser *p, Operation *op)
 {
-    op->kind = CALL;
+    op->kind = take(p, "icall") ? ICALL : CALL;
+    if (op->kind == CALL)
+        expect(p, "call");
     op->type = type(p);
-    expect(p, "@");
-    name(p, op->name);
-    expect(p, "(");
-    op->argc = args(p, op->args);
+    if (op->kind == CALL) {
+        expect(p, "@");
+        name(p, op->name);
+        expect(p, "(");
+        op->argc = args(p, op->args);
+    } else {
+        value(p, &op->callee);
+        expect(p, "(");
+        if (!take(p, ")")) {
+            do {
+                unsigned i = op->argc;
+                if (i == MAX_ARGS)
+                    fail(p->loc, "too many indirect call arguments", NULL);
+                op->arg_types[i] = type(p);
+                value(p, &op->args[i]);
+                op->argc++;
+            } while (take(p, ","));
+            expect(p, ")");
+        }
+    }
 }
 
 static Kind operation(Parser *p, Function *f, int block)
@@ -191,7 +209,7 @@ static Kind operation(Parser *p, Function *f, int block)
         op->kind = STORE;
         op->type = type(p);
         operands(p, op);
-    } else if (take(p, "call")) {
+    } else if (!strcmp(p->text, "call") || !strcmp(p->text, "icall")) {
         parse_call(p, op);
         if (op->type != VOID)
             fail(op->loc, "standalone call requires void return", op->name);
@@ -201,7 +219,7 @@ static Kind operation(Parser *p, Function *f, int block)
         expect(p, "%");
         name(p, id);
         expect(p, "=");
-        if (take(p, "call")) {
+        if (!strcmp(p->text, "call") || !strcmp(p->text, "icall")) {
             parse_call(p, op);
         } else if (take(p, "addr")) {
             op->kind = ADDRESS;
@@ -428,6 +446,10 @@ static void validate(const Module *m, const Function *f)
                     fail(op->loc, "call does not match function signature", op->name);
                 for (a = 0; a < op->argc; ++a)
                     check_value(f, dom[b], b, i, &op->args[a], callee->def[a].type);
+            } else if (op->kind == ICALL) {
+                check_value(f, dom[b], b, i, &op->callee, PTR);
+                for (a = 0; a < op->argc; ++a)
+                    check_value(f, dom[b], b, i, &op->args[a], op->arg_types[a]);
             } else if (op->kind == RET && f->result != VOID) {
                 check_value(f, dom[b], b, i, &op->args[0], f->result);
             } else if (op->kind == CBR) {

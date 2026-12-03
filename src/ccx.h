@@ -90,7 +90,7 @@ typedef struct {
 
 typedef enum { I32, I64, PTR, VOID } Type;
 typedef enum {
-    BINARY, CALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS
+    BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS
 } Kind;
 
 typedef struct {
@@ -113,6 +113,8 @@ typedef struct {
     unsigned result;
     unsigned argc;
     unsigned size, alignment;
+    Value callee;
+    Type arg_types[MAX_ARGS];
     Value args[MAX_ARGS];
     Edge edges[2];
 } Operation;

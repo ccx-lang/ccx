@@ -92,7 +92,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
     add(t, "  ");
     if (op->kind == BINARY || op->kind == ALLOC || op->kind == PTRADD ||
         op->kind == LOAD || op->kind == COMPARE || op->kind == CAST || op->kind == ADDRESS ||
-        (op->kind == CALL && op->type != VOID)) {
+        ((op->kind == CALL || op->kind == ICALL) && op->type != VOID)) {
         add(t, "%");
         add(t, f->def[op->result].name);
         add(t, " = ");
@@ -111,6 +111,23 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         add(t, op->name);
         args(t, op->args, op->argc);
         break;
+    case ICALL: {
+        unsigned i;
+        add(t, "icall ");
+        add(t, type);
+        add(t, " ");
+        value(t, &op->callee);
+        add(t, "(");
+        for (i = 0; i < op->argc; ++i) {
+            if (i)
+                add(t, ", ");
+            add(t, ir_type_name(op->arg_types[i]));
+            add(t, " ");
+            value(t, &op->args[i]);
+        }
+        add(t, ")");
+        break;
+    }
     case RET:
         add(t, "ret");
         if (f->result != VOID) {

@@ -141,7 +141,8 @@ void target_parse(Target *t, Parser *p)
         {"store", 2}, {"stack.addr", 2}, {"mem.load.i32", 2}, {"mem.load.i64", 2},
         {"mem.store.i32", 2}, {"mem.store.i64", 2}, {"trunc.i32", 1}, {"sext.i64", 1},
         {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2},
-        {"return", 0}, {"call", 1}, {"jump", 1}, {"addr.high", 2}, {"addr.low", 2},
+        {"return", 0}, {"call", 1}, {"call.indirect", 1}, {"jump", 1},
+        {"addr.high", 2}, {"addr.low", 2},
         {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}
     };
     unsigned i, j;
