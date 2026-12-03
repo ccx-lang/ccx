@@ -7,6 +7,7 @@
 #define NAME_SIZE 80
 #define MAX_INSNS 64
 #define MAX_RULES 128
+#define MAX_RULE_STEPS 8
 #define MAX_FIELDS 16
 #define MAX_OPERANDS 4
 #define MAX_REG_ARGS 16
@@ -76,18 +77,24 @@ typedef struct {
 } Instruction;
 
 typedef struct {
-    char name[NAME_SIZE];
-    unsigned instruction;
-    unsigned dynamic;
+    unsigned instruction, dynamic;
     int64_t bindings[MAX_OPERANDS];
+} RuleStep;
+
+typedef struct {
+    char name[NAME_SIZE];
+    unsigned count;
+    RuleStep steps[MAX_RULE_STEPS];
 } Rule;
 
 typedef struct {
     char name[NAME_SIZE];
     unsigned machine, flags, call_reloc;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
-    unsigned stack, alignment, result, second_result, link, scratch[3];
+    int page_address;
+    unsigned stack, alignment, result, second_result, indirect_result, link, scratch[3];
     unsigned aggregate_words;
+    int aggregate_full, normalize_i32;
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
@@ -245,6 +252,8 @@ void target_parse(Target *t, Parser *p);
 unsigned target_layout(const Target *t);
 const Rule *target_rule(const Target *t, const char *name);
 int target_fits(const Target *t, const Rule *rule, const int64_t *args);
+uint32_t target_step_word(const Target *t, const Rule *rule, unsigned index,
+                          const int64_t *args, Location loc);
 uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Location loc);
 
 void ir_parse(Module *m, Parser *p);
@@ -276,7 +285,7 @@ void code_bind_main(Code *code, const Target *target, const Function *main);
 void code_bind_runtime(Code *code, const Target *target, Module *m);
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to);
 void code_resolve(Code *code, const Target *target, const Module *module,
-                  size_t text, const size_t storage[STORAGE_COUNT]);
+                  size_t base, size_t text, const size_t storage[STORAGE_COUNT]);
 void code_add_data_fixup(Code *code, const Target *target, DataFixup fix);
 void code_resolve_data(Code *code, const Module *module, uint64_t base,
                        size_t text, const size_t storage[STORAGE_COUNT]);
@@ -294,7 +303,8 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
                          int executable, size_t *image_length);
 void elf_link_images(const Target *target, Module *symbols, Code *code,
                      const ElfImage *images, unsigned count);
-void build_compiler(const char *manifest, const char *output, Target *t, Module *m, Code *code);
+void build_compiler(const char *manifest, const char *output, const char *target_path,
+                    Target *t, Module *m, Code *code);
 void elf_write(const char *path, const Target *target, const Module *module,
                Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,

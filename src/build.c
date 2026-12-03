@@ -64,11 +64,12 @@ static void read_manifest(Manifest *m, char *text, const char *path)
         }
         ++loc.line;
     }
-    if (!m->target || !m->source_count)
-        fail((Location){path, 0, 0}, "manifest requires a target and at least one source", NULL);
+    if (!m->source_count)
+        fail((Location){path, 0, 0}, "manifest requires at least one source", NULL);
 }
 
-void build_compiler(const char *manifest, const char *output, Target *t, Module *m, Code *code)
+void build_compiler(const char *manifest, const char *output, const char *target_path,
+                    Target *t, Module *m, Code *code)
 {
     Manifest config = {0};
     ElfImage objects[MAX_FUNCS];
@@ -82,8 +83,12 @@ void build_compiler(const char *manifest, const char *output, Target *t, Module 
     if (!output || !*output)
         fail((Location){manifest, 0, 0}, "manifest requires an output path", NULL);
 
-    description = host_read(config.target);
-    parser_init(&p, config.target, description);
+    if (!target_path)
+        target_path = config.target;
+    if (!target_path || !*target_path)
+        fail((Location){manifest, 0, 0}, "manifest requires a target description", NULL);
+    description = host_read(target_path);
+    parser_init(&p, target_path, description);
     target_parse(t, &p);
     host_resize(description, 0);
     for (i = 0; i < config.source_count; ++i) {

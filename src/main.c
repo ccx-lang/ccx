@@ -51,9 +51,18 @@ int main(int argc, char **argv)
     unsigned count = 0, include_count = 0;
 
     if (argc >= 2 && !strcmp(argv[1], "build")) {
-        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "-o")))
-            fail(loc, "usage", "ccx build MANIFEST [-o OUTPUT]");
-        build_compiler(argv[2], argc == 5 ? argv[4] : NULL, &target, &module, &code);
+        const char *usage = "ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]";
+        if (argc < 3)
+            fail(loc, "usage", usage);
+        for (arg = 3; arg < argc; ++arg) {
+            if (!target_path && !strncmp(argv[arg], "--target-file=", 14) && argv[arg][14])
+                target_path = argv[arg] + 14;
+            else if (!out && !strcmp(argv[arg], "-o") && arg + 1 < argc)
+                out = argv[++arg];
+            else
+                fail(loc, "usage", usage);
+        }
+        build_compiler(argv[2], out, target_path, &target, &module, &code);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "target") && !strcmp(argv[2], "check")) {

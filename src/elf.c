@@ -157,7 +157,7 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
     uint64_t base = executable ? LOAD_ADDRESS : 0;
     uint64_t text_addr = executable ? base + text : 0;
     size_t end_rx, end_file, end_rw, symtab, strtab, shstrtab, rela, profile, types, shoff, image_size;
-    size_t anchors = 0;
+    size_t pairs = 0, anchors = 0;
     size_t rela_size, profile_size = executable ? 0 : target_name_size + 4;
     size_t data_rela[STORAGE_COUNT], data_rela_size[STORAGE_COUNT] = {0};
     size_t type_size, type_stride = LEGACY_FN_TYPES;
@@ -176,13 +176,14 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
     end_rw = data_offset[BSS] + code->data[BSS].size;
     symtab = align8(end_file);
     if (executable) {
-        code_resolve(code, target, module, text, data_offset);
+        code_resolve(code, target, module, (size_t)base, text, data_offset);
         code_resolve_data(code, module, base, text, data_offset);
         str_size += sizeof start_name;
     } else {
         for (i = 0; i < code->fix_count; ++i)
             if (code->fixups[i].kind != FIX_CALL)
-                anchors++;
+                pairs++;
+        anchors = target->page_address ? 0 : pairs;
         if (anchors)
             str_size += sizeof anchor_name;
         for (i = 0; i < code->data_fix_count; ++i)
@@ -206,7 +207,7 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
             str_size += strlen(g->name) + 1;
         }
     }
-    rela_size = executable ? 0 : (code->fix_count + anchors) * RELA;
+    rela_size = executable ? 0 : (code->fix_count + pairs) * RELA;
     strtab = symtab + sym_size;
     shstrtab = strtab + str_size;
     rela = align8(shstrtab + section_names_size);
@@ -288,9 +289,13 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
                 relocation(image + r, fix->offset, id, target->call_reloc);
                 r += RELA;
             } else {
-                symbol(image + symtab + next_anchor * SYMBOL, 1, 0, TEXT, fix->offset, 0);
+                size_t low_id = id;
+                if (!target->page_address) {
+                    low_id = next_anchor++;
+                    symbol(image + symtab + low_id * SYMBOL, 1, 0, TEXT, fix->offset, 0);
+                }
                 relocation(image + r, fix->offset, id, target->addr_hi_reloc);
-                relocation(image + r + RELA, fix->offset + 4, next_anchor++, target->addr_lo_reloc);
+                relocation(image + r + RELA, fix->offset + 4, low_id, target->addr_lo_reloc);
                 r += 2 * RELA;
             }
         }
@@ -618,12 +623,19 @@ static void link_relocations(const Target *target, Code *code, Location loc, Spa
             lo_info = get_le(lo + 8, 8);
             lo_index = lo_info >> 32;
             if (get_le(lo, 8) != offset + 4 || get_le(lo + 16, 8) ||
-                (uint32_t)lo_info != target->addr_lo_reloc || lo_index < 2 || lo_index >= first)
+                (uint32_t)lo_info != target->addr_lo_reloc)
                 fail(loc, "malformed ELF address relocation pair", NULL);
-            anchor = symbols.bytes + lo_index * SYMBOL;
-            if (anchor[4] || get_le(anchor + 6, 2) != TEXT || get_le(anchor + 8, 8) != offset ||
-                get_le(anchor + 16, 8))
-                fail(loc, "address relocation does not reference its local high anchor", NULL);
+            if (target->page_address) {
+                if (lo_index != index)
+                    fail(loc, "page address relocations must name the same symbol", NULL);
+            } else {
+                if (lo_index < 2 || lo_index >= first)
+                    fail(loc, "malformed ELF address relocation pair", NULL);
+                anchor = symbols.bytes + lo_index * SYMBOL;
+                if (anchor[4] || get_le(anchor + 6, 2) != TEXT || get_le(anchor + 8, 8) != offset ||
+                    get_le(anchor + 16, 8))
+                    fail(loc, "address relocation does not reference its local high anchor", NULL);
+            }
             code_check_address(target, loc, text.bytes + offset);
             last += 4;
             i += RELA;

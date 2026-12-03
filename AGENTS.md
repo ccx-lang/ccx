@@ -4,7 +4,7 @@
 
 本项目设计一个可自举的 C 编译器。C 源码和文本 IR 共用后端，后端按目标描述直接生成机器码，并通过内置链接器生成静态 ELF。[DESIGN.md](DESIGN.md) 定义语言扩展、IR、目标描述和自举路线。修改语义或接口时，同步更新相关设计和验收用例。
 
-首个实现目标为小端 Linux 上的 RV64IM/LP64，随后移植到 AArch64/AAPCS64 和 x86-64/SysV。现有宿主版可用 `make` 构建。运行 `make check` 验证机器码和静态 ELF，设置 `QEMU_RISCV64` 为可用模拟器的路径可同时执行生成程序。其余 CLI 以本仓库当前实现为准。
+小端 Linux 上的 RV64IM/LP64 和 AArch64/AAPCS64 已通过静态自举验收，x86-64/SysV 为后续目标。宿主版可用 `make` 构建。`make check` 验证机器码和静态 ELF，在对应 Linux 宿主直接运行生成程序，也可设置 `QEMU_RISCV64` 或 `QEMU_AARCH64` 指定运行器。其余 CLI 以本仓库当前实现为准。
 
 ## 实现约束
 

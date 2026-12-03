@@ -135,7 +135,7 @@ isa rv64im schema 1 {
 
 例如，`addiw a0, a0, 1` 的编码字是 `0x0015051b`，输出的小端字节为 `1b 05 15 00`。[RISC-V 指令编码表](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html)
 
-回退规则为常量物化和寄存器加法提供实现。编码引擎提供位字段写入、字节追加、条件前缀、字节序和立即数/位移原语。x86-64 模板调用通用原语表达 REX、ModR/M、SIB 与可变长度位移，将条件码、固定操作数与隐式破坏也列入机器指令定义。ABI 分类使用有界条件和字段遍历，重定位使用受限整数表达式。选指按稳定优先级执行，合法化必须降低阶段或规模，并有展开上限。描述加载时校验版本、字段范围、引用、规则冲突和要求支持的操作覆盖。输入大小和嵌套深度也有限制。描述文件只能调用内置原语，XML 入口如有实现则禁用 DTD 与外部实体。规则缺失时报告目标、IR 操作与操作数类型。[Intel 指令编码手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
+回退规则为常量物化和寄存器加法提供实现。 目标规则可声明一条指令或用花括号声明有界指令序列。参与当前定长修补的分支、调用和地址指令各自保留单指令规则。编码引擎提供位字段写入、字节追加、条件前缀、字节序和立即数/位移原语。x86-64 模板调用通用原语表达 REX、ModR/M、SIB 与可变长度位移，将条件码、固定操作数与隐式破坏也列入机器指令定义。ABI 分类使用有界条件和字段遍历，重定位使用受限整数表达式。选指按稳定优先级执行，合法化必须降低阶段或规模，并有展开上限。描述加载时校验版本、字段范围、引用、规则冲突和要求支持的操作覆盖。输入大小和嵌套深度也有限制。描述文件只能调用内置原语，XML 入口如有实现则禁用 DTD 与外部实体。规则缺失时报告目标、IR 操作与操作数类型。[Intel 指令编码手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 
 **可扩展性验收**。位宽、编码、调用规则或重定位方式在现有原语表达范围内的目标，只需新增描述和平台运行时数据。若某架构需要新的机制，先增加可通用的原语，再由描述选择它。核心通过同一接口读取描述并执行规则。验收时用同一个宿主编译器二进制，切换 RISC-V、AArch64 和 x86-64 目标包，从 C 和 IR 生成各自的可执行文件。再用一个小型虚构 ISA 的编码用例验证仅新增描述文件即可接入。
 
@@ -170,7 +170,7 @@ isa rv64im schema 1 {
 
 编译器主体只调用项目定义的宿主接口，由宿主版或 Linux 自带运行时实现。Linux 版在链接器处理入口和运行时辅助符号时生成系统调用入口所需的对象。这样首次建种时，宿主版可以交叉生成 Linux 静态种子，静态种子也能用相同流程生成下一代。构建清单记录编译单元、内置头文件路径、目标包和输出，各阶段只改变负责执行构建的编译器文件。
 
-`ccx build MANIFEST [-o OUTPUT]` 读取构建清单，在进程内编译 C 翻译单元并链接内存中的 ELF 对象。每行指令后跟一个路径。`target` 指定目标描述，`include` 和 `source` 可重复并保留顺序，`output` 指定默认输出。`-o` 可覆盖默认输出。空行与以 `#` 开头的行被忽略，路径相对于运行目录。仓库的 [bootstrap.ccx](bootstrap.ccx) 列出 RV64 自举所需源码和项目自带头文件。
+`ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]` 读取构建清单，在进程内编译 C 翻译单元并链接内存中的 ELF 对象。每行指令后跟一个路径。`target` 指定目标描述，`include` 和 `source` 可重复并保留顺序，`output` 指定默认输出。`-o` 可覆盖默认输出，`--target-file` 可覆盖清单中的目标描述。空行与以 `#` 开头的行被忽略，路径相对于运行目录。仓库的 [bootstrap.ccx](bootstrap.ccx) 列出 RV64 自举所需源码和项目自带头文件。
 
 在仓库根目录准备种子。仅首次需要宿主 C 工具链。
 
@@ -189,7 +189,7 @@ build/bootstrap/ccx-stage2 build bootstrap.ccx -o build/bootstrap/ccx-stage3
 cmp build/bootstrap/ccx-stage2 build/bootstrap/ccx-stage3
 ```
 
-已在 RV64 Linux 用户态模拟环境用同一清单生成种子与三个阶段，四份 ELF 字节一致。产物无动态解释器和动态段，自举系统调用跟踪没有发现创建或执行外部进程的调用。
+已在 RV64 Linux 用户态模拟环境用同一清单生成种子与三个阶段，四份 ELF 字节一致。产物无动态解释器和动态段，自举系统调用跟踪没有发现创建或执行外部进程的调用。 为各阶段加上 `--target-file=targets/aarch64-linux-lp64.target` 可使用同一份清单自举 AArch64。在 AArch64 Linux 上，种子与三个阶段的静态 ELF 也通过了字节比较。
 
 ## 交付顺序与验收
 
@@ -223,6 +223,8 @@ RV64 的整数聚合实参通过 IR 的 `byval(大小, 对齐)` 保留布局。�
 C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接调用 `_Noreturn` 函数会终止当前 IR 块，目标描述为 `unreachable` 提供陷阱指令。
 
 前端支持 `for`、`while`、`do while` 以及循环中的 `break` 和 `continue`，支持普通字符串、标量显式转换、指针差和整数除法。IR 支配检查按入口可达性处理控制流，允许不可达块存在。仓库自带的词法分析源码 `src/parse.c` 可由宿主版 `ccx` 编译为 RV64 对象，与 `runtime/string.c` 中的自带字节和字符串函数一起静态链接并运行测试。固定源码和目标包下，已在 RV64 Linux 用户态模拟环境用自产编译器逐代重建 Stage 2 和 Stage 3，两代静态 ELF 字节一致。构建清单驱动可在单进程内完成同一流程。
+
+AArch64 目标包已支持整数和指针 IR、C 成员函数、静态链接和自举。AAPCS64 的大聚合返回地址使用独立的 x8 寄存器，放不进剩余参数寄存器的小聚合完整进入栈。ELF 代码地址使用页相对高位和符号页内低位。同一个编译器二进制能在 RV64 和 AArch64 目标包之间切换。[AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [AAELF64](https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst)
 
 运行时按位运算使用 `and.i32`、`or.i32`、`xor.i32` 及对应的 `i64` 规则。移位使用 `shl`、`shr.s`、`shr.u`，宽度由提升后的左操作数确定。RV64 的有符号右移扩展符号位，无符号右移补零。复合赋值只求值一次左操作数并将结果转换回左操作数的类型。
 
@@ -278,4 +280,4 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |
 | 源码变异 | 单独重编译三个预定义变异，单元测试分别识别整数边界、立即数上限和数据对齐错误。 |
 
-每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
+每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 Linux 可直接执行 AArch64 回归，其他宿主可通过 `--aarch64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。

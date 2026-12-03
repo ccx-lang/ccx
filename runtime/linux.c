@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-/* Linux asm-generic syscall numbers and flags for the RV64 runtime. */
+/* Linux asm-generic syscall numbers and flags for RV64 and AArch64. */
 enum {
     SYS_FCHMOD = 52, SYS_OPENAT = 56, SYS_CLOSE = 57, SYS_LSEEK = 62,
     SYS_READ = 63, SYS_WRITE = 64, SYS_EXIT = 93, SYS_MUNMAP = 215, SYS_MMAP = 222,

@@ -161,10 +161,12 @@ def run(args, report):
     build(clang, SOURCES, cli, flags, build_log)
     build(clang, [ROOT / "tests/unit.c", *CORE], unit, flags, build_log)
 
-    print("Running unit tests and RV64 execution tests", flush=True)
+    print("Running unit tests and target regressions", flush=True)
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "%p.profraw")}
     if runner:
         env["QEMU_RISCV64"] = runner[0]
+    if args.aarch64_runner:
+        env["QEMU_AARCH64"] = str(executable(args.aarch64_runner))
     command([unit], report / "unit.log", env)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
     native = report / "reference"
@@ -195,6 +197,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llvm-bin", type=lambda p: Path(p).resolve())
     parser.add_argument("--rv64-runner", help="path to a program that runs a single RV64 ELF")
+    parser.add_argument("--aarch64-runner", help="path to a program that runs a single AArch64 ELF")
     parser.add_argument("--compiler-under-test", help="compiler or wrapper to run extra regressions")
     parser.add_argument("--fuzz-runs", type=int, default=20000)
     args = parser.parse_args()

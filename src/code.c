@@ -33,11 +33,14 @@ static void emit_rule(Emitter *e, const Rule *rule, Location loc,
                       int64_t a, int64_t b, int64_t c)
 {
     int64_t operands[MAX_OPERANDS] = {a, b, c};
-    uint32_t word = target_word(e->target, rule, operands, loc);
-    if (e->code->size > MAX_CODE - 4)
+    unsigned i;
+    if (e->code->size > MAX_CODE - 4 * rule->count)
         fail(loc, "machine code exceeds size limit", NULL);
-    put_le(e->code->bytes + e->code->size, word, 4);
-    e->code->size += 4;
+    for (i = 0; i < rule->count; ++i) {
+        uint32_t word = target_step_word(e->target, rule, i, operands, loc);
+        put_le(e->code->bytes + e->code->size, word, 4);
+        e->code->size += 4;
+    }
 }
 
 static void emit(Emitter *e, const char *name, Location loc, int64_t a, int64_t b)
@@ -169,6 +172,12 @@ static void read_value(Emitter *e, const Value *v, unsigned reg)
         literal(e, v->loc, reg, v->integer);
 }
 
+static void canonical_i32(Emitter *e, Location loc, unsigned reg, Type type)
+{
+    if (type == I32 && e->target->normalize_i32)
+        emit(e, "trunc.i32", loc, reg, 0);
+}
+
 static void binary(Emitter *e, const Operation *op)
 {
     char name[NAME_SIZE + 4];
@@ -187,6 +196,7 @@ static void binary(Emitter *e, const Operation *op)
         read_value(e, &op->args[1], b);
         emit_rule(e, required(e->target, name, op->loc), op->loc, a, a, b);
     }
+    canonical_i32(e, op->loc, a, op->type);
     stack_store(e, op->loc, a, slot(e, op->result), 0);
 }
 
@@ -205,6 +215,22 @@ static unsigned argument_words(const Target *t, Byval b)
     return !b.size || byval_indirect(t, b) ? 1 : align_up(b.size, 8) / 8;
 }
 
+static unsigned argument_start(const Target *target, unsigned word, unsigned size)
+{
+    if (target->aggregate_full && word < target->argc && word + size > target->argc)
+        return target->argc;
+    return word;
+}
+
+static unsigned indirect_result_register(const Target *target, Location loc, unsigned *word)
+{
+    if (target->indirect_result < 64)
+        return target->indirect_result;
+    if (!target->argc)
+        fail(loc, "target lacks an aggregate return pointer register", target->name);
+    return target->args[(*word)++];
+}
+
 typedef struct {
     Byval byval[MAX_ARGS];
     unsigned copies[MAX_ARGS];
@@ -215,10 +241,12 @@ static CallLayout call_layout(Emitter *e, const Operation *op, const Module *m)
 {
     CallLayout layout = {0};
     const Function *f = op->kind == CALL ? &m->functions[ir_function(m, op->name)] : NULL;
-    unsigned a, words = byval_indirect(e->target, op->return_layout);
+    unsigned a, words = byval_indirect(e->target, op->return_layout) && e->target->indirect_result == 64;
     for (a = 0; a < op->argc; ++a) {
+        unsigned size;
         layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
-        words += argument_words(e->target, layout.byval[a]);
+        size = argument_words(e->target, layout.byval[a]);
+        words = argument_start(e->target, words, size) + size;
     }
     layout.space = stack_args(e->target, words);
     for (a = 0; a < op->argc; ++a) {
@@ -293,14 +321,12 @@ static void call(Emitter *e, const Operation *op, const Module *module)
     CallLayout layout = call_layout(e, op, module);
     int indirect = byval_indirect(target, op->return_layout);
     unsigned a, word = 0;
-    if (indirect) {
-        if (!target->argc)
-            fail(op->loc, "target lacks an aggregate return pointer register", target->name);
-        read_value(e, &op->destination, target->args[word++]);
-    }
+    if (indirect)
+        read_value(e, &op->destination, indirect_result_register(target, op->loc, &word));
     for (a = 0; a < op->argc; ++a) {
         Byval b = layout.byval[a];
         unsigned n = argument_words(target, b), i;
+        word = argument_start(target, word, n);
         if (b.size)
             copy_argument(e, &op->args[a], b, layout.copies[a]);
         for (i = 0; i < n; ++i, ++word) {
@@ -331,6 +357,7 @@ static void call(Emitter *e, const Operation *op, const Module *module)
             copy_memory(e, op->loc, op->return_layout);
         }
     } else if (op->type != VOID) {
+        canonical_i32(e, op->loc, target->result, op->type);
         stack_store(e, op->loc, target->result, slot(e, op->result), 0);
     }
 }
@@ -412,18 +439,20 @@ static void incoming_parameters(Emitter *e)
     const Function *f = e->function;
     unsigned a, word = 0;
     if (byval_indirect(t, f->return_layout)) {
-        if (!t->argc)
-            fail(f->loc, "target lacks an aggregate return pointer register", t->name);
-        stack_store(e, f->loc, t->args[word++], e->return_slot, 0);
+        unsigned reg = indirect_result_register(t, f->loc, &word);
+        stack_store(e, f->loc, reg, e->return_slot, 0);
     }
     for (a = 0; a < f->argc; ++a) {
         Byval b = f->def[a].byval;
         unsigned n = argument_words(t, b), i;
         int direct = b.size && !byval_indirect(t, b);
+        word = argument_start(t, word, n);
         for (i = 0; i < n; ++i, ++word) {
             unsigned reg = word < t->argc ? t->args[word] : t->scratch[0];
             if (word >= t->argc)
                 stack_load(e, f->loc, reg, e->frame + (word - t->argc) * 8);
+            if (!b.size)
+                canonical_i32(e, f->loc, reg, f->def[a].type);
             stack_store(e, f->loc, reg, direct ? e->parameters[a] + i * 8 : slot(e, a), 0);
         }
         if (direct) {
@@ -667,17 +696,25 @@ void code_bind_runtime(Code *code, const Target *target, Module *m)
 }
 
 static void address_words(const Target *target, Location loc, unsigned char out[8],
-                          int64_t distance)
+                          int64_t destination, int64_t place)
 {
     int64_t unit = INT64_C(1) << target->addr_low_bits;
-    int64_t high = distance / unit, low = distance % unit;
+    int64_t high, low;
     int64_t operands[MAX_OPERANDS] = {target->scratch[0]};
-    if (low >= unit / 2) {
-        high++;
-        low -= unit;
-    } else if (low < -(unit / 2)) {
-        high--;
-        low += unit;
+    if (target->page_address) {
+        high = destination / unit - place / unit;
+        low = destination % unit;
+    } else {
+        int64_t distance = destination - place;
+        high = distance / unit;
+        low = distance % unit;
+        if (low >= unit / 2) {
+            high++;
+            low -= unit;
+        } else if (low < -(unit / 2)) {
+            high--;
+            low += unit;
+        }
     }
     operands[1] = high;
     put_le(out, target_word(target, required(target, "addr.high", loc), operands, loc), 4);
@@ -688,7 +725,7 @@ static void address_words(const Target *target, Location loc, unsigned char out[
 void code_check_address(const Target *target, Location loc, const unsigned char *bytes)
 {
     unsigned char expected[8];
-    address_words(target, loc, expected, 0);
+    address_words(target, loc, expected, 0, 0);
     if (memcmp(expected, bytes, sizeof expected))
         fail(loc, "invalid instructions in address relocation pair", NULL);
 }
@@ -709,8 +746,8 @@ static size_t symbol_address(const Module *module, Location loc, unsigned target
     }
 }
 
-void code_resolve(Code *code, const Target *target, const Module *module, size_t text,
-                  const size_t storage[STORAGE_COUNT])
+void code_resolve(Code *code, const Target *target, const Module *module,
+                  size_t base, size_t text, const size_t storage[STORAGE_COUNT])
 {
     unsigned i;
     for (i = 0; i < code->fix_count; ++i) {
@@ -720,8 +757,8 @@ void code_resolve(Code *code, const Target *target, const Module *module, size_t
         if (fix->kind == FIX_CALL) {
             code_patch_call(code, target, fix->loc, fix->offset, destination - text);
         } else {
-            int64_t distance = (int64_t)destination - (int64_t)(text + fix->offset);
-            address_words(target, fix->loc, code->bytes + fix->offset, distance);
+            address_words(target, fix->loc, code->bytes + fix->offset, (int64_t)(base + destination),
+                          (int64_t)(base + text + fix->offset));
         }
     }
 }
@@ -831,6 +868,6 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
         code_bind_runtime(code, target, m);
     if (!executable && !relocatable) {
         const size_t storage[STORAGE_COUNT] = {0};
-        code_resolve(code, target, m, 0, storage);
+        code_resolve(code, target, m, 0, 0, storage);
     }
 }

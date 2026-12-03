@@ -25,6 +25,18 @@ sed 's/rule const addi (/rule const addiw (/' targets/riscv64-linux-lp64.target 
 bytes=$(od -An -tx1 -v "$tmp/changed.bin" | tr -d '[:space:]')
 test "$bytes" = 1b05a00267800000
 
+sed 's/^rule const addi (.*);$/rule const { addi ($0, 0, $1); addiw ($0, $0, 0); }/' \
+    targets/riscv64-linux-lp64.target > "$tmp/sequence.target"
+"$ccx" --target-file="$tmp/sequence.target" --emit=bin "$tmp/constant.ir" -o "$tmp/sequence.bin"
+bytes=$(od -An -tx1 -v "$tmp/sequence.bin" | tr -d '[:space:]')
+test "$bytes" = 1305a0021b05050067800000
+sed 's/^rule jump jal (.*);$/rule jump { jal (0, $0); addi (0, 0, 0); }/' \
+    targets/riscv64-linux-lp64.target > "$tmp/patched_sequence.target"
+if "$ccx" target check "$tmp/patched_sequence.target" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'relocation rule must encode one instruction: jump' "$tmp/error"
+
 "$ccx" --input=ir --emit=obj tests/rv64.ir -o "$tmp/main.o"
 "$ccx" --input=ir --emit=exe tests/rv64.ir -o "$tmp/main"
 "$ccx" --input=ir --emit=exe tests/rv64.ir -o "$tmp/again"
@@ -709,18 +721,35 @@ if "$ccx" --emit=obj "$tmp/dead_edge.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
 fi
 grep -q "SSA definition does not dominate use" "$tmp/error"
 
+"$ccx" target check targets/aarch64-linux-lp64.target
+sed 's/riscv64-linux-lp64/aarch64-linux-lp64/' "$tmp/constant.ir" > "$tmp/arm_constant.ir"
+"$ccx" --emit=bin "$tmp/arm_constant.ir" -o "$tmp/arm_constant.bin"
+bytes=$(od -An -tx1 -v "$tmp/arm_constant.bin" | tr -d '[:space:]')
+test "$bytes" = 400580d2c0035fd6
+"$ccx" --target=aarch64-linux-lp64 --emit=ir tests/members.c -o "$tmp/arm_members.ir"
+"$ccx" --emit=exe "$tmp/arm_members.ir" -o "$tmp/arm_members_from_ir"
+"$ccx" --target=aarch64-linux-lp64 --emit=exe tests/members.c -o "$tmp/arm_members"
+"$ccx" --target=aarch64-linux-lp64 --emit=exe tests/bitwise.c -o "$tmp/arm_bitwise"
+"$ccx" --target=aarch64-linux-lp64 --emit=exe tests/aggregate_returns.c -o "$tmp/arm_aggregate"
+"$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/main_args.c" -o "$tmp/arm_main_args"
+"$ccx" build "$tmp/build.ccx" --target-file=targets/aarch64-linux-lp64.target -o "$tmp/arm_manifest"
+"$ccx" --target=aarch64-linux-lp64 --emit=obj tests/data_relocations.c -o "$tmp/arm_reloc.o"
+"$ccx" --target=aarch64-linux-lp64 --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/arm_reloc_defs.o"
+"$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/arm_reloc.o" "$tmp/arm_reloc_defs.o" -o "$tmp/arm_linked"
+
 run_target()
 {
     bin=$1
     status=0
-    if [ -n "${QEMU_RISCV64:-}" ]; then
-        "$QEMU_RISCV64" "$bin" || status=$?
+    if [ -n "$runner" ]; then
+        "$runner" "$bin" || status=$?
     else
         "$bin" || status=$?
     fi
     test "$status" = 42
 }
 
+runner=${QEMU_RISCV64:-}
 if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = riscv64 ]; }; then
     run_target "$tmp/main"
     run_target "$tmp/linked"
@@ -757,4 +786,15 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/main_args"
     run_target "$tmp/manifest_override"
     run_target "$tmp/main_args_linked"
+fi
+
+runner=${QEMU_AARCH64:-}
+if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ]; }; then
+    run_target "$tmp/arm_members"
+    run_target "$tmp/arm_members_from_ir"
+    run_target "$tmp/arm_bitwise"
+    run_target "$tmp/arm_aggregate"
+    run_target "$tmp/arm_main_args"
+    run_target "$tmp/arm_manifest"
+    run_target "$tmp/arm_linked"
 fi

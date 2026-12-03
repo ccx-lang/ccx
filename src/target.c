@@ -95,40 +95,75 @@ static void parse_instruction(Target *t, Parser *p)
     t->instruction_count++;
 }
 
-static void parse_rule(Target *t, Parser *p)
+static void parse_rule_step(const Target *t, Parser *p, Rule *rule)
 {
     char insn_name[NAME_SIZE];
     Location loc = p->loc;
-    Rule *rule;
-    unsigned i;
+    RuleStep *step;
     const Instruction *insn;
+    unsigned i;
+    if (rule->count == MAX_RULE_STEPS)
+        fail(loc, "too many instructions in target rule", rule->name);
+    step = &rule->steps[rule->count++];
+    name(p, insn_name);
+    step->instruction = instruction_id(t, insn_name);
+    if (step->instruction == t->instruction_count)
+        fail(loc, "unknown target instruction", insn_name);
+    insn = &t->instructions[step->instruction];
+    expect(p, "(");
+    for (i = 0; i < insn->argc; ++i) {
+        if (i)
+            expect(p, ",");
+        if (take(p, "$")) {
+            step->dynamic |= 1u << i;
+            step->bindings[i] = bounded(p, MAX_OPERANDS - 1);
+        } else {
+            step->bindings[i] = number(p);
+            if (!fits(insn->constraints[i], step->bindings[i]))
+                fail(loc, "constant in rule violates operand constraint", rule->name);
+        }
+    }
+    expect(p, ")");
+    expect(p, ";");
+}
+
+static void parse_rule(Target *t, Parser *p)
+{
+    Location loc = p->loc;
+    Rule *rule;
     if (t->rule_count == MAX_RULES)
         fail(loc, "too many target rules", NULL);
     rule = &t->rules[t->rule_count];
     name(p, rule->name);
     if (target_rule(t, rule->name))
         fail(loc, "duplicate target rule", rule->name);
-    name(p, insn_name);
-    rule->instruction = instruction_id(t, insn_name);
-    if (rule->instruction == t->instruction_count)
-        fail(loc, "unknown target instruction", insn_name);
-    insn = &t->instructions[rule->instruction];
-    expect(p, "(");
-    for (i = 0; i < insn->argc; ++i) {
-        if (i)
-            expect(p, ",");
-        if (take(p, "$")) {
-            rule->dynamic |= 1u << i;
-            rule->bindings[i] = bounded(p, MAX_OPERANDS - 1);
-        } else {
-            rule->bindings[i] = number(p);
-            if (!fits(insn->constraints[i], rule->bindings[i]))
-                fail(loc, "constant in rule violates operand constraint", rule->name);
-        }
+    if (take(p, "{")) {
+        while (!take(p, "}"))
+            parse_rule_step(t, p, rule);
+        if (!rule->count)
+            fail(loc, "target rule must emit an instruction", rule->name);
+    } else {
+        parse_rule_step(t, p, rule);
     }
-    expect(p, ")");
-    expect(p, ";");
     t->rule_count++;
+}
+
+static unsigned rule_inputs(const Target *t, const Rule *rule)
+{
+    unsigned i, j, slots = 0;
+    for (i = 0; i < rule->count; ++i) {
+        const RuleStep *step = &rule->steps[i];
+        for (j = 0; j < t->instructions[step->instruction].argc; ++j)
+            if (step->dynamic & (1u << j))
+                slots |= 1u << step->bindings[j];
+    }
+    return slots;
+}
+
+static int patched_rule(const char *name)
+{
+    return !strcmp(name, "call") || !strcmp(name, "jump") || !strcmp(name, "branch.zero") ||
+           !strcmp(name, "addr.high") || !strcmp(name, "addr.low");
 }
 
 void target_parse(Target *t, Parser *p)
@@ -151,7 +186,7 @@ void target_parse(Target *t, Parser *p)
         {"addr.high", 2}, {"addr.low", 2},
         {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}, {"trap", 0}
     };
-    unsigned i, j;
+    unsigned i;
     uint64_t regs = 0;
     Location loc = p->loc;
     expect(p, "target");
@@ -171,6 +206,7 @@ void target_parse(Target *t, Parser *p)
         fail(loc, "call relocation type must be nonzero", NULL);
     expect(p, ";");
     expect(p, "reloc.addr");
+    t->page_address = take(p, "page");
     t->addr_hi_reloc = bounded(p, UINT32_MAX);
     t->addr_lo_reloc = bounded(p, UINT32_MAX);
     t->addr_low_bits = bounded(p, 31);
@@ -212,6 +248,14 @@ void target_parse(Target *t, Parser *p)
     if (!t->aggregate_words)
         fail(loc, "aggregate word limit must be positive", NULL);
     expect(p, ";");
+    if (take(p, "abi.aggregate.full")) {
+        t->aggregate_full = 1;
+        expect(p, ";");
+    }
+    if (take(p, "abi.normalize.i32")) {
+        t->normalize_i32 = 1;
+        expect(p, ";");
+    }
     expect(p, "args");
     while (!take(p, ";")) {
         if (t->argc == MAX_REG_ARGS)
@@ -224,6 +268,11 @@ void target_parse(Target *t, Parser *p)
     t->second_result = 64;
     if (take(p, "result.second")) {
         t->second_result = bounded(p, 63);
+        expect(p, ";");
+    }
+    t->indirect_result = 64;
+    if (take(p, "result.indirect")) {
+        t->indirect_result = bounded(p, 63);
         expect(p, ";");
     }
     expect(p, "link");
@@ -254,6 +303,12 @@ void target_parse(Target *t, Parser *p)
             fail(loc, "second result register overlaps a reserved register", NULL);
         regs |= UINT64_C(1) << t->second_result;
     }
+    if (t->indirect_result < 64) {
+        uint64_t bit = UINT64_C(1) << t->indirect_result;
+        if (regs & bit)
+            fail(loc, "indirect result register overlaps a reserved register", NULL);
+        regs |= bit;
+    }
     for (i = 0; i < 3; ++i) {
         uint64_t bit = UINT64_C(1) << t->scratch[i];
         if (regs & bit)
@@ -267,37 +322,29 @@ void target_parse(Target *t, Parser *p)
     expect(p, "");
     for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
         const Rule *rule = target_rule(t, required[i].name);
-        unsigned slots = 0;
         if (!rule)
             fail(loc, "missing backend rule", required[i].name);
-        for (j = 0; j < t->instructions[rule->instruction].argc; ++j) {
-            if (rule->dynamic & (1u << j))
-                slots |= 1u << rule->bindings[j];
-        }
-        if (slots != (1u << required[i].inputs) - 1)
+        if (rule_inputs(t, rule) != (1u << required[i].inputs) - 1)
             fail(loc, "rule has unexpected input bindings", rule->name);
+        if (rule->count != 1 && patched_rule(rule->name))
+            fail(loc, "relocation rule must encode one instruction", rule->name);
     }
     for (i = 0; i < t->rule_count; ++i) {
         const Rule *rule = &t->rules[i];
         size_t len = strlen(rule->name);
         if (len >= 4 && (!strcmp(rule->name + len - 4, ".reg") ||
                          !strcmp(rule->name + len - 4, ".imm"))) {
-            unsigned slots = 0;
-            for (j = 0; j < t->instructions[rule->instruction].argc; ++j) {
-                if (rule->dynamic & (1u << j))
-                    slots |= 1u << rule->bindings[j];
-            }
-            if (slots != 7)
+            if (rule_inputs(t, rule) != 7)
                 fail(loc, "arithmetic rule needs three input bindings", rule->name);
         }
     }
 }
 
-static int64_t operand(const Rule *rule, const int64_t *args, unsigned index)
+static int64_t operand(const RuleStep *step, const int64_t *args, unsigned index)
 {
-    if (rule->dynamic & (1u << index))
-        return args[rule->bindings[index]];
-    return rule->bindings[index];
+    if (step->dynamic & (1u << index))
+        return args[step->bindings[index]];
+    return step->bindings[index];
 }
 
 unsigned target_layout(const Target *t)
@@ -305,28 +352,45 @@ unsigned target_layout(const Target *t)
     return (t->char_signed << 24) | (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
 }
 
+static int step_fits(const Target *t, const RuleStep *step, const int64_t *args)
+{
+    const Instruction *insn = &t->instructions[step->instruction];
+    unsigned i;
+    for (i = 0; i < insn->argc; ++i)
+        if (!fits(insn->constraints[i], operand(step, args, i)))
+            return 0;
+    return 1;
+}
+
 int target_fits(const Target *t, const Rule *rule, const int64_t *args)
 {
-    const Instruction *insn = &t->instructions[rule->instruction];
     unsigned i;
-    for (i = 0; i < insn->argc; ++i) {
-        if (!fits(insn->constraints[i], operand(rule, args, i)))
+    for (i = 0; i < rule->count; ++i)
+        if (!step_fits(t, &rule->steps[i], args))
             return 0;
-    }
     return 1;
+}
+
+uint32_t target_step_word(const Target *t, const Rule *rule, unsigned index,
+                          const int64_t *args, Location loc)
+{
+    const RuleStep *step = &rule->steps[index];
+    const Instruction *insn = &t->instructions[step->instruction];
+    uint32_t word = insn->word;
+    unsigned i;
+    if (!step_fits(t, step, args))
+        fail(loc, "operands outside target encoding range", rule->name);
+    for (i = 0; i < insn->fields; ++i) {
+        Field f = insn->field[i];
+        uint32_t bits = (uint32_t)((uint64_t)operand(step, args, f.operand) >> f.src);
+        word |= (bits & mask(f.width)) << f.dst;
+    }
+    return word;
 }
 
 uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Location loc)
 {
-    const Instruction *insn = &t->instructions[rule->instruction];
-    uint32_t word = insn->word;
-    unsigned i;
-    if (!target_fits(t, rule, args))
-        fail(loc, "operands outside target encoding range", rule->name);
-    for (i = 0; i < insn->fields; ++i) {
-        Field f = insn->field[i];
-        uint32_t bits = (uint32_t)((uint64_t)operand(rule, args, f.operand) >> f.src);
-        word |= (bits & mask(f.width)) << f.dst;
-    }
-    return word;
+    if (rule->count != 1)
+        fail(loc, "expected a single-instruction rule", rule->name);
+    return target_step_word(t, rule, 0, args, loc);
 }
