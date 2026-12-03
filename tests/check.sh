@@ -381,6 +381,35 @@ cmp "$tmp/arrays" "$tmp/arrays_from_ir"
 "$ccx" --emit=exe tests/bitwise.c -o "$tmp/bitwise"
 "$ccx" --emit=exe "$tmp/bitwise.ir" -o "$tmp/bitwise_from_ir"
 cmp "$tmp/bitwise" "$tmp/bitwise_from_ir"
+
+"$ccx" --emit=ir tests/switch.c -o "$tmp/switch.ir"
+"$ccx" --emit=exe tests/switch.c -o "$tmp/switch"
+"$ccx" --emit=exe "$tmp/switch.ir" -o "$tmp/switch_from_ir"
+
+cat > "$tmp/duplicate_cases.c" <<'C'
+int bad(unsigned n) { switch (n) { case -1: return 0; case 0xffffffffU: return 1; } return 2; }
+C
+if "$ccx" --emit=obj "$tmp/duplicate_cases.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "duplicate case value" "$tmp/error"
+cat > "$tmp/duplicate_defaults.c" <<'C'
+int bad(int n) { switch (n) { default: return 0; default: return 1; } }
+C
+if "$ccx" --emit=obj "$tmp/duplicate_defaults.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "duplicate default label" "$tmp/error"
+printf 'int bad(void) { case 0: return 0; }\n' > "$tmp/missing_switch.c"
+if "$ccx" --emit=obj "$tmp/missing_switch.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "case or default label outside a switch" "$tmp/error"
+printf 'int bad(int *ptr) { switch (ptr) { default: return 0; } }\n' > "$tmp/bad_switch_type.c"
+if "$ccx" --emit=obj "$tmp/bad_switch_type.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q "switch requires an integer expression" "$tmp/error"
 cat > "$tmp/vla.c" <<'C'
 int use(int n) { int array[n]; return array[0]; }
 C
@@ -524,6 +553,8 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/includes_test"
     run_target "$tmp/arrays"
     run_target "$tmp/bitwise"
+    run_target "$tmp/switch"
+    run_target "$tmp/switch_from_ir"
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"

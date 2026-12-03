@@ -63,6 +63,18 @@ typedef struct {
 } Loop;
 
 typedef struct {
+    int64_t value;
+    unsigned block;
+} Case;
+
+typedef struct {
+    Case labels[MAX_BLOCKS];
+    unsigned count;
+    CType type;
+    int fallback;
+} Switch;
+
+typedef struct {
     Parser *p;
     Module *module;
     const Target *target;
@@ -80,6 +92,8 @@ typedef struct {
     Function *fn;
     Prototype *proto;
     Loop *loop;
+    Switch *selection;
+    int *break_target;
     int block;
 } Frontend;
 
@@ -1955,7 +1969,7 @@ static void compound(Frontend *c, unsigned scope)
 {
     expect(c->p, "{");
     while (!take(c->p, "}")) {
-        if (c->block < 0)
+        if (c->block < 0 && !is(c, "case") && !is(c, "default"))
             block_enter(c, block_new(c, c->p->loc));
         if (starts_type(c))
             declaration(c, scope);
@@ -1979,12 +1993,15 @@ static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, 
 static void loop_body(Frontend *c, Loop *loop, unsigned body, Location loc)
 {
     Loop *previous = c->loop;
+    int *previous_break = c->break_target;
     c->loop = loop;
+    c->break_target = &loop->done;
     block_enter(c, body);
     statement(c);
     if (c->block >= 0)
         jump(c, loop->repeat, loc);
     c->loop = previous;
+    c->break_target = previous_break;
 }
 
 static void finish_loop(Frontend *c, const Loop *loop)
@@ -2029,6 +2046,77 @@ static void for_statement(Frontend *c, Location loc)
     c->local_count = scope;
 }
 
+static void switch_label(Frontend *c, Location loc)
+{
+    Switch *selection = c->selection;
+    unsigned block, i;
+    if (!selection)
+        fail(loc, "case or default label outside a switch", NULL);
+    block = block_new(c, loc);
+    if (take(c->p, "case")) {
+        Expr label = constant_expression(c, 1);
+        int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.integer;
+        for (i = 0; i < selection->count; ++i)
+            if (selection->labels[i].value == value)
+                fail(loc, "duplicate case value", NULL);
+        selection->labels[selection->count++] = (Case){value, block};
+    } else {
+        expect(c->p, "default");
+        if (selection->fallback >= 0)
+            fail(loc, "duplicate default label", NULL);
+        selection->fallback = (int)block;
+    }
+    expect(c->p, ":");
+    if (c->block >= 0)
+        jump(c, block, loc);
+    block_enter(c, block);
+    statement(c);
+}
+
+static void switch_statement(Frontend *c, Location loc)
+{
+    Switch selection, *previous = c->selection;
+    int *previous_break = c->break_target;
+    int done;
+    unsigned dispatch, i;
+    Expr control;
+    Value value;
+    expect(c->p, "(");
+    control = expression(c);
+    expect(c->p, ")");
+    if (!integer_type(c, control.type))
+        fail(loc, "switch requires an integer expression", NULL);
+    selection.type = promoted(c, control.type, scalar(c, C_INT));
+    selection.count = 0;
+    selection.fallback = -1;
+    value = convert(c, control, selection.type, loc);
+
+    dispatch = block_new(c, loc);
+    done = (int)block_new(c, loc);
+    jump(c, dispatch, loc);
+
+    c->selection = &selection;
+    c->break_target = &done;
+    if (!is(c, "{") && !is(c, "case") && !is(c, "default"))
+        block_enter(c, block_new(c, loc));
+    statement(c);
+    if (c->block >= 0)
+        jump(c, (unsigned)done, loc);
+    c->selection = previous;
+    c->break_target = previous_break;
+
+    block_enter(c, dispatch);
+    for (i = 0; i < selection.count; ++i) {
+        const Case *label = &selection.labels[i];
+        unsigned next = block_new(c, loc);
+        Expr matches = compute(c, COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
+        branch(c, matches, label->block, next, loc);
+        block_enter(c, next);
+    }
+    jump(c, (unsigned)(selection.fallback >= 0 ? selection.fallback : done), loc);
+    block_enter(c, (unsigned)done);
+}
+
 static void statement(Frontend *c)
 {
     Parser *p = c->p;
@@ -2048,6 +2136,10 @@ static void statement(Frontend *c)
         op = append(c, loc, RET);
         op->args[0] = v;
         block_end(c);
+    } else if (take(p, "switch")) {
+        switch_statement(c, loc);
+    } else if (is(c, "case") || is(c, "default")) {
+        switch_label(c, loc);
     } else if (take(p, "if")) {
         Expr test;
         unsigned yes, no, join;
@@ -2105,18 +2197,18 @@ static void statement(Frontend *c)
         expect(p, ";");
         conditional_loop(c, test, body, &loop, loc);
         finish_loop(c, &loop);
-    } else if (is(c, "break") || is(c, "continue")) {
-        int breaking = take(p, "break");
-        int destination;
-        if (!breaking)
-            expect(p, "continue");
+    } else if (take(p, "break")) {
+        expect(p, ";");
+        if (!c->break_target)
+            fail(loc, "break outside a loop or switch", NULL);
+        if (*c->break_target < 0)
+            *c->break_target = (int)block_new(c, loc);
+        jump(c, (unsigned)*c->break_target, loc);
+    } else if (take(p, "continue")) {
         expect(p, ";");
         if (!c->loop)
-            fail(loc, "loop control statement outside a loop", NULL);
-        if (breaking && c->loop->done < 0)
-            c->loop->done = (int)block_new(c, loc);
-        destination = breaking ? c->loop->done : (int)c->loop->repeat;
-        jump(c, (unsigned)destination, loc);
+            fail(loc, "continue outside a loop", NULL);
+        jump(c, c->loop->repeat, loc);
     } else if (!take(p, ";")) {
         expression(c);
         expect(p, ";");
