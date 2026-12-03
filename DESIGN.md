@@ -183,7 +183,9 @@ make check
 ./ccx --target=riscv64-linux-lp64 --emit=exe caller.o callee.o -o demo
 ```
 
-内存 IR 使用 `%p = alloc 8, 4` 定义字节大小及对齐，`%q = ptradd %p, 4` 计算字段地址，`store i32 %q, 42` 和 `%v = load i32 %q` 访问对象。参数可用 `i32`、`i64` 或 `ptr`，返回类型另外支持 `void`，可执行入口继续使用 `main() -> i32`。成员函数的 IR 签名附加 `abi` 形状标识，保留跨文件检查所需的 C 签名和接收者布局信息。
+内存 IR 使用 `%p = alloc 8, 4` 定义字节大小及对齐，`%q = ptradd %p, 4` 计算字段地址，`store i32 %q, 42` 和 `%v = load i32 %q` 访问对象。参数可用 `i32`、`i64` 或 `ptr`，返回类型另外支持 `void`。成员函数的 IR 签名附加 `abi` 形状标识，保留跨文件检查所需的 C 签名和接收者布局信息。
+
+可执行入口支持 `main() -> i32` 和 `main(i32, ptr) -> i32`。RV64 在带参数的入口通过目标包规则从初始栈加载 `argc` 和 `argv`，再跳转到 `main`，返回后由启动代码退出。[RISC-V Linux 启动代码](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/start.S)
 
 预处理已经支持对象式宏、续行、注释、头文件保护及简单条件。引号包含先查当前文件所在目录，再按 `-I` 顺序查找。尖括号包含按显式的 `-I` 顺序查找。文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
 

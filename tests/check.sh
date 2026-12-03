@@ -507,6 +507,27 @@ IR
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
+cat > "$tmp/main_args.c" <<'C'
+int main(int argc, char **argv)
+{
+    if (argc < 1 || !argv || !argv[0] || !argv[0][0] || argv[argc])
+        return 1;
+    if (argc > 1 && argv[1][0] != 'a')
+        return 2;
+    return 42;
+}
+C
+"$ccx" --emit=exe "$tmp/main_args.c" -o "$tmp/main_args"
+"$ccx" --emit=obj "$tmp/main_args.c" -o "$tmp/main_args.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/main_args.o" -o "$tmp/main_args_linked"
+
+printf 'int main(int argc) { return argc; }\n' > "$tmp/bad_main.c"
+if "$ccx" --emit=exe "$tmp/bad_main.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'executable entry requires main() or main(i32, ptr) returning i32' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 cat > "$tmp/dead_edge.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -558,4 +579,6 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"
+    run_target "$tmp/main_args"
+    run_target "$tmp/main_args_linked"
 fi

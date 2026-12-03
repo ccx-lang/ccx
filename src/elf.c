@@ -675,7 +675,5 @@ void elf_link(const Target *target, Module *symbols, Code *code,
     main_id = external_function(symbols, "main");
     if (main_id < 0 || symbols->functions[main_id].declared)
         fail((Location){0}, "missing main definition", NULL);
-    if (symbols->functions[main_id].argc || symbols->functions[main_id].result != I32)
-        fail(symbols->functions[main_id].loc, "executable entry requires main() -> i32", NULL);
-    code_patch_call(code, target, (Location){0}, 0, symbols->functions[main_id].offset);
+    code_bind_main(code, target, &symbols->functions[main_id]);
 }

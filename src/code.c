@@ -514,6 +514,27 @@ void code_patch_call(Code *code, const Target *target, Location loc, size_t from
     patch(&e, "call", loc, from, to, 0, 0);
 }
 
+void code_bind_main(Code *code, const Target *target, const Function *main)
+{
+    size_t entry = main->offset;
+    Location loc = main->loc;
+    if (main->result != I32 || (main->argc &&
+        (main->argc != 2 || main->def[0].type != I32 || main->def[1].type != PTR ||
+         main->def[1].byval.size)))
+        fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", NULL);
+    if (main->argc) {
+        Emitter e = {.code = code, .target = target};
+        if (target->argc < 2)
+            fail(loc, "executable entry requires two argument registers", target->name);
+        /* Keep the return address set by _start's call to this trampoline. */
+        entry = code->size;
+        emit(&e, "entry.argc", loc, target->args[0], target->stack);
+        emit(&e, "entry.argv", loc, target->args[1], target->stack);
+        emit(&e, "jump", loc, (int64_t)main->offset - (int64_t)code->size, 0);
+    }
+    code_patch_call(code, target, loc, 0, entry);
+}
+
 static void address_words(const Target *target, Location loc, unsigned char out[8],
                           int64_t distance)
 {
@@ -604,11 +625,9 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
     if (!executable && !relocatable && m->global_count)
         fail((Location){0}, "raw code output does not include global storage; use ELF output", NULL);
     if (executable) {
-        Location loc = {0};
         main_id = ir_function(m, "main");
-        if (main_id < 0 || m->functions[main_id].declared || m->functions[main_id].internal ||
-            m->functions[main_id].argc || m->functions[main_id].result != I32)
-            fail(loc, "executable entry requires main() -> i32", NULL);
+        if (main_id < 0 || m->functions[main_id].declared || m->functions[main_id].internal)
+            fail((Location){0}, "missing main definition", NULL);
         code_start(code, target);
     }
     for (i = 0; i < m->count; ++i) {
@@ -619,7 +638,7 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
         generate(&e, m);
     }
     if (executable)
-        code_patch_call(code, target, (Location){0}, 0, m->functions[main_id].offset);
+        code_bind_main(code, target, &m->functions[main_id]);
     for (i = 0; i < m->global_count; ++i) {
         Global *g = &m->globals[i];
         if (!g->declared)
