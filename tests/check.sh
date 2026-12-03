@@ -507,6 +507,25 @@ IR
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
+"$ccx" -Iruntime/include -Isrc --emit=obj runtime/linux.c -o "$tmp/runtime_linux.o"
+"$ccx" -Iruntime/include -Isrc --emit=obj tests/runtime_bootstrap.c -o "$tmp/own_runtime_test.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_runtime_test.o" "$tmp/own_pp.o" "$tmp/own_parse.o" "$tmp/runtime_linux.o" "$tmp/runtime_string.o" -o "$tmp/runtime_bootstrap"
+cat > "$tmp/bad_syscall.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+extern @__ccx_syscall6(%n: i32) -> i32;
+func @main() -> i32 {
+entry:
+  %x = call i32 @__ccx_syscall6(93)
+  ret %x
+}
+IR
+if "$ccx" --emit=exe "$tmp/bad_syscall.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'invalid runtime syscall signature' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 cat > "$tmp/main_args.c" <<'C'
 int main(int argc, char **argv)
 {
@@ -579,6 +598,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/byval"
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"
+    run_target "$tmp/runtime_bootstrap"
     run_target "$tmp/main_args"
     run_target "$tmp/main_args_linked"
 fi

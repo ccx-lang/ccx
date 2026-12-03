@@ -209,6 +209,8 @@ C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接
 
 前端支持整数 `switch`、`case` 和 `default`，按提升后的控制类型转换和去重。控制表达式只求值一次，分支沿源码顺序贯穿。`break` 退出最近的循环或选择语句，`continue` 作用于最近的循环。初版将分派降为 IR 比较链。跨过局部声明后使用该对象仍受 IR 支配检查限制。
 
+RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退出和内存分配。可执行链接遇到符合签名的 `__ccx_syscall6` 引用时，从目标规则生成系统调用入口。该入口把第七个 C 实参移入 Linux 系统调用号寄存器，再执行 `ecall`。门禁会用项目自产对象链接词法分析器、预处理器和运行时，在 RV64 上创建文件、读回并预处理。[Linux RV64 系统调用约定](https://github.com/torvalds/linux/blob/master/tools/include/nolibc/arch-riscv.h) · [Linux 系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)
+
 函数式宏、完整条件表达式、变长数组、聚合体返回 ABI 和符号地址的静态数据初始化仍待实现。
 
 | 里程碑 | 成果和验收 |

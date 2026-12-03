@@ -676,4 +676,5 @@ void elf_link(const Target *target, Module *symbols, Code *code,
     if (main_id < 0 || symbols->functions[main_id].declared)
         fail((Location){0}, "missing main definition", NULL);
     code_bind_main(code, target, &symbols->functions[main_id]);
+    code_bind_runtime(code, target, symbols);
 }

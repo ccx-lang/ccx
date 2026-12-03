@@ -535,6 +535,35 @@ void code_bind_main(Code *code, const Target *target, const Function *main)
     code_patch_call(code, target, loc, 0, entry);
 }
 
+void code_bind_runtime(Code *code, const Target *target, Module *m)
+{
+    Emitter e = {.code = code, .target = target};
+    unsigned i;
+    for (i = 0; i < code->fix_count; ++i) {
+        const Fixup *fix = &code->fixups[i];
+        Function *f;
+        unsigned arg;
+        if (fix->kind != FIX_CALL && fix->kind != FIX_FUNCTION_ADDRESS)
+            continue;
+        f = &m->functions[fix->target];
+        if (!f->declared || strcmp(f->name, "__ccx_syscall6"))
+            continue;
+        if (f->result != I64 || f->argc != 7)
+            fail(fix->loc, "invalid runtime syscall signature", f->name);
+        for (arg = 0; arg < f->argc; ++arg)
+            if (f->def[arg].type != I64)
+                fail(fix->loc, "invalid runtime syscall signature", f->name);
+        if (target->argc < f->argc)
+            fail(fix->loc, "runtime syscall requires seven argument registers", target->name);
+        f->offset = code->size;
+        emit(&e, "syscall.number", fix->loc, target->args[6], 0);
+        emit(&e, "syscall.enter", fix->loc, 0, 0);
+        emit(&e, "return", fix->loc, 0, 0);
+        f->size = code->size - f->offset;
+        f->declared = 0;
+    }
+}
+
 static void address_words(const Target *target, Location loc, unsigned char out[8],
                           int64_t distance)
 {
@@ -637,8 +666,10 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
         e.reserve = e.frame = e.save_link = 0;
         generate(&e, m);
     }
-    if (executable)
+    if (executable) {
         code_bind_main(code, target, &m->functions[main_id]);
+        code_bind_runtime(code, target, m);
+    }
     for (i = 0; i < m->global_count; ++i) {
         Global *g = &m->globals[i];
         if (!g->declared)

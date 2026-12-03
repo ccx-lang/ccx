@@ -250,6 +250,7 @@ int ir_value(const Function *f, const char *name);
 void compile(Code *code, Module *module, const Target *target, int executable, int relocatable);
 void code_start(Code *code, const Target *target);
 void code_bind_main(Code *code, const Target *target, const Function *main);
+void code_bind_runtime(Code *code, const Target *target, Module *m);
 void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to);
 void code_resolve(Code *code, const Target *target, const Module *module,
                   size_t text, const size_t storage[STORAGE_COUNT]);
