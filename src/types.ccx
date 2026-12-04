@@ -31,8 +31,8 @@ export enum {
     MAX_VALUES = 4096,
     MAX_IR_OPS = 4096,
     MAX_STACK_OBJECT = (64 * 1024),
-    MAX_CODE = (2 * 1024 * 1024),
-    MAX_FIXUPS = (MAX_CODE / 4),
+    MAX_CODE = (4 * 1024 * 1024),
+    MAX_FIXUPS = (512 * 1024),
     MAX_DATA_RELOCS = 4096
 };
 
@@ -356,6 +356,7 @@ export typedef struct {
     Location loc;
     char name[2 * NAME_SIZE + 3];
     char symbol[NAME_SIZE];
+    int selected;
 } TestCase;
 
 export typedef struct {
@@ -384,12 +385,19 @@ export typedef struct {
 } Mutant;
 
 export typedef struct {
+    ObjectImage object;
+    unsigned first, end;
+} MutationBatch;
+
+export typedef struct {
     TestCase *cases;
     TestAssertion *assertions;
     MutationSelection *selections;
     Mutant *mutants;
+    MutationBatch *batches;
+    const char *filter;
     unsigned count, assertion_count, assertion_capacity;
-    unsigned selection_count, mutant_count, site_count;
+    unsigned selection_count, mutant_count, site_count, batch_count, batch_size;
     int mutate;
 } TestSuite;
 
@@ -397,12 +405,13 @@ export typedef struct {
     TestSuite *suite;
     const ModuleOwnership *owners;
     SourceModule *const *modules;
+    unsigned first, end;
 } MutationInput;
 
 export typedef struct {
     const char *target_path, *filter, *runner;
     char **environment;
-    unsigned timeout_ms, min_score;
+    unsigned timeout_ms, min_score, batch_size;
     int list, mutate;
 } TestOptions;
 

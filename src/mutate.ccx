@@ -67,7 +67,8 @@ static int add_candidate(const types::MutationInput *input, const types::Functio
     unsigned char *tests = 0;
     for (i = 0; i < suite->selection_count; ++i) {
         const types::MutationSelection *selection = &suite->selections[i];
-        if ((selection->groups & group) && selects(selection, f, owner)) {
+        if (suite->cases[selection->test].selected &&
+            (selection->groups & group) && selects(selection, f, owner)) {
             if (!tests) {
                 tests = abi::host_resize(0, suite->count);
                 abi::memset(tests, 0, suite->count);
@@ -98,7 +99,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
     unsigned i, f, o;
     for (i = 0; i < suite->selection_count; ++i) {
         const types::MutationSelection *selection = &suite->selections[i];
-        if (selection->symbol[0]) {
+        if (suite->cases[selection->test].selected && selection->symbol[0]) {
             int which = abi::ir_function(module, selection->symbol);
             if (which < 0 || module->functions[which].declared || !input->owners->functions[which] ||
                 input->modules[input->owners->functions[which] - 1] != selection->owner)
@@ -283,6 +284,9 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
 
     function->op = 0;
     function->block = 0;
+    function->def = abi::host_resize(0, old.definitions * sizeof *old.def);
+    function->def_capacity = old.definitions;
+    abi::memcpy(function->def, old.def, old.definitions * sizeof *old.def);
     function->operations = function->blocks = function->op_capacity = function->block_capacity = 0;
     for (i = 0; i < old.blocks; ++i) {
         types::Block *b = abi::ir_append_block(function, old.block[i].loc);
@@ -324,8 +328,6 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
         }
         path.end();
     }
-    abi::host_resize(old.op, 0);
-    abi::host_resize(old.block, 0);
 }
 
 static void declare_runtime(types::Module *module, source::Location loc)
@@ -349,19 +351,79 @@ static void declare_runtime(types::Module *module, source::Location loc)
     abi::strcpy(active->name, "__ccx_test_active");
 }
 
-extern "C" void ir_mutate(types::Module *module, const types::Target *target, void *state)
+typedef struct {
+    unsigned blocks, definitions, operations;
+} MutationBudget;
+
+static MutationBudget added_cost(const types::Mutant *item, int first_at_site)
+{
+    unsigned value = item->group != types::MUT_BRANCH && item->group != types::MUT_RETURN;
+    unsigned inclusive = !abi::strcmp(item->after, "lt-or-equal");
+    return (MutationBudget){2 + (first_at_site ? value : 0),
+                            1 + value + inclusive + (first_at_site ? 2 + value : 0),
+                            3 + value + inclusive + (first_at_site ? 3 + value : 0)};
+}
+
+static int fits_mutant(const types::Function *function, MutationBudget used, MutationBudget cost)
+{
+    return function->blocks + used.blocks + cost.blocks <= types::MAX_BLOCKS &&
+           function->definitions + used.definitions + cost.definitions <= types::MAX_VALUES &&
+           function->operations + used.operations + cost.operations <= types::MAX_IR_OPS;
+}
+
+static void plan_batches(const types::Module *module, types::TestSuite *suite)
+{
+    unsigned first = 0;
+    suite->batches = abi::host_resize(0, suite->mutant_count * sizeof *suite->batches);
+    while (first < suite->mutant_count) {
+        types::MutationBatch *batch = &suite->batches[suite->batch_count++];
+        unsigned end = first, function = types::MAX_FUNCS, site = suite->site_count;
+        MutationBudget used = {0};
+        batch->first = first;
+        while (end < suite->mutant_count && (!suite->batch_size || end - first < suite->batch_size)) {
+            const types::Mutant *item = &suite->mutants[end];
+            MutationBudget cost = added_cost(item, site != item->site);
+            if (function != item->function) {
+                function = item->function;
+                used = (MutationBudget){0};
+            }
+            if (!fits_mutant(&module->functions[function], used, cost))
+                break;
+            used.blocks += cost.blocks;
+            used.definitions += cost.definitions;
+            used.operations += cost.operations;
+            site = item->site;
+            end++;
+        }
+        if (end == first)
+            abi::fail(suite->mutants[first].loc, "IR function has no capacity for a mutation guard",
+                       suite->mutants[first].symbol);
+        batch->end = end;
+        first = end;
+    }
+}
+
+extern "C" void ir_plan_mutations(types::Module *module, const types::Target *target, void *state)
 {
     const types::MutationInput *input = state;
     types::TestSuite *suite = input->suite;
-    unsigned first = 0;
     (void)target;
     find_candidates(module, input);
     if (!suite->mutant_count)
         abi::fail((source::Location){0}, "no eligible mutation candidates", 0);
-    declare_runtime(module, suite->mutants[0].loc);
-    while (first < suite->mutant_count) {
+    plan_batches(module, suite);
+}
+
+extern "C" void ir_mutate(types::Module *module, const types::Target *target, void *state)
+{
+    const types::MutationInput *input = state;
+    const types::TestSuite *suite = input->suite;
+    unsigned first = input->first;
+    (void)target;
+    declare_runtime(module, suite->mutants[first].loc);
+    while (first < input->end) {
         unsigned function = suite->mutants[first].function, end = first + 1;
-        while (end < suite->mutant_count && suite->mutants[end].function == function)
+        while (end < input->end && suite->mutants[end].function == function)
             ++end;
         rewrite_function(&module->functions[function], suite, first, end);
         first = end;

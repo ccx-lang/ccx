@@ -1088,6 +1088,41 @@ impl ModuleBuild {
     }
 }
 
+static void compile_mutation_batches(types::Module *ir, const types::Target *target, types::Code *code,
+                                     types::MutationInput *input)
+{
+    types::IRPass plan = {"mutation plan", abi::ir_plan_mutations, input};
+    types::IRPass apply = {"mutation guards", abi::ir_mutate, input};
+    types::TestSuite *suite = input->suite;
+    unsigned functions = ir->count, globals = ir->global_count, i, j;
+    types::size_t size = functions * sizeof *ir->functions;
+    types::Function *original = abi::host_resize(0, size);
+    abi::memcpy(original, ir->functions, size);
+    abi::ir_process(ir, target, &plan, 1);
+    for (i = 0; i < suite->batch_count; ++i) {
+        types::MutationBatch *batch = &suite->batches[i];
+        input->first = batch->first;
+        input->end = batch->end;
+        abi::ir_process(ir, target, &apply, 1);
+        abi::compile(code, ir, target, 0, 1);
+        batch->object.path = "<mutation batch>";
+        batch->object.bytes = abi::object_image(target, ir, code, 0, &batch->object.size);
+        abi::code_reset(code);
+        for (j = 0; j < functions; ++j)
+            if (ir->functions[j].op != original[j].op)
+                abi::ir_free_function(&ir->functions[j]);
+        for (j = functions; j < ir->count; ++j)
+            abi::ir_free_function(&ir->functions[j]);
+        abi::memcpy(ir->functions, original, size);
+        ir->count = functions;
+        abi::memset(ir->globals + globals, 0, (ir->global_count - globals) * sizeof *ir->globals);
+        ir->global_count = globals;
+    }
+    abi::host_resize(original, 0);
+}
+
+static int test_matches(const char *name, const char *filter);
+
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ObjectImage *objects, types::BuildFormat format, const char *output,
                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
@@ -1148,13 +1183,10 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests ? &owners : 0, cache, format == types::BUILD_HOST_C,
                          coverage, tests);
-    if (tests && tests->mutate) {
-        types::MutationInput input = {tests, &owners, build.order};
-        types::IRPass pass = {"mutation", abi::ir_mutate, &input};
-        abi::ir_process(ir, t, &pass, 1);
-    } else {
-        abi::ir_prepare(ir, t, optimization);
-    }
+    if (tests)
+        for (i = 0; i < tests->count; ++i)
+            tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
+    abi::ir_prepare(ir, t, optimization);
     if (coverage)
         coverage_entry(coverage, ir);
     if (stats->enabled) {
@@ -1167,7 +1199,10 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     if (format == types::BUILD_HOST_C) {
         build.write_host_views(entry, output);
     } else if (format == types::BUILD_OBJECT) {
-        if (objects) {
+        if (tests && tests->mutate) {
+            types::MutationInput input = {tests, &owners, build.order, 0, 0};
+            compile_mutation_batches(ir, t, code, &input);
+        } else if (objects) {
             abi::compile(code, ir, t, 0, 1);
             objects[0].path = build.order[0]->path;
             objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
@@ -1499,7 +1534,7 @@ static int run_tests(const types::TestSuite *suite, const types::TestOptions *op
         const types::TestCase *test = &suite->cases[i];
         HostText message = {0};
         TestOutcome result;
-        if (!test_matches(test->name, options->filter))
+        if (!test->selected)
             continue;
         ++ran;
         if (options->list) {
@@ -1529,13 +1564,25 @@ static int reached(const unsigned char *report, unsigned site)
     return test_word(report + 4 * (site + 1)) == 1;
 }
 
-static int run_mutants(const types::TestSuite *suite, const types::TestOptions *options,
-                        const char *directory, char *program, unsigned char *const *baseline)
+typedef struct {
+    unsigned killed, survived, uncovered, errors;
+    unsigned sites, reached_sites, previous_site;
+    int previous_reached;
+    HostText report;
+} MutationSummary;
+
+static void mutation_message(MutationSummary *summary, const HostText *message)
 {
-    unsigned i, j, killed = 0, survived = 0, uncovered = 0, errors = 0;
-    unsigned count, score;
-    HostText summary = {0};
-    for (i = 0; i < suite->mutant_count; ++i) {
+    abi::host_test_message(message->data, message->size);
+    summary->report.append(message->data, message->size);
+}
+
+static void run_mutants(const types::TestSuite *suite, const types::TestOptions *options,
+                        const char *directory, char *program, unsigned char *const *baseline,
+                        const types::MutationBatch *batch, MutationSummary *summary)
+{
+    unsigned i, j;
+    for (i = batch->first; i < batch->end; ++i) {
         const types::Mutant *mutant = &suite->mutants[i];
         int selected = 0, run = 0, caught = 0, failed = 0;
         const char *killer = 0;
@@ -1557,7 +1604,7 @@ static int run_mutants(const types::TestSuite *suite, const types::TestOptions *
                 if (!result.status)
                     test_literal(&message, " (mutation site was not reached)");
                 describe_test_status(&message, suite, &result);
-                abi::host_test_message(message.data, message.size);
+                mutation_message(summary, &message);
                 abi::host_resize(message.data, 0);
             } else if (result.failure) {
                 caught = 1;
@@ -1568,14 +1615,23 @@ static int run_mutants(const types::TestSuite *suite, const types::TestOptions *
         }
         if (!selected)
             continue;
+        if (!summary->sites || summary->previous_site != mutant->site) {
+            summary->sites++;
+            summary->reached_sites += run;
+            summary->previous_site = mutant->site;
+            summary->previous_reached = run;
+        } else if (run && !summary->previous_reached) {
+            summary->reached_sites++;
+            summary->previous_reached = 1;
+        }
         if (failed)
-            errors++;
+            summary->errors++;
         else if (caught)
-            killed++;
+            summary->killed++;
         else if (run)
-            survived++;
+            summary->survived++;
         else
-            uncovered++;
+            summary->uncovered++;
         test_literal(&row, failed ? "ERROR " : caught ? "KILLED " : run ? "SURVIVED " : "UNCOVERED ");
         row.decimal(i + 1);
         test_literal(&row, " ");
@@ -1595,27 +1651,97 @@ static int run_mutants(const types::TestSuite *suite, const types::TestOptions *
             test_literal(&row, killer);
         }
         test_literal(&row, "\n");
-        abi::host_test_message(row.data, row.size);
+        mutation_message(summary, &row);
         abi::host_resize(row.data, 0);
     }
-    count = killed + survived + uncovered;
-    if (!count && !errors)
+}
+
+static int mutation_score(MutationSummary *result, unsigned minimum)
+{
+    unsigned count = result->killed + result->survived + result->uncovered;
+    unsigned score;
+    HostText summary = {0};
+    if (!count && !result->errors)
         abi::fail((source::Location){0}, "the selected tests have no mutation candidates", 0);
-    score = count ? (100 * killed) / count : 0;
+    score = count ? (100 * result->killed) / count : 0;
     test_literal(&summary, "Mutation score: ");
     summary.decimal(score);
     test_literal(&summary, "% (");
-    summary.decimal(killed);
+    summary.decimal(result->killed);
     test_literal(&summary, " killed, ");
-    summary.decimal(survived);
+    summary.decimal(result->survived);
     test_literal(&summary, " survived, ");
-    summary.decimal(uncovered);
+    summary.decimal(result->uncovered);
     test_literal(&summary, " uncovered, ");
-    summary.decimal(errors);
+    summary.decimal(result->errors);
     test_literal(&summary, " errors)\n");
-    abi::host_test_message(summary.data, summary.size);
+    test_literal(&summary, "Mutation sites reached: ");
+    summary.decimal(result->reached_sites);
+    test_literal(&summary, "/");
+    summary.decimal(result->sites);
+    test_literal(&summary, "\n");
+    mutation_message(result, &summary);
     abi::host_resize(summary.data, 0);
-    return errors || score < options->min_score;
+    return result->errors || score < minimum;
+}
+
+static void link_test_program(char *program, const types::Target *target, types::Module *module,
+                              types::Code *code, types::ObjectImage objects[2])
+{
+    abi::object_link_images(program, target, module, code, objects, 2);
+    abi::code_reset(code);
+    abi::ir_free_module(module);
+}
+
+static int run_mutation_batches(const char *directory, const types::Target *target, types::Module *module,
+                                types::Code *code, const types::TestSuite *suite, const types::TestOptions *options,
+                                types::ObjectImage objects[2])
+{
+    unsigned char **baseline = abi::host_resize(0, suite->count * sizeof *baseline);
+    MutationSummary summary = {0};
+    unsigned i, j;
+    int status = 0;
+    HostText count = {0}, report = {0};
+    test_literal(&count, "Mutation binaries: ");
+    count.decimal(suite->batch_count);
+    test_literal(&count, "\n");
+    mutation_message(&summary, &count);
+    abi::host_resize(count.data, 0);
+    for (i = 0; i < suite->batch_count && !status; ++i) {
+        const types::MutationBatch *batch = &suite->batches[i];
+        HostText folder = {0}, program = {0};
+        test_literal(&folder, directory);
+        if (suite->batch_count > 1) {
+            test_literal(&folder, "/batch-");
+            folder.decimal(i + 1);
+        }
+        folder.append("", 1);
+        if (suite->batch_count > 1)
+            abi::host_cache_directory(folder.data);
+        test_literal(&program, folder.data);
+        test_literal(&program, "/suite");
+        program.append("", 1);
+        objects[0] = batch->object;
+        link_test_program(program.data, target, module, code, objects);
+        abi::memset(baseline, 0, suite->count * sizeof *baseline);
+        status = run_tests(suite, options, folder.data, program.data, baseline);
+        if (!status)
+            run_mutants(suite, options, folder.data, program.data, baseline, batch, &summary);
+        for (j = 0; j < suite->count; ++j)
+            abi::host_resize(baseline[j], 0);
+        abi::host_resize(folder.data, 0);
+        abi::host_resize(program.data, 0);
+    }
+    abi::host_resize(baseline, 0);
+    if (!status)
+        status = mutation_score(&summary, options->min_score);
+    test_literal(&report, directory);
+    test_literal(&report, "/mutation.log");
+    report.append("", 1);
+    abi::host_write(report.data, summary.report.data, summary.report.size, 0);
+    abi::host_resize(report.data, 0);
+    abi::host_resize(summary.report.data, 0);
+    return status;
 }
 
 extern "C" int build_tests(const char *manifest, types::Target *target, types::Module *module,
@@ -1630,10 +1756,11 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     char directory[] = "build/test/run-XXXXXX", program[sizeof directory + sizeof "/suite"];
     char *text = abi::host_read(manifest), *description;
     const char *target_path;
-    unsigned char **baseline = 0;
     unsigned i;
     int status;
     suite.mutate = options->mutate && !options->list;
+    suite.batch_size = options->batch_size;
+    suite.filter = options->filter;
     config.read(text, manifest);
     if (!config.test_count || config.source_count)
         abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
@@ -1647,38 +1774,34 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
                     0, &cache, &stats, 0, types::OPT_NONE, &suite);
     if (!suite.count)
         abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", 0);
-    if (!options->list) {
+    if (options->list) {
+        status = run_tests(&suite, options, directory, program, 0);
+    } else {
         abi::host_cache_directory("build");
         abi::host_cache_directory("build/test");
         abi::host_test_directory(directory);
-        abi::strcpy(program, directory);
-        abi::strcat(program, "/suite");
-        objects[1] = test_runtime(target, module, code, &suite);
-        abi::object_link_images(program, target, module, code, objects, 2);
-        abi::code_reset(code);
-        abi::ir_free_module(module);
-        abi::host_resize(objects[0].bytes, 0);
-        abi::host_resize(objects[1].bytes, 0);
         test_message("Tests: ");
         test_message(directory);
         test_message("\n");
+        objects[1] = test_runtime(target, module, code, &suite);
+        if (suite.mutate) {
+            status = run_mutation_batches(directory, target, module, code, &suite, options, objects);
+        } else {
+            abi::strcpy(program, directory);
+            abi::strcat(program, "/suite");
+            link_test_program(program, target, module, code, objects);
+            status = run_tests(&suite, options, directory, program, 0);
+            abi::host_resize(objects[0].bytes, 0);
+        }
+        abi::host_resize(objects[1].bytes, 0);
     }
-    if (suite.mutate) {
-        baseline = abi::host_resize(0, suite.count * sizeof *baseline);
-        abi::memset(baseline, 0, suite.count * sizeof *baseline);
-    }
-    status = run_tests(&suite, options, directory, program, baseline);
-    if (suite.mutate) {
-        if (!status)
-            status = run_mutants(&suite, options, directory, program, baseline);
-        for (i = 0; i < suite.count; ++i)
-            abi::host_resize(baseline[i], 0);
-        abi::host_resize(baseline, 0);
-        for (i = 0; i < suite.mutant_count; ++i)
-            abi::host_resize(suite.mutants[i].tests, 0);
-        abi::host_resize(suite.mutants, 0);
-        abi::host_resize(suite.selections, 0);
-    }
+    for (i = 0; i < suite.batch_count; ++i)
+        abi::host_resize(suite.batches[i].object.bytes, 0);
+    for (i = 0; i < suite.mutant_count; ++i)
+        abi::host_resize(suite.mutants[i].tests, 0);
+    abi::host_resize(suite.batches, 0);
+    abi::host_resize(suite.mutants, 0);
+    abi::host_resize(suite.selections, 0);
     for (i = 0; i < suite.assertion_count; ++i)
         abi::host_resize(suite.assertions[i].expression, 0);
     abi::host_resize(suite.assertions, 0);

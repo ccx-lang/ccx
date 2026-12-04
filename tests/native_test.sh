@@ -26,7 +26,20 @@ run_tests() {
 }
 
 run_tests tests/native/bytes.build
-run_tests tests/native/bytes.build --mutate --min-mutation-score=75
+result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
+case "$result" in
+    *"Mutation binaries: 1"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
+esac
+result=$(run_tests tests/native/bytes.build --mutate --mutation-batch-size=2 --min-mutation-score=75)
+case "$result" in
+    *"Mutation binaries: 2"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
+esac
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+test -f "$report/mutation.log"
+test -x "$report/batch-1/suite"
+test -x "$report/batch-2/suite"
 work=$(mktemp -d)
 trap 'rm -f "$work/suite.ccx" "$work/suite.build"; rmdir "$work"' EXIT
 cat > "$work/suite.ccx" <<'SOURCE'
@@ -124,3 +137,19 @@ status=0
 run_tests "$work/suite.build" --filter=detects_mutations --mutate --min-mutation-score=34 > /dev/null || status=$?
 test "$status" -eq 1
 run_tests "$work/suite.build" --filter=detects_control_mutations --mutate --min-mutation-score=100
+
+{
+    printf '%s\n' 'static int many_sites(int value) {'
+    site=0
+    while [ "$site" -lt 90 ]; do
+        printf '%s\n' '    value += 1;'
+        site=$((site + 1))
+    done
+    printf '%s\n' '    return value;' '}' '#test' '#mutate[many_sites, arithmetic]' \
+        'void fits_multiple_batches(void) { assert(many_sites(0) == 90); }'
+} >> "$work/suite.ccx"
+result=$(run_tests "$work/suite.build" --filter=fits_multiple_batches --mutate --min-mutation-score=100)
+case "$result" in
+    *"Mutation binaries: 2"*"Mutation score: 100% (90 killed, 0 survived, 0 uncovered, 0 errors)"*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
+esac

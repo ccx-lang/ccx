@@ -293,4 +293,4 @@ void compares_different_bytes(void) {
 }
 ```
 
-`ccx test MANIFEST --mutate` 自动枚举候选并把选择开关编入测试程序。它先执行原逻辑，再以独立进程验证各变异。报告区分检出、存活、未到达和运行错误。`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](tests/native/bytes.ccx) · [变异测试设计](TESTING_PLAN.md)
+`ccx test MANIFEST --mutate` 自动枚举候选并把选择开关编入测试程序。它先执行原逻辑，再以独立进程验证各变异。结果区分检出、存活、未到达和运行错误，并记录在命令输出及 `build/test/run-*/mutation.log`。IR 的块数、操作数或 SSA 定义达到容量前会自动拆批。`--mutation-batch-size=N` 可设置每个测试二进制包含的变异数上限，`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](tests/native/bytes.ccx) · [变异测试设计](TESTING_PLAN.md)
