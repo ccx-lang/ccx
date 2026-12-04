@@ -73,6 +73,16 @@ import runtime.linux as platform;
 
 三个目标当前共用 Linux 运行时代码。先迁移 syscall 编号和 `char` 布局，保留目标包已有的系统调用入口编码规则。平台实现出现实际分歧时使用 `#config` 选择相应模块。[Linux 运行时](runtime/linux.c) · [目标包](targets/)
 
+## 过渡种子记录
+
+使用源码提交 `8330b1f` 的 [自举清单](bootstrap.ccx) 和该版本的目标描述构建过渡种子。宿主版用 `make CC=clang CFLAGS="-O2 -Werror"` 构建，再用 `ccx build bootstrap.ccx --target-file=targets/<目标>.target -o <种子>` 生成静态种子。三个种子均已用于重建支持模块的编译器。
+
+| 目标描述 | 过渡种子 SHA-256 |
+| --- | --- |
+| `riscv64-linux-lp64` | `0170ff3eb0f9da7335c123af2d99a44311237e5834458b6d8224eca6af050dc7` |
+| `aarch64-linux-lp64` | `ef426af926ae1afc160a42c04dfa31fed7ac99d5758ea6f5a72f36aab6139f12` |
+| `x86-64-linux-lp64` | `d782c15577c0ca4404ade6df4ead8c33df011b469b08a03a5d0554593269886b` |
+
 ## 实施与独立验收
 
 | 顺序 | 实施 | 通过条件 |

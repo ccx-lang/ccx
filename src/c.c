@@ -3067,6 +3067,8 @@ static void external(Frontend *c)
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1;
     CType base, type;
     c->exporting = c->unit && take(c->p, "export");
+    if (c->unit && is(c, "#"))
+        fail(loc, "module directives belong before the declarations in the import list", NULL);
     if (is(c, "_Static_assert")) {
         if (c->exporting)
             fail(loc, "static assertion cannot be exported", NULL);
@@ -3302,12 +3304,48 @@ void c_parse(Module *m, const Target *t, Parser *p)
     host_resize(c, 0);
 }
 
+static void target_constant(Frontend *c, const char *name, int value)
+{
+    Local constant = {0};
+    strcpy(constant.name, name);
+    constant.object = rvalue(scalar(c, C_INT), integer((Location){0}, value));
+    constant.global_index = -1;
+    export_name(c, &constant);
+}
+
+static void add_target_modules(Frontend *c, SourceModule *const *order, unsigned count)
+{
+    int layout_added = 0, linux_added = 0;
+    unsigned i, j;
+    c->exporting = 1;
+    for (i = 0; i < count; ++i) {
+        for (j = 0; j < order[i]->import_count; ++j) {
+            const SourceModule *module = order[i]->imports[j].module;
+            c->unit = module;
+            if (module->kind == MODULE_TARGET_LAYOUT && !layout_added) {
+                target_constant(c, "CHAR_BIT", 8);
+                target_constant(c, "CHAR_MIN", c->target->char_signed ? -128 : 0);
+                target_constant(c, "CHAR_MAX", c->target->char_signed ? 127 : 255);
+                layout_added = 1;
+            } else if (module->kind == MODULE_TARGET_LINUX && !linux_added) {
+                unsigned k;
+                for (k = 0; k < c->target->syscall_count; ++k)
+                    target_constant(c, c->target->syscall_names[k], (int)c->target->syscall_numbers[k]);
+                linux_added = 1;
+            }
+        }
+    }
+    c->unit = NULL;
+    c->exporting = 0;
+}
+
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
                      const SourceModule *entry)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
     c->entry = entry;
+    add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
         c->unit = order[i];
         parse_unit(c, &order[i]->body);

@@ -9,6 +9,7 @@
 #define MAX_RULES 128
 #define MAX_RULE_STEPS 8
 #define MAX_TARGET_DEFINES 16
+#define MAX_TARGET_SYSCALLS 32
 #define MAX_FIELDS 16
 #define MAX_OPERANDS 4
 #define MAX_REG_ARGS 16
@@ -90,6 +91,7 @@ typedef struct {
 
 typedef struct {
     char name[NAME_SIZE];
+    char os[NAME_SIZE], arch[NAME_SIZE], abi[NAME_SIZE];
     unsigned machine, flags, call_reloc, text_align;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
     unsigned call_field, address_field;
@@ -101,7 +103,9 @@ typedef struct {
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
-    unsigned instruction_count, rule_count, define_count;
+    unsigned instruction_count, rule_count, define_count, syscall_count;
+    char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
+    unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
     char define_names[MAX_TARGET_DEFINES][NAME_SIZE];
     char define_values[MAX_TARGET_DEFINES][NAME_SIZE];
     Instruction instructions[MAX_INSNS];
@@ -280,6 +284,7 @@ void ir_free_module(Module *m);
 void ir_data_relocation(Module *m, Location loc, const char *object, unsigned offset, const char *symbol);
 void ir_write(const char *path, const Module *m);
 typedef struct SourceModule SourceModule;
+typedef enum { MODULE_SOURCE, MODULE_TARGET_LAYOUT, MODULE_TARGET_LINUX } ModuleKind;
 
 typedef struct {
     SourceModule *module;
@@ -294,6 +299,7 @@ struct SourceModule {
     Parser body;
     SourceImport *imports;
     unsigned import_count;
+    ModuleKind kind;
     int visit;
 };
 

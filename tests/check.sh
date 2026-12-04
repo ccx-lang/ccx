@@ -16,6 +16,24 @@ printf 'source %s\n' "$tmp/legacy.c" >> "$tmp/mixed.ccx"
 "$ccx" build "$tmp/mixed.ccx" -o "$tmp/modules"
 "$ccx" build "$tmp/reordered.ccx" -o "$tmp/modules_reordered"
 cmp "$tmp/modules" "$tmp/modules_reordered"
+"$ccx" build tests/modules/platform_build.ccx -o "$tmp/modules_platform"
+sed "s|tests/modules/platform_x86.ccx|$tmp/disabled-source.ccx|" tests/modules/platform_build.ccx > "$tmp/disabled.ccx"
+"$ccx" build "$tmp/disabled.ccx" -o "$tmp/modules_disabled"
+cmp "$tmp/modules_platform" "$tmp/modules_disabled"
+
+sed 's/target.os/target.typo/g' tests/modules/platform.ccx > "$tmp/bad_platform.ccx"
+sed "s|tests/modules/platform.ccx|$tmp/bad_platform.ccx|" tests/modules/platform_build.ccx > "$tmp/bad_platform_build.ccx"
+if "$ccx" build "$tmp/bad_platform_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'unknown target configuration key: typo' "$tmp/error"
+sed 's/#config\[/#unrecognized[/' tests/modules/platform.ccx > "$tmp/bad_platform.ccx"
+if "$ccx" build "$tmp/bad_platform_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'unknown module directive' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 
 sed 's/util.counter as counter/missing as counter/' tests/modules/main.ccx > "$tmp/bad_module.ccx"
 sed "s|tests/modules/main.ccx|$tmp/bad_module.ccx|" tests/modules/build.ccx > "$tmp/bad_build.ccx"
@@ -894,6 +912,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     esac
     "$ccx" target check "targets/$profile.target"
     "$ccx" build "$tmp/mixed.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_modules"
+    "$ccx" build tests/modules/platform_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_platform"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
@@ -958,6 +977,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/volatile"
     run_target "$tmp/memory_alignment"
     run_target "$tmp/modules"
+    run_target "$tmp/modules_platform"
     run_target "$tmp/goto"
     run_target "$tmp/block_static"
     run_target "$tmp/block_static_from_ir"
@@ -984,7 +1004,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules goto aggregate main_args manifest linked; do
+        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-enum { MAX_INCLUDES = 64, MAX_IMPORTS = 64 };
+enum { MAX_INCLUDES = 64, MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
 
 typedef struct {
     const char *target, *output, *entry;
@@ -72,6 +72,8 @@ static void add_module(Manifest *m, char *value, Location loc)
         ++path;
     if (!*path)
         fail(loc, "missing module source path", value);
+    if (!strncmp(value, "target.", 7))
+        fail(loc, "module name reserved for target declarations", value);
     if (find_module(m, value))
         fail(loc, "duplicate module in manifest", value);
     if (m->module_count == MAX_FUNCS)
@@ -142,7 +144,90 @@ static void read_manifest(Manifest *m, char *text, const char *path)
         fail((Location){path, 0, 0}, "manifest requires at least one source", NULL);
 }
 
-static void read_module(const Manifest *m, SourceModule *unit)
+static int config_expression(Parser *p, const Target *target, unsigned depth);
+
+static int config_predicate(Parser *p, const Target *target, unsigned depth)
+{
+    char key[NAME_SIZE];
+    const char *property;
+    Location loc = p->loc;
+    int match, negate;
+    if (depth == MAX_CONFIG_DEPTH)
+        fail(loc, "module configuration nesting limit reached", NULL);
+    if (take(p, "!"))
+        return !config_predicate(p, target, depth + 1);
+    if (take(p, "(")) {
+        match = config_expression(p, target, depth + 1);
+        expect(p, ")");
+        return match;
+    }
+    expect(p, "target");
+    expect(p, ".");
+    name(p, key);
+    if (!strcmp(key, "os"))
+        property = target->os;
+    else if (!strcmp(key, "arch"))
+        property = target->arch;
+    else if (!strcmp(key, "abi"))
+        property = target->abi;
+    else
+        fail(loc, "unknown target configuration key", key);
+    if (!*property)
+        fail(loc, "target configuration key is unset", key);
+    negate = take(p, "!=");
+    if (!negate)
+        expect(p, "==");
+    if (strcmp(p->text, "\""))
+        fail(p->loc, "configuration requires a string value", NULL);
+    match = strlen(property) == p->token_size - 2 &&
+            !memcmp(p->token_start + 1, property, p->token_size - 2);
+    next(p);
+    return match != negate;
+}
+
+static int config_and(Parser *p, const Target *target, unsigned depth)
+{
+    int value = config_predicate(p, target, depth);
+    while (take(p, "&&")) {
+        int operand = config_predicate(p, target, depth);
+        value = value && operand;
+    }
+    return value;
+}
+
+static int config_expression(Parser *p, const Target *target, unsigned depth)
+{
+    int value = config_and(p, target, depth);
+    while (take(p, "||")) {
+        int operand = config_and(p, target, depth);
+        value = value || operand;
+    }
+    return value;
+}
+
+static int import_config(Parser *p, const Target *target)
+{
+    Location loc = p->loc;
+    const char *start = p->token_start - (loc.column - 1);
+    int enabled;
+    for (; start != p->token_start; ++start)
+        if (!horizontal_space(*start))
+            fail(loc, "module configuration must begin a line", NULL);
+    expect(p, "#");
+    if (!take(p, "config"))
+        fail(p->loc, "unknown module directive, use import for module dependencies", p->text);
+    expect(p, "[");
+    enabled = config_expression(p, target, 0);
+    if (p->loc.line != loc.line)
+        fail(loc, "configuration must occupy one line", NULL);
+    expect(p, "]");
+    if (p->loc.line == loc.line)
+        fail(loc, "configuration must occupy its own line", NULL);
+    return enabled;
+}
+
+static void read_module(const Manifest *m, const Target *target, SourceModule *unit,
+                        SourceModule *builtins)
 {
     CSource source = {0};
     Parser *p = &unit->body;
@@ -155,17 +240,25 @@ static void read_module(const Manifest *m, SourceModule *unit)
     if (strcmp(unit->name, id))
         fail(p->loc, "module declaration does not match manifest", id);
     expect(p, ";");
-    while (take(p, "import")) {
+    while (!strcmp(p->text, "import") || !strcmp(p->text, "#")) {
         SourceImport import;
         unsigned i;
+        int enabled = strcmp(p->text, "#") || import_config(p, target);
         import.loc = p->loc;
+        expect(p, "import");
         read_module_name(p, id);
-        import.module = find_module(m, id);
-        if (!import.module)
-            fail(import.loc, "unknown imported module", id);
         expect(p, "as");
         name(p, import.alias);
         expect(p, ";");
+        if (!enabled)
+            continue;
+        import.module = find_module(m, id);
+        if (!import.module && !strcmp(id, builtins[0].name))
+            import.module = &builtins[0];
+        if (!import.module && !strcmp(id, builtins[1].name) && !strcmp(target->os, "linux"))
+            import.module = &builtins[1];
+        if (!import.module)
+            fail(import.loc, "unknown imported module", id);
         for (i = 0; i < unit->import_count; ++i)
             if (!strcmp(unit->imports[i].alias, import.alias))
                 fail(import.loc, "duplicate import alias", import.alias);
@@ -176,47 +269,65 @@ static void read_module(const Manifest *m, SourceModule *unit)
     }
 }
 
-static void visit_module(SourceModule *unit, Location loc, SourceModule **order, unsigned *count)
+typedef struct {
+    const Manifest *manifest;
+    const Target *target;
+    SourceModule builtins[2];
+    SourceModule *order[MAX_FUNCS];
+    unsigned count;
+} ModuleBuild;
+
+static void visit_module(ModuleBuild *build, SourceModule *unit, Location loc)
 {
     unsigned i;
-    if (unit->visit == 2)
+    if (unit->visit == 2 || unit->kind != MODULE_SOURCE)
         return;
     if (unit->visit == 1)
         fail(loc, "module import cycle reaches", unit->name);
     unit->visit = 1;
+    read_module(build->manifest, build->target, unit, build->builtins);
     for (i = 0; i < unit->import_count; ++i) {
         const SourceImport *import = &unit->imports[i];
-        visit_module(import->module, import->loc, order, count);
+        visit_module(build, import->module, import->loc);
     }
     unit->visit = 2;
-    order[(*count)++] = unit;
+    build->order[build->count++] = unit;
 }
 
 static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code *code, ElfImage *object)
 {
-    SourceModule *order[MAX_FUNCS], *sorted[MAX_FUNCS], *entry = NULL;
-    unsigned i, count = 0;
+    SourceModule *entry = NULL;
+    ModuleBuild build = {0};
+    unsigned i;
+    build.manifest = m;
+    build.target = t;
+    strcpy(build.builtins[0].name, "target.layout");
+    build.builtins[0].kind = MODULE_TARGET_LAYOUT;
+    strcpy(build.builtins[1].name, "target.linux");
+    build.builtins[1].kind = MODULE_TARGET_LINUX;
     if (m->entry) {
         entry = find_module(m, m->entry);
         if (!entry)
             fail((Location){0}, "unknown entry module", m->entry);
-    }
-    for (i = 0; i < m->module_count; ++i) {
-        SourceModule *unit = &m->modules[i];
-        unsigned at = i;
-        read_module(m, unit);
-        while (at && strcmp(sorted[at - 1]->name, unit->name) > 0) {
-            sorted[at] = sorted[at - 1];
-            --at;
+        visit_module(&build, entry, (Location){entry->path, 1, 1});
+    } else {
+        SourceModule *sorted[MAX_FUNCS];
+        for (i = 0; i < m->module_count; ++i) {
+            SourceModule *unit = &m->modules[i];
+            unsigned at = i;
+            while (at && strcmp(sorted[at - 1]->name, unit->name) > 0) {
+                sorted[at] = sorted[at - 1];
+                --at;
+            }
+            sorted[at] = unit;
         }
-        sorted[at] = unit;
+        for (i = 0; i < m->module_count; ++i)
+            visit_module(&build, sorted[i], (Location){sorted[i]->path, 1, 1});
     }
-    for (i = 0; i < m->module_count; ++i)
-        visit_module(sorted[i], (Location){sorted[i]->path, 1, 1}, order, &count);
-    c_parse_modules(ir, t, order, count, entry);
+    c_parse_modules(ir, t, build.order, build.count, entry);
     ir_validate(ir);
     compile(code, ir, t, 0, 1);
-    object->path = sorted[0]->path;
+    object->path = build.order[0]->path;
     object->bytes = elf_image(t, ir, code, 0, &object->size);
     code_reset(code);
     ir_free_module(ir);

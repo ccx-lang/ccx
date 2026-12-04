@@ -1,0 +1,25 @@
+module app.platform;
+
+import target.linux as linux;
+import target.layout as layout;
+
+#config[target.os == "linux" && target.arch == "x86_64"]
+import platform.x86 as selected;
+
+#config[target.os == "linux" && (target.arch == "riscv64" || target.arch == "aarch64")]
+import platform.generic as selected;
+
+#config[!(target.os == "linux")]
+import platform.absent as absent;
+
+_Static_assert(linux::SYS_WRITE == selected::expected_write, "syscall number");
+_Static_assert(layout::CHAR_MIN == selected::expected_char_min, "char minimum");
+_Static_assert(layout::CHAR_BIT == 8, "char width");
+
+int main(void)
+{
+    char probe = -1;
+    if (probe < layout::CHAR_MIN || probe > layout::CHAR_MAX)
+        return 1;
+    return selected::status();
+}

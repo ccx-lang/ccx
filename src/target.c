@@ -202,6 +202,12 @@ void target_parse(Target *t, Parser *p)
     expect(p, "endian");
     expect(p, "little");
     expect(p, ";");
+    if (take(p, "platform")) {
+        name(p, t->os);
+        name(p, t->arch);
+        name(p, t->abi);
+        expect(p, ";");
+    }
     expect(p, "elf");
     t->machine = bounded(p, UINT16_MAX);
     t->flags = bounded(p, UINT32_MAX);
@@ -371,6 +377,19 @@ void target_parse(Target *t, Parser *p)
     }
     if (take(p, "memory.unaligned")) {
         t->unaligned_memory = 1;
+        expect(p, ";");
+    }
+    while (take(p, "syscall")) {
+        unsigned index = t->syscall_count++;
+        if (index == MAX_TARGET_SYSCALLS)
+            fail(p->loc, "too many target system calls", t->name);
+        name(p, t->syscall_names[index]);
+        if (strcmp(t->os, "linux"))
+            fail(p->loc, "system call declarations require a Linux platform", t->name);
+        for (i = 0; i < index; ++i)
+            if (!strcmp(t->syscall_names[i], t->syscall_names[index]))
+                fail(p->loc, "duplicate target system call", t->syscall_names[index]);
+        t->syscall_numbers[index] = bounded(p, INT32_MAX);
         expect(p, ";");
     }
     while (take(p, "define")) {

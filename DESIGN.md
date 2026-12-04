@@ -265,6 +265,8 @@ ccx build bootstrap.manifest
 
 模块成员函数可省略接收者参数，在体内通过 `self` 访问对象。尾置 `const` 对应指向只读对象的接收者。可运行 [两模块示例](tests/modules/build.ccx) 验证这条路径，后续迁移与自举验收见 [自身迭代计划](EVOLUTION.md)。
 
+目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。设置 `entry` 时，构建从该模块发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。
+
 ## 开发门禁
 
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov` 和 `llvm-profdata` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
