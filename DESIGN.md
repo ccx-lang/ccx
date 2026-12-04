@@ -190,7 +190,7 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
   --target x86-64-macos-lp64
 ```
 
-自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。签名、动态依赖及两代语义回归作为独立验收运行。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
+自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。签名、动态依赖及两代语义回归作为独立验收运行，回归包括原生单元测试。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
 
 ## 编译与验收
 
@@ -287,7 +287,9 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |
 | 宿主版源码变异 | 单独重编译四个预定义变异，单元测试分别识别整数边界、立即数上限、数据对齐和字节比较方向错误。 |
 
-每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
+每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁、`tests/native_test.sh` 和 `make coverage-native` 各自只保留最新的 `CCX_KEEP_REPORTS` 份报告目录，默认 10 份。`make clean-reports` 删除全部报告，直接运行 `ccx test` 产生的 `build/test/run-*` 也由它清理。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
+
+门禁开始时按 `git add -A` 的范围计算被测内容的 git tree。通过且运行期间内容未变时，把该 tree 记录到 Git 公共目录的 `ccx-quality/` 中，同一仓库的各工作树共享这些记录。`tools/hooks/pre-commit` 拒绝暂存内容没有通过记录的提交，用 `git config core.hooksPath tools/hooks` 启用。只提交部分改动时，应让门禁检查的内容与暂存内容一致。[提交钩子](tools/hooks/pre-commit)
 
 ### 用 QEMU 运行 Linux 目标测试
 

@@ -159,3 +159,4 @@ case "$result" in
     *"Mutation binaries: 2"*"Mutation score: 100% (90 killed, 0 survived, 0 uncovered, 0 errors)"*) ;;
     *) printf '%s\n' "$result" >&2; exit 1 ;;
 esac
+prune_reports build/test 'run-*'

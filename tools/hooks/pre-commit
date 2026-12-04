@@ -1,0 +1,16 @@
+#!/bin/sh
+# Refuse a commit whose staged tree has not passed `make quality`.
+# Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
+set -eu
+tree=$(git write-tree)
+records=$(git rev-parse --git-common-dir)/ccx-quality
+if [ -f "$records/$tree" ]; then
+    exit 0
+fi
+cat >&2 <<MESSAGE
+pre-commit: the staged tree $tree has not passed make quality.
+Run make quality on exactly the content to commit: stage everything the gate saw,
+or set aside unrelated changes before running it. Passing trees are recorded in
+$records.
+MESSAGE
+exit 1

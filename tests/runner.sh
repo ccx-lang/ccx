@@ -66,3 +66,12 @@ find_macos_runner()
     skip_check "macos-$1" "macOS $1 executables were not run on this host"
     return 1
 }
+
+# Keeps the newest CCX_KEEP_REPORTS (default 10) report directories matching DIRECTORY/PATTERN.
+prune_reports()
+{
+    keep=${CCX_KEEP_REPORTS:-10}
+    ls -1dt "$1"/$2 2>/dev/null | tail -n +"$((keep + 1))" | while IFS= read -r old; do
+        rm -rf "$old"
+    done
+}

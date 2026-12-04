@@ -20,8 +20,10 @@ if [ -z "$runner" ] && { [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != "$mach
     exit 2
 fi
 
+. tests/runner.sh
 mkdir -p build/native-quality
 report=$(mktemp -d build/native-quality/run.XXXXXX)
+prune_reports build/native-quality 'run.*'
 printf 'Reports: %s\n' "$report"
 mkdir "$report/profiles"
 seed_runner=${COVERAGE_SEED_RUNNER:-}

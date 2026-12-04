@@ -24,7 +24,7 @@ HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	04c7481dcb914028ac95e086691cb28d3a671728
 HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
-.PHONY: all check quality coverage-native clean
+.PHONY: all check quality coverage-native clean clean-reports
 .PRECIOUS: build/%.c.deps.h
 all: ccx
 
@@ -32,8 +32,14 @@ build/host-view-seed: Makefile
 	@mkdir -p build
 	+@set -eu; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT HUP INT TERM; \
 		previous=; for revision in $(HOST_VIEW_REVISIONS); do \
+			if ! git cat-file -e "$$revision^{commit}" 2>/dev/null; then \
+				echo "host view seed: pinned revision $$revision is not in this repository;" \
+					"use a full clone or set HOST_VIEW_CCX to a host view tool" >&2; \
+				exit 1; \
+			fi; \
 			seed="$$work/$$revision"; mkdir -p "$$seed"; \
-			git archive "$$revision" | tar -x -C "$$seed"; \
+			git archive -o "$$work/$$revision.tar" "$$revision"; \
+			tar -x -f "$$work/$$revision.tar" -C "$$seed"; \
 			$(MAKE) -C "$$seed" CC="$(CC)" CFLAGS=-O2 HOST_VIEW_CCX="$$previous" ccx; \
 			previous="$$seed/ccx"; \
 		done; cp "$$previous" "$@.tmp"; mv -f "$@.tmp" "$@"
@@ -79,3 +85,7 @@ coverage-native:
 
 clean:
 	rm -f ccx build/unit $(HOST_VIEWS) $(addsuffix .deps.h,$(HOST_VIEWS)) build/host-view-seed
+
+# Remove gate, native test and native coverage reports. Each run keeps only recent ones already.
+clean-reports:
+	rm -rf build/quality build/test build/native-quality

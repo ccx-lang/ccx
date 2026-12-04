@@ -89,6 +89,18 @@ def source_inputs(target):
             yield target.with_name(tokens[1].rstrip(";") + ".target")
 
 
+def git_state():
+    """Describe the checked-out commit and any local changes, or None outside git."""
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+                                         stderr=subprocess.DEVNULL).strip()
+        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"],
+                                          cwd=ROOT, text=True, stderr=subprocess.DEVNULL).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return commit, changes
+
+
 def check_cpu(path, profile):
     with path.open("rb") as binary:
         header = binary.read(8)
@@ -107,6 +119,15 @@ def verify(seed, output, profile, optimization):
         log.write(f"{platform.platform()}\n")
         log.write(f"seed {hashlib.sha256(seed.read_bytes()).hexdigest()} {seed}\n")
         log.write(f"target {profile}\n")
+        log.write(f"options {shlex.join(options) or '-O0 (default)'}\n")
+        state = git_state()
+        if state is None:
+            log.write("commit unavailable: not a git checkout\n")
+        else:
+            commit, changes = state
+            log.write(f"commit {commit}{' with local changes' if changes else ''}\n")
+            for change in changes:
+                log.write(f"local change {change}\n")
         if profile == "x86-64-macos-lp64" and platform.machine() == "arm64":
             translated = subprocess.check_output(
                 ["/usr/bin/arch", "-x86_64", "/usr/sbin/sysctl", "-in", "sysctl.proc_translated"], text=True
@@ -136,7 +157,8 @@ def verify(seed, output, profile, optimization):
                             ["sh", "tests/check.sh", candidate],
                             ["sh", "tests/macho.sh", candidate, profile],
                             ["sh", "tests/elf_interop.sh", candidate],
-                            ["sh", "tests/optimize.sh", candidate]):
+                            ["sh", "tests/optimize.sh", candidate],
+                            ["sh", "tests/native_test.sh", candidate]):
                 log.write(f"$ {shlex.join(map(str, command))}\n")
                 log.flush()
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)

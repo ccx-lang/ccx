@@ -353,7 +353,9 @@ def mutations(clang, cli, seed, host_views, report):
     host_c = directory / "bytes.c"
     binary = directory / "unit"
     log = directory / "build.log"
-    command([cli, "build", manifest, "--emit=host-c", "-o", host_c], log)
+    # The instrumented compiler writes its profile here instead of the working directory.
+    profile_env = {**os.environ, "LLVM_PROFILE_FILE": str(directory / "%p.profraw")}
+    command([cli, "build", manifest, "--emit=host-c", "-o", host_c], log, profile_env)
     build(clang, [ROOT / "tests/modules/bytes_check.c", host_c], binary, ["-O1"], log)
     command([binary], directory / "test.log", expected=2)
 
@@ -476,6 +478,59 @@ def run(args, report):
     mutations(clang, cli, seed, views, report)
 
 
+def keep_reports():
+    """Return how many report directories of each kind to keep, from CCX_KEEP_REPORTS."""
+    value = os.environ.get("CCX_KEEP_REPORTS", "10")
+    if not value.isdigit() or int(value) < 1:
+        raise GateError("CCX_KEEP_REPORTS must be a positive integer")
+    return int(value)
+
+
+def prune_reports(directory, pattern, keep):
+    """Delete all but the newest KEEP report directories matching PATTERN."""
+    runs = sorted((path for path in directory.glob(pattern) if path.is_dir()),
+                  key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in runs[keep:]:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def git_output(*args, env=None):
+    """Run git in the repository and return its stripped output, or None when unavailable."""
+    git = shutil.which("git")
+    if not git:
+        return None
+    try:
+        result = subprocess.run([git, *args], cwd=ROOT, env=env, check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip()
+
+
+def content_tree():
+    """Return the git tree of the working tree as `git add -A` would stage it."""
+    with tempfile.TemporaryDirectory() as temporary:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+        if git_output("add", "-A", ".", env=env) is None:
+            return None
+        return git_output("write-tree", env=env)
+
+
+def record_pass(tree, report):
+    """Record that TREE passed, for tools/hooks/pre-commit in any worktree of this repository."""
+    common = git_output("rev-parse", "--git-common-dir")
+    if not tree or not common:
+        print("No commit record: the sources are not in a git repository", flush=True)
+        return
+    if content_tree() != tree:
+        print("No commit record: the working tree changed while the gate ran", flush=True)
+        return
+    records = (ROOT / common).resolve() / "ccx-quality"
+    records.mkdir(exist_ok=True)
+    (records / tree).write_text(f"report {report}\nhead {git_output('rev-parse', 'HEAD')}\n")
+    print(f"Recorded passing tree {tree}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llvm-bin", type=lambda p: Path(p).resolve())
@@ -487,16 +542,23 @@ def main():
     args = parser.parse_args()
     if args.fuzz_runs < 1:
         parser.error("fuzz runs must be positive")
+    try:
+        keep = keep_reports()
+    except GateError as error:
+        parser.error(str(error))
     directory = ROOT / "build" / "quality"
     directory.mkdir(parents=True, exist_ok=True)
     report = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
+    prune_reports(directory, "run-*", keep)
     print(f"Reports: {report}", flush=True)
+    tree = content_tree()
     try:
         run(args, report)
     except (GateError, OSError, ValueError, KeyError) as error:
         print(f"Quality gate failed: {error}", file=sys.stderr)
         return 1
     print("Quality gate passed", flush=True)
+    record_pass(tree, report)
     return 0
 
 
