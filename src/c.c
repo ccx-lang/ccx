@@ -69,6 +69,7 @@ typedef struct {
 typedef struct {
     const SourceModule *module;
     char name[NAME_SIZE];
+    int exported;
 } ForeignName;
 
 typedef struct {
@@ -172,27 +173,39 @@ static void scoped_symbol(char out[NAME_SIZE], const SourceModule *unit, const c
     strcat(out, id);
 }
 
-static int foreign_name(Frontend *c, const SourceModule *unit, const char *id)
+static ForeignName *foreign_name(Frontend *c, const SourceModule *unit, const char *id)
 {
     unsigned i;
     for (i = 0; i < c->foreign_count; ++i)
         if (c->foreign[i].module == unit && !strcmp(c->foreign[i].name, id))
-            return 1;
-    return 0;
+            return &c->foreign[i];
+    return NULL;
+}
+
+static int accessible_symbol(Frontend *c, const SourceModule *imported, const char *id, int exported)
+{
+    const ForeignName *binding;
+    if (!imported)
+        return 1;
+    binding = foreign_name(c, imported, id);
+    return binding ? binding->exported : exported;
 }
 
 static void add_foreign_name(Frontend *c, const char *id, Location loc)
 {
     char scoped[NAME_SIZE];
-    ForeignName *binding;
-    if (foreign_name(c, c->unit, id))
+    ForeignName *binding = foreign_name(c, c->unit, id);
+    if (binding) {
+        binding->exported |= c->exporting;
         return;
+    }
     scoped_symbol(scoped, c->unit, id, loc);
     if (ir_function(c->module, scoped) >= 0 || ir_global(c->module, scoped) >= 0)
         fail(loc, "conflicting C ABI binding and module declaration", id);
     c->foreign = host_resize(c->foreign, (c->foreign_count + 1) * sizeof *c->foreign);
     binding = &c->foreign[c->foreign_count++];
     binding->module = c->unit;
+    binding->exported = c->exporting;
     strcpy(binding->name, id);
 }
 
@@ -1671,11 +1684,11 @@ static Expr primary(Frontend *c)
         }
         object_symbol(c, symbol, unit, id, loc);
         f = ir_global(c->module, symbol);
-        if (f >= 0 && (!imported || c->global_exports[f]))
+        if (f >= 0 && accessible_symbol(c, imported, id, c->global_exports[f]))
             return global_expr(c, (unsigned)f, loc);
         function_symbol(c, symbol, unit, id, loc);
         f = ir_function(c->module, symbol);
-        if (f >= 0 && (!imported || c->function_exports[f])) {
+        if (f >= 0 && accessible_symbol(c, imported, id, c->function_exports[f])) {
             Operation *op;
             if (is(c, "("))
                 return call_fn(c, (unsigned)f, NULL, loc);
@@ -2939,9 +2952,9 @@ static int static_address(Frontend *c, CType type, const Global *object,
         global = entry ? entry->global_index : ir_global(c->module, qualified);
         function_symbol(c, qualified, unit, id, loc);
         function = entry ? -1 : ir_function(c->module, qualified);
-        if (imported && global >= 0 && !c->global_exports[global])
+        if (global >= 0 && !accessible_symbol(c, imported, id, c->global_exports[global]))
             global = -1;
-        if (imported && function >= 0 && !c->function_exports[function])
+        if (function >= 0 && !accessible_symbol(c, imported, id, c->function_exports[function]))
             function = -1;
         if (global >= 0 && (addressed || kind(c, c->global_types[global]) == C_ARRAY)) {
             CType source = c->global_types[global];
@@ -3108,7 +3121,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
     if (c->unit && (!external || is(c, "=")))
         c->unit->defines_symbols = 1;
     global_declaration(c, symbol, type, external, internal, loc);
-    if (c->unit && c->exporting)
+    if (c->unit && c->exporting && !c_abi)
         c->global_exports[ir_global(c->module, symbol)] = 1;
 }
 
@@ -3144,7 +3157,7 @@ static void external(Frontend *c)
         } else if (take(c->p, "typedef"))
             alias++;
     }
-    if (internal + declared + alias > 1 || (c->exporting && (internal || c_abi)))
+    if (internal + declared + alias > 1 || (c->exporting && internal))
         fail(loc, "conflicting storage classes", NULL);
     base = base_type(c, 1);
     if (alias) {
@@ -3227,7 +3240,7 @@ static void external(Frontend *c)
     }
     id = add_function(c, loc, symbol, &decl.type);
     c->module->functions[id].internal = internal;
-    if (c->unit && c->exporting)
+    if (c->unit && c->exporting && !c_abi)
         c->function_exports[id] = 1;
     if (no_return) {
         Function *f = &c->module->functions[id];

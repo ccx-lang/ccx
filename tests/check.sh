@@ -18,6 +18,17 @@ printf 'source %s\n' "$tmp/legacy.c" >> "$tmp/mixed.ccx"
 cmp "$tmp/modules" "$tmp/modules_reordered"
 "$ccx" build tests/modules/platform_build.ccx -o "$tmp/modules_platform"
 "$ccx" build tests/modules/abi_build.ccx -o "$tmp/modules_abi"
+sed 's/^export //; s/^module legacy.api;/module legacy.private;/' tests/modules/abi_exports.ccx > "$tmp/private_abi.ccx"
+sed '/import legacy.api as legacy;/a\
+import legacy.private as hidden;
+' tests/modules/abi.ccx | sed 's/return legacy::legacy_transform(legacy::legacy_value);/return hidden::legacy_transform(legacy::legacy_value);/' > "$tmp/hidden_abi.ccx"
+sed "s|tests/modules/abi.ccx|$tmp/hidden_abi.ccx|" tests/modules/abi_build.ccx > "$tmp/hidden_abi_build.ccx"
+printf 'module legacy.private %s\n' "$tmp/private_abi.ccx" >> "$tmp/hidden_abi_build.ccx"
+if "$ccx" build "$tmp/hidden_abi_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'module does not export identifier: legacy_transform' "$tmp/error"
+test ! -e "$tmp/rejected"
 "$ccx" build tests/modules/bytes_target.ccx -o "$tmp/modules_bytes"
 "$ccx" build tests/modules/bytes_host.ccx --emit=host-c -o "$tmp/bytes_host.c"
 grep -q '^#line 5 "runtime/bytes.ccx"$' "$tmp/bytes_host.c"
