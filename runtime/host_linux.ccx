@@ -19,14 +19,14 @@ extern "C" const char *host_platform_executable_path(char *buffer, unsigned capa
     return "/proc/self/exe";
 }
 
-extern "C" int host_platform_make_executable(const char *path)
+extern "C" int host_platform_set_mode(const char *path, unsigned mode)
 {
-    return chmod(path, 0755);
+    return chmod(path, mode);
 }
 
-extern "C" void host_platform_make_cache_directory(const char *path)
+extern "C" int host_platform_make_directory(const char *path, unsigned mode)
 {
-    mkdir(path, 0700);
+    return mkdir(path, mode) ? host_platform_error() : 0;
 }
 
 extern "C" unsigned long host_platform_monotonic_ns(void)

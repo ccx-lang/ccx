@@ -9,15 +9,11 @@ typedef struct HostStream HostStream;
 typedef struct { long seconds; long nanoseconds; } HostTimespec;
 
 extern "C" HostStream *fopen(const char *path, const char *mode);
-extern "C" HostStream *fdopen(int fd, const char *mode);
 extern "C" int fclose(HostStream *stream);
 extern "C" int fseek(HostStream *stream, long offset, int origin);
 extern "C" long ftell(HostStream *stream);
 extern "C" size_t fread(void *bytes, size_t width, size_t count, HostStream *stream);
 extern "C" size_t fwrite(const void *bytes, size_t width, size_t count, HostStream *stream);
-extern "C" int mkstemp(char *path);
-extern "C" int unlink(const char *path);
-extern "C" int close(int fd);
 extern "C" long write(int fd, const void *bytes, size_t length);
 extern "C" int clock_gettime(int clock, HostTimespec *value);
 extern "C" int host_platform_error(void);
@@ -64,20 +60,6 @@ extern "C" int host_platform_write_and_close(void *stream, const void *bytes, si
 {
     size_t written = fwrite(bytes, 1, size, stream);
     return fclose(stream) || written != size;
-}
-
-extern "C" void *host_platform_open_temporary(char *path)
-{
-    int fd = mkstemp(path);
-    HostStream *file;
-    if (fd < 0)
-        return 0;
-    file = fdopen(fd, "wb");
-    if (!file) {
-        close(fd);
-        unlink(path);
-    }
-    return file;
 }
 
 extern "C" unsigned long host_platform_clock_ns(int monotonic)

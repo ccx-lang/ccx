@@ -23,7 +23,14 @@ static int safe_target_name(const char *id)
     return *id && abi::strspn(id, allowed) == abi::strlen(id);
 }
 
-static void choose_target(const char *id, const char *path)
+/* Reject an output that names an input before anything is written. */
+static void check_output(const char *output, const char *input)
+{
+    if (output && abi::path_alias(output, input))
+        abi::fail((source::Location){0}, "output path matches input", output);
+}
+
+static void choose_target(const char *id, const char *path, const char *out, const char *map)
 {
     char default_path[sizeof "targets/" + types::NAME_SIZE + sizeof ".target"];
     if (!path) {
@@ -34,6 +41,8 @@ static void choose_target(const char *id, const char *path)
         abi::strcat(default_path, ".target");
         path = default_path;
     }
+    check_output(out, path);
+    check_output(map, path);
     load_target(path);
     if (id && abi::strcmp(id, target.name))
         abi::fail((source::Location){path, 1, 1}, "target description does not match requested target", id);
@@ -117,7 +126,7 @@ int main(int argc, char **argv)
     types::CSource c_source = {0};
     types::Coverage coverage = {0};
     char *source;
-    int arg, exe, emit_ir, optimization_seen = 0;
+    int arg, exe, emit_ir, optimization_seen = 0, emit_seen = 0;
     types::Optimization optimization = types::OPT_NONE;
     unsigned count = 0;
 
@@ -166,8 +175,9 @@ int main(int argc, char **argv)
             target_id = option + 9;
         } else if (!abi::strncmp(option, "--target-file=", 14) && !target_path) {
             target_path = option + 14;
-        } else if (!abi::strncmp(option, "--emit=", 7)) {
+        } else if (!emit_seen && !abi::strncmp(option, "--emit=", 7)) {
             format = option + 7;
+            emit_seen = 1;
         } else if (!coverage_map && !abi::strncmp(option, "--coverage-map=", 15) && option[15]) {
             coverage_map = option + 15;
         } else if (!abi::strcmp(option, "-o") && !out && arg + 1 < argc) {
@@ -196,14 +206,18 @@ int main(int argc, char **argv)
     }
     if (coverage_map && (!exe || abi::strcmp(mode, "c")))
         abi::fail(loc, "coverage requires C executable output", 0);
-    if (coverage_map && !abi::strcmp(coverage_map, out))
+    if (coverage_map && abi::path_alias(coverage_map, out))
         abi::fail(loc, "coverage map path matches executable output", out);
+    for (arg = 0; arg < (int)count; ++arg) {
+        check_output(out, inputs[arg]);
+        check_output(coverage_map, inputs[arg]);
+    }
     if (!abi::strcmp(mode, "obj")) {
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
         if (optimization != types::OPT_NONE)
             abi::fail(loc, "optimization requires C or IR input", 0);
-        choose_target(target_id, target_path);
+        choose_target(target_id, target_path, out, 0);
         abi::object_link_files(out, &target, &module, &code, inputs, count);
         abi::ir_free_module(&module);
         abi::code_reset(&code);
@@ -212,7 +226,7 @@ int main(int argc, char **argv)
     if ((abi::strcmp(mode, "ir") && abi::strcmp(mode, "c")) || count != 1)
         abi::fail(loc, "compilation takes exactly one C or IR file", mode);
     if (!abi::strcmp(mode, "c")) {
-        choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
+        choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map);
         c_source.text = abi::host_read(input);
         abi::c_parser_init(&p, input, &c_source);
         if (coverage_map)
@@ -225,7 +239,7 @@ int main(int argc, char **argv)
         abi::host_resize(source, 0);
         if (target_id && abi::strcmp(module.target, target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", target_id);
-        choose_target(module.target, target_path);
+        choose_target(module.target, target_path, out, 0);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);

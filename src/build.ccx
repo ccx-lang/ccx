@@ -24,6 +24,55 @@ static int module_component_first(char ch)
     return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
 }
 
+/* Drop empty and "." segments and fold "name/.." pairs without consulting the file system. */
+static char *normal_path(const char *path)
+{
+    types::size_t length = abi::strlen(path), size = 0, base, last, n;
+    char *out = abi::host_resize(0, length + 2);
+    const char *cursor = path, *start;
+    if (*path == '/')
+        out[size++] = '/';
+    base = size;
+    while (*cursor) {
+        while (*cursor == '/')
+            ++cursor;
+        start = cursor;
+        while (*cursor && *cursor != '/')
+            ++cursor;
+        n = (types::size_t)(cursor - start);
+        if (!n || (n == 1 && *start == '.'))
+            continue;
+        if (n == 2 && start[0] == '.' && start[1] == '.') {
+            last = size;
+            while (last > base && out[last - 1] != '/')
+                --last;
+            if (size > base && (size - last != 2 || out[last] != '.' || out[last + 1] != '.')) {
+                size = last > base ? last - 1 : base;
+                continue;
+            }
+            if (base)
+                continue;
+        }
+        if (size > base)
+            out[size++] = '/';
+        abi::memcpy(out + size, start, n);
+        size += n;
+    }
+    if (!size)
+        out[size++] = '.';
+    out[size] = 0;
+    return out;
+}
+
+extern "C" int path_alias(const char *left, const char *right)
+{
+    char *a = normal_path(left), *b = normal_path(right);
+    int same = !abi::strcmp(a, b);
+    abi::host_resize(a, 0);
+    abi::host_resize(b, 0);
+    return same;
+}
+
 static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
 {
     types::size_t length = 0;
@@ -1223,6 +1272,37 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     return object_count;
 }
 
+/* Compare every requested output with the build inputs before anything is written. */
+static void check_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
+                                const char *output, types::BuildFormat format, const types::BuildOptions *options)
+{
+    const char suffix[] = ".deps.h";
+    const char *outputs[4];
+    char *header = 0;
+    unsigned count = 0, i, j;
+    outputs[count++] = output;
+    if (options->statistics)
+        outputs[count++] = options->statistics;
+    if (options->coverage_map)
+        outputs[count++] = options->coverage_map;
+    if (format == types::BUILD_HOST_C) {
+        header = abi::host_resize(0, abi::strlen(output) + sizeof suffix);
+        abi::strcpy(header, output);
+        abi::strcat(header, suffix);
+        outputs[count++] = header;
+    }
+    for (i = 0; i < count; ++i) {
+        int alias = path_alias(outputs[i], manifest) || path_alias(outputs[i], target_path);
+        for (j = 0; !alias && j < config->module_count; ++j)
+            alias = path_alias(outputs[i], config->modules[j].path);
+        for (j = 0; !alias && j < config->source_count; ++j)
+            alias = path_alias(outputs[i], config->sources[j]);
+        if (alias)
+            abi::fail((source::Location){manifest, 0, 0}, "output path matches input", outputs[i]);
+    }
+    abi::host_resize(header, 0);
+}
+
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
@@ -1247,12 +1327,12 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::fail((source::Location){manifest, 0, 0}, "cache and statistics require executable build output", 0);
     if (format == types::BUILD_HOST_C && options->optimization != types::OPT_NONE)
         abi::fail((source::Location){manifest, 0, 0}, "optimization requires machine code build output", 0);
-    if (options->statistics && !abi::strcmp(output, options->statistics))
+    if (options->statistics && path_alias(output, options->statistics))
         abi::fail((source::Location){manifest, 0, 0}, "statistics path matches output", output);
     if (profile && (format != types::BUILD_EXECUTABLE || options->cache_directory))
         abi::fail((source::Location){manifest, 0, 0}, "coverage requires executable output without a module cache", 0);
-    if (profile && (!abi::strcmp(output, options->coverage_map) ||
-        (options->statistics && !abi::strcmp(options->statistics, options->coverage_map))))
+    if (profile && (path_alias(output, options->coverage_map) ||
+        (options->statistics && path_alias(options->statistics, options->coverage_map))))
         abi::fail((source::Location){manifest, 0, 0}, "coverage map path matches another output", options->coverage_map);
     stats.enabled = options->statistics != 0;
 
@@ -1260,6 +1340,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         target_path = config.target;
     if (!target_path || !*target_path)
         abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
+    check_build_outputs(&config, manifest, target_path, output, format, options);
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);

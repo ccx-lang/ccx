@@ -14,7 +14,7 @@ extern "C" size_t strlen(const char *text);
 extern "C" int strncmp(const char *left, const char *right, size_t n);
 
 enum {
-    AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4,
+    AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4, ERROR_EXISTS = 17,
     ERROR_NOT_DIRECTORY = 20, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_EXCLUSIVE = 128, OPEN_TRUNCATE = 512,
     SEEK_START = 0, SEEK_END = 2, PROT_READ_WRITE = 3, MAP_PRIVATE_ANONYMOUS = 34,
     MAX_INPUT_SIZE = 16 * 1024 * 1024, CLOCK_MONOTONIC = 1
@@ -22,6 +22,7 @@ enum {
 
 /* The linker emits the implementation from the target package. */
 extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
+extern "C" unsigned long host_monotonic_ns(void);
 
 typedef struct {
     size_t size;
@@ -205,17 +206,77 @@ extern "C" char *host_read_optional(const char *path)
     return read_text(path, READ_IF_PRESENT);
 }
 
+enum { TEMPORARY_ATTEMPTS = 64 };
+enum { OUTPUT_PLAIN, OUTPUT_EXECUTABLE, OUTPUT_PRIVATE };
+enum { REPLACED, CANNOT_OPEN, CANNOT_SET_MODE, CANNOT_WRITE };
+
+static const char temporary_suffix[] = ".tmp.0123456789abcdef";
+
+/* Create PATH.tmp.<unique> beside PATH. The kernel applies the process umask to MODE. */
+static long create_temporary(char *temporary, size_t length, long mode)
+{
+    static const char digits[] = "0123456789abcdef";
+    unsigned long seed = ((unsigned long)syscall3(linux::SYS_GETPID, 0, 0, 0) << 32) ^ host_monotonic_ns();
+    unsigned attempt, i;
+    long fd = -ERROR_EXISTS;
+    memcpy(temporary + length, temporary_suffix, sizeof temporary_suffix);
+    for (attempt = 0; attempt < TEMPORARY_ATTEMPTS && fd == -ERROR_EXISTS; ++attempt) {
+        unsigned long value = seed + attempt;
+        for (i = 0; i < 16; ++i)
+            temporary[length + 5 + i] = digits[(value >> (4 * i)) & 15];
+        fd = open_file(temporary, OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE, mode);
+    }
+    return fd;
+}
+
+/* Write a sibling temporary file and rename it over PATH so readers never see a partial output. */
+static int replace_file(const char *path, const void *bytes, size_t size, int kind)
+{
+    size_t length = strlen(path);
+    char *temporary = host_resize(0, length + sizeof temporary_suffix);
+    int result = REPLACED;
+    long fd;
+    memcpy(temporary, path, length);
+    fd = create_temporary(temporary, length, kind == OUTPUT_PRIVATE ? 0600 : 0666);
+    if (fd < 0) {
+        host_resize(temporary, 0);
+        return CANNOT_OPEN;
+    }
+    if (kind == OUTPUT_EXECUTABLE && syscall3(linux::SYS_FCHMOD, fd, 0755, 0) < 0)
+        result = CANNOT_SET_MODE;
+    else if (!write_all(fd, bytes, size))
+        result = CANNOT_WRITE;
+    if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0 && result == REPLACED)
+        result = CANNOT_WRITE;
+    if (result == REPLACED &&
+        __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)temporary, AT_CURRENT_DIRECTORY,
+                       (long)path, 0, 0, linux::SYS_RENAMEAT2) < 0)
+        result = CANNOT_WRITE;
+    if (result != REPLACED)
+        syscall3(linux::SYS_UNLINKAT, AT_CURRENT_DIRECTORY, (long)temporary, 0);
+    host_resize(temporary, 0);
+    return result;
+}
+
 extern "C" void host_write(const char *path, const void *bytes, size_t size, int executable)
 {
     Location loc = {path, 0, 0};
-    long fd = open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, 0666);
-    if (fd < 0)
+    int result;
+    if (!strncmp(path, "/dev/", 5)) {
+        /* Device paths such as /dev/null cannot be replaced by rename. */
+        long fd = open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, 0666);
+        if (fd < 0)
+            fail(loc, "cannot open output", 0);
+        if (!write_all(fd, bytes, size) || syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
+            fail(loc, "cannot write output", 0);
+        return;
+    }
+    result = replace_file(path, bytes, size, executable ? OUTPUT_EXECUTABLE : OUTPUT_PLAIN);
+    if (result == CANNOT_OPEN)
         fail(loc, "cannot open output", 0);
-    if (!write_all(fd, bytes, size))
-        fail(loc, "cannot write output", 0);
-    if (executable && syscall3(linux::SYS_FCHMOD, fd, 0755, 0) < 0)
+    if (result == CANNOT_SET_MODE)
         fail(loc, "cannot set executable permissions", 0);
-    if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
+    if (result != REPLACED)
         fail(loc, "cannot write output", 0);
 }
 
@@ -230,34 +291,34 @@ extern "C" unsigned char *host_executable_bytes(const char *program, size_t *siz
     return data ? data : read_binary(program, size, READ_CACHE);
 }
 
+static long make_directory(const char *path, long mode)
+{
+    return syscall3(linux::SYS_MKDIRAT, AT_CURRENT_DIRECTORY, (long)path, mode);
+}
+
+/* Create PATH and any missing parents. mkdir on PATH/. reports EEXIST exactly when PATH
+   resolves to a directory, which confirms the result without a stat structure. */
 extern "C" void host_cache_directory(const char *path)
 {
-    syscall3(linux::SYS_MKDIRAT, AT_CURRENT_DIRECTORY, (long)path, 0700);
+    size_t length = strlen(path), i;
+    char *probe = host_resize(0, length + sizeof "/.");
+    memcpy(probe, path, length + 1);
+    for (i = 1; i + 1 < length; ++i)
+        if (probe[i] == '/' && probe[i - 1] != '/') {
+            probe[i] = 0;
+            make_directory(probe, 0777);
+            probe[i] = '/';
+        }
+    make_directory(probe, 0700);
+    memcpy(probe + length, "/.", sizeof "/.");
+    if (make_directory(probe, 0700) != -ERROR_EXISTS)
+        fail((Location){path, 0, 0}, "cannot create directory", 0);
+    host_resize(probe, 0);
 }
 
 extern "C" void host_publish_cache(const char *path, const void *bytes, size_t size)
 {
-    char suffix[] = ".tmp.00000000";
-    const char *digits = "0123456789abcdef";
-    unsigned pid = (unsigned)syscall3(linux::SYS_GETPID, 0, 0, 0);
-    size_t length = strlen(path);
-    char *temporary = host_resize(0, length + sizeof suffix);
-    long fd, closed;
-    unsigned i;
-    for (i = 0; i < 8; ++i)
-        suffix[sizeof suffix - 2 - i] = digits[(pid >> (4 * i)) & 15];
-    memcpy(temporary, path, length);
-    memcpy(temporary + length, suffix, sizeof suffix);
-    fd = open_file(temporary, OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE, 0600);
-    if (fd >= 0) {
-        int written = write_all(fd, bytes, size);
-        closed = syscall3(linux::SYS_CLOSE, fd, 0, 0);
-        if (!written || closed < 0 ||
-            __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)temporary, AT_CURRENT_DIRECTORY,
-                           (long)path, 0, 0, linux::SYS_RENAMEAT2) < 0)
-            syscall3(linux::SYS_UNLINKAT, AT_CURRENT_DIRECTORY, (long)temporary, 0);
-    }
-    host_resize(temporary, 0);
+    replace_file(path, bytes, size, OUTPUT_PRIVATE);
 }
 
 extern "C" unsigned long host_monotonic_ns(void)

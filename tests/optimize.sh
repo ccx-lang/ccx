@@ -180,3 +180,79 @@ sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/optimize.ir 
 reject 'target lacks arithmetic rule: unknown.i32' --emit=ir -O1 "$tmp/bad.ir"
 sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/optimize.ir > "$tmp/bad.ir"
 reject 'undefined SSA value: undefined' --emit=ir -O1 "$tmp/bad.ir"
+
+refuse()
+{
+    expected=$1
+    shift
+    if "$ccx" "$@" 2>"$tmp/error"; then exit 1; fi
+    grep -q "$expected" "$tmp/error"
+}
+
+# Outputs replace the destination through a sibling temporary file. macOS keeps code
+# signatures per file, so rewriting an executable that already ran can kill its next launch.
+printf 'int table[65536] = {42};\nint main(void) { return table[0]; }\n' > "$tmp/large.c"
+previous=
+for target in aarch64-macos-lp64 x86-64-macos-lp64 riscv64-linux-lp64; do
+    for round in 1 2 3; do
+        for fixture in "$tmp/large.c" "$tmp/constant.c"; do
+            "$ccx" --target="$target" --emit=exe "$fixture" -o "$tmp/replaced"
+            run_target "$target" "$tmp/replaced"
+            inode=$(ls -i "$tmp/replaced" | awk '{print $1}')
+            test "$inode" != "$previous"
+            previous=$inode
+        done
+    done
+done
+(umask 022; "$ccx" --emit=ir "$tmp/constant.c" -o "$tmp/mode.ir")
+(umask 077; "$ccx" --emit=obj "$tmp/constant.c" -o "$tmp/mode.o"; "$ccx" --emit=exe "$tmp/constant.c" -o "$tmp/replaced")
+test "$(ls -ld "$tmp/mode.ir" | cut -c1-10)" = -rw-r--r--
+test "$(ls -ld "$tmp/mode.o" | cut -c1-10)" = -rw-------
+test "$(ls -ld "$tmp/replaced" | cut -c1-10)" = -rwxr-xr-x
+mkdir "$tmp/directory_output"
+refuse 'cannot write output' --emit=exe "$tmp/constant.c" -o "$tmp/directory_output"
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir "$tmp/read_only"
+    chmod 555 "$tmp/read_only"
+    refuse 'cannot open output' --emit=exe "$tmp/constant.c" -o "$tmp/read_only/test"
+    test -z "$(ls -A "$tmp/read_only")"
+    chmod 755 "$tmp/read_only"
+fi
+"$ccx" --emit=exe "$tmp/constant.c" -o /dev/null
+test -c /dev/null
+
+# Outputs may not name an input or another output, compared after lexical normalization.
+cp "$tmp/constant.c" "$tmp/victim.c"
+for output in "$tmp/victim.c" "$tmp/./victim.c" "$tmp//victim.c" "$tmp/directory_output/../victim.c"; do
+    refuse 'output path matches input' --emit=exe "$tmp/victim.c" -o "$output"
+done
+cmp "$tmp/constant.c" "$tmp/victim.c"
+cp targets/riscv64-linux-lp64.target "$tmp/rv64.target"
+refuse 'output path matches input' --target-file="$tmp/rv64.target" --emit=exe "$tmp/constant.c" -o "$tmp/./rv64.target"
+cmp targets/riscv64-linux-lp64.target "$tmp/rv64.target"
+refuse 'output path matches input' --emit=exe --coverage-map="$tmp/./victim.c" "$tmp/victim.c" -o "$tmp/covered"
+refuse 'coverage map path matches executable output' --emit=exe --coverage-map="$tmp//covered" "$tmp/victim.c" -o "$tmp/covered"
+refuse 'unsupported or duplicate argument' --emit=exe --emit=ir "$tmp/constant.c" -o "$tmp/twice"
+test ! -e "$tmp/covered" && test ! -e "$tmp/twice"
+cp "$tmp/module.ccx" "$tmp/module.orig"
+refuse 'statistics path matches output' build "$tmp/build.ccx" -o "$tmp/./aliased" --stats="$tmp/aliased"
+refuse 'coverage map path matches another output' build "$tmp/build.ccx" --coverage-map="$tmp//aliased" -o "$tmp/aliased"
+refuse 'output path matches input' build "$tmp/build.ccx" -o "$tmp/./module.ccx"
+refuse 'output path matches input' build "$tmp/build.ccx" -o "$tmp/build.ccx"
+refuse 'output path matches input' build "$tmp/build.ccx" --emit=host-c -o "$tmp/module.ccx"
+refuse 'output path matches input' build "$tmp/build.ccx" --stats="$tmp/module.ccx" -o "$tmp/aliased"
+test ! -e "$tmp/aliased"
+cmp "$tmp/module.ccx" "$tmp/module.orig"
+
+# A cache directory is created with its parents, and a path that cannot be one fails.
+"$ccx" build "$tmp/build.ccx" --cache-dir="$tmp/nested/cache/dir" --stats="$tmp/stats" -o "$tmp/nested_cold"
+grep -q '^generated 1$' "$tmp/stats"
+"$ccx" build "$tmp/build.ccx" --cache-dir="$tmp/nested/cache/dir/" --stats="$tmp/stats" -o "$tmp/nested_warm"
+grep -q '^reused 1$' "$tmp/stats"
+cmp "$tmp/nested_cold" "$tmp/nested_warm"
+test "$(ls -ld "$tmp/nested/cache/dir" | cut -c1-10)" = drwx------
+for cache in "$tmp/victim.c" "$tmp/victim.c/below"; do
+    refuse 'cannot create directory' build "$tmp/build.ccx" --cache-dir="$cache" -o "$tmp/uncached"
+    test ! -e "$tmp/uncached"
+done
+test -z "$(find "$tmp" -name '*.tmp.*')"
