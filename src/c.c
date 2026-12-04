@@ -26,7 +26,8 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     unsigned count, size, alignment;
-    int complete, is_union;
+    int complete, is_union, exported;
+    const SourceModule *owner;
     Member members[C_MEMBERS];
 } Record;
 
@@ -61,6 +62,11 @@ typedef struct {
 } Local;
 
 typedef struct {
+    const SourceModule *module;
+    Local name;
+} ExportedName;
+
+typedef struct {
     unsigned repeat;
     int done;
 } Loop;
@@ -88,6 +94,11 @@ typedef struct {
     Parser *p;
     Module *module;
     const Target *target;
+    const SourceModule *unit, *entry;
+    int exporting;
+    unsigned char function_exports[MAX_FUNCS], global_exports[MAX_GLOBALS], enum_exports[C_RECORDS];
+    ExportedName *exports;
+    unsigned export_count;
     CTypeInfo types[C_TYPES];
     unsigned type_count, record_count;
     Record records[C_RECORDS];
@@ -123,6 +134,65 @@ static const Local *ordinary(Frontend *c, const char *id)
     return NULL;
 }
 
+static const SourceModule *read_name(Frontend *c, Parser *p, char id[NAME_SIZE])
+{
+    unsigned i;
+    Location loc = p->loc;
+    name(p, id);
+    if (!c->unit || !take(p, "::"))
+        return NULL;
+    for (i = 0; i < c->unit->import_count; ++i) {
+        const SourceImport *import = &c->unit->imports[i];
+        if (!strcmp(id, import->alias)) {
+            name(p, id);
+            return import->module;
+        }
+    }
+    fail(loc, "unknown module import alias", id);
+}
+
+static void scoped_symbol(char out[NAME_SIZE], const SourceModule *unit, const char *id, Location loc)
+{
+    if (!unit) {
+        strcpy(out, id);
+        return;
+    }
+    if (sizeof "ccx.module." + strlen(unit->name) + 1 + strlen(id) > NAME_SIZE)
+        fail(loc, "qualified module symbol exceeds length limit", id);
+    strcpy(out, "ccx.module.");
+    strcat(out, unit->name);
+    strcat(out, ".");
+    strcat(out, id);
+}
+
+static void function_symbol(Frontend *c, char out[NAME_SIZE], const SourceModule *unit,
+                            const char *id, Location loc)
+{
+    if (unit && unit == c->entry && !strcmp(id, "main"))
+        strcpy(out, "main");
+    else
+        scoped_symbol(out, unit, id, loc);
+}
+
+static const Local *file_name(Frontend *c, const SourceModule *unit, const char *id)
+{
+    unsigned i;
+    if (!unit)
+        return ordinary(c, id);
+    for (i = 0; i < c->export_count; ++i)
+        if (c->exports[i].module == unit && !strcmp(c->exports[i].name.name, id))
+            return &c->exports[i].name;
+    return NULL;
+}
+
+static void export_name(Frontend *c, const Local *local)
+{
+    if (c->unit && c->exporting && !file_name(c, c->unit, local->name)) {
+        c->exports = host_resize(c->exports, (c->export_count + 1) * sizeof *c->exports);
+        c->exports[c->export_count++] = (ExportedName){c->unit, *local};
+    }
+}
+
 static int integer_specifier(const char *token)
 {
     return !strcmp(token, "int") || !strcmp(token, "short") || !strcmp(token, "long") ||
@@ -148,13 +218,22 @@ static int take_qualifiers(Parser *p)
     return flags;
 }
 
-static int type_token(Frontend *c, const char *token)
+static int identifier(const char *s);
+
+static int type_token(Frontend *c, const Parser *p)
 {
-    const Local *entry = ordinary(c, token);
-    return integer_specifier(token) || !strcmp(token, "_Bool") || !strcmp(token, "void") ||
-           qualifier(token) || !strcmp(token, "struct") || !strcmp(token, "union") ||
-           !strcmp(token, "enum") ||
-           (entry && entry->alias);
+    const char *token = p->text;
+    if (integer_specifier(token) || !strcmp(token, "_Bool") || !strcmp(token, "void") ||
+        qualifier(token) || !strcmp(token, "struct") || !strcmp(token, "union") || !strcmp(token, "enum"))
+        return 1;
+    if (identifier(token)) {
+        Parser look = *p;
+        char id[NAME_SIZE];
+        const SourceModule *module = read_name(c, &look, id);
+        const Local *entry = file_name(c, module, id);
+        return entry && entry->alias;
+    }
+    return 0;
 }
 
 static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned extent, int qualified)
@@ -240,6 +319,11 @@ static unsigned rounded(unsigned size, unsigned alignment)
     return (size + alignment - 1) & ~(alignment - 1);
 }
 
+static int complete_record(Frontend *c, const Record *record)
+{
+    return record->complete && (!record->owner || record->owner == c->unit || record->exported == 2);
+}
+
 static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location loc)
 {
     const Target *target = c->target;
@@ -259,7 +343,7 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location lo
     }
     case C_RECORD:
         r = &c->records[c->types[type].ref];
-        if (!r->complete)
+        if (!complete_record(c, r))
             fail(loc, "incomplete structure type", r->name);
         *alignment = r->alignment;
         return r->size;
@@ -485,6 +569,38 @@ static CType declarator(Frontend *c, CType base, char id[NAME_SIZE], int require
     return array_suffix(c, t);
 }
 
+static void method_parameters(Frontend *c, Declarator *decl, CType result, unsigned record,
+                              Location loc)
+{
+    CType receiver;
+    unsigned i;
+    parameter_list(c, decl, result);
+    if (c->unit && (!decl->type.argc || strcmp(decl->params[0].name, "self"))) {
+        int readonly = take(c->p, "const");
+        if (decl->type.argc == MAX_ARGS)
+            fail(loc, "too many C parameters including self", NULL);
+        receiver = intern(c, C_RECORD, record, readonly ? QUAL_CONST : 0);
+        for (i = decl->type.argc; i; --i) {
+            decl->type.args[i] = decl->type.args[i - 1];
+            decl->params[i] = decl->params[i - 1];
+        }
+        decl->type.args[0] = pointer(c, receiver);
+        decl->params[0].type = decl->type.args[0];
+        strcpy(decl->params[0].name, "self");
+        decl->type.argc++;
+    } else {
+        if (!decl->type.argc)
+            fail(loc, "method requires an explicit receiver", NULL);
+        receiver = pointed(c, decl->type.args[0], loc);
+        if (kind(c, receiver) != C_RECORD || c->types[receiver].ref != record)
+            fail(loc, "method receiver must point to its structure", NULL);
+    }
+    if (c->unit)
+        for (i = 1; i < decl->type.argc; ++i)
+            if (!strcmp(decl->params[i].name, "self"))
+                fail(loc, "method parameter conflicts with self", NULL);
+}
+
 static void record_body(Frontend *c, Record *r, unsigned index)
 {
     Parser *p = c->p;
@@ -514,17 +630,13 @@ static void record_body(Frontend *c, Record *r, unsigned index)
             if (is(c, "(")) {
                 Declarator decl;
                 char symbol[NAME_SIZE];
-                CType receiver;
                 if (!r->name[0] || r->is_union)
                     fail(loc, "member methods require a named structure", id);
-                parameter_list(c, &decl, type);
-                if (!decl.type.argc)
-                    fail(loc, "method requires an explicit receiver", id);
-                receiver = pointed(c, decl.type.args[0], loc);
-                if (kind(c, receiver) != C_RECORD || c->types[receiver].ref != index)
-                    fail(loc, "method receiver must point to its structure", id);
+                method_parameters(c, &decl, type, index, loc);
                 method_name(symbol, r->name, id, loc);
                 m->method = add_function(c, loc, symbol, &decl.type);
+                if (c->unit)
+                    c->module->functions[m->method].internal = r->exported != 2;
             } else {
                 unsigned field_align, field_size = layout(c, type, &field_align, loc);
                 if (r->is_union) {
@@ -555,25 +667,31 @@ static CType enum_type(Frontend *c, int file_scope)
 {
     Parser *p = c->p;
     char tag[NAME_SIZE] = {0};
+    const SourceModule *imported = NULL;
     unsigned i = c->enum_count;
     Location loc = p->loc;
     if (!is(c, "{")) {
-        name(p, tag);
+        char id[NAME_SIZE];
+        imported = read_name(c, p, id);
+        scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         for (i = 0; i < c->enum_count && strcmp(tag, c->enums[i]); ++i)
             continue;
     }
     if (take(p, "{")) {
         int64_t n = 0;
-        if (!file_scope)
-            fail(loc, "enum definitions must be at file scope in this frontend", tag);
+        if (!file_scope || imported)
+            fail(loc, "enum definitions must be at file scope in their owning module", tag);
         if (i < c->enum_count || i == C_RECORDS)
             fail(loc, "duplicate enum or too many enum types", tag);
+        c->enum_exports[c->enum_count] = c->exporting != 0;
         strcpy(c->enums[c->enum_count++], tag);
         for (;;) {
-            char id[NAME_SIZE];
+            char id[NAME_SIZE], symbol[NAME_SIZE];
+            Local *enumerator;
             loc = p->loc;
             name(p, id);
-            if (ir_global(c->module, id) >= 0 || ir_function(c->module, id) >= 0)
+            scoped_symbol(symbol, c->unit, id, loc);
+            if (ir_global(c->module, symbol) >= 0 || ir_function(c->module, symbol) >= 0)
                 fail(loc, "enumerator conflicts with an ordinary identifier", id);
             if (take(p, "=")) {
                 Expr e = constant_expression(c, 1);
@@ -583,12 +701,13 @@ static CType enum_type(Frontend *c, int file_scope)
             }
             if (n < INT32_MIN || n > INT32_MAX)
                 fail(loc, "enumerator is outside the range of int", id);
-            local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
+            enumerator = local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
+            export_name(c, enumerator);
             if (!take(p, ",") || is(c, "}"))
                 break;
         }
         expect(p, "}");
-    } else if (i == c->enum_count) {
+    } else if (i == c->enum_count || (imported && !c->enum_exports[i])) {
         fail(loc, "unknown enum tag", tag);
     }
     return intern(c, C_ENUM, i, 0);
@@ -647,40 +766,54 @@ static CType base_type(Frontend *c, int file_scope)
         ref = e.ref;
     } else if (is(c, "struct") || is(c, "union")) {
         char tag[NAME_SIZE] = {0};
+        const SourceModule *imported = NULL;
+        Location loc = p->loc;
         int is_union = take(p, "union");
         int index;
         if (!is_union)
             expect(p, "struct");
-        if (!is(c, "{"))
-            name(p, tag);
+        if (!is(c, "{")) {
+            char id[NAME_SIZE];
+            imported = read_name(c, p, id);
+            scoped_symbol(tag, imported ? imported : c->unit, id, loc);
+        }
         index = tag[0] ? tag_id(c, tag) : -1;
+        if (imported && (index < 0 || !c->records[index].exported))
+            fail(loc, "module does not export structure tag", tag);
         if (index < 0) {
             if (c->record_count == C_RECORDS)
                 fail(p->loc, "too many structure types", tag);
             index = (int)c->record_count++;
             strcpy(c->records[index].name, tag);
             c->records[index].is_union = is_union;
+            c->records[index].owner = c->unit;
         } else if (c->records[index].is_union != is_union) {
             fail(p->loc, "tag already names a different record kind", tag);
         }
         if (take(p, "{")) {
+            if (imported)
+                fail(loc, "cannot define an imported structure", tag);
             if (!file_scope && tag[0])
                 fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
+            if (file_scope && c->exporting && tag[0])
+                c->records[index].exported = 2;
             record_body(c, &c->records[index], (unsigned)index);
         }
         base = C_RECORD;
         ref = (unsigned)index;
     } else {
-        const Local *alias = ordinary(c, p->text);
+        char id[NAME_SIZE];
+        Location loc = p->loc;
+        const SourceModule *imported = read_name(c, p, id);
+        const Local *alias = file_name(c, imported, id);
         CTypeInfo t;
         if (!alias || !alias->alias)
-            fail(p->loc, "expected C type", p->text);
+            fail(loc, "expected C type", id);
         t = c->types[alias->object.type];
         base = t.kind;
         ref = t.ref;
         extent = t.extent;
         qualified |= t.qualified;
-        next(p);
     }
     qualified |= take_qualifiers(p);
     return intern_extent(c, base, ref, extent, qualified);
@@ -1168,7 +1301,7 @@ static Expr constant_result(Frontend *c, CType type, uint64_t bits, Location loc
 static int type_parenthesis(Frontend *c)
 {
     Parser look = *c->p;
-    return take(&look, "(") && type_token(c, look.text);
+    return take(&look, "(") && type_token(c, &look);
 }
 
 static CType parenthesized_type(Frontend *c, Location loc)
@@ -1263,7 +1396,7 @@ static Expr offset_of(Frontend *c, Location loc)
         record = &c->records[c->types[type].ref];
         name(p, id);
         field = member(record, id);
-        if (!record->complete || !field || field->method >= 0)
+        if (!complete_record(c, record) || !field || field->method >= 0)
             fail(loc, "offsetof requires a data member of a complete structure", id);
         offset += field->offset;
         type = field->type;
@@ -1325,11 +1458,12 @@ static Expr constant_unary(Frontend *c)
     } else if (p->text[0] >= '0' && p->text[0] <= '9') {
         result = integer_literal(c);
     } else {
-        const Local *entry = ordinary(c, p->text);
+        char id[NAME_SIZE];
+        const SourceModule *imported = read_name(c, p, id);
+        const Local *entry = file_name(c, imported, id);
         if (!entry || entry->alias || entry->object.lvalue || entry->object.value.name[0])
-            fail(loc, "expected integer constant expression", p->text);
+            fail(loc, "expected integer constant expression", id);
         result = entry->object;
-        next(p);
     }
     c->constant_depth--;
     return result;
@@ -1486,11 +1620,11 @@ static Expr primary(Frontend *c)
     if (take(p, "__builtin_offsetof"))
         return offset_of(c, loc);
     if (identifier(p->text)) {
-        char id[NAME_SIZE];
-        const Local *entry;
+        char id[NAME_SIZE], symbol[NAME_SIZE];
+        const SourceModule *imported = read_name(c, p, id);
+        const SourceModule *unit = imported ? imported : c->unit;
+        const Local *entry = file_name(c, imported, id);
         int f;
-        name(p, id);
-        entry = ordinary(c, id);
         if (entry) {
             if (entry->alias)
                 fail(loc, "typedef name is not an expression", id);
@@ -1498,20 +1632,22 @@ static Expr primary(Frontend *c)
                 return global_expr(c, (unsigned)entry->global_index, loc);
             return entry->object;
         }
-        f = ir_global(c->module, id);
-        if (f >= 0)
+        scoped_symbol(symbol, unit, id, loc);
+        f = ir_global(c->module, symbol);
+        if (f >= 0 && (!imported || c->global_exports[f]))
             return global_expr(c, (unsigned)f, loc);
-        f = ir_function(c->module, id);
-        if (f >= 0) {
+        function_symbol(c, symbol, unit, id, loc);
+        f = ir_function(c->module, symbol);
+        if (f >= 0 && (!imported || c->function_exports[f])) {
             Operation *op;
             if (is(c, "("))
                 return call_fn(c, (unsigned)f, NULL, loc);
             op = append(c, loc, ADDRESS);
             op->type = PTR;
-            strcpy(op->name, id);
+            strcpy(op->name, symbol);
             return rvalue(function_type(c, &c->prototypes[f]), result(c, op, PTR));
         }
-        fail(loc, "unknown C identifier", id);
+        fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9')
         return integer_literal(c);
@@ -1581,7 +1717,7 @@ static Expr postfix_tail(Frontend *c, Expr base)
             fail(loc, "member access requires an addressable structure", NULL);
         name(p, id);
         r = &c->records[c->types[base.type].ref];
-        if (!r->complete)
+        if (!complete_record(c, r))
             fail(loc, "incomplete structure type", r->name);
         m = member(r, id);
         if (!m)
@@ -2298,7 +2434,7 @@ static void initialize(Frontend *c, Expr dest, Location loc)
 
 static int starts_type(Frontend *c)
 {
-    return is(c, "typedef") || is(c, "static") || type_token(c, c->p->text);
+    return is(c, "typedef") || is(c, "static") || type_token(c, c->p);
 }
 
 static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
@@ -2334,9 +2470,16 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
             parameter_list(c, &decl, type);
             type = function_type(c, &decl.type);
         }
-        if (file_scope && (ir_global(c->module, id) >= 0 || ir_function(c->module, id) >= 0))
-            fail(loc, "typedef conflicts with an ordinary identifier", id);
-        local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
+        Local *entry;
+        if (file_scope) {
+            char symbol[NAME_SIZE];
+            scoped_symbol(symbol, c->unit, id, loc);
+            if (ir_global(c->module, symbol) >= 0 || ir_function(c->module, symbol) >= 0)
+                fail(loc, "typedef conflicts with an ordinary identifier", id);
+        }
+        entry = local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
+        if (file_scope)
+            export_name(c, entry);
     } while (take(c->p, ","));
     expect(c->p, ";");
 }
@@ -2740,9 +2883,20 @@ static int static_address(Frontend *c, CType type, const Global *object,
         symbol = c->module->globals[id].name;
         from = pointer(c, array_element(c, c->global_types[id]));
     } else if (identifier(p->text)) {
-        const Local *entry = ordinary(c, p->text);
-        int global = entry ? entry->global_index : ir_global(c->module, p->text);
-        int function = entry ? -1 : ir_function(c->module, p->text);
+        Parser look = *p;
+        char id[NAME_SIZE], qualified[NAME_SIZE];
+        const SourceModule *imported = read_name(c, &look, id);
+        const SourceModule *unit = imported ? imported : c->unit;
+        const Local *entry = file_name(c, imported, id);
+        int global, function;
+        scoped_symbol(qualified, unit, id, loc);
+        global = entry ? entry->global_index : ir_global(c->module, qualified);
+        function_symbol(c, qualified, unit, id, loc);
+        function = entry ? -1 : ir_function(c->module, qualified);
+        if (imported && global >= 0 && !c->global_exports[global])
+            global = -1;
+        if (imported && function >= 0 && !c->function_exports[function])
+            function = -1;
         if (global >= 0 && (addressed || kind(c, c->global_types[global]) == C_ARRAY)) {
             CType source = c->global_types[global];
             symbol = c->module->globals[global].name;
@@ -2755,7 +2909,7 @@ static int static_address(Frontend *c, CType type, const Global *object,
         } else {
             return 0;
         }
-        next(p);
+        *p = look;
     } else if (addressed) {
         fail(loc, "expected a symbol in static pointer initializer", NULL);
     } else {
@@ -2890,14 +3044,32 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
     c->global_types[index] = type;
 }
 
+static void file_object(Frontend *c, const char *id, CType type, int external, int internal, Location loc)
+{
+    char symbol[NAME_SIZE];
+    int previous;
+    scoped_symbol(symbol, c->unit, id, loc);
+    previous = ir_global(c->module, symbol);
+    if (c->unit && c->exporting && previous >= 0)
+        c->module->globals[previous].internal = 0;
+    if (c->unit)
+        internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
+    global_declaration(c, symbol, type, external, internal, loc);
+    if (c->unit && c->exporting)
+        c->global_exports[ir_global(c->module, symbol)] = 1;
+}
+
 static void external(Frontend *c)
 {
     Declarator decl;
     char id_text[NAME_SIZE], symbol[NAME_SIZE];
     Location loc = c->p->loc;
-    int id, declared = 0, internal = 0, alias = 0, no_return = 0;
+    int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1;
     CType base, type;
+    c->exporting = c->unit && take(c->p, "export");
     if (is(c, "_Static_assert")) {
+        if (c->exporting)
+            fail(loc, "static assertion cannot be exported", NULL);
         static_assertion(c);
         return;
     }
@@ -2911,7 +3083,7 @@ static void external(Frontend *c)
         else if (take(c->p, "typedef"))
             alias++;
     }
-    if (internal + declared + alias > 1)
+    if (internal + declared + alias > 1 || (internal && c->exporting))
         fail(loc, "conflicting storage classes", NULL);
     base = base_type(c, 1);
     if (alias) {
@@ -2921,17 +3093,28 @@ static void external(Frontend *c)
         return;
     }
     if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && take(c->p, ";")) {
+        if (c->exporting && kind(c, base) == C_RECORD) {
+            Record *r = &c->records[c->types[base].ref];
+            if (r->owner != c->unit || !r->name[0])
+                fail(loc, "expected a named structure owned by the exporting module", r->name);
+            if (!r->exported)
+                r->exported = 1;
+        }
         if (no_return)
             fail(loc, "_Noreturn requires a function declaration", NULL);
         return;
     }
     type = declarator(c, base, id_text, 1);
     if (take(c->p, "::")) {
-        int index = tag_id(c, id_text);
+        int index;
+        char tag[NAME_SIZE];
         Record *r;
         Member *m;
-        if (internal)
-            fail(loc, "member methods require external linkage", id_text);
+        scoped_symbol(tag, c->unit, id_text, loc);
+        index = tag_id(c, tag);
+        method_record = index;
+        if (internal || c->exporting)
+            fail(loc, "member method linkage follows its structure", id_text);
         if (index < 0 || !c->records[index].complete)
             fail(loc, "unknown method structure tag", id_text);
         r = &c->records[index];
@@ -2948,30 +3131,37 @@ static void external(Frontend *c)
         if (!is(c, "(")) {
             if (no_return)
                 fail(loc, "_Noreturn requires a function declaration", id_text);
-            global_declaration(c, id_text, type, declared, internal, loc);
+            file_object(c, id_text, type, declared, internal, loc);
             while (take(c->p, ",")) {
                 type = declarator(c, base, id_text, 1);
                 if (ordinary(c, id_text))
                     fail(loc, "declaration conflicts with a typedef name", id_text);
-                global_declaration(c, id_text, type, declared, internal, loc);
+                file_object(c, id_text, type, declared, internal, loc);
             }
             expect(c->p, ";");
             return;
         }
-        strcpy(symbol, id_text);
+        function_symbol(c, symbol, c->unit, id_text, loc);
+        if (c->unit && !c->exporting && strcmp(symbol, "main"))
+            internal = 1;
     }
     if (ir_global(c->module, symbol) >= 0)
         fail(loc, "symbol is both a function and a global object", symbol);
-    parameter_list(c, &decl, type);
+    if (method_record >= 0)
+        method_parameters(c, &decl, type, (unsigned)method_record, loc);
+    else
+        parameter_list(c, &decl, type);
     id = ir_function(c->module, symbol);
     if (id >= 0) {
         int previous = c->module->functions[id].internal;
-        if (internal && !previous)
+        if (!c->unit && internal && !previous)
             fail(loc, "conflicting function linkage", symbol);
-        internal = previous;
+        internal = c->exporting ? 0 : previous;
     }
     id = add_function(c, loc, symbol, &decl.type);
     c->module->functions[id].internal = internal;
+    if (c->unit && c->exporting)
+        c->function_exports[id] = 1;
     if (no_return) {
         Function *f = &c->module->functions[id];
         unsigned i;
@@ -3085,17 +3275,44 @@ static void function_shapes(Frontend *c)
     }
 }
 
-void c_parse(Module *m, const Target *t, Parser *p)
+static Frontend *start_frontend(Module *m, const Target *t)
 {
     Frontend *c = host_resize(NULL, sizeof *c);
     memset(c, 0, sizeof *c);
     c->module = m;
-    c->p = p;
     c->target = t;
     strcpy(m->target, t->name);
     m->layout = target_layout(t);
+    return c;
+}
+
+static void parse_unit(Frontend *c, Parser *p)
+{
+    c->p = p;
+    c->local_count = 0;
     while (p->text[0])
         external(c);
+}
+
+void c_parse(Module *m, const Target *t, Parser *p)
+{
+    Frontend *c = start_frontend(m, t);
+    parse_unit(c, p);
     function_shapes(c);
+    host_resize(c, 0);
+}
+
+void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
+                     const SourceModule *entry)
+{
+    unsigned i;
+    Frontend *c = start_frontend(m, t);
+    c->entry = entry;
+    for (i = 0; i < count; ++i) {
+        c->unit = order[i];
+        parse_unit(c, &order[i]->body);
+    }
+    function_shapes(c);
+    host_resize(c->exports, 0);
     host_resize(c, 0);
 }

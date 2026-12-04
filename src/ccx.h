@@ -279,7 +279,27 @@ void ir_free_function(Function *f);
 void ir_free_module(Module *m);
 void ir_data_relocation(Module *m, Location loc, const char *object, unsigned offset, const char *symbol);
 void ir_write(const char *path, const Module *m);
+typedef struct SourceModule SourceModule;
+
+typedef struct {
+    SourceModule *module;
+    Location loc;
+    char alias[NAME_SIZE];
+} SourceImport;
+
+struct SourceModule {
+    char name[NAME_SIZE];
+    const char *path;
+    char *text;
+    Parser body;
+    SourceImport *imports;
+    unsigned import_count;
+    int visit;
+};
+
 void c_parse(Module *m, const Target *t, Parser *p);
+void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
+                     const SourceModule *entry);
 void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count,
                   const Target *target);
 void c_source_free(CSource *s);

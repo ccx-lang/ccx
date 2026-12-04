@@ -1,0 +1,25 @@
+module app.main;
+import util.counter as counter;
+
+struct Counter {
+    long unrelated;
+};
+
+static int reads;
+static struct counter::Counter *access(struct counter::Counter *value)
+{
+    ++reads;
+    return value;
+}
+
+int main(void)
+{
+    struct Counter local = {37};
+    struct counter::Counter value = {counter::BASE};
+    const struct counter::Counter *view = &value;
+    counter::Count delta = (counter::Count)local.unrelated;
+    access(&value)->add(delta);
+    if (reads != 1)
+        return 1;
+    return view->get();
+}

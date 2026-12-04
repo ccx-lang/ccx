@@ -2,17 +2,85 @@
 
 #include <string.h>
 
-enum { MAX_INCLUDES = 64 };
+enum { MAX_INCLUDES = 64, MAX_IMPORTS = 64 };
 
 typedef struct {
-    const char *target, *output;
+    const char *target, *output, *entry;
     const char *sources[MAX_FUNCS], *includes[MAX_INCLUDES];
-    unsigned source_count, include_count;
+    SourceModule *modules;
+    unsigned source_count, include_count, module_count;
 } Manifest;
 
 static int horizontal_space(char ch)
 {
     return ch == ' ' || ch == '\t' || ch == '\r';
+}
+
+static SourceModule *find_module(const Manifest *m, const char *id)
+{
+    unsigned i;
+    for (i = 0; i < m->module_count; ++i)
+        if (!strcmp(m->modules[i].name, id))
+            return &m->modules[i];
+    return NULL;
+}
+
+static int module_component_first(char ch)
+{
+    return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+static void read_module_name(Parser *p, char out[NAME_SIZE])
+{
+    size_t length = 0;
+    for (;;) {
+        char component[NAME_SIZE];
+        size_t size;
+        name(p, component);
+        size = strlen(component);
+        if (size + length >= NAME_SIZE)
+            fail(p->loc, "module name exceeds length limit", component);
+        strcpy(out + length, component);
+        length += size;
+        if (!take(p, "."))
+            break;
+        if (length + 1 >= NAME_SIZE)
+            fail(p->loc, "module name exceeds length limit", out);
+        out[length++] = '.';
+        out[length] = 0;
+    }
+}
+
+static void add_module(Manifest *m, char *value, Location loc)
+{
+    char *path = value;
+    size_t length;
+    SourceModule *unit;
+    int first = 1;
+    while (*path && !horizontal_space(*path)) {
+        char ch = *path++;
+        if (first ? !module_component_first(ch) :
+                    !(module_component_first(ch) || (ch >= '0' && ch <= '9') || ch == '.'))
+            fail(loc, "invalid manifest module name", value);
+        first = ch == '.';
+    }
+    length = (size_t)(path - value);
+    if (!length || first || length >= NAME_SIZE || !*path)
+        fail(loc, "module directive requires a module name and source path", value);
+    *path++ = 0;
+    while (horizontal_space(*path))
+        ++path;
+    if (!*path)
+        fail(loc, "missing module source path", value);
+    if (find_module(m, value))
+        fail(loc, "duplicate module in manifest", value);
+    if (m->module_count == MAX_FUNCS)
+        fail(loc, "too many manifest modules", NULL);
+    m->modules = host_resize(m->modules, (m->module_count + 1) * sizeof *m->modules);
+    unit = &m->modules[m->module_count++];
+    memset(unit, 0, sizeof *unit);
+    strcpy(unit->name, value);
+    unit->path = path;
 }
 
 static void read_manifest(Manifest *m, char *text, const char *path)
@@ -50,6 +118,12 @@ static void read_manifest(Manifest *m, char *text, const char *path)
                 if (m->output)
                     fail(loc, "duplicate manifest output", NULL);
                 m->output = value;
+            } else if (!strcmp(key, "entry")) {
+                if (m->entry)
+                    fail(loc, "duplicate manifest entry module", NULL);
+                m->entry = value;
+            } else if (!strcmp(key, "module")) {
+                add_module(m, value, loc);
             } else if (!strcmp(key, "source")) {
                 if (m->source_count == MAX_FUNCS)
                     fail(loc, "too many manifest sources", NULL);
@@ -64,15 +138,99 @@ static void read_manifest(Manifest *m, char *text, const char *path)
         }
         ++loc.line;
     }
-    if (!m->source_count)
+    if (!m->source_count && !m->module_count)
         fail((Location){path, 0, 0}, "manifest requires at least one source", NULL);
+}
+
+static void read_module(const Manifest *m, SourceModule *unit)
+{
+    CSource source = {0};
+    Parser *p = &unit->body;
+    char id[NAME_SIZE];
+    unit->text = host_read(unit->path);
+    source.text = unit->text;
+    c_parser_init(p, unit->path, &source);
+    expect(p, "module");
+    read_module_name(p, id);
+    if (strcmp(unit->name, id))
+        fail(p->loc, "module declaration does not match manifest", id);
+    expect(p, ";");
+    while (take(p, "import")) {
+        SourceImport import;
+        unsigned i;
+        import.loc = p->loc;
+        read_module_name(p, id);
+        import.module = find_module(m, id);
+        if (!import.module)
+            fail(import.loc, "unknown imported module", id);
+        expect(p, "as");
+        name(p, import.alias);
+        expect(p, ";");
+        for (i = 0; i < unit->import_count; ++i)
+            if (!strcmp(unit->imports[i].alias, import.alias))
+                fail(import.loc, "duplicate import alias", import.alias);
+        if (unit->import_count == MAX_IMPORTS)
+            fail(import.loc, "too many module imports", unit->name);
+        unit->imports = host_resize(unit->imports, (unit->import_count + 1) * sizeof *unit->imports);
+        unit->imports[unit->import_count++] = import;
+    }
+}
+
+static void visit_module(SourceModule *unit, Location loc, SourceModule **order, unsigned *count)
+{
+    unsigned i;
+    if (unit->visit == 2)
+        return;
+    if (unit->visit == 1)
+        fail(loc, "module import cycle reaches", unit->name);
+    unit->visit = 1;
+    for (i = 0; i < unit->import_count; ++i) {
+        const SourceImport *import = &unit->imports[i];
+        visit_module(import->module, import->loc, order, count);
+    }
+    unit->visit = 2;
+    order[(*count)++] = unit;
+}
+
+static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code *code, ElfImage *object)
+{
+    SourceModule *order[MAX_FUNCS], *sorted[MAX_FUNCS], *entry = NULL;
+    unsigned i, count = 0;
+    if (m->entry) {
+        entry = find_module(m, m->entry);
+        if (!entry)
+            fail((Location){0}, "unknown entry module", m->entry);
+    }
+    for (i = 0; i < m->module_count; ++i) {
+        SourceModule *unit = &m->modules[i];
+        unsigned at = i;
+        read_module(m, unit);
+        while (at && strcmp(sorted[at - 1]->name, unit->name) > 0) {
+            sorted[at] = sorted[at - 1];
+            --at;
+        }
+        sorted[at] = unit;
+    }
+    for (i = 0; i < m->module_count; ++i)
+        visit_module(sorted[i], (Location){sorted[i]->path, 1, 1}, order, &count);
+    c_parse_modules(ir, t, order, count, entry);
+    ir_validate(ir);
+    compile(code, ir, t, 0, 1);
+    object->path = sorted[0]->path;
+    object->bytes = elf_image(t, ir, code, 0, &object->size);
+    code_reset(code);
+    ir_free_module(ir);
+    for (i = 0; i < m->module_count; ++i) {
+        host_resize(m->modules[i].text, 0);
+        host_resize(m->modules[i].imports, 0);
+    }
 }
 
 void build_compiler(const char *manifest, const char *output, const char *target_path,
                     Target *t, Module *m, Code *code)
 {
     Manifest config = {0};
-    ElfImage objects[MAX_FUNCS];
+    ElfImage objects[MAX_FUNCS + 1];
     Parser p;
     char *text = host_read(manifest), *description;
     unsigned i;
@@ -106,11 +264,16 @@ void build_compiler(const char *manifest, const char *output, const char *target
         c_source_free(&source);
     }
 
-    elf_link_images(t, m, code, objects, config.source_count);
+    if (config.module_count)
+        compile_modules(&config, t, m, code, &objects[i++]);
+    else if (config.entry)
+        fail((Location){manifest, 1, 1}, "entry requires a module source", config.entry);
+    elf_link_images(t, m, code, objects, i);
     elf_write(output, t, m, code, 1);
     code_reset(code);
     ir_free_module(m);
-    for (i = 0; i < config.source_count; ++i)
-        host_resize(objects[i].bytes, 0);
+    while (i)
+        host_resize(objects[--i].bytes, 0);
+    host_resize(config.modules, 0);
     host_resize(text, 0);
 }
