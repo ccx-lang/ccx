@@ -89,13 +89,37 @@ import runtime.linux as platform;
 
 ## 过渡种子记录
 
-使用源码提交 `8330b1f` 的 [自举清单](bootstrap.ccx) 和该版本的目标描述构建过渡种子。宿主版用 `make CC=clang CFLAGS="-O2 -Werror"` 构建，再用 `ccx build bootstrap.ccx --target-file=targets/<目标>.target -o <种子>` 生成静态种子。三个种子均已用于重建支持模块的编译器。
+使用源码提交 `8330b1f` 的 `bootstrap.ccx` 和该版本的目标描述构建过渡种子。宿主版用 `make CC=clang CFLAGS="-O2 -Werror"` 构建，再用 `ccx build bootstrap.ccx --target-file=targets/<目标>.target -o <种子>` 生成静态种子。三个种子均已用于重建支持模块的编译器。
 
 | 目标描述 | 过渡种子 SHA-256 |
 | --- | --- |
 | `riscv64-linux-lp64` | `0170ff3eb0f9da7335c123af2d99a44311237e5834458b6d8224eca6af050dc7` |
 | `aarch64-linux-lp64` | `ef426af926ae1afc160a42c04dfa31fed7ac99d5758ea6f5a72f36aab6139f12` |
 | `x86-64-linux-lp64` | `d782c15577c0ca4404ade6df4ead8c33df011b469b08a03a5d0554593269886b` |
+
+### 模块自举种子
+
+在 AArch64 Linux 上用每一跳生成的静态种子构建下一跳。依次使用 `8330b1f`、`1e8d6a6`、`32b466a`、`a7b9afa`、`1d9c709`、`da6a4f2`、`66b1c30`、`4173a22`、`2548d4e`、`1135509` 的源码。每跳在对应版本源码根目录运行 `ccx build bootstrap.ccx --target-file=targets/aarch64-linux-lp64.target -o ccx-seed`。构建 `32b466a` 时先用 `1e8d6a6` 的目标描述生成识别 `platform` 的编译器，再用新版本的描述重建。使用 `4173a22` 的静态编译器可为三种目标生成 `2548d4e` 的归档种子。
+
+三个架构各自用 `2548d4e` 的静态种子构建 `1135509`，再连续重建 Stage 1、2、3。在 `1135509` 的源码根目录重复下列命令，其中 `ccx-archive` 是匹配当前 Linux 架构的 `2548d4e` 种子，`profile` 对应该架构的目标包。
+
+```sh
+./ccx-archive build bootstrap.ccx --target-file="targets/$profile.target" -o ccx-seed
+./ccx-seed build bootstrap.ccx --target-file="targets/$profile.target" -o ccx-stage1
+./ccx-stage1 build bootstrap.ccx --target-file="targets/$profile.target" -o ccx-stage2
+./ccx-stage2 build bootstrap.ccx --target-file="targets/$profile.target" -o ccx-stage3
+cmp ccx-stage2 ccx-stage3
+```
+
+每个目标的种子与后续三代均字节一致。Stage 2 和 Stage 3 分别通过 `tests/check.sh`，由目标 Linux 原生执行或通过 QEMU 用户态执行。程序头和动态段检查确认产物无动态解释器或共享库依赖。使用 `strace -f -e trace=process` 或 `qemu-ARCH -strace` 检查重建过程，期间没有启动外部工具。
+
+| 目标描述 | `2548d4e` 归档种子 SHA-256 | `1135509` 模块种子 SHA-256 |
+| --- | --- | --- |
+| `riscv64-linux-lp64` | `4cd168b7e6a5725fd7c27d9b7263d7c21d8be7a2b84c8c26471b298daab9d6cd` | `ca809b5fd0d3e6e06333a727f66da847e2a156759251befcfe73fa4d7bdefe3c` |
+| `aarch64-linux-lp64` | `e88863fdeaba12a3ad7b83ce009b80165f488fb6fa121f214db7bf9c4bded584` | `19ac61832a55f8fa099dc32cf2c591b678dbbc4be5deb5647ab29e6764c87bdf` |
+| `x86-64-linux-lp64` | `95a8b872ef3133846bf6643eeded0c4134228e7a54accfa3073299f2392f9305` | `292bd5f2284ac6df981a32911e4883fdbff86e2c8c039a44431e900143f02feb` |
+
+本地分发包为 `build/bootstrap/1135509/ccx-1135509-linux-seeds.tar.gz`，包含三个静态种子、源码提交和 SHA-256 校验文件。对应回归、ELF 检查和进程追踪位于 `build/bootstrap/1135509/verification/`。`1135509` 提交前运行的 `make quality` 使用 LLVM 20，宿主插桩版行覆盖率为 92.81%，分支覆盖率为 81.56%。报告位于 `build/quality/run-8mi_wo92/`。
 
 ## 实施与独立验收
 
