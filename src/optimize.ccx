@@ -1,0 +1,444 @@
+module ccx.optimize;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+
+enum { MAX_INPUTS = 2 * types::MAX_ARGS + 1 };
+
+typedef struct {
+    types::Value *values[MAX_INPUTS];
+    unsigned count;
+} Inputs;
+
+static unsigned edge_count(const types::Operation *op)
+{
+    return op->kind == types::CBR ? 2 : op->kind == types::BR;
+}
+
+static int defines_value(const types::Operation *op)
+{
+    switch (op->kind) {
+    case types::CALL:
+    case types::ICALL:
+        return op->type != types::VOID && !op->return_layout.size;
+    case types::BINARY:
+    case types::ALLOC:
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::LOAD:
+    case types::COMPARE:
+    case types::CAST:
+    case types::ADDRESS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void operation_inputs(Inputs *inputs, const types::Function *f, types::Operation *op)
+{
+    unsigned argc = 0, i, e;
+    inputs->count = 0;
+    switch (op->kind) {
+    case types::ICALL:
+    case types::CALL:
+        if (op->kind == types::ICALL)
+            inputs->values[inputs->count++] = &op->callee;
+        if (op->return_layout.size)
+            inputs->values[inputs->count++] = &op->destination;
+        argc = op->argc;
+        break;
+    case types::RET:
+        argc = f->result != types::VOID;
+        break;
+    case types::CBR:
+    case types::LOAD:
+    case types::CAST:
+        argc = 1;
+        break;
+    case types::BINARY:
+    case types::COMPARE:
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::STORE:
+        argc = 2;
+        break;
+    default:
+        break;
+    }
+    for (i = 0; i < argc; ++i)
+        inputs->values[inputs->count++] = &op->args[i];
+    for (e = 0; e < edge_count(op); ++e)
+        for (i = 0; i < op->edges[e].argc; ++i)
+            inputs->values[inputs->count++] = &op->edges[e].args[i];
+}
+
+typedef struct {
+    unsigned char seen[types::MAX_BLOCKS];
+    unsigned sequence[types::MAX_BLOCKS], count;
+} Reachability;
+
+/* Every reachable block is visited after its dominators. */
+static void reachable(Reachability *r, const types::Function *f)
+{
+    unsigned i, e;
+    abi::memset(r, 0, sizeof *r);
+    r->seen[0] = 1;
+    r->count = 1;
+    for (i = 0; i < r->count; ++i) {
+        const types::Operation *term = &f->op[f->block[r->sequence[i]].end - 1];
+        for (e = 0; e < edge_count(term); ++e) {
+            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            if (!r->seen[dest]) {
+                r->seen[dest] = 1;
+                r->sequence[r->count++] = dest;
+            }
+        }
+    }
+}
+
+static types::uint64_t bit_mask(unsigned width)
+{
+    return 18446744073709551615UL >> (64 - width);
+}
+
+static types::int64_t signed_value(types::uint64_t bits, unsigned width)
+{
+    types::uint64_t mask = bit_mask(width);
+    bits &= mask;
+    if (bits >> (width - 1))
+        return -(types::int64_t)(mask - bits) - 1;
+    return (types::int64_t)bits;
+}
+
+typedef enum {
+    BIN_OTHER, BIN_ADD, BIN_SUB, BIN_MUL, BIN_AND, BIN_OR, BIN_XOR,
+    BIN_SHL, BIN_SHR_SIGNED, BIN_SHR_UNSIGNED
+} Binary;
+
+static Binary binary_kind(const char *name)
+{
+    static const char *const names[] = {
+        "add.wrap.", "sub.wrap.", "mul.wrap.", "and.", "or.", "xor.", "shl.", "shr.s.", "shr.u."
+    };
+    unsigned i;
+    types::size_t length = abi::strlen(name);
+    for (i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        types::size_t prefix = abi::strlen(names[i]);
+        if (length == prefix + 3 && !abi::strncmp(name, names[i], prefix))
+            return (Binary)(i + 1);
+    }
+    return BIN_OTHER;
+}
+
+static int fold_binary(const types::Operation *op, types::int64_t *answer)
+{
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t mask = bit_mask(width), result;
+    types::uint64_t a = (types::uint64_t)op->args[0].integer & mask;
+    types::uint64_t b = (types::uint64_t)op->args[1].integer & mask;
+    Binary kind = binary_kind(op->name);
+    if (op->args[1].name[0])
+        return 0;
+    switch (kind) {
+    case BIN_ADD: result = a + b; break;
+    case BIN_SUB: result = a - b; break;
+    case BIN_MUL: result = a * b; break;
+    case BIN_AND: result = a & b; break;
+    case BIN_OR: result = a | b; break;
+    case BIN_XOR: result = a ^ b; break;
+    case BIN_SHL:
+    case BIN_SHR_SIGNED:
+    case BIN_SHR_UNSIGNED:
+        if (b >= width)
+            return 0;
+        result = kind == BIN_SHL ? a << b : a >> b;
+        if (kind == BIN_SHR_SIGNED && a >> (width - 1))
+            result |= mask ^ (mask >> b);
+        break;
+    default:
+        return 0;
+    }
+    *answer = signed_value(result, width);
+    return 1;
+}
+
+static int fold_compare(const types::Operation *op, types::int64_t *answer)
+{
+    types::int64_t a = op->args[0].integer, b = op->args[1].integer;
+    if (op->args[1].name[0])
+        return 0;
+    if (!abi::strcmp(op->name, "eq"))
+        *answer = a == b;
+    else if (!abi::strcmp(op->name, "ne"))
+        *answer = a != b;
+    else if (!abi::strcmp(op->name, "lt.s"))
+        *answer = a < b;
+    else
+        *answer = (types::uint64_t)a < (types::uint64_t)b;
+    return 1;
+}
+
+static int fold_cast(const types::Operation *op, types::int64_t *answer)
+{
+    types::int64_t value = op->args[0].integer;
+    if (!abi::strcmp(op->name, "trunc"))
+        *answer = signed_value((types::uint64_t)value, 32);
+    else if (!abi::strcmp(op->name, "sext"))
+        *answer = value;
+    else if (!abi::strcmp(op->name, "zext"))
+        *answer = (types::uint32_t)value;
+    else if (!abi::strcmp(op->name, "narrow.i8s"))
+        *answer = signed_value((types::uint64_t)value, 8);
+    else if (!abi::strcmp(op->name, "narrow.i8u"))
+        *answer = (types::uint8_t)value;
+    else if (!abi::strcmp(op->name, "narrow.i16s"))
+        *answer = signed_value((types::uint64_t)value, 16);
+    else if (!abi::strcmp(op->name, "narrow.i16u"))
+        *answer = (types::uint16_t)value;
+    else
+        return 0;
+    return 1;
+}
+
+static int fold(const types::Operation *op, types::int64_t *answer)
+{
+    if (op->args[0].name[0])
+        return 0;
+    if (op->kind == types::BINARY)
+        return fold_binary(op, answer);
+    if (op->kind == types::COMPARE)
+        return fold_compare(op, answer);
+    if (op->kind == types::CAST)
+        return fold_cast(op, answer);
+    return 0;
+}
+
+typedef struct {
+    int known;
+    types::int64_t value;
+} Constant;
+
+static void propagate_constants(types::Function *f)
+{
+    Constant *constants = abi::host_resize(0, f->definitions * sizeof *constants);
+    Reachability r;
+    unsigned b, i, j;
+    if (f->definitions)
+        abi::memset(constants, 0, f->definitions * sizeof *constants);
+    reachable(&r, f);
+    for (b = 0; b < r.count; ++b) {
+        const types::Block *block = &f->block[r.sequence[b]];
+        for (i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            Inputs inputs;
+            types::int64_t result;
+            operation_inputs(&inputs, f, op);
+            for (j = 0; j < inputs.count; ++j) {
+                types::Value *v = inputs.values[j];
+                if (v->name[0]) {
+                    const Constant *constant = &constants[abi::ir_value(f, v->name)];
+                    if (constant->known) {
+                        v->name[0] = 0;
+                        v->integer = constant->value;
+                    }
+                }
+            }
+            if (fold(op, &result))
+                constants[op->result] = (Constant){1, result};
+        }
+    }
+    abi::host_resize(constants, 0);
+}
+
+static void simplify_branches(types::Function *f)
+{
+    unsigned i;
+    for (i = 0; i < f->blocks; ++i) {
+        types::Operation *op = &f->op[f->block[i].end - 1];
+        if (op->kind != types::CBR || op->args[0].name[0])
+            continue;
+        if (!op->args[0].integer)
+            op->edges[0] = op->edges[1];
+        op->kind = types::BR;
+    }
+}
+
+static int discardable(const types::Operation *op)
+{
+    switch (op->kind) {
+    case types::BINARY:
+        return binary_kind(op->name) != BIN_OTHER;
+    case types::ALLOC:
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::COMPARE:
+    case types::CAST:
+    case types::ADDRESS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+typedef struct Liveness {
+    unsigned char live[types::MAX_IR_OPS];
+    unsigned work[types::MAX_IR_OPS], count;
+} Liveness;
+
+impl Liveness {
+    void mark(unsigned index)
+    {
+        if (!self->live[index]) {
+            self->live[index] = 1;
+            self->work[self->count++] = index;
+        }
+    }
+}
+
+typedef struct Rewrite {
+    types::Operation *operations;
+    types::Definition *definitions;
+    unsigned op_count, def_count;
+} Rewrite;
+
+impl Rewrite {
+    void operation(const types::Function *f, unsigned block, unsigned index)
+    {
+        types::Operation *op = &self->operations[self->op_count];
+        *op = f->op[index];
+        if (defines_value(op)) {
+            types::Definition *def = &self->definitions[self->def_count];
+            *def = f->def[op->result];
+            def->block = (int)block;
+            def->order = (int)self->op_count;
+            op->result = self->def_count++;
+        }
+        ++self->op_count;
+    }
+}
+
+static void compact(types::Function *f, const Reachability *r, const Liveness *l)
+{
+    Rewrite output = {0};
+    unsigned b, i, blocks = 0;
+    output.operations = abi::host_resize(0, l->count * sizeof *f->op);
+    output.definitions = abi::host_resize(0, f->definitions * sizeof *f->def);
+    output.def_count = f->argc;
+    if (f->argc)
+        abi::memcpy(output.definitions, f->def, f->argc * sizeof *f->def);
+
+    /* An alloc denotes a frame slot even if its original block cannot execute. */
+    for (b = 1; b < f->blocks; ++b)
+        if (!r->seen[b])
+            for (i = f->block[b].first; i < f->block[b].end; ++i)
+                if (l->live[i])
+                    output.operation(f, 0, i);
+
+    for (b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        unsigned start = blocks ? output.op_count : 0, params = output.def_count;
+        if (!r->seen[b])
+            continue;
+        for (i = 0; i < block.argc; ++i) {
+            types::Definition *def = &output.definitions[output.def_count++];
+            *def = f->def[block.param_base + i];
+            def->block = (int)blocks;
+        }
+        for (i = block.first; i < block.end; ++i)
+            if (l->live[i])
+                output.operation(f, blocks, i);
+        block.param_base = params;
+        block.first = start;
+        block.end = output.op_count;
+        f->block[blocks++] = block;
+    }
+    abi::host_resize(f->op, 0);
+    abi::host_resize(f->def, 0);
+    f->op = output.operations;
+    f->op_capacity = f->operations = output.op_count;
+    f->def = output.definitions;
+    f->def_capacity = f->definitions = output.def_count;
+    f->blocks = blocks;
+}
+
+static void eliminate_dead_code(types::Function *f)
+{
+    Reachability r;
+    Liveness *l = abi::host_resize(0, sizeof *l);
+    unsigned b, i, j;
+    abi::memset(l, 0, sizeof *l);
+    reachable(&r, f);
+    for (b = 0; b < r.count; ++b) {
+        const types::Block *block = &f->block[r.sequence[b]];
+        for (i = block->first; i < block->end; ++i)
+            if (!discardable(&f->op[i]))
+                l->mark(i);
+    }
+    for (i = 0; i < l->count; ++i) {
+        Inputs inputs;
+        operation_inputs(&inputs, f, &f->op[l->work[i]]);
+        for (j = 0; j < inputs.count; ++j) {
+            const types::Value *v = inputs.values[j];
+            if (v->name[0]) {
+                int order = f->def[abi::ir_value(f, v->name)].order;
+                if (order >= 0)
+                    l->mark((unsigned)order);
+            }
+        }
+    }
+    if (l->count != f->operations || r.count != f->blocks)
+        compact(f, &r, l);
+    abi::host_resize(l, 0);
+}
+
+static void check_target_operations(const types::Target *target, const types::Function *f)
+{
+    unsigned i;
+    for (i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        char name[types::NAME_SIZE + 4];
+        char *suffix;
+        const types::Rule *rule;
+        types::int64_t args[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], op->args[1].integer};
+        if (op->kind != types::BINARY)
+            continue;
+        abi::strcpy(name, op->name);
+        suffix = name + abi::strlen(name);
+        abi::strcpy(suffix, ".reg");
+        if (abi::target_rule(target, name))
+            continue;
+        abi::strcpy(suffix, ".imm");
+        rule = abi::target_rule(target, name);
+        if (!rule || op->args[1].name[0] || !abi::target_fits(target, rule, args))
+            abi::fail(op->loc, "target lacks arithmetic rule", op->name);
+    }
+}
+
+typedef void (*Pass)(types::Function *);
+
+typedef struct {
+    const Pass *passes;
+    unsigned count;
+} Pipeline;
+
+extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
+{
+    static const Pass basic[] = {propagate_constants, simplify_branches, eliminate_dead_code};
+    static const Pipeline strategies[] = {{0, 0}, {basic, sizeof basic / sizeof basic[0]}};
+    const Pipeline *pipeline = &strategies[strategy];
+    unsigned f, pass;
+    abi::ir_validate(module);
+    if (!pipeline->count)
+        return;
+    for (f = 0; f < module->count; ++f) {
+        types::Function *function = &module->functions[f];
+        if (function->declared)
+            continue;
+        check_target_operations(target, function);
+        for (pass = 0; pass < pipeline->count; ++pass)
+            pipeline->passes[pass](function);
+    }
+    abi::ir_validate(module);
+}

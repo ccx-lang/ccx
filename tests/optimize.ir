@@ -1,0 +1,47 @@
+ir 1
+target riscv64-linux-lp64
+
+func @main() -> i32 {
+entry:
+  br setup
+result(%value: i32):
+  %saved = load volatile i32 %slot, align 4
+  %answer = add.wrap.i32 %value, %saved
+  ret %answer
+dead:
+  %slot = alloc 4, 4
+  store i32 %slot, 123
+  br result(0)
+setup:
+  %dead_value = mul.wrap.i32 91, 93
+  %division = div.s.i32 43, 2
+  %wrap = add.wrap.i64 9223372036854775807, 1
+  %low = trunc i32 %wrap
+  %signed_byte = narrow.i8s i32 255
+  %unsigned_byte = narrow.i8u i32 -1
+  %signed_half = narrow.i16s i32 65535
+  %unsigned_half = narrow.i16u i32 -1
+  %signed_long = sext i64 %signed_byte
+  %unsigned_long = zext i64 %signed_half
+  %same = cmp eq i64 %signed_long, -1
+  %high = cmp eq i64 %unsigned_long, 4294967295
+  %wrap_ok = cmp eq i32 %low, 0
+  %byte_ok = cmp eq i32 %unsigned_byte, 255
+  %half_ok = cmp eq i32 %unsigned_half, 65535
+  %widths = and.i32 %byte_ok, %half_ok
+  %longs = and.i32 %same, %high
+  %values = and.i32 %widths, %longs
+  %condition = and.i32 %values, %wrap_ok
+  store volatile i32 %slot, 7, align 4
+  cbr i32 %condition, result(35), dead
+}
+
+func @takes_false() -> i32 {
+entry:
+  %zero = xor.i32 12, 12
+  cbr i32 %zero, dead, answer(42)
+dead:
+  unreachable
+answer(%value: i32):
+  ret %value
+}

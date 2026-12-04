@@ -10,7 +10,7 @@ HOST_RUNTIME += build/host_darwin.c
 else
 HOST_RUNTIME += build/host_linux.c
 endif
-HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c build/unit.c
+HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c build/unit.c
 SOURCES = $(filter-out build/unit.c,$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
@@ -61,6 +61,7 @@ check: ccx build/unit
 	sh tests/macho.sh ./ccx
 	sh tests/macho.sh ./ccx x86-64-macos-lp64
 	sh tests/elf_interop.sh ./ccx
+	sh tests/optimize.sh ./ccx
 
 quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)

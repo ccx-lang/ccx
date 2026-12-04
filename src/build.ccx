@@ -881,6 +881,7 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
 {
     types::size_t size;
     types::Digest digest;
+    unsigned char strategy[4];
     unsigned char *program;
     if (!options->cache_directory)
         return;
@@ -892,6 +893,8 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     abi::digest_init(&digest);
     abi::digest_update(&digest, description, abi::strlen(description));
     abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    abi::put_le(strategy, options->optimization, sizeof strategy);
+    abi::digest_update(&digest, strategy, sizeof strategy);
     abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);
     cache->directory = options->cache_directory;
@@ -1075,7 +1078,8 @@ impl ModuleBuild {
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ObjectImage *objects, types::BuildFormat format, const char *output,
-                                const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage)
+                                const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
+                                types::Optimization optimization)
 {
     types::SourceModule *entry = 0;
     types::SourceModule *roots[types::MAX_FUNCS];
@@ -1122,7 +1126,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE ? &owners : 0, cache, format == types::BUILD_HOST_C,
                          coverage);
-    abi::ir_validate(ir);
+    abi::ir_prepare(ir, t, optimization);
     if (coverage)
         coverage_entry(coverage, ir);
     if (stats->enabled) {
@@ -1176,6 +1180,8 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
 
     if (format != types::BUILD_EXECUTABLE && (options->cache_directory || options->statistics))
         abi::fail((source::Location){manifest, 0, 0}, "cache and statistics require executable build output", 0);
+    if (format == types::BUILD_HOST_C && options->optimization != types::OPT_NONE)
+        abi::fail((source::Location){manifest, 0, 0}, "optimization requires machine code build output", 0);
     if (options->statistics && !abi::strcmp(output, options->statistics))
         abi::fail((source::Location){manifest, 0, 0}, "statistics path matches output", output);
     if (profile && (format != types::BUILD_EXECUTABLE || options->cache_directory))
@@ -1201,7 +1207,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         types::ObjectImage object;
         if (!config.module_count || config.source_count)
             abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
-        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0);
+        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0, options->optimization);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -1217,7 +1223,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         source.text = abi::host_read(object->path);
         abi::c_parser_init(&p, object->path, &source);
         abi::c_parse_covered(m, t, &p, profile);
-        abi::ir_validate(m);
+        abi::ir_prepare(m, t, options->optimization);
         if (profile)
             coverage_entry(profile, m);
         abi::compile(code, m, t, 0, 1);
@@ -1228,7 +1234,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
 
     if (config.module_count)
-        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats, profile);
+        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats, profile, options->optimization);
     else if (config.entry || config.link_count)
         abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;

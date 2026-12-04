@@ -96,12 +96,13 @@ def check_cpu(path, profile):
         raise RuntimeError(f"expected a {profile} Mach-O binary at {path}")
 
 
-def verify(seed, output, profile):
+def verify(seed, output, profile, optimization):
     os.chdir(ROOT)
     target_file = Path("targets") / f"{profile}.target"
     output.mkdir(parents=True)
     check_cpu(seed, profile)
     compiler = seed
+    options = [f"-O{optimization}"] if optimization is not None else []
     with (output / "bootstrap.log").open("w") as log:
         log.write(f"{platform.platform()}\n")
         log.write(f"seed {hashlib.sha256(seed.read_bytes()).hexdigest()} {seed}\n")
@@ -118,7 +119,7 @@ def verify(seed, output, profile):
         for stage in range(1, 4):
             target = output / f"ccx-stage{stage}"
             under_process_trace([str(compiler), "build", str(MANIFEST),
-                                 f"--target-file={target_file}", "-o", str(target)], log)
+                                 f"--target-file={target_file}", *options, "-o", str(target)], log)
             check_cpu(target, profile)
             log.write(f"stage {stage} {hashlib.sha256(target.read_bytes()).hexdigest()}\n")
             log.flush()
@@ -134,7 +135,8 @@ def verify(seed, output, profile):
             for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate],
                             ["sh", "tests/check.sh", candidate],
                             ["sh", "tests/macho.sh", candidate, profile],
-                            ["sh", "tests/elf_interop.sh", candidate]):
+                            ["sh", "tests/elf_interop.sh", candidate],
+                            ["sh", "tests/optimize.sh", candidate]):
                 log.write(f"$ {shlex.join(map(str, command))}\n")
                 log.flush()
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -147,10 +149,11 @@ def main():
     parser.add_argument("seed", type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("output", type=lambda path: Path(path).resolve())
     parser.add_argument("--target", choices=TARGET_CPUS, default="aarch64-macos-lp64")
+    parser.add_argument("-O", choices=("0", "1"), help="optimization level for each rebuild")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("the bootstrap runner requires macOS")
-    verify(args.seed, args.output, args.target)
+    verify(args.seed, args.output, args.target, args.O)
 
 
 if __name__ == "__main__":

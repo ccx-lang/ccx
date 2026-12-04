@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
-             ("parse", "digest", "ir_write", "target", "ir", "code", "elf", "macho", "object", "c", "build"))
+             ("parse", "digest", "ir_write", "target", "ir", "optimize", "code", "elf", "macho", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
@@ -190,6 +190,18 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         for profile, args in ((first, ["yes"]), (second, [])):
             command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile",
                      profile, *runner, executable_file, *args], log, expected=42)
+        optimized = output / "optimized"
+        optimized_map = output / "optimized.map"
+        command([compiler, f"--target={target}", "--emit=exe", "-O1", f"--coverage-map={optimized_map}",
+                 fixture, "-o", optimized], log, env)
+        if map_file.read_bytes() != optimized_map.read_bytes():
+            raise GateError(f"optimization changed the native coverage mapping for {target}")
+        for baseline, args in ((first, ["yes"]), (second, [])):
+            optimized_profile = output / f"optimized-{baseline.name}"
+            command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile",
+                     optimized_profile, *runner, optimized, *args], log, expected=42)
+            if baseline.read_bytes() != optimized_profile.read_bytes():
+                raise GateError(f"optimization changed the native coverage counts for {target}")
         result = output / "coverage.json"
         command([*tool, map_file, first, second, "--min-branches=100"], log, output=result)
         source_file = json.loads(result.read_text())["files"][str(fixture)]
@@ -272,6 +284,8 @@ def fuzz(clang, cli, host_view, report, runs):
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
         ("ir", b"I", ROOT / "tests/rv64.ir"),
         ("ir-operations", b"I", ROOT / "tests/ir_operations.ir"),
+        ("optimize", b"O", ROOT / "tests/optimize.ir"),
+        ("optimize-operations", b"O", ROOT / "tests/ir_operations.ir"),
         ("c", b"C", ROOT / "tests/members.c"),
         ("callbacks", b"C", ROOT / "tests/callbacks.c"),
         ("arrays", b"C", ROOT / "tests/arrays.c"),
@@ -399,6 +413,7 @@ def run(args, report):
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
+    command(["sh", "tests/optimize.sh", cli], report / "optimize.log", env)
     native = report / "reference"
     rv = report / "rv64"
     command([clang, *WARNINGS, "tests/compile.c", "-o", native], report / "compile.log")
@@ -417,6 +432,7 @@ def run(args, report):
         command(["sh", "tests/macho.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)
+        command(["sh", "tests/optimize.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
 

@@ -231,7 +231,7 @@ static void exercise(unsigned char kind)
         if (strcmp(module.target, target.name))
             return;
     }
-    ir_validate(&module);
+    ir_prepare(&module, &target, kind == 'O' ? OPT_BASIC : OPT_NONE);
     compile(&code, &module, &target, 0, 1);
     elf_write("output", &target, &module, &code, 0);
 }
@@ -240,7 +240,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!size || size > 16384)
         return 0;
-    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'C' && data[0] != 'I' && data[0] != 'B')
+    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'C' && data[0] != 'I' && data[0] != 'O' && data[0] != 'B')
         return 0;
     input = data + 1;
     input_size = size - 1;

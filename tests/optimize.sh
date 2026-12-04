@@ -1,0 +1,126 @@
+#!/bin/sh
+set -eu
+
+ccx=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+host=$(uname -s):$(uname -m)
+printf 'int increment(int value) { return value + 2; }\n' > "$tmp/increment.c"
+
+run()
+{
+    status=0
+    "$@" || status=$?
+    test "$status" -eq 42
+}
+
+run_target()
+{
+    profile=$1
+    executable=$2
+    case "$profile:$host" in
+        riscv64-linux-lp64:Linux:riscv64|aarch64-linux-lp64:Linux:aarch64|x86-64-linux-lp64:Linux:x86_64)
+            run "$executable"
+            ;;
+        riscv64-linux-lp64:Linux:*)
+            runner=${QEMU_RISCV64:-$(command -v qemu-riscv64 || true)}
+            if [ -n "$runner" ]; then run "$runner" "$executable"; fi
+            ;;
+        aarch64-linux-lp64:Linux:*)
+            runner=${QEMU_AARCH64:-$(command -v qemu-aarch64 || true)}
+            if [ -n "$runner" ]; then run "$runner" "$executable"; fi
+            ;;
+        x86-64-linux-lp64:Linux:*)
+            runner=${QEMU_X86_64:-$(command -v qemu-x86_64 || true)}
+            if [ -n "$runner" ]; then run "$runner" "$executable"; fi
+            ;;
+        aarch64-macos-lp64:Darwin:arm64)
+            run "$executable"
+            ;;
+        x86-64-macos-lp64:Darwin:*)
+            if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+                run /usr/bin/arch -x86_64 "$executable"
+            fi
+            ;;
+    esac
+}
+
+for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do
+    sed "s/^target .*/target $target/" tests/optimize.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/optimized.ir"
+    grep -q '^  br result(35)$' "$tmp/optimized.ir"
+    grep -q '^  br answer(42)$' "$tmp/optimized.ir"
+    grep -q '^  %slot = alloc 4, 4$' "$tmp/optimized.ir"
+    grep -q '^  %division = div.s.i32 43, 2$' "$tmp/optimized.ir"
+    grep -q '^  %saved = load volatile i32 %slot, align 4$' "$tmp/optimized.ir"
+    grep -q '^  store volatile i32 %slot, 7, align 4$' "$tmp/optimized.ir"
+    if grep -Eq '^dead:|%dead_value|^  cbr' "$tmp/optimized.ir"; then exit 1; fi
+    "$ccx" --emit=ir -O1 "$tmp/optimized.ir" -o "$tmp/optimized_again.ir"
+    cmp "$tmp/optimized.ir" "$tmp/optimized_again.ir"
+    "$ccx" --emit=bin -O0 "$tmp/input.ir" -o "$tmp/old.bin"
+    "$ccx" --emit=bin -O1 "$tmp/input.ir" -o "$tmp/new.bin"
+    old_size=$(wc -c < "$tmp/old.bin")
+    new_size=$(wc -c < "$tmp/new.bin")
+    test "$new_size" -lt "$old_size"
+
+    for fixture in tests/optimize.ir tests/ir_operations.ir; do
+        sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
+        for opt in -O0 -O1; do
+            "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
+            run_target "$target" "$tmp/test"
+        done
+    done
+    for fixture in tests/aggregate_returns.c tests/volatile.c; do
+        "$ccx" --target="$target" --emit=exe -O1 "$fixture" -o "$tmp/test"
+        run_target "$target" "$tmp/test"
+    done
+    "$ccx" --target="$target" --emit=obj -O1 tests/callbacks.c -o "$tmp/callbacks.o"
+    "$ccx" --target="$target" --emit=obj -O1 "$tmp/increment.c" -o "$tmp/increment.o"
+    "$ccx" --target="$target" --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/test"
+    run_target "$target" "$tmp/test"
+done
+
+printf 'int main(void) { return 6 * 7; }\n' > "$tmp/constant.c"
+"$ccx" --emit=ir -O1 "$tmp/constant.c" -o "$tmp/c.ir"
+grep -q '^  ret 42$' "$tmp/c.ir"
+printf 'target targets/riscv64-linux-lp64.target\nsource %s\n' "$tmp/constant.c" > "$tmp/legacy.ccx"
+"$ccx" build "$tmp/legacy.ccx" -O1 -o "$tmp/legacy"
+run_target riscv64-linux-lp64 "$tmp/legacy"
+
+cat > "$tmp/module.ccx" <<'SOURCE'
+module test.optimize;
+int main(void) { return 6 * 7; }
+SOURCE
+printf 'target targets/riscv64-linux-lp64.target\nmodule test.optimize %s\nentry test.optimize\n' "$tmp/module.ccx" > "$tmp/build.ccx"
+"$ccx" build "$tmp/build.ccx" --cache-dir="$tmp/cache" -o "$tmp/default"
+"$ccx" build "$tmp/build.ccx" -O0 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/explicit"
+cmp "$tmp/default" "$tmp/explicit"
+grep -q '^reused 1$' "$tmp/stats"
+"$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/first"
+grep -q '^generated 1$' "$tmp/stats"
+grep -q '^reused 0$' "$tmp/stats"
+"$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/warm"
+cmp "$tmp/first" "$tmp/warm"
+grep -q '^reused 1$' "$tmp/stats"
+if cmp -s "$tmp/default" "$tmp/first"; then exit 1; fi
+run_target riscv64-linux-lp64 "$tmp/warm"
+"$ccx" build "$tmp/build.ccx" -O1 --emit=obj -o "$tmp/module.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/module.o" -o "$tmp/from_object"
+run_target riscv64-linux-lp64 "$tmp/from_object"
+
+reject()
+{
+    expected=$1
+    shift
+    if "$ccx" "$@" -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
+    grep -q "$expected" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.c"
+reject 'duplicate optimization option' build "$tmp/build.ccx" -O0 -O1
+reject 'optimization requires machine code' build "$tmp/build.ccx" --emit=host-c -O1
+reject 'optimization requires C or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
+sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/optimize.ir > "$tmp/bad.ir"
+reject 'target lacks arithmetic rule: unknown.i32' --emit=ir -O1 "$tmp/bad.ir"
+sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/optimize.ir > "$tmp/bad.ir"
+reject 'undefined SSA value: undefined' --emit=ir -O1 "$tmp/bad.ir"
