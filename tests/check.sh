@@ -838,11 +838,15 @@ test ! -e "$tmp/rejected"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
 cat > "$tmp/linux_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
+module ccx.location src/location.ccx
 module runtime.linux runtime/linux.ccx
+entry runtime.linux
 MANIFEST
 "$ccx" build "$tmp/linux_runtime.ccx" --emit=obj -o "$tmp/runtime_linux.o"
 "$ccx" build "$tmp/linux_runtime.ccx" --emit=host-c -o "$tmp/linux_host.c"
 grep -Fq 'syscall3((64), fd' "$tmp/linux_host.c"
+grep -Fq '#include "linux_host.c.deps.h"' "$tmp/linux_host.c"
+grep -Fq '} Location;' "$tmp/linux_host.c.deps.h"
 "$ccx" build "$tmp/linux_runtime.ccx" --target-file=targets/x86-64-linux-lp64.target --emit=host-c -o "$tmp/linux_host_x86.c"
 grep -Fq 'syscall3((1), fd' "$tmp/linux_host_x86.c"
 cat > "$tmp/target_runtime.ccx" <<'MANIFEST'
@@ -855,6 +859,7 @@ source src/pp.c
 source src/ir.c
 module runtime.string runtime/string.ccx
 module runtime.bytes runtime/bytes.ccx
+module ccx.location src/location.ccx
 module runtime.linux runtime/linux.ccx
 MANIFEST
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/runtime_bootstrap.c -o "$tmp/own_runtime_test.o"

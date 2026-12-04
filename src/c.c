@@ -99,7 +99,8 @@ typedef struct {
     Parser *p;
     Module *module;
     const Target *target;
-    const SourceModule *unit, *entry;
+    SourceModule *unit;
+    const SourceModule *entry;
     int exporting;
     unsigned char function_exports[MAX_FUNCS], global_exports[MAX_GLOBALS], enum_exports[C_RECORDS];
     ExportedName *exports;
@@ -3104,6 +3105,8 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         c->module->globals[previous].internal = 0;
     if (c->unit && !c_abi)
         internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
+    if (c->unit && (!external || is(c, "=")))
+        c->unit->defines_symbols = 1;
     global_declaration(c, symbol, type, external, internal, loc);
     if (c->unit && c->exporting)
         c->global_exports[ir_global(c->module, symbol)] = 1;
@@ -3234,8 +3237,11 @@ static void external(Frontend *c)
                 fail(loc, "_Noreturn function cannot return", f->name);
         f->no_return = 1;
     }
-    if (!take(c->p, ";"))
+    if (!take(c->p, ";")) {
+        if (c->unit)
+            c->unit->defines_symbols = 1;
         definition(c, (unsigned)id, &decl, loc);
+    }
 }
 
 static uint64_t hash_byte(uint64_t hash, unsigned byte)
@@ -3381,7 +3387,7 @@ static void add_target_modules(Frontend *c, SourceModule *const *order, unsigned
     c->exporting = 1;
     for (i = 0; i < count; ++i) {
         for (j = 0; j < order[i]->import_count; ++j) {
-            const SourceModule *module = order[i]->imports[j].module;
+            SourceModule *module = order[i]->imports[j].module;
             unsigned flag = 1u << module->kind, k = 0;
             const char *name;
             int value;
@@ -3407,8 +3413,9 @@ void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, uns
     c->entry = entry;
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
+        Parser body = order[i]->body;
         c->unit = order[i];
-        parse_unit(c, &order[i]->body);
+        parse_unit(c, &body);
     }
     function_shapes(c);
     host_resize(c->exports, 0);

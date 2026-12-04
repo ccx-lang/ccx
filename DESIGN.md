@@ -271,7 +271,7 @@ ccx build bootstrap.manifest
 
 ## 开发门禁
 
-`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持单个使用 C 链接声明的源码模块及其目标常量导入。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。[字节操作模块](runtime/bytes.ccx)
+`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。[字节操作模块](runtime/bytes.ccx)
 
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov` 和 `llvm-profdata` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
 

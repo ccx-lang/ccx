@@ -326,11 +326,25 @@ static void host_decimal(HostText *text, unsigned value)
         host_text(text, digits + --size, 1);
 }
 
-static const char *host_constant(HostText *text, const Target *target, const SourceModule *unit,
-                                 const Parser *first, const char *start)
+static void host_quoted(HostText *text, const char *path, Location loc)
+{
+    host_text(text, "\"", 1);
+    for (; *path; ++path) {
+        if (*path == '\n' || *path == '\r')
+            fail(loc, "invalid path for host C output", NULL);
+        if (*path == '\\' || *path == '"')
+            host_text(text, "\\", 1);
+        host_text(text, path, 1);
+    }
+    host_text(text, "\"\n", 2);
+}
+
+static const char *host_reference(HostText *text, const Target *target, const SourceModule *unit,
+                                  const Parser *first, const char *start)
 {
     Parser look = *first;
     const char *name, *end, *cursor;
+    ModuleKind kind;
     unsigned i, index = 0;
     int value;
     for (i = 0; i < unit->import_count && strcmp(unit->imports[i].alias, first->text); ++i)
@@ -340,10 +354,17 @@ static const char *host_constant(HostText *text, const Target *target, const Sou
     next(&look);
     if (!take(&look, "::"))
         return start;
-    while ((name = target_module_constant(target, unit->imports[i].module->kind, index++, &value))) {
+    end = look.token_start + look.token_size;
+    kind = unit->imports[i].module->kind;
+    host_text(text, start, (size_t)(first->token_start - start));
+    if (kind == MODULE_SOURCE) {
+        for (cursor = first->token_start; cursor < look.token_start; ++cursor)
+            host_text(text, *cursor == '\n' ? "\n" : " ", 1);
+        host_text(text, look.token_start, look.token_size);
+        return end;
+    }
+    while ((name = target_module_constant(target, kind, index++, &value))) {
         if (!strcmp(name, look.text)) {
-            end = look.token_start + look.token_size;
-            host_text(text, start, (size_t)(first->token_start - start));
             host_text(text, value < 0 ? "(-" : "(", value < 0 ? 2 : 1);
             host_decimal(text, value < 0 ? (unsigned)(-(int64_t)value) : (unsigned)value);
             host_text(text, ")", 1);
@@ -356,45 +377,84 @@ static const char *host_constant(HostText *text, const Target *target, const Sou
     fail(first->loc, "expected imported target constant in host C", look.text);
 }
 
-static void host_view(const SourceModule *unit, const Target *target, Parser first, const char *output)
+static void host_view(HostText *text, const SourceModule *unit, const Target *target,
+                      const char *include)
 {
-    HostText text = {0};
-    const char *path = unit->path, *start = first.token_start;
-    unsigned line = first.loc.line, padding;
-    for (padding = 2; padding < line; ++padding)
-        host_text(&text, "\n", 1);
-    host_text(&text, "#line ", sizeof "#line " - 1);
-    host_decimal(&text, line);
-    host_text(&text, " \"", 2);
-    for (; *path; ++path) {
-        if (*path == '\n' || *path == '\r')
-            fail(first.loc, "invalid source path for host C output", NULL);
-        if (*path == '\\' || *path == '"')
-            host_text(&text, "\\", 1);
-        host_text(&text, path, 1);
+    Parser first = unit->body;
+    const char *start = first.token_start;
+    unsigned line = first.loc.line, padding, braces = 0;
+    if (include) {
+        host_text(text, "#include ", sizeof "#include " - 1);
+        host_quoted(text, include, first.loc);
     }
-    host_text(&text, "\"\n", 2);
+    for (padding = include ? 3 : 2; padding < line; ++padding)
+        host_text(text, "\n", 1);
+    host_text(text, "#line ", sizeof "#line " - 1);
+    host_decimal(text, line);
+    host_text(text, " ", 1);
+    host_quoted(text, unit->path, first.loc);
     while (first.text[0]) {
         if (first.token_start < start) {
             next(&first);
             continue;
         }
-        if (!strcmp(first.text, "::") || !strcmp(first.text, "export"))
+        if (!strcmp(first.text, "::"))
             fail(first.loc, "host C output requires C linkage declarations in the module", NULL);
-        if (take(&first, "extern")) {
+        if (!braces && !strcmp(first.text, "export")) {
+            host_text(text, start, (size_t)(first.token_start - start));
+            host_text(text, "      ", 6);
+            start = first.token_start + first.token_size;
+        } else if (take(&first, "extern")) {
             if (first.token_size == 3 && first.token_start[0] == '"' && first.token_start[1] == 'C') {
-                host_text(&text, start, (size_t)(first.token_start - start));
-                host_text(&text, "   ", 3);
+                host_text(text, start, (size_t)(first.token_start - start));
+                host_text(text, "   ", 3);
                 start = first.token_start + first.token_size;
             }
         } else {
-            start = host_constant(&text, target, unit, &first, start);
+            if (!strcmp(first.text, "{"))
+                ++braces;
+            else if (!strcmp(first.text, "}"))
+                --braces;
+            start = host_reference(text, target, unit, &first, start);
         }
         next(&first);
     }
-    host_text(&text, start, (size_t)(first.token_start - start));
+    host_text(text, start, (size_t)(first.token_start - start));
+    host_text(text, "\n", 1);
+}
+
+static void write_host_views(const ModuleBuild *build, const SourceModule *entry, const char *output)
+{
+    HostText text = {0};
+    char *header = NULL;
+    const char *include = NULL;
+    unsigned i;
+    if (build->count > 1) {
+        HostText declarations = {0};
+        const char suffix[] = ".deps.h";
+        const char *slash;
+        if (!entry)
+            fail((Location){0}, "host C output requires an entry module for imported interfaces", NULL);
+        for (i = 0; i < build->count; ++i) {
+            const SourceModule *unit = build->order[i];
+            if (unit == entry)
+                continue;
+            if (unit->defines_symbols)
+                fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
+            host_view(&declarations, unit, build->target, NULL);
+        }
+        header = host_resize(NULL, strlen(output) + sizeof suffix);
+        strcpy(header, output);
+        strcat(header, suffix);
+        host_write(header, declarations.data, declarations.size, 0);
+        host_resize(declarations.data, 0);
+        slash = strrchr(header, '/');
+        include = slash ? slash + 1 : header;
+    }
+    host_view(&text, build->order[build->count - 1], build->target, include);
     host_write(output, text.data, text.size, 0);
     host_resize(text.data, 0);
+    host_resize(header, 0);
 }
 
 static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code *code,
@@ -403,7 +463,6 @@ static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code
     SourceModule *entry = NULL;
     ModuleBuild build = {0};
     unsigned i;
-    Parser first;
     build.manifest = m;
     build.target = t;
     strcpy(build.builtins[0].name, "target.layout");
@@ -429,15 +488,10 @@ static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code
         for (i = 0; i < m->module_count; ++i)
             visit_module(&build, sorted[i], (Location){sorted[i]->path, 1, 1});
     }
-    if (host_output) {
-        if (build.count != 1)
-            fail((Location){0}, "host C output requires one source module with C linkage declarations", NULL);
-        first = build.order[0]->body;
-    }
     c_parse_modules(ir, t, build.order, build.count, entry);
     ir_validate(ir);
     if (host_output) {
-        host_view(build.order[0], t, first, host_output);
+        write_host_views(&build, entry, host_output);
     } else {
         compile(code, ir, t, 0, 1);
         object->path = build.order[0]->path;

@@ -302,7 +302,7 @@ struct SourceModule {
     SourceImport *imports;
     unsigned import_count;
     ModuleKind kind;
-    int visit;
+    int visit, defines_symbols;
 };
 
 void c_parse(Module *m, const Target *t, Parser *p);
