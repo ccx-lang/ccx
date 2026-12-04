@@ -63,12 +63,16 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     new_size=$(wc -c < "$tmp/new.bin")
     test "$new_size" -lt "$old_size"
 
-    for fixture in tests/optimize.ir tests/ir_operations.ir; do
+    for fixture in tests/optimize.ir tests/ir_operations.ir tests/promote.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
             run_target "$target" "$tmp/test"
         done
+    done
+    for opt in -O0 -O1; do
+        "$ccx" --target="$target" --emit=exe "$opt" tests/promote.c -o "$tmp/test"
+        run_target "$target" "$tmp/test"
     done
     for fixture in tests/aggregate_returns.c tests/volatile.c; do
         "$ccx" --target="$target" --emit=exe -O1 "$fixture" -o "$tmp/test"
@@ -79,6 +83,58 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/test"
     run_target "$target" "$tmp/test"
 done
+
+"$ccx" --emit=ir -O1 tests/promote.ir -o "$tmp/promoted.ir"
+grep -q '^join(%existing: i32, %ccx.ssa.0: i32):$' "$tmp/promoted.ir"
+grep -q '^  br join(9, 33)$' "$tmp/promoted.ir"
+grep -q '^  br join(10, 32)$' "$tmp/promoted.ir"
+if grep -q '^unreachable_predecessor:' "$tmp/promoted.ir"; then exit 1; fi
+for symbol in maybe_uninitialized narrow_access overlapping_type_access; do
+    sed -n "/^func @$symbol(/,/^}/p" "$tmp/promoted.ir" > "$tmp/guarded.ir"
+    grep -q '^  %slot = alloc ' "$tmp/guarded.ir"
+    grep -q ' = load ' "$tmp/guarded.ir"
+done
+sed -n '/^func @pointer_value(/,/^}/p' "$tmp/promoted.ir" | grep -q '^  ret %input$'
+"$ccx" --emit=ir -O1 "$tmp/promoted.ir" -o "$tmp/promoted_again.ir"
+cmp "$tmp/promoted.ir" "$tmp/promoted_again.ir"
+
+"$ccx" --emit=ir -O1 tests/promote.c -o "$tmp/promoted_c.ir"
+sed -n '/^func @loop_accumulate(/,/^}/p' "$tmp/promoted_c.ir" > "$tmp/promoted_loop.ir"
+grep -Eq '^b[0-9]+\(%ccx\.ssa\.0: i32, %ccx\.ssa\.1: i32\):$' "$tmp/promoted_loop.ir"
+if grep -Eq ' alloc | load | store ' "$tmp/promoted_loop.ir"; then exit 1; fi
+sed -n '/^func @escaped_local(/,/^}/p' "$tmp/promoted_c.ir" | grep -q ' = alloc '
+sed -n '/^func @volatile_local(/,/^}/p' "$tmp/promoted_c.ir" | grep -q 'load volatile'
+
+# A join that already has the maximum number of arguments retains the slot.
+args=0
+params='%p0: i32'
+i=1
+while [ "$i" -lt 32 ]; do
+    args="$args, 0"
+    params="$params, %p$i: i32"
+    i=$((i + 1))
+done
+cat > "$tmp/full_join.ir" <<SOURCE
+ir 1
+target riscv64-linux-lp64
+func @full_join(%flag: i32) -> i32 {
+entry:
+  %slot = alloc 4, 4
+  cbr i32 %flag, left, right
+left:
+  store i32 %slot, 42
+  br join($args)
+right:
+  store i32 %slot, 19
+  br join($args)
+join($params):
+  %value = load i32 %slot
+  ret %value
+}
+SOURCE
+"$ccx" --emit=ir -O1 "$tmp/full_join.ir" -o "$tmp/join.ir"
+grep -q '^  %slot = alloc 4, 4$' "$tmp/join.ir"
+"$ccx" --emit=obj "$tmp/join.ir" -o "$tmp/join.o"
 
 printf 'int main(void) { return 6 * 7; }\n' > "$tmp/constant.c"
 "$ccx" --emit=ir -O1 "$tmp/constant.c" -o "$tmp/c.ir"

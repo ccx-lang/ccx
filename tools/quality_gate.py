@@ -285,6 +285,7 @@ def fuzz(clang, cli, host_view, report, runs):
         ("ir", b"I", ROOT / "tests/rv64.ir"),
         ("ir-operations", b"I", ROOT / "tests/ir_operations.ir"),
         ("optimize", b"O", ROOT / "tests/optimize.ir"),
+        ("promote", b"O", ROOT / "tests/promote.ir"),
         ("optimize-operations", b"O", ROOT / "tests/ir_operations.ir"),
         ("c", b"C", ROOT / "tests/members.c"),
         ("callbacks", b"C", ROOT / "tests/callbacks.c"),

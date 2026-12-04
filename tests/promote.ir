@@ -1,0 +1,82 @@
+ir 1
+target riscv64-linux-lp64
+
+func @merge(%flag: i32) -> i32 {
+entry:
+  %slot = alloc 4, 4
+  cbr i32 %flag, set_a, set_b
+set_a:
+  store i32 %slot, 33
+  br join(9)
+set_b:
+  store i32 %slot, 32
+  br join(10)
+unreachable_predecessor:
+  br join(1)
+join(%existing: i32):
+  %value = load i32 %slot
+  %total = add.wrap.i32 %existing, %value
+  ret %total
+}
+
+func @maybe_uninitialized(%flag: i32) -> i32 {
+entry:
+  %slot = alloc 4, 4
+  cbr i32 %flag, initialize, skip
+initialize:
+  store i32 %slot, 42
+  br skip
+skip:
+  %value = load i32 %slot
+  ret %value
+}
+
+func @narrow_access() -> i32 {
+entry:
+  %slot = alloc 4, 4
+  store i8 %slot, 42
+  %value = load i8u %slot
+  ret %value
+}
+
+func @overlapping_type_access() -> ptr {
+entry:
+  %slot = alloc 8, 8
+  store i64 %slot, 0
+  %value = load ptr %slot
+  ret %value
+}
+
+func @pointer_value(%input: ptr) -> ptr {
+entry:
+  %slot = alloc 8, 8
+  store ptr %slot, %input
+  %value = load ptr %slot
+  ret %value
+}
+
+func @main() -> i32 {
+entry:
+  %a = call i32 @merge(1)
+  %b = call i32 @merge(0)
+  %c = call i32 @maybe_uninitialized(1)
+  %d = call i32 @narrow_access()
+  %value = alloc 4, 4
+  %p = call ptr @pointer_value(%value)
+  store i32 %p, 42
+  %loaded = load i32 %value
+  %ok_a = cmp eq i32 %a, 42
+  %ok_b = cmp eq i32 %b, 42
+  %ok_c = cmp eq i32 %c, 42
+  %ok_d = cmp eq i32 %d, 42
+  %ok_e = cmp eq i32 %loaded, 42
+  %pair_a = and.i32 %ok_a, %ok_b
+  %pair_b = and.i32 %ok_c, %ok_d
+  %pairs = and.i32 %pair_a, %pair_b
+  %all = and.i32 %pairs, %ok_e
+  cbr i32 %all, pass, fail
+pass:
+  ret 42
+fail:
+  ret 1
+}
