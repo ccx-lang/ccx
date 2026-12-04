@@ -124,6 +124,7 @@ def fuzz(clang, cli, report, runs):
         ("macros", b"C", ROOT / "tests/macros.c"),
         ("pp-condition", b"C", ROOT / "tests/pp_condition.c"),
         ("control", b"C", ROOT / "tests/noreturn.c"),
+        ("goto", b"C", ROOT / "tests/goto.c"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),
     ):

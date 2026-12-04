@@ -431,6 +431,19 @@ cmp "$tmp/bitwise" "$tmp/bitwise_from_ir"
 "$ccx" --emit=ir tests/switch.c -o "$tmp/switch.ir"
 "$ccx" --emit=exe tests/switch.c -o "$tmp/switch"
 "$ccx" --emit=exe "$tmp/switch.ir" -o "$tmp/switch_from_ir"
+"$ccx" --emit=ir tests/goto.c -o "$tmp/goto.ir"
+"$ccx" --emit=exe "$tmp/goto.ir" -o "$tmp/goto"
+printf 'void bad(void) { goto missing; }\n' > "$tmp/bad_goto.c"
+if "$ccx" --emit=obj "$tmp/bad_goto.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'undefined C label: missing' "$tmp/error"
+printf 'void bad(void) { there: ; there: ; }\n' > "$tmp/bad_goto.c"
+if "$ccx" --emit=obj "$tmp/bad_goto.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'duplicate C label: there' "$tmp/error"
+test ! -e "$tmp/rejected"
 
 cat > "$tmp/duplicate_cases.c" <<'C'
 int bad(unsigned n) { switch (n) { case -1: return 0; case 0xffffffffU: return 1; } return 2; }
@@ -781,6 +794,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/integer_widths.c -o "$tmp/${arch}_integer_widths"
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/layout_c11.c -o "$tmp/${arch}_layout_c11"
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/unions.c -o "$tmp/${arch}_unions"
+    "$ccx" --target="$profile" --emit=exe tests/goto.c -o "$tmp/${arch}_goto"
     "$ccx" --target="$profile" --emit=exe tests/aggregate_returns.c -o "$tmp/${arch}_aggregate"
     "$ccx" --target="$profile" --emit=exe "$tmp/main_args.c" -o "$tmp/${arch}_main_args"
     "$ccx" build "$tmp/build.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_manifest"
@@ -826,6 +840,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/unions"
     run_target "$tmp/switch"
     run_target "$tmp/switch_from_ir"
+    run_target "$tmp/goto"
     run_target "$tmp/block_static"
     run_target "$tmp/block_static_from_ir"
     run_target "$tmp/data_reloc"
@@ -851,7 +866,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions aggregate main_args manifest linked; do
+        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

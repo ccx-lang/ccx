@@ -571,6 +571,8 @@ static void check_value(const Function *f, const BlockSet *dom, unsigned block,
     d = &f->def[index];
     if (d->type != expected)
         fail(v->loc, "SSA value has wrong type", v->name);
+    if (d->order >= 0 && f->op[d->order].kind == ALLOC)
+        return;
     if (d->block >= 0 && (!set_has(dom, (unsigned)d->block) ||
         ((unsigned)d->block == block && d->order >= (int)order)))
         fail(v->loc, "SSA definition does not dominate use", v->name);

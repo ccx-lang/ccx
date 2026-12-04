@@ -165,10 +165,16 @@ static void adjust_stack(Emitter *e, Location loc, int64_t offset)
 
 static void read_value(Emitter *e, const Value *v, unsigned reg)
 {
-    if (v->name[0])
-        stack_load(e, v->loc, reg, slot(e, (unsigned)ir_value(e->function, v->name)));
-    else
+    if (v->name[0]) {
+        unsigned index = (unsigned)ir_value(e->function, v->name);
+        int order = e->function->def[index].order;
+        if (order >= 0 && e->function->op[order].kind == ALLOC)
+            stack_address(e, v->loc, reg, e->objects[index]);
+        else
+            stack_load(e, v->loc, reg, slot(e, index));
+    } else {
         literal(e, v->loc, reg, v->integer);
+    }
 }
 
 static void canonical_i32(Emitter *e, Location loc, unsigned reg, Type type)
@@ -402,25 +408,21 @@ static void return_value(Emitter *e, const Operation *op)
 static void memory(Emitter *e, const Operation *op)
 {
     unsigned a = e->target->scratch[0], b = e->target->scratch[1];
-    if (op->kind == ALLOC) {
-        stack_address(e, op->loc, a, e->objects[op->result]);
-    } else {
-        read_value(e, &op->args[0], a);
-        if (op->kind == STORE) {
-            read_value(e, &op->args[1], b);
-            const char *rule = !strcmp(op->name, "i16") ? "mem.store.i16"
-                             : op->name[0] ? "mem.store.i8"
-                             : op->type == I32 ? "mem.store.i32" : "mem.store.i64";
-            emit(e, rule, op->loc, b, a);
-            return;
-        }
-        if (!strncmp(op->name, "i16", 3))
-            emit(e, op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u", op->loc, a, a);
-        else if (op->name[0])
-            emit(e, op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
-        else
-            emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
+    read_value(e, &op->args[0], a);
+    if (op->kind == STORE) {
+        const char *rule = !strcmp(op->name, "i16") ? "mem.store.i16"
+                         : op->name[0] ? "mem.store.i8"
+                         : op->type == I32 ? "mem.store.i32" : "mem.store.i64";
+        read_value(e, &op->args[1], b);
+        emit(e, rule, op->loc, b, a);
+        return;
     }
+    if (!strncmp(op->name, "i16", 3))
+        emit(e, op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u", op->loc, a, a);
+    else if (op->name[0])
+        emit(e, op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
+    else
+        emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
     stack_store(e, op->loc, a, slot(e, op->result), 0);
 }
 
@@ -591,6 +593,7 @@ static void generate(Emitter *e, const Module *m)
                 break;
             }
             case ALLOC:
+                break;
             case LOAD:
             case STORE:
                 memory(e, op);

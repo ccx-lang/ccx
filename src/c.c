@@ -70,6 +70,13 @@ typedef struct {
 } Case;
 
 typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    unsigned block;
+    int defined;
+} Label;
+
+typedef struct {
     Case labels[MAX_BLOCKS];
     unsigned count;
     CType type;
@@ -91,6 +98,8 @@ typedef struct {
     CType global_types[MAX_GLOBALS];
     Local locals[C_LOCALS];
     unsigned local_count;
+    Label labels[MAX_BLOCKS];
+    unsigned label_count;
     Function *fn;
     Prototype *proto;
     Loop *loop;
@@ -2291,11 +2300,37 @@ static void declaration(Frontend *c, unsigned scope)
 
 static void statement(Frontend *c);
 
+static int label_ahead(const Parser *p)
+{
+    Parser look = *p;
+    if (!identifier(look.text))
+        return 0;
+    next(&look);
+    return take(&look, ":");
+}
+
+static Label *label(Frontend *c, Location loc, const char *id)
+{
+    unsigned i;
+    Label *entry;
+    for (i = 0; i < c->label_count; ++i)
+        if (!strcmp(c->labels[i].name, id))
+            return &c->labels[i];
+    if (c->label_count == MAX_BLOCKS)
+        fail(loc, "too many C labels", id);
+    entry = &c->labels[c->label_count++];
+    entry->loc = loc;
+    entry->block = block_new(c, loc);
+    entry->defined = 0;
+    strcpy(entry->name, id);
+    return entry;
+}
+
 static void compound(Frontend *c, unsigned scope)
 {
     expect(c->p, "{");
     while (!take(c->p, "}")) {
-        if (c->block < 0 && !is(c, "case") && !is(c, "default"))
+        if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
             block_enter(c, block_new(c, c->p->loc));
         if (is(c, "_Static_assert"))
             static_assertion(c);
@@ -2453,6 +2488,26 @@ static void statement(Frontend *c)
     Location loc = p->loc;
     if (is(c, "{")) {
         compound(c, c->local_count);
+    } else if (take(p, "goto")) {
+        char id[NAME_SIZE];
+        Label *dest;
+        name(p, id);
+        expect(p, ";");
+        dest = label(c, loc, id);
+        jump(c, dest->block, loc);
+    } else if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
+        char id[NAME_SIZE];
+        Label *dest;
+        name(p, id);
+        expect(p, ":");
+        dest = label(c, loc, id);
+        if (dest->defined)
+            fail(loc, "duplicate C label", id);
+        dest->defined = 1;
+        if (c->block >= 0)
+            jump(c, dest->block, loc);
+        block_enter(c, dest->block);
+        statement(c);
     } else if (take(p, "return")) {
         Value v = integer(loc, 0);
         Operation *op;
@@ -2553,6 +2608,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
         fail(loc, "duplicate C function definition", f->name);
     c->fn = f;
     c->proto = &c->prototypes[id];
+    c->label_count = 0;
     f->declared = 0;
     f->loc = loc;
     block_enter(c, block_new(c, loc));
@@ -2571,6 +2627,9 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
         local(c, decl->params[i].name, dest, 0, scope, loc);
     }
     compound(c, scope);
+    for (i = 0; i < c->label_count; ++i)
+        if (!c->labels[i].defined)
+            fail(c->labels[i].loc, "undefined C label", c->labels[i].name);
     if (c->block >= 0) {
         if (!ir_block_reachable(f, (unsigned)c->block)) {
             append(c, loc, UNREACHABLE);
