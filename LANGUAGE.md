@@ -1,0 +1,268 @@
+# CCX 语言参考
+
+CCX 以 C 的声明、类型、表达式和语句为基础，加入模块、结构体方法和目标配置。本文描述当前编译器接受的源码，适用于编写 CCX 模块和维护仍由 CCX 编译的 C 子集源码。项目按自身源码与运行时的需求实现语言特性，未以完整 C99 或 C11 为验收目标。编译流程和运行时见 [DESIGN.md](DESIGN.md)。
+
+## 第一个模块程序
+
+在仓库根目录执行 `make` 构建宿主版。创建以下三个文件。
+
+`counter.ccx`
+
+```c
+module example.counter;
+
+export struct Counter {
+    int value;
+};
+
+impl Counter {
+    void add(int delta) {
+        self->value += delta;
+    }
+
+    int get(void) const {
+        return self->value;
+    }
+}
+```
+
+`main.ccx`
+
+```c
+module example.main;
+import example.counter as counter;
+
+struct Meter {
+    struct counter::Counter counter;
+};
+
+int main(void) {
+    struct Meter meter = {{0}};
+    meter.counter.add(42);
+    const struct counter::Counter *view = &meter.counter;
+    return view->get() == 42 ? 0 : 1;
+}
+```
+
+`example.build`
+
+```text
+target targets/riscv64-linux-lp64.target
+module example.counter counter.ccx
+module example.main main.ccx
+entry example.main
+output build/example
+```
+
+```sh
+./ccx build example.build
+qemu-riscv64 build/example
+```
+
+在 RV64 Linux 上可直接运行 `build/example`。在 Apple Silicon macOS 上可用以下命令生成并运行原生版本。两种程序成功时都返回 0。
+
+```sh
+./ccx build example.build --target-file=targets/aarch64-macos-lp64.target -o build/example-macos
+build/example-macos
+```
+
+## 源文件与词法
+
+- 模块源码约定使用 `.ccx`，由清单登记，再交给 `ccx build`。无模块声明的普通 C 子集源码可使用 `.c`，通过 `ccx --input=c` 编译，也可作为清单的 `source` 输入。
+- 标识符以 ASCII 字母或下划线开头，后续可以包含数字，区分大小写。空白分隔记号。行注释用 `//`，块注释用 `/* ... */`，块注释不嵌套。源码中的 `#` 引入指令，在构建清单中的行首 `#` 表示注释。
+- 整数字面量支持十进制、前导 `0` 的八进制，以及 `0x` 或 `0X` 开头的十六进制。可用 `u`、`l`、`ll` 及大写形式指定无符号或长整型，例如 `42U`、`0xffUL` 和 `1LL`。负号是一元运算符。
+- 字符字面量表示一个字节，表达式类型为 `int`。字符串由字节和末尾零字节构成，相邻的字符串字面量会拼接。支持 `\a`、`\b`、`\f`、`\n`、`\r`、`\t`、`\v`、`\\`、`\'`、`\"`、`\?`，以及最多三位的八进制和 `\x` 十六进制转义。数字转义须在一个字节范围内。
+- 源码不接受 `#include`、`#define`、`#if` 等 C 预处理指令。公共声明用模块共享，整型编译期常量用枚举表达，目标差异用 `#config` 选择导入。
+
+## 模块与名称
+
+下文的语法片段用引号标记字面记号，`[ X ]` 表示可选，`{ X }` 表示重复，`|` 表示选择。
+
+```ebnf
+module-file    = "module" module-name ";" { module-import } { file-item } ;
+module-name    = identifier { "." identifier } ;
+module-import  = [ configuration ] "import" module-name "as" identifier ";" ;
+file-item      = [ "export" ] declaration-or-definition
+               | impl-block
+               | static-assertion ;
+qualified-name = identifier [ "::" identifier ] ;
+```
+
+模块名由点分段，须与清单中登记的名称一致。每个模块源码文件声明一个模块。导入位于所有文件作用域声明之前。启用的导入别名在本模块内须唯一，依赖图不能有环。构建从 `entry` 与 `link` 指定的根选择可达模块，两项均省略时以清单中登记的模块为根。
+
+模块内仍按 C 的词法作用域查找当前模块的声明。普通顶层名称在模块内可见。文件作用域的 `export` 公开类型、枚举常量、函数和对象。导入方写 `alias::name`，有 tag 的类型还需要相应的类型关键字，例如 `struct counter::Counter` 或 `enum options::Mode`。公开具名结构体的定义会公开其布局。只公开前置声明可向导入方提供不透明类型，导入方可保存或传递指针。
+
+清单每行一个指令。路径相对于运行 `ccx build` 的工作目录。
+
+| 指令 | 用途 |
+| --- | --- |
+| `target 路径` | 指定目标描述文件。可用 `--target-file=FILE` 覆盖。 |
+| `output 路径` | 指定默认产物位置。可用 `-o OUTPUT` 覆盖。 |
+| `module 模块名 路径` | 登记模块源码。 |
+| `source 路径` | 登记普通 C 子集翻译单元。 |
+| `entry 模块名` | 为可执行程序选择提供 `main` 的模块。 |
+| `link 模块名` | 将模块纳入构建，即使入口模块没有导入它。常用于纳入 C ABI 的实现。 |
+
+### 目标配置
+
+`#config[条件]` 在导入列表中独占一行，作用于紧随的一条 `import`。条件求值基于输出目标包的 `platform OS ARCH ABI;` 声明。条件为假时仍检查导入语法，构建不查找该模块，也不添加依赖边。可以给互斥的导入使用同一个别名，条件组合应保证当前目标至多启用其中一个。
+
+```ebnf
+configuration = "#" "config" "[" condition "]" ;
+condition     = conjunction { "||" conjunction } ;
+conjunction   = predicate { "&&" predicate } ;
+predicate     = "!" predicate | "(" condition ")"
+              | "target" "." property ( "==" | "!=" ) string-literal ;
+property      = "os" | "arch" | "abi" ;
+```
+
+以下片段放在模块声明之后，普通声明之前。`target.layout` 提供 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。Linux 目标的 `target.linux` 提供目标描述中声明的系统调用号，例如 `linux::SYS_WRITE`。`#config` 的字符串值按原始字节同属性值比较，使用诸如 `"linux"` 的直接拼写。
+
+```c
+import target.layout as layout;
+#config[target.os == "linux"]
+import target.linux as linux;
+
+_Static_assert(layout::CHAR_BIT == 8, "CCX uses 8-bit bytes");
+```
+
+| 目标 ID | `target.os` | `target.arch` | `target.abi` |
+| --- | --- | --- | --- |
+| `riscv64-linux-lp64` | `linux` | `riscv64` | `lp64` |
+| `aarch64-linux-lp64` | `linux` | `aarch64` | `aapcs64` |
+| `x86-64-linux-lp64` | `linux` | `x86_64` | `sysv` |
+| `aarch64-macos-lp64` | `macos` | `aarch64` | `darwin` |
+| `x86-64-macos-lp64` | `macos` | `x86_64` | `darwin` |
+
+## 类型、声明与初始化
+
+变量、类型别名和函数声明沿用 C 的声明方式。以下片段展示常见声明形式。文件作用域可在声明前加链接或存储说明，具体适用范围见表。
+
+```ebnf
+object-declaration = type-specifiers init-declarator
+                     { "," init-declarator } ";" ;
+init-declarator    = declarator [ "=" initializer ] ;
+initializer        = assignment-expression
+                   | "{" initializer { "," initializer } [ "," ] "}" ;
+function-signature = return-type identifier "(" [ parameter-list ] ")" ;
+parameter-list     = "void" | parameter { "," parameter } ;
+parameter          = type-specifiers [ declarator ] ;
+```
+
+| 语法 | 当前支持 |
+| --- | --- |
+| 基础类型 | `void`、`_Bool`，以及 `char`、`short`、`int`、`long`、`long long` 和相应的有符号、无符号整数写法。 |
+| 限定符 | `const` 和 `volatile`，可用于对象类型及指针各层。 |
+| 指针与声明符 | `int *p`、`const int *p`、`int (*callback)(int)` 和 `int (*row)[4]` 等。括号声明符支持这种单层指针形式。 |
+| 数组 | `int table[2][4]` 等定长数组，维度是正整数常量表达式。外层长度可由初始化列表或字符数组的字符串初始化推导。数组参数调整为指针。 |
+| 聚合 | `struct` 与 `union` 支持数据字段、嵌套、整体复制和受目标 ABI 支持的按值参数及返回。具名定义在文件作用域。结构字段按目标布局排列，联合体字段共享起始地址。 |
+| 枚举与别名 | 文件作用域的 `enum`，枚举项值在 `int` 范围内。文件或块作用域的 `typedef`。 |
+| 存储与链接 | 文件作用域支持 `static` 和 `extern`。块作用域可声明自动对象和 `static` 对象。静态对象跨调用保留值。 |
+
+初始化支持标量表达式、按字段或元素顺序书写的花括号列表，以及字符数组的字符串字面量。给嵌套聚合的各级分别写花括号。列表省略的字段和元素零初始化，联合体的列表初始化针对第一个字段。可使用 `{0}` 将聚合初始化为零。静态存储对象的初始化在编译期完成，例如整数常量、空指针、函数地址和静态对象地址。局部自动对象的初始化随声明执行。
+
+布局计算使用输出目标的数据布局。当前目标均为 LP64，`short` 为 16 位，`int` 为 32 位，`long`、`long long` 与指针为 64 位，`_Bool` 占一个字节并保存 0 或 1。普通 `char` 的符号性由目标定义。可用 `sizeof(type)`、`sizeof expression`、`_Alignof(type)`、`__builtin_offsetof(type, member)` 检查布局。求偏移的成员路径可包含嵌套字段和常量数组下标。`sizeof` 的表达式操作数只用于查询类型。上述查询可参与整型常量表达式。用 `_Static_assert(条件, "消息");` 在文件作用域、代码块或聚合定义中检查编译期约束。
+
+## 函数与结构体方法
+
+普通函数使用 C 风格的原型与定义。参数列表写 `(void)` 或 `()` 均表示零个参数；有参数的定义须给出参数名。调用依据原型检查参数个数与类型。函数指针使用对应的原型间接调用。文件作用域可用 `_Noreturn` 声明不返回的函数。可执行入口使用 `int main(void)` 或 `int main(int argc, char **argv)`。
+
+### `impl` 块
+
+模块可在文件作用域给本模块已完整定义的具名结构体添加一个或多个 `impl` 块。每个方法在块中同时声明与定义。同一个块先登记所有签名，再分析方法体，因此块内方法可互相调用。分开的块遵循文件声明顺序。
+
+```ebnf
+impl-block  = "impl" identifier "{" { impl-method } "}" ;
+impl-method = function-signature [ "const" ] compound-statement ;
+```
+
+`self` 是编译器在方法中提供的首个参数。普通方法中的 `self` 为 `struct Tag *`，尾置 `const` 的方法中为 `const struct Tag *`。在 `impl` 中只列出调用者实际写出的参数，`self` 为方法保留。方法的导出随结构体定义，导出完整结构体即可让导入方使用其公开方法。
+
+- `obj.f(x)` 通过静态类型查找方法，把可取地址的对象地址作为首个实参。`ptr->f(x)` 直接传入指针。接收者只求值一次，其他实参仍按 C 的求值规则处理。
+- 字段和方法共享成员名。每个方法名只有一个签名。函数指针字段依照普通 C 间接调用，只接收显式实参。
+- 数据布局、初始化和复制只处理字段。用 `meter.counter.add(42)` 这类字段路径组合类型。语言提供静态调用，无继承与虚派发。需要传递方法作为回调时，可用普通包装函数形成函数指针。
+
+### 结构体内声明与 `Tag::name`
+
+兼容写法在具名结构体中声明方法，在文件作用域用 `Tag::name` 提供匹配定义。普通 C 子集翻译单元要求显式写出结构体指针作为首个参数。模块还允许省略该参数，并可用尾置 `const` 声明只读接收者，与 `impl` 的规则相同。
+
+`legacy.c`
+
+```c
+struct Counter {
+    int value;
+    int get(const struct Counter *self);
+};
+
+int Counter::get(const struct Counter *self) {
+    return self->value;
+}
+
+int main(void) {
+    struct Counter counter = {42};
+    return counter.get() == 42 ? 0 : 1;
+}
+```
+
+```sh
+./ccx --input=c --target=riscv64-linux-lp64 --emit=exe legacy.c -o build/legacy
+qemu-riscv64 build/legacy
+```
+
+## 表达式与语句
+
+运算符优先级从高到低如下。前缀、条件和赋值按右结合，其余同级二元运算符按左结合。优先级决定表达式如何分组，实参求值顺序仍沿用 C 的规则。
+
+| 层级 | 运算符或写法 |
+| --- | --- |
+| 后缀 | 调用 `()`、下标 `[]`、成员 `.` 和 `->`、后缀 `++` 和 `--` |
+| 一元与转换 | 前缀 `++`、`--`、`+`、`-`、`!`、`~`、取地址 `&`、解引用 `*`、`(type)`、`sizeof`、`_Alignof` |
+| 乘除余 | `*`、`/`、`%` |
+| 加减 | `+`、`-` |
+| 移位 | `<<`、`>>` |
+| 关系 | `<`、`<=`、`>`、`>=` |
+| 相等 | `==`、`!=` |
+| 位与、异或、或 | `&`、`^`、`\|`，三者依次降低 |
+| 逻辑与、或 | `&&`、`\|\|`，两者依次降低 |
+| 条件 | `? :` |
+| 赋值 | `=`、`+=`、`-=`、`*=`、`/=`、`%=`、`<<=`、`>>=`、`&=`、`^=`、`\|=` |
+| 逗号 | `,` |
+
+`&&`、`||` 与 `?:` 只执行需要的分支。整数运算做相应的提升与转换。指针加减整数按元素大小移动，兼容指针相减得到元素间距。赋值需要可修改的左值，复合赋值只求值一次左操作数。
+
+支持代码块、空语句、表达式语句、`return`、`if/else`、`for`、`while`、`do/while`、`switch/case/default`、`break`、`continue` 和函数内标签与 `goto`。`for` 可在首项声明局部变量。`switch` 的控制表达式为整数，`case` 需要常量表达式，未退出时按源码顺序贯穿。`break` 退出最近的循环或 `switch`，`continue` 转到最近的循环的下一次迭代。
+
+```ebnf
+compound-statement = "{" { block-item } "}" ;
+block-item         = declaration | static-assertion | statement ;
+statement          = compound-statement | [ expression ] ";"
+                   | "if" "(" expression ")" statement [ "else" statement ]
+                   | "while" "(" expression ")" statement
+                   | "do" statement "while" "(" expression ")" ";"
+                   | "for" "(" for-init [ expression ] ";" [ expression ] ")" statement
+                   | "switch" "(" expression ")" statement
+                   | ( identifier | "case" constant-expression | "default" ) ":" statement
+                   | "return" [ expression ] ";" | "goto" identifier ";"
+                   | ( "break" | "continue" ) ";" ;
+for-init           = declaration | [ expression ] ";" ;
+static-assertion   = "_Static_assert" "(" constant-expression "," string-literal
+                     { string-literal } ")" ";" ;
+```
+
+浮点类型、变参函数、变长数组、位字段、指定成员或下标的初始化器，以及 `_Generic`、`_Atomic`、`_Alignas` 等特性不在当前语言范围内。
+
+## 与 C 对象链接
+
+模块中用 `extern "C"` 在函数或对象的单条声明中绑定普通 C 链接名称，也可用它声明模块内的 C ABI 定义。`export extern "C"` 同时让导入模块通过别名访问该绑定。普通模块名称按模块编码，`extern "C"` 绑定沿用输出平台的 C 符号约定。
+
+```c
+module example.bridge;
+
+extern "C" int increment(int value);
+
+export int next(int value) {
+    return increment(value);
+}
+```
+
+`increment` 可由同一清单的普通 C 翻译单元实现。也可用目标平台的外部工具链生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。

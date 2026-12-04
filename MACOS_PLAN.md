@@ -1,6 +1,6 @@
 # macOS ARM64 原生输出与自举计划
 
-优先补齐目标 ABI、对象文件、运行时和链接能力。完成后，在 Apple Silicon 上运行一份 CCX 种子，即可从仓库源码重建 CCX，并用重建产物直接把 C、CCX 模块和文本 IR 编译成 macOS 可执行文件。RV64、AArch64 和 x86-64 Linux 继续通过静态自举验收。[现有编译链路](DESIGN.md#从机器码到可执行文件)
+本文保留 macOS ARM64 的实现计划与验收记录。当前 ARM64 和 x86-64 macOS 目标均可从 CCX 种子重建。重建产物可直接把 C、CCX 模块和文本 IR 编译成 macOS 可执行文件。[当前自举流程](DESIGN.md#macos-自举) · [对象与链接设计](DESIGN.md#从机器码到可执行文件)
 
 ## 完成条件
 

@@ -1,85 +1,42 @@
-# 可自举、目标可描述的 C 编译器
+# CCX 编译器设计
 
-编译器提供 C 和文本 IR 两个入口，共用同一套后端。后端将 IR 直接编码成机器码，写出 ELF 或 Mach-O 对象，并用内置链接器生成对应平台的可执行文件。目标包描述 ISA、选指规则、ABI 和平台约定。编译器与最小运行时采用可自编译的 C 子集实现。
+CCX 接受 CCX 模块、普通 C 子集翻译单元和文本 IR。源码经前端生成 IR，与文本 IR 共用验证器、优化层和后端。后端读取目标包，直接编码机器码、生成对象并用内置链接器完成可执行文件。[CCX 语言参考](LANGUAGE.md) 定义源码语法与当前支持范围。
 
-首个运行平台假定为小端 Linux，首个目标为 RV64IM/LP64。RV64IM 限定输出指令集，实际执行环境还需满足 Linux 自身的硬件要求。随后用 AArch64 和 x86-64 验证可移植性。这里的 Arm 和 x86 分别指 AArch64 和 x86-64。32 位变体可使用独立目标包，初期验收覆盖上述三个 64 位目标。
+当前目标为 RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS。五个目标均使用小端 LP64 布局，并已分别通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。
 
 ## 数据流
 
 ```mermaid
 flowchart LR
-    C["C 源码"] --> FE["解析、类型检查"]
+    C["CCX 模块或 C 子集源码"] --> FE["解析、类型检查"]
     FE --> IR["带类型的 IR 与验证器"]
     TXT["文本 IR"] --> IR
     IR --> OPT["按策略优化 IR"]
-    OPT --> SEL["合法化、ABI 降低、选指"]
-    SEL --> MIR["机器 IR、寄存器分配、栈帧"]
-    MIR --> ENC["机器码编码、修补项"]
-    ENC --> OBJ["ELF 对象"]
-    OBJ --> LINK["内置静态链接器"]
-    LINK --> EXE["ELF 可执行文件"]
+    OPT --> SEL["栈帧布局、ABI 降低与选指"]
+    SEL --> ENC["机器码编码与修补项"]
+    ENC --> OBJ["ELF 或 Mach-O 对象"]
+    OBJ --> LINK["内置链接器"]
+    LINK --> EXE["静态 ELF 或 Mach-O 可执行文件"]
     T["目标描述包"] --> FE
     T --> SEL
-    T --> MIR
     T --> ENC
     T --> LINK
 ```
 
 | 组件 | 职责 |
 | --- | --- |
-| 前端 | 实现 C 声明、类型检查、初始化、常量表达式。根据目标数据布局计算整数宽度、对齐和结构体字段偏移。成员调用在这一层解析为普通函数调用。 |
-| IR | 带类型的控制流图。临时值用 SSA，局部可变对象首版通过栈槽、load 和 store 表达。支持全局变量、符号地址、直接与间接调用。 |
-| 优化层 | 在 IR 验证器与后端之间按策略运行变换。 |
-| 后端 | 将 IR 合法化为目标支持的形态，按 ABI 降低调用与返回，执行选指、寄存器分配和栈帧布局，最终生成字节与重定位。 |
-| 对象与链接 | 自行读写 ELF64。静态链接阶段布局节、解析符号、应用重定位并写入可加载段。 |
-| 运行时 | 随项目提供 Linux 启动代码、系统调用封装、文件与内存原语，以及生成代码需要的辅助函数。 |
+| 前端 | 处理模块导入、C 声明、类型检查、初始化和常量表达式。根据目标数据布局确定类型大小、对齐和字段偏移，并把方法调用降低为普通函数调用。 |
+| IR | 带类型的控制流图。临时值使用 SSA，局部可变对象以栈槽及显式读写表达。支持全局对象、符号地址、直接与间接调用。 |
+| 优化层 | 在验证后按策略变换 IR，输出交给同一后端。 |
+| 后端 | 分配栈槽，按 ABI 降低调用和返回，用目标包规则选指并编码为字节与重定位。 |
+| 对象与链接 | 读写 ELF64 或 Mach-O。布局节、解析符号、应用重定位，写出 Linux 静态 ELF 或带系统库导入和签名的 Mach-O。 |
+| 运行时 | 提供启动代码、文件和内存操作。Linux 使用系统调用，macOS 通过系统库实现宿主接口。 |
 
 ## 结构体成员函数
 
-成员函数适用于具有文件作用域 tag 的结构体。以下写法在结构体中声明方法，再于文件作用域以 `Tag::name` 定义。显式接收者 `self` 让函数签名直接对应 C 调用约定。模块还可以使用 [impl 块](#模块中的-impl-块)定义方法。
+方法的声明、调用、接收者和可见性见 [CCX 语言参考](LANGUAGE.md#函数与结构体方法)。前端按静态结构体类型查找方法。点调用计算对象地址，箭头调用直接使用指针，并将该值作为普通 IR 函数调用的首个实参。
 
-```c
-struct Counter {
-    int value;
-    void add(struct Counter *self, int delta);
-    int get(const struct Counter *self);
-};
-
-void Counter::add(struct Counter *self, int delta) {
-    self->value += delta;
-}
-
-int Counter::get(const struct Counter *self) {
-    return self->value;
-}
-
-struct Meter {
-    struct Counter counter;
-};
-
-int main(void) {
-    struct Meter m = {0};
-    m.counter.add(42);
-    return m.counter.get() == 42 ? 0 : 1;
-}
-```
-
-- `obj.f(x)` 从 `obj` 的静态类型查找方法，以对象地址作为第一个实参。`ptr->f(x)` 直接传递指针。接收者只求值一次，与其他实参之间沿用 C 的求值顺序规则。
-- 点调用要求接收者是可取地址的左值。因此 `make_counter().get()` 和以 `register` 声明的对象上的点调用会报错。接收者指针遵循常规 C 限定符转换，`const` 对象可以调用以上的 `get`。
-- 方法和字段共享同一个成员命名空间，同名时报错。普通函数指针字段仍按 C 的字段读取与间接调用规则执行。每个方法名只有一个签名。方法定义必须与声明一致。
-- 方法只加入类型的成员符号表。结构体布局、初始化和复制仅处理数据字段。嵌套字段可按值组合，也可通过指针引用其他对象。方法调用沿字段路径显式访问，类型系统只做普通结构体成员查找，因此没有继承、隐式转发或虚表。
-- 每个方法在 IR 中是一个普通函数符号。跨翻译单元使用根据结构体 tag 和方法名生成的稳定符号，使用项目保留前缀与长度编码。多个 C 翻译单元可以提供一致的声明，具有外部链接的方法只定义一次。首版方法语法仅支持调用，回调用普通 C 包装函数表达。
-
-前端按 C 的 tag 作用域绑定接收者类型。首版方法具有外部链接，因此参与方法定义和调用的 tag 在一个链接映像内标识同一个兼容类型。跨模块通过导出的结构体声明共享接收者类型。对象文件记录实际引用与定义的方法签名及接收者布局，内置链接器诊断同名方法的签名或布局不一致。方法符号编码示例为 `__ccx_m_7_Counter_3_add`，长度以字节计算。编译器为此保留 `__ccx_m_` 前缀。
-
-解析时先用现有 C 声明符语法识别完整声明。结构体成员声明只有最外层类型为函数时才进入方法表，因此 `int (*callback)(int)` 仍是数据字段。文件作用域的 `Tag::name` 仅用于匹配此前声明的定义。调用降低时先为接收者生成一个地址值，再将其插入实参列表。下面两条表达式的第一实参分别来自字段地址和一次函数调用的结果。
-
-```c
-m.counter.add(42);         /* __ccx_m_7_Counter_3_add(&m.counter, 42) */
-next_counter()->add(1);    /* __ccx_m_7_Counter_3_add(next_counter(), 1) */
-```
-
-语言以编译器自身构建所需的 C 子集为基线，包括整数、指针与函数指针、数组、结构体、枚举和多翻译单元。语言验收覆盖自举清单实际使用的源码、项目运行时模块，以及本节定义的结构体成员函数扩展。额外语言特性按具体需求提出并单独验收。
+普通 C 翻译单元通过结构体 tag 与方法名生成稳定符号，例如 `__ccx_m_7_Counter_3_add`，长度以字节计算。模块方法使用带所属模块的类型身份。跨对象调用保留用于核对签名和接收者布局的 ABI 形状信息。数据字段参与布局，方法只登记在成员表中。
 
 后续语言和编译器改进见 [待办清单](TODO.md)。
 
@@ -98,9 +55,9 @@ entry:
 }
 ```
 
-示例是本项目的 IR 记法。整数类型采用固定宽度，符号性由比较、除法、右移和扩展操作表达。指针偏移以字节为单位，读写显式带类型、对齐和 volatile 属性。前端负责整数提升、短路求值和 C 对象语义，ABI 降低负责寄存器实参、栈实参和隐藏返回指针。ABI 降低后的机器 IR 显式记录固定寄存器、隐式读写、寄存器别名和调用破坏集合。首版后端可将多数临时值放入栈槽，再用保留的临时寄存器完成指令；调用、溢出槽与帧布局正确后再加入线性扫描分配。
+示例是本项目的 IR 记法。整数类型采用固定宽度，符号性由比较、除法、右移和扩展操作表达。指针偏移以字节为单位，读写显式记录类型、对齐与 volatile 属性。ABI 降低负责寄存器实参、栈实参和隐藏返回指针。当前后端为值分配栈槽，使用目标描述中给出的临时寄存器执行发射规则。寄存器分配的后续工作见 [待办清单](TODO.md#后续能力)。
 
-IR 基础指令集包括整数运算与转换、对象地址与字节偏移、内存读写、基本块分支及函数调用。用块参数表示合流值，边上传递的实参数目和类型必须匹配块参数。例如 `br join(%sum)` 将 `%sum` 传给 `join(%result: i32)`。机器 IR 用边上的并行复制消解块参数，遇到环时借助临时位置。聚合值保留类型和布局描述供 ABI 分类，首版可用内存槽和定长复制承载。陷阱、环绕及有符号操作由各自的 IR 指令约定；前端只在 C 允许的范围内选择语义。例如普通有符号加法可以降级为环绕运算，因为 C 已将溢出输入定义为未定义行为。
+IR 基础指令包括整数运算与转换、对象地址与字节偏移、内存读写、基本块分支和调用。用块参数表示合流值，例如 `br join(%sum)` 将 `%sum` 传给 `join(%result: i32)`。块边实参的数目与类型须匹配目标块的参数。发射器先暂存该边的全部实参，再填充目标块参数的槽位，保留并行复制语义。聚合值保留布局供 ABI 分类，使用内存槽与定长复制承载。陷阱、环绕和有符号操作由具体 IR 指令定义。
 
 ## IR 优化策略
 
@@ -134,60 +91,33 @@ RV64 等跨架构验证环境可用 `--runner=qemu-riscv64` 启动对应的静�
 
 ## 目标描述文件
 
-首版采用版本化的小型文本 DSL，手写词法和解析器。XML 可以作为同一数据模型的另一种输入格式。目标包由下列几类数据组成。
+目标包使用项目定义的版本化文本 DSL，由内置解析器读取。包的主体是 `.target` 文件，Linux 的外部 ELF 互操作规则还可放在同名 `.target.reloc` 文件。
 
-| 描述 | 必须表达的内容 |
+| 描述 | 内容 |
 | --- | --- |
-| ISA | 寄存器、寄存器类、重叠与子寄存器写入效果、状态位、特性、立即数约束和指令编码。 |
-| 选指与合法化 | 带类型的 IR 匹配、操作数绑定、优先级、特性检查、合法化展开，以及机器操作的寄存器约束。 |
-| ABI | 整数和指针布局、聚合传递与返回分类、参数和返回位置、栈对齐及寄存器保存规则。 |
-| 重定位与对象 | ELF 或 Mach-O 的机器号及格式属性，重定位号、表达式、PC 基准、缩放、范围检查、位域写回及配对规则。 |
-| 平台 | 进程入口、Linux 系统调用寄存器及编号、程序装载约定、启动序列与运行时对象。 |
+| 目标与平台 | `target` 声明目标 ID 和描述版本。`platform` 声明操作系统、架构及 ABI，供模块目标配置使用。 |
+| 类型布局与 ABI | `layout`、`char`、`stack`、`args` 和 `result` 等声明类型对齐、普通字符符号性、参数和返回位置。 |
+| ISA 与选指 | `insn` 描述操作数约束、位字段与编码。`rule` 将发射器请求的操作名映射为指令或有界指令序列。 |
+| 对象与重定位 | `elf` 或 `macho` 选择对象格式。`reloc.*` 描述自产对象使用的重定位类型，Linux 外部对象的写回规则由 `.target.reloc` 提供。 |
+| 运行时 | `syscall` 提供 Linux 系统调用编号。`libsystem` 列出 macOS 程序可从系统库导入的符号。 |
 
-以下片段定义一条 RV64IM 指令及其用途。RV64 的 `addiw` 进行低 32 位加法并将结果符号扩展到 64 位，这里实现的是 IR 的 i32 环绕加法。后续转成 i64 时，按 IR 的扩展语义生成相应操作。[RISC-V RV64I 规范](https://docs.riscv.org/reference/isa/unpriv/rv64.html)
+以下是 RV64 目标包的实际语法。`insn addiw` 定义基底编码 `0x1b`、两个 5 位无符号寄存器字段和一个 12 位有符号立即数。编码字段的四个数依次为目标起始位、宽度、操作数序号及源起始位。`rule` 把 i32 环绕加法的立即数形式映射到 `addiw`，以 `$0`、`$1` 和 `$2` 传入发射器提供的操作数。寄存器形式使用 `addw`。[RV64 目标描述](targets/riscv64-linux-lp64.target)
 
 ```text
-isa rv64im schema 1 {
-    endian little
-    register_class gpr width 64 encodings 0..31
-
-    instruction addiw(rd: gpr, rs1: gpr, imm: signed<12>) {
-        word32 {
-            [6:0]   = 0x1b
-            [11:7]  = rd
-            [14:12] = 0
-            [19:15] = rs1
-            [31:20] = bits(imm, 11, 0)
-        }
-    }
-
-    select add.wrap.i32(x, const k) when fits_signed(k, 12) {
-        emit addiw(result, x, k)
-    }
-}
+insn addiw 0x1b (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0; 20 12 2 0; }
+rule add.wrap.i32.imm addiw ($0, $1, $2);
+rule add.wrap.i32.reg addw ($0, $1, $2);
 ```
 
-例如，`addiw a0, a0, 1` 的编码字是 `0x0015051b`，输出的小端字节为 `1b 05 15 00`。[RISC-V 指令编码表](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html)
+例如，`addiw a0, a0, 1` 的编码字是 `0x0015051b`，输出的小端字节为 `1b 05 15 00`。目标规则也可用花括号声明指令序列。x86-64 目标包通过显式指令长度和位字段表达 REX、ModR/M、SIB 和位移。发射器检查操作数是否满足编码约束，并按实际指令长度计算修补位置。[x86-64 目标描述](targets/x86-64-linux-lp64.target)
 
-回退规则为常量物化和寄存器加法提供实现。 目标规则可声明一条指令或用花括号声明有界指令序列。参与当前定长修补的分支、调用和地址指令各自保留单指令规则。编码引擎提供位字段写入、字节追加、条件前缀、字节序和立即数/位移原语。x86-64 目标包通过显式指令长度和位字段表达 REX、ModR/M、SIB、条件码和位移。通用发射器按规则计算指令序列的实际字节长度，重定位按目标指定的字段位置修补。ABI 分类使用有界条件和字段遍历，重定位使用受限整数表达式。选指按稳定优先级执行，合法化必须降低阶段或规模，并有展开上限。描述加载时校验版本、字段范围、引用、规则冲突和要求支持的操作覆盖。输入大小和嵌套深度也有限制。描述文件只能调用内置原语，XML 入口如有实现则禁用 DTD 与外部实体。规则缺失时报告目标、IR 操作与操作数类型。[Intel 指令编码手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
-
-**可扩展性验收**。位宽、编码、调用规则或重定位方式在现有原语表达范围内的目标，只需新增描述和平台运行时数据。若某架构需要新的机制，先增加可通用的原语，再由描述选择它。核心通过同一接口读取描述并执行规则。验收时用同一个宿主编译器二进制，切换 RISC-V、AArch64 和 x86-64 目标包，从 C 和 IR 生成各自的可执行文件。再用一个小型虚构 ISA 的编码用例验证仅新增描述文件即可接入。 门禁通过 [test-isa.target](tests/targets/test-isa.target) 加载一套具有独立寄存器编号和变长指令格式的虚构 ISA，再比对 C 和文本 IR 各自生成的机器码黄金字节。
-
-目标加载器输出经过验证的 `Target`，供前端读取布局、后端匹配规则、链接器应用修补。目标包清单声明 ISA、ABI、平台和启用的特性。三者 ID 连同模式版本组成目标身份。调用分类输出按顺序排列的寄存器、栈或间接位置及必要扩展。选指匹配成功后生成机器 IR，分配完成后才用物理寄存器编号编码。
-
-上面的 `add1` 函数可以作为三个目标的黄金用例，测试时给 IR 绑定相应目标。表中是省去栈帧后的对应指令和 ABI 位置。首个后端若仍生成栈帧，可先对分配后的机器 IR 分别测试编码器。表中每条指令的字节已用本地 LLVM 汇编器单独核对，工具只用于校验设计示例。
-
-| 目标及 ABI | 实参与返回位置 | 指令序列 | 函数机器码 |
-| --- | --- | --- | --- |
-| RV64IM LP64 | `a0` → `a0` | `addiw a0, a0, 1`，`ret` | `1b 05 15 00 67 80 00 00` |
-| AArch64 AAPCS64 | `w0` → `w0` | `add w0, w0, #1`，`ret` | `00 04 00 11 c0 03 5f d6` |
-| x86-64 SysV | `edi` → `eax` | `lea eax, [rdi+1]`，`ret` | `8d 47 01 c3` |
+前端、后端和链接器共用通过校验的 `Target`。现有原语能表达的新编码可通过目标包接入。新增调用或重定位机制时，将机制扩展为通用原语，再由描述选择。回归用 [test-isa.target](tests/targets/test-isa.target) 验证更换寄存器编号和变长编码后，C 与文本 IR 都能生成预期字节。
 
 ## 从机器码到可执行文件
 
-预先知道的指令操作数由编码器直接写入字节。对本地标签产生修补项，对尚未解析的符号产生 ELF 重定位。首版对距离尚未知的分支固定选用目标描述给出的保守长序列，布局后检查实际距离。后续再根据距离缩短编码。静态链接器校验代码模型范围，对超界目标报错。可执行文件以项目提供的 `_start` 为入口，由其从初始栈取出参数、调用 `main` 并退出。
+已知的指令操作数由编码器直接写入字节。本地分支在布局后修补。尚未绑定的对象符号由 ELF 或 Mach-O 重定位表达，链接时校验位置、范围和对齐。内置链接器处理全局和局部符号、未定义与重复定义、代码、只读数据、可写数据及 BSS。Linux 的 `_start` 由内置链接器生成，从初始栈读取入口参数，调用 `main` 并退出。
 
-第一版支持自产对象的多文件静态链接，处理全局和局部符号、未定义或重复定义、对齐、代码与只读数据、可写数据和 BSS。各目标实现 ELF 重定位和代码模型，例如 RISC-V PC 相对 HI/LO 配对、AArch64 页相对地址与页内偏移、x86-64 PC 相对位移及其加数。另可提供裸二进制输出，要求指定装载地址并在链接后解析全部重定位。动态加载、共享库、PIE、TLS、归档与通用外部对象互操作后续逐项增加。对不支持的对象特性给出明确错误。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
+RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆分 PC 相对偏移。旧对象的 `R_RISCV_JAL` 调用仍按原范围链接。全局地址使用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I`，链接器校验配对锚点。AArch64 目标使用页地址与页内偏移，x86-64 目标使用 PC 相对位移及其加数。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
@@ -214,11 +144,11 @@ macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86
 | Stage 2 | 运行 Stage 1，使用相同源码、描述和参数再构建一遍。 |
 | Stage 3 | 运行 Stage 2 重建，比较 Stage 2 与 Stage 3 字节，并让两者跑同一语义及跨目标测试集。 |
 
-初始种子由标准 C 子集实现，可通过项目内宿主适配层使用首次建种工具链的 I/O 和进程启动。当前自举源码使用支持模块和 `impl` 的 C 子集，静态种子调用项目自己的运行时。稳定符号与节排序，消除时间戳和绝对路径等随机输入。验收环境只提供 Linux、种子、源码和描述，核对构建期间没有启动外部编译器、汇编器或链接器，产物没有动态解释器或共享库依赖。字节一致性检验自举固定点，C 语义正确性另外验证。如果要求从更小的人工可审计种子开始，可另建一个最小 C 编译器或字节装载器，将它作为独立的启动链里程碑。
+首次建种可用 `make` 构建宿主版。宿主构建使用固定历史种子将当前源码投影为 C，再调用宿主 C 工具链。当前自举源码使用模块和 `impl`，静态种子调用项目自己的运行时。内置链接器使用稳定的符号与节排序。独立自举验收核对构建期间没有启动外部工具，产物没有动态解释器或共享库依赖。字节一致性用于检验自举固定点，语言语义另由回归用例验证。[宿主构建与开发门禁](#开发门禁)
 
 编译器主体只调用项目定义的宿主接口，由宿主版或 Linux 自带运行时实现。Linux 版在链接器处理入口和运行时辅助符号时生成系统调用入口所需的对象。这样首次建种时，宿主版可以交叉生成 Linux 静态种子，静态种子也能用相同流程生成下一代。构建清单记录模块、入口、目标包和输出，各阶段只改变负责执行构建的编译器文件。
 
-`ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]` 读取构建清单，在进程内编译源码并链接内存中的 ELF 对象。`target` 指定目标描述，`output` 指定默认输出。`-o` 和 `--target-file` 分别覆盖这两项。使用 `source` 可登记无预处理指令的 C 翻译单元。空行与以 `#` 开头的行被忽略，路径相对于运行目录。默认清单用 `module` 登记所有自举源码，用 `entry ccx.main` 指定编译器入口，并用 `link` 列出 C ABI 函数的实现模块。默认目标是 RV64，同一清单支持 AArch64 和 x86-64 目标覆写。[自举清单](bootstrap.ccx)
+`ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]` 读取构建清单，在进程内编译源码并链接内存中的对象。`target` 指定目标描述，`output` 指定默认输出。`-o` 和 `--target-file` 分别覆盖这两项。使用 `source` 可登记无预处理指令的 C 翻译单元。空行与以 `#` 开头的行被忽略，路径相对于运行目录。默认清单用 `module` 登记所有自举源码，用 `entry ccx.main` 指定编译器入口，并用 `link` 列出 C ABI 函数的实现模块。该清单默认构建 RV64 Linux，也可覆写为 AArch64 或 x86-64 Linux。macOS 使用单独的清单。[自举清单](bootstrap.ccx)
 
 在仓库根目录准备种子。仅首次需要宿主 C 工具链。
 
@@ -237,7 +167,7 @@ build/bootstrap/ccx-stage2 build bootstrap.ccx -o build/bootstrap/ccx-stage3
 cmp build/bootstrap/ccx-stage2 build/bootstrap/ccx-stage3
 ```
 
-已在 RV64 Linux 用户态模拟环境用同一清单生成种子与三个阶段，四份 ELF 字节一致。产物无动态解释器和动态段，自举系统调用跟踪没有发现创建或执行外部进程的调用。 为各阶段加上 `--target-file=targets/aarch64-linux-lp64.target` 或 `--target-file=targets/x86-64-linux-lp64.target` 可使用同一份清单自举另外两个目标。三种环境中的种子均与各自的三个阶段字节一致。
+三个 Linux 目标均已通过 Stage 2 与 Stage 3 字节比较、语义回归和静态产物检查。为种子和各阶段加上 `--target-file=targets/aarch64-linux-lp64.target` 或 `--target-file=targets/x86-64-linux-lp64.target` 可使用同一份清单自举另外两个目标。
 
 ### macOS 自举
 
@@ -254,81 +184,34 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
 
 自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。签名、动态依赖及两代语义回归作为独立验收运行。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
 
-## 交付顺序与验收
+## 编译与验收
 
-现有宿主版支持 RV64 的整数与指针 IR、栈对象、内存读写、函数调用、块参数、分支及静态 ELF。文本 IR 以 `extern @name(%arg: i32) -> i32;` 声明其他对象提供的函数。对象输出记录 `R_RISCV_JAL` 调用重定位及函数签名，内置链接器检查目标、签名、重复定义和未定义引用。C 前端已经支持显式接收者、静态方法调用、字段组合、局部结构体、`const`、标量参数与返回值，以及基本控制流。C 和文本 IR 经过同一个验证器。
-
-```sh
-make check
-./ccx --target=riscv64-linux-lp64 --emit=ir tests/members.c -o members.ir
-./ccx --input=ir --emit=exe members.ir -o members
-./ccx --input=ir --emit=obj caller.ir -o caller.o
-./ccx --input=ir --emit=obj callee.ir -o callee.o
-./ccx --target=riscv64-linux-lp64 --emit=exe caller.o callee.o -o demo
-```
-
-内存 IR 使用 `%p = alloc 8, 4` 定义字节大小及对齐，`%q = ptradd %p, 4` 计算字段地址，`store i32 %q, 42, align 4` 和 `%v = load i32 %q, align 4` 访问对象。 `align` 是调用方保证的最小字节对齐，手写 IR 省略时沿用访问宽度的对齐约定。写入 IR 的 C 前端按目标数据布局标注对齐。AArch64 和 x86-64 的目标描述允许对非对齐普通内存执行原宽度读写。RV64 将较低对齐的非 volatile 读写展开成字节操作，并拒绝无法保持访问宽度的非对齐 volatile 读写。参数可用 `i32`、`i64` 或 `ptr`，返回类型另外支持 `void`。成员函数的 IR 签名附加 `abi` 形状标识，保留跨文件检查所需的 C 签名和接收者布局信息。
-
-可执行入口支持 `main() -> i32` 和 `main(i32, ptr) -> i32`。RV64 在带参数的入口通过目标包规则从初始栈加载 `argc` 和 `argv`，再跳转到 `main`，返回后由启动代码退出。[RISC-V Linux 启动代码](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/start.S)
-
-旧 C 预处理器和引导头文件归档于提交 `2548d4e`。当前 C 输入支持普通翻译单元，公共声明和平台选择可通过模块导入和 `#config` 表达。[宏迁移记录](EVOLUTION.md#平台配置与宏迁移)
-
-文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
-
-C 支持单层括号式函数指针声明，例如 `int (*callback)(int)`。普通字段、局部变量和参数可保存回调，调用按声明检查实参和返回类型。结构体回调字段使用普通 C 间接调用，成员方法调用继续传递显式声明的接收者。跨对象引用的函数可通过 `addr` 取地址。文本 IR 的 `%r = icall i32 %callback(i32 41)` 显式记录参数类型，RV64 目标包将其编码为带返回地址的间接跳转。
-
-文件作用域的 `static` 函数和对象在文本 IR 中带 `local` 前缀，在 ELF 中使用 `STB_LOCAL`。链接器按输入对象和符号表索引解析这类引用，两份翻译单元可以各自定义同名的内部符号。 块作用域的 `static` 对象也落入静态存储，使用合成的局部符号并保留词法作用域。初始化在编译时完成，函数重复进入时保留该对象的值。
-
-前端支持文件作用域和块作用域的 `typedef`、匿名结构体，以及有符号和无符号的字节与 LP64 整数。目标描述给出普通 `char` 的符号性，并将其纳入 IR 和 ELF 对象的数据布局校验。三个目标的 `_Bool` 使用一个字节存储，整数和指针转换产生 0 或 1。`short` 按 16 位存储并遵循整数提升，`long long` 在 LP64 上仍独立于 `long` 的转换级别。三个后端均按符号性降低半字载入、存储和窄化转换。`_Alignof`、`__builtin_offsetof` 和 `_Static_assert` 可在编译时查询或验证结构体布局。[RISC-V psABI 的 C 类型规则](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#cc-type-representations)
-
-前端支持文件作用域枚举、整型常量界限的定长数组、多维下标、数组参数调整和列表初始化。结构体可以按值包含数组并整体复制。 联合体成员共享起始地址，整体大小按最大成员的大小与对齐计算。联合体支持初始化、赋值、按值传递和返回。数组、枚举和静态整数初始化共用常量表达式求值，检查除零、移位范围和有符号溢出。 外层数组长度可由初始化列表推导。字符数组支持相邻字符串和带花括号的字符串初始化，并按数组界限处理末尾的零字节。
-
-RV64 的整数聚合实参通过 IR 的 `byval(大小, 对齐)` 保留布局。最多两个机器字的小聚合可使用寄存器或栈，只剩一个寄存器时也支持拆分传递。更大的聚合用指向调用者副本的地址传递。接收者可以修改自己的按值实参。ELF 链接时检查 `byval` 布局的一致性。目前支持对齐不超过 8 字节、大小不超过 4096 字节的聚合实参。 同样大小范围内的聚合体可以按值返回。IR 函数以 `-> byval(大小, 对齐)` 声明这种返回，调用用 `call byval(大小, 对齐) %dest, @f(...)` 指定独立的可写结果存储。RV64 用目标包声明的一或两个返回寄存器传递小聚合，用首个入参寄存器传递大聚合的隐藏返回地址。链接器识别包含聚合返回信息的类型记录，也能读取原有的标量返回对象。[RISC-V 整数调用约定](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#integer-calling-convention)
-
-前端将 `volatile` 限定的对象读写表示为 `load volatile` 和 `store volatile`。访问聚合字段时保留外层限定符，丢弃标量表达式的值时仍会执行其中的 volatile 读取。隐式指针转换检查 `const` 和 `volatile` 两种限定符。
-
-C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接调用 `_Noreturn` 函数会终止当前 IR 块，目标描述为 `unreachable` 提供陷阱指令。
-
-前端支持 `for`、`while`、`do while` 以及循环中的 `break` 和 `continue`，支持普通字符串、标量显式转换、指针差和整数除法。IR 支配检查按入口可达性处理控制流，允许不可达块存在。仓库自带的词法分析模块可由宿主版 `ccx` 编译为 RV64 对象，与项目运行时模块静态链接并运行测试。[词法分析模块](src/parse.ccx)固定源码和目标包下，已在 RV64 Linux 用户态模拟环境用自产编译器逐代重建 Stage 2 和 Stage 3，两代静态 ELF 字节一致。构建清单驱动可在单进程内完成同一流程。
-
-AArch64 目标包已支持整数和指针 IR、C 成员函数、静态链接和自举。AAPCS64 的大聚合返回地址使用独立的 x8 寄存器，放不进剩余参数寄存器的小聚合完整进入栈。ELF 代码地址使用页相对高位和符号页内低位。同一个编译器二进制能在 RV64 和 AArch64 目标包之间切换。[AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [AAELF64](https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst)
-
-x86-64 目标包实现 SysV 整数和指针调用约定，支持字节长度可变的指令、指令末尾相对分支、RIP 相对地址和绝对数据重定位。小整数聚合使用寄存器或完整栈实参，大聚合按值落栈。大聚合返回使用隐藏指针。Linux 运行时模块从目标包导入系统调用号。[x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
-
-运行时按位运算使用 `and.i32`、`or.i32`、`xor.i32` 及对应的 `i64` 规则。移位使用 `shl`、`shr.s`、`shr.u`，宽度由提升后的左操作数确定。RV64 的有符号右移扩展符号位，无符号右移补零。复合赋值只求值一次左操作数并将结果转换回左操作数的类型。
-
-每个模块最多容纳 512 个函数和 2048 个全局对象，机器码区上限为 2 MiB。自动对象最大为 64 KiB，大聚合的零初始化通过 IR 循环完成。IR 按需扩展每个函数的 SSA、基本块和操作表，当前上限分别为 4096 条定义、256 个块和 4096 条操作。门禁将命令行入口 `src/main.ccx` 等实现模块编译为 RV64 对象，用实际编译器源码覆盖表容量。
-
-前端支持整数 `switch`、`case` 和 `default`，按提升后的控制类型转换和去重。控制表达式只求值一次，分支沿源码顺序贯穿。`break` 退出最近的循环或选择语句，`continue` 作用于最近的循环。初版将分派降为 IR 比较链。前端支持函数作用域标签和 `goto`。IR 的定长 `alloc` 在函数入口分配栈空间，允许分支跨过对象声明。声明的初始化只在执行到该声明时发生。
-
-RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退出和内存分配。可执行链接遇到符合签名的 `__ccx_syscall6` 引用时，从目标规则生成系统调用入口。该入口把第七个 C 实参移入 Linux 系统调用号寄存器，再执行 `ecall`。门禁会构建运行时、词法分析器与 IR 验证器模块，在目标环境创建文件并读回验证，再用自产的 IR 解析器解析并验证文本 IR。[Linux RV64 系统调用约定](https://github.com/torvalds/linux/blob/master/tools/include/nolibc/arch-riscv.h) · [Linux 系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)
-
-静态指针初始值可以引用字符串、静态对象的直接地址、数组首元素或函数。文本 IR 用 `reloc @table, 0, @name;` 表示在对象中写入符号地址。RV64 目标包声明绝对重定位类型，ELF 对象用 `.rela.data` 和 `.rela.rodata` 保留这些引用，链接时检查范围、重叠和未定义符号。当前支持零加数的直接符号地址。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
-
-RV64 目标包用 `auipc` 与 `jalr` 编码直接调用。链接器按目标描述拆分 PC 相对偏移并检查范围与对齐。启动时传入 `argc` 和 `argv` 的跳转超过 `jal` 的范围时使用同一对指令完成尾跳转。旧对象里的 `R_RISCV_JAL` 调用仍可链接，保留其原编码范围。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
-
-| 里程碑 | 成果和验收 |
-| --- | --- |
-| 1. IR 到 RV64 机器码 | 手写 IR 经过描述生成已知机器码。在 Linux RV64 上运行含整数运算、控制流和调用的 ELF。覆盖立即数边界、跨对象调用与全局地址、超出寄存器数的实参、栈帧和错误输入。 |
-| 2. C 与成员函数 | 编译示例、嵌套组合、带副作用的接收者、const、跨文件方法声明与定义、函数指针字段和 C 控制流。验证结构体布局与纯数据版本一致。 |
-| 3. RV64 自举 | 预处理与 C 子集补齐到可以构建编译器本身。完成三阶段重建、字节比较和静态产物检查。 |
-| 4. 目标描述移植 | AArch64 验证第二套定长 ISA 和聚合 ABI，x86-64 验证变长编码、重叠寄存器与标志位。先运行手写 IR，再运行同一 C 测试集。通过交叉编译产生目标本机编译器，并分别在目标 Linux 上自举。 |
-
-建议 CLI 如下，实际实现时两个输入入口共享诊断和输出选项。
+以下命令用仓库示例验证从 C 源码到文本 IR，再到对象与可执行文件的路径。在 RV64 Linux 上可直接执行最后生成的程序，也可使用 `qemu-riscv64 build/members`。示例返回 42。
 
 ```sh
-ccx --target=riscv64-linux-lp64 --emit=ir demo.c -o demo.ir
-ccx --input=ir --emit=obj demo.ir -o demo.o
-ccx --target=riscv64-linux-lp64 --emit=exe demo.o -o demo
-ccx target check targets/riscv64-linux-lp64
-ccx build bootstrap.manifest
+make
+mkdir -p build
+./ccx --target=riscv64-linux-lp64 --emit=ir tests/members.c -o build/members.ir
+./ccx --input=ir --emit=obj build/members.ir -o build/members.o
+./ccx --target=riscv64-linux-lp64 --input=obj --emit=exe build/members.o -o build/members
 ```
+
+### IR 内存与调用示例
+
+- 栈对象以 `%p = alloc 8, 4` 指定字节大小和对齐，用 `%q = ptradd %p, 4` 计算字段地址。用 `store i32 %q, 42, align 4` 和 `%v = load i32 %q, align 4` 访问内存。手写 IR 省略 `align` 时沿用访问宽度的对齐约定。RV64 将较低对齐的普通读写展开为字节操作，并拒绝无法保持访问宽度的低对齐 volatile 读写。
+- 用 `global @count data 4, 4 = {42};` 声明全局对象，用 `%p = addr @count` 取地址。静态指针可用 `reloc @table, 0, @name;` 记录直接符号地址。文件作用域的 `static` 函数和对象使用带 `local` 的符号，保留对象内的链接范围。
+- 用 `extern @name(%arg: i32) -> i32;` 声明跨对象函数。间接调用 `%r = icall i32 %callback(i32 41)` 显式记录参数类型。聚合用 `byval(大小, 对齐)` 记录跨调用布局。聚合返回通过 `call byval(大小, 对齐) %dest, @f(...)` 指定结果存储。
+- RV64 小聚合使用寄存器、栈或两者，大聚合通过指向调用方副本的地址传递。AArch64 的大聚合返回地址使用 `x8`，放不进剩余参数寄存器的小聚合完整进入栈。x86-64 的大聚合参数按值落栈，返回使用隐藏指针。[RISC-V 整数调用约定](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#integer-calling-convention) · [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
+
+当前 IR 模块可容纳 1024 个函数和 2048 个全局对象。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，机器码区上限为 2 MiB。[容量定义](src/types.ccx)
+
+`make check` 运行编译、编码、对象互操作和优化回归。执行目标程序所需运行环境和提交门禁见 [开发门禁](#开发门禁)。五个目标的重建流程见 [零依赖与自举](#零依赖与自举)。
 
 ## 模块构建
 
-`ccx build` 的清单可以用 `module 名称 源码路径` 登记模块，并用 `entry 模块名称` 选择提供 `main` 的模块。模块源码以 `module 名称;` 开始，用 `import 名称 as 别名;` 显式声明依赖。驱动读取可达模块的开头以建立依赖图，再按依赖顺序分析各模块。导入方通过别名访问已分析的导出声明。可执行构建为含定义的模块依次生成 ELF 对象，并由内置链接器与清单中的普通 C 源码产物一起链接。模块清单也可用 `ccx build MANIFEST --emit=obj` 将可达模块写成单个 ELF 对象。跨构建复用模块接口与对象的设计及验收见 [自身迭代计划](EVOLUTION.md#依赖分析与构建性能)。
+`ccx build` 的清单可以用 `module 名称 源码路径` 登记模块，并用 `entry 模块名称` 选择提供 `main` 的模块。模块源码以 `module 名称;` 开始，用 `import 名称 as 别名;` 显式声明依赖。驱动读取可达模块的开头以建立依赖图，再按依赖顺序分析各模块。导入方通过别名访问已分析的导出声明。可执行构建为含定义的模块依次生成目标格式的对象，并由内置链接器与清单中的普通 C 源码产物一起链接。模块清单也可用 `ccx build MANIFEST --emit=obj` 将可达模块写成单个 ELF 或 Mach-O 对象。跨构建复用模块接口与对象的设计及验收见 [自身迭代计划](EVOLUTION.md#依赖分析与构建性能)。
 
-可执行构建可用 `--cache-dir=DIR` 保存已解析的模块接口及其 ELF 对象。缓存键包含格式版本、编译器可执行文件、目标描述、优化策略、模块源码、入口选择与已启用的直接导入接口摘要。校验通过的记录恢复类型、声明和链接信息，命中时省去源码语义分析与对象生成。缺失、校验失败或共享 C 链接声明的上下文变化时重新分析。多个构建可向同一目录原子发布各自的记录。用 `--stats=FILE` 记录分阶段纳秒耗时、实际扫描和分析的模块数，以及对象生成和复用情况。语义阶段耗时包括缓存校验和接口恢复。默认直接从源码构建。[Linux 通用系统调用](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) · [Linux x86-64 系统调用](https://github.com/torvalds/linux/blob/v6.12/arch/x86/entry/syscalls/syscall_64.tbl)
+可执行构建可用 `--cache-dir=DIR` 保存已解析的模块接口及其目标对象。缓存键包含格式版本、编译器可执行文件、目标描述、优化策略、模块源码、入口选择与已启用的直接导入接口摘要。校验通过的记录恢复类型、声明和链接信息，命中时省去源码语义分析与对象生成。缺失、校验失败或共享 C 链接声明的上下文变化时重新分析。多个构建可向同一目录原子发布各自的记录。用 `--stats=FILE` 记录分阶段纳秒耗时、实际扫描和分析的模块数，以及对象生成和复用情况。语义阶段耗时包括缓存校验和接口恢复。默认直接从源码构建。[Linux 通用系统调用](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) · [Linux x86-64 系统调用](https://github.com/torvalds/linux/blob/v6.12/arch/x86/entry/syscalls/syscall_64.tbl)
 
 模块可用 `extern "C"` 声明或定义使用普通 C 链接名称的函数和对象。这个绑定在声明它的模块内可见，用于在迁移期与旧 C 单元及目标包提供的系统调用入口共用符号。声明接口可用 `export extern "C"` 公开某个绑定，使导入者用模块别名引用同一个 C 链接符号。公开范围按声明模块检查。[混合链接示例](tests/modules/abi_build.ccx)
 
@@ -336,32 +219,7 @@ ccx build bootstrap.manifest
 
 ### 模块中的 `impl` 块
 
-新模块可以用 `impl Tag { ... }` 定义结构体方法。每个方法的定义同时提供签名。`impl` 是上下文关键字，在普通声明和表达式中仍可作标识符。
-
-```c
-module util.counter;
-
-export struct Counter {
-    int value;
-};
-
-impl Counter {
-    void add(int delta) {
-        self->value = self->get() + delta;
-    }
-
-    int get(void) const {
-        return self->value;
-    }
-}
-```
-
-- `impl` 位于模块文件作用域，目标必须是本模块已经定义的具名结构体。同一结构体可以有多个块，方法名与结构体字段及其他方法共享同一命名空间。
-- 块内是实例方法定义，接收者隐式命名为 `self`，尾置 `const` 对应指向只读对象的指针。编译器先登记整个块的方法签名，再分析各方法体，因此同一块内可以调用在后面定义的方法。块与块之间按文件声明顺序查找。
-- 方法沿用结构体的导出规则。导出完整结构体时，公开方法签名进入模块接口摘要。改动方法体可以复用导入方的缓存，改动公开签名会重新检查直接导入方。布局、调用规则和链接符号与原方法语法一致。
-- 模块仍支持结构体内声明加 `Tag::name` 定义的写法，其中接收者可显式声明或省略。宿主 C 输出使用 `impl` 方法定义，方法签名中的类型应在签名之外定义。
-
-[两模块示例](tests/modules/build.ccx)展示跨模块调用、隐式 `self`、尾置 `const` 和接收者单次求值。
+方法的源代码写法见 [语言参考的 impl 块](LANGUAGE.md#impl-块)。公开方法的签名进入所属模块的接口摘要。只改动方法体时，导入方可复用接口缓存。改动公开签名会重新检查直接导入方。`--emit=host-c` 将 `impl` 降为普通 C 函数，投影时方法签名所引用的类型须在签名之外定义。[两模块回归](tests/modules/build.ccx)
 
 ## CCX 原生覆盖率
 
