@@ -241,6 +241,11 @@ typedef struct {
 _Noreturn void fail(Location loc, const char *message, const char *detail);
 void *host_resize(void *old, size_t size);
 char *host_read(const char *path);
+unsigned char *host_read_cache(const char *path, size_t *size);
+unsigned char *host_executable_bytes(const char *program, size_t *size);
+void host_cache_directory(const char *path);
+void host_publish_cache(const char *path, const void *bytes, size_t size);
+uint64_t host_monotonic_ns(void);
 char *host_read_optional(const char *path);
 unsigned char *host_read_binary(const char *path, size_t *size);
 void host_write(const char *path, const void *bytes, size_t size, int executable);
@@ -279,6 +284,15 @@ void ir_free_function(Function *f);
 void ir_free_module(Module *m);
 void ir_data_relocation(Module *m, Location loc, const char *object, unsigned offset, const char *symbol);
 void ir_write(const char *path, const Module *m);
+enum { DIGEST_SIZE = 32 };
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t size;
+    unsigned used;
+    unsigned char block[64];
+} Digest;
+
 typedef struct SourceModule SourceModule;
 typedef enum { MODULE_SOURCE, MODULE_TARGET_LAYOUT, MODULE_TARGET_LINUX } ModuleKind;
 
@@ -299,7 +313,12 @@ struct SourceModule {
     unsigned import_count;
     ModuleKind kind;
     int visit, defines_symbols;
+    unsigned char interface_digest[DIGEST_SIZE];
 };
+
+void digest_init(Digest *d);
+void digest_update(Digest *d, const void *data, size_t size);
+void digest_finish(Digest *d, unsigned char output[DIGEST_SIZE]);
 
 void c_parse(Module *m, const Target *t, Parser *p);
 typedef struct {
@@ -307,7 +326,7 @@ typedef struct {
 } ModuleOwnership;
 
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
-                     const SourceModule *entry, ModuleOwnership *owners);
+                     const SourceModule *entry, ModuleOwnership *owners, int interfaces);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);
@@ -340,10 +359,14 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
                          int executable, size_t *image_length);
 void elf_link_images(const Target *target, Module *symbols, Code *code,
                      const ElfImage *images, unsigned count);
+typedef struct {
+    const char *program, *cache_directory, *statistics;
+} BuildOptions;
+
 typedef enum { BUILD_EXECUTABLE, BUILD_OBJECT, BUILD_HOST_C } BuildFormat;
 
 void build_compiler(const char *manifest, const char *output, const char *target_path,
-                    Target *t, Module *m, Code *code, BuildFormat format);
+                    Target *t, Module *m, Code *code, BuildFormat format, const BuildOptions *options);
 void elf_write(const char *path, const Target *target, const Module *module,
                Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,

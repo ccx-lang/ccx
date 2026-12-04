@@ -14,7 +14,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "ir_write", "target", "ir", "code", "elf", "c", "build", "main"))
+HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "digest", "ir_write", "target", "ir", "code", "elf", "c", "build", "main"))
 SOURCES = [*sorted((ROOT / "src").glob("*.c")), *HOST_MODULES]
 CORE = [path for path in SOURCES if path.stem != "main"]
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"

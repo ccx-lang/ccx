@@ -84,6 +84,35 @@ char *host_read_optional(const char *path)
     return strcmp(path, "input.c") ? NULL : host_read(path);
 }
 
+unsigned char *host_read_cache(const char *path, size_t *size)
+{
+    (void)path;
+    (void)size;
+    return NULL;
+}
+
+unsigned char *host_executable_bytes(const char *program, size_t *size)
+{
+    return host_read_cache(program, size);
+}
+
+void host_cache_directory(const char *path)
+{
+    (void)path;
+}
+
+void host_publish_cache(const char *path, const void *bytes, size_t size)
+{
+    (void)path;
+    (void)bytes;
+    (void)size;
+}
+
+uint64_t host_monotonic_ns(void)
+{
+    return 0;
+}
+
 void host_write(const char *path, const void *bytes, size_t size, int executable)
 {
     (void)bytes;

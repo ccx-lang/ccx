@@ -303,6 +303,8 @@ typedef struct {
 
 static void host_text(HostText *text, const char *bytes, types::size_t size)
 {
+    if (!size)
+        return;
     if (size > 18446744073709551615UL - text->size)
         abi::fail((source::Location){0}, "host C output exceeds size limit", 0);
     if (text->size + size > text->capacity) {
@@ -316,9 +318,9 @@ static void host_text(HostText *text, const char *bytes, types::size_t size)
     text->size += size;
 }
 
-static void host_decimal(HostText *text, unsigned value)
+static void host_decimal(HostText *text, types::uint64_t value)
 {
-    char digits[16];
+    char digits[20];
     unsigned size = 0;
     do {
         digits[size++] = (char)('0' + value % 10);
@@ -562,9 +564,185 @@ static void name_object_locals(types::Module *view)
     }
 }
 
+typedef struct {
+    const char *directory;
+    unsigned char compiler[types::DIGEST_SIZE], target[types::DIGEST_SIZE];
+} ObjectCache;
+
+typedef struct {
+    int enabled;
+    unsigned scanned, analyzed, generated, reused;
+    types::uint64_t scanning, analysis, generation, linking;
+    HostText modules;
+} BuildStats;
+
+static void module_stat(BuildStats *stats, const char *name, const char *result)
+{
+    if (!stats->enabled)
+        return;
+    host_text(&stats->modules, "module ", 7);
+    host_text(&stats->modules, name, abi::strlen(name));
+    host_text(&stats->modules, " ", 1);
+    host_text(&stats->modules, result, abi::strlen(result));
+    host_text(&stats->modules, "\n", 1);
+}
+
+static void stat_number(HostText *text, const char *name, types::uint64_t n)
+{
+    host_text(text, name, abi::strlen(name));
+    host_text(text, " ", 1);
+    host_decimal(text, n);
+    host_text(text, "\n", 1);
+}
+
+static void write_stats(const char *path, BuildStats *stats, types::uint64_t elapsed)
+{
+    HostText report = {0};
+    stat_number(&report, "scanned", stats->scanned);
+    stat_number(&report, "analyzed", stats->analyzed);
+    stat_number(&report, "generated", stats->generated);
+    stat_number(&report, "reused", stats->reused);
+    stat_number(&report, "scan_ns", stats->scanning);
+    stat_number(&report, "analyze_ns", stats->analysis);
+    stat_number(&report, "objects_ns", stats->generation);
+    stat_number(&report, "link_ns", stats->linking);
+    stat_number(&report, "total_ns", elapsed);
+    host_text(&report, stats->modules.data, stats->modules.size);
+    abi::host_write(path, report.data, report.size, 0);
+    abi::host_resize(report.data, 0);
+    abi::host_resize(stats->modules.data, 0);
+}
+
+static void digest_bytes(unsigned char output[types::DIGEST_SIZE], const void *bytes, types::size_t size)
+{
+    types::Digest digest;
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, bytes, size);
+    abi::digest_finish(&digest, output);
+}
+
+static void open_cache(ObjectCache *cache, const types::BuildOptions *options, const char *description)
+{
+    types::size_t size;
+    unsigned char *program;
+    if (!options->cache_directory)
+        return;
+    program = abi::host_executable_bytes(options->program, &size);
+    if (!program)
+        return;
+    digest_bytes(cache->compiler, program, size);
+    abi::host_resize(program, 0);
+    digest_bytes(cache->target, description, abi::strlen(description));
+    abi::host_cache_directory(options->cache_directory);
+    cache->directory = options->cache_directory;
+}
+
+static void digest_number(types::Digest *digest, types::uint64_t number)
+{
+    unsigned char bytes[8];
+    abi::put_le(bytes, number, sizeof bytes);
+    abi::digest_update(digest, bytes, sizeof bytes);
+}
+
+static void digest_string(types::Digest *digest, const char *value)
+{
+    abi::digest_update(digest, value, abi::strlen(value) + 1);
+}
+
+static void object_key(unsigned char key[types::DIGEST_SIZE], const ObjectCache *cache,
+                       const types::SourceModule *module, const types::SourceModule *entry,
+                       const types::Module *view)
+{
+    types::Digest digest;
+    unsigned i;
+    abi::digest_init(&digest);
+    digest_string(&digest, "ccx-module-object-1");
+    abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
+    abi::digest_update(&digest, cache->target, sizeof cache->target);
+    digest_string(&digest, module->name);
+    digest_number(&digest, module == entry);
+    digest_string(&digest, module->text);
+    digest_number(&digest, module->import_count);
+    for (i = 0; i < module->import_count; ++i) {
+        const types::SourceImport *import = &module->imports[i];
+        digest_string(&digest, import->alias);
+        digest_string(&digest, import->module->name);
+        abi::digest_update(&digest, import->module->interface_digest, types::DIGEST_SIZE);
+    }
+    /* A shared C linkage declaration can be affected by another link root. */
+    for (i = 0; i < view->count; ++i) {
+        const types::Function *function = &view->functions[i];
+        digest_string(&digest, function->name);
+        digest_number(&digest, function->abi_shape);
+        digest_number(&digest, function->no_return);
+    }
+    for (i = 0; i < view->global_count; ++i) {
+        const types::Global *global = &view->globals[i];
+        if (!global->declared)
+            continue;
+        digest_string(&digest, global->name);
+        digest_number(&digest, global->size);
+        digest_number(&digest, global->alignment);
+        digest_number(&digest, global->storage == types::RODATA);
+    }
+    abi::digest_finish(&digest, key);
+}
+
+static char *cache_path(const ObjectCache *cache, const unsigned char key[types::DIGEST_SIZE])
+{
+    const char *hex = "0123456789abcdef";
+    types::size_t length = abi::strlen(cache->directory);
+    char *path = abi::host_resize(0, length + 2 * types::DIGEST_SIZE + sizeof "/.o");
+    unsigned i;
+    abi::memcpy(path, cache->directory, length);
+    path[length++] = '/';
+    for (i = 0; i < types::DIGEST_SIZE; ++i) {
+        path[length++] = hex[key[i] >> 4];
+        path[length++] = hex[key[i] & 15];
+    }
+    abi::strcpy(path + length, ".o");
+    return path;
+}
+
+static int read_cached_object(const char *path, const unsigned char key[types::DIGEST_SIZE],
+                              types::ElfImage *object)
+{
+    types::size_t size;
+    unsigned char checksum[types::DIGEST_SIZE];
+    unsigned char *bytes = abi::host_read_cache(path, &size);
+    if (!bytes)
+        return 0;
+    if (size >= 64 + 2 * types::DIGEST_SIZE && !abi::memcmp(bytes, "\177ELF", 4)) {
+        size -= 2 * types::DIGEST_SIZE;
+        if (!abi::memcmp(bytes + size, key, types::DIGEST_SIZE)) {
+            digest_bytes(checksum, bytes, size);
+            if (!abi::memcmp(bytes + size + types::DIGEST_SIZE, checksum, sizeof checksum)) {
+                object->bytes = bytes;
+                object->size = size;
+                return 1;
+            }
+        }
+    }
+    abi::host_resize(bytes, 0);
+    return 0;
+}
+
+static void store_cached_object(const char *path, const unsigned char key[types::DIGEST_SIZE],
+                                const types::ElfImage *object)
+{
+    types::size_t length = object->size + 2 * types::DIGEST_SIZE;
+    unsigned char *bytes = abi::host_resize(0, length);
+    abi::memcpy(bytes, object->bytes, object->size);
+    abi::memcpy(bytes + object->size, key, types::DIGEST_SIZE);
+    digest_bytes(bytes + object->size + types::DIGEST_SIZE, bytes, object->size);
+    abi::host_publish_cache(path, bytes, length);
+    abi::host_resize(bytes, 0);
+}
+
 static unsigned emit_module_objects(const ModuleBuild *build, const types::Module *ir,
                                     const types::ModuleOwnership *owners, types::Code *code,
-                                    types::ElfImage *objects)
+                                    types::ElfImage *objects, const ObjectCache *cache,
+                                    const types::SourceModule *entry, BuildStats *stats)
 {
     types::Module *view = abi::host_resize(0, sizeof *view);
     unsigned unit, count = 0;
@@ -574,13 +752,32 @@ static unsigned emit_module_objects(const ModuleBuild *build, const types::Modul
         ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
     for (unit = 0; unit < build->count; ++unit) {
         types::ElfImage *object = &objects[count];
-        if (!object_view(view, ir, owners, unit + 1))
+        const types::SourceModule *module = build->order[unit];
+        char *cached_path = 0;
+        unsigned char key[types::DIGEST_SIZE];
+        if (!object_view(view, ir, owners, unit + 1)) {
+            module_stat(stats, module->name, "declarations");
             continue;
-        abi::compile(code, view, build->target, 0, 1);
-        name_object_locals(view);
-        object->path = build->order[unit]->path;
-        object->bytes = abi::elf_image(build->target, view, code, 0, &object->size);
-        abi::code_reset(code);
+        }
+        object->path = module->path;
+        if (cache->directory) {
+            object_key(key, cache, module, entry, view);
+            cached_path = cache_path(cache, key);
+        }
+        if (cached_path && read_cached_object(cached_path, key, object)) {
+            ++stats->reused;
+            module_stat(stats, module->name, "reused");
+        } else {
+            abi::compile(code, view, build->target, 0, 1);
+            name_object_locals(view);
+            object->bytes = abi::elf_image(build->target, view, code, 0, &object->size);
+            abi::code_reset(code);
+            if (cached_path)
+                store_cached_object(cached_path, key, object);
+            ++stats->generated;
+            module_stat(stats, module->name, "generated");
+        }
+        abi::host_resize(cached_path, 0);
         ++count;
     }
     abi::host_resize(view->relocations, 0);
@@ -589,13 +786,15 @@ static unsigned emit_module_objects(const ModuleBuild *build, const types::Modul
 }
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
-                                types::ElfImage *objects, types::BuildFormat format, const char *output)
+                                types::ElfImage *objects, types::BuildFormat format, const char *output,
+                                const ObjectCache *cache, BuildStats *stats)
 {
     types::SourceModule *entry = 0;
     types::SourceModule *roots[types::MAX_FUNCS];
     ModuleBuild build = {0};
     types::ModuleOwnership owners = {0};
     unsigned i, root_count = 0, object_count = 0;
+    types::uint64_t begin = stats->enabled ? abi::host_monotonic_ns() : 0;
     build.manifest = m;
     build.target = t;
     abi::strcpy(build.builtins[0].name, "target.layout");
@@ -627,9 +826,19 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     }
     for (i = 0; i < root_count; ++i)
         visit_module(&build, roots[i], (source::Location){roots[i]->path, 1, 1});
+    if (stats->enabled) {
+        stats->scanned = build.count;
+        stats->scanning = abi::host_monotonic_ns() - begin;
+        begin = abi::host_monotonic_ns();
+    }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
-                         format == types::BUILD_EXECUTABLE ? &owners : 0);
+                         format == types::BUILD_EXECUTABLE ? &owners : 0, cache->directory != 0);
     abi::ir_validate(ir);
+    if (stats->enabled) {
+        stats->analyzed = build.count;
+        stats->analysis = abi::host_monotonic_ns() - begin;
+        begin = abi::host_monotonic_ns();
+    }
     if (format == types::BUILD_HOST_C) {
         write_host_views(&build, entry, output);
     } else if (format == types::BUILD_OBJECT) {
@@ -639,8 +848,10 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         abi::code_reset(code);
         object_count = 1;
     } else {
-        object_count = emit_module_objects(&build, ir, &owners, code, objects);
+        object_count = emit_module_objects(&build, ir, &owners, code, objects, cache, entry, stats);
     }
+    if (stats->enabled)
+        stats->generation = abi::host_monotonic_ns() - begin;
     abi::ir_free_module(ir);
     for (i = 0; i < m->module_count; ++i) {
         abi::host_resize(m->modules[i].text, 0);
@@ -650,11 +861,14 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
 }
 
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
-                    types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format)
+                    types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
     Manifest config = {0};
     types::ElfImage objects[2 * types::MAX_FUNCS];
     types::Parser p;
+    ObjectCache cache = {0};
+    BuildStats stats = {0};
+    types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
     unsigned i;
 
@@ -664,6 +878,12 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     if (!output || !*output)
         abi::fail((source::Location){manifest, 0, 0}, "manifest requires an output path", 0);
 
+    if (format != types::BUILD_EXECUTABLE && (options->cache_directory || options->statistics))
+        abi::fail((source::Location){manifest, 0, 0}, "cache and statistics require executable build output", 0);
+    if (options->statistics && !abi::strcmp(output, options->statistics))
+        abi::fail((source::Location){manifest, 0, 0}, "statistics path matches output", output);
+    stats.enabled = options->statistics != 0;
+
     if (!target_path)
         target_path = config.target;
     if (!target_path || !*target_path)
@@ -671,12 +891,14 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    if (config.module_count)
+        open_cache(&cache, options, description);
     abi::host_resize(description, 0);
     if (format != types::BUILD_EXECUTABLE) {
         types::ElfImage object;
         if (!config.module_count || config.source_count)
             abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
-        compile_modules(&config, t, m, code, &object, format, output);
+        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -701,11 +923,16 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
 
     if (config.module_count)
-        i += compile_modules(&config, t, m, code, objects + i, format, output);
+        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats);
     else if (config.entry || config.link_count)
         abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
+    link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     abi::elf_link_images(t, m, code, objects, i);
     abi::elf_write(output, t, m, code, 1);
+    if (stats.enabled) {
+        stats.linking = abi::host_monotonic_ns() - link_start;
+        write_stats(options->statistics, &stats, abi::host_monotonic_ns() - begin);
+    }
     abi::code_reset(code);
     abi::ir_free_module(m);
     while (i)

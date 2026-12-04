@@ -250,6 +250,15 @@ export typedef struct {
 } ElfImage;
 
 
+export enum { DIGEST_SIZE = 32 };
+
+export typedef struct {
+    uint32_t state[8];
+    uint64_t size;
+    unsigned used;
+    unsigned char block[64];
+} Digest;
+
 export struct SourceModule;
 export typedef struct SourceModule SourceModule;
 
@@ -268,10 +277,15 @@ export struct SourceModule {
     unsigned import_count;
     ModuleKind kind;
     int visit, defines_symbols;
+    unsigned char interface_digest[DIGEST_SIZE];
 };
 
 export typedef struct {
     uint16_t functions[MAX_FUNCS], globals[MAX_GLOBALS];
 } ModuleOwnership;
+
+export typedef struct {
+    const char *program, *cache_directory, *statistics;
+} BuildOptions;
 
 export typedef enum { BUILD_EXECUTABLE, BUILD_OBJECT, BUILD_HOST_C } BuildFormat;

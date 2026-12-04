@@ -52,7 +52,8 @@ int main(int argc, char **argv)
     unsigned count = 0;
 
     if (argc >= 2 && !abi::strcmp(argv[1], "build")) {
-        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [-o OUTPUT]";
+        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [-o OUTPUT]";
+        types::BuildOptions options = {argv[0], 0, 0};
         types::BuildFormat build_format = types::BUILD_EXECUTABLE;
         if (argc < 3)
             abi::fail(loc, "usage", usage);
@@ -63,12 +64,16 @@ int main(int argc, char **argv)
                 build_format = types::BUILD_HOST_C;
             else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=obj"))
                 build_format = types::BUILD_OBJECT;
+            else if (!options.cache_directory && !abi::strncmp(argv[arg], "--cache-dir=", 12) && argv[arg][12])
+                options.cache_directory = argv[arg] + 12;
+            else if (!options.statistics && !abi::strncmp(argv[arg], "--stats=", 8) && argv[arg][8])
+                options.statistics = argv[arg] + 8;
             else if (!out && !abi::strcmp(argv[arg], "-o") && arg + 1 < argc)
                 out = argv[++arg];
             else
                 abi::fail(loc, "usage", usage);
         }
-        abi::build_compiler(argv[2], out, target_path, &target, &module, &code, build_format);
+        abi::build_compiler(argv[2], out, target_path, &target, &module, &code, build_format, &options);
         return 0;
     }
     if (argc == 4 && !abi::strcmp(argv[1], "target") && !abi::strcmp(argv[2], "check")) {

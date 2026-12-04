@@ -14,9 +14,9 @@ extern "C" size_t strlen(const char *text);
 
 enum {
     AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4,
-    ERROR_NOT_DIRECTORY = 20, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_TRUNCATE = 512,
+    ERROR_NOT_DIRECTORY = 20, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_EXCLUSIVE = 128, OPEN_TRUNCATE = 512,
     SEEK_START = 0, SEEK_END = 2, PROT_READ_WRITE = 3, MAP_PRIVATE_ANONYMOUS = 34,
-    MAX_INPUT_SIZE = 16 * 1024 * 1024
+    MAX_INPUT_SIZE = 16 * 1024 * 1024, CLOCK_MONOTONIC = 1
 };
 
 /* The linker emits the implementation from the target package. */
@@ -130,6 +130,8 @@ static long open_file(const char *path, long flags, long mode)
     return fd;
 }
 
+enum { READ_REQUIRED, READ_IF_PRESENT, READ_CACHE };
+
 static unsigned char *read_binary(const char *path, size_t *size, int optional)
 {
     Location loc = {path, 0, 0};
@@ -137,24 +139,37 @@ static unsigned char *read_binary(const char *path, size_t *size, int optional)
     long length;
     unsigned char *data;
     size_t offset = 0;
-    if (optional && (fd == -ERROR_NOT_FOUND || fd == -ERROR_NOT_DIRECTORY))
+    if ((optional == READ_CACHE && fd < 0) || (optional && (fd == -ERROR_NOT_FOUND || fd == -ERROR_NOT_DIRECTORY)))
         return 0;
     if (fd < 0)
         fail(loc, "cannot open input", 0);
     length = syscall3(linux::SYS_LSEEK, fd, 0, SEEK_END);
-    if (length < 0 || length > MAX_INPUT_SIZE || syscall3(linux::SYS_LSEEK, fd, 0, SEEK_START) < 0)
+    if (length < 0 || length > MAX_INPUT_SIZE || syscall3(linux::SYS_LSEEK, fd, 0, SEEK_START) < 0) {
+        syscall3(linux::SYS_CLOSE, fd, 0, 0);
+        if (optional == READ_CACHE)
+            return 0;
         fail(loc, "cannot read input size or file exceeds input limit", 0);
+    }
     data = host_resize(0, (size_t)length + 1);
     while (offset < (size_t)length) {
         long amount = syscall3(linux::SYS_READ, fd, (long)(data + offset), length - (long)offset);
         if (amount == -ERROR_INTERRUPTED)
             continue;
-        if (amount <= 0)
+        if (amount <= 0) {
+            syscall3(linux::SYS_CLOSE, fd, 0, 0);
+            host_resize(data, 0);
+            if (optional == READ_CACHE)
+                return 0;
             fail(loc, "cannot read input", 0);
+        }
         offset += (size_t)amount;
     }
-    if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
+    if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0) {
+        host_resize(data, 0);
+        if (optional == READ_CACHE)
+            return 0;
         fail(loc, "cannot read input", 0);
+    }
     data[length] = 0;
     *size = (size_t)length;
     return data;
@@ -162,7 +177,7 @@ static unsigned char *read_binary(const char *path, size_t *size, int optional)
 
 extern "C" unsigned char *host_read_binary(const char *path, size_t *size)
 {
-    return read_binary(path, size, 0);
+    return read_binary(path, size, READ_REQUIRED);
 }
 
 static char *read_text(const char *path, int optional)
@@ -176,12 +191,12 @@ static char *read_text(const char *path, int optional)
 
 extern "C" char *host_read(const char *path)
 {
-    return read_text(path, 0);
+    return read_text(path, READ_REQUIRED);
 }
 
 extern "C" char *host_read_optional(const char *path)
 {
-    return read_text(path, 1);
+    return read_text(path, READ_IF_PRESENT);
 }
 
 extern "C" void host_write(const char *path, const void *bytes, size_t size, int executable)
@@ -196,4 +211,53 @@ extern "C" void host_write(const char *path, const void *bytes, size_t size, int
         fail(loc, "cannot set executable permissions", 0);
     if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
         fail(loc, "cannot write output", 0);
+}
+
+extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
+{
+    return read_binary(path, size, READ_CACHE);
+}
+
+extern "C" unsigned char *host_executable_bytes(const char *program, size_t *size)
+{
+    unsigned char *data = read_binary("/proc/self/exe", size, READ_CACHE);
+    return data ? data : read_binary(program, size, READ_CACHE);
+}
+
+extern "C" void host_cache_directory(const char *path)
+{
+    syscall3(linux::SYS_MKDIRAT, AT_CURRENT_DIRECTORY, (long)path, 0700);
+}
+
+extern "C" void host_publish_cache(const char *path, const void *bytes, size_t size)
+{
+    char suffix[] = ".tmp.00000000";
+    const char *digits = "0123456789abcdef";
+    unsigned pid = (unsigned)syscall3(linux::SYS_GETPID, 0, 0, 0);
+    size_t length = strlen(path);
+    char *temporary = host_resize(0, length + sizeof suffix);
+    long fd, closed;
+    unsigned i;
+    for (i = 0; i < 8; ++i)
+        suffix[sizeof suffix - 2 - i] = digits[(pid >> (4 * i)) & 15];
+    memcpy(temporary, path, length);
+    memcpy(temporary + length, suffix, sizeof suffix);
+    fd = open_file(temporary, OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE, 0600);
+    if (fd >= 0) {
+        int written = write_all(fd, bytes, size);
+        closed = syscall3(linux::SYS_CLOSE, fd, 0, 0);
+        if (!written || closed < 0 ||
+            __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)temporary, AT_CURRENT_DIRECTORY,
+                           (long)path, 0, 0, linux::SYS_RENAMEAT2) < 0)
+            syscall3(linux::SYS_UNLINKAT, AT_CURRENT_DIRECTORY, (long)temporary, 0);
+    }
+    host_resize(temporary, 0);
+}
+
+extern "C" unsigned long host_monotonic_ns(void)
+{
+    struct { long seconds, nanos; } clock;
+    if (syscall3(linux::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&clock, 0) < 0)
+        return 0;
+    return (unsigned long)clock.seconds * 1000000000UL + (unsigned long)clock.nanos;
 }

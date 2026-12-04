@@ -107,7 +107,9 @@ typedef struct {
     types::ModuleOwnership *owners;
     unsigned unit_index;
     int exporting;
-    unsigned char function_exports[types::MAX_FUNCS], global_exports[types::MAX_GLOBALS], enum_exports[C_RECORDS];
+    const types::SourceModule *function_exports[types::MAX_FUNCS];
+    const types::SourceModule *global_exports[types::MAX_GLOBALS];
+    const types::SourceModule *enum_exports[C_RECORDS];
     ExportedName *exports;
     ForeignName *foreign;
     unsigned export_count, foreign_count;
@@ -737,7 +739,7 @@ static CType enum_type(Frontend *c, int file_scope)
             abi::fail(loc, "enum definitions must be at file scope in their owning module", tag);
         if (i < c->enum_count || i == C_RECORDS)
             abi::fail(loc, "duplicate enum or too many enum types", tag);
-        c->enum_exports[c->enum_count] = c->exporting != 0;
+        c->enum_exports[c->enum_count] = c->exporting ? c->unit : 0;
         abi::strcpy(c->enums[c->enum_count++], tag);
         for (;;) {
             char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
@@ -1690,11 +1692,11 @@ static Expr primary(Frontend *c)
         }
         object_symbol(c, symbol, unit, id, loc);
         f = abi::ir_global(c->module, symbol);
-        if (f >= 0 && accessible_symbol(c, imported, id, c->global_exports[f]))
+        if (f >= 0 && accessible_symbol(c, imported, id, c->global_exports[f] != 0))
             return global_expr(c, (unsigned)f, loc);
         function_symbol(c, symbol, unit, id, loc);
         f = abi::ir_function(c->module, symbol);
-        if (f >= 0 && accessible_symbol(c, imported, id, c->function_exports[f])) {
+        if (f >= 0 && accessible_symbol(c, imported, id, c->function_exports[f] != 0)) {
             types::Operation *op;
             if (is(c, "("))
                 return call_fn(c, (unsigned)f, 0, loc);
@@ -2960,9 +2962,9 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
         global = entry ? entry->global_index : abi::ir_global(c->module, qualified);
         function_symbol(c, qualified, unit, id, loc);
         function = entry ? -1 : abi::ir_function(c->module, qualified);
-        if (global >= 0 && !accessible_symbol(c, imported, id, c->global_exports[global]))
+        if (global >= 0 && !accessible_symbol(c, imported, id, c->global_exports[global] != 0))
             global = -1;
-        if (function >= 0 && !accessible_symbol(c, imported, id, c->function_exports[function]))
+        if (function >= 0 && !accessible_symbol(c, imported, id, c->function_exports[function] != 0))
             function = -1;
         if (global >= 0 && (addressed || kind(c, c->global_types[global]) == C_ARRAY)) {
             CType source = c->global_types[global];
@@ -3133,7 +3135,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         c->unit->defines_symbols = 1;
     global_declaration(c, symbol, type, external, internal, loc);
     if (c->unit && c->exporting && !c_abi)
-        c->global_exports[abi::ir_global(c->module, symbol)] = 1;
+        c->global_exports[abi::ir_global(c->module, symbol)] = c->unit;
 }
 
 static void external(Frontend *c)
@@ -3255,7 +3257,7 @@ static void external(Frontend *c)
     id = add_function(c, loc, symbol, &decl.type);
     c->module->functions[id].internal = internal;
     if (c->unit && c->exporting && !c_abi)
-        c->function_exports[id] = 1;
+        c->function_exports[id] = c->unit;
     if (no_return) {
         types::Function *f = &c->module->functions[id];
         unsigned i;
@@ -3372,6 +3374,166 @@ static void function_shapes(Frontend *c)
     }
 }
 
+typedef struct {
+    Frontend *frontend;
+    types::Digest digest;
+    unsigned records[C_RECORDS], enums[C_RECORDS];
+    unsigned record_count, enum_count;
+} InterfaceDigest;
+
+static void interface_number(InterfaceDigest *interface, types::uint64_t n)
+{
+    unsigned char bytes[8];
+    abi::put_le(bytes, n, sizeof bytes);
+    abi::digest_update(&interface->digest, bytes, sizeof bytes);
+}
+
+static void interface_name(InterfaceDigest *interface, const char *name)
+{
+    abi::digest_update(&interface->digest, name, abi::strlen(name) + 1);
+}
+
+static void interface_type(InterfaceDigest *interface, CType type);
+
+static void interface_prototype(InterfaceDigest *interface, const Prototype *prototype)
+{
+    unsigned i;
+    interface_type(interface, prototype->result);
+    interface_number(interface, prototype->argc);
+    for (i = 0; i < prototype->argc; ++i)
+        interface_type(interface, prototype->args[i]);
+}
+
+static void interface_function(InterfaceDigest *interface, unsigned id)
+{
+    Frontend *c = interface->frontend;
+    const types::Function *function = &c->module->functions[id];
+    interface_name(interface, function->name);
+    interface_number(interface, function->no_return);
+    interface_prototype(interface, &c->prototypes[id]);
+}
+
+static void interface_record(InterfaceDigest *interface, unsigned id)
+{
+    Frontend *c = interface->frontend;
+    const Record *record = &c->records[id];
+    unsigned i;
+    if (interface->records[id]) {
+        interface_number(interface, interface->records[id]);
+        return;
+    }
+    interface->records[id] = ++interface->record_count;
+    interface_number(interface, 0);
+    interface_name(interface, record->owner ? record->owner->name : "");
+    interface_name(interface, record->name);
+    interface_number(interface, record->is_union);
+    interface_number(interface, record->public_layout);
+    if (!record->public_layout)
+        return;
+    interface_number(interface, record->size);
+    interface_number(interface, record->alignment);
+    interface_number(interface, record->count);
+    for (i = 0; i < record->count; ++i) {
+        const Member *field = &record->members[i];
+        interface_name(interface, field->name);
+        interface_number(interface, field->method >= 0);
+        if (field->method >= 0) {
+            interface_function(interface, (unsigned)field->method);
+        } else {
+            interface_number(interface, field->offset);
+            interface_type(interface, field->type);
+        }
+    }
+}
+
+static void interface_enum(InterfaceDigest *interface, unsigned id)
+{
+    if (interface->enums[id]) {
+        interface_number(interface, interface->enums[id]);
+        return;
+    }
+    interface->enums[id] = ++interface->enum_count;
+    interface_number(interface, 0);
+    interface_name(interface, interface->frontend->enums[id]);
+}
+
+static void interface_type(InterfaceDigest *interface, CType type)
+{
+    Frontend *c = interface->frontend;
+    CTypeInfo info = c->types[type];
+    interface_number(interface, info.kind);
+    interface_number(interface, info.qualified);
+    if (info.kind == C_POINTER) {
+        interface_type(interface, info.ref);
+    } else if (info.kind == C_ARRAY) {
+        interface_number(interface, info.extent);
+        interface_type(interface, info.ref);
+    } else if (info.kind == C_FUNCTION) {
+        interface_prototype(interface, &c->function_types[info.ref]);
+    } else if (info.kind == C_RECORD) {
+        interface_record(interface, info.ref);
+    } else if (info.kind == C_ENUM) {
+        interface_enum(interface, info.ref);
+    }
+}
+
+static void interface_global(InterfaceDigest *interface, unsigned id)
+{
+    const types::Global *global = &interface->frontend->module->globals[id];
+    interface_name(interface, global->name);
+    interface_number(interface, global->size);
+    interface_number(interface, global->alignment);
+    interface_type(interface, interface->frontend->global_types[id]);
+}
+
+static void module_interface(Frontend *c, types::SourceModule *unit)
+{
+    InterfaceDigest interface = {0};
+    unsigned i;
+    interface.frontend = c;
+    abi::digest_init(&interface.digest);
+    for (i = 0; i < c->record_count; ++i)
+        if (c->records[i].owner == unit && c->records[i].exported) {
+            interface_number(&interface, 1);
+            interface_record(&interface, i);
+        }
+    for (i = 0; i < c->enum_count; ++i)
+        if (c->enum_exports[i] == unit) {
+            interface_number(&interface, 2);
+            interface_enum(&interface, i);
+        }
+    for (i = 0; i < c->export_count; ++i)
+        if (c->exports[i].module == unit) {
+            const Local *local = &c->exports[i].name;
+            interface_number(&interface, local->alias ? 3 : 4);
+            interface_name(&interface, local->name);
+            interface_type(&interface, local->object.type);
+            if (!local->alias)
+                interface_number(&interface, (types::uint64_t)local->object.value.integer);
+        }
+    for (i = 0; i < c->module->count; ++i)
+        if (c->function_exports[i] == unit) {
+            interface_number(&interface, 5);
+            interface_function(&interface, i);
+        }
+    for (i = 0; i < c->module->global_count; ++i)
+        if (c->global_exports[i] == unit) {
+            interface_number(&interface, 6);
+            interface_global(&interface, i);
+        }
+    for (i = 0; i < c->foreign_count; ++i)
+        if (c->foreign[i].module == unit && c->foreign[i].exported) {
+            const char *name = c->foreign[i].name;
+            int function = abi::ir_function(c->module, name);
+            interface_number(&interface, function >= 0 ? 7 : 8);
+            if (function >= 0)
+                interface_function(&interface, (unsigned)function);
+            else
+                interface_global(&interface, (unsigned)abi::ir_global(c->module, name));
+        }
+    abi::digest_finish(&interface.digest, unit->interface_digest);
+}
+
 static Frontend *start_frontend(types::Module *m, const types::Target *t)
 {
     Frontend *c = abi::host_resize(0, sizeof *c);
@@ -3433,7 +3595,7 @@ static void add_target_modules(Frontend *c, types::SourceModule *const *order, u
 }
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
-                     const types::SourceModule *entry, types::ModuleOwnership *owners)
+                     const types::SourceModule *entry, types::ModuleOwnership *owners, int interfaces)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
@@ -3447,6 +3609,9 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         parse_unit(c, &body);
     }
     function_shapes(c);
+    if (interfaces)
+        for (i = 0; i < count; ++i)
+            module_interface(c, order[i]);
     abi::host_resize(c->exports, 0);
     abi::host_resize(c->foreign, 0);
     abi::host_resize(c, 0);

@@ -91,6 +91,81 @@ fi
 grep -q 'discarded const qualifier' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+# The common interface reaches the entry through two independently built modules.
+cat > "$tmp/cache_common.ccx" <<'MODULE'
+module cache.common;
+export enum { OFFSET = 1 };
+static int body(void) { const char *word = "A"; return *word - 64; }
+export int value(void) { return body(); }
+MODULE
+cat > "$tmp/cache_left.ccx" <<'MODULE'
+module cache.left;
+import cache.common as common;
+export int left(void) {
+    const char *word = "A";
+    return common::value() + common::OFFSET + *word - 65;
+}
+MODULE
+cat > "$tmp/cache_right.ccx" <<'MODULE'
+module cache.right;
+import cache.common as common;
+export int right(void) { return common::OFFSET; }
+MODULE
+cat > "$tmp/cache_entry.ccx" <<'MODULE'
+module cache.entry;
+import cache.left as left;
+import cache.right as right;
+int main(void) { return left::left() + right::right() + 39; }
+MODULE
+cat > "$tmp/cache_manifest.ccx" <<MANIFEST
+target targets/riscv64-linux-lp64.target
+module cache.common $tmp/cache_common.ccx
+module cache.left $tmp/cache_left.ccx
+module cache.right $tmp/cache_right.ccx
+module cache.entry $tmp/cache_entry.ccx
+entry cache.entry
+MANIFEST
+cache_build()
+{
+    "$ccx" build "$tmp/cache_manifest.ccx" --cache-dir="$tmp/cache" --stats="$tmp/cache_$1.stats" -o "$tmp/cache_$1"
+}
+cache_build cold
+cache_build warm
+cmp "$tmp/cache_cold" "$tmp/cache_warm"
+grep -Fxq 'generated 4' "$tmp/cache_cold.stats"
+grep -Fxq 'reused 4' "$tmp/cache_warm.stats"
+# Replacing an incomplete cache entry regenerates just its module.
+set -- "$tmp/cache/"*.o
+printf 'invalid object\n' > "$1"
+cache_build damaged
+grep -Fxq 'generated 1' "$tmp/cache_damaged.stats"
+cmp "$tmp/cache_warm" "$tmp/cache_damaged"
+# The private edit adds a synthesized string before other modules' globals.
+sed 's/return \*word - 64;/const char *extra = "B"; return *word + *extra - 130;/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
+mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
+cache_build private
+grep -Fxq 'generated 1' "$tmp/cache_private.stats"
+grep -Fxq 'module cache.common generated' "$tmp/cache_private.stats"
+"$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_private_clean"
+cmp "$tmp/cache_private" "$tmp/cache_private_clean"
+# A changed exported enum value affects direct users and keeps their API stable.
+sed 's/OFFSET = 1/OFFSET = 2/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
+mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
+cache_build public
+grep -Fxq 'generated 3' "$tmp/cache_public.stats"
+grep -Fxq 'module cache.entry reused' "$tmp/cache_public.stats"
+"$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_public_clean"
+cmp "$tmp/cache_public" "$tmp/cache_public_clean"
+if cmp -s "$tmp/cache_private" "$tmp/cache_public"; then
+    exit 1
+fi
+"$ccx" build tests/modules/platform_build.ccx --cache-dir="$tmp/cache" --stats="$tmp/cache_config_rv.stats" -o "$tmp/cache_config_rv"
+"$ccx" build tests/modules/platform_build.ccx --cache-dir="$tmp/cache" --stats="$tmp/cache_config_x86.stats" \
+    --target-file=targets/x86-64-linux-lp64.target -o "$tmp/cache_config_x86"
+"$ccx" build tests/modules/platform_build.ccx --target-file=targets/x86-64-linux-lp64.target -o "$tmp/cache_config_x86_clean"
+grep -Fxq 'reused 0' "$tmp/cache_config_x86.stats"
+cmp "$tmp/cache_config_x86" "$tmp/cache_config_x86_clean"
+
 cat > "$tmp/constant.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -927,6 +1002,8 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/memory_alignment"
     run_target "$tmp/modules"
     run_target "$tmp/modules_platform"
+    run_target "$tmp/cache_warm"
+    run_target "$tmp/cache_private"
     run_target "$tmp/modules_abi"
     run_target "$tmp/modules_bytes"
     run_target "$tmp/goto"
