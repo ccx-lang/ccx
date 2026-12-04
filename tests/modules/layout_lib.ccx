@@ -1,0 +1,46 @@
+module layout.lib;
+
+// Private records become reachable through the exported layouts below.
+struct Hidden {
+    int x;
+    int y;
+};
+
+impl Hidden {
+    int total(void) const { return self->x + self->y; }
+}
+
+struct Secret {
+    int value;
+};
+
+struct Typed {
+    int value;
+};
+
+impl Typed {
+    int get(void) const { return self->value + 1; }
+}
+
+// The export follows the impl block and still publishes its methods.
+export typedef struct Typed Alias;
+
+export struct Outer {
+    struct {
+        int a, b;
+    } pair;
+    struct Hidden hidden[2];
+    int c;
+};
+
+export struct Wide {
+    struct {
+        int a, b;
+    } pair;
+    struct Hidden hidden;
+    long padding[8];
+};
+
+export struct Handle {
+    struct Secret *secret;
+};

@@ -5,6 +5,8 @@ import ccx.types as types;
 import ccx.abi as abi;
 
 enum { C_TYPES = 1024, C_RECORDS = 128, C_MEMBERS = 64, C_LOCALS = 512 };
+/* Parser recursion depth for one full expression and for nested statements. */
+enum { NESTING_LIMIT = 256 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
     C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG
@@ -55,7 +57,8 @@ typedef struct {
     int lvalue;
 } Expr;
 
-enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2 };
+/* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
+enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3 };
 
 typedef struct {
     char name[types::NAME_SIZE];
@@ -110,6 +113,7 @@ typedef struct Frontend {
     unsigned coverage_functions[2];
     unsigned unit_index;
     int exporting, host_c, in_test;
+    unsigned host_static_edits[types::MAX_FUNCS];
     const types::SourceModule *function_exports[types::MAX_FUNCS];
     const types::SourceModule *global_exports[types::MAX_GLOBALS];
     const types::SourceModule *enum_exports[C_RECORDS], *enum_owners[C_RECORDS];
@@ -123,7 +127,7 @@ typedef struct Frontend {
     unsigned type_count, record_count;
     Record records[C_RECORDS];
     char enums[C_RECORDS][types::NAME_SIZE];
-    unsigned enum_count, constant_depth;
+    unsigned enum_count, constant_depth, expression_depth, statement_depth;
     Prototype prototypes[types::MAX_FUNCS];
     Prototype function_types[C_TYPES];
     unsigned function_type_count;
@@ -143,6 +147,19 @@ typedef struct Frontend {
 static int is(Frontend *c, const char *token)
 {
     return !abi::strcmp(c->p->text, token);
+}
+
+/* Deep input gets a diagnostic before the recursive parser exhausts the stack. */
+static void enter_nesting(unsigned *depth, const char *message, source::Location loc)
+{
+    if (*depth == NESTING_LIMIT)
+        abi::fail(loc, message, 0);
+    ++*depth;
+}
+
+static void enter_expression(Frontend *c)
+{
+    enter_nesting(&c->expression_depth, "expression nesting limit reached", c->p->loc);
 }
 
 static const Local *ordinary(Frontend *c, const char *id)
@@ -748,6 +765,30 @@ static void declare_method(Frontend *c, const Record *r, Member *m, const Declar
         c->module->functions[m->method].internal = !r->public_layout;
 }
 
+/*
+ * Publishing a layout also publishes every record it contains by value, so importers can
+ * reach, copy and clear nested fields. Methods follow the layout whenever it is published.
+ */
+static void publish_layout(Frontend *c, Record *r)
+{
+    unsigned i;
+    if (r->public_layout)
+        return;
+    r->public_layout = 1;
+    for (i = 0; i < r->count; ++i) {
+        const Member *m = &r->members[i];
+        CType field = m->type;
+        if (m->method >= 0) {
+            c->module->functions[m->method].internal = 0;
+            continue;
+        }
+        while (kind(c, field) == C_ARRAY)
+            field = array_element(c, field);
+        if (kind(c, field) == C_RECORD)
+            publish_layout(c, &c->records[c->types[field].ref]);
+    }
+}
+
 static void record_body(Frontend *c, Record *r, unsigned index)
 {
     types::Parser *p = c->p;
@@ -934,9 +975,9 @@ static CType base_type(Frontend *c, int file_scope)
                 abi::fail(loc, "cannot define an imported structure", tag);
             if (!file_scope && tag[0])
                 abi::fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
-            if (file_scope && c->exporting)
-                c->records[index].public_layout = 1;
             record_body(c, &c->records[index], (unsigned)index);
+            if (file_scope && c->exporting)
+                publish_layout(c, &c->records[index]);
         }
         base = C_RECORD;
         ref = (unsigned)index;
@@ -1890,6 +1931,15 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
         abi::strcat(edit->text, ", ");
 }
 
+/* Copy a structure view before its members or methods can reach the viewed object. */
+static Expr aggregate_temporary(Frontend *c, Expr view, source::Location loc)
+{
+    Expr temporary = object(c, qualification(c, view.type, 0), loc);
+    copy_object(c, temporary, view, loc);
+    temporary.lvalue = AGGREGATE_TEMPORARY;
+    return temporary;
+}
+
 static Expr postfix_tail(Frontend *c, Expr base, const char *start)
 {
     types::Parser *p = c->p;
@@ -1926,6 +1976,8 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
             base = (Expr){inner, load(c, base, loc), 1};
         } else {
             abi::expect(p, ".");
+            if (base.lvalue == AGGREGATE_VIEW)
+                base = aggregate_temporary(c, base, loc);
         }
         if (kind(c, base.type) != C_RECORD || !base.lvalue)
             abi::fail(loc, "member access requires an addressable structure", 0);
@@ -1942,7 +1994,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
                 abi::fail(loc, "method must be called", id);
             if (c->host_c)
                 host_method_call(c, r, (unsigned)m->method, start, access, arrow,
-                                 base.lvalue == AGGREGATE_TEMPORARY);
+                                 base.lvalue != LVALUE);
             base = call_fn(c, (unsigned)m->method, &receiver, loc);
         } else {
             base = field_object(c, base, m, loc);
@@ -2031,7 +2083,7 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
     return rvalue(dest, convert(c, source, dest, loc));
 }
 
-static Expr unary(Frontend *c)
+static Expr unary_expression(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
@@ -2088,6 +2140,15 @@ static Expr unary(Frontend *c)
                        e.type, integer(loc, 0), v, loc);
     }
     return postfix_tail(c, primary(c), start);
+}
+
+static Expr unary(Frontend *c)
+{
+    Expr e;
+    enter_expression(c);
+    e = unary_expression(c);
+    --c->expression_depth;
+    return e;
 }
 
 enum {
@@ -2215,7 +2276,7 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
     int aggregate = kind(c, type) == C_RECORD;
     block->param_base = abi::ir_define(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc), (int)id, -1);
     c->enter_block(id);
-    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_TEMPORARY : 0};
+    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0};
 }
 
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
@@ -2223,6 +2284,18 @@ static void jump_value(Frontend *c, unsigned id, types::Value v, source::Locatio
     types::Operation *op = c->jump(id, loc);
     op->edges[0].argc = 1;
     op->edges[0].args[0] = v;
+}
+
+static Expr binary_expr(Frontend *c, int minimum);
+
+/* A right operand of a tighter-binding operator nests one level deeper. */
+static Expr binary_operand(Frontend *c, int minimum)
+{
+    Expr e;
+    enter_expression(c);
+    e = binary_expr(c, minimum);
+    --c->expression_depth;
+    return e;
 }
 
 static Expr binary_expr(Frontend *c, int minimum)
@@ -2243,12 +2316,12 @@ static Expr binary_expr(Frontend *c, int minimum)
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
             c->enter_block(eval);
-            right = decay(c, binary_expr(c, power + 1));
+            right = decay(c, binary_operand(c, power + 1));
             right = compute(c, types::COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
             jump_value(c, join, right.value, loc);
             left = merge(c, join, scalar(c, C_INT), loc);
         } else {
-            right = binary_expr(c, power + 1);
+            right = binary_operand(c, power + 1);
             left = power == PREC_EQUALITY || power == PREC_RELATIONAL
                  ? comparison(c, left, right, symbol, loc) : arithmetic(c, left, right, symbol, loc);
         }
@@ -2300,7 +2373,9 @@ static Expr conditional(Frontend *c)
             c->jump((unsigned)convert_yes, loc);
         }
         c->enter_block(no);
+        enter_expression(c);
         second = decay(c, conditional(c));
+        --c->expression_depth;
         t = conditional_type(c, first, second, loc);
         if (c->block < 0 && convert_yes < 0)
             return rvalue(t, integer(loc, 0));
@@ -2402,7 +2477,7 @@ static int modifiable(Frontend *c, CType type)
     return info.kind != C_VOID;
 }
 
-static Expr assignment(Frontend *c)
+static Expr assignment_expression(Frontend *c)
 {
     Expr lhs = conditional(c), rhs;
     source::Location loc = c->p->loc;
@@ -2425,11 +2500,21 @@ static Expr assignment(Frontend *c)
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
-        return (Expr){lhs.type, lhs.value, AGGREGATE_TEMPORARY};
+        return (Expr){lhs.type, lhs.value, AGGREGATE_VIEW};
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
     return rvalue(lhs.type, v);
+}
+
+/* Each assignment expression, including every argument and subexpression, is one level. */
+static Expr assignment(Frontend *c)
+{
+    Expr e;
+    enter_expression(c);
+    e = assignment_expression(c);
+    --c->expression_depth;
+    return e;
 }
 
 static Expr expression(Frontend *c)
@@ -2443,9 +2528,10 @@ static Expr expression(Frontend *c)
             e = assignment(c);
         } while (is(c, ","));
         e = decay(c, e);
-        if (e.lvalue && kind(c, e.type) == C_RECORD)
-            e.lvalue = AGGREGATE_TEMPORARY;
-        else if (e.lvalue)
+        if (e.lvalue && kind(c, e.type) == C_RECORD) {
+            if (e.lvalue != AGGREGATE_TEMPORARY)
+                e.lvalue = AGGREGATE_VIEW;
+        } else if (e.lvalue)
             e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
     }
     return e;
@@ -2576,7 +2662,7 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
     return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
 }
 
-static void initialize(Frontend *c, Expr dest, source::Location loc)
+static void initialize_object(Frontend *c, Expr dest, source::Location loc)
 {
     types::Parser *p = c->p;
     if (kind(c, dest.type) == C_ARRAY) {
@@ -2658,6 +2744,13 @@ static void initialize(Frontend *c, Expr dest, source::Location loc)
     }
 }
 
+static void initialize(Frontend *c, Expr dest, source::Location loc)
+{
+    enter_expression(c);
+    initialize_object(c, dest, loc);
+    --c->expression_depth;
+}
+
 static int starts_type(Frontend *c)
 {
     return is(c, "typedef") || is(c, "static") || type_token(c, c->p);
@@ -2712,7 +2805,7 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
             if (c->exporting && kind(c, exposed) == C_RECORD) {
                 Record *r = &c->records[c->types[exposed].ref];
                 if (r->complete && r->owner == c->unit)
-                    r->public_layout = 1;
+                    publish_layout(c, r);
             }
         }
     } while (abi::take(c->p, ","));
@@ -2993,7 +3086,7 @@ static void test_assertion(Frontend *c)
     c->enter_block(success);
 }
 
-static void statement(Frontend *c)
+static void statement_body(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
@@ -3115,6 +3208,13 @@ static void statement(Frontend *c)
         discard(c, value, loc);
         abi::expect(p, ";");
     }
+}
+
+static void statement(Frontend *c)
+{
+    enter_nesting(&c->statement_depth, "statement nesting limit reached", c->p->loc);
+    statement_body(c);
+    --c->statement_depth;
 }
 
 static void definition(Frontend *c, unsigned id, const Declarator *decl, source::Location loc)
@@ -3239,7 +3339,9 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     return 1;
 }
 
-static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
+static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc);
+
+static void global_value(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
 {
     types::Parser *p = c->p;
     int braced;
@@ -3301,6 +3403,13 @@ static void global_init(Frontend *c, CType type, types::Global *object, unsigned
             abi::expect(p, "}");
         }
     }
+}
+
+static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
+{
+    enter_expression(c);
+    global_value(c, type, object, bytes, loc);
+    --c->expression_depth;
 }
 
 static int readonly_object(Frontend *c, CType t)
@@ -3420,6 +3529,8 @@ static void host_impl_signature(Frontend *c, const ImplMethod *method, const Met
     if (f->internal) {
         edit = host_edit(c, source->signature.token_start, source->signature.token_start);
         abi::strcpy(edit->text, "static ");
+        /* A later export of the structure layout can still publish the method. */
+        c->host_static_edits[method->id] = c->unit->host_edit_count;
     }
     edit = host_edit(c, source->name, source->name_end);
     host_method_name(edit->text, f->name);
@@ -4627,6 +4738,18 @@ extern "C" void c_parse(types::Module *m, const types::Target *t, types::Parser 
     c_parse_covered(m, t, p, 0);
 }
 
+/* Drop host C static linkage from methods whose structure layout was exported after the impl. */
+static void host_method_linkage(Frontend *c, types::SourceModule *unit)
+{
+    unsigned i;
+    for (i = 0; i < c->module->count; ++i) {
+        unsigned edit = c->host_static_edits[i];
+        if (edit && !c->module->functions[i].internal)
+            unit->host_edits[edit - 1].text[0] = 0;
+        c->host_static_edits[i] = 0;
+    }
+}
+
 static void target_constant(Frontend *c, const char *name, int value)
 {
     Local constant = {0};
@@ -4692,6 +4815,8 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
                 previous_no_return[j] = (unsigned char)(m->functions[j].no_return != 0);
         }
         parse_unit(c, &body);
+        if (host_c)
+            host_method_linkage(c, unit);
         if (cache->directory) {
             module_interface(c, unit);
             snapshot_interface(c, unit, previous_no_return);

@@ -145,6 +145,131 @@ MANIFEST
 grep -Fq 'impl main(void)' "$tmp/impl_names.c"
 "$ccx" build tests/modules/impl_host_build.ccx -o "$tmp/impl_host"
 
+# Exported layouts publish the records they contain and their methods, independent of order.
+"$ccx" build tests/modules/layout_build.ccx -o "$tmp/layout"
+"$ccx" build tests/modules/layout_build.ccx --cache-dir="$tmp/layout_cache" -o "$tmp/layout_cold"
+"$ccx" build tests/modules/layout_build.ccx --cache-dir="$tmp/layout_cache" --stats="$tmp/layout_warm.stats" -o "$tmp/layout_warm"
+grep -Fxq 'reused 2' "$tmp/layout_warm.stats"
+cmp "$tmp/layout" "$tmp/layout_cold"
+cmp "$tmp/layout" "$tmp/layout_warm"
+# The edited consumer is analyzed against the cached library interface.
+sed 's/{41}/{(int)41}/' tests/modules/layout_main.ccx > "$tmp/layout_main.ccx"
+sed "s|tests/modules/layout_main.ccx|$tmp/layout_main.ccx|" tests/modules/layout_build.ccx > "$tmp/layout_consumer.ccx"
+"$ccx" build "$tmp/layout_consumer.ccx" --cache-dir="$tmp/layout_cache" --stats="$tmp/layout_consumer.stats" -o "$tmp/layout_consumer"
+grep -Fxq 'module layout.lib reused' "$tmp/layout_consumer.stats"
+grep -Fxq 'module layout.main generated' "$tmp/layout_consumer.stats"
+"$ccx" build "$tmp/layout_consumer.ccx" -o "$tmp/layout_consumer_clean"
+cmp "$tmp/layout_consumer" "$tmp/layout_consumer_clean"
+sed -e '/^export typedef struct Typed Alias;$/d' -e 's/^impl Typed {$/export typedef struct Typed Alias;\
+impl Typed {/' tests/modules/layout_lib.ccx > "$tmp/layout_lib.ccx"
+sed "s|tests/modules/layout_lib.ccx|$tmp/layout_lib.ccx|" tests/modules/layout_build.ccx > "$tmp/layout_order.ccx"
+"$ccx" build "$tmp/layout_order.ccx" -o "$tmp/layout_order"
+cmp "$tmp/layout" "$tmp/layout_order"
+"$ccx" build "$tmp/layout_order.ccx" --cache-dir="$tmp/layout_cache" -o "$tmp/layout_order_cached"
+cmp "$tmp/layout" "$tmp/layout_order_cached"
+# Swapping fields of the private nested record changes the interface its importer sees.
+awk '/^    int x;$/ && !done { getline following; print following; print; done = 1; next } { print }' \
+    "$tmp/layout_lib.ccx" > "$tmp/layout_swapped.ccx"
+mv "$tmp/layout_swapped.ccx" "$tmp/layout_lib.ccx"
+"$ccx" build "$tmp/layout_order.ccx" --cache-dir="$tmp/layout_cache" --stats="$tmp/layout_swapped.stats" -o "$tmp/layout_swapped"
+grep -Fxq 'module layout.main generated' "$tmp/layout_swapped.stats"
+"$ccx" build "$tmp/layout_order.ccx" -o "$tmp/layout_swapped_clean"
+cmp "$tmp/layout_swapped" "$tmp/layout_swapped_clean"
+printf 'target targets/riscv64-linux-lp64.target\nmodule layout.lib tests/modules/layout_lib.ccx\nentry layout.lib\n' > "$tmp/layout_host.ccx"
+"$ccx" build "$tmp/layout_host.ccx" --emit=host-c -o "$tmp/layout_host.c"
+grep -q '__ccx_m_[0-9a-z_]*Typed_u3_uget' "$tmp/layout_host.c"
+grep -q '__ccx_m_[0-9a-z_]*Hidden_u5_utotal' "$tmp/layout_host.c"
+if grep -q 'static int __ccx_m_' "$tmp/layout_host.c"; then
+    exit 1
+fi
+reject_layout()
+{
+    awk -v line="$1" '/^    return 42;$/ { print "    " line } { print }' tests/modules/layout_main.ccx > "$tmp/layout_main.ccx"
+    if "$ccx" build "$tmp/layout_consumer.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "$2" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+reject_layout 'struct lib::Hidden hidden;' 'module does not export structure tag: ccx.module.layout.lib.Hidden'
+reject_layout 'return handle.secret->value;' 'incomplete structure type: ccx.module.layout.lib.Secret'
+
+# Structure results of ?:, = and , are rvalues whose members and methods see a copy.
+"$ccx" --emit=ir tests/aggregate_views.c -o "$tmp/aggregate_views.ir"
+"$ccx" --emit=exe "$tmp/aggregate_views.ir" -o "$tmp/aggregate_views_from_ir"
+"$ccx" --emit=exe tests/aggregate_views.c -o "$tmp/aggregate_views"
+cmp "$tmp/aggregate_views" "$tmp/aggregate_views_from_ir"
+reject_view()
+{
+    printf 'struct S { int v; };\nvoid f(int k, struct S a, struct S b) {\n    %s\n}\n' "$1" > "$tmp/bad_view.c"
+    if "$ccx" --emit=obj "$tmp/bad_view.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q "bad_view.c:3:.*$2" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+reject_view '(k ? a : b).v = 1;' 'assignment requires a modifiable lvalue'
+reject_view '(a = b).v += 1;' 'assignment requires a modifiable lvalue'
+reject_view '(k, a) = b;' 'assignment requires a modifiable lvalue'
+reject_view '(k ? a : b) = a;' 'assignment requires a modifiable lvalue'
+reject_view 'struct S *p = &(a = b);' 'address-of requires an lvalue'
+reject_view 'int *p = &(k ? a : b).v;' 'address-of requires an lvalue'
+reject_view '(k, a).v++;' 'increment requires a modifiable integer or pointer object'
+
+# Deep nesting stops with a diagnostic before the recursive parser exhausts the stack.
+repeat()
+{
+    awk -v text="$1" -v count="$2" 'BEGIN { for (i = 0; i < count; i++) printf "%s", text }'
+}
+# Arguments: prefix, opening text, nesting count, innermost text, closing text, suffix.
+nesting()
+{
+    {
+        printf 'static int id(int v) { return v; }\n'
+        printf 'int main(void) { int x = 1;\n%s' "$1"
+        repeat "$2" "$3"
+        printf '%s' "$4"
+        repeat "$5" "$3"
+        printf '%s\n}\n' "$6"
+    } > "$tmp/nesting.c"
+}
+accept_nesting()
+{
+    nesting "$@"
+    "$ccx" --emit=obj "$tmp/nesting.c" -o "$tmp/nesting.o"
+}
+reject_nesting()
+{
+    nesting "$@"
+    if "$ccx" --emit=obj "$tmp/nesting.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q "nesting.c:3:[0-9]*: $7 nesting limit reached" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+accept_nesting 'return ' '(' 127 1 ')' ';'
+reject_nesting 'return ' '(' 128 1 ')' ';' expression
+reject_nesting 'return ' '(' 5000 1 ')' ';' expression
+accept_nesting 'return ' '- ' 254 1 '' ';'
+reject_nesting 'return ' '- ' 255 1 '' ';' expression
+accept_nesting 'return ' 'id(' 127 1 ')' ';'
+reject_nesting 'return ' 'id(' 128 1 ')' ';' expression
+reject_nesting 'return ' 'x = ' 255 1 '' ';' expression
+accept_nesting '' '{' 255 "x = $(repeat 'id(' 126)1$(repeat ')' 126);" '}' ' return x;'
+reject_nesting '' '{' 256 'x = 1;' '}' ' return x;' statement
+reject_nesting '' '{' 5000 'x = 1;' '}' ' return x;' statement
+{
+    printf 'typedef int A0[1];\n'
+    awk 'BEGIN { for (i = 1; i < 254; i++) printf "typedef A%d A%d[1];\n", i - 1, i }'
+    printf 'int main(void) { A253 x = %s1%s; return 0; }\n' "$(repeat '{' 254)" "$(repeat '}' 254)"
+} > "$tmp/nested_initializer.c"
+if "$ccx" --emit=obj "$tmp/nested_initializer.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'nested_initializer.c:255:.*expression nesting limit reached' "$tmp/error"
+sed 's/A253 x/A252 x/; s/{1}/1/' "$tmp/nested_initializer.c" > "$tmp/accepted_initializer.c"
+"$ccx" --emit=obj "$tmp/accepted_initializer.c" -o "$tmp/accepted_initializer.o"
+
 # The common interface reaches the entry through two independently built modules.
 cat > "$tmp/cache_common.ccx" <<'MODULE'
 module cache.common;
@@ -1104,6 +1229,8 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
     "$ccx" build tests/modules/impl_host_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_impl_host"
+    "$ccx" build tests/modules/layout_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_layout"
+    "$ccx" --target="$profile" --emit=exe tests/aggregate_views.c -o "$tmp/${arch}_aggregate_views"
     "$ccx" build tools/runtime_bootstrap.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_runtime_bootstrap"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
@@ -1215,6 +1342,12 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/modules"
     run_target "$tmp/impl_names"
     run_target "$tmp/impl_host"
+    run_target "$tmp/layout"
+    run_target "$tmp/layout_warm"
+    run_target "$tmp/layout_consumer"
+    run_target "$tmp/layout_order"
+    run_target "$tmp/aggregate_views"
+    run_target "$tmp/aggregate_views_from_ir"
     run_target "$tmp/modules_platform"
     run_target "$tmp/cache_warm"
     run_target "$tmp/cache_private"
@@ -1246,7 +1379,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host runtime_bootstrap goto aggregate main_args manifest linked; do
+        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

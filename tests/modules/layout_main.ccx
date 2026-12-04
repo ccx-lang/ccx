@@ -1,0 +1,31 @@
+module layout.main;
+
+import layout.lib as lib;
+
+int main(void)
+{
+    lib::Alias alias = {41};
+    struct lib::Outer outer = {0};
+    struct lib::Outer copy;
+    struct lib::Wide wide = {0};
+    struct lib::Wide wide_copy;
+    struct lib::Handle handle = {0};
+    if (alias.get() != 42 || handle.secret)
+        return 1;
+    outer.pair.b = 3;
+    outer.hidden[1].y = 4;
+    outer.c = 5;
+    copy = outer;
+    if (copy.pair.a || copy.hidden[0].x || copy.pair.b + copy.hidden[1].y + copy.c != 12)
+        return 2;
+    if (copy.hidden[1].total() != 4 || sizeof copy.pair != 2 * sizeof(int))
+        return 3;
+    if (__builtin_offsetof(struct lib::Outer, hidden[1].y) != 20)
+        return 4;
+    wide.pair.a = 6;
+    wide.hidden.x = 7;
+    wide_copy = wide;
+    if (wide_copy.pair.a + wide_copy.hidden.total() != 13 || wide_copy.padding[7])
+        return 5;
+    return 42;
+}

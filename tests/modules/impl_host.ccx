@@ -50,8 +50,20 @@ static int adjustment(int value)
 int main(void)
 {
     struct Box box = {{30, adjustment}};
+    struct Counter left = {1, adjustment}, right = {2, adjustment};
+    const struct Counter fixed = {5, adjustment};
     const struct Counter *view = access(&box)->add(2)->add(3);
+    int pick = calls;
     if (calls != 1 || view != &box.item || copy(box.item).get() != box.item.get())
         return 1;
+    /* Methods on ?:, assignment and comma results receive a temporary copy. */
+    if ((pick ? left : right).add(10)->get() != 11 || left.get() != 1)
+        return 2;
+    if ((left = right).add(100)->get() != 102 || left.get() != 2)
+        return 3;
+    if ((pick ? fixed : right).add(1000)->get() != 1005 || fixed.get() != 5)
+        return 4;
+    if ((++pick, left).add(7)->get() != 9 || left.get() != 2 || pick != 2)
+        return 5;
     return view->projected();
 }
