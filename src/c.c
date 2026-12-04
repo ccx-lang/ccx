@@ -25,7 +25,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     unsigned count, size, alignment;
-    int complete;
+    int complete, is_union;
     Member members[C_MEMBERS];
 } Record;
 
@@ -123,7 +123,8 @@ static int type_token(Frontend *c, const char *token)
 {
     const Local *entry = ordinary(c, token);
     return integer_specifier(token) || !strcmp(token, "_Bool") || !strcmp(token, "void") ||
-           !strcmp(token, "const") || !strcmp(token, "struct") || !strcmp(token, "enum") ||
+           !strcmp(token, "const") || !strcmp(token, "struct") || !strcmp(token, "union") ||
+           !strcmp(token, "enum") ||
            (entry && entry->alias);
 }
 
@@ -488,7 +489,7 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 Declarator decl;
                 char symbol[NAME_SIZE];
                 CType receiver;
-                if (!r->name[0])
+                if (!r->name[0] || r->is_union)
                     fail(loc, "member methods require a named structure", id);
                 parameter_list(c, &decl, type);
                 if (!decl.type.argc)
@@ -500,8 +501,14 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 m->method = add_function(c, loc, symbol, &decl.type);
             } else {
                 unsigned field_align, field_size = layout(c, type, &field_align, loc);
-                m->offset = rounded(size, field_align);
-                size = m->offset + field_size;
+                if (r->is_union) {
+                    m->offset = 0;
+                    if (field_size > size)
+                        size = field_size;
+                } else {
+                    m->offset = rounded(size, field_align);
+                    size = m->offset + field_size;
+                }
                 if (field_align > align)
                     align = field_align;
                 data_members++;
@@ -614,9 +621,12 @@ static CType base_type(Frontend *c, int file_scope)
         CTypeInfo e = c->types[enum_type(c, file_scope)];
         base = e.kind;
         ref = e.ref;
-    } else if (take(p, "struct")) {
+    } else if (is(c, "struct") || is(c, "union")) {
         char tag[NAME_SIZE] = {0};
+        int is_union = take(p, "union");
         int index;
+        if (!is_union)
+            expect(p, "struct");
         if (!is(c, "{"))
             name(p, tag);
         index = tag[0] ? tag_id(c, tag) : -1;
@@ -625,6 +635,9 @@ static CType base_type(Frontend *c, int file_scope)
                 fail(p->loc, "too many structure types", tag);
             index = (int)c->record_count++;
             strcpy(c->records[index].name, tag);
+            c->records[index].is_union = is_union;
+        } else if (c->records[index].is_union != is_union) {
+            fail(p->loc, "tag already names a different record kind", tag);
         }
         if (take(p, "{")) {
             if (!file_scope && tag[0])
@@ -1907,7 +1920,7 @@ static void copy_object(Frontend *c, Expr dest, Expr source, Location loc)
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
             fail(loc, "aggregate copy requires a compatible object", NULL);
         size = layout(c, dest.type, &alignment, loc);
-        if (size >= 64) {
+        if (size >= 64 || (k == C_RECORD && c->records[c->types[dest.type].ref].is_union)) {
             copy_bytes(c, dest, source, size, loc);
             return;
         }
@@ -2009,7 +2022,7 @@ static void initialize_zero(Frontend *c, Expr dest, Location loc)
     CKind k = kind(c, dest.type);
     if (k == C_ARRAY || k == C_RECORD) {
         unsigned alignment, size = layout(c, dest.type, &alignment, loc);
-        if (size >= 64) {
+        if (size >= 64 || (k == C_RECORD && c->records[c->types[dest.type].ref].is_union)) {
             clear_bytes(c, dest, size, loc);
             return;
         }
@@ -2163,6 +2176,12 @@ static void initialize(Frontend *c, Expr dest, Location loc)
         int done = 0;
         if (zero_list(p)) {
             initialize_zero(c, dest, loc);
+            return;
+        }
+        if (r->is_union) {
+            initialize(c, field_object(c, dest, &r->members[0], loc), loc);
+            take(p, ",");
+            expect(p, "}");
             return;
         }
         for (; i < r->count; ++i) {
@@ -2648,7 +2667,7 @@ static void global_init(Frontend *c, CType type, Global *object, unsigned char *
             if (m->method >= 0)
                 continue;
             global_init(c, m->type, object, bytes + m->offset, p->loc);
-            if (!take(p, ","))
+            if (!take(p, ",") || r->is_union)
                 break;
             if (is(c, "}"))
                 break;
@@ -2863,6 +2882,8 @@ static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
     }
     if (t.kind == C_RECORD) {
         const Record *r = &c->records[t.ref];
+        if (r->is_union)
+            hash = hash_byte(hash, 'u');
         return r->name[0] ? hash_string(hash, r->name) : hash_record(c, hash, r);
     }
     return hash;

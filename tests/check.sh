@@ -411,6 +411,14 @@ test ! -e "$tmp/rejected"
 grep -q 'load i16s' "$tmp/integer_widths.ir"
 grep -q 'load i16u' "$tmp/integer_widths.ir"
 "$ccx" -Iruntime/include --emit=exe tests/layout_c11.c -o "$tmp/layout_c11"
+"$ccx" -Iruntime/include --emit=ir tests/unions.c -o "$tmp/unions.ir"
+"$ccx" --emit=exe "$tmp/unions.ir" -o "$tmp/unions"
+printf 'union Clash { int n; }; struct Clash value;\n' > "$tmp/bad_union.c"
+if "$ccx" --emit=obj "$tmp/bad_union.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'tag already names a different record kind: Clash' "$tmp/error"
+test ! -e "$tmp/rejected"
 printf '_Static_assert(0, "broken layout");\n' > "$tmp/bad_static_assert.c"
 if "$ccx" --emit=obj "$tmp/bad_static_assert.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -772,6 +780,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/boolean.c -o "$tmp/${arch}_boolean"
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/integer_widths.c -o "$tmp/${arch}_integer_widths"
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/layout_c11.c -o "$tmp/${arch}_layout_c11"
+    "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/unions.c -o "$tmp/${arch}_unions"
     "$ccx" --target="$profile" --emit=exe tests/aggregate_returns.c -o "$tmp/${arch}_aggregate"
     "$ccx" --target="$profile" --emit=exe "$tmp/main_args.c" -o "$tmp/${arch}_main_args"
     "$ccx" build "$tmp/build.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_manifest"
@@ -814,6 +823,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/boolean"
     run_target "$tmp/integer_widths"
     run_target "$tmp/layout_c11"
+    run_target "$tmp/unions"
     run_target "$tmp/switch"
     run_target "$tmp/switch_from_ir"
     run_target "$tmp/block_static"
@@ -841,7 +851,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 aggregate main_args manifest linked; do
+        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi
