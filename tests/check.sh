@@ -95,27 +95,40 @@ test ! -e "$tmp/rejected"
 cat > "$tmp/cache_common.ccx" <<'MODULE'
 module cache.common;
 export enum { OFFSET = 1 };
+export typedef struct { int weight; } Item;
+export struct Answer {
+    int value;
+    int get(void) const;
+};
+int Answer::get(void) const { return self->value; }
 static int body(void) { const char *word = "A"; return *word - 64; }
 export int value(void) { return body(); }
 MODULE
 cat > "$tmp/cache_left.ccx" <<'MODULE'
 module cache.left;
 import cache.common as common;
+export typedef common::Item LeftItem;
 export int left(void) {
     const char *word = "A";
-    return common::value() + common::OFFSET + *word - 65;
+    const struct common::Answer answer = {common::value()};
+    return answer.get() + common::OFFSET + *word - 65;
 }
 MODULE
 cat > "$tmp/cache_right.ccx" <<'MODULE'
 module cache.right;
 import cache.common as common;
+export typedef common::Item RightItem;
 export int right(void) { return common::OFFSET; }
+export int weight(RightItem item) { return item.weight; }
 MODULE
 cat > "$tmp/cache_entry.ccx" <<'MODULE'
 module cache.entry;
 import cache.left as left;
 import cache.right as right;
-int main(void) { return left::left() + right::right() + 39; }
+int main(void) {
+    left::LeftItem item = {39};
+    return left::left() + right::right() + right::weight(item);
+}
 MODULE
 cat > "$tmp/cache_manifest.ccx" <<MANIFEST
 target targets/riscv64-linux-lp64.target
@@ -133,18 +146,33 @@ cache_build cold
 cache_build warm
 cmp "$tmp/cache_cold" "$tmp/cache_warm"
 grep -Fxq 'generated 4' "$tmp/cache_cold.stats"
+grep -Fxq 'analyzed 4' "$tmp/cache_cold.stats"
 grep -Fxq 'reused 4' "$tmp/cache_warm.stats"
+grep -Fxq 'analyzed 0' "$tmp/cache_warm.stats"
+# A rebuilt consumer receives the same anonymous type through both cached interfaces.
+sed 's/{39}/{(int)39}/' "$tmp/cache_entry.ccx" > "$tmp/cache_edit"
+mv "$tmp/cache_edit" "$tmp/cache_entry.ccx"
+cache_build consumer
+grep -Fxq 'analyzed 1' "$tmp/cache_consumer.stats"
+grep -Fxq 'module cache.entry generated' "$tmp/cache_consumer.stats"
+"$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_consumer_clean"
+cmp "$tmp/cache_consumer" "$tmp/cache_consumer_clean"
 # Replacing an incomplete cache entry regenerates just its module.
+# Use an empty directory so every file belongs to the current build.
+mv "$tmp/cache" "$tmp/cache_old"
+cache_build refill
 set -- "$tmp/cache/"*.o
 printf 'invalid object\n' > "$1"
 cache_build damaged
 grep -Fxq 'generated 1' "$tmp/cache_damaged.stats"
-cmp "$tmp/cache_warm" "$tmp/cache_damaged"
+grep -Fxq 'analyzed 1' "$tmp/cache_damaged.stats"
+cmp "$tmp/cache_consumer" "$tmp/cache_damaged"
 # The private edit adds a synthesized string before other modules' globals.
 sed 's/return \*word - 64;/const char *extra = "B"; return *word + *extra - 130;/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
 mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
 cache_build private
 grep -Fxq 'generated 1' "$tmp/cache_private.stats"
+grep -Fxq 'analyzed 1' "$tmp/cache_private.stats"
 grep -Fxq 'module cache.common generated' "$tmp/cache_private.stats"
 "$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_private_clean"
 cmp "$tmp/cache_private" "$tmp/cache_private_clean"
@@ -153,6 +181,7 @@ sed 's/OFFSET = 1/OFFSET = 2/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
 mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
 cache_build public
 grep -Fxq 'generated 3' "$tmp/cache_public.stats"
+grep -Fxq 'analyzed 3' "$tmp/cache_public.stats"
 grep -Fxq 'module cache.entry reused' "$tmp/cache_public.stats"
 "$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_public_clean"
 cmp "$tmp/cache_public" "$tmp/cache_public_clean"
@@ -164,7 +193,39 @@ fi
     --target-file=targets/x86-64-linux-lp64.target -o "$tmp/cache_config_x86"
 "$ccx" build tests/modules/platform_build.ccx --target-file=targets/x86-64-linux-lp64.target -o "$tmp/cache_config_x86_clean"
 grep -Fxq 'reused 0' "$tmp/cache_config_x86.stats"
+grep -Fxq 'analyzed 2' "$tmp/cache_config_x86.stats"
 cmp "$tmp/cache_config_x86" "$tmp/cache_config_x86_clean"
+
+# C linkage consistency checks must also see definitions from cached modules.
+cat > "$tmp/cache_abi_provider.ccx" <<'MODULE'
+module cache.raw_provider;
+extern "C" void returns(void) { return; }
+MODULE
+cat > "$tmp/cache_abi_statement.ccx" <<'MODULE'
+module cache.raw_statement;
+extern "C" void returns(void);
+MODULE
+cat > "$tmp/cache_abi_entry.ccx" <<'MODULE'
+module cache.raw_start;
+int main(void) { return 42; }
+MODULE
+cat > "$tmp/cache_abi_manifest.ccx" <<MANIFEST
+target targets/riscv64-linux-lp64.target
+module cache.raw_provider $tmp/cache_abi_provider.ccx
+module cache.raw_statement $tmp/cache_abi_statement.ccx
+module cache.raw_start $tmp/cache_abi_entry.ccx
+link cache.raw_provider
+link cache.raw_statement
+entry cache.raw_start
+MANIFEST
+"$ccx" build "$tmp/cache_abi_manifest.ccx" --cache-dir="$tmp/cache" -o "$tmp/cache_abi"
+sed 's/^extern /_Noreturn extern /' "$tmp/cache_abi_statement.ccx" > "$tmp/cache_edit"
+mv "$tmp/cache_edit" "$tmp/cache_abi_statement.ccx"
+if "$ccx" build "$tmp/cache_abi_manifest.ccx" --cache-dir="$tmp/cache" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q '_Noreturn function cannot return: returns' "$tmp/error"
+test ! -e "$tmp/rejected"
 
 cat > "$tmp/constant.ir" <<'IR'
 ir 1

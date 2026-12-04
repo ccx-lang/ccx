@@ -293,6 +293,11 @@ typedef struct {
     unsigned char block[64];
 } Digest;
 
+typedef struct {
+    const char *directory;
+    unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
+} ModuleCache;
+
 typedef struct SourceModule SourceModule;
 typedef enum { MODULE_SOURCE, MODULE_TARGET_LAYOUT, MODULE_TARGET_LINUX } ModuleKind;
 
@@ -313,7 +318,9 @@ struct SourceModule {
     unsigned import_count;
     ModuleKind kind;
     int visit, defines_symbols;
-    unsigned char interface_digest[DIGEST_SIZE];
+    unsigned char interface_digest[DIGEST_SIZE], cache_key[DIGEST_SIZE];
+    unsigned char *artifact, *interface_data;
+    size_t interface_size, object_size;
 };
 
 void digest_init(Digest *d);
@@ -326,7 +333,7 @@ typedef struct {
 } ModuleOwnership;
 
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
-                     const SourceModule *entry, ModuleOwnership *owners, int interfaces);
+                     const SourceModule *entry, ModuleOwnership *owners, const ModuleCache *cache);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);
