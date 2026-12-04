@@ -23,15 +23,26 @@ extern "C" void put_le(unsigned char *dst, types::uint64_t value, unsigned width
         dst[i] = (unsigned char)(value >> (i * 8));
 }
 
+static types::size_t append_bounded(char *out, types::size_t used, const char *text, types::size_t limit)
+{
+    types::size_t length = abi::strlen(text);
+    if (length > limit)
+        length = limit;
+    abi::memcpy(out + used, text, length);
+    out[used + length] = 0;
+    return used + length;
+}
+
 static const types::Rule *required(const types::Target *target, const char *name, source::Location loc)
 {
     const types::Rule *rule = abi::target_rule(target, name);
     if (!rule) {
-        char detail[2 * types::NAME_SIZE + 4];
-        abi::strcpy(detail, name);
-        abi::strcat(detail, " (");
-        abi::strcat(detail, target->name);
-        abi::strcat(detail, ")");
+        /* Rule names are IR operation names plus an optional ".imm" or ".reg" suffix. */
+        char detail[(types::NAME_SIZE + 3) + 2 + (types::NAME_SIZE - 1) + 2];
+        types::size_t used = append_bounded(detail, 0, name, types::NAME_SIZE + 3);
+        used = append_bounded(detail, used, " (", 2);
+        used = append_bounded(detail, used, target->name, types::NAME_SIZE - 1);
+        append_bounded(detail, used, ")", 1);
         abi::fail(loc, "target has no lowering rule for operation", detail);
     }
     return rule;

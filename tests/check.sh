@@ -477,6 +477,18 @@ if "$ccx" target check "$tmp/patched_sequence.target" 2>"$tmp/error"; then
 fi
 grep -q 'relocation rule must encode one instruction: jump' "$tmp/error"
 
+# A missing-rule diagnostic keeps a maximal operation rule name and a maximal target name.
+long_target=$(printf '%079d' 0 | tr 0 t)
+long_operation=$(printf '%075d' 0 | tr 0 o).i32
+sed "s/^target riscv64-linux-lp64 1;\$/target $long_target 1;/" targets/riscv64-linux-lp64.target > "$tmp/long_name.target"
+printf 'ir 1\ntarget %s\nfunc @f(%%a: i32) -> i32 {\nentry:\n  %%x = %s %%a, %%a\n  ret %%x\n}\n' \
+    "$long_target" "$long_operation" > "$tmp/long_rule.ir"
+if "$ccx" --target-file="$tmp/long_name.target" --emit=obj "$tmp/long_rule.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq "target has no lowering rule for operation: $long_operation.reg ($long_target)" "$tmp/error"
+test ! -e "$tmp/rejected"
+
 sed -e '/^reloc.call.short /d' -e '/^rule call.short /d' -e '/^rule jump.long /d' \
     -e 's/^reloc.call .*/reloc.call 17;/' -e 's/^rule call .*/rule call jal (1, $0);/' \
     targets/riscv64-linux-lp64.target > "$tmp/short.target"
