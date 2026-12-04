@@ -2,7 +2,8 @@ CC ?= cc
 CFLAGS ?= -O2
 CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
-SOURCES = build/main.c src/host.c build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/c.c build/ir_write.c build/build.c
+HOST_VIEWS = build/main.c build/host.c build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/c.c build/ir_write.c build/build.c build/unit.c
+SOURCES = $(filter-out build/unit.c,$(HOST_VIEWS)) runtime/host_platform.c
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=
@@ -28,19 +29,23 @@ build/host-view-seed: Makefile
 			previous="$$seed/ccx"; \
 		done; cp "$$previous" "$@"
 
-build/%.c.deps.h: src/%.ccx tools/%.ccx $(HOST_VIEW_CCX) $(HOST_MODULE_INTERFACES)
+$(filter-out build/host.c.deps.h build/unit.c.deps.h,$(addsuffix .deps.h,$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
+build/host.c.deps.h: runtime/host.ccx
+build/unit.c.deps.h: tests/unit.ccx
+
+$(addsuffix .deps.h,$(HOST_VIEWS)): build/%.c.deps.h: tools/%.ccx $(HOST_VIEW_CCX) $(HOST_MODULE_INTERFACES)
 	@mkdir -p build
 	"$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o build/$*.c
 
 build/%.c: build/%.c.deps.h
 	@test -f "$@" || "$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o "$@"
 
-ccx: $(SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(SOURCES))) src/ccx.h Makefile
+ccx: $(SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(SOURCES))) Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
 
-build/unit: tests/unit.c $(CORE_SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(CORE_SOURCES))) src/ccx.h Makefile
+build/unit: build/unit.c build/unit.c.deps.h $(CORE_SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(CORE_SOURCES))) Makefile
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -Isrc $(LDFLAGS) -o $@ tests/unit.c $(CORE_SOURCES) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $@ build/unit.c $(CORE_SOURCES) $(LDLIBS)
 
 check: ccx build/unit
 	./build/unit
@@ -53,4 +58,4 @@ coverage-native:
 	sh tools/coverage_check.sh "$(COVERAGE_SEED)" "$(COVERAGE_TARGET)" "$(PYTHON)"
 
 clean:
-	rm -f ccx build/unit build/parse.c build/parse.c.deps.h build/ir_write.c build/ir_write.c.deps.h build/digest.c build/digest.c.deps.h build/target.c build/target.c.deps.h build/ir.c build/ir.c.deps.h build/code.c build/code.c.deps.h build/elf.c build/elf.c.deps.h build/c.c build/c.c.deps.h build/build.c build/build.c.deps.h build/main.c build/main.c.deps.h build/host-view-seed
+	rm -f ccx build/unit $(HOST_VIEWS) $(addsuffix .deps.h,$(HOST_VIEWS)) build/host-view-seed

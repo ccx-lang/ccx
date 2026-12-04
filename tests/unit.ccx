@@ -1,0 +1,250 @@
+module test.unit;
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+
+extern "C" _Noreturn void exit(int status);
+extern "C" int puts(const char *text);
+extern "C" char *strstr(const char *text, const char *substring);
+extern "C" void host_platform_stderr(const char *text, types::size_t length);
+
+static void diagnostic(const char *text)
+{
+    host_platform_stderr(text, abi::strlen(text));
+}
+
+static void check(int condition, const char *description)
+{
+    if (!condition) {
+        diagnostic("unit: check failed: ");
+        diagnostic(description);
+        diagnostic("\n");
+        exit(2);
+    }
+}
+
+static types::Target target;
+static types::Module module;
+static types::Code code;
+
+static void lexer(void)
+{
+    types::Parser p;
+    types::CSource c = {0};
+    types::SourceLine lines[] = {{"included.h", 8}, {"main.c", 20}};
+    char input[] = "/* x */ a->b += 2\nD::get != 0";
+    abi::parser_init(&p, "lexer", "# comment\n-9223372036854775808 9223372036854775807\n"
+                             "0Xabcd 123 abc.def -> -9");
+    check(p.loc.line == 2 && p.loc.column == 1, "first token follows the comment at line 2, column 1");
+    check(abi::number(&p) == (-9223372036854775807L - 1), "minimum signed 64-bit literal");
+    check(abi::number(&p) == 9223372036854775807L, "maximum signed 64-bit literal");
+    check(abi::number(&p) == 0xabcd, "uppercase hexadecimal prefix");
+    check(abi::number(&p) == 123, "decimal literal");
+    check(abi::take(&p, "abc.def"), "dotted IR identifier");
+    check(abi::take(&p, "->"), "IR arrow token");
+    check(abi::number(&p) == -9, "negative decimal literal");
+    check(!p.text[0], "IR end of input");
+
+    c.text = input;
+    c.lines = lines;
+    c.line_count = 2;
+    abi::c_parser_init(&p, "main.c", &c);
+    check(!abi::strcmp(p.loc.path, "included.h") && p.loc.line == 8, "first C token is mapped to included.h:8");
+    check(abi::take(&p, "a"), "first C identifier");
+    check(abi::take(&p, "->"), "C arrow token");
+    check(abi::take(&p, "b"), "field identifier");
+    check(abi::take(&p, "+="), "compound assignment token");
+    check(abi::number(&p) == 2, "C decimal literal");
+    check(!abi::strcmp(p.loc.path, "main.c") && p.loc.line == 20, "next C token is mapped to main.c:20");
+    check(abi::take(&p, "D"), "method receiver identifier");
+    check(abi::take(&p, "::"), "scope resolution token");
+    check(abi::take(&p, "get"), "method identifier");
+    check(abi::take(&p, "!="), "comparison token");
+    check(abi::number(&p) == 0, "zero literal");
+}
+
+static void encoding(void)
+{
+    const char *path = "targets/riscv64-linux-lp64.target";
+    char *source = abi::host_read(path);
+    const types::Rule *rule;
+    const char *call, *end;
+    char *paired;
+    const char *replacement = "\nrule call { auipc (1, $0); jalr (1, 1, $1); }";
+    types::size_t prefix_length, replacement_length;
+    const unsigned char forward[] = {0x97, 0x20, 0x10, 0x00, 0xe7, 0x80, 0x00, 0x80};
+    const unsigned char backward[] = {0x97, 0xf0, 0xef, 0xff, 0xe7, 0x80, 0x00, 0x80};
+    types::int64_t args[types::MAX_OPERANDS] = {10, 10, 1};
+    types::Parser p;
+    abi::parser_init(&p, path, source);
+    abi::target_parse(&target, &p);
+    check(abi::target_layout(&target) == 0x040808, "RV64 LP64 layout");
+    rule = abi::target_rule(&target, "add.wrap.i32.imm");
+    check(rule && abi::target_word(&target, rule, args, p.loc) == 0x0015051bU, "add immediate instruction bytes");
+    args[2] = -2048;
+    check(abi::target_fits(&target, rule, args), "minimum signed 12-bit immediate");
+    args[2] = -2049;
+    check(!abi::target_fits(&target, rule, args), "reject signed 12-bit immediate underflow");
+    args[2] = 2047;
+    check(abi::target_fits(&target, rule, args), "maximum signed 12-bit immediate");
+    args[2] = 2048;
+    check(!abi::target_fits(&target, rule, args), "reject signed 12-bit immediate overflow");
+    check(!abi::target_rule(&target, "unknown"), "unknown instruction rule");
+    rule = abi::target_rule(&target, "jump");
+    args[0] = -2;
+    check(abi::target_fits(&target, rule, args), "even backward jump");
+    args[0] = 3;
+    check(!abi::target_fits(&target, rule, args), "reject odd jump offset");
+    args[0] = 2;
+    check(abi::target_word(&target, rule, args, p.loc) == 0x0020006fU, "jump instruction bytes");
+    call = strstr(source, "\nrule call ");
+    check(call != 0, "call rule in target description");
+    end = abi::strchr(call + 1, '\n');
+    check(end != 0, "end of call rule");
+    prefix_length = (types::size_t)(call - source);
+    replacement_length = abi::strlen(replacement);
+    paired = abi::host_resize(0, prefix_length + replacement_length + abi::strlen(end) + 1);
+    abi::memcpy(paired, source, prefix_length);
+    abi::memcpy(paired + prefix_length, replacement, replacement_length);
+    abi::strcpy(paired + prefix_length + replacement_length, end);
+    abi::memset(&target, 0, sizeof target);
+    abi::parser_init(&p, path, paired);
+    abi::target_parse(&target, &p);
+    abi::code_patch_call(&code, &target, p.loc, 0, 0x101800);
+    abi::code_patch_call(&code, &target, p.loc, 0x101800, 0);
+    check(!abi::memcmp(code.bytes, forward, sizeof forward), "forward paired call encoding");
+    check(!abi::memcmp(code.bytes + 0x101800, backward, sizeof backward), "backward paired call encoding");
+    abi::host_resize(paired, 0);
+    abi::host_resize(source, 0);
+}
+
+static void data_layout(void)
+{
+    const unsigned char init[] = {42};
+    source::Location loc = {"data", 1, 1};
+    types::size_t i;
+    check(abi::code_data(&code, types::DATA, loc, init, 1, 1) == 0, "first initialized byte starts at zero");
+    check(abi::code_data(&code, types::DATA, loc, init, 1, 8) == 8, "second initialized byte is 8-byte aligned");
+    check(code.data[types::DATA].size == 9 && code.data[types::DATA].alignment == 8, "initialized section size and alignment");
+    check(code.data[types::DATA].bytes[0] == 42 && code.data[types::DATA].bytes[8] == 42, "initialized bytes survive alignment padding");
+    for (i = 1; i < 8; ++i)
+        check(!code.data[types::DATA].bytes[i], "alignment padding is zero-filled");
+    check(abi::code_data(&code, types::BSS, loc, 0, 1, 1) == 0, "first BSS object starts at zero");
+    check(abi::code_data(&code, types::BSS, loc, 0, 17, 16) == 16, "second BSS object is 16-byte aligned");
+    check(code.data[types::BSS].size == 33 && code.data[types::BSS].bytes == 0, "BSS tracks size without storing bytes");
+    abi::host_resize(code.data[types::DATA].bytes, 0);
+}
+
+static void ir_model(void)
+{
+    static const char input[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "global @counter data 4, 4 = {42};\n"
+        "func @main() -> i32 {\nentry:\n  %p = addr @counter\n"
+        "  %v = load i32 %p\n  br done(%v)\ndone(%answer: i32):\n  ret %answer\n}\n";
+    types::Parser p;
+    abi::parser_init(&p, "ir", input);
+    abi::ir_parse(&module, &p);
+    abi::ir_validate(&module);
+    check(abi::ir_function(&module, "main") == 0, "main function index");
+    check(abi::ir_global(&module, "counter") == 0, "counter global index");
+    check(abi::ir_block(&module.functions[0], "done") == 1, "done block index");
+    check(module.functions[0].block[1].argc == 1, "done block has one argument");
+    check(module.functions[0].def[abi::ir_value(&module.functions[0], "p")].type == types::PTR,
+          "p has pointer type");
+    check(module.globals[0].initial[0] == 42 && module.globals[0].initial[3] == 0, "counter initializer is zero-padded");
+    abi::ir_free_module(&module);
+}
+
+static int has_operation(types::Kind kind, const char *name, types::size_t length)
+{
+    for (unsigned i = 0; i < module.count; ++i) {
+        const types::Function *function = &module.functions[i];
+        for (unsigned j = 0; j < function->operations; ++j) {
+            const types::Operation *op = &function->op[j];
+            if (op->kind == kind && abi::strlen(op->name) == length && !abi::strncmp(op->name, name, length))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void ir_coverage(void)
+{
+    const char *fixture = "tests/ir_operations.ir";
+    const char *const targets[] = {"targets/riscv64-linux-lp64.target", "targets/aarch64-linux-lp64.target",
+                                  "targets/x86-64-linux-lp64.target"};
+    const char *const casts[] = {"sext", "zext", "trunc", "ptrtoint", "inttoptr", "narrow.i8s",
+                                 "narrow.i8u", "narrow.i16s", "narrow.i16u"};
+    types::Parser p;
+    char *source = abi::host_read(fixture);
+    unsigned seen = 0;
+    abi::parser_init(&p, fixture, source);
+    abi::ir_parse(&module, &p);
+    abi::ir_validate(&module);
+    for (unsigned i = 0; i < module.count; ++i)
+        for (unsigned j = 0; j < module.functions[i].operations; ++j)
+            seen |= 1u << module.functions[i].op[j].kind;
+    check(seen == (1u << (types::PTRDIFF + 1)) - 1u, "fixture covers every IR operation kind");
+    for (unsigned i = 0; i < sizeof casts / sizeof casts[0]; ++i)
+        check(has_operation(types::CAST, casts[i], abi::strlen(casts[i])), "fixture covers the cast operation");
+    for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
+        char *description = abi::host_read(targets[i]);
+        abi::memset(&target, 0, sizeof target);
+        abi::parser_init(&p, targets[i], description);
+        abi::target_parse(&target, &p);
+        for (unsigned j = 0; j < target.rule_count; ++j) {
+            const char *name = target.rules[j].name;
+            types::size_t length = abi::strlen(name);
+            if (length > 8 && (!abi::strcmp(name + length - 8, ".i32.reg") || !abi::strcmp(name + length - 8, ".i64.reg")) &&
+                !has_operation(types::BINARY, name, length - 4)) {
+                diagnostic(targets[i]);
+                diagnostic(": missing binary IR test: ");
+                host_platform_stderr(name, length - 4);
+                diagnostic("\n");
+                exit(2);
+            }
+        }
+        abi::host_resize(description, 0);
+    }
+    abi::ir_free_module(&module);
+    abi::host_resize(source, 0);
+}
+
+static void sha256(void)
+{
+    const unsigned char expected[types::DIGEST_SIZE] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    unsigned char bytes[types::DIGEST_SIZE];
+    types::Digest digest;
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, "a", 1);
+    abi::digest_update(&digest, "bc", 2);
+    abi::digest_finish(&digest, bytes);
+    check(!abi::memcmp(bytes, expected, sizeof bytes), "SHA-256 of abc split across updates");
+}
+
+int main(int argc, char **argv)
+{
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } cases[] = {
+        {"lexer", lexer}, {"encoding", encoding}, {"data", data_layout}, {"ir", ir_model},
+        {"ir-coverage", ir_coverage}, {"sha256", sha256}
+    };
+    unsigned i, ran = 0;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        if (argc == 1 || (argc == 2 && !abi::strcmp(argv[1], cases[i].name))) {
+            cases[i].run();
+            char message[32] = "PASS ";
+            abi::strcat(message, cases[i].name);
+            puts(message);
+            ran++;
+        }
+    }
+    return ran ? 0 : 3;
+}

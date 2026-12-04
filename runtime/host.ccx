@@ -1,0 +1,185 @@
+module runtime.host;
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+
+typedef source::Location Location;
+typedef types::size_t size_t;
+
+extern "C" void *realloc(void *old, size_t size);
+extern "C" void free(void *memory);
+extern "C" _Noreturn void exit(int status);
+extern "C" int rename(const char *from, const char *to);
+extern "C" int unlink(const char *path);
+
+extern "C" void *host_platform_open(const char *path, const char *mode, int *missing);
+extern "C" long host_platform_input_length(void *stream);
+extern "C" size_t host_platform_read(void *stream, void *bytes, size_t size);
+extern "C" int host_platform_close(void *stream);
+extern "C" int host_platform_write_and_close(void *stream, const void *bytes, size_t size);
+extern "C" void *host_platform_open_temporary(char *path);
+extern "C" int host_platform_make_executable(const char *path);
+extern "C" void host_platform_make_cache_directory(const char *path);
+extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity);
+extern "C" types::uint64_t host_platform_monotonic_ns(void);
+extern "C" void host_platform_stderr(const char *text, size_t length);
+
+static void diagnostic(const char *text)
+{
+    host_platform_stderr(text, abi::strlen(text));
+}
+
+static void diagnostic_number(unsigned value)
+{
+    char digits[16];
+    char *end = digits + sizeof digits;
+    char *begin = end;
+    do {
+        *--begin = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    host_platform_stderr(begin, (size_t)(end - begin));
+}
+
+_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
+{
+    if (loc.path) {
+        diagnostic(loc.path);
+        if (loc.line) {
+            diagnostic(":");
+            diagnostic_number(loc.line);
+            diagnostic(":");
+            diagnostic_number(loc.column);
+        }
+        diagnostic(": ");
+    } else {
+        diagnostic("ccx: ");
+    }
+    diagnostic(message);
+    if (detail) {
+        diagnostic(": ");
+        diagnostic(detail);
+    }
+    diagnostic("\n");
+    exit(1);
+}
+
+extern "C" void *host_resize(void *old, size_t size)
+{
+    void *ptr;
+    if (!size) {
+        free(old);
+        return 0;
+    }
+    ptr = realloc(old, size);
+    if (!ptr)
+        fail((Location){0}, "out of memory", 0);
+    return ptr;
+}
+
+enum { READ_REQUIRED, READ_IF_PRESENT, READ_CACHE, MAX_INPUT_SIZE = 16 * 1024 * 1024 };
+
+static unsigned char *read_binary(const char *path, size_t *size, int optional)
+{
+    int missing;
+    void *file = host_platform_open(path, "rb", &missing);
+    Location loc = {path, 0, 0};
+    unsigned char *data;
+    long length;
+    size_t amount;
+    if (!file && (optional == READ_CACHE || (optional && missing)))
+        return 0;
+    if (!file)
+        fail(loc, "cannot open input", 0);
+    length = host_platform_input_length(file);
+    if (length < 0 || length > MAX_INPUT_SIZE) {
+        host_platform_close(file);
+        if (optional == READ_CACHE)
+            return 0;
+        fail(loc, "cannot read input size or file exceeds input limit", 0);
+    }
+    data = host_resize(0, (size_t)length + 1);
+    amount = host_platform_read(file, data, (size_t)length);
+    if (host_platform_close(file) || amount != (size_t)length) {
+        free(data);
+        if (optional == READ_CACHE)
+            return 0;
+        fail(loc, "cannot read input", 0);
+    }
+    data[length] = 0;
+    *size = (size_t)length;
+    return data;
+}
+
+extern "C" unsigned char *host_read_binary(const char *path, size_t *size)
+{
+    return read_binary(path, size, READ_REQUIRED);
+}
+
+static char *read_text(const char *path, int optional)
+{
+    size_t length;
+    unsigned char *data = read_binary(path, &length, optional);
+    if (data && abi::memchr(data, 0, length))
+        fail((Location){path, 0, 0}, "NUL in text input", 0);
+    return (char *)data;
+}
+
+extern "C" char *host_read(const char *path)
+{
+    return read_text(path, READ_REQUIRED);
+}
+
+extern "C" char *host_read_optional(const char *path)
+{
+    return read_text(path, READ_IF_PRESENT);
+}
+
+extern "C" void host_write(const char *path, const void *bytes, size_t size, int executable)
+{
+    void *file = host_platform_open(path, "wb", 0);
+    Location loc = {path, 0, 0};
+    if (!file)
+        fail(loc, "cannot open output", 0);
+    if (host_platform_write_and_close(file, bytes, size))
+        fail(loc, "cannot write output", 0);
+    if (executable && host_platform_make_executable(path))
+        fail(loc, "cannot set executable permissions", 0);
+}
+
+extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
+{
+    return read_binary(path, size, READ_CACHE);
+}
+
+extern "C" unsigned char *host_executable_bytes(const char *program, size_t *size)
+{
+    char buffer[4096];
+    const char *path = host_platform_executable_path(buffer, sizeof buffer);
+    unsigned char *data = path ? read_binary(path, size, READ_CACHE) : 0;
+    return data ? data : read_binary(program, size, READ_CACHE);
+}
+
+extern "C" void host_cache_directory(const char *path)
+{
+    host_platform_make_cache_directory(path);
+}
+
+extern "C" void host_publish_cache(const char *path, const void *bytes, size_t size)
+{
+    size_t length = abi::strlen(path);
+    char *temporary = host_resize(0, length + sizeof ".tmp.XXXXXX");
+    void *file;
+    abi::memcpy(temporary, path, length);
+    abi::strcpy(temporary + length, ".tmp.XXXXXX");
+    file = host_platform_open_temporary(temporary);
+    if (file && (host_platform_write_and_close(file, bytes, size) || rename(temporary, path)))
+        unlink(temporary);
+    free(temporary);
+}
+
+extern "C" types::uint64_t host_monotonic_ns(void)
+{
+    return host_platform_monotonic_ns();
+}

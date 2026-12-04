@@ -1,8 +1,17 @@
-#include "ccx.h"
-
 #include <setjmp.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+/* Import the CCX types without redefining the SDK's 64-bit integer types. */
+#define int64_t ccx_int64_t
+#define uint64_t ccx_uint64_t
+#include "ccx-abi.h"
+#undef uint64_t
+#undef int64_t
+
+/* Include fortified string macros after the projected function declarations. */
 #include <string.h>
 
 typedef union Allocation Allocation;
@@ -108,7 +117,7 @@ void host_publish_cache(const char *path, const void *bytes, size_t size)
     (void)size;
 }
 
-uint64_t host_monotonic_ns(void)
+ccx_uint64_t host_monotonic_ns(void)
 {
     return 0;
 }
