@@ -5,7 +5,7 @@
 enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64, C_LOCALS = 512 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
-    C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM
+    C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL
 } CKind;
 typedef unsigned CType;
 
@@ -119,6 +119,7 @@ static int type_token(Frontend *c, const char *token)
     return !strcmp(token, "int") || !strcmp(token, "long") || !strcmp(token, "char") ||
            !strcmp(token, "void") || !strcmp(token, "const") || !strcmp(token, "struct") ||
            !strcmp(token, "enum") || !strcmp(token, "unsigned") || !strcmp(token, "signed") ||
+           !strcmp(token, "_Bool") ||
            (entry && entry->alias);
 }
 
@@ -190,7 +191,7 @@ static CType array_element(Frontend *c, CType type)
 static Type lower_type(Frontend *c, CType type, Location loc)
 {
     switch (kind(c, type)) {
-    case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: return I32;
+    case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL: return I32;
     case C_LONG: case C_ULONG: return I64;
     case C_POINTER: case C_FUNCTION: return PTR;
     case C_VOID: return VOID;
@@ -209,7 +210,7 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location lo
     const Target *target = c->target;
     Record *r;
     switch (kind(c, type)) {
-    case C_CHAR: case C_SCHAR: case C_UCHAR: *alignment = 1; return 1;
+    case C_CHAR: case C_SCHAR: case C_UCHAR: case C_BOOL: *alignment = 1; return 1;
     case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
     case C_LONG: case C_ULONG: *alignment = target->long_align; return 8;
     case C_POINTER: *alignment = target->ptr_align; return 8;
@@ -569,6 +570,8 @@ static CType base_type(Frontend *c, int file_scope)
             take(p, "int");
             base = wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
         }
+    } else if (take(p, "_Bool")) {
+        base = C_BOOL;
     } else if (take(p, "void")) {
         base = C_VOID;
     } else if (take(p, "enum")) {
@@ -681,7 +684,7 @@ static Value load(Frontend *c, Expr e, Location loc)
         return e.value;
     op = append(c, loc, LOAD);
     op->type = t;
-    if (character_type(c, e.type))
+    if (character_type(c, e.type) || kind(c, e.type) == C_BOOL)
         strcpy(op->name, character_signed(c, e.type) ? "i8s" : "i8u");
     op->args[0] = e.value;
     return result(c, op, t);
@@ -691,7 +694,7 @@ static void store(Frontend *c, Expr dest, Value value, Location loc)
 {
     Operation *op = append(c, loc, STORE);
     op->type = lower_type(c, dest.type, loc);
-    if (character_type(c, dest.type))
+    if (character_type(c, dest.type) || kind(c, dest.type) == C_BOOL)
         strcpy(op->name, "i8");
     op->args[0] = dest.value;
     op->args[1] = value;
@@ -729,7 +732,7 @@ static int integer_type(Frontend *c, CType t)
 {
     CKind k = kind(c, t);
     return k == C_INT || k == C_UINT || k == C_LONG || k == C_ULONG ||
-           k == C_ENUM || character_type(c, t);
+           k == C_ENUM || k == C_BOOL || character_type(c, t);
 }
 
 static int unsigned_type(Frontend *c, CType t)
@@ -773,6 +776,15 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
     dest = qualification(c, dest, 0);
     if (from == dest)
         return load(c, expr, loc);
+    if (kind(c, dest) == C_BOOL && (integer_type(c, from) || kind(c, from) == C_POINTER)) {
+        Value value = load(c, expr, loc);
+        Operation *op = append(c, loc, COMPARE);
+        op->type = lower_type(c, from, loc);
+        strcpy(op->name, "ne");
+        op->args[0] = value;
+        op->args[1] = integer(loc, 0);
+        return result(c, op, I32);
+    }
     if (integer_type(c, from) && integer_type(c, dest)) {
         Value v = load(c, expr, loc);
         Type t = lower_type(c, dest, loc);
@@ -898,6 +910,13 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         op->destination = dest.value;
         dest.lvalue = AGGREGATE_TEMPORARY;
         return dest;
+    }
+    if (kind(c, sig->result) == C_BOOL) {
+        Value byte = result(c, op, I32);
+        op = append(c, loc, CAST);
+        strcpy(op->name, "narrow.i8u");
+        op->type = I32;
+        op->args[0] = byte;
     }
     return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
 }
@@ -2478,7 +2497,7 @@ static void global_init(Frontend *c, CType type, Global *object, unsigned char *
             uint64_t value = constant_bits(c, constant_expression(c, 1));
             if (kind(c, type) == C_POINTER && value != 0)
                 fail(loc, "static pointer initializer requires a null constant or symbol address", NULL);
-            put_le(bytes, value, size);
+            put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
         }
         if (braced) {
             take(p, ",");
