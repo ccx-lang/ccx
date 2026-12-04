@@ -375,6 +375,7 @@ def run(args, report):
 
     print("Running unit tests and target regressions", flush=True)
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "%p.profraw")}
+    env["CCX_MACHO_CLANG"] = clang
     if runner:
         env["QEMU_RISCV64"] = runner[0]
     if args.aarch64_runner:

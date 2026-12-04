@@ -276,12 +276,27 @@ extern "C" unsigned char *macho_object(const types::Target *target, const types:
 
 enum { MACH_UNDEFINED = MACH_SECTION_COUNT, MAX_MACH_SYMBOLS = types::MAX_FUNCS + types::MAX_GLOBALS };
 
+typedef enum {
+    MACH_RELOC_BRANCH, MACH_RELOC_PAGE, MACH_RELOC_PAGE_OFFSET,
+    MACH_RELOC_GOT_PAGE, MACH_RELOC_GOT_OFFSET, MACH_RELOC_POINTER
+} MachRelocationKind;
+
+typedef struct {
+    source::Location loc;
+    types::size_t offset;
+    types::int64_t addend;
+    unsigned section, symbol;
+    MachRelocationKind kind;
+} MachRelocation;
+
 typedef struct {
     const char *name;
     source::Location loc;
     types::size_t offset, stub, got;
+    types::size_t common_size;
+    unsigned common_alignment;
     unsigned section;
-    int external, imported;
+    int external, imported, needs_got;
 } LinkedMachSymbol;
 
 typedef struct {
@@ -289,13 +304,17 @@ typedef struct {
     types::Code *code;
     LinkedMachSymbol symbols[MAX_MACH_SYMBOLS];
     unsigned count;
+    MachRelocation *relocations;
+    unsigned relocation_count, relocation_capacity;
 } MachLink;
 
 typedef struct {
     const unsigned char *bytes, *relocations;
     types::size_t address, size, merged;
-    unsigned alignment, count;
+    unsigned alignment, count, kind;
 } InputSection;
+
+static const types::Storage mach_storage[] = {types::DATA, types::RODATA, types::DATA, types::BSS};
 
 static types::uint64_t read_le(const unsigned char *bytes, unsigned width)
 {
@@ -361,42 +380,41 @@ static const char *read_symbol_name(const unsigned char *strings, types::size_t 
     return (const char *)strings + offset + 1;
 }
 
-static void input_sections(MachLink *link, const types::ObjectImage *input, const unsigned char *records,
-                           source::Location loc, InputSection sections[MACH_SECTION_COUNT])
+static void input_section(MachLink *link, const types::ObjectImage *input, const unsigned char *record,
+                          source::Location loc, unsigned kind, InputSection *section)
 {
-    static const types::Storage storage[] = {types::DATA, types::RODATA, types::DATA, types::BSS};
-    unsigned i;
-    for (i = 0; i < MACH_SECTION_COUNT; ++i) {
-        const unsigned char *record = records + i * SECTION_RECORD;
-        InputSection *section = &sections[i];
-        types::uint64_t size = read_le(record + 40, 8);
-        unsigned power = (unsigned)read_le(record + 52, 4);
-        if (size > types::MAX_GLOBAL_SIZE || power > 15)
-            abi::fail(loc, "invalid Mach-O section size or alignment", 0);
-        section->size = (types::size_t)size;
-        section->address = read_le(record + 32, 8);
-        section->alignment = 1u << power;
-        section->count = (unsigned)read_le(record + 60, 4);
-        if (section->count > types::MAX_FIXUPS * 2 ||
-            (i == MACH_BSS && (section->count || read_le(record + 48, 4))))
-            abi::fail(loc, "invalid Mach-O section relocations", 0);
-        section->relocations = object_range(input, read_le(record + 56, 4),
-                                             (types::size_t)section->count * RELOCATION_RECORD, loc);
-        if (i != MACH_BSS)
-            section->bytes = object_range(input, read_le(record + 48, 4), size, loc);
-        if (i == MACH_TEXT) {
-            types::Code *code = link->code;
-            section->merged = align_to(code->size, section->alignment);
-            if (section->merged > types::MAX_CODE || size > types::MAX_CODE - section->merged ||
-                (section->merged | size) % link->target->text_align)
-                abi::fail(loc, "linked Mach-O code exceeds limit or is misaligned", 0);
-            abi::memset(code->bytes + code->size, 0, section->merged - code->size);
-            abi::memcpy(code->bytes + section->merged, section->bytes, section->size);
-            code->size = section->merged + section->size;
-        } else if (section->size) {
-            section->merged = abi::code_data(link->code, storage[i], loc, section->bytes,
-                                             section->size, section->alignment);
-        }
+    types::uint64_t size;
+    unsigned power;
+    section->kind = kind;
+    if (kind == MACH_UNDEFINED)
+        return;
+    size = read_le(record + 40, 8);
+    power = (unsigned)read_le(record + 52, 4);
+    if (size > types::MAX_GLOBAL_SIZE || power > (kind == MACH_TEXT ? 4u : 14u))
+        abi::fail(loc, "invalid Mach-O section size or alignment", 0);
+    section->size = (types::size_t)size;
+    section->address = read_le(record + 32, 8);
+    section->alignment = 1u << power;
+    section->count = (unsigned)read_le(record + 60, 4);
+    if (section->count > types::MAX_FIXUPS * 2 ||
+        (kind == MACH_BSS && (section->count || read_le(record + 48, 4))))
+        abi::fail(loc, "invalid Mach-O section relocations", 0);
+    section->relocations = object_range(input, read_le(record + 56, 4),
+                                         (types::size_t)section->count * RELOCATION_RECORD, loc);
+    if (kind != MACH_BSS)
+        section->bytes = object_range(input, read_le(record + 48, 4), size, loc);
+    if (kind == MACH_TEXT) {
+        types::Code *code = link->code;
+        section->merged = align_to(code->size, section->alignment);
+        if (section->merged > types::MAX_CODE || size > types::MAX_CODE - section->merged ||
+            (section->merged | size) % link->target->text_align)
+            abi::fail(loc, "linked Mach-O code exceeds limit or is misaligned", 0);
+        abi::memset(code->bytes + code->size, 0, section->merged - code->size);
+        abi::memcpy(code->bytes + section->merged, section->bytes, section->size);
+        code->size = section->merged + section->size;
+    } else if (section->size) {
+        section->merged = abi::code_data(link->code, mach_storage[kind], loc, section->bytes,
+                                         section->size, section->alignment);
     }
 }
 
@@ -473,7 +491,7 @@ static void data_relocations(MachLink *link, const InputSection *section, types:
     }
 }
 
-static void link_object(MachLink *link, const types::ObjectImage *input)
+static void link_ccx_object(MachLink *link, const types::ObjectImage *input)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -510,7 +528,8 @@ static void link_object(MachLink *link, const types::ObjectImage *input)
         abi::memcmp(profile + sizeof object_profile_magic, target->object_profile, types::DIGEST_SIZE))
         abi::fail(loc, "Mach-O object target profile does not match", target->name);
 
-    input_sections(link, input, segment + SEGMENT_COMMAND, loc, sections);
+    for (i = 0; i < MACH_SECTION_COUNT; ++i)
+        input_section(link, input, segment + SEGMENT_COMMAND + i * SECTION_RECORD, loc, i, &sections[i]);
     ids = abi::host_resize(0, count * sizeof *ids);
     for (i = 0; i < count; ++i) {
         const unsigned char *s = symbols + i * SYMBOL_RECORD;
@@ -534,6 +553,280 @@ static void link_object(MachLink *link, const types::ObjectImage *input)
     code_relocations(link, &sections[MACH_TEXT], ids, count, loc);
     data_relocations(link, &sections[MACH_CONST], types::RODATA, ids, count, loc);
     data_relocations(link, &sections[MACH_DATA], types::DATA, ids, count, loc);
+    abi::host_resize(ids, 0);
+}
+
+enum {
+    MAX_INPUT_SECTIONS = 255, LC_VERSION_MIN_MACOSX = 0x24, LC_DATA_IN_CODE = 0x29,
+    LC_LINKER_OPTIMIZATION_HINT = 0x2e
+};
+
+typedef struct {
+    const unsigned char *sections, *symtab;
+    unsigned section_count;
+} ExternalMachObject;
+
+static ExternalMachObject external_layout(const types::ObjectImage *input, const types::Target *target,
+                                           source::Location loc)
+{
+    ExternalMachObject object = {0};
+    const unsigned char *header = object_range(input, 0, MACH_HEADER, loc);
+    unsigned count = (unsigned)read_le(header + 16, 4), i;
+    unsigned length = (unsigned)read_le(header + 20, 4), cursor = 0, version = 0;
+    const unsigned char *commands = object_range(input, MACH_HEADER, length, loc);
+    if (count > length / 8)
+        abi::fail(loc, "invalid Mach-O load command count", 0);
+    for (i = 0; i < count; ++i) {
+        const unsigned char *command = commands + cursor;
+        unsigned kind, size;
+        if (length - cursor < 8)
+            abi::fail(loc, "truncated Mach-O load command", 0);
+        kind = (unsigned)read_le(command, 4);
+        size = (unsigned)read_le(command + 4, 4);
+        if (size < 8 || size % 8 || size > length - cursor)
+            abi::fail(loc, "invalid Mach-O load command size", 0);
+        switch (kind) {
+        case LC_SEGMENT_64:
+            if (object.sections || size < SEGMENT_COMMAND)
+                abi::fail(loc, "invalid Mach-O object segment command", 0);
+            object.section_count = (unsigned)read_le(command + 64, 4);
+            if (object.section_count > MAX_INPUT_SECTIONS ||
+                size != SEGMENT_COMMAND + object.section_count * SECTION_RECORD)
+                abi::fail(loc, "invalid Mach-O object section count", 0);
+            object.sections = command + SEGMENT_COMMAND;
+            break;
+        case LC_SYMTAB:
+            if (object.symtab || size != SYMTAB_COMMAND)
+                abi::fail(loc, "invalid Mach-O symbol table command", 0);
+            object.symtab = command;
+            break;
+        case LC_BUILD_VERSION:
+            if (version || size < BUILD_VERSION_COMMAND || read_le(command + 8, 4) != 1 ||
+                read_le(command + 20, 4) != (size - BUILD_VERSION_COMMAND) / 8)
+                abi::fail(loc, "expected a macOS object version command", target->name);
+            version = (unsigned)read_le(command + 12, 4);
+            break;
+        case LC_VERSION_MIN_MACOSX:
+            if (version || size != 16)
+                abi::fail(loc, "invalid Mach-O deployment version command", 0);
+            version = (unsigned)read_le(command + 8, 4);
+            break;
+        case LC_DYSYMTAB:
+        case LC_DATA_IN_CODE:
+        case LC_LINKER_OPTIMIZATION_HINT:
+            break;
+        default:
+            abi::fail(loc, "unsupported Mach-O object load command", 0);
+        }
+        cursor += size;
+    }
+    if (cursor != length || !object.sections || !object.symtab || !version || version > target->min_os)
+        abi::fail(loc, "Mach-O object layout or deployment version is incompatible with target", target->name);
+    return object;
+}
+
+static unsigned external_section_kind(const unsigned char *record, source::Location loc)
+{
+    const char *name = (const char *)record, *segment = name + 16;
+    unsigned flags = (unsigned)read_le(record + 64, 4), type = flags & 255;
+    if ((flags & 0x02000000U) || !abi::strncmp(name, "__compact_unwind", 16) ||
+        !abi::strncmp(name, "__eh_frame", 16))
+        return MACH_UNDEFINED;
+    if (!abi::strncmp(segment, "__TEXT", 16)) {
+        if (!type && ((flags & section_instructions) || !abi::strncmp(name, "__text", 16)))
+            return MACH_TEXT;
+        if (!type || type == 2 || type == 3 || type == 4 || type == 14)
+            return MACH_CONST;
+    }
+    if (!abi::strncmp(segment, "__DATA_CONST", 16) && !type)
+        return MACH_CONST;
+    if (!abi::strncmp(segment, "__DATA", 16)) {
+        if (!type)
+            return MACH_DATA;
+        if (type == S_ZEROFILL)
+            return MACH_BSS;
+    }
+    abi::fail(loc, "unsupported section in external Mach-O object", 0);
+}
+
+static const char *external_symbol_name(const unsigned char *strings, unsigned length,
+                                        unsigned offset, int external, source::Location loc)
+{
+    const unsigned char *end;
+    if (offset >= length)
+        abi::fail(loc, "invalid external Mach-O symbol name offset", 0);
+    end = abi::memchr(strings + offset, 0, length - offset);
+    if (!end || end == strings + offset)
+        abi::fail(loc, "invalid external Mach-O symbol name", 0);
+    if (external && (strings[offset] != '_' || end == strings + offset + 1))
+        abi::fail(loc, "unsupported external Mach-O symbol name", 0);
+    return (const char *)strings + offset + (strings[offset] == '_');
+}
+
+static unsigned read_external_symbol(MachLink *link, const unsigned char *symbol, const unsigned char *strings,
+                                     unsigned length, const InputSection *sections, unsigned count,
+                                     source::Location loc)
+{
+    unsigned type = symbol[4], section = symbol[5], descriptor = (unsigned)read_le(symbol + 6, 2);
+    types::uint64_t value = read_le(symbol + 8, 8);
+    int external = type & N_EXT;
+    const char *name;
+    if ((type & 0xe0) || (section && section <= count && sections[section - 1].kind == MACH_UNDEFINED))
+        return MAX_MACH_SYMBOLS;
+    name = external_symbol_name(strings, length, (unsigned)read_le(symbol, 4), external, loc);
+    if (descriptor & 0xc0)
+        abi::fail(loc, "weak external Mach-O symbols are unsupported", name);
+    if (!section && type == N_EXT) {
+        unsigned id = register_symbol(link, name, loc, MACH_UNDEFINED, 0, 1);
+        LinkedMachSymbol *entry = &link->symbols[id];
+        if (value) {
+            unsigned power = (descriptor >> 8) & 15, alignment = 1u << power;
+            if (value > types::MAX_GLOBAL_SIZE || power > 14)
+                abi::fail(loc, "invalid Mach-O common symbol size or alignment", name);
+            if (entry->common_alignment < alignment)
+                entry->common_alignment = alignment;
+            if (entry->common_size < value)
+                entry->common_size = value;
+        }
+        return id;
+    }
+    if (!section || section > count || (type & ~N_EXT) != N_SECT)
+        abi::fail(loc, "unsupported symbol in external Mach-O object", name);
+    {
+        const InputSection *payload = &sections[section - 1];
+        if (value < payload->address || value - payload->address > payload->size)
+            abi::fail(loc, "external Mach-O symbol exceeds its section", name);
+        return register_symbol(link, name, loc, payload->kind,
+                               payload->merged + (value - payload->address), external);
+    }
+}
+
+static void append_mach_relocation(MachLink *link, MachRelocation relocation)
+{
+    if (link->relocation_count == link->relocation_capacity) {
+        unsigned capacity = link->relocation_capacity ? link->relocation_capacity * 2 : 64;
+        if (capacity > types::MAX_FIXUPS * 2)
+            abi::fail(relocation.loc, "too many external Mach-O relocations", 0);
+        link->relocations = abi::host_resize(link->relocations, capacity * sizeof *link->relocations);
+        link->relocation_capacity = capacity;
+    }
+    link->relocations[link->relocation_count++] = relocation;
+}
+
+static unsigned mach_reference(MachLink *link, const unsigned *ids, unsigned symbols,
+                               const InputSection *sections, unsigned section_count, unsigned flags,
+                               types::int64_t *addend, source::Location loc)
+{
+    unsigned index = flags & 0xffffffU;
+    if (flags & (1u << 27)) {
+        if (index >= symbols || ids[index] == MAX_MACH_SYMBOLS)
+            abi::fail(loc, "external Mach-O relocation references an unsupported symbol", 0);
+        return ids[index];
+    }
+    if (!index || index > section_count || sections[index - 1].kind == MACH_UNDEFINED)
+        abi::fail(loc, "external Mach-O relocation references an unsupported section", 0);
+    {
+        const InputSection *section = &sections[index - 1];
+        types::uint64_t original = (types::uint64_t)*addend;
+        if (original < section->address || original - section->address > section->size)
+            abi::fail(loc, "external Mach-O section relocation address is out of range", 0);
+        *addend = (types::int64_t)(original - section->address);
+        return register_symbol(link, "section", loc, section->kind, section->merged, 0);
+    }
+}
+
+static types::int64_t signed_bits(types::uint64_t value, unsigned bits)
+{
+    types::uint64_t sign = 1UL << (bits - 1);
+    return (types::int64_t)(value ^ sign) - (types::int64_t)sign;
+}
+
+static void external_arm_relocations(MachLink *link, const InputSection *section,
+                                     const unsigned *ids, unsigned symbols, const InputSection *sections,
+                                     unsigned section_count, source::Location loc)
+{
+    unsigned i;
+    types::size_t end = section->size;
+    for (i = 0; i < section->count; ++i) {
+        const unsigned char *record = section->relocations + i * RELOCATION_RECORD;
+        types::size_t offset = read_le(record, 4);
+        unsigned flags = (unsigned)read_le(record + 4, 4), kind = flags >> 28;
+        types::int64_t addend = 0;
+        unsigned width, symbol;
+        MachRelocationKind relocation;
+        if (kind == 10) { /* ARM64_RELOC_ADDEND precedes its relocation. */
+            if ((flags >> 24 & 15) != 4 || i + 1 == section->count)
+                abi::fail(loc, "unpaired external Mach-O addend", 0);
+            addend = signed_bits(flags & 0xffffffU, 24);
+            record += RELOCATION_RECORD;
+            ++i;
+            flags = (unsigned)read_le(record + 4, 4);
+            kind = flags >> 28;
+            if (read_le(record, 4) != offset || (kind != 2 && kind != 3 && kind != 4))
+                abi::fail(loc, "unpaired external Mach-O addend", 0);
+        }
+        width = kind == 0 ? 8 : 4;
+        if (offset % width || offset > end || end - offset < width)
+            abi::fail(loc, "out of order, misaligned or out of bounds external Mach-O relocation", 0);
+        if (kind == 0 && section->kind != MACH_TEXT && (flags >> 24 & 7) == 6) {
+            addend = (types::int64_t)read_le(section->bytes + offset, 8);
+            relocation = MACH_RELOC_POINTER;
+        } else if (section->kind == MACH_TEXT && kind >= 2 && kind <= 6 &&
+                   (flags >> 24 & 15) == ((kind == 2 || kind == 3 || kind == 5) ? 13u : 12u)) {
+            static const MachRelocationKind kinds[] = {MACH_RELOC_BRANCH, MACH_RELOC_PAGE, MACH_RELOC_PAGE_OFFSET,
+                                                       MACH_RELOC_GOT_PAGE, MACH_RELOC_GOT_OFFSET};
+            relocation = kinds[kind - 2];
+        } else {
+            abi::fail(loc, "unsupported ARM64 relocation in external Mach-O object", 0);
+        }
+        symbol = mach_reference(link, ids, symbols, sections, section_count, flags, &addend, loc);
+        if (relocation == MACH_RELOC_GOT_PAGE || relocation == MACH_RELOC_GOT_OFFSET)
+            link->symbols[symbol].needs_got = 1;
+        append_mach_relocation(link, (MachRelocation){loc, section->merged + offset, addend,
+                                                     section->kind, symbol, relocation});
+        end = offset;
+    }
+}
+
+static void link_object(MachLink *link, const types::ObjectImage *input)
+{
+    source::Location loc = {input->path, 0, 0};
+    const types::Target *target = link->target;
+    const unsigned char *header = object_range(input, 0, MACH_HEADER, loc);
+    ExternalMachObject object;
+    const unsigned char *symbols, *strings;
+    unsigned count, length, i;
+    types::uint64_t string_offset;
+    unsigned *ids;
+    InputSection sections[MAX_INPUT_SECTIONS] = {0};
+
+    if (read_le(header, 4) != 0xfeedfacfU || read_le(header + 4, 4) != target->machine ||
+        read_le(header + 8, 4) != target->flags || read_le(header + 12, 4) != MH_OBJECT)
+        abi::fail(loc, "expected a Mach-O object for target", target->name);
+    object = external_layout(input, target, loc);
+    count = (unsigned)read_le(object.symtab + 12, 4);
+    length = (unsigned)read_le(object.symtab + 20, 4);
+    string_offset = read_le(object.symtab + 16, 4);
+    if (count > MAX_MACH_SYMBOLS)
+        abi::fail(loc, "too many symbols in Mach-O object", 0);
+    strings = object_range(input, string_offset, length, loc);
+    if (input->size - (string_offset + length) >= sizeof object_profile_magic &&
+        !abi::memcmp(strings + length, object_profile_magic, sizeof object_profile_magic)) {
+        link_ccx_object(link, input);
+        return;
+    }
+
+    symbols = object_range(input, read_le(object.symtab + 8, 4), (types::size_t)count * SYMBOL_RECORD, loc);
+    for (i = 0; i < object.section_count; ++i) {
+        const unsigned char *record = object.sections + i * SECTION_RECORD;
+        input_section(link, input, record, loc, external_section_kind(record, loc), &sections[i]);
+    }
+    ids = abi::host_resize(0, count * sizeof *ids);
+    for (i = 0; i < count; ++i)
+        ids[i] = read_external_symbol(link, symbols + i * SYMBOL_RECORD, strings, length,
+                                      sections, object.section_count, loc);
+    for (i = 0; i < object.section_count; ++i)
+        external_arm_relocations(link, &sections[i], ids, count, sections, object.section_count, loc);
     abi::host_resize(ids, 0);
 }
 
@@ -591,6 +884,8 @@ impl ByteWriter {
 
     void rebase(unsigned segment, types::size_t offset)
     {
+        if (!self->size)
+            self->byte(0x11);
         self->byte(0x20 | segment);
         self->uleb(offset);
         self->byte(0x51);
@@ -622,8 +917,16 @@ static void prepare_imports(MachLink *link)
     for (i = 0; i < link->count; ++i) {
         LinkedMachSymbol *symbol = &link->symbols[i];
         unsigned width;
-        if (symbol->section != MACH_UNDEFINED)
+        if (symbol->section == MACH_UNDEFINED && symbol->common_size) {
+            symbol->section = MACH_BSS;
+            symbol->offset = abi::code_data(code, types::BSS, symbol->loc, 0,
+                                            symbol->common_size, symbol->common_alignment);
+        }
+        if (symbol->section != MACH_UNDEFINED) {
+            if (symbol->needs_got)
+                symbol->got = abi::code_data(code, types::DATA, symbol->loc, 0, 8, 8);
             continue;
+        }
         if (!libsystem_import(target, symbol->name))
             abi::fail(symbol->loc, "undefined Mach-O symbol", symbol->name);
         if (!stub)
@@ -661,6 +964,63 @@ static void layout_executable(MachLayout *layout, const types::Code *code, unsig
     layout->linkedit_addr = layout->addr[MACH_DATA] + layout->data_vm_size;
 }
 
+static void resolve_external_arm(const MachLink *link, MachLayout *layout, const MachRelocation *fix)
+{
+    const LinkedMachSymbol *symbol = &link->symbols[fix->symbol];
+    types::Code *code = link->code;
+    types::uint64_t place = layout->addr[fix->section] + fix->offset, address;
+    unsigned char *bytes;
+    unsigned word;
+    int got = fix->kind == MACH_RELOC_GOT_PAGE || fix->kind == MACH_RELOC_GOT_OFFSET;
+    if (fix->kind == MACH_RELOC_POINTER) {
+        unsigned segment = fix->section == MACH_CONST ? SEG_CONST : SEG_DATA;
+        if (symbol->imported) {
+            if (fix->addend)
+                abi::fail(fix->loc, "imported Mach-O pointer cannot have an addend", symbol->name);
+            layout->bind.bind(segment, fix->offset, symbol->name);
+        } else {
+            address = layout->addr[symbol->section] + symbol->offset;
+            abi::put_le(code->data[mach_storage[fix->section]].bytes + fix->offset,
+                        abi::code_address_addend(fix->loc, address, fix->addend), 8);
+            layout->rebase.rebase(segment, fix->offset);
+        }
+        return;
+    }
+    bytes = code->bytes + fix->offset;
+    word = (unsigned)read_le(bytes, 4);
+    if (fix->kind == MACH_RELOC_BRANCH) {
+        const char *operation = word >> 31 ? "call" : "jump";
+        types::int64_t operands[types::MAX_OPERANDS] = {0};
+        types::size_t offset = symbol->imported ? symbol->stub : symbol->offset;
+        if ((word & 0x7c000000U) != 0x14000000U || (!symbol->imported && symbol->section != MACH_TEXT))
+            abi::fail(fix->loc, "invalid branch in an external Mach-O relocation", symbol->name);
+        operands[0] = (types::int64_t)offset - (types::int64_t)fix->offset +
+                      signed_bits(word & 0x3ffffffU, 26) * 4 + fix->addend;
+        abi::target_encode(link->target, abi::target_rule(link->target, operation), operands, fix->loc, bytes);
+        return;
+    }
+    if (!got && symbol->imported)
+        abi::fail(fix->loc, "imported Mach-O address requires a GOT relocation", symbol->name);
+    address = got ? layout->addr[MACH_DATA] + symbol->got : layout->addr[symbol->section] + symbol->offset;
+    address = abi::code_address_addend(fix->loc, address, fix->addend);
+    if (fix->kind == MACH_RELOC_PAGE || fix->kind == MACH_RELOC_GOT_PAGE) {
+        types::int64_t operands[types::MAX_OPERANDS] = {word & 31u, (types::int64_t)(address >> 12) -
+                                                                   (types::int64_t)(place >> 12)};
+        if ((word & 0xffffffe0U) != 0x90000000U)
+            abi::fail(fix->loc, "external Mach-O page relocation requires an ADRP placeholder", 0);
+        abi::target_encode(link->target, abi::target_rule(link->target, "addr.high"), operands, fix->loc, bytes);
+    } else {
+        unsigned scale = 0, offset = (unsigned)address & 4095u;
+        if ((word & 0x3b000000U) == 0x39000000U)
+            scale = (word & 0x04800000U) == 0x04800000U ? 4 : word >> 30;
+        else if (got || (word & 0x7fc00000U) != 0x11000000U)
+            abi::fail(fix->loc, "unsupported instruction for external Mach-O page offset", 0);
+        if (word & 0x003ffc00U || (offset & ((1u << scale) - 1)))
+            abi::fail(fix->loc, "invalid or misaligned external Mach-O page offset", 0);
+        abi::put_le(bytes, word | ((offset >> scale) << 10), 4);
+    }
+}
+
 static void resolve_link(const MachLink *link, MachLayout *layout)
 {
     types::Code *code = link->code;
@@ -677,6 +1037,10 @@ static void resolve_link(const MachLink *link, MachLayout *layout)
                 (types::int64_t)((text + symbol->stub) >> 12), (data + symbol->got) & 0xfff};
             abi::target_encode(target, stub, operands, symbol->loc, code->bytes + symbol->stub);
             layout->bind.bind(SEG_DATA, symbol->got, symbol->name);
+        } else if (symbol->needs_got) {
+            abi::put_le(code->data[types::DATA].bytes + symbol->got,
+                        layout->addr[symbol->section] + symbol->offset, 8);
+            layout->rebase.rebase(SEG_DATA, symbol->got);
         }
     }
     for (i = 0; i < code->fix_count; ++i) {
@@ -698,7 +1062,7 @@ static void resolve_link(const MachLink *link, MachLayout *layout)
                                     layout->addr[symbol->section] + symbol->offset, text + fix->offset);
         }
     }
-    if (code->data_fix_count)
+    if (code->data_fix_count && !layout->rebase.size)
         layout->rebase.byte(0x11);
     for (i = 0; i < code->data_fix_count; ++i) {
         const types::DataFixup *fix = &code->data_fixups[i];
@@ -715,6 +1079,8 @@ static void resolve_link(const MachLink *link, MachLayout *layout)
             layout->rebase.rebase(segment, fix->offset);
         }
     }
+    for (i = 0; i < link->relocation_count; ++i)
+        resolve_external_arm(link, layout, &link->relocations[i]);
     if (layout->bind.size)
         layout->bind.byte(0);
     if (layout->rebase.size)
@@ -922,5 +1288,6 @@ extern "C" void macho_link(const char *path, const types::Target *target, types:
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);
     prepare_imports(link);
     write_executable(path, link, link->symbols[main_id].offset);
+    abi::host_resize(link->relocations, 0);
     abi::host_resize(link, 0);
 }

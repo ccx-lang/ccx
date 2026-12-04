@@ -100,7 +100,7 @@ test ! -e "$tmp/rejected"
 if "$ccx" --target="$profile" --emit=exe "$tmp/elf_defs.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q 'expected a CCX Mach-O object for target' "$tmp/error"
+grep -q 'expected a Mach-O object for target' "$tmp/error"
 
 if "$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -108,10 +108,52 @@ fi
 grep -q 'expected a ccx ELF64 object for target: aarch64-linux-lp64' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+external_clang=${CCX_MACHO_CLANG:-}
+if [ -z "$external_clang" ] && [ "$(uname -s)" = Darwin ]; then
+    external_clang=$(xcrun --find clang)
+fi
+if [ -n "$external_clang" ]; then
+    "$external_clang" -target arm64-apple-macos11.0 -O0 -c tests/macho_reference.c -o "$tmp/reference.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/reference.o" -o "$tmp/abi_native"
+    "$external_clang" -target arm64-apple-macos11.0 -O2 -c tests/macho_reference.c -o "$tmp/optimized.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/optimized.o" -o "$tmp/abi_optimized"
+    cat > "$tmp/external.c" <<'SOURCE'
+extern int provided(int);
+extern int count;
+int counter = 9;
+static int saved = 2;
+int bss;
+int answer(int n);
+int (*callback)(int) = answer;
+int *pointer = &counter;
+int answer(int n)
+{
+    bss += 2;
+    return provided(n) + counter + count + saved + bss;
+}
+SOURCE
+    cat > "$tmp/from_ccx.c" <<'SOURCE'
+extern int (*callback)(int);
+extern int *pointer;
+extern int bss;
+int count = 3;
+int provided(int n) { return n + 1; }
+int main(void) { return *pointer == 9 && bss == 0 ? callback(25) : 1; }
+SOURCE
+    "$external_clang" -target arm64-apple-macos11.0 -O0 -fcommon -c "$tmp/external.c" -o "$tmp/external.o"
+    "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.c" -o "$tmp/from_ccx.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" -o "$tmp/external"
+    "$ccx" --target="$profile" --emit=exe "$tmp/external.o" "$tmp/from_ccx.o" -o "$tmp/external_reversed"
+    "$external_clang" -target arm64-apple-macos12.0 -c tests/macho_reference.c -o "$tmp/newer.o"
+    if "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/newer.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'deployment version is incompatible' "$tmp/error"
+fi
+
 if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)
-    xcrun clang -arch arm64 -mmacosx-version-min=11.0 -c tests/macho_reference.c -o "$tmp/reference.o"
     xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/data" "$tmp/data.o" "$tmp/defs.o"
     xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
@@ -120,7 +162,8 @@ if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
         -lSystem -o "$tmp/modules" "$tmp/modules.o"
     xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/addends_system" "$tmp/addends.o" "$tmp/values.o"
-    for fixture in data abi modules data_native module_native compile_native imports addends addends_system; do
+    for fixture in data abi modules data_native module_native compile_native imports addends addends_system \
+                   abi_native abi_optimized external external_reversed; do
         result=0
         "$tmp/$fixture" || result=$?
         test "$result" -eq 42
