@@ -1,0 +1,30 @@
+module ccx.object;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+
+extern "C" void object_check_executable(const types::Target *target, source::Location loc)
+{
+    if (target->format != types::OBJECT_ELF)
+        abi::fail(loc, "executable output is unavailable for target object format", target->name);
+}
+
+extern "C" unsigned char *object_image(const types::Target *target, const types::Module *module,
+                                       types::Code *code, int executable, types::size_t *size)
+{
+    if (executable)
+        abi::object_check_executable(target, (source::Location){0});
+    if (target->format == types::OBJECT_MACHO)
+        return abi::macho_object(target, module, code, size);
+    return abi::elf_image(target, module, code, executable, size);
+}
+
+extern "C" void object_write(const char *path, const types::Target *target, const types::Module *module,
+                             types::Code *code, int executable)
+{
+    types::size_t size;
+    unsigned char *image = object_image(target, module, code, executable, &size);
+    abi::host_write(path, image, size, executable);
+    abi::host_resize(image, 0);
+}

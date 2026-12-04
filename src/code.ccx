@@ -11,7 +11,7 @@ typedef struct Emitter {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
-    unsigned return_slot, scratch_slot;
+    unsigned return_slot, scratch_slot, link_slot, frame_record;
     unsigned *objects;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
@@ -246,10 +246,20 @@ static int byval_indirect(const types::Target *t, types::Byval b)
 
 typedef struct {
     unsigned reg, registers, stack, words;
-    int indirect;
+    int indirect, stack_copy;
 } ArgumentPlacement;
 
-static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, unsigned *reg, unsigned *stack)
+static unsigned packed_scalar_size(types::Type type, types::ArgumentType narrow)
+{
+    if (narrow == types::ARG_I8S || narrow == types::ARG_I8U)
+        return 1;
+    if (narrow == types::ARG_I16S || narrow == types::ARG_I16U)
+        return 2;
+    return type == types::I32 ? 4 : 8;
+}
+
+static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, types::Type type,
+                                        types::ArgumentType narrow, unsigned *reg, unsigned *stack)
 {
     ArgumentPlacement place;
     int large = byval_indirect(t, b);
@@ -264,9 +274,18 @@ static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, 
         place.registers = 0;
     }
     place.reg = *reg;
-    place.stack = *stack;
+    place.stack_copy = b.size && !place.registers && !place.indirect &&
+                       (t->aggregate_stack || t->packed_arguments);
     *reg += place.registers;
-    *stack += (place.words - place.registers) * 8;
+    if (t->packed_arguments && !place.registers) {
+        unsigned size = place.stack_copy ? b.size : packed_scalar_size(type, narrow);
+        *stack = align_up(*stack, place.stack_copy ? b.alignment : size);
+        place.stack = *stack;
+        *stack += size;
+    } else {
+        place.stack = *stack;
+        *stack += (place.words - place.registers) * 8;
+    }
     return place;
 }
 
@@ -281,6 +300,8 @@ static unsigned indirect_result_register(const types::Target *target, source::Lo
 
 typedef struct {
     types::Byval byval[types::MAX_ARGS];
+    types::Type type[types::MAX_ARGS];
+    types::ArgumentType narrow[types::MAX_ARGS];
     ArgumentPlacement arg[types::MAX_ARGS];
     unsigned copies[types::MAX_ARGS];
     unsigned space, return_copy;
@@ -296,13 +317,17 @@ impl Emitter {
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
         for (a = 0; a < op->argc; ++a) {
             layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
-            layout.arg[a] = argument_place(self->target, layout.byval[a], &reg, &layout.space);
+            layout.type[a] = f ? f->def[a].type : op->arg_types[a];
+            layout.narrow[a] = f ? f->def[a].narrow : op->arg_narrow[a];
+            layout.arg[a] = argument_place(self->target, layout.byval[a], layout.type[a], layout.narrow[a],
+                                           &reg, &layout.space);
         }
+        layout.space = align_up(layout.space, 8);
         for (a = 0; a < op->argc; ++a) {
             types::Byval b = layout.byval[a];
             if (!b.size)
                 continue;
-            if (self->target->aggregate_stack && !layout.arg[a].registers) {
+            if (layout.arg[a].stack_copy) {
                 layout.copies[a] = layout.arg[a].stack;
             } else {
                 layout.copies[a] = layout.space;
@@ -316,14 +341,14 @@ impl Emitter {
         return layout;
     }
 
-    void copy_argument(const types::Value *arg, types::Byval b, unsigned dest)
+    void copy_argument(const types::Value *arg, types::Byval b, unsigned dest, int pad)
     {
         source::Location loc = arg->loc;
         unsigned src = self->target->scratch[0], val = self->target->scratch[1];
         unsigned address = self->target->scratch[2];
         unsigned i;
         self->read_value(arg, src);
-        if (!byval_indirect(self->target, b) && b.size % 8) {
+        if (pad && !byval_indirect(self->target, b) && b.size % 8) {
             self->literal(loc, val, 0);
             self->stack_store(loc, val, dest + b.size / 8 * 8, 0);
         }
@@ -370,6 +395,43 @@ static unsigned result_register(const types::Target *t, source::Location loc, un
 }
 
 impl Emitter {
+    void narrow_argument(source::Location loc, unsigned reg, types::ArgumentType narrow)
+    {
+        static const char *const sign_rule[] = {"", "narrow.i8s.low", "narrow.i8u.low",
+                                               "narrow.i16s.low", "narrow.i16u.low"};
+        if (narrow == types::ARG_DEFAULT)
+            return;
+        self->emit(narrow <= types::ARG_I8U ? "narrow.i8.high" : "narrow.i16.high", loc, reg, 0);
+        self->emit(sign_rule[narrow], loc, reg, 0);
+    }
+
+    void spill_argument(source::Location loc, unsigned reg, unsigned offset, types::Type type,
+                        types::ArgumentType narrow)
+    {
+        unsigned size = self->target->packed_arguments ? packed_scalar_size(type, narrow) : 8;
+        if (size == 8) {
+            self->stack_store(loc, reg, offset, 0);
+        } else {
+            unsigned address = self->target->scratch[2];
+            self->stack_address(loc, address, offset);
+            self->emit(size == 4 ? "mem.store.i32" : size == 2 ? "mem.store.i16" : "mem.store.i8",
+                       loc, reg, address);
+        }
+    }
+
+    void load_argument(source::Location loc, unsigned reg, unsigned offset, types::Type type,
+                       types::ArgumentType narrow)
+    {
+        static const char *const rule[] = {"mem.load.i32", "mem.load.i8s", "mem.load.i8u",
+                                           "mem.load.i16s", "mem.load.i16u"};
+        if (!self->target->packed_arguments || (type != types::I32 && narrow == types::ARG_DEFAULT)) {
+            self->stack_load(loc, reg, offset);
+        } else {
+            self->stack_address(loc, reg, offset);
+            self->emit(rule[narrow], loc, reg, reg);
+        }
+    }
+
     void call(const types::Operation *op, const types::Module *module)
     {
         const types::Target *target = self->target;
@@ -383,20 +445,23 @@ impl Emitter {
             ArgumentPlacement place = layout.arg[a];
             unsigned i;
             if (b.size) {
-                self->copy_argument(&op->args[a], b, layout.copies[a]);
-                if (target->aggregate_stack && !place.registers)
+                self->copy_argument(&op->args[a], b, layout.copies[a], !target->packed_arguments || !place.stack_copy);
+                if (place.stack_copy)
                     continue;
             }
             for (i = 0; i < place.words; ++i) {
                 unsigned reg = i < place.registers ? target->args[place.reg + i] : target->scratch[0];
-                if (!b.size)
+                if (!b.size) {
                     self->read_value(&op->args[a], reg);
-                else if (place.indirect)
+                    if (target->packed_arguments && i < place.registers)
+                        self->narrow_argument(op->loc, reg, layout.narrow[a]);
+                } else if (place.indirect)
                     self->stack_address(op->loc, reg, layout.copies[a]);
                 else
                     self->stack_load(op->loc, reg, layout.copies[a] + i * 8);
                 if (i >= place.registers)
-                    self->stack_store(op->loc, reg, place.stack + (i - place.registers) * 8, 0);
+                    self->spill_argument(op->loc, reg, place.stack + (i - place.registers) * 8,
+                                         layout.type[a], layout.narrow[a]);
             }
         }
         if (op->kind == types::ICALL) {
@@ -436,7 +501,7 @@ impl Emitter {
                 self->stack_load(op->loc, t->result, self->return_slot);
         } else {
             unsigned i;
-            self->copy_argument(&op->args[0], layout, self->return_slot);
+            self->copy_argument(&op->args[0], layout, self->return_slot, 1);
             for (i = 0; i < align_up(layout.size, 8) / 8; ++i)
                 self->stack_load(op->loc, result_register(t, op->loc, i), self->return_slot + i * 8);
         }
@@ -553,10 +618,10 @@ impl Emitter {
         }
         for (a = 0; a < f->argc; ++a) {
             types::Byval b = f->def[a].byval;
-            ArgumentPlacement place = argument_place(t, b, &reg, &stack);
+            ArgumentPlacement place = argument_place(t, b, f->def[a].type, f->def[a].narrow, &reg, &stack);
             int direct = b.size && !place.indirect;
             unsigned i;
-            if (b.size && t->aggregate_stack && !place.registers) {
+            if (place.stack_copy) {
                 unsigned pointer = t->scratch[0];
                 self->stack_address(f->loc, pointer, stack_base + place.stack);
                 self->stack_store(f->loc, pointer, self->slot(a), 0);
@@ -565,7 +630,8 @@ impl Emitter {
             for (i = 0; i < place.words; ++i) {
                 unsigned value = i < place.registers ? t->args[place.reg + i] : t->scratch[0];
                 if (i >= place.registers)
-                    self->stack_load(f->loc, value, stack_base + place.stack + (i - place.registers) * 8);
+                    self->load_argument(f->loc, value, stack_base + place.stack + (i - place.registers) * 8,
+                                        f->def[a].type, f->def[a].narrow);
                 if (!b.size)
                     self->canonical_i32(f->loc, value, f->def[a].type);
                 self->stack_store(f->loc, value, direct ? self->parameters[a] + i * 8 : self->slot(a), 0);
@@ -601,7 +667,13 @@ impl Emitter {
             if (size > self->reserve)
                 self->reserve = size;
         }
-        self->frame = self->slot(f->definitions) + 8 * self->save_link;
+        self->link_slot = self->slot(f->definitions);
+        self->frame = self->link_slot + 8 * self->save_link;
+        if (self->save_link && t->frame_register < 64) {
+            self->frame_record = align_up(self->link_slot, 16);
+            self->link_slot = self->frame_record + 8;
+            self->frame = self->frame_record + 16;
+        }
         if (t->save_scratch) {
             self->scratch_slot = self->frame;
             self->frame += 8;
@@ -630,8 +702,13 @@ impl Emitter {
         self->frame = align_up(self->frame + t->stack_return, t->alignment) - t->stack_return;
         if (self->frame)
             self->adjust_stack(f->loc, -(types::int64_t)self->frame);
-        if (self->save_link)
-            self->stack_store(f->loc, t->link, self->slot(f->definitions), 0);
+        if (self->save_link) {
+            self->stack_store(f->loc, t->link, self->link_slot, 0);
+            if (t->frame_register < 64) {
+                self->stack_store(f->loc, t->frame_register, self->frame_record, 0);
+                self->stack_address(f->loc, t->frame_register, self->frame_record);
+            }
+        }
         if (t->save_scratch)
             self->stack_store(f->loc, t->scratch[2], self->scratch_slot, 0);
         self->incoming_parameters();
@@ -654,8 +731,11 @@ impl Emitter {
                     self->return_value(op);
                     if (t->save_scratch)
                         self->stack_load(op->loc, t->scratch[2], self->scratch_slot);
-                    if (self->save_link)
-                        self->stack_load(op->loc, t->link, self->slot(f->definitions));
+                    if (self->save_link) {
+                        self->stack_load(op->loc, t->link, self->link_slot);
+                        if (t->frame_register < 64)
+                            self->stack_load(op->loc, t->frame_register, self->frame_record);
+                    }
                     if (self->frame)
                         self->adjust_stack(op->loc, self->frame);
                     self->emit("return", op->loc, 0, 0);
@@ -915,7 +995,7 @@ extern "C" void code_add_data_fixup(types::Code *code, const types::Target *targ
     const unsigned char zero[8] = {0};
     types::Data *data = &code->data[fix.storage];
     unsigned i;
-    if (!target->absolute_reloc)
+    if (!target->absolute_reloc_supported)
         abi::fail(fix.loc, "target lacks an absolute data relocation", target->name);
     if (fix.storage == types::BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
         abi::fail(fix.loc, "absolute data relocation exceeds section size", 0);

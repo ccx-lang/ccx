@@ -91,28 +91,36 @@ export typedef struct {
     RuleStep steps[MAX_RULE_STEPS];
 } Rule;
 
+export typedef enum { OBJECT_ELF, OBJECT_MACHO } ObjectFormat;
+export enum { DIGEST_SIZE = 32 };
+
 export typedef struct {
     char name[NAME_SIZE];
     char os[NAME_SIZE], arch[NAME_SIZE], abi[NAME_SIZE];
-    unsigned machine, flags, call_reloc, short_call_reloc, text_align;
+    ObjectFormat format;
+    unsigned machine, flags, min_os, call_reloc, short_call_reloc, text_align;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
+    int absolute_reloc_supported;
     unsigned call_field, address_field;
     int page_address, rip_address, pc_end;
-    unsigned stack, alignment, stack_return, result, second_result, indirect_result, link, scratch[3];
+    unsigned stack, alignment, stack_return, frame_register, result, second_result, indirect_result, link, scratch[3];
     unsigned aggregate_words;
     int aggregate_full, aggregate_stack, return_pointer, normalize_i32, save_scratch, syscall_stack;
     int branch_flags, unaligned_memory;
+    int packed_arguments;
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
     unsigned instruction_count, rule_count, syscall_count;
     char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
     unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
+    unsigned char rule_source[DIGEST_SIZE];
     Instruction instructions[MAX_INSNS];
     Rule rules[MAX_RULES];
 } Target;
 
 export typedef enum { I32, I64, PTR, VOID } Type;
+export typedef enum { ARG_DEFAULT, ARG_I8S, ARG_I8U, ARG_I16S, ARG_I16U } ArgumentType;
 export typedef enum {
     BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS,
     UNREACHABLE, PTRDIFF
@@ -146,6 +154,7 @@ export typedef struct {
     Value callee, destination;
     Byval return_layout;
     Type arg_types[MAX_ARGS];
+    ArgumentType arg_narrow[MAX_ARGS];
     Byval arg_byval[MAX_ARGS];
     Value args[MAX_ARGS];
     Edge edges[2];
@@ -157,6 +166,7 @@ export typedef struct {
     Type type;
     int block, order;
     Byval byval;
+    ArgumentType narrow;
 } Definition;
 
 export typedef struct {
@@ -247,10 +257,7 @@ export typedef struct {
     const char *path;
     unsigned char *bytes;
     size_t size;
-} ElfImage;
-
-
-export enum { DIGEST_SIZE = 32 };
+} ObjectImage;
 
 export typedef struct {
     uint32_t state[8];

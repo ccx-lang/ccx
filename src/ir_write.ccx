@@ -72,6 +72,15 @@ impl Text {
         self->append(")");
     }
 
+    void argument_type(types::Type type, types::Byval byval, types::ArgumentType narrow)
+    {
+        static const char *const names[] = {"", "i8s", "i8u", "i16s", "i16u"};
+        if (narrow == types::ARG_DEFAULT)
+            self->param_type(type, byval);
+        else
+            self->append(names[narrow]);
+    }
+
     void params(const types::Definition *defs, unsigned count)
     {
         unsigned i;
@@ -82,7 +91,7 @@ impl Text {
             self->append("%");
             self->append(defs[i].name);
             self->append(": ");
-            self->param_type(defs[i].type, defs[i].byval);
+            self->argument_type(defs[i].type, defs[i].byval, defs[i].narrow);
         }
         self->append(")");
     }
@@ -154,7 +163,7 @@ impl Text {
             for (i = 0; i < op->argc; ++i) {
                 if (i)
                     self->append(", ");
-                self->param_type(op->arg_types[i], op->arg_byval[i]);
+                self->argument_type(op->arg_types[i], op->arg_byval[i], op->arg_narrow[i]);
                 self->append(" ");
                 self->value(&op->args[i]);
             }

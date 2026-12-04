@@ -1,0 +1,270 @@
+module ccx.macho;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+
+enum {
+    MACH_TEXT, MACH_CONST, MACH_DATA, MACH_BSS, MACH_SECTION_COUNT,
+    MACH_HEADER = 32, SEGMENT_COMMAND = 72, SECTION_RECORD = 80,
+    BUILD_VERSION_COMMAND = 24, SYMTAB_COMMAND = 24, DYSYMTAB_COMMAND = 80,
+    SYMBOL_RECORD = 16, RELOCATION_RECORD = 8,
+    MH_OBJECT = 1, LC_SEGMENT_64 = 0x19, LC_BUILD_VERSION = 0x32, LC_SYMTAB = 2, LC_DYSYMTAB = 0xb,
+    N_SECT = 0xe, N_EXT = 1, S_ZEROFILL = 1
+};
+static const unsigned section_instructions = 0x80000400U;
+
+typedef struct {
+    types::size_t address, size, relocations;
+    unsigned alignment, count;
+} MachSection;
+
+typedef struct {
+    unsigned functions[types::MAX_FUNCS], globals[types::MAX_GLOBALS];
+    unsigned locals, defined, count;
+    types::size_t strings;
+} MachSymbols;
+
+static types::size_t align_to(types::size_t value, unsigned alignment)
+{
+    return (value + alignment - 1) & ~((types::size_t)alignment - 1);
+}
+
+static unsigned storage_section(types::Storage storage)
+{
+    if (storage == types::RODATA)
+        return MACH_CONST;
+    if (storage == types::BSS)
+        return MACH_BSS;
+    return MACH_DATA;
+}
+
+static unsigned symbol_group(int internal, int declared)
+{
+    if (internal)
+        return 0;
+    return declared ? 2 : 1;
+}
+
+static void plan_symbols(MachSymbols *plan, const types::Module *module, const types::Code *code)
+{
+    unsigned char function_used[types::MAX_FUNCS] = {0}, global_used[types::MAX_GLOBALS] = {0};
+    unsigned i, group;
+    for (i = 0; i < code->fix_count; ++i) {
+        const types::Fixup *fix = &code->fixups[i];
+        if (fix->kind == types::FIX_OBJECT)
+            global_used[fix->target] = 1;
+        else
+            function_used[fix->target] = 1;
+    }
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        if (fix->function)
+            function_used[fix->target] = 1;
+        else
+            global_used[fix->target] = 1;
+    }
+    plan->strings = 1;
+    for (group = 0; group < 3; ++group) {
+        for (i = 0; i < module->count; ++i) {
+            const types::Function *f = &module->functions[i];
+            if (symbol_group(f->internal, f->declared) == group && (!f->declared || function_used[i])) {
+                plan->functions[i] = ++plan->count;
+                plan->strings += abi::strlen(f->name) + 2;
+            }
+        }
+        for (i = 0; i < module->global_count; ++i) {
+            const types::Global *g = &module->globals[i];
+            if (symbol_group(g->internal, g->declared) == group && (!g->declared || global_used[i])) {
+                plan->globals[i] = ++plan->count;
+                plan->strings += abi::strlen(g->name) + 2;
+            }
+        }
+        if (group == 0)
+            plan->locals = plan->count;
+        if (group == 1)
+            plan->defined = plan->count;
+    }
+}
+
+static void section_record(unsigned char *out, const MachSection *section, unsigned index,
+                           types::size_t data)
+{
+    static const char *const names[] = {"__text", "__const", "__data", "__bss"};
+    const char *segment = index == MACH_TEXT ? "__TEXT" : "__DATA";
+    unsigned alignment = section->alignment, power = 0;
+    unsigned flags = index == MACH_TEXT ? section_instructions : 0;
+    if (index == MACH_CONST)
+        segment = section->count ? "__DATA_CONST" : "__TEXT";
+    if (index == MACH_BSS)
+        flags = S_ZEROFILL;
+    while (alignment > 1) {
+        ++power;
+        alignment >>= 1;
+    }
+    abi::strcpy((char *)out, names[index]);
+    abi::strcpy((char *)out + 16, segment);
+    abi::put_le(out + 32, section->address, 8);
+    abi::put_le(out + 40, section->size, 8);
+    abi::put_le(out + 48, index == MACH_BSS ? 0 : data + section->address, 4);
+    abi::put_le(out + 52, power, 4);
+    abi::put_le(out + 56, section->count ? section->relocations : 0, 4);
+    abi::put_le(out + 60, section->count, 4);
+    abi::put_le(out + 64, flags, 4);
+}
+
+static void symbol_record(unsigned char *out, char *strings, types::size_t *cursor,
+                          const char *name, unsigned section, int internal, types::size_t address)
+{
+    char *string = strings + *cursor;
+    abi::put_le(out, *cursor, 4);
+    out[4] = (section ? N_SECT : 0) | (internal ? 0 : N_EXT);
+    out[5] = section;
+    abi::put_le(out + 8, address, 8);
+    string[0] = '_';
+    abi::strcpy(string + 1, name);
+    *cursor += abi::strlen(name) + 2;
+}
+
+static void relocation(unsigned char *out, types::size_t offset, unsigned symbol,
+                       unsigned kind, unsigned width, int relative)
+{
+    abi::put_le(out, offset, 4);
+    abi::put_le(out + 4, (symbol - 1) | ((unsigned)relative << 24) |
+                       (width << 25) | (1u << 27) | (kind << 28), 4);
+}
+
+static void write_relocations(unsigned char *image, const types::Target *target, const types::Code *code,
+                              const MachSection sections[MACH_SECTION_COUNT], const MachSymbols *symbols)
+{
+    types::size_t cursor[MACH_SECTION_COUNT];
+    unsigned i;
+    for (i = 0; i < MACH_SECTION_COUNT; ++i)
+        cursor[i] = sections[i].relocations + sections[i].count * RELOCATION_RECORD;
+    for (i = 0; i < code->fix_count; ++i) {
+        const types::Fixup *fix = &code->fixups[i];
+        unsigned symbol = fix->kind == types::FIX_OBJECT ? symbols->globals[fix->target] : symbols->functions[fix->target];
+        if (fix->kind == types::FIX_CALL) {
+            cursor[MACH_TEXT] -= RELOCATION_RECORD;
+            relocation(image + cursor[MACH_TEXT], fix->offset, symbol, target->call_reloc, 2, 1);
+        } else {
+            cursor[MACH_TEXT] -= RELOCATION_RECORD;
+            relocation(image + cursor[MACH_TEXT], fix->offset, symbol, target->addr_hi_reloc, 2, 1);
+            cursor[MACH_TEXT] -= RELOCATION_RECORD;
+            relocation(image + cursor[MACH_TEXT], fix->offset + 4, symbol, target->addr_lo_reloc, 2, 0);
+        }
+    }
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        unsigned section = storage_section(fix->storage);
+        unsigned symbol = fix->function ? symbols->functions[fix->target] : symbols->globals[fix->target];
+        cursor[section] -= RELOCATION_RECORD;
+        relocation(image + cursor[section], fix->offset, symbol, target->absolute_reloc, 3, 0);
+    }
+}
+
+extern "C" unsigned char *macho_object(const types::Target *target, const types::Module *module,
+                                       const types::Code *code, types::size_t *size)
+{
+    MachSection sections[MACH_SECTION_COUNT] = {0};
+    MachSymbols symbols = {0};
+    unsigned i, alignment = 1;
+    const unsigned segment_size = SEGMENT_COMMAND + MACH_SECTION_COUNT * SECTION_RECORD;
+    const unsigned commands = segment_size + BUILD_VERSION_COMMAND + SYMTAB_COMMAND + DYSYMTAB_COMMAND;
+    types::size_t data, end = 0, symtab, strtab, strings, cursor = 1;
+    unsigned char *image, *out;
+    sections[MACH_TEXT].size = code->size;
+    sections[MACH_TEXT].alignment = target->text_align;
+    for (i = 0; i < types::STORAGE_COUNT; ++i) {
+        const types::Data *entry = &code->data[i];
+        MachSection *section = &sections[storage_section((types::Storage)i)];
+        section->size = entry->size;
+        section->alignment = entry->alignment ? entry->alignment : 1;
+    }
+    for (i = 0; i < MACH_SECTION_COUNT; ++i) {
+        MachSection *section = &sections[i];
+        section->address = align_to(end, section->alignment);
+        end = section->address + section->size;
+        if (alignment < section->alignment)
+            alignment = section->alignment;
+    }
+
+    for (i = 0; i < code->fix_count; ++i)
+        sections[MACH_TEXT].count += code->fixups[i].kind == types::FIX_CALL ? 1 : 2;
+    for (i = 0; i < code->data_fix_count; ++i)
+        ++sections[storage_section(code->data_fixups[i].storage)].count;
+    data = align_to(MACH_HEADER + commands, alignment);
+    symtab = align_to(data + sections[MACH_DATA].address + sections[MACH_DATA].size, 8);
+    for (i = 0; i < MACH_SECTION_COUNT; ++i) {
+        sections[i].relocations = symtab;
+        symtab += sections[i].count * RELOCATION_RECORD;
+    }
+    plan_symbols(&symbols, module, code);
+    strtab = symtab + symbols.count * SYMBOL_RECORD;
+    strings = align_to(symbols.strings, 4);
+    *size = strtab + strings;
+    image = abi::host_resize(0, *size);
+    abi::memset(image, 0, *size);
+
+    abi::put_le(image, 0xfeedfacfU, 4);
+    abi::put_le(image + 4, target->machine, 4);
+    abi::put_le(image + 8, target->flags, 4);
+    abi::put_le(image + 12, MH_OBJECT, 4);
+    abi::put_le(image + 16, 4, 4);
+    abi::put_le(image + 20, commands, 4);
+    out = image + MACH_HEADER;
+    abi::put_le(out, LC_SEGMENT_64, 4);
+    abi::put_le(out + 4, segment_size, 4);
+    abi::put_le(out + 32, end, 8);
+    abi::put_le(out + 40, data, 8);
+    abi::put_le(out + 48, sections[MACH_DATA].address + sections[MACH_DATA].size, 8);
+    abi::put_le(out + 56, 7, 4);
+    abi::put_le(out + 60, 7, 4);
+    abi::put_le(out + 64, MACH_SECTION_COUNT, 4);
+    for (i = 0; i < MACH_SECTION_COUNT; ++i)
+        section_record(out + SEGMENT_COMMAND + i * SECTION_RECORD, &sections[i], i, data);
+
+    out += segment_size;
+    abi::put_le(out, LC_BUILD_VERSION, 4);
+    abi::put_le(out + 4, BUILD_VERSION_COMMAND, 4);
+    abi::put_le(out + 8, 1, 4); /* PLATFORM_MACOS */
+    abi::put_le(out + 12, target->min_os, 4);
+    out += BUILD_VERSION_COMMAND;
+    abi::put_le(out, LC_SYMTAB, 4);
+    abi::put_le(out + 4, SYMTAB_COMMAND, 4);
+    abi::put_le(out + 8, symtab, 4);
+    abi::put_le(out + 12, symbols.count, 4);
+    abi::put_le(out + 16, strtab, 4);
+    abi::put_le(out + 20, strings, 4);
+    out += SYMTAB_COMMAND;
+    abi::put_le(out, LC_DYSYMTAB, 4);
+    abi::put_le(out + 4, DYSYMTAB_COMMAND, 4);
+    abi::put_le(out + 12, symbols.locals, 4);
+    abi::put_le(out + 16, symbols.locals, 4);
+    abi::put_le(out + 20, symbols.defined - symbols.locals, 4);
+    abi::put_le(out + 24, symbols.defined, 4);
+    abi::put_le(out + 28, symbols.count - symbols.defined, 4);
+
+    abi::memcpy(image + data, code->bytes, code->size);
+    for (i = 0; i < types::BSS; ++i)
+        if (code->data[i].size)
+            abi::memcpy(image + data + sections[storage_section((types::Storage)i)].address,
+                        code->data[i].bytes, code->data[i].size);
+    for (i = 0; i < module->count; ++i) {
+        const types::Function *f = &module->functions[i];
+        unsigned id = symbols.functions[i];
+        if (id)
+            symbol_record(image + symtab + (id - 1) * SYMBOL_RECORD, (char *)image + strtab,
+                          &cursor, f->name, f->declared ? 0 : MACH_TEXT + 1, f->internal, f->offset);
+    }
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        unsigned id = symbols.globals[i], section = storage_section(g->storage);
+        if (id)
+            symbol_record(image + symtab + (id - 1) * SYMBOL_RECORD, (char *)image + strtab,
+                          &cursor, g->name, g->declared ? 0 : section + 1, g->internal,
+                          g->declared ? 0 : sections[section].address + g->offset);
+    }
+    write_relocations(image, target, code, sections, &symbols);
+    return image;
+}

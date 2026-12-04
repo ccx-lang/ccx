@@ -530,6 +530,19 @@ static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::L
     return lower_type(c, t, loc);
 }
 
+static types::ArgumentType argument_type(Frontend *c, CType t)
+{
+    if (!c->target->packed_arguments)
+        return types::ARG_DEFAULT;
+    if (character_type(c, t) || kind(c, t) == C_BOOL)
+        return character_signed(c, t) ? types::ARG_I8S : types::ARG_I8U;
+    if (kind(c, t) == C_SHORT)
+        return types::ARG_I16S;
+    if (kind(c, t) == C_USHORT)
+        return types::ARG_I16U;
+    return types::ARG_DEFAULT;
+}
+
 static int add_function(Frontend *c, source::Location loc, const char *symbol, const Prototype *sig)
 {
     types::Function *f;
@@ -562,6 +575,7 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
         numbered(id_name, 'a', a);
         index = abi::ir_define(f, loc, id_name, t, -1, -1);
         f->def[index].byval = b;
+        f->def[index].narrow = argument_type(c, sig->args[a]);
     }
     return id;
 }
@@ -1320,8 +1334,10 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     op->argc = a;
     if (callee) {
         op->callee = *callee;
-        for (a = 0; a < sig->argc; ++a)
+        for (a = 0; a < sig->argc; ++a) {
             op->arg_types[a] = abi_type(c, sig->args[a], &op->arg_byval[a], loc);
+            op->arg_narrow[a] = argument_type(c, sig->args[a]);
+        }
     } else {
         abi::strcpy(op->name, symbol);
     }

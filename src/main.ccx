@@ -127,6 +127,7 @@ int main(int argc, char **argv)
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
         choose_target(target_id, target_path);
+        abi::object_check_executable(&target, (source::Location){input, 1, 1});
         abi::elf_link(&target, &module, &code, inputs, count);
         abi::elf_write(out, &target, &module, &code, 1);
         abi::ir_free_module(&module);
@@ -139,6 +140,8 @@ int main(int argc, char **argv)
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
         c_source.text = abi::host_read(input);
         abi::c_parser_init(&p, input, &c_source);
+        if (exe)
+            abi::object_check_executable(&target, (source::Location){input, 1, 1});
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
         abi::c_parse_covered(&module, &target, &p, coverage_map ? &coverage : 0);
@@ -150,6 +153,8 @@ int main(int argc, char **argv)
         if (target_id && abi::strcmp(module.target, target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", target_id);
         choose_target(module.target, target_path);
+        if (exe)
+            abi::object_check_executable(&target, (source::Location){input, 1, 1});
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);
@@ -168,7 +173,7 @@ int main(int argc, char **argv)
         if (!abi::strcmp(format, "bin"))
             abi::host_write(out, code.bytes, code.size, 0);
         else
-            abi::elf_write(out, &target, &module, &code, exe);
+            abi::object_write(out, &target, &module, &code, exe);
     }
     abi::ir_free_module(&module);
     abi::code_reset(&code);

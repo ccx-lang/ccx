@@ -109,7 +109,7 @@ IR 基础指令集包括整数运算与转换、对象地址与字节偏移、�
 | ISA | 寄存器、寄存器类、重叠与子寄存器写入效果、状态位、特性、立即数约束和指令编码。 |
 | 选指与合法化 | 带类型的 IR 匹配、操作数绑定、优先级、特性检查、合法化展开，以及机器操作的寄存器约束。 |
 | ABI | 整数和指针布局、聚合传递与返回分类、参数和返回位置、栈对齐及寄存器保存规则。 |
-| 重定位与对象 | ELF 机器号、标记与属性，重定位号、表达式、PC 基准、缩放、范围检查、位域写回及配对规则。 |
+| 重定位与对象 | ELF 或 Mach-O 的机器号及格式属性，重定位号、表达式、PC 基准、缩放、范围检查、位域写回及配对规则。 |
 | 平台 | 进程入口、Linux 系统调用寄存器及编号、程序装载约定、启动序列与运行时对象。 |
 
 以下片段定义一条 RV64IM 指令及其用途。RV64 的 `addiw` 进行低 32 位加法并将结果符号扩展到 64 位，这里实现的是 IR 的 i32 环绕加法。后续转成 i64 时，按 IR 的扩展语义生成相应操作。[RISC-V RV64I 规范](https://docs.riscv.org/reference/isa/unpriv/rv64.html)
@@ -158,6 +158,10 @@ isa rv64im schema 1 {
 第一版支持自产对象的多文件静态链接，处理全局和局部符号、未定义或重复定义、对齐、代码与只读数据、可写数据和 BSS。各目标实现 ELF 重定位和代码模型，例如 RISC-V PC 相对 HI/LO 配对、AArch64 页相对地址与页内偏移、x86-64 PC 相对位移及其加数。另可提供裸二进制输出，要求指定装载地址并在链接后解析全部重定位。动态加载、共享库、PIE、TLS、归档与通用外部对象互操作后续逐项增加。对不支持的对象特性给出明确错误。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
+
+目标描述用 `elf` 或 `macho` 声明对象格式。`macho` 记录 CPU 类型、子类型和部署版本。`rules.from 目标ID;` 从仓库的 `targets/` 读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
+
+`--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数使用自然宽度和对齐。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、紧凑栈参数、间接调用及聚合返回。[对象与 ABI 回归](tests/macho.sh)
 
 ## 零依赖与自举
 

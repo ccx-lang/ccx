@@ -772,7 +772,7 @@ static HostText coverage_mapping(types::Coverage *coverage)
     return map;
 }
 
-static types::ElfImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
+static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
                                        const types::Coverage *coverage, const HostText *map)
 {
     const char path[] = "<coverage runtime>";
@@ -800,7 +800,7 @@ static types::ElfImage coverage_runtime(const types::Target *target, types::Modu
     unsigned char header[8 + types::DIGEST_SIZE];
     HostText text = {0};
     types::CSource source = {0};
-    types::ElfImage image = {"<coverage runtime>", 0, 0};
+    types::ObjectImage image = {"<coverage runtime>", 0, 0};
     types::Parser parser;
     unsigned i = 0;
     int write_nr;
@@ -849,7 +849,7 @@ static types::ElfImage coverage_runtime(const types::Target *target, types::Modu
 }
 
 static void coverage_link(const char *output, const char *map_path, const types::Target *target, types::Module *module,
-                          types::Code *code, types::ElfImage *objects, unsigned count, types::Coverage *coverage)
+                          types::Code *code, types::ObjectImage *objects, unsigned count, types::Coverage *coverage)
 {
     HostText map = coverage_mapping(coverage);
     objects[count] = coverage_runtime(target, module, code, coverage, &map);
@@ -864,7 +864,7 @@ static void coverage_link(const char *output, const char *map_path, const types:
 extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
                      types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path)
 {
-    types::ElfImage objects[2] = {{source_path, 0, 0}};
+    types::ObjectImage objects[2] = {{source_path, 0, 0}};
     coverage_entry(coverage, module);
     abi::compile(code, module, target, 0, 1);
     objects[0].bytes = abi::elf_image(target, module, code, 0, &objects[0].size);
@@ -874,9 +874,11 @@ extern "C" void coverage_executable(const char *output, const char *map, const t
     abi::host_resize(objects[0].bytes, 0);
 }
 
-static void open_cache(types::ModuleCache *cache, const types::BuildOptions *options, const char *description)
+static void open_cache(types::ModuleCache *cache, const types::BuildOptions *options, const char *description,
+                       const types::Target *target)
 {
     types::size_t size;
+    types::Digest digest;
     unsigned char *program;
     if (!options->cache_directory)
         return;
@@ -885,7 +887,10 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
         return;
     digest_bytes(cache->compiler, program, size);
     abi::host_resize(program, 0);
-    digest_bytes(cache->target, description, abi::strlen(description));
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, description, abi::strlen(description));
+    abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);
     cache->directory = options->cache_directory;
 }
@@ -985,7 +990,7 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
 }
 
 static void store_cached_module(const types::ModuleCache *cache, const types::SourceModule *unit,
-                                const types::ElfImage *object)
+                                const types::ObjectImage *object)
 {
     types::size_t object_size = object ? object->size : 0;
     types::size_t payload = object_size + unit->interface_size;
@@ -1008,7 +1013,7 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
 impl ModuleBuild {
     unsigned emit_objects(const types::Module *ir,
                           const types::ModuleOwnership *owners, types::Code *code,
-                                        types::ElfImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
+                                        types::ObjectImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
     {
         types::Module *view = abi::host_resize(0, sizeof *view);
         unsigned unit, count = 0;
@@ -1017,7 +1022,7 @@ impl ModuleBuild {
         view->relocations = ir->relocation_count
             ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
         for (unit = 0; unit < self->count; ++unit) {
-            types::ElfImage *object = &objects[count];
+            types::ObjectImage *object = &objects[count];
             types::SourceModule *module = self->order[unit];
             if (module->artifact) {
                 if (module->object_size) {
@@ -1036,7 +1041,7 @@ impl ModuleBuild {
                     abi::compile(code, view, self->target, 0, 1);
                     name_object_locals(view);
                     object->path = module->path;
-                    object->bytes = abi::elf_image(self->target, view, code, 0, &object->size);
+                    object->bytes = abi::object_image(self->target, view, code, 0, &object->size);
                     abi::code_reset(code);
                     ++count;
                     ++stats->generated;
@@ -1057,7 +1062,7 @@ impl ModuleBuild {
 }
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
-                                types::ElfImage *objects, types::BuildFormat format, const char *output,
+                                types::ObjectImage *objects, types::BuildFormat format, const char *output,
                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage)
 {
     types::SourceModule *entry = 0;
@@ -1120,7 +1125,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     } else if (format == types::BUILD_OBJECT) {
         abi::compile(code, ir, t, 0, 1);
         objects[0].path = build.order[0]->path;
-        objects[0].bytes = abi::elf_image(t, ir, code, 0, &objects[0].size);
+        objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
         abi::code_reset(code);
         object_count = 1;
     } else {
@@ -1141,7 +1146,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
     Manifest config = {0};
-    types::ElfImage objects[2 * types::MAX_FUNCS + 1];
+    types::ObjectImage objects[2 * types::MAX_FUNCS + 1];
     types::Parser p;
     types::ModuleCache cache = {0};
     types::Coverage coverage = {0};
@@ -1175,13 +1180,15 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    if (format == types::BUILD_EXECUTABLE)
+        abi::object_check_executable(t, (source::Location){target_path, 1, 1});
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
-        open_cache(&cache, options, description);
+        open_cache(&cache, options, description, t);
     abi::host_resize(description, 0);
     if (format != types::BUILD_EXECUTABLE) {
-        types::ElfImage object;
+        types::ObjectImage object;
         if (!config.module_count || config.source_count)
             abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
         compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0);
@@ -1195,7 +1202,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
     for (i = 0; i < config.source_count; ++i) {
         types::CSource source = {0};
-        types::ElfImage *object = &objects[i];
+        types::ObjectImage *object = &objects[i];
         object->path = config.sources[i];
         source.text = abi::host_read(object->path);
         abi::c_parser_init(&p, object->path, &source);
@@ -1204,7 +1211,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         if (profile)
             coverage_entry(profile, m);
         abi::compile(code, m, t, 0, 1);
-        object->bytes = abi::elf_image(t, m, code, 0, &object->size);
+        object->bytes = abi::object_image(t, m, code, 0, &object->size);
         abi::code_reset(code);
         abi::ir_free_module(m);
         abi::host_resize(source.text, 0);

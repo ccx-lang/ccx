@@ -206,7 +206,8 @@ static void validate_rules(const types::Target *t, source::Location loc)
     unsigned i;
     for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
         const types::Rule *rule = abi::target_rule(t, required[i].name);
-        if (t->rip_address && !abi::strcmp(required[i].name, "addr.low"))
+        if ((t->rip_address && !abi::strcmp(required[i].name, "addr.low")) ||
+            (t->format == types::OBJECT_MACHO && !abi::strncmp(required[i].name, "exit", 4)))
             continue;
         if (!rule)
             abi::fail(loc, "missing backend rule", required[i].name);
@@ -257,10 +258,44 @@ static void validate_rules(const types::Target *t, source::Location loc)
     }
 }
 
-extern "C" void target_parse(types::Target *t, types::Parser *p)
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source);
+
+static void import_rules(types::Target *t, types::Parser *p)
+{
+    char id[types::NAME_SIZE], path[sizeof "targets/" + types::NAME_SIZE + sizeof ".target"];
+    source::Location loc = p->loc;
+    types::Target *base = abi::host_resize(0, sizeof *base);
+    types::Parser input;
+    types::Digest digest;
+    char *text;
+    abi::name(p, id);
+    abi::expect(p, ";");
+    if (abi::strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != abi::strlen(id))
+        abi::fail(loc, "invalid source target ID for machine rules", id);
+    abi::strcpy(path, "targets/");
+    abi::strcat(path, id);
+    abi::strcat(path, ".target");
+    text = abi::host_read(path);
+    abi::memset(base, 0, sizeof *base);
+    abi::parser_init(&input, path, text);
+    parse_target(base, &input, 0);
+    if (abi::strcmp(base->name, id) || !t->arch[0] || abi::strcmp(base->arch, t->arch))
+        abi::fail(loc, "source target for machine rules has a different identity or architecture", id);
+    t->instruction_count = base->instruction_count;
+    t->rule_count = base->rule_count;
+    abi::memcpy(t->instructions, base->instructions, sizeof t->instructions);
+    abi::memcpy(t->rules, base->rules, sizeof t->rules);
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, text, abi::strlen(text));
+    abi::digest_finish(&digest, t->rule_source);
+    abi::host_resize(text, 0);
+    abi::host_resize(base, 0);
+}
+
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source)
 {
     unsigned i;
-    types::uint64_t regs = 0;
+    types::uint64_t regs = 0, reserved;
     source::Location loc = p->loc;
     abi::expect(p, "target");
     abi::name(p, t->name);
@@ -275,9 +310,25 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         abi::name(p, t->abi);
         abi::expect(p, ";");
     }
-    abi::expect(p, "elf");
-    t->machine = abi::bounded(p, 65535U);
-    t->flags = abi::bounded(p, 4294967295U);
+    if (abi::take(p, "macho")) {
+        unsigned major, minor, patch;
+        t->format = types::OBJECT_MACHO;
+        t->machine = abi::bounded(p, 4294967295U);
+        t->flags = abi::bounded(p, 4294967295U);
+        major = abi::bounded(p, 65535);
+        minor = abi::bounded(p, 255);
+        patch = abi::bounded(p, 255);
+        t->min_os = (major << 16) | (minor << 8) | patch;
+        if (abi::strcmp(t->os, "macos") || abi::strcmp(t->arch, "aarch64") ||
+            t->machine != 0x0100000c || major < 11)
+            abi::fail(loc, "Mach-O target requires ARM64 macOS 11 or later", t->name);
+    } else {
+        if (!abi::take(p, "elf"))
+            abi::fail(p->loc, "unsupported target object format", t->name);
+        t->format = types::OBJECT_ELF;
+        t->machine = abi::bounded(p, 65535U);
+        t->flags = abi::bounded(p, 4294967295U);
+    }
     abi::expect(p, ";");
     t->text_align = 4;
     if (abi::take(p, "text.align")) {
@@ -313,7 +364,8 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
     abi::expect(p, ";");
     if (abi::take(p, "reloc.absolute")) {
         t->absolute_reloc = abi::bounded(p, 4294967295U);
-        if (!t->absolute_reloc || t->absolute_reloc == t->call_reloc ||
+        t->absolute_reloc_supported = 1;
+        if ((!t->absolute_reloc && t->format == types::OBJECT_ELF) || t->absolute_reloc == t->call_reloc ||
             t->absolute_reloc == t->addr_hi_reloc || t->absolute_reloc == t->addr_lo_reloc)
             abi::fail(loc, "invalid absolute address relocation description", 0);
         abi::expect(p, ";");
@@ -377,6 +429,20 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         t->normalize_i32 = 1;
         abi::expect(p, ";");
     }
+    if (abi::take(p, "abi.packed.stack")) {
+        t->packed_arguments = 1;
+        abi::expect(p, ";");
+    }
+    t->frame_register = 64;
+    if (abi::take(p, "abi.frame")) {
+        t->frame_register = abi::bounded(p, 63);
+        abi::expect(p, ";");
+    }
+    while (abi::take(p, "abi.reserve")) {
+        unsigned reg = abi::bounded(p, 63);
+        regs |= 1UL << reg;
+        abi::expect(p, ";");
+    }
     abi::expect(p, "args");
     while (!abi::take(p, ";")) {
         if (t->argc == types::MAX_REG_ARGS)
@@ -413,22 +479,27 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         abi::expect(p, ";");
     }
 
-    regs = 1UL << t->stack;
-    if (regs & (1UL << t->link))
-        abi::fail(loc, "stack and link registers overlap", 0);
-    regs |= 1UL << t->link;
+    if (t->stack == t->link || (regs & ((1UL << t->stack) | (1UL << t->link))))
+        abi::fail(loc, "stack or link register overlaps a reserved register", 0);
+    regs |= (1UL << t->stack) | (1UL << t->link);
+    if (t->frame_register < 64) {
+        types::uint64_t bit = 1UL << t->frame_register;
+        if (regs & bit)
+            abi::fail(loc, "frame register overlaps a reserved register", 0);
+        regs |= bit;
+    }
+    reserved = regs;
     for (i = 0; i < t->argc; ++i) {
         types::uint64_t bit = 1UL << t->args[i];
         if (regs & bit)
             abi::fail(loc, "overlapping argument register", 0);
         regs |= bit;
     }
-    if (t->result == t->link || t->result == t->stack)
-        abi::fail(loc, "result register overlaps stack or link register", 0);
+    if (reserved & (1UL << t->result))
+        abi::fail(loc, "result register overlaps a reserved register", 0);
     regs |= 1UL << t->result;
     if (t->second_result < 64) {
-        if (t->second_result == t->result || t->second_result == t->link ||
-            t->second_result == t->stack)
+        if (t->second_result == t->result || (reserved & (1UL << t->second_result)))
             abi::fail(loc, "second result register overlaps a reserved register", 0);
         regs |= 1UL << t->second_result;
     }
@@ -465,12 +536,27 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         t->syscall_numbers[index] = abi::bounded(p, 2147483647);
         abi::expect(p, ";");
     }
+    if (abi::take(p, "rules.from")) {
+        if (!allow_rule_source)
+            abi::fail(p->loc, "nested source targets for machine rules are unsupported", t->name);
+        import_rules(t, p);
+    }
     while (abi::take(p, "insn"))
         parse_instruction(t, p);
     while (abi::take(p, "rule"))
         parse_rule(t, p);
     abi::expect(p, "");
+    if (t->format == types::OBJECT_MACHO &&
+        (t->call_reloc != 2 || t->addr_hi_reloc != 3 || t->addr_lo_reloc != 4 ||
+         !t->page_address || t->pc_end || t->call_field || t->address_field || t->short_call_reloc ||
+         t->addr_low_bits != 12 || !t->absolute_reloc_supported || t->absolute_reloc))
+        abi::fail(loc, "invalid ARM64 Mach-O relocation description", t->name);
     validate_rules(t, loc);
+}
+
+extern "C" void target_parse(types::Target *t, types::Parser *p)
+{
+    parse_target(t, p, 1);
 }
 
 static types::int64_t operand(const types::RuleStep *step, const types::int64_t *args, unsigned index)

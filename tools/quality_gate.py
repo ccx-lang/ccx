@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
-             ("parse", "digest", "ir_write", "target", "ir", "code", "elf", "c", "build"))
+             ("parse", "digest", "ir_write", "target", "ir", "code", "elf", "macho", "object", "c", "build"))
 HOST_RUNTIME = ROOT / "runtime/host.ccx"
 HOST_PLATFORM = ROOT / "runtime/host_platform.c"
 HOST_MODULES = (*CORE, HOST_RUNTIME, ROOT / "src/main.ccx")
@@ -385,6 +385,7 @@ def run(args, report):
           [*host_view, *flags], build_log)
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
+    command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
     native = report / "reference"
     rv = report / "rv64"
     command([clang, *WARNINGS, "tests/compile.c", "-o", native], report / "compile.log")
@@ -400,6 +401,7 @@ def run(args, report):
         candidate_output = report / "candidate-rv64"
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
+        command(["sh", "tests/macho.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
 

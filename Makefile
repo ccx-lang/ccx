@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2
 CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
-HOST_VIEWS = build/main.c build/host.c build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/c.c build/ir_write.c build/build.c build/unit.c
+HOST_VIEWS = build/main.c build/host.c build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c build/unit.c
 SOURCES = $(filter-out build/unit.c,$(HOST_VIEWS)) runtime/host_platform.c
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
@@ -50,6 +50,7 @@ build/unit: build/unit.c build/unit.c.deps.h $(CORE_SOURCES) $(addsuffix .deps.h
 check: ccx build/unit
 	./build/unit
 	sh tests/check.sh ./ccx
+	sh tests/macho.sh ./ccx
 
 quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)

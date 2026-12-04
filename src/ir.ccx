@@ -85,6 +85,19 @@ static types::Type parameter_type(types::Parser *p, types::Byval *byval)
     return types::PTR;
 }
 
+static types::Type argument_type(types::Parser *p, types::Byval *byval, types::ArgumentType *narrow)
+{
+    if (abi::take(p, "i8s"))
+        *narrow = types::ARG_I8S;
+    else if (abi::take(p, "i8u"))
+        *narrow = types::ARG_I8U;
+    else if (abi::take(p, "i16s"))
+        *narrow = types::ARG_I16S;
+    else if (abi::take(p, "i16u"))
+        *narrow = types::ARG_I16U;
+    return *narrow == types::ARG_DEFAULT ? parameter_type(p, byval) : types::I32;
+}
+
 extern "C" void ir_reserve_definitions(types::Function *f, unsigned count, source::Location loc)
 {
     if (count > types::MAX_VALUES)
@@ -114,6 +127,7 @@ extern "C" unsigned ir_define(types::Function *f, source::Location loc, const ch
     def->block = block;
     def->order = order;
     def->byval = (types::Byval){0};
+    def->narrow = types::ARG_DEFAULT;
     return index;
 }
 
@@ -129,16 +143,18 @@ static unsigned params(types::Parser *p, types::Function *f, int block)
         source::Location loc = p->loc;
         types::Type t;
         types::Byval byval = {0};
+        types::ArgumentType narrow = types::ARG_DEFAULT;
         if (count == types::MAX_ARGS)
             abi::fail(loc, "too many parameters", 0);
         abi::expect(p, "%");
         abi::name(p, id);
         abi::expect(p, ":");
-        t = parameter_type(p, &byval);
+        t = block < 0 ? argument_type(p, &byval, &narrow) : parameter_type(p, &byval);
         if (block >= 0 && byval.size)
             abi::fail(loc, "byval is only permitted on function parameters", 0);
         index = abi::ir_define(f, loc, id, t, block, -1);
         f->def[index].byval = byval;
+        f->def[index].narrow = narrow;
         count++;
     } while (abi::take(p, ","));
     abi::expect(p, ")");
@@ -248,7 +264,7 @@ static void parse_call(types::Parser *p, types::Operation *op)
                 unsigned i = op->argc;
                 if (i == types::MAX_ARGS)
                     abi::fail(p->loc, "too many indirect call arguments", 0);
-                op->arg_types[i] = parameter_type(p, &op->arg_byval[i]);
+                op->arg_types[i] = argument_type(p, &op->arg_byval[i], &op->arg_narrow[i]);
                 value(p, &op->args[i]);
                 op->argc++;
             } while (abi::take(p, ","));
