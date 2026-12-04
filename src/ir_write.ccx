@@ -3,315 +3,317 @@ module ccx.ir_write;
 import ccx.types as types;
 import ccx.abi as abi;
 
-typedef struct {
+typedef struct Text {
     char *data;
     types::size_t size, capacity;
 } Text;
 
-static void add(Text *t, const char *s)
-{
-    types::size_t n = abi::strlen(s);
-    if (n > t->capacity - t->size) {
-        types::size_t capacity = t->capacity ? t->capacity * 2 : 256;
-        if (capacity < t->size + n)
-            capacity = t->size + n;
-        t->data = abi::host_resize(t->data, capacity);
-        t->capacity = capacity;
-    }
-    abi::memcpy(t->data + t->size, s, n);
-    t->size += n;
-}
-
-static void decimal(Text *t, types::int64_t integer)
-{
-    char digits[24], *end = digits + sizeof digits;
-    types::uint64_t magnitude = integer < 0 ? 0UL - (types::uint64_t)integer : (types::uint64_t)integer;
-    *--end = 0;
-    do {
-        *--end = (char)('0' + magnitude % 10);
-        magnitude /= 10;
-    } while (magnitude);
-    if (integer < 0)
-        *--end = '-';
-    add(t, end);
-}
-
-static void value(Text *t, const types::Value *v)
-{
-    if (v->name[0]) {
-        add(t, "%");
-        add(t, v->name);
-    } else {
-        decimal(t, v->integer);
-    }
-}
-
-static void args(Text *t, const types::Value *values, unsigned count)
-{
-    unsigned i;
-    add(t, "(");
-    for (i = 0; i < count; ++i) {
-        if (i)
-            add(t, ", ");
-        value(t, &values[i]);
-    }
-    add(t, ")");
-}
-
-static void param_type(Text *t, types::Type type, types::Byval byval)
-{
-    if (!byval.size) {
-        add(t, abi::ir_type_name(type));
-        return;
-    }
-    add(t, "byval(");
-    decimal(t, byval.size);
-    add(t, ", ");
-    decimal(t, byval.alignment);
-    add(t, ")");
-}
-
-static void params(Text *t, const types::Definition *defs, unsigned count)
-{
-    unsigned i;
-    add(t, "(");
-    for (i = 0; i < count; ++i) {
-        if (i)
-            add(t, ", ");
-        add(t, "%");
-        add(t, defs[i].name);
-        add(t, ": ");
-        param_type(t, defs[i].type, defs[i].byval);
-    }
-    add(t, ")");
-}
-
-static void edge(Text *t, const types::Edge *e)
-{
-    add(t, e->label);
-    if (e->argc)
-        args(t, e->args, e->argc);
-}
-
-static void operands(Text *t, const types::Operation *op)
-{
-    value(t, &op->args[0]);
-    add(t, ", ");
-    value(t, &op->args[1]);
-}
-
-static void call_result(Text *t, const types::Operation *op)
-{
-    param_type(t, op->type, op->return_layout);
-    if (op->return_layout.size) {
-        add(t, " ");
-        value(t, &op->destination);
-        add(t, ",");
-    }
-}
-
-static void memory_alignment(Text *t, const types::Operation *op)
-{
-    if (op->alignment) {
-        add(t, ", align ");
-        decimal(t, op->alignment);
-    }
-}
-
-static void emit_operation(Text *t, const types::Function *f, const types::Operation *op)
-{
-    const char *type = abi::ir_type_name(op->type);
-    add(t, "  ");
-    if (op->kind == types::BINARY || op->kind == types::ALLOC || op->kind == types::PTRADD || op->kind == types::PTRDIFF ||
-        op->kind == types::LOAD || op->kind == types::COMPARE || op->kind == types::CAST || op->kind == types::ADDRESS ||
-        ((op->kind == types::CALL || op->kind == types::ICALL) && op->type != types::VOID && !op->return_layout.size)) {
-        add(t, "%");
-        add(t, f->def[op->result].name);
-        add(t, " = ");
+impl Text {
+    void append(const char *s)
+    {
+        types::size_t n = abi::strlen(s);
+        if (n > self->capacity - self->size) {
+            types::size_t capacity = self->capacity ? self->capacity * 2 : 256;
+            if (capacity < self->size + n)
+                capacity = self->size + n;
+            self->data = abi::host_resize(self->data, capacity);
+            self->capacity = capacity;
+        }
+        abi::memcpy(self->data + self->size, s, n);
+        self->size += n;
     }
 
-    switch (op->kind) {
-    case types::BINARY:
-        add(t, op->name);
-        add(t, " ");
-        operands(t, op);
-        break;
-    case types::CALL:
-        add(t, "call ");
-        call_result(t, op);
-        add(t, " @");
-        add(t, op->name);
-        args(t, op->args, op->argc);
-        break;
-    case types::ICALL: {
+    void decimal(types::int64_t integer)
+    {
+        char digits[24], *end = digits + sizeof digits;
+        types::uint64_t magnitude = integer < 0 ? 0UL - (types::uint64_t)integer : (types::uint64_t)integer;
+        *--end = 0;
+        do {
+            *--end = (char)('0' + magnitude % 10);
+            magnitude /= 10;
+        } while (magnitude);
+        if (integer < 0)
+            *--end = '-';
+        self->append(end);
+    }
+
+    void value(const types::Value *v)
+    {
+        if (v->name[0]) {
+            self->append("%");
+            self->append(v->name);
+        } else {
+            self->decimal(v->integer);
+        }
+    }
+
+    void args(const types::Value *values, unsigned count)
+    {
         unsigned i;
-        add(t, "icall ");
-        call_result(t, op);
-        add(t, " ");
-        value(t, &op->callee);
-        add(t, "(");
-        for (i = 0; i < op->argc; ++i) {
+        self->append("(");
+        for (i = 0; i < count; ++i) {
             if (i)
-                add(t, ", ");
-            param_type(t, op->arg_types[i], op->arg_byval[i]);
-            add(t, " ");
-            value(t, &op->args[i]);
+                self->append(", ");
+            self->value(&values[i]);
         }
-        add(t, ")");
-        break;
+        self->append(")");
     }
-    case types::RET:
-        add(t, "ret");
-        if (f->result != types::VOID) {
-            add(t, " ");
-            value(t, &op->args[0]);
+
+    void param_type(types::Type type, types::Byval byval)
+    {
+        if (!byval.size) {
+            self->append(abi::ir_type_name(type));
+            return;
         }
-        break;
-    case types::UNREACHABLE:
-        add(t, "unreachable");
-        break;
-    case types::BR:
-        add(t, "br ");
-        edge(t, &op->edges[0]);
-        break;
-    case types::CBR:
-        add(t, "cbr ");
-        add(t, type);
-        add(t, " ");
-        value(t, &op->args[0]);
-        add(t, ", ");
-        edge(t, &op->edges[0]);
-        add(t, ", ");
-        edge(t, &op->edges[1]);
-        break;
-    case types::ALLOC:
-        add(t, "alloc ");
-        decimal(t, op->size);
-        add(t, ", ");
-        decimal(t, op->alignment);
-        break;
-    case types::PTRADD:
-        add(t, "ptradd ");
-        operands(t, op);
-        break;
-    case types::PTRDIFF:
-        add(t, "ptrdiff ");
-        operands(t, op);
-        break;
-    case types::LOAD:
-        add(t, "load ");
-        if (op->volatile_access)
-            add(t, "volatile ");
-        add(t, op->name[0] ? op->name : type);
-        add(t, " ");
-        value(t, &op->args[0]);
-        memory_alignment(t, op);
-        break;
-    case types::STORE:
-        add(t, "store ");
-        if (op->volatile_access)
-            add(t, "volatile ");
-        add(t, op->name[0] ? op->name : type);
-        add(t, " ");
-        operands(t, op);
-        memory_alignment(t, op);
-        break;
-    case types::COMPARE:
-        add(t, "cmp ");
-        add(t, op->name);
-        add(t, " ");
-        add(t, type);
-        add(t, " ");
-        operands(t, op);
-        break;
-    case types::CAST:
-        add(t, op->name);
-        add(t, " ");
-        add(t, type);
-        add(t, " ");
-        value(t, &op->args[0]);
-        break;
-    case types::ADDRESS:
-        add(t, "addr @");
-        add(t, op->name);
-        break;
+        self->append("byval(");
+        self->decimal(byval.size);
+        self->append(", ");
+        self->decimal(byval.alignment);
+        self->append(")");
     }
-    add(t, "\n");
+
+    void params(const types::Definition *defs, unsigned count)
+    {
+        unsigned i;
+        self->append("(");
+        for (i = 0; i < count; ++i) {
+            if (i)
+                self->append(", ");
+            self->append("%");
+            self->append(defs[i].name);
+            self->append(": ");
+            self->param_type(defs[i].type, defs[i].byval);
+        }
+        self->append(")");
+    }
+
+    void edge(const types::Edge *e)
+    {
+        self->append(e->label);
+        if (e->argc)
+            self->args(e->args, e->argc);
+    }
+
+    void operands(const types::Operation *op)
+    {
+        self->value(&op->args[0]);
+        self->append(", ");
+        self->value(&op->args[1]);
+    }
+
+    void call_result(const types::Operation *op)
+    {
+        self->param_type(op->type, op->return_layout);
+        if (op->return_layout.size) {
+            self->append(" ");
+            self->value(&op->destination);
+            self->append(",");
+        }
+    }
+
+    void memory_alignment(const types::Operation *op)
+    {
+        if (op->alignment) {
+            self->append(", align ");
+            self->decimal(op->alignment);
+        }
+    }
+
+    void emit_operation(const types::Function *f, const types::Operation *op)
+    {
+        const char *type = abi::ir_type_name(op->type);
+        self->append("  ");
+        if (op->kind == types::BINARY || op->kind == types::ALLOC || op->kind == types::PTRADD || op->kind == types::PTRDIFF ||
+            op->kind == types::LOAD || op->kind == types::COMPARE || op->kind == types::CAST || op->kind == types::ADDRESS ||
+            ((op->kind == types::CALL || op->kind == types::ICALL) && op->type != types::VOID && !op->return_layout.size)) {
+            self->append("%");
+            self->append(f->def[op->result].name);
+            self->append(" = ");
+        }
+
+        switch (op->kind) {
+        case types::BINARY:
+            self->append(op->name);
+            self->append(" ");
+            self->operands(op);
+            break;
+        case types::CALL:
+            self->append("call ");
+            self->call_result(op);
+            self->append(" @");
+            self->append(op->name);
+            self->args(op->args, op->argc);
+            break;
+        case types::ICALL: {
+            unsigned i;
+            self->append("icall ");
+            self->call_result(op);
+            self->append(" ");
+            self->value(&op->callee);
+            self->append("(");
+            for (i = 0; i < op->argc; ++i) {
+                if (i)
+                    self->append(", ");
+                self->param_type(op->arg_types[i], op->arg_byval[i]);
+                self->append(" ");
+                self->value(&op->args[i]);
+            }
+            self->append(")");
+            break;
+        }
+        case types::RET:
+            self->append("ret");
+            if (f->result != types::VOID) {
+                self->append(" ");
+                self->value(&op->args[0]);
+            }
+            break;
+        case types::UNREACHABLE:
+            self->append("unreachable");
+            break;
+        case types::BR:
+            self->append("br ");
+            self->edge(&op->edges[0]);
+            break;
+        case types::CBR:
+            self->append("cbr ");
+            self->append(type);
+            self->append(" ");
+            self->value(&op->args[0]);
+            self->append(", ");
+            self->edge(&op->edges[0]);
+            self->append(", ");
+            self->edge(&op->edges[1]);
+            break;
+        case types::ALLOC:
+            self->append("alloc ");
+            self->decimal(op->size);
+            self->append(", ");
+            self->decimal(op->alignment);
+            break;
+        case types::PTRADD:
+            self->append("ptradd ");
+            self->operands(op);
+            break;
+        case types::PTRDIFF:
+            self->append("ptrdiff ");
+            self->operands(op);
+            break;
+        case types::LOAD:
+            self->append("load ");
+            if (op->volatile_access)
+                self->append("volatile ");
+            self->append(op->name[0] ? op->name : type);
+            self->append(" ");
+            self->value(&op->args[0]);
+            self->memory_alignment(op);
+            break;
+        case types::STORE:
+            self->append("store ");
+            if (op->volatile_access)
+                self->append("volatile ");
+            self->append(op->name[0] ? op->name : type);
+            self->append(" ");
+            self->operands(op);
+            self->memory_alignment(op);
+            break;
+        case types::COMPARE:
+            self->append("cmp ");
+            self->append(op->name);
+            self->append(" ");
+            self->append(type);
+            self->append(" ");
+            self->operands(op);
+            break;
+        case types::CAST:
+            self->append(op->name);
+            self->append(" ");
+            self->append(type);
+            self->append(" ");
+            self->value(&op->args[0]);
+            break;
+        case types::ADDRESS:
+            self->append("addr @");
+            self->append(op->name);
+            break;
+        }
+        self->append("\n");
+    }
 }
 
 extern "C" void ir_write(const char *path, const types::Module *m)
 {
     Text t = {0};
     unsigned i, b, o;
-    add(&t, "ir 1\ntarget ");
-    add(&t, m->target);
+    t.append("ir 1\ntarget ");
+    t.append(m->target);
     if (m->layout) {
-        add(&t, "\nlayout ");
-        decimal(&t, m->layout);
+        t.append("\nlayout ");
+        t.decimal(m->layout);
     }
-    add(&t, "\n");
+    t.append("\n");
     for (i = 0; i < m->global_count; ++i) {
         const types::Global *g = &m->globals[i];
         unsigned n = g->initial ? g->size : 0, index;
-        add(&t, g->internal ? "\nlocal " : "\n");
-        add(&t, g->declared ? "extern global @" : "global @");
-        add(&t, g->name);
-        add(&t, " ");
-        add(&t, abi::ir_storage_name(g->storage));
-        add(&t, " ");
-        decimal(&t, g->size);
-        add(&t, ", ");
-        decimal(&t, g->alignment);
+        t.append(g->internal ? "\nlocal " : "\n");
+        t.append(g->declared ? "extern global @" : "global @");
+        t.append(g->name);
+        t.append(" ");
+        t.append(abi::ir_storage_name(g->storage));
+        t.append(" ");
+        t.decimal(g->size);
+        t.append(", ");
+        t.decimal(g->alignment);
         while (n && !g->initial[n - 1])
             n--;
         if (n) {
-            add(&t, " = {");
+            t.append(" = {");
             for (index = 0; index < n; ++index) {
                 if (index)
-                    add(&t, ", ");
-                decimal(&t, g->initial[index]);
+                    t.append(", ");
+                t.decimal(g->initial[index]);
             }
-            add(&t, "}");
+            t.append("}");
         }
-        add(&t, ";\n");
+        t.append(";\n");
     }
     for (i = 0; i < m->relocation_count; ++i) {
         const types::DataRelocation *reloc = &m->relocations[i];
-        add(&t, "\nreloc @");
-        add(&t, reloc->object);
-        add(&t, ", ");
-        decimal(&t, reloc->offset);
-        add(&t, ", @");
-        add(&t, reloc->symbol);
-        add(&t, ";\n");
+        t.append("\nreloc @");
+        t.append(reloc->object);
+        t.append(", ");
+        t.decimal(reloc->offset);
+        t.append(", @");
+        t.append(reloc->symbol);
+        t.append(";\n");
     }
     for (i = 0; i < m->count; ++i) {
         const types::Function *f = &m->functions[i];
-        add(&t, f->internal ? "\nlocal " : "\n");
-        add(&t, f->declared ? "extern @" : "func @");
-        add(&t, f->name);
-        params(&t, f->def, f->argc);
-        add(&t, " -> ");
-        param_type(&t, f->result, f->return_layout);
+        t.append(f->internal ? "\nlocal " : "\n");
+        t.append(f->declared ? "extern @" : "func @");
+        t.append(f->name);
+        t.params(f->def, f->argc);
+        t.append(" -> ");
+        t.param_type(f->result, f->return_layout);
         if (f->abi_shape) {
-            add(&t, " abi ");
-            decimal(&t, (types::int64_t)f->abi_shape);
+            t.append(" abi ");
+            t.decimal((types::int64_t)f->abi_shape);
         }
         if (f->declared) {
-            add(&t, ";\n");
+            t.append(";\n");
             continue;
         }
-        add(&t, " {\n");
+        t.append(" {\n");
         for (b = 0; b < f->blocks; ++b) {
             const types::Block *block = &f->block[b];
-            add(&t, block->name);
+            t.append(block->name);
             if (block->argc)
-                params(&t, f->def + block->param_base, block->argc);
-            add(&t, ":\n");
+                t.params(f->def + block->param_base, block->argc);
+            t.append(":\n");
             for (o = block->first; o < block->end; ++o)
-                emit_operation(&t, f, &f->op[o]);
+                t.emit_operation(f, &f->op[o]);
         }
-        add(&t, "}\n");
+        t.append("}\n");
     }
     abi::host_write(path, t.data, t.size, 0);
     abi::host_resize(t.data, 0);

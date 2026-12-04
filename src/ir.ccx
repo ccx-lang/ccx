@@ -475,25 +475,27 @@ static unsigned edges(const types::Operation *op)
 
 enum { SET_WORDS = (types::MAX_BLOCKS + 63) / 64 };
 
-typedef struct {
+typedef struct BlockSet {
     types::uint64_t word[SET_WORDS];
 } BlockSet;
 
-static int set_has(const BlockSet *set, unsigned n)
-{
-    return (set->word[n / 64] >> (n % 64)) & 1;
-}
+impl BlockSet {
+    int contains(unsigned n) const
+    {
+        return (self->word[n / 64] >> (n % 64)) & 1;
+    }
 
-static void set_add(BlockSet *set, unsigned n)
-{
-    set->word[n / 64] |= 1UL << (n % 64);
+    void add(unsigned n)
+    {
+        self->word[n / 64] |= 1UL << (n % 64);
+    }
 }
 
 static void reachable_blocks(const types::Function *f, BlockSet *result)
 {
     int changed;
     abi::memset(result, 0, sizeof *result);
-    set_add(result, 0);
+    result->add(0);
     do {
         unsigned b;
         changed = 0;
@@ -501,13 +503,13 @@ static void reachable_blocks(const types::Function *f, BlockSet *result)
             const types::Block *block = &f->block[b];
             const types::Operation *op;
             unsigned e;
-            if (!set_has(result, b) || block->end <= block->first)
+            if (!result->contains(b) || block->end <= block->first)
                 continue;
             op = &f->op[block->end - 1];
             for (e = 0; e < edges(op); ++e) {
                 int dest = abi::ir_block(f, op->edges[e].label);
-                if (dest >= 0 && !set_has(result, (unsigned)dest)) {
-                    set_add(result, (unsigned)dest);
+                if (dest >= 0 && !result->contains((unsigned)dest)) {
+                    result->add((unsigned)dest);
                     changed = 1;
                 }
             }
@@ -519,7 +521,7 @@ extern "C" int ir_block_reachable(const types::Function *f, unsigned index)
 {
     BlockSet result;
     reachable_blocks(f, &result);
-    return set_has(&result, index);
+    return result.contains(index);
 }
 
 static void dominance(const types::Function *f, BlockSet *dom)
@@ -531,16 +533,16 @@ static void dominance(const types::Function *f, BlockSet *dom)
     abi::memset(pred, 0, f->blocks * sizeof *pred);
     reachable_blocks(f, &reachable);
     abi::memset(&dom[0], 0, sizeof dom[0]);
-    set_add(&dom[0], 0);
+    dom[0].add(0);
     for (b = 0; b < f->blocks; ++b) {
         const types::Operation *op = &f->op[f->block[b].end - 1];
         for (e = 0; e < edges(op); ++e) {
             int dest = abi::ir_block(f, op->edges[e].label);
             if (dest < 0)
                 abi::fail(op->loc, "unknown branch destination", op->edges[e].label);
-            set_add(&pred[dest], b);
+            pred[dest].add(b);
         }
-        if (b && set_has(&reachable, b))
+        if (b && reachable.contains(b))
             dom[b] = reachable;
         else if (b)
             abi::memset(&dom[b], 255, sizeof dom[b]);
@@ -549,15 +551,15 @@ static void dominance(const types::Function *f, BlockSet *dom)
         changed = 0;
         for (b = 1; b < f->blocks; ++b) {
             BlockSet result = reachable;
-            if (!set_has(&reachable, b))
+            if (!reachable.contains(b))
                 continue;
             for (i = 0; i < f->blocks; ++i) {
-                if (!set_has(&pred[b], i) || !set_has(&reachable, i))
+                if (!pred[b].contains(i) || !reachable.contains(i))
                     continue;
                 for (w = 0; w < SET_WORDS; ++w)
                     result.word[w] &= dom[i].word[w];
             }
-            set_add(&result, b);
+            result.add(b);
             if (abi::memcmp(&result, &dom[b], sizeof result)) {
                 dom[b] = result;
                 changed = 1;
@@ -589,7 +591,7 @@ static void check_value(const types::Function *f, const BlockSet *dom, unsigned 
         abi::fail(v->loc, "SSA value has wrong type", v->name);
     if (d->order >= 0 && f->op[d->order].kind == types::ALLOC)
         return;
-    if (d->block >= 0 && (!set_has(dom, (unsigned)d->block) ||
+    if (d->block >= 0 && (!dom->contains((unsigned)d->block) ||
         ((unsigned)d->block == block && d->order >= (int)order)))
         abi::fail(v->loc, "SSA definition does not dominate use", v->name);
 }

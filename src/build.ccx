@@ -6,7 +6,7 @@ import ccx.abi as abi;
 
 enum { MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
 
-typedef struct {
+typedef struct Manifest {
     const char *target, *output, *entry;
     const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
     types::SourceModule *modules;
@@ -16,15 +16,6 @@ typedef struct {
 static int horizontal_space(char ch)
 {
     return ch == ' ' || ch == '\t' || ch == '\r';
-}
-
-static types::SourceModule *find_module(const Manifest *m, const char *id)
-{
-    unsigned i;
-    for (i = 0; i < m->module_count; ++i)
-        if (!abi::strcmp(m->modules[i].name, id))
-            return &m->modules[i];
-    return 0;
 }
 
 static int module_component_first(char ch)
@@ -53,97 +44,108 @@ static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
     }
 }
 
-static void add_module(Manifest *m, char *value, source::Location loc)
-{
-    char *path = value;
-    types::size_t length;
-    types::SourceModule *unit;
-    int first = 1;
-    while (*path && !horizontal_space(*path)) {
-        char ch = *path++;
-        if (first ? !module_component_first(ch) :
-                    !(module_component_first(ch) || (ch >= '0' && ch <= '9') || ch == '.'))
-            abi::fail(loc, "invalid manifest module name", value);
-        first = ch == '.';
+impl Manifest {
+    types::SourceModule *find_module(const char *id) const
+    {
+        unsigned i;
+        for (i = 0; i < self->module_count; ++i)
+            if (!abi::strcmp(self->modules[i].name, id))
+                return &self->modules[i];
+        return 0;
     }
-    length = (types::size_t)(path - value);
-    if (!length || first || length >= types::NAME_SIZE || !*path)
-        abi::fail(loc, "module directive requires a module name and source path", value);
-    *path++ = 0;
-    while (horizontal_space(*path))
-        ++path;
-    if (!*path)
-        abi::fail(loc, "missing module source path", value);
-    if (!abi::strncmp(value, "target.", 7))
-        abi::fail(loc, "module name reserved for target declarations", value);
-    if (find_module(m, value))
-        abi::fail(loc, "duplicate module in manifest", value);
-    if (m->module_count == types::MAX_FUNCS)
-        abi::fail(loc, "too many manifest modules", 0);
-    m->modules = abi::host_resize(m->modules, (m->module_count + 1) * sizeof *m->modules);
-    unit = &m->modules[m->module_count++];
-    abi::memset(unit, 0, sizeof *unit);
-    abi::strcpy(unit->name, value);
-    unit->path = path;
-}
 
-static void read_manifest(Manifest *m, char *text, const char *path)
-{
-    source::Location loc = {path, 1, 1};
-    while (*text) {
-        char *key = text, *value, *end = abi::strchr(text, '\n');
-        if (end) {
-            *end = 0;
-            text = end + 1;
-        } else {
-            end = text + abi::strlen(text);
-            text = end;
+    void add_module(char *value, source::Location loc)
+    {
+        char *path = value;
+        types::size_t length;
+        types::SourceModule *unit;
+        int first = 1;
+        while (*path && !horizontal_space(*path)) {
+            char ch = *path++;
+            if (first ? !module_component_first(ch) :
+                        !(module_component_first(ch) || (ch >= '0' && ch <= '9') || ch == '.'))
+                abi::fail(loc, "invalid manifest module name", value);
+            first = ch == '.';
         }
-        while (horizontal_space(*key))
-            ++key;
-        if (*key && *key != '#') {
-            value = key;
-            while (*value && !horizontal_space(*value))
-                ++value;
-            if (!*value)
-                abi::fail(loc, "missing manifest directive value", key);
-            *value++ = 0;
-            while (horizontal_space(*value))
-                ++value;
-            while (end > value && horizontal_space(end[-1]))
-                *--end = 0;
-            if (!*value)
-                abi::fail(loc, "missing manifest directive value", key);
-            if (!abi::strcmp(key, "target")) {
-                if (m->target)
-                    abi::fail(loc, "duplicate manifest target", 0);
-                m->target = value;
-            } else if (!abi::strcmp(key, "output")) {
-                if (m->output)
-                    abi::fail(loc, "duplicate manifest output", 0);
-                m->output = value;
-            } else if (!abi::strcmp(key, "entry")) {
-                if (m->entry)
-                    abi::fail(loc, "duplicate manifest entry module", 0);
-                m->entry = value;
-            } else if (!abi::strcmp(key, "module")) {
-                add_module(m, value, loc);
-            } else if (!abi::strcmp(key, "link")) {
-                if (m->link_count == types::MAX_FUNCS)
-                    abi::fail(loc, "too many linked modules", 0);
-                m->links[m->link_count++] = value;
-            } else if (!abi::strcmp(key, "source")) {
-                if (m->source_count == types::MAX_FUNCS)
-                    abi::fail(loc, "too many manifest sources", 0);
-                m->sources[m->source_count++] = value;
-            } else {
-                abi::fail(loc, "unknown manifest directive", key);
-            }
-        }
-        ++loc.line;
+        length = (types::size_t)(path - value);
+        if (!length || first || length >= types::NAME_SIZE || !*path)
+            abi::fail(loc, "module directive requires a module name and source path", value);
+        *path++ = 0;
+        while (horizontal_space(*path))
+            ++path;
+        if (!*path)
+            abi::fail(loc, "missing module source path", value);
+        if (!abi::strncmp(value, "target.", 7))
+            abi::fail(loc, "module name reserved for target declarations", value);
+        if (self->find_module(value))
+            abi::fail(loc, "duplicate module in manifest", value);
+        if (self->module_count == types::MAX_FUNCS)
+            abi::fail(loc, "too many manifest modules", 0);
+        self->modules = abi::host_resize(self->modules, (self->module_count + 1) * sizeof *self->modules);
+        unit = &self->modules[self->module_count++];
+        abi::memset(unit, 0, sizeof *unit);
+        abi::strcpy(unit->name, value);
+        unit->path = path;
     }
-    if (!m->source_count && !m->module_count)
-        abi::fail((source::Location){path, 0, 0}, "manifest requires at least one source", 0);
+
+    void read(char *text, const char *path)
+    {
+        source::Location loc = {path, 1, 1};
+        while (*text) {
+            char *key = text, *value, *end = abi::strchr(text, '\n');
+            if (end) {
+                *end = 0;
+                text = end + 1;
+            } else {
+                end = text + abi::strlen(text);
+                text = end;
+            }
+            while (horizontal_space(*key))
+                ++key;
+            if (*key && *key != '#') {
+                value = key;
+                while (*value && !horizontal_space(*value))
+                    ++value;
+                if (!*value)
+                    abi::fail(loc, "missing manifest directive value", key);
+                *value++ = 0;
+                while (horizontal_space(*value))
+                    ++value;
+                while (end > value && horizontal_space(end[-1]))
+                    *--end = 0;
+                if (!*value)
+                    abi::fail(loc, "missing manifest directive value", key);
+                if (!abi::strcmp(key, "target")) {
+                    if (self->target)
+                        abi::fail(loc, "duplicate manifest target", 0);
+                    self->target = value;
+                } else if (!abi::strcmp(key, "output")) {
+                    if (self->output)
+                        abi::fail(loc, "duplicate manifest output", 0);
+                    self->output = value;
+                } else if (!abi::strcmp(key, "entry")) {
+                    if (self->entry)
+                        abi::fail(loc, "duplicate manifest entry module", 0);
+                    self->entry = value;
+                } else if (!abi::strcmp(key, "module")) {
+                    self->add_module(value, loc);
+                } else if (!abi::strcmp(key, "link")) {
+                    if (self->link_count == types::MAX_FUNCS)
+                        abi::fail(loc, "too many linked modules", 0);
+                    self->links[self->link_count++] = value;
+                } else if (!abi::strcmp(key, "source")) {
+                    if (self->source_count == types::MAX_FUNCS)
+                        abi::fail(loc, "too many manifest sources", 0);
+                    self->sources[self->source_count++] = value;
+                } else {
+                    abi::fail(loc, "unknown manifest directive", key);
+                }
+            }
+            ++loc.line;
+        }
+        if (!self->source_count && !self->module_count)
+            abi::fail((source::Location){path, 0, 0}, "manifest requires at least one source", 0);
+    }
 }
 
 static int config_expression(types::Parser *p, const types::Target *target, unsigned depth);
@@ -254,7 +256,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         abi::expect(p, ";");
         if (!enabled)
             continue;
-        import.module = find_module(m, id);
+        import.module = m->find_module(id);
         if (!import.module && !abi::strcmp(id, builtins[0].name))
             import.module = &builtins[0];
         if (!import.module && !abi::strcmp(id, builtins[1].name) && !abi::strcmp(target->os, "linux"))
@@ -271,7 +273,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
     }
 }
 
-typedef struct {
+typedef struct ModuleBuild {
     const Manifest *manifest;
     const types::Target *target;
     types::SourceModule builtins[2];
@@ -279,21 +281,23 @@ typedef struct {
     unsigned count;
 } ModuleBuild;
 
-static void visit_module(ModuleBuild *build, types::SourceModule *unit, source::Location loc)
-{
-    unsigned i;
-    if (unit->visit == 2 || unit->kind != types::MODULE_SOURCE)
-        return;
-    if (unit->visit == 1)
-        abi::fail(loc, "module import cycle reaches", unit->name);
-    unit->visit = 1;
-    read_module(build->manifest, build->target, unit, build->builtins);
-    for (i = 0; i < unit->import_count; ++i) {
-        const types::SourceImport *import = &unit->imports[i];
-        visit_module(build, import->module, import->loc);
+impl ModuleBuild {
+    void visit(types::SourceModule *unit, source::Location loc)
+    {
+        unsigned i;
+        if (unit->visit == 2 || unit->kind != types::MODULE_SOURCE)
+            return;
+        if (unit->visit == 1)
+            abi::fail(loc, "module import cycle reaches", unit->name);
+        unit->visit = 1;
+        read_module(self->manifest, self->target, unit, self->builtins);
+        for (i = 0; i < unit->import_count; ++i) {
+            const types::SourceImport *import = &unit->imports[i];
+            self->visit(import->module, import->loc);
+        }
+        unit->visit = 2;
+        self->order[self->count++] = unit;
     }
-    unit->visit = 2;
-    build->order[build->count++] = unit;
 }
 
 typedef struct HostText {
@@ -526,38 +530,40 @@ static void host_view(HostText *text, const types::SourceModule *unit, const typ
     text->append("\n", 1);
 }
 
-static void write_host_views(const ModuleBuild *build, const types::SourceModule *entry, const char *output)
-{
-    HostText text = {0};
-    char *header = 0;
-    const char *include = 0;
-    unsigned i;
-    if (build->count > 1) {
-        HostText declarations = {0};
-        const char suffix[] = ".deps.h";
-        const char *slash;
-        if (!entry)
-            abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces", 0);
-        for (i = 0; i < build->count; ++i) {
-            const types::SourceModule *unit = build->order[i];
-            if (unit == entry)
-                continue;
-            if (unit->defines_symbols)
-                abi::fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
-            host_view(&declarations, unit, build->target, 0);
+impl ModuleBuild {
+    void write_host_views(const types::SourceModule *entry, const char *output) const
+    {
+        HostText text = {0};
+        char *header = 0;
+        const char *include = 0;
+        unsigned i;
+        if (self->count > 1) {
+            HostText declarations = {0};
+            const char suffix[] = ".deps.h";
+            const char *slash;
+            if (!entry)
+                abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces", 0);
+            for (i = 0; i < self->count; ++i) {
+                const types::SourceModule *unit = self->order[i];
+                if (unit == entry)
+                    continue;
+                if (unit->defines_symbols)
+                    abi::fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
+                host_view(&declarations, unit, self->target, 0);
+            }
+            header = abi::host_resize(0, abi::strlen(output) + sizeof suffix);
+            abi::strcpy(header, output);
+            abi::strcat(header, suffix);
+            abi::host_write(header, declarations.data, declarations.size, 0);
+            abi::host_resize(declarations.data, 0);
+            slash = abi::strrchr(header, '/');
+            include = slash ? slash + 1 : header;
         }
-        header = abi::host_resize(0, abi::strlen(output) + sizeof suffix);
-        abi::strcpy(header, output);
-        abi::strcat(header, suffix);
-        abi::host_write(header, declarations.data, declarations.size, 0);
-        abi::host_resize(declarations.data, 0);
-        slash = abi::strrchr(header, '/');
-        include = slash ? slash + 1 : header;
+        host_view(&text, entry ? entry : self->order[0], self->target, include);
+        abi::host_write(output, text.data, text.size, 0);
+        abi::host_resize(text.data, 0);
+        abi::host_resize(header, 0);
     }
-    host_view(&text, entry ? entry : build->order[0], build->target, include);
-    abi::host_write(output, text.data, text.size, 0);
-    abi::host_resize(text.data, 0);
-    abi::host_resize(header, 0);
 }
 
 typedef struct {
@@ -663,23 +669,12 @@ static void name_object_locals(types::Module *view)
     }
 }
 
-typedef struct {
+typedef struct BuildStats {
     int enabled;
     unsigned scanned, analyzed, generated, reused;
     types::uint64_t scanning, analysis, generation, linking;
     HostText modules;
 } BuildStats;
-
-static void module_stat(BuildStats *stats, const char *name, const char *result)
-{
-    if (!stats->enabled)
-        return;
-    stats->modules.append("module ", 7);
-    stats->modules.append(name, abi::strlen(name));
-    stats->modules.append(" ", 1);
-    stats->modules.append(result, abi::strlen(result));
-    stats->modules.append("\n", 1);
-}
 
 static void stat_number(HostText *text, const char *name, types::uint64_t n)
 {
@@ -689,22 +684,35 @@ static void stat_number(HostText *text, const char *name, types::uint64_t n)
     text->append("\n", 1);
 }
 
-static void write_stats(const char *path, BuildStats *stats, types::uint64_t elapsed)
-{
-    HostText report = {0};
-    stat_number(&report, "scanned", stats->scanned);
-    stat_number(&report, "analyzed", stats->analyzed);
-    stat_number(&report, "generated", stats->generated);
-    stat_number(&report, "reused", stats->reused);
-    stat_number(&report, "scan_ns", stats->scanning);
-    stat_number(&report, "analyze_ns", stats->analysis);
-    stat_number(&report, "objects_ns", stats->generation);
-    stat_number(&report, "link_ns", stats->linking);
-    stat_number(&report, "total_ns", elapsed);
-    report.append(stats->modules.data, stats->modules.size);
-    abi::host_write(path, report.data, report.size, 0);
-    abi::host_resize(report.data, 0);
-    abi::host_resize(stats->modules.data, 0);
+impl BuildStats {
+    void record_module(const char *name, const char *result)
+    {
+        if (!self->enabled)
+            return;
+        self->modules.append("module ", 7);
+        self->modules.append(name, abi::strlen(name));
+        self->modules.append(" ", 1);
+        self->modules.append(result, abi::strlen(result));
+        self->modules.append("\n", 1);
+    }
+
+    void write(const char *path, types::uint64_t elapsed)
+    {
+        HostText report = {0};
+        stat_number(&report, "scanned", self->scanned);
+        stat_number(&report, "analyzed", self->analyzed);
+        stat_number(&report, "generated", self->generated);
+        stat_number(&report, "reused", self->reused);
+        stat_number(&report, "scan_ns", self->scanning);
+        stat_number(&report, "analyze_ns", self->analysis);
+        stat_number(&report, "objects_ns", self->generation);
+        stat_number(&report, "link_ns", self->linking);
+        stat_number(&report, "total_ns", elapsed);
+        report.append(self->modules.data, self->modules.size);
+        abi::host_write(path, report.data, report.size, 0);
+        abi::host_resize(report.data, 0);
+        abi::host_resize(self->modules.data, 0);
+    }
 }
 
 static void digest_bytes(unsigned char output[types::DIGEST_SIZE], const void *bytes, types::size_t size)
@@ -997,53 +1005,55 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     abi::host_resize(bytes, 0);
 }
 
-static unsigned emit_module_objects(const ModuleBuild *build, const types::Module *ir,
-                                    const types::ModuleOwnership *owners, types::Code *code,
-                                    types::ElfImage *objects, const types::ModuleCache *cache, BuildStats *stats)
-{
-    types::Module *view = abi::host_resize(0, sizeof *view);
-    unsigned unit, count = 0;
-    abi::strcpy(view->target, ir->target);
-    view->layout = ir->layout;
-    view->relocations = ir->relocation_count
-        ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
-    for (unit = 0; unit < build->count; ++unit) {
-        types::ElfImage *object = &objects[count];
-        types::SourceModule *module = build->order[unit];
-        if (module->artifact) {
-            if (module->object_size) {
-                object->path = module->path;
-                object->bytes = module->artifact;
-                object->size = module->object_size;
-                ++count;
-                ++stats->reused;
-                module_stat(stats, module->name, "reused");
+impl ModuleBuild {
+    unsigned emit_objects(const types::Module *ir,
+                          const types::ModuleOwnership *owners, types::Code *code,
+                                        types::ElfImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
+    {
+        types::Module *view = abi::host_resize(0, sizeof *view);
+        unsigned unit, count = 0;
+        abi::strcpy(view->target, ir->target);
+        view->layout = ir->layout;
+        view->relocations = ir->relocation_count
+            ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
+        for (unit = 0; unit < self->count; ++unit) {
+            types::ElfImage *object = &objects[count];
+            types::SourceModule *module = self->order[unit];
+            if (module->artifact) {
+                if (module->object_size) {
+                    object->path = module->path;
+                    object->bytes = module->artifact;
+                    object->size = module->object_size;
+                    ++count;
+                    ++stats->reused;
+                    stats->record_module(module->name, "reused");
+                } else {
+                    abi::host_resize(module->artifact, 0);
+                    stats->record_module(module->name, "declarations reused");
+                }
             } else {
-                abi::host_resize(module->artifact, 0);
-                module_stat(stats, module->name, "declarations reused");
+                if (object_view(view, ir, owners, unit + 1)) {
+                    abi::compile(code, view, self->target, 0, 1);
+                    name_object_locals(view);
+                    object->path = module->path;
+                    object->bytes = abi::elf_image(self->target, view, code, 0, &object->size);
+                    abi::code_reset(code);
+                    ++count;
+                    ++stats->generated;
+                    stats->record_module(module->name, "generated");
+                } else {
+                    object = 0;
+                    stats->record_module(module->name, "declarations");
+                }
+                if (module->interface_data)
+                    store_cached_module(cache, module, object);
+                abi::host_resize(module->interface_data, 0);
             }
-        } else {
-            if (object_view(view, ir, owners, unit + 1)) {
-                abi::compile(code, view, build->target, 0, 1);
-                name_object_locals(view);
-                object->path = module->path;
-                object->bytes = abi::elf_image(build->target, view, code, 0, &object->size);
-                abi::code_reset(code);
-                ++count;
-                ++stats->generated;
-                module_stat(stats, module->name, "generated");
-            } else {
-                object = 0;
-                module_stat(stats, module->name, "declarations");
-            }
-            if (module->interface_data)
-                store_cached_module(cache, module, object);
-            abi::host_resize(module->interface_data, 0);
         }
+        abi::host_resize(view->relocations, 0);
+        abi::host_resize(view, 0);
+        return count;
     }
-    abi::host_resize(view->relocations, 0);
-    abi::host_resize(view, 0);
-    return count;
 }
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
@@ -1063,12 +1073,12 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::strcpy(build.builtins[1].name, "target.linux");
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
     if (m->entry) {
-        entry = find_module(m, m->entry);
+        entry = m->find_module(m->entry);
         if (!entry)
             abi::fail((source::Location){0}, "unknown entry module", m->entry);
     }
     for (i = 0; i < m->link_count; ++i) {
-        types::SourceModule *unit = find_module(m, m->links[i]);
+        types::SourceModule *unit = m->find_module(m->links[i]);
         if (!unit)
             abi::fail((source::Location){0}, "unknown linked module", m->links[i]);
         unit->visit = -1;
@@ -1086,7 +1096,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         roots[at] = unit;
     }
     for (i = 0; i < root_count; ++i)
-        visit_module(&build, roots[i], (source::Location){roots[i]->path, 1, 1});
+        build.visit(roots[i], (source::Location){roots[i]->path, 1, 1});
     if (stats->enabled) {
         stats->scanned = build.count;
         stats->scanning = abi::host_monotonic_ns() - begin;
@@ -1106,7 +1116,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         begin = abi::host_monotonic_ns();
     }
     if (format == types::BUILD_HOST_C) {
-        write_host_views(&build, entry, output);
+        build.write_host_views(entry, output);
     } else if (format == types::BUILD_OBJECT) {
         abi::compile(code, ir, t, 0, 1);
         objects[0].path = build.order[0]->path;
@@ -1114,7 +1124,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         abi::code_reset(code);
         object_count = 1;
     } else {
-        object_count = emit_module_objects(&build, ir, &owners, code, objects, cache, stats);
+        object_count = build.emit_objects(ir, &owners, code, objects, cache, stats);
     }
     if (stats->enabled)
         stats->generation = abi::host_monotonic_ns() - begin;
@@ -1141,7 +1151,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     char *text = abi::host_read(manifest), *description;
     unsigned i;
 
-    read_manifest(&config, text, manifest);
+    config.read(text, manifest);
     if (!output)
         output = config.output;
     if (!output || !*output)
@@ -1213,7 +1223,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;
-        write_stats(options->statistics, &stats, abi::host_monotonic_ns() - begin);
+        stats.write(options->statistics, abi::host_monotonic_ns() - begin);
     }
     abi::code_reset(code);
     abi::ir_free_module(m);
