@@ -329,7 +329,7 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         for (i = 0; i < code->data_fix_count; ++i) {
             const types::DataFixup *fix = &code->data_fixups[i];
             types::size_t id = fix->function ? plan.functions[fix->target] : plan.objects[fix->target];
-            relocation(image + data_rela[fix->storage], fix->offset, id, target->absolute_reloc, 0);
+            relocation(image + data_rela[fix->storage], fix->offset, id, target->absolute_reloc, fix->addend);
             data_rela[fix->storage] += RELA;
         }
     }
@@ -723,12 +723,13 @@ static void link_data_relocations(const types::Target *target, types::Code *code
         types::uint64_t offset = get_le(r, 8), info = get_le(r + 8, 8), index = info >> 32;
         const LinkedSymbol *symbol;
         if (!target->absolute_reloc || (types::uint32_t)info != target->absolute_reloc ||
-            get_le(r + 16, 8) || index < first || index >= symbols ||
+            index < first || index >= symbols ||
             offset > data->size || data->size - offset < 8)
             abi::fail(loc, "malformed ELF data relocation", 0);
         symbol = &ids[index - first];
         abi::code_add_data_fixup(code, target, (types::DataFixup){loc, data->offset + (types::size_t)offset,
-                            storage, symbol->id, symbol->kind == types::FIX_FUNCTION_ADDRESS});
+                            storage, symbol->id, symbol->kind == types::FIX_FUNCTION_ADDRESS,
+                            (types::int64_t)get_le(r + 16, 8)});
     }
 }
 

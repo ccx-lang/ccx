@@ -17,6 +17,7 @@ export enum {
     MAX_RULES = 128,
     MAX_RULE_STEPS = 8,
     MAX_TARGET_SYSCALLS = 32,
+    MAX_TARGET_IMPORTS = 64,
     MAX_FIELDS = 16,
     MAX_OPERANDS = 4,
     MAX_REG_ARGS = 16,
@@ -115,6 +116,9 @@ export typedef struct {
     char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
     unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
     unsigned char rule_source[DIGEST_SIZE];
+    unsigned char object_profile[DIGEST_SIZE];
+    unsigned import_count;
+    char imports[MAX_TARGET_IMPORTS][NAME_SIZE];
     Instruction instructions[MAX_INSNS];
     Rule rules[MAX_RULES];
 } Target;
@@ -206,6 +210,7 @@ export typedef struct {
     Location loc;
     char object[NAME_SIZE], symbol[NAME_SIZE];
     unsigned offset;
+    int64_t addend;
 } DataRelocation;
 
 export typedef struct {
@@ -240,6 +245,7 @@ export typedef struct {
     Storage storage;
     unsigned target;
     int function;
+    int64_t addend;
 } DataFixup;
 
 export typedef struct {
@@ -269,6 +275,7 @@ export typedef struct {
 export typedef struct {
     const char *directory;
     unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
+    ObjectFormat format;
 } ModuleCache;
 
 export typedef struct {

@@ -24,6 +24,83 @@ cmp "$tmp/abi.o" "$tmp/abi_from_ir.o"
 
 "$ccx" build tests/modules/build.ccx --target-file="targets/$profile.target" --emit=obj -o "$tmp/modules.o"
 test "$(od -An -N4 -tx1 "$tmp/modules.o" | tr -d ' \n')" = cffaedfe
+"$ccx" build tests/modules/build.ccx --target-file="targets/$profile.target" \
+    --cache-dir="$tmp/cache" -o "$tmp/module_native"
+"$ccx" build tests/modules/build.ccx --target-file="targets/$profile.target" \
+    --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_warm"
+cmp "$tmp/module_native" "$tmp/module_warm"
+grep -q '^reused [1-9]' "$tmp/stats"
+"$ccx" build tests/modules/build.ccx --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_elf"
+test "$(od -An -N4 -tx1 "$tmp/module_elf" | tr -d ' \n')" = 7f454c46
+grep -q '^reused 0$' "$tmp/stats"
+cp "targets/$profile.target" targets/aarch64-linux-lp64.target "$tmp/"
+printf '\n# Cache invalidation probe.\n' >> "$tmp/aarch64-linux-lp64.target"
+"$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" \
+    --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_with_changed_rules"
+grep -q '^reused 0$' "$tmp/stats"
+cmp "$tmp/module_native" "$tmp/module_with_changed_rules"
+
+"$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/defs.o" -o "$tmp/data_native"
+"$ccx" --target="$profile" --emit=exe tests/compile.c -o "$tmp/compile_native"
+"$ccx" --target="$profile" --emit=ir tests/compile.c -o "$tmp/compile.ir"
+"$ccx" --emit=exe "$tmp/compile.ir" -o "$tmp/compile_from_ir"
+cmp "$tmp/compile_native" "$tmp/compile_from_ir"
+test "$(od -An -j12 -N4 -tx1 "$tmp/compile_native" | tr -d ' \n')" = 02000000
+
+cat > "$tmp/imports.c" <<'SOURCE'
+extern long write(int fd, const void *bytes, unsigned long size);
+static long (*output)(int, const void *, unsigned long) = write;
+static char state[65536];
+int main(void)
+{
+    long (*output_again)(int, const void *, unsigned long) = write;
+    return output == output_again && output(1, "Mach-O\n", 7) == 7 && state[65535] == 0 ? 42 : 1;
+}
+SOURCE
+"$ccx" --target="$profile" --emit=exe "$tmp/imports.c" -o "$tmp/imports"
+
+cat > "$tmp/addends.c" <<'SOURCE'
+extern int values[4];
+static int *left = values + 1;
+static int *const right = &values[3] - 1;
+int main(void) { return *left + *right; }
+SOURCE
+printf 'int values[4] = {0, 19, 23, 0};\n' > "$tmp/values.c"
+"$ccx" --target="$profile" --emit=obj "$tmp/addends.c" -o "$tmp/addends.o"
+"$ccx" --target="$profile" --emit=ir "$tmp/addends.c" -o "$tmp/addends.ir"
+"$ccx" --emit=obj "$tmp/addends.ir" -o "$tmp/addends_from_ir.o"
+cmp "$tmp/addends.o" "$tmp/addends_from_ir.o"
+"$ccx" --target="$profile" --emit=obj "$tmp/values.c" -o "$tmp/values.o"
+"$ccx" --target="$profile" --emit=exe "$tmp/addends.o" "$tmp/values.o" -o "$tmp/addends"
+
+if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'undefined Mach-O symbol: increment' "$tmp/error"
+if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/defs.o" "$tmp/defs.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'duplicate Mach-O definition' "$tmp/error"
+cp targets/aarch64-linux-lp64.target "$tmp/"
+sed 's/char signed/char unsigned/' "targets/$profile.target" > "$tmp/other.target"
+"$ccx" --target-file="$tmp/other.target" --emit=obj "$tmp/defs.c" -o "$tmp/other.o"
+if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/other.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'Mach-O object target profile does not match' "$tmp/error"
+cp "$tmp/data.o" "$tmp/bad_relocation.o"
+relocation=$(od -An -j160 -N4 -tu4 "$tmp/bad_relocation.o" | tr -d ' \n')
+printf '\000' | dd of="$tmp/bad_relocation.o" bs=1 seek="$((relocation + 7))" conv=notrunc 2>/dev/null
+if "$ccx" --target="$profile" --emit=exe "$tmp/bad_relocation.o" "$tmp/defs.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'unsupported Mach-O text relocation' "$tmp/error"
+test ! -e "$tmp/rejected"
+"$ccx" --target=aarch64-linux-lp64 --emit=obj "$tmp/defs.c" -o "$tmp/elf_defs.o"
+if "$ccx" --target="$profile" --emit=exe "$tmp/elf_defs.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'expected a CCX Mach-O object for target' "$tmp/error"
 
 if "$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -41,9 +118,18 @@ if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
         -lSystem -o "$tmp/abi" "$tmp/abi.o" "$tmp/reference.o"
     xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/modules" "$tmp/modules.o"
-    for fixture in data abi modules; do
+    xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
+        -lSystem -o "$tmp/addends_system" "$tmp/addends.o" "$tmp/values.o"
+    for fixture in data abi modules data_native module_native compile_native imports addends addends_system; do
         result=0
         "$tmp/$fixture" || result=$?
         test "$result" -eq 42
     done
+    codesign --verify --strict "$tmp/compile_native"
+    codesign --verify --strict "$tmp/imports"
+    cp "$tmp/compile_native" "$tmp/modified"
+    printf '\001' | dd of="$tmp/modified" bs=1 seek=4096 conv=notrunc 2>/dev/null
+    if codesign --verify --strict "$tmp/modified" 2>"$tmp/error"; then
+        exit 1
+    fi
 fi

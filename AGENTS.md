@@ -2,9 +2,11 @@
 
 ## 项目目标与当前状态
 
-本项目设计一个可自举的 C 编译器。C 源码和文本 IR 共用后端，后端按目标描述直接生成机器码，并通过内置链接器生成静态 ELF。[DESIGN.md](DESIGN.md) 定义语言扩展、IR、目标描述和自举路线。修改语义或接口时，同步更新相关设计和验收用例。
+本项目设计一个可自举的 C 编译器。C 源码和文本 IR 共用后端，后端按目标描述直接生成机器码，并通过内置链接器生成 Linux 静态 ELF 或 macOS Mach-O。[DESIGN.md](DESIGN.md) 定义语言扩展、IR、目标描述和自举路线。修改语义或接口时，同步更新相关设计和验收用例。
 
 小端 Linux 上的 RV64IM/LP64、AArch64/AAPCS64 和 x86-64/SysV 均已通过静态自举验收。宿主版可用 `make` 构建。`make check` 验证机器码和静态 ELF，在对应 Linux 宿主直接运行生成程序，也可用 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定运行器。其余 CLI 以本仓库当前实现为准。
+
+Apple Silicon 上的 macOS 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) 自举。在对应 Mac 上运行 `python3 tools/bootstrap_macos.py SEED OUTPUT_DIR` 可验证三代重建、进程边界、签名与语义。`make check` 包含 Mach-O 交叉生成回归，在 ARM64 macOS 上还会运行生成的 Mach-O。[macOS 自举流程](DESIGN.md#macos-arm64-自举)
 
 ## 实现约束
 

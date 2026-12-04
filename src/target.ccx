@@ -262,7 +262,9 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
 
 static void import_rules(types::Target *t, types::Parser *p)
 {
-    char id[types::NAME_SIZE], path[sizeof "targets/" + types::NAME_SIZE + sizeof ".target"];
+    char id[types::NAME_SIZE], *path;
+    const char *slash = abi::strrchr(p->path, '/');
+    types::size_t directory = slash ? (types::size_t)(slash - p->path) + 1 : 0;
     source::Location loc = p->loc;
     types::Target *base = abi::host_resize(0, sizeof *base);
     types::Parser input;
@@ -272,8 +274,9 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::expect(p, ";");
     if (abi::strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != abi::strlen(id))
         abi::fail(loc, "invalid source target ID for machine rules", id);
-    abi::strcpy(path, "targets/");
-    abi::strcat(path, id);
+    path = abi::host_resize(0, directory + abi::strlen(id) + sizeof ".target");
+    abi::memcpy(path, p->path, directory);
+    abi::strcpy(path + directory, id);
     abi::strcat(path, ".target");
     text = abi::host_read(path);
     abi::memset(base, 0, sizeof *base);
@@ -289,6 +292,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::digest_update(&digest, text, abi::strlen(text));
     abi::digest_finish(&digest, t->rule_source);
     abi::host_resize(text, 0);
+    abi::host_resize(path, 0);
     abi::host_resize(base, 0);
 }
 
@@ -536,6 +540,17 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->syscall_numbers[index] = abi::bounded(p, 2147483647);
         abi::expect(p, ";");
     }
+    while (abi::take(p, "libsystem")) {
+        unsigned index = t->import_count;
+        if (t->format != types::OBJECT_MACHO || index == types::MAX_TARGET_IMPORTS)
+            abi::fail(p->loc, "invalid libSystem import declaration", t->name);
+        abi::name(p, t->imports[index]);
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->imports[i], t->imports[index]))
+                abi::fail(p->loc, "duplicate libSystem import", t->imports[index]);
+        ++t->import_count;
+        abi::expect(p, ";");
+    }
     if (abi::take(p, "rules.from")) {
         if (!allow_rule_source)
             abi::fail(p->loc, "nested source targets for machine rules are unsupported", t->name);
@@ -556,7 +571,15 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
 
 extern "C" void target_parse(types::Target *t, types::Parser *p)
 {
+    const char *description = p->token_start;
+    types::Digest digest;
     parse_target(t, p, 1);
+    if (t->format == types::OBJECT_MACHO) {
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, description, abi::strlen(description));
+        abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
+        abi::digest_finish(&digest, t->object_profile);
+    }
 }
 
 static types::int64_t operand(const types::RuleStep *step, const types::int64_t *args, unsigned index)

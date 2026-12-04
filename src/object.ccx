@@ -4,19 +4,14 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-extern "C" void object_check_executable(const types::Target *target, source::Location loc)
-{
-    if (target->format != types::OBJECT_ELF)
-        abi::fail(loc, "executable output is unavailable for target object format", target->name);
-}
-
 extern "C" unsigned char *object_image(const types::Target *target, const types::Module *module,
                                        types::Code *code, int executable, types::size_t *size)
 {
-    if (executable)
-        abi::object_check_executable(target, (source::Location){0});
-    if (target->format == types::OBJECT_MACHO)
+    if (target->format == types::OBJECT_MACHO) {
+        if (executable)
+            abi::fail((source::Location){0}, "Mach-O executables require object linking", target->name);
         return abi::macho_object(target, module, code, size);
+    }
     return abi::elf_image(target, module, code, executable, size);
 }
 
@@ -27,4 +22,34 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
     unsigned char *image = object_image(target, module, code, executable, &size);
     abi::host_write(path, image, size, executable);
     abi::host_resize(image, 0);
+}
+
+extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
+                                    types::Code *code, const types::ObjectImage *images, unsigned count)
+{
+    if (target->format == types::OBJECT_MACHO) {
+        abi::macho_link(path, target, code, images, count, "main");
+    } else {
+        abi::elf_link_images(target, symbols, code, images, count, "main");
+        abi::elf_write(path, target, symbols, code, 1);
+    }
+}
+
+extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
+                                   types::Code *code, const char *const *inputs, unsigned count)
+{
+    if (target->format == types::OBJECT_MACHO) {
+        types::ObjectImage images[types::MAX_FUNCS];
+        unsigned i;
+        for (i = 0; i < count; ++i) {
+            images[i].path = inputs[i];
+            images[i].bytes = abi::host_read_binary(inputs[i], &images[i].size);
+        }
+        abi::macho_link(path, target, code, images, count, "main");
+        for (i = 0; i < count; ++i)
+            abi::host_resize(images[i].bytes, 0);
+    } else {
+        abi::elf_link(target, symbols, code, inputs, count);
+        abi::elf_write(path, target, symbols, code, 1);
+    }
 }

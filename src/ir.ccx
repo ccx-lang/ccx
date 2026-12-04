@@ -467,7 +467,8 @@ extern "C" void ir_free_module(types::Module *m)
     abi::memset(m, 0, sizeof *m);
 }
 
-extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const char *object, unsigned offset, const char *symbol)
+extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const char *object,
+                                   unsigned offset, const char *symbol, types::int64_t addend)
 {
     types::DataRelocation *reloc;
     unsigned index = m->relocation_count;
@@ -480,6 +481,7 @@ extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const
     reloc = &m->relocations[m->relocation_count++];
     reloc->loc = loc;
     reloc->offset = offset;
+    reloc->addend = addend;
     abi::strcpy(reloc->object, object);
     abi::strcpy(reloc->symbol, symbol);
 }
@@ -755,6 +757,7 @@ static void parse_data_relocation(types::Module *m, types::Parser *p)
     source::Location loc = p->loc;
     char object[types::NAME_SIZE], symbol[types::NAME_SIZE];
     unsigned offset;
+    types::int64_t addend;
     abi::expect(p, "@");
     abi::name(p, object);
     abi::expect(p, ",");
@@ -762,8 +765,9 @@ static void parse_data_relocation(types::Module *m, types::Parser *p)
     abi::expect(p, ",");
     abi::expect(p, "@");
     abi::name(p, symbol);
+    addend = abi::take(p, ",") ? abi::number(p) : 0;
     abi::expect(p, ";");
-    abi::ir_data_relocation(m, loc, object, offset, symbol);
+    abi::ir_data_relocation(m, loc, object, offset, symbol, addend);
 }
 
 extern "C" void ir_parse(types::Module *m, types::Parser *p)
@@ -813,6 +817,8 @@ static void validate_data_relocations(const types::Module *m)
             (data >= 0 && m->globals[data].internal && m->globals[data].declared) ||
             (function >= 0 && m->functions[function].internal && m->functions[function].declared))
             abi::fail(reloc->loc, "unknown data relocation symbol", reloc->symbol);
+        if (data < 0 && reloc->addend)
+            abi::fail(reloc->loc, "function pointer relocation cannot have an addend", reloc->symbol);
         for (j = 0; j < i; ++j) {
             const types::DataRelocation *other = &m->relocations[j];
             if (!abi::strcmp(other->object, reloc->object) &&

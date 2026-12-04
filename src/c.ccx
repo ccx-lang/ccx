@@ -3103,12 +3103,23 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
     }
 }
 
+static types::int64_t pointer_constant_offset(Frontend *c, CType element, source::Location loc)
+{
+    Expr index = constant_expression(c, 1);
+    types::uint64_t value = constant_bits(c, index);
+    unsigned alignment;
+    if (!integer_type(c, index.type) || (unsigned_type(c, index.type) && value > 9223372036854775807UL))
+        abi::fail(loc, "static pointer offset requires an integer in range", 0);
+    return constant_signed_op('*', signed_bits(value), layout(c, element, &alignment, loc), 1, loc);
+}
+
 static int static_address(Frontend *c, CType type, const types::Global *object,
                           unsigned char *bytes, source::Location loc)
 {
     types::Parser *p = c->p;
     const char *symbol;
     CType from;
+    types::int64_t addend = 0;
     int addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {
         unsigned id = string_object(c);
@@ -3147,9 +3158,23 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     } else {
         return 0;
     }
+    if (addressed && kind(c, pointed(c, from, loc)) == C_ARRAY && abi::take(p, "[")) {
+        CType element = array_element(c, pointed(c, from, loc));
+        from = pointer(c, element);
+        addend = pointer_constant_offset(c, element, loc);
+        abi::expect(p, "]");
+    }
+    if (is(c, "+") || is(c, "-")) {
+        char op = p->text[0];
+        CType element = pointed(c, from, loc);
+        abi::next(p);
+        if (kind(c, element) == C_FUNCTION || kind(c, element) == C_VOID)
+            abi::fail(loc, "static pointer offset requires a complete object type", symbol);
+        addend = constant_signed_op(op, addend, pointer_constant_offset(c, element, loc), 1, loc);
+    }
     if (!pointer_assignable(c, type, from, loc))
         abi::fail(loc, "incompatible static pointer initializer", symbol);
-    abi::ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol);
+    abi::ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol, addend);
     return 1;
 }
 

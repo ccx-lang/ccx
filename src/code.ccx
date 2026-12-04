@@ -947,6 +947,20 @@ extern "C" void code_check_address(const types::Target *target, source::Location
         abi::fail(loc, "invalid instructions in address relocation pair", 0);
 }
 
+extern "C" void code_patch_address(const types::Target *target, source::Location loc, unsigned char *bytes,
+                                    types::int64_t destination, types::int64_t place)
+{
+    address_words(target, loc, bytes, destination, place);
+}
+
+extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend)
+{
+    types::uint64_t result = address + (types::uint64_t)addend;
+    if ((addend < 0 && result > address) || (addend > 0 && result < address))
+        abi::fail(loc, "data relocation address overflows", 0);
+    return result;
+}
+
 static types::size_t symbol_address(const types::Module *module, source::Location loc, unsigned target,
                              int function, types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
 {
@@ -997,6 +1011,8 @@ extern "C" void code_add_data_fixup(types::Code *code, const types::Target *targ
     unsigned i;
     if (!target->absolute_reloc_supported)
         abi::fail(fix.loc, "target lacks an absolute data relocation", target->name);
+    if (fix.function && fix.addend)
+        abi::fail(fix.loc, "function pointer relocation cannot have an addend", 0);
     if (fix.storage == types::BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
         abi::fail(fix.loc, "absolute data relocation exceeds section size", 0);
     if (abi::memcmp(data->bytes + fix.offset, zero, sizeof zero))
@@ -1020,7 +1036,8 @@ extern "C" void code_resolve_data(types::Code *code, const types::Module *module
         const types::DataFixup *fix = &code->data_fixups[i];
         types::size_t address = symbol_address(module, fix->loc, fix->target, fix->function,
                                         text, storage);
-        abi::put_le(code->data[fix->storage].bytes + fix->offset, base + address, 8);
+        abi::put_le(code->data[fix->storage].bytes + fix->offset,
+                    code_address_addend(fix->loc, base + address, fix->addend), 8);
     }
 }
 
@@ -1089,7 +1106,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
         if (function)
             id = abi::ir_function(m, reloc->symbol);
         abi::code_add_data_fixup(code, target, (types::DataFixup){reloc->loc, g->offset + reloc->offset,
-                            g->storage, (unsigned)id, function});
+                            g->storage, (unsigned)id, function, reloc->addend});
     }
     if (executable)
         abi::code_bind_runtime(code, target, m);

@@ -725,6 +725,8 @@ static void digest_bytes(unsigned char output[types::DIGEST_SIZE], const void *b
 
 extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target)
 {
+    if (target->format != types::OBJECT_ELF)
+        abi::fail((source::Location){0}, "coverage output is unavailable for target object format", target->name);
     unsigned char layout[4];
     if (abi::strcmp(target->os, "linux"))
         abi::fail((source::Location){0}, "coverage output requires a Linux target", target->name);
@@ -893,6 +895,7 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);
     cache->directory = options->cache_directory;
+    cache->format = target->format;
 }
 
 static void digest_number(types::Digest *digest, types::uint64_t number)
@@ -956,6 +959,15 @@ static types::uint64_t cache_length(const unsigned char *bytes)
     return length;
 }
 
+static int matching_cache_format(types::ObjectFormat format, const unsigned char *bytes, types::uint64_t size)
+{
+    if (!size)
+        return 1;
+    if (format == types::OBJECT_MACHO)
+        return size >= 32 && !abi::memcmp(bytes, "\317\372\355\376", 4);
+    return size >= 64 && !abi::memcmp(bytes, "\177ELF", 4);
+}
+
 extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceModule *unit,
                                 const types::SourceModule *entry)
 {
@@ -972,7 +984,7 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
         const unsigned char *trailer = bytes + payload;
         types::uint64_t object = cache_length(trailer), interface = cache_length(trailer + 8);
         if (interface && object <= payload && payload - object == interface &&
-            (!object || (object >= 64 && !abi::memcmp(bytes, "\177ELF", 4))) &&
+            matching_cache_format(cache->format, bytes, object) &&
             !abi::memcmp(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE)) {
             digest_bytes(checksum, bytes, size - types::DIGEST_SIZE);
             if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum)) {
@@ -1180,8 +1192,6 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
-    if (format == types::BUILD_EXECUTABLE)
-        abi::object_check_executable(t, (source::Location){target_path, 1, 1});
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -1225,8 +1235,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     if (profile) {
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
     } else {
-        abi::elf_link_images(t, m, code, objects, i, "main");
-        abi::elf_write(output, t, m, code, 1);
+        abi::object_link_images(output, t, m, code, objects, i);
     }
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;

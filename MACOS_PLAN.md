@@ -51,3 +51,10 @@
 每个可独立验证的阶段分别提交，机械重构、目标实现、对应测试和设计更新按范围组织。每次提交前对拟提交内容运行完整的 `make quality`，同时运行该阶段新增的 macOS 验收。LLVM 和 Apple 工具链用于开发门禁与对拍。现有 Linux 原生覆盖率继续回归，macOS 原生计数输出按 [待办清单](TODO.md#原生覆盖率) 跟踪。[门禁规则](AGENTS.md#提交门禁)
 
 参考环境已验证 macOS 15.7.2、SDK 26.1 和 Apple Silicon 上的对象链接与签名检查。用 `xcrun clang -arch arm64` 编译参考对象，再用 `xcrun ld` 链接，产物运行返回 42，`otool` 显示 `MH_EXECUTE` 和系统 `libSystem` 依赖，`codesign --verify --strict` 通过。该记录用于第 2 阶段对拍。
+
+## 实施记录
+
+- `40403f6` 完成对象格式选择、AArch64 规则复用、Darwin ABI 与 Mach-O 对象输出。固定用例的三个 Linux ELF 与迁移前字节一致。原生 Mac 上由 Apple `ld` 验证跨对象地址和双向 ABI 调用。
+- `ddac5bc` 将 Linux 宿主与 Darwin 绑定迁到 CCX，接通 macOS 自举清单。由 CCX 生成完整编译器对象，再由 Apple `ld` 链接的编译器通过 macOS 本机回归。
+- `2eff4b3` 将函数容量从 512 增至 1024。Linux 的过渡种子由 `40403f6` 已验收的 AArch64 Stage 3 用该版本源码分别交叉构建。
+- 内置 Mach-O 链接在 macOS 15.7.2 完成三阶段自举，两代后续产物字节一致并通过签名与运行回归。验证工具通过 Darwin 进程事件核对每轮重建，目标运行时依赖为系统 `dyld` 与 `libSystem`。Linux 静态与 Mach-O 目标继续由同一个 CCX 二进制生成。[验证命令](DESIGN.md#macos-arm64-自举)

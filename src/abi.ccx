@@ -21,7 +21,8 @@ export extern "C" types::Operation *ir_append(types::Function *f, source::Locati
 export extern "C" types::Block *ir_append_block(types::Function *f, source::Location loc);
 export extern "C" int ir_block(const types::Function *f, const char *name);
 export extern "C" int ir_block_reachable(const types::Function *f, unsigned index);
-export extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const char *object, unsigned offset, const char *symbol);
+export extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const char *object,
+                       unsigned offset, const char *symbol, types::int64_t addend);
 export extern "C" unsigned ir_define(types::Function *f, source::Location loc, const char *id, types::Type type, int block, int order);
 export extern "C" void ir_free_function(types::Function *f);
 export extern "C" void ir_free_module(types::Module *m);
@@ -55,6 +56,9 @@ export extern "C" void code_add_data_fixup(types::Code *code, const types::Targe
 export extern "C" void code_bind_main(types::Code *code, const types::Target *target, const types::Function *main);
 export extern "C" void code_bind_runtime(types::Code *code, const types::Target *target, types::Module *m);
 export extern "C" void code_check_address(const types::Target *target, source::Location loc, const unsigned char *bytes);
+export extern "C" void code_patch_address(const types::Target *target, source::Location loc, unsigned char *bytes,
+                        types::int64_t destination, types::int64_t place);
+export extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend);
 export extern "C" types::size_t code_data(types::Code *code, types::Storage storage, source::Location loc, const unsigned char *bytes,
                  types::size_t size, unsigned alignment);
 export extern "C" void code_patch_call(types::Code *code, const types::Target *target, source::Location loc, types::size_t from, types::size_t to);
@@ -75,11 +79,16 @@ export extern "C" void elf_write(const char *path, const types::Target *target, 
                types::Code *code, int executable);
 export extern "C" unsigned char *macho_object(const types::Target *target, const types::Module *module,
                             const types::Code *code, types::size_t *size);
+export extern "C" void macho_link(const char *path, const types::Target *target, types::Code *code,
+                const types::ObjectImage *objects, unsigned count, const char *entry);
 export extern "C" unsigned char *object_image(const types::Target *target, const types::Module *module,
                             types::Code *code, int executable, types::size_t *size);
 export extern "C" void object_write(const char *path, const types::Target *target, const types::Module *module,
                   types::Code *code, int executable);
-export extern "C" void object_check_executable(const types::Target *target, source::Location loc);
+export extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
+                       types::Code *code, const types::ObjectImage *images, unsigned count);
+export extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
+                       types::Code *code, const char *const *inputs, unsigned count);
 export extern "C" unsigned char *host_read_binary(const char *path, types::size_t *size);
 export extern "C" void *memchr(const void *bytes, int value, types::size_t size);
 export extern "C" char *strcat(char *dst, const char *src);
