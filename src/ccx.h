@@ -8,6 +8,7 @@
 #define MAX_INSNS 64
 #define MAX_RULES 128
 #define MAX_RULE_STEPS 8
+#define MAX_TARGET_DEFINES 16
 #define MAX_FIELDS 16
 #define MAX_OPERANDS 4
 #define MAX_REG_ARGS 16
@@ -21,7 +22,7 @@
 #define MAX_VALUES 4096
 #define MAX_IR_OPS 4096
 #define MAX_STACK_OBJECT (64 * 1024)
-#define MAX_CODE (1024 * 1024)
+#define MAX_CODE (2 * 1024 * 1024)
 #define MAX_FIXUPS (MAX_CODE / 4)
 #define MAX_DATA_RELOCS 4096
 
@@ -70,8 +71,8 @@ typedef struct {
 
 typedef struct {
     char name[NAME_SIZE];
-    uint32_t word;
-    unsigned argc, fields;
+    uint64_t word;
+    unsigned bytes, argc, fields;
     Constraint constraints[MAX_OPERANDS];
     Field field[MAX_FIELDS];
 } Instruction;
@@ -89,16 +90,20 @@ typedef struct {
 
 typedef struct {
     char name[NAME_SIZE];
-    unsigned machine, flags, call_reloc;
+    unsigned machine, flags, call_reloc, text_align;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
-    int page_address;
-    unsigned stack, alignment, result, second_result, indirect_result, link, scratch[3];
+    unsigned call_field, address_field;
+    int page_address, rip_address, pc_end;
+    unsigned stack, alignment, stack_return, result, second_result, indirect_result, link, scratch[3];
     unsigned aggregate_words;
-    int aggregate_full, normalize_i32;
+    int aggregate_full, aggregate_stack, return_pointer, normalize_i32, save_scratch, syscall_stack;
+    int branch_flags;
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
-    unsigned instruction_count, rule_count;
+    unsigned instruction_count, rule_count, define_count;
+    char define_names[MAX_TARGET_DEFINES][NAME_SIZE];
+    char define_values[MAX_TARGET_DEFINES][NAME_SIZE];
     Instruction instructions[MAX_INSNS];
     Rule rules[MAX_RULES];
 } Target;
@@ -245,6 +250,7 @@ int take(Parser *p, const char *text);
 void expect(Parser *p, const char *text);
 void name(Parser *p, char out[NAME_SIZE]);
 int64_t number(Parser *p);
+uint64_t unsigned_number(Parser *p);
 uint64_t c_number(Parser *p, int *is_unsigned, int *is_long);
 unsigned bounded(Parser *p, unsigned max);
 
@@ -252,8 +258,9 @@ void target_parse(Target *t, Parser *p);
 unsigned target_layout(const Target *t);
 const Rule *target_rule(const Target *t, const char *name);
 int target_fits(const Target *t, const Rule *rule, const int64_t *args);
-uint32_t target_step_word(const Target *t, const Rule *rule, unsigned index,
-                          const int64_t *args, Location loc);
+unsigned target_bytes(const Target *t, const Rule *rule);
+void target_encode(const Target *t, const Rule *rule, const int64_t *args,
+                   Location loc, unsigned char *out);
 uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Location loc);
 
 void ir_parse(Module *m, Parser *p);
@@ -269,7 +276,8 @@ void ir_free_module(Module *m);
 void ir_data_relocation(Module *m, Location loc, const char *object, unsigned offset, const char *symbol);
 void ir_write(const char *path, const Module *m);
 void c_parse(Module *m, const Target *t, Parser *p);
-void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count);
+void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count,
+                  const Target *target);
 void c_source_free(CSource *s);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);

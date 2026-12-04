@@ -2,10 +2,20 @@
 
 #include <string.h>
 
-/* Linux asm-generic syscall numbers and flags for RV64 and AArch64. */
+/* Linux syscall numbers used by the minimal runtime. */
+#ifdef __CCX_LINUX_X86_64
+enum {
+    SYS_FCHMOD = 91, SYS_OPENAT = 257, SYS_CLOSE = 3, SYS_LSEEK = 8,
+    SYS_READ = 0, SYS_WRITE = 1, SYS_EXIT = 60, SYS_MUNMAP = 11, SYS_MMAP = 9
+};
+#else
 enum {
     SYS_FCHMOD = 52, SYS_OPENAT = 56, SYS_CLOSE = 57, SYS_LSEEK = 62,
-    SYS_READ = 63, SYS_WRITE = 64, SYS_EXIT = 93, SYS_MUNMAP = 215, SYS_MMAP = 222,
+    SYS_READ = 63, SYS_WRITE = 64, SYS_EXIT = 93, SYS_MUNMAP = 215, SYS_MMAP = 222
+};
+#endif
+
+enum {
     AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4,
     ERROR_NOT_DIRECTORY = 20, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_TRUNCATE = 512,
     SEEK_START = 0, SEEK_END = 2, PROT_READ_WRITE = 3, MAP_PRIVATE_ANONYMOUS = 34,

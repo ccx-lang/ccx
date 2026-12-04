@@ -687,7 +687,8 @@ static void process_file(Preprocessor *p, const char *path, char *source, unsign
     host_resize(source, 0);
 }
 
-void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count)
+void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count,
+                  const Target *target)
 {
     unsigned i;
     Preprocessor *p = host_resize(NULL, sizeof *p);
@@ -695,6 +696,15 @@ void c_preprocess(CSource *s, const char *path, const char *const *directories, 
     p->out = s;
     p->directories = directories;
     p->directory_count = count;
+    if (target) {
+        for (i = 0; i < target->define_count; ++i) {
+            char definition[2 * NAME_SIZE];
+            strcpy(definition, target->define_names[i]);
+            strcat(definition, " ");
+            strcat(definition, target->define_values[i]);
+            define_macro(p, definition, (Location){path, 0, 0});
+        }
+    }
     process_file(p, path, host_read(path), 0);
     s->text = p->text.text ? p->text.text : copy("", 0);
     for (i = 0; i < p->macros; ++i) {

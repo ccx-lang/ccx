@@ -721,21 +721,27 @@ if "$ccx" --emit=obj "$tmp/dead_edge.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
 fi
 grep -q "SSA definition does not dominate use" "$tmp/error"
 
-"$ccx" target check targets/aarch64-linux-lp64.target
-sed 's/riscv64-linux-lp64/aarch64-linux-lp64/' "$tmp/constant.ir" > "$tmp/arm_constant.ir"
-"$ccx" --emit=bin "$tmp/arm_constant.ir" -o "$tmp/arm_constant.bin"
-bytes=$(od -An -tx1 -v "$tmp/arm_constant.bin" | tr -d '[:space:]')
-test "$bytes" = 400580d2c0035fd6
-"$ccx" --target=aarch64-linux-lp64 --emit=ir tests/members.c -o "$tmp/arm_members.ir"
-"$ccx" --emit=exe "$tmp/arm_members.ir" -o "$tmp/arm_members_from_ir"
-"$ccx" --target=aarch64-linux-lp64 --emit=exe tests/members.c -o "$tmp/arm_members"
-"$ccx" --target=aarch64-linux-lp64 --emit=exe tests/bitwise.c -o "$tmp/arm_bitwise"
-"$ccx" --target=aarch64-linux-lp64 --emit=exe tests/aggregate_returns.c -o "$tmp/arm_aggregate"
-"$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/main_args.c" -o "$tmp/arm_main_args"
-"$ccx" build "$tmp/build.ccx" --target-file=targets/aarch64-linux-lp64.target -o "$tmp/arm_manifest"
-"$ccx" --target=aarch64-linux-lp64 --emit=obj tests/data_relocations.c -o "$tmp/arm_reloc.o"
-"$ccx" --target=aarch64-linux-lp64 --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/arm_reloc_defs.o"
-"$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/arm_reloc.o" "$tmp/arm_reloc_defs.o" -o "$tmp/arm_linked"
+for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
+    case $profile in
+        aarch64-*) arch=arm; expected=400580d2c0035fd6 ;;
+        x86-*) arch=x86; expected=4881c4f8ffffff4c89a4240000000048c7c02a0000004c8ba424000000004881c408000000c3 ;;
+    esac
+    "$ccx" target check "targets/$profile.target"
+    sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
+    "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
+    bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
+    test "$bytes" = "$expected"
+    "$ccx" --target="$profile" --emit=ir tests/members.c -o "$tmp/${arch}_members.ir"
+    "$ccx" --emit=exe "$tmp/${arch}_members.ir" -o "$tmp/${arch}_members_from_ir"
+    "$ccx" --target="$profile" --emit=exe tests/members.c -o "$tmp/${arch}_members"
+    "$ccx" --target="$profile" --emit=exe tests/bitwise.c -o "$tmp/${arch}_bitwise"
+    "$ccx" --target="$profile" --emit=exe tests/aggregate_returns.c -o "$tmp/${arch}_aggregate"
+    "$ccx" --target="$profile" --emit=exe "$tmp/main_args.c" -o "$tmp/${arch}_main_args"
+    "$ccx" build "$tmp/build.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_manifest"
+    "$ccx" --target="$profile" --emit=obj tests/data_relocations.c -o "$tmp/${arch}_reloc.o"
+    "$ccx" --target="$profile" --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/${arch}_reloc_defs.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/${arch}_reloc.o" "$tmp/${arch}_reloc_defs.o" -o "$tmp/${arch}_linked"
+done
 
 run_target()
 {
@@ -788,13 +794,14 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/main_args_linked"
 fi
 
-runner=${QEMU_AARCH64:-}
-if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ]; }; then
-    run_target "$tmp/arm_members"
-    run_target "$tmp/arm_members_from_ir"
-    run_target "$tmp/arm_bitwise"
-    run_target "$tmp/arm_aggregate"
-    run_target "$tmp/arm_main_args"
-    run_target "$tmp/arm_manifest"
-    run_target "$tmp/arm_linked"
-fi
+for machine in aarch64 x86_64; do
+    case $machine in
+        aarch64) arch=arm; runner=${QEMU_AARCH64:-} ;;
+        x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
+    esac
+    if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
+        for fixture in members members_from_ir bitwise aggregate main_args manifest linked; do
+            run_target "$tmp/${arch}_$fixture"
+        done
+    fi
+done

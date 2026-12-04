@@ -3,6 +3,12 @@
 
 long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
 
+#ifdef __CCX_LINUX_X86_64
+#define SYS_UNLINKAT 263
+#else
+#define SYS_UNLINKAT 35
+#endif
+
 static int check_allocation(void)
 {
     unsigned char *bytes = host_resize(NULL, 16);
@@ -71,8 +77,8 @@ int main(int argc, char **argv)
     valid = size == strlen(contents) && !memcmp(binary, contents, size) && !strcmp(text, contents);
     host_resize(binary, 0);
     host_resize(text, 0);
-    c_preprocess(&source, path, NULL, 0);
-    if (__ccx_syscall6(-100, (long)path, 0, 0, 0, 0, 35))
+    c_preprocess(&source, path, NULL, 0, NULL);
+    if (__ccx_syscall6(-100, (long)path, 0, 0, 0, 0, SYS_UNLINKAT))
         return 3;
 
     c_parser_init(&parser, path, &source);

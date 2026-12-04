@@ -173,6 +173,20 @@ static uint64_t digits(const char *s, unsigned base, uint64_t max, const Parser 
     return value;
 }
 
+uint64_t unsigned_number(Parser *p)
+{
+    const char *s = p->text;
+    unsigned base = 10;
+    uint64_t value;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+    }
+    value = digits(s, base, UINT64_MAX, p);
+    next(p);
+    return value;
+}
+
 int64_t number(Parser *p)
 {
     const char *s = p->text;

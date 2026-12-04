@@ -167,6 +167,8 @@ def run(args, report):
         env["QEMU_RISCV64"] = runner[0]
     if args.aarch64_runner:
         env["QEMU_AARCH64"] = str(executable(args.aarch64_runner))
+    if args.x86_64_runner:
+        env["QEMU_X86_64"] = str(executable(args.x86_64_runner))
     command([unit], report / "unit.log", env)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
     native = report / "reference"
@@ -198,6 +200,7 @@ def main():
     parser.add_argument("--llvm-bin", type=lambda p: Path(p).resolve())
     parser.add_argument("--rv64-runner", help="path to a program that runs a single RV64 ELF")
     parser.add_argument("--aarch64-runner", help="path to a program that runs a single AArch64 ELF")
+    parser.add_argument("--x86-64-runner", help="path to a program that runs a single x86-64 ELF")
     parser.add_argument("--compiler-under-test", help="compiler or wrapper to run extra regressions")
     parser.add_argument("--fuzz-runs", type=int, default=20000)
     args = parser.parse_args()

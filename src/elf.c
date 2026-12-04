@@ -88,10 +88,17 @@ static void program(unsigned char *p, unsigned type, unsigned flags, size_t offs
     put_le(p + 48, align, 8);
 }
 
-static void relocation(unsigned char *r, size_t offset, size_t symbol_id, unsigned type)
+static void relocation(unsigned char *r, size_t offset, size_t symbol_id, unsigned type,
+                       int64_t addend)
 {
     put_le(r, offset, 8);
     put_le(r + 8, ((uint64_t)symbol_id << 32) | type, 8);
+    put_le(r + 16, (uint64_t)addend, 8);
+}
+
+static int64_t relocation_addend(const Target *target, const Rule *rule, unsigned field)
+{
+    return target->pc_end ? -(int64_t)(target_bytes(target, rule) - field) : 0;
 }
 
 typedef struct {
@@ -181,7 +188,7 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
         str_size += sizeof start_name;
     } else {
         for (i = 0; i < code->fix_count; ++i)
-            if (code->fixups[i].kind != FIX_CALL)
+            if (code->fixups[i].kind != FIX_CALL && !target->rip_address)
                 pairs++;
         anchors = target->page_address ? 0 : pairs;
         if (anchors)
@@ -252,7 +259,8 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
     for (i = 0; i < sections; ++i)
         memcpy(image + shstrtab + name_offsets[i], names[i], strlen(names[i]) + 1);
     table = image + shoff;
-    section(table + TEXT * SECTION_HEADER, name_offsets[TEXT], 1, 6, text_addr, text, code->size, 4);
+    section(table + TEXT * SECTION_HEADER, name_offsets[TEXT], 1, 6, text_addr, text, code->size,
+            target->text_align);
     section(table + SYMTAB * SECTION_HEADER, name_offsets[SYMTAB], 2, 0, 0, symtab, sym_size, 8);
     put_le(table + SYMTAB * SECTION_HEADER + 40, STRTAB, 4);
     put_le(table + SYMTAB * SECTION_HEADER + 44, plan.first_global, 4);
@@ -286,7 +294,14 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
             const Fixup *fix = &code->fixups[i];
             size_t id = fix->kind == FIX_OBJECT ? plan.objects[fix->target] : plan.functions[fix->target];
             if (fix->kind == FIX_CALL) {
-                relocation(image + r, fix->offset, id, target->call_reloc);
+                const Rule *call = target_rule(target, "call");
+                relocation(image + r, fix->offset + target->call_field, id, target->call_reloc,
+                           relocation_addend(target, call, target->call_field));
+                r += RELA;
+            } else if (target->rip_address) {
+                const Rule *addr = target_rule(target, "addr.high");
+                relocation(image + r, fix->offset + target->address_field, id, target->addr_hi_reloc,
+                           relocation_addend(target, addr, target->address_field));
                 r += RELA;
             } else {
                 size_t low_id = id;
@@ -294,8 +309,8 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
                     low_id = next_anchor++;
                     symbol(image + symtab + low_id * SYMBOL, 1, 0, TEXT, fix->offset, 0);
                 }
-                relocation(image + r, fix->offset, id, target->addr_hi_reloc);
-                relocation(image + r + RELA, fix->offset + 4, low_id, target->addr_lo_reloc);
+                relocation(image + r, fix->offset, id, target->addr_hi_reloc, 0);
+                relocation(image + r + RELA, fix->offset + 4, low_id, target->addr_lo_reloc, 0);
                 r += 2 * RELA;
             }
         }
@@ -312,7 +327,7 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
         for (i = 0; i < code->data_fix_count; ++i) {
             const DataFixup *fix = &code->data_fixups[i];
             size_t id = fix->function ? plan.functions[fix->target] : plan.objects[fix->target];
-            relocation(image + data_rela[fix->storage], fix->offset, id, target->absolute_reloc);
+            relocation(image + data_rela[fix->storage], fix->offset, id, target->absolute_reloc, 0);
             data_rela[fix->storage] += RELA;
         }
     }
@@ -597,28 +612,53 @@ static void link_relocations(const Target *target, Code *code, Location loc, Spa
                              size_t first, size_t start)
 {
     size_t i, previous = 0;
-    int64_t zero[MAX_OPERANDS] = {0};
-    uint32_t placeholder = target_word(target, target_rule(target, "call"), zero, loc);
+    int have_previous = 0;
+    const Rule *call = target_rule(target, "call");
+    int64_t operands[MAX_OPERANDS] = {0};
+    unsigned char call_bytes[8], address_bytes[8];
+    unsigned call_size = target_bytes(target, call), address_size = 0;
+    target_encode(target, call, operands, loc, call_bytes);
+    if (target->rip_address) {
+        const Rule *address = target_rule(target, "addr.high");
+        operands[0] = target->scratch[0];
+        address_size = target_bytes(target, address);
+        target_encode(target, address, operands, loc, address_bytes);
+    }
     for (i = 0; i < relocs.size; i += RELA) {
         const unsigned char *r = relocs.bytes + i;
         uint64_t offset = get_le(r, 8), info = get_le(r + 8, 8), index = info >> 32;
         unsigned type = (unsigned)(uint32_t)info;
-        size_t last = (size_t)offset;
+        size_t origin = (size_t)offset, last = origin;
+        uint64_t addend = get_le(r + 16, 8);
         LinkedSymbol s;
         Fixup *fix;
-        if (get_le(r + 16, 8) || index < first || index >= symbols.size / SYMBOL ||
-            (i && offset <= previous) || offset % 4 || offset >= text.size)
+        if (index < first || index >= symbols.size / SYMBOL || offset >= text.size)
             fail(loc, "malformed ELF relocation", NULL);
         s = ids[index - first];
         if (type == target->call_reloc) {
-            if (s.kind != FIX_FUNCTION_ADDRESS || get_le(text.bytes + offset, 4) != placeholder)
+            if (s.kind != FIX_FUNCTION_ADDRESS || origin < target->call_field ||
+                addend != (uint64_t)relocation_addend(target, call, target->call_field))
                 fail(loc, "unsupported or malformed call relocation", NULL);
+            origin -= target->call_field;
+            if (text.size - origin < call_size || memcmp(text.bytes + origin, call_bytes, call_size))
+                fail(loc, "unsupported or malformed call relocation", NULL);
+            last = origin + call_size - 1;
             s.kind = FIX_CALL;
+        } else if (type == target->addr_hi_reloc && target->rip_address) {
+            const Rule *address = target_rule(target, "addr.high");
+            if (origin < target->address_field ||
+                addend != (uint64_t)relocation_addend(target, address, target->address_field))
+                fail(loc, "malformed relative address relocation", NULL);
+            origin -= target->address_field;
+            if (text.size - origin < address_size ||
+                memcmp(text.bytes + origin, address_bytes, address_size))
+                fail(loc, "malformed relative address relocation", NULL);
+            last = origin + address_size - 1;
         } else if (type == target->addr_hi_reloc) {
             const unsigned char *lo, *anchor;
             uint64_t lo_info, lo_index;
-            if (text.size - offset < 8 || relocs.size - i < 2 * RELA)
-                fail(loc, "incomplete ELF address relocation pair", NULL);
+            if (text.size - offset < 8 || relocs.size - i < 2 * RELA || addend)
+                fail(loc, "incomplete or malformed ELF address relocation pair", NULL);
             lo = r + RELA;
             lo_info = get_le(lo + 8, 8);
             lo_index = lo_info >> 32;
@@ -637,17 +677,20 @@ static void link_relocations(const Target *target, Code *code, Location loc, Spa
                     fail(loc, "address relocation does not reference its local high anchor", NULL);
             }
             code_check_address(target, loc, text.bytes + offset);
-            last += 4;
+            last += 7;
             i += RELA;
         } else {
             fail(loc, "unsupported ELF relocation type", NULL);
         }
+        if ((have_previous && origin <= previous) || origin % target->text_align)
+            fail(loc, "malformed ELF relocation", NULL);
         if (code->fix_count == MAX_FIXUPS)
             fail(loc, "too many linked relocations", NULL);
         previous = last;
+        have_previous = 1;
         fix = &code->fixups[code->fix_count++];
         fix->loc = loc;
-        fix->offset = start + (size_t)offset;
+        fix->offset = start + origin;
         fix->target = s.id;
         fix->kind = s.kind;
     }
@@ -723,7 +766,7 @@ static void link_object(const Target *target, Module *module, Code *code,
     if (get_le(section_meta + 40, 4) != SYMTAB || get_le(section_meta + 44, 4) != TEXT ||
         get_le(section_meta + 56, 8) != RELA || relocs.size % RELA)
         fail(loc, "invalid ELF relocation table", NULL);
-    if (text.size % 4 || text.size > MAX_CODE - start)
+    if (text.size % target->text_align || text.size > MAX_CODE - start)
         fail(loc, "object code exceeds size limit or is misaligned", NULL);
     memcpy(code->bytes + start, text.bytes, text.size);
     code->size += text.size;
@@ -745,7 +788,7 @@ static void link_object(const Target *target, Module *module, Code *code,
             mapped->id = link_global(module, loc, name, internal, section, offset, size, sig, data);
         } else {
             if (kind != 2 || (section && section != TEXT) ||
-                (section && (!size || (offset | size) % 4 || offset >= text.size ||
+                (section && (!size || (offset | size) % target->text_align || offset >= text.size ||
                              size > text.size - offset)) || (!section && (offset || size)))
                 fail(loc, "unsupported or malformed ELF function symbol", name);
             mapped->kind = FIX_FUNCTION_ADDRESS;

@@ -126,7 +126,7 @@ int main(int argc, char **argv)
         fail(loc, "compilation takes exactly one C or IR file", mode);
     if (!strcmp(mode, "c")) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
-        c_preprocess(&c_source, input, includes, include_count);
+        c_preprocess(&c_source, input, includes, include_count, &target);
         c_parser_init(&p, input, &c_source);
         c_parse(&module, &target, &p);
     } else {

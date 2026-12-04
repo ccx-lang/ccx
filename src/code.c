@@ -9,7 +9,7 @@ typedef struct {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
-    unsigned return_slot;
+    unsigned return_slot, scratch_slot;
     unsigned *objects;
     unsigned parameters[MAX_ARGS];
 } Emitter;
@@ -33,14 +33,11 @@ static void emit_rule(Emitter *e, const Rule *rule, Location loc,
                       int64_t a, int64_t b, int64_t c)
 {
     int64_t operands[MAX_OPERANDS] = {a, b, c};
-    unsigned i;
-    if (e->code->size > MAX_CODE - 4 * rule->count)
+    unsigned size = target_bytes(e->target, rule);
+    if (e->code->size > MAX_CODE - size)
         fail(loc, "machine code exceeds size limit", NULL);
-    for (i = 0; i < rule->count; ++i) {
-        uint32_t word = target_step_word(e->target, rule, i, operands, loc);
-        put_le(e->code->bytes + e->code->size, word, 4);
-        e->code->size += 4;
-    }
+    target_encode(e->target, rule, operands, loc, e->code->bytes + e->code->size);
+    e->code->size += size;
 }
 
 static void emit(Emitter *e, const char *name, Location loc, int64_t a, int64_t b)
@@ -48,17 +45,18 @@ static void emit(Emitter *e, const char *name, Location loc, int64_t a, int64_t 
     emit_rule(e, required(e->target, name, loc), loc, a, b, 0);
 }
 
-static void patch(Emitter *e, const char *rule, Location loc, size_t from, size_t to,
+static void patch(Emitter *e, const char *name, Location loc, size_t from, size_t to,
                   int64_t first, int conditional)
 {
+    const Rule *rule = required(e->target, name, loc);
     int64_t distance = (int64_t)to - (int64_t)from;
-    int64_t operands[MAX_OPERANDS] = {distance};
-    if (conditional) {
-        operands[0] = first;
+    int64_t operands[MAX_OPERANDS] = {0};
+    if (e->target->pc_end)
+        distance -= target_bytes(e->target, rule);
+    operands[0] = conditional ? first : distance;
+    if (conditional)
         operands[1] = distance;
-    }
-    put_le(e->code->bytes + from,
-           target_word(e->target, required(e->target, rule, loc), operands, loc), 4);
+    target_encode(e->target, rule, operands, loc, e->code->bytes + from);
 }
 
 static void forward(Emitter *e, Location loc, unsigned destination, FixKind kind)
@@ -76,7 +74,8 @@ static void forward(Emitter *e, Location loc, unsigned destination, FixKind kind
     } else {
         unsigned reg = e->target->scratch[0];
         emit(e, "addr.high", loc, reg, 0);
-        emit(e, "addr.low", loc, reg, 0);
+        if (!e->target->rip_address)
+            emit(e, "addr.low", loc, reg, 0);
     }
 }
 
@@ -200,39 +199,49 @@ static void binary(Emitter *e, const Operation *op)
     stack_store(e, op->loc, a, slot(e, op->result), 0);
 }
 
-static unsigned stack_args(const Target *target, unsigned argc)
-{
-    return argc > target->argc ? (argc - target->argc) * 8 : 0;
-}
-
 static int byval_indirect(const Target *t, Byval b)
 {
     return b.size > 8 * t->aggregate_words;
 }
 
-static unsigned argument_words(const Target *t, Byval b)
+typedef struct {
+    unsigned reg, registers, stack, words;
+    int indirect;
+} ArgumentPlacement;
+
+static ArgumentPlacement argument_place(const Target *t, Byval b, unsigned *reg, unsigned *stack)
 {
-    return !b.size || byval_indirect(t, b) ? 1 : align_up(b.size, 8) / 8;
+    ArgumentPlacement place;
+    int large = byval_indirect(t, b);
+    unsigned available = t->argc - *reg;
+    place.indirect = large && !t->aggregate_stack;
+    place.words = !b.size || place.indirect ? 1 : align_up(b.size, 8) / 8;
+    place.registers = place.words < available ? place.words : available;
+    if (t->aggregate_stack && b.size && (large || place.registers < place.words)) {
+        place.registers = 0;
+    } else if (t->aggregate_full && place.registers < place.words) {
+        *reg = t->argc;
+        place.registers = 0;
+    }
+    place.reg = *reg;
+    place.stack = *stack;
+    *reg += place.registers;
+    *stack += (place.words - place.registers) * 8;
+    return place;
 }
 
-static unsigned argument_start(const Target *target, unsigned word, unsigned size)
-{
-    if (target->aggregate_full && word < target->argc && word + size > target->argc)
-        return target->argc;
-    return word;
-}
-
-static unsigned indirect_result_register(const Target *target, Location loc, unsigned *word)
+static unsigned indirect_result_register(const Target *target, Location loc, unsigned *reg)
 {
     if (target->indirect_result < 64)
         return target->indirect_result;
     if (!target->argc)
         fail(loc, "target lacks an aggregate return pointer register", target->name);
-    return target->args[(*word)++];
+    return target->args[(*reg)++];
 }
 
 typedef struct {
     Byval byval[MAX_ARGS];
+    ArgumentPlacement arg[MAX_ARGS];
     unsigned copies[MAX_ARGS];
     unsigned space, return_copy;
 } CallLayout;
@@ -241,17 +250,20 @@ static CallLayout call_layout(Emitter *e, const Operation *op, const Module *m)
 {
     CallLayout layout = {0};
     const Function *f = op->kind == CALL ? &m->functions[ir_function(m, op->name)] : NULL;
-    unsigned a, words = byval_indirect(e->target, op->return_layout) && e->target->indirect_result == 64;
+    unsigned a, reg = byval_indirect(e->target, op->return_layout) && e->target->indirect_result == 64;
+    if (reg && !e->target->argc)
+        fail(op->loc, "target lacks an aggregate return pointer register", e->target->name);
     for (a = 0; a < op->argc; ++a) {
-        unsigned size;
         layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
-        size = argument_words(e->target, layout.byval[a]);
-        words = argument_start(e->target, words, size) + size;
+        layout.arg[a] = argument_place(e->target, layout.byval[a], &reg, &layout.space);
     }
-    layout.space = stack_args(e->target, words);
     for (a = 0; a < op->argc; ++a) {
         Byval b = layout.byval[a];
-        if (b.size) {
+        if (!b.size)
+            continue;
+        if (e->target->aggregate_stack && !layout.arg[a].registers) {
+            layout.copies[a] = layout.arg[a].stack;
+        } else {
             layout.copies[a] = layout.space;
             layout.space += align_up(b.size, 8);
         }
@@ -320,25 +332,28 @@ static void call(Emitter *e, const Operation *op, const Module *module)
     const Target *target = e->target;
     CallLayout layout = call_layout(e, op, module);
     int indirect = byval_indirect(target, op->return_layout);
-    unsigned a, word = 0;
+    unsigned a, first_reg = 0;
     if (indirect)
-        read_value(e, &op->destination, indirect_result_register(target, op->loc, &word));
+        read_value(e, &op->destination, indirect_result_register(target, op->loc, &first_reg));
     for (a = 0; a < op->argc; ++a) {
         Byval b = layout.byval[a];
-        unsigned n = argument_words(target, b), i;
-        word = argument_start(target, word, n);
-        if (b.size)
+        ArgumentPlacement place = layout.arg[a];
+        unsigned i;
+        if (b.size) {
             copy_argument(e, &op->args[a], b, layout.copies[a]);
-        for (i = 0; i < n; ++i, ++word) {
-            unsigned reg = word < target->argc ? target->args[word] : target->scratch[0];
+            if (target->aggregate_stack && !place.registers)
+                continue;
+        }
+        for (i = 0; i < place.words; ++i) {
+            unsigned reg = i < place.registers ? target->args[place.reg + i] : target->scratch[0];
             if (!b.size)
                 read_value(e, &op->args[a], reg);
-            else if (byval_indirect(target, b))
+            else if (place.indirect)
                 stack_address(e, op->loc, reg, layout.copies[a]);
             else
                 stack_load(e, op->loc, reg, layout.copies[a] + i * 8);
-            if (word >= target->argc)
-                stack_store(e, op->loc, reg, (word - target->argc) * 8, 0);
+            if (i >= place.registers)
+                stack_store(e, op->loc, reg, place.stack + (i - place.registers) * 8, 0);
         }
     }
     if (op->kind == ICALL) {
@@ -350,7 +365,7 @@ static void call(Emitter *e, const Operation *op, const Module *module)
     if (op->return_layout.size) {
         if (!indirect) {
             unsigned i;
-            for (i = 0; i < argument_words(target, op->return_layout); ++i)
+            for (i = 0; i < align_up(op->return_layout.size, 8) / 8; ++i)
                 stack_store(e, op->loc, result_register(target, op->loc, i), layout.return_copy + i * 8, 0);
             stack_address(e, op->loc, target->scratch[0], layout.return_copy);
             read_value(e, &op->destination, target->scratch[1]);
@@ -374,10 +389,12 @@ static void return_value(Emitter *e, const Operation *op)
         read_value(e, &op->args[0], t->scratch[0]);
         stack_load(e, op->loc, t->scratch[1], e->return_slot);
         copy_memory(e, op->loc, layout);
+        if (t->return_pointer)
+            stack_load(e, op->loc, t->result, e->return_slot);
     } else {
         unsigned i;
         copy_argument(e, &op->args[0], layout, e->return_slot);
-        for (i = 0; i < argument_words(t, layout); ++i)
+        for (i = 0; i < align_up(layout.size, 8) / 8; ++i)
             stack_load(e, op->loc, result_register(t, op->loc, i), e->return_slot + i * 8);
     }
 }
@@ -437,28 +454,34 @@ static void incoming_parameters(Emitter *e)
 {
     const Target *t = e->target;
     const Function *f = e->function;
-    unsigned a, word = 0;
+    unsigned a, reg = 0, stack = 0, stack_base = e->frame + t->stack_return;
     if (byval_indirect(t, f->return_layout)) {
-        unsigned reg = indirect_result_register(t, f->loc, &word);
-        stack_store(e, f->loc, reg, e->return_slot, 0);
+        unsigned pointer = indirect_result_register(t, f->loc, &reg);
+        stack_store(e, f->loc, pointer, e->return_slot, 0);
     }
     for (a = 0; a < f->argc; ++a) {
         Byval b = f->def[a].byval;
-        unsigned n = argument_words(t, b), i;
-        int direct = b.size && !byval_indirect(t, b);
-        word = argument_start(t, word, n);
-        for (i = 0; i < n; ++i, ++word) {
-            unsigned reg = word < t->argc ? t->args[word] : t->scratch[0];
-            if (word >= t->argc)
-                stack_load(e, f->loc, reg, e->frame + (word - t->argc) * 8);
+        ArgumentPlacement place = argument_place(t, b, &reg, &stack);
+        int direct = b.size && !place.indirect;
+        unsigned i;
+        if (b.size && t->aggregate_stack && !place.registers) {
+            unsigned pointer = t->scratch[0];
+            stack_address(e, f->loc, pointer, stack_base + place.stack);
+            stack_store(e, f->loc, pointer, slot(e, a), 0);
+            continue;
+        }
+        for (i = 0; i < place.words; ++i) {
+            unsigned value = i < place.registers ? t->args[place.reg + i] : t->scratch[0];
+            if (i >= place.registers)
+                stack_load(e, f->loc, value, stack_base + place.stack + (i - place.registers) * 8);
             if (!b.size)
-                canonical_i32(e, f->loc, reg, f->def[a].type);
-            stack_store(e, f->loc, reg, direct ? e->parameters[a] + i * 8 : slot(e, a), 0);
+                canonical_i32(e, f->loc, value, f->def[a].type);
+            stack_store(e, f->loc, value, direct ? e->parameters[a] + i * 8 : slot(e, a), 0);
         }
         if (direct) {
-            unsigned reg = t->scratch[0];
-            stack_address(e, f->loc, reg, e->parameters[a]);
-            stack_store(e, f->loc, reg, slot(e, a), 0);
+            unsigned pointer = t->scratch[0];
+            stack_address(e, f->loc, pointer, e->parameters[a]);
+            stack_store(e, f->loc, pointer, slot(e, a), 0);
         }
     }
 }
@@ -476,7 +499,7 @@ static void generate(Emitter *e, const Module *m)
         const Operation *op = &f->op[i];
         unsigned size = 0;
         if (op->kind == CALL || op->kind == ICALL) {
-            e->save_link = 1;
+            e->save_link = !t->stack_return;
             size = call_layout(e, op, m).space;
         } else if (op->kind == BR || op->kind == CBR) {
             size = op->edges[0].argc * 8;
@@ -487,6 +510,10 @@ static void generate(Emitter *e, const Module *m)
             e->reserve = size;
     }
     e->frame = slot(e, f->definitions) + 8 * e->save_link;
+    if (t->save_scratch) {
+        e->scratch_slot = e->frame;
+        e->frame += 8;
+    }
     if (f->return_layout.size) {
         e->return_slot = e->frame;
         e->frame += byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
@@ -508,11 +535,13 @@ static void generate(Emitter *e, const Module *m)
         e->objects[op->result] = e->frame;
         e->frame += op->size;
     }
-    e->frame = align_up(e->frame, t->alignment);
+    e->frame = align_up(e->frame + t->stack_return, t->alignment) - t->stack_return;
     if (e->frame)
         adjust_stack(e, f->loc, -(int64_t)e->frame);
     if (e->save_link)
         stack_store(e, f->loc, t->link, slot(e, f->definitions), 0);
+    if (t->save_scratch)
+        stack_store(e, f->loc, t->scratch[2], e->scratch_slot, 0);
     incoming_parameters(e);
 
     for (b = 0; b < f->blocks; ++b) {
@@ -531,6 +560,8 @@ static void generate(Emitter *e, const Module *m)
                 break;
             case RET:
                 return_value(e, op);
+                if (t->save_scratch)
+                    stack_load(e, op->loc, t->scratch[2], e->scratch_slot);
                 if (e->save_link)
                     stack_load(e, op->loc, t->link, slot(e, f->definitions));
                 if (e->frame)
@@ -546,10 +577,12 @@ static void generate(Emitter *e, const Module *m)
             case CBR: {
                 size_t skip;
                 read_value(e, &op->args[0], t->scratch[0]);
+                if (t->branch_flags)
+                    emit(e, "branch.test", op->loc, t->scratch[0], 0);
                 skip = e->code->size;
-                emit(e, "branch.zero", op->loc, t->scratch[0], 0);
+                emit(e, "branch.zero", op->loc, t->branch_flags ? 0 : t->scratch[0], 0);
                 edge(e, &op->edges[0], op->loc);
-                patch(e, "branch.zero", op->loc, skip, e->code->size, t->scratch[0], 1);
+                patch(e, "branch.zero", op->loc, skip, e->code->size, t->scratch[0], !t->branch_flags);
                 edge(e, &op->edges[1], op->loc);
                 break;
             }
@@ -652,7 +685,11 @@ void code_bind_main(Code *code, const Target *target, const Function *main)
         entry = code->size;
         emit(&e, "entry.argc", loc, target->args[0], target->stack);
         emit(&e, "entry.argv", loc, target->args[1], target->stack);
-        emit(&e, "jump", loc, (int64_t)main->offset - (int64_t)code->size, 0);
+        {
+            size_t jump = code->size;
+            emit(&e, "jump", loc, 0, 0);
+            patch(&e, "jump", loc, jump, main->offset, 0, 0);
+        }
     }
     code_patch_call(code, target, loc, 0, entry);
 }
@@ -668,12 +705,12 @@ static void bind_syscall(Code *code, const Target *target, Function *f, Location
     for (arg = 0; arg < f->argc; ++arg)
         if (f->def[arg].type != I64)
             fail(loc, "invalid runtime syscall signature", f->name);
-    if (target->argc < f->argc)
-        fail(loc, "runtime syscall requires seven argument registers", target->name);
+    if (target->argc < f->argc && !(target->syscall_stack && target->argc == 6))
+        fail(loc, "target cannot pass runtime syscall arguments", target->name);
     e.code = code;
     e.target = target;
     f->offset = code->size;
-    emit(&e, "syscall.number", loc, target->args[6], 0);
+    emit(&e, "syscall.number", loc, target->syscall_stack ? 0 : target->args[6], 0);
     emit(&e, "syscall.enter", loc, 0, 0);
     emit(&e, "return", loc, 0, 0);
     f->size = code->size - f->offset;
@@ -756,6 +793,11 @@ void code_resolve(Code *code, const Target *target, const Module *module,
                                             text, storage);
         if (fix->kind == FIX_CALL) {
             code_patch_call(code, target, fix->loc, fix->offset, destination - text);
+        } else if (target->rip_address) {
+            Emitter e = {0};
+            e.code = code;
+            e.target = target;
+            patch(&e, "addr.high", fix->loc, fix->offset, destination - text, target->scratch[0], 1);
         } else {
             address_words(target, fix->loc, code->bytes + fix->offset, (int64_t)(base + destination),
                           (int64_t)(base + text + fix->offset));

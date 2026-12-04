@@ -95,7 +95,7 @@ void build_compiler(const char *manifest, const char *output, const char *target
         CSource source = {0};
         ElfImage *object = &objects[i];
         object->path = config.sources[i];
-        c_preprocess(&source, object->path, config.includes, config.include_count);
+        c_preprocess(&source, object->path, config.includes, config.include_count, t);
         c_parser_init(&p, object->path, &source);
         c_parse(m, t, &p);
         ir_validate(m);

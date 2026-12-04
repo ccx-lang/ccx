@@ -2,9 +2,9 @@
 
 #include <string.h>
 
-static uint32_t mask(unsigned width)
+static uint64_t mask(unsigned width)
 {
-    return (uint32_t)((UINT64_C(1) << width) - 1);
+    return width == 64 ? UINT64_MAX : (UINT64_C(1) << width) - 1;
 }
 
 static int fits(Constraint c, int64_t value)
@@ -38,7 +38,8 @@ static void parse_instruction(Target *t, Parser *p)
 {
     Location loc = p->loc;
     Instruction *insn;
-    uint32_t used = 0, source[MAX_OPERANDS] = {0};
+    uint64_t used = 0;
+    uint32_t source[MAX_OPERANDS] = {0};
     unsigned i;
     if (t->instruction_count == MAX_INSNS)
         fail(loc, "too many target instructions", NULL);
@@ -46,7 +47,12 @@ static void parse_instruction(Target *t, Parser *p)
     name(p, insn->name);
     if (instruction_id(t, insn->name) != t->instruction_count)
         fail(loc, "duplicate target instruction", insn->name);
-    insn->word = bounded(p, UINT32_MAX);
+    insn->word = unsigned_number(p);
+    insn->bytes = take(p, "size") ? bounded(p, 8) : 4;
+    if (!insn->bytes || (insn->word & ~mask(8 * insn->bytes)))
+        fail(loc, "instruction bits exceed its byte size", insn->name);
+    if (insn->bytes % t->text_align)
+        fail(loc, "instruction size violates target text alignment", insn->name);
     expect(p, "(");
     if (!take(p, ")")) {
         do {
@@ -68,14 +74,14 @@ static void parse_instruction(Target *t, Parser *p)
     expect(p, "{");
     while (!take(p, "}")) {
         Field *f;
-        uint32_t bits;
+        uint64_t bits;
         if (insn->fields == MAX_FIELDS)
             fail(p->loc, "too many instruction fields", NULL);
         f = &insn->field[insn->fields++];
         if (!insn->argc)
             fail(p->loc, "operand field in operandless instruction", NULL);
-        f->dst = bounded(p, 31);
-        f->width = bounded(p, 32 - f->dst);
+        f->dst = bounded(p, 8 * insn->bytes - 1);
+        f->width = bounded(p, 8 * insn->bytes - f->dst);
         f->operand = bounded(p, insn->argc - 1);
         f->src = bounded(p, insn->constraints[f->operand].width - 1);
         if (!f->width || f->width + f->src > insn->constraints[f->operand].width)
@@ -84,7 +90,7 @@ static void parse_instruction(Target *t, Parser *p)
         if (bits & (insn->word | used))
             fail(p->loc, "instruction fields overlap", insn->name);
         used |= bits;
-        source[f->operand] |= mask(f->width) << f->src;
+        source[f->operand] |= (uint32_t)(mask(f->width) << f->src);
         expect(p, ";");
     }
     for (i = 0; i < insn->argc; ++i) {
@@ -200,6 +206,13 @@ void target_parse(Target *t, Parser *p)
     t->machine = bounded(p, UINT16_MAX);
     t->flags = bounded(p, UINT32_MAX);
     expect(p, ";");
+    t->text_align = 4;
+    if (take(p, "text.align")) {
+        t->text_align = bounded(p, 16);
+        if (!t->text_align || (t->text_align & (t->text_align - 1)))
+            fail(loc, "text alignment must be a power of two", NULL);
+        expect(p, ";");
+    }
     expect(p, "reloc.call");
     t->call_reloc = bounded(p, UINT32_MAX);
     if (!t->call_reloc)
@@ -207,13 +220,17 @@ void target_parse(Target *t, Parser *p)
     expect(p, ";");
     expect(p, "reloc.addr");
     t->page_address = take(p, "page");
+    t->rip_address = !t->page_address && take(p, "relative");
     t->addr_hi_reloc = bounded(p, UINT32_MAX);
-    t->addr_lo_reloc = bounded(p, UINT32_MAX);
-    t->addr_low_bits = bounded(p, 31);
-    if (!t->addr_hi_reloc || !t->addr_lo_reloc || !t->addr_low_bits ||
-        t->addr_hi_reloc == t->addr_lo_reloc || t->addr_hi_reloc == t->call_reloc ||
-        t->addr_lo_reloc == t->call_reloc)
-        fail(loc, "invalid paired address relocation description", NULL);
+    if (!t->rip_address) {
+        t->addr_lo_reloc = bounded(p, UINT32_MAX);
+        t->addr_low_bits = bounded(p, 31);
+        if (!t->addr_lo_reloc || !t->addr_low_bits || t->addr_hi_reloc == t->addr_lo_reloc ||
+            t->addr_lo_reloc == t->call_reloc)
+            fail(loc, "invalid paired address relocation description", NULL);
+    }
+    if (!t->addr_hi_reloc || t->addr_hi_reloc == t->call_reloc)
+        fail(loc, "invalid address relocation type", NULL);
     expect(p, ";");
     if (take(p, "reloc.absolute")) {
         t->absolute_reloc = bounded(p, UINT32_MAX);
@@ -222,12 +239,29 @@ void target_parse(Target *t, Parser *p)
             fail(loc, "invalid absolute address relocation description", NULL);
         expect(p, ";");
     }
+    if (take(p, "reloc.pc.end")) {
+        t->pc_end = 1;
+        expect(p, ";");
+    }
+    if (take(p, "reloc.fields")) {
+        t->call_field = bounded(p, 4);
+        t->address_field = bounded(p, 4);
+        if (!t->rip_address && t->address_field)
+            fail(loc, "paired address relocation starts at its instruction", NULL);
+        expect(p, ";");
+    }
     expect(p, "stack");
     t->stack = bounded(p, 63);
     t->alignment = bounded(p, 256);
     if (t->alignment < 8 || (t->alignment & (t->alignment - 1)))
         fail(loc, "stack alignment must be a power of two of at least 8", NULL);
     expect(p, ";");
+    if (take(p, "stack.return")) {
+        t->stack_return = bounded(p, 8);
+        if (t->stack_return && t->stack_return != 8)
+            fail(loc, "stack return address must be eight bytes", NULL);
+        expect(p, ";");
+    }
     expect(p, "layout");
     t->int_align = bounded(p, 4);
     t->long_align = bounded(p, 8);
@@ -250,6 +284,14 @@ void target_parse(Target *t, Parser *p)
     expect(p, ";");
     if (take(p, "abi.aggregate.full")) {
         t->aggregate_full = 1;
+        expect(p, ";");
+    }
+    if (take(p, "abi.aggregate.stack")) {
+        t->aggregate_stack = 1;
+        expect(p, ";");
+    }
+    if (take(p, "abi.return.pointer")) {
+        t->return_pointer = 1;
         expect(p, ";");
     }
     if (take(p, "abi.normalize.i32")) {
@@ -283,6 +325,14 @@ void target_parse(Target *t, Parser *p)
     t->scratch[1] = bounded(p, 63);
     t->scratch[2] = bounded(p, 63);
     expect(p, ";");
+    if (take(p, "scratch.save.last")) {
+        t->save_scratch = 1;
+        expect(p, ";");
+    }
+    if (take(p, "syscall.stack")) {
+        t->syscall_stack = 1;
+        expect(p, ";");
+    }
 
     regs = UINT64_C(1) << t->stack;
     if (regs & (UINT64_C(1) << t->link))
@@ -315,6 +365,26 @@ void target_parse(Target *t, Parser *p)
             fail(loc, "overlapping scratch register", NULL);
         regs |= bit;
     }
+    if (take(p, "branch.flags")) {
+        t->branch_flags = 1;
+        expect(p, ";");
+    }
+    while (take(p, "define")) {
+        unsigned index = t->define_count;
+        if (index == MAX_TARGET_DEFINES)
+            fail(loc, "too many target macros", NULL);
+        name(p, t->define_names[index]);
+        if (t->define_names[index][strspn(t->define_names[index],
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")])
+            fail(loc, "invalid target macro name", t->define_names[index]);
+        for (i = 0; i < index; ++i)
+            if (!strcmp(t->define_names[i], t->define_names[index]))
+                fail(loc, "duplicate target macro", t->define_names[index]);
+        strcpy(t->define_values[index], p->text);
+        number(p);
+        expect(p, ";");
+        t->define_count++;
+    }
     while (take(p, "insn"))
         parse_instruction(t, p);
     while (take(p, "rule"))
@@ -322,13 +392,27 @@ void target_parse(Target *t, Parser *p)
     expect(p, "");
     for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
         const Rule *rule = target_rule(t, required[i].name);
+        if (t->rip_address && !strcmp(required[i].name, "addr.low"))
+            continue;
         if (!rule)
             fail(loc, "missing backend rule", required[i].name);
-        if (rule_inputs(t, rule) != (1u << required[i].inputs) - 1)
+        if (rule_inputs(t, rule) != (t->branch_flags && !strcmp(rule->name, "branch.zero")
+                                   ? 1u : (1u << required[i].inputs) - 1))
             fail(loc, "rule has unexpected input bindings", rule->name);
         if (rule->count != 1 && patched_rule(rule->name))
             fail(loc, "relocation rule must encode one instruction", rule->name);
     }
+    if (t->branch_flags) {
+        const Rule *test = target_rule(t, "branch.test");
+        if (!test || rule_inputs(t, test) != 1)
+            fail(loc, "flag-based branches require a one-input branch.test rule", NULL);
+    }
+    if (t->call_field + 4 > target_bytes(t, target_rule(t, "call")) ||
+        t->address_field + 4 > target_bytes(t, target_rule(t, "addr.high")))
+        fail(loc, "relocation field exceeds its instruction size", NULL);
+    if (!t->rip_address && (target_bytes(t, target_rule(t, "addr.high")) != 4 ||
+                            target_bytes(t, target_rule(t, "addr.low")) != 4))
+        fail(loc, "paired address relocation requires two four-byte instructions", NULL);
     for (i = 0; i < t->rule_count; ++i) {
         const Rule *rule = &t->rules[i];
         size_t len = strlen(rule->name);
@@ -371,26 +455,45 @@ int target_fits(const Target *t, const Rule *rule, const int64_t *args)
     return 1;
 }
 
-uint32_t target_step_word(const Target *t, const Rule *rule, unsigned index,
-                          const int64_t *args, Location loc)
+static uint64_t encode_step(const Target *t, const Rule *rule, unsigned index,
+                            const int64_t *args, Location loc)
 {
     const RuleStep *step = &rule->steps[index];
     const Instruction *insn = &t->instructions[step->instruction];
-    uint32_t word = insn->word;
+    uint64_t word = insn->word;
     unsigned i;
     if (!step_fits(t, step, args))
         fail(loc, "operands outside target encoding range", rule->name);
     for (i = 0; i < insn->fields; ++i) {
         Field f = insn->field[i];
-        uint32_t bits = (uint32_t)((uint64_t)operand(step, args, f.operand) >> f.src);
+        uint64_t bits = (uint64_t)operand(step, args, f.operand) >> f.src;
         word |= (bits & mask(f.width)) << f.dst;
     }
     return word;
 }
 
+unsigned target_bytes(const Target *t, const Rule *rule)
+{
+    unsigned i, bytes = 0;
+    for (i = 0; i < rule->count; ++i)
+        bytes += t->instructions[rule->steps[i].instruction].bytes;
+    return bytes;
+}
+
+void target_encode(const Target *t, const Rule *rule, const int64_t *args,
+                   Location loc, unsigned char *out)
+{
+    unsigned i;
+    for (i = 0; i < rule->count; ++i) {
+        unsigned size = t->instructions[rule->steps[i].instruction].bytes;
+        put_le(out, encode_step(t, rule, i, args, loc), size);
+        out += size;
+    }
+}
+
 uint32_t target_word(const Target *t, const Rule *rule, const int64_t *args, Location loc)
 {
-    if (rule->count != 1)
-        fail(loc, "expected a single-instruction rule", rule->name);
-    return target_step_word(t, rule, 0, args, loc);
+    if (rule->count != 1 || target_bytes(t, rule) != 4)
+        fail(loc, "expected a single four-byte instruction", rule->name);
+    return (uint32_t)encode_step(t, rule, 0, args, loc);
 }
