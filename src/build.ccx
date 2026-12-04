@@ -420,6 +420,31 @@ static unsigned host_edit_at(const types::SourceModule *unit, const char *positi
 }
 
 static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                       types::Parser *first, const char *end);
+
+static void host_prototype(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                           const types::HostEdit *edit)
+{
+    HostText declaration = {0};
+    types::CSource projected = {0};
+    types::Parser signature = unit->body, tokens;
+    signature.cursor = edit->signature;
+    abi::next(&signature);
+    host_range(&declaration, unit, target, &signature, edit->body);
+    host_text(&declaration, "", 1);
+    projected.text = declaration.data;
+    abi::c_parser_init(&tokens, unit->path, &projected);
+    /* Clang coverage uses physical source lines, even after a #line directive. */
+    while (tokens.text[0]) {
+        host_text(text, tokens.token_start, tokens.token_size);
+        host_text(text, " ", 1);
+        abi::next(&tokens);
+    }
+    host_text(text, "; ", 2);
+    abi::host_resize(declaration.data, 0);
+}
+
+static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
                        types::Parser *first, const char *end)
 {
     const char *start = first->token_start;
@@ -432,15 +457,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
                 host_text(text, start, (types::size_t)(edit->start - start));
                 start = edit->end;
                 if (edit->signature) {
-                    types::Parser signature = unit->body;
-                    signature.cursor = edit->signature;
-                    signature.line = edit->line;
-                    signature.column = 1;
-                    abi::next(&signature);
-                    host_text(text, "\n", 1);
-                    host_range(text, unit, target, &signature, edit->body);
-                    host_text(text, ";\n", 2);
-                    host_line(text, unit->path, edit->line, first->loc);
+                    host_prototype(text, unit, target, edit);
                 } else {
                     host_text(text, edit->text, abi::strlen(edit->text));
                     for (cursor = edit->start; cursor < edit->end; ++cursor)

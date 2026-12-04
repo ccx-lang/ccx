@@ -149,6 +149,12 @@ def host_impl(clang, compiler, report, env):
     executable = report / "impl-host"
     log = report / "impl-host.log"
     command([compiler, "build", "tests/modules/impl_host_build.ccx", "--emit=host-c", "-o", output], log, env)
+    original = (ROOT / "tests/modules/impl_host.ccx").read_text().splitlines()
+    projected = output.read_text().splitlines()
+    for statement in ("        return self->value;", "    ++calls;"):
+        line = original.index(statement)
+        if line >= len(projected) or projected[line] != statement:
+            raise GateError(f"host C output shifted source line {line + 1}. See {output}")
     build(clang, [output], executable, ["-O1"], log)
     command([executable], log, expected=42)
 

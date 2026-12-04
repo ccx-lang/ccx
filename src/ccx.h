@@ -313,7 +313,6 @@ typedef struct {
     const char *start, *end;
     const char *signature, *body;
     int order;
-    unsigned line;
     char text[3 * NAME_SIZE + 32];
 } HostEdit;
 
