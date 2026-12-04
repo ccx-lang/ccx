@@ -268,8 +268,9 @@ static Kind operation(Parser *p, Function *f, int block)
         edge(p, &op->edges[1]);
     } else if (take(p, "store")) {
         op->kind = STORE;
-        if (take(p, "i8")) {
-            strcpy(op->name, "i8");
+        if (!strcmp(p->text, "i8") || !strcmp(p->text, "i16")) {
+            strcpy(op->name, p->text);
+            next(p);
             op->type = I32;
         } else {
             op->type = type(p);
@@ -312,7 +313,8 @@ static Kind operation(Parser *p, Function *f, int block)
             operands(p, op);
         } else if (take(p, "load")) {
             op->kind = LOAD;
-            if (!strcmp(p->text, "i8s") || !strcmp(p->text, "i8u")) {
+            if (!strcmp(p->text, "i8s") || !strcmp(p->text, "i8u") ||
+                !strcmp(p->text, "i16s") || !strcmp(p->text, "i16u")) {
                 strcpy(op->name, p->text);
                 next(p);
                 op->type = I32;
@@ -333,7 +335,8 @@ static Kind operation(Parser *p, Function *f, int block)
             value(p, &op->args[0]);
         } else if (!strcmp(p->text, "sext") || !strcmp(p->text, "zext") ||
                    !strcmp(p->text, "trunc") || !strcmp(p->text, "narrow.i8s") ||
-                   !strcmp(p->text, "narrow.i8u")) {
+                   !strcmp(p->text, "narrow.i8u") || !strcmp(p->text, "narrow.i16s") ||
+                   !strcmp(p->text, "narrow.i16u")) {
             int extending = !strcmp(p->text, "sext") || !strcmp(p->text, "zext");
             strcpy(op->name, p->text);
             next(p);

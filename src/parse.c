@@ -221,9 +221,8 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
         if ((suffix == 'u' || suffix == 'U') && !*is_unsigned)
             *is_unsigned = 1;
         else if ((suffix == 'l' || suffix == 'L') &&
-                 (!long_suffixes || (widest && long_suffixes == 1 && end[1] == suffix))) {
-            ++long_suffixes;
-            *is_long = 1;
+                 (!long_suffixes || (long_suffixes == 1 && end[1] == suffix))) {
+            *is_long = (int)++long_suffixes;
         }
         else
             fail(p->loc, "unsupported integer suffix", p->text);
@@ -239,7 +238,7 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
         *is_unsigned = 1;
     if (!*is_unsigned && value > INT64_MAX)
         fail(p->loc, "signed integer literal is out of range", p->text);
-    if (value > (*is_unsigned ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX))
+    if (!*is_long && value > (*is_unsigned ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX))
         *is_long = 1;
     next(p);
     return value;

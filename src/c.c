@@ -5,7 +5,7 @@
 enum { C_TYPES = 256, C_RECORDS = 64, C_MEMBERS = 64, C_LOCALS = 512 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
-    C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL
+    C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG
 } CKind;
 typedef unsigned CType;
 
@@ -113,13 +113,17 @@ static const Local *ordinary(Frontend *c, const char *id)
     return NULL;
 }
 
+static int integer_specifier(const char *token)
+{
+    return !strcmp(token, "int") || !strcmp(token, "short") || !strcmp(token, "long") ||
+           !strcmp(token, "char") || !strcmp(token, "signed") || !strcmp(token, "unsigned");
+}
+
 static int type_token(Frontend *c, const char *token)
 {
     const Local *entry = ordinary(c, token);
-    return !strcmp(token, "int") || !strcmp(token, "long") || !strcmp(token, "char") ||
-           !strcmp(token, "void") || !strcmp(token, "const") || !strcmp(token, "struct") ||
-           !strcmp(token, "enum") || !strcmp(token, "unsigned") || !strcmp(token, "signed") ||
-           !strcmp(token, "_Bool") ||
+    return integer_specifier(token) || !strcmp(token, "_Bool") || !strcmp(token, "void") ||
+           !strcmp(token, "const") || !strcmp(token, "struct") || !strcmp(token, "enum") ||
            (entry && entry->alias);
 }
 
@@ -191,8 +195,9 @@ static CType array_element(Frontend *c, CType type)
 static Type lower_type(Frontend *c, CType type, Location loc)
 {
     switch (kind(c, type)) {
-    case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL: return I32;
-    case C_LONG: case C_ULONG: return I64;
+    case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL:
+    case C_SHORT: case C_USHORT: return I32;
+    case C_LONG: case C_ULONG: case C_LLONG: case C_ULLONG: return I64;
     case C_POINTER: case C_FUNCTION: return PTR;
     case C_VOID: return VOID;
     case C_RECORD: case C_ARRAY: fail(loc, "aggregate parameter or return is not supported", NULL);
@@ -211,8 +216,9 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location lo
     Record *r;
     switch (kind(c, type)) {
     case C_CHAR: case C_SCHAR: case C_UCHAR: case C_BOOL: *alignment = 1; return 1;
+    case C_SHORT: case C_USHORT: *alignment = 2; return 2;
     case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
-    case C_LONG: case C_ULONG: *alignment = target->long_align; return 8;
+    case C_LONG: case C_ULONG: case C_LLONG: case C_ULLONG: *alignment = target->long_align; return 8;
     case C_POINTER: *alignment = target->ptr_align; return 8;
     case C_ARRAY: {
         unsigned extent = c->types[type].extent;
@@ -549,27 +555,51 @@ static CType enum_type(Frontend *c, int file_scope)
     return intern(c, C_ENUM, i, 0);
 }
 
+static CKind integer_base(Frontend *c, int *qualified)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    unsigned longs = 0, shorts = 0, ints = 0, chars = 0, signs = 0, uns = 0;
+    while (integer_specifier(p->text) || is(c, "const")) {
+        if (take(p, "long"))
+            ++longs;
+        else if (take(p, "short"))
+            ++shorts;
+        else if (take(p, "int"))
+            ++ints;
+        else if (take(p, "char"))
+            ++chars;
+        else if (take(p, "signed"))
+            ++signs;
+        else if (take(p, "unsigned"))
+            ++uns;
+        else {
+            expect(p, "const");
+            *qualified = 1;
+        }
+    }
+    if (longs > 2 || shorts > 1 || ints > 1 || chars > 1 || signs + uns > 1 ||
+        (longs && shorts) || (chars && (longs || shorts || ints)))
+        fail(loc, "invalid combination of C type specifiers", NULL);
+    if (chars)
+        return uns ? C_UCHAR : signs ? C_SCHAR : C_CHAR;
+    if (shorts)
+        return uns ? C_USHORT : C_SHORT;
+    if (longs == 2)
+        return uns ? C_ULLONG : C_LLONG;
+    if (longs)
+        return uns ? C_ULONG : C_LONG;
+    return uns ? C_UINT : C_INT;
+}
+
 static CType base_type(Frontend *c, int file_scope)
 {
     Parser *p = c->p;
     int qualified = take(p, "const");
     CKind base;
     unsigned ref = 0, extent = 0;
-    if (is(c, "int") || is(c, "long") || is(c, "unsigned") || is(c, "signed") || is(c, "char")) {
-        int uns = take(p, "unsigned");
-        int sign = !uns && take(p, "signed");
-        int wide = take(p, "long");
-        if (wide && !uns && !sign) {
-            uns = take(p, "unsigned");
-            if (!uns)
-                take(p, "signed");
-        }
-        if (!wide && take(p, "char")) {
-            base = uns ? C_UCHAR : sign ? C_SCHAR : C_CHAR;
-        } else {
-            take(p, "int");
-            base = wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
-        }
+    if (integer_specifier(p->text)) {
+        base = integer_base(c, &qualified);
     } else if (take(p, "_Bool")) {
         base = C_BOOL;
     } else if (take(p, "void")) {
@@ -686,6 +716,8 @@ static Value load(Frontend *c, Expr e, Location loc)
     op->type = t;
     if (character_type(c, e.type) || kind(c, e.type) == C_BOOL)
         strcpy(op->name, character_signed(c, e.type) ? "i8s" : "i8u");
+    else if (kind(c, e.type) == C_SHORT || kind(c, e.type) == C_USHORT)
+        strcpy(op->name, kind(c, e.type) == C_SHORT ? "i16s" : "i16u");
     op->args[0] = e.value;
     return result(c, op, t);
 }
@@ -696,6 +728,8 @@ static void store(Frontend *c, Expr dest, Value value, Location loc)
     op->type = lower_type(c, dest.type, loc);
     if (character_type(c, dest.type) || kind(c, dest.type) == C_BOOL)
         strcpy(op->name, "i8");
+    else if (kind(c, dest.type) == C_SHORT || kind(c, dest.type) == C_USHORT)
+        strcpy(op->name, "i16");
     op->args[0] = dest.value;
     op->args[1] = value;
 }
@@ -732,13 +766,14 @@ static int integer_type(Frontend *c, CType t)
 {
     CKind k = kind(c, t);
     return k == C_INT || k == C_UINT || k == C_LONG || k == C_ULONG ||
-           k == C_ENUM || k == C_BOOL || character_type(c, t);
+           k == C_ENUM || k == C_BOOL || k == C_SHORT || k == C_USHORT ||
+           k == C_LLONG || k == C_ULLONG || character_type(c, t);
 }
 
 static int unsigned_type(Frontend *c, CType t)
 {
     CKind k = kind(c, t);
-    return k == C_UINT || k == C_ULONG;
+    return k == C_UINT || k == C_ULONG || k == C_ULLONG || k == C_USHORT;
 }
 
 static int null_constant(Frontend *c, Expr e)
@@ -796,10 +831,13 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
             op->args[0] = v;
             v = result(c, op, t);
         }
-        if (character_type(c, dest)) {
+        if (character_type(c, dest) || kind(c, dest) == C_SHORT || kind(c, dest) == C_USHORT) {
             op = append(c, loc, CAST);
             op->type = I32;
-            strcpy(op->name, character_signed(c, dest) ? "narrow.i8s" : "narrow.i8u");
+            if (character_type(c, dest))
+                strcpy(op->name, character_signed(c, dest) ? "narrow.i8s" : "narrow.i8u");
+            else
+                strcpy(op->name, kind(c, dest) == C_SHORT ? "narrow.i16s" : "narrow.i16u");
             op->args[0] = v;
             v = result(c, op, I32);
         }
@@ -911,12 +949,16 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         dest.lvalue = AGGREGATE_TEMPORARY;
         return dest;
     }
-    if (kind(c, sig->result) == C_BOOL) {
-        Value byte = result(c, op, I32);
+    if (kind(c, sig->result) == C_BOOL || character_type(c, sig->result) ||
+        kind(c, sig->result) == C_SHORT || kind(c, sig->result) == C_USHORT) {
+        Value low = result(c, op, I32);
         op = append(c, loc, CAST);
-        strcpy(op->name, "narrow.i8u");
+        if (kind(c, sig->result) == C_SHORT || kind(c, sig->result) == C_USHORT)
+            strcpy(op->name, kind(c, sig->result) == C_SHORT ? "narrow.i16s" : "narrow.i16u");
+        else
+            strcpy(op->name, character_signed(c, sig->result) ? "narrow.i8s" : "narrow.i8u");
         op->type = I32;
-        op->args[0] = byte;
+        op->args[0] = low;
     }
     return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
 }
@@ -1018,7 +1060,8 @@ static Expr integer_literal(Frontend *c)
     Location loc = p->loc;
     int uns, wide;
     uint64_t bits = c_number(p, &uns, &wide);
-    CKind k = wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
+    CKind k = wide == 2 ? (uns ? C_ULLONG : C_LLONG)
+            : wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
     int64_t n = !wide && bits > INT32_MAX ? (int64_t)bits - INT64_C(4294967296)
                                         : signed_bits(bits);
     return rvalue(scalar(c, k), integer(loc, n));
@@ -1519,6 +1562,10 @@ static int precedence(const char *op)
 static CType promoted(Frontend *c, CType a, CType b)
 {
     CKind x = kind(c, a), y = kind(c, b);
+    if (x == C_ULLONG || y == C_ULLONG)
+        return scalar(c, C_ULLONG);
+    if (x == C_LLONG || y == C_LLONG)
+        return scalar(c, x == C_ULONG || y == C_ULONG ? C_ULLONG : C_LLONG);
     if (x == C_ULONG || y == C_ULONG)
         return scalar(c, C_ULONG);
     if (x == C_LONG || y == C_LONG)

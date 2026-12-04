@@ -408,11 +408,15 @@ static void memory(Emitter *e, const Operation *op)
         read_value(e, &op->args[0], a);
         if (op->kind == STORE) {
             read_value(e, &op->args[1], b);
-            emit(e, op->name[0] ? "mem.store.i8" : op->type == I32 ? "mem.store.i32" : "mem.store.i64",
-                 op->loc, b, a);
+            const char *rule = !strcmp(op->name, "i16") ? "mem.store.i16"
+                             : op->name[0] ? "mem.store.i8"
+                             : op->type == I32 ? "mem.store.i32" : "mem.store.i64";
+            emit(e, rule, op->loc, b, a);
             return;
         }
-        if (op->name[0])
+        if (!strncmp(op->name, "i16", 3))
+            emit(e, op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u", op->loc, a, a);
+        else if (op->name[0])
             emit(e, op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
         else
             emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
@@ -600,6 +604,10 @@ static void generate(Emitter *e, const Module *m)
                 if (!strcmp(op->name, "zext")) {
                     emit(e, "zext.i64.high", op->loc, reg, 0);
                     emit(e, "zext.i64.low", op->loc, reg, 0);
+                } else if (!strncmp(op->name, "narrow.i16", 10)) {
+                    emit(e, "narrow.i16.high", op->loc, reg, 0);
+                    emit(e, op->name[10] == 's' ? "narrow.i16s.low" : "narrow.i16u.low",
+                         op->loc, reg, 0);
                 } else if (!strncmp(op->name, "narrow.i8", 9)) {
                     emit(e, "narrow.i8.high", op->loc, reg, 0);
                     emit(e, op->name[9] == 's' ? "narrow.i8s.low" : "narrow.i8u.low",

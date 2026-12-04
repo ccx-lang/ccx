@@ -70,6 +70,10 @@ insn store.i32 0x0000000020848940 size 8 (u 4 0, u 4 0, s 32 0) { 2 1 0 3; 0 1 1
 insn load.byte 0x0000000020848a40 size 8 (u 4 0, u 4 0, s 32 0) { 2 1 0 3; 0 1 1 3; 19 3 0 0; 24 3 1 0; 32 32 2 0; }
 insn store.byte 0x0000000020848840 size 8 (u 4 0, u 4 0, s 32 0) { 2 1 0 3; 0 1 1 3; 19 3 0 0; 24 3 1 0; 32 32 2 0; }
 insn lea 0x0000000020848d48 size 8 (u 4 0, u 4 0, s 32 0) { 2 1 0 3; 0 1 1 3; 19 3 0 0; 24 3 1 0; 32 32 2 0; }
+insn load.half 0x20048b4066 size 5 (u 4 0, u 4 0) { 10 1 0 3; 8 1 1 3; 27 3 0 0; 32 3 1 0; }
+insn store.half 0x2004894066 size 5 (u 4 0, u 4 0) { 10 1 0 3; 8 1 1 3; 27 3 0 0; 32 3 1 0; }
+insn movsx.h 0xc0bf0f48 size 4 (u 4 0, u 4 0) { 0 1 1 3; 2 1 0 3; 24 3 1 0; 27 3 0 0; }
+insn movzx.h 0xc0b70f48 size 4 (u 4 0, u 4 0) { 0 1 1 3; 2 1 0 3; 24 3 1 0; 27 3 0 0; }
 insn lea.rip 0x00000000058d48 size 7 (u 4 0, s 32 0) { 2 1 0 3; 19 3 0 0; 24 32 1 0; }
 insn call 0x00000000e8 size 5 (s 32 0) { 8 32 0 0; }
 insn jmp 0x00000000e9 size 5 (s 32 0) { 8 32 0 0; }
@@ -100,6 +104,12 @@ rule mem.store.i64 store ($0, $1, 0);
 rule mem.load.i8s { load.byte ($0, $1, 0); movsx.b ($0, $0); }
 rule mem.load.i8u { load.byte ($0, $1, 0); movzx.b ($0, $0); }
 rule mem.store.i8 store.byte ($0, $1, 0);
+rule mem.load.i16s { load.half ($0, $1); movsx.h ($0, $0); }
+rule mem.load.i16u { load.half ($0, $1); movzx.h ($0, $0); }
+rule mem.store.i16 store.half ($0, $1);
+rule narrow.i16.high shl.imm ($0, 48);
+rule narrow.i16s.low sar.imm ($0, 48);
+rule narrow.i16u.low shr.imm ($0, 48);
 rule narrow.i8.high shl.imm ($0, 56);
 rule narrow.i8s.low sar.imm ($0, 56);
 rule narrow.i8u.low shr.imm ($0, 56);
