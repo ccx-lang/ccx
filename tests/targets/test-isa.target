@@ -1,0 +1,92 @@
+# Synthetic eight-register ISA for testing descriptor-only integration.
+target test-isa 1;
+endian little;
+elf 0 0;
+text.align 1;
+reloc.call 1;
+reloc.addr relative 2;
+reloc.pc.end;
+reloc.fields 1 2;
+stack 0 16;
+layout 4 8 8;
+char signed;
+abi.aggregate 1;
+args 3;
+result 3;
+link 1;
+scratch 4 5 6;
+
+# Low byte is the opcode. Register fields start at bits 8 and 11.
+insn ret 0x01 size 1 () {}
+insn halt 0x02 size 1 () {}
+insn status 0x03 size 1 () {}
+insn trap 0x04 size 1 () {}
+insn imm 0x10 (u 3 0, s 16 0) { 8 3 0 0; 16 16 1 0; }
+insn addi 0x11 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn add 0x12 (u 3 0, u 3 0, u 3 0) { 8 3 0 0; 11 3 1 0; 16 3 2 0; }
+insn shl 0x13 size 3 (u 3 0, u 6 0) { 8 3 0 0; 16 6 1 0; }
+insn load 0x14 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn store 0x15 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn load32 0x16 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn store32 0x17 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn load8u 0x18 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn load8s 0x19 (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn store8 0x1a (u 3 0, u 3 0, s 16 0) { 8 3 0 0; 11 3 1 0; 16 16 2 0; }
+insn sext32 0x20 size 2 (u 3 0) { 8 3 0 0; }
+insn sext8 0x21 size 2 (u 3 0) { 8 3 0 0; }
+insn zext32 0x22 size 2 (u 3 0) { 8 3 0 0; }
+insn zext8 0x23 size 2 (u 3 0) { 8 3 0 0; }
+insn sub 0x24 size 2 (u 3 0, u 3 0) { 8 3 0 0; 11 3 1 0; }
+insn eqz 0x25 size 2 (u 3 0) { 8 3 0 0; }
+insn nz 0x26 size 2 (u 3 0) { 8 3 0 0; }
+insn lts 0x27 size 2 (u 3 0, u 3 0) { 8 3 0 0; 11 3 1 0; }
+insn ltu 0x28 size 2 (u 3 0, u 3 0) { 8 3 0 0; 11 3 1 0; }
+insn call 0x30 size 5 (s 32 0) { 8 32 0 0; }
+insn callr 0x31 size 2 (u 3 0) { 8 3 0 0; }
+insn jump 0x32 size 5 (s 32 0) { 8 32 0 0; }
+insn addr 0x33 size 6 (u 3 0, s 32 0) { 8 3 0 0; 16 32 1 0; }
+insn bz 0x34 size 4 (u 3 0, s 16 0) { 8 3 0 0; 16 16 1 0; }
+
+rule const imm ($0, $1);
+rule const.more addi ($0, $0, $1);
+rule shift8 shl ($0, 8);
+rule adjust addi (0, 0, $0);
+rule adjust.dynamic add (0, 0, $0);
+rule load load ($0, 0, $1);
+rule store store ($0, 0, $1);
+rule stack.addr addi ($0, 0, $1);
+rule stack.addr.dynamic add ($0, 0, $0);
+rule stack.store.i8 store8 ($0, 0, $1);
+rule mem.addr.dynamic add ($0, $1, $0);
+rule mem.load.off.i8u load8u ($0, $1, $2);
+rule mem.load.off.i64 load ($0, $1, $2);
+rule mem.load.i32 load32 ($0, $1, 0);
+rule mem.load.i64 load ($0, $1, 0);
+rule mem.store.i32 store32 ($0, $1, 0);
+rule mem.store.i64 store ($0, $1, 0);
+rule mem.load.i8s load8s ($0, $1, 0);
+rule mem.load.i8u load8u ($0, $1, 0);
+rule mem.store.i8 store8 ($0, $1, 0);
+rule trunc.i32 sext32 ($0);
+rule sext.i64 sext32 ($0);
+rule narrow.i8.high addi ($0, $0, 0);
+rule narrow.i8s.low sext8 ($0);
+rule narrow.i8u.low zext8 ($0);
+rule zext.i64.high addi ($0, $0, 0);
+rule zext.i64.low zext32 ($0);
+rule add.wrap.i32.imm addi ($0, $1, $2);
+rule add.wrap.i32.reg add ($0, $1, $2);
+rule cmp.diff sub ($0, $1);
+rule cmp.eqz eqz ($0);
+rule cmp.nz nz ($0);
+rule cmp.lt.s lts ($0, $1);
+rule cmp.lt.u ltu ($0, $1);
+rule call call ($0);
+rule call.indirect callr ($0);
+rule jump jump ($0);
+rule addr.high addr ($0, $1);
+rule branch.zero bz ($0, $1);
+rule return ret ();
+rule exit.code status ();
+rule exit halt ();
+rule trap trap ();

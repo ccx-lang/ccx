@@ -19,6 +19,26 @@ IR
 bytes=$(od -An -tx1 -v "$tmp/constant.bin" | tr -d '[:space:]')
 test "$bytes" = 1305a00267800000
 
+# A synthetic ISA uses the same compiler with a standalone descriptor.
+test_isa=tests/targets/test-isa.target
+"$ccx" target check "$test_isa"
+printf 'int answer(void) { return 42; }\n' > "$tmp/test_isa.c"
+"$ccx" --target-file="$test_isa" --emit=bin "$tmp/test_isa.c" -o "$tmp/test_isa_c.bin"
+bytes=$(od -An -tx1 -v "$tmp/test_isa_c.bin" | tr -d '[:space:]')
+test "$bytes" = 10032a0001
+cat > "$tmp/test_isa.ir" <<'IR'
+ir 1
+target test-isa
+func @add7(%value: i32) -> i32 {
+entry:
+  %sum = add.wrap.i32 %value, 7
+  ret %sum
+}
+IR
+"$ccx" --target-file="$test_isa" --emit=bin "$tmp/test_isa.ir" -o "$tmp/test_isa_ir.bin"
+bytes=$(od -An -tx1 -v "$tmp/test_isa_ir.bin" | tr -d '[:space:]')
+test "$bytes" = 1100f0ff15030000140400001124070015040800140308001100100001
+
 # Changing only the target package changes the encoding.
 sed 's/rule const addi (/rule const addiw (/' targets/riscv64-linux-lp64.target > "$tmp/changed.target"
 "$ccx" --target-file="$tmp/changed.target" --emit=bin "$tmp/constant.ir" -o "$tmp/changed.bin"
