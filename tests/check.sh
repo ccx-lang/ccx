@@ -782,8 +782,8 @@ MANIFEST
 "$ccx" build "$tmp/string_runtime.ccx" --emit=obj -o "$tmp/runtime_string.o"
 "$ccx" build tests/modules/bytes_host.ccx --emit=obj -o "$tmp/runtime_bytes.o"
 "$ccx" build tools/ir_write.ccx --emit=obj -o "$tmp/own_ir_write.o"
-"$ccx" -Iruntime/include --emit=obj src/ir.c -o "$tmp/own_ir.o"
-"$ccx" -Iruntime/include --emit=obj src/target.c -o "$tmp/own_target.o"
+"$ccx" build tools/ir.ccx --emit=obj -o "$tmp/own_ir.o"
+"$ccx" build tools/target.ccx --emit=obj -o "$tmp/own_target.o"
 "$ccx" -Iruntime/include --emit=obj tests/macros.c -o "$tmp/macros.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/macros.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" -o "$tmp/macros"
 cat > "$tmp/macro_errors.c" <<'C'
@@ -869,7 +869,7 @@ module ccx.types src/types.ccx
 module ccx.abi src/abi.ccx
 module ccx.lexer src/parse.ccx
 source src/pp.c
-source src/ir.c
+module ccx.ir src/ir.ccx
 module runtime.string runtime/string.ccx
 module runtime.bytes runtime/bytes.ccx
 module ccx.location src/location.ccx

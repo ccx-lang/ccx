@@ -14,7 +14,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "ir_write"))
+HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "ir_write", "target", "ir"))
 SOURCES = [*sorted((ROOT / "src").glob("*.c")), *HOST_MODULES]
 CORE = [path for path in SOURCES if path.name != "main.c"]
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
@@ -24,7 +24,7 @@ MIN_BRANCHES = 70
 MUTATIONS = (
     ("min-integer", "parse.ccx", "return value == max ? min_i64 :",
      "return value == max ? min_i64 + 1 :", "lexer"),
-    ("immediate-upper-bound", "target.c", "&& value < top &&",
+    ("immediate-upper-bound", "target.ccx", "&& value < top &&",
      "&& value <= top &&", "encoding"),
     ("object-alignment", "code.c", "(data->size + alignment - 1) & ~((size_t)alignment - 1)",
      "data->size", "data"),
