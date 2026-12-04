@@ -1138,6 +1138,39 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe "$tmp/${arch}_reloc.o" "$tmp/${arch}_reloc_defs.o" -o "$tmp/${arch}_linked"
 done
 
+# Static ELF segments must map on 4, 16 and 64 KiB page kernels: each PT_LOAD keeps
+# offset and address congruent modulo 64 KiB, and RX and RW never share such a page.
+check_load_segments()
+{
+    segment_file=$1
+    segment_table=$(od -An -tu8 -j 32 -N 8 "$segment_file" | tr -d ' ')
+    segment_count=$(od -An -tu2 -j 56 -N 2 "$segment_file" | tr -d ' ')
+    segment_index=0
+    segment_last=-1
+    while [ "$segment_index" -lt "$segment_count" ]; do
+        segment_header=$((segment_table + segment_index * 56))
+        segment_type=$(od -An -tu4 -j "$segment_header" -N 4 "$segment_file" | tr -d ' ')
+        # Offset, address, physical address, file size, memory size and alignment.
+        set -- $(od -An -tu8 -j "$((segment_header + 8))" -N 48 "$segment_file")
+        case $segment_type in
+            1)
+                test "$6" -eq 65536 && test "$4" -le "$5" && test "$(($1 % 65536))" -eq "$(($2 % 65536))" &&
+                    test "$(($2 / 65536))" -gt "$segment_last" || return 1
+                segment_last=$((($2 + $5 - 1) / 65536))
+                ;;
+            1685382481) ;;
+            *) return 1 ;;
+        esac
+        segment_index=$((segment_index + 1))
+    done
+    test "$segment_last" -ge 0
+}
+
+for fixture in main members arrays block_static data_reloc parser_bootstrap runtime_bootstrap \
+               arm_members arm_linked arm_runtime_bootstrap x86_members x86_linked x86_runtime_bootstrap; do
+    check_load_segments "$tmp/$fixture"
+done
+
 run_target()
 {
     bin=$1

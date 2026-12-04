@@ -119,6 +119,8 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 已知的指令操作数由编码器直接写入字节。本地分支在布局后修补。尚未绑定的对象符号由 ELF 或 Mach-O 重定位表达，链接时校验位置、范围和对齐。内置链接器处理全局和局部符号、未定义与重复定义、代码、只读数据、可写数据及 BSS。Linux 的 `_start` 由内置链接器生成，从初始栈读取入口参数，调用 `main` 并退出。
 
+Linux 静态可执行文件从 `0x10000` 装载。代码和只读数据组成文件偏移为 0 的只读段。可写段的文件偏移按 4 KiB 对齐，只含 BSS 时也从页边界开始。可写段的地址移到只读段之后的下一个 64 KiB 页，并与文件偏移保持 64 KiB 同余。两个 `PT_LOAD` 的 `p_align` 均为 `0x10000`，因此同一产物可在 4 KiB、16 KiB 和 64 KiB 页的内核上映射，代码页与可写页互不重叠，文件偏移和大小不随之增加。符号值、节地址、CCX 与外部对象的重定位均使用移位后的地址。该布局适用于三个 Linux 目标，不需要目标包参数。[程序头检查](tests/check.sh)
+
 RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆分 PC 相对偏移。旧对象的 `R_RISCV_JAL` 调用仍按原范围链接。全局地址使用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I`，链接器校验配对锚点。AArch64 目标使用页地址与页内偏移，x86-64 目标使用 PC 相对位移及其加数。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。

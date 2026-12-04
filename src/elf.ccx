@@ -8,7 +8,7 @@ enum {
     ELF_HEADER = 64, PROGRAM_HEADER = 56, SECTION_HEADER = 64, SYMBOL = 24, RELA = 24,
     ARG_TYPE_BYTES = 4, TYPE_BYTES = 2 + types::MAX_ARGS * ARG_TYPE_BYTES,
     LEGACY_FN_TYPES = TYPE_BYTES + 8, FN_TYPES = LEGACY_FN_TYPES + 4,
-    LOAD_ADDRESS = 0x10000, PAGE = 4096, OBJECT_TEXT = 64, EXE_TEXT = 256,
+    LOAD_ADDRESS = 0x10000, PAGE = 4096, MAX_PAGE = 0x10000, OBJECT_TEXT = 64, EXE_TEXT = 256,
     TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES,
     RELADATA, RELARODATA
 };
@@ -62,15 +62,30 @@ static types::size_t align_to(types::size_t offset, unsigned alignment)
     return alignment ? (offset + alignment - 1) & ~((types::size_t)alignment - 1) : offset;
 }
 
+/* An executable's writable segment keeps a 4 KiB aligned file offset, so a segment
+   holding only BSS starts on a page. Its address moves to the next 64 KiB page after
+   the read-only segment and stays congruent with the offset modulo 64 KiB, so both
+   PT_LOAD entries map on 4, 16 and 64 KiB page kernels. Addresses are relative to
+   LOAD_ADDRESS. */
 static void layout_data(const types::Code *code, types::size_t text, int executable,
-                        types::size_t offsets[types::STORAGE_COUNT])
+                        types::size_t offsets[types::STORAGE_COUNT],
+                        types::size_t addresses[types::STORAGE_COUNT])
 {
     int writable = code->data[types::DATA].size || code->data[types::BSS].size;
+    types::size_t shift = 0;
     offsets[types::RODATA] = align_to(text + code->size, code->data[types::RODATA].alignment);
     offsets[types::DATA] = align_to(offsets[types::RODATA] + code->data[types::RODATA].size,
                                    executable && writable ? PAGE : code->data[types::DATA].alignment);
     offsets[types::BSS] = align_to(offsets[types::DATA] + code->data[types::DATA].size,
                                   code->data[types::BSS].alignment);
+    if (executable && writable) {
+        types::size_t page = align_to(offsets[types::RODATA] + code->data[types::RODATA].size, MAX_PAGE);
+        types::size_t first = offsets[types::DATA] & ~((types::size_t)MAX_PAGE - 1);
+        shift = page > first ? page - first : 0;
+    }
+    addresses[types::RODATA] = offsets[types::RODATA];
+    addresses[types::DATA] = offsets[types::DATA] + shift;
+    addresses[types::BSS] = offsets[types::BSS] + shift;
 }
 
 static unsigned storage_section(types::Storage storage)
@@ -88,9 +103,8 @@ static void global_signature(unsigned char out[FN_TYPES], const types::Global *g
 }
 
 static void program(unsigned char *p, unsigned type, unsigned flags, types::size_t offset,
-                    types::size_t file_size, types::size_t mem_size, unsigned align)
+                    types::uint64_t address, types::size_t file_size, types::size_t mem_size, unsigned align)
 {
-    types::uint64_t address = type == 1 ? LOAD_ADDRESS + offset : 0;
     abi::put_le(p, type, 4);
     abi::put_le(p + 4, flags, 4);
     abi::put_le(p + 8, offset, 8);
@@ -172,7 +186,8 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
     unsigned name_offsets[RELARODATA + 1];
     unsigned sections = executable ? RELATEXT : code->data_fix_count ? RELARODATA + 1 : TYPES + 1;
     types::size_t section_names_size = 0, target_name_size = abi::strlen(target->name) + 1;
-    types::size_t data_offset[types::STORAGE_COUNT], i, sym_size, next_name = 1, str_size = 1;
+    types::size_t data_offset[types::STORAGE_COUNT], data_address[types::STORAGE_COUNT];
+    types::size_t i, sym_size, next_name = 1, str_size = 1;
     types::size_t text = executable ? EXE_TEXT : OBJECT_TEXT;
     types::uint64_t base = executable ? LOAD_ADDRESS : 0;
     types::uint64_t text_addr = executable ? base + text : 0;
@@ -188,14 +203,14 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         name_offsets[i] = (unsigned)section_names_size;
         section_names_size += abi::strlen(names[i]) + 1;
     }
-    layout_data(code, text, executable, data_offset);
+    layout_data(code, text, executable, data_offset, data_address);
     end_rx = data_offset[types::RODATA] + code->data[types::RODATA].size;
     end_file = data_offset[types::DATA] + code->data[types::DATA].size;
-    end_rw = data_offset[types::BSS] + code->data[types::BSS].size;
+    end_rw = data_address[types::BSS] + code->data[types::BSS].size;
     symtab = align8(end_file);
     if (executable) {
-        abi::code_resolve(code, target, module, (types::size_t)base, text, data_offset);
-        abi::code_resolve_data(code, module, base, text, data_offset);
+        abi::code_resolve(code, target, module, (types::size_t)base, text, data_address);
+        abi::code_resolve_data(code, module, base, text, data_address);
         str_size += sizeof start_name;
     } else {
         for (i = 0; i < code->fix_count; ++i)
@@ -254,14 +269,14 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         abi::put_le(image + 32, ELF_HEADER, 8);
         abi::put_le(image + 54, PROGRAM_HEADER, 2);
         abi::put_le(image + 56, writable ? 3 : 2, 2);
-        program(phdr, 1, 5, 0, end_rx, end_rx, PAGE);
+        program(phdr, 1, 5, 0, base, end_rx, end_rx, MAX_PAGE);
         phdr += PROGRAM_HEADER;
         if (writable) {
-            program(phdr, 1, 6, data_offset[types::DATA], code->data[types::DATA].size,
-                    end_rw - data_offset[types::DATA], PAGE);
+            program(phdr, 1, 6, data_offset[types::DATA], base + data_address[types::DATA],
+                    code->data[types::DATA].size, end_rw - data_address[types::DATA], MAX_PAGE);
             phdr += PROGRAM_HEADER;
         }
-        program(phdr, 0x6474e551, 6, 0, 0, 0, 16); /* PT_GNU_STACK */
+        program(phdr, 0x6474e551, 6, 0, 0, 0, 0, 16); /* PT_GNU_STACK */
     }
     abi::memcpy(image + text, code->bytes, code->size);
     for (i = 0; i < types::STORAGE_COUNT; ++i)
@@ -281,7 +296,7 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
             shstrtab, section_names_size, 1);
     for (i = 0; i < types::STORAGE_COUNT; ++i) {
         unsigned nr = storage_section((types::Storage)i);
-        types::uint64_t address = executable && code->data[i].size ? base + data_offset[i] : 0;
+        types::uint64_t address = executable && code->data[i].size ? base + data_address[i] : 0;
         section(table + nr * SECTION_HEADER, name_offsets[nr], i == types::BSS ? 8 : 1,
                 i == types::RODATA ? 2 : 3, address, data_offset[i], code->data[i].size,
                 code->data[i].alignment);
@@ -370,7 +385,7 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         types::size_t id = plan.objects[i];
         types::size_t length = abi::strlen(g->name) + 1;
         unsigned nr = storage_section(g->storage);
-        types::size_t value = executable ? base + data_offset[g->storage] + g->offset : g->offset;
+        types::size_t value = executable ? base + data_address[g->storage] + g->offset : g->offset;
         if (!id)
             continue;
         abi::memcpy(image + strtab + next_name, g->name, length);
@@ -1139,12 +1154,12 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
 
 static void resolve_external_elf(ElfLink *link, const types::Module *module, types::Code *code)
 {
-    types::size_t offsets[LINK_TEXT + 1] = {0};
+    types::size_t offsets[LINK_TEXT + 1] = {0}, file[types::STORAGE_COUNT];
     unsigned i, *highs = 0;
     if (!link->count)
         return;
     offsets[LINK_TEXT] = EXE_TEXT;
-    layout_data(code, EXE_TEXT, 1, offsets + 1);
+    layout_data(code, EXE_TEXT, 1, file, offsets + 1);
     for (i = 0; i < link->count; ++i) {
         ElfPatch *patch = &link->patch[i];
         if (patch->reloc.kind == types::ELF_RV_PCREL_HI20) {
