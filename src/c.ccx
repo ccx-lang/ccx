@@ -3135,8 +3135,11 @@ static void external(Frontend *c)
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
     c->exporting = c->unit && abi::take(c->p, "export");
-    if (c->unit && is(c, "#"))
-        abi::fail(loc, "module directives belong before the declarations in the import list", 0);
+    if (is(c, "#")) {
+        if (c->unit)
+            abi::fail(loc, "module directives belong before the declarations in the import list", 0);
+        abi::fail(loc, "C preprocessor directives are archived; use module imports", 0);
+    }
     if (is(c, "_Static_assert")) {
         if (c->exporting)
             abi::fail(loc, "static assertion cannot be exported", 0);

@@ -43,14 +43,13 @@ int main(int argc, char **argv)
 {
     const char *target_path = 0, *target_id = 0, *out = 0, *input;
     const char *inputs[types::MAX_FUNCS], *mode = 0;
-    const char *includes[64];
     const char *format = "obj";
     source::Location loc = {0};
     types::Parser p;
     types::CSource c_source = {0};
     char *source;
     int arg, exe, emit_ir;
-    unsigned count = 0, include_count = 0;
+    unsigned count = 0;
 
     if (argc >= 2 && !abi::strcmp(argv[1], "build")) {
         const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [-o OUTPUT]";
@@ -86,13 +85,6 @@ int main(int argc, char **argv)
             target_path = option + 14;
         } else if (!abi::strncmp(option, "--emit=", 7)) {
             format = option + 7;
-        } else if (!abi::strncmp(option, "-I", 2)) {
-            const char *directory = option + 2;
-            if (!*directory && arg + 1 < argc)
-                directory = argv[++arg];
-            if (!*directory || include_count == sizeof includes / sizeof includes[0])
-                abi::fail(loc, "missing include directory or too many -I options", 0);
-            includes[include_count++] = directory;
         } else if (!abi::strcmp(option, "-o") && !out && arg + 1 < argc) {
             out = argv[++arg];
         } else if (*option != '-' && count < types::MAX_FUNCS) {
@@ -117,8 +109,6 @@ int main(int argc, char **argv)
         else if (len >= 2 && !abi::strcmp(input + len - 2, ".c"))
             mode = "c";
     }
-    if (include_count && abi::strcmp(mode, "c"))
-        abi::fail(loc, "-I is only supported for C input", 0);
     if (!abi::strcmp(mode, "obj")) {
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
@@ -133,7 +123,7 @@ int main(int argc, char **argv)
         abi::fail(loc, "compilation takes exactly one C or IR file", mode);
     if (!abi::strcmp(mode, "c")) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
-        abi::c_preprocess(&c_source, input, includes, include_count, &target);
+        c_source.text = abi::host_read(input);
         abi::c_parser_init(&p, input, &c_source);
         abi::c_parse(&module, &target, &p);
     } else {
@@ -164,6 +154,6 @@ int main(int argc, char **argv)
     }
     abi::ir_free_module(&module);
     abi::code_reset(&code);
-    abi::c_source_free(&c_source);
+    abi::host_resize(c_source.text, 0);
     return 0;
 }

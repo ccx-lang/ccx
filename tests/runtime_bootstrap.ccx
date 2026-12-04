@@ -1,0 +1,82 @@
+module test.runtime_bootstrap;
+
+import ccx.types as types;
+import ccx.abi as abi;
+
+static int check_allocation(void)
+{
+    unsigned char *bytes = abi::host_resize(0, 16);
+    if ((types::size_t)bytes & 15)
+        return 0;
+    abi::memset(bytes, 42, 16);
+    bytes = abi::host_resize(bytes, 8192);
+    if (bytes[15] != 42)
+        return 0;
+    bytes[8191] = 99;
+    bytes = abi::host_resize(bytes, 8);
+    if (bytes[7] != 42)
+        return 0;
+    return abi::host_resize(bytes, 0) == 0;
+}
+
+static int check_ir(void)
+{
+    const char *text = "ir 1\ntarget riscv64-linux-lp64\n"
+                       "global @count data 4, 4 = {42};\n"
+                       "func @main() -> i32 {\nentry:\n"
+                       "%p = addr @count\n%v = load i32 %p\n"
+                       "br done(%v)\ndone(%n: i32):\nret %n\n}\n";
+    types::Module *module = abi::host_resize(0, sizeof *module);
+    types::Parser parser;
+    int valid;
+    abi::memset(module, 0, sizeof *module);
+    abi::parser_init(&parser, "ir-bootstrap", text);
+    abi::ir_parse(module, &parser);
+    abi::ir_validate(module);
+    valid = abi::ir_function(module, "main") == 0 && abi::ir_global(module, "count") == 0 &&
+            abi::ir_block(&module->functions[0], "done") == 1;
+    abi::ir_free_module(module);
+    abi::host_resize(module, 0);
+    return valid;
+}
+
+static int check_stack_storage(void)
+{
+    unsigned char buffer[8192] = {0};
+    buffer[4096] = 42;
+    return !buffer[0] && buffer[4096] == 42 && !buffer[8191];
+}
+
+int main(int argc, char **argv)
+{
+    const char *contents = "// Runtime I/O fixture.\n\n/* expected value */\nint answer = 40 + 2;\n";
+    types::CSource source = {0};
+    char *path, *text;
+    unsigned char *binary;
+    types::Parser parser;
+    types::size_t size;
+    int valid;
+
+    if (!check_allocation() || !check_ir() || !check_stack_storage() || argc < 1)
+        return 1;
+    path = abi::host_resize(0, abi::strlen(argv[0]) + sizeof ".runtime-input");
+    abi::strcpy(path, argv[0]);
+    abi::strcat(path, ".runtime-input");
+    if (abi::host_read_optional(path))
+        return 2;
+    abi::host_write(path, contents, abi::strlen(contents), 1);
+    binary = abi::host_read_binary(path, &size);
+    text = abi::host_read(path);
+    valid = size == abi::strlen(contents) && !abi::memcmp(binary, contents, size) && !abi::strcmp(text, contents);
+    abi::host_resize(binary, 0);
+    source.text = text;
+    abi::c_parser_init(&parser, path, &source);
+    if (!valid || parser.loc.line != 4 || !abi::take(&parser, "int") ||
+        !abi::take(&parser, "answer") || !abi::take(&parser, "=") ||
+        abi::number(&parser) != 40 || !abi::take(&parser, "+") ||
+        abi::number(&parser) != 2 || !abi::take(&parser, ";") || parser.text[0])
+        return 4;
+    abi::host_resize(text, 0);
+    abi::host_resize(path, 0);
+    return 42;
+}

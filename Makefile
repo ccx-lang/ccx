@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2
 CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
-SOURCES = build/main.c src/host.c build/parse.c build/target.c build/ir.c build/code.c build/elf.c build/c.c build/ir_write.c build/pp.c build/build.c
+SOURCES = build/main.c src/host.c build/parse.c build/target.c build/ir.c build/code.c build/elf.c build/c.c build/ir_write.c build/build.c
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=
@@ -46,4 +46,4 @@ quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)
 
 clean:
-	rm -f ccx build/unit build/parse.c build/parse.c.deps.h build/ir_write.c build/ir_write.c.deps.h build/target.c build/target.c.deps.h build/ir.c build/ir.c.deps.h build/code.c build/code.c.deps.h build/elf.c build/elf.c.deps.h build/c.c build/c.c.deps.h build/pp.c build/pp.c.deps.h build/build.c build/build.c.deps.h build/main.c build/main.c.deps.h build/host-view-seed
+	rm -f ccx build/unit build/parse.c build/parse.c.deps.h build/ir_write.c build/ir_write.c.deps.h build/target.c build/target.c.deps.h build/ir.c build/ir.c.deps.h build/code.c build/code.c.deps.h build/elf.c build/elf.c.deps.h build/c.c build/c.c.deps.h build/build.c build/build.c.deps.h build/main.c build/main.c.deps.h build/host-view-seed

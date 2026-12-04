@@ -4,13 +4,13 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-enum { MAX_INCLUDES = 64, MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
+enum { MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
 
 typedef struct {
     const char *target, *output, *entry;
-    const char *sources[types::MAX_FUNCS], *includes[MAX_INCLUDES], *links[types::MAX_FUNCS];
+    const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
     types::SourceModule *modules;
-    unsigned source_count, include_count, module_count, link_count;
+    unsigned source_count, module_count, link_count;
 } Manifest;
 
 static int horizontal_space(char ch)
@@ -136,10 +136,6 @@ static void read_manifest(Manifest *m, char *text, const char *path)
                 if (m->source_count == types::MAX_FUNCS)
                     abi::fail(loc, "too many manifest sources", 0);
                 m->sources[m->source_count++] = value;
-            } else if (!abi::strcmp(key, "include")) {
-                if (m->include_count == MAX_INCLUDES)
-                    abi::fail(loc, "too many manifest include directories", 0);
-                m->includes[m->include_count++] = value;
             } else {
                 abi::fail(loc, "unknown manifest directive", key);
             }
@@ -558,7 +554,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         types::CSource source = {0};
         types::ElfImage *object = &objects[i];
         object->path = config.sources[i];
-        abi::c_preprocess(&source, object->path, config.includes, config.include_count, t);
+        source.text = abi::host_read(object->path);
         abi::c_parser_init(&p, object->path, &source);
         abi::c_parse(m, t, &p);
         abi::ir_validate(m);
@@ -566,7 +562,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         object->bytes = abi::elf_image(t, m, code, 0, &object->size);
         abi::code_reset(code);
         abi::ir_free_module(m);
-        abi::c_source_free(&source);
+        abi::host_resize(source.text, 0);
     }
 
     if (config.module_count)

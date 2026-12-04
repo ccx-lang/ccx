@@ -224,7 +224,7 @@ extern "C" int64_t number(Parser *p)
     return (int64_t)value;
 }
 
-static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
+extern "C" uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
 {
     char *end = p->text + abi::strlen(p->text);
     unsigned base = p->text[0] == '0' ? 8 : 10;
@@ -251,7 +251,7 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
     }
     value = digits(s, base, max_u64, p);
     if (!*is_unsigned && base != 10 &&
-        (value > max_i64 || (!widest && !*is_long && value > max_i32 && value <= max_u32)))
+        (value > max_i64 || (!*is_long && value > max_i32 && value <= max_u32)))
         *is_unsigned = 1;
     if (!*is_unsigned && value > max_i64)
         abi::fail(p->loc, "signed integer literal is out of range", p->text);
@@ -259,17 +259,6 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
         *is_long = 1;
     next(p);
     return value;
-}
-
-extern "C" uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
-{
-    return c_integer(p, is_unsigned, is_long, 0);
-}
-
-extern "C" uint64_t preprocessor_number(Parser *p, int *is_unsigned)
-{
-    int wide;
-    return c_integer(p, is_unsigned, &wide, 1);
 }
 
 static int hex_digit(unsigned char c)

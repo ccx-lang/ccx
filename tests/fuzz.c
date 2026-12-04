@@ -169,7 +169,7 @@ static void exercise(unsigned char kind)
     }
     if (kind == 'C') {
         CSource source = {0};
-        c_preprocess(&source, "input.c", NULL, 0, &target);
+        source.text = host_read("input.c");
         c_parser_init(&p, "input.c", &source);
         c_parse(&module, &target, &p);
     } else {

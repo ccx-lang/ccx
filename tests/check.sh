@@ -233,34 +233,19 @@ fi
 grep -q "IR data layout does not match target" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-cat > "$tmp/box.h" <<'C'
-#ifndef BOX_H
-#define BOX_H
-#define BOX_VALUE \
-    42
-#define HAVE_BOX 1
+cat > "$tmp/box.decl" <<'C'
 struct Box {
     int value;
     int read(const struct Box *self);
 };
-#endif
 C
-cat > "$tmp/caller.c" <<'C'
-#include "box.h"
-#include "box.h"
-#if !defined(BOX_H)
-#error header should define BOX_H
-#elif HAVE_BOX
+cat "$tmp/box.decl" - > "$tmp/caller.c" <<'C'
 int main(void) {
-    const struct Box box = {BOX_VALUE};
+    const struct Box box = {42};
     return box.read();
 }
-#else
-#error header should enable Box
-#endif
 C
-cat > "$tmp/callee.c" <<'C'
-#include "box.h"
+cat "$tmp/box.decl" - > "$tmp/callee.c" <<'C'
 int Box::read(const struct Box *self) {
     return self->value;
 }
@@ -273,8 +258,7 @@ if "$ccx" --target-file="$tmp/different_layout.target" --emit=exe "$tmp/c_caller
 fi
 grep -q "object target profile does not match" "$tmp/error"
 test ! -e "$tmp/rejected"
-sed 's/int value;/long value;/' "$tmp/box.h" > "$tmp/layout.h"
-sed 's/"box.h"/"layout.h"/' "$tmp/callee.c" > "$tmp/layout.c"
+sed 's/int value;/long value;/' "$tmp/callee.c" > "$tmp/layout.c"
 "$ccx" --emit=obj "$tmp/layout.c" -o "$tmp/layout.o"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/layout.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -282,8 +266,7 @@ fi
 grep -q "incompatible linked function signatures: __ccx_m_3_Box_4_read" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-sed 's/int read(const struct Box \*self);/int read(struct Box *self);/' "$tmp/box.h" > "$tmp/non_const.h"
-sed 's/"box.h"/"non_const.h"/' "$tmp/caller.c" > "$tmp/bad_const.c"
+sed 's/int read(const struct Box \*self);/int read(struct Box *self);/' "$tmp/caller.c" > "$tmp/bad_const.c"
 if "$ccx" --emit=obj "$tmp/bad_const.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -296,17 +279,16 @@ fi
 grep -q "too many function arguments" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-cat > "$tmp/broken.h" <<'C'
-#define NAME x
-struct Broken { int NAME };
+cat > "$tmp/broken.c" <<'C'
+// Missing member semicolon.
+struct Broken { int x };
 C
-printf '#include "broken.h"\n' > "$tmp/broken.c"
 if "$ccx" --emit=obj "$tmp/broken.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q "broken.h:2:.*expected token" "$tmp/error"
+grep -q "broken.c:2:.*expected token" "$tmp/error"
 
-cat > "$tmp/globals.h" <<'C'
+cat > "$tmp/globals.decl" <<'C'
 struct State {
     long first;
     int count;
@@ -315,15 +297,13 @@ extern struct State state;
 extern int counter;
 extern const long adjustment;
 C
-cat > "$tmp/globals.c" <<'C'
-#include "globals.h"
+cat "$tmp/globals.decl" - > "$tmp/globals.c" <<'C'
 struct State state;
 int counter;
 int counter = 6;
 const long adjustment = 16L;
 C
-cat > "$tmp/global_user.c" <<'C'
-#include "globals.h"
+cat "$tmp/globals.decl" - > "$tmp/global_user.c" <<'C'
 int main(void) {
     if (state.first || state.count) {
         return 1;
@@ -351,7 +331,7 @@ if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/bad_pair.o" "$tmp/globals
 fi
 grep -q "malformed ELF address relocation pair" "$tmp/error"
 test ! -e "$tmp/rejected"
-sed '/^#include /d' "$tmp/global_user.c" | cat "$tmp/globals.c" - > "$tmp/global_all.c"
+sed '/^int main(void)/,$!d' "$tmp/global_user.c" | cat "$tmp/globals.c" - > "$tmp/global_all.c"
 "$ccx" --emit=exe "$tmp/global_all.c" -o "$tmp/global_direct"
 "$ccx" --emit=ir "$tmp/global_all.c" -o "$tmp/global_all.ir"
 "$ccx" --emit=exe "$tmp/global_all.ir" -o "$tmp/global_from_ir"
@@ -451,11 +431,11 @@ fi
 grep -q "undefined internal symbol: missing" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-"$ccx" -Iruntime/include --emit=ir tests/lp64.c -o "$tmp/lp64.ir"
+"$ccx" --emit=ir tests/lp64.c -o "$tmp/lp64.ir"
 grep -q 'zext i64' "$tmp/lp64.ir"
 grep -q 'narrow.i8s i32' "$tmp/lp64.ir"
 grep -q 'load i8u' "$tmp/lp64.ir"
-"$ccx" -I runtime/include --emit=exe tests/lp64.c -o "$tmp/lp64"
+"$ccx" --emit=exe tests/lp64.c -o "$tmp/lp64"
 "$ccx" --emit=exe "$tmp/lp64.ir" -o "$tmp/lp64_from_ir"
 cmp "$tmp/lp64" "$tmp/lp64_from_ir"
 sed 's/^char unsigned;/char signed;/' targets/riscv64-linux-lp64.target > "$tmp/signed_char.target"
@@ -471,25 +451,14 @@ int main(void) {
 C
 "$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/signed_char.c" -o "$tmp/signed_char"
 
-mkdir "$tmp/includes" "$tmp/other_includes"
-printf '#define QUOTED 20\n' > "$tmp/quoted.h"
-printf '#define QUOTED 99\n' > "$tmp/includes/quoted.h"
-printf '#define ANGLE 21\n' > "$tmp/includes/angle.h"
-printf '#define ANGLE 99\n' > "$tmp/other_includes/angle.h"
-printf '#define ANGLE 99\n' > "$tmp/angle.h"
-printf '#define FALLBACK 1\n' > "$tmp/other_includes/fallback.h"
-cat > "$tmp/includes_test.c" <<'C'
-#include "quoted.h"
-#include <angle.h>
-#include "fallback.h"
-int main(void) { return QUOTED + ANGLE + FALLBACK; }
-C
-"$ccx" -I "$tmp/nonexistent" -I"$tmp/includes/" -I "$tmp/other_includes" --emit=exe "$tmp/includes_test.c" -o "$tmp/includes_test"
-if "$ccx" --emit=exe "$tmp/includes_test.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q "includes_test.c:2:1: include file not found: <angle.h>" "$tmp/error"
-test ! -e "$tmp/rejected"
+for directive in '#include "unused.h"' '#define VALUE 42' '#if 1'; do
+    printf '%s\n' "$directive" > "$tmp/legacy_directive.c"
+    if "$ccx" --emit=exe "$tmp/legacy_directive.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'legacy_directive.c:1:1: C preprocessor directives are archived' "$tmp/error"
+    test ! -e "$tmp/rejected"
+done
 
 "$ccx" --emit=ir tests/arrays.c -o "$tmp/arrays.ir"
 "$ccx" --emit=exe tests/arrays.c -o "$tmp/arrays"
@@ -511,13 +480,13 @@ grep -q 'incomplete array or object size exceeds limit' "$tmp/error"
 test ! -e "$tmp/rejected"
 "$ccx" --emit=ir tests/bitwise.c -o "$tmp/bitwise.ir"
 "$ccx" --emit=exe tests/bitwise.c -o "$tmp/bitwise"
-"$ccx" -Iruntime/include --emit=exe tests/boolean.c -o "$tmp/boolean"
-"$ccx" -Iruntime/include --emit=ir tests/integer_widths.c -o "$tmp/integer_widths.ir"
+"$ccx" --emit=exe tests/boolean.c -o "$tmp/boolean"
+"$ccx" --emit=ir tests/integer_widths.c -o "$tmp/integer_widths.ir"
 "$ccx" --emit=exe "$tmp/integer_widths.ir" -o "$tmp/integer_widths"
 grep -q 'load i16s' "$tmp/integer_widths.ir"
 grep -q 'load i16u' "$tmp/integer_widths.ir"
-"$ccx" -Iruntime/include --emit=exe tests/layout_c11.c -o "$tmp/layout_c11"
-"$ccx" -Iruntime/include --emit=ir tests/unions.c -o "$tmp/unions.ir"
+"$ccx" --emit=exe tests/layout_c11.c -o "$tmp/layout_c11"
+"$ccx" --emit=ir tests/unions.c -o "$tmp/unions.ir"
 "$ccx" --emit=exe "$tmp/unions.ir" -o "$tmp/unions"
 printf 'union Clash { int n; }; struct Clash value;\n' > "$tmp/bad_union.c"
 if "$ccx" --emit=obj "$tmp/bad_union.c" -o "$tmp/rejected" 2>"$tmp/error"; then
@@ -685,8 +654,12 @@ grep -q 'call byval(16, 8) %[a-z0-9]*, @pair' "$tmp/aggregate_returns.ir"
 grep -q 'icall byval(3, 1)' "$tmp/aggregate_returns.ir"
 "$ccx" --emit=exe "$tmp/aggregate_returns.ir" -o "$tmp/aggregate_returns_from_ir"
 "$ccx" --emit=exe tests/aggregate_returns.c -o "$tmp/aggregate_returns"
-(printf '#define CALLER_ONLY 1\n'; cat tests/aggregate_returns.c) > "$tmp/aggregate_caller.c"
-(printf '#define CALLEE_ONLY 1\n'; cat tests/aggregate_returns.c) > "$tmp/aggregate_callee.c"
+awk '
+    /\/\* Callee definitions \*\// { callee = 1; next }
+    /\/\* Caller definition \*\// { caller = 1; next }
+    !callee || caller
+' tests/aggregate_returns.c > "$tmp/aggregate_caller.c"
+sed '/^\/\* Caller definition \*\//,$d' tests/aggregate_returns.c > "$tmp/aggregate_callee.c"
 "$ccx" --emit=obj "$tmp/aggregate_caller.c" -o "$tmp/aggregate_caller.o"
 "$ccx" --emit=obj "$tmp/aggregate_callee.c" -o "$tmp/aggregate_callee.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/aggregate_caller.o" "$tmp/aggregate_callee.o" -o "$tmp/aggregate_linked"
@@ -774,7 +747,6 @@ entry:
 IR
 "$ccx" build tools/parse.ccx --emit=obj -o "$tmp/own_parse.o"
 "$ccx" build tools/main.ccx --emit=obj -o "$tmp/own_main.o"
-"$ccx" build tools/pp.ccx --emit=obj -o "$tmp/own_pp.o"
 cat > "$tmp/string_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
 module runtime.string runtime/string.ccx
@@ -784,67 +756,7 @@ MANIFEST
 "$ccx" build tools/ir_write.ccx --emit=obj -o "$tmp/own_ir_write.o"
 "$ccx" build tools/ir.ccx --emit=obj -o "$tmp/own_ir.o"
 "$ccx" build tools/target.ccx --emit=obj -o "$tmp/own_target.o"
-"$ccx" -Iruntime/include --emit=obj tests/macros.c -o "$tmp/macros.o"
-"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/macros.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" -o "$tmp/macros"
-cat > "$tmp/macro_errors.c" <<'C'
-#define JOIN(a, b) a ## b
-int bad = JOIN(+, *);
-C
-if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'macro paste does not form a preprocessing token' "$tmp/error"
-printf '#define F(a, a) a\n' > "$tmp/macro_errors.c"
-if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'duplicate macro parameter' "$tmp/error"
-printf '#define F(a, b) a+b\nint bad = F(1);\n' > "$tmp/macro_errors.c"
-if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'wrong number of macro arguments' "$tmp/error"
-printf '#define V(a, ...) a\nint bad = V(1);\n' > "$tmp/macro_errors.c"
-if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'wrong number of macro arguments' "$tmp/error"
-printf '#define F(a) a\nint bad = F(1;\n' > "$tmp/macro_errors.c"
-if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'unterminated macro invocation' "$tmp/error"
-cat > "$tmp/macro_line.c" <<'C'
-#define F(a) a
-int main(void) {
-    return F
-        (1)
-        + unknown_name;
-}
-C
-if "$ccx" --emit=obj "$tmp/macro_line.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'macro_line.c:5:.*unknown_name' "$tmp/error"
-test ! -e "$tmp/rejected"
-"$ccx" --emit=exe tests/pp_condition.c -o "$tmp/pp_condition"
-printf '#if 1 / 0\n#endif\n' > "$tmp/bad_condition.c"
-if "$ccx" --emit=obj "$tmp/bad_condition.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'division by zero in preprocessor condition' "$tmp/error"
-printf '#if defined()\n#endif\n' > "$tmp/bad_condition.c"
-if "$ccx" --emit=obj "$tmp/bad_condition.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'defined requires a macro identifier' "$tmp/error"
-printf '#if 1 << 64\n#endif\n' > "$tmp/bad_condition.c"
-if "$ccx" --emit=obj "$tmp/bad_condition.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'invalid shift count in preprocessor condition' "$tmp/error"
-test ! -e "$tmp/rejected"
-"$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
+"$ccx" build tools/parser_bootstrap.ccx --emit=obj -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
 cat > "$tmp/linux_runtime.ccx" <<'MANIFEST'
@@ -860,23 +772,7 @@ grep -Fq '#include "linux_host.c.deps.h"' "$tmp/linux_host.c"
 grep -Fq '} Location;' "$tmp/linux_host.c.deps.h"
 "$ccx" build "$tmp/linux_runtime.ccx" --target-file=targets/x86-64-linux-lp64.target --emit=host-c -o "$tmp/linux_host_x86.c"
 grep -Fq 'syscall3((1), fd' "$tmp/linux_host_x86.c"
-cat > "$tmp/target_runtime.ccx" <<'MANIFEST'
-target targets/riscv64-linux-lp64.target
-include runtime/include
-include src
-source tests/runtime_bootstrap.c
-module ccx.types src/types.ccx
-module ccx.abi src/abi.ccx
-module ccx.lexer src/parse.ccx
-module ccx.pp src/pp.ccx
-module ccx.ir src/ir.ccx
-module runtime.string runtime/string.ccx
-module runtime.bytes runtime/bytes.ccx
-module ccx.location src/location.ccx
-module runtime.linux runtime/linux.ccx
-MANIFEST
-"$ccx" -Iruntime/include -Isrc --emit=obj tests/runtime_bootstrap.c -o "$tmp/own_runtime_test.o"
-"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_runtime_test.o" "$tmp/own_pp.o" "$tmp/own_parse.o" "$tmp/own_ir.o" "$tmp/runtime_linux.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" -o "$tmp/runtime_bootstrap"
+"$ccx" build tools/runtime_bootstrap.ccx -o "$tmp/runtime_bootstrap"
 cat > "$tmp/bad_syscall.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -895,15 +791,13 @@ test ! -e "$tmp/rejected"
 
 printf 'int manifest_value(void) { return 42; }\n' > "$tmp/manifest callee.c"
 cat > "$tmp/manifest_main.c" <<'C'
-#include <stdint.h>
 int manifest_value(void);
-int main(void) { return manifest_value() + UINT64_C(0); }
+int main(void) { return manifest_value(); }
 C
 cat > "$tmp/build.ccx" <<EOF
-# Include order and source order are preserved.
+# Source order is preserved.
 
 target targets/riscv64-linux-lp64.target
-include runtime/include
 source $tmp/manifest_main.c
 source $tmp/manifest callee.c
 output $tmp/manifest_default
@@ -968,7 +862,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build tests/modules/platform_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_platform"
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
-    "$ccx" build "$tmp/target_runtime.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_runtime_bootstrap"
+    "$ccx" build tools/runtime_bootstrap.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_runtime_bootstrap"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
@@ -977,10 +871,10 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --emit=exe "$tmp/${arch}_members.ir" -o "$tmp/${arch}_members_from_ir"
     "$ccx" --target="$profile" --emit=exe tests/members.c -o "$tmp/${arch}_members"
     "$ccx" --target="$profile" --emit=exe tests/bitwise.c -o "$tmp/${arch}_bitwise"
-    "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/boolean.c -o "$tmp/${arch}_boolean"
-    "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/integer_widths.c -o "$tmp/${arch}_integer_widths"
-    "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/layout_c11.c -o "$tmp/${arch}_layout_c11"
-    "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/unions.c -o "$tmp/${arch}_unions"
+    "$ccx" --target="$profile" --emit=exe tests/boolean.c -o "$tmp/${arch}_boolean"
+    "$ccx" --target="$profile" --emit=exe tests/integer_widths.c -o "$tmp/${arch}_integer_widths"
+    "$ccx" --target="$profile" --emit=exe tests/layout_c11.c -o "$tmp/${arch}_layout_c11"
+    "$ccx" --target="$profile" --emit=exe tests/unions.c -o "$tmp/${arch}_unions"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/unaligned_volatile.ir" > "$tmp/${arch}_memory_alignment.ir"
     "$ccx" --emit=exe "$tmp/${arch}_memory_alignment.ir" -o "$tmp/${arch}_memory_alignment"
     "$ccx" --target="$profile" --emit=exe tests/volatile.c -o "$tmp/${arch}_volatile"
@@ -1019,7 +913,6 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/static_linked"
     run_target "$tmp/lp64"
     run_target "$tmp/signed_char"
-    run_target "$tmp/includes_test"
     run_target "$tmp/arrays"
     run_target "$tmp/array_initializers"
     run_target "$tmp/array_initializers_from_ir"
@@ -1049,8 +942,6 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/noreturn"
     run_target "$tmp/parser_bootstrap"
     run_target "$tmp/runtime_bootstrap"
-    run_target "$tmp/macros"
-    run_target "$tmp/pp_condition"
     run_target "$tmp/main_args"
     run_target "$tmp/manifest_override"
     run_target "$tmp/main_args_linked"

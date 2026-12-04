@@ -1,12 +1,10 @@
-#include <stdint.h>
-
 static short signed initial = -32768;
 static int unsigned short top = 65535;
 static long long signed big = -5LL;
 
 struct Widths {
-    int16_t delta;
-    uint16_t mask;
+    short delta;
+    unsigned short mask;
     int value;
 };
 

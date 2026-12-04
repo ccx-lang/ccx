@@ -8,7 +8,6 @@
 #define MAX_INSNS 64
 #define MAX_RULES 128
 #define MAX_RULE_STEPS 8
-#define MAX_TARGET_DEFINES 16
 #define MAX_TARGET_SYSCALLS 32
 #define MAX_FIELDS 16
 #define MAX_OPERANDS 4
@@ -103,11 +102,9 @@ typedef struct {
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
-    unsigned instruction_count, rule_count, define_count, syscall_count;
+    unsigned instruction_count, rule_count, syscall_count;
     char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
     unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
-    char define_names[MAX_TARGET_DEFINES][NAME_SIZE];
-    char define_values[MAX_TARGET_DEFINES][NAME_SIZE];
     Instruction instructions[MAX_INSNS];
     Rule rules[MAX_RULES];
 } Target;
@@ -257,7 +254,6 @@ void name(Parser *p, char out[NAME_SIZE]);
 int64_t number(Parser *p);
 uint64_t unsigned_number(Parser *p);
 uint64_t c_number(Parser *p, int *is_unsigned, int *is_long);
-uint64_t preprocessor_number(Parser *p, int *is_unsigned);
 unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, Location loc);
 int c_character_constant(Parser *p, int signed_char);
 unsigned bounded(Parser *p, unsigned max);
@@ -308,9 +304,6 @@ struct SourceModule {
 void c_parse(Module *m, const Target *t, Parser *p);
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
                      const SourceModule *entry);
-void c_preprocess(CSource *s, const char *path, const char *const *directories, unsigned count,
-                  const Target *target);
-void c_source_free(CSource *s);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);

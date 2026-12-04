@@ -1,23 +1,19 @@
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-
 typedef struct {
     signed char delta;
     unsigned char marker;
     int value;
-    uint32_t serial;
+    unsigned int serial;
 } State;
 
 typedef int Result;
-Result calculate(State *s, size_t max_serial);
+Result calculate(State *s, unsigned long max_serial);
 
-static uint64_t largest = UINT64_MAX;
+static unsigned long largest = 18446744073709551615UL;
 static char plain = 255;
 
 static signed char narrow(int n) { return n; }
 
-Result calculate(State *s, size_t max_serial) {
+Result calculate(State *s, unsigned long max_serial) {
     long widened = s->serial;
     if (s->serial < 1 || widened != max_serial || largest < 1) {
         return 1;
@@ -32,8 +28,8 @@ Result calculate(State *s, size_t max_serial) {
 }
 
 int main(void) {
-    State state = {-1, 255, 050, UINT32_MAX};
-    size_t end = state.serial;
+    State state = {-1, 255, 050, 4294967295U};
+    unsigned long end = state.serial;
     if (end != 4294967295UL || 0xffffffff > end) {
         return 4;
     }
@@ -50,8 +46,8 @@ int main(void) {
             }
         }
     }
-    if (UINT64_C(18446744073709551615) != UINT64_MAX ||
-        INT64_C(4294967296) != 4294967296L) {
+    if (0xffffffffffffffffUL != 18446744073709551615UL ||
+        0x100000000L != 4294967296L) {
         return 7;
     }
     Result result = calculate(&state, end);

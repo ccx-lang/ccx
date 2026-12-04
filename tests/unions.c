@@ -1,5 +1,3 @@
-#include <stddef.h>
-
 union Word {
     unsigned number;
     unsigned char bytes[4];
@@ -12,8 +10,8 @@ union Pack {
 
 static union Word persistent = {0x01020304};
 
-_Static_assert(offsetof(union Pack, words) == 0, "first union member");
-_Static_assert(offsetof(union Pack, word) == 0, "overlapping union member");
+_Static_assert(__builtin_offsetof(union Pack, words) == 0, "first union member");
+_Static_assert(__builtin_offsetof(union Pack, word) == 0, "overlapping union member");
 _Static_assert(sizeof(union Pack) == 24, "maximum union member size");
 _Static_assert(_Alignof(union Pack) == 8, "maximum union member alignment");
 

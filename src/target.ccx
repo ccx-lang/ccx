@@ -394,22 +394,6 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         t->syscall_numbers[index] = abi::bounded(p, 2147483647);
         abi::expect(p, ";");
     }
-    while (abi::take(p, "define")) {
-        unsigned index = t->define_count;
-        if (index == types::MAX_TARGET_DEFINES)
-            abi::fail(loc, "too many target macros", 0);
-        abi::name(p, t->define_names[index]);
-        if (t->define_names[index][abi::strspn(t->define_names[index],
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")])
-            abi::fail(loc, "invalid target macro name", t->define_names[index]);
-        for (i = 0; i < index; ++i)
-            if (!abi::strcmp(t->define_names[i], t->define_names[index]))
-                abi::fail(loc, "duplicate target macro", t->define_names[index]);
-        abi::strcpy(t->define_values[index], p->text);
-        abi::number(p);
-        abi::expect(p, ";");
-        t->define_count++;
-    }
     while (abi::take(p, "insn"))
         parse_instruction(t, p);
     while (abi::take(p, "rule"))

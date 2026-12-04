@@ -6,7 +6,7 @@ Tiny tiny(int value);
 Pair pair(int a, int b);
 Wide wide(Wide records, int a, int b, int c, int d, int e, int f, int g, int h);
 
-#ifndef CALLER_ONLY
+/* Callee definitions */
 Tiny tiny(int value)
 {
     return (Tiny){{1, 2, value}};
@@ -25,9 +25,8 @@ Wide wide(Wide numbers, int a, int b, int c, int d, int e, int f, int g, int h)
     numbers.c += h;
     return h ? numbers : (Wide){0, 0, 0};
 }
-#endif
 
-#ifndef CALLEE_ONLY
+/* Caller definition */
 int main(void)
 {
     Tiny (*get)(int) = tiny;
@@ -42,4 +41,3 @@ int main(void)
         return 3;
     return 42;
 }
-#endif

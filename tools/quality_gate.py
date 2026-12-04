@@ -14,7 +14,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "ir_write", "target", "ir", "code", "elf", "c", "pp", "build", "main"))
+HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "ir_write", "target", "ir", "code", "elf", "c", "build", "main"))
 SOURCES = [*sorted((ROOT / "src").glob("*.c")), *HOST_MODULES]
 CORE = [path for path in SOURCES if path.stem != "main"]
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
@@ -128,8 +128,7 @@ def fuzz(clang, cli, host_view, report, runs):
         ("arrays", b"C", ROOT / "tests/arrays.c"),
         ("byval", b"C", ROOT / "tests/byval.c"),
         ("aggregate-returns", b"C", ROOT / "tests/aggregate_returns.c"),
-        ("macros", b"C", ROOT / "tests/macros.c"),
-        ("pp-condition", b"C", ROOT / "tests/pp_condition.c"),
+        ("integer-widths", b"C", ROOT / "tests/integer_widths.c"),
         ("control", b"C", ROOT / "tests/noreturn.c"),
         ("goto", b"C", ROOT / "tests/goto.c"),
         ("volatile", b"C", ROOT / "tests/volatile.c"),
