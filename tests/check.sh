@@ -259,6 +259,14 @@ reject_nesting 'return ' 'x = ' 255 1 '' ';' expression
 accept_nesting '' '{' 255 "x = $(repeat 'id(' 126)1$(repeat ')' 126);" '}' ' return x;'
 reject_nesting '' '{' 256 'x = 1;' '}' ' return x;' statement
 reject_nesting '' '{' 5000 'x = 1;' '}' ' return x;' statement
+# Integer constant expressions count parentheses, unary operators, casts and ?: operands.
+accept_nesting 'switch (x) { case ' '(' 63 1 ')' ': return 0; } return 1;'
+reject_nesting 'switch (x) { case ' '(' 64 1 ')' ': return 0; } return 1;' 'constant expression'
+accept_nesting 'switch (x) { case ' '(int)' 63 1 '' ': return 0; } return 1;'
+reject_nesting 'switch (x) { case ' '(int)' 64 1 '' ': return 0; } return 1;' 'constant expression'
+accept_nesting 'switch (x) { case ' '1 ? 1 : ' 63 1 '' ': return 0; } return 1;'
+reject_nesting 'switch (x) { case ' '1 ? 1 : ' 64 1 '' ': return 0; } return 1;' 'constant expression'
+reject_nesting 'switch (x) { case ' '0 ? ' 64 1 ' : 1' ': return 0; } return 1;' 'constant expression'
 {
     printf 'typedef int A0[1];\n'
     awk 'BEGIN { for (i = 1; i < 254; i++) printf "typedef A%d A%d[1];\n", i - 1, i }'
@@ -844,6 +852,19 @@ cmp "$tmp/arrays" "$tmp/arrays_from_ir"
 "$ccx" --emit=ir tests/array_initializers.c -o "$tmp/array_initializers.ir"
 "$ccx" --emit=exe tests/array_initializers.c -o "$tmp/array_initializers"
 "$ccx" --emit=exe "$tmp/array_initializers.ir" -o "$tmp/array_initializers_from_ir"
+"$ccx" --emit=ir tests/string_initializers.c -o "$tmp/string_initializers.ir"
+"$ccx" --emit=exe tests/string_initializers.c -o "$tmp/string_initializers"
+"$ccx" --emit=exe "$tmp/string_initializers.ir" -o "$tmp/string_initializers_from_ir"
+# A string initializer stores its bytes and clears the tail in bounded loops, so the operation
+# count stays fixed as the array and the string grow.
+{
+    printf 'int main(void) {\n    char text[30000] = "%s";\n' "$(repeat 'abcdefghij' 300)"
+    printf '    char empty[30000] = "";\n'
+    printf '    return text[2999] == 106 && !text[3000] && !text[29999] && !empty[29999] ? 42 : 1;\n}\n'
+} > "$tmp/long_string.c"
+"$ccx" --emit=ir "$tmp/long_string.c" -o "$tmp/long_string.ir"
+test "$(grep -c '^  ' "$tmp/long_string.ir")" -lt 64
+"$ccx" --emit=exe "$tmp/long_string.c" -o "$tmp/long_string"
 printf 'char bad[1] = "long";\n' > "$tmp/bad_string_array.c"
 if "$ccx" --emit=obj "$tmp/bad_string_array.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -976,6 +997,34 @@ if "$ccx" --emit=obj "$tmp/large_enum.c" -o "$tmp/rejected" 2>"$tmp/error"; then
 fi
 grep -q "enumerator is outside the range of int" "$tmp/error"
 test ! -e "$tmp/rejected"
+
+"$ccx" --emit=ir tests/constant_expressions.c -o "$tmp/constant_expressions.ir"
+"$ccx" --emit=exe tests/constant_expressions.c -o "$tmp/constant_expressions"
+"$ccx" --emit=exe "$tmp/constant_expressions.ir" -o "$tmp/constant_expressions_from_ir"
+# Arguments: one line of C, then the column and message of the expected diagnostic.
+reject_constant()
+{
+    printf '%s\n' "$1" > "$tmp/bad_constant.c"
+    if "$ccx" --emit=obj "$tmp/bad_constant.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "bad_constant.c:1:$2: $3" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+reject_constant 'int bad[(int *)0 == 0];' 9 'integer constant expression can only cast to an integer type'
+reject_constant 'struct S { int x; }; enum { E = (struct S)1 };' 33 'integer constant expression can only cast to an integer type'
+reject_constant '_Static_assert((void)0, "void");' 16 'integer constant expression can only cast to an integer type'
+reject_constant 'int *null = (int *)0;' 13 'integer constant expression can only cast to an integer type'
+reject_constant 'int bad[1 && 1 / 0];' 16 'division by zero in constant expression'
+reject_constant 'int bad[0 || 2147483647 + 1];' 25 'signed overflow in constant expression'
+reject_constant 'int bad[1 ? 1 / 0 : 1];' 15 'division by zero in constant expression'
+reject_constant 'int bad[0 ? 1 : (unsigned)1 % 0];' 29 'division by zero in constant expression'
+reject_constant 'long bad = 1 && 1 % 0;' 19 'division by zero in constant expression'
+reject_constant 'int bad(int x) { switch (x) { case 0 ? 1 : 1 << 40: return 1; } return 0; }' 46 'invalid shift count in constant expression'
+reject_constant 'int bad[0 && sizeof(char[1 / 0])];' 28 'division by zero in constant expression'
+reject_constant 'int x; int bad[0 && x];' 21 'expected integer constant expression: x'
+reject_constant 'int bad[1 ? 2 3];' 15 'expected token: :'
+reject_constant 'int table[4]; int *bad = table + 1 ? 2 : 3;' 36 'expected token: ;'
 
 "$ccx" --emit=ir tests/block_static.c -o "$tmp/block_static.ir"
 grep -q 'local global @ccx.static.* bss' "$tmp/block_static.ir"
@@ -1266,6 +1315,8 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe tests/integer_widths.c -o "$tmp/${arch}_integer_widths"
     "$ccx" --target="$profile" --emit=exe tests/layout_c11.c -o "$tmp/${arch}_layout_c11"
     "$ccx" --target="$profile" --emit=exe tests/unions.c -o "$tmp/${arch}_unions"
+    "$ccx" --target="$profile" --emit=exe tests/string_initializers.c -o "$tmp/${arch}_string_initializers"
+    "$ccx" --target="$profile" --emit=exe tests/constant_expressions.c -o "$tmp/${arch}_constant_expressions"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/unaligned_volatile.ir" > "$tmp/${arch}_memory_alignment.ir"
     "$ccx" --emit=exe "$tmp/${arch}_memory_alignment.ir" -o "$tmp/${arch}_memory_alignment"
     "$ccx" --target="$profile" --emit=exe tests/volatile.c -o "$tmp/${arch}_volatile"
@@ -1372,6 +1423,11 @@ if find_linux_runner riscv64; then
     run_target "$tmp/arrays"
     run_target "$tmp/array_initializers"
     run_target "$tmp/array_initializers_from_ir"
+    run_target "$tmp/string_initializers"
+    run_target "$tmp/string_initializers_from_ir"
+    run_target "$tmp/long_string"
+    run_target "$tmp/constant_expressions"
+    run_target "$tmp/constant_expressions_from_ir"
     run_target "$tmp/bitwise"
     run_target "$tmp/boolean"
     run_target "$tmp/integer_widths"
@@ -1422,7 +1478,7 @@ for machine in aarch64 x86_64; do
     esac
     if find_linux_runner "$machine"; then
         runner=$linux_runner
-        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked; do
+        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then
@@ -1430,5 +1486,23 @@ for machine in aarch64 x86_64; do
                 run_target "$tmp/x86_$fixture"
             done
         fi
+    fi
+done
+
+# The frontend fixtures depend on the target data layout, so they also run as Mach-O programs.
+for machine in arm64 x86_64; do
+    case $machine in
+        arm64) profile=aarch64-macos-lp64 ;;
+        x86_64) profile=x86-64-macos-lp64 ;;
+    esac
+    for fixture in string_initializers constant_expressions; do
+        "$ccx" --target="$profile" --emit=exe "tests/$fixture.c" -o "$tmp/macos_${machine}_$fixture"
+    done
+    if find_macos_runner "$machine"; then
+        for fixture in string_initializers constant_expressions; do
+            status=0
+            /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
+            test "$status" = 42
+        done
     fi
 done

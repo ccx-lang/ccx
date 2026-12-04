@@ -127,7 +127,7 @@ typedef struct Frontend {
     unsigned type_count, record_count;
     Record records[C_RECORDS];
     char enums[C_RECORDS][types::NAME_SIZE];
-    unsigned enum_count, constant_depth, expression_depth, statement_depth;
+    unsigned enum_count, constant_depth, constant_skip, expression_depth, statement_depth;
     Prototype prototypes[types::MAX_FUNCS];
     Prototype function_types[C_TYPES];
     unsigned function_type_count;
@@ -599,7 +599,7 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
 }
 
 static CType base_type(Frontend *c, int file_scope);
-static Expr constant_expression(Frontend *c, int minimum);
+static Expr constant_expression(Frontend *c);
 static void static_assertion(Frontend *c);
 static int unsigned_type(Frontend *c, CType t);
 static CType promoted(Frontend *c, CType a, CType b);
@@ -676,7 +676,7 @@ static CType array_suffix(Frontend *c, CType base)
         if (count == sizeof dimensions / sizeof dimensions[0])
             abi::fail(loc, "too many array dimensions", 0);
         if (!abi::take(p, "]")) {
-            length = constant_expression(c, 1).value.integer;
+            length = constant_expression(c).value.integer;
             if (length <= 0 || length > types::MAX_GLOBAL_SIZE)
                 abi::fail(loc, "invalid array bound", 0);
             abi::expect(p, "]");
@@ -874,7 +874,7 @@ static CType enum_type(Frontend *c, int file_scope)
             if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
                 abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
             if (abi::take(p, "=")) {
-                Expr e = constant_expression(c, 1);
+                Expr e = constant_expression(c);
                 n = e.value.integer;
                 if (n < 0 && unsigned_type(c, e.type))
                     abi::fail(loc, "enumerator is outside the range of int", id);
@@ -1465,15 +1465,13 @@ static unsigned char *string_bytes(types::Parser *p, unsigned *length)
     return data;
 }
 
-static unsigned string_object(Frontend *c)
+/* Take ownership of data as an internal read-only character array. */
+static unsigned string_global(Frontend *c, unsigned char *data, unsigned size, source::Location loc)
 {
-    source::Location loc = c->p->loc;
-    unsigned size, index = c->module->global_count;
-    unsigned char *data;
+    unsigned index = c->module->global_count;
     types::Global *g;
     if (index == types::MAX_GLOBALS)
         abi::fail(loc, "too many global objects for string literal", 0);
-    data = string_bytes(c->p, &size);
     g = &c->module->globals[c->module->global_count++];
     if (c->owners)
         c->owners->globals[index] = c->unit_index;
@@ -1488,6 +1486,14 @@ static unsigned string_object(Frontend *c)
     g->initial = data;
     c->global_types[index] = intern_extent(c, C_ARRAY, scalar(c, C_CHAR), size, 0);
     return index;
+}
+
+static unsigned string_object(Frontend *c)
+{
+    source::Location loc = c->p->loc;
+    unsigned size;
+    unsigned char *data = string_bytes(c->p, &size);
+    return string_global(c, data, size, loc);
 }
 
 static Expr string_literal(Frontend *c)
@@ -1508,6 +1514,27 @@ static Expr integer_literal(Frontend *c)
     types::int64_t n = !wide && bits > 2147483647 ? (types::int64_t)bits - 4294967296L
                                         : signed_bits(bits);
     return rvalue(scalar(c, k), integer(loc, n));
+}
+
+enum {
+    PREC_LOGICAL_OR = 1, PREC_LOGICAL_AND, PREC_BIT_OR, PREC_BIT_XOR, PREC_BIT_AND,
+    PREC_EQUALITY, PREC_RELATIONAL, PREC_SHIFT, PREC_ADDITIVE, PREC_MULTIPLICATIVE
+};
+
+static int precedence(const char *op)
+{
+    if (!abi::strcmp(op, "||")) return PREC_LOGICAL_OR;
+    if (!abi::strcmp(op, "&&")) return PREC_LOGICAL_AND;
+    if (!abi::strcmp(op, "|")) return PREC_BIT_OR;
+    if (!abi::strcmp(op, "^")) return PREC_BIT_XOR;
+    if (!abi::strcmp(op, "&")) return PREC_BIT_AND;
+    if (!abi::strcmp(op, "==") || !abi::strcmp(op, "!=")) return PREC_EQUALITY;
+    if (!abi::strcmp(op, "<") || !abi::strcmp(op, ">") || !abi::strcmp(op, "<=") || !abi::strcmp(op, ">="))
+        return PREC_RELATIONAL;
+    if (!abi::strcmp(op, "<<") || !abi::strcmp(op, ">>")) return PREC_SHIFT;
+    if (!abi::strcmp(op, "+") || !abi::strcmp(op, "-")) return PREC_ADDITIVE;
+    if (!abi::strcmp(op, "*") || !abi::strcmp(op, "/") || !abi::strcmp(op, "%")) return PREC_MULTIPLICATIVE;
+    return 0;
 }
 
 static types::uint64_t constant_bits(Frontend *c, Expr e)
@@ -1638,7 +1665,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
             types::int64_t index;
             if (kind(c, type) != C_ARRAY)
                 abi::fail(loc, "offsetof subscript requires an array member", 0);
-            index = constant_expression(c, 1).value.integer;
+            index = constant_expression(c).value.integer;
             if (index < 0 || (types::uint64_t)index >= c->types[type].extent)
                 abi::fail(loc, "offsetof array index is out of bounds", 0);
             type = array_element(c, type);
@@ -1653,16 +1680,52 @@ static Expr offset_of(Frontend *c, source::Location loc)
     return rvalue(scalar(c, C_ULONG), integer(loc, offset));
 }
 
+/* An operand skipped by &&, || or ?: must still be a constant expression, but is not evaluated. */
+static types::int64_t constant_error(Frontend *c, const char *message, source::Location loc)
+{
+    if (!c->constant_skip)
+        abi::fail(loc, message, 0);
+    return 0;
+}
+
+static void enter_constant(Frontend *c, source::Location loc)
+{
+    if (c->constant_depth >= 64)
+        abi::fail(loc, "constant expression nesting limit reached", 0);
+    c->constant_depth++;
+}
+
+static Expr constant_conditional(Frontend *c);
+
+/* Truncate to the target width and extend by its signedness, then apply the integer promotions. */
+static Expr constant_cast(Frontend *c, CType dest, Expr value, source::Location loc)
+{
+    types::uint64_t bits = constant_bits(c, value);
+    unsigned alignment, size = layout(c, dest, &alignment, loc);
+    if (kind(c, dest) == C_BOOL) {
+        bits = bits != 0;
+    } else if (size < 8) {
+        types::uint64_t sign = 1UL << (size * 8 - 1), mask = sign + (sign - 1);
+        int negative = (bits & sign) != 0 &&
+                       (character_type(c, dest) ? character_signed(c, dest) : !unsigned_type(c, dest));
+        bits = negative ? bits | ~mask : bits & mask;
+    }
+    return constant_result(c, promoted(c, dest, scalar(c, C_INT)), bits, loc);
+}
+
 static Expr constant_unary(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
     Expr result;
-    if (c->constant_depth >= 64)
-        abi::fail(loc, "constant expression nesting limit reached", 0);
-    c->constant_depth++;
-    if (abi::take(p, "(")) {
-        result = constant_expression(c, 1);
+    enter_constant(c, loc);
+    if (type_parenthesis(c)) {
+        CType type = parenthesized_type(c, loc);
+        if (!integer_type(c, type))
+            abi::fail(loc, "integer constant expression can only cast to an integer type", 0);
+        result = constant_cast(c, type, constant_unary(c), loc);
+    } else if (abi::take(p, "(")) {
+        result = constant_conditional(c);
         abi::expect(p, ")");
     } else if (is(c, "+") || is(c, "-") || is(c, "~") || is(c, "!")) {
         char op = p->text[0];
@@ -1673,7 +1736,7 @@ static Expr constant_unary(Frontend *c)
         if (op == '-') {
             if (!unsigned_type(c, result.type) &&
                 result.value.integer == (lower_type(c, result.type, loc) == types::I32 ? (-2147483647 - 1) : (-9223372036854775807L - 1)))
-                abi::fail(loc, "signed overflow in constant expression", 0);
+                constant_error(c, "signed overflow in constant expression", loc);
             result = constant_result(c, result.type, 0UL - n, loc);
         } else if (op == '~') {
             result = constant_result(c, result.type, ~n, loc);
@@ -1702,20 +1765,8 @@ static Expr constant_unary(Frontend *c)
     return result;
 }
 
-static int constant_precedence(const char *name)
-{
-    if (!abi::strcmp(name, "|")) return 1;
-    if (!abi::strcmp(name, "^")) return 2;
-    if (!abi::strcmp(name, "&")) return 3;
-    if (!abi::strcmp(name, "==") || !abi::strcmp(name, "!=")) return 4;
-    if (!abi::strcmp(name, "<") || !abi::strcmp(name, ">") || !abi::strcmp(name, "<=") || !abi::strcmp(name, ">=")) return 5;
-    if (!abi::strcmp(name, "<<") || !abi::strcmp(name, ">>")) return 6;
-    if (!abi::strcmp(name, "+") || !abi::strcmp(name, "-")) return 7;
-    if (!abi::strcmp(name, "*") || !abi::strcmp(name, "/") || !abi::strcmp(name, "%")) return 8;
-    return 0;
-}
-
-static types::int64_t constant_signed_op(char op, types::int64_t a, types::int64_t b, int wide, source::Location loc)
+static types::int64_t constant_signed_op(Frontend *c, char op, types::int64_t a, types::int64_t b, int wide,
+                                         source::Location loc)
 {
     types::int64_t low = wide ? (-9223372036854775807L - 1) : (-2147483647 - 1);
     types::int64_t high = wide ? 9223372036854775807L : 2147483647;
@@ -1735,12 +1786,12 @@ static types::int64_t constant_signed_op(char op, types::int64_t a, types::int64
         return a * b;
     default:
         if (!b)
-            abi::fail(loc, "division by zero in constant expression", 0);
+            return constant_error(c, "division by zero in constant expression", loc);
         if (a == low && b == -1)
             break;
         return op == '/' ? a / b : a % b;
     }
-    abi::fail(loc, "signed overflow in constant expression", 0);
+    return constant_error(c, "signed overflow in constant expression", loc);
 }
 
 static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, source::Location loc)
@@ -1750,13 +1801,13 @@ static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, sour
     int wide = lower_type(c, t, loc) == types::I64;
     int uns = unsigned_type(c, t);
     if (op == '<' || op == '>') {
-        if (b >= (wide ? 64u : 32u))
-            abi::fail(loc, "invalid shift count in constant expression", 0);
-        if (op == '<') {
+        if (b >= (wide ? 64u : 32u)) {
+            value = (types::uint64_t)constant_error(c, "invalid shift count in constant expression", loc);
+        } else if (op == '<') {
             types::uint64_t max = wide ? (types::uint64_t)9223372036854775807L : 2147483647;
-            if (!uns && a > (max >> b))
-                abi::fail(loc, "invalid signed shift in constant expression", 0);
             value = a << b;
+            if (!uns && a > (max >> b))
+                value = (types::uint64_t)constant_error(c, "invalid signed shift in constant expression", loc);
         } else {
             value = a >> b;
             if (b && !uns && left.value.integer < 0)
@@ -1765,16 +1816,17 @@ static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, sour
     } else if (op == '|' || op == '^' || op == '&') {
         value = op == '|' ? a | b : op == '^' ? a ^ b : a & b;
     } else if (!uns) {
-        value = (types::uint64_t)constant_signed_op(op, signed_bits(a), signed_bits(b), wide, loc);
+        value = (types::uint64_t)constant_signed_op(c, op, signed_bits(a), signed_bits(b), wide, loc);
     } else {
         if (!wide) {
             a &= 4294967295U;
             b &= 4294967295U;
         }
         if ((op == '/' || op == '%') && !b)
-            abi::fail(loc, "division by zero in constant expression", 0);
-        value = op == '+' ? a + b : op == '-' ? a - b : op == '*' ? a * b :
-                op == '/' ? a / b : a % b;
+            value = (types::uint64_t)constant_error(c, "division by zero in constant expression", loc);
+        else
+            value = op == '+' ? a + b : op == '-' ? a - b : op == '*' ? a * b :
+                    op == '/' ? a / b : a % b;
     }
     return constant_result(c, t, value, loc);
 }
@@ -1802,21 +1854,68 @@ static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op,
     return rvalue(scalar(c, C_INT), integer(loc, result_value));
 }
 
-static Expr constant_expression(Frontend *c, int minimum)
+static Expr constant_binary(Frontend *c, int minimum)
 {
     Expr e = constant_unary(c);
     types::Parser *p = c->p;
     int binding;
-    while ((binding = constant_precedence(p->text)) >= minimum) {
+    while ((binding = precedence(p->text)) >= minimum) {
         source::Location loc = p->loc;
         char op[3];
         Expr right;
         abi::strcpy(op, p->text);
         abi::next(p);
-        right = constant_expression(c, binding + 1);
-        e = binding == 4 || binding == 5 ? constant_compare(c, e, right, op, loc)
-                                        : constant_operation(c, e, right, *op, loc);
+        if (binding <= PREC_LOGICAL_AND) {
+            /* A false left operand decides &&, a true one decides ||, and the right is then skipped. */
+            int decided = (constant_bits(c, e) != 0) == (binding == PREC_LOGICAL_OR);
+            c->constant_skip += decided;
+            right = constant_binary(c, binding + 1);
+            c->constant_skip -= decided;
+            e = rvalue(scalar(c, C_INT),
+                       integer(loc, decided ? binding == PREC_LOGICAL_OR : constant_bits(c, right) != 0));
+        } else {
+            right = constant_binary(c, binding + 1);
+            e = binding == PREC_EQUALITY || binding == PREC_RELATIONAL ? constant_compare(c, e, right, op, loc)
+                                                                       : constant_operation(c, e, right, *op, loc);
+        }
     }
+    return e;
+}
+
+/* The arms convert to their common arithmetic type, and only the selected arm is evaluated. */
+static Expr constant_conditional(Frontend *c)
+{
+    types::Parser *p = c->p;
+    Expr test = constant_binary(c, PREC_LOGICAL_OR), yes, no;
+    source::Location loc = p->loc;
+    CType type;
+    int truth;
+    if (!abi::take(p, "?"))
+        return test;
+    enter_constant(c, loc);
+    truth = constant_bits(c, test) != 0;
+    c->constant_skip += !truth;
+    yes = constant_conditional(c);
+    c->constant_skip -= !truth;
+    abi::expect(p, ":");
+    c->constant_skip += truth;
+    no = constant_conditional(c);
+    c->constant_skip -= truth;
+    c->constant_depth--;
+    type = promoted(c, yes.type, no.type);
+    if (!truth)
+        yes = no;
+    return constant_result(c, type, constant_bits(c, yes), loc);
+}
+
+/* Every constant expression is evaluated in full, even an array bound inside a skipped sizeof. */
+static Expr constant_expression(Frontend *c)
+{
+    unsigned skip = c->constant_skip;
+    Expr e;
+    c->constant_skip = 0;
+    e = constant_conditional(c);
+    c->constant_skip = skip;
     return e;
 }
 
@@ -1829,7 +1928,7 @@ static void static_assertion(Frontend *c)
     unsigned char *message;
     abi::expect(p, "_Static_assert");
     abi::expect(p, "(");
-    check = constant_expression(c, 1);
+    check = constant_expression(c);
     abi::expect(p, ",");
     if (!is(c, "\""))
         abi::fail(loc, "static assertion requires a string literal", 0);
@@ -2149,27 +2248,6 @@ static Expr unary(Frontend *c)
     e = unary_expression(c);
     --c->expression_depth;
     return e;
-}
-
-enum {
-    PREC_LOGICAL_OR = 1, PREC_LOGICAL_AND, PREC_BIT_OR, PREC_BIT_XOR, PREC_BIT_AND,
-    PREC_EQUALITY, PREC_RELATIONAL, PREC_SHIFT, PREC_ADDITIVE, PREC_MULTIPLICATIVE
-};
-
-static int precedence(const char *op)
-{
-    if (!abi::strcmp(op, "||")) return PREC_LOGICAL_OR;
-    if (!abi::strcmp(op, "&&")) return PREC_LOGICAL_AND;
-    if (!abi::strcmp(op, "|")) return PREC_BIT_OR;
-    if (!abi::strcmp(op, "^")) return PREC_BIT_XOR;
-    if (!abi::strcmp(op, "&")) return PREC_BIT_AND;
-    if (!abi::strcmp(op, "==") || !abi::strcmp(op, "!=")) return PREC_EQUALITY;
-    if (!abi::strcmp(op, "<") || !abi::strcmp(op, ">") || !abi::strcmp(op, "<=") || !abi::strcmp(op, ">="))
-        return PREC_RELATIONAL;
-    if (!abi::strcmp(op, "<<") || !abi::strcmp(op, ">>")) return PREC_SHIFT;
-    if (!abi::strcmp(op, "+") || !abi::strcmp(op, "-")) return PREC_ADDITIVE;
-    if (!abi::strcmp(op, "*") || !abi::strcmp(op, "/") || !abi::strcmp(op, "%")) return PREC_MULTIPLICATIVE;
-    return 0;
 }
 
 static CType promoted(Frontend *c, CType a, CType b)
@@ -2662,6 +2740,27 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
     return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
 }
 
+/* Copy the string bytes that fit, NUL included, and zero the rest of the array. Long runs use
+   bounded byte loops, so the operation count does not grow with the array or the string. */
+static void initialize_string(Frontend *c, Expr dest, unsigned char *data, unsigned size, source::Location loc)
+{
+    unsigned i, extent = c->types[dest.type].extent;
+    unsigned stored = size < extent ? size : extent;
+    if (stored >= 64) {
+        Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
+        copy_bytes(c, dest, source, stored, loc);
+    } else {
+        for (i = 0; i < stored; ++i)
+            store(c, array_object(c, dest, i, loc), integer(loc, data[i]), loc);
+        abi::host_resize(data, 0);
+    }
+    if (extent - stored >= 64)
+        clear_bytes(c, array_object(c, dest, stored, loc), extent - stored, loc);
+    else
+        for (i = stored; i < extent; ++i)
+            store(c, array_object(c, dest, i, loc), integer(loc, 0), loc);
+}
+
 static void initialize_object(Frontend *c, Expr dest, source::Location loc)
 {
     types::Parser *p = c->p;
@@ -2669,12 +2768,7 @@ static void initialize_object(Frontend *c, Expr dest, source::Location loc)
         unsigned size;
         unsigned char *data = array_string(c, p, dest.type, &size);
         if (data) {
-            unsigned i;
-            for (i = 0; i < c->types[dest.type].extent; ++i) {
-                Expr element = array_object(c, dest, i, loc);
-                store(c, element, integer(loc, i < size ? data[i] : 0), loc);
-            }
-            abi::host_resize(data, 0);
+            initialize_string(c, dest, data, size, loc);
             return;
         }
     }
@@ -2975,7 +3069,7 @@ static void switch_label(Frontend *c, source::Location loc)
         abi::fail(loc, "case or default label outside a switch", 0);
     block = c->new_block(loc);
     if (abi::take(c->p, "case")) {
-        Expr label = constant_expression(c, 1);
+        Expr label = constant_expression(c);
         types::int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.integer;
         for (i = 0; i < selection->count; ++i)
             if (selection->labels[i].value == value)
@@ -3264,14 +3358,13 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
     }
 }
 
-static types::int64_t pointer_constant_offset(Frontend *c, CType element, source::Location loc)
+static types::int64_t pointer_constant_offset(Frontend *c, Expr index, CType element, source::Location loc)
 {
-    Expr index = constant_expression(c, 1);
     types::uint64_t value = constant_bits(c, index);
     unsigned alignment;
     if (!integer_type(c, index.type) || (unsigned_type(c, index.type) && value > 9223372036854775807UL))
         abi::fail(loc, "static pointer offset requires an integer in range", 0);
-    return constant_signed_op('*', signed_bits(value), layout(c, element, &alignment, loc), 1, loc);
+    return constant_signed_op(c, '*', signed_bits(value), layout(c, element, &alignment, loc), 1, loc);
 }
 
 static int static_address(Frontend *c, CType type, const types::Global *object,
@@ -3322,16 +3415,19 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     if (addressed && kind(c, pointed(c, from, loc)) == C_ARRAY && abi::take(p, "[")) {
         CType element = array_element(c, pointed(c, from, loc));
         from = pointer(c, element);
-        addend = pointer_constant_offset(c, element, loc);
+        addend = pointer_constant_offset(c, constant_expression(c), element, loc);
         abi::expect(p, "]");
     }
-    if (is(c, "+") || is(c, "-")) {
+    /* Each additive operand binds tighter than + and -, so the offsets apply from left to right. */
+    while (is(c, "+") || is(c, "-")) {
         char op = p->text[0];
         CType element = pointed(c, from, loc);
+        types::int64_t offset;
         abi::next(p);
         if (kind(c, element) == C_FUNCTION || kind(c, element) == C_VOID)
             abi::fail(loc, "static pointer offset requires a complete object type", symbol);
-        addend = constant_signed_op(op, addend, pointer_constant_offset(c, element, loc), 1, loc);
+        offset = pointer_constant_offset(c, constant_binary(c, PREC_MULTIPLICATIVE), element, loc);
+        addend = constant_signed_op(c, op, addend, offset, 1, loc);
     }
     if (!pointer_assignable(c, type, from, loc))
         abi::fail(loc, "incompatible static pointer initializer", symbol);
@@ -3393,7 +3489,7 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
     } else {
         if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
             unsigned align, size = layout(c, type, &align, loc);
-            types::uint64_t value = constant_bits(c, constant_expression(c, 1));
+            types::uint64_t value = constant_bits(c, constant_expression(c));
             if (kind(c, type) == C_POINTER && value != 0)
                 abi::fail(loc, "static pointer initializer requires a null constant or symbol address", 0);
             abi::put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
