@@ -275,7 +275,7 @@ ccx build bootstrap.manifest
 
 `ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成编译器前端、目标描述、IR、机器码、ELF、构建驱动和命令行入口等模块的宿主 C。这些模块从共享模块导入类型和 C ABI 声明。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。[字节操作模块](runtime/bytes.ccx)
 
-提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov` 和 `llvm-profdata` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
+提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
 
 ```sh
 make quality
@@ -294,6 +294,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | C 单元测试 | 词法、指令编码边界、数据段对齐、IR 模型测试通过。 |
 | IR 指令回归 | 手写 IR 用例包含当前 15 类操作、整数转换及三个目标包的 `i32`/`i64` 二元算术和位运算。编译为各目标的 ELF 后检查执行结果，另核对 `unreachable` 的陷阱编码和指针操作的非法类型诊断。 |
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
+| C 结构体布局 | 分别以 Clang 和本编译器针对 RV64、AArch64、x86-64 编译同一份普通 C 声明，比较大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。在本编译器的模块版本中加入成员函数，再与同一份 Clang 结果比较。 |
 | LLVM 覆盖率 | 宿主版生产源码的行覆盖率至少 88%，分支覆盖率至少 70%。 |
 | libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |
 | 源码变异 | 单独重编译三个预定义变异，单元测试分别识别整数边界、立即数上限和数据对齐错误。 |

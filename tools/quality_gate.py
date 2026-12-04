@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,60 @@ def rv_runner(args):
     if shutil.which("qemu-riscv64"):
         return [executable("qemu-riscv64")]
     raise GateError("RV64 execution is required. Supply --rv64-runner or install qemu-riscv64.")
+
+
+def record_layouts(clang, objcopy, compilers, report, env):
+    directory = report / "record-layout"
+    directory.mkdir()
+    log = directory / "compare.log"
+    c_source = ROOT / "tests" / "struct_layout.c"
+    methods = directory / "with-method.ccx"
+    source = c_source.read_text()
+    marker = "/* method declarations */"
+    if source.count(marker) != 1:
+        raise GateError("record layout fixture needs one method insertion point")
+    methods.write_text("module test.record_layout;\n\n" +
+                       source.replace(marker, "int read_tag(void) const;") +
+                       "\nint Record::read_tag(void) const { return self->tag; }\n")
+    manifest = directory / "build.ccx"
+    manifest.write_text("target targets/riscv64-linux-lp64.target\n"
+                        f"module test.record_layout {methods}\n")
+    profiles = (
+        ("riscv64-linux-lp64", "riscv64-linux-gnu", ["-march=rv64im", "-mabi=lp64"]),
+        ("aarch64-linux-lp64", "aarch64-linux-gnu", []),
+        ("x86-64-linux-lp64", "x86_64-linux-gnu", []),
+    )
+
+    def read_values(object_file):
+        data_file = object_file.with_suffix(".bin")
+        command([objcopy, "-O", "binary", "--only-section=.rodata", object_file, data_file], log)
+        data = data_file.read_bytes()
+        if not data or len(data) % 4:
+            raise GateError(f"invalid record layout data in {object_file}. See {log}")
+        return tuple(value for (value,) in struct.iter_unpack("<I", data))
+
+    for profile, triple, flags in profiles:
+        reference = directory / f"{profile}-clang.o"
+        command([clang, f"--target={triple}", *flags, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 "-ffreestanding", "-fno-data-sections", "-c", c_source, "-o", reference], log)
+        expected = read_values(reference)
+        for name, compiler in compilers:
+            variants = (
+                ("c", [compiler, f"--target={profile}", "--emit=obj", c_source]),
+                ("method", [compiler, "build", manifest, f"--target-file=targets/{profile}.target", "--emit=obj"]),
+            )
+            for mode, args in variants:
+                object_file = directory / f"{profile}-{name}-{mode}.o"
+                command([*args, "-o", object_file], log, env)
+                result = read_values(object_file)
+                if len(result) != len(expected):
+                    raise GateError(f"{profile} {name} {mode} record layout length differs from Clang. See {log}")
+                for index, (actual, reference_value) in enumerate(zip(result, expected), start=1):
+                    if actual != reference_value:
+                        raise GateError(f"{profile} {name} {mode} record layout value {index}: "
+                                        f"ccx={actual}, Clang={reference_value}. See {log}")
+                with log.open("a") as record:
+                    record.write(f"PASS {profile} {name} {mode}: {len(expected)} layout values match Clang\n")
 
 
 def coverage(cov, profdata, cli, unit, runtime, report):
@@ -213,6 +268,7 @@ def run(args, report):
     clang = executable("clang", args.llvm_bin)
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
+    objcopy = executable("llvm-objcopy", args.llvm_bin)
     runner = rv_runner(args)
     cli = report / "ccx"
     unit = report / "unit"
@@ -252,14 +308,19 @@ def run(args, report):
     command([native], report / "compile.log", expected=42)
     command([*runner, rv], report / "compile.log", expected=42)
 
+    compilers = [("hosted", cli)]
     if args.compiler_under_test:
         candidate = executable(args.compiler_under_test)
+        compilers.append(("candidate", candidate))
         log = report / "candidate.log"
         candidate_output = report / "candidate-rv64"
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
+
+    print("Comparing record layouts with Clang", flush=True)
+    record_layouts(clang, objcopy, compilers, report, env)
 
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)
