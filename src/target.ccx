@@ -174,7 +174,16 @@ static int patched_rule(const char *name)
            !abi::strcmp(name, "addr.high") || !abi::strcmp(name, "addr.low");
 }
 
-extern "C" void target_parse(types::Target *t, types::Parser *p)
+static void validate_split_transfer(const types::Target *target, const types::Rule *rule, source::Location loc)
+{
+    if (target->page_address || target->rip_address || target->pc_end || rule->count != 2 ||
+        rule_inputs(target, rule) != 3 ||
+        target->instructions[rule->steps[0].instruction].bytes != 4 ||
+        target->instructions[rule->steps[1].instruction].bytes != 4)
+        abi::fail(loc, "split transfer requires two four-byte instructions and PC-relative high and low inputs", rule->name);
+}
+
+static void validate_rules(const types::Target *t, source::Location loc)
 {
     static const struct {
         const char *name;
@@ -194,6 +203,62 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         {"addr.high", 2}, {"addr.low", 2},
         {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}, {"trap", 0}
     };
+    unsigned i;
+    for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
+        const types::Rule *rule = abi::target_rule(t, required[i].name);
+        if (t->rip_address && !abi::strcmp(required[i].name, "addr.low"))
+            continue;
+        if (!rule)
+            abi::fail(loc, "missing backend rule", required[i].name);
+        if (!abi::strcmp(rule->name, "call") && rule->count == 2) {
+            validate_split_transfer(t, rule, loc);
+            if (t->call_field)
+                abi::fail(loc, "split call relocation starts at the first instruction", 0);
+            continue;
+        }
+        if (rule_inputs(t, rule) != (t->branch_flags && !abi::strcmp(rule->name, "branch.zero")
+                                   ? 1u : (1u << required[i].inputs) - 1))
+            abi::fail(loc, "rule has unexpected input bindings", rule->name);
+        if (rule->count != 1 && patched_rule(rule->name))
+            abi::fail(loc, "relocation rule must encode one instruction", rule->name);
+    }
+    if (t->branch_flags) {
+        const types::Rule *test = abi::target_rule(t, "branch.test");
+        if (!test || rule_inputs(t, test) != 1)
+            abi::fail(loc, "flag-based branches require a one-input branch.test rule", 0);
+    }
+    if (t->short_call_reloc) {
+        const types::Rule *rule = abi::target_rule(t, "call.short");
+        if (!rule || rule->count != 1 || rule_inputs(t, rule) != 1 ||
+            abi::target_bytes(t, rule) != 4 || abi::target_rule(t, "call")->count != 2 ||
+            t->short_call_reloc == t->call_reloc || t->short_call_reloc == t->addr_hi_reloc ||
+            t->short_call_reloc == t->addr_lo_reloc || t->short_call_reloc == t->absolute_reloc)
+            abi::fail(loc, "invalid short call relocation description", 0);
+    }
+    {
+        const types::Rule *jump = abi::target_rule(t, "jump.long");
+        if (jump)
+            validate_split_transfer(t, jump, loc);
+    }
+    if (t->call_field + 4 > abi::target_bytes(t, abi::target_rule(t, "call")) ||
+        t->address_field + 4 > abi::target_bytes(t, abi::target_rule(t, "addr.high")))
+        abi::fail(loc, "relocation field exceeds its instruction size", 0);
+    if (!t->rip_address && (abi::target_bytes(t, abi::target_rule(t, "addr.high")) != 4 ||
+                            abi::target_bytes(t, abi::target_rule(t, "addr.low")) != 4))
+        abi::fail(loc, "paired address relocation requires two four-byte instructions", 0);
+    for (i = 0; i < t->rule_count; ++i) {
+        const types::Rule *rule = &t->rules[i];
+        types::size_t len = abi::strlen(rule->name);
+        if (len >= 4 && (!abi::strcmp(rule->name + len - 4, ".reg") ||
+                         !abi::strcmp(rule->name + len - 4, ".imm"))) {
+            if (rule_inputs(t, rule) != 7)
+                abi::fail(loc, "arithmetic rule needs three input bindings", rule->name);
+        }
+    }
+}
+
+extern "C" void target_parse(types::Target *t, types::Parser *p)
+{
     unsigned i;
     types::uint64_t regs = 0;
     source::Location loc = p->loc;
@@ -226,6 +291,12 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
     if (!t->call_reloc)
         abi::fail(loc, "call relocation type must be nonzero", 0);
     abi::expect(p, ";");
+    if (abi::take(p, "reloc.call.short")) {
+        t->short_call_reloc = abi::bounded(p, 4294967295U);
+        if (!t->short_call_reloc)
+            abi::fail(loc, "short call relocation type must be nonzero", 0);
+        abi::expect(p, ";");
+    }
     abi::expect(p, "reloc.addr");
     t->page_address = abi::take(p, "page");
     t->rip_address = !t->page_address && abi::take(p, "relative");
@@ -399,38 +470,7 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
     while (abi::take(p, "rule"))
         parse_rule(t, p);
     abi::expect(p, "");
-    for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
-        const types::Rule *rule = abi::target_rule(t, required[i].name);
-        if (t->rip_address && !abi::strcmp(required[i].name, "addr.low"))
-            continue;
-        if (!rule)
-            abi::fail(loc, "missing backend rule", required[i].name);
-        if (rule_inputs(t, rule) != (t->branch_flags && !abi::strcmp(rule->name, "branch.zero")
-                                   ? 1u : (1u << required[i].inputs) - 1))
-            abi::fail(loc, "rule has unexpected input bindings", rule->name);
-        if (rule->count != 1 && patched_rule(rule->name))
-            abi::fail(loc, "relocation rule must encode one instruction", rule->name);
-    }
-    if (t->branch_flags) {
-        const types::Rule *test = abi::target_rule(t, "branch.test");
-        if (!test || rule_inputs(t, test) != 1)
-            abi::fail(loc, "flag-based branches require a one-input branch.test rule", 0);
-    }
-    if (t->call_field + 4 > abi::target_bytes(t, abi::target_rule(t, "call")) ||
-        t->address_field + 4 > abi::target_bytes(t, abi::target_rule(t, "addr.high")))
-        abi::fail(loc, "relocation field exceeds its instruction size", 0);
-    if (!t->rip_address && (abi::target_bytes(t, abi::target_rule(t, "addr.high")) != 4 ||
-                            abi::target_bytes(t, abi::target_rule(t, "addr.low")) != 4))
-        abi::fail(loc, "paired address relocation requires two four-byte instructions", 0);
-    for (i = 0; i < t->rule_count; ++i) {
-        const types::Rule *rule = &t->rules[i];
-        types::size_t len = abi::strlen(rule->name);
-        if (len >= 4 && (!abi::strcmp(rule->name + len - 4, ".reg") ||
-                         !abi::strcmp(rule->name + len - 4, ".imm"))) {
-            if (rule_inputs(t, rule) != 7)
-                abi::fail(loc, "arithmetic rule needs three input bindings", rule->name);
-        }
-    }
+    validate_rules(t, loc);
 }
 
 static types::int64_t operand(const types::RuleStep *step, const types::int64_t *args, unsigned index)

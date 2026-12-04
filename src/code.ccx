@@ -67,6 +67,30 @@ static void patch(Emitter *e, const char *name, source::Location loc, types::siz
     abi::target_encode(e->target, rule, operands, loc, e->code->bytes + from);
 }
 
+static void split_offset(types::int64_t distance, types::int64_t unit, types::int64_t *high, types::int64_t *low)
+{
+    *high = distance / unit;
+    *low = distance % unit;
+    if (*low >= unit / 2) {
+        (*high)++;
+        *low -= unit;
+    } else if (*low < -(unit / 2)) {
+        (*high)--;
+        *low += unit;
+    }
+}
+
+static void patch_split(Emitter *e, const types::Rule *rule, source::Location loc,
+                        types::size_t from, types::size_t to)
+{
+    types::int64_t operands[types::MAX_OPERANDS] = {0};
+    types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
+    if (distance % e->target->text_align)
+        abi::fail(loc, "unaligned split transfer target", rule->name);
+    split_offset(distance, 1L << e->target->addr_low_bits, &operands[0], &operands[1]);
+    abi::target_encode(e->target, rule, operands, loc, e->code->bytes + from);
+}
+
 static void forward(Emitter *e, source::Location loc, unsigned destination, types::FixKind kind)
 {
     types::Fixup *fix;
@@ -728,9 +752,13 @@ extern "C" void code_start(types::Code *code, const types::Target *target)
 extern "C" void code_patch_call(types::Code *code, const types::Target *target, source::Location loc, types::size_t from, types::size_t to)
 {
     Emitter e = {0};
+    const types::Rule *rule = required(target, "call", loc);
     e.code = code;
     e.target = target;
-    patch(&e, "call", loc, from, to, 0, 0);
+    if (rule->count == 2)
+        patch_split(&e, rule, loc, from, to);
+    else
+        patch(&e, "call", loc, from, to, 0, 0);
 }
 
 extern "C" void code_bind_main(types::Code *code, const types::Target *target, const types::Function *main)
@@ -753,8 +781,14 @@ extern "C" void code_bind_main(types::Code *code, const types::Target *target, c
         emit(&e, "entry.argv", loc, target->args[1], target->stack);
         {
             types::size_t jump = code->size;
-            emit(&e, "jump", loc, 0, 0);
-            patch(&e, "jump", loc, jump, main->offset, 0, 0);
+            const types::Rule *long_jump = abi::target_rule(target, "jump.long");
+            if (long_jump && !encodes(&e, "jump", loc, (types::int64_t)main->offset - (types::int64_t)jump, 0, 0)) {
+                emit_rule(&e, long_jump, loc, 0, 0, 0);
+                patch_split(&e, long_jump, loc, jump, main->offset);
+            } else {
+                emit(&e, "jump", loc, 0, 0);
+                patch(&e, "jump", loc, jump, main->offset, 0, 0);
+            }
         }
     }
     abi::code_patch_call(code, target, loc, 0, entry);
@@ -788,7 +822,8 @@ extern "C" void code_bind_runtime(types::Code *code, const types::Target *target
     unsigned i;
     for (i = 0; i < code->fix_count; ++i) {
         const types::Fixup *fix = &code->fixups[i];
-        if (fix->kind == types::FIX_CALL || fix->kind == types::FIX_FUNCTION_ADDRESS)
+        if (fix->kind == types::FIX_CALL || fix->kind == types::FIX_SHORT_CALL ||
+            fix->kind == types::FIX_FUNCTION_ADDRESS)
             bind_syscall(code, target, &m->functions[fix->target], fix->loc);
     }
     for (i = 0; i < code->data_fix_count; ++i) {
@@ -808,16 +843,7 @@ static void address_words(const types::Target *target, source::Location loc, uns
         high = destination / unit - place / unit;
         low = destination % unit;
     } else {
-        types::int64_t distance = destination - place;
-        high = distance / unit;
-        low = distance % unit;
-        if (low >= unit / 2) {
-            high++;
-            low -= unit;
-        } else if (low < -(unit / 2)) {
-            high--;
-            low += unit;
-        }
+        split_offset(destination - place, unit, &high, &low);
     }
     operands[1] = high;
     abi::put_le(out, abi::target_word(target, required(target, "addr.high", loc), operands, loc), 4);
@@ -859,6 +885,11 @@ extern "C" void code_resolve(types::Code *code, const types::Target *target, con
                                             text, storage);
         if (fix->kind == types::FIX_CALL) {
             abi::code_patch_call(code, target, fix->loc, fix->offset, destination - text);
+        } else if (fix->kind == types::FIX_SHORT_CALL) {
+            Emitter e = {0};
+            e.code = code;
+            e.target = target;
+            patch(&e, "call.short", fix->loc, fix->offset, destination - text, 0, 0);
         } else if (target->rip_address) {
             Emitter e = {0};
             e.code = code;

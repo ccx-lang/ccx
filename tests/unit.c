@@ -56,11 +56,14 @@ static void encoding(void)
     const char *path = "targets/riscv64-linux-lp64.target";
     char *source = host_read(path);
     const Rule *rule;
+    const char *call, *end;
+    char *paired;
+    const unsigned char forward[] = {0x97, 0x20, 0x10, 0x00, 0xe7, 0x80, 0x00, 0x80};
+    const unsigned char backward[] = {0x97, 0xf0, 0xef, 0xff, 0xe7, 0x80, 0x00, 0x80};
     int64_t args[MAX_OPERANDS] = {10, 10, 1};
     Parser p;
     parser_init(&p, path, source);
     target_parse(&target, &p);
-    host_resize(source, 0);
     CHECK(target_layout(&target) == 0x040808);
     rule = target_rule(&target, "add.wrap.i32.imm");
     CHECK(rule && target_word(&target, rule, args, p.loc) == UINT32_C(0x0015051b));
@@ -80,6 +83,21 @@ static void encoding(void)
     CHECK(!target_fits(&target, rule, args));
     args[0] = 2;
     CHECK(target_word(&target, rule, args, p.loc) == UINT32_C(0x0020006f));
+    call = strstr(source, "\nrule call ");
+    CHECK(call);
+    end = strchr(call + 1, '\n');
+    CHECK(end);
+    paired = host_resize(NULL, strlen(source) + 64);
+    sprintf(paired, "%.*s\nrule call { auipc (1, $0); jalr (1, 1, $1); }%s", (int)(call - source), source, end);
+    memset(&target, 0, sizeof target);
+    parser_init(&p, path, paired);
+    target_parse(&target, &p);
+    code_patch_call(&code, &target, p.loc, 0, 0x101800);
+    code_patch_call(&code, &target, p.loc, 0x101800, 0);
+    CHECK(!memcmp(code.bytes, forward, sizeof forward));
+    CHECK(!memcmp(code.bytes + 0x101800, backward, sizeof backward));
+    host_resize(paired, 0);
+    host_resize(source, 0);
 }
 
 static void data_layout(void)

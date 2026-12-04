@@ -91,7 +91,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     char os[NAME_SIZE], arch[NAME_SIZE], abi[NAME_SIZE];
-    unsigned machine, flags, call_reloc, text_align;
+    unsigned machine, flags, call_reloc, short_call_reloc, text_align;
     unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
     unsigned call_field, address_field;
     int page_address, rip_address, pc_end;
@@ -206,7 +206,7 @@ typedef struct {
     unsigned relocation_count, relocation_capacity;
 } Module;
 
-typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS } FixKind;
+typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS, FIX_SHORT_CALL } FixKind;
 
 typedef struct {
     Location loc;

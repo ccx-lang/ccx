@@ -351,6 +351,21 @@ if "$ccx" target check "$tmp/patched_sequence.target" 2>"$tmp/error"; then
 fi
 grep -q 'relocation rule must encode one instruction: jump' "$tmp/error"
 
+sed -e '/^reloc.call.short /d' -e '/^rule call.short /d' -e '/^rule jump.long /d' \
+    -e 's/^reloc.call .*/reloc.call 17;/' -e 's/^rule call .*/rule call jal (1, $0);/' \
+    targets/riscv64-linux-lp64.target > "$tmp/short.target"
+sed -e 's/^reloc.call .*/reloc.call 19; reloc.call.short 17;/' \
+    -e 's/^rule call .*/rule call { auipc (1, $0); jalr (1, 1, $1); }/' \
+    "$tmp/short.target" > "$tmp/paired.target"
+printf 'rule call.short jal (1, $0);\nrule jump.long { auipc (5, $0); jalr (0, 5, $1); }\n' >> "$tmp/paired.target"
+printf 'int answer(void); int main(void) { return answer(); }\n' > "$tmp/call_main.c"
+printf 'int answer(void) { return 42; }\n' > "$tmp/call_answer.c"
+"$ccx" --target-file="$tmp/short.target" --emit=obj "$tmp/call_main.c" -o "$tmp/short_call.o"
+"$ccx" --target-file="$tmp/paired.target" --emit=obj "$tmp/call_main.c" -o "$tmp/paired_call.o"
+"$ccx" --target-file="$tmp/paired.target" --emit=obj "$tmp/call_answer.c" -o "$tmp/call_answer.o"
+"$ccx" --target-file="$tmp/paired.target" --emit=exe "$tmp/short_call.o" "$tmp/call_answer.o" -o "$tmp/legacy_call_linked"
+"$ccx" --target-file="$tmp/paired.target" --emit=exe "$tmp/paired_call.o" "$tmp/call_answer.o" -o "$tmp/paired_call_linked"
+
 "$ccx" --input=ir --emit=obj tests/rv64.ir -o "$tmp/main.o"
 "$ccx" --input=ir --emit=exe tests/rv64.ir -o "$tmp/main"
 "$ccx" --input=ir --emit=exe tests/rv64.ir -o "$tmp/again"
@@ -1138,6 +1153,8 @@ run_target()
 runner=${QEMU_RISCV64:-}
 if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = riscv64 ]; }; then
     run_target "$tmp/main"
+    run_target "$tmp/legacy_call_linked"
+    run_target "$tmp/paired_call_linked"
     run_target "$tmp/ir_operations"
     run_target "$tmp/linked"
     run_target "$tmp/reversed"

@@ -617,9 +617,11 @@ static void link_relocations(const types::Target *target, types::Code *code, sou
     int have_previous = 0;
     const types::Rule *call = abi::target_rule(target, "call");
     types::int64_t operands[types::MAX_OPERANDS] = {0};
-    unsigned char call_bytes[8], address_bytes[8];
+    unsigned char call_bytes[8], short_bytes[4], address_bytes[8];
     unsigned call_size = abi::target_bytes(target, call), address_size = 0;
     abi::target_encode(target, call, operands, loc, call_bytes);
+    if (target->short_call_reloc)
+        abi::target_encode(target, abi::target_rule(target, "call.short"), operands, loc, short_bytes);
     if (target->rip_address) {
         const types::Rule *address = abi::target_rule(target, "addr.high");
         operands[0] = target->scratch[0];
@@ -646,6 +648,12 @@ static void link_relocations(const types::Target *target, types::Code *code, sou
                 abi::fail(loc, "unsupported or malformed call relocation", 0);
             last = origin + call_size - 1;
             s.kind = types::FIX_CALL;
+        } else if (type && type == target->short_call_reloc) {
+            if (s.kind != types::FIX_FUNCTION_ADDRESS || addend || text.size - origin < sizeof short_bytes ||
+                abi::memcmp(text.bytes + origin, short_bytes, sizeof short_bytes))
+                abi::fail(loc, "unsupported or malformed short call relocation", 0);
+            last = origin + sizeof short_bytes - 1;
+            s.kind = types::FIX_SHORT_CALL;
         } else if (type == target->addr_hi_reloc && target->rip_address) {
             const types::Rule *address = abi::target_rule(target, "addr.high");
             if (origin < target->address_field ||
