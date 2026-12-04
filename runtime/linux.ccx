@@ -1,19 +1,18 @@
-#include "ccx.h"
+module runtime.linux;
 
-#include <string.h>
+import target.linux as linux;
 
-/* Linux syscall numbers used by the minimal runtime. */
-#ifdef __CCX_LINUX_X86_64
-enum {
-    SYS_FCHMOD = 91, SYS_OPENAT = 257, SYS_CLOSE = 3, SYS_LSEEK = 8,
-    SYS_READ = 0, SYS_WRITE = 1, SYS_EXIT = 60, SYS_MUNMAP = 11, SYS_MMAP = 9
-};
-#else
-enum {
-    SYS_FCHMOD = 52, SYS_OPENAT = 56, SYS_CLOSE = 57, SYS_LSEEK = 62,
-    SYS_READ = 63, SYS_WRITE = 64, SYS_EXIT = 93, SYS_MUNMAP = 215, SYS_MMAP = 222
-};
-#endif
+typedef unsigned long size_t;
+
+typedef struct {
+    const char *path;
+    unsigned line;
+    unsigned column;
+} Location;
+
+extern "C" void *memcpy(void *dest, const void *source, size_t size);
+extern "C" void *memchr(const void *bytes, int byte, size_t size);
+extern "C" size_t strlen(const char *text);
 
 enum {
     AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4,
@@ -23,7 +22,7 @@ enum {
 };
 
 /* The linker emits the implementation from the target package. */
-long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
+extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
 
 typedef struct {
     size_t size;
@@ -39,7 +38,7 @@ static int write_all(long fd, const void *bytes, size_t size)
 {
     const unsigned char *cursor = bytes;
     while (size) {
-        long amount = syscall3(SYS_WRITE, fd, (long)cursor, (long)size);
+        long amount = syscall3(linux::SYS_WRITE, fd, (long)cursor, (long)size);
         if (amount == -ERROR_INTERRUPTED)
             continue;
         if (amount <= 0)
@@ -67,7 +66,7 @@ static void diagnostic_number(unsigned v)
     write_all(2, begin, (size_t)(end - begin));
 }
 
-_Noreturn void fail(Location loc, const char *message, const char *detail)
+_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
 {
     if (loc.path) {
         diagnostic(loc.path);
@@ -88,33 +87,33 @@ _Noreturn void fail(Location loc, const char *message, const char *detail)
     }
     diagnostic("\n");
     for (;;)
-        syscall3(SYS_EXIT, 1, 0, 0);
+        syscall3(linux::SYS_EXIT, 1, 0, 0);
 }
 
 static void release(Allocation *allocation)
 {
-    if (syscall3(SYS_MUNMAP, (long)allocation, (long)(sizeof *allocation + allocation->size), 0) < 0)
-        fail((Location){0}, "cannot release memory", NULL);
+    if (syscall3(linux::SYS_MUNMAP, (long)allocation, (long)(sizeof *allocation + allocation->size), 0) < 0)
+        fail((Location){0}, "cannot release memory", 0);
 }
 
-void *host_resize(void *old, size_t size)
+extern "C" void *host_resize(void *old, size_t size)
 {
-    Allocation *previous = old ? (Allocation *)old - 1 : NULL;
+    Allocation *previous = old ? (Allocation *)old - 1 : 0;
     Allocation *next;
     long mapping;
     if (!size) {
         if (previous)
             release(previous);
-        return NULL;
+        return 0;
     }
     if (previous && previous->size == size)
         return old;
-    if (size > SIZE_MAX - sizeof *next)
-        fail((Location){0}, "out of memory", NULL);
+    if (size > 18446744073709551615UL - sizeof *next)
+        fail((Location){0}, "out of memory", 0);
     mapping = __ccx_syscall6(0, (long)(size + sizeof *next), PROT_READ_WRITE,
-                             MAP_PRIVATE_ANONYMOUS, -1, 0, SYS_MMAP);
+                             MAP_PRIVATE_ANONYMOUS, -1, 0, linux::SYS_MMAP);
     if (mapping < 0 && mapping >= -4095)
-        fail((Location){0}, "out of memory", NULL);
+        fail((Location){0}, "out of memory", 0);
     next = (Allocation *)mapping;
     next->size = size;
     if (previous) {
@@ -128,7 +127,7 @@ static long open_file(const char *path, long flags, long mode)
 {
     long fd;
     do {
-        fd = __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)path, flags, mode, 0, 0, SYS_OPENAT);
+        fd = __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)path, flags, mode, 0, 0, linux::SYS_OPENAT);
     } while (fd == -ERROR_INTERRUPTED);
     return fd;
 }
@@ -141,29 +140,29 @@ static unsigned char *read_binary(const char *path, size_t *size, int optional)
     unsigned char *data;
     size_t offset = 0;
     if (optional && (fd == -ERROR_NOT_FOUND || fd == -ERROR_NOT_DIRECTORY))
-        return NULL;
+        return 0;
     if (fd < 0)
-        fail(loc, "cannot open input", NULL);
-    length = syscall3(SYS_LSEEK, fd, 0, SEEK_END);
-    if (length < 0 || length > MAX_INPUT_SIZE || syscall3(SYS_LSEEK, fd, 0, SEEK_START) < 0)
-        fail(loc, "cannot read input size or file exceeds input limit", NULL);
-    data = host_resize(NULL, (size_t)length + 1);
+        fail(loc, "cannot open input", 0);
+    length = syscall3(linux::SYS_LSEEK, fd, 0, SEEK_END);
+    if (length < 0 || length > MAX_INPUT_SIZE || syscall3(linux::SYS_LSEEK, fd, 0, SEEK_START) < 0)
+        fail(loc, "cannot read input size or file exceeds input limit", 0);
+    data = host_resize(0, (size_t)length + 1);
     while (offset < (size_t)length) {
-        long amount = syscall3(SYS_READ, fd, (long)(data + offset), length - (long)offset);
+        long amount = syscall3(linux::SYS_READ, fd, (long)(data + offset), length - (long)offset);
         if (amount == -ERROR_INTERRUPTED)
             continue;
         if (amount <= 0)
-            fail(loc, "cannot read input", NULL);
+            fail(loc, "cannot read input", 0);
         offset += (size_t)amount;
     }
-    if (syscall3(SYS_CLOSE, fd, 0, 0) < 0)
-        fail(loc, "cannot read input", NULL);
+    if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
+        fail(loc, "cannot read input", 0);
     data[length] = 0;
     *size = (size_t)length;
     return data;
 }
 
-unsigned char *host_read_binary(const char *path, size_t *size)
+extern "C" unsigned char *host_read_binary(const char *path, size_t *size)
 {
     return read_binary(path, size, 0);
 }
@@ -173,30 +172,30 @@ static char *read_text(const char *path, int optional)
     size_t size;
     unsigned char *data = read_binary(path, &size, optional);
     if (data && memchr(data, 0, size))
-        fail((Location){path, 0, 0}, "NUL in text input", NULL);
+        fail((Location){path, 0, 0}, "NUL in text input", 0);
     return (char *)data;
 }
 
-char *host_read(const char *path)
+extern "C" char *host_read(const char *path)
 {
     return read_text(path, 0);
 }
 
-char *host_read_optional(const char *path)
+extern "C" char *host_read_optional(const char *path)
 {
     return read_text(path, 1);
 }
 
-void host_write(const char *path, const void *bytes, size_t size, int executable)
+extern "C" void host_write(const char *path, const void *bytes, size_t size, int executable)
 {
     Location loc = {path, 0, 0};
     long fd = open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, 0666);
     if (fd < 0)
-        fail(loc, "cannot open output", NULL);
+        fail(loc, "cannot open output", 0);
     if (!write_all(fd, bytes, size))
-        fail(loc, "cannot write output", NULL);
-    if (executable && syscall3(SYS_FCHMOD, fd, 0755, 0) < 0)
-        fail(loc, "cannot set executable permissions", NULL);
-    if (syscall3(SYS_CLOSE, fd, 0, 0) < 0)
-        fail(loc, "cannot write output", NULL);
+        fail(loc, "cannot write output", 0);
+    if (executable && syscall3(linux::SYS_FCHMOD, fd, 0755, 0) < 0)
+        fail(loc, "cannot set executable permissions", 0);
+    if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
+        fail(loc, "cannot write output", 0);
 }

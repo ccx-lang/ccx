@@ -827,7 +827,23 @@ test ! -e "$tmp/rejected"
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
-"$ccx" -Iruntime/include -Isrc --emit=obj runtime/linux.c -o "$tmp/runtime_linux.o"
+cat > "$tmp/linux_runtime.ccx" <<'MANIFEST'
+target targets/riscv64-linux-lp64.target
+module runtime.linux runtime/linux.ccx
+MANIFEST
+"$ccx" build "$tmp/linux_runtime.ccx" --emit=obj -o "$tmp/runtime_linux.o"
+cat > "$tmp/target_runtime.ccx" <<'MANIFEST'
+target targets/riscv64-linux-lp64.target
+include runtime/include
+include src
+source tests/runtime_bootstrap.c
+source src/parse.c
+source src/pp.c
+source src/ir.c
+source runtime/string.c
+module runtime.bytes runtime/bytes.ccx
+module runtime.linux runtime/linux.ccx
+MANIFEST
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/runtime_bootstrap.c -o "$tmp/own_runtime_test.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_runtime_test.o" "$tmp/own_pp.o" "$tmp/own_parse.o" "$tmp/own_ir.o" "$tmp/runtime_linux.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" -o "$tmp/runtime_bootstrap"
 cat > "$tmp/bad_syscall.ir" <<'IR'
@@ -921,6 +937,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build tests/modules/platform_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_platform"
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
+    "$ccx" build "$tmp/target_runtime.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_runtime_bootstrap"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
@@ -1014,7 +1031,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes goto aggregate main_args manifest linked; do
+        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes runtime_bootstrap goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

@@ -71,7 +71,7 @@ import runtime.linux as platform;
 | `char` 符号性与边界 | 从目标数据布局取得，供类型检查和公开常量使用 |
 | 需要不同模块实现的平台差异 | 通过 `#config[...]` 选择导入 |
 
-三个目标当前共用 Linux 运行时代码。先迁移 syscall 编号和 `char` 布局，保留目标包已有的系统调用入口编码规则。平台实现出现实际分歧时使用 `#config` 选择相应模块。[Linux 运行时](runtime/linux.c) · [目标包](targets/)
+三个目标共用 Linux 运行时模块。syscall 编号和 `char` 布局由目标包提供，系统调用入口继续按目标包规则生成。平台实现出现实际分歧时使用 `#config` 选择相应模块。[Linux 运行时](runtime/linux.ccx) · [目标包](targets/)
 
 ## 过渡种子记录
 
