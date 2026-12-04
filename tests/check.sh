@@ -1278,6 +1278,35 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe "$tmp/${arch}_reloc.o" "$tmp/${arch}_reloc_defs.o" -o "$tmp/${arch}_linked"
 done
 
+# x86-64 half-word accesses use mod=01 with SIB, so rbp and r13 remain base registers rather than
+# selecting the no-base disp32 form. Variant packages move the address scratch register onto them.
+cat > "$tmp/half_base.ir" <<'IR'
+ir 1
+target x86-64-linux-lp64
+func @copy(%from: ptr, %to: ptr) -> i32 {
+entry:
+  %value = load i16u %from
+  store i16 %to, %value
+  ret %value
+}
+IR
+sed 's/riscv64-linux-lp64/x86-64-linux-lp64/' tests/memory_alignment.ir > "$tmp/x86_half_memory.ir"
+for base in 5 13; do
+    case $base in
+        5) expected='66408b6c2500480fb7ed*6644895c2500' ;;
+        13) expected='66458b6c25004d0fb7ed*6645895c2500' ;;
+    esac
+    sed "s/^scratch 10 11 12;\$/scratch $base 11 12;/" targets/x86-64-linux-lp64.target > "$tmp/x86_base$base.target"
+    "$ccx" --target-file="$tmp/x86_base$base.target" --emit=bin "$tmp/half_base.ir" -o "$tmp/x86_base$base.bin"
+    bytes=$(od -An -tx1 -v "$tmp/x86_base$base.bin" | tr -d '[:space:]')
+    case $bytes in
+        *$expected*) ;;
+        *) exit 1 ;;
+    esac
+    "$ccx" --target-file="$tmp/x86_base$base.target" --emit=exe "$tmp/x86_half_memory.ir" -o "$tmp/x86_base${base}_memory"
+    "$ccx" --target-file="$tmp/x86_base$base.target" --emit=exe tests/integer_widths.c -o "$tmp/x86_base${base}_widths"
+done
+
 # Static ELF segments must map on 4, 16 and 64 KiB page kernels: each PT_LOAD keeps
 # offset and address congruent modulo 64 KiB, and RX and RW never share such a page.
 check_load_segments()
@@ -1396,5 +1425,10 @@ for machine in aarch64 x86_64; do
         for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
+        if [ "$arch" = x86 ]; then
+            for fixture in base5_memory base5_widths base13_memory base13_widths; do
+                run_target "$tmp/x86_$fixture"
+            done
+        fi
     fi
 done
