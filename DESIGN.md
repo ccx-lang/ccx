@@ -133,7 +133,7 @@ macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的
 
 ARM64 Mach-O 链接入口接受适用的外部 `MH_OBJECT`。可混合 Clang 与 CCX 对象，例如用 `clang -target arm64-apple-macos11.0 -c` 构建外部 C ABI 实现，再用 `ccx --target=aarch64-macos-lp64 --emit=exe` 链接。支持同目标版本下的整数、指针与聚合调用、普通代码和数据节、公共符号，以及分支、页地址、GOT 和指针重定位。基础链接路径忽略调试与展开元数据，并诊断超出支持范围的链接特性。[外部对象回归](tests/macho.sh)
 
-macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86-64 的指令与 System V 整数调用规则，声明 Darwin 对象格式、RIP 相对重定位和 libSystem 导入。内部链接支持 x86-64 Clang 对象的常见分支、RIP 相对地址、GOT 和 64 位指针重定位。测试对拍 Apple `ld`、Clang `-O0` 与 `-O2`，在可用的 macOS 上执行生成的程序。[x86-64 目标包](targets/x86-64-macos-lp64.target) · [Mach-O 回归](tests/macho.sh)
+macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86-64 的指令与 System V 整数调用规则，声明 Darwin 对象格式、RIP 相对重定位和 libSystem 导入。内部链接支持 x86-64 Clang 对象的常见分支、RIP 相对地址、GOT 和 64 位指针重定位。x86-64 Clang 用节相对重定位（`r_extern=0`）引用 `__cstring` 等节内的局部标签。两种架构的节相对重定位共用每个输出节的一个锚点，加数记录目标在合并后输出节中的偏移，因此不占用链接符号表。GOT 重定位必须引用符号。测试对拍 Apple `ld`、Clang `-O0` 与 `-O2`，在可用的 macOS 上执行生成的程序。[x86-64 目标包](targets/x86-64-macos-lp64.target) · [Mach-O 回归](tests/macho.sh)
 
 三个静态 Linux 目标可链接 Clang 生成的小端 ELF64 `ET_REL` 对象。链接支持强符号、代码和普通数据节、BSS、函数指针与节内地址。每个目标包的 `.target.reloc` 文件声明外部重定位号及写回操作，原有 CCX 对象仍保留目标和 C ABI 签名检查。ELF 外部对象按符号名与约定匹配，普通 ELF 符号表没有函数签名。可用 `clang --target=目标 -fno-pic -fno-pie -c 源码` 生成对象，RV64 使用 `-march=rv64im -mabi=lp64 -mno-relax -mcmodel=medany`。支持范围为无 PIC、TLS、弱符号、公共符号或 COMDAT 的静态对象。调试与常规展开元数据不参与静态链接。归档 `.a` 按后续具体用例安排。[外部 ELF 回归](tests/elf_interop.sh)
 

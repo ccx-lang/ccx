@@ -159,6 +159,34 @@ SOURCE
     "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.c" -o "$tmp/from_ccx.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" -o "$tmp/external"
     "$ccx" --target="$profile" --emit=exe "$tmp/external.o" "$tmp/from_ccx.o" -o "$tmp/external_reversed"
+    # More section-relative pointers than linked symbols: x86-64 Clang emits r_extern=0 relocations
+    # into __cstring, and they share one anchor per output section.
+    {
+        printf 'const char *table[] = {\n'
+        i=0
+        while [ "$i" -lt 3100 ]; do
+            printf '"s%d",\n' "$((i % 50))"
+            i=$((i + 1))
+        done
+        printf '};\n'
+        cat <<'SOURCE'
+int main(void)
+{
+    unsigned i;
+    for (i = 0; i < sizeof table / sizeof table[0]; ++i) {
+        const char *text = table[i];
+        unsigned n = (unsigned)(text[1] - '0');
+        if (text[2])
+            n = n * 10 + (unsigned)(text[2] - '0');
+        if (text[0] != 's' || n != i % 50)
+            return 1;
+    }
+    return 42;
+}
+SOURCE
+    } > "$tmp/many_pointers.c"
+    "$external_clang" -target "$arch"-apple-macos11.0 -O1 -c "$tmp/many_pointers.c" -o "$tmp/many_pointers.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/many_pointers.o" -o "$tmp/many_pointers"
     "$external_clang" -target "$arch"-apple-macos12.0 -c tests/macho_reference.c -o "$tmp/newer.o"
     if "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/newer.o" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
@@ -178,7 +206,7 @@ if find_macos_runner "$arch"; then
     xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/addends_system" "$tmp/addends.o" "$tmp/values.o"
     for fixture in data abi modules data_native module_native compile_native imports addends addends_system \
-                   abi_native abi_optimized external external_reversed; do
+                   abi_native abi_optimized external external_reversed many_pointers; do
         result=0
         /usr/bin/arch -"$arch" "$tmp/$fixture" || result=$?
         test "$result" -eq 42

@@ -309,6 +309,7 @@ typedef struct {
     types::Code *code;
     LinkedMachSymbol symbols[MAX_MACH_SYMBOLS];
     unsigned count;
+    unsigned section_anchors[MACH_SECTION_COUNT]; /* Pseudo-symbol id + 1 at each output section start. */
     MachRelocation *relocations;
     unsigned relocation_count, relocation_capacity;
 } MachLink;
@@ -741,12 +742,16 @@ static unsigned mach_reference(MachLink *link, const unsigned *ids, unsigned sym
     if (!index || index > section_count || sections[index - 1].kind == MACH_UNDEFINED)
         abi::fail(loc, "external Mach-O relocation references an unsupported section", 0);
     {
+        /* Section-relative references share one anchor per output section; the addend locates the input section. */
         const InputSection *section = &sections[index - 1];
         types::uint64_t original = (types::uint64_t)*addend;
+        unsigned *anchor = &link->section_anchors[section->kind];
         if (original < section->address || original - section->address > section->size)
             abi::fail(loc, "external Mach-O section relocation address is out of range", 0);
-        *addend = (types::int64_t)(original - section->address);
-        return register_symbol(link, "section", loc, section->kind, section->merged, 0);
+        *addend = (types::int64_t)(section->merged + (original - section->address));
+        if (!*anchor)
+            *anchor = register_symbol(link, "section", loc, section->kind, 0, 0) + 1;
+        return *anchor - 1;
     }
 }
 
@@ -794,6 +799,8 @@ static void external_arm_relocations(MachLink *link, const InputSection *section
         } else {
             abi::fail(loc, "unsupported ARM64 relocation in external Mach-O object", 0);
         }
+        if ((relocation == MACH_RELOC_GOT_PAGE || relocation == MACH_RELOC_GOT_OFFSET) && !(flags & (1u << 27)))
+            abi::fail(loc, "invalid local ARM64 Mach-O GOT relocation", 0);
         symbol = mach_reference(link, ids, symbols, sections, section_count, flags, &addend, loc);
         if (relocation == MACH_RELOC_GOT_PAGE || relocation == MACH_RELOC_GOT_OFFSET)
             link->symbols[symbol].needs_got = 1;
