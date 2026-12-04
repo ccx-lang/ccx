@@ -51,21 +51,23 @@ int main(int argc, char **argv)
     unsigned count = 0, include_count = 0;
 
     if (argc >= 2 && !strcmp(argv[1], "build")) {
-        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=host-c] [-o OUTPUT]";
-        int host_c = 0;
+        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [-o OUTPUT]";
+        BuildFormat build_format = BUILD_EXECUTABLE;
         if (argc < 3)
             fail(loc, "usage", usage);
         for (arg = 3; arg < argc; ++arg) {
             if (!target_path && !strncmp(argv[arg], "--target-file=", 14) && argv[arg][14])
                 target_path = argv[arg] + 14;
-            else if (!host_c && !strcmp(argv[arg], "--emit=host-c"))
-                host_c = 1;
+            else if (build_format == BUILD_EXECUTABLE && !strcmp(argv[arg], "--emit=host-c"))
+                build_format = BUILD_HOST_C;
+            else if (build_format == BUILD_EXECUTABLE && !strcmp(argv[arg], "--emit=obj"))
+                build_format = BUILD_OBJECT;
             else if (!out && !strcmp(argv[arg], "-o") && arg + 1 < argc)
                 out = argv[++arg];
             else
                 fail(loc, "usage", usage);
         }
-        build_compiler(argv[2], out, target_path, &target, &module, &code, host_c);
+        build_compiler(argv[2], out, target_path, &target, &module, &code, build_format);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "target") && !strcmp(argv[2], "check")) {

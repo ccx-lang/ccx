@@ -341,8 +341,10 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
                          int executable, size_t *image_length);
 void elf_link_images(const Target *target, Module *symbols, Code *code,
                      const ElfImage *images, unsigned count);
+typedef enum { BUILD_EXECUTABLE, BUILD_OBJECT, BUILD_HOST_C } BuildFormat;
+
 void build_compiler(const char *manifest, const char *output, const char *target_path,
-                    Target *t, Module *m, Code *code, int host_c);
+                    Target *t, Module *m, Code *code, BuildFormat format);
 void elf_write(const char *path, const Target *target, const Module *module,
                Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,

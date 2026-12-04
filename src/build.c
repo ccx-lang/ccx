@@ -409,7 +409,7 @@ static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code
 }
 
 void build_compiler(const char *manifest, const char *output, const char *target_path,
-                    Target *t, Module *m, Code *code, int host_c)
+                    Target *t, Module *m, Code *code, BuildFormat format)
 {
     Manifest config = {0};
     ElfImage objects[MAX_FUNCS + 1];
@@ -431,10 +431,15 @@ void build_compiler(const char *manifest, const char *output, const char *target
     parser_init(&p, target_path, description);
     target_parse(t, &p);
     host_resize(description, 0);
-    if (host_c) {
+    if (format != BUILD_EXECUTABLE) {
+        ElfImage object;
         if (!config.module_count || config.source_count)
-            fail((Location){manifest, 1, 1}, "host C output requires a module-only manifest", NULL);
-        compile_modules(&config, t, m, code, NULL, output);
+            fail((Location){manifest, 1, 1}, "object and host C output require a module-only manifest", NULL);
+        compile_modules(&config, t, m, code, &object, format == BUILD_HOST_C ? output : NULL);
+        if (format == BUILD_OBJECT) {
+            host_write(output, object.bytes, object.size, 0);
+            host_resize(object.bytes, 0);
+        }
         host_resize(config.modules, 0);
         host_resize(text, 0);
         return;
