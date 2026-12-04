@@ -16,6 +16,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = sorted((ROOT / "src").glob("*.c"))
 CORE = [path for path in SOURCES if path.name != "main.c"]
+BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -74,21 +75,24 @@ def rv_runner(args):
     raise GateError("RV64 execution is required. Supply --rv64-runner or install qemu-riscv64.")
 
 
-def coverage(cov, profdata, cli, unit, report):
+def coverage(cov, profdata, cli, unit, runtime, report):
     log = report / "coverage.log"
     profiles = sorted(report.glob("*.profraw"))
     if not profiles:
         raise GateError("no LLVM coverage profiles were produced")
     merged = report / "merged.profdata"
     command([profdata, "merge", "-sparse", *profiles, "-o", merged], log)
-    options = [cli, "-object", unit, "-instr-profile", merged,
+    options = [cli, "-object", unit, "-object", runtime, "-instr-profile", merged,
                r"-ignore-filename-regex=[/\\]tests[/\\]"]
     summary = report / "coverage.json"
     command([cov, "export", "-summary-only", *options], log, output=summary)
     command([cov, "report", *options], log, output=report / "coverage.txt")
     command([cov, "show", "-format=html", f"-output-dir={report / 'coverage'}",
              *options], log)
-    totals = json.loads(summary.read_text())["data"][0]["totals"]
+    data = json.loads(summary.read_text())["data"][0]
+    if not any(Path(item["filename"]).resolve() == BYTE_MODULE for item in data["files"]):
+        raise GateError("LLVM coverage must include the original runtime/bytes.ccx source")
+    totals = data["totals"]
     line = totals["lines"]["percent"]
     branch = totals["branches"]["percent"]
     message = f"coverage: {line:.2f}% lines, {branch:.2f}% branches"
@@ -98,15 +102,15 @@ def coverage(cov, profdata, cli, unit, report):
                         f"{MIN_BRANCHES}% branches. See {summary}")
 
 
-def fuzz(clang, cli, report, runs):
+def fuzz(clang, cli, host_view, report, runs):
     log = report / "fuzz.log"
     binary = report / "fuzz"
     corpus = report / "corpus"
     artifacts = report / "artifacts"
     corpus.mkdir()
     artifacts.mkdir()
-    build(clang, [ROOT / "tests/fuzz.c", *(p for p in CORE if p.name != "host.c")],
-          binary, ["-O1", "-g", "-fsanitize=fuzzer,address,undefined",
+    build(clang, [ROOT / "tests/fuzz.c", BYTE_MODULE, *(p for p in CORE if p.name != "host.c")],
+          binary, [*host_view, "-O1", "-g", "-fsanitize=fuzzer,address,undefined",
                    "-fno-sanitize-recover=all"], log)
     seed = report / "seed.o"
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}
@@ -131,11 +135,12 @@ def fuzz(clang, cli, report, runs):
         ("object-data", b"E", data_seed),
     ):
         (corpus / name).write_bytes(kind + path.read_bytes())
+    (corpus / "runtime-bytes").write_bytes(b"Babcdef")
     command([binary, f"-runs={runs}", "-max_len=16384", "-timeout=10",
              f"-artifact_prefix={artifacts}/", corpus], log)
 
 
-def mutations(clang, report):
+def mutations(clang, cli, report):
     for label, filename, old, new, case in MUTATIONS:
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
@@ -152,6 +157,25 @@ def mutations(clang, report):
         command([binary, case], directory / "test.log", expected=2)
 
 
+    directory = report / "mutations" / "module-byte-order"
+    directory.mkdir(parents=True, exist_ok=True)
+    source = BYTE_MODULE
+    old = "return a[i] - b[i];"
+    text = source.read_text()
+    if text.count(old) != 1:
+        raise GateError("module-byte-order mutation has a stale source anchor")
+    changed = directory / "bytes.ccx"
+    changed.write_text(text.replace(old, "return b[i] - a[i];", 1))
+    manifest = directory / "bytes-mutation.ccx"
+    manifest.write_text(f"target targets/riscv64-linux-lp64.target\nmodule runtime.bytes {changed}\n")
+    host_c = directory / "bytes.c"
+    binary = directory / "unit"
+    log = directory / "build.log"
+    command([cli, "build", manifest, "--emit=host-c", "-o", host_c], log)
+    build(clang, [ROOT / "tests/modules/bytes_check.c", host_c], binary, ["-O1"], log)
+    command([binary], directory / "test.log", expected=2)
+
+
 def run(args, report):
     clang = executable("clang", args.llvm_bin)
     cov = executable("llvm-cov", args.llvm_bin)
@@ -164,6 +188,8 @@ def run(args, report):
     command([clang, "--version"], build_log)
     build(clang, SOURCES, cli, flags, build_log)
     build(clang, [ROOT / "tests/unit.c", *CORE], unit, flags, build_log)
+    host_c = report / "runtime-bytes.c"
+    runtime = report / "runtime-bytes"
 
     print("Running unit tests and target regressions", flush=True)
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "%p.profraw")}
@@ -174,6 +200,17 @@ def run(args, report):
     if args.x86_64_runner:
         env["QEMU_X86_64"] = str(executable(args.x86_64_runner))
     command([unit], report / "unit.log", env)
+    command([cli, "build", "tests/modules/bytes_host.ccx", "--emit=host-c", "-o", host_c], build_log, env)
+    overlay = report / "module-sources.json"
+    overlay.write_text(json.dumps({
+        "version": 0,
+        "use-external-names": False,
+        "roots": [{"type": "file", "name": str(BYTE_MODULE), "external-contents": str(host_c)}],
+    }))
+    host_view = ["-x", "c", "-ivfsoverlay", overlay]
+    build(clang, [ROOT / "tests/modules/bytes_check.c", BYTE_MODULE], runtime,
+          [*host_view, *flags], build_log)
+    command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
     native = report / "reference"
     rv = report / "rv64"
@@ -192,11 +229,11 @@ def run(args, report):
         command([*runner, candidate_output], log, expected=42)
 
     print("Measuring LLVM line and branch coverage", flush=True)
-    coverage(cov, profdata, cli, unit, report)
+    coverage(cov, profdata, cli, unit, runtime, report)
     print(f"Running {args.fuzz_runs} libFuzzer iterations with ASan and UBSan", flush=True)
-    fuzz(clang, cli, report, args.fuzz_runs)
+    fuzz(clang, cli, host_view, report, args.fuzz_runs)
     print("Recompiling and checking curated source mutations", flush=True)
-    mutations(clang, report)
+    mutations(clang, cli, report)
 
 
 def main():

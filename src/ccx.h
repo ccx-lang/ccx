@@ -342,7 +342,7 @@ unsigned char *elf_image(const Target *target, const Module *module, Code *code,
 void elf_link_images(const Target *target, Module *symbols, Code *code,
                      const ElfImage *images, unsigned count);
 void build_compiler(const char *manifest, const char *output, const char *target_path,
-                    Target *t, Module *m, Code *code);
+                    Target *t, Module *m, Code *code, int host_c);
 void elf_write(const char *path, const Target *target, const Module *module,
                Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,

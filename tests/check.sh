@@ -18,6 +18,10 @@ printf 'source %s\n' "$tmp/legacy.c" >> "$tmp/mixed.ccx"
 cmp "$tmp/modules" "$tmp/modules_reordered"
 "$ccx" build tests/modules/platform_build.ccx -o "$tmp/modules_platform"
 "$ccx" build tests/modules/abi_build.ccx -o "$tmp/modules_abi"
+"$ccx" build tests/modules/bytes_target.ccx -o "$tmp/modules_bytes"
+"$ccx" build tests/modules/bytes_host.ccx --emit=host-c -o "$tmp/bytes_host.c"
+grep -q '^#line 3 "runtime/bytes.ccx"$' "$tmp/bytes_host.c"
+grep -q '^extern     void \*ccx_runtime_memmove' "$tmp/bytes_host.c"
 sed "s|tests/modules/platform_x86.ccx|$tmp/disabled-source.ccx|" tests/modules/platform_build.ccx > "$tmp/disabled.ccx"
 "$ccx" build "$tmp/disabled.ccx" -o "$tmp/modules_disabled"
 cmp "$tmp/modules_platform" "$tmp/modules_disabled"
@@ -915,6 +919,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build "$tmp/mixed.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_modules"
     "$ccx" build tests/modules/platform_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_platform"
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
+    "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
@@ -981,6 +986,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/modules"
     run_target "$tmp/modules_platform"
     run_target "$tmp/modules_abi"
+    run_target "$tmp/modules_bytes"
     run_target "$tmp/goto"
     run_target "$tmp/block_static"
     run_target "$tmp/block_static_from_ir"
@@ -1007,7 +1013,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi goto aggregate main_args manifest linked; do
+        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

@@ -294,11 +294,73 @@ static void visit_module(ModuleBuild *build, SourceModule *unit, Location loc)
     build->order[build->count++] = unit;
 }
 
-static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code *code, ElfImage *object)
+typedef struct {
+    char *data;
+    size_t size, capacity;
+} HostText;
+
+static void host_text(HostText *text, const char *bytes, size_t size)
+{
+    if (size > SIZE_MAX - text->size)
+        fail((Location){0}, "host C output exceeds size limit", NULL);
+    if (text->size + size > text->capacity) {
+        size_t capacity = text->capacity <= SIZE_MAX / 2 ? 2 * text->capacity : text->capacity;
+        if (capacity < text->size + size)
+            capacity = text->size + size;
+        text->data = host_resize(text->data, capacity);
+        text->capacity = capacity;
+    }
+    memcpy(text->data + text->size, bytes, size);
+    text->size += size;
+}
+
+static void host_view(const SourceModule *unit, Parser first, const char *output)
+{
+    HostText text = {0};
+    char digits[16];
+    const char *path = unit->path, *start = first.token_start;
+    unsigned size = 0, line = first.loc.line, padding;
+    for (padding = 2; padding < line; ++padding)
+        host_text(&text, "\n", 1);
+    host_text(&text, "#line ", sizeof "#line " - 1);
+    do {
+        digits[size++] = (char)('0' + line % 10);
+        line /= 10;
+    } while (line);
+    while (size)
+        host_text(&text, digits + --size, 1);
+    host_text(&text, " \"", 2);
+    for (; *path; ++path) {
+        if (*path == '\n' || *path == '\r')
+            fail(first.loc, "invalid source path for host C output", NULL);
+        if (*path == '\\' || *path == '"')
+            host_text(&text, "\\", 1);
+        host_text(&text, path, 1);
+    }
+    host_text(&text, "\"\n", 2);
+    while (first.text[0]) {
+        if (!strcmp(first.text, "::") || !strcmp(first.text, "export"))
+            fail(first.loc, "host C output requires C linkage declarations in the module", NULL);
+        if (take(&first, "extern") && first.token_size == 3 &&
+            first.token_start[0] == '"' && first.token_start[1] == 'C') {
+            host_text(&text, start, (size_t)(first.token_start - start));
+            host_text(&text, "   ", 3);
+            start = first.token_start + first.token_size;
+        }
+        next(&first);
+    }
+    host_text(&text, start, (size_t)(first.token_start - start));
+    host_write(output, text.data, text.size, 0);
+    host_resize(text.data, 0);
+}
+
+static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code *code,
+                            ElfImage *object, const char *host_output)
 {
     SourceModule *entry = NULL;
     ModuleBuild build = {0};
     unsigned i;
+    Parser first;
     build.manifest = m;
     build.target = t;
     strcpy(build.builtins[0].name, "target.layout");
@@ -324,12 +386,21 @@ static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code
         for (i = 0; i < m->module_count; ++i)
             visit_module(&build, sorted[i], (Location){sorted[i]->path, 1, 1});
     }
+    if (host_output) {
+        if (build.count != 1 || build.order[0]->import_count)
+            fail((Location){0}, "host C output requires one module with C linkage declarations", NULL);
+        first = build.order[0]->body;
+    }
     c_parse_modules(ir, t, build.order, build.count, entry);
     ir_validate(ir);
-    compile(code, ir, t, 0, 1);
-    object->path = build.order[0]->path;
-    object->bytes = elf_image(t, ir, code, 0, &object->size);
-    code_reset(code);
+    if (host_output) {
+        host_view(build.order[0], first, host_output);
+    } else {
+        compile(code, ir, t, 0, 1);
+        object->path = build.order[0]->path;
+        object->bytes = elf_image(t, ir, code, 0, &object->size);
+        code_reset(code);
+    }
     ir_free_module(ir);
     for (i = 0; i < m->module_count; ++i) {
         host_resize(m->modules[i].text, 0);
@@ -338,7 +409,7 @@ static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code
 }
 
 void build_compiler(const char *manifest, const char *output, const char *target_path,
-                    Target *t, Module *m, Code *code)
+                    Target *t, Module *m, Code *code, int host_c)
 {
     Manifest config = {0};
     ElfImage objects[MAX_FUNCS + 1];
@@ -360,6 +431,14 @@ void build_compiler(const char *manifest, const char *output, const char *target
     parser_init(&p, target_path, description);
     target_parse(t, &p);
     host_resize(description, 0);
+    if (host_c) {
+        if (!config.module_count || config.source_count)
+            fail((Location){manifest, 1, 1}, "host C output requires a module-only manifest", NULL);
+        compile_modules(&config, t, m, code, NULL, output);
+        host_resize(config.modules, 0);
+        host_resize(text, 0);
+        return;
+    }
     for (i = 0; i < config.source_count; ++i) {
         CSource source = {0};
         ElfImage *object = &objects[i];
@@ -376,7 +455,7 @@ void build_compiler(const char *manifest, const char *output, const char *target
     }
 
     if (config.module_count)
-        compile_modules(&config, t, m, code, &objects[i++]);
+        compile_modules(&config, t, m, code, &objects[i++], NULL);
     else if (config.entry)
         fail((Location){manifest, 1, 1}, "entry requires a module source", config.entry);
     elf_link_images(t, m, code, objects, i);

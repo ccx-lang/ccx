@@ -115,9 +115,41 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     return 0;
 }
 
+extern void *ccx_runtime_memmove(void *dest, const void *src, unsigned long n);
+extern int ccx_runtime_memcmp(const void *left, const void *right, unsigned long n);
+
+static void exercise_bytes(void)
+{
+    unsigned char actual[64] = {0}, expected[64] = {0};
+    size_t size = input_size < sizeof actual ? input_size : sizeof actual;
+    size_t from, to, length;
+    int shifted, equivalent;
+    if (!size)
+        return;
+    memcpy(actual, input, size);
+    memcpy(expected, input, size);
+    from = input[0] % sizeof actual;
+    to = input[size - 1] % sizeof actual;
+    length = sizeof actual - (from > to ? from : to);
+    memmove(expected + to, expected + from, length);
+    if (ccx_runtime_memmove(actual + to, actual + from, length) != actual + to)
+        abort();
+    if (memcmp(expected, actual, sizeof actual) ||
+        ccx_runtime_memcmp(expected, actual, sizeof actual))
+        abort();
+    shifted = ccx_runtime_memcmp(actual, input, size);
+    equivalent = memcmp(expected, input, size);
+    if ((shifted < 0) != (equivalent < 0) || (shifted > 0) != (equivalent > 0))
+        abort();
+}
+
 static void exercise(unsigned char kind)
 {
     Parser p;
+    if (kind == 'B') {
+        exercise_bytes();
+        return;
+    }
     if (kind == 'T') {
         const char *text = host_read("input.c");
         memset(&candidate, 0, sizeof candidate);
@@ -156,7 +188,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!size || size > 16384)
         return 0;
-    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'C' && data[0] != 'I')
+    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'C' && data[0] != 'I' && data[0] != 'B')
         return 0;
     input = data + 1;
     input_size = size - 1;
