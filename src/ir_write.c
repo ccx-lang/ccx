@@ -191,12 +191,16 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         break;
     case LOAD:
         add(t, "load ");
+        if (op->volatile_access)
+            add(t, "volatile ");
         add(t, op->name[0] ? op->name : type);
         add(t, " ");
         value(t, &op->args[0]);
         break;
     case STORE:
         add(t, "store ");
+        if (op->volatile_access)
+            add(t, "volatile ");
         add(t, op->name[0] ? op->name : type);
         add(t, " ");
         operands(t, op);

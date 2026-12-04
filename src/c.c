@@ -8,6 +8,7 @@ typedef enum {
     C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG
 } CKind;
 typedef unsigned CType;
+enum { QUAL_CONST = 1, QUAL_VOLATILE = 2 };
 
 typedef struct {
     CKind kind;
@@ -128,11 +129,30 @@ static int integer_specifier(const char *token)
            !strcmp(token, "char") || !strcmp(token, "signed") || !strcmp(token, "unsigned");
 }
 
+static int qualifier(const char *token)
+{
+    if (!strcmp(token, "const"))
+        return QUAL_CONST;
+    if (!strcmp(token, "volatile"))
+        return QUAL_VOLATILE;
+    return 0;
+}
+
+static int take_qualifiers(Parser *p)
+{
+    int flags = 0, next_flag;
+    while ((next_flag = qualifier(p->text)) != 0) {
+        flags |= next_flag;
+        next(p);
+    }
+    return flags;
+}
+
 static int type_token(Frontend *c, const char *token)
 {
     const Local *entry = ordinary(c, token);
     return integer_specifier(token) || !strcmp(token, "_Bool") || !strcmp(token, "void") ||
-           !strcmp(token, "const") || !strcmp(token, "struct") || !strcmp(token, "union") ||
+           qualifier(token) || !strcmp(token, "struct") || !strcmp(token, "union") ||
            !strcmp(token, "enum") ||
            (entry && entry->alias);
 }
@@ -199,7 +219,7 @@ static CType pointed(Frontend *c, CType type, Location loc)
 static CType array_element(Frontend *c, CType type)
 {
     CTypeInfo t = c->types[type];
-    return t.qualified ? qualification(c, t.ref, 1) : t.ref;
+    return t.qualified ? qualification(c, t.ref, t.qualified | c->types[t.ref].qualified) : t.ref;
 }
 
 static Type lower_type(Frontend *c, CType type, Location loc)
@@ -363,11 +383,8 @@ static Local *local(Frontend *c, const char *name, Expr object, int alias, unsig
 
 static CType declarator_type(Frontend *c, CType type)
 {
-    while (take(c->p, "*")) {
-        type = pointer(c, type);
-        if (take(c->p, "const"))
-            type = qualification(c, type, 1);
-    }
+    while (take(c->p, "*"))
+        type = intern(c, C_POINTER, type, take_qualifiers(c->p));
     return type;
 }
 
@@ -454,7 +471,7 @@ static CType declarator(Frontend *c, CType base, char id[NAME_SIZE], int require
         Declarator d;
         int qualified;
         expect(p, "*");
-        qualified = take(p, "const");
+        qualified = take_qualifiers(p);
         if (required || identifier(p->text))
             name(p, id);
         expect(p, ")");
@@ -582,7 +599,7 @@ static CKind integer_base(Frontend *c, int *qualified)
     Parser *p = c->p;
     Location loc = p->loc;
     unsigned longs = 0, shorts = 0, ints = 0, chars = 0, signs = 0, uns = 0;
-    while (integer_specifier(p->text) || is(c, "const")) {
+    while (integer_specifier(p->text) || qualifier(p->text)) {
         if (take(p, "long"))
             ++longs;
         else if (take(p, "short"))
@@ -595,10 +612,8 @@ static CKind integer_base(Frontend *c, int *qualified)
             ++signs;
         else if (take(p, "unsigned"))
             ++uns;
-        else {
-            expect(p, "const");
-            *qualified = 1;
-        }
+        else
+            *qualified |= take_qualifiers(p);
     }
     if (longs > 2 || shorts > 1 || ints > 1 || chars > 1 || signs + uns > 1 ||
         (longs && shorts) || (chars && (longs || shorts || ints)))
@@ -617,7 +632,7 @@ static CKind integer_base(Frontend *c, int *qualified)
 static CType base_type(Frontend *c, int file_scope)
 {
     Parser *p = c->p;
-    int qualified = take(p, "const");
+    int qualified = take_qualifiers(p);
     CKind base;
     unsigned ref = 0, extent = 0;
     if (integer_specifier(p->text)) {
@@ -667,8 +682,7 @@ static CType base_type(Frontend *c, int file_scope)
         qualified |= t.qualified;
         next(p);
     }
-    if (take(p, "const"))
-        qualified = 1;
+    qualified |= take_qualifiers(p);
     return intern_extent(c, base, ref, extent, qualified);
 }
 
@@ -741,6 +755,7 @@ static Value load(Frontend *c, Expr e, Location loc)
     if (!e.lvalue)
         return e.value;
     op = append(c, loc, LOAD);
+    op->volatile_access = (c->types[e.type].qualified & QUAL_VOLATILE) != 0;
     op->type = t;
     if (character_type(c, e.type) || kind(c, e.type) == C_BOOL)
         strcpy(op->name, character_signed(c, e.type) ? "i8s" : "i8u");
@@ -753,6 +768,7 @@ static Value load(Frontend *c, Expr e, Location loc)
 static void store(Frontend *c, Expr dest, Value value, Location loc)
 {
     Operation *op = append(c, loc, STORE);
+    op->volatile_access = (c->types[dest.type].qualified & QUAL_VOLATILE) != 0;
     op->type = lower_type(c, dest.type, loc);
     if (character_type(c, dest.type) || kind(c, dest.type) == C_BOOL)
         strcpy(op->name, "i8");
@@ -779,7 +795,7 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, Location loc
 {
     CType t = m->type;
     if (c->types[parent.type].qualified)
-        t = qualification(c, t, 1);
+        t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
     return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue};
 }
 
@@ -813,7 +829,7 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
 {
     CType a = pointed(c, left, loc), b = pointed(c, right, loc);
     CType plain_a = qualification(c, a, 0), plain_b = qualification(c, b, 0);
-    int qualified = c->types[a].qualified || c->types[b].qualified;
+    int qualified = c->types[a].qualified | c->types[b].qualified;
     if (plain_a == plain_b &&
         (!relational || (kind(c, a) != C_VOID && kind(c, a) != C_FUNCTION)))
         return pointer(c, qualification(c, plain_a, qualified));
@@ -826,7 +842,7 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
 static int pointer_assignable(Frontend *c, CType dest, CType from, Location loc)
 {
     CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
-    return (!c->types[a].qualified || c->types[b].qualified) &&
+    return !(c->types[a].qualified & ~c->types[b].qualified) &&
            (qualification(c, a, 0) == qualification(c, b, 0) ||
             (kind(c, a) == C_VOID && kind(c, b) != C_FUNCTION) ||
             (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION));
@@ -876,7 +892,15 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
         return load(c, expr, loc);
     if (kind(c, dest) == C_POINTER && null_constant(c, expr))
         return expr.value;
-    fail(loc, "incompatible C types or discarded const qualifier", NULL);
+    if (kind(c, dest) == C_POINTER && kind(c, from) == C_POINTER) {
+        int discarded = c->types[pointed(c, from, loc)].qualified &
+                        ~c->types[pointed(c, dest, loc)].qualified;
+        if (discarded & QUAL_CONST)
+            fail(loc, "discarded const qualifier", NULL);
+        if (discarded & QUAL_VOLATILE)
+            fail(loc, "discarded volatile qualifier", NULL);
+    }
+    fail(loc, "incompatible C types", NULL);
 }
 
 static unsigned block_new(Frontend *c, Location loc)
@@ -921,6 +945,27 @@ static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, Location l
 
 static Expr assignment(Frontend *c);
 static Expr expression(Frontend *c);
+static void copy_object(Frontend *c, Expr dest, Expr source, Location loc);
+static void discard(Frontend *c, Expr value, Location loc);
+
+static int volatile_object(Frontend *c, CType type)
+{
+    CTypeInfo info = c->types[type];
+    unsigned i;
+    if (info.qualified & QUAL_VOLATILE)
+        return 1;
+    if (info.kind == C_ARRAY)
+        return volatile_object(c, info.ref);
+    if (info.kind == C_RECORD) {
+        const Record *record = &c->records[info.ref];
+        for (i = 0; i < record->count; ++i) {
+            const Member *member = &record->members[i];
+            if (member->method < 0 && volatile_object(c, member->type))
+                return 1;
+        }
+    }
+    return 0;
+}
 
 static Value call_argument(Frontend *c, Expr actual, CType type, Location loc)
 {
@@ -928,6 +973,11 @@ static Value call_argument(Frontend *c, Expr actual, CType type, Location loc)
         return convert(c, actual, type, loc);
     if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
         fail(loc, "by-value argument requires a compatible structure", NULL);
+    if (volatile_object(c, actual.type)) {
+        Expr temp = object(c, qualification(c, type, 0), loc);
+        copy_object(c, temp, actual, loc);
+        return temp.value;
+    }
     return actual.value;
 }
 
@@ -1591,8 +1641,10 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, Location loc)
     Operation *op;
     source = decay(c, source);
     from = kind(c, source.type);
-    if (to == C_VOID)
+    if (to == C_VOID) {
+        discard(c, source, loc);
         return rvalue(dest, integer(loc, 0));
+    }
     if (from == C_POINTER && to == C_POINTER)
         return rvalue(dest, load(c, source, loc));
     if (from == C_POINTER && integer_type(c, dest)) {
@@ -1910,8 +1962,10 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, Locat
     Expr offset, next_offset, test, from, to;
     jump_value(c, loop, integer(loc, 0), loc);
     offset = merge(c, loop, wide, loc);
-    from = (Expr){byte, pointer_add(c, source.value, offset.value, loc), LVALUE};
-    to = (Expr){byte, pointer_add(c, dest.value, offset.value, loc), LVALUE};
+    from = (Expr){qualification(c, byte, volatile_object(c, source.type) ? QUAL_VOLATILE : 0),
+                  pointer_add(c, source.value, offset.value, loc), LVALUE};
+    to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
+                pointer_add(c, dest.value, offset.value, loc), LVALUE};
     store(c, to, load(c, from, loc), loc);
     next_offset = compute(c, BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
     test = compute(c, COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
@@ -1950,11 +2004,24 @@ static void copy_object(Frontend *c, Expr dest, Expr source, Location loc)
     }
 }
 
+static void discard(Frontend *c, Expr value, Location loc)
+{
+    CKind k = kind(c, value.type);
+    if (value.lvalue != LVALUE || k == C_ARRAY || !volatile_object(c, value.type))
+        return;
+    if (k == C_RECORD) {
+        Expr temp = object(c, qualification(c, value.type, 0), loc);
+        copy_object(c, temp, value, loc);
+    } else {
+        load(c, value, loc);
+    }
+}
+
 static int modifiable(Frontend *c, CType type)
 {
     const CTypeInfo info = c->types[type];
     unsigned i;
-    if (info.qualified)
+    if (info.qualified & QUAL_CONST)
         return 0;
     if (info.kind == C_ARRAY)
         return modifiable(c, info.ref);
@@ -2004,14 +2071,26 @@ static Expr assignment(Frontend *c)
 static Expr expression(Frontend *c)
 {
     Expr e = assignment(c);
-    while (take(c->p, ","))
-        e = assignment(c);
+    if (is(c, ",")) {
+        do {
+            Location loc = c->p->loc;
+            next(c->p);
+            discard(c, e, loc);
+            e = assignment(c);
+        } while (is(c, ","));
+        e = decay(c, e);
+        if (e.lvalue && kind(c, e.type) == C_RECORD)
+            e.lvalue = AGGREGATE_TEMPORARY;
+        else if (e.lvalue)
+            e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
+    }
     return e;
 }
 
 static void clear_bytes(Frontend *c, Expr dest, unsigned size, Location loc)
 {
-    CType byte = scalar(c, C_UCHAR), address = pointer(c, byte);
+    CType byte = qualification(c, scalar(c, C_UCHAR), volatile_object(c, dest.type) ? QUAL_VOLATILE : 0);
+    CType address = pointer(c, byte);
     Value limit = pointer_add(c, dest.value, integer(loc, size), loc), next_byte;
     unsigned loop = block_new(c, loc), step = block_new(c, loc), end = block_new(c, loc);
     Expr cursor, test;
@@ -2385,7 +2464,8 @@ static void for_statement(Frontend *c, Location loc)
     if (starts_type(c)) {
         declaration(c, scope);
     } else if (!take(p, ";")) {
-        expression(c);
+        Expr value = expression(c);
+        discard(c, value, loc);
         expect(p, ";");
     }
     head = block_new(c, loc);
@@ -2402,7 +2482,8 @@ static void for_statement(Frontend *c, Location loc)
     }
     block_enter(c, loop.repeat);
     if (!take(p, ")")) {
-        expression(c);
+        Expr value = expression(c);
+        discard(c, value, loc);
         expect(p, ")");
     }
     jump(c, head, loc);
@@ -2595,7 +2676,8 @@ static void statement(Frontend *c)
             fail(loc, "continue outside a loop", NULL);
         jump(c, c->loop->repeat, loc);
     } else if (!take(p, ";")) {
-        expression(c);
+        Expr value = expression(c);
+        discard(c, value, loc);
         expect(p, ";");
     }
 }
@@ -2751,7 +2833,7 @@ static int readonly_object(Frontend *c, CType t)
 {
     while (kind(c, t) == C_ARRAY)
         t = array_element(c, t);
-    return c->types[t].qualified;
+    return (c->types[t].qualified & QUAL_CONST) != 0;
 }
 
 static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,

@@ -138,6 +138,7 @@ typedef struct {
     unsigned result;
     unsigned argc;
     unsigned size, alignment;
+    int volatile_access;
     Value callee, destination;
     Byval return_layout;
     Type arg_types[MAX_ARGS];

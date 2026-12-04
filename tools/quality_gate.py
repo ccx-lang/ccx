@@ -125,6 +125,7 @@ def fuzz(clang, cli, report, runs):
         ("pp-condition", b"C", ROOT / "tests/pp_condition.c"),
         ("control", b"C", ROOT / "tests/noreturn.c"),
         ("goto", b"C", ROOT / "tests/goto.c"),
+        ("volatile", b"C", ROOT / "tests/volatile.c"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),
     ):
