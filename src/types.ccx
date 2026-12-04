@@ -93,7 +93,20 @@ export typedef struct {
 } Rule;
 
 export typedef enum { OBJECT_ELF, OBJECT_MACHO } ObjectFormat;
-export enum { DIGEST_SIZE = 32 };
+export enum { DIGEST_SIZE = 32, MAX_ELF_RELOC_KINDS = 24 };
+
+export typedef enum {
+    ELF_ABS64, ELF_ABS32, ELF_SIGNED32, ELF_PCREL32,
+    ELF_ARM_BRANCH26, ELF_ARM_PAGE21, ELF_ARM_LO12,
+    ELF_RV_CALL, ELF_RV_JAL, ELF_RV_HI20, ELF_RV_LO12_I, ELF_RV_LO12_S,
+    ELF_RV_PCREL_HI20, ELF_RV_PCREL_LO12_I, ELF_RV_PCREL_LO12_S, ELF_RELAX
+} ElfRelocKind;
+
+export typedef struct {
+    unsigned type;
+    ElfRelocKind kind;
+    unsigned shift;
+} ElfReloc;
 
 export typedef struct {
     char name[NAME_SIZE];
@@ -117,6 +130,8 @@ export typedef struct {
     unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
     unsigned char rule_source[DIGEST_SIZE];
     unsigned char object_profile[DIGEST_SIZE];
+    unsigned elf_reloc_count;
+    ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
     unsigned import_count;
     char imports[MAX_TARGET_IMPORTS][NAME_SIZE];
     Instruction instructions[MAX_INSNS];
@@ -184,7 +199,7 @@ export typedef struct {
     char name[NAME_SIZE];
     Type result;
     Byval return_layout;
-    int declared, internal, no_return;
+    int declared, internal, no_return, link_untyped;
     unsigned argc, definitions, blocks, operations;
     Definition *def;
     Block *block;
@@ -201,7 +216,7 @@ export typedef struct {
     char name[NAME_SIZE];
     unsigned size, alignment;
     Storage storage;
-    int declared, internal;
+    int declared, internal, link_untyped;
     size_t offset;
     unsigned char *initial;
 } Global;
@@ -314,6 +329,8 @@ export struct SourceModule {
     HostEdit *host_edits;
     unsigned host_edit_count, host_edit_capacity;
     SourceImport *imports;
+    unsigned elf_reloc_count;
+    ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
     unsigned import_count;
     ModuleKind kind;
     int visit, defines_symbols;

@@ -30,6 +30,9 @@ static size_t input_size;
 static Target target, candidate;
 static Module module;
 static Code code;
+static char rv64_relocations[4096];
+static const char rv64_target_path[] = "targets/riscv64-linux-lp64.target";
+static const char rv64_relocation_path[] = "targets/riscv64-linux-lp64.target.reloc";
 
 _Noreturn void fail(Location loc, const char *message, const char *detail)
 {
@@ -90,6 +93,10 @@ char *host_read(const char *path)
 
 char *host_read_optional(const char *path)
 {
+    if (!strcmp(path, rv64_relocation_path)) {
+        char *copy = host_resize(NULL, strlen(rv64_relocations) + 1);
+        return strcpy(copy, rv64_relocations);
+    }
     return strcmp(path, "input.c") ? NULL : host_read(path);
 }
 
@@ -131,25 +138,32 @@ void host_write(const char *path, const void *bytes, size_t size, int executable
         abort();
 }
 
-int LLVMFuzzerInitialize(int *argc, char ***argv)
+static void read_fixture(const char *path, char *source, size_t capacity)
 {
-    static char source[16384];
-    const char *path = "targets/riscv64-linux-lp64.target";
     FILE *file = fopen(path, "rb");
-    Parser p;
     size_t size;
-    (void)argc;
-    (void)argv;
     if (!file)
         abort();
-    size = fread(source, 1, sizeof source - 1, file);
+    size = fread(source, 1, capacity - 1, file);
     if (ferror(file) || !feof(file) || fclose(file))
         abort();
     source[size] = 0;
+}
+
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    static char source[16384];
+    Parser p;
+    (void)argc;
+    (void)argv;
+    read_fixture(rv64_target_path, source, sizeof source);
+    read_fixture(rv64_relocation_path, rv64_relocations, sizeof rv64_relocations);
     if (setjmp(reject))
         abort();
-    parser_init(&p, path, source);
+    parser_init(&p, rv64_target_path, source);
     target_parse(&target, &p);
+    while (allocations)
+        host_resize(allocations + 1, 0);
     return 0;
 }
 

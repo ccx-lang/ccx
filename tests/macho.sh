@@ -105,7 +105,7 @@ grep -q 'expected a Mach-O object for target' "$tmp/error"
 if "$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q 'expected a ccx ELF64 object for target: aarch64-linux-lp64' "$tmp/error"
+grep -q 'expected an ELF64 object for target: aarch64-linux-lp64' "$tmp/error"
 test ! -e "$tmp/rejected"
 
 external_clang=${CCX_MACHO_CLANG:-}

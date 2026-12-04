@@ -569,6 +569,52 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     validate_rules(t, loc);
 }
 
+static void read_elf_relocations(types::Target *t, const char *target_path)
+{
+    char *path = abi::host_resize(0, abi::strlen(target_path) + sizeof ".reloc");
+    char *text;
+    types::Parser parser, *p = &parser;
+    abi::strcpy(path, target_path);
+    abi::strcat(path, ".reloc");
+    text = abi::host_read_optional(path);
+    if (text) {
+        abi::parser_init(p, path, text);
+        abi::expect(p, "relocations");
+        abi::expect(p, "1");
+        abi::expect(p, ";");
+        while (abi::take(p, "elf.reloc")) {
+            static const char *const kinds[] = {
+                "abs64", "abs32", "signed32", "pcrel32",
+                "arm.branch26", "arm.page21", "arm.lo12",
+                "rv.call", "rv.jal", "rv.hi20", "rv.lo12.i", "rv.lo12.s",
+                "rv.pcrel.hi20", "rv.pcrel.lo12.i", "rv.pcrel.lo12.s", "relax"
+            };
+            unsigned i, type = abi::bounded(p, 4294967295U);
+            char kind[types::NAME_SIZE];
+            types::ElfReloc *reloc;
+            if (!type || t->elf_reloc_count == types::MAX_ELF_RELOC_KINDS)
+                abi::fail(p->loc, "invalid external ELF relocation declaration", t->name);
+            for (i = 0; i < t->elf_reloc_count; ++i)
+                if (t->elf_relocs[i].type == type)
+                    abi::fail(p->loc, "duplicate external ELF relocation type", t->name);
+            reloc = &t->elf_relocs[t->elf_reloc_count++];
+            reloc->type = type;
+            abi::name(p, kind);
+            for (i = 0; i < sizeof kinds / sizeof kinds[0] && abi::strcmp(kinds[i], kind); ++i)
+                continue;
+            if (i == sizeof kinds / sizeof kinds[0])
+                abi::fail(p->loc, "unknown external ELF relocation operation", kind);
+            reloc->kind = (types::ElfRelocKind)i;
+            if (reloc->kind == types::ELF_ARM_LO12)
+                reloc->shift = abi::bounded(p, 4);
+            abi::expect(p, ";");
+        }
+        abi::expect(p, "");
+        abi::host_resize(text, 0);
+    }
+    abi::host_resize(path, 0);
+}
+
 extern "C" void target_parse(types::Target *t, types::Parser *p)
 {
     const char *description = p->token_start;
@@ -579,6 +625,8 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         abi::digest_update(&digest, description, abi::strlen(description));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
         abi::digest_finish(&digest, t->object_profile);
+    } else {
+        read_elf_relocations(t, p->path);
     }
 }
 

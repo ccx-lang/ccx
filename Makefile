@@ -59,6 +59,7 @@ check: ccx build/unit
 	./build/unit
 	sh tests/check.sh ./ccx
 	sh tests/macho.sh ./ccx
+	sh tests/elf_interop.sh ./ccx
 
 quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)

@@ -263,6 +263,11 @@ def fuzz(clang, cli, host_view, report, runs):
     command([cli, "--emit=obj", "tests/compile.c", "-o", seed], log, env)
     data_seed = report / "data-seed.o"
     command([cli, "--emit=obj", "tests/data_relocations.c", "-o", data_seed], log, env)
+    external_source = report / "external-elf.c"
+    external_source.write_text("static volatile int state = 41; int main(void) { return ++state; }\n")
+    external_object = report / "external-elf.o"
+    command([clang, "--target=riscv64-linux-gnu", "-march=rv64im", "-mabi=lp64", "-mcmodel=medany",
+             "-mno-relax", "-O2", "-fno-pic", "-fno-pie", "-c", external_source, "-o", external_object], log)
     for name, kind, path in (
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
         ("ir", b"I", ROOT / "tests/rv64.ir"),
@@ -279,6 +284,7 @@ def fuzz(clang, cli, host_view, report, runs):
         ("memory_alignment", b"I", ROOT / "tests/memory_alignment.ir"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),
+        ("external-elf", b"E", external_object),
     ):
         (corpus / name).write_bytes(kind + path.read_bytes())
     (corpus / "runtime-bytes").write_bytes(b"Babcdef")
@@ -376,6 +382,7 @@ def run(args, report):
     print("Running unit tests and target regressions", flush=True)
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "%p.profraw")}
     env["CCX_MACHO_CLANG"] = clang
+    env["CCX_TEST_CLANG"] = clang
     if runner:
         env["QEMU_RISCV64"] = runner[0]
     if args.aarch64_runner:
@@ -390,6 +397,7 @@ def run(args, report):
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
+    command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
     native = report / "reference"
     rv = report / "rv64"
     command([clang, *WARNINGS, "tests/compile.c", "-o", native], report / "compile.log")
@@ -406,6 +414,7 @@ def run(args, report):
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate], log, env)
+        command(["sh", "tests/elf_interop.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
 
