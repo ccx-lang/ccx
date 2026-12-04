@@ -118,9 +118,12 @@ if [ -z "$external_clang" ] && [ "$(uname -s)" = Darwin ]; then
     external_clang=$(xcrun --find clang)
 fi
 if [ -n "$external_clang" ]; then
-    "$external_clang" -target "$arch"-apple-macos11.0 -O0 -c tests/macho_reference.c -o "$tmp/reference.o"
+    # Darwin Clang guards coerced aggregate temporaries; the built-in linker imports no stack guard.
+    "$external_clang" -target "$arch"-apple-macos11.0 -O0 -fno-stack-protector -c tests/macho_reference.c \
+        -o "$tmp/reference.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/reference.o" -o "$tmp/abi_native"
-    "$external_clang" -target "$arch"-apple-macos11.0 -O2 -c tests/macho_reference.c -o "$tmp/optimized.o"
+    "$external_clang" -target "$arch"-apple-macos11.0 -O2 -fno-stack-protector -c tests/macho_reference.c \
+        -o "$tmp/optimized.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/optimized.o" -o "$tmp/abi_optimized"
     cat > "$tmp/external.c" <<'SOURCE'
 extern int provided(int);

@@ -278,8 +278,12 @@ static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, 
                        (t->aggregate_stack || t->packed_arguments);
     *reg += place.registers;
     if (t->packed_arguments && !place.registers) {
-        unsigned size = place.stack_copy ? b.size : packed_scalar_size(type, narrow);
-        *stack = align_up(*stack, place.stack_copy ? b.alignment : size);
+        /* Darwin packs scalars at their natural size, but a small aggregate keeps
+           whole 8-byte stack words, aligned to at least 8 bytes. */
+        unsigned alignment = !place.stack_copy ? packed_scalar_size(type, narrow)
+                           : b.alignment > 8 ? b.alignment : 8;
+        unsigned size = place.stack_copy ? align_up(b.size, alignment) : alignment;
+        *stack = align_up(*stack, alignment);
         place.stack = *stack;
         *stack += size;
     } else {
@@ -341,14 +345,14 @@ impl Emitter {
         return layout;
     }
 
-    void copy_argument(const types::Value *arg, types::Byval b, unsigned dest, int pad)
+    void copy_argument(const types::Value *arg, types::Byval b, unsigned dest)
     {
         source::Location loc = arg->loc;
         unsigned src = self->target->scratch[0], val = self->target->scratch[1];
         unsigned address = self->target->scratch[2];
         unsigned i;
         self->read_value(arg, src);
-        if (pad && !byval_indirect(self->target, b) && b.size % 8) {
+        if (!byval_indirect(self->target, b) && b.size % 8) {
             self->literal(loc, val, 0);
             self->stack_store(loc, val, dest + b.size / 8 * 8, 0);
         }
@@ -445,7 +449,7 @@ impl Emitter {
             ArgumentPlacement place = layout.arg[a];
             unsigned i;
             if (b.size) {
-                self->copy_argument(&op->args[a], b, layout.copies[a], !target->packed_arguments || !place.stack_copy);
+                self->copy_argument(&op->args[a], b, layout.copies[a]);
                 if (place.stack_copy)
                     continue;
             }
@@ -501,7 +505,7 @@ impl Emitter {
                 self->stack_load(op->loc, t->result, self->return_slot);
         } else {
             unsigned i;
-            self->copy_argument(&op->args[0], layout, self->return_slot, 1);
+            self->copy_argument(&op->args[0], layout, self->return_slot);
             for (i = 0; i < align_up(layout.size, 8) / 8; ++i)
                 self->stack_load(op->loc, result_register(t, op->loc, i), self->return_slot + i * 8);
         }

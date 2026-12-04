@@ -125,7 +125,7 @@ Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序
 
 目标描述用 `elf` 或 `macho` 声明对象格式。`macho` 记录 CPU 类型、子类型和部署版本。`rules.from 目标ID;` 从仓库的 `targets/` 读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
-`--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数使用自然宽度和对齐。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、紧凑栈参数、间接调用及聚合返回。[对象与 ABI 回归](tests/macho.sh)
+`--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数中，标量使用自然宽度和对齐。不超过 16 字节的聚合在栈上占用完整的 8 字节字，起点按 8 字节和自身对齐中的较大者对齐，大小向上取整到 8 的倍数。更大的聚合改传调用方副本的地址，该地址按 8 字节标量落栈。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、标量与小聚合混排的紧凑栈参数、寄存器不足时整体落栈的聚合、间接调用及聚合返回。CCX 与 Clang 对象互为调用方和被调用方。[对象与 ABI 回归](tests/macho.sh)
 
 macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的 Mach-O。对象记录目标描述及共享规则的摘要，链接时校验兼容性。跨对象函数、全局数据、BSS 和带加数的指针重定位由内置链接器解析。目标包的 `libsystem` 声明提供动态导入名单。链接器生成调用桩、装载时绑定与重定位、确定性 UUID 和 SHA-256 ad hoc 签名。[Mach-O 后端](src/macho.ccx) · [对象与运行回归](tests/macho.sh)
 
