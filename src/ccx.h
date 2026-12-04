@@ -252,6 +252,9 @@ void name(Parser *p, char out[NAME_SIZE]);
 int64_t number(Parser *p);
 uint64_t unsigned_number(Parser *p);
 uint64_t c_number(Parser *p, int *is_unsigned, int *is_long);
+uint64_t preprocessor_number(Parser *p, int *is_unsigned);
+unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, Location loc);
+int c_character_constant(Parser *p, int signed_char);
 unsigned bounded(Parser *p, unsigned max);
 
 void target_parse(Target *t, Parser *p);

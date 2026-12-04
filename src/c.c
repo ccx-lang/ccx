@@ -937,72 +937,6 @@ static int64_t signed_bits(uint64_t n)
     return n <= INT64_MAX ? (int64_t)n : -1 - (int64_t)(UINT64_MAX - n);
 }
 
-static int hex_digit(unsigned char c)
-{
-    if (c >= '0' && c <= '9')
-        return c - '0';
-    if (c >= 'A' && c <= 'F')
-        return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f')
-        return c - 'a' + 10;
-    return -1;
-}
-
-static unsigned literal_byte(const unsigned char **input, const unsigned char *end, Location loc)
-{
-    const unsigned char *s = *input;
-    unsigned value;
-    if (s == end)
-        fail(loc, "missing character in literal", NULL);
-    value = *s++;
-    if (value == '\\') {
-        const char escapes[] = "abfnrtv\\'\"?";
-        const unsigned char values[] = "\a\b\f\n\r\t\v\\'\"?";
-        const char *e;
-        if (s == end)
-            fail(loc, "incomplete escape sequence", NULL);
-        e = strchr(escapes, *s);
-        if (e) {
-            value = values[e - escapes];
-            s++;
-        } else if (*s == 'x') {
-            int d;
-            ++s;
-            value = 0;
-            if (s == end || hex_digit(*s) < 0)
-                fail(loc, "hexadecimal escape requires digits", NULL);
-            while (s != end && (d = hex_digit(*s)) >= 0) {
-                value = value * 16 + (unsigned)d;
-                if (value > 255)
-                    fail(loc, "escape exceeds byte range", NULL);
-                s++;
-            }
-        } else if (*s >= '0' && *s <= '7') {
-            unsigned n = 0;
-            value = 0;
-            while (s != end && n++ < 3 && *s >= '0' && *s <= '7')
-                value = value * 8 + (unsigned)(*s++ - '0');
-            if (value > 255)
-                fail(loc, "escape exceeds byte range", NULL);
-        } else {
-            fail(loc, "unsupported escape sequence", NULL);
-        }
-    }
-    *input = s;
-    return value;
-}
-
-static int character_constant(Parser *p)
-{
-    const unsigned char *s = (const unsigned char *)p->token_start + 1;
-    const unsigned char *end = s + p->token_size - 2;
-    unsigned value = literal_byte(&s, end, p->loc);
-    if (s != end)
-        fail(p->loc, "multi-byte character constants are not supported", NULL);
-    next(p);
-    return (int)value;
-}
-
 static unsigned char *string_bytes(Parser *p, unsigned *length)
 {
     Location loc = p->loc;
@@ -1018,7 +952,7 @@ static unsigned char *string_bytes(Parser *p, unsigned *length)
                 capacity = capacity ? capacity * 2 : 32;
                 data = host_resize(data, capacity);
             }
-            data[size++] = (unsigned char)literal_byte(&s, end, p->loc);
+            data[size++] = (unsigned char)c_literal_byte(&s, end, p->loc);
         }
         next(p);
     } while (!strcmp(p->text, "\""));
@@ -1189,7 +1123,7 @@ static Expr constant_unary(Frontend *c)
     } else if (take(p, "sizeof")) {
         result = size_of(c, loc);
     } else if (p->text[0] == '\'') {
-        result = rvalue(scalar(c, C_INT), integer(loc, character_constant(p)));
+        result = rvalue(scalar(c, C_INT), integer(loc, c_character_constant(p, (int)c->target->char_signed)));
     } else if (p->text[0] >= '0' && p->text[0] <= '9') {
         result = integer_literal(c);
     } else {
@@ -1334,7 +1268,7 @@ static Expr primary(Frontend *c)
     if (p->text[0] >= '0' && p->text[0] <= '9')
         return integer_literal(c);
     if (p->text[0] == '\'')
-        return rvalue(scalar(c, C_INT), integer(loc, character_constant(p)));
+        return rvalue(scalar(c, C_INT), integer(loc, c_character_constant(p, (int)c->target->char_signed)));
     if (is(c, "\""))
         return string_literal(c);
     fail(loc, "expected C expression", p->text);

@@ -122,6 +122,7 @@ def fuzz(clang, cli, report, runs):
         ("byval", b"C", ROOT / "tests/byval.c"),
         ("aggregate-returns", b"C", ROOT / "tests/aggregate_returns.c"),
         ("macros", b"C", ROOT / "tests/macros.c"),
+        ("pp-condition", b"C", ROOT / "tests/pp_condition.c"),
         ("control", b"C", ROOT / "tests/noreturn.c"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),

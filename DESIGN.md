@@ -208,7 +208,7 @@ make check
 
 可执行入口支持 `main() -> i32` 和 `main(i32, ptr) -> i32`。RV64 在带参数的入口通过目标包规则从初始栈加载 `argc` 和 `argv`，再跳转到 `main`，返回后由启动代码退出。[RISC-V Linux 启动代码](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/start.S)
 
-预处理支持对象式宏、定参函数式宏、续行、注释、头文件保护及简单条件。定参宏支持参数展开、`#` 字符串化和 `##` 拼接。`<stdint.h>` 用这套机制定义 LP64 的 `INT64_C` 和 `UINT64_C`。引号包含先查当前文件所在目录，再按 `-I` 顺序查找。尖括号包含按显式的 `-I` 顺序查找。文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
+预处理支持对象式宏、定参函数式宏、续行、注释、头文件保护及条件整数表达式。定参宏支持参数展开、`#` 字符串化和 `##` 拼接。`<stdint.h>` 用这套机制定义 LP64 的 `INT64_C` 和 `UINT64_C`。引号包含先查当前文件所在目录，再按 `-I` 顺序查找。尖括号包含按显式的 `-I` 顺序查找。文件作用域的 C 对象使用 `.data`、`.rodata` 或 `.bss`，可以用 `extern` 跨翻译单元引用。文本 IR 用 `global @count data 4, 4 = {42};` 声明大小、对齐和初始字节，用 `%p = addr @count` 取地址。RV64 对象用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I` 成对重定位，链接器核对低位引用的局部锚点，再计算相对位移。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#pc-relative-symbol-addresses)
 
 C 支持单层括号式函数指针声明，例如 `int (*callback)(int)`。普通字段、局部变量和参数可保存回调，调用按声明检查实参和返回类型。结构体回调字段使用普通 C 间接调用，成员方法调用继续传递显式声明的接收者。跨对象引用的函数可通过 `addr` 取地址。文本 IR 的 `%r = icall i32 %callback(i32 41)` 显式记录参数类型，RV64 目标包将其编码为带返回地址的间接跳转。
 
@@ -238,7 +238,7 @@ RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退�
 
 静态指针初始值可以引用字符串、静态对象的直接地址、数组首元素或函数。文本 IR 用 `reloc @table, 0, @name;` 表示在对象中写入符号地址。RV64 目标包声明绝对重定位类型，ELF 对象用 `.rela.data` 和 `.rela.rodata` 保留这些引用，链接时检查范围、重叠和未定义符号。当前支持零加数的直接符号地址。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
 
-预处理仍需补齐跨逻辑行的宏调用、变参宏、递归宏的完整重扫规则和通用条件表达式。变长数组和带加数的静态地址表达式也待实现。
+`#if` 和 `#elif` 在宏展开后按 64 位预处理整数求值，支持 `defined`、逻辑短路和条件运算。预处理仍需补齐跨逻辑行的宏调用、变参宏和递归宏的完整重扫规则。变长数组和带加数的静态地址表达式也待实现。
 
 | 里程碑 | 成果和验收 |
 | --- | --- |

@@ -634,6 +634,23 @@ if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; th
 fi
 grep -q 'unterminated macro invocation' "$tmp/error"
 test ! -e "$tmp/rejected"
+"$ccx" --emit=exe tests/pp_condition.c -o "$tmp/pp_condition"
+printf '#if 1 / 0\n#endif\n' > "$tmp/bad_condition.c"
+if "$ccx" --emit=obj "$tmp/bad_condition.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'division by zero in preprocessor condition' "$tmp/error"
+printf '#if defined()\n#endif\n' > "$tmp/bad_condition.c"
+if "$ccx" --emit=obj "$tmp/bad_condition.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'defined requires a macro identifier' "$tmp/error"
+printf '#if 1 << 64\n#endif\n' > "$tmp/bad_condition.c"
+if "$ccx" --emit=obj "$tmp/bad_condition.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'invalid shift count in preprocessor condition' "$tmp/error"
+test ! -e "$tmp/rejected"
 "$ccx" -Iruntime/include -Isrc --emit=obj tests/parser_bootstrap.c -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
@@ -789,6 +806,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/parser_bootstrap"
     run_target "$tmp/runtime_bootstrap"
     run_target "$tmp/macros"
+    run_target "$tmp/pp_condition"
     run_target "$tmp/main_args"
     run_target "$tmp/manifest_override"
     run_target "$tmp/main_args_linked"

@@ -207,20 +207,24 @@ int64_t number(Parser *p)
     return (int64_t)value;
 }
 
-uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
+static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
 {
     char *end = p->text + strlen(p->text);
     unsigned base = p->text[0] == '0' ? 8 : 10;
     const char *s = p->text;
     uint64_t value;
+    unsigned long_suffixes = 0;
     *is_unsigned = 0;
     *is_long = 0;
     while (end > p->text && strchr("uUlL", end[-1])) {
         char suffix = *--end;
         if ((suffix == 'u' || suffix == 'U') && !*is_unsigned)
             *is_unsigned = 1;
-        else if ((suffix == 'l' || suffix == 'L') && !*is_long)
+        else if ((suffix == 'l' || suffix == 'L') &&
+                 (!long_suffixes || (widest && long_suffixes == 1 && end[1] == suffix))) {
+            ++long_suffixes;
             *is_long = 1;
+        }
         else
             fail(p->loc, "unsupported integer suffix", p->text);
     }
@@ -231,7 +235,7 @@ uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
     }
     value = digits(s, base, UINT64_MAX, p);
     if (!*is_unsigned && base != 10 &&
-        (value > INT64_MAX || (!*is_long && value > INT32_MAX && value <= UINT32_MAX)))
+        (value > INT64_MAX || (!widest && !*is_long && value > INT32_MAX && value <= UINT32_MAX)))
         *is_unsigned = 1;
     if (!*is_unsigned && value > INT64_MAX)
         fail(p->loc, "signed integer literal is out of range", p->text);
@@ -239,6 +243,83 @@ uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
         *is_long = 1;
     next(p);
     return value;
+}
+
+uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
+{
+    return c_integer(p, is_unsigned, is_long, 0);
+}
+
+uint64_t preprocessor_number(Parser *p, int *is_unsigned)
+{
+    int wide;
+    return c_integer(p, is_unsigned, &wide, 1);
+}
+
+static int hex_digit(unsigned char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, Location loc)
+{
+    const unsigned char *s = *input;
+    unsigned value;
+    if (s == end)
+        fail(loc, "missing character in literal", NULL);
+    value = *s++;
+    if (value == '\\') {
+        const char escapes[] = "abfnrtv\\'\"?";
+        const unsigned char values[] = "\a\b\f\n\r\t\v\\'\"?";
+        const char *e;
+        if (s == end)
+            fail(loc, "incomplete escape sequence", NULL);
+        e = strchr(escapes, *s);
+        if (e) {
+            value = values[e - escapes];
+            s++;
+        } else if (*s == 'x') {
+            int d;
+            ++s;
+            value = 0;
+            if (s == end || hex_digit(*s) < 0)
+                fail(loc, "hexadecimal escape requires digits", NULL);
+            while (s != end && (d = hex_digit(*s)) >= 0) {
+                value = value * 16 + (unsigned)d;
+                if (value > 255)
+                    fail(loc, "escape exceeds byte range", NULL);
+                s++;
+            }
+        } else if (*s >= '0' && *s <= '7') {
+            unsigned n = 0;
+            value = 0;
+            while (s != end && n++ < 3 && *s >= '0' && *s <= '7')
+                value = value * 8 + (unsigned)(*s++ - '0');
+            if (value > 255)
+                fail(loc, "escape exceeds byte range", NULL);
+        } else {
+            fail(loc, "unsupported escape sequence", NULL);
+        }
+    }
+    *input = s;
+    return value;
+}
+
+int c_character_constant(Parser *p, int signed_char)
+{
+    const unsigned char *s = (const unsigned char *)p->token_start + 1;
+    const unsigned char *end = s + p->token_size - 2;
+    unsigned value = c_literal_byte(&s, end, p->loc);
+    if (s != end)
+        fail(p->loc, "multi-byte character constants are not supported", NULL);
+    next(p);
+    return signed_char && value >= 128 ? (int)value - 256 : (int)value;
 }
 
 unsigned bounded(Parser *p, unsigned max)

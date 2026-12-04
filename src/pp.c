@@ -32,6 +32,7 @@ typedef struct {
     Buffer text;
     unsigned line_capacity;
     unsigned macros;
+    int signed_char;
     Macro macro[MAX_MACROS];
 } Preprocessor;
 
@@ -479,52 +480,238 @@ static Macro *macro_argument(Preprocessor *p, const char *arg, Location loc)
     return lookup(p, arg, (size_t)(end - arg));
 }
 
-static int simple_if(Preprocessor *p, const char *arg, Location loc)
+typedef struct {
+    uint64_t bits;
+    int unsigned_value;
+} ConditionValue;
+
+static void expand_defined(Preprocessor *p, Buffer *out, const char *s, Location loc)
 {
-    unsigned depth = 0;
-    int negate = 0;
-    for (;;) {
-        const char *end;
-        Macro *m;
-        arg = space(arg);
-        while (*arg == '!' && arg[1] != '=') {
-            negate = !negate;
-            arg = space(arg + 1);
-        }
-        if (arg[0] == '0' && !*space(arg + 1))
-            return negate;
-        if (arg[0] == '1' && !*space(arg + 1))
-            return !negate;
-        if (!letter(*arg))
-            break;
-        end = word(arg);
-        if (end - arg == 7 && !memcmp(arg, "defined", 7)) {
+    while (*s) {
+        const char *end = token_end(s);
+        if (end - s == 7 && !memcmp(s, "defined", 7)) {
             const char *name = space(end);
             int parens = *name == '(';
+            int exists;
             if (parens)
                 name = space(name + 1);
+            if (!letter(*name))
+                fail(loc, "defined requires a macro identifier", NULL);
             end = word(name);
-            if (letter(*name)) {
-                const char *tail = space(end);
-                if (parens && *tail == ')')
-                    tail = space(tail + 1);
-                else if (parens)
-                    break;
-                if (!*tail)
-                    return (lookup(p, name, (size_t)(end - name)) != NULL) ^ negate;
+            exists = lookup(p, name, (size_t)(end - name)) != NULL;
+            if (parens) {
+                end = space(end);
+                if (*end++ != ')')
+                    fail(loc, "expected ')' after defined operand", NULL);
             }
-            break;
+            emit(out, exists ? " 1 " : " 0 ", 3, loc);
+        } else {
+            emit(out, s, (size_t)(end - s), loc);
         }
-        if (*space(end))
-            break;
-        m = lookup(p, arg, (size_t)(end - arg));
-        if (!m || m->function_like)
-            return negate;
-        if (++depth == MAX_DEPTH)
-            fail(loc, "cyclic macro in preprocessor condition", arg);
-        arg = m->body;
+        s = end;
     }
-    fail(loc, "unsupported preprocessor condition", arg);
+}
+
+static int condition_precedence(const char *op)
+{
+    if (!strcmp(op, "||")) return 1;
+    if (!strcmp(op, "&&")) return 2;
+    if (!strcmp(op, "|")) return 3;
+    if (!strcmp(op, "^")) return 4;
+    if (!strcmp(op, "&")) return 5;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
+    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">="))
+        return 7;
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
+    if (!strcmp(op, "+") || !strcmp(op, "-")) return 9;
+    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 10;
+    return 0;
+}
+
+static int64_t condition_signed(uint64_t bits)
+{
+    return bits <= INT64_MAX ? (int64_t)bits : -1 - (int64_t)(UINT64_MAX - bits);
+}
+
+static uint64_t condition_math(char op, uint64_t a, uint64_t b, int uns, Location loc)
+{
+    const uint64_t sign = UINT64_C(1) << 63;
+    if (op == '+') {
+        uint64_t sum = a + b;
+        if (!uns && !((a ^ b) & sign) && ((a ^ sum) & sign))
+            fail(loc, "signed overflow in preprocessor condition", NULL);
+        return sum;
+    }
+    if (op == '-') {
+        uint64_t difference = a - b;
+        if (!uns && ((a ^ b) & sign) && ((a ^ difference) & sign))
+            fail(loc, "signed overflow in preprocessor condition", NULL);
+        return difference;
+    }
+    if (op == '*') {
+        if (!uns) {
+            uint64_t magnitude_a = a & sign ? UINT64_C(0) - a : a;
+            uint64_t magnitude_b = b & sign ? UINT64_C(0) - b : b;
+            uint64_t max = (a ^ b) & sign ? sign : sign - 1;
+            if (magnitude_b && magnitude_a > max / magnitude_b)
+                fail(loc, "signed overflow in preprocessor condition", NULL);
+        }
+        return a * b;
+    }
+    if (!b)
+        fail(loc, "division by zero in preprocessor condition", NULL);
+    if (uns)
+        return op == '/' ? a / b : a % b;
+    if (a == sign && b == UINT64_MAX)
+        fail(loc, "signed overflow in preprocessor condition", NULL);
+    return op == '/' ? (uint64_t)(condition_signed(a) / condition_signed(b)) :
+                       (uint64_t)(condition_signed(a) % condition_signed(b));
+}
+
+static uint64_t condition_shift(char op, uint64_t a, uint64_t b, int uns, Location loc)
+{
+    if (b >= 64)
+        fail(loc, "invalid shift count in preprocessor condition", NULL);
+    if (op == '<') {
+        if (!uns && a > ((uint64_t)INT64_MAX >> b))
+            fail(loc, "invalid signed shift in preprocessor condition", NULL);
+        return a << b;
+    }
+    if (!uns && b && a > INT64_MAX)
+        return (a >> b) | (UINT64_MAX << (64 - b));
+    return a >> b;
+}
+
+static ConditionValue condition_binary(ConditionValue left, ConditionValue right, int binding,
+                                       const char *op, int evaluate, Location loc)
+{
+    uint64_t a = left.bits, b = right.bits;
+    int uns = left.unsigned_value || right.unsigned_value;
+    ConditionValue result = {0, binding == 8 ? left.unsigned_value : uns};
+    if (binding <= 2 || binding == 6 || binding == 7)
+        result.unsigned_value = 0;
+    if (!evaluate)
+        return result;
+    switch (binding) {
+    case 1: result.bits = a || b; break;
+    case 2: result.bits = a && b; break;
+    case 3: result.bits = a | b; break;
+    case 4: result.bits = a ^ b; break;
+    case 5: result.bits = a & b; break;
+    case 6: result.bits = *op == '=' ? a == b : a != b; break;
+    case 7: {
+        int less, greater;
+        if (uns) {
+            less = a < b;
+            greater = a > b;
+        } else {
+            less = condition_signed(a) < condition_signed(b);
+            greater = condition_signed(a) > condition_signed(b);
+        }
+        result.bits = *op == '<' ? less : greater;
+        if (op[1] == '=' && a == b)
+            result.bits = 1;
+        break;
+    }
+    case 8:
+        result.bits = condition_shift(*op, a, b, left.unsigned_value, loc);
+        break;
+    default:
+        result.bits = condition_math(*op, a, b, uns, loc);
+        break;
+    }
+    return result;
+}
+
+static ConditionValue condition_expression(Parser *p, int signed_char, int evaluate, unsigned depth);
+
+static ConditionValue condition_unary(Parser *p, int signed_char, int evaluate, unsigned depth)
+{
+    Location loc = p->loc;
+    ConditionValue result = {0};
+    if (depth == MAX_DEPTH)
+        fail(loc, "preprocessor condition is too deeply nested", NULL);
+    if (take(p, "(")) {
+        result = condition_expression(p, signed_char, evaluate, depth + 1);
+        expect(p, ")");
+    } else if (p->text[0] && strchr("!+-~", p->text[0]) && !p->text[1]) {
+        char op = p->text[0];
+        next(p);
+        result = condition_unary(p, signed_char, evaluate, depth + 1);
+        if (op == '!') {
+            result.bits = !result.bits;
+            result.unsigned_value = 0;
+        } else if (op == '~') {
+            result.bits = ~result.bits;
+        } else if (op == '-' && evaluate) {
+            result.bits = condition_math('-', 0, result.bits, result.unsigned_value, loc);
+        }
+    } else if (p->text[0] == '\'') {
+        result.bits = (uint64_t)c_character_constant(p, signed_char);
+    } else if (digit(p->text[0])) {
+        result.bits = preprocessor_number(p, &result.unsigned_value);
+    } else if (letter(p->text[0])) {
+        next(p);
+    } else {
+        fail(loc, "expected a preprocessor condition operand", p->text);
+    }
+    return result;
+}
+
+static ConditionValue condition_chain(Parser *p, int signed_char, int evaluate,
+                                      unsigned depth, int minimum)
+{
+    ConditionValue left = condition_unary(p, signed_char, evaluate, depth);
+    int binding;
+    while ((binding = condition_precedence(p->text)) >= minimum) {
+        ConditionValue right;
+        Location loc = p->loc;
+        char op[3];
+        int take_right = evaluate;
+        strcpy(op, p->text);
+        if ((binding == 1 && left.bits) || (binding == 2 && !left.bits))
+            take_right = 0;
+        next(p);
+        right = condition_chain(p, signed_char, take_right, depth + 1, binding + 1);
+        left = condition_binary(left, right, binding, op, evaluate, loc);
+    }
+    return left;
+}
+
+static ConditionValue condition_expression(Parser *p, int signed_char, int evaluate, unsigned depth)
+{
+    ConditionValue result = condition_chain(p, signed_char, evaluate, depth, 1);
+    if (take(p, "?")) {
+        ConditionValue yes = condition_expression(p, signed_char, evaluate && result.bits != 0, depth + 1);
+        ConditionValue no;
+        expect(p, ":");
+        no = condition_expression(p, signed_char, evaluate && !result.bits, depth + 1);
+        result.bits = result.bits ? yes.bits : no.bits;
+        result.unsigned_value = yes.unsigned_value || no.unsigned_value;
+    }
+    return result;
+}
+
+static int evaluate_if(Preprocessor *p, const char *arg, Location loc)
+{
+    Buffer prepared = {0}, expanded = {0};
+    SourceLine line = {loc.path, loc.line};
+    CSource source = {0};
+    Input input;
+    Parser parser;
+    ConditionValue result;
+    expand_defined(p, &prepared, arg, loc);
+    input = (Input){prepared.text ? prepared.text : "", NULL};
+    expand(p, &expanded, &input, loc, 0);
+    source.text = expanded.text ? expanded.text : (char *)"";
+    source.lines = &line;
+    source.line_count = 1;
+    c_parser_init(&parser, loc.path, &source);
+    result = condition_expression(&parser, p->signed_char, 1, 0);
+    expect(&parser, "");
+    host_resize(expanded.text, 0);
+    host_resize(prepared.text, 0);
+    return result.bits != 0;
 }
 
 static void process_file(Preprocessor *p, const char *path, char *source, unsigned depth);
@@ -604,7 +791,7 @@ static int directive(Preprocessor *p, const char *line, Location loc, unsigned d
             fail(loc, "too many nested preprocessor conditionals", NULL);
         if (active) {
             if (!strcmp(command, "if"))
-                yes = simple_if(p, arg, loc);
+                yes = evaluate_if(p, arg, loc);
             else
                 yes = (macro_argument(p, arg, loc) != NULL) ^ !strcmp(command, "ifndef");
         }
@@ -630,7 +817,7 @@ static int directive(Preprocessor *p, const char *line, Location loc, unsigned d
                 fail(loc, "unexpected tokens after #else", arg);
             top->saw_else = 1;
         }
-        yes = top->parent && !top->matched && (top->saw_else || simple_if(p, arg, loc));
+        yes = top->parent && !top->matched && (top->saw_else || evaluate_if(p, arg, loc));
         top->matched |= yes;
         return yes;
     }
@@ -697,6 +884,7 @@ void c_preprocess(CSource *s, const char *path, const char *const *directories, 
     p->directories = directories;
     p->directory_count = count;
     if (target) {
+        p->signed_char = (int)target->char_signed;
         for (i = 0; i < target->define_count; ++i) {
             char definition[2 * NAME_SIZE];
             strcpy(definition, target->define_names[i]);
