@@ -267,11 +267,11 @@ ccx build bootstrap.manifest
 
 模块成员函数可省略接收者参数，在体内通过 `self` 访问对象。尾置 `const` 对应指向只读对象的接收者。可运行 [两模块示例](tests/modules/build.ccx) 验证这条路径，后续迁移与自举验收见 [自身迭代计划](EVOLUTION.md)。
 
-目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。设置 `entry` 时，构建从该模块发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。
+目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。构建从 `entry` 指定的模块和 `link` 指定的链接根发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。
 
 ## 开发门禁
 
-`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成词法分析、目标描述、IR、机器码和 ELF 后端等模块的宿主 C。这些模块从共享模块导入类型和 C ABI 声明。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。默认 Linux 自举清单直接读取词法分析模块。[字节操作模块](runtime/bytes.ccx)
+`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成编译器前端、目标描述、IR、机器码、ELF 和构建驱动等模块的宿主 C。这些模块从共享模块导入类型和 C ABI 声明。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。默认 Linux 自举清单直接读取词法分析模块。[字节操作模块](runtime/bytes.ccx)
 
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov` 和 `llvm-profdata` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
 

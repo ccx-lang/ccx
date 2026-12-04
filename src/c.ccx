@@ -1,6 +1,8 @@
-#include "ccx.h"
+module ccx.c;
 
-#include <string.h>
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
 
 enum { C_TYPES = 512, C_RECORDS = 128, C_MEMBERS = 64, C_LOCALS = 512 };
 typedef enum {
@@ -17,58 +19,58 @@ typedef struct {
 } CTypeInfo;
 
 typedef struct {
-    char name[NAME_SIZE];
+    char name[types::NAME_SIZE];
     CType type;
     unsigned offset;
     int method;
 } Member;
 
 typedef struct {
-    char name[NAME_SIZE];
+    char name[types::NAME_SIZE];
     unsigned count, size, alignment;
     int complete, is_union, exported, public_layout;
-    const SourceModule *owner;
+    const types::SourceModule *owner;
     Member members[C_MEMBERS];
 } Record;
 
 typedef struct {
     CType result;
     unsigned argc;
-    CType args[MAX_ARGS];
+    CType args[types::MAX_ARGS];
 } Prototype;
 
 typedef struct {
-    char name[NAME_SIZE];
+    char name[types::NAME_SIZE];
     CType type;
 } Parameter;
 
 typedef struct {
     Prototype type;
-    Parameter params[MAX_ARGS];
+    Parameter params[types::MAX_ARGS];
 } Declarator;
 
 typedef struct {
     CType type;
-    Value value;
+    types::Value value;
     int lvalue;
 } Expr;
 
 enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2 };
 
 typedef struct {
-    char name[NAME_SIZE];
+    char name[types::NAME_SIZE];
     Expr object;
     int alias, global_index;
 } Local;
 
 typedef struct {
-    const SourceModule *module;
+    const types::SourceModule *module;
     Local name;
 } ExportedName;
 
 typedef struct {
-    const SourceModule *module;
-    char name[NAME_SIZE];
+    const types::SourceModule *module;
+    char name[types::NAME_SIZE];
     int exported;
 } ForeignName;
 
@@ -78,49 +80,49 @@ typedef struct {
 } Loop;
 
 typedef struct {
-    int64_t value;
+    types::int64_t value;
     unsigned block;
 } Case;
 
 typedef struct {
-    Location loc;
-    char name[NAME_SIZE];
+    source::Location loc;
+    char name[types::NAME_SIZE];
     unsigned block;
     int defined;
 } Label;
 
 typedef struct {
-    Case labels[MAX_BLOCKS];
+    Case labels[types::MAX_BLOCKS];
     unsigned count;
     CType type;
     int fallback;
 } Switch;
 
 typedef struct {
-    Parser *p;
-    Module *module;
-    const Target *target;
-    SourceModule *unit;
-    const SourceModule *entry;
+    types::Parser *p;
+    types::Module *module;
+    const types::Target *target;
+    types::SourceModule *unit;
+    const types::SourceModule *entry;
     int exporting;
-    unsigned char function_exports[MAX_FUNCS], global_exports[MAX_GLOBALS], enum_exports[C_RECORDS];
+    unsigned char function_exports[types::MAX_FUNCS], global_exports[types::MAX_GLOBALS], enum_exports[C_RECORDS];
     ExportedName *exports;
     ForeignName *foreign;
     unsigned export_count, foreign_count;
     CTypeInfo types[C_TYPES];
     unsigned type_count, record_count;
     Record records[C_RECORDS];
-    char enums[C_RECORDS][NAME_SIZE];
+    char enums[C_RECORDS][types::NAME_SIZE];
     unsigned enum_count, constant_depth;
-    Prototype prototypes[MAX_FUNCS];
+    Prototype prototypes[types::MAX_FUNCS];
     Prototype function_types[C_TYPES];
     unsigned function_type_count;
-    CType global_types[MAX_GLOBALS];
+    CType global_types[types::MAX_GLOBALS];
     Local locals[C_LOCALS];
     unsigned local_count;
-    Label labels[MAX_BLOCKS];
+    Label labels[types::MAX_BLOCKS];
     unsigned label_count;
-    Function *fn;
+    types::Function *fn;
     Prototype *proto;
     Loop *loop;
     Switch *selection;
@@ -130,59 +132,59 @@ typedef struct {
 
 static int is(Frontend *c, const char *token)
 {
-    return !strcmp(c->p->text, token);
+    return !abi::strcmp(c->p->text, token);
 }
 
 static const Local *ordinary(Frontend *c, const char *id)
 {
     unsigned i = c->local_count;
     while (i--)
-        if (!strcmp(c->locals[i].name, id))
+        if (!abi::strcmp(c->locals[i].name, id))
             return &c->locals[i];
-    return NULL;
+    return 0;
 }
 
-static const SourceModule *read_name(Frontend *c, Parser *p, char id[NAME_SIZE])
+static const types::SourceModule *read_name(Frontend *c, types::Parser *p, char id[types::NAME_SIZE])
 {
     unsigned i;
-    Location loc = p->loc;
-    name(p, id);
-    if (!c->unit || !take(p, "::"))
-        return NULL;
+    source::Location loc = p->loc;
+    abi::name(p, id);
+    if (!c->unit || !abi::take(p, "::"))
+        return 0;
     for (i = 0; i < c->unit->import_count; ++i) {
-        const SourceImport *import = &c->unit->imports[i];
-        if (!strcmp(id, import->alias)) {
-            name(p, id);
+        const types::SourceImport *import = &c->unit->imports[i];
+        if (!abi::strcmp(id, import->alias)) {
+            abi::name(p, id);
             return import->module;
         }
     }
-    fail(loc, "unknown module import alias", id);
+    abi::fail(loc, "unknown module import alias", id);
 }
 
-static void scoped_symbol(char out[NAME_SIZE], const SourceModule *unit, const char *id, Location loc)
+static void scoped_symbol(char out[types::NAME_SIZE], const types::SourceModule *unit, const char *id, source::Location loc)
 {
     if (!unit) {
-        strcpy(out, id);
+        abi::strcpy(out, id);
         return;
     }
-    if (sizeof "ccx.module." + strlen(unit->name) + 1 + strlen(id) > NAME_SIZE)
-        fail(loc, "qualified module symbol exceeds length limit", id);
-    strcpy(out, "ccx.module.");
-    strcat(out, unit->name);
-    strcat(out, ".");
-    strcat(out, id);
+    if (sizeof "ccx.module." + abi::strlen(unit->name) + 1 + abi::strlen(id) > types::NAME_SIZE)
+        abi::fail(loc, "qualified module symbol exceeds length limit", id);
+    abi::strcpy(out, "ccx.module.");
+    abi::strcat(out, unit->name);
+    abi::strcat(out, ".");
+    abi::strcat(out, id);
 }
 
-static ForeignName *foreign_name(Frontend *c, const SourceModule *unit, const char *id)
+static ForeignName *foreign_name(Frontend *c, const types::SourceModule *unit, const char *id)
 {
     unsigned i;
     for (i = 0; i < c->foreign_count; ++i)
-        if (c->foreign[i].module == unit && !strcmp(c->foreign[i].name, id))
+        if (c->foreign[i].module == unit && !abi::strcmp(c->foreign[i].name, id))
             return &c->foreign[i];
-    return NULL;
+    return 0;
 }
 
-static int accessible_symbol(Frontend *c, const SourceModule *imported, const char *id, int exported)
+static int accessible_symbol(Frontend *c, const types::SourceModule *imported, const char *id, int exported)
 {
     const ForeignName *binding;
     if (!imported)
@@ -191,95 +193,95 @@ static int accessible_symbol(Frontend *c, const SourceModule *imported, const ch
     return binding ? binding->exported : exported;
 }
 
-static void add_foreign_name(Frontend *c, const char *id, Location loc)
+static void add_foreign_name(Frontend *c, const char *id, source::Location loc)
 {
-    char scoped[NAME_SIZE];
+    char scoped[types::NAME_SIZE];
     ForeignName *binding = foreign_name(c, c->unit, id);
     if (binding) {
         binding->exported |= c->exporting;
         return;
     }
     scoped_symbol(scoped, c->unit, id, loc);
-    if (ir_function(c->module, scoped) >= 0 || ir_global(c->module, scoped) >= 0)
-        fail(loc, "conflicting C ABI binding and module declaration", id);
-    c->foreign = host_resize(c->foreign, (c->foreign_count + 1) * sizeof *c->foreign);
+    if (abi::ir_function(c->module, scoped) >= 0 || abi::ir_global(c->module, scoped) >= 0)
+        abi::fail(loc, "conflicting C ABI binding and module declaration", id);
+    c->foreign = abi::host_resize(c->foreign, (c->foreign_count + 1) * sizeof *c->foreign);
     binding = &c->foreign[c->foreign_count++];
     binding->module = c->unit;
     binding->exported = c->exporting;
-    strcpy(binding->name, id);
+    abi::strcpy(binding->name, id);
 }
 
-static void object_symbol(Frontend *c, char out[NAME_SIZE], const SourceModule *unit,
-                          const char *id, Location loc)
+static void object_symbol(Frontend *c, char out[types::NAME_SIZE], const types::SourceModule *unit,
+                          const char *id, source::Location loc)
 {
-    scoped_symbol(out, foreign_name(c, unit, id) ? NULL : unit, id, loc);
+    scoped_symbol(out, foreign_name(c, unit, id) ? 0 : unit, id, loc);
 }
 
-static void function_symbol(Frontend *c, char out[NAME_SIZE], const SourceModule *unit,
-                            const char *id, Location loc)
+static void function_symbol(Frontend *c, char out[types::NAME_SIZE], const types::SourceModule *unit,
+                            const char *id, source::Location loc)
 {
-    if (unit && unit == c->entry && !strcmp(id, "main"))
-        strcpy(out, "main");
+    if (unit && unit == c->entry && !abi::strcmp(id, "main"))
+        abi::strcpy(out, "main");
     else
         object_symbol(c, out, unit, id, loc);
 }
 
-static const Local *file_name(Frontend *c, const SourceModule *unit, const char *id)
+static const Local *file_name(Frontend *c, const types::SourceModule *unit, const char *id)
 {
     unsigned i;
     if (!unit)
         return ordinary(c, id);
     for (i = 0; i < c->export_count; ++i)
-        if (c->exports[i].module == unit && !strcmp(c->exports[i].name.name, id))
+        if (c->exports[i].module == unit && !abi::strcmp(c->exports[i].name.name, id))
             return &c->exports[i].name;
-    return NULL;
+    return 0;
 }
 
 static void export_name(Frontend *c, const Local *local)
 {
     if (c->unit && c->exporting && !file_name(c, c->unit, local->name)) {
-        c->exports = host_resize(c->exports, (c->export_count + 1) * sizeof *c->exports);
+        c->exports = abi::host_resize(c->exports, (c->export_count + 1) * sizeof *c->exports);
         c->exports[c->export_count++] = (ExportedName){c->unit, *local};
     }
 }
 
 static int integer_specifier(const char *token)
 {
-    return !strcmp(token, "int") || !strcmp(token, "short") || !strcmp(token, "long") ||
-           !strcmp(token, "char") || !strcmp(token, "signed") || !strcmp(token, "unsigned");
+    return !abi::strcmp(token, "int") || !abi::strcmp(token, "short") || !abi::strcmp(token, "long") ||
+           !abi::strcmp(token, "char") || !abi::strcmp(token, "signed") || !abi::strcmp(token, "unsigned");
 }
 
 static int qualifier(const char *token)
 {
-    if (!strcmp(token, "const"))
+    if (!abi::strcmp(token, "const"))
         return QUAL_CONST;
-    if (!strcmp(token, "volatile"))
+    if (!abi::strcmp(token, "volatile"))
         return QUAL_VOLATILE;
     return 0;
 }
 
-static int take_qualifiers(Parser *p)
+static int take_qualifiers(types::Parser *p)
 {
     int flags = 0, next_flag;
     while ((next_flag = qualifier(p->text)) != 0) {
         flags |= next_flag;
-        next(p);
+        abi::next(p);
     }
     return flags;
 }
 
 static int identifier(const char *s);
 
-static int type_token(Frontend *c, const Parser *p)
+static int type_token(Frontend *c, const types::Parser *p)
 {
     const char *token = p->text;
-    if (integer_specifier(token) || !strcmp(token, "_Bool") || !strcmp(token, "void") ||
-        qualifier(token) || !strcmp(token, "struct") || !strcmp(token, "union") || !strcmp(token, "enum"))
+    if (integer_specifier(token) || !abi::strcmp(token, "_Bool") || !abi::strcmp(token, "void") ||
+        qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
     if (identifier(token)) {
-        Parser look = *p;
-        char id[NAME_SIZE];
-        const SourceModule *module = read_name(c, &look, id);
+        types::Parser look = *p;
+        char id[types::NAME_SIZE];
+        const types::SourceModule *module = read_name(c, &look, id);
         const Local *entry = file_name(c, module, id);
         return entry && entry->alias;
     }
@@ -295,7 +297,7 @@ static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned exten
             return i;
     }
     if (i == C_TYPES)
-        fail(c->p->loc, "too many C types", NULL);
+        abi::fail(c->p->loc, "too many C types", 0);
     c->types[c->type_count++] = (CTypeInfo){kind, ref, extent, qualified};
     return i;
 }
@@ -338,10 +340,10 @@ static CType pointer(Frontend *c, CType type)
     return intern(c, C_POINTER, type, 0);
 }
 
-static CType pointed(Frontend *c, CType type, Location loc)
+static CType pointed(Frontend *c, CType type, source::Location loc)
 {
     if (kind(c, type) != C_POINTER)
-        fail(loc, "expected pointer operand", NULL);
+        abi::fail(loc, "expected pointer operand", 0);
     return c->types[type].ref;
 }
 
@@ -351,17 +353,17 @@ static CType array_element(Frontend *c, CType type)
     return t.qualified ? qualification(c, t.ref, t.qualified | c->types[t.ref].qualified) : t.ref;
 }
 
-static Type lower_type(Frontend *c, CType type, Location loc)
+static types::Type lower_type(Frontend *c, CType type, source::Location loc)
 {
     switch (kind(c, type)) {
     case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL:
-    case C_SHORT: case C_USHORT: return I32;
-    case C_LONG: case C_ULONG: case C_LLONG: case C_ULLONG: return I64;
-    case C_POINTER: case C_FUNCTION: return PTR;
-    case C_VOID: return VOID;
-    case C_RECORD: case C_ARRAY: fail(loc, "aggregate parameter or return is not supported", NULL);
+    case C_SHORT: case C_USHORT: return types::I32;
+    case C_LONG: case C_ULONG: case C_LLONG: case C_ULLONG: return types::I64;
+    case C_POINTER: case C_FUNCTION: return types::PTR;
+    case C_VOID: return types::VOID;
+    case C_RECORD: case C_ARRAY: abi::fail(loc, "aggregate parameter or return is not supported", 0);
     }
-    fail(loc, "unrecognized C type", NULL);
+    abi::fail(loc, "unrecognized C type", 0);
 }
 
 static unsigned rounded(unsigned size, unsigned alignment)
@@ -374,9 +376,9 @@ static int complete_record(Frontend *c, const Record *record)
     return record->complete && (!record->owner || record->owner == c->unit || record->public_layout);
 }
 
-static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location loc)
+static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Location loc)
 {
-    const Target *target = c->target;
+    const types::Target *target = c->target;
     Record *r;
     switch (kind(c, type)) {
     case C_CHAR: case C_SCHAR: case C_UCHAR: case C_BOOL: *alignment = 1; return 1;
@@ -387,27 +389,27 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location lo
     case C_ARRAY: {
         unsigned extent = c->types[type].extent;
         unsigned size = layout(c, array_element(c, type), alignment, loc);
-        if (!extent || extent > MAX_GLOBAL_SIZE / size)
-            fail(loc, "incomplete array or object size exceeds limit", NULL);
+        if (!extent || extent > types::MAX_GLOBAL_SIZE / size)
+            abi::fail(loc, "incomplete array or object size exceeds limit", 0);
         return extent * size;
     }
     case C_RECORD:
         r = &c->records[c->types[type].ref];
         if (!complete_record(c, r))
-            fail(loc, "incomplete structure type", r->name);
+            abi::fail(loc, "incomplete structure type", r->name);
         *alignment = r->alignment;
         return r->size;
     case C_VOID: case C_FUNCTION:
-        fail(loc, "type has no object layout", NULL);
+        abi::fail(loc, "type has no object layout", 0);
     }
-    fail(loc, "unrecognized object type", NULL);
+    abi::fail(loc, "unrecognized object type", 0);
 }
 
 static int tag_id(Frontend *c, const char *tag)
 {
     unsigned i;
     for (i = 0; i < c->record_count; ++i)
-        if (!strcmp(c->records[i].name, tag))
+        if (!abi::strcmp(c->records[i].name, tag))
             return (int)i;
     return -1;
 }
@@ -416,9 +418,9 @@ static Member *member(Record *r, const char *name)
 {
     unsigned i;
     for (i = 0; i < r->count; ++i)
-        if (!strcmp(r->members[i].name, name))
+        if (!abi::strcmp(r->members[i].name, name))
             return &r->members[i];
-    return NULL;
+    return 0;
 }
 
 static void decimal(char *out, unsigned value)
@@ -434,57 +436,57 @@ static void decimal(char *out, unsigned value)
     *out = 0;
 }
 
-static void numbered(char out[NAME_SIZE], char prefix, unsigned n)
+static void numbered(char out[types::NAME_SIZE], char prefix, unsigned n)
 {
     out[0] = prefix;
     decimal(out + 1, n);
 }
 
-static void method_name(char out[NAME_SIZE], const char *tag, const char *name, Location loc)
+static void method_name(char out[types::NAME_SIZE], const char *tag, const char *name, source::Location loc)
 {
     char tag_size[16], name_size[16];
-    decimal(tag_size, (unsigned)strlen(tag));
-    decimal(name_size, (unsigned)strlen(name));
-    if (sizeof "__ccx_m_" + 3 + strlen(tag_size) + strlen(tag) +
-        strlen(name_size) + strlen(name) > NAME_SIZE)
-        fail(loc, "method symbol is too long", name);
-    strcpy(out, "__ccx_m_");
-    strcat(out, tag_size);
-    strcat(out, "_");
-    strcat(out, tag);
-    strcat(out, "_");
-    strcat(out, name_size);
-    strcat(out, "_");
-    strcat(out, name);
+    decimal(tag_size, (unsigned)abi::strlen(tag));
+    decimal(name_size, (unsigned)abi::strlen(name));
+    if (sizeof "__ccx_m_" + 3 + abi::strlen(tag_size) + abi::strlen(tag) +
+        abi::strlen(name_size) + abi::strlen(name) > types::NAME_SIZE)
+        abi::fail(loc, "method symbol is too long", name);
+    abi::strcpy(out, "__ccx_m_");
+    abi::strcat(out, tag_size);
+    abi::strcat(out, "_");
+    abi::strcat(out, tag);
+    abi::strcat(out, "_");
+    abi::strcat(out, name_size);
+    abi::strcat(out, "_");
+    abi::strcat(out, name);
 }
 
-static Type abi_type(Frontend *c, CType t, Byval *byval, Location loc)
+static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
 {
     if (kind(c, t) == C_RECORD) {
         byval->size = layout(c, t, &byval->alignment, loc);
-        if (!valid_byval(*byval))
-            fail(loc, "aggregate exceeds the supported ABI size or alignment", NULL);
-        return PTR;
+        if (!abi::valid_byval(*byval))
+            abi::fail(loc, "aggregate exceeds the supported ABI size or alignment", 0);
+        return types::PTR;
     }
     return lower_type(c, t, loc);
 }
 
-static int add_function(Frontend *c, Location loc, const char *symbol, const Prototype *sig)
+static int add_function(Frontend *c, source::Location loc, const char *symbol, const Prototype *sig)
 {
-    Function *f;
+    types::Function *f;
     unsigned a;
-    int id = ir_function(c->module, symbol);
+    int id = abi::ir_function(c->module, symbol);
     if (id >= 0) {
         Prototype *previous = &c->prototypes[id];
         if (previous->result != sig->result || previous->argc != sig->argc)
-            fail(loc, "incompatible function declaration", symbol);
+            abi::fail(loc, "incompatible function declaration", symbol);
         for (a = 0; a < sig->argc; ++a)
             if (previous->args[a] != sig->args[a])
-                fail(loc, "incompatible function parameter type", symbol);
+                abi::fail(loc, "incompatible function parameter type", symbol);
         return id;
     }
-    if (c->module->count == MAX_FUNCS)
-        fail(loc, "too many functions", NULL);
+    if (c->module->count == types::MAX_FUNCS)
+        abi::fail(loc, "too many functions", 0);
     id = (int)c->module->count++;
     c->prototypes[id] = *sig;
     f = &c->module->functions[id];
@@ -492,14 +494,14 @@ static int add_function(Frontend *c, Location loc, const char *symbol, const Pro
     f->declared = 1;
     f->argc = sig->argc;
     f->result = abi_type(c, sig->result, &f->return_layout, loc);
-    strcpy(f->name, symbol);
+    abi::strcpy(f->name, symbol);
     for (a = 0; a < sig->argc; ++a) {
-        char id_name[NAME_SIZE];
+        char id_name[types::NAME_SIZE];
         unsigned index;
-        Byval b = {0};
-        Type t = abi_type(c, sig->args[a], &b, loc);
+        types::Byval b = {0};
+        types::Type t = abi_type(c, sig->args[a], &b, loc);
         numbered(id_name, 'a', a);
-        index = ir_define(f, loc, id_name, t, -1, -1);
+        index = abi::ir_define(f, loc, id_name, t, -1, -1);
         f->def[index].byval = b;
     }
     return id;
@@ -510,14 +512,14 @@ static Expr constant_expression(Frontend *c, int minimum);
 static void static_assertion(Frontend *c);
 static int unsigned_type(Frontend *c, CType t);
 static CType promoted(Frontend *c, CType a, CType b);
-static Expr rvalue(CType type, Value value);
-static Value integer(Location loc, int64_t n);
+static Expr rvalue(CType type, types::Value value);
+static types::Value integer(source::Location loc, types::int64_t n);
 static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
-                    Location loc);
+                    source::Location loc);
 
 static CType declarator_type(Frontend *c, CType type)
 {
-    while (take(c->p, "*"))
+    while (abi::take(c->p, "*"))
         type = intern(c, C_POINTER, type, take_qualifiers(c->p));
     return type;
 }
@@ -528,34 +530,34 @@ static int identifier(const char *s)
     return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
 }
 
-static CType declarator(Frontend *c, CType base, char id[NAME_SIZE], int required);
+static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required);
 
 static void parameter_list(Frontend *c, Declarator *d, CType result)
 {
-    Parser *p = c->p;
-    memset(d, 0, sizeof *d);
+    types::Parser *p = c->p;
+    abi::memset(d, 0, sizeof *d);
     d->type.result = qualification(c, result, 0);
-    expect(p, "(");
-    if (take(p, ")"))
+    abi::expect(p, "(");
+    if (abi::take(p, ")"))
         return;
     do {
         CType t;
         unsigned a = d->type.argc;
-        if (a == MAX_ARGS)
-            fail(p->loc, "too many C parameters", NULL);
+        if (a == types::MAX_ARGS)
+            abi::fail(p->loc, "too many C parameters", 0);
         t = declarator(c, base_type(c, 0), d->params[a].name, 0);
         if (kind(c, t) == C_VOID) {
-            if (a == 0 && !d->params[a].name[0] && take(p, ")"))
+            if (a == 0 && !d->params[a].name[0] && abi::take(p, ")"))
                 return;
-            fail(p->loc, "void must be the only parameter", NULL);
+            abi::fail(p->loc, "void must be the only parameter", 0);
         }
         if (kind(c, t) == C_ARRAY)
             t = pointer(c, array_element(c, t));
         d->params[a].type = t;
         d->type.args[a] = qualification(c, t, 0);
         d->type.argc++;
-    } while (take(p, ","));
-    expect(p, ")");
+    } while (abi::take(p, ","));
+    abi::expect(p, ")");
 }
 
 static CType function_type(Frontend *c, const Prototype *sig)
@@ -564,11 +566,11 @@ static CType function_type(Frontend *c, const Prototype *sig)
     for (i = 0; i < c->function_type_count; ++i) {
         const Prototype *existing = &c->function_types[i];
         if (existing->result == sig->result && existing->argc == sig->argc &&
-            !memcmp(existing->args, sig->args, sig->argc * sizeof *sig->args))
+            !abi::memcmp(existing->args, sig->args, sig->argc * sizeof *sig->args))
             return intern(c, C_FUNCTION, i, 0);
     }
     if (i == C_TYPES)
-        fail(c->p->loc, "too many function prototypes", NULL);
+        abi::fail(c->p->loc, "too many function prototypes", 0);
     c->function_types[c->function_type_count++] = *sig;
     return intern(c, C_FUNCTION, i, 0);
 }
@@ -576,19 +578,19 @@ static CType function_type(Frontend *c, const Prototype *sig)
 static CType array_suffix(Frontend *c, CType base)
 {
     unsigned dimensions[32], count = 0;
-    Parser *p = c->p;
-    while (take(p, "[")) {
-        Location loc = p->loc;
-        int64_t length = 0;
+    types::Parser *p = c->p;
+    while (abi::take(p, "[")) {
+        source::Location loc = p->loc;
+        types::int64_t length = 0;
         if (count == sizeof dimensions / sizeof dimensions[0])
-            fail(loc, "too many array dimensions", NULL);
-        if (!take(p, "]")) {
+            abi::fail(loc, "too many array dimensions", 0);
+        if (!abi::take(p, "]")) {
             length = constant_expression(c, 1).value.integer;
-            if (length <= 0 || length > MAX_GLOBAL_SIZE)
-                fail(loc, "invalid array bound", NULL);
-            expect(p, "]");
+            if (length <= 0 || length > types::MAX_GLOBAL_SIZE)
+                abi::fail(loc, "invalid array bound", 0);
+            abi::expect(p, "]");
         } else if (count) {
-            fail(loc, "inner array dimension must be complete", NULL);
+            abi::fail(loc, "inner array dimension must be complete", 0);
         }
         dimensions[count++] = (unsigned)length;
     }
@@ -597,38 +599,38 @@ static CType array_suffix(Frontend *c, CType base)
     return base;
 }
 
-static CType declarator(Frontend *c, CType base, char id[NAME_SIZE], int required)
+static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     CType t = declarator_type(c, base);
-    if (take(p, "(")) {
+    if (abi::take(p, "(")) {
         Declarator d;
         int qualified;
-        expect(p, "*");
+        abi::expect(p, "*");
         qualified = take_qualifiers(p);
         if (required || identifier(p->text))
-            name(p, id);
-        expect(p, ")");
+            abi::name(p, id);
+        abi::expect(p, ")");
         if (is(c, "["))
             return qualification(c, pointer(c, array_suffix(c, t)), qualified);
         parameter_list(c, &d, t);
         return qualification(c, pointer(c, function_type(c, &d.type)), qualified);
     }
     if (required || identifier(p->text))
-        name(p, id);
+        abi::name(p, id);
     return array_suffix(c, t);
 }
 
 static void method_parameters(Frontend *c, Declarator *decl, CType result, unsigned record,
-                              Location loc)
+                              source::Location loc)
 {
     CType receiver;
     unsigned i;
     parameter_list(c, decl, result);
-    if (c->unit && (!decl->type.argc || strcmp(decl->params[0].name, "self"))) {
-        int readonly = take(c->p, "const");
-        if (decl->type.argc == MAX_ARGS)
-            fail(loc, "too many C parameters including self", NULL);
+    if (c->unit && (!decl->type.argc || abi::strcmp(decl->params[0].name, "self"))) {
+        int readonly = abi::take(c->p, "const");
+        if (decl->type.argc == types::MAX_ARGS)
+            abi::fail(loc, "too many C parameters including self", 0);
         receiver = intern(c, C_RECORD, record, readonly ? QUAL_CONST : 0);
         for (i = decl->type.argc; i; --i) {
             decl->type.args[i] = decl->type.args[i - 1];
@@ -636,29 +638,29 @@ static void method_parameters(Frontend *c, Declarator *decl, CType result, unsig
         }
         decl->type.args[0] = pointer(c, receiver);
         decl->params[0].type = decl->type.args[0];
-        strcpy(decl->params[0].name, "self");
+        abi::strcpy(decl->params[0].name, "self");
         decl->type.argc++;
     } else {
         if (!decl->type.argc)
-            fail(loc, "method requires an explicit receiver", NULL);
+            abi::fail(loc, "method requires an explicit receiver", 0);
         receiver = pointed(c, decl->type.args[0], loc);
         if (kind(c, receiver) != C_RECORD || c->types[receiver].ref != record)
-            fail(loc, "method receiver must point to its structure", NULL);
+            abi::fail(loc, "method receiver must point to its structure", 0);
     }
     if (c->unit)
         for (i = 1; i < decl->type.argc; ++i)
-            if (!strcmp(decl->params[i].name, "self"))
-                fail(loc, "method parameter conflicts with self", NULL);
+            if (!abi::strcmp(decl->params[i].name, "self"))
+                abi::fail(loc, "method parameter conflicts with self", 0);
 }
 
 static void record_body(Frontend *c, Record *r, unsigned index)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     unsigned size = 0, align = 1, data_members = 0;
     if (r->complete || r->count)
-        fail(p->loc, "duplicate structure definition", r->name);
-    while (!take(p, "}")) {
-        Location loc = p->loc;
+        abi::fail(p->loc, "duplicate structure definition", r->name);
+    while (!abi::take(p, "}")) {
+        source::Location loc = p->loc;
         CType base;
         if (is(c, "_Static_assert")) {
             static_assertion(c);
@@ -667,21 +669,21 @@ static void record_body(Frontend *c, Record *r, unsigned index)
         base = base_type(c, 0);
         do {
             Member *m;
-            char id[NAME_SIZE];
+            char id[types::NAME_SIZE];
             CType type = declarator(c, base, id, 1);
             if (member(r, id))
-                fail(loc, "duplicate structure member", id);
+                abi::fail(loc, "duplicate structure member", id);
             if (r->count == C_MEMBERS)
-                fail(loc, "too many structure members", r->name);
+                abi::fail(loc, "too many structure members", r->name);
             m = &r->members[r->count++];
-            strcpy(m->name, id);
+            abi::strcpy(m->name, id);
             m->type = type;
             m->method = -1;
             if (is(c, "(")) {
                 Declarator decl;
-                char symbol[NAME_SIZE];
+                char symbol[types::NAME_SIZE];
                 if (!r->name[0] || r->is_union)
-                    fail(loc, "member methods require a named structure", id);
+                    abi::fail(loc, "member methods require a named structure", id);
                 method_parameters(c, &decl, type, index, loc);
                 method_name(symbol, r->name, id, loc);
                 m->method = add_function(c, loc, symbol, &decl.type);
@@ -700,14 +702,14 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 if (field_align > align)
                     align = field_align;
                 data_members++;
-                if (size > MAX_GLOBAL_SIZE)
-                    fail(loc, "structure exceeds object size limit", r->name);
+                if (size > types::MAX_GLOBAL_SIZE)
+                    abi::fail(loc, "structure exceeds object size limit", r->name);
             }
-        } while (take(p, ","));
-        expect(p, ";");
+        } while (abi::take(p, ","));
+        abi::expect(p, ";");
     }
     if (!data_members)
-        fail(p->loc, "structure requires at least one data member", r->name);
+        abi::fail(p->loc, "structure requires at least one data member", r->name);
     r->size = rounded(size, align);
     r->alignment = align;
     r->complete = 1;
@@ -715,78 +717,78 @@ static void record_body(Frontend *c, Record *r, unsigned index)
 
 static CType enum_type(Frontend *c, int file_scope)
 {
-    Parser *p = c->p;
-    char tag[NAME_SIZE] = {0};
-    const SourceModule *imported = NULL;
+    types::Parser *p = c->p;
+    char tag[types::NAME_SIZE] = {0};
+    const types::SourceModule *imported = 0;
     unsigned i = c->enum_count;
-    Location loc = p->loc;
+    source::Location loc = p->loc;
     if (!is(c, "{")) {
-        char id[NAME_SIZE];
+        char id[types::NAME_SIZE];
         imported = read_name(c, p, id);
         scoped_symbol(tag, imported ? imported : c->unit, id, loc);
-        for (i = 0; i < c->enum_count && strcmp(tag, c->enums[i]); ++i)
+        for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i]); ++i)
             continue;
     }
-    if (take(p, "{")) {
-        int64_t n = 0;
+    if (abi::take(p, "{")) {
+        types::int64_t n = 0;
         if (!file_scope || imported)
-            fail(loc, "enum definitions must be at file scope in their owning module", tag);
+            abi::fail(loc, "enum definitions must be at file scope in their owning module", tag);
         if (i < c->enum_count || i == C_RECORDS)
-            fail(loc, "duplicate enum or too many enum types", tag);
+            abi::fail(loc, "duplicate enum or too many enum types", tag);
         c->enum_exports[c->enum_count] = c->exporting != 0;
-        strcpy(c->enums[c->enum_count++], tag);
+        abi::strcpy(c->enums[c->enum_count++], tag);
         for (;;) {
-            char id[NAME_SIZE], symbol[NAME_SIZE];
+            char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
             Local *enumerator;
             loc = p->loc;
-            name(p, id);
+            abi::name(p, id);
             scoped_symbol(symbol, c->unit, id, loc);
-            if (ir_global(c->module, symbol) >= 0 || ir_function(c->module, symbol) >= 0)
-                fail(loc, "enumerator conflicts with an ordinary identifier", id);
-            if (take(p, "=")) {
+            if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
+                abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
+            if (abi::take(p, "=")) {
                 Expr e = constant_expression(c, 1);
                 n = e.value.integer;
                 if (n < 0 && unsigned_type(c, e.type))
-                    fail(loc, "enumerator is outside the range of int", id);
+                    abi::fail(loc, "enumerator is outside the range of int", id);
             }
-            if (n < INT32_MIN || n > INT32_MAX)
-                fail(loc, "enumerator is outside the range of int", id);
+            if (n < (-2147483647 - 1) || n > 2147483647)
+                abi::fail(loc, "enumerator is outside the range of int", id);
             enumerator = local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
             export_name(c, enumerator);
-            if (!take(p, ",") || is(c, "}"))
+            if (!abi::take(p, ",") || is(c, "}"))
                 break;
         }
-        expect(p, "}");
+        abi::expect(p, "}");
     } else if (i == c->enum_count || (imported && !c->enum_exports[i])) {
-        fail(loc, "unknown enum tag", tag);
+        abi::fail(loc, "unknown enum tag", tag);
     }
     return intern(c, C_ENUM, i, 0);
 }
 
 static CKind integer_base(Frontend *c, int *qualified)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
     unsigned longs = 0, shorts = 0, ints = 0, chars = 0, signs = 0, uns = 0;
     while (integer_specifier(p->text) || qualifier(p->text)) {
-        if (take(p, "long"))
+        if (abi::take(p, "long"))
             ++longs;
-        else if (take(p, "short"))
+        else if (abi::take(p, "short"))
             ++shorts;
-        else if (take(p, "int"))
+        else if (abi::take(p, "int"))
             ++ints;
-        else if (take(p, "char"))
+        else if (abi::take(p, "char"))
             ++chars;
-        else if (take(p, "signed"))
+        else if (abi::take(p, "signed"))
             ++signs;
-        else if (take(p, "unsigned"))
+        else if (abi::take(p, "unsigned"))
             ++uns;
         else
             *qualified |= take_qualifiers(p);
     }
     if (longs > 2 || shorts > 1 || ints > 1 || chars > 1 || signs + uns > 1 ||
         (longs && shorts) || (chars && (longs || shorts || ints)))
-        fail(loc, "invalid combination of C type specifiers", NULL);
+        abi::fail(loc, "invalid combination of C type specifiers", 0);
     if (chars)
         return uns ? C_UCHAR : signs ? C_SCHAR : C_CHAR;
     if (shorts)
@@ -800,51 +802,51 @@ static CKind integer_base(Frontend *c, int *qualified)
 
 static CType base_type(Frontend *c, int file_scope)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     int qualified = take_qualifiers(p);
     CKind base;
     unsigned ref = 0, extent = 0;
     if (integer_specifier(p->text)) {
         base = integer_base(c, &qualified);
-    } else if (take(p, "_Bool")) {
+    } else if (abi::take(p, "_Bool")) {
         base = C_BOOL;
-    } else if (take(p, "void")) {
+    } else if (abi::take(p, "void")) {
         base = C_VOID;
-    } else if (take(p, "enum")) {
+    } else if (abi::take(p, "enum")) {
         CTypeInfo e = c->types[enum_type(c, file_scope)];
         base = e.kind;
         ref = e.ref;
     } else if (is(c, "struct") || is(c, "union")) {
-        char tag[NAME_SIZE] = {0};
-        const SourceModule *imported = NULL;
-        Location loc = p->loc;
-        int is_union = take(p, "union");
+        char tag[types::NAME_SIZE] = {0};
+        const types::SourceModule *imported = 0;
+        source::Location loc = p->loc;
+        int is_union = abi::take(p, "union");
         int index;
         if (!is_union)
-            expect(p, "struct");
+            abi::expect(p, "struct");
         if (!is(c, "{")) {
-            char id[NAME_SIZE];
+            char id[types::NAME_SIZE];
             imported = read_name(c, p, id);
             scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         }
         index = tag[0] ? tag_id(c, tag) : -1;
         if (imported && (index < 0 || !c->records[index].exported))
-            fail(loc, "module does not export structure tag", tag);
+            abi::fail(loc, "module does not export structure tag", tag);
         if (index < 0) {
             if (c->record_count == C_RECORDS)
-                fail(p->loc, "too many structure types", tag);
+                abi::fail(p->loc, "too many structure types", tag);
             index = (int)c->record_count++;
-            strcpy(c->records[index].name, tag);
+            abi::strcpy(c->records[index].name, tag);
             c->records[index].is_union = is_union;
             c->records[index].owner = c->unit;
         } else if (c->records[index].is_union != is_union) {
-            fail(p->loc, "tag already names a different record kind", tag);
+            abi::fail(p->loc, "tag already names a different record kind", tag);
         }
-        if (take(p, "{")) {
+        if (abi::take(p, "{")) {
             if (imported)
-                fail(loc, "cannot define an imported structure", tag);
+                abi::fail(loc, "cannot define an imported structure", tag);
             if (!file_scope && tag[0])
-                fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
+                abi::fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
             if (file_scope && c->exporting)
                 c->records[index].public_layout = 1;
             record_body(c, &c->records[index], (unsigned)index);
@@ -852,13 +854,13 @@ static CType base_type(Frontend *c, int file_scope)
         base = C_RECORD;
         ref = (unsigned)index;
     } else {
-        char id[NAME_SIZE];
-        Location loc = p->loc;
-        const SourceModule *imported = read_name(c, p, id);
+        char id[types::NAME_SIZE];
+        source::Location loc = p->loc;
+        const types::SourceModule *imported = read_name(c, p, id);
         const Local *alias = file_name(c, imported, id);
         CTypeInfo t;
         if (!alias || !alias->alias)
-            fail(loc, "expected C type", id);
+            abi::fail(loc, "expected C type", id);
         t = c->types[alias->object.type];
         base = t.kind;
         ref = t.ref;
@@ -869,23 +871,23 @@ static CType base_type(Frontend *c, int file_scope)
     return intern_extent(c, base, ref, extent, qualified);
 }
 
-static Value named_value(Location loc, const char *name)
+static types::Value named_value(source::Location loc, const char *name)
 {
-    Value v = {0};
+    types::Value v = {0};
     v.loc = loc;
-    strcpy(v.name, name);
+    abi::strcpy(v.name, name);
     return v;
 }
 
-static Value integer(Location loc, int64_t n)
+static types::Value integer(source::Location loc, types::int64_t n)
 {
-    Value v = {0};
+    types::Value v = {0};
     v.loc = loc;
     v.integer = n;
     return v;
 }
 
-static Expr rvalue(CType type, Value value)
+static Expr rvalue(CType type, types::Value value)
 {
     return (Expr){type, value, 0};
 }
@@ -901,82 +903,82 @@ static Expr decay(Frontend *c, Expr e)
     return e;
 }
 
-static Operation *append(Frontend *c, Location loc, Kind k)
+static types::Operation *append(Frontend *c, source::Location loc, types::Kind k)
 {
     if (c->block < 0)
-        fail(loc, "statement is unreachable in this frontend", NULL);
-    return ir_append(c->fn, loc, k);
+        abi::fail(loc, "statement is unreachable in this frontend", 0);
+    return abi::ir_append(c->fn, loc, k);
 }
 
-static Value result(Frontend *c, Operation *op, Type type)
+static types::Value result(Frontend *c, types::Operation *op, types::Type type)
 {
-    char id[NAME_SIZE];
+    char id[types::NAME_SIZE];
     numbered(id, 'v', c->fn->definitions);
-    op->result = ir_define(c->fn, op->loc, id, type, c->block, (int)c->fn->operations - 1);
+    op->result = abi::ir_define(c->fn, op->loc, id, type, c->block, (int)c->fn->operations - 1);
     return named_value(op->loc, id);
 }
 
-static Expr object(Frontend *c, CType type, Location loc)
+static Expr object(Frontend *c, CType type, source::Location loc)
 {
     unsigned align, size = layout(c, type, &align, loc);
-    Operation *op;
-    if (size > MAX_STACK_OBJECT)
-        fail(loc, "local object exceeds the supported stack object size", NULL);
-    op = append(c, loc, ALLOC);
-    op->type = PTR;
+    types::Operation *op;
+    if (size > types::MAX_STACK_OBJECT)
+        abi::fail(loc, "local object exceeds the supported stack object size", 0);
+    op = append(c, loc, types::ALLOC);
+    op->type = types::PTR;
     op->size = size;
     op->alignment = align;
-    return (Expr){type, result(c, op, PTR), 1};
+    return (Expr){type, result(c, op, types::PTR), 1};
 }
 
-static Value load(Frontend *c, Expr e, Location loc)
+static types::Value load(Frontend *c, Expr e, source::Location loc)
 {
-    Operation *op;
-    Type t = lower_type(c, e.type, loc);
-    if (t == VOID)
-        fail(loc, "void expression has no value", NULL);
+    types::Operation *op;
+    types::Type t = lower_type(c, e.type, loc);
+    if (t == types::VOID)
+        abi::fail(loc, "void expression has no value", 0);
     if (!e.lvalue)
         return e.value;
-    op = append(c, loc, LOAD);
+    op = append(c, loc, types::LOAD);
     layout(c, e.type, &op->alignment, loc);
     op->volatile_access = (c->types[e.type].qualified & QUAL_VOLATILE) != 0;
     op->type = t;
     if (character_type(c, e.type) || kind(c, e.type) == C_BOOL)
-        strcpy(op->name, character_signed(c, e.type) ? "i8s" : "i8u");
+        abi::strcpy(op->name, character_signed(c, e.type) ? "i8s" : "i8u");
     else if (kind(c, e.type) == C_SHORT || kind(c, e.type) == C_USHORT)
-        strcpy(op->name, kind(c, e.type) == C_SHORT ? "i16s" : "i16u");
+        abi::strcpy(op->name, kind(c, e.type) == C_SHORT ? "i16s" : "i16u");
     op->args[0] = e.value;
     return result(c, op, t);
 }
 
-static void store(Frontend *c, Expr dest, Value value, Location loc)
+static void store(Frontend *c, Expr dest, types::Value value, source::Location loc)
 {
-    Operation *op = append(c, loc, STORE);
+    types::Operation *op = append(c, loc, types::STORE);
     layout(c, dest.type, &op->alignment, loc);
     op->volatile_access = (c->types[dest.type].qualified & QUAL_VOLATILE) != 0;
     op->type = lower_type(c, dest.type, loc);
     if (character_type(c, dest.type) || kind(c, dest.type) == C_BOOL)
-        strcpy(op->name, "i8");
+        abi::strcpy(op->name, "i8");
     else if (kind(c, dest.type) == C_SHORT || kind(c, dest.type) == C_USHORT)
-        strcpy(op->name, "i16");
+        abi::strcpy(op->name, "i16");
     op->args[0] = dest.value;
     op->args[1] = value;
 }
 
-static Value pointer_add(Frontend *c, Value address, Value offset, Location loc)
+static types::Value pointer_add(Frontend *c, types::Value address, types::Value offset, source::Location loc)
 {
-    Operation *op;
+    types::Operation *op;
     if (!offset.name[0] && !offset.integer)
         return address;
-    op = append(c, loc, PTRADD);
-    op->type = PTR;
-    strcpy(op->name, "add.wrap.i64");
+    op = append(c, loc, types::PTRADD);
+    op->type = types::PTR;
+    abi::strcpy(op->name, "add.wrap.i64");
     op->args[0] = address;
     op->args[1] = offset;
-    return result(c, op, PTR);
+    return result(c, op, types::PTR);
 }
 
-static Expr field_object(Frontend *c, Expr parent, const Member *m, Location loc)
+static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Location loc)
 {
     CType t = m->type;
     if (c->types[parent.type].qualified)
@@ -984,7 +986,7 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, Location loc
     return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue};
 }
 
-static Expr array_object(Frontend *c, Expr parent, unsigned i, Location loc)
+static Expr array_object(Frontend *c, Expr parent, unsigned i, source::Location loc)
 {
     CType t = array_element(c, parent.type);
     unsigned align, size = layout(c, t, &align, loc);
@@ -1010,7 +1012,7 @@ static int null_constant(Frontend *c, Expr e)
     return integer_type(c, e.type) && !e.lvalue && !e.value.name[0] && !e.value.integer;
 }
 
-static CType common_pointer(Frontend *c, CType left, CType right, int relational, Location loc)
+static CType common_pointer(Frontend *c, CType left, CType right, int relational, source::Location loc)
 {
     CType a = pointed(c, left, loc), b = pointed(c, right, loc);
     CType plain_a = qualification(c, a, 0), plain_b = qualification(c, b, 0);
@@ -1021,10 +1023,10 @@ static CType common_pointer(Frontend *c, CType left, CType right, int relational
     if (!relational && (kind(c, a) == C_VOID || kind(c, b) == C_VOID) &&
         kind(c, a) != C_FUNCTION && kind(c, b) != C_FUNCTION)
         return pointer(c, qualification(c, scalar(c, C_VOID), qualified));
-    fail(loc, "incompatible pointer operands", NULL);
+    abi::fail(loc, "incompatible pointer operands", 0);
 }
 
-static int pointer_assignable(Frontend *c, CType dest, CType from, Location loc)
+static int pointer_assignable(Frontend *c, CType dest, CType from, source::Location loc)
 {
     CType a = pointed(c, from, loc), b = pointed(c, dest, loc);
     return !(c->types[a].qualified & ~c->types[b].qualified) &&
@@ -1033,7 +1035,7 @@ static int pointer_assignable(Frontend *c, CType dest, CType from, Location loc)
             (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION));
 }
 
-static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
+static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location loc)
 {
     expr = decay(c, expr);
     CType from = qualification(c, expr.type, 0);
@@ -1041,34 +1043,34 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
     if (from == dest)
         return load(c, expr, loc);
     if (kind(c, dest) == C_BOOL && (integer_type(c, from) || kind(c, from) == C_POINTER)) {
-        Value value = load(c, expr, loc);
-        Operation *op = append(c, loc, COMPARE);
+        types::Value value = load(c, expr, loc);
+        types::Operation *op = append(c, loc, types::COMPARE);
         op->type = lower_type(c, from, loc);
-        strcpy(op->name, "ne");
+        abi::strcpy(op->name, "ne");
         op->args[0] = value;
         op->args[1] = integer(loc, 0);
-        return result(c, op, I32);
+        return result(c, op, types::I32);
     }
     if (integer_type(c, from) && integer_type(c, dest)) {
-        Value v = load(c, expr, loc);
-        Type t = lower_type(c, dest, loc);
-        Operation *op;
+        types::Value v = load(c, expr, loc);
+        types::Type t = lower_type(c, dest, loc);
+        types::Operation *op;
         if (lower_type(c, from, loc) != t) {
-            op = append(c, loc, CAST);
+            op = append(c, loc, types::CAST);
             op->type = t;
-            strcpy(op->name, t == I32 ? "trunc" : unsigned_type(c, from) ? "zext" : "sext");
+            abi::strcpy(op->name, t == types::I32 ? "trunc" : unsigned_type(c, from) ? "zext" : "sext");
             op->args[0] = v;
             v = result(c, op, t);
         }
         if (character_type(c, dest) || kind(c, dest) == C_SHORT || kind(c, dest) == C_USHORT) {
-            op = append(c, loc, CAST);
-            op->type = I32;
+            op = append(c, loc, types::CAST);
+            op->type = types::I32;
             if (character_type(c, dest))
-                strcpy(op->name, character_signed(c, dest) ? "narrow.i8s" : "narrow.i8u");
+                abi::strcpy(op->name, character_signed(c, dest) ? "narrow.i8s" : "narrow.i8u");
             else
-                strcpy(op->name, kind(c, dest) == C_SHORT ? "narrow.i16s" : "narrow.i16u");
+                abi::strcpy(op->name, kind(c, dest) == C_SHORT ? "narrow.i16s" : "narrow.i16u");
             op->args[0] = v;
-            v = result(c, op, I32);
+            v = result(c, op, types::I32);
         }
         return v;
     }
@@ -1081,17 +1083,17 @@ static Value convert(Frontend *c, Expr expr, CType dest, Location loc)
         int discarded = c->types[pointed(c, from, loc)].qualified &
                         ~c->types[pointed(c, dest, loc)].qualified;
         if (discarded & QUAL_CONST)
-            fail(loc, "discarded const qualifier", NULL);
+            abi::fail(loc, "discarded const qualifier", 0);
         if (discarded & QUAL_VOLATILE)
-            fail(loc, "discarded volatile qualifier", NULL);
+            abi::fail(loc, "discarded volatile qualifier", 0);
     }
-    fail(loc, "incompatible C types", NULL);
+    abi::fail(loc, "incompatible C types", 0);
 }
 
-static unsigned block_new(Frontend *c, Location loc)
+static unsigned block_new(Frontend *c, source::Location loc)
 {
     unsigned i = c->fn->blocks;
-    Block *b = ir_append_block(c->fn, loc);
+    types::Block *b = abi::ir_append_block(c->fn, loc);
     numbered(b->name, 'b', i);
     return i;
 }
@@ -1108,30 +1110,30 @@ static void block_end(Frontend *c)
     c->block = -1;
 }
 
-static Operation *jump(Frontend *c, unsigned id, Location loc)
+static types::Operation *jump(Frontend *c, unsigned id, source::Location loc)
 {
-    Operation *op = append(c, loc, BR);
-    strcpy(op->edges[0].label, c->fn->block[id].name);
+    types::Operation *op = append(c, loc, types::BR);
+    abi::strcpy(op->edges[0].label, c->fn->block[id].name);
     block_end(c);
     return op;
 }
 
-static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, Location loc)
+static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, source::Location loc)
 {
     test = decay(c, test);
-    Value truth = load(c, test, loc);
-    Operation *op = append(c, loc, CBR);
+    types::Value truth = load(c, test, loc);
+    types::Operation *op = append(c, loc, types::CBR);
     op->type = lower_type(c, test.type, loc);
     op->args[0] = truth;
-    strcpy(op->edges[0].label, c->fn->block[yes].name);
-    strcpy(op->edges[1].label, c->fn->block[no].name);
+    abi::strcpy(op->edges[0].label, c->fn->block[yes].name);
+    abi::strcpy(op->edges[1].label, c->fn->block[no].name);
     block_end(c);
 }
 
 static Expr assignment(Frontend *c);
 static Expr expression(Frontend *c);
-static void copy_object(Frontend *c, Expr dest, Expr source, Location loc);
-static void discard(Frontend *c, Expr value, Location loc);
+static void copy_object(Frontend *c, Expr dest, Expr source, source::Location loc);
+static void discard(Frontend *c, Expr value, source::Location loc);
 
 static int volatile_object(Frontend *c, CType type)
 {
@@ -1152,12 +1154,12 @@ static int volatile_object(Frontend *c, CType type)
     return 0;
 }
 
-static Value call_argument(Frontend *c, Expr actual, CType type, Location loc)
+static types::Value call_argument(Frontend *c, Expr actual, CType type, source::Location loc)
 {
     if (kind(c, type) != C_RECORD)
         return convert(c, actual, type, loc);
     if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
-        fail(loc, "by-value argument requires a compatible structure", NULL);
+        abi::fail(loc, "by-value argument requires a compatible structure", 0);
     if (volatile_object(c, actual.type)) {
         Expr temp = object(c, qualification(c, type, 0), loc);
         copy_object(c, temp, actual, loc);
@@ -1167,35 +1169,35 @@ static Value call_argument(Frontend *c, Expr actual, CType type, Location loc)
 }
 
 static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Expr *receiver,
-                 const Value *callee, Location loc)
+                 const types::Value *callee, source::Location loc)
 {
-    Parser *p = c->p;
-    Value args[MAX_ARGS];
+    types::Parser *p = c->p;
+    types::Value args[types::MAX_ARGS];
     unsigned a = 0;
-    Operation *op;
-    Byval layout = {0};
+    types::Operation *op;
+    types::Byval layout = {0};
     Expr dest;
-    Type t;
+    types::Type t;
     if (receiver)
         args[a++] = convert(c, *receiver, sig->args[0], loc);
-    expect(p, "(");
-    if (!take(p, ")")) {
+    abi::expect(p, "(");
+    if (!abi::take(p, ")")) {
         do {
             Expr actual;
             if (a == sig->argc)
-                fail(p->loc, "too many function arguments", symbol);
+                abi::fail(p->loc, "too many function arguments", symbol);
             actual = assignment(c);
             args[a] = call_argument(c, actual, sig->args[a], loc);
             a++;
-        } while (take(p, ","));
-        expect(p, ")");
+        } while (abi::take(p, ","));
+        abi::expect(p, ")");
     }
     if (a != sig->argc)
-        fail(loc, "too few function arguments", symbol);
+        abi::fail(loc, "too few function arguments", symbol);
     t = abi_type(c, sig->result, &layout, loc);
     if (layout.size)
         dest = object(c, sig->result, loc);
-    op = append(c, loc, callee ? ICALL : CALL);
+    op = append(c, loc, callee ? types::ICALL : types::CALL);
     op->return_layout = layout;
     op->type = t;
     op->argc = a;
@@ -1204,9 +1206,9 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         for (a = 0; a < sig->argc; ++a)
             op->arg_types[a] = abi_type(c, sig->args[a], &op->arg_byval[a], loc);
     } else {
-        strcpy(op->name, symbol);
+        abi::strcpy(op->name, symbol);
     }
-    memcpy(op->args, args, sig->argc * sizeof *args);
+    abi::memcpy(op->args, args, sig->argc * sizeof *args);
     if (layout.size) {
         op->destination = dest.value;
         dest.lvalue = AGGREGATE_TEMPORARY;
@@ -1214,74 +1216,74 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     }
     if (kind(c, sig->result) == C_BOOL || character_type(c, sig->result) ||
         kind(c, sig->result) == C_SHORT || kind(c, sig->result) == C_USHORT) {
-        Value low = result(c, op, I32);
-        op = append(c, loc, CAST);
+        types::Value low = result(c, op, types::I32);
+        op = append(c, loc, types::CAST);
         if (kind(c, sig->result) == C_SHORT || kind(c, sig->result) == C_USHORT)
-            strcpy(op->name, kind(c, sig->result) == C_SHORT ? "narrow.i16s" : "narrow.i16u");
+            abi::strcpy(op->name, kind(c, sig->result) == C_SHORT ? "narrow.i16s" : "narrow.i16u");
         else
-            strcpy(op->name, character_signed(c, sig->result) ? "narrow.i8s" : "narrow.i8u");
-        op->type = I32;
+            abi::strcpy(op->name, character_signed(c, sig->result) ? "narrow.i8s" : "narrow.i8u");
+        op->type = types::I32;
         op->args[0] = low;
     }
-    return rvalue(sig->result, t == VOID ? integer(loc, 0) : result(c, op, t));
+    return rvalue(sig->result, t == types::VOID ? integer(loc, 0) : result(c, op, t));
 }
 
-static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, Location loc)
+static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Location loc)
 {
-    const Function *f = &c->module->functions[id];
-    Expr e = call(c, &c->prototypes[id], f->name, receiver, NULL, loc);
+    const types::Function *f = &c->module->functions[id];
+    Expr e = call(c, &c->prototypes[id], f->name, receiver, 0, loc);
     if (f->no_return) {
-        append(c, loc, UNREACHABLE);
+        append(c, loc, types::UNREACHABLE);
         block_end(c);
     }
     return e;
 }
 
-static Expr call_indirect(Frontend *c, Expr fn, Location loc)
+static Expr call_indirect(Frontend *c, Expr fn, source::Location loc)
 {
     CType type = kind(c, fn.type) == C_FUNCTION ? fn.type : pointed(c, fn.type, loc);
-    Value target;
+    types::Value target;
     if (kind(c, type) != C_FUNCTION)
-        fail(loc, "called pointer does not point to a function", NULL);
+        abi::fail(loc, "called pointer does not point to a function", 0);
     target = load(c, fn, loc);
-    return call(c, &c->function_types[c->types[type].ref], NULL, NULL, &target, loc);
+    return call(c, &c->function_types[c->types[type].ref], 0, 0, &target, loc);
 }
 
-static Expr global_expr(Frontend *c, unsigned index, Location loc)
+static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
 {
-    Global *g = &c->module->globals[index];
-    Operation *op = append(c, loc, ADDRESS);
-    op->type = PTR;
-    strcpy(op->name, g->name);
-    return (Expr){c->global_types[index], result(c, op, PTR), 1};
+    types::Global *g = &c->module->globals[index];
+    types::Operation *op = append(c, loc, types::ADDRESS);
+    op->type = types::PTR;
+    abi::strcpy(op->name, g->name);
+    return (Expr){c->global_types[index], result(c, op, types::PTR), 1};
 }
 
-static int64_t signed_bits(uint64_t n)
+static types::int64_t signed_bits(types::uint64_t n)
 {
-    return n <= INT64_MAX ? (int64_t)n : -1 - (int64_t)(UINT64_MAX - n);
+    return n <= 9223372036854775807L ? (types::int64_t)n : -1 - (types::int64_t)(18446744073709551615UL - n);
 }
 
-static unsigned char *string_bytes(Parser *p, unsigned *length)
+static unsigned char *string_bytes(types::Parser *p, unsigned *length)
 {
-    Location loc = p->loc;
+    source::Location loc = p->loc;
     unsigned size = 0, capacity = 0;
-    unsigned char *data = NULL;
+    unsigned char *data = 0;
     do {
         const unsigned char *s = (const unsigned char *)p->token_start + 1;
         const unsigned char *end = s + p->token_size - 2;
         while (s != end) {
-            if (size == MAX_INITIALIZED_DATA - 1)
-                fail(loc, "string literal exceeds size limit", NULL);
+            if (size == types::MAX_INITIALIZED_DATA - 1)
+                abi::fail(loc, "string literal exceeds size limit", 0);
             if (size + 1 >= capacity) {
                 capacity = capacity ? capacity * 2 : 32;
-                data = host_resize(data, capacity);
+                data = abi::host_resize(data, capacity);
             }
-            data[size++] = (unsigned char)c_literal_byte(&s, end, p->loc);
+            data[size++] = (unsigned char)abi::c_literal_byte(&s, end, p->loc);
         }
-        next(p);
-    } while (!strcmp(p->text, "\""));
+        abi::next(p);
+    } while (!abi::strcmp(p->text, "\""));
     if (!data)
-        data = host_resize(NULL, 1);
+        data = abi::host_resize(0, 1);
     data[size++] = 0;
     *length = size;
     return data;
@@ -1289,21 +1291,21 @@ static unsigned char *string_bytes(Parser *p, unsigned *length)
 
 static unsigned string_object(Frontend *c)
 {
-    Location loc = c->p->loc;
+    source::Location loc = c->p->loc;
     unsigned size, index = c->module->global_count;
     unsigned char *data;
-    Global *g;
-    if (index == MAX_GLOBALS)
-        fail(loc, "too many global objects for string literal", NULL);
+    types::Global *g;
+    if (index == types::MAX_GLOBALS)
+        abi::fail(loc, "too many global objects for string literal", 0);
     data = string_bytes(c->p, &size);
     g = &c->module->globals[c->module->global_count++];
-    memset(g, 0, sizeof *g);
-    strcpy(g->name, "ccx.string.");
-    decimal(g->name + strlen(g->name), index);
+    abi::memset(g, 0, sizeof *g);
+    abi::strcpy(g->name, "ccx.string.");
+    decimal(g->name + abi::strlen(g->name), index);
     g->loc = loc;
     g->size = size;
     g->alignment = 1;
-    g->storage = RODATA;
+    g->storage = types::RODATA;
     g->internal = 1;
     g->initial = data;
     c->global_types[index] = intern_extent(c, C_ARRAY, scalar(c, C_CHAR), size, 0);
@@ -1312,36 +1314,36 @@ static unsigned string_object(Frontend *c)
 
 static Expr string_literal(Frontend *c)
 {
-    Location loc = c->p->loc;
+    source::Location loc = c->p->loc;
     unsigned index = string_object(c);
     return global_expr(c, index, loc);
 }
 
 static Expr integer_literal(Frontend *c)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
     int uns, wide;
-    uint64_t bits = c_number(p, &uns, &wide);
+    types::uint64_t bits = abi::c_number(p, &uns, &wide);
     CKind k = wide == 2 ? (uns ? C_ULLONG : C_LLONG)
             : wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
-    int64_t n = !wide && bits > INT32_MAX ? (int64_t)bits - INT64_C(4294967296)
+    types::int64_t n = !wide && bits > 2147483647 ? (types::int64_t)bits - 4294967296L
                                         : signed_bits(bits);
     return rvalue(scalar(c, k), integer(loc, n));
 }
 
-static uint64_t constant_bits(Frontend *c, Expr e)
+static types::uint64_t constant_bits(Frontend *c, Expr e)
 {
-    uint64_t n = (uint64_t)e.value.integer;
-    return kind(c, e.type) == C_UINT ? n & UINT32_MAX : n;
+    types::uint64_t n = (types::uint64_t)e.value.integer;
+    return kind(c, e.type) == C_UINT ? n & 4294967295U : n;
 }
 
-static Expr constant_result(Frontend *c, CType type, uint64_t bits, Location loc)
+static Expr constant_result(Frontend *c, CType type, types::uint64_t bits, source::Location loc)
 {
-    int64_t value;
-    if (lower_type(c, type, loc) == I32) {
-        bits &= UINT32_MAX;
-        value = bits > INT32_MAX ? (int64_t)bits - INT64_C(4294967296) : (int64_t)bits;
+    types::int64_t value;
+    if (lower_type(c, type, loc) == types::I32) {
+        bits &= 4294967295U;
+        value = bits > 2147483647 ? (types::int64_t)bits - 4294967296L : (types::int64_t)bits;
     } else {
         value = signed_bits(bits);
     }
@@ -1350,37 +1352,37 @@ static Expr constant_result(Frontend *c, CType type, uint64_t bits, Location loc
 
 static int type_parenthesis(Frontend *c)
 {
-    Parser look = *c->p;
-    return take(&look, "(") && type_token(c, &look);
+    types::Parser look = *c->p;
+    return abi::take(&look, "(") && type_token(c, &look);
 }
 
-static CType parenthesized_type(Frontend *c, Location loc)
+static CType parenthesized_type(Frontend *c, source::Location loc)
 {
-    char unused[NAME_SIZE] = {0};
+    char unused[types::NAME_SIZE] = {0};
     CType t;
-    expect(c->p, "(");
+    abi::expect(c->p, "(");
     t = declarator(c, base_type(c, 0), unused, 0);
     if (unused[0])
-        fail(loc, "type name cannot declare an identifier", unused);
-    expect(c->p, ")");
+        abi::fail(loc, "type name cannot declare an identifier", unused);
+    abi::expect(c->p, ")");
     return t;
 }
 
 static Expr unary(Frontend *c);
 
 /* Parse and type-check an unevaluated operand before discarding the IR it produced. */
-static CType unevaluated_type(Frontend *c, Location loc)
+static CType unevaluated_type(Frontend *c, source::Location loc)
 {
-    Function *previous = c->fn, *f = previous;
+    types::Function *previous = c->fn, *f = previous;
     int active = c->block;
-    Block saved = {0};
+    types::Block saved = {0};
     unsigned operations, definitions, blocks;
     unsigned globals = c->module->global_count;
     int temporary = !f || active < 0;
     CType t;
     if (temporary) {
-        f = host_resize(NULL, sizeof *f);
-        memset(f, 0, sizeof *f);
+        f = abi::host_resize(0, sizeof *f);
+        abi::memset(f, 0, sizeof *f);
         c->fn = f;
         block_enter(c, block_new(c, loc));
     } else if (active >= 0) {
@@ -1391,9 +1393,9 @@ static CType unevaluated_type(Frontend *c, Location loc)
     blocks = f->blocks;
     t = unary(c).type;
     while (c->module->global_count > globals) {
-        Global *g = &c->module->globals[--c->module->global_count];
-        host_resize(g->initial, 0);
-        memset(g, 0, sizeof *g);
+        types::Global *g = &c->module->globals[--c->module->global_count];
+        abi::host_resize(g->initial, 0);
+        abi::memset(g, 0, sizeof *g);
     }
     if (!temporary) {
         f->operations = operations;
@@ -1402,15 +1404,15 @@ static CType unevaluated_type(Frontend *c, Location loc)
         if (active >= 0)
             f->block[active] = saved;
     } else {
-        ir_free_function(f);
-        host_resize(f, 0);
+        abi::ir_free_function(f);
+        abi::host_resize(f, 0);
         c->fn = previous;
     }
     c->block = active;
     return t;
 }
 
-static Expr size_of(Frontend *c, Location loc)
+static Expr size_of(Frontend *c, source::Location loc)
 {
     CType t = type_parenthesis(c) ? parenthesized_type(c, loc) : unevaluated_type(c, loc);
     unsigned alignment, size;
@@ -1418,7 +1420,7 @@ static Expr size_of(Frontend *c, Location loc)
     return rvalue(scalar(c, C_ULONG), integer(loc, size));
 }
 
-static Expr alignment_of(Frontend *c, Location loc)
+static Expr alignment_of(Frontend *c, source::Location loc)
 {
     CType type = parenthesized_type(c, loc);
     unsigned alignment;
@@ -1426,93 +1428,93 @@ static Expr alignment_of(Frontend *c, Location loc)
     return rvalue(scalar(c, C_ULONG), integer(loc, alignment));
 }
 
-static Expr offset_of(Frontend *c, Location loc)
+static Expr offset_of(Frontend *c, source::Location loc)
 {
-    Parser *p = c->p;
-    char unused[NAME_SIZE] = {0};
+    types::Parser *p = c->p;
+    char unused[types::NAME_SIZE] = {0};
     unsigned offset = 0;
     CType type;
-    expect(p, "(");
+    abi::expect(p, "(");
     type = declarator(c, base_type(c, 0), unused, 0);
     if (unused[0])
-        fail(loc, "offsetof requires a type name", unused);
-    expect(p, ",");
+        abi::fail(loc, "offsetof requires a type name", unused);
+    abi::expect(p, ",");
     for (;;) {
         Member *field;
         Record *record;
-        char id[NAME_SIZE];
+        char id[types::NAME_SIZE];
         if (kind(c, type) != C_RECORD)
-            fail(loc, "offsetof requires a structure member", NULL);
+            abi::fail(loc, "offsetof requires a structure member", 0);
         record = &c->records[c->types[type].ref];
-        name(p, id);
+        abi::name(p, id);
         field = member(record, id);
         if (!complete_record(c, record) || !field || field->method >= 0)
-            fail(loc, "offsetof requires a data member of a complete structure", id);
+            abi::fail(loc, "offsetof requires a data member of a complete structure", id);
         offset += field->offset;
         type = field->type;
-        while (take(p, "[")) {
+        while (abi::take(p, "[")) {
             unsigned alignment, size;
-            int64_t index;
+            types::int64_t index;
             if (kind(c, type) != C_ARRAY)
-                fail(loc, "offsetof subscript requires an array member", NULL);
+                abi::fail(loc, "offsetof subscript requires an array member", 0);
             index = constant_expression(c, 1).value.integer;
-            if (index < 0 || (uint64_t)index >= c->types[type].extent)
-                fail(loc, "offsetof array index is out of bounds", NULL);
+            if (index < 0 || (types::uint64_t)index >= c->types[type].extent)
+                abi::fail(loc, "offsetof array index is out of bounds", 0);
             type = array_element(c, type);
             size = layout(c, type, &alignment, loc);
             offset += (unsigned)index * size;
-            expect(p, "]");
+            abi::expect(p, "]");
         }
-        if (!take(p, "."))
+        if (!abi::take(p, "."))
             break;
     }
-    expect(p, ")");
+    abi::expect(p, ")");
     return rvalue(scalar(c, C_ULONG), integer(loc, offset));
 }
 
 static Expr constant_unary(Frontend *c)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
     Expr result;
     if (c->constant_depth >= 64)
-        fail(loc, "constant expression nesting limit reached", NULL);
+        abi::fail(loc, "constant expression nesting limit reached", 0);
     c->constant_depth++;
-    if (take(p, "(")) {
+    if (abi::take(p, "(")) {
         result = constant_expression(c, 1);
-        expect(p, ")");
+        abi::expect(p, ")");
     } else if (is(c, "+") || is(c, "-") || is(c, "~") || is(c, "!")) {
         char op = p->text[0];
-        uint64_t n;
-        next(p);
+        types::uint64_t n;
+        abi::next(p);
         result = constant_unary(c);
         n = constant_bits(c, result);
         if (op == '-') {
             if (!unsigned_type(c, result.type) &&
-                result.value.integer == (lower_type(c, result.type, loc) == I32 ? INT32_MIN : INT64_MIN))
-                fail(loc, "signed overflow in constant expression", NULL);
-            result = constant_result(c, result.type, UINT64_C(0) - n, loc);
+                result.value.integer == (lower_type(c, result.type, loc) == types::I32 ? (-2147483647 - 1) : (-9223372036854775807L - 1)))
+                abi::fail(loc, "signed overflow in constant expression", 0);
+            result = constant_result(c, result.type, 0UL - n, loc);
         } else if (op == '~') {
             result = constant_result(c, result.type, ~n, loc);
         } else if (op == '!') {
             result = rvalue(scalar(c, C_INT), integer(loc, !n));
         }
-    } else if (take(p, "sizeof")) {
+    } else if (abi::take(p, "sizeof")) {
         result = size_of(c, loc);
-    } else if (take(p, "_Alignof")) {
+    } else if (abi::take(p, "_Alignof")) {
         result = alignment_of(c, loc);
-    } else if (take(p, "__builtin_offsetof")) {
+    } else if (abi::take(p, "__builtin_offsetof")) {
         result = offset_of(c, loc);
     } else if (p->text[0] == '\'') {
-        result = rvalue(scalar(c, C_INT), integer(loc, c_character_constant(p, (int)c->target->char_signed)));
+        result = rvalue(scalar(c, C_INT), integer(loc, abi::c_character_constant(p, (int)c->target->char_signed)));
     } else if (p->text[0] >= '0' && p->text[0] <= '9') {
         result = integer_literal(c);
     } else {
-        char id[NAME_SIZE];
-        const SourceModule *imported = read_name(c, p, id);
+        char id[types::NAME_SIZE];
+        const types::SourceModule *imported = read_name(c, p, id);
         const Local *entry = file_name(c, imported, id);
         if (!entry || entry->alias || entry->object.lvalue || entry->object.value.name[0])
-            fail(loc, "expected integer constant expression", id);
+            abi::fail(loc, "expected integer constant expression", id);
         result = entry->object;
     }
     c->constant_depth--;
@@ -1521,21 +1523,21 @@ static Expr constant_unary(Frontend *c)
 
 static int constant_precedence(const char *name)
 {
-    if (!strcmp(name, "|")) return 1;
-    if (!strcmp(name, "^")) return 2;
-    if (!strcmp(name, "&")) return 3;
-    if (!strcmp(name, "==") || !strcmp(name, "!=")) return 4;
-    if (!strcmp(name, "<") || !strcmp(name, ">") || !strcmp(name, "<=") || !strcmp(name, ">=")) return 5;
-    if (!strcmp(name, "<<") || !strcmp(name, ">>")) return 6;
-    if (!strcmp(name, "+") || !strcmp(name, "-")) return 7;
-    if (!strcmp(name, "*") || !strcmp(name, "/") || !strcmp(name, "%")) return 8;
+    if (!abi::strcmp(name, "|")) return 1;
+    if (!abi::strcmp(name, "^")) return 2;
+    if (!abi::strcmp(name, "&")) return 3;
+    if (!abi::strcmp(name, "==") || !abi::strcmp(name, "!=")) return 4;
+    if (!abi::strcmp(name, "<") || !abi::strcmp(name, ">") || !abi::strcmp(name, "<=") || !abi::strcmp(name, ">=")) return 5;
+    if (!abi::strcmp(name, "<<") || !abi::strcmp(name, ">>")) return 6;
+    if (!abi::strcmp(name, "+") || !abi::strcmp(name, "-")) return 7;
+    if (!abi::strcmp(name, "*") || !abi::strcmp(name, "/") || !abi::strcmp(name, "%")) return 8;
     return 0;
 }
 
-static int64_t constant_signed_op(char op, int64_t a, int64_t b, int wide, Location loc)
+static types::int64_t constant_signed_op(char op, types::int64_t a, types::int64_t b, int wide, source::Location loc)
 {
-    int64_t low = wide ? INT64_MIN : INT32_MIN;
-    int64_t high = wide ? INT64_MAX : INT32_MAX;
+    types::int64_t low = wide ? (-9223372036854775807L - 1) : (-2147483647 - 1);
+    types::int64_t high = wide ? 9223372036854775807L : 2147483647;
     switch (op) {
     case '+':
         if ((b > 0 && a > high - b) || (b < 0 && a < low - b))
@@ -1552,59 +1554,59 @@ static int64_t constant_signed_op(char op, int64_t a, int64_t b, int wide, Locat
         return a * b;
     default:
         if (!b)
-            fail(loc, "division by zero in constant expression", NULL);
+            abi::fail(loc, "division by zero in constant expression", 0);
         if (a == low && b == -1)
             break;
         return op == '/' ? a / b : a % b;
     }
-    fail(loc, "signed overflow in constant expression", NULL);
+    abi::fail(loc, "signed overflow in constant expression", 0);
 }
 
-static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, Location loc)
+static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, source::Location loc)
 {
     CType t = op == '<' || op == '>' ? left.type : promoted(c, left.type, right.type);
-    uint64_t a = constant_bits(c, left), b = constant_bits(c, right), value;
-    int wide = lower_type(c, t, loc) == I64;
+    types::uint64_t a = constant_bits(c, left), b = constant_bits(c, right), value;
+    int wide = lower_type(c, t, loc) == types::I64;
     int uns = unsigned_type(c, t);
     if (op == '<' || op == '>') {
         if (b >= (wide ? 64u : 32u))
-            fail(loc, "invalid shift count in constant expression", NULL);
+            abi::fail(loc, "invalid shift count in constant expression", 0);
         if (op == '<') {
-            uint64_t max = wide ? (uint64_t)INT64_MAX : INT32_MAX;
+            types::uint64_t max = wide ? (types::uint64_t)9223372036854775807L : 2147483647;
             if (!uns && a > (max >> b))
-                fail(loc, "invalid signed shift in constant expression", NULL);
+                abi::fail(loc, "invalid signed shift in constant expression", 0);
             value = a << b;
         } else {
             value = a >> b;
             if (b && !uns && left.value.integer < 0)
-                value |= UINT64_MAX << (64 - b);
+                value |= 18446744073709551615UL << (64 - b);
         }
     } else if (op == '|' || op == '^' || op == '&') {
         value = op == '|' ? a | b : op == '^' ? a ^ b : a & b;
     } else if (!uns) {
-        value = (uint64_t)constant_signed_op(op, signed_bits(a), signed_bits(b), wide, loc);
+        value = (types::uint64_t)constant_signed_op(op, signed_bits(a), signed_bits(b), wide, loc);
     } else {
         if (!wide) {
-            a &= UINT32_MAX;
-            b &= UINT32_MAX;
+            a &= 4294967295U;
+            b &= 4294967295U;
         }
         if ((op == '/' || op == '%') && !b)
-            fail(loc, "division by zero in constant expression", NULL);
+            abi::fail(loc, "division by zero in constant expression", 0);
         value = op == '+' ? a + b : op == '-' ? a - b : op == '*' ? a * b :
                 op == '/' ? a / b : a % b;
     }
     return constant_result(c, t, value, loc);
 }
 
-static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op, Location loc)
+static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op, source::Location loc)
 {
     CType t = promoted(c, left.type, right.type);
-    uint64_t a = constant_bits(c, left), b = constant_bits(c, right);
+    types::uint64_t a = constant_bits(c, left), b = constant_bits(c, right);
     int uns = unsigned_type(c, t);
     int result_value;
-    if (uns && lower_type(c, t, loc) == I32) {
-        a &= UINT32_MAX;
-        b &= UINT32_MAX;
+    if (uns && lower_type(c, t, loc) == types::I32) {
+        a &= 4294967295U;
+        b &= 4294967295U;
     }
     if (*op == '=' || *op == '!') {
         result_value = *op == '=' ? a == b : a != b;
@@ -1622,14 +1624,14 @@ static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op,
 static Expr constant_expression(Frontend *c, int minimum)
 {
     Expr e = constant_unary(c);
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     int binding;
     while ((binding = constant_precedence(p->text)) >= minimum) {
-        Location loc = p->loc;
+        source::Location loc = p->loc;
         char op[3];
         Expr right;
-        strcpy(op, p->text);
-        next(p);
+        abi::strcpy(op, p->text);
+        abi::next(p);
         right = constant_expression(c, binding + 1);
         e = binding == 4 || binding == 5 ? constant_compare(c, e, right, op, loc)
                                         : constant_operation(c, e, right, *op, loc);
@@ -1639,86 +1641,86 @@ static Expr constant_expression(Frontend *c, int minimum)
 
 static void static_assertion(Frontend *c)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
     Expr check;
     unsigned size;
     unsigned char *message;
-    expect(p, "_Static_assert");
-    expect(p, "(");
+    abi::expect(p, "_Static_assert");
+    abi::expect(p, "(");
     check = constant_expression(c, 1);
-    expect(p, ",");
+    abi::expect(p, ",");
     if (!is(c, "\""))
-        fail(loc, "static assertion requires a string literal", NULL);
+        abi::fail(loc, "static assertion requires a string literal", 0);
     message = string_bytes(p, &size);
-    expect(p, ")");
-    expect(p, ";");
+    abi::expect(p, ")");
+    abi::expect(p, ";");
     if (!check.value.integer)
-        fail(loc, "static assertion failed", (const char *)message);
-    host_resize(message, 0);
+        abi::fail(loc, "static assertion failed", (const char *)message);
+    abi::host_resize(message, 0);
 }
 
 static Expr primary(Frontend *c)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
-    if (take(p, "(")) {
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    if (abi::take(p, "(")) {
         Expr e = expression(c);
-        expect(p, ")");
+        abi::expect(p, ")");
         return e;
     }
-    if (take(p, "__builtin_offsetof"))
+    if (abi::take(p, "__builtin_offsetof"))
         return offset_of(c, loc);
     if (identifier(p->text)) {
-        char id[NAME_SIZE], symbol[NAME_SIZE];
-        const SourceModule *imported = read_name(c, p, id);
-        const SourceModule *unit = imported ? imported : c->unit;
+        char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
+        const types::SourceModule *imported = read_name(c, p, id);
+        const types::SourceModule *unit = imported ? imported : c->unit;
         const Local *entry = file_name(c, imported, id);
         int f;
         if (entry) {
             if (entry->alias)
-                fail(loc, "typedef name is not an expression", id);
+                abi::fail(loc, "typedef name is not an expression", id);
             if (entry->global_index >= 0)
                 return global_expr(c, (unsigned)entry->global_index, loc);
             return entry->object;
         }
         object_symbol(c, symbol, unit, id, loc);
-        f = ir_global(c->module, symbol);
+        f = abi::ir_global(c->module, symbol);
         if (f >= 0 && accessible_symbol(c, imported, id, c->global_exports[f]))
             return global_expr(c, (unsigned)f, loc);
         function_symbol(c, symbol, unit, id, loc);
-        f = ir_function(c->module, symbol);
+        f = abi::ir_function(c->module, symbol);
         if (f >= 0 && accessible_symbol(c, imported, id, c->function_exports[f])) {
-            Operation *op;
+            types::Operation *op;
             if (is(c, "("))
-                return call_fn(c, (unsigned)f, NULL, loc);
-            op = append(c, loc, ADDRESS);
-            op->type = PTR;
-            strcpy(op->name, symbol);
-            return rvalue(function_type(c, &c->prototypes[f]), result(c, op, PTR));
+                return call_fn(c, (unsigned)f, 0, loc);
+            op = append(c, loc, types::ADDRESS);
+            op->type = types::PTR;
+            abi::strcpy(op->name, symbol);
+            return rvalue(function_type(c, &c->prototypes[f]), result(c, op, types::PTR));
         }
-        fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
+        abi::fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9')
         return integer_literal(c);
     if (p->text[0] == '\'')
-        return rvalue(scalar(c, C_INT), integer(loc, c_character_constant(p, (int)c->target->char_signed)));
+        return rvalue(scalar(c, C_INT), integer(loc, abi::c_character_constant(p, (int)c->target->char_signed)));
     if (is(c, "\""))
         return string_literal(c);
-    fail(loc, "expected C expression", p->text);
+    abi::fail(loc, "expected C expression", p->text);
 }
 
-static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, Location loc);
-static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, Location loc);
+static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, source::Location loc);
+static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc);
 static int modifiable(Frontend *c, CType type);
 
-static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, Location loc)
+static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source::Location loc)
 {
     Expr old, one, new_value;
-    Value updated;
+    types::Value updated;
     if (dest.lvalue != LVALUE || !modifiable(c, dest.type) ||
         (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
-        fail(loc, "increment requires a modifiable integer or pointer object", NULL);
+        abi::fail(loc, "increment requires a modifiable integer or pointer object", 0);
     old = rvalue(dest.type, load(c, dest, loc));
     one = rvalue(scalar(c, C_INT), integer(loc, 1));
     new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc);
@@ -1729,17 +1731,17 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, Locatio
 
 static Expr postfix_tail(Frontend *c, Expr base)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     while (is(c, ".") || is(c, "->") || is(c, "(") || is(c, "[") ||
            is(c, "++") || is(c, "--")) {
-        Location loc = p->loc;
+        source::Location loc = p->loc;
         int arrow;
-        char id[NAME_SIZE];
+        char id[types::NAME_SIZE];
         Member *m;
         Record *r;
         if (is(c, "++") || is(c, "--")) {
             int subtract = p->text[0] == '-';
-            next(p);
+            abi::next(p);
             base = increment(c, base, subtract, 1, loc);
             continue;
         }
@@ -1747,35 +1749,35 @@ static Expr postfix_tail(Frontend *c, Expr base)
             base = call_indirect(c, base, loc);
             continue;
         }
-        if (take(p, "[")) {
+        if (abi::take(p, "[")) {
             Expr index = expression(c);
             Expr address;
-            expect(p, "]");
+            abi::expect(p, "]");
             address = pointer_arithmetic(c, base, index, 0, loc);
             base = (Expr){pointed(c, address.type, loc), address.value, 1};
             continue;
         }
-        arrow = take(p, "->");
+        arrow = abi::take(p, "->");
         if (arrow) {
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
             base = (Expr){inner, load(c, base, loc), 1};
         } else {
-            expect(p, ".");
+            abi::expect(p, ".");
         }
         if (kind(c, base.type) != C_RECORD || !base.lvalue)
-            fail(loc, "member access requires an addressable structure", NULL);
-        name(p, id);
+            abi::fail(loc, "member access requires an addressable structure", 0);
+        abi::name(p, id);
         r = &c->records[c->types[base.type].ref];
         if (!complete_record(c, r))
-            fail(loc, "incomplete structure type", r->name);
+            abi::fail(loc, "incomplete structure type", r->name);
         m = member(r, id);
         if (!m)
-            fail(loc, "unknown structure member", id);
+            abi::fail(loc, "unknown structure member", id);
         if (m->method >= 0) {
             Expr receiver = rvalue(pointer(c, base.type), base.value);
             if (!is(c, "("))
-                fail(loc, "method must be called", id);
+                abi::fail(loc, "method must be called", id);
             base = call_fn(c, (unsigned)m->method, &receiver, loc);
         } else {
             base = field_object(c, base, m, loc);
@@ -1784,22 +1786,22 @@ static Expr postfix_tail(Frontend *c, Expr base)
     return base;
 }
 
-static Expr compute(Frontend *c, Kind k, const char *name, CType t,
-                    Value a, Value b, Location loc)
+static Expr compute(Frontend *c, types::Kind k, const char *name, CType t,
+                    types::Value a, types::Value b, source::Location loc)
 {
-    Operation *op = append(c, loc, k);
-    Type ir_type = lower_type(c, t, loc), out = k == COMPARE ? I32 : ir_type;
+    types::Operation *op = append(c, loc, k);
+    types::Type ir_type = lower_type(c, t, loc), out = k == types::COMPARE ? types::I32 : ir_type;
     op->type = ir_type;
-    strcpy(op->name, name);
+    abi::strcpy(op->name, name);
     op->args[0] = a;
     op->args[1] = b;
-    return rvalue(k == COMPARE ? scalar(c, C_INT) : t, result(c, op, out));
+    return rvalue(k == types::COMPARE ? scalar(c, C_INT) : t, result(c, op, out));
 }
 
-static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, Location loc)
+static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, source::Location loc)
 {
     CType wide = scalar(c, C_LONG);
-    Value address, index;
+    types::Value address, index;
     unsigned align, size;
     base = decay(c, base);
     offset = decay(c, offset);
@@ -1809,24 +1811,24 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
         offset = saved;
     }
     if (kind(c, base.type) != C_POINTER || !integer_type(c, offset.type))
-        fail(loc, "pointer arithmetic requires a pointer and an integer", NULL);
+        abi::fail(loc, "pointer arithmetic requires a pointer and an integer", 0);
     size = layout(c, pointed(c, base.type, loc), &align, loc);
     address = load(c, base, loc);
     index = convert(c, offset, wide, loc);
     if (size != 1)
-        index = compute(c, BINARY, "mul.wrap.i64", wide, index, integer(loc, size), loc).value;
+        index = compute(c, types::BINARY, "mul.wrap.i64", wide, index, integer(loc, size), loc).value;
     if (subtract)
-        index = compute(c, BINARY, "sub.wrap.i64", wide, integer(loc, 0), index, loc).value;
+        index = compute(c, types::BINARY, "sub.wrap.i64", wide, integer(loc, 0), index, loc).value;
     return rvalue(base.type, pointer_add(c, address, index, loc));
 }
 
-static void initialize(Frontend *c, Expr dest, Location loc);
+static void initialize(Frontend *c, Expr dest, source::Location loc);
 
-static Expr explicit_cast(Frontend *c, CType dest, Expr source, Location loc)
+static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location loc)
 {
     CKind from, to = kind(c, dest);
-    Value v;
-    Operation *op;
+    types::Value v;
+    types::Operation *op;
     source = decay(c, source);
     from = kind(c, source.type);
     if (to == C_VOID) {
@@ -1838,31 +1840,31 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, Location loc)
     if (from == C_POINTER && integer_type(c, dest)) {
         CType wide = scalar(c, C_ULONG);
         v = load(c, source, loc);
-        op = append(c, loc, CAST);
-        strcpy(op->name, "ptrtoint");
-        op->type = I64;
+        op = append(c, loc, types::CAST);
+        abi::strcpy(op->name, "ptrtoint");
+        op->type = types::I64;
         op->args[0] = v;
-        source = rvalue(wide, result(c, op, I64));
+        source = rvalue(wide, result(c, op, types::I64));
     } else if (to == C_POINTER && integer_type(c, source.type)) {
         v = convert(c, source, scalar(c, C_ULONG), loc);
-        op = append(c, loc, CAST);
-        strcpy(op->name, "inttoptr");
-        op->type = PTR;
+        op = append(c, loc, types::CAST);
+        abi::strcpy(op->name, "inttoptr");
+        op->type = types::PTR;
         op->args[0] = v;
-        return rvalue(dest, result(c, op, PTR));
+        return rvalue(dest, result(c, op, types::PTR));
     }
     if (!integer_type(c, source.type) || !integer_type(c, dest))
-        fail(loc, "unsupported scalar cast", NULL);
+        abi::fail(loc, "unsupported scalar cast", 0);
     return rvalue(dest, convert(c, source, dest, loc));
 }
 
 static Expr unary(Frontend *c)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
-    if (take(p, "sizeof"))
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    if (abi::take(p, "sizeof"))
         return size_of(c, loc);
-    if (take(p, "_Alignof"))
+    if (abi::take(p, "_Alignof"))
         return alignment_of(c, loc);
     if (type_parenthesis(c)) {
         CType t = parenthesized_type(c, loc);
@@ -1873,42 +1875,42 @@ static Expr unary(Frontend *c)
         }
         return explicit_cast(c, t, unary(c), loc);
     }
-    if (take(p, "&")) {
+    if (abi::take(p, "&")) {
         Expr e = unary(c);
         if (e.lvalue != LVALUE && kind(c, e.type) != C_FUNCTION)
-            fail(loc, "address-of requires an lvalue", NULL);
+            abi::fail(loc, "address-of requires an lvalue", 0);
         return rvalue(pointer(c, e.type), e.value);
     }
-    if (take(p, "*")) {
+    if (abi::take(p, "*")) {
         Expr e = decay(c, unary(c));
         CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
         return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION};
     }
-    if (take(p, "!")) {
+    if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
-        return compute(c, COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+        return compute(c, types::COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
     }
     if (is(c, "++") || is(c, "--")) {
         int subtract = p->text[0] == '-';
-        next(p);
+        abi::next(p);
         return increment(c, unary(c), subtract, 0, loc);
     }
     if (is(c, "-") || is(c, "+") || is(c, "~")) {
         char symbol = p->text[0];
         Expr e;
-        Value v;
-        next(p);
+        types::Value v;
+        abi::next(p);
         e = unary(c);
         if (!integer_type(c, e.type))
-            fail(loc, "unary arithmetic requires an integer", NULL);
+            abi::fail(loc, "unary arithmetic requires an integer", 0);
         v = load(c, e, loc);
         e.type = promoted(c, e.type, scalar(c, C_INT));
         if (symbol == '+')
             return rvalue(e.type, v);
         if (symbol == '~')
-            return compute(c, BINARY, lower_type(c, e.type, loc) == I32 ? "xor.i32" : "xor.i64",
+            return compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "xor.i32" : "xor.i64",
                            e.type, v, integer(loc, -1), loc);
-        return compute(c, BINARY, lower_type(c, e.type, loc) == I32 ? "sub.wrap.i32" : "sub.wrap.i64",
+        return compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                        e.type, integer(loc, 0), v, loc);
     }
     return postfix_tail(c, primary(c));
@@ -1921,17 +1923,17 @@ enum {
 
 static int precedence(const char *op)
 {
-    if (!strcmp(op, "||")) return PREC_LOGICAL_OR;
-    if (!strcmp(op, "&&")) return PREC_LOGICAL_AND;
-    if (!strcmp(op, "|")) return PREC_BIT_OR;
-    if (!strcmp(op, "^")) return PREC_BIT_XOR;
-    if (!strcmp(op, "&")) return PREC_BIT_AND;
-    if (!strcmp(op, "==") || !strcmp(op, "!=")) return PREC_EQUALITY;
-    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">="))
+    if (!abi::strcmp(op, "||")) return PREC_LOGICAL_OR;
+    if (!abi::strcmp(op, "&&")) return PREC_LOGICAL_AND;
+    if (!abi::strcmp(op, "|")) return PREC_BIT_OR;
+    if (!abi::strcmp(op, "^")) return PREC_BIT_XOR;
+    if (!abi::strcmp(op, "&")) return PREC_BIT_AND;
+    if (!abi::strcmp(op, "==") || !abi::strcmp(op, "!=")) return PREC_EQUALITY;
+    if (!abi::strcmp(op, "<") || !abi::strcmp(op, ">") || !abi::strcmp(op, "<=") || !abi::strcmp(op, ">="))
         return PREC_RELATIONAL;
-    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return PREC_SHIFT;
-    if (!strcmp(op, "+") || !strcmp(op, "-")) return PREC_ADDITIVE;
-    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return PREC_MULTIPLICATIVE;
+    if (!abi::strcmp(op, "<<") || !abi::strcmp(op, ">>")) return PREC_SHIFT;
+    if (!abi::strcmp(op, "+") || !abi::strcmp(op, "-")) return PREC_ADDITIVE;
+    if (!abi::strcmp(op, "*") || !abi::strcmp(op, "/") || !abi::strcmp(op, "%")) return PREC_MULTIPLICATIVE;
     return 0;
 }
 
@@ -1949,12 +1951,12 @@ static CType promoted(Frontend *c, CType a, CType b)
     return scalar(c, x == C_UINT || y == C_UINT ? C_UINT : C_INT);
 }
 
-static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, Location loc)
+static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
 {
     char oper = *symbol;
     CType t = promoted(c, left.type, oper == '<' || oper == '>' ? scalar(c, C_INT) : right.type);
-    char opcode[NAME_SIZE];
-    Value a, b;
+    char opcode[types::NAME_SIZE];
+    types::Value a, b;
     left = decay(c, left);
     right = decay(c, right);
     if (*symbol == '-' && kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER) {
@@ -1964,43 +1966,43 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, L
         unsigned align, bytes = layout(c, lt, &align, loc);
         Expr distance;
         if (lt != rt)
-            fail(loc, "pointer subtraction requires compatible element types", NULL);
+            abi::fail(loc, "pointer subtraction requires compatible element types", 0);
         a = load(c, left, loc);
         b = load(c, right, loc);
-        distance = compute(c, PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
+        distance = compute(c, types::PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
         return bytes == 1 ? distance :
-               compute(c, BINARY, "div.s.i64", wide, distance.value, integer(loc, bytes), loc);
+               compute(c, types::BINARY, "div.s.i64", wide, distance.value, integer(loc, bytes), loc);
     }
     if ((*symbol == '+' || *symbol == '-') &&
         (kind(c, left.type) == C_POINTER || kind(c, right.type) == C_POINTER ||
          kind(c, left.type) == C_ARRAY || kind(c, right.type) == C_ARRAY))
         return pointer_arithmetic(c, left, right, *symbol == '-', loc);
     if (!integer_type(c, left.type) || !integer_type(c, right.type))
-        fail(loc, "arithmetic requires integer operands", symbol);
+        abi::fail(loc, "arithmetic requires integer operands", symbol);
     switch (oper) {
-    case '+': strcpy(opcode, "add.wrap."); break;
-    case '-': strcpy(opcode, "sub.wrap."); break;
-    case '*': strcpy(opcode, "mul.wrap."); break;
-    case '/': strcpy(opcode, unsigned_type(c, t) ? "div.u." : "div.s."); break;
-    case '%': strcpy(opcode, unsigned_type(c, t) ? "rem.u." : "rem.s."); break;
-    case '&': strcpy(opcode, "and."); break;
-    case '^': strcpy(opcode, "xor."); break;
-    case '|': strcpy(opcode, "or."); break;
-    case '<': strcpy(opcode, "shl."); break;
-    case '>': strcpy(opcode, unsigned_type(c, t) ? "shr.u." : "shr.s."); break;
-    default: fail(loc, "unsupported arithmetic operator", symbol);
+    case '+': abi::strcpy(opcode, "add.wrap."); break;
+    case '-': abi::strcpy(opcode, "sub.wrap."); break;
+    case '*': abi::strcpy(opcode, "mul.wrap."); break;
+    case '/': abi::strcpy(opcode, unsigned_type(c, t) ? "div.u." : "div.s."); break;
+    case '%': abi::strcpy(opcode, unsigned_type(c, t) ? "rem.u." : "rem.s."); break;
+    case '&': abi::strcpy(opcode, "and."); break;
+    case '^': abi::strcpy(opcode, "xor."); break;
+    case '|': abi::strcpy(opcode, "or."); break;
+    case '<': abi::strcpy(opcode, "shl."); break;
+    case '>': abi::strcpy(opcode, unsigned_type(c, t) ? "shr.u." : "shr.s."); break;
+    default: abi::fail(loc, "unsupported arithmetic operator", symbol);
     }
-    strcat(opcode, ir_type_name(lower_type(c, t, loc)));
+    abi::strcat(opcode, abi::ir_type_name(lower_type(c, t, loc)));
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
-    return compute(c, BINARY, opcode, t, a, b, loc);
+    return compute(c, types::BINARY, opcode, t, a, b, loc);
 }
 
-static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, Location loc)
+static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
 {
     int equality = *symbol == '=' || *symbol == '!';
     CType t;
-    Value a, b;
+    types::Value a, b;
     Expr answer;
     left = decay(c, left);
     right = decay(c, right);
@@ -2013,38 +2015,38 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, L
     else if (equality && kind(c, right.type) == C_POINTER)
         t = right.type;
     else
-        fail(loc, "unsupported comparison operand types", symbol);
+        abi::fail(loc, "unsupported comparison operand types", symbol);
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
     if (equality)
-        return compute(c, COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
-    if (!strcmp(symbol, ">") || !strcmp(symbol, "<=")) {
-        Value saved = a;
+        return compute(c, types::COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
+    if (!abi::strcmp(symbol, ">") || !abi::strcmp(symbol, "<=")) {
+        types::Value saved = a;
         a = b;
         b = saved;
     }
-    answer = compute(c, COMPARE, kind(c, t) == C_POINTER || unsigned_type(c, t) ? "lt.u" : "lt.s",
+    answer = compute(c, types::COMPARE, kind(c, t) == C_POINTER || unsigned_type(c, t) ? "lt.u" : "lt.s",
                      t, a, b, loc);
     if (symbol[1] == '=')
-        answer = compute(c, COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
+        answer = compute(c, types::COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
     return answer;
 }
 
-static Expr merge(Frontend *c, unsigned id, CType type, Location loc)
+static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
 {
-    char value[NAME_SIZE];
-    Block *block = &c->fn->block[id];
+    char value[types::NAME_SIZE];
+    types::Block *block = &c->fn->block[id];
     numbered(value, 'v', c->fn->definitions);
     block->argc = 1;
     int aggregate = kind(c, type) == C_RECORD;
-    block->param_base = ir_define(c->fn, loc, value, aggregate ? PTR : lower_type(c, type, loc), (int)id, -1);
+    block->param_base = abi::ir_define(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc), (int)id, -1);
     block_enter(c, id);
     return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_TEMPORARY : 0};
 }
 
-static void jump_value(Frontend *c, unsigned id, Value v, Location loc)
+static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
 {
-    Operation *op = jump(c, id, loc);
+    types::Operation *op = jump(c, id, loc);
     op->edges[0].argc = 1;
     op->edges[0].args[0] = v;
 }
@@ -2052,14 +2054,14 @@ static void jump_value(Frontend *c, unsigned id, Value v, Location loc)
 static Expr binary_expr(Frontend *c, int minimum)
 {
     Expr left = unary(c);
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     int power;
     while ((power = precedence(p->text)) >= minimum) {
-        Location loc = p->loc;
-        char symbol[NAME_SIZE];
+        source::Location loc = p->loc;
+        char symbol[types::NAME_SIZE];
         Expr right;
-        strcpy(symbol, p->text);
-        next(p);
+        abi::strcpy(symbol, p->text);
+        abi::next(p);
         if (power <= PREC_LOGICAL_AND) {
             unsigned eval = block_new(c, loc), shortcut = block_new(c, loc), join = block_new(c, loc);
             int disjunction = *symbol == '|';
@@ -2068,7 +2070,7 @@ static Expr binary_expr(Frontend *c, int minimum)
             jump_value(c, join, integer(loc, disjunction), loc);
             block_enter(c, eval);
             right = decay(c, binary_expr(c, power + 1));
-            right = compute(c, COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
+            right = compute(c, types::COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
             jump_value(c, join, right.value, loc);
             left = merge(c, join, scalar(c, C_INT), loc);
         } else {
@@ -2080,7 +2082,7 @@ static Expr binary_expr(Frontend *c, int minimum)
     return left;
 }
 
-static CType conditional_type(Frontend *c, Expr yes, Expr no, Location loc)
+static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location loc)
 {
     CKind a = kind(c, yes.type), b = kind(c, no.type);
     if (integer_type(c, yes.type) && integer_type(c, no.type))
@@ -2095,10 +2097,10 @@ static CType conditional_type(Frontend *c, Expr yes, Expr no, Location loc)
         return qualification(c, yes.type, 0);
     if (b == C_POINTER && null_constant(c, yes))
         return qualification(c, no.type, 0);
-    fail(loc, "unsupported conditional operands", NULL);
+    abi::fail(loc, "unsupported conditional operands", 0);
 }
 
-static void conditional_result(Frontend *c, Expr value, CType type, unsigned join, Location loc)
+static void conditional_result(Frontend *c, Expr value, CType type, unsigned join, source::Location loc)
 {
     if (kind(c, type) == C_VOID)
         jump(c, join, loc);
@@ -2109,8 +2111,8 @@ static void conditional_result(Frontend *c, Expr value, CType type, unsigned joi
 static Expr conditional(Frontend *c)
 {
     Expr test = binary_expr(c, 1);
-    Location loc = c->p->loc;
-    if (take(c->p, "?")) {
+    source::Location loc = c->p->loc;
+    if (abi::take(c->p, "?")) {
         unsigned yes = block_new(c, loc), no = block_new(c, loc), join;
         int convert_yes = -1;
         Expr first, second;
@@ -2118,7 +2120,7 @@ static Expr conditional(Frontend *c)
         branch(c, test, yes, no, loc);
         block_enter(c, yes);
         first = decay(c, expression(c));
-        expect(c->p, ":");
+        abi::expect(c->p, ":");
         if (c->block >= 0) {
             convert_yes = (int)block_new(c, loc);
             jump(c, (unsigned)convert_yes, loc);
@@ -2143,7 +2145,7 @@ static Expr conditional(Frontend *c)
     return test;
 }
 
-static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, Location loc)
+static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, source::Location loc)
 {
     CType byte = scalar(c, C_UCHAR), wide = scalar(c, C_ULONG);
     unsigned loop = block_new(c, loc), step = block_new(c, loc), end = block_new(c, loc);
@@ -2155,21 +2157,21 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, Locat
     to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
                 pointer_add(c, dest.value, offset.value, loc), LVALUE};
     store(c, to, load(c, from, loc), loc);
-    next_offset = compute(c, BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
-    test = compute(c, COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
+    next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
+    test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
     branch(c, test, end, step, loc);
     block_enter(c, step);
     jump_value(c, loop, next_offset.value, loc);
     block_enter(c, end);
 }
 
-static void copy_object(Frontend *c, Expr dest, Expr source, Location loc)
+static void copy_object(Frontend *c, Expr dest, Expr source, source::Location loc)
 {
     CKind k = kind(c, dest.type);
     if (k == C_RECORD || k == C_ARRAY) {
         unsigned i, alignment, size;
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
-            fail(loc, "aggregate copy requires a compatible object", NULL);
+            abi::fail(loc, "aggregate copy requires a compatible object", 0);
         size = layout(c, dest.type, &alignment, loc);
         if (size >= 64 || (k == C_RECORD && c->records[c->types[dest.type].ref].is_union)) {
             copy_bytes(c, dest, source, size, loc);
@@ -2187,12 +2189,12 @@ static void copy_object(Frontend *c, Expr dest, Expr source, Location loc)
             }
         }
     } else {
-        Value v = convert(c, source, dest.type, loc);
+        types::Value v = convert(c, source, dest.type, loc);
         store(c, dest, v, loc);
     }
 }
 
-static void discard(Frontend *c, Expr value, Location loc)
+static void discard(Frontend *c, Expr value, source::Location loc)
 {
     CKind k = kind(c, value.type);
     if (value.lvalue != LVALUE || k == C_ARRAY || !volatile_object(c, value.type))
@@ -2229,21 +2231,21 @@ static int modifiable(Frontend *c, CType type)
 static Expr assignment(Frontend *c)
 {
     Expr lhs = conditional(c), rhs;
-    Location loc = c->p->loc;
+    source::Location loc = c->p->loc;
     const char *token = c->p->text;
-    size_t length = strlen(token);
+    types::size_t length = abi::strlen(token);
     char symbol[3] = {0};
-    Value v;
-    if (!take(c->p, "=")) {
+    types::Value v;
+    if (!abi::take(c->p, "=")) {
         if (length < 2 || length > 3 || token[length - 1] != '=')
             return lhs;
-        memcpy(symbol, token, length - 1);
-        if (!precedence(symbol) || !strcmp(symbol, "<") || !strcmp(symbol, ">"))
+        abi::memcpy(symbol, token, length - 1);
+        if (!precedence(symbol) || !abi::strcmp(symbol, "<") || !abi::strcmp(symbol, ">"))
             return lhs;
-        next(c->p);
+        abi::next(c->p);
     }
     if (lhs.lvalue != LVALUE || kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
-        fail(loc, "assignment requires a modifiable lvalue", NULL);
+        abi::fail(loc, "assignment requires a modifiable lvalue", 0);
     rhs = assignment(c);
     if (symbol[0])
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
@@ -2261,8 +2263,8 @@ static Expr expression(Frontend *c)
     Expr e = assignment(c);
     if (is(c, ",")) {
         do {
-            Location loc = c->p->loc;
-            next(c->p);
+            source::Location loc = c->p->loc;
+            abi::next(c->p);
             discard(c, e, loc);
             e = assignment(c);
         } while (is(c, ","));
@@ -2275,25 +2277,25 @@ static Expr expression(Frontend *c)
     return e;
 }
 
-static void clear_bytes(Frontend *c, Expr dest, unsigned size, Location loc)
+static void clear_bytes(Frontend *c, Expr dest, unsigned size, source::Location loc)
 {
     CType byte = qualification(c, scalar(c, C_UCHAR), volatile_object(c, dest.type) ? QUAL_VOLATILE : 0);
     CType address = pointer(c, byte);
-    Value limit = pointer_add(c, dest.value, integer(loc, size), loc), next_byte;
+    types::Value limit = pointer_add(c, dest.value, integer(loc, size), loc), next_byte;
     unsigned loop = block_new(c, loc), step = block_new(c, loc), end = block_new(c, loc);
     Expr cursor, test;
     jump_value(c, loop, dest.value, loc);
     cursor = merge(c, loop, address, loc);
     store(c, (Expr){byte, cursor.value, 1}, integer(loc, 0), loc);
     next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
-    test = compute(c, COMPARE, "eq", address, next_byte, limit, loc);
+    test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
     branch(c, test, end, step, loc);
     block_enter(c, step);
     jump_value(c, loop, next_byte, loc);
     block_enter(c, end);
 }
 
-static void initialize_zero(Frontend *c, Expr dest, Location loc)
+static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
 {
     CKind k = kind(c, dest.type);
     if (k == C_ARRAY || k == C_RECORD) {
@@ -2318,75 +2320,75 @@ static void initialize_zero(Frontend *c, Expr dest, Location loc)
     }
 }
 
-static int zero_list(Parser *p)
+static int zero_list(types::Parser *p)
 {
-    Parser after;
-    if (strcmp(p->text, "0"))
+    types::Parser after;
+    if (abi::strcmp(p->text, "0"))
         return 0;
     after = *p;
-    next(&after);
-    take(&after, ",");
-    if (!take(&after, "}"))
+    abi::next(&after);
+    abi::take(&after, ",");
+    if (!abi::take(&after, "}"))
         return 0;
     *p = after;
     return 1;
 }
 
-static unsigned char *array_string(Frontend *c, Parser *p, CType type, unsigned *length)
+static unsigned char *array_string(Frontend *c, types::Parser *p, CType type, unsigned *length)
 {
-    Parser look = *p;
-    int braced = take(&look, "{");
+    types::Parser look = *p;
+    int braced = abi::take(&look, "{");
     unsigned char *data;
     unsigned bound = c->types[type].extent;
-    if (!character_type(c, array_element(c, type)) || strcmp(look.text, "\""))
-        return NULL;
+    if (!character_type(c, array_element(c, type)) || abi::strcmp(look.text, "\""))
+        return 0;
     data = string_bytes(&look, length);
     if (bound && *length - 1 > bound)
-        fail(p->loc, "string initializer exceeds array bound", NULL);
+        abi::fail(p->loc, "string initializer exceeds array bound", 0);
     if (braced) {
-        take(&look, ",");
-        expect(&look, "}");
+        abi::take(&look, ",");
+        abi::expect(&look, "}");
     }
     *p = look;
     return data;
 }
 
-static unsigned initializer_elements(Parser *p, Location loc)
+static unsigned initializer_elements(types::Parser *p, source::Location loc)
 {
     unsigned depth = 0, count = 0;
     int element = 0;
-    expect(p, "{");
+    abi::expect(p, "{");
     while (p->text[0]) {
-        if (!depth && take(p, "}")) {
+        if (!depth && abi::take(p, "}")) {
             count += element;
             if (!count)
-                fail(loc, "empty initializer cannot determine array size", NULL);
+                abi::fail(loc, "empty initializer cannot determine array size", 0);
             return count;
         }
-        if (!depth && take(p, ",")) {
+        if (!depth && abi::take(p, ",")) {
             if (!element)
-                fail(p->loc, "missing array initializer element", NULL);
+                abi::fail(p->loc, "missing array initializer element", 0);
             count++;
             element = 0;
             continue;
         }
-        if (!strcmp(p->text, "{") || !strcmp(p->text, "(") || !strcmp(p->text, "["))
+        if (!abi::strcmp(p->text, "{") || !abi::strcmp(p->text, "(") || !abi::strcmp(p->text, "["))
             depth++;
-        else if (!strcmp(p->text, "}") || !strcmp(p->text, ")") || !strcmp(p->text, "]")) {
+        else if (!abi::strcmp(p->text, "}") || !abi::strcmp(p->text, ")") || !abi::strcmp(p->text, "]")) {
             if (!depth)
-                fail(p->loc, "invalid array initializer", NULL);
+                abi::fail(p->loc, "invalid array initializer", 0);
             depth--;
         }
         element = 1;
-        next(p);
+        abi::next(p);
     }
-    fail(loc, "unterminated array initializer", NULL);
+    abi::fail(loc, "unterminated array initializer", 0);
 }
 
-static CType complete_array(Frontend *c, CType type, Location loc)
+static CType complete_array(Frontend *c, CType type, source::Location loc)
 {
     CTypeInfo info = c->types[type];
-    Parser look;
+    types::Parser look;
     unsigned count;
     unsigned char *data;
     if (info.kind != C_ARRAY || info.extent)
@@ -2394,15 +2396,15 @@ static CType complete_array(Frontend *c, CType type, Location loc)
     look = *c->p;
     data = array_string(c, &look, type, &count);
     if (data)
-        host_resize(data, 0);
+        abi::host_resize(data, 0);
     else
         count = initializer_elements(&look, loc);
     return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
 }
 
-static void initialize(Frontend *c, Expr dest, Location loc)
+static void initialize(Frontend *c, Expr dest, source::Location loc)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     if (kind(c, dest.type) == C_ARRAY) {
         unsigned size;
         unsigned char *data = array_string(c, p, dest.type, &size);
@@ -2412,13 +2414,13 @@ static void initialize(Frontend *c, Expr dest, Location loc)
                 Expr element = array_object(c, dest, i, loc);
                 store(c, element, integer(loc, i < size ? data[i] : 0), loc);
             }
-            host_resize(data, 0);
+            abi::host_resize(data, 0);
             return;
         }
     }
-    if (!take(p, "{")) {
+    if (!abi::take(p, "{")) {
         if (kind(c, dest.type) == C_ARRAY)
-            fail(loc, "array initializer requires braces", NULL);
+            abi::fail(loc, "array initializer requires braces", 0);
         copy_object(c, dest, assignment(c), loc);
     } else if (kind(c, dest.type) == C_ARRAY) {
         unsigned i = 0, count = c->types[dest.type].extent;
@@ -2428,12 +2430,12 @@ static void initialize(Frontend *c, Expr dest, Location loc)
         }
         for (;;) {
             if (i == count)
-                fail(p->loc, "too many array initializers", NULL);
+                abi::fail(p->loc, "too many array initializers", 0);
             initialize(c, array_object(c, dest, i++, loc), loc);
-            if (!take(p, ",") || is(c, "}"))
+            if (!abi::take(p, ",") || is(c, "}"))
                 break;
         }
-        expect(p, "}");
+        abi::expect(p, "}");
         if (i < count) {
             unsigned alignment, bytes = layout(c, array_element(c, dest.type), &alignment, loc);
             if ((count - i) * bytes >= 64)
@@ -2444,8 +2446,8 @@ static void initialize(Frontend *c, Expr dest, Location loc)
         }
     } else if (kind(c, dest.type) != C_RECORD) {
         copy_object(c, dest, assignment(c), loc);
-        take(p, ",");
-        expect(p, "}");
+        abi::take(p, ",");
+        abi::expect(p, "}");
     } else {
         Record *r = &c->records[c->types[dest.type].ref];
         unsigned i = 0;
@@ -2456,8 +2458,8 @@ static void initialize(Frontend *c, Expr dest, Location loc)
         }
         if (r->is_union) {
             initialize(c, field_object(c, dest, &r->members[0], loc), loc);
-            take(p, ",");
-            expect(p, "}");
+            abi::take(p, ",");
+            abi::expect(p, "}");
             return;
         }
         for (; i < r->count; ++i) {
@@ -2465,20 +2467,20 @@ static void initialize(Frontend *c, Expr dest, Location loc)
             if (r->members[i].method >= 0)
                 continue;
             field = field_object(c, dest, &r->members[i], loc);
-            if (!done && take(p, "}"))
+            if (!done && abi::take(p, "}"))
                 done = 1;
             if (done) {
                 initialize_zero(c, field, loc);
             } else {
                 initialize(c, field, loc);
-                if (!take(p, ",")) {
-                    expect(p, "}");
+                if (!abi::take(p, ",")) {
+                    abi::expect(p, "}");
                     done = 1;
                 }
             }
         }
         if (!done)
-            expect(p, "}");
+            abi::expect(p, "}");
     }
 }
 
@@ -2488,21 +2490,21 @@ static int starts_type(Frontend *c)
 }
 
 static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
-                    Location loc)
+                    source::Location loc)
 {
     unsigned i;
     Local *l;
     for (i = scope; i < c->local_count; ++i) {
-        if (!strcmp(c->locals[i].name, name)) {
+        if (!abi::strcmp(c->locals[i].name, name)) {
             if (alias && c->locals[i].alias && c->locals[i].object.type == object.type)
                 return &c->locals[i];
-            fail(loc, "duplicate local declaration", name);
+            abi::fail(loc, "duplicate local declaration", name);
         }
     }
     if (c->local_count == C_LOCALS)
-        fail(loc, "too many C locals", NULL);
+        abi::fail(loc, "too many C locals", 0);
     l = &c->locals[c->local_count++];
-    strcpy(l->name, name);
+    abi::strcpy(l->name, name);
     l->object = object;
     l->alias = alias;
     l->global_index = -1;
@@ -2512,8 +2514,8 @@ static Local *local(Frontend *c, const char *name, Expr object, int alias, unsig
 static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scope)
 {
     do {
-        Location loc = c->p->loc;
-        char id[NAME_SIZE];
+        source::Location loc = c->p->loc;
+        char id[types::NAME_SIZE];
         CType type = declarator(c, base, id, 1);
         if (is(c, "(")) {
             Declarator decl;
@@ -2522,10 +2524,10 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
         }
         Local *entry;
         if (file_scope) {
-            char symbol[NAME_SIZE];
+            char symbol[types::NAME_SIZE];
             scoped_symbol(symbol, c->unit, id, loc);
-            if (ir_global(c->module, symbol) >= 0 || ir_function(c->module, symbol) >= 0)
-                fail(loc, "typedef conflicts with an ordinary identifier", id);
+            if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
+                abi::fail(loc, "typedef conflicts with an ordinary identifier", id);
         }
         entry = local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
         if (file_scope) {
@@ -2539,36 +2541,36 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
                     r->public_layout = 1;
             }
         }
-    } while (take(c->p, ","));
-    expect(c->p, ";");
+    } while (abi::take(c->p, ","));
+    abi::expect(c->p, ";");
 }
 
 static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,
-                               Location loc);
+                               source::Location loc);
 
 static void declaration(Frontend *c, unsigned scope)
 {
-    int alias = take(c->p, "typedef");
-    int static_storage = !alias && take(c->p, "static");
+    int alias = abi::take(c->p, "typedef");
+    int static_storage = !alias && abi::take(c->p, "static");
     CType base = base_type(c, 0);
     if (alias) {
         typedef_names(c, base, scope, 0);
         return;
     }
     do {
-        Location loc = c->p->loc;
-        char name_text[NAME_SIZE];
+        source::Location loc = c->p->loc;
+        char name_text[types::NAME_SIZE];
         CType type = declarator(c, base, name_text, 1);
         if (static_storage) {
             unsigned index = c->module->global_count;
-            char symbol[NAME_SIZE];
+            char symbol[types::NAME_SIZE];
             Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1}, 0, scope, loc);
-            strcpy(symbol, "ccx.static.");
-            decimal(symbol + strlen(symbol), index);
+            abi::strcpy(symbol, "ccx.static.");
+            decimal(symbol + abi::strlen(symbol), index);
             entry->global_index = (int)index;
             global_declaration(c, symbol, type, 0, 1, loc);
         } else {
-            int initialized = take(c->p, "=");
+            int initialized = abi::take(c->p, "=");
             CType allocation = initialized ? complete_array(c, type, loc) : type;
             Expr dest = object(c, allocation, loc);
             Local *entry = local(c, name_text, dest, 0, scope, loc);
@@ -2577,42 +2579,42 @@ static void declaration(Frontend *c, unsigned scope)
                 initialize(c, dest, loc);
             entry->object.type = allocation;
         }
-    } while (take(c->p, ","));
-    expect(c->p, ";");
+    } while (abi::take(c->p, ","));
+    abi::expect(c->p, ";");
 }
 
 static void statement(Frontend *c);
 
-static int label_ahead(const Parser *p)
+static int label_ahead(const types::Parser *p)
 {
-    Parser look = *p;
+    types::Parser look = *p;
     if (!identifier(look.text))
         return 0;
-    next(&look);
-    return take(&look, ":");
+    abi::next(&look);
+    return abi::take(&look, ":");
 }
 
-static Label *label(Frontend *c, Location loc, const char *id)
+static Label *label(Frontend *c, source::Location loc, const char *id)
 {
     unsigned i;
     Label *entry;
     for (i = 0; i < c->label_count; ++i)
-        if (!strcmp(c->labels[i].name, id))
+        if (!abi::strcmp(c->labels[i].name, id))
             return &c->labels[i];
-    if (c->label_count == MAX_BLOCKS)
-        fail(loc, "too many C labels", id);
+    if (c->label_count == types::MAX_BLOCKS)
+        abi::fail(loc, "too many C labels", id);
     entry = &c->labels[c->label_count++];
     entry->loc = loc;
     entry->block = block_new(c, loc);
     entry->defined = 0;
-    strcpy(entry->name, id);
+    abi::strcpy(entry->name, id);
     return entry;
 }
 
 static void compound(Frontend *c, unsigned scope)
 {
-    expect(c->p, "{");
-    while (!take(c->p, "}")) {
+    abi::expect(c->p, "{");
+    while (!abi::take(c->p, "}")) {
         if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
             block_enter(c, block_new(c, c->p->loc));
         if (is(c, "_Static_assert"))
@@ -2625,7 +2627,7 @@ static void compound(Frontend *c, unsigned scope)
     c->local_count = scope;
 }
 
-static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, Location loc)
+static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, source::Location loc)
 {
     if (!test.lvalue && !test.value.name[0] && test.value.integer) {
         jump(c, body, loc);
@@ -2636,7 +2638,7 @@ static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, 
     }
 }
 
-static void loop_body(Frontend *c, Loop *loop, unsigned body, Location loc)
+static void loop_body(Frontend *c, Loop *loop, unsigned body, source::Location loc)
 {
     Loop *previous = c->loop;
     int *previous_break = c->break_target;
@@ -2656,39 +2658,39 @@ static void finish_loop(Frontend *c, const Loop *loop)
         block_enter(c, (unsigned)loop->done);
 }
 
-static void for_statement(Frontend *c, Location loc)
+static void for_statement(Frontend *c, source::Location loc)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     unsigned scope = c->local_count;
     unsigned head, body;
     Loop loop;
-    expect(p, "(");
+    abi::expect(p, "(");
     if (is(c, "static"))
-        fail(p->loc, "static storage is invalid in a for initializer", NULL);
+        abi::fail(p->loc, "static storage is invalid in a for initializer", 0);
     if (starts_type(c)) {
         declaration(c, scope);
-    } else if (!take(p, ";")) {
+    } else if (!abi::take(p, ";")) {
         Expr value = expression(c);
         discard(c, value, loc);
-        expect(p, ";");
+        abi::expect(p, ";");
     }
     head = block_new(c, loc);
     body = block_new(c, loc);
     loop = (Loop){block_new(c, loc), -1};
     jump(c, head, loc);
     block_enter(c, head);
-    if (take(p, ";")) {
+    if (abi::take(p, ";")) {
         jump(c, body, loc);
     } else {
         Expr test = expression(c);
-        expect(p, ";");
+        abi::expect(p, ";");
         conditional_loop(c, test, body, &loop, loc);
     }
     block_enter(c, loop.repeat);
-    if (!take(p, ")")) {
+    if (!abi::take(p, ")")) {
         Expr value = expression(c);
         discard(c, value, loc);
-        expect(p, ")");
+        abi::expect(p, ")");
     }
     jump(c, head, loc);
     loop_body(c, &loop, body, loc);
@@ -2696,46 +2698,46 @@ static void for_statement(Frontend *c, Location loc)
     c->local_count = scope;
 }
 
-static void switch_label(Frontend *c, Location loc)
+static void switch_label(Frontend *c, source::Location loc)
 {
     Switch *selection = c->selection;
     unsigned block, i;
     if (!selection)
-        fail(loc, "case or default label outside a switch", NULL);
+        abi::fail(loc, "case or default label outside a switch", 0);
     block = block_new(c, loc);
-    if (take(c->p, "case")) {
+    if (abi::take(c->p, "case")) {
         Expr label = constant_expression(c, 1);
-        int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.integer;
+        types::int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.integer;
         for (i = 0; i < selection->count; ++i)
             if (selection->labels[i].value == value)
-                fail(loc, "duplicate case value", NULL);
+                abi::fail(loc, "duplicate case value", 0);
         selection->labels[selection->count++] = (Case){value, block};
     } else {
-        expect(c->p, "default");
+        abi::expect(c->p, "default");
         if (selection->fallback >= 0)
-            fail(loc, "duplicate default label", NULL);
+            abi::fail(loc, "duplicate default label", 0);
         selection->fallback = (int)block;
     }
-    expect(c->p, ":");
+    abi::expect(c->p, ":");
     if (c->block >= 0)
         jump(c, block, loc);
     block_enter(c, block);
     statement(c);
 }
 
-static void switch_statement(Frontend *c, Location loc)
+static void switch_statement(Frontend *c, source::Location loc)
 {
     Switch selection, *previous = c->selection;
     int *previous_break = c->break_target;
     int done;
     unsigned dispatch, i;
     Expr control;
-    Value value;
-    expect(c->p, "(");
+    types::Value value;
+    abi::expect(c->p, "(");
     control = expression(c);
-    expect(c->p, ")");
+    abi::expect(c->p, ")");
     if (!integer_type(c, control.type))
-        fail(loc, "switch requires an integer expression", NULL);
+        abi::fail(loc, "switch requires an integer expression", 0);
     selection.type = promoted(c, control.type, scalar(c, C_INT));
     selection.count = 0;
     selection.fallback = -1;
@@ -2759,7 +2761,7 @@ static void switch_statement(Frontend *c, Location loc)
     for (i = 0; i < selection.count; ++i) {
         const Case *label = &selection.labels[i];
         unsigned next = block_new(c, loc);
-        Expr matches = compute(c, COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
+        Expr matches = compute(c, types::COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
         branch(c, matches, label->block, next, loc);
         block_enter(c, next);
     }
@@ -2769,60 +2771,60 @@ static void switch_statement(Frontend *c, Location loc)
 
 static void statement(Frontend *c)
 {
-    Parser *p = c->p;
-    Location loc = p->loc;
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
     if (is(c, "{")) {
         compound(c, c->local_count);
-    } else if (take(p, "goto")) {
-        char id[NAME_SIZE];
+    } else if (abi::take(p, "goto")) {
+        char id[types::NAME_SIZE];
         Label *dest;
-        name(p, id);
-        expect(p, ";");
+        abi::name(p, id);
+        abi::expect(p, ";");
         dest = label(c, loc, id);
         jump(c, dest->block, loc);
     } else if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
-        char id[NAME_SIZE];
+        char id[types::NAME_SIZE];
         Label *dest;
-        name(p, id);
-        expect(p, ":");
+        abi::name(p, id);
+        abi::expect(p, ":");
         dest = label(c, loc, id);
         if (dest->defined)
-            fail(loc, "duplicate C label", id);
+            abi::fail(loc, "duplicate C label", id);
         dest->defined = 1;
         if (c->block >= 0)
             jump(c, dest->block, loc);
         block_enter(c, dest->block);
         statement(c);
-    } else if (take(p, "return")) {
-        Value v = integer(loc, 0);
-        Operation *op;
+    } else if (abi::take(p, "return")) {
+        types::Value v = integer(loc, 0);
+        types::Operation *op;
         if (kind(c, c->proto->result) != C_VOID)
             v = call_argument(c, expression(c), c->proto->result, loc);
-        expect(p, ";");
+        abi::expect(p, ";");
         if (c->block < 0)
             return;
         if (c->fn->no_return)
-            fail(loc, "_Noreturn function cannot return", c->fn->name);
-        op = append(c, loc, RET);
+            abi::fail(loc, "_Noreturn function cannot return", c->fn->name);
+        op = append(c, loc, types::RET);
         op->args[0] = v;
         block_end(c);
-    } else if (take(p, "switch")) {
+    } else if (abi::take(p, "switch")) {
         switch_statement(c, loc);
     } else if (is(c, "case") || is(c, "default")) {
         switch_label(c, loc);
-    } else if (take(p, "if")) {
+    } else if (abi::take(p, "if")) {
         Expr test;
         unsigned yes, no, join;
         int live;
-        expect(p, "(");
+        abi::expect(p, "(");
         test = expression(c);
-        expect(p, ")");
+        abi::expect(p, ")");
         yes = block_new(c, loc);
         no = block_new(c, loc);
         branch(c, test, yes, no, loc);
         block_enter(c, yes);
         statement(c);
-        if (take(p, "else")) {
+        if (abi::take(p, "else")) {
             live = c->block >= 0;
             join = live ? block_new(c, loc) : 0;
             if (live)
@@ -2839,59 +2841,59 @@ static void statement(Frontend *c)
                 jump(c, no, loc);
             block_enter(c, no);
         }
-    } else if (take(p, "for")) {
+    } else if (abi::take(p, "for")) {
         for_statement(c, loc);
-    } else if (take(p, "while")) {
+    } else if (abi::take(p, "while")) {
         Expr test;
         Loop loop = {block_new(c, loc), -1};
         unsigned body = block_new(c, loc);
         jump(c, loop.repeat, loc);
         block_enter(c, loop.repeat);
-        expect(p, "(");
+        abi::expect(p, "(");
         test = expression(c);
-        expect(p, ")");
+        abi::expect(p, ")");
         conditional_loop(c, test, body, &loop, loc);
         loop_body(c, &loop, body, loc);
         finish_loop(c, &loop);
-    } else if (take(p, "do")) {
+    } else if (abi::take(p, "do")) {
         Loop loop = {block_new(c, loc), -1};
         unsigned body = block_new(c, loc);
         Expr test;
         jump(c, body, loc);
         loop_body(c, &loop, body, loc);
         block_enter(c, loop.repeat);
-        expect(p, "while");
-        expect(p, "(");
+        abi::expect(p, "while");
+        abi::expect(p, "(");
         test = expression(c);
-        expect(p, ")");
-        expect(p, ";");
+        abi::expect(p, ")");
+        abi::expect(p, ";");
         conditional_loop(c, test, body, &loop, loc);
         finish_loop(c, &loop);
-    } else if (take(p, "break")) {
-        expect(p, ";");
+    } else if (abi::take(p, "break")) {
+        abi::expect(p, ";");
         if (!c->break_target)
-            fail(loc, "break outside a loop or switch", NULL);
+            abi::fail(loc, "break outside a loop or switch", 0);
         if (*c->break_target < 0)
             *c->break_target = (int)block_new(c, loc);
         jump(c, (unsigned)*c->break_target, loc);
-    } else if (take(p, "continue")) {
-        expect(p, ";");
+    } else if (abi::take(p, "continue")) {
+        abi::expect(p, ";");
         if (!c->loop)
-            fail(loc, "continue outside a loop", NULL);
+            abi::fail(loc, "continue outside a loop", 0);
         jump(c, c->loop->repeat, loc);
-    } else if (!take(p, ";")) {
+    } else if (!abi::take(p, ";")) {
         Expr value = expression(c);
         discard(c, value, loc);
-        expect(p, ";");
+        abi::expect(p, ";");
     }
 }
 
-static void definition(Frontend *c, unsigned id, const Declarator *decl, Location loc)
+static void definition(Frontend *c, unsigned id, const Declarator *decl, source::Location loc)
 {
     unsigned i, scope = c->local_count;
-    Function *f = &c->module->functions[id];
+    types::Function *f = &c->module->functions[id];
     if (!f->declared)
-        fail(loc, "duplicate C function definition", f->name);
+        abi::fail(loc, "duplicate C function definition", f->name);
     c->fn = f;
     c->proto = &c->prototypes[id];
     c->label_count = 0;
@@ -2900,10 +2902,10 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
     block_enter(c, block_new(c, loc));
     for (i = 0; i < decl->type.argc; ++i) {
         CType t = decl->params[i].type;
-        Value incoming = named_value(loc, f->def[i].name);
+        types::Value incoming = named_value(loc, f->def[i].name);
         Expr dest;
         if (!decl->params[i].name[0])
-            fail(loc, "parameter name required in definition", f->name);
+            abi::fail(loc, "parameter name required in definition", f->name);
         if (f->def[i].byval.size) {
             dest = (Expr){t, incoming, 1};
         } else {
@@ -2915,43 +2917,43 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, Locatio
     compound(c, scope);
     for (i = 0; i < c->label_count; ++i)
         if (!c->labels[i].defined)
-            fail(c->labels[i].loc, "undefined C label", c->labels[i].name);
+            abi::fail(c->labels[i].loc, "undefined C label", c->labels[i].name);
     if (c->block >= 0) {
-        if (!ir_block_reachable(f, (unsigned)c->block)) {
-            append(c, loc, UNREACHABLE);
+        if (!abi::ir_block_reachable(f, (unsigned)c->block)) {
+            append(c, loc, types::UNREACHABLE);
         } else {
             if (f->no_return)
-                fail(loc, "control reaches end of _Noreturn function", f->name);
-            if (f->result != VOID && strcmp(f->name, "main"))
-                fail(loc, "control reaches end of non-void function", f->name);
-            append(c, loc, RET)->args[0] = integer(loc, 0);
+                abi::fail(loc, "control reaches end of _Noreturn function", f->name);
+            if (f->result != types::VOID && abi::strcmp(f->name, "main"))
+                abi::fail(loc, "control reaches end of non-void function", f->name);
+            append(c, loc, types::RET)->args[0] = integer(loc, 0);
         }
         block_end(c);
     }
 }
 
-static int static_address(Frontend *c, CType type, const Global *object,
-                          unsigned char *bytes, Location loc)
+static int static_address(Frontend *c, CType type, const types::Global *object,
+                          unsigned char *bytes, source::Location loc)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     const char *symbol;
     CType from;
-    int addressed = take(p, "&");
+    int addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {
         unsigned id = string_object(c);
         symbol = c->module->globals[id].name;
         from = pointer(c, array_element(c, c->global_types[id]));
     } else if (identifier(p->text)) {
-        Parser look = *p;
-        char id[NAME_SIZE], qualified[NAME_SIZE];
-        const SourceModule *imported = read_name(c, &look, id);
-        const SourceModule *unit = imported ? imported : c->unit;
+        types::Parser look = *p;
+        char id[types::NAME_SIZE], qualified[types::NAME_SIZE];
+        const types::SourceModule *imported = read_name(c, &look, id);
+        const types::SourceModule *unit = imported ? imported : c->unit;
         const Local *entry = file_name(c, imported, id);
         int global, function;
         object_symbol(c, qualified, unit, id, loc);
-        global = entry ? entry->global_index : ir_global(c->module, qualified);
+        global = entry ? entry->global_index : abi::ir_global(c->module, qualified);
         function_symbol(c, qualified, unit, id, loc);
-        function = entry ? -1 : ir_function(c->module, qualified);
+        function = entry ? -1 : abi::ir_function(c->module, qualified);
         if (global >= 0 && !accessible_symbol(c, imported, id, c->global_exports[global]))
             global = -1;
         if (function >= 0 && !accessible_symbol(c, imported, id, c->function_exports[function]))
@@ -2964,58 +2966,58 @@ static int static_address(Frontend *c, CType type, const Global *object,
             symbol = c->module->functions[function].name;
             from = pointer(c, function_type(c, &c->prototypes[function]));
         } else if (addressed) {
-            fail(loc, "static pointer initializer requires a symbol with static storage", p->text);
+            abi::fail(loc, "static pointer initializer requires a symbol with static storage", p->text);
         } else {
             return 0;
         }
         *p = look;
     } else if (addressed) {
-        fail(loc, "expected a symbol in static pointer initializer", NULL);
+        abi::fail(loc, "expected a symbol in static pointer initializer", 0);
     } else {
         return 0;
     }
     if (!pointer_assignable(c, type, from, loc))
-        fail(loc, "incompatible static pointer initializer", symbol);
-    ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol);
+        abi::fail(loc, "incompatible static pointer initializer", symbol);
+    abi::ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol);
     return 1;
 }
 
-static void global_init(Frontend *c, CType type, Global *object, unsigned char *bytes, Location loc)
+static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
 {
-    Parser *p = c->p;
+    types::Parser *p = c->p;
     int braced;
     if (kind(c, type) == C_ARRAY) {
         unsigned size;
         unsigned char *data = array_string(c, p, type, &size);
         if (data) {
             unsigned bound = c->types[type].extent;
-            memcpy(bytes, data, size <= bound ? size : bound);
-            host_resize(data, 0);
+            abi::memcpy(bytes, data, size <= bound ? size : bound);
+            abi::host_resize(data, 0);
             return;
         }
     }
-    braced = take(p, "{");
+    braced = abi::take(p, "{");
     if (kind(c, type) == C_ARRAY) {
         CType elem = array_element(c, type);
         unsigned alignment, step = layout(c, elem, &alignment, loc);
         unsigned i = 0, count = c->types[type].extent;
         if (!braced)
-            fail(loc, "global array initializer requires braces", NULL);
+            abi::fail(loc, "global array initializer requires braces", 0);
         if (zero_list(p))
             return;
         for (;;) {
             if (i == count)
-                fail(p->loc, "too many array initializers", NULL);
+                abi::fail(p->loc, "too many array initializers", 0);
             global_init(c, elem, object, bytes + i++ * step, p->loc);
-            if (!take(p, ",") || is(c, "}"))
+            if (!abi::take(p, ",") || is(c, "}"))
                 break;
         }
-        expect(p, "}");
+        abi::expect(p, "}");
     } else if (kind(c, type) == C_RECORD) {
         Record *r = &c->records[c->types[type].ref];
         unsigned i;
         if (!braced)
-            fail(loc, "global structure initializer requires braces", r->name);
+            abi::fail(loc, "global structure initializer requires braces", r->name);
         if (zero_list(p))
             return;
         for (i = 0; i < r->count; ++i) {
@@ -3023,23 +3025,23 @@ static void global_init(Frontend *c, CType type, Global *object, unsigned char *
             if (m->method >= 0)
                 continue;
             global_init(c, m->type, object, bytes + m->offset, p->loc);
-            if (!take(p, ",") || r->is_union)
+            if (!abi::take(p, ",") || r->is_union)
                 break;
             if (is(c, "}"))
                 break;
         }
-        expect(p, "}");
+        abi::expect(p, "}");
     } else {
         if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
             unsigned align, size = layout(c, type, &align, loc);
-            uint64_t value = constant_bits(c, constant_expression(c, 1));
+            types::uint64_t value = constant_bits(c, constant_expression(c, 1));
             if (kind(c, type) == C_POINTER && value != 0)
-                fail(loc, "static pointer initializer requires a null constant or symbol address", NULL);
-            put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
+                abi::fail(loc, "static pointer initializer requires a null constant or symbol address", 0);
+            abi::put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
         }
         if (braced) {
-            take(p, ",");
-            expect(p, "}");
+            abi::take(p, ",");
+            abi::expect(p, "}");
         }
     }
 }
@@ -3052,51 +3054,51 @@ static int readonly_object(Frontend *c, CType t)
 }
 
 static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,
-                               Location loc)
+                               source::Location loc)
 {
-    Module *m = c->module;
+    types::Module *m = c->module;
     unsigned alignment, size;
     CType declared_type = type;
-    int index = ir_global(m, id);
-    int initialized = take(c->p, "=");
-    Global *g;
+    int index = abi::ir_global(m, id);
+    int initialized = abi::take(c->p, "=");
+    types::Global *g;
     if (initialized)
         type = complete_array(c, type, loc);
     size = layout(c, type, &alignment, loc);
-    if (!strcmp(id, "_start"))
-        fail(loc, "symbol reserved by executable startup", id);
-    if (ir_function(m, id) >= 0)
-        fail(loc, "symbol is both a function and a global object", id);
+    if (!abi::strcmp(id, "_start"))
+        abi::fail(loc, "symbol reserved by executable startup", id);
+    if (abi::ir_function(m, id) >= 0)
+        abi::fail(loc, "symbol is both a function and a global object", id);
     if (index < 0) {
-        if (m->global_count == MAX_GLOBALS)
-            fail(loc, "too many global objects", NULL);
+        if (m->global_count == types::MAX_GLOBALS)
+            abi::fail(loc, "too many global objects", 0);
         index = (int)m->global_count++;
         g = &m->globals[index];
-        strcpy(g->name, id);
+        abi::strcpy(g->name, id);
         g->loc = loc;
         g->size = size;
         g->alignment = alignment;
         g->declared = 1;
         g->internal = internal;
-        g->storage = readonly_object(c, type) ? RODATA : BSS;
+        g->storage = readonly_object(c, type) ? types::RODATA : types::BSS;
         c->global_types[index] = declared_type;
     } else {
         g = &m->globals[index];
         if (c->global_types[index] != type)
-            fail(loc, "incompatible C global declaration", id);
+            abi::fail(loc, "incompatible C global declaration", id);
         if ((!external || internal) && internal != g->internal)
-            fail(loc, "conflicting global object linkage", id);
+            abi::fail(loc, "conflicting global object linkage", id);
     }
     if (initialized) {
         if (g->initial)
-            fail(loc, "duplicate C global initializer", id);
-        if (size > MAX_INITIALIZED_DATA)
-            fail(loc, "global initializer exceeds size limit", id);
-        g->initial = host_resize(NULL, size);
-        memset(g->initial, 0, size);
+            abi::fail(loc, "duplicate C global initializer", id);
+        if (size > types::MAX_INITIALIZED_DATA)
+            abi::fail(loc, "global initializer exceeds size limit", id);
+        g->initial = abi::host_resize(0, size);
+        abi::memset(g->initial, 0, size);
         global_init(c, type, g, g->initial, loc);
-        if (g->storage != RODATA)
-            g->storage = DATA;
+        if (g->storage != types::RODATA)
+            g->storage = types::DATA;
     }
     if (initialized || !external)
         g->declared = 0;
@@ -3104,16 +3106,16 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
 }
 
 static void file_object(Frontend *c, const char *id, CType type, int external, int internal,
-                        int c_abi, Location loc)
+                        int c_abi, source::Location loc)
 {
-    char symbol[NAME_SIZE];
+    char symbol[types::NAME_SIZE];
     int previous;
     if (c_abi)
         add_foreign_name(c, id, loc);
     else if (foreign_name(c, c->unit, id))
-        fail(loc, "C ABI declaration must spell extern \"C\"", id);
+        abi::fail(loc, "C ABI declaration must spell extern \"C\"", id);
     object_symbol(c, symbol, c->unit, id, loc);
-    previous = ir_global(c->module, symbol);
+    previous = abi::ir_global(c->module, symbol);
     if (c->unit && c->exporting && previous >= 0)
         c->module->globals[previous].internal = 0;
     if (c->unit && !c_abi)
@@ -3122,120 +3124,120 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         c->unit->defines_symbols = 1;
     global_declaration(c, symbol, type, external, internal, loc);
     if (c->unit && c->exporting && !c_abi)
-        c->global_exports[ir_global(c->module, symbol)] = 1;
+        c->global_exports[abi::ir_global(c->module, symbol)] = 1;
 }
 
 static void external(Frontend *c)
 {
     Declarator decl;
-    char id_text[NAME_SIZE], symbol[NAME_SIZE];
-    Location loc = c->p->loc;
+    char id_text[types::NAME_SIZE], symbol[types::NAME_SIZE];
+    source::Location loc = c->p->loc;
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
-    c->exporting = c->unit && take(c->p, "export");
+    c->exporting = c->unit && abi::take(c->p, "export");
     if (c->unit && is(c, "#"))
-        fail(loc, "module directives belong before the declarations in the import list", NULL);
+        abi::fail(loc, "module directives belong before the declarations in the import list", 0);
     if (is(c, "_Static_assert")) {
         if (c->exporting)
-            fail(loc, "static assertion cannot be exported", NULL);
+            abi::fail(loc, "static assertion cannot be exported", 0);
         static_assertion(c);
         return;
     }
     while (is(c, "_Noreturn") || is(c, "static") || is(c, "extern") || is(c, "typedef")) {
-        if (take(c->p, "_Noreturn"))
+        if (abi::take(c->p, "_Noreturn"))
             no_return = 1;
-        else if (take(c->p, "static"))
+        else if (abi::take(c->p, "static"))
             internal++;
-        else if (take(c->p, "extern")) {
+        else if (abi::take(c->p, "extern")) {
             declared++;
             if (c->unit && is(c, "\"")) {
                 if (c->p->token_size != 3 || c->p->token_start[1] != 'C')
-                    fail(c->p->loc, "unsupported module linkage language", NULL);
-                next(c->p);
+                    abi::fail(c->p->loc, "unsupported module linkage language", 0);
+                abi::next(c->p);
                 c_abi = 1;
             }
-        } else if (take(c->p, "typedef"))
+        } else if (abi::take(c->p, "typedef"))
             alias++;
     }
     if (internal + declared + alias > 1 || (c->exporting && internal))
-        fail(loc, "conflicting storage classes", NULL);
+        abi::fail(loc, "conflicting storage classes", 0);
     base = base_type(c, 1);
     if (alias) {
         if (no_return)
-            fail(loc, "_Noreturn requires a function declaration", NULL);
+            abi::fail(loc, "_Noreturn requires a function declaration", 0);
         typedef_names(c, base, 0, 1);
         return;
     }
-    if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && take(c->p, ";")) {
+    if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && abi::take(c->p, ";")) {
         if (c->exporting && kind(c, base) == C_RECORD) {
             Record *r = &c->records[c->types[base].ref];
             if (r->owner != c->unit || !r->name[0])
-                fail(loc, "expected a named structure owned by the exporting module", r->name);
+                abi::fail(loc, "expected a named structure owned by the exporting module", r->name);
             r->exported = 1;
         }
         if (no_return)
-            fail(loc, "_Noreturn requires a function declaration", NULL);
+            abi::fail(loc, "_Noreturn requires a function declaration", 0);
         return;
     }
     type = declarator(c, base, id_text, 1);
-    if (take(c->p, "::")) {
+    if (abi::take(c->p, "::")) {
         int index;
-        char tag[NAME_SIZE];
+        char tag[types::NAME_SIZE];
         Record *r;
         Member *m;
         scoped_symbol(tag, c->unit, id_text, loc);
         index = tag_id(c, tag);
         method_record = index;
         if (internal || c->exporting || c_abi)
-            fail(loc, "member method linkage follows its structure", id_text);
+            abi::fail(loc, "member method linkage follows its structure", id_text);
         if (index < 0 || !c->records[index].complete)
-            fail(loc, "unknown method structure tag", id_text);
+            abi::fail(loc, "unknown method structure tag", id_text);
         r = &c->records[index];
-        name(c->p, id_text);
+        abi::name(c->p, id_text);
         m = member(r, id_text);
         if (!m || m->method < 0)
-            fail(loc, "method definition has no matching declaration", id_text);
-        strcpy(symbol, c->module->functions[m->method].name);
+            abi::fail(loc, "method definition has no matching declaration", id_text);
+        abi::strcpy(symbol, c->module->functions[m->method].name);
     } else {
         if (ordinary(c, id_text))
-            fail(loc, "declaration conflicts with a typedef name", id_text);
-        if (!strncmp(id_text, "__ccx_m_", 8))
-            fail(loc, "reserved method symbol prefix", id_text);
+            abi::fail(loc, "declaration conflicts with a typedef name", id_text);
+        if (!abi::strncmp(id_text, "__ccx_m_", 8))
+            abi::fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
             if (no_return)
-                fail(loc, "_Noreturn requires a function declaration", id_text);
+                abi::fail(loc, "_Noreturn requires a function declaration", id_text);
             file_object(c, id_text, type, declared, internal, c_abi, loc);
-            while (take(c->p, ",")) {
+            while (abi::take(c->p, ",")) {
                 type = declarator(c, base, id_text, 1);
                 if (ordinary(c, id_text))
-                    fail(loc, "declaration conflicts with a typedef name", id_text);
+                    abi::fail(loc, "declaration conflicts with a typedef name", id_text);
                 file_object(c, id_text, type, declared, internal, c_abi, loc);
             }
-            expect(c->p, ";");
+            abi::expect(c->p, ";");
             return;
         }
         if (c_abi) {
-            if (!strcmp(id_text, "main"))
-                fail(loc, "module entry must be selected by the build manifest", id_text);
+            if (!abi::strcmp(id_text, "main"))
+                abi::fail(loc, "module entry must be selected by the build manifest", id_text);
             add_foreign_name(c, id_text, loc);
         } else if (foreign_name(c, c->unit, id_text)) {
-            fail(loc, "C ABI declaration must spell extern \"C\"", id_text);
+            abi::fail(loc, "C ABI declaration must spell extern \"C\"", id_text);
         }
         function_symbol(c, symbol, c->unit, id_text, loc);
-        if (c->unit && !c_abi && !c->exporting && strcmp(symbol, "main"))
+        if (c->unit && !c_abi && !c->exporting && abi::strcmp(symbol, "main"))
             internal = 1;
     }
-    if (ir_global(c->module, symbol) >= 0)
-        fail(loc, "symbol is both a function and a global object", symbol);
+    if (abi::ir_global(c->module, symbol) >= 0)
+        abi::fail(loc, "symbol is both a function and a global object", symbol);
     if (method_record >= 0)
         method_parameters(c, &decl, type, (unsigned)method_record, loc);
     else
         parameter_list(c, &decl, type);
-    id = ir_function(c->module, symbol);
+    id = abi::ir_function(c->module, symbol);
     if (id >= 0) {
         int previous = c->module->functions[id].internal;
         if (!c->unit && internal && !previous)
-            fail(loc, "conflicting function linkage", symbol);
+            abi::fail(loc, "conflicting function linkage", symbol);
         internal = c->exporting ? 0 : previous;
     }
     id = add_function(c, loc, symbol, &decl.type);
@@ -3243,26 +3245,26 @@ static void external(Frontend *c)
     if (c->unit && c->exporting && !c_abi)
         c->function_exports[id] = 1;
     if (no_return) {
-        Function *f = &c->module->functions[id];
+        types::Function *f = &c->module->functions[id];
         unsigned i;
         for (i = 0; i < f->operations; ++i)
-            if (f->op[i].kind == RET)
-                fail(loc, "_Noreturn function cannot return", f->name);
+            if (f->op[i].kind == types::RET)
+                abi::fail(loc, "_Noreturn function cannot return", f->name);
         f->no_return = 1;
     }
-    if (!take(c->p, ";")) {
+    if (!abi::take(c->p, ";")) {
         if (c->unit)
             c->unit->defines_symbols = 1;
         definition(c, (unsigned)id, &decl, loc);
     }
 }
 
-static uint64_t hash_byte(uint64_t hash, unsigned byte)
+static types::uint64_t hash_byte(types::uint64_t hash, unsigned byte)
 {
-    return (hash ^ byte) * UINT64_C(1099511628211);
+    return (hash ^ byte) * 1099511628211UL;
 }
 
-static uint64_t hash_size(uint64_t hash, unsigned n)
+static types::uint64_t hash_size(types::uint64_t hash, unsigned n)
 {
     unsigned i;
     for (i = 0; i < 4; ++i)
@@ -3270,16 +3272,16 @@ static uint64_t hash_size(uint64_t hash, unsigned n)
     return hash;
 }
 
-static uint64_t hash_string(uint64_t hash, const char *text)
+static types::uint64_t hash_string(types::uint64_t hash, const char *text)
 {
     while (*text)
         hash = hash_byte(hash, (unsigned char)*text++);
     return hash_byte(hash, 0);
 }
 
-static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r);
+static types::uint64_t hash_record(Frontend *c, types::uint64_t hash, const Record *r);
 
-static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
+static types::uint64_t hash_type(Frontend *c, types::uint64_t hash, CType type)
 {
     CTypeInfo t = c->types[type];
     hash = hash_byte(hash, (unsigned)t.kind);
@@ -3305,7 +3307,7 @@ static uint64_t hash_type(Frontend *c, uint64_t hash, CType type)
     return hash;
 }
 
-static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r)
+static types::uint64_t hash_record(Frontend *c, types::uint64_t hash, const Record *r)
 {
     unsigned i;
     hash = hash_string(hash, r->name);
@@ -3324,7 +3326,7 @@ static uint64_t hash_record(Frontend *c, uint64_t hash, const Record *r)
     return hash_byte(hash, 0);
 }
 
-static uint64_t hash_prototype(Frontend *c, uint64_t hash, const Prototype *decl)
+static types::uint64_t hash_prototype(Frontend *c, types::uint64_t hash, const Prototype *decl)
 {
     unsigned a;
     hash = hash_type(c, hash, decl->result);
@@ -3337,18 +3339,18 @@ static uint64_t hash_prototype(Frontend *c, uint64_t hash, const Prototype *decl
                 hash = hash_record(c, hash, r);
         }
     }
-    return (hash & (uint64_t)INT64_MAX) | 1;
+    return (hash & (types::uint64_t)9223372036854775807L) | 1;
 }
 
 static void function_shapes(Frontend *c)
 {
-    const uint64_t basis = UINT64_C(14695981039346656037);
+    const types::uint64_t basis = 14695981039346656037UL;
     unsigned i, j;
     for (i = 0; i < c->module->count; ++i)
         c->module->functions[i].abi_shape = hash_prototype(c, basis, &c->prototypes[i]);
     for (i = 0; i < c->record_count; ++i) {
         const Record *r = &c->records[i];
-        uint64_t layout_hash = hash_record(c, basis, r);
+        types::uint64_t layout_hash = hash_record(c, basis, r);
         for (j = 0; j < r->count; ++j) {
             int id = r->members[j].method;
             if (id >= 0)
@@ -3358,18 +3360,18 @@ static void function_shapes(Frontend *c)
     }
 }
 
-static Frontend *start_frontend(Module *m, const Target *t)
+static Frontend *start_frontend(types::Module *m, const types::Target *t)
 {
-    Frontend *c = host_resize(NULL, sizeof *c);
-    memset(c, 0, sizeof *c);
+    Frontend *c = abi::host_resize(0, sizeof *c);
+    abi::memset(c, 0, sizeof *c);
     c->module = m;
     c->target = t;
-    strcpy(m->target, t->name);
-    m->layout = target_layout(t);
+    abi::strcpy(m->target, t->name);
+    m->layout = abi::target_layout(t);
     return c;
 }
 
-static void parse_unit(Frontend *c, Parser *p)
+static void parse_unit(Frontend *c, types::Parser *p)
 {
     c->p = p;
     c->local_count = 0;
@@ -3377,61 +3379,61 @@ static void parse_unit(Frontend *c, Parser *p)
         external(c);
 }
 
-void c_parse(Module *m, const Target *t, Parser *p)
+extern "C" void c_parse(types::Module *m, const types::Target *t, types::Parser *p)
 {
     Frontend *c = start_frontend(m, t);
     parse_unit(c, p);
     function_shapes(c);
-    host_resize(c, 0);
+    abi::host_resize(c, 0);
 }
 
 static void target_constant(Frontend *c, const char *name, int value)
 {
     Local constant = {0};
-    strcpy(constant.name, name);
-    constant.object = rvalue(scalar(c, C_INT), integer((Location){0}, value));
+    abi::strcpy(constant.name, name);
+    constant.object = rvalue(scalar(c, C_INT), integer((source::Location){0}, value));
     constant.global_index = -1;
     export_name(c, &constant);
 }
 
-static void add_target_modules(Frontend *c, SourceModule *const *order, unsigned count)
+static void add_target_modules(Frontend *c, types::SourceModule *const *order, unsigned count)
 {
     unsigned added = 0, i, j;
     c->exporting = 1;
     for (i = 0; i < count; ++i) {
         for (j = 0; j < order[i]->import_count; ++j) {
-            SourceModule *module = order[i]->imports[j].module;
+            types::SourceModule *module = order[i]->imports[j].module;
             unsigned flag = 1u << module->kind, k = 0;
             const char *name;
             int value;
-            if (module->kind == MODULE_SOURCE || (added & flag))
+            if (module->kind == types::MODULE_SOURCE || (added & flag))
                 continue;
             added |= flag;
             c->unit = module;
-            while ((name = target_module_constant(c->target, module->kind, k, &value)) != NULL) {
+            while ((name = abi::target_module_constant(c->target, module->kind, k, &value)) != 0) {
                 target_constant(c, name, value);
                 ++k;
             }
         }
     }
-    c->unit = NULL;
+    c->unit = 0;
     c->exporting = 0;
 }
 
-void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
-                     const SourceModule *entry)
+extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
+                     const types::SourceModule *entry)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
     c->entry = entry;
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
-        Parser body = order[i]->body;
+        types::Parser body = order[i]->body;
         c->unit = order[i];
         parse_unit(c, &body);
     }
     function_shapes(c);
-    host_resize(c->exports, 0);
-    host_resize(c->foreign, 0);
-    host_resize(c, 0);
+    abi::host_resize(c->exports, 0);
+    abi::host_resize(c->foreign, 0);
+    abi::host_resize(c, 0);
 }

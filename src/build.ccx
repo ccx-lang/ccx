@@ -1,0 +1,584 @@
+module ccx.build;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+
+enum { MAX_INCLUDES = 64, MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
+
+typedef struct {
+    const char *target, *output, *entry;
+    const char *sources[types::MAX_FUNCS], *includes[MAX_INCLUDES], *links[types::MAX_FUNCS];
+    types::SourceModule *modules;
+    unsigned source_count, include_count, module_count, link_count;
+} Manifest;
+
+static int horizontal_space(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r';
+}
+
+static types::SourceModule *find_module(const Manifest *m, const char *id)
+{
+    unsigned i;
+    for (i = 0; i < m->module_count; ++i)
+        if (!abi::strcmp(m->modules[i].name, id))
+            return &m->modules[i];
+    return 0;
+}
+
+static int module_component_first(char ch)
+{
+    return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
+{
+    types::size_t length = 0;
+    for (;;) {
+        char component[types::NAME_SIZE];
+        types::size_t size;
+        abi::name(p, component);
+        size = abi::strlen(component);
+        if (size + length >= types::NAME_SIZE)
+            abi::fail(p->loc, "module name exceeds length limit", component);
+        abi::strcpy(out + length, component);
+        length += size;
+        if (!abi::take(p, "."))
+            break;
+        if (length + 1 >= types::NAME_SIZE)
+            abi::fail(p->loc, "module name exceeds length limit", out);
+        out[length++] = '.';
+        out[length] = 0;
+    }
+}
+
+static void add_module(Manifest *m, char *value, source::Location loc)
+{
+    char *path = value;
+    types::size_t length;
+    types::SourceModule *unit;
+    int first = 1;
+    while (*path && !horizontal_space(*path)) {
+        char ch = *path++;
+        if (first ? !module_component_first(ch) :
+                    !(module_component_first(ch) || (ch >= '0' && ch <= '9') || ch == '.'))
+            abi::fail(loc, "invalid manifest module name", value);
+        first = ch == '.';
+    }
+    length = (types::size_t)(path - value);
+    if (!length || first || length >= types::NAME_SIZE || !*path)
+        abi::fail(loc, "module directive requires a module name and source path", value);
+    *path++ = 0;
+    while (horizontal_space(*path))
+        ++path;
+    if (!*path)
+        abi::fail(loc, "missing module source path", value);
+    if (!abi::strncmp(value, "target.", 7))
+        abi::fail(loc, "module name reserved for target declarations", value);
+    if (find_module(m, value))
+        abi::fail(loc, "duplicate module in manifest", value);
+    if (m->module_count == types::MAX_FUNCS)
+        abi::fail(loc, "too many manifest modules", 0);
+    m->modules = abi::host_resize(m->modules, (m->module_count + 1) * sizeof *m->modules);
+    unit = &m->modules[m->module_count++];
+    abi::memset(unit, 0, sizeof *unit);
+    abi::strcpy(unit->name, value);
+    unit->path = path;
+}
+
+static void read_manifest(Manifest *m, char *text, const char *path)
+{
+    source::Location loc = {path, 1, 1};
+    while (*text) {
+        char *key = text, *value, *end = abi::strchr(text, '\n');
+        if (end) {
+            *end = 0;
+            text = end + 1;
+        } else {
+            end = text + abi::strlen(text);
+            text = end;
+        }
+        while (horizontal_space(*key))
+            ++key;
+        if (*key && *key != '#') {
+            value = key;
+            while (*value && !horizontal_space(*value))
+                ++value;
+            if (!*value)
+                abi::fail(loc, "missing manifest directive value", key);
+            *value++ = 0;
+            while (horizontal_space(*value))
+                ++value;
+            while (end > value && horizontal_space(end[-1]))
+                *--end = 0;
+            if (!*value)
+                abi::fail(loc, "missing manifest directive value", key);
+            if (!abi::strcmp(key, "target")) {
+                if (m->target)
+                    abi::fail(loc, "duplicate manifest target", 0);
+                m->target = value;
+            } else if (!abi::strcmp(key, "output")) {
+                if (m->output)
+                    abi::fail(loc, "duplicate manifest output", 0);
+                m->output = value;
+            } else if (!abi::strcmp(key, "entry")) {
+                if (m->entry)
+                    abi::fail(loc, "duplicate manifest entry module", 0);
+                m->entry = value;
+            } else if (!abi::strcmp(key, "module")) {
+                add_module(m, value, loc);
+            } else if (!abi::strcmp(key, "link")) {
+                if (m->link_count == types::MAX_FUNCS)
+                    abi::fail(loc, "too many linked modules", 0);
+                m->links[m->link_count++] = value;
+            } else if (!abi::strcmp(key, "source")) {
+                if (m->source_count == types::MAX_FUNCS)
+                    abi::fail(loc, "too many manifest sources", 0);
+                m->sources[m->source_count++] = value;
+            } else if (!abi::strcmp(key, "include")) {
+                if (m->include_count == MAX_INCLUDES)
+                    abi::fail(loc, "too many manifest include directories", 0);
+                m->includes[m->include_count++] = value;
+            } else {
+                abi::fail(loc, "unknown manifest directive", key);
+            }
+        }
+        ++loc.line;
+    }
+    if (!m->source_count && !m->module_count)
+        abi::fail((source::Location){path, 0, 0}, "manifest requires at least one source", 0);
+}
+
+static int config_expression(types::Parser *p, const types::Target *target, unsigned depth);
+
+static int config_predicate(types::Parser *p, const types::Target *target, unsigned depth)
+{
+    char key[types::NAME_SIZE];
+    const char *property;
+    source::Location loc = p->loc;
+    int match, negate;
+    if (depth == MAX_CONFIG_DEPTH)
+        abi::fail(loc, "module configuration nesting limit reached", 0);
+    if (abi::take(p, "!"))
+        return !config_predicate(p, target, depth + 1);
+    if (abi::take(p, "(")) {
+        match = config_expression(p, target, depth + 1);
+        abi::expect(p, ")");
+        return match;
+    }
+    abi::expect(p, "target");
+    abi::expect(p, ".");
+    abi::name(p, key);
+    if (!abi::strcmp(key, "os"))
+        property = target->os;
+    else if (!abi::strcmp(key, "arch"))
+        property = target->arch;
+    else if (!abi::strcmp(key, "abi"))
+        property = target->abi;
+    else
+        abi::fail(loc, "unknown target configuration key", key);
+    if (!*property)
+        abi::fail(loc, "target configuration key is unset", key);
+    negate = abi::take(p, "!=");
+    if (!negate)
+        abi::expect(p, "==");
+    if (abi::strcmp(p->text, "\""))
+        abi::fail(p->loc, "configuration requires a string value", 0);
+    match = abi::strlen(property) == p->token_size - 2 &&
+            !abi::memcmp(p->token_start + 1, property, p->token_size - 2);
+    abi::next(p);
+    return match != negate;
+}
+
+static int config_and(types::Parser *p, const types::Target *target, unsigned depth)
+{
+    int value = config_predicate(p, target, depth);
+    while (abi::take(p, "&&")) {
+        int operand = config_predicate(p, target, depth);
+        value = value && operand;
+    }
+    return value;
+}
+
+static int config_expression(types::Parser *p, const types::Target *target, unsigned depth)
+{
+    int value = config_and(p, target, depth);
+    while (abi::take(p, "||")) {
+        int operand = config_and(p, target, depth);
+        value = value || operand;
+    }
+    return value;
+}
+
+static int import_config(types::Parser *p, const types::Target *target)
+{
+    source::Location loc = p->loc;
+    const char *start = p->token_start - (loc.column - 1);
+    int enabled;
+    for (; start != p->token_start; ++start)
+        if (!horizontal_space(*start))
+            abi::fail(loc, "module configuration must begin a line", 0);
+    abi::expect(p, "#");
+    if (!abi::take(p, "config"))
+        abi::fail(p->loc, "unknown module directive, use import for module dependencies", p->text);
+    abi::expect(p, "[");
+    enabled = config_expression(p, target, 0);
+    if (p->loc.line != loc.line)
+        abi::fail(loc, "configuration must occupy one line", 0);
+    abi::expect(p, "]");
+    if (p->loc.line == loc.line)
+        abi::fail(loc, "configuration must occupy its own line", 0);
+    return enabled;
+}
+
+static void read_module(const Manifest *m, const types::Target *target, types::SourceModule *unit,
+                        types::SourceModule *builtins)
+{
+    types::CSource source = {0};
+    types::Parser *p = &unit->body;
+    char id[types::NAME_SIZE];
+    unit->text = abi::host_read(unit->path);
+    source.text = unit->text;
+    abi::c_parser_init(p, unit->path, &source);
+    abi::expect(p, "module");
+    read_module_name(p, id);
+    if (abi::strcmp(unit->name, id))
+        abi::fail(p->loc, "module declaration does not match manifest", id);
+    abi::expect(p, ";");
+    while (!abi::strcmp(p->text, "import") || !abi::strcmp(p->text, "#")) {
+        types::SourceImport import;
+        unsigned i;
+        int enabled = abi::strcmp(p->text, "#") || import_config(p, target);
+        import.loc = p->loc;
+        abi::expect(p, "import");
+        read_module_name(p, id);
+        abi::expect(p, "as");
+        abi::name(p, import.alias);
+        abi::expect(p, ";");
+        if (!enabled)
+            continue;
+        import.module = find_module(m, id);
+        if (!import.module && !abi::strcmp(id, builtins[0].name))
+            import.module = &builtins[0];
+        if (!import.module && !abi::strcmp(id, builtins[1].name) && !abi::strcmp(target->os, "linux"))
+            import.module = &builtins[1];
+        if (!import.module)
+            abi::fail(import.loc, "unknown imported module", id);
+        for (i = 0; i < unit->import_count; ++i)
+            if (!abi::strcmp(unit->imports[i].alias, import.alias))
+                abi::fail(import.loc, "duplicate import alias", import.alias);
+        if (unit->import_count == MAX_IMPORTS)
+            abi::fail(import.loc, "too many module imports", unit->name);
+        unit->imports = abi::host_resize(unit->imports, (unit->import_count + 1) * sizeof *unit->imports);
+        unit->imports[unit->import_count++] = import;
+    }
+}
+
+typedef struct {
+    const Manifest *manifest;
+    const types::Target *target;
+    types::SourceModule builtins[2];
+    types::SourceModule *order[types::MAX_FUNCS];
+    unsigned count;
+} ModuleBuild;
+
+static void visit_module(ModuleBuild *build, types::SourceModule *unit, source::Location loc)
+{
+    unsigned i;
+    if (unit->visit == 2 || unit->kind != types::MODULE_SOURCE)
+        return;
+    if (unit->visit == 1)
+        abi::fail(loc, "module import cycle reaches", unit->name);
+    unit->visit = 1;
+    read_module(build->manifest, build->target, unit, build->builtins);
+    for (i = 0; i < unit->import_count; ++i) {
+        const types::SourceImport *import = &unit->imports[i];
+        visit_module(build, import->module, import->loc);
+    }
+    unit->visit = 2;
+    build->order[build->count++] = unit;
+}
+
+typedef struct {
+    char *data;
+    types::size_t size, capacity;
+} HostText;
+
+static void host_text(HostText *text, const char *bytes, types::size_t size)
+{
+    if (size > 18446744073709551615UL - text->size)
+        abi::fail((source::Location){0}, "host C output exceeds size limit", 0);
+    if (text->size + size > text->capacity) {
+        types::size_t capacity = text->capacity <= 18446744073709551615UL / 2 ? 2 * text->capacity : text->capacity;
+        if (capacity < text->size + size)
+            capacity = text->size + size;
+        text->data = abi::host_resize(text->data, capacity);
+        text->capacity = capacity;
+    }
+    abi::memcpy(text->data + text->size, bytes, size);
+    text->size += size;
+}
+
+static void host_decimal(HostText *text, unsigned value)
+{
+    char digits[16];
+    unsigned size = 0;
+    do {
+        digits[size++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (size)
+        host_text(text, digits + --size, 1);
+}
+
+static void host_quoted(HostText *text, const char *path, source::Location loc)
+{
+    host_text(text, "\"", 1);
+    for (; *path; ++path) {
+        if (*path == '\n' || *path == '\r')
+            abi::fail(loc, "invalid path for host C output", 0);
+        if (*path == '\\' || *path == '"')
+            host_text(text, "\\", 1);
+        host_text(text, path, 1);
+    }
+    host_text(text, "\"\n", 2);
+}
+
+static const char *host_reference(HostText *text, const types::Target *target, const types::SourceModule *unit,
+                                  const types::Parser *first, const char *start)
+{
+    types::Parser look = *first;
+    const char *name, *end, *cursor;
+    types::ModuleKind kind;
+    unsigned i, index = 0;
+    int value;
+    for (i = 0; i < unit->import_count && abi::strcmp(unit->imports[i].alias, first->text); ++i)
+        continue;
+    if (i == unit->import_count)
+        return start;
+    abi::next(&look);
+    if (!abi::take(&look, "::"))
+        return start;
+    end = look.token_start + look.token_size;
+    kind = unit->imports[i].module->kind;
+    host_text(text, start, (types::size_t)(first->token_start - start));
+    if (kind == types::MODULE_SOURCE) {
+        for (cursor = first->token_start; cursor < look.token_start; ++cursor)
+            host_text(text, *cursor == '\n' ? "\n" : " ", 1);
+        host_text(text, look.token_start, look.token_size);
+        return end;
+    }
+    while ((name = abi::target_module_constant(target, kind, index++, &value))) {
+        if (!abi::strcmp(name, look.text)) {
+            host_text(text, value < 0 ? "(-" : "(", value < 0 ? 2 : 1);
+            host_decimal(text, value < 0 ? (unsigned)(-(types::int64_t)value) : (unsigned)value);
+            host_text(text, ")", 1);
+            for (cursor = first->token_start; cursor < end; ++cursor)
+                if (*cursor == '\n')
+                    host_text(text, "\n", 1);
+            return end;
+        }
+    }
+    abi::fail(first->loc, "expected imported target constant in host C", look.text);
+}
+
+static void host_view(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                      const char *include)
+{
+    types::Parser first = unit->body;
+    const char *start = first.token_start;
+    unsigned line = first.loc.line, padding, braces = 0;
+    if (include) {
+        host_text(text, "#include ", sizeof "#include " - 1);
+        host_quoted(text, include, first.loc);
+    }
+    for (padding = include ? 3 : 2; padding < line; ++padding)
+        host_text(text, "\n", 1);
+    host_text(text, "#line ", sizeof "#line " - 1);
+    host_decimal(text, line);
+    host_text(text, " ", 1);
+    host_quoted(text, unit->path, first.loc);
+    while (first.text[0]) {
+        if (first.token_start < start) {
+            abi::next(&first);
+            continue;
+        }
+        if (!abi::strcmp(first.text, "::"))
+            abi::fail(first.loc, "host C output requires C linkage declarations in the module", 0);
+        if (!braces && !abi::strcmp(first.text, "export")) {
+            host_text(text, start, (types::size_t)(first.token_start - start));
+            host_text(text, "      ", 6);
+            start = first.token_start + first.token_size;
+        } else if (abi::take(&first, "extern")) {
+            if (first.token_size == 3 && first.token_start[0] == '"' && first.token_start[1] == 'C') {
+                host_text(text, start, (types::size_t)(first.token_start - start));
+                host_text(text, "   ", 3);
+                start = first.token_start + first.token_size;
+            }
+        } else {
+            if (!abi::strcmp(first.text, "{"))
+                ++braces;
+            else if (!abi::strcmp(first.text, "}"))
+                --braces;
+            start = host_reference(text, target, unit, &first, start);
+        }
+        abi::next(&first);
+    }
+    host_text(text, start, (types::size_t)(first.token_start - start));
+    host_text(text, "\n", 1);
+}
+
+static void write_host_views(const ModuleBuild *build, const types::SourceModule *entry, const char *output)
+{
+    HostText text = {0};
+    char *header = 0;
+    const char *include = 0;
+    unsigned i;
+    if (build->count > 1) {
+        HostText declarations = {0};
+        const char suffix[] = ".deps.h";
+        const char *slash;
+        if (!entry)
+            abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces", 0);
+        for (i = 0; i < build->count; ++i) {
+            const types::SourceModule *unit = build->order[i];
+            if (unit == entry)
+                continue;
+            if (unit->defines_symbols)
+                abi::fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
+            host_view(&declarations, unit, build->target, 0);
+        }
+        header = abi::host_resize(0, abi::strlen(output) + sizeof suffix);
+        abi::strcpy(header, output);
+        abi::strcat(header, suffix);
+        abi::host_write(header, declarations.data, declarations.size, 0);
+        abi::host_resize(declarations.data, 0);
+        slash = abi::strrchr(header, '/');
+        include = slash ? slash + 1 : header;
+    }
+    host_view(&text, entry ? entry : build->order[0], build->target, include);
+    abi::host_write(output, text.data, text.size, 0);
+    abi::host_resize(text.data, 0);
+    abi::host_resize(header, 0);
+}
+
+static void compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
+                            types::ElfImage *object, const char *host_output)
+{
+    types::SourceModule *entry = 0;
+    types::SourceModule *roots[types::MAX_FUNCS];
+    ModuleBuild build = {0};
+    unsigned i, root_count = 0;
+    build.manifest = m;
+    build.target = t;
+    abi::strcpy(build.builtins[0].name, "target.layout");
+    build.builtins[0].kind = types::MODULE_TARGET_LAYOUT;
+    abi::strcpy(build.builtins[1].name, "target.linux");
+    build.builtins[1].kind = types::MODULE_TARGET_LINUX;
+    if (m->entry) {
+        entry = find_module(m, m->entry);
+        if (!entry)
+            abi::fail((source::Location){0}, "unknown entry module", m->entry);
+    }
+    for (i = 0; i < m->link_count; ++i) {
+        types::SourceModule *unit = find_module(m, m->links[i]);
+        if (!unit)
+            abi::fail((source::Location){0}, "unknown linked module", m->links[i]);
+        unit->visit = -1;
+    }
+    for (i = 0; i < m->module_count; ++i) {
+        types::SourceModule *unit = &m->modules[i];
+        unsigned at;
+        if ((entry || m->link_count) && unit != entry && unit->visit != -1)
+            continue;
+        at = root_count++;
+        while (at && abi::strcmp(roots[at - 1]->name, unit->name) > 0) {
+            roots[at] = roots[at - 1];
+            --at;
+        }
+        roots[at] = unit;
+    }
+    for (i = 0; i < root_count; ++i)
+        visit_module(&build, roots[i], (source::Location){roots[i]->path, 1, 1});
+    abi::c_parse_modules(ir, t, build.order, build.count, entry);
+    abi::ir_validate(ir);
+    if (host_output) {
+        write_host_views(&build, entry, host_output);
+    } else {
+        abi::compile(code, ir, t, 0, 1);
+        object->path = build.order[0]->path;
+        object->bytes = abi::elf_image(t, ir, code, 0, &object->size);
+        abi::code_reset(code);
+    }
+    abi::ir_free_module(ir);
+    for (i = 0; i < m->module_count; ++i) {
+        abi::host_resize(m->modules[i].text, 0);
+        abi::host_resize(m->modules[i].imports, 0);
+    }
+}
+
+extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
+                    types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format)
+{
+    Manifest config = {0};
+    types::ElfImage objects[types::MAX_FUNCS + 1];
+    types::Parser p;
+    char *text = abi::host_read(manifest), *description;
+    unsigned i;
+
+    read_manifest(&config, text, manifest);
+    if (!output)
+        output = config.output;
+    if (!output || !*output)
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires an output path", 0);
+
+    if (!target_path)
+        target_path = config.target;
+    if (!target_path || !*target_path)
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
+    description = abi::host_read(target_path);
+    abi::parser_init(&p, target_path, description);
+    abi::target_parse(t, &p);
+    abi::host_resize(description, 0);
+    if (format != types::BUILD_EXECUTABLE) {
+        types::ElfImage object;
+        if (!config.module_count || config.source_count)
+            abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
+        compile_modules(&config, t, m, code, &object, format == types::BUILD_HOST_C ? output : 0);
+        if (format == types::BUILD_OBJECT) {
+            abi::host_write(output, object.bytes, object.size, 0);
+            abi::host_resize(object.bytes, 0);
+        }
+        abi::host_resize(config.modules, 0);
+        abi::host_resize(text, 0);
+        return;
+    }
+    for (i = 0; i < config.source_count; ++i) {
+        types::CSource source = {0};
+        types::ElfImage *object = &objects[i];
+        object->path = config.sources[i];
+        abi::c_preprocess(&source, object->path, config.includes, config.include_count, t);
+        abi::c_parser_init(&p, object->path, &source);
+        abi::c_parse(m, t, &p);
+        abi::ir_validate(m);
+        abi::compile(code, m, t, 0, 1);
+        object->bytes = abi::elf_image(t, m, code, 0, &object->size);
+        abi::code_reset(code);
+        abi::ir_free_module(m);
+        abi::c_source_free(&source);
+    }
+
+    if (config.module_count)
+        compile_modules(&config, t, m, code, &objects[i++], 0);
+    else if (config.entry || config.link_count)
+        abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
+    abi::elf_link_images(t, m, code, objects, i);
+    abi::elf_write(output, t, m, code, 1);
+    abi::code_reset(code);
+    abi::ir_free_module(m);
+    while (i)
+        abi::host_resize(objects[--i].bytes, 0);
+    abi::host_resize(config.modules, 0);
+    abi::host_resize(text, 0);
+}

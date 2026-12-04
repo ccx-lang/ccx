@@ -774,7 +774,7 @@ entry:
 IR
 "$ccx" build tools/parse.ccx --emit=obj -o "$tmp/own_parse.o"
 "$ccx" -Iruntime/include --emit=obj src/main.c -o "$tmp/own_main.o"
-"$ccx" -Iruntime/include --emit=obj src/pp.c -o "$tmp/own_pp.o"
+"$ccx" build tools/pp.ccx --emit=obj -o "$tmp/own_pp.o"
 cat > "$tmp/string_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
 module runtime.string runtime/string.ccx
@@ -868,7 +868,7 @@ source tests/runtime_bootstrap.c
 module ccx.types src/types.ccx
 module ccx.abi src/abi.ccx
 module ccx.lexer src/parse.ccx
-source src/pp.c
+module ccx.pp src/pp.ccx
 module ccx.ir src/ir.ccx
 module runtime.string runtime/string.ccx
 module runtime.bytes runtime/bytes.ccx
