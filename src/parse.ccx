@@ -1,6 +1,53 @@
-#include "ccx.h"
+module ccx.lexer;
 
-#include <string.h>
+import ccx.location as source;
+
+typedef unsigned long size_t;
+typedef unsigned long uint64_t;
+typedef long int64_t;
+
+enum { NAME_SIZE = 80 };
+static const uint64_t max_u64 = 18446744073709551615UL;
+static const int64_t max_i64 = 9223372036854775807L;
+static const int64_t min_i64 = -9223372036854775807L - 1;
+static const unsigned max_u32 = 4294967295U;
+enum { max_i32 = 2147483647 };
+
+typedef source::Location Location;
+
+typedef struct {
+    const char *path;
+    unsigned line;
+} SourceLine;
+
+typedef struct {
+    char *text;
+    SourceLine *lines;
+    unsigned line_count;
+    char *paths[128];
+    unsigned path_count;
+} CSource;
+
+typedef struct {
+    Location loc;
+    char text[NAME_SIZE];
+    const char *cursor;
+    const char *token_start;
+    size_t token_size;
+    const char *path;
+    const SourceLine *source_lines;
+    unsigned source_line_count;
+    unsigned line;
+    unsigned column;
+    int c_mode;
+} Parser;
+
+_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail);
+extern "C" void *memcpy(void *dest, const void *src, size_t n);
+extern "C" char *strchr(const char *s, int c);
+extern "C" int strcmp(const char *a, const char *b);
+extern "C" char *strcpy(char *dest, const char *src);
+extern "C" size_t strlen(const char *s);
 
 static int letter(char c)
 {
@@ -22,7 +69,7 @@ static void advance(Parser *p)
     }
 }
 
-void next(Parser *p)
+extern "C" void next(Parser *p)
 {
     const char *start;
     size_t size;
@@ -38,7 +85,7 @@ void next(Parser *p)
             while (*p->cursor && (*p->cursor != '*' || p->cursor[1] != '/'))
                 advance(p);
             if (!*p->cursor)
-                fail(loc, "unterminated comment", NULL);
+                fail(loc, "unterminated comment", 0);
             advance(p);
             advance(p);
         } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
@@ -70,7 +117,7 @@ void next(Parser *p)
     if (p->c_mode && (*start == '\'' || *start == '"')) {
         while (*p->cursor != *start) {
             if (!*p->cursor || *p->cursor == '\n' || *p->cursor == '\r')
-                fail(p->loc, "unterminated quoted literal", NULL);
+                fail(p->loc, "unterminated quoted literal", 0);
             if (*p->cursor == '\\' && p->cursor[1])
                 advance(p);
             advance(p);
@@ -101,7 +148,7 @@ void next(Parser *p)
         return;
     }
     if (size >= sizeof p->text)
-        fail(p->loc, "token exceeds length limit", NULL);
+        fail(p->loc, "token exceeds length limit", 0);
     memcpy(p->text, start, size);
     p->text[size] = '\0';
 }
@@ -110,26 +157,26 @@ static void init(Parser *p, const char *path, const char *source, const CSource 
 {
     p->loc.path = path;
     p->path = path;
-    p->source_lines = mapped ? mapped->lines : NULL;
+    p->source_lines = mapped ? mapped->lines : 0;
     p->source_line_count = mapped ? mapped->line_count : 0;
     p->cursor = source;
     p->line = 1;
     p->column = 1;
-    p->c_mode = mapped != NULL;
+    p->c_mode = mapped != 0;
     next(p);
 }
 
-void parser_init(Parser *p, const char *path, const char *source)
+extern "C" void parser_init(Parser *p, const char *path, const char *source)
 {
-    init(p, path, source, NULL);
+    init(p, path, source, 0);
 }
 
-void c_parser_init(Parser *p, const char *path, const CSource *source)
+extern "C" void c_parser_init(Parser *p, const char *path, const CSource *source)
 {
     init(p, path, source->text, source);
 }
 
-int take(Parser *p, const char *text)
+extern "C" int take(Parser *p, const char *text)
 {
     if (strcmp(p->text, text))
         return 0;
@@ -137,13 +184,13 @@ int take(Parser *p, const char *text)
     return 1;
 }
 
-void expect(Parser *p, const char *text)
+extern "C" void expect(Parser *p, const char *text)
 {
     if (!take(p, text))
         fail(p->loc, "expected token", text);
 }
 
-void name(Parser *p, char out[NAME_SIZE])
+extern "C" void name(Parser *p, char out[NAME_SIZE])
 {
     if (!letter(p->text[0]))
         fail(p->loc, "expected identifier", p->text);
@@ -173,7 +220,7 @@ static uint64_t digits(const char *s, unsigned base, uint64_t max, const Parser 
     return value;
 }
 
-uint64_t unsigned_number(Parser *p)
+extern "C" uint64_t unsigned_number(Parser *p)
 {
     const char *s = p->text;
     unsigned base = 10;
@@ -182,17 +229,17 @@ uint64_t unsigned_number(Parser *p)
         base = 16;
         s += 2;
     }
-    value = digits(s, base, UINT64_MAX, p);
+    value = digits(s, base, max_u64, p);
     next(p);
     return value;
 }
 
-int64_t number(Parser *p)
+extern "C" int64_t number(Parser *p)
 {
     const char *s = p->text;
     unsigned base = 10;
     int negative = *s == '-';
-    uint64_t max = (uint64_t)INT64_MAX + (unsigned)negative;
+    uint64_t max = (uint64_t)max_i64 + (unsigned)negative;
     uint64_t value;
     if (negative)
         s++;
@@ -203,7 +250,7 @@ int64_t number(Parser *p)
     value = digits(s, base, max, p);
     next(p);
     if (negative)
-        return value == max ? INT64_MIN : -(int64_t)value;
+        return value == max ? min_i64 : -(int64_t)value;
     return (int64_t)value;
 }
 
@@ -232,24 +279,24 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
         base = 16;
         s += 2;
     }
-    value = digits(s, base, UINT64_MAX, p);
+    value = digits(s, base, max_u64, p);
     if (!*is_unsigned && base != 10 &&
-        (value > INT64_MAX || (!widest && !*is_long && value > INT32_MAX && value <= UINT32_MAX)))
+        (value > max_i64 || (!widest && !*is_long && value > max_i32 && value <= max_u32)))
         *is_unsigned = 1;
-    if (!*is_unsigned && value > INT64_MAX)
+    if (!*is_unsigned && value > max_i64)
         fail(p->loc, "signed integer literal is out of range", p->text);
-    if (!*is_long && value > (*is_unsigned ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX))
+    if (!*is_long && value > (*is_unsigned ? (uint64_t)max_u32 : (uint64_t)max_i32))
         *is_long = 1;
     next(p);
     return value;
 }
 
-uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
+extern "C" uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
 {
     return c_integer(p, is_unsigned, is_long, 0);
 }
 
-uint64_t preprocessor_number(Parser *p, int *is_unsigned)
+extern "C" uint64_t preprocessor_number(Parser *p, int *is_unsigned)
 {
     int wide;
     return c_integer(p, is_unsigned, &wide, 1);
@@ -266,19 +313,19 @@ static int hex_digit(unsigned char c)
     return -1;
 }
 
-unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, Location loc)
+extern "C" unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, Location loc)
 {
     const unsigned char *s = *input;
     unsigned value;
     if (s == end)
-        fail(loc, "missing character in literal", NULL);
+        fail(loc, "missing character in literal", 0);
     value = *s++;
     if (value == '\\') {
         const char escapes[] = "abfnrtv\\'\"?";
         const unsigned char values[] = "\a\b\f\n\r\t\v\\'\"?";
         const char *e;
         if (s == end)
-            fail(loc, "incomplete escape sequence", NULL);
+            fail(loc, "incomplete escape sequence", 0);
         e = strchr(escapes, *s);
         if (e) {
             value = values[e - escapes];
@@ -288,11 +335,11 @@ unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, L
             ++s;
             value = 0;
             if (s == end || hex_digit(*s) < 0)
-                fail(loc, "hexadecimal escape requires digits", NULL);
+                fail(loc, "hexadecimal escape requires digits", 0);
             while (s != end && (d = hex_digit(*s)) >= 0) {
                 value = value * 16 + (unsigned)d;
                 if (value > 255)
-                    fail(loc, "escape exceeds byte range", NULL);
+                    fail(loc, "escape exceeds byte range", 0);
                 s++;
             }
         } else if (*s >= '0' && *s <= '7') {
@@ -301,31 +348,31 @@ unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, L
             while (s != end && n++ < 3 && *s >= '0' && *s <= '7')
                 value = value * 8 + (unsigned)(*s++ - '0');
             if (value > 255)
-                fail(loc, "escape exceeds byte range", NULL);
+                fail(loc, "escape exceeds byte range", 0);
         } else {
-            fail(loc, "unsupported escape sequence", NULL);
+            fail(loc, "unsupported escape sequence", 0);
         }
     }
     *input = s;
     return value;
 }
 
-int c_character_constant(Parser *p, int signed_char)
+extern "C" int c_character_constant(Parser *p, int signed_char)
 {
     const unsigned char *s = (const unsigned char *)p->token_start + 1;
     const unsigned char *end = s + p->token_size - 2;
     unsigned value = c_literal_byte(&s, end, p->loc);
     if (s != end)
-        fail(p->loc, "multi-byte character constants are not supported", NULL);
+        fail(p->loc, "multi-byte character constants are not supported", 0);
     next(p);
     return signed_char && value >= 128 ? (int)value - 256 : (int)value;
 }
 
-unsigned bounded(Parser *p, unsigned max)
+extern "C" unsigned bounded(Parser *p, unsigned max)
 {
     Location loc = p->loc;
     int64_t result = number(p);
     if (result < 0 || (uint64_t)result > max)
-        fail(loc, "integer outside permitted range", NULL);
+        fail(loc, "integer outside permitted range", 0);
     return (unsigned)result;
 }

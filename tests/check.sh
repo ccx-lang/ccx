@@ -761,7 +761,7 @@ entry:
   unreachable
 }
 IR
-"$ccx" -Iruntime/include --emit=obj src/parse.c -o "$tmp/own_parse.o"
+"$ccx" build tools/lexer.ccx --emit=obj -o "$tmp/own_parse.o"
 "$ccx" -Iruntime/include --emit=obj src/main.c -o "$tmp/own_main.o"
 "$ccx" -Iruntime/include --emit=obj src/pp.c -o "$tmp/own_pp.o"
 cat > "$tmp/string_runtime.ccx" <<'MANIFEST'
@@ -854,7 +854,7 @@ target targets/riscv64-linux-lp64.target
 include runtime/include
 include src
 source tests/runtime_bootstrap.c
-source src/parse.c
+module ccx.lexer src/parse.ccx
 source src/pp.c
 source src/ir.c
 module runtime.string runtime/string.ccx

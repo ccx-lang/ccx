@@ -224,7 +224,7 @@ RV64 的整数聚合实参通过 IR 的 `byval(大小, 对齐)` 保留布局。�
 
 C 支持前缀和后缀自增自减，包括指针按元素大小移动。直接调用 `_Noreturn` 函数会终止当前 IR 块，目标描述为 `unreachable` 提供陷阱指令。
 
-前端支持 `for`、`while`、`do while` 以及循环中的 `break` 和 `continue`，支持普通字符串、标量显式转换、指针差和整数除法。IR 支配检查按入口可达性处理控制流，允许不可达块存在。仓库自带的词法分析源码 `src/parse.c` 可由宿主版 `ccx` 编译为 RV64 对象，与 `runtime/string.c` 中的自带字节和字符串函数一起静态链接并运行测试。固定源码和目标包下，已在 RV64 Linux 用户态模拟环境用自产编译器逐代重建 Stage 2 和 Stage 3，两代静态 ELF 字节一致。构建清单驱动可在单进程内完成同一流程。
+前端支持 `for`、`while`、`do while` 以及循环中的 `break` 和 `continue`，支持普通字符串、标量显式转换、指针差和整数除法。IR 支配检查按入口可达性处理控制流，允许不可达块存在。仓库自带的词法分析模块可由宿主版 `ccx` 编译为 RV64 对象，与项目运行时模块静态链接并运行测试。[词法分析模块](src/parse.ccx)固定源码和目标包下，已在 RV64 Linux 用户态模拟环境用自产编译器逐代重建 Stage 2 和 Stage 3，两代静态 ELF 字节一致。构建清单驱动可在单进程内完成同一流程。
 
 AArch64 目标包已支持整数和指针 IR、C 成员函数、静态链接和自举。AAPCS64 的大聚合返回地址使用独立的 x8 寄存器，放不进剩余参数寄存器的小聚合完整进入栈。ELF 代码地址使用页相对高位和符号页内低位。同一个编译器二进制能在 RV64 和 AArch64 目标包之间切换。[AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [AAELF64](https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst)
 
@@ -271,7 +271,7 @@ ccx build bootstrap.manifest
 
 ## 开发门禁
 
-`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。[字节操作模块](runtime/bytes.ccx)
+`ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成词法分析模块的宿主 C。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。默认 Linux 自举清单直接读取词法分析模块。[字节操作模块](runtime/bytes.ccx)
 
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov` 和 `llvm-profdata` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
 
