@@ -2,29 +2,34 @@ CC ?= cc
 CFLAGS ?= -O2
 CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
-SOURCES = src/main.c src/host.c build/parse.c src/target.c src/ir.c src/code.c src/elf.c src/c.c src/ir_write.c src/pp.c src/build.c
+SOURCES = src/main.c src/host.c build/parse.c src/target.c src/ir.c src/code.c src/elf.c src/c.c build/ir_write.c src/pp.c src/build.c
 CORE_SOURCES = $(filter-out src/main.c,$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=
 HOST_VIEW_CCX ?= build/host-view-seed
-HOST_VIEW_REV = 747b8f0a460fcbb402876a39cccc1bb824595e5f
+HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f 66b1c30876fd9e684329c3b9d1e74aa09d397d19
+HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
 .PHONY: all check quality clean
+.PRECIOUS: build/%.c.deps.h
 all: ccx
 
 build/host-view-seed: Makefile
 	@mkdir -p build
-	+@set -eu; seed=$$(mktemp -d); trap 'rm -rf "$$seed"' EXIT HUP INT TERM; \
-		git archive $(HOST_VIEW_REV) | tar -x -C "$$seed"; \
-		$(MAKE) -C "$$seed" CC="$(CC)" CFLAGS=-O2 ccx; \
-		cp "$$seed/ccx" "$@"
+	+@set -eu; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT HUP INT TERM; \
+		previous=; for revision in $(HOST_VIEW_REVISIONS); do \
+			seed="$$work/$$revision"; mkdir -p "$$seed"; \
+			git archive "$$revision" | tar -x -C "$$seed"; \
+			$(MAKE) -C "$$seed" CC="$(CC)" CFLAGS=-O2 HOST_VIEW_CCX="$$previous" ccx; \
+			previous="$$seed/ccx"; \
+		done; cp "$$previous" "$@"
 
-build/parse.c.deps.h: $(HOST_VIEW_CCX) src/parse.ccx src/location.ccx tools/lexer.ccx targets/riscv64-linux-lp64.target
+build/%.c.deps.h: src/%.ccx tools/%.ccx $(HOST_VIEW_CCX) $(HOST_MODULE_INTERFACES)
 	@mkdir -p build
-	"$(HOST_VIEW_CCX)" build tools/lexer.ccx --emit=host-c -o build/parse.c
+	"$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o build/$*.c
 
-build/parse.c: build/parse.c.deps.h
-	@test -f "$@" || "$(HOST_VIEW_CCX)" build tools/lexer.ccx --emit=host-c -o "$@"
+build/%.c: build/%.c.deps.h
+	@test -f "$@" || "$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o "$@"
 
 ccx: $(SOURCES) src/ccx.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
@@ -41,4 +46,4 @@ quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)
 
 clean:
-	rm -f ccx build/unit build/parse.c build/parse.c.deps.h build/host-view-seed
+	rm -f ccx build/unit build/parse.c build/parse.c.deps.h build/ir_write.c build/ir_write.c.deps.h build/host-view-seed

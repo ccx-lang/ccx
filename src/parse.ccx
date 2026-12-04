@@ -2,52 +2,22 @@ module ccx.lexer;
 
 import ccx.location as source;
 
-typedef unsigned long size_t;
-typedef unsigned long uint64_t;
-typedef long int64_t;
+import ccx.types as types;
+import ccx.abi as abi;
 
-enum { NAME_SIZE = 80 };
+typedef types::size_t size_t;
+typedef types::uint64_t uint64_t;
+typedef types::int64_t int64_t;
+typedef source::Location Location;
+typedef types::SourceLine SourceLine;
+typedef types::CSource CSource;
+typedef types::Parser Parser;
+
 static const uint64_t max_u64 = 18446744073709551615UL;
 static const int64_t max_i64 = 9223372036854775807L;
 static const int64_t min_i64 = -9223372036854775807L - 1;
 static const unsigned max_u32 = 4294967295U;
 enum { max_i32 = 2147483647 };
-
-typedef source::Location Location;
-
-typedef struct {
-    const char *path;
-    unsigned line;
-} SourceLine;
-
-typedef struct {
-    char *text;
-    SourceLine *lines;
-    unsigned line_count;
-    char *paths[128];
-    unsigned path_count;
-} CSource;
-
-typedef struct {
-    Location loc;
-    char text[NAME_SIZE];
-    const char *cursor;
-    const char *token_start;
-    size_t token_size;
-    const char *path;
-    const SourceLine *source_lines;
-    unsigned source_line_count;
-    unsigned line;
-    unsigned column;
-    int c_mode;
-} Parser;
-
-_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail);
-extern "C" void *memcpy(void *dest, const void *src, size_t n);
-extern "C" char *strchr(const char *s, int c);
-extern "C" int strcmp(const char *a, const char *b);
-extern "C" char *strcpy(char *dest, const char *src);
-extern "C" size_t strlen(const char *s);
 
 static int letter(char c)
 {
@@ -85,7 +55,7 @@ extern "C" void next(Parser *p)
             while (*p->cursor && (*p->cursor != '*' || p->cursor[1] != '/'))
                 advance(p);
             if (!*p->cursor)
-                fail(loc, "unterminated comment", 0);
+                abi::fail(loc, "unterminated comment", 0);
             advance(p);
             advance(p);
         } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
@@ -117,7 +87,7 @@ extern "C" void next(Parser *p)
     if (p->c_mode && (*start == '\'' || *start == '"')) {
         while (*p->cursor != *start) {
             if (!*p->cursor || *p->cursor == '\n' || *p->cursor == '\r')
-                fail(p->loc, "unterminated quoted literal", 0);
+                abi::fail(p->loc, "unterminated quoted literal", 0);
             if (*p->cursor == '\\' && p->cursor[1])
                 advance(p);
             advance(p);
@@ -125,7 +95,7 @@ extern "C" void next(Parser *p)
         advance(p);
     } else if ((*start == '-' && *p->cursor == '>') ||
         (p->c_mode && ((*start == ':' && *p->cursor == ':') ||
-        (*p->cursor == '=' && strchr("=!<>+-*/%&^|", *start)) ||
+        (*p->cursor == '=' && abi::strchr("=!<>+-*/%&^|", *start)) ||
         ((*start == '<' || *start == '>') && *p->cursor == *start) ||
         ((*start == '&' || *start == '|' || *start == '+' || *start == '-') &&
          *p->cursor == *start)))) {
@@ -148,8 +118,8 @@ extern "C" void next(Parser *p)
         return;
     }
     if (size >= sizeof p->text)
-        fail(p->loc, "token exceeds length limit", 0);
-    memcpy(p->text, start, size);
+        abi::fail(p->loc, "token exceeds length limit", 0);
+    abi::memcpy(p->text, start, size);
     p->text[size] = '\0';
 }
 
@@ -178,7 +148,7 @@ extern "C" void c_parser_init(Parser *p, const char *path, const CSource *source
 
 extern "C" int take(Parser *p, const char *text)
 {
-    if (strcmp(p->text, text))
+    if (abi::strcmp(p->text, text))
         return 0;
     next(p);
     return 1;
@@ -187,14 +157,14 @@ extern "C" int take(Parser *p, const char *text)
 extern "C" void expect(Parser *p, const char *text)
 {
     if (!take(p, text))
-        fail(p->loc, "expected token", text);
+        abi::fail(p->loc, "expected token", text);
 }
 
-extern "C" void name(Parser *p, char out[NAME_SIZE])
+extern "C" void name(Parser *p, char out[types::NAME_SIZE])
 {
     if (!letter(p->text[0]))
-        fail(p->loc, "expected identifier", p->text);
-    strcpy(out, p->text);
+        abi::fail(p->loc, "expected identifier", p->text);
+    abi::strcpy(out, p->text);
     next(p);
 }
 
@@ -202,7 +172,7 @@ static uint64_t digits(const char *s, unsigned base, uint64_t max, const Parser 
 {
     uint64_t value = 0;
     if (!*s)
-        fail(p->loc, "expected integer", p->text);
+        abi::fail(p->loc, "expected integer", p->text);
     for (; *s; ++s) {
         unsigned d;
         if (digit(*s))
@@ -214,7 +184,7 @@ static uint64_t digits(const char *s, unsigned base, uint64_t max, const Parser 
         else
             d = 16;
         if (d >= base || value > (max - d) / base)
-            fail(p->loc, "invalid or out-of-range integer", p->text);
+            abi::fail(p->loc, "invalid or out-of-range integer", p->text);
         value = value * base + d;
     }
     return value;
@@ -256,14 +226,14 @@ extern "C" int64_t number(Parser *p)
 
 static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
 {
-    char *end = p->text + strlen(p->text);
+    char *end = p->text + abi::strlen(p->text);
     unsigned base = p->text[0] == '0' ? 8 : 10;
     const char *s = p->text;
     uint64_t value;
     unsigned long_suffixes = 0;
     *is_unsigned = 0;
     *is_long = 0;
-    while (end > p->text && strchr("uUlL", end[-1])) {
+    while (end > p->text && abi::strchr("uUlL", end[-1])) {
         char suffix = *--end;
         if ((suffix == 'u' || suffix == 'U') && !*is_unsigned)
             *is_unsigned = 1;
@@ -272,7 +242,7 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
             *is_long = (int)++long_suffixes;
         }
         else
-            fail(p->loc, "unsupported integer suffix", p->text);
+            abi::fail(p->loc, "unsupported integer suffix", p->text);
     }
     *end = 0;
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
@@ -284,7 +254,7 @@ static uint64_t c_integer(Parser *p, int *is_unsigned, int *is_long, int widest)
         (value > max_i64 || (!widest && !*is_long && value > max_i32 && value <= max_u32)))
         *is_unsigned = 1;
     if (!*is_unsigned && value > max_i64)
-        fail(p->loc, "signed integer literal is out of range", p->text);
+        abi::fail(p->loc, "signed integer literal is out of range", p->text);
     if (!*is_long && value > (*is_unsigned ? (uint64_t)max_u32 : (uint64_t)max_i32))
         *is_long = 1;
     next(p);
@@ -318,15 +288,15 @@ extern "C" unsigned c_literal_byte(const unsigned char **input, const unsigned c
     const unsigned char *s = *input;
     unsigned value;
     if (s == end)
-        fail(loc, "missing character in literal", 0);
+        abi::fail(loc, "missing character in literal", 0);
     value = *s++;
     if (value == '\\') {
         const char escapes[] = "abfnrtv\\'\"?";
         const unsigned char values[] = "\a\b\f\n\r\t\v\\'\"?";
         const char *e;
         if (s == end)
-            fail(loc, "incomplete escape sequence", 0);
-        e = strchr(escapes, *s);
+            abi::fail(loc, "incomplete escape sequence", 0);
+        e = abi::strchr(escapes, *s);
         if (e) {
             value = values[e - escapes];
             s++;
@@ -335,11 +305,11 @@ extern "C" unsigned c_literal_byte(const unsigned char **input, const unsigned c
             ++s;
             value = 0;
             if (s == end || hex_digit(*s) < 0)
-                fail(loc, "hexadecimal escape requires digits", 0);
+                abi::fail(loc, "hexadecimal escape requires digits", 0);
             while (s != end && (d = hex_digit(*s)) >= 0) {
                 value = value * 16 + (unsigned)d;
                 if (value > 255)
-                    fail(loc, "escape exceeds byte range", 0);
+                    abi::fail(loc, "escape exceeds byte range", 0);
                 s++;
             }
         } else if (*s >= '0' && *s <= '7') {
@@ -348,9 +318,9 @@ extern "C" unsigned c_literal_byte(const unsigned char **input, const unsigned c
             while (s != end && n++ < 3 && *s >= '0' && *s <= '7')
                 value = value * 8 + (unsigned)(*s++ - '0');
             if (value > 255)
-                fail(loc, "escape exceeds byte range", 0);
+                abi::fail(loc, "escape exceeds byte range", 0);
         } else {
-            fail(loc, "unsupported escape sequence", 0);
+            abi::fail(loc, "unsupported escape sequence", 0);
         }
     }
     *input = s;
@@ -363,7 +333,7 @@ extern "C" int c_character_constant(Parser *p, int signed_char)
     const unsigned char *end = s + p->token_size - 2;
     unsigned value = c_literal_byte(&s, end, p->loc);
     if (s != end)
-        fail(p->loc, "multi-byte character constants are not supported", 0);
+        abi::fail(p->loc, "multi-byte character constants are not supported", 0);
     next(p);
     return signed_char && value >= 128 ? (int)value - 256 : (int)value;
 }
@@ -373,6 +343,6 @@ extern "C" unsigned bounded(Parser *p, unsigned max)
     Location loc = p->loc;
     int64_t result = number(p);
     if (result < 0 || (uint64_t)result > max)
-        fail(loc, "integer outside permitted range", 0);
+        abi::fail(loc, "integer outside permitted range", 0);
     return (unsigned)result;
 }

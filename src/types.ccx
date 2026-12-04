@@ -1,0 +1,245 @@
+module ccx.types;
+
+import ccx.location as source;
+
+export typedef unsigned long size_t;
+export typedef unsigned long uint64_t;
+export typedef long int64_t;
+export typedef unsigned int uint32_t;
+export typedef unsigned short uint16_t;
+export typedef unsigned char uint8_t;
+
+typedef source::Location Location;
+
+export enum {
+    NAME_SIZE = 80,
+    MAX_INSNS = 64,
+    MAX_RULES = 128,
+    MAX_RULE_STEPS = 8,
+    MAX_TARGET_DEFINES = 16,
+    MAX_TARGET_SYSCALLS = 32,
+    MAX_FIELDS = 16,
+    MAX_OPERANDS = 4,
+    MAX_REG_ARGS = 16,
+    MAX_ARGS = 32,
+    MAX_BYVAL = 4096,
+    MAX_FUNCS = 512,
+    MAX_GLOBALS = 2048,
+    MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
+    MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
+    MAX_BLOCKS = 256,
+    MAX_VALUES = 4096,
+    MAX_IR_OPS = 4096,
+    MAX_STACK_OBJECT = (64 * 1024),
+    MAX_CODE = (2 * 1024 * 1024),
+    MAX_FIXUPS = (MAX_CODE / 4),
+    MAX_DATA_RELOCS = 4096
+};
+
+export typedef struct {
+    const char *path;
+    unsigned line;
+} SourceLine;
+
+export typedef struct {
+    char *text;
+    SourceLine *lines;
+    unsigned line_count;
+    char *paths[128];
+    unsigned path_count;
+} CSource;
+
+export typedef struct {
+    Location loc;
+    char text[NAME_SIZE];
+    const char *cursor;
+    const char *token_start;
+    size_t token_size;
+    const char *path;
+    const SourceLine *source_lines;
+    unsigned source_line_count;
+    unsigned line;
+    unsigned column;
+    int c_mode;
+} Parser;
+
+export typedef struct {
+    unsigned width;
+    unsigned sign;
+    unsigned align;
+} Constraint;
+
+export typedef struct {
+    unsigned dst, width, operand, src;
+} Field;
+
+export typedef struct {
+    char name[NAME_SIZE];
+    uint64_t word;
+    unsigned bytes, argc, fields;
+    Constraint constraints[MAX_OPERANDS];
+    Field field[MAX_FIELDS];
+} Instruction;
+
+export typedef struct {
+    unsigned instruction, dynamic;
+    int64_t bindings[MAX_OPERANDS];
+} RuleStep;
+
+export typedef struct {
+    char name[NAME_SIZE];
+    unsigned count;
+    RuleStep steps[MAX_RULE_STEPS];
+} Rule;
+
+export typedef struct {
+    char name[NAME_SIZE];
+    char os[NAME_SIZE], arch[NAME_SIZE], abi[NAME_SIZE];
+    unsigned machine, flags, call_reloc, text_align;
+    unsigned addr_hi_reloc, addr_lo_reloc, addr_low_bits, absolute_reloc;
+    unsigned call_field, address_field;
+    int page_address, rip_address, pc_end;
+    unsigned stack, alignment, stack_return, result, second_result, indirect_result, link, scratch[3];
+    unsigned aggregate_words;
+    int aggregate_full, aggregate_stack, return_pointer, normalize_i32, save_scratch, syscall_stack;
+    int branch_flags, unaligned_memory;
+    unsigned int_align, long_align, ptr_align;
+    unsigned char_signed;
+    unsigned args[MAX_REG_ARGS], argc;
+    unsigned instruction_count, rule_count, define_count, syscall_count;
+    char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
+    unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
+    char define_names[MAX_TARGET_DEFINES][NAME_SIZE];
+    char define_values[MAX_TARGET_DEFINES][NAME_SIZE];
+    Instruction instructions[MAX_INSNS];
+    Rule rules[MAX_RULES];
+} Target;
+
+export typedef enum { I32, I64, PTR, VOID } Type;
+export typedef enum {
+    BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS,
+    UNREACHABLE, PTRDIFF
+} Kind;
+
+export typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    int64_t integer;
+} Value;
+
+export typedef struct {
+    char label[NAME_SIZE];
+    unsigned argc;
+    Value args[MAX_ARGS];
+} Edge;
+
+export typedef struct {
+    unsigned size, alignment;
+} Byval;
+
+export typedef struct {
+    Location loc;
+    Kind kind;
+    char name[NAME_SIZE];
+    Type type;
+    unsigned result;
+    unsigned argc;
+    unsigned size, alignment;
+    int volatile_access;
+    Value callee, destination;
+    Byval return_layout;
+    Type arg_types[MAX_ARGS];
+    Byval arg_byval[MAX_ARGS];
+    Value args[MAX_ARGS];
+    Edge edges[2];
+} Operation;
+
+export typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    Type type;
+    int block, order;
+    Byval byval;
+} Definition;
+
+export typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    unsigned param_base, argc, first, end;
+} Block;
+
+export typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    Type result;
+    Byval return_layout;
+    int declared, internal, no_return;
+    unsigned argc, definitions, blocks, operations;
+    Definition *def;
+    Block *block;
+    Operation *op;
+    unsigned def_capacity, block_capacity, op_capacity;
+    size_t offset, size;
+    uint64_t abi_shape;
+} Function;
+
+export typedef enum { DATA, RODATA, BSS, STORAGE_COUNT } Storage;
+
+export typedef struct {
+    Location loc;
+    char name[NAME_SIZE];
+    unsigned size, alignment;
+    Storage storage;
+    int declared, internal;
+    size_t offset;
+    unsigned char *initial;
+} Global;
+
+export typedef struct {
+    Location loc;
+    char object[NAME_SIZE], symbol[NAME_SIZE];
+    unsigned offset;
+} DataRelocation;
+
+export typedef struct {
+    char target[NAME_SIZE];
+    unsigned layout;
+    unsigned count;
+    Function functions[MAX_FUNCS];
+    unsigned global_count;
+    Global globals[MAX_GLOBALS];
+    DataRelocation *relocations;
+    unsigned relocation_count, relocation_capacity;
+} Module;
+
+export typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS } FixKind;
+
+export typedef struct {
+    Location loc;
+    size_t offset;
+    unsigned target;
+    FixKind kind;
+} Fixup;
+
+export typedef struct {
+    size_t size, capacity;
+    unsigned alignment;
+    unsigned char *bytes;
+} Data;
+
+export typedef struct {
+    Location loc;
+    size_t offset;
+    Storage storage;
+    unsigned target;
+    int function;
+} DataFixup;
+
+export typedef struct {
+    size_t size, entry_size;
+    unsigned fix_count, data_fix_count;
+    unsigned char bytes[MAX_CODE];
+    Fixup fixups[MAX_FIXUPS];
+    DataFixup data_fixups[MAX_DATA_RELOCS];
+    Data data[STORAGE_COUNT];
+} Code;

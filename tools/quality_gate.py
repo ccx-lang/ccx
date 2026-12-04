@@ -14,8 +14,8 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-LEXER_MODULE = ROOT / "src/parse.ccx"
-SOURCES = [*sorted((ROOT / "src").glob("*.c")), LEXER_MODULE]
+HOST_MODULES = tuple(ROOT / "src" / f"{name}.ccx" for name in ("parse", "ir_write"))
+SOURCES = [*sorted((ROOT / "src").glob("*.c")), *HOST_MODULES]
 CORE = [path for path in SOURCES if path.name != "main.c"]
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
@@ -92,7 +92,7 @@ def coverage(cov, profdata, cli, unit, runtime, report):
              *options], log)
     data = json.loads(summary.read_text())["data"][0]
     paths = {Path(item["filename"]).resolve() for item in data["files"]}
-    for source in (BYTE_MODULE, LEXER_MODULE):
+    for source in (BYTE_MODULE, *HOST_MODULES):
         if source not in paths:
             raise GateError(f"LLVM coverage must include the original {source.relative_to(ROOT)} source")
     totals = data["totals"]
@@ -143,7 +143,7 @@ def fuzz(clang, cli, host_view, report, runs):
              f"-artifact_prefix={artifacts}/", corpus], log)
 
 
-def mutations(clang, cli, seed, lexer_view, report):
+def mutations(clang, cli, seed, host_views, report):
     for label, filename, old, new, case in MUTATIONS:
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
@@ -157,8 +157,11 @@ def mutations(clang, cli, seed, lexer_view, report):
         sources[sources.index(original)] = changed
         binary = directory / "unit"
         log = directory / "build.log"
-        view = project_lexer(seed, directory, log, changed) if original == LEXER_MODULE else lexer_view
-        build(clang, [ROOT / "tests/unit.c", *sources], binary, [*view, "-O1"], log)
+        views = dict(host_views)
+        if original in views:
+            views[original] = project_module(seed, directory, log, original, changed)
+        build(clang, [ROOT / "tests/unit.c", *sources], binary,
+              [*view_flags(views), "-O1"], log)
         command([binary, case], directory / "test.log", expected=2)
 
 
@@ -191,15 +194,19 @@ def module_overlay(directory, source, host_source):
     return ["-x", "c", "-ivfsoverlay", overlay, "-iquote", directory]
 
 
-def project_lexer(seed, directory, log, source=LEXER_MODULE):
-    manifest = ROOT / "tools/lexer.ccx"
-    if source != LEXER_MODULE:
-        contents = manifest.read_text().replace("src/parse.ccx", str(source))
-        manifest = directory / "lexer.ccx"
+def project_module(seed, directory, log, original, changed=None):
+    manifest = ROOT / "tools" / f"{original.stem}.ccx"
+    if changed:
+        contents = manifest.read_text().replace(str(original.relative_to(ROOT)), str(changed))
+        manifest = directory / f"{original.stem}-mutated-build.ccx"
         manifest.write_text(contents)
-    host_source = directory / "lexer-view.c"
+    host_source = directory / f"{original.stem}-view.c"
     command([seed, "build", manifest, "--emit=host-c", "-o", host_source], log)
-    return module_overlay(directory, source, host_source)
+    return module_overlay(directory, changed or original, host_source)
+
+
+def view_flags(views):
+    return [option for view in views.values() for option in view]
 
 
 def run(args, report):
@@ -217,9 +224,9 @@ def run(args, report):
         command(["make", f"CC={clang}", "build/host-view-seed"], build_log)
         seed = ROOT / "build/host-view-seed"
     seed = executable(seed)
-    lexer_view = project_lexer(seed, report, build_log)
-    build(clang, SOURCES, cli, [*lexer_view, *flags], build_log)
-    build(clang, [ROOT / "tests/unit.c", *CORE], unit, [*lexer_view, *flags], build_log)
+    views = {source: project_module(seed, report, build_log, source) for source in HOST_MODULES}
+    build(clang, SOURCES, cli, [*view_flags(views), *flags], build_log)
+    build(clang, [ROOT / "tests/unit.c", *CORE], unit, [*view_flags(views), *flags], build_log)
     host_c = report / "runtime-bytes.c"
     runtime = report / "runtime-bytes"
 
@@ -257,9 +264,9 @@ def run(args, report):
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)
     print(f"Running {args.fuzz_runs} libFuzzer iterations with ASan and UBSan", flush=True)
-    fuzz(clang, cli, [*lexer_view, *host_view], report, args.fuzz_runs)
+    fuzz(clang, cli, [*view_flags(views), *host_view], report, args.fuzz_runs)
     print("Recompiling and checking curated source mutations", flush=True)
-    mutations(clang, cli, seed, lexer_view, report)
+    mutations(clang, cli, seed, views, report)
 
 
 def main():
