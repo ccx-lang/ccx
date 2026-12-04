@@ -773,7 +773,7 @@ entry:
 }
 IR
 "$ccx" build tools/parse.ccx --emit=obj -o "$tmp/own_parse.o"
-"$ccx" -Iruntime/include --emit=obj src/main.c -o "$tmp/own_main.o"
+"$ccx" build tools/main.ccx --emit=obj -o "$tmp/own_main.o"
 "$ccx" build tools/pp.ccx --emit=obj -o "$tmp/own_pp.o"
 cat > "$tmp/string_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
