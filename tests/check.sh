@@ -287,6 +287,22 @@ test -x "$tmp/main"
 test "$(od -An -tx1 -j 16 -N 4 "$tmp/main.o" | tr -d '[:space:]')" = 0100f300
 test "$(od -An -tx1 -j 16 -N 4 "$tmp/main" | tr -d '[:space:]')" = 0200f300
 
+"$ccx" --emit=exe tests/ir_operations.ir -o "$tmp/ir_operations"
+
+reject_operation()
+{
+    sed "$1" tests/ir_operations.ir > "$tmp/bad_operation.ir"
+    if "$ccx" --emit=obj "$tmp/bad_operation.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "$2" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+
+reject_operation 's/ptrdiff %tail, %base/ptrdiff %tail, 1/' 'pointer literal must be null'
+reject_operation 's/inttoptr ptr %address/inttoptr i64 %address/' 'inttoptr requires a pointer result'
+reject_operation 's/ptrtoint i64 %tail/ptrtoint ptr %tail/' 'integer conversion requires integer result'
+
 cat > "$tmp/caller.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -894,6 +910,8 @@ MANIFEST
 "$ccx" build tools/target.ccx --emit=obj -o "$tmp/own_target.o"
 "$ccx" build tools/parser_bootstrap.ccx --emit=obj -o "$tmp/own_test.o"
 "$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
+"$ccx" --emit=bin "$tmp/trap.ir" -o "$tmp/trap.bin"
+test "$(od -An -tx1 -v "$tmp/trap.bin" | tr -d '[:space:]')" = 73001000
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
 cat > "$tmp/linux_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
@@ -990,8 +1008,8 @@ grep -q "SSA definition does not dominate use" "$tmp/error"
 
 for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     case $profile in
-        aarch64-*) arch=arm; expected=400580d2c0035fd6 ;;
-        x86-*) arch=x86; expected=4881c4f8ffffff4c89a4240000000048c7c02a0000004c8ba424000000004881c408000000c3 ;;
+        aarch64-*) arch=arm; expected=400580d2c0035fd6; trap_bytes=000020d4 ;;
+        x86-*) arch=x86; expected=4881c4f8ffffff4c89a4240000000048c7c02a0000004c8ba424000000004881c408000000c3; trap_bytes=0f0b ;;
     esac
     "$ccx" target check "targets/$profile.target"
     "$ccx" build "$tmp/mixed.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_modules"
@@ -1003,6 +1021,15 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
     test "$bytes" = "$expected"
+    sed "s/^target riscv64-linux-lp64$/target $profile/" tests/ir_operations.ir > "$tmp/${arch}_ir_operations.ir"
+    "$ccx" --emit=exe "$tmp/${arch}_ir_operations.ir" -o "$tmp/${arch}_ir_operations"
+    sed "s/^target riscv64-linux-lp64$/target $profile/" "$tmp/trap.ir" > "$tmp/${arch}_trap.ir"
+    "$ccx" --emit=bin "$tmp/${arch}_trap.ir" -o "$tmp/${arch}_trap.bin"
+    bytes=$(od -An -tx1 -v "$tmp/${arch}_trap.bin" | tr -d '[:space:]')
+    case $bytes in
+        *"$trap_bytes") ;;
+        *) exit 1 ;;
+    esac
     "$ccx" --target="$profile" --emit=ir tests/members.c -o "$tmp/${arch}_members.ir"
     "$ccx" --emit=exe "$tmp/${arch}_members.ir" -o "$tmp/${arch}_members_from_ir"
     "$ccx" --target="$profile" --emit=exe tests/members.c -o "$tmp/${arch}_members"
@@ -1038,6 +1065,7 @@ run_target()
 runner=${QEMU_RISCV64:-}
 if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = riscv64 ]; }; then
     run_target "$tmp/main"
+    run_target "$tmp/ir_operations"
     run_target "$tmp/linked"
     run_target "$tmp/reversed"
     run_target "$tmp/members"
@@ -1091,7 +1119,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes runtime_bootstrap goto aggregate main_args manifest linked; do
+        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes runtime_bootstrap goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

@@ -119,6 +119,58 @@ static void ir_model(void)
     ir_free_module(&module);
 }
 
+static int has_operation(Kind kind, const char *name, size_t length)
+{
+    for (unsigned i = 0; i < module.count; ++i) {
+        const Function *function = &module.functions[i];
+        for (unsigned j = 0; j < function->operations; ++j) {
+            const Operation *op = &function->op[j];
+            if (op->kind == kind && strlen(op->name) == length && !strncmp(op->name, name, length))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void ir_coverage(void)
+{
+    const char *fixture = "tests/ir_operations.ir";
+    const char *const targets[] = {"targets/riscv64-linux-lp64.target", "targets/aarch64-linux-lp64.target",
+                                  "targets/x86-64-linux-lp64.target"};
+    const char *const casts[] = {"sext", "zext", "trunc", "ptrtoint", "inttoptr", "narrow.i8s",
+                                 "narrow.i8u", "narrow.i16s", "narrow.i16u"};
+    Parser p;
+    char *source = host_read(fixture);
+    unsigned seen = 0;
+    parser_init(&p, fixture, source);
+    ir_parse(&module, &p);
+    ir_validate(&module);
+    for (unsigned i = 0; i < module.count; ++i)
+        for (unsigned j = 0; j < module.functions[i].operations; ++j)
+            seen |= 1u << module.functions[i].op[j].kind;
+    CHECK(seen == (1u << (PTRDIFF + 1)) - 1u);
+    for (unsigned i = 0; i < sizeof casts / sizeof casts[0]; ++i)
+        CHECK(has_operation(CAST, casts[i], strlen(casts[i])));
+    for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
+        char *description = host_read(targets[i]);
+        memset(&target, 0, sizeof target);
+        parser_init(&p, targets[i], description);
+        target_parse(&target, &p);
+        for (unsigned j = 0; j < target.rule_count; ++j) {
+            const char *name = target.rules[j].name;
+            size_t length = strlen(name);
+            if (length > 8 && (!strcmp(name + length - 8, ".i32.reg") || !strcmp(name + length - 8, ".i64.reg")) &&
+                !has_operation(BINARY, name, length - 4)) {
+                fprintf(stderr, "%s: missing binary IR test: %.*s\n", targets[i], (int)length - 4, name);
+                exit(2);
+            }
+        }
+        host_resize(description, 0);
+    }
+    ir_free_module(&module);
+    host_resize(source, 0);
+}
+
 static void sha256(void)
 {
     const unsigned char expected[DIGEST_SIZE] = {
@@ -140,7 +192,8 @@ int main(int argc, char **argv)
         const char *name;
         void (*run)(void);
     } cases[] = {
-        {"lexer", lexer}, {"encoding", encoding}, {"data", data_layout}, {"ir", ir_model}, {"sha256", sha256}
+        {"lexer", lexer}, {"encoding", encoding}, {"data", data_layout}, {"ir", ir_model},
+        {"ir-coverage", ir_coverage}, {"sha256", sha256}
     };
     unsigned i, ran = 0;
     for (i = 0; i < sizeof cases / sizeof cases[0]; ++i) {

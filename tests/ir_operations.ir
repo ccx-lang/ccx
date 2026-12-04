@@ -1,0 +1,200 @@
+ir 1
+target riscv64-linux-lp64
+
+func @binary32(%one: i32) -> i32 {
+entry:
+  %add_wrap = add.wrap.i32 2147483647, %one
+  %add_wrap_ok = cmp eq i32 %add_wrap, -2147483648
+  %sub_wrap = sub.wrap.i32 -2147483648, 1
+  %sub_wrap_ok = cmp eq i32 %sub_wrap, 2147483647
+  %mul_wrap = mul.wrap.i32 1073741824, 4
+  %mul_wrap_ok = cmp eq i32 %mul_wrap, 0
+  %div_s = div.s.i32 -43, 5
+  %div_s_ok = cmp eq i32 %div_s, -8
+  %div_u = div.u.i32 -2, 4
+  %div_u_ok = cmp eq i32 %div_u, 1073741823
+  %rem_s = rem.s.i32 -43, 5
+  %rem_s_ok = cmp eq i32 %rem_s, -3
+  %rem_u = rem.u.i32 -2, 4
+  %rem_u_ok = cmp eq i32 %rem_u, 2
+  %and = and.i32 -1, 42
+  %and_ok = cmp eq i32 %and, 42
+  %or = or.i32 32, 10
+  %or_ok = cmp eq i32 %or, 42
+  %xor = xor.i32 58, 16
+  %xor_ok = cmp eq i32 %xor, 42
+  %shl = shl.i32 1, 31
+  %shl_ok = cmp eq i32 %shl, -2147483648
+  %shr_s = shr.s.i32 -256, 3
+  %shr_s_ok = cmp eq i32 %shr_s, -32
+  %shr_u = shr.u.i32 -1, 1
+  %shr_u_ok = cmp eq i32 %shr_u, 2147483647
+  %arithmetic = and.i32 %add_wrap_ok, %sub_wrap_ok
+  %arithmetic_ok = and.i32 %arithmetic, %mul_wrap_ok
+  %div_ok = and.i32 %div_s_ok, %div_u_ok
+  %rem_ok = and.i32 %rem_s_ok, %rem_u_ok
+  %division_ok = and.i32 %div_ok, %rem_ok
+  %mask = and.i32 %and_ok, %or_ok
+  %mask_ok = and.i32 %mask, %xor_ok
+  %right_ok = and.i32 %shr_s_ok, %shr_u_ok
+  %shift_ok = and.i32 %shl_ok, %right_ok
+  %number_ok = and.i32 %arithmetic_ok, %division_ok
+  %bitwise_ok = and.i32 %mask_ok, %shift_ok
+  %signed_order = cmp lt.s i32 -1, 1
+  %unsigned_order = cmp lt.u i32 1, -1
+  %order_ok = and.i32 %signed_order, %unsigned_order
+  %operations_ok = and.i32 %number_ok, %bitwise_ok
+  %ok = and.i32 %operations_ok, %order_ok
+  ret %ok
+}
+
+func @binary64(%one: i64) -> i32 {
+entry:
+  %add_wrap = add.wrap.i64 9223372036854775807, %one
+  %add_wrap_ok = cmp eq i64 %add_wrap, -9223372036854775808
+  %sub_wrap = sub.wrap.i64 -9223372036854775808, 1
+  %sub_wrap_ok = cmp eq i64 %sub_wrap, 9223372036854775807
+  %mul_wrap = mul.wrap.i64 4611686018427387904, 4
+  %mul_wrap_ok = cmp eq i64 %mul_wrap, 0
+  %div_s = div.s.i64 -43, 5
+  %div_s_ok = cmp eq i64 %div_s, -8
+  %div_u = div.u.i64 -2, 4
+  %div_u_ok = cmp eq i64 %div_u, 4611686018427387903
+  %rem_s = rem.s.i64 -43, 5
+  %rem_s_ok = cmp eq i64 %rem_s, -3
+  %rem_u = rem.u.i64 -2, 4
+  %rem_u_ok = cmp eq i64 %rem_u, 2
+  %and = and.i64 -1, 1099511627818
+  %and_ok = cmp eq i64 %and, 1099511627818
+  %or = or.i64 1099511627776, 42
+  %or_ok = cmp eq i64 %or, 1099511627818
+  %xor = xor.i64 1099511627834, 16
+  %xor_ok = cmp eq i64 %xor, 1099511627818
+  %shl = shl.i64 1, 63
+  %shl_ok = cmp eq i64 %shl, -9223372036854775808
+  %shr_s = shr.s.i64 -1099511627776, 3
+  %shr_s_ok = cmp eq i64 %shr_s, -137438953472
+  %shr_u = shr.u.i64 -1, 1
+  %shr_u_ok = cmp eq i64 %shr_u, 9223372036854775807
+  %arithmetic = and.i32 %add_wrap_ok, %sub_wrap_ok
+  %arithmetic_ok = and.i32 %arithmetic, %mul_wrap_ok
+  %div_ok = and.i32 %div_s_ok, %div_u_ok
+  %rem_ok = and.i32 %rem_s_ok, %rem_u_ok
+  %division_ok = and.i32 %div_ok, %rem_ok
+  %mask = and.i32 %and_ok, %or_ok
+  %mask_ok = and.i32 %mask, %xor_ok
+  %right_ok = and.i32 %shr_s_ok, %shr_u_ok
+  %shift_ok = and.i32 %shl_ok, %right_ok
+  %number_ok = and.i32 %arithmetic_ok, %division_ok
+  %bitwise_ok = and.i32 %mask_ok, %shift_ok
+  %signed_order = cmp lt.s i64 -1, 1
+  %unsigned_order = cmp lt.u i64 1, -1
+  %order_ok = and.i32 %signed_order, %unsigned_order
+  %operations_ok = and.i32 %number_ok, %bitwise_ok
+  %ok = and.i32 %operations_ok, %order_ok
+  ret %ok
+}
+
+global @initial rodata 1, 1 = {42};
+
+func @conversions() -> i32 {
+entry:
+  %negative = sext i64 -1
+  %wide = zext i64 -1
+  %small = trunc i32 4294967338
+  %signed_byte = narrow.i8s i32 255
+  %unsigned_byte = narrow.i8u i32 -1
+  %signed_half = narrow.i16s i32 65535
+  %unsigned_half = narrow.i16u i32 -1
+  %negative_ok = cmp eq i64 %negative, -1
+  %wide_ok = cmp eq i64 %wide, 4294967295
+  %small_ok = cmp eq i32 %small, 42
+  %signed_byte_ok = cmp eq i32 %signed_byte, -1
+  %unsigned_byte_ok = cmp eq i32 %unsigned_byte, 255
+  %signed_half_ok = cmp eq i32 %signed_half, -1
+  %unsigned_half_ok = cmp eq i32 %unsigned_half, 65535
+  %wide_values = and.i32 %negative_ok, %wide_ok
+  %integer_ok = and.i32 %wide_values, %small_ok
+  %byte_ok = and.i32 %signed_byte_ok, %unsigned_byte_ok
+  %half_ok = and.i32 %signed_half_ok, %unsigned_half_ok
+  %narrow_ok = and.i32 %byte_ok, %half_ok
+  %ok = and.i32 %integer_ok, %narrow_ok
+  ret %ok
+}
+
+func @write_byte(%p: ptr, %value: i32) -> void {
+entry:
+  store volatile i8 %p, %value, align 1
+  ret
+}
+
+func @terminal() -> void {
+entry:
+  unreachable
+}
+
+func @memory_and_calls() -> i32 {
+entry:
+  %base = alloc 16, 8
+  %tail = ptradd %base, 8
+  %distance = ptrdiff %tail, %base
+  %backward = ptrdiff %base, %tail
+  %address = ptrtoint i64 %tail
+  %roundtrip = inttoptr ptr %address
+  %low = ptrtoint i32 %roundtrip
+  %low_expected = trunc i32 %address
+  %data = addr @initial
+  %value = load i8u %data
+  %function = addr @write_byte
+  icall void %function(ptr %roundtrip, i32 -128)
+  call void @write_byte(%base, %value)
+  %signed_byte = load volatile i8s %tail, align 1
+  %unsigned_byte = load i8u %tail
+  %loaded = load i8u %base
+  %distance_ok = cmp eq i64 %distance, 8
+  %backward_ok = cmp eq i64 %backward, -8
+  %pointer_ok = cmp eq ptr %roundtrip, %tail
+  %pointer_order = cmp lt.u ptr %base, %tail
+  %different = cmp ne ptr %tail, %base
+  %low_ok = cmp eq i32 %low, %low_expected
+  %signed_ok = cmp eq i32 %signed_byte, -128
+  %unsigned_ok = cmp eq i32 %unsigned_byte, 128
+  %loaded_ok = cmp eq i32 %loaded, 42
+  %distances = and.i32 %distance_ok, %backward_ok
+  %addresses = and.i32 %pointer_ok, %low_ok
+  %order = and.i32 %pointer_order, %different
+  %pointers = and.i32 %distances, %addresses
+  %pointers_ok = and.i32 %pointers, %order
+  %bytes = and.i32 %signed_ok, %unsigned_ok
+  %bytes_ok = and.i32 %bytes, %loaded_ok
+  %ok = and.i32 %pointers_ok, %bytes_ok
+  br done(%ok)
+done(%passed: i32):
+  ret %passed
+}
+
+func @main() -> i32 {
+entry:
+  %word = call i32 @binary32(1)
+  cbr i32 %word, wide, fail_word
+wide:
+  %long = call i32 @binary64(1)
+  %long_condition = zext i64 %long
+  cbr i64 %long_condition, conversions, fail_long
+conversions:
+  %converted = call i32 @conversions()
+  cbr i32 %converted, memory, fail_conversion
+memory:
+  %loaded = call i32 @memory_and_calls()
+  cbr i32 %loaded, passed, fail_memory
+passed:
+  ret 42
+fail_word:
+  ret 1
+fail_long:
+  ret 2
+fail_conversion:
+  ret 3
+fail_memory:
+  ret 4
+}

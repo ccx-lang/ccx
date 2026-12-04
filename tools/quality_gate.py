@@ -123,6 +123,7 @@ def fuzz(clang, cli, host_view, report, runs):
     for name, kind, path in (
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
         ("ir", b"I", ROOT / "tests/rv64.ir"),
+        ("ir-operations", b"I", ROOT / "tests/ir_operations.ir"),
         ("c", b"C", ROOT / "tests/members.c"),
         ("callbacks", b"C", ROOT / "tests/callbacks.c"),
         ("arrays", b"C", ROOT / "tests/arrays.c"),
