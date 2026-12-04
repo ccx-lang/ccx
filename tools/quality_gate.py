@@ -405,6 +405,10 @@ def run(args, report):
     if args.x86_64_runner:
         env["QEMU_X86_64"] = str(executable(args.x86_64_runner))
     command([unit], report / "unit.log", env)
+    invalid_pass_log = report / "invalid-ir-pass.log"
+    command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
+    if "pipeline.ir:5:3: invalid IR after break-return: invalid basic block terminator" not in invalid_pass_log.read_text():
+        raise GateError(f"invalid pass diagnostic lost its location or pass name. See {invalid_pass_log}")
     command([cli, "build", "tests/modules/bytes_host.ccx", "--emit=host-c", "-o", host_c], build_log, env)
     host_view = module_overlay(report, BYTE_MODULE, host_c)
     build(clang, [ROOT / "tests/modules/bytes_check.c", BYTE_MODULE], runtime,

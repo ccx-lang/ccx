@@ -157,6 +157,44 @@ static void ir_model(void)
     abi::ir_free_module(&module);
 }
 
+typedef struct {
+    int before, after;
+} ReturnEdit;
+
+static void edit_return(types::Module *ir, const types::Target *machine, void *context)
+{
+    const ReturnEdit *edit = context;
+    types::Operation *op = &ir->functions[0].op[0];
+    check(machine == &target, "IR pass receives the selected target");
+    check(op->args[0].integer == edit->before, "passes run in the declared order");
+    op->args[0].integer = edit->after;
+}
+
+static void invalid_return(types::Module *ir, const types::Target *machine, void *context)
+{
+    (void)machine;
+    (void)context;
+    ir->functions[0].op[0].kind = types::LOAD;
+}
+
+static void ir_pipeline_input(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "pipeline.ir",
+                     "ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 40\n}\n");
+    abi::ir_parse(&module, &parser);
+}
+
+static void ir_pipeline(void)
+{
+    ReturnEdit edits[] = {{40, 41}, {41, 42}};
+    types::IRPass passes[] = {{"first", edit_return, &edits[0]}, {"second", edit_return, &edits[1]}};
+    ir_pipeline_input();
+    abi::ir_process(&module, &target, passes, sizeof passes / sizeof passes[0]);
+    check(module.functions[0].op[0].args[0].integer == 42, "pipeline leaves the final result in the module");
+    abi::ir_free_module(&module);
+}
+
 static int has_operation(types::Kind kind, const char *name, types::size_t length)
 {
     for (unsigned i = 0; i < module.count; ++i) {
@@ -234,9 +272,15 @@ int main(int argc, char **argv)
         void (*run)(void);
     } cases[] = {
         {"lexer", lexer}, {"encoding", encoding}, {"data", data_layout}, {"ir", ir_model},
-        {"ir-coverage", ir_coverage}, {"sha256", sha256}
+        {"ir-coverage", ir_coverage}, {"ir-pipeline", ir_pipeline}, {"sha256", sha256}
     };
     unsigned i, ran = 0;
+    if (argc == 2 && !abi::strcmp(argv[1], "invalid-ir-pass")) {
+        const types::IRPass pass = {"break-return", invalid_return, 0};
+        ir_pipeline_input();
+        abi::ir_process(&module, &target, &pass, 1);
+        return 0;
+    }
     for (i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         if (argc == 1 || (argc == 2 && !abi::strcmp(argv[1], cases[i].name))) {
             cases[i].run();

@@ -802,21 +802,12 @@ static void check_target_operations(const types::Target *target, const types::Fu
 
 typedef void (*Pass)(types::Function *, PassState *);
 
-typedef struct {
-    const Pass *passes;
-    unsigned count;
-} Pipeline;
-
-extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
+static void optimize_basic(types::Module *module, const types::Target *target, void *context)
 {
-    static const Pass basic[] = {promote_locals, propagate_constants, simplify_branches, eliminate_dead_code};
-    static const Pipeline strategies[] = {{0, 0}, {basic, sizeof basic / sizeof basic[0]}};
-    const Pipeline *pipeline = &strategies[strategy];
+    static const Pass passes[] = {promote_locals, propagate_constants, simplify_branches, eliminate_dead_code};
     PassState state;
     unsigned f, pass;
-    abi::ir_validate(module);
-    if (!pipeline->count)
-        return;
+    (void)context;
     state.fast_memcpy = abi::host_has_fast_memcpy();
     for (f = 0; f < module->count; ++f) {
         types::Function *function = &module->functions[f];
@@ -824,8 +815,13 @@ extern "C" void ir_prepare(types::Module *module, const types::Target *target, t
             continue;
         check_target_operations(target, function);
         abi::memset(state.removed, 0, sizeof state.removed);
-        for (pass = 0; pass < pipeline->count; ++pass)
-            pipeline->passes[pass](function, &state);
+        for (pass = 0; pass < sizeof passes / sizeof passes[0]; ++pass)
+            passes[pass](function, &state);
     }
-    abi::ir_validate(module);
+}
+
+extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
+{
+    static const types::IRPass basic[] = {{"optimize", optimize_basic, 0}};
+    abi::ir_process(module, target, basic, strategy == types::OPT_BASIC);
 }
