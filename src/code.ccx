@@ -939,18 +939,27 @@ static void address_words(const types::Target *target, source::Location loc, uns
     abi::put_le(out + 4, abi::target_word(target, required(target, "addr.low", loc), operands, loc), 4);
 }
 
-extern "C" void code_check_address(const types::Target *target, source::Location loc, const unsigned char *bytes)
-{
-    unsigned char expected[8];
-    address_words(target, loc, expected, 0, 0);
-    if (abi::memcmp(expected, bytes, sizeof expected))
-        abi::fail(loc, "invalid instructions in address relocation pair", 0);
-}
-
 extern "C" void code_patch_address(const types::Target *target, source::Location loc, unsigned char *bytes,
                                     types::int64_t destination, types::int64_t place)
 {
-    address_words(target, loc, bytes, destination, place);
+    if (target->rip_address) {
+        const types::Rule *rule = required(target, "addr.high", loc);
+        types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], destination - place};
+        if (target->pc_end)
+            operands[1] -= abi::target_bytes(target, rule);
+        abi::target_encode(target, rule, operands, loc, bytes);
+    } else {
+        address_words(target, loc, bytes, destination, place);
+    }
+}
+
+extern "C" void code_check_address(const types::Target *target, source::Location loc, const unsigned char *bytes)
+{
+    unsigned char expected[8];
+    unsigned width = target->rip_address ? abi::target_bytes(target, required(target, "addr.high", loc)) : 8;
+    code_patch_address(target, loc, expected, target->rip_address && target->pc_end ? width : 0, 0);
+    if (abi::memcmp(expected, bytes, width))
+        abi::fail(loc, "invalid instructions in address relocation pair", 0);
 }
 
 extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend)

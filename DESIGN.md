@@ -157,7 +157,7 @@ isa rv64im schema 1 {
 
 第一版支持自产对象的多文件静态链接，处理全局和局部符号、未定义或重复定义、对齐、代码与只读数据、可写数据和 BSS。各目标实现 ELF 重定位和代码模型，例如 RISC-V PC 相对 HI/LO 配对、AArch64 页相对地址与页内偏移、x86-64 PC 相对位移及其加数。另可提供裸二进制输出，要求指定装载地址并在链接后解析全部重定位。动态加载、共享库、PIE、TLS、归档与通用外部对象互操作后续逐项增加。对不支持的对象特性给出明确错误。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
-Darwin ARM64 ABI、Mach-O 输出、运行时与自举的实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
+Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
 目标描述用 `elf` 或 `macho` 声明对象格式。`macho` 记录 CPU 类型、子类型和部署版本。`rules.from 目标ID;` 从仓库的 `targets/` 读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
@@ -166,6 +166,8 @@ Darwin ARM64 ABI、Mach-O 输出、运行时与自举的实施顺序见 [macOS �
 macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的 Mach-O。对象记录目标描述及共享规则的摘要，链接时校验兼容性。跨对象函数、全局数据、BSS 和带加数的指针重定位由内置链接器解析。目标包的 `libsystem` 声明提供动态导入名单。链接器生成调用桩、装载时绑定与重定位、确定性 UUID 和 SHA-256 ad hoc 签名。[Mach-O 后端](src/macho.ccx) · [对象与运行回归](tests/macho.sh)
 
 ARM64 Mach-O 链接入口接受适用的外部 `MH_OBJECT`。可混合 Clang 与 CCX 对象，例如用 `clang -target arm64-apple-macos11.0 -c` 构建外部 C ABI 实现，再用 `ccx --target=aarch64-macos-lp64 --emit=exe` 链接。支持同目标版本下的整数、指针与聚合调用、普通代码和数据节、公共符号，以及分支、页地址、GOT 和指针重定位。基础链接路径忽略调试与展开元数据，并诊断超出支持范围的链接特性。[外部对象回归](tests/macho.sh)
+
+macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86-64 的指令与 System V 整数调用规则，声明 Darwin 对象格式、RIP 相对重定位和 libSystem 导入。内部链接支持 x86-64 Clang 对象的常见分支、RIP 相对地址、GOT 和 64 位指针重定位。测试对拍 Apple `ld`、Clang `-O0` 与 `-O2`，在可用的 macOS 上执行生成的程序。[x86-64 目标包](targets/x86-64-macos-lp64.target) · [Mach-O 回归](tests/macho.sh)
 
 三个静态 Linux 目标可链接 Clang 生成的小端 ELF64 `ET_REL` 对象。链接支持强符号、代码和普通数据节、BSS、函数指针与节内地址。每个目标包的 `.target.reloc` 文件声明外部重定位号及写回操作，原有 CCX 对象仍保留目标和 C ABI 签名检查。ELF 外部对象按符号名与约定匹配，普通 ELF 符号表没有函数签名。可用 `clang --target=目标 -fno-pic -fno-pie -c 源码` 生成对象，RV64 使用 `-march=rv64im -mabi=lp64 -mno-relax -mcmodel=medany`。支持范围为无 PIC、TLS、弱符号、公共符号或 COMDAT 的静态对象。调试与常规展开元数据不参与静态链接。归档 `.a` 按后续具体用例安排。[外部 ELF 回归](tests/elf_interop.sh)
 
@@ -205,16 +207,20 @@ cmp build/bootstrap/ccx-stage2 build/bootstrap/ccx-stage3
 
 已在 RV64 Linux 用户态模拟环境用同一清单生成种子与三个阶段，四份 ELF 字节一致。产物无动态解释器和动态段，自举系统调用跟踪没有发现创建或执行外部进程的调用。 为各阶段加上 `--target-file=targets/aarch64-linux-lp64.target` 或 `--target-file=targets/x86-64-linux-lp64.target` 可使用同一份清单自举另外两个目标。三种环境中的种子均与各自的三个阶段字节一致。
 
-### macOS ARM64 自举
+### macOS 自举
 
 由支持 Mach-O 链接的 CCX 生成种子。之后只使用种子及仓库输入执行三个构建阶段。进程运行依赖 macOS 自带的 `dyld` 和 `libSystem`。
 
 ```sh
 ./ccx build bootstrap-macos.ccx -o build/ccx-macos-seed
 python3 tools/bootstrap_macos.py build/ccx-macos-seed build/bootstrap-macos
+
+./ccx build bootstrap-macos.ccx --target-file=targets/x86-64-macos-lp64.target -o build/ccx-macos-x86-seed
+python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-x86 \
+  --target x86-64-macos-lp64
 ```
 
-自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。签名、动态依赖及两代语义回归作为独立验收运行。复验环境为 Apple Silicon 上的 macOS 15.7.2，目标描述中的最低部署版本为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
+自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。签名、动态依赖及两代语义回归作为独立验收运行。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
 
 ## 交付顺序与验收
 

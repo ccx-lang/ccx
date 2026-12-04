@@ -296,6 +296,21 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::host_resize(base, 0);
 }
 
+static void validate_macho(const types::Target *t, source::Location loc)
+{
+    if (t->call_reloc != 2 || t->short_call_reloc || !t->absolute_reloc_supported || t->absolute_reloc)
+        abi::fail(loc, "invalid Mach-O relocation description", t->name);
+    if (t->machine == 0x01000007) {
+        if (!t->rip_address || !t->pc_end || t->addr_hi_reloc != 1 ||
+            t->call_field + 4 != abi::target_bytes(t, abi::target_rule(t, "call")) ||
+            t->address_field + 4 != abi::target_bytes(t, abi::target_rule(t, "addr.high")))
+            abi::fail(loc, "invalid x86-64 Mach-O relocation description", t->name);
+    } else if (!t->page_address || t->pc_end || t->call_field || t->address_field ||
+               t->addr_hi_reloc != 3 || t->addr_lo_reloc != 4 || t->addr_low_bits != 12) {
+        abi::fail(loc, "invalid ARM64 Mach-O relocation description", t->name);
+    }
+}
+
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source)
 {
     unsigned i;
@@ -323,9 +338,10 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         minor = abi::bounded(p, 255);
         patch = abi::bounded(p, 255);
         t->min_os = (major << 16) | (minor << 8) | patch;
-        if (abi::strcmp(t->os, "macos") || abi::strcmp(t->arch, "aarch64") ||
-            t->machine != 0x0100000c || major < 11)
-            abi::fail(loc, "Mach-O target requires ARM64 macOS 11 or later", t->name);
+        if (abi::strcmp(t->os, "macos") || major < 11 ||
+            (t->machine == 0x0100000c ? abi::strcmp(t->arch, "aarch64") :
+             t->machine != 0x01000007 || abi::strcmp(t->arch, "x86_64") || t->flags != 3))
+            abi::fail(loc, "Mach-O target requires ARM64 or x86-64 macOS 11 or later", t->name);
     } else {
         if (!abi::take(p, "elf"))
             abi::fail(p->loc, "unsupported target object format", t->name);
@@ -370,7 +386,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->absolute_reloc = abi::bounded(p, 4294967295U);
         t->absolute_reloc_supported = 1;
         if ((!t->absolute_reloc && t->format == types::OBJECT_ELF) || t->absolute_reloc == t->call_reloc ||
-            t->absolute_reloc == t->addr_hi_reloc || t->absolute_reloc == t->addr_lo_reloc)
+            t->absolute_reloc == t->addr_hi_reloc || (!t->rip_address && t->absolute_reloc == t->addr_lo_reloc))
             abi::fail(loc, "invalid absolute address relocation description", 0);
         abi::expect(p, ";");
     }
@@ -561,12 +577,9 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     while (abi::take(p, "rule"))
         parse_rule(t, p);
     abi::expect(p, "");
-    if (t->format == types::OBJECT_MACHO &&
-        (t->call_reloc != 2 || t->addr_hi_reloc != 3 || t->addr_lo_reloc != 4 ||
-         !t->page_address || t->pc_end || t->call_field || t->address_field || t->short_call_reloc ||
-         t->addr_low_bits != 12 || !t->absolute_reloc_supported || t->absolute_reloc))
-        abi::fail(loc, "invalid ARM64 Mach-O relocation description", t->name);
     validate_rules(t, loc);
+    if (t->format == types::OBJECT_MACHO)
+        validate_macho(t, loc);
 }
 
 static void read_elf_relocations(types::Target *t, const char *target_path)

@@ -2,7 +2,12 @@
 set -eu
 
 ccx=$1
-profile=aarch64-macos-lp64
+profile=${2:-aarch64-macos-lp64}
+case "$profile" in
+    aarch64-macos-lp64) arch=arm64; linux=aarch64-linux-lp64; cpu=0c000001 ;;
+    x86-64-macos-lp64) arch=x86_64; linux=x86-64-linux-lp64; cpu=07000001 ;;
+    *) exit 1 ;;
+esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -10,7 +15,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 "$ccx" --target="$profile" --emit=ir tests/data_relocations.c -o "$tmp/data.ir"
 "$ccx" --emit=obj "$tmp/data.ir" -o "$tmp/data_from_ir.o"
 cmp "$tmp/data.o" "$tmp/data_from_ir.o"
-test "$(od -An -N4 -tx1 "$tmp/data.o" | tr -d ' \n')" = cffaedfe
+test "$(od -An -N8 -tx1 "$tmp/data.o" | tr -d ' \n')" = "cffaedfe$cpu"
 
 cat > "$tmp/defs.c" <<'SOURCE'
 int counter = 40;
@@ -33,8 +38,8 @@ grep -q '^reused [1-9]' "$tmp/stats"
 "$ccx" build tests/modules/build.ccx --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_elf"
 test "$(od -An -N4 -tx1 "$tmp/module_elf" | tr -d ' \n')" = 7f454c46
 grep -q '^reused 0$' "$tmp/stats"
-cp "targets/$profile.target" targets/aarch64-linux-lp64.target "$tmp/"
-printf '\n# Cache invalidation probe.\n' >> "$tmp/aarch64-linux-lp64.target"
+cp "targets/$profile.target" "targets/$linux.target" "$tmp/"
+printf '\n# Cache invalidation probe.\n' >> "$tmp/$linux.target"
 "$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" \
     --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_with_changed_rules"
 grep -q '^reused 0$' "$tmp/stats"
@@ -81,7 +86,7 @@ if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/defs.o" "$tmp/defs.
     exit 1
 fi
 grep -q 'duplicate Mach-O definition' "$tmp/error"
-cp targets/aarch64-linux-lp64.target "$tmp/"
+cp "targets/$linux.target" "$tmp/"
 sed 's/char signed/char unsigned/' "targets/$profile.target" > "$tmp/other.target"
 "$ccx" --target-file="$tmp/other.target" --emit=obj "$tmp/defs.c" -o "$tmp/other.o"
 if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/other.o" -o "$tmp/rejected" 2>"$tmp/error"; then
@@ -96,16 +101,16 @@ if "$ccx" --target="$profile" --emit=exe "$tmp/bad_relocation.o" "$tmp/defs.o" -
 fi
 grep -q 'unsupported Mach-O text relocation' "$tmp/error"
 test ! -e "$tmp/rejected"
-"$ccx" --target=aarch64-linux-lp64 --emit=obj "$tmp/defs.c" -o "$tmp/elf_defs.o"
+"$ccx" --target="$linux" --emit=obj "$tmp/defs.c" -o "$tmp/elf_defs.o"
 if "$ccx" --target="$profile" --emit=exe "$tmp/elf_defs.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'expected a Mach-O object for target' "$tmp/error"
 
-if "$ccx" --target=aarch64-linux-lp64 --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --target="$linux" --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q 'expected an ELF64 object for target: aarch64-linux-lp64' "$tmp/error"
+grep -q "expected an ELF64 object for target: $linux" "$tmp/error"
 test ! -e "$tmp/rejected"
 
 external_clang=${CCX_MACHO_CLANG:-}
@@ -113,9 +118,9 @@ if [ -z "$external_clang" ] && [ "$(uname -s)" = Darwin ]; then
     external_clang=$(xcrun --find clang)
 fi
 if [ -n "$external_clang" ]; then
-    "$external_clang" -target arm64-apple-macos11.0 -O0 -c tests/macho_reference.c -o "$tmp/reference.o"
+    "$external_clang" -target "$arch"-apple-macos11.0 -O0 -c tests/macho_reference.c -o "$tmp/reference.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/reference.o" -o "$tmp/abi_native"
-    "$external_clang" -target arm64-apple-macos11.0 -O2 -c tests/macho_reference.c -o "$tmp/optimized.o"
+    "$external_clang" -target "$arch"-apple-macos11.0 -O2 -c tests/macho_reference.c -o "$tmp/optimized.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/optimized.o" -o "$tmp/abi_optimized"
     cat > "$tmp/external.c" <<'SOURCE'
 extern int provided(int);
@@ -140,32 +145,32 @@ int count = 3;
 int provided(int n) { return n + 1; }
 int main(void) { return *pointer == 9 && bss == 0 ? callback(25) : 1; }
 SOURCE
-    "$external_clang" -target arm64-apple-macos11.0 -O0 -fcommon -c "$tmp/external.c" -o "$tmp/external.o"
+    "$external_clang" -target "$arch"-apple-macos11.0 -O0 -fcommon -c "$tmp/external.c" -o "$tmp/external.o"
     "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.c" -o "$tmp/from_ccx.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" -o "$tmp/external"
     "$ccx" --target="$profile" --emit=exe "$tmp/external.o" "$tmp/from_ccx.o" -o "$tmp/external_reversed"
-    "$external_clang" -target arm64-apple-macos12.0 -c tests/macho_reference.c -o "$tmp/newer.o"
+    "$external_clang" -target "$arch"-apple-macos12.0 -c tests/macho_reference.c -o "$tmp/newer.o"
     if "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/newer.o" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi
     grep -q 'deployment version is incompatible' "$tmp/error"
 fi
 
-if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+if [ "$(uname -s)" = Darwin ] && /usr/bin/arch -"$arch" /usr/bin/true 2>/dev/null; then
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)
-    xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
+    xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/data" "$tmp/data.o" "$tmp/defs.o"
-    xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
+    xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/abi" "$tmp/abi.o" "$tmp/reference.o"
-    xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
+    xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/modules" "$tmp/modules.o"
-    xcrun ld -arch arm64 -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
+    xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/addends_system" "$tmp/addends.o" "$tmp/values.o"
     for fixture in data abi modules data_native module_native compile_native imports addends addends_system \
                    abi_native abi_optimized external external_reversed; do
         result=0
-        "$tmp/$fixture" || result=$?
+        /usr/bin/arch -"$arch" "$tmp/$fixture" || result=$?
         test "$result" -eq 42
     done
     codesign --verify --strict "$tmp/compile_native"

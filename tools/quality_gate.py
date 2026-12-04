@@ -397,6 +397,7 @@ def run(args, report):
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
+    command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
     native = report / "reference"
     rv = report / "rv64"
@@ -414,6 +415,7 @@ def run(args, report):
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate], log, env)
+        command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)

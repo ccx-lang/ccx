@@ -72,34 +72,54 @@ def under_process_trace(command, trace):
         raise subprocess.CalledProcessError(exit_code, command)
 
 
-def source_inputs():
-    manifest = Path("bootstrap-macos.ccx")
-    yield manifest
-    for line in manifest.read_text().splitlines():
+TARGET_CPUS = {"aarch64-macos-lp64": 0x0100000C, "x86-64-macos-lp64": 0x01000007}
+MANIFEST = Path("bootstrap-macos.ccx")
+
+
+def source_inputs(target):
+    yield MANIFEST
+    for line in MANIFEST.read_text().splitlines():
         fields = line.split()
         if fields and fields[0] == "module":
             yield Path(fields[2])
-        if fields and fields[0] == "target":
-            target = Path(fields[1])
-            yield target
-            for rule in target.read_text().splitlines():
-                tokens = rule.split()
-                if tokens and tokens[0] == "rules.from":
-                    yield target.with_name(tokens[1].rstrip(";") + ".target")
+    yield target
+    for rule in target.read_text().splitlines():
+        tokens = rule.split()
+        if tokens and tokens[0] == "rules.from":
+            yield target.with_name(tokens[1].rstrip(";") + ".target")
 
 
-def verify(seed, output):
+def check_cpu(path, profile):
+    with path.open("rb") as binary:
+        header = binary.read(8)
+    if header[:4] != b"\xcf\xfa\xed\xfe" or int.from_bytes(header[4:], "little") != TARGET_CPUS[profile]:
+        raise RuntimeError(f"expected a {profile} Mach-O binary at {path}")
+
+
+def verify(seed, output, profile):
     os.chdir(ROOT)
+    target_file = Path("targets") / f"{profile}.target"
     output.mkdir(parents=True)
+    check_cpu(seed, profile)
     compiler = seed
     with (output / "bootstrap.log").open("w") as log:
         log.write(f"{platform.platform()}\n")
         log.write(f"seed {hashlib.sha256(seed.read_bytes()).hexdigest()} {seed}\n")
-        for path in source_inputs():
+        log.write(f"target {profile}\n")
+        if profile == "x86-64-macos-lp64" and platform.machine() == "arm64":
+            translated = subprocess.check_output(
+                ["/usr/bin/arch", "-x86_64", "/usr/sbin/sysctl", "-in", "sysctl.proc_translated"], text=True
+            ).strip()
+            if translated != "1":
+                raise RuntimeError("x86-64 bootstrap on ARM64 requires Rosetta")
+            log.write("Rosetta translation verified\n")
+        for path in source_inputs(target_file):
             log.write(f"input {hashlib.sha256(path.read_bytes()).hexdigest()} {path}\n")
         for stage in range(1, 4):
             target = output / f"ccx-stage{stage}"
-            under_process_trace([str(compiler), "build", "bootstrap-macos.ccx", "-o", str(target)], log)
+            under_process_trace([str(compiler), "build", str(MANIFEST),
+                                 f"--target-file={target_file}", "-o", str(target)], log)
+            check_cpu(target, profile)
             log.write(f"stage {stage} {hashlib.sha256(target.read_bytes()).hexdigest()}\n")
             log.flush()
             compiler = target
@@ -112,7 +132,9 @@ def verify(seed, output):
             if dependencies != ["/usr/lib/libSystem.B.dylib"]:
                 raise RuntimeError(f"unexpected dependencies in {candidate}: {dependencies}")
             for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate],
-                            ["sh", "tests/check.sh", candidate], ["sh", "tests/macho.sh", candidate]):
+                            ["sh", "tests/check.sh", candidate],
+                            ["sh", "tests/macho.sh", candidate, profile],
+                            ["sh", "tests/elf_interop.sh", candidate]):
                 log.write(f"$ {shlex.join(map(str, command))}\n")
                 log.flush()
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -124,10 +146,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seed", type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("output", type=lambda path: Path(path).resolve())
+    parser.add_argument("--target", choices=TARGET_CPUS, default="aarch64-macos-lp64")
     args = parser.parse_args()
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        parser.error("the bootstrap runner requires native macOS ARM64")
-    verify(args.seed, args.output)
+    if platform.system() != "Darwin":
+        parser.error("the bootstrap runner requires macOS")
+    verify(args.seed, args.output, args.target)
 
 
 if __name__ == "__main__":

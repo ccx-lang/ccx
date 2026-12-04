@@ -6,7 +6,7 @@
 
 小端 Linux 上的 RV64IM/LP64、AArch64/AAPCS64 和 x86-64/SysV 均已通过静态自举验收。宿主版可用 `make` 构建。`make check` 验证机器码和静态 ELF，在对应 Linux 宿主直接运行生成程序，也可用 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定运行器。其余 CLI 以本仓库当前实现为准。
 
-Apple Silicon 上的 macOS 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) 自举。在对应 Mac 上运行 `python3 tools/bootstrap_macos.py SEED OUTPUT_DIR` 可验证三代重建、进程边界、签名与语义。`make check` 包含 Mach-O 交叉生成回归，在 ARM64 macOS 上还会运行生成的 Mach-O。[macOS 自举流程](DESIGN.md#macos-arm64-自举)
+macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) 自举。运行 `python3 tools/bootstrap_macos.py SEED OUTPUT_DIR` 验证 ARM64 三代重建、进程边界、签名与语义。验证 x86-64 时使用对应架构的种子并加 `--target x86-64-macos-lp64`，Apple Silicon 上经 Rosetta 运行。`make check` 包含两个 Mach-O 目标的交叉生成回归，并在支持相应架构的 macOS 上执行产物。[macOS 自举流程](DESIGN.md#macos-自举)
 
 ## 实现约束
 

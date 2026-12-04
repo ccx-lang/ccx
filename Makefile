@@ -59,6 +59,7 @@ check: ccx build/unit
 	./build/unit
 	sh tests/check.sh ./ccx
 	sh tests/macho.sh ./ccx
+	sh tests/macho.sh ./ccx x86-64-macos-lp64
 	sh tests/elf_interop.sh ./ccx
 
 quality:

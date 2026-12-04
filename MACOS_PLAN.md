@@ -57,4 +57,4 @@
 - `40403f6` 完成对象格式选择、AArch64 规则复用、Darwin ABI 与 Mach-O 对象输出。固定用例的三个 Linux ELF 与迁移前字节一致。原生 Mac 上由 Apple `ld` 验证跨对象地址和双向 ABI 调用。
 - `ddac5bc` 将 Linux 宿主与 Darwin 绑定迁到 CCX，接通 macOS 自举清单。由 CCX 生成完整编译器对象，再由 Apple `ld` 链接的编译器通过 macOS 本机回归。
 - `2eff4b3` 将函数容量从 512 增至 1024。Linux 的过渡种子由 `40403f6` 已验收的 AArch64 Stage 3 用该版本源码分别交叉构建。
-- 内置 Mach-O 链接在 macOS 15.7.2 完成三阶段自举，两代后续产物字节一致并通过签名与运行回归。验证工具通过 Darwin 进程事件核对每轮重建，目标运行时依赖为系统 `dyld` 与 `libSystem`。Linux 静态与 Mach-O 目标继续由同一个 CCX 二进制生成。[验证命令](DESIGN.md#macos-arm64-自举)
+- 内置 Mach-O 链接在 macOS 15.7.2 完成三阶段自举，两代后续产物字节一致并通过签名与运行回归。验证工具通过 Darwin 进程事件核对每轮重建，目标运行时依赖为系统 `dyld` 与 `libSystem`。Linux 静态与 Mach-O 目标继续由同一个 CCX 二进制生成。[验证命令](DESIGN.md#macos-自举)
