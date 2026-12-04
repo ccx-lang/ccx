@@ -459,39 +459,125 @@ static void write_host_views(const ModuleBuild *build, const types::SourceModule
     abi::host_resize(header, 0);
 }
 
+typedef struct {
+    unsigned char functions[types::MAX_FUNCS], globals[types::MAX_GLOBALS];
+} ObjectSymbols;
+
+static void include_symbol(ObjectSymbols *symbols, const types::Module *ir, const char *name)
+{
+    int id = abi::ir_global(ir, name);
+    if (id >= 0)
+        symbols->globals[id] = 1;
+    else
+        symbols->functions[abi::ir_function(ir, name)] = 1;
+}
+
+static int generated_global(const types::Global *global)
+{
+    return global->internal && (!abi::strncmp(global->name, "ccx.string.", 11) ||
+                                !abi::strncmp(global->name, "ccx.static.", 11));
+}
+
+static void insert_function(types::Module *view, const types::Function *function, int declared)
+{
+    unsigned at = view->count++;
+    while (at && abi::strcmp(function->name, view->functions[at - 1].name) < 0) {
+        view->functions[at] = view->functions[at - 1];
+        --at;
+    }
+    view->functions[at] = *function;
+    view->functions[at].declared = declared;
+}
+
+static void insert_global(types::Module *view, const types::Global *global, int declared)
+{
+    unsigned at = view->global_count++;
+    while (at && abi::strcmp(global->name, view->globals[at - 1].name) < 0) {
+        view->globals[at] = view->globals[at - 1];
+        --at;
+    }
+    view->globals[at] = *global;
+    view->globals[at].declared = declared;
+}
+
+static int object_view(types::Module *view, const types::Module *ir, const types::ModuleOwnership *owners,
+                       unsigned unit)
+{
+    ObjectSymbols symbols = {0};
+    unsigned i;
+    int has_definitions = 0;
+    view->count = view->global_count = view->relocation_count = 0;
+    for (i = 0; i < ir->count; ++i) {
+        const types::Function *function = &ir->functions[i];
+        unsigned j;
+        if (owners->functions[i] != unit)
+            continue;
+        symbols.functions[i] = has_definitions = 1;
+        for (j = 0; j < function->operations; ++j) {
+            const types::Operation *op = &function->op[j];
+            if (op->kind == types::ADDRESS || op->kind == types::CALL)
+                include_symbol(&symbols, ir, op->name);
+        }
+    }
+    for (i = 0; i < ir->global_count; ++i)
+        if (owners->globals[i] == unit)
+            symbols.globals[i] = has_definitions = 1;
+    if (!has_definitions)
+        return 0;
+    for (i = 0; i < ir->relocation_count; ++i) {
+        const types::DataRelocation *relocation = &ir->relocations[i];
+        unsigned id = (unsigned)abi::ir_global(ir, relocation->object);
+        if (owners->globals[id] == unit) {
+            include_symbol(&symbols, ir, relocation->symbol);
+            view->relocations[view->relocation_count++] = *relocation;
+        }
+    }
+    for (i = 0; i < ir->count; ++i)
+        if (symbols.functions[i])
+            insert_function(view, &ir->functions[i], owners->functions[i] != unit);
+    for (i = 0; i < ir->global_count; ++i)
+        if (symbols.globals[i] && !generated_global(&ir->globals[i]))
+            insert_global(view, &ir->globals[i], owners->globals[i] != unit);
+    /* Keep synthesized globals in the order they were created in this module. */
+    for (i = 0; i < ir->global_count; ++i)
+        if (symbols.globals[i] && generated_global(&ir->globals[i]))
+            view->globals[view->global_count++] = ir->globals[i];
+    return 1;
+}
+
+static void name_object_locals(types::Module *view)
+{
+    unsigned i, count = 0;
+    for (i = 0; i < view->global_count; ++i) {
+        types::Global *global = &view->globals[i];
+        if (generated_global(global)) {
+            char name[sizeof "ccx.local.0000"] = "ccx.local.0000";
+            unsigned at = sizeof name - 1, n = count++;
+            do {
+                name[--at] = (char)('0' + n % 10);
+                n /= 10;
+            } while (n);
+            abi::strcpy(global->name, name);
+        }
+    }
+}
+
 static unsigned emit_module_objects(const ModuleBuild *build, const types::Module *ir,
                                     const types::ModuleOwnership *owners, types::Code *code,
                                     types::ElfImage *objects)
 {
     types::Module *view = abi::host_resize(0, sizeof *view);
     unsigned unit, count = 0;
-    /* Keep the shared symbol indexes for references across objects. */
-    *view = *ir;
+    abi::strcpy(view->target, ir->target);
+    view->layout = ir->layout;
     view->relocations = ir->relocation_count
         ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
     for (unit = 0; unit < build->count; ++unit) {
         types::ElfImage *object = &objects[count];
-        unsigned i;
-        int has_definitions = 0;
-        for (i = 0; i < ir->count; ++i) {
-            view->functions[i].declared = owners->functions[i] != unit + 1;
-            view->functions[i].size = 0;
-            has_definitions |= !view->functions[i].declared;
-        }
-        for (i = 0; i < ir->global_count; ++i) {
-            view->globals[i].declared = owners->globals[i] != unit + 1;
-            has_definitions |= !view->globals[i].declared;
-        }
-        if (!has_definitions)
+        if (!object_view(view, ir, owners, unit + 1))
             continue;
-        view->relocation_count = 0;
-        for (i = 0; i < ir->relocation_count; ++i) {
-            const types::DataRelocation *relocation = &ir->relocations[i];
-            unsigned id = (unsigned)abi::ir_global(ir, relocation->object);
-            if (owners->globals[id] == unit + 1)
-                view->relocations[view->relocation_count++] = *relocation;
-        }
         abi::compile(code, view, build->target, 0, 1);
+        name_object_locals(view);
         object->path = build->order[unit]->path;
         object->bytes = abi::elf_image(build->target, view, code, 0, &object->size);
         abi::code_reset(code);
