@@ -26,7 +26,7 @@ typedef struct {
 typedef struct {
     char name[NAME_SIZE];
     unsigned count, size, alignment;
-    int complete, is_union, exported;
+    int complete, is_union, exported, public_layout;
     const SourceModule *owner;
     Member members[C_MEMBERS];
 } Record;
@@ -357,7 +357,7 @@ static unsigned rounded(unsigned size, unsigned alignment)
 
 static int complete_record(Frontend *c, const Record *record)
 {
-    return record->complete && (!record->owner || record->owner == c->unit || record->exported == 2);
+    return record->complete && (!record->owner || record->owner == c->unit || record->public_layout);
 }
 
 static unsigned layout(Frontend *c, CType type, unsigned *alignment, Location loc)
@@ -672,7 +672,7 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 method_name(symbol, r->name, id, loc);
                 m->method = add_function(c, loc, symbol, &decl.type);
                 if (c->unit)
-                    c->module->functions[m->method].internal = r->exported != 2;
+                    c->module->functions[m->method].internal = !r->public_layout;
             } else {
                 unsigned field_align, field_size = layout(c, type, &field_align, loc);
                 if (r->is_union) {
@@ -831,8 +831,8 @@ static CType base_type(Frontend *c, int file_scope)
                 fail(loc, "cannot define an imported structure", tag);
             if (!file_scope && tag[0])
                 fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
-            if (file_scope && c->exporting && tag[0])
-                c->records[index].exported = 2;
+            if (file_scope && c->exporting)
+                c->records[index].public_layout = 1;
             record_body(c, &c->records[index], (unsigned)index);
         }
         base = C_RECORD;
@@ -2514,8 +2514,17 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
                 fail(loc, "typedef conflicts with an ordinary identifier", id);
         }
         entry = local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
-        if (file_scope)
+        if (file_scope) {
+            CType exposed = type;
             export_name(c, entry);
+            while (kind(c, exposed) == C_ARRAY)
+                exposed = array_element(c, exposed);
+            if (c->exporting && kind(c, exposed) == C_RECORD) {
+                Record *r = &c->records[c->types[exposed].ref];
+                if (r->complete && r->owner == c->unit)
+                    r->public_layout = 1;
+            }
+        }
     } while (take(c->p, ","));
     expect(c->p, ";");
 }
@@ -3146,8 +3155,7 @@ static void external(Frontend *c)
             Record *r = &c->records[c->types[base].ref];
             if (r->owner != c->unit || !r->name[0])
                 fail(loc, "expected a named structure owned by the exporting module", r->name);
-            if (!r->exported)
-                r->exported = 1;
+            r->exported = 1;
         }
         if (no_return)
             fail(loc, "_Noreturn requires a function declaration", NULL);

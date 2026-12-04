@@ -67,8 +67,13 @@ if "$ccx" build "$tmp/bad_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'module does not export identifier: increment' "$tmp/error"
+sed 's/return view->get();/return token->payload;/' tests/modules/main.ccx > "$tmp/bad_module.ccx"
+if "$ccx" build "$tmp/bad_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'incomplete structure type: ccx.module.util.counter.Token' "$tmp/error"
 
-sed 's/access(\&value)->add(delta);/view->add(delta);/' tests/modules/main.ccx > "$tmp/bad_module.ccx"
+sed 's/access(\&value)->add(plan.increment);/view->add(plan.increment);/' tests/modules/main.ccx > "$tmp/bad_module.ccx"
 if "$ccx" build "$tmp/bad_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
