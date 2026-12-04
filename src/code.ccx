@@ -1,82 +1,84 @@
-#include "ccx.h"
+module ccx.code;
 
-#include <string.h>
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
 
 typedef struct {
-    Code *code;
-    const Target *target;
-    Function *function;
+    types::Code *code;
+    const types::Target *target;
+    types::Function *function;
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
     unsigned return_slot, scratch_slot;
     unsigned *objects;
-    unsigned parameters[MAX_ARGS];
+    unsigned parameters[types::MAX_ARGS];
 } Emitter;
 
-void put_le(unsigned char *dst, uint64_t value, unsigned width)
+extern "C" void put_le(unsigned char *dst, types::uint64_t value, unsigned width)
 {
     unsigned i;
     for (i = 0; i < width; ++i)
         dst[i] = (unsigned char)(value >> (i * 8));
 }
 
-static const Rule *required(const Target *target, const char *name, Location loc)
+static const types::Rule *required(const types::Target *target, const char *name, source::Location loc)
 {
-    const Rule *rule = target_rule(target, name);
+    const types::Rule *rule = abi::target_rule(target, name);
     if (!rule) {
-        char detail[2 * NAME_SIZE + 4];
-        strcpy(detail, name);
-        strcat(detail, " (");
-        strcat(detail, target->name);
-        strcat(detail, ")");
-        fail(loc, "target has no lowering rule for operation", detail);
+        char detail[2 * types::NAME_SIZE + 4];
+        abi::strcpy(detail, name);
+        abi::strcat(detail, " (");
+        abi::strcat(detail, target->name);
+        abi::strcat(detail, ")");
+        abi::fail(loc, "target has no lowering rule for operation", detail);
     }
     return rule;
 }
 
-static void emit_rule(Emitter *e, const Rule *rule, Location loc,
-                      int64_t a, int64_t b, int64_t c)
+static void emit_rule(Emitter *e, const types::Rule *rule, source::Location loc,
+                      types::int64_t a, types::int64_t b, types::int64_t c)
 {
-    int64_t operands[MAX_OPERANDS] = {a, b, c};
-    unsigned size = target_bytes(e->target, rule);
-    if (e->code->size > MAX_CODE - size)
-        fail(loc, "machine code exceeds size limit", NULL);
-    target_encode(e->target, rule, operands, loc, e->code->bytes + e->code->size);
+    types::int64_t operands[types::MAX_OPERANDS] = {a, b, c};
+    unsigned size = abi::target_bytes(e->target, rule);
+    if (e->code->size > types::MAX_CODE - size)
+        abi::fail(loc, "machine code exceeds size limit", 0);
+    abi::target_encode(e->target, rule, operands, loc, e->code->bytes + e->code->size);
     e->code->size += size;
 }
 
-static void emit(Emitter *e, const char *name, Location loc, int64_t a, int64_t b)
+static void emit(Emitter *e, const char *name, source::Location loc, types::int64_t a, types::int64_t b)
 {
     emit_rule(e, required(e->target, name, loc), loc, a, b, 0);
 }
 
-static void patch(Emitter *e, const char *name, Location loc, size_t from, size_t to,
-                  int64_t first, int conditional)
+static void patch(Emitter *e, const char *name, source::Location loc, types::size_t from, types::size_t to,
+                  types::int64_t first, int conditional)
 {
-    const Rule *rule = required(e->target, name, loc);
-    int64_t distance = (int64_t)to - (int64_t)from;
-    int64_t operands[MAX_OPERANDS] = {0};
+    const types::Rule *rule = required(e->target, name, loc);
+    types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
+    types::int64_t operands[types::MAX_OPERANDS] = {0};
     if (e->target->pc_end)
-        distance -= target_bytes(e->target, rule);
+        distance -= abi::target_bytes(e->target, rule);
     operands[0] = conditional ? first : distance;
     if (conditional)
         operands[1] = distance;
-    target_encode(e->target, rule, operands, loc, e->code->bytes + from);
+    abi::target_encode(e->target, rule, operands, loc, e->code->bytes + from);
 }
 
-static void forward(Emitter *e, Location loc, unsigned destination, FixKind kind)
+static void forward(Emitter *e, source::Location loc, unsigned destination, types::FixKind kind)
 {
-    Fixup *fix;
-    if (e->code->fix_count == MAX_FIXUPS)
-        fail(loc, "too many unresolved code references", NULL);
+    types::Fixup *fix;
+    if (e->code->fix_count == types::MAX_FIXUPS)
+        abi::fail(loc, "too many unresolved code references", 0);
     fix = &e->code->fixups[e->code->fix_count++];
     fix->loc = loc;
     fix->offset = e->code->size;
     fix->target = destination;
     fix->kind = kind;
-    if (kind == FIX_BLOCK || kind == FIX_CALL) {
-        emit(e, kind == FIX_BLOCK ? "jump" : "call", loc, 0, 0);
+    if (kind == types::FIX_BLOCK || kind == types::FIX_CALL) {
+        emit(e, kind == types::FIX_BLOCK ? "jump" : "call", loc, 0, 0);
     } else {
         unsigned reg = e->target->scratch[0];
         emit(e, "addr.high", loc, reg, 0);
@@ -85,18 +87,18 @@ static void forward(Emitter *e, Location loc, unsigned destination, FixKind kind
     }
 }
 
-static void literal(Emitter *e, Location loc, unsigned reg, int64_t integer)
+static void literal(Emitter *e, source::Location loc, unsigned reg, types::int64_t integer)
 {
-    const Rule *initial = required(e->target, "const", loc);
-    int64_t operands[MAX_OPERANDS] = {reg, integer};
-    if (target_fits(e->target, initial, operands)) {
+    const types::Rule *initial = required(e->target, "const", loc);
+    types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
+    if (abi::target_fits(e->target, initial, operands)) {
         emit_rule(e, initial, loc, reg, integer, 0);
     } else {
-        uint64_t bytes = (uint64_t)integer;
+        types::uint64_t bytes = (types::uint64_t)integer;
         unsigned shift = 56;
         while (shift && !(bytes >> shift))
             shift -= 8;
-        emit_rule(e, initial, loc, reg, (int64_t)(bytes >> shift), 0);
+        emit_rule(e, initial, loc, reg, (types::int64_t)(bytes >> shift), 0);
         while (shift) {
             unsigned byte;
             shift -= 8;
@@ -118,13 +120,13 @@ static unsigned align_up(unsigned offset, unsigned alignment)
     return (offset + alignment - 1) & ~(alignment - 1);
 }
 
-static int encodes(Emitter *e, const char *name, Location loc, int64_t a, int64_t b, int64_t c)
+static int encodes(Emitter *e, const char *name, source::Location loc, types::int64_t a, types::int64_t b, types::int64_t c)
 {
-    int64_t args[MAX_OPERANDS] = {a, b, c};
-    return target_fits(e->target, required(e->target, name, loc), args);
+    types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
+    return abi::target_fits(e->target, required(e->target, name, loc), args);
 }
 
-static void stack_address(Emitter *e, Location loc, unsigned reg, unsigned offset)
+static void stack_address(Emitter *e, source::Location loc, unsigned reg, unsigned offset)
 {
     if (encodes(e, "stack.addr", loc, reg, offset, 0)) {
         emit(e, "stack.addr", loc, reg, offset);
@@ -134,7 +136,7 @@ static void stack_address(Emitter *e, Location loc, unsigned reg, unsigned offse
     }
 }
 
-static void stack_load(Emitter *e, Location loc, unsigned reg, unsigned offset)
+static void stack_load(Emitter *e, source::Location loc, unsigned reg, unsigned offset)
 {
     if (encodes(e, "load", loc, reg, offset, 0)) {
         emit(e, "load", loc, reg, offset);
@@ -144,7 +146,7 @@ static void stack_load(Emitter *e, Location loc, unsigned reg, unsigned offset)
     }
 }
 
-static void stack_store(Emitter *e, Location loc, unsigned reg, unsigned offset, int byte)
+static void stack_store(Emitter *e, source::Location loc, unsigned reg, unsigned offset, int byte)
 {
     const char *rule = byte ? "stack.store.i8" : "store";
     if (encodes(e, rule, loc, reg, offset, 0)) {
@@ -152,13 +154,13 @@ static void stack_store(Emitter *e, Location loc, unsigned reg, unsigned offset,
     } else {
         unsigned address = e->target->scratch[2];
         if (address == reg)
-            fail(loc, "stack address register cannot be spilled", NULL);
+            abi::fail(loc, "stack address register cannot be spilled", 0);
         stack_address(e, loc, address, offset);
         emit(e, byte ? "mem.store.i8" : "mem.store.i64", loc, reg, address);
     }
 }
 
-static void adjust_stack(Emitter *e, Location loc, int64_t offset)
+static void adjust_stack(Emitter *e, source::Location loc, types::int64_t offset)
 {
     if (encodes(e, "adjust", loc, offset, 0, 0)) {
         emit(e, "adjust", loc, offset, 0);
@@ -169,12 +171,12 @@ static void adjust_stack(Emitter *e, Location loc, int64_t offset)
     }
 }
 
-static void read_value(Emitter *e, const Value *v, unsigned reg)
+static void read_value(Emitter *e, const types::Value *v, unsigned reg)
 {
     if (v->name[0]) {
-        unsigned index = (unsigned)ir_value(e->function, v->name);
+        unsigned index = (unsigned)abi::ir_value(e->function, v->name);
         int order = e->function->def[index].order;
-        if (order >= 0 && e->function->op[order].kind == ALLOC)
+        if (order >= 0 && e->function->op[order].kind == types::ALLOC)
             stack_address(e, v->loc, reg, e->objects[index]);
         else
             stack_load(e, v->loc, reg, slot(e, index));
@@ -183,27 +185,27 @@ static void read_value(Emitter *e, const Value *v, unsigned reg)
     }
 }
 
-static void canonical_i32(Emitter *e, Location loc, unsigned reg, Type type)
+static void canonical_i32(Emitter *e, source::Location loc, unsigned reg, types::Type type)
 {
-    if (type == I32 && e->target->normalize_i32)
+    if (type == types::I32 && e->target->normalize_i32)
         emit(e, "trunc.i32", loc, reg, 0);
 }
 
-static void binary(Emitter *e, const Operation *op)
+static void binary(Emitter *e, const types::Operation *op)
 {
-    char name[NAME_SIZE + 4];
-    size_t length = strlen(op->name);
-    const Rule *immediate;
+    char name[types::NAME_SIZE + 4];
+    types::size_t length = abi::strlen(op->name);
+    const types::Rule *immediate;
     unsigned a = e->target->scratch[0], b = e->target->scratch[1];
-    int64_t operands[MAX_OPERANDS] = {a, a, op->args[1].integer};
-    memcpy(name, op->name, length);
-    strcpy(name + length, ".imm");
-    immediate = target_rule(e->target, name);
+    types::int64_t operands[types::MAX_OPERANDS] = {a, a, op->args[1].integer};
+    abi::memcpy(name, op->name, length);
+    abi::strcpy(name + length, ".imm");
+    immediate = abi::target_rule(e->target, name);
     read_value(e, &op->args[0], a);
-    if (!op->args[1].name[0] && immediate && target_fits(e->target, immediate, operands)) {
+    if (!op->args[1].name[0] && immediate && abi::target_fits(e->target, immediate, operands)) {
         emit_rule(e, immediate, op->loc, a, a, operands[2]);
     } else {
-        strcpy(name + length, ".reg");
+        abi::strcpy(name + length, ".reg");
         read_value(e, &op->args[1], b);
         emit_rule(e, required(e->target, name, op->loc), op->loc, a, a, b);
     }
@@ -211,7 +213,7 @@ static void binary(Emitter *e, const Operation *op)
     stack_store(e, op->loc, a, slot(e, op->result), 0);
 }
 
-static int byval_indirect(const Target *t, Byval b)
+static int byval_indirect(const types::Target *t, types::Byval b)
 {
     return b.size > 8 * t->aggregate_words;
 }
@@ -221,7 +223,7 @@ typedef struct {
     int indirect;
 } ArgumentPlacement;
 
-static ArgumentPlacement argument_place(const Target *t, Byval b, unsigned *reg, unsigned *stack)
+static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, unsigned *reg, unsigned *stack)
 {
     ArgumentPlacement place;
     int large = byval_indirect(t, b);
@@ -242,35 +244,35 @@ static ArgumentPlacement argument_place(const Target *t, Byval b, unsigned *reg,
     return place;
 }
 
-static unsigned indirect_result_register(const Target *target, Location loc, unsigned *reg)
+static unsigned indirect_result_register(const types::Target *target, source::Location loc, unsigned *reg)
 {
     if (target->indirect_result < 64)
         return target->indirect_result;
     if (!target->argc)
-        fail(loc, "target lacks an aggregate return pointer register", target->name);
+        abi::fail(loc, "target lacks an aggregate return pointer register", target->name);
     return target->args[(*reg)++];
 }
 
 typedef struct {
-    Byval byval[MAX_ARGS];
-    ArgumentPlacement arg[MAX_ARGS];
-    unsigned copies[MAX_ARGS];
+    types::Byval byval[types::MAX_ARGS];
+    ArgumentPlacement arg[types::MAX_ARGS];
+    unsigned copies[types::MAX_ARGS];
     unsigned space, return_copy;
 } CallLayout;
 
-static CallLayout call_layout(Emitter *e, const Operation *op, const Module *m)
+static CallLayout call_layout(Emitter *e, const types::Operation *op, const types::Module *m)
 {
     CallLayout layout = {0};
-    const Function *f = op->kind == CALL ? &m->functions[ir_function(m, op->name)] : NULL;
+    const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : 0;
     unsigned a, reg = byval_indirect(e->target, op->return_layout) && e->target->indirect_result == 64;
     if (reg && !e->target->argc)
-        fail(op->loc, "target lacks an aggregate return pointer register", e->target->name);
+        abi::fail(op->loc, "target lacks an aggregate return pointer register", e->target->name);
     for (a = 0; a < op->argc; ++a) {
         layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
         layout.arg[a] = argument_place(e->target, layout.byval[a], &reg, &layout.space);
     }
     for (a = 0; a < op->argc; ++a) {
-        Byval b = layout.byval[a];
+        types::Byval b = layout.byval[a];
         if (!b.size)
             continue;
         if (e->target->aggregate_stack && !layout.arg[a].registers) {
@@ -287,9 +289,9 @@ static CallLayout call_layout(Emitter *e, const Operation *op, const Module *m)
     return layout;
 }
 
-static void copy_argument(Emitter *e, const Value *arg, Byval b, unsigned dest)
+static void copy_argument(Emitter *e, const types::Value *arg, types::Byval b, unsigned dest)
 {
-    Location loc = arg->loc;
+    source::Location loc = arg->loc;
     unsigned src = e->target->scratch[0], val = e->target->scratch[1];
     unsigned address = e->target->scratch[2];
     unsigned i;
@@ -313,7 +315,7 @@ static void copy_argument(Emitter *e, const Value *arg, Byval b, unsigned dest)
     }
 }
 
-static void copy_memory(Emitter *e, Location loc, Byval object)
+static void copy_memory(Emitter *e, source::Location loc, types::Byval object)
 {
     unsigned src = e->target->scratch[0], dest = e->target->scratch[1], val = e->target->scratch[2];
     unsigned i = 0;
@@ -330,25 +332,25 @@ static void copy_memory(Emitter *e, Location loc, Byval object)
     }
 }
 
-static unsigned result_register(const Target *t, Location loc, unsigned word)
+static unsigned result_register(const types::Target *t, source::Location loc, unsigned word)
 {
     if (!word)
         return t->result;
     if (t->second_result == 64)
-        fail(loc, "target lacks a second aggregate return register", t->name);
+        abi::fail(loc, "target lacks a second aggregate return register", t->name);
     return t->second_result;
 }
 
-static void call(Emitter *e, const Operation *op, const Module *module)
+static void call(Emitter *e, const types::Operation *op, const types::Module *module)
 {
-    const Target *target = e->target;
+    const types::Target *target = e->target;
     CallLayout layout = call_layout(e, op, module);
     int indirect = byval_indirect(target, op->return_layout);
     unsigned a, first_reg = 0;
     if (indirect)
         read_value(e, &op->destination, indirect_result_register(target, op->loc, &first_reg));
     for (a = 0; a < op->argc; ++a) {
-        Byval b = layout.byval[a];
+        types::Byval b = layout.byval[a];
         ArgumentPlacement place = layout.arg[a];
         unsigned i;
         if (b.size) {
@@ -368,11 +370,11 @@ static void call(Emitter *e, const Operation *op, const Module *module)
                 stack_store(e, op->loc, reg, place.stack + (i - place.registers) * 8, 0);
         }
     }
-    if (op->kind == ICALL) {
+    if (op->kind == types::ICALL) {
         read_value(e, &op->callee, target->scratch[0]);
         emit(e, "call.indirect", op->loc, target->scratch[0], 0);
     } else {
-        forward(e, op->loc, (unsigned)ir_function(module, op->name), FIX_CALL);
+        forward(e, op->loc, (unsigned)abi::ir_function(module, op->name), types::FIX_CALL);
     }
     if (op->return_layout.size) {
         if (!indirect) {
@@ -383,19 +385,19 @@ static void call(Emitter *e, const Operation *op, const Module *module)
             read_value(e, &op->destination, target->scratch[1]);
             copy_memory(e, op->loc, op->return_layout);
         }
-    } else if (op->type != VOID) {
+    } else if (op->type != types::VOID) {
         canonical_i32(e, op->loc, target->result, op->type);
         stack_store(e, op->loc, target->result, slot(e, op->result), 0);
     }
 }
 
-static void return_value(Emitter *e, const Operation *op)
+static void return_value(Emitter *e, const types::Operation *op)
 {
-    const Target *t = e->target;
-    const Function *f = e->function;
-    Byval layout = f->return_layout;
+    const types::Target *t = e->target;
+    const types::Function *f = e->function;
+    types::Byval layout = f->return_layout;
     if (!layout.size) {
-        if (f->result != VOID)
+        if (f->result != types::VOID)
             read_value(e, &op->args[0], t->result);
     } else if (byval_indirect(t, layout)) {
         read_value(e, &op->args[0], t->scratch[0]);
@@ -411,24 +413,24 @@ static void return_value(Emitter *e, const Operation *op)
     }
 }
 
-static unsigned memory_width(const Operation *op)
+static unsigned memory_width(const types::Operation *op)
 {
-    if (!strncmp(op->name, "i16", 3))
+    if (!abi::strncmp(op->name, "i16", 3))
         return 2;
     if (op->name[0])
         return 1;
-    return op->type == I32 ? 4 : 8;
+    return op->type == types::I32 ? 4 : 8;
 }
 
-static void bytewise_memory(Emitter *e, const Operation *op, unsigned width)
+static void bytewise_memory(Emitter *e, const types::Operation *op, unsigned width)
 {
-    const Target *t = e->target;
+    const types::Target *t = e->target;
     unsigned address = t->scratch[0], value = t->scratch[1], byte = t->scratch[2];
-    Location loc = op->loc;
+    source::Location loc = op->loc;
     unsigned i;
     if (op->volatile_access)
-        fail(loc, "target cannot encode an unaligned volatile access", t->name);
-    if (op->kind == STORE) {
+        abi::fail(loc, "target cannot encode an unaligned volatile access", t->name);
+    if (op->kind == types::STORE) {
         read_value(e, &op->args[1], value);
         emit(e, "mem.store.i8", loc, value, address);
         for (i = 1; i < width; ++i) {
@@ -453,7 +455,7 @@ static void bytewise_memory(Emitter *e, const Operation *op, unsigned width)
     stack_store(e, loc, value, slot(e, op->result), 0);
 }
 
-static void memory(Emitter *e, const Operation *op)
+static void memory(Emitter *e, const types::Operation *op)
 {
     unsigned a = e->target->scratch[0], b = e->target->scratch[1];
     unsigned width = memory_width(op);
@@ -462,41 +464,41 @@ static void memory(Emitter *e, const Operation *op)
         bytewise_memory(e, op, width);
         return;
     }
-    if (op->kind == STORE) {
-        const char *rule = !strcmp(op->name, "i16") ? "mem.store.i16"
+    if (op->kind == types::STORE) {
+        const char *rule = !abi::strcmp(op->name, "i16") ? "mem.store.i16"
                          : op->name[0] ? "mem.store.i8"
-                         : op->type == I32 ? "mem.store.i32" : "mem.store.i64";
+                         : op->type == types::I32 ? "mem.store.i32" : "mem.store.i64";
         read_value(e, &op->args[1], b);
         emit(e, rule, op->loc, b, a);
         return;
     }
-    if (!strncmp(op->name, "i16", 3))
+    if (!abi::strncmp(op->name, "i16", 3))
         emit(e, op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u", op->loc, a, a);
     else if (op->name[0])
         emit(e, op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
     else
-        emit(e, op->type == I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
+        emit(e, op->type == types::I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
     stack_store(e, op->loc, a, slot(e, op->result), 0);
 }
 
-static void compare(Emitter *e, const Operation *op)
+static void compare(Emitter *e, const types::Operation *op)
 {
     unsigned a = e->target->scratch[0], b = e->target->scratch[1];
     read_value(e, &op->args[0], a);
     read_value(e, &op->args[1], b);
-    if (!strcmp(op->name, "lt.s") || !strcmp(op->name, "lt.u")) {
+    if (!abi::strcmp(op->name, "lt.s") || !abi::strcmp(op->name, "lt.u")) {
         emit(e, op->name[3] == 's' ? "cmp.lt.s" : "cmp.lt.u", op->loc, a, b);
     } else {
         emit(e, "cmp.diff", op->loc, a, b);
-        emit(e, !strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
+        emit(e, !abi::strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
     }
     stack_store(e, op->loc, a, slot(e, op->result), 0);
 }
 
-static void edge(Emitter *e, const Edge *edge, Location loc)
+static void edge(Emitter *e, const types::Edge *edge, source::Location loc)
 {
-    unsigned id = (unsigned)ir_block(e->function, edge->label);
-    const Block *block = &e->function->block[id];
+    unsigned id = (unsigned)abi::ir_block(e->function, edge->label);
+    const types::Block *block = &e->function->block[id];
     unsigned i, reg = e->target->scratch[0];
     for (i = 0; i < edge->argc; ++i) {
         read_value(e, &edge->args[i], reg);
@@ -506,20 +508,20 @@ static void edge(Emitter *e, const Edge *edge, Location loc)
         stack_load(e, loc, reg, 8 * i);
         stack_store(e, loc, reg, slot(e, block->param_base + i), 0);
     }
-    forward(e, loc, id, FIX_BLOCK);
+    forward(e, loc, id, types::FIX_BLOCK);
 }
 
 static void incoming_parameters(Emitter *e)
 {
-    const Target *t = e->target;
-    const Function *f = e->function;
+    const types::Target *t = e->target;
+    const types::Function *f = e->function;
     unsigned a, reg = 0, stack = 0, stack_base = e->frame + t->stack_return;
     if (byval_indirect(t, f->return_layout)) {
         unsigned pointer = indirect_result_register(t, f->loc, &reg);
         stack_store(e, f->loc, pointer, e->return_slot, 0);
     }
     for (a = 0; a < f->argc; ++a) {
-        Byval b = f->def[a].byval;
+        types::Byval b = f->def[a].byval;
         ArgumentPlacement place = argument_place(t, b, &reg, &stack);
         int direct = b.size && !place.indirect;
         unsigned i;
@@ -545,22 +547,22 @@ static void incoming_parameters(Emitter *e)
     }
 }
 
-static void generate(Emitter *e, const Module *m)
+static void generate(Emitter *e, const types::Module *m)
 {
-    const Target *t = e->target;
-    Function *f = e->function;
-    size_t offsets[MAX_BLOCKS];
+    const types::Target *t = e->target;
+    types::Function *f = e->function;
+    types::size_t offsets[types::MAX_BLOCKS];
     unsigned i, b, a, first_fix = e->code->fix_count;
     f->offset = e->code->size;
-    e->objects = host_resize(NULL, f->definitions * sizeof *e->objects);
+    e->objects = abi::host_resize(0, f->definitions * sizeof *e->objects);
 
     for (i = 0; i < f->operations; ++i) {
-        const Operation *op = &f->op[i];
+        const types::Operation *op = &f->op[i];
         unsigned size = 0;
-        if (op->kind == CALL || op->kind == ICALL) {
+        if (op->kind == types::CALL || op->kind == types::ICALL) {
             e->save_link = !t->stack_return;
             size = call_layout(e, op, m).space;
-        } else if (op->kind == BR || op->kind == CBR) {
+        } else if (op->kind == types::BR || op->kind == types::CBR) {
             size = op->edges[0].argc * 8;
             if (op->edges[1].argc * 8 > size)
                 size = op->edges[1].argc * 8;
@@ -578,25 +580,25 @@ static void generate(Emitter *e, const Module *m)
         e->frame += byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
     }
     for (a = 0; a < f->argc; ++a) {
-        Byval b = f->def[a].byval;
+        types::Byval b = f->def[a].byval;
         if (!b.size || byval_indirect(t, b))
             continue;
         e->parameters[a] = e->frame;
         e->frame += align_up(b.size, 8);
     }
     for (i = 0; i < f->operations; ++i) {
-        const Operation *op = &f->op[i];
-        if (op->kind != ALLOC)
+        const types::Operation *op = &f->op[i];
+        if (op->kind != types::ALLOC)
             continue;
         if (op->alignment > t->alignment)
-            fail(op->loc, "stack object alignment exceeds target frame alignment", NULL);
+            abi::fail(op->loc, "stack object alignment exceeds target frame alignment", 0);
         e->frame = align_up(e->frame, op->alignment);
         e->objects[op->result] = e->frame;
         e->frame += op->size;
     }
     e->frame = align_up(e->frame + t->stack_return, t->alignment) - t->stack_return;
     if (e->frame)
-        adjust_stack(e, f->loc, -(int64_t)e->frame);
+        adjust_stack(e, f->loc, -(types::int64_t)e->frame);
     if (e->save_link)
         stack_store(e, f->loc, t->link, slot(e, f->definitions), 0);
     if (t->save_scratch)
@@ -606,18 +608,18 @@ static void generate(Emitter *e, const Module *m)
     for (b = 0; b < f->blocks; ++b) {
         offsets[b] = e->code->size;
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
-            const Operation *op = &f->op[i];
+            const types::Operation *op = &f->op[i];
             switch (op->kind) {
-            case BINARY:
-            case PTRADD:
-            case PTRDIFF:
+            case types::BINARY:
+            case types::PTRADD:
+            case types::PTRDIFF:
                 binary(e, op);
                 break;
-            case CALL:
-            case ICALL:
+            case types::CALL:
+            case types::ICALL:
                 call(e, op, m);
                 break;
-            case RET:
+            case types::RET:
                 return_value(e, op);
                 if (t->save_scratch)
                     stack_load(e, op->loc, t->scratch[2], e->scratch_slot);
@@ -627,14 +629,14 @@ static void generate(Emitter *e, const Module *m)
                     adjust_stack(e, op->loc, e->frame);
                 emit(e, "return", op->loc, 0, 0);
                 break;
-            case UNREACHABLE:
+            case types::UNREACHABLE:
                 emit(e, "trap", op->loc, 0, 0);
                 break;
-            case BR:
+            case types::BR:
                 edge(e, &op->edges[0], op->loc);
                 break;
-            case CBR: {
-                size_t skip;
+            case types::CBR: {
+                types::size_t skip;
                 read_value(e, &op->args[0], t->scratch[0]);
                 if (t->branch_flags)
                     emit(e, "branch.test", op->loc, t->scratch[0], 0);
@@ -645,41 +647,41 @@ static void generate(Emitter *e, const Module *m)
                 edge(e, &op->edges[1], op->loc);
                 break;
             }
-            case ALLOC:
+            case types::ALLOC:
                 break;
-            case LOAD:
-            case STORE:
+            case types::LOAD:
+            case types::STORE:
                 memory(e, op);
                 break;
-            case COMPARE:
+            case types::COMPARE:
                 compare(e, op);
                 break;
-            case CAST: {
+            case types::CAST: {
                 unsigned reg = t->scratch[0];
                 read_value(e, &op->args[0], reg);
-                if (!strcmp(op->name, "zext")) {
+                if (!abi::strcmp(op->name, "zext")) {
                     emit(e, "zext.i64.high", op->loc, reg, 0);
                     emit(e, "zext.i64.low", op->loc, reg, 0);
-                } else if (!strncmp(op->name, "narrow.i16", 10)) {
+                } else if (!abi::strncmp(op->name, "narrow.i16", 10)) {
                     emit(e, "narrow.i16.high", op->loc, reg, 0);
                     emit(e, op->name[10] == 's' ? "narrow.i16s.low" : "narrow.i16u.low",
                          op->loc, reg, 0);
-                } else if (!strncmp(op->name, "narrow.i8", 9)) {
+                } else if (!abi::strncmp(op->name, "narrow.i8", 9)) {
                     emit(e, "narrow.i8.high", op->loc, reg, 0);
                     emit(e, op->name[9] == 's' ? "narrow.i8s.low" : "narrow.i8u.low",
                          op->loc, reg, 0);
-                } else if (op->type == I32 || !strcmp(op->name, "sext")) {
-                    emit(e, op->type == I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
+                } else if (op->type == types::I32 || !abi::strcmp(op->name, "sext")) {
+                    emit(e, op->type == types::I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
                 }
                 stack_store(e, op->loc, reg, slot(e, op->result), 0);
                 break;
             }
-            case ADDRESS: {
-                int id = ir_global(m, op->name);
+            case types::ADDRESS: {
+                int id = abi::ir_global(m, op->name);
                 if (id >= 0)
-                    forward(e, op->loc, (unsigned)id, FIX_OBJECT);
+                    forward(e, op->loc, (unsigned)id, types::FIX_OBJECT);
                 else
-                    forward(e, op->loc, (unsigned)ir_function(m, op->name), FIX_FUNCTION_ADDRESS);
+                    forward(e, op->loc, (unsigned)abi::ir_function(m, op->name), types::FIX_FUNCTION_ADDRESS);
                 stack_store(e, op->loc, t->scratch[0], slot(e, op->result), 0);
                 break;
             }
@@ -688,32 +690,32 @@ static void generate(Emitter *e, const Module *m)
     }
     a = first_fix;
     for (i = first_fix; i < e->code->fix_count; ++i) {
-        Fixup *fix = &e->code->fixups[i];
-        if (fix->kind != FIX_BLOCK)
+        types::Fixup *fix = &e->code->fixups[i];
+        if (fix->kind != types::FIX_BLOCK)
             e->code->fixups[a++] = *fix;
         else
             patch(e, "jump", fix->loc, fix->offset, offsets[fix->target], 0, 0);
     }
     e->code->fix_count = a;
     f->size = e->code->size - f->offset;
-    host_resize(e->objects, 0);
+    abi::host_resize(e->objects, 0);
 }
 
-void code_reset(Code *code)
+extern "C" void code_reset(types::Code *code)
 {
     unsigned i;
-    for (i = 0; i < STORAGE_COUNT; ++i)
-        host_resize(code->data[i].bytes, 0);
-    memset(code->data, 0, sizeof code->data);
+    for (i = 0; i < types::STORAGE_COUNT; ++i)
+        abi::host_resize(code->data[i].bytes, 0);
+    abi::memset(code->data, 0, sizeof code->data);
     code->size = 0;
     code->entry_size = 0;
     code->fix_count = 0;
     code->data_fix_count = 0;
 }
 
-void code_start(Code *code, const Target *target)
+extern "C" void code_start(types::Code *code, const types::Target *target)
 {
-    Location loc = {0};
+    source::Location loc = {0};
     Emitter e = {0};
     e.code = code;
     e.target = target;
@@ -723,7 +725,7 @@ void code_start(Code *code, const Target *target)
     code->entry_size = code->size;
 }
 
-void code_patch_call(Code *code, const Target *target, Location loc, size_t from, size_t to)
+extern "C" void code_patch_call(types::Code *code, const types::Target *target, source::Location loc, types::size_t from, types::size_t to)
 {
     Emitter e = {0};
     e.code = code;
@@ -731,18 +733,18 @@ void code_patch_call(Code *code, const Target *target, Location loc, size_t from
     patch(&e, "call", loc, from, to, 0, 0);
 }
 
-void code_bind_main(Code *code, const Target *target, const Function *main)
+extern "C" void code_bind_main(types::Code *code, const types::Target *target, const types::Function *main)
 {
-    size_t entry = main->offset;
-    Location loc = main->loc;
-    if (main->result != I32 || (main->argc &&
-        (main->argc != 2 || main->def[0].type != I32 || main->def[1].type != PTR ||
+    types::size_t entry = main->offset;
+    source::Location loc = main->loc;
+    if (main->result != types::I32 || (main->argc &&
+        (main->argc != 2 || main->def[0].type != types::I32 || main->def[1].type != types::PTR ||
          main->def[1].byval.size)))
-        fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", NULL);
+        abi::fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", 0);
     if (main->argc) {
         Emitter e = {0};
         if (target->argc < 2)
-            fail(loc, "executable entry requires two argument registers", target->name);
+            abi::fail(loc, "executable entry requires two argument registers", target->name);
         /* Keep the return address set by _start's call to this trampoline. */
         e.code = code;
         e.target = target;
@@ -750,27 +752,27 @@ void code_bind_main(Code *code, const Target *target, const Function *main)
         emit(&e, "entry.argc", loc, target->args[0], target->stack);
         emit(&e, "entry.argv", loc, target->args[1], target->stack);
         {
-            size_t jump = code->size;
+            types::size_t jump = code->size;
             emit(&e, "jump", loc, 0, 0);
             patch(&e, "jump", loc, jump, main->offset, 0, 0);
         }
     }
-    code_patch_call(code, target, loc, 0, entry);
+    abi::code_patch_call(code, target, loc, 0, entry);
 }
 
-static void bind_syscall(Code *code, const Target *target, Function *f, Location loc)
+static void bind_syscall(types::Code *code, const types::Target *target, types::Function *f, source::Location loc)
 {
     Emitter e = {0};
     unsigned arg;
-    if (!f->declared || strcmp(f->name, "__ccx_syscall6"))
+    if (!f->declared || abi::strcmp(f->name, "__ccx_syscall6"))
         return;
-    if (f->result != I64 || f->argc != 7)
-        fail(loc, "invalid runtime syscall signature", f->name);
+    if (f->result != types::I64 || f->argc != 7)
+        abi::fail(loc, "invalid runtime syscall signature", f->name);
     for (arg = 0; arg < f->argc; ++arg)
-        if (f->def[arg].type != I64)
-            fail(loc, "invalid runtime syscall signature", f->name);
+        if (f->def[arg].type != types::I64)
+            abi::fail(loc, "invalid runtime syscall signature", f->name);
     if (target->argc < f->argc && !(target->syscall_stack && target->argc == 6))
-        fail(loc, "target cannot pass runtime syscall arguments", target->name);
+        abi::fail(loc, "target cannot pass runtime syscall arguments", target->name);
     e.code = code;
     e.target = target;
     f->offset = code->size;
@@ -781,32 +783,32 @@ static void bind_syscall(Code *code, const Target *target, Function *f, Location
     f->declared = 0;
 }
 
-void code_bind_runtime(Code *code, const Target *target, Module *m)
+extern "C" void code_bind_runtime(types::Code *code, const types::Target *target, types::Module *m)
 {
     unsigned i;
     for (i = 0; i < code->fix_count; ++i) {
-        const Fixup *fix = &code->fixups[i];
-        if (fix->kind == FIX_CALL || fix->kind == FIX_FUNCTION_ADDRESS)
+        const types::Fixup *fix = &code->fixups[i];
+        if (fix->kind == types::FIX_CALL || fix->kind == types::FIX_FUNCTION_ADDRESS)
             bind_syscall(code, target, &m->functions[fix->target], fix->loc);
     }
     for (i = 0; i < code->data_fix_count; ++i) {
-        const DataFixup *fix = &code->data_fixups[i];
+        const types::DataFixup *fix = &code->data_fixups[i];
         if (fix->function)
             bind_syscall(code, target, &m->functions[fix->target], fix->loc);
     }
 }
 
-static void address_words(const Target *target, Location loc, unsigned char out[8],
-                          int64_t destination, int64_t place)
+static void address_words(const types::Target *target, source::Location loc, unsigned char out[8],
+                          types::int64_t destination, types::int64_t place)
 {
-    int64_t unit = INT64_C(1) << target->addr_low_bits;
-    int64_t high, low;
-    int64_t operands[MAX_OPERANDS] = {target->scratch[0]};
+    types::int64_t unit = 1L << target->addr_low_bits;
+    types::int64_t high, low;
+    types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0]};
     if (target->page_address) {
         high = destination / unit - place / unit;
         low = destination % unit;
     } else {
-        int64_t distance = destination - place;
+        types::int64_t distance = destination - place;
         high = distance / unit;
         low = distance % unit;
         if (low >= unit / 2) {
@@ -818,120 +820,120 @@ static void address_words(const Target *target, Location loc, unsigned char out[
         }
     }
     operands[1] = high;
-    put_le(out, target_word(target, required(target, "addr.high", loc), operands, loc), 4);
+    abi::put_le(out, abi::target_word(target, required(target, "addr.high", loc), operands, loc), 4);
     operands[1] = low;
-    put_le(out + 4, target_word(target, required(target, "addr.low", loc), operands, loc), 4);
+    abi::put_le(out + 4, abi::target_word(target, required(target, "addr.low", loc), operands, loc), 4);
 }
 
-void code_check_address(const Target *target, Location loc, const unsigned char *bytes)
+extern "C" void code_check_address(const types::Target *target, source::Location loc, const unsigned char *bytes)
 {
     unsigned char expected[8];
     address_words(target, loc, expected, 0, 0);
-    if (memcmp(expected, bytes, sizeof expected))
-        fail(loc, "invalid instructions in address relocation pair", NULL);
+    if (abi::memcmp(expected, bytes, sizeof expected))
+        abi::fail(loc, "invalid instructions in address relocation pair", 0);
 }
 
-static size_t symbol_address(const Module *module, Location loc, unsigned target,
-                             int function, size_t text, const size_t storage[STORAGE_COUNT])
+static types::size_t symbol_address(const types::Module *module, source::Location loc, unsigned target,
+                             int function, types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
 {
     if (function) {
-        const Function *f = &module->functions[target];
+        const types::Function *f = &module->functions[target];
         if (f->declared)
-            fail(loc, "undefined linked symbol", f->name);
+            abi::fail(loc, "undefined linked symbol", f->name);
         return text + f->offset;
     } else {
-        const Global *g = &module->globals[target];
+        const types::Global *g = &module->globals[target];
         if (g->declared)
-            fail(loc, "undefined linked symbol", g->name);
+            abi::fail(loc, "undefined linked symbol", g->name);
         return storage[g->storage] + g->offset;
     }
 }
 
-void code_resolve(Code *code, const Target *target, const Module *module,
-                  size_t base, size_t text, const size_t storage[STORAGE_COUNT])
+extern "C" void code_resolve(types::Code *code, const types::Target *target, const types::Module *module,
+                  types::size_t base, types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
 {
     unsigned i;
     for (i = 0; i < code->fix_count; ++i) {
-        const Fixup *fix = &code->fixups[i];
-        size_t destination = symbol_address(module, fix->loc, fix->target, fix->kind != FIX_OBJECT,
+        const types::Fixup *fix = &code->fixups[i];
+        types::size_t destination = symbol_address(module, fix->loc, fix->target, fix->kind != types::FIX_OBJECT,
                                             text, storage);
-        if (fix->kind == FIX_CALL) {
-            code_patch_call(code, target, fix->loc, fix->offset, destination - text);
+        if (fix->kind == types::FIX_CALL) {
+            abi::code_patch_call(code, target, fix->loc, fix->offset, destination - text);
         } else if (target->rip_address) {
             Emitter e = {0};
             e.code = code;
             e.target = target;
             patch(&e, "addr.high", fix->loc, fix->offset, destination - text, target->scratch[0], 1);
         } else {
-            address_words(target, fix->loc, code->bytes + fix->offset, (int64_t)(base + destination),
-                          (int64_t)(base + text + fix->offset));
+            address_words(target, fix->loc, code->bytes + fix->offset, (types::int64_t)(base + destination),
+                          (types::int64_t)(base + text + fix->offset));
         }
     }
 }
 
-void code_add_data_fixup(Code *code, const Target *target, DataFixup fix)
+extern "C" void code_add_data_fixup(types::Code *code, const types::Target *target, types::DataFixup fix)
 {
     const unsigned char zero[8] = {0};
-    Data *data = &code->data[fix.storage];
+    types::Data *data = &code->data[fix.storage];
     unsigned i;
     if (!target->absolute_reloc)
-        fail(fix.loc, "target lacks an absolute data relocation", target->name);
-    if (fix.storage == BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
-        fail(fix.loc, "absolute data relocation exceeds section size", NULL);
-    if (memcmp(data->bytes + fix.offset, zero, sizeof zero))
-        fail(fix.loc, "data relocation requires zero initial bytes", NULL);
-    if (code->data_fix_count == MAX_DATA_RELOCS)
-        fail(fix.loc, "too many linked data relocations", NULL);
+        abi::fail(fix.loc, "target lacks an absolute data relocation", target->name);
+    if (fix.storage == types::BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
+        abi::fail(fix.loc, "absolute data relocation exceeds section size", 0);
+    if (abi::memcmp(data->bytes + fix.offset, zero, sizeof zero))
+        abi::fail(fix.loc, "data relocation requires zero initial bytes", 0);
+    if (code->data_fix_count == types::MAX_DATA_RELOCS)
+        abi::fail(fix.loc, "too many linked data relocations", 0);
     for (i = 0; i < code->data_fix_count; ++i) {
-        const DataFixup *other = &code->data_fixups[i];
+        const types::DataFixup *other = &code->data_fixups[i];
         if (other->storage == fix.storage && other->offset < fix.offset + sizeof zero &&
             fix.offset < other->offset + sizeof zero)
-            fail(fix.loc, "overlapping absolute data relocations", NULL);
+            abi::fail(fix.loc, "overlapping absolute data relocations", 0);
     }
     code->data_fixups[code->data_fix_count++] = fix;
 }
 
-void code_resolve_data(Code *code, const Module *module, uint64_t base,
-                       size_t text, const size_t storage[STORAGE_COUNT])
+extern "C" void code_resolve_data(types::Code *code, const types::Module *module, types::uint64_t base,
+                       types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
 {
     unsigned i;
     for (i = 0; i < code->data_fix_count; ++i) {
-        const DataFixup *fix = &code->data_fixups[i];
-        size_t address = symbol_address(module, fix->loc, fix->target, fix->function,
+        const types::DataFixup *fix = &code->data_fixups[i];
+        types::size_t address = symbol_address(module, fix->loc, fix->target, fix->function,
                                         text, storage);
-        put_le(code->data[fix->storage].bytes + fix->offset, base + address, 8);
+        abi::put_le(code->data[fix->storage].bytes + fix->offset, base + address, 8);
     }
 }
 
-size_t code_data(Code *code, Storage storage, Location loc, const unsigned char *bytes,
-                 size_t size, unsigned alignment)
+extern "C" types::size_t code_data(types::Code *code, types::Storage storage, source::Location loc, const unsigned char *bytes,
+                 types::size_t size, unsigned alignment)
 {
-    Data *data = &code->data[storage];
-    size_t offset = (data->size + alignment - 1) & ~((size_t)alignment - 1);
-    size_t limit = storage == BSS ? MAX_GLOBAL_SIZE : MAX_INITIALIZED_DATA;
+    types::Data *data = &code->data[storage];
+    types::size_t offset = (data->size + alignment - 1) & ~((types::size_t)alignment - 1);
+    types::size_t limit = storage == types::BSS ? types::MAX_GLOBAL_SIZE : types::MAX_INITIALIZED_DATA;
     if (offset > limit || size > limit - offset)
-        fail(loc, "global storage exceeds section size limit", ir_storage_name(storage));
+        abi::fail(loc, "global storage exceeds section size limit", abi::ir_storage_name(storage));
     if (alignment > data->alignment)
         data->alignment = alignment;
-    if (storage != BSS && size) {
+    if (storage != types::BSS && size) {
         if (offset + size > data->capacity) {
-            size_t next = data->capacity ? data->capacity * 2 : 256;
+            types::size_t next = data->capacity ? data->capacity * 2 : 256;
             if (next < offset + size)
                 next = offset + size;
-            data->bytes = host_resize(data->bytes, next);
+            data->bytes = abi::host_resize(data->bytes, next);
             data->capacity = next;
         }
-        memset(data->bytes + data->size, 0, offset - data->size);
+        abi::memset(data->bytes + data->size, 0, offset - data->size);
         if (bytes)
-            memcpy(data->bytes + offset, bytes, size);
+            abi::memcpy(data->bytes + offset, bytes, size);
         else
-            memset(data->bytes + offset, 0, size);
+            abi::memset(data->bytes + offset, 0, size);
     }
     data->size = offset + size;
     return offset;
 }
 
-void compile(Code *code, Module *m, const Target *target, int executable, int relocatable)
+extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
 {
     Emitter e = {0};
     unsigned i;
@@ -939,12 +941,12 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
     e.code = code;
     e.target = target;
     if (!executable && !relocatable && m->global_count)
-        fail((Location){0}, "raw code output does not include global storage; use ELF output", NULL);
+        abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", 0);
     if (executable) {
-        main_id = ir_function(m, "main");
+        main_id = abi::ir_function(m, "main");
         if (main_id < 0 || m->functions[main_id].declared || m->functions[main_id].internal)
-            fail((Location){0}, "missing main definition", NULL);
-        code_start(code, target);
+            abi::fail((source::Location){0}, "missing main definition", 0);
+        abi::code_start(code, target);
     }
     for (i = 0; i < m->count; ++i) {
         e.function = &m->functions[i];
@@ -954,26 +956,26 @@ void compile(Code *code, Module *m, const Target *target, int executable, int re
         generate(&e, m);
     }
     if (executable)
-        code_bind_main(code, target, &m->functions[main_id]);
+        abi::code_bind_main(code, target, &m->functions[main_id]);
     for (i = 0; i < m->global_count; ++i) {
-        Global *g = &m->globals[i];
+        types::Global *g = &m->globals[i];
         if (!g->declared)
-            g->offset = code_data(code, g->storage, g->loc, g->initial, g->size, g->alignment);
+            g->offset = abi::code_data(code, g->storage, g->loc, g->initial, g->size, g->alignment);
     }
     for (i = 0; i < m->relocation_count; ++i) {
-        const DataRelocation *reloc = &m->relocations[i];
-        const Global *g = &m->globals[ir_global(m, reloc->object)];
-        int id = ir_global(m, reloc->symbol);
+        const types::DataRelocation *reloc = &m->relocations[i];
+        const types::Global *g = &m->globals[abi::ir_global(m, reloc->object)];
+        int id = abi::ir_global(m, reloc->symbol);
         int function = id < 0;
         if (function)
-            id = ir_function(m, reloc->symbol);
-        code_add_data_fixup(code, target, (DataFixup){reloc->loc, g->offset + reloc->offset,
+            id = abi::ir_function(m, reloc->symbol);
+        abi::code_add_data_fixup(code, target, (types::DataFixup){reloc->loc, g->offset + reloc->offset,
                             g->storage, (unsigned)id, function});
     }
     if (executable)
-        code_bind_runtime(code, target, m);
+        abi::code_bind_runtime(code, target, m);
     if (!executable && !relocatable) {
-        const size_t storage[STORAGE_COUNT] = {0};
-        code_resolve(code, target, m, 0, 0, storage);
+        const types::size_t storage[types::STORAGE_COUNT] = {0};
+        abi::code_resolve(code, target, m, 0, 0, storage);
     }
 }
