@@ -309,12 +309,21 @@ typedef struct {
     char alias[NAME_SIZE];
 } SourceImport;
 
+typedef struct {
+    const char *start, *end;
+    const char *signature, *body;
+    int order;
+    unsigned line;
+    char text[3 * NAME_SIZE + 32];
+} HostEdit;
+
 struct SourceModule {
     char name[NAME_SIZE];
     const char *path;
     char *text;
     Parser body;
-    Location impl_location;
+    HostEdit *host_edits;
+    unsigned host_edit_count, host_edit_capacity;
     SourceImport *imports;
     unsigned import_count;
     ModuleKind kind;
@@ -334,7 +343,7 @@ typedef struct {
 } ModuleOwnership;
 
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
-                     const SourceModule *entry, ModuleOwnership *owners, const ModuleCache *cache);
+                     const SourceModule *entry, ModuleOwnership *owners, const ModuleCache *cache, int host_c);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);

@@ -1,0 +1,55 @@
+module test.impl_host;
+
+import target.layout as target;
+
+struct Counter {
+    int value;
+    int (*callback)(int);
+};
+
+impl Counter {
+    int projected(void) const
+    {
+        return self->get() + self->callback(target::CHAR_BIT - 8);
+    }
+
+    int get() const
+    {
+        return self->value;
+    }
+
+    struct Counter *add(int delta)
+    {
+        self->value += delta;
+        return self;
+    }
+}
+
+struct Box { struct Counter item; };
+
+static int calls;
+
+static struct Counter *access(struct Box *box)
+{
+    ++calls;
+    return &box->item;
+}
+
+static struct Counter copy(struct Counter item)
+{
+    return item;
+}
+
+static int adjustment(int value)
+{
+    return value + 7;
+}
+
+int main(void)
+{
+    struct Box box = {{30, adjustment}};
+    const struct Counter *view = access(&box)->add(2)->add(3);
+    if (calls != 1 || view != &box.item || copy(box.item).get() != box.item.get())
+        return 1;
+    return view->projected();
+}

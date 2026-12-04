@@ -106,7 +106,7 @@ typedef struct {
     const types::SourceModule *entry;
     types::ModuleOwnership *owners;
     unsigned unit_index;
-    int exporting;
+    int exporting, host_c;
     const types::SourceModule *function_exports[types::MAX_FUNCS];
     const types::SourceModule *global_exports[types::MAX_GLOBALS];
     const types::SourceModule *enum_exports[C_RECORDS], *enum_owners[C_RECORDS];
@@ -482,6 +482,39 @@ static void method_name(char out[types::NAME_SIZE], const char *tag, const char 
     abi::strcat(out, name);
 }
 
+static types::HostEdit *host_edit(Frontend *c, const char *start, const char *end)
+{
+    types::SourceModule *unit = c->unit;
+    types::HostEdit *edit;
+    if (unit->host_edit_count == unit->host_edit_capacity) {
+        unit->host_edit_capacity = unit->host_edit_capacity ? 2 * unit->host_edit_capacity : 32;
+        unit->host_edits = abi::host_resize(unit->host_edits, unit->host_edit_capacity * sizeof *edit);
+    }
+    edit = &unit->host_edits[unit->host_edit_count++];
+    abi::memset(edit, 0, sizeof *edit);
+    edit->start = start;
+    edit->end = end;
+    edit->order = (int)unit->host_edit_count;
+    return edit;
+}
+
+static void host_method_name(char *out, const char *symbol)
+{
+    const char prefix[] = "__ccx_m_";
+    abi::strcpy(out, prefix);
+    out += sizeof prefix - 1;
+    symbol += sizeof prefix - 1;
+    for (; *symbol; ++symbol) {
+        if (*symbol == '.' || *symbol == '_') {
+            *out++ = '_';
+            *out++ = *symbol == '.' ? 'd' : 'u';
+        } else {
+            *out++ = *symbol;
+        }
+    }
+    *out = 0;
+}
+
 static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
 {
     if (kind(c, t) == C_RECORD) {
@@ -621,7 +654,8 @@ static CType array_suffix(Frontend *c, CType base)
     return base;
 }
 
-static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required)
+static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required,
+                              const char **name_start)
 {
     types::Parser *p = c->p;
     CType t = declarator_type(c, base);
@@ -630,25 +664,35 @@ static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int 
         int qualified;
         abi::expect(p, "*");
         qualified = take_qualifiers(p);
-        if (required || identifier(p->text))
+        if (required || identifier(p->text)) {
+            if (name_start)
+                *name_start = p->token_start;
             abi::name(p, id);
+        }
         abi::expect(p, ")");
         if (is(c, "["))
             return qualification(c, pointer(c, array_suffix(c, t)), qualified);
         parameter_list(c, &d, t);
         return qualification(c, pointer(c, function_type(c, &d.type)), qualified);
     }
-    if (required || identifier(p->text))
+    if (required || identifier(p->text)) {
+        if (name_start)
+            *name_start = p->token_start;
         abi::name(p, id);
+    }
     return array_suffix(c, t);
 }
 
-static void method_parameters(Frontend *c, Declarator *decl, CType result, unsigned record,
-                              int implicit, source::Location loc)
+static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required)
+{
+    return named_declarator(c, base, id, required, 0);
+}
+
+static void method_receiver(Frontend *c, Declarator *decl, unsigned record, int implicit,
+                            source::Location loc)
 {
     CType receiver;
     unsigned i;
-    parameter_list(c, decl, result);
     if (implicit || (c->unit && (!decl->type.argc || abi::strcmp(decl->params[0].name, "self")))) {
         int readonly = abi::take(c->p, "const");
         if (decl->type.argc == types::MAX_ARGS)
@@ -707,7 +751,10 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 Declarator decl;
                 if (!r->name[0] || r->is_union)
                     abi::fail(loc, "member methods require a named structure", id);
-                method_parameters(c, &decl, type, index, 0, loc);
+                if (c->host_c)
+                    abi::fail(loc, "host C output requires impl method definitions", id);
+                parameter_list(c, &decl, type);
+                method_receiver(c, &decl, index, 0, loc);
                 declare_method(c, r, m, &decl, loc);
             } else {
                 unsigned field_align, field_size = layout(c, type, &field_align, loc);
@@ -1752,12 +1799,34 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     return postfix ? old : rvalue(dest.type, updated);
 }
 
-static Expr postfix_tail(Frontend *c, Expr base)
+static void host_method_call(Frontend *c, const Record *r, unsigned id, const char *start,
+                             const char *access, int arrow, int temporary)
+{
+    types::HostEdit *edit = host_edit(c, start, start);
+    int has_arguments = c->prototypes[id].argc > 1;
+    /* A call wrapping an earlier call at the same position must open first. */
+    edit->order = -edit->order;
+    host_method_name(edit->text, c->module->functions[id].name);
+    if (temporary) {
+        abi::strcat(edit->text, "((struct ");
+        abi::strcat(edit->text, abi::strrchr(r->name, '.') + 1);
+        abi::strcat(edit->text, "[1]){");
+    } else {
+        abi::strcat(edit->text, arrow ? "((" : "(&(");
+    }
+    edit = host_edit(c, access, c->p->token_start + 1);
+    abi::strcpy(edit->text, temporary ? "}" : ")");
+    if (has_arguments)
+        abi::strcat(edit->text, ", ");
+}
+
+static Expr postfix_tail(Frontend *c, Expr base, const char *start)
 {
     types::Parser *p = c->p;
     while (is(c, ".") || is(c, "->") || is(c, "(") || is(c, "[") ||
            is(c, "++") || is(c, "--")) {
         source::Location loc = p->loc;
+        const char *access = p->token_start;
         int arrow;
         char id[types::NAME_SIZE];
         Member *m;
@@ -1801,6 +1870,9 @@ static Expr postfix_tail(Frontend *c, Expr base)
             Expr receiver = rvalue(pointer(c, base.type), base.value);
             if (!is(c, "("))
                 abi::fail(loc, "method must be called", id);
+            if (c->host_c)
+                host_method_call(c, r, (unsigned)m->method, start, access, arrow,
+                                 base.lvalue == AGGREGATE_TEMPORARY);
             base = call_fn(c, (unsigned)m->method, &receiver, loc);
         } else {
             base = field_object(c, base, m, loc);
@@ -1885,6 +1957,7 @@ static Expr unary(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
+    const char *start = p->token_start;
     if (abi::take(p, "sizeof"))
         return size_of(c, loc);
     if (abi::take(p, "_Alignof"))
@@ -1894,7 +1967,7 @@ static Expr unary(Frontend *c)
         if (is(c, "{")) {
             Expr dest = object(c, t, loc);
             initialize(c, dest, loc);
-            return postfix_tail(c, dest);
+            return postfix_tail(c, dest, start);
         }
         return explicit_cast(c, t, unary(c), loc);
     }
@@ -1936,7 +2009,7 @@ static Expr unary(Frontend *c)
         return compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                        e.type, integer(loc, 0), v, loc);
     }
-    return postfix_tail(c, primary(c));
+    return postfix_tail(c, primary(c), start);
 }
 
 enum {
@@ -3161,6 +3234,49 @@ typedef struct {
     unsigned id;
 } ImplMethod;
 
+typedef struct {
+    types::Parser signature, parameters;
+    const char *name, *name_end, *qualifiers;
+} MethodSource;
+
+static void host_impl_signature(Frontend *c, const ImplMethod *method, const MethodSource *source,
+                                const char *tag)
+{
+    const types::Function *f = &c->module->functions[method->id];
+    const char *body = method->body.token_start;
+    types::Parser scan = source->signature, parameters = source->parameters;
+    types::HostEdit *edit;
+    int readonly = source->qualifiers != body;
+    while (scan.token_start < body) {
+        if (!abi::strcmp(scan.text, "{"))
+            abi::fail(scan.loc, "host C method signatures require types defined outside the signature", 0);
+        if (scan.token_start == source->name) {
+            abi::next(&scan);
+            if (scan.token_start != parameters.token_start)
+                abi::fail(scan.loc, "host C method signature requires a C function declarator", 0);
+        } else {
+            abi::next(&scan);
+        }
+    }
+    if (f->internal) {
+        edit = host_edit(c, source->signature.token_start, source->signature.token_start);
+        abi::strcpy(edit->text, "static ");
+    }
+    edit = host_edit(c, source->name, source->name_end);
+    host_method_name(edit->text, f->name);
+    if (method->decl.type.argc == 1) {
+        abi::next(&parameters);
+        abi::take(&parameters, "void");
+    }
+    edit = host_edit(c, source->parameters.token_start + 1,
+                     method->decl.type.argc == 1 ? parameters.token_start : source->parameters.token_start + 1);
+    abi::strcpy(edit->text, readonly ? "const struct " : "struct ");
+    abi::strcat(edit->text, tag);
+    abi::strcat(edit->text, method->decl.type.argc == 1 ? " *self" : " *self, ");
+    if (readonly)
+        host_edit(c, source->qualifiers, source->qualifiers + sizeof "const" - 1);
+}
+
 static int impl_header(Frontend *c)
 {
     types::Parser look;
@@ -3200,43 +3316,65 @@ static void impl_block(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
-    char id_text[types::NAME_SIZE], tag[types::NAME_SIZE];
+    const char *start = p->token_start, *header_end;
+    unsigned line = loc.line;
+    char id_text[types::NAME_SIZE], tag[types::NAME_SIZE], local_tag[types::NAME_SIZE];
     int index;
     Record *r;
     ImplMethod *methods = 0;
     unsigned count = 0, i;
     abi::expect(p, "impl");
-    abi::name(p, id_text);
+    abi::name(p, local_tag);
     if (is(c, "::"))
-        abi::fail(loc, "impl requires a structure owned by this module", id_text);
-    scoped_symbol(tag, c->unit, id_text, loc);
+        abi::fail(loc, "impl requires a structure owned by this module", local_tag);
+    scoped_symbol(tag, c->unit, local_tag, loc);
     index = tag_id(c, tag);
     if (index < 0 || !c->records[index].complete || c->records[index].is_union)
-        abi::fail(loc, "impl requires a defined structure tag", id_text);
+        abi::fail(loc, "impl requires a defined structure tag", local_tag);
     r = &c->records[index];
-    if (!c->unit->impl_location.path)
-        c->unit->impl_location = loc;
+    header_end = p->token_start + 1;
     abi::expect(p, "{");
     /* Register all signatures before lowering any method body. */
-    while (!abi::take(p, "}")) {
+    while (!is(c, "}")) {
         Member *m;
         ImplMethod *method;
+        MethodSource source;
         CType base, type;
         loc = p->loc;
         if (!p->text[0])
             abi::fail(loc, "unterminated impl block", tag);
+        if (c->host_c)
+            source.signature = *p;
         base = base_type(c, 0);
-        type = declarator(c, base, id_text, 1);
+        type = named_declarator(c, base, id_text, 1, c->host_c ? &source.name : 0);
+        if (c->host_c) {
+            source.name_end = source.name + abi::strlen(id_text);
+            source.parameters = *p;
+        }
         if (!methods)
             methods = abi::host_resize(0, (C_MEMBERS - r->count) * sizeof *methods);
         m = add_member(r, id_text, type, loc);
         method = &methods[count++];
-        method_parameters(c, &method->decl, type, (unsigned)index, 1, loc);
+        parameter_list(c, &method->decl, type);
+        source.qualifiers = p->token_start;
+        method_receiver(c, &method->decl, (unsigned)index, 1, loc);
         declare_method(c, r, m, &method->decl, loc);
         method->id = (unsigned)m->method;
         method->body = *p;
+        if (c->host_c) {
+            types::HostEdit *prototype = host_edit(c, start, start);
+            prototype->signature = source.signature.token_start;
+            prototype->body = p->token_start;
+            prototype->line = line;
+            host_impl_signature(c, method, &source, local_tag);
+        }
         skip_method_body(c, id_text);
     }
+    if (c->host_c) {
+        host_edit(c, start, header_end);
+        host_edit(c, p->token_start, p->token_start + 1);
+    }
+    abi::next(p);
     for (i = 0; i < count; ++i) {
         ImplMethod *method = &methods[i];
         c->p = &method->body;
@@ -3359,10 +3497,9 @@ static void external(Frontend *c)
     }
     if (abi::ir_global(c->module, symbol) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", symbol);
+    parameter_list(c, &decl, type);
     if (method_record >= 0)
-        method_parameters(c, &decl, type, (unsigned)method_record, 0, loc);
-    else
-        parameter_list(c, &decl, type);
+        method_receiver(c, &decl, (unsigned)method_record, 0, loc);
     id = abi::ir_function(c->module, symbol);
     if (id >= 0) {
         int previous = c->module->functions[id].internal;
@@ -4237,12 +4374,14 @@ static void add_target_modules(Frontend *c, types::SourceModule *const *order, u
 }
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
-                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache)
+                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
+                     int host_c)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
     c->entry = entry;
     c->owners = owners;
+    c->host_c = host_c;
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
         types::SourceModule *unit = order[i];

@@ -141,11 +141,9 @@ module test.impl_names $tmp/impl_names.ccx
 entry test.impl_names
 MANIFEST
 "$ccx" build "$tmp/impl_names_build.ccx" -o "$tmp/impl_names"
-if "$ccx" build "$tmp/impl_names_build.ccx" --emit=host-c -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -Fq 'host C output does not support impl blocks' "$tmp/error"
-test ! -e "$tmp/rejected"
+"$ccx" build "$tmp/impl_names_build.ccx" --emit=host-c -o "$tmp/impl_names.c"
+grep -Fq 'impl main(void)' "$tmp/impl_names.c"
+"$ccx" build tests/modules/impl_host_build.ccx -o "$tmp/impl_host"
 
 # The common interface reaches the entry through two independently built modules.
 cat > "$tmp/cache_common.ccx" <<'MODULE'
@@ -1090,6 +1088,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build tests/modules/platform_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_platform"
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
+    "$ccx" build tests/modules/impl_host_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_impl_host"
     "$ccx" build tools/runtime_bootstrap.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_runtime_bootstrap"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
@@ -1165,6 +1164,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/memory_alignment"
     run_target "$tmp/modules"
     run_target "$tmp/impl_names"
+    run_target "$tmp/impl_host"
     run_target "$tmp/modules_platform"
     run_target "$tmp/cache_warm"
     run_target "$tmp/cache_private"
@@ -1196,7 +1196,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes runtime_bootstrap goto aggregate main_args manifest linked; do
+        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host runtime_bootstrap goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

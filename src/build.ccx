@@ -381,51 +381,128 @@ static const char *host_reference(HostText *text, const types::Target *target, c
     abi::fail(first->loc, "expected imported target constant in host C", look.text);
 }
 
+static void host_line(HostText *text, const char *path, unsigned line, source::Location loc)
+{
+    host_text(text, "#line ", sizeof "#line " - 1);
+    host_decimal(text, line);
+    host_text(text, " ", 1);
+    host_quoted(text, path, loc);
+}
+
+static void host_sort_edits(types::HostEdit *edits, types::HostEdit *scratch, unsigned count)
+{
+    unsigned middle = count / 2, left = 0, right = middle, i;
+    if (count < 2)
+        return;
+    host_sort_edits(edits, scratch, middle);
+    host_sort_edits(edits + middle, scratch, count - middle);
+    for (i = 0; i < count; ++i) {
+        if (right == count || (left < middle && (edits[left].start < edits[right].start ||
+            (edits[left].start == edits[right].start && edits[left].order < edits[right].order))))
+            scratch[i] = edits[left++];
+        else
+            scratch[i] = edits[right++];
+    }
+    abi::memcpy(edits, scratch, count * sizeof *edits);
+}
+
+static unsigned host_edit_at(const types::SourceModule *unit, const char *position)
+{
+    unsigned low = 0, high = unit->host_edit_count;
+    while (low < high) {
+        unsigned middle = low + (high - low) / 2;
+        if (unit->host_edits[middle].start < position)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                       types::Parser *first, const char *end)
+{
+    const char *start = first->token_start;
+    unsigned at = host_edit_at(unit, start), braces = 0;
+    for (;;) {
+        if (at < unit->host_edit_count) {
+            const types::HostEdit *edit = &unit->host_edits[at];
+            if (edit->start < end && edit->start <= first->token_start) {
+                const char *cursor;
+                host_text(text, start, (types::size_t)(edit->start - start));
+                start = edit->end;
+                if (edit->signature) {
+                    types::Parser signature = unit->body;
+                    signature.cursor = edit->signature;
+                    signature.line = edit->line;
+                    signature.column = 1;
+                    abi::next(&signature);
+                    host_text(text, "\n", 1);
+                    host_range(text, unit, target, &signature, edit->body);
+                    host_text(text, ";\n", 2);
+                    host_line(text, unit->path, edit->line, first->loc);
+                } else {
+                    host_text(text, edit->text, abi::strlen(edit->text));
+                    for (cursor = edit->start; cursor < edit->end; ++cursor)
+                        if (*cursor == '\n')
+                            host_text(text, "\n", 1);
+                }
+                ++at;
+                continue;
+            }
+        }
+        if (first->token_start >= end)
+            break;
+        if (first->token_start < start) {
+            abi::next(first);
+            continue;
+        }
+        if (!abi::strcmp(first->text, "::"))
+            abi::fail(first->loc, "host C output requires C linkage declarations in the module", 0);
+        if (unit->host_edit_count && !abi::strncmp(first->text, "__ccx_m_", 8))
+            abi::fail(first->loc, "reserved method symbol prefix", first->text);
+        if (!braces && !abi::strcmp(first->text, "export")) {
+            host_text(text, start, (types::size_t)(first->token_start - start));
+            host_text(text, "      ", 6);
+            start = first->token_start + first->token_size;
+        } else if (!abi::strcmp(first->text, "extern")) {
+            types::Parser linkage = *first;
+            abi::next(&linkage);
+            if (linkage.token_size == 3 && linkage.token_start[0] == '"' && linkage.token_start[1] == 'C') {
+                host_text(text, start, (types::size_t)(linkage.token_start - start));
+                host_text(text, "   ", 3);
+                start = linkage.token_start + linkage.token_size;
+            }
+        } else {
+            if (!abi::strcmp(first->text, "{"))
+                ++braces;
+            else if (!abi::strcmp(first->text, "}"))
+                --braces;
+            start = host_reference(text, target, unit, first, start);
+        }
+        abi::next(first);
+    }
+    host_text(text, start, (types::size_t)(end - start));
+}
+
 static void host_view(HostText *text, const types::SourceModule *unit, const types::Target *target,
                       const char *include)
 {
     types::Parser first = unit->body;
-    const char *start = first.token_start;
-    unsigned line = first.loc.line, padding, braces = 0;
-    if (unit->impl_location.path)
-        abi::fail(unit->impl_location, "host C output does not support impl blocks", 0);
+    unsigned line = first.loc.line, padding;
+    if (unit->host_edit_count) {
+        types::HostEdit *scratch = abi::host_resize(0, unit->host_edit_count * sizeof *scratch);
+        host_sort_edits(unit->host_edits, scratch, unit->host_edit_count);
+        abi::host_resize(scratch, 0);
+    }
     if (include) {
         host_text(text, "#include ", sizeof "#include " - 1);
         host_quoted(text, include, first.loc);
     }
     for (padding = include ? 3 : 2; padding < line; ++padding)
         host_text(text, "\n", 1);
-    host_text(text, "#line ", sizeof "#line " - 1);
-    host_decimal(text, line);
-    host_text(text, " ", 1);
-    host_quoted(text, unit->path, first.loc);
-    while (first.text[0]) {
-        if (first.token_start < start) {
-            abi::next(&first);
-            continue;
-        }
-        if (!abi::strcmp(first.text, "::"))
-            abi::fail(first.loc, "host C output requires C linkage declarations in the module", 0);
-        if (!braces && !abi::strcmp(first.text, "export")) {
-            host_text(text, start, (types::size_t)(first.token_start - start));
-            host_text(text, "      ", 6);
-            start = first.token_start + first.token_size;
-        } else if (abi::take(&first, "extern")) {
-            if (first.token_size == 3 && first.token_start[0] == '"' && first.token_start[1] == 'C') {
-                host_text(text, start, (types::size_t)(first.token_start - start));
-                host_text(text, "   ", 3);
-                start = first.token_start + first.token_size;
-            }
-        } else {
-            if (!abi::strcmp(first.text, "{"))
-                ++braces;
-            else if (!abi::strcmp(first.text, "}"))
-                --braces;
-            start = host_reference(text, target, unit, &first, start);
-        }
-        abi::next(&first);
-    }
-    host_text(text, start, (types::size_t)(first.token_start - start));
+    host_line(text, unit->path, line, first.loc);
+    host_range(text, unit, target, &first, unit->text + abi::strlen(unit->text));
     host_text(text, "\n", 1);
 }
 
@@ -845,7 +922,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         begin = abi::host_monotonic_ns();
     }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
-                         format == types::BUILD_EXECUTABLE ? &owners : 0, cache);
+                         format == types::BUILD_EXECUTABLE ? &owners : 0, cache, format == types::BUILD_HOST_C);
     abi::ir_validate(ir);
     if (stats->enabled) {
         for (i = 0; i < build.count; ++i)
@@ -871,6 +948,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     for (i = 0; i < m->module_count; ++i) {
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
+        abi::host_resize(m->modules[i].host_edits, 0);
     }
     return object_count;
 }

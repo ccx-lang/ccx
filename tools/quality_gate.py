@@ -144,6 +144,15 @@ def record_layouts(clang, objcopy, compilers, report, env):
                 record.write(f"PASS {profile} {name}: method declarations and impl yield identical ELF objects\n")
 
 
+def host_impl(clang, compiler, report, env):
+    output = report / "impl-host.c"
+    executable = report / "impl-host"
+    log = report / "impl-host.log"
+    command([compiler, "build", "tests/modules/impl_host_build.ccx", "--emit=host-c", "-o", output], log, env)
+    build(clang, [output], executable, ["-O1"], log)
+    command([executable], log, expected=42)
+
+
 def coverage(cov, profdata, cli, unit, runtime, report):
     log = report / "coverage.log"
     profiles = sorted(report.glob("*.profraw"))
@@ -334,6 +343,10 @@ def run(args, report):
 
     print("Comparing record layouts with Clang", flush=True)
     record_layouts(clang, objcopy, compilers, report, env)
+    for name, compiler in compilers:
+        directory = report / f"host-c-{name}"
+        directory.mkdir()
+        host_impl(clang, compiler, directory, env)
 
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)

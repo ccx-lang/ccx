@@ -273,12 +273,21 @@ export typedef struct {
     char alias[NAME_SIZE];
 } SourceImport;
 
+export typedef struct {
+    const char *start, *end;
+    const char *signature, *body;
+    int order;
+    unsigned line;
+    char text[3 * NAME_SIZE + 32];
+} HostEdit;
+
 export struct SourceModule {
     char name[NAME_SIZE];
     const char *path;
     char *text;
     Parser body;
-    Location impl_location;
+    HostEdit *host_edits;
+    unsigned host_edit_count, host_edit_capacity;
     SourceImport *imports;
     unsigned import_count;
     ModuleKind kind;
