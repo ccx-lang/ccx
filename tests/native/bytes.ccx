@@ -1,0 +1,25 @@
+module tests.bytes;
+
+extern "C" void *ccx_runtime_memmove(void *dest, const void *src, unsigned long size);
+extern "C" int ccx_runtime_memcmp(const void *a, const void *b, unsigned long size);
+
+#test
+void compares_bytes(void)
+{
+    assert(ccx_runtime_memcmp("abd", "abc", 3) > 0);
+    assert(ccx_runtime_memcmp("abc", "abd", 3) < 0);
+    assert(ccx_runtime_memcmp("abc", "abc", 3) == 0);
+    assert(ccx_runtime_memcmp("a", "z", 0) == 0);
+    assert(ccx_runtime_memcmp("az", "ba", 2) < 0);
+    assert(ccx_runtime_memcmp("\x80", "\x7f", 1) > 0);
+}
+
+#test
+void moves_overlapping_bytes(void)
+{
+    char data[] = "abcdef";
+    assert(ccx_runtime_memmove(data + 1, data, 4) == data + 1);
+    assert(ccx_runtime_memcmp(data, "aabcdf", sizeof data) == 0);
+    assert(ccx_runtime_memmove(data, data + 1, 5) == data);
+    assert(ccx_runtime_memcmp(data, "abcdff", sizeof data) == 0);
+}

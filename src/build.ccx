@@ -9,8 +9,9 @@ enum { MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
 typedef struct Manifest {
     const char *target, *output, *entry;
     const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
+    const char *tests[types::MAX_FUNCS];
     types::SourceModule *modules;
-    unsigned source_count, module_count, link_count;
+    unsigned source_count, module_count, link_count, test_count;
 } Manifest;
 
 static int horizontal_space(char ch)
@@ -133,6 +134,10 @@ impl Manifest {
                     if (self->link_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many linked modules", 0);
                     self->links[self->link_count++] = value;
+                } else if (!abi::strcmp(key, "test")) {
+                    if (self->test_count == types::MAX_FUNCS)
+                        abi::fail(loc, "too many test roots", value);
+                    self->tests[self->test_count++] = value;
                 } else if (!abi::strcmp(key, "source")) {
                     if (self->source_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many manifest sources", 0);
@@ -247,7 +252,14 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
     while (!abi::strcmp(p->text, "import") || !abi::strcmp(p->text, "#")) {
         types::SourceImport import;
         unsigned i;
-        int enabled = abi::strcmp(p->text, "#") || import_config(p, target);
+        int enabled = 1;
+        if (!abi::strcmp(p->text, "#")) {
+            types::Parser look = *p;
+            abi::next(&look);
+            if (!abi::strcmp(look.text, "test"))
+                break;
+            enabled = import_config(p, target);
+        }
         import.loc = p->loc;
         abi::expect(p, "import");
         read_module_name(p, id);
@@ -1079,7 +1091,7 @@ impl ModuleBuild {
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ObjectImage *objects, types::BuildFormat format, const char *output,
                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
-                                types::Optimization optimization)
+                                types::Optimization optimization, types::TestSuite *tests)
 {
     types::SourceModule *entry = 0;
     types::SourceModule *roots[types::MAX_FUNCS];
@@ -1093,7 +1105,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     build.builtins[0].kind = types::MODULE_TARGET_LAYOUT;
     abi::strcpy(build.builtins[1].name, "target.linux");
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
-    if (m->entry) {
+    if (m->entry && !tests) {
         entry = m->find_module(m->entry);
         if (!entry)
             abi::fail((source::Location){0}, "unknown entry module", m->entry);
@@ -1104,10 +1116,18 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             abi::fail((source::Location){0}, "unknown linked module", m->links[i]);
         unit->visit = -1;
     }
+    for (i = 0; i < m->test_count; ++i) {
+        types::SourceModule *unit = m->find_module(m->tests[i]);
+        if (!unit || unit->test_root)
+            abi::fail((source::Location){0}, "invalid or duplicate test root", m->tests[i]);
+        unit->test_root = 1;
+        if (tests)
+            unit->visit = -1;
+    }
     for (i = 0; i < m->module_count; ++i) {
         types::SourceModule *unit = &m->modules[i];
         unsigned at;
-        if ((entry || m->link_count) && unit != entry && unit->visit != -1)
+        if ((entry || m->link_count || tests || unit->test_root) && unit != entry && unit->visit != -1)
             continue;
         at = root_count++;
         while (at && abi::strcmp(roots[at - 1]->name, unit->name) > 0) {
@@ -1116,6 +1136,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         }
         roots[at] = unit;
     }
+    if (!root_count)
+        abi::fail((source::Location){0}, "manifest selects no modules", 0);
     for (i = 0; i < root_count; ++i)
         build.visit(roots[i], (source::Location){roots[i]->path, 1, 1});
     if (stats->enabled) {
@@ -1125,7 +1147,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE ? &owners : 0, cache, format == types::BUILD_HOST_C,
-                         coverage);
+                         coverage, tests);
     abi::ir_prepare(ir, t, optimization);
     if (coverage)
         coverage_entry(coverage, ir);
@@ -1139,11 +1161,13 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     if (format == types::BUILD_HOST_C) {
         build.write_host_views(entry, output);
     } else if (format == types::BUILD_OBJECT) {
-        abi::compile(code, ir, t, 0, 1);
-        objects[0].path = build.order[0]->path;
-        objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
-        abi::code_reset(code);
-        object_count = 1;
+        if (objects) {
+            abi::compile(code, ir, t, 0, 1);
+            objects[0].path = build.order[0]->path;
+            objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
+            abi::code_reset(code);
+            object_count = 1;
+        }
     } else {
         object_count = build.emit_objects(ir, &owners, code, objects, cache, stats);
     }
@@ -1207,7 +1231,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         types::ObjectImage object;
         if (!config.module_count || config.source_count)
             abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
-        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0, options->optimization);
+        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0, options->optimization, 0);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -1234,7 +1258,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
 
     if (config.module_count)
-        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats, profile, options->optimization);
+        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats, profile, options->optimization, 0);
     else if (config.entry || config.link_count)
         abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
@@ -1253,4 +1277,248 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::host_resize(objects[--i].bytes, 0);
     abi::host_resize(config.modules, 0);
     abi::host_resize(text, 0);
+}
+
+static int test_syscall(const types::Target *target, const char *want)
+{
+    unsigned index;
+    int number;
+    const char *name;
+    for (index = 0; (name = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, index, &number)) != 0; ++index)
+        if (!abi::strcmp(name, want))
+            return number;
+    abi::fail((source::Location){0}, "target lacks syscall for test runner", want);
+}
+
+static void test_literal(HostText *text, const char *value)
+{
+    text->append(value, abi::strlen(value));
+}
+
+static types::ObjectImage test_runtime(const types::Target *target, types::Module *module,
+                                      types::Code *code, const types::TestSuite *suite)
+{
+    const char path[] = "<test runtime>";
+    types::ObjectImage image = {"<test runtime>", 0, 0};
+    HostText text = {0};
+    types::CSource source = {0};
+    types::Parser parser;
+    unsigned i;
+
+    test_literal(&text, "static unsigned failure;\n"
+                        "void __ccx_test_failure(int id) { failure = id; }\n"
+                        "typedef void (*TestFunction)(void);\n");
+    for (i = 0; i < suite->count; ++i) {
+        test_literal(&text, "extern void ");
+        test_literal(&text, suite->cases[i].symbol);
+        test_literal(&text, "(void);\n");
+    }
+    test_literal(&text, "static TestFunction cases[] = {");
+    for (i = 0; i < suite->count; ++i) {
+        test_literal(&text, suite->cases[i].symbol);
+        test_literal(&text, ",");
+    }
+    test_literal(&text, "};\n");
+    if (target->format == types::OBJECT_MACHO) {
+        test_literal(&text, "typedef struct TestStream TestStream;\n"
+                            "extern TestStream *fopen(const char *, const char *);\n"
+                            "extern unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
+                            "extern int fclose(TestStream *);\n"
+                            "static int report(const char *path) {\n"
+                            "  TestStream *file = fopen(path, \"wb\");\n"
+                            "  if (!file) return 125;\n"
+                            "  unsigned long count = fwrite(&failure, 1, sizeof failure, file);\n"
+                            "  int closed = fclose(file);\n"
+                            "  return count != sizeof failure || closed ? 125 : 0;\n"
+                            "}\n");
+    } else {
+        test_literal(&text, "extern long __ccx_syscall6(long,long,long,long,long,long,long);\n"
+                            "enum { nr_open = ");
+        text.decimal((unsigned)test_syscall(target, "SYS_OPENAT"));
+        test_literal(&text, ", nr_write = ");
+        text.decimal((unsigned)test_syscall(target, "SYS_WRITE"));
+        test_literal(&text, ", nr_close = ");
+        text.decimal((unsigned)test_syscall(target, "SYS_CLOSE"));
+        test_literal(&text, " };\n"
+                            "static int report(const char *path) {\n"
+                            "  long fd = __ccx_syscall6(-100,(long)path,193,0600,0,0,nr_open);\n"
+                            "  if (fd < 0) return 125;\n"
+                            "  long count = __ccx_syscall6(fd,(long)&failure,sizeof failure,0,0,0,nr_write);\n"
+                            "  long closed = __ccx_syscall6(fd,0,0,0,0,0,nr_close);\n"
+                            "  return count != sizeof failure || closed ? 125 : 0;\n"
+                            "}\n");
+    }
+    test_literal(&text, "int main(int argc, char **argv) {\n"
+                        "  if (argc != 3) return 125;\n"
+                        "  unsigned id = 0;\n"
+                        "  const char *digit = argv[1];\n"
+                        "  for (; *digit >= '0' && *digit <= '9' && id <= sizeof cases / sizeof cases[0]; ++digit)\n"
+                        "    id = id * 10 + (unsigned)(*digit - '0');\n"
+                        "  if (*digit || !id || id > sizeof cases / sizeof cases[0]) return 125;\n"
+                        "  cases[id - 1]();\n"
+                        "  return report(argv[2]);\n"
+                        "}\n");
+    text.append("", 1);
+    source.text = text.data;
+    abi::c_parser_init(&parser, path, &source);
+    abi::c_parse(module, target, &parser);
+    abi::ir_validate(module);
+    abi::compile(code, module, target, 0, 1);
+    image.bytes = abi::object_image(target, module, code, 0, &image.size);
+    abi::code_reset(code);
+    abi::ir_free_module(module);
+    abi::host_resize(text.data, 0);
+    return image;
+}
+
+static void test_message(const char *text)
+{
+    abi::host_test_message(text, abi::strlen(text));
+}
+
+static unsigned read_test_failure(const char *path, unsigned count)
+{
+    types::size_t size = 0;
+    unsigned char *data = abi::host_read_cache(path, &size);
+    unsigned result = count + 1;
+    if (data && size == 4)
+        result = data[0] | ((unsigned)data[1] << 8) | ((unsigned)data[2] << 16) | ((unsigned)data[3] << 24);
+    abi::host_resize(data, 0);
+    return result;
+}
+
+static int test_matches(const char *name, const char *filter)
+{
+    types::size_t length;
+    if (!filter)
+        return 1;
+    length = abi::strlen(filter);
+    for (; *name; ++name)
+        if (!abi::strncmp(name, filter, length))
+            return 1;
+    return 0;
+}
+
+static int run_tests(const types::TestSuite *suite, const types::TestOptions *options,
+                     const char *directory, char *program, unsigned *ran)
+{
+    unsigned i, failed = 0;
+    for (i = 0; i < suite->count; ++i) {
+        const types::TestCase *test = &suite->cases[i];
+        HostText id = {0}, report = {0}, message = {0};
+        char *argv[5], **arguments = argv;
+        unsigned status, failure;
+        int result;
+        if (!test_matches(test->name, options->filter))
+            continue;
+        ++*ran;
+        if (options->list) {
+            test_message(test->name);
+            test_message("\n");
+            continue;
+        }
+        id.decimal(i + 1);
+        id.append("", 1);
+        test_literal(&report, directory);
+        test_literal(&report, "/result-");
+        test_literal(&report, id.data);
+        report.append("", 1);
+        if (options->runner)
+            *arguments++ = (char *)options->runner;
+        *arguments++ = program;
+        *arguments++ = id.data;
+        *arguments++ = report.data;
+        *arguments = 0;
+        result = abi::host_run_test(argv, options->environment, options->timeout_ms);
+        status = (unsigned)result;
+        failure = !status ? read_test_failure(report.data, suite->assertion_count) : 0;
+        test_literal(&message, status || failure ? "FAIL " : "PASS ");
+        test_literal(&message, test->name);
+        if (result == -2) {
+            test_literal(&message, " (timeout)");
+        } else if (result < 0 || failure > suite->assertion_count) {
+            test_literal(&message, " (runner error)");
+        } else if (status & 127) {
+            test_literal(&message, " (signal ");
+            message.decimal(status & 127);
+            test_literal(&message, ")");
+        } else if (status) {
+            test_literal(&message, " (exit ");
+            message.decimal(status >> 8);
+            test_literal(&message, ")");
+        } else if (failure) {
+            const types::TestAssertion *assertion = &suite->assertions[failure - 1];
+            test_literal(&message, "\n");
+            test_literal(&message, assertion->loc.path);
+            test_literal(&message, ":");
+            message.decimal(assertion->loc.line);
+            test_literal(&message, ":");
+            message.decimal(assertion->loc.column);
+            test_literal(&message, ": assertion failed: ");
+            test_literal(&message, assertion->expression);
+        }
+        test_literal(&message, "\n");
+        abi::host_test_message(message.data, message.size);
+        failed += status || failure;
+        abi::host_resize(id.data, 0);
+        abi::host_resize(report.data, 0);
+        abi::host_resize(message.data, 0);
+    }
+    return failed != 0;
+}
+
+extern "C" int build_tests(const char *manifest, types::Target *target, types::Module *module,
+                           types::Code *code, const types::TestOptions *options)
+{
+    Manifest config = {0};
+    types::ModuleCache cache = {0};
+    BuildStats stats = {0};
+    types::TestSuite suite = {0};
+    types::ObjectImage objects[2];
+    types::Parser parser;
+    char directory[] = "build/test/run-XXXXXX", program[sizeof directory + sizeof "/suite"];
+    char *text = abi::host_read(manifest), *description;
+    const char *target_path;
+    unsigned i, ran = 0;
+    int status;
+    config.read(text, manifest);
+    if (!config.test_count || config.source_count)
+        abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
+    target_path = options->target_path ? options->target_path : config.target;
+    if (!target_path)
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
+    description = abi::host_read(target_path);
+    abi::parser_init(&parser, target_path, description);
+    abi::target_parse(target, &parser);
+    compile_modules(&config, target, module, code, options->list ? 0 : objects, types::BUILD_OBJECT,
+                    0, &cache, &stats, 0, types::OPT_NONE, &suite);
+    if (!suite.count)
+        abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", 0);
+    if (!options->list) {
+        abi::host_cache_directory("build");
+        abi::host_cache_directory("build/test");
+        abi::host_test_directory(directory);
+        abi::strcpy(program, directory);
+        abi::strcat(program, "/suite");
+        objects[1] = test_runtime(target, module, code, &suite);
+        abi::object_link_images(program, target, module, code, objects, 2);
+        abi::code_reset(code);
+        abi::ir_free_module(module);
+        abi::host_resize(objects[0].bytes, 0);
+        abi::host_resize(objects[1].bytes, 0);
+        test_message("Tests: ");
+        test_message(directory);
+        test_message("\n");
+    }
+    status = run_tests(&suite, options, directory, program, &ran);
+    for (i = 0; i < suite.assertion_count; ++i)
+        abi::host_resize(suite.assertions[i].expression, 0);
+    abi::host_resize(suite.assertions, 0);
+    abi::host_resize(suite.cases, 0);
+    abi::host_resize(config.modules, 0);
+    abi::host_resize(description, 0);
+    abi::host_resize(text, 0);
+    if (!ran)
+        abi::fail((source::Location){manifest, 0, 0}, "no tests match the filter", options->filter);
+    return status;
 }

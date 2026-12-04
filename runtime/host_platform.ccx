@@ -1,6 +1,8 @@
 module runtime.host_platform;
 
 import ccx.types as types;
+import ccx.abi as abi;
+import ccx.location as source;
 
 typedef types::size_t size_t;
 typedef struct HostStream HostStream;
@@ -19,6 +21,14 @@ extern "C" int close(int fd);
 extern "C" long write(int fd, const void *bytes, size_t length);
 extern "C" int clock_gettime(int clock, HostTimespec *value);
 extern "C" int host_platform_error(void);
+extern "C" int fork(void);
+extern "C" int execvp(const char *file, char *const *arguments);
+extern "C" int waitpid(int pid, int *status, int options);
+extern "C" int kill(int pid, int signal);
+extern "C" int nanosleep(const HostTimespec *request, HostTimespec *remaining);
+extern "C" _Noreturn void _exit(int status);
+extern "C" char *mkdtemp(char *path);
+extern "C" types::uint64_t host_monotonic_ns(void);
 
 enum { SEEK_START = 0, SEEK_END = 2, MISSING_FILE = 2, MISSING_DIRECTORY = 20, INTERRUPTED = 4 };
 
@@ -78,15 +88,59 @@ extern "C" unsigned long host_platform_clock_ns(int monotonic)
     return (unsigned long)clock.seconds * 1000000000UL + (unsigned long)clock.nanoseconds;
 }
 
-extern "C" void host_platform_stderr(const char *text, size_t length)
+static void write_message(int descriptor, const char *text, size_t length)
 {
     while (length) {
-        long written = write(2, text, length);
+        long written = write(descriptor, text, length);
         if (written < 0 && host_platform_error() == INTERRUPTED)
             continue;
         if (written <= 0)
             return;
         text += written;
         length -= (size_t)written;
+    }
+}
+
+extern "C" void host_platform_stderr(const char *text, size_t length)
+{
+    write_message(2, text, length);
+}
+
+extern "C" void host_test_message(const char *text, size_t length)
+{
+    write_message(1, text, length);
+}
+
+extern "C" void host_test_directory(char *path)
+{
+    if (!mkdtemp(path))
+        abi::fail((source::Location){0}, "cannot create test directory", path);
+}
+
+extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms)
+{
+    const HostTimespec delay = {0, 1000000};
+    types::uint64_t deadline = host_monotonic_ns() + (types::uint64_t)timeout_ms * 1000000;
+    int status, result, pid = fork();
+    (void)environment;
+    if (pid < 0)
+        return -1;
+    if (!pid) {
+        execvp(arguments[0], arguments);
+        _exit(127);
+    }
+    for (;;) {
+        result = waitpid(pid, &status, 1);
+        if (result == pid)
+            return status;
+        if (result < 0 && host_platform_error() != INTERRUPTED)
+            return -1;
+        if (host_monotonic_ns() >= deadline) {
+            kill(pid, 9);
+            while (waitpid(pid, &status, 0) < 0 && host_platform_error() == INTERRUPTED)
+                continue;
+            return -2;
+        }
+        nanosleep(&delay, 0);
     }
 }

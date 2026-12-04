@@ -106,9 +106,10 @@ typedef struct Frontend {
     const types::SourceModule *entry;
     types::ModuleOwnership *owners;
     types::Coverage *coverage;
+    types::TestSuite *tests;
     unsigned coverage_functions[2];
     unsigned unit_index;
-    int exporting, host_c;
+    int exporting, host_c, in_test;
     const types::SourceModule *function_exports[types::MAX_FUNCS];
     const types::SourceModule *global_exports[types::MAX_GLOBALS];
     const types::SourceModule *enum_exports[C_RECORDS], *enum_owners[C_RECORDS];
@@ -2935,13 +2936,63 @@ static void switch_statement(Frontend *c, source::Location loc)
     c->enter_block((unsigned)done);
 }
 
+static void test_assertion(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    types::TestSuite *suite = c->tests;
+    unsigned id = suite->assertion_count++;
+    unsigned success, failure;
+    const char *begin;
+    types::size_t length;
+    types::TestAssertion *site;
+    types::Operation *op;
+    Prototype signature = {0};
+    Expr condition;
+    abi::expect(p, "assert");
+    abi::expect(p, "(");
+    begin = p->token_start;
+    condition = expression(c);
+    length = (types::size_t)(p->token_start - begin);
+    abi::expect(p, ")");
+    abi::expect(p, ";");
+    if (id == suite->assertion_capacity) {
+        suite->assertion_capacity = id ? 2 * id : 16;
+        suite->assertions = abi::host_resize(suite->assertions,
+                            suite->assertion_capacity * sizeof *suite->assertions);
+    }
+    site = &suite->assertions[id];
+    site->loc = loc;
+    site->expression = abi::host_resize(0, length + 1);
+    abi::memcpy(site->expression, begin, length);
+    site->expression[length] = 0;
+    signature.result = scalar(c, C_VOID);
+    signature.argc = 1;
+    signature.args[0] = scalar(c, C_INT);
+    add_function(c, loc, "__ccx_test_failure", &signature);
+    success = c->new_block(loc);
+    failure = c->new_block(loc);
+    c->branch(condition, success, failure, loc, 0);
+    c->enter_block(failure);
+    op = c->append(loc, types::CALL);
+    abi::strcpy(op->name, "__ccx_test_failure");
+    op->type = types::VOID;
+    op->argc = 1;
+    op->args[0] = integer(loc, id + 1);
+    c->append(loc, types::RET);
+    c->end_block();
+    c->enter_block(success);
+}
+
 static void statement(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
     if (c->coverage && !is(c, "{") && !is(c, ";") && !is(c, "case") && !is(c, "default") && !label_ahead(p))
         c->coverage_line(loc);
-    if (is(c, "{")) {
+    if (c->in_test && is(c, "assert")) {
+        test_assertion(c);
+    } else if (is(c, "{")) {
         compound(c, c->local_count);
     } else if (abi::take(p, "goto")) {
         char id[types::NAME_SIZE];
@@ -3482,6 +3533,59 @@ static void impl_block(Frontend *c)
     abi::host_resize(methods, 0);
 }
 
+static void test_definition(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    char test_name[types::NAME_SIZE], suffix[types::NAME_SIZE], full[2 * types::NAME_SIZE + 3];
+    types::TestSuite *suite = c->tests;
+    Declarator decl;
+    types::TestCase *test;
+    unsigned i, id;
+    const char *start = p->token_start;
+    const char *line = start - (loc.column - 1);
+    for (; line != start; ++line)
+        if (*line != ' ' && *line != '\t')
+            abi::fail(loc, "#test must begin a line", 0);
+    abi::expect(p, "#");
+    if (p->loc.line != loc.line)
+        abi::fail(loc, "#test must occupy its own line", 0);
+    abi::expect(p, "test");
+    if (p->loc.line == loc.line)
+        abi::fail(loc, "#test must occupy its own line", 0);
+    abi::expect(p, "void");
+    abi::name(p, test_name);
+    abi::expect(p, "(");
+    abi::expect(p, "void");
+    abi::expect(p, ")");
+    if (!suite || !c->unit->test_root) {
+        skip_method_body(c, test_name);
+        if (c->host_c)
+            host_edit(c, start, p->token_start);
+        return;
+    }
+    abi::strcpy(full, c->unit->name);
+    abi::strcat(full, "::");
+    abi::strcat(full, test_name);
+    for (i = 0; i < suite->count; ++i)
+        if (!abi::strcmp(full, suite->cases[i].name))
+            abi::fail(loc, "duplicate test name", full);
+    numbered(suffix, 't', suite->count + 1);
+    suite->cases = abi::host_resize(suite->cases, (suite->count + 1) * sizeof *suite->cases);
+    test = &suite->cases[suite->count++];
+    test->loc = loc;
+    abi::strcpy(test->name, full);
+    abi::strcpy(test->symbol, "__ccx_test_");
+    abi::strcat(test->symbol, suffix);
+    abi::memset(&decl, 0, sizeof decl);
+    decl.type.result = scalar(c, C_VOID);
+    id = (unsigned)add_function(c, loc, test->symbol, &decl.type);
+    c->unit->defines_symbols = 1;
+    c->in_test = 1;
+    definition(c, id, &decl, loc);
+    c->in_test = 0;
+}
+
 static void external(Frontend *c)
 {
     Declarator decl;
@@ -3497,6 +3601,12 @@ static void external(Frontend *c)
         return;
     }
     if (is(c, "#")) {
+        types::Parser look = *c->p;
+        abi::next(&look);
+        if (c->unit && !c->exporting && !abi::strcmp(look.text, "test")) {
+            test_definition(c);
+            return;
+        }
         if (c->unit)
             abi::fail(loc, "module directives belong before the declarations in the import list", 0);
         abi::fail(loc, "C preprocessor directives are archived; use module imports", 0);
@@ -4482,7 +4592,7 @@ static void add_target_modules(Frontend *c, types::SourceModule *const *order, u
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
                      const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
-                     int host_c, types::Coverage *coverage)
+                     int host_c, types::Coverage *coverage, types::TestSuite *tests)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
@@ -4490,6 +4600,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
     c->owners = owners;
     c->host_c = host_c;
     c->coverage = coverage;
+    c->tests = tests;
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
         types::SourceModule *unit = order[i];

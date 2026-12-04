@@ -62,6 +62,7 @@ check: ccx build/unit
 	sh tests/macho.sh ./ccx x86-64-macos-lp64
 	sh tests/elf_interop.sh ./ccx
 	sh tests/optimize.sh ./ccx
+	sh tests/native_test.sh ./ccx
 
 quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)

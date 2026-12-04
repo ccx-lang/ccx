@@ -47,6 +47,27 @@ int host_has_fast_memcpy(void)
     return 1;
 }
 
+void host_test_directory(char *path)
+{
+    (void)path;
+    abort();
+}
+
+int host_run_test(char **arguments, char **environment, unsigned timeout_ms)
+{
+    (void)arguments;
+    (void)environment;
+    (void)timeout_ms;
+    abort();
+}
+
+void host_test_message(const char *text, size_t size)
+{
+    (void)text;
+    (void)size;
+    abort();
+}
+
 void *host_resize(void *old, size_t size)
 {
     Allocation *node = old ? (Allocation *)old - 1 : NULL;

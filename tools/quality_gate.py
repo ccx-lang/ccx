@@ -419,6 +419,7 @@ def run(args, report):
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
     command(["sh", "tests/optimize.sh", cli], report / "optimize.log", env)
+    command(["sh", "tests/native_test.sh", cli], report / "native-test.log", env)
     native = report / "reference"
     rv = report / "rv64"
     command([clang, *WARNINGS, "tests/compile.c", "-o", native], report / "compile.log")
@@ -438,6 +439,7 @@ def run(args, report):
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)
         command(["sh", "tests/optimize.sh", candidate], log, env)
+        command(["sh", "tests/native_test.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
 

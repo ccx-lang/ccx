@@ -11,6 +11,7 @@ typedef source::Location Location;
 extern "C" void *memcpy(void *dest, const void *source, size_t size);
 extern "C" void *memchr(const void *bytes, int byte, size_t size);
 extern "C" size_t strlen(const char *text);
+extern "C" int strncmp(const char *left, const char *right, size_t n);
 
 enum {
     AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4,
@@ -265,4 +266,90 @@ extern "C" unsigned long host_monotonic_ns(void)
     if (syscall3(linux::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&clock, 0) < 0)
         return 0;
     return (unsigned long)clock.seconds * 1000000000UL + (unsigned long)clock.nanos;
+}
+
+extern "C" void host_test_directory(char *path)
+{
+    static const char digits[] = "0123456789abcdef";
+    char *suffix = path + strlen(path) - 6;
+    unsigned start = (unsigned)(host_monotonic_ns() ^ syscall3(linux::SYS_GETPID, 0, 0, 0));
+    unsigned i, j;
+    for (i = 0; i < 256; ++i) {
+        for (j = 0; j < 6; ++j)
+            suffix[j] = digits[((start + i) >> (4 * j)) & 15];
+        long result = syscall3(linux::SYS_MKDIRAT, AT_CURRENT_DIRECTORY, (long)path, 0700);
+        if (!result)
+            return;
+        if (result != -17)
+            break;
+    }
+    fail((Location){0}, "cannot create test directory", path);
+}
+
+extern "C" void host_test_message(const char *text, size_t length)
+{
+    write_all(1, text, length);
+}
+
+static _Noreturn void exec_test(char **arguments, char **environment)
+{
+    const char *file = arguments[0], *end = file;
+    while (*end && *end != '/')
+        ++end;
+    if (*end) {
+        syscall3(linux::SYS_EXECVE, (long)file, (long)arguments, (long)environment);
+    } else {
+        const char *dirs = "/usr/bin:/bin";
+        size_t length = strlen(file);
+        for (char **entry = environment; *entry; ++entry)
+            if (!strncmp(*entry, "PATH=", 5)) {
+                dirs = *entry + 5;
+                break;
+            }
+        for (;;) {
+            char path[4096];
+            size_t prefix = 0;
+            while (dirs[prefix] && dirs[prefix] != ':')
+                ++prefix;
+            if (prefix + length + 2 <= sizeof path) {
+                memcpy(path, dirs, prefix);
+                if (prefix)
+                    path[prefix++] = '/';
+                memcpy(path + prefix, file, length + 1);
+                syscall3(linux::SYS_EXECVE, (long)path, (long)arguments, (long)environment);
+            }
+            while (*dirs && *dirs != ':')
+                ++dirs;
+            if (!*dirs++)
+                break;
+        }
+    }
+    syscall3(linux::SYS_EXIT, 127, 0, 0);
+    for (;;) {}
+}
+
+extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms)
+{
+    const long delay[2] = {0, 1000000};
+    unsigned long deadline = host_monotonic_ns() + (unsigned long)timeout_ms * 1000000;
+    long result, pid = __ccx_syscall6(17, 0, 0, 0, 0, 0, linux::SYS_CLONE);
+    int status;
+    if (pid < 0)
+        return -1;
+    if (!pid)
+        exec_test(arguments, environment);
+    for (;;) {
+        result = syscall3(linux::SYS_WAIT4, pid, (long)&status, 1);
+        if (result == pid)
+            return status;
+        if (result < 0 && result != -ERROR_INTERRUPTED)
+            return -1;
+        if (host_monotonic_ns() >= deadline) {
+            syscall3(linux::SYS_KILL, pid, 9, 0);
+            while (syscall3(linux::SYS_WAIT4, pid, (long)&status, 0) == -ERROR_INTERRUPTED)
+                continue;
+            return -2;
+        }
+        syscall3(linux::SYS_NANOSLEEP, (long)delay, 0, 0);
+    }
 }

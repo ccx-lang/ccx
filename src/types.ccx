@@ -342,7 +342,7 @@ export struct SourceModule {
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
     unsigned import_count;
     ModuleKind kind;
-    int visit, defines_symbols;
+    int visit, defines_symbols, test_root;
     unsigned char interface_digest[DIGEST_SIZE], cache_key[DIGEST_SIZE];
     unsigned char *artifact, *interface_data;
     size_t interface_size, object_size;
@@ -351,6 +351,30 @@ export struct SourceModule {
 export typedef struct {
     uint16_t functions[MAX_FUNCS], globals[MAX_GLOBALS];
 } ModuleOwnership;
+
+export typedef struct {
+    Location loc;
+    char name[2 * NAME_SIZE + 3];
+    char symbol[NAME_SIZE];
+} TestCase;
+
+export typedef struct {
+    Location loc;
+    char *expression;
+} TestAssertion;
+
+export typedef struct {
+    TestCase *cases;
+    TestAssertion *assertions;
+    unsigned count, assertion_count, assertion_capacity;
+} TestSuite;
+
+export typedef struct {
+    const char *target_path, *filter, *runner;
+    char **environment;
+    unsigned timeout_ms;
+    int list;
+} TestOptions;
 
 export typedef struct {
     const char *program, *cache_directory, *statistics, *coverage_map;

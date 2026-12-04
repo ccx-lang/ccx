@@ -266,3 +266,17 @@ export int next(int value) {
 ```
 
 `increment` 可由同一清单的普通 C 翻译单元实现。也可用目标平台的外部工具链生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。
+
+## 原生单元测试
+
+在模块文件作用域用独占一行的 `#test` 标记一个 `void name(void)` 定义。在测试函数内，`assert(表达式);` 求值一次，条件为假时报告断言及其源码位置并结束该测试。每个测试在独立进程中运行。测试函数可调用同模块的私有实现，也可通过模块导入公开接口。
+
+```c
+#test
+void starts_empty(void) {
+    int count = 0;
+    assert(count == 0);
+}
+```
+
+清单用 `test 模块名` 登记测试根，测试构建使用模块源码。用 `ccx test MANIFEST` 编译并运行，`--list` 列出测试，`--filter=TEXT` 按测试全名筛选，`--timeout-ms=N` 设置单个测试时限。`--target-file=FILE` 可覆盖目标描述，交叉执行时可通过 `--runner=PROGRAM` 指定运行器。常规构建跳过测试定义。[仓库原生测试示例](tests/native/bytes.build)
