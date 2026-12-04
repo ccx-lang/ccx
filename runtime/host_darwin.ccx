@@ -1,0 +1,36 @@
+module runtime.host_darwin;
+
+import ccx.types as types;
+
+enum { CLOCK_MONOTONIC = 6 };
+
+extern "C" int *__error(void);
+extern "C" int _NSGetExecutablePath(char *buffer, types::uint32_t *capacity);
+extern "C" int chmod(const char *path, types::uint16_t mode);
+extern "C" int mkdir(const char *path, types::uint16_t mode);
+extern "C" unsigned long host_platform_clock_ns(int monotonic);
+
+extern "C" int host_platform_error(void)
+{
+    return *__error();
+}
+
+extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity)
+{
+    return _NSGetExecutablePath(buffer, &capacity) == 0 ? buffer : 0;
+}
+
+extern "C" int host_platform_make_executable(const char *path)
+{
+    return chmod(path, 0755);
+}
+
+extern "C" void host_platform_make_cache_directory(const char *path)
+{
+    mkdir(path, 0700);
+}
+
+extern "C" unsigned long host_platform_monotonic_ns(void)
+{
+    return host_platform_clock_ns(CLOCK_MONOTONIC);
+}

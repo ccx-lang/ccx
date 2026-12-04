@@ -2,8 +2,16 @@ CC ?= cc
 CFLAGS ?= -O2
 CPPFLAGS ?=
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
-HOST_VIEWS = build/main.c build/host.c build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c build/unit.c
-SOURCES = $(filter-out build/unit.c,$(HOST_VIEWS)) runtime/host_platform.c
+# The hosted CCX runtime binds these libc functions through an opaque stream type.
+HOST_LIBC = -fno-builtin-fopen -fno-builtin-fread -fno-builtin-fwrite
+HOST_RUNTIME = build/host.c build/host_platform.c
+ifeq ($(shell uname -s),Darwin)
+HOST_RUNTIME += build/host_darwin.c
+else
+HOST_RUNTIME += build/host_linux.c
+endif
+HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c build/unit.c
+SOURCES = $(filter-out build/unit.c,$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=
@@ -29,8 +37,8 @@ build/host-view-seed: Makefile
 			previous="$$seed/ccx"; \
 		done; cp "$$previous" "$@"
 
-$(filter-out build/host.c.deps.h build/unit.c.deps.h,$(addsuffix .deps.h,$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
-build/host.c.deps.h: runtime/host.ccx
+$(addsuffix .deps.h,$(filter-out $(HOST_RUNTIME) build/unit.c,$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
+$(addsuffix .deps.h,$(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.ccx
 build/unit.c.deps.h: tests/unit.ccx
 
 $(addsuffix .deps.h,$(HOST_VIEWS)): build/%.c.deps.h: tools/%.ccx $(HOST_VIEW_CCX) $(HOST_MODULE_INTERFACES)
@@ -41,11 +49,11 @@ build/%.c: build/%.c.deps.h
 	@test -f "$@" || "$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o "$@"
 
 ccx: $(SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(SOURCES))) Makefile
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(HOST_LIBC) $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
 
 build/unit: build/unit.c build/unit.c.deps.h $(CORE_SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(CORE_SOURCES))) Makefile
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $@ build/unit.c $(CORE_SOURCES) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(HOST_LIBC) $(LDFLAGS) -o $@ build/unit.c $(CORE_SOURCES) $(LDLIBS)
 
 check: ccx build/unit
 	./build/unit

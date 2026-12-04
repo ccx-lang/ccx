@@ -1,0 +1,35 @@
+module runtime.host_linux;
+
+enum { CLOCK_MONOTONIC = 1 };
+
+extern "C" int *__errno_location(void);
+extern "C" int chmod(const char *path, unsigned mode);
+extern "C" int mkdir(const char *path, unsigned mode);
+extern "C" unsigned long host_platform_clock_ns(int monotonic);
+
+extern "C" int host_platform_error(void)
+{
+    return *__errno_location();
+}
+
+extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity)
+{
+    (void)buffer;
+    (void)capacity;
+    return "/proc/self/exe";
+}
+
+extern "C" int host_platform_make_executable(const char *path)
+{
+    return chmod(path, 0755);
+}
+
+extern "C" void host_platform_make_cache_directory(const char *path)
+{
+    mkdir(path, 0700);
+}
+
+extern "C" unsigned long host_platform_monotonic_ns(void)
+{
+    return host_platform_clock_ns(CLOCK_MONOTONIC);
+}

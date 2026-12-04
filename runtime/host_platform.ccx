@@ -1,0 +1,92 @@
+module runtime.host_platform;
+
+import ccx.types as types;
+
+typedef types::size_t size_t;
+typedef struct HostStream HostStream;
+typedef struct { long seconds; long nanoseconds; } HostTimespec;
+
+extern "C" HostStream *fopen(const char *path, const char *mode);
+extern "C" HostStream *fdopen(int fd, const char *mode);
+extern "C" int fclose(HostStream *stream);
+extern "C" int fseek(HostStream *stream, long offset, int origin);
+extern "C" long ftell(HostStream *stream);
+extern "C" size_t fread(void *bytes, size_t width, size_t count, HostStream *stream);
+extern "C" size_t fwrite(const void *bytes, size_t width, size_t count, HostStream *stream);
+extern "C" int mkstemp(char *path);
+extern "C" int unlink(const char *path);
+extern "C" int close(int fd);
+extern "C" long write(int fd, const void *bytes, size_t length);
+extern "C" int clock_gettime(int clock, HostTimespec *value);
+extern "C" int host_platform_error(void);
+
+enum { SEEK_START = 0, SEEK_END = 2, MISSING_FILE = 2, MISSING_DIRECTORY = 20, INTERRUPTED = 4 };
+
+extern "C" void *host_platform_open(const char *path, const char *mode, int *missing)
+{
+    HostStream *file = fopen(path, mode);
+    if (missing) {
+        int error = file ? 0 : host_platform_error();
+        *missing = error == MISSING_FILE || error == MISSING_DIRECTORY;
+    }
+    return file;
+}
+
+extern "C" long host_platform_input_length(void *stream)
+{
+    long length;
+    if (fseek(stream, 0, SEEK_END) || (length = ftell(stream)) < 0 || fseek(stream, 0, SEEK_START))
+        return -1;
+    return length;
+}
+
+extern "C" size_t host_platform_read(void *stream, void *bytes, size_t size)
+{
+    return fread(bytes, 1, size, stream);
+}
+
+extern "C" int host_platform_close(void *stream)
+{
+    return fclose(stream);
+}
+
+extern "C" int host_platform_write_and_close(void *stream, const void *bytes, size_t size)
+{
+    size_t written = fwrite(bytes, 1, size, stream);
+    return fclose(stream) || written != size;
+}
+
+extern "C" void *host_platform_open_temporary(char *path)
+{
+    int fd = mkstemp(path);
+    HostStream *file;
+    if (fd < 0)
+        return 0;
+    file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        unlink(path);
+    }
+    return file;
+}
+
+extern "C" unsigned long host_platform_clock_ns(int monotonic)
+{
+    HostTimespec clock;
+    if (clock_gettime(monotonic, &clock))
+        return 0;
+    return (unsigned long)clock.seconds * 1000000000UL + (unsigned long)clock.nanoseconds;
+}
+
+extern "C" void host_platform_stderr(const char *text, size_t length)
+{
+    while (length) {
+        long written = write(2, text, length);
+        if (written < 0 && host_platform_error() == INTERRUPTED)
+            continue;
+        if (written <= 0)
+            return;
+        text += written;
+        length -= (size_t)written;
+    }
+}

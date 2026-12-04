@@ -17,11 +17,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
              ("parse", "digest", "ir_write", "target", "ir", "code", "elf", "macho", "object", "c", "build"))
-HOST_RUNTIME = ROOT / "runtime/host.ccx"
-HOST_PLATFORM = ROOT / "runtime/host_platform.c"
-HOST_MODULES = (*CORE, HOST_RUNTIME, ROOT / "src/main.ccx")
+HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
+HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
+HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
+HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/main.ccx")
 UNIT_MODULE = ROOT / "tests/unit.ccx"
-UNIT_SOURCES = (UNIT_MODULE, *CORE, HOST_RUNTIME, HOST_PLATFORM)
+UNIT_SOURCES = (UNIT_MODULE, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
@@ -67,6 +68,8 @@ def command(args, log, env=None, expected=0, output=None):
 
 def build(clang, sources, output, options, log):
     link = shlex.split(os.environ.get("LDFLAGS", ""))
+    if HOST_STREAMS in sources:
+        options = [*options, "-fno-builtin-fopen", "-fno-builtin-fread", "-fno-builtin-fwrite"]
     command([clang, *WARNINGS, *options, *sources, *link, "-o", output], log)
 
 
@@ -232,7 +235,7 @@ def coverage(cov, profdata, cli, unit, runtime, report):
              *options], log)
     data = json.loads(summary.read_text())["data"][0]
     paths = {Path(item["filename"]).resolve() for item in data["files"]}
-    for source in (BYTE_MODULE, *HOST_MODULES, HOST_PLATFORM):
+    for source in (BYTE_MODULE, *HOST_MODULES):
         if source not in paths:
             raise GateError(f"LLVM coverage must include the original {source.relative_to(ROOT)} source")
     totals = data["totals"]
@@ -365,7 +368,7 @@ def run(args, report):
     seed = executable(seed)
     views = {source: project_module(seed, report, build_log, source)
              for source in (*HOST_MODULES, UNIT_MODULE)}
-    build(clang, [*HOST_MODULES, HOST_PLATFORM], cli, [*view_flags(views), *flags], build_log)
+    build(clang, HOST_MODULES, cli, [*view_flags(views), *flags], build_log)
     build(clang, UNIT_SOURCES, unit, [*view_flags(views), *flags], build_log)
     host_c = report / "runtime-bytes.c"
     runtime = report / "runtime-bytes"
