@@ -640,6 +640,11 @@ if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; th
     exit 1
 fi
 grep -q 'wrong number of macro arguments' "$tmp/error"
+printf '#define V(a, ...) a\nint bad = V(1);\n' > "$tmp/macro_errors.c"
+if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'wrong number of macro arguments' "$tmp/error"
 printf '#define F(a) a\nint bad = F(1;\n' > "$tmp/macro_errors.c"
 if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1

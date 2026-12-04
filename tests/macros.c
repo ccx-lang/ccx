@@ -11,6 +11,15 @@ int strcmp(const char *left, const char *right);
 #define EMPTY()
 #define NUMBER 42
 #define APPLY_AND(a) 0 + SUM(a,
+#define SUM_ALL(...) sum3(__VA_ARGS__)
+#define LEAD(first, ...) sum3(first, __VA_ARGS__)
+#define WORDS(...) #__VA_ARGS__
+#define KEEP(value, ...) value
+
+static int sum3(int a, int b, int c)
+{
+    return a + b + c;
+}
 
 int main(void)
 {
@@ -26,6 +35,10 @@ int main(void)
     if (strcmp(STRINGIFY(NUMBER), "NUMBER") || strcmp(STRINGIFY(), "") ||
         strcmp(STRINGIFY(SUM ( "a,b",   2 )), "SUM ( \"a,b\", 2 )"))
         return 4;
+    if (SUM_ALL(1, 2, 39) != 42 || LEAD(ID(40), 1, 1) != 42 || KEEP(42,) != 42)
+        return 6;
+    if (strcmp(WORDS(a,  b), "a, b") || strcmp(WORDS(), ""))
+        return 7;
     if (EMPTY() value != NUMBER)
         return 5;
     return 42;

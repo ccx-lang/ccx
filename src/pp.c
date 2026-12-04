@@ -8,7 +8,7 @@ typedef struct {
     char name[NAME_SIZE];
     char *body, *parameters;
     unsigned count;
-    int function_like, expanding;
+    int function_like, variadic, expanding;
 } Macro;
 
 typedef struct {
@@ -233,7 +233,7 @@ static unsigned arguments(Input *input, const Macro *m, Argument args[MAX_ARGS],
         }
         end = token_end(s);
         input->cursor = end;
-        if (!nesting && (*s == ',' || *s == ')')) {
+        if (!nesting && (*s == ')' || (*s == ',' && !(m->variadic && count + 1 == m->count)))) {
             if (*s == ')') {
                 const char *raw = args[count].raw.text;
                 return count || m->count || (raw && *space(raw)) ? count + 1 : 0;
@@ -421,7 +421,7 @@ static void define_macro(Preprocessor *p, const char *arg, Location loc)
     const char *end = word(arg), *body = space(end);
     size_t length = (size_t)(end - arg), size;
     char parameters[MAX_ARGS][NAME_SIZE];
-    int function_like = *end == '(';
+    int function_like = *end == '(', variadic = 0;
     unsigned count = 0;
     Macro *m;
     if (!letter(*arg) || length >= NAME_SIZE)
@@ -433,10 +433,20 @@ static void define_macro(Preprocessor *p, const char *arg, Location loc)
                 const char *tail = word(body);
                 size_t len = (size_t)(tail - body);
                 unsigned i;
-                if (!letter(*body) || len >= NAME_SIZE || count == MAX_ARGS)
+                if (count == MAX_ARGS)
                     fail(loc, "invalid macro parameter list", arg);
                 memset(parameters[count], 0, NAME_SIZE);
+                if (!strncmp(body, "...", 3)) {
+                    strcpy(parameters[count++], "__VA_ARGS__");
+                    body = space(body + 3);
+                    variadic = 1;
+                    break;
+                }
+                if (!letter(*body) || len >= NAME_SIZE)
+                    fail(loc, "invalid macro parameter list", arg);
                 memcpy(parameters[count], body, len);
+                if (!strcmp(parameters[count], "__VA_ARGS__"))
+                    fail(loc, "reserved variadic macro parameter", parameters[count]);
                 for (i = 0; i < count; ++i)
                     if (!strcmp(parameters[i], parameters[count]))
                         fail(loc, "duplicate macro parameter", parameters[count]);
@@ -454,7 +464,7 @@ static void define_macro(Preprocessor *p, const char *arg, Location loc)
     size = trimmed(body, strlen(body));
     m = lookup(p, arg, length);
     if (m) {
-        if (m->function_like != function_like || m->count != count ||
+        if (m->function_like != function_like || m->variadic != variadic || m->count != count ||
             (count && memcmp(m->parameters, parameters, count * NAME_SIZE)) ||
             strlen(m->body) != size || memcmp(m->body, body, size))
             fail(loc, "incompatible macro redefinition", arg);
@@ -469,6 +479,7 @@ static void define_macro(Preprocessor *p, const char *arg, Location loc)
     m->parameters = count ? copy((const char *)&parameters, count * NAME_SIZE) : NULL;
     m->count = count;
     m->function_like = function_like;
+    m->variadic = variadic;
     m->expanding = 0;
 }
 
