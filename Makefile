@@ -36,15 +36,21 @@ build/host-view-seed: Makefile
 			git archive "$$revision" | tar -x -C "$$seed"; \
 			$(MAKE) -C "$$seed" CC="$(CC)" CFLAGS=-O2 HOST_VIEW_CCX="$$previous" ccx; \
 			previous="$$seed/ccx"; \
-		done; cp "$$previous" "$@"
+		done; cp "$$previous" "$@.tmp"; mv -f "$@.tmp" "$@"
 
 $(addsuffix .deps.h,$(filter-out $(HOST_RUNTIME) $(UNIT_VIEWS),$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
 $(addsuffix .deps.h,$(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.ccx
 $(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/%.ccx
 
+# The host view tool writes the header before the C file. Remove both when generation fails or
+# is interrupted, so that a fresh header never stands in for a stale or truncated C file.
 $(addsuffix .deps.h,$(HOST_VIEWS)): build/%.c.deps.h: tools/%.ccx $(HOST_VIEW_CCX) $(HOST_MODULE_INTERFACES)
 	@mkdir -p build
-	"$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o build/$*.c
+	@rm -f build/$*.c build/$*.c.deps.h
+	@trap 'rm -f build/$*.c build/$*.c.deps.h; exit 1' HUP INT TERM; \
+		echo '"$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o build/$*.c'; \
+		"$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o build/$*.c || \
+		{ rm -f build/$*.c build/$*.c.deps.h; exit 1; }
 
 build/%.c: build/%.c.deps.h
 	@test -f "$@" || "$(HOST_VIEW_CCX)" build tools/$*.ccx --emit=host-c -o "$@"

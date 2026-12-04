@@ -2,6 +2,7 @@
 set -eu
 
 ccx=$1
+. tests/runner.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -1310,8 +1311,8 @@ run_target()
     test "$status" = 42
 }
 
-runner=${QEMU_RISCV64:-}
-if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = riscv64 ]; }; then
+if find_linux_runner riscv64; then
+    runner=$linux_runner
     run_target "$tmp/main"
     run_target "$tmp/legacy_call_linked"
     run_target "$tmp/paired_call_linked"
@@ -1375,10 +1376,11 @@ fi
 
 for machine in aarch64 x86_64; do
     case $machine in
-        aarch64) arch=arm; runner=${QEMU_AARCH64:-} ;;
-        x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
+        aarch64) arch=arm ;;
+        x86_64) arch=x86 ;;
     esac
-    if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
+    if find_linux_runner "$machine"; then
+        runner=$linux_runner
         for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done

@@ -21,5 +21,6 @@ qemu-riscv64 build/example-rv64
 
 - [语言参考](LANGUAGE.md) 提供可运行的模块示例、语法、类型、方法、目标配置和 C ABI。
 - [编译器设计](DESIGN.md) 说明 IR、优化策略、目标描述、链接及各平台自举流程。
+- [用 QEMU 测试](DESIGN.md#用-qemu-运行-linux-目标测试) 说明如何运行 Linux 目标回归、原生变异测试和完整门禁，以及如何在 macOS 上准备容器。
 - [迭代记录](EVOLUTION.md) 和 [macOS 计划](MACOS_PLAN.md) 记录语言迁移与原生输出的实施过程。
 - [待办清单](TODO.md) 记录后续能力。[协作指南](AGENTS.md) 说明验收和提交门禁。

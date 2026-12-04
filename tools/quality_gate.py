@@ -166,6 +166,15 @@ def host_impl(clang, compiler, report, env):
     command([executable], log, expected=42)
 
 
+def required_checks(env):
+    """Return the regression-script checks this gate run must not skip."""
+    checks = ["riscv64", "clang"]
+    for runner, machine in (("QEMU_AARCH64", "aarch64"), ("QEMU_X86_64", "x86_64")):
+        if env.get(runner) or (platform.system() == "Linux" and platform.machine() == machine):
+            checks.append(machine)
+    return checks
+
+
 def native_coverage(compiler, report, env, rv64, all_targets):
     report.mkdir()
     profiles = [("riscv64-linux-lp64", rv64)]
@@ -176,6 +185,9 @@ def native_coverage(compiler, report, env, rv64, all_targets):
                 profiles.append((target, [env[runner]]))
             elif platform.system() == "Linux" and platform.machine() == machine:
                 profiles.append((target, []))
+            else:
+                print(f"SKIP native coverage for {target}: supply --{machine.replace('_', '-')}-runner",
+                      flush=True)
     tool = [sys.executable, ROOT / "tools/coverage.py"]
     fixture = Path("tests/native_coverage.c")
     for target, runner in profiles:
@@ -404,6 +416,8 @@ def run(args, report):
         env["QEMU_AARCH64"] = str(executable(args.aarch64_runner))
     if args.x86_64_runner:
         env["QEMU_X86_64"] = str(executable(args.x86_64_runner))
+    requested = env.get("CCX_REQUIRE_RUNNERS", "").split()
+    env["CCX_REQUIRE_RUNNERS"] = " ".join(dict.fromkeys([*requested, *required_checks(env)]))
     command([unit], report / "unit.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)

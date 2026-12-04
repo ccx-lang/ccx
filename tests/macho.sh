@@ -8,6 +8,7 @@ case "$profile" in
     x86-64-macos-lp64) arch=x86_64; linux=x86-64-linux-lp64; cpu=07000001 ;;
     *) exit 1 ;;
 esac
+. tests/runner.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -114,10 +115,16 @@ grep -q "expected an ELF64 object for target: $linux" "$tmp/error"
 test ! -e "$tmp/rejected"
 
 external_clang=${CCX_MACHO_CLANG:-}
-if [ -z "$external_clang" ] && [ "$(uname -s)" = Darwin ]; then
-    external_clang=$(xcrun --find clang)
+if [ -z "$external_clang" ]; then
+    if [ "$(uname -s)" = Darwin ]; then
+        external_clang=$(xcrun --find clang)
+    else
+        external_clang=$(command -v clang || true)
+    fi
 fi
-if [ -n "$external_clang" ]; then
+if [ -z "$external_clang" ]; then
+    skip_check clang "no Clang for external Mach-O objects; set CCX_MACHO_CLANG"
+else
     # Darwin Clang guards coerced aggregate temporaries; the built-in linker imports no stack guard.
     "$external_clang" -target "$arch"-apple-macos11.0 -O0 -fno-stack-protector -c tests/macho_reference.c \
         -o "$tmp/reference.o"
@@ -159,7 +166,7 @@ SOURCE
     grep -q 'deployment version is incompatible' "$tmp/error"
 fi
 
-if [ "$(uname -s)" = Darwin ] && /usr/bin/arch -"$arch" /usr/bin/true 2>/dev/null; then
+if find_macos_runner "$arch"; then
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)
     xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \

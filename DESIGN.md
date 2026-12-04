@@ -288,3 +288,64 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | 宿主版源码变异 | 单独重编译四个预定义变异，单元测试分别识别整数边界、立即数上限、数据对齐和字节比较方向错误。 |
 
 每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
+
+### 用 QEMU 运行 Linux 目标测试
+
+在 Linux 上使用 QEMU 用户态运行器。下例由宿主版 CCX 生成 RV64 静态 ELF，`qemu-riscv64` 直接执行该文件，无需准备 RV64 系统镜像或 sysroot。用例预期返回 `42`。
+
+```sh
+make
+./ccx --target=riscv64-linux-lp64 --emit=exe tests/compile.c -o build/example-rv64
+status=0
+qemu-riscv64 build/example-rv64 || status=$?
+test "$status" -eq 42
+```
+
+回归脚本共用一套执行策略。Linux 宿主直接运行同架构的 ELF。其他架构依次使用 `QEMU_RISCV64`、`QEMU_AARCH64`、`QEMU_X86_64` 指定的运行器和 `PATH` 中的 `qemu-riscv64`、`qemu-aarch64`、`qemu-x86_64`。macOS 产物经 `/usr/bin/arch` 运行。外部对象互操作使用 `CCX_TEST_CLANG` 或 `CCX_MACHO_CLANG` 指定的 Clang，未指定时使用 `PATH` 中的 `clang`，并按该 Clang 支持的架构逐项检查。无法执行的检查在标准错误打印 `SKIP` 行，其余检查照常运行。`CCX_REQUIRE_RUNNERS` 列出不得跳过的类别，以空格分隔，也可写 `all`。类别有 Linux 执行的 `riscv64`、`aarch64`、`x86_64`，Mach-O 执行的 `macos-arm64`、`macos-x86_64`，以及外部 Clang 对象的 `clang`。[共享执行策略](tests/runner.sh)
+
+下例要求 `make check` 必须执行 RV64 产物。单独验证词法单测和 IR 变异时，用 `--runner` 指定同一个运行器。完整门禁通过 `QEMU_RISCV64` 或 `--rv64-runner` 选择运行器并传给测试脚本。门禁另把 RV64、`clang`，以及宿主原生或已提供运行器的 Linux 架构加入 `CCX_REQUIRE_RUNNERS`。
+
+```sh
+export QEMU_RISCV64="$(command -v qemu-riscv64)"
+CCX_REQUIRE_RUNNERS=riscv64 make check
+./ccx test tests/native/lexer.build --target-file=targets/riscv64-linux-lp64.target \
+  --runner="$QEMU_RISCV64" --mutate --min-mutation-score=100
+make quality
+```
+
+执行其他 Linux 目标的回归时，把 `qemu-aarch64` 和 `qemu-x86_64` 放进 `PATH`，或用 `QEMU_AARCH64`、`QEMU_X86_64` 指定运行器。完整门禁对应使用 `--aarch64-runner` 和 `--x86-64-runner`。门禁的 `compile.log` 记录 RV64 产物的执行命令和退出码，`native-test.log` 记录原生单测和变异结果。LLVM 的行和分支覆盖率由运行在 Linux 宿主上的插桩二进制采集。[回归脚本](tests/check.sh) · [原生测试脚本](tests/native_test.sh)
+
+#### 在 macOS 上通过 Docker 运行
+
+从带有种子提交历史的普通 Git 克隆根目录启动 Alpine 容器。以下过程将当前工作区复制到容器内，保留源码改动和 Git 历史，并将容器的构建产物与 macOS 构建产物隔离。
+
+```sh
+docker run --name ccx-qemu -it \
+  --mount "type=bind,source=$PWD,target=/source,readonly" \
+  --workdir /work/ccx alpine:3.22 sh
+```
+
+在容器内安装工具并运行检查。Apple Silicon 上的容器为 Linux AArch64，AArch64 产物直接运行，RV64 和 x86-64 产物经 QEMU 运行。也可在同一环境运行上面的单项测试。
+
+```sh
+apk add --no-cache build-base git clang20 compiler-rt llvm20 python3 qemu-riscv64 qemu-x86_64
+tar -C /source --exclude=./build --exclude=./ccx --exclude=./ccx.dSYM -cf - . | tar -xof -
+export PATH="/usr/lib/llvm20/bin:$PATH"
+export QEMU_RISCV64=/usr/bin/qemu-riscv64 QEMU_X86_64=/usr/bin/qemu-x86_64
+CCX_REQUIRE_RUNNERS='riscv64 aarch64 x86_64 clang' make check
+make quality QUALITY_ARGS='--x86-64-runner /usr/bin/qemu-x86_64'
+```
+
+如果 `fuzz.log` 在完成 20,000 次运行后报告 libFuzzer 的 `StartRssThread` 泄漏，可只屏蔽该工具函数的泄漏报告并重跑门禁。ASan、UBSan 和其余泄漏检查继续运行。
+
+```sh
+printf 'leak:StartRssThread\n' > /tmp/ccx-lsan.supp
+LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
+```
+
+退出容器后，可将门禁报告复制回 macOS。Mach-O 的本机运行与自举见 [macOS 验收流程](MACOS_PLAN.md#5-验收-macos-自举)。
+
+```sh
+mkdir -p build/quality
+docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
+```

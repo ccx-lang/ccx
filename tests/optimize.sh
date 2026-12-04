@@ -2,9 +2,9 @@
 set -eu
 
 ccx=$1
+. tests/runner.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-host=$(uname -s):$(uname -m)
 printf 'int increment(int value) { return value + 2; }\n' > "$tmp/increment.c"
 
 run()
@@ -18,28 +18,23 @@ run_target()
 {
     profile=$1
     executable=$2
-    case "$profile:$host" in
-        riscv64-linux-lp64:Linux:riscv64|aarch64-linux-lp64:Linux:aarch64|x86-64-linux-lp64:Linux:x86_64)
-            run "$executable"
+    case "$profile" in
+        riscv64-linux-lp64) machine=riscv64 ;;
+        aarch64-linux-lp64) machine=aarch64 ;;
+        x86-64-linux-lp64) machine=x86_64 ;;
+        aarch64-macos-lp64) machine=macos-arm64 ;;
+        x86-64-macos-lp64) machine=macos-x86_64 ;;
+        *) printf 'unknown target: %s\n' "$profile" >&2; exit 1 ;;
+    esac
+    case "$machine" in
+        macos-*)
+            if find_macos_runner "${machine#macos-}"; then
+                run /usr/bin/arch -"${machine#macos-}" "$executable"
+            fi
             ;;
-        riscv64-linux-lp64:Linux:*)
-            runner=${QEMU_RISCV64:-$(command -v qemu-riscv64 || true)}
-            if [ -n "$runner" ]; then run "$runner" "$executable"; fi
-            ;;
-        aarch64-linux-lp64:Linux:*)
-            runner=${QEMU_AARCH64:-$(command -v qemu-aarch64 || true)}
-            if [ -n "$runner" ]; then run "$runner" "$executable"; fi
-            ;;
-        x86-64-linux-lp64:Linux:*)
-            runner=${QEMU_X86_64:-$(command -v qemu-x86_64 || true)}
-            if [ -n "$runner" ]; then run "$runner" "$executable"; fi
-            ;;
-        aarch64-macos-lp64:Darwin:arm64)
-            run "$executable"
-            ;;
-        x86-64-macos-lp64:Darwin:*)
-            if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
-                run /usr/bin/arch -x86_64 "$executable"
+        *)
+            if find_linux_runner "$machine"; then
+                run ${linux_runner:+"$linux_runner"} "$executable"
             fi
             ;;
     esac

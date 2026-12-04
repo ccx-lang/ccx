@@ -2,20 +2,24 @@
 set -eu
 
 ccx=$1
+. tests/runner.sh
 runner=
-target=targets/riscv64-linux-lp64.target
+runnable=1
 case "$(uname -s):$(uname -m)" in
     Darwin:arm64) target=targets/aarch64-macos-lp64.target ;;
     Darwin:x86_64) target=targets/x86-64-macos-lp64.target ;;
-    Linux:riscv64) ;;
-    *) runner=${QEMU_RISCV64:-$(command -v qemu-riscv64 || true)} ;;
+    Linux:aarch64) target=targets/aarch64-linux-lp64.target ;;
+    Linux:x86_64) target=targets/x86-64-linux-lp64.target ;;
+    *)
+        target=targets/riscv64-linux-lp64.target
+        if find_linux_runner riscv64; then runner=$linux_runner; else runnable=0; fi
+        ;;
 esac
 
 "$ccx" test tests/native/bytes.build --list --filter=compar > /dev/null
-case "$(uname -s):$(uname -m):$runner" in
-    Linux:riscv64:*|Darwin:arm64:*|Darwin:x86_64:*) ;;
-    *:) exit 0 ;;
-esac
+if [ "$runnable" = 0 ]; then
+    exit 0
+fi
 
 run_tests() {
     if [ -n "$runner" ]; then
