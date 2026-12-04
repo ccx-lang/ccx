@@ -1,0 +1,27 @@
+module tests.lexer;
+
+import ccx.abi as abi;
+import test.lexer_unit as checks;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+#test
+void parses_literals_tokens_and_locations(void)
+{
+    const char *error = checks::verify_lexer();
+    if (error) {
+        abi::host_test_message(error, abi::strlen(error));
+        abi::host_test_message("\n", 1);
+    }
+    assert(error == 0);
+}

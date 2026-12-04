@@ -26,6 +26,7 @@ run_tests() {
 }
 
 run_tests tests/native/bytes.build
+run_tests tests/native/lexer.build
 result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
 case "$result" in
     *"Mutation binaries: 1"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;

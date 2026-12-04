@@ -6,6 +6,7 @@ import ccx.types as types;
 
 extern "C" _Noreturn void exit(int status);
 extern "C" int puts(const char *text);
+extern "C" const char *verify_lexer(void);
 extern "C" char *strstr(const char *text, const char *substring);
 extern "C" void host_platform_stderr(const char *text, types::size_t length);
 
@@ -30,38 +31,8 @@ static types::Code code;
 
 static void lexer(void)
 {
-    types::Parser p;
-    types::CSource c = {0};
-    types::SourceLine lines[] = {{"included.h", 8}, {"main.c", 20}};
-    char input[] = "/* x */ a->b += 2\nD::get != 0";
-    abi::parser_init(&p, "lexer", "# comment\n-9223372036854775808 9223372036854775807\n"
-                             "0Xabcd 123 abc.def -> -9");
-    check(p.loc.line == 2 && p.loc.column == 1, "first token follows the comment at line 2, column 1");
-    check(abi::number(&p) == (-9223372036854775807L - 1), "minimum signed 64-bit literal");
-    check(abi::number(&p) == 9223372036854775807L, "maximum signed 64-bit literal");
-    check(abi::number(&p) == 0xabcd, "uppercase hexadecimal prefix");
-    check(abi::number(&p) == 123, "decimal literal");
-    check(abi::take(&p, "abc.def"), "dotted IR identifier");
-    check(abi::take(&p, "->"), "IR arrow token");
-    check(abi::number(&p) == -9, "negative decimal literal");
-    check(!p.text[0], "IR end of input");
-
-    c.text = input;
-    c.lines = lines;
-    c.line_count = 2;
-    abi::c_parser_init(&p, "main.c", &c);
-    check(!abi::strcmp(p.loc.path, "included.h") && p.loc.line == 8, "first C token is mapped to included.h:8");
-    check(abi::take(&p, "a"), "first C identifier");
-    check(abi::take(&p, "->"), "C arrow token");
-    check(abi::take(&p, "b"), "field identifier");
-    check(abi::take(&p, "+="), "compound assignment token");
-    check(abi::number(&p) == 2, "C decimal literal");
-    check(!abi::strcmp(p.loc.path, "main.c") && p.loc.line == 20, "next C token is mapped to main.c:20");
-    check(abi::take(&p, "D"), "method receiver identifier");
-    check(abi::take(&p, "::"), "scope resolution token");
-    check(abi::take(&p, "get"), "method identifier");
-    check(abi::take(&p, "!="), "comparison token");
-    check(abi::number(&p) == 0, "zero literal");
+    const char *error = verify_lexer();
+    check(!error, error);
 }
 
 static void encoding(void)

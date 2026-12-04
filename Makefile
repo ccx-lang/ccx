@@ -10,8 +10,9 @@ HOST_RUNTIME += build/host_darwin.c
 else
 HOST_RUNTIME += build/host_linux.c
 endif
-HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c build/unit.c
-SOURCES = $(filter-out build/unit.c,$(HOST_VIEWS))
+UNIT_VIEWS = build/unit.c build/lexer_unit.c
+HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
+SOURCES = $(filter-out $(UNIT_VIEWS),$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=
@@ -37,9 +38,9 @@ build/host-view-seed: Makefile
 			previous="$$seed/ccx"; \
 		done; cp "$$previous" "$@"
 
-$(addsuffix .deps.h,$(filter-out $(HOST_RUNTIME) build/unit.c,$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
+$(addsuffix .deps.h,$(filter-out $(HOST_RUNTIME) $(UNIT_VIEWS),$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
 $(addsuffix .deps.h,$(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.ccx
-build/unit.c.deps.h: tests/unit.ccx
+$(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/%.ccx
 
 $(addsuffix .deps.h,$(HOST_VIEWS)): build/%.c.deps.h: tools/%.ccx $(HOST_VIEW_CCX) $(HOST_MODULE_INTERFACES)
 	@mkdir -p build
@@ -51,9 +52,9 @@ build/%.c: build/%.c.deps.h
 ccx: $(SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(SOURCES))) Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(HOST_LIBC) $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
 
-build/unit: build/unit.c build/unit.c.deps.h $(CORE_SOURCES) $(addsuffix .deps.h,$(filter build/%.c,$(CORE_SOURCES))) Makefile
+build/unit: $(UNIT_VIEWS) $(CORE_SOURCES) $(addsuffix .deps.h,$(UNIT_VIEWS) $(CORE_SOURCES)) Makefile
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(HOST_LIBC) $(LDFLAGS) -o $@ build/unit.c $(CORE_SOURCES) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(HOST_LIBC) $(LDFLAGS) -o $@ $(UNIT_VIEWS) $(CORE_SOURCES) $(LDLIBS)
 
 check: ccx build/unit
 	./build/unit

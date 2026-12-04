@@ -21,8 +21,8 @@ HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
 HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/main.ccx")
-UNIT_MODULE = ROOT / "tests/unit.ccx"
-UNIT_SOURCES = (UNIT_MODULE, *CORE, *HOST_RUNTIME)
+UNIT_MODULES = (ROOT / "tests/unit.ccx", ROOT / "tests/lexer_unit.ccx")
+UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
@@ -388,7 +388,7 @@ def run(args, report):
         seed = ROOT / "build/host-view-seed"
     seed = executable(seed)
     views = {source: project_module(seed, report, build_log, source)
-             for source in (*HOST_MODULES, UNIT_MODULE)}
+             for source in (*HOST_MODULES, *UNIT_MODULES)}
     build(clang, HOST_MODULES, cli, [*view_flags(views), *flags], build_log)
     build(clang, UNIT_SOURCES, unit, [*view_flags(views), *flags], build_log)
     host_c = report / "runtime-bytes.c"

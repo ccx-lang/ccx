@@ -1,0 +1,62 @@
+module test.lexer_unit;
+
+import ccx.abi as abi;
+import ccx.types as types;
+
+export extern "C" const char *verify_lexer(void)
+{
+    types::Parser p;
+    types::CSource c = {0};
+    types::SourceLine lines[] = {{"included.h", 8}, {"main.c", 20}};
+    char input[] = "/* x */ a->b += 2\nD::get != 0";
+    abi::parser_init(&p, "lexer", "# comment\n-9223372036854775808 9223372036854775807\n"
+                             "0Xabcd 123 abc.def -> -9");
+    if (p.loc.line != 2 || p.loc.column != 1)
+        return "first token follows the comment at line 2, column 1";
+    if (abi::number(&p) != (-9223372036854775807L - 1))
+        return "minimum signed 64-bit literal";
+    if (abi::number(&p) != 9223372036854775807L)
+        return "maximum signed 64-bit literal";
+    if (abi::number(&p) != 0xabcd)
+        return "uppercase hexadecimal prefix";
+    if (abi::number(&p) != 123)
+        return "decimal literal";
+    if (!abi::take(&p, "abc.def"))
+        return "dotted IR identifier";
+    if (!abi::take(&p, "->"))
+        return "IR arrow token";
+    if (abi::number(&p) != -9)
+        return "negative decimal literal";
+    if (p.text[0])
+        return "IR end of input";
+
+    c.text = input;
+    c.lines = lines;
+    c.line_count = 2;
+    abi::c_parser_init(&p, "main.c", &c);
+    if (abi::strcmp(p.loc.path, "included.h") || p.loc.line != 8)
+        return "first C token is mapped to included.h:8";
+    if (!abi::take(&p, "a"))
+        return "first C identifier";
+    if (!abi::take(&p, "->"))
+        return "C arrow token";
+    if (!abi::take(&p, "b"))
+        return "field identifier";
+    if (!abi::take(&p, "+="))
+        return "compound assignment token";
+    if (abi::number(&p) != 2)
+        return "C decimal literal";
+    if (abi::strcmp(p.loc.path, "main.c") || p.loc.line != 20)
+        return "next C token is mapped to main.c:20";
+    if (!abi::take(&p, "D"))
+        return "method receiver identifier";
+    if (!abi::take(&p, "::"))
+        return "scope resolution token";
+    if (!abi::take(&p, "get"))
+        return "method identifier";
+    if (!abi::take(&p, "!="))
+        return "comparison token";
+    if (abi::number(&p) != 0)
+        return "zero literal";
+    return 0;
+}
