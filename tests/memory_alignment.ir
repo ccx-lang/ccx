@@ -1,0 +1,45 @@
+ir 1
+target riscv64-linux-lp64
+
+func @main() -> i32 {
+entry:
+  %buffer = alloc 32, 8
+  %wide = ptradd %buffer, 1
+  store i64 %wide, -81985529216486896, align 1
+  %value = load i64 %wide, align 1
+  %wide_ok = cmp eq i64 %value, -81985529216486896
+  cbr i32 %wide_ok, order, fail
+order:
+  %low = load i8u %wide, align 1
+  %high_addr = ptradd %wide, 7
+  %high = load i8u %high_addr, align 1
+  %first_ok = cmp eq i32 %low, 16
+  %last_ok = cmp eq i32 %high, 254
+  %bytes_ok = and.i32 %first_ok, %last_ok
+  cbr i32 %bytes_ok, half, fail
+half:
+  %narrow = ptradd %buffer, 9
+  store i16 %narrow, 33024, align 1
+  %signed = load i16s %narrow, align 1
+  %unsigned = load i16u %narrow, align 1
+  %signed_ok = cmp eq i32 %signed, -32512
+  %unsigned_ok = cmp eq i32 %unsigned, 33024
+  %half_ok = and.i32 %signed_ok, %unsigned_ok
+  cbr i32 %half_ok, word, fail
+word:
+  %middle = ptradd %buffer, 14
+  store i32 %middle, -1985229329, align 2
+  %number = load i32 %middle, align 2
+  %word_ok = cmp eq i32 %number, -1985229329
+  cbr i32 %word_ok, pointer, fail
+pointer:
+  %ptr = ptradd %buffer, 21
+  store ptr %ptr, %middle, align 1
+  %back = load ptr %ptr, align 1
+  %pointer_ok = cmp eq ptr %back, %middle
+  cbr i32 %pointer_ok, pass, fail
+pass:
+  ret 42
+fail:
+  ret 1
+}

@@ -97,7 +97,7 @@ typedef struct {
     unsigned stack, alignment, stack_return, result, second_result, indirect_result, link, scratch[3];
     unsigned aggregate_words;
     int aggregate_full, aggregate_stack, return_pointer, normalize_i32, save_scratch, syscall_stack;
-    int branch_flags;
+    int branch_flags, unaligned_memory;
     unsigned int_align, long_align, ptr_align;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;

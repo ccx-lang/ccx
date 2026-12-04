@@ -126,6 +126,7 @@ def fuzz(clang, cli, report, runs):
         ("control", b"C", ROOT / "tests/noreturn.c"),
         ("goto", b"C", ROOT / "tests/goto.c"),
         ("volatile", b"C", ROOT / "tests/volatile.c"),
+        ("memory_alignment", b"I", ROOT / "tests/memory_alignment.ir"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),
     ):

@@ -206,6 +206,16 @@ Operation *ir_append(Function *f, Location loc, Kind kind)
     return op;
 }
 
+static void memory_alignment(Parser *p, Operation *op)
+{
+    if (!take(p, ","))
+        return;
+    expect(p, "align");
+    op->alignment = bounded(p, 4096);
+    if (!op->alignment || (op->alignment & (op->alignment - 1)))
+        fail(op->loc, "invalid memory access alignment", NULL);
+}
+
 static void operands(Parser *p, Operation *op)
 {
     value(p, &op->args[0]);
@@ -277,6 +287,7 @@ static Kind operation(Parser *p, Function *f, int block)
             op->type = type(p);
         }
         operands(p, op);
+        memory_alignment(p, op);
     } else if (!strcmp(p->text, "call") || !strcmp(p->text, "icall")) {
         parse_call(p, op);
         if (op->type != VOID && !op->return_layout.size)
@@ -324,6 +335,7 @@ static Kind operation(Parser *p, Function *f, int block)
                 op->type = type(p);
             }
             value(p, &op->args[0]);
+            memory_alignment(p, op);
         } else if (take(p, "cmp")) {
             op->kind = COMPARE;
             name(p, op->name);
@@ -613,6 +625,8 @@ static void validate(const Module *m, const Function *f)
                 check_value(f, &dom[b], b, i, &op->args[0], PTR);
                 check_value(f, &dom[b], b, i, &op->args[1], PTR);
             } else if (op->kind == LOAD || op->kind == STORE) {
+                if (op->type == VOID)
+                    fail(op->loc, "memory access requires a value type", NULL);
                 check_value(f, &dom[b], b, i, &op->args[0], PTR);
                 if (op->kind == STORE)
                     check_value(f, &dom[b], b, i, &op->args[1], op->type);

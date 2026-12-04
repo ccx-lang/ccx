@@ -755,6 +755,7 @@ static Value load(Frontend *c, Expr e, Location loc)
     if (!e.lvalue)
         return e.value;
     op = append(c, loc, LOAD);
+    layout(c, e.type, &op->alignment, loc);
     op->volatile_access = (c->types[e.type].qualified & QUAL_VOLATILE) != 0;
     op->type = t;
     if (character_type(c, e.type) || kind(c, e.type) == C_BOOL)
@@ -768,6 +769,7 @@ static Value load(Frontend *c, Expr e, Location loc)
 static void store(Frontend *c, Expr dest, Value value, Location loc)
 {
     Operation *op = append(c, loc, STORE);
+    layout(c, dest.type, &op->alignment, loc);
     op->volatile_access = (c->types[dest.type].qualified & QUAL_VOLATILE) != 0;
     op->type = lower_type(c, dest.type, loc);
     if (character_type(c, dest.type) || kind(c, dest.type) == C_BOOL)

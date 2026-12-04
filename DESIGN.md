@@ -204,7 +204,7 @@ make check
 ./ccx --target=riscv64-linux-lp64 --emit=exe caller.o callee.o -o demo
 ```
 
-内存 IR 使用 `%p = alloc 8, 4` 定义字节大小及对齐，`%q = ptradd %p, 4` 计算字段地址，`store i32 %q, 42` 和 `%v = load i32 %q` 访问对象。参数可用 `i32`、`i64` 或 `ptr`，返回类型另外支持 `void`。成员函数的 IR 签名附加 `abi` 形状标识，保留跨文件检查所需的 C 签名和接收者布局信息。
+内存 IR 使用 `%p = alloc 8, 4` 定义字节大小及对齐，`%q = ptradd %p, 4` 计算字段地址，`store i32 %q, 42, align 4` 和 `%v = load i32 %q, align 4` 访问对象。 `align` 是调用方保证的最小字节对齐，手写 IR 省略时沿用访问宽度的对齐约定。写入 IR 的 C 前端按目标数据布局标注对齐。AArch64 和 x86-64 的目标描述允许对非对齐普通内存执行原宽度读写。RV64 将较低对齐的非 volatile 读写展开成字节操作，并拒绝无法保持访问宽度的非对齐 volatile 读写。参数可用 `i32`、`i64` 或 `ptr`，返回类型另外支持 `void`。成员函数的 IR 签名附加 `abi` 形状标识，保留跨文件检查所需的 C 签名和接收者布局信息。
 
 可执行入口支持 `main() -> i32` 和 `main(i32, ptr) -> i32`。RV64 在带参数的入口通过目标包规则从初始栈加载 `argc` 和 `argv`，再跳转到 `main`，返回后由启动代码退出。[RISC-V Linux 启动代码](https://github.com/bminor/glibc/blob/master/sysdeps/riscv/start.S)
 

@@ -456,7 +456,21 @@ test "$(grep -c 'load volatile i16u ' "$tmp/volatile.ir")" -eq 7
 test "$(grep -c 'store volatile i16 ' "$tmp/volatile.ir")" -eq 1
 grep -q 'load volatile ptr ' "$tmp/volatile.ir"
 grep -q 'load volatile i32 ' "$tmp/volatile.ir"
+grep -q 'load volatile i16u .*, align 2$' "$tmp/volatile.ir"
+grep -q 'load volatile ptr .*, align 8$' "$tmp/volatile.ir"
 "$ccx" --emit=exe "$tmp/volatile.ir" -o "$tmp/volatile"
+"$ccx" --emit=exe tests/memory_alignment.ir -o "$tmp/memory_alignment"
+sed 's/align 2/align 3/' tests/memory_alignment.ir > "$tmp/bad_alignment.ir"
+if "$ccx" --emit=exe "$tmp/bad_alignment.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'invalid memory access alignment' "$tmp/error"
+sed 's/store i64/store volatile i64/' tests/memory_alignment.ir > "$tmp/unaligned_volatile.ir"
+if "$ccx" --emit=exe "$tmp/unaligned_volatile.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'target cannot encode an unaligned volatile access: riscv64-linux-lp64' "$tmp/error"
+test ! -e "$tmp/rejected"
 printf 'void bad(volatile int *p) { int *q = p; }\n' > "$tmp/bad_volatile.c"
 if "$ccx" --emit=obj "$tmp/bad_volatile.c" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -832,6 +846,8 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/integer_widths.c -o "$tmp/${arch}_integer_widths"
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/layout_c11.c -o "$tmp/${arch}_layout_c11"
     "$ccx" -Iruntime/include --target="$profile" --emit=exe tests/unions.c -o "$tmp/${arch}_unions"
+    sed "s/riscv64-linux-lp64/$profile/" "$tmp/unaligned_volatile.ir" > "$tmp/${arch}_memory_alignment.ir"
+    "$ccx" --emit=exe "$tmp/${arch}_memory_alignment.ir" -o "$tmp/${arch}_memory_alignment"
     "$ccx" --target="$profile" --emit=exe tests/volatile.c -o "$tmp/${arch}_volatile"
     "$ccx" --target="$profile" --emit=exe tests/goto.c -o "$tmp/${arch}_goto"
     "$ccx" --target="$profile" --emit=exe tests/aggregate_returns.c -o "$tmp/${arch}_aggregate"
@@ -880,6 +896,7 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/switch"
     run_target "$tmp/switch_from_ir"
     run_target "$tmp/volatile"
+    run_target "$tmp/memory_alignment"
     run_target "$tmp/goto"
     run_target "$tmp/block_static"
     run_target "$tmp/block_static_from_ir"
@@ -906,7 +923,7 @@ for machine in aarch64 x86_64; do
         x86_64) arch=x86; runner=${QEMU_X86_64:-} ;;
     esac
     if [ -n "$runner" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$machine" ]; }; then
-        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile goto aggregate main_args manifest linked; do
+        for fixture in members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment goto aggregate main_args manifest linked; do
             run_target "$tmp/${arch}_$fixture"
         done
     fi

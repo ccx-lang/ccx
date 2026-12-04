@@ -109,6 +109,14 @@ static void call_result(Text *t, const Operation *op)
     }
 }
 
+static void memory_alignment(Text *t, const Operation *op)
+{
+    if (op->alignment) {
+        add(t, ", align ");
+        decimal(t, op->alignment);
+    }
+}
+
 static void emit_operation(Text *t, const Function *f, const Operation *op)
 {
     const char *type = ir_type_name(op->type);
@@ -196,6 +204,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         add(t, op->name[0] ? op->name : type);
         add(t, " ");
         value(t, &op->args[0]);
+        memory_alignment(t, op);
         break;
     case STORE:
         add(t, "store ");
@@ -204,6 +213,7 @@ static void emit_operation(Text *t, const Function *f, const Operation *op)
         add(t, op->name[0] ? op->name : type);
         add(t, " ");
         operands(t, op);
+        memory_alignment(t, op);
         break;
     case COMPARE:
         add(t, "cmp ");

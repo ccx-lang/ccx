@@ -24,8 +24,14 @@ void put_le(unsigned char *dst, uint64_t value, unsigned width)
 static const Rule *required(const Target *target, const char *name, Location loc)
 {
     const Rule *rule = target_rule(target, name);
-    if (!rule)
-        fail(loc, "target has no lowering rule for operation", name);
+    if (!rule) {
+        char detail[2 * NAME_SIZE + 4];
+        strcpy(detail, name);
+        strcat(detail, " (");
+        strcat(detail, target->name);
+        strcat(detail, ")");
+        fail(loc, "target has no lowering rule for operation", detail);
+    }
     return rule;
 }
 
@@ -405,10 +411,57 @@ static void return_value(Emitter *e, const Operation *op)
     }
 }
 
+static unsigned memory_width(const Operation *op)
+{
+    if (!strncmp(op->name, "i16", 3))
+        return 2;
+    if (op->name[0])
+        return 1;
+    return op->type == I32 ? 4 : 8;
+}
+
+static void bytewise_memory(Emitter *e, const Operation *op, unsigned width)
+{
+    const Target *t = e->target;
+    unsigned address = t->scratch[0], value = t->scratch[1], byte = t->scratch[2];
+    Location loc = op->loc;
+    unsigned i;
+    if (op->volatile_access)
+        fail(loc, "target cannot encode an unaligned volatile access", t->name);
+    if (op->kind == STORE) {
+        read_value(e, &op->args[1], value);
+        emit(e, "mem.store.i8", loc, value, address);
+        for (i = 1; i < width; ++i) {
+            emit(e, "const.more", loc, address, 1);
+            emit(e, "shift.right.8", loc, value, 0);
+            emit(e, "mem.store.i8", loc, value, address);
+        }
+        return;
+    }
+    emit_rule(e, required(t, "mem.load.off.i8u", loc), loc, value, address, width - 1);
+    for (i = width - 1; i != 0; --i) {
+        emit(e, "shift8", loc, value, 0);
+        emit_rule(e, required(t, "mem.load.off.i8u", loc), loc, byte, address, i - 1);
+        emit_rule(e, required(t, "or.i64.reg", loc), loc, value, value, byte);
+    }
+    if (width == 4) {
+        emit(e, "trunc.i32", loc, value, 0);
+    } else if (width == 2 && op->name[3] == 's') {
+        emit(e, "narrow.i16.high", loc, value, 0);
+        emit(e, "narrow.i16s.low", loc, value, 0);
+    }
+    stack_store(e, loc, value, slot(e, op->result), 0);
+}
+
 static void memory(Emitter *e, const Operation *op)
 {
     unsigned a = e->target->scratch[0], b = e->target->scratch[1];
+    unsigned width = memory_width(op);
     read_value(e, &op->args[0], a);
+    if (op->alignment && op->alignment < width && !e->target->unaligned_memory) {
+        bytewise_memory(e, op, width);
+        return;
+    }
     if (op->kind == STORE) {
         const char *rule = !strcmp(op->name, "i16") ? "mem.store.i16"
                          : op->name[0] ? "mem.store.i8"

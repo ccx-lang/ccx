@@ -369,6 +369,10 @@ void target_parse(Target *t, Parser *p)
         t->branch_flags = 1;
         expect(p, ";");
     }
+    if (take(p, "memory.unaligned")) {
+        t->unaligned_memory = 1;
+        expect(p, ";");
+    }
     while (take(p, "define")) {
         unsigned index = t->define_count;
         if (index == MAX_TARGET_DEFINES)
