@@ -16,7 +16,56 @@ case "$(uname -s):$(uname -m)" in
         ;;
 esac
 
-"$ccx" test tests/native/bytes.build --list --filter=compar > /dev/null
+fail() {
+    printf 'native_test.sh: %s\n' "$1" >&2
+    if [ -n "${result:-}" ]; then
+        printf '%s\n' "$result" >&2
+    fi
+    exit 1
+}
+
+# Runs `ccx test` with the given arguments and requires exit status $1. The output is in $result.
+expect_status() {
+    want=$1
+    shift
+    status=0
+    result=$("$ccx" test "$@" 2>&1) || status=$?
+    [ "$status" -eq "$want" ] || fail "expected status $want, got $status: ccx test $*"
+}
+
+expect_text() {
+    case "$result" in
+        *"$1"*) ;;
+        *) fail "missing: $1" ;;
+    esac
+}
+
+# A process that has exited but is not yet reaped counts as gone.
+alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    case "$(ps -o stat= -p "$1" 2>/dev/null || true)" in
+        Z*) return 1 ;;
+    esac
+    return 0
+}
+
+reject_text() {
+    case "$result" in
+        *"$1"*) fail "unexpected: $1" ;;
+    esac
+}
+
+# Filters match the full test name. Without wildcards the pattern must equal the name.
+expect_status 0 tests/native/bytes.build --list --filter='*compar*'
+[ "$result" = tests.bytes::compares_bytes ] || fail "wildcard filter"
+expect_status 0 tests/native/bytes.build --list --filter=tests.bytes::moves_overlapping_bytes
+[ "$result" = tests.bytes::moves_overlapping_bytes ] || fail "exact filter"
+expect_status 0 tests/native/bytes.build --list --filter='tests.bytes::?ompares_*'
+[ "$result" = tests.bytes::compares_bytes ] || fail "single-character wildcard"
+expect_status 2 tests/native/bytes.build --list --filter=compar
+expect_text "no tests match the filter: compar"
+expect_status 2 tests/native/bytes.build --list --unknown-option
+expect_text "unsupported or duplicate test option"
 if [ "$runnable" = 0 ]; then
     exit 0
 fi
@@ -29,28 +78,83 @@ run_tests() {
     fi
 }
 
+# Like expect_status, with the target and runner of this host.
+expect_run() {
+    want=$1
+    shift
+    if [ -n "$runner" ]; then
+        expect_status "$want" "$@" --target-file="$target" --runner="$runner"
+    else
+        expect_status "$want" "$@" --target-file="$target"
+    fi
+}
+
 run_tests tests/native/bytes.build
-run_tests tests/native/lexer.build
+expect_run 0 tests/native/lexer.build
+expect_text "PASS tests.lexer::rejects_unterminated_comment"
+expect_text "Result: 3 passed, 0 failed, 0 errors"
 run_tests tests/native/lexer.build --mutate --min-mutation-score=100
 result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
 case "$result" in
     *"Mutation binaries: 1"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
-    *) printf '%s\n' "$result" >&2; exit 1 ;;
+    *) fail "bytes mutation score" ;;
 esac
 result=$(run_tests tests/native/bytes.build --mutate --mutation-batch-size=2 --min-mutation-score=75)
 case "$result" in
     *"Mutation binaries: 2"*"Mutation score: 75% (3 killed, 1 survived, 0 uncovered, 0 errors)"*) ;;
-    *) printf '%s\n' "$result" >&2; exit 1 ;;
+    *) fail "split bytes mutation score" ;;
 esac
 report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
 test -f "$report/mutation.log"
 test -x "$report/batch-1/suite"
 test -x "$report/batch-2/suite"
 work=$(mktemp -d)
-trap 'rm -f "$work/suite.ccx" "$work/suite.build"; rmdir "$work"' EXIT
+trap 'rm -rf "$work"' EXIT
+
+# Platform helpers that leave the test process or write to its standard output.
+cat > "$work/process_linux.ccx" <<'SOURCE'
+module tests.process_linux;
+
+import target.linux as linux;
+
+extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
+
+export void leave(int status)
+{
+    for (;;)
+        __ccx_syscall6(status, 0, 0, 0, 0, 0, linux::SYS_EXIT);
+}
+
+export void say(const char *text, unsigned long size)
+{
+    __ccx_syscall6(1, (long)text, (long)size, 0, 0, 0, linux::SYS_WRITE);
+}
+SOURCE
+cat > "$work/process_macos.ccx" <<'SOURCE'
+module tests.process_macos;
+
+extern "C" _Noreturn void exit(int status);
+extern "C" long write(int fd, const void *bytes, unsigned long size);
+
+export void leave(int status)
+{
+    exit(status);
+}
+
+export void say(const char *text, unsigned long size)
+{
+    write(1, text, size);
+}
+SOURCE
 cat > "$work/suite.ccx" <<'SOURCE'
 module tests.runner;
+#config[target.os == "linux"]
+import tests.process_linux as process;
+#config[target.os == "macos"]
+import tests.process_macos as process;
+
 static int state;
+static int *nowhere;
 
 #test
 void isolated_writer(void) {
@@ -71,6 +175,51 @@ void fails(void) {
 #test
 void loops(void) {
     for (;;) {}
+}
+
+#test
+void exits_early(void) {
+    process::leave(0);
+}
+
+#test
+void exits_three(void) {
+    process::leave(3);
+}
+
+#test
+void crashes(void) {
+    *nowhere = 1;
+}
+
+#test[exit=3]
+void expects_exit(void) {
+    process::leave(3);
+}
+
+#test[exit = 1 + 2]
+void expects_exit_but_returns(void) {
+}
+
+#test[exit=3]
+void expects_exit_but_crashes(void) {
+    *nowhere = 1;
+}
+
+static void check_positive(int value) {
+    assert(value > 0);
+}
+
+#test
+void fails_in_helper(void) {
+    check_positive(-1);
+    assert(0 == 1);
+}
+
+#test
+void writes_output(void) {
+    process::say("captured by the runner\n", 23);
+    check_positive(1);
 }
 
 static int add(int a, int b) {
@@ -112,37 +261,233 @@ void detects_control_mutations(void) {
     assert(choose(1) == 5);
     assert(choose(0) == 9);
 }
+
+static long count_to(long limit) {
+    long count = 0;
+    while (count < limit)
+        count++;
+    return count;
+}
+
+static int load(int *pointer, int skip) {
+    if (skip == 0)
+        return 0;
+    return *pointer;
+}
+
+static int limited(int value) {
+    if (value > 9)
+        process::leave(1);
+    return value;
+}
+
+#test
+#mutate[count_to, arithmetic]
+void mutant_hangs(void) {
+    assert(count_to(3) == 3);
+}
+
+#test
+#mutate[load, comparison]
+void mutant_crashes(void) {
+    assert(load(0, 0) == 0);
+}
+
+#test
+#mutate[limited, comparison]
+void mutant_exits(void) {
+    assert(limited(9) == 9);
+}
 SOURCE
 cat > "$work/suite.build" <<MANIFEST
 module tests.runner $work/suite.ccx
+module tests.process_linux $work/process_linux.ccx
+module tests.process_macos $work/process_macos.ccx
 test tests.runner
 MANIFEST
-run_tests "$work/suite.build" --filter=isolated
-status=0
-result=$(run_tests "$work/suite.build" --filter=fails) || status=$?
-test "$status" -eq 1
-case "$result" in
-    *"assertion failed: 2 + 2 == 5"*) ;;
-    *) printf '%s\n' "$result" >&2; exit 1 ;;
-esac
+expect_run 0 "$work/suite.build" --filter='tests.runner::isolated_*'
+expect_text "Result: 2 passed, 0 failed, 0 errors"
+expect_run 1 "$work/suite.build" --filter=tests.runner::fails
+expect_text "assertion failed: 2 + 2 == 5"
 
-status=0
-result=$(run_tests "$work/suite.build" --filter=loops --timeout-ms=500) || status=$?
-test "$status" -eq 1
-case "$result" in
-    *"loops (timeout)"*) ;;
-    *) printf '%s\n' "$result" >&2; exit 1 ;;
-esac
+# Exit status, signals and timeouts fail a test; #test[exit=N] expects the process to exit with N.
+expect_run 1 "$work/suite.build" --filter='tests.runner::loops' --timeout-ms=1000
+expect_text "FAIL tests.runner::loops (timeout)"
+expect_run 1 "$work/suite.build" --filter='tests.runner::e*'
+expect_text "FAIL tests.runner::exits_early (exited before the test returned)"
+expect_text "FAIL tests.runner::exits_three (exit 3)"
+expect_text "PASS tests.runner::expects_exit"
+expect_text "FAIL tests.runner::expects_exit_but_returns (returned instead of exiting with status 3)"
+expect_text "FAIL tests.runner::expects_exit_but_crashes (signal "
+expect_text "Result: 1 passed, 4 failed, 0 errors"
+expect_run 1 "$work/suite.build" --filter=tests.runner::crashes
+expect_text "FAIL tests.runner::crashes (signal "
 
-result=$(run_tests "$work/suite.build" --filter=detects_mutations --mutate)
+# An assertion in a helper function reports its own location and ends the test.
+expect_run 1 "$work/suite.build" --filter=tests.runner::fails_in_helper
+expect_text "assertion failed: value > 0"
+reject_text "0 == 1"
+
+# Each test's standard output goes to a file in the run directory, not between the result rows.
+expect_run 0 "$work/suite.build" --filter=tests.runner::writes_output
+reject_text "captured by the runner"
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+grep -q "captured by the runner" "$report"/result-*-0.stdout || fail "captured standard output"
+if ls "$report"/*.stderr > /dev/null 2>&1; then
+    fail "empty output files are kept"
+fi
+
+# A runner that cannot start the test or leaves malformed outcome data is a harness error.
+expect_status 2 "$work/suite.build" --target-file="$target" --filter=tests.runner::fails \
+    --runner="$work/missing-runner"
+expect_text "ERROR tests.runner::fails (the test program did not start: exit 127)"
+cat > "$work/false-runner.sh" <<'SCRIPT'
+#!/bin/sh
+exit 0
+SCRIPT
+cat > "$work/junk-runner.sh" <<'SCRIPT'
+#!/bin/sh
+for last do :; done
+printf 'junk' > "$last"
+SCRIPT
+chmod +x "$work/false-runner.sh" "$work/junk-runner.sh"
+expect_status 2 "$work/suite.build" --target-file="$target" --filter=tests.runner::fails \
+    --runner="$work/false-runner.sh"
+expect_text "(the test program did not start: exit 0)"
+expect_status 2 "$work/suite.build" --target-file="$target" --filter=tests.runner::fails \
+    --runner="$work/junk-runner.sh"
+expect_text "ERROR tests.runner::fails (the outcome data does not start with this test)"
+
+if [ -z "$runner" ]; then
+    # A timeout stops the whole process group, including descendants that ignore SIGTERM.
+    cat > "$work/background-runner.sh" <<'SCRIPT'
+#!/bin/sh
+trap '' TERM
+"$@" &
+echo $! > "$CCX_TEST_PID"
+wait
+SCRIPT
+    chmod +x "$work/background-runner.sh"
+    status=0
+    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" \
+        --filter=tests.runner::loops --timeout-ms=2000 --runner="$work/background-runner.sh" > /dev/null || status=$?
+    [ "$status" -eq 1 ] || fail "timeout with a background runner returned $status"
+    sleep 1
+    if alive "$(cat "$work/pid")"; then
+        kill -9 "$(cat "$work/pid")"
+        fail "a timed-out test outlived its process group"
+    fi
+
+    # Terminating ccx test also stops the running test.
+    rm -f "$work/pid"
+    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" \
+        --filter=tests.runner::loops --timeout-ms=60000 --runner="$work/background-runner.sh" > /dev/null &
+    driver=$!
+    tries=0
+    while [ ! -s "$work/pid" ] && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    sleep 0.2
+    kill -TERM "$driver"
+    status=0
+    { wait "$driver" || status=$?; } 2>/dev/null
+    [ "$status" -eq 143 ] || fail "terminated ccx test returned $status"
+    sleep 1
+    if alive "$(cat "$work/pid")"; then
+        kill -9 "$(cat "$work/pid")"
+        fail "a test outlived the terminated ccx test"
+    fi
+
+    # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash.
+    expect_run 0 "$work/suite.build" --mutate --timeout-ms=2000 --min-mutation-score=100 \
+        --filter='tests.runner::mutant_*'
+    expect_text "by tests.runner::mutant_hangs (timeout)"
+    expect_text "by tests.runner::mutant_crashes (signal "
+    expect_text "by tests.runner::mutant_exits (exit 1)"
+    expect_text "Mutation score: 100% (3 killed, 0 survived, 0 uncovered, 0 errors)"
+fi
+
+result=$(run_tests "$work/suite.build" --filter=tests.runner::detects_mutations --mutate)
 case "$result" in
     *"Mutation score: 33% (1 killed, 1 survived, 1 uncovered, 0 errors)"*) ;;
-    *) printf '%s\n' "$result" >&2; exit 1 ;;
+    *) fail "detects_mutations score" ;;
 esac
-status=0
-run_tests "$work/suite.build" --filter=detects_mutations --mutate --min-mutation-score=34 > /dev/null || status=$?
-test "$status" -eq 1
-run_tests "$work/suite.build" --filter=detects_control_mutations --mutate --min-mutation-score=100
+expect_text "tests.runner::add add.wrap.i32 -> sub.wrap.i32 by tests.runner::detects_mutations (assertion at "
+reject_text "ccx.module."
+first=$result
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+log=$(cat "$report/mutation.log")
+for line in "Manifest: $work/suite.build" "Target: " "Filter: tests.runner::detects_mutations" \
+    "Selected tests: 1 of " "  tests.runner::detects_mutations" \
+    "    #mutate[tests.runner::add, arithmetic] at $work/suite.ccx:" \
+    "    #mutate[tests.runner::below, comparison] at " "Batch 1 of 1: 3 mutants in suite" \
+    "by tests.runner::detects_mutations (assertion at $work/suite.ccx:" "Time: baseline "; do
+    case "$log" in
+        *"$line"*) ;;
+        *) result=$log; fail "mutation.log lacks: $line" ;;
+    esac
+done
+case "$log" in
+    *ccx.module.*) result=$log; fail "mutation.log shows mangled names" ;;
+esac
+
+# Apart from the run directory and timings, the output and report repeat exactly.
+result=$(run_tests "$work/suite.build" --filter=tests.runner::detects_mutations --mutate)
+[ "$(printf '%s\n' "$first" | sed 1d)" = "$(printf '%s\n' "$result" | sed 1d)" ] || fail "mutation output changed"
+second=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+untimed() {
+    sed -e 's/ \[[0-9]* ms\]$//' -e 's/^Time: .*//' "$1"
+}
+[ "$(untimed "$report/mutation.log")" = "$(untimed "$second/mutation.log")" ] || fail "mutation.log changed"
+
+expect_run 1 "$work/suite.build" --filter=tests.runner::detects_mutations --mutate --min-mutation-score=34
+expect_text "Mutation score: 33%"
+run_tests "$work/suite.build" --filter=tests.runner::detects_control_mutations --mutate --min-mutation-score=100
+
+# #mutate scopes are checked by plain runs as well as by --mutate.
+for scope in unknown_function bytes::unknown; do
+    cat > "$work/scope.ccx" <<SOURCE
+module tests.scope;
+import runtime.bytes as bytes;
+
+#test
+#mutate[$scope]
+void scoped(void) {
+    assert(1);
+}
+SOURCE
+    cat > "$work/scope.build" <<MANIFEST
+module tests.scope $work/scope.ccx
+module runtime.bytes runtime/bytes.ccx
+test tests.scope
+MANIFEST
+    for mode in plain --mutate; do
+        if [ "$mode" = plain ]; then
+            expect_run 2 "$work/scope.build"
+        else
+            expect_run 2 "$work/scope.build" --mutate
+        fi
+        expect_text "$work/scope.ccx:5:1: mutation target"
+    done
+done
+
+# A test-root module reserves assert for the assertion statement.
+cat > "$work/reserved.ccx" <<'SOURCE'
+module tests.reserved;
+
+static int assert(int value) {
+    return value;
+}
+
+#test
+void shadowed(void) {
+    assert(0);
+}
+SOURCE
+printf 'module tests.reserved %s/reserved.ccx\ntest tests.reserved\n' "$work" > "$work/reserved.build"
+expect_run 2 "$work/reserved.build"
+expect_text "reserved.ccx:3:12: assert is reserved in a native test root module"
 
 {
     printf '%s\n' 'static int many_sites(int value) {'
@@ -154,9 +499,9 @@ run_tests "$work/suite.build" --filter=detects_control_mutations --mutate --min-
     printf '%s\n' '    return value;' '}' '#test' '#mutate[many_sites, arithmetic]' \
         'void fits_multiple_batches(void) { assert(many_sites(0) == 90); }'
 } >> "$work/suite.ccx"
-result=$(run_tests "$work/suite.build" --filter=fits_multiple_batches --mutate --min-mutation-score=100)
+result=$(run_tests "$work/suite.build" --filter=tests.runner::fits_multiple_batches --mutate --min-mutation-score=100)
 case "$result" in
     *"Mutation binaries: 2"*"Mutation score: 100% (90 killed, 0 survived, 0 uncovered, 0 errors)"*) ;;
-    *) printf '%s\n' "$result" >&2; exit 1 ;;
+    *) fail "split mutation batches" ;;
 esac
 prune_reports build/test 'run-*'

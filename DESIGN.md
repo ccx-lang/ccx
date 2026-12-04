@@ -283,7 +283,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit.ccx)
 
-提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。
+提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。`ccx test` 在超时或被中断时结束运行器所在的整个进程组。运行器若经 `docker run` 启动程序，结束 Docker 客户端不会停止容器，挂起的测试会留在容器中，需用 `docker ps` 检查并清理。
 
 ```sh
 make quality
@@ -300,7 +300,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | 检查 | 通过条件 |
 | --- | --- |
 | CCX 单元测试 | 词法、指令编码边界、数据段对齐、IR 模型、指令覆盖和 SHA-256 测试通过。 |
-| CCX 原生单测与 IR 变异 | 运行字节操作和词法分析的原生单测。用字节操作及专用回归验证模块范围变异、进程隔离、超时，以及检出、存活和未到达的区分。对拍单批与拆批结果，并验证容量不足时自动拆批。[运行方式](LANGUAGE.md#原生单元测试) · [实现计划](TESTING_PLAN.md) |
+| CCX 原生单测与 IR 变异 | 运行字节操作和词法分析的原生单测，包括经 `abi::fail` 退出的 `#test[exit=1]`。用字节操作及专用回归验证模块范围变异、进程隔离、超时，以及检出、存活和未到达的区分。检查断言、超时、信号、退出状态和提前退出的分类，辅助函数中的断言，全名筛选，输出文件，超时与中断时的进程组清理，运行器无法启动或结果记录损坏时的框架错误，以及命令状态 0、1、2。挂起、崩溃和退出的变异计为带原因的检出。对拍单批与拆批结果，并验证容量不足时自动拆批。[运行方式](LANGUAGE.md#原生单元测试) · [实现计划](TESTING_PLAN.md) |
 | IR 指令回归 | 手写 IR 用例包含当前 15 类操作、整数转换及三个目标包的 `i32`/`i64` 二元算术和位运算。编译为各目标的 ELF 后检查执行结果，另核对 `unreachable` 的陷阱编码和指针操作的非法类型诊断。 |
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
 | C 结构体布局 | 分别以 Clang 和本编译器针对 RV64、AArch64、x86-64 编译同一份普通 C 声明，比较大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。在本编译器的模块版本中加入成员函数，再与同一份 Clang 结果比较。 |

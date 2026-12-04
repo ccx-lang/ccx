@@ -20,6 +20,14 @@ enum {
     MAX_INPUT_SIZE = 16 * 1024 * 1024, CLOCK_MONOTONIC = 1
 };
 
+/* Status for fail(). The test command keeps 1 for failing tests and reports its own errors with 2. */
+static int failure_status = 1;
+
+extern "C" void host_failure_status(int status)
+{
+    failure_status = status;
+}
+
 /* The linker emits the implementation from the target package. */
 extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
 extern "C" unsigned long host_monotonic_ns(void);
@@ -87,7 +95,7 @@ _Noreturn extern "C" void fail(Location loc, const char *message, const char *de
     }
     diagnostic("\n");
     for (;;)
-        syscall3(linux::SYS_EXIT, 1, 0, 0);
+        syscall3(linux::SYS_EXIT, failure_status, 0, 0);
 }
 
 static void release(Allocation *allocation)
@@ -352,9 +360,61 @@ extern "C" void host_test_message(const char *text, size_t length)
     write_all(1, text, length);
 }
 
-static _Noreturn void exec_test(char **arguments, char **environment)
+enum {
+    OPEN_CLOSE_ON_EXEC = 0x80000, WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_KILL = 9,
+    SIGNAL_TERMINATE = 15, SIGNAL_IGNORE = 1, SIGNAL_RESTORER = 0x04000000, TEST_POLL_NS = 1000000,
+    TEST_GRACE_NS = 500000000
+};
+
+static long active_test_group;
+
+/* A test runs in its own process group, which terminal signals do not reach. Kill it and stop
+   the driver with status 128 + signal. The handler never returns, so the restorer that x86-64
+   requires is never used. */
+static void interrupt_test(int number)
+{
+    if (active_test_group > 0)
+        syscall3(linux::SYS_KILL, -active_test_group, SIGNAL_KILL, 0);
+    for (;;)
+        syscall3(linux::SYS_EXIT, 128 + number, 0, 0);
+}
+
+/* The action is handler, flags, restorer and mask. RISC-V has no restorer field and reads the
+   third word as its mask, which only blocks signals while the handler exits. */
+static void watch_interrupts(void)
+{
+    static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_TERMINATE};
+    static int watching;
+    unsigned long action[4], previous[4];
+    unsigned i;
+    if (watching)
+        return;
+    watching = 1;
+    action[0] = (unsigned long)interrupt_test;
+    action[1] = SIGNAL_RESTORER;
+    action[2] = (unsigned long)interrupt_test;
+    action[3] = 0;
+    for (i = 0; i < sizeof numbers / sizeof numbers[0]; ++i) {
+        previous[0] = SIGNAL_IGNORE;
+        __ccx_syscall6(numbers[i], 0, (long)previous, 8, 0, 0, linux::SYS_RT_SIGACTION);
+        if (previous[0] != SIGNAL_IGNORE)
+            __ccx_syscall6(numbers[i], (long)action, 0, 8, 0, 0, linux::SYS_RT_SIGACTION);
+    }
+}
+
+/* Runs in the forked child: start a process group for the test and its descendants, take input
+   from /dev/null and send output to the files the parent opened, then execute the program. */
+static _Noreturn void exec_test(char **arguments, char **environment, long output, long errors)
 {
     const char *file = arguments[0], *end = file;
+    long input = open_file("/dev/null", OPEN_CLOSE_ON_EXEC, 0);
+    syscall3(linux::SYS_SETPGID, 0, 0, 0);
+    if (input >= 0)
+        syscall3(linux::SYS_DUP3, input, 0, 0);
+    if (output >= 0)
+        syscall3(linux::SYS_DUP3, output, 1, 0);
+    if (errors >= 0)
+        syscall3(linux::SYS_DUP3, errors, 2, 0);
     while (*end && *end != '/')
         ++end;
     if (*end) {
@@ -385,32 +445,96 @@ static _Noreturn void exec_test(char **arguments, char **environment)
                 break;
         }
     }
+    diagnostic("ccx test: cannot execute ");
+    diagnostic(file);
+    diagnostic("\n");
     syscall3(linux::SYS_EXIT, 127, 0, 0);
     for (;;) {}
 }
 
-extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms)
+static void pause_test_poll(void)
 {
-    const long delay[2] = {0, 1000000};
-    unsigned long deadline = host_monotonic_ns() + (unsigned long)timeout_ms * 1000000;
-    long result, pid = __ccx_syscall6(17, 0, 0, 0, 0, 0, linux::SYS_CLONE);
-    int status;
-    if (pid < 0)
-        return -1;
-    if (!pid)
-        exec_test(arguments, environment);
+    const long delay[2] = {0, TEST_POLL_NS};
+    syscall3(linux::SYS_NANOSLEEP, (long)delay, 0, 0);
+}
+
+/* Ask the whole process group to stop, give it a short grace period, then kill what remains.
+   Reaping by group also collects orphaned descendants when this process is their reaper. */
+static void stop_test_group(long pid, int *status)
+{
+    unsigned long deadline = host_monotonic_ns() + TEST_GRACE_NS;
+    int reaped = 0, other;
+    syscall3(linux::SYS_KILL, -pid, SIGNAL_TERMINATE, 0);
     for (;;) {
-        result = syscall3(linux::SYS_WAIT4, pid, (long)&status, 1);
-        if (result == pid)
-            return status;
-        if (result < 0 && result != -ERROR_INTERRUPTED)
-            return -1;
-        if (host_monotonic_ns() >= deadline) {
-            syscall3(linux::SYS_KILL, pid, 9, 0);
-            while (syscall3(linux::SYS_WAIT4, pid, (long)&status, 0) == -ERROR_INTERRUPTED)
-                continue;
-            return -2;
+        long result = syscall3(linux::SYS_WAIT4, -pid, (long)&other, WAIT_NO_HANG);
+        if (result == pid) {
+            *status = other;
+            reaped = 1;
         }
-        syscall3(linux::SYS_NANOSLEEP, (long)delay, 0, 0);
+        if (result > 0)
+            continue;
+        if (reaped && syscall3(linux::SYS_KILL, -pid, 0, 0) < 0)
+            break;
+        if (host_monotonic_ns() >= deadline)
+            break;
+        pause_test_poll();
     }
+    syscall3(linux::SYS_KILL, -pid, SIGNAL_KILL, 0);
+    while (!reaped) {
+        long result = syscall3(linux::SYS_WAIT4, pid, (long)status, 0);
+        reaped = result == pid || result != -ERROR_INTERRUPTED;
+    }
+}
+
+static long open_test_output(const char *path)
+{
+    return path ? open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE | OPEN_CLOSE_ON_EXEC, 0666) : -1;
+}
+
+/* Close an output file and remove it when the test wrote nothing. */
+static void close_test_output(long fd, const char *path)
+{
+    if (fd < 0)
+        return;
+    if (!syscall3(linux::SYS_LSEEK, fd, 0, SEEK_END))
+        syscall3(linux::SYS_UNLINKAT, AT_CURRENT_DIRECTORY, (long)path, 0);
+    syscall3(linux::SYS_CLOSE, fd, 0, 0);
+}
+
+/* Returns the wait status, -1 when the test could not be started or -2 after a timeout. */
+extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms,
+                             const char *output_path, const char *error_path)
+{
+    unsigned long deadline = host_monotonic_ns() + (unsigned long)timeout_ms * 1000000;
+    long output = open_test_output(output_path), errors = open_test_output(error_path);
+    long result, pid = -1;
+    int status = -1;
+    watch_interrupts();
+    if ((!output_path || output >= 0) && (!error_path || errors >= 0))
+        pid = __ccx_syscall6(17, 0, 0, 0, 0, 0, linux::SYS_CLONE);
+    if (!pid)
+        exec_test(arguments, environment, output, errors);
+    if (pid > 0) {
+        syscall3(linux::SYS_SETPGID, pid, pid, 0);
+        active_test_group = pid;
+        for (;;) {
+            result = syscall3(linux::SYS_WAIT4, pid, (long)&status, WAIT_NO_HANG);
+            if (result == pid)
+                break;
+            if (result < 0 && result != -ERROR_INTERRUPTED) {
+                status = -1;
+                break;
+            }
+            if (host_monotonic_ns() >= deadline) {
+                stop_test_group(pid, &status);
+                status = -2;
+                break;
+            }
+            pause_test_poll();
+        }
+        active_test_group = 0;
+    }
+    close_test_output(output, output_path);
+    close_test_output(errors, error_path);
+    return status;
 }

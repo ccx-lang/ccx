@@ -112,7 +112,7 @@ typedef struct Frontend {
     types::TestSuite *tests;
     unsigned coverage_functions[2];
     unsigned unit_index;
-    int exporting, host_c, in_test;
+    int exporting, host_c;
     unsigned host_static_edits[types::MAX_FUNCS];
     const types::SourceModule *function_exports[types::MAX_FUNCS];
     const types::SourceModule *global_exports[types::MAX_GLOBALS];
@@ -690,6 +690,14 @@ static CType array_suffix(Frontend *c, CType base)
     return base;
 }
 
+/* Every function of a test-root module accepts the assert statement, so its modules cannot also
+   declare assert as a name. */
+static void check_test_name(Frontend *c, const char *id, source::Location loc)
+{
+    if (c->unit && c->unit->test_root && !abi::strcmp(id, "assert"))
+        abi::fail(loc, "assert is reserved in a native test root module", id);
+}
+
 static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required,
                               const char **name_start)
 {
@@ -703,6 +711,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
         if (required || identifier(p->text)) {
             if (name_start)
                 *name_start = p->token_start;
+            check_test_name(c, p->text, p->loc);
             abi::name(p, id);
         }
         abi::expect(p, ")");
@@ -714,6 +723,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
     if (required || identifier(p->text)) {
         if (name_start)
             *name_start = p->token_start;
+        check_test_name(c, p->text, p->loc);
         abi::name(p, id);
     }
     return array_suffix(c, t);
@@ -869,6 +879,7 @@ static CType enum_type(Frontend *c, int file_scope)
             char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
             Local *enumerator;
             loc = p->loc;
+            check_test_name(c, p->text, loc);
             abi::name(p, id);
             scoped_symbol(symbol, c->unit, id, loc);
             if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
@@ -3132,18 +3143,19 @@ static void switch_statement(Frontend *c, source::Location loc)
     c->enter_block((unsigned)done);
 }
 
+/*
+ * assert(condition); in any function of a test-root module. A native test build reports the
+ * assertion and ends the test process through the test runtime. Other builds keep the check
+ * and stop the program with a trap.
+ */
 static void test_assertion(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
     types::TestSuite *suite = c->tests;
-    unsigned id = suite->assertion_count++;
     unsigned success, failure;
     const char *begin;
     types::size_t length;
-    types::TestAssertion *site;
-    types::Operation *op;
-    Prototype signature = {0};
     Expr condition;
     abi::expect(p, "assert");
     abi::expect(p, "(");
@@ -3152,30 +3164,36 @@ static void test_assertion(Frontend *c)
     length = (types::size_t)(p->token_start - begin);
     abi::expect(p, ")");
     abi::expect(p, ";");
-    if (id == suite->assertion_capacity) {
-        suite->assertion_capacity = id ? 2 * id : 16;
-        suite->assertions = abi::host_resize(suite->assertions,
-                            suite->assertion_capacity * sizeof *suite->assertions);
-    }
-    site = &suite->assertions[id];
-    site->loc = loc;
-    site->expression = abi::host_resize(0, length + 1);
-    abi::memcpy(site->expression, begin, length);
-    site->expression[length] = 0;
-    signature.result = scalar(c, C_VOID);
-    signature.argc = 1;
-    signature.args[0] = scalar(c, C_INT);
-    add_function(c, loc, "__ccx_test_failure", &signature);
     success = c->new_block(loc);
     failure = c->new_block(loc);
     c->branch(condition, success, failure, loc, 0);
     c->enter_block(failure);
-    op = c->append(loc, types::CALL);
-    abi::strcpy(op->name, "__ccx_test_failure");
-    op->type = types::VOID;
-    op->argc = 1;
-    op->args[0] = integer(loc, id + 1);
-    c->append(loc, types::RET);
+    if (suite) {
+        unsigned id = suite->assertion_count++;
+        types::TestAssertion *site;
+        types::Operation *op;
+        Prototype signature = {0};
+        if (id == suite->assertion_capacity) {
+            suite->assertion_capacity = id ? 2 * id : 16;
+            suite->assertions = abi::host_resize(suite->assertions,
+                                suite->assertion_capacity * sizeof *suite->assertions);
+        }
+        site = &suite->assertions[id];
+        site->loc = loc;
+        site->expression = abi::host_resize(0, length + 1);
+        abi::memcpy(site->expression, begin, length);
+        site->expression[length] = 0;
+        signature.result = scalar(c, C_VOID);
+        signature.argc = 1;
+        signature.args[0] = scalar(c, C_INT);
+        add_function(c, loc, "__ccx_test_failure", &signature);
+        op = c->append(loc, types::CALL);
+        abi::strcpy(op->name, "__ccx_test_failure");
+        op->type = types::VOID;
+        op->argc = 1;
+        op->args[0] = integer(loc, id + 1);
+    }
+    c->append(loc, types::UNREACHABLE);
     c->end_block();
     c->enter_block(success);
 }
@@ -3186,7 +3204,7 @@ static void statement_body(Frontend *c)
     source::Location loc = p->loc;
     if (c->coverage && !is(c, "{") && !is(c, ";") && !is(c, "case") && !is(c, "default") && !label_ahead(p))
         c->coverage_line(loc);
-    if (c->in_test && is(c, "assert")) {
+    if (c->unit && c->unit->test_root && is(c, "assert")) {
         test_assertion(c);
     } else if (is(c, "{")) {
         compound(c, c->local_count);
@@ -3783,7 +3801,7 @@ static void test_mutation(Frontend *c)
         const types::SourceModule *unit = owner ? owner : c->unit;
         selection.owner = foreign_name(c, unit, id) ? 0 : unit;
         function_symbol(c, selection.symbol, unit, id, selection.loc);
-        if (owner && suite && suite->mutate) {
+        if (owner && suite) {
             int function = abi::ir_function(c->module, selection.symbol);
             if (function < 0 || !accessible_symbol(c, owner, id, c->function_exports[function] == owner))
                 abi::fail(selection.loc, "mutation target must be an exported function", id);
@@ -3800,7 +3818,8 @@ static void test_mutation(Frontend *c)
         abi::fail(selection.loc, "#mutate must occupy its own line", 0);
     if (!selection.groups)
         selection.groups = types::MUT_ARITHMETIC | types::MUT_COMPARISON | types::MUT_BITWISE;
-    if (suite && suite->mutate && c->unit->test_root) {
+    /* Both test modes keep the scopes, so plain runs check them the same way as --mutate. */
+    if (suite && c->unit->test_root) {
         selection.test = suite->count;
         suite->selections = abi::host_resize(suite->selections,
                             (suite->selection_count + 1) * sizeof *suite->selections);
@@ -3817,6 +3836,7 @@ static void test_definition(Frontend *c)
     Declarator decl;
     types::TestCase *test;
     unsigned i, id;
+    int expect_exit = 0, exit_status = 0;
     const char *start = p->token_start;
     const char *line = start - (loc.column - 1);
     for (; line != start; ++line)
@@ -3826,6 +3846,24 @@ static void test_definition(Frontend *c)
     if (p->loc.line != loc.line)
         abi::fail(loc, "#test must occupy its own line", 0);
     abi::expect(p, "test");
+    if (p->loc.line == loc.line && abi::take(p, "[")) {
+        /* #test[exit=N]: the test passes when its process exits with status N before returning. */
+        char option[types::NAME_SIZE];
+        source::Location at = p->loc;
+        types::int64_t status;
+        abi::name(p, option);
+        if (abi::strcmp(option, "exit"))
+            abi::fail(at, "unknown test option", option);
+        abi::expect(p, "=");
+        status = constant_expression(c).value.integer;
+        if (status < 0 || status > 255)
+            abi::fail(at, "test exit status must be from 0 to 255", 0);
+        expect_exit = 1;
+        exit_status = (int)status;
+        if (p->loc.line != loc.line)
+            abi::fail(loc, "#test must occupy its own line", 0);
+        abi::expect(p, "]");
+    }
     if (p->loc.line == loc.line)
         abi::fail(loc, "#test must occupy its own line", 0);
     while (is(c, "#"))
@@ -3854,13 +3892,13 @@ static void test_definition(Frontend *c)
     abi::strcpy(test->name, full);
     abi::strcpy(test->symbol, "__ccx_test_");
     abi::strcat(test->symbol, suffix);
+    test->expect_exit = expect_exit;
+    test->exit_status = exit_status;
     abi::memset(&decl, 0, sizeof decl);
     decl.type.result = scalar(c, C_VOID);
     id = (unsigned)add_function(c, loc, test->symbol, &decl.type);
     c->unit->defines_symbols = 1;
-    c->in_test = 1;
     definition(c, id, &decl, loc);
-    c->in_test = 0;
 }
 
 static void external(Frontend *c)

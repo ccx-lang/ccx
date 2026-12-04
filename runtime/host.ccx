@@ -42,6 +42,14 @@ static void diagnostic_number(unsigned value)
     host_platform_stderr(begin, (size_t)(end - begin));
 }
 
+/* Status for fail(). The test command keeps 1 for failing tests and reports its own errors with 2. */
+static int failure_status = 1;
+
+extern "C" void host_failure_status(int status)
+{
+    failure_status = status;
+}
+
 _Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
 {
     if (loc.path) {
@@ -62,7 +70,7 @@ _Noreturn extern "C" void fail(Location loc, const char *message, const char *de
         diagnostic(detail);
     }
     diagnostic("\n");
-    exit(1);
+    exit(failure_status);
 }
 
 extern "C" int host_has_fast_memcpy(void)

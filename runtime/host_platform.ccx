@@ -21,6 +21,13 @@ extern "C" int fork(void);
 extern "C" int execvp(const char *file, char *const *arguments);
 extern "C" int waitpid(int pid, int *status, int options);
 extern "C" int kill(int pid, int signal);
+extern "C" int setpgid(int pid, int group);
+extern "C" int dup2(int from, int to);
+extern "C" int fileno(HostStream *stream);
+extern "C" int close(int fd);
+extern "C" int unlink(const char *path);
+extern "C" void *signal(int number, void (*handler)(int));
+extern "C" int raise(int number);
 extern "C" int nanosleep(const HostTimespec *request, HostTimespec *remaining);
 extern "C" _Noreturn void _exit(int status);
 extern "C" char *mkdtemp(char *path);
@@ -99,30 +106,138 @@ extern "C" void host_test_directory(char *path)
         abi::fail((source::Location){0}, "cannot create test directory", path);
 }
 
-extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms)
+enum {
+    WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_KILL = 9, SIGNAL_TERMINATE = 15,
+    TEST_GRACE_NS = 500000000
+};
+
+static int active_test_group;
+
+/* A test runs in its own process group, which terminal signals do not reach. Kill it before
+   the driver itself stops with the default action of the signal. */
+static void interrupt_test(int number)
+{
+    if (active_test_group > 0)
+        kill(-active_test_group, SIGNAL_KILL);
+    signal(number, 0);
+    raise(number);
+}
+
+static void watch_interrupts(void)
+{
+    static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_TERMINATE};
+    static int watching;
+    unsigned i;
+    if (watching)
+        return;
+    watching = 1;
+    for (i = 0; i < sizeof numbers / sizeof numbers[0]; ++i)
+        if (signal(numbers[i], interrupt_test) == (void *)1)
+            signal(numbers[i], (void (*)(int))1);
+}
+
+static void pause_test_poll(void)
 {
     const HostTimespec delay = {0, 1000000};
-    types::uint64_t deadline = host_monotonic_ns() + (types::uint64_t)timeout_ms * 1000000;
-    int status, result, pid = fork();
-    (void)environment;
-    if (pid < 0)
-        return -1;
-    if (!pid) {
-        execvp(arguments[0], arguments);
-        _exit(127);
+    nanosleep(&delay, 0);
+}
+
+/* Redirect DESCRIPTOR to STREAM in the forked child and drop the stream's own descriptor. */
+static void redirect(HostStream *stream, int descriptor)
+{
+    if (stream && fileno(stream) != descriptor) {
+        dup2(fileno(stream), descriptor);
+        close(fileno(stream));
     }
+}
+
+/* Runs in the forked child: start a process group for the test and its descendants, take input
+   from /dev/null and send output to the files the parent opened, then execute the program. */
+static _Noreturn void exec_test(char **arguments, HostStream *output, HostStream *errors)
+{
+    const char message[] = "ccx test: cannot execute ";
+    setpgid(0, 0);
+    redirect(fopen("/dev/null", "r"), 0);
+    redirect(output, 1);
+    redirect(errors, 2);
+    execvp(arguments[0], arguments);
+    write_message(2, message, sizeof message - 1);
+    write_message(2, arguments[0], abi::strlen(arguments[0]));
+    write_message(2, "\n", 1);
+    _exit(127);
+}
+
+/* Ask the whole process group to stop, give it a short grace period, then kill what remains.
+   Reaping by group also collects orphaned descendants when this process is their reaper. */
+static void stop_test_group(int pid, int *status)
+{
+    types::uint64_t deadline = host_monotonic_ns() + TEST_GRACE_NS;
+    int reaped = 0, other;
+    kill(-pid, SIGNAL_TERMINATE);
     for (;;) {
-        result = waitpid(pid, &status, 1);
-        if (result == pid)
-            return status;
-        if (result < 0 && host_platform_error() != INTERRUPTED)
-            return -1;
-        if (host_monotonic_ns() >= deadline) {
-            kill(pid, 9);
-            while (waitpid(pid, &status, 0) < 0 && host_platform_error() == INTERRUPTED)
-                continue;
-            return -2;
+        int result = waitpid(-pid, &other, WAIT_NO_HANG);
+        if (result == pid) {
+            *status = other;
+            reaped = 1;
         }
-        nanosleep(&delay, 0);
+        if (result > 0)
+            continue;
+        if (reaped && kill(-pid, 0) < 0)
+            break;
+        if (host_monotonic_ns() >= deadline)
+            break;
+        pause_test_poll();
     }
+    kill(-pid, SIGNAL_KILL);
+    while (!reaped && waitpid(pid, status, 0) < 0 && host_platform_error() == INTERRUPTED)
+        continue;
+}
+
+/* Close an output file and remove it when the test wrote nothing. */
+static void close_test_output(HostStream *stream, const char *path)
+{
+    if (!stream)
+        return;
+    if (!host_platform_input_length(stream))
+        unlink(path);
+    fclose(stream);
+}
+
+/* Returns the wait status, -1 when the test could not be started or -2 after a timeout. */
+extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms,
+                             const char *output_path, const char *error_path)
+{
+    types::uint64_t deadline = host_monotonic_ns() + (types::uint64_t)timeout_ms * 1000000;
+    HostStream *output = output_path ? fopen(output_path, "w") : 0;
+    HostStream *errors = error_path ? fopen(error_path, "w") : 0;
+    int status = -1, result, pid = -1;
+    (void)environment;
+    watch_interrupts();
+    if ((!output_path || output) && (!error_path || errors))
+        pid = fork();
+    if (!pid)
+        exec_test(arguments, output, errors);
+    if (pid > 0) {
+        setpgid(pid, pid);
+        active_test_group = pid;
+        for (;;) {
+            result = waitpid(pid, &status, WAIT_NO_HANG);
+            if (result == pid)
+                break;
+            if (result < 0 && host_platform_error() != INTERRUPTED) {
+                status = -1;
+                break;
+            }
+            if (host_monotonic_ns() >= deadline) {
+                stop_test_group(pid, &status);
+                status = -2;
+                break;
+            }
+            pause_test_poll();
+        }
+        active_test_group = 0;
+    }
+    close_test_output(output, output_path);
+    close_test_output(errors, error_path);
+    return status;
 }

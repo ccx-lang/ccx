@@ -53,11 +53,14 @@ void host_test_directory(char *path)
     abort();
 }
 
-int host_run_test(char **arguments, char **environment, unsigned timeout_ms)
+int host_run_test(char **arguments, char **environment, unsigned timeout_ms, const char *output_path,
+                  const char *error_path)
 {
     (void)arguments;
     (void)environment;
     (void)timeout_ms;
+    (void)output_path;
+    (void)error_path;
     abort();
 }
 

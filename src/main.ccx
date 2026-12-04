@@ -66,11 +66,14 @@ static int set_optimization(const char *option, types::Optimization *strategy, i
 
 static int run_test_command(int argc, char **argv)
 {
-    const char usage[] = "ccx test MANIFEST [--list] [--filter=TEXT] [--mutate] [--min-mutation-score=PERCENT] "
+    const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
                          "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--timeout-ms=N]";
     const source::Location loc = {0};
     types::TestOptions options = {0};
     int i, timeout_seen = 0, score_seen = 0;
+    /* Exit 1 means that a test failed or the mutation score is too low. Usage, compilation and
+       harness errors use 2, including the diagnostics that end the command through fail(). */
+    abi::host_failure_status(2);
     options.environment = argv + argc + 1;
     options.timeout_ms = 10000;
     if (argc < 3)

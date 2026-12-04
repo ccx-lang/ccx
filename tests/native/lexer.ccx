@@ -1,6 +1,7 @@
 module tests.lexer;
 
 import ccx.abi as abi;
+import ccx.types as types;
 import test.lexer_unit as checks;
 #config[target.os == "linux"]
 import runtime.linux as linux;
@@ -25,4 +26,23 @@ void parses_literals_tokens_and_locations(void)
         abi::host_test_message("\n", 1);
     }
     assert(error == 0);
+}
+
+/* Lexer errors end the process through abi::fail, which exits with status 1. */
+#test[exit=1]
+void rejects_unterminated_comment(void)
+{
+    types::Parser p;
+    types::CSource source = {0};
+    char text[] = "/* never closed";
+    source.text = text;
+    abi::c_parser_init(&p, "main.c", &source);
+}
+
+#test[exit=1]
+void rejects_out_of_range_integer(void)
+{
+    types::Parser p;
+    abi::parser_init(&p, "lexer", "18446744073709551616");
+    abi::unsigned_number(&p);
 }
