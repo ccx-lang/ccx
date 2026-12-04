@@ -170,7 +170,7 @@ export typedef struct {
     unsigned result;
     unsigned argc;
     unsigned size, alignment;
-    int volatile_access;
+    int volatile_access, source_operation;
     Value callee, destination;
     Byval return_layout;
     Type arg_types[MAX_ARGS];
@@ -363,17 +363,47 @@ export typedef struct {
     char *expression;
 } TestAssertion;
 
+export enum {
+    MUT_ARITHMETIC = 1, MUT_COMPARISON = 2, MUT_BITWISE = 4,
+    MUT_BRANCH = 8, MUT_RETURN = 16
+};
+
+export typedef struct {
+    Location loc;
+    const SourceModule *owner;
+    char symbol[NAME_SIZE];
+    unsigned test, groups;
+} MutationSelection;
+
+export typedef struct {
+    Location loc;
+    unsigned function, operation, site, group;
+    int literal;
+    char symbol[NAME_SIZE], before[NAME_SIZE], after[NAME_SIZE];
+    unsigned char *tests;
+} Mutant;
+
 export typedef struct {
     TestCase *cases;
     TestAssertion *assertions;
+    MutationSelection *selections;
+    Mutant *mutants;
     unsigned count, assertion_count, assertion_capacity;
+    unsigned selection_count, mutant_count, site_count;
+    int mutate;
 } TestSuite;
+
+export typedef struct {
+    TestSuite *suite;
+    const ModuleOwnership *owners;
+    SourceModule *const *modules;
+} MutationInput;
 
 export typedef struct {
     const char *target_path, *filter, *runner;
     char **environment;
-    unsigned timeout_ms;
-    int list;
+    unsigned timeout_ms, min_score;
+    int list, mutate;
 } TestOptions;
 
 export typedef struct {

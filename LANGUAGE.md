@@ -280,3 +280,17 @@ void starts_empty(void) {
 ```
 
 清单用 `test 模块名` 登记测试根，测试构建使用模块源码。用 `ccx test MANIFEST` 编译并运行，`--list` 列出测试，`--filter=TEXT` 按测试全名筛选，`--timeout-ms=N` 设置单个测试时限。`--target-file=FILE` 可覆盖目标描述，交叉执行时可通过 `--runner=PROGRAM` 指定运行器。常规构建跳过测试定义。[仓库原生测试示例](tests/native/bytes.build)
+
+### IR 变异测试
+
+在 `#test` 和测试函数定义之间可写一条或多条 `#mutate[范围]`。范围可以是本模块的函数、以导入别名限定的公开函数，或作为模块范围的 `module 别名`。模块范围包括私有辅助函数。可在范围后用逗号指定算子组，默认启用 `arithmetic`、`comparison` 和 `bitwise`，也可显式选取 `branch` 或 `return`。
+
+```c
+#test
+#mutate[module bytes, comparison]
+void compares_different_bytes(void) {
+    assert(ccx_runtime_memcmp("b", "a", 1) > 0);
+}
+```
+
+`ccx test MANIFEST --mutate` 自动枚举候选并把选择开关编入测试程序。它先执行原逻辑，再以独立进程验证各变异。报告区分检出、存活、未到达和运行错误。`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](tests/native/bytes.ccx) · [变异测试设计](TESTING_PLAN.md)

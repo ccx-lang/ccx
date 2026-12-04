@@ -1254,6 +1254,7 @@ impl Frontend {
             self->coverage_call(loc, &condition);
         }
         op = self->append(loc, types::CBR);
+        op->source_operation = track;
         op->type = lower_type(self, test.type, loc);
         op->args[0] = truth;
         abi::strcpy(op->edges[0].label, self->fn->block[yes].name);
@@ -1962,6 +1963,14 @@ static Expr compute(Frontend *c, types::Kind k, const char *name, CType t,
     return rvalue(k == types::COMPARE ? scalar(c, C_INT) : t, c->result(op, out));
 }
 
+static Expr source_compute(Frontend *c, types::Kind kind, const char *name, CType type,
+                           types::Value a, types::Value b, source::Location loc)
+{
+    Expr result = compute(c, kind, name, type, a, b, loc);
+    c->fn->op[c->fn->operations - 1].source_operation = 1;
+    return result;
+}
+
 static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, source::Location loc)
 {
     CType wide = scalar(c, C_LONG);
@@ -2160,7 +2169,7 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     abi::strcat(opcode, abi::ir_type_name(lower_type(c, t, loc)));
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
-    return compute(c, types::BINARY, opcode, t, a, b, loc);
+    return source_compute(c, types::BINARY, opcode, t, a, b, loc);
 }
 
 static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
@@ -2184,13 +2193,13 @@ static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, s
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
     if (equality)
-        return compute(c, types::COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
+        return source_compute(c, types::COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
     if (!abi::strcmp(symbol, ">") || !abi::strcmp(symbol, "<=")) {
         types::Value saved = a;
         a = b;
         b = saved;
     }
-    answer = compute(c, types::COMPARE, kind(c, t) == C_POINTER || unsigned_type(c, t) ? "lt.u" : "lt.s",
+    answer = source_compute(c, types::COMPARE, kind(c, t) == C_POINTER || unsigned_type(c, t) ? "lt.u" : "lt.s",
                      t, a, b, loc);
     if (symbol[1] == '=')
         answer = compute(c, types::COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
@@ -3025,6 +3034,7 @@ static void statement(Frontend *c)
         if (c->fn->no_return)
             abi::fail(loc, "_Noreturn function cannot return", c->fn->name);
         op = c->append(loc, types::RET);
+        op->source_operation = 1;
         op->args[0] = v;
         c->end_block();
     } else if (abi::take(p, "switch")) {
@@ -3533,6 +3543,63 @@ static void impl_block(Frontend *c)
     abi::host_resize(methods, 0);
 }
 
+static unsigned mutation_group(const char *group, source::Location loc)
+{
+    if (!abi::strcmp(group, "arithmetic")) return types::MUT_ARITHMETIC;
+    if (!abi::strcmp(group, "comparison")) return types::MUT_COMPARISON;
+    if (!abi::strcmp(group, "bitwise")) return types::MUT_BITWISE;
+    if (!abi::strcmp(group, "branch")) return types::MUT_BRANCH;
+    if (!abi::strcmp(group, "return")) return types::MUT_RETURN;
+    abi::fail(loc, "unknown mutation operator group", group);
+}
+
+static void test_mutation(Frontend *c)
+{
+    types::Parser *p = c->p;
+    types::MutationSelection selection = {0};
+    types::TestSuite *suite = c->tests;
+    char id[types::NAME_SIZE];
+    unsigned i;
+    selection.loc = p->loc;
+    abi::expect(p, "#");
+    abi::expect(p, "mutate");
+    abi::expect(p, "[");
+    if (abi::take(p, "module")) {
+        abi::name(p, id);
+        for (i = 0; i < c->unit->import_count; ++i)
+            if (!abi::strcmp(c->unit->imports[i].alias, id))
+                selection.owner = c->unit->imports[i].module;
+        if (!selection.owner || selection.owner->kind != types::MODULE_SOURCE)
+            abi::fail(selection.loc, "mutation target must be an imported source module", id);
+    } else {
+        const types::SourceModule *owner = read_name(c, p, id);
+        selection.owner = owner ? owner : c->unit;
+        function_symbol(c, selection.symbol, selection.owner, id, selection.loc);
+        if (owner && suite && suite->mutate) {
+            int function = abi::ir_function(c->module, selection.symbol);
+            if (function < 0 || c->function_exports[function] != owner)
+                abi::fail(selection.loc, "mutation target must be an exported function", id);
+        }
+    }
+    while (abi::take(p, ",")) {
+        abi::name(p, id);
+        selection.groups |= mutation_group(id, selection.loc);
+    }
+    if (p->loc.line != selection.loc.line)
+        abi::fail(selection.loc, "#mutate must occupy its own line", 0);
+    abi::expect(p, "]");
+    if (p->loc.line == selection.loc.line)
+        abi::fail(selection.loc, "#mutate must occupy its own line", 0);
+    if (!selection.groups)
+        selection.groups = types::MUT_ARITHMETIC | types::MUT_COMPARISON | types::MUT_BITWISE;
+    if (suite && suite->mutate && c->unit->test_root) {
+        selection.test = suite->count;
+        suite->selections = abi::host_resize(suite->selections,
+                            (suite->selection_count + 1) * sizeof *suite->selections);
+        suite->selections[suite->selection_count++] = selection;
+    }
+}
+
 static void test_definition(Frontend *c)
 {
     types::Parser *p = c->p;
@@ -3553,6 +3620,8 @@ static void test_definition(Frontend *c)
     abi::expect(p, "test");
     if (p->loc.line == loc.line)
         abi::fail(loc, "#test must occupy its own line", 0);
+    while (is(c, "#"))
+        test_mutation(c);
     abi::expect(p, "void");
     abi::name(p, test_name);
     abi::expect(p, "(");

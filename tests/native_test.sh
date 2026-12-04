@@ -26,6 +26,7 @@ run_tests() {
 }
 
 run_tests tests/native/bytes.build
+run_tests tests/native/bytes.build --mutate --min-mutation-score=75
 work=$(mktemp -d)
 trap 'rm -f "$work/suite.ccx" "$work/suite.build"; rmdir "$work"' EXIT
 cat > "$work/suite.ccx" <<'SOURCE'
@@ -52,6 +53,46 @@ void fails(void) {
 void loops(void) {
     for (;;) {}
 }
+
+static int add(int a, int b) {
+    return a + b;
+}
+
+static int below(int value) {
+    return value < 7;
+}
+
+static int unused(int value) {
+    return value == 0;
+}
+
+#test
+#mutate[add, arithmetic]
+#mutate[below, comparison]
+#mutate[unused, comparison]
+void detects_mutations(void) {
+    assert(add(7, 5) == 12);
+    assert(below(6));
+}
+
+static int masked(int left, int right) {
+    return left & right;
+}
+
+static int choose(int value) {
+    if (value > 0)
+        return 5;
+    return 9;
+}
+
+#test
+#mutate[masked, bitwise]
+#mutate[choose, branch, return]
+void detects_control_mutations(void) {
+    assert(masked(6, 3) == 2);
+    assert(choose(1) == 5);
+    assert(choose(0) == 9);
+}
 SOURCE
 cat > "$work/suite.build" <<MANIFEST
 module tests.runner $work/suite.ccx
@@ -73,3 +114,13 @@ case "$result" in
     *"loops (timeout)"*) ;;
     *) printf '%s\n' "$result" >&2; exit 1 ;;
 esac
+
+result=$(run_tests "$work/suite.build" --filter=detects_mutations --mutate)
+case "$result" in
+    *"Mutation score: 33% (1 killed, 1 survived, 1 uncovered, 0 errors)"*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
+esac
+status=0
+run_tests "$work/suite.build" --filter=detects_mutations --mutate --min-mutation-score=34 > /dev/null || status=$?
+test "$status" -eq 1
+run_tests "$work/suite.build" --filter=detects_control_mutations --mutate --min-mutation-score=100

@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
-             ("parse", "digest", "ir_write", "target", "ir", "optimize", "code", "elf", "macho", "object", "c", "build"))
+             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "elf", "macho", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")

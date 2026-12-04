@@ -1,0 +1,369 @@
+module ccx.mutate;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+
+static types::Value literal(source::Location loc, int n)
+{
+    types::Value value = {0};
+    value.loc = loc;
+    value.integer = n;
+    return value;
+}
+
+static unsigned replacement(const types::Operation *op, char out[types::NAME_SIZE])
+{
+    static const struct {
+        const char *before, *after;
+        unsigned group;
+    } binary[] = {
+        {"add.wrap.", "sub.wrap.", types::MUT_ARITHMETIC},
+        {"sub.wrap.", "add.wrap.", types::MUT_ARITHMETIC},
+        {"mul.wrap.", "add.wrap.", types::MUT_ARITHMETIC},
+        {"div.s.", "mul.wrap.", types::MUT_ARITHMETIC},
+        {"div.u.", "mul.wrap.", types::MUT_ARITHMETIC},
+        {"and.", "or.", types::MUT_BITWISE},
+        {"or.", "and.", types::MUT_BITWISE},
+        {"xor.", "or.", types::MUT_BITWISE}
+    };
+    unsigned i;
+    if (op->kind == types::COMPARE) {
+        if (!abi::strcmp(op->name, "eq") || !abi::strcmp(op->name, "ne")) {
+            abi::strcpy(out, op->name[0] == 'e' ? "ne" : "eq");
+            return types::MUT_COMPARISON;
+        }
+        if (op->type != types::PTR && !abi::strncmp(op->name, "lt.", 3)) {
+            abi::strcpy(out, "lt-or-equal");
+            return types::MUT_COMPARISON;
+        }
+    }
+    if (op->kind != types::BINARY)
+        return 0;
+    for (i = 0; i < sizeof binary / sizeof binary[0]; ++i)
+        if (!abi::strncmp(op->name, binary[i].before, abi::strlen(binary[i].before))) {
+            abi::strcpy(out, binary[i].after);
+            abi::strcat(out, abi::ir_type_name(op->type));
+            return binary[i].group;
+        }
+    return 0;
+}
+
+static int selects(const types::MutationSelection *selection, const types::Function *f,
+                   const types::SourceModule *owner)
+{
+    return selection->owner == owner &&
+           (!selection->symbol[0] || !abi::strcmp(selection->symbol, f->name));
+}
+
+static int add_candidate(const types::MutationInput *input, const types::Function *f,
+                         unsigned function, unsigned operation, unsigned group,
+                         const char *before, const char *after, int value)
+{
+    types::TestSuite *suite = input->suite;
+    const types::SourceModule *owner = input->modules[input->owners->functions[function] - 1];
+    types::Mutant *item;
+    unsigned i;
+    unsigned char *tests = 0;
+    for (i = 0; i < suite->selection_count; ++i) {
+        const types::MutationSelection *selection = &suite->selections[i];
+        if ((selection->groups & group) && selects(selection, f, owner)) {
+            if (!tests) {
+                tests = abi::host_resize(0, suite->count);
+                abi::memset(tests, 0, suite->count);
+            }
+            tests[selection->test] = 1;
+        }
+    }
+    if (!tests)
+        return 0;
+    suite->mutants = abi::host_resize(suite->mutants, (suite->mutant_count + 1) * sizeof *suite->mutants);
+    item = &suite->mutants[suite->mutant_count++];
+    item->loc = f->op[operation].loc;
+    item->function = function;
+    item->operation = operation;
+    item->site = suite->site_count;
+    item->group = group;
+    item->literal = value;
+    item->tests = tests;
+    abi::strcpy(item->symbol, f->name);
+    abi::strcpy(item->before, before);
+    abi::strcpy(item->after, after);
+    return 1;
+}
+
+static void find_candidates(const types::Module *module, const types::MutationInput *input)
+{
+    types::TestSuite *suite = input->suite;
+    unsigned i, f, o;
+    for (i = 0; i < suite->selection_count; ++i) {
+        const types::MutationSelection *selection = &suite->selections[i];
+        if (selection->symbol[0]) {
+            int which = abi::ir_function(module, selection->symbol);
+            if (which < 0 || module->functions[which].declared || !input->owners->functions[which] ||
+                input->modules[input->owners->functions[which] - 1] != selection->owner)
+                abi::fail(selection->loc, "mutation target has no definition in the selected module", selection->symbol);
+        }
+    }
+    for (f = 0; f < module->count; ++f) {
+        const types::Function *fn = &module->functions[f];
+        if (fn->declared || !input->owners->functions[f] || !abi::strncmp(fn->name, "__ccx_test_", 11))
+            continue;
+        for (o = 0; o < fn->operations; ++o) {
+            const types::Operation *op = &fn->op[o];
+            unsigned before_count = suite->mutant_count;
+            char after[types::NAME_SIZE];
+            unsigned group;
+            if (!op->source_operation)
+                continue;
+            group = replacement(op, after);
+            if (group)
+                add_candidate(input, fn, f, o, group, op->name, after, 0);
+            else if (op->kind == types::CBR && abi::strcmp(op->edges[0].label, op->edges[1].label))
+                add_candidate(input, fn, f, o, types::MUT_BRANCH, "cbr", "swap successors", 0);
+            else if (op->kind == types::RET && (fn->result == types::I32 || fn->result == types::I64)) {
+                if (op->args[0].name[0] || op->args[0].integer)
+                    add_candidate(input, fn, f, o, types::MUT_RETURN, "ret", "ret 0", 0);
+                if (op->args[0].name[0] || op->args[0].integer != 1)
+                    add_candidate(input, fn, f, o, types::MUT_RETURN, "ret", "ret 1", 1);
+            }
+            if (suite->mutant_count != before_count)
+                suite->site_count++;
+        }
+    }
+}
+
+static void numbered(char *out, const char *prefix, unsigned number)
+{
+    char digits[16];
+    unsigned n = 0;
+    abi::strcpy(out, prefix);
+    out += abi::strlen(out);
+    do {
+        digits[n++] = (char)('0' + number % 10);
+        number /= 10;
+    } while (number);
+    while (n)
+        *out++ = digits[--n];
+    *out = 0;
+}
+
+typedef struct Path {
+    types::Function *fn;
+    unsigned block;
+} Path;
+
+impl Path {
+    unsigned new_block(source::Location loc)
+    {
+        unsigned index = self->fn->blocks;
+        types::Block *b = abi::ir_append_block(self->fn, loc);
+        numbered(b->name, "ccx.guard.b", index);
+        return index;
+    }
+
+    void enter(unsigned block)
+    {
+        self->block = block;
+        self->fn->block[block].first = self->fn->operations;
+    }
+
+    void end()
+    {
+        self->fn->block[self->block].end = self->fn->operations;
+    }
+
+    types::Operation *op(source::Location loc, types::Kind kind)
+    {
+        return abi::ir_append(self->fn, loc, kind);
+    }
+
+    types::Value result(types::Operation *op, types::Type type)
+    {
+        types::Value value = {0};
+        value.loc = op->loc;
+        numbered(value.name, "ccx.guard.v", self->fn->definitions);
+        op->result = abi::ir_define(self->fn, value.loc, value.name, type, (int)self->block,
+                                    (int)self->fn->operations - 1);
+        return value;
+    }
+
+    types::Value compare(source::Location loc, types::Type type, const char *name,
+                         types::Value a, types::Value b)
+    {
+        types::Operation *op = self->op(loc, types::COMPARE);
+        op->type = type;
+        abi::strcpy(op->name, name);
+        op->args[0] = a;
+        op->args[1] = b;
+        return self->result(op, types::I32);
+    }
+
+    void condition(source::Location loc, types::Value value, unsigned yes, unsigned no)
+    {
+        types::Operation *op = self->op(loc, types::CBR);
+        op->type = types::I32;
+        op->args[0] = value;
+        abi::strcpy(op->edges[0].label, self->fn->block[yes].name);
+        abi::strcpy(op->edges[1].label, self->fn->block[no].name);
+        self->end();
+    }
+
+    void merge_result(source::Location loc, unsigned join, types::Value value)
+    {
+        types::Operation *op = self->op(loc, types::BR);
+        abi::strcpy(op->edges[0].label, self->fn->block[join].name);
+        op->edges[0].argc = 1;
+        op->edges[0].args[0] = value;
+        self->end();
+    }
+
+    types::Value active(source::Location loc, unsigned site)
+    {
+        types::Operation *op = self->op(loc, types::CALL);
+        op->type = types::VOID;
+        abi::strcpy(op->name, "__ccx_test_hit");
+        op->argc = 1;
+        op->args[0] = literal(loc, (int)site);
+
+        op = self->op(loc, types::ADDRESS);
+        op->type = types::PTR;
+        abi::strcpy(op->name, "__ccx_test_active");
+        types::Value address = self->result(op, types::PTR);
+        op = self->op(loc, types::LOAD);
+        op->type = types::I32;
+        op->alignment = 4;
+        op->args[0] = address;
+        return self->result(op, types::I32);
+    }
+
+    void alternative(const types::Operation *original, const types::Mutant *mutant, int definition, unsigned join)
+    {
+        source::Location loc = original->loc;
+        types::Operation *op = self->op(loc, original->kind);
+        *op = *original;
+        if (mutant && mutant->group == types::MUT_BRANCH) {
+            op->edges[0] = original->edges[1];
+            op->edges[1] = original->edges[0];
+        } else if (mutant && mutant->group == types::MUT_RETURN) {
+            op->args[0] = literal(loc, mutant->literal);
+        } else if (mutant && !abi::strcmp(mutant->after, "lt-or-equal")) {
+            op->args[0] = original->args[1];
+            op->args[1] = original->args[0];
+            types::Value reversed = self->result(op, types::I32);
+            types::Value inclusive = self->compare(loc, types::I32, "eq", reversed, literal(loc, 0));
+            self->merge_result(loc, join, inclusive);
+            return;
+        } else if (mutant) {
+            abi::strcpy(op->name, mutant->after);
+        }
+        if (definition >= 0) {
+            types::Value result = self->result(op, self->fn->def[definition].type);
+            self->merge_result(loc, join, result);
+        } else {
+            self->end();
+        }
+    }
+}
+
+static void rewrite_function(types::Function *function, const types::TestSuite *suite, unsigned first, unsigned end)
+{
+    unsigned mutation_at[types::MAX_IR_OPS] = {0};
+    int definition_at[types::MAX_IR_OPS];
+    types::Function old = *function;
+    Path path = {function, 0};
+    unsigned i, j, index;
+
+    abi::memset(definition_at, 255, sizeof definition_at);
+    for (i = 0; i < old.definitions; ++i)
+        if (old.def[i].order >= 0)
+            definition_at[old.def[i].order] = (int)i;
+    for (i = end; i != first; --i)
+        mutation_at[suite->mutants[i - 1].operation] = i;
+
+    function->op = 0;
+    function->block = 0;
+    function->operations = function->blocks = function->op_capacity = function->block_capacity = 0;
+    for (i = 0; i < old.blocks; ++i) {
+        types::Block *b = abi::ir_append_block(function, old.block[i].loc);
+        *b = old.block[i];
+    }
+    for (i = 0; i < old.blocks; ++i) {
+        path.enter(i);
+        for (j = old.block[i].first; j < old.block[i].end; ++j) {
+            const types::Operation *op = &old.op[j];
+            int definition = definition_at[j];
+            unsigned ordinal = mutation_at[j];
+            if (!ordinal) {
+                if (definition >= 0) {
+                    function->def[definition].block = (int)path.block;
+                    function->def[definition].order = (int)function->operations;
+                }
+                *path.op(op->loc, op->kind) = *op;
+                continue;
+            }
+            unsigned join = definition >= 0 ? path.new_block(op->loc) : 0;
+            types::Value active = path.active(op->loc, suite->mutants[ordinal - 1].site);
+            for (index = ordinal - 1; index < end && suite->mutants[index].operation == j; ++index) {
+                unsigned changed = path.new_block(op->loc), next = path.new_block(op->loc);
+                types::Value match = path.compare(op->loc, types::I32, "eq", active, literal(op->loc, (int)index + 1));
+                path.condition(op->loc, match, changed, next);
+                path.enter(changed);
+                path.alternative(op, &suite->mutants[index], definition, join);
+                path.enter(next);
+            }
+            path.alternative(op, 0, definition, join);
+            if (definition >= 0) {
+                types::Block *block = &function->block[join];
+                block->param_base = (unsigned)definition;
+                block->argc = 1;
+                function->def[definition].block = (int)join;
+                function->def[definition].order = -1;
+                path.enter(join);
+            }
+        }
+        path.end();
+    }
+    abi::host_resize(old.op, 0);
+    abi::host_resize(old.block, 0);
+}
+
+static void declare_runtime(types::Module *module, source::Location loc)
+{
+    types::Function *hit;
+    types::Global *active;
+    if (module->count == types::MAX_FUNCS || module->global_count == types::MAX_GLOBALS)
+        abi::fail(loc, "no space for mutation runtime declarations", 0);
+    hit = &module->functions[module->count++];
+    hit->loc = loc;
+    hit->declared = 1;
+    hit->argc = 1;
+    hit->result = types::VOID;
+    abi::strcpy(hit->name, "__ccx_test_hit");
+    abi::ir_define(hit, loc, "site", types::I32, -1, -1);
+    active = &module->globals[module->global_count++];
+    active->loc = loc;
+    active->declared = 1;
+    active->size = active->alignment = 4;
+    active->storage = types::BSS;
+    abi::strcpy(active->name, "__ccx_test_active");
+}
+
+extern "C" void ir_mutate(types::Module *module, const types::Target *target, void *state)
+{
+    const types::MutationInput *input = state;
+    types::TestSuite *suite = input->suite;
+    unsigned first = 0;
+    (void)target;
+    find_candidates(module, input);
+    if (!suite->mutant_count)
+        abi::fail((source::Location){0}, "no eligible mutation candidates", 0);
+    declare_runtime(module, suite->mutants[0].loc);
+    while (first < suite->mutant_count) {
+        unsigned function = suite->mutants[first].function, end = first + 1;
+        while (end < suite->mutant_count && suite->mutants[end].function == function)
+            ++end;
+        rewrite_function(&module->functions[function], suite, first, end);
+        first = end;
+    }
+}
