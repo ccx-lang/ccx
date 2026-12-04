@@ -723,6 +723,18 @@ if "$ccx" --emit=obj "$tmp/macro_errors.c" -o "$tmp/rejected" 2>"$tmp/error"; th
     exit 1
 fi
 grep -q 'unterminated macro invocation' "$tmp/error"
+cat > "$tmp/macro_line.c" <<'C'
+#define F(a) a
+int main(void) {
+    return F
+        (1)
+        + unknown_name;
+}
+C
+if "$ccx" --emit=obj "$tmp/macro_line.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'macro_line.c:5:.*unknown_name' "$tmp/error"
 test ! -e "$tmp/rejected"
 "$ccx" --emit=exe tests/pp_condition.c -o "$tmp/pp_condition"
 printf '#if 1 / 0\n#endif\n' > "$tmp/bad_condition.c"

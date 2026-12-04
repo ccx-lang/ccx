@@ -39,6 +39,18 @@ int main(void)
         return 6;
     if (strcmp(WORDS(a,  b), "a, b") || strcmp(WORDS(), ""))
         return 7;
+    if (SUM_ALIAS
+        /* A function-like macro can open on a later line. */
+
+        (41,
+         1) != 42 || RETURN_SUM()
+         (40, 2) != 42)
+        return 8;
+    if (strcmp(STRINGIFY(one
+                         two), "one two") || APPLY_AND
+        (40)
+        2) != 42)
+        return 9;
     if (EMPTY() value != NUMBER)
         return 5;
     return 42;

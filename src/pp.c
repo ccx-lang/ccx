@@ -22,6 +22,11 @@ typedef struct Input {
 } Input;
 
 typedef struct {
+    Input input;
+    unsigned number;
+} SourceInput;
+
+typedef struct {
     Buffer raw, expanded;
 } Argument;
 
@@ -853,17 +858,30 @@ static int directive(Preprocessor *p, const char *line, Location loc, unsigned d
     return active;
 }
 
+static void expand_lines(Preprocessor *p, const char *path, SourceInput *lines, unsigned count)
+{
+    unsigned i;
+    for (i = 0; i + 1 < count; ++i)
+        lines[i].input.next = &lines[i + 1].input;
+    for (i = 0; i < count; ++i) {
+        Location loc = {path, lines[i].number, 1};
+        expand(p, &p->text, &lines[i].input, loc, 0);
+        end_line(p, loc);
+    }
+}
+
 static void process_file(Preprocessor *p, const char *path, char *source, unsigned depth)
 {
-    char *line;
-    const char *s;
-    unsigned physical = 1, levels = 0;
+    char *text, *line;
+    const char *s = source;
+    SourceInput *lines = NULL;
+    unsigned physical = 1, levels = 0, count = 0, capacity = 0;
     int active = 1, comment = 0;
     Conditional stack[MAX_DEPTH];
     if (depth == MAX_DEPTH)
         fail((Location){path, 0, 0}, "include nesting limit reached", NULL);
-    s = source;
-    line = host_resize(NULL, strlen(source) + 1);
+    text = host_resize(NULL, strlen(source) + 1);
+    line = text;
     while (*s) {
         Location loc = {path, physical, 1};
         const char *first;
@@ -871,17 +889,25 @@ static void process_file(Preprocessor *p, const char *path, char *source, unsign
         strip_comments(line, &comment);
         first = space(line);
         if (*first == '#') {
+            expand_lines(p, path, lines, count);
             active = directive(p, first, loc, depth, stack, &levels, active);
+            count = 0;
+            line = text;
         } else if (active) {
-            Input input_line = {line, NULL};
-            expand(p, &p->text, &input_line, loc, 0);
-            end_line(p, loc);
+            if (count == capacity) {
+                capacity = capacity ? capacity * 2 : 128;
+                lines = host_resize(lines, capacity * sizeof *lines);
+            }
+            lines[count++] = (SourceInput){{line, NULL}, loc.line};
+            line += strlen(line) + 1;
         }
     }
+    expand_lines(p, path, lines, count);
     if (levels || comment)
         fail((Location){path, physical, 1}, levels ? "unterminated preprocessor conditional" :
                                                     "unterminated block comment", NULL);
-    host_resize(line, 0);
+    host_resize(lines, 0);
+    host_resize(text, 0);
     host_resize(source, 0);
 }
 
