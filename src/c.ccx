@@ -104,6 +104,8 @@ typedef struct {
     const types::Target *target;
     types::SourceModule *unit;
     const types::SourceModule *entry;
+    types::ModuleOwnership *owners;
+    unsigned unit_index;
     int exporting;
     unsigned char function_exports[types::MAX_FUNCS], global_exports[types::MAX_GLOBALS], enum_exports[C_RECORDS];
     ExportedName *exports;
@@ -1299,6 +1301,8 @@ static unsigned string_object(Frontend *c)
         abi::fail(loc, "too many global objects for string literal", 0);
     data = string_bytes(c->p, &size);
     g = &c->module->globals[c->module->global_count++];
+    if (c->owners)
+        c->owners->globals[index] = c->unit_index;
     abi::memset(g, 0, sizeof *g);
     abi::strcpy(g->name, "ccx.string.");
     decimal(g->name + abi::strlen(g->name), index);
@@ -2898,6 +2902,8 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
     c->proto = &c->prototypes[id];
     c->label_count = 0;
     f->declared = 0;
+    if (c->owners)
+        c->owners->functions[id] = c->unit_index;
     f->loc = loc;
     block_enter(c, block_new(c, loc));
     for (i = 0; i < decl->type.argc; ++i) {
@@ -3100,8 +3106,11 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
         if (g->storage != types::RODATA)
             g->storage = types::DATA;
     }
-    if (initialized || !external)
+    if (initialized || !external) {
+        if (c->owners && (initialized || g->declared))
+            c->owners->globals[index] = c->unit_index;
         g->declared = 0;
+    }
     c->global_types[index] = type;
 }
 
@@ -3424,15 +3433,17 @@ static void add_target_modules(Frontend *c, types::SourceModule *const *order, u
 }
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
-                     const types::SourceModule *entry)
+                     const types::SourceModule *entry, types::ModuleOwnership *owners)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
     c->entry = entry;
+    c->owners = owners;
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
         types::Parser body = order[i]->body;
         c->unit = order[i];
+        c->unit_index = i + 1;
         parse_unit(c, &body);
     }
     function_shapes(c);

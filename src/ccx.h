@@ -302,8 +302,12 @@ struct SourceModule {
 };
 
 void c_parse(Module *m, const Target *t, Parser *p);
+typedef struct {
+    uint16_t functions[MAX_FUNCS], globals[MAX_GLOBALS];
+} ModuleOwnership;
+
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
-                     const SourceModule *entry);
+                     const SourceModule *entry, ModuleOwnership *owners);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);

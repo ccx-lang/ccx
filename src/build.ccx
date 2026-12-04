@@ -459,13 +459,57 @@ static void write_host_views(const ModuleBuild *build, const types::SourceModule
     abi::host_resize(header, 0);
 }
 
-static void compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
-                            types::ElfImage *object, const char *host_output)
+static unsigned emit_module_objects(const ModuleBuild *build, const types::Module *ir,
+                                    const types::ModuleOwnership *owners, types::Code *code,
+                                    types::ElfImage *objects)
+{
+    types::Module *view = abi::host_resize(0, sizeof *view);
+    unsigned unit, count = 0;
+    /* Keep the shared symbol indexes for references across objects. */
+    *view = *ir;
+    view->relocations = ir->relocation_count
+        ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
+    for (unit = 0; unit < build->count; ++unit) {
+        types::ElfImage *object = &objects[count];
+        unsigned i;
+        int has_definitions = 0;
+        for (i = 0; i < ir->count; ++i) {
+            view->functions[i].declared = owners->functions[i] != unit + 1;
+            view->functions[i].size = 0;
+            has_definitions |= !view->functions[i].declared;
+        }
+        for (i = 0; i < ir->global_count; ++i) {
+            view->globals[i].declared = owners->globals[i] != unit + 1;
+            has_definitions |= !view->globals[i].declared;
+        }
+        if (!has_definitions)
+            continue;
+        view->relocation_count = 0;
+        for (i = 0; i < ir->relocation_count; ++i) {
+            const types::DataRelocation *relocation = &ir->relocations[i];
+            unsigned id = (unsigned)abi::ir_global(ir, relocation->object);
+            if (owners->globals[id] == unit + 1)
+                view->relocations[view->relocation_count++] = *relocation;
+        }
+        abi::compile(code, view, build->target, 0, 1);
+        object->path = build->order[unit]->path;
+        object->bytes = abi::elf_image(build->target, view, code, 0, &object->size);
+        abi::code_reset(code);
+        ++count;
+    }
+    abi::host_resize(view->relocations, 0);
+    abi::host_resize(view, 0);
+    return count;
+}
+
+static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
+                                types::ElfImage *objects, types::BuildFormat format, const char *output)
 {
     types::SourceModule *entry = 0;
     types::SourceModule *roots[types::MAX_FUNCS];
     ModuleBuild build = {0};
-    unsigned i, root_count = 0;
+    types::ModuleOwnership owners = {0};
+    unsigned i, root_count = 0, object_count = 0;
     build.manifest = m;
     build.target = t;
     abi::strcpy(build.builtins[0].name, "target.layout");
@@ -497,28 +541,33 @@ static void compile_modules(const Manifest *m, const types::Target *t, types::Mo
     }
     for (i = 0; i < root_count; ++i)
         visit_module(&build, roots[i], (source::Location){roots[i]->path, 1, 1});
-    abi::c_parse_modules(ir, t, build.order, build.count, entry);
+    abi::c_parse_modules(ir, t, build.order, build.count, entry,
+                         format == types::BUILD_EXECUTABLE ? &owners : 0);
     abi::ir_validate(ir);
-    if (host_output) {
-        write_host_views(&build, entry, host_output);
-    } else {
+    if (format == types::BUILD_HOST_C) {
+        write_host_views(&build, entry, output);
+    } else if (format == types::BUILD_OBJECT) {
         abi::compile(code, ir, t, 0, 1);
-        object->path = build.order[0]->path;
-        object->bytes = abi::elf_image(t, ir, code, 0, &object->size);
+        objects[0].path = build.order[0]->path;
+        objects[0].bytes = abi::elf_image(t, ir, code, 0, &objects[0].size);
         abi::code_reset(code);
+        object_count = 1;
+    } else {
+        object_count = emit_module_objects(&build, ir, &owners, code, objects);
     }
     abi::ir_free_module(ir);
     for (i = 0; i < m->module_count; ++i) {
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
     }
+    return object_count;
 }
 
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format)
 {
     Manifest config = {0};
-    types::ElfImage objects[types::MAX_FUNCS + 1];
+    types::ElfImage objects[2 * types::MAX_FUNCS];
     types::Parser p;
     char *text = abi::host_read(manifest), *description;
     unsigned i;
@@ -541,7 +590,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         types::ElfImage object;
         if (!config.module_count || config.source_count)
             abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
-        compile_modules(&config, t, m, code, &object, format == types::BUILD_HOST_C ? output : 0);
+        compile_modules(&config, t, m, code, &object, format, output);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -566,7 +615,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
 
     if (config.module_count)
-        compile_modules(&config, t, m, code, &objects[i++], 0);
+        i += compile_modules(&config, t, m, code, objects + i, format, output);
     else if (config.entry || config.link_count)
         abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
     abi::elf_link_images(t, m, code, objects, i);
