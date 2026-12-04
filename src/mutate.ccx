@@ -52,7 +52,7 @@ static unsigned replacement(const types::Operation *op, char out[types::NAME_SIZ
 static int selects(const types::MutationSelection *selection, const types::Function *f,
                    const types::SourceModule *owner)
 {
-    return selection->owner == owner &&
+    return (!selection->owner || selection->owner == owner) &&
            (!selection->symbol[0] || !abi::strcmp(selection->symbol, f->name));
 }
 
@@ -102,8 +102,8 @@ static void find_candidates(const types::Module *module, const types::MutationIn
         if (suite->cases[selection->test].selected && selection->symbol[0]) {
             int which = abi::ir_function(module, selection->symbol);
             if (which < 0 || module->functions[which].declared || !input->owners->functions[which] ||
-                input->modules[input->owners->functions[which] - 1] != selection->owner)
-                abi::fail(selection->loc, "mutation target has no definition in the selected module", selection->symbol);
+                (selection->owner && input->modules[input->owners->functions[which] - 1] != selection->owner))
+                abi::fail(selection->loc, "mutation target has no CCX definition in the selected scope", selection->symbol);
         }
     }
     for (f = 0; f < module->count; ++f) {

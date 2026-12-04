@@ -283,7 +283,7 @@ void starts_empty(void) {
 
 ### IR 变异测试
 
-在 `#test` 和测试函数定义之间可写一条或多条 `#mutate[范围]`。范围可以是本模块的函数、以导入别名限定的公开函数，或作为模块范围的 `module 别名`。模块范围包括私有辅助函数。可在范围后用逗号指定算子组，默认启用 `arithmetic`、`comparison` 和 `bitwise`，也可显式选取 `branch` 或 `return`。
+在 `#test` 和测试函数定义之间可写一条或多条 `#mutate[范围]`。范围可以是本模块的函数、以导入别名限定的公开函数，或作为模块范围的 `module 别名`。模块范围包括私有辅助函数。选择 C ABI 函数时，根据链接符号查找本次构建中的实际定义。可在范围后用逗号指定算子组，默认启用 `arithmetic`、`comparison` 和 `bitwise`，也可显式选取 `branch` 或 `return`。
 
 ```c
 #test

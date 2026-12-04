@@ -3573,11 +3573,12 @@ static void test_mutation(Frontend *c)
             abi::fail(selection.loc, "mutation target must be an imported source module", id);
     } else {
         const types::SourceModule *owner = read_name(c, p, id);
-        selection.owner = owner ? owner : c->unit;
-        function_symbol(c, selection.symbol, selection.owner, id, selection.loc);
+        const types::SourceModule *unit = owner ? owner : c->unit;
+        selection.owner = foreign_name(c, unit, id) ? 0 : unit;
+        function_symbol(c, selection.symbol, unit, id, selection.loc);
         if (owner && suite && suite->mutate) {
             int function = abi::ir_function(c->module, selection.symbol);
-            if (function < 0 || c->function_exports[function] != owner)
+            if (function < 0 || !accessible_symbol(c, owner, id, c->function_exports[function] == owner))
                 abi::fail(selection.loc, "mutation target must be an exported function", id);
         }
     }
