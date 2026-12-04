@@ -263,6 +263,8 @@ ccx build bootstrap.manifest
 
 `ccx build` 的清单可以用 `module 名称 源码路径` 登记模块，并用 `entry 模块名称` 选择提供 `main` 的模块。模块源码以 `module 名称;` 开始，用 `import 名称 as 别名;` 显式声明依赖。构建驱动按依赖顺序分析每个模块一次，导入方只能通过别名访问其导出声明。模块产物与清单中的旧 C 源码产物由同一个内置链接器处理。
 
+模块可用 `extern "C"` 声明或定义使用普通 C 链接名称的函数和对象。这个绑定在声明它的模块内可见，用于在迁移期与旧 C 单元及目标包提供的系统调用入口共用符号。公共的模块接口可以用普通导出函数包装这些绑定。[混合链接示例](tests/modules/abi_build.ccx)
+
 模块成员函数可省略接收者参数，在体内通过 `self` 访问对象。尾置 `const` 对应指向只读对象的接收者。可运行 [两模块示例](tests/modules/build.ccx) 验证这条路径，后续迁移与自举验收见 [自身迭代计划](EVOLUTION.md)。
 
 目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。设置 `entry` 时，构建从该模块发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。

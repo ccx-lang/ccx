@@ -67,6 +67,11 @@ typedef struct {
 } ExportedName;
 
 typedef struct {
+    const SourceModule *module;
+    char name[NAME_SIZE];
+} ForeignName;
+
+typedef struct {
     unsigned repeat;
     int done;
 } Loop;
@@ -98,7 +103,8 @@ typedef struct {
     int exporting;
     unsigned char function_exports[MAX_FUNCS], global_exports[MAX_GLOBALS], enum_exports[C_RECORDS];
     ExportedName *exports;
-    unsigned export_count;
+    ForeignName *foreign;
+    unsigned export_count, foreign_count;
     CTypeInfo types[C_TYPES];
     unsigned type_count, record_count;
     Record records[C_RECORDS];
@@ -165,13 +171,43 @@ static void scoped_symbol(char out[NAME_SIZE], const SourceModule *unit, const c
     strcat(out, id);
 }
 
+static int foreign_name(Frontend *c, const SourceModule *unit, const char *id)
+{
+    unsigned i;
+    for (i = 0; i < c->foreign_count; ++i)
+        if (c->foreign[i].module == unit && !strcmp(c->foreign[i].name, id))
+            return 1;
+    return 0;
+}
+
+static void add_foreign_name(Frontend *c, const char *id, Location loc)
+{
+    char scoped[NAME_SIZE];
+    ForeignName *binding;
+    if (foreign_name(c, c->unit, id))
+        return;
+    scoped_symbol(scoped, c->unit, id, loc);
+    if (ir_function(c->module, scoped) >= 0 || ir_global(c->module, scoped) >= 0)
+        fail(loc, "conflicting C ABI binding and module declaration", id);
+    c->foreign = host_resize(c->foreign, (c->foreign_count + 1) * sizeof *c->foreign);
+    binding = &c->foreign[c->foreign_count++];
+    binding->module = c->unit;
+    strcpy(binding->name, id);
+}
+
+static void object_symbol(Frontend *c, char out[NAME_SIZE], const SourceModule *unit,
+                          const char *id, Location loc)
+{
+    scoped_symbol(out, foreign_name(c, unit, id) ? NULL : unit, id, loc);
+}
+
 static void function_symbol(Frontend *c, char out[NAME_SIZE], const SourceModule *unit,
                             const char *id, Location loc)
 {
     if (unit && unit == c->entry && !strcmp(id, "main"))
         strcpy(out, "main");
     else
-        scoped_symbol(out, unit, id, loc);
+        object_symbol(c, out, unit, id, loc);
 }
 
 static const Local *file_name(Frontend *c, const SourceModule *unit, const char *id)
@@ -1632,7 +1668,7 @@ static Expr primary(Frontend *c)
                 return global_expr(c, (unsigned)entry->global_index, loc);
             return entry->object;
         }
-        scoped_symbol(symbol, unit, id, loc);
+        object_symbol(c, symbol, unit, id, loc);
         f = ir_global(c->module, symbol);
         if (f >= 0 && (!imported || c->global_exports[f]))
             return global_expr(c, (unsigned)f, loc);
@@ -2889,7 +2925,7 @@ static int static_address(Frontend *c, CType type, const Global *object,
         const SourceModule *unit = imported ? imported : c->unit;
         const Local *entry = file_name(c, imported, id);
         int global, function;
-        scoped_symbol(qualified, unit, id, loc);
+        object_symbol(c, qualified, unit, id, loc);
         global = entry ? entry->global_index : ir_global(c->module, qualified);
         function_symbol(c, qualified, unit, id, loc);
         function = entry ? -1 : ir_function(c->module, qualified);
@@ -3044,15 +3080,20 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
     c->global_types[index] = type;
 }
 
-static void file_object(Frontend *c, const char *id, CType type, int external, int internal, Location loc)
+static void file_object(Frontend *c, const char *id, CType type, int external, int internal,
+                        int c_abi, Location loc)
 {
     char symbol[NAME_SIZE];
     int previous;
-    scoped_symbol(symbol, c->unit, id, loc);
+    if (c_abi)
+        add_foreign_name(c, id, loc);
+    else if (foreign_name(c, c->unit, id))
+        fail(loc, "C ABI declaration must spell extern \"C\"", id);
+    object_symbol(c, symbol, c->unit, id, loc);
     previous = ir_global(c->module, symbol);
     if (c->unit && c->exporting && previous >= 0)
         c->module->globals[previous].internal = 0;
-    if (c->unit)
+    if (c->unit && !c_abi)
         internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
     global_declaration(c, symbol, type, external, internal, loc);
     if (c->unit && c->exporting)
@@ -3064,7 +3105,7 @@ static void external(Frontend *c)
     Declarator decl;
     char id_text[NAME_SIZE], symbol[NAME_SIZE];
     Location loc = c->p->loc;
-    int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1;
+    int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
     c->exporting = c->unit && take(c->p, "export");
     if (c->unit && is(c, "#"))
@@ -3080,12 +3121,18 @@ static void external(Frontend *c)
             no_return = 1;
         else if (take(c->p, "static"))
             internal++;
-        else if (take(c->p, "extern"))
+        else if (take(c->p, "extern")) {
             declared++;
-        else if (take(c->p, "typedef"))
+            if (c->unit && is(c, "\"")) {
+                if (c->p->token_size != 3 || c->p->token_start[1] != 'C')
+                    fail(c->p->loc, "unsupported module linkage language", NULL);
+                next(c->p);
+                c_abi = 1;
+            }
+        } else if (take(c->p, "typedef"))
             alias++;
     }
-    if (internal + declared + alias > 1 || (internal && c->exporting))
+    if (internal + declared + alias > 1 || (c->exporting && (internal || c_abi)))
         fail(loc, "conflicting storage classes", NULL);
     base = base_type(c, 1);
     if (alias) {
@@ -3115,7 +3162,7 @@ static void external(Frontend *c)
         scoped_symbol(tag, c->unit, id_text, loc);
         index = tag_id(c, tag);
         method_record = index;
-        if (internal || c->exporting)
+        if (internal || c->exporting || c_abi)
             fail(loc, "member method linkage follows its structure", id_text);
         if (index < 0 || !c->records[index].complete)
             fail(loc, "unknown method structure tag", id_text);
@@ -3133,18 +3180,25 @@ static void external(Frontend *c)
         if (!is(c, "(")) {
             if (no_return)
                 fail(loc, "_Noreturn requires a function declaration", id_text);
-            file_object(c, id_text, type, declared, internal, loc);
+            file_object(c, id_text, type, declared, internal, c_abi, loc);
             while (take(c->p, ",")) {
                 type = declarator(c, base, id_text, 1);
                 if (ordinary(c, id_text))
                     fail(loc, "declaration conflicts with a typedef name", id_text);
-                file_object(c, id_text, type, declared, internal, loc);
+                file_object(c, id_text, type, declared, internal, c_abi, loc);
             }
             expect(c->p, ";");
             return;
         }
+        if (c_abi) {
+            if (!strcmp(id_text, "main"))
+                fail(loc, "module entry must be selected by the build manifest", id_text);
+            add_foreign_name(c, id_text, loc);
+        } else if (foreign_name(c, c->unit, id_text)) {
+            fail(loc, "C ABI declaration must spell extern \"C\"", id_text);
+        }
         function_symbol(c, symbol, c->unit, id_text, loc);
-        if (c->unit && !c->exporting && strcmp(symbol, "main"))
+        if (c->unit && !c_abi && !c->exporting && strcmp(symbol, "main"))
             internal = 1;
     }
     if (ir_global(c->module, symbol) >= 0)
@@ -3352,5 +3406,6 @@ void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, uns
     }
     function_shapes(c);
     host_resize(c->exports, 0);
+    host_resize(c->foreign, 0);
     host_resize(c, 0);
 }
