@@ -343,6 +343,7 @@ static int add_function(Frontend *c, Location loc, const char *symbol, const Pro
 
 static CType base_type(Frontend *c, int file_scope);
 static Expr constant_expression(Frontend *c, int minimum);
+static void static_assertion(Frontend *c);
 static int unsigned_type(Frontend *c, CType t);
 static CType promoted(Frontend *c, CType a, CType b);
 static Expr rvalue(CType type, Value value);
@@ -465,7 +466,12 @@ static void record_body(Frontend *c, Record *r, unsigned index)
         fail(p->loc, "duplicate structure definition", r->name);
     while (!take(p, "}")) {
         Location loc = p->loc;
-        CType base = base_type(c, 0);
+        CType base;
+        if (is(c, "_Static_assert")) {
+            static_assertion(c);
+            continue;
+        }
+        base = base_type(c, 0);
         do {
             Member *m;
             char id[NAME_SIZE];
@@ -1155,6 +1161,58 @@ static Expr size_of(Frontend *c, Location loc)
     return rvalue(scalar(c, C_ULONG), integer(loc, size));
 }
 
+static Expr alignment_of(Frontend *c, Location loc)
+{
+    CType type = parenthesized_type(c, loc);
+    unsigned alignment;
+    layout(c, type, &alignment, loc);
+    return rvalue(scalar(c, C_ULONG), integer(loc, alignment));
+}
+
+static Expr offset_of(Frontend *c, Location loc)
+{
+    Parser *p = c->p;
+    char unused[NAME_SIZE] = {0};
+    unsigned offset = 0;
+    CType type;
+    expect(p, "(");
+    type = declarator(c, base_type(c, 0), unused, 0);
+    if (unused[0])
+        fail(loc, "offsetof requires a type name", unused);
+    expect(p, ",");
+    for (;;) {
+        Member *field;
+        Record *record;
+        char id[NAME_SIZE];
+        if (kind(c, type) != C_RECORD)
+            fail(loc, "offsetof requires a structure member", NULL);
+        record = &c->records[c->types[type].ref];
+        name(p, id);
+        field = member(record, id);
+        if (!record->complete || !field || field->method >= 0)
+            fail(loc, "offsetof requires a data member of a complete structure", id);
+        offset += field->offset;
+        type = field->type;
+        while (take(p, "[")) {
+            unsigned alignment, size;
+            int64_t index;
+            if (kind(c, type) != C_ARRAY)
+                fail(loc, "offsetof subscript requires an array member", NULL);
+            index = constant_expression(c, 1).value.integer;
+            if (index < 0 || (uint64_t)index >= c->types[type].extent)
+                fail(loc, "offsetof array index is out of bounds", NULL);
+            type = array_element(c, type);
+            size = layout(c, type, &alignment, loc);
+            offset += (unsigned)index * size;
+            expect(p, "]");
+        }
+        if (!take(p, "."))
+            break;
+    }
+    expect(p, ")");
+    return rvalue(scalar(c, C_ULONG), integer(loc, offset));
+}
+
 static Expr constant_unary(Frontend *c)
 {
     Parser *p = c->p;
@@ -1184,6 +1242,10 @@ static Expr constant_unary(Frontend *c)
         }
     } else if (take(p, "sizeof")) {
         result = size_of(c, loc);
+    } else if (take(p, "_Alignof")) {
+        result = alignment_of(c, loc);
+    } else if (take(p, "__builtin_offsetof")) {
+        result = offset_of(c, loc);
     } else if (p->text[0] == '\'') {
         result = rvalue(scalar(c, C_INT), integer(loc, c_character_constant(p, (int)c->target->char_signed)));
     } else if (p->text[0] >= '0' && p->text[0] <= '9') {
@@ -1204,9 +1266,11 @@ static int constant_precedence(const char *name)
     if (!strcmp(name, "|")) return 1;
     if (!strcmp(name, "^")) return 2;
     if (!strcmp(name, "&")) return 3;
-    if (!strcmp(name, "<<") || !strcmp(name, ">>")) return 4;
-    if (!strcmp(name, "+") || !strcmp(name, "-")) return 5;
-    if (!strcmp(name, "*") || !strcmp(name, "/") || !strcmp(name, "%")) return 6;
+    if (!strcmp(name, "==") || !strcmp(name, "!=")) return 4;
+    if (!strcmp(name, "<") || !strcmp(name, ">") || !strcmp(name, "<=") || !strcmp(name, ">=")) return 5;
+    if (!strcmp(name, "<<") || !strcmp(name, ">>")) return 6;
+    if (!strcmp(name, "+") || !strcmp(name, "-")) return 7;
+    if (!strcmp(name, "*") || !strcmp(name, "/") || !strcmp(name, "%")) return 8;
     return 0;
 }
 
@@ -1274,6 +1338,29 @@ static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, Loca
     return constant_result(c, t, value, loc);
 }
 
+static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op, Location loc)
+{
+    CType t = promoted(c, left.type, right.type);
+    uint64_t a = constant_bits(c, left), b = constant_bits(c, right);
+    int uns = unsigned_type(c, t);
+    int result_value;
+    if (uns && lower_type(c, t, loc) == I32) {
+        a &= UINT32_MAX;
+        b &= UINT32_MAX;
+    }
+    if (*op == '=' || *op == '!') {
+        result_value = *op == '=' ? a == b : a != b;
+    } else {
+        if (*op == '<')
+            result_value = uns ? a < b : signed_bits(a) < signed_bits(b);
+        else
+            result_value = uns ? a > b : signed_bits(a) > signed_bits(b);
+        if (op[1] == '=' && a == b)
+            result_value = 1;
+    }
+    return rvalue(scalar(c, C_INT), integer(loc, result_value));
+}
+
 static Expr constant_expression(Frontend *c, int minimum)
 {
     Expr e = constant_unary(c);
@@ -1281,13 +1368,36 @@ static Expr constant_expression(Frontend *c, int minimum)
     int binding;
     while ((binding = constant_precedence(p->text)) >= minimum) {
         Location loc = p->loc;
-        char op = p->text[0];
+        char op[3];
         Expr right;
+        strcpy(op, p->text);
         next(p);
         right = constant_expression(c, binding + 1);
-        e = constant_operation(c, e, right, op, loc);
+        e = binding == 4 || binding == 5 ? constant_compare(c, e, right, op, loc)
+                                        : constant_operation(c, e, right, *op, loc);
     }
     return e;
+}
+
+static void static_assertion(Frontend *c)
+{
+    Parser *p = c->p;
+    Location loc = p->loc;
+    Expr check;
+    unsigned size;
+    unsigned char *message;
+    expect(p, "_Static_assert");
+    expect(p, "(");
+    check = constant_expression(c, 1);
+    expect(p, ",");
+    if (!is(c, "\""))
+        fail(loc, "static assertion requires a string literal", NULL);
+    message = string_bytes(p, &size);
+    expect(p, ")");
+    expect(p, ";");
+    if (!check.value.integer)
+        fail(loc, "static assertion failed", (const char *)message);
+    host_resize(message, 0);
 }
 
 static Expr primary(Frontend *c)
@@ -1299,6 +1409,8 @@ static Expr primary(Frontend *c)
         expect(p, ")");
         return e;
     }
+    if (take(p, "__builtin_offsetof"))
+        return offset_of(c, loc);
     if (identifier(p->text)) {
         char id[NAME_SIZE];
         const Local *entry;
@@ -1488,6 +1600,8 @@ static Expr unary(Frontend *c)
     Location loc = p->loc;
     if (take(p, "sizeof"))
         return size_of(c, loc);
+    if (take(p, "_Alignof"))
+        return alignment_of(c, loc);
     if (type_parenthesis(c)) {
         CType t = parenthesized_type(c, loc);
         if (is(c, "{")) {
@@ -2164,7 +2278,9 @@ static void compound(Frontend *c, unsigned scope)
     while (!take(c->p, "}")) {
         if (c->block < 0 && !is(c, "case") && !is(c, "default"))
             block_enter(c, block_new(c, c->p->loc));
-        if (starts_type(c))
+        if (is(c, "_Static_assert"))
+            static_assertion(c);
+        else if (starts_type(c))
             declaration(c, scope);
         else
             statement(c);
@@ -2619,6 +2735,10 @@ static void external(Frontend *c)
     Location loc = c->p->loc;
     int id, declared = 0, internal = 0, alias = 0, no_return = 0;
     CType base, type;
+    if (is(c, "_Static_assert")) {
+        static_assertion(c);
+        return;
+    }
     while (is(c, "_Noreturn") || is(c, "static") || is(c, "extern") || is(c, "typedef")) {
         if (take(c->p, "_Noreturn"))
             no_return = 1;

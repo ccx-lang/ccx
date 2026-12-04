@@ -885,6 +885,8 @@ void c_preprocess(CSource *s, const char *path, const char *const *directories, 
     p->directory_count = count;
     if (target) {
         p->signed_char = (int)target->char_signed;
+        if (!target->char_signed)
+            define_macro(p, "__CHAR_UNSIGNED__ 1", (Location){path, 0, 0});
         for (i = 0; i < target->define_count; ++i) {
             char definition[2 * NAME_SIZE];
             strcpy(definition, target->define_names[i]);
