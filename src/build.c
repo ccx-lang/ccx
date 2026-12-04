@@ -314,21 +314,57 @@ static void host_text(HostText *text, const char *bytes, size_t size)
     text->size += size;
 }
 
-static void host_view(const SourceModule *unit, Parser first, const char *output)
+static void host_decimal(HostText *text, unsigned value)
+{
+    char digits[16];
+    unsigned size = 0;
+    do {
+        digits[size++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (size)
+        host_text(text, digits + --size, 1);
+}
+
+static const char *host_constant(HostText *text, const Target *target, const SourceModule *unit,
+                                 const Parser *first, const char *start)
+{
+    Parser look = *first;
+    const char *name, *end, *cursor;
+    unsigned i, index = 0;
+    int value;
+    for (i = 0; i < unit->import_count && strcmp(unit->imports[i].alias, first->text); ++i)
+        continue;
+    if (i == unit->import_count)
+        return start;
+    next(&look);
+    if (!take(&look, "::"))
+        return start;
+    while ((name = target_module_constant(target, unit->imports[i].module->kind, index++, &value))) {
+        if (!strcmp(name, look.text)) {
+            end = look.token_start + look.token_size;
+            host_text(text, start, (size_t)(first->token_start - start));
+            host_text(text, value < 0 ? "(-" : "(", value < 0 ? 2 : 1);
+            host_decimal(text, value < 0 ? (unsigned)(-(int64_t)value) : (unsigned)value);
+            host_text(text, ")", 1);
+            for (cursor = first->token_start; cursor < end; ++cursor)
+                if (*cursor == '\n')
+                    host_text(text, "\n", 1);
+            return end;
+        }
+    }
+    fail(first->loc, "expected imported target constant in host C", look.text);
+}
+
+static void host_view(const SourceModule *unit, const Target *target, Parser first, const char *output)
 {
     HostText text = {0};
-    char digits[16];
     const char *path = unit->path, *start = first.token_start;
-    unsigned size = 0, line = first.loc.line, padding;
+    unsigned line = first.loc.line, padding;
     for (padding = 2; padding < line; ++padding)
         host_text(&text, "\n", 1);
     host_text(&text, "#line ", sizeof "#line " - 1);
-    do {
-        digits[size++] = (char)('0' + line % 10);
-        line /= 10;
-    } while (line);
-    while (size)
-        host_text(&text, digits + --size, 1);
+    host_decimal(&text, line);
     host_text(&text, " \"", 2);
     for (; *path; ++path) {
         if (*path == '\n' || *path == '\r')
@@ -339,13 +375,20 @@ static void host_view(const SourceModule *unit, Parser first, const char *output
     }
     host_text(&text, "\"\n", 2);
     while (first.text[0]) {
+        if (first.token_start < start) {
+            next(&first);
+            continue;
+        }
         if (!strcmp(first.text, "::") || !strcmp(first.text, "export"))
             fail(first.loc, "host C output requires C linkage declarations in the module", NULL);
-        if (take(&first, "extern") && first.token_size == 3 &&
-            first.token_start[0] == '"' && first.token_start[1] == 'C') {
-            host_text(&text, start, (size_t)(first.token_start - start));
-            host_text(&text, "   ", 3);
-            start = first.token_start + first.token_size;
+        if (take(&first, "extern")) {
+            if (first.token_size == 3 && first.token_start[0] == '"' && first.token_start[1] == 'C') {
+                host_text(&text, start, (size_t)(first.token_start - start));
+                host_text(&text, "   ", 3);
+                start = first.token_start + first.token_size;
+            }
+        } else {
+            start = host_constant(&text, target, unit, &first, start);
         }
         next(&first);
     }
@@ -387,14 +430,14 @@ static void compile_modules(const Manifest *m, const Target *t, Module *ir, Code
             visit_module(&build, sorted[i], (Location){sorted[i]->path, 1, 1});
     }
     if (host_output) {
-        if (build.count != 1 || build.order[0]->import_count)
-            fail((Location){0}, "host C output requires one module with C linkage declarations", NULL);
+        if (build.count != 1)
+            fail((Location){0}, "host C output requires one source module with C linkage declarations", NULL);
         first = build.order[0]->body;
     }
     c_parse_modules(ir, t, build.order, build.count, entry);
     ir_validate(ir);
     if (host_output) {
-        host_view(build.order[0], first, host_output);
+        host_view(build.order[0], t, first, host_output);
     } else {
         compile(code, ir, t, 0, 1);
         object->path = build.order[0]->path;

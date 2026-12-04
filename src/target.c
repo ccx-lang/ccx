@@ -454,6 +454,29 @@ static int64_t operand(const RuleStep *step, const int64_t *args, unsigned index
     return step->bindings[index];
 }
 
+const char *target_module_constant(const Target *target, ModuleKind kind, unsigned index, int *value)
+{
+    if (kind == MODULE_TARGET_LINUX && index < target->syscall_count) {
+        *value = (int)target->syscall_numbers[index];
+        return target->syscall_names[index];
+    }
+    if (kind == MODULE_TARGET_LAYOUT) {
+        if (index == 0) {
+            *value = 8;
+            return "CHAR_BIT";
+        }
+        if (index == 1) {
+            *value = target->char_signed ? -128 : 0;
+            return "CHAR_MIN";
+        }
+        if (index == 2) {
+            *value = target->char_signed ? 127 : 255;
+            return "CHAR_MAX";
+        }
+    }
+    return NULL;
+}
+
 unsigned target_layout(const Target *t)
 {
     return (t->char_signed << 24) | (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;

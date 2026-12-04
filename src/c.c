@@ -3369,23 +3369,21 @@ static void target_constant(Frontend *c, const char *name, int value)
 
 static void add_target_modules(Frontend *c, SourceModule *const *order, unsigned count)
 {
-    int layout_added = 0, linux_added = 0;
-    unsigned i, j;
+    unsigned added = 0, i, j;
     c->exporting = 1;
     for (i = 0; i < count; ++i) {
         for (j = 0; j < order[i]->import_count; ++j) {
             const SourceModule *module = order[i]->imports[j].module;
+            unsigned flag = 1u << module->kind, k = 0;
+            const char *name;
+            int value;
+            if (module->kind == MODULE_SOURCE || (added & flag))
+                continue;
+            added |= flag;
             c->unit = module;
-            if (module->kind == MODULE_TARGET_LAYOUT && !layout_added) {
-                target_constant(c, "CHAR_BIT", 8);
-                target_constant(c, "CHAR_MIN", c->target->char_signed ? -128 : 0);
-                target_constant(c, "CHAR_MAX", c->target->char_signed ? 127 : 255);
-                layout_added = 1;
-            } else if (module->kind == MODULE_TARGET_LINUX && !linux_added) {
-                unsigned k;
-                for (k = 0; k < c->target->syscall_count; ++k)
-                    target_constant(c, c->target->syscall_names[k], (int)c->target->syscall_numbers[k]);
-                linux_added = 1;
+            while ((name = target_module_constant(c->target, module->kind, k, &value)) != NULL) {
+                target_constant(c, name, value);
+                ++k;
             }
         }
     }

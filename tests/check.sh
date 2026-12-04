@@ -20,7 +20,7 @@ cmp "$tmp/modules" "$tmp/modules_reordered"
 "$ccx" build tests/modules/abi_build.ccx -o "$tmp/modules_abi"
 "$ccx" build tests/modules/bytes_target.ccx -o "$tmp/modules_bytes"
 "$ccx" build tests/modules/bytes_host.ccx --emit=host-c -o "$tmp/bytes_host.c"
-grep -q '^#line 3 "runtime/bytes.ccx"$' "$tmp/bytes_host.c"
+grep -q '^#line 5 "runtime/bytes.ccx"$' "$tmp/bytes_host.c"
 grep -q '^extern     void \*ccx_runtime_memmove' "$tmp/bytes_host.c"
 sed "s|tests/modules/platform_x86.ccx|$tmp/disabled-source.ccx|" tests/modules/platform_build.ccx > "$tmp/disabled.ccx"
 "$ccx" build "$tmp/disabled.ccx" -o "$tmp/modules_disabled"
@@ -836,6 +836,10 @@ target targets/riscv64-linux-lp64.target
 module runtime.linux runtime/linux.ccx
 MANIFEST
 "$ccx" build "$tmp/linux_runtime.ccx" --emit=obj -o "$tmp/runtime_linux.o"
+"$ccx" build "$tmp/linux_runtime.ccx" --emit=host-c -o "$tmp/linux_host.c"
+grep -Fq 'syscall3((64), fd' "$tmp/linux_host.c"
+"$ccx" build "$tmp/linux_runtime.ccx" --target-file=targets/x86-64-linux-lp64.target --emit=host-c -o "$tmp/linux_host_x86.c"
+grep -Fq 'syscall3((1), fd' "$tmp/linux_host_x86.c"
 cat > "$tmp/target_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
 include runtime/include

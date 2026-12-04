@@ -286,6 +286,8 @@ void ir_write(const char *path, const Module *m);
 typedef struct SourceModule SourceModule;
 typedef enum { MODULE_SOURCE, MODULE_TARGET_LAYOUT, MODULE_TARGET_LINUX } ModuleKind;
 
+const char *target_module_constant(const Target *target, ModuleKind kind, unsigned index, int *value);
+
 typedef struct {
     SourceModule *module;
     Location loc;
