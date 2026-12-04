@@ -42,6 +42,11 @@ _Noreturn void fail(Location loc, const char *message, const char *detail)
     longjmp(reject, 1);
 }
 
+int host_has_fast_memcpy(void)
+{
+    return 1;
+}
+
 void *host_resize(void *old, size_t size)
 {
     Allocation *node = old ? (Allocation *)old - 1 : NULL;

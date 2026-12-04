@@ -100,6 +100,7 @@ static void reachable(Reachability *r, const types::Function *f)
 
 typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
+    int fast_memcpy;
 } PassState;
 
 enum {
@@ -677,13 +678,17 @@ typedef struct Rewrite {
     types::Operation *operations;
     types::Definition *definitions;
     unsigned op_count, def_count;
+    int fast_memcpy;
 } Rewrite;
 
 impl Rewrite {
     void operation(const types::Function *f, unsigned block, unsigned index)
     {
         types::Operation *op = &self->operations[self->op_count];
-        abi::memcpy(op, &f->op[index], sizeof *op);
+        if (self->fast_memcpy)
+            abi::memcpy(op, &f->op[index], sizeof *op);
+        else
+            *op = f->op[index];
         if (defines_value(op)) {
             types::Definition *def = &self->definitions[self->def_count];
             *def = f->def[op->result];
@@ -695,10 +700,11 @@ impl Rewrite {
     }
 }
 
-static void compact(types::Function *f, const Reachability *r, const Liveness *l)
+static void compact(types::Function *f, const Reachability *r, const Liveness *l, int fast_memcpy)
 {
     Rewrite output = {0};
     unsigned b, i, blocks = 0;
+    output.fast_memcpy = fast_memcpy;
     output.operations = abi::host_resize(0, l->count * sizeof *f->op);
     output.definitions = abi::host_resize(0, f->definitions * sizeof *f->def);
     output.def_count = f->argc;
@@ -765,7 +771,7 @@ static void eliminate_dead_code(types::Function *f, PassState *state)
         }
     }
     if (l->count != f->operations || r.count != f->blocks)
-        compact(f, &r, l);
+        compact(f, &r, l, state->fast_memcpy);
     abi::host_resize(l, 0);
 }
 
@@ -811,12 +817,13 @@ extern "C" void ir_prepare(types::Module *module, const types::Target *target, t
     abi::ir_validate(module);
     if (!pipeline->count)
         return;
+    state.fast_memcpy = abi::host_has_fast_memcpy();
     for (f = 0; f < module->count; ++f) {
         types::Function *function = &module->functions[f];
         if (function->declared)
             continue;
         check_target_operations(target, function);
-        abi::memset(&state, 0, sizeof state);
+        abi::memset(state.removed, 0, sizeof state.removed);
         for (pass = 0; pass < pipeline->count; ++pass)
             pipeline->passes[pass](function, &state);
     }
