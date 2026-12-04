@@ -1383,6 +1383,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     if (layout.size)
         dest = object(c, sig->result, loc);
     op = c->append(loc, callee ? types::ICALL : types::CALL);
+    op->source_operation = types::SOURCE_EXPLICIT;
     op->return_layout = layout;
     op->type = t;
     op->argc = a;
@@ -2017,6 +2018,7 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc);
     updated = convert(c, new_value, dest.type, loc);
     store(c, dest, updated, loc);
+    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
     return postfix ? old : rvalue(dest.type, updated);
 }
 
@@ -2129,7 +2131,7 @@ static Expr source_compute(Frontend *c, types::Kind kind, const char *name, CTyp
                            types::Value a, types::Value b, source::Location loc)
 {
     Expr result = compute(c, kind, name, type, a, b, loc);
-    c->fn->op[c->fn->operations - 1].source_operation = 1;
+    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
     return result;
 }
 
@@ -2224,7 +2226,9 @@ static Expr unary_expression(Frontend *c)
     }
     if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
-        return compute(c, types::COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+        e = compute(c, types::COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_UNARY;
+        return e;
     }
     if (is(c, "++") || is(c, "--")) {
         int subtract = p->text[0] == '-';
@@ -2244,10 +2248,13 @@ static Expr unary_expression(Frontend *c)
         if (symbol == '+')
             return rvalue(e.type, v);
         if (symbol == '~')
-            return compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "xor.i32" : "xor.i64",
-                           e.type, v, integer(loc, -1), loc);
-        return compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
-                       e.type, integer(loc, 0), v, loc);
+            e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "xor.i32" : "xor.i64",
+                        e.type, v, integer(loc, -1), loc);
+        else
+            e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
+                        e.type, integer(loc, 0), v, loc);
+        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_UNARY;
+        return e;
     }
     return postfix_tail(c, primary(c), start);
 }
@@ -2593,6 +2600,7 @@ static Expr assignment_expression(Frontend *c)
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
+    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
     return rvalue(lhs.type, v);
 }
 
@@ -3239,7 +3247,7 @@ static void statement_body(Frontend *c)
         if (c->fn->no_return)
             abi::fail(loc, "_Noreturn function cannot return", c->fn->name);
         op = c->append(loc, types::RET);
-        op->source_operation = 1;
+        op->source_operation = types::SOURCE_EXPLICIT;
         op->args[0] = v;
         c->end_block();
     } else if (abi::take(p, "switch")) {
@@ -3775,6 +3783,12 @@ static unsigned mutation_group(const char *group, source::Location loc)
     if (!abi::strcmp(group, "bitwise")) return types::MUT_BITWISE;
     if (!abi::strcmp(group, "branch")) return types::MUT_BRANCH;
     if (!abi::strcmp(group, "return")) return types::MUT_RETURN;
+    if (!abi::strcmp(group, "shift")) return types::MUT_SHIFT;
+    if (!abi::strcmp(group, "remainder")) return types::MUT_REMAINDER;
+    if (!abi::strcmp(group, "unary")) return types::MUT_UNARY;
+    if (!abi::strcmp(group, "constant")) return types::MUT_CONSTANT;
+    if (!abi::strcmp(group, "delete")) return types::MUT_DELETE;
+    if (!abi::strcmp(group, "pointer")) return types::MUT_POINTER;
     abi::fail(loc, "unknown mutation operator group", group);
 }
 

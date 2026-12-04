@@ -1,0 +1,121 @@
+module tests.operators;
+
+/* Each test selects its own functions, so every mutant has exactly one owning test. */
+
+static int scale(int value) { return value << 2; }
+static int halve(int value) { return value >> 1; }
+static unsigned half(unsigned value) { return value >> 1; }
+
+#test
+#mutate[scale, shift]
+#mutate[halve, shift]
+#mutate[half, shift]
+void shifts(void)
+{
+    assert(scale(3) == 12);
+    assert(halve(-8) == -4);
+    /* No input sets the top bit, so an arithmetic right shift in half survives. */
+    assert(half(8u) == 4u);
+}
+
+static int wrap3(int value) { return value % 3; }
+static unsigned wrap4(unsigned value) { return value % 4u; }
+
+#test
+#mutate[wrap3, remainder]
+#mutate[wrap4, remainder]
+void remainders(void)
+{
+    assert(wrap3(7) == 1);
+    assert(wrap4(9u) == 1u);
+}
+
+static int negate(int value) { return -value; }
+static int invert(int value) { return ~value; }
+static int is_zero(int value) { return !value; }
+
+#test
+#mutate[negate, unary]
+#mutate[invert, unary]
+#mutate[is_zero, unary]
+void unary_operators(void)
+{
+    assert(negate(5) == -5);
+    assert(invert(0) == -1);
+    assert(is_zero(0) == 1);
+}
+
+static const long origin = 40;
+static long offset(long value) { return value - origin; }
+static int step(int value) { return value + 2; }
+static int per_two(int value) { return value / 2; }
+static unsigned top_bit(unsigned value) { return value << 31; }
+static int bounded(int value) { return value < 10; }
+static unsigned long widen(unsigned long value) { return value + 1u; }
+
+#test
+#mutate[offset, constant]
+#mutate[step, constant]
+#mutate[per_two, constant]
+#mutate[top_bit, constant]
+#mutate[bounded, constant]
+#mutate[widen, constant]
+void constants(void)
+{
+    assert(offset(41) == 1);
+    assert(step(1) == 3);
+    assert(per_two(6) == 3);
+    assert(top_bit(1u) == 2147483648u);
+    /* Without bounded(9), lowering the bound to 9 survives. */
+    assert(bounded(3));
+    assert(!bounded(10));
+    /* The literal 1u reaches the 64-bit addition through a zero extension. */
+    assert(widen(1ul) == 2ul);
+}
+
+static int stored;
+static int calls;
+static void store_value(int value) { stored = value; }
+static void count_call(void) { calls += 1; }
+static void store_counted(int value)
+{
+    store_value(value);
+    count_call();
+}
+static void set_int(int *target, int value) { *target = value; }
+/* Only the store through out is deleted; set_int fills a local and stays. */
+static int fill(int *out)
+{
+    int local = 0;
+    set_int(&local, 3);
+    *out = local;
+    return local;
+}
+
+#test
+#mutate[store_value, delete]
+#mutate[store_counted, delete]
+#mutate[fill, delete]
+void deletions(void)
+{
+    int out = 0;
+    stored = 0;
+    store_counted(7);
+    /* The test never reads calls, so deleting count_call() survives. */
+    assert(stored == 7);
+    assert(fill(&out) == 3);
+    assert(out == 3);
+}
+
+static const char *skip_first(const char *text) { return text + 1; }
+static int precedes(const char *a, const char *b) { return a < b; }
+
+#test
+#mutate[skip_first, pointer]
+#mutate[precedes, pointer]
+void pointers(void)
+{
+    const char *text = "ab";
+    assert(skip_first(text) == text + 1);
+    assert(!precedes(text, text));
+}

@@ -108,6 +108,102 @@ report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
 test -f "$report/mutation.log"
 test -x "$report/batch-1/suite"
 test -x "$report/batch-2/suite"
+
+run_program() {
+    if [ -n "$runner" ]; then
+        "$runner" "$@"
+    else
+        "$@"
+    fi
+}
+
+mutation_rows() {
+    printf '%s\n' "$1" | grep -E '^(KILLED|SURVIVED|UNCOVERED|ERROR) [0-9]' || true
+}
+
+expect_rows() {
+    for expected in "$@"; do
+        if ! printf '%s\n' "$result" | grep -Eq "$expected"; then
+            printf 'missing mutation row: %s\n%s\n' "$expected" "$result" >&2
+            exit 1
+        fi
+    done
+}
+
+# Each new operator group kills its mutants; the survivors show what the assertions miss.
+result=$(run_tests tests/native/operators.build --mutate)
+case "$result" in
+    *"Mutation binaries: 1"*"Mutation score: 90% (28 killed, 3 survived, 0 uncovered, 0 errors)"*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
+esac
+expect_rows '::scale shl\.i32 -> shr\.u\.i32 by ' '::halve shr\.s\.i32 -> shl\.i32 by ' \
+    '^SURVIVED [0-9]+ .*::half shr\.u\.i32 -> shr\.s\.i32$' '::wrap3 rem\.s\.i32 -> div\.s\.i32 by ' \
+    '::wrap4 rem\.u\.i32 -> div\.u\.i32 by ' '::negate negate -> drop negation by ' \
+    '::invert complement -> drop complement by ' '::is_zero logical not -> drop logical not by ' \
+    '::offset load @[a-z.]*origin -> 41 by ' '::step add\.wrap\.i32 2 -> add\.wrap\.i32 3 by ' \
+    '^SURVIVED [0-9]+ .*::bounded lt\.s 10 -> lt\.s 9$' '::store_value store i32 -> delete by ' \
+    '::store_counted call @[a-z.]*store_value -> delete by ' \
+    '^SURVIVED [0-9]+ .*::store_counted call @[a-z.]*count_call -> delete$' \
+    '::skip_first ret -> ret null by ' '::precedes lt\.u -> lt-or-equal by ' \
+    '::widen add\.wrap\.i64 1 -> add\.wrap\.i64 2 by ' '::fill store i32 -> delete by '
+# Division by zero or -1, out-of-range shift counts and deleting a call that fills a local are never generated.
+case "$result" in
+    *"div.s.i32 2 -> div.s.i32 0"*|*"shl.i32 31 -> shl.i32 32"*|*"fill call"*) printf '%s\n' "$result" >&2; exit 1 ;;
+esac
+all_rows=$(mutation_rows "$result")
+
+# A test filter selects which tests run; mutant IDs and rows stay the same.
+result=$(run_tests tests/native/operators.build --mutate --filter=tests.operators::deletions)
+rows=$(mutation_rows "$result")
+test "$(printf '%s\n' "$rows" | grep -c '')" -eq 4
+printf '%s\n' "$rows" | grep -Fxq -e "$(printf '%s\n' "$all_rows" | grep '::store_value store i32 -> delete ')"
+if printf '%s\n' "$rows" | grep -Fxvq -e "$all_rows"; then
+    printf 'filtered rows differ:\n%s\n' "$rows" >&2
+    exit 1
+fi
+
+# Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
+for manifest in tests/native/*.build; do
+    size=3
+    case "$manifest" in tests/native/curated.build) size=40 ;; esac
+    whole=$(run_tests "$manifest" --mutate || true)
+    split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
+    if [ "$(mutation_rows "$whole")" != "$(mutation_rows "$split")" ]; then
+        printf 'batch split changed %s:\n%s\n%s\n' "$manifest" "$whole" "$split" >&2
+        exit 1
+    fi
+done
+result=$(run_tests tests/native/operators.build --mutate --mutation-batch-size=10)
+case "$result" in
+    *"Mutation binaries: 4"*"Mutation batch 1: IDs 1-10 (batch-1/suite)"*"Mutation batch 2: IDs 11-20 (batch-2/suite)"*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
+esac
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+run_program "$report/batch-1/suite" 1 10 "$report/own-id"
+run_program "$report/batch-1/suite" 1 0 "$report/baseline-id"
+status=0
+run_program "$report/batch-1/suite" 1 11 "$report/foreign-id" || status=$?
+test "$status" -eq 125
+status=0
+run_program "$report/batch-2/suite" 1 10 "$report/foreign-id" || status=$?
+test "$status" -eq 125
+
+# Native counterparts of the host-source mutations in tools/quality_gate.py.
+anchor() {
+    awk -v line="$2" -v text="$3" -v offset="$4" \
+        'index($0, line) { print NR ":" index($0, text) + offset; exit }' "$1"
+}
+result=$(run_tests tests/native/curated.build --mutate || true)
+minimum=$(anchor src/parse.ccx 'return value == max ? min_i64 :' '?' 0)
+upper=$(anchor src/target.ccx '&& value < top &&' 'value < top' 6)
+rounding='(data->size + alignment - 1) & ~((types::size_t)alignment - 1)'
+mask=$(anchor src/code.ccx "$rounding" '~(' 0)
+addend=$(anchor src/code.ccx "$rounding" '+ alignment - 1)' 12)
+expect_rows "^KILLED [0-9]+ src/parse\\.ccx:$minimum number load @[a-z.]*min_i64 -> -9223372036854775807 by " \
+    "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by " \
+    "^KILLED [0-9]+ src/code\\.ccx:$mask code_data complement -> drop complement by " \
+    "^KILLED [0-9]+ src/code\\.ccx:$addend code_data sub\\.wrap\\.i64 1 -> sub\\.wrap\\.i64 0 by "
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -421,7 +517,7 @@ log=$(cat "$report/mutation.log")
 for line in "Manifest: $work/suite.build" "Target: " "Filter: tests.runner::detects_mutations" \
     "Selected tests: 1 of " "  tests.runner::detects_mutations" \
     "    #mutate[tests.runner::add, arithmetic] at $work/suite.ccx:" \
-    "    #mutate[tests.runner::below, comparison] at " "Batch 1 of 1: 3 mutants in suite" \
+    "    #mutate[tests.runner::below, comparison] at " "Mutation batch 1: IDs 1-12 (suite)" \
     "by tests.runner::detects_mutations (assertion at $work/suite.ccx:" "Time: baseline "; do
     case "$log" in
         *"$line"*) ;;
@@ -503,5 +599,27 @@ result=$(run_tests "$work/suite.build" --filter=tests.runner::fits_multiple_batc
 case "$result" in
     *"Mutation binaries: 2"*"Mutation score: 100% (90 killed, 0 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "split mutation batches" ;;
+esac
+
+# A selection whose groups match nothing in its target is diagnosed. An aggregate result travels
+# as a pointer, but it never becomes a null pointer return.
+cat > "$work/empty.ccx" <<'SOURCE'
+module tests.empty;
+typedef struct { const char *first, *last; } Span;
+static int add(int a, int b) { return a + b; }
+static Span span(const char *text) { Span s = {text, text + 1}; return s; }
+
+#test
+#mutate[add, arithmetic]
+#mutate[span, pointer]
+void adds(void) { assert(add(1, 2) == 3); assert(span("a").last != 0); }
+SOURCE
+printf 'module tests.empty %s\ntest tests.empty\n' "$work/empty.ccx" > "$work/empty.build"
+status=0
+result=$(run_tests "$work/empty.build" --mutate 2>&1) || status=$?
+test "$status" -ne 0
+case "$result" in
+    *"no candidates in the selected operator groups"*span*) ;;
+    *) printf '%s\n' "$result" >&2; exit 1 ;;
 esac
 prune_reports build/test 'run-*'

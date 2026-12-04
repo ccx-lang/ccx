@@ -1,0 +1,81 @@
+module tests.curated;
+
+/*
+ * Native counterparts of the host-source mutations in tools/quality_gate.py. Each test runs the
+ * check that the gate uses and selects the operator group that produces the equivalent mutant.
+ */
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+import test.lexer_unit as checks;
+import ccx.target as target_module;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Target target;
+static types::Code code;
+
+/* min-integer: the constant group raises the loaded min_i64 by one. */
+#test
+#mutate[abi::number, constant]
+void parses_minimum_integer(void)
+{
+    const char *error = checks::verify_lexer();
+    assert(error == 0);
+}
+
+/* immediate-upper-bound: the comparison group turns value < top in fits into value <= top. */
+#test
+#mutate[module target_module, comparison]
+void bounds_signed_immediates(void)
+{
+    const char *path = "targets/riscv64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::int64_t args[types::MAX_OPERANDS] = {10, 10, 2047};
+    const types::Rule *rule;
+    types::Parser p;
+    abi::parser_init(&p, path, description);
+    abi::target_parse(&target, &p);
+    rule = abi::target_rule(&target, "add.wrap.i32.imm");
+    assert(rule != 0);
+    assert(abi::target_fits(&target, rule, args));
+    args[2] = 2048;
+    assert(!abi::target_fits(&target, rule, args));
+    args[2] = -2048;
+    assert(abi::target_fits(&target, rule, args));
+    args[2] = -2049;
+    assert(!abi::target_fits(&target, rule, args));
+    abi::host_resize(description, 0);
+}
+
+/*
+ * object-alignment: the unary and constant groups break the rounding of the next data offset.
+ * BSS is checked first: it stores no bytes, so a misplaced offset fails an assertion on every
+ * target instead of reaching the padding memset with a wrapped length.
+ */
+#test
+#mutate[abi::code_data, unary]
+#mutate[abi::code_data, constant]
+void aligns_data_objects(void)
+{
+    const unsigned char init[] = {42};
+    source::Location loc = {"data", 1, 1};
+    assert(abi::code_data(&code, types::BSS, loc, 0, 1, 1) == 0);
+    assert(abi::code_data(&code, types::BSS, loc, 0, 17, 16) == 16);
+    assert(code.data[types::BSS].size == 33);
+    assert(abi::code_data(&code, types::DATA, loc, init, 1, 1) == 0);
+    assert(abi::code_data(&code, types::DATA, loc, init, 1, 8) == 8);
+    assert(code.data[types::DATA].size == 9 && code.data[types::DATA].alignment == 8);
+    abi::host_resize(code.data[types::DATA].bytes, 0);
+}
