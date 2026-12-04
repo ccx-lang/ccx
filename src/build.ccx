@@ -387,6 +387,8 @@ static void host_view(HostText *text, const types::SourceModule *unit, const typ
     types::Parser first = unit->body;
     const char *start = first.token_start;
     unsigned line = first.loc.line, padding, braces = 0;
+    if (unit->impl_location.path)
+        abi::fail(unit->impl_location, "host C output does not support impl blocks", 0);
     if (include) {
         host_text(text, "#include ", sizeof "#include " - 1);
         host_quoted(text, include, first.loc);

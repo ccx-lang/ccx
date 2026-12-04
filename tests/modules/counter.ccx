@@ -18,8 +18,6 @@ export const struct Token *opaque_token(void)
 }
 export struct Counter {
     Count value;
-    void add(Count delta);
-    Count get(const struct Counter *self);
 };
 
 static Count increment(Count value, Count delta)
@@ -27,12 +25,14 @@ static Count increment(Count value, Count delta)
     return value + delta;
 }
 
-void Counter::add(Count delta)
-{
-    self->value = increment(self->value, delta);
-}
+impl Counter {
+    void add(Count delta)
+    {
+        self->value = increment(self->get(), delta);
+    }
 
-Count Counter::get(void) const
-{
-    return self->value;
+    Count get(void) const
+    {
+        return self->value;
+    }
 }

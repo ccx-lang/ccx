@@ -34,7 +34,7 @@ flowchart LR
 
 ## 结构体成员函数
 
-以下语法使用显式接收者 `self`，让函数签名可以直接对应 C 调用约定。首版方法只适用于具有文件作用域 tag 的结构体。方法先在结构体中声明，再于文件作用域定义。
+成员函数适用于具有文件作用域 tag 的结构体。以下写法在结构体中声明方法，再于文件作用域以 `Tag::name` 定义。显式接收者 `self` 让函数签名直接对应 C 调用约定。模块还可以使用 [impl 块](#模块中的-impl-块)定义方法。
 
 ```c
 struct Counter {
@@ -79,7 +79,7 @@ next_counter()->add(1);    /* __ccx_m_7_Counter_3_add(next_counter(), 1) */
 
 语言以编译器自身构建所需的 C 子集为基线，包括整数、指针与函数指针、数组、结构体、枚举和多翻译单元。语言验收覆盖自举清单实际使用的源码、项目运行时模块，以及本节定义的结构体成员函数扩展。额外语言特性按具体需求提出并单独验收。
 
-下一轮的方法语法候选和后续能力见 [待办清单](TODO.md)。
+后续语言和编译器改进见 [待办清单](TODO.md)。
 
 ## IR 契约
 
@@ -269,9 +269,36 @@ ccx build bootstrap.manifest
 
 模块可用 `extern "C"` 声明或定义使用普通 C 链接名称的函数和对象。这个绑定在声明它的模块内可见，用于在迁移期与旧 C 单元及目标包提供的系统调用入口共用符号。声明接口可用 `export extern "C"` 公开某个绑定，使导入者用模块别名引用同一个 C 链接符号。公开范围按声明模块检查。[混合链接示例](tests/modules/abi_build.ccx)
 
-模块成员函数可省略接收者参数，在体内通过 `self` 访问对象。尾置 `const` 对应指向只读对象的接收者。可运行 [两模块示例](tests/modules/build.ccx) 验证这条路径，后续迁移与自举验收见 [自身迭代计划](EVOLUTION.md)。
-
 目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。构建从 `entry` 指定的模块和 `link` 指定的链接根发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。
+
+### 模块中的 `impl` 块
+
+新模块可以用 `impl Tag { ... }` 定义结构体方法。每个方法的定义同时提供签名。`impl` 是上下文关键字，在普通声明和表达式中仍可作标识符。
+
+```c
+module util.counter;
+
+export struct Counter {
+    int value;
+};
+
+impl Counter {
+    void add(int delta) {
+        self->value = self->get() + delta;
+    }
+
+    int get(void) const {
+        return self->value;
+    }
+}
+```
+
+- `impl` 位于模块文件作用域，目标必须是本模块已经定义的具名结构体。同一结构体可以有多个块，方法名与结构体字段及其他方法共享同一命名空间。
+- 块内是实例方法定义，接收者隐式命名为 `self`，尾置 `const` 对应指向只读对象的指针。编译器先登记整个块的方法签名，再分析各方法体，因此同一块内可以调用在后面定义的方法。块与块之间按文件声明顺序查找。
+- 方法沿用结构体的导出规则。导出完整结构体时，公开方法签名进入模块接口摘要。改动方法体可以复用导入方的缓存，改动公开签名会重新检查直接导入方。布局、调用规则和链接符号与原方法语法一致。
+- 模块仍支持结构体内声明加 `Tag::name` 定义的写法，其中接收者可显式声明或省略。项目的宿主 C 输出面向 C 链接声明，遇到 `impl` 会给出诊断。可执行文件和 ELF 对象通过模块构建生成。
+
+[两模块示例](tests/modules/build.ccx)展示跨模块调用、隐式 `self`、尾置 `const` 和接收者单次求值。
 
 ## 开发门禁
 

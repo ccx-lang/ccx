@@ -91,6 +91,62 @@ fi
 grep -q 'discarded const qualifier' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+reject_impl()
+{
+    cat tests/modules/main.ccx > "$tmp/bad_module.ccx"
+    printf '\n%s\n' "$1" >> "$tmp/bad_module.ccx"
+    if "$ccx" build "$tmp/bad_build.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "$2" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+
+reject_impl 'impl counter::Counter { }' 'impl requires a structure owned by this module: counter'
+reject_impl 'struct Missing; impl Missing { }' 'impl requires a defined structure tag: Missing'
+reject_impl 'union Choice { int value; }; impl Choice { }' 'impl requires a defined structure tag: Choice'
+reject_impl 'export impl Counter { }' 'member method linkage follows its structure'
+reject_impl 'impl Counter { int unrelated(void) { return 0; } }' 'duplicate structure member: unrelated'
+reject_impl 'impl Counter { void reset(void) {} void reset(void) {} }' 'duplicate structure member: reset'
+reject_impl 'impl Counter { void reset(void) {} } impl Counter { void reset(void) {} }' 'duplicate structure member: reset'
+reject_impl 'impl Counter { void reset(void); }' 'expected token: {'
+reject_impl 'impl Counter { void reset(void) {' 'unterminated method body: reset'
+reject_impl 'impl Counter {' 'unterminated impl block'
+reject_impl 'impl Counter { void reset(int self) {} }' 'method parameter conflicts with self'
+reject_impl 'impl Counter { void reset(void) const { self->unrelated = 0; } }' 'assignment requires a modifiable lvalue'
+
+cat > "$tmp/impl_names.ccx" <<'MODULE'
+module test.impl_names;
+typedef int impl;
+struct impl { int value; };
+impl impl {
+    impl get(void) const { return self->value; }
+}
+impl impl {
+    void set(impl value) {
+        if (value != '}') {
+            self->value = value;
+        }
+    }
+}
+impl main(void) {
+    struct impl impl = {0};
+    impl.set(42);
+    return impl.get();
+}
+MODULE
+cat > "$tmp/impl_names_build.ccx" <<MANIFEST
+target targets/riscv64-linux-lp64.target
+module test.impl_names $tmp/impl_names.ccx
+entry test.impl_names
+MANIFEST
+"$ccx" build "$tmp/impl_names_build.ccx" -o "$tmp/impl_names"
+if "$ccx" build "$tmp/impl_names_build.ccx" --emit=host-c -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'host C output does not support impl blocks' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 # The common interface reaches the entry through two independently built modules.
 cat > "$tmp/cache_common.ccx" <<'MODULE'
 module cache.common;
@@ -98,9 +154,10 @@ export enum { OFFSET = 1 };
 export typedef struct { int weight; } Item;
 export struct Answer {
     int value;
-    int get(void) const;
 };
-int Answer::get(void) const { return self->value; }
+impl Answer {
+    int get(void) const { return self->value; }
+}
 static int body(void) { const char *word = "A"; return *word - 64; }
 export int value(void) { return body(); }
 MODULE
@@ -176,6 +233,23 @@ grep -Fxq 'analyzed 1' "$tmp/cache_private.stats"
 grep -Fxq 'module cache.common generated' "$tmp/cache_private.stats"
 "$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_private_clean"
 cmp "$tmp/cache_private" "$tmp/cache_private_clean"
+# A method body is private, while a method signature is part of the record interface.
+sed 's/return self->value;/return self->value + 0;/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
+mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
+cache_build method_body
+grep -Fxq 'analyzed 1' "$tmp/cache_method_body.stats"
+grep -Fxq 'module cache.common generated' "$tmp/cache_method_body.stats"
+"$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_method_body_clean"
+cmp "$tmp/cache_method_body" "$tmp/cache_method_body_clean"
+sed 's/int get(void) const/long get(void) const/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
+mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
+cache_build method_signature
+grep -Fxq 'analyzed 3' "$tmp/cache_method_signature.stats"
+grep -Fxq 'module cache.left generated' "$tmp/cache_method_signature.stats"
+grep -Fxq 'module cache.right generated' "$tmp/cache_method_signature.stats"
+grep -Fxq 'module cache.entry reused' "$tmp/cache_method_signature.stats"
+"$ccx" build "$tmp/cache_manifest.ccx" -o "$tmp/cache_method_signature_clean"
+cmp "$tmp/cache_method_signature" "$tmp/cache_method_signature_clean"
 # A changed exported enum value affects direct users and keeps their API stable.
 sed 's/OFFSET = 1/OFFSET = 2/' "$tmp/cache_common.ccx" > "$tmp/cache_edit"
 mv "$tmp/cache_edit" "$tmp/cache_common.ccx"
@@ -1090,9 +1164,12 @@ if [ -n "${QEMU_RISCV64:-}" ] || { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" 
     run_target "$tmp/volatile"
     run_target "$tmp/memory_alignment"
     run_target "$tmp/modules"
+    run_target "$tmp/impl_names"
     run_target "$tmp/modules_platform"
     run_target "$tmp/cache_warm"
     run_target "$tmp/cache_private"
+    run_target "$tmp/cache_method_body"
+    run_target "$tmp/cache_method_signature"
     run_target "$tmp/modules_abi"
     run_target "$tmp/modules_bytes"
     run_target "$tmp/goto"

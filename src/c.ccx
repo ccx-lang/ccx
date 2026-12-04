@@ -431,6 +431,20 @@ static Member *member(Record *r, const char *name)
     return 0;
 }
 
+static Member *add_member(Record *r, const char *name, CType type, source::Location loc)
+{
+    Member *m;
+    if (member(r, name))
+        abi::fail(loc, "duplicate structure member", name);
+    if (r->count == C_MEMBERS)
+        abi::fail(loc, "too many structure members", r->name);
+    m = &r->members[r->count++];
+    abi::strcpy(m->name, name);
+    m->type = type;
+    m->method = -1;
+    return m;
+}
+
 static void decimal(char *out, unsigned value)
 {
     char digits[16];
@@ -630,12 +644,12 @@ static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int 
 }
 
 static void method_parameters(Frontend *c, Declarator *decl, CType result, unsigned record,
-                              source::Location loc)
+                              int implicit, source::Location loc)
 {
     CType receiver;
     unsigned i;
     parameter_list(c, decl, result);
-    if (c->unit && (!decl->type.argc || abi::strcmp(decl->params[0].name, "self"))) {
+    if (implicit || (c->unit && (!decl->type.argc || abi::strcmp(decl->params[0].name, "self")))) {
         int readonly = abi::take(c->p, "const");
         if (decl->type.argc == types::MAX_ARGS)
             abi::fail(loc, "too many C parameters including self", 0);
@@ -661,6 +675,16 @@ static void method_parameters(Frontend *c, Declarator *decl, CType result, unsig
                 abi::fail(loc, "method parameter conflicts with self", 0);
 }
 
+static void declare_method(Frontend *c, const Record *r, Member *m, const Declarator *decl,
+                           source::Location loc)
+{
+    char symbol[types::NAME_SIZE];
+    method_name(symbol, r->name, m->name, loc);
+    m->method = add_function(c, loc, symbol, &decl->type);
+    if (c->unit)
+        c->module->functions[m->method].internal = !r->public_layout;
+}
+
 static void record_body(Frontend *c, Record *r, unsigned index)
 {
     types::Parser *p = c->p;
@@ -676,27 +700,15 @@ static void record_body(Frontend *c, Record *r, unsigned index)
         }
         base = base_type(c, 0);
         do {
-            Member *m;
             char id[types::NAME_SIZE];
             CType type = declarator(c, base, id, 1);
-            if (member(r, id))
-                abi::fail(loc, "duplicate structure member", id);
-            if (r->count == C_MEMBERS)
-                abi::fail(loc, "too many structure members", r->name);
-            m = &r->members[r->count++];
-            abi::strcpy(m->name, id);
-            m->type = type;
-            m->method = -1;
+            Member *m = add_member(r, id, type, loc);
             if (is(c, "(")) {
                 Declarator decl;
-                char symbol[types::NAME_SIZE];
                 if (!r->name[0] || r->is_union)
                     abi::fail(loc, "member methods require a named structure", id);
-                method_parameters(c, &decl, type, index, loc);
-                method_name(symbol, r->name, id, loc);
-                m->method = add_function(c, loc, symbol, &decl.type);
-                if (c->unit)
-                    c->module->functions[m->method].internal = !r->public_layout;
+                method_parameters(c, &decl, type, index, 0, loc);
+                declare_method(c, r, m, &decl, loc);
             } else {
                 unsigned field_align, field_size = layout(c, type, &field_align, loc);
                 if (r->is_union) {
@@ -3143,6 +3155,99 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         c->global_exports[abi::ir_global(c->module, symbol)] = c->unit;
 }
 
+typedef struct {
+    types::Parser body;
+    Declarator decl;
+    unsigned id;
+} ImplMethod;
+
+static int impl_header(Frontend *c)
+{
+    types::Parser look;
+    if (!c->unit || !is(c, "impl"))
+        return 0;
+    look = *c->p;
+    abi::next(&look);
+    if (!identifier(look.text))
+        return 0;
+    abi::next(&look);
+    if (abi::take(&look, "::")) {
+        if (!identifier(look.text))
+            return 0;
+        abi::next(&look);
+    }
+    return !abi::strcmp(look.text, "{");
+}
+
+static void skip_method_body(Frontend *c, const char *name)
+{
+    types::Parser *p = c->p;
+    unsigned depth = 1;
+    source::Location loc = p->loc;
+    abi::expect(p, "{");
+    while (depth) {
+        if (!p->text[0])
+            abi::fail(loc, "unterminated method body", name);
+        if (is(c, "{"))
+            ++depth;
+        else if (is(c, "}"))
+            --depth;
+        abi::next(p);
+    }
+}
+
+static void impl_block(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    char id_text[types::NAME_SIZE], tag[types::NAME_SIZE];
+    int index;
+    Record *r;
+    ImplMethod *methods = 0;
+    unsigned count = 0, i;
+    abi::expect(p, "impl");
+    abi::name(p, id_text);
+    if (is(c, "::"))
+        abi::fail(loc, "impl requires a structure owned by this module", id_text);
+    scoped_symbol(tag, c->unit, id_text, loc);
+    index = tag_id(c, tag);
+    if (index < 0 || !c->records[index].complete || c->records[index].is_union)
+        abi::fail(loc, "impl requires a defined structure tag", id_text);
+    r = &c->records[index];
+    if (!c->unit->impl_location.path)
+        c->unit->impl_location = loc;
+    abi::expect(p, "{");
+    /* Register all signatures before lowering any method body. */
+    while (!abi::take(p, "}")) {
+        Member *m;
+        ImplMethod *method;
+        CType base, type;
+        loc = p->loc;
+        if (!p->text[0])
+            abi::fail(loc, "unterminated impl block", tag);
+        base = base_type(c, 0);
+        type = declarator(c, base, id_text, 1);
+        if (!methods)
+            methods = abi::host_resize(0, (C_MEMBERS - r->count) * sizeof *methods);
+        m = add_member(r, id_text, type, loc);
+        method = &methods[count++];
+        method_parameters(c, &method->decl, type, (unsigned)index, 1, loc);
+        declare_method(c, r, m, &method->decl, loc);
+        method->id = (unsigned)m->method;
+        method->body = *p;
+        skip_method_body(c, id_text);
+    }
+    for (i = 0; i < count; ++i) {
+        ImplMethod *method = &methods[i];
+        c->p = &method->body;
+        definition(c, method->id, &method->decl, c->module->functions[method->id].loc);
+    }
+    c->p = p;
+    if (count)
+        c->unit->defines_symbols = 1;
+    abi::host_resize(methods, 0);
+}
+
 static void external(Frontend *c)
 {
     Declarator decl;
@@ -3151,6 +3256,12 @@ static void external(Frontend *c)
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
     c->exporting = c->unit && abi::take(c->p, "export");
+    if (impl_header(c)) {
+        if (c->exporting)
+            abi::fail(loc, "member method linkage follows its structure", 0);
+        impl_block(c);
+        return;
+    }
     if (is(c, "#")) {
         if (c->unit)
             abi::fail(loc, "module directives belong before the declarations in the import list", 0);
@@ -3249,7 +3360,7 @@ static void external(Frontend *c)
     if (abi::ir_global(c->module, symbol) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", symbol);
     if (method_record >= 0)
-        method_parameters(c, &decl, type, (unsigned)method_record, loc);
+        method_parameters(c, &decl, type, (unsigned)method_record, 0, loc);
     else
         parameter_list(c, &decl, type);
     id = abi::ir_function(c->module, symbol);

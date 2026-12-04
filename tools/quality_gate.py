@@ -83,16 +83,22 @@ def record_layouts(clang, objcopy, compilers, report, env):
     log = directory / "compare.log"
     c_source = ROOT / "tests" / "struct_layout.c"
     methods = directory / "with-method.ccx"
+    impl = directory / "with-impl.ccx"
     source = c_source.read_text()
     marker = "/* method declarations */"
     if source.count(marker) != 1:
         raise GateError("record layout fixture needs one method insertion point")
-    methods.write_text("module test.record_layout;\n\n" +
-                       source.replace(marker, "int read_tag(void) const;") +
-                       "\nint Record::read_tag(void) const { return self->tag; }\n")
+    module_source = "module test.record_layout;\n\n" + source.replace("struct Record {", "export struct Record {")
+    caller = "\nexport int read(const struct Record *record) { return record->read_tag(); }\n"
+    methods.write_text(module_source.replace(marker, "int read_tag(void) const;") +
+                       "\nint Record::read_tag(void) const { return self->tag; }\n" + caller)
+    impl.write_text(module_source + "\nimpl Record { int read_tag(void) const { return self->tag; } }\n" + caller)
     manifest = directory / "build.ccx"
     manifest.write_text("target targets/riscv64-linux-lp64.target\n"
                         f"module test.record_layout {methods}\n")
+    impl_manifest = directory / "impl-build.ccx"
+    impl_manifest.write_text("target targets/riscv64-linux-lp64.target\n"
+                             f"module test.record_layout {impl}\n")
     profiles = (
         ("riscv64-linux-lp64", "riscv64-linux-gnu", ["-march=rv64im", "-mabi=lp64"]),
         ("aarch64-linux-lp64", "aarch64-linux-gnu", []),
@@ -116,6 +122,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
             variants = (
                 ("c", [compiler, f"--target={profile}", "--emit=obj", c_source]),
                 ("method", [compiler, "build", manifest, f"--target-file=targets/{profile}.target", "--emit=obj"]),
+                ("impl", [compiler, "build", impl_manifest, f"--target-file=targets/{profile}.target", "--emit=obj"]),
             )
             for mode, args in variants:
                 object_file = directory / f"{profile}-{name}-{mode}.o"
@@ -129,6 +136,12 @@ def record_layouts(clang, objcopy, compilers, report, env):
                                         f"ccx={actual}, Clang={reference_value}. See {log}")
                 with log.open("a") as record:
                     record.write(f"PASS {profile} {name} {mode}: {len(expected)} layout values match Clang\n")
+            legacy_object = directory / f"{profile}-{name}-method.o"
+            impl_object = directory / f"{profile}-{name}-impl.o"
+            if legacy_object.read_bytes() != impl_object.read_bytes():
+                raise GateError(f"{profile} {name} method objects differ between syntax forms. See {log}")
+            with log.open("a") as record:
+                record.write(f"PASS {profile} {name}: method declarations and impl yield identical ELF objects\n")
 
 
 def coverage(cov, profdata, cli, unit, runtime, report):

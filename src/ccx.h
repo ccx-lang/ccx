@@ -314,6 +314,7 @@ struct SourceModule {
     const char *path;
     char *text;
     Parser body;
+    Location impl_location;
     SourceImport *imports;
     unsigned import_count;
     ModuleKind kind;
