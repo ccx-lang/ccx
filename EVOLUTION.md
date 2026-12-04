@@ -150,6 +150,10 @@ cmp ccx-stage2 ccx-stage3
 
 本地分发包为 `build/bootstrap/5e4b4f8/ccx-5e4b4f8-linux-seeds.tar.gz`。回归、ELF 检查和进程追踪位于 `build/bootstrap/5e4b4f8/verification/`，三轮构建统计位于 `build/benchmarks/5e4b4f8/`。`5e4b4f8` 的完整 `make quality` 使用 LLVM 20，通过单元和目标语义回归、20,000 次 ASan 与 UBSan 模糊测试，以及预定义源码变异。宿主插桩版行覆盖率为 91.82%，分支覆盖率为 81.05%。该环境仅针对 LLVM libFuzzer 的 `StartRssThread` 应用了 LeakSanitizer 抑制。报告位于 `build/quality/run-vd8rqafl/`。
 
+### 编译器源码开始使用 `impl`
+
+`ea0bc67` 的静态种子已经能直接编译含 `impl` 的模块。`e745c10` 增加宿主 C 降级，`3830f44` 校验生成文件和模块源码的行号对齐。编译器源码在这两个过渡版本仍可由旧的宿主 C 工具构建。宿主构建将 `3830f44` 纳入固定种子链，再用它处理含 `impl HostText` 的构建驱动。静态种子沿用 `build bootstrap.ccx` 直接编译同一份模块源码。首个迁移类型负责生成宿主 C 和构建统计中使用的文本。[宿主构建规则](Makefile) · [构建驱动](src/build.ccx)
+
 ## 实施与独立验收
 
 | 顺序 | 实施 | 通过条件 |
