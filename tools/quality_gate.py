@@ -159,6 +159,59 @@ def host_impl(clang, compiler, report, env):
     command([executable], log, expected=42)
 
 
+def native_coverage(compiler, report, env, rv64, all_targets):
+    report.mkdir()
+    profiles = [("riscv64-linux-lp64", rv64)]
+    if all_targets:
+        for target, runner, machine in (("aarch64-linux-lp64", "QEMU_AARCH64", "aarch64"),
+                                         ("x86-64-linux-lp64", "QEMU_X86_64", "x86_64")):
+            if env.get(runner):
+                profiles.append((target, [env[runner]]))
+            elif platform.system() == "Linux" and platform.machine() == machine:
+                profiles.append((target, []))
+    tool = [sys.executable, ROOT / "tools/coverage.py"]
+    fixture = Path("tests/native_coverage.c")
+    for target, runner in profiles:
+        output = report / target
+        output.mkdir()
+        log = output / "coverage.log"
+        executable_file = output / "coverage"
+        map_file = output / "coverage.map"
+        first, second = output / "first.profile", output / "second.profile"
+        command([compiler, f"--target={target}", "--emit=exe", f"--coverage-map={map_file}",
+                 fixture, "-o", executable_file], log, env)
+        for profile, args in ((first, ["yes"]), (second, [])):
+            command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile",
+                     profile, *runner, executable_file, *args], log, expected=42)
+        result = output / "coverage.json"
+        command([*tool, map_file, first, second, "--min-branches=100"], log, output=result)
+        source_file = json.loads(result.read_text())["files"][str(fixture)]
+        unused = str(fixture.read_text().splitlines().index("    return 0;") + 1)
+        counts = sorted((b["true"], b["false"]) for b in source_file["branches"])
+        if source_file["lines"].get(unused) != 0 or counts != [(1, 1), (1, 1), (3, 2)]:
+            raise GateError(f"unexpected native coverage counts. See {result}")
+        command([*tool, map_file, first, "--min-branches=100"], log, expected=1)
+        wrong = output / "wrong.profile"
+        payload = bytearray(second.read_bytes())
+        payload[8] ^= 1
+        wrong.write_bytes(payload)
+        command([*tool, map_file, wrong], log, expected=2)
+
+    output = report / "modules"
+    output.mkdir()
+    log = output / "coverage.log"
+    executable_file, map_file, profile = (output / name for name in ("coverage", "coverage.map", "coverage.profile"))
+    command([compiler, "build", "tests/modules/build.ccx", f"--coverage-map={map_file}", "-o", executable_file], log, env)
+    command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile", profile,
+             *rv64, executable_file], log, expected=42)
+    result = output / "coverage.json"
+    command([*tool, map_file, profile], log, output=result)
+    files = json.loads(result.read_text())["files"]
+    for source in ("tests/modules/counter.ccx", "tests/modules/main.ccx"):
+        if source not in files or not any(files[source]["lines"].values()):
+            raise GateError(f"missing native coverage for {source}. See {result}")
+
+
 def coverage(cov, profdata, cli, unit, runtime, report):
     log = report / "coverage.log"
     profiles = sorted(report.glob("*.profraw"))
@@ -353,6 +406,9 @@ def run(args, report):
         directory = report / f"host-c-{name}"
         directory.mkdir()
         host_impl(clang, compiler, directory, env)
+    print("Checking CCX native coverage profiles", flush=True)
+    for name, compiler in compilers:
+        native_coverage(compiler, report / f"native-coverage-{name}", env, runner, name == "hosted")
 
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)

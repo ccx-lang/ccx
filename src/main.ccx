@@ -41,19 +41,20 @@ static void choose_target(const char *id, const char *path)
 
 int main(int argc, char **argv)
 {
-    const char *target_path = 0, *target_id = 0, *out = 0, *input;
+    const char *target_path = 0, *target_id = 0, *out = 0, *input, *coverage_map = 0;
     const char *inputs[types::MAX_FUNCS], *mode = 0;
     const char *format = "obj";
     source::Location loc = {0};
     types::Parser p;
     types::CSource c_source = {0};
+    types::Coverage coverage = {0};
     char *source;
     int arg, exe, emit_ir;
     unsigned count = 0;
 
     if (argc >= 2 && !abi::strcmp(argv[1], "build")) {
-        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [-o OUTPUT]";
-        types::BuildOptions options = {argv[0], 0, 0};
+        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-o OUTPUT]";
+        types::BuildOptions options = {argv[0], 0, 0, 0};
         types::BuildFormat build_format = types::BUILD_EXECUTABLE;
         if (argc < 3)
             abi::fail(loc, "usage", usage);
@@ -68,6 +69,8 @@ int main(int argc, char **argv)
                 options.cache_directory = argv[arg] + 12;
             else if (!options.statistics && !abi::strncmp(argv[arg], "--stats=", 8) && argv[arg][8])
                 options.statistics = argv[arg] + 8;
+            else if (!options.coverage_map && !abi::strncmp(argv[arg], "--coverage-map=", 15) && argv[arg][15])
+                options.coverage_map = argv[arg] + 15;
             else if (!out && !abi::strcmp(argv[arg], "-o") && arg + 1 < argc)
                 out = argv[++arg];
             else
@@ -90,6 +93,8 @@ int main(int argc, char **argv)
             target_path = option + 14;
         } else if (!abi::strncmp(option, "--emit=", 7)) {
             format = option + 7;
+        } else if (!coverage_map && !abi::strncmp(option, "--coverage-map=", 15) && option[15]) {
+            coverage_map = option + 15;
         } else if (!abi::strcmp(option, "-o") && !out && arg + 1 < argc) {
             out = argv[++arg];
         } else if (*option != '-' && count < types::MAX_FUNCS) {
@@ -100,7 +105,7 @@ int main(int argc, char **argv)
     }
     if (!count || !out)
         abi::fail(loc, "usage",
-             "ccx --input=c|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin INPUT... -o OUTPUT");
+             "ccx --input=c|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--coverage-map=FILE] INPUT... -o OUTPUT");
     exe = !abi::strcmp(format, "exe");
     emit_ir = !abi::strcmp(format, "ir");
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
@@ -114,6 +119,10 @@ int main(int argc, char **argv)
         else if (len >= 2 && !abi::strcmp(input + len - 2, ".c"))
             mode = "c";
     }
+    if (coverage_map && (!exe || abi::strcmp(mode, "c")))
+        abi::fail(loc, "coverage requires C executable output", 0);
+    if (coverage_map && !abi::strcmp(coverage_map, out))
+        abi::fail(loc, "coverage map path matches executable output", out);
     if (!abi::strcmp(mode, "obj")) {
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
@@ -130,7 +139,9 @@ int main(int argc, char **argv)
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path);
         c_source.text = abi::host_read(input);
         abi::c_parser_init(&p, input, &c_source);
-        abi::c_parse(&module, &target, &p);
+        if (coverage_map)
+            abi::coverage_begin(&coverage, &target);
+        abi::c_parse_covered(&module, &target, &p, coverage_map ? &coverage : 0);
     } else {
         source = abi::host_read(input);
         abi::parser_init(&p, input, source);
@@ -148,7 +159,9 @@ int main(int argc, char **argv)
     if (exe && (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))
         abi::fail((source::Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
 
-    if (emit_ir) {
+    if (coverage_map) {
+        abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);
+    } else if (emit_ir) {
         abi::ir_write(out, &module);
     } else {
         abi::compile(&code, &module, &target, exe, !abi::strcmp(format, "obj"));

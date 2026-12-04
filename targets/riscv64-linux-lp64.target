@@ -3,7 +3,8 @@ target riscv64-linux-lp64 1;
 endian little;
 platform linux riscv64 lp64;
 elf 243 0;
-reloc.call 17;
+reloc.call 19;
+reloc.call.short 17;
 reloc.addr 23 24 12;
 reloc.absolute 2;
 stack 2 16;
@@ -120,9 +121,11 @@ rule cmp.nz sltu ($0, 0, $0);
 rule cmp.lt.s slt ($0, $0, $1);
 rule cmp.lt.u sltu ($0, $0, $1);
 rule return jalr (0, 1, 0);
-rule call jal (1, $0);
+rule call { auipc (1, $0); jalr (1, 1, $1); }
+rule call.short jal (1, $0);
 rule call.indirect jalr (1, $0, 0);
 rule jump jal (0, $0);
+rule jump.long { auipc (5, $0); jalr (0, 5, $1); }
 rule branch.zero beq ($0, 0, $1);
 rule entry.argc ld ($0, $1, 0);
 rule entry.argv addi ($0, $1, 8);

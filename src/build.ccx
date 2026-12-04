@@ -715,6 +715,157 @@ static void digest_bytes(unsigned char output[types::DIGEST_SIZE], const void *b
     abi::digest_finish(&digest, output);
 }
 
+extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target)
+{
+    unsigned char layout[4];
+    if (abi::strcmp(target->os, "linux"))
+        abi::fail((source::Location){0}, "coverage output requires a Linux target", target->name);
+    coverage->entry_args = -1;
+    abi::digest_init(&coverage->sources);
+    abi::digest_update(&coverage->sources, target->name, abi::strlen(target->name) + 1);
+    abi::put_le(layout, abi::target_layout(target), sizeof layout);
+    abi::digest_update(&coverage->sources, layout, sizeof layout);
+}
+
+static void coverage_entry(types::Coverage *coverage, const types::Module *module)
+{
+    int id = abi::ir_function(module, "main");
+    const types::Function *main;
+    if (id < 0 || module->functions[id].declared || module->functions[id].internal)
+        return;
+    main = &module->functions[id];
+    if (main->result != types::I32 || (main->argc &&
+        (main->argc != 2 || main->def[0].type != types::I32 || main->def[1].type != types::PTR ||
+         main->def[1].byval.size)))
+        abi::fail(main->loc, "executable entry requires main() or main(i32, ptr) returning i32", 0);
+    coverage->entry_args = (int)main->argc;
+}
+
+static HostText coverage_mapping(types::Coverage *coverage)
+{
+    HostText map = {0};
+    unsigned char source_digest[types::DIGEST_SIZE];
+    unsigned i;
+    abi::digest_finish(&coverage->sources, source_digest);
+    map.append("CCXMAP1", 8);
+    map.append((const char *)source_digest, sizeof source_digest);
+    for (i = 0; i < coverage->count; ++i) {
+        const types::CoverageSite *site = &coverage->sites[i];
+        unsigned char fields[20];
+        types::size_t length = abi::strlen(site->loc.path);
+        abi::put_le(fields, site->loc.line, 4);
+        abi::put_le(fields + 4, site->loc.column, 4);
+        abi::put_le(fields + 8, site->first, 4);
+        abi::put_le(fields + 12, site->count, 4);
+        abi::put_le(fields + 16, length, 4);
+        map.append((const char *)fields, sizeof fields);
+        map.append(site->loc.path, length);
+    }
+    return map;
+}
+
+static types::ElfImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
+                                       const types::Coverage *coverage, const HostText *map)
+{
+    const char path[] = "<coverage runtime>";
+    const char syscall[] = "extern long __ccx_syscall6(long,long,long,long,long,long,long);\n";
+    const char support[] =
+        "void __ccx_cov_hit(int n) { ++counts[n]; }\n"
+        "void __ccx_cov_branch(int n, int truth) { ++counts[n + !truth]; }\n"
+        "static void write_profile(const void *data, unsigned long size) {\n"
+        "    const unsigned char *p = data;\n"
+        "    while (size) {\n"
+        "        long n = __ccx_syscall6(3, (long)p, (long)size, 0, 0, 0, write_nr);\n"
+        "        if (n == -4) continue;\n"
+        "        if (n <= 0) return;\n"
+        "        p += n;\n"
+        "        size -= n;\n"
+        "    }\n"
+        "}\n";
+    const char finish[] = "write_profile(header, sizeof header);\n"
+                          "write_profile(counts, sizeof counts);\n"
+                          "return status; }\n";
+    const char with_args[] = "extern int main(int, char **);\n"
+                             "int __ccx_cov_start(int argc, char **argv) { int status = main(argc, argv);\n";
+    const char without_args[] = "extern int main(void);\n"
+                                "int __ccx_cov_start(void) { int status = main();\n";
+    unsigned char header[8 + types::DIGEST_SIZE];
+    HostText text = {0};
+    types::CSource source = {0};
+    types::ElfImage image = {"<coverage runtime>", 0, 0};
+    types::Parser parser;
+    unsigned i = 0;
+    int write_nr;
+    const char *id;
+    while ((id = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, i++, &write_nr)) != 0)
+        if (!abi::strcmp(id, "SYS_WRITE"))
+            break;
+    if (!id)
+        abi::fail((source::Location){0}, "coverage requires SYS_WRITE in the target", target->name);
+    if (coverage->entry_args < 0)
+        abi::fail((source::Location){0}, "missing main definition", 0);
+    abi::memcpy(header, "CCXPRO1", 8);
+    digest_bytes(header + 8, map->data, map->size);
+    text.append(syscall, sizeof syscall - 1);
+    text.append("enum { write_nr = ", sizeof "enum { write_nr = " - 1);
+    text.decimal((unsigned)write_nr);
+    text.append(" };\nstatic unsigned long counts[", sizeof " };\nstatic unsigned long counts[" - 1);
+    text.decimal(coverage->counters);
+    text.append("];\nstatic const unsigned char header[] = {", sizeof "];\nstatic const unsigned char header[] = {" - 1);
+    for (i = 0; i < sizeof header; ++i) {
+        text.decimal(header[i]);
+        text.append(",", 1);
+    }
+    text.append("};\n", 3);
+    text.append(support, sizeof support - 1);
+    if (coverage->entry_args)
+        text.append(with_args, sizeof with_args - 1);
+    else
+        text.append(without_args, sizeof without_args - 1);
+    text.append(finish, sizeof finish);
+    source.text = text.data;
+    abi::c_parser_init(&parser, path, &source);
+    abi::c_parse(module, target, &parser);
+    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_hit")].name, "ccx.coverage.hit");
+    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_branch")].name, "ccx.coverage.branch");
+    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
+    /* The entry ABI accepts any pointer type for argv. */
+    module->functions[abi::ir_function(module, "main")].abi_shape = 0;
+    abi::ir_validate(module);
+    abi::compile(code, module, target, 0, 1);
+    image.bytes = abi::elf_image(target, module, code, 0, &image.size);
+    abi::code_reset(code);
+    abi::ir_free_module(module);
+    abi::host_resize(text.data, 0);
+    return image;
+}
+
+static void coverage_link(const char *output, const char *map_path, const types::Target *target, types::Module *module,
+                          types::Code *code, types::ElfImage *objects, unsigned count, types::Coverage *coverage)
+{
+    HostText map = coverage_mapping(coverage);
+    objects[count] = coverage_runtime(target, module, code, coverage, &map);
+    abi::elf_link_images(target, module, code, objects, count + 1, "ccx.coverage.start");
+    abi::elf_write(output, target, module, code, 1);
+    abi::host_write(map_path, map.data, map.size, 0);
+    abi::host_resize(objects[count].bytes, 0);
+    abi::host_resize(map.data, 0);
+    abi::host_resize(coverage->sites, 0);
+}
+
+extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
+                     types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path)
+{
+    types::ElfImage objects[2] = {{source_path, 0, 0}};
+    coverage_entry(coverage, module);
+    abi::compile(code, module, target, 0, 1);
+    objects[0].bytes = abi::elf_image(target, module, code, 0, &objects[0].size);
+    abi::code_reset(code);
+    abi::ir_free_module(module);
+    coverage_link(output, map, target, module, code, objects, 1, coverage);
+    abi::host_resize(objects[0].bytes, 0);
+}
+
 static void open_cache(types::ModuleCache *cache, const types::BuildOptions *options, const char *description)
 {
     types::size_t size;
@@ -897,7 +1048,7 @@ static unsigned emit_module_objects(const ModuleBuild *build, const types::Modul
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ElfImage *objects, types::BuildFormat format, const char *output,
-                                const types::ModuleCache *cache, BuildStats *stats)
+                                const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage)
 {
     types::SourceModule *entry = 0;
     types::SourceModule *roots[types::MAX_FUNCS];
@@ -942,8 +1093,11 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         begin = abi::host_monotonic_ns();
     }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
-                         format == types::BUILD_EXECUTABLE ? &owners : 0, cache, format == types::BUILD_HOST_C);
+                         format == types::BUILD_EXECUTABLE ? &owners : 0, cache, format == types::BUILD_HOST_C,
+                         coverage);
     abi::ir_validate(ir);
+    if (coverage)
+        coverage_entry(coverage, ir);
     if (stats->enabled) {
         for (i = 0; i < build.count; ++i)
             if (!build.order[i]->artifact)
@@ -977,9 +1131,11 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
     Manifest config = {0};
-    types::ElfImage objects[2 * types::MAX_FUNCS];
+    types::ElfImage objects[2 * types::MAX_FUNCS + 1];
     types::Parser p;
     types::ModuleCache cache = {0};
+    types::Coverage coverage = {0};
+    types::Coverage *profile = options->coverage_map ? &coverage : 0;
     BuildStats stats = {0};
     types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
@@ -995,6 +1151,11 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::fail((source::Location){manifest, 0, 0}, "cache and statistics require executable build output", 0);
     if (options->statistics && !abi::strcmp(output, options->statistics))
         abi::fail((source::Location){manifest, 0, 0}, "statistics path matches output", output);
+    if (profile && (format != types::BUILD_EXECUTABLE || options->cache_directory))
+        abi::fail((source::Location){manifest, 0, 0}, "coverage requires executable output without a module cache", 0);
+    if (profile && (!abi::strcmp(output, options->coverage_map) ||
+        (options->statistics && !abi::strcmp(options->statistics, options->coverage_map))))
+        abi::fail((source::Location){manifest, 0, 0}, "coverage map path matches another output", options->coverage_map);
     stats.enabled = options->statistics != 0;
 
     if (!target_path)
@@ -1004,6 +1165,8 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    if (profile)
+        abi::coverage_begin(profile, t);
     if (config.module_count)
         open_cache(&cache, options, description);
     abi::host_resize(description, 0);
@@ -1011,7 +1174,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         types::ElfImage object;
         if (!config.module_count || config.source_count)
             abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
-        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats);
+        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -1026,8 +1189,10 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         object->path = config.sources[i];
         source.text = abi::host_read(object->path);
         abi::c_parser_init(&p, object->path, &source);
-        abi::c_parse(m, t, &p);
+        abi::c_parse_covered(m, t, &p, profile);
         abi::ir_validate(m);
+        if (profile)
+            coverage_entry(profile, m);
         abi::compile(code, m, t, 0, 1);
         object->bytes = abi::elf_image(t, m, code, 0, &object->size);
         abi::code_reset(code);
@@ -1036,12 +1201,16 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
 
     if (config.module_count)
-        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats);
+        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats, profile);
     else if (config.entry || config.link_count)
         abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
-    abi::elf_link_images(t, m, code, objects, i);
-    abi::elf_write(output, t, m, code, 1);
+    if (profile) {
+        coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
+    } else {
+        abi::elf_link_images(t, m, code, objects, i, "main");
+        abi::elf_write(output, t, m, code, 1);
+    }
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;
         write_stats(options->statistics, &stats, abi::host_monotonic_ns() - begin);

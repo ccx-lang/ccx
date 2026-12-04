@@ -298,6 +298,18 @@ typedef struct {
     unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
 } ModuleCache;
 
+typedef struct {
+    Location loc;
+    unsigned first, count;
+} CoverageSite;
+
+typedef struct {
+    CoverageSite *sites;
+    unsigned count, capacity, counters;
+    int entry_args;
+    Digest sources;
+} Coverage;
+
 typedef struct SourceModule SourceModule;
 typedef enum { MODULE_SOURCE, MODULE_TARGET_LAYOUT, MODULE_TARGET_LINUX } ModuleKind;
 
@@ -337,12 +349,14 @@ void digest_update(Digest *d, const void *data, size_t size);
 void digest_finish(Digest *d, unsigned char output[DIGEST_SIZE]);
 
 void c_parse(Module *m, const Target *t, Parser *p);
+void c_parse_covered(Module *m, const Target *t, Parser *p, Coverage *coverage);
 typedef struct {
     uint16_t functions[MAX_FUNCS], globals[MAX_GLOBALS];
 } ModuleOwnership;
 
 void c_parse_modules(Module *m, const Target *t, SourceModule *const *order, unsigned count,
-                     const SourceModule *entry, ModuleOwnership *owners, const ModuleCache *cache, int host_c);
+                     const SourceModule *entry, ModuleOwnership *owners, const ModuleCache *cache,
+                     int host_c, Coverage *coverage);
 int ir_function(const Module *m, const char *name);
 int ir_global(const Module *m, const char *name);
 const char *ir_storage_name(Storage storage);
@@ -374,15 +388,18 @@ typedef struct {
 unsigned char *elf_image(const Target *target, const Module *module, Code *code,
                          int executable, size_t *image_length);
 void elf_link_images(const Target *target, Module *symbols, Code *code,
-                     const ElfImage *images, unsigned count);
+                     const ElfImage *images, unsigned count, const char *entry);
 typedef struct {
-    const char *program, *cache_directory, *statistics;
+    const char *program, *cache_directory, *statistics, *coverage_map;
 } BuildOptions;
 
 typedef enum { BUILD_EXECUTABLE, BUILD_OBJECT, BUILD_HOST_C } BuildFormat;
 
 void build_compiler(const char *manifest, const char *output, const char *target_path,
                     Target *t, Module *m, Code *code, BuildFormat format, const BuildOptions *options);
+void coverage_begin(Coverage *coverage, const Target *target);
+void coverage_executable(const char *output, const char *map, const Target *target,
+                     Module *module, Code *code, Coverage *coverage, const char *source_path);
 void elf_write(const char *path, const Target *target, const Module *module,
                Code *code, int executable);
 void elf_link(const Target *target, Module *symbols, Code *code,

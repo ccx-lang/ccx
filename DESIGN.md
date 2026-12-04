@@ -244,6 +244,8 @@ RV64 的 Linux 运行时用内核接口提供文件读写、诊断、进程退�
 
 静态指针初始值可以引用字符串、静态对象的直接地址、数组首元素或函数。文本 IR 用 `reloc @table, 0, @name;` 表示在对象中写入符号地址。RV64 目标包声明绝对重定位类型，ELF 对象用 `.rela.data` 和 `.rela.rodata` 保留这些引用，链接时检查范围、重叠和未定义符号。当前支持零加数的直接符号地址。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
 
+RV64 目标包用 `auipc` 与 `jalr` 编码直接调用。链接器按目标描述拆分 PC 相对偏移并检查范围与对齐。启动时传入 `argc` 和 `argv` 的跳转超过 `jal` 的范围时使用同一对指令完成尾跳转。旧对象里的 `R_RISCV_JAL` 调用仍可链接，保留其原编码范围。[RISC-V ELF 重定位](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#relocations)
+
 | 里程碑 | 成果和验收 |
 | --- | --- |
 | 1. IR 到 RV64 机器码 | 手写 IR 经过描述生成已知机器码。在 Linux RV64 上运行含整数运算、控制流和调用的 ELF。覆盖立即数边界、跨对象调用与全局地址、超出寄存器数的实参、栈帧和错误输入。 |
@@ -300,6 +302,28 @@ impl Counter {
 
 [两模块示例](tests/modules/build.ccx)展示跨模块调用、隐式 `self`、尾置 `const` 和接收者单次求值。
 
+## CCX 原生覆盖率
+
+`--coverage-map=FILE` 为 Linux 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中为函数入口、可执行语句以及自动对象的运行时初始化插入计数调用。短路运算、条件表达式、条件跳转和 `switch` 的逐个 `case` 比较分别记录真假次数。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+
+生成的程序从 `main` 正常返回后，把计数写到调用者打开的文件描述符 3，并传递 `main` 的退出码。覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。两项百分比都可以单独设定阈值。
+
+```sh
+./ccx --emit=exe --coverage-map=example.map example.c -o example
+qemu-riscv64 ./example 3>example.profile
+python3 tools/coverage.py example.map example.profile --min-lines=70 --min-branches=60
+```
+
+首版限可正常返回的单线程程序，使用常规文件存放计数。崩溃或直接结束进程的运行不会刷新数据。覆盖率构建使用整次构建分配的计数器编号，关闭模块缓存。该指标的分母按上述 CCX 插桩规则计算。
+
+用支持 `--coverage-map` 的静态种子执行 `make coverage-native`，可重建带插桩的 CCX，并用它执行 `tests/check.sh`。例如在 AArch64 Linux 上运行以下命令。可通过 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定继承文件描述符的运行器。种子需要模拟时用 `COVERAGE_SEED_RUNNER` 指定对应的执行程序。
+
+```sh
+make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp64
+```
+
+原始计数和 `coverage.json` 保存在 `build/native-quality/run.*`。用 `COVERAGE_MIN_LINES` 和 `COVERAGE_MIN_BRANCHES` 设置独立阈值。这条构建、运行和报告路径只使用 CCX 静态种子、目标运行环境与项目的 Python 报告工具。[报告工具](tools/coverage.py) · [自测驱动](tools/coverage_check.sh)
+
 ## 开发门禁
 
 `ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成编译器前端、目标描述、IR、机器码、ELF、构建驱动和命令行入口等模块的宿主 C。这些模块从共享模块导入类型和 C ABI 声明。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。[字节操作模块](runtime/bytes.ccx)
@@ -327,6 +351,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
 | C 结构体布局 | 分别以 Clang 和本编译器针对 RV64、AArch64、x86-64 编译同一份普通 C 声明，比较大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。在本编译器的模块版本中加入成员函数，再与同一份 Clang 结果比较。 |
 | LLVM 覆盖率 | 宿主版生产源码的行覆盖率至少 88%，分支覆盖率至少 70%。 |
+| CCX 原生覆盖率回归 | 检查未执行行、短路和循环的精确计数、多次运行合并、阈值失败，以及拒绝与映射不匹配的计数。用两模块程序验证跨模块计数。 |
 | libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |
 | 源码变异 | 单独重编译三个预定义变异，单元测试分别识别整数边界、立即数上限和数据对齐错误。 |
 

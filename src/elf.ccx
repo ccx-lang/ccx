@@ -813,9 +813,9 @@ static void link_object(const types::Target *target, types::Module *module, type
     }
 }
 
-static void finish_link(const types::Target *target, types::Module *symbols, types::Code *code)
+static void finish_link(const types::Target *target, types::Module *symbols, types::Code *code, const char *entry)
 {
-    int main_id = external_function(symbols, "main");
+    int main_id = external_function(symbols, entry);
     if (main_id < 0 || symbols->functions[main_id].declared)
         abi::fail((source::Location){0}, "missing main definition", 0);
     abi::code_bind_main(code, target, &symbols->functions[main_id]);
@@ -833,11 +833,11 @@ extern "C" void elf_link(const types::Target *target, types::Module *symbols, ty
         link_object(target, symbols, code, (Span){data, size}, (source::Location){paths[i], 0, 0});
         abi::host_resize(data, 0);
     }
-    finish_link(target, symbols, code);
+    finish_link(target, symbols, code, "main");
 }
 
 extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
-                     const types::ElfImage *images, unsigned count)
+                     const types::ElfImage *images, unsigned count, const char *entry)
 {
     unsigned i;
     abi::code_start(code, target);
@@ -845,5 +845,5 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
         const types::ElfImage *image = &images[i];
         link_object(target, symbols, code, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0});
     }
-    finish_link(target, symbols, code);
+    finish_link(target, symbols, code, entry);
 }

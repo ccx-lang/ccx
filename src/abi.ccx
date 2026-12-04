@@ -70,7 +70,7 @@ export extern "C" unsigned char *elf_image(const types::Target *target, const ty
 export extern "C" void elf_link(const types::Target *target, types::Module *symbols, types::Code *code,
               const char *const *paths, unsigned count);
 export extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
-                     const types::ElfImage *images, unsigned count);
+                     const types::ElfImage *images, unsigned count, const char *entry);
 export extern "C" void elf_write(const char *path, const types::Target *target, const types::Module *module,
                types::Code *code, int executable);
 export extern "C" unsigned char *host_read_binary(const char *path, types::size_t *size);
@@ -84,8 +84,13 @@ export extern "C" int c_character_constant(types::Parser *p, int signed_char);
 export extern "C" unsigned c_literal_byte(const unsigned char **input, const unsigned char *end, source::Location loc);
 export extern "C" types::uint64_t c_number(types::Parser *p, int *is_unsigned, int *is_long);
 export extern "C" void c_parse(types::Module *m, const types::Target *t, types::Parser *p);
+export extern "C" void c_parse_covered(types::Module *m, const types::Target *t, types::Parser *p, types::Coverage *coverage);
 export extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
-                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache, int host_c);
+                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
+                     int host_c, types::Coverage *coverage);
+export extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target);
+export extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
+                     types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path);
 export extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceModule *unit,
                     const types::SourceModule *entry);
 export extern "C" void c_parser_init(types::Parser *p, const char *path, const types::CSource *source);

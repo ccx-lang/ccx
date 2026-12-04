@@ -105,6 +105,8 @@ typedef struct {
     types::SourceModule *unit;
     const types::SourceModule *entry;
     types::ModuleOwnership *owners;
+    types::Coverage *coverage;
+    unsigned coverage_functions[2];
     unsigned unit_index;
     int exporting, host_c;
     const types::SourceModule *function_exports[types::MAX_FUNCS];
@@ -1186,11 +1188,52 @@ static types::Operation *jump(Frontend *c, unsigned id, source::Location loc)
     return op;
 }
 
-static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, source::Location loc)
+static void coverage_call(Frontend *c, source::Location loc, const types::Value *condition)
+{
+    types::Coverage *coverage = c->coverage;
+    unsigned branch_site = condition != 0, count = 1 + branch_site;
+    unsigned *function = &c->coverage_functions[branch_site];
+    types::Operation *op;
+    if (!*function) {
+        Prototype sig = {0};
+        sig.result = scalar(c, C_VOID);
+        sig.argc = count;
+        sig.args[0] = sig.args[1] = scalar(c, C_INT);
+        *function = 1 + (unsigned)add_function(c, loc, branch_site ? "ccx.coverage.branch" : "ccx.coverage.hit", &sig);
+    }
+    if (coverage->counters > types::MAX_GLOBAL_SIZE / 8 - count)
+        abi::fail(loc, "too many coverage counters", 0);
+    if (coverage->count == coverage->capacity) {
+        coverage->capacity = coverage->capacity ? coverage->capacity * 2 : 64;
+        coverage->sites = abi::host_resize(coverage->sites, coverage->capacity * sizeof *coverage->sites);
+    }
+    coverage->sites[coverage->count++] = (types::CoverageSite){loc, coverage->counters, count};
+    op = append(c, loc, types::CALL);
+    abi::strcpy(op->name, c->module->functions[*function - 1].name);
+    op->type = types::VOID;
+    op->argc = count;
+    op->args[0] = integer(loc, coverage->counters);
+    if (condition)
+        op->args[1] = *condition;
+    coverage->counters += count;
+}
+
+static void coverage_line(Frontend *c, source::Location loc)
+{
+    if (c->coverage && c->block >= 0)
+        coverage_call(c, loc, 0);
+}
+
+static void branch(Frontend *c, Expr test, unsigned yes, unsigned no, source::Location loc, int track)
 {
     test = decay(c, test);
     types::Value truth = load(c, test, loc);
-    types::Operation *op = append(c, loc, types::CBR);
+    types::Operation *op;
+    if (track && c->coverage) {
+        types::Value condition = convert(c, rvalue(test.type, truth), scalar(c, C_BOOL), loc);
+        coverage_call(c, loc, &condition);
+    }
+    op = append(c, loc, types::CBR);
     op->type = lower_type(c, test.type, loc);
     op->args[0] = truth;
     abi::strcpy(op->edges[0].label, c->fn->block[yes].name);
@@ -1444,6 +1487,7 @@ static Expr unary(Frontend *c);
 static CType unevaluated_type(Frontend *c, source::Location loc)
 {
     types::Function *previous = c->fn, *f = previous;
+    types::Coverage *coverage = c->coverage;
     int active = c->block;
     types::Block saved = {0};
     unsigned operations, definitions, blocks;
@@ -1461,7 +1505,9 @@ static CType unevaluated_type(Frontend *c, source::Location loc)
     operations = f->operations;
     definitions = f->definitions;
     blocks = f->blocks;
+    c->coverage = 0;
     t = unary(c).type;
+    c->coverage = coverage;
     while (c->module->global_count > globals) {
         types::Global *g = &c->module->globals[--c->module->global_count];
         abi::host_resize(g->initial, 0);
@@ -2161,7 +2207,7 @@ static Expr binary_expr(Frontend *c, int minimum)
         if (power <= PREC_LOGICAL_AND) {
             unsigned eval = block_new(c, loc), shortcut = block_new(c, loc), join = block_new(c, loc);
             int disjunction = *symbol == '|';
-            branch(c, left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc);
+            branch(c, left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc, 1);
             block_enter(c, shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
             block_enter(c, eval);
@@ -2213,7 +2259,7 @@ static Expr conditional(Frontend *c)
         int convert_yes = -1;
         Expr first, second;
         CType t;
-        branch(c, test, yes, no, loc);
+        branch(c, test, yes, no, loc, 1);
         block_enter(c, yes);
         first = decay(c, expression(c));
         abi::expect(c->p, ":");
@@ -2255,7 +2301,7 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, sourc
     store(c, to, load(c, from, loc), loc);
     next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
-    branch(c, test, end, step, loc);
+    branch(c, test, end, step, loc, 0);
     block_enter(c, step);
     jump_value(c, loop, next_offset.value, loc);
     block_enter(c, end);
@@ -2385,7 +2431,7 @@ static void clear_bytes(Frontend *c, Expr dest, unsigned size, source::Location 
     store(c, (Expr){byte, cursor.value, 1}, integer(loc, 0), loc);
     next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
-    branch(c, test, end, step, loc);
+    branch(c, test, end, step, loc, 0);
     block_enter(c, step);
     jump_value(c, loop, next_byte, loc);
     block_enter(c, end);
@@ -2671,8 +2717,10 @@ static void declaration(Frontend *c, unsigned scope)
             Expr dest = object(c, allocation, loc);
             Local *entry = local(c, name_text, dest, 0, scope, loc);
             entry->object.type = type;
-            if (initialized)
+            if (initialized) {
+                coverage_line(c, loc);
                 initialize(c, dest, loc);
+            }
             entry->object.type = allocation;
         }
     } while (abi::take(c->p, ","));
@@ -2730,7 +2778,7 @@ static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, 
     } else {
         if (loop->done < 0)
             loop->done = (int)block_new(c, loc);
-        branch(c, test, body, (unsigned)loop->done, loc);
+        branch(c, test, body, (unsigned)loop->done, loc, 1);
     }
 }
 
@@ -2858,7 +2906,7 @@ static void switch_statement(Frontend *c, source::Location loc)
         const Case *label = &selection.labels[i];
         unsigned next = block_new(c, loc);
         Expr matches = compute(c, types::COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
-        branch(c, matches, label->block, next, loc);
+        branch(c, matches, label->block, next, c->fn->block[label->block].loc, 1);
         block_enter(c, next);
     }
     jump(c, (unsigned)(selection.fallback >= 0 ? selection.fallback : done), loc);
@@ -2869,6 +2917,8 @@ static void statement(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
+    if (c->coverage && !is(c, "{") && !is(c, ";") && !is(c, "case") && !is(c, "default") && !label_ahead(p))
+        coverage_line(c, loc);
     if (is(c, "{")) {
         compound(c, c->local_count);
     } else if (abi::take(p, "goto")) {
@@ -2917,7 +2967,7 @@ static void statement(Frontend *c)
         abi::expect(p, ")");
         yes = block_new(c, loc);
         no = block_new(c, loc);
-        branch(c, test, yes, no, loc);
+        branch(c, test, yes, no, loc, 1);
         block_enter(c, yes);
         statement(c);
         if (abi::take(p, "else")) {
@@ -3012,6 +3062,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
         }
         local(c, decl->params[i].name, dest, 0, scope, loc);
     }
+    coverage_line(c, loc);
     compound(c, scope);
     for (i = 0; i < c->label_count; ++i)
         if (!c->labels[i].defined)
@@ -4326,16 +4377,27 @@ static void parse_unit(Frontend *c, types::Parser *p)
 {
     c->p = p;
     c->local_count = 0;
+    if (c->coverage) {
+        const char *text = c->unit ? c->unit->text : p->token_start;
+        abi::digest_update(&c->coverage->sources, p->path, abi::strlen(p->path) + 1);
+        abi::digest_update(&c->coverage->sources, text, abi::strlen(text) + 1);
+    }
     while (p->text[0])
         external(c);
 }
 
-extern "C" void c_parse(types::Module *m, const types::Target *t, types::Parser *p)
+extern "C" void c_parse_covered(types::Module *m, const types::Target *t, types::Parser *p, types::Coverage *coverage)
 {
     Frontend *c = start_frontend(m, t);
+    c->coverage = coverage;
     parse_unit(c, p);
     function_shapes(c);
     abi::host_resize(c, 0);
+}
+
+extern "C" void c_parse(types::Module *m, const types::Target *t, types::Parser *p)
+{
+    c_parse_covered(m, t, p, 0);
 }
 
 static void target_constant(Frontend *c, const char *name, int value)
@@ -4373,13 +4435,14 @@ static void add_target_modules(Frontend *c, types::SourceModule *const *order, u
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
                      const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
-                     int host_c)
+                     int host_c, types::Coverage *coverage)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
     c->entry = entry;
     c->owners = owners;
     c->host_c = host_c;
+    c->coverage = coverage;
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
         types::SourceModule *unit = order[i];
