@@ -1,0 +1,213 @@
+module tests.strings;
+
+/*
+ * The C string and memory functions of runtime/string.ccx and the byte primitives of
+ * runtime/bytes.ccx that they wrap. The Linux builds of the compiler link these modules and the
+ * macOS builds use libSystem instead, so this suite imports them on every target and tests the
+ * CCX definitions on macOS as well. The checks read results with their own loops rather than
+ * with the functions under test.
+ *
+ * Equivalent mutants that survive by design:
+ * - ccx_runtime_memmove: "d <= s" -> "d < s" copies backwards when both are equal, with the same
+ *   result.
+ */
+
+import runtime.string as strings;
+import runtime.bytes as bytes;
+
+typedef unsigned long size_t;
+
+extern "C" void *memcpy(void *dest, const void *src, size_t n);
+extern "C" void *memmove(void *dest, const void *src, size_t n);
+extern "C" void *memset(void *dest, int byte, size_t n);
+extern "C" int memcmp(const void *left, const void *right, size_t n);
+extern "C" void *memchr(const void *src, int byte, size_t n);
+extern "C" size_t strlen(const char *s);
+extern "C" int strcmp(const char *left, const char *right);
+extern "C" int strncmp(const char *left, const char *right, size_t n);
+extern "C" char *strcpy(char *dest, const char *src);
+extern "C" char *strcat(char *dest, const char *src);
+extern "C" char *strchr(const char *s, int byte);
+extern "C" char *strrchr(const char *s, int byte);
+extern "C" size_t strspn(const char *s, const char *accept);
+
+enum { FENCE = 0x5a };
+
+static unsigned char area[32];
+
+static void fence(void)
+{
+    unsigned i;
+    for (i = 0; i < sizeof area; ++i)
+        area[i] = FENCE;
+}
+
+/* area[first, first + size) holds text and every other byte still holds the fence. */
+static void expect_area(unsigned first, const char *text, unsigned size)
+{
+    unsigned i;
+    for (i = 0; i < sizeof area; ++i) {
+        if (i >= first && i < first + size)
+            assert(area[i] == (unsigned char)text[i - first]);
+        else
+            assert(area[i] == FENCE);
+    }
+}
+
+static int sign(int value)
+{
+    return value > 0 ? 1 : value < 0 ? -1 : 0;
+}
+
+#test
+#mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
+#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+void copies_and_fills_memory(void)
+{
+    fence();
+    assert(memcpy(area + 2, "abcdef", 5) == area + 2);
+    expect_area(2, "abcde", 5);
+    assert(memcpy(area + 2, "xyz", 0) == area + 2);
+    expect_area(2, "abcde", 5);
+
+    fence();
+    assert(memset(area + 3, 0x1c1, 4) == area + 3);
+    expect_area(3, "\xc1\xc1\xc1\xc1", 4);
+    assert(memset(area + 3, 0, 0) == area + 3);
+    expect_area(3, "\xc1\xc1\xc1\xc1", 4);
+    memset(area + 4, -1, 2);
+    expect_area(3, "\xc1\xff\xff\xc1", 4);
+}
+
+#test
+#mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
+#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+void moves_overlapping_memory(void)
+{
+    fence();
+    memcpy(area + 4, "abcdef", 6);
+    assert(memmove(area + 5, area + 4, 4) == area + 5);
+    expect_area(4, "aabcdf", 6);
+    assert(memmove(area + 4, area + 5, 5) == area + 4);
+    expect_area(4, "abcdff", 6);
+    assert(memmove(area + 4, area + 4, 6) == area + 4);
+    expect_area(4, "abcdff", 6);
+    assert(memmove(area + 6, area + 4, 0) == area + 6);
+    assert(memmove(area + 4, area + 6, 0) == area + 4);
+    expect_area(4, "abcdff", 6);
+}
+
+#test
+#mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
+#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+void compares_and_searches_memory(void)
+{
+    static const char haystack[] = "ab\0c\xff" "b";
+    assert(memcmp("abd", "abc", 3) > 0);
+    assert(memcmp("abc", "abd", 3) < 0);
+    assert(memcmp("abc", "abd", 2) == 0);
+    assert(memcmp("abc", "axc", 3) < 0);
+    assert(memcmp("x", "y", 0) == 0);
+    assert(memcmp("\x80", "\x7f", 1) > 0);
+    assert(memcmp("\x7f", "\x80", 1) < 0);
+
+    assert(memchr(haystack, 'b', 6) == haystack + 1);
+    assert(memchr(haystack, 0, 6) == haystack + 2);
+    assert(memchr(haystack, 'c', 6) == haystack + 3);
+    assert(memchr(haystack, 0xff, 6) == haystack + 4);
+    assert(memchr(haystack, -1, 6) == haystack + 4);
+    assert(memchr(haystack, 'b' + 256, 6) == haystack + 1);
+    assert(memchr(haystack, 'c', 3) == 0);
+    assert(memchr(haystack, 'c', 4) == haystack + 3);
+    assert(memchr(haystack, 'a', 0) == 0);
+    assert(memchr(haystack, 'z', 6) == 0);
+}
+
+#test
+#mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
+#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+void measures_and_compares_strings(void)
+{
+    static const char embedded[] = "ab\0cd";
+    assert(strlen("") == 0);
+    assert(strlen("a") == 1);
+    assert(strlen("hello, world") == 12);
+    assert(strlen(embedded) == 2);
+    assert(strlen(embedded + 3) == 2);
+
+    assert(strcmp("", "") == 0);
+    assert(strcmp("abc", "abc") == 0);
+    assert(sign(strcmp("abc", "abd")) == -1);
+    assert(sign(strcmp("abd", "abc")) == 1);
+    assert(sign(strcmp("ab", "abc")) == -1);
+    assert(sign(strcmp("abc", "ab")) == 1);
+    assert(sign(strcmp("", "a")) == -1);
+    assert(sign(strcmp("a", "")) == 1);
+    assert(sign(strcmp("\x80", "\x7f")) == 1);
+    assert(sign(strcmp("a\xff", "a\x01")) == 1);
+
+    assert(strncmp("abc", "abd", 0) == 0);
+    assert(strncmp("abc", "abd", 2) == 0);
+    assert(sign(strncmp("abc", "abd", 3)) == -1);
+    assert(sign(strncmp("abd", "abc", 3)) == 1);
+    assert(sign(strncmp("abd", "abc", 4)) == 1);
+    assert(strncmp("ab", "ab", 5) == 0);
+    assert(sign(strncmp("ab", "abc", 5)) == -1);
+    assert(sign(strncmp("abc", "ab", 3)) == 1);
+    assert(strncmp("abc", "ab", 2) == 0);
+    assert(sign(strncmp("\x80", "\x7f", 1)) == 1);
+    assert(sign(strncmp("x\x01", "x\xff", 2)) == -1);
+}
+
+#test
+#mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
+#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+void copies_and_appends_strings(void)
+{
+    fence();
+    assert(strcpy((char *)area + 1, "abc") == (char *)area + 1);
+    expect_area(1, "abc", 4);
+    assert(strcpy((char *)area + 1, "") == (char *)area + 1);
+    expect_area(1, "\0bc", 4);
+
+    fence();
+    area[2] = 0;
+    assert(strcat((char *)area + 2, "xy") == (char *)area + 2);
+    expect_area(2, "xy", 3);
+    assert(strcat((char *)area + 2, "") == (char *)area + 2);
+    expect_area(2, "xy", 3);
+    assert(strcat((char *)area + 2, "z") == (char *)area + 2);
+    expect_area(2, "xyz", 4);
+}
+
+#test
+#mutate[module strings, arithmetic, comparison, branch, unary, constant, delete, return, pointer]
+#mutate[module bytes, arithmetic, comparison, branch, constant, delete, return]
+void searches_strings(void)
+{
+    static const char text[] = "abcabc\xff";
+    static const char single[] = "x";
+    assert(strchr(text, 'a') == text);
+    assert(strchr(text, 'c') == text + 2);
+    assert(strchr(text, 'z') == 0);
+    assert(strchr(text, 0) == text + 7);
+    assert(strchr(text, 0xff) == text + 6);
+    assert(strchr(text, -1) == text + 6);
+    assert(strchr(text, 'b' + 256) == text + 1);
+    assert(strchr("", 'a') == 0);
+
+    assert(strrchr(text, 'a') == text + 3);
+    assert(strrchr(text, 'c') == text + 5);
+    assert(strrchr(text, 'z') == 0);
+    assert(strrchr(text, 0) == text + 7);
+    assert(strrchr(text, 0xff) == text + 6);
+    assert(strrchr(single, 'x') == single);
+    assert(strrchr("", 'a') == 0);
+
+    assert(strspn("", "ab") == 0);
+    assert(strspn("abcab", "") == 0);
+    assert(strspn("abcab", "ab") == 2);
+    assert(strspn("abcab", "cba") == 5);
+    assert(strspn("xab", "ab") == 0);
+    assert(strspn("aab\xff", "ab\xff") == 4);
+}

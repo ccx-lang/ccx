@@ -1,0 +1,166 @@
+module tests.digest;
+
+/*
+ * SHA-256 in src/digest.ccx against the FIPS 180-4 example messages, every padding boundary of
+ * the final block, split updates and the full 64-bit length field. Expected digests come from an
+ * independent implementation (Python hashlib). Each hash runs in a fenced object, so writes past
+ * the block or the 32-byte output also fail.
+ *
+ * The tests are ordered so that mutants which loop forever on a long message are first caught by
+ * a short one. Mutants that survive these tests are equivalent:
+ * - digest_update: "size < room" -> "size <= room" picks the same count when both are equal.
+ * - digest_finish: "56 - d->used" -> "57 - d->used" also clears block[56], which the length
+ *   loop overwrites next.
+ * - digest_finish: the logical right shifts of the bit count and of the state words become
+ *   arithmetic shifts. Both shift by whole bytes and keep only the low byte, which the fill
+ *   bits never reach.
+ * - rotate: "32 - bits" -> "0 - bits". A 32-bit shift by -bits uses the count modulo 32 on
+ *   RV64, AArch64 and x86-64, which is 32 - bits.
+ * - digest_block: "i < 64" -> "i <= 64" / "i < 65" in the message schedule writes one word past
+ *   words[] inside digest_block's own frame, which nothing reads afterwards.
+ * - digest_block: in choice = (e & f) ^ (~e & g), "^" -> "|" gives the same value because the
+ *   operands never share a set bit.
+ * - digest_block: in majority = (a & b) ^ (a & c) ^ (b & c), the second "^" -> "|" gives the same
+ *   value: (a & b) ^ (a & c) is a & (b ^ c), which is zero wherever b & c is set.
+ */
+
+import ccx.abi as abi;
+import ccx.types as types;
+import ccx.digest as digest;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+
+enum { FENCE = 0xa5, SLACK = 8 };
+
+typedef struct {
+    types::Digest state;
+    unsigned char output[types::DIGEST_SIZE + SLACK];
+    unsigned char guard[160];
+} Fenced;
+
+static Fenced fenced;
+static unsigned char message[128];
+
+/* Bytes (i * 167 + 13) mod 256 take every value, including those with the top bit set. */
+static void fill(unsigned length)
+{
+    unsigned i;
+    for (i = 0; i < length; ++i)
+        message[i] = (unsigned char)(i * 167 + 13);
+}
+
+static unsigned hex_digit(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return (unsigned)(ch - '0');
+    return (unsigned)(ch - 'a' + 10);
+}
+
+static types::Digest *start(void)
+{
+    abi::memset(&fenced, FENCE, sizeof fenced);
+    abi::digest_init(&fenced.state);
+    assert(fenced.state.size == 0);
+    assert(fenced.state.used == 0);
+    return &fenced.state;
+}
+
+/* Finishes the fenced digest, compares it with hex and checks every byte outside the fields. */
+static void finish(const char *hex)
+{
+    const unsigned char *raw = (const unsigned char *)&fenced;
+    types::size_t i = __builtin_offsetof(types::Digest, block) + sizeof fenced.state.block;
+    abi::digest_finish(&fenced.state, fenced.output);
+    assert(abi::strlen(hex) == 2 * types::DIGEST_SIZE);
+    for (; i < __builtin_offsetof(Fenced, output); ++i)
+        assert(raw[i] == FENCE);
+    for (i = 0; i < types::DIGEST_SIZE; ++i)
+        assert(fenced.output[i] == hex_digit(hex[2 * i]) * 16 + hex_digit(hex[2 * i + 1]));
+    for (i = __builtin_offsetof(Fenced, output) + types::DIGEST_SIZE; i < sizeof fenced; ++i)
+        assert(raw[i] == FENCE);
+}
+
+static void expect_message(const void *data, types::size_t size, const char *hex)
+{
+    abi::digest_update(start(), data, size);
+    finish(hex);
+}
+
+/* Feeds message[0, total) in pieces of the given sizes; a zero size is an empty update. */
+static void expect_pieces(const unsigned *sizes, unsigned count, unsigned total, const char *hex)
+{
+    types::Digest *d = start();
+    unsigned i, offset = 0;
+    for (i = 0; i < count; ++i) {
+        abi::digest_update(d, message + offset, sizes[i]);
+        offset += sizes[i];
+        assert(d->size == offset);
+        assert(d->used == offset % 64);
+    }
+    assert(offset == total);
+    finish(hex);
+}
+
+/*
+ * 55 bytes leave exactly room for the 0x80 marker and the length; 56 to 63 need a second block
+ * for the length; 64 fill a block before the marker; 119 and 120 repeat the edge one block later.
+ */
+#test
+#mutate[module digest, arithmetic, comparison, bitwise, branch, shift, remainder, unary, constant, delete, return]
+void pads_around_block_boundaries(void)
+{
+    fill(128);
+    expect_message(message, 55, "b2ca0adc388a66d3a5a7f6541239331d5a867eede554e11262241271faaf36c5");
+    expect_message(message, 56, "3768eff44f1df02704a832cf708935fbed9bb74d0714fbe75454c266c4e12856");
+    expect_message(message, 63, "dc06ea9e456da9f9fc2276564018231c36196ff7745bf505fd7f503aec5c67fd");
+    expect_message(message, 64, "b68fe543b0b5a544e32eb08712e697bfcd3a3cb491563c3b1cba112d378f4bdb");
+    expect_message(message, 65, "587cdb9ad9be371721f2f84a84eb09f2b698ec19bbe2d7c222179996547a04a6");
+    expect_message(message, 119, "b27b61037be684924f5497ee79c784f09c971d8c8c3136f6270e0fd34775aa1b");
+    expect_message(message, 120, "00c666e960132985e9c99dc98bf25782df791138d0f1252b69781694ed97d693");
+    expect_message(message, 128, "cd77acfc16d0964a4c3ef06f0678a5c88d2d610de00f7b997676fea5b4d2ae9e");
+}
+
+#test
+#mutate[module digest, arithmetic, comparison, bitwise, branch, shift, remainder, unary, constant, delete, return]
+void hashes_standard_messages(void)
+{
+    expect_message("abc", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    expect_message("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56,
+                   "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    expect_message("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopq"
+                   "klmnopqrlmnopqrsmnopqrstnopqrstu", 112,
+                   "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+    expect_message("", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+#test
+#mutate[module digest, arithmetic, comparison, bitwise, branch, shift, remainder, unary, constant, delete, return]
+void split_updates_match_one_update(void)
+{
+    static const unsigned across[] = {63, 0, 2};
+    static const unsigned exact[] = {64, 0, 64};
+    static const unsigned spanning[] = {7, 100, 21};
+    static const unsigned marker[] = {54, 1};
+    unsigned bytewise[65], i;
+    for (i = 0; i < 65; ++i)
+        bytewise[i] = 1;
+    fill(128);
+    expect_pieces(marker, 2, 55, "b2ca0adc388a66d3a5a7f6541239331d5a867eede554e11262241271faaf36c5");
+    expect_pieces(across, 3, 65, "587cdb9ad9be371721f2f84a84eb09f2b698ec19bbe2d7c222179996547a04a6");
+    expect_pieces(bytewise, 65, 65, "587cdb9ad9be371721f2f84a84eb09f2b698ec19bbe2d7c222179996547a04a6");
+    expect_pieces(exact, 3, 128, "cd77acfc16d0964a4c3ef06f0678a5c88d2d610de00f7b997676fea5b4d2ae9e");
+    expect_pieces(spanning, 3, 128, "cd77acfc16d0964a4c3ef06f0678a5c88d2d610de00f7b997676fea5b4d2ae9e");
+}
+
+/* The final block stores the whole 64-bit bit count, here 0x091a2b3c4d5e6f78, big-endian. */
+#test
+#mutate[module digest, arithmetic, comparison, bitwise, branch, shift, remainder, unary, constant, delete, return]
+void stores_the_full_bit_length(void)
+{
+    types::Digest *d = start();
+    abi::digest_update(d, "abc", 3);
+    d->size = 0x0123456789abcdefULL;
+    finish("14e2ac371b128783438956f18df1ba8fbd835b29980a5ff49f2ad51916f97803");
+}

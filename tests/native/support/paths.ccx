@@ -1,0 +1,201 @@
+module tests.paths;
+
+/*
+ * Build-driver logic in src/build.ccx that runs without the file system: path_alias, which the
+ * driver uses to refuse outputs that name an input, with its static normal_path, and the checks
+ * and source digest set up by coverage_begin. path_alias drops empty and "." segments and folds
+ * "name/.." without resolving links, so equal results mean the same path text, not the same file.
+ *
+ * normal_path is private, so the path tests select the whole module. The rest of src/build.ccx
+ * reads manifests and sources and stays uncovered here; tests/native_test.sh checks the rows of
+ * normal_path, path_alias and coverage_begin. The module scope leaves out the branch and delete
+ * groups, which add several mutation binaries of the whole compiler for little gain over the
+ * comparison group; coverage_begin selects them by name.
+ *
+ * path_alias only reveals whether two results are equal, so these normal_path mutants survive
+ * as equivalent:
+ * - the buffer of length + 2 bytes becomes length + 1 or length + 3. Only "" needs the second
+ *   extra byte, and allocations are rounded up (whole pages on Linux, 16 bytes in libSystem).
+ * - "size > base" -> "size >= base" before the separator puts a '/' before the first segment of
+ *   every result, which keeps distinct results distinct.
+ * - "if (!size)" -> "if (size)" appends '.' to every nonempty result and leaves the empty one
+ *   empty.
+ * - "out[size++] = '.'" -> "out[size] = '.'" turns the empty result into "" instead of ".".
+ */
+
+import ccx.abi as abi;
+import ccx.types as types;
+import ccx.build as build;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Target target;
+static types::Coverage coverage;
+
+/* Both spellings normalize to the same text, in either argument order. */
+static void same(const char *left, const char *right)
+{
+    assert(abi::path_alias(left, right));
+    assert(abi::path_alias(right, left));
+}
+
+static void different(const char *left, const char *right)
+{
+    assert(!abi::path_alias(left, right));
+    assert(!abi::path_alias(right, left));
+}
+
+#test
+#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+void drops_empty_and_dot_segments(void)
+{
+    same("a/b", "a/b");
+    same("a/./b", "a/b");
+    same("a//b", "a/b");
+    same("./a/.//b/.", "a/b");
+    same("a/b/", "a/b");
+    same("a/b//", "a/b");
+    same(".", ".");
+    same("", ".");
+    same("./", ".");
+    same(".//.", "");
+    same("abc", "./abc");
+    different("a/b", "ab");
+    different("a/b", "a/c");
+    different("a/b", "b/a");
+    different("a", "");
+    different("a/b", "a/b/c");
+    different("abc", "abd");
+    different("ab", "abc");
+}
+
+#test
+#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+void folds_parent_segments(void)
+{
+    same("a/..", ".");
+    same("a/b/..", "a");
+    same("a/b/../c", "a/c");
+    same("a/b/../../c", "c");
+    same("ab/cd/../ef", "ab/ef");
+    same("a./..", ".");
+    same(".a/..", ".");
+    same("ab/..", ".");
+    same("a/..b/..", "a");
+    same("a/b./../c", "a/c");
+    same("a/.b/../c", "a/c");
+    different("a/b/..", "a/b");
+    different("a/b/..", "b");
+    different("a/.../b", "a/b");
+    different("a/...", "a");
+    different("a/..b", "a");
+    different("a/b.", "a");
+    different("a/.b", "a");
+}
+
+/* A relative path keeps leading ".." segments; they never fold into each other. */
+#test
+#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+void keeps_leading_parent_segments(void)
+{
+    same("../a", "../a");
+    same("./../a", "../a");
+    same("../../a", "../../a");
+    same("a/../../b", "../b");
+    same("a/b/../../..", "..");
+    same("../x/..", "..");
+    same("../x/../..", "../..");
+    same(".././..", "../..");
+    same("../../..", "../../..");
+    same("../a/../..", "../..");
+    different("../a", "a");
+    different("../../a", "../a");
+    different("..", ".");
+    different("../..", "..");
+    different("../..", ".");
+    different("../../..", "..");
+    different("../../..", "../..");
+    different("../../a", "a");
+    different("../a", "/a");
+}
+
+/* An absolute path keeps its root; ".." at the root stays at the root. */
+#test
+#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+void keeps_the_root_of_absolute_paths(void)
+{
+    same("/", "/");
+    same("//", "/");
+    same("/.", "/");
+    same("/..", "/");
+    same("/../a", "/a");
+    same("/a/..", "/");
+    same("/a/../..", "/");
+    same("/a/b/../c", "/a/c");
+    same("//a//./b/", "/a/b");
+    same("/a/b/..", "/a");
+    different("/a", "a");
+    different("/", ".");
+    different("/", "");
+    different("/a", "/b");
+    different("/a/b", "/ab");
+    different("/..", "..");
+}
+
+/* Linux ELF targets accept coverage output; the source digest starts with the target identity. */
+#test
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+void starts_coverage_for_linux_elf(void)
+{
+    static const unsigned char expected[types::DIGEST_SIZE] = {
+        0x0e, 0xbf, 0x0b, 0x3f, 0x28, 0x83, 0xaa, 0xec, 0x1a, 0x49, 0x93, 0xe4, 0x30, 0x37, 0x34, 0x42,
+        0x92, 0xe7, 0x74, 0x27, 0xdc, 0x43, 0x07, 0x28, 0xd9, 0x1c, 0xbf, 0x77, 0x16, 0xbb, 0xf5, 0xf8
+    };
+    unsigned char digest[types::DIGEST_SIZE];
+    unsigned i;
+    abi::strcpy(target.name, "probe");
+    abi::strcpy(target.os, "linux");
+    target.format = types::OBJECT_ELF;
+    target.char_signed = 1;
+    target.int_align = 4;
+    target.long_align = 8;
+    target.ptr_align = 8;
+    abi::memset(&coverage, 0x5a, sizeof coverage);
+    abi::coverage_begin(&coverage, &target);
+    assert(coverage.entry_args == -1);
+    /* name "probe" with its terminator, then the layout word 0x01040808 in little-endian order */
+    assert(coverage.sources.size == 10);
+    abi::digest_finish(&coverage.sources, digest);
+    for (i = 0; i < types::DIGEST_SIZE; ++i)
+        assert(digest[i] == expected[i]);
+}
+
+#test[exit=1]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+void rejects_coverage_for_mach_o(void)
+{
+    abi::strcpy(target.name, "probe");
+    abi::strcpy(target.os, "linux");
+    target.format = types::OBJECT_MACHO;
+    abi::coverage_begin(&coverage, &target);
+}
+
+#test[exit=1]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+void rejects_coverage_for_other_systems(void)
+{
+    abi::strcpy(target.name, "probe");
+    abi::strcpy(target.os, "linuxish");
+    target.format = types::OBJECT_ELF;
+    abi::coverage_begin(&coverage, &target);
+}

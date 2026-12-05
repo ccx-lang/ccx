@@ -672,6 +672,46 @@ case "$result" in
     *) printf '%s\n' "$result" >&2; exit 1 ;;
 esac
 
+# Support code: SHA-256, the runtime string functions and the file-system-free build-driver logic.
+# Many mutants of these loops never finish, so mutation runs use a short per-test timeout; the
+# million-byte digest test needs longer and runs only without --mutate. The survivors are the
+# equivalent mutants listed in each test module.
+support_timeout=1000
+if [ -n "$runner" ]; then
+    support_timeout=10000
+fi
+expect_run 0 tests/native/support/digest.build
+expect_text "PASS tests.digest_volume::hashes_one_million_bytes"
+expect_text "Result: 5 passed, 0 failed, 0 errors"
+expect_run 0 tests/native/support/digest.build --filter='tests.digest::*' --mutate \
+    --timeout-ms="$support_timeout" --min-mutation-score=95
+expect_text "Mutation score: 95% (203 killed, 9 survived, 0 uncovered, 0 errors)"
+# The report names every selected operator group, including those outside the default set.
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+grep -Fq "#mutate[module ccx.digest, arithmetic, comparison, bitwise, branch, return, shift, remainder, unary, constant, delete] at tests/native/support/digest.ccx:" \
+    "$report/mutation.log" || fail "mutation.log lacks the operator groups of tests.digest"
+
+# The suite links runtime/string.ccx on every target, also where programs normally use libSystem.
+expect_run 0 tests/native/support/strings.build --mutate --timeout-ms="$support_timeout" \
+    --min-mutation-score=98
+expect_text "Mutation score: 98% (90 killed, 1 survived, 0 uncovered, 0 errors)"
+expect_rows '^SURVIVED [0-9]+ runtime/bytes\.ccx:[0-9:]+ ccx_runtime_memmove lt\.u -> lt-or-equal$'
+
+# normal_path is private, so its tests select all of src/build.ccx; the rest of the module stays
+# uncovered. Every mutant of the three functions under test is reached, and only the equivalent
+# ones listed in tests/native/support/paths.ccx survive.
+expect_run 0 tests/native/support/paths.build --mutate --timeout-ms="$support_timeout" \
+    --min-mutation-score=5
+expect_text "PASS tests.paths::rejects_coverage_for_other_systems"
+rows=$(mutation_rows "$result" | grep -E ' (ccx\.build::normal_path|path_alias|coverage_begin) ' || true)
+[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 91 ] || fail "path mutants killed"
+survivors=$(printf '%s\n' "$rows" | grep -v '^KILLED ' | sed -E 's/^[A-Z]+ [0-9]+ [^ ]+ //')
+[ "$survivors" = "ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 3
+ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 1
+ccx.build::normal_path lt.u -> lt-or-equal
+ccx.build::normal_path logical not -> drop logical not
+ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants that survive"
+
 # Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). The two
 # mutation runs are independent and run side by side. Mutants that loop forever end at the
 # timeout, which must also cover the first start of each new test binary (about 0.5 s on a busy
