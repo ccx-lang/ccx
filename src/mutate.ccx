@@ -406,13 +406,14 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
 /* A literal whose evaluation emits only the truth comparison and jump has no side effects.
    Replacing its result can duplicate the swap, which moves its evaluation to the opposite edge. */
 static int pure_logical_literal(const types::Function *fn, const types::Operation *left, int disjunction,
-                                const types::Operation *right, types::int64_t *value)
+                                const types::Operation *right)
 {
     const types::Operation *truth = defining(fn, &right->edges[0].args[0]);
     int evaluated = abi::ir_block(fn, left->edges[disjunction].label);
+    types::int64_t literal;
     return evaluated >= 0 && truth && truth == &fn->op[fn->block[evaluated].first] && truth + 1 == right &&
            truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") && is_literal(&truth->args[1], 0) &&
-           literal_operand(fn, &truth->args[0], value);
+           literal_operand(fn, &truth->args[0], &literal);
 }
 
 /* Binary operator replacements; an operation may match several entries. */
@@ -925,7 +926,7 @@ impl Scan {
             int join = abi::ir_block(self->fn, edge->label);
             if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0) ||
                 (literal_operand(self->fn, &left->args[0], &literal) && (literal != 0) == disjunction) ||
-                pure_logical_literal(self->fn, left, disjunction, op, &literal))
+                pure_logical_literal(self->fn, left, disjunction, op))
                 return;
             if (!is_literal(value, !disjunction) &&
                 !(truth && truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") &&
@@ -935,8 +936,9 @@ impl Scan {
         } else {
             const types::Operation *right = &self->fn->op[op->source_condition - 1];
             types::int64_t literal;
+            /* For a pure right literal, forcing its evaluation repeats the original or the swap. */
             if (!literal_operand(self->fn, &op->args[0], &literal) &&
-                !(pure_logical_literal(self->fn, op, disjunction, right, &literal) && (literal != 0) == disjunction))
+                !pure_logical_literal(self->fn, op, disjunction, right))
                 self->offer(types::MUT_LOGICAL, MUTATE_OPERAND, 0, !disjunction, "", name, "ignore left");
             /* The mutant bypasses the original shortcut block and supplies its new argument itself. */
             self->offer(types::MUT_LOGICAL, MUTATE_LOGICAL, (unsigned)disjunction, !disjunction, edge->label,

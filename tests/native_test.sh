@@ -234,16 +234,18 @@ esac
 # Each logical replacement has one ID even when the replacement changes the shortcut's value.
 result=$(run_tests tests/native/operators_batch3.build --mutate)
 expect_text "Mutation binaries: 1"
-expect_text "Mutation score: 80% (34 killed, 8 survived, 0 uncovered, 0 errors)"
+expect_text "Mutation score: 80% (33 killed, 8 survived, 0 uncovered, 0 errors)"
 expect_rows '::both && -> ignore left by ' '::both && -> \|\| by ' '::both && -> ignore right by ' \
     '::either \|\| -> ignore left by ' '::either \|\| -> && by ' '::either \|\| -> ignore right by ' \
     '::same cbr -> swap successors by ' '::stops_at_one break -> continue by ' \
     '::stops_at_one if -> always false by ' '::switch_continue continue -> break by ' '::counts_second continue -> break by ' \
     '::counts_second continue -> fall through by ' '::absorb_and && -> \|\| by ' \
     '::absorb_or \|\| -> && by ' '::short_and && -> \|\| by ' '::short_or \|\| -> && by ' \
+    '::neutral && -> \|\| by ' \
     '::word string -> empty string by ' \
     '::word string -> other string by '
 reject_text "neutral && -> ignore right"
+reject_text "neutral && -> ignore left"
 reject_text "discarded && -> ignore right"
 reject_text "stops_at_one break -> fall through"
 reject_text "tail_continue continue -> fall through"
