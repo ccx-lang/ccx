@@ -28,6 +28,21 @@ void parses_literals_tokens_and_locations(void)
     assert(error == 0);
 }
 
+#test
+#mutate[abi::c_number, return]
+void selects_integer_literals_for_target_long_size(void)
+{
+    types::Parser p;
+    types::CSource source = {"0x80000000L 2147483648L 2147483648L"};
+    int is_unsigned, rank;
+
+    abi::c_parser_init(&p, "numbers.c", &source);
+    assert(abi::c_number(&p, 4, &is_unsigned, &rank) == 2147483648ULL && is_unsigned && rank == 1);
+    assert(abi::c_number(&p, 4, &is_unsigned, &rank) == 2147483648ULL && !is_unsigned && rank == 2);
+    assert(abi::c_number(&p, 8, &is_unsigned, &rank) == 2147483648ULL && !is_unsigned && rank == 1);
+    assert(!p.text[0]);
+}
+
 /* Lexer errors end the process through abi::fail, which exits with status 1. */
 #test[exit=1]
 void rejects_unterminated_comment(void)

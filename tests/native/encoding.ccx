@@ -201,6 +201,20 @@ void rejects_elf_target_without_exit(void)
 }
 
 #test[exit=1]
+#mutate[module target_module, comparison]
+void rejects_invalid_long_size(void)
+{
+    rejects(riscv, "layout 4 8 8;", "layout 4 4 8;\nlayout.long 5;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, comparison]
+void rejects_long_overalignment(void)
+{
+    rejects(riscv, "layout 4 8 8;", "layout 4 8 8;\nlayout.long 4;", 0, 0);
+}
+
+#test[exit=1]
 #mutate[module target_module, arithmetic]
 void rejects_arithmetic_rule_with_constant(void)
 {

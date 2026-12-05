@@ -422,6 +422,14 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
         abi::fail(loc, "invalid data-layout alignment", 0);
     abi::expect(p, ";");
+    t->long_size = 8;
+    source::Location long_layout = p->loc;
+    if (abi::take(p, "layout.long")) {
+        t->long_size = abi::bounded(p, 8);
+        if ((t->long_size != 4 && t->long_size != 8) || t->long_align > t->long_size)
+            abi::fail(long_layout, "invalid long size or alignment in data layout", 0);
+        abi::expect(p, ";");
+    }
     abi::expect(p, "char");
     if (abi::take(p, "signed"))
         t->char_signed = 1;
@@ -675,7 +683,9 @@ extern "C" const char *target_module_constant(const types::Target *target, types
 
 extern "C" unsigned target_layout(const types::Target *t)
 {
-    return (t->char_signed << 24) | (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
+    /* Use an unused flag bit so LP64 IR and ELF objects keep their layout IDs. */
+    return ((t->long_size == 4 ? 1u : 0u) << 25) | (t->char_signed << 24) |
+           (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
 }
 
 static int step_fits(const types::Target *t, const types::RuleStep *step, const types::int64_t *args)

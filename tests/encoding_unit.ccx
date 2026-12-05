@@ -403,6 +403,12 @@ export extern "C" const char *verify_target_variants(types::Target *target)
         return "two-byte text alignment";
     if (!parse_edited(target, riscv, 0, "stack 2 16;", "stack 2 8;", 0, 0) || target->alignment != 8)
         return "eight-byte stack alignment";
+    if (!parse_edited(target, riscv, 0, "layout 4 8 8;", "layout 4 4 8;\nlayout.long 4;", 0, 0) ||
+        target->long_size != 4 || abi::target_layout(target) != 0x02040408)
+        return "four-byte long uses a distinct layout ID";
+    if (!parse_edited(target, riscv, 0, "layout 4 8 8;", "layout 4 8 8;\nlayout.long 8;", 0, 0) ||
+        target->long_size != 8 || abi::target_layout(target) != 0x00040808)
+        return "explicit eight-byte long retains the LP64 layout ID";
     load(target, "tests/targets/test-isa.target");
     if (target->second_result != 64 || target->indirect_result != 64 || target->frame_register != 64 ||
         target->text_align != 1 || target->elf_reloc_count)
