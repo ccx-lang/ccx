@@ -17,8 +17,15 @@ enum {
     MUTATE_EXCHANGE,    /* exchange the two operands */
     MUTATE_NEGATE,      /* perform the operation, then use `eq result, 0` as its result */
     MUTATE_ADJUST,      /* add the literal Mutant.value to operand Mutant.operand */
-    MUTATE_INVERT       /* replace operand Mutant.operand by `eq operand, 0` */
+    MUTATE_INVERT,      /* replace operand Mutant.operand by `eq operand, 0` */
+    MUTATE_EDGE_VALUE, /* pass Mutant.value on an unconditional branch */
+    MUTATE_LOGICAL,    /* exchange short-circuit successors and replace the shortcut with a new value */
+    MUTATE_JUMP        /* redirect an unconditional jump to Mutant.opcode */
 };
+
+static const char *const string_objects[] = {"ccx.mutation.string.empty", "ccx.mutation.string.other"};
+static const char other_string[] = "ccx";
+enum { MUTATION_RUNTIME_GLOBALS = 3 };
 
 static types::Value literal(source::Location loc, types::int64_t n)
 {
@@ -810,6 +817,79 @@ impl Scan {
                     op->type == types::PTR ? "store null" : "store 0");
     }
 
+    void logical_operator(const types::Operation *op)
+    {
+        const types::Block *shortcut;
+        const types::Edge *edge;
+        const char *name;
+        int disjunction;
+        if (!(self->groups & types::MUT_LOGICAL) || !op->source_target)
+            return;
+        shortcut = &self->fn->block[op->source_target - 1];
+        edge = &self->fn->op[shortcut->first].edges[0];
+        disjunction = edge->args[0].integer != 0;
+        name = disjunction ? "||" : "&&";
+        if (op->kind == types::BR) {
+            const types::Value *value = &op->edges[0].args[0];
+            const types::Operation *truth = defining(self->fn, value);
+            /* Lowering compares the right operand with zero even if that operand is literal. */
+            if (!is_literal(value, !disjunction) &&
+                !(truth && truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") &&
+                  !truth->args[0].name[0] && is_literal(&truth->args[1], 0) &&
+                  (truth->args[0].integer != 0) != disjunction))
+                self->offer(types::MUT_LOGICAL, MUTATE_EDGE_VALUE, 0, !disjunction, "", name, "ignore right");
+        } else {
+            if (op->args[0].name[0] || (op->args[0].integer != 0) == disjunction)
+                self->offer(types::MUT_LOGICAL, MUTATE_OPERAND, 0, !disjunction, "", name, "ignore left");
+            /* The mutant bypasses the original shortcut block and supplies its new argument itself. */
+            self->offer(types::MUT_LOGICAL, MUTATE_LOGICAL, (unsigned)disjunction, !disjunction, edge->label,
+                        name, disjunction ? "&&" : "||");
+        }
+    }
+
+    void loop_jump(const types::Operation *op)
+    {
+        int breaks = op->source_operation == types::SOURCE_BREAK;
+        const char *name = breaks ? "break" : "continue";
+        if (!(self->groups & types::MUT_LOOP_JUMP) || op->edges[0].argc)
+            return;
+        if (op->source_target && !self->fn->block[op->source_target - 1].argc)
+            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_target - 1].name,
+                        name, breaks ? "continue" : "break");
+        if (op->source_fallthrough && !self->fn->block[op->source_fallthrough - 1].argc)
+            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_fallthrough - 1].name,
+                        name, "fall through");
+    }
+
+    void string_literal(const types::Operation *op)
+    {
+        const char *value;
+        const types::Global *object;
+        const types::Operation *reader;
+        unsigned at = 0;
+        int index;
+        if (!(self->groups & types::MUT_STRING))
+            return;
+        value = self->fn->def[op->result].name;
+        if (readers(self->fn, value, &at) == 1) {
+            reader = &self->fn->op[at];
+            /* Diagnostic text passed directly to the compiler's failure routine. */
+            if (reader->kind == types::CALL && !abi::strcmp(reader->name, "fail") && reader->argc == 3 &&
+                (!abi::strcmp(reader->args[1].name, value) || !abi::strcmp(reader->args[2].name, value)))
+                return;
+        }
+        index = abi::ir_global(self->module, op->name);
+        if (index < 0)
+            return;
+        object = &self->module->globals[index];
+        if (object->size > 1)
+            self->offer(types::MUT_STRING, MUTATE_RENAME, 0, object->size, string_objects[0],
+                        "string", "empty string");
+        if (object->size != sizeof other_string || abi::memcmp(object->initial, other_string, sizeof other_string))
+            self->offer(types::MUT_STRING, MUTATE_RENAME, 1, object->size, string_objects[1],
+                        "string", "other string");
+    }
+
     void inspect(const types::Operation *op)
     {
         int source = op->source_operation;
@@ -824,7 +904,15 @@ impl Scan {
             if (abi::strcmp(op->edges[0].label, op->edges[1].label)) {
                 self->offer(types::MUT_BRANCH, MUTATE_SWAP, 0, 0, "", "cbr", "swap successors");
                 self->forced(op);
+                if (source == types::SOURCE_LOGICAL)
+                    self->logical_operator(op);
             }
+        } else if (source == types::SOURCE_LOGICAL_RIGHT) {
+            self->logical_operator(op);
+        } else if (source == types::SOURCE_BREAK || source == types::SOURCE_CONTINUE) {
+            self->loop_jump(op);
+        } else if (source == types::SOURCE_STRING) {
+            self->string_literal(op);
         } else if (source && op->kind == types::RET) {
             if (self->fn->result == types::I32 || self->fn->result == types::I64) {
                 if (!is_literal(&op->args[0], 0))
@@ -1108,9 +1196,19 @@ impl Path {
         }
         op = self->op(loc, original->kind);
         *op = *original;
-        if (mutant && mutant->action == MUTATE_SWAP) {
+        if (mutant && (mutant->action == MUTATE_SWAP || mutant->action == MUTATE_LOGICAL)) {
             op->edges[0] = original->edges[1];
             op->edges[1] = original->edges[0];
+            if (mutant->action == MUTATE_LOGICAL) {
+                types::Edge *shortcut = &op->edges[mutant->operand];
+                abi::strcpy(shortcut->label, mutant->opcode);
+                shortcut->argc = 1;
+                shortcut->args[0] = literal(loc, mutant->value);
+            }
+        } else if (mutant && mutant->action == MUTATE_EDGE_VALUE) {
+            op->edges[0].args[0] = literal(loc, mutant->value);
+        } else if (mutant && mutant->action == MUTATE_JUMP) {
+            abi::strcpy(op->edges[0].label, mutant->opcode);
         } else if (mutant && mutant->action == MUTATE_OPERAND) {
             op->args[mutant->operand] = literal(loc, mutant->value);
             /* A literal branch condition is an integer; a pointer literal could only be null. */
@@ -1239,11 +1337,49 @@ static void define_bound(types::Module *module, source::Location loc, const char
         bound->initial[i] = (unsigned char)(value >> (8 * i));
 }
 
+static unsigned replacement_size(const types::Mutant *item)
+{
+    unsigned size = (unsigned)item->value;
+    return item->operand && size < sizeof other_string ? sizeof other_string : size;
+}
+
+/* Keep one replacement per kind in the batch. Pad it so reads at original literal offsets
+   remain in bounds even when the replacement visible as a string is shorter. */
+static void define_strings(types::Module *module, const types::TestSuite *suite, unsigned first, unsigned end)
+{
+    source::Location loc = suite->mutants[first].loc;
+    unsigned sizes[2] = {0};
+    unsigned i;
+    for (i = first; i < end; ++i) {
+        const types::Mutant *item = &suite->mutants[i];
+        if (item->group == types::MUT_STRING) {
+            unsigned size = replacement_size(item);
+            if (sizes[item->operand] < size)
+                sizes[item->operand] = size;
+        }
+    }
+    if (module->global_count + (sizes[0] != 0) + (sizes[1] != 0) > types::MAX_GLOBALS)
+        abi::fail(loc, "no space for mutation string objects", 0);
+    for (i = 0; i < 2; ++i) {
+        if (sizes[i]) {
+            types::Global *object = new_global(module, loc, string_objects[i]);
+            object->size = sizes[i];
+            object->alignment = 1;
+            object->storage = types::RODATA;
+            object->internal = 1;
+            object->initial = abi::host_resize(0, object->size);
+            abi::memset(object->initial, 0, object->size);
+            if (i)
+                abi::memcpy(object->initial, other_string, sizeof other_string);
+        }
+    }
+}
+
 static void declare_runtime(types::Module *module, source::Location loc, unsigned first, unsigned end)
 {
     types::Function *hit;
     types::Global *active;
-    if (module->count == types::MAX_FUNCS || module->global_count + 3 > types::MAX_GLOBALS)
+    if (module->count == types::MAX_FUNCS || module->global_count + MUTATION_RUNTIME_GLOBALS > types::MAX_GLOBALS)
         abi::fail(loc, "no space for mutation runtime declarations", 0);
     hit = &module->functions[module->count++];
     hit->loc = loc;
@@ -1270,7 +1406,8 @@ static MutationBudget added_cost(const types::Function *function, const types::M
     /* The mutant's path emits one operation unless it only merges a literal or skips the original.
        An early return neither defines a result nor continues at the join block. Some actions add
        one operation with a result: the comparison that makes a result inclusive or negates it, or
-       the addition or comparison that adjusts or inverts an operand. */
+       the addition or comparison that adjusts or inverts an operand. Logical swaps and loop
+       jumps only change edges of the copied terminator, so they do not add further operations. */
     unsigned copied = item->action != MUTATE_VALUE && item->action != MUTATE_DELETE;
     unsigned extra = item->action == MUTATE_INCLUSIVE || item->action == MUTATE_NEGATE ||
                      item->action == MUTATE_ADJUST || item->action == MUTATE_INVERT;
@@ -1288,13 +1425,31 @@ static int fits_mutant(const types::Function *function, MutationBudget used, Mut
            function->operations + used.operations + cost.operations <= types::MAX_IR_OPS;
 }
 
-static void plan_batches(const types::Module *module, types::TestSuite *suite)
+/* Use the same global order and alignment as compile. The two runtime bounds precede the
+   byte-aligned string replacements. Mach-O also links the test runtime's "wb" mode string. */
+static types::size_t mutation_rodata(const types::Module *module, const types::Target *target)
+{
+    types::size_t size = 0;
+    unsigned i;
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *object = &module->globals[i];
+        if (!object->declared && object->storage == types::RODATA) {
+            size = (size + object->alignment - 1) & ~((types::size_t)object->alignment - 1);
+            size += object->size;
+        }
+    }
+    return ((size + 3) & ~(types::size_t)3) + 8 + (target->format == types::OBJECT_MACHO ? sizeof "wb" : 0);
+}
+
+static void plan_batches(const types::Module *module, const types::Target *target, types::TestSuite *suite)
 {
     unsigned first = 0;
+    types::size_t rodata = 0;
     suite->batches = abi::host_resize(0, suite->mutant_count * sizeof *suite->batches);
     while (first < suite->mutant_count) {
         types::MutationBatch *batch = &suite->batches[suite->batch_count++];
         unsigned end = first, function = types::MAX_FUNCS, site = suite->site_count;
+        unsigned strings[2] = {0};
         MutationBudget used = {0};
         abi::memset(batch, 0, sizeof *batch);
         batch->first = first;
@@ -1307,6 +1462,25 @@ static void plan_batches(const types::Module *module, types::TestSuite *suite)
             }
             if (!fits_mutant(&module->functions[function], used, cost))
                 break;
+            if (item->group == types::MUT_STRING) {
+                unsigned kind = item->operand, size = replacement_size(item);
+                const char *limit = 0;
+                if (!rodata)
+                    rodata = mutation_rodata(module, target);
+                if (strings[kind] < size) {
+                    unsigned other = strings[!kind];
+                    if (module->global_count + MUTATION_RUNTIME_GLOBALS + 1 + (other != 0) > types::MAX_GLOBALS)
+                        limit = "no global slot for mutation string object";
+                    else if (rodata + size + other > types::MAX_INITIALIZED_DATA)
+                        limit = "mutation string object exceeds available read-only section capacity";
+                    if (limit) {
+                        if (end == first)
+                            abi::fail(item->loc, limit, item->symbol);
+                        break;
+                    }
+                    strings[kind] = size;
+                }
+            }
             used.blocks += cost.blocks;
             used.definitions += cost.definitions;
             used.operations += cost.operations;
@@ -1325,11 +1499,10 @@ extern "C" void ir_plan_mutations(types::Module *module, const types::Target *ta
 {
     const types::MutationInput *input = state;
     types::TestSuite *suite = input->suite;
-    (void)target;
     find_candidates(module, input);
     if (!suite->mutant_count)
         abi::fail((source::Location){0}, "no eligible mutation candidates", 0);
-    plan_batches(module, suite);
+    plan_batches(module, target, suite);
 }
 
 extern "C" void ir_mutate(types::Module *module, const types::Target *target, void *state)
@@ -1339,6 +1512,7 @@ extern "C" void ir_mutate(types::Module *module, const types::Target *target, vo
     unsigned first = input->first;
     (void)target;
     declare_runtime(module, suite->mutants[first].loc, input->first, input->end);
+    define_strings(module, suite, input->first, input->end);
     while (first < input->end) {
         unsigned function = suite->mutants[first].function, end = first + 1;
         while (end < input->end && suite->mutants[end].function == function)

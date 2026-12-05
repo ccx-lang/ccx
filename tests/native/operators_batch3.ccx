@@ -1,0 +1,114 @@
+module tests.operators_batch3;
+
+static int visits;
+
+static int observe(int value)
+{
+    ++visits;
+    return value;
+}
+
+static int both(int a, int b) { return observe(a) && observe(b); }
+static int either(int a, int b) { return observe(a) || observe(b); }
+static int nested(int a, int b, int c) { return a && (b || c); }
+static int same(int a) { return a && a; }
+static int right_effect(int a) { return a && observe(a); }
+static int neutral(int a) { return a && 1; }
+
+#test
+#mutate[both, logical]
+#mutate[either, logical]
+#mutate[nested, logical]
+#mutate[same, logical, branch]
+#mutate[right_effect, logical]
+#mutate[neutral, logical]
+void combines_conditions(void)
+{
+    assert(!both(0, 1));
+    assert(visits == 1);
+    assert(!both(1, 0));
+    assert(visits == 3);
+    assert(either(1, 0));
+    assert(visits == 4);
+    assert(either(0, 1));
+    assert(visits == 6);
+    assert(!nested(0, 1, 0));
+    assert(!nested(1, 0, 0));
+    assert(nested(1, 0, 1));
+    assert(nested(1, 1, 0));
+    /* All three logical mutations preserve the truth of a && a; a plain branch swap does not. */
+    assert(!same(0));
+    assert(same(1));
+    /* Ignoring the right truth value still calls observe when the left operand is true. */
+    assert(right_effect(1));
+    assert(visits == 7);
+    /* Replacing an already neutral literal on the right adds no candidate. */
+    assert(!neutral(0));
+}
+
+static int stops_at_one(int end)
+{
+    int total = 0;
+    for (int i = 0; i < end; ++i) {
+        if (i == 1)
+            break;
+        total += i + 1;
+    }
+    return total;
+}
+
+static int counts_second(int end)
+{
+    int i = 0, total = 0;
+    do {
+        ++i;
+        if (i != 2)
+            continue;
+        ++total;
+    } while (i < end);
+    return total;
+}
+
+static int tail_continue(int end)
+{
+    int i = 0;
+    while (i < end) {
+        ++i;
+        if (i == 1)
+            continue;
+    }
+    return i;
+}
+
+#test
+#mutate[stops_at_one, loop_jump]
+#mutate[counts_second, loop_jump]
+#mutate[tail_continue, loop_jump]
+void jumps_in_loops(void)
+{
+    assert(stops_at_one(4) == 1);
+    assert(counts_second(4) == 1);
+    /* Deleting the final continue of the body reaches the loop header anyway. */
+    assert(tail_continue(4) == 4);
+}
+
+static const char *word(void) { return "hello"; }
+static const char *blank(void) { return ""; }
+static const char *already_other(void) { return "ccx"; }
+static const char *tail(void) { return "stable"; }
+
+#test
+#mutate[word, string]
+#mutate[blank, string]
+#mutate[already_other, string]
+#mutate[tail, string]
+void reads_string_literals(void)
+{
+    /* Replacement storage preserves the original offsets even for a shorter string. */
+    assert(word()[5] == 0);
+    assert(word()[0] == 'h');
+    assert(blank()[0] == 0);
+    assert(already_other()[0] == 'c');
+    /* Both replacements retain the terminating zero at the tested offset. */
+    assert(tail()[6] == 0);
+}

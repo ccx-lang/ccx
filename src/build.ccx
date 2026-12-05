@@ -1467,6 +1467,7 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
     }
     test_literal(&text, "};\n");
     if (target->format == types::OBJECT_MACHO) {
+        /* mutation_rodata in mutate.ccx accounts for the mode literal in this object. */
         test_literal(&text, "typedef struct TestStream TestStream;\n"
                             "extern TestStream *fopen(const char *, const char *);\n"
                             "extern unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
@@ -2495,7 +2496,7 @@ static void describe_mutation_run(HostText *log, const char *manifest, const typ
     /* One name per bit of types::MUT_*, in bit order. */
     static const char groups[] = "arithmetic comparison bitwise branch return shift remainder unary constant delete pointer "
                                  "function condition case call call_result assignment parameter constant_one "
-                                 "direction arithmetic_extra bitwise_extra negate boundary";
+                                 "direction arithmetic_extra bitwise_extra negate boundary logical loop_jump string";
     unsigned i, j, g, selected = 0;
     TestNumber timeout = test_number(options->timeout_ms), batch = test_number(options->batch_size);
     TestNumber minimum = test_number(options->min_score), chosen, count = test_number(suite->count);

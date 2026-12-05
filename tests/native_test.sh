@@ -231,6 +231,33 @@ case "$result" in
     *"::next add.wrap.i32 -> mul.wrap.i32"*) fail "arithmetic_extra repeats a constant mutant" ;;
 esac
 
+# Each logical replacement has one ID even when the replacement changes the shortcut's value.
+result=$(run_tests tests/native/operators_batch3.build --mutate)
+expect_text "Mutation binaries: 1"
+expect_text "Mutation score: 75% (25 killed, 8 survived, 0 uncovered, 0 errors)"
+expect_rows '::both && -> ignore left by ' '::both && -> \|\| by ' '::both && -> ignore right by ' \
+    '::either \|\| -> ignore left by ' '::either \|\| -> && by ' '::either \|\| -> ignore right by ' \
+    '::same cbr -> swap successors by ' '::stops_at_one break -> continue by ' \
+    '::stops_at_one break -> fall through by ' '::counts_second continue -> break by ' \
+    '::counts_second continue -> fall through by ' '::word string -> empty string by ' \
+    '::word string -> other string by '
+reject_text "neutral && -> ignore right"
+reject_text "blank string -> empty string"
+reject_text "already_other string -> other string"
+survived=$(printf '%s\n' "$result" | sed -n 's/^SURVIVED [0-9]* [^ ]* tests\.operators_batch3:://p')
+[ "$survived" = "same && -> ignore left
+same && -> ||
+same && -> ignore right
+right_effect && -> ignore left
+right_effect && -> ignore right
+tail_continue continue -> fall through
+tail string -> empty string
+tail string -> other string" ] || fail "batch 3 operator survivors"
+batch3_rows=$(mutation_rows "$result")
+result=$(run_tests tests/native/operators_batch3.build --mutate --mutation-batch-size=8)
+expect_text "Mutation binaries: 5"
+[ "$(mutation_rows "$result")" = "$batch3_rows" ] || fail "split batch 3 mutation rows"
+
 # A test filter selects which tests run; mutant IDs and rows stay the same.
 result=$(run_tests tests/native/operators.build --mutate --filter=tests.operators::deletions)
 rows=$(mutation_rows "$result")
@@ -334,6 +361,38 @@ reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# A batch needs space for its original literal and both zero-padded replacements.
+cat > "$work/string_capacity.build" <<MANIFEST
+target $target
+module tests.string_capacity $work/string_capacity.ccx
+test tests.string_capacity
+MANIFEST
+write_string_capacity_fixture() {
+    {
+        printf '%s\n' 'module tests.string_capacity;'
+        printf '%s' 'static const char *payload(void) { return "'
+        awk -v size="$1" 'BEGIN { for (i = 0; i < size; ++i) printf "a" }'
+        printf '%s\n' '"; }'
+        cat <<'SOURCE'
+#test
+#mutate[payload, string]
+void checks_payload(void) { assert(payload()[0] == 'a'); }
+SOURCE
+    } > "$work/string_capacity.ccx"
+}
+write_string_capacity_fixture 750000
+expect_run 0 "$work/string_capacity.build" --mutate
+expect_text "Mutation binaries: 2"
+expect_text "Mutation score: 100% (2 killed, 0 survived, 0 uncovered, 0 errors)"
+string_capacity_rows=$(mutation_rows "$result")
+expect_run 0 "$work/string_capacity.build" --mutate --mutation-batch-size=1
+[ "$(mutation_rows "$result")" = "$string_capacity_rows" ] || fail "string capacity changed mutation IDs or results"
+write_string_capacity_fixture 1100000
+expect_run 0 "$work/string_capacity.build"
+expect_run 2 "$work/string_capacity.build" --mutate
+expect_text "string_capacity.ccx:2:"
+expect_text "mutation string object exceeds available read-only section capacity"
 
 # Platform helpers that leave the test process or write to its standard output.
 cat > "$work/process_linux.ccx" <<'SOURCE'
@@ -1091,6 +1150,40 @@ for scope in 'same, direction' 'difference, arithmetic_extra' 'flip, arithmetic_
         *"no candidates in the selected operator groups: "*"${scope%%,*}"*) ;;
         *) fail "#mutate[$scope] has candidates" ;;
     esac
+done
+
+# Switch breaks, a continue with no possible loop exit, and a direct diagnostic are not candidates.
+cat > "$work/skips3.head" <<'SOURCE'
+module tests.skips3;
+import ccx.abi as abi;
+import ccx.location as source;
+static void switch_only(int n)
+{
+    while (n > 0) {
+        switch (n) {
+        case 1:
+            break;
+        default:
+            break;
+        }
+        --n;
+    }
+}
+static void endless(void) { while (1) continue; }
+static void diagnostic(void) { abi::fail((source::Location){0}, "message", "detail"); }
+SOURCE
+cat > "$work/skips3.build" <<MANIFEST
+module ccx.location src/location.ccx
+module ccx.types src/types.ccx
+module ccx.abi src/abi.ccx
+module tests.skips3 $work/skips3.ccx
+test tests.skips3
+MANIFEST
+for scope in 'switch_only, loop_jump' 'endless, loop_jump' 'diagnostic, string'; do
+    { cat "$work/skips3.head"; printf '#test\n#mutate[%s]\nvoid runs(void) {}\n' "$scope"; } > "$work/skips3.ccx"
+    expect_run 2 "$work/skips3.build" --mutate
+    expect_text "no candidates in the selected operator groups: "
+    expect_text "${scope%%,*}"
 done
 
 # Support code: SHA-256, the runtime string functions and the file-system-free build-driver logic.

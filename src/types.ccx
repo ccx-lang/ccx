@@ -174,6 +174,8 @@ export typedef struct {
     /* An explicit source operator of an unsigned C type. Names such as sub.wrap.i32 leave out the
        signedness that a mutation replacing the operator with a division needs. */
     int source_unsigned;
+    /* One-based block indices for the short-circuit path, or alternatives to a loop jump. */
+    unsigned source_target, source_fallthrough;
     Value callee, destination;
     Byval return_layout;
     Type arg_types[MAX_ARGS];
@@ -374,7 +376,7 @@ export enum {
     MUT_FUNCTION = 2048, MUT_CONDITION = 4096, MUT_CASE = 8192, MUT_CALL = 16384,
     MUT_CALL_RESULT = 32768, MUT_ASSIGNMENT = 65536, MUT_PARAMETER = 131072, MUT_CONSTANT_ONE = 262144,
     MUT_DIRECTION = 524288, MUT_ARITHMETIC_EXTRA = 1048576, MUT_BITWISE_EXTRA = 2097152, MUT_NEGATE = 4194304,
-    MUT_BOUNDARY = 8388608
+    MUT_BOUNDARY = 8388608, MUT_LOGICAL = 16777216, MUT_LOOP_JUMP = 33554432, MUT_STRING = 67108864
 };
 
 /*
@@ -385,10 +387,13 @@ export enum {
  * value of the whole operation. Stores record a source assignment (= and its compound forms) or the
  * spill of a parameter into its local object. A subscript marks the operation that takes its
  * element index: the scaling multiplication, or the pointer addition of one-byte elements.
+ * The branch and right operand's jump of && or || point to the short-circuit block. A loop jump
+ * records its exchanged target and, when available, the fallthrough of the enclosing if.
  */
 export enum {
     SOURCE_EXPLICIT = 1, SOURCE_UNARY, SOURCE_IF, SOURCE_LOOP, SOURCE_LOGICAL, SOURCE_CASE,
-    SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER, SOURCE_SUBSCRIPT
+    SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER, SOURCE_SUBSCRIPT,
+    SOURCE_LOGICAL_RIGHT, SOURCE_BREAK, SOURCE_CONTINUE, SOURCE_STRING
 };
 
 export typedef struct {

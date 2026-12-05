@@ -81,6 +81,7 @@ typedef struct {
 typedef struct {
     unsigned repeat;
     int done;
+    unsigned continue_site;
 } Loop;
 
 typedef struct {
@@ -1517,7 +1518,9 @@ static Expr string_literal(Frontend *c)
 {
     source::Location loc = c->p->loc;
     unsigned index = string_object(c);
-    return global_expr(c, index, loc);
+    Expr value = global_expr(c, index, loc);
+    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_STRING;
+    return value;
 }
 
 static Expr integer_literal(Frontend *c)
@@ -2429,6 +2432,7 @@ static Expr binary_expr(Frontend *c, int minimum)
             int disjunction = *symbol == '|';
             c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc,
                       types::SOURCE_LOGICAL);
+            c->fn->op[c->fn->operations - 1].source_target = shortcut + 1;
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
             /* The value of && or || is the parameter of the join block that this jump targets. */
@@ -2437,6 +2441,8 @@ static Expr binary_expr(Frontend *c, int minimum)
             right = decay(c, binary_operand(c, power + 1));
             right = compute(c, types::COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
             jump_value(c, join, right.value, loc);
+            c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL_RIGHT;
+            c->fn->op[c->fn->operations - 1].source_target = shortcut + 1;
             left = merge(c, join, scalar(c, C_INT), loc);
         } else {
             right = binary_operand(c, power + 1);
@@ -3058,6 +3064,14 @@ static void loop_body(Frontend *c, Loop *loop, unsigned body, source::Location l
 
 static void finish_loop(Frontend *c, const Loop *loop)
 {
+    unsigned site = loop->continue_site;
+    /* Pending continues link to each other by one-based operation index until the loop exit
+       is known. A continue can precede the first break or, in a do loop, the exit condition. */
+    while (site) {
+        types::Operation *op = &c->fn->op[site - 1];
+        site = op->source_target;
+        op->source_target = (unsigned)(loop->done + 1);
+    }
     if (loop->done >= 0)
         c->enter_block((unsigned)loop->done);
 }
@@ -3080,7 +3094,7 @@ static void for_statement(Frontend *c, source::Location loc)
     }
     head = c->new_block(loc);
     body = c->new_block(loc);
-    loop = (Loop){c->new_block(loc), -1};
+    loop = (Loop){c->new_block(loc), -1, 0};
     c->jump(head, loc);
     c->enter_block(head);
     if (abi::take(p, ";")) {
@@ -3301,15 +3315,21 @@ static void statement_body(Frontend *c)
                 c->enter_block(join);
             }
         } else {
-            if (c->block >= 0)
+            const types::Block *arm = &c->fn->block[yes];
+            if (c->block >= 0) {
                 c->jump(no, loc);
+            } else if (arm->end > arm->first) {
+                types::Operation *last = &c->fn->op[arm->end - 1];
+                if (last->source_operation == types::SOURCE_BREAK || last->source_operation == types::SOURCE_CONTINUE)
+                    last->source_fallthrough = no + 1;
+            }
             c->enter_block(no);
         }
     } else if (abi::take(p, "for")) {
         for_statement(c, loc);
     } else if (abi::take(p, "while")) {
         Expr test;
-        Loop loop = {c->new_block(loc), -1};
+        Loop loop = {c->new_block(loc), -1, 0};
         unsigned body = c->new_block(loc);
         c->jump(loop.repeat, loc);
         c->enter_block(loop.repeat);
@@ -3320,7 +3340,7 @@ static void statement_body(Frontend *c)
         loop_body(c, &loop, body, loc);
         finish_loop(c, &loop);
     } else if (abi::take(p, "do")) {
-        Loop loop = {c->new_block(loc), -1};
+        Loop loop = {c->new_block(loc), -1, 0};
         unsigned body = c->new_block(loc);
         Expr test;
         c->jump(body, loc);
@@ -3334,17 +3354,26 @@ static void statement_body(Frontend *c)
         conditional_loop(c, test, body, &loop, loc);
         finish_loop(c, &loop);
     } else if (abi::take(p, "break")) {
+        types::Operation *op;
         abi::expect(p, ";");
         if (!c->break_target)
             abi::fail(loc, "break outside a loop or switch", 0);
         if (*c->break_target < 0)
             *c->break_target = (int)c->new_block(loc);
-        c->jump((unsigned)*c->break_target, loc);
+        op = c->jump((unsigned)*c->break_target, loc);
+        if (c->loop && c->break_target == &c->loop->done) {
+            op->source_operation = types::SOURCE_BREAK;
+            op->source_target = c->loop->repeat + 1;
+        }
     } else if (abi::take(p, "continue")) {
+        types::Operation *op;
         abi::expect(p, ";");
         if (!c->loop)
             abi::fail(loc, "continue outside a loop", 0);
-        c->jump(c->loop->repeat, loc);
+        op = c->jump(c->loop->repeat, loc);
+        op->source_operation = types::SOURCE_CONTINUE;
+        op->source_target = c->loop->continue_site;
+        c->loop->continue_site = c->fn->operations;
     } else if (!abi::take(p, ";")) {
         Expr value = expression(c);
         discard(c, value, loc);
@@ -3828,6 +3857,9 @@ static unsigned mutation_group(const char *group, source::Location loc)
     if (!abi::strcmp(group, "bitwise_extra")) return types::MUT_BITWISE_EXTRA;
     if (!abi::strcmp(group, "negate")) return types::MUT_NEGATE;
     if (!abi::strcmp(group, "boundary")) return types::MUT_BOUNDARY;
+    if (!abi::strcmp(group, "logical")) return types::MUT_LOGICAL;
+    if (!abi::strcmp(group, "loop_jump")) return types::MUT_LOOP_JUMP;
+    if (!abi::strcmp(group, "string")) return types::MUT_STRING;
     abi::fail(loc, "unknown mutation operator group", group);
 }
 
