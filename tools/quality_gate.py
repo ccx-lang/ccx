@@ -24,6 +24,7 @@ HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/main.ccx")
 UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
+NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.c")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -174,6 +175,21 @@ def required_checks(env):
     return checks
 
 
+def run_coverage_profile(runner, program, profile, log, env, args=()):
+    command([*runner, program, *args], log, {**env, "CCX_PROFILE_FILE": str(profile)}, expected=42)
+
+
+def pid_profile(runner, program, output, log, env, args=()):
+    run_coverage_profile(runner, program, output / "pid-%p-%p.profile", log, env, args)
+    profiles = list(output.glob("pid-*.profile"))
+    if len(profiles) == 1:
+        _, _, suffix = profiles[0].stem.partition("-")
+        pid, _, repeated = suffix.partition("-")
+        if pid.isdecimal() and int(pid) > 0 and pid == repeated:
+            return profiles[0]
+    return None
+
+
 def native_coverage(compiler, report, env, rv64, all_targets):
     report.mkdir()
     profiles = [("riscv64-linux-lp64", rv64)]
@@ -188,7 +204,7 @@ def native_coverage(compiler, report, env, rv64, all_targets):
                 print(f"SKIP native coverage for {target}: supply --{machine.replace('_', '-')}-runner",
                       flush=True)
     tool = [sys.executable, ROOT / "tools/coverage.py"]
-    fixture = Path("tests/native_coverage.c")
+    fixture = NATIVE_COVERAGE_FIXTURE
     for target, runner in profiles:
         output = report / target
         output.mkdir()
@@ -199,8 +215,35 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         command([compiler, f"--target={target}", "--emit=exe", f"--coverage-map={map_file}",
                  fixture, "-o", executable_file], log, env)
         for profile, args in ((first, ["yes"]), (second, [])):
-            command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile",
-                     profile, *runner, executable_file, *args], log, expected=42)
+            run_coverage_profile(runner, executable_file, profile, log, env, args)
+        original = first.read_bytes()
+        run_coverage_profile(runner, executable_file, first, log, env)
+        if first.read_bytes() != original:
+            raise GateError(f"native coverage replaced an existing profile for {target}")
+        expanded = pid_profile(runner, executable_file, output, log, env, ["yes"])
+        if expanded is None or expanded.read_bytes() != original:
+            raise GateError(f"wrong PID profile name or contents for {target}. See {output}")
+        if not runner:
+            limited = output / "limited.profile"
+            run_coverage_profile(["sh", "-c", 'ulimit -f 0 && exec "$@"', "limited"], executable_file,
+                                 limited, log, env)
+            if limited.exists():
+                raise GateError(f"native coverage left a truncated profile for {target}")
+        forked, fork_map = output / "fork", output / "fork.map"
+        command([compiler, "build", "tests/native_coverage_process.build",
+                 f"--target-file=targets/{target}.target", f"--coverage-map={fork_map}", "-o", forked], log, env)
+        run_coverage_profile(runner, forked, output / "fork-%p.profile", log, env)
+        fork_profiles = sorted(output.glob("fork-*.profile"))
+        if len(fork_profiles) != 2:
+            raise GateError(f"native coverage lost a forked process's profile for {target}. See {output}")
+        command([*tool, fork_map, *fork_profiles], log, output=output / "fork.json")
+        fd3_disabled, fd3_enabled, fd3_profile = (output / name for name in ("fd3-off", "fd3-on", "fd3.profile"))
+        disabled = {key: value for key, value in env.items() if key != "CCX_PROFILE_FILE"}
+        command([*runner, forked, fd3_disabled], log, disabled, expected=42)
+        run_coverage_profile(runner, forked, fd3_profile, log, env, [fd3_enabled])
+        if fd3_disabled.read_bytes() != b"fd3 sentinel\n" or fd3_enabled.read_bytes() != b"fd3 sentinel\n":
+            raise GateError(f"native coverage wrote to the program's descriptor 3 for {target}")
+        command([*tool, fork_map, fd3_profile], log, output=output / "fd3.json")
         optimized = output / "optimized"
         optimized_map = output / "optimized.map"
         command([compiler, f"--target={target}", "--emit=exe", "-O1", f"--coverage-map={optimized_map}",
@@ -209,8 +252,7 @@ def native_coverage(compiler, report, env, rv64, all_targets):
             raise GateError(f"optimization changed the native coverage mapping for {target}")
         for baseline, args in ((first, ["yes"]), (second, [])):
             optimized_profile = output / f"optimized-{baseline.name}"
-            command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile",
-                     optimized_profile, *runner, optimized, *args], log, expected=42)
+            run_coverage_profile(runner, optimized, optimized_profile, log, env, args)
             if baseline.read_bytes() != optimized_profile.read_bytes():
                 raise GateError(f"optimization changed the native coverage counts for {target}")
         result = output / "coverage.json"
@@ -232,8 +274,7 @@ def native_coverage(compiler, report, env, rv64, all_targets):
     log = output / "coverage.log"
     executable_file, map_file, profile = (output / name for name in ("coverage", "coverage.map", "coverage.profile"))
     command([compiler, "build", "tests/modules/build.ccx", f"--coverage-map={map_file}", "-o", executable_file], log, env)
-    command(["sh", "-c", 'profile=$1; shift; exec "$@" 3>"$profile"', "profile", profile,
-             *rv64, executable_file], log, expected=42)
+    run_coverage_profile(rv64, executable_file, profile, log, env)
     result = output / "coverage.json"
     command([*tool, map_file, profile], log, output=result)
     files = json.loads(result.read_text())["files"]
@@ -359,6 +400,43 @@ def mutations(clang, cli, seed, host_views, report):
     command([binary], directory / "test.log", expected=2)
 
 
+def coverage_output_mutations(clang, seed, host_views, report, runner, env):
+    original = ROOT / "src/build.ccx"
+    text = original.read_text()
+    for label, old, new in (
+        ("coverage-pid-template", "pattern[1] == 'p'", "pattern[1] == 'q'"),
+        ("coverage-profile-collision", "open_write | open_create | open_exclusive | close_on_exec",
+         "open_write | open_create | close_on_exec"),
+    ):
+        directory = report / "mutations" / label
+        directory.mkdir(parents=True)
+        if text.count(old) != 1:
+            raise GateError(f"mutation {label} has a stale source anchor")
+        changed = directory / original.name
+        changed.write_text(text.replace(old, new, 1))
+        views = dict(host_views)
+        compiler, log = directory / "ccx", directory / "build.log"
+        views[original] = project_module(seed, directory, log, original, changed)
+        sources = [changed if source == original else source for source in HOST_MODULES]
+        build(clang, sources, compiler, [*view_flags(views), "-O1"], log)
+        program, mapping = directory / "coverage", directory / "coverage.map"
+        command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", f"--coverage-map={mapping}",
+                 NATIVE_COVERAGE_FIXTURE, "-o", program], log, env)
+        log = directory / "test.log"
+        if label == "coverage-pid-template":
+            unexpected = directory / "pid-%p-%p.profile"
+            if pid_profile(runner, program, directory, log, env) is not None:
+                raise GateError(f"mutation {label} still wrote a PID profile. See {log}")
+        else:
+            unexpected = directory / "existing.profile"
+            unexpected.write_bytes(b"existing profile\n")
+            run_coverage_profile(runner, program, unexpected, log, env)
+        if not unexpected.is_file() or not unexpected.read_bytes().startswith(b"CCXPRO1\0"):
+            raise GateError(f"could not detect the intended {label} regression. See {log}")
+        with log.open("a") as record:
+            record.write(f"KILLED {label}\n")
+
+
 def module_overlay(directory, source, host_source):
     overlay = directory / f"{source.stem}-overlay.json"
     overlay.write_text(json.dumps({
@@ -475,6 +553,7 @@ def run(args, report):
     fuzz(clang, cli, [*view_flags(views), *host_view], report, args.fuzz_runs)
     print("Recompiling and checking curated source mutations", flush=True)
     mutations(clang, cli, seed, views, report)
+    coverage_output_mutations(clang, seed, views, report, runner, env)
 
 
 def keep_reports():

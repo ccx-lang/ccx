@@ -235,23 +235,27 @@ mkdir -p build
 
 `--coverage-map=FILE` 为 Linux 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中为函数入口、可执行语句以及自动对象的运行时初始化插入计数调用。短路运算、条件表达式、条件跳转和 `switch` 的逐个 `case` 比较分别记录真假次数。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
-生成的程序从 `main` 正常返回后，把计数写到调用者打开的文件描述符 3，并传递 `main` 的退出码。覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。两项百分比都可以单独设定阈值。
+通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板，从 `main` 正常返回后将每个 `%p` 展开为实际写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径都最多 4095 字节。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和 `main` 的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
+
+覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。两项百分比都可以单独设定阈值。
 
 ```sh
-./ccx --emit=exe --coverage-map=example.map example.c -o example
-qemu-riscv64 ./example 3>example.profile
-python3 tools/coverage.py example.map example.profile --min-lines=70 --min-branches=60
+mkdir -p build/profiles
+./ccx --emit=exe --coverage-map=build/example.map example.c -o build/example
+CCX_PROFILE_FILE='build/profiles/example-%p.profile' qemu-riscv64 build/example
+ls build/profiles/example-*.profile
+python3 tools/coverage.py build/example.map build/profiles/example-*.profile --min-lines=70 --min-branches=60
 ```
 
 首版限可正常返回的单线程程序，使用常规文件存放计数。崩溃或直接结束进程的运行不会刷新数据。覆盖率构建使用整次构建分配的计数器编号，关闭模块缓存。该指标的分母按上述 CCX 插桩规则计算。
 
-用支持 `--coverage-map` 的静态种子执行 `make coverage-native`，可重建带插桩的 CCX，并用它执行 `tests/check.sh`。例如在 AArch64 Linux 上运行以下命令。可通过 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定继承文件描述符的运行器。种子需要模拟时用 `COVERAGE_SEED_RUNNER` 指定对应的执行程序。
+用支持 `CCX_PROFILE_FILE` 的静态种子执行 `make coverage-native`，可重建带插桩的 CCX，并用它执行 `tests/check.sh`。例如在 AArch64 Linux 上运行以下命令。可通过 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定运行器。跨容器运行器须转发 `CCX_PROFILE_FILE` 并让目标程序能写入宿主报告目录。种子需要模拟时用 `COVERAGE_SEED_RUNNER` 指定对应的执行程序。
 
 ```sh
 make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp64
 ```
 
-原始计数和 `coverage.json` 保存在 `build/native-quality/run.*`。用 `COVERAGE_MIN_LINES` 和 `COVERAGE_MIN_BRANCHES` 设置独立阈值。这条构建、运行和报告路径只使用 CCX 静态种子、目标运行环境与项目的 Python 报告工具。[报告工具](tools/coverage.py) · [自测驱动](tools/coverage_check.sh)
+`make coverage-native` 打印报告目录。原始计数位于该目录的 `profiles/run.*/*.profile`，汇总位于 `coverage.json`。用 `COVERAGE_MIN_LINES` 和 `COVERAGE_MIN_BRANCHES` 设置独立阈值。这条构建、运行和报告路径使用 CCX 静态种子、目标运行环境与项目的 Python 报告工具。[报告工具](tools/coverage.py) · [自测驱动](tools/coverage_check.sh)
 
 ### 与 llvm-cov 的差距
 
@@ -267,7 +271,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 原生工具没有把未执行的行计为已执行。对比中确认了以下问题。
 
 - 计数只在 `main` 返回后写出。经 `exit`、诊断失败或崩溃结束的进程不留数据。`check.sh` 中 115 次以诊断结束的编译没有计数，测试实际执行的 113 行被报告为未执行，其中 62 行是 `fail` 调用。
-- 运行时直接写文件描述符 3，不检查它指向什么。启动时 3 未打开时，程序自己打开的第一个文件会得到 3，计数随后被追加进该文件。3 指向标准输出时写出二进制数据，关闭或只读时静默丢失。多次运行也不能追加到同一个计数文件。
+- 对拍时，运行时直接使用文件描述符 3，可能把计数写进程序自己打开的文件或标准输出。计数输出已改为通过 `CCX_PROFILE_FILE` 选择路径，支持 `%p` 展开和独占创建。
 - 每个插桩点调用一次计数函数，每个分支占两个计数器，开销约为 3.7 倍。LLVM 直接递增计数，并用计数器表达式推导部分计数。
 - 行的分母只含语句起始行，比 LLVM 少约 21%。续行、花括号、不带初始化的声明、`case` 标号和 `for` 头部各行不计入。报告按行合并同一行的多个插桩点并丢弃列号，因此部分执行的行显示为已覆盖。循环首行的计数是进入次数，不是迭代次数。
 - `&&` 和 `||` 只记录左操作数，复合条件的分支覆盖率会偏高。例如 `if (a && b)` 以 (1,1) 和 (0,0) 执行时，CCX 报告 100%，LLVM 报告 75%。`if (1)`、`while (0)` 等常量条件不折叠，会永久计为未覆盖。`switch` 的 `default` 不是分支，`case` 假分支的含义也与 LLVM 不同。
@@ -305,9 +309,9 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
 | C 结构体布局 | 分别以 Clang 和本编译器针对 RV64、AArch64、x86-64 编译同一份普通 C 声明，比较大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。在本编译器的模块版本中加入成员函数，再与同一份 Clang 结果比较。 |
 | LLVM 覆盖率 | 宿主版生产源码的行覆盖率至少 88%，分支覆盖率至少 70%。 |
-| CCX 原生覆盖率回归 | 检查未执行行、短路和循环的精确计数、多次运行合并、阈值失败，以及拒绝与映射不匹配的计数。用两模块程序验证跨模块计数。 |
+| CCX 原生覆盖率回归 | 检查未执行行、短路和循环的精确计数、多次运行合并、阈值失败，以及拒绝与映射不匹配的计数。检查 `%p` 展开、fork 后分别写出、已有文件和文件描述符 3 的保护。用两模块程序验证跨模块计数。 |
 | libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |
-| 宿主版源码变异 | 单独重编译两个预定义变异，单元测试分别识别数据对齐和字节比较方向错误。整数边界和立即数上限由原生单测中对应的变异检出。 |
+| 宿主版源码变异 | 重编译预定义变异，验证用例能识别数据对齐、字节比较方向、`%p` 展开和覆盖率文件覆盖错误。整数边界和立即数上限由原生单测中对应的变异检出。 |
 
 每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁、`tests/native_test.sh` 和 `make coverage-native` 各自只保留最新的 `CCX_KEEP_REPORTS` 份报告目录，默认 10 份。`make clean-reports` 删除全部报告，直接运行 `ccx test` 产生的 `build/test/run-*` 也由它清理。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
 

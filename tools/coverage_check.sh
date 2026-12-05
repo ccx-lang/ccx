@@ -5,7 +5,7 @@ seed=$1
 target=$2
 python=$3
 if [ -z "$seed" ]; then
-    printf '%s\n' 'make coverage-native requires COVERAGE_SEED=/path/to/ccx' >&2
+    printf '%s\n' 'make coverage-native requires COVERAGE_SEED=/path/to/ccx with CCX_PROFILE_FILE support' >&2
     exit 2
 fi
 
@@ -36,20 +36,25 @@ export CCX_COVERAGE_COMPILER="$compiler" CCX_COVERAGE_RUNNER="$runner" CCX_COVER
 cat > "$report/run-ccx" <<'RUN'
 #!/bin/sh
 set -eu
-profile=$(mktemp "$CCX_COVERAGE_PROFILES/run.XXXXXX")
+# Separate invocations even when a runner gives every program its own PID namespace.
+directory=$(mktemp -d "$CCX_COVERAGE_PROFILES/run.XXXXXX")
 status=0
-${CCX_COVERAGE_RUNNER:+"$CCX_COVERAGE_RUNNER"} "$CCX_COVERAGE_COMPILER" "$@" 3>"$profile" || status=$?
-if [ ! -s "$profile" ]; then
-    rm "$profile"
-    if [ "$status" = 0 ]; then
-        printf 'missing compiler coverage data for %s\n' "$*" >&2
-        exit 2
+CCX_PROFILE_FILE="$directory/%p.profile" \
+    ${CCX_COVERAGE_RUNNER:+"$CCX_COVERAGE_RUNNER"} "$CCX_COVERAGE_COMPILER" "$@" || status=$?
+for profile in "$directory"/*.profile; do
+    if [ -s "$profile" ]; then
+        exit "$status"
     fi
+done
+rmdir "$directory"
+if [ "$status" = 0 ]; then
+    printf 'missing compiler coverage data for %s\n' "$*" >&2
+    exit 2
 fi
 exit "$status"
 RUN
 chmod +x "$report/run-ccx"
 sh tests/check.sh "$report/run-ccx"
-"$python" tools/coverage.py "$map" "$report/profiles/"* \
+"$python" tools/coverage.py "$map" "$report"/profiles/run.*/*.profile \
     --min-lines="${COVERAGE_MIN_LINES:-0}" --min-branches="${COVERAGE_MIN_BRANCHES:-0}" \
     > "$report/coverage.json"

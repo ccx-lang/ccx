@@ -1,0 +1,42 @@
+module tests.coverage_process;
+
+import target.linux as linux;
+
+extern "C" long __ccx_syscall6(long, long, long, long, long, long, long);
+
+enum { current_directory = -100, create_exclusive = 1 | 64 | 128 };
+
+static int leave_fd3_open(const char *path)
+{
+    const char sentinel[] = "fd3 sentinel\n";
+    long fd = __ccx_syscall6(current_directory, (long)path, create_exclusive, 0600, 0, 0, linux::SYS_OPENAT);
+    if (fd < 0)
+        return 1;
+    if (fd != 3) {
+        long duplicate = __ccx_syscall6(fd, 3, 0, 0, 0, 0, linux::SYS_DUP3);
+        __ccx_syscall6(fd, 0, 0, 0, 0, 0, linux::SYS_CLOSE);
+        if (duplicate != 3)
+            return 1;
+    }
+    /* The profile writer must leave this file alone even though descriptor 3 is open. */
+    long size = sizeof sentinel - 1;
+    return __ccx_syscall6(3, (long)sentinel, size, 0, 0, 0, linux::SYS_WRITE) == size ? 42 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2)
+        return leave_fd3_open(argv[1]);
+    /* Both processes return through the coverage entry with the same saved template. */
+    long child = __ccx_syscall6(17, 0, 0, 0, 0, 0, linux::SYS_CLONE);
+    long waited;
+    int status;
+    if (child < 0)
+        return 1;
+    if (!child)
+        return 42;
+    do {
+        waited = __ccx_syscall6(child, (long)&status, 0, 0, 0, 0, linux::SYS_WAIT4);
+    } while (waited == -4);
+    return waited == child && status == (42 << 8) ? 42 : 1;
+}
