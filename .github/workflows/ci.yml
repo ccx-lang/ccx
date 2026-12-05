@@ -52,6 +52,9 @@ jobs:
     name: macOS check
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      # The runner's default Xcode 16.4 SDK exposes MAX_INPUT to a pinned host seed.
+      DEVELOPER_DIR: /Applications/Xcode_26.1.app/Contents/Developer
     steps:
       - name: Check out full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,6 +65,7 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
+          xcodebuild -version
           brew install llvm@20
           if ! arch -x86_64 /usr/bin/true; then
             sudo softwareupdate --install-rosetta --agree-to-license
