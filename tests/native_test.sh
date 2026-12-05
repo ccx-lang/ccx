@@ -165,7 +165,12 @@ fi
 # Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
 for manifest in tests/native/*.build; do
     size=3
-    case "$manifest" in tests/native/curated.build) size=40 ;; esac
+    case "$manifest" in
+        tests/native/curated.build) size=40 ;;
+        tests/native/data.build) size=10 ;;
+        # Its mutants already span eleven capacity batches, checked row by row below.
+        tests/native/encoding.build) continue ;;
+    esac
     whole=$(run_tests "$manifest" --mutate || true)
     split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
     if [ "$(mutation_rows "$whole")" != "$(mutation_rows "$split")" ]; then
@@ -188,7 +193,8 @@ status=0
 run_program "$report/batch-2/suite" 1 10 "$report/foreign-id" || status=$?
 test "$status" -eq 125
 
-# Native counterparts of the host-source mutations in tools/quality_gate.py.
+# Native counterparts of the curated host-source mutations. min-integer and immediate-upper-bound
+# left tools/quality_gate.py for these rows; object-alignment stays there, its rows are approximate.
 anchor() {
     awk -v line="$2" -v text="$3" -v offset="$4" \
         'index($0, line) { print NR ":" index($0, text) + offset; exit }' "$1"
@@ -203,6 +209,49 @@ expect_rows "^KILLED [0-9]+ src/parse\\.ccx:$minimum number load @[a-z.]*min_i64
     "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by " \
     "^KILLED [0-9]+ src/code\\.ccx:$mask code_data complement -> drop complement by " \
     "^KILLED [0-9]+ src/code\\.ccx:$addend code_data sub\\.wrap\\.i64 1 -> sub\\.wrap\\.i64 0 by "
+
+# Batch 2: target encoding and data layout, with the checks that build/unit also runs. The test
+# sources explain why each surviving mutant is equivalent; the lists below pin them by function.
+survivors() {
+    printf '%s\n' "$1" | sed -n 's/^SURVIVED [0-9]* [^ ]* //p' | sort
+}
+result=$(run_tests tests/native/data.build --mutate --min-mutation-score=94) || fail "data layout mutants"
+case "$result" in
+    *"Mutation binaries: 1"*"Mutation score: 94% (36 killed, 2 survived, 0 uncovered, 0 errors)"*) ;;
+    *) fail "data layout mutation score" ;;
+esac
+[ "$(survivors "$result")" = "$(printf '%s\n' 'code_data lt.u -> lt-or-equal' 'code_data lt.u -> lt-or-equal')" ] ||
+    fail "data layout survivors"
+# One mutant turns the byte loop of put_le into an endless loop; a shorter time limit ends it sooner.
+result=$(run_tests tests/native/encoding.build --mutate --timeout-ms=5000 --min-mutation-score=95) ||
+    fail "encoding mutants"
+case "$result" in
+    *"Mutation binaries: 11"*"Mutation score: 95% (331 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
+    *) fail "encoding mutation score" ;;
+esac
+expected=$(sort <<'ROWS'
+ccx.target::encode_step lt.u -> lt-or-equal
+ccx.target::encode_step shr.u.i64 -> shr.s.i64
+ccx.target::import_rules add.wrap.i64 -> sub.wrap.i64
+ccx.target::instruction_id lt.u -> lt-or-equal
+ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
+ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
+ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
+ccx.target::read_elf_relocations add.wrap.i64 -> sub.wrap.i64
+ccx.target::read_elf_relocations lt.u -> lt-or-equal
+ccx.target::rule_inputs lt.u -> lt-or-equal
+ccx.target::rule_inputs lt.u -> lt-or-equal
+ccx.target::step_fits lt.u -> lt-or-equal
+ccx.target::validate_rules logical not -> drop logical not
+ccx.target::validate_rules lt.u -> lt-or-equal
+ccx.target::validate_rules lt.u -> lt-or-equal
+put_le shr.u.i64 -> shr.s.i64
+target_fits lt.u -> lt-or-equal
+ROWS
+)
+[ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
+expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
+    ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 0 by .*\(timeout\)$'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

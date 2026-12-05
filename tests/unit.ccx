@@ -1,13 +1,13 @@
 module test.unit;
 
 import ccx.abi as abi;
-import ccx.location as source;
 import ccx.types as types;
 
 extern "C" _Noreturn void exit(int status);
 extern "C" int puts(const char *text);
 extern "C" const char *verify_lexer(void);
-extern "C" char *strstr(const char *text, const char *substring);
+extern "C" const char *verify_encoding(types::Target *target, types::Code *code);
+extern "C" const char *verify_data_layout(types::Code *code);
 extern "C" void host_platform_stderr(const char *text, types::size_t length);
 
 static void diagnostic(const char *text)
@@ -37,74 +37,14 @@ static void lexer(void)
 
 static void encoding(void)
 {
-    const char *path = "targets/riscv64-linux-lp64.target";
-    char *source = abi::host_read(path);
-    const types::Rule *rule;
-    const char *call, *end;
-    char *paired;
-    const char *replacement = "\nrule call { auipc (1, $0); jalr (1, 1, $1); }";
-    types::size_t prefix_length, replacement_length;
-    const unsigned char forward[] = {0x97, 0x20, 0x10, 0x00, 0xe7, 0x80, 0x00, 0x80};
-    const unsigned char backward[] = {0x97, 0xf0, 0xef, 0xff, 0xe7, 0x80, 0x00, 0x80};
-    types::int64_t args[types::MAX_OPERANDS] = {10, 10, 1};
-    types::Parser p;
-    abi::parser_init(&p, path, source);
-    abi::target_parse(&target, &p);
-    check(abi::target_layout(&target) == 0x040808, "RV64 LP64 layout");
-    rule = abi::target_rule(&target, "add.wrap.i32.imm");
-    check(rule && abi::target_word(&target, rule, args, p.loc) == 0x0015051bU, "add immediate instruction bytes");
-    args[2] = -2048;
-    check(abi::target_fits(&target, rule, args), "minimum signed 12-bit immediate");
-    args[2] = -2049;
-    check(!abi::target_fits(&target, rule, args), "reject signed 12-bit immediate underflow");
-    args[2] = 2047;
-    check(abi::target_fits(&target, rule, args), "maximum signed 12-bit immediate");
-    args[2] = 2048;
-    check(!abi::target_fits(&target, rule, args), "reject signed 12-bit immediate overflow");
-    check(!abi::target_rule(&target, "unknown"), "unknown instruction rule");
-    rule = abi::target_rule(&target, "jump");
-    args[0] = -2;
-    check(abi::target_fits(&target, rule, args), "even backward jump");
-    args[0] = 3;
-    check(!abi::target_fits(&target, rule, args), "reject odd jump offset");
-    args[0] = 2;
-    check(abi::target_word(&target, rule, args, p.loc) == 0x0020006fU, "jump instruction bytes");
-    call = strstr(source, "\nrule call ");
-    check(call != 0, "call rule in target description");
-    end = abi::strchr(call + 1, '\n');
-    check(end != 0, "end of call rule");
-    prefix_length = (types::size_t)(call - source);
-    replacement_length = abi::strlen(replacement);
-    paired = abi::host_resize(0, prefix_length + replacement_length + abi::strlen(end) + 1);
-    abi::memcpy(paired, source, prefix_length);
-    abi::memcpy(paired + prefix_length, replacement, replacement_length);
-    abi::strcpy(paired + prefix_length + replacement_length, end);
-    abi::memset(&target, 0, sizeof target);
-    abi::parser_init(&p, path, paired);
-    abi::target_parse(&target, &p);
-    abi::code_patch_call(&code, &target, p.loc, 0, 0x101800);
-    abi::code_patch_call(&code, &target, p.loc, 0x101800, 0);
-    check(!abi::memcmp(code.bytes, forward, sizeof forward), "forward paired call encoding");
-    check(!abi::memcmp(code.bytes + 0x101800, backward, sizeof backward), "backward paired call encoding");
-    abi::host_resize(paired, 0);
-    abi::host_resize(source, 0);
+    const char *error = verify_encoding(&target, &code);
+    check(!error, error);
 }
 
 static void data_layout(void)
 {
-    const unsigned char init[] = {42};
-    source::Location loc = {"data", 1, 1};
-    types::size_t i;
-    check(abi::code_data(&code, types::DATA, loc, init, 1, 1) == 0, "first initialized byte starts at zero");
-    check(abi::code_data(&code, types::DATA, loc, init, 1, 8) == 8, "second initialized byte is 8-byte aligned");
-    check(code.data[types::DATA].size == 9 && code.data[types::DATA].alignment == 8, "initialized section size and alignment");
-    check(code.data[types::DATA].bytes[0] == 42 && code.data[types::DATA].bytes[8] == 42, "initialized bytes survive alignment padding");
-    for (i = 1; i < 8; ++i)
-        check(!code.data[types::DATA].bytes[i], "alignment padding is zero-filled");
-    check(abi::code_data(&code, types::BSS, loc, 0, 1, 1) == 0, "first BSS object starts at zero");
-    check(abi::code_data(&code, types::BSS, loc, 0, 17, 16) == 16, "second BSS object is 16-byte aligned");
-    check(code.data[types::BSS].size == 33 && code.data[types::BSS].bytes == 0, "BSS tracks size without storing bytes");
-    abi::host_resize(code.data[types::DATA].bytes, 0);
+    const char *error = verify_data_layout(&code);
+    check(!error, error);
 }
 
 static void ir_model(void)

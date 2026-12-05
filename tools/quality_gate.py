@@ -21,17 +21,16 @@ HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
 HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/main.ccx")
-UNIT_MODULES = (ROOT / "tests/unit.ccx", ROOT / "tests/lexer_unit.ccx")
+UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
+# Host-source mutations without an exact native counterpart. tests/native_test.sh requires the
+# native mutants that replaced min-integer (parse.ccx) and immediate-upper-bound (target.ccx) to
+# be killed.
 MUTATIONS = (
-    ("min-integer", "parse.ccx", "return value == max ? min_i64 :",
-     "return value == max ? min_i64 + 1 :", "lexer"),
-    ("immediate-upper-bound", "target.ccx", "&& value < top &&",
-     "&& value <= top &&", "encoding"),
     ("object-alignment", "code.ccx", "(data->size + alignment - 1) & ~((types::size_t)alignment - 1)",
      "data->size", "data"),
 )

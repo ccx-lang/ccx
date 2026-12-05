@@ -1,0 +1,327 @@
+module tests.encoding;
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+import test.encoding_unit as checks;
+import ccx.target as target_module;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Target target;
+static types::Code code;
+
+static void passes(const char *error)
+{
+    if (error) {
+        abi::host_test_message(error, abi::strlen(error));
+        abi::host_test_message("\n", 1);
+    }
+    assert(error == 0);
+}
+
+/*
+ * The module scope covers immediate ranges (fits, mask), field encoding (encode_step, operand),
+ * rule lookup and the description parser. The constant group only selects exported functions:
+ * in the parser every bound and register number is a literal that valid descriptions never reach.
+ *
+ * Surviving mutants, all equivalent for the shipped descriptions:
+ * - `i < count` -> `i <= count` in instruction_id, rule_inputs (twice), target_fits, encode_step,
+ *   read_elf_relocations and the arithmetic-rule loop of validate_rules. The extra iteration
+ *   reads the zeroed entry past the last one (an empty name, a step without dynamic operands
+ *   whose zero constants fit, a field of width 0, relocation type 0) or, in instruction_id, the
+ *   instruction being added, whose index is also the not-found result.
+ * - The same change in step_fits. Below four operands it checks a zero constraint against the
+ *   zero constant. The four-operand AArch64 msub, sbfm and ubfm read their first field as a
+ *   constraint of width 0 and sign 5, which accepts the small step header that follows.
+ * - `len >= 4` -> `len > 4` in validate_rules: rule names start with a letter, so a four-byte
+ *   name never ends in ".imm" or ".reg".
+ * - `8 * bytes - 1`, `argc - 1` and `width - 1` -> `+ 1` as bounds of field destinations,
+ *   operands and sources in parse_instruction: a field at the newly allowed value has no room
+ *   left and fails the field width check, so the description is still rejected with status 1.
+ * - Logical shifts that become arithmetic in encode_step and put_le: fields take at most 32 bits
+ *   of a 64-bit operand and put_le keeps eight bits per byte, so the sign bits never reach them.
+ * - `!strncmp(name, "exit", 4)` -> `strncmp(...) != 0` in validate_rules: Mach-O descriptions
+ *   import their rules from a Linux description that passed the full check.
+ * - `+ sizeof ".target"` and `+ sizeof ".reloc"` -> `-` in import_rules and read_elf_relocations:
+ *   the path buffer is 16 or 14 bytes short and the overflow stays inside the allocator's
+ *   rounding; only a memory checker observes it.
+ */
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+#mutate[abi::target_layout, constant]
+#mutate[abi::target_word, constant]
+#mutate[abi::code_patch_call, comparison, constant, branch]
+#mutate[abi::put_le, arithmetic, comparison, shift, constant]
+void encodes_riscv64(void)
+{
+    passes(checks::verify_riscv_immediates(&target));
+    passes(checks::verify_riscv_jumps(&target));
+    passes(checks::verify_rule_lookup(&target));
+    passes(checks::verify_riscv_calls(&target, &code));
+    passes(checks::verify_target_variants(&target));
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+#mutate[abi::target_layout, constant]
+#mutate[abi::target_word, constant]
+#mutate[abi::code_patch_call, comparison, constant, branch]
+#mutate[abi::put_le, arithmetic, comparison, shift, constant]
+void encodes_aarch64_and_x86_64(void)
+{
+    passes(checks::verify_aarch64_encoding(&target, &code));
+    passes(checks::verify_x86_64_encoding(&target, &code));
+    passes(checks::verify_macos_targets(&target, &code));
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void reads_module_constants(void)
+{
+    passes(checks::verify_module_constants(&target));
+}
+
+/*
+ * Target descriptions that abi::fail rejects with status 1. Each test selects the operator
+ * groups of the mutants that would accept its description; a missing anchor fails the assertion.
+ */
+static const char *const riscv = "targets/riscv64-linux-lp64.target";
+static const char *const arm_macos = "targets/aarch64-macos-lp64.target";
+static const char *const x86 = "targets/x86-64-linux-lp64.target";
+static const source::Location here = {"encoding", 1, 1};
+
+static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
+{
+    assert(checks::parse_edited(&target, path, 0, from, to, again, then));
+}
+
+static void encodes(const char *path, const char *rule, types::int64_t a, types::int64_t b, types::int64_t c)
+{
+    types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
+    assert(checks::parse_edited(&target, path, 0, 0, 0, 0, 0));
+    abi::target_word(&target, abi::target_rule(&target, rule), args, here);
+}
+
+#test[exit=1]
+#mutate[abi::target_word, constant]
+void rejects_two_instruction_word(void)
+{
+    encodes(riscv, "call", 0, 0, 0);
+}
+
+#test[exit=1]
+#mutate[abi::target_word, constant]
+void rejects_five_byte_word(void)
+{
+    encodes(x86, "jump", 0, 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, comparison, unary]
+void rejects_unencodable_operands(void)
+{
+    encodes(riscv, "add.wrap.i32.imm", 10, 10, 2048);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_alignment_as_wide_as_operand(void)
+{
+    rejects(riscv, "insn addiw 0x1b (u 5 0, u 5 0, s 12 0)", "insn addiw 0x1b (u 5 0, u 5 0, s 12 12)", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_field_past_instruction(void)
+{
+    rejects(riscv, "20 12 2 0; }", "20 9 2 0; 30 3 2 9; }", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, bitwise]
+void rejects_field_over_opcode(void)
+{
+    rejects(riscv, "insn jal 0x6f (u 5 0, s 21 1) { 7 5 0 0;", "insn jal 0x6f (u 5 0, s 21 1) { 6 5 0 0;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, bitwise]
+void rejects_overlapping_fields(void)
+{
+    rejects(riscv, "insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0;",
+            "insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 10 5 1 0;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_missing_operand_bits(void)
+{
+    rejects(riscv, "insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 5 1 0;",
+            "insn addi 0x13 (u 5 0, u 5 0, s 12 0) { 7 5 0 0; 15 4 1 0;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_binding_past_operands(void)
+{
+    rejects(riscv, "rule entry.argv addi ($0, $1, 8);", "rule entry.argv addi ($0, $4, 8);", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, return]
+void rejects_two_instruction_jump(void)
+{
+    rejects(riscv, "rule jump jal (0, $0);", "rule jump { jal (0, $0); jal (0, $0); }", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_missing_trap_rule(void)
+{
+    rejects(riscv, "rule trap ", "rule trapped ", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, comparison]
+void rejects_elf_target_without_exit(void)
+{
+    rejects(riscv, "rule exit ", "rule exited ", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_arithmetic_rule_with_constant(void)
+{
+    rejects(riscv, "rule add.wrap.i32.imm addiw ($0, $1, $2);", "rule add.wrap.i32.imm addiw ($0, $1, 5);", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_reserved_argument(void)
+{
+    rejects(arm_macos, "args 0 1 2 3 4 5 6 7;", "args 0 1 2 3 4 5 6 18;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_reserved_stack(void)
+{
+    rejects(arm_macos, "abi.reserve 18;", "abi.reserve 31;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_reserved_link(void)
+{
+    rejects(arm_macos, "abi.reserve 18;", "abi.reserve 30;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_stack_argument(void)
+{
+    rejects(arm_macos, "args 0 1 2 3 4 5 6 7;", "args 0 1 2 3 4 5 6 31;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_link_argument(void)
+{
+    rejects(arm_macos, "args 0 1 2 3 4 5 6 7;", "args 0 1 2 3 4 5 6 30;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_frame_argument(void)
+{
+    rejects(arm_macos, "args 0 1 2 3 4 5 6 7;", "args 0 1 2 3 4 5 6 29;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic, shift, bitwise]
+void rejects_duplicate_argument(void)
+{
+    rejects(riscv, "args 10 11 12 13 14 15 16 17;", "args 10 11 12 13 14 15 16 16;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift]
+void rejects_reserved_result(void)
+{
+    rejects(arm_macos, "result 0;", "result 18;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_result_scratch(void)
+{
+    rejects(x86, "result 0;", "result 3;", "scratch 10 11 12;", "scratch 10 11 3;");
+}
+
+#test[exit=1]
+#mutate[module target_module, shift]
+void rejects_reserved_second_result(void)
+{
+    rejects(arm_macos, "result.second 1;", "result.second 18;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_second_result_scratch(void)
+{
+    rejects(x86, "result.second 2;", "result.second 3;", "scratch 10 11 12;", "scratch 10 11 3;");
+}
+
+#test[exit=1]
+#mutate[module target_module, shift, bitwise]
+void rejects_indirect_result_scratch(void)
+{
+    rejects(arm_macos, "scratch 9 10 11;", "scratch 9 10 8;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic, shift, bitwise]
+void rejects_duplicate_scratch(void)
+{
+    rejects(riscv, "scratch 5 6 7;", "scratch 5 6 6;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_duplicate_system_call(void)
+{
+    rejects(riscv, "syscall SYS_UNLINKAT 35;", "syscall SYS_GETPID 35;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_duplicate_import(void)
+{
+    rejects(arm_macos, "libsystem __error;", "libsystem chmod;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic]
+void rejects_duplicate_relocation_type(void)
+{
+    assert(checks::parse_edited(&target, riscv, "tests/targets/duplicate-relocation.target", 0, 0, 0, 0));
+}
+
+#test[exit=1]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_unknown_relocation(void)
+{
+    assert(checks::parse_edited(&target, riscv, "tests/targets/unknown-relocation.target", 0, 0, 0, 0));
+}

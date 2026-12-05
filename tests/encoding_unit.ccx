@@ -1,0 +1,433 @@
+module test.encoding_unit;
+
+/*
+ * Target encoding checks shared by the host unit test (tests/unit.ccx) and the native suite
+ * (tests/native/encoding.ccx). Each check returns 0 or a description of the first failure.
+ * The expected words were computed from the ISA manuals, not from this encoder.
+ */
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+
+static const source::Location here = {"encoding", 1, 1};
+
+/* Replace TARGET with the description at PATH. */
+static void load(types::Target *target, const char *path)
+{
+    types::Parser p;
+    char *text = abi::host_read(path);
+    abi::memset(target, 0, sizeof *target);
+    abi::parser_init(&p, path, text);
+    abi::target_parse(target, &p);
+    abi::host_resize(text, 0);
+}
+
+/* TEXT with its first FROM replaced by TO, or 0 when FROM does not occur. */
+static char *replaced(char *text, const char *from, const char *to)
+{
+    types::size_t length = abi::strlen(from), offset;
+    const char *at = text;
+    char *result;
+    while (*at && abi::strncmp(at, from, length))
+        ++at;
+    if (!*at)
+        return 0;
+    offset = (types::size_t)(at - text);
+    result = abi::host_resize(0, abi::strlen(text) - length + abi::strlen(to) + 1);
+    abi::memcpy(result, text, offset);
+    abi::strcpy(result + offset, to);
+    abi::strcat(result + offset, at + length);
+    abi::host_resize(text, 0);
+    return result;
+}
+
+/*
+ * Parse the description at PATH after replacing FROM with TO and AGAIN with THEN, skipping a
+ * null FROM or AGAIN. NAME, when given, stands in for PATH in diagnostics and in the lookup of
+ * the relocation table. Returns 0 without parsing when an anchor is missing.
+ */
+export extern "C" int parse_edited(types::Target *target, const char *path, const char *name, const char *from,
+                                   const char *to, const char *again, const char *then)
+{
+    types::Parser p;
+    char *text = abi::host_read(path);
+    if (from)
+        text = replaced(text, from, to);
+    if (text && again)
+        text = replaced(text, again, then);
+    if (!text)
+        return 0;
+    abi::memset(target, 0, sizeof *target);
+    abi::parser_init(&p, name ? name : path, text);
+    abi::target_parse(target, &p);
+    abi::host_resize(text, 0);
+    return 1;
+}
+
+static int fits(const types::Target *target, const types::Rule *rule, types::int64_t a, types::int64_t b,
+                types::int64_t c)
+{
+    types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
+    return abi::target_fits(target, rule, args);
+}
+
+static types::uint32_t word(const types::Target *target, const types::Rule *rule, types::int64_t a,
+                            types::int64_t b, types::int64_t c)
+{
+    types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
+    return abi::target_word(target, rule, args, here);
+}
+
+/* Bytes from OFFSET up to SIZE still hold the fill byte VALUE. */
+static int untouched(const unsigned char *bytes, unsigned offset, unsigned size, unsigned char value)
+{
+    unsigned i;
+    for (i = offset; i < size; ++i)
+        if (bytes[i] != value)
+            return 0;
+    return 1;
+}
+
+/* RV64 addiw: signed 12-bit immediates and 5-bit register fields. */
+export extern "C" const char *verify_riscv_immediates(types::Target *target)
+{
+    const types::Rule *rule;
+    load(target, "targets/riscv64-linux-lp64.target");
+    if (abi::target_layout(target) != 0x040808)
+        return "RV64 LP64 layout";
+    rule = abi::target_rule(target, "add.wrap.i32.imm");
+    if (!rule || abi::target_bytes(target, rule) != 4)
+        return "add immediate rule is one four-byte instruction";
+    if (word(target, rule, 10, 10, 1) != 0x0015051bU)
+        return "add immediate instruction bytes";
+    if (word(target, rule, 10, 10, -2048) != 0x8005051bU)
+        return "minimum immediate fills the top field";
+    if (word(target, rule, 31, 0, 2047) != 0x7ff00f9bU)
+        return "maximum register and immediate fields";
+    if (word(target, rule, 5, 17, -1) != 0xfff8829bU)
+        return "negative immediate stays inside its field";
+    if (!fits(target, rule, 10, 10, -2048))
+        return "minimum signed 12-bit immediate";
+    if (fits(target, rule, 10, 10, -2049))
+        return "reject signed 12-bit immediate underflow";
+    if (!fits(target, rule, 10, 10, 2047))
+        return "maximum signed 12-bit immediate";
+    if (fits(target, rule, 10, 10, 2048))
+        return "reject signed 12-bit immediate overflow";
+    if (!fits(target, rule, 0, 31, 0))
+        return "registers 0 and 31";
+    if (fits(target, rule, 32, 10, 0) || fits(target, rule, 10, 32, 0))
+        return "reject register 32";
+    if (fits(target, rule, -1, 10, 0))
+        return "reject negative register";
+    return 0;
+}
+
+/* RV64 jal: an even signed 21-bit offset scattered over four fields. */
+export extern "C" const char *verify_riscv_jumps(types::Target *target)
+{
+    const types::Rule *rule;
+    load(target, "targets/riscv64-linux-lp64.target");
+    rule = abi::target_rule(target, "jump");
+    if (!rule || abi::target_bytes(target, rule) != 4)
+        return "jump rule is one four-byte instruction";
+    if (!fits(target, rule, -2, 0, 0))
+        return "even backward jump";
+    if (fits(target, rule, 3, 0, 0) || fits(target, rule, -3, 0, 0))
+        return "reject odd jump offset";
+    if (!fits(target, rule, 1048574, 0, 0) || fits(target, rule, 1048576, 0, 0))
+        return "jump upper bound";
+    if (!fits(target, rule, -1048576, 0, 0) || fits(target, rule, -1048578, 0, 0))
+        return "jump lower bound";
+    if (word(target, rule, 2, 0, 0) != 0x0020006fU)
+        return "jump instruction bytes";
+    if (word(target, rule, -2, 0, 0) != 0xfffff06fU)
+        return "backward jump fills every offset field";
+    if (word(target, rule, 0x12344, 0, 0) != 0x3441206fU)
+        return "jump offset bits land in their fields";
+    if (word(target, rule, 1048574, 0, 0) != 0x7ffff06fU)
+        return "largest forward jump";
+    if (word(target, rule, -1048576, 0, 0) != 0x8000006fU)
+        return "largest backward jump";
+    return 0;
+}
+
+/* Rule lookup returns the named rule or null, also for names that no rule has. */
+export extern "C" const char *verify_rule_lookup(types::Target *target)
+{
+    const types::Rule *first, *last;
+    load(target, "targets/riscv64-linux-lp64.target");
+    if (target->rule_count < 2 || target->rule_count >= types::MAX_RULES)
+        return "RV64 rule count";
+    first = &target->rules[0];
+    last = &target->rules[target->rule_count - 1];
+    if (abi::target_rule(target, first->name) != first)
+        return "first rule lookup";
+    if (abi::target_rule(target, last->name) != last)
+        return "last rule lookup";
+    if (abi::target_rule(target, "unknown"))
+        return "unknown instruction rule";
+    if (abi::target_rule(target, ""))
+        return "empty rule name";
+    return 0;
+}
+
+/* RV64 calls are an auipc and jalr pair; patching splits the distance into both fields. */
+export extern "C" const char *verify_riscv_calls(types::Target *target, types::Code *code)
+{
+    const unsigned char forward[] = {0x97, 0x20, 0x10, 0x00, 0xe7, 0x80, 0x00, 0x80};
+    const unsigned char backward[] = {0x97, 0xf0, 0xef, 0xff, 0xe7, 0x80, 0x00, 0x80};
+    const unsigned char pair[] = {0x97, 0x10, 0x00, 0x00, 0xe7, 0x80, 0x40, 0x80};
+    types::int64_t args[types::MAX_OPERANDS] = {1, -2044};
+    const types::Rule *rule;
+    load(target, "targets/riscv64-linux-lp64.target");
+    rule = abi::target_rule(target, "call");
+    if (!rule || rule->count != 2 || abi::target_bytes(target, rule) != 8)
+        return "call rule is an eight-byte instruction pair";
+    if (!fits(target, rule, -524288, 2047, 0) || fits(target, rule, 1, 2048, 0) || fits(target, rule, 524288, 0, 0))
+        return "every instruction of a pair checks its operands";
+    abi::memset(code->bytes, 0xa5, 16);
+    abi::target_encode(target, rule, args, here, code->bytes);
+    if (abi::memcmp(code->bytes, pair, sizeof pair))
+        return "instruction pair encoding";
+    if (!untouched(code->bytes, 8, 16, 0xa5))
+        return "instruction pair writes eight bytes";
+    abi::memset(code->bytes, 0xa5, 16);
+    abi::memset(code->bytes + 0x101800, 0xa5, 16);
+    abi::code_patch_call(code, target, here, 0, 0x101800);
+    abi::code_patch_call(code, target, here, 0x101800, 0);
+    if (abi::memcmp(code->bytes, forward, sizeof forward))
+        return "forward paired call encoding";
+    if (abi::memcmp(code->bytes + 0x101800, backward, sizeof backward))
+        return "backward paired call encoding";
+    if (!untouched(code->bytes, 8, 16, 0xa5) || !untouched(code->bytes + 0x101800, 8, 16, 0xa5))
+        return "paired call patch writes eight bytes";
+    return 0;
+}
+
+/* AArch64: scaled load offsets and single-instruction calls. */
+export extern "C" const char *verify_aarch64_encoding(types::Target *target, types::Code *code)
+{
+    const unsigned char call[] = {0x40, 0x00, 0x00, 0x94, 0xff, 0xff, 0xff, 0x97};
+    const types::Rule *rule;
+    load(target, "targets/aarch64-linux-lp64.target");
+    if (abi::target_layout(target) != 0x040808)
+        return "AArch64 LP64 layout";
+    rule = abi::target_rule(target, "load");
+    if (!rule)
+        return "AArch64 load rule";
+    if (!fits(target, rule, 0, 8, 0) || !fits(target, rule, 0, 32760, 0))
+        return "eight-byte aligned load offsets";
+    if (fits(target, rule, 0, 12, 0) || fits(target, rule, 0, 32768, 0) || fits(target, rule, 0, -8, 0))
+        return "reject misaligned or out-of-range load offsets";
+    if (word(target, rule, 0, 8, 0) != 0xf94007e0U || word(target, rule, 30, 32760, 0) != 0xf97ffffeU)
+        return "scaled load offset field";
+    abi::memset(code->bytes, 0xa5, 12);
+    abi::code_patch_call(code, target, here, 0, 0x100);
+    abi::code_patch_call(code, target, here, 4, 0);
+    if (abi::memcmp(code->bytes, call, sizeof call))
+        return "AArch64 call encoding";
+    if (!untouched(code->bytes, 8, 12, 0xa5))
+        return "AArch64 call patch writes four bytes";
+    return 0;
+}
+
+/* x86-64: signed char, seven-byte instructions and calls relative to their end. */
+export extern "C" const char *verify_x86_64_encoding(types::Target *target, types::Code *code)
+{
+    const unsigned char constant[] = {0x49, 0xc7, 0xc1, 0xfe, 0xff, 0xff, 0xff};
+    const unsigned char call[] = {0xe8, 0xfb, 0x00, 0x00, 0x00, 0xe8, 0xf6, 0xff, 0xff, 0xff};
+    types::int64_t args[types::MAX_OPERANDS] = {9, -2};
+    const types::Rule *rule;
+    load(target, "targets/x86-64-linux-lp64.target");
+    if (abi::target_layout(target) != 0x01040808)
+        return "x86-64 layout with signed char";
+    rule = abi::target_rule(target, "const");
+    if (!rule || abi::target_bytes(target, rule) != 7)
+        return "x86-64 constant is one seven-byte instruction";
+    abi::memset(code->bytes, 0xa5, 12);
+    abi::target_encode(target, rule, args, here, code->bytes);
+    if (abi::memcmp(code->bytes, constant, sizeof constant))
+        return "x86-64 constant encoding";
+    if (!untouched(code->bytes, 7, 12, 0xa5))
+        return "x86-64 constant writes seven bytes";
+    abi::memset(code->bytes, 0xa5, 12);
+    abi::code_patch_call(code, target, here, 0, 0x100);
+    abi::code_patch_call(code, target, here, 5, 0);
+    if (abi::memcmp(code->bytes, call, sizeof call))
+        return "x86-64 call encoding";
+    if (!untouched(code->bytes, 10, 12, 0xa5))
+        return "x86-64 call patch writes five bytes";
+    return 0;
+}
+
+/* Lines of TEXT that start with PREFIX. */
+static unsigned lines(const char *text, const char *prefix)
+{
+    types::size_t length = abi::strlen(prefix);
+    unsigned count = 0;
+    while (text) {
+        if (!abi::strncmp(text, prefix, length))
+            ++count;
+        text = abi::strchr(text, '\n');
+        if (text)
+            ++text;
+    }
+    return count;
+}
+
+static int zero_digest(const unsigned char *digest)
+{
+    unsigned i;
+    for (i = 0; i < types::DIGEST_SIZE; ++i)
+        if (digest[i])
+            return 0;
+    return 1;
+}
+
+/* Mach-O targets take the machine rules of their Linux counterpart and add libSystem imports. */
+export extern "C" const char *verify_macos_targets(types::Target *target, types::Code *code)
+{
+    static const struct {
+        const char *path, *base;
+        unsigned machine, instructions;
+    } targets[] = {
+        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 1},
+        {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2}
+    };
+    const unsigned char stub[] = {0x30, 0x1a, 0x09, 0xb0, 0x10, 0x0e, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6};
+    types::int64_t args[types::MAX_OPERANDS] = {0x12345, 0x18};
+    unsigned i;
+    for (i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
+        char *base = abi::host_read(targets[i].base), *text = abi::host_read(targets[i].path);
+        unsigned instructions, rules;
+        unsigned char digest[types::DIGEST_SIZE];
+        types::Digest state;
+        const types::Rule *rule;
+        char relocations[64], *table;
+        load(target, targets[i].base);
+        instructions = target->instruction_count;
+        rules = target->rule_count;
+        abi::strcpy(relocations, targets[i].base);
+        abi::strcat(relocations, ".reloc");
+        table = abi::host_read(relocations);
+        if (target->format != types::OBJECT_ELF || !target->elf_reloc_count ||
+            target->elf_reloc_count != lines(table, "elf.reloc ") || !zero_digest(target->object_profile))
+            return "Linux targets read ELF relocations and keep no Mach-O profile";
+        abi::host_resize(table, 0);
+        load(target, targets[i].path);
+        if (target->format != types::OBJECT_MACHO || target->machine != targets[i].machine ||
+            target->min_os != 0x0b0000 || abi::target_layout(target) != 0x01040808)
+            return "Mach-O target header";
+        if (target->instruction_count != instructions + targets[i].instructions || target->rule_count != rules + 2)
+            return "Mach-O target extends the imported machine rules";
+        if (target->import_count != lines(text, "libsystem ") || target->syscall_count || target->elf_reloc_count)
+            return "Mach-O target imports libSystem functions instead of system calls";
+        abi::digest_init(&state);
+        abi::digest_update(&state, base, abi::strlen(base));
+        abi::digest_finish(&state, digest);
+        if (abi::memcmp(digest, target->rule_source, sizeof digest) || zero_digest(target->object_profile))
+            return "Mach-O target records its rule source and object profile";
+        rule = abi::target_rule(target, "import.stub");
+        if (!rule || !abi::target_rule(target, "import.address"))
+            return "Mach-O import rules";
+        if (i == 0) {
+            if (rule->count != 3 || abi::target_bytes(target, rule) != 12)
+                return "ARM64 import stub is three instructions";
+            abi::memset(code->bytes, 0xa5, 16);
+            abi::target_encode(target, rule, args, here, code->bytes);
+            if (abi::memcmp(code->bytes, stub, sizeof stub) || !untouched(code->bytes, 12, 16, 0xa5))
+                return "ARM64 import stub encoding";
+        }
+        abi::host_resize(text, 0);
+        abi::host_resize(base, 0);
+    }
+    return 0;
+}
+
+/* The target.layout and target.linux modules read their constants from the target. */
+export extern "C" const char *verify_module_constants(types::Target *target)
+{
+    static const char *const layout[] = {"CHAR_BIT", "CHAR_MIN", "CHAR_MAX"};
+    static const int unsigned_char[] = {8, 0, 255}, signed_char[] = {8, -128, 127};
+    char *text;
+    const char *name;
+    int value;
+    unsigned i;
+    load(target, "targets/riscv64-linux-lp64.target");
+    for (i = 0; i < 3; ++i) {
+        value = 1000;
+        name = abi::target_module_constant(target, types::MODULE_TARGET_LAYOUT, i, &value);
+        if (!name || abi::strcmp(name, layout[i]) || value != unsigned_char[i])
+            return "layout constants for unsigned char";
+    }
+    if (abi::target_module_constant(target, types::MODULE_TARGET_LAYOUT, 3, &value) ||
+        abi::target_module_constant(target, types::MODULE_SOURCE, 0, &value))
+        return "unknown layout constant";
+    text = abi::host_read("targets/riscv64-linux-lp64.target");
+    if (target->syscall_count != lines(text, "syscall "))
+        return "every system call declaration";
+    abi::host_resize(text, 0);
+    name = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, 0, &value);
+    if (!name || abi::strcmp(name, "SYS_CLOCK_GETTIME") || value != 113)
+        return "first system call constant";
+    name = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, target->syscall_count - 1, &value);
+    if (!name || abi::strcmp(name, target->syscall_names[target->syscall_count - 1]) ||
+        value != (int)target->syscall_numbers[target->syscall_count - 1])
+        return "last system call constant";
+    if (abi::target_module_constant(target, types::MODULE_TARGET_LINUX, target->syscall_count, &value))
+        return "system call index past the table";
+    load(target, "targets/x86-64-linux-lp64.target");
+    for (i = 0; i < 3; ++i) {
+        value = 1000;
+        name = abi::target_module_constant(target, types::MODULE_TARGET_LAYOUT, i, &value);
+        if (!name || abi::strcmp(name, layout[i]) || value != signed_char[i])
+            return "layout constants for signed char";
+    }
+    load(target, "targets/aarch64-macos-lp64.target");
+    if (abi::target_module_constant(target, types::MODULE_TARGET_LINUX, 0, &value))
+        return "Mach-O targets declare no system calls";
+    return 0;
+}
+
+/* Edited descriptions reach header fields and limits that the shipped targets leave at one value. */
+export extern "C" const char *verify_target_variants(types::Target *target)
+{
+    const char *riscv = "targets/riscv64-linux-lp64.target";
+    if (!parse_edited(target, "targets/aarch64-macos-lp64.target", 0, "macho 0x0100000c 0 11 0 0;",
+                      "macho 0x0100000c 0 12 3 4;", 0, 0) || target->min_os != 0x0c0304)
+        return "Mach-O minimum OS version packs major, minor and patch";
+    if (!parse_edited(target, riscv, 0, "elf 243 0;\n", "elf 243 0;\ntext.align 2;\n", 0, 0) ||
+        target->text_align != 2)
+        return "two-byte text alignment";
+    if (!parse_edited(target, riscv, 0, "stack 2 16;", "stack 2 8;", 0, 0) || target->alignment != 8)
+        return "eight-byte stack alignment";
+    load(target, "tests/targets/test-isa.target");
+    if (target->second_result != 64 || target->indirect_result != 64 || target->frame_register != 64 ||
+        target->text_align != 1 || target->elf_reloc_count)
+        return "optional registers of a target that declares none";
+    return 0;
+}
+
+export extern "C" const char *verify_encoding(types::Target *target, types::Code *code)
+{
+    const char *error = verify_riscv_immediates(target);
+    if (!error)
+        error = verify_riscv_jumps(target);
+    if (!error)
+        error = verify_rule_lookup(target);
+    if (!error)
+        error = verify_riscv_calls(target, code);
+    if (!error)
+        error = verify_aarch64_encoding(target, code);
+    if (!error)
+        error = verify_x86_64_encoding(target, code);
+    if (!error)
+        error = verify_macos_targets(target, code);
+    if (!error)
+        error = verify_module_constants(target);
+    if (!error)
+        error = verify_target_variants(target);
+    return error;
+}

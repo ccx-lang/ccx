@@ -1,0 +1,145 @@
+module test.data_unit;
+
+/*
+ * Data layout checks shared by the host unit test (tests/unit.ccx) and the native suite
+ * (tests/native/data.ccx). Each check starts from empty sections, frees them again and returns
+ * 0 or a description of the first failure.
+ */
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+
+static const source::Location here = {"data", 1, 1};
+
+static int filled(const unsigned char *bytes, types::size_t from, types::size_t to, unsigned char value)
+{
+    types::size_t i;
+    for (i = from; i < to; ++i)
+        if (bytes[i] != value)
+            return 0;
+    return 1;
+}
+
+/* Each object starts at the next multiple of its alignment; the section keeps the largest one. */
+export extern "C" const char *verify_data_alignment(types::Code *code)
+{
+    static const struct {
+        types::size_t size;
+        unsigned alignment;
+        types::size_t offset;
+    } objects[] = {
+        {1, 1, 0}, {1, 8, 8}, {3, 4, 12}, {1, 2, 16}, {16, 16, 32}, {1, 16, 48}, {2, 1, 49}, {1, 4, 52}
+    };
+    const unsigned char init[] = {42, 43, 44};
+    types::Data *data = &code->data[types::DATA];
+    types::size_t at = 0;
+    unsigned i;
+    abi::code_reset(code);
+    for (i = 0; i < sizeof objects / sizeof objects[0]; ++i) {
+        types::size_t size = objects[i].size, offset;
+        offset = abi::code_data(code, types::DATA, here, size > 3 ? 0 : init, size, objects[i].alignment);
+        if (offset != objects[i].offset)
+            return "initialized object offset";
+        if (data->size != offset + size)
+            return "initialized section ends after the last object";
+        if (!filled(data->bytes, at, offset, 0))
+            return "alignment padding is zero-filled";
+        if (size <= 3 ? abi::memcmp(data->bytes + offset, init, size) : !filled(data->bytes, offset, offset + size, 0))
+            return "initialized bytes survive alignment padding";
+        at = offset + size;
+    }
+    if (data->alignment != 16)
+        return "section alignment is the largest object alignment";
+    if (abi::code_data(code, types::BSS, here, 0, 1, 1) != 0)
+        return "first BSS object starts at zero";
+    if (abi::code_data(code, types::BSS, here, 0, 17, 16) != 16)
+        return "second BSS object is 16-byte aligned";
+    if (abi::code_data(code, types::BSS, here, 0, 1, 2) != 34)
+        return "third BSS object is 2-byte aligned";
+    if (code->data[types::BSS].size != 35 || code->data[types::BSS].alignment != 16)
+        return "BSS size and alignment";
+    if (code->data[types::BSS].bytes || code->data[types::BSS].capacity)
+        return "BSS tracks size without storing bytes";
+    if (code->data[types::RODATA].size || code->data[types::RODATA].bytes)
+        return "other sections stay empty";
+    abi::code_reset(code);
+    return 0;
+}
+
+/* Padding and objects overwrite stale bytes in spare capacity and nothing after the object. */
+export extern "C" const char *verify_data_padding(types::Code *code)
+{
+    const unsigned char init[] = {1, 2};
+    types::Data *data = &code->data[types::RODATA];
+    abi::code_reset(code);
+    if (abi::code_data(code, types::RODATA, here, init, 1, 1) != 0 || data->capacity != 256)
+        return "first read-only object allocates 256 bytes";
+    abi::memset(data->bytes + 1, 0xa5, 255);
+    if (abi::code_data(code, types::RODATA, here, init, 2, 16) != 16)
+        return "aligned read-only object offset";
+    if (data->bytes[0] != 1 || !filled(data->bytes, 1, 16, 0) || data->bytes[16] != 1 || data->bytes[17] != 2)
+        return "padding before an initialized object is zero-filled";
+    if (!filled(data->bytes, 18, 256, 0xa5))
+        return "an initialized object writes only its padding and bytes";
+    if (abi::code_data(code, types::RODATA, here, 0, 4, 8) != 24)
+        return "zero-initialized object offset";
+    if (!filled(data->bytes, 18, 28, 0) || !filled(data->bytes, 28, 256, 0xa5))
+        return "a zero-initialized object writes only its padding and zeros";
+    abi::code_reset(code);
+    return 0;
+}
+
+/* Capacity starts at 256 bytes and doubles, or grows to the object when doubling is too small. */
+export extern "C" const char *verify_data_capacity(types::Code *code)
+{
+    types::Data *data = &code->data[types::DATA];
+    abi::code_reset(code);
+    if (abi::code_data(code, types::DATA, here, 0, 200, 1) != 0 || data->capacity != 256)
+        return "first allocation holds 256 bytes";
+    if (abi::code_data(code, types::DATA, here, 0, 56, 1) != 200 || data->capacity != 256)
+        return "an exactly full section keeps its capacity";
+    if (abi::code_data(code, types::DATA, here, 0, 1, 1) != 256 || data->capacity != 512)
+        return "a full section doubles its capacity";
+    if (abi::code_data(code, types::DATA, here, 0, 2000, 8) != 264 || data->capacity != 2264)
+        return "a large object grows the section to its end";
+    if (data->size != 2264 || !filled(data->bytes, 0, 2264, 0))
+        return "grown section is zero-filled";
+    abi::code_reset(code);
+    if (abi::code_data(code, types::DATA, here, 0, 300, 1) != 0 || data->capacity != 300)
+        return "a first object larger than 256 bytes sets the capacity";
+    abi::code_reset(code);
+    return 0;
+}
+
+/* BSS holds up to 32 MiB and initialized sections up to 2 MiB, including objects that end at the limit. */
+export extern "C" const char *verify_data_limits(types::Code *code)
+{
+    abi::code_reset(code);
+    if (abi::code_data(code, types::BSS, here, 0, types::MAX_INITIALIZED_DATA + 1, 1) != 0)
+        return "BSS object larger than the initialized limit";
+    if (abi::code_data(code, types::BSS, here, 0, types::MAX_GLOBAL_SIZE - types::MAX_INITIALIZED_DATA - 1, 1) !=
+        types::MAX_INITIALIZED_DATA + 1)
+        return "BSS object that ends at the limit";
+    if (abi::code_data(code, types::BSS, here, 0, 0, 1) != types::MAX_GLOBAL_SIZE)
+        return "empty BSS object at the limit";
+    if (abi::code_data(code, types::DATA, here, 0, types::MAX_INITIALIZED_DATA - 8, 1) != 0 ||
+        abi::code_data(code, types::DATA, here, 0, 8, 8) != types::MAX_INITIALIZED_DATA - 8)
+        return "initialized objects that end at the limit";
+    if (code->data[types::DATA].size != types::MAX_INITIALIZED_DATA)
+        return "initialized section size at the limit";
+    abi::code_reset(code);
+    return 0;
+}
+
+export extern "C" const char *verify_data_layout(types::Code *code)
+{
+    const char *error = verify_data_alignment(code);
+    if (!error)
+        error = verify_data_padding(code);
+    if (!error)
+        error = verify_data_capacity(code);
+    if (!error)
+        error = verify_data_limits(code);
+    return error;
+}

@@ -1,0 +1,94 @@
+module tests.data;
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+import test.data_unit as checks;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Code code;
+static const source::Location here = {"data", 1, 1};
+
+static void passes(const char *error)
+{
+    if (error) {
+        abi::host_test_message(error, abi::strlen(error));
+        abi::host_test_message("\n", 1);
+    }
+    assert(error == 0);
+}
+
+/*
+ * Surviving mutant, equivalent: `alignment > data->alignment` -> `>=` stores the same alignment
+ * again.
+ */
+
+#test
+#mutate[abi::code_data, arithmetic, comparison, bitwise, unary, constant, delete, return]
+void aligns_objects(void)
+{
+    passes(checks::verify_data_alignment(&code));
+}
+
+#test
+#mutate[abi::code_data, arithmetic, comparison, bitwise, unary, constant, delete, return]
+void pads_with_zeros(void)
+{
+    passes(checks::verify_data_padding(&code));
+}
+
+#test
+#mutate[abi::code_data, arithmetic, comparison, bitwise, unary, constant, delete, return]
+void grows_capacity(void)
+{
+    passes(checks::verify_data_capacity(&code));
+}
+
+#test
+#mutate[abi::code_data, arithmetic, comparison, bitwise, unary, constant, delete, return]
+void fills_to_limits(void)
+{
+    passes(checks::verify_data_limits(&code));
+}
+
+/* Objects past the section limits end the process through abi::fail with status 1. */
+#test[exit=1]
+#mutate[abi::code_data, arithmetic, comparison, constant]
+void rejects_bss_past_limit(void)
+{
+    abi::code_data(&code, types::BSS, here, 0, types::MAX_GLOBAL_SIZE + 1, 1);
+}
+
+#test[exit=1]
+#mutate[abi::code_data, arithmetic, comparison, constant]
+void rejects_data_past_limit(void)
+{
+    abi::code_data(&code, types::RODATA, here, 0, types::MAX_INITIALIZED_DATA + 1, 1);
+}
+
+#test[exit=1]
+#mutate[abi::code_data, arithmetic, comparison, constant]
+void rejects_object_past_end(void)
+{
+    assert(abi::code_data(&code, types::BSS, here, 0, types::MAX_GLOBAL_SIZE - 1, 1) == 0);
+    abi::code_data(&code, types::BSS, here, 0, 2, 1);
+}
+
+#test[exit=1]
+#mutate[abi::code_data, arithmetic, comparison, constant]
+void rejects_offset_past_limit(void)
+{
+    assert(abi::code_data(&code, types::BSS, here, 0, 1, 1) == 0);
+    abi::code_data(&code, types::BSS, here, 0, 0, 1u << 26);
+}

@@ -10,7 +10,7 @@ HOST_RUNTIME += build/host_darwin.c
 else
 HOST_RUNTIME += build/host_linux.c
 endif
-UNIT_VIEWS = build/unit.c build/lexer_unit.c
+UNIT_VIEWS = build/unit.c build/lexer_unit.c build/encoding_unit.c build/data_unit.c
 HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/elf.c build/macho.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
 SOURCES = $(filter-out $(UNIT_VIEWS),$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
