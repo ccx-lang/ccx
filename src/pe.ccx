@@ -6,11 +6,10 @@ import ccx.types as types;
 
 enum {
     PE_TEXT, PE_READONLY, PE_DATA, PE_BSS, PE_UNWIND, PE_PDATA, PE_IMPORT, PE_RELOC, PE_SECTIONS,
-    COFF_HEADER = 20, SECTION_HEADER = 40, COFF_SYMBOL = 18, COFF_RELOC = 10,
     PE_HEADER_AT = 128, PE_OPTIONAL = 240, PAGE = 4096, FILE_ALIGN = 512,
-    MAX_IMAGE = 64 * 1024 * 1024, MAX_PE_SYMBOLS = 65536,
+    MAX_IMAGE = 64 * 1024 * 1024, MAX_PE_SYMBOLS = 65536, MAX_COFF_SECTIONS = 65279,
     COFF_EXTERNAL = 2, COFF_FUNCTION = 0x20, COFF_REMOVE = 0x800, COFF_COMDAT = 0x1000,
-    COFF_RELOC_OVERFLOW = 0x01000000, COFF_ADDR64 = 1, COFF_ADDR32NB = 3, COFF_REL32 = 4,
+    COFF_ADDR64 = 1, COFF_REL32 = 4,
     PDATA_RECORD = 12, IMPORT_RECORD = 20, START_FRAME = 40
 };
 
@@ -25,19 +24,21 @@ typedef struct {
 
 typedef struct {
     const unsigned char *bytes, *relocs;
-    unsigned size, merged, reloc_count;
+    char name[types::NAME_SIZE];
+    unsigned size, alignment, order, merged, reloc_count;
     int section;
 } InputPart;
 
 typedef struct {
     char name[types::NAME_SIZE];
     unsigned offset, type, storage;
+    /* Nonnegative values index output sections. -1 is discarded, -2 is external and undefined. */
     int section, present;
 } InputSymbol;
 
 typedef struct {
     const types::ObjectImage *input;
-    const unsigned char *strings;
+    const unsigned char *strings, *symbols_at;
     unsigned strings_size, part_count, symbol_count;
     InputPart *parts;
     InputSymbol *symbols;
@@ -68,19 +69,11 @@ typedef struct {
     PeImport imports[types::MAX_TARGET_IMPORTS];
     Dll dlls[types::MAX_TARGET_IMPORTS];
     unsigned dll_count, iat, iat_size, exit_import, start_size, prologue_size;
-    unsigned *base_relocs, base_count, relocation_count;
+    unsigned char *base_relocs;
+    unsigned base_count, relocation_count;
     unsigned headers, image_size, file_size;
     unsigned char *image;
 } PeLink;
-
-static types::uint64_t get_le(const unsigned char *p, unsigned size)
-{
-    types::uint64_t value = 0;
-    unsigned i;
-    for (i = 0; i < size; ++i)
-        value |= (types::uint64_t)p[i] << (8 * i);
-    return value;
-}
 
 static unsigned align_to(unsigned size, unsigned alignment)
 {
@@ -99,6 +92,8 @@ static const unsigned char *range(const PeInput *input, types::size_t offset, ty
     return input->input->bytes + offset;
 }
 
+/* Long section names use a slash and a decimal string-table offset in the eight-byte field.
+   A long symbol name uses four zero bytes followed by the binary offset. */
 static void read_name(const PeInput *input, const unsigned char *record, char *name, int section)
 {
     const unsigned char *start = record, *end = record + 8;
@@ -110,10 +105,10 @@ static void read_name(const PeInput *input, const unsigned char *record, char *n
                 abi::fail(input_loc(input), "invalid COFF long section name", 0);
             offset = 10 * offset + record[i] - '0';
         }
-    } else if (!section && !get_le(record, 4)) {
-        offset = (unsigned)get_le(record + 4, 4);
+    } else if (!section && !abi::get_le(record, 4)) {
+        offset = (unsigned)abi::get_le(record + 4, 4);
     }
-    if (offset || (section ? record[0] == '/' : !get_le(record, 4))) {
+    if (offset || (section ? record[0] == '/' : !abi::get_le(record, 4))) {
         if (offset < 4 || offset >= input->strings_size)
             abi::fail(input_loc(input), "invalid COFF string table offset", 0);
         start = input->strings + offset;
@@ -152,89 +147,158 @@ static unsigned reserve_section(PeSection *section, unsigned size, unsigned alig
 
 static void read_part(PeLink *link, PeInput *input, InputPart *part, const unsigned char *record)
 {
-    char name[types::NAME_SIZE];
-    unsigned flags = (unsigned)get_le(record + 36, 4);
-    unsigned align_code = (flags >> 20) & 15, alignment = align_code ? 1u << (align_code - 1) : 1;
-    unsigned raw = (unsigned)get_le(record + 20, 4), reloc = (unsigned)get_le(record + 24, 4);
+    char *name = part->name;
+    unsigned flags = (unsigned)abi::get_le(record + 36, 4);
+    unsigned align_code = (flags >> 20) & 15, alignment = align_code ? 1u << (align_code - 1) : 16;
+    types::size_t raw = abi::get_le(record + 20, 4), reloc = abi::get_le(record + 24, 4);
     read_name(input, record, name, 1);
     part->section = -1;
-    if (flags & COFF_REMOVE)
+    if ((flags & COFF_REMOVE) || !abi::strncmp(name, ".debug$", 7) || !abi::strncmp(name, ".debug_", 7))
         return;
-    part->size = (unsigned)get_le(record + 16, 4);
-    part->reloc_count = (unsigned)get_le(record + 32, 2);
+    part->size = (unsigned)abi::get_le(record + 16, 4);
+    part->reloc_count = (unsigned)abi::get_le(record + 32, 2);
     if (!part->size && !part->reloc_count)
         return;
     part->section = part_section(name);
-    if (part->section < 0 || (flags & COFF_COMDAT) || align_code == 15)
+    if (flags & COFF_COMDAT)
+        abi::fail(input_loc(input), "COFF COMDAT section selection is unsupported", name);
+    if (part->section < 0 || align_code == 15)
         abi::fail(input_loc(input), "unsupported COFF section", name);
-    if (part->section == PE_PDATA && (alignment > 4 || part->size % PDATA_RECORD))
-        abi::fail(input_loc(input), "invalid COFF exception table section", name);
+    if (part->section == PE_PDATA) {
+        if (part->size % PDATA_RECORD)
+            abi::fail(input_loc(input), "invalid COFF exception table section", name);
+        alignment = 4; /* The output exception directory is a packed array of 12-byte records. */
+    }
     if (part->section == PE_BSS) {
         if (raw || part->reloc_count || !(flags & 0x80))
             abi::fail(input_loc(input), "invalid COFF uninitialized section", name);
     } else {
-        if (raw < COFF_HEADER)
+        if (raw < types::COFF_HEADER_SIZE)
             abi::fail(input_loc(input), "missing COFF section contents", name);
         part->bytes = range(input, raw, part->size);
     }
-    if (flags & COFF_RELOC_OVERFLOW) {
-        const unsigned char *overflow = range(input, reloc, COFF_RELOC);
-        unsigned total = (unsigned)get_le(overflow, 4);
-        if (part->reloc_count != 65535 || total <= 65535 || get_le(overflow + 4, 6))
+    if (flags & types::COFF_RELOC_OVERFLOW) {
+        /* The first table record is a sentinel. Its count includes the sentinel itself. */
+        const unsigned char *overflow = range(input, reloc, types::COFF_RELOCATION_SIZE);
+        unsigned total = (unsigned)abi::get_le(overflow, 4);
+        if (part->reloc_count != 65535 || total <= 65535 || abi::get_le(overflow + 4, 6))
             abi::fail(input_loc(input), "invalid COFF relocation count extension", name);
         part->reloc_count = total - 1;
-        if (reloc > input->input->size - COFF_RELOC)
-            abi::fail(input_loc(input), "invalid COFF relocation table", name);
-        reloc += COFF_RELOC;
+        reloc += types::COFF_RELOCATION_SIZE;
     }
     if (part->reloc_count) {
-        if (reloc < COFF_HEADER || part->reloc_count > types::MAX_FIXUPS - link->relocation_count)
+        if (reloc < types::COFF_HEADER_SIZE || part->reloc_count > types::MAX_FIXUPS - link->relocation_count)
             abi::fail(input_loc(input), "PE relocation count exceeds limit", name);
-        part->relocs = range(input, reloc, (types::size_t)part->reloc_count * COFF_RELOC);
+        part->relocs = range(input, reloc, (types::size_t)part->reloc_count * types::COFF_RELOCATION_SIZE);
         link->relocation_count += part->reloc_count;
     }
-    part->merged = reserve_section(&link->sections[part->section], part->size, alignment, input_loc(input));
+    part->alignment = alignment;
+}
+
+/* Grouped .text$X and .rdata$X sections contribute to the base section in name order.
+   Preserve input order among equal names, including ordinary ungrouped sections. */
+static void plan_parts(PeLink *link, PeInput *inputs, unsigned count)
+{
+    unsigned i, j, gap, parts = 0, used = 0;
+    for (i = 0; i < count; ++i)
+        parts += inputs[i].part_count;
+    InputPart **order = abi::host_resize(0, parts * sizeof *order);
+    for (i = 0; i < count; ++i) {
+        for (j = 0; j < inputs[i].part_count; ++j) {
+            InputPart *part = &inputs[i].parts[j];
+            if (part->section >= 0) {
+                part->order = used;
+                order[used++] = part;
+            }
+        }
+    }
+    for (gap = used / 2; gap; gap /= 2) {
+        for (i = gap; i < used; ++i) {
+            InputPart *part = order[i];
+            for (j = i; j >= gap; j -= gap) {
+                const InputPart *before = order[j - gap];
+                int cmp = abi::strcmp(before->name, part->name);
+                if (cmp < 0 || (!cmp && before->order < part->order))
+                    break;
+                order[j] = order[j - gap];
+            }
+            order[j] = part;
+        }
+    }
+    for (i = 0; i < used; ++i) {
+        InputPart *part = order[i];
+        part->merged = reserve_section(&link->sections[part->section], part->size, part->alignment, link->loc);
+    }
+    abi::host_resize(order, 0);
+}
+
+static unsigned global_slot(const PeSymbol *table, unsigned capacity, const char *name)
+{
+    const char *at = name;
+    unsigned hash = 2166136261u;
+    while (*at)
+        hash = (hash ^ (unsigned char)*at++) * 16777619u;
+    unsigned mask = capacity - 1, slot = hash & mask;
+    while (table[slot].name && abi::strcmp(name, table[slot].name))
+        slot = (slot + 1) & mask;
+    return slot;
 }
 
 static const PeSymbol *find_global(const PeLink *link, const char *name)
 {
-    unsigned i;
-    for (i = 0; i < link->global_count; ++i)
-        if (!abi::strcmp(link->globals[i].name, name))
-            return &link->globals[i];
-    return 0;
+    if (!link->global_capacity)
+        return 0;
+    const PeSymbol *symbol = &link->globals[global_slot(link->globals, link->global_capacity, name)];
+    return symbol->name ? symbol : 0;
+}
+
+/* Keep at least half of the open-addressed table empty so searches always terminate. */
+static void grow_globals(PeLink *link)
+{
+    unsigned old = link->global_capacity, capacity = old ? old * 2 : 64, i;
+    PeSymbol *table = abi::host_resize(0, capacity * sizeof *table);
+    abi::memset(table, 0, capacity * sizeof *table);
+    for (i = 0; i < old; ++i) {
+        const PeSymbol *symbol = &link->globals[i];
+        if (symbol->name)
+            table[global_slot(table, capacity, symbol->name)] = *symbol;
+    }
+    abi::host_resize(link->globals, 0);
+    link->globals = table;
+    link->global_capacity = capacity;
 }
 
 static void add_global(PeLink *link, const PeInput *input, const InputSymbol *symbol)
 {
     if (find_global(link, symbol->name))
         abi::fail(input_loc(input), "duplicate COFF symbol", symbol->name);
-    if (link->global_count == link->global_capacity) {
-        unsigned capacity = link->global_capacity ? link->global_capacity * 2 : 64;
-        if (capacity > MAX_PE_SYMBOLS)
-            abi::fail(input_loc(input), "too many PE symbols", symbol->name);
-        link->globals = abi::host_resize(link->globals, capacity * sizeof *link->globals);
-        link->global_capacity = capacity;
-    }
-    link->globals[link->global_count++] = (PeSymbol){symbol->name, symbol->offset, symbol->section, symbol->type};
+    if (link->global_count == MAX_PE_SYMBOLS)
+        abi::fail(input_loc(input), "too many PE symbols", symbol->name);
+    if (link->global_count * 2 == link->global_capacity)
+        grow_globals(link);
+    unsigned slot = global_slot(link->globals, link->global_capacity, symbol->name);
+    link->globals[slot] = (PeSymbol){symbol->name, symbol->offset, symbol->section, symbol->type};
+    ++link->global_count;
 }
 
-static void read_symbols(PeLink *link, PeInput *input, const unsigned char *table)
+static void read_symbols(PeLink *link, PeInput *input)
 {
     unsigned i;
+    if (!input->symbol_count)
+        return;
     input->symbols = abi::host_resize(0, input->symbol_count * sizeof *input->symbols);
     abi::memset(input->symbols, 0, input->symbol_count * sizeof *input->symbols);
     for (i = 0; i < input->symbol_count;) {
-        const unsigned char *raw = table + i * COFF_SYMBOL;
+        const unsigned char *raw = input->symbols_at + i * types::COFF_SYMBOL_SIZE;
         InputSymbol *symbol = &input->symbols[i];
-        unsigned part = (unsigned)get_le(raw + 12, 2), auxiliary = raw[17];
+        unsigned part = (unsigned)abi::get_le(raw + 12, 2), auxiliary = raw[17];
         if (auxiliary >= input->symbol_count - i)
             abi::fail(input_loc(input), "invalid COFF auxiliary symbol count", 0);
         read_name(input, raw, symbol->name, 0);
         symbol->present = 1;
-        symbol->type = (unsigned)get_le(raw + 14, 2);
+        symbol->type = (unsigned)abi::get_le(raw + 14, 2);
         symbol->storage = raw[16];
-        symbol->offset = (unsigned)get_le(raw + 8, 4);
+        symbol->offset = (unsigned)abi::get_le(raw + 8, 4);
         symbol->section = -1;
         if (part && part <= input->part_count) {
             const InputPart *span = &input->parts[part - 1];
@@ -251,26 +315,28 @@ static void read_symbols(PeLink *link, PeInput *input, const unsigned char *tabl
         } else if (part != 0 && part != 0xffff && part != 0xfffe) {
             abi::fail(input_loc(input), "invalid COFF symbol section", symbol->name);
         }
+        /* Relocations index raw symbol records. Auxiliary slots stay unbound. */
         i += auxiliary + 1;
     }
 }
 
 static void read_input(PeLink *link, PeInput *input)
 {
-    const unsigned char *header = range(input, 0, COFF_HEADER), *sections, *table = 0;
-    unsigned offset = (unsigned)get_le(header + 8, 4), i;
-    input->part_count = (unsigned)get_le(header + 2, 2);
-    input->symbol_count = (unsigned)get_le(header + 12, 4);
-    if (get_le(header, 2) != link->target->machine || get_le(header + 16, 2) || get_le(header + 18, 2) & 2 ||
-        !input->part_count || input->part_count > 96 || input->symbol_count > MAX_PE_SYMBOLS)
+    const unsigned char *header = range(input, 0, types::COFF_HEADER_SIZE), *sections;
+    types::size_t offset = abi::get_le(header + 8, 4);
+    unsigned i;
+    input->part_count = (unsigned)abi::get_le(header + 2, 2);
+    input->symbol_count = (unsigned)abi::get_le(header + 12, 4);
+    if (abi::get_le(header, 2) != link->target->machine || abi::get_le(header + 16, 2) || abi::get_le(header + 18, 2) & 2 ||
+        !input->part_count || input->part_count > MAX_COFF_SECTIONS || input->symbol_count > MAX_PE_SYMBOLS)
         abi::fail(input_loc(input), "expected a supported AMD64 COFF object", 0);
-    sections = range(input, COFF_HEADER, input->part_count * SECTION_HEADER);
+    sections = range(input, types::COFF_HEADER_SIZE, input->part_count * types::COFF_SECTION_SIZE);
     if (input->symbol_count || offset) {
-        if (offset < COFF_HEADER + input->part_count * SECTION_HEADER)
+        if (offset < types::COFF_HEADER_SIZE + input->part_count * types::COFF_SECTION_SIZE)
             abi::fail(input_loc(input), "invalid COFF symbol table offset", 0);
-        table = range(input, offset, input->symbol_count * COFF_SYMBOL);
-        offset += input->symbol_count * COFF_SYMBOL;
-        input->strings_size = (unsigned)get_le(range(input, offset, 4), 4);
+        input->symbols_at = range(input, offset, input->symbol_count * types::COFF_SYMBOL_SIZE);
+        offset += input->symbol_count * types::COFF_SYMBOL_SIZE;
+        input->strings_size = (unsigned)abi::get_le(range(input, offset, 4), 4);
         if (input->strings_size < 4)
             abi::fail(input_loc(input), "invalid COFF string table size", 0);
         input->strings = range(input, offset, input->strings_size);
@@ -278,14 +344,12 @@ static void read_input(PeLink *link, PeInput *input)
     input->parts = abi::host_resize(0, input->part_count * sizeof *input->parts);
     abi::memset(input->parts, 0, input->part_count * sizeof *input->parts);
     for (i = 0; i < input->part_count; ++i)
-        read_part(link, input, &input->parts[i], sections + i * SECTION_HEADER);
-    if (input->symbol_count)
-        read_symbols(link, input, table);
+        read_part(link, input, &input->parts[i], sections + i * types::COFF_SECTION_SIZE);
 }
 
 static const InputSymbol *relocation_symbol(const PeInput *input, const unsigned char *reloc)
 {
-    unsigned id = (unsigned)get_le(reloc + 4, 4);
+    unsigned id = (unsigned)abi::get_le(reloc + 4, 4);
     if (id >= input->symbol_count || !input->symbols[id].present)
         abi::fail(input_loc(input), "invalid COFF relocation symbol index", 0);
     return &input->symbols[id];
@@ -312,8 +376,8 @@ static void collect_imports(PeLink *link, const PeInput *input)
     for (i = 0; i < input->part_count; ++i) {
         const InputPart *part = &input->parts[i];
         for (j = 0; j < part->reloc_count; ++j) {
-            const unsigned char *reloc = part->relocs + j * COFF_RELOC;
-            if (get_le(reloc + 8, 2)) {
+            const unsigned char *reloc = part->relocs + j * types::COFF_RELOCATION_SIZE;
+            if (abi::get_le(reloc + 8, 2)) {
                 const InputSymbol *symbol = relocation_symbol(input, reloc);
                 if (symbol->section == -2 && !find_global(link, symbol->name)) {
                     int through_iat, id = symbol_import(link->target, symbol->name, &through_iat);
@@ -339,6 +403,9 @@ static unsigned rule_size(const PeLink *link, const char *name)
     return abi::target_bytes(link->target, pe_rule(link, name));
 }
 
+/* Each DLL owns a descriptor and two null-terminated arrays of hint/name RVAs. The loader
+   overwrites the IAT array with addresses. __imp_ references the slot; ordinary references
+   address the executable thunk that jumps through it. */
 static void plan_imports(PeLink *link)
 {
     const types::Target *target = link->target;
@@ -407,13 +474,13 @@ static unsigned symbol_rva(const PeLink *link, const PeInput *input, const Input
 
 static types::int64_t signed_word(const unsigned char *p)
 {
-    types::uint64_t bits = get_le(p, 4);
+    types::uint64_t bits = abi::get_le(p, 4);
     return bits <= 2147483647 ? (types::int64_t)bits : (types::int64_t)bits - 4294967296L;
 }
 
 static types::int64_t signed_quad(const unsigned char *p)
 {
-    types::uint64_t bits = get_le(p, 8);
+    types::uint64_t bits = abi::get_le(p, 8);
     return bits <= 9223372036854775807L ? (types::int64_t)bits :
         (types::int64_t)(bits - 9223372036854775808UL) + (-9223372036854775807L - 1);
 }
@@ -421,8 +488,8 @@ static types::int64_t signed_quad(const unsigned char *p)
 static void apply_relocation(PeLink *link, const PeInput *input, const InputPart *part,
                              const unsigned char *reloc, unsigned char *occupied)
 {
-    unsigned kind = (unsigned)get_le(reloc + 8, 2);
-    unsigned offset = (unsigned)get_le(reloc, 4), width = kind == COFF_ADDR64 ? 8 : 4, i;
+    unsigned kind = (unsigned)abi::get_le(reloc + 8, 2);
+    unsigned offset = (unsigned)abi::get_le(reloc, 4), width = kind == COFF_ADDR64 ? 8 : 4, i;
     source::Location loc = input_loc(input);
     if (!kind)
         return;
@@ -439,13 +506,14 @@ static void apply_relocation(PeLink *link, const PeInput *input, const InputPart
     unsigned char *out = link->image + section->raw + part->merged + offset;
     if (kind == COFF_ADDR64) {
         abi::put_le(out, abi::code_address_addend(loc, image_base + dest, signed_quad(out)), 8);
-        link->base_relocs[link->base_count++] = place;
-    } else if (kind == COFF_ADDR32NB) {
+        abi::put_le(link->base_relocs + 4 * link->base_count++, place, 4);
+    } else if (kind == types::COFF_AMD64_ADDR32NB) {
         types::int64_t value = dest + signed_word(out);
         if (value < 0 || value > 4294967295L)
             abi::fail(loc, "COFF image-relative relocation is out of range", 0);
         abi::put_le(out, (types::uint64_t)value, 4);
     } else if (kind >= COFF_REL32 && kind <= COFF_REL32 + 5) {
+        /* REL32_n measures from the end of the four-byte field plus n trailing bytes. */
         types::int64_t value = (types::int64_t)dest - place - 4 - (kind - COFF_REL32) + signed_word(out);
         if (value < (-2147483647 - 1) || value > 2147483647)
             abi::fail(loc, "COFF PC-relative relocation is out of range", 0);
@@ -467,7 +535,7 @@ static void merge_input(PeLink *link, const PeInput *input)
             unsigned char *occupied = abi::host_resize(0, part->size);
             abi::memset(occupied, 0, part->size);
             for (j = 0; j < part->reloc_count; ++j)
-                apply_relocation(link, input, part, part->relocs + j * COFF_RELOC, occupied);
+                apply_relocation(link, input, part, part->relocs + j * types::COFF_RELOCATION_SIZE, occupied);
             abi::host_resize(occupied, 0);
         }
     }
@@ -484,6 +552,8 @@ static unsigned emit_rule(PeLink *link, const char *name, unsigned offset, types
     return offset + size;
 }
 
+/* The entry stack includes an eight-byte return address. Reserving 40 bytes aligns RSP
+   to 16 and provides both callees with the Win64 32-byte home area. */
 static void write_entry(PeLink *link, const PeSymbol *main)
 {
     const PeSection *text = &link->sections[PE_TEXT], *pdata = &link->sections[PE_PDATA];
@@ -530,28 +600,37 @@ static void write_imports(PeLink *link)
     }
 }
 
+/* Exception records and relocation sites start with a four-byte RVA. */
+static void sort_by_rva(unsigned char *table, unsigned count, unsigned stride)
+{
+    unsigned gap, i;
+    for (gap = count / 2; gap; gap /= 2) {
+        for (i = gap; i < count; ++i) {
+            unsigned char entry[PDATA_RECORD];
+            abi::memcpy(entry, table + i * stride, stride);
+            unsigned j = i, start = (unsigned)abi::get_le(entry, 4);
+            while (j >= gap && abi::get_le(table + (j - gap) * stride, 4) > start) {
+                abi::memcpy(table + j * stride, table + (j - gap) * stride, stride);
+                j -= gap;
+            }
+            abi::memcpy(table + j * stride, entry, stride);
+        }
+    }
+}
+
+/* The loader searches the exception directory by RVA. After relocation, sort the ranges
+   and require nonoverlapping code intervals and aligned unwind headers inside .xdata. */
 static void sort_exception_table(PeLink *link)
 {
     const PeSection *section = &link->sections[PE_PDATA], *text = &link->sections[PE_TEXT];
     const PeSection *unwind = &link->sections[PE_UNWIND];
     unsigned char *table = link->image + section->raw;
-    unsigned count = section->size / PDATA_RECORD, gap, i, end = text->rva;
-    for (gap = count / 2; gap; gap /= 2) {
-        for (i = gap; i < count; ++i) {
-            unsigned char entry[PDATA_RECORD];
-            abi::memcpy(entry, table + i * PDATA_RECORD, PDATA_RECORD);
-            unsigned j = i, start = (unsigned)get_le(entry, 4);
-            while (j >= gap && get_le(table + (j - gap) * PDATA_RECORD, 4) > start) {
-                abi::memcpy(table + j * PDATA_RECORD, table + (j - gap) * PDATA_RECORD, PDATA_RECORD);
-                j -= gap;
-            }
-            abi::memcpy(table + j * PDATA_RECORD, entry, PDATA_RECORD);
-        }
-    }
+    unsigned count = section->size / PDATA_RECORD, i, end = text->rva;
+    sort_by_rva(table, count, PDATA_RECORD);
     for (i = 0; i < count; ++i) {
         const unsigned char *entry = table + i * PDATA_RECORD;
-        unsigned first = (unsigned)get_le(entry, 4), last = (unsigned)get_le(entry + 4, 4);
-        unsigned info = (unsigned)get_le(entry + 8, 4);
+        unsigned first = (unsigned)abi::get_le(entry, 4), last = (unsigned)abi::get_le(entry + 4, 4);
+        unsigned info = (unsigned)abi::get_le(entry + 8, 4);
         if (first < end || first >= last || last > text->rva + text->size || (info & 3) ||
             info < unwind->rva || info > unwind->rva + unwind->size - 4)
             abi::fail(link->loc, "invalid PE runtime function range or unwind address", 0);
@@ -563,25 +642,19 @@ static void write_base_relocs(PeLink *link)
 {
     PeSection *section = &link->sections[PE_RELOC];
     unsigned char *start = link->image + section->raw, *out = start;
-    unsigned gap, i;
-    for (gap = link->base_count / 2; gap; gap /= 2) {
-        for (i = gap; i < link->base_count; ++i) {
-            unsigned value = link->base_relocs[i], j = i;
-            while (j >= gap && link->base_relocs[j - gap] > value) {
-                link->base_relocs[j] = link->base_relocs[j - gap];
-                j -= gap;
-            }
-            link->base_relocs[j] = value;
-        }
-    }
+    unsigned i;
+    sort_by_rva(link->base_relocs, link->base_count, 4);
     for (i = 0; i < link->base_count;) {
-        unsigned page = link->base_relocs[i] & ~(PAGE - 1), next = i;
+        unsigned rva = (unsigned)abi::get_le(link->base_relocs + i * 4, 4);
+        unsigned page = rva & ~(PAGE - 1), next = i;
         unsigned char *block = out;
         out += 8;
-        while (next < link->base_count && (link->base_relocs[next] & ~(PAGE - 1)) == page) {
-            abi::put_le(out, 0xa000 | (link->base_relocs[next] & (PAGE - 1)), 2); /* DIR64 */
+        while ((rva & ~(PAGE - 1)) == page) {
+            abi::put_le(out, 0xa000 | (rva & (PAGE - 1)), 2); /* DIR64 */
             out += 2;
-            ++next;
+            if (++next == link->base_count)
+                break;
+            rva = (unsigned)abi::get_le(link->base_relocs + next * 4, 4);
         }
         if ((next - i) & 1)
             out += 2; /* ABSOLUTE padding */
@@ -604,7 +677,7 @@ static void write_base_relocs(PeLink *link)
 static void plan_image(PeLink *link)
 {
     unsigned i, rva = PAGE, raw;
-    link->headers = align_to(PE_HEADER_AT + 4 + COFF_HEADER + PE_OPTIONAL + PE_SECTIONS * SECTION_HEADER, FILE_ALIGN);
+    link->headers = align_to(PE_HEADER_AT + 4 + types::COFF_HEADER_SIZE + PE_OPTIONAL + PE_SECTIONS * types::COFF_SECTION_SIZE, FILE_ALIGN);
     raw = link->headers;
     link->sections[PE_RELOC].size = (link->relocation_count + 1) * 12;
     for (i = 0; i < PE_SECTIONS; ++i) {
@@ -637,7 +710,7 @@ static void directory(unsigned char *optional, unsigned index, unsigned rva, uns
 static void write_headers(PeLink *link)
 {
     unsigned char *image = link->image, *coff = image + PE_HEADER_AT + 4;
-    unsigned char *optional = coff + COFF_HEADER, *header = optional + PE_OPTIONAL;
+    unsigned char *optional = coff + types::COFF_HEADER_SIZE, *header = optional + PE_OPTIONAL;
     unsigned count = 0, initialized = 0, i;
     abi::memcpy(image, "MZ", 2);
     abi::put_le(image + 2, PE_HEADER_AT, 2);
@@ -661,7 +734,7 @@ static void write_headers(PeLink *link)
         abi::put_le(header + 36, section_flags[i], 4);
         if (i != PE_TEXT)
             initialized += s->stored;
-        header += SECTION_HEADER;
+        header += types::COFF_SECTION_SIZE;
         ++count;
     }
     abi::put_le(coff, link->target->machine, 2);
@@ -706,7 +779,8 @@ extern "C" void pe_check_main(const types::Target *target, const types::Module *
     }
 }
 
-extern "C" void pe_link(const char *path, const types::Target *target, const types::ObjectImage *objects, unsigned count)
+extern "C" unsigned char *pe_image(const char *path, const types::Target *target,
+                                   const types::ObjectImage *objects, unsigned count, types::size_t *size)
 {
     PeLink link = {0};
     unsigned i;
@@ -726,6 +800,9 @@ extern "C" void pe_link(const char *path, const types::Target *target, const typ
         inputs[i].input = &objects[i];
         read_input(&link, &inputs[i]);
     }
+    plan_parts(&link, inputs, count);
+    for (i = 0; i < count; ++i)
+        read_symbols(&link, &inputs[i]);
     const PeSymbol *main = find_global(&link, "main");
     if (!main || main->section != PE_TEXT || !(main->type & COFF_FUNCTION) ||
         main->offset >= link.sections[PE_TEXT].size)
@@ -739,7 +816,7 @@ extern "C" void pe_link(const char *path, const types::Target *target, const typ
         collect_imports(&link, &inputs[i]);
     plan_imports(&link);
     plan_image(&link);
-    link.base_relocs = abi::host_resize(0, link.relocation_count * sizeof *link.base_relocs);
+    link.base_relocs = abi::host_resize(0, link.relocation_count * 4);
     write_entry(&link, main);
     write_imports(&link);
     for (i = 0; i < count; ++i)
@@ -751,9 +828,17 @@ extern "C" void pe_link(const char *path, const types::Target *target, const typ
     sort_exception_table(&link);
     write_base_relocs(&link);
     write_headers(&link);
-    abi::host_write(path, link.image, link.file_size, 1);
-    abi::host_resize(link.image, 0);
     abi::host_resize(link.base_relocs, 0);
     abi::host_resize(link.globals, 0);
     abi::host_resize(inputs, 0);
+    *size = link.file_size;
+    return link.image;
+}
+
+extern "C" void pe_link(const char *path, const types::Target *target, const types::ObjectImage *objects, unsigned count)
+{
+    types::size_t size;
+    unsigned char *image = pe_image(path, target, objects, count, &size);
+    abi::host_write(path, image, size, 1);
+    abi::host_resize(image, 0);
 }

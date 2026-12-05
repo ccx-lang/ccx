@@ -1,0 +1,314 @@
+module tests.windows;
+
+import ccx.abi as abi;
+import ccx.types as types;
+import ccx.coff as coff;
+import ccx.pe as pe;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Target target;
+static types::Module module;
+static types::Code code;
+
+static unsigned read_word(const unsigned char *bytes, unsigned width)
+{
+    unsigned value = 0;
+    while (width)
+        value = 256 * value + bytes[--width];
+    return value;
+}
+
+static const unsigned char *section(const unsigned char *coff, const char *name)
+{
+    const unsigned char *record = coff + 20 + read_word(coff + 16, 2);
+    unsigned count = read_word(coff + 2, 2), i;
+    for (i = 0; i < count; ++i, record += 40)
+        if (!abi::strncmp((const char *)record, name, 8))
+            return record;
+    assert(0);
+    return 0;
+}
+
+static void function(types::Function *fun, const char *name, unsigned offset, unsigned frame, unsigned slot)
+{
+    abi::strcpy(fun->name, name);
+    fun->offset = offset;
+    fun->size = 16;
+    fun->frame_size = frame;
+    fun->stack_adjust_end = 4;
+    fun->scratch_save_end = 9;
+    fun->scratch_offset = slot;
+}
+
+/* The functions' symbol order is the reverse of their text order. */
+static void prepare(void)
+{
+    const char *path = "targets/x86-64-windows-llp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::host_resize(description, 0);
+    module.count = 2;
+    function(&module.functions[0], "late_function", 16, 0x80028, 0x80000);
+    function(&module.functions[1], "main", 0, 40, 32);
+    code.size = 32;
+}
+
+static types::ObjectImage make_object(void)
+{
+    types::ObjectImage object = {"windows-test.obj", 0, 0};
+    object.bytes = abi::coff_object(&target, &module, &code, &object.size);
+    return object;
+}
+
+static unsigned char *link_image(types::ObjectImage object)
+{
+    types::size_t size;
+    unsigned char *image = abi::pe_image("windows-test.exe", &target, &object, 1, &size);
+    assert(size >= 512 && !(size % 512));
+    abi::host_resize(object.bytes, 0);
+    return image;
+}
+
+static const unsigned char *pe_section(const unsigned char *image, const char *name)
+{
+    unsigned header = read_word(image + 60, 4);
+    assert(!abi::memcmp(image + header, "PE\0\0", 4));
+    return section(image + header + 4, name);
+}
+
+#test
+#mutate[abi::code_byval_indirect, arithmetic, comparison, bitwise, branch, direction]
+void passes_only_scalar_sized_win64_aggregates_directly(void)
+{
+    static const unsigned char indirect[] = {0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    unsigned size;
+    prepare();
+    for (size = 0; size < sizeof indirect; ++size)
+        assert(abi::code_byval_indirect(&target, (types::Byval){size, 1}) == indirect[size]);
+    target.win64 = 0;
+    target.aggregate_words = 2;
+    for (size = 0; size < sizeof indirect; ++size)
+        assert(abi::code_byval_indirect(&target, (types::Byval){size, 1}) == (size > 16));
+}
+
+#test
+#mutate[module coff, direction]
+void writes_far_and_small_unwind_codes(void)
+{
+    static const unsigned char far_codes[] = {
+        1, 9, 6, 0, 9, 0xc5, 0, 0, 8, 0, 4, 0x11, 0x28, 0, 8, 0
+    };
+    static const unsigned char small_codes[] = {
+        1, 9, 3, 0, 9, 0xc4, 4, 0, 4, 0x42, 0, 0, 0, 0, 0, 0
+    };
+    prepare();
+    types::ObjectImage object = make_object();
+    const unsigned char *header = section(object.bytes, ".xdata");
+    const unsigned char *unwind = object.bytes + read_word(header + 20, 4);
+    assert(read_word(header + 16, 4) == 32);
+    assert(!abi::memcmp(unwind, far_codes, sizeof far_codes));
+    assert(!abi::memcmp(unwind + sizeof far_codes, small_codes, sizeof small_codes));
+    abi::host_resize(object.bytes, 0);
+}
+
+#test
+#mutate[module pe, direction, branch]
+void orders_runtime_functions_and_preserves_unwind_addresses(void)
+{
+    prepare();
+    unsigned char *image = link_image(make_object());
+    const unsigned char *header = pe_section(image, ".pdata");
+    const unsigned char *table = image + read_word(header + 20, 4);
+    unsigned unwind_rva = read_word(pe_section(image, ".xdata") + 12, 4);
+    unsigned main_rva = read_word(table + 12, 4);
+    assert(read_word(header + 8, 4) == 36);
+    assert(read_word(table + 4, 4) <= main_rva);
+    assert(read_word(table + 16, 4) == main_rva + 16);
+    assert(read_word(table + 20, 4) == unwind_rva + 24);
+    assert(read_word(table + 24, 4) == main_rva + 16);
+    assert(read_word(table + 28, 4) == main_rva + 32);
+    assert(read_word(table + 32, 4) == unwind_rva + 8);
+    abi::host_resize(image, 0);
+}
+
+/* Two input sections arrive in reverse suffix order. Alignment code zero means 16 bytes. */
+#test
+#mutate[module pe, direction, branch]
+void orders_grouped_sections_with_default_alignment(void)
+{
+    static unsigned char markers[] = {'Z', 'A'};
+    types::ObjectImage objects[2];
+    unsigned i;
+    prepare();
+    code.data[types::RODATA].size = 1;
+    for (i = 0; i < 2; ++i) {
+        code.data[types::RODATA].bytes = markers + i;
+        objects[i] = make_object();
+        unsigned char *input = (unsigned char *)section(objects[i].bytes, ".rdata");
+        abi::memcpy(input, i ? ".rdata$A" : ".rdata$Z", 8);
+        abi::put_le(input + 36, 0x40000040, 4);
+        module.functions[0].internal = 1;
+        module.functions[1].internal = 1;
+    }
+    types::size_t size;
+    unsigned char *image = abi::pe_image("grouped.exe", &target, objects, 2, &size);
+    const unsigned char *readonly = pe_section(image, ".rdata");
+    const unsigned char *bytes = image + read_word(readonly + 20, 4);
+    assert(read_word(readonly + 8, 4) == 17);
+    assert(bytes[0] == 'A' && bytes[1] == 0 && bytes[16] == 'Z');
+    abi::host_resize(objects[0].bytes, 0);
+    abi::host_resize(objects[1].bytes, 0);
+    abi::host_resize(image, 0);
+}
+
+#test
+#mutate[module pe, direction, branch]
+void keeps_entry_symbol_after_growing_globals(void)
+{
+    unsigned i;
+    prepare();
+    module.count = 40;
+    code.size = 16 * module.count;
+    for (i = 2; i < module.count; ++i) {
+        char name[] = "public_00";
+        name[7] = (char)('0' + i / 10);
+        name[8] = (char)('0' + i % 10);
+        function(&module.functions[i], name, 16 * i, 40, 32);
+    }
+    unsigned char *image = link_image(make_object());
+    assert(read_word(pe_section(image, ".pdata") + 8, 4) == 41 * 12);
+    abi::host_resize(image, 0);
+}
+
+#test
+#mutate[module pe, direction, branch]
+void groups_unsorted_base_relocations_by_page(void)
+{
+    static unsigned char data[4104];
+    static const unsigned offsets[] = {4096, 8, 0};
+    unsigned i;
+    prepare();
+    code.data[types::RODATA] = (types::Data){sizeof data, sizeof data, 8, data};
+    code.data_fix_count = 3;
+    for (i = 0; i < code.data_fix_count; ++i) {
+        types::DataFixup *fix = &code.data_fixups[i];
+        fix->offset = offsets[i];
+        fix->storage = types::RODATA;
+        fix->target = 1;
+        fix->function = 1;
+        fix->addend = -2;
+    }
+    unsigned char *image = link_image(make_object());
+    const unsigned char *readonly = pe_section(image, ".rdata");
+    unsigned rva = read_word(readonly + 12, 4);
+    const unsigned char *pdata = pe_section(image, ".pdata");
+    unsigned main_rva = read_word(image + read_word(pdata + 20, 4) + 12, 4);
+    const unsigned char *bytes = image + read_word(readonly + 20, 4);
+    for (i = 0; i < 3; ++i) {
+        assert(read_word(bytes + offsets[i], 4) == 0x40000000 + main_rva - 2);
+        assert(read_word(bytes + offsets[i] + 4, 4) == 1);
+    }
+    const unsigned char *header = pe_section(image, ".reloc");
+    const unsigned char *relocs = image + read_word(header + 20, 4);
+    assert(read_word(header + 8, 4) == 24);
+    assert(read_word(relocs, 4) == rva && read_word(relocs + 4, 4) == 12);
+    assert(read_word(relocs + 8, 2) == 0xa000 && read_word(relocs + 10, 2) == 0xa008);
+    assert(read_word(relocs + 12, 4) == rva + 4096 && read_word(relocs + 16, 4) == 12);
+    assert(read_word(relocs + 20, 2) == 0xa000 && read_word(relocs + 22, 2) == 0);
+    abi::host_resize(image, 0);
+}
+
+static void links_many_relocations(unsigned count)
+{
+    code.fix_count = count;
+    code.size = 32 + 4 * code.fix_count;
+    unsigned i;
+    for (i = 0; i < code.fix_count; ++i) {
+        code.fixups[i].kind = types::FIX_CALL;
+        code.fixups[i].offset = 31 + 4 * i;
+    }
+    types::ObjectImage object = make_object();
+    const unsigned char *input = section(object.bytes, ".text");
+    const unsigned char *relocations = object.bytes + read_word(input + 24, 4);
+    assert(read_word(input + 32, 2) == 65535);
+    if (count > 65535) {
+        assert(read_word(input + 36, 4) & 0x01000000);
+        assert(read_word(relocations, 4) == count + 1);
+        assert(read_word(relocations + 4, 4) == 0 && read_word(relocations + 8, 2) == 0);
+    } else {
+        assert(!(read_word(input + 36, 4) & 0x01000000));
+        assert(read_word(relocations, 4) == 32);
+    }
+    unsigned char *image = link_image(object);
+    const unsigned char *text = pe_section(image, ".text");
+    const unsigned char *pdata = pe_section(image, ".pdata");
+    const unsigned char *table = image + read_word(pdata + 20, 4);
+    unsigned main_rva = read_word(table + 12, 4), last = (unsigned)code.size - 4;
+    unsigned offset = read_word(text + 20, 4) + main_rva - read_word(text + 12, 4);
+    assert(read_word(image + offset + 32, 4) == (unsigned)(16 - 36));
+    assert(read_word(image + offset + last, 4) == (unsigned)(16 - (last + 4)));
+    abi::host_resize(image, 0);
+}
+
+#test
+#mutate[module coff, direction, comparison]
+#mutate[module pe, direction]
+void links_through_relocation_count_boundary(void)
+{
+    prepare();
+    links_many_relocations(65535);
+    links_many_relocations(65536);
+}
+
+#test[exit=1]
+#mutate[module pe, branch]
+void rejects_overlapping_relocations(void)
+{
+    prepare();
+    code.fix_count = 2;
+    code.fixups[0].kind = types::FIX_CALL;
+    code.fixups[1].kind = types::FIX_CALL;
+    link_image(make_object());
+}
+
+#test[exit=1]
+#mutate[module pe, direction, branch]
+void rejects_image_relative_underflow(void)
+{
+    static unsigned char data[8];
+    prepare();
+    code.data[types::RODATA] = (types::Data){sizeof data, sizeof data, 8, data};
+    code.data_fix_count = 1;
+    code.data_fixups[0].storage = types::RODATA;
+    code.data_fixups[0].target = 1;
+    code.data_fixups[0].function = 1;
+    code.data_fixups[0].addend = -2147483648LL;
+    types::ObjectImage object = make_object();
+    const unsigned char *readonly = section(object.bytes, ".rdata");
+    abi::put_le(object.bytes + read_word(readonly + 24, 4) + 8, 3, 2); /* ADDR32NB */
+    link_image(object);
+}
+
+#test[exit=1]
+#mutate[module pe, direction, branch]
+void rejects_pc_relative_overflow(void)
+{
+    prepare();
+    code.fix_count = 1;
+    code.fixups[0].kind = types::FIX_CALL;
+    abi::put_le(code.bytes + 1, 0x7fffffff, 4);
+    link_image(make_object());
+}

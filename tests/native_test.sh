@@ -352,6 +352,21 @@ case "$result" in
 esac
 [ "$(survivors "$result")" = "$(printf '%s\n' 'code_data lt.u -> lt-or-equal' 'code_data lt.u -> lt-or-equal')" ] ||
     fail "data layout survivors"
+
+# Check behavior-sensitive mutations for Win64 aggregate passing, both sides of the COFF
+# relocation-count boundary, exception/section ordering, and PE relocation validation.
+result=$(run_tests tests/native/windows.build --mutate --min-mutation-score=66) || fail "Windows object and image mutants"
+expect_rows '^Baseline: 10 passed, 0 failed, 0 errors$' \
+    '^KILLED [0-9]+ .* code_byval_indirect and\.i32 -> or\.i32 by tests\.windows::passes_only_scalar_sized_win64_aggregates_directly' \
+    '^KILLED [0-9]+ .* ccx\.coff::unwind lt\.u -> swap operands by tests\.windows::writes_far_and_small_unwind_codes' \
+    '^KILLED [0-9]+ .* ccx\.coff::section_header lt\.u -> lt-or-equal by tests\.windows::links_through_relocation_count_boundary' \
+    '^KILLED [0-9]+ .* ccx\.pe::read_part lt\.u -> swap operands by tests\.windows::links_through_relocation_count_boundary' \
+    '^KILLED [0-9]+ .* ccx\.pe::sort_by_rva lt\.u -> swap operands by tests\.windows::orders_runtime_functions_and_preserves_unwind_addresses' \
+    '^KILLED [0-9]+ .* ccx\.pe::plan_parts lt\.s -> swap operands by tests\.windows::orders_grouped_sections_with_default_alignment' \
+    '^KILLED [0-9]+ .* ccx\.pe::write_base_relocs .* by tests\.windows::groups_unsorted_base_relocations_by_page' \
+    '^KILLED [0-9]+ .* ccx\.pe::apply_relocation cbr -> swap successors by tests\.windows::rejects_overlapping_relocations' \
+    '^KILLED [0-9]+ .* ccx\.pe::apply_relocation cbr -> swap successors by tests\.windows::rejects_pc_relative_overflow'
+
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
     *"Mutation binaries: 8"*"Mutation score: 95% (388 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;

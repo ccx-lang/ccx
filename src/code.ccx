@@ -23,6 +23,15 @@ extern "C" void put_le(unsigned char *dst, types::uint64_t value, unsigned width
         dst[i] = (unsigned char)(value >> (i * 8));
 }
 
+extern "C" types::uint64_t get_le(const unsigned char *bytes, unsigned width)
+{
+    types::uint64_t value = 0;
+    unsigned i;
+    for (i = 0; i < width; ++i)
+        value |= (types::uint64_t)bytes[i] << (i * 8);
+    return value;
+}
+
 static types::size_t append_bounded(char *out, types::size_t used, const char *text, types::size_t limit)
 {
     types::size_t length = abi::strlen(text);
@@ -250,8 +259,10 @@ impl Emitter {
     }
 }
 
-static int byval_indirect(const types::Target *t, types::Byval b)
+extern "C" int code_byval_indirect(const types::Target *t, types::Byval b)
 {
+    /* Win64 assigns one argument slot to an aggregate. Only exact scalar-sized
+       aggregates fit by value. The caller supplies a copy for the other sizes. */
     if (t->win64)
         return b.size > 8 || (b.size && (b.size & (b.size - 1)));
     return b.size > 8 * t->aggregate_words;
@@ -277,7 +288,7 @@ static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, 
                                         types::ArgumentType narrow, unsigned *reg, unsigned *stack)
 {
     ArgumentPlacement place;
-    int large = byval_indirect(t, b);
+    int large = code_byval_indirect(t, b);
     unsigned available = t->argc - *reg;
     place.indirect = large && !t->aggregate_stack;
     place.words = !b.size || place.indirect ? 1 : align_up(b.size, 8) / 8;
@@ -331,7 +342,7 @@ impl Emitter {
     {
         CallLayout layout = {0};
         const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : 0;
-        unsigned a, reg = byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
+        unsigned a, reg = code_byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
         if (reg && !self->target->argc)
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
         if (self->target->win64)
@@ -357,7 +368,7 @@ impl Emitter {
                 layout.space += align_up(b.size, 8);
             }
         }
-        if (op->return_layout.size && !byval_indirect(self->target, op->return_layout)) {
+        if (op->return_layout.size && !code_byval_indirect(self->target, op->return_layout)) {
             layout.return_copy = layout.space;
             layout.space += align_up(op->return_layout.size, 8);
         }
@@ -371,7 +382,7 @@ impl Emitter {
         unsigned address = self->target->scratch[2];
         unsigned i;
         self->read_value(arg, src);
-        if (!byval_indirect(self->target, b) && b.size % 8) {
+        if (!code_byval_indirect(self->target, b) && b.size % 8) {
             self->literal(loc, val, 0);
             self->stack_store(loc, val, dest + b.size / 8 * 8, 0);
         }
@@ -498,7 +509,7 @@ impl Emitter {
     {
         const types::Target *target = self->target;
         CallLayout layout = self->call_layout(op, module);
-        int indirect = byval_indirect(target, op->return_layout);
+        int indirect = code_byval_indirect(target, op->return_layout);
         unsigned a, first_reg = 0;
         if (indirect)
             self->read_value(&op->destination, indirect_result_register(target, op->loc, &first_reg));
@@ -555,7 +566,7 @@ impl Emitter {
         if (!layout.size) {
             if (f->result != types::VOID)
                 self->read_value(&op->args[0], t->result);
-        } else if (byval_indirect(t, layout)) {
+        } else if (code_byval_indirect(t, layout)) {
             self->read_value(&op->args[0], t->scratch[0]);
             self->stack_load(op->loc, t->scratch[1], self->return_slot);
             self->copy_memory(op->loc, layout);
@@ -674,7 +685,7 @@ impl Emitter {
         const types::Target *t = self->target;
         const types::Function *f = self->function;
         unsigned a, reg = 0, stack = t->win64 ? WIN64_SHADOW_SIZE : 0, stack_base = self->frame + t->stack_return;
-        if (byval_indirect(t, f->return_layout)) {
+        if (code_byval_indirect(t, f->return_layout)) {
             unsigned pointer = indirect_result_register(t, f->loc, &reg);
             self->stack_store(f->loc, pointer, self->return_slot, 0);
         }
@@ -772,11 +783,11 @@ impl Emitter {
         }
         if (f->return_layout.size) {
             self->return_slot = self->frame;
-            self->frame += byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
+            self->frame += code_byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
         }
         for (a = 0; a < f->argc; ++a) {
             types::Byval b = f->def[a].byval;
-            if (!b.size || byval_indirect(t, b))
+            if (!b.size || code_byval_indirect(t, b))
                 continue;
             self->parameters[a] = self->frame;
             self->frame += align_up(b.size, 8);

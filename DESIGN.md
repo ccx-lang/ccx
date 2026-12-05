@@ -150,11 +150,29 @@ COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据�
 
 Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给系统的 `ExitProcess`。目标包用 `dll DLL名 符号名;` 声明按名称导入的 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
 
-内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。可分配的 COMDAT、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
+内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
 ## 零依赖与自举
 
-接入 PE 链接器时，完整自举清单超出了旧编译器的 128 个记录类型上限。过渡种子使用 `d1fad4a` 源码，只将 `src/c.ccx` 中的 `C_RECORDS` 提高到 160，再用各架构已验收的旧种子编译。用过渡种子按当前清单执行三阶段重建。目标描述、ABI 和对象格式在过渡种子的那一跳沿用 `d1fad4a`。
+接入 PE 链接器的提交 `876ac3e` 超出了旧编译器的 128 个记录类型上限。过渡种子使用 `d1fad4a48f96e64561f1158b2ef309df79d7a08c` 源码，只将 `src/c.ccx` 中的 `C_RECORDS` 提高到 160。该补丁后的文件 SHA-256 为 `de0488c96c1ef893cd706bb3a9cf5c49933fd490af6099c4c01d9f3afb2a86be`。过渡种子沿用该提交的目标描述、ABI 和对象格式。
+
+在旧源码目录运行第一条命令。在 `876ac3e` 源码目录用同一目标和清单执行后续三跳。各路径为绝对路径。Linux 使用 `bootstrap.ccx`，macOS 使用 `bootstrap-macos.ccx`。
+
+```sh
+env PATH= "$old_seed" build "$manifest" --target-file="targets/$target.target" -o "$transition"
+env PATH= "$transition" build "$manifest" --target-file="targets/$target.target" -o "$out/ccx-stage1"
+env PATH= "$out/ccx-stage1" build "$manifest" --target-file="targets/$target.target" -o "$out/ccx-stage2"
+env PATH= "$out/ccx-stage2" build "$manifest" --target-file="targets/$target.target" -o "$out/ccx-stage3"
+cmp "$out/ccx-stage2" "$out/ccx-stage3"
+```
+
+| 目标 | 旧种子 SHA-256 | 过渡种子 SHA-256 | Stage 1、2、3 的共同 SHA-256 |
+| --- | --- | --- | --- |
+| `riscv64-linux-lp64` | `4138a3894bc301a9222a9b8f67ed2d22cfbeb7afa6f6dc336ff6797264250d29` | `f226d9ebe608c559ea1c5a5dd0aa88b12ab7d6ba170c9c0d1c84dc176b74d203` | `0dd536d2daa518ae9e92a3ec37811553859f7c2ed13671d654e7aa06699259d2` |
+| `aarch64-linux-lp64` | `9244e4a439d85f3f32df893b0e3f300e7f8e26d105ea164fdfcd3a4e86987a84` | `3b87260617da8278b460594057d7c1714203d0bbc8baadb6741ab735015dd367` | `a8d19c2beb6616fef0dd8327021086051d42be7b79e5569d0b66af0b5d0203c2` |
+| `x86-64-linux-lp64` | `30bb2cc1378857fe3ebdde6508cd92e0a91403b5552044395d10848524f418af` | `a022d33dc2a27ddd9883a4e2af168c2229448abba2dfaebd2fe5975ac4883a06` | `a929c05cef8445984a636554ccc84123339c6d687c07f1219a900c1466afff8d` |
+| `aarch64-macos-lp64` | `29b8dbedd3226d9b2043e4e4e7f2e89cf7ea7167e1fa5265972d11bb06e30fde` | `abfbcb10167f00616433620c4c4a19808373e2887427fb37fa4d669b9000f118` | `0589d4a8c9ff22ca076bc0a06fe8150292331a5fe9214448d6bfeeb16bf8a4f8` |
+| `x86-64-macos-lp64` | `76eb638b7df2b229dc6c9e2690e39e647ac12256d1c4402722f9dac005ba438c` | `9aa94a29d301621fd01a954f421958d7f4c3a7da7ec64f6d4d2470812806c45e` | `00c0493b6b853bf69be23d483a68effa3ecc6f01c433f0f508b4cdb3b8f19e71` |
 
 静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各翻译单元。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
 

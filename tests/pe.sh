@@ -39,6 +39,12 @@ cp "$tmp/imports.obj" "$tmp/past-end.obj"
 printf '\377\377\377\377' | dd of="$tmp/past-end.obj" bs=1 seek="$reloc" conv=notrunc 2>/dev/null
 reject 'COFF relocation exceeds section' "$tmp/past-end.obj"
 
+if [ -n "$clang" ]; then
+    printf 'const char *volatile text = "literal"; int main(void) { return *text; }\n' > "$tmp/string.c"
+    "$clang" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -c "$tmp/string.c" -o "$tmp/string.obj"
+    reject 'COFF COMDAT section selection is unsupported: .rdata' "$tmp/string.obj"
+fi
+
 reader=${CCX_COFF_READOBJ:-$(dirname "${clang:-clang}")/llvm-readobj}
 if [ ! -x "$reader" ]; then
     reader=$(command -v llvm-readobj || true)

@@ -11,7 +11,7 @@ mkdir -p "$out"
 "$ccx" build tests/modules/build.ccx --target-file="targets/$target.target" -o "$out/modules.exe"
 if [ -n "$clang" ]; then
     "$ccx" --target="$target" --emit=obj tests/coff_abi.c -o "$out/ccx.obj"
-    "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector \
+    "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -g -gcodeview \
         -c tests/coff_reference.c -o "$out/reference.obj"
     "$ccx" --target="$target" --emit=exe "$out/ccx.obj" "$out/reference.obj" -o "$out/mixed.exe"
     "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector \
