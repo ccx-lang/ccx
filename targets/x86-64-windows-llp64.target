@@ -1,0 +1,38 @@
+# Win64 integer calling convention and AMD64 COFF objects.
+target x86-64-windows-llp64 1;
+endian little;
+platform windows x86_64 win64;
+coff 0x8664;
+text.align 1;
+reloc.call 4;
+reloc.addr relative 4;
+reloc.absolute 1;
+reloc.pc.end;
+reloc.fields 1 3;
+stack 4 16;
+stack.return 8;
+layout 4 4 8;
+layout.long 4;
+char signed;
+abi.aggregate 1;
+abi.return.pointer;
+abi.normalize.i32;
+abi.win64;
+args 1 2 8 9;
+result 0;
+link 15;
+scratch 10 11 12;
+scratch.save.last;
+branch.flags;
+memory.unaligned;
+dll KERNEL32.dll ExitProcess;
+dll KERNEL32.dll GetCurrentProcessId;
+dll KERNEL32.dll GetCurrentThreadId;
+dll KERNEL32.dll GetStdHandle;
+dll KERNEL32.dll WriteFile;
+dll KERNEL32.dll RtlLookupFunctionEntry;
+dll USER32.dll IsWindow;
+rules.from x86-64-linux-lp64;
+insn pe.jump.iat 0x25ff size 6 (s 32 0) { 16 32 0 0; }
+rule pe.import pe.jump.iat ($0);
+rule pe.exit.argument mov.d (1, 0);

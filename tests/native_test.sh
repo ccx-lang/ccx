@@ -104,7 +104,8 @@ expect_run() {
 run_tests tests/native/bytes.build
 expect_run 0 tests/native/lexer.build
 expect_text "PASS tests.lexer::rejects_unterminated_comment"
-expect_text "Result: 3 passed, 0 failed, 0 errors"
+expect_text "PASS tests.lexer::selects_integer_literals_for_target_long_size"
+expect_text "Result: 4 passed, 0 failed, 0 errors"
 run_tests tests/native/lexer.build --mutate --min-mutation-score=100
 result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
 case "$result" in
@@ -283,12 +284,29 @@ if printf '%s\n' "$rows" | grep -Fxvq -e "$all_rows"; then
     exit 1
 fi
 
+windows_allocator_mutants=tests/native/windows.allocator-mutants
+
+windows_batch_rows() {
+    awk '
+        FNR == NR { if ($0 !~ /^#/) alloc[$0] = 1; next }
+        /^KILLED / { sub(/ by .*/, "") }
+        {
+            mutant = $0
+            sub(/^[^ ]+ [^ ]+ /, "", mutant)
+            if (mutant in alloc)
+                sub(/^(KILLED|SURVIVED)/, "ALLOCATOR_DEPENDENT")
+            print
+        }
+    ' "$windows_allocator_mutants" -
+}
+
 # Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
 for manifest in tests/native/*.build; do
     size=3
     case "$manifest" in
         tests/native/curated.build) size=40 ;;
         tests/native/data.build) size=10 ;;
+        tests/native/windows.build) size=64 ;;
         # Its mutants already span eleven capacity batches, checked row by row below.
         tests/native/encoding.build) continue ;;
     esac
@@ -301,6 +319,14 @@ for manifest in tests/native/*.build; do
         reason='s/(code_data sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.data::aligns_objects) \(.*\)$/\1/'
         whole_rows=$(printf '%s\n' "$whole_rows" | sed -E "$reason")
         split_rows=$(printf '%s\n' "$split_rows" | sed -E "$reason")
+    fi
+    # PE/COFF mutations can corrupt the layout that later code reads. Batch placement can change
+    # which test first fails and how it exits, while the ID, edit and verdict must agree.
+    if [ "$manifest" = tests/native/windows.build ]; then
+        # For the listed allocator-dependent edits, check their IDs and edits across batches
+        # and retain their actual verdicts in each report.
+        whole_rows=$(printf '%s\n' "$whole_rows" | windows_batch_rows)
+        split_rows=$(printf '%s\n' "$split_rows" | windows_batch_rows)
     fi
     if [ "$whole_rows" != "$split_rows" ]; then
         printf 'batch split changed %s:\n%s\n%s\n' "$manifest" "$whole" "$split" >&2
@@ -351,9 +377,53 @@ case "$result" in
 esac
 [ "$(survivors "$result")" = "$(printf '%s\n' 'code_data lt.u -> lt-or-equal' 'code_data lt.u -> lt-or-equal')" ] ||
     fail "data layout survivors"
+
+# Require coverage of every candidate and pin the observed non-layout survivors separately
+# from the eight reviewed equivalent PE layout mutations.
+result=$(run_tests tests/native/windows.build --mutate --min-mutation-score=81) || fail "Windows object and image mutants"
+expect_rows '^Baseline: 29 passed, 0 failed, 0 errors$' \
+    '^Mutation score: [0-9]+% \([0-9]+ killed, [0-9]+ survived, 0 uncovered, 0 errors\)$' \
+    '^KILLED [0-9]+ .* code_byval_indirect and\.i32 -> or\.i32 by tests\.windows::passes_only_scalar_sized_win64_aggregates_directly' \
+    '^KILLED [0-9]+ .* ccx\.coff::section_header lt\.u -> lt-or-equal by tests\.windows::links_through_relocation_count_boundary' \
+    '^KILLED [0-9]+ .* ccx\.pe::plan_parts lt\.s -> swap operands by tests\.windows::orders_grouped_sections_with_default_alignment' \
+    '^KILLED [0-9]+ .* ccx\.pe::write_base_relocs .* by tests\.windows::groups_unsorted_base_relocations_by_page' \
+    '^KILLED [0-9]+ .* ccx\.pe::plan_imports mul\.wrap\.i32 20 -> mul\.wrap\.i32 0 by ' \
+    '^KILLED [0-9]+ .* ccx\.pe::apply_relocation lt\.u -> swap operands by tests\.windows::rejects_overlapping_relocations' \
+    '^KILLED [0-9]+ .* ccx\.pe::apply_relocation cbr -> swap successors by tests\.windows::accepts_both_signed_limits_for_relative_relocations' \
+    '^KILLED [0-9]+ .* by tests\.windows::rejects_pc_relative_overflow \(stderr did not contain COFF PC-relative relocation is out of range\)'
+
+layout='^ccx[.]pe::(plan_image|plan_imports|write_entry|write_headers|write_imports|directory)$'
+printf '%s\n' "$result" | awk -v layout="$layout" '
+    $4 ~ layout && $1 == "KILLED" { ++killed }
+    $4 ~ layout && ($1 == "KILLED" || $1 == "SURVIVED" || $1 == "UNCOVERED") { ++total }
+    END { exit !(total > 0 && 100 * killed >= 95 * total) }
+' || fail "PE image-layout mutation score below 95%"
+expected=$(LC_ALL=C sort <<'ROWS'
+ccx.pe::plan_image lt.u 4096 -> lt.u 0
+ccx.pe::plan_image lt.u 4096 -> lt.u 4095
+ccx.pe::plan_image lt.u 4096 -> lt.u 4097
+ccx.pe::plan_image lt.u 67108864 -> lt.u 67108863
+ccx.pe::plan_image lt.u 67108864 -> lt.u 67108865
+ccx.pe::plan_image lt.u 67108864 -> lt.u 67108865
+ccx.pe::write_entry div.s.i32 40 -> div.s.i32 41
+ccx.pe::write_entry div.s.i32 8 -> div.s.i32 7
+ROWS
+)
+actual=$(printf '%s\n' "$result" | awk -v layout="$layout" '
+    $1 == "SURVIVED" && $4 ~ layout { sub(/^[^ ]+ [^ ]+ [^ ]+ /, ""); print }
+' | LC_ALL=C sort)
+[ "$actual" = "$expected" ] || fail "PE image-layout equivalent mutations differ"
+windows_rows=$(mutation_rows "$result" | windows_batch_rows)
+actual=$(printf '%s\n' "$windows_rows" | awk -v layout="$layout" '
+    $1 == "SURVIVED" && $4 !~ layout { sub(/^[^ ]+ [^ ]+ /, ""); print }
+' | LC_ALL=C sort)
+[ "$actual" = "$(sed '/^#/d' tests/native/windows.mutation-baseline)" ] || fail "Windows PE/COFF survivor baseline differs"
+actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* //p' | LC_ALL=C sort)
+[ "$actual" = "$(sed '/^#/d' "$windows_allocator_mutants")" ] || fail "Windows allocator-dependent mutations differ"
+
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 11"*"Mutation score: 95% (330 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 8"*"Mutation score: 95% (388 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -436,6 +506,11 @@ export void say(const char *text, unsigned long size)
     __ccx_syscall6(1, (long)text, (long)size, 0, 0, 0, linux::SYS_WRITE);
 }
 
+export void complain(const char *text, unsigned long size)
+{
+    __ccx_syscall6(2, (long)text, (long)size, 0, 0, 0, linux::SYS_WRITE);
+}
+
 export void pause(long milliseconds)
 {
     long time[2];
@@ -458,6 +533,11 @@ export void leave(int status)
 export void say(const char *text, unsigned long size)
 {
     write(1, text, size);
+}
+
+export void complain(const char *text, unsigned long size)
+{
+    write(2, text, size);
 }
 
 typedef struct { long seconds; long nanoseconds; } Time;
@@ -692,6 +772,52 @@ module tests.process_linux $work/process_linux.ccx
 module tests.process_macos $work/process_macos.ccx
 test tests.runner
 MANIFEST
+cat > "$work/diagnostics.ccx" <<'SOURCE'
+module tests.diagnostics;
+#config[target.os == "linux"]
+import tests.process_linux as process;
+#config[target.os == "macos"]
+import tests.process_macos as process;
+
+static const char *diagnostic(int expected) {
+    if (expected)
+        return "compiler: expected text\n";
+    return "compiler: different text\n";
+}
+
+#test[exit=3, stderr="expected text\n"]
+#mutate[diagnostic, branch]
+void matches_stderr(void) {
+    process::complain(diagnostic(1), sizeof "compiler: expected text\n" - 1);
+    process::leave(3);
+}
+
+#test[exit=3, stderr="expected text"]
+void rejects_different_stderr(void) {
+    process::complain("different text", sizeof "different text" - 1);
+    process::leave(3);
+}
+
+#test[exit=3, stderr="expected text"]
+void ignores_stdout(void) {
+    process::say("expected text", sizeof "expected text" - 1);
+    process::leave(3);
+}
+SOURCE
+cat > "$work/diagnostics.build" <<MANIFEST
+module tests.diagnostics $work/diagnostics.ccx
+module tests.process_linux $work/process_linux.ccx
+module tests.process_macos $work/process_macos.ccx
+test tests.diagnostics
+MANIFEST
+expect_run 1 "$work/diagnostics.build"
+expect_text "PASS tests.diagnostics::matches_stderr"
+expect_text "FAIL tests.diagnostics::rejects_different_stderr (stderr did not contain expected text)"
+expect_text "FAIL tests.diagnostics::ignores_stdout (stderr did not contain expected text)"
+expect_run 0 "$work/diagnostics.build" --filter='*matches_stderr' --mutate --min-mutation-score=100
+expect_text "by tests.diagnostics::matches_stderr (stderr did not contain expected text"
+expect_text "Mutation score: 100% (1 killed, 0 survived, 0 uncovered, 0 errors)"
+
 expect_run 0 "$work/suite.build" --filter='tests.runner::isolated_*'
 expect_text "Result: 2 passed, 0 failed, 0 errors"
 expect_run 1 "$work/suite.build" --filter=tests.runner::fails

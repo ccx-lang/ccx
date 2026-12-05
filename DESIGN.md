@@ -2,7 +2,7 @@
 
 CCX 接受 CCX 模块、普通 C 子集翻译单元和文本 IR。源码经前端生成 IR，与文本 IR 共用验证器、优化层和后端。后端读取目标包，直接编码机器码、生成对象并用内置链接器完成可执行文件。[CCX 语言参考](LANGUAGE.md) 定义源码语法与当前支持范围。
 
-当前目标为 RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS。五个目标均使用小端 LP64 布局，并已分别通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。
+RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小端 LP64 并已通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。Windows x64 目标使用 LLP64，生成 COFF 对象和 PE32+ 命令行程序。
 
 ## 数据流
 
@@ -15,8 +15,11 @@ flowchart LR
     OPT --> SEL["栈帧布局、ABI 降低与选指"]
     SEL --> ENC["机器码编码与修补项"]
     ENC --> OBJ["ELF 或 Mach-O 对象"]
+    ENC --> COFF["Windows COFF 对象"]
     OBJ --> LINK["内置链接器"]
+    COFF --> LINK
     LINK --> EXE["静态 ELF 或 Mach-O 可执行文件"]
+    LINK --> PE["Windows PE32+ 可执行文件"]
     T["目标描述包"] --> FE
     T --> SEL
     T --> ENC
@@ -98,10 +101,12 @@ RV64 等跨架构验证环境可用 `--runner=qemu-riscv64` 启动对应的静�
 | 描述 | 内容 |
 | --- | --- |
 | 目标与平台 | `target` 声明目标 ID 和描述版本。`platform` 声明操作系统、架构及 ABI，供模块目标配置使用。 |
-| 类型布局与 ABI | `layout`、`char`、`stack`、`args` 和 `result` 等声明类型对齐、普通字符符号性、参数和返回位置。 |
+| 类型布局与 ABI | `layout`、`layout.long`、`char`、`stack`、`args` 和 `result` 等声明类型大小和对齐、普通字符符号性、参数和返回位置。 |
 | ISA 与选指 | `insn` 描述操作数约束、位字段与编码。`rule` 将发射器请求的操作名映射为指令或有界指令序列。 |
-| 对象与重定位 | `elf` 或 `macho` 选择对象格式。`reloc.*` 描述自产对象使用的重定位类型，Linux 外部对象的写回规则由 `.target.reloc` 提供。 |
+| 对象与重定位 | `elf`、`macho` 或 `coff` 选择对象格式。`reloc.*` 描述自产对象使用的重定位类型，Linux 外部对象的写回规则由 `.target.reloc` 提供。 |
 | 运行时 | `syscall` 提供 Linux 系统调用编号。`libsystem` 列出 macOS 程序可从系统库导入的符号。 |
+
+`layout INT_ALIGN LONG_ALIGN PTR_ALIGN;` 声明三个对齐值，单位为字节。紧接其后的可选 `layout.long 4;` 将 `long` 和 `unsigned long` 设为 32 位，`long long` 仍为 64 位并按 8 字节对齐。省略该行时沿用 LP64 的 64 位 `long`。IR 和带 CCX 布局标识的对象包含这一位宽，已有 LP64 标识保持兼容。门禁用 x86-64 ELF 测试目标执行 LLP64 前端用例，并把 CCX 和 Clang 的 Windows x64 COFF 对象对拍类型大小、对齐和字段偏移。
 
 以下是 RV64 目标包的实际语法。`insn addiw` 定义基底编码 `0x1b`、两个 5 位无符号寄存器字段和一个 12 位有符号立即数。编码字段的四个数依次为目标起始位、宽度、操作数序号及源起始位。`rule` 把 i32 环绕加法的立即数形式映射到 `addiw`，以 `$0`、`$1` 和 `$2` 传入发射器提供的操作数。寄存器形式使用 `addw`。[RV64 目标描述](targets/riscv64-linux-lp64.target)
 
@@ -125,7 +130,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-目标描述用 `elf` 或 `macho` 声明对象格式。`macho` 记录 CPU 类型、子类型和部署版本。`rules.from 目标ID;` 从仓库的 `targets/` 读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 `--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数中，标量使用自然宽度和对齐。不超过 16 字节的聚合在栈上占用完整的 8 字节字，起点按 8 字节和自身对齐中的较大者对齐，大小向上取整到 8 的倍数。更大的聚合改传调用方副本的地址，该地址按 8 字节标量落栈。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、标量与小聚合混排的紧凑栈参数、寄存器不足时整体落栈的聚合、间接调用及聚合返回。CCX 与 Clang 对象互为调用方和被调用方。[对象与 ABI 回归](tests/macho.sh)
 
@@ -137,7 +142,45 @@ macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86
 
 三个静态 Linux 目标可链接 Clang 生成的小端 ELF64 `ET_REL` 对象。链接支持强符号、代码和普通数据节、BSS、函数指针与节内地址。每个目标包的 `.target.reloc` 文件声明外部重定位号及写回操作，原有 CCX 对象仍保留目标和 C ABI 签名检查。ELF 外部对象按符号名与约定匹配，普通 ELF 符号表没有函数签名。可用 `clang --target=目标 -fno-pic -fno-pie -c 源码` 生成对象，RV64 使用 `-march=rv64im -mabi=lp64 -mno-relax -mcmodel=medany`。支持范围为无 PIC、TLS、弱符号、公共符号或 COMDAT 的静态对象。调试与常规展开元数据不参与静态链接。归档 `.a` 按后续具体用例安排。[外部 ELF 回归](tests/elf_interop.sh)
 
+### Windows x64 COFF
+
+`--target=x86-64-windows-llp64 --emit=obj` 从 C 或文本 IR 生成 COFF 对象。模块清单可用 `ccx build MANIFEST --target-file=targets/x86-64-windows-llp64.target --emit=obj`。目标包复用 x86-64 指令和选指规则，以 `abi.win64;` 选择整数、指针和聚合调用规则。前四个参数位置使用 `RCX`、`RDX`、`R8`、`R9`，调用者为它们预留 32 字节栈空间。1、2、4、8 字节聚合按标量传递，其余聚合通过 16 字节对齐的调用者副本传址。间接返回占用第一个参数位置。大栈帧逐页探测。对象包含供 Windows 展开栈使用的 `.pdata` 和 `.xdata`。[Win64 目标包](targets/x86-64-windows-llp64.target) · [微软 x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+
+COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 用独立链接器对拍 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+
+Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给系统的 `ExitProcess`。目标包用 `dll DLL名 符号名;` 声明按名称导入的 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
+
+内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
+
+Windows 原生套件核对导入描述符、ILT、IAT、入口和跳转桩字节、PE32+ 可选头及分组和页面边界。COFF 和 PE 全套变异门禁当前要求至少 81% 检出率，所有变异体都必须到达。PE 映像布局和写出函数另设 95% 门槛。八个已核实的等价存活项包括以下三种情况。
+
+- 启动桩栈分配的展开码始终由 `40 / 8` 得出。将被除数改为 41，或将除数改为 7，整数商仍为 5。
+- 节对齐值为 2 的幂，执行这一比较时 RVA 已按 4096 对齐。将阈值 4096 改成 4097、4095 或 0，对有效对齐值计算出的 RVA 相同。
+- RVA 按 4096 对齐，映像上限加 1 字节的变异仍在同一页判定失败。文件偏移起点落后 RVA 3072 字节，之后每个文件偏移的增量都不超过 RVA 增量，所以文件偏移条件的正负 1 字节变化由 RVA 条件覆盖。
+
+布局等价项在门禁中逐条匹配。其余稳定的存活项按源位置和算子登记，作为待分类基线。分配长度、清零范围或节索引被破坏时，部分变异取决于分配是否成功、填充和初始内存。门禁单独匹配实际观察到这类差异的变异，报告保留实际判定。清单有变化时，需核对对应变异的实际行为。[Windows 原生用例](tests/native/windows.ccx) · [门禁](tests/native_test.sh) · [待分类存活项](tests/native/windows.mutation-baseline) · [分配器相关变异](tests/native/windows.allocator-mutants)
+
 ## 零依赖与自举
+
+接入 PE 链接器的提交 `876ac3e` 超出了旧编译器的 128 个记录类型上限。过渡种子使用 `d1fad4a48f96e64561f1158b2ef309df79d7a08c` 源码，只将 `src/c.ccx` 中的 `C_RECORDS` 提高到 160。该补丁后的文件 SHA-256 为 `de0488c96c1ef893cd706bb3a9cf5c49933fd490af6099c4c01d9f3afb2a86be`。过渡种子沿用该提交的目标描述、ABI 和对象格式。
+
+在旧源码目录运行第一条命令。在 `876ac3e` 源码目录用同一目标和清单执行后续三跳。各路径为绝对路径。Linux 使用 `bootstrap.ccx`，macOS 使用 `bootstrap-macos.ccx`。
+
+```sh
+env PATH= "$old_seed" build "$manifest" --target-file="targets/$target.target" -o "$transition"
+env PATH= "$transition" build "$manifest" --target-file="targets/$target.target" -o "$out/ccx-stage1"
+env PATH= "$out/ccx-stage1" build "$manifest" --target-file="targets/$target.target" -o "$out/ccx-stage2"
+env PATH= "$out/ccx-stage2" build "$manifest" --target-file="targets/$target.target" -o "$out/ccx-stage3"
+cmp "$out/ccx-stage2" "$out/ccx-stage3"
+```
+
+| 目标 | 旧种子 SHA-256 | 过渡种子 SHA-256 | Stage 1、2、3 的共同 SHA-256 |
+| --- | --- | --- | --- |
+| `riscv64-linux-lp64` | `4138a3894bc301a9222a9b8f67ed2d22cfbeb7afa6f6dc336ff6797264250d29` | `f226d9ebe608c559ea1c5a5dd0aa88b12ab7d6ba170c9c0d1c84dc176b74d203` | `0dd536d2daa518ae9e92a3ec37811553859f7c2ed13671d654e7aa06699259d2` |
+| `aarch64-linux-lp64` | `9244e4a439d85f3f32df893b0e3f300e7f8e26d105ea164fdfcd3a4e86987a84` | `3b87260617da8278b460594057d7c1714203d0bbc8baadb6741ab735015dd367` | `a8d19c2beb6616fef0dd8327021086051d42be7b79e5569d0b66af0b5d0203c2` |
+| `x86-64-linux-lp64` | `30bb2cc1378857fe3ebdde6508cd92e0a91403b5552044395d10848524f418af` | `a022d33dc2a27ddd9883a4e2af168c2229448abba2dfaebd2fe5975ac4883a06` | `a929c05cef8445984a636554ccc84123339c6d687c07f1219a900c1466afff8d` |
+| `aarch64-macos-lp64` | `29b8dbedd3226d9b2043e4e4e7f2e89cf7ea7167e1fa5265972d11bb06e30fde` | `abfbcb10167f00616433620c4c4a19808373e2887427fb37fa4d669b9000f118` | `0589d4a8c9ff22ca076bc0a06fe8150292331a5fe9214448d6bfeeb16bf8a4f8` |
+| `x86-64-macos-lp64` | `76eb638b7df2b229dc6c9e2690e39e647ac12256d1c4402722f9dac005ba438c` | `9aa94a29d301621fd01a954f421958d7f4c3a7da7ec64f6d4d2470812806c45e` | `00c0493b6b853bf69be23d483a68effa3ecc6f01c433f0f508b4cdb3b8f19e71` |
 
 静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各翻译单元。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
 
@@ -342,7 +385,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | CCX 原生单测与 IR 变异 | 运行字节操作、词法分析、目标编码和数据布局的原生单测，包括经 `abi::fail` 退出的 `#test[exit=1]`。编码和数据布局套件的检出率分别不低于 95% 和 94%，存活项须与登记的等价变异一致。用字节操作及专用回归验证模块范围变异、进程隔离、超时，以及检出、存活和未到达的区分。检查断言、超时、信号、退出状态和提前退出的分类，辅助函数中的断言，全名筛选，输出文件，超时与中断时的进程组清理，运行器无法启动或结果记录损坏时的框架错误，以及命令状态 0、1、2。挂起、崩溃和退出的变异计为带原因的检出。用算子组示例逐组核对检出与存活。对拍单批与拆批结果及有无 `--filter` 的编号，验证容量不足时自动拆批，以及批次程序拒绝其他批次的编号。为预定义源码变异运行等价的原生变异。[运行方式](LANGUAGE.md#原生单元测试) · [实现计划](TESTING_PLAN.md) · [算子组示例](tests/native/operators.ccx) · [预定义变异的原生对应](tests/native/curated.ccx) · [编码测试](tests/native/encoding.ccx) |
 | IR 指令回归 | 手写 IR 用例包含当前 15 类操作、整数转换及三个目标包的 `i32`/`i64` 二元算术和位运算。编译为各目标的 ELF 后检查执行结果，另核对 `unreachable` 的陷阱编码和指针操作的非法类型诊断。 |
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
-| C 结构体布局 | 分别以 Clang 和本编译器针对 RV64、AArch64、x86-64 编译同一份普通 C 声明，比较大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。在本编译器的模块版本中加入成员函数，再与同一份 Clang 结果比较。 |
+| C 结构体布局 | 用 Clang 对拍三个 Linux LP64 目标与 Windows x64 的 LLP64 布局。比较标量大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。CCX 还用相同的 Clang 数据验证带成员函数的模块版本。 |
 | LLVM 覆盖率 | 宿主版生产源码的行覆盖率至少 88%，分支覆盖率至少 70%。 |
 | CCX 原生覆盖率回归 | 检查未执行行、短路和循环的精确计数、多次运行合并、阈值失败，以及拒绝与映射不匹配的计数。检查 `%p` 展开、fork 后分别写出、已有文件和文件描述符 3 的保护。用两模块程序验证跨模块计数。 |
 | libFuzzer + ASan/UBSan | 默认运行 20,000 次，起始语料覆盖目标描述、文本 IR、C 源码和 ELF 对象。进程正常退出。 |

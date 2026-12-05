@@ -165,7 +165,7 @@ parameter          = type-specifiers [ declarator ] ;
 
 `char`、`signed char` 和 `unsigned char` 数组可用字符串字面量初始化，字面量外可再加一层花括号。字面量的字节依次填入数组，其后的元素为零。字面量恰好填满数组时省略末尾零字节，超出数组长度时报错。未写长度的数组取字面量长度加一。结构体字段和多维数组的元素也可这样初始化。局部数组的字符串初始化用有界的字节循环复制长字面量并清零尾部，生成的 IR 操作数不随数组长度和字面量长度增长。
 
-布局计算使用输出目标的数据布局。当前目标均为 LP64，`short` 为 16 位，`int` 为 32 位，`long`、`long long` 与指针为 64 位，`_Bool` 占一个字节并保存 0 或 1。普通 `char` 的符号性由目标定义。可用 `sizeof(type)`、`sizeof expression`、`_Alignof(type)`、`__builtin_offsetof(type, member)` 检查布局。求偏移的成员路径可包含嵌套字段和常量数组下标。`sizeof` 的表达式操作数只用于查询类型。上述查询可参与整型常量表达式。用 `_Static_assert(条件, "消息");` 在文件作用域、代码块或聚合定义中检查编译期约束。
+布局计算使用输出目标的数据布局。仓库内的 Linux 和 macOS 目标使用 LP64，`long` 为 64 位。目标描述可用 `layout.long 4;` 将 `long` 设为 32 位，以表达 LLP64。两种布局下 `short` 为 16 位，`int` 为 32 位，`long long` 与指针为 64 位，`_Bool` 占一个字节并保存 0 或 1。整数字面量的类型和混合整数运算的转换也按目标宽度确定。普通 `char` 的符号性由目标定义。可用 `sizeof(type)`、`sizeof expression`、`_Alignof(type)`、`__builtin_offsetof(type, member)` 检查布局。求偏移的成员路径可包含嵌套字段和常量数组下标。`sizeof` 的表达式操作数只用于查询类型。上述查询可参与整型常量表达式。用 `_Static_assert(条件, "消息");` 在文件作用域、代码块或聚合定义中检查编译期约束。
 
 数组长度、`case` 标号、枚举值、`_Static_assert` 条件、静态存储对象的初始值和 `__builtin_offsetof` 的数组下标使用整型常量表达式。操作数可以是整数常量、字符常量、枚举常量和上述布局查询。可用的运算有括号、一元 `+`、`-`、`~`、`!`、类型转换，二元算术、移位、比较和位运算，以及 `&&`、`||` 和 `?:`，优先级与普通表达式相同。
 
@@ -296,8 +296,10 @@ void starts_empty(void) {
 
 `#test[exit=N]` 声明测试应在返回前以状态 `N` 结束进程，`N` 是 0 到 255 的整型常量表达式。该写法用于检验经 `abi::fail` 或其他退出路径结束的代码。测试函数正常返回、以其他状态退出、收到信号、超时或断言失败时均判为失败。
 
+`#test[exit=N, stderr="诊断片段"]` 同时要求捕获的标准错误包含指定的连续字节。片段使用非空字符串字面量，可用转义表示换行，且不得含 NUL 字节。普通运行和变异运行都匹配退出状态及标准错误。
+
 ```c
-#test[exit=1]
+#test[exit=1, stderr="unterminated comment"]
 void rejects_unterminated_comment(void) {
     types::Parser p;
     types::CSource source = {0};
@@ -315,7 +317,7 @@ void rejects_unterminated_comment(void) {
 
 | 结果 | 含义 |
 | --- | --- |
-| `PASS` | 测试函数正常返回且进程以 0 退出，或者满足 `#test[exit=N]`。 |
+| `PASS` | 测试函数正常返回且进程以 0 退出，或者满足 `#test[exit=N]` 及指定的 `stderr` 匹配条件。 |
 | `FAIL` | 断言失败、超时、收到信号、以非 0 或不符合 `exit=` 的状态退出、在测试函数返回前退出，或者 `exit=` 测试正常返回。括号内给出原因。 |
 | `ERROR` | 测试框架故障。测试进程无法创建，运行器或测试程序没有在时限内启动，例如找不到运行器或目标架构不符，或者测试留下的结果记录缺失或损坏。测试程序进入入口后先写下启动记录，此后的超时才计为测试失败。 |
 

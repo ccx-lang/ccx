@@ -235,7 +235,7 @@ extern "C" int64_t number(Parser *p)
     return (int64_t)value;
 }
 
-extern "C" uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
+extern "C" uint64_t c_number(Parser *p, unsigned long_size, int *is_unsigned, int *is_long)
 {
     char *end = p->text + abi::strlen(p->text);
     unsigned base = p->text[0] == '0' ? 8 : 10;
@@ -261,13 +261,23 @@ extern "C" uint64_t c_number(Parser *p, int *is_unsigned, int *is_long)
         s += 2;
     }
     value = digits(s, base, max_u64, p);
-    if (!*is_unsigned && base != 10 &&
-        (value > max_i64 || (!*is_long && value > max_i32 && value <= max_u32)))
+    if (!*is_long && !*is_unsigned && base != 10 && value > max_i32 && value <= max_u32)
         *is_unsigned = 1;
-    if (!*is_unsigned && value > max_i64)
-        abi::fail(p->loc, "signed integer literal is out of range", p->text);
-    if (!*is_long && value > (*is_unsigned ? (uint64_t)max_u32 : (uint64_t)max_i32))
-        *is_long = 1;
+    if (*is_long || value > (*is_unsigned ? (uint64_t)max_u32 : (uint64_t)max_i32)) {
+        uint64_t signed_long_max = long_size == 4 ? (uint64_t)max_i32 : max_i64;
+        uint64_t unsigned_long_max = long_size == 4 ? (uint64_t)max_u32 : max_u64;
+        if (*is_long == 2 || value > (*is_unsigned || base != 10 ? unsigned_long_max : signed_long_max)) {
+            *is_long = 2;
+            signed_long_max = max_i64;
+        } else {
+            *is_long = 1;
+        }
+        if (!*is_unsigned && value > signed_long_max) {
+            if (base == 10)
+                abi::fail(p->loc, "signed integer literal is out of range", p->text);
+            *is_unsigned = 1;
+        }
+    }
     next(p);
     return value;
 }

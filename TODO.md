@@ -2,6 +2,16 @@
 
 macOS ARM64 与 x86-64 的输出及自举已验收。新增语言特性、生成代码优化和调试能力按具体用例安排。
 
+## Windows x86-64
+
+- [x] 支持 LLP64 的 `long` 宽度、整数转换和结构体布局。用 Clang 的 Windows x64 对象对拍布局，在合成的 x86-64 ELF 目标上执行前端回归，验证 IR 和对象拒绝混用不同位宽。
+- [x] 复用 x86-64 指令规则，生成带 Win64 调用约定和栈展开记录的 COFF 对象。用 LLD 验证 COFF 链接，在 Linux x86-64 上用 Clang `ms_abi` 验证双向调用。
+- [x] 内置链接器生成 PE32+ 命令行程序，处理系统 DLL 导入、重定位和栈展开表合并。配置 GitHub Actions 交叉编译产物并交由 Windows x64 runner 执行。
+- [ ] 接入 Windows 文件、路径、时钟及进程运行时。先让 `ccx.types` 的 `size_t`、`uint64_t` 和 `int64_t` 在 LLP64 下仍有 64 位，并对拍宿主接口签名，再于 Windows x64 完成三阶段自举。
+- [ ] 支持外部 COFF 对象的 COMDAT 选择，覆盖 Clang MSVC 目标的字符串常量和关联展开节。
+- [ ] 让前端记录表随模块构建增长，保留递归解析中记录引用的稳定性，补齐缓存接口记录编号及旧种子过渡验证。
+- [ ] 逐项核查 PE/COFF 待分类存活项，补充对象解析边界和重定位测试，将全套原生变异检出率提高到 94% 以上。[存活项登记](tests/native/windows.mutation-baseline)
+
 ## 外部对象互操作与 macOS x86-64
 
 - [x] 以内置链接器接收 Clang 生成的 ARM64 Mach-O 对象，验证双向调用、全局数据、GOT 和常见重定位。

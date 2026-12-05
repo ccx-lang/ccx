@@ -13,6 +13,12 @@ typedef source::Location Location;
 
 export enum {
     NAME_SIZE = 80,
+    COFF_HEADER_SIZE = 20,
+    COFF_SECTION_SIZE = 40,
+    COFF_RELOCATION_SIZE = 10,
+    COFF_SYMBOL_SIZE = 18,
+    COFF_RELOC_OVERFLOW = 0x01000000,
+    COFF_AMD64_ADDR32NB = 3,
     MAX_INSNS = 64,
     MAX_RULES = 128,
     MAX_RULE_STEPS = 8,
@@ -92,7 +98,7 @@ export typedef struct {
     RuleStep steps[MAX_RULE_STEPS];
 } Rule;
 
-export typedef enum { OBJECT_ELF, OBJECT_MACHO } ObjectFormat;
+export typedef enum { OBJECT_ELF, OBJECT_MACHO, OBJECT_COFF } ObjectFormat;
 export enum { DIGEST_SIZE = 32, MAX_ELF_RELOC_KINDS = 24 };
 
 export typedef enum {
@@ -121,8 +127,8 @@ export typedef struct {
     unsigned aggregate_words;
     int aggregate_full, aggregate_stack, return_pointer, normalize_i32, save_scratch, syscall_stack;
     int branch_flags, unaligned_memory;
-    int packed_arguments;
-    unsigned int_align, long_align, ptr_align;
+    int packed_arguments, win64;
+    unsigned int_align, long_align, ptr_align, long_size;
     unsigned char_signed;
     unsigned args[MAX_REG_ARGS], argc;
     unsigned instruction_count, rule_count, syscall_count;
@@ -134,6 +140,7 @@ export typedef struct {
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
     unsigned import_count;
     char imports[MAX_TARGET_IMPORTS][NAME_SIZE];
+    char import_libraries[MAX_TARGET_IMPORTS][NAME_SIZE];
     Instruction instructions[MAX_INSNS];
     Rule rules[MAX_RULES];
 } Target;
@@ -214,6 +221,9 @@ export typedef struct {
     Operation *op;
     unsigned def_capacity, block_capacity, op_capacity;
     size_t offset, size;
+    /* Win64 unwind offsets point to the instruction ends, relative to the function.
+       The save slot itself is relative to RSP after stack allocation. */
+    unsigned frame_size, stack_adjust_end, scratch_save_end, scratch_offset;
     uint64_t abi_shape;
 } Function;
 
@@ -367,6 +377,7 @@ export typedef struct {
     Location loc;
     char name[2 * NAME_SIZE + 3];
     char symbol[NAME_SIZE];
+    char *expected_stderr;
     int selected, expect_exit, exit_status;
 } TestCase;
 

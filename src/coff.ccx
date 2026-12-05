@@ -1,0 +1,234 @@
+module ccx.coff;
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+
+enum {
+    TEXT, WRITABLE, READONLY, ZEROED, UNWIND, RUNTIME_FUNCTIONS, SECTION_COUNT,
+    UNWIND_SIZE = 16, RUNTIME_FUNCTION_SIZE = 12
+};
+
+typedef struct {
+    types::size_t size, raw, relocations;
+    unsigned alignment, count;
+} CoffSection;
+
+static unsigned storage_section(types::Storage storage)
+{
+    return storage == types::DATA ? WRITABLE : storage == types::RODATA ? READONLY : ZEROED;
+}
+
+static void section_header(unsigned char *out, const CoffSection *section, unsigned id)
+{
+    static const char *const names[] = {".text", ".data", ".rdata", ".bss", ".xdata", ".pdata"};
+    static const unsigned flags[] = {0x60000020U, 0xc0000040U, 0x40000040U, 0xc0000080U, 0x40000040U, 0x40000040U};
+    unsigned alignment_code = 1, alignment = section->alignment;
+    while (alignment > 1) {
+        ++alignment_code;
+        alignment >>= 1;
+    }
+    abi::memcpy(out, names[id], abi::strlen(names[id]));
+    abi::put_le(out + 16, section->size, 4);
+    abi::put_le(out + 20, section->raw, 4);
+    abi::put_le(out + 24, section->relocations, 4);
+    abi::put_le(out + 32, section->count > 65535 ? 65535 : section->count, 2);
+    abi::put_le(out + 36, flags[id] | (alignment_code << 20) | (section->count > 65535 ? types::COFF_RELOC_OVERFLOW : 0), 4);
+}
+
+static void relocation(unsigned char *out, types::size_t offset, unsigned symbol, unsigned kind)
+{
+    abi::put_le(out, offset, 4);
+    abi::put_le(out + 4, symbol, 4);
+    abi::put_le(out + 8, kind, 2);
+}
+
+static void symbol(unsigned char *out, char *strings, types::size_t *cursor, const char *name,
+                   types::size_t value, unsigned section, unsigned type, int internal)
+{
+    types::size_t length = abi::strlen(name);
+    if (length > 8) {
+        abi::put_le(out + 4, *cursor, 4);
+        abi::memcpy(strings + *cursor, name, length + 1);
+        *cursor += length + 1;
+    } else {
+        abi::memcpy(out, name, length);
+    }
+    abi::put_le(out + 8, value, 4);
+    abi::put_le(out + 12, section, 2);
+    abi::put_le(out + 14, type, 2);
+    out[16] = internal ? 3 : 2;
+}
+
+/* RtlVirtualUnwind reverses the prologue, so the later register save precedes the
+   stack allocation. Each slot takes two bytes, including continuation slots. */
+static void unwind(unsigned char *out, const types::Function *f, unsigned scratch)
+{
+    unsigned slots = 0;
+    if (f->scratch_save_end > 255 || f->stack_adjust_end > 255)
+        abi::fail(f->loc, "Win64 unwind prologue exceeds 255 bytes", f->name);
+    out[0] = 1;
+    out[1] = (unsigned char)f->scratch_save_end;
+    out[4] = (unsigned char)f->scratch_save_end;
+    if (f->scratch_offset / 8 <= 65535) {
+        out[5] = (unsigned char)((scratch << 4) | 4); /* UWOP_SAVE_NONVOL */
+        abi::put_le(out + 6, f->scratch_offset / 8, 2);
+        slots = 2;
+    } else {
+        out[5] = (unsigned char)((scratch << 4) | 5); /* UWOP_SAVE_NONVOL_FAR */
+        abi::put_le(out + 6, f->scratch_offset, 4);
+        slots = 3;
+    }
+    unsigned char *alloc = out + 4 + slots * 2;
+    alloc[0] = (unsigned char)f->stack_adjust_end;
+    if (f->frame_size <= 128) {
+        alloc[1] = (unsigned char)(((f->frame_size / 8 - 1) << 4) | 2); /* UWOP_ALLOC_SMALL */
+        ++slots;
+    } else if (f->frame_size / 8 <= 65535) {
+        alloc[1] = 1; /* UWOP_ALLOC_LARGE, scaled size */
+        abi::put_le(alloc + 2, f->frame_size / 8, 2);
+        slots += 2;
+    } else {
+        alloc[1] = 0x11; /* UWOP_ALLOC_LARGE, full size */
+        abi::put_le(alloc + 2, f->frame_size, 4);
+        slots += 3;
+    }
+    out[2] = (unsigned char)slots;
+}
+
+extern "C" unsigned char *coff_object(const types::Target *target, const types::Module *module,
+                                      const types::Code *code, types::size_t *size)
+{
+    CoffSection sections[SECTION_COUNT] = {0};
+    unsigned functions[types::MAX_FUNCS] = {0}, globals[types::MAX_GLOBALS] = {0};
+    types::size_t size_strings = 4, cursor = 4, next = types::COFF_HEADER_SIZE + SECTION_COUNT * types::COFF_SECTION_SIZE;
+    unsigned i, count = 1, defined = 0, record = 0;
+    sections[TEXT].size = code->size;
+    sections[TEXT].alignment = target->text_align;
+    sections[TEXT].count = code->fix_count;
+    for (i = 0; i < types::STORAGE_COUNT; ++i) {
+        CoffSection *section = &sections[storage_section((types::Storage)i)];
+        section->size = code->data[i].size;
+        section->alignment = code->data[i].alignment;
+    }
+    for (i = 0; i < code->fix_count; ++i) {
+        const types::Fixup *fix = &code->fixups[i];
+        if (fix->kind == types::FIX_OBJECT)
+            globals[fix->target] = 1;
+        else
+            functions[fix->target] = 1;
+    }
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        ++sections[storage_section(fix->storage)].count;
+        if (fix->function)
+            functions[fix->target] = 1;
+        else
+            globals[fix->target] = 1;
+    }
+    for (i = 0; i < module->count; ++i) {
+        const types::Function *f = &module->functions[i];
+        if (!f->declared)
+            ++defined;
+        if (!f->declared || functions[i]) {
+            functions[i] = ++count;
+            if (abi::strlen(f->name) > 8)
+                size_strings += abi::strlen(f->name) + 1;
+        }
+    }
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        if (!g->declared || globals[i]) {
+            globals[i] = ++count;
+            if (abi::strlen(g->name) > 8)
+                size_strings += abi::strlen(g->name) + 1;
+        }
+    }
+    sections[UNWIND].size = defined * UNWIND_SIZE;
+    sections[UNWIND].alignment = 4;
+    sections[RUNTIME_FUNCTIONS].size = defined * RUNTIME_FUNCTION_SIZE;
+    sections[RUNTIME_FUNCTIONS].alignment = 4;
+    sections[RUNTIME_FUNCTIONS].count = defined * 3;
+    for (i = 0; i < SECTION_COUNT; ++i) {
+        CoffSection *section = &sections[i];
+        if (section->size && i != ZEROED) {
+            next = (next + 3) & ~(types::size_t)3;
+            section->raw = next;
+            next += section->size;
+        }
+    }
+    for (i = 0; i < SECTION_COUNT; ++i) {
+        CoffSection *section = &sections[i];
+        if (section->count) {
+            section->relocations = next;
+            next += (section->count + (section->count > 65535)) * types::COFF_RELOCATION_SIZE;
+        }
+    }
+    *size = next + count * types::COFF_SYMBOL_SIZE + size_strings;
+    unsigned char *image = abi::host_resize(0, *size), *symbols = image + next;
+    char *strings = (char *)(symbols + count * types::COFF_SYMBOL_SIZE);
+    abi::memset(image, 0, *size);
+    abi::put_le(image, target->machine, 2);
+    abi::put_le(image + 2, SECTION_COUNT, 2);
+    abi::put_le(image + 8, next, 4);
+    abi::put_le(image + 12, count, 4);
+    abi::put_le((unsigned char *)strings, size_strings, 4);
+    for (i = 0; i < SECTION_COUNT; ++i) {
+        CoffSection *section = &sections[i];
+        section_header(image + types::COFF_HEADER_SIZE + i * types::COFF_SECTION_SIZE, section, i);
+        if (section->count > 65535) {
+            /* The extended count includes this leading sentinel record. */
+            relocation(image + section->relocations, section->count + 1, 0, 0);
+            section->relocations += types::COFF_RELOCATION_SIZE;
+        }
+    }
+    if (code->size)
+        abi::memcpy(image + sections[TEXT].raw, code->bytes, code->size);
+    for (i = 0; i < types::BSS; ++i)
+        if (code->data[i].size)
+            abi::memcpy(image + sections[storage_section((types::Storage)i)].raw, code->data[i].bytes, code->data[i].size);
+
+    symbol(symbols, strings, &cursor, ".xdata", 0, UNWIND + 1, 0, 1);
+    for (i = 0; i < module->count; ++i) {
+        const types::Function *f = &module->functions[i];
+        unsigned id = functions[i] - 1;
+        if (functions[i])
+            symbol(symbols + id * types::COFF_SYMBOL_SIZE, strings, &cursor, f->name, f->declared ? 0 : f->offset,
+                   f->declared ? 0 : TEXT + 1, 0x20, f->internal && !f->declared);
+        if (!f->declared) {
+            unsigned offset = record * RUNTIME_FUNCTION_SIZE;
+            unsigned char *data = image + sections[RUNTIME_FUNCTIONS].raw + offset;
+            unsigned char *relocs = image + sections[RUNTIME_FUNCTIONS].relocations + record * 3 * types::COFF_RELOCATION_SIZE;
+            unwind(image + sections[UNWIND].raw + record * UNWIND_SIZE, f, target->scratch[2]);
+            abi::put_le(data + 4, f->size, 4);
+            abi::put_le(data + 8, record * UNWIND_SIZE, 4);
+            relocation(relocs, offset, id, types::COFF_AMD64_ADDR32NB);
+            relocation(relocs + types::COFF_RELOCATION_SIZE, offset + 4, id, types::COFF_AMD64_ADDR32NB);
+            relocation(relocs + 2 * types::COFF_RELOCATION_SIZE, offset + 8, 0, types::COFF_AMD64_ADDR32NB);
+            ++record;
+        }
+    }
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        if (globals[i])
+            symbol(symbols + (globals[i] - 1) * types::COFF_SYMBOL_SIZE, strings, &cursor, g->name, g->declared ? 0 : g->offset,
+                   g->declared ? 0 : storage_section(g->storage) + 1, 0, g->internal && !g->declared);
+    }
+    for (i = 0; i < code->fix_count; ++i) {
+        const types::Fixup *fix = &code->fixups[i];
+        unsigned call = fix->kind == types::FIX_CALL;
+        unsigned id = fix->kind == types::FIX_OBJECT ? globals[fix->target] : functions[fix->target];
+        relocation(image + sections[TEXT].relocations + i * types::COFF_RELOCATION_SIZE,
+                   fix->offset + (call ? target->call_field : target->address_field), id - 1,
+                   call ? target->call_reloc : target->addr_hi_reloc);
+    }
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        CoffSection *section = &sections[storage_section(fix->storage)];
+        unsigned id = fix->function ? functions[fix->target] : globals[fix->target];
+        abi::put_le(image + section->raw + fix->offset, (types::uint64_t)fix->addend, 8);
+        relocation(image + section->relocations, fix->offset, id - 1, target->absolute_reloc);
+        section->relocations += types::COFF_RELOCATION_SIZE;
+    }
+    return image;
+}

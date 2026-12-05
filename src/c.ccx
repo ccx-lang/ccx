@@ -4,7 +4,7 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-enum { C_TYPES = 1024, C_RECORDS = 128, C_MEMBERS = 64, C_LOCALS = 512 };
+enum { C_TYPES = 1024, C_RECORDS = 160, C_MEMBERS = 64, C_LOCALS = 512 };
 /* Parser recursion depth for one full expression and for nested statements. */
 enum { NESTING_LIMIT = 256 };
 typedef enum {
@@ -347,6 +347,13 @@ static CType scalar(Frontend *c, CKind kind)
     return intern(c, kind, 0, 0);
 }
 
+static CType pointer_integer(Frontend *c, int is_unsigned)
+{
+    if (c->target->long_size == 4)
+        return scalar(c, is_unsigned ? C_ULLONG : C_LLONG);
+    return scalar(c, is_unsigned ? C_ULONG : C_LONG);
+}
+
 static CKind kind(Frontend *c, CType type)
 {
     return c->types[type].kind;
@@ -393,7 +400,8 @@ static types::Type lower_type(Frontend *c, CType type, source::Location loc)
     switch (kind(c, type)) {
     case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL:
     case C_SHORT: case C_USHORT: return types::I32;
-    case C_LONG: case C_ULONG: case C_LLONG: case C_ULLONG: return types::I64;
+    case C_LONG: case C_ULONG: return c->target->long_size == 4 ? types::I32 : types::I64;
+    case C_LLONG: case C_ULLONG: return types::I64;
     case C_POINTER: case C_FUNCTION: return types::PTR;
     case C_VOID: return types::VOID;
     case C_RECORD: case C_ARRAY: abi::fail(loc, "aggregate parameter or return is not supported", 0);
@@ -419,7 +427,8 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
     case C_CHAR: case C_SCHAR: case C_UCHAR: case C_BOOL: *alignment = 1; return 1;
     case C_SHORT: case C_USHORT: *alignment = 2; return 2;
     case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
-    case C_LONG: case C_ULONG: case C_LLONG: case C_ULLONG: *alignment = target->long_align; return 8;
+    case C_LONG: case C_ULONG: *alignment = target->long_align; return target->long_size;
+    case C_LLONG: case C_ULLONG: *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
     case C_POINTER: *alignment = target->ptr_align; return 8;
     case C_ARRAY: {
         unsigned extent = c->types[type].extent;
@@ -1664,12 +1673,13 @@ static Expr integer_literal(Frontend *c)
     types::Parser *p = c->p;
     source::Location loc = p->loc;
     int uns, wide;
-    types::uint64_t bits = abi::c_number(p, &uns, &wide);
+    types::uint64_t bits = abi::c_number(p, c->target->long_size, &uns, &wide);
     CKind k = wide == 2 ? (uns ? C_ULLONG : C_LLONG)
             : wide ? (uns ? C_ULONG : C_LONG) : (uns ? C_UINT : C_INT);
-    types::int64_t n = !wide && bits > 2147483647 ? (types::int64_t)bits - 4294967296L
-                                        : signed_bits(bits);
-    return rvalue(scalar(c, k), integer(loc, n));
+    CType type = scalar(c, k);
+    types::int64_t n = lower_type(c, type, loc) == types::I32 && bits > 2147483647
+                   ? (types::int64_t)bits - 4294967296L : signed_bits(bits);
+    return rvalue(type, integer(loc, n));
 }
 
 enum {
@@ -1696,7 +1706,8 @@ static int precedence(const char *op)
 static types::uint64_t constant_bits(Frontend *c, Expr e)
 {
     types::uint64_t n = (types::uint64_t)e.value.integer;
-    return kind(c, e.type) == C_UINT ? n & 4294967295U : n;
+    CKind k = kind(c, e.type);
+    return k == C_UINT || (k == C_ULONG && c->target->long_size == 4) ? n & 4294967295U : n;
 }
 
 static Expr constant_result(Frontend *c, CType type, types::uint64_t bits, source::Location loc)
@@ -1781,7 +1792,7 @@ static Expr size_of(Frontend *c, source::Location loc)
     CType t = type_parenthesis(c) ? parenthesized_type(c, loc) : unevaluated_type(c, loc);
     unsigned alignment, size;
     size = layout(c, t, &alignment, loc);
-    return rvalue(scalar(c, C_ULONG), integer(loc, size));
+    return rvalue(pointer_integer(c, 1), integer(loc, size));
 }
 
 static Expr alignment_of(Frontend *c, source::Location loc)
@@ -1789,7 +1800,7 @@ static Expr alignment_of(Frontend *c, source::Location loc)
     CType type = parenthesized_type(c, loc);
     unsigned alignment;
     layout(c, type, &alignment, loc);
-    return rvalue(scalar(c, C_ULONG), integer(loc, alignment));
+    return rvalue(pointer_integer(c, 1), integer(loc, alignment));
 }
 
 static Expr offset_of(Frontend *c, source::Location loc)
@@ -1833,7 +1844,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
             break;
     }
     abi::expect(p, ")");
-    return rvalue(scalar(c, C_ULONG), integer(loc, offset));
+    return rvalue(pointer_integer(c, 1), integer(loc, offset));
 }
 
 /* An operand skipped by &&, || or ?: must still be a constant expression, but is not evaluated. */
@@ -2284,7 +2295,7 @@ static Expr source_compute(Frontend *c, types::Kind kind, const char *name, CTyp
 static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, int subscript,
                                source::Location loc)
 {
-    CType wide = scalar(c, C_LONG);
+    CType wide = pointer_integer(c, 0);
     types::Value address, index;
     unsigned align, size, operations;
     base = decay(c, base);
@@ -2330,7 +2341,7 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
     if (from == C_POINTER && to == C_POINTER)
         return rvalue(dest, load(c, source, loc));
     if (from == C_POINTER && integer_type(c, dest)) {
-        CType wide = scalar(c, C_ULONG);
+        CType wide = pointer_integer(c, 1);
         v = load(c, source, loc);
         op = c->append(loc, types::CAST);
         abi::strcpy(op->name, "ptrtoint");
@@ -2338,7 +2349,7 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
         op->args[0] = v;
         source = rvalue(wide, c->result(op, types::I64));
     } else if (to == C_POINTER && integer_type(c, source.type)) {
-        v = convert(c, source, scalar(c, C_ULONG), loc);
+        v = convert(c, source, pointer_integer(c, 1), loc);
         op = c->append(loc, types::CAST);
         abi::strcpy(op->name, "inttoptr");
         op->type = types::PTR;
@@ -2440,11 +2451,11 @@ static CType promoted(Frontend *c, CType a, CType b)
     if (x == C_ULLONG || y == C_ULLONG)
         return scalar(c, C_ULLONG);
     if (x == C_LLONG || y == C_LLONG)
-        return scalar(c, x == C_ULONG || y == C_ULONG ? C_ULLONG : C_LLONG);
+        return scalar(c, c->target->long_size != 4 && (x == C_ULONG || y == C_ULONG) ? C_ULLONG : C_LLONG);
     if (x == C_ULONG || y == C_ULONG)
         return scalar(c, C_ULONG);
     if (x == C_LONG || y == C_LONG)
-        return scalar(c, C_LONG);
+        return scalar(c, c->target->long_size == 4 && (x == C_UINT || y == C_UINT) ? C_ULONG : C_LONG);
     return scalar(c, x == C_UINT || y == C_UINT ? C_UINT : C_INT);
 }
 
@@ -2460,7 +2471,7 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     if (*symbol == '-' && kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER) {
         CType lt = qualification(c, pointed(c, left.type, loc), 0);
         CType rt = qualification(c, pointed(c, right.type, loc), 0);
-        CType wide = scalar(c, C_LONG);
+        CType wide = pointer_integer(c, 0);
         unsigned align, bytes = layout(c, lt, &align, loc);
         Expr distance;
         if (lt != rt)
@@ -2699,7 +2710,7 @@ static Expr conditional(Frontend *c)
 
 static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, source::Location loc)
 {
-    CType byte = scalar(c, C_UCHAR), wide = scalar(c, C_ULONG);
+    CType byte = scalar(c, C_UCHAR), wide = pointer_integer(c, 1);
     unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
     Expr offset, next_offset, test, from, to;
     jump_value(c, loop, integer(loc, 0), loc);
@@ -4171,6 +4182,7 @@ static void test_definition(Frontend *c)
     types::TestCase *test;
     unsigned i, id;
     int expect_exit = 0, exit_status = 0;
+    char *expected_stderr = 0;
     const char *start = p->token_start;
     const char *line = start - (loc.column - 1);
     for (; line != start; ++line)
@@ -4194,6 +4206,19 @@ static void test_definition(Frontend *c)
             abi::fail(at, "test exit status must be from 0 to 255", 0);
         expect_exit = 1;
         exit_status = (int)status;
+        if (abi::take(p, ",")) {
+            unsigned size;
+            at = p->loc;
+            abi::name(p, option);
+            if (abi::strcmp(option, "stderr"))
+                abi::fail(at, "unknown test option", option);
+            abi::expect(p, "=");
+            if (abi::strcmp(p->text, "\""))
+                abi::fail(p->loc, "expected a stderr string literal", 0);
+            expected_stderr = (char *)string_bytes(p, &size);
+            if (size <= 1 || abi::strlen(expected_stderr) != size - 1)
+                abi::fail(at, "expected stderr must be nonempty and contain no NUL bytes", 0);
+        }
         if (p->loc.line != loc.line)
             abi::fail(loc, "#test must occupy its own line", 0);
         abi::expect(p, "]");
@@ -4211,6 +4236,7 @@ static void test_definition(Frontend *c)
         skip_method_body(c, test_name);
         if (c->host_c)
             host_edit(c, start, p->token_start);
+        abi::host_resize(expected_stderr, 0);
         return;
     }
     abi::strcpy(full, c->unit->name);
@@ -4228,6 +4254,7 @@ static void test_definition(Frontend *c)
     abi::strcat(test->symbol, suffix);
     test->expect_exit = expect_exit;
     test->exit_status = exit_status;
+    test->expected_stderr = expected_stderr;
     abi::memset(&decl, 0, sizeof decl);
     decl.type.result = scalar(c, C_VOID);
     id = (unsigned)add_function(c, loc, test->symbol, &decl.type);

@@ -145,6 +145,15 @@ static int run_test_command(int argc, char **argv)
     return abi::build_tests(argv[2], &target, &module, &code, &options);
 }
 
+static const char *input_mode(const char *input)
+{
+    types::size_t len = abi::strlen(input);
+    if ((len >= 2 && !abi::strcmp(input + len - 2, ".o")) ||
+        (len >= 4 && !abi::strcmp(input + len - 4, ".obj")))
+        return "obj";
+    return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
+}
+
 int main(int argc, char **argv)
 {
     const char *target_path = 0, *target_id = 0, *out = 0, *input, *coverage_map = 0;
@@ -225,14 +234,8 @@ int main(int argc, char **argv)
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
         abi::fail(loc, "unsupported output format", format);
     input = inputs[0];
-    if (!mode) {
-        types::size_t len = abi::strlen(input);
-        mode = "ir";
-        if (len >= 2 && !abi::strcmp(input + len - 2, ".o"))
-            mode = "obj";
-        else if (len >= 2 && !abi::strcmp(input + len - 2, ".c"))
-            mode = "c";
-    }
+    if (!mode)
+        mode = input_mode(input);
     if (coverage_map && (!exe || abi::strcmp(mode, "c")))
         abi::fail(loc, "coverage requires C executable output", 0);
     if (coverage_map && abi::path_alias(coverage_map, out))
@@ -283,8 +286,9 @@ int main(int argc, char **argv)
         abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);
     } else if (emit_ir) {
         abi::ir_write(out, &module);
-    } else if (exe && target.format == types::OBJECT_MACHO) {
+    } else if (exe && target.format != types::OBJECT_ELF) {
         types::ObjectImage object = {input, 0, 0};
+        abi::pe_check_main(&target, &module);
         abi::compile(&code, &module, &target, 0, 1);
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
         abi::code_reset(&code);

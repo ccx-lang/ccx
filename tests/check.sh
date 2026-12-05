@@ -447,6 +447,29 @@ IR
 bytes=$(od -An -tx1 -v "$tmp/constant.bin" | tr -d '[:space:]')
 test "$bytes" = 1305a00267800000
 
+# Change C data sizes while keeping the Linux x86-64 instructions and object format.
+sed 's/^layout 4 8 8;$/layout 4 4 8;/' targets/x86-64-linux-lp64.target > "$tmp/x86_layout.target"
+sed '/^layout /a\
+layout.long 4;
+' "$tmp/x86_layout.target" > "$tmp/x86_llp64.target"
+"$ccx" --target-file="$tmp/x86_llp64.target" --emit=ir tests/llp64.c -o "$tmp/x86_llp64.ir"
+"$ccx" --target-file="$tmp/x86_llp64.target" --emit=obj "$tmp/x86_llp64.ir" -o "$tmp/x86_llp64.o"
+"$ccx" --target-file="$tmp/x86_llp64.target" --emit=exe "$tmp/x86_llp64.o" -o "$tmp/x86_llp64"
+for kind in ir o; do
+    if "$ccx" --target-file="$tmp/x86_layout.target" --emit=exe "$tmp/x86_llp64.$kind" \
+        -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Eq 'IR data layout does not match target|object target profile does not match' "$tmp/error"
+done
+for edit in 's/layout.long 4;/layout.long 5;/' 's/layout 4 4 8;/layout 4 8 8;/'; do
+    sed "$edit" "$tmp/x86_llp64.target" > "$tmp/bad_long.target"
+    if "$ccx" target check "$tmp/bad_long.target" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'invalid long size or alignment in data layout' "$tmp/error"
+done
+
 # A synthetic ISA uses the same compiler with a standalone descriptor.
 test_isa=tests/targets/test-isa.target
 "$ccx" target check "$test_isa"
@@ -1482,7 +1505,7 @@ for machine in aarch64 x86_64; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then
-            for fixture in base5_memory base5_widths base13_memory base13_widths; do
+            for fixture in base5_memory base5_widths base13_memory base13_widths llp64; do
                 run_target "$tmp/x86_$fixture"
             done
         fi

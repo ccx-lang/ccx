@@ -18,7 +18,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
-             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "elf", "macho", "object", "c", "build"))
+             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "elf", "macho", "coff", "pe", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
@@ -116,35 +116,39 @@ def record_layouts(clang, objcopy, compilers, report, env):
     impl_manifest = directory / "impl-build.ccx"
     impl_manifest.write_text("target targets/riscv64-linux-lp64.target\n"
                              f"module test.record_layout {impl}\n")
+    lp64_target = ROOT / "targets" / "x86-64-linux-lp64.target"
     profiles = (
-        ("riscv64-linux-lp64", "riscv64-linux-gnu", ["-march=rv64im", "-mabi=lp64"]),
-        ("aarch64-linux-lp64", "aarch64-linux-gnu", []),
-        ("x86-64-linux-lp64", "x86_64-linux-gnu", []),
+        (ROOT / "targets/riscv64-linux-lp64.target", "riscv64-linux-gnu", ["-march=rv64im", "-mabi=lp64"], ".rodata"),
+        (ROOT / "targets/aarch64-linux-lp64.target", "aarch64-linux-gnu", [], ".rodata"),
+        (lp64_target, "x86_64-linux-gnu", [], ".rodata"),
+        (ROOT / "targets/x86-64-windows-llp64.target", "x86_64-pc-windows-msvc", [], ".rdata"),
     )
 
-    def read_values(object_file):
+    def read_values(object_file, section):
         data_file = object_file.with_suffix(".bin")
-        command([objcopy, "-O", "binary", "--only-section=.rodata", object_file, data_file], log)
+        command([objcopy, f"--dump-section={section}={data_file}", object_file, os.devnull], log)
         data = data_file.read_bytes()
         if not data or len(data) % 4:
             raise GateError(f"invalid record layout data in {object_file}. See {log}")
         return tuple(value for (value,) in struct.iter_unpack("<I", data))
 
-    for profile, triple, flags in profiles:
+    for target, triple, flags, section in profiles:
+        profile = target.stem
+        target_option = f"--target-file={target}"
         reference = directory / f"{profile}-clang.o"
         command([clang, f"--target={triple}", *flags, "-std=c11", "-Wall", "-Wextra", "-Werror",
                  "-ffreestanding", "-fno-data-sections", "-c", c_source, "-o", reference], log)
-        expected = read_values(reference)
+        expected = read_values(reference, section)
         for name, compiler in compilers:
             variants = (
-                ("c", [compiler, f"--target={profile}", "--emit=obj", c_source]),
-                ("method", [compiler, "build", manifest, f"--target-file=targets/{profile}.target", "--emit=obj"]),
-                ("impl", [compiler, "build", impl_manifest, f"--target-file=targets/{profile}.target", "--emit=obj"]),
+                ("c", [compiler, target_option, "--emit=obj", c_source]),
+                ("method", [compiler, "build", manifest, target_option, "--emit=obj"]),
+                ("impl", [compiler, "build", impl_manifest, target_option, "--emit=obj"]),
             )
             for mode, args in variants:
                 object_file = directory / f"{profile}-{name}-{mode}.o"
                 command([*args, "-o", object_file], log, env)
-                result = read_values(object_file)
+                result = read_values(object_file, section)
                 if len(result) != len(expected):
                     raise GateError(f"{profile} {name} {mode} record layout length differs from Clang. See {log}")
                 for index, (actual, reference_value) in enumerate(zip(result, expected), start=1):
@@ -158,7 +162,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
             if legacy_object.read_bytes() != impl_object.read_bytes():
                 raise GateError(f"{profile} {name} method objects differ between syntax forms. See {log}")
             with log.open("a") as record:
-                record.write(f"PASS {profile} {name}: method declarations and impl yield identical ELF objects\n")
+                record.write(f"PASS {profile} {name}: method declarations and impl yield identical objects\n")
 
 
 def host_impl(clang, compiler, report, env):
@@ -966,6 +970,7 @@ def run(args, report):
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "%p.profraw")}
     env["CCX_MACHO_CLANG"] = clang
     env["CCX_TEST_CLANG"] = clang
+    env["CCX_COFF_READOBJ"] = executable("llvm-readobj", args.llvm_bin)
     if runner:
         env["QEMU_RISCV64"] = runner[0]
     if args.aarch64_runner:
@@ -988,6 +993,8 @@ def run(args, report):
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
+    command(["sh", "tests/coff.sh", cli], report / "coff.log", env)
+    command(["sh", "tests/pe.sh", cli], report / "pe.log", env)
     command(["sh", "tests/optimize.sh", cli], report / "optimize.log", env)
     command(["sh", "tests/native_test.sh", cli], report / "native-test.log", env)
     native = report / "reference"
@@ -1008,6 +1015,8 @@ def run(args, report):
         command(["sh", "tests/macho.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)
+        command(["sh", "tests/coff.sh", candidate], log, env)
+        command(["sh", "tests/pe.sh", candidate], log, env)
         command(["sh", "tests/optimize.sh", candidate], log, env)
         command(["sh", "tests/native_test.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
