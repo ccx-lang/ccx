@@ -67,15 +67,18 @@ static int set_optimization(const char *option, types::Optimization *strategy, i
 static int run_test_command(int argc, char **argv)
 {
     const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
-                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--timeout-ms=N]";
+                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--timeout-ms=N] "
+                         "[--timeout-multiplier=K]";
     const source::Location loc = {0};
     types::TestOptions options = {0};
-    int i, timeout_seen = 0, score_seen = 0;
+    int i, timeout_seen = 0, score_seen = 0, multiplier_seen = 0;
     /* Exit 1 means that a test failed or the mutation score is too low. Usage, compilation and
        harness errors use 2, including the diagnostics that end the command through fail(). */
     abi::host_failure_status(2);
     options.environment = argv + argc + 1;
     options.timeout_ms = 10000;
+    /* Mutant runs of a test get this multiple of its baseline duration, see build.ccx. */
+    options.timeout_multiplier = 10;
     if (argc < 3)
         abi::fail(loc, "usage", usage);
     for (i = 3; i < argc; ++i) {
@@ -110,11 +113,18 @@ static int run_test_command(int argc, char **argv)
             if (!options.timeout_ms || parser.text[0])
                 abi::fail(loc, "invalid test timeout", arg);
             timeout_seen = 1;
+        } else if (!multiplier_seen && !abi::strncmp(arg, "--timeout-multiplier=", 21) && arg[21]) {
+            types::Parser parser;
+            abi::parser_init(&parser, "<timeout multiplier>", arg + 21);
+            options.timeout_multiplier = abi::bounded(&parser, 1000);
+            if (parser.text[0])
+                abi::fail(loc, "invalid timeout multiplier", arg);
+            multiplier_seen = 1;
         } else {
             abi::fail(loc, "unsupported or duplicate test option", arg);
         }
     }
-    if ((score_seen || options.batch_size) && (!options.mutate || options.list))
+    if ((score_seen || multiplier_seen || options.batch_size) && (!options.mutate || options.list))
         abi::fail(loc, "mutation controls require --mutate execution", 0);
     return abi::build_tests(argv[2], &target, &module, &code, &options);
 }

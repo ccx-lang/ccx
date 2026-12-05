@@ -66,6 +66,10 @@ expect_status 2 tests/native/bytes.build --list --filter=compar
 expect_text "no tests match the filter: compar"
 expect_status 2 tests/native/bytes.build --list --unknown-option
 expect_text "unsupported or duplicate test option"
+expect_status 2 tests/native/bytes.build --timeout-multiplier=2
+expect_text "mutation controls require --mutate execution"
+expect_status 2 tests/native/bytes.build --mutate --timeout-multiplier=1001
+expect_text "integer outside permitted range"
 if [ "$runnable" = 0 ]; then
     exit 0
 fi
@@ -222,11 +226,9 @@ case "$result" in
 esac
 [ "$(survivors "$result")" = "$(printf '%s\n' 'code_data lt.u -> lt-or-equal' 'code_data lt.u -> lt-or-equal')" ] ||
     fail "data layout survivors"
-# One mutant turns the byte loop of put_le into an endless loop; a shorter time limit ends it sooner.
-result=$(run_tests tests/native/encoding.build --mutate --timeout-ms=5000 --min-mutation-score=95) ||
-    fail "encoding mutants"
+result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 11"*"Mutation score: 95% (331 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 11"*"Mutation score: 95% (330 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -251,7 +253,9 @@ ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
-    ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 0 by .*\(timeout\)$'
+    ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
+# The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
+reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -274,6 +278,14 @@ export void say(const char *text, unsigned long size)
 {
     __ccx_syscall6(1, (long)text, (long)size, 0, 0, 0, linux::SYS_WRITE);
 }
+
+export void pause(long milliseconds)
+{
+    long time[2];
+    time[0] = milliseconds / 1000;
+    time[1] = milliseconds % 1000 * 1000000;
+    __ccx_syscall6((long)time, 0, 0, 0, 0, 0, linux::SYS_NANOSLEEP);
+}
 SOURCE
 cat > "$work/process_macos.ccx" <<'SOURCE'
 module tests.process_macos;
@@ -289,6 +301,17 @@ export void leave(int status)
 export void say(const char *text, unsigned long size)
 {
     write(1, text, size);
+}
+
+typedef struct { long seconds; long nanoseconds; } Time;
+extern "C" int nanosleep(const Time *request, Time *remaining);
+
+export void pause(long milliseconds)
+{
+    Time time;
+    time.seconds = milliseconds / 1000;
+    time.nanoseconds = milliseconds % 1000 * 1000000;
+    nanosleep(&time, 0);
 }
 SOURCE
 cat > "$work/suite.ccx" <<'SOURCE'
@@ -443,6 +466,63 @@ void mutant_crashes(void) {
 void mutant_exits(void) {
     assert(limited(9) == 9);
 }
+
+/* The mutant sleeps 400 ms: longer than its derived time limit, shorter than the confirming run. */
+static long slow_delay(long base) {
+    return base * 400;
+}
+
+#test
+#mutate[slow_delay, arithmetic]
+void slow_mutant_survives(void) {
+    process::pause(slow_delay(0));
+}
+
+/* Each test kills the mutant `a + b` -> `a - b` only when b is not 0. */
+static int mix(int a, int b) {
+    int sum = a + b;
+    return sum * 3;
+}
+
+#test
+#mutate[mix, arithmetic]
+void first_checks_product(void) {
+    assert(mix(2, 0) == 6);
+}
+
+#test
+#mutate[mix, arithmetic]
+void second_checks_sum(void) {
+    assert(mix(2, 1) == 9);
+}
+
+static int doubling(int rounds) {
+    int i, total = 1;
+    for (i = 0; i < rounds; i = i + 1)
+        total = total * 2;
+    return total;
+}
+
+static int step(int value) {
+    return value * 2 + 1;
+}
+
+static int keep_low(int rounds, int value) {
+    int i;
+    for (i = 0; i < rounds; i = i + 1)
+        value = value & 0;
+    return value & 0;
+}
+
+#test
+#mutate[doubling, constant]
+#mutate[step, constant]
+#mutate[keep_low, bitwise]
+void skips_identities_in_loops(void) {
+    assert(doubling(3) == 8);
+    assert(step(1) == 3);
+    assert(keep_low(0, 5) == 0);
+}
 SOURCE
 cat > "$work/suite.build" <<MANIFEST
 module tests.runner $work/suite.ccx
@@ -544,14 +624,53 @@ SCRIPT
         fail "a test outlived the terminated ccx test"
     fi
 
-    # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash.
-    expect_run 0 "$work/suite.build" --mutate --timeout-ms=2000 --min-mutation-score=100 \
+    # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash. The
+    # hang ends after the time limit derived from its baseline run and one confirming run with four
+    # times that limit, long before --timeout-ms.
+    expect_run 0 "$work/suite.build" --mutate --timeout-ms=60000 --min-mutation-score=100 \
         --filter='tests.runner::mutant_*'
     expect_text "by tests.runner::mutant_hangs (timeout)"
     expect_text "by tests.runner::mutant_crashes (signal "
     expect_text "by tests.runner::mutant_exits (exit 1)"
     expect_text "Mutation score: 100% (3 killed, 0 survived, 0 uncovered, 0 errors)"
+    report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    hang=$(sed -n 's/.* by tests\.runner::mutant_hangs (timeout) \[\([0-9]*\) ms\]$/\1/p' "$report/mutation.log")
+    [ -n "$hang" ] && [ "$hang" -lt 10000 ] || fail "the hanging mutant took ${hang:-an unknown number of} ms"
+    grep -q '^Mutant timeout: 10 times the baseline run, at least 200 ms, retried with 4 times that$' \
+        "$report/mutation.log" || fail "mutation.log lacks the derived time limit"
+    grep -q '^Time: .*; 1 runs retried after the derived timeout, 0 of them finished$' "$report/mutation.log" ||
+        fail "the hanging mutant was not confirmed once"
+
+    # A mutant that is only slower than its derived limit finishes in the confirming run and survives.
+    expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=1 --filter=tests.runner::slow_mutant_survives
+    expect_text "Mutation score: 0% (0 killed, 1 survived, 0 uncovered, 0 errors)"
+    report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    grep -q '^Time: .*; 1 runs retried after the derived timeout, 1 of them finished$' "$report/mutation.log" ||
+        fail "the slow mutant was not retried"
+    # The confirming run keeps its own outcome file; Linux test programs create it exclusively.
+    ls "$report"/result-*-*.retry > /dev/null 2>&1 || fail "the confirming run has no outcome file of its own"
+    # --timeout-ms still bounds the confirming run.
+    expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=1 --timeout-ms=300 \
+        --filter=tests.runner::slow_mutant_survives
+    expect_text "slow_delay mul.wrap.i64 -> add.wrap.i64 by tests.runner::slow_mutant_survives (timeout)"
 fi
+
+# The test that last killed a mutant of a function runs first for the next mutant of that function.
+result=$(run_tests "$work/suite.build" --filter='tests.runner::*_checks_*' --mutate --min-mutation-score=100)
+expect_rows '::mix add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.runner::second_checks_sum ' \
+    '::mix mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.runner::second_checks_sum '
+
+# An operation on a cycle of the control-flow graph never becomes an identity, such as `i + 0`,
+# `total * 1` or `value | 0` in a loop; the same changes outside loops remain.
+result=$(run_tests "$work/suite.build" --filter=tests.runner::skips_identities_in_loops --mutate \
+    --min-mutation-score=100)
+expect_text "Mutation score: 100% (9 killed, 0 survived, 0 uncovered, 0 errors)"
+expect_rows '::doubling add\.wrap\.i32 1 -> add\.wrap\.i32 2 by ' '::doubling mul\.wrap\.i32 2 -> mul\.wrap\.i32 3 by ' \
+    '::doubling mul\.wrap\.i32 2 -> mul\.wrap\.i32 0 by ' '::step mul\.wrap\.i32 2 -> mul\.wrap\.i32 1 by ' \
+    '::step add\.wrap\.i32 1 -> add\.wrap\.i32 0 by ' '::keep_low and\.i32 -> or\.i32 by '
+reject_text 'doubling add.wrap.i32 1 -> add.wrap.i32 0'
+reject_text 'doubling mul.wrap.i32 2 -> mul.wrap.i32 1'
+[ "$(mutation_rows "$result" | grep -c '::keep_low ')" -eq 1 ] || fail "identity in a loop of keep_low"
 
 result=$(run_tests "$work/suite.build" --filter=tests.runner::detects_mutations --mutate)
 case "$result" in
@@ -566,7 +685,7 @@ log=$(cat "$report/mutation.log")
 for line in "Manifest: $work/suite.build" "Target: " "Filter: tests.runner::detects_mutations" \
     "Selected tests: 1 of " "  tests.runner::detects_mutations" \
     "    #mutate[tests.runner::add, arithmetic] at $work/suite.ccx:" \
-    "    #mutate[tests.runner::below, comparison] at " "Mutation batch 1: IDs 1-12 (suite)" \
+    "    #mutate[tests.runner::below, comparison] at " "Mutation batch 1: IDs 1-24 (suite)" \
     "by tests.runner::detects_mutations (assertion at $work/suite.ccx:" "Time: baseline "; do
     case "$log" in
         *"$line"*) ;;
@@ -673,38 +792,31 @@ case "$result" in
 esac
 
 # Support code: SHA-256, the runtime string functions and the file-system-free build-driver logic.
-# Many mutants of these loops never finish, so mutation runs use a short per-test timeout; the
-# million-byte digest test needs longer and runs only without --mutate. The survivors are the
-# equivalent mutants listed in each test module.
-support_timeout=1000
-if [ -n "$runner" ]; then
-    support_timeout=10000
-fi
+# Mutants of these loops that never finish end at the time limit derived from each test's baseline
+# run; the million-byte digest test needs longer and runs only without --mutate. The survivors are
+# the equivalent mutants listed in each test module.
 expect_run 0 tests/native/support/digest.build
 expect_text "PASS tests.digest_volume::hashes_one_million_bytes"
 expect_text "Result: 5 passed, 0 failed, 0 errors"
-expect_run 0 tests/native/support/digest.build --filter='tests.digest::*' --mutate \
-    --timeout-ms="$support_timeout" --min-mutation-score=95
-expect_text "Mutation score: 95% (203 killed, 9 survived, 0 uncovered, 0 errors)"
+expect_run 0 tests/native/support/digest.build --filter='tests.digest::*' --mutate --min-mutation-score=95
+expect_text "Mutation score: 95% (186 killed, 9 survived, 0 uncovered, 0 errors)"
 # The report names every selected operator group, including those outside the default set.
 report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
 grep -Fq "#mutate[module ccx.digest, arithmetic, comparison, bitwise, branch, return, shift, remainder, unary, constant, delete] at tests/native/support/digest.ccx:" \
     "$report/mutation.log" || fail "mutation.log lacks the operator groups of tests.digest"
 
 # The suite links runtime/string.ccx on every target, also where programs normally use libSystem.
-expect_run 0 tests/native/support/strings.build --mutate --timeout-ms="$support_timeout" \
-    --min-mutation-score=98
-expect_text "Mutation score: 98% (90 killed, 1 survived, 0 uncovered, 0 errors)"
+expect_run 0 tests/native/support/strings.build --mutate --min-mutation-score=98
+expect_text "Mutation score: 98% (82 killed, 1 survived, 0 uncovered, 0 errors)"
 expect_rows '^SURVIVED [0-9]+ runtime/bytes\.ccx:[0-9:]+ ccx_runtime_memmove lt\.u -> lt-or-equal$'
 
 # normal_path is private, so its tests select all of src/build.ccx; the rest of the module stays
 # uncovered. Every mutant of the three functions under test is reached, and only the equivalent
 # ones listed in tests/native/support/paths.ccx survive.
-expect_run 0 tests/native/support/paths.build --mutate --timeout-ms="$support_timeout" \
-    --min-mutation-score=5
+expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=5
 expect_text "PASS tests.paths::rejects_coverage_for_other_systems"
 rows=$(mutation_rows "$result" | grep -E ' (ccx\.build::normal_path|path_alias|coverage_begin) ' || true)
-[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 91 ] || fail "path mutants killed"
+[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 86 ] || fail "path mutants killed"
 survivors=$(printf '%s\n' "$rows" | grep -v '^KILLED ' | sed -E 's/^[A-Z]+ [0-9]+ [^ ]+ //')
 [ "$survivors" = "ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 3
 ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 1
@@ -713,19 +825,18 @@ ccx.build::normal_path logical not -> drop logical not
 ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants that survive"
 
 # Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). The two
-# mutation runs are independent and run side by side. Mutants that loop forever end at the
-# timeout, which must also cover the first start of each new test binary (about 0.5 s on a busy
-# macOS host). Survivors that are equivalent or unobservable are listed in each suite. Through an
-# emulator every mutant would pay its start-up, so such hosts only run the tests.
+# mutation runs are independent and run side by side. Mutants that loop forever end at the time
+# limit derived from each test's baseline run. Survivors that are equivalent or unobservable are
+# listed in each suite. Through an emulator every mutant would pay its start-up, so such hosts
+# only run the tests.
 if [ -n "$runner" ]; then
     expect_run 0 tests/native/ir/ir.build
     expect_run 0 tests/native/ir/optimize.build
 else
-    run_tests tests/native/ir/ir.build --mutate --timeout-ms=2000 --min-mutation-score=91 \
-        > "$work/ir.out" 2>&1 &
+    run_tests tests/native/ir/ir.build --mutate --min-mutation-score=91 > "$work/ir.out" 2>&1 &
     ir_job=$!
     optimize_status=0
-    run_tests tests/native/ir/optimize.build --mutate --timeout-ms=2000 --min-mutation-score=90 \
+    run_tests tests/native/ir/optimize.build --mutate --min-mutation-score=90 \
         > "$work/optimize.out" 2>&1 || optimize_status=$?
     ir_status=0
     wait "$ir_job" || ir_status=$?

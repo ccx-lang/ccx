@@ -132,6 +132,62 @@ static int local_address(const types::Function *fn, const types::Value *value, u
     return 0;
 }
 
+/* Whether operation NAME returns its other operand unchanged when operand K is VALUE. */
+static int identity_operand(const char *name, unsigned k, types::int64_t value)
+{
+    if (!abi::strncmp(name, "add.", 4) || !abi::strncmp(name, "or.", 3) || !abi::strncmp(name, "xor.", 4))
+        return value == 0;
+    if (!abi::strncmp(name, "sub.", 4) || !abi::strncmp(name, "shl.", 4) || !abi::strncmp(name, "shr.", 4))
+        return k == 1 && value == 0;
+    if (!abi::strncmp(name, "mul.", 4))
+        return value == 1;
+    if (!abi::strncmp(name, "div.", 4))
+        return k == 1 && value == 1;
+    if (!abi::strncmp(name, "and.", 4))
+        return value == -1;
+    return 0;
+}
+
+/* Mark the operations of FN whose block lies on a cycle of the control-flow graph. A mutant that
+   turns such an operation into an identity, such as `i + 1` -> `i + 0` in a loop counter, mostly
+   keeps the loop from ending and is only killed by a timeout, so it is not generated. */
+static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
+{
+    int next[2 * types::MAX_BLOCKS];
+    unsigned char seen[types::MAX_BLOCKS];
+    unsigned stack[types::MAX_BLOCKS];
+    unsigned b, e, o, depth;
+    for (b = 0; b < fn->blocks; ++b) {
+        const types::Block *block = &fn->block[b];
+        const types::Operation *last = block->end > block->first ? &fn->op[block->end - 1] : 0;
+        unsigned count = !last ? 0 : last->kind == types::CBR ? 2 : last->kind == types::BR;
+        next[2 * b] = next[2 * b + 1] = -1;
+        for (e = 0; e < count; ++e)
+            next[2 * b + e] = abi::ir_block(fn, last->edges[e].label);
+    }
+    abi::memset(cyclic, 0, fn->operations);
+    for (b = 0; b < fn->blocks; ++b) {
+        int found = 0;
+        abi::memset(seen, 0, sizeof seen);
+        stack[0] = b;
+        depth = 1;
+        while (depth && !found) {
+            unsigned from = stack[--depth];
+            for (e = 0; e < 2; ++e) {
+                int to = next[2 * from + e];
+                if (to == (int)b) {
+                    found = 1;
+                } else if (to >= 0 && !seen[to]) {
+                    seen[to] = 1;
+                    stack[depth++] = (unsigned)to;
+                }
+            }
+        }
+        for (o = fn->block[b].first; found && o < fn->block[b].end; ++o)
+            cyclic[o] = 1;
+    }
+}
+
 /* Binary operator replacements; an operation may match several entries. */
 static const struct {
     const char *before, *after;
@@ -168,6 +224,8 @@ typedef struct Scan {
     const types::SourceModule *owner;
     unsigned function, operation, groups;
     unsigned char *matched;
+    /* Per operation of fn: whether it lies on a cycle, see mark_cycles. */
+    const unsigned char *cyclic;
 } Scan;
 
 impl Scan {
@@ -239,8 +297,24 @@ impl Scan {
             name[0] = 0;
             text_put(name, binary[i].after);
             text_put(name, abi::ir_type_name(op->type));
+            if (self->becomes_identity(op, name))
+                continue;
             self->rename(binary[i].group, op->name, name, name);
         }
+    }
+
+    /* Whether renaming OP to NAME inside a loop makes it return an operand unchanged. */
+    int becomes_identity(const types::Operation *op, const char *name)
+    {
+        unsigned k;
+        for (k = 0; self->cyclic[self->operation] && k < 2; ++k) {
+            types::int64_t value;
+            if (literal_operand(self->fn, &op->args[k], &value) &&
+                identity_operand(name, k, wrap(op->type, value)) &&
+                !identity_operand(op->name, k, wrap(op->type, value)))
+                return 1;
+        }
+        return 0;
     }
 
     /* Replace one integer literal operand by its neighbours and zero, keeping operations defined. */
@@ -275,6 +349,8 @@ impl Scan {
                 if (signed_division && k == 0 && value == minimum(op->type))
                     continue;
                 if (shift && k == 1 && (value < 0 || value >= width))
+                    continue;
+                if (self->cyclic[self->operation] && identity_operand(op->name, k, value))
                     continue;
                 before[0] = after[0] = 0;
                 text_put(before, op->name);
@@ -411,6 +487,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
 {
     types::TestSuite *suite = input->suite;
     Scan scan = {0};
+    unsigned char cyclic[types::MAX_IR_OPS];
     unsigned i, f, o;
     for (i = 0; i < suite->selection_count; ++i) {
         const types::MutationSelection *selection = &suite->selections[i];
@@ -423,6 +500,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
     }
     scan.module = module;
     scan.input = input;
+    scan.cyclic = cyclic;
     scan.matched = abi::host_resize(0, suite->selection_count + 1);
     abi::memset(scan.matched, 0, suite->selection_count + 1);
     for (f = 0; f < module->count; ++f) {
@@ -436,6 +514,8 @@ static void find_candidates(const types::Module *module, const types::MutationIn
         for (i = 0; i < suite->selection_count; ++i)
             if (selects(&suite->selections[i], fn, scan.owner))
                 scan.groups |= suite->selections[i].groups;
+        if (scan.groups)
+            mark_cycles(fn, cyclic);
         for (o = 0; scan.groups && o < fn->operations; ++o) {
             unsigned before_count = suite->mutant_count;
             scan.operation = o;
