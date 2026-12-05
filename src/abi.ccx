@@ -6,8 +6,15 @@ import ccx.types as types;
 export _Noreturn extern "C" void fail(source::Location loc, const char *message, const char *detail);
 export extern "C" int host_has_fast_memcpy(void);
 export extern "C" void host_failure_status(int status);
-export extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms,
-                                     const char *output_path, const char *error_path);
+/* Start a test program in a process group of its own, with standard input from /dev/null and
+   its output in the two files, which are removed when it writes nothing. Returns a handle below
+   types::MAX_TEST_JOBS, or -1 when the process could not be created. */
+export extern "C" int host_start_test(char **arguments, char **environment, unsigned timeout_ms,
+                                       const char *output_path, const char *error_path);
+/* Wait for any started test to end and return its handle with its wait status, -1 when waiting
+   failed or -2 when it ran past its time limit and its process group was stopped. */
+export extern "C" int host_wait_test(int *status);
+export extern "C" unsigned host_cpu_count(void);
 export extern "C" void host_test_directory(char *path);
 export extern "C" void host_test_message(const char *text, types::size_t size);
 export extern "C" void *host_resize(void *old, types::size_t size);

@@ -17,7 +17,9 @@ extern "C" size_t fwrite(const void *bytes, size_t width, size_t count, HostStre
 extern "C" long write(int fd, const void *bytes, size_t length);
 extern "C" int clock_gettime(int clock, HostTimespec *value);
 extern "C" int host_platform_error(void);
+extern "C" int host_platform_test_signal_mask(void *saved, int block);
 extern "C" int fork(void);
+extern "C" int getpid(void);
 extern "C" int execvp(const char *file, char *const *arguments);
 extern "C" int waitpid(int pid, int *status, int options);
 extern "C" int kill(int pid, int signal);
@@ -106,19 +108,39 @@ extern "C" void host_test_directory(char *path)
         abi::fail((source::Location){0}, "cannot create test directory", path);
 }
 
+
 enum {
     WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_KILL = 9, SIGNAL_TERMINATE = 15,
     TEST_GRACE_NS = 500000000
 };
 
-static int active_test_group;
+/* A test past its time limit is asked to stop, then killed after the grace period. */
+enum { TEST_FREE, TEST_RUNNING, TEST_STOPPING, TEST_KILLED };
 
-/* A test runs in its own process group, which terminal signals do not reach. Kill it before
-   the driver itself stops with the default action of the signal. */
+typedef struct {
+    int pid, state, status, reaped;
+    /* The time limit, and while the test stops the end of its grace period. */
+    types::uint64_t deadline;
+    HostStream *output, *errors;
+    const char *output_path, *error_path;
+} TestProcess;
+
+/* The tests that run at the same time. A handle is an index into this table. */
+static TestProcess tests[types::MAX_TEST_JOBS];
+/* The signal handler only needs the group IDs, each published with signals blocked. */
+static volatile int test_groups[types::MAX_TEST_JOBS];
+static volatile int test_driver_pid;
+
+/* A test runs in its own process group, which terminal signals do not reach. Kill the running
+   tests before the driver itself stops with the default action of the signal. */
 static void interrupt_test(int number)
 {
-    if (active_test_group > 0)
-        kill(-active_test_group, SIGNAL_KILL);
+    unsigned i;
+    /* A child can receive a signal before exec resets its inherited handler. */
+    if (getpid() == test_driver_pid)
+        for (i = 0; i < types::MAX_TEST_JOBS; ++i)
+            if (test_groups[i])
+                kill(-test_groups[i], SIGNAL_KILL);
     signal(number, 0);
     raise(number);
 }
@@ -126,11 +148,10 @@ static void interrupt_test(int number)
 static void watch_interrupts(void)
 {
     static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_TERMINATE};
-    static int watching;
     unsigned i;
-    if (watching)
+    if (test_driver_pid)
         return;
-    watching = 1;
+    test_driver_pid = getpid();
     for (i = 0; i < sizeof numbers / sizeof numbers[0]; ++i)
         if (signal(numbers[i], interrupt_test) == (void *)1)
             signal(numbers[i], (void (*)(int))1);
@@ -152,11 +173,19 @@ static void redirect(HostStream *stream, int descriptor)
 }
 
 /* Runs in the forked child: start a process group for the test and its descendants, take input
-   from /dev/null and send output to the files the parent opened, then execute the program. */
-static _Noreturn void exec_test(char **arguments, HostStream *output, HostStream *errors)
+   from /dev/null and send output to the files the parent opened, then execute the program. The
+   output files of the other running tests stay with those tests. */
+static _Noreturn void exec_test(char **arguments, HostStream *output, HostStream *errors, void *signal_mask)
 {
     const char message[] = "ccx test: cannot execute ";
+    unsigned i;
     setpgid(0, 0);
+    host_platform_test_signal_mask(signal_mask, 0);
+    for (i = 0; i < types::MAX_TEST_JOBS; ++i)
+        if (tests[i].state != TEST_FREE) {
+            close(fileno(tests[i].output));
+            close(fileno(tests[i].errors));
+        }
     redirect(fopen("/dev/null", "r"), 0);
     redirect(output, 1);
     redirect(errors, 2);
@@ -165,32 +194,6 @@ static _Noreturn void exec_test(char **arguments, HostStream *output, HostStream
     write_message(2, arguments[0], abi::strlen(arguments[0]));
     write_message(2, "\n", 1);
     _exit(127);
-}
-
-/* Ask the whole process group to stop, give it a short grace period, then kill what remains.
-   Reaping by group also collects orphaned descendants when this process is their reaper. */
-static void stop_test_group(int pid, int *status)
-{
-    types::uint64_t deadline = host_monotonic_ns() + TEST_GRACE_NS;
-    int reaped = 0, other;
-    kill(-pid, SIGNAL_TERMINATE);
-    for (;;) {
-        int result = waitpid(-pid, &other, WAIT_NO_HANG);
-        if (result == pid) {
-            *status = other;
-            reaped = 1;
-        }
-        if (result > 0)
-            continue;
-        if (reaped && kill(-pid, 0) < 0)
-            break;
-        if (host_monotonic_ns() >= deadline)
-            break;
-        pause_test_poll();
-    }
-    kill(-pid, SIGNAL_KILL);
-    while (!reaped && waitpid(pid, status, 0) < 0 && host_platform_error() == INTERRUPTED)
-        continue;
 }
 
 /* Close an output file and remove it when the test wrote nothing. */
@@ -203,41 +206,115 @@ static void close_test_output(HostStream *stream, const char *path)
     fclose(stream);
 }
 
-/* Returns the wait status, -1 when the test could not be started or -2 after a timeout. */
-extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms,
-                             const char *output_path, const char *error_path)
+/* Returns the handle of the started test, or -1 when it could not be started. The paths stay in
+   use until host_wait_test returns the handle. */
+extern "C" int host_start_test(char **arguments, char **environment, unsigned timeout_ms,
+                               const char *output_path, const char *error_path)
 {
     types::uint64_t deadline = host_monotonic_ns() + (types::uint64_t)timeout_ms * 1000000;
-    HostStream *output = output_path ? fopen(output_path, "w") : 0;
-    HostStream *errors = error_path ? fopen(error_path, "w") : 0;
-    int status = -1, result, pid = -1;
+    /* Storage for the libc signal set on both hosted platforms. */
+    unsigned long signal_mask[16];
+    HostStream *output, *errors;
+    TestProcess *test;
+    int slot = 0, pid = -1;
     (void)environment;
     watch_interrupts();
-    if ((!output_path || output) && (!error_path || errors))
+    while (slot < types::MAX_TEST_JOBS && tests[slot].state != TEST_FREE)
+        ++slot;
+    if (slot == types::MAX_TEST_JOBS || !output_path || !error_path)
+        return -1;
+    output = fopen(output_path, "w");
+    errors = fopen(error_path, "w");
+    /* Do not deliver cancellation between fork and publishing the new process group. */
+    if (output && errors && !host_platform_test_signal_mask(signal_mask, 1)) {
         pid = fork();
-    if (!pid)
-        exec_test(arguments, output, errors);
-    if (pid > 0) {
-        setpgid(pid, pid);
-        active_test_group = pid;
-        for (;;) {
-            result = waitpid(pid, &status, WAIT_NO_HANG);
-            if (result == pid)
-                break;
-            if (result < 0 && host_platform_error() != INTERRUPTED) {
-                status = -1;
-                break;
-            }
-            if (host_monotonic_ns() >= deadline) {
-                stop_test_group(pid, &status);
-                status = -2;
-                break;
-            }
-            pause_test_poll();
+        if (!pid)
+            exec_test(arguments, output, errors, signal_mask);
+        if (pid > 0) {
+            setpgid(pid, pid);
+            test = &tests[slot];
+            test->pid = pid;
+            test->status = -1;
+            test->reaped = 0;
+            test->deadline = deadline;
+            test->output = output;
+            test->errors = errors;
+            test->output_path = output_path;
+            test->error_path = error_path;
+            test->state = TEST_RUNNING;
+            test_groups[slot] = pid;
         }
-        active_test_group = 0;
+        host_platform_test_signal_mask(signal_mask, 0);
     }
+    if (pid > 0)
+        return slot;
     close_test_output(output, output_path);
     close_test_output(errors, error_path);
-    return status;
+    return -1;
+}
+
+/* Returns 1 once TEST has ended. At its time limit the whole process group is asked to stop and
+   given a short grace period, then what remains is killed. Reaping by group also collects
+   orphaned descendants when this process is their reaper. */
+static int poll_test(TestProcess *test, types::uint64_t now)
+{
+    int status, result;
+    if (test->state == TEST_RUNNING) {
+        result = waitpid(test->pid, &status, WAIT_NO_HANG);
+        if (result == test->pid)
+            test->status = status;
+        if (result == test->pid || (result < 0 && host_platform_error() != INTERRUPTED))
+            return 1;
+        if (now < test->deadline)
+            return 0;
+        kill(-test->pid, SIGNAL_TERMINATE);
+        test->status = -2;
+        test->state = TEST_STOPPING;
+        test->deadline = now + TEST_GRACE_NS;
+    }
+    if (test->state == TEST_STOPPING) {
+        while ((result = waitpid(-test->pid, &status, WAIT_NO_HANG)) > 0)
+            if (result == test->pid)
+                test->reaped = 1;
+        if (test->reaped && kill(-test->pid, 0) < 0)
+            return 1;
+        if (now < test->deadline)
+            return 0;
+        kill(-test->pid, SIGNAL_KILL);
+        if (test->reaped)
+            return 1;
+        test->state = TEST_KILLED;
+    }
+    result = waitpid(test->pid, &status, WAIT_NO_HANG);
+    return result == test->pid || (result < 0 && host_platform_error() != INTERRUPTED);
+}
+
+/* Waits until one of the started tests ends and returns its handle, with STATUS set to its wait
+   status, -1 when waiting failed or -2 after a timeout. Returns -1 when no test is running. */
+extern "C" int host_wait_test(int *status)
+{
+    static int next_slot;
+    for (;;) {
+        types::uint64_t now = host_monotonic_ns();
+        int offset, running = 0;
+        for (offset = 0; offset < types::MAX_TEST_JOBS; ++offset) {
+            int slot = (next_slot + offset) % types::MAX_TEST_JOBS;
+            TestProcess *test = &tests[slot];
+            if (test->state == TEST_FREE)
+                continue;
+            running = 1;
+            if (!poll_test(test, now))
+                continue;
+            next_slot = (slot + 1) % types::MAX_TEST_JOBS;
+            *status = test->status;
+            test_groups[slot] = 0;
+            test->state = TEST_FREE;
+            close_test_output(test->output, test->output_path);
+            close_test_output(test->errors, test->error_path);
+            return slot;
+        }
+        if (!running)
+            return -1;
+        pause_test_poll();
+    }
 }

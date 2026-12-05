@@ -363,18 +363,40 @@ extern "C" void host_test_message(const char *text, size_t length)
 enum {
     OPEN_CLOSE_ON_EXEC = 0x80000, WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_KILL = 9,
     SIGNAL_TERMINATE = 15, SIGNAL_IGNORE = 1, SIGNAL_RESTORER = 0x04000000, TEST_POLL_NS = 1000000,
-    TEST_GRACE_NS = 500000000
+    SIGNAL_BLOCK = 0, SIGNAL_SET_MASK = 2,
+    TEST_GRACE_NS = 500000000,
+    /* types::MAX_TEST_JOBS; this module does not import ccx.types. */
+    TEST_SLOTS = 64
 };
 
-static long active_test_group;
+/* A test past its time limit is asked to stop, then killed after the grace period. */
+enum { TEST_FREE, TEST_RUNNING, TEST_STOPPING, TEST_KILLED };
 
-/* A test runs in its own process group, which terminal signals do not reach. Kill it and stop
-   the driver with status 128 + signal. The handler never returns, so the restorer that x86-64
-   requires is never used. */
+typedef struct {
+    long pid, output, errors;
+    int state, status, reaped;
+    /* The time limit, and while the test stops the end of its grace period. */
+    unsigned long deadline;
+    const char *output_path, *error_path;
+} TestProcess;
+
+/* The tests that run at the same time. A handle is an index into this table. */
+static TestProcess tests[TEST_SLOTS];
+/* The signal handler only needs the group IDs, each published with signals blocked. */
+static volatile int test_groups[TEST_SLOTS];
+static volatile int test_driver_pid;
+
+/* A test runs in its own process group, which terminal signals do not reach. Kill the running
+   tests and stop the driver with status 128 + signal. The handler never returns, so the restorer
+   that x86-64 requires is never used. */
 static void interrupt_test(int number)
 {
-    if (active_test_group > 0)
-        syscall3(linux::SYS_KILL, -active_test_group, SIGNAL_KILL, 0);
+    unsigned i;
+    /* A child can receive a signal before exec resets its inherited handler. */
+    if (syscall3(linux::SYS_GETPID, 0, 0, 0) == test_driver_pid)
+        for (i = 0; i < TEST_SLOTS; ++i)
+            if (test_groups[i])
+                syscall3(linux::SYS_KILL, -test_groups[i], SIGNAL_KILL, 0);
     for (;;)
         syscall3(linux::SYS_EXIT, 128 + number, 0, 0);
 }
@@ -384,12 +406,11 @@ static void interrupt_test(int number)
 static void watch_interrupts(void)
 {
     static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_TERMINATE};
-    static int watching;
     unsigned long action[4], previous[4];
     unsigned i;
-    if (watching)
+    if (test_driver_pid)
         return;
-    watching = 1;
+    test_driver_pid = (int)syscall3(linux::SYS_GETPID, 0, 0, 0);
     action[0] = (unsigned long)interrupt_test;
     action[1] = SIGNAL_RESTORER;
     action[2] = (unsigned long)interrupt_test;
@@ -402,13 +423,26 @@ static void watch_interrupts(void)
     }
 }
 
+static long test_signal_mask(unsigned long *saved, int block)
+{
+    const unsigned long watched = (1UL << (SIGNAL_HANGUP - 1)) | (1UL << (SIGNAL_INTERRUPT - 1)) |
+                                  (1UL << (SIGNAL_TERMINATE - 1));
+    if (block)
+        return __ccx_syscall6(SIGNAL_BLOCK, (long)&watched, (long)saved, sizeof watched, 0, 0,
+                              linux::SYS_RT_SIGPROCMASK);
+    return __ccx_syscall6(SIGNAL_SET_MASK, (long)saved, 0, sizeof watched, 0, 0, linux::SYS_RT_SIGPROCMASK);
+}
+
 /* Runs in the forked child: start a process group for the test and its descendants, take input
    from /dev/null and send output to the files the parent opened, then execute the program. */
-static _Noreturn void exec_test(char **arguments, char **environment, long output, long errors)
+static _Noreturn void exec_test(char **arguments, char **environment, long output, long errors,
+                               unsigned long *signal_mask)
 {
     const char *file = arguments[0], *end = file;
-    long input = open_file("/dev/null", OPEN_CLOSE_ON_EXEC, 0);
+    long input;
     syscall3(linux::SYS_SETPGID, 0, 0, 0);
+    test_signal_mask(signal_mask, 0);
+    input = open_file("/dev/null", OPEN_CLOSE_ON_EXEC, 0);
     if (input >= 0)
         syscall3(linux::SYS_DUP3, input, 0, 0);
     if (output >= 0)
@@ -458,34 +492,6 @@ static void pause_test_poll(void)
     syscall3(linux::SYS_NANOSLEEP, (long)delay, 0, 0);
 }
 
-/* Ask the whole process group to stop, give it a short grace period, then kill what remains.
-   Reaping by group also collects orphaned descendants when this process is their reaper. */
-static void stop_test_group(long pid, int *status)
-{
-    unsigned long deadline = host_monotonic_ns() + TEST_GRACE_NS;
-    int reaped = 0, other;
-    syscall3(linux::SYS_KILL, -pid, SIGNAL_TERMINATE, 0);
-    for (;;) {
-        long result = syscall3(linux::SYS_WAIT4, -pid, (long)&other, WAIT_NO_HANG);
-        if (result == pid) {
-            *status = other;
-            reaped = 1;
-        }
-        if (result > 0)
-            continue;
-        if (reaped && syscall3(linux::SYS_KILL, -pid, 0, 0) < 0)
-            break;
-        if (host_monotonic_ns() >= deadline)
-            break;
-        pause_test_poll();
-    }
-    syscall3(linux::SYS_KILL, -pid, SIGNAL_KILL, 0);
-    while (!reaped) {
-        long result = syscall3(linux::SYS_WAIT4, pid, (long)status, 0);
-        reaped = result == pid || result != -ERROR_INTERRUPTED;
-    }
-}
-
 static long open_test_output(const char *path)
 {
     return path ? open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE | OPEN_CLOSE_ON_EXEC, 0666) : -1;
@@ -501,40 +507,127 @@ static void close_test_output(long fd, const char *path)
     syscall3(linux::SYS_CLOSE, fd, 0, 0);
 }
 
-/* Returns the wait status, -1 when the test could not be started or -2 after a timeout. */
-extern "C" int host_run_test(char **arguments, char **environment, unsigned timeout_ms,
-                             const char *output_path, const char *error_path)
+/* Returns the handle of the started test, or -1 when it could not be started. The paths stay in
+   use until host_wait_test returns the handle. The output files are closed on exec, so each test
+   keeps only its own. */
+extern "C" int host_start_test(char **arguments, char **environment, unsigned timeout_ms,
+                               const char *output_path, const char *error_path)
 {
     unsigned long deadline = host_monotonic_ns() + (unsigned long)timeout_ms * 1000000;
-    long output = open_test_output(output_path), errors = open_test_output(error_path);
-    long result, pid = -1;
-    int status = -1;
+    unsigned long signal_mask;
+    long output, errors, pid = -1;
+    TestProcess *test;
+    int slot = 0;
     watch_interrupts();
-    if ((!output_path || output >= 0) && (!error_path || errors >= 0))
+    while (slot < TEST_SLOTS && tests[slot].state != TEST_FREE)
+        ++slot;
+    if (slot == TEST_SLOTS || !output_path || !error_path)
+        return -1;
+    output = open_test_output(output_path);
+    errors = open_test_output(error_path);
+    /* Do not deliver cancellation between clone and publishing the new process group. */
+    if (output >= 0 && errors >= 0 && !test_signal_mask(&signal_mask, 1)) {
         pid = __ccx_syscall6(17, 0, 0, 0, 0, 0, linux::SYS_CLONE);
-    if (!pid)
-        exec_test(arguments, environment, output, errors);
-    if (pid > 0) {
-        syscall3(linux::SYS_SETPGID, pid, pid, 0);
-        active_test_group = pid;
-        for (;;) {
-            result = syscall3(linux::SYS_WAIT4, pid, (long)&status, WAIT_NO_HANG);
-            if (result == pid)
-                break;
-            if (result < 0 && result != -ERROR_INTERRUPTED) {
-                status = -1;
-                break;
-            }
-            if (host_monotonic_ns() >= deadline) {
-                stop_test_group(pid, &status);
-                status = -2;
-                break;
-            }
-            pause_test_poll();
+        if (!pid)
+            exec_test(arguments, environment, output, errors, &signal_mask);
+        if (pid > 0) {
+            syscall3(linux::SYS_SETPGID, pid, pid, 0);
+            test = &tests[slot];
+            test->pid = pid;
+            test->status = -1;
+            test->reaped = 0;
+            test->deadline = deadline;
+            test->output = output;
+            test->errors = errors;
+            test->output_path = output_path;
+            test->error_path = error_path;
+            test->state = TEST_RUNNING;
+            test_groups[slot] = (int)pid;
         }
-        active_test_group = 0;
+        test_signal_mask(&signal_mask, 0);
     }
+    if (pid > 0)
+        return slot;
     close_test_output(output, output_path);
     close_test_output(errors, error_path);
-    return status;
+    return -1;
+}
+
+/* Returns 1 once TEST has ended. At its time limit the whole process group is asked to stop and
+   given a short grace period, then what remains is killed. Reaping by group also collects
+   orphaned descendants when this process is their reaper. */
+static int poll_test(TestProcess *test, unsigned long now)
+{
+    int status;
+    long result;
+    if (test->state == TEST_RUNNING) {
+        result = syscall3(linux::SYS_WAIT4, test->pid, (long)&status, WAIT_NO_HANG);
+        if (result == test->pid)
+            test->status = status;
+        if (result == test->pid || (result < 0 && result != -ERROR_INTERRUPTED))
+            return 1;
+        if (now < test->deadline)
+            return 0;
+        syscall3(linux::SYS_KILL, -test->pid, SIGNAL_TERMINATE, 0);
+        test->status = -2;
+        test->state = TEST_STOPPING;
+        test->deadline = now + TEST_GRACE_NS;
+    }
+    if (test->state == TEST_STOPPING) {
+        while ((result = syscall3(linux::SYS_WAIT4, -test->pid, (long)&status, WAIT_NO_HANG)) > 0)
+            if (result == test->pid)
+                test->reaped = 1;
+        if (test->reaped && syscall3(linux::SYS_KILL, -test->pid, 0, 0) < 0)
+            return 1;
+        if (now < test->deadline)
+            return 0;
+        syscall3(linux::SYS_KILL, -test->pid, SIGNAL_KILL, 0);
+        if (test->reaped)
+            return 1;
+        test->state = TEST_KILLED;
+    }
+    result = syscall3(linux::SYS_WAIT4, test->pid, (long)&status, WAIT_NO_HANG);
+    return result == test->pid || (result < 0 && result != -ERROR_INTERRUPTED);
+}
+
+/* Waits until one of the started tests ends and returns its handle, with STATUS set to its wait
+   status, -1 when waiting failed or -2 after a timeout. Returns -1 when no test is running. */
+extern "C" int host_wait_test(int *status)
+{
+    static int next_slot;
+    for (;;) {
+        unsigned long now = host_monotonic_ns();
+        int offset, running = 0;
+        for (offset = 0; offset < TEST_SLOTS; ++offset) {
+            int slot = (next_slot + offset) % TEST_SLOTS;
+            TestProcess *test = &tests[slot];
+            if (test->state == TEST_FREE)
+                continue;
+            running = 1;
+            if (!poll_test(test, now))
+                continue;
+            next_slot = (slot + 1) % TEST_SLOTS;
+            *status = test->status;
+            test_groups[slot] = 0;
+            test->state = TEST_FREE;
+            close_test_output(test->output, test->output_path);
+            close_test_output(test->errors, test->error_path);
+            return slot;
+        }
+        if (!running)
+            return -1;
+        pause_test_poll();
+    }
+}
+
+/* The processors this process may run on, at least 1. The mask covers 1024 processors, and the
+   kernel returns how many bytes of it it wrote. */
+extern "C" unsigned host_cpu_count(void)
+{
+    unsigned char mask[128];
+    unsigned count = 0, i;
+    long size = syscall3(linux::SYS_SCHED_GETAFFINITY, 0, sizeof mask, (long)mask);
+    for (i = 0; size > 0 && i < 8 * (unsigned)size; ++i)
+        count += (mask[i / 8] >> (i % 8)) & 1;
+    return count ? count : 1;
 }

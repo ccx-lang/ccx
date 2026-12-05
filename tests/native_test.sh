@@ -70,6 +70,14 @@ expect_status 2 tests/native/bytes.build --timeout-multiplier=2
 expect_text "mutation controls require --mutate execution"
 expect_status 2 tests/native/bytes.build --mutate --timeout-multiplier=1001
 expect_text "integer outside permitted range"
+# --jobs sets how many test processes run at the same time, from 1 to 64.
+expect_status 0 tests/native/bytes.build --list --jobs=64 --filter=tests.bytes::compares_bytes
+expect_status 2 tests/native/bytes.build --list --jobs=0
+expect_text "invalid number of test jobs: --jobs=0"
+expect_status 2 tests/native/bytes.build --list --jobs=65
+expect_text "integer outside permitted range"
+expect_status 2 tests/native/bytes.build --list --jobs=2 --jobs=2
+expect_text "unsupported or duplicate test option: --jobs=2"
 if [ "$runnable" = 0 ]; then
     exit 0
 fi
@@ -123,6 +131,11 @@ run_program() {
 
 mutation_rows() {
     printf '%s\n' "$1" | grep -E '^(KILLED|SURVIVED|UNCOVERED|ERROR) [0-9]' || true
+}
+
+# A mutation.log without the times of its rows and its Time: line, which vary between runs.
+untimed() {
+    sed -e 's/ \[[0-9]* ms\]$//' -e 's/^Time: .*//' "$1"
 }
 
 expect_rows() {
@@ -408,6 +421,11 @@ void loops(void) {
 }
 
 #test
+void loops_again(void) {
+    for (;;) {}
+}
+
+#test
 void exits_early(void) {
     process::leave(0);
 }
@@ -600,13 +618,17 @@ expect_text "assertion failed: 2 + 2 == 5"
 # Exit status, signals and timeouts fail a test; #test[exit=N] expects the process to exit with N.
 expect_run 1 "$work/suite.build" --filter='tests.runner::loops' --timeout-ms=1000
 expect_text "FAIL tests.runner::loops (timeout)"
-expect_run 1 "$work/suite.build" --filter='tests.runner::e*'
+expect_run 1 "$work/suite.build" --filter='tests.runner::e*' --jobs=1
 expect_text "FAIL tests.runner::exits_early (exited before the test returned)"
 expect_text "FAIL tests.runner::exits_three (exit 3)"
 expect_text "PASS tests.runner::expects_exit"
 expect_text "FAIL tests.runner::expects_exit_but_returns (returned instead of exiting with status 3)"
 expect_text "FAIL tests.runner::expects_exit_but_crashes (signal "
 expect_text "Result: 1 passed, 4 failed, 0 errors"
+# Tests that run at the same time are still reported in their order.
+sequential=$(printf '%s\n' "$result" | sed 1d)
+expect_run 1 "$work/suite.build" --filter='tests.runner::e*' --jobs=5
+[ "$(printf '%s\n' "$result" | sed 1d)" = "$sequential" ] || fail "parallel test rows differ from --jobs=1"
 expect_run 1 "$work/suite.build" --filter=tests.runner::crashes
 expect_text "FAIL tests.runner::crashes (signal "
 
@@ -646,32 +668,43 @@ expect_status 2 "$work/suite.build" --target-file="$target" --filter=tests.runne
 expect_text "ERROR tests.runner::fails (the outcome data does not start with this test)"
 
 if [ -z "$runner" ]; then
-    # A timeout stops the whole process group, including descendants that ignore SIGTERM.
+    # A timeout stops the whole process group, including descendants that ignore SIGTERM. The two
+    # looping tests run at the same time, and each runner records the process it starts.
     cat > "$work/background-runner.sh" <<'SCRIPT'
 #!/bin/sh
 trap '' TERM
 "$@" &
-echo $! > "$CCX_TEST_PID"
+echo $! >> "$CCX_TEST_PID"
 wait
 SCRIPT
     chmod +x "$work/background-runner.sh"
-    status=0
-    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" \
-        --filter=tests.runner::loops --timeout-ms=2000 --runner="$work/background-runner.sh" > /dev/null || status=$?
-    [ "$status" -eq 1 ] || fail "timeout with a background runner returned $status"
-    sleep 1
-    if alive "$(cat "$work/pid")"; then
-        kill -9 "$(cat "$work/pid")"
-        fail "a timed-out test outlived its process group"
-    fi
-
-    # Terminating ccx test also stops the running test.
+    # Fails when a recorded test process is still alive, after killing it.
+    reject_survivors() {
+        survivors=0
+        for pid in $(cat "$work/pid"); do
+            if alive "$pid"; then
+                kill -9 "$pid"
+                survivors=1
+            fi
+        done
+        [ "$survivors" -eq 0 ] || fail "$1"
+    }
     rm -f "$work/pid"
-    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" \
-        --filter=tests.runner::loops --timeout-ms=60000 --runner="$work/background-runner.sh" > /dev/null &
+    status=0
+    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" --jobs=2 \
+        --filter='tests.runner::loops*' --timeout-ms=2000 --runner="$work/background-runner.sh" > /dev/null || status=$?
+    [ "$status" -eq 1 ] || fail "timeout with a background runner returned $status"
+    [ "$(grep -c '' "$work/pid")" -eq 2 ] || fail "the looping tests did not both start"
+    sleep 1
+    reject_survivors "a timed-out test outlived its process group"
+
+    # Terminating ccx test also stops the running tests.
+    rm -f "$work/pid"
+    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" --jobs=2 \
+        --filter='tests.runner::loops*' --timeout-ms=60000 --runner="$work/background-runner.sh" > /dev/null &
     driver=$!
     tries=0
-    while [ ! -s "$work/pid" ] && [ "$tries" -lt 100 ]; do
+    while { [ ! -s "$work/pid" ] || [ "$(grep -c '' "$work/pid")" -lt 2 ]; } && [ "$tries" -lt 100 ]; do
         sleep 0.1
         tries=$((tries + 1))
     done
@@ -680,11 +713,9 @@ SCRIPT
     status=0
     { wait "$driver" || status=$?; } 2>/dev/null
     [ "$status" -eq 143 ] || fail "terminated ccx test returned $status"
+    [ "$(grep -c '' "$work/pid")" -eq 2 ] || fail "the looping tests did not both start"
     sleep 1
-    if alive "$(cat "$work/pid")"; then
-        kill -9 "$(cat "$work/pid")"
-        fail "a test outlived the terminated ccx test"
-    fi
+    reject_survivors "a test outlived the terminated ccx test"
 
     # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash. The
     # hang ends after the time limit derived from its baseline run and one confirming run with four
@@ -715,6 +746,128 @@ SCRIPT
     expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=1 --timeout-ms=300 \
         --filter=tests.runner::slow_mutant_survives
     expect_text "slow_delay mul.wrap.i64 -> add.wrap.i64 by tests.runner::slow_mutant_survives (timeout)"
+
+    # Runs of different functions' mutants, and runs that a function's next mutants will probably
+    # need, take place at the same time. The verdicts, the deciding tests and the report repeat
+    # those of --jobs=1 exactly, also where a guessed first test turns out wrong: only
+    # second_weighs kills `a + b`, so it runs first for the later mutants of weigh.
+    cat > "$work/parallel.ccx" <<'SOURCE'
+module tests.parallel;
+#config[target.os == "linux"]
+import tests.process_linux as process;
+#config[target.os == "macos"]
+import tests.process_macos as process;
+
+static int weigh(int a, int b) {
+    int sum = a + b;
+    return sum * 3 + (a ^ 3);
+}
+
+static int below(int value) {
+    return value < 7;
+}
+
+static long count_to(long limit) {
+    long count = 0;
+    while (count < limit)
+        count++;
+    return count;
+}
+
+static int load(int *pointer, int skip) {
+    if (skip == 0)
+        return 0;
+    return *pointer;
+}
+
+static int limited(int value) {
+    if (value > 9)
+        process::leave(1);
+    return value;
+}
+
+#test
+#mutate[weigh, arithmetic, bitwise]
+#mutate[below, comparison]
+void first_weighs(void) {
+    assert(weigh(2, 0) == 7);
+    assert(below(6));
+}
+
+#test
+#mutate[weigh, arithmetic, bitwise]
+#mutate[below, comparison]
+void second_weighs(void) {
+    assert(weigh(2, 1) == 10);
+    assert(!below(7));
+}
+
+#test
+#mutate[count_to, arithmetic]
+void hangs(void) {
+    assert(count_to(3) == 3);
+}
+
+#test
+#mutate[load, comparison]
+void crashes(void) {
+    assert(load(0, 0) == 0);
+}
+
+#test
+#mutate[limited, comparison]
+void exits(void) {
+    assert(limited(9) == 9);
+}
+SOURCE
+    cat > "$work/parallel.build" <<MANIFEST
+module tests.parallel $work/parallel.ccx
+module tests.process_linux $work/process_linux.ccx
+module tests.process_macos $work/process_macos.ccx
+test tests.parallel
+MANIFEST
+    expect_run 0 "$work/parallel.build" --mutate --min-mutation-score=100 --jobs=1
+    sequential=$result
+    expect_text "Mutation score: 100% (8 killed, 0 survived, 0 uncovered, 0 errors)"
+    expect_rows '::weigh add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.parallel::second_weighs ' \
+        '::weigh mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.parallel::second_weighs ' \
+        '::weigh xor\.i32 -> or\.i32 by tests\.parallel::second_weighs ' \
+        '::below lt\.s -> lt-or-equal by tests\.parallel::second_weighs ' \
+        '::count_to add\.wrap\.i64 -> sub\.wrap\.i64 by tests\.parallel::hangs \(timeout\)$' \
+        '::load eq -> ne by tests\.parallel::crashes \(signal ' '::limited .* by tests\.parallel::exits \(exit 1\)$'
+    [ "$(mutation_rows "$result" | grep -c '::weigh .* by tests\.parallel::second_weighs ')" -eq 4 ] ||
+        fail "the mutants of weigh were not all killed by second_weighs first"
+    first=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    expect_run 0 "$work/parallel.build" --mutate --min-mutation-score=100 --jobs=4
+    [ "$(printf '%s\n' "$result" | sed 1d)" = "$(printf '%s\n' "$sequential" | sed 1d)" ] ||
+        fail "--jobs=4 changed the mutation results"
+    second=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    [ "$(untimed "$first/mutation.log")" = "$(untimed "$second/mutation.log")" ] ||
+        fail "--jobs=4 changed mutation.log"
+    grep -q '^Time: .* with 4 jobs, ' "$second/mutation.log" || fail "mutation.log lacks the number of jobs"
+
+    # The first two mutant IDs must both start before either can run its test.
+    mkdir "$work/mutant-rendezvous"
+    cat > "$work/rendezvous-runner.sh" <<'SCRIPT'
+#!/bin/sh
+case ${3:-0} in
+    1) peer=2 ;;
+    2) peer=1 ;;
+    *) exec "$@" ;;
+esac
+: > "$CCX_MUTANT_RENDEZVOUS/$3"
+while [ ! -f "$CCX_MUTANT_RENDEZVOUS/$peer" ]; do
+    sleep 0.02
+done
+exec "$@"
+SCRIPT
+    chmod +x "$work/rendezvous-runner.sh"
+    CCX_MUTANT_RENDEZVOUS=$work/mutant-rendezvous expect_status 0 "$work/parallel.build" \
+        --target-file="$target" --runner="$work/rendezvous-runner.sh" --filter='tests.parallel::*weighs' \
+        --mutate --min-mutation-score=100 --jobs=2 --timeout-multiplier=0 --timeout-ms=10000
+    expect_text "Mutation score: 100% (5 killed, 0 survived, 0 uncovered, 0 errors)"
+    [ -f "$work/mutant-rendezvous/1" ] && [ -f "$work/mutant-rendezvous/2" ] ||
+        fail "the mutation runs did not overlap"
 fi
 
 # The test that last killed a mutant of a function runs first for the next mutant of that function.
@@ -762,9 +915,6 @@ esac
 result=$(run_tests "$work/suite.build" --filter=tests.runner::detects_mutations --mutate)
 [ "$(printf '%s\n' "$first" | sed 1d)" = "$(printf '%s\n' "$result" | sed 1d)" ] || fail "mutation output changed"
 second=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
-untimed() {
-    sed -e 's/ \[[0-9]* ms\]$//' -e 's/^Time: .*//' "$1"
-}
 [ "$(untimed "$report/mutation.log")" = "$(untimed "$second/mutation.log")" ] || fail "mutation.log changed"
 
 expect_run 1 "$work/suite.build" --filter=tests.runner::detects_mutations --mutate --min-mutation-score=34
@@ -965,7 +1115,7 @@ expect_rows '^SURVIVED [0-9]+ runtime/bytes\.ccx:[0-9:]+ ccx_runtime_memmove lt\
 # normal_path is private, so its tests select all of src/build.ccx; the rest of the module stays
 # uncovered. Every mutant of the three functions under test is reached, and only the equivalent
 # ones listed in tests/native/support/paths.ccx survive.
-expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=5
+expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=4
 expect_text "PASS tests.paths::rejects_coverage_for_other_systems"
 rows=$(mutation_rows "$result" | grep -E ' (ccx\.build::normal_path|path_alias|coverage_begin) ' || true)
 [ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 86 ] || fail "path mutants killed"
@@ -976,29 +1126,21 @@ ccx.build::normal_path lt.u -> lt-or-equal
 ccx.build::normal_path logical not -> drop logical not
 ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants that survive"
 
-# Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). The two
-# mutation runs are independent and run side by side. Mutants that loop forever end at the time
-# limit derived from each test's baseline run. Survivors that are equivalent or unobservable are
-# listed in each suite. Through an emulator every mutant would pay its start-up, so such hosts
-# only run the tests.
+# Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). Each run
+# already starts one test process per processor. Mutants that loop forever end at the time limit
+# derived from each test's baseline run. Survivors that are equivalent or unobservable are listed
+# in each suite. Through an emulator every mutant would pay its start-up, so such hosts only run
+# the tests.
 if [ -n "$runner" ]; then
     expect_run 0 tests/native/ir/ir.build
     expect_run 0 tests/native/ir/optimize.build
 else
-    run_tests tests/native/ir/ir.build --mutate --min-mutation-score=91 > "$work/ir.out" 2>&1 &
-    ir_job=$!
-    optimize_status=0
-    run_tests tests/native/ir/optimize.build --mutate --min-mutation-score=90 \
-        > "$work/optimize.out" 2>&1 || optimize_status=$?
-    ir_status=0
-    wait "$ir_job" || ir_status=$?
-    grep -h '^Mutation score:' "$work/ir.out" "$work/optimize.out"
-    if [ "$ir_status" -ne 0 ] || [ "$optimize_status" -ne 0 ]; then
-        result=$(cat "$work/ir.out" "$work/optimize.out")
-        fail "IR mutation runs returned $ir_status and $optimize_status"
-    fi
+    expect_run 0 tests/native/ir/ir.build --mutate --min-mutation-score=91
+    printf '%s\n' "$result" | grep '^Mutation score:'
+    expect_run 0 tests/native/ir/optimize.build --mutate --min-mutation-score=90
+    printf '%s\n' "$result" | grep '^Mutation score:'
     # mutation.log names every selected group, including the opt-in ones, in a fixed order.
-    report=$(sed -n 's/^Tests: //p' "$work/optimize.out")
+    report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
     grep -Fq '#mutate[module ccx.optimize, arithmetic, comparison, bitwise, return, shift, remainder, unary] at tests/native/ir/optimize.ccx:' \
         "$report/mutation.log" || fail "mutation.log omits operator groups"
 fi

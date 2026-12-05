@@ -2,13 +2,22 @@ module runtime.host_darwin;
 
 import ccx.types as types;
 
-enum { CLOCK_MONOTONIC = 6 };
+enum { CLOCK_MONOTONIC = 6, SIGNAL_BLOCK = 1, SIGNAL_SET_MASK = 3 };
 
 extern "C" int *__error(void);
 extern "C" int _NSGetExecutablePath(char *buffer, types::uint32_t *capacity);
 extern "C" int chmod(const char *path, types::uint16_t mode);
 extern "C" int mkdir(const char *path, types::uint16_t mode);
 extern "C" unsigned long host_platform_clock_ns(int monotonic);
+extern "C" int sysctlbyname(const char *name, void *value, types::size_t *size, void *replacement,
+                            types::size_t replacement_size);
+extern "C" int sigprocmask(int how, const void *set, void *old_set);
+
+extern "C" int host_platform_test_signal_mask(void *saved, int block)
+{
+    const unsigned watched = 0x4003; /* SIGHUP, SIGINT, SIGTERM. */
+    return block ? sigprocmask(SIGNAL_BLOCK, &watched, saved) : sigprocmask(SIGNAL_SET_MASK, saved, 0);
+}
 
 extern "C" int host_platform_error(void)
 {
@@ -33,4 +42,14 @@ extern "C" int host_platform_make_directory(const char *path, unsigned mode)
 extern "C" unsigned long host_platform_monotonic_ns(void)
 {
     return host_platform_clock_ns(CLOCK_MONOTONIC);
+}
+
+/* The processors available to this process, at least 1. */
+extern "C" unsigned host_cpu_count(void)
+{
+    int count = 0;
+    types::size_t size = sizeof count;
+    if (sysctlbyname("hw.activecpu", &count, &size, 0, 0) || count < 1)
+        return 1;
+    return (unsigned)count;
 }

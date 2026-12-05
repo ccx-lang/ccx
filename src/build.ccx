@@ -1788,35 +1788,89 @@ static void read_outcome(const types::TestSuite *suite, TestOutcome *result, uns
     abi::host_resize(data, 0);
 }
 
-/* The test program creates its outcome file exclusively on Linux, so a repeated run needs new
-   file names. RETRY is 0 for the first run. */
-static TestOutcome execute_test(const types::TestSuite *suite, const types::TestOptions *options,
-                                const char *directory, char *program, unsigned test, unsigned mutant,
-                                unsigned timeout_ms, const char *retry)
+/* A test process and the files that it writes, and once it has ended its outcome. */
+typedef struct {
+    TestOutcome result;
+    char *output, *errors;
+    types::uint64_t begin;
+    unsigned test;
+} TestRun;
+
+/* With more than one job, the program of the next mutation batch is started once without a test
+   while the current batch runs, see warm_up. This is its process, or -1. */
+static int warm_up_handle = -1;
+
+/* The number of test processes that run at the same time. */
+static unsigned test_jobs(const types::TestOptions *options)
+{
+    if (!options->jobs)
+        return 1;
+    return options->jobs < types::MAX_TEST_JOBS ? options->jobs : types::MAX_TEST_JOBS;
+}
+
+/* How many tests may start while the next program warms up, which takes one of the jobs. */
+static unsigned free_jobs(const types::TestOptions *options)
+{
+    unsigned jobs = test_jobs(options);
+    return warm_up_handle >= 0 && jobs > 1 ? jobs - 1 : jobs;
+}
+
+/* Record that the process of RUN ended with STATUS and read its outcome data. */
+static void finish_test(TestRun *run, const types::TestSuite *suite, int status)
+{
+    run->result.elapsed = abi::host_monotonic_ns() - run->begin;
+    run->result.status = status;
+    if (status != TEST_NOT_STARTED)
+        read_outcome(suite, &run->result, run->test);
+    abi::host_resize(run->output, 0);
+    abi::host_resize(run->errors, 0);
+    run->output = 0;
+    run->errors = 0;
+}
+
+/* Start TEST against MUTANT, 0 for the original logic. The test program creates its outcome file
+   exclusively on Linux, so a repeated run needs new file names; RETRY is 0 for the first run.
+   Returns the handle of the process, or -1 when it could not be created and RUN already holds
+   the result. */
+static int start_test(TestRun *run, const types::TestSuite *suite, const types::TestOptions *options,
+                      const char *directory, char *program, unsigned test, unsigned mutant,
+                      unsigned timeout_ms, const char *retry)
 {
     TestNumber id = test_number(test + 1), variant = test_number(mutant);
     char *argv[6], **arguments = argv;
-    char *output = test_path(directory, test, mutant, retry, test_output_suffix(0));
-    char *errors = test_path(directory, test, mutant, retry, test_output_suffix(1));
-    TestOutcome result = {0};
-    types::uint64_t begin;
-    result.path = test_path(directory, test, mutant, retry, 0);
+    int handle;
+    abi::memset(run, 0, sizeof *run);
+    run->test = test;
+    run->output = test_path(directory, test, mutant, retry, test_output_suffix(0));
+    run->errors = test_path(directory, test, mutant, retry, test_output_suffix(1));
+    run->result.path = test_path(directory, test, mutant, retry, 0);
     if (options->runner)
         *arguments++ = (char *)options->runner;
     *arguments++ = program;
     *arguments++ = id.text;
     if (suite->mutate)
         *arguments++ = variant.text;
-    *arguments++ = result.path;
+    *arguments++ = run->result.path;
     *arguments = 0;
-    begin = abi::host_monotonic_ns();
-    result.status = abi::host_run_test(argv, options->environment, timeout_ms, output, errors);
-    result.elapsed = abi::host_monotonic_ns() - begin;
-    if (result.status != TEST_NOT_STARTED)
-        read_outcome(suite, &result, test);
-    abi::host_resize(output, 0);
-    abi::host_resize(errors, 0);
-    return result;
+    run->begin = abi::host_monotonic_ns();
+    handle = abi::host_start_test(argv, options->environment, timeout_ms, run->output, run->errors);
+    if (handle < 0)
+        finish_test(run, suite, TEST_NOT_STARTED);
+    return handle;
+}
+
+/* Wait for one of the started test processes to end and return its handle. The warm-up of the
+   next program ends on the side. */
+static int wait_test(int *status)
+{
+    for (;;) {
+        int handle = abi::host_wait_test(status);
+        if (handle < 0 || handle >= types::MAX_TEST_JOBS)
+            abi::fail((source::Location){0}, "no test process to wait for", 0);
+        if (handle != warm_up_handle)
+            return handle;
+        warm_up_handle = -1;
+    }
 }
 
 static void release_outcome(TestOutcome *result)
@@ -1907,56 +1961,90 @@ static void test_row(HostText *log, HostText *row, types::uint64_t elapsed, Host
         test_format(log, "%s [%s ms]\n%s", values);
 }
 
-/* Run the selected tests once. Returns 0 when all pass, 1 after a failure and 2 after a harness
-   error. LABEL names the summary line; without it only problems are printed. LOG receives every
-   row with its time, and BASELINE keeps the sites that each passing test reached and DURATIONS
-   how long it took. */
+/* Report the run of test I, print its row as run_tests describes and release RESULT. Returns
+   the verdict. */
+static int report_test(const types::TestSuite *suite, unsigned i, TestOutcome *result, HostText *reason,
+                       unsigned char **baseline, types::uint64_t *durations, const char *label, HostText *log)
+{
+    const types::TestCase *test = &suite->cases[i];
+    HostText row = {0}, detail = {0};
+    const char *values[] = {0, test->name, 0};
+    int verdict = test_verdict(suite, test, result, reason);
+    values[0] = result_names[verdict];
+    values[2] = test_text(reason);
+    test_format(&row, verdict == VERDICT_PASS || result->failure ? "%s %s" : "%s %s (%s)", values);
+    if (verdict == VERDICT_FAIL && result->failure) {
+        const types::TestAssertion *assertion = &suite->assertions[result->failure - 1];
+        test_location(&detail, "%s:%s:%s: assertion failed: %s\n", assertion->loc, assertion->expression);
+    }
+    if (verdict != VERDICT_PASS)
+        mention_output(&detail, result->path);
+    test_row(log, &row, result->elapsed, &detail, label || verdict != VERDICT_PASS);
+    if (baseline && verdict == VERDICT_PASS) {
+        baseline[i] = result->reach;
+        durations[i] = result->elapsed;
+        result->reach = 0;
+    }
+    release_outcome(result);
+    abi::host_resize(row.data, 0);
+    abi::host_resize(detail.data, 0);
+    return verdict;
+}
+
+/* Run the selected tests once, --jobs of them at a time, and report them in their order.
+   Returns 0 when all pass, 1 after a failure and 2 after a harness error. LABEL names the summary
+   line; without it only problems are printed. LOG receives every row with its time, and BASELINE
+   keeps the sites that each passing test reached and DURATIONS how long it took. */
 static int run_tests(const types::TestSuite *suite, const types::TestOptions *options, const char *directory,
                      char *program, unsigned char **baseline, types::uint64_t *durations, const char *label,
                      HostText *log)
 {
-    unsigned i, ran = 0, counts[3] = {0};
+    unsigned i, ran = 0, next = 0, shown = 0, active = 0, counts[3] = {0};
+    TestRun *runs, *running[types::MAX_TEST_JOBS];
+    unsigned char *ended;
     HostText reason = {0};
-    for (i = 0; i < suite->count; ++i) {
-        const types::TestCase *test = &suite->cases[i];
-        HostText row = {0}, detail = {0};
-        const char *values[] = {0, test->name, 0};
-        TestOutcome result;
-        int verdict;
-        if (!test->selected)
-            continue;
-        ++ran;
-        if (options->list) {
-            test_message(test->name);
-            test_message("\n");
-            continue;
+    for (i = 0; i < suite->count; ++i)
+        if (suite->cases[i].selected) {
+            ++ran;
+            if (options->list) {
+                test_message(suite->cases[i].name);
+                test_message("\n");
+            }
         }
-        result = execute_test(suite, options, directory, program, i, 0, options->timeout_ms, 0);
-        verdict = test_verdict(suite, test, &result, &reason);
-        values[0] = result_names[verdict];
-        values[2] = test_text(&reason);
-        test_format(&row, verdict == VERDICT_PASS || result.failure ? "%s %s" : "%s %s (%s)", values);
-        if (verdict == VERDICT_FAIL && result.failure) {
-            const types::TestAssertion *assertion = &suite->assertions[result.failure - 1];
-            test_location(&detail, "%s:%s:%s: assertion failed: %s\n", assertion->loc, assertion->expression);
-        }
-        if (verdict != VERDICT_PASS)
-            mention_output(&detail, result.path);
-        test_row(log, &row, result.elapsed, &detail, label || verdict != VERDICT_PASS);
-        counts[verdict]++;
-        if (baseline && verdict == VERDICT_PASS) {
-            baseline[i] = result.reach;
-            durations[i] = result.elapsed;
-            result.reach = 0;
-        }
-        release_outcome(&result);
-        abi::host_resize(row.data, 0);
-        abi::host_resize(detail.data, 0);
-    }
-    abi::host_resize(reason.data, 0);
     if (!ran)
         abi::fail((source::Location){0}, "no tests match the filter", options->filter);
-    if (!options->list && label) {
+    if (options->list)
+        return 0;
+    runs = abi::host_resize(0, suite->count * sizeof *runs);
+    ended = abi::host_resize(0, suite->count);
+    abi::memset(ended, 0, suite->count);
+    for (;;) {
+        int status, handle;
+        for (; active < free_jobs(options) && next < suite->count; ++next) {
+            if (!suite->cases[next].selected)
+                continue;
+            handle = start_test(&runs[next], suite, options, directory, program, next, 0, options->timeout_ms, 0);
+            if (handle < 0) {
+                ended[next] = 1;
+            } else {
+                running[handle] = &runs[next];
+                ++active;
+            }
+        }
+        for (; shown < next && (!suite->cases[shown].selected || ended[shown]); ++shown)
+            if (suite->cases[shown].selected)
+                counts[report_test(suite, shown, &runs[shown].result, &reason, baseline, durations, label, log)]++;
+        if (!active)
+            break;
+        handle = wait_test(&status);
+        finish_test(running[handle], suite, status);
+        ended[running[handle]->test] = 1;
+        --active;
+    }
+    abi::host_resize(runs, 0);
+    abi::host_resize(ended, 0);
+    abi::host_resize(reason.data, 0);
+    if (label) {
         HostText summary = {0};
         TestNumber passed = test_number(counts[VERDICT_PASS]), failed = test_number(counts[VERDICT_FAIL]);
         TestNumber errors = test_number(counts[VERDICT_ERROR]);
@@ -1974,8 +2062,9 @@ typedef struct {
     unsigned killed, survived, uncovered, errors;
     unsigned sites, reached_sites, previous_site;
     int previous_reached;
-    /* Runs repeated after exceeding a derived time limit, and how many of them then finished. */
-    unsigned retried, finished;
+    /* Runs repeated after exceeding a derived time limit, and how many of them then finished. Only
+       runs that a verdict used count. UNUSED runs were started ahead and then not needed. */
+    unsigned retried, finished, unused;
     types::uint64_t baseline_time, mutant_time;
     /* Per IR function, 1 + the test that last killed one of its mutants before its time limit, or 0. */
     unsigned *killers;
@@ -2022,81 +2111,257 @@ static unsigned mutant_time_limit(const types::TestOptions *options, types::uint
     return limit < options->timeout_ms ? (unsigned)limit : options->timeout_ms;
 }
 
-/* Run TEST against MUTANT. A run that exceeds the limit derived from the baseline is repeated
-   once with a longer limit, so that a slow host does not turn a slow mutant into a timeout. A
-   run that ended before reaching the mutation site behaved like the baseline so far, so its
-   repetition gets the whole --timeout-ms. When the repetition times out as well, the first run
-   decides, since a starved repetition may not have reached the site yet. */
-static TestOutcome run_mutant(const types::TestSuite *suite, const types::TestOptions *options,
-                              const char *directory, char *program, unsigned test, unsigned mutant,
-                              types::uint64_t baseline, MutationSummary *summary)
+/* The state of one test run against one mutant. */
+enum { RUN_WAITING, RUN_ACTIVE, RUN_DONE };
+
+/* The outcome of a test run against a mutant, as far as the verdict on the mutant needs it:
+   whether it ended at its time limit, whether it was repeated with a longer limit and then
+   finished, and whether the verdict used it. */
+typedef struct {
+    int state, verdict, timeout, retried, finished, used;
+    char *reason;
+    types::uint64_t elapsed;
+} MutantRun;
+
+/* How far the verdict on a mutant has got. STEP is the next test in its order and NEXT the next
+   mutant of the same IR function in the batch. */
+typedef struct {
+    unsigned next, step;
+    int resolved, selected, run, verdict;
+    const char *decider, *reason;
+    types::uint64_t elapsed;
+} MutantVerdict;
+
+/* A test process started for a mutant. FIRST keeps the first run while a confirming run
+   repeats it. */
+typedef struct {
+    TestRun run;
+    TestOutcome first;
+    unsigned mutant, test, limit;
+    int reached, retry;
+} MutantJob;
+
+/* The mutants of one batch, numbered from the first one of the batch. Those of one IR function
+   form a chain that is judged in ID order, because the test that last killed a mutant of the
+   function runs first. Chains run at the same time, and while each run that a chain waits for
+   is in progress the runs that the chain will probably need next start. Verdicts use only the
+   outcomes of the runs, never the order in which the runs end. Stable run outcomes give the
+   same verdicts for any --jobs value.
+   JOBS is indexed by process handle; CHAINS holds the first mutant of each chain without a
+   verdict. */
+typedef struct {
+    const types::TestSuite *suite;
+    const types::TestOptions *options;
+    const types::MutationBatch *batch;
+    const char *directory;
+    char *program;
+    unsigned char *const *baseline;
+    const types::uint64_t *durations;
+    MutationSummary *summary;
+    MutantRun *runs;
+    MutantVerdict *verdicts;
+    MutantJob *jobs;
+    unsigned *chains;
+    unsigned count, chain_count, shown, active;
+} MutantSchedule;
+
+/* How many mutants ahead of its chain a run may start. */
+enum { MUTANT_LOOKAHEAD = 64 };
+
+static MutantRun *mutant_run(const MutantSchedule *s, unsigned mutant, unsigned test)
 {
-    unsigned limit = mutant_time_limit(options, baseline), site = suite->mutants[mutant].site;
-    TestOutcome first = execute_test(suite, options, directory, program, test, mutant + 1, limit, 0), result;
-    int reached = first.reach && first.reach[site];
-    if (first.status != TEST_TIMEOUT || limit >= options->timeout_ms)
-        return first;
-    if (!reached || limit > options->timeout_ms / MUTANT_TIMEOUT_CONFIRMATION)
-        limit = options->timeout_ms;
-    else
-        limit *= MUTANT_TIMEOUT_CONFIRMATION;
-    result = execute_test(suite, options, directory, program, test, mutant + 1, limit, ".retry");
-    summary->retried++;
-    summary->finished += result.status != TEST_TIMEOUT;
-    if (result.status == TEST_TIMEOUT && reached) {
-        first.elapsed += result.elapsed;
-        release_outcome(&result);
-        return first;
-    }
-    result.elapsed += first.elapsed;
-    release_outcome(&first);
-    return result;
+    return &s->runs[(types::size_t)mutant * s->suite->count + test];
 }
 
-/* Judge each mutant of BATCH with the selected tests that reached its site in the baseline.
-   The test that last killed a mutant of the same function other than by a timeout runs first,
-   then the others in their order. The first test that fails kills the mutant and the first
-   harness error makes it an ERROR. */
-static void run_mutants(const types::TestSuite *suite, const types::TestOptions *options,
-                        const char *directory, char *program, unsigned char *const *baseline,
-                        const types::uint64_t *durations, const types::MutationBatch *batch,
-                        MutationSummary *summary)
+/* The test that STEP of the order of MUTANT runs when KILLER, 1 + a test or 0, runs first, or -1
+   when the step runs nothing. SELECTED is set when a selected test with baseline data could
+   judge the mutant. The killer runs first, then the others in their order. */
+static int mutant_step(const MutantSchedule *s, const types::Mutant *mutant, unsigned step, unsigned killer,
+                       int *selected)
 {
-    unsigned i, j, step;
-    HostText reason = {0};
-    for (i = batch->first; i < batch->end; ++i) {
-        const types::Mutant *mutant = &suite->mutants[i];
-        unsigned killer = summary->killers[mutant->function];
-        int selected = 0, run = 0, verdict = VERDICT_PASS;
-        const char *decider = 0;
-        types::uint64_t elapsed = 0;
-        for (step = 0; step <= suite->count && verdict == VERDICT_PASS; ++step) {
-            TestOutcome result;
-            j = step ? step - 1 : killer - 1;
-            if (step ? j + 1 == killer : !killer)
+    unsigned test = step ? step - 1 : killer - 1;
+    if (step ? test + 1 == killer : !killer)
+        return -1;
+    if (!mutant->tests[test] || !s->baseline[test])
+        return -1;
+    *selected = 1;
+    return s->baseline[test][mutant->site] ? (int)test : -1;
+}
+
+/* Judge the mutants of the chain at *HEAD in ID order with the runs that have ended, and leave
+   *HEAD at the first mutant that still waits for a run. The first test that fails kills the
+   mutant and the first harness error makes it an ERROR. */
+static void resolve_chain(MutantSchedule *s, unsigned *head)
+{
+    const types::TestSuite *suite = s->suite;
+    while (*head < s->count) {
+        MutantVerdict *verdict = &s->verdicts[*head];
+        const types::Mutant *mutant = &suite->mutants[s->batch->first + *head];
+        unsigned *killer = &s->summary->killers[mutant->function];
+        for (; verdict->step <= suite->count && verdict->verdict == VERDICT_PASS; ++verdict->step) {
+            int test = mutant_step(s, mutant, verdict->step, *killer, &verdict->selected);
+            MutantRun *run;
+            if (test < 0)
                 continue;
-            if (!mutant->tests[j] || !baseline[j])
-                continue;
-            selected = 1;
-            if (!baseline[j][mutant->site])
-                continue;
-            run = 1;
-            result = run_mutant(suite, options, directory, program, j, i, durations[j], summary);
-            elapsed += result.elapsed;
-            verdict = test_verdict(suite, &suite->cases[j], &result, &reason);
-            if (verdict != VERDICT_ERROR && !result.reach[mutant->site]) {
-                reason.size = 0;
-                test_literal(&reason, "the mutation site was not reached");
-                verdict = VERDICT_ERROR;
+            verdict->run = 1;
+            run = mutant_run(s, *head, (unsigned)test);
+            if (run->state != RUN_DONE)
+                return;
+            run->used = 1;
+            verdict->elapsed += run->elapsed;
+            verdict->verdict = run->verdict;
+            s->summary->retried += run->retried;
+            s->summary->finished += run->finished;
+            if (run->verdict != VERDICT_PASS) {
+                verdict->decider = suite->cases[test].name;
+                verdict->reason = run->reason;
             }
-            if (verdict != VERDICT_PASS)
-                decider = suite->cases[j].name;
             /* A test that only ended at its time limit would make a poor first choice. */
-            if (verdict == VERDICT_FAIL && result.status != TEST_TIMEOUT)
-                summary->killers[mutant->function] = j + 1;
-            release_outcome(&result);
+            if (run->verdict == VERDICT_FAIL && !run->timeout)
+                *killer = (unsigned)test + 1;
         }
-        if (!selected)
+        verdict->resolved = 1;
+        *head = verdict->next;
+    }
+}
+
+/* Find the first run of the chain at HEAD that has not started, assuming that each run in
+   progress decides its mutant without changing which test runs first. Returns how many mutants
+   ahead of HEAD the run lies, or -1 when there is none within the lookahead. */
+static int next_mutant_run(const MutantSchedule *s, unsigned head, unsigned *mutant, unsigned *test)
+{
+    const types::TestSuite *suite = s->suite;
+    unsigned current = head, killer = s->summary->killers[suite->mutants[s->batch->first + head].function];
+    int depth;
+    for (depth = 0; current < s->count && depth < MUTANT_LOOKAHEAD; ++depth) {
+        const types::Mutant *candidate = &suite->mutants[s->batch->first + current];
+        unsigned step = current == head ? s->verdicts[head].step : 0;
+        int decided = 0, selected = 0;
+        for (; step <= suite->count && !decided; ++step) {
+            int j = mutant_step(s, candidate, step, killer, &selected);
+            const MutantRun *run;
+            if (j < 0)
+                continue;
+            run = mutant_run(s, current, (unsigned)j);
+            if (run->state == RUN_WAITING) {
+                *mutant = current;
+                *test = (unsigned)j;
+                return depth;
+            }
+            decided = run->state == RUN_ACTIVE || run->verdict != VERDICT_PASS;
+            if (run->state == RUN_DONE && run->verdict == VERDICT_FAIL && !run->timeout)
+                killer = (unsigned)j + 1;
+        }
+        current = s->verdicts[current].next;
+    }
+    return -1;
+}
+
+/* Choose the next run to start: the run of the earliest mutant that its chain waits for, else
+   the run that lies the fewest mutants ahead of its chain. With one job this repeats the order
+   of judging one mutant after the other. */
+static int pick_mutant_run(const MutantSchedule *s, unsigned *mutant, unsigned *test)
+{
+    unsigned i, candidate = 0, j = 0;
+    int best = -1, depth;
+    for (i = 0; i < s->chain_count; ++i) {
+        if (s->chains[i] >= s->count)
+            continue;
+        depth = next_mutant_run(s, s->chains[i], &candidate, &j);
+        if (depth >= 0 && (best < 0 || depth < best || (depth == best && candidate < *mutant))) {
+            best = depth;
+            *mutant = candidate;
+            *test = j;
+        }
+    }
+    return best >= 0;
+}
+
+/* Record the outcome of the run in JOB. A run that exceeds the limit derived from the baseline is
+   first repeated once with a longer limit, so that a slow host does not turn a slow mutant into
+   a timeout. A run that ended before reaching the mutation site behaved like the baseline so
+   far, so its repetition gets the whole --timeout-ms. When the repetition times out as well, the
+   first run decides, since a starved repetition may not have reached the site yet. */
+static void end_mutant_run(MutantSchedule *s, MutantJob *job)
+{
+    const types::TestOptions *options = s->options;
+    const types::Mutant *mutant = &s->suite->mutants[s->batch->first + job->mutant];
+    MutantRun *run = mutant_run(s, job->mutant, job->test);
+    TestOutcome result = job->run.result;
+    HostText reason = {0};
+    if (!job->retry && result.status == TEST_TIMEOUT && job->limit < options->timeout_ms) {
+        int handle;
+        job->first = result;
+        job->reached = result.reach && result.reach[mutant->site];
+        if (!job->reached || job->limit > options->timeout_ms / MUTANT_TIMEOUT_CONFIRMATION)
+            job->limit = options->timeout_ms;
+        else
+            job->limit *= MUTANT_TIMEOUT_CONFIRMATION;
+        job->retry = 1;
+        handle = start_test(&job->run, s->suite, options, s->directory, s->program, job->test,
+                            s->batch->first + job->mutant + 1, job->limit, ".retry");
+        if (handle >= 0) {
+            s->jobs[handle] = *job;
+            s->active++;
+            return;
+        }
+        result = job->run.result;
+    }
+    if (job->retry) {
+        run->retried = 1;
+        run->finished = result.status != TEST_TIMEOUT;
+        if (result.status == TEST_TIMEOUT && job->reached) {
+            job->first.elapsed += result.elapsed;
+            release_outcome(&result);
+            result = job->first;
+        } else {
+            result.elapsed += job->first.elapsed;
+            release_outcome(&job->first);
+        }
+    }
+    run->verdict = test_verdict(s->suite, &s->suite->cases[job->test], &result, &reason);
+    if (run->verdict != VERDICT_ERROR && !result.reach[mutant->site]) {
+        reason.size = 0;
+        test_literal(&reason, "the mutation site was not reached");
+        run->verdict = VERDICT_ERROR;
+    }
+    run->timeout = result.status == TEST_TIMEOUT;
+    run->elapsed = result.elapsed;
+    run->reason = reason.size ? (char *)test_text(&reason) : 0;
+    run->state = RUN_DONE;
+    release_outcome(&result);
+}
+
+static void start_mutant_run(MutantSchedule *s, unsigned mutant, unsigned test)
+{
+    MutantJob job;
+    int handle;
+    abi::memset(&job, 0, sizeof job);
+    job.mutant = mutant;
+    job.test = test;
+    job.limit = mutant_time_limit(s->options, s->durations[test]);
+    mutant_run(s, mutant, test)->state = RUN_ACTIVE;
+    handle = start_test(&job.run, s->suite, s->options, s->directory, s->program, test,
+                        s->batch->first + mutant + 1, job.limit, 0);
+    if (handle < 0) {
+        end_mutant_run(s, &job);
+        return;
+    }
+    s->jobs[handle] = job;
+    s->active++;
+}
+
+/* Report the mutants with verdicts in ID order. A mutant that no selected test could judge has
+   no row. */
+static void show_mutants(MutantSchedule *s)
+{
+    MutationSummary *summary = s->summary;
+    while (s->shown < s->count && s->verdicts[s->shown].resolved) {
+        const MutantVerdict *verdict = &s->verdicts[s->shown];
+        unsigned i = s->batch->first + s->shown++;
+        const types::Mutant *mutant = &s->suite->mutants[i];
+        int run = verdict->run;
+        if (!verdict->selected)
             continue;
         if (!summary->sites || summary->previous_site != mutant->site) {
             summary->sites++;
@@ -2107,19 +2372,90 @@ static void run_mutants(const types::TestSuite *suite, const types::TestOptions 
             summary->reached_sites++;
             summary->previous_reached = 1;
         }
-        if (verdict == VERDICT_ERROR)
+        if (verdict->verdict == VERDICT_ERROR)
             summary->errors++;
-        else if (verdict == VERDICT_FAIL)
+        else if (verdict->verdict == VERDICT_FAIL)
             summary->killed++;
         else if (run)
             summary->survived++;
         else
             summary->uncovered++;
-        mutation_row(summary, verdict == VERDICT_ERROR ? VERDICT_ERROR : verdict == VERDICT_FAIL ? RESULT_KILLED
-                     : run ? RESULT_SURVIVED : RESULT_UNCOVERED, i + 1, mutant, decider, test_text(&reason),
-                     elapsed);
+        mutation_row(summary, verdict->verdict == VERDICT_ERROR ? VERDICT_ERROR
+                     : verdict->verdict == VERDICT_FAIL ? RESULT_KILLED : run ? RESULT_SURVIVED : RESULT_UNCOVERED,
+                     i + 1, mutant, verdict->decider, verdict->reason, verdict->elapsed);
     }
-    abi::host_resize(reason.data, 0);
+}
+
+/* Judge each mutant of BATCH with the selected tests that reached its site in the baseline, with
+   up to --jobs test processes at a time. */
+static void run_mutants(const types::TestSuite *suite, const types::TestOptions *options,
+                        const char *directory, char *program, unsigned char *const *baseline,
+                        const types::uint64_t *durations, const types::MutationBatch *batch,
+                        MutationSummary *summary)
+{
+    MutantSchedule s;
+    unsigned *latest = abi::host_resize(0, types::MAX_FUNCS * sizeof *latest);
+    unsigned i, mutant = 0, test = 0;
+    types::size_t runs, k;
+    abi::memset(&s, 0, sizeof s);
+    s.suite = suite;
+    s.options = options;
+    s.batch = batch;
+    s.directory = directory;
+    s.program = program;
+    s.baseline = baseline;
+    s.durations = durations;
+    s.summary = summary;
+    s.count = batch->end - batch->first;
+    runs = (types::size_t)s.count * suite->count;
+    s.runs = abi::host_resize(0, runs * sizeof *s.runs + 1);
+    abi::memset(s.runs, 0, runs * sizeof *s.runs);
+    s.verdicts = abi::host_resize(0, s.count * sizeof *s.verdicts + 1);
+    abi::memset(s.verdicts, 0, s.count * sizeof *s.verdicts);
+    s.chains = abi::host_resize(0, s.count * sizeof *s.chains + 1);
+    s.jobs = abi::host_resize(0, types::MAX_TEST_JOBS * sizeof *s.jobs);
+    /* Link the mutants of each function in ID order; the first one starts the chain. */
+    for (i = 0; i < s.count; ++i)
+        latest[suite->mutants[batch->first + i].function] = s.count;
+    for (i = s.count; i; --i) {
+        unsigned function = suite->mutants[batch->first + i - 1].function;
+        s.verdicts[i - 1].next = latest[function];
+        latest[function] = i - 1;
+    }
+    for (i = 0; i < s.count; ++i)
+        if (latest[suite->mutants[batch->first + i].function] == i)
+            s.chains[s.chain_count++] = i;
+    for (;;) {
+        int status, handle, picked = 0;
+        MutantJob job;
+        for (i = 0; i < s.chain_count; ++i)
+            resolve_chain(&s, &s.chains[i]);
+        show_mutants(&s);
+        while (s.active < free_jobs(options) && pick_mutant_run(&s, &mutant, &test)) {
+            start_mutant_run(&s, mutant, test);
+            picked = 1;
+        }
+        if (!s.active && !picked)
+            break;
+        if (!s.active)
+            continue;
+        handle = wait_test(&status);
+        job = s.jobs[handle];
+        s.active--;
+        finish_test(&job.run, suite, status);
+        end_mutant_run(&s, &job);
+    }
+    if (s.shown != s.count)
+        abi::fail((source::Location){0}, "mutation runs stopped before every mutant had a verdict", 0);
+    for (k = 0; k < runs; ++k) {
+        summary->unused += s.runs[k].state == RUN_DONE && !s.runs[k].used;
+        abi::host_resize(s.runs[k].reason, 0);
+    }
+    abi::host_resize(s.runs, 0);
+    abi::host_resize(s.verdicts, 0);
+    abi::host_resize(s.chains, 0);
+    abi::host_resize(s.jobs, 0);
+    abi::host_resize(latest, 0);
 }
 
 /* Killed / (killed + survived + uncovered). Errors are left out of the score and fail the
@@ -2221,30 +2557,86 @@ static void describe_mutation_run(HostText *log, const char *manifest, const typ
     test_format(log, "Mutants: %s at %s sites\n", values);
 }
 
-/* Start a new test program once without a test. macOS checks the signature of a program the first
-   time it runs, which would otherwise count towards the baseline duration of its first test. */
-static void warm_up(const types::TestOptions *options, const char *directory, char *program)
-{
-    char *argv[3], **arguments = argv;
-    HostText output = {0}, errors = {0};
-    const char *values[] = {directory};
-    test_format(&output, "%s/warm-up.stdout", values);
-    test_format(&errors, "%s/warm-up.stderr", values);
-    if (options->runner)
-        *arguments++ = (char *)options->runner;
-    *arguments++ = program;
-    *arguments = 0;
-    abi::host_run_test(argv, options->environment, options->timeout_ms, test_text(&output), test_text(&errors));
-    abi::host_resize(output.data, 0);
-    abi::host_resize(errors.data, 0);
-}
-
 static void link_test_program(char *program, const types::Target *target, types::Module *module,
                               types::Code *code, types::ObjectImage objects[2])
 {
     abi::object_link_images(program, target, module, code, objects, 2);
     abi::code_reset(code);
     abi::ir_free_module(module);
+}
+
+/* The folder and program of a mutation batch and the output files of its warm-up run. WARMING is
+   set once the warm-up has started on the side. */
+typedef struct {
+    HostText folder, program, output, errors;
+    unsigned index;
+    int warming;
+} BatchProgram;
+
+/* Link the program of mutation batch INDEX into its folder, a subdirectory when there are several
+   batches. */
+static void prepare_batch(BatchProgram *batch, unsigned index, const char *directory, const types::TestSuite *suite,
+                          const types::Target *target, types::Module *module, types::Code *code,
+                          types::ObjectImage objects[2])
+{
+    TestNumber number = test_number(index + 1);
+    const char *values[] = {directory, number.text};
+    abi::memset(batch, 0, sizeof *batch);
+    batch->index = index;
+    test_format(&batch->folder, suite->batch_count > 1 ? "%s/batch-%s" : "%s", values);
+    if (suite->batch_count > 1)
+        abi::host_cache_directory(test_text(&batch->folder));
+    values[0] = test_text(&batch->folder);
+    test_format(&batch->program, "%s/suite", values);
+    test_format(&batch->output, "%s/warm-up.stdout", values);
+    test_format(&batch->errors, "%s/warm-up.stderr", values);
+    objects[0] = suite->batches[index].object;
+    link_test_program((char *)test_text(&batch->program), target, module, code, objects);
+}
+
+static void release_batch(BatchProgram *batch)
+{
+    abi::host_resize(batch->folder.data, 0);
+    abi::host_resize(batch->program.data, 0);
+    abi::host_resize(batch->output.data, 0);
+    abi::host_resize(batch->errors.data, 0);
+    abi::memset(batch, 0, sizeof *batch);
+}
+
+/* Start a new test program once without a test and return the process, or -1. macOS checks the
+   signature of a program the first time it runs, which would otherwise count towards the
+   baseline duration of its first test. */
+static int start_warm_up(const types::TestOptions *options, BatchProgram *batch)
+{
+    char *argv[3], **arguments = argv;
+    if (options->runner)
+        *arguments++ = (char *)options->runner;
+    *arguments++ = (char *)test_text(&batch->program);
+    *arguments = 0;
+    return abi::host_start_test(argv, options->environment, options->timeout_ms, test_text(&batch->output),
+                                test_text(&batch->errors));
+}
+
+/* Wait until the warm-up that started on the side has ended. */
+static void finish_warm_up(void)
+{
+    int status;
+    while (warm_up_handle >= 0) {
+        int handle = abi::host_wait_test(&status);
+        if (handle < 0 || handle == warm_up_handle)
+            warm_up_handle = -1;
+    }
+}
+
+/* Make sure that BATCH has run once before its baseline. Its warm-up either started while the
+   previous batch ran or runs now. */
+static void warm_up(const types::TestOptions *options, BatchProgram *batch)
+{
+    int status;
+    if (batch->warming)
+        finish_warm_up();
+    else if (start_warm_up(options, batch) >= 0)
+        wait_test(&status);
 }
 
 static int run_mutation_batches(const char *directory, const char *manifest, const char *target_path,
@@ -2255,11 +2647,15 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
     unsigned char **baseline = abi::host_resize(0, suite->count * sizeof *baseline);
     types::uint64_t *durations = abi::host_resize(0, suite->count * sizeof *durations);
     MutationSummary summary = {0};
+    BatchProgram current, next;
     unsigned i, j, built = 0;
     int status = 0, stopped = 0, first = 1;
     TestNumber batches = test_number(suite->batch_count), built_count, baseline_time, mutant_time, retried, finished;
-    const char *values[] = {batches.text, 0, 0, 0};
+    TestNumber jobs = test_number(test_jobs(options)), unused;
+    const char *values[] = {batches.text, 0, 0, 0, 0, 0};
     HostText count = {0}, report = {0};
+    abi::memset(&current, 0, sizeof current);
+    abi::memset(&next, 0, sizeof next);
     summary.killers = abi::host_resize(0, types::MAX_FUNCS * sizeof *summary.killers);
     abi::memset(summary.killers, 0, types::MAX_FUNCS * sizeof *summary.killers);
     describe_mutation_run(&summary.report, manifest, target, target_path, suite, options);
@@ -2272,8 +2668,7 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
     abi::host_resize(count.data, 0);
     for (i = 0; i < suite->batch_count && !stopped; ++i) {
         const types::MutationBatch *batch = &suite->batches[i];
-        TestNumber number = test_number(i + 1);
-        HostText folder = {0}, program = {0}, header = {0};
+        HostText header = {0};
         const char *name;
         types::uint64_t begin;
         int baseline_status;
@@ -2292,21 +2687,28 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
         }
         mutation_message(&summary, &header);
         abi::host_resize(header.data, 0);
-        values[0] = directory;
-        values[1] = number.text;
-        test_format(&folder, suite->batch_count > 1 ? "%s/batch-%s" : "%s", values);
-        if (suite->batch_count > 1)
-            abi::host_cache_directory(test_text(&folder));
-        values[0] = test_text(&folder);
-        test_format(&program, "%s/suite", values);
-        name = test_text(&program) + abi::strlen(directory) + 1;
-        objects[0] = batch->object;
-        link_test_program(program.data, target, module, code, objects);
+        if (next.program.data && next.index == i) {
+            current = next;
+            abi::memset(&next, 0, sizeof next);
+        } else {
+            prepare_batch(&current, i, directory, suite, target, module, code, objects);
+        }
+        name = test_text(&current.program) + abi::strlen(directory) + 1;
         abi::memset(baseline, 0, suite->count * sizeof *baseline);
         abi::memset(durations, 0, suite->count * sizeof *durations);
+        /* With more than one job, the next program is linked now and warms up while this batch
+           runs. */
+        for (j = i + 1; j < suite->batch_count && !suite->batches[j].object.bytes; ++j)
+            continue;
+        if (j < suite->batch_count && test_jobs(options) > 1)
+            prepare_batch(&next, j, directory, suite, target, module, code, objects);
         begin = abi::host_monotonic_ns();
-        warm_up(options, folder.data, program.data);
-        baseline_status = run_tests(suite, options, folder.data, program.data, baseline, durations,
+        warm_up(options, &current);
+        if (next.program.data) {
+            warm_up_handle = start_warm_up(options, &next);
+            next.warming = warm_up_handle >= 0;
+        }
+        baseline_status = run_tests(suite, options, current.folder.data, current.program.data, baseline, durations,
                                     first ? "Baseline" : 0, &summary.report);
         summary.baseline_time += abi::host_monotonic_ns() - begin;
         if (baseline_status && first) {
@@ -2325,15 +2727,18 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
             }
         } else {
             begin = abi::host_monotonic_ns();
-            run_mutants(suite, options, folder.data, program.data, baseline, durations, batch, &summary);
+            run_mutants(suite, options, current.folder.data, current.program.data, baseline, durations, batch,
+                        &summary);
             summary.mutant_time += abi::host_monotonic_ns() - begin;
         }
         for (j = 0; j < suite->count; ++j)
             abi::host_resize(baseline[j], 0);
-        abi::host_resize(folder.data, 0);
-        abi::host_resize(program.data, 0);
+        release_batch(&current);
         first = 0;
     }
+    /* A stopped run leaves the warm-up of the next program behind. */
+    finish_warm_up();
+    release_batch(&next);
     abi::host_resize(baseline, 0);
     abi::host_resize(durations, 0);
     abi::host_resize(summary.killers, 0);
@@ -2343,13 +2748,18 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
     mutant_time = test_number(summary.mutant_time / 1000000);
     retried = test_number(summary.retried);
     finished = test_number(summary.finished);
+    unused = test_number(summary.unused);
     values[0] = baseline_time.text;
     values[1] = mutant_time.text;
-    values[2] = retried.text;
-    values[3] = finished.text;
-    /* Whether a run needed a second chance depends on the host, so it is reported with the times. */
-    test_format(&summary.report, "Time: baseline %s ms, mutants %s ms; %s runs retried after the derived "
-                                 "timeout, %s of them finished\n", values);
+    values[2] = jobs.text;
+    values[3] = unused.text;
+    values[4] = retried.text;
+    values[5] = finished.text;
+    /* Whether a run needed a second chance depends on the host, and how many runs started ahead
+       were not needed depends on --jobs, so both are reported with the times. */
+    test_format(&summary.report, "Time: baseline %s ms, mutants %s ms with %s jobs, %s runs started ahead "
+                                 "and not needed; %s runs retried after the derived timeout, %s of them "
+                                 "finished\n", values);
     values[0] = directory;
     test_format(&report, "%s/mutation.log", values);
     abi::host_write(test_text(&report), summary.report.data, summary.report.size, 0);
