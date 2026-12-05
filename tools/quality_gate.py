@@ -31,6 +31,7 @@ COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
 COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
 COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.c")
 COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.c")
+COVERAGE_BRANCH_DELTAS_SOURCE = Path("tests/native_coverage_branch_deltas.c")
 COVERAGE_REGIONS_SOURCE = Path("tests/native_coverage_regions.c")
 COVERAGE_TEST_SOURCE = Path("tests/native_coverage_test.ccx")
 COVERAGE_TEST_MANIFEST = Path("tests/native_coverage_test.build")
@@ -194,7 +195,7 @@ def pid_profile(runner, program, output, log, env, args=()):
     if len(profiles) == 1:
         _, _, suffix = profiles[0].stem.partition("-")
         pid, _, repeated = suffix.partition("-")
-        if pid.isdecimal() and int(pid) > 0 and pid == repeated:
+        if pid.isdecimal() and 0 < int(pid) <= 2**31 - 1 and pid == repeated:
             return profiles[0]
     return None
 
@@ -595,14 +596,14 @@ def verify_native_test_coverage(compiler, directory, rv64, env):
         raise GateError(f"coverage map overwrote a test build input. See {log}")
 
 
-def native_branch_program(compiler, report, runner, log, env):
+def native_branch_program(compiler, report, runner, log, env, fixture=COVERAGE_BRANCHES_SOURCE):
     tool = [sys.executable, ROOT / "tools/coverage.py"]
     results = []
     for optimization in ("-O0", "-O1"):
         program, mapping, profile, result = (report / f"{optimization[1:]}{suffix}" for suffix in
                                              ("", ".map", ".profile", ".json"))
         command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", optimization,
-                 f"--coverage-map={mapping}", COVERAGE_BRANCHES_SOURCE, "-o", program], log, env)
+                 f"--coverage-map={mapping}", fixture, "-o", program], log, env)
         run_coverage_profile(runner, program, profile, log, env)
         command([*tool, mapping, profile], log, output=result)
         results.append(json.loads(result.read_text()))
@@ -656,6 +657,45 @@ def compare_native_branches(compiler, clang, cov, profdata, report, runner, env)
     if not unevaluated:
         raise GateError(f"lcov did not distinguish branches that were never evaluated. See {lcov_report}")
     return native
+
+
+def verify_folded_branch_deltas(compiler, clang, cov, profdata, report, runner, env):
+    fixture = COVERAGE_BRANCH_DELTAS_SOURCE
+    report.mkdir()
+    log = report / "branches.log"
+    native = native_branch_program(compiler, report, runner, log, env, fixture)
+    branches = native["files"][str(fixture)]["branches"]
+    ccx_counts = {(site["line"], site["column"]): (site["true"], site["false"]) for site in branches}
+
+    reference, raw, profile, annotated = (report / file for file in ("llvm", "llvm.profraw", "llvm.profdata", "llvm.txt"))
+    build(clang, [fixture], reference,
+          ["-O0", "-fprofile-instr-generate", "-fcoverage-mapping", "-Wno-constant-logical-operand", "-Wno-self-assign"],
+          log)
+    command([reference], log, {**env, "LLVM_PROFILE_FILE": str(raw)}, expected=42)
+    command([profdata, "merge", "-sparse", raw, "-o", profile], log)
+    command([cov, "show", reference, f"-instr-profile={profile}", "-show-branches=count"], log, output=annotated)
+    llvm_counts = {
+        (int(line), int(col)): tuple(None if field == "Folded" else int(field.split(": ")[1]) for field in (yes, no))
+        for line, col, yes, no in re.findall(r"Branch \((\d+):(\d+)\): \[([^,]+), ([^\]]+)\]", annotated.read_text())
+    }
+    # Each pair lists measured CCX counts and the alternative reported by LLVM 20. A later LLVM
+    # may report the same counts as CCX for that source location.
+    allowed = {
+        (13, 14): ((1, None), (0, None)),  # a && 1
+        (14, 9): ((1, None), (0, None)),   # 1 && 1
+        (14, 14): ((1, None), (0, None)),
+        (15, 9): ((None, 1), (None, 0)),   # 0 || 0
+        (15, 14): ((None, 1), (None, 0)),
+        (17, 20): ((1, None), (0, None)),  # 0 || (a && 1)
+        (19, 10): ((1, None), (0, None)),  # (1 ? 0 : 1) || a
+        (21, 10): (None, (0, None)),      # case 1 && 1
+        (21, 15): (None, (0, None)),
+    }
+    for location in ccx_counts.keys() | llvm_counts.keys() | allowed.keys():
+        ccx_count, llvm_count = ccx_counts.get(location), llvm_counts.get(location)
+        measured, alternative = allowed.get(location, (ccx_count, ccx_count))
+        if ccx_count != measured or llvm_count not in (measured, alternative):
+            raise GateError(f"unaccounted folded branch difference at {fixture}:{location}. See {log}")
 
 
 def coverage(cov, profdata, cli, unit, runtime, report):
@@ -985,6 +1025,7 @@ def run(args, report):
 
     print("Comparing CCX and LLVM branch counts", flush=True)
     native_branches = compare_native_branches(cli, clang, cov, profdata, report / "native-branches", runner, env)
+    verify_folded_branch_deltas(cli, clang, cov, profdata, report / "native-branch-deltas", runner, env)
     native_regions = verify_native_regions(cli, report / "native-regions", runner, env)
     verify_native_test_coverage(cli, report / "native-test-coverage", runner, env)
 
