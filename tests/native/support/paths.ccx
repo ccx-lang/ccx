@@ -152,10 +152,8 @@ void keeps_the_root_of_absolute_paths(void)
     different("/..", "..");
 }
 
-/* Linux ELF targets accept coverage output; the source digest starts with the target identity. */
-#test
-#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
-void starts_coverage_for_linux_elf(void)
+/* The source digest starts with the target identity on both object formats. */
+static void starts_coverage(const char *os, int format)
 {
     static const unsigned char expected[types::DIGEST_SIZE] = {
         0x0e, 0xbf, 0x0b, 0x3f, 0x28, 0x83, 0xaa, 0xec, 0x1a, 0x49, 0x93, 0xe4, 0x30, 0x37, 0x34, 0x42,
@@ -164,8 +162,8 @@ void starts_coverage_for_linux_elf(void)
     unsigned char digest[types::DIGEST_SIZE];
     unsigned i;
     abi::strcpy(target.name, "probe");
-    abi::strcpy(target.os, "linux");
-    target.format = types::OBJECT_ELF;
+    abi::strcpy(target.os, os);
+    target.format = format;
     target.char_signed = 1;
     target.int_align = 4;
     target.long_align = 8;
@@ -180,13 +178,37 @@ void starts_coverage_for_linux_elf(void)
         assert(digest[i] == expected[i]);
 }
 
+#test
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+void starts_coverage_for_linux_elf(void)
+{
+    starts_coverage("linux", types::OBJECT_ELF);
+}
+
+#test
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+void starts_coverage_for_macos_mach_o(void)
+{
+    starts_coverage("macos", types::OBJECT_MACHO);
+}
+
 #test[exit=1]
 #mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
-void rejects_coverage_for_mach_o(void)
+void rejects_coverage_for_linux_mach_o(void)
 {
     abi::strcpy(target.name, "probe");
     abi::strcpy(target.os, "linux");
     target.format = types::OBJECT_MACHO;
+    abi::coverage_begin(&coverage, &target);
+}
+
+#test[exit=1]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+void rejects_coverage_for_macos_elf(void)
+{
+    abi::strcpy(target.name, "probe");
+    abi::strcpy(target.os, "macos");
+    target.format = types::OBJECT_ELF;
     abi::coverage_begin(&coverage, &target);
 }
 

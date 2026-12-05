@@ -233,13 +233,15 @@ mkdir -p build
 
 ## CCX 原生覆盖率
 
-`--coverage-map=FILE` 为 Linux 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中为函数入口、可执行语句以及自动对象的运行时初始化插入计数调用。短路运算、条件表达式、条件跳转和 `switch` 的逐个 `case` 比较分别记录真假次数。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中为函数入口、可执行语句以及自动对象的运行时初始化插入计数调用。短路运算、条件表达式、条件跳转和 `switch` 的逐个 `case` 比较分别记录真假次数。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
-通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回或通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，包含 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径都最多 4095 字节。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
+通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回时刷新，Linux 也在通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，macOS 在调用 libSystem 的 `exit` 时通过 `atexit` 刷新。两者都覆盖 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径上限为 4095 字节，还须符合平台的路径和文件名限制。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
 
 设置 `CCX_PROFILE_MODE=mmap` 会在启动时展开路径、创建共享映射文件，并在执行过程中更新其中的计数。相对路径按启动时的工作目录解释，映射创建失败时按默认模式尝试刷新。进程因信号终止后可以读取已更新的计数。映射模式适用于单线程程序。`fork` 后父子进程共用启动时创建的文件映射，并发递增同一计数器可能少计。等使用该文件的进程结束后再读取。两种模式均使用普通文件，映射模式的持久化由操作系统管理。
 
 Linux 目标描述可用 `SYS_EXIT_GROUP` 启用对应退出路径的刷新。映射模式使用目标包中的 `SYS_MMAP` 和 `SYS_RT_SIGACTION`。缺少这些可选声明时，仍可从 `main` 返回或通过 `SYS_EXIT` 刷新计数。
+
+macOS 通过 libSystem 在输出目录写出临时文件，完成写入后用 `link` 独占发布。输出目录所在的文件系统需要支持硬链接。对直接调用 `_exit` 或因信号终止的程序，可使用映射模式保留终止前的计数。
 
 覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。两项百分比都可以单独设定阈值。
 
@@ -258,6 +260,8 @@ python3 tools/coverage.py build/example.map build/profiles/example-*.profile --m
 ```sh
 make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp64
 ```
+
+在 macOS 上用 `COVERAGE_TARGET=aarch64-macos-lp64` 或 `COVERAGE_TARGET=x86-64-macos-lp64` 选择架构。Apple Silicon 可经 Rosetta 执行后一种目标。
 
 `make coverage-native` 打印报告目录。原始计数位于该目录的 `profiles/run.*/*.profile`，汇总位于 `coverage.json`。用 `COVERAGE_MIN_LINES` 和 `COVERAGE_MIN_BRANCHES` 设置独立阈值。这条构建、运行和报告路径使用 CCX 静态种子、目标运行环境与项目的 Python 报告工具。[报告工具](tools/coverage.py) · [自测驱动](tools/coverage_check.sh)
 
@@ -279,7 +283,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 - 每个插桩点调用一次计数函数，每个分支占两个计数器，开销约为 3.7 倍。LLVM 直接递增计数，并用计数器表达式推导部分计数。
 - 行的分母只含语句起始行，比 LLVM 少约 21%。续行、花括号、不带初始化的声明、`case` 标号和 `for` 头部各行不计入。报告按行合并同一行的多个插桩点并丢弃列号，因此部分执行的行显示为已覆盖。循环首行的计数是进入次数，不是迭代次数。
 - `&&` 和 `||` 只记录左操作数，复合条件的分支覆盖率会偏高。例如 `if (a && b)` 以 (1,1) 和 (0,0) 执行时，CCX 报告 100%，LLVM 报告 75%。`if (1)`、`while (0)` 等常量条件不折叠，会永久计为未覆盖。`switch` 的 `default` 不是分支，`case` 假分支的含义也与 LLVM 不同。
-- 缺少函数、区域和 MC/DC 覆盖、带注解的源码、HTML、lcov 导出、文本汇总和原子计数。尚未接入 macOS 目标及 `ccx test`。`make coverage-native` 只运行 `check.sh`，因此 `optimize.ccx` 和 `mutate.ccx` 几乎未被度量。
+- 缺少函数、区域和 MC/DC 覆盖、带注解的源码、HTML、lcov 导出、文本汇总和原子计数。尚未接入 `ccx test`。`make coverage-native` 只运行 `check.sh`，因此 `optimize.ccx` 和 `mutate.ccx` 几乎未被度量。
 
 整改项见 [待办清单](TODO.md#原生覆盖率)。
 

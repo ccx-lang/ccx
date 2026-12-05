@@ -10,17 +10,21 @@ if [ -z "$seed" ]; then
 fi
 
 case $target in
-    riscv64-linux-lp64) machine=riscv64; runner=${QEMU_RISCV64:-} ;;
-    aarch64-linux-lp64) machine=aarch64; runner=${QEMU_AARCH64:-} ;;
-    x86-64-linux-lp64) machine=x86_64; runner=${QEMU_X86_64:-} ;;
+    riscv64-linux-lp64) machine=riscv64; runner=${QEMU_RISCV64:-}; manifest=bootstrap.ccx ;;
+    aarch64-linux-lp64) machine=aarch64; runner=${QEMU_AARCH64:-}; manifest=bootstrap.ccx ;;
+    x86-64-linux-lp64) machine=x86_64; runner=${QEMU_X86_64:-}; manifest=bootstrap.ccx ;;
+    aarch64-macos-lp64) machine=arm64; runner=; manifest=bootstrap-macos.ccx ;;
+    x86-64-macos-lp64) machine=x86_64; runner=; manifest=bootstrap-macos.ccx ;;
     *) printf 'unsupported coverage target %s\n' "$target" >&2; exit 2 ;;
 esac
-if [ -z "$runner" ] && { [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != "$machine" ]; }; then
+. tests/runner.sh
+if [ "$manifest" = bootstrap-macos.ccx ]; then
+    find_macos_runner "$machine" || exit 2
+elif [ -z "$runner" ] && { [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != "$machine" ]; }; then
     printf 'native coverage requires a Linux %s runner\n' "$machine" >&2
     exit 2
 fi
 
-. tests/runner.sh
 mkdir -p build/native-quality
 report=$(mktemp -d build/native-quality/run.XXXXXX)
 prune_reports build/native-quality 'run.*'
@@ -29,7 +33,7 @@ mkdir "$report/profiles"
 seed_runner=${COVERAGE_SEED_RUNNER:-}
 compiler="$report/ccx"
 map="$report/coverage.map"
-${seed_runner:+"$seed_runner"} "$seed" build bootstrap.ccx --target-file="targets/$target.target" \
+${seed_runner:+"$seed_runner"} "$seed" build "$manifest" --target-file="targets/$target.target" \
     --coverage-map="$map" -o "$compiler"
 
 export CCX_COVERAGE_COMPILER="$compiler" CCX_COVERAGE_RUNNER="$runner" CCX_COVERAGE_PROFILES="$report/profiles"

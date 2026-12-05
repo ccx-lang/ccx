@@ -786,11 +786,10 @@ static void digest_bytes(unsigned char output[types::DIGEST_SIZE], const void *b
 
 extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target)
 {
-    if (target->format != types::OBJECT_ELF)
-        abi::fail((source::Location){0}, "coverage output is unavailable for target object format", target->name);
     unsigned char layout[4];
-    if (abi::strcmp(target->os, "linux"))
-        abi::fail((source::Location){0}, "coverage output requires a Linux target", target->name);
+    if ((target->format != types::OBJECT_ELF || abi::strcmp(target->os, "linux")) &&
+        (target->format != types::OBJECT_MACHO || abi::strcmp(target->os, "macos")))
+        abi::fail((source::Location){0}, "coverage output requires a Linux or macOS target", target->name);
     coverage->entry_args = -1;
     abi::digest_init(&coverage->sources);
     abi::digest_update(&coverage->sources, target->name, abi::strlen(target->name) + 1);
@@ -848,11 +847,9 @@ static int linux_syscall_number(const types::Target *target, const char *name, c
     return -1;
 }
 
-static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
-                                       const types::Coverage *coverage, const HostText *map)
+static void coverage_linux_prelude(HostText *text, const types::Target *target)
 {
-    const char path[] = "<coverage runtime>";
-    const char syscall[] = "extern long __ccx_coverage_syscall6(long,long,long,long,long,long,long);\n";
+    static const char syscall[] = "extern long __ccx_coverage_syscall6(long,long,long,long,long,long,long);\n";
     const struct {
         const char *name;
         int optional;
@@ -861,62 +858,35 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         {"SYS_UNLINKAT", 0}, {"SYS_RT_SIGPROCMASK", 0}, {"SYS_EXIT", 0},
         {"SYS_RT_SIGACTION", 1}, {"SYS_MMAP", 1}, {"SYS_EXIT_GROUP", 1}
     };
-    static const char support[] =
-        "void __ccx_cov_hit(int n) { ++active_counts[n]; }\n"
-        "void __ccx_cov_branch(int n, int truth) { ++active_counts[n + !truth]; }\n"
-        "enum { path_limit = 4096, current_directory = -100, interrupted = -4,\n"
-        "       open_write = 1, open_create = 64, open_exclusive = 128, close_on_exec = 0x80000,\n"
-        "       signal_block = 0, signal_file_limit = 25, open_read_write = 2,\n"
-        "       protect_read_write = 3, map_shared = 1, signal_ignore = 1 };\n"
-        "static char saved_pattern[path_limit];\n"
-        "static int enabled;\n"
-        "static const char *profile_setting(char **environment, const char *name) {\n"
-        "    for (; *environment; ++environment) {\n"
-        "        const char *entry = *environment;\n"
-        "        unsigned i = 0;\n"
-        "        while (name[i] && entry[i] == name[i]) ++i;\n"
-        "        if (!name[i]) return entry + i;\n"
-        "    }\n"
-        "    return 0;\n"
-        "}\n"
-        "static int save_pattern(const char *pattern) {\n"
-        "    if (!pattern || !*pattern) return 0;\n"
-        "    for (unsigned i = 0; i < path_limit; ++i) {\n"
-        "        saved_pattern[i] = pattern[i];\n"
-        "        if (!saved_pattern[i]) return 1;\n"
-        "    }\n"
-        "    return 0;\n"
-        "}\n"
-        "static int profile_path(char *path, const char *pattern) {\n"
-        "    char digits[20];\n"
-        "    unsigned digits_count = 0, length = 0;\n"
-        "    unsigned long pid;\n"
-        "    pid = (unsigned long)__ccx_coverage_syscall6(0, 0, 0, 0, 0, 0, SYS_GETPID);\n"
-        "    do { digits[digits_count++] = '0' + pid % 10; pid /= 10; } while (pid);\n"
-        "    while (*pattern) {\n"
-        "        if (*pattern == '%' && pattern[1] == 'p') {\n"
-        "            if (digits_count >= path_limit - length) return 0;\n"
-        "            for (unsigned i = digits_count; i; --i) path[length++] = digits[i - 1];\n"
-        "            pattern += 2;\n"
-        "        } else {\n"
-        "            if (length + 1 == path_limit) return 0;\n"
-        "            path[length++] = *pattern++;\n"
-        "        }\n"
-        "    }\n"
-        "    path[length] = 0;\n"
-        "    return 1;\n"
-        "}\n"
-        "static int write_profile(long fd, const void *data, unsigned long size) {\n"
-        "    const unsigned char *p = data;\n"
-        "    while (size) {\n"
-        "        long n = __ccx_coverage_syscall6(fd, (long)p, (long)size, 0, 0, 0, SYS_WRITE);\n"
-        "        if (n == interrupted) continue;\n"
-        "        if (n <= 0) return 0;\n"
-        "        p += n;\n"
-        "        size -= n;\n"
-        "    }\n"
-        "    return 1;\n"
-        "}\n"
+    static const char io[] =
+        "static long profile_pid(void) { return __ccx_coverage_syscall6(0, 0, 0, 0, 0, 0, SYS_GETPID); }\n"
+        "static long profile_write(int fd, const void *data, unsigned long size) {\n"
+        "    return __ccx_coverage_syscall6(fd, (long)data, (long)size, 0, 0, 0, SYS_WRITE);\n"
+        "}\n";
+    unsigned i;
+    text->append(syscall, sizeof syscall - 1);
+    text->append("enum { ", sizeof "enum { " - 1);
+    for (i = 0; i < sizeof syscalls / sizeof syscalls[0]; ++i) {
+        const char *name = syscalls[i].name;
+        int number = linux_syscall_number(target, name, syscalls[i].optional ? 0 : "target lacks syscall for coverage");
+        text->append(name, abi::strlen(name));
+        text->append(" = ", 3);
+        if (number < 0)
+            text->append("-1", 2);
+        else
+            text->decimal((unsigned)number);
+        text->append(", ", 2);
+    }
+    text->append(" };\n", 4);
+    text->append(io, sizeof io - 1);
+}
+
+static void coverage_linux_io(HostText *text)
+{
+    static const char flush[] =
+        "enum { current_directory = -100, open_write = 1, open_create = 64,\n"
+        "       open_exclusive = 128, close_on_exec = 0x80000, signal_block = 0,\n"
+        "       open_read_write = 2, protect_read_write = 3, map_shared = 1, signal_ignore = 1 };\n"
         "static void flush_profile(void) {\n"
         "    char path[path_limit];\n"
         "    int flags = open_write | open_create | open_exclusive | close_on_exec;\n"
@@ -968,7 +938,146 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         "    if (number == SYS_EXIT || (SYS_EXIT_GROUP >= 0 && number == SYS_EXIT_GROUP)) flush_profile();\n"
         "    return __ccx_coverage_syscall6(a, b, c, d, e, f, number);\n"
         "}\n";
-    /* The ELF entry always receives argc and argv so it can locate the initial environment.
+    text->append(flush, sizeof flush - 1);
+    text->append(exit_support, sizeof exit_support - 1);
+}
+
+static const char coverage_macos_prelude[] =
+    "typedef void (*SignalHandler)(int);\n"
+    "struct SignalAction { SignalHandler handler; unsigned mask; int flags; };\n"
+    "extern int sigaction(int, const struct SignalAction *, struct SignalAction *);\n"
+    "extern int *__error(void);\n"
+    "extern int getpid(void);\n"
+    "extern int mkstemp(char *);\n"
+    "extern int close(int);\n"
+    "extern int link(const char *, const char *);\n"
+    "extern int unlink(const char *);\n"
+    "extern long write(int, const void *, unsigned long);\n"
+    "extern void *mmap(void *, unsigned long, int, int, int, long);\n"
+    "extern int munmap(void *, unsigned long);\n"
+    "extern int atexit(void (*)(void));\n"
+    "static long profile_pid(void) { return getpid(); }\n"
+    "static long profile_write(int fd, const void *data, unsigned long size) {\n"
+    "    long n = write(fd, data, size);\n"
+    "    return n < 0 ? -*__error() : n;\n"
+    "}\n";
+
+static const char coverage_macos_io[] =
+    "enum { protect_read_write = 3, map_shared = 1 };\n"
+    /* A temporary sibling gives mkstemp a fixed signature on both Darwin ABIs.
+       Publish with link so the destination is created exclusively and contains a complete header. */
+    "static int create_profile(const char *path, char *temporary) {\n"
+    "    const char suffix[] = \".ccx-profile.XXXXXX\";\n"
+    "    unsigned directory = 0;\n"
+    "    for (unsigned i = 0; path[i]; ++i) if (path[i] == '/') directory = i + 1;\n"
+    "    if (directory > path_limit - sizeof suffix) return -1;\n"
+    "    for (unsigned i = 0; i < directory; ++i) temporary[i] = path[i];\n"
+    "    for (unsigned i = 0; i < sizeof suffix; ++i) temporary[directory + i] = suffix[i];\n"
+    "    return mkstemp(temporary);\n"
+    "}\n"
+    "static void output_profile(int shared) {\n"
+    "    char path[path_limit], temporary[path_limit];\n"
+    "    unsigned long size = sizeof header + sizeof counts;\n"
+    "    void *failed = (void *)-1, *mapping = failed;\n"
+    "    int fd, complete = 0;\n"
+    "    if (!enabled || active_counts != counts || !profile_path(path, saved_pattern)) return;\n"
+    "    fd = create_profile(path, temporary);\n"
+    "    if (fd < 0) return;\n"
+    /* Ignore SIGXFSZ only while writing. An at-exit callback can run before other callbacks. */
+    "    const struct SignalAction ignored = {(SignalHandler)1, 0, 0};\n"
+    "    struct SignalAction previous;\n"
+    "    if (!sigaction(signal_file_limit, &ignored, &previous)) {\n"
+    "        complete = write_profile(fd, header, sizeof header) && write_profile(fd, counts, sizeof counts);\n"
+    "        sigaction(signal_file_limit, &previous, 0);\n"
+    "    }\n"
+    "    if (shared && complete) {\n"
+    "        mapping = mmap(0, size, protect_read_write, map_shared, fd, 0);\n"
+    "        complete = mapping != failed;\n"
+    "    }\n"
+    "    if (close(fd)) complete = 0;\n"
+    "    if (complete && !link(temporary, path)) {\n"
+    "        if (shared) active_counts = (unsigned long *)((unsigned char *)mapping + sizeof header);\n"
+    "        else enabled = 0;\n"
+    "    } else if (mapping != failed) {\n"
+    "        munmap(mapping, size);\n"
+    "    }\n"
+    "    unlink(temporary);\n"
+    "}\n"
+    "static void flush_profile(void) {\n"
+    "    int saved = *__error();\n"
+    "    output_profile(0);\n"
+    "    *__error() = saved;\n"
+    "}\n"
+    "static void map_profile(void) {\n"
+    "    int saved = *__error();\n"
+    "    output_profile(1);\n"
+    "    *__error() = saved;\n"
+    "}\n"
+    "static int register_profile(void) {\n"
+    "    int saved = *__error();\n"
+    "    int registered = enabled && active_counts == counts && atexit(flush_profile) == 0;\n"
+    "    *__error() = saved;\n"
+    "    return registered;\n"
+    "}\n";
+
+static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
+                                       const types::Coverage *coverage, const HostText *map)
+{
+    const char path[] = "<coverage runtime>";
+    static const char support[] =
+        "void __ccx_cov_hit(int n) { ++active_counts[n]; }\n"
+        "void __ccx_cov_branch(int n, int truth) { ++active_counts[n + !truth]; }\n"
+        "enum { path_limit = 4096, interrupted = -4, signal_file_limit = 25 };\n"
+        "static char saved_pattern[path_limit];\n"
+        "static int enabled;\n"
+        "static const char *profile_setting(char **environment, const char *name) {\n"
+        "    for (; *environment; ++environment) {\n"
+        "        const char *entry = *environment;\n"
+        "        unsigned i = 0;\n"
+        "        while (name[i] && entry[i] == name[i]) ++i;\n"
+        "        if (!name[i]) return entry + i;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "static int save_pattern(const char *pattern) {\n"
+        "    if (!pattern || !*pattern) return 0;\n"
+        "    for (unsigned i = 0; i < path_limit; ++i) {\n"
+        "        saved_pattern[i] = pattern[i];\n"
+        "        if (!saved_pattern[i]) return 1;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "static int profile_path(char *path, const char *pattern) {\n"
+        "    char digits[20];\n"
+        "    unsigned digits_count = 0, length = 0;\n"
+        "    unsigned long pid;\n"
+        "    pid = (unsigned long)profile_pid();\n"
+        "    do { digits[digits_count++] = '0' + pid % 10; pid /= 10; } while (pid);\n"
+        "    while (*pattern) {\n"
+        "        if (*pattern == '%' && pattern[1] == 'p') {\n"
+        "            if (digits_count >= path_limit - length) return 0;\n"
+        "            for (unsigned i = digits_count; i; --i) path[length++] = digits[i - 1];\n"
+        "            pattern += 2;\n"
+        "        } else {\n"
+        "            if (length + 1 == path_limit) return 0;\n"
+        "            path[length++] = *pattern++;\n"
+        "        }\n"
+        "    }\n"
+        "    path[length] = 0;\n"
+        "    return 1;\n"
+        "}\n"
+        "static int write_profile(int fd, const void *data, unsigned long size) {\n"
+        "    const unsigned char *p = data;\n"
+        "    while (size) {\n"
+        "        long n = profile_write(fd, p, size);\n"
+        "        if (n == interrupted) continue;\n"
+        "        if (n <= 0) return 0;\n"
+        "        p += n;\n"
+        "        size -= n;\n"
+        "    }\n"
+        "    return 1;\n"
+        "}\n";
+    /* The executable entry always receives argc and argv so it can locate the initial environment.
        Copy the template before calling either form of main, which may change argv. */
     const char start[] = "int __ccx_cov_start(int argc, char **argv) {\n"
                          "    char **environment = argv + argc + 1;\n"
@@ -977,8 +1086,7 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
                          "    enabled = save_pattern(profile_setting(environment, \"CCX_PROFILE_FILE=\"));\n"
                          "    if (enabled && mode && mode[0] == 'm' && mode[1] == 'm' &&\n"
                          "        mode[2] == 'a' && mode[3] == 'p' && !mode[4]) map_profile();\n";
-    const char finish[] = "    flush_profile();\n"
-                          "    return status;\n"
+    const char finish[] = "    return status;\n"
                           "}\n";
     unsigned char header[8 + types::DIGEST_SIZE];
     const char *main_decl = coverage->entry_args ? "extern int main(int, char **);\n" : "extern int main(void);\n";
@@ -988,24 +1096,16 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     types::ObjectImage image = {"<coverage runtime>", 0, 0};
     types::Parser parser;
     unsigned i;
+    int macos = target->format == types::OBJECT_MACHO;
     if (coverage->entry_args < 0)
         abi::fail((source::Location){0}, "missing main definition", 0);
     abi::memcpy(header, "CCXPRO1", 8);
     digest_bytes(header + 8, map->data, map->size);
-    text.append(syscall, sizeof syscall - 1);
-    text.append("enum { ", sizeof "enum { " - 1);
-    for (i = 0; i < sizeof syscalls / sizeof syscalls[0]; ++i) {
-        const char *name = syscalls[i].name;
-        int number = linux_syscall_number(target, name, syscalls[i].optional ? 0 : "target lacks syscall for coverage");
-        text.append(name, abi::strlen(name));
-        text.append(" = ", 3);
-        if (number < 0)
-            text.append("-1", 2);
-        else
-            text.decimal((unsigned)number);
-        text.append(", ", 2);
-    }
-    text.append(" };\nstatic unsigned long counts[", sizeof " };\nstatic unsigned long counts[" - 1);
+    if (macos)
+        text.append(coverage_macos_prelude, sizeof coverage_macos_prelude - 1);
+    else
+        coverage_linux_prelude(&text, target);
+    text.append("static unsigned long counts[", sizeof "static unsigned long counts[" - 1);
     text.decimal(coverage->counters);
     text.append("];\nstatic unsigned long *active_counts;\n", sizeof "];\nstatic unsigned long *active_counts;\n" - 1);
     text.append("static const unsigned char header[] = {", sizeof "static const unsigned char header[] = {" - 1);
@@ -1015,10 +1115,20 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     }
     text.append("};\n", 3);
     text.append(support, sizeof support - 1);
-    text.append(exit_support, sizeof exit_support - 1);
+    if (macos)
+        text.append(coverage_macos_io, sizeof coverage_macos_io - 1);
+    else
+        coverage_linux_io(&text);
     text.append(main_decl, abi::strlen(main_decl));
     text.append(start, sizeof start - 1);
+    if (macos)
+        text.append("    int registered = register_profile();\n",
+                    sizeof "    int registered = register_profile();\n" - 1);
     text.append(main_call, abi::strlen(main_call));
+    if (macos)
+        text.append("    if (!registered) flush_profile();\n", sizeof "    if (!registered) flush_profile();\n" - 1);
+    else
+        text.append("    flush_profile();\n", sizeof "    flush_profile();\n" - 1);
     text.append(finish, sizeof finish);
     source.text = text.data;
     abi::c_parser_init(&parser, path, &source);
@@ -1026,18 +1136,21 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_hit")].name, "ccx.coverage.hit");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_branch")].name, "ccx.coverage.branch");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
-    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")].name, "ccx.coverage.syscall6");
+    if (!macos)
+        abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")].name, "ccx.coverage.syscall6");
     /* The entry ABI accepts any pointer type for argv. */
     module->functions[abi::ir_function(module, "main")].abi_shape = 0;
     abi::ir_validate(module);
     abi::compile(code, module, target, 0, 1);
-    /* Emit the raw stub into the runtime object with local binding so the link-time
-       exit hook and any user implementation cannot intercept the profile's own I/O. */
-    types::Function *raw = &module->functions[abi::ir_function(module, "__ccx_coverage_syscall6")];
-    abi::strcpy(raw->name, "__ccx_syscall6");
-    abi::code_bind_runtime(code, target, module);
-    raw->internal = 1;
-    image.bytes = abi::elf_image(target, module, code, 0, &image.size);
+    if (!macos) {
+        /* Emit the raw stub into the runtime object with local binding so the link-time
+           exit hook and any user implementation cannot intercept the profile's own I/O. */
+        types::Function *raw = &module->functions[abi::ir_function(module, "__ccx_coverage_syscall6")];
+        abi::strcpy(raw->name, "__ccx_syscall6");
+        abi::code_bind_runtime(code, target, module);
+        raw->internal = 1;
+    }
+    image.bytes = abi::object_image(target, module, code, 0, &image.size);
     abi::code_reset(code);
     abi::ir_free_module(module);
     abi::host_resize(text.data, 0);
@@ -1049,8 +1162,12 @@ static void coverage_link(const char *output, const char *map_path, const types:
 {
     HostText map = coverage_mapping(coverage);
     objects[count] = coverage_runtime(target, module, code, coverage, &map);
-    abi::elf_link_images(target, module, code, objects, count + 1, "ccx.coverage.start");
-    abi::elf_write(output, target, module, code, 1);
+    if (target->format == types::OBJECT_MACHO) {
+        abi::macho_link(output, target, code, objects, count + 1, "ccx.coverage.start");
+    } else {
+        abi::elf_link_images(target, module, code, objects, count + 1, "ccx.coverage.start");
+        abi::elf_write(output, target, module, code, 1);
+    }
     abi::host_write(map_path, map.data, map.size, 0);
     abi::host_resize(objects[count].bytes, 0);
     abi::host_resize(map.data, 0);
@@ -1063,7 +1180,7 @@ extern "C" void coverage_executable(const char *output, const char *map, const t
     types::ObjectImage objects[2] = {{source_path, 0, 0}};
     coverage_entry(coverage, module);
     abi::compile(code, module, target, 0, 1);
-    objects[0].bytes = abi::elf_image(target, module, code, 0, &objects[0].size);
+    objects[0].bytes = abi::object_image(target, module, code, 0, &objects[0].size);
     abi::code_reset(code);
     abi::ir_free_module(module);
     coverage_link(output, map, target, module, code, objects, 1, coverage);

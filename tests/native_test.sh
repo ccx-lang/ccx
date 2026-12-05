@@ -1210,8 +1210,9 @@ expect_rows '^SURVIVED [0-9]+ runtime/bytes\.ccx:[0-9:]+ ccx_runtime_memmove lt\
 # ones listed in tests/native/support/paths.ccx survive.
 expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=4
 expect_text "PASS tests.paths::rejects_coverage_for_other_systems"
+expect_text "PASS tests.paths::starts_coverage_for_macos_mach_o"
 rows=$(mutation_rows "$result" | grep -E ' (ccx\.build::normal_path|path_alias|coverage_begin) ' || true)
-[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 86 ] || fail "path mutants killed"
+[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 91 ] || fail "path mutants killed"
 survivors=$(printf '%s\n' "$rows" | grep -v '^KILLED ' | sed -E 's/^[A-Z]+ [0-9]+ [^ ]+ //')
 [ "$survivors" = "ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 3
 ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 1

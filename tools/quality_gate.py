@@ -27,6 +27,7 @@ BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.c")
 COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
 COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
+COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.c")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -204,12 +205,88 @@ def killed_coverage_process(runner, program, profile, log, env):
              "signal", *runner, program, "-k"], log, {**env, "CCX_PROFILE_FILE": str(profile)})
 
 
-def coverage_process_count(mapping, profile, statement, log):
+def coverage_process_count(mapping, profile, statement, log, source=COVERAGE_PROCESS_SOURCE):
     result = profile.with_suffix(".json")
     command([sys.executable, ROOT / "tools/coverage.py", mapping, profile], log, output=result)
-    source = (ROOT / COVERAGE_PROCESS_SOURCE).read_text().splitlines()
-    line, = (str(index) for index, text in enumerate(source, 1) if statement in text)
-    return json.loads(result.read_text())["files"][str(COVERAGE_PROCESS_SOURCE)]["lines"][line]
+    lines = (ROOT / source).read_text().splitlines()
+    line, = (str(index) for index, text in enumerate(lines, 1) if statement in text)
+    return json.loads(result.read_text())["files"][str(source)]["lines"][line]
+
+
+def verify_module_coverage(tool, runner, program, mapping, profile, log, env):
+    run_coverage_profile(runner, program, profile, log, env)
+    result = profile.with_suffix(".json")
+    command([*tool, mapping, profile], log, output=result)
+    files = json.loads(result.read_text())["files"]
+    for source in ("tests/modules/counter.ccx", "tests/modules/main.ccx"):
+        if source not in files or not any(files[source]["lines"].values()):
+            raise GateError(f"missing native coverage for {source}. See {result}")
+
+
+def macos_coverage_runner(arch):
+    if platform.system() == "Darwin":
+        prefix = ["/usr/bin/arch", f"-{arch}"]
+        if subprocess.run([*prefix, "/usr/bin/true"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, check=False).returncode == 0:
+            return prefix
+    return None
+
+
+def macos_coverage_program(compiler, target, output, log, env):
+    program, mapping = output / "process", output / "process.map"
+    command([compiler, f"--target={target}", "--emit=exe", f"--coverage-map={mapping}",
+             COVERAGE_MACOS_SOURCE, "-o", program], log, env)
+    return program, mapping
+
+
+def native_macos_coverage(compiler, report, env):
+    tool = [sys.executable, ROOT / "tools/coverage.py"]
+    for target, arch in (("aarch64-macos-lp64", "arm64"), ("x86-64-macos-lp64", "x86_64")):
+        output = report / target
+        output.mkdir()
+        log = output / "coverage.log"
+        program, mapping = macos_coverage_program(compiler, target, output, log, env)
+        modules, module_map, module_counts = (output / f"modules{suffix}" for suffix in ("", ".map", ".profile"))
+        command([compiler, "build", "tests/modules/build.ccx", f"--target-file=targets/{target}.target",
+                 f"--coverage-map={module_map}", "-o", modules], log, env)
+        runner = macos_coverage_runner(arch)
+        if runner is None:
+            # tests/macho.sh already enforces required runner availability.
+            continue
+        verify_module_coverage(tool, runner, modules, module_map, module_counts, log, env)
+        exited = output / "exit.profile"
+        run_coverage_profile(runner, program, exited, log, env, ["-e"])
+        if coverage_process_count(mapping, exited, "exit(42);", log, COVERAGE_MACOS_SOURCE) != 1:
+            raise GateError(f"native coverage lost a macOS exit count. See {log}")
+        normal = output / "normal.profile"
+        run_coverage_profile(runner, program, normal, log, env)
+        for profile in (normal, exited):
+            if coverage_process_count(mapping, profile, "++callbacks;", log, COVERAGE_MACOS_SOURCE) != 1:
+                raise GateError(f"native coverage lost a macOS exit callback count. See {log}")
+        expanded = pid_profile(runner, program, output, log, env)
+        if expanded is None or expanded.read_bytes() != normal.read_bytes():
+            raise GateError(f"wrong macOS PID profile name or contents. See {log}")
+        mapped_env = {**env, "CCX_PROFILE_MODE": "mmap"}
+        missing = output / "missing" / "unwritable.profile"
+        run_coverage_profile(runner, program, missing, log, mapped_env)
+        for mode in (env, mapped_env):
+            run_coverage_profile(runner, program, normal, log, mode, ["-e"])
+            if expanded.read_bytes() != normal.read_bytes():
+                raise GateError(f"macOS native coverage replaced an existing profile. See {log}")
+            limited = output / "limited.profile"
+            run_coverage_profile(["sh", "-c", 'ulimit -f 0 && exec "$@"', "limited", *runner],
+                                 program, limited, log, mode)
+            if limited.exists():
+                raise GateError(f"macOS native coverage left an incomplete profile. See {log}")
+        crash = output / "crash.profile"
+        killed_coverage_process(runner, program, crash, log, env)
+        if crash.exists():
+            raise GateError(f"default macOS native coverage unexpectedly wrote a killed process's profile. See {log}")
+        killed_coverage_process(runner, program, crash, log, mapped_env)
+        if coverage_process_count(mapping, crash, "kill(getpid(), 9);", log, COVERAGE_MACOS_SOURCE) != 1:
+            raise GateError(f"macOS mapped profile lost counts after SIGKILL. See {log}")
+        if list(output.glob(".ccx-profile.*")):
+            raise GateError(f"macOS native coverage left a staging file. See {log}")
 
 
 def native_coverage(compiler, report, env, rv64, all_targets):
@@ -334,13 +411,8 @@ def native_coverage(compiler, report, env, rv64, all_targets):
     log = output / "coverage.log"
     executable_file, map_file, profile = (output / name for name in ("coverage", "coverage.map", "coverage.profile"))
     command([compiler, "build", "tests/modules/build.ccx", f"--coverage-map={map_file}", "-o", executable_file], log, env)
-    run_coverage_profile(rv64, executable_file, profile, log, env)
-    result = output / "coverage.json"
-    command([*tool, map_file, profile], log, output=result)
-    files = json.loads(result.read_text())["files"]
-    for source in ("tests/modules/counter.ccx", "tests/modules/main.ccx"):
-        if source not in files or not any(files[source]["lines"].values()):
-            raise GateError(f"missing native coverage for {source}. See {result}")
+    verify_module_coverage(tool, rv64, executable_file, map_file, profile, log, env)
+    native_macos_coverage(compiler, report, env)
 
 
 def coverage(cov, profdata, cli, unit, runtime, report):
@@ -464,7 +536,7 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env):
     original = ROOT / "src/build.ccx"
     text = original.read_text()
     env = {key: value for key, value in env.items() if key != "CCX_PROFILE_MODE"}
-    for label, old, new in (
+    cases = [
         ("coverage-pid-template", "pattern[1] == 'p'", "pattern[1] == 'q'"),
         ("coverage-profile-collision", "open_write | open_create | open_exclusive | close_on_exec",
          "open_write | open_create | close_on_exec"),
@@ -473,7 +545,16 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env):
         ("coverage-mapped-counts",
          "active_counts = (unsigned long *)((unsigned char *)mapped + sizeof header);",
          "active_counts = counts;"),
-    ):
+    ]
+    macos_arch = platform.machine()
+    macos_runner = macos_coverage_runner(macos_arch)
+    if macos_runner:
+        cases.extend([
+            ("coverage-macos-exit", "atexit(flush_profile) == 0", "0"),
+            ("coverage-macos-mapped-errno", '    output_profile(1);\\n"\n    "    *__error() = saved;',
+             '    output_profile(1);\\n"\n    "    (void)saved;'),
+        ])
+    for label, old, new in cases:
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
         if text.count(old) != 1:
@@ -499,6 +580,18 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env):
                 profile.write_bytes(b"existing profile\n")
                 run_coverage_profile(runner, program, profile, log, env)
             killed = profile.is_file() and profile.read_bytes().startswith(b"CCXPRO1\0")
+        elif label in ("coverage-macos-exit", "coverage-macos-mapped-errno"):
+            target = "aarch64-macos-lp64" if macos_arch == "arm64" else "x86-64-macos-lp64"
+            program, _ = macos_coverage_program(compiler, target, directory, log, env)
+            profile = directory / "process.profile"
+            if label == "coverage-macos-exit":
+                run_coverage_profile(macos_runner, program, profile, log, env, ["-e"])
+                killed = not profile.exists()
+            else:
+                missing = directory / "missing" / "process.profile"
+                command([*macos_runner, program], log, {**env, "CCX_PROFILE_FILE": str(missing),
+                         "CCX_PROFILE_MODE": "mmap"}, expected=43)
+                killed = not missing.exists()
         else:
             program, mapping = coverage_process(compiler, "riscv64-linux-lp64", directory, log, env)
             profile = directory / "process.profile"
