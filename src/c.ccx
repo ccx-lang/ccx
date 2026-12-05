@@ -55,11 +55,14 @@ typedef struct {
 typedef struct {
     CType type;
     types::Value value;
-    int lvalue;
+    int lvalue, coverage_form;
 } Expr;
 
 /* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
 enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3 };
+/* Keep logical chains from counting their combined result and retain the known truth of a
+   conditional expression whose selected arm is constant even though its IR uses a merge. */
+enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
 
 typedef struct {
     char name[types::NAME_SIZE];
@@ -1032,7 +1035,7 @@ static types::Value integer(source::Location loc, types::int64_t n)
 
 static Expr rvalue(CType type, types::Value value)
 {
-    return (Expr){type, value, 0};
+    return (Expr){type, value, 0, 0};
 }
 
 static Expr decay(Frontend *c, Expr e)
@@ -1073,7 +1076,7 @@ static Expr object(Frontend *c, CType type, source::Location loc)
     op->type = types::PTR;
     op->size = size;
     op->alignment = align;
-    return (Expr){type, c->result(op, types::PTR), 1};
+    return (Expr){type, c->result(op, types::PTR), 1, 0};
 }
 
 static types::Value load(Frontend *c, Expr e, source::Location loc)
@@ -1128,14 +1131,14 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     CType t = m->type;
     if (c->types[parent.type].qualified)
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue};
+    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue, 0};
 }
 
 static Expr array_object(Frontend *c, Expr parent, unsigned i, source::Location loc)
 {
     CType t = array_element(c, parent.type);
     unsigned align, size = layout(c, t, &align, loc);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, i * size), loc), parent.lvalue};
+    return (Expr){t, pointer_add(c, parent.value, integer(loc, i * size), loc), parent.lvalue, 0};
 }
 
 static int integer_type(Frontend *c, CType t)
@@ -1235,6 +1238,90 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
     abi::fail(loc, "incompatible C types", 0);
 }
 
+static Expr coverage_form(Expr expr, int flags)
+{
+    expr.coverage_form = flags;
+    return expr;
+}
+
+static types::int64_t signed_bits(types::uint64_t n);
+
+static int coverage_effect(Frontend *c, Expr expr)
+{
+    if (!c->coverage)
+        return 0;
+    return (expr.coverage_form & COVERAGE_EFFECT) ||
+           (expr.lvalue == LVALUE && (c->types[expr.type].qualified & QUAL_VOLATILE)) ? COVERAGE_EFFECT : 0;
+}
+
+static int coverage_division(const types::Operation *op, types::int64_t a, types::int64_t b,
+                             types::int64_t *answer)
+{
+    if (op->kind != types::BINARY)
+        return 0;
+    int divide = !abi::strncmp(op->name, "div.", 4);
+    if (!divide && abi::strncmp(op->name, "rem.", 4))
+        return 0;
+    if (op->name[4] == 'u') {
+        types::uint64_t mask = op->type == types::I32 ? 4294967295UL : 18446744073709551615UL;
+        types::uint64_t left = (types::uint64_t)a & mask, right = (types::uint64_t)b & mask;
+        if (!right)
+            return 0;
+        types::uint64_t result = divide ? left / right : left % right;
+        *answer = op->type == types::I32 && result > 2147483647 ? (types::int64_t)result - 4294967296L
+                                                              : signed_bits(result);
+    } else {
+        types::int64_t minimum = op->type == types::I32 ? -2147483647 - 1 : -9223372036854775807L - 1;
+        if (!b || (a == minimum && b == -1))
+            return 0;
+        *answer = divide ? a / b : a % b;
+    }
+    return 1;
+}
+
+/* Evaluate a source condition using only literal operands and pure scalar IR operations.
+   A small budget bounds work for long expressions and shared definitions. */
+static int coverage_constant(const types::Function *f, const types::Value *value,
+                             types::int64_t *answer, unsigned *budget)
+{
+    if (!value->name[0]) {
+        *answer = value->integer;
+        return 1;
+    }
+    if (!*budget)
+        return 0;
+    --*budget;
+    int id = abi::ir_value(f, value->name);
+    if (id < 0 || f->def[id].order < 0)
+        return 0;
+    const types::Operation *op = &f->op[f->def[id].order];
+    if (op->kind != types::BINARY && op->kind != types::COMPARE && op->kind != types::CAST)
+        return 0;
+    types::int64_t lhs, rhs = 0;
+    if (!coverage_constant(f, &op->args[0], &lhs, budget) ||
+        (op->kind != types::CAST && !coverage_constant(f, &op->args[1], &rhs, budget)))
+        return 0;
+    types::Operation folded = *op;
+    folded.args[0].name[0] = folded.args[1].name[0] = 0;
+    folded.args[0].integer = lhs;
+    folded.args[1].integer = rhs;
+    return abi::ir_fold_operation(&folded, answer) || coverage_division(op, lhs, rhs, answer);
+}
+
+static int coverage_truth(Frontend *c, Expr expr, types::Value value)
+{
+    unsigned budget = NESTING_LIMIT;
+    types::int64_t literal;
+    if (expr.lvalue || coverage_effect(c, expr))
+        return COVERAGE_DYNAMIC;
+    int known = expr.coverage_form & (COVERAGE_NONZERO | COVERAGE_ZERO);
+    if (known)
+        return known;
+    if (coverage_constant(c->fn, &value, &literal, &budget))
+        return literal ? COVERAGE_NONZERO : COVERAGE_ZERO;
+    return COVERAGE_DYNAMIC;
+}
+
 impl Frontend {
     unsigned new_block(source::Location loc)
     {
@@ -1264,7 +1351,7 @@ impl Frontend {
         return op;
     }
 
-    void coverage_call(source::Location loc, const types::Value *condition)
+    void coverage_call(source::Location loc, const types::Value *condition, unsigned site)
     {
         types::Coverage *coverage = self->coverage;
         unsigned branch_site = condition != 0, count = 1 + branch_site;
@@ -1283,7 +1370,7 @@ impl Frontend {
             coverage->capacity = coverage->capacity ? coverage->capacity * 2 : 64;
             coverage->sites = abi::host_resize(coverage->sites, coverage->capacity * sizeof *coverage->sites);
         }
-        coverage->sites[coverage->count++] = (types::CoverageSite){loc, coverage->counters, count};
+        coverage->sites[coverage->count++] = (types::CoverageSite){loc, coverage->counters, site};
         op = self->append(loc, types::CALL);
         abi::strcpy(op->name, self->module->functions[*function - 1].name);
         op->type = types::VOID;
@@ -1297,20 +1384,30 @@ impl Frontend {
     void coverage_line(source::Location loc)
     {
         if (self->coverage && self->block >= 0)
-            self->coverage_call(loc, 0);
+            self->coverage_call(loc, 0, types::COVERAGE_LINE);
     }
 
-    /* ORIGIN is the types::SOURCE_* construct of a source condition, which coverage also counts,
-       or 0 for a branch that lowering adds. */
-    void branch(Expr test, unsigned yes, unsigned no, source::Location loc, int origin)
+    void coverage_condition(Expr test, types::Value value, source::Location loc)
+    {
+        if (!self->coverage || !loc.line || (test.coverage_form & COVERAGE_LOGIC))
+            return;
+        int known = coverage_truth(self, test, value);
+        if (known) {
+            self->coverage_call(loc, 0, known == COVERAGE_NONZERO ? types::COVERAGE_TRUE : types::COVERAGE_FALSE);
+        } else {
+            types::Value truth = convert(self, rvalue(test.type, value), scalar(self, C_BOOL), loc);
+            self->coverage_call(loc, &truth, types::COVERAGE_BRANCH);
+        }
+    }
+
+    /* ORIGIN identifies the source construct for mutation testing. */
+    void branch(Expr test, unsigned yes, unsigned no, source::Location loc, int origin,
+                source::Location condition)
     {
         test = decay(self, test);
         types::Value truth = load(self, test, loc);
         types::Operation *op;
-        if (origin && self->coverage) {
-            types::Value condition = convert(self, rvalue(test.type, truth), scalar(self, C_BOOL), loc);
-            self->coverage_call(loc, &condition);
-        }
+        self->coverage_condition(test, truth, condition);
         op = self->append(loc, types::CBR);
         op->source_operation = origin;
         op->type = lower_type(self, test.type, loc);
@@ -1419,7 +1516,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         op->type = types::I32;
         op->args[0] = low;
     }
-    return rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t));
+    return coverage_form(rvalue(sig->result, t == types::VOID ? integer(loc, 0) : c->result(op, t)), COVERAGE_EFFECT);
 }
 
 static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Location loc)
@@ -1449,7 +1546,7 @@ static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
     types::Operation *op = c->append(loc, types::ADDRESS);
     op->type = types::PTR;
     abi::strcpy(op->name, g->name);
-    return (Expr){c->global_types[index], c->result(op, types::PTR), 1};
+    return (Expr){c->global_types[index], c->result(op, types::PTR), 1, 0};
 }
 
 static types::int64_t signed_bits(types::uint64_t n)
@@ -2028,7 +2125,7 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     updated = convert(c, new_value, dest.type, loc);
     store(c, dest, updated, loc);
     c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
-    return postfix ? old : rvalue(dest.type, updated);
+    return coverage_form(postfix ? old : rvalue(dest.type, updated), COVERAGE_EFFECT);
 }
 
 static void host_method_call(Frontend *c, const Record *r, unsigned id, const char *start,
@@ -2087,14 +2184,14 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
             Expr address;
             abi::expect(p, "]");
             address = pointer_arithmetic(c, base, index, 0, 1, loc);
-            base = (Expr){pointed(c, address.type, loc), address.value, 1};
+            base = (Expr){pointed(c, address.type, loc), address.value, 1, 0};
             continue;
         }
         arrow = abi::take(p, "->");
         if (arrow) {
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
-            base = (Expr){inner, load(c, base, loc), 1};
+            base = (Expr){inner, load(c, base, loc), 1, 0};
         } else {
             abi::expect(p, ".");
             if (base.lvalue == AGGREGATE_VIEW)
@@ -2230,7 +2327,11 @@ static Expr unary_expression(Frontend *c)
             initialize(c, dest, loc);
             return postfix_tail(c, dest, start);
         }
-        return explicit_cast(c, t, unary(c), loc);
+        Expr operand = unary(c);
+        int effects = coverage_effect(c, operand);
+        if (c->coverage && kind(c, t) == C_VOID && !coverage_truth(c, operand, operand.value))
+            effects = COVERAGE_EFFECT;
+        return coverage_form(explicit_cast(c, t, operand, loc), effects);
     }
     if (abi::take(p, "&")) {
         Expr e = unary(c);
@@ -2241,11 +2342,17 @@ static Expr unary_expression(Frontend *c)
     if (abi::take(p, "*")) {
         Expr e = decay(c, unary(c));
         CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
-        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION};
+        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0};
     }
     if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
+        int form = (e.coverage_form & COVERAGE_LOGIC) | coverage_effect(c, e);
+        if (e.coverage_form & COVERAGE_ZERO)
+            form |= COVERAGE_NONZERO;
+        if (e.coverage_form & COVERAGE_NONZERO)
+            form |= COVERAGE_ZERO;
         e = compute(c, types::COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+        e.coverage_form = form;
         c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_UNARY;
         return e;
     }
@@ -2262,10 +2369,11 @@ static Expr unary_expression(Frontend *c)
         e = unary(c);
         if (!integer_type(c, e.type))
             abi::fail(loc, "unary arithmetic requires an integer", 0);
+        int effects = coverage_effect(c, e);
         v = load(c, e, loc);
         e.type = promoted(c, e.type, scalar(c, C_INT));
         if (symbol == '+')
-            return rvalue(e.type, v);
+            return coverage_form(rvalue(e.type, v), effects);
         if (symbol == '~')
             e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "xor.i32" : "xor.i64",
                         e.type, v, integer(loc, -1), loc);
@@ -2273,7 +2381,7 @@ static Expr unary_expression(Frontend *c)
             e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                         e.type, integer(loc, 0), v, loc);
         c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_UNARY;
-        return e;
+        return coverage_form(e, effects);
     }
     return postfix_tail(c, primary(c), start);
 }
@@ -2394,7 +2502,7 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
     int aggregate = kind(c, type) == C_RECORD;
     block->param_base = abi::ir_define(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc), (int)id, -1);
     c->enter_block(id);
-    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0};
+    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0};
 }
 
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
@@ -2418,8 +2526,9 @@ static Expr binary_operand(Frontend *c, int minimum)
 
 static Expr binary_expr(Frontend *c, int minimum)
 {
-    Expr left = unary(c);
     types::Parser *p = c->p;
+    source::Location left_start = p->loc;
+    Expr left = unary(c);
     int power;
     while ((power = precedence(p->text)) >= minimum) {
         source::Location loc = p->loc;
@@ -2427,11 +2536,15 @@ static Expr binary_expr(Frontend *c, int minimum)
         Expr right;
         abi::strcpy(symbol, p->text);
         abi::next(p);
+        source::Location right_start = p->loc;
         if (power <= PREC_LOGICAL_AND) {
             unsigned eval = c->new_block(loc), shortcut = c->new_block(loc), join = c->new_block(loc);
             int disjunction = *symbol == '|';
+            int left_truth = c->coverage ? coverage_truth(c, left, left.value) : COVERAGE_DYNAMIC;
+            int short_truth = disjunction ? COVERAGE_NONZERO : COVERAGE_ZERO;
+            int effects = coverage_effect(c, left);
             c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc,
-                      types::SOURCE_LOGICAL);
+                      types::SOURCE_LOGICAL, left_start);
             c->fn->op[c->fn->operations - 1].source_target = shortcut + 1;
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
@@ -2439,15 +2552,26 @@ static Expr binary_expr(Frontend *c, int minimum)
             c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL;
             c->enter_block(eval);
             right = decay(c, binary_operand(c, power + 1));
-            right = compute(c, types::COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
+            types::Value right_value = load(c, right, loc);
+            c->coverage_condition(right, right_value, right_start);
+            int truth = left_truth == short_truth ? left_truth : COVERAGE_DYNAMIC;
+            if (left_truth != short_truth) {
+                effects |= coverage_effect(c, right);
+                if (left_truth && c->coverage)
+                    truth = coverage_truth(c, right, right_value);
+            }
+            right = compute(c, types::COMPARE, "ne", right.type, right_value, integer(loc, 0), loc);
             jump_value(c, join, right.value, loc);
             c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL_RIGHT;
             c->fn->op[c->fn->operations - 1].source_target = shortcut + 1;
             left = merge(c, join, scalar(c, C_INT), loc);
+            left.coverage_form = COVERAGE_LOGIC | truth | effects;
         } else {
             right = binary_operand(c, power + 1);
+            int effects = coverage_effect(c, left) | coverage_effect(c, right);
             left = power == PREC_EQUALITY || power == PREC_RELATIONAL
                  ? comparison(c, left, right, symbol, loc) : arithmetic(c, left, right, symbol, loc);
+            left.coverage_form = effects;
         }
     }
     return left;
@@ -2481,14 +2605,16 @@ static void conditional_result(Frontend *c, Expr value, CType type, unsigned joi
 
 static Expr conditional(Frontend *c)
 {
+    source::Location condition_start = c->p->loc;
     Expr test = binary_expr(c, 1);
     source::Location loc = c->p->loc;
     if (abi::take(c->p, "?")) {
         unsigned yes = c->new_block(loc), no = c->new_block(loc), join;
         int convert_yes = -1;
+        int known = c->coverage ? coverage_truth(c, test, test.value) : COVERAGE_DYNAMIC;
         Expr first, second;
         CType t;
-        c->branch(test, yes, no, loc, types::SOURCE_CONDITIONAL);
+        c->branch(test, yes, no, loc, types::SOURCE_CONDITIONAL, condition_start);
         c->enter_block(yes);
         first = decay(c, expression(c));
         abi::expect(c->p, ":");
@@ -2510,8 +2636,17 @@ static Expr conditional(Frontend *c)
             c->enter_block((unsigned)convert_yes);
             conditional_result(c, first, t, join, loc);
         }
-        if (kind(c, t) != C_VOID)
-            return merge(c, join, t, loc);
+        if (kind(c, t) != C_VOID) {
+            Expr result = merge(c, join, t, loc);
+            result.coverage_form = coverage_effect(c, test);
+            if (known && (integer_type(c, t) || kind(c, t) == C_POINTER)) {
+                Expr arm = known == COVERAGE_NONZERO ? first : second;
+                result.coverage_form |= coverage_truth(c, arm, arm.value) | coverage_effect(c, arm);
+            } else {
+                result.coverage_form |= coverage_effect(c, first) | coverage_effect(c, second);
+            }
+            return result;
+        }
         c->enter_block(join);
         return rvalue(t, integer(loc, 0));
     }
@@ -2526,13 +2661,13 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, sourc
     jump_value(c, loop, integer(loc, 0), loc);
     offset = merge(c, loop, wide, loc);
     from = (Expr){qualification(c, byte, volatile_object(c, source.type) ? QUAL_VOLATILE : 0),
-                  pointer_add(c, source.value, offset.value, loc), LVALUE};
+                  pointer_add(c, source.value, offset.value, loc), LVALUE, 0};
     to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
-                pointer_add(c, dest.value, offset.value, loc), LVALUE};
+                pointer_add(c, dest.value, offset.value, loc), LVALUE, 0};
     store(c, to, load(c, from, loc), loc);
     next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
-    c->branch(test, end, step, loc, 0);
+    c->branch(test, end, step, loc, 0, (source::Location){0});
     c->enter_block(step);
     jump_value(c, loop, next_offset.value, loc);
     c->enter_block(end);
@@ -2624,12 +2759,12 @@ static Expr assignment_expression(Frontend *c)
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
-        return (Expr){lhs.type, lhs.value, AGGREGATE_VIEW};
+        return (Expr){lhs.type, lhs.value, AGGREGATE_VIEW, 0};
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
     c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_ASSIGNMENT;
-    return rvalue(lhs.type, v);
+    return coverage_form(rvalue(lhs.type, v), COVERAGE_EFFECT);
 }
 
 /* Each assignment expression, including every argument and subexpression, is one level. */
@@ -2646,18 +2781,23 @@ static Expr expression(Frontend *c)
 {
     Expr e = assignment(c);
     if (is(c, ",")) {
+        int effects = 0;
         do {
+            if (c->coverage && !coverage_truth(c, e, e.value))
+                effects = COVERAGE_EFFECT;
             source::Location loc = c->p->loc;
             abi::next(c->p);
             discard(c, e, loc);
             e = assignment(c);
         } while (is(c, ","));
         e = decay(c, e);
+        int flags = (e.coverage_form & ~COVERAGE_LOGIC) | effects | coverage_effect(c, e);
         if (e.lvalue && kind(c, e.type) == C_RECORD) {
             if (e.lvalue != AGGREGATE_TEMPORARY)
                 e.lvalue = AGGREGATE_VIEW;
         } else if (e.lvalue)
             e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
+        e.coverage_form = flags;
     }
     return e;
 }
@@ -2671,10 +2811,10 @@ static void clear_bytes(Frontend *c, Expr dest, unsigned size, source::Location 
     Expr cursor, test;
     jump_value(c, loop, dest.value, loc);
     cursor = merge(c, loop, address, loc);
-    store(c, (Expr){byte, cursor.value, 1}, integer(loc, 0), loc);
+    store(c, (Expr){byte, cursor.value, 1, 0}, integer(loc, 0), loc);
     next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
-    c->branch(test, end, step, loc, 0);
+    c->branch(test, end, step, loc, 0, (source::Location){0});
     c->enter_block(step);
     jump_value(c, loop, next_byte, loc);
     c->enter_block(end);
@@ -2972,7 +3112,7 @@ static void declaration(Frontend *c, unsigned scope)
         if (static_storage) {
             unsigned index = c->module->global_count;
             char symbol[types::NAME_SIZE];
-            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1}, 0, scope, loc);
+            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1, 0}, 0, scope, loc);
             abi::strcpy(symbol, "ccx.static.");
             decimal(symbol + abi::strlen(symbol), index);
             entry->global_index = (int)index;
@@ -3037,14 +3177,16 @@ static void compound(Frontend *c, unsigned scope)
     c->local_count = scope;
 }
 
-static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, source::Location loc)
+static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop,
+                             source::Location loc, source::Location condition_start)
 {
     if (!test.lvalue && !test.value.name[0] && test.value.integer) {
+        c->coverage_condition(test, test.value, condition_start);
         c->jump(body, loc);
     } else {
         if (loop->done < 0)
             loop->done = (int)c->new_block(loc);
-        c->branch(test, body, (unsigned)loop->done, loc, types::SOURCE_LOOP);
+        c->branch(test, body, (unsigned)loop->done, loc, types::SOURCE_LOOP, condition_start);
     }
 }
 
@@ -3100,9 +3242,10 @@ static void for_statement(Frontend *c, source::Location loc)
     if (abi::take(p, ";")) {
         c->jump(body, loc);
     } else {
+        source::Location condition_start = p->loc;
         Expr test = expression(c);
         abi::expect(p, ";");
-        conditional_loop(c, test, body, &loop, loc);
+        conditional_loop(c, test, body, &loop, loc, condition_start);
     }
     c->enter_block(loop.repeat);
     if (!abi::take(p, ")")) {
@@ -3143,6 +3286,35 @@ static void switch_label(Frontend *c, source::Location loc)
     statement(c);
 }
 
+/* Count selection at the dispatch, once per label, regardless of which labels the
+   emitted comparison chain skips or which case bodies execute by falling through. */
+static void coverage_switch(Frontend *c, const Switch *selection, Expr control,
+                            types::Value value, source::Location condition)
+{
+    if (!c->coverage)
+        return;
+    CType boolean_type = scalar(c, C_INT);
+    types::Value any = integer(condition, 0);
+    for (unsigned i = 0; i < selection->count; ++i) {
+        const Case *label = &selection->labels[i];
+        source::Location loc = c->fn->block[label->block].loc;
+        const Expr matches = compute(c, types::COMPARE, "eq", selection->type, value, integer(loc, label->value), loc);
+        c->coverage_call(loc, &matches.value, types::COVERAGE_BRANCH);
+        any = compute(c, types::BINARY, "or.i32", boolean_type, any, matches.value, loc).value;
+    }
+    if (selection->fallback >= 0) {
+        source::Location loc = c->fn->block[selection->fallback].loc;
+        const Expr fallback = compute(c, types::COMPARE, "eq", boolean_type, any, integer(loc, 0), loc);
+        c->coverage_call(loc, &fallback.value, types::COVERAGE_BRANCH);
+    } else if (selection->count) {
+        /* LLVM places the implicit default branch on the controlling expression,
+           with the true count denoting that some case was selected. */
+        Expr selected = coverage_form(rvalue(boolean_type, any), coverage_effect(c, control));
+        c->coverage_condition(selected, any, condition);
+    } else
+        c->coverage_call(condition, 0, types::COVERAGE_FALSE);
+}
+
 static void switch_statement(Frontend *c, source::Location loc)
 {
     Switch selection, *previous = c->selection;
@@ -3152,6 +3324,7 @@ static void switch_statement(Frontend *c, source::Location loc)
     Expr control;
     types::Value value;
     abi::expect(c->p, "(");
+    source::Location condition = c->p->loc;
     control = expression(c);
     abi::expect(c->p, ")");
     if (!integer_type(c, control.type))
@@ -3176,11 +3349,13 @@ static void switch_statement(Frontend *c, source::Location loc)
     c->break_target = previous_break;
 
     c->enter_block(dispatch);
+    coverage_switch(c, &selection, control, value, condition);
     for (i = 0; i < selection.count; ++i) {
         const Case *label = &selection.labels[i];
         unsigned next = c->new_block(loc);
         Expr matches = compute(c, types::COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
-        c->branch(matches, label->block, next, c->fn->block[label->block].loc, types::SOURCE_CASE);
+        c->branch(matches, label->block, next, c->fn->block[label->block].loc, types::SOURCE_CASE,
+                  (source::Location){0});
         c->enter_block(next);
     }
     c->jump((unsigned)(selection.fallback >= 0 ? selection.fallback : done), loc);
@@ -3210,7 +3385,7 @@ static void test_assertion(Frontend *c)
     abi::expect(p, ";");
     success = c->new_block(loc);
     failure = c->new_block(loc);
-    c->branch(condition, success, failure, loc, 0);
+    c->branch(condition, success, failure, loc, 0, (source::Location){0});
     c->enter_block(failure);
     if (suite) {
         unsigned id = suite->assertion_count++;
@@ -3295,11 +3470,12 @@ static void statement_body(Frontend *c)
         unsigned yes, no, join;
         int live;
         abi::expect(p, "(");
+        source::Location condition_start = p->loc;
         test = expression(c);
         abi::expect(p, ")");
         yes = c->new_block(loc);
         no = c->new_block(loc);
-        c->branch(test, yes, no, loc, types::SOURCE_IF);
+        c->branch(test, yes, no, loc, types::SOURCE_IF, condition_start);
         c->enter_block(yes);
         statement(c);
         if (abi::take(p, "else")) {
@@ -3334,9 +3510,10 @@ static void statement_body(Frontend *c)
         c->jump(loop.repeat, loc);
         c->enter_block(loop.repeat);
         abi::expect(p, "(");
+        source::Location condition_start = p->loc;
         test = expression(c);
         abi::expect(p, ")");
-        conditional_loop(c, test, body, &loop, loc);
+        conditional_loop(c, test, body, &loop, loc, condition_start);
         loop_body(c, &loop, body, loc);
         finish_loop(c, &loop);
     } else if (abi::take(p, "do")) {
@@ -3348,10 +3525,11 @@ static void statement_body(Frontend *c)
         c->enter_block(loop.repeat);
         abi::expect(p, "while");
         abi::expect(p, "(");
+        source::Location condition_start = p->loc;
         test = expression(c);
         abi::expect(p, ")");
         abi::expect(p, ";");
-        conditional_loop(c, test, body, &loop, loc);
+        conditional_loop(c, test, body, &loop, loc, condition_start);
         finish_loop(c, &loop);
     } else if (abi::take(p, "break")) {
         types::Operation *op;
@@ -3409,7 +3587,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
         if (!decl->params[i].name[0])
             abi::fail(loc, "parameter name required in definition", f->name);
         if (f->def[i].byval.size) {
-            dest = (Expr){t, incoming, 1};
+            dest = (Expr){t, incoming, 1, 0};
         } else {
             dest = object(c, t, loc);
             /* The spill of each parameter is a mutation site at the parameter. A method receiver

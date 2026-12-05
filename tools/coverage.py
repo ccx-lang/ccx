@@ -11,26 +11,28 @@ import struct
 
 HEADER_SIZE = 40
 SITE = struct.Struct("<IIIII")
+LINE, BRANCH, TRUE, FALSE = range(1, 5)
 
 
 def mapping(data):
-    if len(data) < HEADER_SIZE or data[:8] != b"CCXMAP1\0":
+    if len(data) < HEADER_SIZE or data[:8] not in (b"CCXMAP1\0", b"CCXMAP2\0"):
         raise ValueError("invalid CCX coverage map header")
+    kinds = (LINE, BRANCH, TRUE, FALSE) if data[:8] == b"CCXMAP2\0" else (LINE, BRANCH)
     offset = HEADER_SIZE
     counters = 0
     sites = []
     while offset < len(data):
         if len(data) - offset < SITE.size:
             raise ValueError("truncated coverage site")
-        line, column, first, count, length = SITE.unpack_from(data, offset)
+        line, column, first, kind, length = SITE.unpack_from(data, offset)
         offset += SITE.size
         path = data[offset:offset + length]
         if not (line and column and length and len(path) == length and b"\0" not in path
-                and first == counters and count in (1, 2)):
+                and first == counters and kind in kinds):
             raise ValueError("invalid coverage site")
-        sites.append((os.fsdecode(path), line, column, first, count))
+        sites.append((os.fsdecode(path), line, column, first, kind))
         offset += length
-        counters += count
+        counters += 2 if kind == BRANCH else 1
     return sites, counters
 
 
@@ -53,18 +55,21 @@ def totals(covered, total):
 
 def report(sites, counts):
     files = {}
-    for path, line, column, first, count in sites:
+    for path, line, column, first, kind in sites:
         file = files.setdefault(path, {"lines": {}, "branches": []})
-        if count == 1:
+        if kind == LINE:
             file["lines"][line] = file["lines"].get(line, 0) + counts[first]
         else:
-            file["branches"].append({"line": line, "column": column,
-                                     "true": counts[first], "false": counts[first + 1]})
+            file["branches"].append({
+                "line": line, "column": column,
+                "true": None if kind == FALSE else counts[first],
+                "false": None if kind == TRUE else counts[first + (kind == BRANCH)],
+            })
     line_counts = [count for file in files.values() for count in file["lines"].values()]
     branch_counts = [branch[edge] for file in files.values() for branch in file["branches"]
-                     for edge in ("true", "false")]
+                     for edge in ("true", "false") if branch[edge] is not None]
     return {
-        "version": 1,
+        "version": 2,
         "summary": {"lines": totals(sum(count > 0 for count in line_counts), len(line_counts)),
                     "branches": totals(sum(count > 0 for count in branch_counts), len(branch_counts))},
         "files": files,

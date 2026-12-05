@@ -576,7 +576,7 @@ static int fold_cast(const types::Operation *op, types::int64_t *answer)
     return 1;
 }
 
-static int fold(const types::Operation *op, types::int64_t *answer)
+extern "C" int ir_fold_operation(const types::Operation *op, types::int64_t *answer)
 {
     if (op->args[0].name[0])
         return 0;
@@ -621,7 +621,7 @@ static void propagate_constants(types::Function *f, PassState *state)
                     }
                 }
             }
-            if (fold(op, &result))
+            if (ir_fold_operation(op, &result))
                 constants[op->result] = (Constant){1, result};
         }
     }

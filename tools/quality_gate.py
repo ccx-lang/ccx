@@ -2,10 +2,12 @@
 """Build and run the hosted compiler's development gates."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import struct
@@ -28,6 +30,7 @@ NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.c")
 COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
 COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
 COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.c")
+COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.c")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -311,10 +314,11 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         log = output / "coverage.log"
         executable_file = output / "coverage"
         map_file = output / "coverage.map"
-        first, second = output / "first.profile", output / "second.profile"
+        first, second, third = (output / f"{name}.profile" for name in ("first", "second", "third"))
+        runs = ((first, ["yes"]), (second, []), (third, ["no"]))
         command([compiler, f"--target={target}", "--emit=exe", f"--coverage-map={map_file}",
                  fixture, "-o", executable_file], log, env)
-        for profile, args in ((first, ["yes"]), (second, [])):
+        for profile, args in runs:
             run_coverage_profile(runner, executable_file, profile, log, env, args)
         original = first.read_bytes()
         run_coverage_profile(runner, executable_file, first, log, env)
@@ -373,17 +377,17 @@ def native_coverage(compiler, report, env, rv64, all_targets):
                  fixture, "-o", optimized], log, env)
         if map_file.read_bytes() != optimized_map.read_bytes():
             raise GateError(f"optimization changed the native coverage mapping for {target}")
-        for baseline, args in ((first, ["yes"]), (second, [])):
+        for baseline, args in runs:
             optimized_profile = output / f"optimized-{baseline.name}"
             run_coverage_profile(runner, optimized, optimized_profile, log, env, args)
             if baseline.read_bytes() != optimized_profile.read_bytes():
                 raise GateError(f"optimization changed the native coverage counts for {target}")
         result = output / "coverage.json"
-        command([*tool, map_file, first, second, "--min-branches=100"], log, output=result)
+        command([*tool, map_file, first, second, third, "--min-branches=100"], log, output=result)
         source_file = json.loads(result.read_text())["files"][str(fixture)]
         unused = str(fixture.read_text().splitlines().index("    return 0;") + 1)
         counts = sorted((b["true"], b["false"]) for b in source_file["branches"])
-        if source_file["lines"].get(unused) != 0 or counts != [(1, 1), (1, 1), (3, 2)]:
+        if source_file["lines"].get(unused) != 0 or counts != [(1, 1), (2, 1), (4, 3)]:
             raise GateError(f"unexpected native coverage counts. See {result}")
         command([*tool, map_file, first, "--min-branches=100"], log, expected=1)
         wrong = output / "wrong.profile"
@@ -391,6 +395,21 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         payload[8] ^= 1
         wrong.write_bytes(payload)
         command([*tool, map_file, wrong], log, expected=2)
+
+    legacy_map = report / "legacy.map"
+    legacy_profile = report / "legacy.profile"
+    baseline = report / "riscv64-linux-lp64"
+    legacy_map.write_bytes(b"CCXMAP1\0" + (baseline / "coverage.map").read_bytes()[8:])
+    legacy_profile.write_bytes(b"CCXPRO1\0" + hashlib.sha256(legacy_map.read_bytes()).digest() +
+                               (baseline / "first.profile").read_bytes()[40:])
+    log = report / "legacy-profile.log"
+    for mapping, profile, result in (
+        (legacy_map, legacy_profile, report / "legacy.json"),
+        (baseline / "coverage.map", baseline / "first.profile", report / "current.json"),
+    ):
+        command([*tool, mapping, profile], log, output=result)
+    if (report / "legacy.json").read_bytes() != (report / "current.json").read_bytes():
+        raise GateError(f"legacy native coverage report changed. See {log}")
 
     output = report / "legacy-target"
     output.mkdir()
@@ -413,6 +432,55 @@ def native_coverage(compiler, report, env, rv64, all_targets):
     command([compiler, "build", "tests/modules/build.ccx", f"--coverage-map={map_file}", "-o", executable_file], log, env)
     verify_module_coverage(tool, rv64, executable_file, map_file, profile, log, env)
     native_macos_coverage(compiler, report, env)
+
+
+def native_branch_program(compiler, report, runner, log, env):
+    tool = [sys.executable, ROOT / "tools/coverage.py"]
+    results = []
+    for optimization in ("-O0", "-O1"):
+        program, mapping, profile, result = (report / f"{optimization[1:]}{suffix}" for suffix in
+                                             ("", ".map", ".profile", ".json"))
+        command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", optimization,
+                 f"--coverage-map={mapping}", COVERAGE_BRANCHES_SOURCE, "-o", program], log, env)
+        run_coverage_profile(runner, program, profile, log, env)
+        command([*tool, mapping, profile], log, output=result)
+        results.append(json.loads(result.read_text()))
+    if results[0] != results[1]:
+        raise GateError(f"optimization changed the native coverage report. See {log}")
+    return results[0]
+
+
+def compare_native_branches(compiler, clang, cov, profdata, report, runner, env):
+    report.mkdir()
+    log = report / "branches.log"
+    native = native_branch_program(compiler, report, runner, log, env)
+    reference = report / "llvm"
+    raw = report / "llvm.profraw"
+    profile = report / "llvm.profdata"
+    result = report / "llvm.json"
+    build(clang, [COVERAGE_BRANCHES_SOURCE], reference, ["-O0", "-fprofile-instr-generate", "-fcoverage-mapping"], log)
+    command([reference], log, {**env, "LLVM_PROFILE_FILE": str(raw)}, expected=42)
+    command([profdata, "merge", "-sparse", raw, "-o", profile], log)
+    command([cov, "export", reference, f"-instr-profile={profile}"], log, output=result)
+    llvm, = json.loads(result.read_text())["data"][0]["files"]
+    expected = sorted((line, col, true, false) for line, col, _, _, true, false, *_ in llvm["branches"])
+    branches = native["files"][str(COVERAGE_BRANCHES_SOURCE)]["branches"]
+    actual = sorted((site["line"], site["column"], site["true"] or 0, site["false"] or 0) for site in branches)
+    if actual != expected:
+        raise GateError(f"native and LLVM branch locations or counts differ. See {log}")
+    annotated = report / "llvm.txt"
+    command([cov, "show", reference, f"-instr-profile={profile}", "-show-branches=count"], log, output=annotated)
+    folded = sorted((int(line), int(col), "Folded" in true, "Folded" in false) for line, col, true, false in
+                    re.findall(r"Branch \((\d+):(\d+)\): \[([^,]+), ([^\]]+)\]", annotated.read_text()))
+    ccx_folded = sorted((site["line"], site["column"], site["true"] is None, site["false"] is None)
+                        for site in branches)
+    if ccx_folded != folded:
+        raise GateError(f"native and LLVM folded directions differ. See {annotated}")
+    ccx = native["summary"]["branches"]
+    llvm = llvm["summary"]["branches"]
+    if (ccx["covered"], ccx["total"]) != (llvm["covered"], llvm["count"]):
+        raise GateError(f"native and LLVM branch totals differ. See {log}")
+    return native
 
 
 def coverage(cov, profdata, cli, unit, runtime, report):
@@ -532,9 +600,7 @@ def mutations(clang, cli, seed, host_views, report):
     command([binary], directory / "test.log", expected=2)
 
 
-def coverage_output_mutations(clang, seed, host_views, report, runner, env):
-    original = ROOT / "src/build.ccx"
-    text = original.read_text()
+def coverage_output_mutations(clang, seed, host_views, report, runner, env, native_branches):
     env = {key: value for key, value in env.items() if key != "CCX_PROFILE_MODE"}
     cases = [
         ("coverage-pid-template", "pattern[1] == 'p'", "pattern[1] == 'q'"),
@@ -554,7 +620,14 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env):
             ("coverage-macos-mapped-errno", '    output_profile(1);\\n"\n    "    *__error() = saved;',
              '    output_profile(1);\\n"\n    "    (void)saved;'),
         ])
+    cases.extend([
+        ("coverage-logical-right", "c->coverage_condition(right, right_value, right_start);", "(void)right_start;"),
+        ("coverage-constant-edge", "if (known) {\n            self->coverage_call", "if (0 && known) {\n            self->coverage_call"),
+    ])
     for label, old, new in cases:
+        branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge")
+        original = ROOT / "src" / ("c.ccx" if branch_mutant else "build.ccx")
+        text = original.read_text()
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
         if text.count(old) != 1:
@@ -567,7 +640,11 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env):
         sources = [changed if source == original else source for source in HOST_MODULES]
         build(clang, sources, compiler, [*view_flags(views), "-O1"], log)
         log = directory / "test.log"
-        if label in ("coverage-pid-template", "coverage-profile-collision"):
+        if branch_mutant:
+            result = native_branch_program(compiler, directory, runner, log, env)
+            source = str(COVERAGE_BRANCHES_SOURCE)
+            killed = result["files"][source]["branches"] != native_branches["files"][source]["branches"]
+        elif label in ("coverage-pid-template", "coverage-profile-collision"):
             program, mapping = directory / "coverage", directory / "coverage.map"
             command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", f"--coverage-map={mapping}",
                      NATIVE_COVERAGE_FIXTURE, "-o", program], log, env)
@@ -716,6 +793,9 @@ def run(args, report):
     for name, compiler in compilers:
         native_coverage(compiler, report / f"native-coverage-{name}", env, runner, name == "hosted")
 
+    print("Comparing CCX and LLVM branch counts", flush=True)
+    native_branches = compare_native_branches(cli, clang, cov, profdata, report / "native-branches", runner, env)
+
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)
     print(f"Running {args.fuzz_runs} libFuzzer iterations with ASan and UBSan", flush=True)
@@ -723,7 +803,7 @@ def run(args, report):
     fuzz(clang, cli, [*view_flags(views), *host_view], report, args.fuzz_runs)
     print("Recompiling and checking curated source mutations", flush=True)
     mutations(clang, cli, seed, views, report)
-    coverage_output_mutations(clang, seed, views, report, runner, env)
+    coverage_output_mutations(clang, seed, views, report, runner, env, native_branches)
 
 
 def keep_reports():
