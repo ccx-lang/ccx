@@ -409,6 +409,13 @@ static unsigned result_register(const types::Target *t, source::Location loc, un
     return t->second_result;
 }
 
+/* The frontend leaves validated calls as coverage markers until machine-code lowering. */
+static int coverage_marker(const types::Module *module, const types::Operation *op)
+{
+    return module->coverage_storage && op->kind == types::CALL &&
+           (!abi::strcmp(op->name, "ccx.coverage.hit") || !abi::strcmp(op->name, "ccx.coverage.branch"));
+}
+
 impl Emitter {
     void narrow_argument(source::Location loc, unsigned reg, types::ArgumentType narrow)
     {
@@ -444,6 +451,38 @@ impl Emitter {
         } else {
             self->stack_address(loc, reg, offset);
             self->emit(rule[narrow], loc, reg, reg);
+        }
+    }
+
+    void count_coverage(const types::Operation *op, unsigned storage)
+    {
+        const types::Target *target = self->target;
+        const types::Rule *add_immediate = abi::target_rule(target, "add.wrap.i64.imm");
+        unsigned address = target->scratch[0], value = target->scratch[1], condition = target->scratch[2];
+        unsigned offset = 8 * (unsigned)op->args[0].integer;
+        self->forward(op->loc, storage, types::FIX_OBJECT);
+        self->emit("mem.load.i64", op->loc, address, address);
+        types::int64_t args[types::MAX_OPERANDS] = {address, address, offset};
+        if (offset && add_immediate && abi::target_fits(target, add_immediate, args)) {
+            self->emit_rule(add_immediate, op->loc, address, address, offset);
+        } else if (offset) {
+            self->literal(op->loc, value, offset);
+            self->emit_rule(required(target, "add.wrap.i64.reg", op->loc), op->loc, address, address, value);
+        }
+        self->emit("mem.load.i64", op->loc, value, address);
+        self->emit("const.more", op->loc, value, 1);
+        self->emit("mem.store.i64", op->loc, value, address);
+        if (op->argc == 2) {
+            self->read_value(&op->args[1], condition);
+            if (target->branch_flags)
+                self->emit("branch.test", op->loc, condition, 0);
+            types::size_t skip = self->code->size;
+            self->emit("branch.zero", op->loc, target->branch_flags ? 0 : condition, 0);
+            self->emit("const.more", op->loc, address, 8);
+            self->emit("mem.load.i64", op->loc, value, address);
+            self->emit("const.more", op->loc, value, 1);
+            self->emit("mem.store.i64", op->loc, value, address);
+            self->patch("branch.zero", op->loc, skip, self->code->size, condition, !target->branch_flags);
         }
     }
 
@@ -671,7 +710,7 @@ impl Emitter {
         for (i = 0; i < f->operations; ++i) {
             const types::Operation *op = &f->op[i];
             unsigned size = 0;
-            if (op->kind == types::CALL || op->kind == types::ICALL) {
+            if ((op->kind == types::CALL || op->kind == types::ICALL) && !coverage_marker(m, op)) {
                 self->save_link = !t->stack_return;
                 size = self->call_layout(op, m).space;
             } else if (op->kind == types::BR || op->kind == types::CBR) {
@@ -740,7 +779,10 @@ impl Emitter {
                     break;
                 case types::CALL:
                 case types::ICALL:
-                    self->call(op, m);
+                    if (coverage_marker(m, op))
+                        self->count_coverage(op, m->coverage_storage - 1);
+                    else
+                        self->call(op, m);
                     break;
                 case types::RET:
                     self->return_value(op);

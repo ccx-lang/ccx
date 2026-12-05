@@ -1357,6 +1357,18 @@ impl Frontend {
         unsigned branch_site = condition != 0, count = 1 + branch_site;
         unsigned *function = &self->coverage_functions[branch_site];
         types::Operation *op;
+        if (!self->module->coverage_storage) {
+            if (self->module->global_count == types::MAX_GLOBALS)
+                abi::fail(loc, "too many C global objects", 0);
+            unsigned slot = self->module->global_count++;
+            types::Global *base = &self->module->globals[slot];
+            abi::strcpy(base->name, "ccx.coverage.storage");
+            base->loc = loc;
+            base->alignment = base->size = 8;
+            base->storage = types::DATA;
+            base->declared = 1;
+            self->module->coverage_storage = slot + 1;
+        }
         if (!*function) {
             Prototype sig = {0};
             sig.result = scalar(self, C_VOID);

@@ -359,11 +359,12 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         if coverage_process_count(fork_map, crash, "linux::SYS_KILL);", log) != 1:
             raise GateError(f"mapped profile lost counts after SIGKILL for {target}. See {log}")
         normal_mapped = output / "mapped.profile"
+        expected_mapped = b"CCXLIV1\0" + original[8:]
         run_coverage_profile(runner, executable_file, normal_mapped, log, mapped, ["yes"])
-        if normal_mapped.read_bytes() != original:
+        if normal_mapped.read_bytes() != expected_mapped:
             raise GateError(f"mapped profile changed counts on normal exit for {target}. See {log}")
         run_coverage_profile(runner, executable_file, normal_mapped, log, mapped)
-        if normal_mapped.read_bytes() != original:
+        if normal_mapped.read_bytes() != expected_mapped:
             raise GateError(f"mapped profile replaced an existing file for {target}. See {log}")
         if not runner:
             limited = output / "mapped-limited.profile"
@@ -396,20 +397,7 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         wrong.write_bytes(payload)
         command([*tool, map_file, wrong], log, expected=2)
 
-    legacy_map = report / "legacy.map"
-    legacy_profile = report / "legacy.profile"
-    baseline = report / "riscv64-linux-lp64"
-    legacy_map.write_bytes(b"CCXMAP1\0" + (baseline / "coverage.map").read_bytes()[8:])
-    legacy_profile.write_bytes(b"CCXPRO1\0" + hashlib.sha256(legacy_map.read_bytes()).digest() +
-                               (baseline / "first.profile").read_bytes()[40:])
-    log = report / "legacy-profile.log"
-    for mapping, profile, result in (
-        (legacy_map, legacy_profile, report / "legacy.json"),
-        (baseline / "coverage.map", baseline / "first.profile", report / "current.json"),
-    ):
-        command([*tool, mapping, profile], log, output=result)
-    if (report / "legacy.json").read_bytes() != (report / "current.json").read_bytes():
-        raise GateError(f"legacy native coverage report changed. See {log}")
+    verify_coverage_formats(tool, report)
 
     output = report / "legacy-target"
     output.mkdir()
@@ -432,6 +420,35 @@ def native_coverage(compiler, report, env, rv64, all_targets):
     command([compiler, "build", "tests/modules/build.ccx", f"--coverage-map={map_file}", "-o", executable_file], log, env)
     verify_module_coverage(tool, rv64, executable_file, map_file, profile, log, env)
     native_macos_coverage(compiler, report, env)
+
+
+def verify_coverage_formats(tool, report):
+    log = report / "profile-formats.log"
+    name = b"test.ccx"
+    sites = struct.pack("<IIIII", 1, 1, 0, 1, len(name)) + name
+    sites += struct.pack("<IIIII", 1, 3, 1, 2, len(name)) + name
+    maps = []
+    for version in (1, 2, 3):
+        mapping, profile, result = (report / f"map-v{version}.{suffix}" for suffix in ("map", "profile", "json"))
+        data = f"CCXMAP{version}\0".encode() + bytes(32) + sites
+        mapping.write_bytes(data)
+        header = b"CCXPRO1\0" + hashlib.sha256(data).digest()
+        counts = (4, 4, 1) if version == 3 else (4, 1, 3)
+        profile.write_bytes(header + struct.pack("<QQQ", *counts))
+        command([*tool, mapping, profile], log, output=result)
+        maps.append(result.read_bytes())
+    if maps[0] != maps[2] or maps[1] != maps[2]:
+        raise GateError(f"counter expressions changed the native coverage report. See {log}")
+    invalid = report / "invalid-expression.profile"
+    invalid.write_bytes(header + struct.pack("<QQQ", 4, 1, 4))
+    command([*tool, mapping, invalid, profile], log, expected=2)
+
+    live, summary = report / "shared.profile", report / "shared.json"
+    live.write_bytes(b"CCXLIV1\0" + invalid.read_bytes()[8:])
+    command([*tool, mapping, live, profile], log, output=summary)
+    branch, = json.loads(summary.read_text())["files"]["test.ccx"]["branches"]
+    if (branch["true"], branch["false"]) != (5, 3):
+        raise GateError(f"shared coverage did not preserve valid edge counts when merged. See {log}")
 
 
 def native_branch_program(compiler, report, runner, log, env):
@@ -623,10 +640,13 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
     cases.extend([
         ("coverage-logical-right", "c->coverage_condition(right, right_value, right_start);", "(void)right_start;"),
         ("coverage-constant-edge", "if (known) {\n            self->coverage_call", "if (0 && known) {\n            self->coverage_call"),
+        ("coverage-inline-true", 'self->emit("const.more", op->loc, address, 8);',
+         'self->emit("const.more", op->loc, address, 0);'),
     ])
     for label, old, new in cases:
-        branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge")
-        original = ROOT / "src" / ("c.ccx" if branch_mutant else "build.ccx")
+        branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
+        original = ROOT / "src" / ("code.ccx" if label == "coverage-inline-true" else
+                                   "c.ccx" if branch_mutant else "build.ccx")
         text = original.read_text()
         directory = report / "mutations" / label
         directory.mkdir(parents=True)

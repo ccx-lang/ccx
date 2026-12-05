@@ -15,9 +15,9 @@ LINE, BRANCH, TRUE, FALSE = range(1, 5)
 
 
 def mapping(data):
-    if len(data) < HEADER_SIZE or data[:8] not in (b"CCXMAP1\0", b"CCXMAP2\0"):
+    if len(data) < HEADER_SIZE or data[:8] not in (b"CCXMAP1\0", b"CCXMAP2\0", b"CCXMAP3\0"):
         raise ValueError("invalid CCX coverage map header")
-    kinds = (LINE, BRANCH, TRUE, FALSE) if data[:8] == b"CCXMAP2\0" else (LINE, BRANCH)
+    kinds = (LINE, BRANCH, TRUE, FALSE) if data[:8] != b"CCXMAP1\0" else (LINE, BRANCH)
     offset = HEADER_SIZE
     counters = 0
     sites = []
@@ -36,15 +36,24 @@ def mapping(data):
     return sites, counters
 
 
-def merge(paths, digest, size):
+def merge(paths, digest, size, branch_sites=None):
     counts = [0] * size
     for path in paths:
         data = path.read_bytes()
-        if data[:8] != b"CCXPRO1\0" or len(data) != HEADER_SIZE + size * 8:
+        shared = branch_sites is not None and data[:8] == b"CCXLIV1\0"
+        if (not shared and data[:8] != b"CCXPRO1\0") or len(data) != HEADER_SIZE + size * 8:
             raise ValueError(f"invalid or incomplete coverage profile {path}")
         if data[8:HEADER_SIZE] != digest:
             raise ValueError(f"coverage profile belongs to a different map {path}")
-        for index, (count,) in enumerate(struct.iter_unpack("<Q", memoryview(data)[HEADER_SIZE:])):
+        values = [count for count, in struct.iter_unpack("<Q", memoryview(data)[HEADER_SIZE:])]
+        for source, line, column, first, _ in branch_sites or ():
+            total, true = values[first:first + 2]
+            if true > total:
+                if not shared:
+                    raise ValueError(f"branch count exceeds evaluations at {source}:{line}:{column} in {path}")
+                # Concurrent writers can lose separate increments in a shared mapping.
+                values[first] = true
+        for index, count in enumerate(values):
             counts[index] += count
     return counts
 
@@ -53,12 +62,15 @@ def totals(covered, total):
     return {"covered": covered, "total": total, "percent": 100 * covered / total if total else 100.0}
 
 
-def report(sites, counts):
+def report(sites, counts, expressions=False):
     files = {}
     for path, line, column, first, kind in sites:
         file = files.setdefault(path, {"lines": {}, "branches": []})
         if kind == LINE:
             file["lines"][line] = file["lines"].get(line, 0) + counts[first]
+        elif kind == BRANCH and expressions:
+            total, true = counts[first:first + 2]
+            file["branches"].append({"line": line, "column": column, "true": true, "false": total - true})
         else:
             file["branches"].append({
                 "line": line, "column": column,
@@ -93,7 +105,9 @@ def main():
     try:
         data = args.map.read_bytes()
         sites, size = mapping(data)
-        result = report(sites, merge(args.profiles, hashlib.sha256(data).digest(), size))
+        expressions = data[:8] == b"CCXMAP3\0"
+        branch_sites = [site for site in sites if site[4] == BRANCH] if expressions else None
+        result = report(sites, merge(args.profiles, hashlib.sha256(data).digest(), size, branch_sites), expressions)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, sort_keys=True))
