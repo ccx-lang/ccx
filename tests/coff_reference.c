@@ -1,9 +1,7 @@
 #ifdef _WIN32
 #define ABI
-#define ENTRY entry
 #else
 #define ABI __attribute__((ms_abi))
-#define ENTRY main
 #endif
 
 struct Word { int value; };
@@ -41,7 +39,7 @@ ABI struct Pair reference_pair(struct Pair input, int a, int b, int c, int d)
     return input;
 }
 
-int ENTRY(void)
+int main(void)
 {
     struct Word word = ccx_word((struct Word){4}, 3, 2, 1, (struct Word){5});
     struct Triple triple = {3, 4, 5};

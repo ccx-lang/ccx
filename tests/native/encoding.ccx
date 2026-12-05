@@ -230,6 +230,20 @@ void rejects_coff_without_win64(void)
 }
 
 #test[exit=1]
+#mutate[module target_module, comparison, arithmetic]
+void rejects_duplicate_dll_symbol(void)
+{
+    rejects(windows, "dll USER32.dll IsWindow;", "dll USER32.dll GetCurrentThreadId;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, comparison]
+void rejects_dll_on_elf_target(void)
+{
+    rejects(x86, "syscall SYS_GETPID 39;", "dll KERNEL32.dll ExitProcess;", 0, 0);
+}
+
+#test[exit=1]
 #mutate[module target_module, arithmetic]
 void rejects_arithmetic_rule_with_constant(void)
 {

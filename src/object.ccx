@@ -9,7 +9,7 @@ extern "C" unsigned char *object_image(const types::Target *target, const types:
 {
     if (target->format == types::OBJECT_COFF) {
         if (executable)
-            abi::fail((source::Location){0}, "Windows target requires an external linker for executable output", target->name);
+            abi::fail((source::Location){0}, "PE executables require object linking", target->name);
         return abi::coff_object(target, module, code, size);
     }
     if (target->format == types::OBJECT_MACHO) {
@@ -32,9 +32,9 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
 extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
                                     types::Code *code, const types::ObjectImage *images, unsigned count)
 {
-    if (target->format == types::OBJECT_COFF)
-        abi::fail((source::Location){path, 0, 0}, "Windows target requires an external linker for executable output", target->name);
-    if (target->format == types::OBJECT_MACHO) {
+    if (target->format == types::OBJECT_COFF) {
+        abi::pe_link(path, target, images, count);
+    } else if (target->format == types::OBJECT_MACHO) {
         abi::macho_link(path, target, code, images, count, 0);
     } else {
         abi::elf_link_images(target, symbols, code, images, count, "main");
@@ -45,16 +45,14 @@ extern "C" void object_link_images(const char *path, const types::Target *target
 extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
                                    types::Code *code, const char *const *inputs, unsigned count)
 {
-    if (target->format == types::OBJECT_COFF)
-        abi::fail((source::Location){path, 0, 0}, "Windows target requires an external linker for executable output", target->name);
-    if (target->format == types::OBJECT_MACHO) {
+    if (target->format != types::OBJECT_ELF) {
         types::ObjectImage images[types::MAX_FUNCS];
         unsigned i;
         for (i = 0; i < count; ++i) {
             images[i].path = inputs[i];
             images[i].bytes = abi::host_read_binary(inputs[i], &images[i].size);
         }
-        abi::macho_link(path, target, code, images, count, 0);
+        abi::object_link_images(path, target, symbols, code, images, count);
         for (i = 0; i < count; ++i)
             abi::host_resize(images[i].bytes, 0);
     } else {

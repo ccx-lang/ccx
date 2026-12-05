@@ -194,7 +194,7 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
         unsigned id = functions[i] - 1;
         if (functions[i])
             symbol(symbols + id * SYMBOL_SIZE, strings, &cursor, f->name, f->declared ? 0 : f->offset,
-                   f->declared ? 0 : TEXT + 1, 0x20, f->internal);
+                   f->declared ? 0 : TEXT + 1, 0x20, f->internal && !f->declared);
         if (!f->declared) {
             unsigned offset = record * RUNTIME_FUNCTION_SIZE;
             unsigned char *data = image + sections[RUNTIME_FUNCTIONS].raw + offset;
@@ -212,7 +212,7 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
         const types::Global *g = &module->globals[i];
         if (globals[i])
             symbol(symbols + (globals[i] - 1) * SYMBOL_SIZE, strings, &cursor, g->name, g->declared ? 0 : g->offset,
-                   g->declared ? 0 : storage_section(g->storage) + 1, 0, g->internal);
+                   g->declared ? 0 : storage_section(g->storage) + 1, 0, g->internal && !g->declared);
     }
     for (i = 0; i < code->fix_count; ++i) {
         const types::Fixup *fix = &code->fixups[i];

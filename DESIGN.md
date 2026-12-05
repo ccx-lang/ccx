@@ -2,7 +2,7 @@
 
 CCX 接受 CCX 模块、普通 C 子集翻译单元和文本 IR。源码经前端生成 IR，与文本 IR 共用验证器、优化层和后端。后端读取目标包，直接编码机器码、生成对象并用内置链接器完成可执行文件。[CCX 语言参考](LANGUAGE.md) 定义源码语法与当前支持范围。
 
-RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小端 LP64 并已通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。Windows x64 目标使用 LLP64，输出 COFF 对象。
+RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小端 LP64 并已通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。Windows x64 目标使用 LLP64，生成 COFF 对象和 PE32+ 命令行程序。
 
 ## 数据流
 
@@ -17,7 +17,9 @@ flowchart LR
     ENC --> OBJ["ELF 或 Mach-O 对象"]
     ENC --> COFF["Windows COFF 对象"]
     OBJ --> LINK["内置链接器"]
+    COFF --> LINK
     LINK --> EXE["静态 ELF 或 Mach-O 可执行文件"]
+    LINK --> PE["Windows PE32+ 可执行文件"]
     T["目标描述包"] --> FE
     T --> SEL
     T --> ENC
@@ -144,9 +146,15 @@ macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86
 
 `--target=x86-64-windows-llp64 --emit=obj` 从 C 或文本 IR 生成 COFF 对象。模块清单可用 `ccx build MANIFEST --target-file=targets/x86-64-windows-llp64.target --emit=obj`。目标包复用 x86-64 指令和选指规则，以 `abi.win64;` 选择整数、指针和聚合调用规则。前四个参数位置使用 `RCX`、`RDX`、`R8`、`R9`，调用者为它们预留 32 字节栈空间。1、2、4、8 字节聚合按标量传递，其余聚合通过 16 字节对齐的调用者副本传址。间接返回占用第一个参数位置。大栈帧逐页探测。对象包含供 Windows 展开栈使用的 `.pdata` 和 `.xdata`。[Win64 目标包](targets/x86-64-windows-llp64.target) · [微软 x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
 
-COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。当前通过外部工具链接 PE。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 可链接 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 用独立链接器对拍 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+
+Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给系统的 `ExitProcess`。目标包用 `dll DLL名 符号名;` 声明按名称导入的 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
+
+内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。可分配的 COMDAT、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
 ## 零依赖与自举
+
+接入 PE 链接器时，完整自举清单超出了旧编译器的 128 个记录类型上限。过渡种子使用 `d1fad4a` 源码，只将 `src/c.ccx` 中的 `C_RECORDS` 提高到 160，再用各架构已验收的旧种子编译。用过渡种子按当前清单执行三阶段重建。目标描述、ABI 和对象格式在过渡种子的那一跳沿用 `d1fad4a`。
 
 静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各翻译单元。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
 

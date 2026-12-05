@@ -278,8 +278,6 @@ int main(int argc, char **argv)
     }
     abi::ir_prepare(&module, &target, optimization);
 
-    if (exe && target.format == types::OBJECT_COFF)
-        abi::fail(loc, "Windows target requires an external linker for executable output", target.name);
     if (exe && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))
         abi::fail((source::Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
@@ -288,8 +286,9 @@ int main(int argc, char **argv)
         abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);
     } else if (emit_ir) {
         abi::ir_write(out, &module);
-    } else if (exe && target.format == types::OBJECT_MACHO) {
+    } else if (exe && target.format != types::OBJECT_ELF) {
         types::ObjectImage object = {input, 0, 0};
+        abi::pe_check_main(&target, &module);
         abi::compile(&code, &module, &target, 0, 1);
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
         abi::code_reset(&code);

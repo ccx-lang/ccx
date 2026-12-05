@@ -358,6 +358,22 @@ static void parse_format(types::Target *t, types::Parser *p, source::Location lo
     abi::expect(p, ";");
 }
 
+static void read_dll_imports(types::Target *t, types::Parser *p)
+{
+    while (abi::take(p, "dll")) {
+        unsigned i, index = t->import_count;
+        if (t->format != types::OBJECT_COFF || index == types::MAX_TARGET_IMPORTS)
+            abi::fail(p->loc, "invalid Windows DLL import declaration", t->name);
+        abi::name(p, t->import_libraries[index]);
+        abi::name(p, t->imports[index]);
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->imports[i], t->imports[index]))
+                abi::fail(p->loc, "duplicate Windows DLL import", t->imports[index]);
+        ++t->import_count;
+        abi::expect(p, ";");
+    }
+}
+
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source)
 {
     unsigned i;
@@ -606,6 +622,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         ++t->import_count;
         abi::expect(p, ";");
     }
+    read_dll_imports(t, p);
     if (abi::take(p, "rules.from")) {
         if (!allow_rule_source)
             abi::fail(p->loc, "nested source targets for machine rules are unsupported", t->name);

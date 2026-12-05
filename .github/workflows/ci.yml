@@ -37,6 +37,16 @@ jobs:
           QEMU_RISCV64: /usr/bin/qemu-riscv64
           QEMU_X86_64: /usr/bin/qemu-x86_64
         run: make quality QUALITY_ARGS='--llvm-bin /usr/lib/llvm-20/bin'
+      - name: Cross-compile the Windows regressions
+        run: |
+          make CC=/usr/lib/llvm-20/bin/clang ccx
+          sh tests/windows-artifacts.sh ./ccx build/windows-tests /usr/lib/llvm-20/bin/clang
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-x64-programs
+          path: build/windows-tests/*.exe
+          if-no-files-found: error
       - name: Upload quality reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -88,3 +98,25 @@ jobs:
           path: |
             build/ci-macos.log
             build/test/run-*/mutation.log
+
+  windows:
+    name: Windows x64 PE execution
+    needs: linux
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Download the cross-compiled executables
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64-programs
+          path: build/windows-tests
+      - name: Execute PE regression programs
+        shell: pwsh
+        run: |
+          foreach ($name in 'imports', 'modules', 'mixed', 'dllimport') {
+            $program = Join-Path (Get-Location) "build/windows-tests/$name.exe"
+            $result = Start-Process -FilePath $program -Wait -PassThru
+            if ($result.ExitCode -ne 42) {
+              throw "$name.exe returned $($result.ExitCode), expected 42"
+            }
+          }

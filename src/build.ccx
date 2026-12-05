@@ -1588,6 +1588,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             object_count = 1;
         }
     } else {
+        abi::pe_check_main(t, ir);
         object_count = build.emit_objects(ir, &owners, code, objects, cache, stats);
     }
     if (stats->enabled)
@@ -1679,8 +1680,6 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
-    if (format == types::BUILD_EXECUTABLE && t->format == types::OBJECT_COFF)
-        abi::fail(p.loc, "Windows target requires an external linker for executable output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -1707,6 +1706,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::c_parser_init(&p, object->path, &source);
         abi::c_parse_covered(m, t, &p, profile);
         abi::ir_prepare(m, t, options->optimization);
+        abi::pe_check_main(t, m);
         if (profile)
             coverage_entry(profile, m);
         abi::compile(code, m, t, 0, 1);
@@ -3083,7 +3083,7 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     abi::parser_init(&parser, target_path, description);
     abi::target_parse(target, &parser);
     if (target->format == types::OBJECT_COFF && !options->list)
-        abi::fail(parser.loc, "native tests require executable linking for the target", target->name);
+        abi::fail(parser.loc, "Windows native test runtime is unavailable", target->name);
     if (profile) {
         abi::coverage_begin(profile, target);
         coverage.test_profiles = 1;

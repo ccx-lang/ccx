@@ -25,4 +25,14 @@ scratch 10 11 12;
 scratch.save.last;
 branch.flags;
 memory.unaligned;
+dll KERNEL32.dll ExitProcess;
+dll KERNEL32.dll GetCurrentProcessId;
+dll KERNEL32.dll GetCurrentThreadId;
+dll KERNEL32.dll GetStdHandle;
+dll KERNEL32.dll WriteFile;
+dll KERNEL32.dll RtlLookupFunctionEntry;
+dll USER32.dll IsWindow;
 rules.from x86-64-linux-lp64;
+insn pe.jump.iat 0x25ff size 6 (s 32 0) { 16 32 0 0; }
+rule pe.import pe.jump.iat ($0);
+rule pe.exit.argument mov.d (1, 0);

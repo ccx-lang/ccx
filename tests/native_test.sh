@@ -354,7 +354,7 @@ esac
     fail "data layout survivors"
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 8"*"Mutation score: 95% (382 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 8"*"Mutation score: 95% (388 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'

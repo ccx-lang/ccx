@@ -18,14 +18,9 @@ for input in tests/coff_abi.c "$tmp/ccx.obj"; do
     if "$ccx" --target="$profile" --emit=exe "$input" -o "$tmp/rejected.exe" 2>"$tmp/error"; then
         exit 1
     fi
-    grep -q 'Windows target requires an external linker' "$tmp/error"
+    grep -q 'missing COFF main function' "$tmp/error"
     test ! -e "$tmp/rejected.exe"
 done
-if "$ccx" build tests/modules/build.ccx --target-file="$target" -o "$tmp/rejected.exe" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'Windows target requires an external linker' "$tmp/error"
-test ! -e "$tmp/rejected.exe"
 
 clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
 if [ -z "$clang" ]; then
@@ -57,7 +52,7 @@ grep -q 'Name: main' "$tmp/modules.txt"
 "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector \
     -c tests/coff_reference.c -o "$tmp/reference.obj"
 if [ -n "${LLD_LINK:-}" ]; then
-    "$LLD_LINK" /entry:entry /subsystem:console /nodefaultlib "/out:$tmp/mixed.exe" \
+    "$LLD_LINK" /entry:main /subsystem:console /nodefaultlib "/out:$tmp/mixed.exe" \
         "$tmp/ccx.obj" "$tmp/reference.obj"
     "$reader" --file-headers --unwind "$tmp/mixed.exe" > "$tmp/linked.txt"
     grep -q 'Magic: 0x20B' "$tmp/linked.txt"
@@ -66,7 +61,7 @@ fi
 
 # Execute the same integer ABI on an ELF x86-64 host. Clang's ms_abi functions use
 # the Windows argument and return rules, while its ordinary main uses the Linux startup ABI.
-sed 's/^coff 0x8664;/elf 62 0;/; s/^reloc.addr relative 4;/reloc.addr relative 2;/' \
+sed 's/^coff 0x8664;/elf 62 0;/; s/^reloc.addr relative 4;/reloc.addr relative 2;/; /^dll /d' \
     "$target" > "$tmp/abi.target"
 cp targets/x86-64-linux-lp64.target "$tmp/"
 cp targets/x86-64-linux-lp64.target.reloc "$tmp/abi.target.reloc"

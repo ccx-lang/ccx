@@ -18,7 +18,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
-             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "elf", "macho", "coff", "object", "c", "build"))
+             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "elf", "macho", "coff", "pe", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
@@ -994,6 +994,7 @@ def run(args, report):
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
     command(["sh", "tests/coff.sh", cli], report / "coff.log", env)
+    command(["sh", "tests/pe.sh", cli], report / "pe.log", env)
     command(["sh", "tests/optimize.sh", cli], report / "optimize.log", env)
     command(["sh", "tests/native_test.sh", cli], report / "native-test.log", env)
     native = report / "reference"
@@ -1015,6 +1016,7 @@ def run(args, report):
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)
         command(["sh", "tests/coff.sh", candidate], log, env)
+        command(["sh", "tests/pe.sh", candidate], log, env)
         command(["sh", "tests/optimize.sh", candidate], log, env)
         command(["sh", "tests/native_test.sh", candidate], log, env)
         command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)

@@ -412,7 +412,8 @@ export extern "C" const char *verify_target_variants(types::Target *target)
     load(target, "targets/x86-64-windows-llp64.target");
     if (target->format != types::OBJECT_COFF || !target->win64 || target->machine != 0x8664 ||
         target->call_reloc != 4 || target->addr_hi_reloc != 4 || target->absolute_reloc != 1 ||
-        abi::target_layout(target) != 0x03040408 || target->elf_reloc_count || target->import_count)
+        abi::target_layout(target) != 0x03040408 || target->elf_reloc_count || target->import_count != 7 ||
+        abi::strcmp(target->imports[0], "ExitProcess") || abi::strcmp(target->import_libraries[6], "USER32.dll"))
         return "Win64 target uses COFF, LLP64 and COFF relocation types";
     load(target, "tests/targets/test-isa.target");
     if (target->second_result != 64 || target->indirect_result != 64 || target->frame_register != 64 ||

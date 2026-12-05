@@ -157,6 +157,7 @@ def verify(seed, output, profile, optimization):
                             ["sh", "tests/check.sh", candidate],
                             ["sh", "tests/macho.sh", candidate, profile],
                             ["sh", "tests/elf_interop.sh", candidate], ["sh", "tests/coff.sh", candidate],
+                            ["sh", "tests/pe.sh", candidate],
                             ["sh", "tests/optimize.sh", candidate],
                             ["sh", "tests/native_test.sh", candidate]):
                 log.write(f"$ {shlex.join(map(str, command))}\n")

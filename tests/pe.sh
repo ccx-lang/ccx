@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+ccx=$1
+. tests/runner.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+profile=x86-64-windows-llp64
+clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
+
+sh tests/windows-artifacts.sh "$ccx" "$tmp" "$clang"
+"$ccx" --target="$profile" --emit=ir tests/pe.c -o "$tmp/imports.ir"
+"$ccx" --emit=exe "$tmp/imports.ir" -o "$tmp/roundtrip.exe"
+cmp "$tmp/imports.exe" "$tmp/roundtrip.exe"
+
+reject()
+{
+    diagnostic=$1
+    shift
+    if "$ccx" --target="$profile" --emit=exe "$@" -o "$tmp/rejected.exe" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "$diagnostic" "$tmp/error"
+    test ! -e "$tmp/rejected.exe"
+}
+
+printf 'int main(int count) { return count; }\n' > "$tmp/bad-main.c"
+reject 'PE entry must be int main(void)' "$tmp/bad-main.c"
+printf 'extern int absent(void); int main(void) { return absent(); }\n' > "$tmp/undefined.c"
+reject 'undefined COFF symbol: absent' "$tmp/undefined.c"
+"$ccx" --target="$profile" --emit=obj tests/pe.c -o "$tmp/imports.obj"
+reject 'duplicate COFF symbol: main' "$tmp/imports.obj" "$tmp/imports.obj"
+dd if="$tmp/imports.obj" of="$tmp/truncated.obj" bs=1 count=19 2>/dev/null
+reject 'COFF object range exceeds input' "$tmp/truncated.obj"
+# File header (20 bytes) followed by the .text section's relocation pointer at field 24.
+reloc=$(od -An -tu4 -j 44 -N 4 "$tmp/imports.obj" | tr -d '[:space:]')
+test "$reloc" -ge 20
+cp "$tmp/imports.obj" "$tmp/past-end.obj"
+printf '\377\377\377\377' | dd of="$tmp/past-end.obj" bs=1 seek="$reloc" conv=notrunc 2>/dev/null
+reject 'COFF relocation exceeds section' "$tmp/past-end.obj"
+
+reader=${CCX_COFF_READOBJ:-$(dirname "${clang:-clang}")/llvm-readobj}
+if [ ! -x "$reader" ]; then
+    reader=$(command -v llvm-readobj || true)
+fi
+if [ -z "$reader" ]; then
+    skip_check clang 'llvm-readobj unavailable for PE structural checks'
+    exit 0
+fi
+"$reader" --file-headers --coff-imports --coff-basereloc --unwind "$tmp/imports.exe" > "$tmp/pe.txt"
+grep -q 'Magic: 0x20B' "$tmp/pe.txt"
+grep -q 'Name: KERNEL32.dll' "$tmp/pe.txt"
+grep -q 'Name: USER32.dll' "$tmp/pe.txt"
+grep -q 'Symbol: ExitProcess' "$tmp/pe.txt"
+grep -q 'Symbol: RtlLookupFunctionEntry' "$tmp/pe.txt"
+grep -q 'Type: DIR64' "$tmp/pe.txt"
+grep -q 'SAVE_NONVOL reg=R12' "$tmp/pe.txt"
+if [ -n "$clang" ]; then
+    "$reader" --coff-imports "$tmp/dllimport.exe" > "$tmp/dllimport.txt"
+    grep -q 'Symbol: GetCurrentThreadId' "$tmp/dllimport.txt"
+    "$reader" --file-headers --unwind "$tmp/mixed.exe" > "$tmp/mixed.txt"
+    grep -q 'Magic: 0x20B' "$tmp/mixed.txt"
+    grep -Eq 'ALLOC_LARGE size=1[2-9][0-9][0-9][0-9]' "$tmp/mixed.txt"
+fi
