@@ -4182,6 +4182,7 @@ static void test_definition(Frontend *c)
     types::TestCase *test;
     unsigned i, id;
     int expect_exit = 0, exit_status = 0;
+    char *expected_stderr = 0;
     const char *start = p->token_start;
     const char *line = start - (loc.column - 1);
     for (; line != start; ++line)
@@ -4205,6 +4206,19 @@ static void test_definition(Frontend *c)
             abi::fail(at, "test exit status must be from 0 to 255", 0);
         expect_exit = 1;
         exit_status = (int)status;
+        if (abi::take(p, ",")) {
+            unsigned size;
+            at = p->loc;
+            abi::name(p, option);
+            if (abi::strcmp(option, "stderr"))
+                abi::fail(at, "unknown test option", option);
+            abi::expect(p, "=");
+            if (abi::strcmp(p->text, "\""))
+                abi::fail(p->loc, "expected a stderr string literal", 0);
+            expected_stderr = (char *)string_bytes(p, &size);
+            if (size <= 1 || abi::strlen(expected_stderr) != size - 1)
+                abi::fail(at, "expected stderr must be nonempty and contain no NUL bytes", 0);
+        }
         if (p->loc.line != loc.line)
             abi::fail(loc, "#test must occupy its own line", 0);
         abi::expect(p, "]");
@@ -4222,6 +4236,7 @@ static void test_definition(Frontend *c)
         skip_method_body(c, test_name);
         if (c->host_c)
             host_edit(c, start, p->token_start);
+        abi::host_resize(expected_stderr, 0);
         return;
     }
     abi::strcpy(full, c->unit->name);
@@ -4239,6 +4254,7 @@ static void test_definition(Frontend *c)
     abi::strcat(test->symbol, suffix);
     test->expect_exit = expect_exit;
     test->exit_status = exit_status;
+    test->expected_stderr = expected_stderr;
     abi::memset(&decl, 0, sizeof decl);
     decl.type.result = scalar(c, C_VOID);
     id = (unsigned)add_function(c, loc, test->symbol, &decl.type);

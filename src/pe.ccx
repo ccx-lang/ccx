@@ -7,6 +7,8 @@ import ccx.types as types;
 enum {
     PE_TEXT, PE_READONLY, PE_DATA, PE_BSS, PE_UNWIND, PE_PDATA, PE_IMPORT, PE_RELOC, PE_SECTIONS,
     PE_HEADER_AT = 128, PE_OPTIONAL = 240, PAGE = 4096, FILE_ALIGN = 512,
+    PE_HEADER_BYTES = PE_HEADER_AT + 4 + types::COFF_HEADER_SIZE + PE_OPTIONAL + PE_SECTIONS * types::COFF_SECTION_SIZE,
+    PE_HEADERS = (PE_HEADER_BYTES + FILE_ALIGN - 1) & ~(FILE_ALIGN - 1),
     MAX_IMAGE = 64 * 1024 * 1024, MAX_PE_SYMBOLS = 65536, MAX_COFF_SECTIONS = 65279,
     COFF_EXTERNAL = 2, COFF_FUNCTION = 0x20, COFF_REMOVE = 0x800, COFF_COMDAT = 0x1000,
     COFF_ADDR64 = 1, COFF_REL32 = 4,
@@ -601,12 +603,14 @@ static void write_imports(PeLink *link)
 }
 
 /* Exception records and relocation sites start with a four-byte RVA. */
-static void sort_by_rva(unsigned char *table, unsigned count, unsigned stride)
+static void sort_by_rva(unsigned char *table, unsigned count, unsigned stride, source::Location loc)
 {
+    unsigned char entry[PDATA_RECORD];
     unsigned gap, i;
+    if (stride < 4 || stride > sizeof entry)
+        abi::fail(loc, "invalid PE record width for RVA sort", 0);
     for (gap = count / 2; gap; gap /= 2) {
         for (i = gap; i < count; ++i) {
-            unsigned char entry[PDATA_RECORD];
             abi::memcpy(entry, table + i * stride, stride);
             unsigned j = i, start = (unsigned)abi::get_le(entry, 4);
             while (j >= gap && abi::get_le(table + (j - gap) * stride, 4) > start) {
@@ -626,7 +630,7 @@ static void sort_exception_table(PeLink *link)
     const PeSection *unwind = &link->sections[PE_UNWIND];
     unsigned char *table = link->image + section->raw;
     unsigned count = section->size / PDATA_RECORD, i, end = text->rva;
-    sort_by_rva(table, count, PDATA_RECORD);
+    sort_by_rva(table, count, PDATA_RECORD, link->loc);
     for (i = 0; i < count; ++i) {
         const unsigned char *entry = table + i * PDATA_RECORD;
         unsigned first = (unsigned)abi::get_le(entry, 4), last = (unsigned)abi::get_le(entry + 4, 4);
@@ -643,7 +647,7 @@ static void write_base_relocs(PeLink *link)
     PeSection *section = &link->sections[PE_RELOC];
     unsigned char *start = link->image + section->raw, *out = start;
     unsigned i;
-    sort_by_rva(link->base_relocs, link->base_count, 4);
+    sort_by_rva(link->base_relocs, link->base_count, 4, link->loc);
     for (i = 0; i < link->base_count;) {
         unsigned rva = (unsigned)abi::get_le(link->base_relocs + i * 4, 4);
         unsigned page = rva & ~(PAGE - 1), next = i;
@@ -676,10 +680,9 @@ static void write_base_relocs(PeLink *link)
 
 static void plan_image(PeLink *link)
 {
-    unsigned i, rva = PAGE, raw;
-    link->headers = align_to(PE_HEADER_AT + 4 + types::COFF_HEADER_SIZE + PE_OPTIONAL + PE_SECTIONS * types::COFF_SECTION_SIZE, FILE_ALIGN);
-    raw = link->headers;
-    link->sections[PE_RELOC].size = (link->relocation_count + 1) * 12;
+    unsigned i, rva = PAGE, raw = PE_HEADERS;
+    link->headers = PE_HEADERS;
+    reserve_section(&link->sections[PE_RELOC], (link->relocation_count + 1) * 12, 1, link->loc);
     for (i = 0; i < PE_SECTIONS; ++i) {
         PeSection *section = &link->sections[i];
         if (!section->size)

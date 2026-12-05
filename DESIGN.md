@@ -152,6 +152,14 @@ Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控
 
 内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
+Windows 原生套件核对导入描述符、ILT、IAT、入口和跳转桩字节、PE32+ 可选头及分组和页面边界。COFF 和 PE 全套变异门禁当前要求至少 81% 检出率，所有变异体都必须到达。PE 映像布局和写出函数另设 95% 门槛。八个已核实的等价存活项包括以下三种情况。
+
+- 启动桩栈分配的展开码始终由 `40 / 8` 得出。将被除数改为 41，或将除数改为 7，整数商仍为 5。
+- 节对齐值为 2 的幂，执行这一比较时 RVA 已按 4096 对齐。将阈值 4096 改成 4097、4095 或 0，对有效对齐值计算出的 RVA 相同。
+- RVA 按 4096 对齐，映像上限加 1 字节的变异仍在同一页判定失败。文件偏移起点落后 RVA 3072 字节，之后每个文件偏移的增量都不超过 RVA 增量，所以文件偏移条件的正负 1 字节变化由 RVA 条件覆盖。
+
+布局等价项在门禁中逐条匹配。其余稳定的存活项按源位置和算子登记，作为待分类基线。分配长度、清零范围或节索引被破坏时，部分变异取决于分配器的填充和初始内存，Linux 和 macOS 可得出不同判定。门禁单独匹配实际观察到这类差异的变异，报告保留实际判定。清单有变化时，需核对对应变异的实际行为。[Windows 原生用例](tests/native/windows.ccx) · [门禁](tests/native_test.sh) · [待分类存活项](tests/native/windows.mutation-baseline) · [分配器相关变异](tests/native/windows.allocator-mutants)
+
 ## 零依赖与自举
 
 接入 PE 链接器的提交 `876ac3e` 超出了旧编译器的 128 个记录类型上限。过渡种子使用 `d1fad4a48f96e64561f1158b2ef309df79d7a08c` 源码，只将 `src/c.ccx` 中的 `C_RECORDS` 提高到 160。该补丁后的文件 SHA-256 为 `de0488c96c1ef893cd706bb3a9cf5c49933fd490af6099c4c01d9f3afb2a86be`。过渡种子沿用该提交的目标描述、ABI 和对象格式。

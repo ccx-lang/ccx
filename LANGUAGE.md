@@ -296,8 +296,10 @@ void starts_empty(void) {
 
 `#test[exit=N]` 声明测试应在返回前以状态 `N` 结束进程，`N` 是 0 到 255 的整型常量表达式。该写法用于检验经 `abi::fail` 或其他退出路径结束的代码。测试函数正常返回、以其他状态退出、收到信号、超时或断言失败时均判为失败。
 
+`#test[exit=N, stderr="诊断片段"]` 同时要求捕获的标准错误包含指定的连续字节。片段使用非空字符串字面量，可用转义表示换行，且不得含 NUL 字节。普通运行和变异运行都匹配退出状态及标准错误。
+
 ```c
-#test[exit=1]
+#test[exit=1, stderr="unterminated comment"]
 void rejects_unterminated_comment(void) {
     types::Parser p;
     types::CSource source = {0};
@@ -315,7 +317,7 @@ void rejects_unterminated_comment(void) {
 
 | 结果 | 含义 |
 | --- | --- |
-| `PASS` | 测试函数正常返回且进程以 0 退出，或者满足 `#test[exit=N]`。 |
+| `PASS` | 测试函数正常返回且进程以 0 退出，或者满足 `#test[exit=N]` 及指定的 `stderr` 匹配条件。 |
 | `FAIL` | 断言失败、超时、收到信号、以非 0 或不符合 `exit=` 的状态退出、在测试函数返回前退出，或者 `exit=` 测试正常返回。括号内给出原因。 |
 | `ERROR` | 测试框架故障。测试进程无法创建，运行器或测试程序没有在时限内启动，例如找不到运行器或目标架构不符，或者测试留下的结果记录缺失或损坏。测试程序进入入口后先写下启动记录，此后的超时才计为测试失败。 |
 

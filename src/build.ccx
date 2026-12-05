@@ -2184,6 +2184,28 @@ static void process_status(HostText *text, int status)
         test_format(text, value & 127 ? "signal %s" : "exit %s", values);
 }
 
+/* Match against the bytes captured for this run, including retries in mutation batches. */
+static int test_stderr_matches(const char *path, const char *expected)
+{
+    HostText file = {0};
+    const char *values[] = {path, test_output_suffix(1)};
+    types::size_t size = 0, length = abi::strlen(expected), i;
+    int found = 0;
+    test_format(&file, "%s%s", values);
+    unsigned char *data = abi::host_read_cache(test_text(&file), &size);
+    if (data && length <= size) {
+        for (i = 0; i <= size - length; ++i) {
+            if (!abi::memcmp(data + i, expected, length)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    abi::host_resize(data, 0);
+    abi::host_resize(file.data, 0);
+    return found;
+}
+
 /* Classify one run of TEST and replace REASON with why it did not pass. A failed assertion, a
    signal, a timeout and an unexpected exit all fail the test. A harness error means that the test
    program never started or left outcome data that cannot be trusted. */
@@ -2215,6 +2237,9 @@ static int test_verdict(const types::TestSuite *suite, const types::TestCase *te
             test_format(reason, ", expected %s", values);
     } else if (!test->expect_exit && !result->returned) {
         test_literal(reason, "exited before the test returned");
+    } else if (test->expected_stderr && !test_stderr_matches(result->path, test->expected_stderr)) {
+        const char *diagnostic[] = {test->expected_stderr};
+        test_format(reason, "stderr did not contain %s", diagnostic);
     }
     return reason->size ? VERDICT_FAIL : VERDICT_PASS;
 }
@@ -3132,6 +3157,8 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     for (i = 0; i < suite.assertion_count; ++i)
         abi::host_resize(suite.assertions[i].expression, 0);
     abi::host_resize(suite.assertions, 0);
+    for (i = 0; i < suite.count; ++i)
+        abi::host_resize(suite.cases[i].expected_stderr, 0);
     abi::host_resize(suite.cases, 0);
     abi::host_resize(config.modules, 0);
     abi::host_resize(description, 0);
