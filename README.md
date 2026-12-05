@@ -24,3 +24,9 @@ qemu-riscv64 build/example-rv64
 - [用 QEMU 测试](DESIGN.md#用-qemu-运行-linux-目标测试) 说明如何运行 Linux 目标回归、原生变异测试和完整门禁，以及如何在 macOS 上准备容器。
 - [迭代记录](EVOLUTION.md) 和 [macOS 计划](MACOS_PLAN.md) 记录语言迁移与原生输出的实施过程。
 - [待办清单](TODO.md) 记录后续能力。[协作指南](AGENTS.md) 说明验收和提交门禁。
+
+## 开源许可
+
+Copyright 2026 The CCX Contributors.
+
+本仓库采用 Apache License 2.0（`Apache-2.0`）。完整条款见 [LICENSE](LICENSE)。
