@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux quality
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install LLVM and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-20 libclang-rt-20-dev llvm-20 qemu-user
+      - name: Run the development quality gate
+        env:
+          CCX_REQUIRE_RUNNERS: riscv64 aarch64 x86_64 clang
+          QEMU_RISCV64: /usr/bin/qemu-riscv64
+          QEMU_X86_64: /usr/bin/qemu-x86_64
+        run: make quality QUALITY_ARGS='--llvm-bin /usr/lib/llvm-20/bin'
+      - name: Upload quality reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: linux-quality
+          path: |
+            build/quality/run-*/**/*.log
+            build/quality/run-*/coverage.json
+            build/quality/run-*/coverage.txt
+            build/quality/run-*/artifacts/**
+
+  macos:
+    name: macOS check
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # The runner's default Xcode 16.4 SDK exposes MAX_INPUT to a pinned host seed.
+      DEVELOPER_DIR: /Applications/Xcode_26.1.app/Contents/Developer
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install LLVM and verify Rosetta
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          xcodebuild -version
+          brew install llvm@20
+          if ! arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+      - name: Run both Mach-O targets
+        shell: bash
+        env:
+          CCX_REQUIRE_RUNNERS: macos-arm64 macos-x86_64 clang
+        run: |
+          export CCX_TEST_CLANG="$(brew --prefix llvm@20)/bin/clang"
+          export CCX_MACHO_CLANG="$CCX_TEST_CLANG"
+          mkdir -p build
+          make check 2>&1 | tee build/ci-macos.log
+      - name: Upload macOS check logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: macos-check
+          path: |
+            build/ci-macos.log
+            build/test/run-*/mutation.log

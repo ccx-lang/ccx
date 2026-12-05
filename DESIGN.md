@@ -352,6 +352,12 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 门禁开始时按 `git add -A` 的范围计算被测内容的 git tree。通过且运行期间内容未变时，把该 tree 记录到 Git 公共目录的 `ccx-quality/` 中，同一仓库的各工作树共享这些记录。`tools/hooks/pre-commit` 拒绝暂存内容没有通过记录的提交，用 `git config core.hooksPath tools/hooks` 启用。只提交部分改动时，应让门禁检查的内容与暂存内容一致。[提交钩子](tools/hooks/pre-commit)
 
+### GitHub 合并门禁
+
+贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality** 和 **macOS check** 通过。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
+
+Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。
+
 ### 用 QEMU 运行 Linux 目标测试
 
 在 Linux 上使用 QEMU 用户态运行器。下例由宿主版 CCX 生成 RV64 静态 ELF，`qemu-riscv64` 直接执行该文件，无需准备 RV64 系统镜像或 sysroot。用例预期返回 `42`。
