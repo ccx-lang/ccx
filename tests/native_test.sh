@@ -156,6 +156,40 @@ case "$result" in
 esac
 all_rows=$(mutation_rows "$result")
 
+# Batch 1 of the mutation-operator roadmap: early returns, forced conditions, case arms that never
+# match, default call results, assigned values and parameters, and literals replaced by 1. Each
+# group kills mutants; the survivors are explained in tests/native/operators_batch1.ccx.
+result=$(run_tests tests/native/operators_batch1.build --mutate)
+case "$result" in
+    *"Mutation binaries: 1"*"Mutation score: 76% (30 killed, 9 survived, 0 uncovered, 0 errors)"*) ;;
+    *) fail "batch 1 operator mutation score" ;;
+esac
+expect_rows '::count_call entry -> ret by ' '::twice entry -> ret -1 by ' '::label entry -> ret null by ' \
+    '::clamp if -> always true by ' '::clamp if -> always false by ' '::pick \?: -> always false by ' \
+    '::halvings loop -> always true by ' '::weight case 1 -> never matches by ' \
+    '::sum_squares call @[a-z0-9_.]*square -> skip call, 0 by ' \
+    '::sum_squares call @[a-z0-9_.]*square -> call, then 0 by ' \
+    '::replace call @[a-z0-9_.]*remember -> skip call, 0 by ' '::add store i32 -> store 0 by ' \
+    '::choose store ptr -> store null by ' '::offset_by parameter -> 0 by ' '::is_empty parameter -> null by ' \
+    '::triple mul\.wrap\.i32 3 -> mul\.wrap\.i32 1 by ' '::from_base load @[a-z0-9_.]*base -> 1 by '
+survived=$(printf '%s\n' "$result" | sed -n 's/^SURVIVED [0-9]* [^ ]* tests\.operators_batch1:://p' |
+    sed 's/@[a-z0-9_.]*\.\([a-z_]*\) /@\1 /')
+[ "$survived" = "is_positive entry -> ret 1
+halvings if -> always false
+weight case 3 -> never matches
+sum_squares call @square -> skip call, 0
+sum_squares call @square -> call, then 0
+replace call @remember -> call, then 0
+note store i32 -> store 0
+offset_by parameter -> 0
+low_bits and.i32 3 -> and.i32 1" ] || fail "batch 1 operator survivors"
+# A literal return of the same value is no mutant, and constant_one does not repeat constant.
+case "$result" in
+    *"::one entry -> ret 1"*) fail "early return of the value already returned" ;;
+esac
+[ "$(printf '%s\n' "$result" | grep -c '::add_two add\.wrap\.i32 2 -> add\.wrap\.i32 1 ')" -eq 1 ] ||
+    fail "constant_one repeats a constant mutant"
+
 # A test filter selects which tests run; mutant IDs and rows stay the same.
 result=$(run_tests tests/native/operators.build --mutate --filter=tests.operators::deletions)
 rows=$(mutation_rows "$result")
@@ -790,6 +824,41 @@ case "$result" in
     *"no candidates in the selected operator groups"*span*) ;;
     *) printf '%s\n' "$result" >&2; exit 1 ;;
 esac
+
+# The batch 1 groups generate no mutant where it could not run or could not differ: early returns
+# of aggregate results and of functions that never return, && and || conditions (branch swaps
+# them), calls without a result, unused call results, assignments of 0 (also converted to char)
+# and literals that are 1.
+cat > "$work/skips.head" <<'SOURCE'
+module tests.skips;
+typedef struct { int a, b; } Pair;
+static int calls;
+static Pair pair(int a) { Pair p = {a, a}; return p; }
+static _Noreturn void stop(void) { for (;;) {} }
+static int both(int a, int b) { return a && b; }
+static void notify(void) { calls++; }
+static void ping(void) { notify(); }
+static int counted(void) { return ++calls; }
+static void discard(void) { counted(); }
+static void reset(void) { calls = 0; }
+static char mark;
+static void clear(void) { mark = 0; }
+static int next(int value) { return value + 1; }
+SOURCE
+printf 'module tests.skips %s\ntest tests.skips\n' "$work/skips.ccx" > "$work/skips.build"
+for scope in 'pair, function' 'stop, function' 'both, condition' 'ping, call, call_result' \
+    'discard, call_result' 'reset, assignment' 'clear, assignment' 'next, constant_one'; do
+    { cat "$work/skips.head"; printf '#test\n#mutate[%s]\n' "$scope"
+      printf 'void runs(void) { assert(pair(1).b == 1); assert(!both(1, 0)); ping(); discard(); reset(); assert(next(1) == 2); }\n'
+    } > "$work/skips.ccx"
+    status=0
+    result=$(run_tests "$work/skips.build" --mutate 2>&1) || status=$?
+    [ "$status" -eq 2 ] || fail "#mutate[$scope] returned $status"
+    case "$result" in
+        *"no candidates in the selected operator groups: "*"${scope%%,*}"*) ;;
+        *) fail "#mutate[$scope] has candidates" ;;
+    esac
+done
 
 # Support code: SHA-256, the runtime string functions and the file-system-free build-driver logic.
 # Mutants of these loops that never finish end at the time limit derived from each test's baseline

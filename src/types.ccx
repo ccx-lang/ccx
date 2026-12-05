@@ -367,11 +367,21 @@ export typedef struct {
 export enum {
     MUT_ARITHMETIC = 1, MUT_COMPARISON = 2, MUT_BITWISE = 4,
     MUT_BRANCH = 8, MUT_RETURN = 16, MUT_SHIFT = 32, MUT_REMAINDER = 64,
-    MUT_UNARY = 128, MUT_CONSTANT = 256, MUT_DELETE = 512, MUT_POINTER = 1024
+    MUT_UNARY = 128, MUT_CONSTANT = 256, MUT_DELETE = 512, MUT_POINTER = 1024,
+    MUT_FUNCTION = 2048, MUT_CONDITION = 4096, MUT_CASE = 8192, MUT_CALL = 16384,
+    MUT_CALL_RESULT = 32768, MUT_ASSIGNMENT = 65536, MUT_PARAMETER = 131072, MUT_CONSTANT_ONE = 262144
 };
 
-/* Operation.source_operation: an explicit source operator, or a unary one lowered to a binary form. */
-export enum { SOURCE_EXPLICIT = 1, SOURCE_UNARY = 2 };
+/*
+ * Operation.source_operation: an explicit source operator, or a unary one lowered to a binary form.
+ * A conditional branch records which construct it tests: an if statement, a loop condition, the
+ * left operand of && or ||, a switch case comparison or the condition of ?:. Stores record a
+ * source assignment (= and its compound forms) or the spill of a parameter into its local object.
+ */
+export enum {
+    SOURCE_EXPLICIT = 1, SOURCE_UNARY, SOURCE_IF, SOURCE_LOOP, SOURCE_LOGICAL, SOURCE_CASE,
+    SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER
+};
 
 export typedef struct {
     Location loc;

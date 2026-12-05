@@ -344,8 +344,20 @@ void rejects_unterminated_comment(void) {
 | `constant` | 运算中的整数字面量和只读整型常量对象改为 `c+1`、`c-1` 和 `0` | `x + 2` → `x + 3` |
 | `delete` | 删除源码中的赋值和无返回值调用 | 跳过 `count = n;` 或 `log(n);` |
 | `pointer` | 指针的严格与含等号边界互换，指针返回值改为空指针 | `return p;` → `return 0;` |
+| `function` | 在函数入口直接返回：无返回值函数直接返回，整数结果返回 `0`、`1` 和 `-1`，指针结果返回空指针 | `int f(int n) { … }` 一进入就 `return -1;` |
+| `condition` | `if`、循环和 `?:` 的条件恒真或恒假 | `if (n > 9)` → `if (1)`，`while (i < n)` → `while (0)` |
+| `case` | `switch` 中的一个 `case` 不再匹配，控制落到后续比较或 `default` | `case 2:` 的值为 2 时也不进入 |
+| `call` | 不执行有标量结果的调用，结果取 `0` 或空指针 | `n = parse(s);` → `n = 0;` |
+| `call_result` | 照常执行有标量结果的调用，再把结果改为 `0` 或空指针 | `n = parse(s);` → `parse(s); n = 0;` |
+| `assignment` | 源码赋值和复合赋值存入 `0` 或空指针 | `total += n;` → `total = 0;` |
+| `parameter` | 函数入口把参数存入的值改为 `0` 或空指针 | `f(int n)` 的函数体看到 `n == 0` |
+| `constant_one` | `constant` 组的各个位置改为 `1` | `x * 3` → `x * 1` |
 
 各组只改写源码中显式写出的运算，降低过程合成的地址计算、短路和对象复制不参与。`constant` 跳过会使除数为 `0` 或 `-1`、带符号被除数为最小值，以及移位数超出位宽的取值，这些操作在各目标上的陷阱行为不一致。返回值归 `return` 组，`constant` 不改写 `return` 中的字面量。位于控制流环上的块，即循环体、循环条件和循环步进中的运算，不生成使运算变为恒等的变异：加、减、按位或、异或和移位的操作数改为 `0`，乘、除的操作数改为 `1`，按位与的操作数改为 `-1`，以及运算符替换后得到的同类运算。例如循环步进 `i + 1` 不生成 `i + 0`，循环外的 `x + 1` 仍生成。这类变异多半使循环无法结束，只能等到超时才检出。`delete` 不删除写入函数自身局部对象的赋值，也不删除接收局部对象地址、返回聚合或不返回的调用，避免变异体读取未初始化的栈内容。
+
+`function` 至 `constant_one` 八组同样按需启用。`function` 跳过返回聚合和不返回的函数，函数体以字面量开头返回时不生成相同的值。`condition` 不改写 `&&`、`||` 的分支，这些分支仍只由 `branch` 交换。强制为真的循环条件常常使循环无法结束，这类变异在测试时限处检出。`call` 和 `call_result` 跳过返回聚合与不返回的调用，无返回值的调用由 `delete` 删除。`call` 像 `delete` 一样不处理接收局部对象地址的调用，`call_result` 不处理结果未被使用的调用。`assignment` 不处理 `++`、`--` 和存入字面量 `0` 的赋值，转换为 `char` 等类型的 `0` 也算，赋值写入的位置照常初始化，因此局部对象也参与。`parameter` 不改方法接收者 `self`，按值传递的结构体参数不经存储，也不参与。`constant_one` 沿用 `constant` 的除数和移位规则，原值已是 `1` 时不生成。同时选择 `constant` 时，`c+1`、`c-1` 或 `0` 已经给出的 `1` 不再重复。
+
+这些变异在结果行中写作 `entry -> ret 0`、`if -> always true`、`loop -> always false`、`?: -> always true`、`case 3 -> never matches`、`call @f -> skip call, 0`、`call @f -> call, then 0`、`store i32 -> store 0` 和 `parameter -> 0`。`function` 的位置是函数定义，`parameter` 的位置是对应的参数声明。
 
 ```c
 #test
@@ -368,6 +380,6 @@ void compares_different_bytes(void) {
 
 变异运行的时限由原逻辑推导。每个测试取它在原逻辑运行中耗时的 K 倍，至少 200 毫秒，至多 `--timeout-ms`。K 由 `--timeout-multiplier=K` 指定，默认 10，为 0 时变异运行也使用 `--timeout-ms`。超过推导时限的运行以四倍时限复核一次，仍不超过 `--timeout-ms`，复核也超时才记为 `timeout` 检出，此时是否到达变异位置以首次运行为准，因为繁忙主机上的复核可能还没执行到该位置。若首次运行在到达变异位置前就已超时，复核使用完整的 `--timeout-ms`。主机繁忙时，较慢但能结束的变异体因此不会误判为检出。复核运行的结果记录和输出写入 `result-测试编号-变异编号.retry` 及其 `.stdout`、`.stderr`。复核的次数和其中按时结束的次数随主机负载变化，只写在 `mutation.log` 的 `Time:` 行。每个测试程序在原逻辑运行前先不带测试编号启动一次，macOS 首次启动新程序时约 0.1 到 0.5 秒的签名检查因此不计入原逻辑耗时。
 
-IR 的块数、操作数或 SSA 定义达到容量前会自动拆批。`--mutation-batch-size=N` 可设置每个测试二进制包含的变异数上限，`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](tests/native/bytes.ccx) · [算子组示例](tests/native/operators.ccx) · [变异测试设计](TESTING_PLAN.md)
+IR 的块数、操作数或 SSA 定义达到容量前会自动拆批。`--mutation-batch-size=N` 可设置每个测试二进制包含的变异数上限，`--min-mutation-score=PERCENT` 可为检出率设置门槛。[仓库字节模块测试](tests/native/bytes.ccx) · [算子组示例](tests/native/operators.ccx) · [按需算子组示例](tests/native/operators_batch1.ccx) · [变异测试设计](TESTING_PLAN.md)
 
 变异编号按清单中全部 `#mutate` 范围统一枚举，与 `--filter` 和批次大小无关。相同的编译器、源码和目标输入下，同一编号始终指向同一处变异。`--filter` 只决定运行哪些测试，不含所选测试变异体的批次不编译。报告为每个批次记录编号区间和对应的测试程序，例如 `Mutation batch 2: IDs 6-10 (batch-2/suite)`。测试程序拒绝不属于本批次的编号，以退出状态 `125` 报告启动错误。

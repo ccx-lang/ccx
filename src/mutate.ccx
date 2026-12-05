@@ -11,7 +11,9 @@ enum {
     MUTATE_SWAP,        /* exchange the successors of a conditional branch */
     MUTATE_OPERAND,     /* replace operand Mutant.operand with the literal Mutant.value */
     MUTATE_VALUE,       /* replace the operation result with the literal Mutant.value */
-    MUTATE_DELETE       /* drop an operation that has no result */
+    MUTATE_DELETE,      /* drop an operation that has no result */
+    MUTATE_RETURN,      /* return the literal Mutant.value before the operation */
+    MUTATE_RESULT       /* perform the operation, then use the literal Mutant.value as its result */
 };
 
 static types::Value literal(source::Location loc, types::int64_t n)
@@ -110,6 +112,43 @@ static int literal_operand(const types::Function *fn, const types::Value *value,
     else
         return 0;
     return 1;
+}
+
+/* Whether a value is a literal zero, possibly converted, such as a 0 stored into a char or a bool. */
+static int zero_value(const types::Function *fn, const types::Value *value, unsigned depth)
+{
+    const types::Operation *op;
+    if (!value->name[0])
+        return !value->integer;
+    op = defining(fn, value);
+    if (!op || depth == 4)
+        return 0;
+    if (op->kind == types::CAST)
+        return zero_value(fn, &op->args[0], depth + 1);
+    return op->kind == types::COMPARE && !abi::strcmp(op->name, "ne") && is_literal(&op->args[1], 0) &&
+           zero_value(fn, &op->args[0], depth + 1);
+}
+
+/* Whether an operation reads VALUE. A narrowing conversion of it counts only if its result is read. */
+static int value_used(const types::Function *fn, const char *value, unsigned depth)
+{
+    unsigned i, a, e;
+    for (i = 0; i < fn->operations; ++i) {
+        const types::Operation *op = &fn->op[i];
+        unsigned count = op->kind == types::CALL || op->kind == types::ICALL ? op->argc : 2;
+        int reads = !abi::strcmp(op->callee.name, value) || !abi::strcmp(op->destination.name, value);
+        for (a = 0; a < count; ++a)
+            reads |= !abi::strcmp(op->args[a].name, value);
+        for (e = 0; e < 2; ++e)
+            for (a = 0; a < op->edges[e].argc; ++a)
+                reads |= !abi::strcmp(op->edges[e].args[a].name, value);
+        if (!reads)
+            continue;
+        if (op->kind != types::CAST || abi::strncmp(op->name, "narrow.", 7) || depth == 4 ||
+            value_used(fn, fn->def[op->result].name, depth + 1))
+            return 1;
+    }
+    return 0;
 }
 
 /* Whether a pointer may address the function's own stack objects. */
@@ -328,19 +367,22 @@ impl Scan {
         if (op->type == types::PTR)
             return;
         for (k = 0; k < 2; ++k) {
-            types::int64_t original, choices[3];
+            types::int64_t original, choices[4];
             if (!literal_operand(self->fn, &op->args[k], &original))
                 continue;
             original = wrap(op->type, original);
             choices[0] = wrap(op->type, (types::int64_t)((types::uint64_t)original + 1));
             choices[1] = wrap(op->type, (types::int64_t)((types::uint64_t)original - 1));
             choices[2] = 0;
-            for (i = 0; i < 3; ++i) {
+            choices[3] = 1;
+            for (i = 0; i < 4; ++i) {
+                /* The value 1 belongs to constant_one; it repeats a constant choice only when both groups apply. */
+                unsigned group = i == 3 ? types::MUT_CONSTANT_ONE : types::MUT_CONSTANT;
                 types::int64_t value = choices[i];
                 char before[types::NAME_SIZE], after[types::NAME_SIZE];
                 int repeated = value == original;
                 for (j = 0; j < i; ++j)
-                    repeated |= choices[j] == value;
+                    repeated |= choices[j] == value && (self->groups & types::MUT_CONSTANT);
                 if (repeated)
                     continue;
                 /* A zero or -1 divisor and a minimal dividend can trap on some targets. */
@@ -359,7 +401,7 @@ impl Scan {
                 text_put(after, op->name);
                 text_put(after, " ");
                 text_number(after, value);
-                self->offer(types::MUT_CONSTANT, MUTATE_OPERAND, k, value, "", before, after);
+                self->offer(group, MUTATE_OPERAND, k, value, "", before, after);
             }
         }
     }
@@ -370,7 +412,7 @@ impl Scan {
         const types::Operation *address = defining(self->fn, &op->args[0]);
         const types::Global *object;
         types::uint64_t bits = 0;
-        types::int64_t original, choices[3];
+        types::int64_t original, choices[4];
         unsigned size = op->type == types::I32 ? 4 : 8, i, j;
         int index;
         if ((op->type != types::I32 && op->type != types::I64) || op->name[0] || op->volatile_access ||
@@ -388,18 +430,20 @@ impl Scan {
         choices[0] = wrap(op->type, (types::int64_t)(bits + 1));
         choices[1] = wrap(op->type, (types::int64_t)(bits - 1));
         choices[2] = 0;
-        for (i = 0; i < 3; ++i) {
+        choices[3] = 1;
+        for (i = 0; i < 4; ++i) {
             char before[types::NAME_SIZE], after[types::NAME_SIZE];
             int repeated = choices[i] == original;
             for (j = 0; j < i; ++j)
-                repeated |= choices[j] == choices[i];
+                repeated |= choices[j] == choices[i] && (self->groups & types::MUT_CONSTANT);
             if (repeated)
                 continue;
             before[0] = after[0] = 0;
             text_put(before, "load @");
             text_put(before, object->name);
             text_number(after, choices[i]);
-            self->offer(types::MUT_CONSTANT, MUTATE_VALUE, 0, choices[i], "", before, after);
+            self->offer(i == 3 ? types::MUT_CONSTANT_ONE : types::MUT_CONSTANT, MUTATE_VALUE, 0, choices[i], "",
+                        before, after);
         }
     }
 
@@ -449,6 +493,113 @@ impl Scan {
         self->offer(types::MUT_DELETE, MUTATE_DELETE, 0, 0, "", before, "delete");
     }
 
+    /* Return a default value at the entry of the function, before any of its body runs. */
+    void entry(const types::Operation *op)
+    {
+        types::TestSuite *suite = self->input->suite;
+        const types::Function *fn = self->fn;
+        unsigned first = suite->mutant_count, i;
+        /* A body that begins with a literal return already returns that value. */
+        int returns = op->kind == types::RET && !op->args[0].name[0];
+        if (fn->no_return || fn->return_layout.size)
+            return;
+        if (fn->result == types::VOID) {
+            if (op->kind != types::RET)
+                self->offer(types::MUT_FUNCTION, MUTATE_RETURN, 0, 0, "", "entry", "ret");
+        } else if (fn->result == types::PTR) {
+            if (!returns)
+                self->offer(types::MUT_FUNCTION, MUTATE_RETURN, 0, 0, "", "entry", "ret null");
+        } else {
+            for (i = 0; i < 3; ++i) {
+                types::int64_t value = i == 2 ? -1 : (types::int64_t)i;
+                char after[types::NAME_SIZE];
+                if (returns && wrap(fn->result, op->args[0].integer) == value)
+                    continue;
+                after[0] = 0;
+                text_put(after, "ret ");
+                text_number(after, value);
+                self->offer(types::MUT_FUNCTION, MUTATE_RETURN, 0, value, "", "entry", after);
+            }
+        }
+        for (i = first; i < suite->mutant_count; ++i)
+            suite->mutants[i].loc = fn->loc;
+    }
+
+    /* Force the condition of an if, a loop or ?:, or let a switch case comparison never match. */
+    void forced(const types::Operation *op)
+    {
+        int source = op->source_operation, literal_test = !op->args[0].name[0];
+        const char *construct = source == types::SOURCE_IF ? "if" : source == types::SOURCE_LOOP ? "loop" : "?:";
+        if (source == types::SOURCE_CASE) {
+            const types::Operation *match = defining(self->fn, &op->args[0]);
+            char before[types::NAME_SIZE];
+            before[0] = 0;
+            text_put(before, "case");
+            if (match && match->kind == types::COMPARE && !match->args[1].name[0]) {
+                text_put(before, " ");
+                text_number(before, match->args[1].integer);
+            }
+            self->offer(types::MUT_CASE, MUTATE_OPERAND, 0, 0, "", before, "never matches");
+            return;
+        }
+        if (source != types::SOURCE_IF && source != types::SOURCE_LOOP && source != types::SOURCE_CONDITIONAL)
+            return;
+        if (!literal_test || !op->args[0].integer)
+            self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 1, "", construct, "always true");
+        if (!literal_test || op->args[0].integer)
+            self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 0, "", construct, "always false");
+    }
+
+    /*
+     * A call with a scalar result yields zero or null instead: skipped, unless its arguments include
+     * the caller's own objects that it may fill, or performed with its result replaced.
+     */
+    void call_default(const types::Operation *op)
+    {
+        char before[types::NAME_SIZE];
+        int skippable = 1;
+        unsigned i;
+        if (op->type == types::VOID || op->return_layout.size)
+            return;
+        before[0] = 0;
+        if (op->kind == types::CALL) {
+            int callee = abi::ir_function(self->module, op->name);
+            if (callee < 0 || self->module->functions[callee].no_return)
+                return;
+            text_put(before, "call @");
+            text_put(before, op->name);
+        } else {
+            text_put(before, "call indirect");
+        }
+        for (i = 0; i < op->argc; ++i)
+            skippable &= !local_address(self->fn, &op->args[i], 0);
+        if (skippable)
+            self->offer(types::MUT_CALL, MUTATE_VALUE, 0, 0, "", before,
+                        op->type == types::PTR ? "skip call, null" : "skip call, 0");
+        /* An unused result makes the replacement equivalent. */
+        if ((self->groups & types::MUT_CALL_RESULT) && value_used(self->fn, self->fn->def[op->result].name, 0))
+            self->offer(types::MUT_CALL_RESULT, MUTATE_RESULT, 0, 0, "", before,
+                        op->type == types::PTR ? "call, then null" : "call, then 0");
+    }
+
+    /* Store zero or null instead of the value of a source assignment or of a parameter. */
+    void stored_default(const types::Operation *op)
+    {
+        char before[types::NAME_SIZE];
+        if (op->source_operation == types::SOURCE_PARAMETER) {
+            self->offer(types::MUT_PARAMETER, MUTATE_OPERAND, 1, 0, "", "parameter",
+                        op->type == types::PTR ? "null" : "0");
+            return;
+        }
+        if (op->source_operation != types::SOURCE_ASSIGNMENT || zero_value(self->fn, &op->args[1], 0))
+            return;
+        before[0] = 0;
+        text_put(before, "store ");
+        text_put(before, op->name[0] ? op->name : abi::ir_type_name(op->type));
+        self->offer(types::MUT_ASSIGNMENT, MUTATE_OPERAND, 1, 0, "", before,
+                    op->type == types::PTR ? "store null" : "store 0");
+    }
+
     void inspect(const types::Operation *op)
     {
         int source = op->source_operation;
@@ -458,8 +609,10 @@ impl Scan {
         } else if (source == types::SOURCE_UNARY) {
             self->unary(op);
         } else if (source && op->kind == types::CBR) {
-            if (abi::strcmp(op->edges[0].label, op->edges[1].label))
+            if (abi::strcmp(op->edges[0].label, op->edges[1].label)) {
                 self->offer(types::MUT_BRANCH, MUTATE_SWAP, 0, 0, "", "cbr", "swap successors");
+                self->forced(op);
+            }
         } else if (source && op->kind == types::RET) {
             if (self->fn->result == types::I32 || self->fn->result == types::I64) {
                 if (!is_literal(&op->args[0], 0))
@@ -471,8 +624,14 @@ impl Scan {
                 /* An aggregate result is also a pointer, but its callers read the object through it. */
                 self->offer(types::MUT_POINTER, MUTATE_OPERAND, 0, 0, "", "ret", "ret null");
             }
+        } else if (source == types::SOURCE_PARAMETER) {
+            self->stored_default(op);
         } else if (source && (op->kind == types::CALL || op->kind == types::ICALL || op->kind == types::STORE)) {
             self->deletion(op);
+            if (op->kind == types::STORE)
+                self->stored_default(op);
+            else
+                self->call_default(op);
         } else if (op->kind == types::LOAD) {
             self->named_constant(op);
         }
@@ -505,8 +664,13 @@ static void find_candidates(const types::Module *module, const types::MutationIn
     abi::memset(scan.matched, 0, suite->selection_count + 1);
     for (f = 0; f < module->count; ++f) {
         const types::Function *fn = &module->functions[f];
+        unsigned entry;
         if (fn->declared || !input->owners->functions[f] || !abi::strncmp(fn->name, "__ccx_test_", 11))
             continue;
+        /* The early return of the function group follows the stack objects of the entry block. */
+        entry = fn->block[0].first;
+        while (entry + 1 < fn->block[0].end && fn->op[entry].kind == types::ALLOC)
+            ++entry;
         scan.fn = fn;
         scan.function = f;
         scan.owner = input->modules[input->owners->functions[f] - 1];
@@ -519,6 +683,8 @@ static void find_candidates(const types::Module *module, const types::MutationIn
         for (o = 0; scan.groups && o < fn->operations; ++o) {
             unsigned before_count = suite->mutant_count;
             scan.operation = o;
+            if (o == entry)
+                scan.entry(&fn->op[o]);
             scan.inspect(&fn->op[o]);
             if (suite->mutant_count != before_count)
                 suite->site_count++;
@@ -658,6 +824,11 @@ impl Path {
             self->jump(loc, join);
             return;
         }
+        if (mutant && mutant->action == MUTATE_RETURN) {
+            self->op(loc, types::RET)->args[0] = literal(loc, mutant->value);
+            self->end();
+            return;
+        }
         op = self->op(loc, original->kind);
         *op = *original;
         if (mutant && mutant->action == MUTATE_SWAP) {
@@ -665,6 +836,13 @@ impl Path {
             op->edges[1] = original->edges[0];
         } else if (mutant && mutant->action == MUTATE_OPERAND) {
             op->args[mutant->operand] = literal(loc, mutant->value);
+            /* A literal branch condition is an integer; a pointer literal could only be null. */
+            if (op->kind == types::CBR)
+                op->type = types::I32;
+        } else if (mutant && mutant->action == MUTATE_RESULT) {
+            self->result(op, self->fn->def[definition].type);
+            self->merge_result(loc, join, literal(loc, mutant->value));
+            return;
         } else if (mutant && mutant->action == MUTATE_INCLUSIVE) {
             op->args[0] = original->args[1];
             op->args[1] = original->args[0];
@@ -803,11 +981,14 @@ static MutationBudget added_cost(const types::Function *function, const types::M
 {
     const types::Operation *op = &function->op[item->operation];
     unsigned result = has_result(op) != 0, joined = result || !terminator(op->kind);
+    /* The mutant's path emits one operation unless it only merges a literal or skips the original.
+       An early return neither defines a result nor continues at the join block. */
     unsigned copied = item->action != MUTATE_VALUE && item->action != MUTATE_DELETE;
-    unsigned inclusive = item->action == MUTATE_INCLUSIVE;
+    unsigned inclusive = item->action == MUTATE_INCLUSIVE, early = item->action == MUTATE_RETURN;
+    unsigned defined = copied && result && !early, continues = joined && !early;
     return (MutationBudget){2 + (first_at_site ? joined : 0),
-                            1 + (copied & result) + inclusive + (first_at_site ? 2 + result : 0),
-                            2 + copied + inclusive + joined + (first_at_site ? 3 + joined : 0)};
+                            1 + defined + inclusive + (first_at_site ? 2 + result : 0),
+                            2 + copied + inclusive + continues + (first_at_site ? 3 + joined : 0)};
 }
 
 static int fits_mutant(const types::Function *function, MutationBudget used, MutationBudget cost)

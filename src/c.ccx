@@ -44,6 +44,7 @@ typedef struct {
 typedef struct {
     char name[types::NAME_SIZE];
     CType type;
+    source::Location loc;
 } Parameter;
 
 typedef struct {
@@ -636,6 +637,7 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
         unsigned a = d->type.argc;
         if (a == types::MAX_ARGS)
             abi::fail(p->loc, "too many C parameters", 0);
+        d->params[a].loc = p->loc;
         t = declarator(c, base_type(c, 0), d->params[a].name, 0);
         if (kind(c, t) == C_VOID) {
             if (a == 0 && !d->params[a].name[0] && abi::take(p, ")"))
@@ -750,6 +752,7 @@ static void method_receiver(Frontend *c, Declarator *decl, unsigned record, int 
         }
         decl->type.args[0] = pointer(c, receiver);
         decl->params[0].type = decl->type.args[0];
+        decl->params[0].loc = loc;
         abi::strcpy(decl->params[0].name, "self");
         decl->type.argc++;
     } else {
@@ -1296,17 +1299,19 @@ impl Frontend {
             self->coverage_call(loc, 0);
     }
 
-    void branch(Expr test, unsigned yes, unsigned no, source::Location loc, int track)
+    /* ORIGIN is the types::SOURCE_* construct of a source condition, which coverage also counts,
+       or 0 for a branch that lowering adds. */
+    void branch(Expr test, unsigned yes, unsigned no, source::Location loc, int origin)
     {
         test = decay(self, test);
         types::Value truth = load(self, test, loc);
         types::Operation *op;
-        if (track && self->coverage) {
+        if (origin && self->coverage) {
             types::Value condition = convert(self, rvalue(test.type, truth), scalar(self, C_BOOL), loc);
             self->coverage_call(loc, &condition);
         }
         op = self->append(loc, types::CBR);
-        op->source_operation = track;
+        op->source_operation = origin;
         op->type = lower_type(self, test.type, loc);
         op->args[0] = truth;
         abi::strcpy(op->edges[0].label, self->fn->block[yes].name);
@@ -2408,7 +2413,8 @@ static Expr binary_expr(Frontend *c, int minimum)
         if (power <= PREC_LOGICAL_AND) {
             unsigned eval = c->new_block(loc), shortcut = c->new_block(loc), join = c->new_block(loc);
             int disjunction = *symbol == '|';
-            c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc, 1);
+            c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc,
+                      types::SOURCE_LOGICAL);
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
             c->enter_block(eval);
@@ -2460,7 +2466,7 @@ static Expr conditional(Frontend *c)
         int convert_yes = -1;
         Expr first, second;
         CType t;
-        c->branch(test, yes, no, loc, 1);
+        c->branch(test, yes, no, loc, types::SOURCE_CONDITIONAL);
         c->enter_block(yes);
         first = decay(c, expression(c));
         abi::expect(c->p, ":");
@@ -2600,7 +2606,7 @@ static Expr assignment_expression(Frontend *c)
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
-    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
+    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_ASSIGNMENT;
     return rvalue(lhs.type, v);
 }
 
@@ -3016,7 +3022,7 @@ static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop, 
     } else {
         if (loop->done < 0)
             loop->done = (int)c->new_block(loc);
-        c->branch(test, body, (unsigned)loop->done, loc, 1);
+        c->branch(test, body, (unsigned)loop->done, loc, types::SOURCE_LOOP);
     }
 }
 
@@ -3144,7 +3150,7 @@ static void switch_statement(Frontend *c, source::Location loc)
         const Case *label = &selection.labels[i];
         unsigned next = c->new_block(loc);
         Expr matches = compute(c, types::COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
-        c->branch(matches, label->block, next, c->fn->block[label->block].loc, 1);
+        c->branch(matches, label->block, next, c->fn->block[label->block].loc, types::SOURCE_CASE);
         c->enter_block(next);
     }
     c->jump((unsigned)(selection.fallback >= 0 ? selection.fallback : done), loc);
@@ -3263,7 +3269,7 @@ static void statement_body(Frontend *c)
         abi::expect(p, ")");
         yes = c->new_block(loc);
         no = c->new_block(loc);
-        c->branch(test, yes, no, loc, 1);
+        c->branch(test, yes, no, loc, types::SOURCE_IF);
         c->enter_block(yes);
         statement(c);
         if (abi::take(p, "else")) {
@@ -3361,7 +3367,11 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
             dest = (Expr){t, incoming, 1};
         } else {
             dest = object(c, t, loc);
-            store(c, dest, incoming, loc);
+            /* The spill of each parameter is a mutation site at the parameter. A method receiver
+               is not a value that the caller chooses. */
+            store(c, dest, incoming, decl->params[i].loc.path ? decl->params[i].loc : loc);
+            if (i || abi::strcmp(decl->params[i].name, "self"))
+                c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_PARAMETER;
         }
         local(c, decl->params[i].name, dest, 0, scope, loc);
     }
@@ -3789,6 +3799,14 @@ static unsigned mutation_group(const char *group, source::Location loc)
     if (!abi::strcmp(group, "constant")) return types::MUT_CONSTANT;
     if (!abi::strcmp(group, "delete")) return types::MUT_DELETE;
     if (!abi::strcmp(group, "pointer")) return types::MUT_POINTER;
+    if (!abi::strcmp(group, "function")) return types::MUT_FUNCTION;
+    if (!abi::strcmp(group, "condition")) return types::MUT_CONDITION;
+    if (!abi::strcmp(group, "case")) return types::MUT_CASE;
+    if (!abi::strcmp(group, "call")) return types::MUT_CALL;
+    if (!abi::strcmp(group, "call_result")) return types::MUT_CALL_RESULT;
+    if (!abi::strcmp(group, "assignment")) return types::MUT_ASSIGNMENT;
+    if (!abi::strcmp(group, "parameter")) return types::MUT_PARAMETER;
+    if (!abi::strcmp(group, "constant_one")) return types::MUT_CONSTANT_ONE;
     abi::fail(loc, "unknown mutation operator group", group);
 }
 

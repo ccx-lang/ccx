@@ -1,0 +1,177 @@
+module tests.operators_batch1;
+
+/*
+ * The opt-in operator groups of batch 1 of the mutation-operator roadmap. Each test selects its
+ * own functions, so every mutant has exactly one owning test. Every group has killed mutants and
+ * survivors; the comment next to the assertion that lets a mutant survive says why.
+ */
+
+static int calls;
+static void count_call(void) { calls += 1; }
+static int twice(int value) { return 2 * value; }
+static const char *label(int value) { return value ? "on" : "off"; }
+static int is_positive(int value) { return value > 0; }
+/* The body already returns 1, so the early return of 1 is not generated. */
+static int one(void) { return 1; }
+
+#test
+#mutate[count_call, function]
+#mutate[twice, function]
+#mutate[label, function]
+#mutate[is_positive, function]
+#mutate[one, function]
+void function_values(void)
+{
+    calls = 0;
+    count_call();
+    assert(calls == 1);
+    assert(twice(3) == 6);
+    assert(label(1) != 0);
+    /* No input is zero or negative, so returning 1 from is_positive survives. */
+    assert(is_positive(5) == 1);
+    assert(one() == 1);
+}
+
+static int clamp(int value)
+{
+    if (value > 9)
+        value = 9;
+    return value;
+}
+
+static int pick(int flag) { return flag ? 10 : 20; }
+
+/* At most eight halvings. The bound also ends the loop when its condition is forced true. */
+static int halvings(int value)
+{
+    int steps = 0;
+    while (value > 1) {
+        value /= 2;
+        if (++steps == 8)
+            break;
+    }
+    return steps;
+}
+
+#test
+#mutate[clamp, condition]
+#mutate[pick, condition]
+#mutate[halvings, condition]
+void forced_conditions(void)
+{
+    assert(clamp(12) == 9);
+    assert(clamp(3) == 3);
+    assert(pick(1) == 10);
+    assert(pick(0) == 20);
+    /* No input needs eight halvings, so the bound that never breaks the loop survives. */
+    assert(halvings(8) == 3);
+}
+
+static int weight(int kind)
+{
+    switch (kind) {
+    case 1:
+        return 10;
+    case 2:
+        return 20;
+    case 3:
+    default:
+        return 0;
+    }
+}
+
+#test
+#mutate[weight, case]
+void case_arms(void)
+{
+    assert(weight(1) == 10);
+    assert(weight(2) == 20);
+    /* case 3 shares the body of default, so a case 3 that never matches is equivalent. */
+    assert(weight(3) == 0);
+    assert(weight(4) == 0);
+}
+
+static int square(int value) { return value * value; }
+static int sum_squares(int a, int b) { return square(a) + square(b); }
+static int last;
+static int remember(int value)
+{
+    int previous = last;
+    last = value;
+    return previous;
+}
+static int replace(int value) { return remember(value); }
+
+#test
+#mutate[sum_squares, call, call_result]
+#mutate[replace, call, call_result]
+void call_defaults(void)
+{
+    /* square(0) is 0, so neither skipping the first call nor replacing its result changes the sum. */
+    assert(sum_squares(0, 3) == 9);
+    last = 0;
+    /* The previous value is 0: skipping remember shows in last, replacing its result survives. */
+    assert(replace(4) == 0);
+    assert(last == 4);
+}
+
+static int total;
+static int seen;
+static const char *current;
+static void add(int value) { total += value; }
+static int note(int value)
+{
+    seen = value;
+    return value + 1;
+}
+static void choose(const char *text) { current = text; }
+
+#test
+#mutate[add, assignment]
+#mutate[note, assignment]
+#mutate[choose, assignment]
+void assigned_values(void)
+{
+    const char *text = "x";
+    total = 5;
+    add(3);
+    assert(total == 8);
+    /* The test never reads seen, so storing 0 there survives. */
+    assert(note(4) == 5);
+    choose(text);
+    assert(current == text);
+}
+
+static int offset_by(int value, int delta) { return value + delta; }
+static int is_empty(const char *text) { return !text || !*text; }
+
+#test
+#mutate[offset_by, parameter]
+#mutate[is_empty, parameter]
+void parameter_defaults(void)
+{
+    /* delta is 0 in the only call, so its default survives. */
+    assert(offset_by(5, 0) == 5);
+    assert(!is_empty("a"));
+}
+
+static const int base = 8;
+static int triple(int value) { return value * 3; }
+static int low_bits(int value) { return value & 3; }
+static int from_base(int value) { return value - base; }
+/* With constant also selected, the 1 that constant already offers as c - 1 is not repeated. */
+static int add_two(int value) { return value + 2; }
+
+#test
+#mutate[triple, constant_one]
+#mutate[low_bits, constant_one]
+#mutate[from_base, constant_one]
+#mutate[add_two, constant, constant_one]
+void constant_ones(void)
+{
+    assert(triple(2) == 6);
+    assert(from_base(9) == 1);
+    /* Bit 1 of 5 is clear, so masking with 1 instead of 3 survives. */
+    assert(low_bits(5) == 1);
+    assert(add_two(1) == 3);
+}
