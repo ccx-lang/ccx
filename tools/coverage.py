@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import os
 import struct
+import sys
 
 
 HEADER_SIZE = 40
@@ -201,13 +202,25 @@ def percentage(value):
     return value
 
 
+def coverage_minimums(target, line_override, branch_override):
+    minimums = {}
+    if target:
+        baseline = Path(__file__).with_name("coverage_baselines.json")
+        recorded = json.loads(baseline.read_text())["targets"].get(target)
+        if recorded is not None:
+            minimums = recorded["minimum"]
+    return {name: value if value is not None else percentage(str(minimums.get(name, 0)))
+            for name, value in (("lines", line_override), ("branches", branch_override))}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("map", type=Path)
     parser.add_argument("profiles", nargs="+", type=Path)
     parser.add_argument("--format", choices=("json", "text", "annotated", "lcov"), default="json")
-    parser.add_argument("--min-lines", type=percentage, default=0)
-    parser.add_argument("--min-branches", type=percentage, default=0)
+    parser.add_argument("--baseline-target", help="use the repository thresholds for this compiler target")
+    parser.add_argument("--min-lines", type=percentage)
+    parser.add_argument("--min-branches", type=percentage)
     args = parser.parse_args()
     try:
         data = args.map.read_bytes()
@@ -217,12 +230,17 @@ def main():
         formatter = {"json": lambda value: json.dumps(value, indent=2, sort_keys=True), "text": text_summary,
                      "annotated": annotated_source, "lcov": lcov}
         output = formatter[args.format](result)
-    except (OSError, ValueError) as error:
+        minimums = coverage_minimums(args.baseline_target, args.min_lines, args.min_branches)
+    except (OSError, ValueError, KeyError, argparse.ArgumentTypeError) as error:
         parser.error(str(error))
     print(output)
-    summary = result["summary"]
-    return int(summary["lines"]["percent"] < args.min_lines or
-               summary["branches"]["percent"] < args.min_branches)
+    failed = False
+    for name, minimum in minimums.items():
+        percent = result["summary"][name]["percent"]
+        if percent < minimum:
+            print(f"native coverage {name} {percent:.2f}% below {minimum:.2f}%", file=sys.stderr)
+            failed = True
+    return int(failed)
 
 
 if __name__ == "__main__":

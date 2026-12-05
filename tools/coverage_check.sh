@@ -67,6 +67,11 @@ for invocation in "$report"/profiles/run.*; do
         exit 2
     fi
 done
-"$python" tools/coverage.py "$map" "$report"/profiles/run.*/*.profile \
-    --min-lines="${COVERAGE_MIN_LINES:-0}" --min-branches="${COVERAGE_MIN_BRANCHES:-0}" \
-    > "$report/coverage.json"
+set -- "$map" "$report"/profiles/run.*/*.profile --baseline-target="$target"
+if [ -n "${COVERAGE_MIN_LINES:-}" ]; then
+    set -- "$@" --min-lines="$COVERAGE_MIN_LINES"
+fi
+if [ -n "${COVERAGE_MIN_BRANCHES:-}" ]; then
+    set -- "$@" --min-branches="$COVERAGE_MIN_BRANCHES"
+fi
+"$python" tools/coverage.py "$@" > "$report/coverage.json"

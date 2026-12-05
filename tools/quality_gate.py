@@ -453,6 +453,35 @@ def verify_coverage_formats(tool, report):
     if (branch["true"], branch["false"]) != (5, 3):
         raise GateError(f"shared coverage did not preserve valid edge counts when merged. See {log}")
 
+    zero = report / "uncovered.profile"
+    zero.write_bytes(header + struct.pack("<QQQ", 0, 0, 0))
+    thresholds = report / "thresholds.log"
+    inherited = [*tool, mapping, zero, "--baseline-target=aarch64-macos-lp64"]
+    command(inherited, thresholds, expected=1)
+    command([*inherited, "--min-lines=0"], thresholds, expected=1)
+    command([*inherited, "--min-lines=0", "--min-branches=0"], thresholds)
+    command([*tool, mapping, zero], thresholds)
+    diagnostics = thresholds.read_text()
+    if (diagnostics.count("native coverage lines 0.00% below") != 1 or
+            diagnostics.count("native coverage branches 0.00% below") != 2):
+        raise GateError(f"incorrect native coverage baseline or override diagnostics. See {thresholds}")
+
+    mutated = report / "coverage-without-defaults.py"
+    original = (ROOT / "tools/coverage.py").read_text()
+    source = 'minimums = recorded["minimum"]'
+    if original.count(source) != 1:
+        raise GateError("coverage baseline mutation has a stale source anchor")
+    mutated.write_text(original.replace(source, "minimums = {}", 1))
+    shutil.copyfile(ROOT / "tools/coverage_baselines.json", report / "coverage_baselines.json")
+    mutant_log = report / "coverage-baseline-mutation.log"
+    mutant_report = report / "coverage-baseline-mutation.json"
+    command([sys.executable, mutated, mapping, zero, "--baseline-target=aarch64-macos-lp64"],
+            mutant_log, output=mutant_report)
+    if json.loads(mutant_report.read_text())["summary"]["lines"]["covered"]:
+        raise GateError(f"coverage baseline mutation did not produce a usable report. See {mutant_log}")
+    with mutant_log.open("a") as record:
+        record.write("KILLED coverage-baseline-default\n")
+
 
 def native_region_program(compiler, directory, runner, log, env, fixture=COVERAGE_REGIONS_SOURCE):
     program, mapping, profile = (directory / f"{fixture.stem}{suffix}" for suffix in ("", ".map", ".profile"))
