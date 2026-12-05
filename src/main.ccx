@@ -145,6 +145,15 @@ static int run_test_command(int argc, char **argv)
     return abi::build_tests(argv[2], &target, &module, &code, &options);
 }
 
+static const char *input_mode(const char *input)
+{
+    types::size_t len = abi::strlen(input);
+    if ((len >= 2 && !abi::strcmp(input + len - 2, ".o")) ||
+        (len >= 4 && !abi::strcmp(input + len - 4, ".obj")))
+        return "obj";
+    return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
+}
+
 int main(int argc, char **argv)
 {
     const char *target_path = 0, *target_id = 0, *out = 0, *input, *coverage_map = 0;
@@ -225,14 +234,8 @@ int main(int argc, char **argv)
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
         abi::fail(loc, "unsupported output format", format);
     input = inputs[0];
-    if (!mode) {
-        types::size_t len = abi::strlen(input);
-        mode = "ir";
-        if (len >= 2 && !abi::strcmp(input + len - 2, ".o"))
-            mode = "obj";
-        else if (len >= 2 && !abi::strcmp(input + len - 2, ".c"))
-            mode = "c";
-    }
+    if (!mode)
+        mode = input_mode(input);
     if (coverage_map && (!exe || abi::strcmp(mode, "c")))
         abi::fail(loc, "coverage requires C executable output", 0);
     if (coverage_map && abi::path_alias(coverage_map, out))
@@ -275,6 +278,8 @@ int main(int argc, char **argv)
     }
     abi::ir_prepare(&module, &target, optimization);
 
+    if (exe && target.format == types::OBJECT_COFF)
+        abi::fail(loc, "Windows target requires an external linker for executable output", target.name);
     if (exe && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))
         abi::fail((source::Location){input, 0, 0}, "symbol reserved by executable startup", "_start");

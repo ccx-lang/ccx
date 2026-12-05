@@ -7,6 +7,11 @@ import ccx.abi as abi;
 extern "C" unsigned char *object_image(const types::Target *target, const types::Module *module,
                                        types::Code *code, int executable, types::size_t *size)
 {
+    if (target->format == types::OBJECT_COFF) {
+        if (executable)
+            abi::fail((source::Location){0}, "Windows target requires an external linker for executable output", target->name);
+        return abi::coff_object(target, module, code, size);
+    }
     if (target->format == types::OBJECT_MACHO) {
         if (executable)
             abi::fail((source::Location){0}, "Mach-O executables require object linking", target->name);
@@ -27,6 +32,8 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
 extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
                                     types::Code *code, const types::ObjectImage *images, unsigned count)
 {
+    if (target->format == types::OBJECT_COFF)
+        abi::fail((source::Location){path, 0, 0}, "Windows target requires an external linker for executable output", target->name);
     if (target->format == types::OBJECT_MACHO) {
         abi::macho_link(path, target, code, images, count, 0);
     } else {
@@ -38,6 +45,8 @@ extern "C" void object_link_images(const char *path, const types::Target *target
 extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
                                    types::Code *code, const char *const *inputs, unsigned count)
 {
+    if (target->format == types::OBJECT_COFF)
+        abi::fail((source::Location){path, 0, 0}, "Windows target requires an external linker for executable output", target->name);
     if (target->format == types::OBJECT_MACHO) {
         types::ObjectImage images[types::MAX_FUNCS];
         unsigned i;

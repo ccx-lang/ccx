@@ -1337,6 +1337,8 @@ static int matching_cache_format(types::ObjectFormat format, const unsigned char
         return 1;
     if (format == types::OBJECT_MACHO)
         return size >= 32 && !abi::memcmp(bytes, "\317\372\355\376", 4);
+    if (format == types::OBJECT_COFF)
+        return size >= 20 && bytes[0] == 0x64 && bytes[1] == 0x86;
     return size >= 64 && !abi::memcmp(bytes, "\177ELF", 4);
 }
 
@@ -1677,6 +1679,8 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    if (format == types::BUILD_EXECUTABLE && t->format == types::OBJECT_COFF)
+        abi::fail(p.loc, "Windows target requires an external linker for executable output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -3078,6 +3082,8 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     description = abi::host_read(target_path);
     abi::parser_init(&parser, target_path, description);
     abi::target_parse(target, &parser);
+    if (target->format == types::OBJECT_COFF && !options->list)
+        abi::fail(parser.loc, "native tests require executable linking for the target", target->name);
     if (profile) {
         abi::coverage_begin(profile, target);
         coverage.test_profiles = 1;

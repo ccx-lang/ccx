@@ -100,6 +100,7 @@ void reads_module_constants(void)
 static const char *const riscv = "targets/riscv64-linux-lp64.target";
 static const char *const arm_macos = "targets/aarch64-macos-lp64.target";
 static const char *const x86 = "targets/x86-64-linux-lp64.target";
+static const char *const windows = "targets/x86-64-windows-llp64.target";
 static const source::Location here = {"encoding", 1, 1};
 
 static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
@@ -212,6 +213,20 @@ void rejects_invalid_long_size(void)
 void rejects_long_overalignment(void)
 {
     rejects(riscv, "layout 4 8 8;", "layout 4 8 8;\nlayout.long 4;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, comparison]
+void rejects_non_amd64_coff(void)
+{
+    rejects(windows, "coff 0x8664;", "coff 0xaa64;", 0, 0);
+}
+
+#test[exit=1]
+#mutate[module target_module, comparison]
+void rejects_coff_without_win64(void)
+{
+    rejects(windows, "abi.win64;", "", 0, 0);
 }
 
 #test[exit=1]

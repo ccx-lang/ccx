@@ -311,6 +311,53 @@ static void validate_macho(const types::Target *t, source::Location loc)
     }
 }
 
+static void validate_win64(const types::Target *t, source::Location loc)
+{
+    if (t->win64 && (abi::strcmp(t->arch, "x86_64") || t->argc != 4 || t->args[0] != 1 || t->args[1] != 2 ||
+        t->args[2] != 8 || t->args[3] != 9 || t->stack != 4 || t->stack_return != 8 || t->alignment != 16 ||
+        t->result != 0 || t->second_result != 64 || t->indirect_result != 64 || t->aggregate_words != 1 ||
+        !t->return_pointer || t->aggregate_stack || t->packed_arguments || !t->branch_flags || !t->normalize_i32 ||
+        t->scratch[0] != 10 || t->scratch[1] != 11 || t->scratch[2] != 12 || !t->save_scratch))
+        abi::fail(loc, "invalid Win64 calling convention description", t->name);
+    if (t->format == types::OBJECT_COFF && (!t->win64 || t->long_size != 4 || t->int_align != 4 ||
+        t->long_align != 4 || t->ptr_align != 8 || !t->rip_address || !t->pc_end || t->short_call_reloc ||
+        t->call_reloc != 4 || t->addr_hi_reloc != 4 || t->call_field != 1 || t->address_field != 3 ||
+        !t->absolute_reloc_supported || t->absolute_reloc != 1 ||
+        t->call_field + 4 != abi::target_bytes(t, abi::target_rule(t, "call")) ||
+        t->address_field + 4 != abi::target_bytes(t, abi::target_rule(t, "addr.high"))))
+        abi::fail(loc, "invalid Windows COFF layout or relocation description", t->name);
+}
+
+static void parse_format(types::Target *t, types::Parser *p, source::Location loc)
+{
+    if (abi::take(p, "macho")) {
+        unsigned major, minor, patch;
+        t->format = types::OBJECT_MACHO;
+        t->machine = abi::bounded(p, 4294967295U);
+        t->flags = abi::bounded(p, 4294967295U);
+        major = abi::bounded(p, 65535);
+        minor = abi::bounded(p, 255);
+        patch = abi::bounded(p, 255);
+        t->min_os = (major << 16) | (minor << 8) | patch;
+        if (abi::strcmp(t->os, "macos") || major < 11 ||
+            (t->machine == 0x0100000c ? abi::strcmp(t->arch, "aarch64") :
+             t->machine != 0x01000007 || abi::strcmp(t->arch, "x86_64") || t->flags != 3))
+            abi::fail(loc, "Mach-O target requires ARM64 or x86-64 macOS 11 or later", t->name);
+    } else if (abi::take(p, "coff")) {
+        t->format = types::OBJECT_COFF;
+        t->machine = abi::bounded(p, 65535U);
+        if (t->machine != 0x8664 || abi::strcmp(t->os, "windows") || abi::strcmp(t->arch, "x86_64"))
+            abi::fail(loc, "COFF target requires x86-64 Windows", t->name);
+    } else {
+        if (!abi::take(p, "elf"))
+            abi::fail(p->loc, "unsupported target object format", t->name);
+        t->format = types::OBJECT_ELF;
+        t->machine = abi::bounded(p, 65535U);
+        t->flags = abi::bounded(p, 4294967295U);
+    }
+    abi::expect(p, ";");
+}
+
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source)
 {
     unsigned i;
@@ -329,27 +376,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         abi::name(p, t->abi);
         abi::expect(p, ";");
     }
-    if (abi::take(p, "macho")) {
-        unsigned major, minor, patch;
-        t->format = types::OBJECT_MACHO;
-        t->machine = abi::bounded(p, 4294967295U);
-        t->flags = abi::bounded(p, 4294967295U);
-        major = abi::bounded(p, 65535);
-        minor = abi::bounded(p, 255);
-        patch = abi::bounded(p, 255);
-        t->min_os = (major << 16) | (minor << 8) | patch;
-        if (abi::strcmp(t->os, "macos") || major < 11 ||
-            (t->machine == 0x0100000c ? abi::strcmp(t->arch, "aarch64") :
-             t->machine != 0x01000007 || abi::strcmp(t->arch, "x86_64") || t->flags != 3))
-            abi::fail(loc, "Mach-O target requires ARM64 or x86-64 macOS 11 or later", t->name);
-    } else {
-        if (!abi::take(p, "elf"))
-            abi::fail(p->loc, "unsupported target object format", t->name);
-        t->format = types::OBJECT_ELF;
-        t->machine = abi::bounded(p, 65535U);
-        t->flags = abi::bounded(p, 4294967295U);
-    }
-    abi::expect(p, ";");
+    parse_format(t, p, loc);
     t->text_align = 4;
     if (abi::take(p, "text.align")) {
         t->text_align = abi::bounded(p, 16);
@@ -379,7 +406,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
             t->addr_lo_reloc == t->call_reloc)
             abi::fail(loc, "invalid paired address relocation description", 0);
     }
-    if (!t->addr_hi_reloc || t->addr_hi_reloc == t->call_reloc)
+    if (!t->addr_hi_reloc || (t->addr_hi_reloc == t->call_reloc && t->format != types::OBJECT_COFF))
         abi::fail(loc, "invalid address relocation type", 0);
     abi::expect(p, ";");
     if (abi::take(p, "reloc.absolute")) {
@@ -459,6 +486,10 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
     if (abi::take(p, "abi.packed.stack")) {
         t->packed_arguments = 1;
+        abi::expect(p, ";");
+    }
+    if (abi::take(p, "abi.win64")) {
+        t->win64 = 1;
         abi::expect(p, ";");
     }
     t->frame_register = 64;
@@ -588,6 +619,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     validate_rules(t, loc);
     if (t->format == types::OBJECT_MACHO)
         validate_macho(t, loc);
+    validate_win64(t, loc);
 }
 
 static void read_elf_relocations(types::Target *t, const char *target_path)
@@ -646,7 +678,7 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
         abi::digest_update(&digest, description, abi::strlen(description));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
         abi::digest_finish(&digest, t->object_profile);
-    } else {
+    } else if (t->format == types::OBJECT_ELF) {
         read_elf_relocations(t, p->path);
     }
 }

@@ -156,7 +156,7 @@ def verify(seed, output, profile, optimization):
             for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate],
                             ["sh", "tests/check.sh", candidate],
                             ["sh", "tests/macho.sh", candidate, profile],
-                            ["sh", "tests/elf_interop.sh", candidate],
+                            ["sh", "tests/elf_interop.sh", candidate], ["sh", "tests/coff.sh", candidate],
                             ["sh", "tests/optimize.sh", candidate],
                             ["sh", "tests/native_test.sh", candidate]):
                 log.write(f"$ {shlex.join(map(str, command))}\n")

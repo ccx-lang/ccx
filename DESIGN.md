@@ -2,7 +2,7 @@
 
 CCX 接受 CCX 模块、普通 C 子集翻译单元和文本 IR。源码经前端生成 IR，与文本 IR 共用验证器、优化层和后端。后端读取目标包，直接编码机器码、生成对象并用内置链接器完成可执行文件。[CCX 语言参考](LANGUAGE.md) 定义源码语法与当前支持范围。
 
-当前目标为 RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS。五个目标均使用小端 LP64 布局，并已分别通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。
+RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小端 LP64 并已通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。Windows x64 目标使用 LLP64，输出 COFF 对象。
 
 ## 数据流
 
@@ -15,6 +15,7 @@ flowchart LR
     OPT --> SEL["栈帧布局、ABI 降低与选指"]
     SEL --> ENC["机器码编码与修补项"]
     ENC --> OBJ["ELF 或 Mach-O 对象"]
+    ENC --> COFF["Windows COFF 对象"]
     OBJ --> LINK["内置链接器"]
     LINK --> EXE["静态 ELF 或 Mach-O 可执行文件"]
     T["目标描述包"] --> FE
@@ -100,10 +101,10 @@ RV64 等跨架构验证环境可用 `--runner=qemu-riscv64` 启动对应的静�
 | 目标与平台 | `target` 声明目标 ID 和描述版本。`platform` 声明操作系统、架构及 ABI，供模块目标配置使用。 |
 | 类型布局与 ABI | `layout`、`layout.long`、`char`、`stack`、`args` 和 `result` 等声明类型大小和对齐、普通字符符号性、参数和返回位置。 |
 | ISA 与选指 | `insn` 描述操作数约束、位字段与编码。`rule` 将发射器请求的操作名映射为指令或有界指令序列。 |
-| 对象与重定位 | `elf` 或 `macho` 选择对象格式。`reloc.*` 描述自产对象使用的重定位类型，Linux 外部对象的写回规则由 `.target.reloc` 提供。 |
+| 对象与重定位 | `elf`、`macho` 或 `coff` 选择对象格式。`reloc.*` 描述自产对象使用的重定位类型，Linux 外部对象的写回规则由 `.target.reloc` 提供。 |
 | 运行时 | `syscall` 提供 Linux 系统调用编号。`libsystem` 列出 macOS 程序可从系统库导入的符号。 |
 
-`layout INT_ALIGN LONG_ALIGN PTR_ALIGN;` 声明三个对齐值，单位为字节。紧接其后的可选 `layout.long 4;` 将 `long` 和 `unsigned long` 设为 32 位，`long long` 仍为 64 位并按 8 字节对齐。省略该行时沿用 LP64 的 64 位 `long`。IR 和 CCX 对象的布局标识包含这一位宽，已有 LP64 标识保持兼容。门禁用 x86-64 ELF 测试目标执行 LLP64 前端用例，并与 Clang 的 Windows x64 对象对拍类型大小、对齐和字段偏移。
+`layout INT_ALIGN LONG_ALIGN PTR_ALIGN;` 声明三个对齐值，单位为字节。紧接其后的可选 `layout.long 4;` 将 `long` 和 `unsigned long` 设为 32 位，`long long` 仍为 64 位并按 8 字节对齐。省略该行时沿用 LP64 的 64 位 `long`。IR 和带 CCX 布局标识的对象包含这一位宽，已有 LP64 标识保持兼容。门禁用 x86-64 ELF 测试目标执行 LLP64 前端用例，并把 CCX 和 Clang 的 Windows x64 COFF 对象对拍类型大小、对齐和字段偏移。
 
 以下是 RV64 目标包的实际语法。`insn addiw` 定义基底编码 `0x1b`、两个 5 位无符号寄存器字段和一个 12 位有符号立即数。编码字段的四个数依次为目标起始位、宽度、操作数序号及源起始位。`rule` 把 i32 环绕加法的立即数形式映射到 `addiw`，以 `$0`、`$1` 和 `$2` 传入发射器提供的操作数。寄存器形式使用 `addw`。[RV64 目标描述](targets/riscv64-linux-lp64.target)
 
@@ -127,7 +128,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-目标描述用 `elf` 或 `macho` 声明对象格式。`macho` 记录 CPU 类型、子类型和部署版本。`rules.from 目标ID;` 从仓库的 `targets/` 读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 `--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数中，标量使用自然宽度和对齐。不超过 16 字节的聚合在栈上占用完整的 8 字节字，起点按 8 字节和自身对齐中的较大者对齐，大小向上取整到 8 的倍数。更大的聚合改传调用方副本的地址，该地址按 8 字节标量落栈。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、标量与小聚合混排的紧凑栈参数、寄存器不足时整体落栈的聚合、间接调用及聚合返回。CCX 与 Clang 对象互为调用方和被调用方。[对象与 ABI 回归](tests/macho.sh)
 
@@ -138,6 +139,12 @@ ARM64 Mach-O 链接入口接受适用的外部 `MH_OBJECT`。可混合 Clang 与
 macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86-64 的指令与 System V 整数调用规则，声明 Darwin 对象格式、RIP 相对重定位和 libSystem 导入。内部链接支持 x86-64 Clang 对象的常见分支、RIP 相对地址、GOT 和 64 位指针重定位。x86-64 Clang 用节相对重定位（`r_extern=0`）引用 `__cstring` 等节内的局部标签。两种架构的节相对重定位共用每个输出节的一个锚点，加数记录目标在合并后输出节中的偏移，因此不占用链接符号表。GOT 重定位必须引用符号。测试对拍 Apple `ld`、Clang `-O0` 与 `-O2`，在可用的 macOS 上执行生成的程序。[x86-64 目标包](targets/x86-64-macos-lp64.target) · [Mach-O 回归](tests/macho.sh)
 
 三个静态 Linux 目标可链接 Clang 生成的小端 ELF64 `ET_REL` 对象。链接支持强符号、代码和普通数据节、BSS、函数指针与节内地址。每个目标包的 `.target.reloc` 文件声明外部重定位号及写回操作，原有 CCX 对象仍保留目标和 C ABI 签名检查。ELF 外部对象按符号名与约定匹配，普通 ELF 符号表没有函数签名。可用 `clang --target=目标 -fno-pic -fno-pie -c 源码` 生成对象，RV64 使用 `-march=rv64im -mabi=lp64 -mno-relax -mcmodel=medany`。支持范围为无 PIC、TLS、弱符号、公共符号或 COMDAT 的静态对象。调试与常规展开元数据不参与静态链接。归档 `.a` 按后续具体用例安排。[外部 ELF 回归](tests/elf_interop.sh)
+
+### Windows x64 COFF
+
+`--target=x86-64-windows-llp64 --emit=obj` 从 C 或文本 IR 生成 COFF 对象。模块清单可用 `ccx build MANIFEST --target-file=targets/x86-64-windows-llp64.target --emit=obj`。目标包复用 x86-64 指令和选指规则，以 `abi.win64;` 选择整数、指针和聚合调用规则。前四个参数位置使用 `RCX`、`RDX`、`R8`、`R9`，调用者为它们预留 32 字节栈空间。1、2、4、8 字节聚合按标量传递，其余聚合通过 16 字节对齐的调用者副本传址。间接返回占用第一个参数位置。大栈帧逐页探测。对象包含供 Windows 展开栈使用的 `.pdata` 和 `.xdata`。[Win64 目标包](targets/x86-64-windows-llp64.target) · [微软 x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+
+COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。当前通过外部工具链接 PE。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 可链接 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
 ## 零依赖与自举
 

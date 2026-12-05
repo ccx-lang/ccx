@@ -252,6 +252,8 @@ impl Emitter {
 
 static int byval_indirect(const types::Target *t, types::Byval b)
 {
+    if (t->win64)
+        return b.size > 8 || (b.size && (b.size & (b.size - 1)));
     return b.size > 8 * t->aggregate_words;
 }
 
@@ -259,6 +261,8 @@ typedef struct {
     unsigned reg, registers, stack, words;
     int indirect, stack_copy;
 } ArgumentPlacement;
+
+enum { WIN64_SHADOW_SIZE = 32 };
 
 static unsigned packed_scalar_size(types::Type type, types::ArgumentType narrow)
 {
@@ -330,6 +334,8 @@ impl Emitter {
         unsigned a, reg = byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
         if (reg && !self->target->argc)
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
+        if (self->target->win64)
+            layout.space = WIN64_SHADOW_SIZE;
         for (a = 0; a < op->argc; ++a) {
             layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
             layout.type[a] = f ? f->def[a].type : op->arg_types[a];
@@ -345,6 +351,8 @@ impl Emitter {
             if (layout.arg[a].stack_copy) {
                 layout.copies[a] = layout.arg[a].stack;
             } else {
+                if (self->target->win64 && layout.arg[a].indirect)
+                    layout.space = align_up(layout.space, 16);
                 layout.copies[a] = layout.space;
                 layout.space += align_up(b.size, 8);
             }
@@ -665,7 +673,7 @@ impl Emitter {
     {
         const types::Target *t = self->target;
         const types::Function *f = self->function;
-        unsigned a, reg = 0, stack = 0, stack_base = self->frame + t->stack_return;
+        unsigned a, reg = 0, stack = t->win64 ? WIN64_SHADOW_SIZE : 0, stack_base = self->frame + t->stack_return;
         if (byval_indirect(t, f->return_layout)) {
             unsigned pointer = indirect_result_register(t, f->loc, &reg);
             self->stack_store(f->loc, pointer, self->return_slot, 0);
@@ -686,8 +694,11 @@ impl Emitter {
                 if (i >= place.registers)
                     self->load_argument(f->loc, value, stack_base + place.stack + (i - place.registers) * 8,
                                         f->def[a].type, f->def[a].narrow);
-                if (!b.size)
+                if (!b.size) {
+                    if (t->win64)
+                        self->narrow_argument(f->loc, value, f->def[a].narrow);
                     self->canonical_i32(f->loc, value, f->def[a].type);
+                }
                 self->stack_store(f->loc, value, direct ? self->parameters[a] + i * 8 : self->slot(a), 0);
             }
             if (direct) {
@@ -695,6 +706,33 @@ impl Emitter {
                 self->stack_address(f->loc, pointer, self->parameters[a]);
                 self->stack_store(f->loc, pointer, self->slot(a), 0);
             }
+        }
+    }
+
+    /* Touch each guard page before moving RSP. Only the final stack adjustment changes
+       the unwind state, and the probe uses volatile registers outside the parameter set. */
+    void probe_win64_stack(source::Location loc)
+    {
+        const types::Target *t = self->target;
+        unsigned pointer = t->scratch[0], pages = t->scratch[1];
+        const unsigned page = 4096;
+        types::size_t loop, done, back;
+        self->stack_address(loc, pointer, 0);
+        self->literal(loc, pages, self->frame / page);
+        loop = self->code->size;
+        self->emit("const.more", loc, pointer, -(types::int64_t)page);
+        self->emit("mem.load.i8u", loc, t->result, pointer);
+        self->emit("const.more", loc, pages, -1);
+        self->emit("branch.test", loc, pages, 0);
+        done = self->code->size;
+        self->emit("branch.zero", loc, 0, 0);
+        back = self->code->size;
+        self->emit("jump", loc, 0, 0);
+        self->patch("jump", loc, back, loop, 0, 0);
+        self->patch("branch.zero", loc, done, self->code->size, 0, 0);
+        if (self->frame % page) {
+            self->emit("const.more", loc, pointer, -(types::int64_t)(self->frame % page));
+            self->emit("mem.load.i8u", loc, t->result, pointer);
         }
     }
 
@@ -754,8 +792,14 @@ impl Emitter {
             self->frame += op->size;
         }
         self->frame = align_up(self->frame + t->stack_return, t->alignment) - t->stack_return;
+        if (t->win64 && self->frame >= 4096)
+            self->probe_win64_stack(f->loc);
         if (self->frame)
             self->adjust_stack(f->loc, -(types::int64_t)self->frame);
+        if (t->format == types::OBJECT_COFF) {
+            f->frame_size = self->frame;
+            f->stack_adjust_end = (unsigned)(self->code->size - f->offset);
+        }
         if (self->save_link) {
             self->stack_store(f->loc, t->link, self->link_slot, 0);
             if (t->frame_register < 64) {
@@ -763,8 +807,13 @@ impl Emitter {
                 self->stack_address(f->loc, t->frame_register, self->frame_record);
             }
         }
-        if (t->save_scratch)
+        if (t->save_scratch) {
             self->stack_store(f->loc, t->scratch[2], self->scratch_slot, 0);
+            if (t->format == types::OBJECT_COFF) {
+                f->scratch_save_end = (unsigned)(self->code->size - f->offset);
+                f->scratch_offset = self->scratch_slot;
+            }
+        }
         self->incoming_parameters();
 
         for (b = 0; b < f->blocks; ++b) {
