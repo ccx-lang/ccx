@@ -25,6 +25,17 @@ static int leave_fd3_open(const char *path)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && argv[1][0] == '-' && argv[1][1] && !argv[1][2]) {
+        if (argv[1][1] == 'e')
+            __ccx_syscall6(42, 0, 0, 0, 0, 0, linux::SYS_EXIT);
+        if (argv[1][1] == 'g')
+            __ccx_syscall6(42, 0, 0, 0, 0, 0, linux::SYS_EXIT_GROUP);
+        if (argv[1][1] == 'k') {
+            long pid = __ccx_syscall6(0, 0, 0, 0, 0, 0, linux::SYS_GETPID);
+            __ccx_syscall6(pid, 9, 0, 0, 0, 0, linux::SYS_KILL);
+        }
+        return 1;
+    }
     if (argc == 2)
         return leave_fd3_open(argv[1]);
     /* Both processes return through the coverage entry with the same saved template. */

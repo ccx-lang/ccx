@@ -25,6 +25,8 @@ UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.c")
+COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
+COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -190,8 +192,29 @@ def pid_profile(runner, program, output, log, env, args=()):
     return None
 
 
+def coverage_process(compiler, target, output, log, env):
+    program, mapping = output / "profile-process", output / "profile-process.map"
+    command([compiler, "build", COVERAGE_PROCESS_MANIFEST, f"--target-file=targets/{target}.target",
+             f"--coverage-map={mapping}", "-o", program], log, env)
+    return program, mapping
+
+
+def killed_coverage_process(runner, program, profile, log, env):
+    command(["sh", "-c", 'status=0; "$@" || status=$?; test "$status" -eq 137',
+             "signal", *runner, program, "-k"], log, {**env, "CCX_PROFILE_FILE": str(profile)})
+
+
+def coverage_process_count(mapping, profile, statement, log):
+    result = profile.with_suffix(".json")
+    command([sys.executable, ROOT / "tools/coverage.py", mapping, profile], log, output=result)
+    source = (ROOT / COVERAGE_PROCESS_SOURCE).read_text().splitlines()
+    line, = (str(index) for index, text in enumerate(source, 1) if statement in text)
+    return json.loads(result.read_text())["files"][str(COVERAGE_PROCESS_SOURCE)]["lines"][line]
+
+
 def native_coverage(compiler, report, env, rv64, all_targets):
     report.mkdir()
+    env = {key: value for key, value in env.items() if key not in ("CCX_PROFILE_FILE", "CCX_PROFILE_MODE")}
     profiles = [("riscv64-linux-lp64", rv64)]
     if all_targets:
         for target, runner, machine in (("aarch64-linux-lp64", "QEMU_AARCH64", "aarch64"),
@@ -229,21 +252,44 @@ def native_coverage(compiler, report, env, rv64, all_targets):
                                  limited, log, env)
             if limited.exists():
                 raise GateError(f"native coverage left a truncated profile for {target}")
-        forked, fork_map = output / "fork", output / "fork.map"
-        command([compiler, "build", "tests/native_coverage_process.build",
-                 f"--target-file=targets/{target}.target", f"--coverage-map={fork_map}", "-o", forked], log, env)
+        forked, fork_map = coverage_process(compiler, target, output, log, env)
         run_coverage_profile(runner, forked, output / "fork-%p.profile", log, env)
         fork_profiles = sorted(output.glob("fork-*.profile"))
         if len(fork_profiles) != 2:
             raise GateError(f"native coverage lost a forked process's profile for {target}. See {output}")
         command([*tool, fork_map, *fork_profiles], log, output=output / "fork.json")
         fd3_disabled, fd3_enabled, fd3_profile = (output / name for name in ("fd3-off", "fd3-on", "fd3.profile"))
-        disabled = {key: value for key, value in env.items() if key != "CCX_PROFILE_FILE"}
-        command([*runner, forked, fd3_disabled], log, disabled, expected=42)
+        command([*runner, forked, fd3_disabled], log, env, expected=42)
         run_coverage_profile(runner, forked, fd3_profile, log, env, [fd3_enabled])
         if fd3_disabled.read_bytes() != b"fd3 sentinel\n" or fd3_enabled.read_bytes() != b"fd3 sentinel\n":
             raise GateError(f"native coverage wrote to the program's descriptor 3 for {target}")
         command([*tool, fork_map, fd3_profile], log, output=output / "fd3.json")
+        for arg, syscall in (("-e", "SYS_EXIT"), ("-g", "SYS_EXIT_GROUP")):
+            profile = output / f"{syscall}.profile"
+            run_coverage_profile(runner, forked, profile, log, env, [arg])
+            if coverage_process_count(fork_map, profile, f"linux::{syscall});", log) != 1:
+                raise GateError(f"native coverage lost {syscall} counts for {target}. See {log}")
+        crash = output / "crash.profile"
+        killed_coverage_process(runner, forked, crash, log, env)
+        if crash.exists():
+            raise GateError(f"default native coverage unexpectedly wrote a killed process's profile for {target}")
+        mapped = {**env, "CCX_PROFILE_MODE": "mmap"}
+        killed_coverage_process(runner, forked, crash, log, mapped)
+        if coverage_process_count(fork_map, crash, "linux::SYS_KILL);", log) != 1:
+            raise GateError(f"mapped profile lost counts after SIGKILL for {target}. See {log}")
+        normal_mapped = output / "mapped.profile"
+        run_coverage_profile(runner, executable_file, normal_mapped, log, mapped, ["yes"])
+        if normal_mapped.read_bytes() != original:
+            raise GateError(f"mapped profile changed counts on normal exit for {target}. See {log}")
+        run_coverage_profile(runner, executable_file, normal_mapped, log, mapped)
+        if normal_mapped.read_bytes() != original:
+            raise GateError(f"mapped profile replaced an existing file for {target}. See {log}")
+        if not runner:
+            limited = output / "mapped-limited.profile"
+            run_coverage_profile(["sh", "-c", 'ulimit -f 0 && exec "$@"', "limited"], executable_file,
+                                 limited, log, mapped)
+            if limited.exists():
+                raise GateError(f"native coverage left an incomplete mapped profile for {target}")
         optimized = output / "optimized"
         optimized_map = output / "optimized.map"
         command([compiler, f"--target={target}", "--emit=exe", "-O1", f"--coverage-map={optimized_map}",
@@ -268,6 +314,20 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         payload[8] ^= 1
         wrong.write_bytes(payload)
         command([*tool, map_file, wrong], log, expected=2)
+
+    output = report / "legacy-target"
+    output.mkdir()
+    target = output / "legacy.target"
+    target.write_text("".join(
+        line for line in (ROOT / "targets/riscv64-linux-lp64.target").read_text().splitlines(keepends=True)
+        if not line.startswith(("syscall SYS_EXIT_GROUP ", "syscall SYS_RT_SIGACTION ", "syscall SYS_MMAP "))))
+    log = output / "coverage.log"
+    program, mapping, profile = (output / name for name in ("program", "coverage.map", "coverage.profile"))
+    command([compiler, f"--target-file={target}", "--emit=exe", f"--coverage-map={mapping}",
+             fixture, "-o", program], log, env)
+    run_coverage_profile(rv64, program, profile, log, {**env, "CCX_PROFILE_MODE": "mmap"}, ["yes"])
+    if profile.read_bytes() != (report / "riscv64-linux-lp64/first.profile").read_bytes():
+        raise GateError(f"older Linux target did not fall back to exit-time coverage. See {log}")
 
     output = report / "modules"
     output.mkdir()
@@ -403,10 +463,16 @@ def mutations(clang, cli, seed, host_views, report):
 def coverage_output_mutations(clang, seed, host_views, report, runner, env):
     original = ROOT / "src/build.ccx"
     text = original.read_text()
+    env = {key: value for key, value in env.items() if key != "CCX_PROFILE_MODE"}
     for label, old, new in (
         ("coverage-pid-template", "pattern[1] == 'p'", "pattern[1] == 'q'"),
         ("coverage-profile-collision", "open_write | open_create | open_exclusive | close_on_exec",
          "open_write | open_create | close_on_exec"),
+        ("coverage-exit-group", "number == SYS_EXIT || (SYS_EXIT_GROUP >= 0 && number == SYS_EXIT_GROUP)",
+         "number == SYS_EXIT"),
+        ("coverage-mapped-counts",
+         "active_counts = (unsigned long *)((unsigned char *)mapped + sizeof header);",
+         "active_counts = counts;"),
     ):
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
@@ -419,19 +485,30 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env):
         views[original] = project_module(seed, directory, log, original, changed)
         sources = [changed if source == original else source for source in HOST_MODULES]
         build(clang, sources, compiler, [*view_flags(views), "-O1"], log)
-        program, mapping = directory / "coverage", directory / "coverage.map"
-        command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", f"--coverage-map={mapping}",
-                 NATIVE_COVERAGE_FIXTURE, "-o", program], log, env)
         log = directory / "test.log"
-        if label == "coverage-pid-template":
-            unexpected = directory / "pid-%p-%p.profile"
-            if pid_profile(runner, program, directory, log, env) is not None:
-                raise GateError(f"mutation {label} still wrote a PID profile. See {log}")
+        if label in ("coverage-pid-template", "coverage-profile-collision"):
+            program, mapping = directory / "coverage", directory / "coverage.map"
+            command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", f"--coverage-map={mapping}",
+                     NATIVE_COVERAGE_FIXTURE, "-o", program], log, env)
+            if label == "coverage-pid-template":
+                profile = directory / "pid-%p-%p.profile"
+                if pid_profile(runner, program, directory, log, env) is not None:
+                    raise GateError(f"mutation {label} still wrote a PID profile. See {log}")
+            else:
+                profile = directory / "existing.profile"
+                profile.write_bytes(b"existing profile\n")
+                run_coverage_profile(runner, program, profile, log, env)
+            killed = profile.is_file() and profile.read_bytes().startswith(b"CCXPRO1\0")
         else:
-            unexpected = directory / "existing.profile"
-            unexpected.write_bytes(b"existing profile\n")
-            run_coverage_profile(runner, program, unexpected, log, env)
-        if not unexpected.is_file() or not unexpected.read_bytes().startswith(b"CCXPRO1\0"):
+            program, mapping = coverage_process(compiler, "riscv64-linux-lp64", directory, log, env)
+            profile = directory / "process.profile"
+            if label == "coverage-exit-group":
+                run_coverage_profile(runner, program, profile, log, env, ["-g"])
+                killed = not profile.exists()
+            else:
+                killed_coverage_process(runner, program, profile, log, {**env, "CCX_PROFILE_MODE": "mmap"})
+                killed = coverage_process_count(mapping, profile, "linux::SYS_KILL);", log) == 0
+        if not killed:
             raise GateError(f"could not detect the intended {label} regression. See {log}")
         with log.open("a") as record:
             record.write(f"KILLED {label}\n")

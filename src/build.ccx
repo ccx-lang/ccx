@@ -843,38 +843,47 @@ static int linux_syscall_number(const types::Target *target, const char *name, c
     for (index = 0; (entry = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, index, &number)) != 0; ++index)
         if (!abi::strcmp(entry, name))
             return number;
-    abi::fail((source::Location){target->name, 0, 0}, diagnostic, name);
+    if (diagnostic)
+        abi::fail((source::Location){target->name, 0, 0}, diagnostic, name);
+    return -1;
 }
 
 static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
                                        const types::Coverage *coverage, const HostText *map)
 {
     const char path[] = "<coverage runtime>";
-    const char syscall[] = "extern long __ccx_syscall6(long,long,long,long,long,long,long);\n";
-    const char *const syscalls[] = {"SYS_GETPID", "SYS_OPENAT", "SYS_WRITE", "SYS_CLOSE", "SYS_UNLINKAT",
-                                   "SYS_RT_SIGPROCMASK"};
+    const char syscall[] = "extern long __ccx_coverage_syscall6(long,long,long,long,long,long,long);\n";
+    const struct {
+        const char *name;
+        int optional;
+    } syscalls[] = {
+        {"SYS_GETPID", 0}, {"SYS_OPENAT", 0}, {"SYS_WRITE", 0}, {"SYS_CLOSE", 0},
+        {"SYS_UNLINKAT", 0}, {"SYS_RT_SIGPROCMASK", 0}, {"SYS_EXIT", 0},
+        {"SYS_RT_SIGACTION", 1}, {"SYS_MMAP", 1}, {"SYS_EXIT_GROUP", 1}
+    };
     static const char support[] =
-        "void __ccx_cov_hit(int n) { ++counts[n]; }\n"
-        "void __ccx_cov_branch(int n, int truth) { ++counts[n + !truth]; }\n"
+        "void __ccx_cov_hit(int n) { ++active_counts[n]; }\n"
+        "void __ccx_cov_branch(int n, int truth) { ++active_counts[n + !truth]; }\n"
         "enum { path_limit = 4096, current_directory = -100, interrupted = -4,\n"
         "       open_write = 1, open_create = 64, open_exclusive = 128, close_on_exec = 0x80000,\n"
-        "       signal_block = 0, signal_file_limit = 25 };\n"
-        "static const char *profile_pattern(char **environment) {\n"
-        "    const char name[] = \"CCX_PROFILE_FILE=\";\n"
+        "       signal_block = 0, signal_file_limit = 25, open_read_write = 2,\n"
+        "       protect_read_write = 3, map_shared = 1, signal_ignore = 1 };\n"
+        "static char saved_pattern[path_limit];\n"
+        "static int enabled;\n"
+        "static const char *profile_setting(char **environment, const char *name) {\n"
         "    for (; *environment; ++environment) {\n"
         "        const char *entry = *environment;\n"
         "        unsigned i = 0;\n"
-        "        while (i + 1 < sizeof name && entry[i] == name[i]) ++i;\n"
-        "        if (i + 1 == sizeof name) return entry + i;\n"
+        "        while (name[i] && entry[i] == name[i]) ++i;\n"
+        "        if (!name[i]) return entry + i;\n"
         "    }\n"
         "    return 0;\n"
         "}\n"
-        "static int save_pattern(char *saved, char **environment) {\n"
-        "    const char *pattern = profile_pattern(environment);\n"
+        "static int save_pattern(const char *pattern) {\n"
         "    if (!pattern || !*pattern) return 0;\n"
         "    for (unsigned i = 0; i < path_limit; ++i) {\n"
-        "        saved[i] = pattern[i];\n"
-        "        if (!saved[i]) return 1;\n"
+        "        saved_pattern[i] = pattern[i];\n"
+        "        if (!saved_pattern[i]) return 1;\n"
         "    }\n"
         "    return 0;\n"
         "}\n"
@@ -882,7 +891,7 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         "    char digits[20];\n"
         "    unsigned digits_count = 0, length = 0;\n"
         "    unsigned long pid;\n"
-        "    pid = (unsigned long)__ccx_syscall6(0, 0, 0, 0, 0, 0, SYS_GETPID);\n"
+        "    pid = (unsigned long)__ccx_coverage_syscall6(0, 0, 0, 0, 0, 0, SYS_GETPID);\n"
         "    do { digits[digits_count++] = '0' + pid % 10; pid /= 10; } while (pid);\n"
         "    while (*pattern) {\n"
         "        if (*pattern == '%' && pattern[1] == 'p') {\n"
@@ -900,7 +909,7 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         "static int write_profile(long fd, const void *data, unsigned long size) {\n"
         "    const unsigned char *p = data;\n"
         "    while (size) {\n"
-        "        long n = __ccx_syscall6(fd, (long)p, (long)size, 0, 0, 0, SYS_WRITE);\n"
+        "        long n = __ccx_coverage_syscall6(fd, (long)p, (long)size, 0, 0, 0, SYS_WRITE);\n"
         "        if (n == interrupted) continue;\n"
         "        if (n <= 0) return 0;\n"
         "        p += n;\n"
@@ -908,29 +917,67 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         "    }\n"
         "    return 1;\n"
         "}\n"
-        "static void flush_profile(const char *pattern) {\n"
+        "static void flush_profile(void) {\n"
         "    char path[path_limit];\n"
         "    int flags = open_write | open_create | open_exclusive | close_on_exec;\n"
         "    const unsigned long mask = 1UL << (signal_file_limit - 1);\n"
         "    long fd;\n"
         /* The process may have forked since entry. Expand the saved template with the writer's PID. */
-        "    if (!profile_path(path, pattern)) return;\n"
+        "    if (!enabled || active_counts != counts || !profile_path(path, saved_pattern)) return;\n"
         /* The ELF entry exits immediately after the flush. Keep SIGXFSZ blocked so a short
            write at the file limit can be cleaned up without changing main's status. */
-        "    if (__ccx_syscall6(signal_block, (long)&mask, 0, sizeof mask, 0, 0, SYS_RT_SIGPROCMASK)) return;\n"
-        "    do { fd = __ccx_syscall6(current_directory, (long)path, flags, 0600, 0, 0, SYS_OPENAT); }\n"
+        "    if (__ccx_coverage_syscall6(signal_block, (long)&mask, 0, sizeof mask, 0, 0, SYS_RT_SIGPROCMASK)) return;\n"
+        "    do { fd = __ccx_coverage_syscall6(current_directory, (long)path, flags, 0600, 0, 0, SYS_OPENAT); }\n"
         "    while (fd == interrupted);\n"
         "    if (fd < 0) return;\n"
         "    int complete = write_profile(fd, header, sizeof header) && write_profile(fd, counts, sizeof counts);\n"
-        "    if (__ccx_syscall6(fd, 0, 0, 0, 0, 0, SYS_CLOSE) < 0 || !complete)\n"
-        "        __ccx_syscall6(current_directory, (long)path, 0, 0, 0, 0, SYS_UNLINKAT);\n"
+        "    if (__ccx_coverage_syscall6(fd, 0, 0, 0, 0, 0, SYS_CLOSE) < 0 || !complete)\n"
+        "        __ccx_coverage_syscall6(current_directory, (long)path, 0, 0, 0, 0, SYS_UNLINKAT);\n"
+        "    enabled = 0;\n"
+        "}\n";
+    static const char exit_support[] =
+        "static void map_profile(void) {\n"
+        "    char path[path_limit];\n"
+        "    const unsigned long ignored[4] = {signal_ignore, 0, 0, 0};\n"
+        "    unsigned long previous[4];\n"
+        "    unsigned long size = sizeof header + sizeof counts;\n"
+        "    int flags = open_read_write | open_create | open_exclusive | close_on_exec;\n"
+        "    long fd, mapped = -1;\n"
+        "    if (SYS_RT_SIGACTION < 0 || SYS_MMAP < 0 || !profile_path(path, saved_pattern)) return;\n"
+        "    do { fd = __ccx_coverage_syscall6(current_directory, (long)path, flags, 0600, 0, 0, SYS_OPENAT); }\n"
+        "    while (fd == interrupted);\n"
+        "    if (fd < 0) return;\n"
+        /* Initialize the entire file before mapping it so write errors are handled by syscalls,
+           including on filesystems where extending a file would create unallocated pages.
+           Restoring the SIGXFSZ disposition preserves how main handles its own file writes. */
+        "    if (!__ccx_coverage_syscall6(signal_file_limit, (long)ignored, (long)previous, 8, 0, 0, SYS_RT_SIGACTION)) {\n"
+        "        if (write_profile(fd, header, sizeof header) && write_profile(fd, counts, sizeof counts))\n"
+        "            mapped = __ccx_coverage_syscall6(0, (long)size, protect_read_write, map_shared, fd, 0, SYS_MMAP);\n"
+        "        __ccx_coverage_syscall6(signal_file_limit, (long)previous, 0, 8, 0, 0, SYS_RT_SIGACTION);\n"
+        "    }\n"
+        "    __ccx_coverage_syscall6(fd, 0, 0, 0, 0, 0, SYS_CLOSE);\n"
+        "    if (mapped < 0 && mapped >= -4095) {\n"
+        "        __ccx_coverage_syscall6(current_directory, (long)path, 0, 0, 0, 0, SYS_UNLINKAT);\n"
+        "        return;\n"
+        "    }\n"
+        "    active_counts = (unsigned long *)((unsigned char *)mapped + sizeof header);\n"
+        "}\n"
+        /* Linux runtime diagnostics and raw exit calls use this symbol. Profile I/O uses the
+           separate raw stub so it cannot reenter this hook. */
+        "long __ccx_cov_syscall6(long a, long b, long c, long d, long e, long f, long number) {\n"
+        "    if (number == SYS_EXIT || (SYS_EXIT_GROUP >= 0 && number == SYS_EXIT_GROUP)) flush_profile();\n"
+        "    return __ccx_coverage_syscall6(a, b, c, d, e, f, number);\n"
         "}\n";
     /* The ELF entry always receives argc and argv so it can locate the initial environment.
        Copy the template before calling either form of main, which may change argv. */
     const char start[] = "int __ccx_cov_start(int argc, char **argv) {\n"
-                         "    char pattern[path_limit];\n"
-                         "    int enabled = save_pattern(pattern, argv + argc + 1);\n";
-    const char finish[] = "    if (enabled) flush_profile(pattern);\n"
+                         "    char **environment = argv + argc + 1;\n"
+                         "    const char *mode = profile_setting(environment, \"CCX_PROFILE_MODE=\");\n"
+                         "    active_counts = counts;\n"
+                         "    enabled = save_pattern(profile_setting(environment, \"CCX_PROFILE_FILE=\"));\n"
+                         "    if (enabled && mode && mode[0] == 'm' && mode[1] == 'm' &&\n"
+                         "        mode[2] == 'a' && mode[3] == 'p' && !mode[4]) map_profile();\n";
+    const char finish[] = "    flush_profile();\n"
                           "    return status;\n"
                           "}\n";
     unsigned char header[8 + types::DIGEST_SIZE];
@@ -948,20 +995,27 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     text.append(syscall, sizeof syscall - 1);
     text.append("enum { ", sizeof "enum { " - 1);
     for (i = 0; i < sizeof syscalls / sizeof syscalls[0]; ++i) {
-        text.append(syscalls[i], abi::strlen(syscalls[i]));
+        const char *name = syscalls[i].name;
+        int number = linux_syscall_number(target, name, syscalls[i].optional ? 0 : "target lacks syscall for coverage");
+        text.append(name, abi::strlen(name));
         text.append(" = ", 3);
-        text.decimal((unsigned)linux_syscall_number(target, syscalls[i], "target lacks syscall for coverage"));
+        if (number < 0)
+            text.append("-1", 2);
+        else
+            text.decimal((unsigned)number);
         text.append(", ", 2);
     }
     text.append(" };\nstatic unsigned long counts[", sizeof " };\nstatic unsigned long counts[" - 1);
     text.decimal(coverage->counters);
-    text.append("];\nstatic const unsigned char header[] = {", sizeof "];\nstatic const unsigned char header[] = {" - 1);
+    text.append("];\nstatic unsigned long *active_counts;\n", sizeof "];\nstatic unsigned long *active_counts;\n" - 1);
+    text.append("static const unsigned char header[] = {", sizeof "static const unsigned char header[] = {" - 1);
     for (i = 0; i < sizeof header; ++i) {
         text.decimal(header[i]);
         text.append(",", 1);
     }
     text.append("};\n", 3);
     text.append(support, sizeof support - 1);
+    text.append(exit_support, sizeof exit_support - 1);
     text.append(main_decl, abi::strlen(main_decl));
     text.append(start, sizeof start - 1);
     text.append(main_call, abi::strlen(main_call));
@@ -972,10 +1026,17 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_hit")].name, "ccx.coverage.hit");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_branch")].name, "ccx.coverage.branch");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
+    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")].name, "ccx.coverage.syscall6");
     /* The entry ABI accepts any pointer type for argv. */
     module->functions[abi::ir_function(module, "main")].abi_shape = 0;
     abi::ir_validate(module);
     abi::compile(code, module, target, 0, 1);
+    /* Emit the raw stub into the runtime object with local binding so the link-time
+       exit hook and any user implementation cannot intercept the profile's own I/O. */
+    types::Function *raw = &module->functions[abi::ir_function(module, "__ccx_coverage_syscall6")];
+    abi::strcpy(raw->name, "__ccx_syscall6");
+    abi::code_bind_runtime(code, target, module);
+    raw->internal = 1;
     image.bytes = abi::elf_image(target, module, code, 0, &image.size);
     abi::code_reset(code);
     abi::ir_free_module(module);

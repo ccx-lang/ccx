@@ -1330,5 +1330,16 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
         const types::ObjectImage *image = &images[i];
         link_object(target, symbols, code, &link, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0});
     }
+    if (!abi::strcmp(entry, "ccx.coverage.start")) {
+        int stub = external_function(symbols, "__ccx_syscall6");
+        int hook = external_function(symbols, "ccx.coverage.syscall6");
+        /* Supply the exit-aware stub only for unresolved calls to the runtime entry. */
+        if (stub >= 0 && symbols->functions[stub].declared && hook >= 0 && !symbols->functions[hook].declared) {
+            const types::Function *function = &symbols->functions[hook];
+            unsigned char sig[FN_TYPES];
+            signature(sig, function);
+            register_symbol(symbols, "__ccx_syscall6", function->loc, 0, 0, function->offset, function->size, sig);
+        }
+    }
     finish_link(target, symbols, code, &link, entry);
 }
