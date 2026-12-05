@@ -1,0 +1,1178 @@
+module tests.optimize;
+
+/*
+ * Native tests for the -O1 pipeline in src/optimize.ccx. Each test parses text IR, runs
+ * ir_prepare with OPT_BASIC, which validates the input and the result, and checks the
+ * rewritten module. Tests group many functions into one module: every surviving mutant runs
+ * each test that reaches it, so fewer, broader tests keep the mutation run short.
+ */
+
+import ccx.abi as abi;
+import ccx.types as types;
+import ccx.optimize as optimizer;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Module module;
+static types::Target target;
+
+static void load_target(void)
+{
+    const char *path = "targets/riscv64-linux-lp64.target";
+    types::Parser p;
+    abi::memset(&target, 0, sizeof target);
+    abi::parser_init(&p, path, abi::host_read(path));
+    abi::target_parse(&target, &p);
+}
+
+static void parse(const char *text)
+{
+    types::Parser p;
+    abi::ir_free_module(&module);
+    abi::parser_init(&p, "test.ir", text);
+    abi::ir_parse(&module, &p);
+}
+
+static types::Function *function(const char *name)
+{
+    int index = abi::ir_function(&module, name);
+    assert(index >= 0);
+    return &module.functions[index];
+}
+
+/* Every definition records the block and position of its operation after compaction. */
+static void check_tables(const types::Function *f)
+{
+    unsigned b, i, a, defined = f->argc;
+    assert(f->operations <= f->op_capacity && f->definitions <= f->def_capacity);
+    for (a = 0; a < f->argc; ++a)
+        assert(f->def[a].block == -1 && f->def[a].order == -1);
+    for (b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        /* Stack objects moved out of unreachable blocks precede the entry parameters. */
+        assert(!block->argc || block->param_base == defined);
+        for (a = 0; a < block->argc; ++a) {
+            const types::Definition *param = &f->def[block->param_base + a];
+            assert(param->block == (int)b && param->order == -1);
+        }
+        defined += block->argc;
+        assert(b ? block->first == f->block[b - 1].end : block->first == 0);
+        for (i = block->first; i < block->end; ++i) {
+            const types::Operation *op = &f->op[i];
+            int value = op->kind == types::BINARY || op->kind == types::ALLOC || op->kind == types::PTRADD ||
+                        op->kind == types::PTRDIFF || op->kind == types::LOAD || op->kind == types::COMPARE ||
+                        op->kind == types::CAST || op->kind == types::ADDRESS ||
+                        ((op->kind == types::CALL || op->kind == types::ICALL) && op->type != types::VOID &&
+                         !op->return_layout.size);
+            if (value) {
+                assert(op->result == defined);
+                assert(f->def[op->result].block == (int)b && f->def[op->result].order == (int)i);
+                ++defined;
+            }
+        }
+    }
+    assert(f->block[f->blocks - 1].end == f->operations);
+    assert(defined == f->definitions);
+}
+
+static void run_passes(void)
+{
+    unsigned i;
+    abi::ir_prepare(&module, &target, types::OPT_BASIC);
+    for (i = 0; i < module.count; ++i)
+        if (!module.functions[i].declared)
+            check_tables(&module.functions[i]);
+}
+
+static void optimize(const char *text)
+{
+    load_target();
+    parse(text);
+    run_passes();
+}
+
+static const types::Operation *defining(const types::Function *f, const char *name)
+{
+    int index = abi::ir_value(f, name);
+    assert(index >= 0);
+    assert(f->def[index].order >= 0);
+    return &f->op[f->def[index].order];
+}
+
+static int defined(const types::Function *f, const char *name)
+{
+    return abi::ir_value(f, name) >= 0;
+}
+
+static const types::Block *block(const types::Function *f, const char *name)
+{
+    int index = abi::ir_block(f, name);
+    assert(index >= 0);
+    return &f->block[index];
+}
+
+static const types::Operation *last(const types::Function *f, const char *name)
+{
+    return &f->op[block(f, name)->end - 1];
+}
+
+static unsigned count(const types::Function *f, types::Kind kind)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < f->operations; ++i)
+        n += f->op[i].kind == kind;
+    return n;
+}
+
+static void literal(const types::Value *v, types::int64_t expected)
+{
+    assert(!v->name[0]);
+    assert(v->integer == expected);
+}
+
+static void named(const types::Value *v, const char *name)
+{
+    assert(!abi::strcmp(v->name, name));
+}
+
+static void parameter(const types::Function *f, const char *name, unsigned index, const char *value,
+                      types::Type type)
+{
+    const types::Block *b = block(f, name);
+    assert(index < b->argc);
+    assert(!abi::strcmp(f->def[b->param_base + index].name, value));
+    assert(f->def[b->param_base + index].type == type);
+}
+
+static void promoted(const types::Function *f)
+{
+    assert(!count(f, types::ALLOC) && !count(f, types::LOAD) && !count(f, types::STORE));
+}
+
+/* Text for functions too large to write out by hand. */
+static char *text;
+static types::size_t text_size, text_capacity;
+
+static void put(const char *s)
+{
+    types::size_t n = abi::strlen(s);
+    if (text_size + n + 1 > text_capacity) {
+        text_capacity = (text_size + n + 1) * 2;
+        text = abi::host_resize(text, text_capacity);
+    }
+    abi::memcpy(text + text_size, s, n + 1);
+    text_size += n;
+}
+
+static void put_number(unsigned n)
+{
+    char digits[12];
+    unsigned at = sizeof digits;
+    digits[--at] = 0;
+    do {
+        digits[--at] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    put(digits + at);
+}
+
+static void start_text(void)
+{
+    text_size = 0;
+    put("ir 1\ntarget riscv64-linux-lp64\n");
+}
+
+static const char promotion_module[] =
+    "ir 1\ntarget riscv64-linux-lp64\n"
+    /* Full-width accesses of each type; the stored values replace the loads. */
+    "func @straight(%x: i32, %p: ptr, %w: i64) -> i64 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  %pointer = alloc 8, 8\n  %wide = alloc 8, 16\n"
+    "  store i32 %slot, %x, align 4\n  %v = load i32 %slot, align 4\n  %sum = add.wrap.i32 %v, 1\n"
+    "  store i32 %slot, %sum\n  %v2 = load i32 %slot\n  store ptr %pointer, %p, align 8\n"
+    "  %q = load ptr %pointer\n  store i32 %q, %v2\n  store i64 %wide, %w\n  %w2 = load i64 %wide\n"
+    "  ret %w2\n}\n"
+    /* The slot is the first definition; operations without results must not replace it. */
+    "func @no_params() -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, 5\n  %v = load i32 %slot\n  ret %v\n}\n"
+    /* One store reaches a join through both paths, so no parameter is needed. */
+    "func @single(%flag: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 8, 8\n  store i64 %slot, 4294967303\n  cbr i32 %flag, left, right\n"
+    "left:\n  br join\nright:\n  br join\n"
+    "join:\n  %v = load i64 %slot\n  %t = trunc i32 %v\n  ret %t\n}\n"
+    /* The last store of a non-entry block reaches blocks that only it leads to. */
+    "func @carried(%flag: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  cbr i32 %flag, left, right\n"
+    "left:\n  %a = add.wrap.i32 %flag, 5\n  store i32 %slot, %a\n  %b = add.wrap.i32 %flag, 6\n"
+    "  store i32 %slot, %b\n  %c = add.wrap.i32 %flag, 7\n  br next\n"
+    "next:\n  br use\nuse:\n  %v = load i32 %slot\n  ret %v\nright:\n  ret 0\n}\n"
+    /* Different stores meet at a join that already has a parameter. */
+    "func @merge(%flag: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  cbr i32 %flag, set_a, set_b\n"
+    "set_a:\n  store i32 %slot, 33\n  br join(9)\n"
+    "set_b:\n  store i32 %slot, %flag\n  br join(10)\n"
+    "unreachable_predecessor:\n  br join(1)\n"
+    "join(%existing: i32):\n  %value = load i32 %slot\n  %total = add.wrap.i32 %existing, %value\n"
+    "  ret %total\n}\n"
+    /* Loop-carried slots; %copy stores a value that is itself a new header parameter. */
+    "func @loop(%n: i32) -> i32 {\nentry:\n"
+    "  %i = alloc 4, 4\n  %sum = alloc 4, 4\n  %copy = alloc 4, 4\n"
+    "  store i32 %i, 0\n  store i32 %sum, 0\n  store i32 %copy, 0\n  br head\n"
+    "head:\n  %iv = load i32 %i\n  %more = cmp lt.s i32 %iv, %n\n  cbr i32 %more, body, done\n"
+    "body:\n  %s = load i32 %sum\n  %s2 = add.wrap.i32 %s, %iv\n  store i32 %sum, %s2\n"
+    "  store i32 %copy, %iv\n  %i2 = add.wrap.i32 %iv, 1\n  store i32 %i, %i2\n  br head\n"
+    "done:\n  %result = load i32 %sum\n  %last = load i32 %copy\n  %total = add.wrap.i32 %result, %last\n"
+    "  ret %total\n}\n"
+    /* A single store before a loop reaches every iteration. */
+    "func @invariant(%n: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, %n\n  br head(0)\n"
+    "head(%i: i32):\n  %limit = load i32 %slot\n  %more = cmp lt.s i32 %i, %limit\n"
+    "  cbr i32 %more, body, done\n"
+    "body:\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+    "done:\n  ret %i\n}\n"
+    /* New parameter names skip the names the function already uses. */
+    "extern @use(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32, %i: i32,"
+    " %j: i32) -> void;\n"
+    "func @named(%flag: i32, %ccx.ssa.0: i32) -> i32 {\nentry:\n"
+    "  %ccx.ssa.1 = add.wrap.i32 %flag, 1\n  %ccx.ssa.2 = add.wrap.i32 %flag, 2\n"
+    "  %ccx.ssa.3 = add.wrap.i32 %flag, 3\n  %ccx.ssa.4 = add.wrap.i32 %flag, 4\n"
+    "  %ccx.ssa.5 = add.wrap.i32 %flag, 5\n  %ccx.ssa.6 = add.wrap.i32 %flag, 6\n"
+    "  %ccx.ssa.7 = add.wrap.i32 %flag, 7\n  %ccx.ssa.8 = add.wrap.i32 %flag, 8\n"
+    "  %ccx.ssa.9 = add.wrap.i32 %flag, 9\n"
+    "  call void @use(%ccx.ssa.0, %ccx.ssa.1, %ccx.ssa.2, %ccx.ssa.3, %ccx.ssa.4, %ccx.ssa.5,"
+    " %ccx.ssa.6, %ccx.ssa.7, %ccx.ssa.8, %ccx.ssa.9)\n"
+    "  %slot = alloc 4, 4\n  %other = alloc 8, 8\n  cbr i32 %flag, left, right\n"
+    "left:\n  store i32 %slot, 1\n  store i64 %other, 3\n  br join\n"
+    "right:\n  store i32 %slot, 2\n  store i64 %other, 4\n  br join\n"
+    "join:\n  %v = load i32 %slot\n  %w = load i64 %other\n  %t = trunc i32 %w\n"
+    "  %sum = add.wrap.i32 %v, %t\n  ret %sum\n}\n"
+    /* The join is the block right after the entry. */
+    "func @early_join(%flag: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  cbr i32 %flag, a, b\n"
+    "join:\n  %v = load i32 %slot\n  ret %v\n"
+    "a:\n  store i32 %slot, 1\n  br join\n"
+    "b:\n  store i32 %slot, 2\n  br join\n}\n"
+    /* The false edge of a conditional branch reaches the join. */
+    "func @second_edge(%flag: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, 5\n  cbr i32 %flag, mid, join\n"
+    "mid:\n  store i32 %slot, 6\n  br join\n"
+    "join:\n  %v = load i32 %slot\n  ret %v\n}\n"
+    /* Both edges of one branch lead to the same block: one predecessor, no parameter. */
+    "func @same_target(%n: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, 0\n  br head\n"
+    "head:\n  %v = load i32 %slot\n  %more = cmp lt.s i32 %v, %n\n  cbr i32 %more, body, exit\n"
+    "body:\n  %next = add.wrap.i32 %v, 1\n  store i32 %slot, %next\n  br head\n"
+    "exit:\n  cbr i32 %n, after, after\n"
+    "after:\n  %r = load i32 %slot\n  ret %r\n}\n"
+    /* Only the store in the entry reaches the join; the store in side leads elsewhere. */
+    "func @layout(%f: i32, %g: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, 1\n  cbr i32 %f, mid, side\n"
+    "side:\n  store i32 %slot, 2\n  cbr i32 %g, s1, s2\n"
+    "mid:\n  cbr i32 %g, join, other\n"
+    "other:\n  br join\n"
+    "join:\n  %v = load i32 %slot\n  ret %v\n"
+    "s1:\n  ret 0\ns2:\n  ret 1\n}\n"
+    /* The join writes the slot before reading it, so the incoming values are not needed. */
+    "func @rewrite_join(%f: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  cbr i32 %f, a, b\n"
+    "a:\n  store i32 %slot, 1\n  br join\n"
+    "b:\n  store i32 %slot, 2\n  br join\n"
+    "join:\n  store i32 %slot, 3\n  %v = load i32 %slot\n  ret %v\n}\n"
+    /* Accesses in unreachable code neither block promotion nor survive. */
+    "extern @escape(%p: ptr) -> void;\n"
+    "func @unreachable_use(%x: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, %x\n  br use\n"
+    "never:\n  call void @escape(%slot)\n  %stale = load i64 %slot\n  br use\n"
+    "use:\n  %value = load i32 %slot\n  ret %value\n}\n";
+
+static void check_promotions(void)
+{
+    types::Function *f;
+    const types::Operation *op;
+
+    f = function("straight");
+    assert(!count(f, types::ALLOC) && !count(f, types::LOAD) && f->operations == 3);
+    op = &f->op[0];
+    assert(op->kind == types::BINARY);
+    named(&op->args[0], "x");
+    op = &f->op[1];
+    assert(op->kind == types::STORE);
+    named(&op->args[0], "p");
+    named(&op->args[1], "sum");
+    named(&f->op[2].args[0], "w");
+
+    f = function("no_params");
+    assert(f->operations == 1);
+    literal(&f->op[0].args[0], 5);
+
+    f = function("single");
+    promoted(f);
+    assert(!block(f, "join")->argc);
+    literal(&last(f, "join")->args[0], 7);
+
+    f = function("carried");
+    promoted(f);
+    named(&last(f, "use")->args[0], "b");
+    assert(!defined(f, "a") && !defined(f, "c"));
+
+    f = function("merge");
+    promoted(f);
+    assert(f->blocks == 4 && f->block[3].argc == 2);
+    parameter(f, "join", 0, "existing", types::I32);
+    parameter(f, "join", 1, "ccx.ssa.0", types::I32);
+    op = last(f, "set_a");
+    assert(op->edges[0].argc == 2);
+    literal(&op->edges[0].args[0], 9);
+    literal(&op->edges[0].args[1], 33);
+    op = last(f, "set_b");
+    assert(op->edges[0].argc == 2);
+    literal(&op->edges[0].args[0], 10);
+    named(&op->edges[0].args[1], "flag");
+    op = defining(f, "total");
+    named(&op->args[0], "existing");
+    named(&op->args[1], "ccx.ssa.0");
+
+    f = function("loop");
+    promoted(f);
+    assert(f->blocks == 4 && f->operations == 8 && f->definitions == 8);
+    parameter(f, "head", 0, "ccx.ssa.0", types::I32);
+    parameter(f, "head", 1, "ccx.ssa.1", types::I32);
+    parameter(f, "head", 2, "ccx.ssa.2", types::I32);
+    op = last(f, "entry");
+    assert(op->kind == types::BR && op->edges[0].argc == 3);
+    literal(&op->edges[0].args[0], 0);
+    literal(&op->edges[0].args[1], 0);
+    literal(&op->edges[0].args[2], 0);
+    op = last(f, "body");
+    assert(op->edges[0].argc == 3);
+    named(&op->edges[0].args[0], "i2");
+    named(&op->edges[0].args[1], "s2");
+    named(&op->edges[0].args[2], "ccx.ssa.0");
+    op = defining(f, "s2");
+    named(&op->args[0], "ccx.ssa.1");
+    named(&op->args[1], "ccx.ssa.0");
+    named(&defining(f, "more")->args[0], "ccx.ssa.0");
+    op = defining(f, "total");
+    named(&op->args[0], "ccx.ssa.1");
+    named(&op->args[1], "ccx.ssa.2");
+
+    f = function("invariant");
+    promoted(f);
+    assert(block(f, "head")->argc == 1);
+    named(&defining(f, "more")->args[1], "n");
+
+    f = function("named");
+    promoted(f);
+    parameter(f, "join", 0, "ccx.ssa.10", types::I32);
+    parameter(f, "join", 1, "ccx.ssa.11", types::I64);
+    literal(&last(f, "left")->edges[0].args[0], 1);
+    literal(&last(f, "left")->edges[0].args[1], 3);
+    literal(&last(f, "right")->edges[0].args[0], 2);
+    literal(&last(f, "right")->edges[0].args[1], 4);
+    named(&defining(f, "sum")->args[0], "ccx.ssa.10");
+
+    f = function("early_join");
+    promoted(f);
+    assert(abi::ir_block(f, "join") == 1);
+    parameter(f, "join", 0, "ccx.ssa.0", types::I32);
+    literal(&last(f, "a")->edges[0].args[0], 1);
+    literal(&last(f, "b")->edges[0].args[0], 2);
+    named(&last(f, "join")->args[0], "ccx.ssa.0");
+
+    f = function("second_edge");
+    promoted(f);
+    op = last(f, "entry");
+    assert(op->kind == types::CBR && op->edges[0].argc == 0 && op->edges[1].argc == 1);
+    literal(&op->edges[1].args[0], 5);
+    literal(&last(f, "mid")->edges[0].args[0], 6);
+    named(&last(f, "join")->args[0], "ccx.ssa.0");
+
+    f = function("same_target");
+    promoted(f);
+    assert(block(f, "head")->argc == 1 && !block(f, "exit")->argc && !block(f, "after")->argc);
+    named(&last(f, "after")->args[0], "ccx.ssa.0");
+
+    f = function("layout");
+    promoted(f);
+    assert(!block(f, "join")->argc);
+    literal(&last(f, "join")->args[0], 1);
+
+    f = function("rewrite_join");
+    promoted(f);
+    assert(!block(f, "join")->argc);
+    literal(&last(f, "join")->args[0], 3);
+
+    f = function("unreachable_use");
+    promoted(f);
+    assert(f->blocks == 2 && f->operations == 2);
+    named(&last(f, "use")->args[0], "x");
+}
+
+/*
+ * A join with PARAMS parameters receives two slots; each new parameter needs room. The join
+ * is block 1, the first block that the parameter checks visit.
+ */
+static void join_text(unsigned params, unsigned slots)
+{
+    unsigned i, side;
+    start_text();
+    put("func @main(%flag: i32) -> i32 {\nentry:\n  %a = alloc 4, 4\n  %b = alloc 4, 4\n");
+    put("  cbr i32 %flag, left, right\njoin(");
+    for (i = 0; i < params; ++i) {
+        put(i ? ", %p" : "%p");
+        put_number(i);
+        put(": i32");
+    }
+    put("):\n  %va = load i32 %a\n");
+    put(slots == 2 ? "  %vb = load i32 %b\n" : "  %vb = add.wrap.i32 0, 0\n");
+    put("  %sum = add.wrap.i32 %va, %vb\n  ret %sum\n");
+    for (side = 0; side < 2; ++side) {
+        put(side ? "right:\n  store i32 %a, 3\n  store i32 %b, 4\n  br join("
+                 : "left:\n  store i32 %a, 1\n  store i32 %b, 2\n  br join(");
+        for (i = 0; i < params; ++i)
+            put(i ? ", 0" : "0");
+        put(")\n");
+    }
+    put("}\n");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void promotes_scalar_slots(void)
+{
+    types::Function *f;
+    optimize(promotion_module);
+    check_promotions();
+
+    /* The second slot would exceed the parameter limit of the join. */
+    join_text(31, 2);
+    optimize(text);
+    f = function("main");
+    assert(block(f, "join")->argc == 32);
+    assert(!defined(f, "a") && defined(f, "b"));
+    parameter(f, "join", 31, "ccx.ssa.0", types::I32);
+    assert(defining(f, "vb")->kind == types::LOAD);
+
+    join_text(32, 1);
+    optimize(text);
+    f = function("main");
+    assert(block(f, "join")->argc == 32);
+    assert(defined(f, "a") && defining(f, "va")->kind == types::LOAD);
+}
+
+/* Integer operations fold at their own width, wrap, and keep sign-extended results. */
+static const char fold_module[] =
+    "ir 1\ntarget riscv64-linux-lp64\n"
+    "extern @sink32(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, %a5: i32, %a6: i32, %a7: i32,"
+    " %a8: i32, %a9: i32, %a10: i32, %a11: i32, %a12: i32, %a13: i32, %a14: i32, %a15: i32,"
+    " %a16: i32, %a17: i32) -> void;\n"
+    "func @i32() -> void {\nentry:\n"
+    "  %add = add.wrap.i32 2147483647, 1\n  %sub = sub.wrap.i32 -2147483648, 1\n"
+    "  %mul = mul.wrap.i32 1073741825, 4\n  %mul_small = mul.wrap.i32 3, 5\n"
+    "  %and = and.i32 12, 10\n  %or = or.i32 12, 10\n  %xor = xor.i32 12, 10\n"
+    "  %shl = shl.i32 3, 30\n  %shr_s = shr.s.i32 -8, 1\n  %shr_u = shr.u.i32 -8, 1\n"
+    "  %shr_positive = shr.s.i32 1073741824, 2\n  %shr_masked = shr.u.i32 -1, 28\n"
+    "  %shl_top = shl.i32 1, 31\n  %shr_top = shr.s.i32 -2147483648, 31\n  %shift_zero = shl.i32 7, 0\n"
+    "  %and_mask = and.i32 -1, -1\n  %or_mask = or.i32 0, 1\n  %xor_mask = xor.i32 -1, -7\n"
+    "  call void @sink32(%add, %sub, %mul, %mul_small, %and, %or, %xor, %shl, %shr_s, %shr_u,"
+    " %shr_positive, %shr_masked, %shl_top, %shr_top, %shift_zero, %and_mask, %or_mask, %xor_mask)\n"
+    "  ret\n}\n"
+    "extern @sink64(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64,"
+    " %a8: i64, %a9: i64, %a10: i64) -> void;\n"
+    "func @i64() -> void {\nentry:\n"
+    "  %add = add.wrap.i64 9223372036854775807, 1\n  %sub = sub.wrap.i64 -9223372036854775808, 1\n"
+    "  %mul = mul.wrap.i64 4294967296, 4294967297\n  %and = and.i64 -1, 1099511627818\n"
+    "  %shl = shl.i64 1, 63\n  %shr_s = shr.s.i64 -9223372036854775808, 63\n  %shr_u = shr.u.i64 -1, 1\n"
+    "  %shl_wide = shl.i64 1, 32\n  %or = or.i64 -4294967296, 0\n  %xor = xor.i64 -256, -1\n"
+    "  %sub_small = sub.wrap.i64 3, 5\n"
+    "  call void @sink64(%add, %sub, %mul, %and, %shl, %shr_s, %shr_u, %shl_wide, %or, %xor, %sub_small)\n"
+    "  ret\n}\n"
+    "extern @sinkc(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, %a5: i32, %a6: i32, %a7: i32,"
+    " %a8: i32, %a9: i32, %a10: i32, %a11: i32, %a12: i32, %a13: i32, %a14: i32, %a15: i64,"
+    " %a16: i64, %a17: i32, %a18: i32, %a19: i32, %a20: i32, %a21: i32, %a22: i32, %a23: i32,"
+    " %a24: i32, %a25: i32, %a26: i32) -> void;\n"
+    "func @compare() -> void {\nentry:\n"
+    "  %eq = cmp eq i32 3, 3\n  %eq_not = cmp eq i32 3, 4\n  %ne = cmp ne i32 3, 3\n  %ne_yes = cmp ne i64 3, 4\n"
+    "  %lt_s = cmp lt.s i32 -1, 1\n  %lt_u = cmp lt.u i32 -1, 1\n  %lt_s_equal = cmp lt.s i64 5, 5\n"
+    "  %lt_u_less = cmp lt.u i64 4, 5\n  %lt_u_equal = cmp lt.u i32 5, 5\n  %lt_s_greater = cmp lt.s i32 6, 5\n"
+    "  %lt_u_wide = cmp lt.u i64 1, -1\n  %lt_u_greater = cmp lt.u i64 6, 5\n  %null = cmp eq ptr 0, 0\n"
+    "  %trunc = trunc i32 4294967297\n  %trunc_sign = trunc i32 2147483648\n  %sext = sext i64 -5\n"
+    "  %zext = zext i64 -1\n  %trunc_max = trunc i32 2147483647\n  %i8s = narrow.i8s i32 255\n"
+    "  %i8s_max = narrow.i8s i32 383\n  %i8u = narrow.i8u i32 -1\n  %i8u_bit = narrow.i8u i32 384\n"
+    "  %i16s = narrow.i16s i32 65535\n  %i16s_min = narrow.i16s i32 32768\n  %i16u = narrow.i16u i32 -1\n"
+    "  %i16s_max = narrow.i16s i32 98303\n  %lt_s_less = cmp lt.s i32 -2, -1\n"
+    "  call void @sinkc(%eq, %eq_not, %ne, %ne_yes, %lt_s, %lt_u, %lt_s_equal, %lt_u_less, %lt_u_equal,"
+    " %lt_s_greater, %lt_u_wide, %lt_u_greater, %null, %trunc, %trunc_sign, %sext, %zext, %trunc_max,"
+    " %i8s, %i8s_max, %i8u, %i8u_bit, %i16s, %i16s_min, %i16u, %i16s_max, %lt_s_less)\n"
+    "  ret\n}\n"
+    /*
+     * Division and remainder can trap, oversized shift counts have no portable result, and
+     * values that are not constants stay symbolic. None of these fold.
+     */
+    "extern @sinku(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, %a5: i32, %a6: i64, %a7: i64,"
+    " %a8: i64, %a9: i64) -> void;\n"
+    "func @unfolded(%x: i32) -> void {\nentry:\n"
+    "  %div = div.s.i32 43, 2\n  %rem = rem.u.i32 7, 0\n  %unused_div = div.u.i64 1, 0\n"
+    "  %shl_wide = shl.i32 1, 32\n  %shr_negative = shr.u.i32 1, -1\n  %left = add.wrap.i32 %x, 1\n"
+    "  %right = sub.wrap.i32 1, %x\n  %compare = cmp lt.s i32 1, %x\n  %widen = sext i64 %x\n"
+    "  %shr_u_wide = shr.u.i64 -1, 64\n  %address = inttoptr ptr 4096\n  %pointer = ptrtoint i64 %address\n"
+    "  %shr_s_wide = shr.s.i64 -1, 65\n"
+    "  call void @sinku(%div, %shl_wide, %shr_negative, %left, %right, %compare, %widen, %shr_u_wide,"
+    " %pointer, %shr_s_wide)\n"
+    "  ret\n}\n";
+
+static void check_folded_call(const char *name, const types::int64_t *expected, unsigned argc)
+{
+    types::Function *f = function(name);
+    const types::Operation *call = &f->op[0];
+    unsigned i;
+    assert(f->operations == 2 && f->definitions == 0);
+    assert(call->kind == types::CALL && call->argc == argc);
+    for (i = 0; i < argc; ++i)
+        literal(&call->args[i], expected[i]);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void folds_constants(void)
+{
+    static const types::int64_t i32[] = {
+        -2147483648, 2147483647, 4, 15, 8, 14, 6, -1073741824, -4, 2147483644, 268435456, 15,
+        -2147483648, -1, 7, -1, 1, 6
+    };
+    static const types::int64_t i64[] = {
+        -9223372036854775807 - 1, 9223372036854775807, 4294967296, 1099511627818, -9223372036854775807 - 1,
+        -1, 9223372036854775807, 4294967296, -4294967296, 255, -2
+    };
+    static const types::int64_t compared[] = {
+        1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1,
+        1, -2147483648, -5, 4294967295, 2147483647, -1, 127, 255, 128, -1, -32768, 65535, 32767, 1
+    };
+    static const char *const kept[] = {
+        "div", "shl_wide", "shr_negative", "left", "right", "compare", "widen", "shr_u_wide", "pointer", "shr_s_wide"
+    };
+    types::Function *f;
+    const types::Operation *call;
+    unsigned i;
+    optimize(fold_module);
+    check_folded_call("i32", i32, 18);
+    check_folded_call("i64", i64, 11);
+    check_folded_call("compare", compared, 27);
+    f = function("unfolded");
+    call = last(f, "entry") - 1;
+    assert(call->kind == types::CALL);
+    for (i = 0; i < 10; ++i)
+        named(&call->args[i], kept[i]);
+    /* The unused division and remainder stay because they may trap. */
+    assert(defining(f, "rem")->kind == types::BINARY && defined(f, "unused_div"));
+    literal(&defining(f, "div")->args[0], 43);
+    literal(&defining(f, "div")->args[1], 2);
+    assert(f->operations == 15);
+}
+
+static const char dead_code_module[] =
+    "ir 1\ntarget riscv64-linux-lp64\n"
+    "global @cell data 8, 8;\n"
+    "extern @effect(%x: i64) -> void;\n"
+    "extern @value() -> i32;\n"
+    /* Pure operations without uses disappear; loads, stores, calls and division stay. */
+    "func @pure(%p: ptr, %x: i32, %fp: ptr) -> void {\nentry:\n"
+    "  %sum = add.wrap.i32 %x, 1\n  %difference = sub.wrap.i32 %x, 1\n  %product = mul.wrap.i32 %x, 3\n"
+    "  %bits = and.i32 %x, 3\n  %either = or.i32 %x, 3\n  %flip = xor.i32 %x, 3\n  %left = shl.i32 %x, 1\n"
+    "  %right = shr.s.i32 %x, 1\n  %logical = shr.u.i32 %x, 1\n  %slot = alloc 32, 8\n  %moved = ptradd %p, 8\n"
+    "  %distance = ptrdiff %moved, %p\n  %less = cmp lt.u i32 %x, 4\n  %wide = zext i64 %x\n"
+    "  %cell = addr @cell\n  %loaded = load i64 %p\n  %quotient = div.s.i32 %x, 3\n"
+    "  %remainder = rem.s.i32 %x, 3\n  %kept = shl.i64 %wide, 2\n  %used = add.wrap.i64 %kept, 1\n"
+    "  %result = call i32 @value()\n  %indirect = icall i32 %fp()\n  call void @effect(%used)\n"
+    "  store volatile i32 %p, %x, align 4\n  ret\n}\n"
+    /* Unreachable blocks disappear; a stack object that live code uses moves to the entry. */
+    "func @blocks(%flag: i32) -> i32 {\nentry:\n  br setup\n"
+    "result(%value: i32, %other: i64):\n  %saved = load volatile i32 %slot, align 4\n"
+    "  %answer = add.wrap.i32 %value, %saved\n  %narrow = trunc i32 %other\n"
+    "  %total = add.wrap.i32 %answer, %narrow\n  ret %total\n"
+    "dead(%unused: i32):\n  %slot = alloc 4, 4\n  %dead_value = add.wrap.i32 %unused, 1\n"
+    "  store i32 %slot, %dead_value\n  br result(0, 0)\n"
+    "setup:\n  %wide = sext i64 %flag\n  store volatile i32 %slot, 7, align 4\n"
+    "  cbr i32 %flag, result(35, %wide), other\n"
+    "other:\n  br result(%flag, 9)\n"
+    "never:\n  br dead(1)\n}\n"
+    "extern @take(%a: ptr, %b: ptr) -> void;\n"
+    "func @two_objects() -> void {\nentry:\n  br use\n"
+    "never:\n  %a = alloc 8, 8\n  %b = alloc 16, 8\n  br use\n"
+    "use:\n  call void @take(%a, %b)\n  ret\n}\n"
+    /* Aggregate calls keep their destination; value calls define renumbered results. */
+    "extern @make() -> byval(16, 8);\n"
+    "extern @count() -> i64;\n"
+    "func @callee(%x: i32) -> i32 {\nentry:\n  ret %x\n}\n"
+    "func @calls() -> i64 {\nentry:\n"
+    "  %dead = add.wrap.i32 1, 2\n  %aggregate = alloc 16, 8\n  call byval(16, 8) %aggregate, @make()\n"
+    "  %function = addr @callee\n  %n = call i64 @count()\n  %r = icall i32 %function(i32 5)\n"
+    "  %unused = alloc 8, 8\n  ret %n\n}\n"
+    "func @pointer_result(%p: ptr) -> ptr {\nentry:\n  %q = ptradd %p, 8\n  ret %q\n}\n"
+    "func @distance(%p: ptr) -> i64 {\nentry:\n  %a = ptradd %p, 8\n  %d = ptrdiff %a, %p\n  ret %d\n}\n"
+    /* Dead code that names a stack object defined later does not keep it. */
+    "func @dead_first() -> void {\nentry:\n  %dead = ptradd %slot, 8\n  br next\n"
+    "next:\n  %slot = alloc 16, 8\n  ret\n}\n"
+    /*
+     * The operation after each branch has a long name and kind CALL in the bytes past its
+     * edges. The escaping slot makes promotion scan every operand.
+     */
+    "extern @a_function_whose_name_fills_most_of_the_name_buffer_of_an_operation_xx() -> void;\n"
+    "extern @hold(%p: ptr) -> void;\n"
+    "func @probe(%x: i32) -> void {\nentry:\n  %slot = alloc 4, 4\n  call void @hold(%slot)\n"
+    "  %v = add.wrap.i32 %x, 1\n  cbr i32 %x, next, wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,"
+    " 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, %v)\n"
+    "next:\n  call void @a_function_whose_name_fills_most_of_the_name_buffer_of_an_operation_xx()\n"
+    "  cbr i32 %x, done, done\n"
+    "done:\n  call void @a_function_whose_name_fills_most_of_the_name_buffer_of_an_operation_xx()\n  ret\n"
+    "wide(%w0: i32, %w1: i32, %w2: i32, %w3: i32, %w4: i32, %w5: i32, %w6: i32, %w7: i32, %w8: i32,"
+    " %w9: i32, %w10: i32, %w11: i32, %w12: i32, %w13: i32, %w14: i32, %w15: i32, %w16: i32, %w17: i32,"
+    " %w18: i32, %w19: i32, %w20: i32, %w21: i32, %w22: i32, %w23: i32, %w24: i32, %w25: i32, %w26: i32,"
+    " %w27: i32, %w28: i32, %w29: i32, %w30: i32, %w31: i32):\n  ret\n}\n"
+    /* Promotion marks operations of the first function; the marks must not leak. */
+    "func @promoted(%x: i32) -> i32 {\nentry:\n"
+    "  %slot = alloc 4, 4\n  store i32 %slot, %x\n  %v = load i32 %slot\n  ret %v\n}\n"
+    "func @kept(%p: ptr) -> i32 {\nentry:\n"
+    "  %a = add.wrap.i32 1, 2\n  store i32 %p, 4\n  %v = load i32 %p\n  ret %v\n}\n";
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_dead_code(void)
+{
+    types::Function *f;
+    const types::Operation *op;
+    optimize(dead_code_module);
+
+    f = function("pure");
+    assert(f->operations == 11 && f->definitions == 3 + 8);
+    assert(f->op_capacity == f->operations && f->def_capacity == f->definitions);
+    assert(count(f, types::LOAD) == 1 && count(f, types::STORE) == 1 && count(f, types::CALL) == 2 &&
+           count(f, types::ICALL) == 1 && count(f, types::RET) == 1);
+    assert(defined(f, "loaded") && defined(f, "quotient") && defined(f, "remainder") && defined(f, "kept") &&
+           defined(f, "used") && defined(f, "wide") && defined(f, "result") && defined(f, "indirect"));
+
+    f = function("blocks");
+    assert(f->blocks == 4 && f->definitions == 9);
+    assert(abi::ir_block(f, "entry") == 0 && abi::ir_block(f, "result") == 1 && abi::ir_block(f, "setup") == 2 &&
+           abi::ir_block(f, "other") == 3);
+    assert(f->op[0].kind == types::ALLOC && f->op[0].size == 4 && f->op[0].alignment == 4);
+    assert(f->def[f->op[0].result].block == 0 && f->block[0].end == 2);
+    parameter(f, "result", 0, "value", types::I32);
+    parameter(f, "result", 1, "other", types::I64);
+    named(&last(f, "setup")->edges[0].args[1], "wide");
+    assert(!defined(f, "dead_value") && !defined(f, "unused"));
+
+    f = function("two_objects");
+    assert(f->blocks == 2 && f->operations == 5);
+    assert(f->op[0].kind == types::ALLOC && f->op[1].kind == types::ALLOC && f->op[1].size == 16);
+
+    f = function("calls");
+    assert(f->operations == 6 && f->definitions == 4);
+    op = &f->op[1];
+    assert(op->kind == types::CALL && op->return_layout.size == 16);
+    named(&op->destination, "aggregate");
+    assert(defined(f, "aggregate") && defined(f, "function") && defined(f, "r") && !defined(f, "unused"));
+    named(&last(f, "entry")->args[0], "n");
+
+    f = function("pointer_result");
+    assert(f->operations == 2);
+    named(&last(f, "entry")->args[0], "q");
+    f = function("distance");
+    assert(f->operations == 3);
+    named(&defining(f, "d")->args[0], "a");
+    f = function("dead_first");
+    assert(f->operations == 2 && !count(f, types::ALLOC));
+
+    f = function("probe");
+    assert(f->blocks == 4);
+    named(&last(f, "entry")->edges[1].args[31], "v");
+
+    f = function("promoted");
+    assert(f->operations == 1);
+    named(&f->op[0].args[0], "x");
+    f = function("kept");
+    assert(f->operations == 3 && f->op[0].kind == types::STORE && f->op[1].kind == types::LOAD);
+}
+
+static const char propagation_module[] =
+    "ir 1\ntarget riscv64-linux-lp64\n"
+    "global @cell bss 8, 8;\n"
+    "extern @take(%a: i64, %b: i32) -> i32;\n"
+    /* Constants flow through chains, into calls, stores, returns and block arguments. */
+    "func @flow(%p: ptr, %fp: ptr) -> i32 {\nentry:\n"
+    "  %a = add.wrap.i32 20, 1\n  %b = mul.wrap.i32 %a, 2\n  %wide = sext i64 %b\n"
+    "  %offset = add.wrap.i64 %wide, -42\n  %q = ptradd %p, %offset\n  store i64 %q, %wide\n"
+    "  %r = call i32 @take(%wide, %b)\n  %s = icall i32 %fp(i64 %wide, i32 %a)\n"
+    "  %t = add.wrap.i32 %r, %s\n  br next(%b, %t)\n"
+    "next(%u: i32, %v: i32):\n  %w = add.wrap.i32 %u, %b\n  %cell = addr @cell\n"
+    "  store i32 %cell, %w\n  ret %b\n}\n"
+    /* The false edge of a branch carries a live value and a folded constant. */
+    "func @second(%x: i32) -> i32 {\nentry:\n"
+    "  %v = add.wrap.i32 %x, 1\n  %c = add.wrap.i32 2, 3\n  cbr i32 %x, left, right(%v, %c)\n"
+    "left:\n  ret 0\n"
+    "right(%a: i32, %b: i32):\n  %s = add.wrap.i32 %a, %b\n  ret %s\n}\n"
+    /* A constant condition becomes an unconditional branch to the taken edge. */
+    "func @taken() -> i32 {\nentry:\n  %c = cmp lt.s i32 1, 2\n  cbr i32 %c, yes(7), no(8)\n"
+    "yes(%a: i32):\n  ret %a\nno(%b: i32):\n  ret %b\n}\n"
+    "func @skipped() -> i32 {\nentry:\n  %zero = xor.i32 12, 12\n  cbr i32 %zero, dead, answer(42)\n"
+    "dead:\n  unreachable\nanswer(%value: i32):\n  ret %value\n}\n"
+    "func @wide() -> i32 {\nentry:\n  cbr i64 4294967296, high, low\nhigh:\n  ret 1\nlow:\n  ret 0\n}\n"
+    "func @negative() -> i32 {\nentry:\n  cbr i32 -1, set, clear\nset:\n  ret 1\nclear:\n  ret 0\n}\n"
+    "func @unknown(%flag: i32) -> i32 {\nentry:\n  cbr i32 %flag, one, two\none:\n  ret 1\ntwo:\n  ret 2\n}\n"
+    /* Constant branches after the entry block. */
+    "func @inner(%x: i32) -> i32 {\nentry:\n  br first\n"
+    "first:\n  cbr i32 1, second, dead1\n"
+    "second:\n  br third\n"
+    "third:\n  cbr i32 0, dead2, fourth\n"
+    "fourth:\n  ret %x\n"
+    "dead1:\n  unreachable\ndead2:\n  unreachable\n}\n";
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void propagates_and_simplifies(void)
+{
+    types::Function *f;
+    const types::Operation *op;
+    optimize(propagation_module);
+
+    f = function("flow");
+    op = defining(f, "q");
+    named(&op->args[0], "p");
+    literal(&op->args[1], 0);
+    op = last(f, "entry") - 4;
+    assert(op->kind == types::STORE);
+    named(&op->args[0], "q");
+    literal(&op->args[1], 42);
+    op = defining(f, "r");
+    literal(&op->args[0], 42);
+    literal(&op->args[1], 42);
+    op = defining(f, "s");
+    named(&op->callee, "fp");
+    literal(&op->args[0], 42);
+    literal(&op->args[1], 21);
+    op = last(f, "entry");
+    assert(op->kind == types::BR && op->edges[0].argc == 2);
+    literal(&op->edges[0].args[0], 42);
+    named(&op->edges[0].args[1], "t");
+    /* Block parameters are not constants even when an edge passes one. */
+    op = defining(f, "w");
+    named(&op->args[0], "u");
+    literal(&op->args[1], 42);
+    literal(&last(f, "next")->args[0], 42);
+    assert(!defined(f, "a") && !defined(f, "b") && !defined(f, "wide") && !defined(f, "offset"));
+
+    f = function("second");
+    op = last(f, "entry");
+    assert(op->kind == types::CBR && op->edges[1].argc == 2);
+    named(&op->edges[1].args[0], "v");
+    literal(&op->edges[1].args[1], 5);
+    assert(!defined(f, "c"));
+
+    f = function("taken");
+    assert(f->blocks == 2 && f->operations == 2);
+    op = last(f, "entry");
+    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "yes"));
+    literal(&op->edges[0].args[0], 7);
+    f = function("skipped");
+    assert(f->blocks == 2 && f->operations == 2);
+    op = last(f, "entry");
+    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "answer") && op->edges[0].argc == 1);
+    literal(&op->edges[0].args[0], 42);
+    f = function("wide");
+    op = last(f, "entry");
+    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "high") && f->blocks == 2);
+    f = function("negative");
+    op = last(f, "entry");
+    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "set") && f->blocks == 2);
+    f = function("unknown");
+    op = last(f, "entry");
+    assert(op->kind == types::CBR && f->blocks == 3);
+    named(&op->args[0], "flag");
+    assert(!abi::strcmp(op->edges[0].label, "one") && !abi::strcmp(op->edges[1].label, "two"));
+    f = function("inner");
+    assert(f->blocks == 5 && count(f, types::CBR) == 0 && count(f, types::UNREACHABLE) == 0);
+}
+
+/* Slots stay in memory when promotion could change behaviour. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_unpromotable_slots(void)
+{
+    static const char *const kept[] = {
+        "maybe_uninitialized", "narrow", "mixed_types", "escapes_to_call", "address_stored", "volatile_load",
+        "volatile_store", "wide_access", "narrow_access", "overaligned_access", "underaligned_slot",
+        "small_slot", "large_slot", "aggregate_destination", "pointer_arithmetic", "loop_uninitialized"
+    };
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @escape(%p: ptr) -> void;\n"
+             "extern @make() -> byval(8, 8);\n"
+             "func @maybe_uninitialized(%flag: i32) -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  cbr i32 %flag, initialize, skip\n"
+             "initialize:\n  store i32 %slot, 42\n  br skip\n"
+             "skip:\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @narrow() -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  store i8 %slot, 42\n  %value = load i8u %slot\n  ret %value\n}\n"
+             "func @mixed_types() -> ptr {\nentry:\n"
+             "  %slot = alloc 8, 8\n  store i64 %slot, 0\n  %value = load ptr %slot\n  ret %value\n}\n"
+             "func @escapes_to_call() -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  store i32 %slot, 1\n  call void @escape(%slot)\n"
+             "  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @address_stored(%p: ptr) -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  %holder = alloc 8, 8\n  store i32 %slot, 1\n  store ptr %holder, %slot\n"
+             "  %copy = load ptr %holder\n  store ptr %p, %copy\n"
+             "  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @volatile_load() -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  store i32 %slot, 1\n  %value = load volatile i32 %slot\n  ret %value\n}\n"
+             "func @volatile_store() -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  store volatile i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @wide_access() -> i64 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  store i64 %slot, 1\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @narrow_access() -> i32 {\nentry:\n"
+             "  %slot = alloc 8, 8\n  store i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @overaligned_access() -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  store i32 %slot, 1, align 8\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @underaligned_slot() -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 2\n  store i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "func @small_slot() -> i32 {\nentry:\n"
+             "  %slot = alloc 2, 4\n  store i16 %slot, 1\n  %value = load i16s %slot\n  ret %value\n}\n"
+             "func @large_slot() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 16\n  store i64 %slot, 1\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @aggregate_destination() -> i64 {\nentry:\n"
+             "  %slot = alloc 8, 8\n  call byval(8, 8) %slot, @make()\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @pointer_arithmetic() -> i32 {\nentry:\n"
+             "  %slot = alloc 8, 8\n  store i64 %slot, 1\n  %high = ptradd %slot, 4\n"
+             "  %value = load i32 %high\n  ret %value\n}\n"
+             "func @loop_uninitialized(%n: i32) -> i32 {\nentry:\n"
+             "  %slot = alloc 4, 4\n  br head\n"
+             "head:\n  %more = cmp lt.s i32 0, %n\n  cbr i32 %more, body, done\n"
+             "body:\n  store i32 %slot, %n\n  br head\n"
+             "done:\n  %value = load i32 %slot\n  ret %value\n}\n");
+    for (i = 0; i < sizeof kept / sizeof kept[0]; ++i) {
+        types::Function *f = function(kept[i]);
+        assert(defining(f, "slot")->kind == types::ALLOC);
+        assert(defining(f, "value")->kind == types::LOAD);
+    }
+}
+
+/*
+ * A chain of the maximum number of blocks: every block reloads and updates one slot and may
+ * leave for the exit, which joins 254 different stores. Hash buckets for its 512 names collide.
+ * Without INITIALIZED, the first block reads the slot before any store.
+ */
+static void chain_text(int initialized)
+{
+    unsigned k;
+    start_text();
+    put("func @chain(%x: i32) -> i32 {\nentry:\n  %slot = alloc 4, 4\n");
+    put(initialized ? "  store i32 %slot, %x\n  br b1\n" : "  br b1\n");
+    for (k = 1; k < 255; ++k) {
+        put("b");
+        put_number(k);
+        put(":\n  %l");
+        put_number(k);
+        put(" = load i32 %slot\n  %n");
+        put_number(k);
+        put(" = add.wrap.i32 %l");
+        put_number(k);
+        put(", ");
+        put_number(k);
+        put("\n  store i32 %slot, %n");
+        put_number(k);
+        put("\n  cbr i32 %x, b");
+        put_number(k + 1);
+        put(", b255\n");
+    }
+    put("b255:\n  %result = load i32 %slot\n  ret %result\n}\n");
+}
+
+static void numbered(char *name, char prefix, unsigned n)
+{
+    char digits[12];
+    unsigned at = sizeof digits;
+    digits[--at] = 0;
+    do {
+        digits[--at] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    name[0] = prefix;
+    abi::strcpy(name + 1, digits + at);
+}
+
+static void check_chain(void)
+{
+    types::Function *f = function("chain");
+    unsigned k;
+    promoted(f);
+    assert(f->blocks == 256 && f->operations == 510 && f->definitions == 256);
+    parameter(f, "b255", 0, "ccx.ssa.0", types::I32);
+    named(&last(f, "b255")->args[0], "ccx.ssa.0");
+    named(&defining(f, "n1")->args[0], "x");
+    for (k = 1; k < 255; ++k) {
+        const types::Operation *op = &f->op[2 * k - 1];
+        char n[16];
+        numbered(n, 'n', k - 1);
+        if (k > 1)
+            named(&op->args[0], n);
+        numbered(n, 'n', k);
+        assert(op->kind == types::BINARY && !abi::strcmp(f->def[op->result].name, n));
+        literal(&op->args[1], k);
+        assert(op[1].kind == types::CBR && op[1].edges[1].argc == 1);
+        named(&op[1].edges[1].args[0], n);
+    }
+}
+
+/*
+ * A function that already holds DEFINITIONS SSA values: the unused definitions at the end stand
+ * for values computed elsewhere. Two slots each need one new parameter at the join.
+ */
+static void limit_function(unsigned definitions)
+{
+    types::Function *f;
+    unsigned i;
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @limit(%flag: i32) -> i32 {\nentry:\n"
+          "  %a = alloc 4, 4\n  %b = alloc 4, 4\n  cbr i32 %flag, left, right\n"
+          "left:\n  store i32 %a, 1\n  store i32 %b, 2\n  br join\n"
+          "right:\n  store i32 %a, 3\n  store i32 %b, 4\n  br join\n"
+          "join:\n  %x = load i32 %a\n  %y = load i32 %b\n  %s = add.wrap.i32 %x, %y\n  ret %s\n}\n");
+    f = function("limit");
+    abi::ir_reserve_definitions(f, definitions, f->loc);
+    for (i = f->definitions; i < definitions; ++i) {
+        types::Definition *def = &f->def[i];
+        abi::memset(def, 0, sizeof *def);
+        numbered(def->name, 'u', i);
+        def->loc = f->loc;
+        def->type = types::I32;
+        def->block = -1;
+        def->order = -1;
+    }
+    f->definitions = definitions;
+}
+
+/* The large functions take a few hundred milliseconds each with the Linux runtime. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void promotes_across_the_block_limit(void)
+{
+    load_target();
+    chain_text(1);
+    parse(text);
+    run_passes();
+    check_chain();
+}
+
+/* The entry block reaches a read of the slot without a store, so the slot stays. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_slot_read_before_store_at_the_block_limit(void)
+{
+    types::Function *f;
+    load_target();
+    chain_text(0);
+    parse(text);
+    run_passes();
+    f = function("chain");
+    assert(f->blocks == 256 && count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 255);
+    assert(!block(f, "b255")->argc && defining(f, "l1")->kind == types::LOAD);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void respects_the_definition_limit(void)
+{
+    types::Function *f;
+    load_target();
+
+    /* Both parameters fit exactly at the SSA definition limit. */
+    limit_function(types::MAX_VALUES - 2);
+    run_passes();
+    f = function("limit");
+    promoted(f);
+    assert(block(f, "join")->argc == 2);
+
+    /* One definition more leaves room for the first parameter only. */
+    limit_function(types::MAX_VALUES - 1);
+    run_passes();
+    f = function("limit");
+    assert(block(f, "join")->argc == 1 && count(f, types::ALLOC) == 1);
+    assert(defining(f, "y")->kind == types::LOAD);
+}
+
+/*
+ * Free a block of SIZE bytes filled with nonzero bytes, so that the next allocation of that
+ * size starts with stale data. macOS returns freed blocks of 1 KiB and more without clearing
+ * them; smaller blocks come back zeroed. The Linux runtime maps fresh zero pages for every
+ * allocation, so there this test checks the same as the others.
+ */
+static void dirty_heap(types::size_t size)
+{
+    void *block = abi::host_resize(0, size);
+    abi::memset(block, 0xa5, size);
+    abi::host_resize(0, 16);
+    abi::host_resize(block, 0);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void ignores_stale_heap_contents(void)
+{
+    types::Function *f;
+    unsigned i;
+    load_target();
+    start_text();
+    put("func @chain(%x: i32) -> i32 {\nentry:\n  %v1 = add.wrap.i32 %x, 1\n");
+    for (i = 2; i < 80; ++i) {
+        put("  %v");
+        put_number(i);
+        put(" = add.wrap.i32 %v");
+        put_number(i - 1);
+        put(", 1\n");
+    }
+    put("  ret %v79\n}\n");
+    parse(text);
+    f = function("chain");
+    /* The constant table of the propagation pass has one 16-byte entry per definition. */
+    dirty_heap(f->definitions * 16);
+    run_passes();
+    assert(f->operations == 80 && f->definitions == 80);
+    named(&f->op[0].args[0], "x");
+    named(&last(f, "entry")->args[0], "v79");
+}
+
+/* -O0 runs no passes: nothing folds or disappears. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void leaves_ir_alone_without_optimization(void)
+{
+    types::Function *f;
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @main() -> i32 {\nentry:\n"
+          "  %slot = alloc 4, 4\n  store i32 %slot, 5\n  %v = load i32 %slot\n  %sum = add.wrap.i32 2, 3\n"
+          "  cbr i32 1, done, done\n"
+          "done:\n  ret %v\n}\n");
+    abi::ir_prepare(&module, &target, types::OPT_NONE);
+    f = function("main");
+    assert(f->operations == 6 && f->blocks == 2);
+    assert(defining(f, "sum")->kind == types::BINARY);
+    assert(last(f, "entry")->kind == types::CBR);
+}
+
+/* Hide the register form of add.wrap.i32 so that only its 12-bit immediate form remains. */
+static void immediate_only(void)
+{
+    types::Rule *rule;
+    load_target();
+    rule = (types::Rule *)abi::target_rule(&target, "add.wrap.i32.reg");
+    assert(rule != 0);
+    abi::strcpy(rule->name, "hidden.reg");
+}
+
+static void prepare(const char *source)
+{
+    parse(source);
+    abi::ir_prepare(&module, &target, types::OPT_BASIC);
+}
+
+/* The target accepts frame-aligned stack objects and immediates within the rule's range. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void accepts_target_operations(void)
+{
+    load_target();
+    prepare("ir 1\ntarget riscv64-linux-lp64\n"
+            "extern @use(%p: ptr) -> void;\n"
+            "func @main() -> void {\nentry:\n  %slot = alloc 4, 16\n  call void @use(%slot)\n  ret\n}\n");
+    assert(module.functions[1].op[0].kind == types::ALLOC && module.functions[1].op[0].alignment == 16);
+    immediate_only();
+    prepare("ir 1\ntarget riscv64-linux-lp64\n"
+            "func @main(%x: i32) -> i32 {\nentry:\n"
+            "  %a = add.wrap.i32 %x, 2047\n  %b = add.wrap.i32 %a, -2048\n  ret %b\n}\n");
+    assert(module.functions[0].operations == 3);
+}
+
+/* Each rejected operation follows an accepted one, so the check must visit every operation. */
+#test[exit=1]
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void rejects_operation_without_rule(void)
+{
+    load_target();
+    prepare("ir 1\ntarget riscv64-linux-lp64\n"
+            "func @main(%x: i32) -> i32 {\nentry:\n  %a = add.wrap.i32 %x, 1\n  %y = rotate.i32 %a, 3\n"
+            "  ret %y\n}\n");
+}
+
+#test[exit=1]
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void rejects_overaligned_stack_object(void)
+{
+    load_target();
+    prepare("ir 1\ntarget riscv64-linux-lp64\n"
+            "func @main() -> void {\nentry:\n  %a = alloc 4, 16\n  %slot = alloc 4, 32\n  ret\n}\n");
+}
+
+#test[exit=1]
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void rejects_immediate_operand_out_of_range(void)
+{
+    immediate_only();
+    prepare("ir 1\ntarget riscv64-linux-lp64\n"
+            "func @main(%x: i32) -> i32 {\nentry:\n  %a = add.wrap.i32 %x, 1\n  %b = add.wrap.i32 %a, 2048\n"
+            "  ret %b\n}\n");
+}
+
+#test[exit=1]
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void rejects_register_operand_without_register_rule(void)
+{
+    immediate_only();
+    prepare("ir 1\ntarget riscv64-linux-lp64\n"
+            "func @main(%x: i32) -> i32 {\nentry:\n  %a = add.wrap.i32 %x, 1\n  %b = add.wrap.i32 %a, %x\n"
+            "  ret %b\n}\n");
+}
+
+/*
+ * Mutants of the selected groups that these tests leave alive, and why none can kill them:
+ *
+ * - Loop bounds changed from < to <= read one element past the count, and that element never
+ *   changes the result. operation_inputs: args[argc] is never named. analyze_promotion,
+ *   promote_locals, select_scalar and add_scalar_parameters: the definition, operation,
+ *   block or slot past the count is unused memory that is zero or past every alloc, or the
+ *   block index has no predecessors, parameters or reachable bit. find_reaching_stores,
+ *   propagate_constants, eliminate_dead_code and promote_locals' renaming loop: the
+ *   reachability sequence is zero past its count, so the entry block is visited again, and
+ *   every pass over it is idempotent. rename_block, add_scalar_parameters and
+ *   wire_scalar_edges read the slot after the last one, which lies past the slot array; it
+ *   reads as unpromoted unless the heap there happens to crash the test, so these mutants and
+ *   the short value table of promote_locals (cells = blocks + promoted) are killed in some runs
+ *   only. The gate threshold leaves room for them. compact reads the block past the count,
+ *   which is not reachable.
+ * - definition_bucket: a different FNV step (xor -> or, multiply -> add) or probe step
+ *   (+1 -> -1, & mask -> | mask) still yields one consistent open-addressing table, because
+ *   insertion and lookup follow the same sequence.
+ * - promote_locals clears cells * 16 bytes of the value table; clearing cells + 16 bytes
+ *   leaves stale bytes that are never read, since every block writes a value before any
+ *   successor or edge reads it.
+ * - signed_value and fold_binary test the top bit with a right shift of a masked unsigned
+ *   value; an arithmetic shift gives a nonzero result exactly when the logical one does.
+ * - eliminate_dead_code compacts when l->count != f->operations or r.count != f->blocks.
+ *   An unreachable block always holds an unmarked terminator, so the second test never
+ *   decides alone and == there changes nothing.
+ *
+ * All groups were measured once with the same tests (see TESTING_PLAN.md). Loop mutants of
+ * branch, delete and constant (++i -> i + 0, swapped loop exits) only end at the timeout, so
+ * the gate leaves these groups out. Most of their survivors are of the kinds above, plus
+ * allocation sizes off by one byte per element, which stay within allocator slack, bit masks
+ * whose shift counts agree modulo 64, and the fast_memcpy choice in Rewrite::operation, whose
+ * two copies are identical.
+ */

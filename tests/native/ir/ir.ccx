@@ -1,0 +1,1289 @@
+module tests.ir;
+
+/*
+ * Native tests for the text IR parser and the IR validator in src/ir.ccx. Accepted modules
+ * are checked field by field. Each rejection ends the process through abi::fail with status 1,
+ * so it is a #test[exit=1] of its own; the module it rejects differs from an accepted one in
+ * the checked property only.
+ *
+ * Every surviving mutant runs all of the 128 tests that reach it, so the selected groups are
+ * those that decide what the validator accepts: comparisons and bounds, arithmetic, bitwise
+ * masks, return values and negations. All groups were measured once (see TESTING_PLAN.md);
+ * the survivors of the other groups are not analysed one by one here.
+ */
+
+import ccx.abi as abi;
+import ccx.location as source;
+import ccx.types as types;
+import ccx.ir as ir_module;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Module module;
+
+static void parse(const char *text)
+{
+    types::Parser p;
+    abi::parser_init(&p, "test.ir", text);
+    abi::ir_parse(&module, &p);
+}
+
+static void validate(const char *text)
+{
+    parse(text);
+    abi::ir_validate(&module);
+}
+
+static types::Function *function(const char *name)
+{
+    int index = abi::ir_function(&module, name);
+    assert(index >= 0);
+    return &module.functions[index];
+}
+
+static const char header[] = "ir 1\ntarget riscv64-linux-lp64\n";
+
+/* Declarations shared by the function bodies below. */
+static const char prelude[] =
+    "ir 1\ntarget riscv64-linux-lp64\n"
+    "global @g data 16, 8;\n"
+    "local extern global @hidden data 8, 8;\n"
+    "local extern @internal() -> void;\n"
+    "extern @f(%a: i32) -> i32;\n"
+    "extern @agg() -> byval(16, 8);\n"
+    "func @main(%x: i32, %p: ptr, %w: i64) -> i32 {\nentry:\n";
+
+static char text[16384];
+
+/* Validates a module made of the prelude, OPS as the body of @main, and TAIL after it. */
+static void check_body(const char *ops, const char *tail)
+{
+    abi::strcpy(text, prelude);
+    abi::strcat(text, ops);
+    abi::strcat(text, "}\n");
+    abi::strcat(text, tail);
+    validate(text);
+}
+
+static void check_module(const char *declarations)
+{
+    abi::strcpy(text, header);
+    abi::strcat(text, declarations);
+    validate(text);
+}
+
+/* Text for modules too large to write out by hand. */
+static char *large;
+static types::size_t large_size, large_capacity;
+
+static void put(const char *s)
+{
+    types::size_t n = abi::strlen(s);
+    if (large_size + n + 1 > large_capacity) {
+        large_capacity = (large_size + n + 1) * 2;
+        large = abi::host_resize(large, large_capacity);
+    }
+    abi::memcpy(large + large_size, s, n + 1);
+    large_size += n;
+}
+
+static void put_number(unsigned n)
+{
+    char digits[12];
+    unsigned at = sizeof digits;
+    digits[--at] = 0;
+    do {
+        digits[--at] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    put(digits + at);
+}
+
+static void start_large(void)
+{
+    large_size = 0;
+    put(header);
+}
+
+static void put_list(const char *item, unsigned count)
+{
+    unsigned i;
+    for (i = 0; i < count; ++i) {
+        if (i)
+            put(", ");
+        put(item);
+    }
+}
+
+static const char model[] =
+    "ir 1\ntarget riscv64-linux-lp64 layout 7\n"
+    "global @data data 24, 8 = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 255};\n"
+    "local global @hidden rodata 4, 4 = {};\n"
+    "extern global @outside data 8, 8;\n"
+    "global @zeroed bss 32, 16;\n"
+    "reloc @data, 0, @callee;\n"
+    "reloc @data, 8, @zeroed, 4;\n"
+    "extern @callee(%a: i8s, %b: byval(12, 4), %c: i64, %d: i16s) -> byval(16, 8) abi 3;\n"
+    "local func @helper(%p: ptr) -> void {\nentry:\n  ret\n}\n"
+    "func @main(%x: i32, %p: ptr, %w: i16u) -> i32 abi 2 {\nentry:\n"
+    "  %slot = alloc 16, 8\n"
+    "  %fn = addr @callee\n"
+    "  %obj = addr @data\n"
+    "  %q = ptradd %p, 8\n"
+    "  %d = ptrdiff %q, %p\n"
+    "  %l = load volatile i16s %p, align 2\n"
+    "  store i8 %p, %x, align 1\n"
+    "  store volatile i64 %q, %d\n"
+    "  %c = cmp lt.u i32 %x, %l\n"
+    "  %e = sext i64 %x\n"
+    "  %i = ptrtoint i64 %p\n"
+    "  %r = inttoptr ptr %i\n"
+    "  call byval(16, 8) %slot, @callee(%x, %p, %e, %x)\n"
+    "  icall void %fn(ptr %p)\n"
+    "  %v = icall i32 %fn(i8u %x, byval(8, 8) %p, i64 %e)\n"
+    "  call void @helper(%r)\n"
+    "  cbr i32 %c, left(%x), right\n"
+    "left(%a: i32):\n  br join(%a, %e)\n"
+    "right:\n  br join(-1, 1)\n"
+    "join(%m: i32, %n: i64):\n  %s = add.wrap.i32 %m, %v\n  ret %s\n"
+    "done:\n  unreachable\n}\n";
+
+static void check_definition(const types::Function *f, unsigned index, const char *name, types::Type type,
+                             int block, int order)
+{
+    const types::Definition *def = &f->def[index];
+    assert(!abi::strcmp(def->name, name) && def->type == type && def->block == block && def->order == order);
+}
+
+static void check_block(const types::Function *f, unsigned index, const char *name, unsigned first, unsigned end,
+                        unsigned param_base, unsigned argc)
+{
+    const types::Block *b = &f->block[index];
+    assert(!abi::strcmp(b->name, name) && b->first == first && b->end == end);
+    assert(b->param_base == param_base && b->argc == argc);
+}
+
+static void check_model_symbols(void)
+{
+    const types::Global *g;
+    const types::Function *f;
+    assert(!abi::strcmp(module.target, "riscv64-linux-lp64") && module.layout == 7);
+
+    assert(module.global_count == 4);
+    g = &module.globals[0];
+    assert(!abi::strcmp(g->name, "data") && g->storage == types::DATA && g->size == 24 && g->alignment == 8);
+    assert(!g->declared && !g->internal && g->loc.line == 3);
+    assert(g->initial[15] == 0 && g->initial[16] == 1 && g->initial[17] == 2 && g->initial[18] == 255);
+    assert(g->initial[19] == 0 && g->initial[23] == 0);
+    g = &module.globals[1];
+    assert(g->storage == types::RODATA && g->internal && !g->declared && g->initial && !g->initial[3]);
+    g = &module.globals[2];
+    assert(g->declared && !g->internal && g->storage == types::DATA && !g->initial);
+    g = &module.globals[3];
+    assert(g->storage == types::BSS && g->size == 32 && g->alignment == 16 && !g->initial);
+
+    assert(module.relocation_count == 2);
+    assert(!abi::strcmp(module.relocations[0].object, "data") && module.relocations[0].offset == 0);
+    assert(!abi::strcmp(module.relocations[0].symbol, "callee") && module.relocations[0].addend == 0);
+    assert(module.relocations[1].offset == 8 && module.relocations[1].addend == 4);
+    assert(!abi::strcmp(module.relocations[1].symbol, "zeroed") && module.relocations[1].loc.line == 8);
+
+    assert(module.count == 3);
+    f = &module.functions[0];
+    assert(!abi::strcmp(f->name, "callee") && f->declared && !f->internal && f->argc == 4 && !f->blocks);
+    assert(f->result == types::PTR && f->return_layout.size == 16 && f->return_layout.alignment == 8);
+    assert(f->abi_shape == 3);
+    check_definition(f, 0, "a", types::I32, -1, -1);
+    assert(f->def[0].narrow == types::ARG_I8S && !f->def[0].byval.size);
+    check_definition(f, 1, "b", types::PTR, -1, -1);
+    assert(f->def[1].byval.size == 12 && f->def[1].byval.alignment == 4 && f->def[1].narrow == types::ARG_DEFAULT);
+    check_definition(f, 2, "c", types::I64, -1, -1);
+    check_definition(f, 3, "d", types::I32, -1, -1);
+    assert(f->def[3].narrow == types::ARG_I16S && f->def[2].narrow == types::ARG_DEFAULT);
+    f = &module.functions[1];
+    assert(f->internal && !f->declared && f->result == types::VOID && f->blocks == 1 && !f->abi_shape);
+}
+
+static void check_model_blocks(void)
+{
+    static const types::Kind kinds[] = {
+        types::ALLOC, types::ADDRESS, types::ADDRESS, types::PTRADD, types::PTRDIFF, types::LOAD, types::STORE,
+        types::STORE, types::COMPARE, types::CAST, types::CAST, types::CAST, types::CALL, types::ICALL,
+        types::ICALL, types::CALL, types::CBR, types::BR, types::BR, types::BINARY, types::RET, types::UNREACHABLE
+    };
+    const types::Function *f = function("main");
+    unsigned i;
+    assert(f->argc == 3 && f->result == types::I32 && f->abi_shape == 2 && f->loc.line == 14);
+    assert(f->def[2].narrow == types::ARG_I16U && f->def[2].type == types::I32);
+    assert(f->blocks == 5 && f->operations == 22 && f->definitions == 18);
+    check_block(f, 0, "entry", 0, 17, 3, 0);
+    check_block(f, 1, "left", 17, 18, 14, 1);
+    check_block(f, 2, "right", 18, 19, 15, 0);
+    check_block(f, 3, "join", 19, 21, 15, 2);
+    check_block(f, 4, "done", 21, 22, 18, 0);
+    for (i = 0; i < f->operations; ++i)
+        assert(f->op[i].kind == kinds[i]);
+    check_definition(f, 3, "slot", types::PTR, 0, 0);
+    check_definition(f, 13, "v", types::I32, 0, 14);
+    check_definition(f, 14, "a", types::I32, 1, -1);
+    check_definition(f, 16, "n", types::I64, 3, -1);
+    check_definition(f, 17, "s", types::I32, 3, 19);
+}
+
+static void check_model_memory(void)
+{
+    const types::Function *f = function("main");
+    const types::Operation *op = &f->op[0];
+    assert(op->size == 16 && op->alignment == 8 && op->type == types::PTR && op->result == 3);
+    assert(op->loc.line == 16 && op->loc.column == 3);
+    op = &f->op[1];
+    assert(!abi::strcmp(op->name, "callee") && op->type == types::PTR);
+    op = &f->op[3];
+    assert(!abi::strcmp(op->name, "add.wrap.i64") && op->type == types::PTR);
+    assert(!abi::strcmp(op->args[0].name, "p") && !op->args[1].name[0] && op->args[1].integer == 8);
+    op = &f->op[4];
+    assert(!abi::strcmp(op->name, "sub.wrap.i64") && op->type == types::I64);
+    op = &f->op[5];
+    assert(op->volatile_access && !abi::strcmp(op->name, "i16s") && op->type == types::I32 && op->alignment == 2);
+    op = &f->op[6];
+    assert(!op->volatile_access && !abi::strcmp(op->name, "i8") && op->type == types::I32 && op->alignment == 1);
+    assert(!abi::strcmp(op->args[1].name, "x"));
+    op = &f->op[7];
+    assert(op->volatile_access && !op->name[0] && op->type == types::I64 && !op->alignment);
+    op = &f->op[8];
+    assert(!abi::strcmp(op->name, "lt.u") && op->type == types::I32 && op->result == 9);
+    assert(!abi::strcmp(f->op[9].name, "sext") && f->op[9].type == types::I64);
+    assert(!abi::strcmp(f->op[10].name, "ptrtoint") && f->op[10].type == types::I64);
+    assert(!abi::strcmp(f->op[11].name, "inttoptr") && f->op[11].type == types::PTR);
+}
+
+static void check_model_calls(void)
+{
+    const types::Function *f = function("main");
+    const types::Operation *op = &f->op[12];
+    assert(!abi::strcmp(op->name, "callee") && op->type == types::PTR && op->argc == 4);
+    assert(op->return_layout.size == 16 && op->return_layout.alignment == 8);
+    assert(!abi::strcmp(op->destination.name, "slot") && !abi::strcmp(op->args[2].name, "e"));
+    op = &f->op[13];
+    assert(op->type == types::VOID && !abi::strcmp(op->callee.name, "fn") && op->argc == 1);
+    assert(op->arg_types[0] == types::PTR && op->arg_narrow[0] == types::ARG_DEFAULT);
+    op = &f->op[14];
+    assert(op->type == types::I32 && op->argc == 3 && op->result == 13);
+    assert(op->arg_types[0] == types::I32 && op->arg_narrow[0] == types::ARG_I8U);
+    assert(op->arg_types[1] == types::PTR && op->arg_byval[1].size == 8 && op->arg_byval[1].alignment == 8);
+    assert(op->arg_types[2] == types::I64 && !op->arg_byval[2].size && !abi::strcmp(op->args[2].name, "e"));
+    op = &f->op[16];
+    assert(op->type == types::I32 && !abi::strcmp(op->args[0].name, "c"));
+    assert(!abi::strcmp(op->edges[0].label, "left") && op->edges[0].argc == 1);
+    assert(!abi::strcmp(op->edges[1].label, "right") && !op->edges[1].argc);
+    op = &f->op[18];
+    assert(op->edges[0].argc == 2 && op->edges[0].args[0].integer == -1 && op->edges[0].args[1].integer == 1);
+    assert(!abi::strcmp(f->op[19].name, "add.wrap.i32") && f->op[19].type == types::I32);
+}
+
+/* The parser records every field of the module; the validator accepts it. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void parses_module_model(void)
+{
+    validate(model);
+    check_model_symbols();
+    check_model_blocks();
+    check_model_memory();
+    check_model_calls();
+}
+
+/* Values at the edge of each accepted range. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void accepts_boundary_values(void)
+{
+    const types::Function *f;
+    check_body("  %top = add.wrap.i32 2147483647, -2147483648\n"
+               "  %null = cmp eq ptr %p, 0\n  %below = cmp lt.u ptr %p, 0\n  %other = cmp ne ptr 0, %p\n"
+               "  %signed = cmp lt.s i64 %w, -9223372036854775808\n"
+               "  %small = alloc 1, 1\n  %big = alloc 65536, 256\n"
+               "  %v = load i32 %p, align 4096\n  store i8 %small, %v, align 1\n"
+               "  %later = ptradd %late, 0\n"
+               "  %same = add.wrap.i32 %top, %v\n"
+               "  %tick = call i64 @tick()\n  %wide = add.wrap.i64 %tick, %w\n  %short = x.i32 1, 2\n"
+               "  cbr i64 %wide, loop(0), done()\n"
+               "loop(%i: i32):\n  %next = add.wrap.i32 %i, %same\n  %more = cmp lt.s i32 %next, %x\n"
+               "  cbr i32 %more, loop(%next), done\n"
+               "done:\n  %late = alloc 8, 8\n  ret %same\n",
+               "global @one rodata 1, 4096 = {7};\n"
+               "global @three data 3, 1 = {1, 2, 3};\n"
+               "global @span data 24, 8;\n"
+               "global @largest data 2097152, 1 = {1};\n"
+               "reloc @span, 16, @one;\n"
+               "reloc @span, 0, @g, -1;\n"
+               "reloc @span, 8, @f;\n"
+               "extern @big(%a: byval(4096, 8), %b: byval(1, 1)) -> void abi 1;\n"
+               "extern @tick() -> i64;\n"
+               "func @spin(%x: i32) -> void {\nentry:\n  cbr i32 %x, entry, done\ndone:\n  ret\n}\n");
+    f = function("main");
+    assert(f->op[5].size == 1 && f->op[6].size == 65536 && f->op[6].alignment == 256);
+    assert(f->op[7].alignment == 4096 && module.globals[2].alignment == 4096);
+    assert(f->op[11].argc == 0 && f->op[12].type == types::I64 && !abi::strcmp(f->op[13].name, "x.i32"));
+    assert(f->op[14].type == types::I64 && !f->op[14].edges[1].argc);
+    assert(module.globals[3].initial[2] == 3 && module.relocations[1].addend == -1);
+    f = function("big");
+    assert(f->def[0].byval.size == 4096 && f->def[1].byval.alignment == 1 && f->abi_shape == 1);
+}
+
+/* Lists hold up to 32 entries; the layout identifier may use all 32 bits. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void accepts_full_lists(void)
+{
+    const types::Function *f;
+    unsigned i;
+    large_size = 0;
+    put("ir 1\ntarget riscv64-linux-lp64 layout 4294967295\nfunc @wide(");
+    for (i = 0; i < 32; ++i) {
+        put(i ? ", %a" : "%a");
+        put_number(i);
+        put(": i32");
+    }
+    put(") -> i32 {\nentry:\n  %r = call i32 @wide(");
+    put_list("%a0", 32);
+    put(")\n  br next(");
+    put_list("1", 32);
+    put(")\nnext(");
+    for (i = 0; i < 32; ++i) {
+        put(i ? ", %b" : "%b");
+        put_number(i);
+        put(": i32");
+    }
+    put("):\n  ret %b31\n}\nfunc @caller(%p: ptr) -> void {\nentry:\n  icall void %p(");
+    put_list("i32 0", 32);
+    put(")\n  ret\n}\n");
+    validate(large);
+    assert(module.layout == 4294967295U);
+    f = function("wide");
+    assert(f->argc == 32 && f->op[0].argc == 32 && f->op[1].edges[0].argc == 32 && f->block[1].argc == 32);
+    assert(function("caller")->op[0].argc == 32);
+}
+
+static types::Function table;
+static const source::Location api = {"api", 3, 5};
+
+/* New blocks and operations start zeroed; the arrays double from 4 and 8 entries. */
+static void check_growth(void)
+{
+    types::Function f;
+    types::Operation *op;
+    types::Block *b;
+    unsigned i;
+    abi::memset(&f, 0, sizeof f);
+    for (i = 0; i < 9; ++i) {
+        if (f.blocks < f.block_capacity)
+            abi::memset(&f.block[f.blocks], 0x5a, sizeof f.block[0]);
+        b = abi::ir_append_block(&f, api);
+        assert(b == &f.block[i] && f.blocks == i + 1 && f.block_capacity == (i < 4 ? 4 : i < 8 ? 8 : 16));
+        assert(b->loc.line == 3 && b->loc.column == 5 && !b->argc && !b->first && !b->end && !b->name[0]);
+    }
+    for (i = 0; i < 17; ++i) {
+        if (f.operations < f.op_capacity)
+            abi::memset(&f.op[f.operations], 0x5a, sizeof f.op[0]);
+        op = abi::ir_append(&f, api, types::CBR);
+        assert(op == &f.op[i] && f.operations == i + 1 && f.op_capacity == (i < 8 ? 8 : i < 16 ? 16 : 32));
+        assert(op->kind == types::CBR && op->loc.column == 5 && !op->argc && !op->name[0] && !op->edges[1].argc);
+    }
+    table = f;
+}
+
+/* Definitions double from 8 entries and record every field; lookups stop at the counts. */
+static void check_definitions(void)
+{
+    types::Function f = table;
+    types::Definition *previous;
+    source::Location loc = api;
+    abi::ir_reserve_definitions(&f, 1, loc);
+    assert(f.def_capacity == 8);
+    abi::ir_reserve_definitions(&f, 9, loc);
+    assert(f.def_capacity == 16);
+    abi::ir_reserve_definitions(&f, 40, loc);
+    assert(f.def_capacity == 40);
+    previous = f.def;
+    abi::ir_reserve_definitions(&f, 40, loc);
+    assert(f.def == previous && f.def_capacity == 40);
+    abi::memset(f.def, 0x5a, 3 * sizeof f.def[0]);
+    assert(abi::ir_define(&f, loc, "a", types::I32, 2, 7) == 0);
+    assert(abi::ir_define(&f, loc, "b", types::PTR, -1, -1) == 1);
+    assert(abi::ir_define(&f, loc, "c", types::I64, 0, 3) == 2 && f.definitions == 3);
+    assert(!abi::strcmp(f.def[0].name, "a") && f.def[0].type == types::I32 && f.def[0].block == 2);
+    assert(f.def[0].order == 7 && f.def[0].loc.line == 3 && !f.def[0].byval.size && !f.def[0].byval.alignment);
+    assert(f.def[1].narrow == types::ARG_DEFAULT && f.def[1].type == types::PTR);
+    assert(abi::ir_value(&f, "c") == 2 && abi::ir_value(&f, "a") == 0 && abi::ir_value(&f, "d") == -1);
+    abi::strcpy(f.block[2].name, "third");
+    abi::strcpy(f.block[1].name, "second");
+    assert(abi::ir_block(&f, "third") == 2 && abi::ir_block(&f, "second") == 1 && abi::ir_block(&f, "x") == -1);
+    /* Entries past the count take no part in lookups. */
+    abi::strcpy(f.block[f.blocks].name, "ghost");
+    abi::strcpy(f.def[f.definitions].name, "ghost");
+    assert(abi::ir_block(&f, "ghost") == -1 && abi::ir_value(&f, "ghost") == -1);
+    abi::ir_reserve_definitions(&f, types::MAX_VALUES, loc);
+    assert(f.def_capacity == types::MAX_VALUES);
+    abi::ir_free_function(&f);
+    assert(!f.def && !f.block && !f.op && !f.blocks && !f.operations && !f.definitions && !f.def_capacity);
+}
+
+static void check_names(void)
+{
+    static types::Module m;
+    static const types::Byval valid[] = {{1, 1}, {4096, 8}, {24, 8}, {2, 2}};
+    static const types::Byval invalid[] = {{4097, 1}, {0, 1}, {1, 0}, {16, 16}, {6, 3}, {12, 8}, {2, 4}};
+    unsigned i;
+    for (i = 0; i < 9; ++i) {
+        abi::ir_data_relocation(&m, api, "object", 8 * i, "symbol", -(types::int64_t)i);
+        assert(m.relocation_count == i + 1 && m.relocation_capacity == (i < 8 ? 8 : 16));
+    }
+    assert(!abi::strcmp(m.relocations[8].object, "object") && !abi::strcmp(m.relocations[8].symbol, "symbol"));
+    assert(m.relocations[8].offset == 64 && m.relocations[8].addend == -8 && m.relocations[8].loc.line == 3);
+
+    assert(!abi::strcmp(abi::ir_type_name(types::I32), "i32") && !abi::strcmp(abi::ir_type_name(types::I64), "i64"));
+    assert(!abi::strcmp(abi::ir_type_name(types::PTR), "ptr") && !abi::strcmp(abi::ir_type_name(types::VOID), "void"));
+    assert(!abi::strcmp(abi::ir_storage_name(types::DATA), "data"));
+    assert(!abi::strcmp(abi::ir_storage_name(types::RODATA), "rodata"));
+    assert(!abi::strcmp(abi::ir_storage_name(types::BSS), "bss"));
+    for (i = 0; i < sizeof valid / sizeof valid[0]; ++i)
+        assert(abi::valid_byval(valid[i]) == 1);
+    for (i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
+        assert(abi::valid_byval(invalid[i]) == 0);
+}
+
+static void check_module_lookups(void)
+{
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "global @g0 bss 1, 1;\nglobal @g1 bss 1, 1;\nglobal @g2 bss 1, 1;\n"
+          "extern @f0() -> void;\nextern @f1() -> void;\n"
+          "func @f2(%x: i32) -> void {\nentry:\n  cbr i32 %x, a, nowhere\n"
+          "a:\n  br c\nb:\n  br a\nc:\n  ret\n}\n");
+    assert(abi::ir_function(&module, "f2") == 2 && abi::ir_function(&module, "f1") == 1);
+    assert(abi::ir_function(&module, "g2") == -1);
+    assert(abi::ir_global(&module, "g2") == 2 && abi::ir_global(&module, "g1") == 1);
+    assert(abi::ir_global(&module, "f2") == -1);
+    abi::strcpy(module.functions[module.count].name, "ghost");
+    abi::strcpy(module.globals[module.global_count].name, "ghost");
+    assert(abi::ir_function(&module, "ghost") == -1 && abi::ir_global(&module, "ghost") == -1);
+    {
+        types::Function *g = &module.functions[2];
+        assert(abi::ir_block_reachable(g, 0) == 1 && abi::ir_block_reachable(g, 1) == 1);
+        assert(abi::ir_block_reachable(g, 2) == 0 && abi::ir_block_reachable(g, 3) == 1);
+        /* An empty block has no terminator to follow. */
+        g->block[1].first = g->block[1].end;
+        assert(abi::ir_block_reachable(g, 1) == 1 && abi::ir_block_reachable(g, 3) == 0);
+    }
+    abi::ir_free_module(&module);
+    assert(!module.count && !module.global_count && !module.relocations && !module.relocation_count);
+}
+
+/* The lookup and table helpers of the C ABI, used by every IR producer. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void manages_tables(void)
+{
+    check_growth();
+    check_definitions();
+    check_names();
+    check_module_lookups();
+}
+
+typedef struct {
+    types::int64_t before, after;
+} ReturnEdit;
+
+static types::Target target;
+
+static void edit_return(types::Module *ir, const types::Target *machine, void *context)
+{
+    ReturnEdit *edit = context;
+    types::Operation *op = &ir->functions[0].op[0];
+    assert(machine == &target);
+    assert(op->args[0].integer == edit->before);
+    op->args[0].integer = edit->after;
+}
+
+static void break_return(types::Module *ir, const types::Target *machine, void *context)
+{
+    (void)machine;
+    (void)context;
+    ir->functions[0].op[0].kind = types::LOAD;
+}
+
+/* Passes run in order on the validated module; each result is validated again. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void runs_passes_in_order(void)
+{
+    ReturnEdit edits[] = {{40, 41}, {41, 42}, {42, 43}};
+    types::IRPass passes[] = {{"first", edit_return, &edits[0]}, {"second", edit_return, &edits[1]},
+                              {"third", edit_return, &edits[2]}};
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 40\n}\n");
+    abi::ir_process(&module, &target, passes, 2);
+    assert(module.functions[0].op[0].args[0].integer == 42);
+    abi::ir_process(&module, &target, passes + 2, 1);
+    assert(module.functions[0].op[0].args[0].integer == 43);
+    abi::ir_process(&module, &target, passes, 0);
+}
+
+/* A pass that leaves invalid IR stops the pipeline. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_invalid_ir_after_pass(void)
+{
+    const types::IRPass pass = {"break-return", break_return, 0};
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 40\n}\n");
+    abi::ir_process(&module, &target, &pass, 1);
+}
+
+/* The input is validated before the first pass, even when a pass would repair it. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_invalid_ir_before_passes(void)
+{
+    ReturnEdit edit = {2147483648, 0};
+    const types::IRPass pass = {"repair", edit_return, &edit};
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 2147483648\n}\n");
+    abi::ir_process(&module, &target, &pass, 1);
+}
+
+/*
+ * A module at the block limit. A value defined in the second block reaches the last one, so
+ * the dominator sets of all 256 blocks matter. One more function and global follow.
+ */
+static void limits_text(unsigned blocks)
+{
+    unsigned i;
+    start_large();
+    put("func @blocks() -> i32 {\nentry:\n  br b1\nb1:\n  %v = add.wrap.i32 1, 2\n");
+    for (i = 2; i < blocks; ++i) {
+        put("  br b");
+        put_number(i);
+        put("\nb");
+        put_number(i);
+        put(":\n");
+    }
+    put("  ret %v\n}\nfunc @operations(%p: ptr) -> void {\nentry:\n  store i32 %p, 1\n  ret\n}\n"
+        "extern @last() -> void;\nglobal @last_object bss 1, 1;\n");
+}
+
+/*
+ * A function whose operation table already holds COUNT operations. Parsing 4096 operations
+ * would copy the growing table many times, which takes a large part of a second with the byte
+ * copies of the Linux runtime.
+ */
+static types::Function *operations(unsigned count)
+{
+    static types::Function f;
+    f.op = abi::host_resize(0, types::MAX_IR_OPS * sizeof *f.op);
+    f.op_capacity = types::MAX_IR_OPS;
+    f.operations = count;
+    abi::strcpy(f.name, "operations");
+    return &f;
+}
+
+/*
+ * Occupy all but COUNT function and global entries with declared, identically named fillers.
+ * Their names differ from parsed names in the first byte, which keeps duplicate checks cheap.
+ */
+static void prefill(unsigned functions, unsigned globals)
+{
+    unsigned i;
+    for (i = 0; i < functions; ++i) {
+        abi::strcpy(module.functions[i].name, "F");
+        module.functions[i].declared = 1;
+    }
+    for (i = 0; i < globals; ++i)
+        abi::strcpy(module.globals[i].name, "G");
+    module.count = functions;
+    module.global_count = globals;
+}
+
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void accepts_capacity_limits(void)
+{
+    types::Function *f = operations(types::MAX_IR_OPS - 1);
+    assert(abi::ir_append(f, api, types::RET) == &f->op[types::MAX_IR_OPS - 1]);
+    assert(f->operations == types::MAX_IR_OPS && f->op_capacity == types::MAX_IR_OPS);
+    limits_text(types::MAX_BLOCKS);
+    prefill(types::MAX_FUNCS - 3, types::MAX_GLOBALS - 1);
+    validate(large);
+    assert(function("blocks")->blocks == types::MAX_BLOCKS);
+    assert(module.count == types::MAX_FUNCS && module.global_count == types::MAX_GLOBALS);
+    assert(abi::ir_block_reachable(function("blocks"), types::MAX_BLOCKS - 1));
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_blocks(void)
+{
+    limits_text(types::MAX_BLOCKS + 1);
+    parse(large);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_operations(void)
+{
+    abi::ir_append(operations(types::MAX_IR_OPS), api, types::RET);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_functions(void)
+{
+    limits_text(2);
+    prefill(types::MAX_FUNCS - 2, 0);
+    parse(large);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_globals(void)
+{
+    limits_text(2);
+    prefill(0, types::MAX_GLOBALS);
+    parse(large);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_relocations(void)
+{
+    static types::Module m;
+    source::Location loc = {"api", 1, 1};
+    unsigned i;
+    for (i = 0; i <= types::MAX_DATA_RELOCS; ++i)
+        abi::ir_data_relocation(&m, loc, "object", 0, "symbol", 0);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_definitions(void)
+{
+    static types::Function f;
+    source::Location loc = {"api", 1, 1};
+    abi::ir_reserve_definitions(&f, types::MAX_VALUES + 1, loc);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_definition_name(void)
+{
+    static types::Function f;
+    source::Location loc = {"api", 1, 1};
+    abi::ir_define(&f, loc, "a", types::I32, 0, 0);
+    abi::ir_define(&f, loc, "b", types::I32, 0, 1);
+    abi::ir_define(&f, loc, "a", types::I64, 0, 2);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_void_definition(void)
+{
+    static types::Function f;
+    source::Location loc = {"api", 1, 1};
+    abi::ir_define(&f, loc, "a", types::VOID, 0, 0);
+}
+
+/* Long lists: one entry past the limit of 32. */
+static void long_list(const char *before, const char *item, const char *after)
+{
+    start_large();
+    put(before);
+    put_list(item, types::MAX_ARGS + 1);
+    put(after);
+    parse(large);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_parameters(void)
+{
+    unsigned i;
+    start_large();
+    put("extern @f(");
+    for (i = 0; i <= types::MAX_ARGS; ++i) {
+        put(i ? ", %a" : "%a");
+        put_number(i);
+        put(": i32");
+    }
+    put(") -> void;\n");
+    parse(large);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_call_arguments(void)
+{
+    long_list("func @f() -> void {\nentry:\n  call void @f(", "0", ")\n  ret\n}\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_indirect_arguments(void)
+{
+    long_list("func @f(%p: ptr) -> void {\nentry:\n  icall void %p(", "i32 0", ")\n  ret\n}\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_branch_arguments(void)
+{
+    long_list("func @f() -> void {\nentry:\n  br next(", "0", ")\nnext:\n  ret\n}\n");
+}
+
+/* Declarations and globals. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unknown_type(void) { check_module("extern @m(%a: i16) -> void;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_byval_size_not_multiple_of_alignment(void) { check_module("extern @m(%a: byval(12, 8)) -> void;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_byval_alignment_not_power_of_two(void) { check_module("extern @m(%a: byval(6, 3)) -> void;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_empty_byval(void) { check_module("extern @m(%a: byval(0, 1)) -> void;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_byval_block_parameter(void) { check_body("  br next(%p)\nnext(%q: byval(8, 8)):\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_entry_parameters(void) { check_module("func @m() -> void {\nentry(%a: i32):\n  ret\n}\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_function(void) { check_module("extern @a() -> void;\nfunc @a() -> void {\nentry:\n  ret\n}\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_global(void) { check_module("global @a bss 4, 4;\nglobal @a data 4, 4;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_zero_abi_shape(void) { check_module("extern @m() -> void abi 0;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_negative_abi_shape(void) { check_module("extern @m() -> void abi -1;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_zero_layout(void) { validate("ir 1\ntarget riscv64-linux-lp64 layout 0\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_empty_global(void) { check_module("global @a bss 0, 4;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_zero_global_alignment(void) { check_module("global @a bss 4, 0;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_global_alignment_not_power_of_two(void) { check_module("global @a bss 4, 12;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_declared_initializer(void) { check_module("extern global @a data 4, 4 = {1};\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_bss_initializer(void) { check_module("global @a bss 4, 4 = {1};\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_oversized_initializer(void) { check_module("global @a data 2097153, 1 = {};\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_extra_initializer_bytes(void) { check_module("global @a data 2, 1 = {1, 2, 3};\n"); }
+
+/* Operations. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_value(void) { check_body("  %y = add.wrap.i32 %x, 1\n  %y = add.wrap.i32 %x, 2\n  ret %y\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_void_value(void) { check_body("  %y = load void %p\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_block(void) { check_body("  br next\nnext:\n  br next\nnext:\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_access_alignment_not_power_of_two(void) { check_body("  %v = load i32 %p, align 12\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_zero_access_alignment(void) { check_body("  store i32 %p, 1, align 0\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_standalone_value_call(void) { check_body("  call i32 @f(1)\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_aggregate_call_result(void)
+{
+    check_body("  %d = alloc 16, 8\n  %r = call byval(16, 8) %d, @agg()\n  ret 0\n", "");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_narrow_extension(void) { check_body("  %v = zext i32 %x\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_wide_truncation(void) { check_body("  %v = narrow.i8u i64 %x\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_short_operation_name(void) { check_body("  %v = or.i 1, 2\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_missing_type_separator(void) { check_body("  %v = add_wrap_i32 1, 2\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unsupported_integer_type(void) { check_body("  %v = add.wrap.i16 1, 2\n  ret %v\n", ""); }
+
+/* Validation of values, types and control flow. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unknown_branch_destination(void) { check_body("  br nowhere\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_undefined_value(void) { check_body("  ret %missing\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_value_of_wrong_type(void) { check_body("  ret %w\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_use_outside_dominance(void)
+{
+    check_body("  cbr i32 %x, a, b\na:\n  %v = add.wrap.i32 %x, 1\n  br b\nb:\n  ret %v\n", "");
+}
+
+/* The use is reachable only through the false edge of a block other than the entry. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_use_after_false_edge(void)
+{
+    check_body("  br c\nc:\n  cbr i32 %x, a, b\na:\n  %v = add.wrap.i32 %x, 1\n  ret %v\nb:\n  ret %v\n", "");
+}
+
+/* Dominator sets span several words; here the blocks involved lie past the first 64. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_use_outside_dominance_in_later_blocks(void)
+{
+    unsigned i;
+    start_large();
+    put("func @high(%x: i32) -> i32 {\nentry:\n  cbr i32 %x, b65, b66\n");
+    for (i = 1; i < 65; ++i) {
+        put("b");
+        put_number(i);
+        put(":\n  ret 0\n");
+    }
+    put("b65:\n  %v = add.wrap.i32 %x, 1\n  br b67\nb66:\n  br b67\nb67:\n  ret %v\n}\n");
+    validate(large);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_second_operand_type(void) { check_body("  %v = add.wrap.i32 %x, %w\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_use_before_definition(void)
+{
+    check_body("  br next\nnext:\n  %a = add.wrap.i32 %b, 1\n  %b = add.wrap.i32 %x, 1\n  ret %a\n", "");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_self_reference(void) { check_body("  %a = add.wrap.i32 %a, 1\n  ret %a\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_void_operand(void) { check_body("  %c = cmp eq void 1, 2\n  ret %c\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_large_i32_literal(void) { check_body("  ret 2147483648\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_small_i32_literal(void) { check_body("  ret -2147483649\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_pointer_literal(void) { check_body("  %v = load i32 1\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unsupported_comparison(void) { check_body("  %c = cmp le i32 1, 2\n  ret %c\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_signed_pointer_comparison(void) { check_body("  %c = cmp lt.s ptr %p, %p\n  ret %c\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_empty_stack_object(void) { check_body("  %s = alloc 0, 4\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_zero_stack_alignment(void) { check_body("  %s = alloc 4, 0\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_stack_alignment_not_power_of_two(void) { check_body("  %s = alloc 4, 12\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unknown_address(void) { check_body("  %a = addr @nothing\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_undefined_internal_object(void) { check_body("  %a = addr @hidden\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_undefined_internal_function(void) { check_body("  %a = addr @internal\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_pointer_offset_type(void) { check_body("  %q = ptradd %p, %x\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_pointer_base_type(void) { check_body("  %q = ptradd %w, 8\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_pointer_difference_type(void) { check_body("  %d = ptrdiff %p, %w\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_pointer_difference_base(void) { check_body("  %d = ptrdiff %w, %p\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_void_store(void) { check_body("  store void %p, 0\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_store_address_type(void) { check_body("  store i32 %w, 1\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_store_value_type(void) { check_body("  store i32 %p, %w\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_load_address_type(void) { check_body("  %v = load i32 %w\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_integer_result_of_inttoptr(void) { check_body("  %q = inttoptr i64 %w\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_pointer_result_of_ptrtoint(void) { check_body("  %q = ptrtoint ptr %p\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_inttoptr_input(void) { check_body("  %q = inttoptr ptr %p\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_ptrtoint_input(void) { check_body("  %v = ptrtoint i64 %w\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_trunc_input(void) { check_body("  %v = trunc i32 %x\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_extension_input(void) { check_body("  %v = sext i64 %w\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_undefined_function(void) { check_body("  call void @nothing()\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_undefined_internal_call(void) { check_body("  call void @internal()\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_call_result_type(void) { check_body("  %v = call i64 @f(1)\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_call_argument_count(void) { check_body("  %v = call i32 @f(1, 2)\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_call_return_size(void) { check_body("  %d = alloc 16, 8\n  call byval(8, 8) %d, @agg()\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_call_return_alignment(void)
+{
+    check_body("  %d = alloc 16, 8\n  call byval(16, 4) %d, @agg()\n  ret 0\n", "");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_call_argument_type(void) { check_body("  %v = call i32 @f(%w)\n  ret %v\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_call_destination_type(void) { check_body("  call byval(16, 8) %x, @agg()\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_indirect_callee_type(void) { check_body("  icall void %x()\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_indirect_argument_type(void) { check_body("  icall void %p(i64 0, i32 %w)\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_indirect_destination_type(void) { check_body("  icall byval(8, 8) %x, %p()\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_return_type(void) { check_body("  ret %p\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_condition_type(void) { check_body("  cbr i32 %w, a, a\na:\n  ret 0\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_branch_argument_count(void) { check_body("  br next(1, 2)\nnext(%a: i32):\n  ret %a\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_missing_branch_argument(void) { check_body("  br next\nnext(%a: i32):\n  ret %a\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_branch_argument_type(void) { check_body("  br next(0, %w)\nnext(%a: i32, %b: i32):\n  ret %a\n", ""); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_false_edge_argument_type(void)
+{
+    check_body("  cbr i32 %x, next(1), next(%w)\nnext(%a: i32):\n  ret %a\n", "");
+}
+
+/* Data relocations. */
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unknown_relocation_object(void) { check_module("global @d data 16, 8;\nreloc @nothing, 0, @d;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_declared_relocation_object(void) { check_module("extern global @d data 16, 8;\nreloc @d, 0, @d;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_bss_relocation_object(void) { check_module("global @d bss 16, 8;\nreloc @d, 0, @d;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_relocation_beyond_object(void) { check_module("global @d data 16, 8;\nreloc @d, 17, @d;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_relocation_crossing_object_end(void) { check_module("global @d data 16, 8;\nreloc @d, 9, @d;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_unknown_relocation_symbol(void) { check_module("global @d data 16, 8;\nreloc @d, 0, @nothing;\n"); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_internal_relocation_object(void)
+{
+    check_module("local extern global @h data 8, 8;\nglobal @d data 16, 8;\nreloc @d, 0, @h;\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_internal_relocation_function(void)
+{
+    check_module("global @d data 16, 8;\nlocal extern @h() -> void;\nreloc @d, 0, @h;\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_function_relocation_addend(void)
+{
+    check_module("global @d data 16, 8;\nextern @h() -> void;\nreloc @d, 0, @h, 1;\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_overlapping_relocations(void)
+{
+    check_module("global @d data 24, 8;\nreloc @d, 0, @d;\nreloc @d, 16, @d;\nreloc @d, 9, @d;\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_relocation_over_initial_bytes(void)
+{
+    check_module("global @d data 16, 8 = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};\nreloc @d, 8, @d;\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_function_named_like_object(void)
+{
+    check_module("global @r bss 4, 4;\nglobal @s bss 4, 4;\nextern @s() -> void;\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_first_internal_object_address(void)
+{
+    check_module("local extern global @h data 8, 8;\nfunc @m() -> void {\nentry:\n  %a = addr @h\n  ret\n}\n");
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_second_call_argument_type(void)
+{
+    check_body("  call void @two(%x, %x)\n  ret 0\n", "extern @two(%a: i32, %b: i64) -> void;\n");
+}
+
+/* Function tables that a pass could leave inconsistent. */
+static types::Function *tables(void)
+{
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @main(%x: i32) -> i32 {\nentry:\n  %y = add.wrap.i32 %x, 1\n  br next(%y)\n"
+          "next(%z: i32):\n  ret %z\n}\n"
+          "func @id(%a: i32) -> i32 {\nentry:\n  ret %a\n}\n");
+    return &module.functions[0];
+}
+
+/* Every table may be exactly full. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void accepts_full_tables(void)
+{
+    types::Function *f = tables();
+    f->block_capacity = f->blocks;
+    f->op_capacity = f->operations;
+    f->def_capacity = f->definitions;
+    abi::ir_validate(&module);
+    assert(module.functions[1].argc == module.functions[1].definitions);
+    assert(f->block[1].param_base + f->block[1].argc == f->definitions);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_function_without_blocks(void) { tables()->blocks = 0; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_blocks_beyond_capacity(void) { tables()->block_capacity = 1; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_operations_beyond_capacity(void) { tables()->op_capacity = 2; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_definitions_beyond_capacity(void) { tables()->def_capacity = 2; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_parameters_beyond_definitions(void) { tables()->argc = 4; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_empty_block(void)
+{
+    types::Function *f = tables();
+    f->block[1].first = f->block[1].end;
+    abi::ir_validate(&module);
+}
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_block_past_operations(void) { tables()->block[1].end = 4; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_parameters_past_definitions(void) { tables()->block[1].param_base = 4; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_too_many_block_parameters(void) { tables()->block[1].param_base = 3; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_terminator_inside_block(void) { tables()->op[0].kind = types::RET; abi::ir_validate(&module); }
+
+#test[exit=1]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_block_without_terminator(void) { tables()->op[1].kind = types::COMPARE; abi::ir_validate(&module); }
+
+/*
+ * Mutants of the selected groups that these tests leave alive, and why none can kill them:
+ *
+ * - Loop bounds changed from < to <= read one entry past the count, which never changes the
+ *   result: ir_free_module frees a zeroed function or global, reachable_blocks and dominance
+ *   test bits of blocks that do not exist, validate_module compares the empty name of the
+ *   global past the count, validate visits the zeroed block past the count, checks an unused
+ *   indirect-call slot (literal 0 against i32) or edge argument (literal 0 fits any type), and
+ *   follows the empty edge after the last one; that edge names no block, and the block entry
+ *   before the array that it then reads has argc 0 in practice.
+ * - ir_free_module steps (i - 1) and the bounds above only leak memory, which tests cannot see
+ *   because the module is cleared afterwards.
+ * - ir_reserve_definitions: capacity < count and capacity <= count give the same capacity.
+ * - params: block < 0 and block >= 0 differ only for entry-block parameters, which the parser
+ *   rejects afterwards in either case.
+ * - reachable_blocks: dest >= 0 -> dest > 0 skips the entry, which is always in the set.
+ * - check_value: an ALLOC at operation 0 lies in the entry block, which dominates every use, so
+ *   order >= 0 and order > 0 accept the same uses.
+ * - validate_data_relocations: offset == size is rejected by the size - offset < 8 test too.
+ * - Sizes of allocations (ir_data_relocation, dominance and validate: count * size ->
+ *   count + size, and the matching clear) and of the message buffer in invalid_ir. Fresh
+ *   allocations come back zeroed, writes past a short block stay in allocator slack, and the
+ *   message only reaches standard error. A memory checker would see these; assertions do not.
+ */

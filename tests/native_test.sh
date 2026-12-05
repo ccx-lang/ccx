@@ -671,4 +671,32 @@ case "$result" in
     *"no candidates in the selected operator groups"*span*) ;;
     *) printf '%s\n' "$result" >&2; exit 1 ;;
 esac
+
+# Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). The two
+# mutation runs are independent and run side by side. Mutants that loop forever end at the
+# timeout, which must also cover the first start of each new test binary (about 0.5 s on a busy
+# macOS host). Survivors that are equivalent or unobservable are listed in each suite. Through an
+# emulator every mutant would pay its start-up, so such hosts only run the tests.
+if [ -n "$runner" ]; then
+    expect_run 0 tests/native/ir/ir.build
+    expect_run 0 tests/native/ir/optimize.build
+else
+    run_tests tests/native/ir/ir.build --mutate --timeout-ms=2000 --min-mutation-score=91 \
+        > "$work/ir.out" 2>&1 &
+    ir_job=$!
+    optimize_status=0
+    run_tests tests/native/ir/optimize.build --mutate --timeout-ms=2000 --min-mutation-score=90 \
+        > "$work/optimize.out" 2>&1 || optimize_status=$?
+    ir_status=0
+    wait "$ir_job" || ir_status=$?
+    grep -h '^Mutation score:' "$work/ir.out" "$work/optimize.out"
+    if [ "$ir_status" -ne 0 ] || [ "$optimize_status" -ne 0 ]; then
+        result=$(cat "$work/ir.out" "$work/optimize.out")
+        fail "IR mutation runs returned $ir_status and $optimize_status"
+    fi
+    # mutation.log names every selected group, including the opt-in ones, in a fixed order.
+    report=$(sed -n 's/^Tests: //p' "$work/optimize.out")
+    grep -Fq '#mutate[module ccx.optimize, arithmetic, comparison, bitwise, return, shift, remainder, unary] at tests/native/ir/optimize.ccx:' \
+        "$report/mutation.log" || fail "mutation.log omits operator groups"
+fi
 prune_reports build/test 'run-*'
