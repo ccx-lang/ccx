@@ -31,6 +31,7 @@ COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
 COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
 COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.c")
 COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.c")
+COVERAGE_REGIONS_SOURCE = Path("tests/native_coverage_regions.c")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -451,6 +452,59 @@ def verify_coverage_formats(tool, report):
         raise GateError(f"shared coverage did not preserve valid edge counts when merged. See {log}")
 
 
+def native_region_program(compiler, directory, runner, log, env, fixture=COVERAGE_REGIONS_SOURCE):
+    program, mapping, profile = (directory / f"{fixture.stem}{suffix}" for suffix in ("", ".map", ".profile"))
+    command([compiler, "--target=riscv64-linux-lp64", "--emit=exe",
+             f"--coverage-map={mapping}", fixture, "-o", program], log, env)
+    run_coverage_profile(runner, program, profile, log, env)
+    return [sys.executable, ROOT / "tools/coverage.py", mapping, profile]
+
+
+def verify_native_regions(compiler, directory, runner, env):
+    directory.mkdir()
+    log = directory / "regions.log"
+    args = native_region_program(compiler, directory, runner, log, env)
+    formats = {}
+    for fmt in ("json", "text", "annotated", "lcov"):
+        output = directory / fmt
+        command([*args, f"--format={fmt}"], log, output=output)
+        formats[fmt] = output.read_text()
+    report = json.loads(formats["json"])
+    file = report["files"][str(COVERAGE_REGIONS_SOURCE)]
+    function_ranges = [(f["function"], f["line"], f["end_line"], f["end_column"], f["count"])
+                       for f in file["functions"]]
+    region_ranges = [(r["line"], r["column"], r["end_line"], r["end_column"], r["count"])
+                     for r in file["regions"]]
+    branch, = file["branches"]
+    if (function_ranges != [("quiet", 1, 4, 2, 0), ("main", 6, 17, 2, 1)] or
+            (8, 9, 9, 11, 1) not in region_ranges or
+            (branch["line"], branch["column"], branch["end_line"], branch["end_column"]) != (11, 9, 12, 11)):
+        raise GateError(f"incorrect coverage function, declaration or condition range. See {log}")
+    if "1/2 (50.00%)  3/5 (60.00%)" not in formats["text"]:
+        raise GateError(f"incorrect function or region summary. See {log}")
+    if ("0 |     return quiet();" not in formats["annotated"] or
+            "branch 9: true 1, false 0" not in formats["annotated"]):
+        raise GateError(f"incorrect annotated coverage. See {log}")
+    for record in ("FN:1,4,quiet", "FNDA:0,quiet", "FNF:2", "FNH:1", "BRDA:11,0,0,1",
+                   "BRDA:11,0,1,0", "BRF:2", "BRH:1", "DA:11,1", "DA:16,0", "end_of_record"):
+        if record not in formats["lcov"].splitlines():
+            raise GateError(f"missing lcov record {record}. See {log}")
+    malformed = directory / "invalid-range.map"
+    data = bytearray(args[-2].read_bytes())
+    struct.pack_into("<I", data, 40 + 20, 0)
+    malformed.write_bytes(data)
+    command([*args[:2], malformed, args[-1]], log, expected=2)
+    if "invalid source range for coverage site" not in log.read_text():
+        raise GateError(f"malformed coverage range lost its diagnostic. See {log}")
+    unusual_source, unusual_report = directory / "form-feed.c", directory / "form-feed.txt"
+    unusual_source.write_bytes(b"int main(void) {\r\n    /* page\fbreak */ return 42;\r\n}\r\n")
+    unusual = native_region_program(compiler, directory, runner, log, env, unusual_source)
+    command([*unusual, "--format=annotated"], log, output=unusual_report)
+    if "    2        1 |     /* page\fbreak */ return 42;" not in unusual_report.read_text().split("\n"):
+        raise GateError(f"annotation line numbering differs from the lexer. See {log}")
+    return file["regions"]
+
+
 def native_branch_program(compiler, report, runner, log, env):
     tool = [sys.executable, ROOT / "tools/coverage.py"]
     results = []
@@ -497,6 +551,20 @@ def compare_native_branches(compiler, clang, cov, profdata, report, runner, env)
     llvm = llvm["summary"]["branches"]
     if (ccx["covered"], ccx["total"]) != (llvm["covered"], llvm["count"]):
         raise GateError(f"native and LLVM branch totals differ. See {log}")
+    lcov_report = report / "native.info"
+    command([sys.executable, ROOT / "tools/coverage.py", report / "O0.map", report / "O0.profile",
+             "--format=lcov"], log, output=lcov_report)
+    blocks = {}
+    unevaluated = False
+    for row in lcov_report.read_text().splitlines():
+        if row.startswith("BRDA:"):
+            line, block, _, taken = row.removeprefix("BRDA:").split(",")
+            blocks.setdefault(line, set()).add(int(block))
+            unevaluated |= taken == "-"
+    if len(blocks) < 2 or any(ids != set(range(len(ids))) for ids in blocks.values()):
+        raise GateError(f"lcov branch blocks must be numbered from zero on each line. See {lcov_report}")
+    if not unevaluated:
+        raise GateError(f"lcov did not distinguish branches that were never evaluated. See {lcov_report}")
     return native
 
 
@@ -617,7 +685,7 @@ def mutations(clang, cli, seed, host_views, report):
     command([binary], directory / "test.log", expected=2)
 
 
-def coverage_output_mutations(clang, seed, host_views, report, runner, env, native_branches):
+def coverage_output_mutations(clang, seed, host_views, report, runner, env, native_branches, native_regions):
     env = {key: value for key, value in env.items() if key != "CCX_PROFILE_MODE"}
     cases = [
         ("coverage-pid-template", "pattern[1] == 'p'", "pattern[1] == 'q'"),
@@ -638,15 +706,17 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
              '    output_profile(1);\\n"\n    "    (void)saved;'),
         ])
     cases.extend([
-        ("coverage-logical-right", "c->coverage_condition(right, right_value, right_start);", "(void)right_start;"),
-        ("coverage-constant-edge", "if (known) {\n            self->coverage_call", "if (0 && known) {\n            self->coverage_call"),
+        ("coverage-logical-right", "c->coverage_condition(right, right_value, right_start, p->previous_end);", "(void)right_start;"),
+        ("coverage-constant-edge", "if (known) {\n            id = self->coverage_call",
+         "if (0 && known) {\n            id = self->coverage_call"),
         ("coverage-inline-true", 'self->emit("const.more", op->loc, address, 8);',
          'self->emit("const.more", op->loc, address, 0);'),
+        ("coverage-source-end", "site->end = end;", "site->end.column = site->loc.column + 1;"),
     ])
     for label, old, new in cases:
         branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
         original = ROOT / "src" / ("code.ccx" if label == "coverage-inline-true" else
-                                   "c.ccx" if branch_mutant else "build.ccx")
+                                   "c.ccx" if branch_mutant or label == "coverage-source-end" else "build.ccx")
         text = original.read_text()
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
@@ -664,6 +734,11 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
             result = native_branch_program(compiler, directory, runner, log, env)
             source = str(COVERAGE_BRANCHES_SOURCE)
             killed = result["files"][source]["branches"] != native_branches["files"][source]["branches"]
+        elif label == "coverage-source-end":
+            result = directory / "regions.json"
+            command(native_region_program(compiler, directory, runner, log, env), log, output=result)
+            file = json.loads(result.read_text())["files"][str(COVERAGE_REGIONS_SOURCE)]
+            killed = file["regions"] != native_regions
         elif label in ("coverage-pid-template", "coverage-profile-collision"):
             program, mapping = directory / "coverage", directory / "coverage.map"
             command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", f"--coverage-map={mapping}",
@@ -815,6 +890,7 @@ def run(args, report):
 
     print("Comparing CCX and LLVM branch counts", flush=True)
     native_branches = compare_native_branches(cli, clang, cov, profdata, report / "native-branches", runner, env)
+    native_regions = verify_native_regions(cli, report / "native-regions", runner, env)
 
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)
@@ -823,7 +899,7 @@ def run(args, report):
     fuzz(clang, cli, [*view_flags(views), *host_view], report, args.fuzz_runs)
     print("Recompiling and checking curated source mutations", flush=True)
     mutations(clang, cli, seed, views, report)
-    coverage_output_mutations(clang, seed, views, report, runner, env, native_branches)
+    coverage_output_mutations(clang, seed, views, report, runner, env, native_branches, native_regions)
 
 
 def keep_reports():

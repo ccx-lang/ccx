@@ -243,7 +243,7 @@ Linux 目标描述可用 `SYS_EXIT_GROUP` 启用对应退出路径的刷新。�
 
 macOS 通过 libSystem 在输出目录写出临时文件，完成写入后用 `link` 独占发布。输出目录所在的文件系统需要支持硬链接。对直接调用 `_exit` 或因信号终止的程序，可使用映射模式保留终止前的计数。
 
-覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。JSON 版本 2 用 `null` 表示折叠掉的方向，并从分母中去除这一方向。普通分支在 `CCXMAP3` 中存放求值次数和真边次数，报告以二者的差导出假边。报告工具仍可读取 `CCXMAP1` 与 `CCXMAP2` 的映射和对应计数文件。两项百分比都可以单独设定阈值。
+覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。JSON 用 `null` 表示折叠掉的方向，并从分母中去除这一方向。普通分支存放求值次数和真边次数，报告用二者的差导出假边。`CCXMAP4` 记录函数链接名和源码半开区间的结束行列。JSON 版本 3 增加函数和区间覆盖。报告工具仍可读取 `CCXMAP1` 至 `CCXMAP3` 的映射和对应计数文件，并以 JSON 版本 2 输出这些文件。两项百分比都可以单独设定阈值。
 
 ```sh
 mkdir -p build/profiles
@@ -251,7 +251,14 @@ mkdir -p build/profiles
 CCX_PROFILE_FILE='build/profiles/example-%p.profile' qemu-riscv64 build/example
 ls build/profiles/example-*.profile
 python3 tools/coverage.py build/example.map build/profiles/example-*.profile --min-lines=70 --min-branches=60
+python3 tools/coverage.py build/example.map build/profiles/example-*.profile --format text
+python3 tools/coverage.py build/example.map build/profiles/example-*.profile --format annotated
+python3 tools/coverage.py build/example.map build/profiles/example-*.profile --format lcov > build/example.info
 ```
+
+区间计数对应语句和初始化表达式，函数计数对应入口。原有行指标按每个插桩点的起始行汇总。注解格式从当前目录解析相对源码路径。lcov 导出包含可执行行、函数和分支记录。只有分支计数的行以该行最大的分支求值次数补充行记录。函数记录使用可供新版读取的传统格式。[LCOV tracefile 格式](https://github.com/linux-test-project/lcov/blob/master/docs/man/geninfo.rst#tracefile-format)
+
+同一行有已执行的语句和从未求值的条件时，LCOV 的严格一致性检查可能拦截该行。用 `genhtml --rc check_data_consistency=0 build/example.info` 可保留这两项计数并生成 HTML。
 
 覆盖率构建使用整次构建分配的计数器编号，关闭模块缓存。计数递增使用普通内存读写。映射中的分支若被并发更新，或者进程在一次分支更新途中被终止，推导出的假边次数可能偏高或偏低。若映射文件的真边次数超过记录的总次数，报告逐份保留真边，将该分支的假边计为零，再与其他文件合并。默认模式的文件若出现同样的不一致，报告会拒绝该文件。覆盖率指标的分母按上述 CCX 插桩规则计算。
 
@@ -283,7 +290,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 - 首次对拍时，每个插桩点调用一次计数函数，开销约为 3.7 倍。现已将计数更新内联，并以求值次数和真边次数推导普通分支的假边。
 - 行的分母只含语句起始行，比 LLVM 少约 21%。续行、花括号、不带初始化的声明、`case` 标号和 `for` 头部各行不计入。报告按行合并同一行的多个插桩点并丢弃列号，因此部分执行的行显示为已覆盖。循环首行的计数是进入次数，不是迭代次数。
 - 首次对拍时，短路运算只记录左操作数，常量的不可达边仍计入分母，`switch` 的假边取决于后端比较顺序。上述分支语义已修正。少数纯地址表达式和嵌套常量三元仍按保守方式统计。开发门禁用同一份用例逐项比较 CCX 与 LLVM 的分支位置、真假计数和覆盖分母。[Clang 源码覆盖率](https://releases.llvm.org/20.1.0/tools/clang/docs/SourceBasedCodeCoverage.html)
-- 缺少函数、区域和 MC/DC 覆盖、带注解的源码、HTML、lcov 导出、文本汇总和原子计数。尚未接入 `ccx test`。`make coverage-native` 只运行 `check.sh`，因此 `optimize.ccx` 和 `mutate.ccx` 几乎未被度量。
+- 原生报告现支持函数与区间覆盖、文本汇总、带注解的源码和 lcov 导出。HTML 可由 lcov 产物生成。尚缺 MC/DC 与原子计数，且尚未接入 `ccx test`。`make coverage-native` 只运行 `check.sh`，因此 `optimize.ccx` 和 `mutate.ccx` 几乎未被度量。
 
 整改项见 [待办清单](TODO.md#原生覆盖率)。
 

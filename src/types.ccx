@@ -50,7 +50,7 @@ export typedef struct {
 } CSource;
 
 export typedef struct {
-    Location loc;
+    Location loc, previous_end;
     char text[NAME_SIZE];
     const char *cursor;
     const char *token_start;
@@ -60,7 +60,7 @@ export typedef struct {
     unsigned source_line_count;
     unsigned line;
     unsigned column;
-    int c_mode;
+    int c_mode, track_ranges;
 } Parser;
 
 export typedef struct {
@@ -308,10 +308,11 @@ export typedef struct {
     ObjectFormat format;
 } ModuleCache;
 
-export enum { COVERAGE_LINE = 1, COVERAGE_BRANCH, COVERAGE_TRUE, COVERAGE_FALSE };
+export enum { COVERAGE_LINE = 1, COVERAGE_BRANCH, COVERAGE_TRUE, COVERAGE_FALSE, COVERAGE_FUNCTION };
 
 export typedef struct {
-    Location loc;
+    Location loc, end;
+    char function[NAME_SIZE];
     unsigned first, kind;
 } CoverageSite;
 

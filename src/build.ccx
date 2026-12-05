@@ -821,19 +821,23 @@ static HostText coverage_mapping(types::Coverage *coverage)
     unsigned char source_digest[types::DIGEST_SIZE];
     unsigned i;
     abi::digest_finish(&coverage->sources, source_digest);
-    map.append("CCXMAP3", 8);
+    map.append("CCXMAP4", 8);
     map.append((const char *)source_digest, sizeof source_digest);
     for (i = 0; i < coverage->count; ++i) {
         const types::CoverageSite *site = &coverage->sites[i];
-        unsigned char fields[20];
-        types::size_t length = abi::strlen(site->loc.path);
+        unsigned char fields[32];
+        types::size_t length = abi::strlen(site->loc.path), function_length = abi::strlen(site->function);
         abi::put_le(fields, site->loc.line, 4);
         abi::put_le(fields + 4, site->loc.column, 4);
         abi::put_le(fields + 8, site->first, 4);
         abi::put_le(fields + 12, site->kind, 4);
         abi::put_le(fields + 16, length, 4);
+        abi::put_le(fields + 20, site->end.line, 4);
+        abi::put_le(fields + 24, site->end.column, 4);
+        abi::put_le(fields + 28, function_length, 4);
         map.append((const char *)fields, sizeof fields);
         map.append(site->loc.path, length);
+        map.append(site->function, function_length);
     }
     return map;
 }

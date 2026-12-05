@@ -39,10 +39,30 @@ static void advance(Parser *p)
     }
 }
 
+static Location position(const Parser *p)
+{
+    Location loc;
+    loc.line = p->line;
+    loc.path = p->path;
+    if (p->source_lines && p->line <= p->source_line_count) {
+        SourceLine orig = p->source_lines[p->line - 1];
+        loc.path = orig.path;
+        loc.line = orig.line;
+    } else if (p->source_line_count && p->line == p->source_line_count + 1) {
+        SourceLine prev = p->source_lines[p->line - 2];
+        loc.path = prev.path;
+        loc.line = prev.line + 1;
+    }
+    loc.column = p->column;
+    return loc;
+}
+
 extern "C" void next(Parser *p)
 {
     const char *start;
     size_t size;
+    if (p->track_ranges)
+        p->previous_end = position(p);
     for (;;) {
         char c = *p->cursor;
         if ((!p->c_mode && c == '#') || (c == '/' && p->cursor[1] == '/')) {
@@ -64,18 +84,7 @@ extern "C" void next(Parser *p)
             break;
         }
     }
-    p->loc.line = p->line;
-    p->loc.path = p->path;
-    if (p->source_lines && p->line <= p->source_line_count) {
-        SourceLine orig = p->source_lines[p->line - 1];
-        p->loc.path = orig.path;
-        p->loc.line = orig.line;
-    } else if (p->source_line_count && p->line == p->source_line_count + 1) {
-        SourceLine prev = p->source_lines[p->line - 2];
-        p->loc.path = prev.path;
-        p->loc.line = prev.line + 1;
-    }
-    p->loc.column = p->column;
+    p->loc = position(p);
     start = p->cursor;
     p->token_start = start;
     p->token_size = 0;
@@ -133,6 +142,8 @@ static void init(Parser *p, const char *path, const char *source, const CSource 
     p->line = 1;
     p->column = 1;
     p->c_mode = mapped != 0;
+    p->track_ranges = 0;
+    p->previous_end = (Location){0};
     next(p);
 }
 
