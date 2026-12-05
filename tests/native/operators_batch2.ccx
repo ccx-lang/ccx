@@ -1,0 +1,131 @@
+module tests.operators_batch2;
+
+/*
+ * The opt-in operator groups of batch 2 of the mutation-operator roadmap. Each test selects its
+ * own functions, so every mutant has exactly one owning test. Every group has killed mutants and
+ * a survivor; the comment next to the assertion that lets a mutant survive says why.
+ */
+
+/* The relational operators all lower to lt.s or lt.u; exchanging its operands flips the direction. */
+static int below(int a, int b) { return a < b; }
+static int above(unsigned a, unsigned b) { return a > b; }
+static int at_most(int a, int b) { return a <= b; }
+static int at_least(int a, int b) { return a >= b; }
+
+#test
+#mutate[below, direction]
+#mutate[above, direction]
+#mutate[at_most, direction]
+#mutate[at_least, direction]
+void directions(void)
+{
+    assert(below(1, 2));
+    assert(above(3, 2));
+    assert(at_most(1, 2));
+    /* Only equal operands reach at_least, where >= and <= agree. */
+    assert(at_least(3, 3));
+}
+
+static int scaled(int x) { return x * 4; }
+static int halved(int x) { return x / 2; }
+static int lowered(int x) { return x - 3; }
+/* The division that replaces - in an unsigned type is unsigned. */
+static unsigned split(unsigned x) { return x - 2; }
+static int rest(int x) { return x % 5; }
+static int sum(int x, int y) { return x + y; }
+/* With constant also selected, x + 1 -> x * 1 is not generated: it repeats x + 0. */
+static int next(int x) { return x + 1; }
+
+#test
+#mutate[scaled, arithmetic_extra]
+#mutate[halved, arithmetic_extra]
+#mutate[lowered, arithmetic_extra]
+#mutate[split, arithmetic_extra]
+#mutate[rest, arithmetic_extra]
+#mutate[sum, arithmetic_extra]
+#mutate[next, constant, arithmetic_extra]
+void arithmetic_extras(void)
+{
+    assert(scaled(8) == 32);
+    assert(halved(9) == 4);
+    assert(lowered(9) == 6);
+    assert(split(4294967295U) == 4294967293U);
+    assert(rest(7) == 2);
+    /* 2 + 2 and 2 * 2 agree. */
+    assert(sum(2, 2) == 4);
+    assert(next(1) == 2);
+}
+
+static int masked(int x) { return x & 6; }
+static int toggled(int x) { return x ^ 1; }
+static int has_low_bits(int x) { return (x & 3) != 0; }
+
+#test
+#mutate[masked, bitwise_extra]
+#mutate[toggled, bitwise_extra]
+#mutate[has_low_bits, bitwise_extra]
+void bitwise_extras(void)
+{
+    assert(masked(4) == 4);
+    assert(toggled(2) == 3);
+    /* 1 & 3 and 1 ^ 3 are both nonzero. */
+    assert(has_low_bits(1));
+}
+
+static int ordered(int a, int b)
+{
+    int ok = a <= b;
+    return ok;
+}
+static int either(int a, int b) { return a || b; }
+static int both(int a, int b) { return a && b; }
+static int last_less;
+static int record(int a, int b)
+{
+    last_less = a < b;
+    return a + b;
+}
+
+#test
+#mutate[ordered, negate]
+#mutate[either, negate]
+#mutate[both, negate]
+#mutate[record, negate]
+void negations(void)
+{
+    assert(ordered(1, 2));
+    assert(either(0, 1));
+    assert(both(1, 1));
+    /* The test never reads last_less, so storing a >= b there survives. */
+    assert(record(1, 2) == 3);
+}
+
+/* The elements around the tested ranges keep subscripts moved by one inside the array. */
+static const int padded[6] = {100, 1, 2, 3, 4, 200};
+
+static int sum_first(const int *v, int n)
+{
+    int i, s = 0;
+    for (i = 0; i < n; ++i)
+        s += v[i];
+    return s;
+}
+
+/* The index of the first element that equals key, or n. */
+static int find(const int *v, int n, int key)
+{
+    int i;
+    for (i = 0; i < n && v[i] != key; ++i)
+        ;
+    return i;
+}
+
+#test
+#mutate[sum_first, boundary]
+#mutate[find, boundary]
+void boundaries(void)
+{
+    assert(sum_first(padded + 1, 4) == 10);
+    /* The key is found before the last element, so a loop that stops one element early survives. */
+    assert(find(padded + 1, 4, 3) == 2);
+}

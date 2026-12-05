@@ -171,6 +171,9 @@ export typedef struct {
     unsigned argc;
     unsigned size, alignment;
     int volatile_access, source_operation;
+    /* An explicit source operator of an unsigned C type. Names such as sub.wrap.i32 leave out the
+       signedness that a mutation replacing the operator with a division needs. */
+    int source_unsigned;
     Value callee, destination;
     Byval return_layout;
     Type arg_types[MAX_ARGS];
@@ -369,18 +372,23 @@ export enum {
     MUT_BRANCH = 8, MUT_RETURN = 16, MUT_SHIFT = 32, MUT_REMAINDER = 64,
     MUT_UNARY = 128, MUT_CONSTANT = 256, MUT_DELETE = 512, MUT_POINTER = 1024,
     MUT_FUNCTION = 2048, MUT_CONDITION = 4096, MUT_CASE = 8192, MUT_CALL = 16384,
-    MUT_CALL_RESULT = 32768, MUT_ASSIGNMENT = 65536, MUT_PARAMETER = 131072, MUT_CONSTANT_ONE = 262144
+    MUT_CALL_RESULT = 32768, MUT_ASSIGNMENT = 65536, MUT_PARAMETER = 131072, MUT_CONSTANT_ONE = 262144,
+    MUT_DIRECTION = 524288, MUT_ARITHMETIC_EXTRA = 1048576, MUT_BITWISE_EXTRA = 2097152, MUT_NEGATE = 4194304,
+    MUT_BOUNDARY = 8388608
 };
 
 /*
  * Operation.source_operation: an explicit source operator, or a unary one lowered to a binary form.
  * A conditional branch records which construct it tests: an if statement, a loop condition, the
- * left operand of && or ||, a switch case comparison or the condition of ?:. Stores record a
- * source assignment (= and its compound forms) or the spill of a parameter into its local object.
+ * left operand of && or ||, a switch case comparison or the condition of ?:. The jump that ends
+ * the short-circuit side of && or || is also marked SOURCE_LOGICAL; its target block receives the
+ * value of the whole operation. Stores record a source assignment (= and its compound forms) or the
+ * spill of a parameter into its local object. A subscript marks the operation that takes its
+ * element index: the scaling multiplication, or the pointer addition of one-byte elements.
  */
 export enum {
     SOURCE_EXPLICIT = 1, SOURCE_UNARY, SOURCE_IF, SOURCE_LOOP, SOURCE_LOGICAL, SOURCE_CASE,
-    SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER
+    SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER, SOURCE_SUBSCRIPT
 };
 
 export typedef struct {

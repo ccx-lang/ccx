@@ -190,6 +190,34 @@ esac
 [ "$(printf '%s\n' "$result" | grep -c '::add_two add\.wrap\.i32 2 -> add\.wrap\.i32 1 ')" -eq 1 ] ||
     fail "constant_one repeats a constant mutant"
 
+# Batch 2 of the mutation-operator roadmap: relational directions, the remaining arithmetic and
+# bitwise replacements, negated truth values and boundaries moved by one. Each group kills mutants;
+# the survivors are explained in tests/native/operators_batch2.ccx.
+result=$(run_tests tests/native/operators_batch2.build --mutate)
+case "$result" in
+    *"Mutation binaries: 1"*"Mutation score: 82% (23 killed, 5 survived, 0 uncovered, 0 errors)"*) ;;
+    *) fail "batch 2 operator mutation score" ;;
+esac
+expect_rows '::below lt\.s -> swap operands by ' '::above lt\.u -> swap operands by ' \
+    '::at_most lt\.s -> swap operands by ' '::scaled mul\.wrap\.i32 -> div\.s\.i32 by ' \
+    '::halved div\.s\.i32 -> rem\.s\.i32 by ' '::lowered sub\.wrap\.i32 -> div\.s\.i32 by ' \
+    '::split sub\.wrap\.i32 -> div\.u\.i32 by ' '::rest rem\.s\.i32 -> mul\.wrap\.i32 by ' \
+    '::rest rem\.s\.i32 -> add\.wrap\.i32 by ' '::masked and\.i32 -> xor\.i32 by ' '::toggled xor\.i32 -> and\.i32 by ' \
+    '::ordered lt\.s -> negate by ' '::either \|\| -> negate by ' '::both && -> negate by ' \
+    '::sum_first lt\.s -> left \+ 1 by ' '::sum_first subscript -> index \+ 1 by ' \
+    '::sum_first subscript -> index - 1 by ' '::find subscript -> index \+ 1 by ' '::find ne -> right \+ 1 by ' \
+    '::find ne -> right - 1 by '
+survived=$(printf '%s\n' "$result" | sed -n 's/^SURVIVED [0-9]* [^ ]* tests\.operators_batch2:://p')
+[ "$survived" = "at_least lt.s -> swap operands
+sum add.wrap.i32 -> mul.wrap.i32
+has_low_bits and.i32 -> xor.i32
+record lt.s -> negate
+find lt.s -> left + 1" ] || fail "batch 2 operator survivors"
+# With constant also selected, x + 1 -> x * 1 would repeat x + 0.
+case "$result" in
+    *"::next add.wrap.i32 -> mul.wrap.i32"*) fail "arithmetic_extra repeats a constant mutant" ;;
+esac
+
 # A test filter selects which tests run; mutant IDs and rows stay the same.
 result=$(run_tests tests/native/operators.build --mutate --filter=tests.operators::deletions)
 rows=$(mutation_rows "$result")
@@ -853,6 +881,61 @@ for scope in 'pair, function' 'stop, function' 'both, condition' 'ping, call, ca
     } > "$work/skips.ccx"
     status=0
     result=$(run_tests "$work/skips.build" --mutate 2>&1) || status=$?
+    [ "$status" -eq 2 ] || fail "#mutate[$scope] returned $status"
+    case "$result" in
+        *"no candidates in the selected operator groups: "*"${scope%%,*}"*) ;;
+        *) fail "#mutate[$scope] has candidates" ;;
+    esac
+done
+
+# The batch 2 groups generate no mutant where it would repeat another group, could not differ or
+# could trap on one target only: == has no direction; a new division needs a literal divisor other
+# than 0 and, if signed, -1; x * 1 -> x / 1 changes nothing and an identity in a loop is skipped;
+# conditions, logical not and == are not negated; boundaries leave comparisons and subscripts with a
+# literal, a named constant or a sum with a literal to the constant group, and skip pointers.
+cat > "$work/skips2.head" <<'SOURCE'
+module tests.skips2;
+enum { MINUS = -1 };
+static const int limit = 10;
+static int same(int a, int b) { return a == b; }
+static int difference(int a, int b) { return a - b; }
+static int flip(int a) { return a * MINUS; }
+static int keep(int a) { return a * 1; }
+static int countdown(int n)
+{
+    int steps = 0;
+    while (n > 0) {
+        n = n - 1;
+        ++steps;
+    }
+    return steps;
+}
+static int guard(int a, int b)
+{
+    if (a < b && b)
+        return 1;
+    return 0;
+}
+static int truths(int a, int b) { return !(a < b) + (a == b) + !a; }
+static int small(int a) { return a < 10; }
+static int within(int a) { return a < limit; }
+static int before_last(int i, int n) { return i < n - 1; }
+static int third(const int *v) { return v[2]; }
+static int after(const int *v, int i) { return v[i + 1]; }
+static int earlier(const char *p, const char *q) { return p < q; }
+SOURCE
+printf 'module tests.skips2 %s\ntest tests.skips2\n' "$work/skips2.ccx" > "$work/skips2.build"
+for scope in 'same, direction' 'difference, arithmetic_extra' 'flip, arithmetic_extra' 'keep, arithmetic_extra' \
+    'countdown, arithmetic_extra' 'guard, negate' 'truths, negate' 'small, boundary' 'within, boundary' \
+    'before_last, boundary' 'third, boundary' 'after, boundary' 'earlier, boundary'; do
+    { cat "$work/skips2.head"; printf '#test\n#mutate[%s]\n' "$scope"
+      printf 'void runs(void) { int v[4] = {1, 2, 3, 4}; const char *s = "ab"; assert(same(1, 1)); '
+      printf 'assert(difference(3, 1) == 2 && flip(2) == -2 && keep(2) == 2 && countdown(3) == 3); '
+      printf 'assert(guard(1, 2) && truths(1, 2) == 0 && small(1) && within(1) && before_last(1, 3)); '
+      printf 'assert(third(v) == 3 && after(v, 0) == 2 && earlier(s, s + 1)); }\n'
+    } > "$work/skips2.ccx"
+    status=0
+    result=$(run_tests "$work/skips2.build" --mutate 2>&1) || status=$?
     [ "$status" -eq 2 ] || fail "#mutate[$scope] returned $status"
     case "$result" in
         *"no candidates in the selected operator groups: "*"${scope%%,*}"*) ;;

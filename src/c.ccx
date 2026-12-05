@@ -2007,7 +2007,8 @@ static Expr primary(Frontend *c)
     abi::fail(loc, "expected C expression", p->text);
 }
 
-static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, source::Location loc);
+static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, int subscript,
+                               source::Location loc);
 static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc);
 static int modifiable(Frontend *c, CType type);
 
@@ -2082,7 +2083,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
             Expr index = expression(c);
             Expr address;
             abi::expect(p, "]");
-            address = pointer_arithmetic(c, base, index, 0, loc);
+            address = pointer_arithmetic(c, base, index, 0, 1, loc);
             base = (Expr){pointed(c, address.type, loc), address.value, 1};
             continue;
         }
@@ -2140,11 +2141,13 @@ static Expr source_compute(Frontend *c, types::Kind kind, const char *name, CTyp
     return result;
 }
 
-static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, source::Location loc)
+/* SUBSCRIPT marks the operation that takes the element index of a[i] as a boundary position. */
+static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, int subscript,
+                               source::Location loc)
 {
     CType wide = scalar(c, C_LONG);
     types::Value address, index;
-    unsigned align, size;
+    unsigned align, size, operations;
     base = decay(c, base);
     offset = decay(c, offset);
     if (!subtract && integer_type(c, base.type)) {
@@ -2157,11 +2160,19 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
     size = layout(c, pointed(c, base.type, loc), &align, loc);
     address = load(c, base, loc);
     index = convert(c, offset, wide, loc);
-    if (size != 1)
+    if (size != 1) {
         index = compute(c, types::BINARY, "mul.wrap.i64", wide, index, integer(loc, size), loc).value;
+        if (subscript)
+            c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_SUBSCRIPT;
+    }
     if (subtract)
         index = compute(c, types::BINARY, "sub.wrap.i64", wide, integer(loc, 0), index, loc).value;
-    return rvalue(base.type, pointer_add(c, address, index, loc));
+    operations = c->fn->operations;
+    address = pointer_add(c, address, index, loc);
+    /* A literal zero index adds no operation. */
+    if (subscript && size == 1 && c->fn->operations != operations)
+        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_SUBSCRIPT;
+    return rvalue(base.type, address);
 }
 
 static void initialize(Frontend *c, Expr dest, source::Location loc);
@@ -2293,6 +2304,7 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     CType t = promoted(c, left.type, oper == '<' || oper == '>' ? scalar(c, C_INT) : right.type);
     char opcode[types::NAME_SIZE];
     types::Value a, b;
+    Expr result;
     left = decay(c, left);
     right = decay(c, right);
     if (*symbol == '-' && kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER) {
@@ -2312,7 +2324,7 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     if ((*symbol == '+' || *symbol == '-') &&
         (kind(c, left.type) == C_POINTER || kind(c, right.type) == C_POINTER ||
          kind(c, left.type) == C_ARRAY || kind(c, right.type) == C_ARRAY))
-        return pointer_arithmetic(c, left, right, *symbol == '-', loc);
+        return pointer_arithmetic(c, left, right, *symbol == '-', 0, loc);
     if (!integer_type(c, left.type) || !integer_type(c, right.type))
         abi::fail(loc, "arithmetic requires integer operands", symbol);
     switch (oper) {
@@ -2331,7 +2343,9 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     abi::strcat(opcode, abi::ir_type_name(lower_type(c, t, loc)));
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
-    return source_compute(c, types::BINARY, opcode, t, a, b, loc);
+    result = source_compute(c, types::BINARY, opcode, t, a, b, loc);
+    c->fn->op[c->fn->operations - 1].source_unsigned = unsigned_type(c, t);
+    return result;
 }
 
 static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
@@ -2417,6 +2431,8 @@ static Expr binary_expr(Frontend *c, int minimum)
                       types::SOURCE_LOGICAL);
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
+            /* The value of && or || is the parameter of the join block that this jump targets. */
+            c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL;
             c->enter_block(eval);
             right = decay(c, binary_operand(c, power + 1));
             right = compute(c, types::COMPARE, "ne", right.type, load(c, right, loc), integer(loc, 0), loc);
@@ -3807,6 +3823,11 @@ static unsigned mutation_group(const char *group, source::Location loc)
     if (!abi::strcmp(group, "assignment")) return types::MUT_ASSIGNMENT;
     if (!abi::strcmp(group, "parameter")) return types::MUT_PARAMETER;
     if (!abi::strcmp(group, "constant_one")) return types::MUT_CONSTANT_ONE;
+    if (!abi::strcmp(group, "direction")) return types::MUT_DIRECTION;
+    if (!abi::strcmp(group, "arithmetic_extra")) return types::MUT_ARITHMETIC_EXTRA;
+    if (!abi::strcmp(group, "bitwise_extra")) return types::MUT_BITWISE_EXTRA;
+    if (!abi::strcmp(group, "negate")) return types::MUT_NEGATE;
+    if (!abi::strcmp(group, "boundary")) return types::MUT_BOUNDARY;
     abi::fail(loc, "unknown mutation operator group", group);
 }
 
