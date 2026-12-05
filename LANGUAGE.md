@@ -307,7 +307,7 @@ void rejects_unterminated_comment(void) {
 }
 ```
 
-用 `ccx test MANIFEST` 编译并运行，测试构建使用模块源码。`--list` 列出测试全名，`--timeout-ms=N` 设置单个测试时限，默认 10000 毫秒。变异运行另按原逻辑耗时缩短时限，见下文。`--target-file=FILE` 可覆盖目标描述，交叉执行时可通过 `--runner=PROGRAM` 指定运行器，运行器收到测试程序及其参数。
+用 `ccx test MANIFEST` 编译并运行，测试构建使用模块源码。`--list` 列出测试全名，`--timeout-ms=N` 设置单个测试时限，默认 10000 毫秒。变异运行另按原逻辑耗时缩短时限，见下文。`--target-file=FILE` 可覆盖目标描述，交叉执行时可通过 `--runner=PROGRAM` 指定运行器，运行器收到测试程序及其参数。普通测试可用 `--coverage-map=FILE` 生成覆盖率映射，并在测试目录为各工作进程生成独立计数文件。[原生覆盖率](DESIGN.md#ccx-原生覆盖率)
 
 `--jobs=N` 设置同时运行的测试进程数，取 1 到 64。默认取 `ccx test` 可用的处理器数，macOS 读取 `hw.activecpu`，Linux 统计 `sched_getaffinity` 返回的处理器集合，超过 64 时取 64。结果行仍按测试在清单中的顺序输出，`--jobs=1` 逐个运行。测试本来各在独立的进程中运行，并行时还应避免写入同一文件。经运行器执行时，每个测试各自启动一个运行器进程，模拟器或容器的启动开销同样分摊到并行的进程上。
 

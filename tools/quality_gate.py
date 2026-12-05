@@ -32,6 +32,8 @@ COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
 COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.c")
 COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.c")
 COVERAGE_REGIONS_SOURCE = Path("tests/native_coverage_regions.c")
+COVERAGE_TEST_SOURCE = Path("tests/native_coverage_test.ccx")
+COVERAGE_TEST_MANIFEST = Path("tests/native_coverage_test.build")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -505,6 +507,59 @@ def verify_native_regions(compiler, directory, runner, env):
     return file["regions"]
 
 
+def run_covered_tests(compiler, output, target, runner, log, env, pattern, status):
+    result, mapping = output / "tests.txt", output / "suite.map"
+    options = [f"--runner={runner[0]}"] if runner else []
+    command([compiler, "test", COVERAGE_TEST_MANIFEST, f"--target-file=targets/{target}.target",
+             f"--coverage-map={mapping}", f"--filter={pattern}", "--jobs=2", *options],
+            log, env, expected=status, output=result)
+    prefix = "Tests: "
+    directory, = (ROOT / line.removeprefix(prefix) for line in result.read_text().splitlines()
+                  if line.startswith(prefix))
+    return mapping, sorted(directory.glob("result-*.profile"))
+
+
+def verify_native_test_coverage(compiler, directory, rv64, env):
+    targets = [("riscv64-linux-lp64", rv64)]
+    if macos_coverage_runner("arm64"):
+        targets.append(("aarch64-macos-lp64", []))
+    if macos_coverage_runner("x86_64"):
+        targets.append(("x86-64-macos-lp64", []))
+    tool = [sys.executable, ROOT / "tools/coverage.py"]
+    for target, runner in targets:
+        for name, pattern, count, status in (("passes", "*uses_*", 2, 0), ("fails", "*fails_after_running", 1, 1)):
+            output = directory / target / name
+            output.mkdir(parents=True)
+            log = output / "test.log"
+            ignored = output / "parent.profile"
+            mapping, profiles = run_covered_tests(compiler, output, target, runner, log,
+                                                  {**env, "CCX_PROFILE_FILE": str(ignored)},
+                                                  pattern, status)
+            if ignored.exists() or len(profiles) != count:
+                raise GateError(f"test processes did not write distinct suite profiles. See {log}")
+            report = output / "coverage.json"
+            command([*tool, mapping, *profiles], log, output=report)
+            file = json.loads(report.read_text())["files"][str(COVERAGE_TEST_SOURCE)]
+            branch, = file["branches"]
+            if (branch["true"], branch["false"]) != (1, int(status == 0)):
+                raise GateError(f"incorrect coverage of selected test branches. See {log}")
+    output = directory / "options"
+    output.mkdir()
+    log = output / "options.log"
+    mapping = output / "rejected.map"
+    for option in ("--list", "--mutate"):
+        command([compiler, "test", COVERAGE_TEST_MANIFEST, option, f"--coverage-map={mapping}"],
+                log, env, expected=2)
+    if mapping.exists() or "coverage requires unmodified test execution" not in log.read_text():
+        raise GateError(f"missing coverage option diagnostic. See {log}")
+    manifest = output / "alias.build"
+    contents = (ROOT / COVERAGE_TEST_MANIFEST).read_bytes()
+    manifest.write_bytes(contents)
+    command([compiler, "test", manifest, f"--coverage-map={manifest}"], log, env, expected=2)
+    if manifest.read_bytes() != contents or "output path matches input" not in log.read_text():
+        raise GateError(f"coverage map overwrote a test build input. See {log}")
+
+
 def native_branch_program(compiler, report, runner, log, env):
     tool = [sys.executable, ROOT / "tools/coverage.py"]
     results = []
@@ -712,6 +767,7 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
         ("coverage-inline-true", 'self->emit("const.more", op->loc, address, 8);',
          'self->emit("const.more", op->loc, address, 0);'),
         ("coverage-source-end", "site->end = end;", "site->end.column = site->loc.column + 1;"),
+        ("coverage-test-worker-path", "coverage.test_profiles = 1;", "coverage.test_profiles = 0;"),
     ])
     for label, old, new in cases:
         branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
@@ -739,6 +795,11 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
             command(native_region_program(compiler, directory, runner, log, env), log, output=result)
             file = json.loads(result.read_text())["files"][str(COVERAGE_REGIONS_SOURCE)]
             killed = file["regions"] != native_regions
+        elif label == "coverage-test-worker-path":
+            ignored = directory / "parent.profile"
+            _, profiles = run_covered_tests(compiler, directory, "riscv64-linux-lp64", runner, log,
+                                             {**env, "CCX_PROFILE_FILE": str(ignored)}, "*uses_*", 0)
+            killed = ignored.is_file() and not profiles
         elif label in ("coverage-pid-template", "coverage-profile-collision"):
             program, mapping = directory / "coverage", directory / "coverage.map"
             command([compiler, "--target=riscv64-linux-lp64", "--emit=exe", f"--coverage-map={mapping}",
@@ -891,6 +952,7 @@ def run(args, report):
     print("Comparing CCX and LLVM branch counts", flush=True)
     native_branches = compare_native_branches(cli, clang, cov, profdata, report / "native-branches", runner, env)
     native_regions = verify_native_regions(cli, report / "native-regions", runner, env)
+    verify_native_test_coverage(cli, report / "native-test-coverage", runner, env)
 
     print("Measuring LLVM line and branch coverage", flush=True)
     coverage(cov, profdata, cli, unit, runtime, report)

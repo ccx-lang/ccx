@@ -1094,9 +1094,19 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     const char start[] = "int __ccx_cov_start(int argc, char **argv) {\n"
                          "    char **environment = argv + argc + 1;\n"
                          "    const char *mode = profile_setting(environment, \"CCX_PROFILE_MODE=\");\n"
-                         "    __ccx_coverage_active_counts = counts;\n"
-                         "    enabled = save_pattern(profile_setting(environment, \"CCX_PROFILE_FILE=\"));\n"
-                         "    if (enabled && mode && mode[0] == 'm' && mode[1] == 'm' &&\n"
+                         "    __ccx_coverage_active_counts = counts;\n";
+    const char user_profile[] = "    enabled = save_pattern(profile_setting(environment, \"CCX_PROFILE_FILE=\"));\n";
+    const char test_profile[] =
+        "    if (argc == 3 && save_pattern(argv[2])) {\n"
+        "        const char suffix[] = \".profile\";\n"
+        "        unsigned length = 0;\n"
+        "        while (saved_pattern[length]) ++length;\n"
+        "        if (length <= path_limit - sizeof suffix) {\n"
+        "            for (unsigned i = 0; i < sizeof suffix; ++i) saved_pattern[length + i] = suffix[i];\n"
+        "            enabled = 1;\n"
+        "        }\n"
+        "    }\n";
+    const char select_mode[] = "    if (enabled && mode && mode[0] == 'm' && mode[1] == 'm' &&\n"
                          "        mode[2] == 'a' && mode[3] == 'p' && !mode[4]) map_profile();\n";
     const char finish[] = "    return status;\n"
                           "}\n";
@@ -1133,6 +1143,11 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         coverage_linux_io(&text);
     text.append(main_decl, abi::strlen(main_decl));
     text.append(start, sizeof start - 1);
+    if (coverage->test_profiles)
+        text.append(test_profile, sizeof test_profile - 1);
+    else
+        text.append(user_profile, sizeof user_profile - 1);
+    text.append(select_mode, sizeof select_mode - 1);
     if (macos)
         text.append("    int registered = register_profile();\n",
                     sizeof "    int registered = register_profile();\n" - 1);
@@ -1564,13 +1579,26 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
 }
 
 /* Compare every requested output with the build inputs before anything is written. */
+static void check_build_output_path(const Manifest *config, const char *manifest, const char *target_path,
+                                    const char *output)
+{
+    unsigned i;
+    int alias = path_alias(output, manifest) || path_alias(output, target_path);
+    for (i = 0; !alias && i < config->module_count; ++i)
+        alias = path_alias(output, config->modules[i].path);
+    for (i = 0; !alias && i < config->source_count; ++i)
+        alias = path_alias(output, config->sources[i]);
+    if (alias)
+        abi::fail((source::Location){manifest, 0, 0}, "output path matches input", output);
+}
+
 static void check_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
                                 const char *output, types::BuildFormat format, const types::BuildOptions *options)
 {
     const char suffix[] = ".deps.h";
     const char *outputs[4];
     char *header = 0;
-    unsigned count = 0, i, j;
+    unsigned count = 0, i;
     outputs[count++] = output;
     if (options->statistics)
         outputs[count++] = options->statistics;
@@ -1582,15 +1610,8 @@ static void check_build_outputs(const Manifest *config, const char *manifest, co
         abi::strcat(header, suffix);
         outputs[count++] = header;
     }
-    for (i = 0; i < count; ++i) {
-        int alias = path_alias(outputs[i], manifest) || path_alias(outputs[i], target_path);
-        for (j = 0; !alias && j < config->module_count; ++j)
-            alias = path_alias(outputs[i], config->modules[j].path);
-        for (j = 0; !alias && j < config->source_count; ++j)
-            alias = path_alias(outputs[i], config->sources[j]);
-        if (alias)
-            abi::fail((source::Location){manifest, 0, 0}, "output path matches input", outputs[i]);
-    }
+    for (i = 0; i < count; ++i)
+        check_build_output_path(config, manifest, target_path, outputs[i]);
     abi::host_resize(header, 0);
 }
 
@@ -3040,7 +3061,9 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     types::ModuleCache cache = {0};
     BuildStats stats = {0};
     types::TestSuite suite = {0};
-    types::ObjectImage objects[2];
+    types::Coverage coverage = {0};
+    types::Coverage *profile = options->coverage_map ? &coverage : 0;
+    types::ObjectImage objects[3];
     types::Parser parser;
     char directory[] = "build/test/run-XXXXXX", program[sizeof directory + sizeof "/suite"];
     char *text = abi::host_read(manifest), *description;
@@ -3056,11 +3079,17 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     target_path = options->target_path ? options->target_path : config.target;
     if (!target_path)
         abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
+    if (profile)
+        check_build_output_path(&config, manifest, target_path, options->coverage_map);
     description = abi::host_read(target_path);
     abi::parser_init(&parser, target_path, description);
     abi::target_parse(target, &parser);
+    if (profile) {
+        abi::coverage_begin(profile, target);
+        coverage.test_profiles = 1;
+    }
     compile_modules(&config, target, module, code, options->list ? 0 : objects, types::BUILD_OBJECT,
-                    0, &cache, &stats, 0, types::OPT_NONE, &suite);
+                    0, &cache, &stats, profile, types::OPT_NONE, &suite);
     if (!suite.count)
         abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", 0);
     if (options->list) {
@@ -3079,7 +3108,15 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
         } else {
             abi::strcpy(program, directory);
             abi::strcat(program, "/suite");
-            link_test_program(program, target, module, code, objects);
+            if (profile) {
+                /* The generated, uninstrumented test harness defines main(int, char **). */
+                coverage.entry_args = 2;
+                coverage_link(program, options->coverage_map, target, module, code, objects, 2, profile);
+                abi::code_reset(code);
+                abi::ir_free_module(module);
+            } else {
+                link_test_program(program, target, module, code, objects);
+            }
             status = run_tests(&suite, options, directory, program, 0, 0, "Result", 0);
             abi::host_resize(objects[0].bytes, 0);
         }

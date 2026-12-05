@@ -68,7 +68,7 @@ static int run_test_command(int argc, char **argv)
 {
     const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
                          "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--timeout-ms=N] "
-                         "[--timeout-multiplier=K] [--jobs=N]";
+                         "[--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE]";
     const source::Location loc = {0};
     types::TestOptions options = {0};
     int i, timeout_seen = 0, score_seen = 0, multiplier_seen = 0;
@@ -106,6 +106,8 @@ static int run_test_command(int argc, char **argv)
             options.target_path = arg + 14;
         } else if (!options.runner && !abi::strncmp(arg, "--runner=", 9) && arg[9]) {
             options.runner = arg + 9;
+        } else if (!options.coverage_map && !abi::strncmp(arg, "--coverage-map=", 15) && arg[15]) {
+            options.coverage_map = arg + 15;
         } else if (!timeout_seen && !abi::strncmp(arg, "--timeout-ms=", 13) && arg[13]) {
             types::Parser parser;
             abi::parser_init(&parser, "<test timeout>", arg + 13);
@@ -130,6 +132,8 @@ static int run_test_command(int argc, char **argv)
             abi::fail(loc, "unsupported or duplicate test option", arg);
         }
     }
+    if (options.coverage_map && (options.list || options.mutate))
+        abi::fail(loc, "coverage requires unmodified test execution", 0);
     if ((score_seen || multiplier_seen || options.batch_size) && (!options.mutate || options.list))
         abi::fail(loc, "mutation controls require --mutate execution", 0);
     /* By default each available processor runs one test process. */

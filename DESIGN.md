@@ -262,7 +262,7 @@ python3 tools/coverage.py build/example.map build/profiles/example-*.profile --f
 
 覆盖率构建使用整次构建分配的计数器编号，关闭模块缓存。计数递增使用普通内存读写。映射中的分支若被并发更新，或者进程在一次分支更新途中被终止，推导出的假边次数可能偏高或偏低。若映射文件的真边次数超过记录的总次数，报告逐份保留真边，将该分支的假边计为零，再与其他文件合并。默认模式的文件若出现同样的不一致，报告会拒绝该文件。覆盖率指标的分母按上述 CCX 插桩规则计算。
 
-用支持 `CCX_PROFILE_FILE` 的静态种子执行 `make coverage-native`，可重建带插桩的 CCX，并用它执行 `tests/check.sh`。例如在 AArch64 Linux 上运行以下命令。可通过 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定运行器。跨容器运行器须转发 `CCX_PROFILE_FILE` 并让目标程序能写入宿主报告目录。种子需要模拟时用 `COVERAGE_SEED_RUNNER` 指定对应的执行程序。
+用与当前源码兼容的静态种子执行 `make coverage-native`。流程先冷构建当前 CCX，再由它生成带插桩的编译器，使覆盖率映射和计数使用当前版本。随后执行编码和编译回归、两种 Mach-O 回归、ELF 对象互操作、优化回归与原生单测和变异回归。各脚本按宿主和运行器选择可执行的产物。自测使用映射模式，以记录终止测试驱动的回归用例。可通过 `QEMU_RISCV64`、`QEMU_AARCH64` 或 `QEMU_X86_64` 指定运行器。跨容器运行器须转发 `CCX_PROFILE_FILE` 与 `CCX_PROFILE_MODE` 并让目标程序能写入宿主报告目录。完整流程应在目标环境运行，使测试脚本、编译器和测试子进程共享进程号空间。由外部运行器启动带插桩编译器时，流程跳过依赖这一条件的原生测试脚本。种子需要模拟时用 `COVERAGE_SEED_RUNNER` 指定对应的执行程序。
 
 ```sh
 make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp64
@@ -270,7 +270,14 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 
 在 macOS 上用 `COVERAGE_TARGET=aarch64-macos-lp64` 或 `COVERAGE_TARGET=x86-64-macos-lp64` 选择架构。Apple Silicon 可经 Rosetta 执行后一种目标。
 
-`make coverage-native` 打印报告目录。原始计数位于该目录的 `profiles/run.*/*.profile`，汇总位于 `coverage.json`。用 `COVERAGE_MIN_LINES` 和 `COVERAGE_MIN_BRANCHES` 设置独立阈值。这条构建、运行和报告路径使用 CCX 静态种子、目标运行环境与项目的 Python 报告工具。[报告工具](tools/coverage.py) · [自测驱动](tools/coverage_check.sh)
+用 `ccx test MANIFEST --coverage-map=FILE` 记录普通测试运行中的模块代码。测试驱动为每个工作进程在 `Tests:` 所打印的目录写出独立的 `result-*.profile`。即使多个容器的进程号相同，结果路径也各自独立。该选项用于执行未变异的测试，可与 `--filter`、`--jobs` 及 `--runner` 组合。
+
+```sh
+./ccx test tests/native/bytes.build --coverage-map=build/bytes.map
+python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile --format text
+```
+
+`make coverage-native` 打印报告目录。`profiles/run.*` 下的每次编译器调用各有一份 `arguments` 记录和计数文件，汇总位于 `coverage.json`。用 `COVERAGE_MIN_LINES` 和 `COVERAGE_MIN_BRANCHES` 设置独立阈值。这条构建、运行和报告路径使用 CCX 静态种子、目标运行环境与项目的 Python 报告工具。[报告工具](tools/coverage.py) · [自测驱动](tools/coverage_check.sh)
 
 ### 与 llvm-cov 的差距
 
@@ -290,7 +297,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 - 首次对拍时，每个插桩点调用一次计数函数，开销约为 3.7 倍。现已将计数更新内联，并以求值次数和真边次数推导普通分支的假边。
 - 行的分母只含语句起始行，比 LLVM 少约 21%。续行、花括号、不带初始化的声明、`case` 标号和 `for` 头部各行不计入。报告按行合并同一行的多个插桩点并丢弃列号，因此部分执行的行显示为已覆盖。循环首行的计数是进入次数，不是迭代次数。
 - 首次对拍时，短路运算只记录左操作数，常量的不可达边仍计入分母，`switch` 的假边取决于后端比较顺序。上述分支语义已修正。少数纯地址表达式和嵌套常量三元仍按保守方式统计。开发门禁用同一份用例逐项比较 CCX 与 LLVM 的分支位置、真假计数和覆盖分母。[Clang 源码覆盖率](https://releases.llvm.org/20.1.0/tools/clang/docs/SourceBasedCodeCoverage.html)
-- 原生报告现支持函数与区间覆盖、文本汇总、带注解的源码和 lcov 导出。HTML 可由 lcov 产物生成。尚缺 MC/DC 与原子计数，且尚未接入 `ccx test`。`make coverage-native` 只运行 `check.sh`，因此 `optimize.ccx` 和 `mutate.ccx` 几乎未被度量。
+- 原生报告现支持函数与区间覆盖、文本汇总、带注解的源码和 lcov 导出。HTML 可由 lcov 产物生成。尚缺 MC/DC 与原子计数。原生编译器自测已运行优化和变异回归，测试子进程也可单独生成对应测试套件的计数报告。
 
 整改项见 [待办清单](TODO.md#原生覆盖率)。
 
