@@ -567,6 +567,19 @@ extern "C" int host_start_test(char **arguments, char **environment, unsigned ti
     return -1;
 }
 
+/* The caller still collects this handle with host_wait_test so the slot and files are released. */
+extern "C" void host_cancel_test(int handle)
+{
+    TestProcess *test;
+    if (handle < 0 || handle >= TEST_SLOTS)
+        return;
+    test = &tests[handle];
+    if (test->state != TEST_FREE) {
+        syscall3(linux::SYS_KILL, -test->pid, SIGNAL_KILL, 0);
+        test->state = TEST_KILLED;
+    }
+}
+
 /* Returns 1 once TEST has ended. At its time limit the whole process group is asked to stop and
    given a short grace period, then what remains is killed. Reaping by group also collects
    orphaned descendants when this process is their reaper. */

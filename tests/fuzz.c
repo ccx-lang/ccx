@@ -64,6 +64,11 @@ int host_start_test(char **arguments, char **environment, unsigned timeout_ms, c
     abort();
 }
 
+void host_cancel_test(int handle)
+{
+    (void)handle;
+}
+
 int host_wait_test(int *status)
 {
     (void)status;

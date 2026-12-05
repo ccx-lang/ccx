@@ -15,6 +15,10 @@ static int same(int a) { return a && a; }
 static int right_effect(int a) { return a && observe(a); }
 static int neutral(int a) { return a && 1; }
 static void discarded(int a) { a && observe(a); }
+static int absorb_and(int a) { return observe(a) && 0; }
+static int absorb_or(int a) { return observe(a) || 1; }
+static int short_and(int a) { return 0 && observe(a); }
+static int short_or(int a) { return 1 || observe(a); }
 
 #test
 #mutate[both, logical]
@@ -24,6 +28,10 @@ static void discarded(int a) { a && observe(a); }
 #mutate[right_effect, logical]
 #mutate[neutral, logical]
 #mutate[discarded, logical]
+#mutate[absorb_and, logical]
+#mutate[absorb_or, logical]
+#mutate[short_and, logical]
+#mutate[short_or, logical]
 void combines_conditions(void)
 {
     assert(!both(0, 1));
@@ -50,14 +58,20 @@ void combines_conditions(void)
     assert(visits == 7);
     discarded(1);
     assert(visits == 8);
+    assert(!absorb_and(1));
+    assert(absorb_or(0));
+    assert(!short_and(1));
+    assert(short_or(0));
+    assert(visits == 10);
 }
 
 static int stops_at_one(int end)
 {
     int total = 0;
     for (int i = 0; i < end; ++i) {
-        if (i == 1)
+        if (i == 1) {
             break;
+        }
         total += i + 1;
     }
     return total;
@@ -111,7 +125,7 @@ void jumps_in_loops(void)
     assert(stops_at_one(4) == 1);
     assert(counts_second(4) == 1);
     assert(switch_continue() == 1);
-    /* Deleting the final continue of the body reaches the loop header anyway. */
+    /* The final continue reaches the same header as its fallthrough. */
     assert(tail_continue(4) == 4);
 }
 

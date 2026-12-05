@@ -373,6 +373,15 @@ static int escape_after_break(const types::Function *fn, const types::Operation 
     return 0;
 }
 
+/* A fallthrough block that immediately takes the original edge has the same effect. */
+static int repeats_loop_jump(const types::Function *fn, const types::Operation *jump)
+{
+    const types::Block *block = &fn->block[jump->source_fallthrough - 1];
+    const types::Operation *last = &fn->op[block->first];
+    return block->end == block->first + 1 && last->kind == types::BR && !last->edges[0].argc &&
+           !abi::strcmp(last->edges[0].label, jump->edges[0].label);
+}
+
 /* Recognize an if whose true arm contains only a loop jump to be removed. */
 static const types::Operation *direct_loop_jump(const types::Function *fn, const types::Operation *condition)
 {
@@ -392,6 +401,18 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
         !jump->source_fallthrough || abi::strcmp(fn->block[jump->source_fallthrough - 1].name, condition->edges[1].label))
         return 0;
     return jump;
+}
+
+/* A literal whose evaluation emits only the truth comparison and jump has no side effects.
+   Replacing its result can duplicate the swap, which moves its evaluation to the opposite edge. */
+static int pure_logical_literal(const types::Function *fn, const types::Operation *left, int disjunction,
+                                const types::Operation *right, types::int64_t *value)
+{
+    const types::Operation *truth = defining(fn, &right->edges[0].args[0]);
+    int evaluated = abi::ir_block(fn, left->edges[disjunction].label);
+    return evaluated >= 0 && truth && truth == &fn->op[fn->block[evaluated].first] && truth + 1 == right &&
+           truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") && is_literal(&truth->args[1], 0) &&
+           literal_operand(fn, &truth->args[0], value);
 }
 
 /* Binary operator replacements; an operation may match several entries. */
@@ -824,8 +845,8 @@ impl Scan {
             unsigned groups = types::MUT_CONDITION;
             if (jump) {
                 unsigned fallthrough = jump->source_fallthrough - 1;
-                if (jump->source_operation == types::SOURCE_BREAK &&
-                    !escape_after_break(self->fn, jump, fallthrough))
+                if (repeats_loop_jump(self->fn, jump) ||
+                    (jump->source_operation == types::SOURCE_BREAK && !escape_after_break(self->fn, jump, fallthrough)))
                     return;
                 /* Associate the single candidate with tests that selected either group. */
                 groups |= types::MUT_LOOP_JUMP;
@@ -890,26 +911,32 @@ impl Scan {
         const types::Edge *edge;
         const char *name;
         int disjunction;
-        if (!(self->groups & types::MUT_LOGICAL) || !op->source_target)
+        if (!(self->groups & types::MUT_LOGICAL) || !op->source_target || !op->source_condition)
             return;
         shortcut = &self->fn->block[op->source_target - 1];
         edge = &self->fn->op[shortcut->first].edges[0];
         disjunction = edge->args[0].integer != 0;
         name = disjunction ? "||" : "&&";
         if (op->kind == types::BR) {
+            const types::Operation *left = &self->fn->op[op->source_condition - 1];
             const types::Value *value = &op->edges[0].args[0];
             const types::Operation *truth = defining(self->fn, value);
+            types::int64_t literal;
             int join = abi::ir_block(self->fn, edge->label);
-            if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0))
+            if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0) ||
+                (literal_operand(self->fn, &left->args[0], &literal) && (literal != 0) == disjunction) ||
+                pure_logical_literal(self->fn, left, disjunction, op, &literal))
                 return;
-            /* Lowering compares the right operand with zero even if that operand is literal. */
             if (!is_literal(value, !disjunction) &&
                 !(truth && truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") &&
-                  !truth->args[0].name[0] && is_literal(&truth->args[1], 0) &&
-                  (truth->args[0].integer != 0) != disjunction))
+                  is_literal(&truth->args[1], 0) && literal_operand(self->fn, &truth->args[0], &literal) &&
+                  (literal != 0) != disjunction))
                 self->offer(types::MUT_LOGICAL, MUTATE_EDGE_VALUE, 0, !disjunction, "", name, "ignore right");
         } else {
-            if (op->args[0].name[0] || (op->args[0].integer != 0) == disjunction)
+            const types::Operation *right = &self->fn->op[op->source_condition - 1];
+            types::int64_t literal;
+            if (!literal_operand(self->fn, &op->args[0], &literal) &&
+                !(pure_logical_literal(self->fn, op, disjunction, right, &literal) && (literal != 0) == disjunction))
                 self->offer(types::MUT_LOGICAL, MUTATE_OPERAND, 0, !disjunction, "", name, "ignore left");
             /* The mutant bypasses the original shortcut block and supplies its new argument itself. */
             self->offer(types::MUT_LOGICAL, MUTATE_LOGICAL, (unsigned)disjunction, !disjunction, edge->label,
@@ -928,8 +955,9 @@ impl Scan {
             self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_target - 1].name,
                         name, breaks ? "continue" : "break");
         if (op->source_fallthrough && !self->fn->block[op->source_fallthrough - 1].argc &&
-            (!(self->groups & types::MUT_CONDITION) || !self->operation ||
-             direct_loop_jump(self->fn, op - 1) != op || is_literal(&(op - 1)->args[0], 0)) &&
+            !repeats_loop_jump(self->fn, op) &&
+            (!(self->groups & types::MUT_CONDITION) || !op->source_condition ||
+             is_literal(&self->fn->op[op->source_condition - 1].args[0], 0)) &&
             (!breaks || escape_after_break(self->fn, op, op->source_fallthrough - 1)))
             self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_fallthrough - 1].name,
                         name, "fall through");

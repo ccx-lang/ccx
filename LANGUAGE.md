@@ -379,9 +379,9 @@ void rejects_unterminated_comment(void) {
 
 这些变异在结果行中写作 `lt.s -> swap operands`、`mul.wrap.i32 -> div.s.i32`、`and.i32 -> xor.i32`、`lt.s -> negate`、`&& -> negate`、`lt.s -> left + 1`、`eq -> right - 1` 和 `subscript -> index + 1`。`left` 和 `right` 指降低后的操作数，`a > b` 的 `lt` 是 `b < a`。`&&` 和 `||` 的取反报告在运算符的位置。
 
-`logical` 的 `ignore left` 保留左操作数的求值和副作用，并让右操作数始终求值。`ignore right` 沿用原短路条件，右侧执行时保留求值和副作用，再让汇合块收到 `&&` 的真值 1 或 `||` 的假值 0。已是相应值的字面量和未使用的逻辑结果跳过。互换 `&&` 与 `||` 同时改变短路条件和短路结果，用同一变异编号控制，与 `branch` 的单纯交换后继是两种变异。
+`logical` 的 `ignore left` 保留左操作数的求值和副作用，并让右操作数始终求值。`ignore right` 沿用原短路条件，右侧执行时保留求值和副作用，再让汇合块收到 `&&` 的真值 1 或 `||` 的假值 0。吸收字面量让忽略操作数与短路互换等价时，只生成短路互换。忽略右操作数也跳过中性字面量和未使用的逻辑结果。互换 `&&` 与 `||` 同时改变短路条件和短路结果，用同一变异编号控制，与 `branch` 的单纯交换后继是两种变异。
 
-`loop_jump` 在两个目标均存在且无需块参数时互换循环的 `break` 与 `continue`。无 `else` 的 `if` 分支在入口块以该跳转结尾时，还可生成 `fall through`，执行 `if` 后面的代码。将 `continue` 替换为 `break` 时采用源码位置最近的循环或 `switch` 出口。`switch` 自身的 `break` 跳过。对 `if (c) break;` 这类只有跳转的分支，若也选择 `condition`，将落空与 `always false` 合并为一个候选。删除最后一条可达退出路径的 `break` 变异跳过。
+`loop_jump` 在两个目标均存在且无需块参数时互换循环的 `break` 与 `continue`。无 `else` 的 `if` 分支在入口块以该跳转结尾时，还可生成 `fall through`，执行 `if` 后面的代码。将 `continue` 替换为 `break` 时采用源码位置最近的循环或 `switch` 出口。`switch` 自身的 `break` 跳过。对 `if (c) break;` 这类只有跳转的分支，若也选择 `condition`，将落空与 `always false` 合并为一个候选。删除最后一条可达退出路径的 `break` 或直接落到原跳转目标的 `continue` 变异跳过。
 
 `string` 只选中 IR 中直接取字符串字面量地址的位置。数组的逐字节初始化和静态重定位沿用原字符串。每批至多创建两个内部只读对象，补零到各自替换的最长字面量长度。与替换相同的字面量跳过。字符串地址只被直接传给 `fail` 的第二或第三个实参时也跳过。日志把字符串变异写作 `string -> empty string` 和 `string -> other string`，报告字面量的位置。
 

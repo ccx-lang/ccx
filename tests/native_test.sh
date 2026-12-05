@@ -234,16 +234,27 @@ esac
 # Each logical replacement has one ID even when the replacement changes the shortcut's value.
 result=$(run_tests tests/native/operators_batch3.build --mutate)
 expect_text "Mutation binaries: 1"
-expect_text "Mutation score: 76% (30 killed, 9 survived, 0 uncovered, 0 errors)"
+expect_text "Mutation score: 80% (34 killed, 8 survived, 0 uncovered, 0 errors)"
 expect_rows '::both && -> ignore left by ' '::both && -> \|\| by ' '::both && -> ignore right by ' \
     '::either \|\| -> ignore left by ' '::either \|\| -> && by ' '::either \|\| -> ignore right by ' \
     '::same cbr -> swap successors by ' '::stops_at_one break -> continue by ' \
     '::stops_at_one if -> always false by ' '::switch_continue continue -> break by ' '::counts_second continue -> break by ' \
-    '::counts_second continue -> fall through by ' '::word string -> empty string by ' \
+    '::counts_second continue -> fall through by ' '::absorb_and && -> \|\| by ' \
+    '::absorb_or \|\| -> && by ' '::short_and && -> \|\| by ' '::short_or \|\| -> && by ' \
+    '::word string -> empty string by ' \
     '::word string -> other string by '
 reject_text "neutral && -> ignore right"
 reject_text "discarded && -> ignore right"
 reject_text "stops_at_one break -> fall through"
+reject_text "tail_continue continue -> fall through"
+reject_text "absorb_and && -> ignore right"
+reject_text "absorb_or || -> ignore right"
+reject_text "short_and && -> ignore left"
+reject_text "short_or || -> ignore left"
+reject_text "short_and && -> ignore right"
+reject_text "short_or || -> ignore right"
+reject_text "absorb_and && -> ignore left"
+reject_text "absorb_or || -> ignore left"
 reject_text "blank string -> empty string"
 reject_text "already_other string -> other string"
 survived=$(printf '%s\n' "$result" | sed -n 's/^SURVIVED [0-9]* [^ ]* tests\.operators_batch3:://p')
@@ -253,12 +264,11 @@ same && -> ignore right
 right_effect && -> ignore left
 right_effect && -> ignore right
 stops_at_one loop -> always true
-tail_continue continue -> fall through
 tail string -> empty string
 tail string -> other string" ] || fail "batch 3 operator survivors"
 batch3_rows=$(mutation_rows "$result")
 result=$(run_tests tests/native/operators_batch3.build --mutate --mutation-batch-size=8)
-expect_text "Mutation binaries: 5"
+expect_text "Mutation binaries: 6"
 [ "$(mutation_rows "$result")" = "$batch3_rows" ] || fail "split batch 3 mutation rows"
 
 # A test filter selects which tests run; mutant IDs and rows stay the same.
@@ -282,7 +292,15 @@ for manifest in tests/native/*.build; do
     esac
     whole=$(run_tests "$manifest" --mutate || true)
     split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
-    if [ "$(mutation_rows "$whole")" != "$(mutation_rows "$split")" ]; then
+    whole_rows=$(mutation_rows "$whole")
+    split_rows=$(mutation_rows "$split")
+    # One data mutant computes an invalid pointer. It can assert or fault on the same test.
+    if [ "$manifest" = tests/native/data.build ]; then
+        reason='s/(code_data sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.data::aligns_objects) \(.*\)$/\1/'
+        whole_rows=$(printf '%s\n' "$whole_rows" | sed -E "$reason")
+        split_rows=$(printf '%s\n' "$split_rows" | sed -E "$reason")
+    fi
+    if [ "$whole_rows" != "$split_rows" ]; then
         printf 'batch split changed %s:\n%s\n%s\n' "$manifest" "$whole" "$split" >&2
         exit 1
     fi
@@ -790,6 +808,92 @@ os.execvp(sys.argv[1], sys.argv[1:])
         [ "$(grep -c '' "$work/pid")" -eq 2 ] || fail "the looping tests did not both start"
         sleep 1
         reject_survivors "a test outlived the driver after SIG$signal"
+    done
+
+    # Test 1 starts ahead for mutant 2 and loops. The faster test detects mutant 1, takes
+    # priority for mutant 2, and cancels the loop when it decides mutant 2.
+    cat > "$work/speculation.ccx" <<'SOURCE'
+module tests.speculation;
+static int chosen(void) { return 7; }
+#test
+#mutate[chosen, return]
+void may_loop(void)
+{
+    if (chosen() == 1)
+        for (;;) {}
+}
+#test
+#mutate[chosen, return]
+void catches_both(void) { assert(chosen() == 7); }
+SOURCE
+    cat > "$work/speculation.build" <<MANIFEST
+module tests.speculation $work/speculation.ccx
+test tests.speculation
+MANIFEST
+    cat > "$work/speculation-runner.sh" <<'SCRIPT'
+#!/bin/sh
+case ${2:-}:${3:-} in
+    1:1)
+        if [ -z "${CCX_TEST_PID:-}" ]; then
+            exec "$@"
+        fi
+        tries=0
+        while [ ! -s "$CCX_TEST_PID" ] && [ "$tries" -lt 250 ]; do
+            sleep 0.02
+            tries=$((tries + 1))
+        done
+        test -s "$CCX_TEST_PID" || exit 1
+        ;;
+    1:2)
+        trap 'echo timed-out > "$CCX_TEST_PID.term"' TERM
+        "$@" &
+        echo $! > "$CCX_TEST_PID"
+        wait
+        exit $?
+        ;;
+esac
+exec "$@"
+SCRIPT
+    chmod +x "$work/speculation-runner.sh"
+    expect_run 0 "$work/speculation.build" --mutate --jobs=1 --timeout-ms=8000 --timeout-multiplier=0 \
+        --runner="$work/speculation-runner.sh"
+    serial_rows=$(mutation_rows "$result")
+    serial_report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    rm -f "$work/pid"
+    result=$(CCX_TEST_PID=$work/pid "$ccx" test "$work/speculation.build" --target-file="$target" \
+        --mutate --jobs=2 --timeout-ms=8000 --timeout-multiplier=0 --runner="$work/speculation-runner.sh")
+    [ "$serial_rows" = "$(mutation_rows "$result")" ] || fail "speculative cancellation changed verdicts"
+    report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    [ "$(untimed "$serial_report/mutation.log")" = "$(untimed "$report/mutation.log")" ] ||
+        fail "speculative cancellation changed the mutation log"
+    [ -s "$work/pid" ] && [ ! -e "$work/pid.term" ] || fail "speculative run did not start or ran to its timeout"
+    sleep 0.1
+    reject_survivors "a cancelled speculative run survived"
+
+    # Prevent the linker from publishing the next executable. Preserve the completed batch.
+    cat > "$work/batch-output-runner.sh" <<'SCRIPT'
+#!/bin/sh
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        */batch-1/suite) mkdir -p "${1%/batch-1/suite}/batch-2/suite" ;;
+    esac
+fi
+exec "$@"
+SCRIPT
+    chmod +x "$work/batch-output-runner.sh"
+    for jobs in 1 4; do
+        expect_run 2 "$work/speculation.build" --mutate --jobs="$jobs" --mutation-batch-size=1 \
+            --runner="$work/batch-output-runner.sh"
+        expect_rows '::chosen ret -> ret 0 by tests.speculation::catches_both'
+        reject_text "ret -> ret 1 by"
+        report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+        grep -Fq 'chosen ret -> ret 0 by tests.speculation::catches_both' "$report/mutation.log" ||
+            fail "batch 1 results were missing after a later link failure"
+        if [ "$jobs" -eq 1 ]; then
+            serial_rows=$(mutation_rows "$result")
+        else
+            [ "$serial_rows" = "$(mutation_rows "$result")" ] || fail "link failure changed completed verdicts"
+        fi
     done
 
     # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash. The

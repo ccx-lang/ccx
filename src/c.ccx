@@ -2585,7 +2585,8 @@ static Expr binary_expr(Frontend *c, int minimum)
             int effects = coverage_effect(c, left);
             c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc,
                       types::SOURCE_LOGICAL, left_start, left_end);
-            c->fn->op[c->fn->operations - 1].source_target = shortcut + 1;
+            unsigned left_branch = c->fn->operations - 1;
+            c->fn->op[left_branch].source_target = shortcut + 1;
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
             /* The value of && or || is the parameter of the join block that this jump targets. */
@@ -2602,8 +2603,11 @@ static Expr binary_expr(Frontend *c, int minimum)
             }
             right = compute(c, types::COMPARE, "ne", right.type, right_value, integer(loc, 0), loc);
             jump_value(c, join, right.value, loc);
-            c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL_RIGHT;
-            c->fn->op[c->fn->operations - 1].source_target = shortcut + 1;
+            unsigned right_jump = c->fn->operations - 1;
+            c->fn->op[right_jump].source_operation = types::SOURCE_LOGICAL_RIGHT;
+            c->fn->op[right_jump].source_target = shortcut + 1;
+            c->fn->op[right_jump].source_condition = left_branch + 1;
+            c->fn->op[left_branch].source_condition = right_jump + 1;
             left = merge(c, join, scalar(c, C_INT), loc);
             left.coverage_form = COVERAGE_LOGIC | truth | effects;
         } else {
@@ -3516,7 +3520,7 @@ static void statement_body(Frontend *c)
         switch_label(c, loc);
     } else if (abi::take(p, "if")) {
         Expr test;
-        unsigned yes, no, join;
+        unsigned yes, no, join, condition;
         int live;
         abi::expect(p, "(");
         source::Location condition_start = p->loc;
@@ -3526,6 +3530,7 @@ static void statement_body(Frontend *c)
         yes = c->new_block(loc);
         no = c->new_block(loc);
         c->branch(test, yes, no, loc, types::SOURCE_IF, condition_start, condition_end);
+        condition = c->fn->operations;
         c->enter_block(yes);
         statement(c);
         if (abi::take(p, "else")) {
@@ -3546,8 +3551,11 @@ static void statement_body(Frontend *c)
                 c->jump(no, loc);
             } else if (arm->end > arm->first) {
                 types::Operation *last = &c->fn->op[arm->end - 1];
-                if (last->source_operation == types::SOURCE_BREAK || last->source_operation == types::SOURCE_CONTINUE)
+                if (last->source_operation == types::SOURCE_BREAK || last->source_operation == types::SOURCE_CONTINUE) {
                     last->source_fallthrough = no + 1;
+                    if (arm->end == arm->first + 1)
+                        last->source_condition = condition;
+                }
             }
             c->enter_block(no);
         }
