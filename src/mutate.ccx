@@ -339,6 +339,61 @@ static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
     }
 }
 
+/* A break replacement must leave some route to the original exit or a terminating operation.
+   Returning to the edited jump just repeats the search from the replacement destination. */
+static int escape_after_break(const types::Function *fn, const types::Operation *jump, unsigned destination)
+{
+    int exit = abi::ir_block(fn, jump->edges[0].label);
+    unsigned char seen[types::MAX_BLOCKS] = {0};
+    unsigned pending[types::MAX_BLOCKS], count = 1;
+    pending[0] = destination;
+    seen[destination] = 1;
+    while (count) {
+        unsigned block = pending[--count], first = 0, end, edge;
+        const types::Block *body = &fn->block[block];
+        const types::Operation *last = &fn->op[body->end - 1];
+        types::int64_t condition;
+        if ((int)block == exit || last->kind == types::RET || last->kind == types::UNREACHABLE)
+            return 1;
+        if (last == jump)
+            continue;
+        end = last->kind == types::CBR ? 2 : 1;
+        if (end == 2 && literal_operand(fn, &last->args[0], &condition)) {
+            first = !condition;
+            end = first + 1;
+        }
+        for (edge = first; edge < end; ++edge) {
+            int next = abi::ir_block(fn, last->edges[edge].label);
+            if (next >= 0 && !seen[next]) {
+                seen[next] = 1;
+                pending[count++] = (unsigned)next;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Recognize an if whose true arm contains only a loop jump to be removed. */
+static const types::Operation *direct_loop_jump(const types::Function *fn, const types::Operation *condition)
+{
+    int yes;
+    const types::Block *arm;
+    const types::Operation *jump;
+    if (condition->kind != types::CBR || condition->source_operation != types::SOURCE_IF)
+        return 0;
+    yes = abi::ir_block(fn, condition->edges[0].label);
+    if (yes < 0)
+        return 0;
+    arm = &fn->block[yes];
+    if (arm->end != arm->first + 1)
+        return 0;
+    jump = &fn->op[arm->first];
+    if ((jump->source_operation != types::SOURCE_BREAK && jump->source_operation != types::SOURCE_CONTINUE) ||
+        !jump->source_fallthrough || abi::strcmp(fn->block[jump->source_fallthrough - 1].name, condition->edges[1].label))
+        return 0;
+    return jump;
+}
+
 /* Binary operator replacements; an operation may match several entries. */
 static const struct {
     const char *before, *after;
@@ -759,12 +814,24 @@ impl Scan {
             self->offer(types::MUT_CASE, MUTATE_OPERAND, 0, 0, "", before, "never matches");
             return;
         }
-        if (source != types::SOURCE_IF && source != types::SOURCE_LOOP && source != types::SOURCE_CONDITIONAL)
+        if (!(self->groups & types::MUT_CONDITION) ||
+            (source != types::SOURCE_IF && source != types::SOURCE_LOOP && source != types::SOURCE_CONDITIONAL))
             return;
         if (!literal_test || !op->args[0].integer)
             self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 1, "", construct, "always true");
-        if (!literal_test || op->args[0].integer)
-            self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 0, "", construct, "always false");
+        if (!literal_test || op->args[0].integer) {
+            const types::Operation *jump = direct_loop_jump(self->fn, op);
+            unsigned groups = types::MUT_CONDITION;
+            if (jump) {
+                unsigned fallthrough = jump->source_fallthrough - 1;
+                if (jump->source_operation == types::SOURCE_BREAK &&
+                    !escape_after_break(self->fn, jump, fallthrough))
+                    return;
+                /* Associate the single candidate with tests that selected either group. */
+                groups |= types::MUT_LOOP_JUMP;
+            }
+            self->offer(groups, MUTATE_OPERAND, 0, 0, "", construct, "always false");
+        }
     }
 
     /*
@@ -832,6 +899,9 @@ impl Scan {
         if (op->kind == types::BR) {
             const types::Value *value = &op->edges[0].args[0];
             const types::Operation *truth = defining(self->fn, value);
+            int join = abi::ir_block(self->fn, edge->label);
+            if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0))
+                return;
             /* Lowering compares the right operand with zero even if that operand is literal. */
             if (!is_literal(value, !disjunction) &&
                 !(truth && truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") &&
@@ -853,10 +923,14 @@ impl Scan {
         const char *name = breaks ? "break" : "continue";
         if (!(self->groups & types::MUT_LOOP_JUMP) || op->edges[0].argc)
             return;
-        if (op->source_target && !self->fn->block[op->source_target - 1].argc)
+        if (op->source_target && !self->fn->block[op->source_target - 1].argc &&
+            (!breaks || escape_after_break(self->fn, op, op->source_target - 1)))
             self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_target - 1].name,
                         name, breaks ? "continue" : "break");
-        if (op->source_fallthrough && !self->fn->block[op->source_fallthrough - 1].argc)
+        if (op->source_fallthrough && !self->fn->block[op->source_fallthrough - 1].argc &&
+            (!(self->groups & types::MUT_CONDITION) || !self->operation ||
+             direct_loop_jump(self->fn, op - 1) != op || is_literal(&(op - 1)->args[0], 0)) &&
+            (!breaks || escape_after_break(self->fn, op, op->source_fallthrough - 1)))
             self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_fallthrough - 1].name,
                         name, "fall through");
     }

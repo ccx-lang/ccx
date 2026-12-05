@@ -14,6 +14,7 @@ static int nested(int a, int b, int c) { return a && (b || c); }
 static int same(int a) { return a && a; }
 static int right_effect(int a) { return a && observe(a); }
 static int neutral(int a) { return a && 1; }
+static void discarded(int a) { a && observe(a); }
 
 #test
 #mutate[both, logical]
@@ -22,6 +23,7 @@ static int neutral(int a) { return a && 1; }
 #mutate[same, logical, branch]
 #mutate[right_effect, logical]
 #mutate[neutral, logical]
+#mutate[discarded, logical]
 void combines_conditions(void)
 {
     assert(!both(0, 1));
@@ -44,6 +46,10 @@ void combines_conditions(void)
     assert(visits == 7);
     /* Replacing an already neutral literal on the right adds no candidate. */
     assert(!neutral(0));
+    discarded(0);
+    assert(visits == 7);
+    discarded(1);
+    assert(visits == 8);
 }
 
 static int stops_at_one(int end)
@@ -80,14 +86,31 @@ static int tail_continue(int end)
     return i;
 }
 
+static int switch_continue(void)
+{
+    int n = 0, total = 0;
+    while (n < 2) {
+        ++n;
+        switch (n) {
+        case 1:
+            continue;
+        }
+        ++total;
+    }
+    /* A jump out of the loop also returns 1. A break out of the switch returns 2. */
+    return total + 2 - n;
+}
+
 #test
-#mutate[stops_at_one, loop_jump]
+#mutate[stops_at_one, loop_jump, condition]
 #mutate[counts_second, loop_jump]
 #mutate[tail_continue, loop_jump]
+#mutate[switch_continue, loop_jump]
 void jumps_in_loops(void)
 {
     assert(stops_at_one(4) == 1);
     assert(counts_second(4) == 1);
+    assert(switch_continue() == 1);
     /* Deleting the final continue of the body reaches the loop header anyway. */
     assert(tail_continue(4) == 4);
 }

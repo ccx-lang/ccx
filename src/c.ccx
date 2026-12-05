@@ -3587,8 +3587,13 @@ static void statement_body(Frontend *c)
             abi::fail(loc, "continue outside a loop", 0);
         op = c->jump(c->loop->repeat, loc);
         op->source_operation = types::SOURCE_CONTINUE;
-        op->source_target = c->loop->continue_site;
-        c->loop->continue_site = c->fn->operations;
+        if (c->break_target == &c->loop->done) {
+            op->source_target = c->loop->continue_site;
+            c->loop->continue_site = c->fn->operations;
+        } else {
+            /* A break here would leave the innermost switch. */
+            op->source_target = (unsigned)*c->break_target + 1;
+        }
     } else if (!abi::take(p, ";")) {
         Expr value = expression(c);
         discard(c, value, loc);

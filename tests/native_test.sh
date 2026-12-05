@@ -234,14 +234,16 @@ esac
 # Each logical replacement has one ID even when the replacement changes the shortcut's value.
 result=$(run_tests tests/native/operators_batch3.build --mutate)
 expect_text "Mutation binaries: 1"
-expect_text "Mutation score: 75% (25 killed, 8 survived, 0 uncovered, 0 errors)"
+expect_text "Mutation score: 76% (30 killed, 9 survived, 0 uncovered, 0 errors)"
 expect_rows '::both && -> ignore left by ' '::both && -> \|\| by ' '::both && -> ignore right by ' \
     '::either \|\| -> ignore left by ' '::either \|\| -> && by ' '::either \|\| -> ignore right by ' \
     '::same cbr -> swap successors by ' '::stops_at_one break -> continue by ' \
-    '::stops_at_one break -> fall through by ' '::counts_second continue -> break by ' \
+    '::stops_at_one if -> always false by ' '::switch_continue continue -> break by ' '::counts_second continue -> break by ' \
     '::counts_second continue -> fall through by ' '::word string -> empty string by ' \
     '::word string -> other string by '
 reject_text "neutral && -> ignore right"
+reject_text "discarded && -> ignore right"
+reject_text "stops_at_one break -> fall through"
 reject_text "blank string -> empty string"
 reject_text "already_other string -> other string"
 survived=$(printf '%s\n' "$result" | sed -n 's/^SURVIVED [0-9]* [^ ]* tests\.operators_batch3:://p')
@@ -250,6 +252,7 @@ same && -> ||
 same && -> ignore right
 right_effect && -> ignore left
 right_effect && -> ignore right
+stops_at_one loop -> always true
 tail_continue continue -> fall through
 tail string -> empty string
 tail string -> other string" ] || fail "batch 3 operator survivors"
@@ -1170,6 +1173,8 @@ static void switch_only(int n)
     }
 }
 static void endless(void) { while (1) continue; }
+static void endless_break(int n) { while (1) { if (n) break; } }
+static void for_break(void) { for (;;) break; }
 static void diagnostic(void) { abi::fail((source::Location){0}, "message", "detail"); }
 SOURCE
 cat > "$work/skips3.build" <<MANIFEST
@@ -1179,7 +1184,8 @@ module ccx.abi src/abi.ccx
 module tests.skips3 $work/skips3.ccx
 test tests.skips3
 MANIFEST
-for scope in 'switch_only, loop_jump' 'endless, loop_jump' 'diagnostic, string'; do
+for scope in 'switch_only, loop_jump' 'endless, loop_jump' 'endless_break, loop_jump' \
+    'for_break, loop_jump' 'diagnostic, string'; do
     { cat "$work/skips3.head"; printf '#test\n#mutate[%s]\nvoid runs(void) {}\n' "$scope"; } > "$work/skips3.ccx"
     expect_run 2 "$work/skips3.build" --mutate
     expect_text "no candidates in the selected operator groups: "
