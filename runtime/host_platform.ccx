@@ -110,7 +110,8 @@ extern "C" void host_test_directory(char *path)
 
 
 enum {
-    WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_KILL = 9, SIGNAL_TERMINATE = 15,
+    WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_QUIT = 3,
+    SIGNAL_KILL = 9, SIGNAL_PIPE = 13, SIGNAL_TERMINATE = 15,
     TEST_GRACE_NS = 500000000
 };
 
@@ -131,23 +132,26 @@ static TestProcess tests[types::MAX_TEST_JOBS];
 static volatile int test_groups[types::MAX_TEST_JOBS];
 static volatile int test_driver_pid;
 
-/* A test runs in its own process group, which terminal signals do not reach. Kill the running
-   tests before the driver itself stops with the default action of the signal. */
-static void interrupt_test(int number)
+/* The handler and fatal diagnostics share cleanup. Only the parent owns these groups. */
+extern "C" void host_kill_test_groups(void)
 {
     unsigned i;
-    /* A child can receive a signal before exec resets its inherited handler. */
-    if (getpid() == test_driver_pid)
+    if (test_driver_pid && getpid() == test_driver_pid)
         for (i = 0; i < types::MAX_TEST_JOBS; ++i)
             if (test_groups[i])
                 kill(-test_groups[i], SIGNAL_KILL);
+}
+
+static void interrupt_test(int number)
+{
+    host_kill_test_groups();
     signal(number, 0);
     raise(number);
 }
 
 static void watch_interrupts(void)
 {
-    static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_TERMINATE};
+    static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_QUIT, SIGNAL_PIPE, SIGNAL_TERMINATE};
     unsigned i;
     if (test_driver_pid)
         return;

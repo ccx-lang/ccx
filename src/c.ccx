@@ -1314,12 +1314,12 @@ static int coverage_truth(Frontend *c, Expr expr, types::Value value)
 {
     unsigned budget = NESTING_LIMIT;
     types::int64_t literal;
-    if (expr.lvalue || coverage_effect(c, expr))
+    if (coverage_effect(c, expr))
         return COVERAGE_DYNAMIC;
     int known = expr.coverage_form & (COVERAGE_NONZERO | COVERAGE_ZERO);
     if (known)
         return known;
-    if (coverage_constant(c->fn, &value, &literal, &budget))
+    if (!expr.lvalue && coverage_constant(c->fn, &value, &literal, &budget))
         return literal ? COVERAGE_NONZERO : COVERAGE_ZERO;
     return COVERAGE_DYNAMIC;
 }
@@ -1577,7 +1577,15 @@ static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
     types::Operation *op = c->append(loc, types::ADDRESS);
     op->type = types::PTR;
     abi::strcpy(op->name, g->name);
-    return (Expr){c->global_types[index], c->result(op, types::PTR), 1, 0};
+    Expr expr = {c->global_types[index], c->result(op, types::PTR), 1, 0};
+    if (c->coverage && g->initial && c->types[expr.type].qualified == QUAL_CONST && integer_type(c, expr.type)) {
+        /* Integer initializers are already stored in the target representation. */
+        unsigned i = 0;
+        while (i < g->size && !g->initial[i])
+            ++i;
+        expr.coverage_form = i == g->size ? COVERAGE_ZERO : COVERAGE_NONZERO;
+    }
+    return expr;
 }
 
 static types::int64_t signed_bits(types::uint64_t n)
@@ -3158,6 +3166,13 @@ static void declaration(Frontend *c, unsigned scope)
             if (initialized) {
                 unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
                 initialize(c, dest, loc);
+                if (c->coverage && c->types[allocation].qualified == QUAL_CONST && integer_type(c, allocation)) {
+                    const types::Operation *init = &c->fn->op[c->fn->operations - 1];
+                    types::int64_t literal;
+                    unsigned budget = NESTING_LIMIT;
+                    if (init->kind == types::STORE && coverage_constant(c->fn, &init->args[1], &literal, &budget))
+                        entry->object.coverage_form = literal ? COVERAGE_NONZERO : COVERAGE_ZERO;
+                }
                 c->coverage_end(region, c->p->previous_end);
             }
             entry->object.type = allocation;

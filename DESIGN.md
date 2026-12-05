@@ -233,15 +233,15 @@ mkdir -p build
 
 ## CCX 原生覆盖率
 
-`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。编译期已知的条件只计可达方向。每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。例如 LLVM 20.1.8 可将 `a && 1` 的右操作数显示为真边零次。每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
 通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回时刷新，Linux 也在通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，macOS 在调用 libSystem 的 `exit` 时通过 `atexit` 刷新。两者都覆盖 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径上限为 4095 字节，还须符合平台的路径和文件名限制。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
 
 设置 `CCX_PROFILE_MODE=mmap` 会在启动时展开路径、创建共享映射文件，并在执行过程中更新其中的计数。相对路径按启动时的工作目录解释，映射创建失败时按默认模式尝试刷新。进程因信号终止后可以读取已更新的计数。映射模式适用于单线程程序。`fork` 后父子进程共用启动时创建的文件映射，并发递增同一计数器可能少计。等使用该文件的进程结束后再读取。两种模式均使用普通文件，映射模式的持久化由操作系统管理。
 
-Linux 目标描述可用 `SYS_EXIT_GROUP` 启用对应退出路径的刷新。映射模式使用目标包中的 `SYS_MMAP` 和 `SYS_RT_SIGACTION`。缺少这些可选声明时，仍可从 `main` 返回或通过 `SYS_EXIT` 刷新计数。
+Linux 目标描述可用 `SYS_EXIT_GROUP` 启用对应退出路径的刷新。默认和映射模式先写同目录临时文件，再通过 `SYS_RENAMEAT2` 独占发布完整文件。映射模式还使用目标包中的 `SYS_MMAP`、`SYS_MUNMAP` 和 `SYS_RT_SIGACTION`。缺少这些可选声明时，仍可从 `main` 返回或通过 `SYS_EXIT` 刷新计数。
 
-macOS 通过 libSystem 在输出目录写出临时文件，完成写入后用 `link` 独占发布。输出目录所在的文件系统需要支持硬链接。对直接调用 `_exit` 或因信号终止的程序，可使用映射模式保留终止前的计数。
+macOS 覆盖率运行时直接绑定 libSystem。它在输出目录写出临时文件，完成写入后用 `link` 独占发布。输出目录所在的文件系统需要支持硬链接。对直接调用 `_exit` 或因信号终止的程序，可使用映射模式保留终止前的计数。
 
 覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。JSON 用 `null` 表示折叠掉的方向，并从分母中去除这一方向。普通分支存放求值次数和真边次数，报告用二者的差导出假边。`CCXMAP4` 记录函数链接名和源码半开区间的结束行列。JSON 版本 3 增加函数和区间覆盖。报告工具仍可读取 `CCXMAP1` 至 `CCXMAP3` 的映射和对应计数文件，并以 JSON 版本 2 输出这些文件。两项百分比都可以单独设定阈值。
 
@@ -256,7 +256,7 @@ python3 tools/coverage.py build/example.map build/profiles/example-*.profile --f
 python3 tools/coverage.py build/example.map build/profiles/example-*.profile --format lcov > build/example.info
 ```
 
-区间计数对应语句和初始化表达式，函数计数对应入口。原有行指标按每个插桩点的起始行汇总。注解格式从当前目录解析相对源码路径。lcov 导出包含可执行行、函数和分支记录。只有分支计数的行以该行最大的分支求值次数补充行记录。函数记录使用可供新版读取的传统格式。[LCOV tracefile 格式](https://github.com/linux-test-project/lcov/blob/master/docs/man/geninfo.rst#tracefile-format)
+区间计数对应语句和初始化表达式，函数计数对应入口。原有行指标按每个插桩点的起始行汇总。注解格式从当前目录解析相对源码路径。lcov 导出包含可执行行、函数和分支记录。只有分支计数的行以该行最大的分支求值次数补充行记录。函数记录使用 `FN:起始行,结束行,函数名` 和 `FNDA:计数,函数名`，LCOV 2.x 可读取这些记录。[LCOV tracefile 格式](https://github.com/linux-test-project/lcov/blob/master/docs/man/geninfo.rst#tracefile-format)
 
 同一行有已执行的语句和从未求值的条件时，LCOV 的严格一致性检查可能拦截该行。用 `genhtml --rc check_data_consistency=0 build/example.info` 可保留这两项计数并生成 HTML。
 
@@ -270,7 +270,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 
 在 macOS 上用 `COVERAGE_TARGET=aarch64-macos-lp64` 或 `COVERAGE_TARGET=x86-64-macos-lp64` 选择架构。Apple Silicon 可经 Rosetta 执行后一种目标。
 
-用 `ccx test MANIFEST --coverage-map=FILE` 记录普通测试运行中的模块代码。测试驱动为每个工作进程在 `Tests:` 所打印的目录写出独立的 `result-*.profile`。即使多个容器的进程号相同，结果路径也各自独立。该选项用于执行未变异的测试，可与 `--filter`、`--jobs` 及 `--runner` 组合。
+用 `ccx test MANIFEST --coverage-map=FILE` 记录普通测试运行中的模块代码。测试驱动在 `Tests:` 所打印的目录按工作进程和写出时的 PID 生成 `result-*.profile`。计数文件以 0600 权限创建。在容器中运行时，用运行进程所属的 UID 读取或复制报告。即使多个容器的进程号相同，结果路径也各自独立。该选项用于执行未变异的测试，可与 `--filter`、`--jobs` 及 `--runner` 组合。
 
 ```sh
 ./ccx test tests/native/bytes.build --coverage-map=build/bytes.map

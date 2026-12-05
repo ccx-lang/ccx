@@ -760,24 +760,37 @@ SCRIPT
     sleep 1
     reject_survivors "a timed-out test outlived its process group"
 
-    # Terminating ccx test also stops the running tests.
-    rm -f "$work/pid"
-    CCX_TEST_PID=$work/pid "$ccx" test "$work/suite.build" --target-file="$target" --jobs=2 \
-        --filter='tests.runner::loops*' --timeout-ms=60000 --runner="$work/background-runner.sh" > /dev/null &
-    driver=$!
-    tries=0
-    while { [ ! -s "$work/pid" ] || [ "$(grep -c '' "$work/pid")" -lt 2 ]; } && [ "$tries" -lt 100 ]; do
-        sleep 0.1
-        tries=$((tries + 1))
+    # The driver has to stop both groups, including when its output pipe closes.
+    for signal in TERM QUIT PIPE; do
+        case $signal in
+            TERM) expected=143 ;;
+            QUIT) expected=131 ;;
+            PIPE) expected=141 ;;
+        esac
+        rm -f "$work/pid"
+        # A non-interactive shell can start background commands with SIGQUIT ignored.
+        CCX_TEST_PID=$work/pid "${PYTHON:-python3}" -c '
+import os, signal, sys
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])
+' "$ccx" test "$work/suite.build" --target-file="$target" --jobs=2 \
+            --filter='tests.runner::loops*' --timeout-ms=60000 --runner="$work/background-runner.sh" > /dev/null &
+        driver=$!
+        tries=0
+        while { [ ! -s "$work/pid" ] || [ "$(grep -c '' "$work/pid")" -lt 2 ]; } && [ "$tries" -lt 100 ]; do
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+        sleep 0.2
+        kill -"$signal" "$driver"
+        status=0
+        { wait "$driver" || status=$?; } 2>/dev/null
+        [ "$status" -eq "$expected" ] || fail "ccx test returned $status after SIG$signal"
+        [ "$(grep -c '' "$work/pid")" -eq 2 ] || fail "the looping tests did not both start"
+        sleep 1
+        reject_survivors "a test outlived the driver after SIG$signal"
     done
-    sleep 0.2
-    kill -TERM "$driver"
-    status=0
-    { wait "$driver" || status=$?; } 2>/dev/null
-    [ "$status" -eq 143 ] || fail "terminated ccx test returned $status"
-    [ "$(grep -c '' "$work/pid")" -eq 2 ] || fail "the looping tests did not both start"
-    sleep 1
-    reject_survivors "a test outlived the terminated ccx test"
 
     # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash. The
     # hang ends after the time limit derived from its baseline run and one confirming run with four

@@ -339,11 +339,13 @@ static const unsigned char *object_range(const types::ObjectImage *input, types:
     return input->bytes + (types::size_t)offset;
 }
 
-static unsigned external_symbol(const MachLink *link, const char *name)
+enum { MACH_EXTERNAL = 1, MACH_SYSTEM_IMPORT };
+
+static unsigned external_symbol(const MachLink *link, const char *name, int binding)
 {
     unsigned i;
     for (i = 0; i < link->count; ++i)
-        if (link->symbols[i].external && !abi::strcmp(link->symbols[i].name, name))
+        if (link->symbols[i].external == binding && !abi::strcmp(link->symbols[i].name, name))
             return i;
     return MAX_MACH_SYMBOLS;
 }
@@ -351,7 +353,7 @@ static unsigned external_symbol(const MachLink *link, const char *name)
 static unsigned register_symbol(MachLink *link, const char *name, source::Location loc,
                                 unsigned section, types::size_t offset, int external)
 {
-    unsigned id = external ? external_symbol(link, name) : MAX_MACH_SYMBOLS;
+    unsigned id = external ? external_symbol(link, name, external) : MAX_MACH_SYMBOLS;
     LinkedMachSymbol *symbol;
     if (id == MAX_MACH_SYMBOLS) {
         if (link->count == MAX_MACH_SYMBOLS)
@@ -507,7 +509,7 @@ static void data_relocations(MachLink *link, const InputSection *section, types:
     }
 }
 
-static void link_ccx_object(MachLink *link, const types::ObjectImage *input)
+static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -554,7 +556,10 @@ static void link_ccx_object(MachLink *link, const types::ObjectImage *input)
         int external = s[4] & N_EXT;
         const char *name = read_symbol_name(strings, length, (unsigned)read_le(s, 4), loc);
         if (!section && s[4] == N_EXT && !value) {
-            ids[i] = register_symbol(link, name, loc, MACH_UNDEFINED, 0, 1);
+            /* The generated runtime calls libSystem directly. Its only undefined application
+               reference is main. Ordinary objects retain normal symbol resolution. */
+            int binding = coverage && abi::strcmp(name, "main") ? MACH_SYSTEM_IMPORT : MACH_EXTERNAL;
+            ids[i] = register_symbol(link, name, loc, MACH_UNDEFINED, 0, binding);
         } else {
             const InputSection *payload;
             if (!section || section > MACH_SECTION_COUNT || (s[4] & ~N_EXT) != N_SECT)
@@ -852,7 +857,7 @@ static void external_x86_relocations(MachLink *link, const InputSection *section
     }
 }
 
-static void link_object(MachLink *link, const types::ObjectImage *input)
+static void link_object(MachLink *link, const types::ObjectImage *input, int coverage)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -876,7 +881,7 @@ static void link_object(MachLink *link, const types::ObjectImage *input)
     strings = object_range(input, string_offset, length, loc);
     if (input->size - (string_offset + length) >= sizeof object_profile_magic &&
         !abi::memcmp(strings + length, object_profile_magic, sizeof object_profile_magic)) {
-        link_ccx_object(link, input);
+        link_ccx_object(link, input, coverage);
         return;
     }
 
@@ -1391,16 +1396,17 @@ static void write_executable(const char *path, const MachLink *link, types::size
 }
 
 extern "C" void macho_link(const char *path, const types::Target *target, types::Code *code,
-                           const types::ObjectImage *objects, unsigned count, const char *entry)
+                           const types::ObjectImage *objects, unsigned count, int coverage)
 {
     MachLink *link = abi::host_resize(0, sizeof *link);
     unsigned i, main_id;
+    const char *entry = coverage ? "ccx.coverage.start" : "main";
     abi::memset(link, 0, sizeof *link);
     link->target = target;
     link->code = code;
     for (i = 0; i < count; ++i)
-        link_object(link, &objects[i]);
-    main_id = external_symbol(link, entry);
+        link_object(link, &objects[i], coverage && i + 1 == count);
+    main_id = external_symbol(link, entry, MACH_EXTERNAL);
     if (main_id == MAX_MACH_SYMBOLS || link->symbols[main_id].section != MACH_TEXT)
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);
     prepare_imports(link);

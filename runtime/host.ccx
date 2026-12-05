@@ -24,6 +24,7 @@ extern "C" int host_platform_make_directory(const char *path, unsigned mode);
 extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity);
 extern "C" types::uint64_t host_platform_monotonic_ns(void);
 extern "C" void host_platform_stderr(const char *text, size_t length);
+extern "C" void host_kill_test_groups(void);
 
 static void diagnostic(const char *text)
 {
@@ -52,6 +53,7 @@ extern "C" void host_failure_status(int status)
 
 _Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
 {
+    host_kill_test_groups();
     if (loc.path) {
         diagnostic(loc.path);
         if (loc.line) {

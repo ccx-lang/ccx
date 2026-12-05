@@ -4,6 +4,9 @@ import target.linux as linux;
 
 extern "C" long __ccx_syscall6(long, long, long, long, long, long, long);
 
+extern "C" int host_start_test(char **, char **, unsigned, const char *, const char *);
+extern "C" int host_wait_test(int *);
+
 enum { current_directory = -100, create_exclusive = 1 | 64 | 128 };
 
 static int leave_fd3_open(const char *path)
@@ -35,6 +38,12 @@ int main(int argc, char **argv)
             __ccx_syscall6(pid, 9, 0, 0, 0, 0, linux::SYS_KILL);
         }
         return 1;
+    }
+    if (argc == 4 && argv[1][0] == '-' && argv[1][1] == 'x') {
+        char *arguments[] = {"/dev/null/ccx", 0};
+        int status;
+        int handle = host_start_test(arguments, argv + argc + 1, 1000, argv[2], argv[3]);
+        return handle >= 0 && host_wait_test(&status) == handle && status == (127 << 8) ? 42 : 1;
     }
     if (argc == 2)
         return leave_fd3_open(argv[1]);

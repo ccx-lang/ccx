@@ -1,5 +1,8 @@
 static int seen;
 static volatile int external_value;
+static const int FLAG = 0;
+static const int ENABLED = 1;
+static const volatile int runtime_flag = 0;
 
 static int observe(int value)
 {
@@ -30,6 +33,17 @@ static int exercise(int a, int b, int c)
     if (4 / 2)
         ++score;
     if (4U % 2U)
+        ++score;
+    const int local_flag = 0;
+    if (a && FLAG)
+        ++score;
+    if (FLAG && a)
+        ++score;
+    if (ENABLED || a)
+        score += 0;
+    if (a && local_flag)
+        ++score;
+    if (a && runtime_flag)
         ++score;
     if (a && 0)
         ++score;

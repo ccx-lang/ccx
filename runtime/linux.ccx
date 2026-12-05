@@ -30,7 +30,17 @@ extern "C" void host_failure_status(int status)
 
 /* The linker emits the implementation from the target package. */
 extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
+/* Internal child exits must skip any coverage hook on the public syscall entry. */
+extern "C" long __ccx_syscall6_raw(long a, long b, long c, long d, long e, long f, long number);
 extern "C" unsigned long host_monotonic_ns(void);
+
+static void kill_test_groups(void);
+
+static _Noreturn void exit_without_profile(int status)
+{
+    for (;;)
+        __ccx_syscall6_raw(status, 0, 0, 0, 0, 0, linux::SYS_EXIT);
+}
 
 typedef struct {
     size_t size;
@@ -76,6 +86,7 @@ static void diagnostic_number(unsigned v)
 
 _Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
 {
+    kill_test_groups();
     if (loc.path) {
         diagnostic(loc.path);
         if (loc.line) {
@@ -361,8 +372,8 @@ extern "C" void host_test_message(const char *text, size_t length)
 }
 
 enum {
-    OPEN_CLOSE_ON_EXEC = 0x80000, WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_KILL = 9,
-    SIGNAL_TERMINATE = 15, SIGNAL_IGNORE = 1, SIGNAL_RESTORER = 0x04000000, TEST_POLL_NS = 1000000,
+    OPEN_CLOSE_ON_EXEC = 0x80000, WAIT_NO_HANG = 1, SIGNAL_HANGUP = 1, SIGNAL_INTERRUPT = 2, SIGNAL_QUIT = 3,
+    SIGNAL_KILL = 9, SIGNAL_PIPE = 13, SIGNAL_TERMINATE = 15, SIGNAL_IGNORE = 1, SIGNAL_RESTORER = 0x04000000, TEST_POLL_NS = 1000000,
     SIGNAL_BLOCK = 0, SIGNAL_SET_MASK = 2,
     TEST_GRACE_NS = 500000000,
     /* types::MAX_TEST_JOBS; this module does not import ccx.types. */
@@ -386,26 +397,29 @@ static TestProcess tests[TEST_SLOTS];
 static volatile int test_groups[TEST_SLOTS];
 static volatile int test_driver_pid;
 
-/* A test runs in its own process group, which terminal signals do not reach. Kill the running
-   tests and stop the driver with status 128 + signal. The handler never returns, so the restorer
-   that x86-64 requires is never used. */
-static void interrupt_test(int number)
+/* The handler and fatal diagnostics share cleanup. The forked child inherits the group table
+   until exec but may only terminate itself. */
+static void kill_test_groups(void)
 {
     unsigned i;
-    /* A child can receive a signal before exec resets its inherited handler. */
-    if (syscall3(linux::SYS_GETPID, 0, 0, 0) == test_driver_pid)
+    if (test_driver_pid && syscall3(linux::SYS_GETPID, 0, 0, 0) == test_driver_pid)
         for (i = 0; i < TEST_SLOTS; ++i)
             if (test_groups[i])
                 syscall3(linux::SYS_KILL, -test_groups[i], SIGNAL_KILL, 0);
-    for (;;)
-        syscall3(linux::SYS_EXIT, 128 + number, 0, 0);
+}
+
+/* The handler never returns, so the restorer that x86-64 requires is never used. */
+static void interrupt_test(int number)
+{
+    kill_test_groups();
+    exit_without_profile(128 + number);
 }
 
 /* The action is handler, flags, restorer and mask. RISC-V has no restorer field and reads the
    third word as its mask, which only blocks signals while the handler exits. */
 static void watch_interrupts(void)
 {
-    static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_TERMINATE};
+    static const int numbers[] = {SIGNAL_HANGUP, SIGNAL_INTERRUPT, SIGNAL_QUIT, SIGNAL_PIPE, SIGNAL_TERMINATE};
     unsigned long action[4], previous[4];
     unsigned i;
     if (test_driver_pid)
@@ -426,6 +440,7 @@ static void watch_interrupts(void)
 static long test_signal_mask(unsigned long *saved, int block)
 {
     const unsigned long watched = (1UL << (SIGNAL_HANGUP - 1)) | (1UL << (SIGNAL_INTERRUPT - 1)) |
+                                  (1UL << (SIGNAL_QUIT - 1)) | (1UL << (SIGNAL_PIPE - 1)) |
                                   (1UL << (SIGNAL_TERMINATE - 1));
     if (block)
         return __ccx_syscall6(SIGNAL_BLOCK, (long)&watched, (long)saved, sizeof watched, 0, 0,
@@ -482,8 +497,7 @@ static _Noreturn void exec_test(char **arguments, char **environment, long outpu
     diagnostic("ccx test: cannot execute ");
     diagnostic(file);
     diagnostic("\n");
-    syscall3(linux::SYS_EXIT, 127, 0, 0);
-    for (;;) {}
+    exit_without_profile(127);
 }
 
 static void pause_test_poll(void)

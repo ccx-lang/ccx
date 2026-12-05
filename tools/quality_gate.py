@@ -289,7 +289,7 @@ def native_macos_coverage(compiler, report, env):
         if crash.exists():
             raise GateError(f"default macOS native coverage unexpectedly wrote a killed process's profile. See {log}")
         killed_coverage_process(runner, program, crash, log, mapped_env)
-        if coverage_process_count(mapping, crash, "kill(getpid(), 9);", log, COVERAGE_MACOS_SOURCE) != 1:
+        if coverage_process_count(mapping, crash, "raise(9);", log, COVERAGE_MACOS_SOURCE) != 1:
             raise GateError(f"macOS mapped profile lost counts after SIGKILL. See {log}")
         if list(output.glob(".ccx-profile.*")):
             raise GateError(f"macOS native coverage left a staging file. See {log}")
@@ -342,6 +342,11 @@ def native_coverage(compiler, report, env, rv64, all_targets):
         if len(fork_profiles) != 2:
             raise GateError(f"native coverage lost a forked process's profile for {target}. See {output}")
         command([*tool, fork_map, *fork_profiles], log, output=output / "fork.json")
+        run_coverage_profile(runner, forked, output / "failed-exec-%p.profile", log, env,
+                             ["-x", output / "exec.stdout", output / "exec.stderr"])
+        if (len(list(output.glob("failed-exec-*.profile"))) != 1 or
+                "cannot execute" not in (output / "exec.stderr").read_text()):
+            raise GateError(f"the internal exec child wrote a duplicate profile for {target}. See {log}")
         fd3_disabled, fd3_enabled, fd3_profile = (output / name for name in ("fd3-off", "fd3-on", "fd3.profile"))
         command([*runner, forked, fd3_disabled], log, env, expected=42)
         run_coverage_profile(runner, forked, fd3_profile, log, env, [fd3_enabled])
@@ -564,8 +569,9 @@ def verify_native_test_coverage(compiler, directory, rv64, env):
             mapping, profiles = run_covered_tests(compiler, output, target, runner, log,
                                                   {**env, "CCX_PROFILE_FILE": str(ignored)},
                                                   pattern, status)
-            if ignored.exists() or len(profiles) != count:
-                raise GateError(f"test processes did not write distinct suite profiles. See {log}")
+            if (ignored.exists() or len(profiles) != count or
+                    any(not re.fullmatch(r"result-.*\.[1-9]\d*\.profile", profile.name) for profile in profiles)):
+                raise GateError(f"test processes did not write distinct PID-named suite profiles. See {log}")
             report = output / "coverage.json"
             command([*tool, mapping, *profiles], log, output=report)
             file = json.loads(report.read_text())["files"][str(COVERAGE_TEST_SOURCE)]
@@ -773,8 +779,7 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
     env = {key: value for key, value in env.items() if key != "CCX_PROFILE_MODE"}
     cases = [
         ("coverage-pid-template", "pattern[1] == 'p'", "pattern[1] == 'q'"),
-        ("coverage-profile-collision", "open_write | open_create | open_exclusive | close_on_exec",
-         "open_write | open_create | close_on_exec"),
+        ("coverage-profile-collision", "replace_nothing = 1", "replace_nothing = 0"),
         ("coverage-exit-group", "number == SYS_EXIT || (SYS_EXIT_GROUP >= 0 && number == SYS_EXIT_GROUP)",
          "number == SYS_EXIT"),
         ("coverage-mapped-counts",

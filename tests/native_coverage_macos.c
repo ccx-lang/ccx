@@ -1,8 +1,17 @@
 extern _Noreturn void exit(int);
 extern int atexit(void (*)(void));
 extern int *__error(void);
-extern int getpid(void);
-extern int kill(int, int);
+extern int raise(int);
+
+int getpid(void)
+{
+    return -1;
+}
+
+int link(const char *from, const char *to)
+{
+    return from == to;
+}
 
 static int callbacks;
 
@@ -13,7 +22,7 @@ static void on_exit(void)
 
 int main(int argc, char **argv)
 {
-    if (*__error())
+    if (*__error() || getpid() != -1 || link(argv[0], argv[0]) != 1)
         return 43;
     if (atexit(on_exit))
         return 1;
@@ -24,6 +33,6 @@ int main(int argc, char **argv)
     if (argv[1][1] == 'e')
         exit(42);
     if (argv[1][1] == 'k')
-        kill(getpid(), 9);
+        raise(9);
     return 1;
 }

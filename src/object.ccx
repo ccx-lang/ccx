@@ -28,7 +28,7 @@ extern "C" void object_link_images(const char *path, const types::Target *target
                                     types::Code *code, const types::ObjectImage *images, unsigned count)
 {
     if (target->format == types::OBJECT_MACHO) {
-        abi::macho_link(path, target, code, images, count, "main");
+        abi::macho_link(path, target, code, images, count, 0);
     } else {
         abi::elf_link_images(target, symbols, code, images, count, "main");
         abi::elf_write(path, target, symbols, code, 1);
@@ -45,7 +45,7 @@ extern "C" void object_link_files(const char *path, const types::Target *target,
             images[i].path = inputs[i];
             images[i].bytes = abi::host_read_binary(inputs[i], &images[i].size);
         }
-        abi::macho_link(path, target, code, images, count, "main");
+        abi::macho_link(path, target, code, images, count, 0);
         for (i = 0; i < count; ++i)
             abi::host_resize(images[i].bytes, 0);
     } else {
