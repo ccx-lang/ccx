@@ -122,6 +122,42 @@ expect_same_optimized_results() {
     [ "$optimized" = "$unoptimized" ] || fail "optimized test results differ: $*"
 }
 
+# In this fixture -O1 promotes the locals and folds the addition. Test results alone
+# would also match if the driver silently compiled the suite at -O0.
+cat > "$work/optimization.ccx" <<'SOURCE'
+module tests.optimization;
+
+static int sum(void)
+{
+    int left = 7;
+    int right = 5;
+    return left + right;
+}
+
+#test
+void folds_addition(void)
+{
+    assert(sum() == 12);
+}
+SOURCE
+cat > "$work/optimization.build" <<MANIFEST
+module tests.optimization $work/optimization.ccx
+test tests.optimization
+MANIFEST
+
+expect_run 0 "$work/optimization.build" -O0
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+cp "$report/suite" "$work/unoptimized-suite"
+expect_run 0 "$work/optimization.build" -O0
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+cmp -s "$work/unoptimized-suite" "$report/suite" || fail "-O0 must produce identical test binaries"
+expect_run 0 "$work/optimization.build" -O1
+expect_text "PASS tests.optimization::folds_addition"
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+comparison=0
+cmp -s "$work/unoptimized-suite" "$report/suite" || comparison=$?
+[ "$comparison" -eq 1 ] || fail "-O1 must change the optimization fixture's test binary"
+
 for manifest in tests/native/*.build tests/native/ir/*.build tests/native/support/*.build; do
     expect_same_optimized_results 0 "$manifest"
 done
