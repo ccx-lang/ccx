@@ -85,16 +85,6 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Append test bodies only for test builds. This lets the suites target private
-# functions while keeping the implementation readable by the pinned host seed.
-with_private_tests() {
-    cat "src/$2.ccx" "tests/native/$1.helpers.ccx" > "$work/$2.ccx"
-    sed "s|^module ccx.$2 src/$2.ccx$|module ccx.$2 $work/$2.ccx|" "tests/native/$1.build" > "$work/$1.build"
-    printf 'test ccx.%s\n' "$2" >> "$work/$1.build"
-}
-with_private_tests bare_elf elf
-with_private_tests wasm wasm
-
 run_tests() {
     if [ -n "$runner" ]; then
         "$ccx" test "$@" --target-file="$target" --runner="$runner"
@@ -316,18 +306,16 @@ windows_batch_rows() {
 # Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
 for manifest in tests/native/*.build; do
     size=3
-    suite=$manifest
     case "$manifest" in
-        tests/native/bare_elf.build) suite=$work/bare_elf.build ;;
-        tests/native/wasm.build) suite=$work/wasm.build; size=8 ;;
+        tests/native/wasm.build) size=8 ;;
         tests/native/curated.build) size=40 ;;
         tests/native/data.build) size=10 ;;
         tests/native/windows.build) size=64 ;;
         # Its capacity batches and survivor rows are checked below.
         tests/native/encoding.build) continue ;;
     esac
-    whole=$(run_tests "$suite" --mutate || true)
-    split=$(run_tests "$suite" --mutate --mutation-batch-size="$size" || true)
+    whole=$(run_tests "$manifest" --mutate || true)
+    split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
     whole_rows=$(mutation_rows "$whole")
     split_rows=$(mutation_rows "$split")
     # One data mutant computes an invalid pointer. It can assert or fault on the same test.
@@ -397,7 +385,7 @@ survivors() {
     printf '%s\n' "$1" | sed -n 's/^SURVIVED [0-9]* [^ ]* //p' | sort
 }
 # Object validation already excludes an entry at the end of .text.
-result=$(run_tests "$work/bare_elf.build" --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
+result=$(run_tests tests/native/bare_elf.build --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
 expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
     '^Mutation score: 97% \(33 killed, 1 survived, 0 uncovered, 0 errors\)$' \
     'ccx\.elf::bare_range lt\.u -> lt-or-equal by ccx\.elf::accepts_touching_bare_ranges' \
@@ -407,7 +395,7 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
 
 # Growth and the output limit have their existing survivors. The object copy
 # mutant underallocates the text buffer but survives with these allocator sizes.
-result=$(run_tests "$work/wasm.build" --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
+result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
 expect_rows '^Baseline: 30 passed, 0 failed, 0 errors$' \
     '^Mutation score: 98% \(173 killed, 3 survived, 0 uncovered, 0 errors\)$' \
     'ccx\.wasm::frame_size .* by ccx\.wasm::lays_out_a_frame_that_fits_exactly' \

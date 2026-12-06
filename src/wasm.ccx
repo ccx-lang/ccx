@@ -900,3 +900,175 @@ extern "C" void wasm_link(const char *path, const types::Target *target, types::
     abi::host_write(path, image, size, 0);
     abi::host_resize(image, 0);
 }
+
+#test
+#mutate[comparison, arithmetic, comparison, branch]
+void emits_only_supported_integer_comparisons(void)
+{
+    types::Operation op = {0};
+    op.type = types::I64;
+    abi::strcpy(op.name, "eq");
+    assert(comparison(&op) == I64_EQ);
+    abi::strcpy(op.name, "ne");
+    assert(comparison(&op) == I64_EQ + 1);
+    abi::strcpy(op.name, "lt.s");
+    assert(comparison(&op) == I64_EQ + 2);
+    op.type = types::I32;
+    abi::strcpy(op.name, "lt.u");
+    assert(comparison(&op) == I32_EQ + 3);
+    abi::strcpy(op.name, "unknown");
+    assert(comparison(&op) == 0);
+}
+
+#test
+#mutate[memory_access, comparison, branch]
+void caps_memory_alignment_and_preserves_access_width(void)
+{
+    WasmBytes bytes = {0};
+    types::Function function = {0};
+    types::Operation op = {0};
+    op.kind = types::LOAD;
+    op.type = types::I64;
+    op.alignment = 16;
+    memory_access(&bytes, &function, &op);
+    assert(bytes.size == 5 && bytes.data[2] == I64_LOAD && bytes.data[3] == 3 && bytes.data[4] == 0);
+    bytes.size = 0;
+    op.alignment = 4;
+    memory_access(&bytes, &function, &op);
+    assert(bytes.size == 5 && bytes.data[3] == 2);
+    bytes.size = 0;
+    op.type = types::I32;
+    abi::strcpy(op.name, "i8u");
+    memory_access(&bytes, &function, &op);
+    assert(bytes.size == 5 && bytes.data[2] == I32_LOAD8_S + 1 && bytes.data[3] == 0);
+    bytes.size = 0;
+    abi::strcpy(op.name, "i16s");
+    memory_access(&bytes, &function, &op);
+    assert(bytes.size == 5 && bytes.data[2] == I32_LOAD16_S && bytes.data[3] == 1);
+    bytes.size = 0;
+    op.kind = types::STORE;
+    abi::strcpy(op.name, "i16");
+    memory_access(&bytes, &function, &op);
+    assert(bytes.size == 7 && bytes.data[4] == I32_STORE16 && bytes.data[5] == 1);
+    bytes.size = 0;
+    op.name[0] = 0;
+    op.type = types::PTR;
+    memory_access(&bytes, &function, &op);
+    assert(bytes.size == 7 && bytes.data[4] == I32_STORE && bytes.data[5] == 2);
+    abi::host_resize(bytes.data, 0);
+}
+
+#test
+#mutate[same_function_type, comparison, branch]
+void checks_each_part_of_a_linked_function_type(void)
+{
+    types::Function left = {0}, right = {0};
+    types::Definition left_defs[3] = {0}, right_defs[3] = {0};
+    left.argc = right.argc = 2;
+    left.def = left_defs;
+    right.def = right_defs;
+    /* A different extra slot detects checking past the signature. */
+    right_defs[2].type = types::I64;
+    left_defs[1].type = right_defs[1].type = types::PTR;
+    left_defs[1].byval = right_defs[1].byval = (types::Byval){8, 4};
+    left.abi_shape = right.abi_shape = 1;
+    assert(same_function_type(&left, &right));
+    right.abi_shape = 0;
+    assert(same_function_type(&left, &right));
+    left.abi_shape = 0;
+    right.abi_shape = 1;
+    assert(same_function_type(&left, &right));
+    left.abi_shape = 1;
+    right.abi_shape = 2;
+    assert(!same_function_type(&left, &right));
+    right.abi_shape = 1;
+    right.argc = 1;
+    assert(!same_function_type(&left, &right));
+    right.argc = 2;
+    right.result = types::I64;
+    assert(!same_function_type(&left, &right));
+    right.result = left.result;
+    right.return_layout.size = 4;
+    assert(!same_function_type(&left, &right));
+    right.return_layout.size = 0;
+    right.return_layout.alignment = 4;
+    assert(!same_function_type(&left, &right));
+    right.return_layout.alignment = 0;
+    right_defs[0].narrow = types::ARG_I8S;
+    assert(!same_function_type(&left, &right));
+    right_defs[0].narrow = types::ARG_DEFAULT;
+    right_defs[1].type = types::I64;
+    assert(!same_function_type(&left, &right));
+    right_defs[1].type = types::PTR;
+    right_defs[1].byval.size = 4;
+    assert(!same_function_type(&left, &right));
+    right_defs[1].byval.size = 8;
+    right_defs[1].byval.alignment = 8;
+    assert(!same_function_type(&left, &right));
+}
+
+#test
+#mutate[frame_size, comparison, branch]
+void lays_out_a_frame_that_fits_exactly(void)
+{
+    static types::Target target;
+    WasmModule wasm = {0};
+    types::Function function = {0};
+    const unsigned count = STACK_SIZE / types::MAX_STACK_OBJECT;
+    unsigned slots[1 + STACK_SIZE / types::MAX_STACK_OBJECT] = {0}, i;
+    /* The extra allocation makes a scan past the end cross the stack limit. */
+    wasm.target = &target;
+    function.op = abi::host_resize(0, (count + 1) * sizeof *function.op);
+    function.operations = count;
+    for (i = 0; i <= count; ++i) {
+        function.op[i].kind = types::ALLOC;
+        function.op[i].alignment = STACK_ALIGNMENT;
+        function.op[i].size = types::MAX_STACK_OBJECT;
+    }
+    assert(frame_size(&wasm, &function, slots) == STACK_SIZE);
+    assert(slots[count - 1] == STACK_SIZE - types::MAX_STACK_OBJECT);
+    abi::ir_free_function(&function);
+}
+
+#test[exit=1, stderr="stack object alignment exceeds WebAssembly stack alignment"]
+#mutate[frame_size, comparison, branch]
+void rejects_an_overaligned_frame_slot(void)
+{
+    static types::Target target;
+    WasmModule wasm = {0};
+    types::Function function = {0};
+    types::Operation op = {0};
+    unsigned slot;
+    wasm.target = &target;
+    function.op = &op;
+    function.operations = 1;
+    op.kind = types::ALLOC;
+    op.alignment = 2 * STACK_ALIGNMENT;
+    op.size = 1;
+    frame_size(&wasm, &function, &slot);
+}
+
+#test
+#mutate[resolve_exports, comparison, branch]
+void resolves_public_and_private_exports_without_touching_extra_slots(void)
+{
+    static types::Module module;
+    const types::WasmExport entries[] = {
+        {"public", "shared", (source::Location){0}},
+        {"private", "hidden", (source::Location){0}},
+        {"extra", "unused", (source::Location){0}}
+    };
+    types::WasmExport resolved[3] = {0};
+    PrivateExports private = {0};
+    module.count = 1;
+    abi::strcpy(module.functions[0].name, "shared");
+    private.entries = entries;
+    private.count = 2;
+    private.matches[0] = 2;
+    private.matches[1] = 1;
+    abi::strcpy(private.names[1], "ccx.wasm.local.0000.0000");
+    resolve_exports(resolved, &private, &module);
+    assert(!abi::strcmp(resolved[0].symbol, "shared"));
+    assert(!abi::strcmp(resolved[1].symbol, private.names[1]));
+    assert(!resolved[2].symbol);
+}
