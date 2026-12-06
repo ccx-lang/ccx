@@ -26,11 +26,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install LLVM and QEMU
+      - name: Install development verification tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang-20 libclang-rt-20-dev llvm-20 qemu-user
+            build-essential clang-20 libclang-rt-20-dev llvm-20 qemu-user qemu-system-misc wabt
+          if ! command -v node >/dev/null; then
+            sudo apt-get install -y --no-install-recommends nodejs
+          fi
       - name: Run the development quality gate
         env:
           CCX_REQUIRE_RUNNERS: riscv64 aarch64 x86_64 clang

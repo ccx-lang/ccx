@@ -1,0 +1,28 @@
+ir 1
+target wasm32-none
+extern global @unused data 4, 4;
+
+func @less(%left: i32, %right: i32) -> i32 {
+entry:
+  %flag = cmp lt.s i32 %left, %right
+  ret %flag
+}
+
+func @ccx.module.app.math.compute(%a: i8s, %b: i16u) -> i32 {
+entry:
+  %signed = narrow.i8s i32 %a
+  %unsigned = narrow.i16u i32 %b
+  %less = call i32 @less(%signed, %unsigned)
+  %flag = cmp ne i32 %less, 0
+  cbr i32 %flag, yes, no
+yes:
+  br join(%signed, 65539)
+no:
+  br join(%unsigned, 65538)
+join(%x: i32, %y: i64):
+  %offset = trunc i32 %y
+  %low = narrow.i16u i32 %offset
+  %scaled = mul.wrap.i32 %x, 2
+  %result = add.wrap.i32 %scaled, %low
+  ret %result
+}

@@ -56,6 +56,8 @@ static void passes(const char *error)
  * - `+ sizeof ".target"` and `+ sizeof ".reloc"` -> `-` in import_rules and read_elf_relocations:
  *   the path buffer is 16 or 14 bytes short and the overflow stays inside the allocator's
  *   rounding; only a memory checker observes it.
+ * - The extra duplicate check in target_parse_imports reads an empty slot. A valid symbol
+ *   cannot match it, and the table limit is checked before the loop.
  */
 
 #test
@@ -101,6 +103,7 @@ static const char *const riscv = "targets/riscv64-linux-lp64.target";
 static const char *const arm_macos = "targets/aarch64-macos-lp64.target";
 static const char *const x86 = "targets/x86-64-linux-lp64.target";
 static const char *const windows = "targets/x86-64-windows-llp64.target";
+static const char *const wasm = "targets/wasm32-none.target";
 static const source::Location here = {"encoding", 1, 1};
 
 static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
@@ -113,6 +116,27 @@ static void encodes(const char *path, const char *rule, types::int64_t a, types:
     types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
     assert(checks::parse_edited(&target, path, 0, 0, 0, 0, 0));
     abi::target_word(&target, abi::target_rule(&target, rule), args, here);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+#mutate[abi::target_layout, constant]
+void reads_wasm32_layout(void)
+{
+    assert(checks::parse_edited(&target, wasm, 0, 0, 0, 0, 0));
+    assert(target.format == types::OBJECT_WASM && target.long_size == 4);
+    assert(abi::target_pointer_size(&target) == 4 && abi::target_layout(&target) == 0x07040404U);
+    assert(checks::parse_edited(&target, riscv, 0, 0, 0, 0, 0));
+    assert(abi::target_pointer_size(&target) == 8);
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    assert(target.long_size == 4 && abi::target_pointer_size(&target) == 8);
+}
+
+#test[exit=1, stderr="Wasm target requires the wasm32-none ILP32 layout"]
+#mutate[module target_module, comparison]
+void rejects_wasm32_with_wide_pointer_layout(void)
+{
+    rejects(wasm, "layout 4 4 4;", "layout 4 4 8;", 0, 0);
 }
 
 #test[exit=1]
@@ -195,7 +219,7 @@ void rejects_missing_trap_rule(void)
 }
 
 #test[exit=1]
-#mutate[module target_module, comparison]
+#mutate[module target_module, comparison, unary]
 void rejects_elf_target_without_exit(void)
 {
     rejects(riscv, "rule exit ", "rule exited ", 0, 0);
@@ -233,7 +257,8 @@ void rejects_coff_without_win64(void)
 #mutate[module target_module, comparison, arithmetic]
 void rejects_duplicate_dll_symbol(void)
 {
-    rejects(windows, "dll USER32.dll IsWindow;", "dll USER32.dll GetCurrentThreadId;", 0, 0);
+    rejects(windows, "imports.from kernel32.imports;",
+            "dll KERNEL32.dll ExitProcess;\ndll USER32.dll IsWindow;\ndll OTHER.dll IsWindow;", 0, 0);
 }
 
 #test[exit=1]
@@ -352,7 +377,55 @@ void rejects_duplicate_system_call(void)
 #mutate[module target_module, arithmetic]
 void rejects_duplicate_import(void)
 {
-    rejects(arm_macos, "libsystem __error;", "libsystem chmod;", 0, 0);
+    rejects(arm_macos, "imports.from libsystem.imports;", "libsystem chmod;\nlibsystem read;\nlibsystem read;", 0, 0);
+}
+
+static void parse_imports(const char *body)
+{
+    types::CSource input = {0};
+    types::Parser parser;
+    input.text = (char *)body;
+    abi::c_parser_init(&parser, "test.imports", &input);
+    abi::target_parse_imports(&target, &parser);
+}
+
+static void library_name_fixture(char body[128], unsigned length)
+{
+    const char start[] = "imports 1; dll \"";
+    abi::strcpy(body, start);
+    abi::memset(body + sizeof start - 1, 'A', length);
+    abi::strcpy(body + sizeof start - 1 + length, "\"; symbol limit;");
+}
+
+#test
+#mutate[abi::target_parse_imports, arithmetic, comparison]
+void reads_extreme_library_name_lengths(void)
+{
+    char body[128];
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    parse_imports("imports 1; dll \"x\"; symbol tiny;");
+    library_name_fixture(body, types::NAME_SIZE - 1);
+    parse_imports(body);
+    assert(target.import_count == 2 && !abi::strcmp(target.import_libraries[0], "x"));
+    assert(abi::strlen(target.import_libraries[1]) == types::NAME_SIZE - 1);
+}
+
+#test[exit=1, stderr="expected a quoted library name"]
+#mutate[abi::target_parse_imports, arithmetic, comparison]
+void rejects_overlong_import_library_name(void)
+{
+    char body[128];
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    library_name_fixture(body, types::NAME_SIZE);
+    parse_imports(body);
+}
+
+#test[exit=1, stderr="duplicate library import: second in x"]
+#mutate[abi::target_parse_imports, arithmetic, comparison]
+void rejects_duplicate_symbols_in_library_files(void)
+{
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    parse_imports("imports 1; dll \"x\"; symbol first; symbol second; symbol second;");
 }
 
 #test[exit=1]

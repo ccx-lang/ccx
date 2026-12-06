@@ -1,0 +1,17 @@
+ir 1
+target wasm32-none
+
+func @recurse(%count: i32) -> i32 {
+entry:
+  %slot = alloc 65536, 256
+  store volatile i32 %slot, %count, align 4
+  cbr i32 %count, repeat, done
+repeat:
+  %next = sub.wrap.i32 %count, 1
+  %value = call i32 @recurse(%next)
+  %saved = load i32 %slot, align 4
+  %sum = add.wrap.i32 %saved, %value
+  ret %sum
+done:
+  ret 0
+}

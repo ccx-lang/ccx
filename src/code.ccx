@@ -954,6 +954,39 @@ extern "C" void code_start(types::Code *code, const types::Target *target)
     code->entry_size = code->size;
 }
 
+extern "C" void code_rv64_virt_start(types::Code *code, const types::Target *target, source::Location loc,
+                             unsigned stack, unsigned bss_start, unsigned bss_end, unsigned boot)
+{
+    Emitter e = {0};
+    const types::Rule *add = required(target, "add.wrap.i64.imm", loc);
+    const types::Rule *sub = required(target, "sub.wrap.i64.reg", loc);
+    unsigned address = target->scratch[0], cursor = target->scratch[1], remaining = target->scratch[2];
+    types::size_t loop, done;
+    e.code = code;
+    e.target = target;
+    /* FIX_OBJECT in forward() emits addr.high/addr.low into scratch[0]. */
+    e.forward(loc, stack, types::FIX_OBJECT);
+    e.emit_rule(add, loc, target->stack, address, 0);
+    e.forward(loc, bss_start, types::FIX_OBJECT);
+    e.emit_rule(add, loc, cursor, address, 0);
+    e.forward(loc, bss_end, types::FIX_OBJECT);
+
+    /* Test before storing so an empty BSS writes nothing. Byte stores handle
+       a BSS whose size is not a multiple of an RV64 word. */
+    loop = code->size;
+    e.emit_rule(sub, loc, remaining, address, cursor);
+    done = code->size;
+    e.emit("branch.zero", loc, remaining, 0);
+    e.emit("mem.store.i8", loc, 0, cursor);
+    e.emit_rule(add, loc, cursor, cursor, 1);
+    e.emit("jump", loc, (types::int64_t)loop - (types::int64_t)code->size, 0);
+    e.patch("branch.zero", loc, done, code->size, remaining, 1);
+    e.forward(loc, boot, types::FIX_CALL);
+
+    /* The board application owns shutdown. An entry that returns stays here. */
+    e.emit("jump", loc, 0, 0);
+}
+
 extern "C" void code_patch_call(types::Code *code, const types::Target *target, source::Location loc, types::size_t from, types::size_t to)
 {
     Emitter e = {0};
@@ -1100,6 +1133,8 @@ static types::size_t symbol_address(const types::Module *module, source::Locatio
         const types::Global *g = &module->globals[target];
         if (g->declared)
             abi::fail(loc, "undefined linked symbol", g->name);
+        if (g->link_absolute)
+            return g->offset;
         return storage[g->storage] + g->offset;
     }
 }

@@ -8,10 +8,14 @@ enum { MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
 
 typedef struct Manifest {
     const char *target, *output, *entry;
+    types::ElfOptions elf;
     const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
     const char *tests[types::MAX_FUNCS];
+    const char *libraries[types::MAX_TARGET_IMPORTS];
+    types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     types::SourceModule *modules;
-    unsigned source_count, module_count, link_count, test_count;
+    unsigned source_count, module_count, link_count, test_count, library_count;
+    unsigned wasm_export_count;
 } Manifest;
 
 static int horizontal_space(char ch)
@@ -73,6 +77,30 @@ extern "C" int path_alias(const char *left, const char *right)
     return same;
 }
 
+static void read_link_library(types::Target *target, const char *path, const char *const *outputs, unsigned count, int link)
+{
+    unsigned i;
+    for (i = 0; i < count; ++i)
+        if (outputs[i] && path_alias(outputs[i], path))
+            abi::fail((source::Location){path, 0, 0}, "output path matches input", outputs[i]);
+    if (link)
+        abi::target_read_imports(target, path);
+}
+
+extern "C" void load_link_imports(types::Target *target, const char *target_path,
+                       const char *const *libraries, unsigned count, const char *const *outputs, unsigned output_count,
+                       int link)
+{
+    char *path = abi::target_import_path(target, target_path);
+    unsigned i;
+    if (path) {
+        read_link_library(target, path, outputs, output_count, link);
+        abi::host_resize(path, 0);
+    }
+    for (i = 0; i < count; ++i)
+        read_link_library(target, libraries[i], outputs, output_count, link);
+}
+
 static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
 {
     types::size_t length = 0;
@@ -95,6 +123,19 @@ static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
 }
 
 impl Manifest {
+    void add_wasm_export(char *value, source::Location loc)
+    {
+        char *symbol = value;
+        while (*symbol && !horizontal_space(*symbol))
+            ++symbol;
+        if (!*symbol || self->wasm_export_count == types::MAX_WASM_EXPORTS)
+            abi::fail(loc, "expected a WebAssembly export name and symbol", value);
+        *symbol++ = 0;
+        while (horizontal_space(*symbol))
+            ++symbol;
+        self->wasm_exports[self->wasm_export_count++] = (types::WasmExport){value, symbol, loc};
+    }
+
     types::SourceModule *find_module(const char *id) const
     {
         unsigned i;
@@ -183,6 +224,12 @@ impl Manifest {
                     if (self->link_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many linked modules", 0);
                     self->links[self->link_count++] = value;
+                } else if (!abi::strcmp(key, "import-library")) {
+                    if (self->library_count == types::MAX_TARGET_IMPORTS)
+                        abi::fail(loc, "too many manifest import libraries", value);
+                    self->libraries[self->library_count++] = value;
+                } else if (!abi::strcmp(key, "wasm-export")) {
+                    self->add_wasm_export(value, loc);
                 } else if (!abi::strcmp(key, "test")) {
                     if (self->test_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many test roots", value);
@@ -191,7 +238,7 @@ impl Manifest {
                     if (self->source_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many manifest sources", 0);
                     self->sources[self->source_count++] = value;
-                } else {
+                } else if (!abi::set_elf_option(&self->elf, key, value, loc)) {
                     abi::fail(loc, "unknown manifest directive", key);
                 }
             }
@@ -1258,8 +1305,12 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     digest_bytes(cache->compiler, program, size);
     abi::host_resize(program, 0);
     abi::digest_init(&digest);
-    abi::digest_update(&digest, description, abi::strlen(description));
-    abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    if (target->format == types::OBJECT_ELF) {
+        abi::digest_update(&digest, description, abi::strlen(description));
+        abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    } else {
+        abi::digest_update(&digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof target->object_profiles[types::TARGET_PROFILE_COMPILE]);
+    }
     abi::put_le(strategy, options->optimization, sizeof strategy);
     abi::digest_update(&digest, strategy, sizeof strategy);
     abi::digest_finish(&digest, cache->target);
@@ -1339,6 +1390,8 @@ static int matching_cache_format(types::ObjectFormat format, const unsigned char
         return size >= 32 && !abi::memcmp(bytes, "\317\372\355\376", 4);
     if (format == types::OBJECT_COFF)
         return size >= 20 && bytes[0] == 0x64 && bytes[1] == 0x86;
+    if (format == types::OBJECT_WASM)
+        return size >= sizeof "ir 1\ntarget " - 1 && !abi::memcmp(bytes, "ir 1\ntarget ", sizeof "ir 1\ntarget " - 1);
     return size >= 64 && !abi::memcmp(bytes, "\177ELF", 4);
 }
 
@@ -1351,7 +1404,10 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
     char *path;
     module_key(cache, unit, entry);
     path = cache_path(cache, unit->cache_key);
-    bytes = abi::host_read_cache(path, &size);
+    if (cache->format == types::OBJECT_WASM)
+        bytes = abi::host_read_bounded(path, &size, types::MAX_WASM_OBJECT_SIZE, 1);
+    else
+        bytes = abi::host_read_cache(path, &size);
     abi::host_resize(path, 0);
     if (bytes && size >= CACHE_TRAILER) {
         types::size_t payload = size - CACHE_TRAILER;
@@ -1381,8 +1437,14 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     types::size_t object_size = object ? object->size : 0;
     types::size_t payload = object_size + unit->interface_size;
     types::size_t length = payload + CACHE_TRAILER;
-    unsigned char *bytes = abi::host_resize(0, length), *trailer = bytes + payload;
-    char *path = cache_path(cache, unit->cache_key);
+    unsigned char *bytes, *trailer;
+    char *path;
+    /* Do not publish a Wasm cache entry the reader cannot use. */
+    if (cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE)
+        return;
+    bytes = abi::host_resize(0, length);
+    trailer = bytes + payload;
+    path = cache_path(cache, unit->cache_key);
     if (object)
         abi::memcpy(bytes, object->bytes, object_size);
     abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
@@ -1424,11 +1486,15 @@ impl ModuleBuild {
                 }
             } else {
                 if (object_view(view, ir, owners, unit + 1)) {
-                    abi::compile(code, view, self->target, 0, 1);
-                    name_object_locals(view);
                     object->path = module->path;
-                    object->bytes = abi::object_image(self->target, view, code, 0, &object->size);
-                    abi::code_reset(code);
+                    if (self->target->format == types::OBJECT_WASM) {
+                        object->bytes = abi::wasm_object_image(view, &object->size);
+                    } else {
+                        abi::compile(code, view, self->target, 0, 1);
+                        name_object_locals(view);
+                        object->bytes = abi::object_image(self->target, view, code, 0, &object->size);
+                        abi::code_reset(code);
+                    }
                     ++count;
                     ++stats->generated;
                     stats->record_module(module->name, "generated");
@@ -1581,10 +1647,14 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             types::MutationInput input = {tests, &owners, build.order, 0, 0};
             compile_mutation_batches(ir, t, code, &input);
         } else if (objects) {
-            abi::compile(code, ir, t, 0, 1);
             objects[0].path = build.order[0]->path;
-            objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
-            abi::code_reset(code);
+            if (t->format == types::OBJECT_WASM) {
+                objects[0].bytes = abi::wasm_object_image(ir, &objects[0].size);
+            } else {
+                abi::compile(code, ir, t, 0, 1);
+                objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
+                abi::code_reset(code);
+            }
             object_count = 1;
         }
     } else {
@@ -1607,7 +1677,8 @@ static void check_build_output_path(const Manifest *config, const char *manifest
                                     const char *output)
 {
     unsigned i;
-    int alias = path_alias(output, manifest) || path_alias(output, target_path);
+    int alias = path_alias(output, manifest) || path_alias(output, target_path) ||
+                (config->elf.layout && path_alias(output, config->elf.layout));
     for (i = 0; !alias && i < config->module_count; ++i)
         alias = path_alias(output, config->modules[i].path);
     for (i = 0; !alias && i < config->source_count; ++i)
@@ -1616,8 +1687,9 @@ static void check_build_output_path(const Manifest *config, const char *manifest
         abi::fail((source::Location){manifest, 0, 0}, "output path matches input", output);
 }
 
-static void check_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
-                                const char *output, types::BuildFormat format, const types::BuildOptions *options)
+static void prepare_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
+                                  const char *output, types::BuildFormat format, const types::BuildOptions *options,
+                                  types::Target *target)
 {
     const char suffix[] = ".deps.h";
     const char *outputs[4];
@@ -1636,6 +1708,8 @@ static void check_build_outputs(const Manifest *config, const char *manifest, co
     }
     for (i = 0; i < count; ++i)
         check_build_output_path(config, manifest, target_path, outputs[i]);
+    abi::load_link_imports(target, target_path, config->libraries, config->library_count, outputs, count,
+                           format == types::BUILD_EXECUTABLE);
     abi::host_resize(header, 0);
 }
 
@@ -1652,6 +1726,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
     unsigned i;
+    int bare, wasm;
 
     config.read(text, manifest);
     if (!output)
@@ -1676,10 +1751,17 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         target_path = config.target;
     if (!target_path || !*target_path)
         abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
-    check_build_outputs(&config, manifest, target_path, output, format, options);
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    wasm = t->format == types::OBJECT_WASM;
+    bare = abi::check_elf_options(&config.elf, t, format == types::BUILD_EXECUTABLE, profile != 0,
+                                  (source::Location){manifest, 0, 0});
+    prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
+    if (wasm && (format == types::BUILD_HOST_C || profile || config.entry || config.test_count))
+        abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support hosted build options", t->name);
+    if (config.wasm_export_count && (!wasm || format != types::BUILD_EXECUTABLE))
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly executable output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -1709,9 +1791,13 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::pe_check_main(t, m);
         if (profile)
             coverage_entry(profile, m);
-        abi::compile(code, m, t, 0, 1);
-        object->bytes = abi::object_image(t, m, code, 0, &object->size);
-        abi::code_reset(code);
+        if (wasm) {
+            object->bytes = abi::wasm_object_image(m, &object->size);
+        } else {
+            abi::compile(code, m, t, 0, 1);
+            object->bytes = abi::object_image(t, m, code, 0, &object->size);
+            abi::code_reset(code);
+        }
         abi::ir_free_module(m);
         abi::host_resize(source.text, 0);
     }
@@ -1723,8 +1809,10 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     if (profile) {
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
+    } else if (wasm) {
+        abi::wasm_link(output, t, m, objects, i, config.wasm_exports, config.wasm_export_count);
     } else {
-        abi::object_link_images(output, t, m, code, objects, i);
+        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : 0);
     }
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;
@@ -2911,7 +2999,7 @@ static void describe_mutation_run(HostText *log, const char *manifest, const typ
 static void link_test_program(char *program, const types::Target *target, types::Module *module,
                               types::Code *code, types::ObjectImage objects[2])
 {
-    abi::object_link_images(program, target, module, code, objects, 2);
+    abi::object_link_images(program, target, module, code, objects, 2, 0);
     abi::code_reset(code);
     abi::ir_free_module(module);
 }
@@ -3097,6 +3185,8 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     suite.batch_size = options->batch_size;
     suite.filter = options->filter;
     config.read(text, manifest);
+    if (config.wasm_export_count)
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", 0);
     if (!config.test_count || config.source_count)
         abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
     target_path = options->target_path ? options->target_path : config.target;
@@ -3107,8 +3197,13 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     description = abi::host_read(target_path);
     abi::parser_init(&parser, target_path, description);
     abi::target_parse(target, &parser);
+    abi::check_elf_options(&config.elf, target, 0, 0, parser.loc);
+    if (!abi::strcmp(target->os, "none") && !options->list)
+        abi::fail(parser.loc, "native test execution requires a hosted target", target->name);
     if (target->format == types::OBJECT_COFF && !options->list)
         abi::fail(parser.loc, "Windows native test runtime is unavailable", target->name);
+    abi::load_link_imports(target, target_path, config.libraries, config.library_count, &options->coverage_map, 1,
+                           !options->list);
     if (profile) {
         abi::coverage_begin(profile, target);
         coverage.test_profiles = 1;

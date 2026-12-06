@@ -2,6 +2,7 @@ module test.unit;
 
 import ccx.abi as abi;
 import ccx.types as types;
+import ccx.location as source;
 
 extern "C" _Noreturn void exit(int status);
 extern "C" int puts(const char *text);
@@ -176,6 +177,21 @@ static void sha256(void)
     check(!abi::memcmp(bytes, expected, sizeof bytes), "SHA-256 of abc split across updates");
 }
 
+static void bare_options(void)
+{
+    types::ElfOptions options = {0};
+    source::Location loc = {0};
+    abi::memset(&target, 0, sizeof target);
+    target.format = types::OBJECT_ELF;
+    abi::strcpy(target.os, "none");
+    check(abi::set_elf_option(&options, "entry-symbol", "boot", loc), "recognize bare ELF entry option");
+    check(options.entry && !abi::strcmp(options.entry, "boot"), "store the entry symbol in the entry option");
+    check(abi::set_elf_option(&options, "runtime", "none", loc), "recognize bare ELF runtime option");
+    check(abi::set_elf_option(&options, "startup", "none", loc), "recognize bare ELF startup option");
+    check(abi::set_elf_option(&options, "memory-layout", "fixture.layout", loc), "recognize bare ELF layout option");
+    check(abi::check_elf_options(&options, &target, 1, 0, loc) == 1, "select the bare ELF link path");
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -183,7 +199,8 @@ int main(int argc, char **argv)
         void (*run)(void);
     } cases[] = {
         {"lexer", lexer}, {"encoding", encoding}, {"data", data_layout}, {"ir", ir_model},
-        {"ir-coverage", ir_coverage}, {"ir-pipeline", ir_pipeline}, {"sha256", sha256}
+        {"ir-coverage", ir_coverage}, {"ir-pipeline", ir_pipeline}, {"sha256", sha256},
+        {"bare-options", bare_options}
     };
     unsigned i, ran = 0;
     if (argc == 2 && !abi::strcmp(argv[1], "invalid-ir-pass")) {

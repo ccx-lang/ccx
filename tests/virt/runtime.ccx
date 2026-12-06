@@ -1,0 +1,19 @@
+module tests.virt.runtime;
+
+import board.rv64_virt as board;
+
+export void print(const char *text)
+{
+    volatile unsigned char *uart = (volatile unsigned char *)board::UART0;
+    while (*text) {
+        while (!(uart[5] & 0x20)) {}
+        uart[0] = (unsigned char)*text++;
+    }
+    while (!(uart[5] & 0x40)) {}
+}
+
+export void finish(unsigned status)
+{
+    volatile unsigned *device = (volatile unsigned *)board::TEST_DEVICE;
+    *device = status ? (status << 16) | 0x3333 : 0x5555;
+}

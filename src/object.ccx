@@ -4,6 +4,49 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
+extern "C" int set_elf_option(types::ElfOptions *options, const char *key, const char *value, source::Location loc)
+{
+    const char **slot;
+    if (!abi::strcmp(key, "runtime"))
+        slot = &options->runtime;
+    else if (!abi::strcmp(key, "startup"))
+        slot = &options->startup;
+    else if (!abi::strcmp(key, "entry-symbol"))
+        slot = &options->entry;
+    else if (!abi::strcmp(key, "memory-layout"))
+        slot = &options->layout;
+    else
+        return 0;
+    if (*slot || !*value)
+        abi::fail(loc, "empty or duplicate bare ELF option", key);
+    *slot = value;
+    return 1;
+}
+
+extern "C" int check_elf_options(const types::ElfOptions *options, const types::Target *target,
+                      int executable, int coverage, source::Location loc)
+{
+    int present = options->runtime || options->startup || options->entry || options->layout;
+    int bare = target->format == types::OBJECT_ELF && !abi::strcmp(target->os, "none");
+    if (!executable) {
+        if (present)
+            abi::fail(loc, "bare ELF options require executable output", 0);
+        return 0;
+    }
+    if (present && !bare)
+        abi::fail(loc, "bare ELF options require an ELF target with platform none", target->name);
+    if (!bare)
+        return 0;
+    if (!options->runtime || abi::strcmp(options->runtime, "none") ||
+        !options->startup || !options->entry || !options->layout)
+        abi::fail(loc, "bare ELF requires runtime none, startup, entry-symbol and memory-layout", target->name);
+    if (abi::strcmp(options->startup, "none") && abi::strcmp(options->startup, "rv64.virt"))
+        abi::fail(loc, "unsupported bare ELF startup", options->startup);
+    if (coverage)
+        abi::fail(loc, "coverage requires a hosted executable", target->name);
+    return 1;
+}
+
 extern "C" unsigned char *object_image(const types::Target *target, const types::Module *module,
                                        types::Code *code, int executable, types::size_t *size)
 {
@@ -30,9 +73,15 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
 }
 
 extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
-                                    types::Code *code, const types::ObjectImage *images, unsigned count)
+                                    types::Code *code, const types::ObjectImage *images, unsigned count,
+                                    const types::ElfOptions *options)
 {
-    if (target->format == types::OBJECT_COFF) {
+    if (options) {
+        types::size_t size;
+        unsigned char *image = abi::elf_bare_image(target, symbols, code, images, count, options, &size);
+        abi::host_write(path, image, size, 1);
+        abi::host_resize(image, 0);
+    } else if (target->format == types::OBJECT_COFF) {
         abi::pe_link(path, target, images, count);
     } else if (target->format == types::OBJECT_MACHO) {
         abi::macho_link(path, target, code, images, count, 0);
@@ -43,16 +92,17 @@ extern "C" void object_link_images(const char *path, const types::Target *target
 }
 
 extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
-                                   types::Code *code, const char *const *inputs, unsigned count)
+                                   types::Code *code, const char *const *inputs, unsigned count,
+                                   const types::ElfOptions *options)
 {
-    if (target->format != types::OBJECT_ELF) {
+    if (target->format != types::OBJECT_ELF || options) {
         types::ObjectImage images[types::MAX_FUNCS];
         unsigned i;
         for (i = 0; i < count; ++i) {
             images[i].path = inputs[i];
             images[i].bytes = abi::host_read_binary(inputs[i], &images[i].size);
         }
-        abi::object_link_images(path, target, symbols, code, images, count);
+        abi::object_link_images(path, target, symbols, code, images, count, options);
         for (i = 0; i < count; ++i)
             abi::host_resize(images[i].bytes, 0);
     } else {

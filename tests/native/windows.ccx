@@ -55,11 +55,15 @@ static void function(types::Function *fun, const char *name, unsigned offset, un
 static void prepare(void)
 {
     const char *path = "targets/x86-64-windows-llp64.target";
-    char *description = abi::host_read(path);
+    char *description = abi::host_read(path), *imports;
     types::Parser parser;
     abi::parser_init(&parser, path, description);
     abi::target_parse(&target, &parser);
     abi::host_resize(description, 0);
+    imports = abi::target_import_path(&target, path);
+    abi::target_read_imports(&target, imports);
+    abi::host_resize(imports, 0);
+    abi::target_read_imports(&target, "tests/targets/user32.imports");
     module.count = 2;
     function(&module.functions[0], "late_function", 16, 0x80028, 0x80000);
     function(&module.functions[1], "main", 0, 40, 32);

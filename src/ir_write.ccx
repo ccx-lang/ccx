@@ -2,20 +2,25 @@ module ccx.ir_write;
 
 import ccx.types as types;
 import ccx.abi as abi;
+import ccx.location as source;
 
 typedef struct Text {
     char *data;
-    types::size_t size, capacity;
+    types::size_t size, capacity, limit;
 } Text;
 
 impl Text {
     void append(const char *s)
     {
         types::size_t n = abi::strlen(s);
+        if (self->limit && n > self->limit - self->size)
+            abi::fail((source::Location){0}, "WebAssembly object exceeds size limit", 0);
         if (n > self->capacity - self->size) {
             types::size_t capacity = self->capacity ? self->capacity * 2 : 256;
             if (capacity < self->size + n)
                 capacity = self->size + n;
+            if (self->limit && capacity > self->limit)
+                capacity = self->limit;
             self->data = abi::host_resize(self->data, capacity);
             self->capacity = capacity;
         }
@@ -250,10 +255,11 @@ impl Text {
     }
 }
 
-extern "C" void ir_write(const char *path, const types::Module *m)
+static unsigned char *ir_image(const types::Module *m, types::size_t *size, types::size_t limit)
 {
     Text t = {0};
     unsigned i, b, o;
+    t.limit = limit;
     t.append("ir 1\ntarget ");
     t.append(m->target);
     if (m->layout) {
@@ -263,7 +269,7 @@ extern "C" void ir_write(const char *path, const types::Module *m)
     t.append("\n");
     for (i = 0; i < m->global_count; ++i) {
         const types::Global *g = &m->globals[i];
-        unsigned n = g->initial ? g->size : 0, index;
+        unsigned n = !g->declared && g->initial ? g->size : 0, index;
         t.append(g->internal ? "\nlocal " : "\n");
         t.append(g->declared ? "extern global @" : "global @");
         t.append(g->name);
@@ -328,6 +334,19 @@ extern "C" void ir_write(const char *path, const types::Module *m)
         }
         t.append("}\n");
     }
-    abi::host_write(path, t.data, t.size, 0);
-    abi::host_resize(t.data, 0);
+    *size = t.size;
+    return (unsigned char *)t.data;
+}
+
+extern "C" unsigned char *wasm_object_image(const types::Module *m, types::size_t *size)
+{
+    return ir_image(m, size, types::MAX_WASM_OBJECT_SIZE);
+}
+
+extern "C" void ir_write(const char *path, const types::Module *m)
+{
+    types::size_t size;
+    unsigned char *text = ir_image(m, &size, 0);
+    abi::host_write(path, text, size, 0);
+    abi::host_resize(text, 0);
 }

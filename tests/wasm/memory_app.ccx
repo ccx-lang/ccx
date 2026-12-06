@@ -1,0 +1,34 @@
+module wasm.app;
+import wasm.state as state;
+
+static int helper(int x) { return x * 2; }
+
+static int recursive_sum(int depth, int *parent)
+{
+    int slot = depth;
+    if (depth)
+        slot += recursive_sum(depth - 1, &slot);
+    return slot + *parent;
+}
+
+export int step(int delta)
+{
+    int local = *state::cursor;
+    int old = state::accumulate(&local, helper(delta));
+    *state::cursor += 1;
+    return old + local + recursive_sum(2, &local);
+}
+
+export int widths(void) { return state::widths(); }
+export int current_total(void) { return state::total; }
+
+export int byte_at(const unsigned char *address) { return *address; }
+
+export int main(void)
+{
+    if (current_total() != 0 || step(3) != 80 || current_total() != 37)
+        return 1;
+    if (step(-1) != 103 || current_total() != 67 || widths() != 65782)
+        return 2;
+    return 42;
+}

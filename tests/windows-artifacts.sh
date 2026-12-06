@@ -7,7 +7,7 @@ clang=${3:-}
 target=x86-64-windows-llp64
 mkdir -p "$out"
 
-"$ccx" --target="$target" --emit=exe tests/pe.c -o "$out/imports.exe"
+"$ccx" --target="$target" --emit=exe --import-library=tests/targets/user32.imports tests/pe.c -o "$out/imports.exe"
 "$ccx" build tests/modules/build.ccx --target-file="targets/$target.target" -o "$out/modules.exe"
 if [ -n "$clang" ]; then
     "$ccx" --target="$target" --emit=obj tests/coff_abi.c -o "$out/ccx.obj"

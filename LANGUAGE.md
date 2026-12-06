@@ -102,8 +102,11 @@ qualified-name = identifier [ "::" identifier ] ;
 | `source 路径` | 登记普通 C 子集翻译单元。 |
 | `entry 模块名` | 为可执行程序选择提供 `main` 的模块。 |
 | `link 模块名` | 将模块纳入构建，即使入口模块没有导入它。常用于纳入 C ABI 的实现。 |
+| `import-library 路径` | 在目标默认库之外，为可执行构建或测试运行链接添加库导入清单。可以重复登记。 |
 
-产物路径以及 `--stats`、`--coverage-map` 的输出不能与清单、目标描述、登记的源码或彼此相同。构建在写出任何文件前检查这些路径。[输出写入与路径检查](DESIGN.md#零依赖与自举)
+产物路径以及 `--stats`、`--coverage-map` 的输出不能与清单、目标描述、库导入清单、登记的源码或彼此相同。构建在写出任何文件前检查这些路径。[输出写入与路径检查](DESIGN.md#零依赖与自举)
+
+单文件和对象链接使用 `--import-library=FILE` 添加相同格式的导入清单。模块构建及测试通过 `import-library` 登记路径。目标默认清单的路径相对于 `.target`，显式选择的清单路径相对于工作目录。生成对象时可保留尚未解析的外部符号，只在最终链接时读取库符号。[库导入格式](DESIGN.md#平台库导入清单)
 
 ### 目标配置
 
@@ -279,6 +282,60 @@ export int next(int value) {
 ```
 
 `increment` 可由同一清单的普通 C 翻译单元实现。也可用目标平台的外部工具链生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。
+
+### 裸机构建
+
+选用 `riscv64-none-lp64` 目标可生成裸机对象，再和提供入口的可重定位对象一起链接。下面假设 `entry.o` 定义全局文本符号 `_start`，并负责处理启动时的 CPU 状态。
+
+```sh
+./ccx --target=riscv64-none-lp64 --emit=obj app.c -o build/app.o
+./ccx --target=riscv64-none-lp64 --emit=exe \
+    --runtime=none --startup=none --entry-symbol=_start \
+    --memory-layout=tests/targets/bare_elf.layout entry.o build/app.o -o build/board.elf
+```
+
+若 `app.c` 自己定义 `_start`，可将其交给 `ccx build`。已有的 `entry` 继续指定构建入口模块，`entry-symbol` 指定 ELF 入口符号。
+
+```text
+target targets/riscv64-none-lp64.target
+runtime none
+startup none
+entry-symbol _start
+memory-layout tests/targets/bare_elf.layout
+source app.c
+```
+
+使用入口代码时可声明 `extern char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。选择 `startup none` 时由调用者提供入口。原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](DESIGN.md#裸机-elf)
+
+构建 QEMU RV64 `virt` 程序时，可在清单中使用 `startup rv64.virt`，将 `entry-symbol` 设为 `_start`。CCX 生成这个入口，并在初始化栈和 BSS 后调用应用的 `extern "C" void ccx_boot(void)`。普通 C 或文本 IR 单文件也可用 `--startup=rv64.virt`。以下命令使用仓库内的板级布局及测试运行时。
+
+```sh
+./ccx build tests/virt/boot.build -o build/rv64-virt.elf
+make check-rv64-virt
+```
+
+应用可通过自己的运行时结束执行。若 `ccx_boot` 返回，启动桩会原地停驻。[RV64 virt 验收记录](FREESTANDING_WASM_PLAN.md#rv64-virt-启动验收记录)
+
+### WebAssembly
+
+`wasm32-none` 采用 ILP32。指针、`int` 和 `long` 占 4 字节，`long long` 占 8 字节。支持整数运算、指针访问、静态数据、BSS、栈对象、直接调用、分支和循环。输出采用 Core 1.0，实例化后由宿主调用导出函数。
+
+```sh
+./ccx --target=wasm32-none --emit=exe --wasm-export=sum=sum tests/wasm/core.c -o build/sum.wasm
+./ccx build tests/wasm/memory.build --cache-dir=build/wasm-cache --stats=build/wasm.stats -o build/memory.wasm
+```
+
+选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。用 `app.math::answer` 指定 CCX 模块中的函数，用 `@memory` 显式导出线性内存。Wasm 导出可显式选择私有函数，源码中的 `export` 控制 CCX 模块间可见性。链接多个对象时，导出表优先选择同名公开定义，其次选择唯一的同名私有定义。
+
+以 `--emit=obj` 从 C、文本 IR 或仅含模块的构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](tests/wasm/memory.build) · [Wasm 后端设计](DESIGN.md#webassembly)
+
+```sh
+./ccx --target=wasm32-none --emit=obj provider.c -o build/provider.o
+./ccx --target=wasm32-none --emit=obj consumer.c -o build/consumer.o
+./ccx --target=wasm32-none --emit=exe --wasm-export=run=run build/consumer.o build/provider.o -o build/app.wasm
+```
+
+间接调用、函数指针、聚合按值调用 ABI、标准 Wasm 可重定位对象互操作和 WASI 留待后续阶段。[WebAssembly 计划](FREESTANDING_WASM_PLAN.md#5-补齐-wasm-线性内存和跨模块链接)
 
 ## 原生单元测试
 

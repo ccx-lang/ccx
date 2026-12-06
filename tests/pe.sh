@@ -10,7 +10,7 @@ clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
 
 sh tests/windows-artifacts.sh "$ccx" "$tmp" "$clang"
 "$ccx" --target="$profile" --emit=ir tests/pe.c -o "$tmp/imports.ir"
-"$ccx" --emit=exe "$tmp/imports.ir" -o "$tmp/roundtrip.exe"
+"$ccx" --emit=exe --import-library=tests/targets/user32.imports "$tmp/imports.ir" -o "$tmp/roundtrip.exe"
 cmp "$tmp/imports.exe" "$tmp/roundtrip.exe"
 
 reject()
@@ -29,6 +29,14 @@ reject 'PE entry must be int main(void)' "$tmp/bad-main.c"
 printf 'extern int absent(void); int main(void) { return absent(); }\n' > "$tmp/undefined.c"
 reject 'undefined COFF symbol: absent' "$tmp/undefined.c"
 "$ccx" --target="$profile" --emit=obj tests/pe.c -o "$tmp/imports.obj"
+reject 'undefined COFF symbol: IsWindow' "$tmp/imports.obj"
+"$ccx" --target="$profile" --emit=exe --import-library=tests/targets/user32.imports \
+    "$tmp/imports.obj" -o "$tmp/imports_relinked.exe"
+cmp "$tmp/imports.exe" "$tmp/imports_relinked.exe"
+printf 'target targets/%s.target\nimport-library tests/targets/user32.imports\nsource tests/pe.c\n' "$profile" > "$tmp/imports.build"
+"$ccx" build "$tmp/imports.build" -o "$tmp/imports_manifest.exe"
+cmp "$tmp/imports.exe" "$tmp/imports_manifest.exe"
+reject 'duplicate library import: ExitProcess' --import-library=targets/kernel32.imports "$tmp/imports.obj"
 reject 'duplicate COFF symbol: main' "$tmp/imports.obj" "$tmp/imports.obj"
 dd if="$tmp/imports.obj" of="$tmp/truncated.obj" bs=1 count=19 2>/dev/null
 reject 'COFF object range exceeds input' "$tmp/truncated.obj"
@@ -37,7 +45,7 @@ reloc=$(od -An -tu4 -j 44 -N 4 "$tmp/imports.obj" | tr -d '[:space:]')
 test "$reloc" -ge 20
 cp "$tmp/imports.obj" "$tmp/past-end.obj"
 printf '\377\377\377\377' | dd of="$tmp/past-end.obj" bs=1 seek="$reloc" conv=notrunc 2>/dev/null
-reject 'COFF relocation exceeds section' "$tmp/past-end.obj"
+reject 'COFF relocation exceeds section' --import-library=tests/targets/user32.imports "$tmp/past-end.obj"
 
 if [ -n "$clang" ]; then
     printf 'const char *volatile text = "literal"; int main(void) { return *text; }\n' > "$tmp/string.c"
@@ -61,6 +69,9 @@ grep -q 'Symbol: ExitProcess' "$tmp/pe.txt"
 grep -q 'Symbol: RtlLookupFunctionEntry' "$tmp/pe.txt"
 grep -q 'Type: DIR64' "$tmp/pe.txt"
 grep -q 'SAVE_NONVOL reg=R12' "$tmp/pe.txt"
+"$reader" --coff-imports "$tmp/modules.exe" > "$tmp/modules.txt"
+grep -q 'Symbol: ExitProcess' "$tmp/modules.txt"
+if grep -q 'Name: USER32.dll' "$tmp/modules.txt"; then exit 1; fi
 if [ -n "$clang" ]; then
     "$reader" --coff-imports "$tmp/dllimport.exe" > "$tmp/dllimport.txt"
     grep -q 'Symbol: GetCurrentThreadId' "$tmp/dllimport.txt"

@@ -1,0 +1,258 @@
+#!/bin/sh
+set -eu
+
+ccx=$1
+mode=${2:---run}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+output=${3:-$tmp}
+mkdir -p "$output"
+
+core() {
+    "$ccx" --emit=exe --wasm-export=sum=sum --wasm-export=wide=wide --wasm-export=truncate_pointer=truncate_pointer \
+        --wasm-export=widen_pointer=widen_pointer --wasm-export=offsets=offsets "$@"
+}
+core --target=wasm32-none tests/wasm/core.c -o "$output/core.wasm"
+core --target=wasm32-none -O1 tests/wasm/core.c -o "$output/optimized.wasm"
+"$ccx" --target=wasm32-none --emit=ir tests/wasm/core.c -o "$tmp/core.ir"
+core "$tmp/core.ir" -o "$output/roundtrip.wasm"
+cmp "$output/core.wasm" "$output/roundtrip.wasm"
+"$ccx" --emit=exe --wasm-export=exchange=exchange --wasm-export=wide_condition=wide_condition \
+    --wasm-export=trap=trap tests/wasm/flow.ir -o "$output/flow.wasm"
+"$ccx" build tests/wasm/module.build -o "$output/module.wasm"
+"$ccx" build tests/wasm/module.build -o "$tmp/repeated.wasm"
+cmp "$output/module.wasm" "$tmp/repeated.wasm"
+sed 's/app.math::answer/app.math::increment/' tests/wasm/module.build > "$tmp/private.build"
+"$ccx" build "$tmp/private.build" -o "$output/private.wasm"
+"$ccx" build tests/wasm/module.build --cache-dir="$tmp/export-cache" -o "$tmp/seed.wasm"
+"$ccx" build "$tmp/private.build" --cache-dir="$tmp/export-cache" --stats="$tmp/private.stats" -o "$tmp/private-warm.wasm"
+grep -qx 'generated 0' "$tmp/private.stats"
+grep -qx 'reused 1' "$tmp/private.stats"
+cmp "$output/private.wasm" "$tmp/private-warm.wasm"
+"$ccx" --emit=exe --wasm-export=compute=app.math::compute --wasm-export=alias=app.math::compute \
+    tests/wasm/encoding.ir -o "$output/encoding.wasm"
+
+cp tests/wasm/memory_state.ccx "$tmp/state.ccx"
+sed "s|tests/wasm/memory_state.ccx|$tmp/state.ccx|" tests/wasm/memory.build > "$tmp/cache.build"
+cached_build() {
+    "$ccx" build "$tmp/cache.build" --cache-dir="$tmp/cache" "$@"
+}
+cached_build --stats="$tmp/cold.stats" -o "$output/memory.wasm"
+cached_build --stats="$tmp/warm.stats" -o "$tmp/warm.wasm"
+grep -qx 'generated 2' "$tmp/cold.stats"
+grep -qx 'generated 0' "$tmp/warm.stats"
+grep -qx 'reused 2' "$tmp/warm.stats"
+cmp "$output/memory.wasm" "$tmp/warm.wasm"
+sed 's/{11, 30, 17}/{11, 31, 17}/' tests/wasm/memory_state.ccx > "$tmp/state.ccx"
+cached_build --stats="$tmp/implementation.stats" -o "$tmp/implementation.wasm"
+grep -qx 'module wasm.state generated' "$tmp/implementation.stats"
+grep -qx 'module wasm.app reused' "$tmp/implementation.stats"
+if cmp -s "$output/memory.wasm" "$tmp/implementation.wasm"; then
+    printf 'modified static initializer did not change the Wasm image\n' >&2
+    exit 1
+fi
+sed 's/int delta)/long long delta)/' tests/wasm/memory_state.ccx > "$tmp/state.ccx"
+cached_build --stats="$tmp/interface.stats" -o "$tmp/interface.wasm"
+grep -qx 'generated 2' "$tmp/interface.stats"
+sed 's/char signed;/char unsigned;/' targets/wasm32-none.target > "$tmp/unsigned.target"
+cached_build --target-file="$tmp/unsigned.target" --stats="$tmp/target.stats" -o "$tmp/target.wasm"
+grep -qx 'generated 2' "$tmp/target.stats"
+"$ccx" build tests/wasm/memory.build -O1 -o "$output/memory-optimized.wasm"
+
+sed '/^wasm-export /d' tests/wasm/memory.build > "$tmp/memory.build"
+printf 'entry wasm.app\n' >> "$tmp/memory-native.build"
+cat "$tmp/memory.build" >> "$tmp/memory-native.build"
+"$ccx" build "$tmp/memory.build" --emit=obj -o "$tmp/modules.o"
+"$ccx" --target=wasm32-none --emit=exe --wasm-export=step=wasm.app::step "$tmp/modules.o" -o "$output/modules-object.wasm"
+
+"$ccx" --emit=exe --wasm-export=read=read --wasm-export=memory=@memory tests/wasm/memory_encoding.ir -o "$output/memory-encoding.wasm"
+"$ccx" --emit=exe --wasm-export=recurse=recurse tests/wasm/stack.ir -o "$output/stack.wasm"
+
+# Compile independent translation units with common private names and a pointer that
+# must be fixed up to another object's data. Read the private data from both units.
+cat > "$tmp/provider.c" <<'EOF'
+static int hidden[2] = {4, 8};
+static int helper(void) { return hidden[1]; }
+int shared[2] = {7, 5};
+int offset(int x) { return x + helper(); }
+EOF
+cat > "$tmp/consumer.c" <<'EOF'
+extern int offset(int x);
+extern int shared[2];
+static int hidden[2] = {12, 24};
+static int helper(void) { return hidden[0]; }
+static int *pointer = shared + 1;
+int answer(void) { return offset(*pointer) + helper(); }
+EOF
+wasm_object() {
+    "$ccx" --target=wasm32-none --emit=obj "$@"
+}
+wasm_object "$tmp/provider.c" -o "$tmp/provider.o"
+wasm_object "$tmp/consumer.c" -o "$tmp/consumer.o"
+printf 'target targets/wasm32-none.target\nsource %s/provider.c\nwasm-export helper helper\n' "$tmp" > "$tmp/private-c.build"
+"$ccx" build "$tmp/private-c.build" -o "$output/private-c.wasm"
+link_objects() {
+    "$ccx" --target=wasm32-none --emit=exe --wasm-export=answer=answer "$@"
+}
+link_objects "$tmp/consumer.o" "$tmp/provider.o" -o "$output/objects.wasm"
+link_objects "$tmp/provider.o" "$tmp/consumer.o" -o "$output/reversed.wasm"
+wasm_object tests/wasm/memory_encoding.ir -o "$tmp/encoding.o"
+"$ccx" --emit=ir tests/wasm/memory_encoding.ir -o "$tmp/canonical.ir"
+cmp "$tmp/canonical.ir" "$tmp/encoding.o"
+
+static_data() {
+    awk -v globals="$1" -v chunks="$2" 'BEGIN {
+        for (i = 0; i < 1000; ++i)
+            chunk = chunk "x"
+        for (g = 0; g < globals; ++g) {
+            printf "unsigned char data_%d[%d] =\n", g, 1000 * chunks + 1
+            for (i = 0; i < chunks; ++i)
+                print "\"" chunk "\""
+            print ";"
+        }
+        print "int answer(void) { return data_0[1] + data_1[1]; }"
+    }'
+}
+# Decimal IR initializers expand this source beyond the ordinary 16 MiB input limit.
+static_data 2 1800 > "$tmp/large.c"
+wasm_object "$tmp/large.c" -o "$tmp/large.o"
+link_objects "$tmp/large.c" -o "$tmp/large-direct.wasm"
+link_objects "$tmp/large.o" -o "$output/large.wasm"
+cmp "$tmp/large-direct.wasm" "$output/large.wasm"
+{
+    printf 'module wasm.large;\n'
+    sed 's/^int answer(/export int answer(/' "$tmp/large.c"
+} > "$tmp/large.ccx"
+printf 'target targets/wasm32-none.target\nmodule wasm.large %s/large.ccx\nwasm-export answer wasm.large::answer\n' "$tmp" > "$tmp/large.build"
+"$ccx" build "$tmp/large.build" --cache-dir="$tmp/large-cache" -o "$tmp/large-cold.wasm"
+"$ccx" build "$tmp/large.build" --cache-dir="$tmp/large-cache" --stats="$tmp/large.stats" -o "$tmp/large-warm.wasm"
+grep -qx 'generated 0' "$tmp/large.stats"
+grep -qx 'reused 1' "$tmp/large.stats"
+cmp "$tmp/large-cold.wasm" "$tmp/large-warm.wasm"
+
+"$ccx" --target=wasm32-none --emit=ir tests/wasm/layout.c -o "$tmp/layout.ir"
+grep -Fq 'global @marker data 4, 4 = {120, 86, 52, 18};' "$tmp/layout.ir"
+grep -Fq 'global @record data 24, 8 = {1, 0, 0, 0, 0, 0, 0, 0, 254, 255, 255, 255, 0, 0, 0, 0, 253, 255, 255, 255, 255, 255, 255, 255};' "$tmp/layout.ir"
+grep -Fq 'reloc @record, 4, @marker;' "$tmp/layout.ir"
+grep -Fq 'reloc @first, 0, @marker;' "$tmp/layout.ir"
+"$ccx" --emit=ir "$tmp/layout.ir" -o "$tmp/layout-roundtrip.ir"
+cmp "$tmp/layout.ir" "$tmp/layout-roundtrip.ir"
+
+reject() {
+    diagnostic=$1
+    shift
+    if "$ccx" "$@" -o "$tmp/rejected" 2>"$tmp/error"; then
+        printf 'unexpected success: %s\n' "$*" >&2
+        exit 1
+    fi
+    if ! grep -Fqe "$diagnostic" "$tmp/error"; then
+        cat "$tmp/error" >&2
+        exit 1
+    fi
+    test ! -e "$tmp/rejected"
+}
+reject 'WebAssembly requires at least one explicit export' --target=wasm32-none --emit=exe tests/wasm/core.c
+reject 'missing WebAssembly export definition: nonexistent' --target=wasm32-none --emit=exe --wasm-export=missing=nonexistent tests/wasm/core.c
+reject 'duplicate WebAssembly export: sum' --target=wasm32-none --emit=exe --wasm-export=sum=sum --wasm-export=sum=wide tests/wasm/core.c
+reject 'expected --wasm-export=NAME=SYMBOL' --target=wasm32-none --emit=exe --wasm-export=sum tests/wasm/core.c
+reject '--wasm-export requires WebAssembly executable output' --target=wasm32-none --emit=obj --wasm-export=sum=sum tests/wasm/core.c
+reject 'invalid WebAssembly export name: a/b' --target=wasm32-none --emit=exe --wasm-export=a/b=sum tests/wasm/core.c
+sed 's/^wasm-export answer .*/wasm-export answer/' tests/wasm/module.build > "$tmp/invalid-export.build"
+reject 'expected a WebAssembly export name and symbol' build "$tmp/invalid-export.build"
+reject 'wasm-export requires WebAssembly executable output' build tests/wasm/module.build --emit=obj
+reject 'WebAssembly build does not support hosted build options' build tests/wasm/module.build --emit=host-c
+reject 'WebAssembly target supports executable, object and IR output' --target=wasm32-none --emit=bin tests/wasm/core.c
+reject 'ambiguous private WebAssembly export: helper' --target=wasm32-none --emit=exe --wasm-export=helper=helper \
+    "$tmp/consumer.o" "$tmp/provider.o"
+printf 'extern int helper(void); int caller(void) { return helper(); }\n' > "$tmp/foreign.c"
+wasm_object "$tmp/foreign.c" -o "$tmp/foreign.o"
+reject 'undefined WebAssembly function: helper' --target=wasm32-none --emit=exe \
+    --wasm-export=helper=helper --wasm-export=caller=caller "$tmp/provider.o" "$tmp/foreign.o"
+dd if=/dev/zero of="$tmp/oversize.o" bs=1 count=0 seek=$((64 * 1024 * 1024 + 1)) 2>/dev/null
+reject 'file exceeds input limit' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/oversize.o"
+cat "$tmp/provider.o" > "$tmp/nul.o"
+printf '\000' >> "$tmp/nul.o"
+reject 'NUL byte in CCX WebAssembly object' --target=wasm32-none --emit=exe --wasm-export=offset=offset "$tmp/nul.o"
+printf 'int target(void) { return 42; } int (*handler)(void) = target;\n' > "$tmp/function-address.c"
+reject 'WebAssembly function addresses require a table: target' --target=wasm32-none --emit=exe \
+    --wasm-export=memory=@memory "$tmp/function-address.c"
+printf 'int invoke(int (*handler)(void)) { return handler(); }\n' > "$tmp/indirect.c"
+reject 'indirect calls require a WebAssembly table' --target=wasm32-none --emit=exe --wasm-export=invoke=invoke "$tmp/indirect.c"
+printf 'extern int missing(int x); int caller(int x) { return missing(x); }\n' > "$tmp/missing.c"
+reject 'undefined WebAssembly function: missing' --target=wasm32-none --emit=exe --wasm-export=caller=caller "$tmp/missing.c"
+reject 'undefined WebAssembly function: offset' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/consumer.o"
+reject 'duplicate WebAssembly function definition: offset' --target=wasm32-none --emit=exe --wasm-export=answer=answer \
+    "$tmp/consumer.o" "$tmp/provider.o" "$tmp/provider.o"
+sed 's/int offset(int x)/int offset(long long x)/' "$tmp/provider.c" > "$tmp/bad-signature.c"
+wasm_object "$tmp/bad-signature.c" -o "$tmp/bad-signature.o"
+reject 'incompatible WebAssembly function signature: offset' --target=wasm32-none --emit=exe \
+    --wasm-export=answer=answer "$tmp/consumer.o" "$tmp/bad-signature.o"
+sed 's/shared\[2\]/shared[3]/' "$tmp/provider.c" > "$tmp/bad-data.c"
+wasm_object "$tmp/bad-data.c" -o "$tmp/bad-data.o"
+reject 'incompatible WebAssembly data declaration: shared' --target=wasm32-none --emit=exe \
+    --wasm-export=answer=answer "$tmp/consumer.o" "$tmp/bad-data.o"
+printf 'int shared[2];\n' > "$tmp/duplicate.c"
+wasm_object "$tmp/duplicate.c" -o "$tmp/duplicate.o"
+reject 'duplicate WebAssembly data definition: shared' --target=wasm32-none --emit=exe --wasm-export=answer=answer \
+    "$tmp/provider.o" "$tmp/duplicate.o"
+sed 's/int shared\[2\] = {7, 5};/extern int shared[2];/' "$tmp/provider.c" > "$tmp/unresolved.c"
+wasm_object "$tmp/unresolved.c" -o "$tmp/unresolved.o"
+reject 'undefined WebAssembly data symbol: shared' --target=wasm32-none --emit=exe --wasm-export=answer=answer \
+    "$tmp/consumer.o" "$tmp/unresolved.o"
+sed 's/^layout .*/layout 264200/' "$tmp/provider.o" > "$tmp/wrong-layout.o"
+reject 'WebAssembly object target or data layout mismatch' --target=wasm32-none --emit=exe --wasm-export=answer=answer \
+    "$tmp/consumer.o" "$tmp/wrong-layout.o"
+reject 'expected CCX WebAssembly object' --input=obj --target=wasm32-none --emit=exe --wasm-export=answer=answer "$output/core.wasm"
+sed 's/@octets, 1;/@octets, -17;/' tests/wasm/memory_encoding.ir > "$tmp/reloc-overflow.ir"
+reject 'WebAssembly data relocation exceeds 32-bit address range' --emit=exe --wasm-export=read=read "$tmp/reloc-overflow.ir"
+printf 'ir 1\ntarget wasm32-none\nglobal @data bss 33554432, 4;\n' > "$tmp/data-overflow.ir"
+reject 'WebAssembly static storage exceeds memory limit' --emit=exe --wasm-export=memory=@memory "$tmp/data-overflow.ir"
+sed 's/^layout .*/layout 264200/' "$tmp/core.ir" > "$tmp/wrong-layout.ir"
+reject 'IR data layout does not match target' --emit=exe --wasm-export=sum=sum "$tmp/wrong-layout.ir"
+
+if [ "$mode" = '--compile-only' ]; then
+    exit 0
+fi
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    awk 'BEGIN { for (i = 0; i < 1024; ++i) printf "extern @f%d() -> i32;\n", i }'
+} > "$tmp/function-limit.o"
+reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
+    --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    awk 'BEGIN { for (i = 0; i < 4096; ++i) printf "extern global @g%d bss 4, 4;\n", i }'
+} > "$tmp/global-limit.o"
+reject 'too many linked WebAssembly data symbols' --target=wasm32-none --emit=exe \
+    --wasm-export=offset=offset "$tmp/global-limit.o" "$tmp/provider.o"
+static_data 7 1950 > "$tmp/oversize.c"
+reject 'WebAssembly object exceeds size limit' --target=wasm32-none --emit=obj "$tmp/oversize.c"
+reject 'WebAssembly output exceeds size limit' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/oversize.c"
+validator=${CCX_WASM_VALIDATOR:-$(command -v wasm-tools || command -v wasm-validate)}
+runner=${CCX_WASM_NODE:-node}
+version=$("$validator" --version)
+printf '%s\n' "$version"
+"$runner" --version
+"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -ffreestanding -fsyntax-only tests/wasm/layout.c
+for name in core optimized roundtrip flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large; do
+    case "$version" in
+        wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
+        *) "$validator" "$output/$name.wasm" ;;
+    esac
+done
+"$runner" tests/wasm/run.js "$output"
+
+. tests/runner.sh
+for machine in riscv64 aarch64 x86_64; do
+    target=targets/$(printf '%s' "$machine" | tr _ -)-linux-lp64.target
+    if find_linux_runner "$machine"; then
+        "$ccx" build "$tmp/memory-native.build" --target-file="$target" -o "$tmp/native-$machine"
+        code=0
+        if [ -n "$linux_runner" ]; then
+            "$linux_runner" "$tmp/native-$machine" || code=$?
+        else
+            "$tmp/native-$machine" || code=$?
+        fi
+        test "$code" -eq 42
+    fi
+done

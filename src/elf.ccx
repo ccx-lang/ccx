@@ -10,7 +10,7 @@ enum {
     LEGACY_FN_TYPES = TYPE_BYTES + 8, FN_TYPES = LEGACY_FN_TYPES + 4,
     LOAD_ADDRESS = 0x10000, PAGE = 4096, MAX_PAGE = 0x10000, OBJECT_TEXT = 64, EXE_TEXT = 256,
     TEXT = 1, SYMTAB, STRTAB, SHSTRTAB, DATASEC, ROSEC, BSSSEC, RELATEXT, PROFILE, TYPES,
-    RELADATA, RELARODATA
+    RELADATA, RELARODATA, SHN_ABS = 0xfff1
 };
 
 static types::size_t align8(types::size_t offset)
@@ -115,6 +115,31 @@ static void program(unsigned char *p, unsigned type, unsigned flags, types::size
     abi::put_le(p + 48, align, 8);
 }
 
+typedef struct {
+    types::size_t address[types::STORAGE_COUNT], offset[types::STORAGE_COUNT];
+    types::size_t text, entry, stack_top;
+    unsigned programs, text_align;
+} ElfPlacement;
+
+/* Nonempty sections get one load segment each. Program headers follow
+   increasing virtual address, independent of the section table order. */
+static const types::Storage load_order[] = {types::RODATA, types::DATA, types::BSS};
+
+static void bare_programs(unsigned char *phdr, const types::Code *code, const ElfPlacement *placement)
+{
+    unsigned i;
+    program(phdr, 1, 5, PAGE, placement->text, code->size, code->size, PAGE);
+    for (i = 0; i < types::STORAGE_COUNT; ++i) {
+        types::Storage storage = load_order[i];
+        types::size_t size = code->data[storage].size;
+        if (size) {
+            phdr += PROGRAM_HEADER;
+            program(phdr, 1, storage == types::RODATA ? 4 : 6, placement->offset[storage],
+                    placement->address[storage], storage == types::BSS ? 0 : size, size, PAGE);
+        }
+    }
+}
+
 static void relocation(unsigned char *r, types::size_t offset, types::size_t symbol_id, unsigned type,
                        types::int64_t addend)
 {
@@ -134,7 +159,7 @@ typedef struct {
 } SymbolPlan;
 
 static void plan_symbols(SymbolPlan *plan, const types::Module *module, const types::Code *code,
-                         types::size_t anchors, int executable)
+                         types::size_t anchors, int executable, int linux_start)
 {
     unsigned char functions_used[types::MAX_FUNCS] = {0}, objects_used[types::MAX_GLOBALS] = {0};
     types::size_t i;
@@ -158,7 +183,7 @@ static void plan_symbols(SymbolPlan *plan, const types::Module *module, const ty
     for (internal = 1; internal >= 0; --internal) {
         if (!internal) {
             plan->first_global = plan->count;
-            if (executable)
+            if (linux_start)
                 plan->count++;
         }
         for (i = 0; i < module->count; ++i) {
@@ -174,8 +199,50 @@ static void plan_symbols(SymbolPlan *plan, const types::Module *module, const ty
     }
 }
 
-extern "C" unsigned char *elf_image(const types::Target *target, const types::Module *module, types::Code *code,
-                         int executable, types::size_t *image_length)
+static void write_named_symbols(unsigned char *symbols, unsigned char *strings, unsigned char *signatures,
+                                const SymbolPlan *plan, const types::Module *module, types::size_t next_name,
+                                int executable, types::size_t type_stride, types::uint64_t text_addr,
+                                types::uint64_t base, const types::size_t data_address[types::STORAGE_COUNT])
+{
+    types::size_t i;
+    for (i = 0; i < module->count; ++i) {
+        const types::Function *f = &module->functions[i];
+        types::size_t id = plan->functions[i];
+        types::size_t length = abi::strlen(f->name) + 1;
+        if (!id)
+            continue;
+        abi::memcpy(strings + next_name, f->name, length);
+        symbol(symbols + id * SYMBOL, next_name, f->internal ? 0x02 : 0x12,
+               f->declared ? 0 : TEXT, f->declared ? 0 : text_addr + f->offset, f->size);
+        if (!executable) {
+            unsigned char sig[FN_TYPES];
+            signature(sig, f);
+            abi::memcpy(signatures + (id - plan->first_named) * type_stride, sig, type_stride);
+        }
+        next_name += length;
+    }
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        types::size_t id = plan->objects[i];
+        types::size_t length = abi::strlen(g->name) + 1;
+        unsigned nr = g->link_absolute ? SHN_ABS : storage_section(g->storage);
+        types::size_t value = executable && !g->link_absolute ? base + data_address[g->storage] + g->offset : g->offset;
+        if (!id)
+            continue;
+        abi::memcpy(strings + next_name, g->name, length);
+        symbol(symbols + id * SYMBOL, next_name, g->internal ? 0x01 : 0x11,
+               g->declared ? 0 : nr, g->declared ? 0 : value, g->declared ? 0 : g->size);
+        if (!executable) {
+            unsigned char sig[FN_TYPES];
+            global_signature(sig, g);
+            abi::memcpy(signatures + (id - plan->first_named) * type_stride, sig, type_stride);
+        }
+        next_name += length;
+    }
+}
+
+static unsigned char *elf_image_at(const types::Target *target, const types::Module *module, types::Code *code,
+                         int executable, const ElfPlacement *placement, types::size_t *image_length)
 {
     static const char *const names[] = {
         "", ".text", ".symtab", ".strtab", ".shstrtab", ".data", ".rodata", ".bss",
@@ -188,9 +255,10 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
     types::size_t section_names_size = 0, target_name_size = abi::strlen(target->name) + 1;
     types::size_t data_offset[types::STORAGE_COUNT], data_address[types::STORAGE_COUNT];
     types::size_t i, sym_size, next_name = 1, str_size = 1;
-    types::size_t text = executable ? EXE_TEXT : OBJECT_TEXT;
-    types::uint64_t base = executable ? LOAD_ADDRESS : 0;
-    types::uint64_t text_addr = executable ? base + text : 0;
+    types::size_t text = placement ? PAGE : executable ? EXE_TEXT : OBJECT_TEXT;
+    types::uint64_t base = executable && !placement ? LOAD_ADDRESS : 0;
+    types::uint64_t text_addr = placement ? placement->text : executable ? base + text : 0;
+    int linux_start = executable && !placement;
     types::size_t end_rx, end_file, end_rw, symtab, strtab, shstrtab, rela, profile, types, shoff, image_size;
     types::size_t pairs = 0, anchors = 0;
     types::size_t rela_size, profile_size = executable ? 0 : target_name_size + 4;
@@ -204,14 +272,21 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         section_names_size += abi::strlen(names[i]) + 1;
     }
     layout_data(code, text, executable, data_offset, data_address);
+    if (placement) {
+        abi::memcpy(data_offset, placement->offset, sizeof data_offset);
+        abi::memcpy(data_address, placement->address, sizeof data_address);
+    }
     end_rx = data_offset[types::RODATA] + code->data[types::RODATA].size;
     end_file = data_offset[types::DATA] + code->data[types::DATA].size;
+    if (placement)
+        end_file = data_offset[types::BSS];
     end_rw = data_address[types::BSS] + code->data[types::BSS].size;
     symtab = align8(end_file);
     if (executable) {
-        abi::code_resolve(code, target, module, (types::size_t)base, text, data_address);
-        abi::code_resolve_data(code, module, base, text, data_address);
-        str_size += sizeof start_name;
+        abi::code_resolve(code, target, module, (types::size_t)base, text_addr - base, data_address);
+        abi::code_resolve_data(code, module, base, text_addr - base, data_address);
+        if (linux_start)
+            str_size += sizeof start_name;
     } else {
         for (i = 0; i < code->fix_count; ++i)
             if (code->fixups[i].kind != types::FIX_CALL && !target->rip_address)
@@ -222,7 +297,7 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         for (i = 0; i < code->data_fix_count; ++i)
             data_rela_size[code->data_fixups[i].storage] += RELA;
     }
-    plan_symbols(&plan, module, code, anchors, executable);
+    plan_symbols(&plan, module, code, anchors, executable, linux_start);
     sym_size = plan.count * SYMBOL;
     for (i = 0; i < module->count; ++i)
         if (plan.functions[i] && module->functions[i].return_layout.size)
@@ -257,14 +332,19 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
     abi::put_le(image + 16, executable ? 2 : 1, 2);
     abi::put_le(image + 18, target->machine, 2);
     abi::put_le(image + 20, 1, 4);
-    abi::put_le(image + 24, text_addr, 8);
+    abi::put_le(image + 24, placement ? placement->entry : text_addr, 8);
     abi::put_le(image + 40, shoff, 8);
     abi::put_le(image + 48, target->flags, 4);
     abi::put_le(image + 52, ELF_HEADER, 2);
     abi::put_le(image + 58, SECTION_HEADER, 2);
     abi::put_le(image + 60, sections, 2);
     abi::put_le(image + 62, SHSTRTAB, 2);
-    if (executable) {
+    if (placement) {
+        abi::put_le(image + 32, ELF_HEADER, 8);
+        abi::put_le(image + 54, PROGRAM_HEADER, 2);
+        abi::put_le(image + 56, placement->programs, 2);
+        bare_programs(image + ELF_HEADER, code, placement);
+    } else if (executable) {
         unsigned char *phdr = image + ELF_HEADER;
         abi::put_le(image + 32, ELF_HEADER, 8);
         abi::put_le(image + 54, PROGRAM_HEADER, 2);
@@ -286,7 +366,7 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         abi::memcpy(image + shstrtab + name_offsets[i], names[i], abi::strlen(names[i]) + 1);
     table = image + shoff;
     section(table + TEXT * SECTION_HEADER, name_offsets[TEXT], 1, 6, text_addr, text, code->size,
-            target->text_align);
+            placement ? placement->text_align : target->text_align);
     section(table + SYMTAB * SECTION_HEADER, name_offsets[SYMTAB], 2, 0, 0, symtab, sym_size, 8);
     abi::put_le(table + SYMTAB * SECTION_HEADER + 40, STRTAB, 4);
     abi::put_le(table + SYMTAB * SECTION_HEADER + 44, plan.first_global, 4);
@@ -296,7 +376,7 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
             shstrtab, section_names_size, 1);
     for (i = 0; i < types::STORAGE_COUNT; ++i) {
         unsigned nr = storage_section((types::Storage)i);
-        types::uint64_t address = executable && code->data[i].size ? base + data_address[i] : 0;
+        types::uint64_t address = placement || (executable && code->data[i].size) ? base + data_address[i] : 0;
         section(table + nr * SECTION_HEADER, name_offsets[nr], i == types::BSS ? 8 : 1,
                 i == types::RODATA ? 2 : 3, address, data_offset[i], code->data[i].size,
                 code->data[i].alignment);
@@ -358,48 +438,22 @@ extern "C" unsigned char *elf_image(const types::Target *target, const types::Mo
         }
     }
     symbol(image + symtab + SYMBOL, 0, 3, TEXT, text_addr, 0);
-    if (executable) {
+    if (linux_start) {
         abi::memcpy(image + strtab + next_name, start_name, sizeof start_name);
         symbol(image + symtab + plan.first_global * SYMBOL, next_name, 0x12, TEXT, text_addr,
                code->entry_size);
         next_name += sizeof start_name;
     }
-    for (i = 0; i < module->count; ++i) {
-        const types::Function *f = &module->functions[i];
-        types::size_t id = plan.functions[i];
-        types::size_t length = abi::strlen(f->name) + 1;
-        if (!id)
-            continue;
-        abi::memcpy(image + strtab + next_name, f->name, length);
-        symbol(image + symtab + id * SYMBOL, next_name, f->internal ? 0x02 : 0x12,
-               f->declared ? 0 : TEXT, f->declared ? 0 : text_addr + f->offset, f->size);
-        if (!executable) {
-            unsigned char sig[FN_TYPES];
-            signature(sig, f);
-            abi::memcpy(image + types + (id - plan.first_named) * type_stride, sig, type_stride);
-        }
-        next_name += length;
-    }
-    for (i = 0; i < module->global_count; ++i) {
-        const types::Global *g = &module->globals[i];
-        types::size_t id = plan.objects[i];
-        types::size_t length = abi::strlen(g->name) + 1;
-        unsigned nr = storage_section(g->storage);
-        types::size_t value = executable ? base + data_address[g->storage] + g->offset : g->offset;
-        if (!id)
-            continue;
-        abi::memcpy(image + strtab + next_name, g->name, length);
-        symbol(image + symtab + id * SYMBOL, next_name, g->internal ? 0x01 : 0x11,
-               g->declared ? 0 : nr, g->declared ? 0 : value, g->declared ? 0 : g->size);
-        if (!executable) {
-            unsigned char sig[FN_TYPES];
-            global_signature(sig, g);
-            abi::memcpy(image + types + (id - plan.first_named) * type_stride, sig, type_stride);
-        }
-        next_name += length;
-    }
+    write_named_symbols(image + symtab, image + strtab, image + types, &plan, module, next_name,
+                        executable, type_stride, text_addr, base, data_address);
     *image_length = image_size;
     return image;
+}
+
+extern "C" unsigned char *elf_image(const types::Target *target, const types::Module *module, types::Code *code,
+                         int executable, types::size_t *image_length)
+{
+    return elf_image_at(target, module, code, executable, 0, image_length);
 }
 
 extern "C" void elf_write(const char *path, const types::Target *target, const types::Module *module, types::Code *code, int executable)
@@ -493,8 +547,6 @@ static unsigned register_symbol(types::Module *module, const char *name, source:
                      : abi::get_le(param, ARG_TYPE_BYTES) != 0)
             abi::fail(loc, "malformed linked parameter type", name);
     }
-    if (!abi::strcmp(name, "_start"))
-        abi::fail(loc, "symbol reserved by executable startup", name);
     if (!internal && external_global(module, name) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", name);
     if (id >= 0) {
@@ -550,8 +602,6 @@ static unsigned register_global(types::Module *module, const char *name, source:
 {
     int previous = internal ? -1 : external_global(module, name);
     types::Global *g;
-    if (!abi::strcmp(name, "_start"))
-        abi::fail(loc, "symbol reserved by executable startup", name);
     if (!internal && external_function(module, name) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", name);
     if (previous >= 0) {
@@ -775,7 +825,7 @@ static void link_data_relocations(const types::Target *target, types::Code *code
     }
 }
 
-enum { LINK_TEXT = types::STORAGE_COUNT + 1 };
+enum { LINK_TEXT = types::STORAGE_COUNT + 1, LINK_ABS };
 typedef struct {
     unsigned section;
     types::size_t offset;
@@ -804,7 +854,7 @@ typedef struct {
 
 typedef struct {
     ElfPatch *patch;
-    unsigned count, capacity;
+    unsigned count, capacity, text_align;
 } ElfLink;
 
 static const char *elf_string(Span strings, types::uint64_t offset, source::Location loc)
@@ -991,6 +1041,8 @@ static void link_external_object(const types::Target *target, types::Module *mod
             symbol_table = i;
         }
         sections[i] = external_section(target, code, file, sh, name, loc);
+        if (sections[i].position.section == LINK_TEXT && sections[i].size && sections[i].alignment > link->text_align)
+            link->text_align = sections[i].alignment;
     }
     if (!symbol_table)
         abi::fail(loc, "missing external ELF symbol table", 0);
@@ -1027,7 +1079,7 @@ static void link_external_object(const types::Target *target, types::Module *mod
 
 static types::uint64_t position_address(ElfPosition position, const types::size_t offsets[LINK_TEXT + 1])
 {
-    return LOAD_ADDRESS + offsets[position.section] + position.offset;
+    return position.section == LINK_ABS ? position.offset : offsets[position.section] + position.offset;
 }
 
 static ElfPosition patch_symbol(const ElfPatch *patch, const types::Module *module)
@@ -1041,7 +1093,7 @@ static ElfPosition patch_symbol(const ElfPatch *patch, const types::Module *modu
     id = external_global(module, patch->name);
     if (id >= 0 && !module->globals[id].declared) {
         const types::Global *g = &module->globals[id];
-        return (ElfPosition){(unsigned)g->storage + 1, g->offset};
+        return (ElfPosition){g->link_absolute ? LINK_ABS : (unsigned)g->storage + 1, g->offset};
     }
     abi::fail(patch->loc, "undefined linked symbol", patch->name);
     return (ElfPosition){0};
@@ -1143,14 +1195,10 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
     }
 }
 
-static void resolve_external_elf(ElfLink *link, const types::Module *module, types::Code *code)
+static void resolve_external_elf(ElfLink *link, const types::Module *module, types::Code *code,
+                                 const types::size_t offsets[LINK_TEXT + 1])
 {
-    types::size_t offsets[LINK_TEXT + 1] = {0}, file[types::STORAGE_COUNT];
     unsigned i, *highs = 0;
-    if (!link->count)
-        return;
-    offsets[LINK_TEXT] = EXE_TEXT;
-    layout_data(code, EXE_TEXT, 1, file, offsets + 1);
     for (i = 0; i < link->count; ++i) {
         ElfPatch *patch = &link->patch[i];
         if (patch->reloc.kind == types::ELF_RV_PCREL_HI20) {
@@ -1279,8 +1327,15 @@ static void link_object(const types::Target *target, types::Module *module, type
 static void finish_link(const types::Target *target, types::Module *symbols, types::Code *code,
                         ElfLink *link, const char *entry)
 {
+    types::size_t addresses[LINK_TEXT + 1] = {0}, file[types::STORAGE_COUNT];
     int main_id = external_function(symbols, entry);
+    int start_fn = abi::ir_function(symbols, "_start"), start_data = abi::ir_global(symbols, "_start");
     types::Function *main;
+    unsigned i;
+    if (start_fn >= 0)
+        abi::fail(symbols->functions[start_fn].loc, "symbol reserved by executable startup", "_start");
+    if (start_data >= 0)
+        abi::fail(symbols->globals[start_data].loc, "symbol reserved by executable startup", "_start");
     if (main_id < 0 || symbols->functions[main_id].declared)
         abi::fail((source::Location){0}, "missing main definition", 0);
     main = &symbols->functions[main_id];
@@ -1293,7 +1348,23 @@ static void finish_link(const types::Target *target, types::Module *symbols, typ
     }
     abi::code_bind_main(code, target, main);
     abi::code_bind_runtime(code, target, symbols);
-    resolve_external_elf(link, symbols, code);
+    if (link->count) {
+        addresses[LINK_TEXT] = EXE_TEXT;
+        layout_data(code, EXE_TEXT, 1, file, addresses + 1);
+        for (i = 1; i <= LINK_TEXT; ++i)
+            addresses[i] += LOAD_ADDRESS;
+        resolve_external_elf(link, symbols, code, addresses);
+    }
+}
+
+static void link_images(const types::Target *target, types::Module *symbols, types::Code *code,
+                        ElfLink *link, const types::ObjectImage *images, unsigned count)
+{
+    unsigned i;
+    for (i = 0; i < count; ++i) {
+        const types::ObjectImage *image = &images[i];
+        link_object(target, symbols, code, link, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0});
+    }
 }
 
 extern "C" void elf_link(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -1314,13 +1385,9 @@ extern "C" void elf_link(const types::Target *target, types::Module *symbols, ty
 extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
                      const types::ObjectImage *images, unsigned count, const char *entry)
 {
-    unsigned i;
     ElfLink link = {0};
     abi::code_start(code, target);
-    for (i = 0; i < count; ++i) {
-        const types::ObjectImage *image = &images[i];
-        link_object(target, symbols, code, &link, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0});
-    }
+    link_images(target, symbols, code, &link, images, count);
     if (!abi::strcmp(entry, "ccx.coverage.start")) {
         int stub = external_function(symbols, "__ccx_syscall6");
         int hook = external_function(symbols, "ccx.coverage.syscall6");
@@ -1333,4 +1400,141 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
         }
     }
     finish_link(target, symbols, code, &link, entry);
+}
+
+/* All addresses are physical and virtual RAM addresses. Checking ranges by
+   subtraction keeps the diagnostic valid even for oversized numeric input. */
+static types::size_t bare_range(types::Parser *p, const char *name, types::size_t address, types::size_t size,
+                                types::size_t previous_end, types::size_t ram_end, unsigned alignment)
+{
+    if (address % alignment)
+        abi::fail(p->loc, "misaligned bare ELF range", name);
+    if (address > ram_end || size > ram_end - address)
+        abi::fail(p->loc, "bare ELF range exceeds RAM", name);
+    if (address < previous_end)
+        abi::fail(p->loc, "bare ELF ranges overlap or are out of order", name);
+    return address + size;
+}
+
+static void bare_layout(ElfPlacement *placement, const char *path, const types::Target *target, const types::Code *code)
+{
+    static const char *const names[] = {"rodata", "data", "bss"};
+    types::Parser p;
+    char *source = abi::host_read(path);
+    types::size_t ram, size, ram_end, end, offset;
+    unsigned i;
+    abi::parser_init(&p, path, source);
+    abi::expect(&p, "memory");
+    if (abi::unsigned_number(&p) != 1)
+        abi::fail(p.loc, "unsupported bare ELF layout version", 0);
+    abi::expect(&p, ";");
+    abi::expect(&p, "ram");
+    ram = abi::unsigned_number(&p);
+    size = abi::unsigned_number(&p);
+    if (!size || ram > 0xffffffffUL || size > 0xffffffffUL - ram)
+        abi::fail(p.loc, "invalid bare ELF RAM range", 0);
+    ram_end = ram + size;
+    abi::expect(&p, ";");
+    abi::expect(&p, "text");
+    placement->text = abi::unsigned_number(&p);
+    end = bare_range(&p, "text", placement->text, code->size, ram, ram_end, PAGE);
+    abi::expect(&p, ";");
+    placement->programs = 1;
+    offset = PAGE + code->size;
+    for (i = 0; i < types::STORAGE_COUNT; ++i) {
+        types::Storage storage = load_order[i];
+        types::size_t bytes = code->data[storage].size, address;
+        unsigned alignment = code->data[storage].alignment;
+        abi::expect(&p, names[i]);
+        address = abi::unsigned_number(&p);
+        end = bare_range(&p, names[i], address, bytes, end, ram_end, alignment > PAGE ? alignment : PAGE);
+        abi::expect(&p, ";");
+        offset = align_to(offset, alignment > PAGE ? alignment : PAGE);
+        placement->address[storage] = address;
+        placement->offset[storage] = offset;
+        if (bytes)
+            placement->programs++;
+        if (storage != types::BSS)
+            offset += bytes;
+    }
+    abi::expect(&p, "stack");
+    placement->stack_top = abi::unsigned_number(&p);
+    size = abi::unsigned_number(&p);
+    if (!size || size % target->alignment)
+        abi::fail(p.loc, "invalid bare ELF stack size", 0);
+    placement->stack_top = bare_range(&p, "stack", placement->stack_top, size, end, ram_end, target->alignment);
+    abi::expect(&p, ";");
+    abi::expect(&p, "");
+    abi::host_resize(source, 0);
+}
+
+static unsigned bare_symbol(types::Module *module, const char *name, source::Location loc)
+{
+    int id = abi::ir_global(module, name);
+    types::Global *g;
+    if (abi::ir_function(module, name) >= 0 || (id >= 0 && !module->globals[id].declared))
+        abi::fail(loc, "symbol reserved by bare ELF layout", name);
+    if (id < 0)
+        id = (int)register_global(module, name, loc, 0, 0, types::BSS, 0, 0, 1, 1);
+    g = &module->globals[id];
+    g->declared = 0;
+    g->link_absolute = 1;
+    return (unsigned)id;
+}
+
+static void bare_virt_entry(const types::Target *target, types::Module *symbols, types::Code *code,
+                            const char *entry, unsigned stack, unsigned bss_start, unsigned bss_end, source::Location loc)
+{
+    int boot = external_function(symbols, "ccx_boot");
+    unsigned char sig[FN_TYPES] = {0};
+    types::size_t offset = code->size;
+    const types::Function *function;
+    if (target->machine != 243 || abi::strcmp(target->arch, "riscv64") || abi::strcmp(target->abi, "lp64"))
+        abi::fail(loc, "rv64.virt startup requires an RV64 LP64 target", target->name);
+    if (boot < 0 || symbols->functions[boot].declared)
+        abi::fail(loc, "rv64.virt startup requires a definition of ccx_boot", 0);
+    function = &symbols->functions[boot];
+    if (function->link_untyped || function->argc || function->result != types::VOID)
+        abi::fail(function->loc, "rv64.virt startup requires void ccx_boot(void)", 0);
+    if (abi::strlen(entry) >= types::NAME_SIZE)
+        abi::fail(loc, "bare ELF startup symbol is too long", entry);
+    abi::code_rv64_virt_start(code, target, loc, stack, bss_start, bss_end, (unsigned)boot);
+    sig[1] = types::VOID;
+    register_symbol(symbols, entry, loc, 0, 0, offset, code->size - offset, sig);
+}
+
+extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
+                                 const types::ObjectImage *images, unsigned count, const types::ElfOptions *options,
+                                 types::size_t *size)
+{
+    ElfLink link = {0};
+    ElfPlacement placement = {0};
+    types::size_t addresses[LINK_TEXT + 1] = {0};
+    source::Location loc = {options->layout, 0, 0};
+    unsigned bss_start, bss_end, stack;
+    int entry;
+    link.text_align = target->text_align;
+    link_images(target, symbols, code, &link, images, count);
+    bss_start = bare_symbol(symbols, "__bss_start", loc);
+    bss_end = bare_symbol(symbols, "__bss_end", loc);
+    stack = bare_symbol(symbols, "__stack_top", loc);
+    if (abi::strcmp(options->startup, "none"))
+        bare_virt_entry(target, symbols, code, options->entry, stack, bss_start, bss_end, loc);
+    entry = external_function(symbols, options->entry);
+    if (external_global(symbols, options->entry) >= 0)
+        abi::fail(loc, "bare ELF entry must be a text function", options->entry);
+    if (entry < 0 || symbols->functions[entry].declared)
+        abi::fail(loc, "missing bare ELF entry definition", options->entry);
+    if (symbols->functions[entry].offset >= code->size || symbols->functions[entry].offset % target->text_align)
+        abi::fail(loc, "bare ELF entry must lie in aligned text", options->entry);
+    bare_layout(&placement, options->layout, target, code);
+    placement.text_align = link.text_align;
+    placement.entry = placement.text + symbols->functions[entry].offset;
+    symbols->globals[bss_start].offset = placement.address[types::BSS];
+    symbols->globals[bss_end].offset = placement.address[types::BSS] + code->data[types::BSS].size;
+    symbols->globals[stack].offset = placement.stack_top;
+    addresses[LINK_TEXT] = placement.text;
+    abi::memcpy(addresses + 1, placement.address, sizeof placement.address);
+    resolve_external_elf(&link, symbols, code, addresses);
+    return elf_image_at(target, symbols, code, 1, &placement, size);
 }

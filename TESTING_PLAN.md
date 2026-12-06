@@ -430,7 +430,7 @@ build/test/run-001/suite 5 24 build/test/run-001/replay-24
 | 编码 | 60%：209、68、71 | 95%：330、17、0 | RV64、AArch64 和 x86-64 的字段与跨字段黄金字节，立即数、寄存器与对齐边界，空名与首尾规则查找，调用回填后的字节，两个 Mach-O 目标的规则导入和摘要，模块常量，编辑后的描述，27 个经 `abi::fail` 拒绝的描述，以及 `target_word` 拒绝的三种输入 |
 | 数据 | 47%：18、15、5 | 94%：36、2、0 | 对齐序列，残留字节上的填充与零初始化，容量增长，段上限处的对象，以及越过上限的拒绝 |
 
-编码套件拆成 11 个测试程序，Apple Silicon 上约 25 秒，数据套件约 2 秒。存活项都是等价变异，理由写在测试源码中。`tests/native_test.sh` 以 95% 和 94% 为门槛，并按函数和算子核对存活清单。两种 macOS 目标与三种 Linux 目标的结果逐行一致。后端私有的 `patch`、`patch_split` 和 `split_offset` 只能以 `ccx.code` 模块范围选中，这会纳入整个指令选择，目前由调用回填的黄金字节检验，留给第 3 批用编译后的 IR 计分。[共用编码检查](tests/encoding_unit.ccx) · [共用数据布局检查](tests/data_unit.ccx) · [编码测试](tests/native/encoding.ccx) · [数据布局测试](tests/native/data.ccx)
+编码套件拆成 10 个测试程序。库导入解析纳入变异门禁后，编码套件检出 407 个、存活 18 个、全部到达。数据套件在 Apple Silicon 上约 2 秒。存活项都是等价变异，理由写在测试源码中。`tests/native_test.sh` 以 95% 和 94% 为门槛，并按函数和算子核对存活清单。两种 macOS 目标与三种 Linux 目标的结果逐行一致。后端私有的 `patch`、`patch_split` 和 `split_offset` 只能以 `ccx.code` 模块范围选中，这会纳入整个指令选择，目前由调用回填的黄金字节检验，留给第 3 批用编译后的 IR 计分。[共用编码检查](tests/encoding_unit.ccx) · [共用数据布局检查](tests/data_unit.ccx) · [编码测试](tests/native/encoding.ccx) · [数据布局测试](tests/native/data.ccx)
 
 第 3 批的构建接口与支持代码已接入原生单测和变异门禁，清单放在 `tests/native/support/`。三组测试在两种 macOS 和三种 Linux 目标上的变异结果相同。存活项均为等价变异，测试源码逐项说明原因。
 

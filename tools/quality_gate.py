@@ -18,7 +18,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
-             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "elf", "macho", "coff", "pe", "object", "c", "build"))
+             ("parse", "digest", "ir_write", "target", "ir", "optimize", "mutate", "code", "wasm", "elf", "macho", "coff", "pe", "object", "c", "build"))
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
@@ -44,6 +44,8 @@ MIN_BRANCHES = 70
 MUTATIONS = (
     ("object-alignment", "code.ccx", "(data->size + alignment - 1) & ~((types::size_t)alignment - 1)",
      "data->size", "data"),
+    ("bare-entry-option", "object.ccx", "slot = &options->entry;", "slot = &options->layout;", "bare-options"),
+    ("bare-target-option", "object.ccx", "if (!bare)\n        return 0;", "if (bare)\n        return 0;", "bare-options"),
 )
 
 
@@ -753,6 +755,7 @@ def fuzz(clang, cli, host_view, report, runs):
              "-mno-relax", "-O2", "-fno-pic", "-fno-pie", "-c", external_source, "-o", external_object], log)
     for name, kind, path in (
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
+        ("wasm-target", b"T", ROOT / "targets/wasm32-none.target"),
         ("ir", b"I", ROOT / "tests/rv64.ir"),
         ("ir-operations", b"I", ROOT / "tests/ir_operations.ir"),
         ("optimize", b"O", ROOT / "tests/optimize.ir"),
@@ -948,6 +951,9 @@ def run(args, report):
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
     objcopy = executable("llvm-objcopy", args.llvm_bin)
+    qemu_system = executable(os.environ.get("QEMU_SYSTEM_RISCV64", "qemu-system-riscv64"))
+    wasm_validator = executable(os.environ.get("CCX_WASM_VALIDATOR") or shutil.which("wasm-tools") or "wasm-validate")
+    wasm_node = executable(os.environ.get("CCX_WASM_NODE", "node"))
     runner = rv_runner(args)
     cli = report / "ccx"
     unit = report / "unit"
@@ -971,6 +977,9 @@ def run(args, report):
     env["CCX_MACHO_CLANG"] = clang
     env["CCX_TEST_CLANG"] = clang
     env["CCX_COFF_READOBJ"] = executable("llvm-readobj", args.llvm_bin)
+    env["QEMU_SYSTEM_RISCV64"] = qemu_system
+    env["CCX_WASM_VALIDATOR"] = wasm_validator
+    env["CCX_WASM_NODE"] = wasm_node
     if runner:
         env["QEMU_RISCV64"] = runner[0]
     if args.aarch64_runner:
@@ -990,6 +999,8 @@ def run(args, report):
           [*host_view, *flags], build_log)
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
+    command([sys.executable, "tests/rv64_virt.py", cli, report / "rv64-virt"], report / "rv64-virt.log", env)
+    command(["sh", "tests/wasm.sh", cli, "--run", report / "wasm"], report / "wasm.log", env)
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
@@ -1012,6 +1023,8 @@ def run(args, report):
         candidate_output = report / "candidate-rv64"
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
+        command([sys.executable, "tests/rv64_virt.py", candidate, report / "candidate-virt"], log, env)
+        command(["sh", "tests/wasm.sh", candidate, "--run", report / "candidate-wasm"], log, env)
         command(["sh", "tests/macho.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)

@@ -82,6 +82,19 @@ if [ "$runnable" = 0 ]; then
     exit 0
 fi
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Append test bodies only for test builds. This lets the suites target private
+# functions while keeping the implementation readable by the pinned host seed.
+with_private_tests() {
+    cat "src/$2.ccx" "tests/native/$1.helpers.ccx" > "$work/$2.ccx"
+    sed "s|^module ccx.$2 src/$2.ccx$|module ccx.$2 $work/$2.ccx|" "tests/native/$1.build" > "$work/$1.build"
+    printf 'test ccx.%s\n' "$2" >> "$work/$1.build"
+}
+with_private_tests bare_elf elf
+with_private_tests wasm wasm
+
 run_tests() {
     if [ -n "$runner" ]; then
         "$ccx" test "$@" --target-file="$target" --runner="$runner"
@@ -303,15 +316,18 @@ windows_batch_rows() {
 # Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
 for manifest in tests/native/*.build; do
     size=3
+    suite=$manifest
     case "$manifest" in
+        tests/native/bare_elf.build) suite=$work/bare_elf.build ;;
+        tests/native/wasm.build) suite=$work/wasm.build; size=8 ;;
         tests/native/curated.build) size=40 ;;
         tests/native/data.build) size=10 ;;
         tests/native/windows.build) size=64 ;;
-        # Its mutants already span eleven capacity batches, checked row by row below.
+        # Its capacity batches and survivor rows are checked below.
         tests/native/encoding.build) continue ;;
     esac
-    whole=$(run_tests "$manifest" --mutate || true)
-    split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
+    whole=$(run_tests "$suite" --mutate || true)
+    split=$(run_tests "$suite" --mutate --mutation-batch-size="$size" || true)
     whole_rows=$(mutation_rows "$whole")
     split_rows=$(mutation_rows "$split")
     # One data mutant computes an invalid pointer. It can assert or fault on the same test.
@@ -319,6 +335,16 @@ for manifest in tests/native/*.build; do
         reason='s/(code_data sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.data::aligns_objects) \(.*\)$/\1/'
         whole_rows=$(printf '%s\n' "$whole_rows" | sed -E "$reason")
         split_rows=$(printf '%s\n' "$split_rows" | sed -E "$reason")
+    fi
+    # Reversing the Wasm data-trimming loop can read beyond the initializer.
+    # Underflowed function counts and reversed local assignment can hit the output
+    # limit or time out first. Compare the edit, verdict and killing test.
+    if [ "$manifest" = tests/native/wasm.build ]; then
+        trim_line=$(awk '/^ +--n;$/ { print NR; exit }' src/wasm.ccx)
+        reason="s|^(KILLED [0-9]+ [^ ]*/wasm\\.ccx:$trim_line:[0-9]+ ccx\\.wasm::write_data sub\\.wrap\\.i32 -> add\\.wrap\\.i32 by [^ ]+) \\(.*\\)$|\\1|"
+        output_limit_reason='s/((wasm_image add\.wrap\.i32 -> sub\.wrap\.i32|ccx\.wasm::edge sub\.wrap\.i32 -> add\.wrap\.i32) by tests\.wasm::writes_typed_control_flow) \((exit 1|timeout)\)$/\1/'
+        whole_rows=$(printf '%s\n' "$whole_rows" | sed -E -e "$reason" -e "$output_limit_reason")
+        split_rows=$(printf '%s\n' "$split_rows" | sed -E -e "$reason" -e "$output_limit_reason")
     fi
     # PE/COFF mutations can corrupt the layout that later code reads. Batch placement can change
     # which test first fails and how it exits, while the ID, edit and verdict must agree.
@@ -370,6 +396,31 @@ expect_rows "^KILLED [0-9]+ src/parse\\.ccx:$minimum number load @[a-z.]*min_i64
 survivors() {
     printf '%s\n' "$1" | sed -n 's/^SURVIVED [0-9]* [^ ]* //p' | sort
 }
+# Object validation already excludes an entry at the end of .text.
+result=$(run_tests "$work/bare_elf.build" --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
+expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 97% \(33 killed, 1 survived, 0 uncovered, 0 errors\)$' \
+    'ccx\.elf::bare_range lt\.u -> lt-or-equal by ccx\.elf::accepts_touching_bare_ranges' \
+    'ccx\.elf::bare_layout .* by ccx\.elf::requires_page_alignment_for_bare_segments' \
+    ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
+[ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
+
+# Growth and the output limit have their existing survivors. The object copy
+# mutant underallocates the text buffer but survives with these allocator sizes.
+result=$(run_tests "$work/wasm.build" --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
+expect_rows '^Baseline: 30 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 98% \(173 killed, 3 survived, 0 uncovered, 0 errors\)$' \
+    'ccx\.wasm::frame_size .* by ccx\.wasm::lays_out_a_frame_that_fits_exactly' \
+    'ccx\.wasm::same_function_type .* by ccx\.wasm::checks_each_part_of_a_linked_function_type' \
+    'ccx\.wasm::resolve_exports .* by ccx\.wasm::resolves_public_and_private_exports_without_touching_extra_slots'
+expected=$(sort <<'ROWS'
+ccx.module.ccx.wasm.WasmBytes::append mul.wrap.i64 -> add.wrap.i64
+ccx.module.ccx.wasm.WasmBytes::append sub.wrap.i64 -> add.wrap.i64
+ccx.wasm::merge_object add.wrap.i64 -> sub.wrap.i64
+ROWS
+)
+[ "$(survivors "$result")" = "$expected" ] || fail "WebAssembly lowering survivors"
+
 result=$(run_tests tests/native/data.build --mutate --min-mutation-score=94) || fail "data layout mutants"
 case "$result" in
     *"Mutation binaries: 1"*"Mutation score: 94% (36 killed, 2 survived, 0 uncovered, 0 errors)"*) ;;
@@ -423,7 +474,7 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 8"*"Mutation score: 95% (388 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 5"*"Mutation score: 95% (421 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -444,16 +495,15 @@ ccx.target::validate_rules lt.u -> lt-or-equal
 ccx.target::validate_rules lt.u -> lt-or-equal
 put_le shr.u.i64 -> shr.s.i64
 target_fits lt.u -> lt-or-equal
+target_parse_imports lt.u -> lt-or-equal
 ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
+    ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
 # The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
 reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'
-
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 
 # A batch needs space for its original literal and both zero-padded replacements.
 cat > "$work/string_capacity.build" <<MANIFEST

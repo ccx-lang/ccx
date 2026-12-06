@@ -1,0 +1,136 @@
+module tests.bare_elf;
+
+import ccx.abi as abi;
+import ccx.types as types;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Target target;
+static types::Module module;
+static types::Code code;
+
+static unsigned char *image(const char *entry, const char *startup, types::size_t *size)
+{
+    const char *path = "targets/riscv64-none-lp64.target";
+    const char ir[] =
+        "ir 1\ntarget riscv64-none-lp64\n"
+        "global @zero bss 8, 8;\n"
+        "func @first() -> i32 { entry: ret 0 }\n"
+        "func @boot() -> i32 { entry: ret 42 }\n"
+        "func @ccx_boot() -> void { entry: ret }\n";
+    char *description = abi::host_read(path);
+    types::ElfOptions options = {"none", startup, entry, "tests/targets/bare_elf.layout"};
+    types::Parser parser;
+    types::ObjectImage object = {"bare-test.o", 0, 0};
+    unsigned char *output;
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::host_resize(description, 0);
+    abi::parser_init(&parser, "bare-test.ir", ir);
+    abi::ir_parse(&module, &parser);
+    abi::ir_prepare(&module, &target, types::OPT_NONE);
+    abi::compile(&code, &module, &target, 0, 1);
+    object.bytes = abi::elf_image(&target, &module, &code, 0, &object.size);
+    abi::ir_free_module(&module);
+    abi::code_reset(&code);
+    output = abi::elf_bare_image(&target, &module, &code, &object, 1, &options, size);
+    abi::host_resize(object.bytes, 0);
+    return output;
+}
+
+#test
+#mutate[abi::elf_bare_image, branch, comparison, arithmetic]
+void uses_function_offset_for_entry(void)
+{
+    types::size_t size;
+    const unsigned char *result = image("boot", "none", &size), *text;
+    int entry = abi::ir_function(&module, "boot");
+    int bss_end = abi::ir_global(&module, "__bss_end");
+    assert(size > 4096);
+    assert(entry >= 0 && module.functions[entry].offset);
+    assert(abi::get_le(result + 24, 8) == 0x80000000UL + module.functions[entry].offset);
+    assert(abi::get_le(result + 56, 2) == 2);
+    text = result + abi::get_le(result + 32, 8);
+    assert(abi::get_le(text + 4, 4) == 5);
+    assert(abi::get_le(text + 56 + 4, 4) == 6);
+    assert(abi::get_le(text + 56 + 32, 8) == 0);
+    assert(abi::get_le(text + 56 + 40, 8) == 8);
+    assert(bss_end >= 0 && module.globals[bss_end].offset == 0x80090008UL);
+    abi::host_resize((void *)result, 0);
+    abi::ir_free_module(&module);
+    abi::code_reset(&code);
+}
+
+#test
+#mutate[abi::elf_bare_image, comparison]
+void accepts_first_function_as_entry(void)
+{
+    types::size_t size;
+    unsigned char *result = image("first", "none", &size);
+    assert(size > 4096 && abi::get_le(result + 24, 8) == 0x80000000UL);
+    abi::host_resize(result, 0);
+    abi::ir_free_module(&module);
+    abi::code_reset(&code);
+}
+
+#test[exit=1, stderr="bare ELF entry must be a text function: zero"]
+#mutate[abi::elf_bare_image, branch, comparison]
+void rejects_bss_entry(void)
+{
+    types::size_t size;
+    abi::host_resize(image("zero", "none", &size), 0);
+}
+
+#test[exit=1, stderr="missing bare ELF entry definition: missing"]
+#mutate[abi::elf_bare_image, branch, comparison]
+void rejects_missing_entry(void)
+{
+    types::size_t size;
+    abi::host_resize(image("missing", "none", &size), 0);
+}
+
+static types::size_t pc_relative(const unsigned char *words, types::size_t pc)
+{
+    int high = (int)(abi::get_le(words, 4) & 0xfffff000UL);
+    int low = (int)abi::get_le(words + 4, 4) >> 20;
+    return pc + high + low;
+}
+
+#test
+#mutate[abi::code_rv64_virt_start, arithmetic, constant]
+void emits_virt_startup(void)
+{
+    types::size_t size, pc;
+    unsigned char *result = image("_start", "rv64.virt", &size);
+    const unsigned char *stub;
+    int entry = abi::ir_function(&module, "_start"), boot = abi::ir_function(&module, "ccx_boot");
+    assert(entry >= 0 && boot >= 0 && module.functions[entry].size == 64 && size > 4096);
+    pc = abi::get_le(result + 24, 8);
+    assert(pc == 0x80000000UL + module.functions[entry].offset);
+    stub = code.bytes + module.functions[entry].offset;
+    assert(pc_relative(stub, pc) == 0x80100000UL);
+    assert(abi::get_le(stub + 8, 4) == 0x00028113U);  /* addi sp, t0, 0 */
+    assert(pc_relative(stub + 12, pc + 12) == 0x80090000UL);
+    assert(abi::get_le(stub + 20, 4) == 0x00028313U); /* addi t1, t0, 0 */
+    assert(pc_relative(stub + 24, pc + 24) == 0x80090008UL);
+    assert(abi::get_le(stub + 32, 4) == 0x406283b3U); /* sub t2, t0, t1 */
+    assert(abi::get_le(stub + 36, 4) == 0x00038863U); /* beq t2, zero, 16 */
+    assert(abi::get_le(stub + 40, 4) == 0x00030023U); /* sb zero, 0(t1) */
+    assert(abi::get_le(stub + 44, 4) == 0x00130313U); /* addi t1, t1, 1 */
+    assert(abi::get_le(stub + 48, 4) == 0xff1ff06fU); /* jal zero, -16 */
+    assert(pc_relative(stub + 52, pc + 52) == 0x80000000UL + module.functions[boot].offset);
+    assert(abi::get_le(stub + 60, 4) == 0x0000006fU); /* jal zero, 0 */
+    abi::host_resize(result, 0);
+    abi::ir_free_module(&module);
+    abi::code_reset(&code);
+}

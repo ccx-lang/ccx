@@ -1,0 +1,462 @@
+module tests.wasm;
+
+import ccx.abi as abi;
+import ccx.types as types;
+import ccx.location as source;
+import ccx.wasm as backend;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static types::Target target;
+static types::Module module;
+
+static void prepare_target(void)
+{
+    const char *path = "targets/wasm32-none.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::host_resize(description, 0);
+}
+
+static void prepare(const char *text)
+{
+    types::Parser parser;
+    prepare_target();
+    abi::parser_init(&parser, "wasm-test.ir", text);
+    abi::ir_parse(&module, &parser);
+    module.layout = abi::target_layout(&target);
+    abi::ir_prepare(&module, &target, types::OPT_NONE);
+}
+
+static void answer(void)
+{
+    prepare("ir 1\ntarget wasm32-none\nfunc @answer() -> i32 { entry: ret 42 }\n");
+}
+
+static void assert_image_digest(const unsigned char *image, types::size_t size, const unsigned char *expected)
+{
+    types::Digest digest;
+    unsigned char actual[types::DIGEST_SIZE];
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, image, size);
+    abi::digest_finish(&digest, actual);
+    assert(!abi::memcmp(actual, expected, sizeof actual));
+}
+
+#test
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_image, comparison, branch]
+void writes_core_sections(void)
+{
+    const unsigned char expected[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x0a, 0x01, 0x06, 0x61, 0x6e, 0x73, 0x77, 0x65, 0x72, 0x00, 0x00,
+        0x0a, 0x16, 0x01, 0x14, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x20, 0x00, 0x41, 0x00,
+        0x46, 0x04, 0x40, 0x41, 0x2a, 0x0f, 0x0b, 0x00, 0x0b, 0x00, 0x0b
+    };
+    types::WasmExport entry = {"answer", "answer", (source::Location){0}};
+    types::size_t size;
+    unsigned char *image;
+    answer();
+    image = abi::wasm_image(&target, &module, &entry, 1, &size);
+    assert(size == sizeof expected && !abi::memcmp(image, expected, size));
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_image, comparison, branch]
+void writes_typed_control_flow(void)
+{
+    const unsigned char expected[types::DIGEST_SIZE] = {
+        0xa9, 0x6f, 0xd1, 0x4b, 0x0b, 0xb6, 0x66, 0x9a, 0x06, 0x13, 0x7f, 0x7a, 0x3e, 0x0c, 0xee, 0x8e,
+        0x36, 0x69, 0x07, 0xde, 0x69, 0x51, 0xc1, 0x5f, 0x42, 0x90, 0xd1, 0xad, 0xc0, 0x04, 0x73, 0xb7
+    };
+    const types::WasmExport exports[] = {
+        {"compute", "app.math::compute", (source::Location){0}},
+        {"alias", "app.math::compute", (source::Location){0}}
+    };
+    types::size_t size;
+    char *text = abi::host_read("tests/wasm/encoding.ir");
+    unsigned char *image;
+    prepare(text);
+    abi::host_resize(text, 0);
+    image = abi::wasm_image(&target, &module, exports, sizeof exports / sizeof exports[0], &size);
+    assert_image_digest(image, size, expected);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="WebAssembly requires at least one explicit export"]
+#mutate[abi::wasm_image, comparison, branch]
+void rejects_implicit_exports(void)
+{
+    types::size_t size;
+    answer();
+    abi::host_resize(abi::wasm_image(&target, &module, 0, 0, &size), 0);
+}
+
+#test[exit=1, stderr="missing WebAssembly export definition: missing"]
+#mutate[module backend, arithmetic]
+void rejects_unknown_export(void)
+{
+    types::size_t size;
+    types::WasmExport entry = {"answer", "missing", (source::Location){0}};
+    answer();
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test[exit=1, stderr="WebAssembly static storage exceeds memory limit: data"]
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_image, comparison, branch]
+void rejects_storage_past_limit(void)
+{
+    types::size_t size;
+    types::WasmExport entry = {"answer", "answer", (source::Location){0}};
+    prepare("ir 1\ntarget wasm32-none\nextern global @unused data 4, 4;\n"
+            "global @data bss 33554432, 4;\nfunc @answer() -> i32 { entry: ret 42 }\n");
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_image, comparison, branch]
+void encodes_memory_and_stack_frame(void)
+{
+    const unsigned char expected[types::DIGEST_SIZE] = {
+        0x77, 0xc1, 0x3c, 0x13, 0xc1, 0x0e, 0xc2, 0xdc, 0xe1, 0xda, 0x60, 0x69, 0xc8, 0x86, 0x92, 0x18,
+        0xea, 0xe0, 0xec, 0x99, 0x95, 0xb8, 0xc4, 0x31, 0x71, 0x6c, 0x7f, 0x08, 0xc8, 0xf4, 0xbd, 0x7c
+    };
+    const types::WasmExport exports[] = {
+        {"read", "read", (source::Location){0}}, {"memory", "@memory", (source::Location){0}}
+    };
+    char *text = abi::host_read("tests/wasm/memory_encoding.ir");
+    types::size_t size;
+    unsigned char *image;
+    prepare(text);
+    abi::host_resize(text, 0);
+    image = abi::wasm_image(&target, &module, exports, 2, &size);
+    assert_image_digest(image, size, expected);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="WebAssembly data relocation exceeds 32-bit address range: octet"]
+#mutate[module backend, arithmetic]
+void rejects_data_relocation_below_zero(void)
+{
+    types::size_t size;
+    types::WasmExport entry = {"memory", "@memory", (source::Location){0}};
+    prepare("ir 1\ntarget wasm32-none\nglobal @octet data 1, 1 = {1};\n"
+            "global @pointer data 4, 4;\nreloc @pointer, 0, @octet, -17;\n");
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test[exit=1, stderr="WebAssembly data relocation exceeds 32-bit address range: octet"]
+#mutate[module backend, arithmetic]
+void rejects_data_relocation_above_wasm32(void)
+{
+    types::size_t size;
+    types::WasmExport entry = {"memory", "@memory", (source::Location){0}};
+    prepare("ir 1\ntarget wasm32-none\nglobal @octet data 1, 1 = {1};\n"
+            "global @pointer data 4, 4;\nreloc @pointer, 0, @octet, 4294967280;\n");
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test
+#mutate[module backend, arithmetic]
+void exports_memory_without_storage(void)
+{
+    const unsigned char expected[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+        0x07, 0x13, 0x02, 0x06, 0x61, 0x6e, 0x73, 0x77, 0x65, 0x72, 0x00, 0x00,
+        0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+        0x0a, 0x16, 0x01, 0x14, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x20, 0x00, 0x41, 0x00,
+        0x46, 0x04, 0x40, 0x41, 0x2a, 0x0f, 0x0b, 0x00, 0x0b, 0x00, 0x0b
+    };
+    const types::WasmExport exports[] = {
+        {"answer", "answer", (source::Location){0}}, {"memory", "@memory", (source::Location){0}}
+    };
+    types::size_t size;
+    unsigned char *image;
+    answer();
+    image = abi::wasm_image(&target, &module, exports, 2, &size);
+    assert(size == sizeof expected && !abi::memcmp(image, expected, size));
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="stack frame exceeds WebAssembly stack reserve"]
+#mutate[module backend, arithmetic]
+void rejects_frame_larger_than_stack(void)
+{
+    char text[2048] = "ir 1\ntarget wasm32-none\nfunc @large() -> i32 { entry:";
+    char slot[] = " %a = alloc 65536, 256 store volatile i32 %a, 1";
+    types::WasmExport entry = {"large", "large", (source::Location){0}};
+    types::size_t size;
+    unsigned i;
+    for (i = 0; i < 17; ++i) {
+        slot[2] = slot[sizeof slot - sizeof "a, 1"] = (char)('a' + i);
+        abi::strcat(text, slot);
+    }
+    abi::strcat(text, " ret 0 }");
+    prepare(text);
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_link_image, comparison, branch]
+void links_typed_objects_with_private_names(void)
+{
+    const unsigned char expected[types::DIGEST_SIZE] = {
+        0x75, 0xc5, 0x10, 0x3a, 0xac, 0xb2, 0xdc, 0x72, 0x4d, 0x12, 0x50, 0x67, 0xa7, 0xc9, 0xf5, 0xe1,
+        0xeb, 0x4f, 0x37, 0xc2, 0xa3, 0x12, 0x30, 0x0e, 0xf7, 0x91, 0xa7, 0x2f, 0x26, 0x91, 0x55, 0xe4
+    };
+    const char consumer[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\n"
+        "extern @get(%value: i32) -> i32; extern global @shared bss 8, 4;"
+        "local global @slot data 8, 4; reloc @slot, 0, @shared, 4; reloc @slot, 4, @shared, -1;"
+        "local func @helper() -> i32 { entry: ret 5 }"
+        "func @answer() -> i32 { entry: %p = addr @slot %q = load ptr %p, align 4"
+        " %n = load i32 %q, align 4 %value = call i32 @get(%n)"
+        " %extra = call i32 @helper() %sum = add.wrap.i32 %value, %extra ret %sum }";
+    const char provider[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\n"
+        "global @shared data 8, 4 = {1, 0, 0, 0, 7}; local global @slot data 4, 4 = {2};"
+        "local func @helper() -> i32 { entry: %p = addr @slot %q = load i32 %p ret %q }"
+        "func @get(%value: i32) -> i32 { entry: %extra = call i32 @helper()"
+        " %sum = add.wrap.i32 %value, %extra ret %sum }";
+    const types::WasmExport exports[] = {
+        {"answer", "answer", (source::Location){0}}, {"memory", "@memory", (source::Location){0}}
+    };
+    types::ObjectImage objects[] = {
+        {"consumer.o", (unsigned char *)consumer, sizeof consumer - 1},
+        {"provider.o", (unsigned char *)provider, sizeof provider - 1}
+    };
+    types::size_t size;
+    unsigned char *image;
+    prepare_target();
+    image = abi::wasm_link_image(&target, &module, objects, 2, exports, 2, &size);
+    assert_image_digest(image, size, expected);
+    assert(abi::ir_global(&module, "ccx.wasm.local.0000.0401") >= 0);
+    assert(abi::ir_global(&module, "ccx.wasm.local.0001.0401") >= 0);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_link_image, comparison, branch]
+void exports_private_functions_through_the_linker(void)
+{
+    const unsigned char expected[types::DIGEST_SIZE] = {
+        0xab, 0x20, 0x74, 0xf6, 0x2d, 0x15, 0x47, 0xb3, 0xe7, 0xa1, 0x68, 0xbc, 0x95, 0xb2, 0x97, 0xd3,
+        0xcf, 0x72, 0x48, 0xd8, 0x47, 0x63, 0xc5, 0xaf, 0x14, 0xb4, 0x08, 0x6d, 0xe1, 0x7d, 0x2f, 0x1b
+    };
+    const char first[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nlocal func @helper() -> i32 { entry: ret 11 }";
+    const char second[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\n"
+        "local func @ccx.module.app.math.hidden() -> i32 { entry: ret 19 }"
+        "func @helper() -> i32 { entry: ret 42 }";
+    const types::ObjectImage objects[] = {
+        {"first.o", (unsigned char *)first, sizeof first - 1},
+        {"second.o", (unsigned char *)second, sizeof second - 1}
+    };
+    const types::WasmExport exports[] = {
+        {"public", "helper", (source::Location){0}},
+        {"private", "app.math::hidden", (source::Location){0}},
+        {"alias", "app.math::hidden", (source::Location){0}}
+    };
+    types::size_t size;
+    unsigned char *image;
+    prepare_target();
+    image = abi::wasm_link_image(&target, &module, objects, 2, exports, 3, &size);
+    assert_image_digest(image, size, expected);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="ambiguous private WebAssembly export: helper"]
+#mutate[module backend, arithmetic]
+void rejects_ambiguous_private_export(void)
+{
+    const char data[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nlocal func @helper() -> i32 { entry: ret 11 }";
+    const types::ObjectImage objects[] = {
+        {"first.o", (unsigned char *)data, sizeof data - 1},
+        {"second.o", (unsigned char *)data, sizeof data - 1}
+    };
+    const types::WasmExport entry = {"helper", "helper", (source::Location){0}};
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, objects, 2, &entry, 1, &size), 0);
+}
+
+#test
+#mutate[abi::wasm_link_image, comparison, branch]
+void accepts_maximum_export_count(void)
+{
+    const char digits[] = "0123456789abcdef";
+    char names[types::MAX_WASM_EXPORTS][4];
+    types::WasmExport exports[types::MAX_WASM_EXPORTS] = {0};
+    types::size_t size;
+    unsigned char *image;
+    unsigned i;
+    for (i = 0; i < types::MAX_WASM_EXPORTS; ++i) {
+        names[i][0] = 'm';
+        names[i][1] = digits[i >> 4];
+        names[i][2] = digits[i & 15];
+        names[i][3] = 0;
+        exports[i].name = names[i];
+        exports[i].symbol = "@memory";
+    }
+    prepare_target();
+    image = abi::wasm_link_image(&target, &module, 0, 0, exports, types::MAX_WASM_EXPORTS, &size);
+    assert(size > 8);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="too many WebAssembly exports"]
+#mutate[abi::wasm_link_image, comparison, branch]
+void rejects_export_count_above_limit(void)
+{
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, 0, 0, 0, types::MAX_WASM_EXPORTS + 1, &size), 0);
+}
+
+#test
+#mutate[abi::host_read_bounded, branch]
+void bounded_cache_read_treats_oversize_as_a_miss(void)
+{
+    types::size_t size;
+    unsigned char *image = abi::host_read_bounded("tests/wasm/encoding.ir", &size, 4, 1);
+    assert(!image);
+}
+
+#test[exit=1, stderr="file exceeds input limit"]
+#mutate[abi::host_read_bounded, branch]
+void bounded_required_read_rejects_oversize(void)
+{
+    types::size_t size;
+    abi::host_resize(abi::host_read_bounded("tests/wasm/encoding.ir", &size, 4, 0), 0);
+}
+
+#test[exit=1, stderr="incompatible WebAssembly function signature: get"]
+#mutate[module backend, arithmetic]
+void rejects_mismatched_second_parameter(void)
+{
+    const char consumer[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nextern @get(%x: i32, %y: i32) -> i32;";
+    const char provider[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nfunc @get(%x: i32, %y: i64) -> i32 { entry: ret %x }";
+    const types::ObjectImage objects[] = {
+        {"consumer.o", (unsigned char *)consumer, sizeof consumer - 1},
+        {"provider.o", (unsigned char *)provider, sizeof provider - 1}
+    };
+    const types::WasmExport entry = {"get", "get", (source::Location){0}};
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, objects, 2, &entry, 1, &size), 0);
+}
+
+#test[exit=1, stderr="reserved WebAssembly object symbol prefix"]
+#mutate[module backend, arithmetic]
+void rejects_generated_name_in_input(void)
+{
+    const char data[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nglobal @ccx.wasm.local.0000.0000 bss 4, 4;";
+    const types::ObjectImage object = {"reserved.o", (unsigned char *)data, sizeof data - 1};
+    const types::WasmExport entry = {"memory", "@memory", (source::Location){0}};
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, &object, 1, &entry, 1, &size), 0);
+}
+
+#test[exit=1, stderr="short.o:2:8: expected identifier"]
+#mutate[module backend, arithmetic]
+void rejects_missing_object_target(void)
+{
+    const char data[] = "ir 1\ntarget ";
+    const types::ObjectImage object = {"short.o", (unsigned char *)data, sizeof data - 1};
+    const types::WasmExport entry = {"memory", "@memory", (source::Location){0}};
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, &object, 1, &entry, 1, &size), 0);
+}
+#test[exit=1, stderr="unsupported WebAssembly lowering: wasm32-none/answer: unknown.i32"]
+#mutate[module backend, arithmetic]
+void rejects_unknown_operation(void)
+{
+    types::size_t size;
+    types::WasmExport entry = {"answer", "answer", (source::Location){0}};
+    prepare("ir 1\ntarget wasm32-none\nfunc @answer() -> i32 { entry: "
+            "%value = unknown.i32 20, 22 ret %value }\n");
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test[exit=1, stderr="duplicate WebAssembly export: other"]
+#mutate[module backend, arithmetic]
+void rejects_duplicate_export_names(void)
+{
+    types::size_t size;
+    types::WasmExport exports[] = {
+        {"answer", "answer", (source::Location){0}},
+        {"other", "answer", (source::Location){0}},
+        {"other", "answer", (source::Location){0}}
+    };
+    answer();
+    abi::host_resize(abi::wasm_image(&target, &module, exports, sizeof exports / sizeof exports[0], &size), 0);
+}
+
+#test[exit=1, stderr="invalid qualified WebAssembly export symbol"]
+#mutate[module backend, arithmetic]
+void rejects_oversized_qualified_symbol(void)
+{
+    types::size_t size;
+    char name[71];
+    types::WasmExport entry = {"answer", name, (source::Location){0}};
+    abi::memset(name, 'a', sizeof name - 1);
+    name[1] = name[2] = ':';
+    name[sizeof name - 1] = 0;
+    answer();
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+}
+
+#test
+#mutate[module backend, arithmetic]
+void accepts_maximum_qualified_symbol(void)
+{
+    types::size_t size;
+    char name[70], text[160] = "ir 1\ntarget wasm32-none\nfunc @ccx.module.m.";
+    types::WasmExport entry = {"answer", name, (source::Location){0}};
+    abi::memset(name, 'a', sizeof name - 1);
+    name[0] = 'm';
+    name[1] = name[2] = ':';
+    name[sizeof name - 1] = 0;
+    abi::strcat(text, name + 3);
+    abi::strcat(text, "() -> i32 { entry: ret 42 }\n");
+    prepare(text);
+    abi::host_resize(abi::wasm_image(&target, &module, &entry, 1, &size), 0);
+    assert(size == 55);
+    abi::ir_free_module(&module);
+}
