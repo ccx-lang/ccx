@@ -370,6 +370,12 @@ expect_rows "^KILLED [0-9]+ src/parse\\.ccx:$minimum number load @[a-z.]*min_i64
 survivors() {
     printf '%s\n' "$1" | sed -n 's/^SURVIVED [0-9]* [^ ]* //p' | sort
 }
+# Object validation already excludes an entry at the end of .text.
+result=$(run_tests tests/native/bare_elf.build --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
+expect_rows '^Baseline: 4 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 90% \(9 killed, 1 survived, 0 uncovered, 0 errors\)$'
+[ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
+
 result=$(run_tests tests/native/data.build --mutate --min-mutation-score=94) || fail "data layout mutants"
 case "$result" in
     *"Mutation binaries: 1"*"Mutation score: 94% (36 killed, 2 survived, 0 uncovered, 0 errors)"*) ;;
@@ -423,7 +429,7 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 10"*"Mutation score: 95% (407 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 10"*"Mutation score: 95% (408 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -449,6 +455,7 @@ ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
+    ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
 # The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
 reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'

@@ -70,6 +70,47 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 **验收**。从 C 与文本 IR 生成对象，链接包含跨对象调用、全局数据和 BSS 的 ELF。核对入口、程序头、地址、权限和文件及内存大小。覆盖入口缺失或落入数据段、区域重叠、空间不足和未解析符号的诊断。已有三个 Linux 目标继续通过执行和静态对象互操作回归。
 
+### 裸机 ELF 链接验收记录
+
+`riscv64-none-lp64` 目标通过 `runtime none`、`startup none`、`entry-symbol` 和 `memory-layout` 生成静态 ELF。当前入口由调用者提供，板级启动代码和 QEMU 系统执行验收归第 3 阶段。[裸机构建](LANGUAGE.md#裸机构建) · [布局约定](DESIGN.md#裸机-elf)
+
+- `sh tests/bare_elf.sh ./ccx` 校验 C、IR 和构建清单入口，检查入口地址、程序头、段权限、BSS 和栈顶符号及修补后的指令和指针。负例覆盖入口错误、地址重叠和越界、对齐及重定位溢出。模块缓存回归确认调整布局后复用对象。
+- `sh tests/elf_interop.sh ./ccx` 额外检查外部 RV64 汇编入口对栈顶和 CCX 函数的重定位。与第 1 阶段编译器对比，三个 Linux 目标的 C 直接链接、对象生成、对象链接和模块构建产物逐字节相同。
+- `ccx test tests/native/bare_elf.build --mutate --min-mutation-score=90` 的四项原生用例覆盖首个及非首个入口、缺失入口和 BSS 入口。十个变异体全部到达，检出九个。唯一存活项将入口范围判断从严格小于改为小于等于，对象读取阶段已排除入口等于代码段末尾的情况。
+
+沿用第 1 阶段 `a5d72f1` 验收的五份 Stage 3 种子。Linux 在 ARM64 容器中运行，AArch64 原生执行，RV64 经 QEMU 用户态运行，x86-64 经 Docker 的 Rosetta 转译运行。macOS x86-64 也经 Rosetta 运行。各代使用相同源码、清单和目标包，采用默认 `-O0` 冷构建。
+
+```sh
+# Linux
+compiler="$seed"
+for stage in 1 2 3; do
+    strace -f -e trace=process -o "$out/process-$stage.log" env PATH= "$compiler" \
+        build bootstrap.ccx --target-file="targets/$profile.target" -o "$out/ccx-stage$stage"
+    compiler="$out/ccx-stage$stage"
+done
+# macOS
+python3 tools/bootstrap_macos.py "$seed" "$out" --target "$profile"
+# 分别使用 Linux 或 macOS 的输出目录验证
+cmp "$out/ccx-stage2" "$out/ccx-stage3"
+for stage in 2 3; do
+    sh tests/bare_elf.sh "$out/ccx-stage$stage"
+    "$out/ccx-stage$stage" --target=riscv64-none-lp64 --emit=exe \
+        --runtime=none --startup=none --entry-symbol=main \
+        --memory-layout=tests/targets/bare_elf.layout tests/compile.c -o "$out/bare-$stage"
+done
+cmp "$out/bare-2" "$out/bare-3"
+```
+
+| 目标 | 种子 SHA-256 | 重建编译器 SHA-256 |
+| --- | --- | --- |
+| Linux RV64 | `e4b8aee76d6bdcf3eb4807a8ab8b0ed2e676b015ba33c4f86138932b0b7cc7ca` | `9d8d944c6247dac86d3e066350e18b447f4e4a469f0f41f21a10b9034c193c13` |
+| Linux AArch64 | `d20f69bb48758830eccaa9655e715dcdffb7a4274e7598832f966573da55a8be` | `ace51bc3b759d9d066951bb1305b5791dd0988395bf3af186076accad46028c6` |
+| Linux x86-64 | `a9ebe785cb23aba16422b5d14bb6b12779c674398c058b394f7e2ab630f31b4a` | `c70d0b814ba49db6ca5d2ed9fd0232bab5856981aeb7679c8cc6ac54b4425cac` |
+| macOS ARM64 | `2b1aa75338d4324dcfda72cbbfac965221078bec3c20d5da3ff8d7baea0bdcdf` | `ed1ab824558f21bbc528508233ca80a00936d6d2aea544fab223690f22c0d428` |
+| macOS x86-64 | `d14a50ba915edc8ace85066a6c6f42a6324e03d7e051098d4d3da6c8f6980b0d` | `1806f39066255633c7030c2654cba7870788c3abc80ebb354a16bb167e6f27b8` |
+
+以上命令交叉生成的裸机 ELF 摘要为 `de5d5cbf295b510df16d572dd89292254705cddbb4a28cc1e90eb2566ca90ea0`。
+
 ## 3. 启动首个 RV64 裸机程序
 
 - 基于 RV64IM/LP64 选择 QEMU `virt` 的单核、RAM 驻留环境。将内存范围和串口地址记录在仓库内的板级输入。复用指令编码器生成短启动代码，先建立栈、清零 BSS，再调用普通 CCX 模块中的入口函数。完成信号由板级测试运行时提供。

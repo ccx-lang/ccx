@@ -124,6 +124,14 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 已知的指令操作数由编码器直接写入字节。本地分支在布局后修补。尚未绑定的对象符号由 ELF 或 Mach-O 重定位表达，链接时校验位置、范围和对齐。内置链接器处理全局和局部符号、未定义与重复定义、代码、只读数据、可写数据及 BSS。Linux 的 `_start` 由内置链接器生成，从初始栈读取入口参数，调用 `main` 并退出。
 
+### 裸机 ELF
+
+`riscv64-none-lp64` 使用 RV64IM 和 LP64，支持将 C、文本 IR、CCX 模块及兼容的外部 ELF 对象链接为固定地址镜像。裸机构建选择 `runtime none` 和 `startup none`，并通过 `entry-symbol` 指定一个全局文本函数。链接器用该符号的地址填写 `e_entry`，由调用者的入口负责建立栈并处理入口函数返回后的行为。编译可重定位对象时只需目标描述。[用法](LANGUAGE.md#裸机构建)
+
+布局文件的版本为 `memory 1;`，随后依次声明 `ram BASE SIZE;`、`text ADDR;`、`rodata ADDR;`、`data ADDR;`、`bss ADDR;` 和 `stack BASE SIZE;`。地址和大小支持十进制和十六进制。RAM 的结束地址最大为 `0xffffffff`。区域按声明顺序放置。各段首地址按 4 KiB 对齐并满足输入节对齐要求，栈上下界按目标 ABI 对齐。链接器校验实际大小、范围、顺序及重叠。
+
+非空段分别生成 RX、R、RW、RW 的 `PT_LOAD`。每段的物理地址与虚拟地址相同，文件偏移和段地址满足模对齐。BSS 的文件大小为零，栈在布局中预留。链接器生成绝对地址符号 `__bss_start`、`__bss_end` 和 `__stack_top`，可用于代码和静态指针重定位。布局只参与链接，改变布局时可重用缓存中的模块对象。裸机链接支持同目标下已有的 ELF 重定位范围。[测试布局](tests/targets/bare_elf.layout) · [ELF 程序头规范](https://gabi.xinuos.com/elf/07-pheader.html)
+
 Linux 静态可执行文件从 `0x10000` 装载。代码和只读数据组成文件偏移为 0 的只读段。可写段的文件偏移按 4 KiB 对齐，只含 BSS 时也从页边界开始。可写段的地址移到只读段之后的下一个 64 KiB 页，并与文件偏移保持 64 KiB 同余。两个 `PT_LOAD` 的 `p_align` 均为 `0x10000`，因此同一产物可在 4 KiB、16 KiB 和 64 KiB 页的内核上映射，代码页与可写页互不重叠，文件偏移和大小不随之增加。符号值、节地址、CCX 与外部对象的重定位均使用移位后的地址。该布局适用于三个 Linux 目标，不需要目标包参数。[程序头检查](tests/check.sh)
 
 RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆分 PC 相对偏移。旧对象的 `R_RISCV_JAL` 调用仍按原范围链接。全局地址使用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I`，链接器校验配对锚点。AArch64 目标使用页地址与页内偏移，x86-64 目标使用 PC 相对位移及其加数。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)

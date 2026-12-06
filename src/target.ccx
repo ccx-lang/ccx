@@ -207,7 +207,8 @@ static void validate_rules(const types::Target *t, source::Location loc)
     for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
         const types::Rule *rule = abi::target_rule(t, required[i].name);
         if ((t->rip_address && !abi::strcmp(required[i].name, "addr.low")) ||
-            (t->format == types::OBJECT_MACHO && !abi::strncmp(required[i].name, "exit", 4)))
+            ((t->format == types::OBJECT_MACHO || !abi::strcmp(t->os, "none")) &&
+             !abi::strncmp(required[i].name, "exit", 4)))
             continue;
         if (!rule)
             abi::fail(loc, "missing backend rule", required[i].name);

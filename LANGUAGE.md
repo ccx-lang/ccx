@@ -283,6 +283,30 @@ export int next(int value) {
 
 `increment` 可由同一清单的普通 C 翻译单元实现。也可用目标平台的外部工具链生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。
 
+### 裸机构建
+
+选用 `riscv64-none-lp64` 目标可生成裸机对象，再和提供入口的可重定位对象一起链接。下面假设 `entry.o` 定义全局文本符号 `_start`，并负责处理启动时的 CPU 状态。
+
+```sh
+./ccx --target=riscv64-none-lp64 --emit=obj app.c -o build/app.o
+./ccx --target=riscv64-none-lp64 --emit=exe \
+    --runtime=none --startup=none --entry-symbol=_start \
+    --memory-layout=tests/targets/bare_elf.layout entry.o build/app.o -o build/board.elf
+```
+
+若 `app.c` 自己定义 `_start`，可将其交给 `ccx build`。已有的 `entry` 继续指定构建入口模块，`entry-symbol` 指定 ELF 入口符号。
+
+```text
+target targets/riscv64-none-lp64.target
+runtime none
+startup none
+entry-symbol _start
+memory-layout tests/targets/bare_elf.layout
+source app.c
+```
+
+使用入口代码时可声明 `extern char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。裸机 ELF 使用调用者提供的入口和运行时，当前的原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](DESIGN.md#裸机-elf)
+
 ## 原生单元测试
 
 在模块文件作用域用独占一行的 `#test` 标记一个 `void name(void)` 定义。每个测试在独立进程中运行，从自己的全局状态开始。测试函数可调用同模块的私有实现，也可通过模块导入公开接口。

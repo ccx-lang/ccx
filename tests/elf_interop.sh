@@ -76,3 +76,36 @@ for arch in riscv64 aarch64 x86_64; do
     grep -q 'duplicate linked symbol: elf_' "$tmp/error"
     test ! -e "$tmp/rejected"
 done
+
+# An assembler-provided RV64 entry uses the same section addresses as CCX objects.
+if printf '%s\n' "$clang_targets" | grep -Eq '^[[:space:]]+riscv64[[:space:]]'; then
+    cat > "$tmp/entry.s" <<'ASM'
+.text
+.balign 64
+.global _start
+.type _start,@function
+_start:
+    lla sp, __stack_top
+    tail boot
+.size _start, .-_start
+ASM
+    printf 'int boot(void) { return 42; }\n' > "$tmp/boot.c"
+    "$clang" --target=riscv64-none-elf -march=rv64im -mabi=lp64 -mno-relax -c "$tmp/entry.s" -o "$tmp/entry.o"
+    "$ccx" --target=riscv64-none-lp64 --emit=obj "$tmp/boot.c" -o "$tmp/boot.o"
+    "$ccx" --target=riscv64-none-lp64 --emit=exe --runtime=none --startup=none \
+        --entry-symbol=_start --memory-layout=tests/targets/bare_elf.layout "$tmp/boot.o" "$tmp/entry.o" -o "$tmp/board"
+    python3 - "$tmp/board" <<'PY'
+import struct
+import sys
+
+image = open(sys.argv[1], "rb").read()
+entry, phoff = struct.unpack_from("<QQ", image, 24)
+_, _, offset, address = struct.unpack_from("<IIQQ", image, phoff)
+assert address == 0x80000000 and entry == address + 64
+stack_hi, stack_lo, boot_hi, boot_lo = struct.unpack_from("<4i", image, offset + entry - address)
+assert stack_hi & 0x7f == 0x17 and stack_lo & 0x7f == 0x13
+assert entry + (stack_hi & ~0xfff) + (stack_lo >> 20) == 0x80100000
+assert boot_hi & 0x7f == 0x17 and boot_lo & 0x7f == 0x67
+assert entry + 8 + (boot_hi & ~0xfff) + (boot_lo >> 20) == address
+PY
+fi
