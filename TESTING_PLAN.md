@@ -423,6 +423,8 @@ build/test/run-001/suite 5 24 build/test/run-001/replay-24
 
 ## 在 CCX 仓库中使用
 
+私有实现测试放在 `tests/native/private/`，清单用 `test-source` 关联被测模块。验证公开接口的测试模块放在 `tests/native/`。
+
 原生测试能力以本仓库的真实模块作为首批使用者。仓库维护独立的原生测试清单，复用编译器源码和目标包。按模块逐步迁移现有测试，并根据报告补齐缺少的用例和断言。每批先确认原版测试通过，再记录现有断言能检出的变异，最后针对最重要的存活点补测。当前测试的迁移起点见 [编译器单测](tests/unit.ccx) 和 [字节操作测试](tests/modules/bytes_check.c)。
 
 | 批次 | 纳入的模块与断言 |
