@@ -51,6 +51,9 @@ assert.throws(() => flow.trap(), WebAssembly.RuntimeError);
 const moduleExports = exportsOf("module", ["answer", "alias"]);
 assert.equal(moduleExports.answer(41), 42);
 assert.equal(moduleExports.alias(-1), 0);
+const privateExports = exportsOf("private", ["answer", "alias"]);
+assert.equal(privateExports.answer(41), 42);
+assert.equal(privateExports.alias(-1), 0);
 
 const encoding = exportsOf("encoding", ["compute", "alias"]);
 assert.equal(encoding.compute(255, 65539), 1);
@@ -79,6 +82,10 @@ for (const name of ["objects", "reversed"]) {
     const linked = exportsOf(name, ["answer"], [1, 3, 5, 7, 10, 11]);
     assert.equal(linked.answer(), 25);
 }
+const privateC = exportsOf("private-c", ["helper"], [1, 3, 5, 7, 10, 11]);
+assert.equal(privateC.helper(), 8);
+const large = exportsOf("large", ["answer"], [1, 3, 5, 7, 10, 11]);
+assert.equal(large.answer(), 240);
 
 const memoryEncoding = exportsOf("memory-encoding", ["read", "memory"], memorySections);
 assert.equal(memoryEncoding.read(), 256);

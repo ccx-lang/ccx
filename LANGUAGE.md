@@ -325,7 +325,7 @@ make check-rv64-virt
 ./ccx build tests/wasm/memory.build --cache-dir=build/wasm-cache --stats=build/wasm.stats -o build/memory.wasm
 ```
 
-选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。用 `app.math::answer` 指定 CCX 模块中的函数，用 `@memory` 显式导出线性内存。Wasm 导出表由构建配置决定，源码中的 `export` 控制 CCX 模块间可见性。
+选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。用 `app.math::answer` 指定 CCX 模块中的函数，用 `@memory` 显式导出线性内存。Wasm 导出可显式选择私有函数，源码中的 `export` 控制 CCX 模块间可见性。链接多个对象时，导出表优先选择同名公开定义，其次选择唯一的同名私有定义。
 
 以 `--emit=obj` 从 C、文本 IR 或仅含模块的构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](tests/wasm/memory.build) · [Wasm 后端设计](DESIGN.md#webassembly)
 

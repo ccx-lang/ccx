@@ -320,6 +320,14 @@ for manifest in tests/native/*.build; do
         whole_rows=$(printf '%s\n' "$whole_rows" | sed -E "$reason")
         split_rows=$(printf '%s\n' "$split_rows" | sed -E "$reason")
     fi
+    # Reversing the Wasm data-trimming loop can read beyond the initializer.
+    # Batch placement can change how it fails. Compare the edit, verdict and killing test.
+    if [ "$manifest" = tests/native/wasm.build ]; then
+        trim_line=$(awk '/^ +--n;$/ { print NR; exit }' src/wasm.ccx)
+        reason="s|^(KILLED [0-9]+ src/wasm\\.ccx:$trim_line:[0-9]+ ccx\\.wasm::write_data sub\\.wrap\\.i32 -> add\\.wrap\\.i32 by [^ ]+) \\(.*\\)$|\\1|"
+        whole_rows=$(printf '%s\n' "$whole_rows" | sed -E "$reason")
+        split_rows=$(printf '%s\n' "$split_rows" | sed -E "$reason")
+    fi
     # PE/COFF mutations can corrupt the layout that later code reads. Batch placement can change
     # which test first fails and how it exits, while the ID, edit and verdict must agree.
     if [ "$manifest" = tests/native/windows.build ]; then
@@ -380,8 +388,8 @@ expect_rows '^Baseline: 5 passed, 0 failed, 0 errors$' \
 # Growth and the output limit have their existing survivors. The object copy
 # mutant underallocates the text buffer but survives with these allocator sizes.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
-expect_rows '^Baseline: 18 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 97% \(106 killed, 3 survived, 0 uncovered, 0 errors\)$'
+expect_rows '^Baseline: 24 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 97% \(112 killed, 3 survived, 0 uncovered, 0 errors\)$'
 expected=$(sort <<'ROWS'
 ccx.module.ccx.wasm.WasmBytes::append mul.wrap.i64 -> add.wrap.i64
 ccx.module.ccx.wasm.WasmBytes::append sub.wrap.i64 -> add.wrap.i64

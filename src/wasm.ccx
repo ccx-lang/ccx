@@ -679,6 +679,45 @@ static void local_name(char *name, unsigned unit, unsigned symbol)
     }
 }
 
+typedef struct {
+    const types::WasmExport *entries;
+    unsigned count;
+    unsigned matches[types::MAX_WASM_EXPORTS];
+    char names[types::MAX_WASM_EXPORTS][types::NAME_SIZE];
+} PrivateExports;
+
+/* An explicit host export may select a private definition without exposing
+   it to other objects. Remember its scoped name before renaming the unit. */
+static void collect_private_exports(PrivateExports *private, const types::Module *unit, unsigned index)
+{
+    unsigned i;
+    for (i = 0; i < private->count; ++i) {
+        int id = export_symbol(unit, &private->entries[i]);
+        if (id >= 0 && unit->functions[id].internal && !unit->functions[id].declared) {
+            if (!private->matches[i])
+                local_name(private->names[i], index, (unsigned)id);
+            ++private->matches[i];
+        }
+    }
+}
+
+static void resolve_exports(types::WasmExport *resolved, const PrivateExports *private, const types::Module *module)
+{
+    unsigned i;
+    for (i = 0; i < private->count; ++i) {
+        const types::WasmExport *entry = &private->entries[i];
+        resolved[i] = *entry;
+        if (private->matches[i]) {
+            int id = export_symbol(module, entry);
+            if (id >= 0 && !module->functions[id].declared)
+                continue;
+            if (private->matches[i] > 1)
+                abi::fail(entry->loc, "ambiguous private WebAssembly export", entry->symbol);
+            resolved[i].symbol = private->names[i];
+        }
+    }
+}
+
 static void relocate_local_name(const types::Module *unit, unsigned index, char *name)
 {
     int id = abi::ir_global(unit, name);
@@ -790,7 +829,8 @@ static void merge_global(types::Module *module, types::Global *g)
     g->initial = 0;
 }
 
-static void merge_object(types::Module *module, types::Module *unit, const types::ObjectImage *object, unsigned index)
+static void merge_object(types::Module *module, types::Module *unit, const types::ObjectImage *object, unsigned index,
+                         PrivateExports *private)
 {
     source::Location loc = {object->path, 1, 1};
     types::Parser parser;
@@ -809,6 +849,7 @@ static void merge_object(types::Module *module, types::Module *unit, const types
     if (abi::strcmp(unit->target, module->target) || unit->layout != module->layout)
         abi::fail(loc, "WebAssembly object target or data layout mismatch", unit->target);
     abi::ir_validate(unit);
+    collect_private_exports(private, unit, index);
     scope_object(unit, index);
     for (i = 0; i < unit->count; ++i)
         merge_function(module, &unit->functions[i]);
@@ -826,16 +867,24 @@ extern "C" unsigned char *wasm_link_image(const types::Target *target, types::Mo
                           const types::ObjectImage *objects, unsigned count,
                           const types::WasmExport *exports, unsigned export_count, types::size_t *size)
 {
-    types::Module *unit = abi::host_resize(0, sizeof *unit);
+    PrivateExports private = {0};
+    types::WasmExport resolved[types::MAX_WASM_EXPORTS];
+    types::Module *unit;
     unsigned i;
+    if (export_count > types::MAX_WASM_EXPORTS)
+        abi::fail((source::Location){0}, "too many WebAssembly exports", target->name);
+    private.entries = exports;
+    private.count = export_count;
+    unit = abi::host_resize(0, sizeof *unit);
     abi::memset(unit, 0, sizeof *unit);
     abi::strcpy(module->target, target->name);
     module->layout = abi::target_layout(target);
     for (i = 0; i < count; ++i)
-        merge_object(module, unit, &objects[i], i);
+        merge_object(module, unit, &objects[i], i, &private);
     abi::ir_validate(module);
     abi::host_resize(unit, 0);
-    return wasm_image(target, module, exports, export_count, size);
+    resolve_exports(resolved, &private, module);
+    return wasm_image(target, module, resolved, export_count, size);
 }
 
 extern "C" void wasm_link(const char *path, const types::Target *target, types::Module *module,

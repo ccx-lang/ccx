@@ -234,7 +234,7 @@ static void link_wasm_files(const char *output, const char *const *inputs, unsig
     unsigned i;
     for (i = 0; i < count; ++i) {
         objects[i].path = inputs[i];
-        objects[i].bytes = abi::host_read_binary(inputs[i], &objects[i].size);
+        objects[i].bytes = abi::host_read_bounded(inputs[i], &objects[i].size, types::MAX_WASM_OBJECT_SIZE, 0);
     }
     abi::wasm_link(output, &target, &module, objects, count, exports, export_count);
     for (i = 0; i < count; ++i)
@@ -369,10 +369,17 @@ int main(int argc, char **argv)
 
     if (coverage_map) {
         abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);
-    } else if (emit_ir || (target.format == types::OBJECT_WASM && !exe)) {
+    } else if (emit_ir) {
         abi::ir_write(out, &module);
     } else if (target.format == types::OBJECT_WASM) {
-        abi::wasm_write(out, &target, &module, wasm_exports, wasm_export_count);
+        if (exe) {
+            abi::wasm_write(out, &target, &module, wasm_exports, wasm_export_count);
+        } else {
+            types::size_t size;
+            unsigned char *image = abi::wasm_object_image(&module, &size);
+            abi::host_write(out, image, size, 0);
+            abi::host_resize(image, 0);
+        }
     } else if (exe && (bare || target.format != types::OBJECT_ELF)) {
         types::ObjectImage object = {input, 0, 0};
         abi::pe_check_main(&target, &module);

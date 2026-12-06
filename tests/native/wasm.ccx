@@ -261,6 +261,106 @@ void links_typed_objects_with_private_names(void)
     abi::ir_free_module(&module);
 }
 
+#test
+#mutate[module backend, arithmetic]
+#mutate[abi::wasm_link_image, comparison, branch]
+void exports_private_functions_through_the_linker(void)
+{
+    const unsigned char expected[types::DIGEST_SIZE] = {
+        0xab, 0x20, 0x74, 0xf6, 0x2d, 0x15, 0x47, 0xb3, 0xe7, 0xa1, 0x68, 0xbc, 0x95, 0xb2, 0x97, 0xd3,
+        0xcf, 0x72, 0x48, 0xd8, 0x47, 0x63, 0xc5, 0xaf, 0x14, 0xb4, 0x08, 0x6d, 0xe1, 0x7d, 0x2f, 0x1b
+    };
+    const char first[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nlocal func @helper() -> i32 { entry: ret 11 }";
+    const char second[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\n"
+        "local func @ccx.module.app.math.hidden() -> i32 { entry: ret 19 }"
+        "func @helper() -> i32 { entry: ret 42 }";
+    const types::ObjectImage objects[] = {
+        {"first.o", (unsigned char *)first, sizeof first - 1},
+        {"second.o", (unsigned char *)second, sizeof second - 1}
+    };
+    const types::WasmExport exports[] = {
+        {"public", "helper", (source::Location){0}},
+        {"private", "app.math::hidden", (source::Location){0}},
+        {"alias", "app.math::hidden", (source::Location){0}}
+    };
+    types::size_t size;
+    unsigned char *image;
+    prepare_target();
+    image = abi::wasm_link_image(&target, &module, objects, 2, exports, 3, &size);
+    assert_image_digest(image, size, expected);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="ambiguous private WebAssembly export: helper"]
+#mutate[module backend, arithmetic]
+void rejects_ambiguous_private_export(void)
+{
+    const char data[] =
+        "ir 1\ntarget wasm32-none\nlayout 117703684\nlocal func @helper() -> i32 { entry: ret 11 }";
+    const types::ObjectImage objects[] = {
+        {"first.o", (unsigned char *)data, sizeof data - 1},
+        {"second.o", (unsigned char *)data, sizeof data - 1}
+    };
+    const types::WasmExport entry = {"helper", "helper", (source::Location){0}};
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, objects, 2, &entry, 1, &size), 0);
+}
+
+#test
+#mutate[abi::wasm_link_image, comparison, branch]
+void accepts_maximum_export_count(void)
+{
+    const char digits[] = "0123456789abcdef";
+    char names[types::MAX_WASM_EXPORTS][4];
+    types::WasmExport exports[types::MAX_WASM_EXPORTS] = {0};
+    types::size_t size;
+    unsigned char *image;
+    unsigned i;
+    for (i = 0; i < types::MAX_WASM_EXPORTS; ++i) {
+        names[i][0] = 'm';
+        names[i][1] = digits[i >> 4];
+        names[i][2] = digits[i & 15];
+        names[i][3] = 0;
+        exports[i].name = names[i];
+        exports[i].symbol = "@memory";
+    }
+    prepare_target();
+    image = abi::wasm_link_image(&target, &module, 0, 0, exports, types::MAX_WASM_EXPORTS, &size);
+    assert(size > 8);
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="too many WebAssembly exports"]
+#mutate[abi::wasm_link_image, comparison, branch]
+void rejects_export_count_above_limit(void)
+{
+    types::size_t size;
+    prepare_target();
+    abi::host_resize(abi::wasm_link_image(&target, &module, 0, 0, 0, types::MAX_WASM_EXPORTS + 1, &size), 0);
+}
+
+#test
+#mutate[abi::host_read_bounded, branch]
+void bounded_cache_read_treats_oversize_as_a_miss(void)
+{
+    types::size_t size;
+    unsigned char *image = abi::host_read_bounded("tests/wasm/encoding.ir", &size, 4, 1);
+    assert(!image);
+}
+
+#test[exit=1, stderr="file exceeds input limit"]
+#mutate[abi::host_read_bounded, branch]
+void bounded_required_read_rejects_oversize(void)
+{
+    types::size_t size;
+    abi::host_resize(abi::host_read_bounded("tests/wasm/encoding.ir", &size, 4, 0), 0);
+}
+
 #test[exit=1, stderr="incompatible WebAssembly function signature: get"]
 #mutate[module backend, arithmetic]
 void rejects_mismatched_second_parameter(void)

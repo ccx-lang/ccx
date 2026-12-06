@@ -95,7 +95,7 @@ extern "C" void *host_resize(void *old, size_t size)
 
 enum { READ_REQUIRED, READ_IF_PRESENT, READ_CACHE, MAX_INPUT_SIZE = 16 * 1024 * 1024 };
 
-static unsigned char *read_binary(const char *path, size_t *size, int optional)
+static unsigned char *read_binary(const char *path, size_t *size, size_t limit, int optional)
 {
     int missing;
     void *file = host_platform_open(path, "rb", &missing);
@@ -108,7 +108,7 @@ static unsigned char *read_binary(const char *path, size_t *size, int optional)
     if (!file)
         fail(loc, "cannot open input", 0);
     length = host_platform_input_length(file);
-    if (length < 0 || length > MAX_INPUT_SIZE) {
+    if (length < 0 || (size_t)length > limit) {
         host_platform_close(file);
         if (optional == READ_CACHE)
             return 0;
@@ -129,13 +129,18 @@ static unsigned char *read_binary(const char *path, size_t *size, int optional)
 
 extern "C" unsigned char *host_read_binary(const char *path, size_t *size)
 {
-    return read_binary(path, size, READ_REQUIRED);
+    return read_binary(path, size, MAX_INPUT_SIZE, READ_REQUIRED);
+}
+
+extern "C" unsigned char *host_read_bounded(const char *path, size_t *size, size_t limit, int cache)
+{
+    return read_binary(path, size, limit, cache ? READ_CACHE : READ_REQUIRED);
 }
 
 static char *read_text(const char *path, int optional)
 {
     size_t length;
-    unsigned char *data = read_binary(path, &length, optional);
+    unsigned char *data = read_binary(path, &length, MAX_INPUT_SIZE, optional);
     if (data && abi::memchr(data, 0, length))
         fail((Location){path, 0, 0}, "NUL in text input", 0);
     return (char *)data;
@@ -226,15 +231,15 @@ extern "C" void host_write(const char *path, const void *bytes, size_t size, int
 
 extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
 {
-    return read_binary(path, size, READ_CACHE);
+    return read_binary(path, size, MAX_INPUT_SIZE, READ_CACHE);
 }
 
 extern "C" unsigned char *host_executable_bytes(const char *program, size_t *size)
 {
     char buffer[4096];
     const char *path = host_platform_executable_path(buffer, sizeof buffer);
-    unsigned char *data = path ? read_binary(path, size, READ_CACHE) : 0;
-    return data ? data : read_binary(program, size, READ_CACHE);
+    unsigned char *data = path ? read_binary(path, size, MAX_INPUT_SIZE, READ_CACHE) : 0;
+    return data ? data : read_binary(program, size, MAX_INPUT_SIZE, READ_CACHE);
 }
 
 /* Create PATH and any missing parents. mkdir on PATH/. reports EEXIST exactly when PATH

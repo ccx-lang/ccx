@@ -152,6 +152,15 @@ unsigned char *host_read_cache(const char *path, size_t *size)
     return NULL;
 }
 
+unsigned char *host_read_bounded(const char *path, size_t *size, size_t limit, int cache)
+{
+    if (cache)
+        return host_read_cache(path, size);
+    if (input_size > limit)
+        fail((Location){0}, "file exceeds input limit", path);
+    return host_read_binary(path, size);
+}
+
 unsigned char *host_executable_bytes(const char *program, size_t *size)
 {
     return host_read_cache(program, size);

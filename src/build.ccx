@@ -1404,7 +1404,10 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
     char *path;
     module_key(cache, unit, entry);
     path = cache_path(cache, unit->cache_key);
-    bytes = abi::host_read_cache(path, &size);
+    if (cache->format == types::OBJECT_WASM)
+        bytes = abi::host_read_bounded(path, &size, types::MAX_WASM_OBJECT_SIZE, 1);
+    else
+        bytes = abi::host_read_cache(path, &size);
     abi::host_resize(path, 0);
     if (bytes && size >= CACHE_TRAILER) {
         types::size_t payload = size - CACHE_TRAILER;
@@ -1434,8 +1437,14 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     types::size_t object_size = object ? object->size : 0;
     types::size_t payload = object_size + unit->interface_size;
     types::size_t length = payload + CACHE_TRAILER;
-    unsigned char *bytes = abi::host_resize(0, length), *trailer = bytes + payload;
-    char *path = cache_path(cache, unit->cache_key);
+    unsigned char *bytes, *trailer;
+    char *path;
+    /* Do not publish a Wasm cache entry the reader cannot use. */
+    if (cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE)
+        return;
+    bytes = abi::host_resize(0, length);
+    trailer = bytes + payload;
+    path = cache_path(cache, unit->cache_key);
     if (object)
         abi::memcpy(bytes, object->bytes, object_size);
     abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
@@ -1479,7 +1488,7 @@ impl ModuleBuild {
                 if (object_view(view, ir, owners, unit + 1)) {
                     object->path = module->path;
                     if (self->target->format == types::OBJECT_WASM) {
-                        object->bytes = abi::ir_image(view, &object->size);
+                        object->bytes = abi::wasm_object_image(view, &object->size);
                     } else {
                         abi::compile(code, view, self->target, 0, 1);
                         name_object_locals(view);
@@ -1640,7 +1649,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         } else if (objects) {
             objects[0].path = build.order[0]->path;
             if (t->format == types::OBJECT_WASM) {
-                objects[0].bytes = abi::ir_image(ir, &objects[0].size);
+                objects[0].bytes = abi::wasm_object_image(ir, &objects[0].size);
             } else {
                 abi::compile(code, ir, t, 0, 1);
                 objects[0].bytes = abi::object_image(t, ir, code, 0, &objects[0].size);
@@ -1783,7 +1792,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         if (profile)
             coverage_entry(profile, m);
         if (wasm) {
-            object->bytes = abi::ir_image(m, &object->size);
+            object->bytes = abi::wasm_object_image(m, &object->size);
         } else {
             abi::compile(code, m, t, 0, 1);
             object->bytes = abi::object_image(t, m, code, 0, &object->size);

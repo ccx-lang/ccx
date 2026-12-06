@@ -196,6 +196,20 @@ make check-rv64-virt
 | macOS ARM64 | `200c973aa0d5586533d46269282fcb5280507b0abe7d9b81eca4ae671ff2a536` | `74fd970f8ad6a85d0a8c11b7d3b67f5972c269ecade52cef79237600587758e5` |
 | macOS x86-64 | `9fdc61b3f6aee87a5bddda44efd4ee0b134e564d053b92e918c97049ec71a2a3` | `511b4f5e64429bb1dbc40f18d99629bd083b79b8b6ec9b18975e57f35ed01e79` |
 
+### 第 5 阶段终审修复
+
+回归覆盖旧清单显式导出私有函数、仅改变导出项时复用已有对象，以及另一个对象对该私有函数的引用仍然报未定义。约 18 MB 的 CCX 对象可独立链接，所得模块与直接编译字节一致。相同数据通过模块清单构建时，暖构建复用对象。另验证对象读取和写入会拒绝超出 64 MiB 的输入或产物。原生套件通过 24 项测试，检出 112/115 个变异体，三个既有存活项继续登记。[Wasm 回归](tests/wasm.sh) · [原生测试](tests/native/wasm.ccx)
+
+用上表 `2b9795b` 的 Stage 3 作为种子，沿用同一三代重建命令和 `-O0` 冷构建。各目标的 Stage 2 和 Stage 3 逐字节一致。
+
+| 目标 | 修复后 Stage 2、3 SHA-256 |
+| --- | --- |
+| Linux RV64 | `f35304c1000cf63759043aa4a44d5368ed23cc742f9dc710da5658884ec5a062` |
+| Linux AArch64 | `0fcab16dc36216ec4e1e11ba719d0d7dbe8f910bbd9cc1659ffb58182b8aaa0d` |
+| Linux x86-64 | `1ee39efb6c639bde1ec8140a2c8e59d1b9a1e59816409d20d7fb2af270d5108b` |
+| macOS ARM64 | `6e6aea50ce6eb2d0ff0185e9fdf88c6340104f7d89d3a039bd5e147a4304170f` |
+| macOS x86-64 | `1f9d2244f0a6d82c9842f072666ebb23d315db43eefd5b6bce9b9172a7a113ea` |
+
 ## 提交与自举验收
 
 每个阶段形成可独立评审的提交，并在提交前运行完整 `make quality`。新增解析、布局、重定位和指令编码逻辑用原生单测及变异测试覆盖。测试随修改模块补齐正反例，执行回归分别用 QEMU 系统模拟和独立 Wasm 运行器。CCX 直接读取仓库输入，完成 ELF 与 Wasm 的编译和链接。[提交门禁](AGENTS.md#提交门禁)
