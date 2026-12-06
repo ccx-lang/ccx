@@ -175,6 +175,7 @@ for manifest in tests/native/*.build tests/native/ir/*.build tests/native/suppor
     esac
     expect_same_optimized_results 0 "$manifest"
 done
+sh tests/test_source.sh "$ccx" "$target" "$runner"
 
 expect_run 0 tests/native/lexer.build
 expect_text "PASS tests.lexer::rejects_unterminated_comment"

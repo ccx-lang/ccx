@@ -42,6 +42,13 @@ void contains_checks_boundaries(void)
 
 构建清单 `range.build` 用 `test` 登记测试根。测试依赖沿现有的 `import`、`#config` 和构建清单规则解析。
 
+私有实现测试也可以登记为被测模块的独立文件。测试文件在模块声明中使用 `range`，并可用 `#mutate[below_upper]` 直接选择被测模块的私有函数。
+
+```text
+module range src/range.ccx
+test-source range tests/native/private/range.ccx
+```
+
 ```text
 target targets/aarch64-macos-lp64.target
 module util.range src/range.ccx
