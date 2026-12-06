@@ -12,8 +12,10 @@ typedef struct Manifest {
     const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
     const char *tests[types::MAX_FUNCS];
     const char *libraries[types::MAX_TARGET_IMPORTS];
+    types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     types::SourceModule *modules;
     unsigned source_count, module_count, link_count, test_count, library_count;
+    unsigned wasm_export_count;
 } Manifest;
 
 static int horizontal_space(char ch)
@@ -121,6 +123,19 @@ static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
 }
 
 impl Manifest {
+    void add_wasm_export(char *value, source::Location loc)
+    {
+        char *symbol = value;
+        while (*symbol && !horizontal_space(*symbol))
+            ++symbol;
+        if (!*symbol || self->wasm_export_count == types::MAX_WASM_EXPORTS)
+            abi::fail(loc, "expected a WebAssembly export name and symbol", value);
+        *symbol++ = 0;
+        while (horizontal_space(*symbol))
+            ++symbol;
+        self->wasm_exports[self->wasm_export_count++] = (types::WasmExport){value, symbol, loc};
+    }
+
     types::SourceModule *find_module(const char *id) const
     {
         unsigned i;
@@ -213,6 +228,8 @@ impl Manifest {
                     if (self->library_count == types::MAX_TARGET_IMPORTS)
                         abi::fail(loc, "too many manifest import libraries", value);
                     self->libraries[self->library_count++] = value;
+                } else if (!abi::strcmp(key, "wasm-export")) {
+                    self->add_wasm_export(value, loc);
                 } else if (!abi::strcmp(key, "test")) {
                     if (self->test_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many test roots", value);
@@ -1621,6 +1638,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             abi::code_reset(code);
             object_count = 1;
         }
+    } else if (t->format == types::OBJECT_WASM) {
+        abi::wasm_write(output, t, ir, m->wasm_exports, m->wasm_export_count);
     } else {
         abi::pe_check_main(t, ir);
         object_count = build.emit_objects(ir, &owners, code, objects, cache, stats);
@@ -1677,6 +1696,34 @@ static void prepare_build_outputs(const Manifest *config, const char *manifest, 
     abi::host_resize(header, 0);
 }
 
+static void build_wasm(const Manifest *config, const char *output, const types::Target *target, types::Module *module,
+                       types::Code *code, const types::BuildOptions *options, types::BuildFormat format,
+                       source::Location loc)
+{
+    types::ModuleCache cache = {0};
+    BuildStats stats = {0};
+    if (format != types::BUILD_EXECUTABLE || options->cache_directory || options->statistics ||
+        options->coverage_map || config->entry || config->test_count)
+        abi::fail(loc, "WebAssembly build requires executable output and explicit exports without hosted build options", 0);
+    if (config->module_count) {
+        if (config->source_count)
+            abi::fail(loc, "WebAssembly build requires module inputs or a single C source", 0);
+        compile_modules(config, target, module, code, 0, format, output, &cache, &stats, 0, options->optimization, 0);
+    } else {
+        types::Parser parser;
+        types::CSource input = {0};
+        if (config->source_count != 1 || config->link_count)
+            abi::fail(loc, "WebAssembly build requires module inputs or a single C source", 0);
+        input.text = abi::host_read(config->sources[0]);
+        abi::c_parser_init(&parser, config->sources[0], &input);
+        abi::c_parse(module, target, &parser);
+        abi::ir_prepare(module, target, options->optimization);
+        abi::wasm_write(output, target, module, config->wasm_exports, config->wasm_export_count);
+        abi::ir_free_module(module);
+        abi::host_resize(input.text, 0);
+    }
+}
+
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
@@ -1721,6 +1768,15 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     bare = abi::check_elf_options(&config.elf, t, format == types::BUILD_EXECUTABLE, profile != 0,
                                   (source::Location){manifest, 0, 0});
     prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
+    if (t->format == types::OBJECT_WASM) {
+        build_wasm(&config, output, t, m, code, options, format, (source::Location){manifest, 0, 0});
+        abi::host_resize(description, 0);
+        abi::host_resize(config.modules, 0);
+        abi::host_resize(text, 0);
+        return;
+    }
+    if (config.wasm_export_count)
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires a WebAssembly target", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -3138,6 +3194,8 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     suite.batch_size = options->batch_size;
     suite.filter = options->filter;
     config.read(text, manifest);
+    if (config.wasm_export_count)
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", 0);
     if (!config.test_count || config.source_count)
         abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
     target_path = options->target_path ? options->target_path : config.target;

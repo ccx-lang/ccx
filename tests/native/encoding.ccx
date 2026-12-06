@@ -103,6 +103,7 @@ static const char *const riscv = "targets/riscv64-linux-lp64.target";
 static const char *const arm_macos = "targets/aarch64-macos-lp64.target";
 static const char *const x86 = "targets/x86-64-linux-lp64.target";
 static const char *const windows = "targets/x86-64-windows-llp64.target";
+static const char *const wasm = "targets/wasm32-none.target";
 static const source::Location here = {"encoding", 1, 1};
 
 static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
@@ -115,6 +116,27 @@ static void encodes(const char *path, const char *rule, types::int64_t a, types:
     types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
     assert(checks::parse_edited(&target, path, 0, 0, 0, 0, 0));
     abi::target_word(&target, abi::target_rule(&target, rule), args, here);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+#mutate[abi::target_layout, constant]
+void reads_wasm32_layout(void)
+{
+    assert(checks::parse_edited(&target, wasm, 0, 0, 0, 0, 0));
+    assert(target.format == types::OBJECT_WASM && target.long_size == 4);
+    assert(abi::target_pointer_size(&target) == 4 && abi::target_layout(&target) == 0x07040404U);
+    assert(checks::parse_edited(&target, riscv, 0, 0, 0, 0, 0));
+    assert(abi::target_pointer_size(&target) == 8);
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    assert(target.long_size == 4 && abi::target_pointer_size(&target) == 8);
+}
+
+#test[exit=1, stderr="Wasm target requires the wasm32-none ILP32 layout"]
+#mutate[module target_module, comparison]
+void rejects_wasm32_with_wide_pointer_layout(void)
+{
+    rejects(wasm, "layout 4 4 4;", "layout 4 4 8;", 0, 0);
 }
 
 #test[exit=1]

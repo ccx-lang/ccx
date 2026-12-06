@@ -376,6 +376,44 @@ static void read_dll_imports(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_layout(types::Target *t, types::Parser *p, source::Location loc)
+{
+    abi::expect(p, "layout");
+    t->int_align = abi::bounded(p, 4);
+    t->long_align = abi::bounded(p, 8);
+    t->ptr_align = abi::bounded(p, 8);
+    if (!t->int_align || (t->int_align & (t->int_align - 1)) ||
+        !t->long_align || (t->long_align & (t->long_align - 1)) ||
+        !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
+        abi::fail(loc, "invalid data-layout alignment", 0);
+    abi::expect(p, ";");
+    t->long_size = 8;
+    source::Location long_layout = p->loc;
+    if (abi::take(p, "layout.long")) {
+        t->long_size = abi::bounded(p, 8);
+        if ((t->long_size != 4 && t->long_size != 8) || t->long_align > t->long_size)
+            abi::fail(long_layout, "invalid long size or alignment in data layout", 0);
+        abi::expect(p, ";");
+    }
+    abi::expect(p, "char");
+    if (abi::take(p, "signed"))
+        t->char_signed = 1;
+    else
+        abi::expect(p, "unsigned");
+    abi::expect(p, ";");
+}
+
+static void parse_wasm_target(types::Target *t, types::Parser *p, source::Location loc)
+{
+    t->format = types::OBJECT_WASM;
+    abi::expect(p, ";");
+    parse_layout(t, p, loc);
+    if (abi::strcmp(t->os, "none") || abi::strcmp(t->arch, "wasm32") || abi::strcmp(t->abi, "ilp32") ||
+        t->int_align != 4 || t->long_align != 4 || t->ptr_align != 4 || t->long_size != 4)
+        abi::fail(loc, "Wasm target requires the wasm32-none ILP32 layout", t->name);
+    abi::expect(p, "");
+}
+
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2])
 {
     unsigned i;
@@ -393,6 +431,11 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         abi::name(p, t->arch);
         abi::name(p, t->abi);
         abi::expect(p, ";");
+    }
+    if (abi::take(p, "wasm")) {
+        parse_wasm_target(t, p, loc);
+        imports[0] = imports[1] = p->token_start;
+        return;
     }
     parse_format(t, p, loc);
     t->text_align = 4;
@@ -458,29 +501,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
             abi::fail(loc, "stack return address must be eight bytes", 0);
         abi::expect(p, ";");
     }
-    abi::expect(p, "layout");
-    t->int_align = abi::bounded(p, 4);
-    t->long_align = abi::bounded(p, 8);
-    t->ptr_align = abi::bounded(p, 8);
-    if (!t->int_align || (t->int_align & (t->int_align - 1)) ||
-        !t->long_align || (t->long_align & (t->long_align - 1)) ||
-        !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
-        abi::fail(loc, "invalid data-layout alignment", 0);
-    abi::expect(p, ";");
-    t->long_size = 8;
-    source::Location long_layout = p->loc;
-    if (abi::take(p, "layout.long")) {
-        t->long_size = abi::bounded(p, 8);
-        if ((t->long_size != 4 && t->long_size != 8) || t->long_align > t->long_size)
-            abi::fail(long_layout, "invalid long size or alignment in data layout", 0);
-        abi::expect(p, ";");
-    }
-    abi::expect(p, "char");
-    if (abi::take(p, "signed"))
-        t->char_signed = 1;
-    else
-        abi::expect(p, "unsigned");
-    abi::expect(p, ";");
+    parse_layout(t, p, loc);
     abi::expect(p, "abi.aggregate");
     t->aggregate_words = abi::bounded(p, 2);
     if (!t->aggregate_words)
@@ -749,7 +770,7 @@ extern "C" void target_parse_imports(types::Target *t, types::Parser *p)
     abi::expect(p, "imports");
     abi::expect(p, "1");
     abi::expect(p, ";");
-    if (t->format == types::OBJECT_ELF)
+    if (!macho && t->format != types::OBJECT_COFF)
         abi::fail(p->loc, "library imports require a Mach-O or COFF target", t->name);
     abi::expect(p, macho ? "macho" : "dll");
     if (abi::strcmp(p->text, "\"") || p->token_size < 3 || p->token_size - 2 >= sizeof library)
@@ -832,10 +853,16 @@ extern "C" const char *target_module_constant(const types::Target *target, types
     return 0;
 }
 
+extern "C" unsigned target_pointer_size(const types::Target *t)
+{
+    return t->format == types::OBJECT_WASM ? 4 : 8;
+}
+
 extern "C" unsigned target_layout(const types::Target *t)
 {
-    /* Use an unused flag bit so LP64 IR and ELF objects keep their layout IDs. */
-    return ((t->long_size == 4 ? 1u : 0u) << 25) | (t->char_signed << 24) |
+    /* The width flags preserve the existing LP64 and LLP64 layout IDs. */
+    unsigned pointer = t->format == types::OBJECT_WASM ? types::LAYOUT_POINTER32 : 0;
+    return pointer | ((t->long_size == 4 ? 1u : 0u) << 25) | (t->char_signed << 24) |
            (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
 }
 

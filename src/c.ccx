@@ -354,6 +354,13 @@ static CType pointer_integer(Frontend *c, int is_unsigned)
     return scalar(c, is_unsigned ? C_ULONG : C_LONG);
 }
 
+static CType size_type(Frontend *c, int is_unsigned)
+{
+    if (c->target->format == types::OBJECT_WASM)
+        return scalar(c, is_unsigned ? C_ULONG : C_LONG);
+    return pointer_integer(c, is_unsigned);
+}
+
 static CKind kind(Frontend *c, CType type)
 {
     return c->types[type].kind;
@@ -429,7 +436,7 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
     case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
     case C_LONG: case C_ULONG: *alignment = target->long_align; return target->long_size;
     case C_LLONG: case C_ULLONG: *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
-    case C_POINTER: *alignment = target->ptr_align; return 8;
+    case C_POINTER: *alignment = target->ptr_align; return abi::target_pointer_size(target);
     case C_ARRAY: {
         unsigned extent = c->types[type].extent;
         unsigned size = layout(c, array_element(c, type), alignment, loc);
@@ -1792,7 +1799,7 @@ static Expr size_of(Frontend *c, source::Location loc)
     CType t = type_parenthesis(c) ? parenthesized_type(c, loc) : unevaluated_type(c, loc);
     unsigned alignment, size;
     size = layout(c, t, &alignment, loc);
-    return rvalue(pointer_integer(c, 1), integer(loc, size));
+    return rvalue(size_type(c, 1), integer(loc, size));
 }
 
 static Expr alignment_of(Frontend *c, source::Location loc)
@@ -1800,7 +1807,7 @@ static Expr alignment_of(Frontend *c, source::Location loc)
     CType type = parenthesized_type(c, loc);
     unsigned alignment;
     layout(c, type, &alignment, loc);
-    return rvalue(pointer_integer(c, 1), integer(loc, alignment));
+    return rvalue(size_type(c, 1), integer(loc, alignment));
 }
 
 static Expr offset_of(Frontend *c, source::Location loc)
@@ -1844,7 +1851,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
             break;
     }
     abi::expect(p, ")");
-    return rvalue(pointer_integer(c, 1), integer(loc, offset));
+    return rvalue(size_type(c, 1), integer(loc, offset));
 }
 
 /* An operand skipped by &&, || or ?: must still be a constant expression, but is not evaluated. */
@@ -2479,8 +2486,11 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
         a = load(c, left, loc);
         b = load(c, right, loc);
         distance = compute(c, types::PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
-        return bytes == 1 ? distance :
-               compute(c, types::BINARY, "div.s.i64", wide, distance.value, integer(loc, bytes), loc);
+        if (bytes != 1)
+            distance = compute(c, types::BINARY, "div.s.i64", wide, distance.value, integer(loc, bytes), loc);
+        if (c->target->format != types::OBJECT_WASM)
+            return distance;
+        return rvalue(size_type(c, 0), convert(c, distance, size_type(c, 0), loc));
     }
     if ((*symbol == '+' || *symbol == '-') &&
         (kind(c, left.type) == C_POINTER || kind(c, right.type) == C_POINTER ||
@@ -4497,8 +4507,10 @@ static types::uint64_t hash_prototype(Frontend *c, types::uint64_t hash, const P
 
 static void function_shapes(Frontend *c)
 {
-    const types::uint64_t basis = 14695981039346656037UL;
+    types::uint64_t basis = 14695981039346656037UL;
     unsigned i, j;
+    if (c->module->layout & types::LAYOUT_POINTER32)
+        basis = hash_size(basis, c->module->layout);
     for (i = 0; i < c->module->count; ++i)
         c->module->functions[i].abi_shape = hash_prototype(c, basis, &c->prototypes[i]);
     for (i = 0; i < c->record_count; ++i) {

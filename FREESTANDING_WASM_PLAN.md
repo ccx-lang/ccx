@@ -2,7 +2,7 @@
 
 CCX 先将系统库导入迁出目标描述，再用同一套构建入口生成 RV64 裸机 ELF 和 `.wasm`。裸机首个验收环境是 QEMU 的 RV64 `virt`，WebAssembly 首个目标是无宿主导入的 Core 1.0 模块。实施顺序和完成状态见 [待办清单](TODO.md#平台库裸机与-webassembly)。
 
-静态 Linux 自举程序通过 Linux 进程接口运行，默认入口调用 `main`。RV64 裸机 ELF 可使用项目提供的入口或 CCX 生成的 `virt` 启动桩。`--emit=bin` 输出机器码字节。当前的指针类型大小固定为 8 字节。[Linux 自举](DESIGN.md#零依赖与自举) · [裸机 ELF](DESIGN.md#裸机-elf) · [前端数据布局](src/c.ccx#L432)
+静态 Linux 自举程序通过 Linux 进程接口运行，默认入口调用 `main`。RV64 裸机 ELF 可使用项目提供的入口或 CCX 生成的 `virt` 启动桩。`wasm32-none` 使用 32 位指针并输出 Core 1.0 模块。[Linux 自举](DESIGN.md#零依赖与自举) · [裸机 ELF](DESIGN.md#裸机-elf) · [WebAssembly](DESIGN.md#webassembly)
 
 ## 配置边界
 
@@ -156,6 +156,22 @@ make check-rv64-virt
 - 让 `--emit=exe` 对 Wasm 目标输出完整 `.wasm`。构建清单显式登记对宿主的导出名称，例如拟议的 `wasm-export add app.math::add`。首版由宿主调用导出函数，实例化时无自动入口和宿主导入。CCX 模块内的 `export` 继续控制语言层可见性。[WebAssembly Core 1.0](https://www.w3.org/TR/wasm-core-1/) · [Rust 无宿主导入目标](https://doc.rust-lang.org/rustc/platform-support/wasm32v1-none.html)
 
 **验收**。由 CCX 源码及文本 IR 生成的同语义模块通过独立验证器，并在 Wasm 运行器中返回相同结果。覆盖函数签名、整数边界、循环、缺失导出和不支持控制流的诊断。核对无宿主导入和自动入口，验证冷构建的输出稳定。
+
+### Wasm 首版验收记录
+
+`make check-wasm` 使用 wasm-tools 1.246.2 的 Core 1.0 模式和 Node.js 24.10.0 执行。Clang 的 `wasm32-unknown-unknown` 目标接受同一份结构体布局断言。CCX 检查 4 字节指针重定位、32 位常量初始化和 64 位字段对齐，并拒绝不匹配的 IR 布局标识。C 直接编译和文本 IR 往返得到相同字节。测试还覆盖 64 位整数边界、循环中的并行参数赋值、限定名导出、未定义函数和需线性内存的代码。[Wasm 验收脚本](tests/wasm.sh)
+
+原生 Wasm 套件运行 9 项测试并到达全部 52 个变异体，检出 50 个。存活项分别改变缓冲区增长策略和输出尺寸上限检查，现有测试未构造超过 4 MiB 的输出。[原生测试](tests/native/wasm.ccx)
+
+使用 `010e512` 验收的各目标 Stage 3 作为种子，沿用 [三代重建命令](#裸机-elf-链接验收记录)。分别用 Stage 2、Stage 3 运行 `sh tests/wasm.sh COMPILER --compile-only OUTPUT_DIR`，比较生成的模块。C 输入生成的 `core.wasm` 的 SHA-256 为 `c7f5dd6384509f2f70c5e370b4caf4ea8930ed506456696f0bb0c14511fd902e`，CCX 模块清单生成的 `module.wasm` 的 SHA-256 为 `f01757566022116e807e3ca4dc01948f887ba29e8eebf201524734f758ec22b3`。
+
+| 目标 | 重建种子 SHA-256 | Stage 2、3 SHA-256 |
+| --- | --- | --- |
+| Linux RV64 | `709355db593989d8a35b21a0a3b9e2647cb20e1480c571f73318b48e999e55eb` | `2605256d3575ac9d573006718b8a11ec4b5f5e96e49fbe4dcffd0d1f66059719` |
+| Linux AArch64 | `193d68c5ce828df60b577598bc16ed7f796a657e217cddadf3030f85b767ea06` | `e37ccaa382e2ad71cbcb83635925ab7702d6e39e26402d9ef3753dfde41ad3ba` |
+| Linux x86-64 | `bdbd6429319b1582ee4da1a707348b9d2df7379eaee828a17aa68cc3c2c28515` | `2ff268ce0328aae5d5e3ea2e93199cf2a433aef5ae4a96948202580bb80afbec` |
+| macOS ARM64 | `a5bd32187c24858c6d79ec9e89ac024a5365fb9d3eaac3cd2e979b36393174fc` | `200c973aa0d5586533d46269282fcb5280507b0abe7d9b81eca4ae671ff2a536` |
+| macOS x86-64 | `1e61fdf13ede1586662ed2ccf04cc3507165673c1887f3d0765ae5b069e05c15` | `9fdc61b3f6aee87a5bddda44efd4ee0b134e564d053b92e918c97049ec71a2a3` |
 
 ## 5. 补齐 Wasm 线性内存和跨模块链接
 

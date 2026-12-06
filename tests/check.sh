@@ -7,6 +7,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 sh tests/bare_elf.sh "$ccx"
+sh tests/wasm.sh "$ccx" --compile-only
 
 # Compile modules in dependency order and link a legacy translation unit alongside them.
 printf 'int legacy_helper(void) { return 17; }\n' > "$tmp/legacy.c"

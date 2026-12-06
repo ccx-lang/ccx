@@ -316,6 +316,17 @@ make check-rv64-virt
 
 应用可通过自己的运行时结束执行。若 `ccx_boot` 返回，启动桩会原地停驻。[RV64 virt 验收记录](FREESTANDING_WASM_PLAN.md#rv64-virt-启动验收记录)
 
+### WebAssembly
+
+`wasm32-none` 采用 ILP32。指针、`int` 和 `long` 占 4 字节，`long long` 占 8 字节。当前支持整数运算、标量指针转换、直接调用、分支、循环及可转换为 Wasm 局部变量的标量栈槽。输出采用 Core 1.0，实例化后由宿主调用导出函数。
+
+```sh
+./ccx --target=wasm32-none --emit=exe --wasm-export=sum=sum tests/wasm/core.c -o build/sum.wasm
+./ccx build tests/wasm/module.build -o build/module.wasm
+```
+
+单文件选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。清单可用 `app.math::answer` 指定 CCX 模块中的函数。Wasm 导出表由构建配置决定，源码中的 `export` 继续控制 CCX 模块间可见性。首版支持 C、CCX 模块和文本 IR，线性内存、全局存储、间接调用及可重定位对象将在后续阶段实现。[构建清单示例](tests/wasm/module.build) · [Wasm 后端设计](DESIGN.md#webassembly)
+
 ## 原生单元测试
 
 在模块文件作用域用独占一行的 `#test` 标记一个 `void name(void)` 定义。每个测试在独立进程中运行，从自己的全局状态开始。测试函数可调用同模块的私有实现，也可通过模块导入公开接口。

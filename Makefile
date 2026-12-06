@@ -11,7 +11,7 @@ else
 HOST_RUNTIME += build/host_linux.c
 endif
 UNIT_VIEWS = build/unit.c build/lexer_unit.c build/encoding_unit.c build/data_unit.c
-HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
+HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
 SOURCES = $(filter-out $(UNIT_VIEWS),$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
@@ -24,7 +24,7 @@ HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	04c7481dcb914028ac95e086691cb28d3a671728
 HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
-.PHONY: all check check-rv64-virt quality coverage-native clean clean-reports
+.PHONY: all check check-rv64-virt check-wasm quality coverage-native clean clean-reports
 .PRECIOUS: build/%.c.deps.h
 all: ccx
 
@@ -81,6 +81,9 @@ check: ccx build/unit
 
 check-rv64-virt: ccx
 	$(PYTHON) tests/rv64_virt.py ./ccx build/rv64-virt
+
+check-wasm: ccx
+	sh tests/wasm.sh ./ccx --run build/wasm
 
 quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)

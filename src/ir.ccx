@@ -843,6 +843,7 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
 static void validate_data_relocations(const types::Module *m, const char *pass)
 {
     unsigned i, j;
+    unsigned width = m->layout & types::LAYOUT_POINTER32 ? 4 : 8;
     for (i = 0; i < m->relocation_count; ++i) {
         const types::DataRelocation *reloc = &m->relocations[i];
         int object = abi::ir_global(m, reloc->object);
@@ -852,7 +853,7 @@ static void validate_data_relocations(const types::Module *m, const char *pass)
         if (object < 0)
             invalid_ir(pass, reloc->loc, "unknown data relocation destination", reloc->object);
         g = &m->globals[object];
-        if (g->declared || g->storage == types::BSS || reloc->offset > g->size || g->size - reloc->offset < 8)
+        if (g->declared || g->storage == types::BSS || reloc->offset > g->size || g->size - reloc->offset < width)
             invalid_ir(pass, reloc->loc, "data relocation exceeds initialized storage", reloc->object);
         if ((data < 0 && function < 0) ||
             (data >= 0 && m->globals[data].internal && m->globals[data].declared) ||
@@ -863,12 +864,12 @@ static void validate_data_relocations(const types::Module *m, const char *pass)
         for (j = 0; j < i; ++j) {
             const types::DataRelocation *other = &m->relocations[j];
             if (!abi::strcmp(other->object, reloc->object) &&
-                other->offset < reloc->offset + 8 && reloc->offset < other->offset + 8)
+                other->offset < reloc->offset + width && reloc->offset < other->offset + width)
                 invalid_ir(pass, reloc->loc, "overlapping data relocations", reloc->object);
         }
         if (g->initial) {
             const unsigned char zero[8] = {0};
-            if (abi::memcmp(g->initial + reloc->offset, zero, sizeof zero))
+            if (abi::memcmp(g->initial + reloc->offset, zero, width))
                 invalid_ir(pass, reloc->loc, "data relocation requires zero initial bytes", reloc->object);
         }
     }

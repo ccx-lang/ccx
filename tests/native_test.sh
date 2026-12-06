@@ -377,6 +377,17 @@ expect_rows '^Baseline: 5 passed, 0 failed, 0 errors$' \
     ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
 [ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
 
+# Changing buffer growth preserves bytes. The size guard mutant only changes out-of-limit inputs.
+result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
+expect_rows '^Baseline: 9 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 96% \(50 killed, 2 survived, 0 uncovered, 0 errors\)$'
+expected=$(sort <<'ROWS'
+ccx.module.ccx.wasm.WasmBytes::append mul.wrap.i64 -> add.wrap.i64
+ccx.module.ccx.wasm.WasmBytes::append sub.wrap.i64 -> add.wrap.i64
+ROWS
+)
+[ "$(survivors "$result")" = "$expected" ] || fail "WebAssembly lowering survivors"
+
 result=$(run_tests tests/native/data.build --mutate --min-mutation-score=94) || fail "data layout mutants"
 case "$result" in
     *"Mutation binaries: 1"*"Mutation score: 94% (36 killed, 2 survived, 0 uncovered, 0 errors)"*) ;;
@@ -430,7 +441,7 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 10"*"Mutation score: 95% (408 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 5"*"Mutation score: 95% (421 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'

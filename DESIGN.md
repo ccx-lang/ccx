@@ -134,6 +134,12 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 `startup rv64.virt` 用现有编码器在文本段生成启动桩，并将 `entry-symbol` 绑定到启动桩。启动桩设置 `sp`，按字节清零 `[__bss_start, __bss_end)`，再按 LP64 调用约定调用全局 `void ccx_boot(void)`。它用同一套代码重定位解析栈、BSS 和调用目标。应用负责结束运行，`ccx_boot` 返回时启动桩原地停驻。布局选用 `virt` RAM 的前 1 MiB，测试运行时使用板级模块给出的串口和 SiFive Test 设备地址。[RV64 virt 布局](boards/riscv64-virt.layout) · [RV64 virt 设备](boards/riscv64-virt.ccx) · [QEMU virt 文档](https://www.qemu.org/docs/master/system/riscv/virt.html)
 
+### WebAssembly
+
+`wasm32-none` 目标包使用 `wasm;` 选择栈式后端。目标布局标识的第 26 位表示 32 位指针，并参与 IR 验证、C ABI 摘要和接口缓存键。LP64 和 LLP64 的布局标识沿用既有值。文本 IR 中的 `ptr` 在本目标映射为 Wasm `i32`，静态指针重定位的写入宽度按布局标识判定。
+
+内部编码器按定义顺序生成类型、函数、导出和代码段。每个 IR SSA 值对应一个 Wasm 局部变量。函数用结构化 `loop` 和 `if` 按块编号调度，并在改写参数前保存边上的全部实参。C 前端生成的可提升栈槽在 `-O0` 下也会转为 SSA 值，`-O1` 另外执行常规 IR 优化。构建清单可将 CCX 模块编译为同一个 IR 图。首版输出完整 Wasm 模块，缓存对象、线性内存和跨对象链接留给后续阶段。[Wasm 后端](src/wasm.ccx) · [W3C WebAssembly Core 1.0](https://www.w3.org/TR/wasm-core-1/)
+
 Linux 静态可执行文件从 `0x10000` 装载。代码和只读数据组成文件偏移为 0 的只读段。可写段的文件偏移按 4 KiB 对齐，只含 BSS 时也从页边界开始。可写段的地址移到只读段之后的下一个 64 KiB 页，并与文件偏移保持 64 KiB 同余。两个 `PT_LOAD` 的 `p_align` 均为 `0x10000`，因此同一产物可在 4 KiB、16 KiB 和 64 KiB 页的内核上映射，代码页与可写页互不重叠，文件偏移和大小不随之增加。符号值、节地址、CCX 与外部对象的重定位均使用移位后的地址。该布局适用于三个 Linux 目标，不需要目标包参数。[程序头检查](tests/check.sh)
 
 RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆分 PC 相对偏移。旧对象的 `R_RISCV_JAL` 调用仍按原范围链接。全局地址使用 `R_RISCV_PCREL_HI20` 和 `R_RISCV_PCREL_LO12_I`，链接器校验配对锚点。AArch64 目标使用页地址与页内偏移，x86-64 目标使用 PC 相对位移及其加数。[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/) · [AArch64 ABI 与 ELF](https://github.com/ARM-software/abi-aa) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
@@ -392,6 +398,8 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。`ccx test` 在超时或被中断时结束运行器所在的整个进程组。运行器若经 `docker run` 启动程序，应加 `--init`。否则程序是容器中的 1 号进程，不会因 `SIGTERM` 结束，客户端随后被 `SIGKILL` 结束时，挂起的测试会留在容器中，需用 `docker ps` 检查并清理。
 
 裸机启动门禁另需 `qemu-system-riscv64`。默认从 `PATH` 查找，也可通过 `QEMU_SYSTEM_RISCV64` 指定可执行文件。使用 `make check-rv64-virt` 单独运行。完整门禁的 `rv64-virt.log` 记录 QEMU 版本、装载参数、退出状态、超时和串口输出。ELF 与各场景的原始日志位于对应报告的 `rv64-virt/`。
+
+Wasm 门禁使用 `wasm-tools` 或 WABT 的 `wasm-validate` 检查模块，再用 Node.js 验证导入、导出及执行结果。可通过 `CCX_WASM_VALIDATOR` 和 `CCX_WASM_NODE` 指定工具路径。使用 `make check-wasm` 单独运行。完整门禁记录 `wasm.log`，并将产物保存在报告的 `wasm/` 目录。
 
 ```sh
 make quality

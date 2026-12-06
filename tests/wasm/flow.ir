@@ -1,0 +1,30 @@
+ir 1
+target wasm32-none
+
+func @exchange(%left: i32, %right: i32, %count: i32) -> i32 {
+entry:
+  br swap(%left, %right, %count)
+swap(%a: i32, %b: i32, %n: i32):
+  cbr i32 %n, repeat, finish
+repeat:
+  %dec = sub.wrap.i32 %n, 1
+  br swap(%b, %a, %dec)
+finish:
+  %tens = mul.wrap.i32 %a, 10
+  %result = add.wrap.i32 %tens, %b
+  ret %result
+}
+
+func @wide_condition(%value: i64) -> i32 {
+entry:
+  cbr i64 %value, yes, no
+yes:
+  ret 42
+no:
+  ret 0
+}
+
+func @trap() -> void {
+entry:
+  unreachable
+}

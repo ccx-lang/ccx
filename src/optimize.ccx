@@ -101,6 +101,7 @@ static void reachable(Reachability *r, const types::Function *f)
 typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
     int fast_memcpy;
+    unsigned pointer_width;
 } PassState;
 
 enum {
@@ -125,7 +126,7 @@ typedef struct {
 typedef struct {
     Reachability reachable;
     ScalarSlot *slots;
-    unsigned slot_count, promoted, new_definitions;
+    unsigned slot_count, promoted, new_definitions, pointer_width;
     types::uint16_t names[SSA_BUCKETS], slot_for_def[types::MAX_VALUES];
     types::uint16_t access_slot[types::MAX_IR_OPS], access_next[types::MAX_IR_OPS];
     types::uint16_t access_block[types::MAX_IR_OPS];
@@ -173,7 +174,7 @@ static void collect_scalar_access(Promotion *p, const types::Function *f, unsign
         if (!index)
             continue;
         slot = &p->slots[index - 1];
-        width = op->type == types::I32 ? 4 : 8;
+        width = op->type == types::PTR ? p->pointer_width : op->type == types::I32 ? 4 : 8;
         if ((op->kind != types::LOAD && op->kind != types::STORE) || input != &op->args[0] ||
             op->volatile_access || op->name[0] || width != slot->size || op->alignment > slot->alignment ||
             (slot->first_access && slot->type != op->type)) {
@@ -449,6 +450,7 @@ static void promote_locals(types::Function *f, PassState *state)
     p = abi::host_resize(0, sizeof *p);
     abi::memset(p, 0, sizeof *p);
     p->slot_count = count;
+    p->pointer_width = state->pointer_width;
     p->slots = abi::host_resize(0, count * sizeof *p->slots);
     abi::memset(p->slots, 0, count * sizeof *p->slots);
     analyze_promotion(p, f);
@@ -802,26 +804,44 @@ static void check_target_operations(const types::Target *target, const types::Fu
 
 typedef void (*Pass)(types::Function *, PassState *);
 
-static void optimize_basic(types::Module *module, const types::Target *target, void *context)
+static void run_passes(types::Module *module, const types::Target *target, const Pass *passes, unsigned count)
 {
-    static const Pass passes[] = {promote_locals, propagate_constants, simplify_branches, eliminate_dead_code};
     PassState state;
     unsigned f, pass;
-    (void)context;
     state.fast_memcpy = abi::host_has_fast_memcpy();
+    state.pointer_width = abi::target_pointer_size(target);
     for (f = 0; f < module->count; ++f) {
         types::Function *function = &module->functions[f];
         if (function->declared)
             continue;
-        check_target_operations(target, function);
+        if (target->format != types::OBJECT_WASM)
+            check_target_operations(target, function);
         abi::memset(state.removed, 0, sizeof state.removed);
-        for (pass = 0; pass < sizeof passes / sizeof passes[0]; ++pass)
+        for (pass = 0; pass < count; ++pass)
             passes[pass](function, &state);
     }
+}
+
+static void optimize_basic(types::Module *module, const types::Target *target, void *context)
+{
+    static const Pass passes[] = {promote_locals, propagate_constants, simplify_branches, eliminate_dead_code};
+    (void)context;
+    run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
+}
+
+static void lower_wasm_locals(types::Module *module, const types::Target *target, void *context)
+{
+    static const Pass passes[] = {promote_locals, eliminate_dead_code};
+    (void)context;
+    run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
 }
 
 extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
 {
     static const types::IRPass basic[] = {{"optimize", optimize_basic, 0}};
-    abi::ir_process(module, target, basic, strategy == types::OPT_BASIC);
+    static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, 0}};
+    if (target->format == types::OBJECT_WASM && strategy == types::OPT_NONE)
+        abi::ir_process(module, target, wasm_locals, 1);
+    else
+        abi::ir_process(module, target, basic, strategy == types::OPT_BASIC);
 }

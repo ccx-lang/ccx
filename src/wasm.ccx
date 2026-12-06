@@ -1,0 +1,429 @@
+module ccx.wasm;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+
+enum {
+    WASM_I32 = 0x7f, WASM_I64 = 0x7e, WASM_EMPTY = 0x40,
+    WASM_UNREACHABLE = 0x00, WASM_LOOP = 0x03, WASM_IF = 0x04, WASM_ELSE = 0x05, WASM_END = 0x0b,
+    WASM_BR = 0x0c, WASM_RETURN = 0x0f, WASM_CALL = 0x10, LOCAL_GET = 0x20, LOCAL_SET = 0x21,
+    I32_CONST = 0x41, I64_CONST = 0x42, I32_EQZ = 0x45, I32_EQ = 0x46,
+    I64_EQZ = 0x50, I64_EQ = 0x51, I32_ADD = 0x6a, I32_SUB = 0x6b, I32_AND = 0x71,
+    I32_SHL = 0x74, I32_SHR_S = 0x75, I32_WRAP_I64 = 0xa7,
+    I64_EXTEND_I32_S = 0xac, I64_EXTEND_I32_U = 0xad
+};
+
+typedef struct WasmBytes {
+    unsigned char *data;
+    types::size_t size, capacity;
+} WasmBytes;
+
+impl WasmBytes {
+    void append(const void *data, types::size_t count)
+    {
+        types::size_t length = self->size + count;
+        if (count > types::MAX_CODE - self->size)
+            abi::fail((source::Location){0}, "WebAssembly output exceeds size limit", 0);
+        if (length > self->capacity) {
+            types::size_t capacity = self->capacity ? 2 * self->capacity : 128;
+            if (capacity < length)
+                capacity = length;
+            if (capacity > types::MAX_CODE)
+                capacity = types::MAX_CODE;
+            self->data = abi::host_resize(self->data, capacity);
+            self->capacity = capacity;
+        }
+        abi::memcpy(self->data + self->size, data, count);
+        self->size = length;
+    }
+
+    void byte(unsigned value)
+    {
+        unsigned char octet = (unsigned char)value;
+        self->append(&octet, 1);
+    }
+
+    void uleb(unsigned value)
+    {
+        while (value >= 128) {
+            self->byte((value & 127) | 128);
+            value >>= 7;
+        }
+        self->byte(value);
+    }
+
+    void sleb(types::int64_t value)
+    {
+        for (;;) {
+            unsigned octet = (unsigned)value & 127;
+            value >>= 7;
+            if ((value == 0 && !(octet & 64)) || (value == -1 && (octet & 64))) {
+                self->byte(octet);
+                return;
+            }
+            self->byte(octet | 128);
+        }
+    }
+
+    void instruction(unsigned opcode, unsigned operand)
+    {
+        self->byte(opcode);
+        self->uleb(operand);
+    }
+
+    void constant(types::Type type, types::int64_t value)
+    {
+        self->byte(type == types::I64 ? I64_CONST : I32_CONST);
+        self->sleb(type == types::I64 ? value : (int)value);
+    }
+
+    void block(unsigned opcode)
+    {
+        self->byte(opcode);
+        self->byte(WASM_EMPTY);
+    }
+
+    void section(unsigned id, WasmBytes *payload)
+    {
+        self->instruction(id, (unsigned)payload->size);
+        self->append(payload->data, payload->size);
+        payload->size = 0;
+    }
+}
+
+typedef struct {
+    const types::Target *target;
+    const types::Module *module;
+    unsigned index[types::MAX_FUNCS];
+    unsigned count;
+} WasmModule;
+
+static void unsupported(const WasmModule *wasm, const types::Function *f, source::Location loc, const char *reason)
+{
+    char detail[3 * types::NAME_SIZE + 8];
+    abi::strcpy(detail, wasm->target->name);
+    abi::strcat(detail, "/");
+    abi::strcat(detail, f->name);
+    abi::strcat(detail, ": ");
+    abi::strcat(detail, reason);
+    abi::fail(loc, "unsupported WebAssembly lowering", detail);
+}
+
+static unsigned value_type(types::Type type)
+{
+    return type == types::I64 ? WASM_I64 : WASM_I32;
+}
+
+static void value(WasmBytes *body, const types::Function *f, types::Type type, const types::Value *v)
+{
+    if (v->name[0])
+        body->instruction(LOCAL_GET, (unsigned)abi::ir_value(f, v->name));
+    else
+        body->constant(type, v->integer);
+}
+
+static unsigned binary(const types::Operation *op)
+{
+    static const char *const names[] = {
+        "add.wrap", "sub.wrap", "mul.wrap", "div.s", "div.u", "rem.s", "rem.u",
+        "and", "or", "xor", "shl", "shr.s", "shr.u"
+    };
+    types::size_t length = abi::strlen(op->name) - 4;
+    unsigned i;
+    /* Core i32 and i64 arithmetic use the same opcode order. */
+    for (i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (abi::strlen(names[i]) == length && !abi::strncmp(op->name, names[i], length))
+            return (op->type == types::I64 ? 0x7c : 0x6a) + i;
+    return 0;
+}
+
+static unsigned comparison(const types::Operation *op)
+{
+    unsigned base = op->type == types::I64 ? I64_EQ : I32_EQ;
+    if (!abi::strcmp(op->name, "eq"))
+        return base;
+    if (!abi::strcmp(op->name, "ne"))
+        return base + 1;
+    return base + (!abi::strcmp(op->name, "lt.s") ? 2 : 3);
+}
+
+static void narrow(WasmBytes *body, unsigned width, int sign)
+{
+    if (sign) {
+        /* Core 1.0 sign extension uses two shifts instead of a dedicated opcode. */
+        body->constant(types::I32, 32 - width);
+        body->byte(I32_SHL);
+        body->constant(types::I32, 32 - width);
+        body->byte(I32_SHR_S);
+    } else {
+        body->constant(types::I32, (1u << width) - 1);
+        body->byte(I32_AND);
+    }
+}
+
+static void cast(WasmBytes *body, const WasmModule *wasm, const types::Function *f, const types::Operation *op)
+{
+    if (!abi::strcmp(op->name, "inttoptr") || !abi::strcmp(op->name, "trunc")) {
+        value(body, f, types::I64, &op->args[0]);
+        body->byte(I32_WRAP_I64);
+    } else if (!abi::strcmp(op->name, "ptrtoint")) {
+        value(body, f, types::PTR, &op->args[0]);
+        if (op->type == types::I64)
+            body->byte(I64_EXTEND_I32_U);
+    } else if (!abi::strcmp(op->name, "sext") || !abi::strcmp(op->name, "zext")) {
+        value(body, f, types::I32, &op->args[0]);
+        body->byte(op->name[0] == 's' ? I64_EXTEND_I32_S : I64_EXTEND_I32_U);
+    } else if (!abi::strcmp(op->name, "narrow.i8s") || !abi::strcmp(op->name, "narrow.i8u") ||
+               !abi::strcmp(op->name, "narrow.i16s") || !abi::strcmp(op->name, "narrow.i16u")) {
+        unsigned length = (unsigned)abi::strlen(op->name);
+        value(body, f, types::I32, &op->args[0]);
+        narrow(body, length == 10 ? 8 : 16, op->name[length - 1] == 's');
+    } else {
+        unsupported(wasm, f, op->loc, op->name);
+    }
+}
+
+static void edge(WasmBytes *body, const types::Function *f, const types::Edge *edge)
+{
+    unsigned destination = (unsigned)abi::ir_block(f, edge->label), i;
+    unsigned base = f->block[destination].param_base;
+    /* Push incoming arguments before assigning any of them. Back edges can swap locals. */
+    for (i = 0; i < edge->argc; ++i)
+        value(body, f, f->def[base + i].type, &edge->args[i]);
+    while (i)
+        body->instruction(LOCAL_SET, base + --i);
+    body->constant(types::I32, destination);
+    body->instruction(LOCAL_SET, f->definitions);
+}
+
+static void call(WasmBytes *body, const WasmModule *wasm, const types::Function *f, const types::Operation *op)
+{
+    unsigned id = (unsigned)abi::ir_function(wasm->module, op->name), a;
+    const types::Function *callee = &wasm->module->functions[id];
+    if (callee->declared)
+        unsupported(wasm, f, op->loc, op->name);
+    for (a = 0; a < op->argc; ++a)
+        value(body, f, callee->def[a].type, &op->args[a]);
+    body->instruction(WASM_CALL, wasm->index[id]);
+}
+
+static void operation(WasmBytes *body, const WasmModule *wasm, const types::Function *f, const types::Operation *op)
+{
+    unsigned opcode;
+    switch (op->kind) {
+    case types::BINARY:
+    case types::COMPARE:
+        opcode = op->kind == types::BINARY ? binary(op) : comparison(op);
+        if (!opcode)
+            unsupported(wasm, f, op->loc, op->name);
+        value(body, f, op->type, &op->args[0]);
+        value(body, f, op->type, &op->args[1]);
+        body->byte(opcode);
+        break;
+    case types::CAST:
+        cast(body, wasm, f, op);
+        break;
+    case types::PTRADD:
+        value(body, f, types::PTR, &op->args[0]);
+        value(body, f, types::I64, &op->args[1]);
+        body->byte(I32_WRAP_I64);
+        body->byte(I32_ADD);
+        break;
+    case types::PTRDIFF:
+        value(body, f, types::PTR, &op->args[0]);
+        value(body, f, types::PTR, &op->args[1]);
+        body->byte(I32_SUB);
+        body->byte(I64_EXTEND_I32_S);
+        break;
+    case types::CALL:
+        call(body, wasm, f, op);
+        if (op->type == types::VOID)
+            return;
+        break;
+    case types::CBR:
+        value(body, f, op->type, &op->args[0]);
+        if (op->type == types::I64) {
+            body->byte(I64_EQZ);
+            body->byte(I32_EQZ);
+        }
+        body->block(WASM_IF);
+        edge(body, f, &op->edges[0]);
+        body->byte(WASM_ELSE);
+        edge(body, f, &op->edges[1]);
+        body->byte(WASM_END);
+        body->instruction(WASM_BR, 1);
+        return;
+    case types::BR:
+        edge(body, f, &op->edges[0]);
+        body->instruction(WASM_BR, 1);
+        return;
+    case types::RET:
+        if (f->result != types::VOID)
+            value(body, f, f->result, &op->args[0]);
+        body->byte(WASM_RETURN);
+        return;
+    case types::UNREACHABLE:
+        body->byte(WASM_UNREACHABLE);
+        return;
+    default:
+        unsupported(wasm, f, op->loc, "linear memory, addresses and indirect calls require further lowering");
+        return;
+    }
+    body->instruction(LOCAL_SET, op->result);
+}
+
+static void function_type(WasmBytes *section, const WasmModule *wasm, const types::Function *f)
+{
+    unsigned i;
+    if (f->return_layout.size)
+        unsupported(wasm, f, f->loc, "aggregate return value");
+    section->byte(0x60);
+    section->uleb(f->argc);
+    for (i = 0; i < f->argc; ++i) {
+        if (f->def[i].byval.size)
+            unsupported(wasm, f, f->loc, "aggregate parameter");
+        section->byte(value_type(f->def[i].type));
+    }
+    section->uleb(f->result != types::VOID);
+    if (f->result != types::VOID)
+        section->byte(value_type(f->result));
+}
+
+static void function_body(WasmBytes *body, const WasmModule *wasm, const types::Function *f)
+{
+    unsigned i, b;
+    if (f->block[0].argc)
+        unsupported(wasm, f, f->block[0].loc, "entry block parameters");
+    body->uleb(f->definitions - f->argc + 1);
+    for (i = f->argc; i < f->definitions; ++i) {
+        body->uleb(1);
+        body->byte(value_type(f->def[i].type));
+    }
+    body->uleb(1);
+    body->byte(WASM_I32);
+    for (i = 0; i < f->argc; ++i) {
+        types::ArgumentType arg = f->def[i].narrow;
+        if (arg != types::ARG_DEFAULT) {
+            body->instruction(LOCAL_GET, i);
+            narrow(body, arg == types::ARG_I8S || arg == types::ARG_I8U ? 8 : 16,
+                   arg == types::ARG_I8S || arg == types::ARG_I16S);
+            body->instruction(LOCAL_SET, i);
+        }
+    }
+
+    /* The zero-initialized extra local selects a CFG block. Each arm either
+       returns or sets the next index and branches to the enclosing loop. */
+    body->block(WASM_LOOP);
+    for (b = 0; b < f->blocks; ++b) {
+        body->instruction(LOCAL_GET, f->definitions);
+        body->constant(types::I32, b);
+        body->byte(I32_EQ);
+        body->block(WASM_IF);
+        for (i = f->block[b].first; i < f->block[b].end; ++i)
+            operation(body, wasm, f, &f->op[i]);
+        body->byte(WASM_END);
+    }
+    body->byte(WASM_UNREACHABLE);
+    body->byte(WASM_END);
+    body->byte(WASM_UNREACHABLE);
+    body->byte(WASM_END);
+}
+
+static int export_symbol(const types::Module *module, const types::WasmExport *entry)
+{
+    const char prefix[] = "ccx.module.";
+    const char *colon = abi::strchr(entry->symbol, ':');
+    char symbol[types::NAME_SIZE];
+    types::size_t scope;
+    if (!colon)
+        return abi::ir_function(module, entry->symbol);
+    scope = (types::size_t)(colon - entry->symbol);
+    /* Normalization replaces "::" with "." and prepends the module prefix. */
+    if (!scope || colon[1] != ':' || !colon[2] ||
+        abi::strlen(entry->symbol) > sizeof symbol - sizeof prefix + 1)
+        abi::fail(entry->loc, "invalid qualified WebAssembly export symbol", entry->symbol);
+    abi::strcpy(symbol, prefix);
+    abi::memcpy(symbol + sizeof prefix - 1, entry->symbol, scope);
+    symbol[sizeof prefix - 1 + scope] = '.';
+    abi::strcpy(symbol + sizeof prefix + scope, colon + 2);
+    return abi::ir_function(module, symbol);
+}
+
+static void write_exports(WasmBytes *section, const WasmModule *wasm, const types::WasmExport *exports, unsigned count)
+{
+    unsigned i, j;
+    section->uleb(count);
+    for (i = 0; i < count; ++i) {
+        const types::WasmExport *entry = &exports[i];
+        types::size_t length = abi::strlen(entry->name);
+        int id = export_symbol(wasm->module, entry);
+        if (id < 0 || wasm->module->functions[id].declared)
+            abi::fail(entry->loc, "missing WebAssembly export definition", entry->symbol);
+        if (!length || abi::strspn(entry->name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$-") != length)
+            abi::fail(entry->loc, "invalid WebAssembly export name", entry->name);
+        for (j = 0; j < i; ++j)
+            if (!abi::strcmp(entry->name, exports[j].name))
+                abi::fail(entry->loc, "duplicate WebAssembly export", entry->name);
+        section->uleb((unsigned)length);
+        section->append(entry->name, length);
+        section->instruction(0, wasm->index[id]);
+    }
+}
+
+extern "C" unsigned char *wasm_image(const types::Target *target, const types::Module *module,
+                           const types::WasmExport *exports, unsigned count, types::size_t *size)
+{
+    WasmModule wasm = {0};
+    WasmBytes image = {0}, section = {0}, body = {0};
+    unsigned i;
+    wasm.target = target;
+    wasm.module = module;
+    if (!count)
+        abi::fail((source::Location){0}, "WebAssembly requires at least one explicit export", target->name);
+    for (i = 0; i < module->global_count; ++i)
+        if (!module->globals[i].declared)
+            abi::fail(module->globals[i].loc, "WebAssembly global storage requires linear memory", module->globals[i].name);
+    for (i = 0; i < module->count; ++i)
+        if (!module->functions[i].declared)
+            wasm.index[i] = wasm.count++;
+
+    image.append("\0asm\1\0\0\0", 8);
+    section.uleb(wasm.count);
+    for (i = 0; i < module->count; ++i)
+        if (!module->functions[i].declared)
+            function_type(&section, &wasm, &module->functions[i]);
+    image.section(1, &section);
+
+    section.uleb(wasm.count);
+    for (i = 0; i < wasm.count; ++i)
+        section.uleb(i);
+    image.section(3, &section);
+
+    write_exports(&section, &wasm, exports, count);
+    image.section(7, &section);
+
+    section.uleb(wasm.count);
+    for (i = 0; i < module->count; ++i) {
+        if (module->functions[i].declared)
+            continue;
+        body.size = 0;
+        function_body(&body, &wasm, &module->functions[i]);
+        section.uleb((unsigned)body.size);
+        section.append(body.data, body.size);
+    }
+    image.section(10, &section);
+    abi::host_resize(body.data, 0);
+    abi::host_resize(section.data, 0);
+    *size = image.size;
+    return image.data;
+}
+
+extern "C" void wasm_write(const char *path, const types::Target *target, const types::Module *module,
+                     const types::WasmExport *exports, unsigned count)
+{
+    types::size_t size;
+    unsigned char *image = wasm_image(target, module, exports, count, &size);
+    abi::host_write(path, image, size, 0);
+    abi::host_resize(image, 0);
+}
