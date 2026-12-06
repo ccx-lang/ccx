@@ -1,12 +1,16 @@
 # CCX
 
-CCX 是一个可自举的编译器，接受带模块和结构体方法的 C 子集及文本 IR。目标包定义指令编码、选指、ABI 和平台约定。CCX 直接生成机器码，并以内置链接器生成 Linux 静态 ELF、macOS Mach-O 和 Windows PE32+。
+CCX 是一个可自举的编译器，接受带模块和结构体方法的 C 子集及文本 IR。目标包定义指令编码、选指、ABI 和平台约定。CCX 按目标直接生成机器码或 WebAssembly，并用内置链接器生成可执行产物。
 
 | 输出平台 | 目标 |
 | --- | --- |
 | Linux 静态 ELF | `riscv64-linux-lp64`、`aarch64-linux-lp64`、`x86-64-linux-lp64` |
 | macOS Mach-O | `aarch64-macos-lp64`、`x86-64-macos-lp64` |
 | Windows x64 COFF 对象和 PE32+ 命令行程序 | `x86-64-windows-llp64` |
+| RV64 裸机 ELF | `riscv64-none-lp64` |
+| WebAssembly Core 1.0 | `wasm32-none` |
+
+## 构建宿主版与交叉编译
 
 在仓库根目录运行以下命令，构建宿主版并将普通 C 子集示例编译成 RV64 Linux 程序。
 
@@ -20,12 +24,39 @@ qemu-riscv64 build/example-rv64
 
 从 macOS 或 Linux 交叉编译 Windows x64 命令行程序时可运行 `./ccx --target=x86-64-windows-llp64 --emit=exe tests/compile.c -o build/example.exe`。将 `--emit=exe` 改为 `--emit=obj` 可生成 COFF 对象。[Windows 对象与链接](DESIGN.md#windows-x64-coff)
 
+macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
+
+## 裸机 RV64
+
+仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。
+
+```sh
+./ccx build tests/virt/boot.build -o build/rv64-virt.elf
+qemu-system-riscv64 -machine virt -accel tcg -cpu rv64 -smp 1 -m 32M \
+    -bios none -display none -monitor none -serial stdio \
+    -device loader,file=build/rv64-virt.elf,cpu-num=0
+```
+
+示例在串口输出 `rv64 virt: ok` 并退出。用 `make check-rv64-virt` 运行板级回归。应用也可通过 `startup none` 提供自己的入口，使用 `memory-layout` 指定板级内存布局。[裸机构建](LANGUAGE.md#裸机构建)
+
+## WebAssembly
+
+`wasm32-none` 使用 32 位指针，支持整数、控制流、直接调用、线性内存和 CCX 模块链接。生成的 Core 1.0 模块由宿主调用显式导出的函数。
+
+```sh
+./ccx --target=wasm32-none --emit=exe --wasm-export=sum=sum tests/wasm/core.c -o build/sum.wasm
+node -e 'WebAssembly.instantiate(require("node:fs").readFileSync("build/sum.wasm")).then(({instance}) => console.log(instance.exports.sum(6)))'
+```
+
+示例输出 `21`。用 `make check-wasm` 验证和执行回归，需要 `wasm-tools` 或 `wasm-validate`、Node.js，以及支持 `wasm32` 的 Clang。WASI 和标准 Wasm 可重定位对象互操作列在后续计划中。[Wasm 用法与支持范围](LANGUAGE.md#webassembly)
+
 ## 文档
 
 - [语言参考](LANGUAGE.md) 提供可运行的模块示例、语法、类型、方法、目标配置和 C ABI。
 - [编译器设计](DESIGN.md) 说明 IR、优化策略、目标描述、链接及各平台自举流程。
 - [用 QEMU 测试](DESIGN.md#用-qemu-运行-linux-目标测试) 说明如何运行 Linux 目标回归、原生变异测试和完整门禁，以及如何在 macOS 上准备容器。
 - [迭代记录](EVOLUTION.md) 和 [macOS 计划](MACOS_PLAN.md) 记录语言迁移与原生输出的实施过程。
+- [裸机与 WebAssembly 计划](FREESTANDING_WASM_PLAN.md) 记录平台库拆分、裸机启动和 Wasm 后端的实施与验收。
 - [待办清单](TODO.md) 记录后续能力。[协作指南](AGENTS.md) 说明验收和提交门禁。
 - [GitHub 合并门禁](DESIGN.md#github-合并门禁) 说明 Pull Request 审核和 CI 检查。
 
