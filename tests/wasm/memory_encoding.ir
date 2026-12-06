@@ -1,0 +1,29 @@
+ir 1
+target wasm32-none
+layout 117703684
+
+local global @octets rodata 3, 1 = {1, 255, 3};
+global @scratch bss 8, 8;
+global @pointer data 8, 4;
+reloc @pointer, 4, @octets, 1;
+
+func @scalar() -> i32 { entry: ret 42 }
+
+func @read() -> i32 {
+entry:
+  %p = addr @pointer
+  %field = ptradd %p, 4
+  %a = load ptr %field, align 4
+  %b = load i8s %a, align 1
+  %unsigned = load i8u %a, align 1
+  %word = alloc 8, 8
+  store volatile i64 %word, 4294967298, align 8
+  %loaded = load i64 %word, align 8
+  %n = trunc i32 %loaded
+  %m = addr @scratch
+  store i16 %m, %n, align 2
+  %q = load i16u %m, align 2
+  %partial = add.wrap.i32 %b, %q
+  %result = add.wrap.i32 %partial, %unsigned
+  ret %result
+}

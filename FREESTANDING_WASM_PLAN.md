@@ -180,6 +180,22 @@ make check-rv64-virt
 
 **验收**。两个 CCX 模块跨文件调用并读写线性内存，验证静态数据、未初始化数据、指针偏移和越界 trap。检查重复及缺失符号诊断、冷暖构建字节一致和固定宿主调用结果。
 
+### Wasm 线性内存与链接验收记录
+
+`make check-wasm` 用 wasm-tools 1.246.2 验证 Core 1.0 模块，用 Node.js 24.10.0 执行。两个 CCX 模块通过指针读写静态数据、BSS 和栈对象，验证宽度转换、递归及栈恢复。同一用例在 Linux RV64、AArch64 和 x86-64 上执行成功。回归还检查 Wasm 内存越界、栈耗尽、独立对象的私有符号和跨对象数据重定位，以及目标不匹配、签名冲突、重复和缺失定义的诊断。[Wasm 回归](tests/wasm.sh)
+
+冷构建生成两个对象，暖构建复用两个对象，最终模块逐字节一致。修改静态初值时复用调用方对象，修改公开函数签名时重编调用方，改变目标的 `char` 符号规则时两个对象均重新生成。原生 Wasm 套件通过 18 个测试并到达全部 109 个变异体，检出 106 个。三个存活项分别改变缓冲区增长、超限保护和链接器文本缓冲区的分配长度。[原生测试](tests/native/wasm.ccx)
+
+使用 `7be9691` 验收的 Stage 3 作为同架构种子，沿用 [三代重建命令](#裸机-elf-链接验收记录)。Stage 2 和 Stage 3 字节一致。两代编译器分别运行 `sh tests/wasm.sh COMPILER --compile-only OUTPUT_DIR`，生成的 Wasm 产物逐字节一致。`memory.wasm` 与 `objects.wasm` 在五种宿主上的 SHA-256 分别为 `c5cb811decd91d7f03ac5998a9856e61257e94ad9255ee8b3c39038e077e115c` 和 `772270ba92d5c65c693298604e882e6ff2aee783d93363522d8eb77662a18ae1`。
+
+| 目标 | 重建种子 SHA-256 | Stage 2、3 SHA-256 |
+| --- | --- | --- |
+| Linux RV64 | `2605256d3575ac9d573006718b8a11ec4b5f5e96e49fbe4dcffd0d1f66059719` | `ecc6f96cadc8bd3c6f4d5d6beba760e269e41916cb66b6dd0f7bdaa9e8a7983b` |
+| Linux AArch64 | `e37ccaa382e2ad71cbcb83635925ab7702d6e39e26402d9ef3753dfde41ad3ba` | `d30679a2417ae3aa2426d110994324674e6ddde1d9c060ff5957f86a48b3203b` |
+| Linux x86-64 | `2ff268ce0328aae5d5e3ea2e93199cf2a433aef5ae4a96948202580bb80afbec` | `0deffda36f76e0c9afa52eb4847f869524eadad25a91e5167987885bbc8d74e1` |
+| macOS ARM64 | `200c973aa0d5586533d46269282fcb5280507b0abe7d9b81eca4ae671ff2a536` | `74fd970f8ad6a85d0a8c11b7d3b67f5972c269ecade52cef79237600587758e5` |
+| macOS x86-64 | `9fdc61b3f6aee87a5bddda44efd4ee0b134e564d053b92e918c97049ec71a2a3` | `511b4f5e64429bb1dbc40f18d99629bd083b79b8b6ec9b18975e57f35ed01e79` |
+
 ## 提交与自举验收
 
 每个阶段形成可独立评审的提交，并在提交前运行完整 `make quality`。新增解析、布局、重定位和指令编码逻辑用原生单测及变异测试覆盖。测试随修改模块补齐正反例，执行回归分别用 QEMU 系统模拟和独立 Wasm 运行器。CCX 直接读取仓库输入，完成 ELF 与 Wasm 的编译和链接。[提交门禁](AGENTS.md#提交门禁)

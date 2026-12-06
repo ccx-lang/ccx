@@ -8,10 +8,14 @@ enum {
     WASM_I32 = 0x7f, WASM_I64 = 0x7e, WASM_EMPTY = 0x40,
     WASM_UNREACHABLE = 0x00, WASM_LOOP = 0x03, WASM_IF = 0x04, WASM_ELSE = 0x05, WASM_END = 0x0b,
     WASM_BR = 0x0c, WASM_RETURN = 0x0f, WASM_CALL = 0x10, LOCAL_GET = 0x20, LOCAL_SET = 0x21,
-    I32_CONST = 0x41, I64_CONST = 0x42, I32_EQZ = 0x45, I32_EQ = 0x46,
+    GLOBAL_GET = 0x23, GLOBAL_SET = 0x24,
+    I32_LOAD = 0x28, I64_LOAD = 0x29, I32_LOAD8_S = 0x2c, I32_LOAD16_S = 0x2e,
+    I32_STORE = 0x36, I64_STORE = 0x37, I32_STORE8 = 0x3a, I32_STORE16 = 0x3b,
+    I32_CONST = 0x41, I64_CONST = 0x42, I32_EQZ = 0x45, I32_EQ = 0x46, I32_LT_U = 0x49,
     I64_EQZ = 0x50, I64_EQ = 0x51, I32_ADD = 0x6a, I32_SUB = 0x6b, I32_AND = 0x71,
     I32_SHL = 0x74, I32_SHR_S = 0x75, I32_WRAP_I64 = 0xa7,
-    I64_EXTEND_I32_S = 0xac, I64_EXTEND_I32_U = 0xad
+    I64_EXTEND_I32_S = 0xac, I64_EXTEND_I32_U = 0xad,
+    PAGE_SIZE = 65536, STACK_SIZE = 16 * PAGE_SIZE, STACK_ALIGNMENT = 256
 };
 
 typedef struct WasmBytes {
@@ -96,7 +100,8 @@ typedef struct {
     const types::Target *target;
     const types::Module *module;
     unsigned index[types::MAX_FUNCS];
-    unsigned count;
+    unsigned address[types::MAX_GLOBALS];
+    unsigned count, pages, stack_floor;
 } WasmModule;
 
 static void unsupported(const WasmModule *wasm, const types::Function *f, source::Location loc, const char *reason)
@@ -202,13 +207,50 @@ static void call(WasmBytes *body, const WasmModule *wasm, const types::Function 
     unsigned id = (unsigned)abi::ir_function(wasm->module, op->name), a;
     const types::Function *callee = &wasm->module->functions[id];
     if (callee->declared)
-        unsupported(wasm, f, op->loc, op->name);
+        abi::fail(op->loc, "undefined WebAssembly function", op->name);
     for (a = 0; a < op->argc; ++a)
         value(body, f, callee->def[a].type, &op->args[a]);
     body->instruction(WASM_CALL, wasm->index[id]);
 }
 
-static void operation(WasmBytes *body, const WasmModule *wasm, const types::Function *f, const types::Operation *op)
+static unsigned data_address(const WasmModule *wasm, source::Location loc, const char *name)
+{
+    int id = abi::ir_global(wasm->module, name);
+    if (id < 0)
+        abi::fail(loc, "WebAssembly function addresses require a table", name);
+    if (!wasm->address[id])
+        abi::fail(loc, "undefined WebAssembly data symbol", name);
+    return wasm->address[id];
+}
+
+static void memory_access(WasmBytes *body, const types::Function *f, const types::Operation *op)
+{
+    int store = op->kind == types::STORE;
+    unsigned opcode = store ? I32_STORE : I32_LOAD, alignment = 2;
+    value(body, f, types::PTR, &op->args[0]);
+    if (store)
+        value(body, f, op->type, &op->args[1]);
+    if (op->name[0]) {
+        if (op->name[1] == '8') {
+            opcode = store ? I32_STORE8 : I32_LOAD8_S + (op->name[2] == 'u');
+            alignment = 0;
+        } else {
+            opcode = store ? I32_STORE16 : I32_LOAD16_S + (op->name[3] == 'u');
+            alignment = 1;
+        }
+    } else if (op->type == types::I64) {
+        opcode = store ? I64_STORE : I64_LOAD;
+        alignment = 3;
+    }
+    /* Wasm alignment is an exponent capped by the access width. */
+    while (alignment && (1u << alignment) > op->alignment)
+        --alignment;
+    body->instruction(opcode, alignment);
+    body->uleb(0);
+}
+
+static void operation(WasmBytes *body, const WasmModule *wasm, const types::Function *f,
+                      const types::Operation *op, unsigned frame)
 {
     unsigned opcode;
     switch (op->kind) {
@@ -223,6 +265,17 @@ static void operation(WasmBytes *body, const WasmModule *wasm, const types::Func
         break;
     case types::CAST:
         cast(body, wasm, f, op);
+        break;
+    case types::ALLOC:
+        return; /* The frame prologue initializes every slot address. */
+    case types::ADDRESS:
+        body->constant(types::PTR, data_address(wasm, op->loc, op->name));
+        break;
+    case types::LOAD:
+    case types::STORE:
+        memory_access(body, f, op);
+        if (op->kind == types::STORE)
+            return;
         break;
     case types::PTRADD:
         value(body, f, types::PTR, &op->args[0]);
@@ -259,6 +312,12 @@ static void operation(WasmBytes *body, const WasmModule *wasm, const types::Func
         body->instruction(WASM_BR, 1);
         return;
     case types::RET:
+        if (frame) {
+            body->instruction(LOCAL_GET, f->definitions + 1);
+            body->constant(types::I32, frame);
+            body->byte(I32_ADD);
+            body->instruction(GLOBAL_SET, 0);
+        }
         if (f->result != types::VOID)
             value(body, f, f->result, &op->args[0]);
         body->byte(WASM_RETURN);
@@ -267,7 +326,7 @@ static void operation(WasmBytes *body, const WasmModule *wasm, const types::Func
         body->byte(WASM_UNREACHABLE);
         return;
     default:
-        unsupported(wasm, f, op->loc, "linear memory, addresses and indirect calls require further lowering");
+        unsupported(wasm, f, op->loc, "indirect calls require a WebAssembly table");
         return;
     }
     body->instruction(LOCAL_SET, op->result);
@@ -290,18 +349,74 @@ static void function_type(WasmBytes *section, const WasmModule *wasm, const type
         section->byte(value_type(f->result));
 }
 
+static unsigned align_address(unsigned address, unsigned alignment)
+{
+    return (address + alignment - 1) & ~(alignment - 1);
+}
+
+/* ALLOC denotes a fixed slot even when its IR block is unreachable. A fresh
+   frame per activation keeps addresses valid across calls and recursion. */
+static unsigned frame_size(const WasmModule *wasm, const types::Function *f, unsigned *slots)
+{
+    unsigned i, offset = 0;
+    for (i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (op->kind != types::ALLOC)
+            continue;
+        if (op->alignment > STACK_ALIGNMENT)
+            unsupported(wasm, f, op->loc, "stack object alignment exceeds WebAssembly stack alignment");
+        offset = align_address(offset, op->alignment);
+        if (op->size > STACK_SIZE - offset)
+            unsupported(wasm, f, op->loc, "stack frame exceeds WebAssembly stack reserve");
+        slots[i] = offset;
+        offset += op->size;
+    }
+    return align_address(offset, STACK_ALIGNMENT);
+}
+
+static void enter_frame(WasmBytes *body, const WasmModule *wasm, const types::Function *f,
+                        unsigned frame, const unsigned *slots)
+{
+    unsigned base = f->definitions + 1, i;
+    /* Check before subtracting so an exhausted stack cannot wrap into data. */
+    body->instruction(GLOBAL_GET, 0);
+    body->constant(types::I32, wasm->stack_floor + frame);
+    body->byte(I32_LT_U);
+    body->block(WASM_IF);
+    body->byte(WASM_UNREACHABLE);
+    body->byte(WASM_END);
+    body->instruction(GLOBAL_GET, 0);
+    body->constant(types::I32, frame);
+    body->byte(I32_SUB);
+    body->instruction(LOCAL_SET, base);
+    body->instruction(LOCAL_GET, base);
+    body->instruction(GLOBAL_SET, 0);
+    for (i = 0; i < f->operations; ++i)
+        if (f->op[i].kind == types::ALLOC) {
+            body->instruction(LOCAL_GET, base);
+            body->constant(types::I32, slots[i]);
+            body->byte(I32_ADD);
+            body->instruction(LOCAL_SET, f->op[i].result);
+        }
+}
+
 static void function_body(WasmBytes *body, const WasmModule *wasm, const types::Function *f)
 {
-    unsigned i, b;
+    unsigned i, b, slots[types::MAX_IR_OPS];
+    unsigned frame = frame_size(wasm, f, slots);
     if (f->block[0].argc)
         unsupported(wasm, f, f->block[0].loc, "entry block parameters");
-    body->uleb(f->definitions - f->argc + 1);
+    body->uleb(f->definitions - f->argc + 1 + (frame != 0));
     for (i = f->argc; i < f->definitions; ++i) {
         body->uleb(1);
         body->byte(value_type(f->def[i].type));
     }
     body->uleb(1);
     body->byte(WASM_I32);
+    if (frame) {
+        body->uleb(1);
+        body->byte(WASM_I32);
+    }
     for (i = 0; i < f->argc; ++i) {
         types::ArgumentType arg = f->def[i].narrow;
         if (arg != types::ARG_DEFAULT) {
@@ -311,6 +426,8 @@ static void function_body(WasmBytes *body, const WasmModule *wasm, const types::
             body->instruction(LOCAL_SET, i);
         }
     }
+    if (frame)
+        enter_frame(body, wasm, f, frame, slots);
 
     /* The zero-initialized extra local selects a CFG block. Each arm either
        returns or sets the next index and branches to the enclosing loop. */
@@ -321,13 +438,126 @@ static void function_body(WasmBytes *body, const WasmModule *wasm, const types::
         body->byte(I32_EQ);
         body->block(WASM_IF);
         for (i = f->block[b].first; i < f->block[b].end; ++i)
-            operation(body, wasm, f, &f->op[i]);
+            operation(body, wasm, f, &f->op[i], frame);
         body->byte(WASM_END);
     }
     body->byte(WASM_UNREACHABLE);
     body->byte(WASM_END);
     body->byte(WASM_UNREACHABLE);
     body->byte(WASM_END);
+}
+
+static void layout_memory(WasmModule *wasm, const types::WasmExport *exports, unsigned count)
+{
+    const types::Module *module = wasm->module;
+    unsigned end = 16, i, j;
+    int needed = 0, stack = 0;
+    /* Leave address zero free for the C null pointer. */
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        if (g->declared)
+            continue;
+        end = align_address(end, g->alignment);
+        if (end > types::MAX_GLOBAL_SIZE || g->size > types::MAX_GLOBAL_SIZE - end)
+            abi::fail(g->loc, "WebAssembly static storage exceeds memory limit", g->name);
+        wasm->address[i] = end;
+        end += g->size;
+        needed = 1;
+    }
+    for (i = 0; i < count; ++i)
+        if (!abi::strcmp(exports[i].symbol, "@memory"))
+            needed = 1;
+    for (i = 0; i < module->count; ++i) {
+        const types::Function *f = &module->functions[i];
+        for (j = 0; j < f->operations; ++j) {
+            types::Kind kind = f->op[j].kind;
+            if (kind == types::ALLOC)
+                stack = 1;
+            if (kind == types::LOAD || kind == types::STORE)
+                needed = 1;
+        }
+    }
+    if (stack) {
+        wasm->stack_floor = align_address(end, STACK_ALIGNMENT);
+        end = wasm->stack_floor + STACK_SIZE;
+    }
+    if (needed || stack)
+        wasm->pages = align_address(end, PAGE_SIZE) / PAGE_SIZE;
+}
+
+static void write_memory(WasmBytes *image, WasmBytes *section, const WasmModule *wasm)
+{
+    if (!wasm->pages)
+        return;
+    section->uleb(1);
+    section->byte(1); /* A single memory with equal minimum and maximum sizes. */
+    section->uleb(wasm->pages);
+    section->uleb(wasm->pages);
+    image->section(5, section);
+    if (wasm->stack_floor) {
+        section->uleb(1);
+        section->byte(WASM_I32);
+        section->byte(1); /* Mutable stack pointer, private to the module. */
+        section->constant(types::I32, wasm->stack_floor + STACK_SIZE);
+        section->byte(WASM_END);
+        image->section(6, section);
+    }
+}
+
+static void write_data(WasmBytes *image, WasmBytes *data, const WasmModule *wasm)
+{
+    const types::Module *module = wasm->module;
+    unsigned lengths[types::MAX_GLOBALS] = {0}, offset[types::MAX_GLOBALS];
+    unsigned i, count = 0;
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        unsigned n = g->initial ? g->size : 0;
+        while (n && !g->initial[n - 1])
+            --n;
+        lengths[i] = n;
+    }
+    for (i = 0; i < module->relocation_count; ++i) {
+        const types::DataRelocation *r = &module->relocations[i];
+        int id = abi::ir_global(module, r->object);
+        if (r->offset + 4 > lengths[id])
+            lengths[id] = r->offset + 4;
+    }
+    for (i = 0; i < module->global_count; ++i)
+        if (lengths[i])
+            ++count;
+    if (!count)
+        return;
+    data->uleb(count);
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *g = &module->globals[i];
+        unsigned n = lengths[i];
+        if (!n)
+            continue;
+        data->uleb(0); /* Active data for memory index zero. */
+        data->constant(types::I32, wasm->address[i]);
+        data->byte(WASM_END);
+        data->uleb(n);
+        offset[i] = (unsigned)data->size;
+        if (g->initial) {
+            data->append(g->initial, n);
+        } else {
+            const unsigned char zero[64] = {0};
+            while (n) {
+                unsigned chunk = n < sizeof zero ? n : sizeof zero;
+                data->append(zero, chunk);
+                n -= chunk;
+            }
+        }
+    }
+    for (i = 0; i < module->relocation_count; ++i) {
+        const types::DataRelocation *r = &module->relocations[i];
+        int id = abi::ir_global(module, r->object);
+        types::int64_t address = data_address(wasm, r->loc, r->symbol);
+        if (r->addend < -address || r->addend > (types::int64_t)4294967295UL - address)
+            abi::fail(r->loc, "WebAssembly data relocation exceeds 32-bit address range", r->symbol);
+        abi::put_le(data->data + offset[id] + r->offset, (unsigned)(address + r->addend), 4);
+    }
+    image->section(11, data);
 }
 
 static int export_symbol(const types::Module *module, const types::WasmExport *entry)
@@ -357,9 +587,6 @@ static void write_exports(WasmBytes *section, const WasmModule *wasm, const type
     for (i = 0; i < count; ++i) {
         const types::WasmExport *entry = &exports[i];
         types::size_t length = abi::strlen(entry->name);
-        int id = export_symbol(wasm->module, entry);
-        if (id < 0 || wasm->module->functions[id].declared)
-            abi::fail(entry->loc, "missing WebAssembly export definition", entry->symbol);
         if (!length || abi::strspn(entry->name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$-") != length)
             abi::fail(entry->loc, "invalid WebAssembly export name", entry->name);
         for (j = 0; j < i; ++j)
@@ -367,7 +594,14 @@ static void write_exports(WasmBytes *section, const WasmModule *wasm, const type
                 abi::fail(entry->loc, "duplicate WebAssembly export", entry->name);
         section->uleb((unsigned)length);
         section->append(entry->name, length);
-        section->instruction(0, wasm->index[id]);
+        if (!abi::strcmp(entry->symbol, "@memory")) {
+            section->instruction(2, 0);
+        } else {
+            int id = export_symbol(wasm->module, entry);
+            if (id < 0 || wasm->module->functions[id].declared)
+                abi::fail(entry->loc, "missing WebAssembly export definition", entry->symbol);
+            section->instruction(0, wasm->index[id]);
+        }
     }
 }
 
@@ -381,9 +615,7 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
     wasm.module = module;
     if (!count)
         abi::fail((source::Location){0}, "WebAssembly requires at least one explicit export", target->name);
-    for (i = 0; i < module->global_count; ++i)
-        if (!module->globals[i].declared)
-            abi::fail(module->globals[i].loc, "WebAssembly global storage requires linear memory", module->globals[i].name);
+    layout_memory(&wasm, exports, count);
     for (i = 0; i < module->count; ++i)
         if (!module->functions[i].declared)
             wasm.index[i] = wasm.count++;
@@ -400,6 +632,7 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
         section.uleb(i);
     image.section(3, &section);
 
+    write_memory(&image, &section, &wasm);
     write_exports(&section, &wasm, exports, count);
     image.section(7, &section);
 
@@ -413,6 +646,7 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
         section.append(body.data, body.size);
     }
     image.section(10, &section);
+    write_data(&image, &section, &wasm);
     abi::host_resize(body.data, 0);
     abi::host_resize(section.data, 0);
     *size = image.size;
@@ -424,6 +658,192 @@ extern "C" void wasm_write(const char *path, const types::Target *target, const 
 {
     types::size_t size;
     unsigned char *image = wasm_image(target, module, exports, count, &size);
+    abi::host_write(path, image, size, 0);
+    abi::host_resize(image, 0);
+}
+
+/* Rewrite references before renaming the definitions they look up. The
+   reserved prefix keeps generated names separate from public IR symbols. */
+static void local_name(char *name, unsigned unit, unsigned symbol)
+{
+    const char digits[] = "0123456789abcdef";
+    const char pattern[] = "ccx.wasm.local.0000.0000";
+    unsigned end = sizeof pattern - 2;
+    unsigned i;
+    abi::strcpy(name, pattern);
+    for (i = 0; i < 4; ++i) {
+        name[end - 5 - i] = digits[unit & 15];
+        unit >>= 4;
+        name[end - i] = digits[symbol & 15];
+        symbol >>= 4;
+    }
+}
+
+static void relocate_local_name(const types::Module *unit, unsigned index, char *name)
+{
+    int id = abi::ir_global(unit, name);
+    if (id >= 0 && unit->globals[id].internal) {
+        local_name(name, index, types::MAX_FUNCS + (unsigned)id);
+    } else {
+        id = abi::ir_function(unit, name);
+        if (id >= 0 && unit->functions[id].internal)
+            local_name(name, index, (unsigned)id);
+    }
+}
+
+static void check_object_name(const char *name, source::Location loc)
+{
+    if (!abi::strncmp(name, "ccx.wasm.local.", sizeof "ccx.wasm.local." - 1))
+        abi::fail(loc, "reserved WebAssembly object symbol prefix", name);
+}
+
+static void scope_object(types::Module *unit, unsigned index)
+{
+    unsigned i, j;
+    for (i = 0; i < unit->count; ++i) {
+        types::Function *f = &unit->functions[i];
+        check_object_name(f->name, f->loc);
+        for (j = 0; j < f->operations; ++j) {
+            types::Operation *op = &f->op[j];
+            if (op->kind == types::CALL || op->kind == types::ADDRESS)
+                relocate_local_name(unit, index, op->name);
+        }
+    }
+    for (i = 0; i < unit->relocation_count; ++i) {
+        types::DataRelocation *r = &unit->relocations[i];
+        relocate_local_name(unit, index, r->object);
+        relocate_local_name(unit, index, r->symbol);
+    }
+    for (i = 0; i < unit->count; ++i)
+        if (unit->functions[i].internal)
+            local_name(unit->functions[i].name, index, i);
+    for (i = 0; i < unit->global_count; ++i) {
+        types::Global *g = &unit->globals[i];
+        check_object_name(g->name, g->loc);
+        if (g->internal)
+            local_name(g->name, index, types::MAX_FUNCS + i);
+    }
+}
+
+static int same_function_type(const types::Function *a, const types::Function *b)
+{
+    unsigned i;
+    if (a->argc != b->argc || a->result != b->result ||
+        a->return_layout.size != b->return_layout.size ||
+        a->return_layout.alignment != b->return_layout.alignment ||
+        (a->abi_shape && b->abi_shape && a->abi_shape != b->abi_shape))
+        return 0;
+    for (i = 0; i < a->argc; ++i)
+        if (a->def[i].type != b->def[i].type || a->def[i].narrow != b->def[i].narrow ||
+            a->def[i].byval.size != b->def[i].byval.size ||
+            a->def[i].byval.alignment != b->def[i].byval.alignment)
+            return 0;
+    return 1;
+}
+
+static void merge_function(types::Module *module, types::Function *f)
+{
+    int id = abi::ir_function(module, f->name);
+    types::Function *out;
+    if (id >= 0) {
+        out = &module->functions[id];
+        if (!same_function_type(out, f))
+            abi::fail(f->loc, "incompatible WebAssembly function signature", f->name);
+        if (!f->declared && !out->declared)
+            abi::fail(f->loc, "duplicate WebAssembly function definition", f->name);
+        if (f->declared) {
+            if (!out->abi_shape)
+                out->abi_shape = f->abi_shape;
+            return;
+        }
+        if (!f->abi_shape)
+            f->abi_shape = out->abi_shape;
+        abi::ir_free_function(out);
+    } else {
+        if (module->count == types::MAX_FUNCS)
+            abi::fail(f->loc, "too many linked WebAssembly functions", f->name);
+        out = &module->functions[module->count++];
+    }
+    *out = *f;
+    abi::memset(f, 0, sizeof *f);
+}
+
+static void merge_global(types::Module *module, types::Global *g)
+{
+    int id = abi::ir_global(module, g->name);
+    types::Global *out;
+    if (id >= 0) {
+        out = &module->globals[id];
+        if (out->size != g->size || out->alignment != g->alignment ||
+            (out->storage == types::RODATA) != (g->storage == types::RODATA))
+            abi::fail(g->loc, "incompatible WebAssembly data declaration", g->name);
+        if (g->declared)
+            return;
+        if (!out->declared)
+            abi::fail(g->loc, "duplicate WebAssembly data definition", g->name);
+    } else {
+        if (module->global_count == types::MAX_GLOBALS)
+            abi::fail(g->loc, "too many linked WebAssembly data symbols", g->name);
+        out = &module->globals[module->global_count++];
+    }
+    *out = *g;
+    g->initial = 0;
+}
+
+static void merge_object(types::Module *module, types::Module *unit, const types::ObjectImage *object, unsigned index)
+{
+    source::Location loc = {object->path, 1, 1};
+    types::Parser parser;
+    char *text;
+    unsigned i;
+    if (object->size < sizeof "ir 1\ntarget " - 1 ||
+        abi::memcmp(object->bytes, "ir 1\ntarget ", sizeof "ir 1\ntarget " - 1))
+        abi::fail(loc, "expected CCX WebAssembly object", 0);
+    text = abi::host_resize(0, object->size + 1);
+    abi::memcpy(text, object->bytes, object->size);
+    text[object->size] = 0;
+    if (abi::strlen(text) != object->size)
+        abi::fail(loc, "NUL byte in CCX WebAssembly object", 0);
+    abi::parser_init(&parser, object->path, text);
+    abi::ir_parse(unit, &parser);
+    if (abi::strcmp(unit->target, module->target) || unit->layout != module->layout)
+        abi::fail(loc, "WebAssembly object target or data layout mismatch", unit->target);
+    abi::ir_validate(unit);
+    scope_object(unit, index);
+    for (i = 0; i < unit->count; ++i)
+        merge_function(module, &unit->functions[i]);
+    for (i = 0; i < unit->global_count; ++i)
+        merge_global(module, &unit->globals[i]);
+    for (i = 0; i < unit->relocation_count; ++i) {
+        const types::DataRelocation *r = &unit->relocations[i];
+        abi::ir_data_relocation(module, r->loc, r->object, r->offset, r->symbol, r->addend);
+    }
+    abi::ir_free_module(unit);
+    abi::host_resize(text, 0);
+}
+
+extern "C" unsigned char *wasm_link_image(const types::Target *target, types::Module *module,
+                          const types::ObjectImage *objects, unsigned count,
+                          const types::WasmExport *exports, unsigned export_count, types::size_t *size)
+{
+    types::Module *unit = abi::host_resize(0, sizeof *unit);
+    unsigned i;
+    abi::memset(unit, 0, sizeof *unit);
+    abi::strcpy(module->target, target->name);
+    module->layout = abi::target_layout(target);
+    for (i = 0; i < count; ++i)
+        merge_object(module, unit, &objects[i], i);
+    abi::ir_validate(module);
+    abi::host_resize(unit, 0);
+    return wasm_image(target, module, exports, export_count, size);
+}
+
+extern "C" void wasm_link(const char *path, const types::Target *target, types::Module *module,
+                          const types::ObjectImage *objects, unsigned count,
+                          const types::WasmExport *exports, unsigned export_count)
+{
+    types::size_t size;
+    unsigned char *image = wasm_link_image(target, module, objects, count, exports, export_count, &size);
     abi::host_write(path, image, size, 0);
     abi::host_resize(image, 0);
 }

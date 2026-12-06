@@ -2,15 +2,18 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const directory = process.argv[2];
 
-function exportsOf(path, names) {
-    const bytes = fs.readFileSync(path);
+function exportsOf(file, names, sectionsExpected = [1, 3, 7, 10]) {
+    const bytes = fs.readFileSync(`${directory}/${file}.wasm`);
     assert(WebAssembly.validate(bytes));
     const module = new WebAssembly.Module(bytes);
     assert.deepEqual(WebAssembly.Module.imports(module), []);
-    assert.deepEqual(WebAssembly.Module.exports(module), names.map(name => ({name, kind: "function"})));
+    assert.deepEqual(WebAssembly.Module.exports(module), names.map(name => ({
+        name, kind: name === "memory" ? "memory" : "function"
+    })));
 
-    // Check the section list, including the absence of a start function or linear memory.
+    // Check section order and absence of implicit startup or storage.
     const sections = [];
     for (let position = 8; position < bytes.length;) {
         sections.push(bytes[position++]);
@@ -22,12 +25,12 @@ function exportsOf(path, names) {
         } while (octet & 128);
         position += size;
     }
-    assert.deepEqual(sections, [1, 3, 7, 10]);
+    assert.deepEqual(sections, sectionsExpected);
     return new WebAssembly.Instance(module).exports;
 }
 
-for (const path of process.argv.slice(2, 5)) {
-    const core = exportsOf(path, ["sum", "wide", "truncate_pointer", "widen_pointer", "offsets"]);
+for (const name of ["core", "optimized", "roundtrip"]) {
+    const core = exportsOf(name, ["sum", "wide", "truncate_pointer", "widen_pointer", "offsets"]);
     assert.equal(core.sum(10), 55);
     assert.equal(core.sum(-3), -1);
     assert.equal(core.sum(0), 0);
@@ -38,17 +41,53 @@ for (const path of process.argv.slice(2, 5)) {
     assert.equal(core.offsets(104), -7);
 }
 
-const flow = exportsOf(process.argv[5], ["exchange", "wide_condition", "trap"]);
+const flow = exportsOf("flow", ["exchange", "wide_condition", "trap"]);
 assert.equal(flow.exchange(3, 7, 5), 73);
 assert.equal(flow.exchange(3, 7, 6), 37);
 assert.equal(flow.wide_condition(0n), 0);
 assert.equal(flow.wide_condition(-1n), 42);
 assert.throws(() => flow.trap(), WebAssembly.RuntimeError);
 
-const moduleExports = exportsOf(process.argv[6], ["answer", "alias"]);
+const moduleExports = exportsOf("module", ["answer", "alias"]);
 assert.equal(moduleExports.answer(41), 42);
 assert.equal(moduleExports.alias(-1), 0);
 
-const encoding = exportsOf(process.argv[7], ["compute", "alias"]);
+const encoding = exportsOf("encoding", ["compute", "alias"]);
 assert.equal(encoding.compute(255, 65539), 1);
 assert.equal(encoding.alias(2, 1), 4);
+
+const memorySections = [1, 3, 5, 6, 7, 10, 11];
+for (const name of ["memory", "memory-optimized"]) {
+    const memory = exportsOf(name, ["step", "widths", "current_total", "byte_at", "memory"], memorySections);
+    assert.equal(memory.current_total(), 0);
+    assert.equal(memory.step(3), 80);
+    assert.equal(memory.current_total(), 37);
+    assert.equal(memory.step(-1), 103);
+    assert.equal(memory.current_total(), 67);
+    assert.equal(memory.widths(), 65782);
+    const bytes = new Uint8Array(memory.memory.buffer);
+    assert.equal(bytes.length, 17 * 65536);
+    bytes[bytes.length - 1] = 173;
+    assert.equal(memory.byte_at(bytes.length - 1), 173);
+    assert.throws(() => memory.byte_at(bytes.length), WebAssembly.RuntimeError);
+    assert.throws(() => memory.memory.grow(1), RangeError);
+}
+
+const objectModules = exportsOf("modules-object", ["step"], memorySections);
+assert.equal(objectModules.step(3), 80);
+for (const name of ["objects", "reversed"]) {
+    const linked = exportsOf(name, ["answer"], [1, 3, 5, 7, 10, 11]);
+    assert.equal(linked.answer(), 25);
+}
+
+const memoryEncoding = exportsOf("memory-encoding", ["read", "memory"], memorySections);
+assert.equal(memoryEncoding.read(), 256);
+const view = new DataView(memoryEncoding.memory.buffer);
+assert.equal(view.getUint8(17), 255);
+assert.equal(view.getUint16(24, true), 2);
+assert.equal(view.getUint32(36, true), 17);
+
+const stack = exportsOf("stack", ["recurse"], [1, 3, 5, 6, 7, 10]);
+assert.equal(stack.recurse(15), 120);
+assert.equal(stack.recurse(15), 120);
+assert.throws(() => stack.recurse(16), WebAssembly.RuntimeError);

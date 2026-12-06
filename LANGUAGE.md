@@ -318,14 +318,24 @@ make check-rv64-virt
 
 ### WebAssembly
 
-`wasm32-none` 采用 ILP32。指针、`int` 和 `long` 占 4 字节，`long long` 占 8 字节。当前支持整数运算、标量指针转换、直接调用、分支、循环及可转换为 Wasm 局部变量的标量栈槽。输出采用 Core 1.0，实例化后由宿主调用导出函数。
+`wasm32-none` 采用 ILP32。指针、`int` 和 `long` 占 4 字节，`long long` 占 8 字节。支持整数运算、指针访问、静态数据、BSS、栈对象、直接调用、分支和循环。输出采用 Core 1.0，实例化后由宿主调用导出函数。
 
 ```sh
 ./ccx --target=wasm32-none --emit=exe --wasm-export=sum=sum tests/wasm/core.c -o build/sum.wasm
-./ccx build tests/wasm/module.build -o build/module.wasm
+./ccx build tests/wasm/memory.build --cache-dir=build/wasm-cache --stats=build/wasm.stats -o build/memory.wasm
 ```
 
-单文件选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。清单可用 `app.math::answer` 指定 CCX 模块中的函数。Wasm 导出表由构建配置决定，源码中的 `export` 继续控制 CCX 模块间可见性。首版支持 C、CCX 模块和文本 IR，线性内存、全局存储、间接调用及可重定位对象将在后续阶段实现。[构建清单示例](tests/wasm/module.build) · [Wasm 后端设计](DESIGN.md#webassembly)
+选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。用 `app.math::answer` 指定 CCX 模块中的函数，用 `@memory` 显式导出线性内存。Wasm 导出表由构建配置决定，源码中的 `export` 控制 CCX 模块间可见性。
+
+以 `--emit=obj` 从 C、文本 IR 或仅含模块的构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](tests/wasm/memory.build) · [Wasm 后端设计](DESIGN.md#webassembly)
+
+```sh
+./ccx --target=wasm32-none --emit=obj provider.c -o build/provider.o
+./ccx --target=wasm32-none --emit=obj consumer.c -o build/consumer.o
+./ccx --target=wasm32-none --emit=exe --wasm-export=run=run build/consumer.o build/provider.o -o build/app.wasm
+```
+
+间接调用、函数指针、聚合按值调用 ABI、标准 Wasm 可重定位对象互操作和 WASI 留待后续阶段。[WebAssembly 计划](FREESTANDING_WASM_PLAN.md#5-补齐-wasm-线性内存和跨模块链接)
 
 ## 原生单元测试
 

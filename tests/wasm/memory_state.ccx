@@ -1,0 +1,25 @@
+module wasm.state;
+
+static int values[3] = {11, 30, 17};
+export int *cursor = values + 1;
+export int total;
+static signed char bytes[2] = {-3, -1};
+static unsigned short halves[2] = {65531, 9};
+
+static int helper(int x) { return x + 1; }
+
+export int accumulate(int *value, int delta)
+{
+    int old = total;
+    *value += helper(delta);
+    total += *value;
+    return old;
+}
+
+export int widths(void)
+{
+    volatile signed short s = -2;
+    volatile unsigned char u = (unsigned char)bytes[1];
+    volatile long long wide = 4294967297LL;
+    return bytes[0] + (int)halves[0] + s + u + (int)(wide >> 32);
+}

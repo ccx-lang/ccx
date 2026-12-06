@@ -218,15 +218,28 @@ static void set_wasm_export(types::WasmExport *exports, unsigned *count, char *a
     exports[(*count)++] = (types::WasmExport){arg, symbol, loc};
 }
 
-static void check_wasm_output(const char *format, unsigned exports, int object, source::Location loc)
+static void check_wasm_output(const char *format, unsigned exports, source::Location loc)
 {
-    int wasm_executable = target.format == types::OBJECT_WASM && !abi::strcmp(format, "exe") && !object;
+    int wasm_executable = target.format == types::OBJECT_WASM && !abi::strcmp(format, "exe");
     if (exports && !wasm_executable)
         abi::fail(loc, "--wasm-export requires WebAssembly executable output", target.name);
-    if (target.format == types::OBJECT_WASM && !wasm_executable && abi::strcmp(format, "ir"))
-        abi::fail(loc, "WebAssembly target supports executable and IR output from C or IR", target.name);
+    if (target.format == types::OBJECT_WASM && !abi::strcmp(format, "bin"))
+        abi::fail(loc, "WebAssembly target supports executable, object and IR output", target.name);
 }
 
+static void link_wasm_files(const char *output, const char *const *inputs, unsigned count,
+                            const types::WasmExport *exports, unsigned export_count)
+{
+    types::ObjectImage objects[types::MAX_FUNCS];
+    unsigned i;
+    for (i = 0; i < count; ++i) {
+        objects[i].path = inputs[i];
+        objects[i].bytes = abi::host_read_binary(inputs[i], &objects[i].size);
+    }
+    abi::wasm_link(output, &target, &module, objects, count, exports, export_count);
+    for (i = 0; i < count; ++i)
+        abi::host_resize(objects[i].bytes, 0);
+}
 int main(int argc, char **argv)
 {
     const char *target_path = 0, *target_id = 0, *out = 0, *input, *coverage_map = 0;
@@ -310,9 +323,12 @@ int main(int argc, char **argv)
         if (optimization != types::OPT_NONE)
             abi::fail(loc, "optimization requires C or IR input", 0);
         choose_target(target_id, target_path, out, 0, libraries, library_count, 1);
-        check_wasm_output(format, wasm_export_count, 1, loc);
+        check_wasm_output(format, wasm_export_count, loc);
         bare = abi::check_elf_options(&link, &target, exe, 0, loc);
-        abi::object_link_files(out, &target, &module, &code, inputs, count, bare ? &link : 0);
+        if (target.format == types::OBJECT_WASM)
+            link_wasm_files(out, inputs, count, wasm_exports, wasm_export_count);
+        else
+            abi::object_link_files(out, &target, &module, &code, inputs, count, bare ? &link : 0);
         abi::ir_free_module(&module);
         abi::code_reset(&code);
         return 0;
@@ -322,7 +338,7 @@ int main(int argc, char **argv)
     if (!abi::strcmp(mode, "c")) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map,
                       libraries, library_count, exe);
-        check_wasm_output(format, wasm_export_count, 0, loc);
+        check_wasm_output(format, wasm_export_count, loc);
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&link, &target, exe, coverage_map != 0, loc);
@@ -339,7 +355,7 @@ int main(int argc, char **argv)
         if (target_id && abi::strcmp(module.target, target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", target_id);
         choose_target(module.target, target_path, out, 0, libraries, library_count, exe);
-        check_wasm_output(format, wasm_export_count, 0, loc);
+        check_wasm_output(format, wasm_export_count, loc);
         bare = abi::check_elf_options(&link, &target, exe, 0, loc);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
@@ -353,7 +369,7 @@ int main(int argc, char **argv)
 
     if (coverage_map) {
         abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);
-    } else if (emit_ir) {
+    } else if (emit_ir || (target.format == types::OBJECT_WASM && !exe)) {
         abi::ir_write(out, &module);
     } else if (target.format == types::OBJECT_WASM) {
         abi::wasm_write(out, &target, &module, wasm_exports, wasm_export_count);

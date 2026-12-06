@@ -377,13 +377,15 @@ expect_rows '^Baseline: 5 passed, 0 failed, 0 errors$' \
     ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
 [ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
 
-# Changing buffer growth preserves bytes. The size guard mutant only changes out-of-limit inputs.
+# Growth and the output limit have their existing survivors. The object copy
+# mutant underallocates the text buffer but survives with these allocator sizes.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
-expect_rows '^Baseline: 9 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 96% \(50 killed, 2 survived, 0 uncovered, 0 errors\)$'
+expect_rows '^Baseline: 18 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 97% \(106 killed, 3 survived, 0 uncovered, 0 errors\)$'
 expected=$(sort <<'ROWS'
 ccx.module.ccx.wasm.WasmBytes::append mul.wrap.i64 -> add.wrap.i64
 ccx.module.ccx.wasm.WasmBytes::append sub.wrap.i64 -> add.wrap.i64
+ccx.wasm::merge_object add.wrap.i64 -> sub.wrap.i64
 ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "WebAssembly lowering survivors"

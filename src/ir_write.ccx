@@ -250,7 +250,7 @@ impl Text {
     }
 }
 
-extern "C" void ir_write(const char *path, const types::Module *m)
+extern "C" unsigned char *ir_image(const types::Module *m, types::size_t *size)
 {
     Text t = {0};
     unsigned i, b, o;
@@ -263,7 +263,7 @@ extern "C" void ir_write(const char *path, const types::Module *m)
     t.append("\n");
     for (i = 0; i < m->global_count; ++i) {
         const types::Global *g = &m->globals[i];
-        unsigned n = g->initial ? g->size : 0, index;
+        unsigned n = !g->declared && g->initial ? g->size : 0, index;
         t.append(g->internal ? "\nlocal " : "\n");
         t.append(g->declared ? "extern global @" : "global @");
         t.append(g->name);
@@ -328,6 +328,14 @@ extern "C" void ir_write(const char *path, const types::Module *m)
         }
         t.append("}\n");
     }
-    abi::host_write(path, t.data, t.size, 0);
-    abi::host_resize(t.data, 0);
+    *size = t.size;
+    return (unsigned char *)t.data;
+}
+
+extern "C" void ir_write(const char *path, const types::Module *m)
+{
+    types::size_t size;
+    unsigned char *text = ir_image(m, &size);
+    abi::host_write(path, text, size, 0);
+    abi::host_resize(text, 0);
 }

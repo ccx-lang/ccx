@@ -20,7 +20,7 @@ macOS ARM64 与 x86-64 的输出及自举已验收。新增语言特性、生成
 - [x] 为内置 ELF 链接接入独立入口、可选启动代码和板级内存布局。验证段放置、重定位、入口和越界诊断。[验收记录](FREESTANDING_WASM_PLAN.md#裸机-elf-链接验收记录)
 - [x] 用 CCX 构建并链接 RV64 `virt` 裸机镜像，在 QEMU 系统模拟中验证启动、BSS、跨模块调用和串口结果。[验收记录](FREESTANDING_WASM_PLAN.md#rv64-virt-启动验收记录)
 - [x] 新增 `wasm32-none` 数据布局与 Wasm 后端。直接输出可验证、无宿主导入的模块，执行导出函数、整数和控制流用例。[验收记录](FREESTANDING_WASM_PLAN.md#wasm-首版验收记录)
-- [ ] 支持 Wasm 线性内存、静态数据与跨模块链接，验证内存边界、缺失符号与可复现构建。
+- [x] 支持 Wasm 线性内存、静态数据与跨模块链接，验证内存边界、缺失符号与可复现构建。[验收记录](FREESTANDING_WASM_PLAN.md#wasm-线性内存与链接验收记录)
 
 ## 外部对象互操作与 macOS x86-64
 
