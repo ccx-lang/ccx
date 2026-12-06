@@ -258,7 +258,7 @@ static void validate_rules(const types::Target *t, source::Location loc)
     }
 }
 
-static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source);
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2]);
 
 static void import_rules(types::Target *t, types::Parser *p)
 {
@@ -269,6 +269,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     types::Target *base = abi::host_resize(0, sizeof *base);
     types::Parser input;
     types::Digest digest;
+    const char *imports[2];
     char *text;
     abi::name(p, id);
     abi::expect(p, ";");
@@ -281,7 +282,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     text = abi::host_read(path);
     abi::memset(base, 0, sizeof *base);
     abi::parser_init(&input, path, text);
-    parse_target(base, &input, 0);
+    parse_target(base, &input, 0, imports);
     if (abi::strcmp(base->name, id) || !t->arch[0] || abi::strcmp(base->arch, t->arch))
         abi::fail(loc, "source target for machine rules has a different identity or architecture", id);
     t->instruction_count = base->instruction_count;
@@ -374,7 +375,7 @@ static void read_dll_imports(types::Target *t, types::Parser *p)
     }
 }
 
-static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source)
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2])
 {
     unsigned i;
     types::uint64_t regs = 0, reserved;
@@ -611,6 +612,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->syscall_numbers[index] = abi::bounded(p, 2147483647);
         abi::expect(p, ";");
     }
+    imports[0] = p->token_start;
     while (abi::take(p, "libsystem")) {
         unsigned index = t->import_count;
         if (t->format != types::OBJECT_MACHO || index == types::MAX_TARGET_IMPORTS)
@@ -623,6 +625,13 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         abi::expect(p, ";");
     }
     read_dll_imports(t, p);
+    if (abi::take(p, "imports.from")) {
+        if (t->format == types::OBJECT_ELF || t->import_count)
+            abi::fail(p->loc, "imports.from requires Mach-O or COFF without inline imports", t->name);
+        abi::name(p, t->import_file);
+        abi::expect(p, ";");
+    }
+    imports[1] = p->token_start;
     if (abi::take(p, "rules.from")) {
         if (!allow_rule_source)
             abi::fail(p->loc, "nested source targets for machine rules are unsupported", t->name);
@@ -685,19 +694,111 @@ static void read_elf_relocations(types::Target *t, const char *target_path)
     abi::host_resize(path, 0);
 }
 
+extern "C" const char *target_libsystem_name(void)
+{
+    return "/usr/lib/libSystem.B.dylib";
+}
+
 extern "C" void target_parse(types::Target *t, types::Parser *p)
 {
     const char *description = p->token_start;
+    const char *imports[2];
     types::Digest digest;
-    parse_target(t, p, 1);
+    parse_target(t, p, 1, imports);
     if (t->format == types::OBJECT_MACHO) {
+        abi::strcpy(t->macho_library, abi::target_libsystem_name());
         abi::digest_init(&digest);
         abi::digest_update(&digest, description, abi::strlen(description));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
-        abi::digest_finish(&digest, t->object_profile);
-    } else if (t->format == types::OBJECT_ELF) {
-        read_elf_relocations(t, p->path);
+        abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_LEGACY]);
     }
+    if (t->format == types::OBJECT_ELF) {
+        read_elf_relocations(t, p->path);
+    } else {
+        /* Import declarations only affect the final link. Keep the compilation profile
+           stable across inline imports, sidecars and changes to the sidecar reference. */
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, description, (types::size_t)(imports[0] - description));
+        abi::digest_update(&digest, imports[1], abi::strlen(imports[1]));
+        abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
+        abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_COMPILE]);
+    }
+}
+
+extern "C" char *target_import_path(const types::Target *t, const char *target_path)
+{
+    const char *slash;
+    types::size_t directory;
+    char *path;
+    if (!t->import_file[0])
+        return 0;
+    slash = abi::strrchr(target_path, '/');
+    directory = slash ? (types::size_t)(slash - target_path) + 1 : 0;
+    path = abi::host_resize(0, directory + sizeof t->import_file);
+    abi::memcpy(path, target_path, directory);
+    abi::strcpy(path + directory, t->import_file);
+    return path;
+}
+
+extern "C" void target_parse_imports(types::Target *t, types::Parser *p)
+{
+    char library[types::NAME_SIZE];
+    types::size_t length;
+    int macho = t->format == types::OBJECT_MACHO;
+    abi::expect(p, "imports");
+    abi::expect(p, "1");
+    abi::expect(p, ";");
+    if (t->format == types::OBJECT_ELF)
+        abi::fail(p->loc, "library imports require a Mach-O or COFF target", t->name);
+    abi::expect(p, macho ? "macho" : "dll");
+    if (abi::strcmp(p->text, "\"") || p->token_size < 3 || p->token_size - 2 >= sizeof library)
+        abi::fail(p->loc, "expected a quoted library name", 0);
+    length = p->token_size - 2;
+    abi::memcpy(library, p->token_start + 1, length);
+    library[length] = 0;
+    if (abi::strspn(library, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/@") != length ||
+        (!macho && abi::strchr(library, '/')))
+        abi::fail(p->loc, "invalid library name", library);
+    if (macho) {
+        if (t->import_count && abi::strcmp(t->macho_library, library))
+            abi::fail(p->loc, "multiple Mach-O libraries are unsupported", library);
+        abi::strcpy(t->macho_library, library);
+    }
+    abi::next(p);
+    abi::expect(p, ";");
+    abi::expect(p, "symbol");
+    do {
+        source::Location loc = p->loc;
+        char symbol[types::NAME_SIZE];
+        unsigned i, index = t->import_count;
+        abi::name(p, symbol);
+        abi::expect(p, ";");
+        if (index == types::MAX_TARGET_IMPORTS)
+            abi::fail(loc, "too many library imports", library);
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->imports[i], symbol)) {
+                char detail[2 * types::NAME_SIZE + sizeof " in "];
+                abi::strcpy(detail, symbol);
+                abi::strcat(detail, " in ");
+                abi::strcat(detail, library);
+                abi::fail(loc, "duplicate library import", detail);
+            }
+        abi::strcpy(t->imports[index], symbol);
+        if (!macho)
+            abi::strcpy(t->import_libraries[index], library);
+        ++t->import_count;
+    } while (abi::take(p, "symbol"));
+    abi::expect(p, "");
+}
+
+extern "C" void target_read_imports(types::Target *t, const char *path)
+{
+    types::CSource input = {0};
+    types::Parser p;
+    input.text = abi::host_read(path);
+    abi::c_parser_init(&p, path, &input);
+    abi::target_parse_imports(t, &p);
+    abi::host_resize(input.text, 0);
 }
 
 static types::int64_t operand(const types::RuleStep *step, const types::int64_t *args, unsigned index)

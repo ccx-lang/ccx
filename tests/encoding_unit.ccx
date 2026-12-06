@@ -300,12 +300,12 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
     types::int64_t args[types::MAX_OPERANDS] = {0x12345, 0x18};
     unsigned i;
     for (i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
-        char *base = abi::host_read(targets[i].base), *text = abi::host_read(targets[i].path);
+        char *base = abi::host_read(targets[i].base);
         unsigned instructions, rules;
         unsigned char digest[types::DIGEST_SIZE];
         types::Digest state;
         const types::Rule *rule;
-        char relocations[64], *table;
+        char relocations[64], *table, *imports;
         load(target, targets[i].base);
         instructions = target->instruction_count;
         rules = target->rule_count;
@@ -313,7 +313,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         abi::strcat(relocations, ".reloc");
         table = abi::host_read(relocations);
         if (target->format != types::OBJECT_ELF || !target->elf_reloc_count ||
-            target->elf_reloc_count != lines(table, "elf.reloc ") || !zero_digest(target->object_profile))
+            target->elf_reloc_count != lines(table, "elf.reloc ") || !zero_digest(target->object_profiles[types::TARGET_PROFILE_COMPILE]))
             return "Linux targets read ELF relocations and keep no Mach-O profile";
         abi::host_resize(table, 0);
         load(target, targets[i].path);
@@ -322,12 +322,23 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             return "Mach-O target header";
         if (target->instruction_count != instructions + targets[i].instructions || target->rule_count != rules + 2)
             return "Mach-O target extends the imported machine rules";
-        if (target->import_count != lines(text, "libsystem ") || target->syscall_count || target->elf_reloc_count)
-            return "Mach-O target imports libSystem functions instead of system calls";
+        if (target->import_count || target->syscall_count || target->elf_reloc_count)
+            return "Mach-O target keeps its library symbols separate from machine rules";
+        imports = abi::target_import_path(target, targets[i].path);
+        if (!imports || abi::strcmp(imports, "targets/libsystem.imports"))
+            return "Mach-O targets share the libSystem import file";
+        table = abi::host_read(imports);
+        abi::target_read_imports(target, imports);
+        if (target->import_count != lines(table, "symbol ") || !target->import_count ||
+            abi::strcmp(target->imports[0], "atexit") ||
+            abi::strcmp(target->macho_library, "/usr/lib/libSystem.B.dylib"))
+            return "Mach-O link reads the libSystem install name and symbols";
+        abi::host_resize(table, 0);
+        abi::host_resize(imports, 0);
         abi::digest_init(&state);
         abi::digest_update(&state, base, abi::strlen(base));
         abi::digest_finish(&state, digest);
-        if (abi::memcmp(digest, target->rule_source, sizeof digest) || zero_digest(target->object_profile))
+        if (abi::memcmp(digest, target->rule_source, sizeof digest) || zero_digest(target->object_profiles[types::TARGET_PROFILE_COMPILE]))
             return "Mach-O target records its rule source and object profile";
         rule = abi::target_rule(target, "import.stub");
         if (!rule || !abi::target_rule(target, "import.address"))
@@ -340,7 +351,14 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             if (abi::memcmp(code->bytes, stub, sizeof stub) || !untouched(code->bytes, 12, 16, 0xa5))
                 return "ARM64 import stub encoding";
         }
-        abi::host_resize(text, 0);
+        abi::memcpy(digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof digest);
+        if (!parse_edited(target, targets[i].path, 0, "imports.from libsystem.imports;",
+                          "libsystem chmod;\nlibsystem write;", 0, 0) ||
+            target->import_count != 2 || abi::strcmp(target->imports[1], "write") ||
+            abi::target_import_path(target, targets[i].path) ||
+            abi::memcmp(digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof digest) ||
+            !abi::memcmp(digest, target->object_profiles[types::TARGET_PROFILE_LEGACY], sizeof digest))
+            return "legacy libSystem imports retain the machine profile";
         abi::host_resize(base, 0);
     }
     return 0;
@@ -412,9 +430,19 @@ export extern "C" const char *verify_target_variants(types::Target *target)
     load(target, "targets/x86-64-windows-llp64.target");
     if (target->format != types::OBJECT_COFF || !target->win64 || target->machine != 0x8664 ||
         target->call_reloc != 4 || target->addr_hi_reloc != 4 || target->absolute_reloc != 1 ||
-        abi::target_layout(target) != 0x03040408 || target->elf_reloc_count || target->import_count != 7 ||
-        abi::strcmp(target->imports[0], "ExitProcess") || abi::strcmp(target->import_libraries[6], "USER32.dll"))
+        abi::target_layout(target) != 0x03040408 || target->elf_reloc_count || target->import_count ||
+        abi::strcmp(target->import_file, "kernel32.imports") || target->macho_library[0] ||
+        !zero_digest(target->object_profiles[types::TARGET_PROFILE_LEGACY]))
         return "Win64 target uses COFF, LLP64 and COFF relocation types";
+    abi::target_read_imports(target, "targets/kernel32.imports");
+    if (target->import_count != 6 || abi::strcmp(target->imports[0], "ExitProcess") ||
+        abi::strcmp(target->import_libraries[5], "KERNEL32.dll"))
+        return "Win64 links the kernel32 symbols declared in the import file";
+    if (!parse_edited(target, "targets/x86-64-windows-llp64.target", 0, "imports.from kernel32.imports;",
+                      "dll KERNEL32.dll ExitProcess;\ndll USER32.dll IsWindow;", 0, 0) ||
+        target->import_count != 2 || abi::strcmp(target->import_libraries[1], "USER32.dll") ||
+        abi::strcmp(target->imports[1], "IsWindow"))
+        return "Win64 still reads inline imports in old target descriptions";
     load(target, "tests/targets/test-isa.target");
     if (target->second_result != 64 || target->indirect_result != 64 || target->frame_register != 64 ||
         target->text_align != 1 || target->elf_reloc_count)

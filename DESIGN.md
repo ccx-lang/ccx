@@ -104,7 +104,7 @@ RV64 等跨架构验证环境可用 `--runner=qemu-riscv64` 启动对应的静�
 | 类型布局与 ABI | `layout`、`layout.long`、`char`、`stack`、`args` 和 `result` 等声明类型大小和对齐、普通字符符号性、参数和返回位置。 |
 | ISA 与选指 | `insn` 描述操作数约束、位字段与编码。`rule` 将发射器请求的操作名映射为指令或有界指令序列。 |
 | 对象与重定位 | `elf`、`macho` 或 `coff` 选择对象格式。`reloc.*` 描述自产对象使用的重定位类型，Linux 外部对象的写回规则由 `.target.reloc` 提供。 |
-| 运行时 | `syscall` 提供 Linux 系统调用编号。`libsystem` 列出 macOS 程序可从系统库导入的符号。 |
+| 平台接口 | `syscall` 提供 Linux 系统调用编号。`imports.from` 选择默认的动态库导入清单。 |
 
 `layout INT_ALIGN LONG_ALIGN PTR_ALIGN;` 声明三个对齐值，单位为字节。紧接其后的可选 `layout.long 4;` 将 `long` 和 `unsigned long` 设为 32 位，`long long` 仍为 64 位并按 8 字节对齐。省略该行时沿用 LP64 的 64 位 `long`。IR 和带 CCX 布局标识的对象包含这一位宽，已有 LP64 标识保持兼容。门禁用 x86-64 ELF 测试目标执行 LLP64 前端用例，并把 CCX 和 Clang 的 Windows x64 COFF 对象对拍类型大小、对齐和字段偏移。
 
@@ -132,9 +132,23 @@ Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序
 
 `macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的指令与选指规则，当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
+### 平台库导入清单
+
+Mach-O 和 COFF 目标用 `imports.from 文件名;` 引用同目录的默认导入清单。两个 macOS 目标共享 libSystem 清单。Windows 的默认 KERNEL32 清单包含启动代码需要的 `ExitProcess` 及现有运行时 API，用到 `IsWindow` 的用例另外选择 USER32 清单。[libSystem](targets/libsystem.imports) · [KERNEL32](targets/kernel32.imports) · [USER32 测试清单](tests/targets/user32.imports)
+
+```text
+imports 1;
+dll "USER32.dll";
+symbol IsWindow;
+```
+
+每份清单声明一个库及至少一个符号。Mach-O 使用 `macho "/usr/lib/libSystem.B.dylib";` 指定装载名，当前单个可执行文件支持一个 Mach-O 动态库。PE 可链接多个 DLL。目标默认库先读取，随后按命令行或构建清单的登记顺序读取附加库。发现重复符号时报出声明位置和符号。Mach-O 覆盖率保留对 libSystem 的直接绑定。旧目标可继续使用内联 `libsystem 符号;` 或 `dll DLL名 符号;`。
+
+Mach-O 的对象兼容摘要和 Mach-O、COFF 的对象缓存键排除导入声明。只修改库清单可用缓存对象重新链接。旧 CCX 生成的 Mach-O 对象仍可用与其摘要一致的旧目标描述链接，两代对象的目标和 ABI 校验均生效。迁移到新配置时可用旧描述建过渡种子，再用其读取新配置重建。
+
 `--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数中，标量使用自然宽度和对齐。不超过 16 字节的聚合在栈上占用完整的 8 字节字，起点按 8 字节和自身对齐中的较大者对齐，大小向上取整到 8 的倍数。更大的聚合改传调用方副本的地址，该地址按 8 字节标量落栈。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、标量与小聚合混排的紧凑栈参数、寄存器不足时整体落栈的聚合、间接调用及聚合返回。CCX 与 Clang 对象互为调用方和被调用方。[对象与 ABI 回归](tests/macho.sh)
 
-macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的 Mach-O。对象记录目标描述及共享规则的摘要，链接时校验兼容性。跨对象函数、全局数据、BSS 和带加数的指针重定位由内置链接器解析。目标包的 `libsystem` 声明提供动态导入名单。链接器生成调用桩、装载时绑定与重定位、确定性 UUID 和 SHA-256 ad hoc 签名。[Mach-O 后端](src/macho.ccx) · [对象与运行回归](tests/macho.sh)
+macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的 Mach-O。对象记录编译配置及共享规则的摘要，链接时校验兼容性。跨对象函数、全局数据、BSS 和带加数的指针重定位由内置链接器解析。链接器从库清单解析动态导入，生成调用桩、装载时绑定与重定位、确定性 UUID 和 SHA-256 ad hoc 签名。[Mach-O 后端](src/macho.ccx) · [对象与运行回归](tests/macho.sh)
 
 ARM64 Mach-O 链接入口接受适用的外部 `MH_OBJECT`。可混合 Clang 与 CCX 对象，例如用 `clang -target arm64-apple-macos11.0 -c` 构建外部 C ABI 实现，再用 `ccx --target=aarch64-macos-lp64 --emit=exe` 链接。支持同目标版本下的整数、指针与聚合调用、普通代码和数据节、公共符号，以及分支、页地址、GOT 和指针重定位。基础链接路径忽略调试与展开元数据，并诊断超出支持范围的链接特性。[外部对象回归](tests/macho.sh)
 
@@ -148,7 +162,7 @@ macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86
 
 COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 用独立链接器对拍 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
-Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给系统的 `ExitProcess`。目标包用 `dll DLL名 符号名;` 声明按名称导入的 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
+Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给 KERNEL32 的 `ExitProcess`。链接器通过目标默认及显式选择的库导入清单按名称解析 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
 
 内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
@@ -199,7 +213,7 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 命令行与 `ccx build` 的每个输出先写入同一目录下的临时文件，设置最终权限后改名替换目标路径。可执行文件的权限为 0755，其他输出为 0666 去掉当前 umask，模块缓存记录为 0600。创建、写入、设权或改名失败时删除临时文件，原有输出保持不变。替换后的产物是新文件，macOS 按文件缓存代码签名，因此运行过的旧可执行文件不会让新产物在启动时被系统终止。目标路径是符号链接时替换链接本身，`/dev/` 下的设备路径（例如 `/dev/null`）直接写入。
 
-写入任何输出之前，驱动比较各输出路径与输入及其他输出。单文件命令的输入是源文件、对象文件和目标描述，构建命令的输入是清单、目标描述以及清单登记的全部模块与 C 源码。`--emit=host-c` 生成的 `.deps.h` 也计为输出。比较使用词法规范化后的路径，忽略 `.` 段和重复的 `/`，并按字面折叠 `名称/..`。运行时不读取设备号和 inode，经符号链接、硬链接、绝对与相对写法或大小写不敏感文件系统指向同一文件的路径不会被识别。
+写入任何输出之前，驱动比较各输出路径与输入及其他输出。单文件命令的输入包括源文件、对象文件、目标描述和库导入清单，构建命令还检查构建清单及其登记的全部模块与 C 源码。`--emit=host-c` 生成的 `.deps.h` 也计为输出。比较使用词法规范化后的路径，忽略 `.` 段和重复的 `/`，并按字面折叠 `名称/..`。运行时不读取设备号和 inode，经符号链接、硬链接、绝对与相对写法或大小写不敏感文件系统指向同一文件的路径不会被识别。
 
 在仓库根目录准备种子。仅首次需要宿主 C 工具链。
 
@@ -264,7 +278,7 @@ mkdir -p build
 
 `ccx build` 的清单可以用 `module 名称 源码路径` 登记模块，并用 `entry 模块名称` 选择提供 `main` 的模块。模块源码以 `module 名称;` 开始，用 `import 名称 as 别名;` 显式声明依赖。驱动读取可达模块的开头以建立依赖图，再按依赖顺序分析各模块。导入方通过别名访问已分析的导出声明。可执行构建为含定义的模块依次生成目标格式的对象，并由内置链接器与清单中的普通 C 源码产物一起链接。模块清单也可用 `ccx build MANIFEST --emit=obj` 将可达模块写成单个 ELF 或 Mach-O 对象。跨构建复用模块接口与对象的设计及验收见 [自身迭代计划](EVOLUTION.md#依赖分析与构建性能)。
 
-可执行构建可用 `--cache-dir=DIR` 保存已解析的模块接口及其目标对象。缓存键包含格式版本、编译器可执行文件、目标描述、优化策略、模块源码、入口选择与已启用的直接导入接口摘要。校验通过的记录恢复类型、声明和链接信息，命中时省去源码语义分析与对象生成。缺失、校验失败或共享 C 链接声明的上下文变化时重新分析。多个构建可向同一目录原子发布各自的记录。缓存目录及缺失的上级目录按需创建，无法创建或路径不是目录时构建在写出产物前失败。单条记录的发布失败不影响构建。用 `--stats=FILE` 记录分阶段纳秒耗时、实际扫描和分析的模块数，以及对象生成和复用情况。语义阶段耗时包括缓存校验和接口恢复。默认直接从源码构建。[Linux 通用系统调用](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) · [Linux x86-64 系统调用](https://github.com/torvalds/linux/blob/v6.12/arch/x86/entry/syscalls/syscall_64.tbl)
+可执行构建可用 `--cache-dir=DIR` 保存已解析的模块接口及其目标对象。缓存键包含格式版本、编译器可执行文件、编译所需的目标描述、优化策略、模块源码、入口选择与已启用的直接导入接口摘要。校验通过的记录恢复类型、声明和链接信息，命中时省去源码语义分析与对象生成。Mach-O 和 COFF 每次链接都读取当前的库导入清单。缺失、校验失败或共享 C 链接声明的上下文变化时重新分析。多个构建可向同一目录原子发布各自的记录。缓存目录及缺失的上级目录按需创建，无法创建或路径不是目录时构建在写出产物前失败。单条记录的发布失败不影响构建。用 `--stats=FILE` 记录分阶段纳秒耗时、实际扫描和分析的模块数，以及对象生成和复用情况。语义阶段耗时包括缓存校验和接口恢复。默认直接从源码构建。[Linux 通用系统调用](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) · [Linux x86-64 系统调用](https://github.com/torvalds/linux/blob/v6.12/arch/x86/entry/syscalls/syscall_64.tbl)
 
 模块可用 `extern "C"` 声明或定义使用普通 C 链接名称的函数和对象。这个绑定在声明它的模块内可见，用于在迁移期与旧 C 单元及目标包提供的系统调用入口共用符号。声明接口可用 `export extern "C"` 公开某个绑定，使导入者用模块别名引用同一个 C 链接符号。公开范围按声明模块检查。[混合链接示例](tests/modules/abi_build.ccx)
 

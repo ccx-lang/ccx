@@ -99,7 +99,7 @@ export typedef struct {
 } Rule;
 
 export typedef enum { OBJECT_ELF, OBJECT_MACHO, OBJECT_COFF } ObjectFormat;
-export enum { DIGEST_SIZE = 32, MAX_ELF_RELOC_KINDS = 24 };
+export enum { DIGEST_SIZE = 32, MAX_ELF_RELOC_KINDS = 24, TARGET_PROFILE_COMPILE = 0, TARGET_PROFILE_LEGACY = 1 };
 
 export typedef enum {
     ELF_ABS64, ELF_ABS32, ELF_SIGNED32, ELF_PCREL32,
@@ -135,9 +135,10 @@ export typedef struct {
     char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
     unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
     unsigned char rule_source[DIGEST_SIZE];
-    unsigned char object_profile[DIGEST_SIZE];
+    unsigned char object_profiles[2][DIGEST_SIZE];
     unsigned elf_reloc_count;
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
+    char import_file[NAME_SIZE], macho_library[NAME_SIZE];
     unsigned import_count;
     char imports[MAX_TARGET_IMPORTS][NAME_SIZE];
     char import_libraries[MAX_TARGET_IMPORTS][NAME_SIZE];

@@ -307,7 +307,7 @@ for manifest in tests/native/*.build; do
         tests/native/curated.build) size=40 ;;
         tests/native/data.build) size=10 ;;
         tests/native/windows.build) size=64 ;;
-        # Its mutants already span eleven capacity batches, checked row by row below.
+        # Its capacity batches and survivor rows are checked below.
         tests/native/encoding.build) continue ;;
     esac
     whole=$(run_tests "$manifest" --mutate || true)
@@ -423,7 +423,7 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 case "$result" in
-    *"Mutation binaries: 8"*"Mutation score: 95% (388 killed, 17 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation binaries: 10"*"Mutation score: 95% (407 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -444,6 +444,7 @@ ccx.target::validate_rules lt.u -> lt-or-equal
 ccx.target::validate_rules lt.u -> lt-or-equal
 put_le shr.u.i64 -> shr.s.i64
 target_fits lt.u -> lt-or-equal
+target_parse_imports lt.u -> lt-or-equal
 ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"

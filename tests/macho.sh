@@ -40,11 +40,24 @@ grep -q '^reused [1-9]' "$tmp/stats"
 test "$(od -An -N4 -tx1 "$tmp/module_elf" | tr -d ' \n')" = 7f454c46
 grep -q '^reused 0$' "$tmp/stats"
 cp "targets/$profile.target" "targets/$linux.target" "$tmp/"
+cp targets/libsystem.imports "$tmp/"
+sed 's@/usr/lib/libSystem.B.dylib@/usr/lib/alternate.dylib@' targets/libsystem.imports > "$tmp/libsystem.imports"
+"$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" \
+    --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_new_library"
+grep -q '^reused [1-9]' "$tmp/stats"
+if cmp -s "$tmp/module_native" "$tmp/module_new_library"; then exit 1; fi
+"$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" -o "$tmp/module_new_library_cold"
+cmp "$tmp/module_new_library" "$tmp/module_new_library_cold"
+if "$ccx" --target-file="$tmp/$profile.target" --emit=exe --coverage-map="$tmp/map" \
+    tests/compile.c -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
+grep -q 'Mach-O coverage requires libSystem imports' "$tmp/error"
+cp targets/libsystem.imports "$tmp/libsystem.imports"
 printf '\n# Cache invalidation probe.\n' >> "$tmp/$linux.target"
 "$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" \
     --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_with_changed_rules"
 grep -q '^reused 0$' "$tmp/stats"
 cmp "$tmp/module_native" "$tmp/module_with_changed_rules"
+cp "targets/$linux.target" "$tmp/$linux.target"
 
 "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/defs.o" -o "$tmp/data_native"
 "$ccx" --target="$profile" --emit=exe tests/compile.c -o "$tmp/compile_native"
@@ -64,6 +77,24 @@ int main(void)
 }
 SOURCE
 "$ccx" --target="$profile" --emit=exe "$tmp/imports.c" -o "$tmp/imports"
+"$ccx" --target="$profile" --emit=obj "$tmp/imports.c" -o "$tmp/imports.o"
+sed '/^symbol write;$/d' targets/libsystem.imports > "$tmp/libsystem.imports"
+if "$ccx" --target-file="$tmp/$profile.target" --emit=exe "$tmp/imports.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'undefined Mach-O symbol: write' "$tmp/error"
+test ! -e "$tmp/rejected"
+cp targets/libsystem.imports "$tmp/libsystem.imports"
+awk 'FNR == NR { if ($1 == "symbol") names[++n] = $2; next }
+    /^imports\.from / { for (i = 1; i <= n; ++i) print "libsystem " names[i]; next }
+    { print }' targets/libsystem.imports "targets/$profile.target" > "$tmp/legacy.target"
+"$ccx" --target-file="$tmp/legacy.target" --emit=exe "$tmp/imports.o" -o "$tmp/imports_legacy"
+cmp "$tmp/imports" "$tmp/imports_legacy"
+if "$ccx" --target-file="$tmp/$profile.target" --emit=obj "$tmp/imports.c" -o "$tmp/libsystem.imports" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'output path matches input' "$tmp/error"
+cmp targets/libsystem.imports "$tmp/libsystem.imports"
 
 cat > "$tmp/addends.c" <<'SOURCE'
 extern int values[4];

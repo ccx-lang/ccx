@@ -30,9 +30,11 @@ static void check_output(const char *output, const char *input)
         abi::fail((source::Location){0}, "output path matches input", output);
 }
 
-static void choose_target(const char *id, const char *path, const char *out, const char *map)
+static void choose_target(const char *id, const char *path, const char *out, const char *map,
+                          const char *const *libraries, unsigned count, int link)
 {
     char default_path[sizeof "targets/" + types::NAME_SIZE + sizeof ".target"];
+    const char *outputs[2] = {out, map};
     if (!path) {
         if (!id || !safe_target_name(id) || abi::strlen(id) >= types::NAME_SIZE)
             abi::fail((source::Location){0}, "expected a valid target ID or --target-file", id);
@@ -46,6 +48,7 @@ static void choose_target(const char *id, const char *path, const char *out, con
     load_target(path);
     if (id && abi::strcmp(id, target.name))
         abi::fail((source::Location){path, 1, 1}, "target description does not match requested target", id);
+    abi::load_link_imports(&target, path, libraries, count, outputs, 2, link);
 }
 
 static int set_optimization(const char *option, types::Optimization *strategy, int *seen)
@@ -154,10 +157,45 @@ static const char *input_mode(const char *input)
     return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
 }
 
+static int run_build_command(int argc, char **argv)
+{
+    const char *target_path = 0, *out = 0;
+    const source::Location loc = {0};
+    int arg, optimization_seen = 0;
+    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-O0|-O1] [-o OUTPUT]";
+    types::BuildOptions options = {argv[0], 0, 0, 0, types::OPT_NONE};
+    types::BuildFormat build_format = types::BUILD_EXECUTABLE;
+    if (argc < 3)
+        abi::fail(loc, "usage", usage);
+    for (arg = 3; arg < argc; ++arg) {
+        if (set_optimization(argv[arg], &options.optimization, &optimization_seen))
+            continue;
+        if (!target_path && !abi::strncmp(argv[arg], "--target-file=", 14) && argv[arg][14])
+            target_path = argv[arg] + 14;
+        else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=host-c"))
+            build_format = types::BUILD_HOST_C;
+        else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=obj"))
+            build_format = types::BUILD_OBJECT;
+        else if (!options.cache_directory && !abi::strncmp(argv[arg], "--cache-dir=", 12) && argv[arg][12])
+            options.cache_directory = argv[arg] + 12;
+        else if (!options.statistics && !abi::strncmp(argv[arg], "--stats=", 8) && argv[arg][8])
+            options.statistics = argv[arg] + 8;
+        else if (!options.coverage_map && !abi::strncmp(argv[arg], "--coverage-map=", 15) && argv[arg][15])
+            options.coverage_map = argv[arg] + 15;
+        else if (!out && !abi::strcmp(argv[arg], "-o") && arg + 1 < argc)
+            out = argv[++arg];
+        else
+            abi::fail(loc, "usage", usage);
+    }
+    abi::build_compiler(argv[2], out, target_path, &target, &module, &code, build_format, &options);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *target_path = 0, *target_id = 0, *out = 0, *input, *coverage_map = 0;
     const char *inputs[types::MAX_FUNCS], *mode = 0;
+    const char *libraries[types::MAX_TARGET_IMPORTS];
     const char *format = "obj";
     source::Location loc = {0};
     types::Parser p;
@@ -166,41 +204,14 @@ int main(int argc, char **argv)
     char *source;
     int arg, exe, emit_ir, optimization_seen = 0, emit_seen = 0;
     types::Optimization optimization = types::OPT_NONE;
-    unsigned count = 0;
+    unsigned count = 0, library_count = 0;
 
     if (argc >= 2 && !abi::strcmp(argv[1], "test"))
         return run_test_command(argc, argv);
-    if (argc >= 2 && !abi::strcmp(argv[1], "build")) {
-        const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-O0|-O1] [-o OUTPUT]";
-        types::BuildOptions options = {argv[0], 0, 0, 0, types::OPT_NONE};
-        types::BuildFormat build_format = types::BUILD_EXECUTABLE;
-        if (argc < 3)
-            abi::fail(loc, "usage", usage);
-        for (arg = 3; arg < argc; ++arg) {
-            if (set_optimization(argv[arg], &options.optimization, &optimization_seen))
-                continue;
-            if (!target_path && !abi::strncmp(argv[arg], "--target-file=", 14) && argv[arg][14])
-                target_path = argv[arg] + 14;
-            else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=host-c"))
-                build_format = types::BUILD_HOST_C;
-            else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=obj"))
-                build_format = types::BUILD_OBJECT;
-            else if (!options.cache_directory && !abi::strncmp(argv[arg], "--cache-dir=", 12) && argv[arg][12])
-                options.cache_directory = argv[arg] + 12;
-            else if (!options.statistics && !abi::strncmp(argv[arg], "--stats=", 8) && argv[arg][8])
-                options.statistics = argv[arg] + 8;
-            else if (!options.coverage_map && !abi::strncmp(argv[arg], "--coverage-map=", 15) && argv[arg][15])
-                options.coverage_map = argv[arg] + 15;
-            else if (!out && !abi::strcmp(argv[arg], "-o") && arg + 1 < argc)
-                out = argv[++arg];
-            else
-                abi::fail(loc, "usage", usage);
-        }
-        abi::build_compiler(argv[2], out, target_path, &target, &module, &code, build_format, &options);
-        return 0;
-    }
+    if (argc >= 2 && !abi::strcmp(argv[1], "build"))
+        return run_build_command(argc, argv);
     if (argc == 4 && !abi::strcmp(argv[1], "target") && !abi::strcmp(argv[2], "check")) {
-        load_target(argv[3]);
+        choose_target(0, argv[3], 0, 0, 0, 0, 1);
         return 0;
     }
     for (arg = 1; arg < argc; ++arg) {
@@ -213,6 +224,9 @@ int main(int argc, char **argv)
             target_id = option + 9;
         } else if (!abi::strncmp(option, "--target-file=", 14) && !target_path) {
             target_path = option + 14;
+        } else if (!abi::strncmp(option, "--import-library=", 17) && option[17] &&
+                   library_count < types::MAX_TARGET_IMPORTS) {
+            libraries[library_count++] = option + 17;
         } else if (!emit_seen && !abi::strncmp(option, "--emit=", 7)) {
             format = option + 7;
             emit_seen = 1;
@@ -228,8 +242,10 @@ int main(int argc, char **argv)
     }
     if (!count || !out)
         abi::fail(loc, "usage",
-             "ccx --input=c|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
+             "ccx --input=c|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
     exe = !abi::strcmp(format, "exe");
+    if (library_count && !exe)
+        abi::fail(loc, "import libraries require executable output", 0);
     emit_ir = !abi::strcmp(format, "ir");
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
         abi::fail(loc, "unsupported output format", format);
@@ -249,7 +265,7 @@ int main(int argc, char **argv)
             abi::fail(loc, "object linking requires --emit=exe", 0);
         if (optimization != types::OPT_NONE)
             abi::fail(loc, "optimization requires C or IR input", 0);
-        choose_target(target_id, target_path, out, 0);
+        choose_target(target_id, target_path, out, 0, libraries, library_count, 1);
         abi::object_link_files(out, &target, &module, &code, inputs, count);
         abi::ir_free_module(&module);
         abi::code_reset(&code);
@@ -258,7 +274,8 @@ int main(int argc, char **argv)
     if ((abi::strcmp(mode, "ir") && abi::strcmp(mode, "c")) || count != 1)
         abi::fail(loc, "compilation takes exactly one C or IR file", mode);
     if (!abi::strcmp(mode, "c")) {
-        choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map);
+        choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map,
+                      libraries, library_count, exe);
         c_source.text = abi::host_read(input);
         abi::c_parser_init(&p, input, &c_source);
         if (coverage_map)
@@ -271,7 +288,7 @@ int main(int argc, char **argv)
         abi::host_resize(source, 0);
         if (target_id && abi::strcmp(module.target, target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", target_id);
-        choose_target(module.target, target_path, out, 0);
+        choose_target(module.target, target_path, out, 0, libraries, library_count, exe);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);

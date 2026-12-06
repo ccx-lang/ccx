@@ -56,6 +56,8 @@ static void passes(const char *error)
  * - `+ sizeof ".target"` and `+ sizeof ".reloc"` -> `-` in import_rules and read_elf_relocations:
  *   the path buffer is 16 or 14 bytes short and the overflow stays inside the allocator's
  *   rounding; only a memory checker observes it.
+ * - The extra duplicate check in target_parse_imports reads an empty slot. A valid symbol
+ *   cannot match it, and the table limit is checked before the loop.
  */
 
 #test
@@ -233,7 +235,8 @@ void rejects_coff_without_win64(void)
 #mutate[module target_module, comparison, arithmetic]
 void rejects_duplicate_dll_symbol(void)
 {
-    rejects(windows, "dll USER32.dll IsWindow;", "dll USER32.dll GetCurrentThreadId;", 0, 0);
+    rejects(windows, "imports.from kernel32.imports;",
+            "dll KERNEL32.dll ExitProcess;\ndll USER32.dll IsWindow;\ndll OTHER.dll IsWindow;", 0, 0);
 }
 
 #test[exit=1]
@@ -352,7 +355,55 @@ void rejects_duplicate_system_call(void)
 #mutate[module target_module, arithmetic]
 void rejects_duplicate_import(void)
 {
-    rejects(arm_macos, "libsystem __error;", "libsystem chmod;", 0, 0);
+    rejects(arm_macos, "imports.from libsystem.imports;", "libsystem chmod;\nlibsystem read;\nlibsystem read;", 0, 0);
+}
+
+static void parse_imports(const char *body)
+{
+    types::CSource input = {0};
+    types::Parser parser;
+    input.text = (char *)body;
+    abi::c_parser_init(&parser, "test.imports", &input);
+    abi::target_parse_imports(&target, &parser);
+}
+
+static void library_name_fixture(char body[128], unsigned length)
+{
+    const char start[] = "imports 1; dll \"";
+    abi::strcpy(body, start);
+    abi::memset(body + sizeof start - 1, 'A', length);
+    abi::strcpy(body + sizeof start - 1 + length, "\"; symbol limit;");
+}
+
+#test
+#mutate[abi::target_parse_imports, arithmetic, comparison]
+void reads_extreme_library_name_lengths(void)
+{
+    char body[128];
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    parse_imports("imports 1; dll \"x\"; symbol tiny;");
+    library_name_fixture(body, types::NAME_SIZE - 1);
+    parse_imports(body);
+    assert(target.import_count == 2 && !abi::strcmp(target.import_libraries[0], "x"));
+    assert(abi::strlen(target.import_libraries[1]) == types::NAME_SIZE - 1);
+}
+
+#test[exit=1, stderr="expected a quoted library name"]
+#mutate[abi::target_parse_imports, arithmetic, comparison]
+void rejects_overlong_import_library_name(void)
+{
+    char body[128];
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    library_name_fixture(body, types::NAME_SIZE);
+    parse_imports(body);
+}
+
+#test[exit=1, stderr="duplicate library import: second in x"]
+#mutate[abi::target_parse_imports, arithmetic, comparison]
+void rejects_duplicate_symbols_in_library_files(void)
+{
+    assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
+    parse_imports("imports 1; dll \"x\"; symbol first; symbol second; symbol second;");
 }
 
 #test[exit=1]

@@ -61,7 +61,7 @@ fi
 
 # Execute the same integer ABI on an ELF x86-64 host. Clang's ms_abi functions use
 # the Windows argument and return rules, while its ordinary main uses the Linux startup ABI.
-sed 's/^coff 0x8664;/elf 62 0;/; s/^reloc.addr relative 4;/reloc.addr relative 2;/; /^dll /d' \
+sed 's/^coff 0x8664;/elf 62 0;/; s/^reloc.addr relative 4;/reloc.addr relative 2;/; /^imports\.from /d; /^dll /d' \
     "$target" > "$tmp/abi.target"
 cp targets/x86-64-linux-lp64.target "$tmp/"
 cp targets/x86-64-linux-lp64.target.reloc "$tmp/abi.target.reloc"

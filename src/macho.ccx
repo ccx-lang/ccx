@@ -273,7 +273,7 @@ extern "C" unsigned char *macho_object(const types::Target *target, const types:
     }
     write_relocations(image, target, code, sections, &symbols, data);
     abi::memcpy(image + strtab + strings, object_profile_magic, sizeof object_profile_magic);
-    abi::memcpy(image + strtab + strings + sizeof object_profile_magic, target->object_profile, types::DIGEST_SIZE);
+    abi::memcpy(image + strtab + strings + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_COMPILE], types::DIGEST_SIZE);
     return image;
 }
 
@@ -534,7 +534,8 @@ static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int
     strings = object_range(input, string_offset, length, loc);
     profile = object_range(input, string_offset + length, sizeof object_profile_magic + types::DIGEST_SIZE, loc);
     if (abi::memcmp(profile, object_profile_magic, sizeof object_profile_magic) ||
-        abi::memcmp(profile + sizeof object_profile_magic, target->object_profile, types::DIGEST_SIZE))
+        (abi::memcmp(profile + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_COMPILE], types::DIGEST_SIZE) &&
+         abi::memcmp(profile + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_LEGACY], types::DIGEST_SIZE)))
         abi::fail(loc, "Mach-O object target profile does not match", target->name);
 
     for (i = 0; i < MACH_SECTION_COUNT; ++i)
@@ -904,7 +905,6 @@ enum {
 
 static const types::uint64_t image_base = 0x100000000UL;
 static const char dyld_path[] = "/usr/lib/dyld";
-static const char library_path[] = "/usr/lib/libSystem.B.dylib";
 static const char signature_id[] = "ccx";
 
 typedef struct ByteWriter {
@@ -1290,7 +1290,8 @@ static void write_executable(const char *path, const MachLink *link, types::size
     const types::Target *target = link->target;
     MachLayout layout = {0};
     const unsigned dyld_size = (unsigned)align_to(DYLINKER_COMMAND + sizeof dyld_path, 8);
-    const unsigned dylib_size = (unsigned)align_to(DYLIB_COMMAND + sizeof library_path, 8);
+    const types::size_t library_size = abi::strlen(target->macho_library) + 1;
+    const unsigned dylib_size = (unsigned)align_to(DYLIB_COMMAND + library_size, 8);
     const unsigned commands = 5 * SEGMENT_COMMAND + 4 * SECTION_RECORD + DYLD_INFO_COMMAND +
         dyld_size + dylib_size + UUID_COMMAND + BUILD_VERSION_COMMAND + MAIN_COMMAND + SIGNATURE_COMMAND;
     types::size_t bind_offset, signature_offset, total, linkedit_size;
@@ -1354,7 +1355,7 @@ static void write_executable(const char *path, const MachLink *link, types::size
     abi::put_le(out + 8, DYLIB_COMMAND, 4);
     abi::put_le(out + 16, 0x10000, 4);
     abi::put_le(out + 20, 0x10000, 4);
-    abi::memcpy(out + DYLIB_COMMAND, library_path, sizeof library_path);
+    abi::memcpy(out + DYLIB_COMMAND, target->macho_library, library_size);
     out = load_command(out, LC_LOAD_DYLIB, dylib_size);
     uuid = out + 8;
     out = load_command(out, LC_UUID, UUID_COMMAND);
@@ -1389,9 +1390,12 @@ static void write_executable(const char *path, const MachLink *link, types::size
 extern "C" void macho_link(const char *path, const types::Target *target, types::Code *code,
                            const types::ObjectImage *objects, unsigned count, int coverage)
 {
-    MachLink *link = abi::host_resize(0, sizeof *link);
+    MachLink *link;
     unsigned i, main_id;
     const char *entry = coverage ? "ccx.coverage.start" : "main";
+    if (coverage && abi::strcmp(target->macho_library, abi::target_libsystem_name()))
+        abi::fail((source::Location){path, 0, 0}, "Mach-O coverage requires libSystem imports", target->macho_library);
+    link = abi::host_resize(0, sizeof *link);
     abi::memset(link, 0, sizeof *link);
     link->target = target;
     link->code = code;

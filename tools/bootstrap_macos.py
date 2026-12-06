@@ -82,11 +82,15 @@ def source_inputs(target):
         fields = line.split()
         if fields and fields[0] == "module":
             yield Path(fields[2])
+        elif fields and fields[0] == "import-library":
+            yield Path(line.split(maxsplit=1)[1].strip())
     yield target
     for rule in target.read_text().splitlines():
         tokens = rule.split()
         if tokens and tokens[0] == "rules.from":
             yield target.with_name(tokens[1].rstrip(";") + ".target")
+        elif tokens and tokens[0] == "imports.from":
+            yield target.with_name(tokens[1].rstrip(";"))
 
 
 def git_state():

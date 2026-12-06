@@ -10,8 +10,9 @@ typedef struct Manifest {
     const char *target, *output, *entry;
     const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
     const char *tests[types::MAX_FUNCS];
+    const char *libraries[types::MAX_TARGET_IMPORTS];
     types::SourceModule *modules;
-    unsigned source_count, module_count, link_count, test_count;
+    unsigned source_count, module_count, link_count, test_count, library_count;
 } Manifest;
 
 static int horizontal_space(char ch)
@@ -71,6 +72,30 @@ extern "C" int path_alias(const char *left, const char *right)
     abi::host_resize(a, 0);
     abi::host_resize(b, 0);
     return same;
+}
+
+static void read_link_library(types::Target *target, const char *path, const char *const *outputs, unsigned count, int link)
+{
+    unsigned i;
+    for (i = 0; i < count; ++i)
+        if (outputs[i] && path_alias(outputs[i], path))
+            abi::fail((source::Location){path, 0, 0}, "output path matches input", outputs[i]);
+    if (link)
+        abi::target_read_imports(target, path);
+}
+
+extern "C" void load_link_imports(types::Target *target, const char *target_path,
+                       const char *const *libraries, unsigned count, const char *const *outputs, unsigned output_count,
+                       int link)
+{
+    char *path = abi::target_import_path(target, target_path);
+    unsigned i;
+    if (path) {
+        read_link_library(target, path, outputs, output_count, link);
+        abi::host_resize(path, 0);
+    }
+    for (i = 0; i < count; ++i)
+        read_link_library(target, libraries[i], outputs, output_count, link);
 }
 
 static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
@@ -183,6 +208,10 @@ impl Manifest {
                     if (self->link_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many linked modules", 0);
                     self->links[self->link_count++] = value;
+                } else if (!abi::strcmp(key, "import-library")) {
+                    if (self->library_count == types::MAX_TARGET_IMPORTS)
+                        abi::fail(loc, "too many manifest import libraries", value);
+                    self->libraries[self->library_count++] = value;
                 } else if (!abi::strcmp(key, "test")) {
                     if (self->test_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many test roots", value);
@@ -1258,8 +1287,12 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     digest_bytes(cache->compiler, program, size);
     abi::host_resize(program, 0);
     abi::digest_init(&digest);
-    abi::digest_update(&digest, description, abi::strlen(description));
-    abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    if (target->format == types::OBJECT_ELF) {
+        abi::digest_update(&digest, description, abi::strlen(description));
+        abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    } else {
+        abi::digest_update(&digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof target->object_profiles[types::TARGET_PROFILE_COMPILE]);
+    }
     abi::put_le(strategy, options->optimization, sizeof strategy);
     abi::digest_update(&digest, strategy, sizeof strategy);
     abi::digest_finish(&digest, cache->target);
@@ -1616,8 +1649,9 @@ static void check_build_output_path(const Manifest *config, const char *manifest
         abi::fail((source::Location){manifest, 0, 0}, "output path matches input", output);
 }
 
-static void check_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
-                                const char *output, types::BuildFormat format, const types::BuildOptions *options)
+static void prepare_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
+                                  const char *output, types::BuildFormat format, const types::BuildOptions *options,
+                                  types::Target *target)
 {
     const char suffix[] = ".deps.h";
     const char *outputs[4];
@@ -1636,6 +1670,8 @@ static void check_build_outputs(const Manifest *config, const char *manifest, co
     }
     for (i = 0; i < count; ++i)
         check_build_output_path(config, manifest, target_path, outputs[i]);
+    abi::load_link_imports(target, target_path, config->libraries, config->library_count, outputs, count,
+                           format == types::BUILD_EXECUTABLE);
     abi::host_resize(header, 0);
 }
 
@@ -1676,10 +1712,10 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         target_path = config.target;
     if (!target_path || !*target_path)
         abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
-    check_build_outputs(&config, manifest, target_path, output, format, options);
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -3109,6 +3145,8 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     abi::target_parse(target, &parser);
     if (target->format == types::OBJECT_COFF && !options->list)
         abi::fail(parser.loc, "Windows native test runtime is unavailable", target->name);
+    abi::load_link_imports(target, target_path, config.libraries, config.library_count, &options->coverage_map, 1,
+                           !options->list);
     if (profile) {
         abi::coverage_begin(profile, target);
         coverage.test_profiles = 1;

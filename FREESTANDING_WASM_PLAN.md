@@ -2,7 +2,7 @@
 
 CCX 先将系统库导入迁出目标描述，再用同一套构建入口生成 RV64 裸机 ELF 和 `.wasm`。裸机首个验收环境是 QEMU 的 RV64 `virt`，WebAssembly 首个目标是无宿主导入的 Core 1.0 模块。实施顺序和完成状态见 [待办清单](TODO.md#平台库裸机与-webassembly)。
 
-当前的静态 Linux 自举程序通过 Linux 进程接口运行。CCX 已能为现有架构生成可重定位对象，内置 ELF 可执行路径仍由默认启动代码调用 `main`。`--emit=bin` 仅输出机器码字节。当前的指针类型大小固定为 8 字节。以下各阶段描述待实现的能力。[Linux 自举](DESIGN.md#零依赖与自举) · [启动与原始代码输出](src/code.ccx#L1206) · [前端数据布局](src/c.ccx#L432)
+当前的静态 Linux 自举程序通过 Linux 进程接口运行。CCX 已能为现有架构生成可重定位对象，内置 ELF 可执行路径仍由默认启动代码调用 `main`。`--emit=bin` 仅输出机器码字节。当前的指针类型大小固定为 8 字节。[Linux 自举](DESIGN.md#零依赖与自举) · [启动与原始代码输出](src/code.ccx#L1206) · [前端数据布局](src/c.ccx#L432)
 
 ## 配置边界
 
@@ -29,9 +29,38 @@ memory-layout boards/riscv64-virt.layout
 
 - 将两个 macOS 目标的 `libsystem` 符号合并到共享清单，迁入当前硬编码的库装载名。将 Windows 启动所需的 `KERNEL32.dll!ExitProcess` 作为默认启动依赖，其他 API 按运行时或项目需求选择。使用 `IsWindow` 的测试显式选择 USER32 清单。库清单由内置链接器直接读取，仓库输入包含锁定的版本。[Mach-O 导入](src/macho.ccx#L965) · [PE 启动导入](src/pe.ccx#L813)
 - 迁移期间读取旧目标中的导入条目。未指定新配置的构建沿用当前目标的默认库与启动路径。库按稳定顺序解析，重复或冲突的符号映射报告库名和声明位置。保留普通对象定义的解析优先级，以及覆盖率运行时直接绑定系统符号的约定。
-- 将对象兼容性和缓存摘要限定在影响编译结果的输入。Mach-O 当前对整个目标描述取摘要，迁移时需定义新旧对象的接受条件。把仅供链接使用的导入列表和内存布局纳入链接输入。若只修改库清单，已有对象可复用，并以新清单重新链接。影响源码导入或 ABI 的改动继续使对应对象失效。[目标摘要实现](src/target.ccx#L687) · [构建缓存设计](EVOLUTION.md#依赖分析与构建性能)
+- 将对象兼容性和缓存摘要限定在影响编译结果的输入。迁移时保留可用于校验旧 Mach-O 对象的完整目标摘要。若只修改库清单，已有对象可复用，并以新清单重新链接。影响源码导入或 ABI 的改动继续使对应对象失效。[目标摘要实现](src/target.ccx#L702) · [构建缓存设计](EVOLUTION.md#依赖分析与构建性能)
 
 **验收**。已有 Linux、macOS、Windows 的单源构建和清单构建均通过。核对 Mach-O 装载命令、签名和覆盖率运行时绑定，核对 PE 的 DLL 分组、IAT、普通调用及 `__imp_` 引用。移除实际使用的库映射时在链接阶段报告缺失符号。通过 `--stats` 和产物比较验证仅改库清单时复用对象，冷暖构建使用同一份新清单生成相同字节。
+
+### 平台库拆分验收记录
+
+在两个 macOS 目标上对比冷暖构建，替换库装载名后仍命中对象缓存，重链产物写入新装载名。删除 `write` 映射后链接器报告未定义符号。旧种子生成的 Mach-O 对象可用原目标描述重新链接并运行。Windows 的 `--import-library` 和清单的 `import-library` 生成相同的测试 EXE，普通模块程序只导入 KERNEL32。Linux 三平台交叉生成的 PE 导入回归产物与既有运行验收产物字节一致。[Mach-O 回归](tests/macho.sh) · [PE 回归](tests/pe.sh)
+
+macOS 过渡种子使用当前编译器源码及 `c473151` 的目标描述。将该提交的 macOS 目标文件和对应 Linux 规则文件放在 `$legacy_dir`，令 `$profile` 为同架构目标 ID。Linux 旧种子沿用原目标描述，直接运行三代构建。
+
+```sh
+env PATH= "$old_seed" build bootstrap-macos.ccx --target-file="$legacy_dir/$profile.target" -o "$transition"
+python3 tools/bootstrap_macos.py "$transition" "$out" --target "$profile"
+
+seed="$old_seed"
+for stage in 1 2 3; do
+    strace -f -e trace=process -o "$out/process-$stage.log" env PATH= "$seed" \
+        build bootstrap.ccx --target-file="targets/$profile.target" -o "$out/ccx-stage$stage"
+    seed="$out/ccx-stage$stage"
+done
+cmp "$out/ccx-stage2" "$out/ccx-stage3"
+```
+
+过程追踪确认各代构建只有编译器入口执行。Linux 产物检查 ELF 程序头，macOS 产物检查 `libSystem` 依赖和签名。各目标的 Stage 2 与 Stage 3 字节一致，构建摘要如下。
+
+| 目标 | 旧种子 SHA-256 | 过渡种子 SHA-256 | Stage 2、3 SHA-256 |
+| --- | --- | --- | --- |
+| Linux RV64 | `0dd536d2daa518ae9e92a3ec37811553859f7c2ed13671d654e7aa06699259d2` | | `e4b8aee76d6bdcf3eb4807a8ab8b0ed2e676b015ba33c4f86138932b0b7cc7ca` |
+| Linux AArch64 | `a8d19c2beb6616fef0dd8327021086051d42be7b79e5569d0b66af0b5d0203c2` | | `d20f69bb48758830eccaa9655e715dcdffb7a4274e7598832f966573da55a8be` |
+| Linux x86-64 | `a929c05cef8445984a636554ccc84123339c6d687c07f1219a900c1466afff8d` | | `a9ebe785cb23aba16422b5d14bb6b12779c674398c058b394f7e2ab630f31b4a` |
+| macOS ARM64 | `96f9c525ca89e7a43a3578059e98398d0b2f2ae8cb2df53343faf00fe95df568` | `2b1aa75338d4324dcfda72cbbfac965221078bec3c20d5da3ff8d7baea0bdcdf` | `2b1aa75338d4324dcfda72cbbfac965221078bec3c20d5da3ff8d7baea0bdcdf` |
+| macOS x86-64 | `c86258f4e1f9776c7b58e9ec24c99d6e821247b74574ff41ed7151fb7be78940` | `d14a50ba915edc8ace85066a6c6f42a6324e03d7e051098d4d3da6c8f6980b0d` | `d14a50ba915edc8ace85066a6c6f42a6324e03d7e051098d4d3da6c8f6980b0d` |
 
 ## 2. 内置 ELF 支持独立入口与内存布局
 
