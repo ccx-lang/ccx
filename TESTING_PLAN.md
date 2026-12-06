@@ -52,9 +52,10 @@ ccx test range.build
 ccx test range.build --mutate
 ccx test range.build --list
 ccx test range.build --filter=tests.range::contains_checks_boundaries
+ccx test range.build -O1
 ```
 
-开发者用第一条命令运行原生单元测试，用第二条命令先检查原版，再运行变异体。`--list` 列出测试全名，`--filter` 按全名选择测试，可用 `*` 和 `?` 通配，不含通配符时须与全名相同。`ccx test` 在本机运行对应架构产物。交叉验证可显式给出 `--target-file=FILE` 和已有的目标运行器，例如 RV64 使用 `--runner=qemu-riscv64`。
+开发者用第一条命令运行原生单元测试，用第二条命令先检查原版，再运行变异体。`--list` 列出测试全名，`--filter` 按全名选择测试，可用 `*` 和 `?` 通配，不含通配符时须与全名相同。`ccx test` 在本机运行对应架构产物。交叉验证可显式给出 `--target-file=FILE` 和已有的目标运行器，例如 RV64 使用 `--runner=qemu-riscv64`。普通测试可用 `-O1` 验证优化构建，变异基线仍用 `-O0`。
 
 例如，编译器可以把私有辅助函数 `below_upper` 的 `value < upper` 改成 `value <= upper`。测试仍调用 `contains` 并执行原来的四条断言，最后一条会因为错误地纳入上界而失败。若删去这条断言，其余三条仍会执行到上界比较，却都无法区分这一变异。只想衡量 `contains` 的函数体时，可以写 `#mutate[range::contains]`。
 

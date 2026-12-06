@@ -78,6 +78,14 @@ expect_status 2 tests/native/bytes.build --list --jobs=65
 expect_text "integer outside permitted range"
 expect_status 2 tests/native/bytes.build --list --jobs=2 --jobs=2
 expect_text "unsupported or duplicate test option: --jobs=2"
+expect_status 2 tests/native/bytes.build --mutate -O1
+expect_text "-O1 requires ordinary test execution"
+expect_status 2 tests/native/bytes.build --coverage-map=unused.map -O1
+expect_text "-O1 requires ordinary test execution"
+expect_status 2 tests/native/bytes.build --list -O1
+expect_text "-O1 requires ordinary test execution"
+expect_status 2 tests/native/bytes.build -O0 -O1
+expect_text "duplicate optimization option"
 if [ "$runnable" = 0 ]; then
     exit 0
 fi
@@ -104,7 +112,20 @@ expect_run() {
     fi
 }
 
-run_tests tests/native/bytes.build
+expect_same_optimized_results() {
+    expected_status=$1
+    shift
+    expect_run "$expected_status" "$@" -O0
+    unoptimized=$(printf '%s\n' "$result" | grep -E '^(PASS |FAIL |ERROR |Result:)')
+    expect_run "$expected_status" "$@" -O1
+    optimized=$(printf '%s\n' "$result" | grep -E '^(PASS |FAIL |ERROR |Result:)')
+    [ "$optimized" = "$unoptimized" ] || fail "optimized test results differ: $*"
+}
+
+for manifest in tests/native/*.build tests/native/ir/*.build tests/native/support/*.build; do
+    expect_same_optimized_results 0 "$manifest"
+done
+
 expect_run 0 tests/native/lexer.build
 expect_text "PASS tests.lexer::rejects_unterminated_comment"
 expect_text "PASS tests.lexer::selects_integer_literals_for_target_long_size"
@@ -848,7 +869,7 @@ module tests.process_linux $work/process_linux.ccx
 module tests.process_macos $work/process_macos.ccx
 test tests.diagnostics
 MANIFEST
-expect_run 1 "$work/diagnostics.build"
+expect_same_optimized_results 1 "$work/diagnostics.build"
 expect_text "PASS tests.diagnostics::matches_stderr"
 expect_text "FAIL tests.diagnostics::rejects_different_stderr (stderr did not contain expected text)"
 expect_text "FAIL tests.diagnostics::ignores_stdout (stderr did not contain expected text)"
@@ -858,7 +879,7 @@ expect_text "Mutation score: 100% (1 killed, 0 survived, 0 uncovered, 0 errors)"
 
 expect_run 0 "$work/suite.build" --filter='tests.runner::isolated_*'
 expect_text "Result: 2 passed, 0 failed, 0 errors"
-expect_run 1 "$work/suite.build" --filter=tests.runner::fails
+expect_same_optimized_results 1 "$work/suite.build" --filter=tests.runner::fails
 expect_text "assertion failed: 2 + 2 == 5"
 
 # Exit status, signals and timeouts fail a test; #test[exit=N] expects the process to exit with N.

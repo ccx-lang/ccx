@@ -71,10 +71,10 @@ static int run_test_command(int argc, char **argv)
 {
     const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
                          "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--timeout-ms=N] "
-                         "[--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE]";
+                         "[--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
     const source::Location loc = {0};
     types::TestOptions options = {0};
-    int i, timeout_seen = 0, score_seen = 0, multiplier_seen = 0;
+    int i, timeout_seen = 0, score_seen = 0, multiplier_seen = 0, optimization_seen = 0;
     /* Exit 1 means that a test failed or the mutation score is too low. Usage, compilation and
        harness errors use 2, including the diagnostics that end the command through fail(). */
     abi::host_failure_status(2);
@@ -86,6 +86,8 @@ static int run_test_command(int argc, char **argv)
         abi::fail(loc, "usage", usage);
     for (i = 3; i < argc; ++i) {
         const char *arg = argv[i];
+        if (set_optimization(arg, &options.optimization, &optimization_seen))
+            continue;
         if (!options.list && !abi::strcmp(arg, "--list")) {
             options.list = 1;
         } else if (!options.mutate && !abi::strcmp(arg, "--mutate")) {
@@ -135,6 +137,8 @@ static int run_test_command(int argc, char **argv)
             abi::fail(loc, "unsupported or duplicate test option", arg);
         }
     }
+    if (options.optimization != types::OPT_NONE && (options.list || options.mutate || options.coverage_map))
+        abi::fail(loc, "-O1 requires ordinary test execution", 0);
     if (options.coverage_map && (options.list || options.mutate))
         abi::fail(loc, "coverage requires unmodified test execution", 0);
     if ((score_seen || multiplier_seen || options.batch_size) && (!options.mutate || options.list))
