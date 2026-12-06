@@ -150,7 +150,11 @@ static unsigned comparison(const types::Operation *op)
         return base;
     if (!abi::strcmp(op->name, "ne"))
         return base + 1;
-    return base + (!abi::strcmp(op->name, "lt.s") ? 2 : 3);
+    if (!abi::strcmp(op->name, "lt.s"))
+        return base + 2;
+    if (!abi::strcmp(op->name, "lt.u"))
+        return base + 3;
+    return 0;
 }
 
 static void narrow(WasmBytes *body, unsigned width, int sign)

@@ -108,4 +108,21 @@ assert entry + (stack_hi & ~0xfff) + (stack_lo >> 20) == 0x80100000
 assert boot_hi & 0x7f == 0x17 and boot_lo & 0x7f == 0x67
 assert entry + 8 + (boot_hi & ~0xfff) + (boot_lo >> 20) == address
 PY
+    cat > "$tmp/unaligned-entry.s" <<'ASM'
+.text
+.byte 0
+.global _start
+.type _start,@function
+_start:
+    .byte 0, 0, 0
+.size _start, .-_start
+ASM
+    "$clang" --target=riscv64-none-elf -march=rv64im -mabi=lp64 -mno-relax -c "$tmp/unaligned-entry.s" -o "$tmp/unaligned-entry.o"
+    if "$ccx" --target=riscv64-none-lp64 --emit=exe --runtime=none --startup=none \
+        --entry-symbol=_start --memory-layout=tests/targets/bare_elf.layout "$tmp/unaligned-entry.o" \
+        -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq 'bare ELF entry must lie in aligned text: _start' "$tmp/error"
+    test ! -e "$tmp/rejected"
 fi

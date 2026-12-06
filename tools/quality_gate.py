@@ -44,6 +44,8 @@ MIN_BRANCHES = 70
 MUTATIONS = (
     ("object-alignment", "code.ccx", "(data->size + alignment - 1) & ~((types::size_t)alignment - 1)",
      "data->size", "data"),
+    ("bare-entry-option", "object.ccx", "slot = &options->entry;", "slot = &options->layout;", "bare-options"),
+    ("bare-target-option", "object.ccx", "if (!bare)\n        return 0;", "if (bare)\n        return 0;", "bare-options"),
 )
 
 

@@ -29,7 +29,7 @@ memory-layout boards/riscv64-virt.layout
 
 - 将两个 macOS 目标的 `libsystem` 符号合并到共享清单，迁入当前硬编码的库装载名。将 Windows 启动所需的 `KERNEL32.dll!ExitProcess` 作为默认启动依赖，其他 API 按运行时或项目需求选择。使用 `IsWindow` 的测试显式选择 USER32 清单。库清单由内置链接器直接读取，仓库输入包含锁定的版本。[Mach-O 导入](src/macho.ccx#L965) · [PE 启动导入](src/pe.ccx#L813)
 - 迁移期间读取旧目标中的导入条目。未指定新配置的构建沿用当前目标的默认库与启动路径。库按稳定顺序解析，重复或冲突的符号映射报告库名和声明位置。保留普通对象定义的解析优先级，以及覆盖率运行时直接绑定系统符号的约定。
-- 将对象兼容性和缓存摘要限定在影响编译结果的输入。迁移时保留可用于校验旧 Mach-O 对象的完整目标摘要。若只修改库清单，已有对象可复用，并以新清单重新链接。影响源码导入或 ABI 的改动继续使对应对象失效。[目标摘要实现](src/target.ccx#L702) · [构建缓存设计](EVOLUTION.md#依赖分析与构建性能)
+- 将对象兼容性和缓存摘要限定在影响编译结果的输入。迁移时保留可用于校验旧 Mach-O 对象的完整目标摘要。若只修改库清单，已有对象可复用，并以新清单重新链接。影响源码导入或 ABI 的改动继续使对应对象失效。[目标摘要实现](src/target.ccx#L724) · [构建缓存设计](EVOLUTION.md#依赖分析与构建性能)
 
 **验收**。已有 Linux、macOS、Windows 的单源构建和清单构建均通过。核对 Mach-O 装载命令、签名和覆盖率运行时绑定，核对 PE 的 DLL 分组、IAT、普通调用及 `__imp_` 引用。移除实际使用的库映射时在链接阶段报告缺失符号。通过 `--stats` 和产物比较验证仅改库清单时复用对象，冷暖构建使用同一份新清单生成相同字节。
 
@@ -152,10 +152,10 @@ make check-rv64-virt
 ## 4. 生成首个 WebAssembly 模块
 
 - 定义 `wasm32-none` 的 ILP32 布局，指针和 `long` 均为 32 位。按目标传递指针宽度给前端、IR 验证、接口缓存和 ABI 标识。覆盖结构体布局、指针转换和常量初始化，并保持已有 LP64 与 LLP64 的布局与行为。
-- 在现有 IR 验证与优化之后接入 Wasm 降低器。首批支持整数、直接调用、返回和结构化条件及循环。生成类型、函数、代码和导出等所需的二进制段。对超出范围的 IR 或无法降低的控制流给出目标、函数和位置诊断。
+- 在现有 IR 验证与优化之后接入 Wasm 降低器。首批支持整数、直接调用、返回和结构化条件及循环。生成类型、函数、代码和导出等所需的二进制段。对后端尚未支持的 IR 操作和调用签名给出目标、函数和位置诊断。
 - 让 `--emit=exe` 对 Wasm 目标输出完整 `.wasm`。构建清单显式登记对宿主的导出名称，例如拟议的 `wasm-export add app.math::add`。首版由宿主调用导出函数，实例化时无自动入口和宿主导入。CCX 模块内的 `export` 继续控制语言层可见性。[WebAssembly Core 1.0](https://www.w3.org/TR/wasm-core-1/) · [Rust 无宿主导入目标](https://doc.rust-lang.org/rustc/platform-support/wasm32v1-none.html)
 
-**验收**。由 CCX 源码及文本 IR 生成的同语义模块通过独立验证器，并在 Wasm 运行器中返回相同结果。覆盖函数签名、整数边界、循环、缺失导出和不支持控制流的诊断。核对无宿主导入和自动入口，验证冷构建的输出稳定。
+**验收**。由 CCX 源码及文本 IR 生成的同语义模块通过独立验证器，并在 Wasm 运行器中返回相同结果。覆盖函数签名、整数边界、循环、缺失导出和未支持的 IR 操作及调用签名的诊断。核对无宿主导入和自动入口，验证冷构建的输出稳定。
 
 ### Wasm 首版验收记录
 
@@ -209,6 +209,22 @@ make check-rv64-virt
 | Linux x86-64 | `1ee39efb6c639bde1ec8140a2c8e59d1b9a1e59816409d20d7fb2af270d5108b` |
 | macOS ARM64 | `6e6aea50ce6eb2d0ff0185e9fdf88c6340104f7d89d3a039bd5e147a4304170f` |
 | macOS x86-64 | `1f9d2244f0a6d82c9842f072666ebb23d315db43eefd5b6bce9b9172a7a113ea` |
+
+### 裸机与 Wasm 审核回归
+
+裸机 ELF 的 12 项原生测试检出 33/34 个变异体，覆盖地址范围、布局对齐和程序头。Wasm 的 30 项原生测试检出 173/176 个变异体，覆盖比较指令选择、访存对齐、栈帧、函数签名和导出优先级。两套用例都到达了所有变异体，已有存活项继续登记。测试脚本把私有函数用例追加到临时源码副本，固定宿主种子仍从原始生产模块构建。[裸机私有函数测试](tests/native/bare_elf.helpers.ccx) · [Wasm 私有函数测试](tests/native/wasm.helpers.ccx)
+
+命令行回归检查裸机入口、启动配置和保留符号，以及 Wasm 导出选项、对象读取、对象写出和模块尺寸上限。PR #3 在 `3c3f986` 上的 Linux 作业已使用 WABT 1.0.34 校验并用 Node.js 22.23.5 执行 Wasm 用例。[GitHub CI 记录](https://github.com/chinayangxiaowei/ccx/actions/runs/47628696218)
+
+用上表 `3c3f986` 的 Stage 3 作为同架构种子，沿用 [三代重建命令](#裸机-elf-链接验收记录)。各目标的 Stage 2 和 Stage 3 逐字节一致。
+
+| 目标 | Stage 2、3 SHA-256 |
+| --- | --- |
+| Linux RV64 | `0ac646ffb9d9ec733255f97ac4384b14d1cf161957ef9d7aec3991e429c61b58` |
+| Linux AArch64 | `41b30d5bcc82bb5dc00dedb29cc740448d3edb27972b14657fee96ab03b0d35b` |
+| Linux x86-64 | `67bd9e374f1e85f7f2514e3edd66aa5d962ab6c30e0953bc1c5ddc3c8b9e9b70` |
+| macOS ARM64 | `3c4334ccc7297edba691f89dba5cfa86cdc69ebfd029d20e764c48b31d621e47` |
+| macOS x86-64 | `c7907b627f915bef417688acd1a3e459c490f3e9164a99ec68dd0e5c55bd8f53` |
 
 ## 提交与自举验收
 

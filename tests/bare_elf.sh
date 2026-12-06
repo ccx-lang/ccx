@@ -135,6 +135,16 @@ reject 'coverage requires a hosted executable' link --entry-symbol=_start --memo
 test ! -e "$tmp/map"
 reject 'empty or duplicate bare ELF option: runtime' link --runtime=none "$tmp/start.o"
 
+printf 'int main(void) { return 42; } void _start(void) {}\n' > "$tmp/hosted-start.c"
+reject 'symbol reserved by executable startup: _start' "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/hosted-start.c"
+"$ccx" --target=riscv64-linux-lp64 --emit=obj "$tmp/hosted-start.c" -o "$tmp/hosted-start.o"
+reject 'symbol reserved by executable startup: _start' "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/hosted-start.o"
+if "$ccx" test tests/native/bare_elf.build --target-file="targets/$target.target" 2>"$tmp/error"; then
+    printf 'bare ELF target unexpectedly ran native tests\n' >&2
+    exit 1
+fi
+grep -Fq 'native test execution requires a hosted target' "$tmp/error"
+
 virt_link() {
     "$ccx" --target="$target" --emit=exe --runtime=none --entry-symbol=_start \
         --memory-layout=boards/riscv64-virt.layout "$@"
@@ -145,6 +155,13 @@ printf 'int ccx_boot(void) { return 0; }\n' > "$tmp/invalid-boot.c"
 reject 'rv64.virt startup requires void ccx_boot(void)' virt_link --startup=rv64.virt "$tmp/invalid-boot.c"
 printf 'void ccx_boot(void) {}\nvoid _start(void) {}\n' > "$tmp/duplicate-entry.c"
 reject 'duplicate linked symbol: _start' virt_link --startup=rv64.virt "$tmp/duplicate-entry.c"
+long_entry=$(printf '%080d' 0 | tr 0 x)
+reject 'bare ELF startup symbol is too long' "$ccx" --target="$target" --emit=exe --runtime=none --startup=rv64.virt \
+    --entry-symbol="$long_entry" --memory-layout="$layout" "$tmp/duplicate-entry.c"
+sed -e 's/^platform linux /platform none /' -e '/^syscall /d' targets/aarch64-linux-lp64.target > "$tmp/other.target"
+cp targets/aarch64-linux-lp64.target.reloc "$tmp/other.target.reloc"
+reject 'rv64.virt startup requires an RV64 LP64 target' "$ccx" --target-file="$tmp/other.target" \
+    --emit=exe --runtime=none --startup=rv64.virt --entry-symbol=_start --memory-layout="$layout" "$tmp/duplicate-entry.c"
 
 printf 'int _start(void) { return 1; } char __bss_start;\n' > "$tmp/reserved.c"
 reject 'symbol reserved by bare ELF layout: __bss_start' link --entry-symbol=_start --memory-layout="$layout" "$tmp/reserved.c"

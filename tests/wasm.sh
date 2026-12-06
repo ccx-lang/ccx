@@ -100,20 +100,21 @@ wasm_object tests/wasm/memory_encoding.ir -o "$tmp/encoding.o"
 "$ccx" --emit=ir tests/wasm/memory_encoding.ir -o "$tmp/canonical.ir"
 cmp "$tmp/canonical.ir" "$tmp/encoding.o"
 
-# Decimal IR initializers expand this source beyond the ordinary 16 MiB
-# input limit while the linked image fits within the 4 MiB Wasm limit.
-awk 'BEGIN {
-    for (i = 0; i < 1000; ++i)
-        chunk = chunk "x"
-    for (g = 0; g < 2; ++g) {
-        name = g ? "right" : "left"
-        printf "unsigned char %s[1800001] =\n", name
-        for (i = 0; i < 1800; ++i)
-            print "\"" chunk "\""
-        print ";"
-    }
-    print "int answer(void) { return left[1] + right[1]; }"
-}' > "$tmp/large.c"
+static_data() {
+    awk -v globals="$1" -v chunks="$2" 'BEGIN {
+        for (i = 0; i < 1000; ++i)
+            chunk = chunk "x"
+        for (g = 0; g < globals; ++g) {
+            printf "unsigned char data_%d[%d] =\n", g, 1000 * chunks + 1
+            for (i = 0; i < chunks; ++i)
+                print "\"" chunk "\""
+            print ";"
+        }
+        print "int answer(void) { return data_0[1] + data_1[1]; }"
+    }'
+}
+# Decimal IR initializers expand this source beyond the ordinary 16 MiB input limit.
+static_data 2 1800 > "$tmp/large.c"
 wasm_object "$tmp/large.c" -o "$tmp/large.o"
 link_objects "$tmp/large.c" -o "$tmp/large-direct.wasm"
 link_objects "$tmp/large.o" -o "$output/large.wasm"
@@ -144,7 +145,7 @@ reject() {
         printf 'unexpected success: %s\n' "$*" >&2
         exit 1
     fi
-    if ! grep -Fq "$diagnostic" "$tmp/error"; then
+    if ! grep -Fqe "$diagnostic" "$tmp/error"; then
         cat "$tmp/error" >&2
         exit 1
     fi
@@ -153,6 +154,13 @@ reject() {
 reject 'WebAssembly requires at least one explicit export' --target=wasm32-none --emit=exe tests/wasm/core.c
 reject 'missing WebAssembly export definition: nonexistent' --target=wasm32-none --emit=exe --wasm-export=missing=nonexistent tests/wasm/core.c
 reject 'duplicate WebAssembly export: sum' --target=wasm32-none --emit=exe --wasm-export=sum=sum --wasm-export=sum=wide tests/wasm/core.c
+reject 'expected --wasm-export=NAME=SYMBOL' --target=wasm32-none --emit=exe --wasm-export=sum tests/wasm/core.c
+reject '--wasm-export requires WebAssembly executable output' --target=wasm32-none --emit=obj --wasm-export=sum=sum tests/wasm/core.c
+reject 'invalid WebAssembly export name: a/b' --target=wasm32-none --emit=exe --wasm-export=a/b=sum tests/wasm/core.c
+sed 's/^wasm-export answer .*/wasm-export answer/' tests/wasm/module.build > "$tmp/invalid-export.build"
+reject 'expected a WebAssembly export name and symbol' build "$tmp/invalid-export.build"
+reject 'wasm-export requires WebAssembly executable output' build tests/wasm/module.build --emit=obj
+reject 'WebAssembly build does not support hosted build options' build tests/wasm/module.build --emit=host-c
 reject 'WebAssembly target supports executable, object and IR output' --target=wasm32-none --emit=bin tests/wasm/core.c
 reject 'ambiguous private WebAssembly export: helper' --target=wasm32-none --emit=exe --wasm-export=helper=helper \
     "$tmp/consumer.o" "$tmp/provider.o"
@@ -162,6 +170,14 @@ reject 'undefined WebAssembly function: helper' --target=wasm32-none --emit=exe 
     --wasm-export=helper=helper --wasm-export=caller=caller "$tmp/provider.o" "$tmp/foreign.o"
 dd if=/dev/zero of="$tmp/oversize.o" bs=1 count=0 seek=$((64 * 1024 * 1024 + 1)) 2>/dev/null
 reject 'file exceeds input limit' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/oversize.o"
+cat "$tmp/provider.o" > "$tmp/nul.o"
+printf '\000' >> "$tmp/nul.o"
+reject 'NUL byte in CCX WebAssembly object' --target=wasm32-none --emit=exe --wasm-export=offset=offset "$tmp/nul.o"
+printf 'int target(void) { return 42; } int (*handler)(void) = target;\n' > "$tmp/function-address.c"
+reject 'WebAssembly function addresses require a table: target' --target=wasm32-none --emit=exe \
+    --wasm-export=memory=@memory "$tmp/function-address.c"
+printf 'int invoke(int (*handler)(void)) { return handler(); }\n' > "$tmp/indirect.c"
+reject 'indirect calls require a WebAssembly table' --target=wasm32-none --emit=exe --wasm-export=invoke=invoke "$tmp/indirect.c"
 printf 'extern int missing(int x); int caller(int x) { return missing(x); }\n' > "$tmp/missing.c"
 reject 'undefined WebAssembly function: missing' --target=wasm32-none --emit=exe --wasm-export=caller=caller "$tmp/missing.c"
 reject 'undefined WebAssembly function: offset' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/consumer.o"
@@ -197,6 +213,21 @@ reject 'IR data layout does not match target' --emit=exe --wasm-export=sum=sum "
 if [ "$mode" = '--compile-only' ]; then
     exit 0
 fi
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    awk 'BEGIN { for (i = 0; i < 1024; ++i) printf "extern @f%d() -> i32;\n", i }'
+} > "$tmp/function-limit.o"
+reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
+    --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    awk 'BEGIN { for (i = 0; i < 4096; ++i) printf "extern global @g%d bss 4, 4;\n", i }'
+} > "$tmp/global-limit.o"
+reject 'too many linked WebAssembly data symbols' --target=wasm32-none --emit=exe \
+    --wasm-export=offset=offset "$tmp/global-limit.o" "$tmp/provider.o"
+static_data 7 1950 > "$tmp/oversize.c"
+reject 'WebAssembly object exceeds size limit' --target=wasm32-none --emit=obj "$tmp/oversize.c"
+reject 'WebAssembly output exceeds size limit' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/oversize.c"
 validator=${CCX_WASM_VALIDATOR:-$(command -v wasm-tools || command -v wasm-validate)}
 runner=${CCX_WASM_NODE:-node}
 version=$("$validator" --version)
