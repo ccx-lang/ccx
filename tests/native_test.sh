@@ -736,7 +736,8 @@ static int below(int value) {
     return value < 7;
 }
 
-static int unused(int value) {
+/* Publish this function so the suite can check a mutant that no test reaches. */
+export int unused(int value) {
     return value == 0;
 }
 
@@ -1430,7 +1431,8 @@ printf 'module tests.skips %s\ntest tests.skips\n' "$work/skips.ccx" > "$work/sk
 for scope in 'pair, function' 'stop, function' 'both, condition' 'ping, call, call_result' \
     'discard, call_result' 'reset, assignment' 'clear, assignment' 'next, constant_one'; do
     { cat "$work/skips.head"; printf '#test\n#mutate[%s]\n' "$scope"
-      printf 'void runs(void) { assert(pair(1).b == 1); assert(!both(1, 0)); ping(); discard(); reset(); assert(next(1) == 2); }\n'
+      printf 'void runs(void) { (void)sizeof &stop; assert(pair(1).b == 1); assert(!both(1, 0)); '
+      printf 'ping(); discard(); reset(); clear(); assert(next(1) == 2); }\n'
     } > "$work/skips.ccx"
     status=0
     result=$(run_tests "$work/skips.build" --mutate 2>&1) || status=$?
@@ -1527,7 +1529,10 @@ test tests.skips3
 MANIFEST
 for scope in 'switch_only, loop_jump' 'endless, loop_jump' 'endless_break, loop_jump' \
     'for_break, loop_jump' 'diagnostic, string'; do
-    { cat "$work/skips3.head"; printf '#test\n#mutate[%s]\nvoid runs(void) {}\n' "$scope"; } > "$work/skips3.ccx"
+    { cat "$work/skips3.head"; printf '#test\n#mutate[%s]\n' "$scope"
+      printf 'void runs(void) { (void)sizeof &switch_only; (void)sizeof &endless; '
+      printf '(void)sizeof &endless_break; (void)sizeof &for_break; (void)sizeof &diagnostic; }\n'
+    } > "$work/skips3.ccx"
     expect_run 2 "$work/skips3.build" --mutate
     expect_text "no candidates in the selected operator groups: "
     expect_text "${scope%%,*}"

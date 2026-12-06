@@ -1390,7 +1390,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     types::Digest digest;
     unsigned i;
     abi::digest_init(&digest);
-    digest_string(&digest, "ccx-module-2");
+    digest_string(&digest, "ccx-module-3");
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     digest_string(&digest, module->name);
@@ -1433,6 +1433,55 @@ static types::uint64_t cache_length(const unsigned char *bytes)
     return length;
 }
 
+/* The usage graph is private cache metadata, independent of the exported interface digest. */
+static int restore_usage(types::SourceUsage *usage, const unsigned char *data, types::size_t size)
+{
+    types::uint64_t definitions, references;
+    types::size_t definition_size, reference_size;
+    unsigned i;
+    if (size < 16)
+        return 0;
+    definitions = cache_length(data);
+    references = cache_length(data + 8);
+    size -= 16;
+    if (definitions > types::MAX_FUNCS + types::MAX_GLOBALS ||
+        definitions > size / sizeof *usage->definitions)
+        return 0;
+    definition_size = definitions * sizeof *usage->definitions;
+    size -= definition_size;
+    if (references > size / sizeof *usage->references || references > 4294967295UL)
+        return 0;
+    reference_size = references * sizeof *usage->references;
+    if (reference_size != size)
+        return 0;
+    if (definition_size) {
+        usage->definitions = abi::host_resize(0, definition_size);
+        abi::memcpy(usage->definitions, data + 16, definition_size);
+    }
+    if (reference_size) {
+        usage->references = abi::host_resize(0, reference_size);
+        abi::memcpy(usage->references, data + 16 + definition_size, reference_size);
+    }
+    for (i = 0; i < definitions; ++i)
+        if (usage->definitions[i].name[types::NAME_SIZE - 1])
+            break;
+    if (i == definitions) {
+        for (i = 0; i < references; ++i)
+            if (!usage->references[i].origin || usage->references[i].origin > definitions ||
+                usage->references[i].target[types::NAME_SIZE - 1])
+                break;
+        if (i == references) {
+            usage->definition_count = (unsigned)definitions;
+            usage->reference_count = (unsigned)references;
+            return 1;
+        }
+    }
+    abi::host_resize(usage->definitions, 0);
+    abi::host_resize(usage->references, 0);
+    abi::memset(usage, 0, sizeof *usage);
+    return 0;
+}
+
 static int matching_cache_format(types::ObjectFormat format, const unsigned char *bytes, types::uint64_t size)
 {
     if (!size)
@@ -1464,11 +1513,12 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
         types::size_t payload = size - CACHE_TRAILER;
         const unsigned char *trailer = bytes + payload;
         types::uint64_t object = cache_length(trailer), interface = cache_length(trailer + 8);
-        if (interface && object <= payload && payload - object == interface &&
+        if (interface && object <= payload && interface <= payload - object &&
             matching_cache_format(cache->format, bytes, object) &&
             !abi::memcmp(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE)) {
             digest_bytes(checksum, bytes, size - types::DIGEST_SIZE);
-            if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum)) {
+            if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum) &&
+                restore_usage(&unit->usage, bytes + object + interface, payload - object - interface)) {
                 unit->artifact = bytes;
                 unit->object_size = object;
                 unit->interface_data = bytes + object;
@@ -1486,9 +1536,12 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
                                 const types::ObjectImage *object)
 {
     types::size_t object_size = object ? object->size : 0;
-    types::size_t payload = object_size + unit->interface_size;
+    const types::SourceUsage *usage = &unit->usage;
+    types::size_t definition_size = usage->definition_count * sizeof *usage->definitions;
+    types::size_t reference_size = usage->reference_count * sizeof *usage->references;
+    types::size_t payload = object_size + unit->interface_size + 16 + definition_size + reference_size;
     types::size_t length = payload + CACHE_TRAILER;
-    unsigned char *bytes, *trailer;
+    unsigned char *bytes, *trailer, *graph;
     char *path;
     /* Do not publish a Wasm cache entry the reader cannot use. */
     if (cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE)
@@ -1499,6 +1552,13 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     if (object)
         abi::memcpy(bytes, object->bytes, object_size);
     abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
+    graph = bytes + object_size + unit->interface_size;
+    abi::put_le(graph, usage->definition_count, 8);
+    abi::put_le(graph + 8, usage->reference_count, 8);
+    if (definition_size)
+        abi::memcpy(graph + 16, usage->definitions, definition_size);
+    if (reference_size)
+        abi::memcpy(graph + 16 + definition_size, usage->references, reference_size);
     abi::put_le(trailer, object_size, 8);
     abi::put_le(trailer + 8, unit->interface_size, 8);
     abi::memcpy(trailer + 16, unit->interface_digest, types::DIGEST_SIZE);
@@ -1616,6 +1676,79 @@ static int test_matches(const char *name, const char *filter);
 static void check_mutation_scopes(const types::Module *ir, const types::ModuleOwnership *owners,
                                   types::SourceModule *const *modules, const types::TestSuite *suite);
 
+static int usage_selected(const Manifest *manifest, const types::SourceModule *unit,
+                          const types::SourceDefinition *definition)
+{
+    unsigned i;
+    if (definition->flags & types::DEF_ROOT)
+        return 1;
+    if (!(definition->flags & types::DEF_FUNCTION))
+        return 0;
+    if (manifest->entry && !abi::strcmp(manifest->entry, unit->name)) {
+        types::size_t prefix = sizeof "ccx.module." - 1 + abi::strlen(unit->name);
+        if (abi::strlen(definition->name) == prefix + sizeof ".main" - 1 &&
+            !abi::strcmp(definition->name + prefix, ".main"))
+            return 1;
+    }
+    if (manifest->elf.entry && !abi::strcmp(definition->name, manifest->elf.entry))
+        return 1;
+    for (i = 0; i < manifest->wasm_export_count; ++i) {
+        char symbol[types::NAME_SIZE];
+        const char *name = abi::wasm_export_name(symbol, &manifest->wasm_exports[i]);
+        if (!abi::strcmp(definition->name, name))
+            return 1;
+    }
+    return 0;
+}
+
+static void check_source_usage(const Manifest *manifest, const types::SourceModule *unit)
+{
+    const types::SourceUsage *usage = &unit->usage;
+    unsigned i, j;
+    unsigned *targets;
+    unsigned char *used;
+    int changed;
+    if (!usage->definition_count)
+        return;
+    used = abi::host_resize(0, usage->definition_count);
+    targets = abi::host_resize(0, usage->reference_count * sizeof *targets);
+    for (i = 0; i < usage->definition_count; ++i)
+        used[i] = usage_selected(manifest, unit, &usage->definitions[i]);
+    for (i = 0; i < usage->reference_count; ++i) {
+        const types::SourceReference *ref = &usage->references[i];
+        unsigned from = ref->origin - 1;
+        targets[i] = usage->definition_count;
+        for (j = 0; j < usage->definition_count; ++j)
+            if (!abi::strcmp(ref->target, usage->definitions[j].name) &&
+                (!(usage->definitions[from].flags & types::DEF_TEST) ||
+                 (usage->definitions[j].flags & types::DEF_TEST))) {
+                targets[i] = j;
+                break;
+            }
+    }
+    do {
+        changed = 0;
+        for (i = 0; i < usage->reference_count; ++i) {
+            unsigned target = targets[i];
+            if (target < usage->definition_count && !used[target] && used[usage->references[i].origin - 1]) {
+                used[target] = 1;
+                changed = 1;
+            }
+        }
+    } while (changed);
+    for (i = 0; i < usage->definition_count; ++i) {
+        const types::SourceDefinition *definition = &usage->definitions[i];
+        if (!used[i]) {
+            source::Location loc = {unit->test_source && (definition->flags & types::DEF_TEST)
+                                  ? unit->test_source->path : unit->path,
+                                  definition->line, definition->column};
+            abi::fail(loc, "unreferenced private definition", definition->name);
+        }
+    }
+    abi::host_resize(targets, 0);
+    abi::host_resize(used, 0);
+}
+
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ObjectImage *objects, types::BuildFormat format, const char *output,
                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
@@ -1682,6 +1815,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests ? &owners : 0, cache, format == types::BUILD_HOST_C,
                          coverage, tests);
+    for (i = 0; i < build.count; ++i)
+        check_source_usage(m, build.order[i]);
     if (tests) {
         for (i = 0; i < tests->count; ++i)
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
@@ -1731,6 +1866,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
         abi::host_resize(m->modules[i].host_edits, 0);
+        abi::host_resize(m->modules[i].usage.definitions, 0);
+        abi::host_resize(m->modules[i].usage.references, 0);
     }
     return object_count;
 }
@@ -1832,8 +1969,8 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
     if (wasm && (format == types::BUILD_HOST_C || profile || config.entry || config.test_count))
         abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support hosted build options", t->name);
-    if (config.wasm_export_count && (!wasm || format != types::BUILD_EXECUTABLE))
-        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly executable output", t->name);
+    if (config.wasm_export_count && !wasm)
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)

@@ -108,6 +108,8 @@ def record_layouts(clang, objcopy, compilers, report, env):
     if source.count(marker) != 1:
         raise GateError("record layout fixture needs one method insertion point")
     module_source = "module test.record_layout;\n\n" + source.replace("struct Record {", "export struct Record {")
+    module_source = module_source.replace("\nconst unsigned int record_layout[]",
+                                          "\nexport const unsigned int record_layout[]")
     caller = "\nexport int read(const struct Record *record) { return record->read_tag(); }\n"
     methods.write_text(module_source.replace(marker, "int read_tag(void) const;") +
                        "\nint Record::read_tag(void) const { return self->tag; }\n" + caller)

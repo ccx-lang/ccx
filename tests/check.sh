@@ -4,6 +4,7 @@ set -eu
 ccx=$1
 . tests/runner.sh
 sh tests/test_source.sh "$ccx"
+sh tests/source_usage.sh "$ccx"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 

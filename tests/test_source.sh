@@ -137,10 +137,11 @@ entry tests.attached
 MANIFEST
 compare_builds --target-file=targets/riscv64-linux-lp64.target --emit=host-c
 
+sed 's/^int main(/export int bare_answer(/' "$work/entry.ccx" > "$work/bare-entry.ccx"
 cat > "$work/base.build" <<MANIFEST
 module tests.attached $work/implementation.ccx
 module tests.payload $work/payload.ccx
-module tests.attached_entry $work/entry.ccx
+module tests.attached_entry $work/bare-entry.ccx
 link tests.attached_entry
 runtime none
 startup none
