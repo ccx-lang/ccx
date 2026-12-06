@@ -8,6 +8,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 sh tests/bare_elf.sh "$ccx"
 sh tests/wasm.sh "$ccx" --compile-only
+sh tests/test_release.sh "$ccx"
 
 # Compile modules in dependency order and link a legacy translation unit alongside them.
 printf 'int legacy_helper(void) { return 17; }\n' > "$tmp/legacy.c"
