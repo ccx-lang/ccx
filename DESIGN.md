@@ -126,11 +126,13 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 ### 裸机 ELF
 
-`riscv64-none-lp64` 使用 RV64IM 和 LP64，支持将 C、文本 IR、CCX 模块及兼容的外部 ELF 对象链接为固定地址镜像。裸机构建选择 `runtime none` 和 `startup none`，并通过 `entry-symbol` 指定一个全局文本函数。链接器用该符号的地址填写 `e_entry`，由调用者的入口负责建立栈并处理入口函数返回后的行为。编译可重定位对象时只需目标描述。[用法](LANGUAGE.md#裸机构建)
+`riscv64-none-lp64` 使用 RV64IM 和 LP64，支持将 C、文本 IR、CCX 模块及兼容的外部 ELF 对象链接为固定地址镜像。裸机构建选择 `runtime none`，并通过 `entry-symbol` 指定一个全局文本函数。链接器用该符号的地址填写 `e_entry`。选择 `startup none` 时，调用者提供入口代码并负责建立栈。编译可重定位对象时只需目标描述。[用法](LANGUAGE.md#裸机构建)
 
 布局文件的版本为 `memory 1;`，随后依次声明 `ram BASE SIZE;`、`text ADDR;`、`rodata ADDR;`、`data ADDR;`、`bss ADDR;` 和 `stack BASE SIZE;`。地址和大小支持十进制和十六进制。RAM 的结束地址最大为 `0xffffffff`。区域按声明顺序放置。各段首地址按 4 KiB 对齐并满足输入节对齐要求，栈上下界按目标 ABI 对齐。链接器校验实际大小、范围、顺序及重叠。
 
 非空段分别生成 RX、R、RW、RW 的 `PT_LOAD`。每段的物理地址与虚拟地址相同，文件偏移和段地址满足模对齐。BSS 的文件大小为零，栈在布局中预留。链接器生成绝对地址符号 `__bss_start`、`__bss_end` 和 `__stack_top`，可用于代码和静态指针重定位。布局只参与链接，改变布局时可重用缓存中的模块对象。裸机链接支持同目标下已有的 ELF 重定位范围。[测试布局](tests/targets/bare_elf.layout) · [ELF 程序头规范](https://gabi.xinuos.com/elf/07-pheader.html)
+
+`startup rv64.virt` 用现有编码器在文本段生成启动桩，并将 `entry-symbol` 绑定到启动桩。启动桩设置 `sp`，按字节清零 `[__bss_start, __bss_end)`，再按 LP64 调用约定调用全局 `void ccx_boot(void)`。它用同一套代码重定位解析栈、BSS 和调用目标。应用负责结束运行，`ccx_boot` 返回时启动桩原地停驻。布局选用 `virt` RAM 的前 1 MiB，测试运行时使用板级模块给出的串口和 SiFive Test 设备地址。[RV64 virt 布局](boards/riscv64-virt.layout) · [RV64 virt 设备](boards/riscv64-virt.ccx) · [QEMU virt 文档](https://www.qemu.org/docs/master/system/riscv/virt.html)
 
 Linux 静态可执行文件从 `0x10000` 装载。代码和只读数据组成文件偏移为 0 的只读段。可写段的文件偏移按 4 KiB 对齐，只含 BSS 时也从页边界开始。可写段的地址移到只读段之后的下一个 64 KiB 页，并与文件偏移保持 64 KiB 同余。两个 `PT_LOAD` 的 `p_align` 均为 `0x10000`，因此同一产物可在 4 KiB、16 KiB 和 64 KiB 页的内核上映射，代码页与可写页互不重叠，文件偏移和大小不随之增加。符号值、节地址、CCX 与外部对象的重定位均使用移位后的地址。该布局适用于三个 Linux 目标，不需要目标包参数。[程序头检查](tests/check.sh)
 
@@ -388,6 +390,8 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit.ccx)
 
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。`ccx test` 在超时或被中断时结束运行器所在的整个进程组。运行器若经 `docker run` 启动程序，应加 `--init`。否则程序是容器中的 1 号进程，不会因 `SIGTERM` 结束，客户端随后被 `SIGKILL` 结束时，挂起的测试会留在容器中，需用 `docker ps` 检查并清理。
+
+裸机启动门禁另需 `qemu-system-riscv64`。默认从 `PATH` 查找，也可通过 `QEMU_SYSTEM_RISCV64` 指定可执行文件。使用 `make check-rv64-virt` 单独运行。完整门禁的 `rv64-virt.log` 记录 QEMU 版本、装载参数、退出状态、超时和串口输出。ELF 与各场景的原始日志位于对应报告的 `rv64-virt/`。
 
 ```sh
 make quality

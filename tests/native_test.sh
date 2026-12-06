@@ -372,8 +372,9 @@ survivors() {
 }
 # Object validation already excludes an entry at the end of .text.
 result=$(run_tests tests/native/bare_elf.build --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
-expect_rows '^Baseline: 4 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 90% \(9 killed, 1 survived, 0 uncovered, 0 errors\)$'
+expect_rows '^Baseline: 5 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 91% \(11 killed, 1 survived, 0 uncovered, 0 errors\)$' \
+    ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
 [ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
 
 result=$(run_tests tests/native/data.build --mutate --min-mutation-score=94) || fail "data layout mutants"

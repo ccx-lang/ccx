@@ -2,7 +2,7 @@
 
 CCX 先将系统库导入迁出目标描述，再用同一套构建入口生成 RV64 裸机 ELF 和 `.wasm`。裸机首个验收环境是 QEMU 的 RV64 `virt`，WebAssembly 首个目标是无宿主导入的 Core 1.0 模块。实施顺序和完成状态见 [待办清单](TODO.md#平台库裸机与-webassembly)。
 
-当前的静态 Linux 自举程序通过 Linux 进程接口运行。CCX 已能为现有架构生成可重定位对象，内置 ELF 可执行路径仍由默认启动代码调用 `main`。`--emit=bin` 仅输出机器码字节。当前的指针类型大小固定为 8 字节。[Linux 自举](DESIGN.md#零依赖与自举) · [启动与原始代码输出](src/code.ccx#L1206) · [前端数据布局](src/c.ccx#L432)
+静态 Linux 自举程序通过 Linux 进程接口运行，默认入口调用 `main`。RV64 裸机 ELF 可使用项目提供的入口或 CCX 生成的 `virt` 启动桩。`--emit=bin` 输出机器码字节。当前的指针类型大小固定为 8 字节。[Linux 自举](DESIGN.md#零依赖与自举) · [裸机 ELF](DESIGN.md#裸机-elf) · [前端数据布局](src/c.ccx#L432)
 
 ## 配置边界
 
@@ -13,7 +13,7 @@ CCX 先将系统库导入迁出目标描述，再用同一套构建入口生成 
 | 构建清单 | 选择运行时、附加库、启动实现和入口，并引用板级内存布局。单文件命令沿用目标的默认配置。 |
 | 板级内存布局 | 声明可用内存区域、段所在区域及其对齐、权限与栈边界。选择不同板级布局时可继续复用同一 ISA 与 ABI。 |
 
-RV64 裸机清单拟增加四个配置项。源文件登记与模块依赖沿用 `module`、`source` 和 `link`。
+RV64 `virt` 清单使用以下配置。源文件登记与模块依赖沿用 `module`、`source` 和 `link`。
 
 ```text
 target targets/riscv64-none-lp64.target
@@ -72,7 +72,7 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 ### 裸机 ELF 链接验收记录
 
-`riscv64-none-lp64` 目标通过 `runtime none`、`startup none`、`entry-symbol` 和 `memory-layout` 生成静态 ELF。当前入口由调用者提供，板级启动代码和 QEMU 系统执行验收归第 3 阶段。[裸机构建](LANGUAGE.md#裸机构建) · [布局约定](DESIGN.md#裸机-elf)
+`riscv64-none-lp64` 目标通过 `runtime none`、`startup none`、`entry-symbol` 和 `memory-layout` 生成静态 ELF。该模式由调用者提供入口。板级启动代码和 QEMU 系统执行验收见第 3 阶段。[裸机构建](LANGUAGE.md#裸机构建) · [布局约定](DESIGN.md#裸机-elf)
 
 - `sh tests/bare_elf.sh ./ccx` 校验 C、IR 和构建清单入口，检查入口地址、程序头、段权限、BSS 和栈顶符号及修补后的指令和指针。负例覆盖入口错误、地址重叠和越界、对齐及重定位溢出。模块缓存回归确认调整布局后复用对象。
 - `sh tests/elf_interop.sh ./ccx` 额外检查外部 RV64 汇编入口对栈顶和 CCX 函数的重定位。与第 1 阶段编译器对比，三个 Linux 目标的 C 直接链接、对象生成、对象链接和模块构建产物逐字节相同。
@@ -117,6 +117,37 @@ cmp "$out/bare-2" "$out/bare-3"
 - 用 QEMU 系统模拟验证。约定通过通用装载器装入 ELF 并将首个 CPU 的 PC 指向 ELF 入口，在验收时记录 QEMU 版本、机器参数、装载方式和超时。QEMU 用于执行和验证，构建产物由 CCX 生成。[QEMU RV64 virt](https://www.qemu.org/docs/master/system/riscv/virt.html) · [QEMU 通用装载器](https://www.qemu.org/docs/master/system/generic-loader.html)
 
 **验收**。启动程序读取已初始化的全局数据，验证 BSS 为零，完成一次跨模块调用并通过串口输出约定结果。正常、错误和超时路径可在测试报告中区分。镜像的 ELF 结构检查与 QEMU 执行同时通过。多核、特权级切换、中断、虚拟内存和其他板卡按实际系统项目立项。
+
+### RV64 virt 启动验收记录
+
+QEMU 8.2.2 使用单核、32 MiB RAM 和 TCG。通用装载器把 ELF 装入 RAM，并将 CPU 0 的 PC 设为 ELF 入口。板级布局使用 RAM 的前 1 MiB。启动桩清零 BSS 并调用 CCX 模块的 `ccx_boot`。测试应用通过串口输出结果，并使用 SiFive Test 设备返回状态。[QEMU 通用装载器](https://www.qemu.org/docs/master/system/generic-loader.html) · [QEMU 设备映射](https://github.com/qemu/qemu/blob/v8.2.2/hw/riscv/virt.c) · [测试设备实现](https://github.com/qemu/qemu/blob/v8.2.2/hw/misc/sifive_test.c)
+
+```sh
+./ccx build tests/virt/boot.build -o build/rv64-virt.elf
+qemu-system-riscv64 -machine virt -accel tcg -cpu rv64 -smp 1 -m 32M \
+    -bios none -display none -monitor none -serial stdio \
+    -device loader,file=build/rv64-virt.elf,cpu-num=0
+make check-rv64-virt
+```
+
+| 场景 | 串口 | 结果 |
+| --- | --- | --- |
+| 读取初始化数据并跨模块调用 | `rv64 virt: ok` | 退出 0 |
+| 装载时预填充 13 字节非零 BSS | `rv64 virt: ok` | 启动桩清零 BSS，退出 0 |
+| 改动镜像中的初始化数据 | `rv64 virt: failed` | 退出 7 |
+| 空 BSS 且 `ccx_boot` 返回 | `rv64 virt: returned` | 停驻，3 秒超时 |
+
+普通场景的超时为 10 秒。五项原生测试还核对生成的启动指令和修补后的地址，检出 12 个变异体中的 11 个。[原生测试](tests/native/bare_elf.ccx) · [系统执行测试](tests/rv64_virt.py)
+
+使用 `6c8c7d6` 验收的各目标 Stage 3 作为种子，沿用 [第 2 阶段的三代重建命令](#裸机-elf-链接验收记录)。分别用 Stage 2 和 Stage 3 执行 `ccx build tests/virt/boot.build -o virt.elf`。五个宿主生成的镜像字节一致，SHA-256 为 `336c09a6d3f162436b268c7036a3202ab68ee188c43f237afd2566cbd91ddc95`。
+
+| 目标 | 重建种子 SHA-256 | Stage 2、3 SHA-256 |
+| --- | --- | --- |
+| Linux RV64 | `9d8d944c6247dac86d3e066350e18b447f4e4a469f0f41f21a10b9034c193c13` | `709355db593989d8a35b21a0a3b9e2647cb20e1480c571f73318b48e999e55eb` |
+| Linux AArch64 | `ace51bc3b759d9d066951bb1305b5791dd0988395bf3af186076accad46028c6` | `193d68c5ce828df60b577598bc16ed7f796a657e217cddadf3030f85b767ea06` |
+| Linux x86-64 | `c70d0b814ba49db6ca5d2ed9fd0232bab5856981aeb7679c8cc6ac54b4425cac` | `bdbd6429319b1582ee4da1a707348b9d2df7379eaee828a17aa68cc3c2c28515` |
+| macOS ARM64 | `ed1ab824558f21bbc528508233ca80a00936d6d2aea544fab223690f22c0d428` | `a5bd32187c24858c6d79ec9e89ac024a5365fb9d3eaac3cd2e979b36393174fc` |
+| macOS x86-64 | `1806f39066255633c7030c2654cba7870788c3abc80ebb354a16bb167e6f27b8` | `1e61fdf13ede1586662ed2ccf04cc3507165673c1887f3d0765ae5b069e05c15` |
 
 ## 4. 生成首个 WebAssembly 模块
 

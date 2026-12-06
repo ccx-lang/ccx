@@ -38,8 +38,10 @@ extern "C" int check_elf_options(const types::ElfOptions *options, const types::
     if (!bare)
         return 0;
     if (!options->runtime || abi::strcmp(options->runtime, "none") ||
-        !options->startup || abi::strcmp(options->startup, "none") || !options->entry || !options->layout)
-        abi::fail(loc, "bare ELF requires runtime none, startup none, entry-symbol and memory-layout", target->name);
+        !options->startup || !options->entry || !options->layout)
+        abi::fail(loc, "bare ELF requires runtime none, startup, entry-symbol and memory-layout", target->name);
+    if (abi::strcmp(options->startup, "none") && abi::strcmp(options->startup, "rv64.virt"))
+        abi::fail(loc, "unsupported bare ELF startup", options->startup);
     if (coverage)
         abi::fail(loc, "coverage requires a hosted executable", target->name);
     return 1;

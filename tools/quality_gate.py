@@ -948,6 +948,7 @@ def run(args, report):
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
     objcopy = executable("llvm-objcopy", args.llvm_bin)
+    qemu_system = executable(os.environ.get("QEMU_SYSTEM_RISCV64", "qemu-system-riscv64"))
     runner = rv_runner(args)
     cli = report / "ccx"
     unit = report / "unit"
@@ -971,6 +972,7 @@ def run(args, report):
     env["CCX_MACHO_CLANG"] = clang
     env["CCX_TEST_CLANG"] = clang
     env["CCX_COFF_READOBJ"] = executable("llvm-readobj", args.llvm_bin)
+    env["QEMU_SYSTEM_RISCV64"] = qemu_system
     if runner:
         env["QEMU_RISCV64"] = runner[0]
     if args.aarch64_runner:
@@ -990,6 +992,7 @@ def run(args, report):
           [*host_view, *flags], build_log)
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
+    command([sys.executable, "tests/rv64_virt.py", cli, report / "rv64-virt"], report / "rv64-virt.log", env)
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
     command(["sh", "tests/elf_interop.sh", cli], report / "elf-interop.log", env)
@@ -1012,6 +1015,7 @@ def run(args, report):
         candidate_output = report / "candidate-rv64"
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
+        command([sys.executable, "tests/rv64_virt.py", candidate, report / "candidate-virt"], log, env)
         command(["sh", "tests/macho.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
         command(["sh", "tests/elf_interop.sh", candidate], log, env)

@@ -128,12 +128,23 @@ reject() {
 reject 'missing bare ELF entry definition: missing' link --entry-symbol=missing --memory-layout="$layout" "$tmp/start.o"
 reject 'bare ELF entry must be a text function: initialized' link --entry-symbol=initialized --memory-layout="$layout" "$tmp/support.o"
 reject 'undefined linked symbol: read_value' link --entry-symbol=_start --memory-layout="$layout" "$tmp/start.o"
-reject 'bare ELF requires runtime none, startup none, entry-symbol and memory-layout' "$ccx" --target="$target" --emit=exe "$tmp/start.o"
+reject 'bare ELF requires runtime none, startup, entry-symbol and memory-layout' "$ccx" --target="$target" --emit=exe "$tmp/start.o"
 reject 'bare ELF options require an ELF target with platform none' "$ccx" --target=riscv64-linux-lp64 --emit=exe --runtime=none "$tmp/one.c"
 reject 'bare ELF options require executable output' "$ccx" --target="$target" --emit=obj --startup=none "$tmp/one.c"
 reject 'coverage requires a hosted executable' link --entry-symbol=_start --memory-layout="$layout" --coverage-map="$tmp/map" "$tmp/one.c"
 test ! -e "$tmp/map"
 reject 'empty or duplicate bare ELF option: runtime' link --runtime=none "$tmp/start.o"
+
+virt_link() {
+    "$ccx" --target="$target" --emit=exe --runtime=none --entry-symbol=_start \
+        --memory-layout=boards/riscv64-virt.layout "$@"
+}
+reject 'unsupported bare ELF startup: invalid' virt_link --startup=invalid "$tmp/support.o"
+reject 'rv64.virt startup requires a definition of ccx_boot' virt_link --startup=rv64.virt "$tmp/support.o"
+printf 'int ccx_boot(void) { return 0; }\n' > "$tmp/invalid-boot.c"
+reject 'rv64.virt startup requires void ccx_boot(void)' virt_link --startup=rv64.virt "$tmp/invalid-boot.c"
+printf 'void ccx_boot(void) {}\nvoid _start(void) {}\n' > "$tmp/duplicate-entry.c"
+reject 'duplicate linked symbol: _start' virt_link --startup=rv64.virt "$tmp/duplicate-entry.c"
 
 printf 'int _start(void) { return 1; } char __bss_start;\n' > "$tmp/reserved.c"
 reject 'symbol reserved by bare ELF layout: __bss_start' link --entry-symbol=_start --memory-layout="$layout" "$tmp/reserved.c"
@@ -181,3 +192,5 @@ for path, address in zip(sys.argv[1:3], (0x80000000, 0x80001000)):
     assert struct.unpack_from("<Q", data, 24) == (address,)
     assert struct.unpack_from("<H", data, 56) == (1,)
 PY
+
+python3 tests/rv64_virt.py "$ccx" "$tmp/virt" --compile-only

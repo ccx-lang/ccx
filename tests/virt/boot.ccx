@@ -1,0 +1,19 @@
+module tests.virt.boot;
+
+import tests.virt.runtime as board;
+import tests.virt.state as state;
+
+extern "C" char __stack_top;
+
+extern "C" void ccx_boot(void)
+{
+    volatile int local = 3;
+    unsigned long address = (unsigned long)&local, top = (unsigned long)&__stack_top;
+    if (address >= top || top - address > 0x10000 || state::check_startup(local) != 42) {
+        board::print("rv64 virt: failed\n");
+        board::finish(7);
+    } else {
+        board::print("rv64 virt: ok\n");
+        board::finish(0);
+    }
+}

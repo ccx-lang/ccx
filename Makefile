@@ -24,7 +24,7 @@ HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	04c7481dcb914028ac95e086691cb28d3a671728
 HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
-.PHONY: all check quality coverage-native clean clean-reports
+.PHONY: all check check-rv64-virt quality coverage-native clean clean-reports
 .PRECIOUS: build/%.c.deps.h
 all: ccx
 
@@ -78,6 +78,9 @@ check: ccx build/unit
 	sh tests/pe.sh ./ccx
 	sh tests/optimize.sh ./ccx
 	sh tests/native_test.sh ./ccx
+
+check-rv64-virt: ccx
+	$(PYTHON) tests/rv64_virt.py ./ccx build/rv64-virt
 
 quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)

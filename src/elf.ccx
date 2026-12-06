@@ -1468,18 +1468,39 @@ static void bare_layout(ElfPlacement *placement, const char *path, const types::
     abi::host_resize(source, 0);
 }
 
-static void bare_symbol(types::Module *module, const char *name, types::size_t address, source::Location loc)
+static unsigned bare_symbol(types::Module *module, const char *name, source::Location loc)
 {
     int id = abi::ir_global(module, name);
     types::Global *g;
     if (abi::ir_function(module, name) >= 0 || (id >= 0 && !module->globals[id].declared))
         abi::fail(loc, "symbol reserved by bare ELF layout", name);
     if (id < 0)
-        id = (int)register_global(module, name, loc, 0, 0, types::BSS, address, 0, 1, 1);
+        id = (int)register_global(module, name, loc, 0, 0, types::BSS, 0, 0, 1, 1);
     g = &module->globals[id];
     g->declared = 0;
     g->link_absolute = 1;
-    g->offset = address;
+    return (unsigned)id;
+}
+
+static void bare_virt_entry(const types::Target *target, types::Module *symbols, types::Code *code,
+                            const char *entry, unsigned stack, unsigned bss_start, unsigned bss_end, source::Location loc)
+{
+    int boot = external_function(symbols, "ccx_boot");
+    unsigned char sig[FN_TYPES] = {0};
+    types::size_t offset = code->size;
+    const types::Function *function;
+    if (target->machine != 243 || abi::strcmp(target->arch, "riscv64") || abi::strcmp(target->abi, "lp64"))
+        abi::fail(loc, "rv64.virt startup requires an RV64 LP64 target", target->name);
+    if (boot < 0 || symbols->functions[boot].declared)
+        abi::fail(loc, "rv64.virt startup requires a definition of ccx_boot", 0);
+    function = &symbols->functions[boot];
+    if (function->link_untyped || function->argc || function->result != types::VOID)
+        abi::fail(function->loc, "rv64.virt startup requires void ccx_boot(void)", 0);
+    if (abi::strlen(entry) >= types::NAME_SIZE)
+        abi::fail(loc, "bare ELF startup symbol is too long", entry);
+    abi::code_rv64_virt_start(code, target, loc, stack, bss_start, bss_end, (unsigned)boot);
+    sig[1] = types::VOID;
+    register_symbol(symbols, entry, loc, 0, 0, offset, code->size - offset, sig);
 }
 
 extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -1490,9 +1511,15 @@ extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Mod
     ElfPlacement placement = {0};
     types::size_t addresses[LINK_TEXT + 1] = {0};
     source::Location loc = {options->layout, 0, 0};
+    unsigned bss_start, bss_end, stack;
     int entry;
     link.text_align = target->text_align;
     link_images(target, symbols, code, &link, images, count);
+    bss_start = bare_symbol(symbols, "__bss_start", loc);
+    bss_end = bare_symbol(symbols, "__bss_end", loc);
+    stack = bare_symbol(symbols, "__stack_top", loc);
+    if (abi::strcmp(options->startup, "none"))
+        bare_virt_entry(target, symbols, code, options->entry, stack, bss_start, bss_end, loc);
     entry = external_function(symbols, options->entry);
     if (external_global(symbols, options->entry) >= 0)
         abi::fail(loc, "bare ELF entry must be a text function", options->entry);
@@ -1503,9 +1530,9 @@ extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Mod
     bare_layout(&placement, options->layout, target, code);
     placement.text_align = link.text_align;
     placement.entry = placement.text + symbols->functions[entry].offset;
-    bare_symbol(symbols, "__bss_start", placement.address[types::BSS], loc);
-    bare_symbol(symbols, "__bss_end", placement.address[types::BSS] + code->data[types::BSS].size, loc);
-    bare_symbol(symbols, "__stack_top", placement.stack_top, loc);
+    symbols->globals[bss_start].offset = placement.address[types::BSS];
+    symbols->globals[bss_end].offset = placement.address[types::BSS] + code->data[types::BSS].size;
+    symbols->globals[stack].offset = placement.stack_top;
     addresses[LINK_TEXT] = placement.text;
     abi::memcpy(addresses + 1, placement.address, sizeof placement.address);
     resolve_external_elf(&link, symbols, code, addresses);
