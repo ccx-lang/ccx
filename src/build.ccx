@@ -389,7 +389,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         if (!abi::strcmp(p->text, "#")) {
             types::Parser look = *p;
             abi::next(&look);
-            if (!abi::strcmp(look.text, "test"))
+            if (!abi::strcmp(look.text, "test") || !abi::strcmp(look.text, "mutate"))
                 break;
             enabled = import_config(p, target);
         }
@@ -1395,8 +1395,6 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     digest_string(&digest, module->name);
     digest_number(&digest, module == entry);
-    /* A test root accepts assert statements in every function and reserves the name. */
-    digest_number(&digest, module->test_root);
     digest_string(&digest, module->text);
     digest_number(&digest, module->import_count);
     for (i = 0; i < module->import_count; ++i) {
@@ -1648,11 +1646,13 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     }
     for (i = 0; i < m->test_count; ++i) {
         types::SourceModule *unit = m->find_module(m->tests[i]);
-        if (!unit || unit->test_root)
+        if (!unit || unit->test_module)
             abi::fail((source::Location){0}, "invalid or duplicate test root", m->tests[i]);
-        unit->test_root = 1;
-        if (tests)
+        unit->test_module = 1;
+        if (tests) {
+            unit->test_root = 1;
             unit->visit = -1;
+        }
     }
     for (i = 0; i < m->module_count; ++i) {
         types::SourceModule *unit = &m->modules[i];
@@ -1661,7 +1661,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             unit->test_root = 1;
             unit->visit = -1;
         }
-        if ((entry || m->link_count || tests || unit->test_root) && unit != entry && unit->visit != -1)
+        if ((entry || m->link_count || tests || unit->test_module) && unit != entry && unit->visit != -1)
             continue;
         at = root_count++;
         while (at && abi::strcmp(roots[at - 1]->name, unit->name) > 0) {

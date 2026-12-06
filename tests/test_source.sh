@@ -220,4 +220,42 @@ printf 'test tests.attached.peer\n' >> "$work/test.build"
 printf 'module tests.attached;\n#test\nvoid smoke(void) { assert(up((struct Input){1}) == 2); }\n' > "$work/test.ccx"
 reject_list 'module does not export identifier: down' "$work/payload.ccx:"
 
+syntax_error='test syntax requires a test root; use test-source or a separate test module'
+cat > "$work/production.build" <<MANIFEST
+module tests.attached $work/implementation.ccx
+entry tests.attached
+test tests.attached
+MANIFEST
+for directive in test mutate; do
+    case "$directive" in
+        test) printf 'module tests.attached;\n#test\nvoid misplaced(void) {}\n' ;;
+        mutate) printf 'module tests.attached;\n#mutate[absent]\n' ;;
+    esac > "$work/implementation.ccx"
+    for level in -O0 -O1; do
+        expect_error "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
+            --target-file="$test_target" "$level" --emit=obj -o "$work/rejected.o"
+        expect_error "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
+            --target-file="$test_target" "$level" -o "$work/rejected"
+    done
+    expect_error "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
+        --target-file="$test_target" --emit=host-c -o "$work/rejected.c"
+done
+
+printf 'module tests.attached;\n#test\nvoid misplaced(void) {}\n' > "$work/implementation.ccx"
+cat > "$work/dependency.build" <<MANIFEST
+module tests.attached $work/implementation.ccx
+module tests.attached.peer $work/payload.ccx
+test tests.attached.peer
+MANIFEST
+expect_error "$syntax_error" "$work/implementation.ccx:2:" test "$work/dependency.build" \
+    --target-file="$test_target" --list
+
+# A test registration does not reserve the identifier assert in an ordinary build.
+cat > "$work/implementation.ccx" <<'SOURCE'
+module tests.attached;
+static int assert(int value) { return value; }
+int main(void) { return assert(0); }
+SOURCE
+"$ccx" build "$work/production.build" --target-file="$test_target" -o "$work/ordinary-assert"
+
 exit "$different"
