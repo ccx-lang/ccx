@@ -12,14 +12,20 @@ module tests.attached;
 import target.layout as layout;
 
 typedef int Count;
+enum Mode { STANDARD };
+struct Item { int value; };
 struct Input { Count count; };
 
+impl Item {
+    int get(void) const { return self->value; }
+}
 static int up(struct Input item) { return item.count + 1; }
 int down(int n) { return n - 1; }
 
 export extern "C" int release_answer(void)
 {
-    return up((struct Input){down(42)});
+    struct Item item = {42};
+    return up((struct Input){down(item.get())});
 }
 SOURCE
 cat > "$work/payload.ccx" <<'SOURCE'
@@ -62,6 +68,41 @@ run() {
         "$ccx" test "$work/test.build" --target-file="$test_target" "$@"
     fi
 }
+
+expect_error() {
+    expected_status=$1
+    message=$2
+    location=$3
+    shift 3
+    status=0
+    result=$("$ccx" "$@" 2>&1) || status=$?
+    if [ "$status" -ne "$expected_status" ] || ! printf '%s\n' "$result" | grep -Fq "$message" ||
+        ! printf '%s\n' "$result" | grep -Fq "$location"; then
+        printf 'expected %s at %s (status %s), got %s\n%s\n' \
+            "$message" "$location" "$expected_status" "$status" "$result" >&2
+        exit 1
+    fi
+}
+
+reject_list() {
+    expect_error 2 "$1" "$2" test "$work/test.build" \
+        --target-file="${test_target:-targets/riscv64-linux-lp64.target}" --list
+}
+
+reject_declaration() {
+    printf 'module tests.attached;\n%s\n' "$1" > "$work/test.ccx"
+    reject_list "$2" "$work/test.ccx:2:"
+}
+
+reject_declaration 'typedef long Count;' 'test declaration shadows production name: Count'
+reject_declaration 'enum Other { STANDARD };' 'test declaration shadows production name: STANDARD'
+reject_declaration 'enum Mode { CUSTOM };' 'test declaration shadows production enum: Mode'
+reject_declaration 'struct Item { int replacement; };' 'test declaration shadows production structure: Item'
+reject_declaration 'impl Item { int other(void) { return 0; } }' \
+    'test file cannot add methods to a production structure: Item'
+reject_declaration 'int Item::get(void) const { return 0; }' \
+    'test file cannot define a production method: Item::get'
+cp "$work/test.original" "$work/test.ccx"
 
 if [ -n "$test_target" ]; then
     for optimization in -O0 -O1; do
@@ -152,30 +193,15 @@ for level in -O0 -O1; do
     compare_builds --target-file=targets/riscv64-none-lp64.target "$level"
 done
 
-expect_error() {
-    message=$1
-    location=$2
-    shift 2
-    status=0
-    result=$("$ccx" "$@" 2>&1) || status=$?
-    if [ "$status" -ne 2 ] || ! printf '%s\n' "$result" | grep -Fq "$message" ||
-        ! printf '%s\n' "$result" | grep -Fq "$location"; then
-        printf 'expected %s at %s (status 2), got %s\n%s\n' "$message" "$location" "$status" "$result" >&2
-        exit 1
-    fi
-}
-
-expect_error 'does not support test-source' "$work/test.build" build "$work/test.build" \
+expect_error 1 'does not support test-source' "$work/test.build" build "$work/test.build" \
     --target-file=targets/wasm32-none.target -o "$work/rejected.wasm"
+expect_error 2 'does not support test-source' "$work/test.build" test "$work/test.build" \
+    --target-file=targets/wasm32-none.target --list
 
 test_target=targets/riscv64-linux-lp64.target
 result=$(run --list)
 [ "$result" = "tests.attached::checks_private_types_and_static_functions_in_separate_test_files
 tests.attached::checks_unexported_function" ]
-
-reject_list() {
-    expect_error "$1" "$2" test "$work/test.build" --target-file="$test_target" --list
-}
 
 printf 'int leaks(void) { return answer(); }\n' >> "$work/implementation.ccx"
 reject_list 'unknown C identifier: answer' "$work/implementation.ccx:"
@@ -233,12 +259,12 @@ for directive in test mutate; do
         mutate) printf 'module tests.attached;\n#mutate[absent]\n' ;;
     esac > "$work/implementation.ccx"
     for level in -O0 -O1; do
-        expect_error "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
+        expect_error 1 "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
             --target-file="$test_target" "$level" --emit=obj -o "$work/rejected.o"
-        expect_error "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
+        expect_error 1 "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
             --target-file="$test_target" "$level" -o "$work/rejected"
     done
-    expect_error "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
+    expect_error 1 "$syntax_error" "$work/implementation.ccx:2:" build "$work/production.build" \
         --target-file="$test_target" --emit=host-c -o "$work/rejected.c"
 done
 
@@ -248,7 +274,7 @@ module tests.attached $work/implementation.ccx
 module tests.attached.peer $work/payload.ccx
 test tests.attached.peer
 MANIFEST
-expect_error "$syntax_error" "$work/implementation.ccx:2:" test "$work/dependency.build" \
+expect_error 2 "$syntax_error" "$work/implementation.ccx:2:" test "$work/dependency.build" \
     --target-file="$test_target" --list
 
 # A test registration does not reserve the identifier assert in an ordinary build.

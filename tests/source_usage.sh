@@ -19,11 +19,14 @@ expect_unused() {
     shift 2
     status=0
     result=$("$ccx" "$@" 2>&1) || status=$?
-    if [ "$status" -ne "$expected_status" ] ||
-        ! printf '%s\n' "$result" | grep -Fq "unreferenced private definition: ccx.module.tests.usage.$name"; then
+    if [ "$status" -ne "$expected_status" ] || ! has_unused "$name"; then
         printf 'expected an unused definition for %s, got status %s\n%s\n' "$name" "$status" "$result" >&2
         exit 1
     fi
+}
+
+has_unused() {
+    printf '%s\n' "$result" | grep -Eq "unreferenced private definition: $1\$"
 }
 
 cat > "$work/usage.ccx" <<'SOURCE'
@@ -46,6 +49,9 @@ mv "$work/data-test.ccx" "$work/test.ccx"
 expect_unused 1 tested_only build "$work/test.build" --emit=obj -o "$work/ordinary.o"
 expect_unused 2 tested_only test "$work/test.build" --list
 
+printf 'module tests.usage;\ntypedef char Buffer[sizeof tested_only];\n#test\nvoid sees_size(void) { assert(sizeof(Buffer) > 0); }\n' > "$work/test.ccx"
+expect_unused 2 tested_only test "$work/test.build" --list
+
 cat > "$work/usage.ccx" <<'SOURCE'
 module tests.usage;
 static int first(void);
@@ -54,6 +60,7 @@ static int first(void) { return second(); }
 int main(void) { return 0; }
 SOURCE
 expect_unused 1 second build "$work/build.ccx" --emit=host-c -o "$work/ordinary.c"
+has_unused first
 
 cat > "$work/usage.ccx" <<'SOURCE'
 module tests.usage;
@@ -61,12 +68,23 @@ struct Hidden { int value; };
 impl Hidden {
     int idle(void) const { return self->value; }
 }
-int main(void) { return 0; }
+static int lonely(void) { return 0; }
+int main(void) { static int counter; return 0; }
 SOURCE
-status=0
-result=$("$ccx" build "$work/build.ccx" --emit=obj -o "$work/ordinary.o" 2>&1) || status=$?
-[ "$status" -eq 1 ]
-printf '%s\n' "$result" | grep -Eq 'unreferenced private definition: __ccx_m_.*_idle$'
+expect_unused 1 Hidden::idle build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
+has_unused lonely
+has_unused counter
+
+cat > "$work/usage.ccx" <<'SOURCE'
+module tests.usage;
+static int twice(int value) { return value * 2; }
+int main(void) { return twice(0); }
+SOURCE
+printf 'module tests.usage;\n#test\nvoid passes(void) { assert(1); }\n' > "$work/test.ccx"
+sed '/^entry /d' "$work/test.build" > "$work/no-entry.build"
+expect_unused 2 main test "$work/no-entry.build" --list
+has_unused twice
+"$ccx" test "$work/test.build" --list
 
 printf 'static int separate(void) { return 1; }\nint main(void) { return 0; }\n' > "$work/ordinary.c"
 "$ccx" --target=riscv64-linux-lp64 --emit=obj "$work/ordinary.c" -o "$work/ordinary.o"
@@ -78,19 +96,34 @@ static int leaf = 7;
 static int *middle = &leaf;
 static int size_only;
 static int bound_only;
+static const int enum_table[] = {1, 2, 3};
+static const int typedef_table[] = {1, 2, 3};
+static const int member_table[] = {1, 2, 3};
+enum { N = sizeof enum_table / sizeof enum_table[0] };
+typedef char Buffer[sizeof typedef_table];
+struct Box { char data[sizeof member_table]; };
 export int (*callback)(void) = addressed;
 export int **root = &middle;
 export char bound[sizeof bound_only];
 int main(void) { return sizeof size_only + callback() - **root; }
 SOURCE
 "$ccx" build "$work/build.ccx" -o "$work/ordinary"
-printf 'module tests.usage;\n#test\nvoid passes(void) { assert(1); }\n' > "$work/test.ccx"
+cat > "$work/test.ccx" <<'SOURCE'
+module tests.usage;
+static int desc[3];
+typedef char TestBuffer[sizeof desc];
+#test
+void passes(void) { assert(sizeof(TestBuffer) == 12); }
+SOURCE
 "$ccx" test "$work/test.build" --list
 
 cat > "$work/usage.ccx" <<'SOURCE'
 module tests.usage;
-static int a(void) { return 1; }
-static int b(void) { return 2; }
+static const int table[] = {1, 2, 3};
+typedef char Buffer[sizeof table];
+static int leaf(void) { return sizeof(Buffer); }
+static int a(void) { return leaf(); }
+static int b(void) { static int counter = 2; return counter; }
 SOURCE
 cat > "$work/wasm.build" <<MANIFEST
 target targets/wasm32-none.target
@@ -106,4 +139,41 @@ grep -Fxq 'reused 1' "$work/warm.stats"
 cmp "$work/cold.wasm" "$work/warm.wasm"
 sed '/^wasm-export b /d' "$work/wasm.build" > "$work/one-export.build"
 expect_unused 1 b build "$work/one-export.build" --cache-dir="$work/cache" -o "$work/unselected.wasm"
+has_unused counter
 expect_unused 1 b build "$work/one-export.build" --emit=obj -o "$work/unselected.o"
+
+# Keep the checksum valid so the cache reader must validate the graph itself.
+for field in origin target; do
+    "${PYTHON:-python3}" - "$work/cache" "$field" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import struct
+import sys
+
+entry, = Path(sys.argv[1]).glob("*.o")
+data = bytearray(entry.read_bytes())
+digest_size = hashlib.sha256().digest_size
+trailer = len(data) - 16 - 3 * digest_size
+object_size, interface_size = struct.unpack_from("<QQ", data, trailer)
+graph = object_size + interface_size
+definitions, references = struct.unpack_from("<QQ", data, graph)
+assert references == 3
+# The graph ends with fixed-size reference records (origin followed by NAME_SIZE bytes).
+origin_size, name_size = 4, 80
+edge = trailer - references * (origin_size + name_size)
+if sys.argv[2] == "origin":
+    struct.pack_into("<I", data, edge, definitions + 1)
+else:
+    data[edge + origin_size + name_size - 1] = ord("x")
+data[-digest_size:] = hashlib.sha256(data[:-digest_size]).digest()
+entry.write_bytes(data)
+PYTHON
+    "$ccx" build "$work/wasm.build" --cache-dir="$work/cache" --stats="$work/rebuilt.stats" -o "$work/rebuilt.wasm"
+    if ! grep -Fxq 'reused 0' "$work/rebuilt.stats"; then
+        printf 'accepted cached reference with invalid %s\n' "$field" >&2
+        exit 1
+    fi
+    cmp "$work/cold.wasm" "$work/rebuilt.wasm"
+done
+"$ccx" build "$work/wasm.build" --cache-dir="$work/cache" --stats="$work/repaired.stats" -o "$work/repaired.wasm"
+grep -Fxq 'reused 1' "$work/repaired.stats"

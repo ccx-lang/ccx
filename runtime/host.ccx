@@ -51,9 +51,8 @@ extern "C" void host_failure_status(int status)
     failure_status = status;
 }
 
-_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
+extern "C" void host_diagnostic(Location loc, const char *message, const char *detail)
 {
-    host_kill_test_groups();
     if (loc.path) {
         diagnostic(loc.path);
         if (loc.line) {
@@ -72,6 +71,12 @@ _Noreturn extern "C" void fail(Location loc, const char *message, const char *de
         diagnostic(detail);
     }
     diagnostic("\n");
+}
+
+_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
+{
+    host_kill_test_groups();
+    host_diagnostic(loc, message, detail);
     exit(failure_status);
 }
 

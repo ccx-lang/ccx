@@ -1390,7 +1390,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     types::Digest digest;
     unsigned i;
     abi::digest_init(&digest);
-    digest_string(&digest, "ccx-module-3");
+    digest_string(&digest, "ccx-module-4");
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     digest_string(&digest, module->name);
@@ -1463,11 +1463,13 @@ static int restore_usage(types::SourceUsage *usage, const unsigned char *data, t
         abi::memcpy(usage->references, data + 16 + definition_size, reference_size);
     }
     for (i = 0; i < definitions; ++i)
-        if (usage->definitions[i].name[types::NAME_SIZE - 1])
+        if (usage->definitions[i].name[types::NAME_SIZE - 1] ||
+            usage->definitions[i].local_name[types::NAME_SIZE - 1])
             break;
     if (i == definitions) {
+        /* Cached builds have no test sources and cannot contain test-only origins. */
         for (i = 0; i < references; ++i)
-            if (!usage->references[i].origin || usage->references[i].origin > definitions ||
+            if (usage->references[i].origin > definitions ||
                 usage->references[i].target[types::NAME_SIZE - 1])
                 break;
         if (i == references) {
@@ -1673,6 +1675,7 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
 }
 
 static int test_matches(const char *name, const char *filter);
+static void source_name(char out[types::NAME_SIZE + 2], const char *symbol);
 static void check_mutation_scopes(const types::Module *ir, const types::ModuleOwnership *owners,
                                   types::SourceModule *const *modules, const types::TestSuite *suite);
 
@@ -1690,8 +1693,6 @@ static int usage_selected(const Manifest *manifest, const types::SourceModule *u
             !abi::strcmp(definition->name + prefix, ".main"))
             return 1;
     }
-    if (manifest->elf.entry && !abi::strcmp(definition->name, manifest->elf.entry))
-        return 1;
     for (i = 0; i < manifest->wasm_export_count; ++i) {
         char symbol[types::NAME_SIZE];
         const char *name = abi::wasm_export_name(symbol, &manifest->wasm_exports[i]);
@@ -1701,27 +1702,41 @@ static int usage_selected(const Manifest *manifest, const types::SourceModule *u
     return 0;
 }
 
-static void check_source_usage(const Manifest *manifest, const types::SourceModule *unit)
+static const char *usage_name(char out[types::NAME_SIZE + 2], const types::SourceDefinition *definition)
+{
+    const char *name = definition->name, *dot;
+    if (definition->local_name[0])
+        return definition->local_name;
+    if (!abi::strncmp(name, "__ccx_m_", 8)) {
+        source_name(out, name);
+        name = out;
+    }
+    dot = abi::strrchr(name, '.');
+    return dot ? dot + 1 : name;
+}
+
+static int check_source_usage(const Manifest *manifest, const types::SourceModule *unit)
 {
     const types::SourceUsage *usage = &unit->usage;
     unsigned i, j;
     unsigned *targets;
     unsigned char *used;
-    int changed;
+    int changed, rejected = 0;
     if (!usage->definition_count)
-        return;
+        return 0;
     used = abi::host_resize(0, usage->definition_count);
     targets = abi::host_resize(0, usage->reference_count * sizeof *targets);
     for (i = 0; i < usage->definition_count; ++i)
         used[i] = usage_selected(manifest, unit, &usage->definitions[i]);
     for (i = 0; i < usage->reference_count; ++i) {
         const types::SourceReference *ref = &usage->references[i];
-        unsigned from = ref->origin - 1;
+        unsigned origin = ref->origin;
+        int test_reference = origin == types::TEST_DECLARATION_ORIGIN ||
+                             (origin && (usage->definitions[origin - 1].flags & types::DEF_TEST));
         targets[i] = usage->definition_count;
         for (j = 0; j < usage->definition_count; ++j)
             if (!abi::strcmp(ref->target, usage->definitions[j].name) &&
-                (!(usage->definitions[from].flags & types::DEF_TEST) ||
-                 (usage->definitions[j].flags & types::DEF_TEST))) {
+                (!test_reference || (usage->definitions[j].flags & types::DEF_TEST))) {
                 targets[i] = j;
                 break;
             }
@@ -1730,7 +1745,9 @@ static void check_source_usage(const Manifest *manifest, const types::SourceModu
         changed = 0;
         for (i = 0; i < usage->reference_count; ++i) {
             unsigned target = targets[i];
-            if (target < usage->definition_count && !used[target] && used[usage->references[i].origin - 1]) {
+            unsigned origin = usage->references[i].origin;
+            if (target < usage->definition_count && !used[target] &&
+                (!origin || origin == types::TEST_DECLARATION_ORIGIN || used[origin - 1])) {
                 used[target] = 1;
                 changed = 1;
             }
@@ -1739,14 +1756,17 @@ static void check_source_usage(const Manifest *manifest, const types::SourceModu
     for (i = 0; i < usage->definition_count; ++i) {
         const types::SourceDefinition *definition = &usage->definitions[i];
         if (!used[i]) {
+            char name[types::NAME_SIZE + 2];
             source::Location loc = {unit->test_source && (definition->flags & types::DEF_TEST)
                                   ? unit->test_source->path : unit->path,
                                   definition->line, definition->column};
-            abi::fail(loc, "unreferenced private definition", definition->name);
+            abi::host_diagnostic(loc, "unreferenced private definition", usage_name(name, definition));
+            rejected = 1;
         }
     }
     abi::host_resize(targets, 0);
     abi::host_resize(used, 0);
+    return rejected;
 }
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
@@ -1815,8 +1835,13 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests ? &owners : 0, cache, format == types::BUILD_HOST_C,
                          coverage, tests);
-    for (i = 0; i < build.count; ++i)
-        check_source_usage(m, build.order[i]);
+    {
+        int rejected = 0;
+        for (i = 0; i < build.count; ++i)
+            rejected |= check_source_usage(m, build.order[i]);
+        if (rejected)
+            abi::fail((source::Location){0}, "private definition check failed", 0);
+    }
     if (tests) {
         for (i = 0; i < tests->count; ++i)
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
@@ -1915,10 +1940,8 @@ static void prepare_build_outputs(const Manifest *config, const char *manifest, 
 
 static void check_test_source_target(const Manifest *config, const types::Target *target, const char *manifest)
 {
-    if (config->test_source_count && target->format == types::OBJECT_WASM) {
-        abi::host_failure_status(2);
+    if (config->test_source_count && target->format == types::OBJECT_WASM)
         abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support test-source", target->name);
-    }
 }
 
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
