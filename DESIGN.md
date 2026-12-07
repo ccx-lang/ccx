@@ -277,7 +277,7 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
   --target x86-64-macos-lp64
 ```
 
-自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行 C、文本 IR 和模块示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
+自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行 C、文本 IR 和模块示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。原生单元测试的目标和范围取自 `CCX_NATIVE_TARGET` 与 `CCX_NATIVE_SCOPE`，CI 的设置见 [CI 测试矩阵](tests/CI.md)。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
 
 ## 编译与验收
 
@@ -448,13 +448,13 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 ### GitHub 合并门禁
 
-贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**macOS check** 和 **Bootstrap** 下的五个任务通过。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
+贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**macOS check**、**Windows x64 PE execution** 和 **Bootstrap** 下的检查通过。**Bootstrap / Compare outputs** 要求全部自举任务成功，包括不单独设为必需检查的 Intel 任务和 RV64 原生单测任务。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
 
 Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](tests/CI.md)
 
-Bootstrap 调用可复用的自举工作流，五个目标并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)x86-64 和 AArch64 在同架构的 Ubuntu 上运行，由 Stage 3 执行原生单测。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此改由宿主版生成 RV64 测试程序并经 QEMU 执行，宿主版对自举清单的输出已与 Stage 2 逐字节比较。macOS 任务为两种架构分别生成种子，运行 macOS 自举验证工具。各代摘要写入运行概要，`bootstrap.log` 和进程追踪作为产物上传。
+Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及分别在 Intel runner 和 Rosetta 上运行的 x86-64 macOS 目标各自从种子三代重建，RV64 原生单测在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)每个自举任务用 [输出语料工具](tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组 C 源码、文本 IR 和模块示例，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Intel 任务运行完整原生单测，Rosetta 任务运行基线范围，`macos-15-intel` 退役后由 Rosetta 任务接替，见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
 
-CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行全部五个自举任务。[自举工作流](.github/workflows/bootstrap.yml) · [逐提交自举](.github/workflows/bootstrap-commits.yml)
+CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行完整的 Bootstrap 工作流。[自举工作流](.github/workflows/bootstrap.yml) · [逐提交自举](.github/workflows/bootstrap-commits.yml)
 
 ```sh
 gh workflow run bootstrap-commits.yml -f head=BRANCH

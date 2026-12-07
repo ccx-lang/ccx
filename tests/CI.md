@@ -17,7 +17,7 @@
 
 每个编译器二进制都为全部目标交叉生成产物。编译器回归核对这些产物是否正确，输出一致检查证明各平台生成的字节相同。因此产物正确性只需核对一处，执行交给对应的目标平台。自举任务中只用于生成种子和语料基准的宿主版，由输出一致检查覆盖。
 
-GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役。届时删除 Intel 自举任务，并把 Rosetta 自举任务的原生单测改为完整范围，x86-64 Mach-O 的完整原生单测随之移到 Rosetta 上。Rosetta 任务平时运行自举、回归脚本和原生单测基线，与退役后的配置只差变异测试。
+GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役。Bootstrap 的计划任务比较当天的 UTC 日期与 `INTEL_UNTIL`。到期后，计划任务不再安排 Intel 任务，并把 Rosetta 任务的原生单测改为完整范围，使 x86-64 Mach-O 的完整原生单测转到 Rosetta 上运行，同时在运行概要中给出警告。Intel 任务在启动前就被跳过，因此标签下线后不会一直排队。GitHub 公布停用演练日期后，把 `INTEL_UNTIL` 提前到第一次演练之前。到期后删除 Intel 任务的配置。Rosetta 任务平时运行自举、回归脚本和原生单测基线，与退役后的配置只差变异测试。
 
 新增或调整检查时遵循以下规则：
 
@@ -36,10 +36,14 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序 |
 | macOS check | CI | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`、`native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`，退出状态须为 42 | 10 分钟 | 无 |
-| Bootstrap / Linux x86-64-linux-lp64 | Bootstrap | `ubuntu-24.04` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_linux.py`](../tools/bootstrap_linux.py) 在空 `PATH` 和 `strace` 下三代重建，只允许各代编译器运行。产物须为静态 ELF。Stage 2 与 Stage 3、种子逐字节一致。两代分别运行 C、文本 IR、模块示例和错误输入诊断，以及 `bare_elf.sh`、`wasm.sh --compile-only` 和 `virt` 构建，两代的 `virt.elf` 与 `memory.wasm` 一致。随后 Stage 3 运行 `native_test.sh` | 30 分钟 | `bootstrap-TARGET-SHA`：`bootstrap.log`、进程追踪、变异日志 |
-| Bootstrap / Linux aarch64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 原生运行 | 同 x86-64 | 30 分钟 | 同 x86-64 |
-| Bootstrap / Linux riscv64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 各代编译器经 binfmt_misc 注册的 QEMU 运行 | 自举检查同 x86-64。宿主版驱动 `native_test.sh`，测试程序经 QEMU 运行 | 60 分钟 | 同 x86-64 |
-| Bootstrap / macOS aarch64-macos-lp64 | Bootstrap | `macos-15` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_macos.py`](../tools/bootstrap_macos.py) 用 kqueue 追踪三代重建，编译器不得创建或执行其他进程。检查 Mach-O 的 CPU 类型。Stage 2 与 Stage 3 逐字节一致。两代分别检查依赖仅有 `libSystem`、通过 `codesign --verify`，并运行 C、文本 IR、模块示例和错误输入诊断。Stage 3 运行 `make check` 中除 `build/unit` 外的全部脚本 | 45 分钟 | `bootstrap-TARGET-SHA`：`bootstrap.log`、变异日志 |
-| Bootstrap / macOS x86-64-macos-lp64 | Bootstrap | `macos-15` | 经 Rosetta 运行，工具先验证 Rosetta 转译 | 同 aarch64 | 45 分钟 | 同 aarch64 |
+| Bootstrap / Plan macOS runners | Bootstrap | `ubuntu-24.04` | 无 | 按 `INTEL_UNTIL` 生成 macOS 任务矩阵和应有的语料列表，见上文 | 5 分钟 | 无 |
+| Bootstrap / Linux x86-64-linux-lp64 | Bootstrap | `ubuntu-24.04` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_linux.py`](../tools/bootstrap_linux.py) 在空 `PATH` 和 `strace` 下三代重建，只允许各代编译器运行。产物须为静态 ELF。Stage 2 与 Stage 3、种子逐字节一致。两代分别运行 C、文本 IR、模块示例和错误输入诊断，以及 `bare_elf.sh`、`wasm.sh --compile-only` 和 `virt` 构建，两代的 `virt.elf` 与 `memory.wasm` 一致。[`output_corpus.py`](../tools/output_corpus.py) 要求宿主版与 Stage 3 的输出语料逐字节一致。随后 Stage 3 以完整范围运行 `native_test.sh` | 30 分钟 | `corpus-ID-SHA`：语料清单与 Stage 3 摘要。`bootstrap-ID-SHA`：`bootstrap.log`、进程追踪、语料清单、变异日志 |
+| Bootstrap / Linux aarch64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 原生运行 | 同 x86-64，Stage 3 以基线范围运行 `native_test.sh` | 30 分钟 | 同 x86-64 |
+| Bootstrap / Linux riscv64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 各代编译器经 binfmt_misc 注册的 QEMU 运行 | 自举检查和输出语料同 x86-64，不运行原生单测 | 45 分钟 | 同 x86-64 |
+| Bootstrap / Linux riscv64-linux-lp64 native tests | Bootstrap | `ubuntu-24.04-arm` | 测试程序经 QEMU 用户态运行 | 宿主版以完整范围驱动 `native_test.sh`，与 RV64 自举并行 | 45 分钟 | `bootstrap-ID-SHA`：变异日志 |
+| Bootstrap / macOS aarch64-macos-lp64 | Bootstrap | `macos-15` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_macos.py`](../tools/bootstrap_macos.py) 用 kqueue 追踪三代重建，编译器不得创建或执行其他进程。检查 Mach-O 的 CPU 类型。Stage 2 与 Stage 3 逐字节一致。两代分别检查依赖仅有 `libSystem`、通过 `codesign --verify`，并运行 C、文本 IR、模块示例和错误输入诊断。Stage 3 运行 `make check` 中除 `build/unit` 外的全部脚本，其中 `native_test.sh` 为基线范围。宿主版与 Stage 3 的输出语料逐字节一致 | 45 分钟 | `corpus-ID-SHA`：同 Linux。`bootstrap-ID-SHA`：`bootstrap.log`、语料清单、变异日志 |
+| Bootstrap / macOS x86-64-macos-lp64 | Bootstrap | `macos-15` | 经 Rosetta 运行，工具先验证 Rosetta 转译 | 同 aarch64。`native_test.sh` 测试 x86-64 Mach-O 目标，Intel 任务退役前为基线范围，之后为完整范围 | 45 分钟 | 同 aarch64 |
+| Bootstrap / macOS x86-64-macos-lp64 Intel | Bootstrap | `macos-15-intel` | x86-64 原生运行。要求 `macos-x86_64 clang` 运行器 | 同 aarch64，`native_test.sh` 为完整范围。由 Compare outputs 要求通过，本身不是必需检查。`INTEL_UNTIL` 之后不再运行 | 45 分钟 | 同 aarch64 |
+| Bootstrap / Compare outputs | Bootstrap | `ubuntu-24.04` | 无 | 要求以上全部任务成功。下载各自举任务的语料，要求清单完全相同，且每个任务的 Stage 3 摘要等于清单中该目标编译器的摘要 | 10 分钟 | 无 |
 
-每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。
+每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。Ruleset 要求除 Plan macOS runners、Linux riscv64-linux-lp64 native tests 和 Intel 任务外的全部检查，这三项由 Compare outputs 要求通过。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。
