@@ -15,11 +15,14 @@ from output_corpus import (COMPILERS, MANIFEST, STAGE, TARGETS, aggregate, compa
                            entries, generate, job, read_manifest, run_entry)
 
 # Writes its first argument to the output and names the output on standard error. An input named
-# tests/fail.c makes it fail without output.
+# tests/fail.c makes it fail without output, tests/crash.c ends it by SIGTERM and tests/usage.c makes
+# it exit with status 2.
 FAKE_COMPILER = """#!/bin/sh
 for output do :; done
 case " $* " in
     *" tests/fail.c "*) echo "tests/fail.c:1:1: rejected" >&2; exit 1 ;;
+    *" tests/crash.c "*) kill -TERM $$ ;;
+    *" tests/usage.c "*) exit 2 ;;
 esac
 printf '%s\\n' "$1" > "$output"
 echo "wrote $output" >&2
@@ -72,6 +75,28 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(diagnostic, output_corpus.digest(b"wrote $CORPUS/out/a/b.o\n"))
         line = run_entry(self.compiler, corpus, "c.o", ["tests/fail.c"])
         self.assertEqual(line.split()[0::2], ["-", "1"])
+        self.assertEqual(run_entry(self.compiler, corpus, "d.o", ["tests/crash.c"]).split()[2], "signal-15")
+        self.assertEqual(run_entry(self.compiler, corpus, "e.o", ["tests/usage.c"]).split()[2], "2")
+
+    def use_entries(self, listed):
+        original = output_corpus.entries
+        output_corpus.entries = lambda: listed
+        self.addCleanup(setattr, output_corpus, "entries", original)
+
+    def test_rejects_signals_and_other_statuses_even_when_compilers_agree(self):
+        for source in ("tests/crash.c", "tests/usage.c"):
+            with self.subTest(source=source):
+                self.use_entries([("x.o", ["tests/compile.c"]), ("y.o", [source])])
+                out = io.StringIO()
+                directory = self.work / Path(source).stem
+                self.assertFalse(job(self.compiler, self.compiler, "x86-64-linux-lp64", directory, out))
+                self.assertFalse((directory / "upload").exists())
+                self.assertIn(" failed: ", out.getvalue())
+                self.assertIn(" y.o\n", out.getvalue())
+                # Equal manifests of two crashed runs still fail the comparison.
+                out = io.StringIO()
+                self.assertFalse(compare(directory / "host", directory / "stage3", out))
+                self.assertIn("abnormal end: ", out.getvalue())
 
     def test_directories_with_equal_outputs_compare_equal(self):
         listed = [("x.o", ["tests/compile.c"]), ("y.o", ["tests/fail.c"])]
@@ -161,6 +186,15 @@ class AggregateTest(unittest.TestCase):
         passed, output = self.check("first", "second")
         self.assertFalse(passed)
         self.assertIn("first and second differ:", output)
+
+    def test_rejects_a_command_that_ended_abnormally(self):
+        self.manifest += f"- - signal-11 b.o\n"
+        self.job("first")
+        self.job("second")
+        passed, output = self.check("first", "second")
+        self.assertFalse(passed)
+        self.assertIn("first: abnormal end: - - signal-11 b.o", output)
+        self.assertIn("second: abnormal end: - - signal-11 b.o", output)
 
     def test_rejects_an_unexpected_corpus(self):
         self.job("first")

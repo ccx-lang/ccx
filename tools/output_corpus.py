@@ -35,6 +35,9 @@ COMPILERS = (("riscv64-linux-lp64", "bootstrap.ccx"), ("aarch64-linux-lp64", "bo
              ("x86-64-linux-lp64", "bootstrap.ccx"), ("aarch64-macos-lp64", "bootstrap-macos.ccx"),
              ("x86-64-macos-lp64", "bootstrap-macos.ccx"))
 TIMEOUT = 1800
+# A corpus command ends with status 0, or with 1 after a diagnostic. A signal, another status or a
+# timeout means that the compiler failed, even when every compiler fails alike.
+NORMAL_STATUSES = frozenset(("0", "1"))
 
 
 def compiler_entry(target):
@@ -75,7 +78,7 @@ def run_entry(compiler, directory, name, arguments):
     try:
         result = subprocess.run([str(compiler), *arguments, "-o", str(output)], cwd=ROOT,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
-        status = result.returncode
+        status = result.returncode if result.returncode >= 0 else f"signal-{-result.returncode}"
         diagnostic = result.stdout + result.stderr
     except subprocess.TimeoutExpired:
         status = "timeout"
@@ -87,7 +90,8 @@ def run_entry(compiler, directory, name, arguments):
     return f"{produced} {digest(diagnostic) if diagnostic else '-'} {status} {name}\n"
 
 
-def generate(compiler, directory, jobs=None):
+def generate(compiler, directory, jobs=None, out=sys.stdout):
+    """Write the corpus of COMPILER to DIRECTORY. Return whether every command ended normally."""
     directory = Path(directory).resolve()
     if directory.exists():
         raise SystemExit(f"output_corpus.py: {directory} already exists")
@@ -98,7 +102,11 @@ def generate(compiler, directory, jobs=None):
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 1) as pool:
         lines = pool.map(lambda entry: run_entry(compiler, directory, *entry), listed)
         (directory / MANIFEST).write_text("".join(lines))
-    print(f"{compiler}: {len(listed)} corpus entries in {time.monotonic() - start:.0f} s", flush=True)
+    print(f"{compiler}: {len(listed)} corpus entries in {time.monotonic() - start:.0f} s", file=out, flush=True)
+    failed = failures(read_manifest(directory / MANIFEST))
+    for line in failed:
+        print(f"{compiler} failed: {line}", file=out)
+    return not failed
 
 
 def read_manifest(path):
@@ -109,6 +117,11 @@ def read_manifest(path):
     return result
 
 
+def failures(manifest):
+    """Return the manifest lines of the commands that did not end with a normal status."""
+    return [line for line in manifest.values() if line.split(" ", 3)[2] not in NORMAL_STATUSES]
+
+
 def differences(first, second):
     """Describe the entries in which two manifests differ, in the order of the first one."""
     names = [*first, *(name for name in second if name not in first)]
@@ -117,8 +130,15 @@ def differences(first, second):
 
 
 def compare(first, second, out=sys.stdout):
-    """Compare the manifests of two corpus directories and show the diagnostics that differ."""
-    found = differences(read_manifest(Path(first) / MANIFEST), read_manifest(Path(second) / MANIFEST))
+    """Compare the manifests of two corpus directories and show the diagnostics that differ.
+
+    Entries whose command did not end normally fail the comparison even when they are equal."""
+    manifests = [read_manifest(Path(directory) / MANIFEST) for directory in (first, second)]
+    failed = [f"{directory}: {line}" for directory, manifest in zip((first, second), manifests)
+              for line in failures(manifest)]
+    for line in failed:
+        print(f"abnormal end: {line}", file=out)
+    found = differences(*manifests)
     for difference in found:
         print(difference, file=out)
         name = difference.split("\n", 1)[0].split(" ", 3)[-1]
@@ -128,15 +148,15 @@ def compare(first, second, out=sys.stdout):
                 print(f"  {directory}: {diagnostic.read_text(errors='replace').strip()}", file=out)
     if found:
         print(f"{len(found)} corpus entries differ between {first} and {second}", file=out)
-    return not found
+    return not found and not failed
 
 
 def job(host, stage, target, directory, out=sys.stdout):
     """Compare the corpora of the host build and Stage 3, and collect what the job uploads."""
     directory = Path(directory)
-    generate(host, directory / "host")
-    generate(stage, directory / "stage3")
-    if not compare(directory / "host", directory / "stage3", out):
+    host_normal = generate(host, directory / "host", out=out)
+    stage_normal = generate(stage, directory / "stage3", out=out)
+    if not (host_normal and stage_normal) or not compare(directory / "host", directory / "stage3", out):
         return False
     upload = directory / "upload"
     upload.mkdir()
@@ -160,6 +180,8 @@ def aggregate(directory, ids, out=sys.stdout):
         except (OSError, ValueError, IndexError) as error:
             problems.append(f"{job}: no corpus or stage digest ({error})")
             continue
+        for line in failures(manifests[job]):
+            problems.append(f"{job}: abnormal end: {line}")
         line = manifests[job].get(compiler_entry(target), "")
         if line.split(" ", 1)[0] != stage:
             problems.append(f"{job}: Stage 3 {stage} differs from the corpus compiler for {target}: {line}")
@@ -198,8 +220,7 @@ def main(argv=None):
     command.add_argument("ids", nargs="+")
     args = parser.parse_args(argv)
     if args.command == "generate":
-        generate(args.compiler, args.directory, args.jobs)
-        return 0
+        return 0 if generate(args.compiler, args.directory, args.jobs) else 1
     if args.command == "compare":
         return 0 if compare(args.first, args.second) else 1
     if args.command == "job":
