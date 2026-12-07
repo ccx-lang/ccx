@@ -192,7 +192,7 @@ Windows 原生套件核对导入描述符、ILT、IAT、入口和跳转桩字节
 - 节对齐值为 2 的幂，执行这一比较时 RVA 已按 4096 对齐。将阈值 4096 改成 4097、4095 或 0，对有效对齐值计算出的 RVA 相同。
 - RVA 按 4096 对齐，映像上限加 1 字节的变异仍在同一页判定失败。文件偏移起点落后 RVA 3072 字节，之后每个文件偏移的增量都不超过 RVA 增量，所以文件偏移条件的正负 1 字节变化由 RVA 条件覆盖。
 
-布局等价项在门禁中逐条匹配。其余稳定的存活项按源位置和算子登记，作为待分类基线。分配长度、清零范围或节索引被破坏时，部分变异取决于分配是否成功、填充和初始内存。门禁单独匹配实际观察到这类差异的变异，报告保留实际判定。清单有变化时，需核对对应变异的实际行为。[Windows 原生用例](tests/native/windows.ccx) · [门禁](tests/native_test.sh) · [待分类存活项](tests/native/windows.mutation-baseline) · [分配器相关变异](tests/native/windows.allocator-mutants)
+布局等价项在门禁中逐条匹配。其余稳定的存活项按源位置和算子登记，作为待分类基线。分配长度、清零范围或节索引被破坏时，部分变异取决于分配是否成功、填充和初始内存。门禁单独匹配实际观察到这类差异的变异，报告保留实际判定。清单有变化时，需核对对应变异的实际行为。[Windows 原生用例](tests/native/windows.ccx) · [门禁](tests/native_mutation.sh) · [待分类存活项](tests/native/windows.mutation-baseline) · [分配器相关变异](tests/native/windows.allocator-mutants)
 
 ## 零依赖与自举
 
@@ -433,7 +433,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | --- | --- |
 | CCX 单元测试 | 词法、指令编码边界、数据段对齐、IR 模型、指令覆盖和 SHA-256 测试通过。 |
 | CCX 原生单测与 IR 变异 | 运行字节操作、词法分析、目标编码和数据布局的原生单测，包括经 `abi::fail` 退出的 `#test[exit=1]`。编码和数据布局套件的检出率分别不低于 95% 和 94%，存活项须与登记的等价变异一致。用字节操作及专用回归验证模块范围变异、进程隔离、超时，以及检出、存活和未到达的区分。检查断言、超时、信号、退出状态和提前退出的分类，辅助函数中的断言，全名筛选，输出文件，超时与中断时的进程组清理，运行器无法启动或结果记录损坏时的框架错误，以及命令状态 0、1、2。挂起、崩溃和退出的变异计为带原因的检出。用算子组示例逐组核对检出与存活。对拍单批与拆批中每个变异体的编号、改动、结论和检出测试。越界读写的变异体以断言、信号、输出上限还是超时结束，取决于测试程序的堆布局和模拟速度，因此对拍不比较失败原因。对拍有无 `--filter` 的编号，验证容量不足时自动拆批，以及批次程序拒绝其他批次的编号。为预定义源码变异运行等价的原生变异。[运行方式](LANGUAGE.md#原生单元测试) · [实现计划](TESTING_PLAN.md) · [算子组示例](tests/native/operators.ccx) · [预定义变异的原生对应](tests/native/curated.ccx) · [编码测试](tests/native/encoding.ccx) |
-| 自举验证工具 | Linux 自举工具拒绝其他架构、非 64 位小端、程序头越界和带动态解释器或动态段的 ELF，进程追踪只接受该代编译器。`tests/native_test.sh` 拒绝未知的 `CCX_NATIVE_TARGET`。 |
+| 自举验证工具 | Linux 自举工具拒绝其他架构、非 64 位小端、程序头越界和带动态解释器或动态段的 ELF，进程追踪只接受该代编译器。`tests/native_test.sh` 拒绝未知的 `CCX_NATIVE_TARGET` 和 `CCX_NATIVE_SCOPE`。 |
 | IR 指令回归 | 手写 IR 用例包含当前 15 类操作、整数转换及三个目标包的 `i32`/`i64` 二元算术和位运算。编译为各目标的 ELF 后检查执行结果，另核对 `unreachable` 的陷阱编码和指针操作的非法类型诊断。 |
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
 | C 结构体布局 | 用 Clang 对拍三个 Linux LP64 目标与 Windows x64 的 LLP64 布局。比较标量大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。CCX 还用相同的 Clang 数据验证带成员函数的模块版本。 |
@@ -485,7 +485,7 @@ CCX_REQUIRE_RUNNERS=riscv64 make check
 make quality
 ```
 
-执行其他 Linux 目标的回归时，把 `qemu-aarch64` 和 `qemu-x86_64` 放进 `PATH`，或用 `QEMU_AARCH64`、`QEMU_X86_64` 指定运行器。完整门禁对应使用 `--aarch64-runner` 和 `--x86-64-runner`。`tests/native_test.sh` 默认测试宿主对应的目标，设置 `CCX_NATIVE_TARGET` 为某个 Linux 目标后改测该目标，并按同一策略选择运行器。门禁的 `compile.log` 记录 RV64 产物的执行命令和退出码，`native-test.log` 记录原生单测和变异结果。LLVM 的行和分支覆盖率由运行在 Linux 宿主上的插桩二进制采集。[回归脚本](tests/check.sh) · [原生测试脚本](tests/native_test.sh)
+执行其他 Linux 目标的回归时，把 `qemu-aarch64` 和 `qemu-x86_64` 放进 `PATH`，或用 `QEMU_AARCH64`、`QEMU_X86_64` 指定运行器。完整门禁对应使用 `--aarch64-runner` 和 `--x86-64-runner`。`tests/native_test.sh` 默认测试宿主对应的目标，设置 `CCX_NATIVE_TARGET` 为某个 Linux 目标后改测该目标，并按同一策略选择运行器。设为 macOS 目标时，由 `/usr/bin/arch` 直接运行，Apple Silicon 上的 x86-64 经 Rosetta 执行。脚本默认运行完整范围。`CCX_NATIVE_SCOPE=baseline` 跳过 [tests/native_mutation.sh](tests/native_mutation.sh) 中各套件的变异得分检查，保留 `-O0` 与 `-O1` 的基线结果、测试运行器的进程、超时和信号行为，以及变异冒烟测试。它供同一目标已在别处运行完整范围的其他编译器二进制使用，分工见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。门禁的 `compile.log` 记录 RV64 产物的执行命令和退出码，`native-test.log` 记录原生单测和变异结果。LLVM 的行和分支覆盖率由运行在 Linux 宿主上的插桩二进制采集。[回归脚本](tests/check.sh) · [原生测试脚本](tests/native_test.sh) · [变异得分套件](tests/native_mutation.sh)
 
 #### 在 macOS 上通过 Docker 运行
 

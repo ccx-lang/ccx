@@ -38,7 +38,7 @@ COVERAGE_TEST_MANIFEST = Path("tests/native_coverage_test.build")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
-# Host-source mutations without an exact native counterpart. tests/native_test.sh requires the
+# Host-source mutations without an exact native counterpart. tests/native_mutation.sh requires the
 # native mutants that replaced min-integer (parse.ccx) and immediate-upper-bound (target.ccx) to
 # be killed.
 MUTATIONS = (
