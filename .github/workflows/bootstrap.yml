@@ -1,8 +1,8 @@
 name: Bootstrap
 
-# Rebuilds the compiler in three generations on each bootstrap target and runs the native
-# tests for the Linux targets. CI calls it for the tested commit; bootstrap-commits.yml calls
-# it once for each commit of a branch.
+# Rebuilds the compiler in three generations on each bootstrap target, runs the native tests that
+# tests/CI.md assigns to these jobs, and compares the outputs of every host build and Stage 3. CI
+# calls it for the tested commit; bootstrap-commits.yml calls it once for each commit of a branch.
 on:
   workflow_call:
     inputs:
@@ -15,32 +15,97 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Plan macOS runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.plan.outputs.macos }}
+      corpora: ${{ steps.plan.outputs.corpora }}
+    steps:
+      - name: Choose the x86-64 macOS runners
+        id: plan
+        env:
+          # macos-15-intel is GitHub's last x86-64 macOS image and retires around August 2027.
+          # From this date the Intel job no longer starts, so a retired label cannot leave it
+          # queued, and the Rosetta job takes over the full native tests. Move the date before
+          # the first brownout that GitHub announces. See tests/CI.md.
+          INTEL_UNTIL: '2027-07-01'
+        shell: python3 {0}
+        run: |
+          import datetime, json, os
+          intel = datetime.datetime.now(datetime.timezone.utc).date().isoformat() < os.environ["INTEL_UNTIL"]
+          both = "macos-arm64 macos-x86_64 clang"
+          macos = [
+              # Each name is a required check: Bootstrap / macOS NAME.
+              {"name": "aarch64-macos-lp64", "id": "macos-aarch64-macos-lp64", "runner": "macos-15",
+               "target": "aarch64-macos-lp64", "native-target": "", "native-scope": "baseline", "require": both},
+              {"name": "x86-64-macos-lp64", "id": "macos-x86-64-macos-lp64-rosetta", "runner": "macos-15",
+               "target": "x86-64-macos-lp64", "native-target": "x86-64-macos-lp64",
+               "native-scope": "baseline" if intel else "full", "require": both},
+          ]
+          if intel:
+              macos.append({"name": "x86-64-macos-lp64 Intel", "id": "macos-x86-64-macos-lp64-intel",
+                            "runner": "macos-15-intel", "target": "x86-64-macos-lp64", "native-target": "",
+                            "native-scope": "full", "require": "macos-x86_64 clang"})
+          else:
+              print(f"::warning::macos-15-intel was due to retire on {os.environ['INTEL_UNTIL']}. The Rosetta "
+                    "job runs the full x86-64 Mach-O native tests; remove the Intel job as tests/CI.md describes.")
+          linux = ["linux-x86-64-linux-lp64", "linux-aarch64-linux-lp64", "linux-riscv64-linux-lp64"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"macos={json.dumps({'include': macos})}\n")
+              output.write(f"corpora={' '.join([*linux, *(job['id'] for job in macos)])}\n")
+          print(json.dumps(macos, indent=2))
+
   linux:
-    name: Linux ${{ matrix.target }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The rebuilt x86-64 and AArch64 compilers run the native tests on their own hosts.
-          - target: x86-64-linux-lp64
+          # Stage 3 drives the native tests on its own host. x86-64 runs the full scope, which
+          # no other job runs for x86-64 Linux; Linux quality runs it for AArch64.
+          - name: Linux x86-64-linux-lp64
+            id: linux-x86-64-linux-lp64
+            target: x86-64-linux-lp64
             machine: x86_64
             runner: ubuntu-24.04
+            bootstrap: true
             native-tests: stage
+            native-scope: full
             timeout: 30
-          - target: aarch64-linux-lp64
+          - name: Linux aarch64-linux-lp64
+            id: linux-aarch64-linux-lp64
+            target: aarch64-linux-lp64
             machine: aarch64
             runner: ubuntu-24.04-arm
+            bootstrap: true
             native-tests: stage
+            native-scope: baseline
             timeout: 30
-          # RV64 generations run through binfmt_misc and QEMU. Stage 2 must equal the host
-          # build's cross output, so the faster host compiler drives the RV64 native tests.
-          - target: riscv64-linux-lp64
+          # RV64 generations run through binfmt_misc and QEMU.
+          - name: Linux riscv64-linux-lp64
+            id: linux-riscv64-linux-lp64
+            target: riscv64-linux-lp64
             machine: riscv64
             runner: ubuntu-24.04-arm
+            bootstrap: true
+            native-tests: none
+            native-scope: full
+            timeout: 45
+          # The full RV64 native tests run beside the bootstrap. The corpus comparison shows that
+          # Stage 3 and the host build agree, so the faster host build drives them.
+          - name: Linux riscv64-linux-lp64 native tests
+            id: linux-riscv64-linux-lp64-native
+            target: riscv64-linux-lp64
+            machine: riscv64
+            runner: ubuntu-24.04-arm
+            bootstrap: false
             native-tests: host
-            timeout: 60
+            native-scope: full
+            timeout: 45
     env:
       TARGET: ${{ matrix.target }}
       OUTPUT: build/bootstrap/${{ matrix.target }}
@@ -51,6 +116,16 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Detect the output corpus
+        id: commit
+        run: |
+          # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
+          if [ -f tools/output_corpus.py ]; then
+            echo corpus=true >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
+            echo corpus=false >> "$GITHUB_OUTPUT"
+          fi
       - name: Install build and trace tools
         env:
           MACHINE: ${{ matrix.machine }}
@@ -61,18 +136,30 @@ jobs:
           fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends $packages
-      - name: Build the host compiler and the seed
+      - name: Build the host compiler
+        run: make ccx
+      - name: Rebuild three generations
+        if: ${{ matrix.bootstrap }}
         run: |
-          make ccx
           mkdir -p build/bootstrap
           ./ccx build bootstrap.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
-      - name: Rebuild three generations
-        run: |
           python3 tools/bootstrap_linux.py build/bootstrap/seed "$OUTPUT" --target "$TARGET" \
             --compare-with build/bootstrap/seed
+      - name: Compare the outputs of the host build and Stage 3
+        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
+        run: python3 tools/output_corpus.py job ./ccx "$OUTPUT/ccx-stage3" "$TARGET" build/corpus
+      - name: Upload the output corpus
+        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: corpus-${{ matrix.id }}-${{ inputs.ref }}
+          path: build/corpus/upload
+          if-no-files-found: error
       - name: Run native tests
+        if: ${{ matrix.native-tests != 'none' }}
         env:
           CCX_NATIVE_TARGET: ${{ matrix.target }}
+          CCX_NATIVE_SCOPE: ${{ matrix.native-scope }}
           CCX_REQUIRE_RUNNERS: ${{ matrix.machine }}
           DRIVER: ${{ matrix.native-tests }}
         run: |
@@ -82,6 +169,7 @@ jobs:
           fi
           sh tests/native_test.sh "$compiler"
       - name: Record stage digests
+        if: ${{ matrix.bootstrap }}
         run: |
           {
             printf '### %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET"
@@ -91,21 +179,22 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: bootstrap-${{ matrix.target }}-${{ inputs.ref }}
+          name: bootstrap-${{ matrix.id }}-${{ inputs.ref }}
           path: |
             build/bootstrap/*/bootstrap.log
             build/bootstrap/*/process-*.trace
+            build/corpus/*/corpus.txt
             build/test/run-*/mutation.log
           if-no-files-found: ignore
 
   macos:
-    name: macOS ${{ matrix.target }}
-    runs-on: macos-15
+    name: macOS ${{ matrix.name }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        target: [aarch64-macos-lp64, x86-64-macos-lp64]
+      matrix: ${{ fromJSON(needs.plan.outputs.macos) }}
     env:
       # The runner's default Xcode 16.4 SDK exposes MAX_INPUT to a pinned host seed.
       DEVELOPER_DIR: /Applications/Xcode_26.1.app/Contents/Developer
@@ -118,12 +207,24 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Install LLVM and verify Rosetta
+      - name: Detect the output corpus
+        id: commit
+        run: |
+          # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
+          if [ -f tools/output_corpus.py ]; then
+            echo corpus=true >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
+            echo corpus=false >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install LLVM and verify Rosetta on Apple silicon
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
+          uname -m
+          xcodebuild -version
           brew install llvm@20
-          if ! arch -x86_64 /usr/bin/true; then
+          if [ "$(uname -m)" = arm64 ] && ! arch -x86_64 /usr/bin/true; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
           arch -x86_64 /usr/bin/true
@@ -134,23 +235,103 @@ jobs:
           ./ccx build bootstrap-macos.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
       - name: Rebuild three generations
         env:
-          CCX_REQUIRE_RUNNERS: macos-arm64 macos-x86_64 clang
+          CCX_NATIVE_TARGET: ${{ matrix.native-target }}
+          CCX_NATIVE_SCOPE: ${{ matrix.native-scope }}
+          CCX_REQUIRE_RUNNERS: ${{ matrix.require }}
         run: |
           export CCX_TEST_CLANG="$(brew --prefix llvm@20)/bin/clang"
           export CCX_MACHO_CLANG="$CCX_TEST_CLANG"
+          # tests/native_test.sh of earlier commits rejects macOS targets before running any test.
+          # Those commits test the target of the runner's architecture, as their own CI did.
+          if [ -n "$CCX_NATIVE_TARGET" ]; then
+            probe=$(sh tests/native_test.sh /nonexistent/ccx 2>&1 || true)
+            case $probe in
+              *"unsupported CCX_NATIVE_TARGET"*)
+                echo "::notice::tests/native_test.sh of this commit rejects $CCX_NATIVE_TARGET and tests $(uname -m) instead."
+                unset CCX_NATIVE_TARGET
+                ;;
+            esac
+          fi
           python3 tools/bootstrap_macos.py build/bootstrap/seed "$OUTPUT" --target "$TARGET"
+      - name: Compare the outputs of the host build and Stage 3
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
+        run: python3 tools/output_corpus.py job ./ccx "$OUTPUT/ccx-stage3" "$TARGET" build/corpus
+      - name: Upload the output corpus
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: corpus-${{ matrix.id }}-${{ inputs.ref }}
+          path: build/corpus/upload
+          if-no-files-found: error
       - name: Record stage digests
         run: |
           {
-            printf '### %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET"
+            printf '### %s on %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET" "$(uname -m)"
             sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload bootstrap logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: bootstrap-${{ matrix.target }}-${{ inputs.ref }}
+          name: bootstrap-${{ matrix.id }}-${{ inputs.ref }}
           path: |
             build/bootstrap/*/bootstrap.log
+            build/corpus/*/corpus.txt
             build/test/run-*/mutation.log
           if-no-files-found: ignore
+
+  # Requires every job above, including those that are not required checks themselves, and shows
+  # that all host builds and Stage 3 compilers wrote the same corpus.
+  compare:
+    name: Compare outputs
+    needs: [plan, linux, macos]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Detect the output corpus
+        id: commit
+        run: |
+          # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
+          if [ -f tools/output_corpus.py ]; then
+            echo corpus=true >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
+            echo corpus=false >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download the output corpora
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: corpus-*-${{ inputs.ref }}
+          path: build/corpora
+      - name: Compare the corpora and Stage 3 digests
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
+        env:
+          CORPORA: ${{ needs.plan.outputs.corpora }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set --
+          for id in $CORPORA; do
+            set -- "$@" "corpus-$id-$REF"
+          done
+          [ "$#" -gt 0 ] || { echo '::error::the plan job listed no corpora'; exit 1; }
+          python3 tools/output_corpus.py aggregate build/corpora "$@"
+      - name: Require every bootstrap job
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: plan=${{ needs.plan.result }} linux=${{ needs.linux.result }} macos=${{ needs.macos.result }}
+        run: |
+          status=0
+          for result in $RESULTS; do
+            case $result in
+              *=success) ;;
+              *) printf '::error::bootstrap job %s\n' "$result"; status=1 ;;
+            esac
+          done
+          exit "$status"

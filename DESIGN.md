@@ -192,7 +192,7 @@ Windows 原生套件核对导入描述符、ILT、IAT、入口和跳转桩字节
 - 节对齐值为 2 的幂，执行这一比较时 RVA 已按 4096 对齐。将阈值 4096 改成 4097、4095 或 0，对有效对齐值计算出的 RVA 相同。
 - RVA 按 4096 对齐，映像上限加 1 字节的变异仍在同一页判定失败。文件偏移起点落后 RVA 3072 字节，之后每个文件偏移的增量都不超过 RVA 增量，所以文件偏移条件的正负 1 字节变化由 RVA 条件覆盖。
 
-布局等价项在门禁中逐条匹配。其余稳定的存活项按源位置和算子登记，作为待分类基线。分配长度、清零范围或节索引被破坏时，部分变异取决于分配是否成功、填充和初始内存。门禁单独匹配实际观察到这类差异的变异，报告保留实际判定。清单有变化时，需核对对应变异的实际行为。[Windows 原生用例](tests/native/windows.ccx) · [门禁](tests/native_test.sh) · [待分类存活项](tests/native/windows.mutation-baseline) · [分配器相关变异](tests/native/windows.allocator-mutants)
+布局等价项在门禁中逐条匹配。其余稳定的存活项按源位置和算子登记，作为待分类基线。分配长度、清零范围或节索引被破坏时，部分变异取决于分配是否成功、填充和初始内存。门禁单独匹配实际观察到这类差异的变异，报告保留实际判定。清单有变化时，需核对对应变异的实际行为。[Windows 原生用例](tests/native/windows.ccx) · [门禁](tests/native_mutation.sh) · [待分类存活项](tests/native/windows.mutation-baseline) · [分配器相关变异](tests/native/windows.allocator-mutants)
 
 ## 零依赖与自举
 
@@ -277,7 +277,7 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
   --target x86-64-macos-lp64
 ```
 
-自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行 C、文本 IR 和模块示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
+自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行 C、文本 IR 和模块示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。原生单元测试的目标和范围取自 `CCX_NATIVE_TARGET` 与 `CCX_NATIVE_SCOPE`，CI 的设置见 [CI 测试矩阵](tests/CI.md)。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
 
 ## 编译与验收
 
@@ -433,7 +433,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | --- | --- |
 | CCX 单元测试 | 词法、指令编码边界、数据段对齐、IR 模型、指令覆盖和 SHA-256 测试通过。 |
 | CCX 原生单测与 IR 变异 | 运行字节操作、词法分析、目标编码和数据布局的原生单测，包括经 `abi::fail` 退出的 `#test[exit=1]`。编码和数据布局套件的检出率分别不低于 95% 和 94%，存活项须与登记的等价变异一致。用字节操作及专用回归验证模块范围变异、进程隔离、超时，以及检出、存活和未到达的区分。检查断言、超时、信号、退出状态和提前退出的分类，辅助函数中的断言，全名筛选，输出文件，超时与中断时的进程组清理，运行器无法启动或结果记录损坏时的框架错误，以及命令状态 0、1、2。挂起、崩溃和退出的变异计为带原因的检出。用算子组示例逐组核对检出与存活。对拍单批与拆批中每个变异体的编号、改动、结论和检出测试。越界读写的变异体以断言、信号、输出上限还是超时结束，取决于测试程序的堆布局和模拟速度，因此对拍不比较失败原因。对拍有无 `--filter` 的编号，验证容量不足时自动拆批，以及批次程序拒绝其他批次的编号。为预定义源码变异运行等价的原生变异。[运行方式](LANGUAGE.md#原生单元测试) · [实现计划](TESTING_PLAN.md) · [算子组示例](tests/native/operators.ccx) · [预定义变异的原生对应](tests/native/curated.ccx) · [编码测试](tests/native/encoding.ccx) |
-| 自举验证工具 | Linux 自举工具拒绝其他架构、非 64 位小端、程序头越界和带动态解释器或动态段的 ELF，进程追踪只接受该代编译器。`tests/native_test.sh` 拒绝未知的 `CCX_NATIVE_TARGET`。 |
+| 自举验证工具 | Linux 自举工具拒绝其他架构、非 64 位小端、程序头越界和带动态解释器或动态段的 ELF，进程追踪只接受该代编译器。`tests/native_test.sh` 拒绝未知的 `CCX_NATIVE_TARGET` 和 `CCX_NATIVE_SCOPE`。输出语料工具的语料覆盖全部 C 源码、文本 IR、模块示例和八个目标，Wasm 回归的可执行模块、RV64 `virt` 镜像、一个模块的 C 投影，以及五个自举目标的编译器。工具对相同产物给出相同清单，列出不同的条目及其诊断，汇总时拒绝缺少的任务、多余的语料、不同的清单和不等于语料编译器的 Stage 3。编译命令只能以 0 或诊断后的 1 结束，信号、其他状态和超时即使在各编译器上相同也判为失败。 |
 | IR 指令回归 | 手写 IR 用例包含当前 15 类操作、整数转换及三个目标包的 `i32`/`i64` 二元算术和位运算。编译为各目标的 ELF 后检查执行结果，另核对 `unreachable` 的陷阱编码和指针操作的非法类型诊断。 |
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
 | C 结构体布局 | 用 Clang 对拍三个 Linux LP64 目标与 Windows x64 的 LLP64 布局。比较标量大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。CCX 还用相同的 Clang 数据验证带成员函数的模块版本。 |
@@ -448,16 +448,16 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 ### GitHub 合并门禁
 
-贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**macOS check** 和 **Bootstrap** 下的五个任务通过。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
+贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**macOS check**、**Windows x64 PE execution** 和 **Bootstrap** 下的检查通过。**Bootstrap / Compare outputs** 要求全部自举任务成功，包括不单独设为必需检查的 Intel 任务和 RV64 原生单测任务。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
 
 Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](tests/CI.md)
 
-Bootstrap 调用可复用的自举工作流，五个目标并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)x86-64 和 AArch64 在同架构的 Ubuntu 上运行，由 Stage 3 执行原生单测。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此改由宿主版生成 RV64 测试程序并经 QEMU 执行，宿主版对自举清单的输出已与 Stage 2 逐字节比较。macOS 任务为两种架构分别生成种子，运行 macOS 自举验证工具。各代摘要写入运行概要，`bootstrap.log` 和进程追踪作为产物上传。
+Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及分别在 Intel runner 和 Rosetta 上运行的 x86-64 macOS 目标各自从种子三代重建，RV64 原生单测在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)每个自举任务用 [输出语料工具](tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组 C 源码、文本 IR 和模块示例，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Intel 任务运行完整原生单测，Rosetta 任务运行基线范围，`macos-15-intel` 退役后由 Rosetta 任务接替，见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
 
-CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行全部五个自举任务。[自举工作流](.github/workflows/bootstrap.yml) · [逐提交自举](.github/workflows/bootstrap-commits.yml)
+CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行完整的 Bootstrap 工作流。[自举工作流](.github/workflows/bootstrap.yml) · [逐提交自举](.github/workflows/bootstrap-commits.yml)
 
 ```sh
-gh workflow run bootstrap-commits.yml -f head=BRANCH
+gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH
 gh run watch
 ```
 
@@ -485,7 +485,7 @@ CCX_REQUIRE_RUNNERS=riscv64 make check
 make quality
 ```
 
-执行其他 Linux 目标的回归时，把 `qemu-aarch64` 和 `qemu-x86_64` 放进 `PATH`，或用 `QEMU_AARCH64`、`QEMU_X86_64` 指定运行器。完整门禁对应使用 `--aarch64-runner` 和 `--x86-64-runner`。`tests/native_test.sh` 默认测试宿主对应的目标，设置 `CCX_NATIVE_TARGET` 为某个 Linux 目标后改测该目标，并按同一策略选择运行器。门禁的 `compile.log` 记录 RV64 产物的执行命令和退出码，`native-test.log` 记录原生单测和变异结果。LLVM 的行和分支覆盖率由运行在 Linux 宿主上的插桩二进制采集。[回归脚本](tests/check.sh) · [原生测试脚本](tests/native_test.sh)
+执行其他 Linux 目标的回归时，把 `qemu-aarch64` 和 `qemu-x86_64` 放进 `PATH`，或用 `QEMU_AARCH64`、`QEMU_X86_64` 指定运行器。完整门禁对应使用 `--aarch64-runner` 和 `--x86-64-runner`。`tests/native_test.sh` 默认测试宿主对应的目标，设置 `CCX_NATIVE_TARGET` 为某个 Linux 目标后改测该目标，并按同一策略选择运行器。设为 macOS 目标时，由 `/usr/bin/arch` 直接运行，Apple Silicon 上的 x86-64 经 Rosetta 执行。脚本默认运行完整范围。`CCX_NATIVE_SCOPE=baseline` 跳过 [tests/native_mutation.sh](tests/native_mutation.sh) 中各套件的变异得分检查，保留 `-O0` 与 `-O1` 的基线结果、测试运行器的进程、超时和信号行为，以及变异冒烟测试。它供同一目标已在别处运行完整范围的其他编译器二进制使用，分工见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。门禁的 `compile.log` 记录 RV64 产物的执行命令和退出码，`native-test.log` 记录原生单测和变异结果。LLVM 的行和分支覆盖率由运行在 Linux 宿主上的插桩二进制采集。[回归脚本](tests/check.sh) · [原生测试脚本](tests/native_test.sh) · [变异得分套件](tests/native_mutation.sh)
 
 #### 在 macOS 上通过 Docker 运行
 

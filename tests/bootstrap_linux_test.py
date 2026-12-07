@@ -86,12 +86,19 @@ class TraceTest(unittest.TestCase):
 
 
 class NativeTargetTest(unittest.TestCase):
+    def native_test(self, **variables):
+        return subprocess.run(["sh", "tests/native_test.sh", "/nonexistent/ccx"], cwd=ROOT,
+                              env={**os.environ, **variables}, capture_output=True, text=True, check=False)
+
     def test_rejects_unknown_target_before_testing(self):
-        result = subprocess.run(["sh", "tests/native_test.sh", "/nonexistent/ccx"], cwd=ROOT,
-                                env={**os.environ, "CCX_NATIVE_TARGET": "x86-64-macos-lp64"},
-                                capture_output=True, text=True, check=False)
+        result = self.native_test(CCX_NATIVE_TARGET="x86-64-windows-llp64")
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr, "native_test.sh: unsupported CCX_NATIVE_TARGET: x86-64-macos-lp64\n")
+        self.assertEqual(result.stderr, "native_test.sh: unsupported CCX_NATIVE_TARGET: x86-64-windows-llp64\n")
+
+    def test_rejects_unknown_scope_before_testing(self):
+        result = self.native_test(CCX_NATIVE_TARGET="x86-64-macos-lp64", CCX_NATIVE_SCOPE="mutation")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "native_test.sh: unsupported CCX_NATIVE_SCOPE: mutation\n")
 
 
 if __name__ == "__main__":
