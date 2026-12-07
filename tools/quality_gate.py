@@ -56,6 +56,14 @@ MUTATIONS = (
      "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
     ("declarator-reference-origin", "c.ccx", "usage->references[first_reference].origin = i + 1;",
      "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
+    ("aggregate-copy-order", "c.ccx",
+     "Expr to = field_object(c, dest, m, loc);\n                    Expr from = field_object(c, source, m, loc);",
+     "Expr from = field_object(c, source, m, loc);\n                    Expr to = field_object(c, dest, m, loc);",
+     "copy_order.sh"),
+    ("array-copy-order", "c.ccx",
+     "Expr to = array_object(c, dest, i, loc);\n                Expr from = array_object(c, source, i, loc);",
+     "Expr from = array_object(c, source, i, loc);\n                Expr to = array_object(c, dest, i, loc);",
+     "copy_order.sh"),
 )
 
 
@@ -1005,6 +1013,7 @@ def run(args, report):
     requested = env.get("CCX_REQUIRE_RUNNERS", "").split()
     env["CCX_REQUIRE_RUNNERS"] = " ".join(dict.fromkeys([*requested, *required_checks(env)]))
     command([unit], report / "unit.log", env)
+    command([sys.executable, "tests/bootstrap_linux_test.py"], report / "bootstrap-tools.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
     if "pipeline.ir:5:3: invalid IR after break-return: invalid basic block terminator" not in invalid_pass_log.read_text():

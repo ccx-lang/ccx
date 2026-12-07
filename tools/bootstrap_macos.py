@@ -12,9 +12,11 @@ import select
 import shlex
 import signal
 import subprocess
+import time
+
+from bootstrap_inputs import ROOT, example_checks, git_state, source_inputs
 
 
-ROOT = Path(__file__).resolve().parent.parent
 # Darwin's posix_spawn installs the image while keeping its first thread suspended.
 POSIX_SPAWN_START_SUSPENDED = 0x0080
 
@@ -76,40 +78,23 @@ TARGET_CPUS = {"aarch64-macos-lp64": 0x0100000C, "x86-64-macos-lp64": 0x01000007
 MANIFEST = Path("bootstrap-macos.ccx")
 
 
-def source_inputs(target):
-    yield MANIFEST
-    for line in MANIFEST.read_text().splitlines():
-        fields = line.split()
-        if fields and fields[0] == "module":
-            yield Path(fields[2])
-        elif fields and fields[0] == "import-library":
-            yield Path(line.split(maxsplit=1)[1].strip())
-    yield target
-    for rule in target.read_text().splitlines():
-        tokens = rule.split()
-        if tokens and tokens[0] == "rules.from":
-            yield target.with_name(tokens[1].rstrip(";") + ".target")
-        elif tokens and tokens[0] == "imports.from":
-            yield target.with_name(tokens[1].rstrip(";"))
-
-
-def git_state():
-    """Describe the checked-out commit and any local changes, or None outside git."""
-    try:
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
-                                         stderr=subprocess.DEVNULL).strip()
-        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"],
-                                          cwd=ROOT, text=True, stderr=subprocess.DEVNULL).splitlines()
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return commit, changes
-
-
 def check_cpu(path, profile):
     with path.open("rb") as binary:
         header = binary.read(8)
     if header[:4] != b"\xcf\xfa\xed\xfe" or int.from_bytes(header[4:], "little") != TARGET_CPUS[profile]:
         raise RuntimeError(f"expected a {profile} Mach-O binary at {path}")
+
+
+def run_logged(command, log):
+    """Run COMMAND with its output in LOG, and report it and its duration on standard output."""
+    text = shlex.join(map(str, command))
+    print(f"$ {text}", flush=True)
+    log.write(f"$ {text}\n")
+    log.flush()
+    start = time.monotonic()
+    subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+    log.write("exit status 0\n")
+    print(f"passed in {time.monotonic() - start:.0f} s", flush=True)
 
 
 def verify(seed, output, profile, optimization):
@@ -139,35 +124,39 @@ def verify(seed, output, profile, optimization):
             if translated != "1":
                 raise RuntimeError("x86-64 bootstrap on ARM64 requires Rosetta")
             log.write("Rosetta translation verified\n")
-        for path in source_inputs(target_file):
+        for path in source_inputs(MANIFEST, target_file):
             log.write(f"input {hashlib.sha256(path.read_bytes()).hexdigest()} {path}\n")
         for stage in range(1, 4):
             target = output / f"ccx-stage{stage}"
             under_process_trace([str(compiler), "build", str(MANIFEST),
                                  f"--target-file={target_file}", *options, "-o", str(target)], log)
             check_cpu(target, profile)
-            log.write(f"stage {stage} {hashlib.sha256(target.read_bytes()).hexdigest()}\n")
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            log.write(f"stage {stage} {digest}\n")
             log.flush()
+            print(f"stage {stage} {digest}", flush=True)
             compiler = target
         subprocess.run(["cmp", output / "ccx-stage2", output / "ccx-stage3"], check=True)
         log.write("Stage 2 and Stage 3 are byte-identical\n")
-        for stage in (2, 3):
-            candidate = output / f"ccx-stage{stage}"
+        for generation in (2, 3):
+            candidate = output / f"ccx-stage{generation}"
             libraries = subprocess.check_output(["otool", "-L", candidate], text=True)
             dependencies = [line.split()[0] for line in libraries.splitlines()[1:] if line.strip()]
             if dependencies != ["/usr/lib/libSystem.B.dylib"]:
                 raise RuntimeError(f"unexpected dependencies in {candidate}: {dependencies}")
-            for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate],
-                            ["sh", "tests/check.sh", candidate],
-                            ["sh", "tests/macho.sh", candidate, profile],
-                            ["sh", "tests/elf_interop.sh", candidate], ["sh", "tests/coff.sh", candidate],
-                            ["sh", "tests/pe.sh", candidate],
-                            ["sh", "tests/optimize.sh", candidate],
-                            ["sh", "tests/native_test.sh", candidate]):
-                log.write(f"$ {shlex.join(map(str, command))}\n")
-                log.flush()
-                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
-                log.write("exit status 0\n")
+            for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate]):
+                run_logged(command, log)
+            example_checks(candidate, output / f"checks-{generation}", profile, target_file, log)
+            print(f"Stage {generation} examples passed", flush=True)
+        # The generations are byte-identical, so the regression suites run once, with Stage 3.
+        compiler = output / "ccx-stage3"
+        for command in (["sh", "tests/check.sh", compiler],
+                        ["sh", "tests/macho.sh", compiler, profile],
+                        ["sh", "tests/elf_interop.sh", compiler], ["sh", "tests/coff.sh", compiler],
+                        ["sh", "tests/pe.sh", compiler],
+                        ["sh", "tests/optimize.sh", compiler],
+                        ["sh", "tests/native_test.sh", compiler]):
+            run_logged(command, log)
     print(f"macOS bootstrap passed. Report at {output / 'bootstrap.log'}", flush=True)
 
 
