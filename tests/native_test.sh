@@ -103,6 +103,10 @@ expect_status 2 tests/native/bytes.build --timeout-multiplier=2
 expect_text "mutation controls require --mutate execution"
 expect_status 2 tests/native/bytes.build --mutate --timeout-multiplier=1001
 expect_text "integer outside permitted range"
+expect_status 2 tests/native/bytes.build --start-timeout-ms=0
+expect_text "invalid test start timeout"
+expect_status 2 tests/native/bytes.build --start-timeout-ms=1 --start-timeout-ms=1
+expect_text "unsupported or duplicate test option"
 # --jobs sets how many test processes run at the same time, from 1 to 64.
 expect_status 0 tests/native/bytes.build --list --jobs=64 --filter=tests.bytes::compares_bytes
 expect_status 2 tests/native/bytes.build --list --jobs=0
@@ -752,14 +756,13 @@ SCRIPT
     sleep 0.1
     reject_survivors "a cancelled speculative run survived"
 
-    # Prevent the linker from publishing the next executable. Preserve the completed batch.
+    # Prevent the linker from publishing the next executable while the first batch runs. Preserve
+    # the completed batch.
     cat > "$work/batch-output-runner.sh" <<'SCRIPT'
 #!/bin/sh
-if [ "$#" -eq 1 ]; then
-    case "$1" in
-        */batch-1/suite) mkdir -p "${1%/batch-1/suite}/batch-2/suite" ;;
-    esac
-fi
+case "$1" in
+    */batch-1/suite) mkdir -p "${1%/batch-1/suite}/batch-2/suite" ;;
+esac
 exec "$@"
 SCRIPT
     chmod +x "$work/batch-output-runner.sh"
@@ -803,21 +806,35 @@ SCRIPT
         fail "the slow mutant was not retried"
     # The confirming run keeps its own outcome file; Linux test programs create it exclusively.
     ls "$report"/result-*-*.retry > /dev/null 2>&1 || fail "the confirming run has no outcome file of its own"
-    # --timeout-ms still bounds the confirming run. It bounds the baseline run as well, and on a
-    # loaded macOS host the first start of a new test program can take longer than 300 ms. Only
-    # such a run is repeated, up to three times in all.
-    for attempt in 1 2 3; do
-        status=0
-        result=$(run_tests "$work/suite.build" --mutate --timeout-multiplier=1 --timeout-ms=300 \
-            --filter=tests.runner::slow_mutant_survives 2>&1) || status=$?
-        case "$status:$result" in
-            0:*) break ;;
-            *"ERROR tests.runner::slow_mutant_survives (the test program did not start: timeout)"*)
-                [ "$attempt" -lt 3 ] || fail "the baseline run did not start within 300 ms three times" ;;
-            *) fail "expected status 0, got $status: --timeout-ms=300 slow mutant" ;;
-        esac
-    done
+    # --timeout-ms still bounds the confirming run.
+    expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=1 --timeout-ms=300 \
+        --filter=tests.runner::slow_mutant_survives
     expect_text "slow_delay mul.wrap.i64 -> add.wrap.i64 by tests.runner::slow_mutant_survives (timeout)"
+
+    # The time limits count from the start record of the test program, so a slow start leaves them
+    # alone, and the start has a limit of its own. This runner starts each program a second late.
+    cat > "$work/delayed-runner.sh" <<'SCRIPT'
+#!/bin/sh
+sleep 1
+exec "$@"
+SCRIPT
+    chmod +x "$work/delayed-runner.sh"
+    expect_run 0 "$work/suite.build" --filter='tests.runner::isolated_*' --timeout-ms=300 \
+        --runner="$work/delayed-runner.sh"
+    expect_text "Result: 2 passed, 0 failed, 0 errors"
+    expect_run 2 "$work/suite.build" --filter='tests.runner::isolated_*' --start-timeout-ms=300 \
+        --runner="$work/delayed-runner.sh"
+    expect_text "ERROR tests.runner::isolated_writer (the test program did not start: timeout)"
+    expect_text "Result: 0 passed, 0 failed, 2 errors"
+    # The baseline duration that derives a mutant's limit leaves the start out as well. Twice the
+    # baseline is below the 200 ms floor, so the slow mutant survives only in the confirming run.
+    # Counting the start would allow it more than two seconds, and it would not be retried.
+    expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=2 --filter=tests.runner::slow_mutant_survives \
+        --runner="$work/delayed-runner.sh"
+    expect_text "Mutation score: 0% (0 killed, 1 survived, 0 uncovered, 0 errors)"
+    report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+    grep -q '^Time: .*; 1 runs retried after the derived timeout, 1 of them finished$' "$report/mutation.log" ||
+        fail "the start of the baseline run counted toward its duration"
 
     # Runs of different functions' mutants, and runs that a function's next mutants will probably
     # need, take place at the same time. The verdicts, the deciding tests and the report repeat

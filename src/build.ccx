@@ -2423,7 +2423,6 @@ static void read_outcome(const types::TestSuite *suite, TestOutcome *result, uns
 typedef struct {
     TestOutcome result;
     char *output, *errors;
-    types::uint64_t begin;
     unsigned test;
 } TestRun;
 
@@ -2435,10 +2434,11 @@ static unsigned test_jobs(const types::TestOptions *options)
     return options->jobs < types::MAX_TEST_JOBS ? options->jobs : types::MAX_TEST_JOBS;
 }
 
-/* Record that the process of RUN ended with STATUS and read its outcome data. */
-static void finish_test(TestRun *run, const types::TestSuite *suite, int status)
+/* Record that the process of RUN ended with STATUS and read its outcome data. The run took the
+   time since STARTED, when the program was seen to start the test, and none when it never was. */
+static void finish_test(TestRun *run, const types::TestSuite *suite, int status, types::uint64_t started)
 {
-    run->result.elapsed = abi::host_monotonic_ns() - run->begin;
+    run->result.elapsed = started ? abi::host_monotonic_ns() - started : 0;
     run->result.status = status;
     if (status != TEST_NOT_STARTED)
         read_outcome(suite, &run->result, run->test);
@@ -2472,16 +2472,16 @@ static int start_test(TestRun *run, const types::TestSuite *suite, const types::
         *arguments++ = variant.text;
     *arguments++ = run->result.path;
     *arguments = 0;
-    run->begin = abi::host_monotonic_ns();
-    handle = abi::host_start_test(argv, options->environment, timeout_ms, run->output, run->errors);
+    handle = abi::host_start_test(argv, options->environment, options->start_timeout_ms, timeout_ms,
+                                  run->result.path, run->output, run->errors);
     if (handle < 0)
-        finish_test(run, suite, TEST_NOT_STARTED);
+        finish_test(run, suite, TEST_NOT_STARTED, 0);
     return handle;
 }
 
-static int wait_test(int *status)
+static int wait_test(int *status, types::uint64_t *started)
 {
-    int handle = abi::host_wait_test(status);
+    int handle = abi::host_wait_test(status, started);
     if (handle < 0 || handle >= types::MAX_TEST_JOBS)
         abi::fail((source::Location){0}, "no test process to wait for", 0);
     return handle;
@@ -2659,6 +2659,7 @@ static int run_tests(const types::TestSuite *suite, const types::TestOptions *op
     abi::memset(ended, 0, suite->count);
     for (;;) {
         int status, handle;
+        types::uint64_t started;
         for (; active < test_jobs(options) && next < suite->count; ++next) {
             if (!suite->cases[next].selected)
                 continue;
@@ -2675,8 +2676,8 @@ static int run_tests(const types::TestSuite *suite, const types::TestOptions *op
                 counts[report_test(suite, shown, &runs[shown].result, &reason, baseline, durations, label, log)]++;
         if (!active)
             break;
-        handle = wait_test(&status);
-        finish_test(running[handle], suite, status);
+        handle = wait_test(&status, &started);
+        finish_test(running[handle], suite, status, started);
         ended[running[handle]->test] = 1;
         --active;
     }
@@ -3094,6 +3095,7 @@ static void run_mutants(const types::TestSuite *suite, const types::TestOptions 
             s.chains[s.chain_count++] = i;
     for (;;) {
         int status, handle, picked = 0;
+        types::uint64_t started;
         MutantJob job;
         for (i = 0; i < s.chain_count; ++i)
             resolve_chain(&s, &s.chains[i]);
@@ -3106,11 +3108,11 @@ static void run_mutants(const types::TestSuite *suite, const types::TestOptions 
             break;
         if (!s.active)
             continue;
-        handle = wait_test(&status);
+        handle = wait_test(&status, &started);
         job = s.jobs[handle];
         s.active--;
         if (job.record) {
-            finish_test(&job.run, suite, status);
+            finish_test(&job.run, suite, status, started);
             end_mutant_run(&s, &job);
         } else {
             /* A verdict cancelled this run. Its files may contain an incomplete outcome. */
@@ -3236,9 +3238,9 @@ static void link_test_program(char *program, const types::Target *target, types:
     abi::ir_free_module(module);
 }
 
-/* The folder and program of a mutation batch and the output files of its warm-up run. */
+/* The folder and program of a mutation batch. */
 typedef struct {
-    HostText folder, program, output, errors;
+    HostText folder, program;
 } BatchProgram;
 
 /* Link the program of mutation batch INDEX into its folder, a subdirectory when there are several
@@ -3255,8 +3257,6 @@ static void prepare_batch(BatchProgram *batch, unsigned index, const char *direc
         abi::host_cache_directory(test_text(&batch->folder));
     values[0] = test_text(&batch->folder);
     test_format(&batch->program, "%s/suite", values);
-    test_format(&batch->output, "%s/warm-up.stdout", values);
-    test_format(&batch->errors, "%s/warm-up.stderr", values);
     objects[0] = suite->batches[index].object;
     link_test_program((char *)test_text(&batch->program), target, module, code, objects);
 }
@@ -3265,23 +3265,7 @@ static void release_batch(BatchProgram *batch)
 {
     abi::host_resize(batch->folder.data, 0);
     abi::host_resize(batch->program.data, 0);
-    abi::host_resize(batch->output.data, 0);
-    abi::host_resize(batch->errors.data, 0);
     abi::memset(batch, 0, sizeof *batch);
-}
-
-/* Run the program once without a test so the baseline timing excludes its first load. */
-static void warm_up(const types::TestOptions *options, BatchProgram *batch)
-{
-    char *argv[3], **arguments = argv;
-    int status;
-    if (options->runner)
-        *arguments++ = (char *)options->runner;
-    *arguments++ = (char *)test_text(&batch->program);
-    *arguments = 0;
-    if (abi::host_start_test(argv, options->environment, options->timeout_ms,
-                             test_text(&batch->output), test_text(&batch->errors)) >= 0)
-        wait_test(&status);
 }
 
 static int run_mutation_batches(const char *directory, const char *manifest, const char *target_path,
@@ -3338,7 +3322,6 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
         abi::memset(baseline, 0, suite->count * sizeof *baseline);
         abi::memset(durations, 0, suite->count * sizeof *durations);
         begin = abi::host_monotonic_ns();
-        warm_up(options, &current);
         baseline_status = run_tests(suite, options, current.folder.data, current.program.data, baseline, durations,
                                     first ? "Baseline" : 0, &summary.report);
         summary.baseline_time += abi::host_monotonic_ns() - begin;
