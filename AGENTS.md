@@ -62,7 +62,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。
+每项改动在功能分支上进行，经 PR 合入 `main`。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。
 
 | CI 任务 | 内容 |
 | --- | --- |
