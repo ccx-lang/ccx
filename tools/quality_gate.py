@@ -56,6 +56,14 @@ MUTATIONS = (
      "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
     ("declarator-reference-origin", "c.ccx", "usage->references[first_reference].origin = i + 1;",
      "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
+    ("aggregate-copy-order", "c.ccx",
+     "Expr to = field_object(c, dest, m, loc);\n                    Expr from = field_object(c, source, m, loc);",
+     "Expr from = field_object(c, source, m, loc);\n                    Expr to = field_object(c, dest, m, loc);",
+     "copy_order.sh"),
+    ("array-copy-order", "c.ccx",
+     "Expr to = array_object(c, dest, i, loc);\n                Expr from = array_object(c, source, i, loc);",
+     "Expr from = array_object(c, source, i, loc);\n                Expr to = array_object(c, dest, i, loc);",
+     "copy_order.sh"),
 )
 
 

@@ -2862,15 +2862,23 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
             copy_bytes(c, dest, source, size, loc);
             return;
         }
+        /* Each element address appends IR. Compute the destination first so the output
+           does not depend on the order in which the host compiler evaluates arguments. */
         if (k == C_ARRAY) {
-            for (i = 0; i < c->types[dest.type].extent; ++i)
-                copy_object(c, array_object(c, dest, i, loc), array_object(c, source, i, loc), loc);
+            for (i = 0; i < c->types[dest.type].extent; ++i) {
+                Expr to = array_object(c, dest, i, loc);
+                Expr from = array_object(c, source, i, loc);
+                copy_object(c, to, from, loc);
+            }
         } else {
             Record *r = &c->records[c->types[dest.type].ref];
             for (i = 0; i < r->count; ++i) {
                 Member *m = &r->members[i];
-                if (m->method < 0)
-                    copy_object(c, field_object(c, dest, m, loc), field_object(c, source, m, loc), loc);
+                if (m->method < 0) {
+                    Expr to = field_object(c, dest, m, loc);
+                    Expr from = field_object(c, source, m, loc);
+                    copy_object(c, to, from, loc);
+                }
             }
         }
     } else {
