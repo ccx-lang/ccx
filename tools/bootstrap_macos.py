@@ -13,8 +13,9 @@ import shlex
 import signal
 import subprocess
 
+from bootstrap_inputs import ROOT, git_state, source_inputs
 
-ROOT = Path(__file__).resolve().parent.parent
+
 # Darwin's posix_spawn installs the image while keeping its first thread suspended.
 POSIX_SPAWN_START_SUSPENDED = 0x0080
 
@@ -76,35 +77,6 @@ TARGET_CPUS = {"aarch64-macos-lp64": 0x0100000C, "x86-64-macos-lp64": 0x01000007
 MANIFEST = Path("bootstrap-macos.ccx")
 
 
-def source_inputs(target):
-    yield MANIFEST
-    for line in MANIFEST.read_text().splitlines():
-        fields = line.split()
-        if fields and fields[0] == "module":
-            yield Path(fields[2])
-        elif fields and fields[0] == "import-library":
-            yield Path(line.split(maxsplit=1)[1].strip())
-    yield target
-    for rule in target.read_text().splitlines():
-        tokens = rule.split()
-        if tokens and tokens[0] == "rules.from":
-            yield target.with_name(tokens[1].rstrip(";") + ".target")
-        elif tokens and tokens[0] == "imports.from":
-            yield target.with_name(tokens[1].rstrip(";"))
-
-
-def git_state():
-    """Describe the checked-out commit and any local changes, or None outside git."""
-    try:
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
-                                         stderr=subprocess.DEVNULL).strip()
-        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"],
-                                          cwd=ROOT, text=True, stderr=subprocess.DEVNULL).splitlines()
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return commit, changes
-
-
 def check_cpu(path, profile):
     with path.open("rb") as binary:
         header = binary.read(8)
@@ -139,7 +111,7 @@ def verify(seed, output, profile, optimization):
             if translated != "1":
                 raise RuntimeError("x86-64 bootstrap on ARM64 requires Rosetta")
             log.write("Rosetta translation verified\n")
-        for path in source_inputs(target_file):
+        for path in source_inputs(MANIFEST, target_file):
             log.write(f"input {hashlib.sha256(path.read_bytes()).hexdigest()} {path}\n")
         for stage in range(1, 4):
             target = output / f"ccx-stage{stage}"

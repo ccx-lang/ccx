@@ -1013,6 +1013,7 @@ def run(args, report):
     requested = env.get("CCX_REQUIRE_RUNNERS", "").split()
     env["CCX_REQUIRE_RUNNERS"] = " ".join(dict.fromkeys([*requested, *required_checks(env)]))
     command([unit], report / "unit.log", env)
+    command([sys.executable, "tests/bootstrap_linux_test.py"], report / "bootstrap-tools.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
     if "pipeline.ir:5:3: invalid IR after break-return: invalid basic block terminator" not in invalid_pass_log.read_text():

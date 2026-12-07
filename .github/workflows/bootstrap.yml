@@ -1,0 +1,156 @@
+name: Bootstrap
+
+# Rebuilds the compiler in three generations on each bootstrap target and runs the native
+# tests for the Linux targets. CI calls it for the tested commit; bootstrap-commits.yml calls
+# it once for each commit of a branch.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit SHA to rebuild
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The rebuilt x86-64 and AArch64 compilers run the native tests on their own hosts.
+          - target: x86-64-linux-lp64
+            machine: x86_64
+            runner: ubuntu-24.04
+            native-tests: stage
+            timeout: 30
+          - target: aarch64-linux-lp64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+            native-tests: stage
+            timeout: 30
+          # RV64 generations run through binfmt_misc and QEMU. Stage 2 must equal the host
+          # build's cross output, so the faster host compiler drives the RV64 native tests.
+          - target: riscv64-linux-lp64
+            machine: riscv64
+            runner: ubuntu-24.04-arm
+            native-tests: host
+            timeout: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      OUTPUT: build/bootstrap/${{ matrix.target }}
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install build and trace tools
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          packages="build-essential strace"
+          if [ "$MACHINE" != "$(uname -m)" ]; then
+            packages="$packages qemu-user qemu-user-binfmt"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $packages
+      - name: Build the host compiler and the seed
+        run: |
+          make ccx
+          mkdir -p build/bootstrap
+          ./ccx build bootstrap.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
+      - name: Rebuild three generations
+        run: |
+          python3 tools/bootstrap_linux.py build/bootstrap/seed "$OUTPUT" --target "$TARGET" \
+            --compare-with build/bootstrap/seed
+      - name: Run native tests
+        env:
+          CCX_NATIVE_TARGET: ${{ matrix.target }}
+          CCX_REQUIRE_RUNNERS: ${{ matrix.machine }}
+          DRIVER: ${{ matrix.native-tests }}
+        run: |
+          compiler=./ccx
+          if [ "$DRIVER" = stage ]; then
+            compiler=$OUTPUT/ccx-stage3
+          fi
+          sh tests/native_test.sh "$compiler"
+      - name: Record stage digests
+        run: |
+          {
+            printf '### %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET"
+            sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload bootstrap logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bootstrap-${{ matrix.target }}-${{ inputs.ref }}
+          path: |
+            build/bootstrap/*/bootstrap.log
+            build/bootstrap/*/process-*.trace
+            build/test/run-*/mutation.log
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS ${{ matrix.target }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos-lp64, x86-64-macos-lp64]
+    env:
+      # The runner's default Xcode 16.4 SDK exposes MAX_INPUT to a pinned host seed.
+      DEVELOPER_DIR: /Applications/Xcode_26.1.app/Contents/Developer
+      TARGET: ${{ matrix.target }}
+      OUTPUT: build/bootstrap/${{ matrix.target }}
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install LLVM and verify Rosetta
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install llvm@20
+          if ! arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+      - name: Build the host compiler and the seed
+        run: |
+          make ccx
+          mkdir -p build/bootstrap
+          ./ccx build bootstrap-macos.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
+      - name: Rebuild three generations
+        env:
+          CCX_REQUIRE_RUNNERS: macos-arm64 macos-x86_64 clang
+        run: |
+          export CCX_TEST_CLANG="$(brew --prefix llvm@20)/bin/clang"
+          export CCX_MACHO_CLANG="$CCX_TEST_CLANG"
+          python3 tools/bootstrap_macos.py build/bootstrap/seed "$OUTPUT" --target "$TARGET"
+      - name: Record stage digests
+        run: |
+          {
+            printf '### %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET"
+            sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload bootstrap logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bootstrap-${{ matrix.target }}-${{ inputs.ref }}
+          path: |
+            build/bootstrap/*/bootstrap.log
+            build/test/run-*/mutation.log
+          if-no-files-found: ignore

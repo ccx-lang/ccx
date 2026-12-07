@@ -5,16 +5,33 @@ ccx=$1
 . tests/runner.sh
 runner=
 runnable=1
-case "$(uname -s):$(uname -m)" in
-    Darwin:arm64) target=targets/aarch64-macos-lp64.target ;;
-    Darwin:x86_64) target=targets/x86-64-macos-lp64.target ;;
-    Linux:aarch64) target=targets/aarch64-linux-lp64.target ;;
-    Linux:x86_64) target=targets/x86-64-linux-lp64.target ;;
+# CCX_NATIVE_TARGET selects a Linux target instead of the host's own. A matching Linux host runs
+# its programs directly; other hosts use the runner from tests/runner.sh.
+case "${CCX_NATIVE_TARGET:-}" in
+    '') native_machine= ;;
+    riscv64-linux-lp64) native_machine=riscv64 ;;
+    aarch64-linux-lp64) native_machine=aarch64 ;;
+    x86-64-linux-lp64) native_machine=x86_64 ;;
     *)
-        target=targets/riscv64-linux-lp64.target
-        if find_linux_runner riscv64; then runner=$linux_runner; else runnable=0; fi
+        printf 'native_test.sh: unsupported CCX_NATIVE_TARGET: %s\n' "$CCX_NATIVE_TARGET" >&2
+        exit 1
         ;;
 esac
+if [ -n "$native_machine" ]; then
+    target=targets/$CCX_NATIVE_TARGET.target
+    if find_linux_runner "$native_machine"; then runner=$linux_runner; else runnable=0; fi
+else
+    case "$(uname -s):$(uname -m)" in
+        Darwin:arm64) target=targets/aarch64-macos-lp64.target ;;
+        Darwin:x86_64) target=targets/x86-64-macos-lp64.target ;;
+        Linux:aarch64) target=targets/aarch64-linux-lp64.target ;;
+        Linux:x86_64) target=targets/x86-64-linux-lp64.target ;;
+        *)
+            target=targets/riscv64-linux-lp64.target
+            if find_linux_runner riscv64; then runner=$linux_runner; else runnable=0; fi
+            ;;
+    esac
+fi
 
 fail() {
     printf 'native_test.sh: %s\n' "$1" >&2
@@ -361,7 +378,23 @@ windows_batch_rows() {
     ' "$windows_allocator_mutants" -
 }
 
-# Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
+# Drops the reason after the killing test of each KILLED row. A mutant that reads or writes
+# outside its objects can end in an assertion, a fault, the output limit or a timeout. Which one
+# depends on the heap layout of its mutation binary and, under QEMU, on emulation speed.
+without_reasons() {
+    awk '
+        /^KILLED / {
+            by = index($0, " by ")
+            reason = by ? index(substr($0, by + 4), " (") : 0
+            if (reason)
+                $0 = substr($0, 1, by + 2 + reason)
+        }
+        { print }
+    '
+}
+
+# Splitting into batches keeps the ID, edit, verdict and killing test of every mutant; each binary
+# rejects IDs of other batches.
 for manifest in tests/native/*.build; do
     size=3
     case "$manifest" in
@@ -374,24 +407,8 @@ for manifest in tests/native/*.build; do
     esac
     whole=$(run_tests "$manifest" --mutate || true)
     split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
-    whole_rows=$(mutation_rows "$whole")
-    split_rows=$(mutation_rows "$split")
-    # One data mutant computes an invalid pointer. It can assert or fault on the same test.
-    if [ "$manifest" = tests/native/data.build ]; then
-        reason='s/(code_data sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.data::aligns_objects) \(.*\)$/\1/'
-        whole_rows=$(printf '%s\n' "$whole_rows" | sed -E "$reason")
-        split_rows=$(printf '%s\n' "$split_rows" | sed -E "$reason")
-    fi
-    # Reversing the Wasm data-trimming loop can read beyond the initializer.
-    # Underflowed function counts and reversed local assignment can hit the output
-    # limit or time out first. Compare the edit, verdict and killing test.
-    if [ "$manifest" = tests/native/wasm.build ]; then
-        trim_line=$(awk '/^ +--n;$/ { print NR; exit }' src/wasm.ccx)
-        reason="s|^(KILLED [0-9]+ [^ ]*/wasm\\.ccx:$trim_line:[0-9]+ ccx\\.wasm::write_data sub\\.wrap\\.i32 -> add\\.wrap\\.i32 by [^ ]+) \\(.*\\)$|\\1|"
-        output_limit_reason='s/((wasm_image add\.wrap\.i32 -> sub\.wrap\.i32|ccx\.wasm::edge sub\.wrap\.i32 -> add\.wrap\.i32) by tests\.wasm::writes_typed_control_flow) \((exit 1|timeout)\)$/\1/'
-        whole_rows=$(printf '%s\n' "$whole_rows" | sed -E -e "$reason" -e "$output_limit_reason")
-        split_rows=$(printf '%s\n' "$split_rows" | sed -E -e "$reason" -e "$output_limit_reason")
-    fi
+    whole_rows=$(mutation_rows "$whole" | without_reasons)
+    split_rows=$(mutation_rows "$split" | without_reasons)
     # PE/COFF mutations can corrupt the layout that later code reads. Batch placement can change
     # which test first fails and how it exits, while the ID, edit and verdict must agree.
     if [ "$manifest" = tests/native/windows.build ]; then
