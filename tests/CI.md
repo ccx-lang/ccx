@@ -1,6 +1,6 @@
 # CI 测试矩阵
 
-目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml -f head=BRANCH`。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
+目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
 
 ## 检查分类与放置
 
@@ -46,4 +46,4 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 | Bootstrap / macOS x86-64-macos-lp64 Intel | Bootstrap | `macos-15-intel` | x86-64 原生运行。要求 `macos-x86_64 clang` 运行器 | 同 aarch64，`native_test.sh` 为完整范围。由 Compare outputs 要求通过，本身不是必需检查。`INTEL_UNTIL` 之后不再运行 | 45 分钟 | 同 aarch64 |
 | Bootstrap / Compare outputs | Bootstrap | `ubuntu-24.04` | 无 | 要求以上全部任务成功。下载各自举任务的语料，要求清单完全相同，且每个任务的 Stage 3 摘要等于清单中该目标编译器的摘要 | 10 分钟 | 无 |
 
-每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。Ruleset 要求除 Plan macOS runners、Linux riscv64-linux-lp64 native tests 和 Intel 任务外的全部检查，这三项由 Compare outputs 要求通过。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。
+每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。提交中还没有 `tools/output_corpus.py` 时，Bootstrap 照常三代自举并运行原生单测，跳过语料比较和汇总。该提交的 `native_test.sh` 不接受 macOS 目标时，Rosetta 任务改测 runner 架构的目标。Ruleset 要求除 Plan macOS runners、Linux riscv64-linux-lp64 native tests 和 Intel 任务外的全部检查，这三项由 Compare outputs 要求通过。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。

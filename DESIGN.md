@@ -457,7 +457,7 @@ Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aa
 CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行完整的 Bootstrap 工作流。[自举工作流](.github/workflows/bootstrap.yml) · [逐提交自举](.github/workflows/bootstrap-commits.yml)
 
 ```sh
-gh workflow run bootstrap-commits.yml -f head=BRANCH
+gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH
 gh run watch
 ```
 

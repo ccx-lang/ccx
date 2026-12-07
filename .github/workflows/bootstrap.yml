@@ -116,6 +116,16 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Detect the output corpus
+        id: commit
+        run: |
+          # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
+          if [ -f tools/output_corpus.py ]; then
+            echo corpus=true >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
+            echo corpus=false >> "$GITHUB_OUTPUT"
+          fi
       - name: Install build and trace tools
         env:
           MACHINE: ${{ matrix.machine }}
@@ -136,10 +146,10 @@ jobs:
           python3 tools/bootstrap_linux.py build/bootstrap/seed "$OUTPUT" --target "$TARGET" \
             --compare-with build/bootstrap/seed
       - name: Compare the outputs of the host build and Stage 3
-        if: ${{ matrix.bootstrap }}
+        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
         run: python3 tools/output_corpus.py job ./ccx "$OUTPUT/ccx-stage3" "$TARGET" build/corpus
       - name: Upload the output corpus
-        if: ${{ matrix.bootstrap }}
+        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: corpus-${{ matrix.id }}-${{ inputs.ref }}
@@ -197,6 +207,16 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Detect the output corpus
+        id: commit
+        run: |
+          # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
+          if [ -f tools/output_corpus.py ]; then
+            echo corpus=true >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
+            echo corpus=false >> "$GITHUB_OUTPUT"
+          fi
       - name: Install LLVM and verify Rosetta on Apple silicon
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -221,10 +241,23 @@ jobs:
         run: |
           export CCX_TEST_CLANG="$(brew --prefix llvm@20)/bin/clang"
           export CCX_MACHO_CLANG="$CCX_TEST_CLANG"
+          # tests/native_test.sh of earlier commits rejects macOS targets before running any test.
+          # Those commits test the target of the runner's architecture, as their own CI did.
+          if [ -n "$CCX_NATIVE_TARGET" ]; then
+            probe=$(sh tests/native_test.sh /nonexistent/ccx 2>&1 || true)
+            case $probe in
+              *"unsupported CCX_NATIVE_TARGET"*)
+                echo "::notice::tests/native_test.sh of this commit rejects $CCX_NATIVE_TARGET and tests $(uname -m) instead."
+                unset CCX_NATIVE_TARGET
+                ;;
+            esac
+          fi
           python3 tools/bootstrap_macos.py build/bootstrap/seed "$OUTPUT" --target "$TARGET"
       - name: Compare the outputs of the host build and Stage 3
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
         run: python3 tools/output_corpus.py job ./ccx "$OUTPUT/ccx-stage3" "$TARGET" build/corpus
       - name: Upload the output corpus
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: corpus-${{ matrix.id }}-${{ inputs.ref }}
@@ -261,12 +294,24 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Detect the output corpus
+        id: commit
+        run: |
+          # Commits before tools/output_corpus.py bootstrap as before, without comparing outputs.
+          if [ -f tools/output_corpus.py ]; then
+            echo corpus=true >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
+            echo corpus=false >> "$GITHUB_OUTPUT"
+          fi
       - name: Download the output corpora
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: corpus-*-${{ inputs.ref }}
           path: build/corpora
       - name: Compare the corpora and Stage 3 digests
+        if: ${{ steps.commit.outputs.corpus == 'true' }}
         env:
           CORPORA: ${{ needs.plan.outputs.corpora }}
           REF: ${{ inputs.ref }}
