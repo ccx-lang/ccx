@@ -58,7 +58,8 @@ sh tests/optimize.sh "$report/run-ccx"
 if [ -n "$runner" ]; then
     skip_check native-tests 'run the whole coverage workflow in the target environment to test driver and worker PIDs'
 else
-    sh tests/native_test.sh "$report/run-ccx"
+    # The coverage baselines include the mutation suites, whatever make check selected.
+    CCX_NATIVE_SCOPE=full sh tests/native_test.sh "$report/run-ccx"
 fi
 for invocation in "$report"/profiles/run.*; do
     set -- "$invocation"/*.profile
