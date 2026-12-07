@@ -1022,7 +1022,8 @@ def run(args, report):
     env["CCX_REQUIRE_RUNNERS"] = " ".join(dict.fromkeys([*requested, *required_checks(env)]))
     env = native_environment(env)
     command([unit], report / "unit.log", env)
-    for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py", "tests/native_scope_test.py"):
+    for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py", "tests/native_scope_test.py",
+                 "tests/pre_commit_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
