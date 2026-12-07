@@ -29,6 +29,19 @@ has_unused() {
     printf '%s\n' "$result" | grep -Eq "unreferenced private definition: $1\$"
 }
 
+expect_unused_set() {
+    expected=$1
+    shift
+    status=0
+    result=$("$ccx" "$@" 2>&1) || status=$?
+    names=$(printf '%s\n' "$result" | sed -n 's/^.*unreferenced private definition: //p' | LC_ALL=C sort)
+    if [ "$status" -ne 1 ] || [ "$names" != "$expected" ]; then
+        printf 'expected exactly these unused definitions (status 1):\n%s\ngot status %s\n%s\n' \
+            "$expected" "$status" "$result" >&2
+        exit 1
+    fi
+}
+
 cat > "$work/usage.ccx" <<'SOURCE'
 module tests.usage;
 int main(void) { return 0; }
@@ -51,6 +64,53 @@ expect_unused 2 tested_only test "$work/test.build" --list
 
 printf 'module tests.usage;\ntypedef char Buffer[sizeof tested_only];\n#test\nvoid sees_size(void) { assert(sizeof(Buffer) > 0); }\n' > "$work/test.ccx"
 expect_unused 2 tested_only test "$work/test.build" --list
+
+cat > "$work/usage.ccx" <<'SOURCE'
+module tests.usage;
+static int hidden;
+static char unused_buf[sizeof hidden];
+int main(void) { return 0; }
+SOURCE
+expect_unused_set 'hidden
+unused_buf' build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
+
+cat > "$work/usage.ccx" <<'SOURCE'
+module tests.usage;
+static int first_bound, second_bound;
+static char first[sizeof first_bound], second[sizeof second_bound];
+int main(void) { return sizeof second; }
+SOURCE
+expect_unused_set 'first
+first_bound' build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
+sed 's/return sizeof second;/return sizeof first;/' "$work/usage.ccx" > "$work/swapped.ccx"
+mv "$work/swapped.ccx" "$work/usage.ccx"
+expect_unused_set 'second
+second_bound' build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
+
+cat > "$work/usage.ccx" <<'SOURCE'
+module tests.usage;
+static int first_bound, second_bound;
+struct Item { int value; };
+impl Item {
+    int first(char bytes[sizeof first_bound]) { return self->value + (bytes != 0); }
+    int second(char bytes[sizeof second_bound]) { return self->value + (bytes != 0); }
+}
+int main(void) { struct Item item = {0}; return item.second(0); }
+SOURCE
+expect_unused_set 'Item::first
+first_bound' build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
+sed 's/return item.second(0);/return item.first(0);/' "$work/usage.ccx" > "$work/swapped.ccx"
+mv "$work/swapped.ccx" "$work/usage.ccx"
+expect_unused_set 'Item::second
+second_bound' build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
+
+cat > "$work/usage.ccx" <<'SOURCE'
+module tests.usage;
+static int hidden;
+int main(void) { static char unused_buf[sizeof hidden]; return 0; }
+SOURCE
+expect_unused_set 'hidden
+unused_buf' build "$work/build.ccx" --emit=obj -o "$work/ordinary.o"
 
 cat > "$work/usage.ccx" <<'SOURCE'
 module tests.usage;

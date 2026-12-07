@@ -54,6 +54,8 @@ MUTATIONS = (
      "if (test && !test_syntax(c))\n                    abi::fail(loc, \"test syntax", "test_source.sh"),
     ("cache-reference-target", "build.ccx", "usage->references[i].target[types::NAME_SIZE - 1]",
      "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
+    ("declarator-reference-origin", "c.ccx", "usage->references[first_reference].origin = i + 1;",
+     "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
 )
 
 

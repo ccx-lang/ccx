@@ -765,8 +765,14 @@ static int test_syntax(Frontend *c)
     return c->tests && c->unit && c->unit->test_root && (!c->unit->test_path || c->test.source);
 }
 
-/* Origins are one-based so zero can represent declarations outside any definition. */
-static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, source::Location loc)
+static unsigned usage_mark(Frontend *c)
+{
+    return c->unit ? c->unit->usage.reference_count : 0;
+}
+
+/* Bind the references collected while parsing this declarator before lowering the definition. */
+static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, unsigned first_reference,
+                                 source::Location loc)
 {
     types::SourceUsage *usage;
     types::SourceDefinition *definition;
@@ -776,18 +782,22 @@ static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, 
     usage = &c->unit->usage;
     for (i = 0; i < usage->definition_count; ++i)
         if (!abi::strcmp(usage->definitions[i].name, name))
-            return i + 1;
-    if (i == usage->definition_capacity) {
-        usage->definition_capacity = i ? i * 2 : 16;
-        usage->definitions = abi::host_resize(usage->definitions,
-                             usage->definition_capacity * sizeof *usage->definitions);
+            break;
+    if (i == usage->definition_count) {
+        if (i == usage->definition_capacity) {
+            usage->definition_capacity = i ? i * 2 : 16;
+            usage->definitions = abi::host_resize(usage->definitions,
+                                 usage->definition_capacity * sizeof *usage->definitions);
+        }
+        definition = &usage->definitions[usage->definition_count++];
+        abi::memset(definition, 0, sizeof *definition);
+        abi::strcpy(definition->name, name);
+        definition->line = loc.line;
+        definition->column = loc.column;
+        definition->flags = flags | (test_syntax(c) ? types::DEF_TEST : 0);
     }
-    definition = &usage->definitions[usage->definition_count++];
-    abi::memset(definition, 0, sizeof *definition);
-    abi::strcpy(definition->name, name);
-    definition->line = loc.line;
-    definition->column = loc.column;
-    definition->flags = flags | (test_syntax(c) ? types::DEF_TEST : 0);
+    for (; first_reference < usage->reference_count; ++first_reference)
+        usage->references[first_reference].origin = i + 1;
     return i + 1;
 }
 
@@ -3262,7 +3272,7 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
 }
 
 static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
-                               source::Location loc);
+                               unsigned first_reference, source::Location loc);
 
 static void declaration(Frontend *c, unsigned scope)
 {
@@ -3276,6 +3286,7 @@ static void declaration(Frontend *c, unsigned scope)
     do {
         source::Location loc = c->p->loc;
         char name_text[types::NAME_SIZE];
+        unsigned first_reference = usage_mark(c);
         CType type = declarator(c, base, name_text, 1);
         if (static_storage) {
             unsigned index = c->module->global_count;
@@ -3284,7 +3295,7 @@ static void declaration(Frontend *c, unsigned scope)
             abi::strcpy(symbol, "ccx.static.");
             decimal(symbol + abi::strlen(symbol), index);
             entry->global_index = (int)index;
-            global_declaration(c, symbol, name_text, type, 0, 1, loc);
+            global_declaration(c, symbol, name_text, type, 0, 1, first_reference, loc);
         } else {
             int initialized = abi::take(c->p, "=");
             CType allocation = initialized ? complete_array(c, type, loc) : type;
@@ -3754,13 +3765,13 @@ static void statement(Frontend *c)
     --c->statement_depth;
 }
 
-static void definition(Frontend *c, unsigned id, const Declarator *decl, source::Location loc)
+static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigned origin, source::Location loc)
 {
-    unsigned i, scope = c->local_count;
+    unsigned i, scope = c->local_count, previous_origin = c->reference_origin;
     types::Function *f = &c->module->functions[id];
     if (!f->declared || c->cached_function[id])
         abi::fail(loc, "duplicate C function definition", f->name);
-    c->reference_origin = usage_definition(c, f->name, types::DEF_FUNCTION, loc);
+    c->reference_origin = origin;
     c->fn = f;
     c->proto = &c->prototypes[id];
     c->label_count = 0;
@@ -3805,7 +3816,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
         }
         c->end_block();
     }
-    c->reference_origin = 0;
+    c->reference_origin = previous_origin;
 }
 
 static types::int64_t pointer_constant_offset(Frontend *c, Expr index, CType element, source::Location loc)
@@ -3967,7 +3978,7 @@ static int readonly_object(Frontend *c, CType t)
 }
 
 static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
-                               source::Location loc)
+                               unsigned first_reference, source::Location loc)
 {
     types::Module *m = c->module;
     unsigned alignment, size;
@@ -3977,7 +3988,7 @@ static void global_declaration(Frontend *c, const char *id, const char *local_na
     unsigned origin = c->reference_origin;
     types::Global *g;
     if (initialized || !external)
-        c->reference_origin = usage_definition(c, id, 0, loc);
+        c->reference_origin = usage_definition(c, id, 0, first_reference, loc);
     if (local_name && c->reference_origin)
         abi::strcpy(c->unit->usage.definitions[c->reference_origin - 1].local_name, local_name);
     if (initialized)
@@ -4028,7 +4039,7 @@ static void global_declaration(Frontend *c, const char *id, const char *local_na
 }
 
 static void file_object(Frontend *c, const char *id, CType type, int external, int internal,
-                        int c_abi, source::Location loc)
+                        int c_abi, unsigned first_reference, source::Location loc)
 {
     char symbol[types::NAME_SIZE];
     int previous;
@@ -4045,7 +4056,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
     if (c->unit && (!external || is(c, "=")))
         c->unit->defines_symbols = 1;
-    global_declaration(c, symbol, 0, type, external, internal, loc);
+    global_declaration(c, symbol, 0, type, external, internal, first_reference, loc);
     if (c->unit && c->exporting && !c_abi)
         c->global_exports[abi::ir_global(c->module, symbol)] = c->unit;
 }
@@ -4053,7 +4064,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
 typedef struct {
     types::Parser body;
     Declarator decl;
-    unsigned id;
+    unsigned id, origin;
 } ImplMethod;
 
 typedef struct {
@@ -4165,6 +4176,7 @@ static void impl_block(Frontend *c)
         ImplMethod *method;
         MethodSource source;
         CType base, type;
+        unsigned first_reference = usage_mark(c);
         loc = p->loc;
         if (!p->text[0])
             abi::fail(loc, "unterminated impl block", tag);
@@ -4185,6 +4197,8 @@ static void impl_block(Frontend *c)
         method_receiver(c, &method->decl, (unsigned)index, 1, loc);
         declare_method(c, r, m, &method->decl, loc);
         method->id = (unsigned)m->method;
+        method->origin = usage_definition(c, c->module->functions[method->id].name,
+                                          types::DEF_FUNCTION, first_reference, loc);
         method->body = *p;
         if (c->host_c) {
             types::HostEdit *prototype = host_edit(c, start, start);
@@ -4202,7 +4216,7 @@ static void impl_block(Frontend *c)
     for (i = 0; i < count; ++i) {
         ImplMethod *method = &methods[i];
         c->p = &method->body;
-        definition(c, method->id, &method->decl, c->module->functions[method->id].loc);
+        definition(c, method->id, &method->decl, method->origin, c->module->functions[method->id].loc);
     }
     c->p = p;
     if (count)
@@ -4294,7 +4308,7 @@ static void test_definition(Frontend *c)
     types::TestSuite *suite = c->tests;
     Declarator decl;
     types::TestCase *test;
-    unsigned i, id;
+    unsigned i, id, first_reference = usage_mark(c);
     int expect_exit = 0, exit_status = 0;
     char *expected_stderr = 0;
     const char *start = p->token_start;
@@ -4367,7 +4381,7 @@ static void test_definition(Frontend *c)
     decl.type.result = scalar(c, C_VOID);
     id = (unsigned)add_function(c, loc, test->symbol, &decl.type);
     c->unit->defines_symbols = 1;
-    definition(c, id, &decl, loc);
+    definition(c, id, &decl, usage_definition(c, test->symbol, types::DEF_FUNCTION, first_reference, loc), loc);
 }
 
 static void external(Frontend *c)
@@ -4377,6 +4391,7 @@ static void external(Frontend *c)
     source::Location loc = c->p->loc;
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
+    unsigned first_reference;
     c->exporting = c->unit && abi::take(c->p, "export");
     if (c->test.source && c->exporting)
         abi::fail(loc, "test source cannot export declarations", 0);
@@ -4450,6 +4465,7 @@ static void external(Frontend *c)
             abi::fail(loc, "_Noreturn requires a function declaration", 0);
         return;
     }
+    first_reference = usage_mark(c);
     type = declarator(c, base, id_text, 1);
     if (abi::take(c->p, "::")) {
         int index;
@@ -4484,12 +4500,13 @@ static void external(Frontend *c)
         if (!is(c, "(")) {
             if (no_return)
                 abi::fail(loc, "_Noreturn requires a function declaration", id_text);
-            file_object(c, id_text, type, declared, internal, c_abi, loc);
+            file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             while (abi::take(c->p, ",")) {
+                first_reference = usage_mark(c);
                 type = declarator(c, base, id_text, 1);
                 if (ordinary(c, id_text))
                     abi::fail(loc, "declaration conflicts with a typedef name", id_text);
-                file_object(c, id_text, type, declared, internal, c_abi, loc);
+                file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             }
             abi::expect(c->p, ";");
             return;
@@ -4537,7 +4554,7 @@ static void external(Frontend *c)
     if (!abi::take(c->p, ";")) {
         if (c->unit)
             c->unit->defines_symbols = 1;
-        definition(c, (unsigned)id, &decl, loc);
+        definition(c, (unsigned)id, &decl, usage_definition(c, symbol, types::DEF_FUNCTION, first_reference, loc), loc);
     }
 }
 
@@ -5347,23 +5364,11 @@ static void parse_unit(Frontend *c, types::Parser *p, const char *text)
         abi::digest_update(&c->coverage->sources, p->path, abi::strlen(p->path) + 1);
         abi::digest_update(&c->coverage->sources, text, abi::strlen(text) + 1);
     }
-    while (p->text[0]) {
-        types::SourceUsage *usage = c->unit ? &c->unit->usage : 0;
-        unsigned before = usage ? usage->reference_count : 0;
-        unsigned definitions = usage ? usage->definition_count : 0;
-        unsigned i, declaration_origin;
+    /* Declarations without definitions count in their own production or test scope. */
+    c->reference_origin = test_syntax(c) ? types::TEST_DECLARATION_ORIGIN : 0;
+    while (p->text[0])
         external(c);
-        if (!usage)
-            continue;
-        /* Declarators precede their definition. Type-only declarations are roots of their own. */
-        declaration_origin = definitions < usage->definition_count ? definitions + 1 :
-                             test_syntax(c) ? types::TEST_DECLARATION_ORIGIN : 0;
-        for (i = before; i < usage->reference_count; ++i) {
-            types::SourceReference *reference = &usage->references[i];
-            if (!reference->origin)
-                reference->origin = declaration_origin;
-        }
-    }
+    c->reference_origin = 0;
 }
 
 extern "C" void c_parse_covered(types::Module *m, const types::Target *t, types::Parser *p, types::Coverage *coverage)
