@@ -46,6 +46,16 @@ MUTATIONS = (
      "data->size", "data"),
     ("bare-entry-option", "object.ccx", "slot = &options->entry;", "slot = &options->layout;", "bare-options"),
     ("bare-target-option", "object.ccx", "if (!bare)\n        return 0;", "if (bare)\n        return 0;", "bare-options"),
+    ("test-source-usage", "build.ccx",
+     "int test_reference = origin == types::TEST_DECLARATION_ORIGIN ||\n"
+     "                             (origin && (usage->definitions[origin - 1].flags & types::DEF_TEST));",
+     "int test_reference = origin == types::TEST_DECLARATION_ORIGIN;", "source_usage.sh"),
+    ("production-test-directive", "c.ccx", "if (!test_syntax(c))\n                    abi::fail(loc, \"test syntax",
+     "if (test && !test_syntax(c))\n                    abi::fail(loc, \"test syntax", "test_source.sh"),
+    ("cache-reference-target", "build.ccx", "usage->references[i].target[types::NAME_SIZE - 1]",
+     "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
+    ("declarator-reference-origin", "c.ccx", "usage->references[first_reference].origin = i + 1;",
+     "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
 )
 
 
@@ -108,6 +118,8 @@ def record_layouts(clang, objcopy, compilers, report, env):
     if source.count(marker) != 1:
         raise GateError("record layout fixture needs one method insertion point")
     module_source = "module test.record_layout;\n\n" + source.replace("struct Record {", "export struct Record {")
+    module_source = module_source.replace("\nconst unsigned int record_layout[]",
+                                          "\nexport const unsigned int record_layout[]")
     caller = "\nexport int read(const struct Record *record) { return record->read_tag(); }\n"
     methods.write_text(module_source.replace(marker, "int read_tag(void) const;") +
                        "\nint Record::read_tag(void) const { return self->tag; }\n" + caller)
@@ -785,7 +797,8 @@ def mutations(clang, cli, seed, host_views, report):
     for label, filename, old, new, case in MUTATIONS:
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
-        sources = list(UNIT_SOURCES)
+        cli_case = case.endswith(".sh")
+        sources = list(HOST_MODULES if cli_case else UNIT_SOURCES)
         original = ROOT / "src" / filename
         text = original.read_text()
         if text.count(old) != 1:
@@ -793,12 +806,15 @@ def mutations(clang, cli, seed, host_views, report):
         changed = directory / filename
         changed.write_text(text.replace(old, new, 1))
         sources[sources.index(original)] = changed
-        binary = directory / "unit"
+        binary = directory / ("ccx" if cli_case else "unit")
         log = directory / "build.log"
         views = dict(host_views)
         views[original] = project_module(seed, directory, log, original, changed)
         build(clang, sources, binary, [*view_flags(views), "-O1"], log)
-        command([binary, case], directory / "test.log", expected=2)
+        if cli_case:
+            command(["sh", ROOT / "tests" / case, binary], directory / "test.log", expected=1)
+        else:
+            command([binary, case], directory / "test.log", expected=2)
 
 
     directory = report / "mutations" / "module-byte-order"

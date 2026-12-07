@@ -564,24 +564,29 @@ static void write_data(WasmBytes *image, WasmBytes *data, const WasmModule *wasm
     image->section(11, data);
 }
 
-static int export_symbol(const types::Module *module, const types::WasmExport *entry)
+extern "C" const char *wasm_export_name(char symbol[types::NAME_SIZE], const types::WasmExport *entry)
 {
     const char prefix[] = "ccx.module.";
     const char *colon = abi::strchr(entry->symbol, ':');
-    char symbol[types::NAME_SIZE];
     types::size_t scope;
     if (!colon)
-        return abi::ir_function(module, entry->symbol);
+        return entry->symbol;
     scope = (types::size_t)(colon - entry->symbol);
     /* Normalization replaces "::" with "." and prepends the module prefix. */
     if (!scope || colon[1] != ':' || !colon[2] ||
-        abi::strlen(entry->symbol) > sizeof symbol - sizeof prefix + 1)
+        abi::strlen(entry->symbol) > types::NAME_SIZE - sizeof prefix + 1)
         abi::fail(entry->loc, "invalid qualified WebAssembly export symbol", entry->symbol);
     abi::strcpy(symbol, prefix);
     abi::memcpy(symbol + sizeof prefix - 1, entry->symbol, scope);
     symbol[sizeof prefix - 1 + scope] = '.';
     abi::strcpy(symbol + sizeof prefix + scope, colon + 2);
-    return abi::ir_function(module, symbol);
+    return symbol;
+}
+
+static int export_symbol(const types::Module *module, const types::WasmExport *entry)
+{
+    char symbol[types::NAME_SIZE];
+    return abi::ir_function(module, wasm_export_name(symbol, entry));
 }
 
 static void write_exports(WasmBytes *section, const WasmModule *wasm, const types::WasmExport *exports, unsigned count)

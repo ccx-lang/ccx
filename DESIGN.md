@@ -304,6 +304,8 @@ mkdir -p build
 
 目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。构建从 `entry` 指定的模块和 `link` 指定的链接根发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。
 
+缓存条目同时保存源码的定义及引用关系，和模块接口一起校验。构建驱动在重用对象前按当前入口与显式导出列表检查私有定义的可达性。引用关系不计入公开接口摘要，改动模块的私有调用关系可以复用其导入方。
+
 ### 模块中的 `impl` 块
 
 方法的源代码写法见 [语言参考的 impl 块](LANGUAGE.md#impl-块)。公开方法的签名进入所属模块的接口摘要。结构体布局公开时，前端递归公开按值包含的记录，并同时更新已登记方法的链接可见性，因此导出声明与 `impl` 块的先后顺序不影响结果。接口快照在模块分析结束后写出，缓存因此记录最终的布局和可见性。[布局公开回归](tests/modules/layout_lib.ccx) 只改动方法体时，导入方可复用接口缓存。改动公开签名会重新检查直接导入方。`--emit=host-c` 将 `impl` 降为普通 C 函数，投影时方法签名所引用的类型须在签名之外定义。[两模块回归](tests/modules/build.ccx)

@@ -6,6 +6,11 @@ import ccx.abi as abi;
 
 enum { MAX_IMPORTS = 64, MAX_CONFIG_DEPTH = 32 };
 
+typedef struct {
+    const char *name, *path;
+    source::Location loc;
+} TestSource;
+
 typedef struct Manifest {
     const char *target, *output, *entry;
     types::ElfOptions elf;
@@ -14,8 +19,9 @@ typedef struct Manifest {
     const char *libraries[types::MAX_TARGET_IMPORTS];
     types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     types::SourceModule *modules;
+    TestSource *test_sources;
     unsigned source_count, module_count, link_count, test_count, library_count;
-    unsigned wasm_export_count;
+    unsigned wasm_export_count, test_source_count;
 } Manifest;
 
 static int horizontal_space(char ch)
@@ -122,6 +128,27 @@ static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
     }
 }
 
+static char *manifest_module_path(char *name, source::Location loc)
+{
+    char *path = name;
+    int first = 1;
+    while (*path && !horizontal_space(*path)) {
+        char ch = *path++;
+        if (first ? !module_component_first(ch) :
+                    !(module_component_first(ch) || (ch >= '0' && ch <= '9') || ch == '.'))
+            abi::fail(loc, "invalid manifest module name", name);
+        first = ch == '.';
+    }
+    if (first || path - name >= types::NAME_SIZE || !*path)
+        abi::fail(loc, "expected a module name and source path", name);
+    *path++ = 0;
+    while (horizontal_space(*path))
+        ++path;
+    if (!*path)
+        abi::fail(loc, "missing module source path", name);
+    return path;
+}
+
 impl Manifest {
     void add_wasm_export(char *value, source::Location loc)
     {
@@ -147,25 +174,8 @@ impl Manifest {
 
     void add_module(char *value, source::Location loc)
     {
-        char *path = value;
-        types::size_t length;
+        char *path = manifest_module_path(value, loc);
         types::SourceModule *unit;
-        int first = 1;
-        while (*path && !horizontal_space(*path)) {
-            char ch = *path++;
-            if (first ? !module_component_first(ch) :
-                        !(module_component_first(ch) || (ch >= '0' && ch <= '9') || ch == '.'))
-                abi::fail(loc, "invalid manifest module name", value);
-            first = ch == '.';
-        }
-        length = (types::size_t)(path - value);
-        if (!length || first || length >= types::NAME_SIZE || !*path)
-            abi::fail(loc, "module directive requires a module name and source path", value);
-        *path++ = 0;
-        while (horizontal_space(*path))
-            ++path;
-        if (!*path)
-            abi::fail(loc, "missing module source path", value);
         if (!abi::strncmp(value, "target.", 7))
             abi::fail(loc, "module name reserved for target declarations", value);
         if (self->find_module(value))
@@ -177,6 +187,25 @@ impl Manifest {
         abi::memset(unit, 0, sizeof *unit);
         abi::strcpy(unit->name, value);
         unit->path = path;
+    }
+
+    void attach_test_sources(void)
+    {
+        unsigned i, j;
+        for (i = 0; i < self->test_source_count; ++i) {
+            const TestSource *test = &self->test_sources[i];
+            types::SourceModule *unit = self->find_module(test->name);
+            if (!unit)
+                abi::fail(test->loc, "test-source requires a declared module", test->name);
+            if (unit->test_path)
+                abi::fail(test->loc, "duplicate test-source for module", test->name);
+            for (j = 0; j < self->test_count; ++j)
+                if (!abi::strcmp(self->tests[j], test->name))
+                    abi::fail(test->loc, "module cannot use both test and test-source", test->name);
+            unit->test_path = test->path;
+        }
+        abi::host_resize(self->test_sources, 0);
+        self->test_sources = 0;
     }
 
     void read(char *text, const char *path)
@@ -234,6 +263,13 @@ impl Manifest {
                     if (self->test_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many test roots", value);
                     self->tests[self->test_count++] = value;
+                } else if (!abi::strcmp(key, "test-source")) {
+                    const char *test_path = manifest_module_path(value, loc);
+                    if (self->test_source_count == types::MAX_FUNCS)
+                        abi::fail(loc, "too many test sources", value);
+                    self->test_sources = abi::host_resize(self->test_sources,
+                                      (self->test_source_count + 1) * sizeof *self->test_sources);
+                    self->test_sources[self->test_source_count++] = (TestSource){value, test_path, loc};
                 } else if (!abi::strcmp(key, "source")) {
                     if (self->source_count == types::MAX_FUNCS)
                         abi::fail(loc, "too many manifest sources", 0);
@@ -246,6 +282,7 @@ impl Manifest {
         }
         if (!self->source_count && !self->module_count)
             abi::fail((source::Location){path, 0, 0}, "manifest requires at least one source", 0);
+        self->attach_test_sources();
     }
 }
 
@@ -332,7 +369,7 @@ static int import_config(types::Parser *p, const types::Target *target)
 }
 
 static void read_module(const Manifest *m, const types::Target *target, types::SourceModule *unit,
-                        types::SourceModule *builtins)
+                        types::SourceModule *builtins, const types::SourceModule *parent)
 {
     types::CSource source = {0};
     types::Parser *p = &unit->body;
@@ -352,7 +389,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         if (!abi::strcmp(p->text, "#")) {
             types::Parser look = *p;
             abi::next(&look);
-            if (!abi::strcmp(look.text, "test"))
+            if (!abi::strcmp(look.text, "test") || !abi::strcmp(look.text, "mutate"))
                 break;
             enabled = import_config(p, target);
         }
@@ -374,6 +411,10 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         for (i = 0; i < unit->import_count; ++i)
             if (!abi::strcmp(unit->imports[i].alias, import.alias))
                 abi::fail(import.loc, "duplicate import alias", import.alias);
+        if (parent)
+            for (i = 0; i < parent->import_count; ++i)
+                if (!abi::strcmp(parent->imports[i].alias, import.alias))
+                    abi::fail(import.loc, "test import shadows production import alias", import.alias);
         if (unit->import_count == MAX_IMPORTS)
             abi::fail(import.loc, "too many module imports", unit->name);
         unit->imports = abi::host_resize(unit->imports, (unit->import_count + 1) * sizeof *unit->imports);
@@ -390,18 +431,30 @@ typedef struct ModuleBuild {
 } ModuleBuild;
 
 impl ModuleBuild {
-    void visit(types::SourceModule *unit, source::Location loc)
+    void visit(types::SourceModule *unit, source::Location loc, const types::SourceImport *test_import)
     {
         unsigned i;
         if (unit->visit == 2 || unit->kind != types::MODULE_SOURCE)
             return;
         if (unit->visit == 1)
-            abi::fail(loc, "module import cycle reaches", unit->name);
+            abi::fail(test_import ? test_import->loc : loc, "module import cycle reaches", unit->name);
         unit->visit = 1;
-        read_module(self->manifest, self->target, unit, self->builtins);
+        read_module(self->manifest, self->target, unit, self->builtins, 0);
         for (i = 0; i < unit->import_count; ++i) {
             const types::SourceImport *import = &unit->imports[i];
-            self->visit(import->module, import->loc);
+            self->visit(import->module, import->loc, test_import);
+        }
+        if (unit->test_root && unit->test_path) {
+            types::SourceModule *test = abi::host_resize(0, sizeof *test);
+            abi::memset(test, 0, sizeof *test);
+            abi::strcpy(test->name, unit->name);
+            test->path = unit->test_path;
+            unit->test_source = test;
+            read_module(self->manifest, self->target, test, self->builtins, unit);
+            for (i = 0; i < test->import_count; ++i) {
+                const types::SourceImport *import = &test->imports[i];
+                self->visit(import->module, import->loc, import);
+            }
         }
         unit->visit = 2;
         self->order[self->count++] = unit;
@@ -1337,13 +1390,11 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     types::Digest digest;
     unsigned i;
     abi::digest_init(&digest);
-    digest_string(&digest, "ccx-module-2");
+    digest_string(&digest, "ccx-module-4");
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     digest_string(&digest, module->name);
     digest_number(&digest, module == entry);
-    /* A test root accepts assert statements in every function and reserves the name. */
-    digest_number(&digest, module->test_root);
     digest_string(&digest, module->text);
     digest_number(&digest, module->import_count);
     for (i = 0; i < module->import_count; ++i) {
@@ -1382,6 +1433,57 @@ static types::uint64_t cache_length(const unsigned char *bytes)
     return length;
 }
 
+/* The usage graph is private cache metadata, independent of the exported interface digest. */
+static int restore_usage(types::SourceUsage *usage, const unsigned char *data, types::size_t size)
+{
+    types::uint64_t definitions, references;
+    types::size_t definition_size, reference_size;
+    unsigned i;
+    if (size < 16)
+        return 0;
+    definitions = cache_length(data);
+    references = cache_length(data + 8);
+    size -= 16;
+    if (definitions > types::MAX_FUNCS + types::MAX_GLOBALS ||
+        definitions > size / sizeof *usage->definitions)
+        return 0;
+    definition_size = definitions * sizeof *usage->definitions;
+    size -= definition_size;
+    if (references > size / sizeof *usage->references || references > 4294967295UL)
+        return 0;
+    reference_size = references * sizeof *usage->references;
+    if (reference_size != size)
+        return 0;
+    if (definition_size) {
+        usage->definitions = abi::host_resize(0, definition_size);
+        abi::memcpy(usage->definitions, data + 16, definition_size);
+    }
+    if (reference_size) {
+        usage->references = abi::host_resize(0, reference_size);
+        abi::memcpy(usage->references, data + 16 + definition_size, reference_size);
+    }
+    for (i = 0; i < definitions; ++i)
+        if (usage->definitions[i].name[types::NAME_SIZE - 1] ||
+            usage->definitions[i].local_name[types::NAME_SIZE - 1])
+            break;
+    if (i == definitions) {
+        /* Cached builds have no test sources and cannot contain test-only origins. */
+        for (i = 0; i < references; ++i)
+            if (usage->references[i].origin > definitions ||
+                usage->references[i].target[types::NAME_SIZE - 1])
+                break;
+        if (i == references) {
+            usage->definition_count = (unsigned)definitions;
+            usage->reference_count = (unsigned)references;
+            return 1;
+        }
+    }
+    abi::host_resize(usage->definitions, 0);
+    abi::host_resize(usage->references, 0);
+    abi::memset(usage, 0, sizeof *usage);
+    return 0;
+}
+
 static int matching_cache_format(types::ObjectFormat format, const unsigned char *bytes, types::uint64_t size)
 {
     if (!size)
@@ -1413,11 +1515,12 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
         types::size_t payload = size - CACHE_TRAILER;
         const unsigned char *trailer = bytes + payload;
         types::uint64_t object = cache_length(trailer), interface = cache_length(trailer + 8);
-        if (interface && object <= payload && payload - object == interface &&
+        if (interface && object <= payload && interface <= payload - object &&
             matching_cache_format(cache->format, bytes, object) &&
             !abi::memcmp(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE)) {
             digest_bytes(checksum, bytes, size - types::DIGEST_SIZE);
-            if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum)) {
+            if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum) &&
+                restore_usage(&unit->usage, bytes + object + interface, payload - object - interface)) {
                 unit->artifact = bytes;
                 unit->object_size = object;
                 unit->interface_data = bytes + object;
@@ -1435,9 +1538,12 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
                                 const types::ObjectImage *object)
 {
     types::size_t object_size = object ? object->size : 0;
-    types::size_t payload = object_size + unit->interface_size;
+    const types::SourceUsage *usage = &unit->usage;
+    types::size_t definition_size = usage->definition_count * sizeof *usage->definitions;
+    types::size_t reference_size = usage->reference_count * sizeof *usage->references;
+    types::size_t payload = object_size + unit->interface_size + 16 + definition_size + reference_size;
     types::size_t length = payload + CACHE_TRAILER;
-    unsigned char *bytes, *trailer;
+    unsigned char *bytes, *trailer, *graph;
     char *path;
     /* Do not publish a Wasm cache entry the reader cannot use. */
     if (cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE)
@@ -1448,6 +1554,13 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     if (object)
         abi::memcpy(bytes, object->bytes, object_size);
     abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
+    graph = bytes + object_size + unit->interface_size;
+    abi::put_le(graph, usage->definition_count, 8);
+    abi::put_le(graph + 8, usage->reference_count, 8);
+    if (definition_size)
+        abi::memcpy(graph + 16, usage->definitions, definition_size);
+    if (reference_size)
+        abi::memcpy(graph + 16 + definition_size, usage->references, reference_size);
     abi::put_le(trailer, object_size, 8);
     abi::put_le(trailer + 8, unit->interface_size, 8);
     abi::memcpy(trailer + 16, unit->interface_digest, types::DIGEST_SIZE);
@@ -1562,8 +1675,99 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
 }
 
 static int test_matches(const char *name, const char *filter);
+static void source_name(char out[types::NAME_SIZE + 2], const char *symbol);
 static void check_mutation_scopes(const types::Module *ir, const types::ModuleOwnership *owners,
                                   types::SourceModule *const *modules, const types::TestSuite *suite);
+
+static int usage_selected(const Manifest *manifest, const types::SourceModule *unit,
+                          const types::SourceDefinition *definition)
+{
+    unsigned i;
+    if (definition->flags & types::DEF_ROOT)
+        return 1;
+    if (!(definition->flags & types::DEF_FUNCTION))
+        return 0;
+    if (manifest->entry && !abi::strcmp(manifest->entry, unit->name)) {
+        types::size_t prefix = sizeof "ccx.module." - 1 + abi::strlen(unit->name);
+        if (abi::strlen(definition->name) == prefix + sizeof ".main" - 1 &&
+            !abi::strcmp(definition->name + prefix, ".main"))
+            return 1;
+    }
+    for (i = 0; i < manifest->wasm_export_count; ++i) {
+        char symbol[types::NAME_SIZE];
+        const char *name = abi::wasm_export_name(symbol, &manifest->wasm_exports[i]);
+        if (!abi::strcmp(definition->name, name))
+            return 1;
+    }
+    return 0;
+}
+
+static const char *usage_name(char out[types::NAME_SIZE + 2], const types::SourceDefinition *definition)
+{
+    const char *name = definition->name, *dot;
+    if (definition->local_name[0])
+        return definition->local_name;
+    if (!abi::strncmp(name, "__ccx_m_", 8)) {
+        source_name(out, name);
+        name = out;
+    }
+    dot = abi::strrchr(name, '.');
+    return dot ? dot + 1 : name;
+}
+
+static int check_source_usage(const Manifest *manifest, const types::SourceModule *unit)
+{
+    const types::SourceUsage *usage = &unit->usage;
+    unsigned i, j;
+    unsigned *targets;
+    unsigned char *used;
+    int changed, rejected = 0;
+    if (!usage->definition_count)
+        return 0;
+    used = abi::host_resize(0, usage->definition_count);
+    targets = abi::host_resize(0, usage->reference_count * sizeof *targets);
+    for (i = 0; i < usage->definition_count; ++i)
+        used[i] = usage_selected(manifest, unit, &usage->definitions[i]);
+    for (i = 0; i < usage->reference_count; ++i) {
+        const types::SourceReference *ref = &usage->references[i];
+        unsigned origin = ref->origin;
+        int test_reference = origin == types::TEST_DECLARATION_ORIGIN ||
+                             (origin && (usage->definitions[origin - 1].flags & types::DEF_TEST));
+        targets[i] = usage->definition_count;
+        for (j = 0; j < usage->definition_count; ++j)
+            if (!abi::strcmp(ref->target, usage->definitions[j].name) &&
+                (!test_reference || (usage->definitions[j].flags & types::DEF_TEST))) {
+                targets[i] = j;
+                break;
+            }
+    }
+    do {
+        changed = 0;
+        for (i = 0; i < usage->reference_count; ++i) {
+            unsigned target = targets[i];
+            unsigned origin = usage->references[i].origin;
+            if (target < usage->definition_count && !used[target] &&
+                (!origin || origin == types::TEST_DECLARATION_ORIGIN || used[origin - 1])) {
+                used[target] = 1;
+                changed = 1;
+            }
+        }
+    } while (changed);
+    for (i = 0; i < usage->definition_count; ++i) {
+        const types::SourceDefinition *definition = &usage->definitions[i];
+        if (!used[i]) {
+            char name[types::NAME_SIZE + 2];
+            source::Location loc = {unit->test_source && (definition->flags & types::DEF_TEST)
+                                  ? unit->test_source->path : unit->path,
+                                  definition->line, definition->column};
+            abi::host_diagnostic(loc, "unreferenced private definition", usage_name(name, definition));
+            rejected = 1;
+        }
+    }
+    abi::host_resize(targets, 0);
+    abi::host_resize(used, 0);
+    return rejected;
+}
 
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ObjectImage *objects, types::BuildFormat format, const char *output,
@@ -1595,16 +1799,22 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     }
     for (i = 0; i < m->test_count; ++i) {
         types::SourceModule *unit = m->find_module(m->tests[i]);
-        if (!unit || unit->test_root)
+        if (!unit || unit->test_module)
             abi::fail((source::Location){0}, "invalid or duplicate test root", m->tests[i]);
-        unit->test_root = 1;
-        if (tests)
+        unit->test_module = 1;
+        if (tests) {
+            unit->test_root = 1;
             unit->visit = -1;
+        }
     }
     for (i = 0; i < m->module_count; ++i) {
         types::SourceModule *unit = &m->modules[i];
         unsigned at;
-        if ((entry || m->link_count || tests || unit->test_root) && unit != entry && unit->visit != -1)
+        if (tests && unit->test_path) {
+            unit->test_root = 1;
+            unit->visit = -1;
+        }
+        if ((entry || m->link_count || tests || unit->test_module) && unit != entry && unit->visit != -1)
             continue;
         at = root_count++;
         while (at && abi::strcmp(roots[at - 1]->name, unit->name) > 0) {
@@ -1616,7 +1826,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     if (!root_count)
         abi::fail((source::Location){0}, "manifest selects no modules", 0);
     for (i = 0; i < root_count; ++i)
-        build.visit(roots[i], (source::Location){roots[i]->path, 1, 1});
+        build.visit(roots[i], (source::Location){roots[i]->path, 1, 1}, 0);
     if (stats->enabled) {
         stats->scanned = build.count;
         stats->scanning = abi::host_monotonic_ns() - begin;
@@ -1625,6 +1835,13 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests ? &owners : 0, cache, format == types::BUILD_HOST_C,
                          coverage, tests);
+    {
+        int rejected = 0;
+        for (i = 0; i < build.count; ++i)
+            rejected |= check_source_usage(m, build.order[i]);
+        if (rejected)
+            abi::fail((source::Location){0}, "private definition check failed", 0);
+    }
     if (tests) {
         for (i = 0; i < tests->count; ++i)
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
@@ -1665,9 +1882,17 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         stats->generation = abi::host_monotonic_ns() - begin;
     abi::ir_free_module(ir);
     for (i = 0; i < m->module_count; ++i) {
+        types::SourceModule *test = m->modules[i].test_source;
+        if (test) {
+            abi::host_resize(test->text, 0);
+            abi::host_resize(test->imports, 0);
+            abi::host_resize(test, 0);
+        }
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
         abi::host_resize(m->modules[i].host_edits, 0);
+        abi::host_resize(m->modules[i].usage.definitions, 0);
+        abi::host_resize(m->modules[i].usage.references, 0);
     }
     return object_count;
 }
@@ -1713,6 +1938,12 @@ static void prepare_build_outputs(const Manifest *config, const char *manifest, 
     abi::host_resize(header, 0);
 }
 
+static void check_test_source_target(const Manifest *config, const types::Target *target, const char *manifest)
+{
+    if (config->test_source_count && target->format == types::OBJECT_WASM)
+        abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support test-source", target->name);
+}
+
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
@@ -1754,14 +1985,15 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
+    check_test_source_target(&config, t, manifest);
     wasm = t->format == types::OBJECT_WASM;
     bare = abi::check_elf_options(&config.elf, t, format == types::BUILD_EXECUTABLE, profile != 0,
                                   (source::Location){manifest, 0, 0});
     prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
     if (wasm && (format == types::BUILD_HOST_C || profile || config.entry || config.test_count))
         abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support hosted build options", t->name);
-    if (config.wasm_export_count && (!wasm || format != types::BUILD_EXECUTABLE))
-        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly executable output", t->name);
+    if (config.wasm_export_count && !wasm)
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
     if (config.module_count)
@@ -3187,16 +3419,21 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     config.read(text, manifest);
     if (config.wasm_export_count)
         abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", 0);
-    if (!config.test_count || config.source_count)
+    if ((!config.test_count && !config.test_source_count) || config.source_count)
         abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
     target_path = options->target_path ? options->target_path : config.target;
     if (!target_path)
         abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
-    if (profile)
+    if (profile) {
         check_build_output_path(&config, manifest, target_path, options->coverage_map);
+        for (i = 0; i < config.module_count; ++i)
+            if (config.modules[i].test_path && path_alias(options->coverage_map, config.modules[i].test_path))
+                abi::fail((source::Location){manifest, 0, 0}, "output path matches input", options->coverage_map);
+    }
     description = abi::host_read(target_path);
     abi::parser_init(&parser, target_path, description);
     abi::target_parse(target, &parser);
+    check_test_source_target(&config, target, manifest);
     abi::check_elf_options(&config.elf, target, 0, 0, parser.loc);
     if (!abi::strcmp(target->os, "none") && !options->list)
         abi::fail(parser.loc, "native test execution requires a hosted target", target->name);
@@ -3209,7 +3446,7 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
         coverage.test_profiles = 1;
     }
     compile_modules(&config, target, module, code, options->list ? 0 : objects, types::BUILD_OBJECT,
-                    0, &cache, &stats, profile, types::OPT_NONE, &suite);
+                    0, &cache, &stats, profile, options->optimization, &suite);
     if (!suite.count)
         abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", 0);
     if (options->list) {

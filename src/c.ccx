@@ -108,17 +108,23 @@ typedef struct {
     source::Location fallback_end;
 } Switch;
 
+typedef struct {
+    const types::SourceModule *source;
+    unsigned functions, globals, locals, records, enums;
+} TestScope;
+
 typedef struct Frontend {
     types::Parser *p;
     types::Module *module;
     const types::Target *target;
     types::SourceModule *unit;
+    TestScope test;
     const types::SourceModule *entry;
     types::ModuleOwnership *owners;
     types::Coverage *coverage;
     types::TestSuite *tests;
     unsigned coverage_functions[2];
-    unsigned unit_index;
+    unsigned unit_index, reference_origin;
     int exporting, host_c;
     unsigned host_static_edits[types::MAX_FUNCS];
     const types::SourceModule *function_exports[types::MAX_FUNCS];
@@ -178,21 +184,38 @@ static const Local *ordinary(Frontend *c, const char *id)
     return 0;
 }
 
-static const types::SourceModule *read_name(Frontend *c, types::Parser *p, char id[types::NAME_SIZE])
+static const types::SourceModule *import_alias(const types::SourceModule *unit, const char *id)
 {
     unsigned i;
+    for (i = 0; i < unit->import_count; ++i)
+        if (!abi::strcmp(id, unit->imports[i].alias))
+            return unit->imports[i].module;
+    return 0;
+}
+
+static const types::SourceModule *visible_import(Frontend *c, const char *id)
+{
+    const types::SourceModule *found = c->test.source ? import_alias(c->test.source, id) : 0;
+    return found ? found : import_alias(c->unit, id);
+}
+
+static const types::SourceModule *read_name(Frontend *c, types::Parser *p, char id[types::NAME_SIZE])
+{
+    const types::SourceModule *found;
     source::Location loc = p->loc;
     abi::name(p, id);
     if (!c->unit || !abi::take(p, "::"))
         return 0;
-    for (i = 0; i < c->unit->import_count; ++i) {
-        const types::SourceImport *import = &c->unit->imports[i];
-        if (!abi::strcmp(id, import->alias)) {
-            abi::name(p, id);
-            return import->module;
-        }
-    }
-    abi::fail(loc, "unknown module import alias", id);
+    found = visible_import(c, id);
+    if (!found)
+        abi::fail(loc, "unknown module import alias", id);
+    abi::name(p, id);
+    return found;
+}
+
+static int module_symbol_fits(const types::SourceModule *unit, const char *id)
+{
+    return sizeof "ccx.module." + abi::strlen(unit->name) + 1 + abi::strlen(id) <= types::NAME_SIZE;
 }
 
 static void scoped_symbol(char out[types::NAME_SIZE], const types::SourceModule *unit, const char *id, source::Location loc)
@@ -201,7 +224,7 @@ static void scoped_symbol(char out[types::NAME_SIZE], const types::SourceModule 
         abi::strcpy(out, id);
         return;
     }
-    if (sizeof "ccx.module." + abi::strlen(unit->name) + 1 + abi::strlen(id) > types::NAME_SIZE)
+    if (!module_symbol_fits(unit, id))
         abi::fail(loc, "qualified module symbol exceeds length limit", id);
     abi::strcpy(out, "ccx.module.");
     abi::strcat(out, unit->name);
@@ -259,6 +282,27 @@ static void function_symbol(Frontend *c, char out[types::NAME_SIZE], const types
         abi::strcpy(out, "main");
     else
         object_symbol(c, out, unit, id, loc);
+}
+
+static void check_test_declaration(Frontend *c, const char *id, source::Location loc)
+{
+    unsigned i;
+    if (!c->test.source)
+        return;
+    if (foreign_name(c, c->unit, id) || import_alias(c->unit, id))
+        abi::fail(loc, "test declaration shadows production name", id);
+    if (module_symbol_fits(c->unit, id)) {
+        char symbol[types::NAME_SIZE];
+        int f, g;
+        scoped_symbol(symbol, c->unit, id, loc);
+        f = abi::ir_function(c->module, symbol);
+        g = abi::ir_global(c->module, symbol);
+        if ((f >= 0 && (unsigned)f < c->test.functions) || (g >= 0 && (unsigned)g < c->test.globals))
+            abi::fail(loc, "test declaration shadows production name", id);
+    }
+    for (i = 0; i < c->test.locals; ++i)
+        if (!abi::strcmp(c->locals[i].name, id))
+            abi::fail(loc, "test declaration shadows production name", id);
 }
 
 static const Local *file_name(Frontend *c, const types::SourceModule *unit, const char *id)
@@ -716,9 +760,70 @@ static CType array_suffix(Frontend *c, CType base)
 
 /* Every function of a test-root module accepts the assert statement, so its modules cannot also
    declare assert as a name. */
+static int test_syntax(Frontend *c)
+{
+    return c->tests && c->unit && c->unit->test_root && (!c->unit->test_path || c->test.source);
+}
+
+static unsigned usage_mark(Frontend *c)
+{
+    return c->unit ? c->unit->usage.reference_count : 0;
+}
+
+/* Bind the references collected while parsing this declarator before lowering the definition. */
+static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, unsigned first_reference,
+                                 source::Location loc)
+{
+    types::SourceUsage *usage;
+    types::SourceDefinition *definition;
+    unsigned i;
+    if (!c->unit)
+        return 0;
+    usage = &c->unit->usage;
+    for (i = 0; i < usage->definition_count; ++i)
+        if (!abi::strcmp(usage->definitions[i].name, name))
+            break;
+    if (i == usage->definition_count) {
+        if (i == usage->definition_capacity) {
+            usage->definition_capacity = i ? i * 2 : 16;
+            usage->definitions = abi::host_resize(usage->definitions,
+                                 usage->definition_capacity * sizeof *usage->definitions);
+        }
+        definition = &usage->definitions[usage->definition_count++];
+        abi::memset(definition, 0, sizeof *definition);
+        abi::strcpy(definition->name, name);
+        definition->line = loc.line;
+        definition->column = loc.column;
+        definition->flags = flags | (test_syntax(c) ? types::DEF_TEST : 0);
+    }
+    for (; first_reference < usage->reference_count; ++first_reference)
+        usage->references[first_reference].origin = i + 1;
+    return i + 1;
+}
+
+static void usage_reference(Frontend *c, const char *name)
+{
+    types::SourceUsage *usage;
+    types::SourceReference *reference;
+    unsigned i;
+    if (!c->unit)
+        return;
+    usage = &c->unit->usage;
+    i = usage->reference_count;
+    if (i == usage->reference_capacity) {
+        usage->reference_capacity = i ? i * 2 : 32;
+        usage->references = abi::host_resize(usage->references,
+                            usage->reference_capacity * sizeof *usage->references);
+    }
+    reference = &usage->references[usage->reference_count++];
+    abi::memset(reference, 0, sizeof *reference);
+    reference->origin = c->reference_origin;
+    abi::strcpy(reference->target, name);
+}
+
 static void check_test_name(Frontend *c, const char *id, source::Location loc)
 {
-    if (c->unit && c->unit->test_root && !abi::strcmp(id, "assert"))
+    if (test_syntax(c) && !abi::strcmp(id, "assert"))
         abi::fail(loc, "assert is reserved in a native test root module", id);
 }
 
@@ -880,17 +985,18 @@ static void record_body(Frontend *c, Record *r, unsigned index)
 static CType enum_type(Frontend *c, int file_scope)
 {
     types::Parser *p = c->p;
-    char tag[types::NAME_SIZE] = {0};
+    char tag[types::NAME_SIZE] = {0}, id[types::NAME_SIZE];
     const types::SourceModule *imported = 0;
     unsigned i = c->enum_count;
     source::Location loc = p->loc;
     if (!is(c, "{")) {
-        char id[types::NAME_SIZE];
         imported = read_name(c, p, id);
         scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i]); ++i)
             continue;
     }
+    if (c->test.source && !imported && i < c->test.enums && (is(c, "{") || is(c, ";")))
+        abi::fail(loc, "test declaration shadows production enum", id);
     if (abi::take(p, "{")) {
         types::int64_t n = 0;
         if (!file_scope || imported)
@@ -906,6 +1012,7 @@ static CType enum_type(Frontend *c, int file_scope)
             loc = p->loc;
             check_test_name(c, p->text, loc);
             abi::name(p, id);
+            check_test_declaration(c, id, loc);
             scoped_symbol(symbol, c->unit, id, loc);
             if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
                 abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
@@ -981,7 +1088,7 @@ static CType base_type(Frontend *c, int file_scope)
         base = e.kind;
         ref = e.ref;
     } else if (is(c, "struct") || is(c, "union")) {
-        char tag[types::NAME_SIZE] = {0};
+        char tag[types::NAME_SIZE] = {0}, id[types::NAME_SIZE];
         const types::SourceModule *imported = 0;
         source::Location loc = p->loc;
         int is_union = abi::take(p, "union");
@@ -989,13 +1096,15 @@ static CType base_type(Frontend *c, int file_scope)
         if (!is_union)
             abi::expect(p, "struct");
         if (!is(c, "{")) {
-            char id[types::NAME_SIZE];
             imported = read_name(c, p, id);
             scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         }
         index = tag[0] ? tag_id(c, tag) : -1;
         if (imported && (index < 0 || !c->records[index].exported))
             abi::fail(loc, "module does not export structure tag", tag);
+        if (c->test.source && !imported && index >= 0 && (unsigned)index < c->test.records &&
+            (is(c, "{") || is(c, ";")))
+            abi::fail(loc, "test declaration shadows production structure", id);
         if (index < 0) {
             if (c->record_count == C_RECORDS)
                 abi::fail(p->loc, "too many structure types", tag);
@@ -1568,6 +1677,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
 
 static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Location loc)
 {
+    usage_reference(c, c->module->functions[id].name);
     const types::Function *f = &c->module->functions[id];
     Expr e = call(c, &c->prototypes[id], f->name, receiver, 0, loc);
     if (f->no_return) {
@@ -1589,6 +1699,7 @@ static Expr call_indirect(Frontend *c, Expr fn, source::Location loc)
 
 static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
 {
+    usage_reference(c, c->module->globals[index].name);
     types::Global *g = &c->module->globals[index];
     types::Operation *op = c->append(loc, types::ADDRESS);
     op->type = types::PTR;
@@ -2148,6 +2259,7 @@ static Expr primary(Frontend *c)
             types::Operation *op;
             if (is(c, "("))
                 return call_fn(c, (unsigned)f, 0, loc);
+            usage_reference(c, symbol);
             op = c->append(loc, types::ADDRESS);
             op->type = types::PTR;
             abi::strcpy(op->name, symbol);
@@ -3138,6 +3250,7 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
         Local *entry;
         if (file_scope) {
             char symbol[types::NAME_SIZE];
+            check_test_declaration(c, id, loc);
             scoped_symbol(symbol, c->unit, id, loc);
             if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
                 abi::fail(loc, "typedef conflicts with an ordinary identifier", id);
@@ -3158,8 +3271,8 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
     abi::expect(c->p, ";");
 }
 
-static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,
-                               source::Location loc);
+static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
+                               unsigned first_reference, source::Location loc);
 
 static void declaration(Frontend *c, unsigned scope)
 {
@@ -3173,6 +3286,7 @@ static void declaration(Frontend *c, unsigned scope)
     do {
         source::Location loc = c->p->loc;
         char name_text[types::NAME_SIZE];
+        unsigned first_reference = usage_mark(c);
         CType type = declarator(c, base, name_text, 1);
         if (static_storage) {
             unsigned index = c->module->global_count;
@@ -3181,7 +3295,7 @@ static void declaration(Frontend *c, unsigned scope)
             abi::strcpy(symbol, "ccx.static.");
             decimal(symbol + abi::strlen(symbol), index);
             entry->global_index = (int)index;
-            global_declaration(c, symbol, type, 0, 1, loc);
+            global_declaration(c, symbol, name_text, type, 0, 1, first_reference, loc);
         } else {
             int initialized = abi::take(c->p, "=");
             CType allocation = initialized ? complete_array(c, type, loc) : type;
@@ -3438,11 +3552,7 @@ static void switch_statement(Frontend *c, source::Location loc)
     c->enter_block((unsigned)done);
 }
 
-/*
- * assert(condition); in any function of a test-root module. A native test build reports the
- * assertion and ends the test process through the test runtime. Other builds keep the check
- * and stop the program with a trap.
- */
+/* On failure the test runtime records the assertion and exits the current test process. */
 static void test_assertion(Frontend *c)
 {
     types::Parser *p = c->p;
@@ -3452,6 +3562,10 @@ static void test_assertion(Frontend *c)
     const char *begin;
     types::size_t length;
     Expr condition;
+    unsigned id = suite->assertion_count++;
+    types::TestAssertion *site;
+    types::Operation *op;
+    Prototype signature = {0};
     abi::expect(p, "assert");
     abi::expect(p, "(");
     begin = p->token_start;
@@ -3463,31 +3577,25 @@ static void test_assertion(Frontend *c)
     failure = c->new_block(loc);
     c->branch(condition, success, failure, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(failure);
-    if (suite) {
-        unsigned id = suite->assertion_count++;
-        types::TestAssertion *site;
-        types::Operation *op;
-        Prototype signature = {0};
-        if (id == suite->assertion_capacity) {
-            suite->assertion_capacity = id ? 2 * id : 16;
-            suite->assertions = abi::host_resize(suite->assertions,
-                                suite->assertion_capacity * sizeof *suite->assertions);
-        }
-        site = &suite->assertions[id];
-        site->loc = loc;
-        site->expression = abi::host_resize(0, length + 1);
-        abi::memcpy(site->expression, begin, length);
-        site->expression[length] = 0;
-        signature.result = scalar(c, C_VOID);
-        signature.argc = 1;
-        signature.args[0] = scalar(c, C_INT);
-        add_function(c, loc, "__ccx_test_failure", &signature);
-        op = c->append(loc, types::CALL);
-        abi::strcpy(op->name, "__ccx_test_failure");
-        op->type = types::VOID;
-        op->argc = 1;
-        op->args[0] = integer(loc, id + 1);
+    if (id == suite->assertion_capacity) {
+        suite->assertion_capacity = id ? 2 * id : 16;
+        suite->assertions = abi::host_resize(suite->assertions,
+                            suite->assertion_capacity * sizeof *suite->assertions);
     }
+    site = &suite->assertions[id];
+    site->loc = loc;
+    site->expression = abi::host_resize(0, length + 1);
+    abi::memcpy(site->expression, begin, length);
+    site->expression[length] = 0;
+    signature.result = scalar(c, C_VOID);
+    signature.argc = 1;
+    signature.args[0] = scalar(c, C_INT);
+    add_function(c, loc, "__ccx_test_failure", &signature);
+    op = c->append(loc, types::CALL);
+    abi::strcpy(op->name, "__ccx_test_failure");
+    op->type = types::VOID;
+    op->argc = 1;
+    op->args[0] = integer(loc, id + 1);
     c->append(loc, types::UNREACHABLE);
     c->end_block();
     c->enter_block(success);
@@ -3497,7 +3605,7 @@ static void statement_body(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
-    if (c->unit && c->unit->test_root && is(c, "assert")) {
+    if (test_syntax(c) && is(c, "assert")) {
         test_assertion(c);
     } else if (is(c, "{")) {
         compound(c, c->local_count);
@@ -3657,12 +3765,13 @@ static void statement(Frontend *c)
     --c->statement_depth;
 }
 
-static void definition(Frontend *c, unsigned id, const Declarator *decl, source::Location loc)
+static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigned origin, source::Location loc)
 {
-    unsigned i, scope = c->local_count;
+    unsigned i, scope = c->local_count, previous_origin = c->reference_origin;
     types::Function *f = &c->module->functions[id];
     if (!f->declared || c->cached_function[id])
         abi::fail(loc, "duplicate C function definition", f->name);
+    c->reference_origin = origin;
     c->fn = f;
     c->proto = &c->prototypes[id];
     c->label_count = 0;
@@ -3707,6 +3816,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, source:
         }
         c->end_block();
     }
+    c->reference_origin = previous_origin;
 }
 
 static types::int64_t pointer_constant_offset(Frontend *c, Expr index, CType element, source::Location loc)
@@ -3782,6 +3892,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     }
     if (!pointer_assignable(c, type, from, loc))
         abi::fail(loc, "incompatible static pointer initializer", symbol);
+    usage_reference(c, symbol);
     abi::ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol, addend);
     return 1;
 }
@@ -3866,15 +3977,20 @@ static int readonly_object(Frontend *c, CType t)
     return (c->types[t].qualified & QUAL_CONST) != 0;
 }
 
-static void global_declaration(Frontend *c, const char *id, CType type, int external, int internal,
-                               source::Location loc)
+static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
+                               unsigned first_reference, source::Location loc)
 {
     types::Module *m = c->module;
     unsigned alignment, size;
     CType declared_type = type;
     int index = abi::ir_global(m, id);
     int initialized = abi::take(c->p, "=");
+    unsigned origin = c->reference_origin;
     types::Global *g;
+    if (initialized || !external)
+        c->reference_origin = usage_definition(c, id, 0, first_reference, loc);
+    if (local_name && c->reference_origin)
+        abi::strcpy(c->unit->usage.definitions[c->reference_origin - 1].local_name, local_name);
     if (initialized)
         type = complete_array(c, type, loc);
     size = layout(c, type, &alignment, loc);
@@ -3919,13 +4035,15 @@ static void global_declaration(Frontend *c, const char *id, CType type, int exte
         g->declared = 0;
     }
     c->global_types[index] = type;
+    c->reference_origin = origin;
 }
 
 static void file_object(Frontend *c, const char *id, CType type, int external, int internal,
-                        int c_abi, source::Location loc)
+                        int c_abi, unsigned first_reference, source::Location loc)
 {
     char symbol[types::NAME_SIZE];
     int previous;
+    check_test_declaration(c, id, loc);
     if (c_abi)
         add_foreign_name(c, id, loc);
     else if (foreign_name(c, c->unit, id))
@@ -3938,7 +4056,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
     if (c->unit && (!external || is(c, "=")))
         c->unit->defines_symbols = 1;
-    global_declaration(c, symbol, type, external, internal, loc);
+    global_declaration(c, symbol, 0, type, external, internal, first_reference, loc);
     if (c->unit && c->exporting && !c_abi)
         c->global_exports[abi::ir_global(c->module, symbol)] = c->unit;
 }
@@ -3946,7 +4064,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
 typedef struct {
     types::Parser body;
     Declarator decl;
-    unsigned id;
+    unsigned id, origin;
 } ImplMethod;
 
 typedef struct {
@@ -4047,6 +4165,8 @@ static void impl_block(Frontend *c)
     index = tag_id(c, tag);
     if (index < 0 || !c->records[index].complete || c->records[index].is_union)
         abi::fail(loc, "impl requires a defined structure tag", local_tag);
+    if (c->test.source && (unsigned)index < c->test.records)
+        abi::fail(loc, "test file cannot add methods to a production structure", local_tag);
     r = &c->records[index];
     header_end = p->token_start + 1;
     abi::expect(p, "{");
@@ -4056,6 +4176,7 @@ static void impl_block(Frontend *c)
         ImplMethod *method;
         MethodSource source;
         CType base, type;
+        unsigned first_reference = usage_mark(c);
         loc = p->loc;
         if (!p->text[0])
             abi::fail(loc, "unterminated impl block", tag);
@@ -4076,6 +4197,8 @@ static void impl_block(Frontend *c)
         method_receiver(c, &method->decl, (unsigned)index, 1, loc);
         declare_method(c, r, m, &method->decl, loc);
         method->id = (unsigned)m->method;
+        method->origin = usage_definition(c, c->module->functions[method->id].name,
+                                          types::DEF_FUNCTION, first_reference, loc);
         method->body = *p;
         if (c->host_c) {
             types::HostEdit *prototype = host_edit(c, start, start);
@@ -4093,7 +4216,7 @@ static void impl_block(Frontend *c)
     for (i = 0; i < count; ++i) {
         ImplMethod *method = &methods[i];
         c->p = &method->body;
-        definition(c, method->id, &method->decl, c->module->functions[method->id].loc);
+        definition(c, method->id, &method->decl, method->origin, c->module->functions[method->id].loc);
     }
     c->p = p;
     if (count)
@@ -4139,16 +4262,13 @@ static void test_mutation(Frontend *c)
     types::MutationSelection selection = {0};
     types::TestSuite *suite = c->tests;
     char id[types::NAME_SIZE];
-    unsigned i;
     selection.loc = p->loc;
     abi::expect(p, "#");
     abi::expect(p, "mutate");
     abi::expect(p, "[");
     if (abi::take(p, "module")) {
         abi::name(p, id);
-        for (i = 0; i < c->unit->import_count; ++i)
-            if (!abi::strcmp(c->unit->imports[i].alias, id))
-                selection.owner = c->unit->imports[i].module;
+        selection.owner = visible_import(c, id);
         if (!selection.owner || selection.owner->kind != types::MODULE_SOURCE)
             abi::fail(selection.loc, "mutation target must be an imported source module", id);
     } else {
@@ -4156,7 +4276,7 @@ static void test_mutation(Frontend *c)
         const types::SourceModule *unit = owner ? owner : c->unit;
         selection.owner = foreign_name(c, unit, id) ? 0 : unit;
         function_symbol(c, selection.symbol, unit, id, selection.loc);
-        if (owner && suite) {
+        if (owner) {
             int function = abi::ir_function(c->module, selection.symbol);
             if (function < 0 || !accessible_symbol(c, owner, id, c->function_exports[function] == owner))
                 abi::fail(selection.loc, "mutation target must be an exported function", id);
@@ -4174,12 +4294,10 @@ static void test_mutation(Frontend *c)
     if (!selection.groups)
         selection.groups = types::MUT_ARITHMETIC | types::MUT_COMPARISON | types::MUT_BITWISE;
     /* Both test modes keep the scopes, so plain runs check them the same way as --mutate. */
-    if (suite && c->unit->test_root) {
-        selection.test = suite->count;
-        suite->selections = abi::host_resize(suite->selections,
-                            (suite->selection_count + 1) * sizeof *suite->selections);
-        suite->selections[suite->selection_count++] = selection;
-    }
+    selection.test = suite->count;
+    suite->selections = abi::host_resize(suite->selections,
+                        (suite->selection_count + 1) * sizeof *suite->selections);
+    suite->selections[suite->selection_count++] = selection;
 }
 
 static void test_definition(Frontend *c)
@@ -4190,7 +4308,7 @@ static void test_definition(Frontend *c)
     types::TestSuite *suite = c->tests;
     Declarator decl;
     types::TestCase *test;
-    unsigned i, id;
+    unsigned i, id, first_reference = usage_mark(c);
     int expect_exit = 0, exit_status = 0;
     char *expected_stderr = 0;
     const char *start = p->token_start;
@@ -4239,16 +4357,10 @@ static void test_definition(Frontend *c)
         test_mutation(c);
     abi::expect(p, "void");
     abi::name(p, test_name);
+    check_test_declaration(c, test_name, loc);
     abi::expect(p, "(");
     abi::expect(p, "void");
     abi::expect(p, ")");
-    if (!suite || !c->unit->test_root) {
-        skip_method_body(c, test_name);
-        if (c->host_c)
-            host_edit(c, start, p->token_start);
-        abi::host_resize(expected_stderr, 0);
-        return;
-    }
     abi::strcpy(full, c->unit->name);
     abi::strcat(full, "::");
     abi::strcat(full, test_name);
@@ -4269,7 +4381,7 @@ static void test_definition(Frontend *c)
     decl.type.result = scalar(c, C_VOID);
     id = (unsigned)add_function(c, loc, test->symbol, &decl.type);
     c->unit->defines_symbols = 1;
-    definition(c, id, &decl, loc);
+    definition(c, id, &decl, usage_definition(c, test->symbol, types::DEF_FUNCTION, first_reference, loc), loc);
 }
 
 static void external(Frontend *c)
@@ -4279,7 +4391,10 @@ static void external(Frontend *c)
     source::Location loc = c->p->loc;
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
+    unsigned first_reference;
     c->exporting = c->unit && abi::take(c->p, "export");
+    if (c->test.source && c->exporting)
+        abi::fail(loc, "test source cannot export declarations", 0);
     if (impl_header(c)) {
         if (c->exporting)
             abi::fail(loc, "member method linkage follows its structure", 0);
@@ -4289,9 +4404,18 @@ static void external(Frontend *c)
     if (is(c, "#")) {
         types::Parser look = *c->p;
         abi::next(&look);
-        if (c->unit && !c->exporting && !abi::strcmp(look.text, "test")) {
-            test_definition(c);
-            return;
+        if (c->unit && !c->exporting) {
+            int test = !abi::strcmp(look.text, "test");
+            if (test || !abi::strcmp(look.text, "mutate")) {
+                if (c->tests && c->unit->test_path && !c->test.source)
+                    abi::fail(loc, "put #test in the registered test-source file", c->unit->test_path);
+                if (!test_syntax(c))
+                    abi::fail(loc, "test syntax requires a test root; use test-source or a separate test module", 0);
+                if (!test)
+                    abi::fail(loc, "#mutate must follow #test", 0);
+                test_definition(c);
+                return;
+            }
         }
         if (c->unit)
             abi::fail(loc, "module directives belong before the declarations in the import list", 0);
@@ -4313,6 +4437,8 @@ static void external(Frontend *c)
             if (c->unit && is(c, "\"")) {
                 if (c->p->token_size != 3 || c->p->token_start[1] != 'C')
                     abi::fail(c->p->loc, "unsupported module linkage language", 0);
+                if (c->test.source)
+                    abi::fail(loc, "test source cannot declare extern \"C\" symbols", 0);
                 abi::next(c->p);
                 c_abi = 1;
             }
@@ -4339,10 +4465,11 @@ static void external(Frontend *c)
             abi::fail(loc, "_Noreturn requires a function declaration", 0);
         return;
     }
+    first_reference = usage_mark(c);
     type = declarator(c, base, id_text, 1);
     if (abi::take(c->p, "::")) {
         int index;
-        char tag[types::NAME_SIZE];
+        char tag[types::NAME_SIZE], member[types::NAME_SIZE];
         Record *r;
         Member *m;
         scoped_symbol(tag, c->unit, id_text, loc);
@@ -4352,11 +4479,18 @@ static void external(Frontend *c)
             abi::fail(loc, "member method linkage follows its structure", id_text);
         if (index < 0 || !c->records[index].complete)
             abi::fail(loc, "unknown method structure tag", id_text);
+        abi::name(c->p, member);
+        if (c->test.source && (unsigned)index < c->test.records) {
+            char qualified[2 * types::NAME_SIZE + 1];
+            abi::strcpy(qualified, id_text);
+            abi::strcat(qualified, "::");
+            abi::strcat(qualified, member);
+            abi::fail(loc, "test file cannot define a production method", qualified);
+        }
         r = &c->records[index];
-        abi::name(c->p, id_text);
-        m = r->find_member(id_text);
+        m = r->find_member(member);
         if (!m || m->method < 0)
-            abi::fail(loc, "method definition has no matching declaration", id_text);
+            abi::fail(loc, "method definition has no matching declaration", member);
         abi::strcpy(symbol, c->module->functions[m->method].name);
     } else {
         if (ordinary(c, id_text))
@@ -4366,16 +4500,18 @@ static void external(Frontend *c)
         if (!is(c, "(")) {
             if (no_return)
                 abi::fail(loc, "_Noreturn requires a function declaration", id_text);
-            file_object(c, id_text, type, declared, internal, c_abi, loc);
+            file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             while (abi::take(c->p, ",")) {
+                first_reference = usage_mark(c);
                 type = declarator(c, base, id_text, 1);
                 if (ordinary(c, id_text))
                     abi::fail(loc, "declaration conflicts with a typedef name", id_text);
-                file_object(c, id_text, type, declared, internal, c_abi, loc);
+                file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             }
             abi::expect(c->p, ";");
             return;
         }
+        check_test_declaration(c, id_text, loc);
         if (c_abi) {
             if (!abi::strcmp(id_text, "main"))
                 abi::fail(loc, "module entry must be selected by the build manifest", id_text);
@@ -4418,7 +4554,7 @@ static void external(Frontend *c)
     if (!abi::take(c->p, ";")) {
         if (c->unit)
             c->unit->defines_symbols = 1;
-        definition(c, (unsigned)id, &decl, loc);
+        definition(c, (unsigned)id, &decl, usage_definition(c, symbol, types::DEF_FUNCTION, first_reference, loc), loc);
     }
 }
 
@@ -5218,25 +5354,28 @@ static Frontend *start_frontend(types::Module *m, const types::Target *t)
     return c;
 }
 
-static void parse_unit(Frontend *c, types::Parser *p)
+static void parse_unit(Frontend *c, types::Parser *p, const char *text)
 {
     c->p = p;
     p->track_ranges = c->coverage != 0;
-    c->local_count = 0;
+    if (!c->test.source)
+        c->local_count = 0;
     if (c->coverage) {
-        const char *text = c->unit ? c->unit->text : p->token_start;
         abi::digest_update(&c->coverage->sources, p->path, abi::strlen(p->path) + 1);
         abi::digest_update(&c->coverage->sources, text, abi::strlen(text) + 1);
     }
+    /* Declarations without definitions count in their own production or test scope. */
+    c->reference_origin = test_syntax(c) ? types::TEST_DECLARATION_ORIGIN : 0;
     while (p->text[0])
         external(c);
+    c->reference_origin = 0;
 }
 
 extern "C" void c_parse_covered(types::Module *m, const types::Target *t, types::Parser *p, types::Coverage *coverage)
 {
     Frontend *c = start_frontend(m, t);
     c->coverage = coverage;
-    parse_unit(c, p);
+    parse_unit(c, p, p->token_start);
     function_shapes(c);
     abi::host_resize(c, 0);
 }
@@ -5267,28 +5406,70 @@ static void target_constant(Frontend *c, const char *name, int value)
     export_name(c, &constant);
 }
 
+static void add_target_imports(Frontend *c, const types::SourceModule *unit, unsigned *added)
+{
+    unsigned j;
+    for (j = 0; j < unit->import_count; ++j) {
+        types::SourceModule *module = unit->imports[j].module;
+        unsigned flag = 1u << module->kind, k = 0;
+        const char *name;
+        int value;
+        if (module->kind == types::MODULE_SOURCE || (*added & flag))
+            continue;
+        *added |= flag;
+        c->unit = module;
+        while ((name = abi::target_module_constant(c->target, module->kind, k, &value)) != 0) {
+            target_constant(c, name, value);
+            ++k;
+        }
+    }
+}
+
 static void add_target_modules(Frontend *c, types::SourceModule *const *order, unsigned count)
 {
-    unsigned added = 0, i, j;
+    unsigned added = 0, i;
     c->exporting = 1;
     for (i = 0; i < count; ++i) {
-        for (j = 0; j < order[i]->import_count; ++j) {
-            types::SourceModule *module = order[i]->imports[j].module;
-            unsigned flag = 1u << module->kind, k = 0;
-            const char *name;
-            int value;
-            if (module->kind == types::MODULE_SOURCE || (added & flag))
-                continue;
-            added |= flag;
-            c->unit = module;
-            while ((name = abi::target_module_constant(c->target, module->kind, k, &value)) != 0) {
-                target_constant(c, name, value);
-                ++k;
-            }
-        }
+        add_target_imports(c, order[i], &added);
+        if (order[i]->test_source)
+            add_target_imports(c, order[i]->test_source, &added);
     }
     c->unit = 0;
     c->exporting = 0;
+}
+
+static void parse_test_source(Frontend *c, const types::SourceModule *test)
+{
+    types::Parser body = test->body;
+    unsigned i;
+    c->test.source = test;
+    c->test.functions = c->module->count;
+    c->test.globals = c->module->global_count;
+    c->test.locals = c->local_count;
+    c->test.records = c->record_count;
+    c->test.enums = c->enum_count;
+    for (i = 0; i < test->import_count; ++i)
+        check_test_declaration(c, test->imports[i].alias, test->imports[i].loc);
+    parse_unit(c, &body, test->text);
+    c->test.source = 0;
+}
+
+static void usage_roots(Frontend *c, types::SourceModule *unit)
+{
+    unsigned i;
+    for (i = 0; i < unit->usage.definition_count; ++i) {
+        types::SourceDefinition *definition = &unit->usage.definitions[i];
+        int public;
+        if (definition->flags & types::DEF_FUNCTION) {
+            int function = abi::ir_function(c->module, definition->name);
+            public = !c->module->functions[function].internal;
+        } else {
+            int object = abi::ir_global(c->module, definition->name);
+            public = !c->module->globals[object].internal;
+        }
+        if (public)
+            definition->flags |= types::DEF_ROOT;
+    }
 }
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
@@ -5318,11 +5499,17 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
                 abi::host_resize(unit->artifact, 0);
                 unit->artifact = 0;
                 unit->interface_data = 0;
+                abi::host_resize(unit->usage.definitions, 0);
+                abi::host_resize(unit->usage.references, 0);
+                abi::memset(&unit->usage, 0, sizeof unit->usage);
             }
             for (j = 0; j < m->count; ++j)
                 previous_no_return[j] = (unsigned char)(m->functions[j].no_return != 0);
         }
-        parse_unit(c, &body);
+        parse_unit(c, &body, unit->text);
+        if (unit->test_source)
+            parse_test_source(c, unit->test_source);
+        usage_roots(c, unit);
         if (host_c)
             host_method_linkage(c, unit);
         if (cache->directory) {

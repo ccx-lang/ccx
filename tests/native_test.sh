@@ -78,22 +78,20 @@ expect_status 2 tests/native/bytes.build --list --jobs=65
 expect_text "integer outside permitted range"
 expect_status 2 tests/native/bytes.build --list --jobs=2 --jobs=2
 expect_text "unsupported or duplicate test option: --jobs=2"
+expect_status 2 tests/native/bytes.build --mutate -O1
+expect_text "-O1 requires ordinary test execution"
+expect_status 2 tests/native/bytes.build --coverage-map=unused.map -O1
+expect_text "-O1 requires ordinary test execution"
+expect_status 2 tests/native/bytes.build --list -O1
+expect_text "-O1 requires ordinary test execution"
+expect_status 2 tests/native/bytes.build -O0 -O1
+expect_text "duplicate optimization option"
 if [ "$runnable" = 0 ]; then
     exit 0
 fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-# Append test bodies only for test builds. This lets the suites target private
-# functions while keeping the implementation readable by the pinned host seed.
-with_private_tests() {
-    cat "src/$2.ccx" "tests/native/$1.helpers.ccx" > "$work/$2.ccx"
-    sed "s|^module ccx.$2 src/$2.ccx$|module ccx.$2 $work/$2.ccx|" "tests/native/$1.build" > "$work/$1.build"
-    printf 'test ccx.%s\n' "$2" >> "$work/$1.build"
-}
-with_private_tests bare_elf elf
-with_private_tests wasm wasm
 
 run_tests() {
     if [ -n "$runner" ]; then
@@ -114,7 +112,57 @@ expect_run() {
     fi
 }
 
-run_tests tests/native/bytes.build
+expect_same_optimized_results() {
+    expected_status=$1
+    shift
+    expect_run "$expected_status" "$@" -O0
+    unoptimized=$(printf '%s\n' "$result" | grep -E '^(PASS |FAIL |ERROR |Result:)')
+    expect_run "$expected_status" "$@" -O1
+    optimized=$(printf '%s\n' "$result" | grep -E '^(PASS |FAIL |ERROR |Result:)')
+    [ "$optimized" = "$unoptimized" ] || fail "optimized test results differ: $*"
+}
+
+# In this fixture -O1 promotes the locals and folds the addition. Test results alone
+# would also match if the driver silently compiled the suite at -O0.
+cat > "$work/optimization.ccx" <<'SOURCE'
+module tests.optimization;
+
+static int sum(void)
+{
+    int left = 7;
+    int right = 5;
+    return left + right;
+}
+
+#test
+void folds_addition(void)
+{
+    assert(sum() == 12);
+}
+SOURCE
+cat > "$work/optimization.build" <<MANIFEST
+module tests.optimization $work/optimization.ccx
+test tests.optimization
+MANIFEST
+
+expect_run 0 "$work/optimization.build" -O0
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+cp "$report/suite" "$work/unoptimized-suite"
+expect_run 0 "$work/optimization.build" -O0
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+cmp -s "$work/unoptimized-suite" "$report/suite" || fail "-O0 must produce identical test binaries"
+expect_run 0 "$work/optimization.build" -O1
+expect_text "PASS tests.optimization::folds_addition"
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+comparison=0
+cmp -s "$work/unoptimized-suite" "$report/suite" || comparison=$?
+[ "$comparison" -eq 1 ] || fail "-O1 must change the optimization fixture's test binary"
+
+for manifest in tests/native/*.build tests/native/ir/*.build tests/native/support/*.build; do
+    expect_same_optimized_results 0 "$manifest"
+done
+sh tests/test_source.sh "$ccx" "$target" "$runner"
+
 expect_run 0 tests/native/lexer.build
 expect_text "PASS tests.lexer::rejects_unterminated_comment"
 expect_text "PASS tests.lexer::selects_integer_literals_for_target_long_size"
@@ -316,18 +364,16 @@ windows_batch_rows() {
 # Splitting into batches keeps every ID and result; each binary rejects IDs of other batches.
 for manifest in tests/native/*.build; do
     size=3
-    suite=$manifest
     case "$manifest" in
-        tests/native/bare_elf.build) suite=$work/bare_elf.build ;;
-        tests/native/wasm.build) suite=$work/wasm.build; size=8 ;;
+        tests/native/wasm.build) size=8 ;;
         tests/native/curated.build) size=40 ;;
         tests/native/data.build) size=10 ;;
         tests/native/windows.build) size=64 ;;
         # Its capacity batches and survivor rows are checked below.
         tests/native/encoding.build) continue ;;
     esac
-    whole=$(run_tests "$suite" --mutate || true)
-    split=$(run_tests "$suite" --mutate --mutation-batch-size="$size" || true)
+    whole=$(run_tests "$manifest" --mutate || true)
+    split=$(run_tests "$manifest" --mutate --mutation-batch-size="$size" || true)
     whole_rows=$(mutation_rows "$whole")
     split_rows=$(mutation_rows "$split")
     # One data mutant computes an invalid pointer. It can assert or fault on the same test.
@@ -397,7 +443,7 @@ survivors() {
     printf '%s\n' "$1" | sed -n 's/^SURVIVED [0-9]* [^ ]* //p' | sort
 }
 # Object validation already excludes an entry at the end of .text.
-result=$(run_tests "$work/bare_elf.build" --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
+result=$(run_tests tests/native/bare_elf.build --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
 expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
     '^Mutation score: 97% \(33 killed, 1 survived, 0 uncovered, 0 errors\)$' \
     'ccx\.elf::bare_range lt\.u -> lt-or-equal by ccx\.elf::accepts_touching_bare_ranges' \
@@ -407,7 +453,7 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
 
 # Growth and the output limit have their existing survivors. The object copy
 # mutant underallocates the text buffer but survives with these allocator sizes.
-result=$(run_tests "$work/wasm.build" --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
+result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
 expect_rows '^Baseline: 30 passed, 0 failed, 0 errors$' \
     '^Mutation score: 98% \(173 killed, 3 survived, 0 uncovered, 0 errors\)$' \
     'ccx\.wasm::frame_size .* by ccx\.wasm::lays_out_a_frame_that_fits_exactly' \
@@ -690,7 +736,8 @@ static int below(int value) {
     return value < 7;
 }
 
-static int unused(int value) {
+/* Publish this function so the suite can check a mutant that no test reaches. */
+export int unused(int value) {
     return value == 0;
 }
 
@@ -860,7 +907,7 @@ module tests.process_linux $work/process_linux.ccx
 module tests.process_macos $work/process_macos.ccx
 test tests.diagnostics
 MANIFEST
-expect_run 1 "$work/diagnostics.build"
+expect_same_optimized_results 1 "$work/diagnostics.build"
 expect_text "PASS tests.diagnostics::matches_stderr"
 expect_text "FAIL tests.diagnostics::rejects_different_stderr (stderr did not contain expected text)"
 expect_text "FAIL tests.diagnostics::ignores_stdout (stderr did not contain expected text)"
@@ -870,7 +917,7 @@ expect_text "Mutation score: 100% (1 killed, 0 survived, 0 uncovered, 0 errors)"
 
 expect_run 0 "$work/suite.build" --filter='tests.runner::isolated_*'
 expect_text "Result: 2 passed, 0 failed, 0 errors"
-expect_run 1 "$work/suite.build" --filter=tests.runner::fails
+expect_same_optimized_results 1 "$work/suite.build" --filter=tests.runner::fails
 expect_text "assertion failed: 2 + 2 == 5"
 
 # Exit status, signals and timeouts fail a test; #test[exit=N] expects the process to exit with N.
@@ -1384,7 +1431,8 @@ printf 'module tests.skips %s\ntest tests.skips\n' "$work/skips.ccx" > "$work/sk
 for scope in 'pair, function' 'stop, function' 'both, condition' 'ping, call, call_result' \
     'discard, call_result' 'reset, assignment' 'clear, assignment' 'next, constant_one'; do
     { cat "$work/skips.head"; printf '#test\n#mutate[%s]\n' "$scope"
-      printf 'void runs(void) { assert(pair(1).b == 1); assert(!both(1, 0)); ping(); discard(); reset(); assert(next(1) == 2); }\n'
+      printf 'void runs(void) { (void)sizeof &stop; assert(pair(1).b == 1); assert(!both(1, 0)); '
+      printf 'ping(); discard(); reset(); clear(); assert(next(1) == 2); }\n'
     } > "$work/skips.ccx"
     status=0
     result=$(run_tests "$work/skips.build" --mutate 2>&1) || status=$?
@@ -1481,7 +1529,10 @@ test tests.skips3
 MANIFEST
 for scope in 'switch_only, loop_jump' 'endless, loop_jump' 'endless_break, loop_jump' \
     'for_break, loop_jump' 'diagnostic, string'; do
-    { cat "$work/skips3.head"; printf '#test\n#mutate[%s]\nvoid runs(void) {}\n' "$scope"; } > "$work/skips3.ccx"
+    { cat "$work/skips3.head"; printf '#test\n#mutate[%s]\n' "$scope"
+      printf 'void runs(void) { (void)sizeof &switch_only; (void)sizeof &endless; '
+      printf '(void)sizeof &endless_break; (void)sizeof &for_break; (void)sizeof &diagnostic; }\n'
+    } > "$work/skips3.ccx"
     expect_run 2 "$work/skips3.build" --mutate
     expect_text "no candidates in the selected operator groups: "
     expect_text "${scope%%,*}"

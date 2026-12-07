@@ -42,6 +42,19 @@ _Noreturn void fail(Location loc, const char *message, const char *detail)
     longjmp(reject, 1);
 }
 
+void host_failure_status(int status)
+{
+    /* fail() reports rejected fuzz inputs through longjmp. */
+    (void)status;
+}
+
+void host_diagnostic(Location loc, const char *message, const char *detail)
+{
+    (void)loc;
+    (void)message;
+    (void)detail;
+}
+
 int host_has_fast_memcpy(void)
 {
     return 1;

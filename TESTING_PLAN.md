@@ -2,6 +2,8 @@
 
 CCX 源码通过 `#test` 声明测试，用 `assert` 表达断言，在 `#mutate[...]` 中列出要检验的实现。编译器自动从该范围生成变异体，保留原单元测试和断言，用测试能检出多少变异来衡量它们对被测行为的覆盖。开发者写的是被测范围与期望行为，具体变异由编译器枚举。测试的发现、编译和运行都由同一个 `ccx` 二进制完成。本文记录设计和仓库测试的迁移顺序。
 
+发布隔离和测试文件迁移见 [测试构建与发布隔离计划](TEST_BUILD_PLAN.md)。
+
 ## 写法与命令
 
 被测模块 `src/range.ccx` 提供一个左闭右开的区间判断。
@@ -40,6 +42,13 @@ void contains_checks_boundaries(void)
 
 构建清单 `range.build` 用 `test` 登记测试根。测试依赖沿现有的 `import`、`#config` 和构建清单规则解析。
 
+私有实现测试也可以登记为被测模块的独立文件。测试文件在模块声明中使用 `range`，并可用 `#mutate[below_upper]` 直接选择被测模块的私有函数。
+
+```text
+module range src/range.ccx
+test-source range tests/native/private/range.ccx
+```
+
 ```text
 target targets/aarch64-macos-lp64.target
 module util.range src/range.ccx
@@ -52,9 +61,10 @@ ccx test range.build
 ccx test range.build --mutate
 ccx test range.build --list
 ccx test range.build --filter=tests.range::contains_checks_boundaries
+ccx test range.build -O1
 ```
 
-开发者用第一条命令运行原生单元测试，用第二条命令先检查原版，再运行变异体。`--list` 列出测试全名，`--filter` 按全名选择测试，可用 `*` 和 `?` 通配，不含通配符时须与全名相同。`ccx test` 在本机运行对应架构产物。交叉验证可显式给出 `--target-file=FILE` 和已有的目标运行器，例如 RV64 使用 `--runner=qemu-riscv64`。
+开发者用第一条命令运行原生单元测试，用第二条命令先检查原版，再运行变异体。`--list` 列出测试全名，`--filter` 按全名选择测试，可用 `*` 和 `?` 通配，不含通配符时须与全名相同。`ccx test` 在本机运行对应架构产物。交叉验证可显式给出 `--target-file=FILE` 和已有的目标运行器，例如 RV64 使用 `--runner=qemu-riscv64`。普通测试可用 `-O1` 验证优化构建，变异基线仍用 `-O0`。
 
 例如，编译器可以把私有辅助函数 `below_upper` 的 `value < upper` 改成 `value <= upper`。测试仍调用 `contains` 并执行原来的四条断言，最后一条会因为错误地纳入上界而失败。若删去这条断言，其余三条仍会执行到上界比较，却都无法区分这一变异。只想衡量 `contains` 的函数体时，可以写 `#mutate[range::contains]`。
 
@@ -68,13 +78,13 @@ mutation-target = identifier [ "::" identifier ] | "module" identifier ;
 assert-statement = "assert" "(" expression ")" ";" ;
 ```
 
-- `#test` 和每条 `#mutate` 独占一行。它们位于模块声明及导入之后，修饰紧随的文件作用域测试函数。可以在业务模块内就地写测试，也可以用单独的测试模块。测试函数使用模块名加函数名登记。测试模式下列表顺序固定。
-- `assert(条件);` 在测试根模块的任意函数中是一条语句，辅助函数和方法也可使用。条件求值一次，沿用 C 的标量真值规则。条件为假时报告源文件、行列和断言表达式，并立即结束当前测试进程。测试函数执行到末尾或执行 `return;` 即通过。运行器可继续运行其余测试。测试根模块保留 `assert` 这个名字，用它声明其他实体时报错。常规构建中，测试定义以外的断言失败时以陷阱结束程序。
+- `#test` 和每条 `#mutate` 独占一行。它们位于测试模块或 `test-source` 文件的导入之后，修饰紧随的文件作用域测试函数。测试函数使用模块名加函数名登记。测试模式下列表顺序固定。
+- `assert(条件);` 在测试模块和 `test-source` 文件的任意函数中是一条语句，辅助函数和方法也可使用。条件求值一次，沿用 C 的标量真值规则。条件为假时报告源文件、行列和断言表达式，并立即结束当前测试进程。测试函数执行到末尾或执行 `return;` 即通过。运行器可继续运行其余测试。测试代码保留 `assert` 这个名字。
 - `#test[exit=N]` 要求测试在返回前以状态 `N` 结束进程，`N` 为 0 到 255 的整型常量表达式。经 `abi::fail` 结束的实现以状态 1 退出，可用 `#test[exit=1]` 检验。
 - `#mutate` 指定要检验的实现。函数写法选择同模块内可见的函数或导入模块公开的函数。`#mutate[module range]` 通过导入别名选择模块，编译器遍历模块内所有合格的实现，包含私有辅助函数。其他模块可用另一条标记纳入范围。函数和模块都须有本次构建可用的 CCX 源码定义。首版函数选择器支持普通函数，模块选择器可以覆盖其拥有的方法。
 - 没写 `#mutate` 的测试仍参加普通测试和变异前的基线运行。对于同一个变异体，编译器汇总选择了该范围和算子组的测试，再用基线定位哪些测试执行到了它。无测试到达的位置仍计入所选模块的报告。清单中全部 `#mutate` 范围的候选只枚举一次，编号与 `--filter` 无关，覆盖关系按测试分别记录。
 - 不写算子组时启用 `arithmetic`、`comparison` 和 `bitwise`。`branch`、`return`、`shift`、`remainder`、`unary`、`constant`、`delete`、`pointer`，以及第 1 批的 `function`、`condition`、`case`、`call`、`call_result`、`assignment`、`parameter` 和 `constant_one` 用显式选择，便于针对这些可能改变执行路径或数据的算子准备断言。未知目标、未知组、标注位置错误，或某条 `#mutate` 在所选算子组中没有可用变异点时，测试命令给出诊断。未带变异标记的项目仍可使用 `ccx test`。
-- 常规 `ccx build` 识别测试声明，测试定义和生成的测试入口只进入测试构建。`test` 清单项只在 `ccx test` 中作为依赖根。`entry` 仍用于应用入口。单元测试命令生成独立入口，测试模块无需写 `main`。
+- 常规 `ccx build` 拒绝生产源码中的测试声明。`test` 与 `test-source` 清单项只在 `ccx test` 中选择测试根。`entry` 仍用于应用入口。单元测试命令生成独立入口，测试模块无需写 `main`。
 
 ## 原生测试执行
 
@@ -412,6 +422,10 @@ build/test/run-001/suite 5 24 build/test/run-001/replay-24
 6. **按规模优化。** 测量每批变异数对编译时间、二进制大小和测试运行时间的影响。确认到达记录稳定后，评估按位图减少测试启动次数。比较时保留同一份候选清单和判定口径。
 
 ## 在 CCX 仓库中使用
+
+私有实现测试放在 `tests/native/private/`，清单用 `test-source` 关联被测模块。验证公开接口的测试模块放在 `tests/native/`。
+
+测试文件中的辅助定义以 `#test` 函数作为引用根。只供测试使用的函数和数据应放在测试文件中。生产模块的私有定义需要有生产代码的引用。
 
 原生测试能力以本仓库的真实模块作为首批使用者。仓库维护独立的原生测试清单，复用编译器源码和目标包。按模块逐步迁移现有测试，并根据报告补齐缺少的用例和断言。每批先确认原版测试通过，再记录现有断言能检出的变异，最后针对最重要的存活点补测。当前测试的迁移起点见 [编译器单测](tests/unit.ccx) 和 [字节操作测试](tests/modules/bytes_check.c)。
 

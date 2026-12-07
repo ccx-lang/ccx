@@ -159,7 +159,7 @@ reject '--wasm-export requires WebAssembly executable output' --target=wasm32-no
 reject 'invalid WebAssembly export name: a/b' --target=wasm32-none --emit=exe --wasm-export=a/b=sum tests/wasm/core.c
 sed 's/^wasm-export answer .*/wasm-export answer/' tests/wasm/module.build > "$tmp/invalid-export.build"
 reject 'expected a WebAssembly export name and symbol' build "$tmp/invalid-export.build"
-reject 'wasm-export requires WebAssembly executable output' build tests/wasm/module.build --emit=obj
+"$ccx" build tests/wasm/module.build --emit=obj -o "$tmp/selected.o"
 reject 'WebAssembly build does not support hosted build options' build tests/wasm/module.build --emit=host-c
 reject 'WebAssembly target supports executable, object and IR output' --target=wasm32-none --emit=bin tests/wasm/core.c
 reject 'ambiguous private WebAssembly export: helper' --target=wasm32-none --emit=exe --wasm-export=helper=helper \

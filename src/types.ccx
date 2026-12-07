@@ -366,9 +366,37 @@ export typedef struct {
     char text[3 * NAME_SIZE + 32];
 } HostEdit;
 
+export enum DefinitionFlag {
+    DEF_FUNCTION = 1, DEF_ROOT = 2, DEF_TEST = 4
+};
+
+export typedef struct {
+    char name[NAME_SIZE];
+    char local_name[NAME_SIZE];
+    unsigned line, column, flags;
+} SourceDefinition;
+
+/* Zero denotes a production declaration. Definition origins are one-based. */
+export enum { TEST_DECLARATION_ORIGIN = MAX_FUNCS + MAX_GLOBALS + 1 };
+
+export typedef struct {
+    unsigned origin;
+    char target[NAME_SIZE];
+} SourceReference;
+
+export typedef struct {
+    SourceDefinition *definitions;
+    SourceReference *references;
+    unsigned definition_count, definition_capacity;
+    unsigned reference_count, reference_capacity;
+} SourceUsage;
+
 export struct SourceModule {
     char name[NAME_SIZE];
     const char *path;
+    const char *test_path;
+    SourceModule *test_source;
+    SourceUsage usage;
     char *text;
     Parser body;
     HostEdit *host_edits;
@@ -378,7 +406,7 @@ export struct SourceModule {
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
     unsigned import_count;
     ModuleKind kind;
-    int visit, defines_symbols, test_root;
+    int visit, defines_symbols, test_root, test_module;
     unsigned char interface_digest[DIGEST_SIZE], cache_key[DIGEST_SIZE];
     unsigned char *artifact, *interface_data;
     size_t interface_size, object_size;
@@ -479,6 +507,7 @@ export typedef struct {
     /* Test processes that run at the same time, from 1 to MAX_TEST_JOBS. */
     unsigned jobs;
     int list, mutate;
+    Optimization optimization;
 } TestOptions;
 
 export typedef struct {

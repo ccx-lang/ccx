@@ -84,9 +84,8 @@ static void diagnostic_number(unsigned v)
     write_all(2, begin, (size_t)(end - begin));
 }
 
-_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
+extern "C" void host_diagnostic(Location loc, const char *message, const char *detail)
 {
-    kill_test_groups();
     if (loc.path) {
         diagnostic(loc.path);
         if (loc.line) {
@@ -105,6 +104,12 @@ _Noreturn extern "C" void fail(Location loc, const char *message, const char *de
         diagnostic(detail);
     }
     diagnostic("\n");
+}
+
+_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
+{
+    kill_test_groups();
+    host_diagnostic(loc, message, detail);
     for (;;)
         syscall3(linux::SYS_EXIT, failure_status, 0, 0);
 }
