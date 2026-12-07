@@ -1163,9 +1163,20 @@ SCRIPT
         fail "the slow mutant was not retried"
     # The confirming run keeps its own outcome file; Linux test programs create it exclusively.
     ls "$report"/result-*-*.retry > /dev/null 2>&1 || fail "the confirming run has no outcome file of its own"
-    # --timeout-ms still bounds the confirming run.
-    expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=1 --timeout-ms=300 \
-        --filter=tests.runner::slow_mutant_survives
+    # --timeout-ms still bounds the confirming run. It bounds the baseline run as well, and on a
+    # loaded macOS host the first start of a new test program can take longer than 300 ms. Only
+    # such a run is repeated, up to three times in all.
+    for attempt in 1 2 3; do
+        status=0
+        result=$(run_tests "$work/suite.build" --mutate --timeout-multiplier=1 --timeout-ms=300 \
+            --filter=tests.runner::slow_mutant_survives 2>&1) || status=$?
+        case "$status:$result" in
+            0:*) break ;;
+            *"ERROR tests.runner::slow_mutant_survives (the test program did not start: timeout)"*)
+                [ "$attempt" -lt 3 ] || fail "the baseline run did not start within 300 ms three times" ;;
+            *) fail "expected status 0, got $status: --timeout-ms=300 slow mutant" ;;
+        esac
+    done
     expect_text "slow_delay mul.wrap.i64 -> add.wrap.i64 by tests.runner::slow_mutant_survives (timeout)"
 
     # Runs of different functions' mutants, and runs that a function's next mutants will probably
