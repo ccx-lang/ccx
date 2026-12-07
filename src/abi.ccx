@@ -8,13 +8,18 @@ export extern "C" void host_diagnostic(source::Location loc, const char *message
 export extern "C" int host_has_fast_memcpy(void);
 export extern "C" void host_failure_status(int status);
 /* Start a test program in a process group of its own, with standard input from /dev/null and
-   its output in the two files, which are removed when it writes nothing. Returns a handle below
+   its output in the two files, which are removed when it writes nothing. With an outcome file the
+   program has START_TIMEOUT_MS to write its first record there and TIMEOUT_MS from then on;
+   without one TIMEOUT_MS counts from the start of the process. Returns a handle below
    types::MAX_TEST_JOBS, or -1 when the process could not be created. */
-export extern "C" int host_start_test(char **arguments, char **environment, unsigned timeout_ms,
-                                       const char *output_path, const char *error_path);
+export extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
+                                       unsigned timeout_ms, const char *outcome_path, const char *output_path,
+                                       const char *error_path);
 /* Wait for any started test to end and return its handle with its wait status, -1 when waiting
-   failed or -2 when it ran past its time limit and its process group was stopped. */
-export extern "C" int host_wait_test(int *status);
+   failed or -2 when it ran past a limit and its process group was stopped. STARTED, when given,
+   receives the monotonic time at which the first outcome record was seen, 0 if it never was
+   before the start limit. */
+export extern "C" int host_wait_test(int *status, types::uint64_t *started);
 export extern "C" void host_cancel_test(int handle);
 export extern "C" unsigned host_cpu_count(void);
 export extern "C" void host_test_directory(char *path);

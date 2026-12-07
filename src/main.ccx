@@ -70,15 +70,16 @@ static int set_optimization(const char *option, types::Optimization *strategy, i
 static int run_test_command(int argc, char **argv)
 {
     const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
-                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--timeout-ms=N] "
-                         "[--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
+                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
+                         "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
     const source::Location loc = {0};
     types::TestOptions options = {0};
-    int i, timeout_seen = 0, score_seen = 0, multiplier_seen = 0, optimization_seen = 0;
+    int i, start_timeout_seen = 0, timeout_seen = 0, score_seen = 0, multiplier_seen = 0, optimization_seen = 0;
     /* Exit 1 means that a test failed or the mutation score is too low. Usage, compilation and
        harness errors use 2, including the diagnostics that end the command through fail(). */
     abi::host_failure_status(2);
     options.environment = argv + argc + 1;
+    options.start_timeout_ms = 10000;
     options.timeout_ms = 10000;
     /* Mutant runs of a test get this multiple of its baseline duration, see build.ccx. */
     options.timeout_multiplier = 10;
@@ -113,6 +114,13 @@ static int run_test_command(int argc, char **argv)
             options.runner = arg + 9;
         } else if (!options.coverage_map && !abi::strncmp(arg, "--coverage-map=", 15) && arg[15]) {
             options.coverage_map = arg + 15;
+        } else if (!start_timeout_seen && !abi::strncmp(arg, "--start-timeout-ms=", 19) && arg[19]) {
+            types::Parser parser;
+            abi::parser_init(&parser, "<test start timeout>", arg + 19);
+            options.start_timeout_ms = abi::bounded(&parser, 3600000);
+            if (!options.start_timeout_ms || parser.text[0])
+                abi::fail(loc, "invalid test start timeout", arg);
+            start_timeout_seen = 1;
         } else if (!timeout_seen && !abi::strncmp(arg, "--timeout-ms=", 13) && arg[13]) {
             types::Parser parser;
             abi::parser_init(&parser, "<test timeout>", arg + 13);

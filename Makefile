@@ -20,7 +20,7 @@ COVERAGE_SEED ?=
 COVERAGE_TARGET ?= riscv64-linux-lp64
 # make check runs the native unit tests and the test framework's own tests. The mutation scores
 # run in make quality, or here with CCX_NATIVE_SCOPE=full.
-CCX_NATIVE_SCOPE ?= baseline
+check: export CCX_NATIVE_SCOPE ?= baseline
 HOST_VIEW_CCX ?= build/host-view-seed
 HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	66b1c30876fd9e684329c3b9d1e74aa09d397d19 3830f4473b61af380304d8a25bfbb42f3f9f3ed6 \
@@ -80,7 +80,7 @@ check: ccx build/unit
 	sh tests/coff.sh ./ccx
 	sh tests/pe.sh ./ccx
 	sh tests/optimize.sh ./ccx
-	CCX_NATIVE_SCOPE=$(CCX_NATIVE_SCOPE) sh tests/native_test.sh ./ccx
+	sh tests/native_test.sh ./ccx
 
 check-rv64-virt: ccx
 	$(PYTHON) tests/rv64_virt.py ./ccx build/rv64-virt

@@ -66,12 +66,14 @@ void host_test_directory(char *path)
     abort();
 }
 
-int host_start_test(char **arguments, char **environment, unsigned timeout_ms, const char *output_path,
-                    const char *error_path)
+int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms, unsigned timeout_ms,
+                    const char *outcome_path, const char *output_path, const char *error_path)
 {
     (void)arguments;
     (void)environment;
+    (void)start_timeout_ms;
     (void)timeout_ms;
+    (void)outcome_path;
     (void)output_path;
     (void)error_path;
     abort();
@@ -82,9 +84,10 @@ void host_cancel_test(int handle)
     (void)handle;
 }
 
-int host_wait_test(int *status)
+int host_wait_test(int *status, ccx_uint64_t *started)
 {
     (void)status;
+    (void)started;
     abort();
 }
 

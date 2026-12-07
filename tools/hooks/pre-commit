@@ -1,10 +1,17 @@
 #!/bin/sh
-# Refuse a commit whose staged tree has not passed `make quality`.
+# Refuse a commit whose staged tree has not passed `make quality`. A commit that changes only
+# Markdown files needs no gate run, since no build or test reads them.
 # Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
 set -eu
 tree=$(git write-tree)
 records=$(git rev-parse --git-common-dir)/ccx-quality
 if [ -f "$records/$tree" ]; then
+    exit 0
+fi
+# Both paths of a renamed file count, whatever the rename settings, so renaming a source to
+# Markdown still needs a record.
+if git rev-parse -q --verify HEAD > /dev/null &&
+    [ -z "$(git diff --cached --name-only --no-renames HEAD -- . ':(exclude)*.md')" ]; then
     exit 0
 fi
 cat >&2 <<MESSAGE

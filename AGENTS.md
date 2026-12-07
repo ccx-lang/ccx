@@ -55,7 +55,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 
 ## 提交门禁
 
-- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
+- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁，没有构建或测试读取这些文件。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
 - 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [DESIGN.md](DESIGN.md#开发门禁)。
 - 门禁工具属于开发验证环境。自举仍须按设计独立运行，门禁可检查自举产物并运行语义测试。LLVM 覆盖率报告记录插桩宿主版的执行情况。
 - 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后补齐这两项，见下节。改动自举清单、运行时、目标包、对象格式或构建驱动时，可先在本地运行受影响目标的自举工具，减少 CI 往返。
@@ -72,9 +72,9 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 | Bootstrap | 三个 Linux 目标和两个 macOS 目标从种子三代重建，x86-64 macOS 在 Intel runner 和 Rosetta 上各一次。比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，比较宿主版与 Stage 3 的输出语料并跨任务汇总，按 CI 测试矩阵运行原生单测和 macOS Stage 3 的回归 |
 
 1. 从 `main` 创建功能分支。首个可评审提交通过 `make quality` 后推送，随即创建目标为 `main` 的草稿 PR。此后推送前确认该分支仍有开放 PR。
-2. 每个提交照常先通过本地门禁。推送后用 `gh pr checks --watch` 等待 CI，确认 PR 最新提交的检查已经启动。
+2. 每个提交照常先通过本地门禁，不必每个提交都推送并等待 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。某个提交较重要、不希望它的问题与后续提交混在一起时，推送到该提交为止，用 `gh pr checks --watch` 等到 CI 结果再推送后续提交。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。
 3. CI 失败时，用 `gh run view RUN_ID --log-failed` 查看失败步骤，用 `gh run download RUN_ID` 取回自举日志和测试报告。本机能直接复现的问题，先复现再修正。需要其他平台或长时间运行才能复现时，根据日志和源码确定原因，修正后通过本地门禁即推送，由 CI 验证。修正属于此前某个提交时，用 `git commit --fixup=COMMIT` 记录，需要同时改写提交说明时用 `--fixup=amend:COMMIT`。
-4. 标记为可评审前整理提交。用 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --exec 'make quality' main` 合并修正，并为每个改写后的提交重跑门禁，再用 `git push --force-with-lease` 推送。CI 只重建最新提交，因此运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，用分支上的工作流确认每个提交都能独立自举。
+4. 标记为可评审前整理提交。用 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --exec 'make quality' main` 合并修正，并为每个改写后的提交重跑门禁，再用 `git push --force-with-lease` 推送。最新提交的 CI 通过后即可标记，不再为此前的提交逐个补跑 CI。
 5. 开始评审后，修正以新提交推送，不再改写已评审的提交。合并须等 CI 通过，并由维护者审核批准。
 
 CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自我重建。固定种子的迁移、过渡种子和独立重建记录仍按上一节在对应环境执行并记录。

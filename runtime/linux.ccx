@@ -15,7 +15,8 @@ extern "C" int strncmp(const char *left, const char *right, size_t n);
 
 enum {
     AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4, ERROR_EXISTS = 17,
-    ERROR_NOT_DIRECTORY = 20, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_EXCLUSIVE = 128, OPEN_TRUNCATE = 512,
+    ERROR_NOT_DIRECTORY = 20, OPEN_READ = 0, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_EXCLUSIVE = 128,
+    OPEN_TRUNCATE = 512,
     SEEK_START = 0, SEEK_END = 2, PROT_READ_WRITE = 3, MAP_PRIVATE_ANONYMOUS = 34,
     MAX_INPUT_SIZE = 16 * 1024 * 1024, CLOCK_MONOTONIC = 1
 };
@@ -386,19 +387,26 @@ enum {
     SIGNAL_KILL = 9, SIGNAL_PIPE = 13, SIGNAL_TERMINATE = 15, SIGNAL_IGNORE = 1, SIGNAL_RESTORER = 0x04000000, TEST_POLL_NS = 1000000,
     SIGNAL_BLOCK = 0, SIGNAL_SET_MASK = 2,
     TEST_GRACE_NS = 500000000,
+    /* The test program writes this many bytes of its outcome file before it runs the test. */
+    TEST_START_RECORD = 4,
     /* types::MAX_TEST_JOBS; this module does not import ccx.types. */
     TEST_SLOTS = 64
 };
 
-/* A test past its time limit is asked to stop, then killed after the grace period. */
-enum { TEST_FREE, TEST_RUNNING, TEST_STOPPING, TEST_KILLED };
+/* A test with an outcome file starts within its start limit, then runs within its time limit,
+   which counts from the first outcome record. A test past either limit is asked to stop, then
+   killed after the grace period. */
+enum { TEST_FREE, TEST_STARTING, TEST_RUNNING, TEST_STOPPING, TEST_KILLED };
 
 typedef struct {
-    long pid, output, errors;
+    /* OUTCOME reads the outcome file once the program has created it, -1 before. */
+    long pid, output, errors, outcome;
     int state, status, reaped;
-    /* The time limit, and while the test stops the end of its grace period. */
+    /* The start or time limit, and while the test stops the end of its grace period. */
     unsigned long deadline;
-    const char *output_path, *error_path;
+    /* The time limit that follows the start, and when the start was seen, 0 before. */
+    unsigned long limit, started;
+    const char *output_path, *error_path, *outcome_path;
 } TestProcess;
 
 /* The tests that run at the same time. A handle is an index into this table. */
@@ -534,10 +542,11 @@ static void close_test_output(long fd, const char *path)
 /* Returns the handle of the started test, or -1 when it could not be started. The paths stay in
    use until host_wait_test returns the handle. The output files are closed on exec, so each test
    keeps only its own. */
-extern "C" int host_start_test(char **arguments, char **environment, unsigned timeout_ms,
-                               const char *output_path, const char *error_path)
+extern "C" int host_start_test(char **arguments, char **environment, unsigned start_timeout_ms,
+                               unsigned timeout_ms, const char *outcome_path, const char *output_path,
+                               const char *error_path)
 {
-    unsigned long deadline = host_monotonic_ns() + (unsigned long)timeout_ms * 1000000;
+    unsigned long now = host_monotonic_ns(), limit = (unsigned long)timeout_ms * 1000000;
     unsigned long signal_mask;
     long output, errors, pid = -1;
     TestProcess *test;
@@ -560,12 +569,21 @@ extern "C" int host_start_test(char **arguments, char **environment, unsigned ti
             test->pid = pid;
             test->status = -1;
             test->reaped = 0;
-            test->deadline = deadline;
+            test->limit = limit;
+            test->started = 0;
             test->output = output;
             test->errors = errors;
+            test->outcome = -1;
             test->output_path = output_path;
             test->error_path = error_path;
-            test->state = TEST_RUNNING;
+            test->outcome_path = outcome_path;
+            if (outcome_path) {
+                test->deadline = now + (unsigned long)start_timeout_ms * 1000000;
+                test->state = TEST_STARTING;
+            } else {
+                test->deadline = now + limit;
+                test->state = TEST_RUNNING;
+            }
             test_groups[slot] = (int)pid;
         }
         test_signal_mask(&signal_mask, 0);
@@ -590,14 +608,30 @@ extern "C" void host_cancel_test(int handle)
     }
 }
 
-/* Returns 1 once TEST has ended. At its time limit the whole process group is asked to stop and
-   given a short grace period, then what remains is killed. Reaping by group also collects
-   orphaned descendants when this process is their reaper. */
+/* Returns whether the program of TEST has written the first record of its outcome file. The
+   descriptor closes on exec, so other tests do not inherit it. */
+static int test_started(TestProcess *test)
+{
+    if (test->outcome < 0)
+        test->outcome = open_file(test->outcome_path, OPEN_READ | OPEN_CLOSE_ON_EXEC, 0);
+    return test->outcome >= 0 && syscall3(linux::SYS_LSEEK, test->outcome, 0, SEEK_END) >= TEST_START_RECORD;
+}
+
+/* Returns 1 once TEST has ended. At its start or time limit the whole process group is asked to
+   stop and given a short grace period, then what remains is killed. A start record first seen
+   at or after the start limit, for example when this process was suspended, does not start the
+   time limit. Reaping by group also collects orphaned descendants when this process is their
+   reaper. */
 static int poll_test(TestProcess *test, unsigned long now)
 {
     int status;
     long result;
-    if (test->state == TEST_RUNNING) {
+    if (test->state == TEST_STARTING && now < test->deadline && test_started(test)) {
+        test->started = now;
+        test->deadline = now + test->limit;
+        test->state = TEST_RUNNING;
+    }
+    if (test->state == TEST_STARTING || test->state == TEST_RUNNING) {
         result = syscall3(linux::SYS_WAIT4, test->pid, (long)&status, WAIT_NO_HANG);
         if (result == test->pid)
             test->status = status;
@@ -628,8 +662,10 @@ static int poll_test(TestProcess *test, unsigned long now)
 }
 
 /* Waits until one of the started tests ends and returns its handle, with STATUS set to its wait
-   status, -1 when waiting failed or -2 after a timeout. Returns -1 when no test is running. */
-extern "C" int host_wait_test(int *status)
+   status, -1 when waiting failed or -2 after a timeout, and STARTED, when given, to the time its
+   program was seen to write the first outcome record, 0 if it never was before its start limit.
+   Returns -1 when no test is running. */
+extern "C" int host_wait_test(int *status, unsigned long *started)
 {
     static int next_slot;
     for (;;) {
@@ -645,10 +681,14 @@ extern "C" int host_wait_test(int *status)
                 continue;
             next_slot = (slot + 1) % TEST_SLOTS;
             *status = test->status;
+            if (started)
+                *started = test->started;
             test_groups[slot] = 0;
             test->state = TEST_FREE;
             close_test_output(test->output, test->output_path);
             close_test_output(test->errors, test->error_path);
+            if (test->outcome >= 0)
+                syscall3(linux::SYS_CLOSE, test->outcome, 0, 0);
             return slot;
         }
         if (!running)
