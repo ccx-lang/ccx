@@ -2435,13 +2435,17 @@ static unsigned test_jobs(const types::TestOptions *options)
 }
 
 /* Record that the process of RUN ended with STATUS and read its outcome data. The run took the
-   time since STARTED, when the program was seen to start the test, and none when it never was. */
+   time since STARTED, when the program was seen to start the test, and none when it never was. A
+   program stopped before it was seen to start did not start in time, even when its start record
+   appeared after the start limit. */
 static void finish_test(TestRun *run, const types::TestSuite *suite, int status, types::uint64_t started)
 {
     run->result.elapsed = started ? abi::host_monotonic_ns() - started : 0;
     run->result.status = status;
     if (status != TEST_NOT_STARTED)
         read_outcome(suite, &run->result, run->test);
+    if (status == TEST_TIMEOUT && !started)
+        run->result.started = 0;
     abi::host_resize(run->output, 0);
     abi::host_resize(run->errors, 0);
     run->output = 0;
@@ -2943,8 +2947,9 @@ static int pick_mutant_run(const MutantSchedule *s, unsigned *mutant, unsigned *
 /* Record the outcome of the run in JOB. A run that exceeds the limit derived from the baseline is
    first repeated once with a longer limit, so that a slow host does not turn a slow mutant into
    a timeout. A run that ended before reaching the mutation site behaved like the baseline so
-   far, so its repetition gets the whole --timeout-ms. When the repetition times out as well, the
-   first run decides, since a starved repetition may not have reached the site yet. */
+   far, so its repetition gets the whole --timeout-ms. When the repetition starts and times out as
+   well, the first run decides, since a starved repetition may not have reached the site yet. A
+   repetition that does not start in time says nothing about the mutant and is a harness error. */
 static void end_mutant_run(MutantSchedule *s, MutantJob *job)
 {
     const types::TestOptions *options = s->options;
@@ -2955,7 +2960,7 @@ static void end_mutant_run(MutantSchedule *s, MutantJob *job)
     if (!job->retry && result.status == TEST_TIMEOUT && job->limit < options->timeout_ms) {
         int handle;
         job->first = result;
-        job->reached = result.reach && result.reach[mutant->site];
+        job->reached = result.started && result.reach && result.reach[mutant->site];
         if (!job->reached || job->limit > options->timeout_ms / MUTANT_TIMEOUT_CONFIRMATION)
             job->limit = options->timeout_ms;
         else
@@ -2974,7 +2979,7 @@ static void end_mutant_run(MutantSchedule *s, MutantJob *job)
     if (job->retry) {
         run->retried = 1;
         run->finished = result.status != TEST_TIMEOUT;
-        if (result.status == TEST_TIMEOUT && job->reached) {
+        if (result.status == TEST_TIMEOUT && result.started && job->reached) {
             job->first.elapsed += result.elapsed;
             release_outcome(&result);
             result = job->first;

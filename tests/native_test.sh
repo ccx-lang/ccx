@@ -835,6 +835,38 @@ SCRIPT
     report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
     grep -q '^Time: .*; 1 runs retried after the derived timeout, 1 of them finished$' "$report/mutation.log" ||
         fail "the start of the baseline run counted toward its duration"
+    # A start record that appears only after the start limit does not count. This runner stops ccx,
+    # lets the program write its records, and resumes ccx past the limit while it still runs.
+    cat > "$work/suspending-runner.sh" <<'SCRIPT'
+#!/bin/sh
+kill -STOP "$PPID"
+"$@" &
+program=$!
+sleep 1
+kill -CONT "$PPID"
+wait "$program"
+status=$?
+sleep 1
+exit "$status"
+SCRIPT
+    chmod +x "$work/suspending-runner.sh"
+    expect_run 2 "$work/suite.build" --filter=tests.runner::isolated_writer --start-timeout-ms=400 \
+        --runner="$work/suspending-runner.sh"
+    expect_text "ERROR tests.runner::isolated_writer (the test program did not start: timeout)"
+    # A confirming run that does not start in time says nothing about the mutant. This runner holds
+    # back only the confirming runs, whose outcome files end in .retry.
+    cat > "$work/retry-runner.sh" <<'SCRIPT'
+#!/bin/sh
+for argument; do :; done
+case "$argument" in
+    *.retry) exec sleep 30 ;;
+esac
+exec "$@"
+SCRIPT
+    chmod +x "$work/retry-runner.sh"
+    expect_run 2 "$work/suite.build" --mutate --timeout-multiplier=2 --start-timeout-ms=2000 \
+        --filter=tests.runner::slow_mutant_survives --runner="$work/retry-runner.sh"
+    expect_text "slow_delay mul.wrap.i64 -> add.wrap.i64 in tests.runner::slow_mutant_survives (the test program did not start: timeout)"
 
     # Runs of different functions' mutants, and runs that a function's next mutants will probably
     # need, take place at the same time. The verdicts, the deciding tests and the report repeat

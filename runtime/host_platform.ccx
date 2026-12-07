@@ -297,12 +297,14 @@ static int test_started(TestProcess *test)
 }
 
 /* Returns 1 once TEST has ended. At its start or time limit the whole process group is asked to
-   stop and given a short grace period, then what remains is killed. Reaping by group also
-   collects orphaned descendants when this process is their reaper. */
+   stop and given a short grace period, then what remains is killed. A start record first seen
+   at or after the start limit, for example when this process was suspended, does not start the
+   time limit. Reaping by group also collects orphaned descendants when this process is their
+   reaper. */
 static int poll_test(TestProcess *test, types::uint64_t now)
 {
     int status, result;
-    if (test->state == TEST_STARTING && test_started(test)) {
+    if (test->state == TEST_STARTING && now < test->deadline && test_started(test)) {
         test->started = now;
         test->deadline = now + test->limit;
         test->state = TEST_RUNNING;
@@ -339,8 +341,8 @@ static int poll_test(TestProcess *test, types::uint64_t now)
 
 /* Waits until one of the started tests ends and returns its handle, with STATUS set to its wait
    status, -1 when waiting failed or -2 after a timeout, and STARTED, when given, to the time its
-   program was seen to write the first outcome record, 0 if it never was. Returns -1 when no
-   test is running. */
+   program was seen to write the first outcome record, 0 if it never was before its start limit.
+   Returns -1 when no test is running. */
 extern "C" int host_wait_test(int *status, types::uint64_t *started)
 {
     static int next_slot;
