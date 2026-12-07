@@ -580,6 +580,14 @@ def run_covered_tests(compiler, output, target, runner, log, env, pattern, statu
     return mapping, sorted(directory.glob("result-*.profile"))
 
 
+def native_environment(env):
+    """Select every native suite, including the mutation scores, on the host target, whatever the
+    shell selected for make check or a bootstrap job."""
+    result = {**env, "CCX_NATIVE_SCOPE": "full"}
+    result.pop("CCX_NATIVE_TARGET", None)
+    return result
+
+
 def verify_native_test_coverage(compiler, directory, rv64, env):
     targets = [("riscv64-linux-lp64", rv64)]
     if macos_coverage_runner("arm64"):
@@ -1012,8 +1020,9 @@ def run(args, report):
         env["QEMU_X86_64"] = str(executable(args.x86_64_runner))
     requested = env.get("CCX_REQUIRE_RUNNERS", "").split()
     env["CCX_REQUIRE_RUNNERS"] = " ".join(dict.fromkeys([*requested, *required_checks(env)]))
+    env = native_environment(env)
     command([unit], report / "unit.log", env)
-    for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py"):
+    for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py", "tests/native_scope_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
