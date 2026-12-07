@@ -69,7 +69,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 | Linux quality | AArch64 Ubuntu 上的完整 `make quality`，RV64 与 x86-64 产物经 QEMU 用户态运行 |
 | macOS check | 两个 Mach-O 目标的 `make check`，x86-64 经 Rosetta 运行 |
 | Windows x64 PE execution | 运行 Linux 任务交叉生成的 PE 回归程序 |
-| Bootstrap | 三个 Linux 目标和两个 macOS 目标从种子三代重建，比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，并在 Linux 三个目标上运行原生单测 |
+| Bootstrap | 三个 Linux 目标和两个 macOS 目标从种子三代重建，比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，在 Linux 三个目标上运行原生单测，并用 macOS 的 Stage 3 运行完整回归 |
 
 1. 从 `main` 创建功能分支。首个可评审提交通过 `make quality` 后推送，随即创建目标为 `main` 的草稿 PR。此后推送前确认该分支仍有开放 PR。
 2. 每个提交照常先通过本地门禁。推送后用 `gh pr checks --watch` 等待 CI，确认 PR 最新提交的检查已经启动。

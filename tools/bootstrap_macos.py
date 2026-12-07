@@ -12,8 +12,9 @@ import select
 import shlex
 import signal
 import subprocess
+import time
 
-from bootstrap_inputs import ROOT, git_state, source_inputs
+from bootstrap_inputs import ROOT, example_checks, git_state, source_inputs
 
 
 # Darwin's posix_spawn installs the image while keeping its first thread suspended.
@@ -84,6 +85,18 @@ def check_cpu(path, profile):
         raise RuntimeError(f"expected a {profile} Mach-O binary at {path}")
 
 
+def run_logged(command, log):
+    """Run COMMAND with its output in LOG, and report it and its duration on standard output."""
+    text = shlex.join(map(str, command))
+    print(f"$ {text}", flush=True)
+    log.write(f"$ {text}\n")
+    log.flush()
+    start = time.monotonic()
+    subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+    log.write("exit status 0\n")
+    print(f"passed in {time.monotonic() - start:.0f} s", flush=True)
+
+
 def verify(seed, output, profile, optimization):
     os.chdir(ROOT)
     target_file = Path("targets") / f"{profile}.target"
@@ -118,28 +131,32 @@ def verify(seed, output, profile, optimization):
             under_process_trace([str(compiler), "build", str(MANIFEST),
                                  f"--target-file={target_file}", *options, "-o", str(target)], log)
             check_cpu(target, profile)
-            log.write(f"stage {stage} {hashlib.sha256(target.read_bytes()).hexdigest()}\n")
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            log.write(f"stage {stage} {digest}\n")
             log.flush()
+            print(f"stage {stage} {digest}", flush=True)
             compiler = target
         subprocess.run(["cmp", output / "ccx-stage2", output / "ccx-stage3"], check=True)
         log.write("Stage 2 and Stage 3 are byte-identical\n")
-        for stage in (2, 3):
-            candidate = output / f"ccx-stage{stage}"
+        for generation in (2, 3):
+            candidate = output / f"ccx-stage{generation}"
             libraries = subprocess.check_output(["otool", "-L", candidate], text=True)
             dependencies = [line.split()[0] for line in libraries.splitlines()[1:] if line.strip()]
             if dependencies != ["/usr/lib/libSystem.B.dylib"]:
                 raise RuntimeError(f"unexpected dependencies in {candidate}: {dependencies}")
-            for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate],
-                            ["sh", "tests/check.sh", candidate],
-                            ["sh", "tests/macho.sh", candidate, profile],
-                            ["sh", "tests/elf_interop.sh", candidate], ["sh", "tests/coff.sh", candidate],
-                            ["sh", "tests/pe.sh", candidate],
-                            ["sh", "tests/optimize.sh", candidate],
-                            ["sh", "tests/native_test.sh", candidate]):
-                log.write(f"$ {shlex.join(map(str, command))}\n")
-                log.flush()
-                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
-                log.write("exit status 0\n")
+            for command in (["otool", "-hvL", candidate], ["codesign", "--verify", "--strict", candidate]):
+                run_logged(command, log)
+            example_checks(candidate, output / f"checks-{generation}", profile, target_file, log)
+            print(f"Stage {generation} examples passed", flush=True)
+        # The generations are byte-identical, so the regression suites run once, with Stage 3.
+        compiler = output / "ccx-stage3"
+        for command in (["sh", "tests/check.sh", compiler],
+                        ["sh", "tests/macho.sh", compiler, profile],
+                        ["sh", "tests/elf_interop.sh", compiler], ["sh", "tests/coff.sh", compiler],
+                        ["sh", "tests/pe.sh", compiler],
+                        ["sh", "tests/optimize.sh", compiler],
+                        ["sh", "tests/native_test.sh", compiler]):
+            run_logged(command, log)
     print(f"macOS bootstrap passed. Report at {output / 'bootstrap.log'}", flush=True)
 
 

@@ -14,7 +14,7 @@ import shlex
 import shutil
 import subprocess
 
-from bootstrap_inputs import ROOT, git_state, source_inputs
+from bootstrap_inputs import ROOT, example_checks, expect_status, git_state, source_inputs
 
 
 MANIFEST = Path("bootstrap.ccx")
@@ -94,48 +94,10 @@ def traced(command, trace, log):
     log.write(f"process trace {record}: only {command[0]} was executed\n")
 
 
-def expect_status(command, status, log, diagnostic=None):
-    """Run COMMAND and require STATUS and, when given, DIAGNOSTIC in its standard error."""
-    log.write(f"$ {shlex.join(map(str, command))}\n")
-    log.flush()
-    result = subprocess.run(command, stdout=log, stderr=subprocess.PIPE, text=True, check=False)
-    log.write(result.stderr)
-    log.write(f"exit status {result.returncode}\n")
-    if result.returncode != status:
-        raise RuntimeError(f"expected exit status {status}, got {result.returncode}: {shlex.join(map(str, command))}")
-    if diagnostic is not None and diagnostic not in result.stderr:
-        raise RuntimeError(f"expected {diagnostic!r} from {shlex.join(map(str, command))}")
-
-
 def semantic_checks(compiler, output, generation, profile, target_file, log):
-    """Build and run C, IR and module examples, and check rejected inputs and freestanding outputs."""
+    """Run the shared examples, and build freestanding ELF, Wasm and virt outputs."""
     work = output / f"checks-{generation}"
-    work.mkdir()
-    programs = {kind: work / kind for kind in ("c", "ir", "modules")}
-    example = work / "example.ir"
-    for command in ([compiler, f"--target={profile}", "--emit=exe", "tests/compile.c", "-o", programs["c"]],
-                    [compiler, f"--target={profile}", "--emit=ir", "tests/compile.c", "-o", example],
-                    [compiler, "--emit=exe", example, "-o", programs["ir"]],
-                    [compiler, "build", "tests/modules/build.ccx", f"--target-file={target_file}",
-                     "-o", programs["modules"]]):
-        expect_status(command, 0, log)
-    for program in programs.values():
-        expect_status([program], 42, log)
-    rejected = work / "rejected"
-    # Each rejected input names its source position and the reason.
-    invalid = {"c": ("int main(void) { return absent(); }\n", "1:25: unknown C identifier: absent"),
-               "ir": (f"ir 1\ntarget {profile}\nfunc @main() -> i32 {{\nentry:\n  br nonexistent\n}}\n",
-                      "5:3: unknown branch destination: nonexistent"),
-               "build": ("unknown-directive absent\n", "1:1: unknown manifest directive: unknown-directive")}
-    for kind, (text, diagnostic) in invalid.items():
-        source = work / f"invalid.{kind}"
-        source.write_text(text)
-        command = {"c": [compiler, f"--target={profile}", "--emit=exe", source],
-                   "ir": [compiler, "--emit=exe", source],
-                   "build": [compiler, "build", source]}[kind]
-        expect_status([*command, "-o", rejected], 1, log, f"{source}:{diagnostic}")
-        if rejected.exists():
-            raise RuntimeError(f"a rejected {kind} input left {rejected}")
+    example_checks(compiler, work, profile, target_file, log)
     for command in (["sh", "tests/bare_elf.sh", compiler],
                     ["sh", "tests/wasm.sh", compiler, "--compile-only", work / "wasm"],
                     [compiler, "build", "tests/virt/boot.build", "-o", work / "virt.elf"]):
