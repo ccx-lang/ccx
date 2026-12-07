@@ -34,6 +34,32 @@ HOSTED = frozenset(TARGETS[:6])
 COMPILERS = (("riscv64-linux-lp64", "bootstrap.ccx"), ("aarch64-linux-lp64", "bootstrap.ccx"),
              ("x86-64-linux-lp64", "bootstrap.ccx"), ("aarch64-macos-lp64", "bootstrap-macos.ccx"),
              ("x86-64-macos-lp64", "bootstrap-macos.ccx"))
+# Executables of the freestanding targets, which need exports or a board manifest, as tests/wasm.sh,
+# tests/rv64_virt.py and tests/bootstrap_linux.py build them, and the C projection of a module.
+CORE_EXPORTS = [f"--wasm-export={name}={name}" for name in
+                ("sum", "wide", "truncate_pointer", "widen_pointer", "offsets")]
+FREESTANDING = (
+    ("wasm32-none/tests/wasm/core.c.wasm",
+     ["--target=wasm32-none", "--emit=exe", *CORE_EXPORTS, "tests/wasm/core.c"]),
+    ("wasm32-none/tests/wasm/core.c.O1.wasm",
+     ["--target=wasm32-none", "--emit=exe", "-O1", *CORE_EXPORTS, "tests/wasm/core.c"]),
+    ("wasm32-none/tests/wasm/layout.c.ir", ["--target=wasm32-none", "--emit=ir", "tests/wasm/layout.c"]),
+    ("wasm32-none/tests/wasm/flow.ir.wasm",
+     ["--emit=exe", "--wasm-export=exchange=exchange", "--wasm-export=wide_condition=wide_condition",
+      "--wasm-export=trap=trap", "tests/wasm/flow.ir"]),
+    ("wasm32-none/tests/wasm/encoding.ir.wasm",
+     ["--emit=exe", "--wasm-export=compute=app.math::compute", "--wasm-export=alias=app.math::compute",
+      "tests/wasm/encoding.ir"]),
+    ("wasm32-none/tests/wasm/memory_encoding.ir.wasm",
+     ["--emit=exe", "--wasm-export=read=read", "--wasm-export=memory=@memory", "tests/wasm/memory_encoding.ir"]),
+    ("wasm32-none/tests/wasm/stack.ir.wasm", ["--emit=exe", "--wasm-export=recurse=recurse", "tests/wasm/stack.ir"]),
+    ("wasm32-none/tests/wasm/module.build.wasm", ["build", "tests/wasm/module.build"]),
+    ("wasm32-none/tests/wasm/memory.build.wasm", ["build", "tests/wasm/memory.build"]),
+    ("wasm32-none/tests/wasm/memory.build.O1.wasm", ["build", "tests/wasm/memory.build", "-O1"]),
+    ("riscv64-none-lp64/tests/virt/boot.build.elf", ["build", "tests/virt/boot.build"]),
+    ("riscv64-none-lp64/tests/virt/returned.build.elf", ["build", "tests/virt/returned.build"]),
+    ("host-c/tests/modules/bytes_host.ccx.c", ["build", "tests/modules/bytes_host.ccx", "--emit=host-c"]),
+)
 TIMEOUT = 1800
 # A corpus command ends with status 0, or with 1 after a diagnostic. A signal, another status or a
 # timeout means that the compiler failed, even when every compiler fails alike.
@@ -62,6 +88,7 @@ def entries(root=ROOT):
         result.append((f"{target}/tests/modules/build.ccx.o",
                        ["build", "tests/modules/build.ccx", f"--target-file=targets/{target}.target",
                         "--emit=obj"]))
+    result.extend(FREESTANDING)
     for target, manifest in COMPILERS:
         result.append((compiler_entry(target), ["build", manifest, f"--target-file=targets/{target}.target"]))
     return result

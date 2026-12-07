@@ -43,6 +43,12 @@ class EntriesTest(unittest.TestCase):
             self.assertIn(f"{target}/tests/modules/build.ccx.o", names)
         self.assertIn("x86-64-windows-llp64/tests/compile.c.O1.exe", names)
         self.assertIn("wasm32-none/tests/compile.c.O1.obj", names)
+        # Executable modules and images of the freestanding targets, and the C projection.
+        for name in ("wasm32-none/tests/wasm/core.c.wasm", "wasm32-none/tests/wasm/module.build.wasm",
+                     "riscv64-none-lp64/tests/virt/boot.build.elf", "host-c/tests/modules/bytes_host.ccx.c"):
+            self.assertIn(name, names)
+        for _, arguments in output_corpus.FREESTANDING:
+            self.assertTrue((ROOT / arguments[-1] if arguments[0] != "build" else ROOT / arguments[1]).is_file())
         for source in ROOT.glob("tests/*.ir"):
             self.assertIn(f"ir/{source.relative_to(ROOT).as_posix()}.o", names)
         commands = dict(listed)
