@@ -12,6 +12,38 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 sh tests/bare_elf.sh "$ccx"
 sh tests/wasm.sh "$ccx" --compile-only
 
+# Compile one module without a manifest. It may import target modules only.
+cat > "$tmp/single.ccx" <<'EOF'
+module example.single;
+import target.layout as layout;
+static int twice(int value) { return value * 2; }
+int main(void) { return layout::CHAR_BIT == 8 ? twice(21) : 1; }
+EOF
+"$ccx" --emit=exe "$tmp/single.ccx" -o "$tmp/single"
+"$ccx" --input=module --target=riscv64-linux-lp64 --emit=ir "$tmp/single.ccx" -o "$tmp/single.ir"
+"$ccx" --emit=exe "$tmp/single.ir" -o "$tmp/single_ir"
+"$ccx" --emit=obj -O1 "$tmp/single.ccx" -o "$tmp/single.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/single.o" -o "$tmp/single_object"
+"$ccx" --emit=exe --coverage-map="$tmp/single.map" "$tmp/single.ccx" -o "$tmp/single_covered"
+single_reject()
+{
+    message=$1
+    shift
+    if "$ccx" --emit=exe "$@" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "$message" "$tmp/error"
+    test ! -e "$tmp/rejected"
+}
+printf 'module example.importer;\nimport example.single as single;\nint main(void) { return 0; }\n' > "$tmp/importer.ccx"
+single_reject 'single-file compilation imports only target modules; use ccx build with a manifest' "$tmp/importer.ccx"
+printf 'int main(void) { return 0; }\n' > "$tmp/headless.ccx"
+single_reject 'expected token: module' "$tmp/headless.ccx"
+printf 'module target.own;\nint main(void) { return 0; }\n' > "$tmp/reserved.ccx"
+single_reject 'module name reserved for target declarations' "$tmp/reserved.ccx"
+printf 'module example.unused;\nstatic int unused(void) { return 1; }\nint main(void) { return 0; }\n' > "$tmp/unused.ccx"
+single_reject 'unreferenced private definition: unused' "$tmp/unused.ccx"
+
 # Compile modules in dependency order and link a legacy translation unit alongside them.
 printf 'int legacy_helper(void) { return 17; }\n' > "$tmp/legacy.c"
 sed -e '/^module app.main /d' -e '/^module util.counter /a\
@@ -1435,6 +1467,14 @@ run_target()
 if find_linux_runner riscv64; then
     runner=$linux_runner
     run_target "$tmp/main"
+    run_target "$tmp/single"
+    run_target "$tmp/single_ir"
+    run_target "$tmp/single_object"
+    CCX_PROFILE_FILE="$tmp/single.profile" run_target "$tmp/single_covered"
+    python3 tools/coverage.py --format=lcov "$tmp/single.map" "$tmp/single.profile" > "$tmp/single.lcov"
+    grep -q '^SF:.*single\.ccx$' "$tmp/single.lcov"
+    grep -q '^DA:3,[1-9]' "$tmp/single.lcov"
+    grep -q '^DA:4,[1-9]' "$tmp/single.lcov"
     run_target "$tmp/legacy_call_linked"
     run_target "$tmp/paired_call_linked"
     run_target "$tmp/ir_operations"

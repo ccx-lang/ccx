@@ -170,7 +170,7 @@ reject()
 reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.c"
 reject 'duplicate optimization option' build "$tmp/build.ccx" -O0 -O1
 reject 'optimization requires machine code' build "$tmp/build.ccx" --emit=host-c -O1
-reject 'optimization requires C or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
+reject 'optimization requires C, module or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
 sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/optimize.ir > "$tmp/bad.ir"
 reject 'target lacks arithmetic rule: unknown.i32' --emit=ir -O1 "$tmp/bad.ir"
 sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/optimize.ir > "$tmp/bad.ir"

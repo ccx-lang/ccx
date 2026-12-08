@@ -76,9 +76,30 @@ qemu-riscv64 build/example
 build/example-macos
 ```
 
+### 单个模块文件
+
+只导入 `target.layout` 或 `target.linux` 的模块可以不写清单，直接交给 `ccx` 编译。
+
+`hello.ccx`
+
+```c
+module example.hello;
+
+int main(void) {
+    return 0;
+}
+```
+
+```sh
+./ccx --emit=exe hello.ccx -o build/hello
+qemu-riscv64 build/hello
+```
+
+扩展名为 `.ccx` 的输入按模块编译，其他文件名可加 `--input=module`。单文件编译与 IR 输入使用相同的选项：`--target=ID` 或 `--target-file=FILE` 选择目标，未指定时为 `riscv64-linux-lp64`；`--emit=ir|obj|exe|bin`、`-O1`、`--coverage-map=FILE` 以及裸机和 WebAssembly 选项的含义与 C 输入相同。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
+
 ## 源文件与词法
 
-- 模块源码约定使用 `.ccx`，由清单登记，再交给 `ccx build`。无模块声明的普通 C 子集源码可使用 `.c`，通过 `ccx --input=c` 编译，也可作为清单的 `source` 输入。
+- 模块源码约定使用 `.ccx`。单个模块可以直接交给 `ccx` 编译，多个模块由清单登记，再交给 `ccx build`。无模块声明的普通 C 子集源码可使用 `.c`，通过 `ccx --input=c` 编译，也可作为清单的 `source` 输入。
 - 标识符以 ASCII 字母或下划线开头，后续可以包含数字，区分大小写。空白分隔记号。行注释用 `//`，块注释用 `/* ... */`，块注释不嵌套。源码中的 `#` 引入指令，在构建清单中的行首 `#` 表示注释。
 - 整数字面量支持十进制、前导 `0` 的八进制，以及 `0x` 或 `0X` 开头的十六进制。可用 `u`、`l`、`ll` 及大写形式指定无符号或长整型，例如 `42U`、`0xffUL` 和 `1LL`。负号是一元运算符。
 - 字符字面量表示一个字节，表达式类型为 `int`。字符串由字节和末尾零字节构成，相邻的字符串字面量会拼接。支持 `\a`、`\b`、`\f`、`\n`、`\r`、`\t`、`\v`、`\\`、`\'`、`\"`、`\?`，以及最多三位的八进制和 `\x` 十六进制转义。数字转义须在一个字节范围内。

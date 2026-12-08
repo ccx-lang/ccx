@@ -193,6 +193,8 @@ static const char *input_mode(const char *input)
     if ((len >= 2 && !abi::strcmp(input + len - 2, ".o")) ||
         (len >= 4 && !abi::strcmp(input + len - 4, ".obj")))
         return "obj";
+    if (len >= 4 && !abi::strcmp(input + len - 4, ".ccx"))
+        return "module";
     return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
 }
 
@@ -293,7 +295,7 @@ int main(int argc, char **argv)
     types::ElfOptions link = {0};
     types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     char *source;
-    int arg, exe, emit_ir, bare, optimization_seen = 0, emit_seen = 0;
+    int arg, exe, emit_ir, bare, source_mode, optimization_seen = 0, emit_seen = 0;
     types::Optimization optimization = types::OPT_NONE;
     unsigned count = 0, library_count = 0, wasm_export_count = 0;
 
@@ -342,7 +344,7 @@ int main(int argc, char **argv)
     }
     if (!count || !out)
         abi::fail(loc, "usage",
-             "ccx --input=c|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
+             "ccx --input=c|module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
              "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
              "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
     exe = !abi::strcmp(format, "exe");
@@ -354,8 +356,9 @@ int main(int argc, char **argv)
     input = inputs[0];
     if (!mode)
         mode = input_mode(input);
-    if (coverage_map && (!exe || abi::strcmp(mode, "c")))
-        abi::fail(loc, "coverage requires C executable output", 0);
+    source_mode = !abi::strcmp(mode, "c") || !abi::strcmp(mode, "module");
+    if (coverage_map && (!exe || !source_mode))
+        abi::fail(loc, "coverage requires C or module executable output", 0);
     if (coverage_map && abi::path_alias(coverage_map, out))
         abi::fail(loc, "coverage map path matches executable output", out);
     if (link.layout)
@@ -368,7 +371,7 @@ int main(int argc, char **argv)
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
         if (optimization != types::OPT_NONE)
-            abi::fail(loc, "optimization requires C or IR input", 0);
+            abi::fail(loc, "optimization requires C, module or IR input", 0);
         choose_target(target_id, target_path, out, 0, libraries, library_count, 1);
         check_wasm_output(format, wasm_export_count, loc);
         bare = abi::check_elf_options(&link, &target, exe, 0, loc);
@@ -380,9 +383,9 @@ int main(int argc, char **argv)
         abi::code_reset(&code);
         return 0;
     }
-    if ((abi::strcmp(mode, "ir") && abi::strcmp(mode, "c")) || count != 1)
-        abi::fail(loc, "compilation takes exactly one C or IR file", mode);
-    if (!abi::strcmp(mode, "c")) {
+    if ((abi::strcmp(mode, "ir") && !source_mode) || count != 1)
+        abi::fail(loc, "compilation takes exactly one C, module or IR file", mode);
+    if (source_mode) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map,
                       libraries, library_count, exe);
         check_wasm_output(format, wasm_export_count, loc);
@@ -390,10 +393,15 @@ int main(int argc, char **argv)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&link, &target, exe, coverage_map != 0, loc);
         c_source.text = abi::host_read(input);
-        abi::c_parser_init(&p, input, &c_source);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
-        abi::c_parse_covered(&module, &target, &p, coverage_map ? &coverage : 0);
+        if (!abi::strcmp(mode, "module")) {
+            abi::module_parse_single(input, c_source.text, &target, &module, coverage_map ? &coverage : 0,
+                                     wasm_exports, wasm_export_count);
+        } else {
+            abi::c_parser_init(&p, input, &c_source);
+            abi::c_parse_covered(&module, &target, &p, coverage_map ? &coverage : 0);
+        }
     } else {
         source = abi::host_read(input);
         abi::parser_init(&p, input, source);
