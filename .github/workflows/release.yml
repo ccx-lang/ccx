@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit or branch to rehearse without publishing
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  # The release tool looks up a merged PR whose number its merge title lacks.
+  pull-requests: read
+
+concurrency:
+  group: ccx-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+      skip: ${{ steps.verify.outputs.skip }}
+    steps:
+      - name: Check out the release or rehearsal commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the version and tag
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            number='(0|[1-9][0-9]*)'
+            [[ "$TAG" =~ ^v$number\.$number\.$number(-rc\.$number)?$ ]] ||
+              { echo 'Expected a vX.Y.Z or vX.Y.Z-rc.N tag' >&2; exit 1; }
+            [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] || { echo 'Expected an annotated tag' >&2; exit 1; }
+            [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$commit" ]
+            [ "$(git for-each-ref --format='%(contents:subject)' "refs/tags/$TAG")" = "CCX ${TAG#v}" ] ||
+              { echo 'Expected the annotation CCX X.Y.Z' >&2; exit 1; }
+            git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$commit" >/dev/null ||
+              { echo 'Release tag must point to a commit on the first-parent history of main' >&2; exit 1; }
+            python3 tools/changelog.py verify-release -- "${TAG#v}"
+            status=$(python3 tools/publish_release.py "$GITHUB_REPOSITORY" "$TAG" status)
+            if [ "$status" = public ]; then
+              echo skip=true >> "$GITHUB_OUTPUT"
+              echo "$TAG is already public"
+            fi
+          fi
+
+  bootstrap:
+    name: Bootstrap release
+    needs: verify
+    if: ${{ needs.verify.outputs.skip != 'true' }}
+    uses: ./.github/workflows/bootstrap.yml
+    with:
+      ref: ${{ needs.verify.outputs.commit }}
+      release-artifacts: true
+
+  packages:
+    name: Verify release archives
+    needs: [verify, bootstrap]
+    uses: ./.github/workflows/package-release.yml
+    with:
+      ref: ${{ needs.verify.outputs.commit }}
+      intel-runner: ${{ needs.bootstrap.outputs.intel-runner }}
+
+  attest:
+    name: Attest release archives
+    needs: [verify, packages]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download the verified archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-packages-${{ needs.verify.outputs.commit }}
+          path: build/release
+      - name: Generate build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            build/release/ccx-*.tar.gz
+            build/release/SHA256SUMS
+
+  publish:
+    name: Publish the verified draft
+    concurrency:
+      group: ccx-publish-release
+      queue: max
+    needs: [verify, attest]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the verified archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-packages-${{ needs.verify.outputs.commit }}
+          path: build/release
+      - name: Publish the complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 tools/changelog.py verify-release -- "${TAG#v}" > build/release-notes.md
+          python3 tools/publish_release.py "$GITHUB_REPOSITORY" "$TAG" publish build/release build/release-notes.md

@@ -10,6 +10,19 @@ CCX 是一个可自举的编译器，接受带模块和结构体方法的 C 子�
 | RV64 裸机 ELF | `riscv64-none-lp64` |
 | WebAssembly Core 1.0 | `wasm32-none` |
 
+## 安装
+
+发布后，可在 Linux x86-64、AArch64、RV64 或 macOS ARM64、x86-64 上安装。安装包包含上表全部目标的描述文件，可直接交叉编译。[GitHub Releases](https://github.com/chinayangxiaowei/ccx/releases)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh -s -- --version v0.1.0 --prefix /usr/local
+```
+
+默认安装最新正式版到 `$HOME/.local`。可用 `--version vX.Y.Z-rc.N` 选择预发布版，也可设置 `CCX_VERSION` 和 `CCX_PREFIX`。将安装前缀的 `bin/` 加入 `PATH` 后运行 `ccx --version`。安装脚本在 Linux 用 `flock` 加锁，在 macOS 用系统自带的 `perl` 加同样的 `flock(2)` 锁。安装中断后可直接重试。
+
+手动下载时，先按 `SHA256SUMS` 校验所选归档，再解压并从包内启动 `bin/ccx`。macOS 浏览器下载的归档解压后若有隔离属性，可在校验摘要后对包目录运行 `xattr -dr com.apple.quarantine ccx-VERSION-TARGET`。卸载时删除安装前缀的 `bin/ccx` 链接及 `lib/ccx/` 目录。
+
 ## 构建宿主版与交叉编译
 
 在仓库根目录运行以下命令，构建宿主版并将普通 C 子集示例编译成 RV64 Linux 程序。

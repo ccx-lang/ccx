@@ -1,6 +1,7 @@
 #!/bin/sh
 # Refuse a commit whose staged tree has not passed `make quality`. A commit that changes only
-# Markdown files needs no gate run, since no build or test reads them.
+# Markdown files needs no gate run. Of these files the gate reads only the change fragments in
+# changes/, so the hook checks the staged fragments itself.
 # Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
 set -eu
 tree=$(git write-tree)
@@ -12,6 +13,9 @@ fi
 # Markdown still needs a record.
 if git rev-parse -q --verify HEAD > /dev/null &&
     [ -z "$(git diff --cached --name-only --no-renames HEAD -- . ':(exclude)*.md')" ]; then
+    if [ -n "$(git diff --cached --name-only --no-renames HEAD -- changes/)" ]; then
+        python3 tools/changelog.py check --tree "$tree" || exit 1
+    fi
     exit 0
 fi
 cat >&2 <<MESSAGE

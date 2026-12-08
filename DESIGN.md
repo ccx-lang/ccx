@@ -433,7 +433,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 | --- | --- |
 | CCX 单元测试 | 词法、指令编码边界、数据段对齐、IR 模型、指令覆盖和 SHA-256 测试通过。 |
 | CCX 原生单测与 IR 变异 | 运行字节操作、词法分析、目标编码和数据布局的原生单测，包括经 `abi::fail` 退出的 `#test[exit=1]`。编码和数据布局套件的检出率分别不低于 95% 和 94%，存活项须与登记的等价变异一致。用字节操作及专用回归验证模块范围变异、进程隔离、超时，以及检出、存活和未到达的区分。检查断言、超时、信号、退出状态和提前退出的分类，辅助函数中的断言，全名筛选，输出文件，超时与中断时的进程组清理，运行器无法启动或结果记录损坏时的框架错误，以及命令状态 0、1、2。用延迟一秒启动的运行器验证运行时限和原逻辑耗时从启动记录算起，`--start-timeout-ms` 单独限制启动。挂起驱动越过启动时限的运行器验证迟到的启动记录不算启动，只延迟复核的运行器验证未按时启动的复核记为框架错误。挂起、崩溃和退出的变异计为带原因的检出。用算子组示例逐组核对检出与存活。对拍单批与拆批中每个变异体的编号、改动、结论和检出测试。越界读写的变异体以断言、信号、输出上限还是超时结束，取决于测试程序的堆布局和模拟速度，因此对拍不比较失败原因。对拍有无 `--filter` 的编号，验证容量不足时自动拆批，以及批次程序拒绝其他批次的编号。为预定义源码变异运行等价的原生变异。[运行方式](LANGUAGE.md#原生单元测试) · [实现计划](TESTING_PLAN.md) · [算子组示例](tests/native/operators.ccx) · [预定义变异的原生对应](tests/native/curated.ccx) · [编码测试](tests/native/encoding.ccx) |
-| 自举验证工具 | Linux 自举工具拒绝其他架构、非 64 位小端、程序头越界和带动态解释器或动态段的 ELF，进程追踪只接受该代编译器。`tests/native_test.sh` 拒绝未知的 `CCX_NATIVE_TARGET` 和 `CCX_NATIVE_SCOPE`。`make check` 默认选择原生单测的基线范围，并接受环境变量或命令行中的 `CCX_NATIVE_SCOPE=full`。门禁忽略 shell 中的范围和目标，总是在宿主目标上运行完整范围。提交钩子接受有通过记录的内容和相对 HEAD 只改动 Markdown 的提交，拒绝其他改动、首个提交和改名为 Markdown 的源码。输出语料工具的语料覆盖全部 C 源码、文本 IR、模块示例和八个目标，Wasm 回归的可执行模块、RV64 `virt` 镜像、一个模块的 C 投影，以及五个自举目标的编译器。工具对相同产物给出相同清单，列出不同的条目及其诊断，汇总时拒绝缺少的任务、多余的语料、不同的清单和不等于语料编译器的 Stage 3。编译命令只能以 0 或诊断后的 1 结束，信号、其他状态和超时即使在各编译器上相同也判为失败。 |
+| 自举验证工具 | Linux 自举工具拒绝其他架构、非 64 位小端、程序头越界和带动态解释器或动态段的 ELF，进程追踪只接受该代编译器。`tests/native_test.sh` 拒绝未知的 `CCX_NATIVE_TARGET` 和 `CCX_NATIVE_SCOPE`。`make check` 默认选择原生单测的基线范围，并接受环境变量或命令行中的 `CCX_NATIVE_SCOPE=full`。门禁忽略 shell 中的范围和目标，总是在宿主目标上运行完整范围。提交钩子接受有通过记录的内容和相对 HEAD 只改动 Markdown 的提交，拒绝其他改动、首个提交、改名为 Markdown 的源码和格式错误的暂存变更片段。输出语料工具的语料覆盖全部 C 源码、文本 IR、模块示例和八个目标，Wasm 回归的可执行模块、RV64 `virt` 镜像、一个模块的 C 投影，以及五个自举目标的编译器。工具对相同产物给出相同清单，列出不同的条目及其诊断，汇总时拒绝缺少的任务、多余的语料、不同的清单和不等于语料编译器的 Stage 3。编译命令只能以 0 或诊断后的 1 结束，信号、其他状态和超时即使在各编译器上相同也判为失败。 |
 | IR 指令回归 | 手写 IR 用例包含当前 15 类操作、整数转换及三个目标包的 `i32`/`i64` 二元算术和位运算。编译为各目标的 ELF 后检查执行结果，另核对 `unreachable` 的陷阱编码和指针操作的非法类型诊断。 |
 | 编译和执行回归 | 已提交的正反例全部通过。C 和 IR 生成的 RV64 ELF 在对应 Linux 环境运行。普通 C 对拍用例与 Clang 原生编译结果相同。 |
 | C 结构体布局 | 用 Clang 对拍三个 Linux LP64 目标与 Windows x64 的 LLP64 布局。比较标量大小、自然对齐、字段偏移、嵌套记录、联合体和数组步长。CCX 还用相同的 Clang 数据验证带成员函数的模块版本。 |
@@ -444,7 +444,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 每次运行生成独立的 `build/quality/run-*` 目录，包括测试日志、LLVM JSON 与 HTML 覆盖率、fuzz 语料及崩溃样本目录。门禁、`tests/native_test.sh` 和 `make coverage-native` 各自只保留最新的 `CCX_KEEP_REPORTS` 份报告目录，默认 10 份。`make clean-reports` 删除全部报告，直接运行 `ccx test` 产生的 `build/test/run-*` 也由它清理。门禁失败返回非零状态。覆盖率来自插桩宿主版。自举阶段保留无外部工具的编译路径。AArch64 和 x86-64 Linux 可执行对应目标的回归，其他宿主可通过 `--aarch64-runner` 或 `--x86-64-runner` 指定运行器。将 `--compiler-under-test ./ccx-stage2` 加入 `QUALITY_ARGS` 后，门禁会用指定的编译器重复编译与执行回归，记录在 `candidate.log`。
 
-门禁开始时按 `git add -A` 的范围计算被测内容的 git tree。通过且运行期间内容未变时，把该 tree 记录到 Git 公共目录的 `ccx-quality/` 中，同一仓库的各工作树共享这些记录。`tools/hooks/pre-commit` 拒绝暂存内容没有通过记录的提交，用 `git config core.hooksPath tools/hooks` 启用。暂存内容相对 HEAD 只改动 `.md` 文件时，钩子直接放行，因为没有构建或测试读取这些文件。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让门禁检查的内容与暂存内容一致。[提交钩子](tools/hooks/pre-commit)
+门禁开始时按 `git add -A` 的范围计算被测内容的 git tree。通过且运行期间内容未变时，把该 tree 记录到 Git 公共目录的 `ccx-quality/` 中，同一仓库的各工作树共享这些记录。`tools/hooks/pre-commit` 拒绝暂存内容没有通过记录的提交，用 `git config core.hooksPath tools/hooks` 启用。暂存内容相对 HEAD 只改动 `.md` 文件时，钩子不要求通过记录。门禁只读取其中 `changes/` 下的变更片段，这类提交改动片段时，钩子用 `tools/changelog.py check --tree` 校验暂存的片段。改名按原路径和新路径分别判断，把源码改名为 Markdown 仍需通过记录。只提交部分改动时，应让门禁检查的内容与暂存内容一致。[提交钩子](tools/hooks/pre-commit)
 
 ### GitHub 合并门禁
 
@@ -521,3 +521,13 @@ LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
 mkdir -p build/quality
 docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
 ```
+
+## 版本与发布
+
+`src/version.ccx` 保存版本常量。开发版本使用 `X.Y.Z-dev`，预发布使用 `X.Y.Z-rc.N`。`ccx --version` 输出源码版本，构建不读取 Git。普通 PR 新增 `changes/*.md`，正式发布用 `python3 tools/changelog.py release X.Y.Z` 汇总片段并更新版本，预发布保留片段。工具从 `main` 第一父提交链取得 PR 编号和 UTC 合并日期，合并标题缺少 PR 编号时经 GitHub API 按合并提交查询。
+
+发布 PR 使用 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`。合并后，维护者为 `main` 上的该提交创建附注 tag 并推送。发版前在 GitHub 启用不可变发布并保护 `v*` tag。`main` 要求 `Change record` 通过，并允许 merge commit 和 squash merge。发布工作流再次核对提交与版本，保存通过自举的五个 Stage 3，核对摘要并打包。最终归档分别在对应平台解压并编译运行示例。通过后为归档和校验和生成构建来源证明，使用草稿上传并核对全部资源摘要，再公开 Release。公开步骤跨 tag 串行执行。新正式版只有高于所有已公开正式版本时才设为 latest。[发布计划](RELEASE_PLAN.md#发布流程)
+
+PR CI 在自举之后演练打包和归档验证。发布工作流合入默认分支后，还可用 `gh workflow run release.yml -f commit=COMMIT` 手动演练指定提交，下载 `release-packages-SHA` 产物。演练不创建 tag 或 Release。
+
+包的 `lib/ccx/targets/` 包含全部目标描述、重定位和平台库导入清单。安装器校验 SHA-256，验证新版本后用一次重命名切换 `PREFIX/bin/ccx` 链接，并保留上一版本。相同内容的重装仍会验证，并复用已验证的版本目录。修复同版本时先写入独立目录，原子切换后保留此前目录供恢复。Linux 的 `flock` 或 macOS 系统自带的 `perl` 以 `flock(2)` 限制并发安装，进程退出后系统自动释放锁。示例在版本的临时目录中编译和运行，不受系统临时目录禁止执行的影响。`BUILDINFO` 记录源码提交、自举命令、构建清单及种子和各代摘要。复建时需完整克隆仓库、检出对应提交，并按记录使用对应清单和目标构建。宿主版构建会调用固定历史版本，GitHub 的源码归档缺少这些提交。后续版本的自举种子由仓库的自举流程生成。

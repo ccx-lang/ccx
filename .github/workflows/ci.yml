@@ -16,6 +16,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  change-record:
+    name: Change record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # The release tool looks up a merged PR whose number its merge title lacks.
+      pull-requests: read
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check change fragments
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_BRANCH" == release/* ]]; then
+            tag=${HEAD_BRANCH#release/}
+            number='(0|[1-9][0-9]*)'
+            [[ "$tag" =~ ^v$number\.$number\.$number(-rc\.$number)?$ ]] ||
+              { echo 'Expected a release/vX.Y.Z or release/vX.Y.Z-rc.N branch' >&2; exit 1; }
+            python3 tools/changelog.py verify-release --base "$BASE" -- "${tag#v}"
+          elif [ -z "$BASE" ]; then
+            python3 tools/changelog.py check
+          else
+            python3 tools/changelog.py check --base "$BASE"
+          fi
+
   linux:
     name: Linux quality
     runs-on: ubuntu-24.04-arm
@@ -84,6 +116,8 @@ jobs:
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
           arch -x86_64 /usr/bin/true
+      - name: Test installer locking on macOS
+        run: python3 tests/install_test.py
       - name: Run both Mach-O targets
         shell: bash
         env:
@@ -109,6 +143,15 @@ jobs:
     uses: ./.github/workflows/bootstrap.yml
     with:
       ref: ${{ github.sha }}
+      release-artifacts: true
+
+  release-rehearsal:
+    name: Release rehearsal
+    needs: bootstrap
+    uses: ./.github/workflows/package-release.yml
+    with:
+      ref: ${{ github.sha }}
+      intel-runner: ${{ needs.bootstrap.outputs.intel-runner }}
 
   windows:
     name: Windows x64 PE execution

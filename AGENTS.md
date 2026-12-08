@@ -55,17 +55,19 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 
 ## 提交门禁
 
-- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁，没有构建或测试读取这些文件。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
+- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁只读取其中 `changes/` 下的变更片段，这类提交改动片段时，钩子用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
 - 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [DESIGN.md](DESIGN.md#开发门禁)。
 - 门禁工具属于开发验证环境。自举仍须按设计独立运行，门禁可检查自举产物并运行语义测试。LLVM 覆盖率报告记录插桩宿主版的执行情况。
-- 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后补齐这两项，见下节。改动自举清单、运行时、目标包、对象格式或构建驱动时，可先在本地运行受影响目标的自举工具，减少 CI 往返。
+- 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后补齐这两项，见下节。额外的跨平台执行、多平台三代自举和发布包验证由 CI 运行。定位 CI 失败时，可在对应平台单独复现故障。
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布计划](RELEASE_PLAN.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
 | CI 任务 | 内容 |
 | --- | --- |
+| Change record | 校验 PR 的变更片段，发布分支另验版本和发布说明 |
+| Release rehearsal | 自举和输出比对通过后打包五个 Stage 3，并在对应平台验证归档 |
 | Linux quality | AArch64 Ubuntu 上的完整 `make quality`，RV64 与 x86-64 产物经 QEMU 用户态运行 |
 | macOS check | 两个 Mach-O 目标的 `make check`，x86-64 经 Rosetta 运行 |
 | Windows x64 PE execution | 运行 Linux 任务交叉生成的 PE 回归程序 |

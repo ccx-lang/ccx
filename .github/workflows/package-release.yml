@@ -1,0 +1,119 @@
+name: Package release
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      intel-runner:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    name: Pack Stage 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the packaged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Download verified Stage 3 binaries and build logs
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: stage3-*-${{ inputs.ref }}
+          path: build/stages
+      - name: Package the five verified release binaries
+        env:
+          COMMIT: ${{ inputs.ref }}
+        run: python3 tools/package_release.py pack build/stages build/release --commit "$COMMIT"
+      - name: Upload the release files
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-packages-${{ inputs.ref }}
+          path: |
+            build/release/ccx-*.tar.gz
+            build/release/SHA256SUMS
+          if-no-files-found: error
+
+  smoke:
+    name: Test ${{ matrix.target }} archive
+    needs: pack
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86-64-linux-lp64
+            runner: ubuntu-24.04
+          - target: aarch64-linux-lp64
+            runner: ubuntu-24.04-arm
+          - target: riscv64-linux-lp64
+            runner: ubuntu-24.04-arm
+          - target: aarch64-macos-lp64
+            runner: macos-15
+          - target: x86-64-macos-lp64
+            runner: ${{ inputs.intel-runner }}
+    steps:
+      - name: Check out the packaged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Download the final archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-packages-${{ inputs.ref }}
+          path: build/release
+      - name: Test the archive outside the checkout
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CCX_REQUIRE_RUNNERS: all
+        run: |
+          . tests/runner.sh
+          runner=()
+          case "$TARGET" in
+            riscv64-linux-lp64)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends qemu-user
+              find_linux_runner riscv64
+              if [ -n "$linux_runner" ]; then
+                runner+=(--runner "$linux_runner")
+              fi
+              ;;
+            aarch64-linux-lp64) find_linux_runner aarch64 ;;
+            x86-64-linux-lp64) find_linux_runner x86_64 ;;
+            aarch64-macos-lp64) find_macos_runner arm64 ;;
+            x86-64-macos-lp64)
+              if [[ "$(uname -m)" == arm64 ]] && ! arch -x86_64 /usr/bin/true; then
+                sudo softwareupdate --install-rosetta --agree-to-license
+              fi
+              find_macos_runner x86_64
+              ;;
+          esac
+          python3 tools/package_release.py smoke build/release "$TARGET" "${runner[@]}"
+      - name: Install release versions on native runners
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$TARGET:$(uname -m)" in
+            riscv64-linux-lp64:*|x86-64-macos-lp64:arm64) exit 0 ;;
+          esac
+          version=$(sed -n 's/^static const char version\[\] = "\([^"]*\)";$/\1/p' src/version.ccx)
+          case "$version" in *-dev) exit 0 ;; esac
+          work=$(mktemp -d "${RUNNER_TEMP}/ccx-install.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          installer="$PWD/install.sh"
+          packages="$PWD/build/release"
+          cd "$work"
+          CCX_DOWNLOAD_URL="file://$packages" sh "$installer" --version "v$version" --prefix "$work/ccx"
+          test "$("$work/ccx/bin/ccx" --version)" = "ccx $version"

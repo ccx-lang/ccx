@@ -21,6 +21,7 @@ extern "C" int host_platform_write_and_close(void *stream, const void *bytes, si
 extern "C" int host_platform_error(void);
 extern "C" int host_platform_set_mode(const char *path, unsigned mode);
 extern "C" int host_platform_make_directory(const char *path, unsigned mode);
+extern "C" char *realpath(const char *path, char *resolved);
 extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity);
 extern "C" types::uint64_t host_platform_monotonic_ns(void);
 extern "C" void host_platform_stderr(const char *text, size_t length);
@@ -237,6 +238,16 @@ extern "C" void host_write(const char *path, const void *bytes, size_t size, int
 extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
 {
     return read_binary(path, size, MAX_INPUT_SIZE, READ_CACHE);
+}
+
+extern "C" int host_resolved_executable(char *path, unsigned capacity)
+{
+    char buffer[4096], resolved[4096];
+    const char *executable = host_platform_executable_path(buffer, sizeof buffer);
+    if (!executable || !realpath(executable, resolved) || abi::strlen(resolved) >= capacity)
+        return 0;
+    abi::strcpy(path, resolved);
+    return 1;
 }
 
 extern "C" unsigned char *host_executable_bytes(const char *program, size_t *size)

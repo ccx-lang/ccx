@@ -22,7 +22,7 @@ CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
 HOST_OS = "darwin" if platform.system() == "Darwin" else "linux"
 HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
-HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/main.ccx")
+HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/version.ccx", ROOT / "src/main.ccx")
 UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
@@ -1023,8 +1023,10 @@ def run(args, report):
     env = native_environment(env)
     command([unit], report / "unit.log", env)
     for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py", "tests/native_scope_test.py",
-                 "tests/pre_commit_test.py"):
+                 "tests/pre_commit_test.py", "tests/changelog_test.py", "tests/package_release_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
+    command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
+    command([sys.executable, "tests/install_test.py"], report / "install.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
     if "pipeline.ir:5:3: invalid IR after break-return: invalid basic block terminator" not in invalid_pass_log.read_text():
@@ -1035,6 +1037,7 @@ def run(args, report):
           [*host_view, *flags], build_log)
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
+    command(["sh", "tests/installed_targets.sh", cli], report / "installed-targets.log", env)
     command([sys.executable, "tests/rv64_virt.py", cli, report / "rv64-virt"], report / "rv64-virt.log", env)
     command(["sh", "tests/wasm.sh", cli, "--run", report / "wasm"], report / "wasm.log", env)
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)

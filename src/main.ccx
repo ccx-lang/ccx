@@ -8,15 +8,6 @@ static types::Target target;
 static types::Module module;
 static types::Code code;
 
-static void load_target(const char *path)
-{
-    types::Parser p;
-    char *source = abi::host_read(path);
-    abi::parser_init(&p, path, source);
-    abi::target_parse(&target, &p);
-    abi::host_resize(source, 0);
-}
-
 static int safe_target_name(const char *id)
 {
     const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
@@ -30,10 +21,35 @@ static void check_output(const char *output, const char *input)
         abi::fail((source::Location){0}, "output path matches input", output);
 }
 
+/* Leave PATH as the bin/ directory of a release package or installation: the compiler runs
+   as DIR/bin/ccx and DIR holds the BUILDINFO of the package. Any other compiler, such as
+   ./ccx in a checkout or a bootstrap stage, ignores whatever lies beside it. */
+static int release_bin_directory(char *path, unsigned capacity)
+{
+    char *name;
+    char *info;
+    if (!abi::host_resolved_executable(path, capacity))
+        return 0;
+    name = abi::strrchr(path, '/');
+    if (!name || name < path + 4 || abi::strncmp(name - 4, "/bin", 4))
+        return 0;
+    abi::strcpy(name + 1, "../BUILDINFO");
+    info = abi::host_read_optional(path);
+    if (!info)
+        return 0;
+    abi::host_resize(info, 0);
+    name[1] = 0;
+    return 1;
+}
+
 static void choose_target(const char *id, const char *path, const char *out, const char *map,
                           const char *const *libraries, unsigned count, int link)
 {
     char default_path[sizeof "targets/" + types::NAME_SIZE + sizeof ".target"];
+    const char prefix[] = "../lib/ccx/";
+    char installed[4096 + sizeof prefix + sizeof default_path];
+    char *text = 0;
+    types::Parser parser;
     const char *outputs[2] = {out, map};
     if (!path) {
         if (!id || !safe_target_name(id) || abi::strlen(id) >= types::NAME_SIZE)
@@ -42,10 +58,21 @@ static void choose_target(const char *id, const char *path, const char *out, con
         abi::strcat(default_path, id);
         abi::strcat(default_path, ".target");
         path = default_path;
+        if (release_bin_directory(installed, 4096)) {
+            abi::strcat(installed, prefix);
+            abi::strcat(installed, default_path);
+            text = abi::host_read_optional(installed);
+            if (text)
+                path = installed;
+        }
     }
     check_output(out, path);
     check_output(map, path);
-    load_target(path);
+    if (!text)
+        text = abi::host_read(path);
+    abi::parser_init(&parser, path, text);
+    abi::target_parse(&target, &parser);
+    abi::host_resize(text, 0);
     if (id && abi::strcmp(id, target.name))
         abi::fail((source::Location){path, 1, 1}, "target description does not match requested target", id);
     abi::load_link_imports(&target, path, libraries, count, outputs, 2, link);
@@ -270,6 +297,13 @@ int main(int argc, char **argv)
     types::Optimization optimization = types::OPT_NONE;
     unsigned count = 0, library_count = 0, wasm_export_count = 0;
 
+    if (argc >= 2 && !abi::strcmp(argv[1], "--version")) {
+        const char *version = abi::ccx_version();
+        abi::host_test_message("ccx ", 4);
+        abi::host_test_message(version, abi::strlen(version));
+        abi::host_test_message("\n", 1);
+        return 0;
+    }
     if (argc >= 2 && !abi::strcmp(argv[1], "test"))
         return run_test_command(argc, argv);
     if (argc >= 2 && !abi::strcmp(argv[1], "build"))
