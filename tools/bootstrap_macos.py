@@ -12,6 +12,7 @@ import select
 import shlex
 import signal
 import subprocess
+import sys
 import time
 
 from bootstrap_inputs import ROOT, example_checks, git_state, source_inputs
@@ -109,6 +110,7 @@ def verify(seed, output, profile, optimization):
         log.write(f"seed {hashlib.sha256(seed.read_bytes()).hexdigest()} {seed}\n")
         log.write(f"target {profile}\n")
         log.write(f"options {shlex.join(options) or '-O0 (default)'}\n")
+        log.write(f"invocation {shlex.join([sys.executable, *sys.argv])}\n")
         state = git_state()
         if state is None:
             log.write("commit unavailable: not a git checkout\n")

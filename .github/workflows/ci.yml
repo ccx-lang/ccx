@@ -31,7 +31,11 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_BRANCH: ${{ github.head_ref }}
         run: |
-          if [ -z "$BASE" ] || [[ "$HEAD_BRANCH" == release/* ]]; then
+          if [[ "$HEAD_BRANCH" == release/* ]]; then
+            tag=${HEAD_BRANCH#release/}
+            [[ "$tag" = v* ]] || { echo 'Expected a release/vX.Y.Z branch' >&2; exit 1; }
+            python3 tools/changelog.py verify-release "${tag#v}"
+          elif [ -z "$BASE" ]; then
             python3 tools/changelog.py check
           else
             python3 tools/changelog.py check --base "$BASE"
@@ -130,6 +134,15 @@ jobs:
     uses: ./.github/workflows/bootstrap.yml
     with:
       ref: ${{ github.sha }}
+      release-artifacts: true
+
+  release-rehearsal:
+    name: Release rehearsal
+    needs: bootstrap
+    uses: ./.github/workflows/package-release.yml
+    with:
+      ref: ${{ github.sha }}
+      intel-runner: ${{ needs.bootstrap.outputs.intel-runner }}
 
   windows:
     name: Windows x64 PE execution

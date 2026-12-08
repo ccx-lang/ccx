@@ -10,6 +10,14 @@ on:
         description: Commit SHA to rebuild
         required: true
         type: string
+      release-artifacts:
+        description: Preserve the verified Stage 3 and its bootstrap log
+        type: boolean
+        default: false
+    outputs:
+      intel-runner:
+        description: macOS runner for x86-64 package verification
+        value: ${{ jobs.plan.outputs.intel-runner }}
 
 permissions:
   contents: read
@@ -22,6 +30,7 @@ jobs:
     outputs:
       macos: ${{ steps.plan.outputs.macos }}
       corpora: ${{ steps.plan.outputs.corpora }}
+      intel-runner: ${{ steps.plan.outputs.intel-runner }}
     steps:
       - name: Choose the x86-64 macOS runners
         id: plan
@@ -53,6 +62,7 @@ jobs:
                     "job runs the full x86-64 Mach-O native tests; remove the Intel job as tests/CI.md describes.")
           linux = ["linux-x86-64-linux-lp64", "linux-aarch64-linux-lp64", "linux-riscv64-linux-lp64"]
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("intel-runner=" + ("macos-15-intel" if intel else "macos-15") + "\n")
               output.write(f"macos={json.dumps({'include': macos})}\n")
               output.write(f"corpora={' '.join([*linux, *(job['id'] for job in macos)])}\n")
           print(json.dumps(macos, indent=2))
@@ -181,6 +191,15 @@ jobs:
             printf '### %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET"
             sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve verified Stage 3
+        if: ${{ matrix.bootstrap && inputs.release-artifacts }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: stage3-${{ matrix.id }}-${{ inputs.ref }}
+          path: |
+            build/bootstrap/${{ matrix.target }}/ccx-stage3
+            build/bootstrap/${{ matrix.target }}/bootstrap.log
+          if-no-files-found: error
       - name: Upload bootstrap logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -280,6 +299,15 @@ jobs:
             printf '### %s on %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET" "$(uname -m)"
             sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve verified Stage 3
+        if: ${{ inputs.release-artifacts }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: stage3-${{ matrix.id }}-${{ inputs.ref }}
+          path: |
+            build/bootstrap/${{ matrix.target }}/ccx-stage3
+            build/bootstrap/${{ matrix.target }}/bootstrap.log
+          if-no-files-found: error
       - name: Upload bootstrap logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

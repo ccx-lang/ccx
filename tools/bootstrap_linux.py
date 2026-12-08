@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 
 from bootstrap_inputs import ROOT, example_checks, expect_status, git_state, source_inputs
 
@@ -115,6 +116,7 @@ def verify(seed, output, profile, optimization, trace_tool, reference):
         log.write(f"seed {hashlib.sha256(seed.read_bytes()).hexdigest()} {seed}\n")
         log.write(f"target {profile}\n")
         log.write(f"options {shlex.join(options) or '-O0 (default)'}\n")
+        log.write(f"invocation {shlex.join([sys.executable, *sys.argv])}\n")
         log.write(f"process trace {trace_tool or 'disabled'}\n")
         state = git_state()
         if state is None:
