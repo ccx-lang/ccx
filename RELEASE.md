@@ -91,7 +91,7 @@ AI 工具和维护者都可以准备发布 PR。合并 PR、创建和推送 tag 
 - 以该提交调用可复用的自举工作流，各自举任务另外上传 Stage 3 编译器和 `bootstrap.log`。全部自举任务和 Compare outputs 通过后才继续。Compare outputs 已证明同一目标在各任务中的 Stage 3 相同，x86-64 macOS 取 Rosetta 任务的产物。
 - 打包五个目录包，生成 `SHA256SUMS`，用 `actions/attest-build-provenance` 为包生成构建来源证明。
 - 在对应平台验证最终归档：Linux x86-64 与 AArch64 runner、经 QEMU 运行的 RV64、macOS arm64 与 Intel runner 各取自己的包，在仓库之外解压，运行 `bin/ccx --version`，并用 `--target=` 为本机目标编译、运行一个示例。
-- 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。公开步骤跨 tag 排队，每次按 SemVer 核对已经公开的正式版本，只有更高的正式版本成为 latest。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
+- 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。Release 列表可能稍后才出现新建的草稿，上传、核对和公开都使用创建时返回的 Release ID。资源清单尚未包含刚上传的文件时，短暂等待后重新核对。公开步骤跨 tag 排队，每次按 SemVer 核对已经公开的正式版本，只有更高的正式版本成为 latest。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
 
 PR 的 CI 在自举之后演练打包和各平台验证。`gh workflow run release.yml -f commit=COMMIT` 可手动为指定提交完成自举、打包和各平台验证。演练只上传 Actions 产物，不创建 tag 或 Release。
 
