@@ -100,10 +100,10 @@ ccx-0.2.0-aarch64-linux-lp64/
 
 **按安装位置查找目标描述**：`--target=ID` 依次查找：
 
-1. 编译器可执行文件所在目录的 `../lib/ccx/targets/ID.target`；
+1. 编译器可执行文件位于发布包的 `bin/`，即上一级目录有 `BUILDINFO` 时，查找 `../lib/ccx/targets/ID.target`；
 2. 当前目录的 `targets/ID.target`，即现在的行为。
 
-安装后的编译器优先使用自带的目标描述，因此和同版本的描述格式一致。仓库中的 `./ccx` 旁边没有 `../lib/ccx`，仍然读取仓库的 `targets/`。`--target-file` 和构建清单中的 `target` 路径保持不变。重定位表和导入清单已经按目标描述所在目录查找，不需要改动。
+安装后的编译器优先使用自带的目标描述，因此和同版本的描述格式一致。仓库中的 `./ccx` 和自举输出的各代编译器不在带 `BUILDINFO` 的 `bin/` 中，即使旁边恰好有 `../lib/ccx` 也不读取，仍然使用当前目录的 `targets/`。`--target-file` 和构建清单中的 `target` 路径保持不变。重定位表和导入清单已经按目标描述所在目录查找，不需要改动。
 
 可执行文件路径要解析符号链接，这样指向 `bin/ccx` 的链接也能找到同一个 `lib`。宿主运行时在 Linux 上读取 `/proc/self/exe` 的链接目标，在 macOS 上用 `_NSGetExecutablePath` 后再解析链接，需要时在 `libsystem.imports` 中增加符号。Linux 静态运行时用 `readlinkat` 读取 `/proc/self/exe`，三个 Linux 目标包增加 `SYS_READLINKAT`。取不到路径时直接使用第 2 项。
 

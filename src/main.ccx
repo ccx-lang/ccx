@@ -21,6 +21,27 @@ static void check_output(const char *output, const char *input)
         abi::fail((source::Location){0}, "output path matches input", output);
 }
 
+/* Leave PATH as the bin/ directory of a release package or installation: the compiler runs
+   as DIR/bin/ccx and DIR holds the BUILDINFO of the package. Any other compiler, such as
+   ./ccx in a checkout or a bootstrap stage, ignores whatever lies beside it. */
+static int release_bin_directory(char *path, unsigned capacity)
+{
+    char *name;
+    char *info;
+    if (!abi::host_resolved_executable(path, capacity))
+        return 0;
+    name = abi::strrchr(path, '/');
+    if (!name || name < path + 4 || abi::strncmp(name - 4, "/bin", 4))
+        return 0;
+    abi::strcpy(name + 1, "../BUILDINFO");
+    info = abi::host_read_optional(path);
+    if (!info)
+        return 0;
+    abi::host_resize(info, 0);
+    name[1] = 0;
+    return 1;
+}
+
 static void choose_target(const char *id, const char *path, const char *out, const char *map,
                           const char *const *libraries, unsigned count, int link)
 {
@@ -37,15 +58,12 @@ static void choose_target(const char *id, const char *path, const char *out, con
         abi::strcat(default_path, id);
         abi::strcat(default_path, ".target");
         path = default_path;
-        if (abi::host_resolved_executable(installed, 4096)) {
-            char *name = abi::strrchr(installed, '/');
-            if (name) {
-                abi::strcpy(name + 1, prefix);
-                abi::strcat(name + 1, default_path);
-                text = abi::host_read_optional(installed);
-                if (text)
-                    path = installed;
-            }
+        if (release_bin_directory(installed, 4096)) {
+            abi::strcat(installed, prefix);
+            abi::strcat(installed, default_path);
+            text = abi::host_read_optional(installed);
+            if (text)
+                path = installed;
         }
     }
     check_output(out, path);
