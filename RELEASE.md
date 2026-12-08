@@ -65,13 +65,12 @@ AI 工具和维护者都可以准备发布 PR。合并 PR、创建和推送 tag 
    正式版本的命令把 `changes/` 中的片段汇总为 `CHANGELOG.md` 的新小节，删除片段，把版本常量改为 `X.Y.Z`，并按片段类型提示该版本应递增 MINOR 还是 PATCH。需要时在生成的小节标题下手写一段概述，`0.1.0` 用它概括此前已有的能力，因为更早的 PR 没有片段。预发布的分支为 `release/vX.Y.Z-rc.N`，命令为 `release X.Y.Z-rc.N`，只改版本常量。`python3 tools/changelog.py verify-release --base origin/main -- VERSION` 在本地核对并预览发布说明。
 2. 提交前照常通过本地门禁，推送后创建 PR。发布 PR 只含工具生成的改动和手写概述，不需要变更片段。CI 的 Change record 从分支名取版本，运行 `verify-release`。
 3. 维护者审核并合并。合并前其他 PR 又合入片段时，发布分支同步 `main` 后 CI 会报错。这时重新运行 `release X.Y.Z`，工具保留已汇总的条目和手写概述，并把小节日期更新为当天。
-4. 维护者在发布 PR 的合并提交上创建附注 tag 并推送，`N` 为发布 PR 的编号：
+4. 维护者在发布 PR 的合并提交上创建附注 tag 并推送，`N` 为发布 PR 的编号。PR 尚未合并时 `commit` 为空，不会创建或推送 tag：
 
    ```sh
    git fetch origin
    commit=$(gh pr view N --json mergeCommit --jq .mergeCommit.oid)
-   git tag -a vX.Y.Z -m "CCX X.Y.Z" "$commit"
-   git push origin vX.Y.Z
+   [ -n "$commit" ] && git tag -a vX.Y.Z -m "CCX X.Y.Z" "$commit" && git push origin vX.Y.Z
    ```
 
 5. 推送 tag 触发发布工作流，过程见下节，约需 25 分钟，可用 `gh run watch` 跟进。runner 获取失败等偶发错误用 `gh run rerun RUN_ID --failed` 重跑，工作流只处理该 tag 的草稿。发布提交本身有错时不删除 tag，修正后用新版本号重新发布：预发布递增 `rc.N`，正式版本递增 PATCH。
@@ -91,7 +90,7 @@ AI 工具和维护者都可以准备发布 PR。合并 PR、创建和推送 tag 
 - 以该提交调用可复用的自举工作流，各自举任务另外上传 Stage 3 编译器和 `bootstrap.log`。全部自举任务和 Compare outputs 通过后才继续。Compare outputs 已证明同一目标在各任务中的 Stage 3 相同，x86-64 macOS 取 Rosetta 任务的产物。
 - 打包五个目录包，生成 `SHA256SUMS`，用 `actions/attest-build-provenance` 为包生成构建来源证明。
 - 在对应平台验证最终归档：Linux x86-64 与 AArch64 runner、经 QEMU 运行的 RV64、macOS arm64 与 Intel runner 各取自己的包，在仓库之外解压，运行 `bin/ccx --version`，并用 `--target=` 为本机目标编译、运行一个示例。
-- 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。公开步骤跨 tag 排队，每次按 SemVer 核对已经公开的正式版本，只有更高的正式版本成为 latest。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
+- 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。Release 列表可能稍后才出现新建的草稿，上传、核对和公开都使用创建时返回的 Release ID。资源清单尚未包含刚上传的文件时，短暂等待后重新核对。公开步骤跨 tag 排队，每次按 SemVer 核对已经公开的正式版本，只有更高的正式版本成为 latest。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
 
 PR 的 CI 在自举之后演练打包和各平台验证。`gh workflow run release.yml -f commit=COMMIT` 可手动为指定提交完成自举、打包和各平台验证。演练只上传 Actions 产物，不创建 tag 或 Release。
 
