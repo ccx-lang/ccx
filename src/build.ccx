@@ -2121,19 +2121,18 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
     const char path[] = "<test runtime>";
     types::ObjectImage image = {"<test runtime>", 0, 0};
     HostText text = {0};
-    types::CSource source = {0};
-    types::Parser parser;
     unsigned i;
 
     /* The test writes its outcome while it runs: a start record, the first hit of each mutation
        site, a failed assertion and the return of the test function. Each record is one
        little-endian word, so the driver keeps every record written before the process exits,
        crashes or is killed. A failed assertion ends the process, also inside a helper function. */
+    test_literal(&text, "module ccx.test_runtime;\n");
     test_literal(&text, "enum { record_start = 0x10000000, record_hit = 0x20000000, "
                         "record_failure = 0x30000000, record_returned = 0x40000000 };\n"
                         "typedef void (*TestFunction)(void);\n");
     for (i = 0; i < suite->count; ++i) {
-        test_literal(&text, "extern void ");
+        test_literal(&text, "extern \"C\" void ");
         test_literal(&text, suite->cases[i].symbol);
         test_literal(&text, "(void);\n");
     }
@@ -2146,10 +2145,10 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
     if (target->format == types::OBJECT_MACHO) {
         /* mutation_rodata in mutate.ccx accounts for the mode literal in this object. */
         test_literal(&text, "typedef struct TestStream TestStream;\n"
-                            "extern TestStream *fopen(const char *, const char *);\n"
-                            "extern unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
-                            "extern int fflush(TestStream *);\n"
-                            "extern _Noreturn void exit(int);\n"
+                            "extern \"C\" TestStream *fopen(const char *, const char *);\n"
+                            "extern \"C\" unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
+                            "extern \"C\" int fflush(TestStream *);\n"
+                            "extern \"C\" _Noreturn void exit(int);\n"
                             "static TestStream *channel;\n"
                             "static int open_channel(const char *path) {\n"
                             "  channel = fopen(path, \"wb\");\n"
@@ -2162,7 +2161,7 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
                             "  exit(status);\n"
                             "}\n");
     } else {
-        test_literal(&text, "extern long __ccx_syscall6(long,long,long,long,long,long,long);\n"
+        test_literal(&text, "extern \"C\" long __ccx_syscall6(long,long,long,long,long,long,long);\n"
                             "enum { nr_open = ");
         text.decimal((unsigned)test_syscall(target, "SYS_OPENAT"));
         test_literal(&text, ", nr_write = ");
@@ -2196,18 +2195,18 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
                         "  if (!put(bytes))\n"
                         "    finish(125);\n"
                         "}\n"
-                        "void __ccx_test_failure(int id) {\n"
+                        "extern \"C\" void __ccx_test_failure(int id) {\n"
                         "  record(record_failure | (unsigned)id);\n"
                         "  finish(1);\n"
                         "}\n");
     if (suite->mutate) {
-        test_literal(&text, "unsigned __ccx_test_active;\n"
-                            "extern const unsigned __ccx_test_first;\n"
-                            "extern const unsigned __ccx_test_last;\n"
+        test_literal(&text, "extern \"C\" unsigned __ccx_test_active = 0;\n"
+                            "extern \"C\" const unsigned __ccx_test_first;\n"
+                            "extern \"C\" const unsigned __ccx_test_last;\n"
                             "static unsigned char reached[");
         text.decimal(suite->site_count + 1);
         test_literal(&text, "];\n"
-                            "void __ccx_test_hit(int site) {\n"
+                            "extern \"C\" void __ccx_test_hit(int site) {\n"
                             "  if (!reached[site]) {\n"
                             "    reached[site] = 1;\n"
                             "    record(record_hit | (unsigned)site);\n"
@@ -2242,9 +2241,7 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
                         "  return 0;\n"
                         "}\n");
     text.append("", 1);
-    source.text = text.data;
-    abi::c_parser_init(&parser, path, &source);
-    abi::c_parse(module, target, &parser);
+    abi::module_parse_single(path, text.data, target, module, 0, 0, 0);
     abi::ir_validate(module);
     abi::compile(code, module, target, 0, 1);
     image.bytes = abi::object_image(target, module, code, 0, &image.size);
