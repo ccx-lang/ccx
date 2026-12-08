@@ -62,7 +62,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布计划](RELEASE_PLAN.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](RELEASE.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
 | CI 任务 | 内容 |
 | --- | --- |
@@ -80,3 +80,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 5. 开始评审后，修正以新提交推送，不再改写已评审的提交。合并须等 CI 通过，并由维护者审核批准。
 
 CI 的自举使用宿主版交叉生成的种子，验证当前源码能够自我重建。固定种子的迁移、过渡种子和独立重建记录仍按上一节在对应环境执行并记录。
+
+## 发布
+
+版本号、tag、发布步骤和仓库设置见 [RELEASE.md](RELEASE.md)。AI 工具可以准备发布 PR：从最新的 `main` 创建 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 分支，用 `python3 tools/changelog.py release VERSION` 生成改动，正式版本按需在小节开头手写概述，通过门禁后推送并创建 PR。发布 PR 不加变更片段，也不含其他改动。合并发布 PR、创建和推送 tag 由维护者完成，AI 工具不创建或推送 `v*` tag，不修改 Release。正式版本发布后，下一个合入 `main` 的 PR 顺带把版本常量改为下一个 MINOR 加 `-dev`。
