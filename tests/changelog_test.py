@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Exercise change records against real Git merge and squash histories."""
+
+from contextlib import redirect_stderr
+from io import StringIO
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import changelog
+
+
+class ChangelogTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Release test")
+        self.git("config", "user.email", "test@example.com")
+        self.write("src/version.ccx", 'static const char version[] = "0.1.0-dev";\n')
+        self.write("CHANGELOG.md", "# CCX 变更记录\n")
+        self.commit("Initial source")
+
+    def git(self, *args):
+        with patch.dict(os.environ, {
+            "GIT_AUTHOR_DATE": "2026-12-08T01:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-12-07T18:00:00-08:00",
+        }):
+            return changelog.git(self.root, *args)
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("commit", "-qm", message)
+
+    def integrate(self):
+        self.git("switch", "-c", "feature")
+        self.write("changes/first.md", "- 开发流程 | 改进 | 一般合并。\n- 测试框架 | 修复 | 并行测试。\n")
+        self.commit("Add first fragment")
+        self.git("switch", "main")
+        self.git("merge", "--no-ff", "-m", "Merge pull request #9 from dev/feature", "feature")
+        self.git("switch", "-c", "other")
+        self.write("changes/squash.md", "- 语言 | 新增 | 支持 `a | b`。\n")
+        self.commit("Add second fragment")
+        self.git("switch", "main")
+        self.git("merge", "--squash", "other")
+        self.commit("Add language support (#11)")
+
+    def test_check_fragment(self):
+        base = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaisesRegex(changelog.ChangeError, "add a new"):
+            changelog.check(self.root, base)
+        for row, error in (("- wrong | 修复 | 内容", "unknown part"),
+                           ("- 文档 | wrong | 内容", "unknown change type"),
+                           ("more text", "expected"), ("", "empty")):
+            with self.subTest(row=row):
+                self.write("changes/added.md", row + ("\n" if row else ""))
+                with self.assertRaisesRegex(changelog.ChangeError, error):
+                    changelog.check(self.root, None)
+        self.write("changes/added.md", "- 文档 | 修复 | 内容。\n")
+        self.commit("Change record")
+        changelog.check(self.root, base)
+        with self.assertRaisesRegex(changelog.ChangeError, "add a new"):
+            changelog.check(self.root, "HEAD")
+
+    def test_preview_and_release(self):
+        self.integrate()
+        preview = changelog.preview(self.root)
+        self.assertLess(preview.index("### 语言"), preview.index("### 测试框架"))
+        self.assertLess(preview.index("### 测试框架"), preview.index("### 开发流程"))
+        self.assertIn("语言\n\n- 新增：支持 `a | b`。（[#11]", preview)
+        self.assertEqual(preview.count("，2026-12-08）"), 3)
+        self.assertEqual(preview.count("pull/9"), 2)
+        with redirect_stderr(StringIO()) as hint:
+            changelog.release(self.root, "0.1.0")
+        self.assertIn("MINOR", hint.getvalue())
+        self.assertEqual(list((self.root / "changes").glob("*")), [])
+        notes = changelog.verify_release(self.root, "0.1.0")
+        self.assertTrue(notes.startswith("## v0.1.0（"))
+        self.assertIn(preview.split("\n\n", 1)[1], notes)
+
+    def test_release_verification(self):
+        self.integrate()
+        changelog.release(self.root, "0.1.0-rc.1")
+        self.assertIn("pull/9", changelog.verify_release(self.root, "0.1.0-rc.1"))
+        with self.assertRaisesRegex(changelog.ChangeError, "does not match"):
+            changelog.verify_release(self.root, "0.1.0")
+        self.write("CHANGELOG.md", "# Changelog\n\n## v0.1.0-rc.1\n")
+        with self.assertRaisesRegex(changelog.ChangeError, "must not have"):
+            changelog.verify_release(self.root, "0.1.0-rc.1")
+        self.write("src/version.ccx", 'static const char version[] = "0.1.0";\n')
+        with self.assertRaisesRegex(changelog.ChangeError, "all change fragments"):
+            changelog.verify_release(self.root, "0.1.0")
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.0")
+        self.write("CHANGELOG.md", "# Changelog\n")
+        with self.assertRaisesRegex(changelog.ChangeError, "exactly one"):
+            changelog.verify_release(self.root, "0.1.0")
+
+    def test_release_refresh_keeps_previous_fragments_and_summary(self):
+        self.integrate()
+        self.git("switch", "-c", "release/v0.1.0")
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.0")
+        notes = self.root / "CHANGELOG.md"
+        notes.write_text(notes.read_text().replace("### 语言", "发布概述。\n\n### 语言"), encoding="utf-8")
+        self.commit("Prepare release")
+        self.git("switch", "main")
+        self.write("changes/late.md", "- 语言 | 修复 | 解析问题。\n")
+        self.commit("Fix parser (#12)")
+        self.git("switch", "release/v0.1.0")
+        self.git("merge", "main")
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.0")
+        actual = changelog.verify_release(self.root, "0.1.0")
+        self.assertEqual(actual.count("### 语言"), 1)
+        for part in ("发布概述", "pull/9", "pull/11", "pull/12"):
+            self.assertIn(part, actual)
+
+
+if __name__ == "__main__":
+    unittest.main()

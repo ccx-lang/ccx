@@ -16,6 +16,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  change-record:
+    name: Change record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check change fragments
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          if [ -z "$BASE" ] || [[ "$HEAD_BRANCH" == release/* ]]; then
+            python3 tools/changelog.py check
+          else
+            python3 tools/changelog.py check --base "$BASE"
+          fi
+
   linux:
     name: Linux quality
     runs-on: ubuntu-24.04-arm
