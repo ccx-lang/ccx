@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Checks that tools/hooks/pre-commit accepts a recorded tree or a change to Markdown files only."""
+"""Checks that tools/hooks/pre-commit accepts a recorded tree or a change to Markdown files only, whose
+staged change fragments it checks."""
 
 import os
 from pathlib import Path
@@ -7,7 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
-HOOK = Path(__file__).resolve().parent.parent / "tools" / "hooks" / "pre-commit"
+ROOT = Path(__file__).resolve().parent.parent
+HOOK = ROOT / "tools" / "hooks" / "pre-commit"
 
 
 class PreCommitTest(unittest.TestCase):
@@ -71,6 +73,21 @@ class PreCommitTest(unittest.TestCase):
 
     def test_refuses_a_first_commit_without_a_record(self):
         self.assertEqual(self.hook(), 1)
+
+    def test_checks_staged_change_fragments(self):
+        # The hook runs the change record tool of the working tree.
+        self.write("tools/changelog.py", (ROOT / "tools" / "changelog.py").read_text())
+        self.commit()
+        self.write("changes/feature.md", "- 未知部分 | 新增 | 内容。\n")
+        self.git("add", "-A")
+        result = subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("changes/feature.md:1: unknown part", result.stderr)
+        # The staged fragment counts, not the one in the working tree.
+        self.write("changes/feature.md", "- 文档 | 新增 | 内容。\n")
+        result = subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.hook(), 0)
 
 
 if __name__ == "__main__":

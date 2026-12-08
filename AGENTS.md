@@ -55,7 +55,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 
 ## 提交门禁
 
-- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁，没有构建或测试读取这些文件。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
+- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁只读取其中 `changes/` 下的变更片段，这类提交改动片段时，钩子用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
 - 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [DESIGN.md](DESIGN.md#开发门禁)。
 - 门禁工具属于开发验证环境。自举仍须按设计独立运行，门禁可检查自举产物并运行语义测试。LLVM 覆盖率报告记录插桩宿主版的执行情况。
 - 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后补齐这两项，见下节。额外的跨平台执行、多平台三代自举和发布包验证由 CI 运行。定位 CI 失败时，可在对应平台单独复现故障。

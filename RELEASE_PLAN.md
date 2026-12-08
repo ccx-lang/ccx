@@ -47,9 +47,9 @@ CCX 按版本发布各平台的编译器包。使用者下载解压，或运行�
 | 版本常量 | `X.Y.Z` | `X.Y.Z-rc.N` |
 | `changes/` | 没有片段 | 可以有片段，保留到正式版本 |
 | `CHANGELOG.md` | 有 `## vX.Y.Z` 小节 | 不为预发布设小节 |
-| 发布说明 | 取自 `CHANGELOG.md` 的该小节 | 由 `changelog.py preview` 生成 |
+| 发布说明 | 取自 `CHANGELOG.md` 的该小节 | 按 `changelog.py preview` 的格式生成，标题为 `## vX.Y.Z-rc.N` |
 
-`python3 tools/changelog.py verify-release VERSION` 按上表核对当前源码，并输出发布说明。发布准备和发布 PR 的 `verify-release --base` 都检查本地及 `origin`，发现对应 tag 已存在时要求选择新版本。发布工作流在 tag 上运行不带 `--base` 的校验，失败后可在同一 tag 重试。Ruleset 要求 PR 分支与 `main` 同步后才能合并，因此发布 PR 生成变更记录后，若其他 PR 又合入了新片段，发布分支同步后 CI 会报错，需要重新汇总。
+`python3 tools/changelog.py verify-release VERSION` 按上表核对当前源码，并输出发布说明。发布准备和发布 PR 的 `verify-release --base` 都检查本地及 `origin`，发现对应 tag 已存在时要求选择新版本。发布工作流在 tag 上运行不带 `--base` 的校验，失败后可在同一 tag 重试。Ruleset 要求 PR 分支与 `main` 同步后才能合并，因此发布 PR 生成变更记录后，若其他 PR 又合入了新片段，发布分支同步后 CI 会报错，需要重新汇总。重新运行 `release X.Y.Z` 保留已汇总的条目和手写概述，并把小节日期更新为当天。
 
 ## 发布流程
 
@@ -153,12 +153,12 @@ ccx-0.2.0-aarch64-linux-lp64/
 
 | 命令 | 作用 |
 | --- | --- |
-| `check [--base REF]` | 校验所有片段的格式、部分和类型。给出 `--base` 时要求保留该提交的已有片段，并至少新增一个片段。 |
+| `check [--base REF \| --tree TREE]` | 校验所有片段的格式、部分和类型，忽略隐藏文件。给出 `--base` 时与当前分支和该提交的分叉点比较，要求保留已有片段，并至少新增一个片段。`--tree` 改为校验 Git tree 中的片段，供提交钩子检查暂存内容。 |
 | `preview` | 按发布格式输出尚未发布的变更。 |
 | `release VERSION` | 汇总片段、更新版本常量并删除片段。 |
 | `verify-release VERSION [--base REF]` | 验证版本常量、片段和发布记录，并输出发布说明。有基线时，预发布保留片段，正式发布验证版本小节包含基线片段的变更。 |
 
-工具从 `main` 的第一父提交历史中，找到把片段带入 `main` 的合并提交。标题为 `Merge pull request #N from …` 时取 `N`，压缩合并时取标题末尾的 `(#N)`。日期取合并提交的提交日期，按 UTC 计。PR 作者不用手填编号和日期。合并时使用 GitHub 的 merge commit 或 squash merge，保留标题中的 PR 编号。
+工具从 `main` 的第一父提交历史中，找到把片段带入 `main` 的合并提交。标题为 `Merge pull request #N from …` 时取 `N`，压缩合并时取标题末尾的 `(#N)`。日期取合并提交的提交日期，按 UTC 计。PR 作者不用手填编号和日期。合并时使用 GitHub 的 merge commit 或 squash merge，保留标题中的 PR 编号。合并时改掉了编号的，工具用 GitHub CLI 查询以该提交合并的 PR，这时需要联网，并在本地登录 `gh` 或在工作流中提供 `GH_TOKEN`。
 
 CI 增加 Change record 任务：在 PR 中运行 `check --base` 对比目标分支，在合并队列中只校验格式。`release/` 开头的分支不要求新增片段。由维护者将此任务加入 `main` 的必需检查，同时在仓库设置和 Ruleset 禁用 Rebase 合并。tests/CI.md 的测试矩阵列出该任务。本地门禁运行工具自身的测试，并校验现有片段的格式。
 

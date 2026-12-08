@@ -20,6 +20,10 @@ jobs:
     name: Change record
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # The release tool looks up a merged PR whose number its merge title lacks.
+      pull-requests: read
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,12 +33,15 @@ jobs:
       - name: Check change fragments
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
           HEAD_BRANCH: ${{ github.head_ref }}
         run: |
           if [[ "$HEAD_BRANCH" == release/* ]]; then
             tag=${HEAD_BRANCH#release/}
-            [[ "$tag" = v* ]] || { echo 'Expected a release/vX.Y.Z branch' >&2; exit 1; }
-            python3 tools/changelog.py verify-release "${tag#v}" --base "$BASE"
+            number='(0|[1-9][0-9]*)'
+            [[ "$tag" =~ ^v$number\.$number\.$number(-rc\.$number)?$ ]] ||
+              { echo 'Expected a release/vX.Y.Z or release/vX.Y.Z-rc.N branch' >&2; exit 1; }
+            python3 tools/changelog.py verify-release --base "$BASE" -- "${tag#v}"
           elif [ -z "$BASE" ]; then
             python3 tools/changelog.py check
           else

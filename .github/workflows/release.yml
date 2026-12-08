@@ -12,6 +12,8 @@ on:
 
 permissions:
   contents: read
+  # The release tool looks up a merged PR whose number its merge title lacks.
+  pull-requests: read
 
 concurrency:
   group: ccx-release-${{ github.ref }}
@@ -41,13 +43,16 @@ jobs:
           commit=$(git rev-parse HEAD)
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = push ]; then
+            number='(0|[1-9][0-9]*)'
+            [[ "$TAG" =~ ^v$number\.$number\.$number(-rc\.$number)?$ ]] ||
+              { echo 'Expected a vX.Y.Z or vX.Y.Z-rc.N tag' >&2; exit 1; }
             [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] || { echo 'Expected an annotated tag' >&2; exit 1; }
             [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$commit" ]
             [ "$(git for-each-ref --format='%(contents:subject)' "refs/tags/$TAG")" = "CCX ${TAG#v}" ] ||
               { echo 'Expected the annotation CCX X.Y.Z' >&2; exit 1; }
             git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$commit" >/dev/null ||
               { echo 'Release tag must point to a commit on the first-parent history of main' >&2; exit 1; }
-            python3 tools/changelog.py verify-release "${TAG#v}"
+            python3 tools/changelog.py verify-release -- "${TAG#v}"
             status=$(python3 tools/publish_release.py "$GITHUB_REPOSITORY" "$TAG" status)
             if [ "$status" = public ]; then
               echo skip=true >> "$GITHUB_OUTPUT"
@@ -107,6 +112,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - name: Check out the release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,5 +130,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          python3 tools/changelog.py verify-release "${TAG#v}" > build/release-notes.md
+          python3 tools/changelog.py verify-release -- "${TAG#v}" > build/release-notes.md
           python3 tools/publish_release.py "$GITHUB_REPOSITORY" "$TAG" publish build/release build/release-notes.md

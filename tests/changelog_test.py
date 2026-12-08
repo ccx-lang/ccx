@@ -18,7 +18,18 @@ class ChangelogTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name) / "repository"
+        self.home = Path(temporary.name) / "home"
+        self.root.mkdir()
+        self.home.mkdir()
+        # Leave out the state of an enclosing repository and the configuration of the user, such as
+        # commit signing or merge.ff.
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        environment.update(HOME=str(self.home), GIT_CONFIG_NOSYSTEM="1")
+        isolated = patch.dict(os.environ, environment, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.committed = "2026-12-07T18:00:00-08:00"
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Release test")
         self.git("config", "user.email", "test@example.com")
@@ -29,7 +40,7 @@ class ChangelogTest(unittest.TestCase):
     def git(self, *args):
         with patch.dict(os.environ, {
             "GIT_AUTHOR_DATE": "2026-12-08T01:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-12-07T18:00:00-08:00",
+            "GIT_COMMITTER_DATE": self.committed,
         }):
             return changelog.git(self.root, *args)
 
@@ -71,6 +82,41 @@ class ChangelogTest(unittest.TestCase):
         changelog.check(self.root, base)
         with self.assertRaisesRegex(changelog.ChangeError, "add a new"):
             changelog.check(self.root, "HEAD")
+        # Finder and editors leave hidden files that are never fragments.
+        self.write("changes/.DS_Store", "\0")
+        self.write("changes/.added.md.swp", "swap")
+        changelog.check(self.root, base)
+
+    def test_check_staged_tree(self):
+        self.write("changes/staged.md", "- wrong | 修复 | 内容\n")
+        self.write("changes/.hidden.md", "- wrong | 修复 | 内容\n")
+        self.git("add", ".")
+        tree = self.git("write-tree").strip()
+        self.write("changes/staged.md", "- 文档 | 修复 | 内容。\n")
+        changelog.check(self.root, None)
+        with self.assertRaisesRegex(changelog.ChangeError, "staged.md:1: unknown part"):
+            changelog.check(self.root, None, tree)
+        self.git("add", ".")
+        changelog.check(self.root, None, self.git("write-tree").strip())
+
+    def test_check_compares_with_the_fork_point(self):
+        self.integrate()
+        self.git("branch", "behind")
+        self.write("changes/late.md", "- 语言 | 修复 | 解析问题。\n")
+        self.commit("Fix parser (#12)")
+        self.git("switch", "behind")
+        # A branch that is behind main did not remove the fragment merged since.
+        self.write("changes/behind.md", "- 文档 | 新增 | 分支说明。\n")
+        changelog.check(self.root, "main")
+        (self.root / "changes/behind.md").unlink()
+        self.git("switch", "main")
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.0")
+        self.commit("Prepare release (#13)")
+        self.git("switch", "behind")
+        # The fragments that main released since are not new on the branch either.
+        with self.assertRaisesRegex(changelog.ChangeError, "add a new"):
+            changelog.check(self.root, "main")
 
     def test_normal_pr_preserves_previous_fragments(self):
         self.integrate()
@@ -106,6 +152,47 @@ class ChangelogTest(unittest.TestCase):
         with self.assertRaisesRegex(changelog.ChangeError, "preserve all merged fragments"):
             changelog.verify_release(self.root, "0.1.0", base)
 
+    def test_pull_request_number_from_github(self):
+        self.integrate()
+        self.git("switch", "-c", "edited")
+        self.write("changes/edited.md", "- 语言 | 新增 | 新语法。\n")
+        self.commit("Add syntax")
+        self.git("switch", "main")
+        self.git("merge", "--squash", "edited")
+        # The maintainer edited the squash title and dropped the PR number.
+        self.commit("Add syntax")
+        squashed = self.git("rev-parse", "HEAD").strip()
+        with patch.object(changelog, "merged_pull_request", return_value=14) as lookup:
+            preview = changelog.preview(self.root)
+        lookup.assert_called_once_with(self.root, squashed)
+        self.assertIn("新语法。（[#14]", preview)
+        self.assertEqual(preview.count("pull/9"), 2)
+        with patch.object(changelog, "merged_pull_request", side_effect=changelog.ChangeError("offline")):
+            with self.assertRaisesRegex(changelog.ChangeError, f"edited.md: the title of {squashed[:12]}.*offline"):
+                changelog.preview(self.root)
+
+    def test_github_lookup(self):
+        stubs = self.home / "bin"
+        stubs.mkdir()
+        gh = stubs / "gh"
+        gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/arguments"\nprintf "%s\\n" $NUMBERS\n')
+        gh.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "NUMBERS": "14"}):
+            self.assertEqual(changelog.merged_pull_request(self.root, "0123abc"), 14)
+            arguments = (self.home / "arguments").read_text().splitlines()
+            self.assertEqual(arguments[:2], ["api", "repos/chinayangxiaowei/ccx/commits/0123abc/pulls"])
+            self.assertIn('select(.merge_commit_sha == "0123abc")', arguments[3])
+            for numbers in ("", "14 15", "x"):
+                with self.subTest(numbers=numbers), patch.dict(os.environ, {"NUMBERS": numbers}):
+                    with self.assertRaisesRegex(changelog.ChangeError, "no single pull request"):
+                        changelog.merged_pull_request(self.root, "0123abc")
+
+    def test_utc_commit_dates(self):
+        # From Git 2.45, %cI writes Z for UTC, which Python before 3.11 cannot parse.
+        self.committed = "2026-12-08T23:30:00+00:00"
+        self.integrate()
+        self.assertEqual(changelog.preview(self.root).count("，2026-12-08）"), 3)
+
     def test_preview_and_release(self):
         self.integrate()
         preview = changelog.preview(self.root)
@@ -125,7 +212,9 @@ class ChangelogTest(unittest.TestCase):
     def test_release_verification(self):
         self.integrate()
         changelog.release(self.root, "0.1.0-rc.1")
-        self.assertIn("pull/9", changelog.verify_release(self.root, "0.1.0-rc.1"))
+        notes = changelog.verify_release(self.root, "0.1.0-rc.1")
+        self.assertTrue(notes.startswith("## v0.1.0-rc.1\n\n### 语言\n"), notes)
+        self.assertIn("pull/9", notes)
         with self.assertRaisesRegex(changelog.ChangeError, "does not match"):
             changelog.verify_release(self.root, "0.1.0")
         self.write("CHANGELOG.md", "# Changelog\n\n## v0.1.0-rc.1\n")
@@ -198,7 +287,7 @@ class ChangelogTest(unittest.TestCase):
     def test_release_refresh_keeps_previous_fragments_and_summary(self):
         self.integrate()
         self.git("switch", "-c", "release/v0.1.0")
-        with redirect_stderr(StringIO()):
+        with patch.object(changelog, "today", return_value="2026-12-18"), redirect_stderr(StringIO()):
             changelog.release(self.root, "0.1.0")
         notes = self.root / "CHANGELOG.md"
         notes.write_text(notes.read_text().replace("### 语言", "发布概述。\n\n### 语言"), encoding="utf-8")
@@ -208,9 +297,12 @@ class ChangelogTest(unittest.TestCase):
         self.commit("Fix parser (#12)")
         self.git("switch", "release/v0.1.0")
         self.git("merge", "main")
-        with redirect_stderr(StringIO()):
+        with patch.object(changelog, "today", return_value="2026-12-22"), redirect_stderr(StringIO()) as hint:
             changelog.release(self.root, "0.1.0")
+        # The new entry is a fix, but the section already holds new features.
+        self.assertIn("MINOR", hint.getvalue())
         actual = changelog.verify_release(self.root, "0.1.0")
+        self.assertTrue(actual.startswith("## v0.1.0（2026-12-22）\n\n发布概述。\n"), actual)
         self.assertEqual(actual.count("### 语言"), 1)
         for part in ("发布概述", "pull/9", "pull/11", "pull/12"):
             self.assertIn(part, actual)

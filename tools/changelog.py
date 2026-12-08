@@ -11,7 +11,8 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
-REPOSITORY = "https://github.com/chinayangxiaowei/ccx"
+GITHUB_REPOSITORY = "chinayangxiaowei/ccx"
+REPOSITORY = f"https://github.com/{GITHUB_REPOSITORY}"
 PARTS = ("语言", "IR 与优化", "代码生成", "对象与链接", "运行时", "构建驱动", "测试框架", "自举", "开发流程", "文档")
 TYPES = ("新增", "改进", "修复", "移除", "不兼容")
 NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -76,18 +77,48 @@ def parse_fragment(name, content):
     return rows
 
 
-def fragments(root):
+def hidden(name):
+    # Files such as .DS_Store or editor swap files are never fragments.
+    return any(part.startswith(".") for part in name.split("/")[1:])
+
+
+def fragments(root, tree=None):
+    """Parse the fragments in the working tree, or in the Git tree TREE."""
+    files = {}
+    if tree is None:
+        for path in sorted((root / "changes").glob("*")):
+            name = path.relative_to(root).as_posix()
+            if hidden(name):
+                continue
+            if not path.is_file() or path.is_symlink():
+                raise ChangeError(f"{name}: expected a Markdown change fragment")
+            files[name] = lambda path=path: path.read_text(encoding="utf-8")
+    else:
+        for entry in git(root, "ls-tree", "-r", "-z", tree, "--", "changes/").split("\0")[:-1]:
+            info, name = entry.split("\t", 1)
+            if hidden(name):
+                continue
+            if info.split()[0] not in ("100644", "100755"):
+                raise ChangeError(f"{name}: expected a Markdown change fragment")
+            files[name] = lambda name=name: git(root, "show", f"{tree}:{name}")
     result = {}
-    for path in sorted((root / "changes").glob("*")):
-        name = path.relative_to(root).as_posix()
-        if not path.is_file() or path.is_symlink() or not FRAGMENT_NAME.fullmatch(name):
+    for name, read in files.items():
+        if not FRAGMENT_NAME.fullmatch(name):
             raise ChangeError(f"{name}: expected a Markdown change fragment")
-        result[name] = parse_fragment(name, path.read_text(encoding="utf-8"))
+        result[name] = parse_fragment(name, read())
     return result
 
 
+def fork_point(root, base):
+    # A branch that is behind BASE neither removed the fragments merged into BASE since nor added
+    # those that BASE released since. In a PR workflow HEAD merges the PR into BASE, which is the
+    # fork point itself.
+    return git(root, "merge-base", "HEAD", base).strip()
+
+
 def base_fragment_names(root, base):
-    return set(git(root, "ls-tree", "-r", "--name-only", base, "--", "changes/").splitlines())
+    names = git(root, "ls-tree", "-r", "--name-only", base, "--", "changes/").splitlines()
+    return {name for name in names if not hidden(name)}
 
 
 def preserve_fragments(root, base, previous):
@@ -97,9 +128,10 @@ def preserve_fragments(root, base, previous):
         raise ChangeError("preserve existing change fragments: " + ", ".join(sorted(altered)))
 
 
-def check(root, base):
-    pending = fragments(root)
+def check(root, base, tree=None):
+    pending = fragments(root, tree)
     if base is not None:
+        base = fork_point(root, base)
         previous = base_fragment_names(root, base)
         preserve_fragments(root, base, previous)
         if not pending.keys() - previous:
@@ -114,22 +146,43 @@ def main_history(root):
     raise ChangeError("main history is unavailable; fetch origin/main")
 
 
+def merged_pull_request(root, commit):
+    """Ask GitHub for the pull request merged as COMMIT, whose title lacks the PR number."""
+    query = f'.[] | select(.merge_commit_sha == "{commit}") | .number'
+    try:
+        result = subprocess.run(["gh", "api", f"repos/{GITHUB_REPOSITORY}/commits/{commit}/pulls", "--jq", query],
+                                cwd=root, text=True, encoding="utf-8", capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ChangeError(f"cannot run GitHub CLI: {error}") from error
+    numbers = result.stdout.split()
+    if result.returncode or len(numbers) != 1 or not re.fullmatch(r"[1-9][0-9]*", numbers[0]):
+        raise ChangeError(result.stderr.strip() or "GitHub lists no single pull request merged as this commit")
+    return int(numbers[0])
+
+
 def introductions(root, pending):
     # A first-parent diff records the PR integration, even if it was a merge with two parents.
     log = git(root, "log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=A",
-              "--no-renames", "--format=commit%x09%cI%x09%s", "--name-only", main_history(root), "--", "changes/")
+              "--no-renames", "--format=commit%x09%H%x09%ct%x09%s", "--name-only", main_history(root), "--",
+              "changes/")
     result = {}
     for line in log.splitlines():
         if line.startswith("commit\t"):
-            _, date, title = line.split("\t", 2)
+            _, commit, stamp, title = line.split("\t", 3)
             merged = re.match(r"Merge pull request #([1-9][0-9]*) from ", title)
             squashed = re.search(r"\(#([1-9][0-9]*)\)$", title)
             pr = merged or squashed
+            pr = int(pr[1]) if pr else None
         elif line in pending and line not in result:
-            if not pr:
-                raise ChangeError(f"{line}: its introduction on main has no PR number")
-            day = datetime.fromisoformat(date).astimezone(timezone.utc).date().isoformat()
-            result[line] = (day, int(pr[1]))
+            if pr is None:
+                # Someone edited the title while merging. GitHub still records the merge.
+                try:
+                    pr = merged_pull_request(root, commit)
+                except ChangeError as error:
+                    raise ChangeError(f"{line}: the title of {commit[:12]} on main has no PR number, "
+                                      f"and GitHub did not supply it: {error}") from error
+            day = datetime.fromtimestamp(int(stamp), timezone.utc).date().isoformat()
+            result[line] = (day, pr)
     missing = set(pending) - result.keys()
     if missing:
         raise ChangeError("fragments have not been merged into main: " + ", ".join(sorted(missing)))
@@ -184,7 +237,8 @@ def release(root, version):
             if part not in PARTS:
                 raise ChangeError(f"unexpected subsection {part} in v{version}")
             groups[part] = [*body.strip().splitlines(), *groups[part]]
-        summary = subsections[0].rstrip()
+        # The section takes the date of its latest preparation, after every entry was merged.
+        summary = re.sub(r"\A## .*", lambda _: f"## v{version}（{today()}）", subsections[0].rstrip())
     else:
         first = HEADING.search(notes)
         start = end = first.start() if first else len(notes)
@@ -196,7 +250,8 @@ def release(root, version):
     source.write_text(text[:current.start(1)] + version + text[current.end(1):], encoding="utf-8")
     for name in pending:
         (root / name).unlink()
-    kinds = {kind for rows in pending.values() for _, kind, _ in rows}
+    # A refresh also counts the entries that the section already holds.
+    kinds = {row[2:].split("：", 1)[0] for rows in groups.values() for row in rows}.intersection(TYPES)
     if kinds:
         major = int(version.split(".")[0])
         if major > 0 and ("不兼容" in kinds or "移除" in kinds):
@@ -206,9 +261,9 @@ def release(root, version):
         print(f"Suggested version increment: {increment}", file=sys.stderr)
 
 
-def preview(root):
+def preview(root, heading="未发布"):
     grouped = format_groups(entries(root, fragments(root)))
-    return "## 未发布\n\n" + (grouped or "暂无变更片段。")
+    return f"## {heading}\n\n" + (grouped or "暂无变更片段。")
 
 
 def verify_release(root, version, base=None):
@@ -216,6 +271,7 @@ def verify_release(root, version, base=None):
     # source without a base, including when retrying an incomplete publication.
     if base is not None:
         require_untagged_version(root, version)
+        base = fork_point(root, base)
     _, _, current = version_source(root)
     if current[1] != version:
         raise ChangeError(f"source version {current[1]} does not match {version}")
@@ -226,7 +282,7 @@ def verify_release(root, version, base=None):
             raise ChangeError(f"CHANGELOG.md must not have a section for v{version}")
         if base is not None:
             preserve_fragments(root, base, base_fragment_names(root, base))
-        return preview(root)
+        return preview(root, f"v{version}")
     if fragments(root):
         raise ChangeError("a final release must include all change fragments in CHANGELOG.md")
     if len(sections) != 1:
@@ -248,7 +304,9 @@ def verify_release(root, version, base=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check").add_argument("--base")
+    compared = sub.add_parser("check").add_mutually_exclusive_group()
+    compared.add_argument("--base")
+    compared.add_argument("--tree", help="check the fragments of a Git tree instead of the working tree")
     sub.add_parser("preview")
     sub.add_parser("release").add_argument("version")
     verify = sub.add_parser("verify-release")
@@ -259,7 +317,7 @@ def main():
         if hasattr(args, "version") and not re.fullmatch(VERSION, args.version):
             raise ChangeError("expected X.Y.Z or X.Y.Z-rc.N")
         if args.command == "check":
-            check(ROOT, args.base)
+            check(ROOT, args.base, args.tree)
         elif args.command == "preview":
             print(preview(ROOT))
         elif args.command == "release":
