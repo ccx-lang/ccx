@@ -65,13 +65,12 @@ AI 工具和维护者都可以准备发布 PR。合并 PR、创建和推送 tag 
    正式版本的命令把 `changes/` 中的片段汇总为 `CHANGELOG.md` 的新小节，删除片段，把版本常量改为 `X.Y.Z`，并按片段类型提示该版本应递增 MINOR 还是 PATCH。需要时在生成的小节标题下手写一段概述，`0.1.0` 用它概括此前已有的能力，因为更早的 PR 没有片段。预发布的分支为 `release/vX.Y.Z-rc.N`，命令为 `release X.Y.Z-rc.N`，只改版本常量。`python3 tools/changelog.py verify-release --base origin/main -- VERSION` 在本地核对并预览发布说明。
 2. 提交前照常通过本地门禁，推送后创建 PR。发布 PR 只含工具生成的改动和手写概述，不需要变更片段。CI 的 Change record 从分支名取版本，运行 `verify-release`。
 3. 维护者审核并合并。合并前其他 PR 又合入片段时，发布分支同步 `main` 后 CI 会报错。这时重新运行 `release X.Y.Z`，工具保留已汇总的条目和手写概述，并把小节日期更新为当天。
-4. 维护者在发布 PR 的合并提交上创建附注 tag 并推送，`N` 为发布 PR 的编号：
+4. 维护者在发布 PR 的合并提交上创建附注 tag 并推送，`N` 为发布 PR 的编号。PR 尚未合并时 `commit` 为空，不会创建或推送 tag：
 
    ```sh
    git fetch origin
    commit=$(gh pr view N --json mergeCommit --jq .mergeCommit.oid)
-   git tag -a vX.Y.Z -m "CCX X.Y.Z" "$commit"
-   git push origin vX.Y.Z
+   [ -n "$commit" ] && git tag -a vX.Y.Z -m "CCX X.Y.Z" "$commit" && git push origin vX.Y.Z
    ```
 
 5. 推送 tag 触发发布工作流，过程见下节，约需 25 分钟，可用 `gh run watch` 跟进。runner 获取失败等偶发错误用 `gh run rerun RUN_ID --failed` 重跑，工作流只处理该 tag 的草稿。发布提交本身有错时不删除 tag，修正后用新版本号重新发布：预发布递增 `rc.N`，正式版本递增 PATCH。
