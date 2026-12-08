@@ -526,7 +526,7 @@ docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
 
 `src/version.ccx` 保存版本常量。开发版本使用 `X.Y.Z-dev`，预发布使用 `X.Y.Z-rc.N`。`ccx --version` 输出源码版本，构建不读取 Git。普通 PR 新增 `changes/*.md`，正式发布用 `python3 tools/changelog.py release X.Y.Z` 汇总片段并更新版本，预发布保留片段。工具从 `main` 第一父提交链取得 PR 编号和 UTC 合并日期，合并标题缺少 PR 编号时经 GitHub API 按合并提交查询。
 
-发布 PR 使用 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`。合并后，维护者为 `main` 上的该提交创建附注 tag 并推送。发版前在 GitHub 启用不可变发布并保护 `v*` tag。`main` 要求 `Change record` 通过，并允许 merge commit 和 squash merge。发布工作流再次核对提交与版本，保存通过自举的五个 Stage 3，核对摘要并打包。最终归档分别在对应平台解压并编译运行示例。通过后为归档和校验和生成构建来源证明，使用草稿上传并核对全部资源摘要，再公开 Release。公开步骤跨 tag 串行执行。新正式版只有高于所有已公开正式版本时才设为 latest。[发布计划](RELEASE_PLAN.md#发布流程)
+发布 PR 使用 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`。合并后，维护者为 `main` 上的该提交创建附注 tag 并推送。仓库已启用不可变发布，并用 Ruleset 保护 `v*` tag。`main` 要求 `Change record` 通过，并允许 merge commit 和 squash merge。发布工作流再次核对提交与版本，保存通过自举的五个 Stage 3，核对摘要并打包。最终归档分别在对应平台解压并编译运行示例。通过后为归档和校验和生成构建来源证明，使用草稿上传并核对全部资源摘要，再公开 Release。公开步骤跨 tag 串行执行。新正式版只有高于所有已公开正式版本时才设为 latest。[发布规则](RELEASE.md#发布步骤)
 
 PR CI 在自举之后演练打包和归档验证。发布工作流合入默认分支后，还可用 `gh workflow run release.yml -f commit=COMMIT` 手动演练指定提交，下载 `release-packages-SHA` 产物。演练不创建 tag 或 Release。
 

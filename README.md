@@ -23,6 +23,8 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
 
 手动下载时，先按 `SHA256SUMS` 校验所选归档，再解压并从包内启动 `bin/ccx`。macOS 浏览器下载的归档解压后若有隔离属性，可在校验摘要后对包目录运行 `xattr -dr com.apple.quarantine ccx-VERSION-TARGET`。卸载时删除安装前缀的 `bin/ccx` 链接及 `lib/ccx/` 目录。
 
+各版本的变更见 [CHANGELOG.md](CHANGELOG.md)，版本号、tag 和发布流程见 [RELEASE.md](RELEASE.md)。
+
 ## 构建宿主版与交叉编译
 
 在仓库根目录运行以下命令，构建宿主版并将普通 C 子集示例编译成 RV64 Linux 程序。
