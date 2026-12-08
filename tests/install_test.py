@@ -17,6 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import package_release as package
 
 
+def example_name(version):
+    # Releases before 0.2.0 compile a single source file only as C.
+    return "example.c" if version.startswith("0.1.") else "example.ccx"
+
+
 class InstallTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -58,7 +63,8 @@ if [ "$1" = --version ]; then
     exit {installed_status}
 fi
 test "$1" = --target={self.target} || exit 2
-test "$3" = example.c && test -f "$3" && test "$4" = -o || exit 3
+test "$3" = {example_name(version)} && test -f "$3" && test "$4" = -o || exit 3
+case "$3" in *.ccx) [ "$(sed -n 1p "$3")" = 'module example;' ] || exit 3 ;; esac
 # The temporary directory may forbid execution, so the installer builds its example under the prefix.
 case "$0" in
     */.install-stage.*/*) case "$PWD" in */lib/ccx/.install-stage.*/example) ;; *) exit 4 ;; esac ;;
@@ -94,8 +100,10 @@ exit {status}
                          f"ccx {version}\n")
         work = self.root / "example"
         work.mkdir(exist_ok=True)
-        (work / "example.c").write_text("int main(void) { return 0; }\n")
-        subprocess.run([self.current, f"--target={self.target}", "--emit=exe", "example.c", "-o", "program"],
+        name = example_name(version)
+        (work / name).write_text(("module example;\n" if name.endswith(".ccx") else "") +
+                                 "int main(void) { return 0; }\n")
+        subprocess.run([self.current, f"--target={self.target}", "--emit=exe", name, "-o", "program"],
                        check=True, cwd=work)
         subprocess.run([work / "program"], check=True, cwd=work)
 
@@ -188,6 +196,12 @@ exit {status}
         self.install(self.package("0.2.0", active=False), error="installed compiler version")
         self.active("0.1.0")
         self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir() if path.is_dir()], ["0.1.0"])
+
+    def test_example_follows_version(self):
+        self.install(self.package("0.1.0"), "--version", "v0.1.0")
+        self.active("0.1.0")
+        self.install(self.package("0.2.0"), "--version", "v0.2.0")
+        self.active("0.2.0")
 
     def test_prerelease_requires_explicit_version(self):
         downloads = self.package("0.1.0-rc.1")

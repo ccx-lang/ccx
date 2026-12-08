@@ -171,8 +171,8 @@ def smoke(root, directory, target, runner):
         actual = subprocess.check_output([*runner, compiler, "--version"], cwd=scratch, text=True)
         if actual != f"ccx {version}\n":
             raise PackageError(f"{target}: unexpected version output {actual!r}")
-        (scratch / "example.c").write_text("int main(void) { return 0; }\n", encoding="ascii")
-        subprocess.run([*runner, compiler, f"--target={target}", "--emit=exe", "example.c", "-o", "example"],
+        (scratch / "example.ccx").write_text("module example;\nint main(void) { return 0; }\n", encoding="ascii")
+        subprocess.run([*runner, compiler, f"--target={target}", "--emit=exe", "example.ccx", "-o", "example"],
                        check=True, cwd=scratch)
         subprocess.run([*runner, scratch / "example"], check=True, cwd=scratch)
     print(f"{archive_path.name}: {version} compiled and ran the example", flush=True)
