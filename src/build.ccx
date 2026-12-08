@@ -1906,6 +1906,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
 }
 
 /* Parse a module that imports only target modules, with the checks a one-module manifest build applies.
+   The module is the program entry except on WebAssembly, which has none, as in manifest builds: there main
+   keeps its module name and, like other private functions, is kept only when an export names it.
    The caller owns text and keeps it until the IR module is freed. */
 extern "C" void module_parse_single(const char *path, char *text, const types::Target *target, types::Module *module,
                                     types::Coverage *coverage, const types::WasmExport *exports, unsigned export_count)
@@ -1914,11 +1916,12 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     ModuleBuild build = {0};
     types::SourceModule unit = {0};
     types::ModuleCache cache = {0};
+    int entry = target->format != types::OBJECT_WASM;
     unsigned i;
     manifest.single = 1;
     manifest.modules = &unit;
     manifest.module_count = 1;
-    manifest.entry = unit.name;
+    manifest.entry = entry ? unit.name : 0;
     for (i = 0; i < export_count && i < types::MAX_WASM_EXPORTS; ++i)
         manifest.wasm_exports[manifest.wasm_export_count++] = exports[i];
     unit.path = path;
@@ -1930,7 +1933,7 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     abi::strcpy(build.builtins[1].name, "target.linux");
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
     build.visit(&unit, (source::Location){path, 1, 1}, 0);
-    abi::c_parse_modules(module, target, build.order, build.count, &unit, 0, &cache, 0, coverage, 0);
+    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : 0, 0, &cache, 0, coverage, 0);
     if (check_source_usage(&manifest, &unit))
         abi::fail((source::Location){0}, "private definition check failed", 0);
     abi::host_resize(unit.imports, 0);

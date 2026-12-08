@@ -97,6 +97,21 @@ link_objects() {
 link_objects "$tmp/consumer.o" "$tmp/provider.o" -o "$output/objects.wasm"
 link_objects "$tmp/provider.o" "$tmp/consumer.o" -o "$output/reversed.wasm"
 wasm_object tests/wasm/memory_encoding.ir -o "$tmp/encoding.o"
+
+# A single module names the private functions to keep in a Wasm object or IR, and the link exports
+# them. WebAssembly has no program entry, so main keeps its module name.
+printf 'module wasm.single;\nint answer(void) { return 42; }\nint main(void) { return answer() - 42; }\n' > "$tmp/single.ccx"
+single_exports() {
+    "$ccx" --target=wasm32-none --wasm-export=answer=wasm.single::answer --wasm-export=run=wasm.single::main "$@"
+}
+single_exports --emit=exe "$tmp/single.ccx" -o "$output/single.wasm"
+single_exports --emit=obj "$tmp/single.ccx" -o "$tmp/single.o"
+single_exports --emit=exe "$tmp/single.o" -o "$tmp/single-object.wasm"
+cmp "$output/single.wasm" "$tmp/single-object.wasm"
+single_exports --emit=ir "$tmp/single.ccx" -o "$tmp/single.ir"
+grep -q '^local func @ccx\.module\.wasm\.single\.main(' "$tmp/single.ir"
+single_exports --emit=exe "$tmp/single.ir" -o "$tmp/single-ir.wasm"
+cmp "$output/single.wasm" "$tmp/single-ir.wasm"
 "$ccx" --emit=ir tests/wasm/memory_encoding.ir -o "$tmp/canonical.ir"
 cmp "$tmp/canonical.ir" "$tmp/encoding.o"
 
@@ -155,7 +170,12 @@ reject 'WebAssembly requires at least one explicit export' --target=wasm32-none 
 reject 'missing WebAssembly export definition: nonexistent' --target=wasm32-none --emit=exe --wasm-export=missing=nonexistent tests/wasm/core.c
 reject 'duplicate WebAssembly export: sum' --target=wasm32-none --emit=exe --wasm-export=sum=sum --wasm-export=sum=wide tests/wasm/core.c
 reject 'expected --wasm-export=NAME=SYMBOL' --target=wasm32-none --emit=exe --wasm-export=sum tests/wasm/core.c
-reject '--wasm-export requires WebAssembly executable output' --target=wasm32-none --emit=obj --wasm-export=sum=sum tests/wasm/core.c
+reject '--wasm-export requires WebAssembly executable output or module input' --target=wasm32-none --emit=obj \
+    --wasm-export=sum=sum tests/wasm/core.c
+reject '--wasm-export requires a WebAssembly target' --emit=obj --wasm-export=run=wasm.single::main "$tmp/single.ccx"
+reject 'unreferenced private definition: answer' --target=wasm32-none --emit=obj "$tmp/single.ccx"
+reject 'unreferenced private definition: main' --target=wasm32-none --emit=exe --wasm-export=run=main \
+    --wasm-export=answer=wasm.single::answer "$tmp/single.ccx"
 reject 'invalid WebAssembly export name: a/b' --target=wasm32-none --emit=exe --wasm-export=a/b=sum tests/wasm/core.c
 sed 's/^wasm-export answer .*/wasm-export answer/' tests/wasm/module.build > "$tmp/invalid-export.build"
 reject 'expected a WebAssembly export name and symbol' build "$tmp/invalid-export.build"
@@ -234,7 +254,7 @@ version=$("$validator" --version)
 printf '%s\n' "$version"
 "$runner" --version
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -ffreestanding -fsyntax-only tests/wasm/layout.c
-for name in core optimized roundtrip flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large; do
+for name in core optimized roundtrip flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;

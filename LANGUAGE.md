@@ -95,7 +95,7 @@ int main(void) {
 qemu-riscv64 build/hello
 ```
 
-扩展名为 `.ccx` 的输入按模块编译，其他文件名可加 `--input=module`。单文件编译与 IR 输入使用相同的选项：`--target=ID` 或 `--target-file=FILE` 选择目标，未指定时为 `riscv64-linux-lp64`；`--emit=ir|obj|exe|bin`、`-O1`、`--coverage-map=FILE` 以及裸机和 WebAssembly 选项的含义与 C 输入相同。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
+扩展名为 `.ccx` 的输入按模块编译，其他文件名可加 `--input=module`。单文件编译与 IR 输入使用相同的选项：`--target=ID` 或 `--target-file=FILE` 选择目标，未指定时为 `riscv64-linux-lp64`；`--emit=ir|obj|exe|bin`、`-O1`、`--coverage-map=FILE` 以及裸机和 WebAssembly 选项的含义与 C 输入相同。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。WebAssembly 没有程序入口，与清单构建相同，`main` 保留模块限定名，和其他私有函数一样须由 `--wasm-export` 点名，例如 `--wasm-export=run=example.hello::main`。生成 Wasm 对象或 IR 时也可给出 `--wasm-export`，它只把点名的私有函数标记为引用根，链接时仍须指定导出项。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
 
 ## 源文件与词法
 
