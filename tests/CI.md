@@ -9,7 +9,7 @@
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
-| 变更记录 | 源码与 PR 基线 | 变更片段的格式与分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行工具测试 | 校验片段格式并运行工具测试 |
+| 变更记录 | 源码与 PR 基线 | 变更片段的格式与分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本。x86-64 的 Intel 与 Rosetta 任务生成相同的 Stage 3，分别在原生和转译环境中运行这些脚本 | 本机宿主版 |
 | 宿主系统行为 | 宿主操作系统 | 运行时模块的文件、内存和进程接口，`ccx test` 的进程隔离、超时、信号、并发和进程组清理 | Linux quality 覆盖 Linux，macOS check 覆盖 macOS。Stage 3 驱动原生单测时，同时覆盖由 CCX 编译的测试驱动 | 本机系统 |
 | 目标执行 | 目标平台 | 生成的程序在目标平台或其模拟器上运行。完整原生单测含变异测试，每个目标运行一次 | 完整原生单测：aarch64 Linux 在 Linux quality，x86-64 Linux 在 x86-64 自举任务，RV64 Linux 在 RV64 原生单测任务（AArch64 Linux 经 QEMU），arm64 Mach-O 在 macOS check，x86-64 Mach-O 在 macOS x86-64 Intel 自举任务（原生运行）。经 Rosetta 运行的 x86-64 Mach-O 在 macOS check 中执行回归程序，并在 macOS x86-64 Rosetta 自举任务中运行原生单测的基线、测试框架行为和变异冒烟。程序执行：x64 PE 在 Windows 任务，RV64 `virt` 和 Wasm 在 Linux quality。其余编译器二进制驱动原生单测时，只运行基线、测试框架行为和变异冒烟 | 本机可用的运行器 |
@@ -49,7 +49,7 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 | Bootstrap / Compare outputs | Bootstrap | `ubuntu-24.04` | 无 | 要求以上全部任务成功。下载各自举任务的语料，要求清单完全相同，且每个任务的 Stage 3 摘要等于清单中该目标编译器的摘要 | 10 分钟 | 无 |
 
 | Release rehearsal / Pack Stage 3 | CI，在 Bootstrap 后运行。真实发布和手动演练复用 | `ubuntu-24.04` | 无 | 用自举日志核对五个 Stage 3 摘要，打包并生成 SHA256SUMS | 10 分钟 | `release-packages-SHA` |
-| Release rehearsal / Test archive | CI，在打包后运行。真实发布和手动演练复用 | Linux x86-64、AArch64、经 QEMU 的 RV64、macOS ARM64 与 x86-64 | 对应目标执行，Intel 退役后 x86-64 在 Rosetta 上执行 | 从仓库外检查最终归档、运行版本命令并编译执行示例 | 10 分钟 | 无 |
+| Release rehearsal / Test archive | CI，在打包后运行。真实发布和手动演练复用 | Linux x86-64、AArch64、经 QEMU 的 RV64、macOS ARM64 与 x86-64 | 对应目标执行，Intel 退役后 x86-64 在 Rosetta 上执行 | 从仓库外检查最终归档、运行版本命令并编译执行示例。正式版及预发布版在原生 runner 上另用本地归档验证安装脚本 | 10 分钟 | 无 |
 
 CI 和发布工作流请求 Bootstrap 另外上传 `stage3-ID-SHA`，内含通过验证的编译器和自举日志。打包阶段等待 Compare outputs 通过，macOS x86-64 包使用 Rosetta 任务的产物。
 

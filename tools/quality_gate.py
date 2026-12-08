@@ -1026,6 +1026,7 @@ def run(args, report):
                  "tests/pre_commit_test.py", "tests/changelog_test.py", "tests/package_release_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
+    command([sys.executable, "tests/install_test.py"], report / "install.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
     if "pipeline.ir:5:3: invalid IR after break-return: invalid basic block terminator" not in invalid_pass_log.read_text():

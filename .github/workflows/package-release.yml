@@ -100,3 +100,20 @@ jobs:
               ;;
           esac
           python3 tools/package_release.py smoke build/release "$TARGET" "${runner[@]}"
+      - name: Install release versions on native runners
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$TARGET:$(uname -m)" in
+            riscv64-linux-lp64:*|x86-64-macos-lp64:arm64) exit 0 ;;
+          esac
+          version=$(sed -n 's/^static const char version\[\] = "\([^"]*\)";$/\1/p' src/version.ccx)
+          case "$version" in *-dev) exit 0 ;; esac
+          work=$(mktemp -d "${RUNNER_TEMP}/ccx-install.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          installer="$PWD/install.sh"
+          packages="$PWD/build/release"
+          cd "$work"
+          CCX_DOWNLOAD_URL="file://$packages" sh "$installer" --version "v$version" --prefix "$work/ccx"
+          test "$("$work/ccx/bin/ccx" --version)" = "ccx $version"

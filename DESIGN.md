@@ -521,3 +521,13 @@ LSAN_OPTIONS=suppressions=/tmp/ccx-lsan.supp make quality
 mkdir -p build/quality
 docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
 ```
+
+## 版本与发布
+
+`src/version.ccx` 保存版本常量。开发版本使用 `X.Y.Z-dev`，预发布使用 `X.Y.Z-rc.N`。`ccx --version` 输出源码版本，构建不读取 Git。普通 PR 新增 `changes/*.md`，正式发布用 `python3 tools/changelog.py release X.Y.Z` 汇总片段并更新版本，预发布保留片段。工具从 `main` 第一父提交链取得 PR 编号和 UTC 合并日期。
+
+发布 PR 使用 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`。合并后，维护者为 `main` 上的该提交创建附注 tag 并推送。发版前在 GitHub 启用不可变发布，保护 `v*` tag 并将 `Change record` 设为 `main` 的必需检查。发布工作流再次核对提交与版本，保存通过自举的五个 Stage 3，核对摘要并打包。最终归档分别在对应平台解压并编译运行示例。通过后为归档和校验和生成构建来源证明，使用草稿上传并核对全部资源摘要，再公开 Release。[发布计划](RELEASE_PLAN.md#发布流程)
+
+PR CI 在自举之后演练打包和归档验证。发布工作流合入默认分支后，还可用 `gh workflow run release.yml -f commit=COMMIT` 手动演练指定提交，下载 `release-packages-SHA` 产物。演练不创建 tag 或 Release。
+
+包的 `lib/ccx/targets/` 包含全部目标描述、重定位和平台库导入清单。安装器校验 SHA-256，验证新版本后用一次重命名切换 `PREFIX/bin/ccx` 链接，并保留上一版本。相同内容的重装仍会验证，并复用已验证的版本目录。`BUILDINFO` 记录源码提交、自举命令、构建清单及种子和各代摘要。复建时需完整克隆仓库、检出对应提交，并按记录使用对应清单和目标构建。宿主版构建会调用固定历史版本，GitHub 的源码归档缺少这些提交。后续版本的自举种子由仓库的自举流程生成。

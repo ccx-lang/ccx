@@ -63,7 +63,7 @@ CCX 按版本发布各平台的编译器包。使用者下载解压，或运行�
    - 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
 4. 发布后的第一个 PR 把版本常量改为下一个 MINOR 加 `-dev`。
 
-工作流另提供手动触发的演练模式，对指定提交完成自举、打包和各平台验证，结果上传为 Actions 产物，不创建 tag 和 Release，用于验证发布流程本身。
+PR 的 CI 复用通过自举的产物，演练打包和各平台验证。发布工作流合入默认分支后，可手动为指定提交完成自举、打包和各平台验证。演练只上传 Actions 产物。
 
 首个预发布之前，维护者在仓库设置中启用不可变发布，并新增 Ruleset 保护 `refs/tags/v*`，禁止更新和删除，只允许维护者创建。启用后，公开的 Release 不能再增删资源，tag 也不能移动，因此工作流必须先在草稿中补齐并核对全部资源。[GitHub 不可变发布](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
 
@@ -156,8 +156,9 @@ ccx-0.2.0-aarch64-linux-lp64/
 | `check [--base REF]` | 校验所有片段的格式、部分和类型。给出 `--base` 时还要求相对该提交至少新增一个片段。 |
 | `preview` | 按发布格式输出尚未发布的变更。 |
 | `release VERSION` | 汇总片段、更新版本常量并删除片段。 |
+| `verify-release VERSION` | 验证版本常量、片段和发布记录，并输出发布说明。 |
 
-工具从 `main` 的第一父提交历史中，找到把片段带入 `main` 的合并提交。标题为 `Merge pull request #N from …` 时取 `N`，压缩合并时取标题末尾的 `(#N)`。日期取合并提交的提交日期，按 UTC 计。PR 作者不用手填编号和日期。
+工具从 `main` 的第一父提交历史中，找到把片段带入 `main` 的合并提交。标题为 `Merge pull request #N from …` 时取 `N`，压缩合并时取标题末尾的 `(#N)`。日期取合并提交的提交日期，按 UTC 计。PR 作者不用手填编号和日期。合并时使用 GitHub 的 merge commit 或 squash merge，保留标题中的 PR 编号。
 
 CI 增加 Change record 任务：在 PR 中运行 `check --base` 对比目标分支，在合并队列中只校验格式。`release/` 开头的分支不要求新增片段。这一检查需要由维护者加入 `main` 的必需检查，tests/CI.md 的测试矩阵同步列出该任务。本地门禁运行工具自身的测试，并校验现有片段的格式。
 
@@ -183,7 +184,7 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
   4. 在 `PREFIX/bin/` 中新建临时符号链接，再用 `mv -f` 改名覆盖 `PREFIX/bin/ccx`，切换是一次原子改名。
 
   任何一步失败都会删除临时目录并退出，`PREFIX/bin/ccx` 仍指向原来的版本，旧版本的目录也没有改动。
-- 每个版本的可执行文件都是新路径上的新文件，从不在原位置覆盖，macOS 不会沿用旧文件的签名缓存。重装同一版本时先装入临时目录，校验通过后再替换原目录。
+- 每个版本的可执行文件都是新路径上的新文件，从不在原位置覆盖，macOS 不会沿用旧文件的签名缓存。重装同一版本时先装入临时目录并重新验证，内容一致时复用原目录，安装受损时保留旧目录直至切换成功。
 - 切换成功后保留上一个版本供回退，删除更早的版本目录。`PREFIX/bin/ccx` 已存在且不是指向 `PREFIX/lib/ccx/` 的链接时，脚本报错退出，不覆盖其他程序。
 - 安装后运行 `ccx --version` 确认可用。`PREFIX/bin` 不在 `PATH` 中时提示如何添加。
 - 下载地址可由 `CCX_DOWNLOAD_URL` 覆盖，测试用 `file://` 地址安装本地生成的包。
