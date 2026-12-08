@@ -2,6 +2,7 @@
 """Check change fragments, prepare the source for a release, and write its notes."""
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -41,34 +42,50 @@ def version_source(root):
     return source, text, matches[0]
 
 
+def parse_fragment(name, content):
+    rows = []
+    for line, text in enumerate(content.splitlines(), 1):
+        match = re.fullmatch(r"- (.+?) \| (.+?) \| (\S.*)", text)
+        if not match:
+            raise ChangeError(f"{name}:{line}: expected '- 部分 | 类型 | 内容'")
+        part, kind, change = match.groups()
+        if part not in PARTS:
+            raise ChangeError(f"{name}:{line}: unknown part {part}")
+        if kind not in TYPES:
+            raise ChangeError(f"{name}:{line}: unknown change type {kind}")
+        rows.append((part, kind, change.rstrip()))
+    if not rows:
+        raise ChangeError(f"{name}: empty change fragment")
+    return rows
+
+
 def fragments(root):
     result = {}
     for path in sorted((root / "changes").glob("*")):
         name = path.relative_to(root).as_posix()
         if not path.is_file() or path.is_symlink() or not FRAGMENT_NAME.fullmatch(name):
             raise ChangeError(f"{name}: expected a Markdown change fragment")
-        rows = []
-        for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            match = re.fullmatch(r"- (.+?) \| (.+?) \| (\S.*)", text)
-            if not match:
-                raise ChangeError(f"{name}:{line}: expected '- 部分 | 类型 | 内容'")
-            part, kind, change = match.groups()
-            if part not in PARTS:
-                raise ChangeError(f"{name}:{line}: unknown part {part}")
-            if kind not in TYPES:
-                raise ChangeError(f"{name}:{line}: unknown change type {kind}")
-            rows.append((part, kind, change.rstrip()))
-        if not rows:
-            raise ChangeError(f"{name}: empty change fragment")
-        result[name] = rows
+        result[name] = parse_fragment(name, path.read_text(encoding="utf-8"))
     return result
+
+
+def base_fragment_names(root, base):
+    return set(git(root, "ls-tree", "-r", "--name-only", base, "--", "changes/").splitlines())
+
+
+def preserve_fragments(root, base, previous):
+    changed = git(root, "diff", "--no-renames", "--name-only", base, "--", "changes/")
+    altered = previous.intersection(changed.splitlines())
+    if altered:
+        raise ChangeError("preserve existing change fragments: " + ", ".join(sorted(altered)))
 
 
 def check(root, base):
     pending = fragments(root)
     if base is not None:
-        previous = git(root, "ls-tree", "-r", "--name-only", base, "--", "changes/")
-        if not pending.keys() - set(previous.splitlines()):
+        previous = base_fragment_names(root, base)
+        preserve_fragments(root, base, previous)
+        if not pending.keys() - previous:
             raise ChangeError("add a new changes/*.md fragment for this PR")
 
 
@@ -176,7 +193,7 @@ def preview(root):
     return "## 未发布\n\n" + (grouped or "暂无变更片段。")
 
 
-def verify_release(root, version):
+def verify_release(root, version, base=None):
     _, _, current = version_source(root)
     if current[1] != version:
         raise ChangeError(f"source version {current[1]} does not match {version}")
@@ -185,6 +202,8 @@ def verify_release(root, version):
     if "-rc." in version:
         if sections:
             raise ChangeError(f"CHANGELOG.md must not have a section for v{version}")
+        if base is not None:
+            preserve_fragments(root, base, base_fragment_names(root, base))
         return preview(root)
     if fragments(root):
         raise ChangeError("a final release must include all change fragments in CHANGELOG.md")
@@ -193,7 +212,15 @@ def verify_release(root, version):
     begin, end = sections[0]
     if not re.match(rf"## v{re.escape(version)}（[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}）\n", notes[begin:end]):
         raise ChangeError(f"CHANGELOG.md has an invalid heading for v{version}")
-    return notes[begin:end].strip()
+    section = notes[begin:end].strip()
+    if base is not None:
+        previous = {name: parse_fragment(name, git(root, "show", f"{base}:{name}"))
+                    for name in sorted(base_fragment_names(root, base))}
+        groups = entries(root, previous)
+        expected = Counter(row for rows in groups.values() for row in rows)
+        if expected - Counter(section.splitlines()):
+            raise ChangeError(f"CHANGELOG.md must preserve all merged fragments in v{version}")
+    return section
 
 
 def main():
@@ -201,8 +228,10 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check").add_argument("--base")
     sub.add_parser("preview")
-    for command in ("release", "verify-release"):
-        sub.add_parser(command).add_argument("version")
+    sub.add_parser("release").add_argument("version")
+    verify = sub.add_parser("verify-release")
+    verify.add_argument("version")
+    verify.add_argument("--base")
     args = parser.parse_args()
     try:
         if hasattr(args, "version") and not re.fullmatch(VERSION, args.version):
@@ -214,7 +243,7 @@ def main():
         elif args.command == "release":
             release(ROOT, args.version)
         else:
-            print(verify_release(ROOT, args.version))
+            print(verify_release(ROOT, args.version, args.base))
     except (ChangeError, OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

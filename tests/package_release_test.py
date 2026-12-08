@@ -84,6 +84,28 @@ class PackageTest(unittest.TestCase):
             self.assertTrue(commands.called)
             self.assertTrue(all(command.args[:2] == ("release", "upload") for command in commands.call_args_list))
 
+    def test_publishing_backfill_preserves_latest(self):
+        self.pack()
+        notes = self.output / "notes"
+        notes.write_text("Release notes\n")
+        checksums = package.checksum_manifest(self.output)
+        checksums["SHA256SUMS"] = package.digest(self.output / "SHA256SUMS")
+        assets = {name: {"digest": f"sha256:{sha}", "state": "uploaded"} for name, sha in checksums.items()}
+        draft = {"id": 1, "draft": True}
+        published = [
+            {"tag_name": "v0.2.0", "draft": False, "prerelease": False},
+            {"tag_name": "v2.0.0", "draft": True, "prerelease": False},
+            {"tag_name": "v3.0.0-rc.1", "draft": False, "prerelease": True},
+        ]
+        with patch.object(publish_release, "release_for_tag", return_value=draft), \
+             patch.object(publish_release, "release_assets", return_value=assets), \
+             patch.object(publish_release, "releases", return_value=published), \
+             patch.object(publish_release, "gh", return_value=json.dumps(draft)) as commands:
+            publish_release.publish("owner/repo", "v0.1.1", self.output, notes)
+            self.assertIn("make_latest=false", commands.call_args.args)
+            publish_release.publish("owner/repo", "v0.10.0", self.output, notes)
+            self.assertIn("make_latest=true", commands.call_args.args)
+
     def test_draft_assets_checked_before_publication(self):
         self.pack()
         notes = self.output / "notes"

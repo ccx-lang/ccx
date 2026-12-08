@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
 curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.sh | sh -s -- --version v0.1.0 --prefix /usr/local
 ```
 
-默认安装最新正式版到 `$HOME/.local`。可用 `--version vX.Y.Z-rc.N` 选择预发布版，也可设置 `CCX_VERSION` 和 `CCX_PREFIX`。将安装前缀的 `bin/` 加入 `PATH` 后运行 `ccx --version`。
+默认安装最新正式版到 `$HOME/.local`。可用 `--version vX.Y.Z-rc.N` 选择预发布版，也可设置 `CCX_VERSION` 和 `CCX_PREFIX`。将安装前缀的 `bin/` 加入 `PATH` 后运行 `ccx --version`。安装脚本在 Linux 使用 `flock`，在 macOS 使用系统自带的 `lockf`。安装中断后可直接重试。
 
 手动下载时，先按 `SHA256SUMS` 校验所选归档，再解压并从包内启动 `bin/ccx`。macOS 浏览器下载的归档解压后若有隔离属性，可在校验摘要后对包目录运行 `xattr -dr com.apple.quarantine ccx-VERSION-TARGET`。卸载时删除安装前缀的 `bin/ccx` 链接及 `lib/ccx/` 目录。
 

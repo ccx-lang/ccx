@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from changelog import VERSION
+from changelog import STABLE, VERSION
 from package_release import PackageError, checksum_manifest, digest
 
 
@@ -15,12 +15,27 @@ def gh(*args):
     return subprocess.check_output(["gh", *map(str, args)], text=True)
 
 
-def release_for_tag(repo, tag):
+def releases(repo):
     pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
-    matches = [release for page in pages for release in page if release["tag_name"] == tag]
+    return [release for page in pages for release in page]
+
+
+def release_for_tag(repo, tag):
+    matches = [release for release in releases(repo) if release["tag_name"] == tag]
     if len(matches) > 1:
         raise PackageError(f"more than one Release for {tag}")
     return matches[0] if matches else None
+
+
+def make_latest(repo, tag):
+    if not re.fullmatch(f"v{STABLE}", tag):
+        return False
+    version = tuple(map(int, tag[1:].split(".")))
+    # The release job serializes this read and the following publication across tags.
+    published = (tuple(map(int, release["tag_name"][1:].split("."))) for release in releases(repo)
+                 if not release["draft"] and not release["prerelease"] and
+                 re.fullmatch(f"v{STABLE}", release["tag_name"]))
+    return all(version > other for other in published)
 
 
 def release_assets(repo, release_id):
@@ -74,7 +89,7 @@ def publish(repo, tag, directory, notes):
         print(f"{tag} is already public")
         return
     gh("api", "--method", "PATCH", f"repos/{repo}/releases/{release_id}", "-F", "draft=false",
-       "-F", f"prerelease={str(prerelease).lower()}", "-f", f"make_latest={str(not prerelease).lower()}",
+       "-F", f"prerelease={str(prerelease).lower()}", "-f", f"make_latest={str(make_latest(repo, tag)).lower()}",
        "-f", f"name=CCX {tag[1:]}", "-f", f"body={notes.read_text(encoding='utf-8').strip()}")
     print(f"Published {tag}")
 

@@ -40,7 +40,7 @@ CCX 按版本发布各平台的编译器包。使用者下载解压，或运行�
 - 格式为 `vX.Y.Z` 或 `vX.Y.Z-rc.N`，使用附注 tag，说明写 `CCX X.Y.Z`。
 - tag 指向 `main` 上的发布提交，该提交须满足下表中对应的条件。
 - tag 由维护者创建并推送。发布后不移动、不删除，发现问题时发布新的 PATCH 版本。
-- `-rc.N` 发布为 GitHub 预发布，不成为 latest，安装脚本默认不选用。
+- `-rc.N` 发布为 GitHub 预发布，默认安装只选 latest 正式版。
 
 | 发布提交的条件 | 正式版本 `vX.Y.Z` | 预发布 `vX.Y.Z-rc.N` |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ CCX 按版本发布各平台的编译器包。使用者下载解压，或运行�
    - 以该提交调用可复用的自举工作流，各自举任务另外上传 Stage 3 编译器和 `bootstrap.log`。全部自举任务和 Compare outputs 通过后才继续。Compare outputs 已证明同一目标在各任务中的 Stage 3 相同，x86-64 macOS 取 Rosetta 任务的产物。
    - 打包五个目录包，生成 `SHA256SUMS`，用 `actions/attest-build-provenance` 为包生成构建来源证明。
    - 在对应平台验证最终归档：Linux x86-64 与 AArch64 runner、经 QEMU 运行的 RV64、macOS arm64 与 Intel runner 各取自己的包，在仓库之外解压，运行 `bin/ccx --version`，并用 `--target=` 为本机目标编译、运行一个示例。
-   - 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
+   - 创建草稿 Release，上传五个包和 `SHA256SUMS`，再取回草稿的资源清单，核对文件齐全且摘要与 `SHA256SUMS` 一致，然后公开。公开步骤跨 tag 排队，每次按 SemVer 核对已经公开的正式版本。只有更高的正式版本可成为 latest。重跑失败的工作流时只处理该 tag 的草稿，同名 Release 已公开时直接停止，不做任何改动。
 4. 发布后的第一个 PR 把版本常量改为下一个 MINOR 加 `-dev`。
 
 PR 的 CI 复用通过自举的产物，演练打包和各平台验证。发布工作流合入默认分支后，可手动为指定提交完成自举、打包和各平台验证。演练只上传 Actions 产物。
@@ -153,14 +153,14 @@ ccx-0.2.0-aarch64-linux-lp64/
 
 | 命令 | 作用 |
 | --- | --- |
-| `check [--base REF]` | 校验所有片段的格式、部分和类型。给出 `--base` 时还要求相对该提交至少新增一个片段。 |
+| `check [--base REF]` | 校验所有片段的格式、部分和类型。给出 `--base` 时要求保留该提交的已有片段，并至少新增一个片段。 |
 | `preview` | 按发布格式输出尚未发布的变更。 |
 | `release VERSION` | 汇总片段、更新版本常量并删除片段。 |
-| `verify-release VERSION` | 验证版本常量、片段和发布记录，并输出发布说明。 |
+| `verify-release VERSION [--base REF]` | 验证版本常量、片段和发布记录，并输出发布说明。有基线时，预发布保留片段，正式发布验证版本小节包含基线片段的变更。 |
 
 工具从 `main` 的第一父提交历史中，找到把片段带入 `main` 的合并提交。标题为 `Merge pull request #N from …` 时取 `N`，压缩合并时取标题末尾的 `(#N)`。日期取合并提交的提交日期，按 UTC 计。PR 作者不用手填编号和日期。合并时使用 GitHub 的 merge commit 或 squash merge，保留标题中的 PR 编号。
 
-CI 增加 Change record 任务：在 PR 中运行 `check --base` 对比目标分支，在合并队列中只校验格式。`release/` 开头的分支不要求新增片段。这一检查需要由维护者加入 `main` 的必需检查，tests/CI.md 的测试矩阵同步列出该任务。本地门禁运行工具自身的测试，并校验现有片段的格式。
+CI 增加 Change record 任务：在 PR 中运行 `check --base` 对比目标分支，在合并队列中只校验格式。`release/` 开头的分支不要求新增片段。由维护者将此任务加入 `main` 的必需检查，同时在仓库设置和 Ruleset 禁用 Rebase 合并。tests/CI.md 的测试矩阵列出该任务。本地门禁运行工具自身的测试，并校验现有片段的格式。
 
 ## 一键安装
 
@@ -176,7 +176,7 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
 - 选项为 `--version`（默认 latest）和 `--prefix`（默认 `$HOME/.local`），也可用环境变量 `CCX_VERSION`、`CCX_PREFIX` 指定。
 - 按 `uname -s` 和 `uname -m` 选择目标。Apple Silicon 上经 Rosetta 运行的 shell 也选择 `aarch64-macos-lp64`。不支持的平台报错退出，并列出可用的包。
 - 用 `curl` 或 `wget` 下载包和 `SHA256SUMS`，用 `sha256sum` 或 `shasum -a 256` 校验，不符时不改动安装目录。
-- 每个版本完整安装在自己的目录 `PREFIX/lib/ccx/X.Y.Z/`，内含该包的 `bin/`、`lib/`、`share/` 和 `BUILDINFO`。`PREFIX/bin/ccx` 是指向当前版本 `bin/ccx` 的符号链接，编译器解析链接后找到同一版本的目标描述。
+- 每个版本完整安装在自己的目录 `PREFIX/lib/ccx/X.Y.Z/`，修复已有安装时可使用带 `.repair.*` 后缀的目录，内含该包的 `bin/`、`lib/`、`share/` 和 `BUILDINFO`。`PREFIX/bin/ccx` 是指向当前版本 `bin/ccx` 的符号链接，编译器解析链接后找到同一版本的目标描述。
 - 安装新版本的顺序：
   1. 解压到 `PREFIX/lib/ccx/` 下的临时目录；
   2. 用临时目录中编译器的绝对路径运行 `--version`，确认输出该版本，再在另一个临时目录为本机目标编译一个示例；
@@ -184,7 +184,7 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
   4. 在 `PREFIX/bin/` 中新建临时符号链接，再用 `mv -f` 改名覆盖 `PREFIX/bin/ccx`，切换是一次原子改名。
 
   任何一步失败都会删除临时目录并退出，`PREFIX/bin/ccx` 仍指向原来的版本，旧版本的目录也没有改动。
-- 每个版本的可执行文件都是新路径上的新文件，从不在原位置覆盖，macOS 不会沿用旧文件的签名缓存。重装同一版本时先装入临时目录并重新验证，内容一致时复用原目录，安装受损时保留旧目录直至切换成功。
+- 每个版本的可执行文件都是新路径上的新文件，从不在原位置覆盖，macOS 不会沿用旧文件的签名缓存。重装同一版本时先装入临时目录并重新验证，内容一致时复用原目录，安装受损时写入独立目录，原子切换前后均保留原目录。Linux 用 `flock`，macOS 用 `lockf` 管理并发安装。进程退出后锁自动释放，安装中断后可直接重试。
 - 切换成功后保留上一个版本供回退，删除更早的版本目录。`PREFIX/bin/ccx` 已存在且不是指向 `PREFIX/lib/ccx/` 的链接时，脚本报错退出，不覆盖其他程序。
 - 安装后运行 `ccx --version` 确认可用。`PREFIX/bin` 不在 `PATH` 中时提示如何添加。
 - 下载地址可由 `CCX_DOWNLOAD_URL` 覆盖，测试用 `file://` 地址安装本地生成的包。

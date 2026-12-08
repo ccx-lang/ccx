@@ -9,7 +9,7 @@
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
-| 变更记录 | 源码与 PR 基线 | 变更片段的格式与分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试 |
+| 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本。x86-64 的 Intel 与 Rosetta 任务生成相同的 Stage 3，分别在原生和转译环境中运行这些脚本 | 本机宿主版 |
 | 宿主系统行为 | 宿主操作系统 | 运行时模块的文件、内存和进程接口，`ccx test` 的进程隔离、超时、信号、并发和进程组清理 | Linux quality 覆盖 Linux，macOS check 覆盖 macOS。Stage 3 驱动原生单测时，同时覆盖由 CCX 编译的测试驱动 | 本机系统 |
 | 目标执行 | 目标平台 | 生成的程序在目标平台或其模拟器上运行。完整原生单测含变异测试，每个目标运行一次 | 完整原生单测：aarch64 Linux 在 Linux quality，x86-64 Linux 在 x86-64 自举任务，RV64 Linux 在 RV64 原生单测任务（AArch64 Linux 经 QEMU），arm64 Mach-O 在 macOS check，x86-64 Mach-O 在 macOS x86-64 Intel 自举任务（原生运行）。经 Rosetta 运行的 x86-64 Mach-O 在 macOS check 中执行回归程序，并在 macOS x86-64 Rosetta 自举任务中运行原生单测的基线、测试框架行为和变异冒烟。程序执行：x64 PE 在 Windows 任务，RV64 `virt` 和 Wasm 在 Linux quality。其余编译器二进制驱动原生单测时，只运行基线、测试框架行为和变异冒烟 | 本机可用的运行器 |
@@ -34,9 +34,9 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 
 | 检查 | 工作流 | Runner | 平台与执行方式 | 内容 | 超时 | 上传产物 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 须新增片段，发布分支核对版本常量和发布说明，合并队列只检查格式。维护者启用同名必需检查 | 5 分钟 | 无 |
+| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段，发布分支核对版本和基线变更，合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序 |
-| macOS check | CI | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
+| macOS check | CI | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`，退出状态须为 42 | 10 分钟 | 无 |
 | Bootstrap / Plan macOS runners | Bootstrap | `ubuntu-24.04` | 无 | 按 `INTEL_UNTIL` 生成 macOS 任务矩阵和应有的语料列表，见上文 | 5 分钟 | 无 |
 | Bootstrap / Linux x86-64-linux-lp64 | Bootstrap | `ubuntu-24.04` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_linux.py`](../tools/bootstrap_linux.py) 在空 `PATH` 和 `strace` 下三代重建，只允许各代编译器运行。产物须为静态 ELF。Stage 2 与 Stage 3、种子逐字节一致。两代分别运行 C、文本 IR、模块示例和错误输入诊断，以及 `bare_elf.sh`、`wasm.sh --compile-only` 和 `virt` 构建，两代的 `virt.elf` 与 `memory.wasm` 一致。[`output_corpus.py`](../tools/output_corpus.py) 要求宿主版与 Stage 3 的输出语料逐字节一致。Stage 3 也从仓库外验证安装布局，再以完整范围运行 `native_test.sh` | 30 分钟 | `corpus-ID-SHA`：语料清单与 Stage 3 摘要。`bootstrap-ID-SHA`：`bootstrap.log`、进程追踪、语料清单、变异日志 |

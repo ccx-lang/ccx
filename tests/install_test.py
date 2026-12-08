@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ class InstallTest(unittest.TestCase):
                    "riscv64": "riscv64"}[platform.machine()]
         if system == "macos" and machine == "x86-64":
             translated = subprocess.run(["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"],
-                                        capture_output=True, text=True).stdout.strip()
+                                        capture_output=True, text=True, timeout=15).stdout.strip()
             if translated == "1":
                 machine = "aarch64"
         self.target = f"{machine}-{system}-lp64"
@@ -45,7 +46,7 @@ class InstallTest(unittest.TestCase):
         archive = downloads / package.archive_name(self.target)
         bin_code = f"""#!/bin/sh
 if [ "$1" = --version ]; then
-    case "$0" in */.stage.*/*) ;; *) [ "{int(active)}" = 1 ] || exit 8 ;; esac
+    case "$0" in */.install-stage.*/*) ;; *) [ "{int(active)}" = 1 ] || exit 8 ;; esac
     echo 'ccx {version}'
     exit
 fi
@@ -60,7 +61,7 @@ chmod +x "$5"
         (downloads / "SHA256SUMS").write_text(f"{package.digest(archive)}  {archive.name}\n")
         return downloads
 
-    def install(self, downloads, *options, error=None):
+    def install(self, downloads, *options, error=None, status=0):
         env = {**os.environ, "CCX_DOWNLOAD_URL": downloads.as_uri(),
                "CCX_PREFIX": str(self.prefix), "CCX_VERSION": "latest",
                "PATH": str(self.stubs) + os.pathsep + os.environ["PATH"]}
@@ -70,11 +71,13 @@ chmod +x "$5"
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
         else:
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, status, result.stderr)
         return result
 
-    def active(self, version):
-        self.assertEqual(os.readlink(self.current), str(self.prefix / f"lib/ccx/{version}/bin/ccx"))
+    def active(self, version, directory=None):
+        if directory is None:
+            directory = self.prefix / f"lib/ccx/{version}"
+        self.assertEqual(Path(os.readlink(self.current)), directory / "bin/ccx")
         self.assertEqual(subprocess.check_output([self.current, "--version"], text=True, cwd=self.root),
                          f"ccx {version}\n")
         work = self.root / "example"
@@ -89,11 +92,56 @@ chmod +x "$5"
             self.install(self.package(version))
             self.active(version)
         paths = self.prefix / "lib/ccx"
-        self.assertEqual(sorted(path.name for path in paths.iterdir()), ["0.2.0", "0.3.0"])
+        self.assertEqual(sorted(path.name for path in paths.iterdir() if path.is_dir()), ["0.2.0", "0.3.0"])
         binary = paths / "0.3.0/bin/ccx"
         binary.write_text("damaged")
         self.install(self.package("0.3.0"))
-        self.active("0.3.0")
+        repaired = Path(os.readlink(self.current)).parents[1]
+        self.assertRegex(repaired.name, r"^0\.3\.0\.repair\.[A-Za-z0-9]{8}$")
+        self.active("0.3.0", repaired)
+        self.assertEqual(binary.read_text(), "damaged")
+        self.assertTrue((paths / "0.2.0/bin/ccx").exists())
+        self.install(self.package("0.3.0"))
+        self.active("0.3.0", repaired)
+
+    def test_interrupted_same_version_repair_keeps_compiler_and_retries(self):
+        downloads = self.package("0.1.0")
+        self.install(downloads)
+        versions = self.prefix / "lib/ccx"
+        # An older installer could leave this directory after it was killed.
+        (versions / ".install-lock").mkdir()
+        with (versions / "0.1.0/BUILDINFO").open("a") as info:
+            info.write("local damage\n")
+        mv = shlex.quote(shutil.which("mv"))
+        self.stub("mv", f'case "${{2:-}}" in */next) kill -KILL "$PPID"; exit ;; esac\nexec {mv} "$@"')
+        self.install(downloads, status=-signal.SIGKILL)
+        self.active("0.1.0")
+        (self.stubs / "mv").unlink()
+        self.install(downloads)
+        selected = Path(os.readlink(self.current)).parents[1]
+        self.assertNotEqual(selected, versions / "0.1.0")
+        self.active("0.1.0", selected)
+        self.assertEqual(list(versions.glob(".install-stage.*")), [])
+        self.assertEqual(list(self.current.parent.glob(".install-links.*")), [])
+
+    def test_live_lock_excludes_installation(self):
+        downloads = self.package("0.1.0")
+        self.install(downloads)
+        versions = self.prefix / "lib/ccx"
+        if platform.system() == "Darwin":
+            lock = ["lockf", "-k", "-t", "0"]
+        else:
+            lock = ["flock", "-n"]
+        with subprocess.Popen([*lock, versions / ".install.lock", "sh", "-c", "echo locked; read done"],
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+            self.assertEqual(holder.stdout.readline(), "locked\n")
+            try:
+                self.install(self.package("0.2.0"), error="another installation")
+                self.active("0.1.0")
+            finally:
+                holder.communicate("done\n", timeout=5)
+        self.install(self.package("0.2.0"))
+        self.active("0.2.0")
 
     def test_corrupt_archive_never_creates_prefix(self):
         downloads = self.package("0.1.0")
@@ -120,13 +168,13 @@ chmod +x "$5"
         self.stub("mv", f'case "${{2:-}}" in */next) exit 9 ;; esac\nexec {mv} "$@"')
         self.install(self.package("0.2.0"), error="could not switch")
         self.active("0.1.0")
-        self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir()], ["0.1.0"])
+        self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir() if path.is_dir()], ["0.1.0"])
 
     def test_failed_final_verification_restores_link(self):
         self.install(self.package("0.1.0"))
         self.install(self.package("0.2.0", active=False), error="installed compiler version")
         self.active("0.1.0")
-        self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir()], ["0.1.0"])
+        self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir() if path.is_dir()], ["0.1.0"])
 
     def test_prerelease_requires_explicit_version(self):
         downloads = self.package("0.1.0-rc.1")

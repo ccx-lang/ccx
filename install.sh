@@ -72,7 +72,6 @@ current=
 destination=
 stage=
 link_stage=
-lock=
 switch_ready=no
 move_ready=no
 finished=no
@@ -93,14 +92,9 @@ cleanup() {
         if [ "$move_ready" = yes ] && [ ! -d "$stage/$top" ]; then
             rm -rf "$destination"
         fi
-        if [ -n "$stage" ] && [ -d "$stage/previous" ]; then
-            mv "$stage/previous" "$destination" ||
-                { printf '%s\n' "ccx install: restore the previous installation from $stage/previous" >&2; exit 1; }
-        fi
     fi
     [ -z "$link_stage" ] || rm -rf "$link_stage"
     [ -z "$stage" ] || rm -rf "$stage"
-    [ -z "$lock" ] || rmdir "$lock"
     rm -rf "$download_dir"
     exit "$status"
 }
@@ -159,22 +153,50 @@ mkdir -p "$prefix/lib/ccx" "$prefix/bin"
 prefix=$(CDPATH= cd -- "$prefix" && pwd -P)
 versions=$prefix/lib/ccx
 current=$prefix/bin/ccx
-destination=$versions/$version
-mkdir "$versions/.install-lock" || fail "another installation may be using $versions"
-lock=$versions/.install-lock
+# Keep the lock inode so holders always synchronize on the same file. The kernel
+# releases the lock when the installer and its commands close fd 9, even after SIGKILL.
+exec 9>>"$versions/.install.lock"
+case $system in
+    Darwin) lockf -s -t 0 9 || fail "another installation may be using $versions" ;;
+    Linux)
+        command -v flock >/dev/null 2>&1 || fail 'flock is required to install on Linux'
+        flock -n 9 || fail "another installation may be using $versions" ;;
+esac
+
+installation_version() {
+    directory_name=$1
+    case $directory_name in
+        *.repair.*)
+            name_suffix=${directory_name##*.}
+            case $name_suffix in *[!A-Za-z0-9]*) return 1 ;; esac
+            [ "${#name_suffix}" -eq 8 ] || return 1
+            directory_name=${directory_name%.repair.*}
+            ;;
+    esac
+    valid_version "$directory_name" || return 1
+    printf '%s\n' "$directory_name"
+}
+
 previous_version=
+previous_directory=
 previous_link=
 if [ -L "$current" ]; then
     previous_link=$(readlink "$current")
-    previous_version=${previous_link#"$versions/"}
-    previous_version=${previous_version%/bin/ccx}
-    valid_version "$previous_version" && [ "$previous_link" = "$versions/$previous_version/bin/ccx" ] &&
+    previous_directory=${previous_link%/bin/ccx}
+    previous_name=${previous_directory##*/}
+    previous_version=$(installation_version "$previous_name") &&
+        [ "$previous_link" = "$versions/$previous_name/bin/ccx" ] &&
         [ ! -d "$current" ] || fail "will not overwrite $current"
 elif [ -e "$current" ]; then
     fail "will not overwrite $current"
 fi
 
-stage=$(mktemp -d "$versions/.stage.XXXXXXXX")
+# These directories belong to interrupted installers. The active link only
+# ever points to a complete version directory, outside these staging paths.
+for abandoned in "$versions"/.install-stage.* "$prefix/bin"/.install-links.*; do
+    [ ! -d "$abandoned" ] || [ -L "$abandoned" ] || rm -rf "$abandoned"
+done
+stage=$(mktemp -d "$versions/.install-stage.XXXXXXXX")
 tar -xzf "$archive" -C "$stage" || fail 'cannot extract package'
 candidate=$stage/$top/bin/ccx
 [ -f "$stage/$top/BUILDINFO" ] || fail 'package lacks BUILDINFO'
@@ -188,43 +210,47 @@ mkdir "$download_dir/example"
     ./example
 ) || fail 'compiler failed the installation example'
 
-link_stage=$(mktemp -d "$prefix/bin/.ccx.XXXXXXXX")
+matches_archive() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -x "$1/bin/ccx" ] &&
+        diff -r "$stage/$top" "$1" >/dev/null 2>&1
+}
+
+destination=$versions/$version
+if [ "$previous_version" = "$version" ] && matches_archive "$previous_directory"; then
+    destination=$previous_directory
+elif ! matches_archive "$destination"; then
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        # A repair always gets a new path. The currently selected installation
+        # remains intact even if this process is killed before activation.
+        destination=$(mktemp -d "$versions/$version.repair.XXXXXXXX")
+        rmdir "$destination"
+    fi
+    move_ready=yes
+    mv "$stage/$top" "$destination"
+fi
+
+link_stage=$(mktemp -d "$prefix/bin/.install-links.XXXXXXXX")
 if [ -n "$previous_link" ]; then
     ln -s "$previous_link" "$link_stage/previous"
 fi
 ln -s "$destination/bin/ccx" "$link_stage/next"
-
-if [ -L "$destination" ] || [ -e "$destination" ]; then
-    [ ! -L "$destination" ] && [ -f "$destination/BUILDINFO" ] &&
-        [ "$(sed -n '1p' "$destination/BUILDINFO")" = "version $version" ] ||
-        fail "will not overwrite $destination"
-    # An identical reinstall only needs to reactivate the verified version.
-    if [ -x "$destination/bin/ccx" ] && diff -r "$stage/$top" "$destination" >/dev/null 2>&1; then
-        rm -rf "$stage/$top"
-    else
-        mv "$destination" "$stage/previous"
-    fi
-fi
-if [ -d "$stage/$top" ]; then
-    move_ready=yes
-    mv "$stage/$top" "$destination"
-fi
 switch_ready=yes
 mv -f "$link_stage/next" "$current" || fail 'could not switch the compiler link'
 [ "$("$current" --version)" = "ccx $version" ] || fail 'installed compiler version verification failed'
 finished=yes
 
-# A reinstall keeps the rollback version. An upgrade retains the version it just replaced.
-if [ "$previous_version" != "$version" ]; then
-    for directory in "$versions"/*; do
-        [ -d "$directory" ] && [ ! -L "$directory" ] || continue
-        other=${directory##*/}
-        [ "$other" != "$version" ] && [ "$other" != "$previous_version" ] || continue
-        valid_version "$other" && [ -f "$directory/BUILDINFO" ] &&
-            [ "$(sed -n '1p' "$directory/BUILDINFO")" = "version $other" ] || continue
-        rm -rf "$directory" || printf '%s\n' "ccx install: could not remove old version $other" >&2
-    done
-fi
+# Keep the previous directory. During a same-version repair also keep the
+# previous distinct version, so an interrupted upgrade can still be rolled back.
+for directory in "$versions"/*; do
+    [ -d "$directory" ] && [ ! -L "$directory" ] || continue
+    [ "$directory" != "$destination" ] && [ "$directory" != "$previous_directory" ] || continue
+    other=$(installation_version "${directory##*/}") || continue
+    if [ "$previous_version" = "$version" ] && [ "$other" != "$version" ]; then
+        continue
+    fi
+    [ -f "$directory/BUILDINFO" ] && [ "$(sed -n '1p' "$directory/BUILDINFO")" = "version $other" ] || continue
+    rm -rf "$directory" || printf '%s\n' "ccx install: could not remove old version $other" >&2
+done
 
 printf 'Installed CCX %s at %s\n' "$version" "$current"
 case :$PATH: in

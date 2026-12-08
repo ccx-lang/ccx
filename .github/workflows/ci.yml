@@ -34,7 +34,7 @@ jobs:
           if [[ "$HEAD_BRANCH" == release/* ]]; then
             tag=${HEAD_BRANCH#release/}
             [[ "$tag" = v* ]] || { echo 'Expected a release/vX.Y.Z branch' >&2; exit 1; }
-            python3 tools/changelog.py verify-release "${tag#v}"
+            python3 tools/changelog.py verify-release "${tag#v}" --base "$BASE"
           elif [ -z "$BASE" ]; then
             python3 tools/changelog.py check
           else
@@ -109,6 +109,8 @@ jobs:
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
           arch -x86_64 /usr/bin/true
+      - name: Test installer locking on macOS
+        run: python3 tests/install_test.py
       - name: Run both Mach-O targets
         shell: bash
         env:

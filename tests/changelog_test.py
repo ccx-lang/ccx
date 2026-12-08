@@ -72,6 +72,40 @@ class ChangelogTest(unittest.TestCase):
         with self.assertRaisesRegex(changelog.ChangeError, "add a new"):
             changelog.check(self.root, "HEAD")
 
+    def test_normal_pr_preserves_previous_fragments(self):
+        self.integrate()
+        base = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "-c", "another-feature")
+        self.write("changes/new.md", "- 文档 | 新增 | 新说明。\n")
+        changelog.check(self.root, base)
+        old = self.root / "changes/first.md"
+        saved = old.read_text(encoding="utf-8")
+        old.unlink()
+        with self.assertRaisesRegex(changelog.ChangeError, "preserve existing.*first.md"):
+            changelog.check(self.root, base)
+        old.write_text(saved.splitlines()[0] + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(changelog.ChangeError, "preserve existing.*first.md"):
+            changelog.check(self.root, base)
+
+    def test_only_final_release_may_consume_fragments(self):
+        self.integrate()
+        base = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "-c", "release/v0.1.0")
+        changelog.release(self.root, "0.1.0-rc.1")
+        changelog.verify_release(self.root, "0.1.0-rc.1", base)
+        old = self.root / "changes/first.md"
+        saved = old.read_text(encoding="utf-8")
+        old.unlink()
+        with self.assertRaisesRegex(changelog.ChangeError, "preserve existing"):
+            changelog.verify_release(self.root, "0.1.0-rc.1", base)
+        old.write_text(saved, encoding="utf-8")
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.0")
+        accepted = changelog.verify_release(self.root, "0.1.0", base)
+        (self.root / "CHANGELOG.md").write_text(accepted.splitlines()[0] + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(changelog.ChangeError, "preserve all merged fragments"):
+            changelog.verify_release(self.root, "0.1.0", base)
+
     def test_preview_and_release(self):
         self.integrate()
         preview = changelog.preview(self.root)
