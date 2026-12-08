@@ -140,6 +140,61 @@ class ChangelogTest(unittest.TestCase):
         with self.assertRaisesRegex(changelog.ChangeError, "exactly one"):
             changelog.verify_release(self.root, "0.1.0")
 
+    def test_tagged_version_cannot_consume_later_fragments(self):
+        self.integrate()
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.0")
+        self.commit("Prepare initial release")
+        self.git("tag", "-a", "v0.1.0", "-m", "CCX 0.1.0")
+        original = changelog.verify_release(self.root, "0.1.0")
+
+        self.write("changes/late.md", "- 文档 | 修复 | 更正发布说明。\n")
+        self.commit("Fix release documentation (#12)")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "-c", "release/v0.1.0")
+        late = self.root / "changes/late.md"
+        old_row = late.read_bytes()
+        repeated = changelog.preview(self.root).split("\n\n", 1)[1]
+        with self.assertRaisesRegex(changelog.ChangeError, r"tag v0\.1\.0 already exists"):
+            changelog.release(self.root, "0.1.0")
+        self.assertEqual(late.read_bytes(), old_row)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        # Even a hand-edited release PR that includes the late entry must fail.
+        self.write("CHANGELOG.md", original + "\n\n" + repeated + "\n")
+        late.unlink()
+        with self.assertRaisesRegex(changelog.ChangeError, r"tag v0\.1\.0 already exists"):
+            changelog.verify_release(self.root, "0.1.0", base)
+        self.git("restore", "CHANGELOG.md", "changes/late.md")
+        with redirect_stderr(StringIO()):
+            changelog.release(self.root, "0.1.1")
+        notes = changelog.verify_release(self.root, "0.1.1", base)
+        self.assertIn("/pull/12", notes)
+        self.git("restore", ".")
+        self.git("switch", "--detach", "v0.1.0")
+        self.assertEqual(changelog.verify_release(self.root, "0.1.0"), original)
+
+    def test_release_checks_origin_for_an_unfetched_prerelease_tag(self):
+        self.integrate()
+        changelog.release(self.root, "0.1.0-rc.1")
+        self.commit("Prepare prerelease")
+        self.git("tag", "-a", "v0.1.0-rc.1", "-m", "CCX 0.1.0-rc.1")
+        with tempfile.TemporaryDirectory() as remote:
+            changelog.git(Path(remote), "init", "--bare", "-q")
+            self.git("remote", "add", "origin", remote)
+            self.git("tag", "nested/refs/tags/v0.1.0-rc.2")
+            self.git("push", "origin", "main", "v0.1.0-rc.1", "nested/refs/tags/v0.1.0-rc.2")
+            self.git("tag", "-d", "v0.1.0-rc.1")
+            self.assertEqual(self.git("tag", "--list", "v0.1.0-rc.1"), "")
+            base = self.git("rev-parse", "HEAD").strip()
+            with self.assertRaisesRegex(changelog.ChangeError, "already exists.*origin"):
+                changelog.release(self.root, "0.1.0-rc.1")
+            with self.assertRaisesRegex(changelog.ChangeError, "already exists.*origin"):
+                changelog.verify_release(self.root, "0.1.0-rc.1", base)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            changelog.release(self.root, "0.1.0-rc.2")
+            changelog.verify_release(self.root, "0.1.0-rc.2", base)
+
     def test_release_refresh_keeps_previous_fragments_and_summary(self):
         self.integrate()
         self.git("switch", "-c", "release/v0.1.0")

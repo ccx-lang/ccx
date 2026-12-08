@@ -33,6 +33,23 @@ def git(root, *args):
     return result.stdout
 
 
+def require_untagged_version(root, version):
+    tag = f"v{version}"
+    ref = f"refs/tags/{tag}"
+    message = f"release tag {tag} already exists; choose a new version"
+    if ref in git(root, "for-each-ref", "--format=%(refname)", ref).splitlines():
+        raise ChangeError(message)
+    if "origin" not in git(root, "remote").splitlines():
+        return
+    # A release can be prepared from a clone whose local tags are stale.
+    try:
+        matches = git(root, "ls-remote", "--refs", "--tags", "origin", ref)
+    except ChangeError as error:
+        raise ChangeError(f"cannot check release tag {tag} on origin: {error}") from error
+    if any(line.endswith(f"\t{ref}") for line in matches.splitlines()):
+        raise ChangeError(message + " (origin)")
+
+
 def version_source(root):
     source = root / "src/version.ccx"
     text = source.read_text(encoding="utf-8")
@@ -146,6 +163,7 @@ def today():
 
 
 def release(root, version):
+    require_untagged_version(root, version)
     source, text, current = version_source(root)
     if "-rc." in version:
         source.write_text(text[:current.start(1)] + version + text[current.end(1):], encoding="utf-8")
@@ -194,6 +212,10 @@ def preview(root):
 
 
 def verify_release(root, version, base=None):
+    # A base identifies release PR validation. Tag workflows verify the tagged
+    # source without a base, including when retrying an incomplete publication.
+    if base is not None:
+        require_untagged_version(root, version)
     _, _, current = version_source(root)
     if current[1] != version:
         raise ChangeError(f"source version {current[1]} does not match {version}")

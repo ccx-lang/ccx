@@ -49,7 +49,7 @@ CCX 按版本发布各平台的编译器包。使用者下载解压，或运行�
 | `CHANGELOG.md` | 有 `## vX.Y.Z` 小节 | 不为预发布设小节 |
 | 发布说明 | 取自 `CHANGELOG.md` 的该小节 | 由 `changelog.py preview` 生成 |
 
-`python3 tools/changelog.py verify-release VERSION` 按上表核对当前源码，并输出发布说明。它运行两次：发布 PR 的 CI 先运行一次，推送 tag 前就能发现问题；发布工作流在 tag 上再运行一次。Ruleset 要求 PR 分支与 `main` 同步后才能合并，因此发布 PR 生成变更记录后，若其他 PR 又合入了新片段，发布分支同步后 CI 会报错，需要重新汇总。
+`python3 tools/changelog.py verify-release VERSION` 按上表核对当前源码，并输出发布说明。发布准备和发布 PR 的 `verify-release --base` 都检查本地及 `origin`，发现对应 tag 已存在时要求选择新版本。发布工作流在 tag 上运行不带 `--base` 的校验，失败后可在同一 tag 重试。Ruleset 要求 PR 分支与 `main` 同步后才能合并，因此发布 PR 生成变更记录后，若其他 PR 又合入了新片段，发布分支同步后 CI 会报错，需要重新汇总。
 
 ## 发布流程
 
