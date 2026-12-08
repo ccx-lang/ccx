@@ -11,7 +11,7 @@ else
 HOST_RUNTIME += build/host_linux.c
 endif
 UNIT_VIEWS = build/unit.c build/lexer_unit.c build/encoding_unit.c build/data_unit.c
-HOST_VIEWS = build/main.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
+HOST_VIEWS = build/main.c build/version.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
 SOURCES = $(filter-out $(UNIT_VIEWS),$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
 PYTHON ?= python3
@@ -74,6 +74,7 @@ build/unit: $(UNIT_VIEWS) $(CORE_SOURCES) $(addsuffix .deps.h,$(UNIT_VIEWS) $(CO
 check: ccx build/unit
 	./build/unit
 	sh tests/check.sh ./ccx
+	sh tests/installed_targets.sh ./ccx
 	sh tests/macho.sh ./ccx
 	sh tests/macho.sh ./ccx x86-64-macos-lp64
 	sh tests/elf_interop.sh ./ccx

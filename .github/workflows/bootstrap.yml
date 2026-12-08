@@ -155,6 +155,12 @@ jobs:
           name: corpus-${{ matrix.id }}-${{ inputs.ref }}
           path: build/corpus/upload
           if-no-files-found: error
+      - name: Verify installed target lookup
+        if: ${{ matrix.bootstrap }}
+        run: |
+          if [ -f tests/installed_targets.sh ]; then
+            sh tests/installed_targets.sh "$OUTPUT/ccx-stage3"
+          fi
       - name: Run native tests
         if: ${{ matrix.native-tests != 'none' }}
         env:
@@ -263,6 +269,11 @@ jobs:
           name: corpus-${{ matrix.id }}-${{ inputs.ref }}
           path: build/corpus/upload
           if-no-files-found: error
+      - name: Verify installed target lookup
+        run: |
+          if [ -f tests/installed_targets.sh ]; then
+            sh tests/installed_targets.sh "$OUTPUT/ccx-stage3"
+          fi
       - name: Record stage digests
         run: |
           {

@@ -315,6 +315,16 @@ extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
     return read_binary(path, size, MAX_INPUT_SIZE, READ_CACHE);
 }
 
+extern "C" int host_resolved_executable(char *path, unsigned capacity)
+{
+    long length = __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)"/proc/self/exe", (long)path,
+                                 capacity, 0, 0, linux::SYS_READLINKAT);
+    if (length <= 0 || length >= capacity || path[0] != '/')
+        return 0;
+    path[length] = 0;
+    return 1;
+}
+
 extern "C" unsigned char *host_executable_bytes(const char *program, size_t *size)
 {
     unsigned char *data = read_binary("/proc/self/exe", size, MAX_INPUT_SIZE, READ_CACHE);

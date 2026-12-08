@@ -1,0 +1,52 @@
+#!/bin/sh
+# Exercise the layout used by a release without relying on the working directory.
+set -eu
+
+ccx=$1
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/ccx-installed-targets.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+targets="$work/prefix/lib/ccx/targets"
+mkdir -p "$targets" "$work/prefix/bin" "$work/out/targets"
+cp "$ccx" "$work/prefix/bin/ccx"
+cp "$root"/targets/*.target "$root"/targets/*.target.reloc "$root"/targets/*.imports "$targets"
+ln -s ../prefix/bin/ccx "$work/out/compiler"
+cd "$work/out"
+
+version=$(sed -n 's/^static const char version\[\] = "\([^"]*\)";$/\1/p' "$root/src/version.ccx")
+test -n "$version"
+printf 'ccx %s\n' "$version" > expected-version
+./compiler --version --unknown missing.c > actual-version
+cmp expected-version actual-version
+
+printf 'int main(void) { return 0; }\n' > example.c
+for target in "$targets"/*.target; do
+    id=${target##*/}
+    id=${id%.target}
+    # A stale working-directory description must never shadow the installed one.
+    printf 'invalid target\n' > "targets/$id.target"
+    case $id in
+        riscv64-none-lp64)
+            ./compiler --target="$id" --emit=obj example.c -o "$id.o"
+            ;;
+        wasm32-none)
+            ./compiler --target="$id" --emit=exe --wasm-export=main=main example.c -o "$id.wasm"
+            ;;
+        *)
+            ./compiler --target="$id" --emit=exe example.c -o "$id.exe"
+            ;;
+    esac
+done
+
+id=riscv64-linux-lp64
+if ./compiler --target="$id" --target-file="targets/$id.target" --emit=obj example.c -o override.o > error 2>&1; then
+    echo 'An explicit target file must take priority' >&2
+    exit 1
+fi
+test -s error
+cp "$targets/$id.target" "$targets/$id.target.reloc" targets/
+rm "$targets/$id.target"
+./compiler --target="$id" --emit=obj example.c -o fallback.o
+test -s fallback.o
