@@ -153,15 +153,25 @@ mkdir -p "$prefix/lib/ccx" "$prefix/bin"
 prefix=$(CDPATH= cd -- "$prefix" && pwd -P)
 versions=$prefix/lib/ccx
 current=$prefix/bin/ccx
-# Keep the lock inode so holders always synchronize on the same file. The kernel
-# releases the lock when the installer and its commands close fd 9, even after SIGKILL.
+# Keep the lock inode so holders always synchronize on the same file. A flock(2) lock belongs
+# to the open file, so it lasts until the installer and its commands close fd 9, and the kernel
+# releases it even after SIGKILL.
 exec 9>>"$versions/.install.lock"
-case $system in
-    Darwin) lockf -s -t 0 9 || fail "another installation may be using $versions" ;;
-    Linux)
-        command -v flock >/dev/null 2>&1 || fail 'flock is required to install on Linux'
-        flock -n 9 || fail "another installation may be using $versions" ;;
-esac
+lock_installation() {
+    case $system in
+        Darwin)
+            # lockf accepts a descriptor only from macOS 15. macOS 11 and later ship perl.
+            if command -v perl >/dev/null 2>&1; then
+                perl -MFcntl=:flock -e 'open(my $lock, ">&=", 9) or exit 1; flock($lock, LOCK_EX | LOCK_NB) or exit 1'
+            else
+                lockf -s -t 0 9
+            fi ;;
+        Linux)
+            command -v flock >/dev/null 2>&1 || fail 'flock is required to install on Linux'
+            flock -n 9 ;;
+    esac
+}
+lock_installation || fail "another installation may be using $versions"
 
 installation_version() {
     directory_name=$1
@@ -201,14 +211,15 @@ tar -xzf "$archive" -C "$stage" || fail 'cannot extract package'
 candidate=$stage/$top/bin/ccx
 [ -f "$stage/$top/BUILDINFO" ] || fail 'package lacks BUILDINFO'
 [ "$(sed -n '1p' "$stage/$top/BUILDINFO")" = "version $version" ] || fail 'unexpected BUILDINFO version'
-[ "$("$candidate" --version)" = "ccx $version" ] || fail 'compiler version verification failed'
-mkdir "$download_dir/example"
-(
-    cd "$download_dir/example"
-    printf 'int main(void) { return 0; }\n' > example.c
-    "$candidate" --target="$target" --emit=exe example.c -o example
-    ./example
-) || fail 'compiler failed the installation example'
+reported=$("$candidate" --version) && [ "$reported" = "ccx $version" ] ||
+    fail 'compiler version verification failed'
+# Build and run the example under the prefix, where the installed compiler runs as well.
+# The temporary directory may forbid execution.
+example=$stage/example
+mkdir "$example" &&
+    printf 'int main(void) { return 0; }\n' > "$example/example.c" &&
+    (cd "$example" && "$candidate" --target="$target" --emit=exe example.c -o example && ./example) ||
+    fail 'compiler failed the installation example'
 
 matches_archive() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ -x "$1/bin/ccx" ] &&
@@ -236,7 +247,8 @@ fi
 ln -s "$destination/bin/ccx" "$link_stage/next"
 switch_ready=yes
 mv -f "$link_stage/next" "$current" || fail 'could not switch the compiler link'
-[ "$("$current" --version)" = "ccx $version" ] || fail 'installed compiler version verification failed'
+reported=$("$current" --version) && [ "$reported" = "ccx $version" ] ||
+    fail 'installed compiler version verification failed'
 finished=yes
 
 # Keep the previous directory. During a same-version repair also keep the

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the installer with local download URLs and injected installation failures."""
 
+import fcntl
 import os
 from pathlib import Path
 import platform
@@ -25,6 +26,9 @@ class InstallTest(unittest.TestCase):
         self.current = self.prefix / "bin/ccx"
         self.stubs = self.root / "stubs"
         self.stubs.mkdir()
+        # A killed installer leaves its downloads in TMPDIR, so keep them in the test directory.
+        self.temporary = self.root / "tmp"
+        self.temporary.mkdir()
         system = "macos" if platform.system() == "Darwin" else "linux"
         machine = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86-64",
                    "riscv64": "riscv64"}[platform.machine()]
@@ -40,20 +44,28 @@ class InstallTest(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + text + "\n")
         path.chmod(0o755)
 
-    def package(self, version, works=True, active=True):
+    def package(self, version, works=True, active=True, status=0, installed_status=0):
+        """Write a release whose compiler optionally builds a failing example, exits with STATUS after
+        compiling, or exits with INSTALLED_STATUS after printing its version from the installed path."""
         downloads = self.root / f"v{version}"
         downloads.mkdir(exist_ok=True)
         archive = downloads / package.archive_name(self.target)
         bin_code = f"""#!/bin/sh
 if [ "$1" = --version ]; then
-    case "$0" in */.install-stage.*/*) ;; *) [ "{int(active)}" = 1 ] || exit 8 ;; esac
+    case "$0" in */.install-stage.*/*) echo 'ccx {version}'; exit ;; esac
+    [ "{int(active)}" = 1 ] || exit 8
     echo 'ccx {version}'
-    exit
+    exit {installed_status}
 fi
 test "$1" = --target={self.target} || exit 2
 test "$3" = example.c && test -f "$3" && test "$4" = -o || exit 3
+# The temporary directory may forbid execution, so the installer builds its example under the prefix.
+case "$0" in
+    */.install-stage.*/*) case "$PWD" in */lib/ccx/.install-stage.*/example) ;; *) exit 4 ;; esac ;;
+esac
 printf '#!/bin/sh\\nexit {0 if works else 8}\\n' > "$5"
 chmod +x "$5"
+exit {status}
 """
         files = {"BUILDINFO": f"version {version}\n".encode(), "bin/ccx": bin_code.encode(),
                  f"lib/ccx/targets/{self.target}.target": b"Package target\n"}
@@ -63,7 +75,7 @@ chmod +x "$5"
 
     def install(self, downloads, *options, error=None, status=0):
         env = {**os.environ, "CCX_DOWNLOAD_URL": downloads.as_uri(),
-               "CCX_PREFIX": str(self.prefix), "CCX_VERSION": "latest",
+               "CCX_PREFIX": str(self.prefix), "CCX_VERSION": "latest", "TMPDIR": str(self.temporary),
                "PATH": str(self.stubs) + os.pathsep + os.environ["PATH"]}
         result = subprocess.run(["sh", package.ROOT / "install.sh", *options], env=env, cwd=self.root,
                                 capture_output=True, text=True)
@@ -127,19 +139,11 @@ chmod +x "$5"
     def test_live_lock_excludes_installation(self):
         downloads = self.package("0.1.0")
         self.install(downloads)
-        versions = self.prefix / "lib/ccx"
-        if platform.system() == "Darwin":
-            lock = ["lockf", "-k", "-t", "0"]
-        else:
-            lock = ["flock", "-n"]
-        with subprocess.Popen([*lock, versions / ".install.lock", "sh", "-c", "echo locked; read done"],
-                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
-            self.assertEqual(holder.stdout.readline(), "locked\n")
-            try:
-                self.install(self.package("0.2.0"), error="another installation")
-                self.active("0.1.0")
-            finally:
-                holder.communicate("done\n", timeout=5)
+        # Both flock(1) and the perl fallback on macOS take a flock(2) lock on this file.
+        with (self.prefix / "lib/ccx/.install.lock").open("a") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.install(self.package("0.2.0"), error="another installation")
+            self.active("0.1.0")
         self.install(self.package("0.2.0"))
         self.active("0.2.0")
 
@@ -167,6 +171,15 @@ chmod +x "$5"
         mv = shlex.quote(shutil.which("mv"))
         self.stub("mv", f'case "${{2:-}}" in */next) exit 9 ;; esac\nexec {mv} "$@"')
         self.install(self.package("0.2.0"), error="could not switch")
+        self.active("0.1.0")
+        self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir() if path.is_dir()], ["0.1.0"])
+
+    def test_compiler_exit_status_counts(self):
+        self.install(self.package("0.1.0"))
+        # The example runs, but the compiler that built it reports a failure.
+        self.install(self.package("0.2.0", status=1), error="installation example")
+        self.active("0.1.0")
+        self.install(self.package("0.2.0", installed_status=1), error="installed compiler version")
         self.active("0.1.0")
         self.assertEqual([path.name for path in (self.prefix / "lib/ccx").iterdir() if path.is_dir()], ["0.1.0"])
 
