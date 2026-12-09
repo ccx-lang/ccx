@@ -9,7 +9,7 @@ profile=x86-64-windows-llp64
 clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
 
 sh tests/windows-artifacts.sh "$ccx" "$tmp" "$clang"
-"$ccx" --target="$profile" --emit=ir tests/pe.c -o "$tmp/imports.ir"
+"$ccx" --target="$profile" --emit=ir tests/pe.ccx -o "$tmp/imports.ir"
 "$ccx" --emit=exe --import-library=tests/targets/user32.imports "$tmp/imports.ir" -o "$tmp/roundtrip.exe"
 cmp "$tmp/imports.exe" "$tmp/roundtrip.exe"
 
@@ -28,12 +28,13 @@ printf 'int main(int count) { return count; }\n' > "$tmp/bad-main.c"
 reject 'PE entry must be int main(void)' "$tmp/bad-main.c"
 printf 'extern int absent(void); int main(void) { return absent(); }\n' > "$tmp/undefined.c"
 reject 'undefined COFF symbol: absent' "$tmp/undefined.c"
-"$ccx" --target="$profile" --emit=obj tests/pe.c -o "$tmp/imports.obj"
+"$ccx" --target="$profile" --emit=obj tests/pe.ccx -o "$tmp/imports.obj"
 reject 'undefined COFF symbol: IsWindow' "$tmp/imports.obj"
 "$ccx" --target="$profile" --emit=exe --import-library=tests/targets/user32.imports \
     "$tmp/imports.obj" -o "$tmp/imports_relinked.exe"
 cmp "$tmp/imports.exe" "$tmp/imports_relinked.exe"
-printf 'target targets/%s.target\nimport-library tests/targets/user32.imports\nsource tests/pe.c\n' "$profile" > "$tmp/imports.build"
+printf 'target targets/%s.target\nimport-library tests/targets/user32.imports\nmodule tests.pe tests/pe.ccx\nentry tests.pe\n' \
+    "$profile" > "$tmp/imports.build"
 "$ccx" build "$tmp/imports.build" -o "$tmp/imports_manifest.exe"
 cmp "$tmp/imports.exe" "$tmp/imports_manifest.exe"
 reject 'duplicate library import: ExitProcess' --import-library=targets/kernel32.imports "$tmp/imports.obj"

@@ -23,8 +23,8 @@ int counter = 40;
 int increment(int value) { return value + 2; }
 SOURCE
 "$ccx" --target="$profile" --emit=obj "$tmp/defs.c" -o "$tmp/defs.o"
-"$ccx" --target="$profile" --emit=obj tests/macho_abi.c -o "$tmp/abi.o"
-"$ccx" --target="$profile" --emit=ir tests/macho_abi.c -o "$tmp/abi.ir"
+"$ccx" --target="$profile" --emit=obj tests/macho_abi.ccx -o "$tmp/abi.o"
+"$ccx" --target="$profile" --emit=ir tests/macho_abi.ccx -o "$tmp/abi.ir"
 "$ccx" --emit=obj "$tmp/abi.ir" -o "$tmp/abi_from_ir.o"
 cmp "$tmp/abi.o" "$tmp/abi_from_ir.o"
 
@@ -49,7 +49,7 @@ if cmp -s "$tmp/module_native" "$tmp/module_new_library"; then exit 1; fi
 "$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" -o "$tmp/module_new_library_cold"
 cmp "$tmp/module_new_library" "$tmp/module_new_library_cold"
 if "$ccx" --target-file="$tmp/$profile.target" --emit=exe --coverage-map="$tmp/map" \
-    tests/compile.c -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
+    tests/compile.ccx -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
 grep -q 'Mach-O coverage requires libSystem imports' "$tmp/error"
 cp targets/libsystem.imports "$tmp/libsystem.imports"
 printf '\n# Cache invalidation probe.\n' >> "$tmp/$linux.target"
@@ -60,8 +60,8 @@ cmp "$tmp/module_native" "$tmp/module_with_changed_rules"
 cp "targets/$linux.target" "$tmp/$linux.target"
 
 "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/defs.o" -o "$tmp/data_native"
-"$ccx" --target="$profile" --emit=exe tests/compile.c -o "$tmp/compile_native"
-"$ccx" --target="$profile" --emit=ir tests/compile.c -o "$tmp/compile.ir"
+"$ccx" --target="$profile" --emit=exe tests/compile.ccx -o "$tmp/compile_native"
+"$ccx" --target="$profile" --emit=ir tests/compile.ccx -o "$tmp/compile.ir"
 "$ccx" --emit=exe "$tmp/compile.ir" -o "$tmp/compile_from_ir"
 cmp "$tmp/compile_native" "$tmp/compile_from_ir"
 test "$(od -An -j12 -N4 -tx1 "$tmp/compile_native" | tr -d ' \n')" = 02000000

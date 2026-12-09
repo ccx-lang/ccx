@@ -362,7 +362,7 @@ make check-rv64-virt
 `wasm32-none` 采用 ILP32。指针、`int` 和 `long` 占 4 字节，`long long` 占 8 字节。支持整数运算、指针访问、静态数据、BSS、栈对象、直接调用、分支和循环。输出采用 Core 1.0，实例化后由宿主调用导出函数。
 
 ```sh
-./ccx --target=wasm32-none --emit=exe --wasm-export=sum=sum tests/wasm/core.c -o build/sum.wasm
+./ccx --target=wasm32-none --emit=exe --wasm-export=sum=sum tests/wasm/core.ccx -o build/sum.wasm
 ./ccx build tests/wasm/memory.build --cache-dir=build/wasm-cache --stats=build/wasm.stats -o build/memory.wasm
 ```
 

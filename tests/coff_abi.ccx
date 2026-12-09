@@ -1,44 +1,46 @@
+module tests.coff_abi;
 struct Word { int value; };
 struct Triple { unsigned char a, b, c; };
 struct Pair { long long a, b; };
 
-extern int reference_data[3];
-extern int unused_reference(void);
-extern int reference_six(int, long long, signed char, unsigned short, int, int);
-extern signed char reference_small(void);
-extern struct Triple reference_triple(struct Triple, int);
-extern struct Pair reference_pair(struct Pair, int, int, int, int);
+extern "C" int reference_data[3];
+extern "C" int unused_reference(void);
+extern "C" int reference_six(int, long long, signed char, unsigned short, int, int);
+extern "C" signed char reference_small(void);
+extern "C" struct Triple reference_triple(struct Triple, int);
+extern "C" struct Pair reference_pair(struct Pair, int, int, int, int);
 
 static int *const second_reference = &reference_data[1];
 static int (*indirect_six)(int, long long, signed char, unsigned short, int, int) = reference_six;
-int ccx_uninitialized;
-int ccx_initialized = 5;
+/* Defined in coff_bss.ir to exercise C linkage to uninitialized storage. */
+extern "C" int ccx_uninitialized;
+extern "C" int ccx_initialized = 5;
 
-int ccx_six(int a, long long b, signed char c, unsigned short d, int e, int f)
+extern "C" int ccx_six(int a, long long b, signed char c, unsigned short d, int e, int f)
 {
     return a + 2 * b + 3 * c + d + 5 * e + 7 * f;
 }
 
-struct Word ccx_word(struct Word first, int x, int y, int z, struct Word last)
+extern "C" struct Word ccx_word(struct Word first, int x, int y, int z, struct Word last)
 {
     struct Word result = {first.value + x + y + z + last.value};
     return result;
 }
 
-struct Triple ccx_triple(struct Triple input, int step)
+extern "C" struct Triple ccx_triple(struct Triple input, int step)
 {
     input.a += step;
     return input;
 }
 
-struct Pair ccx_pair(struct Pair input, int a, int b, int c, int d)
+extern "C" struct Pair ccx_pair(struct Pair input, int a, int b, int c, int d)
 {
     input.a += a + b;
     input.b += c + d;
     return input;
 }
 
-int ccx_calls_reference(void)
+extern "C" int ccx_calls_reference(void)
 {
     volatile unsigned char pages[12000];
     struct Pair pair = {31, 41};

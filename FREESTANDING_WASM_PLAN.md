@@ -96,7 +96,7 @@ for stage in 2 3; do
     sh tests/bare_elf.sh "$out/ccx-stage$stage"
     "$out/ccx-stage$stage" --target=riscv64-none-lp64 --emit=exe \
         --runtime=none --startup=none --entry-symbol=main \
-        --memory-layout=tests/targets/bare_elf.layout tests/compile.c -o "$out/bare-$stage"
+        --memory-layout=tests/targets/bare_elf.layout tests/compile.ccx -o "$out/bare-$stage"
 done
 cmp "$out/bare-2" "$out/bare-3"
 ```

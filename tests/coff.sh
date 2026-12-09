@@ -9,12 +9,13 @@ profile=x86-64-windows-llp64
 target="targets/$profile.target"
 
 "$ccx" target check "$target"
-"$ccx" --target="$profile" --emit=obj tests/coff_abi.c -o "$tmp/ccx.obj"
-"$ccx" --target="$profile" --emit=ir tests/coff_abi.c -o "$tmp/ccx.ir"
+"$ccx" --target="$profile" --emit=obj tests/coff_abi.ccx -o "$tmp/ccx.obj"
+"$ccx" --emit=obj tests/coff_bss.ir -o "$tmp/bss.obj"
+"$ccx" --target="$profile" --emit=ir tests/coff_abi.ccx -o "$tmp/ccx.ir"
 "$ccx" --emit=obj "$tmp/ccx.ir" -o "$tmp/ccx-from-ir.obj"
 cmp "$tmp/ccx.obj" "$tmp/ccx-from-ir.obj"
 "$ccx" build tests/modules/build.ccx --target-file="$target" --emit=obj -o "$tmp/modules.obj"
-for input in tests/coff_abi.c "$tmp/ccx.obj"; do
+for input in tests/coff_abi.ccx "$tmp/ccx.obj"; do
     if "$ccx" --target="$profile" --emit=exe "$input" -o "$tmp/rejected.exe" 2>"$tmp/error"; then
         exit 1
     fi
@@ -40,6 +41,10 @@ grep -q 'Format: COFF-x86-64' "$tmp/object.txt"
 grep -q 'IMAGE_REL_AMD64_REL32 reference_pair' "$tmp/object.txt"
 grep -q 'IMAGE_REL_AMD64_ADDR64 reference_data' "$tmp/object.txt"
 grep -q 'IMAGE_REL_AMD64_ADDR32NB ccx_calls_reference' "$tmp/object.txt"
+grep -A2 'Name: ccx_initialized$' "$tmp/object.txt" | grep -q 'Section: .data'
+"$reader" --symbols "$tmp/bss.obj" > "$tmp/bss.txt"
+grep -A5 'Name: ccx_uninitialized$' "$tmp/bss.txt" | grep -q 'Section: .bss'
+grep -A5 'Name: ccx_uninitialized$' "$tmp/bss.txt" | grep -q 'StorageClass: External'
 grep -q 'SAVE_NONVOL reg=R12' "$tmp/object.txt"
 grep -Eq 'ALLOC_LARGE size=1[2-9][0-9][0-9][0-9]' "$tmp/object.txt"
 if grep -q 'Name: unused_reference' "$tmp/object.txt"; then
@@ -53,7 +58,7 @@ grep -q 'Name: main' "$tmp/modules.txt"
     -c tests/coff_reference.c -o "$tmp/reference.obj"
 if [ -n "${LLD_LINK:-}" ]; then
     "$LLD_LINK" /entry:main /subsystem:console /nodefaultlib "/out:$tmp/mixed.exe" \
-        "$tmp/ccx.obj" "$tmp/reference.obj"
+        "$tmp/ccx.obj" "$tmp/bss.obj" "$tmp/reference.obj"
     "$reader" --file-headers --unwind "$tmp/mixed.exe" > "$tmp/linked.txt"
     grep -q 'Magic: 0x20B' "$tmp/linked.txt"
     grep -q 'SAVE_NONVOL reg=R12' "$tmp/linked.txt"
@@ -65,12 +70,13 @@ sed 's/^coff 0x8664;/elf 62 0;/; s/^reloc.addr relative 4;/reloc.addr relative 2
     "$target" > "$tmp/abi.target"
 cp targets/x86-64-linux-lp64.target "$tmp/"
 cp targets/x86-64-linux-lp64.target.reloc "$tmp/abi.target.reloc"
-"$ccx" --target-file="$tmp/abi.target" --emit=obj tests/coff_abi.c -o "$tmp/ccx.o"
+"$ccx" --target-file="$tmp/abi.target" --emit=obj tests/coff_abi.ccx -o "$tmp/ccx.o"
+"$ccx" --target-file="$tmp/abi.target" --emit=obj tests/coff_bss.ir -o "$tmp/bss.o"
 if find_linux_runner x86_64; then
     for opt in 0 2; do
         "$clang" --target=x86_64-linux-gnu -O"$opt" -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
             -c tests/coff_reference.c -o "$tmp/reference.o"
-        "$ccx" --target-file="$tmp/abi.target" --emit=exe "$tmp/ccx.o" "$tmp/reference.o" -o "$tmp/abi"
+        "$ccx" --target-file="$tmp/abi.target" --emit=exe "$tmp/ccx.o" "$tmp/bss.o" "$tmp/reference.o" -o "$tmp/abi"
         status=0
         if [ -n "$linux_runner" ]; then
             "$linux_runner" "$tmp/abi" || status=$?
