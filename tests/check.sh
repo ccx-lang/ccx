@@ -1042,6 +1042,14 @@ printf 'module tests.invalid;\nimport target.layout as true;\n' > "$tmp/boolean_
 single_reject 'boolean_import.ccx:2:25: keyword cannot be used as an identifier: true' "$tmp/boolean_import.ccx"
 printf 'module tests.invalid;\nint main(void) { true = false; return 0; }\n' > "$tmp/boolean_lvalue.ccx"
 single_reject 'boolean_lvalue.ccx:2:23: assignment requires a modifiable lvalue' "$tmp/boolean_lvalue.ccx"
+for value in true 1 false '(false)' '(bool)0' '(_Bool)0'; do
+    printf 'module tests.invalid;\nstatic int *pointer = %s;\n' "$value" > "$tmp/boolean_pointer.ccx"
+    single_reject 'boolean_pointer.ccx:2:1: static pointer initializer requires a null constant or symbol address' \
+        "$tmp/boolean_pointer.ccx"
+done
+printf 'module tests.invalid;\nint main(void) { void *pointer = false; return pointer != 0; }\n' \
+    > "$tmp/boolean_local_pointer.ccx"
+single_reject 'boolean_local_pointer.ccx:2:23: incompatible C types' "$tmp/boolean_local_pointer.ccx"
 printf 'target targets/riscv64-linux-lp64.target\nmodule tests.boolean tests/language/boolean.ccx\nentry tests.boolean\n' \
     > "$tmp/boolean.build"
 "$ccx" build "$tmp/boolean.build" --emit=host-c -o "$tmp/boolean.c"
@@ -1256,6 +1264,7 @@ printf 'module t.data_reloc_defs;\nextern "C" int counter = 41;\nextern "C" int 
 "$ccx" --emit=obj "$tmp/data_reloc_defs.ccx" -o "$tmp/data_reloc_defs.o"
 "$ccx" --emit=obj tests/language/data_relocations.ccx -o "$tmp/data_reloc.o"
 "$ccx" --emit=ir tests/language/data_relocations.ccx -o "$tmp/data_reloc.ir"
+grep -Fxq 'local global @ccx.module.tests.data_relocations.null_pointer data 8, 8;' "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.address, 0, @counter;' "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.entries, 8, @increment;' "$tmp/data_reloc.ir"
 "$ccx" --emit=obj "$tmp/data_reloc.ir" -o "$tmp/data_reloc_from_ir.o"

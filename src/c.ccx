@@ -1278,7 +1278,8 @@ static int unsigned_type(Frontend *c, CType t)
 
 static int null_constant(Frontend *c, Expr e)
 {
-    return integer_type(c, e.type) && !e.lvalue && !e.value.name[0] && !e.value.integer;
+    return integer_type(c, e.type) && kind(c, e.type) != C_BOOL &&
+           !e.lvalue && !e.value.name[0] && !e.value.integer;
 }
 
 static CType common_pointer(Frontend *c, CType left, CType right, int relational, source::Location loc)
@@ -1983,14 +1984,14 @@ static void enter_constant(Frontend *c, source::Location loc)
 
 static Expr constant_conditional(Frontend *c);
 
-/* Truncate to the target width and extend by its signedness, then apply the integer promotions. */
+/* Convert booleans to zero or one. Other casts truncate, extend and apply integer promotions. */
 static Expr constant_cast(Frontend *c, CType dest, Expr value, source::Location loc)
 {
     types::uint64_t bits = constant_bits(c, value);
     unsigned alignment, size = layout(c, dest, &alignment, loc);
-    if (kind(c, dest) == C_BOOL) {
-        bits = bits != 0;
-    } else if (size < 8) {
+    if (kind(c, dest) == C_BOOL)
+        return constant_result(c, dest, bits != 0, loc);
+    if (size < 8) {
         types::uint64_t sign = 1UL << (size * 8 - 1), mask = sign + (sign - 1);
         int negative = (bits & sign) != 0 &&
                        (character_type(c, dest) ? character_signed(c, dest) : !unsigned_type(c, dest));
@@ -3851,7 +3852,11 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     const char *symbol;
     CType from;
     types::int64_t addend = 0;
-    int addressed = abi::take(p, "&");
+    int addressed;
+
+    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE)
+        return 0;
+    addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {
         unsigned id = string_object(c);
         symbol = c->module->globals[id].name;
@@ -3967,8 +3972,9 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
     } else {
         if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
             unsigned align, size = layout(c, type, &align, loc);
-            types::uint64_t value = constant_bits(c, constant_expression(c));
-            if (kind(c, type) == C_POINTER && value != 0)
+            Expr initializer = constant_expression(c);
+            types::uint64_t value = constant_bits(c, initializer);
+            if (kind(c, type) == C_POINTER && !null_constant(c, initializer))
                 abi::fail(loc, "static pointer initializer requires a null constant or symbol address", 0);
             abi::put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
         }
