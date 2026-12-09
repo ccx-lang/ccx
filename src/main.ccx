@@ -3,6 +3,7 @@ module ccx.main;
 import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
+import ccx.cli as cli;
 
 static types::Target target;
 static types::Module module;
@@ -78,185 +79,30 @@ static void choose_target(const char *id, const char *path, const char *out, con
     abi::load_link_imports(&target, path, libraries, count, outputs, 2, link);
 }
 
-static int set_optimization(const char *option, types::Optimization *strategy, int *seen)
-{
-    if (abi::strncmp(option, "-O", 2))
-        return 0;
-    if (*seen)
-        abi::fail((source::Location){0}, "duplicate optimization option", option);
-    if (!abi::strcmp(option, "-O0"))
-        *strategy = types::OPT_NONE;
-    else if (!abi::strcmp(option, "-O1"))
-        *strategy = types::OPT_BASIC;
-    else
-        abi::fail((source::Location){0}, "unsupported optimization option; use -O0 or -O1", option);
-    *seen = 1;
-    return 1;
-}
-
 static int run_test_command(int argc, char **argv)
 {
-    const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
-                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
-                         "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
-    const source::Location loc = {0};
-    types::TestOptions options = {0};
-    int i, start_timeout_seen = 0, timeout_seen = 0, score_seen = 0, multiplier_seen = 0, optimization_seen = 0;
+    types::TestOptions options;
+    const char *manifest;
     /* Exit 1 means that a test failed or the mutation score is too low. Usage, compilation and
        harness errors use 2, including the diagnostics that end the command through fail(). */
     abi::host_failure_status(2);
-    options.environment = argv + argc + 1;
-    options.start_timeout_ms = 10000;
-    options.timeout_ms = 10000;
-    /* Mutant runs of a test get this multiple of its baseline duration, see build.ccx. */
-    options.timeout_multiplier = 10;
-    if (argc < 3)
-        abi::fail(loc, "usage", usage);
-    for (i = 3; i < argc; ++i) {
-        const char *arg = argv[i];
-        if (set_optimization(arg, &options.optimization, &optimization_seen))
-            continue;
-        if (!options.list && !abi::strcmp(arg, "--list")) {
-            options.list = 1;
-        } else if (!options.mutate && !abi::strcmp(arg, "--mutate")) {
-            options.mutate = 1;
-        } else if (!options.batch_size && !abi::strncmp(arg, "--mutation-batch-size=", 22) && arg[22]) {
-            types::Parser parser;
-            abi::parser_init(&parser, "<mutation batch size>", arg + 22);
-            options.batch_size = abi::bounded(&parser, types::MAX_IR_OPS);
-            if (!options.batch_size || parser.text[0])
-                abi::fail(loc, "invalid mutation batch size", arg);
-        } else if (!score_seen && !abi::strncmp(arg, "--min-mutation-score=", 21) && arg[21]) {
-            types::Parser parser;
-            abi::parser_init(&parser, "<mutation score>", arg + 21);
-            options.min_score = abi::bounded(&parser, 100);
-            if (parser.text[0])
-                abi::fail(loc, "invalid mutation score threshold", arg);
-            score_seen = 1;
-        } else if (!options.filter && !abi::strncmp(arg, "--filter=", 9) && arg[9]) {
-            options.filter = arg + 9;
-        } else if (!options.target_path && !abi::strncmp(arg, "--target-file=", 14) && arg[14]) {
-            options.target_path = arg + 14;
-        } else if (!options.runner && !abi::strncmp(arg, "--runner=", 9) && arg[9]) {
-            options.runner = arg + 9;
-        } else if (!options.coverage_map && !abi::strncmp(arg, "--coverage-map=", 15) && arg[15]) {
-            options.coverage_map = arg + 15;
-        } else if (!start_timeout_seen && !abi::strncmp(arg, "--start-timeout-ms=", 19) && arg[19]) {
-            types::Parser parser;
-            abi::parser_init(&parser, "<test start timeout>", arg + 19);
-            options.start_timeout_ms = abi::bounded(&parser, 3600000);
-            if (!options.start_timeout_ms || parser.text[0])
-                abi::fail(loc, "invalid test start timeout", arg);
-            start_timeout_seen = 1;
-        } else if (!timeout_seen && !abi::strncmp(arg, "--timeout-ms=", 13) && arg[13]) {
-            types::Parser parser;
-            abi::parser_init(&parser, "<test timeout>", arg + 13);
-            options.timeout_ms = abi::bounded(&parser, 3600000);
-            if (!options.timeout_ms || parser.text[0])
-                abi::fail(loc, "invalid test timeout", arg);
-            timeout_seen = 1;
-        } else if (!multiplier_seen && !abi::strncmp(arg, "--timeout-multiplier=", 21) && arg[21]) {
-            types::Parser parser;
-            abi::parser_init(&parser, "<timeout multiplier>", arg + 21);
-            options.timeout_multiplier = abi::bounded(&parser, 1000);
-            if (parser.text[0])
-                abi::fail(loc, "invalid timeout multiplier", arg);
-            multiplier_seen = 1;
-        } else if (!options.jobs && !abi::strncmp(arg, "--jobs=", 7) && arg[7]) {
-            types::Parser parser;
-            abi::parser_init(&parser, "<test jobs>", arg + 7);
-            options.jobs = abi::bounded(&parser, types::MAX_TEST_JOBS);
-            if (!options.jobs || parser.text[0])
-                abi::fail(loc, "invalid number of test jobs", arg);
-        } else {
-            abi::fail(loc, "unsupported or duplicate test option", arg);
-        }
-    }
-    if (options.optimization != types::OPT_NONE && (options.list || options.mutate || options.coverage_map))
-        abi::fail(loc, "-O1 requires ordinary test execution", 0);
-    if (options.coverage_map && (options.list || options.mutate))
-        abi::fail(loc, "coverage requires unmodified test execution", 0);
-    if ((score_seen || multiplier_seen || options.batch_size) && (!options.mutate || options.list))
-        abi::fail(loc, "mutation controls require --mutate execution", 0);
+    manifest = cli::ccx_cli_read_test(argc, argv, &options);
     /* By default each available processor runs one test process. */
     if (!options.jobs) {
         options.jobs = abi::host_cpu_count();
         if (options.jobs > types::MAX_TEST_JOBS)
             options.jobs = types::MAX_TEST_JOBS;
     }
-    return abi::build_tests(argv[2], &target, &module, &code, &options);
-}
-
-static const char *input_mode(const char *input)
-{
-    types::size_t len = abi::strlen(input);
-    if ((len >= 2 && !abi::strcmp(input + len - 2, ".o")) ||
-        (len >= 4 && !abi::strcmp(input + len - 4, ".obj")))
-        return "obj";
-    if (len >= 4 && !abi::strcmp(input + len - 4, ".ccx"))
-        return "module";
-    return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
+    return abi::build_tests(manifest, &target, &module, &code, &options);
 }
 
 static int run_build_command(int argc, char **argv)
 {
-    const char *target_path = 0, *out = 0;
-    const source::Location loc = {0};
-    int arg, optimization_seen = 0;
-    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-O0|-O1] [-o OUTPUT]";
-    types::BuildOptions options = {argv[0], 0, 0, 0, types::OPT_NONE};
-    types::BuildFormat build_format = types::BUILD_EXECUTABLE;
-    if (argc < 3)
-        abi::fail(loc, "usage", usage);
-    for (arg = 3; arg < argc; ++arg) {
-        if (set_optimization(argv[arg], &options.optimization, &optimization_seen))
-            continue;
-        if (!target_path && !abi::strncmp(argv[arg], "--target-file=", 14) && argv[arg][14])
-            target_path = argv[arg] + 14;
-        else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=host-c"))
-            build_format = types::BUILD_HOST_C;
-        else if (build_format == types::BUILD_EXECUTABLE && !abi::strcmp(argv[arg], "--emit=obj"))
-            build_format = types::BUILD_OBJECT;
-        else if (!options.cache_directory && !abi::strncmp(argv[arg], "--cache-dir=", 12) && argv[arg][12])
-            options.cache_directory = argv[arg] + 12;
-        else if (!options.statistics && !abi::strncmp(argv[arg], "--stats=", 8) && argv[arg][8])
-            options.statistics = argv[arg] + 8;
-        else if (!options.coverage_map && !abi::strncmp(argv[arg], "--coverage-map=", 15) && argv[arg][15])
-            options.coverage_map = argv[arg] + 15;
-        else if (!out && !abi::strcmp(argv[arg], "-o") && arg + 1 < argc)
-            out = argv[++arg];
-        else
-            abi::fail(loc, "usage", usage);
-    }
-    abi::build_compiler(argv[2], out, target_path, &target, &module, &code, build_format, &options);
+    struct cli::BuildCommand command;
+    cli::ccx_cli_read_build(argc, argv, &command);
+    abi::build_compiler(command.manifest, command.output, command.target_path, &target, &module, &code,
+                        command.format, &command.options);
     return 0;
-}
-
-static int set_link_option(types::ElfOptions *options, const char *arg, source::Location loc)
-{
-    char key[sizeof "memory-layout"];
-    const char *equal;
-    types::size_t length;
-    if (abi::strncmp(arg, "--", 2))
-        return 0;
-    equal = abi::strchr(arg + 2, '=');
-    if (!equal)
-        return 0;
-    length = (types::size_t)(equal - (arg + 2));
-    if (length >= sizeof key)
-        return 0;
-    abi::memcpy(key, arg + 2, length);
-    key[length] = 0;
-    return abi::set_elf_option(options, key, equal + 1, loc);
-}
-
-static void set_wasm_export(types::WasmExport *exports, unsigned *count, char *arg, source::Location loc)
-{
-    char *symbol = abi::strchr(arg, '=');
-    if (!symbol || symbol == arg || !symbol[1] || *count == types::MAX_WASM_EXPORTS)
-        abi::fail(loc, "expected --wasm-export=NAME=SYMBOL", arg);
-    *symbol++ = 0;
-    exports[(*count)++] = (types::WasmExport){arg, symbol, loc};
 }
 
 static void link_wasm_files(const char *output, const char *const *inputs, unsigned count,
@@ -273,122 +119,66 @@ static void link_wasm_files(const char *output, const char *const *inputs, unsig
         abi::host_resize(objects[i].bytes, 0);
 }
 
-int main(int argc, char **argv)
+static int run_compile_command(const struct cli::CompileCommand *command)
 {
-    const char *target_path = 0, *target_id = 0, *out = 0, *input, *coverage_map = 0;
-    const char *inputs[types::MAX_FUNCS], *mode = 0;
-    const char *libraries[types::MAX_TARGET_IMPORTS];
-    const char *format = "obj";
-    source::Location loc = {0};
+    const char *format = command->format, *mode = command->mode;
+    const char *out = command->output, *coverage_map = command->coverage_map, *input = command->inputs[0];
+    const source::Location loc = {0};
     types::Parser p;
     types::CSource c_source = {0};
     types::Coverage coverage = {0};
-    types::ElfOptions link = {0};
-    types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     char *source;
-    int arg, exe, emit_ir, bare, source_mode, optimization_seen = 0, emit_seen = 0;
-    types::Optimization optimization = types::OPT_NONE;
-    unsigned count = 0, library_count = 0, wasm_export_count = 0;
+    unsigned arg;
+    int exe, emit_ir, bare, source_mode;
 
-    if (argc >= 2 && !abi::strcmp(argv[1], "--version")) {
-        const char *version = abi::ccx_version();
-        abi::host_test_message("ccx ", 4);
-        abi::host_test_message(version, abi::strlen(version));
-        abi::host_test_message("\n", 1);
-        return 0;
-    }
-    if (argc >= 2 && !abi::strcmp(argv[1], "test"))
-        return run_test_command(argc, argv);
-    if (argc >= 2 && !abi::strcmp(argv[1], "build"))
-        return run_build_command(argc, argv);
-    if (argc == 4 && !abi::strcmp(argv[1], "target") && !abi::strcmp(argv[2], "check")) {
-        choose_target(0, argv[3], 0, 0, 0, 0, 1);
-        return 0;
-    }
-    for (arg = 1; arg < argc; ++arg) {
-        const char *option = argv[arg];
-        if (set_optimization(option, &optimization, &optimization_seen) || set_link_option(&link, option, loc))
-            continue;
-        if (!abi::strncmp(option, "--input=", 8) && !mode) {
-            mode = option + 8;
-        } else if (!abi::strncmp(option, "--target=", 9) && !target_id) {
-            target_id = option + 9;
-        } else if (!abi::strncmp(option, "--target-file=", 14) && !target_path) {
-            target_path = option + 14;
-        } else if (!abi::strncmp(option, "--import-library=", 17) && option[17] &&
-                   library_count < types::MAX_TARGET_IMPORTS) {
-            libraries[library_count++] = option + 17;
-        } else if (!abi::strncmp(option, "--wasm-export=", 14)) {
-            set_wasm_export(wasm_exports, &wasm_export_count, argv[arg] + 14, loc);
-        } else if (!emit_seen && !abi::strncmp(option, "--emit=", 7)) {
-            format = option + 7;
-            emit_seen = 1;
-        } else if (!coverage_map && !abi::strncmp(option, "--coverage-map=", 15) && option[15]) {
-            coverage_map = option + 15;
-        } else if (!abi::strcmp(option, "-o") && !out && arg + 1 < argc) {
-            out = argv[++arg];
-        } else if (*option != '-' && count < types::MAX_FUNCS) {
-            inputs[count++] = option;
-        } else {
-            abi::fail(loc, "unsupported or duplicate argument", option);
-        }
-    }
-    if (!count || !out)
-        abi::fail(loc, "usage",
-             "ccx --input=c|module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
-             "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
-             "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
     exe = !abi::strcmp(format, "exe");
-    if (library_count && !exe)
+    if (command->library_count && !exe)
         abi::fail(loc, "import libraries require executable output", 0);
     emit_ir = !abi::strcmp(format, "ir");
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
         abi::fail(loc, "unsupported output format", format);
-    input = inputs[0];
-    if (!mode)
-        mode = input_mode(input);
     source_mode = !abi::strcmp(mode, "c") || !abi::strcmp(mode, "module");
     if (coverage_map && (!exe || !source_mode))
         abi::fail(loc, "coverage requires C or module executable output", 0);
     if (coverage_map && abi::path_alias(coverage_map, out))
         abi::fail(loc, "coverage map path matches executable output", out);
-    if (link.layout)
-        check_output(out, link.layout);
-    for (arg = 0; arg < (int)count; ++arg) {
-        check_output(out, inputs[arg]);
-        check_output(coverage_map, inputs[arg]);
+    if (command->link.layout)
+        check_output(out, command->link.layout);
+    for (arg = 0; arg < command->input_count; ++arg) {
+        check_output(out, command->inputs[arg]);
+        check_output(coverage_map, command->inputs[arg]);
     }
     if (!abi::strcmp(mode, "obj")) {
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
-        if (optimization != types::OPT_NONE)
+        if (command->optimization != types::OPT_NONE)
             abi::fail(loc, "optimization requires C, module or IR input", 0);
-        choose_target(target_id, target_path, out, 0, libraries, library_count, 1);
-        abi::wasm_output_check(&target, format, wasm_export_count, 0, loc);
-        bare = abi::check_elf_options(&link, &target, exe, 0, loc);
+        choose_target(command->target_id, command->target_path, out, 0, command->libraries, command->library_count, 1);
+        abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
+        bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
         if (target.format == types::OBJECT_WASM)
-            link_wasm_files(out, inputs, count, wasm_exports, wasm_export_count);
+            link_wasm_files(out, command->inputs, command->input_count, command->wasm_exports, command->wasm_export_count);
         else
-            abi::object_link_files(out, &target, &module, &code, inputs, count, bare ? &link : 0);
+            abi::object_link_files(out, &target, &module, &code, command->inputs, command->input_count, bare ? &command->link : 0);
         abi::ir_free_module(&module);
         abi::code_reset(&code);
         return 0;
     }
-    if ((abi::strcmp(mode, "ir") && !source_mode) || count != 1)
+    if ((abi::strcmp(mode, "ir") && !source_mode) || command->input_count != 1)
         abi::fail(loc, "compilation takes exactly one C, module or IR file", mode);
     if (source_mode) {
-        choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map,
-                      libraries, library_count, exe);
-        abi::wasm_output_check(&target, format, wasm_export_count, !abi::strcmp(mode, "module"), loc);
+        const char *id = !command->target_id && !command->target_path ? "riscv64-linux-lp64" : command->target_id;
+        choose_target(id, command->target_path, out, coverage_map, command->libraries, command->library_count, exe);
+        abi::wasm_output_check(&target, format, command->wasm_export_count, !abi::strcmp(mode, "module"), loc);
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
-        bare = abi::check_elf_options(&link, &target, exe, coverage_map != 0, loc);
+        bare = abi::check_elf_options(&command->link, &target, exe, coverage_map != 0, loc);
         c_source.text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
         if (!abi::strcmp(mode, "module")) {
             abi::module_parse_single(input, c_source.text, &target, &module, coverage_map ? &coverage : 0,
-                                     wasm_exports, wasm_export_count);
+                                     command->wasm_exports, command->wasm_export_count);
         } else {
             abi::c_parser_init(&p, input, &c_source);
             abi::c_parse_covered(&module, &target, &p, coverage_map ? &coverage : 0);
@@ -398,16 +188,16 @@ int main(int argc, char **argv)
         abi::parser_init(&p, input, source);
         abi::ir_parse(&module, &p);
         abi::host_resize(source, 0);
-        if (target_id && abi::strcmp(module.target, target_id))
-            abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", target_id);
-        choose_target(module.target, target_path, out, 0, libraries, library_count, exe);
-        abi::wasm_output_check(&target, format, wasm_export_count, 0, loc);
-        bare = abi::check_elf_options(&link, &target, exe, 0, loc);
+        if (command->target_id && abi::strcmp(module.target, command->target_id))
+            abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", command->target_id);
+        choose_target(module.target, command->target_path, out, 0, command->libraries, command->library_count, exe);
+        abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
+        bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);
     }
-    abi::ir_prepare(&module, &target, optimization);
+    abi::ir_prepare(&module, &target, command->optimization);
 
     if (exe && !bare && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))
@@ -419,7 +209,7 @@ int main(int argc, char **argv)
         abi::ir_write(out, &module);
     } else if (target.format == types::OBJECT_WASM) {
         if (exe) {
-            abi::wasm_write(out, &target, &module, wasm_exports, wasm_export_count);
+            abi::wasm_write(out, &target, &module, command->wasm_exports, command->wasm_export_count);
         } else {
             types::size_t size;
             unsigned char *image = abi::wasm_object_image(&module, &size);
@@ -433,7 +223,7 @@ int main(int argc, char **argv)
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
         abi::code_reset(&code);
         abi::ir_free_module(&module);
-        abi::object_link_images(out, &target, &module, &code, &object, 1, bare ? &link : 0);
+        abi::object_link_images(out, &target, &module, &code, &object, 1, bare ? &command->link : 0);
         abi::host_resize(object.bytes, 0);
     } else {
         abi::compile(&code, &module, &target, exe, !abi::strcmp(format, "obj"));
@@ -446,4 +236,30 @@ int main(int argc, char **argv)
     abi::code_reset(&code);
     abi::host_resize(c_source.text, 0);
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *path = 0;
+    switch (cli::ccx_cli_command(argc, argv, &path)) {
+    case cli::VERSION: {
+        const char *version = abi::ccx_version();
+        abi::host_test_message("ccx ", 4);
+        abi::host_test_message(version, abi::strlen(version));
+        abi::host_test_message("\n", 1);
+        return 0;
+    }
+    case cli::TEST:
+        return run_test_command(argc, argv);
+    case cli::BUILD:
+        return run_build_command(argc, argv);
+    case cli::TARGET_CHECK:
+        choose_target(0, path, 0, 0, 0, 0, 1);
+        return 0;
+    default: {
+        struct cli::CompileCommand command;
+        cli::ccx_cli_read_compile(argc, argv, &command);
+        return run_compile_command(&command);
+    }
+    }
 }

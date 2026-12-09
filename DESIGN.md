@@ -216,6 +216,12 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 | `aarch64-macos-lp64` | `29b8dbedd3226d9b2043e4e4e7f2e89cf7ea7167e1fa5265972d11bb06e30fde` | `abfbcb10167f00616433620c4c4a19808373e2887427fb37fa4d669b9000f118` | `0589d4a8c9ff22ca076bc0a06fe8150292331a5fe9214448d6bfeeb16bf8a4f8` |
 | `x86-64-macos-lp64` | `76eb638b7df2b229dc6c9e2690e39e647ac12256d1c4402722f9dac005ba438c` | `9aa94a29d301621fd01a954f421958d7f4c3a7da7ec64f6d4d2470812806c45e` | `00c0493b6b853bf69be23d483a68effa3ecc6f01c433f0f508b4cdb3b8f19e71` |
 
+命令行解析拆分后，编译器自举所用 C 类型数超过 1024。用只修改 `C_TYPES` 为 1536 的 `9c9abd0bc3194d33acf01dd33118baaa255c41f3` 源码按上面的第一条命令生成过渡种子，再用迁移后的源码执行其余命令。过渡源码 `src/c.ccx` 的 SHA-256 为 `729b59092d7ac646ba588927fda9d8a897d9af38c2dc1a829959cec2ef2fccdc`。
+
+| 目标 | 旧种子 SHA-256 | 过渡种子 SHA-256 | Stage 1、2、3 的共同 SHA-256 |
+| --- | --- | --- | --- |
+| `aarch64-macos-lp64` | `caa1a6a21d4d09d86786c9e4c6fc3deddc966d59f1e159ba9a5ab542a5f3ee67` | `49746d241c9b0016bf442d104e3ab0093129695d778d59a6a644712e9872b509` | `09e57faa6a743bc6308339677c1e5a353f4f0ddc5c4dd93c3fe8a854a95e0663` |
+
 静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各翻译单元。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
 
 | 阶段 | 操作 |
@@ -232,6 +238,16 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 `ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]` 读取构建清单，在进程内编译源码并链接内存中的对象。`target` 指定目标描述，`output` 指定默认输出。`-o` 和 `--target-file` 分别覆盖这两项。使用 `source` 可登记无预处理指令的 C 翻译单元。空行与以 `#` 开头的行被忽略，路径相对于运行目录。默认清单用 `module` 登记所有自举源码，用 `entry ccx.main` 指定编译器入口，并用 `link` 列出 C ABI 函数的实现模块。该清单默认构建 RV64 Linux，也可覆写为 AArch64 或 x86-64 Linux。macOS 使用单独的清单。[自举清单](bootstrap.ccx)
 
 命令行与 `ccx build` 的每个输出先写入同一目录下的临时文件，设置最终权限后改名替换目标路径。可执行文件的权限为 0755，其他输出为 0666 去掉当前 umask，模块缓存记录为 0600。创建、写入、设权或改名失败时删除临时文件，原有输出保持不变。替换后的产物是新文件，macOS 按文件缓存代码签名，因此运行过的旧可执行文件不会让新产物在启动时被系统终止。目标路径是符号链接时替换链接本身，`/dev/` 下的设备路径（例如 `/dev/null`）直接写入。
+
+`runtime.args` 根据应用提供的表逐个读取 `argv`，无需分配内存。常规模式接受 `-vq` 短开关组合、`-farchive`、`-f archive`、`--file=archive` 和 `--file archive`。`-` 是普通操作数，`--` 结束选项解析。结果包含原始参数、选项编号和值。应用可用同一个编号定义长短别名，并决定哪些选项可重复、如何处理未知选项和缺失值。CCX 由 `ccx.cli` 选择子命令、检查选项并生成驱动参数。它使用字面匹配模式保留 `--target=ID`、`-O1` 和 `-o OUTPUT` 的现有形式。[通用接口](runtime/args_api.ccx) · [CCX 参数规则](src/cli.ccx)
+
+其他应用可在自己的构建清单中登记下面的模块，然后用 `import runtime.args as args;` 配置选项表。归档工具的原生用例提供了短选项组、长短别名及 `--` 的用法。每个解析器实例单独保存读取位置，可在同一进程中解析多组参数。[完整用例](tests/native/support/args.ccx)
+
+```text
+module runtime.args runtime/args_api.ccx
+module runtime.args_impl runtime/args.ccx
+link runtime.args_impl
+```
 
 写入任何输出之前，驱动比较各输出路径与输入及其他输出。单文件命令的输入包括源文件、对象文件、目标描述和库导入清单，构建命令还检查构建清单及其登记的全部模块与 C 源码。`--emit=host-c` 生成的 `.deps.h` 也计为输出。比较使用词法规范化后的路径，忽略 `.` 段和重复的 `/`，并按字面折叠 `名称/..`。运行时不读取设备号和 inode，经符号链接、硬链接、绝对与相对写法或大小写不敏感文件系统指向同一文件的路径不会被识别。
 
