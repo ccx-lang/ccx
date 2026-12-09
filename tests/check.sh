@@ -295,11 +295,12 @@ reject_layout 'return handle.secret->value;' 'incomplete structure type: ccx.mod
 cmp "$tmp/aggregate_views" "$tmp/aggregate_views_from_ir"
 reject_view()
 {
-    printf 'struct S { int v; };\nvoid f(int k, struct S a, struct S b) {\n    %s\n}\n' "$1" > "$tmp/bad_view.c"
-    if "$ccx" --emit=obj "$tmp/bad_view.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    printf 'module t.bad_view;\nstruct S { int v; };\nvoid f(int k, struct S a, struct S b) {\n    %s\n}\n' "$1" \
+        > "$tmp/bad_view.ccx"
+    if "$ccx" --emit=obj "$tmp/bad_view.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi
-    grep -q "bad_view.c:3:.*$2" "$tmp/error"
+    grep -q "bad_view.ccx:4:.*$2" "$tmp/error"
     test ! -e "$tmp/rejected"
 }
 reject_view '(k ? a : b).v = 1;' 'assignment requires a modifiable lvalue'
@@ -319,26 +320,26 @@ repeat()
 nesting()
 {
     {
-        printf 'static int id(int v) { return v; }\n'
+        printf 'module t.nesting;\nextern "C" int id(int v) { return v; }\n'
         printf 'int main(void) { int x = 1;\n%s' "$1"
         repeat "$2" "$3"
         printf '%s' "$4"
         repeat "$5" "$3"
         printf '%s\n}\n' "$6"
-    } > "$tmp/nesting.c"
+    } > "$tmp/nesting.ccx"
 }
 accept_nesting()
 {
     nesting "$@"
-    "$ccx" --emit=obj "$tmp/nesting.c" -o "$tmp/nesting.o"
+    "$ccx" --emit=obj "$tmp/nesting.ccx" -o "$tmp/nesting.o"
 }
 reject_nesting()
 {
     nesting "$@"
-    if "$ccx" --emit=obj "$tmp/nesting.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    if "$ccx" --emit=obj "$tmp/nesting.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi
-    grep -q "nesting.c:3:[0-9]*: $7 nesting limit reached" "$tmp/error"
+    grep -q "nesting.ccx:4:[0-9]*: $7 nesting limit reached" "$tmp/error"
     test ! -e "$tmp/rejected"
 }
 accept_nesting 'return ' '(' 127 1 ')' ';'
@@ -361,16 +362,16 @@ accept_nesting 'switch (x) { case ' '1 ? 1 : ' 63 1 '' ': return 0; } return 1;'
 reject_nesting 'switch (x) { case ' '1 ? 1 : ' 64 1 '' ': return 0; } return 1;' 'constant expression'
 reject_nesting 'switch (x) { case ' '0 ? ' 64 1 ' : 1' ': return 0; } return 1;' 'constant expression'
 {
-    printf 'typedef int A0[1];\n'
+    printf 'module t.nested_initializer;\ntypedef int A0[1];\n'
     awk 'BEGIN { for (i = 1; i < 254; i++) printf "typedef A%d A%d[1];\n", i - 1, i }'
     printf 'int main(void) { A253 x = %s1%s; return 0; }\n' "$(repeat '{' 254)" "$(repeat '}' 254)"
-} > "$tmp/nested_initializer.c"
-if "$ccx" --emit=obj "$tmp/nested_initializer.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+} > "$tmp/nested_initializer.ccx"
+if "$ccx" --emit=obj "$tmp/nested_initializer.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q 'nested_initializer.c:255:.*expression nesting limit reached' "$tmp/error"
-sed 's/A253 x/A252 x/; s/{1}/1/' "$tmp/nested_initializer.c" > "$tmp/accepted_initializer.c"
-"$ccx" --emit=obj "$tmp/accepted_initializer.c" -o "$tmp/accepted_initializer.o"
+grep -q 'nested_initializer.ccx:256:.*expression nesting limit reached' "$tmp/error"
+sed 's/A253 x/A252 x/; s/{1}/1/' "$tmp/nested_initializer.ccx" > "$tmp/accepted_initializer.ccx"
+"$ccx" --emit=obj "$tmp/accepted_initializer.ccx" -o "$tmp/accepted_initializer.o"
 
 # The common interface reaches the entry through two independently built modules.
 cat > "$tmp/cache_common.ccx" <<'MODULE'
@@ -566,8 +567,8 @@ done
 # A synthetic ISA uses the same compiler with a standalone descriptor.
 test_isa=tests/targets/test-isa.target
 "$ccx" target check "$test_isa"
-printf 'int answer(void) { return 42; }\n' > "$tmp/test_isa.c"
-"$ccx" --target-file="$test_isa" --emit=bin "$tmp/test_isa.c" -o "$tmp/test_isa_c.bin"
+printf 'module t.test_isa;\nextern "C" int answer(void) { return 42; }\n' > "$tmp/test_isa.ccx"
+"$ccx" --target-file="$test_isa" --emit=bin "$tmp/test_isa.ccx" -o "$tmp/test_isa_c.bin"
 bytes=$(od -An -tx1 -v "$tmp/test_isa_c.bin" | tr -d '[:space:]')
 test "$bytes" = 10032a0001
 cat > "$tmp/test_isa.ir" <<'IR'
@@ -620,11 +621,11 @@ sed -e 's/^reloc.call .*/reloc.call 19; reloc.call.short 17;/' \
     -e 's/^rule call .*/rule call { auipc (1, $0); jalr (1, 1, $1); }/' \
     "$tmp/short.target" > "$tmp/paired.target"
 printf 'rule call.short jal (1, $0);\nrule jump.long { auipc (5, $0); jalr (0, 5, $1); }\n' >> "$tmp/paired.target"
-printf 'int answer(void); int main(void) { return answer(); }\n' > "$tmp/call_main.c"
-printf 'int answer(void) { return 42; }\n' > "$tmp/call_answer.c"
-"$ccx" --target-file="$tmp/short.target" --emit=obj "$tmp/call_main.c" -o "$tmp/short_call.o"
-"$ccx" --target-file="$tmp/paired.target" --emit=obj "$tmp/call_main.c" -o "$tmp/paired_call.o"
-"$ccx" --target-file="$tmp/paired.target" --emit=obj "$tmp/call_answer.c" -o "$tmp/call_answer.o"
+printf 'module t.call_main;\nextern "C" int answer(void);\nint main(void) { return answer(); }\n' > "$tmp/call_main.ccx"
+printf 'module t.call_answer;\nextern "C" int answer(void) { return 42; }\n' > "$tmp/call_answer.ccx"
+"$ccx" --target-file="$tmp/short.target" --emit=obj "$tmp/call_main.ccx" -o "$tmp/short_call.o"
+"$ccx" --target-file="$tmp/paired.target" --emit=obj "$tmp/call_main.ccx" -o "$tmp/paired_call.o"
+"$ccx" --target-file="$tmp/paired.target" --emit=obj "$tmp/call_answer.ccx" -o "$tmp/call_answer.o"
 "$ccx" --target-file="$tmp/paired.target" --emit=exe "$tmp/short_call.o" "$tmp/call_answer.o" -o "$tmp/legacy_call_linked"
 "$ccx" --target-file="$tmp/paired.target" --emit=exe "$tmp/paired_call.o" "$tmp/call_answer.o" -o "$tmp/paired_call_linked"
 
@@ -780,31 +781,36 @@ fi
 grep -q "too many function arguments" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-cat > "$tmp/broken.c" <<'C'
+cat > "$tmp/broken.ccx" <<'C'
+module t.broken;
 // Missing member semicolon.
 struct Broken { int x };
 C
-if "$ccx" --emit=obj "$tmp/broken.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --emit=obj "$tmp/broken.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q "broken.c:2:.*expected token" "$tmp/error"
+grep -q "broken.ccx:3:.*expected token" "$tmp/error"
 
 cat > "$tmp/globals.decl" <<'C'
 struct State {
     long first;
     int count;
 };
-extern struct State state;
-extern int counter;
-extern const long adjustment;
+extern "C" struct State state;
+extern "C" int counter;
+extern "C" const long adjustment;
 C
-cat "$tmp/globals.decl" - > "$tmp/globals.c" <<'C'
-struct State state;
-int counter;
-int counter = 6;
-const long adjustment = 16L;
+{ printf 'module t.globals;\n'; cat "$tmp/globals.decl" -; } > "$tmp/globals.ccx" <<'C'
+extern "C" int counter = 6;
+extern "C" const long adjustment = 16L;
 C
-cat "$tmp/globals.decl" - > "$tmp/global_user.c" <<'C'
+# Text IR supplies the C-linkage BSS definition required by the separately compiled caller.
+cat > "$tmp/global_state.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+global @state bss 16, 8;
+IR
+{ printf 'module t.global_user;\n'; cat "$tmp/globals.decl" -; } > "$tmp/global_user.ccx" <<'C'
 int main(void) {
     if (state.first || state.count) {
         return 1;
@@ -815,9 +821,11 @@ int main(void) {
     return state.count;
 }
 C
-"$ccx" --emit=obj "$tmp/globals.c" -o "$tmp/globals.o"
-"$ccx" --emit=obj "$tmp/global_user.c" -o "$tmp/global_user.o"
-"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/global_user.o" "$tmp/globals.o" -o "$tmp/global_linked"
+"$ccx" --emit=obj "$tmp/globals.ccx" -o "$tmp/globals.o"
+"$ccx" --emit=obj "$tmp/global_state.ir" -o "$tmp/global_state.o"
+"$ccx" --emit=obj "$tmp/global_user.ccx" -o "$tmp/global_user.o"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/global_user.o" "$tmp/globals.o" "$tmp/global_state.o" \
+    -o "$tmp/global_linked"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/global_user.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -827,21 +835,27 @@ cp "$tmp/global_user.o" "$tmp/bad_pair.o"
 section_table=$(od -An -tu8 -j 40 -N 8 "$tmp/bad_pair.o")
 relocations=$(od -An -tu8 -j "$((section_table + 8 * 64 + 24))" -N 8 "$tmp/bad_pair.o")
 printf '\000' | dd of="$tmp/bad_pair.o" bs=1 seek="$((relocations + 24 + 8))" conv=notrunc 2>/dev/null
-if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/bad_pair.o" "$tmp/globals.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/bad_pair.o" "$tmp/globals.o" "$tmp/global_state.o" \
+        -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "malformed ELF address relocation pair" "$tmp/error"
 test ! -e "$tmp/rejected"
-sed '/^int main(void)/,$!d' "$tmp/global_user.c" | cat "$tmp/globals.c" - > "$tmp/global_all.c"
-"$ccx" --emit=exe "$tmp/global_all.c" -o "$tmp/global_direct"
-"$ccx" --emit=ir "$tmp/global_all.c" -o "$tmp/global_all.ir"
+{
+    sed 's/^extern "C" struct State state;$/static struct State state;/' "$tmp/globals.ccx"
+    sed '/^int main(void)/,$!d' "$tmp/global_user.ccx"
+} > "$tmp/global_all.ccx"
+"$ccx" --emit=exe "$tmp/global_all.ccx" -o "$tmp/global_direct"
+"$ccx" --emit=ir "$tmp/global_all.ccx" -o "$tmp/global_all.ir"
+grep -Fq 'local global @ccx.module.t.globals.state bss 16, 8;' "$tmp/global_all.ir"
 "$ccx" --emit=exe "$tmp/global_all.ir" -o "$tmp/global_from_ir"
 cmp "$tmp/global_direct" "$tmp/global_from_ir"
 
-cat > "$tmp/increment.c" <<'C'
-int increment(int n) { return n + 2; }
+cat > "$tmp/increment.ccx" <<'C'
+module t.increment;
+extern "C" int increment(int n) { return n + 2; }
 C
-"$ccx" --emit=obj "$tmp/increment.c" -o "$tmp/increment.o"
+"$ccx" --emit=obj "$tmp/increment.ccx" -o "$tmp/increment.o"
 "$ccx" --emit=obj tests/callbacks.ccx -o "$tmp/callbacks.o"
 "$ccx" --emit=ir tests/callbacks.ccx -o "$tmp/callbacks.ir"
 grep -q 'icall void' "$tmp/callbacks.ir"
@@ -849,11 +863,12 @@ grep -q 'icall i32' "$tmp/callbacks.ir"
 "$ccx" --emit=obj "$tmp/callbacks.ir" -o "$tmp/callbacks_from_ir.o"
 cmp "$tmp/callbacks.o" "$tmp/callbacks_from_ir.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/callbacks"
-cat > "$tmp/callback_mismatch.c" <<'C'
-extern int call9(int (*callback)(long, int, int, int, int, int, int, int, int));
-int incompatible(void) { return call9(0); }
+cat > "$tmp/callback_mismatch.ccx" <<'C'
+module t.callback_mismatch;
+extern "C" int call9(int (*callback)(long, int, int, int, int, int, int, int, int));
+extern "C" int incompatible(void) { return call9(0); }
 C
-"$ccx" --emit=obj "$tmp/callback_mismatch.c" -o "$tmp/callback_mismatch.o"
+"$ccx" --emit=obj "$tmp/callback_mismatch.ccx" -o "$tmp/callback_mismatch.o"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" "$tmp/callback_mismatch.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -881,55 +896,66 @@ fi
 grep -q "SSA value has wrong type: not_pointer" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-cat > "$tmp/static_left.c" <<'C'
+# Independently compiled files share a module name so their local symbols really collide.
+cat > "$tmp/static_left.ccx" <<'C'
+module t.static_unit;
 static int counter = 20;
 extern int counter;
 static int next(void);
 int next(void) { counter += 1; return counter; }
 static int unused(void);
-int left(void) {
+extern "C" int left(void) {
     int (*callback)(void) = &next;
     return callback();
 }
 C
-cat > "$tmp/static_right.c" <<'C'
-static int counter = 20;
+cat > "$tmp/static_right.ccx" <<'C'
+module t.static_unit;
+int counter = 20;
 static int next(void) { counter += 1; return counter; }
-int right(void) { return next(); }
+extern "C" int right(void) { return next(); }
 C
-cat > "$tmp/static_main.c" <<'C'
-extern int left(void);
-extern int right(void);
-int next(void) { return 0; }
+cat > "$tmp/static_main.ccx" <<'C'
+module t.static_unit;
+extern "C" int left(void);
+extern "C" int right(void);
+export int next(void) { return 0; }
 int main(void) { return left() + right() + next(); }
 C
-"$ccx" --emit=obj "$tmp/static_left.c" -o "$tmp/static_left.o"
-"$ccx" --emit=obj "$tmp/static_right.c" -o "$tmp/static_right.o"
-"$ccx" --emit=obj "$tmp/static_main.c" -o "$tmp/static_main.o"
-"$ccx" --emit=ir "$tmp/static_left.c" -o "$tmp/static_left.ir"
-grep -q '^local func @next(' "$tmp/static_left.ir"
-grep -q '^local global @counter ' "$tmp/static_left.ir"
+"$ccx" --emit=obj "$tmp/static_left.ccx" -o "$tmp/static_left.o"
+"$ccx" --emit=obj "$tmp/static_right.ccx" -o "$tmp/static_right.o"
+"$ccx" --emit=obj "$tmp/static_main.ccx" -o "$tmp/static_main.o"
+"$ccx" --emit=ir "$tmp/static_left.ccx" -o "$tmp/static_left.ir"
+"$ccx" --emit=ir "$tmp/static_right.ccx" -o "$tmp/static_right.ir"
+"$ccx" --emit=ir "$tmp/static_main.ccx" -o "$tmp/static_main.ir"
+for side in left right; do
+    grep -q '^local func @ccx\.module\.t\.static_unit\.next(' "$tmp/static_$side.ir"
+    grep -q '^local global @ccx\.module\.t\.static_unit\.counter ' "$tmp/static_$side.ir"
+done
+grep -q '^func @ccx\.module\.t\.static_unit\.next(' "$tmp/static_main.ir"
 "$ccx" --emit=obj "$tmp/static_left.ir" -o "$tmp/static_left_from_ir.o"
 cmp "$tmp/static_left.o" "$tmp/static_left_from_ir.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/static_left.o" "$tmp/static_main.o" "$tmp/static_right.o" -o "$tmp/static_linked"
-cat > "$tmp/external_counter.c" <<'C'
-extern int counter;
+cat > "$tmp/external_counter.ccx" <<'C'
+module t.static_unit;
+export extern int counter;
 int main(void) { return counter; }
 C
-"$ccx" --emit=obj "$tmp/external_counter.c" -o "$tmp/external_counter.o"
+"$ccx" --emit=obj "$tmp/external_counter.ccx" -o "$tmp/external_counter.o"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/static_left.o" "$tmp/external_counter.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q "undefined linked symbol: counter" "$tmp/error"
+grep -Fq 'undefined linked symbol: ccx.module.t.static_unit.counter' "$tmp/error"
 test ! -e "$tmp/rejected"
-cat > "$tmp/undefined_static.c" <<'C'
+cat > "$tmp/undefined_static.ccx" <<'C'
+module t.undefined_static;
 static int missing(void);
 int main(void) { return missing(); }
 C
-if "$ccx" --emit=obj "$tmp/undefined_static.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --emit=obj "$tmp/undefined_static.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q "undefined internal symbol: missing" "$tmp/error"
+grep -q 'undefined internal symbol: ccx.module.t.undefined_static.missing' "$tmp/error"
 test ! -e "$tmp/rejected"
 
 "$ccx" --emit=ir tests/lp64.ccx -o "$tmp/lp64.ir"
@@ -944,13 +970,14 @@ if "$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/lp64.ir" -o "
     exit 1
 fi
 grep -q "IR data layout does not match target" "$tmp/error"
-cat > "$tmp/signed_char.c" <<'C'
+cat > "$tmp/signed_char.ccx" <<'C'
+module t.signed_char;
 int main(void) {
     char byte = 255;
     return byte + 43;
 }
 C
-"$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/signed_char.c" -o "$tmp/signed_char"
+"$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/signed_char.ccx" -o "$tmp/signed_char"
 
 for directive in '#include "unused.h"' '#define VALUE 42' '#if 1'; do
     printf '%s\n' "$directive" > "$tmp/legacy_directive.c"
@@ -974,20 +1001,20 @@ cmp "$tmp/arrays" "$tmp/arrays_from_ir"
 # A string initializer stores its bytes and clears the tail in bounded loops, so the operation
 # count stays fixed as the array and the string grow.
 {
-    printf 'int main(void) {\n    char text[30000] = "%s";\n' "$(repeat 'abcdefghij' 300)"
+    printf 'module t.long_string;\nint main(void) {\n    char text[30000] = "%s";\n' "$(repeat 'abcdefghij' 300)"
     printf '    char empty[30000] = "";\n'
     printf '    return text[2999] == 106 && !text[3000] && !text[29999] && !empty[29999] ? 42 : 1;\n}\n'
-} > "$tmp/long_string.c"
-"$ccx" --emit=ir "$tmp/long_string.c" -o "$tmp/long_string.ir"
+} > "$tmp/long_string.ccx"
+"$ccx" --emit=ir "$tmp/long_string.ccx" -o "$tmp/long_string.ir"
 test "$(grep -c '^  ' "$tmp/long_string.ir")" -lt 64
-"$ccx" --emit=exe "$tmp/long_string.c" -o "$tmp/long_string"
-printf 'char bad[1] = "long";\n' > "$tmp/bad_string_array.c"
-if "$ccx" --emit=obj "$tmp/bad_string_array.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+"$ccx" --emit=exe "$tmp/long_string.ccx" -o "$tmp/long_string"
+printf 'module t.bad_string_array;\nchar bad[1] = "long";\n' > "$tmp/bad_string_array.ccx"
+if "$ccx" --emit=obj "$tmp/bad_string_array.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'string initializer exceeds array bound' "$tmp/error"
-printf 'int bad[] = { sizeof bad };\n' > "$tmp/incomplete_array.c"
-if "$ccx" --emit=obj "$tmp/incomplete_array.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.incomplete_array;\nint bad[] = { sizeof bad };\n' > "$tmp/incomplete_array.ccx"
+if "$ccx" --emit=obj "$tmp/incomplete_array.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'incomplete array or object size exceeds limit' "$tmp/error"
@@ -1002,14 +1029,14 @@ grep -q 'load i16u' "$tmp/integer_widths.ir"
 "$ccx" --emit=exe tests/layout_c11.ccx -o "$tmp/layout_c11"
 "$ccx" --emit=ir tests/unions.ccx -o "$tmp/unions.ir"
 "$ccx" --emit=exe "$tmp/unions.ir" -o "$tmp/unions"
-printf 'union Clash { int n; }; struct Clash value;\n' > "$tmp/bad_union.c"
-if "$ccx" --emit=obj "$tmp/bad_union.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_union;\nunion Clash { int n; }; struct Clash value;\n' > "$tmp/bad_union.ccx"
+if "$ccx" --emit=obj "$tmp/bad_union.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q 'tag already names a different record kind: Clash' "$tmp/error"
+grep -q 'tag already names a different record kind: ccx.module.t.bad_union.Clash' "$tmp/error"
 test ! -e "$tmp/rejected"
-printf '_Static_assert(0, "broken layout");\n' > "$tmp/bad_static_assert.c"
-if "$ccx" --emit=obj "$tmp/bad_static_assert.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_static_assert;\n_Static_assert(0, "broken layout");\n' > "$tmp/bad_static_assert.ccx"
+if "$ccx" --emit=obj "$tmp/bad_static_assert.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'static assertion failed: broken layout' "$tmp/error"
@@ -1040,13 +1067,13 @@ if "$ccx" --emit=exe "$tmp/unaligned_volatile.ir" -o "$tmp/rejected" 2>"$tmp/err
 fi
 grep -q 'target cannot encode an unaligned volatile access: riscv64-linux-lp64' "$tmp/error"
 test ! -e "$tmp/rejected"
-printf 'void bad(volatile int *p) { int *q = p; }\n' > "$tmp/bad_volatile.c"
-if "$ccx" --emit=obj "$tmp/bad_volatile.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_volatile;\nvoid bad(volatile int *p) { int *q = p; }\n' > "$tmp/bad_volatile.ccx"
+if "$ccx" --emit=obj "$tmp/bad_volatile.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'discarded volatile qualifier' "$tmp/error"
-printf 'void bad(volatile const int *p) { *p = 2; }\n' > "$tmp/bad_volatile.c"
-if "$ccx" --emit=obj "$tmp/bad_volatile.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_volatile;\nvoid bad(volatile const int *p) { *p = 2; }\n' > "$tmp/bad_volatile.ccx"
+if "$ccx" --emit=obj "$tmp/bad_volatile.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'assignment requires a modifiable lvalue' "$tmp/error"
@@ -1054,61 +1081,64 @@ test ! -e "$tmp/rejected"
 
 "$ccx" --emit=ir tests/goto.ccx -o "$tmp/goto.ir"
 "$ccx" --emit=exe "$tmp/goto.ir" -o "$tmp/goto"
-printf 'void bad(void) { goto missing; }\n' > "$tmp/bad_goto.c"
-if "$ccx" --emit=obj "$tmp/bad_goto.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_goto;\nvoid bad(void) { goto missing; }\n' > "$tmp/bad_goto.ccx"
+if "$ccx" --emit=obj "$tmp/bad_goto.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'undefined C label: missing' "$tmp/error"
-printf 'void bad(void) { there: ; there: ; }\n' > "$tmp/bad_goto.c"
-if "$ccx" --emit=obj "$tmp/bad_goto.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_goto;\nvoid bad(void) { there: ; there: ; }\n' > "$tmp/bad_goto.ccx"
+if "$ccx" --emit=obj "$tmp/bad_goto.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'duplicate C label: there' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-cat > "$tmp/duplicate_cases.c" <<'C'
+cat > "$tmp/duplicate_cases.ccx" <<'C'
+module t.duplicate_cases;
 int bad(unsigned n) { switch (n) { case -1: return 0; case 0xffffffffU: return 1; } return 2; }
 C
-if "$ccx" --emit=obj "$tmp/duplicate_cases.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --emit=obj "$tmp/duplicate_cases.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "duplicate case value" "$tmp/error"
-cat > "$tmp/duplicate_defaults.c" <<'C'
+cat > "$tmp/duplicate_defaults.ccx" <<'C'
+module t.duplicate_defaults;
 int bad(int n) { switch (n) { default: return 0; default: return 1; } }
 C
-if "$ccx" --emit=obj "$tmp/duplicate_defaults.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --emit=obj "$tmp/duplicate_defaults.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "duplicate default label" "$tmp/error"
-printf 'int bad(void) { case 0: return 0; }\n' > "$tmp/missing_switch.c"
-if "$ccx" --emit=obj "$tmp/missing_switch.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.missing_switch;\nint bad(void) { case 0: return 0; }\n' > "$tmp/missing_switch.ccx"
+if "$ccx" --emit=obj "$tmp/missing_switch.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "case or default label outside a switch" "$tmp/error"
-printf 'int bad(int *ptr) { switch (ptr) { default: return 0; } }\n' > "$tmp/bad_switch_type.c"
-if "$ccx" --emit=obj "$tmp/bad_switch_type.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_switch_type;\nint bad(int *ptr) { switch (ptr) { default: return 0; } }\n' > "$tmp/bad_switch_type.ccx"
+if "$ccx" --emit=obj "$tmp/bad_switch_type.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "switch requires an integer expression" "$tmp/error"
-cat > "$tmp/vla.c" <<'C'
+cat > "$tmp/vla.ccx" <<'C'
+module t.vla;
 int use(int n) { int array[n]; return array[0]; }
 C
-if "$ccx" --emit=obj "$tmp/vla.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --emit=obj "$tmp/vla.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "expected integer constant expression: n" "$tmp/error"
-printf 'int bad[12 / 0];\n' > "$tmp/bad_bound.c"
-if "$ccx" --emit=obj "$tmp/bad_bound.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_bound;\nint bad[12 / 0];\n' > "$tmp/bad_bound.ccx"
+if "$ccx" --emit=obj "$tmp/bad_bound.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "division by zero in constant expression" "$tmp/error"
-printf 'enum Bad { Overflow = 2147483647 + 1 };\n' > "$tmp/overflow.c"
-if "$ccx" --emit=obj "$tmp/overflow.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.overflow;\nenum Bad { Overflow = 2147483647 + 1 };\n' > "$tmp/overflow.ccx"
+if "$ccx" --emit=obj "$tmp/overflow.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "signed overflow in constant expression" "$tmp/error"
-printf 'enum Bad { TooLarge = 4294967295U };\n' > "$tmp/large_enum.c"
-if "$ccx" --emit=obj "$tmp/large_enum.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.large_enum;\nenum Bad { TooLarge = 4294967295U };\n' > "$tmp/large_enum.ccx"
+if "$ccx" --emit=obj "$tmp/large_enum.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "enumerator is outside the range of int" "$tmp/error"
@@ -1117,14 +1147,14 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=ir tests/constant_expressions.ccx -o "$tmp/constant_expressions.ir"
 "$ccx" --emit=exe tests/constant_expressions.ccx -o "$tmp/constant_expressions"
 "$ccx" --emit=exe "$tmp/constant_expressions.ir" -o "$tmp/constant_expressions_from_ir"
-# Arguments: one line of C, then the column and message of the expected diagnostic.
+# Arguments: one line of the module, then the column and message of the expected diagnostic.
 reject_constant()
 {
-    printf '%s\n' "$1" > "$tmp/bad_constant.c"
-    if "$ccx" --emit=obj "$tmp/bad_constant.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+    printf 'module t.bad_constant;\n%s\n' "$1" > "$tmp/bad_constant.ccx"
+    if "$ccx" --emit=obj "$tmp/bad_constant.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi
-    grep -Fq "bad_constant.c:1:$2: $3" "$tmp/error"
+    grep -Fq "bad_constant.ccx:2:$2: $3" "$tmp/error"
     test ! -e "$tmp/rejected"
 }
 reject_constant 'int bad[(int *)0 == 0];' 9 'integer constant expression can only cast to an integer type'
@@ -1147,15 +1177,29 @@ grep -q 'local global @ccx.static.* bss' "$tmp/block_static.ir"
 grep -q 'local global @ccx.static.* rodata' "$tmp/block_static.ir"
 "$ccx" --emit=exe tests/block_static.ccx -o "$tmp/block_static"
 "$ccx" --emit=exe "$tmp/block_static.ir" -o "$tmp/block_static_from_ir"
-cat > "$tmp/bad_static.c" <<'C'
+cat > "$tmp/bad_static.ccx" <<'C'
+module t.bad_static;
 int f(void) { return 42; }
 int g(void) { static int value = f(); return value; }
 C
-if "$ccx" --emit=obj "$tmp/bad_static.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+if "$ccx" --emit=obj "$tmp/bad_static.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'expected integer constant expression' "$tmp/error"
 test ! -e "$tmp/rejected"
+
+# A tentative definition and a later initializer produce one private initialized object.
+cat > "$tmp/tentative.ccx" <<'CCX'
+module t.tentative;
+int counter;
+int counter = 6;
+int main(void) { return counter + 36; }
+CCX
+"$ccx" --emit=ir "$tmp/tentative.ccx" -o "$tmp/tentative.ir"
+test "$(grep '^local global @ccx\.module\.t\.tentative\.counter ' "$tmp/tentative.ir")" = \
+    'local global @ccx.module.t.tentative.counter data 4, 4 = {6};'
+sed 's/^int counter;$/int counter = 5;/' "$tmp/tentative.ccx" > "$tmp/duplicate_initializer.ccx"
+single_reject 'duplicate C global initializer: ccx.module.t.tentative.counter' "$tmp/duplicate_initializer.ccx"
 
 # A zero initializer keeps a writable object in initialized data, so a program whose uninitialized
 # objects fill BSS still links on every target.
@@ -1173,8 +1217,9 @@ for id in aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-l
     "$ccx" --target="$id" --emit=exe "$tmp/full_bss.ccx" -o "$tmp/full_bss-$id"
 done
 
-printf 'int counter = 41;\nint increment(int value) { return value + 1; }\n' > "$tmp/data_reloc_defs.c"
-"$ccx" --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/data_reloc_defs.o"
+printf 'module t.data_reloc_defs;\nextern "C" int counter = 41;\nextern "C" int increment(int value) { return value + 1; }\n' \
+    > "$tmp/data_reloc_defs.ccx"
+"$ccx" --emit=obj "$tmp/data_reloc_defs.ccx" -o "$tmp/data_reloc_defs.o"
 "$ccx" --emit=obj tests/data_relocations.ccx -o "$tmp/data_reloc.o"
 "$ccx" --emit=ir tests/data_relocations.ccx -o "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.address, 0, @counter;' "$tmp/data_reloc.ir"
@@ -1290,8 +1335,8 @@ grep -q '^  unreachable$' "$tmp/noreturn.ir"
 "$ccx" --emit=obj "$tmp/noreturn.ir" -o "$tmp/noreturn.o"
 "$ccx" --emit=obj "$tmp/stop.ir" -o "$tmp/stop.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/noreturn.o" "$tmp/stop.o" -o "$tmp/noreturn"
-printf '_Noreturn void stop(void) { return; }\n' > "$tmp/invalid_noreturn.c"
-if "$ccx" --emit=obj "$tmp/invalid_noreturn.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.invalid_noreturn;\n_Noreturn void stop(void) { return; }\n' > "$tmp/invalid_noreturn.ccx"
+if "$ccx" --emit=obj "$tmp/invalid_noreturn.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "_Noreturn function cannot return" "$tmp/error"
@@ -1375,7 +1420,8 @@ fi
 grep -q 'bad_build.ccx:2:1: unknown manifest directive: unknown' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-cat > "$tmp/main_args.c" <<'C'
+cat > "$tmp/main_args.ccx" <<'C'
+module t.main_args;
 int main(int argc, char **argv)
 {
     if (argc < 1 || !argv || !argv[0] || !argv[0][0] || argv[argc])
@@ -1385,12 +1431,12 @@ int main(int argc, char **argv)
     return 42;
 }
 C
-"$ccx" --emit=exe "$tmp/main_args.c" -o "$tmp/main_args"
-"$ccx" --emit=obj "$tmp/main_args.c" -o "$tmp/main_args.o"
+"$ccx" --emit=exe "$tmp/main_args.ccx" -o "$tmp/main_args"
+"$ccx" --emit=obj "$tmp/main_args.ccx" -o "$tmp/main_args.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/main_args.o" -o "$tmp/main_args_linked"
 
-printf 'int main(int argc) { return argc; }\n' > "$tmp/bad_main.c"
-if "$ccx" --emit=exe "$tmp/bad_main.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+printf 'module t.bad_main;\nint main(int argc) { return argc; }\n' > "$tmp/bad_main.ccx"
+if "$ccx" --emit=exe "$tmp/bad_main.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'executable entry requires main() or main(i32, ptr) returning i32' "$tmp/error"
@@ -1456,10 +1502,10 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe tests/volatile.ccx -o "$tmp/${arch}_volatile"
     "$ccx" --target="$profile" --emit=exe tests/goto.ccx -o "$tmp/${arch}_goto"
     "$ccx" --target="$profile" --emit=exe tests/aggregate_returns.ccx -o "$tmp/${arch}_aggregate"
-    "$ccx" --target="$profile" --emit=exe "$tmp/main_args.c" -o "$tmp/${arch}_main_args"
+    "$ccx" --target="$profile" --emit=exe "$tmp/main_args.ccx" -o "$tmp/${arch}_main_args"
     "$ccx" build "$tmp/build.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_manifest"
     "$ccx" --target="$profile" --emit=obj tests/data_relocations.ccx -o "$tmp/${arch}_reloc.o"
-    "$ccx" --target="$profile" --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/${arch}_reloc_defs.o"
+    "$ccx" --target="$profile" --emit=obj "$tmp/data_reloc_defs.ccx" -o "$tmp/${arch}_reloc_defs.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/${arch}_reloc.o" "$tmp/${arch}_reloc_defs.o" -o "$tmp/${arch}_linked"
 done
 

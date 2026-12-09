@@ -8,12 +8,13 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 # Copying a member or element computes the destination address before the source address,
 # whatever order the host compiler uses for function arguments. Six copies cover nested
 # members and an array element.
-cat > "$work/copy_order.c" <<'C'
+cat > "$work/copy_order.ccx" <<'C'
+module t.copy_order;
 struct Loc { const char *file; int line, column; };
 struct Export { char *name; char *symbol; struct Loc loc; int pair[2]; };
-void copy(struct Export *to, struct Export *from) { *to = *from; }
+extern "C" void copy(struct Export *to, struct Export *from) { *to = *from; }
 C
-"$ccx" --target=riscv64-linux-lp64 --emit=ir "$work/copy_order.c" -o "$work/copy_order.ir"
+"$ccx" --target=riscv64-linux-lp64 --emit=ir "$work/copy_order.ccx" -o "$work/copy_order.ir"
 awk '
 { line[NR] = $0 }
 END {
