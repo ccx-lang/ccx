@@ -24,10 +24,10 @@ reject()
     test ! -e "$tmp/rejected.exe"
 }
 
-printf 'int main(int count) { return count; }\n' > "$tmp/bad-main.c"
-reject 'PE entry must be int main(void)' "$tmp/bad-main.c"
-printf 'extern int absent(void); int main(void) { return absent(); }\n' > "$tmp/undefined.c"
-reject 'undefined COFF symbol: absent' "$tmp/undefined.c"
+printf 'module t.bad_main;\nint main(int count) { return count; }\n' > "$tmp/bad-main.ccx"
+reject 'PE entry must be int main(void)' "$tmp/bad-main.ccx"
+printf 'module t.undefined;\nextern "C" int absent(void);\nint main(void) { return absent(); }\n' > "$tmp/undefined.ccx"
+reject 'undefined COFF symbol: absent' "$tmp/undefined.ccx"
 "$ccx" --target="$profile" --emit=obj tests/pe.ccx -o "$tmp/imports.obj"
 reject 'undefined COFF symbol: IsWindow' "$tmp/imports.obj"
 "$ccx" --target="$profile" --emit=exe --import-library=tests/targets/user32.imports \

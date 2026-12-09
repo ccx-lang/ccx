@@ -123,6 +123,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
     directory.mkdir()
     log = directory / "compare.log"
     c_source = ROOT / "tests" / "struct_layout.c"
+    plain = directory / "plain.ccx"
     methods = directory / "with-method.ccx"
     impl = directory / "with-impl.ccx"
     source = c_source.read_text()
@@ -132,6 +133,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
     module_source = "module test.record_layout;\n\n" + source.replace("struct Record {", "export struct Record {")
     module_source = module_source.replace("\nconst unsigned int record_layout[]",
                                           "\nexport const unsigned int record_layout[]")
+    plain.write_text(module_source)
     caller = "\nexport int read(const struct Record *record) { return record->read_tag(); }\n"
     methods.write_text(module_source.replace(marker, "int read_tag(void) const;") +
                        "\nint Record::read_tag(void) const { return self->tag; }\n" + caller)
@@ -167,7 +169,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
         expected = read_values(reference, section)
         for name, compiler in compilers:
             variants = (
-                ("c", [compiler, target_option, "--emit=obj", c_source]),
+                ("module", [compiler, target_option, "--emit=obj", plain]),
                 ("method", [compiler, "build", manifest, target_option, "--emit=obj"]),
                 ("impl", [compiler, "build", impl_manifest, target_option, "--emit=obj"]),
             )
@@ -572,11 +574,11 @@ def verify_native_regions(compiler, directory, runner, env):
     command([*args[:2], malformed, args[-1]], log, expected=2)
     if "invalid source range for coverage site" not in log.read_text():
         raise GateError(f"malformed coverage range lost its diagnostic. See {log}")
-    unusual_source, unusual_report = directory / "form-feed.c", directory / "form-feed.txt"
-    unusual_source.write_bytes(b"int main(void) {\r\n    /* page\fbreak */ return 42;\r\n}\r\n")
+    unusual_source, unusual_report = directory / "form-feed.ccx", directory / "form-feed.txt"
+    unusual_source.write_bytes(b"module tests.form_feed;\r\nint main(void) {\r\n    /* page\fbreak */ return 42;\r\n}\r\n")
     unusual = native_region_program(compiler, directory, runner, log, env, unusual_source)
     command([*unusual, "--format=annotated"], log, output=unusual_report)
-    if "    2        1 |     /* page\fbreak */ return 42;" not in unusual_report.read_text().split("\n"):
+    if "    3        1 |     /* page\fbreak */ return 42;" not in unusual_report.read_text().split("\n"):
         raise GateError(f"annotation line numbering differs from the lexer. See {log}")
     return file["regions"]
 

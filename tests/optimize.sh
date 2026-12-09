@@ -5,7 +5,7 @@ ccx=$1
 . tests/runner.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-printf 'int increment(int value) { return value + 2; }\n' > "$tmp/increment.c"
+printf 'module t.increment;\nextern "C" int increment(int value) { return value + 2; }\n' > "$tmp/increment.ccx"
 
 run()
 {
@@ -74,7 +74,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
         run_target "$target" "$tmp/test"
     done
     "$ccx" --target="$target" --emit=obj -O1 tests/callbacks.ccx -o "$tmp/callbacks.o"
-    "$ccx" --target="$target" --emit=obj -O1 "$tmp/increment.c" -o "$tmp/increment.o"
+    "$ccx" --target="$target" --emit=obj -O1 "$tmp/increment.ccx" -o "$tmp/increment.o"
     "$ccx" --target="$target" --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/test"
     run_target "$target" "$tmp/test"
 done
@@ -131,10 +131,11 @@ SOURCE
 grep -q '^  %slot = alloc 4, 4$' "$tmp/join.ir"
 "$ccx" --emit=obj "$tmp/join.ir" -o "$tmp/join.o"
 
-printf 'int main(void) { return 6 * 7; }\n' > "$tmp/constant.c"
-"$ccx" --emit=ir -O1 "$tmp/constant.c" -o "$tmp/c.ir"
+printf 'module t.constant;\nint main(void) { return 6 * 7; }\n' > "$tmp/constant.ccx"
+"$ccx" --emit=ir -O1 "$tmp/constant.ccx" -o "$tmp/c.ir"
 grep -q '^  ret 42$' "$tmp/c.ir"
-printf 'target targets/riscv64-linux-lp64.target\nsource %s\n' "$tmp/constant.c" > "$tmp/legacy.ccx"
+printf 'int main(void) { return 6 * 7; }\n' > "$tmp/legacy.c"
+printf 'target targets/riscv64-linux-lp64.target\nsource %s\n' "$tmp/legacy.c" > "$tmp/legacy.ccx"
 "$ccx" build "$tmp/legacy.ccx" -O1 -o "$tmp/legacy"
 run_target riscv64-linux-lp64 "$tmp/legacy"
 
@@ -167,7 +168,7 @@ reject()
     grep -q "$expected" "$tmp/error"
     test ! -e "$tmp/rejected"
 }
-reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.c"
+reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.ccx"
 reject 'duplicate optimization option' build "$tmp/build.ccx" -O0 -O1
 reject 'optimization requires machine code' build "$tmp/build.ccx" --emit=host-c -O1
 reject 'optimization requires C, module or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
@@ -186,11 +187,11 @@ refuse()
 
 # Outputs replace the destination through a sibling temporary file. macOS keeps code
 # signatures per file, so rewriting an executable that already ran can kill its next launch.
-printf 'int table[65536] = {42};\nint main(void) { return table[0]; }\n' > "$tmp/large.c"
+printf 'module t.large;\nint table[65536] = {42};\nint main(void) { return table[0]; }\n' > "$tmp/large.ccx"
 previous=
 for target in aarch64-macos-lp64 x86-64-macos-lp64 riscv64-linux-lp64; do
     for round in 1 2 3; do
-        for fixture in "$tmp/large.c" "$tmp/constant.c"; do
+        for fixture in "$tmp/large.ccx" "$tmp/constant.ccx"; do
             "$ccx" --target="$target" --emit=exe "$fixture" -o "$tmp/replaced"
             run_target "$target" "$tmp/replaced"
             inode=$(ls -i "$tmp/replaced" | awk '{print $1}')
@@ -199,35 +200,35 @@ for target in aarch64-macos-lp64 x86-64-macos-lp64 riscv64-linux-lp64; do
         done
     done
 done
-(umask 022; "$ccx" --emit=ir "$tmp/constant.c" -o "$tmp/mode.ir")
-(umask 077; "$ccx" --emit=obj "$tmp/constant.c" -o "$tmp/mode.o"; "$ccx" --emit=exe "$tmp/constant.c" -o "$tmp/replaced")
+(umask 022; "$ccx" --emit=ir "$tmp/constant.ccx" -o "$tmp/mode.ir")
+(umask 077; "$ccx" --emit=obj "$tmp/constant.ccx" -o "$tmp/mode.o"; "$ccx" --emit=exe "$tmp/constant.ccx" -o "$tmp/replaced")
 test "$(ls -ld "$tmp/mode.ir" | cut -c1-10)" = -rw-r--r--
 test "$(ls -ld "$tmp/mode.o" | cut -c1-10)" = -rw-------
 test "$(ls -ld "$tmp/replaced" | cut -c1-10)" = -rwxr-xr-x
 mkdir "$tmp/directory_output"
-refuse 'cannot write output' --emit=exe "$tmp/constant.c" -o "$tmp/directory_output"
+refuse 'cannot write output' --emit=exe "$tmp/constant.ccx" -o "$tmp/directory_output"
 if [ "$(id -u)" -ne 0 ]; then
     mkdir "$tmp/read_only"
     chmod 555 "$tmp/read_only"
-    refuse 'cannot open output' --emit=exe "$tmp/constant.c" -o "$tmp/read_only/test"
+    refuse 'cannot open output' --emit=exe "$tmp/constant.ccx" -o "$tmp/read_only/test"
     test -z "$(ls -A "$tmp/read_only")"
     chmod 755 "$tmp/read_only"
 fi
-"$ccx" --emit=exe "$tmp/constant.c" -o /dev/null
+"$ccx" --emit=exe "$tmp/constant.ccx" -o /dev/null
 test -c /dev/null
 
 # Outputs may not name an input or another output, compared after lexical normalization.
-cp "$tmp/constant.c" "$tmp/victim.c"
-for output in "$tmp/victim.c" "$tmp/./victim.c" "$tmp//victim.c" "$tmp/directory_output/../victim.c"; do
-    refuse 'output path matches input' --emit=exe "$tmp/victim.c" -o "$output"
+cp "$tmp/constant.ccx" "$tmp/victim.ccx"
+for output in "$tmp/victim.ccx" "$tmp/./victim.ccx" "$tmp//victim.ccx" "$tmp/directory_output/../victim.ccx"; do
+    refuse 'output path matches input' --emit=exe "$tmp/victim.ccx" -o "$output"
 done
-cmp "$tmp/constant.c" "$tmp/victim.c"
+cmp "$tmp/constant.ccx" "$tmp/victim.ccx"
 cp targets/riscv64-linux-lp64.target "$tmp/rv64.target"
-refuse 'output path matches input' --target-file="$tmp/rv64.target" --emit=exe "$tmp/constant.c" -o "$tmp/./rv64.target"
+refuse 'output path matches input' --target-file="$tmp/rv64.target" --emit=exe "$tmp/constant.ccx" -o "$tmp/./rv64.target"
 cmp targets/riscv64-linux-lp64.target "$tmp/rv64.target"
-refuse 'output path matches input' --emit=exe --coverage-map="$tmp/./victim.c" "$tmp/victim.c" -o "$tmp/covered"
-refuse 'coverage map path matches executable output' --emit=exe --coverage-map="$tmp//covered" "$tmp/victim.c" -o "$tmp/covered"
-refuse 'unsupported or duplicate argument' --emit=exe --emit=ir "$tmp/constant.c" -o "$tmp/twice"
+refuse 'output path matches input' --emit=exe --coverage-map="$tmp/./victim.ccx" "$tmp/victim.ccx" -o "$tmp/covered"
+refuse 'coverage map path matches executable output' --emit=exe --coverage-map="$tmp//covered" "$tmp/victim.ccx" -o "$tmp/covered"
+refuse 'unsupported or duplicate argument' --emit=exe --emit=ir "$tmp/constant.ccx" -o "$tmp/twice"
 test ! -e "$tmp/covered" && test ! -e "$tmp/twice"
 cp "$tmp/module.ccx" "$tmp/module.orig"
 refuse 'statistics path matches output' build "$tmp/build.ccx" -o "$tmp/./aliased" --stats="$tmp/aliased"
@@ -246,7 +247,7 @@ grep -q '^generated 1$' "$tmp/stats"
 grep -q '^reused 1$' "$tmp/stats"
 cmp "$tmp/nested_cold" "$tmp/nested_warm"
 test "$(ls -ld "$tmp/nested/cache/dir" | cut -c1-10)" = drwx------
-for cache in "$tmp/victim.c" "$tmp/victim.c/below"; do
+for cache in "$tmp/victim.ccx" "$tmp/victim.ccx/below"; do
     refuse 'cannot create directory' build "$tmp/build.ccx" --cache-dir="$cache" -o "$tmp/uncached"
     test ! -e "$tmp/uncached"
 done

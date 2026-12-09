@@ -23,7 +23,7 @@ printf 'ccx %s\n' "$version" > expected-version
 ./compiler --version --unknown missing.c > actual-version
 cmp expected-version actual-version
 
-printf 'int main(void) { return 0; }\n' > example.c
+printf 'module example;\nint main(void) { return 0; }\n' > example.ccx
 for target in "$targets"/*.target; do
     id=${target##*/}
     id=${id%.target}
@@ -31,13 +31,13 @@ for target in "$targets"/*.target; do
     printf 'invalid target\n' > "targets/$id.target"
     case $id in
         riscv64-none-lp64)
-            ./compiler --target="$id" --emit=obj example.c -o "$id.o"
+            ./compiler --target="$id" --emit=obj example.ccx -o "$id.o"
             ;;
         wasm32-none)
-            ./compiler --target="$id" --emit=exe --wasm-export=main=main example.c -o "$id.wasm"
+            ./compiler --target="$id" --emit=exe --wasm-export=main=example::main example.ccx -o "$id.wasm"
             ;;
         *)
-            ./compiler --target="$id" --emit=exe example.c -o "$id.exe"
+            ./compiler --target="$id" --emit=exe example.ccx -o "$id.exe"
             ;;
     esac
 done
@@ -45,7 +45,7 @@ done
 id=riscv64-linux-lp64
 # Without the package marker, or outside bin/, the working directory supplies the target again.
 mv "$work/prefix/BUILDINFO" "$work/BUILDINFO"
-if ./compiler --target="$id" --emit=obj example.c -o unmarked.o > error 2>&1; then
+if ./compiler --target="$id" --emit=obj example.ccx -o unmarked.o > error 2>&1; then
     echo 'A compiler without the BUILDINFO of a package must ignore lib/ccx beside it' >&2
     exit 1
 fi
@@ -53,18 +53,18 @@ test -s error
 mv "$work/BUILDINFO" "$work/prefix/BUILDINFO"
 mkdir "$work/prefix/libexec"
 cp "$work/prefix/bin/ccx" "$work/prefix/libexec/ccx"
-if "$work/prefix/libexec/ccx" --target="$id" --emit=obj example.c -o outside.o > error 2>&1; then
+if "$work/prefix/libexec/ccx" --target="$id" --emit=obj example.ccx -o outside.o > error 2>&1; then
     echo 'A compiler outside bin/ must ignore lib/ccx beside its parent' >&2
     exit 1
 fi
 test -s error
 
-if ./compiler --target="$id" --target-file="targets/$id.target" --emit=obj example.c -o override.o > error 2>&1; then
+if ./compiler --target="$id" --target-file="targets/$id.target" --emit=obj example.ccx -o override.o > error 2>&1; then
     echo 'An explicit target file must take priority' >&2
     exit 1
 fi
 test -s error
 cp "$targets/$id.target" "$targets/$id.target.reloc" targets/
 rm "$targets/$id.target"
-./compiler --target="$id" --emit=obj example.c -o fallback.o
+./compiler --target="$id" --emit=obj example.ccx -o fallback.o
 test -s fallback.o
