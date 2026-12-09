@@ -59,12 +59,12 @@ def expect_status(command, status, log, diagnostic=None):
 
 
 def example_checks(compiler, work, profile, target_file, log):
-    """Build and run C, IR and module examples in WORK, and check that rejected inputs fail."""
+    """Build and run single-module, IR and manifest examples in WORK, and check that rejected inputs fail."""
     work.mkdir()
-    programs = {kind: work / kind for kind in ("c", "ir", "modules")}
+    programs = {kind: work / kind for kind in ("single", "ir", "modules")}
     example = work / "example.ir"
-    for command in ([compiler, f"--target={profile}", "--emit=exe", "tests/compile.c", "-o", programs["c"]],
-                    [compiler, f"--target={profile}", "--emit=ir", "tests/compile.c", "-o", example],
+    for command in ([compiler, f"--target={profile}", "--emit=exe", "tests/compile.ccx", "-o", programs["single"]],
+                    [compiler, f"--target={profile}", "--emit=ir", "tests/compile.ccx", "-o", example],
                     [compiler, "--emit=exe", example, "-o", programs["ir"]],
                     [compiler, "build", "tests/modules/build.ccx", f"--target-file={target_file}",
                      "-o", programs["modules"]]):
@@ -73,14 +73,14 @@ def example_checks(compiler, work, profile, target_file, log):
         expect_status([program], 42, log)
     rejected = work / "rejected"
     # Each rejected input names its source position and the reason.
-    invalid = {"c": ("int main(void) { return absent(); }\n", "1:25: unknown C identifier: absent"),
+    invalid = {"ccx": ("module invalid;\nint main(void) { return absent(); }\n", "2:25: unknown C identifier: absent"),
                "ir": (f"ir 1\ntarget {profile}\nfunc @main() -> i32 {{\nentry:\n  br nonexistent\n}}\n",
                       "5:3: unknown branch destination: nonexistent"),
                "build": ("unknown-directive absent\n", "1:1: unknown manifest directive: unknown-directive")}
     for kind, (text, diagnostic) in invalid.items():
         source = work / f"invalid.{kind}"
         source.write_text(text)
-        command = {"c": [compiler, f"--target={profile}", "--emit=exe", source],
+        command = {"ccx": [compiler, f"--target={profile}", "--emit=exe", source],
                    "ir": [compiler, "--emit=exe", source],
                    "build": [compiler, "build", source]}[kind]
         expect_status([*command, "-o", rejected], 1, log, f"{source}:{diagnostic}")

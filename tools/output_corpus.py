@@ -30,6 +30,8 @@ STAGE = "stage.txt"
 TARGETS = ("riscv64-linux-lp64", "aarch64-linux-lp64", "x86-64-linux-lp64", "aarch64-macos-lp64",
            "x86-64-macos-lp64", "x86-64-windows-llp64", "riscv64-none-lp64", "wasm32-none")
 HOSTED = frozenset(TARGETS[:6])
+# These module fixtures supply C-linkage definitions to separately compiled callers.
+MODULE_OBJECT_FIXTURES = frozenset(("tests/coff_abi.ccx", "tests/macho_abi.ccx"))
 # The compiler of each bootstrap target, built as the bootstrap tools build every stage.
 COMPILERS = (("riscv64-linux-lp64", "bootstrap.ccx"), ("aarch64-linux-lp64", "bootstrap.ccx"),
              ("x86-64-linux-lp64", "bootstrap.ccx"), ("aarch64-macos-lp64", "bootstrap-macos.ccx"),
@@ -39,11 +41,11 @@ COMPILERS = (("riscv64-linux-lp64", "bootstrap.ccx"), ("aarch64-linux-lp64", "bo
 CORE_EXPORTS = [f"--wasm-export={name}={name}" for name in
                 ("sum", "wide", "truncate_pointer", "widen_pointer", "offsets")]
 FREESTANDING = (
-    ("wasm32-none/tests/wasm/core.c.wasm",
-     ["--target=wasm32-none", "--emit=exe", *CORE_EXPORTS, "tests/wasm/core.c"]),
-    ("wasm32-none/tests/wasm/core.c.O1.wasm",
-     ["--target=wasm32-none", "--emit=exe", "-O1", *CORE_EXPORTS, "tests/wasm/core.c"]),
-    ("wasm32-none/tests/wasm/layout.c.ir", ["--target=wasm32-none", "--emit=ir", "tests/wasm/layout.c"]),
+    ("wasm32-none/tests/wasm/core.ccx.wasm",
+     ["--target=wasm32-none", "--emit=exe", *CORE_EXPORTS, "tests/wasm/core.ccx"]),
+    ("wasm32-none/tests/wasm/core.ccx.O1.wasm",
+     ["--target=wasm32-none", "--emit=exe", "-O1", *CORE_EXPORTS, "tests/wasm/core.ccx"]),
+    ("wasm32-none/tests/wasm/layout.ccx.ir", ["--target=wasm32-none", "--emit=ir", "tests/wasm/layout.ccx"]),
     ("wasm32-none/tests/wasm/flow.ir.wasm",
      ["--emit=exe", "--wasm-export=exchange=exchange", "--wasm-export=wide_condition=wide_condition",
       "--wasm-export=trap=trap", "tests/wasm/flow.ir"]),
@@ -71,7 +73,7 @@ def compiler_entry(target):
 
 
 def single_modules(root):
-    """Yield single-file programs tests/STEM.ccx with module tests.STEM and an entry main."""
+    """Yield single-file fixtures tests/STEM.ccx with module tests.STEM."""
     for path in root.glob("tests/*.ccx"):
         with path.open() as source:
             if source.readline().strip() == f"module tests.{path.stem};":
@@ -87,7 +89,7 @@ def entries(root=ROOT):
         for target in TARGETS:
             name = f"{target}/{source}"
             selection = [f"--target={target}"]
-            if target == "wasm32-none" and path.suffix == ".ccx":
+            if target == "wasm32-none" and path.suffix == ".ccx" and source not in MODULE_OBJECT_FIXTURES:
                 # Wasm has no implicit program entry, even when a module is emitted as IR or an object.
                 selection.append(f"--wasm-export=main=tests.{path.stem}::main")
             result.append((f"{name}.ir", [*selection, "--emit=ir", "-O1", source]))
