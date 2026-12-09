@@ -54,7 +54,7 @@ for arch in riscv64 aarch64 x86_64; do
     for opt in 0 2; do
         "$clang" --target="$arch-linux-gnu" -O"$opt" -g -fno-pic -fno-pie -fno-stack-protector \
             -ffunction-sections -fdata-sections "$@" -c tests/elf_reference.c -o "$tmp/reference.o"
-        "$ccx" --target="$profile" --emit=exe "$tmp/ccx.o" "$tmp/reference.o" -o "$tmp/mixed"
+        "$ccx" --input=obj --target="$profile" --emit=exe "$tmp/ccx.o" "$tmp/reference.o" -o "$tmp/mixed"
         run_elf "$tmp/mixed"
         "$ccx" --target="$profile" --emit=exe "$tmp/reference.o" "$tmp/ccx.o" -o "$tmp/reversed"
         run_elf "$tmp/reversed"

@@ -1,6 +1,6 @@
 # CCX 语言参考
 
-CCX 以 C 的声明、类型、表达式和语句为基础，加入模块、结构体方法和目标配置。本文描述当前编译器接受的源码，适用于编写 CCX 模块和维护仍由 CCX 编译的 C 子集源码。项目按自身源码与运行时的需求实现语言特性，未以完整 C99 或 C11 为验收目标。编译流程和运行时见 [DESIGN.md](DESIGN.md)。
+CCX 以 C 的声明、类型、表达式和语句为基础，加入模块、结构体方法和目标配置。本文描述当前编译器接受的模块源码。CCX 不编译 C 源码，C 编译器生成的对象可按[与 C 对象链接](#与-c-对象链接)的约定与 CCX 产物链接。项目按自身源码与运行时的需求实现语言特性，未以完整 C99 或 C11 为验收目标。编译流程和运行时见 [DESIGN.md](DESIGN.md)。
 
 ## 命令行版本与目标查找
 
@@ -95,11 +95,11 @@ int main(void) {
 qemu-riscv64 build/hello
 ```
 
-扩展名为 `.ccx` 的输入按模块编译，其他文件名可加 `--input=module`。单文件编译与 IR 输入使用相同的选项：`--target=ID` 或 `--target-file=FILE` 选择目标，未指定时为 `riscv64-linux-lp64`；`--emit=ir|obj|exe|bin`、`-O1`、`--coverage-map=FILE` 以及裸机和 WebAssembly 选项的含义与 C 输入相同。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。WebAssembly 没有程序入口，与清单构建相同，`main` 是保留模块限定名的普通私有函数，和其他私有函数一样须被其他定义或 `--wasm-export` 引用。例如只导出调用 `main` 的函数即可；宿主需要直接调用 `main` 时，用限定名导出它，例如 `--wasm-export=run=example.hello::main`。生成 Wasm 对象或 IR 时也可给出 `--wasm-export`，它只把点名的私有函数标记为引用根，链接时仍须指定导出项。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
+扩展名为 `.ccx` 的输入按模块编译，其他文件名可加 `--input=module`。`--target=ID` 或 `--target-file=FILE` 选择目标，默认目标为 `riscv64-linux-lp64`。支持 `--emit=ir|obj|exe|bin`、`-O1` 以及对应目标的裸机和 WebAssembly 选项。`--coverage-map=FILE` 用于生成带覆盖率插桩的宿主可执行文件。该模块是程序入口，未被 `main`、其他定义或 `--wasm-export` 引用的私有定义同样报错。WebAssembly 没有程序入口，与清单构建相同，`main` 是保留模块限定名的普通私有函数，和其他私有函数一样须被其他定义或 `--wasm-export` 引用。例如只导出调用 `main` 的函数即可；宿主需要直接调用 `main` 时，用限定名导出它，例如 `--wasm-export=run=example.hello::main`。生成 Wasm 对象或 IR 时也可给出 `--wasm-export`，它只把点名的私有函数标记为引用根，链接时仍须指定导出项。导入其他源码模块时报错，程序由多个模块组成时改用清单和 `ccx build`。
 
 ## 源文件与词法
 
-- 模块源码约定使用 `.ccx`。单个模块可以直接交给 `ccx` 编译，多个模块由清单登记，再交给 `ccx build`。无模块声明的普通 C 子集源码可使用 `.c`，通过 `ccx --input=c` 编译，也可作为清单的 `source` 输入。
+- 模块源码约定使用 `.ccx`。单个模块可以直接交给 `ccx` 编译，多个模块由清单登记，再交给 `ccx build`。未指定模式的 `.c` 输入、`--input=c` 和清单的 `source` 指令会报错，C 源码由 C 编译器编译后以对象链接。
 - 标识符以 ASCII 字母或下划线开头，后续可以包含数字，区分大小写。空白分隔记号。行注释用 `//`，块注释用 `/* ... */`，块注释不嵌套。源码中的 `#` 引入指令，在构建清单中的行首 `#` 表示注释。
 - 整数字面量支持十进制、前导 `0` 的八进制，以及 `0x` 或 `0X` 开头的十六进制。可用 `u`、`l`、`ll` 及大写形式指定无符号或长整型，例如 `42U`、`0xffUL` 和 `1LL`。负号是一元运算符。
 - 字符字面量表示一个字节，表达式类型为 `int`。字符串由字节和末尾零字节构成，相邻的字符串字面量会拼接。支持 `\a`、`\b`、`\f`、`\n`、`\r`、`\t`、`\v`、`\\`、`\'`、`\"`、`\?`，以及最多三位的八进制和 `\x` 十六进制转义。数字转义须在一个字节范围内。
@@ -130,7 +130,6 @@ qualified-name = identifier [ "::" identifier ] ;
 | `target 路径` | 指定目标描述文件。可用 `--target-file=FILE` 覆盖。 |
 | `output 路径` | 指定默认产物位置。可用 `-o OUTPUT` 覆盖。 |
 | `module 模块名 路径` | 登记模块源码。 |
-| `source 路径` | 登记普通 C 子集翻译单元。 |
 | `entry 模块名` | 为可执行程序选择提供 `main` 的模块。 |
 | `link 模块名` | 将模块纳入构建，即使入口模块没有导入它。常用于纳入 C ABI 的实现。 |
 | `test 模块名` | 将独立模块登记为测试根。 |
@@ -143,7 +142,7 @@ qualified-name = identifier [ "::" identifier ] ;
 
 ### 私有定义的引用检查
 
-CCX 模块中的私有函数、方法和对象必须从本次构建的根可达。根包括导出定义、C ABI 定义、选中的入口函数和显式点名的输出符号。检查沿调用、取地址、初始化器和 `sizeof` 等源码引用查找定义。对象声明符与方法签名中的引用各自归属对应的定义。文件作用域的类型声明和静态断言也可通过 `sizeof` 引用对象。编译器按源码名称和位置列出所有不可达的定义，包括只互相引用的一组定义。普通 C 翻译单元沿用 C 的规则。
+CCX 模块中的私有函数、方法和对象必须从本次构建的根可达。根包括导出定义、C ABI 定义、选中的入口函数和显式点名的输出符号。检查沿调用、取地址、初始化器和 `sizeof` 等源码引用查找定义。对象声明符与方法签名中的引用各自归属对应的定义。文件作用域的类型声明和静态断言也可通过 `sizeof` 引用对象。编译器按源码名称和位置列出所有不可达的定义，包括只互相引用的一组定义。
 
 `#test` 函数和测试文件的文件作用域类型声明可引用测试辅助定义。测试文件对被测模块私有定义的引用只用于测试，生产定义仍须从生产根可达。有私有 `main` 的模块若作为程序入口，测试清单也须用 `entry 模块名` 选中它。否则 `main` 和仅由它引用的私有定义会报未引用。
 
@@ -239,17 +238,19 @@ impl-method = function-signature [ "const" ] compound-statement ;
 
 ### 结构体内声明与 `Tag::name`
 
-兼容写法在具名结构体中声明方法，在文件作用域用 `Tag::name` 提供匹配定义。普通 C 子集翻译单元要求显式写出结构体指针作为首个参数。模块还允许省略该参数，并可用尾置 `const` 声明只读接收者，与 `impl` 的规则相同。
+兼容写法在具名结构体中声明方法，在文件作用域用 `Tag::name` 提供匹配定义。首个参数可写成名为 `self` 的结构体指针，也可省略，并可用尾置 `const` 声明只读接收者，与 `impl` 的规则相同。
 
-`legacy.c`
+`counter.ccx`
 
 ```c
+module example.counter;
+
 struct Counter {
     int value;
-    int get(const struct Counter *self);
+    int get(void) const;
 };
 
-int Counter::get(const struct Counter *self) {
+int Counter::get(void) const {
     return self->value;
 }
 
@@ -260,8 +261,8 @@ int main(void) {
 ```
 
 ```sh
-./ccx --input=c --target=riscv64-linux-lp64 --emit=exe legacy.c -o build/legacy
-qemu-riscv64 build/legacy
+./ccx --target=riscv64-linux-lp64 --emit=exe counter.ccx -o build/counter
+qemu-riscv64 build/counter
 ```
 
 ## 表达式与语句
@@ -322,20 +323,20 @@ export int next(int value) {
 }
 ```
 
-`increment` 可由同一清单的普通 C 翻译单元实现。也可用目标平台的外部工具链生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。
+`increment` 可由同一清单中的另一个模块用 `extern "C"` 定义。也可由目标平台的 C 编译器生成实现对象，再和 CCX 生成的对象一起交给 `ccx --input=obj --emit=exe`。跨对象调用的符号、类型布局及调用约定须匹配。可接受的 ELF 和 Mach-O 对象及重定位范围见 [对象与链接设计](DESIGN.md#从机器码到可执行文件)。
 
 ### 裸机构建
 
 选用 `riscv64-none-lp64` 目标可生成裸机对象，再和提供入口的可重定位对象一起链接。下面假设 `entry.o` 定义全局文本符号 `_start`，并负责处理启动时的 CPU 状态。
 
 ```sh
-./ccx --target=riscv64-none-lp64 --emit=obj app.c -o build/app.o
+./ccx --target=riscv64-none-lp64 --emit=obj app.ccx -o build/app.o
 ./ccx --target=riscv64-none-lp64 --emit=exe \
     --runtime=none --startup=none --entry-symbol=_start \
     --memory-layout=tests/targets/bare_elf.layout entry.o build/app.o -o build/board.elf
 ```
 
-若 `app.c` 自己定义 `_start`，可将其交给 `ccx build`。已有的 `entry` 继续指定构建入口模块，`entry-symbol` 指定 ELF 入口符号。
+若 `app.ccx` 用 `extern "C"` 定义了 `_start`，可在清单中登记该模块并交给 `ccx build`。已有的 `entry` 继续指定构建入口模块，`entry-symbol` 指定 ELF 入口符号。
 
 ```text
 target targets/riscv64-none-lp64.target
@@ -343,12 +344,12 @@ runtime none
 startup none
 entry-symbol _start
 memory-layout tests/targets/bare_elf.layout
-source app.c
+module app app.ccx
 ```
 
 使用入口代码时可声明 `extern char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。选择 `startup none` 时由调用者提供入口。原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](DESIGN.md#裸机-elf)
 
-构建 QEMU RV64 `virt` 程序时，可在清单中使用 `startup rv64.virt`，将 `entry-symbol` 设为 `_start`。CCX 生成这个入口，并在初始化栈和 BSS 后调用应用的 `extern "C" void ccx_boot(void)`。普通 C 或文本 IR 单文件也可用 `--startup=rv64.virt`。以下命令使用仓库内的板级布局及测试运行时。
+构建 QEMU RV64 `virt` 程序时，可在清单中使用 `startup rv64.virt`，将 `entry-symbol` 设为 `_start`。CCX 生成这个入口，并在初始化栈和 BSS 后调用应用的 `extern "C" void ccx_boot(void)`。单文件模块或文本 IR 也可用 `--startup=rv64.virt`。以下命令使用仓库内的板级布局及测试运行时。
 
 ```sh
 ./ccx build tests/virt/boot.build -o build/rv64-virt.elf
@@ -368,11 +369,11 @@ make check-rv64-virt
 
 选项 `--wasm-export=NAME=SYMBOL` 和清单指令 `wasm-export NAME SYMBOL` 都可重复。用 `app.math::answer` 指定 CCX 模块中的函数，用 `@memory` 显式导出线性内存。Wasm 导出可显式选择私有函数，源码中的 `export` 控制 CCX 模块间可见性。链接多个对象时，导出表优先选择同名公开定义，其次选择唯一的同名私有定义。
 
-以 `--emit=obj` 从 C、文本 IR 或仅含模块的构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](tests/wasm/memory.build) · [Wasm 后端设计](DESIGN.md#webassembly)
+以 `--emit=obj` 从单文件模块、文本 IR 或构建清单生成 CCX Wasm 对象，再用 `--target=wasm32-none --emit=exe` 链接并指定导出项。每个对象携带目标、布局和符号类型，可用 CCX 链接其他采用同一布局的 CCX Wasm 对象。模块清单生成可执行文件时可用 `--cache-dir` 保存每个模块的对象与接口。[构建清单示例](tests/wasm/memory.build) · [Wasm 后端设计](DESIGN.md#webassembly)
 
 ```sh
-./ccx --target=wasm32-none --emit=obj provider.c -o build/provider.o
-./ccx --target=wasm32-none --emit=obj consumer.c -o build/consumer.o
+./ccx --target=wasm32-none --emit=obj provider.ccx -o build/provider.o
+./ccx --target=wasm32-none --emit=obj consumer.ccx -o build/consumer.o
 ./ccx --target=wasm32-none --emit=exe --wasm-export=run=run build/consumer.o build/provider.o -o build/app.wasm
 ```
 

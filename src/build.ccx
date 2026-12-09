@@ -14,13 +14,13 @@ typedef struct {
 typedef struct Manifest {
     const char *target, *output, *entry;
     types::ElfOptions elf;
-    const char *sources[types::MAX_FUNCS], *links[types::MAX_FUNCS];
+    const char *links[types::MAX_FUNCS];
     const char *tests[types::MAX_FUNCS];
     const char *libraries[types::MAX_TARGET_IMPORTS];
     types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     types::SourceModule *modules;
     TestSource *test_sources;
-    unsigned source_count, module_count, link_count, test_count, library_count;
+    unsigned module_count, link_count, test_count, library_count;
     unsigned wasm_export_count, test_source_count;
     int single;
 } Manifest;
@@ -272,17 +272,16 @@ impl Manifest {
                                       (self->test_source_count + 1) * sizeof *self->test_sources);
                     self->test_sources[self->test_source_count++] = (TestSource){value, test_path, loc};
                 } else if (!abi::strcmp(key, "source")) {
-                    if (self->source_count == types::MAX_FUNCS)
-                        abi::fail(loc, "too many manifest sources", 0);
-                    self->sources[self->source_count++] = value;
+                    abi::fail(loc, "manifest source was removed; compile C sources with a C compiler and link the objects",
+                              value);
                 } else if (!abi::set_elf_option(&self->elf, key, value, loc)) {
                     abi::fail(loc, "unknown manifest directive", key);
                 }
             }
             ++loc.line;
         }
-        if (!self->source_count && !self->module_count)
-            abi::fail((source::Location){path, 0, 0}, "manifest requires at least one source", 0);
+        if (!self->module_count)
+            abi::fail((source::Location){path, 0, 0}, "manifest requires at least one module", 0);
         self->attach_test_sources();
     }
 }
@@ -1994,8 +1993,6 @@ static void check_build_output_path(const Manifest *config, const char *manifest
                 (config->elf.layout && path_alias(output, config->elf.layout));
     for (i = 0; !alias && i < config->module_count; ++i)
         alias = path_alias(output, config->modules[i].path);
-    for (i = 0; !alias && i < config->source_count; ++i)
-        alias = path_alias(output, config->sources[i]);
     if (alias)
         abi::fail((source::Location){manifest, 0, 0}, "output path matches input", output);
 }
@@ -2036,7 +2033,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
     Manifest config = {0};
-    types::ObjectImage objects[2 * types::MAX_FUNCS + 1];
+    types::ObjectImage objects[types::MAX_FUNCS + 1];
     types::Parser p;
     types::ModuleCache cache = {0};
     types::Coverage coverage = {0};
@@ -2084,13 +2081,10 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
-    if (config.module_count)
-        open_cache(&cache, options, description, t);
+    open_cache(&cache, options, description, t);
     abi::host_resize(description, 0);
     if (format != types::BUILD_EXECUTABLE) {
         types::ObjectImage object;
-        if (!config.module_count || config.source_count)
-            abi::fail((source::Location){manifest, 1, 1}, "object and host C output require a module-only manifest", 0);
         compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0, options->optimization, 0);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
@@ -2100,32 +2094,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::host_resize(text, 0);
         return;
     }
-    for (i = 0; i < config.source_count; ++i) {
-        types::CSource source = {0};
-        types::ObjectImage *object = &objects[i];
-        object->path = config.sources[i];
-        source.text = abi::host_read(object->path);
-        abi::c_parser_init(&p, object->path, &source);
-        abi::c_parse_covered(m, t, &p, profile);
-        abi::ir_prepare(m, t, options->optimization);
-        abi::pe_check_main(t, m);
-        if (profile)
-            coverage_entry(profile, m);
-        if (wasm) {
-            object->bytes = abi::wasm_object_image(m, &object->size);
-        } else {
-            abi::compile(code, m, t, 0, 1);
-            object->bytes = abi::object_image(t, m, code, 0, &object->size);
-            abi::code_reset(code);
-        }
-        abi::ir_free_module(m);
-        abi::host_resize(source.text, 0);
-    }
-
-    if (config.module_count)
-        i += compile_modules(&config, t, m, code, objects + i, format, output, &cache, &stats, profile, options->optimization, 0);
-    else if (config.entry || config.link_count)
-        abi::fail((source::Location){manifest, 1, 1}, "entry and link require module sources", 0);
+    i = compile_modules(&config, t, m, code, objects, format, output, &cache, &stats, profile, options->optimization, 0);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     if (profile) {
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
@@ -3503,7 +3472,7 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     config.read(text, manifest);
     if (config.wasm_export_count)
         abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", 0);
-    if ((!config.test_count && !config.test_source_count) || config.source_count)
+    if (!config.test_count && !config.test_source_count)
         abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
     target_path = options->target_path ? options->target_path : config.target;
     if (!target_path)

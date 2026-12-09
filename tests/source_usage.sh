@@ -146,9 +146,6 @@ expect_unused 2 main test "$work/no-entry.build" --list
 has_unused twice
 "$ccx" test "$work/test.build" --list
 
-printf 'static int separate(void) { return 1; }\nint main(void) { return 0; }\n' > "$work/ordinary.c"
-"$ccx" --target=riscv64-linux-lp64 --emit=obj "$work/ordinary.c" -o "$work/ordinary.o"
-
 cat > "$work/usage.ccx" <<'SOURCE'
 module tests.usage;
 static int addressed(void) { return 3; }
