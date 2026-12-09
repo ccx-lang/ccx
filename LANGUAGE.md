@@ -168,7 +168,7 @@ import target.layout as layout;
 #config[target.os == "linux"]
 import target.linux as linux;
 
-static_assert(layout::CHAR_BIT == 8);
+static_assert(layout::CHAR_BIT == 8, "CCX uses 8-bit bytes");
 ```
 
 | 目标 ID | `target.os` | `target.arch` | `target.abi` |
