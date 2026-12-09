@@ -418,6 +418,20 @@ ccx.build::normal_path lt.u -> lt-or-equal
 ccx.build::normal_path logical not -> drop logical not
 ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants that survive"
 
+# Single-module builds, import resolution, the generated runtimes and the Wasm output check, whose
+# section placement and link names an end-to-end run shows only through its output. The equivalent
+# survivors are explained in tests/native/private/build.ccx.
+result=$(run_tests tests/native/support/driver.build --mutate --min-mutation-score=95) || fail "driver mutants"
+expect_rows '^Baseline: 22 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 95% \(58 killed, 3 survived, 0 uncovered, 0 errors\)$'
+expected=$(sort <<'ROWS'
+ccx.build::runtime_link_name lt.u -> lt-or-equal
+module_parse_single lt.u -> lt-or-equal
+module_parse_single lt.u 128 -> lt.u 129
+ROWS
+)
+[ "$(survivors "$result")" = "$expected" ] || fail "driver mutants that survive"
+
 # Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). Each run
 # already starts one test process per processor. Mutants that loop forever end at the time limit
 # derived from each test's baseline run. Survivors that are equivalent or unobservable are listed
