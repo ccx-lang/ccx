@@ -216,9 +216,14 @@ reported=$("$candidate" --version) && [ "$reported" = "ccx $version" ] ||
 # Build and run the example under the prefix, where the installed compiler runs as well.
 # The temporary directory may forbid execution.
 example=$stage/example
+# Releases before 0.2.0 compile a single source file only as C.
+case $version in
+    0.1.*) example_file=example.c example_text='int main(void) { return 0; }\n' ;;
+    *) example_file=example.ccx example_text='module example;\nint main(void) { return 0; }\n' ;;
+esac
 mkdir "$example" &&
-    printf 'int main(void) { return 0; }\n' > "$example/example.c" &&
-    (cd "$example" && "$candidate" --target="$target" --emit=exe example.c -o example && ./example) ||
+    printf "$example_text" > "$example/$example_file" &&
+    (cd "$example" && "$candidate" --target="$target" --emit=exe "$example_file" -o example && ./example) ||
     fail 'compiler failed the installation example'
 
 matches_archive() {

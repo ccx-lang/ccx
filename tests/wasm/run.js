@@ -86,6 +86,9 @@ const privateC = exportsOf("private-c", ["helper"], [1, 3, 5, 7, 10, 11]);
 assert.equal(privateC.helper(), 8);
 const large = exportsOf("large", ["answer"], [1, 3, 5, 7, 10, 11]);
 assert.equal(large.answer(), 240);
+const single = exportsOf("single", ["answer", "run"]);
+assert.equal(single.answer(), 42);
+assert.equal(single.run(), 0);
 
 const memoryEncoding = exportsOf("memory-encoding", ["read", "memory"], memorySections);
 assert.equal(memoryEncoding.read(), 256);
