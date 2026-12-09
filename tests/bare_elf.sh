@@ -17,23 +17,25 @@ if "$ccx" target check "$tmp/hosted.target" 2>"$tmp/error"; then
 fi
 grep -Fq 'missing backend rule: exit' "$tmp/error"
 
-cat > "$tmp/support.c" <<'C'
-const long read_only = 3;
-long initialized = 39;
-long zeroed[8];
-long read_value(void) { return read_only + initialized + zeroed[0]; }
+cat > "$tmp/support.ccx" <<'C'
+module board.library;
+extern "C" const long read_only = 3;
+extern "C" long initialized = 39;
+static long zeroed[8];
+extern "C" long read_value(void) { return read_only + initialized + zeroed[0]; }
 C
-cat > "$tmp/start.c" <<'C'
-extern long read_value(void);
-extern long initialized;
-extern char __bss_start, __bss_end, __stack_top;
-void *bounds[] = { &__bss_start, &__bss_end, &__stack_top, &initialized };
-int _start(void) {
+cat > "$tmp/start.ccx" <<'C'
+module board.startup;
+extern "C" long read_value(void);
+extern "C" long initialized;
+extern "C" char __bss_start, __bss_end, __stack_top;
+extern "C" void *bounds[] = { &__bss_start, &__bss_end, &__stack_top, &initialized };
+extern "C" int _start(void) {
     return (int)read_value() + (&__bss_start == &__bss_end || &__stack_top == &__bss_end);
 }
 C
-"$ccx" --target="$target" --emit=obj "$tmp/start.c" -o "$tmp/start.o"
-"$ccx" --target="$target" --emit=ir "$tmp/support.c" -o "$tmp/support.ir"
+"$ccx" --target="$target" --emit=obj "$tmp/start.ccx" -o "$tmp/start.o"
+"$ccx" --target="$target" --emit=ir "$tmp/support.ccx" -o "$tmp/support.ir"
 "$ccx" --emit=obj "$tmp/support.ir" -o "$tmp/support.o"
 link() {
     "$ccx" --target="$target" --emit=exe --runtime=none --startup=none "$@"
@@ -45,19 +47,18 @@ runtime none
 startup none
 entry-symbol _start
 memory-layout $layout
-source $tmp/support.c
-source $tmp/start.c
+module board.library $tmp/support.ccx
+module board.startup $tmp/start.ccx
 MANIFEST
 "$ccx" build "$tmp/board.build" --cache-dir="$tmp/cache" -o "$tmp/manifest"
-cmp "$tmp/image" "$tmp/manifest"
-cat "$tmp/support.c" "$tmp/start.c" > "$tmp/one.c"
-link --entry-symbol=_start --memory-layout="$layout" "$tmp/one.c" -o "$tmp/direct"
-"$ccx" --target="$target" --emit=ir "$tmp/one.c" -o "$tmp/one.ir"
+{ printf 'module board.one;\n'; sed 1d "$tmp/support.ccx"; sed 1d "$tmp/start.ccx"; } > "$tmp/one.ccx"
+link --entry-symbol=_start --memory-layout="$layout" "$tmp/one.ccx" -o "$tmp/direct"
+"$ccx" --target="$target" --emit=ir "$tmp/one.ccx" -o "$tmp/one.ir"
 link --entry-symbol=_start --memory-layout="$layout" "$tmp/one.ir" -o "$tmp/direct-ir"
 cmp "$tmp/direct" "$tmp/direct-ir"
 
 # Check ELF64 fields, data relocation values and the target of the emitted RV64 call.
-python3 - "$tmp/image" <<'PY'
+cat > "$tmp/check_image.py" <<'PY'
 import struct
 import sys
 
@@ -91,7 +92,7 @@ for offset in range(symtab[4] + 24, symtab[4] + symtab[5], 24):
         start = strings + name
         symbols[image[start:image.index(b"\0", start)].decode()] = (info, section, address, size)
 assert symbols["_start"][2] == entry and text[3] < entry < text[3] + text[6]
-assert symbols["zeroed"][2:] == (bss[3], bss[6])
+assert symbols["ccx.module.board.library.zeroed"][2:] == (bss[3], bss[6])
 boundary = (bss[3], bss[3] + bss[6], 0x80100000)
 for symbol, address in zip(("__bss_start", "__bss_end", "__stack_top"), boundary):
     assert symbols[symbol][1:3] == (0xFFF1, address)
@@ -113,7 +114,20 @@ targets = {
 }
 assert (0x67, symbols["read_value"][2]) in targets
 assert (0x13, boundary[0]) in targets and (0x13, boundary[1]) in targets
+
+print(entry)
+for header in headers:
+    print(*header)
+    offset, size = header[2], header[5]
+    print(image[offset:offset + size].hex())
+for name, symbol in sorted(symbols.items()):
+    print(name, *symbol)
 PY
+# The two paths order symbol table entries differently. Compare the loaded image and the symbols by name.
+for image in "$tmp/image" "$tmp/manifest"; do
+    python3 "$tmp/check_image.py" "$image" > "$image.layout"
+done
+cmp "$tmp/image.layout" "$tmp/manifest.layout"
 
 reject() {
     diagnostic=$1
@@ -129,15 +143,16 @@ reject 'missing bare ELF entry definition: missing' link --entry-symbol=missing 
 reject 'bare ELF entry must be a text function: initialized' link --entry-symbol=initialized --memory-layout="$layout" "$tmp/support.o"
 reject 'undefined linked symbol: read_value' link --entry-symbol=_start --memory-layout="$layout" "$tmp/start.o"
 reject 'bare ELF requires runtime none, startup, entry-symbol and memory-layout' "$ccx" --target="$target" --emit=exe "$tmp/start.o"
-reject 'bare ELF options require an ELF target with platform none' "$ccx" --target=riscv64-linux-lp64 --emit=exe --runtime=none "$tmp/one.c"
-reject 'bare ELF options require executable output' "$ccx" --target="$target" --emit=obj --startup=none "$tmp/one.c"
-reject 'coverage requires a hosted executable' link --entry-symbol=_start --memory-layout="$layout" --coverage-map="$tmp/map" "$tmp/one.c"
+reject 'bare ELF options require an ELF target with platform none' "$ccx" --target=riscv64-linux-lp64 --emit=exe --runtime=none "$tmp/one.ccx"
+reject 'bare ELF options require executable output' "$ccx" --target="$target" --emit=obj --startup=none "$tmp/one.ccx"
+reject 'coverage requires a hosted executable' link --entry-symbol=_start --memory-layout="$layout" --coverage-map="$tmp/map" "$tmp/one.ccx"
 test ! -e "$tmp/map"
 reject 'empty or duplicate bare ELF option: runtime' link --runtime=none "$tmp/start.o"
 
-printf 'int main(void) { return 42; } void _start(void) {}\n' > "$tmp/hosted-start.c"
-reject 'symbol reserved by executable startup: _start' "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/hosted-start.c"
-"$ccx" --target=riscv64-linux-lp64 --emit=obj "$tmp/hosted-start.c" -o "$tmp/hosted-start.o"
+printf 'module board.hosted_start;\nint main(void) { return 42; }\nextern "C" void _start(void) {}\n' \
+    > "$tmp/hosted-start.ccx"
+reject 'symbol reserved by executable startup: _start' "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/hosted-start.ccx"
+"$ccx" --target=riscv64-linux-lp64 --emit=obj "$tmp/hosted-start.ccx" -o "$tmp/hosted-start.o"
 reject 'symbol reserved by executable startup: _start' "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/hosted-start.o"
 if "$ccx" test tests/native/bare_elf.build --target-file="targets/$target.target" 2>"$tmp/error"; then
     printf 'bare ELF target unexpectedly ran native tests\n' >&2
@@ -151,20 +166,22 @@ virt_link() {
 }
 reject 'unsupported bare ELF startup: invalid' virt_link --startup=invalid "$tmp/support.o"
 reject 'rv64.virt startup requires a definition of ccx_boot' virt_link --startup=rv64.virt "$tmp/support.o"
-printf 'int ccx_boot(void) { return 0; }\n' > "$tmp/invalid-boot.c"
-reject 'rv64.virt startup requires void ccx_boot(void)' virt_link --startup=rv64.virt "$tmp/invalid-boot.c"
-printf 'void ccx_boot(void) {}\nvoid _start(void) {}\n' > "$tmp/duplicate-entry.c"
-reject 'duplicate linked symbol: _start' virt_link --startup=rv64.virt "$tmp/duplicate-entry.c"
+printf 'module board.invalid_boot;\nextern "C" int ccx_boot(void) { return 0; }\n' > "$tmp/invalid-boot.ccx"
+reject 'rv64.virt startup requires void ccx_boot(void)' virt_link --startup=rv64.virt "$tmp/invalid-boot.ccx"
+printf 'module board.duplicate_entry;\nextern "C" void ccx_boot(void) {}\nextern "C" void _start(void) {}\n' \
+    > "$tmp/duplicate-entry.ccx"
+reject 'duplicate linked symbol: _start' virt_link --startup=rv64.virt "$tmp/duplicate-entry.ccx"
 long_entry=$(printf '%080d' 0 | tr 0 x)
 reject 'bare ELF startup symbol is too long' "$ccx" --target="$target" --emit=exe --runtime=none --startup=rv64.virt \
-    --entry-symbol="$long_entry" --memory-layout="$layout" "$tmp/duplicate-entry.c"
+    --entry-symbol="$long_entry" --memory-layout="$layout" "$tmp/duplicate-entry.ccx"
 sed -e 's/^platform linux /platform none /' -e '/^syscall /d' targets/aarch64-linux-lp64.target > "$tmp/other.target"
 cp targets/aarch64-linux-lp64.target.reloc "$tmp/other.target.reloc"
 reject 'rv64.virt startup requires an RV64 LP64 target' "$ccx" --target-file="$tmp/other.target" \
-    --emit=exe --runtime=none --startup=rv64.virt --entry-symbol=_start --memory-layout="$layout" "$tmp/duplicate-entry.c"
+    --emit=exe --runtime=none --startup=rv64.virt --entry-symbol=_start --memory-layout="$layout" "$tmp/duplicate-entry.ccx"
 
-printf 'int _start(void) { return 1; } char __bss_start;\n' > "$tmp/reserved.c"
-reject 'symbol reserved by bare ELF layout: __bss_start' link --entry-symbol=_start --memory-layout="$layout" "$tmp/reserved.c"
+printf 'module board.reserved;\nextern "C" int _start(void) { return 1; }\nextern "C" char __bss_start = 0;\n' \
+    > "$tmp/reserved.ccx"
+reject 'symbol reserved by bare ELF layout: __bss_start' link --entry-symbol=_start --memory-layout="$layout" "$tmp/reserved.ccx"
 
 reject_layout() {
     sed "$1" "$layout" > "$tmp/invalid.layout"

@@ -18,11 +18,12 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 cmp "$tmp/data.o" "$tmp/data_from_ir.o"
 test "$(od -An -N8 -tx1 "$tmp/data.o" | tr -d ' \n')" = "cffaedfe$cpu"
 
-cat > "$tmp/defs.c" <<'SOURCE'
-int counter = 40;
-int increment(int value) { return value + 2; }
+cat > "$tmp/defs.ccx" <<'SOURCE'
+module t.defs;
+extern "C" int counter = 40;
+extern "C" int increment(int value) { return value + 2; }
 SOURCE
-"$ccx" --target="$profile" --emit=obj "$tmp/defs.c" -o "$tmp/defs.o"
+"$ccx" --target="$profile" --emit=obj "$tmp/defs.ccx" -o "$tmp/defs.o"
 "$ccx" --target="$profile" --emit=obj tests/macho_abi.ccx -o "$tmp/abi.o"
 "$ccx" --target="$profile" --emit=ir tests/macho_abi.ccx -o "$tmp/abi.ir"
 "$ccx" --emit=obj "$tmp/abi.ir" -o "$tmp/abi_from_ir.o"
@@ -66,8 +67,9 @@ cp "targets/$linux.target" "$tmp/$linux.target"
 cmp "$tmp/compile_native" "$tmp/compile_from_ir"
 test "$(od -An -j12 -N4 -tx1 "$tmp/compile_native" | tr -d ' \n')" = 02000000
 
-cat > "$tmp/imports.c" <<'SOURCE'
-extern long write(int fd, const void *bytes, unsigned long size);
+cat > "$tmp/imports.ccx" <<'SOURCE'
+module t.imports;
+extern "C" long write(int fd, const void *bytes, unsigned long size);
 static long (*output)(int, const void *, unsigned long) = write;
 static char state[65536];
 int main(void)
@@ -76,8 +78,8 @@ int main(void)
     return output == output_again && output(1, "Mach-O\n", 7) == 7 && state[65535] == 0 ? 42 : 1;
 }
 SOURCE
-"$ccx" --target="$profile" --emit=exe "$tmp/imports.c" -o "$tmp/imports"
-"$ccx" --target="$profile" --emit=obj "$tmp/imports.c" -o "$tmp/imports.o"
+"$ccx" --target="$profile" --emit=exe "$tmp/imports.ccx" -o "$tmp/imports"
+"$ccx" --target="$profile" --emit=obj "$tmp/imports.ccx" -o "$tmp/imports.o"
 sed '/^symbol write;$/d' targets/libsystem.imports > "$tmp/libsystem.imports"
 if "$ccx" --target-file="$tmp/$profile.target" --emit=exe "$tmp/imports.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -90,24 +92,25 @@ awk 'FNR == NR { if ($1 == "symbol") names[++n] = $2; next }
     { print }' targets/libsystem.imports "targets/$profile.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=exe "$tmp/imports.o" -o "$tmp/imports_legacy"
 cmp "$tmp/imports" "$tmp/imports_legacy"
-if "$ccx" --target-file="$tmp/$profile.target" --emit=obj "$tmp/imports.c" -o "$tmp/libsystem.imports" 2>"$tmp/error"; then
+if "$ccx" --target-file="$tmp/$profile.target" --emit=obj "$tmp/imports.ccx" -o "$tmp/libsystem.imports" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'output path matches input' "$tmp/error"
 cmp targets/libsystem.imports "$tmp/libsystem.imports"
 
-cat > "$tmp/addends.c" <<'SOURCE'
-extern int values[4];
+cat > "$tmp/addends.ccx" <<'SOURCE'
+module t.addends;
+extern "C" int values[4];
 static int *left = values + 1;
 static int *const right = &values[3] - 1;
 int main(void) { return *left + *right; }
 SOURCE
-printf 'int values[4] = {0, 19, 23, 0};\n' > "$tmp/values.c"
-"$ccx" --target="$profile" --emit=obj "$tmp/addends.c" -o "$tmp/addends.o"
-"$ccx" --target="$profile" --emit=ir "$tmp/addends.c" -o "$tmp/addends.ir"
+printf 'module t.values;\nextern "C" int values[4] = {0, 19, 23, 0};\n' > "$tmp/values.ccx"
+"$ccx" --target="$profile" --emit=obj "$tmp/addends.ccx" -o "$tmp/addends.o"
+"$ccx" --target="$profile" --emit=ir "$tmp/addends.ccx" -o "$tmp/addends.ir"
 "$ccx" --emit=obj "$tmp/addends.ir" -o "$tmp/addends_from_ir.o"
 cmp "$tmp/addends.o" "$tmp/addends_from_ir.o"
-"$ccx" --target="$profile" --emit=obj "$tmp/values.c" -o "$tmp/values.o"
+"$ccx" --target="$profile" --emit=obj "$tmp/values.ccx" -o "$tmp/values.o"
 "$ccx" --target="$profile" --emit=exe "$tmp/addends.o" "$tmp/values.o" -o "$tmp/addends"
 
 if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" -o "$tmp/rejected" 2>"$tmp/error"; then
@@ -120,7 +123,7 @@ fi
 grep -q 'duplicate Mach-O definition' "$tmp/error"
 cp "targets/$linux.target" "$tmp/"
 sed 's/char signed/char unsigned/' "targets/$profile.target" > "$tmp/other.target"
-"$ccx" --target-file="$tmp/other.target" --emit=obj "$tmp/defs.c" -o "$tmp/other.o"
+"$ccx" --target-file="$tmp/other.target" --emit=obj "$tmp/defs.ccx" -o "$tmp/other.o"
 if "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/other.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -133,7 +136,7 @@ if "$ccx" --target="$profile" --emit=exe "$tmp/bad_relocation.o" "$tmp/defs.o" -
 fi
 grep -q 'unsupported Mach-O text relocation' "$tmp/error"
 test ! -e "$tmp/rejected"
-"$ccx" --target="$linux" --emit=obj "$tmp/defs.c" -o "$tmp/elf_defs.o"
+"$ccx" --target="$linux" --emit=obj "$tmp/defs.ccx" -o "$tmp/elf_defs.o"
 if "$ccx" --target="$profile" --emit=exe "$tmp/elf_defs.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -178,16 +181,17 @@ int answer(int n)
     return provided(n) + counter + count + saved + bss;
 }
 SOURCE
-    cat > "$tmp/from_ccx.c" <<'SOURCE'
-extern int (*callback)(int);
-extern int *pointer;
-extern int bss;
-int count = 3;
-int provided(int n) { return n + 1; }
+    cat > "$tmp/from_ccx.ccx" <<'SOURCE'
+module t.from_ccx;
+extern "C" int (*callback)(int);
+extern "C" int *pointer;
+extern "C" int bss;
+extern "C" int count = 3;
+extern "C" int provided(int n) { return n + 1; }
 int main(void) { return *pointer == 9 && bss == 0 ? callback(25) : 1; }
 SOURCE
     "$external_clang" -target "$arch"-apple-macos11.0 -O0 -fcommon -c "$tmp/external.c" -o "$tmp/external.o"
-    "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.c" -o "$tmp/from_ccx.o"
+    "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.ccx" -o "$tmp/from_ccx.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" -o "$tmp/external"
     "$ccx" --target="$profile" --emit=exe "$tmp/external.o" "$tmp/from_ccx.o" -o "$tmp/external_reversed"
     # More section-relative pointers than linked symbols: x86-64 Clang emits r_extern=0 relocations

@@ -89,9 +89,9 @@ _start:
     tail boot
 .size _start, .-_start
 ASM
-    printf 'int boot(void) { return 42; }\n' > "$tmp/boot.c"
+    printf 'module t.boot;\nextern "C" int boot(void) { return 42; }\n' > "$tmp/boot.ccx"
     "$clang" --target=riscv64-none-elf -march=rv64im -mabi=lp64 -mno-relax -c "$tmp/entry.s" -o "$tmp/entry.o"
-    "$ccx" --target=riscv64-none-lp64 --emit=obj "$tmp/boot.c" -o "$tmp/boot.o"
+    "$ccx" --target=riscv64-none-lp64 --emit=obj "$tmp/boot.ccx" -o "$tmp/boot.o"
     "$ccx" --target=riscv64-none-lp64 --emit=exe --runtime=none --startup=none \
         --entry-symbol=_start --memory-layout=tests/targets/bare_elf.layout "$tmp/boot.o" "$tmp/entry.o" -o "$tmp/board"
     python3 - "$tmp/board" <<'PY'
