@@ -347,7 +347,7 @@ memory-layout tests/targets/bare_elf.layout
 module app app.ccx
 ```
 
-使用入口代码时可声明 `extern char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。选择 `startup none` 时由调用者提供入口。原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](DESIGN.md#裸机-elf)
+使用入口代码时可声明 `extern "C" char __bss_start, __bss_end, __stack_top;`，取各符号的地址作为边界。选择 `startup none` 时由调用者提供入口。原生测试执行和覆盖率插桩要求宿主目标。[裸机 ELF 布局](DESIGN.md#裸机-elf)
 
 构建 QEMU RV64 `virt` 程序时，可在清单中使用 `startup rv64.virt`，将 `entry-symbol` 设为 `_start`。CCX 生成这个入口，并在初始化栈和 BSS 后调用应用的 `extern "C" void ccx_boot(void)`。单文件模块或文本 IR 也可用 `--startup=rv64.virt`。以下命令使用仓库内的板级布局及测试运行时。
 

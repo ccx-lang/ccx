@@ -338,7 +338,7 @@ mkdir -p build
 
 ## CCX 原生覆盖率
 
-`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单文件模块和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
 通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回时刷新，Linux 也在通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，macOS 在调用 libSystem 的 `exit` 时通过 `atexit` 刷新。两者都覆盖 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径上限为 4095 字节，还须符合平台的路径和文件名限制。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
 
@@ -351,8 +351,24 @@ macOS 覆盖率运行时直接绑定 libSystem。它在输出目录写出临时�
 覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。JSON 用 `null` 表示折叠掉的方向，并从分母中去除这一方向。普通分支存放求值次数和真边次数，报告用二者的差导出假边。`CCXMAP4` 记录函数链接名和源码半开区间的结束行列。JSON 版本 3 增加函数和区间覆盖。报告工具仍可读取 `CCXMAP1` 至 `CCXMAP3` 的映射和对应计数文件，并以 JSON 版本 2 输出这些文件。两项百分比都可以单独设定阈值。
 
 ```sh
+cat > example.ccx <<'EOF'
+module example.coverage;
+
+static int step(int enabled)
+{
+    if (enabled)
+        return 3;
+    return 1;
+}
+
+int main(void)
+{
+    return step(1) + step(0) != 4;
+}
+EOF
+
 mkdir -p build/profiles
-./ccx --emit=exe --coverage-map=build/example.map example.c -o build/example
+./ccx --emit=exe --coverage-map=build/example.map example.ccx -o build/example
 CCX_PROFILE_FILE='build/profiles/example-%p.profile' qemu-riscv64 build/example
 ls build/profiles/example-*.profile
 python3 tools/coverage.py build/example.map build/profiles/example-*.profile --min-lines=70 --min-branches=60
