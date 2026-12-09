@@ -1,0 +1,26 @@
+module ccx.cli;
+
+import ccx.types as types;
+
+export typedef enum { COMPILE, BUILD, TEST, TARGET_CHECK, VERSION } Command;
+
+export struct BuildCommand {
+    const char *manifest, *target_path, *output;
+    types::BuildOptions options;
+    types::BuildFormat format;
+};
+
+export struct CompileCommand {
+    const char *target_path, *target_id, *output, *coverage_map, *mode, *format;
+    const char *inputs[types::MAX_FUNCS];
+    const char *libraries[types::MAX_TARGET_IMPORTS];
+    types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
+    unsigned input_count, library_count, wasm_export_count;
+    types::ElfOptions link;
+    types::Optimization optimization;
+};
+
+export extern "C" Command ccx_cli_command(int argc, char **argv, const char **target_description);
+export extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptions *options);
+export extern "C" void ccx_cli_read_build(int argc, char **argv, struct BuildCommand *build);
+export extern "C" void ccx_cli_read_compile(int argc, char **argv, struct CompileCommand *compile);

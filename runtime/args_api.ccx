@@ -1,0 +1,39 @@
+module runtime.args;
+
+export typedef enum { FLAG, INLINE_VALUE, NEXT_VALUE, VALUE } Form;
+export typedef enum { END, POSITIONAL, OPTION, UNKNOWN, MISSING_VALUE } Result;
+export typedef enum { LITERAL_OPTIONS, STANDARD_OPTIONS } Syntax;
+
+export struct Option {
+    const char *spelling;
+    unsigned id;
+    Form form;
+};
+
+export struct Argument {
+    char *text;
+    char *value;
+    unsigned id;
+    char short_name;
+};
+
+export struct Parser {
+    int argc;
+    char **argv;
+    int index;
+    Syntax syntax;
+    char *short_tail;
+    int operands_only;
+};
+
+/* STANDARD_OPTIONS recognizes short groups, treats '-' as an operand and consumes '--' as the
+   end of options. LITERAL_OPTIONS matches spellings without those conventions. */
+export extern "C" void ccx_args_init(struct Parser *parser, int argc, char **argv, int first, Syntax syntax);
+
+/* Text and values borrow argv storage. For a short group, text is the whole token and short_name
+   identifies the current letter, including an unknown one. A VALUE option takes a separate value
+   or an attached one such as '--file=value' or, in standard syntax, '-fvalue'. INLINE_VALUE
+   spellings include their literal separator, if any, and accept empty suffixes. Put overlapping
+   spellings in priority order. The caller decides which options may repeat. */
+export extern "C" Result ccx_args_next(struct Parser *parser, const struct Option *options,
+                                       unsigned count, struct Argument *argument);

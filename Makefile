@@ -11,9 +11,10 @@ else
 HOST_RUNTIME += build/host_linux.c
 endif
 UNIT_VIEWS = build/unit.c build/lexer_unit.c build/encoding_unit.c build/data_unit.c
-HOST_VIEWS = build/main.c build/version.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
+CLI_VIEWS = build/main.c build/cli.c build/args.c
+HOST_VIEWS = $(CLI_VIEWS) build/version.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
 SOURCES = $(filter-out $(UNIT_VIEWS),$(HOST_VIEWS))
-CORE_SOURCES = $(filter-out build/main.c,$(SOURCES))
+CORE_SOURCES = $(filter-out $(CLI_VIEWS),$(SOURCES))
 PYTHON ?= python3
 QUALITY_ARGS ?=
 COVERAGE_SEED ?=
@@ -47,9 +48,11 @@ build/host-view-seed: Makefile
 			previous="$$seed/ccx"; \
 		done; cp "$$previous" "$@.tmp"; mv -f "$@.tmp" "$@"
 
-$(addsuffix .deps.h,$(filter-out $(HOST_RUNTIME) $(UNIT_VIEWS),$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
-$(addsuffix .deps.h,$(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.ccx
+$(addsuffix .deps.h,$(filter-out build/args.c $(HOST_RUNTIME) $(UNIT_VIEWS),$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
+$(addsuffix .deps.h,build/args.c $(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.ccx
 $(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/%.ccx
+build/main.c.deps.h build/cli.c.deps.h: src/cli_api.ccx
+build/cli.c.deps.h build/args.c.deps.h: runtime/args_api.ccx
 
 # The host view tool writes the header before the C file. Remove both when generation fails or
 # is interrupted, so that a fresh header never stands in for a stale or truncated C file.
