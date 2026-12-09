@@ -259,17 +259,6 @@ static void set_wasm_export(types::WasmExport *exports, unsigned *count, char *a
     exports[(*count)++] = (types::WasmExport){arg, symbol, loc};
 }
 
-/* A module may name private functions for a later link while it is compiled to a Wasm object or IR. */
-static void check_wasm_output(const char *format, unsigned exports, int module_input, source::Location loc)
-{
-    if (exports && target.format != types::OBJECT_WASM)
-        abi::fail(loc, "--wasm-export requires a WebAssembly target", target.name);
-    if (exports && abi::strcmp(format, "exe") && !module_input)
-        abi::fail(loc, "--wasm-export requires WebAssembly executable output or module input", target.name);
-    if (target.format == types::OBJECT_WASM && !abi::strcmp(format, "bin"))
-        abi::fail(loc, "WebAssembly target supports executable, object and IR output", target.name);
-}
-
 static void link_wasm_files(const char *output, const char *const *inputs, unsigned count,
                             const types::WasmExport *exports, unsigned export_count)
 {
@@ -375,7 +364,7 @@ int main(int argc, char **argv)
         if (optimization != types::OPT_NONE)
             abi::fail(loc, "optimization requires C, module or IR input", 0);
         choose_target(target_id, target_path, out, 0, libraries, library_count, 1);
-        check_wasm_output(format, wasm_export_count, 0, loc);
+        abi::wasm_output_check(&target, format, wasm_export_count, 0, loc);
         bare = abi::check_elf_options(&link, &target, exe, 0, loc);
         if (target.format == types::OBJECT_WASM)
             link_wasm_files(out, inputs, count, wasm_exports, wasm_export_count);
@@ -390,7 +379,7 @@ int main(int argc, char **argv)
     if (source_mode) {
         choose_target(!target_id && !target_path ? "riscv64-linux-lp64" : target_id, target_path, out, coverage_map,
                       libraries, library_count, exe);
-        check_wasm_output(format, wasm_export_count, !abi::strcmp(mode, "module"), loc);
+        abi::wasm_output_check(&target, format, wasm_export_count, !abi::strcmp(mode, "module"), loc);
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&link, &target, exe, coverage_map != 0, loc);
@@ -412,7 +401,7 @@ int main(int argc, char **argv)
         if (target_id && abi::strcmp(module.target, target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", target_id);
         choose_target(module.target, target_path, out, 0, libraries, library_count, exe);
-        check_wasm_output(format, wasm_export_count, 0, loc);
+        abi::wasm_output_check(&target, format, wasm_export_count, 0, loc);
         bare = abi::check_elf_options(&link, &target, exe, 0, loc);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
