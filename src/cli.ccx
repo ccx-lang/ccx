@@ -117,12 +117,13 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
                          "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
                          "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
     const source::Location loc = {0};
-    struct args::Parser parser = {argc, argv, 3};
+    struct args::Parser parser;
     struct args::Argument arg;
     args::Result result;
     unsigned char seen[OPTION_COUNT] = {0};
     if (argc < 3)
         abi::fail(loc, "usage", usage);
+    args::ccx_args_init(&parser, argc, argv, 3, args::LITERAL_OPTIONS);
     *options = (types::TestOptions){0};
     options->environment = argv + argc + 1;
     options->start_timeout_ms = 10000;
@@ -173,12 +174,13 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
 {
     const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-O0|-O1] [-o OUTPUT]";
     const source::Location loc = {0};
-    struct args::Parser parser = {argc, argv, 3};
+    struct args::Parser parser;
     struct args::Argument arg;
     args::Result result;
     unsigned char seen[OPTION_COUNT] = {0};
     if (argc < 3)
         abi::fail(loc, "usage", usage);
+    args::ccx_args_init(&parser, argc, argv, 3, args::LITERAL_OPTIONS);
     *build = (struct cli::BuildCommand){0};
     build->manifest = argv[2];
     build->options.program = argv[0];
@@ -229,10 +231,11 @@ static void add_wasm_export(struct cli::CompileCommand *compile, char *value, so
 extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileCommand *compile)
 {
     const source::Location loc = {0};
-    struct args::Parser parser = {argc, argv, 1};
+    struct args::Parser parser;
     struct args::Argument arg;
     args::Result result;
     unsigned char seen[OPTION_COUNT] = {0};
+    args::ccx_args_init(&parser, argc, argv, 1, args::LITERAL_OPTIONS);
     *compile = (struct cli::CompileCommand){0};
     compile->format = "obj";
     while ((result = args::ccx_args_next(&parser, compile_options, sizeof compile_options / sizeof compile_options[0], &arg)) != args::END) {

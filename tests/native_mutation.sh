@@ -386,8 +386,8 @@ expect_text "mutation string object exceeds available read-only section capacity
 
 # Support code: argument parsing, SHA-256, string functions and file-system-free build-driver logic.
 expect_run 0 tests/native/support/args.build --mutate --min-mutation-score=100
-expect_rows '^Baseline: 3 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 100% \(20 killed, 0 survived, 0 uncovered, 0 errors\)$'
+expect_rows '^Baseline: 6 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 100% \(52 killed, 0 survived, 0 uncovered, 0 errors\)$'
 
 # Mutants of these loops that never finish end at the time limit derived from each test's baseline
 # run; the million-byte digest test needs longer and runs only without --mutate. The survivors are
