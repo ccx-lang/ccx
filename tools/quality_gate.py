@@ -28,6 +28,7 @@ HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/version.ccx", ROOT / "src/main
 UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
+BYTE_CHECK_SOURCE = Path("tests/modules/bytes_check.ccx")
 NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.ccx")
 COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
 COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
@@ -519,7 +520,9 @@ def verify_coverage_formats(tool, report):
 
 def clang_view(module, directory):
     """Write the C view of a plain module for a Clang reference build."""
-    view = directory / f"{module.stem}.c"
+    # LLVM uses this path to exclude test sources from the coverage totals.
+    view = directory / module.with_suffix(".c")
+    view.parent.mkdir(parents=True, exist_ok=True)
     view.write_text(c_view.c_view((ROOT / module).read_text()))
     return view
 
@@ -758,6 +761,8 @@ def coverage(cov, profdata, cli, unit, runtime, report):
              *options], log)
     data = json.loads(summary.read_text())["data"][0]
     paths = {Path(item["filename"]).resolve() for item in data["files"]}
+    if any(path.name == BYTE_CHECK_SOURCE.with_suffix(".c").name for path in paths):
+        raise GateError(f"LLVM coverage must exclude the bytes_check test driver. See {summary}")
     for source in (BYTE_MODULE, *HOST_MODULES):
         if source not in paths:
             raise GateError(f"LLVM coverage must include the original {source.relative_to(ROOT)} source")
@@ -860,7 +865,7 @@ def mutations(clang, cli, seed, host_views, report):
     # The instrumented compiler writes its profile here instead of the working directory.
     profile_env = {**os.environ, "LLVM_PROFILE_FILE": str(directory / "%p.profraw")}
     command([cli, "build", manifest, "--emit=host-c", "-o", host_c], log, profile_env)
-    build(clang, [clang_view(Path("tests/modules/bytes_check.ccx"), directory), host_c], binary, ["-O1"], log)
+    build(clang, [clang_view(BYTE_CHECK_SOURCE, directory), host_c], binary, ["-O1"], log)
     command([binary], directory / "test.log", expected=2)
 
 
@@ -1044,7 +1049,7 @@ def run(args, report):
         raise GateError(f"invalid pass diagnostic lost its location or pass name. See {invalid_pass_log}")
     command([cli, "build", "tests/modules/bytes_host.ccx", "--emit=host-c", "-o", host_c], build_log, env)
     host_view = module_overlay(report, BYTE_MODULE, host_c)
-    build(clang, [clang_view(Path("tests/modules/bytes_check.ccx"), report), BYTE_MODULE], runtime,
+    build(clang, [clang_view(BYTE_CHECK_SOURCE, report), BYTE_MODULE], runtime,
           [*host_view, *flags], build_log)
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)

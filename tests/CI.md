@@ -8,7 +8,7 @@
 
 | 类别 | 依赖 | 检查 | CI 中的位置 | 本地门禁 |
 | --- | --- | --- | --- | --- |
-| 测试质量 | 源码与测试 | LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
+| 测试质量 | 源码与测试 | LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
 | 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试。只改 Markdown 的提交由提交钩子校验暂存的片段 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本。x86-64 的 Intel 与 Rosetta 任务生成相同的 Stage 3，分别在原生和转译环境中运行这些脚本 | 本机宿主版 |
 | 宿主系统行为 | 宿主操作系统 | 运行时模块的文件、内存和进程接口，`ccx test` 的进程隔离、超时、信号、并发和进程组清理 | Linux quality 覆盖 Linux，macOS check 覆盖 macOS。Stage 3 驱动原生单测时，同时覆盖由 CCX 编译的测试驱动 | 本机系统 |
