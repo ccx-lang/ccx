@@ -203,13 +203,13 @@ static const types::SourceModule *read_name(Frontend *c, types::Parser *p, char 
 {
     const types::SourceModule *found;
     source::Location loc = p->loc;
-    abi::name(p, id);
+    abi::module_identifier(p, id);
     if (!abi::take(p, "::"))
         return 0;
     found = visible_import(c, id);
     if (!found)
         abi::fail(loc, "unknown module import alias", id);
-    abi::name(p, id);
+    abi::module_identifier(p, id);
     return found;
 }
 
@@ -354,10 +354,12 @@ static int identifier(const char *s);
 static int type_token(Frontend *c, const types::Parser *p)
 {
     const char *token = p->text;
-    if (integer_specifier(token) || !abi::strcmp(token, "_Bool") || !abi::strcmp(token, "void") ||
+    types::BooleanKeyword boolean = abi::boolean_keyword(token);
+    if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) ||
+        !abi::strcmp(token, "_Bool") || !abi::strcmp(token, "void") ||
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
-    if (identifier(token)) {
+    if (boolean == types::BOOL_KEYWORD_NONE && identifier(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -837,7 +839,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
             if (name_start)
                 *name_start = p->token_start;
             check_test_name(c, p->text, p->loc);
-            abi::name(p, id);
+            abi::module_identifier(p, id);
         }
         abi::expect(p, ")");
         if (is(c, "["))
@@ -849,7 +851,7 @@ static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE]
         if (name_start)
             *name_start = p->token_start;
         check_test_name(c, p->text, p->loc);
-        abi::name(p, id);
+        abi::module_identifier(p, id);
     }
     return array_suffix(c, t);
 }
@@ -1003,7 +1005,7 @@ static CType enum_type(Frontend *c, int file_scope)
             Local *enumerator;
             loc = p->loc;
             check_test_name(c, p->text, loc);
-            abi::name(p, id);
+            abi::module_identifier(p, id);
             check_test_declaration(c, id, loc);
             scoped_symbol(symbol, c->unit, id, loc);
             if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
@@ -1071,7 +1073,7 @@ static CType base_type(Frontend *c, int file_scope)
     unsigned ref = 0, extent = 0;
     if (integer_specifier(p->text)) {
         base = integer_base(c, &qualified);
-    } else if (abi::take(p, "_Bool")) {
+    } else if (abi::take(p, "bool") || abi::take(p, "_Bool")) {
         base = C_BOOL;
     } else if (abi::take(p, "void")) {
         base = C_VOID;
@@ -1276,7 +1278,8 @@ static int unsigned_type(Frontend *c, CType t)
 
 static int null_constant(Frontend *c, Expr e)
 {
-    return integer_type(c, e.type) && !e.lvalue && !e.value.name[0] && !e.value.integer;
+    return integer_type(c, e.type) && kind(c, e.type) != C_BOOL &&
+           !e.lvalue && !e.value.name[0] && !e.value.integer;
 }
 
 static CType common_pointer(Frontend *c, CType left, CType right, int relational, source::Location loc)
@@ -1792,6 +1795,13 @@ static Expr integer_literal(Frontend *c)
     return rvalue(type, integer(loc, n));
 }
 
+static Expr boolean_literal(Frontend *c, types::BooleanKeyword keyword)
+{
+    source::Location loc = c->p->loc;
+    abi::next(c->p);
+    return rvalue(scalar(c, C_BOOL), integer(loc, keyword == types::BOOL_KEYWORD_TRUE));
+}
+
 enum {
     PREC_LOGICAL_OR = 1, PREC_LOGICAL_AND, PREC_BIT_OR, PREC_BIT_XOR, PREC_BIT_AND,
     PREC_EQUALITY, PREC_RELATIONAL, PREC_SHIFT, PREC_ADDITIVE, PREC_MULTIPLICATIVE
@@ -1931,7 +1941,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
         if (kind(c, type) != C_RECORD)
             abi::fail(loc, "offsetof requires a structure member", 0);
         record = &c->records[c->types[type].ref];
-        abi::name(p, id);
+        abi::module_identifier(p, id);
         field = record->find_member(id);
         if (!complete_record(c, record) || !field || field->method >= 0)
             abi::fail(loc, "offsetof requires a data member of a complete structure", id);
@@ -1974,14 +1984,14 @@ static void enter_constant(Frontend *c, source::Location loc)
 
 static Expr constant_conditional(Frontend *c);
 
-/* Truncate to the target width and extend by its signedness, then apply the integer promotions. */
+/* Convert booleans to zero or one. Other casts truncate, extend and apply integer promotions. */
 static Expr constant_cast(Frontend *c, CType dest, Expr value, source::Location loc)
 {
     types::uint64_t bits = constant_bits(c, value);
     unsigned alignment, size = layout(c, dest, &alignment, loc);
-    if (kind(c, dest) == C_BOOL) {
-        bits = bits != 0;
-    } else if (size < 8) {
+    if (kind(c, dest) == C_BOOL)
+        return constant_result(c, dest, bits != 0, loc);
+    if (size < 8) {
         types::uint64_t sign = 1UL << (size * 8 - 1), mask = sign + (sign - 1);
         int negative = (bits & sign) != 0 &&
                        (character_type(c, dest) ? character_signed(c, dest) : !unsigned_type(c, dest));
@@ -1994,6 +2004,7 @@ static Expr constant_unary(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
+    types::BooleanKeyword boolean = abi::boolean_keyword(p->text);
     Expr result;
     enter_constant(c, loc);
     if (type_parenthesis(c)) {
@@ -2010,6 +2021,7 @@ static Expr constant_unary(Frontend *c)
         abi::next(p);
         result = constant_unary(c);
         n = constant_bits(c, result);
+        result.type = promoted(c, result.type, scalar(c, C_INT));
         if (op == '-') {
             if (!unsigned_type(c, result.type) &&
                 result.value.integer == (lower_type(c, result.type, loc) == types::I32 ? (-2147483647 - 1) : (-9223372036854775807L - 1)))
@@ -2026,6 +2038,8 @@ static Expr constant_unary(Frontend *c)
         result = alignment_of(c, loc);
     } else if (abi::take(p, "__builtin_offsetof")) {
         result = offset_of(c, loc);
+    } else if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE) {
+        result = boolean_literal(c, boolean);
     } else if (p->text[0] == '\'') {
         result = rvalue(scalar(c, C_INT), integer(loc, abi::c_character_constant(p, (int)c->target->char_signed)));
     } else if (p->text[0] >= '0' && p->text[0] <= '9') {
@@ -2073,7 +2087,7 @@ static types::int64_t constant_signed_op(Frontend *c, char op, types::int64_t a,
 
 static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, source::Location loc)
 {
-    CType t = op == '<' || op == '>' ? left.type : promoted(c, left.type, right.type);
+    CType t = promoted(c, left.type, op == '<' || op == '>' ? scalar(c, C_INT) : right.type);
     types::uint64_t a = constant_bits(c, left), b = constant_bits(c, right), value;
     int wide = lower_type(c, t, loc) == types::I64;
     int uns = unsigned_type(c, t);
@@ -2221,6 +2235,7 @@ static Expr primary(Frontend *c)
 {
     types::Parser *p = c->p;
     source::Location loc = p->loc;
+    types::BooleanKeyword boolean = abi::boolean_keyword(p->text);
     if (abi::take(p, "(")) {
         Expr e = expression(c);
         abi::expect(p, ")");
@@ -2228,6 +2243,8 @@ static Expr primary(Frontend *c)
     }
     if (abi::take(p, "__builtin_offsetof"))
         return offset_of(c, loc);
+    if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE)
+        return boolean_literal(c, boolean);
     if (identifier(p->text)) {
         char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
         const types::SourceModule *imported = read_name(c, p, id);
@@ -2360,7 +2377,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
         }
         if (kind(c, base.type) != C_RECORD || !base.lvalue)
             abi::fail(loc, "member access requires an addressable structure", 0);
-        abi::name(p, id);
+        abi::module_identifier(p, id);
         r = &c->records[c->types[base.type].ref];
         if (!complete_record(c, r))
             abi::fail(loc, "incomplete structure type", r->name);
@@ -2460,6 +2477,8 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
         op->args[0] = v;
         source = rvalue(wide, c->result(op, types::I64));
     } else if (to == C_POINTER && integer_type(c, source.type)) {
+        if (from == C_BOOL)
+            abi::fail(loc, "cannot cast a boolean value to a pointer", 0);
         v = convert(c, source, pointer_integer(c, 1), loc);
         op = c->append(loc, types::CAST);
         abi::strcpy(op->name, "inttoptr");
@@ -3612,14 +3631,14 @@ static void statement_body(Frontend *c)
     } else if (abi::take(p, "goto")) {
         char id[types::NAME_SIZE];
         Label *dest;
-        abi::name(p, id);
+        abi::module_identifier(p, id);
         abi::expect(p, ";");
         dest = label(c, loc, id);
         c->jump(dest->block, loc);
     } else if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
         char id[types::NAME_SIZE];
         Label *dest;
-        abi::name(p, id);
+        abi::module_identifier(p, id);
         abi::expect(p, ":");
         dest = label(c, loc, id);
         if (dest->defined)
@@ -3835,7 +3854,11 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     const char *symbol;
     CType from;
     types::int64_t addend = 0;
-    int addressed = abi::take(p, "&");
+    int addressed;
+
+    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE)
+        return 0;
+    addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {
         unsigned id = string_object(c);
         symbol = c->module->globals[id].name;
@@ -3951,8 +3974,9 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
     } else {
         if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
             unsigned align, size = layout(c, type, &align, loc);
-            types::uint64_t value = constant_bits(c, constant_expression(c));
-            if (kind(c, type) == C_POINTER && value != 0)
+            Expr initializer = constant_expression(c);
+            types::uint64_t value = constant_bits(c, initializer);
+            if (kind(c, type) == C_POINTER && !null_constant(c, initializer))
                 abi::fail(loc, "static pointer initializer requires a null constant or symbol address", 0);
             abi::put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
         }
@@ -4158,7 +4182,7 @@ static void impl_block(Frontend *c)
     ImplMethod *methods = 0;
     unsigned count = 0, i;
     abi::expect(p, "impl");
-    abi::name(p, local_tag);
+    abi::module_identifier(p, local_tag);
     if (is(c, "::"))
         abi::fail(loc, "impl requires a structure owned by this module", local_tag);
     scoped_symbol(tag, c->unit, local_tag, loc);
@@ -4267,7 +4291,7 @@ static void test_mutation(Frontend *c)
     abi::expect(p, "mutate");
     abi::expect(p, "[");
     if (abi::take(p, "module")) {
-        abi::name(p, id);
+        abi::module_identifier(p, id);
         selection.owner = visible_import(c, id);
         if (!selection.owner || selection.owner->kind != types::MODULE_SOURCE)
             abi::fail(selection.loc, "mutation target must be an imported source module", id);
@@ -4283,7 +4307,7 @@ static void test_mutation(Frontend *c)
         }
     }
     while (abi::take(p, ",")) {
-        abi::name(p, id);
+        abi::module_identifier(p, id);
         selection.groups |= mutation_group(id, selection.loc);
     }
     if (p->loc.line != selection.loc.line)
@@ -4325,7 +4349,7 @@ static void test_definition(Frontend *c)
         char option[types::NAME_SIZE];
         source::Location at = p->loc;
         types::int64_t status;
-        abi::name(p, option);
+        abi::module_identifier(p, option);
         if (abi::strcmp(option, "exit"))
             abi::fail(at, "unknown test option", option);
         abi::expect(p, "=");
@@ -4337,7 +4361,7 @@ static void test_definition(Frontend *c)
         if (abi::take(p, ",")) {
             unsigned size;
             at = p->loc;
-            abi::name(p, option);
+            abi::module_identifier(p, option);
             if (abi::strcmp(option, "stderr"))
                 abi::fail(at, "unknown test option", option);
             abi::expect(p, "=");
@@ -4356,7 +4380,7 @@ static void test_definition(Frontend *c)
     while (is(c, "#"))
         test_mutation(c);
     abi::expect(p, "void");
-    abi::name(p, test_name);
+    abi::module_identifier(p, test_name);
     check_test_declaration(c, test_name, loc);
     abi::expect(p, "(");
     abi::expect(p, "void");
@@ -4477,7 +4501,7 @@ static void external(Frontend *c)
             abi::fail(loc, "member method linkage follows its structure", id_text);
         if (index < 0 || !c->records[index].complete)
             abi::fail(loc, "unknown method structure tag", id_text);
-        abi::name(c->p, member);
+        abi::module_identifier(c->p, member);
         if (c->test.source && (unsigned)index < c->test.records) {
             char qualified[2 * types::NAME_SIZE + 1];
             abi::strcpy(qualified, id_text);

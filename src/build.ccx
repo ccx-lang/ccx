@@ -114,7 +114,7 @@ static void read_module_name(types::Parser *p, char out[types::NAME_SIZE])
     for (;;) {
         char component[types::NAME_SIZE];
         types::size_t size;
-        abi::name(p, component);
+        abi::module_identifier(p, component);
         size = abi::strlen(component);
         if (size + length >= types::NAME_SIZE)
             abi::fail(p->loc, "module name exceeds length limit", component);
@@ -421,7 +421,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         abi::expect(p, "import");
         read_module_name(p, id);
         abi::expect(p, "as");
-        abi::name(p, import.alias);
+        abi::module_identifier(p, import.alias);
         abi::expect(p, ";");
         if (!enabled)
             continue;
@@ -630,12 +630,23 @@ static void host_prototype(HostText *text, const types::SourceModule *unit, cons
     abi::host_resize(declaration.data, 0);
 }
 
+static const char *host_boolean_spelling(const char *token)
+{
+    switch (abi::boolean_keyword(token)) {
+    case types::BOOL_KEYWORD_TYPE: return "_Bool";
+    case types::BOOL_KEYWORD_TRUE: return "((_Bool)1)";
+    case types::BOOL_KEYWORD_FALSE: return "((_Bool)0)";
+    default: return 0;
+    }
+}
+
 static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
                        types::Parser *first, const char *end)
 {
     const char *start = first->token_start;
     unsigned at = host_edit_at(unit, start), braces = 0;
     for (;;) {
+        const char *boolean;
         if (at < unit->host_edit_count) {
             const types::HostEdit *edit = &unit->host_edits[at];
             if (edit->start < end && edit->start <= first->token_start) {
@@ -676,6 +687,10 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
                 text->append("   ", 3);
                 start = linkage.token_start + linkage.token_size;
             }
+        } else if ((boolean = host_boolean_spelling(first->text)) != 0) {
+            text->append(start, (types::size_t)(first->token_start - start));
+            text->append(boolean, abi::strlen(boolean));
+            start = first->token_start + first->token_size;
         } else {
             if (!abi::strcmp(first->text, "{"))
                 ++braces;

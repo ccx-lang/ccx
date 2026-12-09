@@ -1034,6 +1034,46 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=ir tests/language/bitwise.ccx -o "$tmp/bitwise.ir"
 "$ccx" --emit=exe tests/language/bitwise.ccx -o "$tmp/bitwise"
 "$ccx" --emit=exe tests/language/boolean.ccx -o "$tmp/boolean"
+for keyword in bool true false; do
+    printf 'module tests.invalid;\nint %s;\n' "$keyword" > "$tmp/boolean_keyword.ccx"
+    single_reject "boolean_keyword.ccx:2:5: keyword cannot be used as an identifier: $keyword" "$tmp/boolean_keyword.ccx"
+done
+printf 'module tests.invalid;\nimport target.layout as true;\n' > "$tmp/boolean_import.ccx"
+single_reject 'boolean_import.ccx:2:25: keyword cannot be used as an identifier: true' "$tmp/boolean_import.ccx"
+printf 'module tests.invalid;\nint main(void) { true = false; return 0; }\n' > "$tmp/boolean_lvalue.ccx"
+single_reject 'boolean_lvalue.ccx:2:23: assignment requires a modifiable lvalue' "$tmp/boolean_lvalue.ccx"
+for value in true 1 false '(false)' '(bool)0' '(_Bool)0'; do
+    printf 'module tests.invalid;\nstatic int *pointer = %s;\n' "$value" > "$tmp/boolean_pointer.ccx"
+    single_reject 'boolean_pointer.ccx:2:1: static pointer initializer requires a null constant or symbol address' \
+        "$tmp/boolean_pointer.ccx"
+done
+printf 'module tests.invalid;\nint main(void) { void *pointer = false; return pointer != 0; }\n' \
+    > "$tmp/boolean_local_pointer.ccx"
+single_reject 'boolean_local_pointer.ccx:2:23: incompatible C types' "$tmp/boolean_local_pointer.ccx"
+for cast in '(void *)false' '(int *)true' '(void *)(bool)value' '(void *)value'; do
+    printf 'module tests.invalid;\nint main(void) { _Bool value = false; return %s != 0; }\n' "$cast" \
+        > "$tmp/boolean_pointer_cast.ccx"
+    single_reject 'boolean_pointer_cast.ccx:2:46: cannot cast a boolean value to a pointer' \
+        "$tmp/boolean_pointer_cast.ccx"
+done
+printf 'module tests.integer_pointer_cast;\nint main(void) { return (void *)0 != 0; }\n' \
+    > "$tmp/integer_pointer_cast.ccx"
+"$ccx" --emit=ir "$tmp/integer_pointer_cast.ccx" -o "$tmp/integer_pointer_cast.ir"
+grep -Fq 'inttoptr ptr' "$tmp/integer_pointer_cast.ir"
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.boolean tests/language/boolean.ccx\nentry tests.boolean\n' \
+    > "$tmp/boolean.build"
+"$ccx" build "$tmp/boolean.build" --emit=host-c -o "$tmp/boolean.c"
+grep -Fq 'static _Bool literal_values[] = {((_Bool)1), ((_Bool)0)};' "$tmp/boolean.c"
+grep -Fq '"bool true false"' "$tmp/boolean.c"
+clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
+if [ -n "$clang" ]; then
+    "$clang" -std=c11 -Werror "$tmp/boolean.c" -o "$tmp/boolean_host"
+    status=0
+    "$tmp/boolean_host" || status=$?
+    test "$status" = 42
+else
+    skip_check clang 'no Clang for the C11 boolean projection; set CCX_TEST_CLANG'
+fi
 "$ccx" --emit=ir tests/language/integer_widths.ccx -o "$tmp/integer_widths.ir"
 "$ccx" --emit=exe "$tmp/integer_widths.ir" -o "$tmp/integer_widths"
 grep -q 'load i16s' "$tmp/integer_widths.ir"
@@ -1234,6 +1274,7 @@ printf 'module t.data_reloc_defs;\nextern "C" int counter = 41;\nextern "C" int 
 "$ccx" --emit=obj "$tmp/data_reloc_defs.ccx" -o "$tmp/data_reloc_defs.o"
 "$ccx" --emit=obj tests/language/data_relocations.ccx -o "$tmp/data_reloc.o"
 "$ccx" --emit=ir tests/language/data_relocations.ccx -o "$tmp/data_reloc.ir"
+grep -Fxq 'local global @ccx.module.tests.data_relocations.null_pointer data 8, 8;' "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.address, 0, @counter;' "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.entries, 8, @increment;' "$tmp/data_reloc.ir"
 "$ccx" --emit=obj "$tmp/data_reloc.ir" -o "$tmp/data_reloc_from_ir.o"
@@ -1701,11 +1742,11 @@ for machine in arm64 x86_64; do
         arm64) profile=aarch64-macos-lp64 ;;
         x86_64) profile=x86-64-macos-lp64 ;;
     esac
-    for fixture in string_initializers constant_expressions; do
+    for fixture in string_initializers constant_expressions boolean; do
         "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
-        for fixture in string_initializers constant_expressions; do
+        for fixture in string_initializers constant_expressions boolean; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
             test "$status" = 42
