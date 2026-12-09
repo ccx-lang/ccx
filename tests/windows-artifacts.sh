@@ -9,6 +9,7 @@ mkdir -p "$out"
 
 "$ccx" --target="$target" --emit=exe --import-library=tests/targets/user32.imports tests/interop/pe/pe.ccx -o "$out/imports.exe"
 "$ccx" build tests/modules/build.ccx --target-file="targets/$target.target" -o "$out/modules.exe"
+"$ccx" --target="$target" --emit=exe tests/language/boolean.ccx -o "$out/boolean.exe"
 if [ -n "$clang" ]; then
     "$ccx" --target="$target" --emit=obj tests/interop/coff/coff_abi.ccx -o "$out/ccx.obj"
     "$ccx" --emit=obj tests/interop/coff/coff_bss.ir -o "$out/bss.obj"

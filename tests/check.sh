@@ -1034,6 +1034,28 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=ir tests/language/bitwise.ccx -o "$tmp/bitwise.ir"
 "$ccx" --emit=exe tests/language/bitwise.ccx -o "$tmp/bitwise"
 "$ccx" --emit=exe tests/language/boolean.ccx -o "$tmp/boolean"
+for keyword in bool true false; do
+    printf 'module tests.invalid;\nint %s;\n' "$keyword" > "$tmp/boolean_keyword.ccx"
+    single_reject "boolean_keyword.ccx:2:5: keyword cannot be used as an identifier: $keyword" "$tmp/boolean_keyword.ccx"
+done
+printf 'module tests.invalid;\nimport target.layout as true;\n' > "$tmp/boolean_import.ccx"
+single_reject 'boolean_import.ccx:2:25: keyword cannot be used as an identifier: true' "$tmp/boolean_import.ccx"
+printf 'module tests.invalid;\nint main(void) { true = false; return 0; }\n' > "$tmp/boolean_lvalue.ccx"
+single_reject 'boolean_lvalue.ccx:2:23: assignment requires a modifiable lvalue' "$tmp/boolean_lvalue.ccx"
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.boolean tests/language/boolean.ccx\nentry tests.boolean\n' \
+    > "$tmp/boolean.build"
+"$ccx" build "$tmp/boolean.build" --emit=host-c -o "$tmp/boolean.c"
+grep -Fq 'static _Bool literal_values[] = {((_Bool)1), ((_Bool)0)};' "$tmp/boolean.c"
+grep -Fq '"bool true false"' "$tmp/boolean.c"
+clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
+if [ -n "$clang" ]; then
+    "$clang" -std=c11 -Werror "$tmp/boolean.c" -o "$tmp/boolean_host"
+    status=0
+    "$tmp/boolean_host" || status=$?
+    test "$status" = 42
+else
+    skip_check clang 'no Clang for the C11 boolean projection; set CCX_TEST_CLANG'
+fi
 "$ccx" --emit=ir tests/language/integer_widths.ccx -o "$tmp/integer_widths.ir"
 "$ccx" --emit=exe "$tmp/integer_widths.ir" -o "$tmp/integer_widths"
 grep -q 'load i16s' "$tmp/integer_widths.ir"
@@ -1701,11 +1723,11 @@ for machine in arm64 x86_64; do
         arm64) profile=aarch64-macos-lp64 ;;
         x86_64) profile=x86-64-macos-lp64 ;;
     esac
-    for fixture in string_initializers constant_expressions; do
+    for fixture in string_initializers constant_expressions boolean; do
         "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
-        for fixture in string_initializers constant_expressions; do
+        for fixture in string_initializers constant_expressions boolean; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
             test "$status" = 42

@@ -1,29 +1,42 @@
 module tests.boolean;
-static _Bool global_true = 128;
+static bool global_true = 128;
 static _Bool global_false;
+static bool literal_values[] = {true, false};
+static const char spellings[] = "bool true false";
+
+_Static_assert(sizeof(bool) == sizeof(_Bool), "the two type spellings agree");
+_Static_assert(sizeof(true) == 1 && sizeof false == 1, "the literals are boolean");
+_Static_assert(sizeof(+true) == sizeof(int), "unary plus promotes bool");
+_Static_assert((true << 5) + ~false == 31 && -true == -1, "integer constant promotions");
 
 struct State {
-    _Bool flags[2];
+    bool flags[2];
     unsigned char guard;
 };
 
-static _Bool truth(unsigned long v) { return v; }
-static _Bool pointer_truth(const void *p) { return p; }
+static _Bool truth(unsigned long long v);
+static bool truth(unsigned long long v) { return v; }
+static bool pointer_truth(const void *p) { return p; }
 
 int main(void)
 {
-    struct State state = {{0, 256}, 42};
-    _Bool b = 0x100000000UL;
+    struct State state = {{false, 256}, 42};
+    bool b = 0x100000000ULL;
+    _Bool *legacy = &b;
     const void *pointer = &state;
 
     if (!b || !global_true || global_false || sizeof b != 1 || sizeof state != 3)
         return 1;
-    b = (_Bool)0;
+    *legacy = (bool)false;
     if (b || state.flags[0] || state.flags[1] != 1 || state.guard != 42)
         return 2;
-    if (!truth(0x100000000UL) || truth(0) || !pointer_truth(pointer) || pointer_truth(0))
+    if (!truth(0x100000000ULL) || truth(0) || !pointer_truth(pointer) || pointer_truth(0))
         return 3;
     state.flags[0] = pointer;
     state.flags[1] += 3;
-    return state.flags[0] && state.flags[1] && !(_Bool)(const void *)0 ? state.guard : 4;
+    if (!state.flags[0] || !state.flags[1] || (bool)(const void *)0)
+        return 4;
+    if (!true || false || !literal_values[0] || literal_values[1] || spellings[5] != 't')
+        return 5;
+    return state.guard;
 }

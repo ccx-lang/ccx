@@ -41,6 +41,9 @@ for (const name of ["core", "optimized", "roundtrip"]) {
     assert.equal(core.offsets(104), -7);
 }
 
+const booleanModule = new WebAssembly.Module(fs.readFileSync(`${directory}/boolean.wasm`));
+assert.equal(new WebAssembly.Instance(booleanModule).exports.run(), 42);
+
 const flow = exportsOf("flow", ["exchange", "wide_condition", "trap"]);
 assert.equal(flow.exchange(3, 7, 5), 73);
 assert.equal(flow.exchange(3, 7, 6), 37);

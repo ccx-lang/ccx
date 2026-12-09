@@ -179,6 +179,24 @@ extern "C" void name(Parser *p, char out[types::NAME_SIZE])
     next(p);
 }
 
+extern "C" types::BooleanKeyword boolean_keyword(const char *token)
+{
+    if (token[0] == 'b' && !abi::strcmp(token, "bool"))
+        return types::BOOL_KEYWORD_TYPE;
+    if (token[0] == 't' && !abi::strcmp(token, "true"))
+        return types::BOOL_KEYWORD_TRUE;
+    if (token[0] == 'f' && !abi::strcmp(token, "false"))
+        return types::BOOL_KEYWORD_FALSE;
+    return types::BOOL_KEYWORD_NONE;
+}
+
+extern "C" void module_identifier(Parser *p, char out[types::NAME_SIZE])
+{
+    if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE)
+        abi::fail(p->loc, "keyword cannot be used as an identifier", p->text);
+    name(p, out);
+}
+
 static uint64_t digits(const char *s, unsigned base, uint64_t max, const Parser *p)
 {
     uint64_t value = 0;
