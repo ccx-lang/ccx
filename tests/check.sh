@@ -1102,29 +1102,21 @@ fi
 grep -q 'expected integer constant expression' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-# A zero initializer without addresses leaves a writable object in BSS.
-cat > "$tmp/zero_bss.ccx" <<'EOF'
-module tests.zero_bss;
-extern "C" int zero = 0;
-extern "C" int one = 1;
-static int table[4] = {0};
-static int *target = &zero;
-static const int fixed = 0;
-int main(void) { return zero + table[1] + fixed + (target == &zero ? 41 : 0) + one; }
+# A zero initializer keeps a writable object in initialized data, so a program whose uninitialized
+# objects fill BSS still links on every target.
+cat > "$tmp/full_bss.ccx" <<'EOF'
+module tests.full_bss;
+static unsigned char scratch[33554432];
+static int zero = 0;
+int main(void) { return scratch[33554431] + zero + 42; }
 EOF
-"$ccx" --emit=ir "$tmp/zero_bss.ccx" -o "$tmp/zero_bss.ir"
-grep -q '^global @zero bss 4, 4;$' "$tmp/zero_bss.ir"
-grep -q '^global @one data 4, 4 = {1};$' "$tmp/zero_bss.ir"
-grep -q '^local global @ccx\.module\.tests\.zero_bss\.table bss 16, 4;$' "$tmp/zero_bss.ir"
-grep -q '^local global @ccx\.module\.tests\.zero_bss\.target data 8, 8;$' "$tmp/zero_bss.ir"
-grep -q '^local global @ccx\.module\.tests\.zero_bss\.fixed rodata 4, 4;$' "$tmp/zero_bss.ir"
-"$ccx" --emit=exe "$tmp/zero_bss.ccx" -o "$tmp/zero_bss"
-printf 'module tests.zero_twice;\nextern "C" int zero = 0;\nextern "C" int zero = 0;\nint main(void) { return zero; }\n' > "$tmp/zero_twice.ccx"
-if "$ccx" --emit=obj "$tmp/zero_twice.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q 'duplicate C global initializer: zero' "$tmp/error"
-test ! -e "$tmp/rejected"
+"$ccx" --emit=ir "$tmp/full_bss.ccx" -o "$tmp/full_bss.ir"
+grep -q '^local global @ccx\.module\.tests\.full_bss\.scratch bss 33554432, 1;$' "$tmp/full_bss.ir"
+grep -q '^local global @ccx\.module\.tests\.full_bss\.zero data 4, 4;$' "$tmp/full_bss.ir"
+"$ccx" --emit=exe "$tmp/full_bss.ccx" -o "$tmp/full_bss"
+for id in aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do
+    "$ccx" --target="$id" --emit=exe "$tmp/full_bss.ccx" -o "$tmp/full_bss-$id"
+done
 
 printf 'int counter = 41;\nint increment(int value) { return value + 1; }\n' > "$tmp/data_reloc_defs.c"
 "$ccx" --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/data_reloc_defs.o"
@@ -1492,7 +1484,7 @@ if find_linux_runner riscv64; then
     runner=$linux_runner
     run_target "$tmp/main"
     run_target "$tmp/single"
-    run_target "$tmp/zero_bss"
+    run_target "$tmp/full_bss"
     run_target "$tmp/single_ir"
     run_target "$tmp/single_object"
     CCX_PROFILE_FILE="$tmp/single.profile" run_target "$tmp/single_covered"

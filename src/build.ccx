@@ -1157,6 +1157,24 @@ static const char coverage_macos_io[] =
     "    return registered;\n"
     "}\n";
 
+/* A generated runtime defines an object that other objects reach as a private module object without
+   an initializer, so it stays in BSS like a C tentative definition. It is linked under this name. */
+static void runtime_link_name(types::Module *module, const char *private_name, const char *name)
+{
+    types::Global *global = &module->globals[abi::ir_global(module, private_name)];
+    unsigned i;
+    abi::strcpy(global->name, name);
+    global->internal = 0;
+    for (i = 0; i < module->count; ++i) {
+        types::Function *function = &module->functions[i];
+        for (unsigned j = 0; j < function->operations; ++j) {
+            types::Operation *op = &function->op[j];
+            if (op->kind == types::ADDRESS && !abi::strcmp(op->name, private_name))
+                abi::strcpy(op->name, name);
+        }
+    }
+}
+
 static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
                                        const types::Coverage *coverage, const HostText *map)
 {
@@ -1246,7 +1264,6 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     const char active_counts[] = "ccx.module.ccx.coverage_runtime.__ccx_coverage_active_counts";
     HostText text = {0};
     types::ObjectImage image = {"<coverage runtime>", 0, 0};
-    types::Global *storage;
     unsigned i;
     int macos = target->format == types::OBJECT_MACHO;
     if (coverage->entry_args < 0)
@@ -1291,17 +1308,7 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     text.append(finish, sizeof finish);
     abi::module_parse_single(path, text.data, target, module, 0, 0, 0);
     /* This object supplies the counter pointer used by all covered translation units. */
-    storage = &module->globals[abi::ir_global(module, active_counts)];
-    abi::strcpy(storage->name, "ccx.coverage.storage");
-    storage->internal = 0;
-    for (i = 0; i < module->count; ++i) {
-        types::Function *function = &module->functions[i];
-        for (unsigned j = 0; j < function->operations; ++j) {
-            types::Operation *op = &function->op[j];
-            if (op->kind == types::ADDRESS && !abi::strcmp(op->name, active_counts))
-                abi::strcpy(op->name, "ccx.coverage.storage");
-        }
-    }
+    runtime_link_name(module, active_counts, "ccx.coverage.storage");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
     if (!macos)
         abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")].name, "ccx.coverage.syscall6");
@@ -2200,7 +2207,7 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
                         "  finish(1);\n"
                         "}\n");
     if (suite->mutate) {
-        test_literal(&text, "extern \"C\" unsigned __ccx_test_active = 0;\n"
+        test_literal(&text, "static unsigned __ccx_test_active;\n"
                             "extern \"C\" const unsigned __ccx_test_first;\n"
                             "extern \"C\" const unsigned __ccx_test_last;\n"
                             "static unsigned char reached[");
@@ -2242,6 +2249,9 @@ static types::ObjectImage test_runtime(const types::Target *target, types::Modul
                         "}\n");
     text.append("", 1);
     abi::module_parse_single(path, text.data, target, module, 0, 0, 0);
+    /* Mutated objects read the mutation switch under its C name. */
+    if (suite->mutate)
+        runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
     abi::ir_validate(module);
     abi::compile(code, module, target, 0, 1);
     image.bytes = abi::object_image(target, module, code, 0, &image.size);
