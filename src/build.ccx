@@ -630,8 +630,10 @@ static void host_prototype(HostText *text, const types::SourceModule *unit, cons
     abi::host_resize(declaration.data, 0);
 }
 
-static const char *host_boolean_spelling(const char *token)
+static const char *host_token_spelling(const char *token)
 {
+    if (!abi::strcmp(token, "static_assert"))
+        return "_Static_assert";
     switch (abi::boolean_keyword(token)) {
     case types::BOOL_KEYWORD_TYPE: return "_Bool";
     case types::BOOL_KEYWORD_TRUE: return "((_Bool)1)";
@@ -646,7 +648,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
     const char *start = first->token_start;
     unsigned at = host_edit_at(unit, start), braces = 0;
     for (;;) {
-        const char *boolean;
+        const char *replacement;
         if (at < unit->host_edit_count) {
             const types::HostEdit *edit = &unit->host_edits[at];
             if (edit->start < end && edit->start <= first->token_start) {
@@ -673,7 +675,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
         }
         if (!abi::strcmp(first->text, "::"))
             abi::fail(first->loc, "host C output requires C linkage declarations in the module", 0);
-        if (unit->host_edit_count && !abi::strncmp(first->text, "__ccx_m_", 8))
+        if (unit->host_method_edits && !abi::strncmp(first->text, "__ccx_m_", 8))
             abi::fail(first->loc, "reserved method symbol prefix", first->text);
         if (!braces && !abi::strcmp(first->text, "export")) {
             text->append(start, (types::size_t)(first->token_start - start));
@@ -687,9 +689,9 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
                 text->append("   ", 3);
                 start = linkage.token_start + linkage.token_size;
             }
-        } else if ((boolean = host_boolean_spelling(first->text)) != 0) {
+        } else if ((replacement = host_token_spelling(first->text)) != 0) {
             text->append(start, (types::size_t)(first->token_start - start));
-            text->append(boolean, abi::strlen(boolean));
+            text->append(replacement, abi::strlen(replacement));
             start = first->token_start + first->token_size;
         } else {
             if (!abi::strcmp(first->text, "{"))

@@ -1093,6 +1093,31 @@ if "$ccx" --emit=obj "$tmp/bad_static_assert.ccx" -o "$tmp/rejected" 2>"$tmp/err
 fi
 grep -q 'static assertion failed: broken layout' "$tmp/error"
 test ! -e "$tmp/rejected"
+"$ccx" --emit=exe tests/language/static_assertions.ccx -o "$tmp/static_assertions"
+printf 'module tests.invalid;\nstatic_assert(false);\n' > "$tmp/no_message_assert.ccx"
+single_reject 'no_message_assert.ccx:2:1: static assertion failed' "$tmp/no_message_assert.ccx"
+grep -Fxq "$tmp/no_message_assert.ccx:2:1: static assertion failed" "$tmp/error"
+printf 'module tests.invalid;\nstruct Entry { static_assert(0, "field " "check"); int value; };\n' \
+    > "$tmp/member_assert.ccx"
+single_reject 'member_assert.ccx:2:16: static assertion failed: field check' "$tmp/member_assert.ccx"
+printf 'module tests.invalid;\nint main(void) { static_assert(0); return 0; }\n' > "$tmp/block_assert.ccx"
+single_reject 'block_assert.ccx:2:18: static assertion failed' "$tmp/block_assert.ccx"
+printf 'module tests.invalid;\nstatic_assert(1, 5);\n' > "$tmp/bad_assert_message.ccx"
+single_reject 'bad_assert_message.ccx:2:1: static assertion requires a string literal' "$tmp/bad_assert_message.ccx"
+printf 'module tests.invalid;\nint static_assert;\n' > "$tmp/assert_keyword.ccx"
+single_reject 'assert_keyword.ccx:2:5: keyword cannot be used as an identifier: static_assert' "$tmp/assert_keyword.ccx"
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.static_assertions tests/language/static_assertions.ccx\nentry tests.static_assertions\n' \
+    > "$tmp/static_assertions.build"
+"$ccx" build "$tmp/static_assertions.build" --emit=host-c -o "$tmp/static_assertions.c"
+grep -Fxq '_Static_assert(1, "");' "$tmp/static_assertions.c"
+grep -Fq '/* static_assert text in comments and messages' "$tmp/static_assertions.c"
+grep -Fq '"static_assert " "message"' "$tmp/static_assertions.c"
+if [ -n "$clang" ]; then
+    "$clang" -std=c11 -pedantic-errors -Werror "$tmp/static_assertions.c" -o "$tmp/static_assertions_host"
+    status=0
+    "$tmp/static_assertions_host" || status=$?
+    test "$status" = 42
+fi
 "$ccx" --emit=exe "$tmp/bitwise.ir" -o "$tmp/bitwise_from_ir"
 cmp "$tmp/bitwise" "$tmp/bitwise_from_ir"
 
@@ -1548,6 +1573,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe tests/language/members.ccx -o "$tmp/${arch}_members"
     "$ccx" --target="$profile" --emit=exe tests/language/bitwise.ccx -o "$tmp/${arch}_bitwise"
     "$ccx" --target="$profile" --emit=exe tests/language/boolean.ccx -o "$tmp/${arch}_boolean"
+    "$ccx" --target="$profile" --emit=exe tests/language/static_assertions.ccx -o "$tmp/${arch}_static_assertions"
     "$ccx" --target="$profile" --emit=exe tests/language/integer_widths.ccx -o "$tmp/${arch}_integer_widths"
     "$ccx" --target="$profile" --emit=exe tests/language/layout_c11.ccx -o "$tmp/${arch}_layout_c11"
     "$ccx" --target="$profile" --emit=exe tests/language/unions.ccx -o "$tmp/${arch}_unions"
@@ -1677,6 +1703,7 @@ if find_linux_runner riscv64; then
     run_target "$tmp/constant_expressions_from_ir"
     run_target "$tmp/bitwise"
     run_target "$tmp/boolean"
+    run_target "$tmp/static_assertions"
     run_target "$tmp/integer_widths"
     run_target "$tmp/layout_c11"
     run_target "$tmp/unions"
@@ -1725,7 +1752,7 @@ for machine in aarch64 x86_64; do
     esac
     if find_linux_runner "$machine"; then
         runner=$linux_runner
-        for fixture in ir_operations members members_from_ir bitwise boolean integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
+        for fixture in ir_operations members members_from_ir bitwise boolean static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then
@@ -1742,11 +1769,11 @@ for machine in arm64 x86_64; do
         arm64) profile=aarch64-macos-lp64 ;;
         x86_64) profile=x86-64-macos-lp64 ;;
     esac
-    for fixture in string_initializers constant_expressions boolean; do
+    for fixture in string_initializers constant_expressions boolean static_assertions; do
         "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
-        for fixture in string_initializers constant_expressions boolean; do
+        for fixture in string_initializers constant_expressions boolean static_assertions; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
             test "$status" = 42

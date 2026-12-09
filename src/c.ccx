@@ -932,7 +932,7 @@ static void record_body(Frontend *c, Record *r, unsigned index)
     while (!abi::take(p, "}")) {
         source::Location loc = p->loc;
         CType base;
-        if (is(c, "_Static_assert")) {
+        if (abi::static_assert_keyword(p->text)) {
             static_assertion(c);
             continue;
         }
@@ -2216,19 +2216,25 @@ static void static_assertion(Frontend *c)
     source::Location loc = p->loc;
     Expr check;
     unsigned size;
-    unsigned char *message;
-    abi::expect(p, "_Static_assert");
+    unsigned char *message = 0;
+    const char *closing;
+    abi::next(p);
     abi::expect(p, "(");
     check = constant_expression(c);
-    abi::expect(p, ",");
-    if (!is(c, "\""))
-        abi::fail(loc, "static assertion requires a string literal", 0);
-    message = string_bytes(p, &size);
+    if (abi::take(p, ",")) {
+        if (!is(c, "\""))
+            abi::fail(loc, "static assertion requires a string literal", 0);
+        message = string_bytes(p, &size);
+    }
+    closing = p->token_start;
     abi::expect(p, ")");
     abi::expect(p, ";");
     if (!check.value.integer)
         abi::fail(loc, "static assertion failed", (const char *)message);
-    abi::host_resize(message, 0);
+    if (message)
+        abi::host_resize(message, 0);
+    else if (c->host_c)
+        abi::strcpy(host_edit(c, closing, closing)->text, ", \"\"");
 }
 
 static Expr primary(Frontend *c)
@@ -2311,6 +2317,7 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
 {
     types::HostEdit *edit = host_edit(c, start, start);
     int has_arguments = c->prototypes[id].argc > 1;
+    c->unit->host_method_edits = 1;
     /* A call wrapping an earlier call at the same position must open first. */
     edit->order = -edit->order;
     host_method_name(edit->text, c->module->functions[id].name);
@@ -3373,7 +3380,7 @@ static void compound(Frontend *c, unsigned scope)
     while (!abi::take(c->p, "}")) {
         if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
             c->enter_block(c->new_block(c->p->loc));
-        if (is(c, "_Static_assert"))
+        if (abi::static_assert_keyword(c->p->text))
             static_assertion(c);
         else if (starts_type(c))
             declaration(c, scope);
@@ -4233,6 +4240,7 @@ static void impl_block(Frontend *c)
         skip_method_body(c, id_text);
     }
     if (c->host_c) {
+        c->unit->host_method_edits = 1;
         host_edit(c, start, header_end);
         host_edit(c, p->token_start, p->token_start + 1);
     }
@@ -4443,7 +4451,7 @@ static void external(Frontend *c)
         }
         abi::fail(loc, "module directives belong before the declarations in the import list", 0);
     }
-    if (is(c, "_Static_assert")) {
+    if (abi::static_assert_keyword(c->p->text)) {
         if (c->exporting)
             abi::fail(loc, "static assertion cannot be exported", 0);
         static_assertion(c);
