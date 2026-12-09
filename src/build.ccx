@@ -412,7 +412,10 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
             import.module = &builtins[0];
         if (!import.module && !abi::strcmp(id, builtins[1].name) && !abi::strcmp(target->os, "linux"))
             import.module = &builtins[1];
-        if (!import.module && m->single)
+        if (!import.module && !abi::strcmp(id, builtins[1].name))
+            abi::fail(import.loc, "target module requires a Linux target", id);
+        /* A manifest cannot supply a target module either, so only source modules get the hint. */
+        if (!import.module && m->single && abi::strncmp(id, "target.", 7))
             abi::fail(import.loc, "single-file compilation imports only target modules; use ccx build with a manifest", id);
         if (!import.module)
             abi::fail(import.loc, "unknown imported module", id);

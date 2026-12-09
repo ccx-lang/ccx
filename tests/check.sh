@@ -43,6 +43,19 @@ printf 'module target.own;\nint main(void) { return 0; }\n' > "$tmp/reserved.ccx
 single_reject 'module name reserved for target declarations' "$tmp/reserved.ccx"
 printf 'module example.unused;\nstatic int unused(void) { return 1; }\nint main(void) { return 0; }\n' > "$tmp/unused.ccx"
 single_reject 'unreferenced private definition: unused' "$tmp/unused.ccx"
+# target.linux exists only on Linux targets, and a manifest cannot supply it or another target module.
+printf 'module example.linux_only;\nimport target.linux as linux;\nint main(void) { return linux::SYS_EXIT > 0 ? 0 : 1; }\n' \
+    > "$tmp/linux_only.ccx"
+"$ccx" --emit=obj "$tmp/linux_only.ccx" -o "$tmp/linux_only.o"
+single_reject 'target module requires a Linux target: target.linux' --target=aarch64-macos-lp64 "$tmp/linux_only.ccx"
+printf 'module example.linux_only %s\nentry example.linux_only\n' "$tmp/linux_only.ccx" > "$tmp/linux_only.build"
+if "$ccx" build "$tmp/linux_only.build" --target-file=targets/aarch64-macos-lp64.target -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'target module requires a Linux target: target.linux' "$tmp/error"
+test ! -e "$tmp/rejected"
+printf 'module example.unknown_target;\nimport target.missing as missing;\nint main(void) { return 0; }\n' > "$tmp/unknown_target.ccx"
+single_reject 'unknown imported module: target.missing' "$tmp/unknown_target.ccx"
 
 # Compile modules in dependency order and link a legacy translation unit alongside them.
 printf 'int legacy_helper(void) { return 17; }\n' > "$tmp/legacy.c"
