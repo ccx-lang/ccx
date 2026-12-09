@@ -207,15 +207,19 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
     }
 }
 
-static const char *input_mode(const char *input)
+static const char *input_mode(const char *input, const char *mode, source::Location loc)
 {
     types::size_t len = abi::strlen(input);
+    if (mode ? !abi::strcmp(mode, "c") : len >= 2 && !abi::strcmp(input + len - 2, ".c"))
+        abi::fail(loc, "C sources are not compiled by ccx; compile them with a C compiler and link the object", input);
+    if (mode)
+        return mode;
     if ((len >= 2 && !abi::strcmp(input + len - 2, ".o")) ||
         (len >= 4 && !abi::strcmp(input + len - 4, ".obj")))
         return "obj";
     if (len >= 4 && !abi::strcmp(input + len - 4, ".ccx"))
         return "module";
-    return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
+    return "ir";
 }
 
 static void add_wasm_export(struct cli::CompileCommand *compile, char *value, source::Location loc)
@@ -276,9 +280,8 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
     }
     if (!compile->input_count || !compile->output)
         abi::fail(loc, "usage",
-             "ccx --input=c|module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
+             "ccx --input=module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
              "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
              "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
-    if (!compile->mode)
-        compile->mode = input_mode(compile->inputs[0]);
+    compile->mode = input_mode(compile->inputs[0], compile->mode, loc);
 }

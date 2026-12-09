@@ -1,6 +1,6 @@
 # CCX 编译器设计
 
-CCX 接受 CCX 模块、普通 C 子集翻译单元和文本 IR。源码经前端生成 IR，与文本 IR 共用验证器、优化层和后端。后端读取目标包，直接编码机器码、生成对象并用内置链接器完成可执行文件。[CCX 语言参考](LANGUAGE.md) 定义源码语法与当前支持范围。
+CCX 接受 CCX 模块和文本 IR。C 源码由 C 编译器编译，其对象可与 CCX 产物链接。模块源码经前端生成 IR，与文本 IR 共用验证器、优化层和后端。后端读取目标包，直接编码机器码、生成对象并用内置链接器完成可执行文件。[CCX 语言参考](LANGUAGE.md) 定义源码语法与当前支持范围。
 
 RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小端 LP64 并已通过自举验收。Linux 生成静态 ELF，macOS 生成依赖系统 `dyld` 和 `libSystem` 的 Mach-O。Windows x64 目标使用 LLP64，生成 COFF 对象和 PE32+ 命令行程序。
 
@@ -8,7 +8,7 @@ RV64IM、AArch64 和 x86-64 Linux，以及 ARM64 和 x86-64 macOS 均使用小�
 
 ```mermaid
 flowchart LR
-    C["CCX 模块或 C 子集源码"] --> FE["解析、类型检查"]
+    C["CCX 模块"] --> FE["解析、类型检查"]
     FE --> IR["带类型的 IR 与验证器"]
     TXT["文本 IR"] --> IR
     IR --> OPT["按策略优化 IR"]
@@ -39,13 +39,13 @@ flowchart LR
 
 方法的声明、调用、接收者和可见性见 [CCX 语言参考](LANGUAGE.md#函数与结构体方法)。前端按静态结构体类型查找方法。点调用计算对象地址，箭头调用直接使用指针，并将该值作为普通 IR 函数调用的首个实参。函数返回的结构体本身就是新分配的临时对象。结构体类型的 `?:`、赋值和逗号结果仍指向原对象的存储，前端会在成员访问或方法调用前把它复制到新的栈槽。整体复制、按值传参和返回时直接读取原对象。
 
-普通 C 翻译单元通过结构体 tag 与方法名生成稳定符号，例如 `__ccx_m_7_Counter_3_add`，长度以字节计算。模块方法使用带所属模块的类型身份。跨对象调用保留用于核对签名和接收者布局的 ABI 形状信息。数据字段参与布局，方法只登记在成员表中。
+方法按所属结构体的类型身份与方法名生成稳定符号。类型身份带所属模块，例如 `example.counter` 模块中 `Counter::add` 的符号为 `__ccx_m_34_ccx.module.example.counter.Counter_3_add`，长度以字节计算。跨对象调用保留用于核对签名和接收者布局的 ABI 形状信息。数据字段参与布局，方法只登记在成员表中。
 
 后续语言和编译器改进见 [待办清单](TODO.md)。
 
 ## IR 契约
 
-每个模块记录 IR 版本、目标和数据布局标识。文本 IR 可直接输入，也可由 C 前端输出，用同一验证器检查 SSA 支配、块终结、类型、对齐、调用签名及符号引用。目标布局影响过的模块只能交给匹配的目标布局。更换 ABI 时从 C 或其他尚未固定布局的源输入重新降级。
+每个模块记录 IR 版本、目标和数据布局标识。文本 IR 可直接输入，也可由模块前端输出，用同一验证器检查 SSA 支配、块终结、类型、对齐、调用签名及符号引用。目标布局影响过的模块只能交给匹配的目标布局。更换 ABI 时从模块源码等尚未固定布局的输入重新降级。
 
 ```llvm
 ir 1
@@ -66,7 +66,7 @@ IR 基础指令包括整数运算与转换、对象地址与字节偏移、内�
 
 `ir_process` 调度模块级 IR 后处理。调用方提供有序的 `IRPass` 列表，每个步骤接收同一个可改写的 IR 模块、只读目标描述和由调用方持有的私有状态。调度器验证初始输入和每一步的产物。步骤生成的非法 IR 诊断带步骤名及失败位置。源码与文本 IR 均经 `ir_prepare` 进入该调度器。[IR 后处理实现](src/ir.ccx) · [原生测试与变异计划](TESTING_PLAN.md)
 
-`-O0` 为默认策略，验证 IR 后直接进入既有输出路径。`-O1` 依次运行局部标量提升、SSA 常量传播与折叠、常量分支简化、不可达块与无用纯指令清理，随后重新验证 IR。策略在优化层定义为有序的函数级变换列表，供 C、文本 IR 和模块构建共用。[优化实现](src/optimize.ccx)
+`-O0` 为默认策略，验证 IR 后直接进入既有输出路径。`-O1` 依次运行局部标量提升、SSA 常量传播与折叠、常量分支简化、不可达块与无用纯指令清理，随后重新验证 IR。策略在优化层定义为有序的函数级变换列表，供单文件模块、文本 IR 和模块清单构建共用。[优化实现](src/optimize.ccx)
 
 `-O1` 以明确的整数宽度处理环绕、位运算、比较、合法位移和整数转换。编译器保留可达的调用、具有内存副作用的访问与可能触发异常的整数除法或取余。删去不可达块时，仍被引用的栈对象移至入口，保留其大小与对齐。常量传播使用 SSA 指令产生的常量。
 
@@ -118,7 +118,7 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 例如，`addiw a0, a0, 1` 的编码字是 `0x0015051b`，输出的小端字节为 `1b 05 15 00`。目标规则也可用花括号声明指令序列。x86-64 目标包通过显式指令长度和位字段表达 REX、ModR/M、SIB 和位移。以寄存器为基址的内存访问都带 SIB 字节并使用非零 mod，基址可以是任一通用寄存器，`rbp` 和 `r13` 不会落入无基址的 disp32 形式。指令编码最长 8 字节，带 `0x66` 前缀的半字访问因此使用 8 位位移，其余访问使用 32 位位移。发射器检查操作数是否满足编码约束，并按实际指令长度计算修补位置。目标缺少所需规则时，诊断给出完整规则名和目标 ID，规则名为 IR 操作名加 `.imm` 或 `.reg` 后缀。[x86-64 目标描述](targets/x86-64-linux-lp64.target)
 
-前端、后端和链接器共用通过校验的 `Target`。现有原语能表达的新编码可通过目标包接入。新增调用或重定位机制时，将机制扩展为通用原语，再由描述选择。回归用 [test-isa.target](tests/targets/test-isa.target) 验证更换寄存器编号和变长编码后，C 与文本 IR 都能生成预期字节。
+前端、后端和链接器共用通过校验的 `Target`。现有原语能表达的新编码可通过目标包接入。新增调用或重定位机制时，将机制扩展为通用原语，再由描述选择。回归用 [test-isa.target](tests/targets/test-isa.target) 验证更换寄存器编号和变长编码后，模块与文本 IR 都能生成预期字节。
 
 ## 从机器码到可执行文件
 
@@ -126,7 +126,7 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 ### 裸机 ELF
 
-`riscv64-none-lp64` 使用 RV64IM 和 LP64，支持将 C、文本 IR、CCX 模块及兼容的外部 ELF 对象链接为固定地址镜像。裸机构建选择 `runtime none`，并通过 `entry-symbol` 指定一个全局文本函数。链接器用该符号的地址填写 `e_entry`。选择 `startup none` 时，调用者提供入口代码并负责建立栈。编译可重定位对象时只需目标描述。[用法](LANGUAGE.md#裸机构建)
+`riscv64-none-lp64` 使用 RV64IM 和 LP64，支持将 CCX 模块、文本 IR 及兼容的外部 ELF 对象链接为固定地址镜像。裸机构建选择 `runtime none`，并通过 `entry-symbol` 指定一个全局文本函数。链接器用该符号的地址填写 `e_entry`。选择 `startup none` 时，调用者提供入口代码并负责建立栈。编译可重定位对象时只需目标描述。[用法](LANGUAGE.md#裸机构建)
 
 布局文件的版本为 `memory 1;`，随后依次声明 `ram BASE SIZE;`、`text ADDR;`、`rodata ADDR;`、`data ADDR;`、`bss ADDR;` 和 `stack BASE SIZE;`。地址和大小支持十进制和十六进制。RAM 的结束地址最大为 `0xffffffff`。区域按声明顺序放置。各段首地址按 4 KiB 对齐并满足输入节对齐要求，栈上下界按目标 ABI 对齐。链接器校验实际大小、范围、顺序及重叠。
 
@@ -138,7 +138,7 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 `wasm32-none` 目标包使用 `wasm;` 选择栈式后端。目标布局标识的第 26 位表示 32 位指针，并参与 IR 验证、C ABI 摘要和接口缓存键。LP64 和 LLP64 的布局标识沿用既有值。文本 IR 中的 `ptr` 在本目标映射为 Wasm `i32`，静态指针重定位的写入宽度按布局标识判定。
 
-每个 IR SSA 值对应一个 Wasm 局部变量。函数用结构化 `loop` 和 `if` 按块编号调度，并在改写参数前保存边上的全部实参。分派逐个比较当前块编号，最坏情况下每条边付出与该函数基本块数成正比的分派开销。C 前端生成的可提升栈槽在 `-O0` 下也会转为 SSA 值，`-O1` 另外执行常规 IR 优化。需要地址的栈槽由函数序言在该次调用的线性内存栈帧内分配。每个函数在正常返回时恢复私有栈指针。栈空间用尽会触发 trap，使用栈帧时若发生 trap，应重新实例化模块再调用。[Wasm 后端](src/wasm.ccx)
+每个 IR SSA 值对应一个 Wasm 局部变量。函数用结构化 `loop` 和 `if` 按块编号调度，并在改写参数前保存边上的全部实参。分派逐个比较当前块编号，最坏情况下每条边付出与该函数基本块数成正比的分派开销。前端生成的可提升栈槽在 `-O0` 下也会转为 SSA 值，`-O1` 另外执行常规 IR 优化。需要地址的栈槽由函数序言在该次调用的线性内存栈帧内分配。每个函数在正常返回时恢复私有栈指针。栈空间用尽会触发 trap，使用栈帧时若发生 trap，应重新实例化模块再调用。[Wasm 后端](src/wasm.ccx)
 
 可执行模块按需生成固定页数的线性内存。静态区从地址 16 开始，按全局对象对齐分配，最多使用前 32 MiB。二进制模块本身受 `MAX_CODE` 的 4 MiB 上限约束，其中包含代码、初始化数据及各节的开销。活跃数据段包含初值和重定位后的 32 位指针，可省略不涉及重定位的尾部零字节。BSS 由实例化的零初始内存提供。需要栈帧时，在静态区上方保留 1 MiB 栈。整数和指针的 load/store 使用 Wasm 内存指令，访问超出线性内存边界时由引擎触发 trap。宿主可用显式 `@memory` 导出访问线性内存。[W3C WebAssembly Core 1.0](https://www.w3.org/TR/wasm-core-1/)
 
@@ -166,7 +166,7 @@ symbol IsWindow;
 
 Mach-O 的对象兼容摘要和 Mach-O、COFF 的对象缓存键排除导入声明。只修改库清单可用缓存对象重新链接。旧 CCX 生成的 Mach-O 对象仍可用与其摘要一致的旧目标描述链接，两代对象的目标和 ABI 校验均生效。迁移到新配置时可用旧描述建过渡种子，再用其读取新配置重建。
 
-`--target=aarch64-macos-lp64 --emit=obj` 从 C 或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数中，标量使用自然宽度和对齐。不超过 16 字节的聚合在栈上占用完整的 8 字节字，起点按 8 字节和自身对齐中的较大者对齐，大小向上取整到 8 的倍数。更大的聚合改传调用方副本的地址，该地址按 8 字节标量落栈。C 前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、标量与小聚合混排的紧凑栈参数、寄存器不足时整体落栈的聚合、间接调用及聚合返回。CCX 与 Clang 对象互为调用方和被调用方。[对象与 ABI 回归](tests/macho.sh)
+`--target=aarch64-macos-lp64 --emit=obj` 从单文件模块或文本 IR 写出 ARM64 Mach-O 对象。模块清单通过 `--target-file=targets/aarch64-macos-lp64.target --emit=obj` 走同一输出路径。Darwin 的紧凑栈参数中，标量使用自然宽度和对齐。不超过 16 字节的聚合在栈上占用完整的 8 字节字，起点按 8 字节和自身对齐中的较大者对齐，大小向上取整到 8 的倍数。更大的聚合改传调用方副本的地址，该地址按 8 字节标量落栈。前端在 IR 参数位置保留 `i8s`、`i8u`、`i16s`、`i16u` 的传参宽度，函数体仍用 `i32` 进行整数运算。Mach-O 对象阶段使用 Apple `ld` 验证实际链接，覆盖跨对象调用和全局地址、标量与小聚合混排的紧凑栈参数、寄存器不足时整体落栈的聚合、间接调用及聚合返回。CCX 与 Clang 对象互为调用方和被调用方。[对象与 ABI 回归](tests/macho.sh)
 
 macOS 目标的 `--emit=exe` 及模块构建通过内置链接器生成签名的 Mach-O。对象记录编译配置及共享规则的摘要，链接时校验兼容性。跨对象函数、全局数据、BSS 和带加数的指针重定位由内置链接器解析。链接器从库清单解析动态导入，生成调用桩、装载时绑定与重定位、确定性 UUID 和 SHA-256 ad hoc 签名。[Mach-O 后端](src/macho.ccx) · [对象与运行回归](tests/macho.sh)
 
@@ -178,11 +178,11 @@ macOS x86-64 由 `--target=x86-64-macos-lp64` 启用。目标包复用 Linux x86
 
 ### Windows x64 COFF
 
-`--target=x86-64-windows-llp64 --emit=obj` 从 C 或文本 IR 生成 COFF 对象。模块清单可用 `ccx build MANIFEST --target-file=targets/x86-64-windows-llp64.target --emit=obj`。目标包复用 x86-64 指令和选指规则，以 `abi.win64;` 选择整数、指针和聚合调用规则。前四个参数位置使用 `RCX`、`RDX`、`R8`、`R9`，调用者为它们预留 32 字节栈空间。1、2、4、8 字节聚合按标量传递，其余聚合通过 16 字节对齐的调用者副本传址。间接返回占用第一个参数位置。大栈帧逐页探测。对象包含供 Windows 展开栈使用的 `.pdata` 和 `.xdata`。[Win64 目标包](targets/x86-64-windows-llp64.target) · [微软 x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+`--target=x86-64-windows-llp64 --emit=obj` 从单文件模块或文本 IR 生成 COFF 对象。模块清单可用 `ccx build MANIFEST --target-file=targets/x86-64-windows-llp64.target --emit=obj`。目标包复用 x86-64 指令和选指规则，以 `abi.win64;` 选择整数、指针和聚合调用规则。前四个参数位置使用 `RCX`、`RDX`、`R8`、`R9`，调用者为它们预留 32 字节栈空间。1、2、4、8 字节聚合按标量传递，其余聚合通过 16 字节对齐的调用者副本传址。间接返回占用第一个参数位置。大栈帧逐页探测。对象包含供 Windows 展开栈使用的 `.pdata` 和 `.xdata`。[Win64 目标包](targets/x86-64-windows-llp64.target) · [微软 x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
 
 COFF 输出包含 `REL32` 调用和地址引用、带加数的 `ADDR64` 数据引用、链接器用于栈展开表的 `ADDR32NB`，以及标准 COFF 符号和字符串表。`LLD_LINK=lld-link sh tests/coff.sh ./ccx` 用独立链接器对拍 CCX 与 Clang 的 COFF 对象。回归另外用 Clang `ms_abi` 在 Linux x86-64 执行双方的调用路径，检查栈参数、大小聚合、间接调用、栈探测和数据重定位。[回归脚本](tests/coff.sh) · [PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
-Windows 的 `--emit=exe` 支持 C、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给 KERNEL32 的 `ExitProcess`。链接器通过目标默认及显式选择的库导入清单按名称解析 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
+Windows 的 `--emit=exe` 支持单文件模块、文本 IR、COFF 对象和模块清单。控制台入口为 `int main(void)`。入口桩调用 `main`，并将返回值交给 KERNEL32 的 `ExitProcess`。链接器通过目标默认及显式选择的库导入清单按名称解析 Windows 函数。指向导入函数的普通引用走间接跳转桩，Clang `__imp_` 引用直接绑定到 IAT。输出按 DLL 分组写入导入表，为 `ADDR64` 写入 `DIR64` 基址重定位，并按函数起始 RVA 排序 `.pdata`，使 Windows 能找到对应的 `.xdata`。[PE 链接器](src/pe.ccx) · [Win64 目标包](targets/x86-64-windows-llp64.target)
 
 内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
@@ -222,7 +222,7 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 | --- | --- | --- | --- |
 | `aarch64-macos-lp64` | `caa1a6a21d4d09d86786c9e4c6fc3deddc966d59f1e159ba9a5ab542a5f3ee67` | `49746d241c9b0016bf442d104e3ab0093129695d778d59a6a644712e9872b509` | `09e57faa6a743bc6308339677c1e5a353f4f0ddc5c4dd93c3fe8a854a95e0663` |
 
-静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各翻译单元。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
+静态 Linux 自举的依赖边界设在 Linux 进程接口。编译器、描述解析器、机器码编码器、静态链接器和最小运行时都在仓库内。构建驱动由编译器自身读取项目清单并编译、链接各模块。自举和日常构建所需输入只有种子可执行文件、源码、目标描述和清单。运行时静态编入产物，提供文件操作、内存分配、字节操作和需要的软件算术辅助。各目标的启动和系统调用入口由同一编码器读取目标描述中的指令序列生成。
 
 | 阶段 | 操作 |
 | --- | --- |
@@ -235,7 +235,7 @@ cmp "$out/ccx-stage2" "$out/ccx-stage3"
 
 编译器主体只调用项目定义的宿主接口，由宿主版或 Linux 自带运行时实现。Linux 版在链接器处理入口和运行时辅助符号时生成系统调用入口所需的对象。这样首次建种时，宿主版可以交叉生成 Linux 静态种子，静态种子也能用相同流程生成下一代。构建清单记录模块、入口、目标包和输出，各阶段只改变负责执行构建的编译器文件。
 
-`ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]` 读取构建清单，在进程内编译源码并链接内存中的对象。`target` 指定目标描述，`output` 指定默认输出。`-o` 和 `--target-file` 分别覆盖这两项。使用 `source` 可登记无预处理指令的 C 翻译单元。空行与以 `#` 开头的行被忽略，路径相对于运行目录。默认清单用 `module` 登记所有自举源码，用 `entry ccx.main` 指定编译器入口，并用 `link` 列出 C ABI 函数的实现模块。该清单默认构建 RV64 Linux，也可覆写为 AArch64 或 x86-64 Linux。macOS 使用单独的清单。[自举清单](bootstrap.ccx)
+`ccx build MANIFEST [--target-file=FILE] [-o OUTPUT]` 读取构建清单，在进程内编译源码并链接内存中的对象。`target` 指定目标描述，`output` 指定默认输出。`-o` 和 `--target-file` 分别覆盖这两项。空行与以 `#` 开头的行被忽略，路径相对于运行目录。默认清单用 `module` 登记所有自举源码，用 `entry ccx.main` 指定编译器入口，并用 `link` 列出 C ABI 函数的实现模块。该清单默认构建 RV64 Linux，也可覆写为 AArch64 或 x86-64 Linux。macOS 使用单独的清单。[自举清单](bootstrap.ccx)
 
 命令行与 `ccx build` 的每个输出先写入同一目录下的临时文件，设置最终权限后改名替换目标路径。可执行文件的权限为 0755，其他输出为 0666 去掉当前 umask，模块缓存记录为 0600。创建、写入、设权或改名失败时删除临时文件，原有输出保持不变。替换后的产物是新文件，macOS 按文件缓存代码签名，因此运行过的旧可执行文件不会让新产物在启动时被系统终止。目标路径是符号链接时替换链接本身，`/dev/` 下的设备路径（例如 `/dev/null`）直接写入。
 
@@ -249,7 +249,7 @@ module runtime.args_impl runtime/args.ccx
 link runtime.args_impl
 ```
 
-写入任何输出之前，驱动比较各输出路径与输入及其他输出。单文件命令的输入包括源文件、对象文件、目标描述和库导入清单，构建命令还检查构建清单及其登记的全部模块与 C 源码。`--emit=host-c` 生成的 `.deps.h` 也计为输出。比较使用词法规范化后的路径，忽略 `.` 段和重复的 `/`，并按字面折叠 `名称/..`。运行时不读取设备号和 inode，经符号链接、硬链接、绝对与相对写法或大小写不敏感文件系统指向同一文件的路径不会被识别。
+写入任何输出之前，驱动比较各输出路径与输入及其他输出。单文件命令的输入包括源文件、对象文件、目标描述和库导入清单，构建命令还检查构建清单及其登记的全部模块。`--emit=host-c` 生成的 `.deps.h` 也计为输出。比较使用词法规范化后的路径，忽略 `.` 段和重复的 `/`，并按字面折叠 `名称/..`。运行时不读取设备号和 inode，经符号链接、硬链接、绝对与相对写法或大小写不敏感文件系统指向同一文件的路径不会被识别。
 
 在仓库根目录准备种子。仅首次需要宿主 C 工具链。
 
@@ -270,7 +270,7 @@ cmp build/bootstrap/ccx-stage2 build/bootstrap/ccx-stage3
 
 三个 Linux 目标均已通过 Stage 2 与 Stage 3 字节比较、语义回归和静态产物检查。为种子和各阶段加上 `--target-file=targets/aarch64-linux-lp64.target` 或 `--target-file=targets/x86-64-linux-lp64.target` 可使用同一份清单自举另外两个目标。
 
-自举验证工具在对应 Linux 环境执行上述三代构建。每代以空 `PATH` 运行，`strace` 记录执行的程序，只允许出现该代编译器本身。Docker Desktop 的 Rosetta 在同一进程中重复执行 x86-64 映像，因此同一编译器可出现多次。随后检查各代 ELF 的机器类型和程序头，确认没有动态解释器和动态段，并比较 Stage 2 与 Stage 3。两代编译器分别构建并运行 C、文本 IR 和模块示例，核对三类非法输入的诊断位置与原因，并比较两代生成的裸机 ELF 和 Wasm 模块。`--compare-with` 要求 Stage 2 与指定编译器字节一致，CI 用它比较宿主版交叉生成的种子。`bootstrap.log` 记录平台、种子与各输入文件的 SHA-256、所在提交、本地改动和各代摘要。[Linux 自举验证工具](tools/bootstrap_linux.py)
+自举验证工具在对应 Linux 环境执行上述三代构建。每代以空 `PATH` 运行，`strace` 记录执行的程序，只允许出现该代编译器本身。Docker Desktop 的 Rosetta 在同一进程中重复执行 x86-64 映像，因此同一编译器可出现多次。随后检查各代 ELF 的机器类型和程序头，确认没有动态解释器和动态段，并比较 Stage 2 与 Stage 3。两代编译器分别构建并运行单文件模块、文本 IR 和模块清单示例，核对三类非法输入的诊断位置与原因，并比较两代生成的裸机 ELF 和 Wasm 模块。`--compare-with` 要求 Stage 2 与指定编译器字节一致，CI 用它比较宿主版交叉生成的种子。`bootstrap.log` 记录平台、种子与各输入文件的 SHA-256、所在提交、本地改动和各代摘要。[Linux 自举验证工具](tools/bootstrap_linux.py)
 
 ```sh
 python3 tools/bootstrap_linux.py build/bootstrap/ccx-seed build/bootstrap/rv64
@@ -293,11 +293,11 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
   --target x86-64-macos-lp64
 ```
 
-自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行 C、文本 IR 和模块示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。原生单元测试的目标和范围取自 `CCX_NATIVE_TARGET` 与 `CCX_NATIVE_SCOPE`，CI 的设置见 [CI 测试矩阵](tests/CI.md)。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
+自举验证工具在执行每代编译器前注册 Darwin 进程事件，记录执行、创建进程和退出，并检查原始字节一致性。`bootstrap.log` 开头记录平台、种子与各输入文件的 SHA-256、目标、构建参数、所在提交及工作区的本地改动。两代分别检查签名和动态依赖，并与 Linux 工具一样运行单文件模块、文本 IR 和模块清单示例及错误输入的诊断。两代字节一致，因此完整回归只用 Stage 3 运行一次，包括编码、Mach-O、ELF 互操作、COFF、PE、优化回归及原生单元测试。原生单元测试的目标和范围取自 `CCX_NATIVE_TARGET` 与 `CCX_NATIVE_SCOPE`，CI 的设置见 [CI 测试矩阵](tests/CI.md)。每步命令和耗时输出到标准输出，详细记录写入 `bootstrap.log`。已在 Apple Silicon 上的 macOS 15.7.2 验证 ARM64 原生运行及 x86-64 Rosetta 转译，两个目标的最低部署版本均为 11.0。[macOS 自举清单](bootstrap-macos.ccx) · [自举验证工具](tools/bootstrap_macos.py)
 
 ## 编译与验收
 
-以下命令用仓库示例验证从 C 源码到文本 IR，再到对象与可执行文件的路径。在 RV64 Linux 上可直接执行最后生成的程序，也可使用 `qemu-riscv64 build/members`。示例返回 42。
+以下命令用仓库示例验证从模块源码到文本 IR，再到对象与可执行文件的路径。在 RV64 Linux 上可直接执行最后生成的程序，也可使用 `qemu-riscv64 build/members`。示例返回 42。
 
 ```sh
 make
@@ -322,11 +322,11 @@ mkdir -p build
 
 ## 模块构建
 
-`ccx build` 的清单可以用 `module 名称 源码路径` 登记模块，并用 `entry 模块名称` 选择提供 `main` 的模块。模块源码以 `module 名称;` 开始，用 `import 名称 as 别名;` 显式声明依赖。驱动读取可达模块的开头以建立依赖图，再按依赖顺序分析各模块。导入方通过别名访问已分析的导出声明。可执行构建为含定义的模块依次生成目标格式的对象，并由内置链接器与清单中的普通 C 源码产物一起链接。模块清单也可用 `ccx build MANIFEST --emit=obj` 将可达模块写成单个 ELF 或 Mach-O 对象。跨构建复用模块接口与对象的设计及验收见 [自身迭代计划](EVOLUTION.md#依赖分析与构建性能)。
+`ccx build` 的清单可以用 `module 名称 源码路径` 登记模块，并用 `entry 模块名称` 选择提供 `main` 的模块。模块源码以 `module 名称;` 开始，用 `import 名称 as 别名;` 显式声明依赖。驱动读取可达模块的开头以建立依赖图，再按依赖顺序分析各模块。导入方通过别名访问已分析的导出声明。可执行构建为含定义的模块依次生成目标格式的对象，并由内置链接器完成链接。模块清单也可用 `ccx build MANIFEST --emit=obj` 将可达模块写成单个 ELF 或 Mach-O 对象。需要链接外部 C 对象时，将它们和 CCX 对象交给 `ccx --input=obj --emit=exe`。跨构建复用模块接口与对象的设计及验收见 [自身迭代计划](EVOLUTION.md#依赖分析与构建性能)。
 
 可执行构建可用 `--cache-dir=DIR` 保存已解析的模块接口及其目标对象。缓存键包含格式版本、编译器可执行文件、编译所需的目标描述、优化策略、模块源码、入口选择与已启用的直接导入接口摘要。校验通过的记录恢复类型、声明和链接信息，命中时省去源码语义分析与对象生成。Mach-O 和 COFF 每次链接都读取当前的库导入清单。缺失、校验失败或共享 C 链接声明的上下文变化时重新分析。多个构建可向同一目录原子发布各自的记录。缓存目录及缺失的上级目录按需创建，无法创建或路径不是目录时构建在写出产物前失败。单条记录的发布失败不影响构建。用 `--stats=FILE` 记录分阶段纳秒耗时、实际扫描和分析的模块数，以及对象生成和复用情况。语义阶段耗时包括缓存校验和接口恢复。默认直接从源码构建。[Linux 通用系统调用](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) · [Linux x86-64 系统调用](https://github.com/torvalds/linux/blob/v6.12/arch/x86/entry/syscalls/syscall_64.tbl)
 
-模块可用 `extern "C"` 声明或定义使用普通 C 链接名称的函数和对象。这个绑定在声明它的模块内可见，用于在迁移期与旧 C 单元及目标包提供的系统调用入口共用符号。声明接口可用 `export extern "C"` 公开某个绑定，使导入者用模块别名引用同一个 C 链接符号。公开范围按声明模块检查。[混合链接示例](tests/modules/abi_build.ccx)
+模块可用 `extern "C"` 声明或定义使用普通 C 链接名称的函数和对象。这个绑定在声明它的模块内可见，用于与 C 编译器生成的对象及目标包提供的系统调用入口共用符号。声明接口可用 `export extern "C"` 公开某个绑定，使导入者用模块别名引用同一个 C 链接符号。公开范围按声明模块检查。[混合链接示例](tests/modules/abi_build.ccx)
 
 目标包可声明 `platform OS ARCH ABI;` 和 `syscall NAME NUMBER;`。模块导入前的 `#config[条件]` 可读取目标的 OS、架构和 ABI。构建从 `entry` 指定的模块和 `link` 指定的链接根发现启用的依赖。模块可通过 `target.linux` 导入 syscall 编号，通过 `target.layout` 导入 `CHAR_BIT`、`CHAR_MIN` 和 `CHAR_MAX`。对应的例子见 [平台模块](tests/modules/platform.ccx)。
 
@@ -338,7 +338,7 @@ mkdir -p build
 
 ## CCX 原生覆盖率
 
-`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单文件模块和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
 通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回时刷新，Linux 也在通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，macOS 在调用 libSystem 的 `exit` 时通过 `atexit` 刷新。两者都覆盖 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径上限为 4095 字节，还须符合平台的路径和文件名限制。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
 
@@ -351,8 +351,24 @@ macOS 覆盖率运行时直接绑定 libSystem。它在输出目录写出临时�
 覆盖率文件包含对应映射的 SHA-256 和小端计数器，报告工具可合并多次运行，并拒绝来自其他映射的计数。行报告按文件与行号累加各插桩点，分支报告按源码位置给出真假计数。JSON 用 `null` 表示折叠掉的方向，并从分母中去除这一方向。普通分支存放求值次数和真边次数，报告用二者的差导出假边。`CCXMAP4` 记录函数链接名和源码半开区间的结束行列。JSON 版本 3 增加函数和区间覆盖。报告工具仍可读取 `CCXMAP1` 至 `CCXMAP3` 的映射和对应计数文件，并以 JSON 版本 2 输出这些文件。两项百分比都可以单独设定阈值。
 
 ```sh
+cat > example.ccx <<'EOF'
+module example.coverage;
+
+static int step(int enabled)
+{
+    if (enabled)
+        return 3;
+    return 1;
+}
+
+int main(void)
+{
+    return step(1) + step(0) != 4;
+}
+EOF
+
 mkdir -p build/profiles
-./ccx --emit=exe --coverage-map=build/example.map example.c -o build/example
+./ccx --emit=exe --coverage-map=build/example.map example.ccx -o build/example
 CCX_PROFILE_FILE='build/profiles/example-%p.profile' qemu-riscv64 build/example
 ls build/profiles/example-*.profile
 python3 tools/coverage.py build/example.map build/profiles/example-*.profile --min-lines=70 --min-branches=60
@@ -468,7 +484,7 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](tests/CI.md)
 
-Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及分别在 Intel runner 和 Rosetta 上运行的 x86-64 macOS 目标各自从种子三代重建，RV64 原生单测在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)每个自举任务用 [输出语料工具](tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组 C 源码、文本 IR 和模块示例，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Intel 任务运行完整原生单测，Rosetta 任务运行基线范围，`macos-15-intel` 退役后由 Rosetta 任务接替，见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
+Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及分别在 Intel runner 和 Rosetta 上运行的 x86-64 macOS 目标各自从种子三代重建，RV64 原生单测在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)每个自举任务用 [输出语料工具](tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组单文件模块、文本 IR 和模块清单，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Intel 任务运行完整原生单测，Rosetta 任务运行基线范围，`macos-15-intel` 退役后由 Rosetta 任务接替，见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
 
 CI 只重建 PR 的最新提交。手动运行 **Bootstrap each commit** 可逐个重建分支相对基准分支新增的提交，单次最多 20 个，每个提交运行完整的 Bootstrap 工作流。[自举工作流](.github/workflows/bootstrap.yml) · [逐提交自举](.github/workflows/bootstrap-commits.yml)
 

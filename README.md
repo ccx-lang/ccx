@@ -1,6 +1,6 @@
 # CCX
 
-CCX 是一个可自举的编译器，接受带模块和结构体方法的 C 子集及文本 IR。目标包定义指令编码、选指、ABI 和平台约定。CCX 按目标直接生成机器码或 WebAssembly，并用内置链接器生成可执行产物。
+CCX 是一个可自举的编译器，编译 CCX 模块和文本 IR。CCX 语言沿用 C 的声明、类型、表达式和语句，加入模块、结构体方法和目标配置。CCX 不编译 C 源码，C 编译器生成的对象可与 CCX 产物链接。目标包定义指令编码、选指、ABI 和平台约定。CCX 按目标直接生成机器码或 WebAssembly，并用内置链接器生成可执行产物。
 
 | 输出平台 | 目标 |
 | --- | --- |
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
 
 ## 构建宿主版与交叉编译
 
-在仓库根目录运行以下命令，构建宿主版并将普通 C 子集示例编译成 RV64 Linux 程序。
+在仓库根目录运行以下命令，构建宿主版并将单文件模块示例编译成 RV64 Linux 程序。
 
 ```sh
 make

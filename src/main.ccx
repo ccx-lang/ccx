@@ -125,11 +125,10 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     const char *out = command->output, *coverage_map = command->coverage_map, *input = command->inputs[0];
     const source::Location loc = {0};
     types::Parser p;
-    types::CSource c_source = {0};
     types::Coverage coverage = {0};
-    char *source;
+    char *module_text = 0;
     unsigned arg;
-    int exe, emit_ir, bare, source_mode;
+    int exe, emit_ir, bare, module_input = !abi::strcmp(mode, "module");
 
     exe = !abi::strcmp(format, "exe");
     if (command->library_count && !exe)
@@ -137,9 +136,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     emit_ir = !abi::strcmp(format, "ir");
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
         abi::fail(loc, "unsupported output format", format);
-    source_mode = !abi::strcmp(mode, "c") || !abi::strcmp(mode, "module");
-    if (coverage_map && (!exe || !source_mode))
-        abi::fail(loc, "coverage requires C or module executable output", 0);
+    if (coverage_map && (!exe || !module_input))
+        abi::fail(loc, "coverage requires module executable output", 0);
     if (coverage_map && abi::path_alias(coverage_map, out))
         abi::fail(loc, "coverage map path matches executable output", out);
     if (command->link.layout)
@@ -152,7 +150,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         if (!exe)
             abi::fail(loc, "object linking requires --emit=exe", 0);
         if (command->optimization != types::OPT_NONE)
-            abi::fail(loc, "optimization requires C, module or IR input", 0);
+            abi::fail(loc, "optimization requires module or IR input", 0);
         choose_target(command->target_id, command->target_path, out, 0, command->libraries, command->library_count, 1);
         abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
         bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
@@ -164,27 +162,22 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::code_reset(&code);
         return 0;
     }
-    if ((abi::strcmp(mode, "ir") && !source_mode) || command->input_count != 1)
-        abi::fail(loc, "compilation takes exactly one C, module or IR file", mode);
-    if (source_mode) {
+    if ((abi::strcmp(mode, "ir") && !module_input) || command->input_count != 1)
+        abi::fail(loc, "compilation takes exactly one module or IR file", mode);
+    if (module_input) {
         const char *id = !command->target_id && !command->target_path ? "riscv64-linux-lp64" : command->target_id;
         choose_target(id, command->target_path, out, coverage_map, command->libraries, command->library_count, exe);
-        abi::wasm_output_check(&target, format, command->wasm_export_count, !abi::strcmp(mode, "module"), loc);
+        abi::wasm_output_check(&target, format, command->wasm_export_count, 1, loc);
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&command->link, &target, exe, coverage_map != 0, loc);
-        c_source.text = abi::host_read(input);
+        module_text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
-        if (!abi::strcmp(mode, "module")) {
-            abi::module_parse_single(input, c_source.text, &target, &module, coverage_map ? &coverage : 0,
-                                     command->wasm_exports, command->wasm_export_count);
-        } else {
-            abi::c_parser_init(&p, input, &c_source);
-            abi::c_parse_covered(&module, &target, &p, coverage_map ? &coverage : 0);
-        }
+        abi::module_parse_single(input, module_text, &target, &module, coverage_map ? &coverage : 0,
+                                 command->wasm_exports, command->wasm_export_count);
     } else {
-        source = abi::host_read(input);
+        char *source = abi::host_read(input);
         abi::parser_init(&p, input, source);
         abi::ir_parse(&module, &p);
         abi::host_resize(source, 0);
@@ -234,7 +227,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     }
     abi::ir_free_module(&module);
     abi::code_reset(&code);
-    abi::host_resize(c_source.text, 0);
+    abi::host_resize(module_text, 0);
     return 0;
 }
 

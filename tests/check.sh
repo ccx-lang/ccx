@@ -28,14 +28,14 @@ reject_arguments()
     fi
     test ! -e "$tmp/arguments-rejected"
 }
-reject_arguments 1 'unsupported or duplicate argument: -o' missing.c -o
-reject_arguments 1 'unsupported or duplicate argument: --emit=ir' missing.c --emit=obj --emit=ir -o "$tmp/arguments-rejected"
-reject_arguments 1 'unsupported or duplicate argument: --target' missing.c --target riscv64-linux-lp64 -o "$tmp/arguments-rejected"
-reject_arguments 1 'unsupported output format' missing.c --emit= -o "$tmp/arguments-rejected"
-reject_arguments 1 'empty or duplicate bare ELF option: startup' missing.c --startup=none --startup=rv64.virt -o "$tmp/arguments-rejected"
-reject_arguments 1 'empty or duplicate bare ELF option: memory-layout' missing.c --memory-layout= -o "$tmp/arguments-rejected"
-reject_arguments 1 'unsupported optimization option; use -O0 or -O1: -O2' missing.c -O2 -o "$tmp/arguments-rejected"
-reject_arguments 1 'duplicate optimization option: -O2' missing.c -O0 -O2 -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported or duplicate argument: -o' missing.ccx -o
+reject_arguments 1 'unsupported or duplicate argument: --emit=ir' missing.ccx --emit=obj --emit=ir -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported or duplicate argument: --target' missing.ccx --target riscv64-linux-lp64 -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported output format' missing.ccx --emit= -o "$tmp/arguments-rejected"
+reject_arguments 1 'empty or duplicate bare ELF option: startup' missing.ccx --startup=none --startup=rv64.virt -o "$tmp/arguments-rejected"
+reject_arguments 1 'empty or duplicate bare ELF option: memory-layout' missing.ccx --memory-layout= -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported optimization option; use -O0 or -O1: -O2' missing.ccx -O2 -o "$tmp/arguments-rejected"
+reject_arguments 1 'duplicate optimization option: -O2' missing.ccx -O0 -O2 -o "$tmp/arguments-rejected"
 reject_arguments 1 'usage: ccx build MANIFEST' build missing.build --emit=obj --emit=host-c -o "$tmp/arguments-rejected"
 reject_arguments 1 'usage: ccx build MANIFEST' build missing.build --target-file= -o "$tmp/arguments-rejected"
 reject_arguments 1 'usage: ccx build MANIFEST' build missing.build -o
@@ -56,6 +56,9 @@ EOF
 "$ccx" --input=module --target=riscv64-linux-lp64 --emit=ir "$tmp/single.ccx" -o "$tmp/single.ir"
 "$ccx" -o "$tmp/single_reordered.ir" "$tmp/single.ccx" --emit=ir --target-file=targets/riscv64-linux-lp64.target
 cmp "$tmp/single.ir" "$tmp/single_reordered.ir"
+cp "$tmp/single.ccx" "$tmp/custom_suffix.c"
+"$ccx" --input=module --emit=ir "$tmp/custom_suffix.c" -o "$tmp/custom_suffix.ir"
+cmp "$tmp/single.ir" "$tmp/custom_suffix.ir"
 "$ccx" --emit=exe "$tmp/single.ir" -o "$tmp/single_ir"
 "$ccx" --emit=obj -O1 "$tmp/single.ccx" -o "$tmp/single.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/single.o" -o "$tmp/single_object"
@@ -81,6 +84,8 @@ printf 'module example.importer;\nimport example.single as single;\nint main(voi
 single_reject 'single-file compilation imports only target modules; use ccx build with a manifest' "$tmp/importer.ccx"
 printf 'int main(void) { return 0; }\n' > "$tmp/headless.ccx"
 single_reject 'expected token: module' "$tmp/headless.ccx"
+printf 'module example.directive;\nint main(void) { return 0; }\n#define VALUE 42\n' > "$tmp/directive.ccx"
+single_reject 'directive.ccx:3:1: module directives belong before the declarations in the import list' "$tmp/directive.ccx"
 printf 'module target.own;\nint main(void) { return 0; }\n' > "$tmp/reserved.ccx"
 single_reject 'module name reserved for target declarations' "$tmp/reserved.ccx"
 printf 'module example.unused;\nstatic int unused(void) { return 1; }\nint main(void) { return 0; }\n' > "$tmp/unused.ccx"
@@ -99,17 +104,32 @@ test ! -e "$tmp/rejected"
 printf 'module example.unknown_target;\nimport target.missing as missing;\nint main(void) { return 0; }\n' > "$tmp/unknown_target.ccx"
 single_reject 'unknown imported module: target.missing' "$tmp/unknown_target.ccx"
 
-# Compile modules in dependency order and link a legacy translation unit alongside them.
-printf 'int legacy_helper(void) { return 17; }\n' > "$tmp/legacy.c"
+# Compile modules in dependency order, whatever order the manifest lists them in.
 sed -e '/^module app.main /d' -e '/^module util.counter /a\
 module app.main tests/modules/main.ccx
 ' tests/modules/build.ccx > "$tmp/reordered.ccx"
-printf 'source %s\n' "$tmp/legacy.c" >> "$tmp/reordered.ccx"
-cat tests/modules/build.ccx > "$tmp/mixed.ccx"
-printf 'source %s\n' "$tmp/legacy.c" >> "$tmp/mixed.ccx"
-"$ccx" build "$tmp/mixed.ccx" -o "$tmp/modules"
+"$ccx" build tests/modules/build.ccx -o "$tmp/modules"
 "$ccx" build "$tmp/reordered.ccx" -o "$tmp/modules_reordered"
 cmp "$tmp/modules" "$tmp/modules_reordered"
+# C sources need a C compiler. Their objects link with --input=obj.
+printf 'int main(void) { return 0; }\n' > "$tmp/legacy.c"
+c_input_message='C sources are not compiled by ccx; compile them with a C compiler and link the object'
+single_reject "$c_input_message: $tmp/legacy.c" "$tmp/legacy.c"
+single_reject "$c_input_message: $tmp/single.ccx" --input=c "$tmp/single.ccx"
+{ cat tests/modules/build.ccx; printf 'source %s\n' "$tmp/legacy.c"; } > "$tmp/mixed.ccx"
+if "$ccx" build "$tmp/mixed.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+line=$(wc -l < "$tmp/mixed.ccx" | tr -d ' ')
+grep -Fq "mixed.ccx:$line:1: manifest source was removed; compile C sources with a C compiler and link the objects" \
+    "$tmp/error"
+test ! -e "$tmp/rejected"
+printf 'target targets/riscv64-linux-lp64.target\n' > "$tmp/no_modules.ccx"
+if "$ccx" build "$tmp/no_modules.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'manifest requires at least one module' "$tmp/error"
+test ! -e "$tmp/rejected"
 "$ccx" build tests/modules/platform_build.ccx -o "$tmp/modules_platform"
 "$ccx" build tests/modules/abi_build.ccx -o "$tmp/modules_abi"
 sed 's/^export //; s/^module legacy.api;/module legacy.private;/' tests/modules/abi_exports.ccx > "$tmp/private_abi.ccx"
@@ -736,46 +756,47 @@ grep -q "IR data layout does not match target" "$tmp/error"
 test ! -e "$tmp/rejected"
 
 cat > "$tmp/box.decl" <<'C'
-struct Box {
+module t.box;
+export struct Box {
     int value;
-    int read(const struct Box *self);
+    int read(void) const;
 };
 C
-cat "$tmp/box.decl" - > "$tmp/caller.c" <<'C'
+cat "$tmp/box.decl" - > "$tmp/caller.ccx" <<'C'
 int main(void) {
     const struct Box box = {42};
     return box.read();
 }
 C
-cat "$tmp/box.decl" - > "$tmp/callee.c" <<'C'
-int Box::read(const struct Box *self) {
+cat "$tmp/box.decl" - > "$tmp/callee.ccx" <<'C'
+int Box::read(void) const {
     return self->value;
 }
 C
-"$ccx" --emit=obj "$tmp/caller.c" -o "$tmp/c_caller.o"
-"$ccx" --emit=obj "$tmp/callee.c" -o "$tmp/c_callee.o"
+"$ccx" --emit=obj "$tmp/caller.ccx" -o "$tmp/c_caller.o"
+"$ccx" --emit=obj "$tmp/callee.ccx" -o "$tmp/c_callee.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/c_callee.o" -o "$tmp/method_linked"
 if "$ccx" --target-file="$tmp/different_layout.target" --emit=exe "$tmp/c_caller.o" "$tmp/c_callee.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "object target profile does not match" "$tmp/error"
 test ! -e "$tmp/rejected"
-sed 's/int value;/long value;/' "$tmp/callee.c" > "$tmp/layout.c"
-"$ccx" --emit=obj "$tmp/layout.c" -o "$tmp/layout.o"
+sed 's/int value;/long value;/' "$tmp/callee.ccx" > "$tmp/layout.ccx"
+"$ccx" --emit=obj "$tmp/layout.ccx" -o "$tmp/layout.o"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/c_caller.o" "$tmp/layout.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q "incompatible linked function signatures: __ccx_m_3_Box_4_read" "$tmp/error"
+grep -q "incompatible linked function signatures: __ccx_m_20_ccx.module.t.box.Box_4_read" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-sed 's/int read(const struct Box \*self);/int read(struct Box *self);/' "$tmp/caller.c" > "$tmp/bad_const.c"
-if "$ccx" --emit=obj "$tmp/bad_const.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+sed 's/int read(void) const;/int read(void);/' "$tmp/caller.ccx" > "$tmp/bad_const.ccx"
+if "$ccx" --emit=obj "$tmp/bad_const.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "discarded const qualifier" "$tmp/error"
 test ! -e "$tmp/rejected"
-sed 's/box.read()/box.read(1)/' "$tmp/caller.c" > "$tmp/bad_arg.c"
-if "$ccx" --emit=obj "$tmp/bad_arg.c" -o "$tmp/rejected" 2>"$tmp/error"; then
+sed 's/box.read()/box.read(1)/' "$tmp/caller.ccx" > "$tmp/bad_arg.ccx"
+if "$ccx" --emit=obj "$tmp/bad_arg.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q "too many function arguments" "$tmp/error"
@@ -978,15 +999,6 @@ int main(void) {
 }
 C
 "$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/signed_char.ccx" -o "$tmp/signed_char"
-
-for directive in '#include "unused.h"' '#define VALUE 42' '#if 1'; do
-    printf '%s\n' "$directive" > "$tmp/legacy_directive.c"
-    if "$ccx" --emit=exe "$tmp/legacy_directive.c" -o "$tmp/rejected" 2>"$tmp/error"; then
-        exit 1
-    fi
-    grep -q 'legacy_directive.c:1:1: C preprocessor directives are archived' "$tmp/error"
-    test ! -e "$tmp/rejected"
-done
 
 "$ccx" --emit=ir tests/arrays.ccx -o "$tmp/arrays.ir"
 "$ccx" --emit=exe tests/arrays.ccx -o "$tmp/arrays"
@@ -1396,17 +1408,20 @@ fi
 grep -q 'invalid runtime syscall signature' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-printf 'int manifest_value(void) { return 42; }\n' > "$tmp/manifest callee.c"
-cat > "$tmp/manifest_main.c" <<'C'
-int manifest_value(void);
+printf 'module manifest.callee;\nextern "C" int manifest_value(void) { return 42; }\n' > "$tmp/manifest callee.ccx"
+cat > "$tmp/manifest_main.ccx" <<'C'
+module manifest.main;
+extern "C" int manifest_value(void);
 int main(void) { return manifest_value(); }
 C
 cat > "$tmp/build.ccx" <<EOF
-# Source order is preserved.
+# A module path may contain a space.
 
 target targets/riscv64-linux-lp64.target
-source $tmp/manifest_main.c
-source $tmp/manifest callee.c
+module manifest.main $tmp/manifest_main.ccx
+module manifest.callee $tmp/manifest callee.ccx
+entry manifest.main
+link manifest.callee
 output $tmp/manifest_default
 EOF
 "$ccx" build "$tmp/build.ccx" -o "$tmp/manifest_override"
@@ -1466,7 +1481,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
         x86-*) arch=x86; expected=4881c4f8ffffff4c89a4240000000048c7c02a0000004c8ba424000000004881c408000000c3; trap_bytes=0f0b ;;
     esac
     "$ccx" target check "targets/$profile.target"
-    "$ccx" build "$tmp/mixed.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_modules"
+    "$ccx" build tests/modules/build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules"
     "$ccx" build tests/modules/platform_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_platform"
     "$ccx" build tests/modules/abi_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_abi"
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"

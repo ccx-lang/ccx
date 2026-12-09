@@ -26,7 +26,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = "corpus.txt"
 STAGE = "stage.txt"
-# C and single-module fixtures compile for every target. Text IR names its own target.
+# Compile the single-module fixtures for every target. Text IR names its own target.
 TARGETS = ("riscv64-linux-lp64", "aarch64-linux-lp64", "x86-64-linux-lp64", "aarch64-macos-lp64",
            "x86-64-macos-lp64", "x86-64-windows-llp64", "riscv64-none-lp64", "wasm32-none")
 HOSTED = frozenset(TARGETS[:6])
@@ -83,13 +83,12 @@ def single_modules(root):
 def entries(root=ROOT):
     """Return (name, arguments) for every corpus entry. The output path follows the arguments."""
     result = []
-    sources = [*root.glob("tests/*.c"), *single_modules(root)]
-    for path in sorted(sources):
+    for path in sorted(single_modules(root)):
         source = path.relative_to(root).as_posix()
         for target in TARGETS:
             name = f"{target}/{source}"
             selection = [f"--target={target}"]
-            if target == "wasm32-none" and path.suffix == ".ccx" and source not in MODULE_OBJECT_FIXTURES:
+            if target == "wasm32-none" and source not in MODULE_OBJECT_FIXTURES:
                 # Wasm has no implicit program entry, even when a module is emitted as IR or an object.
                 selection.append(f"--wasm-export=main=tests.{path.stem}::main")
             result.append((f"{name}.ir", [*selection, "--emit=ir", "-O1", source]))

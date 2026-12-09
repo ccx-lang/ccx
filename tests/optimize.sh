@@ -134,10 +134,8 @@ grep -q '^  %slot = alloc 4, 4$' "$tmp/join.ir"
 printf 'module t.constant;\nint main(void) { return 6 * 7; }\n' > "$tmp/constant.ccx"
 "$ccx" --emit=ir -O1 "$tmp/constant.ccx" -o "$tmp/c.ir"
 grep -q '^  ret 42$' "$tmp/c.ir"
-printf 'int main(void) { return 6 * 7; }\n' > "$tmp/legacy.c"
-printf 'target targets/riscv64-linux-lp64.target\nsource %s\n' "$tmp/legacy.c" > "$tmp/legacy.ccx"
-"$ccx" build "$tmp/legacy.ccx" -O1 -o "$tmp/legacy"
-run_target riscv64-linux-lp64 "$tmp/legacy"
+"$ccx" --emit=exe -O1 "$tmp/constant.ccx" -o "$tmp/constant"
+run_target riscv64-linux-lp64 "$tmp/constant"
 
 cat > "$tmp/module.ccx" <<'SOURCE'
 module test.optimize;
@@ -171,7 +169,7 @@ reject()
 reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.ccx"
 reject 'duplicate optimization option' build "$tmp/build.ccx" -O0 -O1
 reject 'optimization requires machine code' build "$tmp/build.ccx" --emit=host-c -O1
-reject 'optimization requires C, module or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
+reject 'optimization requires module or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
 sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/optimize.ir > "$tmp/bad.ir"
 reject 'target lacks arithmetic rule: unknown.i32' --emit=ir -O1 "$tmp/bad.ir"
 sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/optimize.ir > "$tmp/bad.ir"
