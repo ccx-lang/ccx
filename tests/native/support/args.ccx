@@ -1,0 +1,71 @@
+module tests.args;
+
+import runtime.args as args;
+import runtime.args_impl as implementation;
+
+enum { LIST = 1, FILTER, OUTPUT, OPTIMIZE };
+
+static const struct args::Option options[] = {
+    {"--list", LIST, args::FLAG},
+    {"--filter=", FILTER, args::INLINE_VALUE},
+    {"-o", OUTPUT, args::NEXT_VALUE},
+    {"-O", OPTIMIZE, args::INLINE_VALUE},
+    {"--outside", LIST, args::FLAG},
+};
+
+static void expect(struct args::Parser *parser, args::Result result, char *text, char *value, unsigned id)
+{
+    struct args::Argument argument;
+    /* Keep a valid option beyond the declared count to test that the scan stops there. */
+    assert(args::ccx_args_next(parser, options, sizeof options / sizeof options[0] - 1, &argument) == result);
+    assert(argument.text == text);
+    assert(argument.value == value);
+    assert(argument.id == id);
+}
+
+#test
+#mutate[module implementation, comparison, branch]
+void reads_options_and_operands_in_order(void)
+{
+    char *argv[] = {"program", "first", "--list", "--filter=a=b", "second", "-O1", "--list", "past argc", 0};
+    struct args::Parser parser = {7, argv, 1};
+    expect(&parser, args::POSITIONAL, argv[1], 0, 0);
+    expect(&parser, args::OPTION, argv[2], 0, LIST);
+    expect(&parser, args::OPTION, argv[3], argv[3] + 9, FILTER);
+    assert(argv[3][10] == '=');
+    expect(&parser, args::POSITIONAL, argv[4], 0, 0);
+    expect(&parser, args::OPTION, argv[5], argv[5] + 2, OPTIMIZE);
+    expect(&parser, args::OPTION, argv[6], 0, LIST);
+    expect(&parser, args::END, 0, 0, 0);
+    expect(&parser, args::END, 0, 0, 0);
+}
+
+#test
+#mutate[module implementation, comparison, branch]
+void consumes_the_next_argument_as_a_value(void)
+{
+    char *argv[] = {"program", "-o", "--list", "-o", "", "-o", 0};
+    struct args::Parser parser = {6, argv, 1};
+    expect(&parser, args::OPTION, argv[1], argv[2], OUTPUT);
+    expect(&parser, args::OPTION, argv[3], argv[4], OUTPUT);
+    expect(&parser, args::MISSING_VALUE, argv[5], 0, OUTPUT);
+    expect(&parser, args::END, 0, 0, 0);
+}
+
+#test
+#mutate[module implementation, comparison, branch]
+void distinguishes_unknown_options_and_empty_values(void)
+{
+    char *argv[] = {"--lists", "--list=", "--filter", "--filter=", "-ofoo", "-", "--", "--outside", "", 0};
+    struct args::Parser parser = {9, argv, 0};
+    expect(&parser, args::UNKNOWN, argv[0], 0, 0);
+    expect(&parser, args::UNKNOWN, argv[1], 0, 0);
+    expect(&parser, args::UNKNOWN, argv[2], 0, 0);
+    expect(&parser, args::OPTION, argv[3], argv[3] + 9, FILTER);
+    expect(&parser, args::UNKNOWN, argv[4], 0, 0);
+    expect(&parser, args::UNKNOWN, argv[5], 0, 0);
+    expect(&parser, args::UNKNOWN, argv[6], 0, 0);
+    expect(&parser, args::UNKNOWN, argv[7], 0, 0);
+    expect(&parser, args::POSITIONAL, argv[8], 0, 0);
+    expect(&parser, args::END, 0, 0, 0);
+}

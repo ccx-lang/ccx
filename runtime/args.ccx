@@ -1,0 +1,40 @@
+module runtime.args_impl;
+
+import runtime.args as args;
+
+static char *after_spelling(char *text, const char *spelling)
+{
+    while (*spelling && *text == *spelling) {
+        ++text;
+        ++spelling;
+    }
+    return *spelling ? 0 : text;
+}
+
+extern "C" args::Result ccx_args_next(struct args::Parser *parser, const struct args::Option *options,
+                                       unsigned count, struct args::Argument *argument)
+{
+    unsigned i;
+    *argument = (struct args::Argument){0};
+    if (parser->index >= parser->argc)
+        return args::END;
+    argument->text = parser->argv[parser->index++];
+    if (argument->text[0] != '-')
+        return args::POSITIONAL;
+    for (i = 0; i < count; ++i) {
+        const struct args::Option *option = &options[i];
+        char *suffix = after_spelling(argument->text, option->spelling);
+        if (!suffix || (option->form != args::INLINE_VALUE && *suffix))
+            continue;
+        argument->id = option->id;
+        if (option->form == args::INLINE_VALUE) {
+            argument->value = suffix;
+        } else if (option->form == args::NEXT_VALUE) {
+            if (parser->index >= parser->argc)
+                return args::MISSING_VALUE;
+            argument->value = parser->argv[parser->index++];
+        }
+        return args::OPTION;
+    }
+    return args::UNKNOWN;
+}

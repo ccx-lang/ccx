@@ -1,0 +1,28 @@
+module runtime.args;
+
+export typedef enum { FLAG, INLINE_VALUE, NEXT_VALUE } Form;
+export typedef enum { END, POSITIONAL, OPTION, UNKNOWN, MISSING_VALUE } Result;
+
+export struct Option {
+    const char *spelling;
+    unsigned id;
+    Form form;
+};
+
+export struct Argument {
+    char *text;
+    char *value;
+    unsigned id;
+};
+
+export struct Parser {
+    int argc;
+    char **argv;
+    int index;
+};
+
+/* Start index at the first operand. Text and values borrow argv storage and are returned in order.
+   INLINE_VALUE spellings include their separators, if any, and accept empty suffixes.
+   Put overlapping spellings in priority order. The caller decides which options may repeat. */
+export extern "C" Result ccx_args_next(struct Parser *parser, const struct Option *options,
+                                       unsigned count, struct Argument *argument);

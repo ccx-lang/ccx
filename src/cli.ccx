@@ -1,0 +1,281 @@
+module ccx.cli_impl;
+
+import ccx.location as source;
+import ccx.types as types;
+import ccx.abi as abi;
+import runtime.args as args;
+import ccx.cli as cli;
+
+enum {
+    OPT_INPUT, OPT_TARGET, OPT_TARGET_PATH, OPT_OUTPUT, OPT_EMIT, OPT_LEVEL, OPT_COVERAGE,
+    OPT_IMPORT_LIBRARY, OPT_WASM_EXPORT, OPT_RUNTIME, OPT_STARTUP, OPT_ENTRY, OPT_LAYOUT,
+    OPT_CACHE, OPT_STATS, OPT_LIST, OPT_MUTATE, OPT_BATCH, OPT_SCORE, OPT_FILTER, OPT_RUNNER,
+    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPTION_COUNT
+};
+
+static const struct args::Option compile_options[] = {
+    {"--input=", OPT_INPUT, args::INLINE_VALUE},
+    {"--target=", OPT_TARGET, args::INLINE_VALUE},
+    {"--target-file=", OPT_TARGET_PATH, args::INLINE_VALUE},
+    {"-o", OPT_OUTPUT, args::NEXT_VALUE},
+    {"--emit=", OPT_EMIT, args::INLINE_VALUE},
+    {"-O", OPT_LEVEL, args::INLINE_VALUE},
+    {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
+    {"--import-library=", OPT_IMPORT_LIBRARY, args::INLINE_VALUE},
+    {"--wasm-export=", OPT_WASM_EXPORT, args::INLINE_VALUE},
+    {"--runtime=", OPT_RUNTIME, args::INLINE_VALUE},
+    {"--startup=", OPT_STARTUP, args::INLINE_VALUE},
+    {"--entry-symbol=", OPT_ENTRY, args::INLINE_VALUE},
+    {"--memory-layout=", OPT_LAYOUT, args::INLINE_VALUE},
+};
+
+static const struct args::Option build_options[] = {
+    {"--target-file=", OPT_TARGET_PATH, args::INLINE_VALUE},
+    {"--emit=", OPT_EMIT, args::INLINE_VALUE},
+    {"--cache-dir=", OPT_CACHE, args::INLINE_VALUE},
+    {"--stats=", OPT_STATS, args::INLINE_VALUE},
+    {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
+    {"-O", OPT_LEVEL, args::INLINE_VALUE},
+    {"-o", OPT_OUTPUT, args::NEXT_VALUE},
+};
+
+static const struct args::Option test_options[] = {
+    {"--list", OPT_LIST, args::FLAG},
+    {"--mutate", OPT_MUTATE, args::FLAG},
+    {"--mutation-batch-size=", OPT_BATCH, args::INLINE_VALUE},
+    {"--min-mutation-score=", OPT_SCORE, args::INLINE_VALUE},
+    {"--filter=", OPT_FILTER, args::INLINE_VALUE},
+    {"--target-file=", OPT_TARGET_PATH, args::INLINE_VALUE},
+    {"--runner=", OPT_RUNNER, args::INLINE_VALUE},
+    {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
+    {"--start-timeout-ms=", OPT_START_TIMEOUT, args::INLINE_VALUE},
+    {"--timeout-ms=", OPT_TIMEOUT, args::INLINE_VALUE},
+    {"--timeout-multiplier=", OPT_MULTIPLIER, args::INLINE_VALUE},
+    {"--jobs=", OPT_JOBS, args::INLINE_VALUE},
+    {"-O", OPT_LEVEL, args::INLINE_VALUE},
+};
+
+extern "C" cli::Command ccx_cli_command(int argc, char **argv, const char **target_description)
+{
+    if (argc < 2)
+        return cli::COMPILE;
+    if (!abi::strcmp(argv[1], "--version"))
+        return cli::VERSION;
+    if (!abi::strcmp(argv[1], "test"))
+        return cli::TEST;
+    if (!abi::strcmp(argv[1], "build"))
+        return cli::BUILD;
+    if (argc == 4 && !abi::strcmp(argv[1], "target") && !abi::strcmp(argv[2], "check")) {
+        *target_description = argv[3];
+        return cli::TARGET_CHECK;
+    }
+    return cli::COMPILE;
+}
+
+static int first_use(const struct args::Argument *arg, unsigned char *seen)
+{
+    if (!seen[arg->id]) {
+        seen[arg->id] = 1;
+        return 1;
+    }
+    if (arg->id == OPT_LEVEL)
+        abi::fail((source::Location){0}, "duplicate optimization option", arg->text);
+    return 0;
+}
+
+static int valid_command_option(args::Result result, const struct args::Argument *arg, unsigned char *seen)
+{
+    return result == args::OPTION &&
+           (!arg->value || *arg->value || arg->id == OPT_LEVEL || arg->id == OPT_OUTPUT) &&
+           first_use(arg, seen);
+}
+
+static types::Optimization optimization_level(const struct args::Argument *arg)
+{
+    if (!abi::strcmp(arg->value, "0"))
+        return types::OPT_NONE;
+    if (!abi::strcmp(arg->value, "1"))
+        return types::OPT_BASIC;
+    abi::fail((source::Location){0}, "unsupported optimization option; use -O0 or -O1", arg->text);
+}
+
+static unsigned test_number(const struct args::Argument *arg, const char *name,
+                            unsigned minimum, unsigned maximum, const char *diagnostic)
+{
+    types::Parser parser;
+    unsigned value;
+    abi::parser_init(&parser, name, arg->value);
+    value = abi::bounded(&parser, maximum);
+    if (value < minimum || parser.text[0])
+        abi::fail((source::Location){0}, diagnostic, arg->text);
+    return value;
+}
+
+extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptions *options)
+{
+    const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
+                         "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
+                         "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
+    const source::Location loc = {0};
+    struct args::Parser parser = {argc, argv, 3};
+    struct args::Argument arg;
+    args::Result result;
+    unsigned char seen[OPTION_COUNT] = {0};
+    if (argc < 3)
+        abi::fail(loc, "usage", usage);
+    *options = (types::TestOptions){0};
+    options->environment = argv + argc + 1;
+    options->start_timeout_ms = 10000;
+    options->timeout_ms = 10000;
+    /* Mutant runs of a test get this multiple of its baseline duration, see build.ccx. */
+    options->timeout_multiplier = 10;
+    while ((result = args::ccx_args_next(&parser, test_options, sizeof test_options / sizeof test_options[0], &arg)) != args::END) {
+        if (!valid_command_option(result, &arg, seen))
+            abi::fail(loc, "unsupported or duplicate test option", arg.text);
+        switch (arg.id) {
+        case OPT_LIST: options->list = 1; break;
+        case OPT_MUTATE: options->mutate = 1; break;
+        case OPT_BATCH:
+            options->batch_size = test_number(&arg, "<mutation batch size>", 1, types::MAX_IR_OPS, "invalid mutation batch size");
+            break;
+        case OPT_SCORE:
+            options->min_score = test_number(&arg, "<mutation score>", 0, 100, "invalid mutation score threshold");
+            break;
+        case OPT_FILTER: options->filter = arg.value; break;
+        case OPT_TARGET_PATH: options->target_path = arg.value; break;
+        case OPT_RUNNER: options->runner = arg.value; break;
+        case OPT_COVERAGE: options->coverage_map = arg.value; break;
+        case OPT_START_TIMEOUT:
+            options->start_timeout_ms = test_number(&arg, "<test start timeout>", 1, 3600000, "invalid test start timeout");
+            break;
+        case OPT_TIMEOUT:
+            options->timeout_ms = test_number(&arg, "<test timeout>", 1, 3600000, "invalid test timeout");
+            break;
+        case OPT_MULTIPLIER:
+            options->timeout_multiplier = test_number(&arg, "<timeout multiplier>", 0, 1000, "invalid timeout multiplier");
+            break;
+        case OPT_JOBS:
+            options->jobs = test_number(&arg, "<test jobs>", 1, types::MAX_TEST_JOBS, "invalid number of test jobs");
+            break;
+        case OPT_LEVEL: options->optimization = optimization_level(&arg); break;
+        }
+    }
+    if (options->optimization != types::OPT_NONE && (options->list || options->mutate || options->coverage_map))
+        abi::fail(loc, "-O1 requires ordinary test execution", 0);
+    if (options->coverage_map && (options->list || options->mutate))
+        abi::fail(loc, "coverage requires unmodified test execution", 0);
+    if ((seen[OPT_SCORE] || seen[OPT_MULTIPLIER] || options->batch_size) && (!options->mutate || options->list))
+        abi::fail(loc, "mutation controls require --mutate execution", 0);
+    return argv[2];
+}
+
+extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildCommand *build)
+{
+    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-O0|-O1] [-o OUTPUT]";
+    const source::Location loc = {0};
+    struct args::Parser parser = {argc, argv, 3};
+    struct args::Argument arg;
+    args::Result result;
+    unsigned char seen[OPTION_COUNT] = {0};
+    if (argc < 3)
+        abi::fail(loc, "usage", usage);
+    *build = (struct cli::BuildCommand){0};
+    build->manifest = argv[2];
+    build->options.program = argv[0];
+    build->format = types::BUILD_EXECUTABLE;
+    while ((result = args::ccx_args_next(&parser, build_options, sizeof build_options / sizeof build_options[0], &arg)) != args::END) {
+        if (!valid_command_option(result, &arg, seen))
+            abi::fail(loc, "usage", usage);
+        switch (arg.id) {
+        case OPT_TARGET_PATH: build->target_path = arg.value; break;
+        case OPT_OUTPUT: build->output = arg.value; break;
+        case OPT_CACHE: build->options.cache_directory = arg.value; break;
+        case OPT_STATS: build->options.statistics = arg.value; break;
+        case OPT_COVERAGE: build->options.coverage_map = arg.value; break;
+        case OPT_LEVEL: build->options.optimization = optimization_level(&arg); break;
+        case OPT_EMIT:
+            if (!abi::strcmp(arg.value, "host-c"))
+                build->format = types::BUILD_HOST_C;
+            else if (!abi::strcmp(arg.value, "obj"))
+                build->format = types::BUILD_OBJECT;
+            else
+                abi::fail(loc, "usage", usage);
+            break;
+        }
+    }
+}
+
+static const char *input_mode(const char *input)
+{
+    types::size_t len = abi::strlen(input);
+    if ((len >= 2 && !abi::strcmp(input + len - 2, ".o")) ||
+        (len >= 4 && !abi::strcmp(input + len - 4, ".obj")))
+        return "obj";
+    if (len >= 4 && !abi::strcmp(input + len - 4, ".ccx"))
+        return "module";
+    return len >= 2 && !abi::strcmp(input + len - 2, ".c") ? "c" : "ir";
+}
+
+static void add_wasm_export(struct cli::CompileCommand *compile, char *value, source::Location loc)
+{
+    char *symbol = abi::strchr(value, '=');
+    if (!symbol || symbol == value || !symbol[1] || compile->wasm_export_count == types::MAX_WASM_EXPORTS)
+        abi::fail(loc, "expected --wasm-export=NAME=SYMBOL", value);
+    /* Both strings remain in argv storage until compilation finishes. */
+    *symbol++ = 0;
+    compile->wasm_exports[compile->wasm_export_count++] = (types::WasmExport){value, symbol, loc};
+}
+
+extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileCommand *compile)
+{
+    const source::Location loc = {0};
+    struct args::Parser parser = {argc, argv, 1};
+    struct args::Argument arg;
+    args::Result result;
+    unsigned char seen[OPTION_COUNT] = {0};
+    *compile = (struct cli::CompileCommand){0};
+    compile->format = "obj";
+    while ((result = args::ccx_args_next(&parser, compile_options, sizeof compile_options / sizeof compile_options[0], &arg)) != args::END) {
+        if (result == args::POSITIONAL && compile->input_count < types::MAX_FUNCS) {
+            compile->inputs[compile->input_count++] = arg.text;
+            continue;
+        }
+        if (result != args::OPTION)
+            abi::fail(loc, "unsupported or duplicate argument", arg.text);
+        /* The linker handles duplicates and empty values for its own options. Imports and exports
+           collect multiple values in argv order. */
+        if (arg.id == OPT_IMPORT_LIBRARY) {
+            if (!*arg.value || compile->library_count == types::MAX_TARGET_IMPORTS)
+                abi::fail(loc, "unsupported or duplicate argument", arg.text);
+            compile->libraries[compile->library_count++] = arg.value;
+            continue;
+        }
+        if (arg.id == OPT_WASM_EXPORT) {
+            add_wasm_export(compile, arg.value, loc);
+            continue;
+        }
+        if ((arg.id < OPT_RUNTIME || arg.id > OPT_LAYOUT) &&
+            ((arg.id == OPT_COVERAGE && !*arg.value) || !first_use(&arg, seen)))
+            abi::fail(loc, "unsupported or duplicate argument", arg.text);
+        switch (arg.id) {
+        case OPT_INPUT: compile->mode = arg.value; break;
+        case OPT_TARGET: compile->target_id = arg.value; break;
+        case OPT_TARGET_PATH: compile->target_path = arg.value; break;
+        case OPT_OUTPUT: compile->output = arg.value; break;
+        case OPT_EMIT: compile->format = arg.value; break;
+        case OPT_LEVEL: compile->optimization = optimization_level(&arg); break;
+        case OPT_COVERAGE: compile->coverage_map = arg.value; break;
+        case OPT_RUNTIME: abi::set_elf_option(&compile->link, "runtime", arg.value, loc); break;
+        case OPT_STARTUP: abi::set_elf_option(&compile->link, "startup", arg.value, loc); break;
+        case OPT_ENTRY: abi::set_elf_option(&compile->link, "entry-symbol", arg.value, loc); break;
+        case OPT_LAYOUT: abi::set_elf_option(&compile->link, "memory-layout", arg.value, loc); break;
+        }
+    }
+    if (!compile->input_count || !compile->output)
+        abi::fail(loc, "usage",
+             "ccx --input=c|module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
+             "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
+             "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
+    if (!compile->mode)
+        compile->mode = input_mode(compile->inputs[0]);
+}

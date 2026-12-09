@@ -384,7 +384,11 @@ expect_run 2 "$work/string_capacity.build" --mutate
 expect_text "string_capacity.ccx:2:"
 expect_text "mutation string object exceeds available read-only section capacity"
 
-# Support code: SHA-256, the runtime string functions and the file-system-free build-driver logic.
+# Support code: argument parsing, SHA-256, string functions and file-system-free build-driver logic.
+expect_run 0 tests/native/support/args.build --mutate --min-mutation-score=100
+expect_rows '^Baseline: 3 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 100% \(20 killed, 0 survived, 0 uncovered, 0 errors\)$'
+
 # Mutants of these loops that never finish end at the time limit derived from each test's baseline
 # run; the million-byte digest test needs longer and runs only without --mutate. The survivors are
 # the equivalent mutants listed in each test module.

@@ -12,6 +12,39 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 sh tests/bare_elf.sh "$ccx"
 sh tests/wasm.sh "$ccx" --compile-only
 
+# Argument errors must retain their exit status and diagnostics before reading inputs or
+# creating an output. The manifest and source below need not exist.
+reject_arguments()
+{
+    expected_status=$1
+    expected_message=$2
+    shift 2
+    status=0
+    "$ccx" "$@" > "$tmp/arguments.out" 2> "$tmp/arguments.err" || status=$?
+    if [ "$status" -ne "$expected_status" ] || ! grep -Fq -- "$expected_message" "$tmp/arguments.err"; then
+        printf 'ccx %s returned %s\n' "$*" "$status" >&2
+        cat "$tmp/arguments.out" "$tmp/arguments.err" >&2
+        exit 1
+    fi
+    test ! -e "$tmp/arguments-rejected"
+}
+reject_arguments 1 'unsupported or duplicate argument: -o' missing.c -o
+reject_arguments 1 'unsupported or duplicate argument: --emit=ir' missing.c --emit=obj --emit=ir -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported or duplicate argument: --target' missing.c --target riscv64-linux-lp64 -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported output format' missing.c --emit= -o "$tmp/arguments-rejected"
+reject_arguments 1 'empty or duplicate bare ELF option: startup' missing.c --startup=none --startup=rv64.virt -o "$tmp/arguments-rejected"
+reject_arguments 1 'empty or duplicate bare ELF option: memory-layout' missing.c --memory-layout= -o "$tmp/arguments-rejected"
+reject_arguments 1 'unsupported optimization option; use -O0 or -O1: -O2' missing.c -O2 -o "$tmp/arguments-rejected"
+reject_arguments 1 'duplicate optimization option: -O2' missing.c -O0 -O2 -o "$tmp/arguments-rejected"
+reject_arguments 1 'usage: ccx build MANIFEST' build missing.build --emit=obj --emit=host-c -o "$tmp/arguments-rejected"
+reject_arguments 1 'usage: ccx build MANIFEST' build missing.build --target-file= -o "$tmp/arguments-rejected"
+reject_arguments 1 'usage: ccx build MANIFEST' build missing.build -o
+reject_arguments 2 'usage: ccx test MANIFEST' test
+reject_arguments 2 'unsupported or duplicate test option: --filter=' test missing.build --filter=
+reject_arguments 2 'unsupported or duplicate test option: --min-mutation-score=1' \
+    test missing.build --mutate --min-mutation-score=0 --min-mutation-score=1
+reject_arguments 2 'mutation controls require --mutate execution' test missing.build --timeout-multiplier=0
+
 # Compile one module without a manifest. It may import target modules only.
 cat > "$tmp/single.ccx" <<'EOF'
 module example.single;
@@ -21,6 +54,8 @@ int main(void) { return layout::CHAR_BIT == 8 ? twice(21) : 1; }
 EOF
 "$ccx" --emit=exe "$tmp/single.ccx" -o "$tmp/single"
 "$ccx" --input=module --target=riscv64-linux-lp64 --emit=ir "$tmp/single.ccx" -o "$tmp/single.ir"
+"$ccx" -o "$tmp/single_reordered.ir" "$tmp/single.ccx" --emit=ir --target-file=targets/riscv64-linux-lp64.target
+cmp "$tmp/single.ir" "$tmp/single_reordered.ir"
 "$ccx" --emit=exe "$tmp/single.ir" -o "$tmp/single_ir"
 "$ccx" --emit=obj -O1 "$tmp/single.ccx" -o "$tmp/single.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/single.o" -o "$tmp/single_object"
