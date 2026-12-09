@@ -42,10 +42,10 @@ class EntriesTest(unittest.TestCase):
                 self.assertIn(f"{target}/{source}.o", names)
                 self.assertIn(f"{target}/{source}.ir", names)
             self.assertIn(f"{target}/tests/modules/build.ccx.o", names)
-        self.assertIn("x86-64-windows-llp64/tests/compile.c.O1.exe", names)
-        self.assertIn("wasm32-none/tests/compile.c.O1.obj", names)
+        self.assertIn("x86-64-windows-llp64/tests/compile.ccx.O1.exe", names)
+        self.assertIn("wasm32-none/tests/compile.ccx.O1.obj", names)
         # Executable modules and images of the freestanding targets, and the C projection.
-        for name in ("wasm32-none/tests/wasm/core.c.wasm", "wasm32-none/tests/wasm/module.build.wasm",
+        for name in ("wasm32-none/tests/wasm/core.ccx.wasm", "wasm32-none/tests/wasm/module.build.wasm",
                      "riscv64-none-lp64/tests/virt/boot.build.elf", "host-c/tests/modules/bytes_host.ccx.c"):
             self.assertIn(name, names)
         for _, arguments in output_corpus.FREESTANDING:
@@ -66,7 +66,8 @@ class EntriesTest(unittest.TestCase):
         for suffix in (".ir", ".o", ".O1.obj"):
             self.assertIn("--wasm-export=main=tests.members::main",
                           commands[f"wasm32-none/tests/members.ccx{suffix}"])
-        for name in ("riscv64-linux-lp64/tests/members.ccx.o", "wasm32-none/tests/compile.c.o"):
+        for name in ("riscv64-linux-lp64/tests/members.ccx.o", "wasm32-none/tests/struct_layout.c.o",
+                     "wasm32-none/tests/coff_abi.ccx.o", "wasm32-none/tests/macho_abi.ccx.o"):
             self.assertFalse(any(arg.startswith("--wasm-export=") for arg in commands[name]), name)
         # This test module needs the compiler modules from its manifest.
         self.assertFalse("wasm32-none/tests/unit.ccx.o" in commands, "standalone corpus includes tests/unit.ccx")
@@ -84,7 +85,7 @@ class GenerateTest(unittest.TestCase):
     def test_records_output_diagnostic_and_status(self):
         corpus = self.work / "corpus"
         (corpus / "out").mkdir(parents=True)
-        line = run_entry(self.compiler, corpus, "a/b.o", ["--emit=obj", "tests/compile.c"])
+        line = run_entry(self.compiler, corpus, "a/b.o", ["--emit=obj", "tests/compile.ccx"])
         produced, diagnostic, status, name = line.split()
         self.assertEqual((status, name), ("0", "a/b.o"))
         self.assertEqual(produced, output_corpus.digest(b"--emit=obj\n"))
@@ -103,7 +104,7 @@ class GenerateTest(unittest.TestCase):
     def test_rejects_signals_and_other_statuses_even_when_compilers_agree(self):
         for source in ("tests/crash.c", "tests/usage.c"):
             with self.subTest(source=source):
-                self.use_entries([("x.o", ["tests/compile.c"]), ("y.o", [source])])
+                self.use_entries([("x.o", ["tests/compile.ccx"]), ("y.o", [source])])
                 out = io.StringIO()
                 directory = self.work / Path(source).stem
                 self.assertFalse(job(self.compiler, self.compiler, "x86-64-linux-lp64", directory, out))
@@ -116,7 +117,7 @@ class GenerateTest(unittest.TestCase):
                 self.assertIn("abnormal end: ", out.getvalue())
 
     def test_directories_with_equal_outputs_compare_equal(self):
-        listed = [("x.o", ["tests/compile.c"]), ("y.o", ["tests/fail.c"])]
+        listed = [("x.o", ["tests/compile.ccx"]), ("y.o", ["tests/fail.c"])]
         original = output_corpus.entries
         output_corpus.entries = lambda: listed
         self.addCleanup(setattr, output_corpus, "entries", original)
@@ -139,7 +140,7 @@ class GenerateTest(unittest.TestCase):
 
     def test_job_uploads_the_corpus_and_stage_digest_of_matching_compilers(self):
         original = output_corpus.entries
-        output_corpus.entries = lambda: [("x.o", ["tests/compile.c"])]
+        output_corpus.entries = lambda: [("x.o", ["tests/compile.ccx"])]
         self.addCleanup(setattr, output_corpus, "entries", original)
         out = io.StringIO()
         self.assertTrue(job(self.compiler, self.compiler, "x86-64-linux-lp64", self.work / "job", out))

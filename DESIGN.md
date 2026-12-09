@@ -71,8 +71,8 @@ IR 基础指令包括整数运算与转换、对象地址与字节偏移、内�
 `-O1` 以明确的整数宽度处理环绕、位运算、比较、合法位移和整数转换。编译器保留可达的调用、具有内存副作用的访问与可能触发异常的整数除法或取余。删去不可达块时，仍被引用的栈对象移至入口，保留其大小与对齐。常量传播使用 SSA 指令产生的常量。
 
 ```sh
-./ccx -O1 --emit=ir tests/compile.c -o build/optimized.ir
-./ccx -O1 --emit=exe tests/compile.c -o build/optimized
+./ccx -O1 --emit=ir tests/compile.ccx -o build/optimized.ir
+./ccx -O1 --emit=exe tests/compile.ccx -o build/optimized
 ./ccx build bootstrap.ccx -O1 -o build/ccx-optimized
 ```
 
@@ -322,7 +322,7 @@ mkdir -p build
 
 ## CCX 原生覆盖率
 
-`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.c)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单个 C 文件和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
 通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回时刷新，Linux 也在通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，macOS 在调用 libSystem 的 `exit` 时通过 `atexit` 刷新。两者都覆盖 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径上限为 4095 字节，还须符合平台的路径和文件名限制。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
 
@@ -385,7 +385,7 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 - 对拍时，运行时直接使用文件描述符 3，可能把计数写进程序自己打开的文件或标准输出。计数输出已改为通过 `CCX_PROFILE_FILE` 选择路径，支持 `%p` 展开和独占创建。
 - 首次对拍时，每个插桩点调用一次计数函数，开销约为 3.7 倍。现已将计数更新内联，并以求值次数和真边次数推导普通分支的假边。
 - 行的分母只含语句起始行，比 LLVM 少约 21%。续行、花括号、不带初始化的声明、`case` 标号和 `for` 头部各行不计入。报告按行合并同一行的多个插桩点并丢弃列号，因此部分执行的行显示为已覆盖。循环首行的计数是进入次数，不是迭代次数。
-- 首次对拍时，短路运算只记录左操作数，常量的不可达边仍计入分母，`switch` 的假边取决于后端比较顺序。上述分支语义已修正。少数纯地址表达式和嵌套常量三元仍按保守方式统计。开发门禁用同一份用例逐项比较 CCX 与 LLVM 的分支位置、真假计数和覆盖分母。[Clang 源码覆盖率](https://releases.llvm.org/20.1.0/tools/clang/docs/SourceBasedCodeCoverage.html)
+- 首次对拍时，短路运算只记录左操作数，常量的不可达边仍计入分母，`switch` 的假边取决于后端比较顺序。上述分支语义已修正。少数纯地址表达式和嵌套常量三元仍按保守方式统计。开发门禁用同一份用例逐项比较 CCX 与 LLVM 的分支位置、真假计数和覆盖分母。用例是只含 C 语法的模块，Clang 编译 `tools/c_view.py` 写出的 C 视图。视图清空模块声明行，并把 `extern "C"` 改为 C 的写法，行列与模块一致。[Clang 源码覆盖率](https://releases.llvm.org/20.1.0/tools/clang/docs/SourceBasedCodeCoverage.html)
 - 原生报告现支持函数与区间覆盖、文本汇总、带注解的源码和 lcov 导出。HTML 可由 lcov 产物生成。尚缺 MC/DC 与原子计数。原生编译器自测已运行优化和变异回归，测试子进程也可单独生成对应测试套件的计数报告。
 
 整改项见 [待办清单](TODO.md#原生覆盖率)。
@@ -467,7 +467,7 @@ gh run watch
 
 ```sh
 make
-./ccx --target=riscv64-linux-lp64 --emit=exe tests/compile.c -o build/example-rv64
+./ccx --target=riscv64-linux-lp64 --emit=exe tests/compile.ccx -o build/example-rv64
 status=0
 qemu-riscv64 build/example-rv64 || status=$?
 test "$status" -eq 42

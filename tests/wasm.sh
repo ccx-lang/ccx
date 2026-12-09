@@ -12,9 +12,9 @@ core() {
     "$ccx" --emit=exe --wasm-export=sum=sum --wasm-export=wide=wide --wasm-export=truncate_pointer=truncate_pointer \
         --wasm-export=widen_pointer=widen_pointer --wasm-export=offsets=offsets "$@"
 }
-core --target=wasm32-none tests/wasm/core.c -o "$output/core.wasm"
-core --target=wasm32-none -O1 tests/wasm/core.c -o "$output/optimized.wasm"
-"$ccx" --target=wasm32-none --emit=ir tests/wasm/core.c -o "$tmp/core.ir"
+core --target=wasm32-none tests/wasm/core.ccx -o "$output/core.wasm"
+core --target=wasm32-none -O1 tests/wasm/core.ccx -o "$output/optimized.wasm"
+"$ccx" --target=wasm32-none --emit=ir tests/wasm/core.ccx -o "$tmp/core.ir"
 core "$tmp/core.ir" -o "$output/roundtrip.wasm"
 cmp "$output/core.wasm" "$output/roundtrip.wasm"
 "$ccx" --emit=exe --wasm-export=exchange=exchange --wasm-export=wide_condition=wide_condition \
@@ -145,7 +145,7 @@ grep -qx 'generated 0' "$tmp/large.stats"
 grep -qx 'reused 1' "$tmp/large.stats"
 cmp "$tmp/large-cold.wasm" "$tmp/large-warm.wasm"
 
-"$ccx" --target=wasm32-none --emit=ir tests/wasm/layout.c -o "$tmp/layout.ir"
+"$ccx" --target=wasm32-none --emit=ir tests/wasm/layout.ccx -o "$tmp/layout.ir"
 grep -Fq 'global @marker data 4, 4 = {120, 86, 52, 18};' "$tmp/layout.ir"
 grep -Fq 'global @record data 24, 8 = {1, 0, 0, 0, 0, 0, 0, 0, 254, 255, 255, 255, 0, 0, 0, 0, 253, 255, 255, 255, 255, 255, 255, 255};' "$tmp/layout.ir"
 grep -Fq 'reloc @record, 4, @marker;' "$tmp/layout.ir"
@@ -166,22 +166,22 @@ reject() {
     fi
     test ! -e "$tmp/rejected"
 }
-reject 'WebAssembly requires at least one explicit export' --target=wasm32-none --emit=exe tests/wasm/core.c
-reject 'missing WebAssembly export definition: nonexistent' --target=wasm32-none --emit=exe --wasm-export=missing=nonexistent tests/wasm/core.c
-reject 'duplicate WebAssembly export: sum' --target=wasm32-none --emit=exe --wasm-export=sum=sum --wasm-export=sum=wide tests/wasm/core.c
-reject 'expected --wasm-export=NAME=SYMBOL' --target=wasm32-none --emit=exe --wasm-export=sum tests/wasm/core.c
+reject 'WebAssembly requires at least one explicit export' --target=wasm32-none --emit=exe tests/wasm/core.ccx
+reject 'missing WebAssembly export definition: nonexistent' --target=wasm32-none --emit=exe --wasm-export=missing=nonexistent tests/wasm/core.ccx
+reject 'duplicate WebAssembly export: sum' --target=wasm32-none --emit=exe --wasm-export=sum=sum --wasm-export=sum=wide tests/wasm/core.ccx
+reject 'expected --wasm-export=NAME=SYMBOL' --target=wasm32-none --emit=exe --wasm-export=sum tests/wasm/core.ccx
 reject '--wasm-export requires WebAssembly executable output or module input' --target=wasm32-none --emit=obj \
-    --wasm-export=sum=sum tests/wasm/core.c
+    --wasm-export=sum=sum "$tmp/core.ir"
 reject '--wasm-export requires a WebAssembly target' --emit=obj --wasm-export=run=wasm.single::main "$tmp/single.ccx"
 reject 'unreferenced private definition: answer' --target=wasm32-none --emit=obj "$tmp/single.ccx"
 reject 'unreferenced private definition: main' --target=wasm32-none --emit=exe --wasm-export=run=main \
     --wasm-export=answer=wasm.single::answer "$tmp/single.ccx"
-reject 'invalid WebAssembly export name: a/b' --target=wasm32-none --emit=exe --wasm-export=a/b=sum tests/wasm/core.c
+reject 'invalid WebAssembly export name: a/b' --target=wasm32-none --emit=exe --wasm-export=a/b=sum tests/wasm/core.ccx
 sed 's/^wasm-export answer .*/wasm-export answer/' tests/wasm/module.build > "$tmp/invalid-export.build"
 reject 'expected a WebAssembly export name and symbol' build "$tmp/invalid-export.build"
 "$ccx" build tests/wasm/module.build --emit=obj -o "$tmp/selected.o"
 reject 'WebAssembly build does not support hosted build options' build tests/wasm/module.build --emit=host-c
-reject 'WebAssembly target supports executable, object and IR output' --target=wasm32-none --emit=bin tests/wasm/core.c
+reject 'WebAssembly target supports executable, object and IR output' --target=wasm32-none --emit=bin tests/wasm/core.ccx
 reject 'ambiguous private WebAssembly export: helper' --target=wasm32-none --emit=exe --wasm-export=helper=helper \
     "$tmp/consumer.o" "$tmp/provider.o"
 printf 'extern int helper(void); int caller(void) { return helper(); }\n' > "$tmp/foreign.c"
@@ -253,7 +253,9 @@ runner=${CCX_WASM_NODE:-node}
 version=$("$validator" --version)
 printf '%s\n' "$version"
 "$runner" --version
-"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -ffreestanding -fsyntax-only tests/wasm/layout.c
+python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
+"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -ffreestanding -fsyntax-only \
+    -Wno-extern-initializer "$tmp/layout.c"
 for name in core optimized roundtrip flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;

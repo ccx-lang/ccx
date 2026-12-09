@@ -50,7 +50,7 @@ for arch in riscv64 aarch64 x86_64; do
     runnable=1
     runner=
     if find_linux_runner "$arch"; then runner=$linux_runner; else runnable=0; fi
-    "$ccx" --target="$profile" --emit=obj tests/elf_abi.c -o "$tmp/ccx.o"
+    "$ccx" --target="$profile" --emit=obj tests/elf_abi.ccx -o "$tmp/ccx.o"
     for opt in 0 2; do
         "$clang" --target="$arch-linux-gnu" -O"$opt" -g -fno-pic -fno-pie -fno-stack-protector \
             -ffunction-sections -fdata-sections "$@" -c tests/elf_reference.c -o "$tmp/reference.o"

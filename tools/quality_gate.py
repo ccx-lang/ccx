@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+import c_view
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = tuple(ROOT / "src" / f"{name}.ccx" for name in
@@ -26,13 +28,13 @@ HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "src/version.ccx", ROOT / "src/main
 UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
-NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.c")
+NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.ccx")
 COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
 COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
-COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.c")
-COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.c")
-COVERAGE_BRANCH_DELTAS_SOURCE = Path("tests/native_coverage_branch_deltas.c")
-COVERAGE_REGIONS_SOURCE = Path("tests/native_coverage_regions.c")
+COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.ccx")
+COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.ccx")
+COVERAGE_BRANCH_DELTAS_SOURCE = Path("tests/native_coverage_branch_deltas.ccx")
+COVERAGE_REGIONS_SOURCE = Path("tests/native_coverage_regions.ccx")
 COVERAGE_TEST_SOURCE = Path("tests/native_coverage_test.ccx")
 COVERAGE_TEST_MANIFEST = Path("tests/native_coverage_test.build")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
@@ -515,6 +517,13 @@ def verify_coverage_formats(tool, report):
         record.write("KILLED coverage-baseline-default\n")
 
 
+def clang_view(module, directory):
+    """Write the C view of a plain module for a Clang reference build."""
+    view = directory / f"{module.stem}.c"
+    view.write_text(c_view.c_view((ROOT / module).read_text()))
+    return view
+
+
 def native_region_program(compiler, directory, runner, log, env, fixture=COVERAGE_REGIONS_SOURCE):
     program, mapping, profile = (directory / f"{fixture.stem}{suffix}" for suffix in ("", ".map", ".profile"))
     command([compiler, "--target=riscv64-linux-lp64", "--emit=exe",
@@ -539,17 +548,17 @@ def verify_native_regions(compiler, directory, runner, env):
     region_ranges = [(r["line"], r["column"], r["end_line"], r["end_column"], r["count"])
                      for r in file["regions"]]
     branch, = file["branches"]
-    if (function_ranges != [("quiet", 1, 4, 2, 0), ("main", 6, 17, 2, 1)] or
-            (8, 9, 9, 11, 1) not in region_ranges or
-            (branch["line"], branch["column"], branch["end_line"], branch["end_column"]) != (11, 9, 12, 11)):
+    if (function_ranges != [("ccx.module.tests.native_coverage_regions.quiet", 2, 5, 2, 0), ("main", 7, 18, 2, 1)] or
+            (9, 9, 10, 11, 1) not in region_ranges or
+            (branch["line"], branch["column"], branch["end_line"], branch["end_column"]) != (12, 9, 13, 11)):
         raise GateError(f"incorrect coverage function, declaration or condition range. See {log}")
     if "1/2 (50.00%)  3/5 (60.00%)" not in formats["text"]:
         raise GateError(f"incorrect function or region summary. See {log}")
     if ("0 |     return quiet();" not in formats["annotated"] or
             "branch 9: true 1, false 0" not in formats["annotated"]):
         raise GateError(f"incorrect annotated coverage. See {log}")
-    for record in ("FN:1,4,quiet", "FNDA:0,quiet", "FNF:2", "FNH:1", "BRDA:11,0,0,1",
-                   "BRDA:11,0,1,0", "BRF:2", "BRH:1", "DA:11,1", "DA:16,0", "end_of_record"):
+    for record in ("FN:2,5,ccx.module.tests.native_coverage_regions.quiet", "FNDA:0,ccx.module.tests.native_coverage_regions.quiet", "FNF:2", "FNH:1",
+                   "BRDA:12,0,0,1", "BRDA:12,0,1,0", "BRF:2", "BRH:1", "DA:12,1", "DA:17,0", "end_of_record"):
         if record not in formats["lcov"].splitlines():
             raise GateError(f"missing lcov record {record}. See {log}")
     malformed = directory / "invalid-range.map"
@@ -654,7 +663,8 @@ def compare_native_branches(compiler, clang, cov, profdata, report, runner, env)
     raw = report / "llvm.profraw"
     profile = report / "llvm.profdata"
     result = report / "llvm.json"
-    build(clang, [COVERAGE_BRANCHES_SOURCE], reference, ["-O0", "-fprofile-instr-generate", "-fcoverage-mapping"], log)
+    build(clang, [clang_view(COVERAGE_BRANCHES_SOURCE, report)], reference,
+          ["-O0", "-fprofile-instr-generate", "-fcoverage-mapping"], log)
     command([reference], log, {**env, "LLVM_PROFILE_FILE": str(raw)}, expected=42)
     command([profdata, "merge", "-sparse", raw, "-o", profile], log)
     command([cov, "export", reference, f"-instr-profile={profile}"], log, output=result)
@@ -702,7 +712,7 @@ def verify_folded_branch_deltas(compiler, clang, cov, profdata, report, runner, 
     ccx_counts = {(site["line"], site["column"]): (site["true"], site["false"]) for site in branches}
 
     reference, raw, profile, annotated = (report / file for file in ("llvm", "llvm.profraw", "llvm.profdata", "llvm.txt"))
-    build(clang, [fixture], reference,
+    build(clang, [clang_view(fixture, report)], reference,
           ["-O0", "-fprofile-instr-generate", "-fcoverage-mapping", "-Wno-constant-logical-operand", "-Wno-self-assign"],
           log)
     command([reference], log, {**env, "LLVM_PROFILE_FILE": str(raw)}, expected=42)
@@ -715,15 +725,15 @@ def verify_folded_branch_deltas(compiler, clang, cov, profdata, report, runner, 
     # Each pair lists measured CCX counts and the alternative reported by LLVM 20. A later LLVM
     # may report the same counts as CCX for that source location.
     allowed = {
-        (13, 14): ((1, None), (0, None)),  # a && 1
-        (14, 9): ((1, None), (0, None)),   # 1 && 1
-        (14, 14): ((1, None), (0, None)),
-        (15, 9): ((None, 1), (None, 0)),   # 0 || 0
-        (15, 14): ((None, 1), (None, 0)),
-        (17, 20): ((1, None), (0, None)),  # 0 || (a && 1)
-        (19, 10): ((1, None), (0, None)),  # (1 ? 0 : 1) || a
-        (21, 10): (None, (0, None)),      # case 1 && 1
-        (21, 15): (None, (0, None)),
+        (14, 14): ((1, None), (0, None)),  # a && 1
+        (15, 9): ((1, None), (0, None)),   # 1 && 1
+        (15, 14): ((1, None), (0, None)),
+        (16, 9): ((None, 1), (None, 0)),   # 0 || 0
+        (16, 14): ((None, 1), (None, 0)),
+        (18, 20): ((1, None), (0, None)),  # 0 || (a && 1)
+        (20, 10): ((1, None), (0, None)),  # (1 ? 0 : 1) || a
+        (22, 10): (None, (0, None)),      # case 1 && 1
+        (22, 15): (None, (0, None)),
     }
     for location in ccx_counts.keys() | llvm_counts.keys() | allowed.keys():
         ccx_count, llvm_count = ccx_counts.get(location), llvm_counts.get(location)
@@ -773,7 +783,7 @@ def fuzz(clang, cli, host_view, report, runs):
                    "-fno-sanitize-recover=all"], log)
     seed = report / "seed.o"
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}
-    command([cli, "--emit=obj", "tests/compile.c", "-o", seed], log, env)
+    command([cli, "--emit=obj", "tests/compile.ccx", "-o", seed], log, env)
     data_seed = report / "data-seed.o"
     command([cli, "--emit=obj", "tests/data_relocations.ccx", "-o", data_seed], log, env)
     external_source = report / "external-elf.c"
@@ -850,7 +860,7 @@ def mutations(clang, cli, seed, host_views, report):
     # The instrumented compiler writes its profile here instead of the working directory.
     profile_env = {**os.environ, "LLVM_PROFILE_FILE": str(directory / "%p.profraw")}
     command([cli, "build", manifest, "--emit=host-c", "-o", host_c], log, profile_env)
-    build(clang, [ROOT / "tests/modules/bytes_check.c", host_c], binary, ["-O1"], log)
+    build(clang, [clang_view(Path("tests/modules/bytes_check.ccx"), directory), host_c], binary, ["-O1"], log)
     command([binary], directory / "test.log", expected=2)
 
 
@@ -1023,7 +1033,8 @@ def run(args, report):
     env = native_environment(env)
     command([unit], report / "unit.log", env)
     for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py", "tests/native_scope_test.py",
-                 "tests/pre_commit_test.py", "tests/changelog_test.py", "tests/package_release_test.py"):
+                 "tests/pre_commit_test.py", "tests/changelog_test.py", "tests/package_release_test.py",
+                 "tests/c_view_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
     command([sys.executable, "tests/install_test.py"], report / "install.log", env)
@@ -1033,7 +1044,7 @@ def run(args, report):
         raise GateError(f"invalid pass diagnostic lost its location or pass name. See {invalid_pass_log}")
     command([cli, "build", "tests/modules/bytes_host.ccx", "--emit=host-c", "-o", host_c], build_log, env)
     host_view = module_overlay(report, BYTE_MODULE, host_c)
-    build(clang, [ROOT / "tests/modules/bytes_check.c", BYTE_MODULE], runtime,
+    build(clang, [clang_view(Path("tests/modules/bytes_check.ccx"), report), BYTE_MODULE], runtime,
           [*host_view, *flags], build_log)
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
@@ -1049,8 +1060,8 @@ def run(args, report):
     command(["sh", "tests/native_test.sh", cli], report / "native-test.log", env)
     native = report / "reference"
     rv = report / "rv64"
-    command([clang, *WARNINGS, "tests/compile.c", "-o", native], report / "compile.log")
-    command([cli, "--emit=exe", "tests/compile.c", "-o", rv], report / "compile.log", env)
+    command([clang, *WARNINGS, clang_view(Path("tests/compile.ccx"), report), "-o", native], report / "compile.log")
+    command([cli, "--emit=exe", "tests/compile.ccx", "-o", rv], report / "compile.log", env)
     command([native], report / "compile.log", expected=42)
     command([*runner, rv], report / "compile.log", expected=42)
 
@@ -1071,7 +1082,7 @@ def run(args, report):
         command(["sh", "tests/pe.sh", candidate], log, env)
         command(["sh", "tests/optimize.sh", candidate], log, env)
         command(["sh", "tests/native_test.sh", candidate], log, env)
-        command([candidate, "--emit=exe", "tests/compile.c", "-o", candidate_output], log, env)
+        command([candidate, "--emit=exe", "tests/compile.ccx", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
 
     print("Comparing record layouts with Clang", flush=True)
