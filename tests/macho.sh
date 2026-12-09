@@ -12,8 +12,8 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
-"$ccx" --target="$profile" --emit=obj tests/data_relocations.c -o "$tmp/data.o"
-"$ccx" --target="$profile" --emit=ir tests/data_relocations.c -o "$tmp/data.ir"
+"$ccx" --target="$profile" --emit=obj tests/data_relocations.ccx -o "$tmp/data.o"
+"$ccx" --target="$profile" --emit=ir tests/data_relocations.ccx -o "$tmp/data.ir"
 "$ccx" --emit=obj "$tmp/data.ir" -o "$tmp/data_from_ir.o"
 cmp "$tmp/data.o" "$tmp/data_from_ir.o"
 test "$(od -An -N8 -tx1 "$tmp/data.o" | tr -d ' \n')" = "cffaedfe$cpu"

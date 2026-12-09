@@ -66,14 +66,14 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
         done
     done
     for opt in -O0 -O1; do
-        "$ccx" --target="$target" --emit=exe "$opt" tests/promote.c -o "$tmp/test"
+        "$ccx" --target="$target" --emit=exe "$opt" tests/promote.ccx -o "$tmp/test"
         run_target "$target" "$tmp/test"
     done
-    for fixture in tests/aggregate_returns.c tests/volatile.c; do
+    for fixture in tests/aggregate_returns.ccx tests/volatile.ccx; do
         "$ccx" --target="$target" --emit=exe -O1 "$fixture" -o "$tmp/test"
         run_target "$target" "$tmp/test"
     done
-    "$ccx" --target="$target" --emit=obj -O1 tests/callbacks.c -o "$tmp/callbacks.o"
+    "$ccx" --target="$target" --emit=obj -O1 tests/callbacks.ccx -o "$tmp/callbacks.o"
     "$ccx" --target="$target" --emit=obj -O1 "$tmp/increment.c" -o "$tmp/increment.o"
     "$ccx" --target="$target" --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/test"
     run_target "$target" "$tmp/test"
@@ -93,12 +93,12 @@ sed -n '/^func @pointer_value(/,/^}/p' "$tmp/promoted.ir" | grep -q '^  ret %inp
 "$ccx" --emit=ir -O1 "$tmp/promoted.ir" -o "$tmp/promoted_again.ir"
 cmp "$tmp/promoted.ir" "$tmp/promoted_again.ir"
 
-"$ccx" --emit=ir -O1 tests/promote.c -o "$tmp/promoted_c.ir"
-sed -n '/^func @loop_accumulate(/,/^}/p' "$tmp/promoted_c.ir" > "$tmp/promoted_loop.ir"
+"$ccx" --emit=ir -O1 tests/promote.ccx -o "$tmp/promoted_c.ir"
+sed -n '/^local func @ccx\.module\.tests\.promote\.loop_accumulate(/,/^}/p' "$tmp/promoted_c.ir" > "$tmp/promoted_loop.ir"
 grep -Eq '^b[0-9]+\(%ccx\.ssa\.0: i32, %ccx\.ssa\.1: i32\):$' "$tmp/promoted_loop.ir"
 if grep -Eq ' alloc | load | store ' "$tmp/promoted_loop.ir"; then exit 1; fi
-sed -n '/^func @escaped_local(/,/^}/p' "$tmp/promoted_c.ir" | grep -q ' = alloc '
-sed -n '/^func @volatile_local(/,/^}/p' "$tmp/promoted_c.ir" | grep -q 'load volatile'
+sed -n '/^local func @ccx\.module\.tests\.promote\.escaped_local(/,/^}/p' "$tmp/promoted_c.ir" | grep -q ' = alloc '
+sed -n '/^local func @ccx\.module\.tests\.promote\.volatile_local(/,/^}/p' "$tmp/promoted_c.ir" | grep -q 'load volatile'
 
 # A join that already has the maximum number of arguments retains the slot.
 args=0

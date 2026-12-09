@@ -36,6 +36,7 @@ class EntriesTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         sources = sorted(path.relative_to(ROOT).as_posix() for path in ROOT.glob("tests/*.c"))
         self.assertTrue(sources)
+        sources.extend(("tests/arrays.ccx", "tests/members.ccx"))
         for target in TARGETS:
             for source in sources:
                 self.assertIn(f"{target}/{source}.o", names)
@@ -59,6 +60,16 @@ class EntriesTest(unittest.TestCase):
                           "aarch64-macos-lp64", "x86-64-macos-lp64"})
         for _, arguments in listed:
             self.assertFalse(any(Path(argument).is_absolute() for argument in arguments))
+
+    def test_keeps_wasm_entry_only_for_standalone_module_fixtures(self):
+        commands = dict(entries())
+        for suffix in (".ir", ".o", ".O1.obj"):
+            self.assertIn("--wasm-export=main=tests.members::main",
+                          commands[f"wasm32-none/tests/members.ccx{suffix}"])
+        for name in ("riscv64-linux-lp64/tests/members.ccx.o", "wasm32-none/tests/compile.c.o"):
+            self.assertFalse(any(arg.startswith("--wasm-export=") for arg in commands[name]), name)
+        # This test module needs the compiler modules from its manifest.
+        self.assertFalse("wasm32-none/tests/unit.ccx.o" in commands, "standalone corpus includes tests/unit.ccx")
 
 
 class GenerateTest(unittest.TestCase):

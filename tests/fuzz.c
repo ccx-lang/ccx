@@ -289,11 +289,9 @@ static void exercise(unsigned char kind)
         elf_write("output", &target, &module, &code, 1);
         return;
     }
-    if (kind == 'C') {
-        CSource source = {0};
-        source.text = host_read("input.c");
-        c_parser_init(&p, "input.c", &source);
-        c_parse(&module, &target, &p);
+    if (kind == 'M') {
+        /* One module that imports target modules only, as single-file compilation accepts. */
+        module_parse_single("input.ccx", host_read("input.c"), &target, &module, NULL, NULL, 0);
     } else {
         const char *text = host_read("input.c");
         parser_init(&p, "input.ir", text);
@@ -310,7 +308,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!size || size > 16384)
         return 0;
-    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'C' && data[0] != 'I' && data[0] != 'O' && data[0] != 'B')
+    if (data[0] != 'T' && data[0] != 'E' && data[0] != 'M' && data[0] != 'I' && data[0] != 'O' && data[0] != 'B')
         return 0;
     input = data + 1;
     input_size = size - 1;
