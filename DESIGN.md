@@ -439,6 +439,8 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 
 `ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块的宿主单元测试、LLVM 覆盖率、模糊测试和源码变异都使用该输出。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成编译器前端、目标描述、IR、机器码、ELF、构建驱动和命令行入口等模块的宿主 C。这些模块从共享模块导入类型和 C ABI 声明。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。[字节操作模块](runtime/bytes.ccx)
 
+`HOST_VIEW_REVISIONS` 的 `641a1eafa78ddd1c3cafa356f33a5b69eace24b4` 是静态断言语法的过渡提交。宿主构建用此前的固定种子投影并构建该提交，再由生成的工具投影采用 `static_assert` 的运行时源码。过渡提交仍能读取旧源码，因此可以从上一个种子重建。
+
 宿主 C 输出依据前端已经解析的方法名和接收者类型，将 `impl` 中的方法表示为普通 C 函数。每个块先发出函数原型。定义和调用都使用同一个生成的函数名，接收者作为第一个参数。非左值接收者复制进复合字面量，与目标代码中的临时副本一致。只有模块分析结束时仍为内部链接的方法才加 `static`。方法体保留原始源码行号，供 Clang 插桩和 LLVM 覆盖率报告使用。门禁用同一份用例生成宿主 C 与三个目标的 ELF，验证前向调用、`const`、函数指针字段、接收者单次求值，以及 `?:`、赋值和逗号结果作为接收者时只修改副本。[宿主与目标共用的用例](tests/modules/impl_host.ccx)
 
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit/unit.ccx)

@@ -192,12 +192,14 @@ extern "C" types::BooleanKeyword boolean_keyword(const char *token)
 
 extern "C" int static_assert_keyword(const char *token)
 {
-    return !abi::strcmp(token, "static_assert") || !abi::strcmp(token, "_Static_assert");
+    return !abi::strcmp(token, "static_assert");
 }
 
 extern "C" void module_identifier(Parser *p, char out[types::NAME_SIZE])
 {
-    if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || !abi::strcmp(p->text, "static_assert"))
+    if (!abi::strcmp(p->text, "_Static_assert"))
+        abi::fail(p->loc, "_Static_assert was replaced by static_assert", 0);
+    if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || static_assert_keyword(p->text))
         abi::fail(p->loc, "keyword cannot be used as an identifier", p->text);
     name(p, out);
 }

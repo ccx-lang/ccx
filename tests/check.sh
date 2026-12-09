@@ -1087,7 +1087,7 @@ if "$ccx" --emit=obj "$tmp/bad_union.ccx" -o "$tmp/rejected" 2>"$tmp/error"; the
 fi
 grep -q 'tag already names a different record kind: ccx.module.t.bad_union.Clash' "$tmp/error"
 test ! -e "$tmp/rejected"
-printf 'module t.bad_static_assert;\n_Static_assert(0, "broken layout");\n' > "$tmp/bad_static_assert.ccx"
+printf 'module t.bad_static_assert;\nstatic_assert(0, "broken layout");\n' > "$tmp/bad_static_assert.ccx"
 if "$ccx" --emit=obj "$tmp/bad_static_assert.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -1106,6 +1106,12 @@ printf 'module tests.invalid;\nstatic_assert(1, 5);\n' > "$tmp/bad_assert_messag
 single_reject 'bad_assert_message.ccx:2:1: static assertion requires a string literal' "$tmp/bad_assert_message.ccx"
 printf 'module tests.invalid;\nint static_assert;\n' > "$tmp/assert_keyword.ccx"
 single_reject 'assert_keyword.ccx:2:5: keyword cannot be used as an identifier: static_assert' "$tmp/assert_keyword.ccx"
+printf 'module tests.invalid;\n_Static_assert(1, "old spelling");\n' > "$tmp/old_file_assert.ccx"
+single_reject 'old_file_assert.ccx:2:1: _Static_assert was replaced by static_assert' "$tmp/old_file_assert.ccx"
+printf 'module tests.invalid;\nint main(void) { _Static_assert(1, "old spelling"); return 0; }\n' > "$tmp/old_block_assert.ccx"
+single_reject 'old_block_assert.ccx:2:18: _Static_assert was replaced by static_assert' "$tmp/old_block_assert.ccx"
+printf 'module tests.invalid;\nstruct Entry { _Static_assert(1, "old spelling"); int value; };\n' > "$tmp/old_member_assert.ccx"
+single_reject 'old_member_assert.ccx:2:16: _Static_assert was replaced by static_assert' "$tmp/old_member_assert.ccx"
 printf 'target targets/riscv64-linux-lp64.target\nmodule tests.static_assertions tests/language/static_assertions.ccx\nentry tests.static_assertions\n' \
     > "$tmp/static_assertions.build"
 "$ccx" build "$tmp/static_assertions.build" --emit=host-c -o "$tmp/static_assertions.c"
@@ -1236,7 +1242,7 @@ reject_constant()
 }
 reject_constant 'int bad[(int *)0 == 0];' 9 'integer constant expression can only cast to an integer type'
 reject_constant 'struct S { int x; }; enum { E = (struct S)1 };' 33 'integer constant expression can only cast to an integer type'
-reject_constant '_Static_assert((void)0, "void");' 16 'integer constant expression can only cast to an integer type'
+reject_constant 'static_assert((void)0, "void");' 15 'integer constant expression can only cast to an integer type'
 reject_constant 'int *null = (int *)0;' 13 'integer constant expression can only cast to an integer type'
 reject_constant 'int bad[1 && 1 / 0];' 16 'division by zero in constant expression'
 reject_constant 'int bad[0 || 2147483647 + 1];' 25 'signed overflow in constant expression'
