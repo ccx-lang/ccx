@@ -67,10 +67,38 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 
 ## 提交格式与规范
 
-- **标题**使用英文祈使句，以大写动词开头，最多 72 个字符，句末省略句号。指出改动对象及动作，例如 `Validate COFF relocation offsets`。
-- **正文**与标题之间空一行。行为、接口或门禁有实质变化时，说明改动原因、影响和实际验证结果。单凭标题足以说明的改动可以省略正文。
-- **范围**在形成可独立验证的节点时提交。每次提交集中处理一个目的，带上对应的测试和文档。暂存范围限于该改动所需的文件。
+- **标题**使用 `type(scope): Summary`。`type` 和 `scope` 都必填，各取下表中的一个小写名称。摘要使用英文祈使句，以大写动词开头，写明改动对象和动作，句末省略句号。整条标题最多 72 个字符，GitHub 自动追加的 ` (#N)` 另计。[Conventional Commits](https://www.conventionalcommits.org/zh-hans/v1.0.0/)
+- **正文**与标题之间空一行。行为、接口或门禁有实质变化时，说明改动原因、影响和实际验证结果。单凭标题足以说明的改动可以省略正文。公开接口有不兼容变化时，标题用 `type(scope)!: Summary`，并在尾注 `BREAKING CHANGE:` 中说明受影响的用法与迁移方式。
+- **提交粒度**以可独立验证为准。每次提交集中处理一个目的，带上相应的测试和文档，暂存范围限于该改动所需的文件。
 - **署名**沿用仓库配置的 Git 作者身份。`Co-authored-by` 只用于经用户明确确认的人工协作者，该限制适用于 Codex、Claude 等所有 AI 工具生成的提交。`Signed-off-by` 等签署尾注按项目要求由获授权的签署人添加。
+
+| `type` | 主要目的 |
+| --- | --- |
+| `feat` | 增加可用功能 |
+| `fix` | 修正已有行为的错误 |
+| `refactor` | 调整实现结构，保持可观察行为 |
+| `perf` | 改善运行时间、内存或产物大小 |
+| `test` | 增加或整理测试与语料 |
+| `docs` | 调整文档或协作规范 |
+| `build` | 调整构建系统或构建工具链 |
+| `ci` | 调整 CI 工作流或检查编排 |
+| `chore` | 执行版本准备或仓库维护 |
+| `revert` | 撤销已有提交，在正文记录被撤销的提交 |
+
+| `scope` | 责任模块 |
+| --- | --- |
+| `frontend` | 语言语法、模块解析、类型检查和源码到 IR |
+| `ir`、`opt` | IR 格式与验证、IR 优化 |
+| `codegen`、`linker`、`targets` | 机器码与 Wasm 代码生成、对象格式与链接、目标描述与 ABI 配置 |
+| `cli`、`driver`、`runtime` | CCX 命令与参数、构建清单与缓存、运行时和平台适配 |
+| `testing`、`coverage`、`quality` | 原生测试与变异框架、CCX 覆盖率插桩与报告、开发门禁与门禁报告 |
+| `bootstrap`、`ci`、`release`、`repo` | 自举、CI 与合并检查、打包发布、仓库级配置与协作规范 |
+
+按改动目的选类型，按主要行为归属选范围。为链接器修复补回归时用 `fix(linker)`。涉及某个目标平台或对象格式时，可在摘要中写明，例如 `fix(linker): Validate COFF relocation offsets`。拆分 CCX 命令入口可写 `refactor(cli): Extract a reusable command-line parser`。修正开发门禁的覆盖率统计可写 `fix(quality): Exclude generated test views from LLVM coverage`。
+
+引入独立架构层时，在同一个 PR 中为它登记新的 `scope`，用小写英文职责名称，并写清它与现有范围的职责边界。已有层内新增文件、子模块或目标平台时，按现有职责选择范围。新范围需要单独筛选评审时，在 GitHub 创建对应的 `scope:<scope>` 标签。
+
+整理分支期间可以使用 Git 生成的 `fixup!`、`amend!` 标题，整理完成后的人工提交使用上述格式。GitHub 自动生成的 `Merge pull request #N from …` 属于合并记录。
 
 ## 提交门禁
 
@@ -83,6 +111,10 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 ## 推送与 PR
 
 每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](RELEASE.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+
+PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范围。Squash 合并时采用 PR 标题并保留 GitHub 追加的 `(#N)`。
+
+`type:<type>` 标签与提交规范中的类型同名，用于筛选 Issue 和 PR。给 PR 添加类型标签时，按标题选择一个主类型。给 Issue 添加类型标签时，按事项性质选择，例如用 `type:fix` 标记错误报告，用 `type:feat` 标记功能请求。`scope:<scope>` 标签用于按模块筛选和分流评审，涉及多个需要评审的模块时可以添加多个范围标签。例如，`refactor(cli)` 的 PR 可标记 `type:refactor` 和 `scope:cli`，同时调整公共运行时接口时可加 `scope:runtime`。[仓库标签](https://github.com/chinayangxiaowei/ccx/labels)
 
 | CI 任务 | 内容 |
 | --- | --- |
