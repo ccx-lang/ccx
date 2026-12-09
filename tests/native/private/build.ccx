@@ -1,0 +1,499 @@
+module ccx.build;
+
+/*
+ * Unit tests of single-module builds and of the runtimes the driver generates. They parse real
+ * target descriptions and check the parsed module, which pins properties that an end-to-end run
+ * shows only through its output:
+ * - a single module is the program entry on native targets, while on WebAssembly main keeps its
+ *   module name and, like any private function, needs a reference;
+ * - an import names its actual problem;
+ * - an initializer decides the section of a user object, and a zero initializer keeps it in
+ *   initialized data;
+ * - each runtime keeps the object that other objects share in BSS under its link name;
+ * - the coverage runtime declares and calls main with the arguments of the program's main, without
+ *   the ABI shape that a link would compare with any pointer type of argv;
+ * - the IR of each runtime still names its source after the generating step returns, since the
+ *   diagnostics of later compilation steps read that name;
+ * - wasm_output_check accepts or rejects each output format with and without --wasm-export.
+ */
+
+#config[target.os == "linux"]
+import runtime.linux as unit_linux;
+#config[target.os == "linux"]
+import runtime.string as unit_strings;
+#config[target.os == "linux"]
+import runtime.bytes as unit_bytes;
+#config[target.os == "macos"]
+import runtime.host as unit_host;
+#config[target.os == "macos"]
+import runtime.host_platform as unit_platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as unit_darwin;
+
+static types::Target unit_target;
+static types::Module unit_module;
+static char unit_source[1024];
+static HostText unit_text;
+static types::TestCase unit_cases[1];
+static types::TestSuite unit_suite;
+static types::Coverage unit_coverage;
+static const source::Location unit_here = {"unit", 1, 1};
+
+static void unit_load(const char *id)
+{
+    char path[64];
+    char *description;
+    types::Parser parser;
+    abi::strcpy(path, "targets/");
+    abi::strcat(path, id);
+    abi::strcat(path, ".target");
+    description = abi::host_read(path);
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&unit_target, &parser);
+    abi::host_resize(description, 0);
+}
+
+static void unit_parse(const char *id, const char *text, const types::WasmExport *exports, unsigned count)
+{
+    unit_load(id);
+    abi::strcpy(unit_source, text);
+    abi::module_parse_single("unit.ccx", unit_source, &unit_target, &unit_module, 0, exports, count);
+}
+
+static types::Global *unit_global(const char *name)
+{
+    int index = abi::ir_global(&unit_module, name);
+    assert(index >= 0);
+    return &unit_module.globals[index];
+}
+
+/* Counts the operations that take the address of the named object. */
+static unsigned unit_addresses(const char *name)
+{
+    unsigned count = 0, i;
+    for (i = 0; i < unit_module.count; ++i) {
+        const types::Function *function = &unit_module.functions[i];
+        for (unsigned j = 0; j < function->operations; ++j)
+            if (function->op[j].kind == types::ADDRESS && !abi::strcmp(function->op[j].name, name))
+                ++count;
+    }
+    return count;
+}
+
+/* Overwrites the stack that returned calls used, as the later compilation steps do. */
+static void unit_clobber_stack(void)
+{
+    volatile char bytes[65536];
+    for (unsigned i = 0; i < sizeof bytes; ++i)
+        bytes[i] = 'x';
+}
+
+/* Whether every operation of the module names path as its source. */
+static int unit_located_in(const char *path)
+{
+    for (unsigned i = 0; i < unit_module.count; ++i) {
+        const types::Function *function = &unit_module.functions[i];
+        for (unsigned j = 0; j < function->operations; ++j)
+            if (!function->op[j].loc.path || abi::strcmp(function->op[j].loc.path, path))
+                return 0;
+    }
+    return 1;
+}
+
+/* Whether the module holds the string literal text. */
+static int unit_string(const char *text)
+{
+    unsigned size = abi::strlen(text) + 1, i;
+    for (i = 0; i < unit_module.global_count; ++i) {
+        const types::Global *global = &unit_module.globals[i];
+        if (global->storage == types::RODATA && global->size == size && global->initial &&
+            !abi::memcmp(global->initial, text, size))
+            return 1;
+    }
+    return 0;
+}
+
+/* Whether the function compares a value with the constant, as in an argument count check. */
+static int unit_compares_with(const char *name, long constant)
+{
+    int index = abi::ir_function(&unit_module, name);
+    assert(index >= 0);
+    const types::Function *function = &unit_module.functions[index];
+    for (unsigned i = 0; i < function->operations; ++i) {
+        const types::Operation *op = &function->op[i];
+        if (op->kind == types::COMPARE && !op->args[1].name[0] && op->args[1].integer == constant)
+            return 1;
+    }
+    return 0;
+}
+
+/* The shared object is a non-internal BSS object under its link name, and every reference uses it. */
+static void unit_linked_bss(const char *private_name, const char *name)
+{
+    types::Global *global = unit_global(name);
+    assert(global->storage == types::BSS);
+    assert(!global->internal);
+    assert(abi::ir_global(&unit_module, private_name) < 0);
+    assert(unit_addresses(name) > 0);
+    assert(!unit_addresses(private_name));
+}
+
+#test
+#mutate[module_parse_single, comparison, branch, constant]
+void enters_a_single_module_through_main_on_native_targets(void)
+{
+    unit_parse("riscv64-linux-lp64", "module unit.entry;\nint main(void) { return 0; }\n", 0, 0);
+    assert(abi::ir_function(&unit_module, "main") >= 0);
+    assert(abi::ir_function(&unit_module, "ccx.module.unit.entry.main") < 0);
+}
+
+#test
+#mutate[module_parse_single, comparison, branch, constant]
+void keeps_the_module_name_of_main_on_webassembly(void)
+{
+    const types::WasmExport run = {"run", "unit.entry::main"};
+    unit_parse("wasm32-none", "module unit.entry;\nint main(void) { return 0; }\n", &run, 1);
+    assert(abi::ir_function(&unit_module, "ccx.module.unit.entry.main") >= 0);
+    assert(abi::ir_function(&unit_module, "main") < 0);
+}
+
+/* A WebAssembly export of a function that calls main is enough to keep main. */
+#test
+#mutate[module_parse_single, comparison, branch, constant]
+void keeps_main_that_an_exported_function_calls_on_webassembly(void)
+{
+    const types::WasmExport launch = {"launch", "unit.entry::launch"};
+    unit_parse("wasm32-none", "module unit.entry;\nint main(void) { return 42; }\nint launch(void) { return main(); }\n",
+               &launch, 1);
+    assert(abi::ir_function(&unit_module, "ccx.module.unit.entry.main") >= 0);
+}
+
+#test[exit=1, stderr="unreferenced private definition: main"]
+#mutate[module_parse_single, comparison, branch, constant]
+void rejects_an_unreferenced_main_on_webassembly(void)
+{
+    const types::WasmExport answer = {"answer", "unit.entry::answer"};
+    unit_parse("wasm32-none", "module unit.entry;\nint answer(void) { return 42; }\nint main(void) { return 0; }\n",
+               &answer, 1);
+}
+
+/* Exports with distinct names that all name main. */
+static types::WasmExport *unit_exports(unsigned count)
+{
+    static types::WasmExport exports[types::MAX_WASM_EXPORTS + 1];
+    static char names[types::MAX_WASM_EXPORTS + 1][8];
+    assert(count <= types::MAX_WASM_EXPORTS + 1);
+    for (unsigned i = 0; i < count; ++i) {
+        names[i][0] = 'e';
+        names[i][1] = (char)('0' + i / 100);
+        names[i][2] = (char)('0' + i / 10 % 10);
+        names[i][3] = (char)('0' + i % 10);
+        exports[i].name = names[i];
+        exports[i].symbol = "unit.entry::main";
+    }
+    return exports;
+}
+
+/* Each export up to the command-line limit is a root, so the last one keeps answer. */
+#test
+#mutate[module_parse_single, comparison, branch, constant]
+void keeps_every_export_up_to_the_limit_as_a_root(void)
+{
+    types::WasmExport *exports = unit_exports(types::MAX_WASM_EXPORTS);
+    exports[types::MAX_WASM_EXPORTS - 1].symbol = "unit.entry::answer";
+    unit_parse("wasm32-none", "module unit.entry;\nint answer(void) { return 42; }\nint main(void) { return 0; }\n",
+               exports, types::MAX_WASM_EXPORTS);
+    assert(abi::ir_function(&unit_module, "ccx.module.unit.entry.answer") >= 0);
+}
+
+/* The build copies at most the command-line limit of exports, so an export past it is no root and
+   does not reach past the export table of the build. */
+#test[exit=1, stderr="unit.ccx:2:1: unreferenced private definition: answer"]
+#mutate[module_parse_single, comparison, constant]
+void leaves_out_exports_past_the_limit(void)
+{
+    types::WasmExport *exports = unit_exports(types::MAX_WASM_EXPORTS + 1);
+    exports[types::MAX_WASM_EXPORTS].symbol = "unit.entry::answer";
+    unit_parse("wasm32-none", "module unit.entry;\nint answer(void) { return 42; }\nint main(void) { return 0; }\n",
+               exports, types::MAX_WASM_EXPORTS + 1);
+}
+
+#test
+#mutate[import_module, comparison, branch]
+void imports_target_modules_on_linux(void)
+{
+    unit_parse("riscv64-linux-lp64",
+               "module unit.imports;\nimport target.layout as layout;\nimport target.linux as linux;\n"
+               "int main(void) { return layout::CHAR_BIT + linux::SYS_EXIT; }\n",
+               0, 0);
+}
+
+#test
+#mutate[import_module, comparison, branch]
+void imports_the_layout_module_on_every_target(void)
+{
+    unit_parse("aarch64-macos-lp64",
+               "module unit.imports;\nimport target.layout as layout;\nint main(void) { return layout::CHAR_BIT; }\n",
+               0, 0);
+}
+
+#test[exit=1, stderr="unit.ccx:2:1: target module requires a Linux target: target.linux"]
+#mutate[import_module, comparison, branch]
+void rejects_the_linux_module_on_other_systems(void)
+{
+    unit_parse("aarch64-macos-lp64",
+               "module unit.imports;\nimport target.linux as linux;\nint main(void) { return linux::SYS_EXIT; }\n", 0,
+               0);
+}
+
+#test[exit=1, stderr="imports only target modules; use ccx build with a manifest: unit.other"]
+#mutate[import_module, comparison, branch]
+void suggests_a_manifest_for_source_modules(void)
+{
+    unit_parse("riscv64-linux-lp64", "module unit.imports;\nimport unit.other as other;\nint main(void) { return 0; }\n",
+               0, 0);
+}
+
+#test[exit=1, stderr="unit.ccx:2:1: unknown imported module: target.missing"]
+#mutate[import_module, comparison, branch]
+void rejects_an_unknown_target_module_without_the_manifest_hint(void)
+{
+    unit_parse("riscv64-linux-lp64",
+               "module unit.imports;\nimport target.missing as missing;\nint main(void) { return 0; }\n", 0, 0);
+}
+
+/* A manifest build reports a source module that it does not list as unknown. */
+#test[exit=1, stderr="unit:1:1: unknown imported module: unit.other"]
+#mutate[import_module, comparison, branch]
+void rejects_an_unlisted_module_in_a_manifest_build(void)
+{
+    Manifest manifest = {0};
+    types::SourceModule builtins[2] = {0};
+    abi::strcpy(builtins[0].name, "target.layout");
+    abi::strcpy(builtins[1].name, "target.linux");
+    unit_load("riscv64-linux-lp64");
+    import_module(&manifest, &unit_target, builtins, "unit.other", unit_here);
+}
+
+/* Only an object without an initializer goes to BSS. A program whose BSS is full must still link
+   its zero-initialized objects, as before the module front end. */
+#test
+void places_user_objects_by_their_initializers(void)
+{
+    unit_parse("riscv64-linux-lp64",
+               "module unit.storage;\n"
+               "static int empty;\n"
+               "static int zero = 0;\n"
+               "static int table[4] = {0};\n"
+               "extern \"C\" int shared = 0;\n"
+               "static const int fixed = 0;\n"
+               "int main(void) { return empty + zero + table[1] + shared + fixed; }\n",
+               0, 0);
+    assert(unit_global("ccx.module.unit.storage.empty")->storage == types::BSS);
+    assert(unit_global("ccx.module.unit.storage.zero")->storage == types::DATA);
+    assert(unit_global("ccx.module.unit.storage.table")->storage == types::DATA);
+    assert(unit_global("shared")->storage == types::DATA);
+    assert(unit_global("ccx.module.unit.storage.fixed")->storage == types::RODATA);
+}
+
+static void unit_test_runtime(const char *id, int mutate)
+{
+    unit_load(id);
+    abi::strcpy(unit_cases[0].symbol, "unit_case");
+    unit_suite.cases = unit_cases;
+    unit_suite.count = 1;
+    unit_suite.mutate = mutate;
+    unit_suite.site_count = 1;
+    unit_suite.mutant_count = 1;
+    test_runtime_module(&unit_target, &unit_module, &unit_suite, &unit_text);
+}
+
+/* Mutated objects read the switch by its C name, and it must not take initialized data. */
+#test
+#mutate[test_runtime_module, branch]
+#mutate[runtime_link_name, comparison, branch, delete]
+void keeps_the_mutation_switch_in_bss_under_its_c_name(void)
+{
+    unit_test_runtime("riscv64-linux-lp64", 1);
+    unit_linked_bss("ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
+    assert(abi::ir_function(&unit_module, "__ccx_test_hit") >= 0);
+    /* The mutant ID is the third argument. */
+    assert(unit_compares_with("main", 4) && !unit_compares_with("main", 3));
+    assert(abi::ir_function(&unit_module, "__ccx_syscall6") >= 0);
+    assert(abi::ir_function(&unit_module, "fopen") < 0);
+}
+
+#test
+#mutate[test_runtime_module, branch]
+void leaves_out_the_mutation_switch_without_mutants(void)
+{
+    unit_test_runtime("riscv64-linux-lp64", 0);
+    assert(abi::ir_global(&unit_module, "__ccx_test_active") < 0);
+    assert(unit_compares_with("main", 3) && !unit_compares_with("main", 4));
+    assert(abi::ir_function(&unit_module, "__ccx_test_hit") < 0);
+    assert(abi::ir_function(&unit_module, "__ccx_test_failure") >= 0);
+}
+
+#test
+#mutate[test_runtime_module, branch]
+void writes_test_records_through_the_c_library_on_macos(void)
+{
+    unit_test_runtime("aarch64-macos-lp64", 1);
+    unit_linked_bss("ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
+    assert(abi::ir_function(&unit_module, "fopen") >= 0);
+    assert(abi::ir_function(&unit_module, "__ccx_syscall6") < 0);
+}
+
+/* Renaming stops at the function count, which can reach the size of the function table. Here the
+   count leaves out main, the last function, so main keeps the private name. */
+#test
+#mutate[runtime_link_name, comparison]
+void renames_references_only_within_the_function_count(void)
+{
+    unit_parse("riscv64-linux-lp64",
+               "module unit.entry;\nstatic unsigned flag;\nunsigned read(void) { return flag; }\n"
+               "int main(void) { return (int)(read() + flag); }\n", 0, 0);
+    unsigned count = unit_module.count;
+    assert(abi::ir_function(&unit_module, "main") == (int)count - 1);
+    unit_module.count = count - 1;
+    runtime_link_name(&unit_module, "ccx.module.unit.entry.flag", "flag");
+    unit_module.count = count;
+    assert(unit_addresses("flag") == 1 && unit_addresses("ccx.module.unit.entry.flag") == 1);
+}
+
+/* Diagnostics of the later compilation steps still name the test runtime as their source. */
+#test
+#mutate[test_runtime_module, branch]
+void keeps_the_source_name_of_the_test_runtime_for_later_steps(void)
+{
+    unit_test_runtime("riscv64-linux-lp64", 1);
+    unit_clobber_stack();
+    assert(unit_located_in("<test runtime>"));
+}
+
+/* The number of arguments of the first call from caller to callee, or -1 without such a call. */
+static int unit_call_arguments(const char *caller, const char *callee)
+{
+    int index = abi::ir_function(&unit_module, caller);
+    assert(index >= 0);
+    const types::Function *function = &unit_module.functions[index];
+    for (unsigned i = 0; i < function->operations; ++i) {
+        const types::Operation *op = &function->op[i];
+        if (op->kind == types::CALL && !abi::strcmp(op->name, callee))
+            return (int)op->argc;
+    }
+    return -1;
+}
+
+static void unit_coverage_runtime(const char *id, int test_profiles, int entry_args)
+{
+    HostText map = {0};
+    unit_load(id);
+    unit_coverage.counters = 3;
+    unit_coverage.test_profiles = test_profiles;
+    unit_coverage.entry_args = entry_args;
+    coverage_runtime_module(&unit_target, &unit_module, &unit_coverage, &map, &unit_text);
+}
+
+/* Covered objects share the counter pointer, and the runtime's counters stay out of the file. */
+#test
+#mutate[coverage_runtime_module, branch]
+#mutate[runtime_link_name, comparison, branch, delete]
+void keeps_the_coverage_counter_pointer_in_bss_under_its_link_name(void)
+{
+    unit_coverage_runtime("riscv64-linux-lp64", 0, 0);
+    unit_linked_bss("ccx.module.ccx.coverage_runtime.__ccx_coverage_active_counts", "ccx.coverage.storage");
+    assert(unit_global("ccx.module.ccx.coverage_runtime.counts")->storage == types::BSS);
+    assert(abi::ir_function(&unit_module, "ccx.coverage.start") >= 0);
+    assert(abi::ir_function(&unit_module, "ccx.coverage.syscall6") >= 0);
+    /* A program reads its profile path from the environment. */
+    assert(unit_string("CCX_PROFILE_FILE=") && !unit_compares_with("ccx.coverage.start", 3));
+    assert(unit_module.functions[abi::ir_function(&unit_module, "main")].argc == 0);
+    assert(unit_call_arguments("ccx.coverage.start", "main") == 0);
+}
+
+/* For main(argc, argv) the runtime declares main with two arguments and passes both on. The entry ABI
+   accepts any pointer type for argv, so the declaration leaves out the ABI shape that a link compares
+   with the definition of main, for example main(int argc, void *argv). */
+#test
+#mutate[coverage_runtime_module, branch, delete]
+void declares_the_two_argument_main_of_the_program(void)
+{
+    unit_coverage_runtime("riscv64-linux-lp64", 0, 2);
+    const types::Function *main = &unit_module.functions[abi::ir_function(&unit_module, "main")];
+    assert(main->argc == 2 && !main->abi_shape);
+    assert(unit_call_arguments("ccx.coverage.start", "main") == 2);
+    /* On Linux the start function writes the profile after main returns. */
+    assert(unit_call_arguments("ccx.coverage.start", "ccx.module.ccx.coverage_runtime.flush_profile") == 0);
+}
+
+/* A test program receives its profile path as its second argument. */
+#test
+#mutate[coverage_runtime_module, branch]
+void takes_the_profile_path_of_a_test_from_its_arguments(void)
+{
+    unit_coverage_runtime("riscv64-linux-lp64", 1, 0);
+    assert(unit_compares_with("ccx.coverage.start", 3) && !unit_string("CCX_PROFILE_FILE="));
+}
+
+/* On macOS the start function registers the profile writer with atexit and writes the profile itself
+   only when that fails. */
+#test
+#mutate[coverage_runtime_module, branch, delete]
+void starts_coverage_through_the_c_library_on_macos(void)
+{
+    unit_coverage_runtime("aarch64-macos-lp64", 0, 0);
+    unit_linked_bss("ccx.module.ccx.coverage_runtime.__ccx_coverage_active_counts", "ccx.coverage.storage");
+    assert(abi::ir_function(&unit_module, "ccx.coverage.start") >= 0);
+    assert(abi::ir_function(&unit_module, "ccx.coverage.syscall6") < 0);
+    assert(abi::ir_function(&unit_module, "sigaction") >= 0);
+    assert(unit_call_arguments("ccx.coverage.start", "ccx.module.ccx.coverage_runtime.register_profile") == 0);
+    assert(unit_call_arguments("ccx.coverage.start", "ccx.module.ccx.coverage_runtime.flush_profile") == 0);
+}
+
+/* Diagnostics of the later compilation steps still name the coverage runtime as their source. */
+#test
+#mutate[coverage_runtime_module, branch]
+void keeps_the_source_name_of_the_coverage_runtime_for_later_steps(void)
+{
+    unit_coverage_runtime("riscv64-linux-lp64", 0, 0);
+    unit_clobber_stack();
+    assert(unit_located_in("<coverage runtime>"));
+}
+
+#test
+#mutate[wasm_output_check, comparison, branch]
+void accepts_supported_outputs_with_and_without_exports(void)
+{
+    unit_load("wasm32-none");
+    wasm_output_check(&unit_target, "exe", 1, 0, unit_here);
+    wasm_output_check(&unit_target, "obj", 0, 0, unit_here);
+    wasm_output_check(&unit_target, "obj", 1, 1, unit_here);
+    wasm_output_check(&unit_target, "ir", 1, 1, unit_here);
+    unit_load("riscv64-linux-lp64");
+    wasm_output_check(&unit_target, "bin", 0, 0, unit_here);
+}
+
+#test[exit=1, stderr="--wasm-export requires a WebAssembly target: riscv64-linux-lp64"]
+#mutate[wasm_output_check, comparison, branch]
+void rejects_exports_for_other_targets(void)
+{
+    unit_load("riscv64-linux-lp64");
+    wasm_output_check(&unit_target, "exe", 1, 1, unit_here);
+}
+
+#test[exit=1, stderr="--wasm-export requires WebAssembly executable output or module input: wasm32-none"]
+#mutate[wasm_output_check, comparison, branch]
+void rejects_exports_for_objects_from_other_inputs(void)
+{
+    unit_load("wasm32-none");
+    wasm_output_check(&unit_target, "obj", 1, 0, unit_here);
+}
+
+#test[exit=1, stderr="WebAssembly target supports executable, object and IR output: wasm32-none"]
+#mutate[wasm_output_check, comparison, branch]
+void rejects_raw_binaries_for_webassembly(void)
+{
+    unit_load("wasm32-none");
+    wasm_output_check(&unit_target, "bin", 0, 0, unit_here);
+}

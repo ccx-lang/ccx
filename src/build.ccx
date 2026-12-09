@@ -369,6 +369,25 @@ static int import_config(types::Parser *p, const types::Target *target)
     return enabled;
 }
 
+/* Resolves an import to a manifest module or a target module. A manifest cannot supply a target module
+   either, so single-file compilation suggests a manifest only for source modules. */
+static types::SourceModule *import_module(const Manifest *m, const types::Target *target,
+                                          types::SourceModule *builtins, const char *id, source::Location loc)
+{
+    types::SourceModule *found = m->find_module(id);
+    if (!found && !abi::strcmp(id, builtins[0].name))
+        found = &builtins[0];
+    if (!found && !abi::strcmp(id, builtins[1].name) && !abi::strcmp(target->os, "linux"))
+        found = &builtins[1];
+    if (!found && !abi::strcmp(id, builtins[1].name))
+        abi::fail(loc, "target module requires a Linux target", id);
+    if (!found && m->single && abi::strncmp(id, "target.", 7))
+        abi::fail(loc, "single-file compilation imports only target modules; use ccx build with a manifest", id);
+    if (!found)
+        abi::fail(loc, "unknown imported module", id);
+    return found;
+}
+
 static void read_module(const Manifest *m, const types::Target *target, types::SourceModule *unit,
                         types::SourceModule *builtins, const types::SourceModule *parent)
 {
@@ -407,18 +426,7 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         abi::expect(p, ";");
         if (!enabled)
             continue;
-        import.module = m->find_module(id);
-        if (!import.module && !abi::strcmp(id, builtins[0].name))
-            import.module = &builtins[0];
-        if (!import.module && !abi::strcmp(id, builtins[1].name) && !abi::strcmp(target->os, "linux"))
-            import.module = &builtins[1];
-        if (!import.module && !abi::strcmp(id, builtins[1].name))
-            abi::fail(import.loc, "target module requires a Linux target", id);
-        /* A manifest cannot supply a target module either, so only source modules get the hint. */
-        if (!import.module && m->single && abi::strncmp(id, "target.", 7))
-            abi::fail(import.loc, "single-file compilation imports only target modules; use ccx build with a manifest", id);
-        if (!import.module)
-            abi::fail(import.loc, "unknown imported module", id);
+        import.module = import_module(m, target, builtins, id, import.loc);
         for (i = 0; i < unit->import_count; ++i)
             if (!abi::strcmp(unit->imports[i].alias, import.alias))
                 abi::fail(import.loc, "duplicate import alias", import.alias);
@@ -1178,10 +1186,12 @@ static void runtime_link_name(types::Module *module, const char *private_name, c
     }
 }
 
-static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
-                                       const types::Coverage *coverage, const HostText *map)
+/* Generates the coverage runtime and parses it into module under the link names that covered objects
+   use. text keeps the source until the caller has compiled the module. */
+static void coverage_runtime_module(const types::Target *target, types::Module *module,
+                                    const types::Coverage *coverage, const HostText *map, HostText *text)
 {
-    const char path[] = "<coverage runtime>";
+    static const char path[] = "<coverage runtime>";
     static const char support[] =
         "enum { path_limit = 4096, interrupted = -4, signal_file_limit = 25 };\n"
         "static char saved_pattern[path_limit];\n"
@@ -1265,51 +1275,49 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     const char *main_decl = coverage->entry_args ? "int main(int, char **);\n" : "int main(void);\n";
     const char *main_call = coverage->entry_args ? "    int status = main(argc, argv);\n" : "    int status = main();\n";
     const char active_counts[] = "ccx.module.ccx.coverage_runtime.__ccx_coverage_active_counts";
-    HostText text = {0};
-    types::ObjectImage image = {"<coverage runtime>", 0, 0};
     unsigned i;
     int macos = target->format == types::OBJECT_MACHO;
     if (coverage->entry_args < 0)
         abi::fail((source::Location){0}, "missing main definition", 0);
     abi::memcpy(header, "CCXPRO1", 8);
     digest_bytes(header + 8, map->data, map->size);
-    text.append("module ccx.coverage_runtime;\n", sizeof "module ccx.coverage_runtime;\n" - 1);
+    text->append("module ccx.coverage_runtime;\n", sizeof "module ccx.coverage_runtime;\n" - 1);
     if (macos)
-        text.append(coverage_macos_prelude, sizeof coverage_macos_prelude - 1);
+        text->append(coverage_macos_prelude, sizeof coverage_macos_prelude - 1);
     else
-        coverage_linux_prelude(&text, target);
-    text.append("static unsigned long counts[", sizeof "static unsigned long counts[" - 1);
-    text.decimal(coverage->counters);
-    text.append("];\nstatic unsigned long *__ccx_coverage_active_counts;\n",
-                sizeof "];\nstatic unsigned long *__ccx_coverage_active_counts;\n" - 1);
-    text.append("static const unsigned char header[] = {", sizeof "static const unsigned char header[] = {" - 1);
+        coverage_linux_prelude(text, target);
+    text->append("static unsigned long counts[", sizeof "static unsigned long counts[" - 1);
+    text->decimal(coverage->counters);
+    text->append("];\nstatic unsigned long *__ccx_coverage_active_counts;\n",
+                 sizeof "];\nstatic unsigned long *__ccx_coverage_active_counts;\n" - 1);
+    text->append("static const unsigned char header[] = {", sizeof "static const unsigned char header[] = {" - 1);
     for (i = 0; i < sizeof header; ++i) {
-        text.decimal(header[i]);
-        text.append(",", 1);
+        text->decimal(header[i]);
+        text->append(",", 1);
     }
-    text.append("};\n", 3);
-    text.append(support, sizeof support - 1);
+    text->append("};\n", 3);
+    text->append(support, sizeof support - 1);
     if (macos)
-        text.append(coverage_macos_io, sizeof coverage_macos_io - 1);
+        text->append(coverage_macos_io, sizeof coverage_macos_io - 1);
     else
-        coverage_linux_io(&text);
-    text.append(main_decl, abi::strlen(main_decl));
-    text.append(start, sizeof start - 1);
+        coverage_linux_io(text);
+    text->append(main_decl, abi::strlen(main_decl));
+    text->append(start, sizeof start - 1);
     if (coverage->test_profiles)
-        text.append(test_profile, sizeof test_profile - 1);
+        text->append(test_profile, sizeof test_profile - 1);
     else
-        text.append(user_profile, sizeof user_profile - 1);
-    text.append(select_mode, sizeof select_mode - 1);
+        text->append(user_profile, sizeof user_profile - 1);
+    text->append(select_mode, sizeof select_mode - 1);
     if (macos)
-        text.append("    int registered = register_profile();\n",
-                    sizeof "    int registered = register_profile();\n" - 1);
-    text.append(main_call, abi::strlen(main_call));
+        text->append("    int registered = register_profile();\n",
+                     sizeof "    int registered = register_profile();\n" - 1);
+    text->append(main_call, abi::strlen(main_call));
     if (macos)
-        text.append("    if (!registered) flush_profile();\n", sizeof "    if (!registered) flush_profile();\n" - 1);
+        text->append("    if (!registered) flush_profile();\n", sizeof "    if (!registered) flush_profile();\n" - 1);
     else
-        text.append("    flush_profile();\n", sizeof "    flush_profile();\n" - 1);
-    text.append(finish, sizeof finish);
-    abi::module_parse_single(path, text.data, target, module, 0, 0, 0);
+        text->append("    flush_profile();\n", sizeof "    flush_profile();\n" - 1);
+    text->append(finish, sizeof finish);
+    abi::module_parse_single(path, text->data, target, module, 0, 0, 0);
     /* This object supplies the counter pointer used by all covered translation units. */
     runtime_link_name(module, active_counts, "ccx.coverage.storage");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
@@ -1317,6 +1325,15 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
         abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")].name, "ccx.coverage.syscall6");
     /* The entry ABI accepts any pointer type for argv. */
     module->functions[abi::ir_function(module, "main")].abi_shape = 0;
+}
+
+static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
+                                       const types::Coverage *coverage, const HostText *map)
+{
+    HostText text = {0};
+    types::ObjectImage image = {"<coverage runtime>", 0, 0};
+    int macos = target->format == types::OBJECT_MACHO;
+    coverage_runtime_module(target, module, coverage, map, &text);
     abi::ir_validate(module);
     abi::compile(code, module, target, 0, 1);
     if (!macos) {
@@ -1918,10 +1935,24 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     return object_count;
 }
 
+/* Checks the output format against --wasm-export and the target. A module may name private functions
+   for a later link while it is compiled to a Wasm object or IR. */
+extern "C" void wasm_output_check(const types::Target *target, const char *format, unsigned exports,
+                                  int module_input, source::Location loc)
+{
+    if (exports && target->format != types::OBJECT_WASM)
+        abi::fail(loc, "--wasm-export requires a WebAssembly target", target->name);
+    if (exports && abi::strcmp(format, "exe") && !module_input)
+        abi::fail(loc, "--wasm-export requires WebAssembly executable output or module input", target->name);
+    if (target->format == types::OBJECT_WASM && !abi::strcmp(format, "bin"))
+        abi::fail(loc, "WebAssembly target supports executable, object and IR output", target->name);
+}
+
 /* Parse a module that imports only target modules, with the checks a one-module manifest build applies.
    The module is the program entry except on WebAssembly, which has none, as in manifest builds: there main
-   keeps its module name and, like other private functions, is kept only when an export names it.
-   The caller owns text and keeps it until the IR module is freed. */
+   keeps its module name and, like other private functions, needs a reference from another definition or
+   an export. The IR keeps path in its source locations, so the caller owns path and text and keeps them
+   until the IR module is freed. */
 extern "C" void module_parse_single(const char *path, char *text, const types::Target *target, types::Module *module,
                                     types::Coverage *coverage, const types::WasmExport *exports, unsigned export_count)
 {
@@ -2125,136 +2156,144 @@ static void test_literal(HostText *text, const char *value)
     text->append(value, abi::strlen(value));
 }
 
-static types::ObjectImage test_runtime(const types::Target *target, types::Module *module,
-                                      types::Code *code, const types::TestSuite *suite)
+/* Generates the test runtime and parses it into module, with the mutation switch under its C name.
+   text keeps the source until the caller has compiled the module. */
+static void test_runtime_module(const types::Target *target, types::Module *module,
+                                const types::TestSuite *suite, HostText *text)
 {
-    const char path[] = "<test runtime>";
-    types::ObjectImage image = {"<test runtime>", 0, 0};
-    HostText text = {0};
+    static const char path[] = "<test runtime>";
     unsigned i;
 
     /* The test writes its outcome while it runs: a start record, the first hit of each mutation
        site, a failed assertion and the return of the test function. Each record is one
        little-endian word, so the driver keeps every record written before the process exits,
        crashes or is killed. A failed assertion ends the process, also inside a helper function. */
-    test_literal(&text, "module ccx.test_runtime;\n");
-    test_literal(&text, "enum { record_start = 0x10000000, record_hit = 0x20000000, "
-                        "record_failure = 0x30000000, record_returned = 0x40000000 };\n"
-                        "typedef void (*TestFunction)(void);\n");
+    test_literal(text, "module ccx.test_runtime;\n");
+    test_literal(text, "enum { record_start = 0x10000000, record_hit = 0x20000000, "
+                       "record_failure = 0x30000000, record_returned = 0x40000000 };\n"
+                       "typedef void (*TestFunction)(void);\n");
     for (i = 0; i < suite->count; ++i) {
-        test_literal(&text, "extern \"C\" void ");
-        test_literal(&text, suite->cases[i].symbol);
-        test_literal(&text, "(void);\n");
+        test_literal(text, "extern \"C\" void ");
+        test_literal(text, suite->cases[i].symbol);
+        test_literal(text, "(void);\n");
     }
-    test_literal(&text, "static TestFunction cases[] = {");
+    test_literal(text, "static TestFunction cases[] = {");
     for (i = 0; i < suite->count; ++i) {
-        test_literal(&text, suite->cases[i].symbol);
-        test_literal(&text, ",");
+        test_literal(text, suite->cases[i].symbol);
+        test_literal(text, ",");
     }
-    test_literal(&text, "};\n");
+    test_literal(text, "};\n");
     if (target->format == types::OBJECT_MACHO) {
         /* mutation_rodata in mutate.ccx accounts for the mode literal in this object. */
-        test_literal(&text, "typedef struct TestStream TestStream;\n"
-                            "extern \"C\" TestStream *fopen(const char *, const char *);\n"
-                            "extern \"C\" unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
-                            "extern \"C\" int fflush(TestStream *);\n"
-                            "extern \"C\" _Noreturn void exit(int);\n"
-                            "static TestStream *channel;\n"
-                            "static int open_channel(const char *path) {\n"
-                            "  channel = fopen(path, \"wb\");\n"
-                            "  return channel != 0;\n"
-                            "}\n"
-                            "static int put(const unsigned char *bytes) {\n"
-                            "  return fwrite(bytes, 1, 4, channel) == 4 && !fflush(channel);\n"
-                            "}\n"
-                            "static _Noreturn void finish(int status) {\n"
-                            "  exit(status);\n"
-                            "}\n");
+        test_literal(text, "typedef struct TestStream TestStream;\n"
+                           "extern \"C\" TestStream *fopen(const char *, const char *);\n"
+                           "extern \"C\" unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
+                           "extern \"C\" int fflush(TestStream *);\n"
+                           "extern \"C\" _Noreturn void exit(int);\n"
+                           "static TestStream *channel;\n"
+                           "static int open_channel(const char *path) {\n"
+                           "  channel = fopen(path, \"wb\");\n"
+                           "  return channel != 0;\n"
+                           "}\n"
+                           "static int put(const unsigned char *bytes) {\n"
+                           "  return fwrite(bytes, 1, 4, channel) == 4 && !fflush(channel);\n"
+                           "}\n"
+                           "static _Noreturn void finish(int status) {\n"
+                           "  exit(status);\n"
+                           "}\n");
     } else {
-        test_literal(&text, "extern \"C\" long __ccx_syscall6(long,long,long,long,long,long,long);\n"
-                            "enum { nr_open = ");
-        text.decimal((unsigned)test_syscall(target, "SYS_OPENAT"));
-        test_literal(&text, ", nr_write = ");
-        text.decimal((unsigned)test_syscall(target, "SYS_WRITE"));
-        test_literal(&text, ", nr_exit = ");
-        text.decimal((unsigned)test_syscall(target, "SYS_EXIT"));
-        test_literal(&text, " };\n"
-                            "static long channel;\n"
-                            "static int open_channel(const char *path) {\n"
-                            "  channel = __ccx_syscall6(-100,(long)path,193,0600,0,0,nr_open);\n"
-                            "  return channel >= 0;\n"
-                            "}\n"
-                            "static int put(const unsigned char *bytes) {\n"
-                            "  long count;\n"
-                            "  do {\n"
-                            "    count = __ccx_syscall6(channel,(long)bytes,4,0,0,0,nr_write);\n"
-                            "  } while (count == -4);\n"
-                            "  return count == 4;\n"
-                            "}\n"
-                            "static _Noreturn void finish(int status) {\n"
-                            "  for (;;)\n"
-                            "    __ccx_syscall6(status,0,0,0,0,0,nr_exit);\n"
-                            "}\n");
+        test_literal(text, "extern \"C\" long __ccx_syscall6(long,long,long,long,long,long,long);\n"
+                           "enum { nr_open = ");
+        text->decimal((unsigned)test_syscall(target, "SYS_OPENAT"));
+        test_literal(text, ", nr_write = ");
+        text->decimal((unsigned)test_syscall(target, "SYS_WRITE"));
+        test_literal(text, ", nr_exit = ");
+        text->decimal((unsigned)test_syscall(target, "SYS_EXIT"));
+        test_literal(text, " };\n"
+                           "static long channel;\n"
+                           "static int open_channel(const char *path) {\n"
+                           "  channel = __ccx_syscall6(-100,(long)path,193,0600,0,0,nr_open);\n"
+                           "  return channel >= 0;\n"
+                           "}\n"
+                           "static int put(const unsigned char *bytes) {\n"
+                           "  long count;\n"
+                           "  do {\n"
+                           "    count = __ccx_syscall6(channel,(long)bytes,4,0,0,0,nr_write);\n"
+                           "  } while (count == -4);\n"
+                           "  return count == 4;\n"
+                           "}\n"
+                           "static _Noreturn void finish(int status) {\n"
+                           "  for (;;)\n"
+                           "    __ccx_syscall6(status,0,0,0,0,0,nr_exit);\n"
+                           "}\n");
     }
-    test_literal(&text, "static void record(unsigned word) {\n"
-                        "  unsigned char bytes[4];\n"
-                        "  bytes[0] = (unsigned char)word;\n"
-                        "  bytes[1] = (unsigned char)(word >> 8);\n"
-                        "  bytes[2] = (unsigned char)(word >> 16);\n"
-                        "  bytes[3] = (unsigned char)(word >> 24);\n"
-                        "  if (!put(bytes))\n"
-                        "    finish(125);\n"
-                        "}\n"
-                        "extern \"C\" void __ccx_test_failure(int id) {\n"
-                        "  record(record_failure | (unsigned)id);\n"
-                        "  finish(1);\n"
-                        "}\n");
+    test_literal(text, "static void record(unsigned word) {\n"
+                       "  unsigned char bytes[4];\n"
+                       "  bytes[0] = (unsigned char)word;\n"
+                       "  bytes[1] = (unsigned char)(word >> 8);\n"
+                       "  bytes[2] = (unsigned char)(word >> 16);\n"
+                       "  bytes[3] = (unsigned char)(word >> 24);\n"
+                       "  if (!put(bytes))\n"
+                       "    finish(125);\n"
+                       "}\n"
+                       "extern \"C\" void __ccx_test_failure(int id) {\n"
+                       "  record(record_failure | (unsigned)id);\n"
+                       "  finish(1);\n"
+                       "}\n");
     if (suite->mutate) {
-        test_literal(&text, "static unsigned __ccx_test_active;\n"
-                            "extern \"C\" const unsigned __ccx_test_first;\n"
-                            "extern \"C\" const unsigned __ccx_test_last;\n"
-                            "static unsigned char reached[");
-        text.decimal(suite->site_count + 1);
-        test_literal(&text, "];\n"
-                            "extern \"C\" void __ccx_test_hit(int site) {\n"
-                            "  if (!reached[site]) {\n"
-                            "    reached[site] = 1;\n"
-                            "    record(record_hit | (unsigned)site);\n"
-                            "  }\n"
-                            "}\n");
+        test_literal(text, "static unsigned __ccx_test_active;\n"
+                           "extern \"C\" const unsigned __ccx_test_first;\n"
+                           "extern \"C\" const unsigned __ccx_test_last;\n"
+                           "static unsigned char reached[");
+        text->decimal(suite->site_count + 1);
+        test_literal(text, "];\n"
+                           "extern \"C\" void __ccx_test_hit(int site) {\n"
+                           "  if (!reached[site]) {\n"
+                           "    reached[site] = 1;\n"
+                           "    record(record_hit | (unsigned)site);\n"
+                           "  }\n"
+                           "}\n");
     }
-    test_literal(&text, "static unsigned read_id(const char *text, unsigned max) {\n"
-                        "  unsigned id = 0;\n"
-                        "  if (!*text) return max + 1;\n"
-                        "  for (; *text >= '0' && *text <= '9' && id <= max; ++text)\n"
-                        "    id = id * 10 + (unsigned)(*text - '0');\n"
-                        "  return *text || id > max ? max + 1 : id;\n"
-                        "}\n"
-                        "int main(int argc, char **argv) {\n"
-                        "  unsigned count = sizeof cases / sizeof cases[0];\n");
-    test_literal(&text, suite->mutate ? "  if (argc != 4) return 125;\n" : "  if (argc != 3) return 125;\n");
-    test_literal(&text, "  unsigned id = read_id(argv[1], count);\n"
-                        "  if (!id || id > count) return 125;\n");
+    test_literal(text, "static unsigned read_id(const char *text, unsigned max) {\n"
+                       "  unsigned id = 0;\n"
+                       "  if (!*text) return max + 1;\n"
+                       "  for (; *text >= '0' && *text <= '9' && id <= max; ++text)\n"
+                       "    id = id * 10 + (unsigned)(*text - '0');\n"
+                       "  return *text || id > max ? max + 1 : id;\n"
+                       "}\n"
+                       "int main(int argc, char **argv) {\n"
+                       "  unsigned count = sizeof cases / sizeof cases[0];\n");
+    test_literal(text, suite->mutate ? "  if (argc != 4) return 125;\n" : "  if (argc != 3) return 125;\n");
+    test_literal(text, "  unsigned id = read_id(argv[1], count);\n"
+                       "  if (!id || id > count) return 125;\n");
     if (suite->mutate) {
-        test_literal(&text, "  unsigned limit = ");
-        text.decimal(suite->mutant_count);
-        test_literal(&text, ";\n"
-                            "  __ccx_test_active = read_id(argv[2], limit);\n"
-                            "  if (__ccx_test_active > limit) return 125;\n"
-                            "  if (__ccx_test_active && (__ccx_test_active < __ccx_test_first ||\n"
-                            "                            __ccx_test_active > __ccx_test_last)) return 125;\n");
+        test_literal(text, "  unsigned limit = ");
+        text->decimal(suite->mutant_count);
+        test_literal(text, ";\n"
+                           "  __ccx_test_active = read_id(argv[2], limit);\n"
+                           "  if (__ccx_test_active > limit) return 125;\n"
+                           "  if (__ccx_test_active && (__ccx_test_active < __ccx_test_first ||\n"
+                           "                            __ccx_test_active > __ccx_test_last)) return 125;\n");
     }
-    test_literal(&text, "  if (!open_channel(argv[argc - 1])) return 125;\n"
-                        "  record(record_start | id);\n"
-                        "  cases[id - 1]();\n"
-                        "  record(record_returned);\n"
-                        "  return 0;\n"
-                        "}\n");
-    text.append("", 1);
-    abi::module_parse_single(path, text.data, target, module, 0, 0, 0);
+    test_literal(text, "  if (!open_channel(argv[argc - 1])) return 125;\n"
+                       "  record(record_start | id);\n"
+                       "  cases[id - 1]();\n"
+                       "  record(record_returned);\n"
+                       "  return 0;\n"
+                       "}\n");
+    text->append("", 1);
+    abi::module_parse_single(path, text->data, target, module, 0, 0, 0);
     /* Mutated objects read the mutation switch under its C name. */
     if (suite->mutate)
         runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
+}
+
+static types::ObjectImage test_runtime(const types::Target *target, types::Module *module,
+                                      types::Code *code, const types::TestSuite *suite)
+{
+    types::ObjectImage image = {"<test runtime>", 0, 0};
+    HostText text = {0};
+    test_runtime_module(target, module, suite, &text);
     abi::ir_validate(module);
     abi::compile(code, module, target, 0, 1);
     image.bytes = abi::object_image(target, module, code, 0, &image.size);

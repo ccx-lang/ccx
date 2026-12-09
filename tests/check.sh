@@ -25,6 +25,13 @@ EOF
 "$ccx" --emit=obj -O1 "$tmp/single.ccx" -o "$tmp/single.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/single.o" -o "$tmp/single_object"
 "$ccx" --emit=exe --coverage-map="$tmp/single.map" "$tmp/single.ccx" -o "$tmp/single_covered"
+# The coverage runtime calls main with the arguments that main of the program takes. Its declaration
+# carries no ABI shape, so argv may have any pointer type.
+printf 'module example.arguments;\nint main(int argc, void *argv) { return argc == 1 && argv ? 42 : 1; }\n' \
+    > "$tmp/arguments.ccx"
+for id in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do
+    "$ccx" --target=$id --emit=exe --coverage-map="$tmp/arguments-$id.map" "$tmp/arguments.ccx" -o "$tmp/arguments-$id"
+done
 single_reject()
 {
     message=$1
@@ -1505,6 +1512,8 @@ if find_linux_runner riscv64; then
     grep -q '^SF:.*single\.ccx$' "$tmp/single.lcov"
     grep -q '^DA:3,[1-9]' "$tmp/single.lcov"
     grep -q '^DA:4,[1-9]' "$tmp/single.lcov"
+    CCX_PROFILE_FILE="$tmp/arguments.profile" run_target "$tmp/arguments-riscv64-linux-lp64"
+    python3 tools/coverage.py "$tmp/arguments-riscv64-linux-lp64.map" "$tmp/arguments.profile" > /dev/null
     run_target "$tmp/legacy_call_linked"
     run_target "$tmp/paired_call_linked"
     run_target "$tmp/ir_operations"
