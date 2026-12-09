@@ -188,10 +188,13 @@ reject 'WebAssembly target supports executable, object and IR output' --target=w
 reject 'ambiguous private WebAssembly export: wasm.unit::helper' --target=wasm32-none --emit=exe \
     --wasm-export=helper=wasm.unit::helper \
     "$tmp/consumer.o" "$tmp/provider.o"
-printf 'module wasm.foreign;\nextern "C" int helper(void);\nextern "C" int caller(void) { return helper(); }\n' \
+# Use the same linkage name so this rejects binding to a private definition in another object.
+printf 'module wasm.unit;\nexport int helper(void);\nextern "C" int caller(void) { return helper(); }\n' \
     > "$tmp/foreign.ccx"
 wasm_object "$tmp/foreign.ccx" -o "$tmp/foreign.o"
-reject 'undefined WebAssembly function: helper' --target=wasm32-none --emit=exe \
+grep -q '^local func @ccx\.module\.wasm\.unit\.helper(' "$tmp/provider.o"
+grep -q '^extern @ccx\.module\.wasm\.unit\.helper(' "$tmp/foreign.o"
+reject 'undefined WebAssembly function: ccx.module.wasm.unit.helper' --target=wasm32-none --emit=exe \
     --wasm-export=helper=wasm.unit::helper --wasm-export=caller=caller "$tmp/provider.o" "$tmp/foreign.o"
 dd if=/dev/zero of="$tmp/oversize.o" bs=1 count=0 seek=$((64 * 1024 * 1024 + 1)) 2>/dev/null
 reject 'file exceeds input limit' --target=wasm32-none --emit=exe --wasm-export=answer=answer "$tmp/oversize.o"

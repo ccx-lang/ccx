@@ -1188,6 +1188,19 @@ fi
 grep -q 'expected integer constant expression' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+# A tentative definition and a later initializer produce one private initialized object.
+cat > "$tmp/tentative.ccx" <<'CCX'
+module t.tentative;
+int counter;
+int counter = 6;
+int main(void) { return counter + 36; }
+CCX
+"$ccx" --emit=ir "$tmp/tentative.ccx" -o "$tmp/tentative.ir"
+test "$(grep '^local global @ccx\.module\.t\.tentative\.counter ' "$tmp/tentative.ir")" = \
+    'local global @ccx.module.t.tentative.counter data 4, 4 = {6};'
+sed 's/^int counter;$/int counter = 5;/' "$tmp/tentative.ccx" > "$tmp/duplicate_initializer.ccx"
+single_reject 'duplicate C global initializer: ccx.module.t.tentative.counter' "$tmp/duplicate_initializer.ccx"
+
 # A zero initializer keeps a writable object in initialized data, so a program whose uninitialized
 # objects fill BSS still links on every target.
 cat > "$tmp/full_bss.ccx" <<'EOF'
