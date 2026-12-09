@@ -1050,6 +1050,16 @@ done
 printf 'module tests.invalid;\nint main(void) { void *pointer = false; return pointer != 0; }\n' \
     > "$tmp/boolean_local_pointer.ccx"
 single_reject 'boolean_local_pointer.ccx:2:23: incompatible C types' "$tmp/boolean_local_pointer.ccx"
+for cast in '(void *)false' '(int *)true' '(void *)(bool)value' '(void *)value'; do
+    printf 'module tests.invalid;\nint main(void) { _Bool value = false; return %s != 0; }\n' "$cast" \
+        > "$tmp/boolean_pointer_cast.ccx"
+    single_reject 'boolean_pointer_cast.ccx:2:46: cannot cast a boolean value to a pointer' \
+        "$tmp/boolean_pointer_cast.ccx"
+done
+printf 'module tests.integer_pointer_cast;\nint main(void) { return (void *)0 != 0; }\n' \
+    > "$tmp/integer_pointer_cast.ccx"
+"$ccx" --emit=ir "$tmp/integer_pointer_cast.ccx" -o "$tmp/integer_pointer_cast.ir"
+grep -Fq 'inttoptr ptr' "$tmp/integer_pointer_cast.ir"
 printf 'target targets/riscv64-linux-lp64.target\nmodule tests.boolean tests/language/boolean.ccx\nentry tests.boolean\n' \
     > "$tmp/boolean.build"
 "$ccx" build "$tmp/boolean.build" --emit=host-c -o "$tmp/boolean.c"

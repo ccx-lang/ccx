@@ -2477,6 +2477,8 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
         op->args[0] = v;
         source = rvalue(wide, c->result(op, types::I64));
     } else if (to == C_POINTER && integer_type(c, source.type)) {
+        if (from == C_BOOL)
+            abi::fail(loc, "cannot cast a boolean value to a pointer", 0);
         v = convert(c, source, pointer_integer(c, 1), loc);
         op = c->append(loc, types::CAST);
         abi::strcpy(op->name, "inttoptr");
