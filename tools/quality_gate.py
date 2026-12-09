@@ -775,7 +775,7 @@ def fuzz(clang, cli, host_view, report, runs):
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}
     command([cli, "--emit=obj", "tests/compile.c", "-o", seed], log, env)
     data_seed = report / "data-seed.o"
-    command([cli, "--emit=obj", "tests/data_relocations.c", "-o", data_seed], log, env)
+    command([cli, "--emit=obj", "tests/data_relocations.ccx", "-o", data_seed], log, env)
     external_source = report / "external-elf.c"
     external_source.write_text("static volatile int state = 41; int main(void) { return ++state; }\n")
     external_object = report / "external-elf.o"
@@ -789,15 +789,15 @@ def fuzz(clang, cli, host_view, report, runs):
         ("optimize", b"O", ROOT / "tests/optimize.ir"),
         ("promote", b"O", ROOT / "tests/promote.ir"),
         ("optimize-operations", b"O", ROOT / "tests/ir_operations.ir"),
-        ("c", b"C", ROOT / "tests/members.c"),
-        ("callbacks", b"C", ROOT / "tests/callbacks.c"),
-        ("arrays", b"C", ROOT / "tests/arrays.c"),
-        ("byval", b"C", ROOT / "tests/byval.c"),
-        ("aggregate-returns", b"C", ROOT / "tests/aggregate_returns.c"),
-        ("integer-widths", b"C", ROOT / "tests/integer_widths.c"),
-        ("control", b"C", ROOT / "tests/noreturn.c"),
-        ("goto", b"C", ROOT / "tests/goto.c"),
-        ("volatile", b"C", ROOT / "tests/volatile.c"),
+        ("c", b"M", ROOT / "tests/members.ccx"),
+        ("callbacks", b"M", ROOT / "tests/callbacks.ccx"),
+        ("arrays", b"M", ROOT / "tests/arrays.ccx"),
+        ("byval", b"M", ROOT / "tests/byval.ccx"),
+        ("aggregate-returns", b"M", ROOT / "tests/aggregate_returns.ccx"),
+        ("integer-widths", b"M", ROOT / "tests/integer_widths.ccx"),
+        ("control", b"M", ROOT / "tests/noreturn.ccx"),
+        ("goto", b"M", ROOT / "tests/goto.ccx"),
+        ("volatile", b"M", ROOT / "tests/volatile.ccx"),
         ("memory_alignment", b"I", ROOT / "tests/memory_alignment.ir"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),

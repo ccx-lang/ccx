@@ -26,7 +26,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = "corpus.txt"
 STAGE = "stage.txt"
-# C sources compile for every target. Text IR names its own target.
+# C and single-module fixtures compile for every target. Text IR names its own target.
 TARGETS = ("riscv64-linux-lp64", "aarch64-linux-lp64", "x86-64-linux-lp64", "aarch64-macos-lp64",
            "x86-64-macos-lp64", "x86-64-windows-llp64", "riscv64-none-lp64", "wasm32-none")
 HOSTED = frozenset(TARGETS[:6])
@@ -70,17 +70,30 @@ def compiler_entry(target):
     return f"compiler/{target}"
 
 
+def single_modules(root):
+    """Yield single-file programs tests/STEM.ccx with module tests.STEM and an entry main."""
+    for path in root.glob("tests/*.ccx"):
+        with path.open() as source:
+            if source.readline().strip() == f"module tests.{path.stem};":
+                yield path
+
+
 def entries(root=ROOT):
     """Return (name, arguments) for every corpus entry. The output path follows the arguments."""
     result = []
-    for source in sorted(path.relative_to(root).as_posix() for path in root.glob("tests/*.c")):
+    sources = [*root.glob("tests/*.c"), *single_modules(root)]
+    for path in sorted(sources):
+        source = path.relative_to(root).as_posix()
         for target in TARGETS:
             name = f"{target}/{source}"
-            selection = f"--target={target}"
-            result.append((f"{name}.ir", [selection, "--emit=ir", "-O1", source]))
-            result.append((f"{name}.o", [selection, "--emit=obj", source]))
+            selection = [f"--target={target}"]
+            if target == "wasm32-none" and path.suffix == ".ccx":
+                # Wasm has no implicit program entry, even when a module is emitted as IR or an object.
+                selection.append(f"--wasm-export=main=tests.{path.stem}::main")
+            result.append((f"{name}.ir", [*selection, "--emit=ir", "-O1", source]))
+            result.append((f"{name}.o", [*selection, "--emit=obj", source]))
             kind = "exe" if target in HOSTED else "obj"
-            result.append((f"{name}.O1.{kind}", [selection, f"--emit={kind}", "-O1", source]))
+            result.append((f"{name}.O1.{kind}", [*selection, f"--emit={kind}", "-O1", source]))
     for source in sorted(path.relative_to(root).as_posix() for path in root.glob("tests/*.ir")):
         result.append((f"ir/{source}.o", ["--emit=obj", source]))
         result.append((f"ir/{source}.O1.exe", ["--emit=exe", "-O1", source]))
