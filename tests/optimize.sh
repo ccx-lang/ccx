@@ -41,7 +41,7 @@ run_target()
 }
 
 for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do
-    sed "s/^target .*/target $target/" tests/optimize.ir > "$tmp/input.ir"
+    sed "s/^target .*/target $target/" tests/ir/optimize.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/optimized.ir"
     grep -q '^  br result(35)$' "$tmp/optimized.ir"
     grep -q '^  br answer(42)$' "$tmp/optimized.ir"
@@ -58,7 +58,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     new_size=$(wc -c < "$tmp/new.bin")
     test "$new_size" -lt "$old_size"
 
-    for fixture in tests/optimize.ir tests/ir_operations.ir tests/promote.ir; do
+    for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -66,20 +66,20 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
         done
     done
     for opt in -O0 -O1; do
-        "$ccx" --target="$target" --emit=exe "$opt" tests/promote.ccx -o "$tmp/test"
+        "$ccx" --target="$target" --emit=exe "$opt" tests/language/promote.ccx -o "$tmp/test"
         run_target "$target" "$tmp/test"
     done
-    for fixture in tests/aggregate_returns.ccx tests/volatile.ccx; do
+    for fixture in tests/language/aggregate_returns.ccx tests/language/volatile.ccx; do
         "$ccx" --target="$target" --emit=exe -O1 "$fixture" -o "$tmp/test"
         run_target "$target" "$tmp/test"
     done
-    "$ccx" --target="$target" --emit=obj -O1 tests/callbacks.ccx -o "$tmp/callbacks.o"
+    "$ccx" --target="$target" --emit=obj -O1 tests/language/callbacks.ccx -o "$tmp/callbacks.o"
     "$ccx" --target="$target" --emit=obj -O1 "$tmp/increment.ccx" -o "$tmp/increment.o"
     "$ccx" --target="$target" --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/test"
     run_target "$target" "$tmp/test"
 done
 
-"$ccx" --emit=ir -O1 tests/promote.ir -o "$tmp/promoted.ir"
+"$ccx" --emit=ir -O1 tests/ir/promote.ir -o "$tmp/promoted.ir"
 grep -q '^join(%existing: i32, %ccx.ssa.0: i32):$' "$tmp/promoted.ir"
 grep -q '^  br join(9, 33)$' "$tmp/promoted.ir"
 grep -q '^  br join(10, 32)$' "$tmp/promoted.ir"
@@ -93,7 +93,7 @@ sed -n '/^func @pointer_value(/,/^}/p' "$tmp/promoted.ir" | grep -q '^  ret %inp
 "$ccx" --emit=ir -O1 "$tmp/promoted.ir" -o "$tmp/promoted_again.ir"
 cmp "$tmp/promoted.ir" "$tmp/promoted_again.ir"
 
-"$ccx" --emit=ir -O1 tests/promote.ccx -o "$tmp/promoted_c.ir"
+"$ccx" --emit=ir -O1 tests/language/promote.ccx -o "$tmp/promoted_c.ir"
 sed -n '/^local func @ccx\.module\.tests\.promote\.loop_accumulate(/,/^}/p' "$tmp/promoted_c.ir" > "$tmp/promoted_loop.ir"
 grep -Eq '^b[0-9]+\(%ccx\.ssa\.0: i32, %ccx\.ssa\.1: i32\):$' "$tmp/promoted_loop.ir"
 if grep -Eq ' alloc | load | store ' "$tmp/promoted_loop.ir"; then exit 1; fi
@@ -170,9 +170,9 @@ reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.ccx"
 reject 'duplicate optimization option' build "$tmp/build.ccx" -O0 -O1
 reject 'optimization requires machine code' build "$tmp/build.ccx" --emit=host-c -O1
 reject 'optimization requires module or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
-sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/optimize.ir > "$tmp/bad.ir"
+sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/ir/optimize.ir > "$tmp/bad.ir"
 reject 'target lacks arithmetic rule: unknown.i32' --emit=ir -O1 "$tmp/bad.ir"
-sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/optimize.ir > "$tmp/bad.ir"
+sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/ir/optimize.ir > "$tmp/bad.ir"
 reject 'undefined SSA value: undefined' --emit=ir -O1 "$tmp/bad.ir"
 
 refuse()

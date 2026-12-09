@@ -2,6 +2,21 @@
 
 目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
 
+## 测试目录
+
+Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输入按被检验的契约放置。
+
+| 目录 | 内容 |
+| --- | --- |
+| `language/`、`ir/` | 单文件模块回归、通用文本 IR 回归。 |
+| `interop/` | ELF、Mach-O、COFF、PE 的 CCX 与外部 C 对照输入，含对象格式专用 IR。 |
+| `coverage/`、`quality/` | 原生覆盖率夹具、libFuzzer 驱动和 Clang 结构体布局对照输入。 |
+| `unit/`、`native/` | `unit/` 提供宿主版单测模块，`native/` 提供 `ccx test` 套件并可通过清单复用这些模块。 |
+| `bootstrap/`、`tools/` | 编译器解析器和运行时的自举示例、仓库工具的 Python 单测。 |
+| `modules/`、`targets/`、`virt/`、`wasm/` | 模块构建、测试目标描述、RV64 板级运行和 WebAssembly 用例。 |
+
+输出语料扫描 `language/`、`coverage/` 和按格式分组的 `interop/` 下以 `module tests.<文件名>;` 开头的单文件模块，以及 `ir/` 和 `interop/` 下的文本 IR。其余语料在 [output_corpus.py](../tools/output_corpus.py) 中登记。
+
 ## 检查分类与放置
 
 每项检查按它依赖的对象确定运行位置。只依赖源码和测试的检查运行一次。依赖某个编译器二进制、宿主系统或目标平台的检查，在每个对应的二进制、系统或平台上各运行一次。同一个编译器二进制不在同类 runner 上重复运行同一检查。

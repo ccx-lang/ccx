@@ -31,13 +31,13 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
 
 ```sh
 make
-./ccx --target=riscv64-linux-lp64 --emit=exe tests/compile.ccx -o build/example-rv64
+./ccx --target=riscv64-linux-lp64 --emit=exe tests/language/compile.ccx -o build/example-rv64
 qemu-riscv64 build/example-rv64
 ```
 
 示例返回 42。在 RV64 Linux 上可直接执行 `build/example-rv64`。在 Apple Silicon macOS 上改用 `--target=aarch64-macos-lp64` 生成原生程序。宿主版通过 `make` 使用宿主 C 工具链构建。从可运行的 CCX 种子开始，可由 CCX 自己编译和链接各代编译器。
 
-从 macOS 或 Linux 交叉编译 Windows x64 命令行程序时可运行 `./ccx --target=x86-64-windows-llp64 --emit=exe tests/compile.ccx -o build/example.exe`。将 `--emit=exe` 改为 `--emit=obj` 可生成 COFF 对象。[Windows 对象与链接](DESIGN.md#windows-x64-coff)
+从 macOS 或 Linux 交叉编译 Windows x64 命令行程序时可运行 `./ccx --target=x86-64-windows-llp64 --emit=exe tests/language/compile.ccx -o build/example.exe`。将 `--emit=exe` 改为 `--emit=obj` 可生成 COFF 对象。[Windows 对象与链接](DESIGN.md#windows-x64-coff)
 
 macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
 

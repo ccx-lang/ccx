@@ -50,7 +50,7 @@ build/host-view-seed: Makefile
 
 $(addsuffix .deps.h,$(filter-out build/args.c $(HOST_RUNTIME) $(UNIT_VIEWS),$(HOST_VIEWS))): build/%.c.deps.h: src/%.ccx
 $(addsuffix .deps.h,build/args.c $(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.ccx
-$(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/%.ccx
+$(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/unit/%.ccx
 build/main.c.deps.h build/cli.c.deps.h: src/cli_api.ccx
 build/cli.c.deps.h build/args.c.deps.h: runtime/args_api.ccx
 
@@ -87,7 +87,7 @@ check: ccx build/unit
 	sh tests/native_test.sh ./ccx
 
 check-rv64-virt: ccx
-	$(PYTHON) tests/rv64_virt.py ./ccx build/rv64-virt
+	$(PYTHON) tests/virt/rv64_virt.py ./ccx build/rv64-virt
 
 check-wasm: ccx
 	sh tests/wasm.sh ./ccx --run build/wasm

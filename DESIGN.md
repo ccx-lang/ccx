@@ -71,8 +71,8 @@ IR 基础指令包括整数运算与转换、对象地址与字节偏移、内�
 `-O1` 以明确的整数宽度处理环绕、位运算、比较、合法位移和整数转换。编译器保留可达的调用、具有内存副作用的访问与可能触发异常的整数除法或取余。删去不可达块时，仍被引用的栈对象移至入口，保留其大小与对齐。常量传播使用 SSA 指令产生的常量。
 
 ```sh
-./ccx -O1 --emit=ir tests/compile.ccx -o build/optimized.ir
-./ccx -O1 --emit=exe tests/compile.ccx -o build/optimized
+./ccx -O1 --emit=ir tests/language/compile.ccx -o build/optimized.ir
+./ccx -O1 --emit=exe tests/language/compile.ccx -o build/optimized
 ./ccx build bootstrap.ccx -O1 -o build/ccx-optimized
 ```
 
@@ -80,7 +80,7 @@ IR 基础指令包括整数运算与转换、对象地址与字节偏移、内�
 
 ### 局部标量提升
 
-优化器检查局部栈槽的所有可达用途。在同一类型的全宽 `i32`、`i64` 或指针读写中，若栈槽地址不会逃逸且所有载入路径都已写入，可用 SSA 值替换读写。活跃值来自不同写入位置时，以块参数合流，并在分支边上补充实参。循环不变的单一写入直接复用其值。遇到易失访问、部分读写、类型混用、可能未初始化读取，或块参数和 SSA 定义达到容量限制时，保留对应栈槽。现有后端仍按其栈槽和临时位置规则分配 SSA 值。[局部提升用例](tests/promote.ir) · [循环执行用例](tests/promote.ccx)
+优化器检查局部栈槽的所有可达用途。在同一类型的全宽 `i32`、`i64` 或指针读写中，若栈槽地址不会逃逸且所有载入路径都已写入，可用 SSA 值替换读写。活跃值来自不同写入位置时，以块参数合流，并在分支边上补充实参。循环不变的单一写入直接复用其值。遇到易失访问、部分读写、类型混用、可能未初始化读取，或块参数和 SSA 定义达到容量限制时，保留对应栈槽。现有后端仍按其栈槽和临时位置规则分配 SSA 值。[局部提升用例](tests/ir/promote.ir) · [循环执行用例](tests/language/promote.ccx)
 
 死代码清理使用独立数组重建保留的 IR 指令。macOS 运行的 CCX 用 libSystem 的 `memcpy` 批量复制指令，静态 Linux 运行的 CCX 保留内联结构体复制。AArch64 Linux 自举的对照中，调用当前逐字节实现的运行时 `memcpy` 增加了编译耗时。
 
@@ -302,7 +302,7 @@ python3 tools/bootstrap_macos.py build/ccx-macos-x86-seed build/bootstrap-macos-
 ```sh
 make
 mkdir -p build
-./ccx --target=riscv64-linux-lp64 --emit=ir tests/members.ccx -o build/members.ir
+./ccx --target=riscv64-linux-lp64 --emit=ir tests/language/members.ccx -o build/members.ir
 ./ccx --input=ir --emit=obj build/members.ir -o build/members.o
 ./ccx --target=riscv64-linux-lp64 --input=obj --emit=exe build/members.o -o build/members
 ```
@@ -338,7 +338,7 @@ mkdir -p build
 
 ## CCX 原生覆盖率
 
-`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单文件模块和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
+`--coverage-map=FILE` 为 Linux ELF 和 macOS Mach-O 可执行文件启用插桩，适用于单文件模块和 `ccx build` 清单。前端在 CCX IR 中标记函数入口、可执行语句和自动对象的运行时初始化。后端将标记降低为计数器的内联递增，并在单文件和模块链接时引用同一个计数器数组。短路运算按实际求值的每个叶条件记录真假次数，条件表达式和条件跳转使用条件起点定位。直接使用带已知整数初值的非 volatile const 对象时，也折叠该叶条件。编译期已知的条件只计可达方向。门禁按源码位置和计数对拍指定的 LLVM 夹具。CCX 按实际求值记录短路操作数，部分写法的计数会与 LLVM 不同。LLVM 20.1.8 在 `a && 1`、`1 && 1`、`0 || 0` 和部分嵌套条件中会将折叠条件的可达边显示为零次，也会为 `case 1 && 1:` 添加未执行的常量区间。门禁逐项检查登记的差异。[差异夹具](tests/coverage/native_coverage_branch_deltas.ccx)每个 `switch` 标签的真假次数以执行整个选择语句的次数为分母，经过贯穿执行的后续标签不计作选中。隐式默认分支位于控制表达式，其真边表示匹配了某个 `case`，假边表示未匹配。聚合复制和清零等内部控制流以及 `sizeof` 的未求值操作数不参与分支统计。
 
 通过环境变量 `CCX_PROFILE_FILE` 指定计数文件。程序启动时保存模板。默认在 `main` 返回时刷新，Linux 也在通过 CCX 系统调用入口执行 `SYS_EXIT` 或 `SYS_EXIT_GROUP` 前刷新，macOS 在调用 libSystem 的 `exit` 时通过 `atexit` 刷新。两者都覆盖 CCX 运行时由 `fail` 结束的诊断路径。刷新时将每个 `%p` 展开为写出计数的进程 PID，再独占创建文件。相对路径按写出时的工作目录解释。请先创建输出目录。模板和展开后的路径上限为 4095 字节，还须符合平台的路径和文件名限制。未设置变量、变量为空或文件无法创建时，本次运行不产生计数文件。运行时保留已有文件和程序的退出码。不同进程命名空间可能重复使用 PID，可以给每次调用分配独立目录。
 
@@ -441,7 +441,7 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 
 宿主 C 输出依据前端已经解析的方法名和接收者类型，将 `impl` 中的方法表示为普通 C 函数。每个块先发出函数原型。定义和调用都使用同一个生成的函数名，接收者作为第一个参数。非左值接收者复制进复合字面量，与目标代码中的临时副本一致。只有模块分析结束时仍为内部链接的方法才加 `static`。方法体保留原始源码行号，供 Clang 插桩和 LLVM 覆盖率报告使用。门禁用同一份用例生成宿主 C 与三个目标的 ELF，验证前向调用、`const`、函数指针字段、接收者单次求值，以及 `?:`、赋值和逗号结果作为接收者时只修改副本。[宿主与目标共用的用例](tests/modules/impl_host.ccx)
 
-宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit.ccx)
+宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit/unit.ccx)
 
 提交前运行 `make quality`。开发环境需要 Python 3.8+、一套含 `clang`、libFuzzer、ASan、UBSan、`llvm-cov`、`llvm-profdata` 和 `llvm-objcopy` 的 LLVM，以及 RV64 Linux 或能够运行 RV64 Linux ELF 的程序。把 LLVM 放进 `PATH` 时会选取对应工具，也可以显式指定工具目录。门禁会使用原生 RV64 Linux 或从 `PATH` 发现 `qemu-riscv64`。自定义运行器接收一个 ELF 路径并返回该程序的退出状态。`ccx test` 在超时或被中断时结束运行器所在的整个进程组。运行器若经 `docker run` 启动程序，应加 `--init`。否则程序是容器中的 1 号进程，不会因 `SIGTERM` 结束，客户端随后被 `SIGKILL` 结束时，挂起的测试会留在容器中，需用 `docker ps` 检查并清理。
 
@@ -499,7 +499,7 @@ gh run watch
 
 ```sh
 make
-./ccx --target=riscv64-linux-lp64 --emit=exe tests/compile.ccx -o build/example-rv64
+./ccx --target=riscv64-linux-lp64 --emit=exe tests/language/compile.ccx -o build/example-rv64
 status=0
 qemu-riscv64 build/example-rv64 || status=$?
 test "$status" -eq 42

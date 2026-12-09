@@ -26,19 +26,19 @@ HOST_STREAMS = ROOT / "runtime/host_platform.ccx"
 HOST_RUNTIME = (ROOT / "runtime/host.ccx", HOST_STREAMS, ROOT / "runtime" / f"host_{HOST_OS}.ccx")
 HOST_MODULES = (*CORE, *HOST_RUNTIME, ROOT / "runtime/args.ccx", ROOT / "src/cli.ccx",
                 ROOT / "src/version.ccx", ROOT / "src/main.ccx")
-UNIT_MODULES = tuple(ROOT / "tests" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
+UNIT_MODULES = tuple(ROOT / "tests/unit" / f"{name}.ccx" for name in ("unit", "lexer_unit", "encoding_unit", "data_unit"))
 UNIT_SOURCES = (*UNIT_MODULES, *CORE, *HOST_RUNTIME)
 BYTE_MODULE = ROOT / "runtime/bytes.ccx"
 BYTE_CHECK_SOURCE = Path("tests/modules/bytes_check.ccx")
-NATIVE_COVERAGE_FIXTURE = Path("tests/native_coverage.ccx")
-COVERAGE_PROCESS_SOURCE = Path("tests/native_coverage_process.ccx")
-COVERAGE_PROCESS_MANIFEST = Path("tests/native_coverage_process.build")
-COVERAGE_MACOS_SOURCE = Path("tests/native_coverage_macos.ccx")
-COVERAGE_BRANCHES_SOURCE = Path("tests/native_coverage_branches.ccx")
-COVERAGE_BRANCH_DELTAS_SOURCE = Path("tests/native_coverage_branch_deltas.ccx")
-COVERAGE_REGIONS_SOURCE = Path("tests/native_coverage_regions.ccx")
-COVERAGE_TEST_SOURCE = Path("tests/native_coverage_test.ccx")
-COVERAGE_TEST_MANIFEST = Path("tests/native_coverage_test.build")
+NATIVE_COVERAGE_FIXTURE = Path("tests/coverage/native_coverage.ccx")
+COVERAGE_PROCESS_SOURCE = Path("tests/coverage/native_coverage_process.ccx")
+COVERAGE_PROCESS_MANIFEST = Path("tests/coverage/native_coverage_process.build")
+COVERAGE_MACOS_SOURCE = Path("tests/coverage/native_coverage_macos.ccx")
+COVERAGE_BRANCHES_SOURCE = Path("tests/coverage/native_coverage_branches.ccx")
+COVERAGE_BRANCH_DELTAS_SOURCE = Path("tests/coverage/native_coverage_branch_deltas.ccx")
+COVERAGE_REGIONS_SOURCE = Path("tests/coverage/native_coverage_regions.ccx")
+COVERAGE_TEST_SOURCE = Path("tests/coverage/native_coverage_test.ccx")
+COVERAGE_TEST_MANIFEST = Path("tests/coverage/native_coverage_test.build")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
@@ -122,7 +122,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
     directory = report / "record-layout"
     directory.mkdir()
     log = directory / "compare.log"
-    c_source = ROOT / "tests" / "struct_layout.c"
+    c_source = ROOT / "tests/quality/struct_layout.c"
     plain = directory / "plain.ccx"
     methods = directory / "with-method.ccx"
     impl = directory / "with-impl.ccx"
@@ -786,14 +786,14 @@ def fuzz(clang, cli, host_view, report, runs):
     artifacts = report / "artifacts"
     corpus.mkdir()
     artifacts.mkdir()
-    build(clang, [ROOT / "tests/fuzz.c", BYTE_MODULE, *CORE],
+    build(clang, [ROOT / "tests/quality/fuzz.c", BYTE_MODULE, *CORE],
           binary, [*host_view, "-O1", "-g", "-fsanitize=fuzzer,address,undefined",
                    "-fno-sanitize-recover=all"], log)
     seed = report / "seed.o"
     env = {**os.environ, "LLVM_PROFILE_FILE": str(report / "seed.profraw")}
-    command([cli, "--emit=obj", "tests/compile.ccx", "-o", seed], log, env)
+    command([cli, "--emit=obj", "tests/language/compile.ccx", "-o", seed], log, env)
     data_seed = report / "data-seed.o"
-    command([cli, "--emit=obj", "tests/data_relocations.ccx", "-o", data_seed], log, env)
+    command([cli, "--emit=obj", "tests/language/data_relocations.ccx", "-o", data_seed], log, env)
     external_source = report / "external-elf.c"
     external_source.write_text("static volatile int state = 41; int main(void) { return ++state; }\n")
     external_object = report / "external-elf.o"
@@ -802,21 +802,21 @@ def fuzz(clang, cli, host_view, report, runs):
     for name, kind, path in (
         ("target", b"T", ROOT / "targets/riscv64-linux-lp64.target"),
         ("wasm-target", b"T", ROOT / "targets/wasm32-none.target"),
-        ("ir", b"I", ROOT / "tests/rv64.ir"),
-        ("ir-operations", b"I", ROOT / "tests/ir_operations.ir"),
-        ("optimize", b"O", ROOT / "tests/optimize.ir"),
-        ("promote", b"O", ROOT / "tests/promote.ir"),
-        ("optimize-operations", b"O", ROOT / "tests/ir_operations.ir"),
-        ("c", b"M", ROOT / "tests/members.ccx"),
-        ("callbacks", b"M", ROOT / "tests/callbacks.ccx"),
-        ("arrays", b"M", ROOT / "tests/arrays.ccx"),
-        ("byval", b"M", ROOT / "tests/byval.ccx"),
-        ("aggregate-returns", b"M", ROOT / "tests/aggregate_returns.ccx"),
-        ("integer-widths", b"M", ROOT / "tests/integer_widths.ccx"),
-        ("control", b"M", ROOT / "tests/noreturn.ccx"),
-        ("goto", b"M", ROOT / "tests/goto.ccx"),
-        ("volatile", b"M", ROOT / "tests/volatile.ccx"),
-        ("memory_alignment", b"I", ROOT / "tests/memory_alignment.ir"),
+        ("ir", b"I", ROOT / "tests/ir/rv64.ir"),
+        ("ir-operations", b"I", ROOT / "tests/ir/ir_operations.ir"),
+        ("optimize", b"O", ROOT / "tests/ir/optimize.ir"),
+        ("promote", b"O", ROOT / "tests/ir/promote.ir"),
+        ("optimize-operations", b"O", ROOT / "tests/ir/ir_operations.ir"),
+        ("c", b"M", ROOT / "tests/language/members.ccx"),
+        ("callbacks", b"M", ROOT / "tests/language/callbacks.ccx"),
+        ("arrays", b"M", ROOT / "tests/language/arrays.ccx"),
+        ("byval", b"M", ROOT / "tests/language/byval.ccx"),
+        ("aggregate-returns", b"M", ROOT / "tests/language/aggregate_returns.ccx"),
+        ("integer-widths", b"M", ROOT / "tests/language/integer_widths.ccx"),
+        ("control", b"M", ROOT / "tests/language/noreturn.ccx"),
+        ("goto", b"M", ROOT / "tests/language/goto.ccx"),
+        ("volatile", b"M", ROOT / "tests/language/volatile.ccx"),
+        ("memory_alignment", b"I", ROOT / "tests/ir/memory_alignment.ir"),
         ("object", b"E", seed),
         ("object-data", b"E", data_seed),
         ("external-elf", b"E", external_object),
@@ -1040,12 +1040,12 @@ def run(args, report):
     env["CCX_REQUIRE_RUNNERS"] = " ".join(dict.fromkeys([*requested, *required_checks(env)]))
     env = native_environment(env)
     command([unit], report / "unit.log", env)
-    for test in ("tests/bootstrap_linux_test.py", "tests/output_corpus_test.py", "tests/native_scope_test.py",
-                 "tests/pre_commit_test.py", "tests/changelog_test.py", "tests/package_release_test.py",
-                 "tests/c_view_test.py"):
+    for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
+                 "tests/tools/pre_commit_test.py", "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
+                 "tests/tools/c_view_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
-    command([sys.executable, "tests/install_test.py"], report / "install.log", env)
+    command([sys.executable, "tests/tools/install_test.py"], report / "install.log", env)
     invalid_pass_log = report / "invalid-ir-pass.log"
     command([unit, "invalid-ir-pass"], invalid_pass_log, env, expected=1)
     if "pipeline.ir:5:3: invalid IR after break-return: invalid basic block terminator" not in invalid_pass_log.read_text():
@@ -1057,7 +1057,7 @@ def run(args, report):
     command([runtime], report / "unit.log", env, expected=42)
     command(["sh", "tests/check.sh", cli], report / "compile.log", env)
     command(["sh", "tests/installed_targets.sh", cli], report / "installed-targets.log", env)
-    command([sys.executable, "tests/rv64_virt.py", cli, report / "rv64-virt"], report / "rv64-virt.log", env)
+    command([sys.executable, "tests/virt/rv64_virt.py", cli, report / "rv64-virt"], report / "rv64-virt.log", env)
     command(["sh", "tests/wasm.sh", cli, "--run", report / "wasm"], report / "wasm.log", env)
     command(["sh", "tests/macho.sh", cli], report / "mach-o.log", env)
     command(["sh", "tests/macho.sh", cli, "x86-64-macos-lp64"], report / "mach-o-x86-64.log", env)
@@ -1068,8 +1068,8 @@ def run(args, report):
     command(["sh", "tests/native_test.sh", cli], report / "native-test.log", env)
     native = report / "reference"
     rv = report / "rv64"
-    command([clang, *WARNINGS, clang_view(Path("tests/compile.ccx"), report), "-o", native], report / "compile.log")
-    command([cli, "--emit=exe", "tests/compile.ccx", "-o", rv], report / "compile.log", env)
+    command([clang, *WARNINGS, clang_view(Path("tests/language/compile.ccx"), report), "-o", native], report / "compile.log")
+    command([cli, "--emit=exe", "tests/language/compile.ccx", "-o", rv], report / "compile.log", env)
     command([native], report / "compile.log", expected=42)
     command([*runner, rv], report / "compile.log", expected=42)
 
@@ -1081,7 +1081,7 @@ def run(args, report):
         candidate_output = report / "candidate-rv64"
         print(f"Running candidate compiler regressions for {candidate}", flush=True)
         command(["sh", "tests/check.sh", candidate], log, env)
-        command([sys.executable, "tests/rv64_virt.py", candidate, report / "candidate-virt"], log, env)
+        command([sys.executable, "tests/virt/rv64_virt.py", candidate, report / "candidate-virt"], log, env)
         command(["sh", "tests/wasm.sh", candidate, "--run", report / "candidate-wasm"], log, env)
         command(["sh", "tests/macho.sh", candidate], log, env)
         command(["sh", "tests/macho.sh", candidate, "x86-64-macos-lp64"], log, env)
@@ -1090,7 +1090,7 @@ def run(args, report):
         command(["sh", "tests/pe.sh", candidate], log, env)
         command(["sh", "tests/optimize.sh", candidate], log, env)
         command(["sh", "tests/native_test.sh", candidate], log, env)
-        command([candidate, "--emit=exe", "tests/compile.ccx", "-o", candidate_output], log, env)
+        command([candidate, "--emit=exe", "tests/language/compile.ccx", "-o", candidate_output], log, env)
         command([*runner, candidate_output], log, expected=42)
 
     print("Comparing record layouts with Clang", flush=True)

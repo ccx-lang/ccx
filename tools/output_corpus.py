@@ -31,13 +31,13 @@ TARGETS = ("riscv64-linux-lp64", "aarch64-linux-lp64", "x86-64-linux-lp64", "aar
            "x86-64-macos-lp64", "x86-64-windows-llp64", "riscv64-none-lp64", "wasm32-none")
 HOSTED = frozenset(TARGETS[:6])
 # These module fixtures supply C-linkage definitions to separately compiled callers.
-MODULE_OBJECT_FIXTURES = frozenset(("tests/coff_abi.ccx", "tests/macho_abi.ccx"))
+MODULE_OBJECT_FIXTURES = frozenset(("tests/interop/coff/coff_abi.ccx", "tests/interop/macho/macho_abi.ccx"))
 # The compiler of each bootstrap target, built as the bootstrap tools build every stage.
 COMPILERS = (("riscv64-linux-lp64", "bootstrap.ccx"), ("aarch64-linux-lp64", "bootstrap.ccx"),
              ("x86-64-linux-lp64", "bootstrap.ccx"), ("aarch64-macos-lp64", "bootstrap-macos.ccx"),
              ("x86-64-macos-lp64", "bootstrap-macos.ccx"))
 # Executables of the freestanding targets, which need exports or a board manifest, as tests/wasm.sh,
-# tests/rv64_virt.py and tests/bootstrap_linux.py build them, and the C projection of a module.
+# tests/virt/rv64_virt.py and tools/bootstrap_linux.py build them, and the C projection of a module.
 CORE_EXPORTS = [f"--wasm-export={name}={name}" for name in
                 ("sum", "wide", "truncate_pointer", "widen_pointer", "offsets")]
 FREESTANDING = (
@@ -73,11 +73,12 @@ def compiler_entry(target):
 
 
 def single_modules(root):
-    """Yield single-file fixtures tests/STEM.ccx with module tests.STEM."""
-    for path in root.glob("tests/*.ccx"):
-        with path.open() as source:
-            if source.readline().strip() == f"module tests.{path.stem};":
-                yield path
+    """Yield standalone fixtures and object providers whose module name matches their file stem."""
+    for pattern in ("tests/language/*.ccx", "tests/interop/*/*.ccx", "tests/coverage/*.ccx"):
+        for path in root.glob(pattern):
+            with path.open() as source:
+                if source.readline().strip() == f"module tests.{path.stem};":
+                    yield path
 
 
 def entries(root=ROOT):
@@ -95,7 +96,10 @@ def entries(root=ROOT):
             result.append((f"{name}.o", [*selection, "--emit=obj", source]))
             kind = "exe" if target in HOSTED else "obj"
             result.append((f"{name}.O1.{kind}", [*selection, f"--emit={kind}", "-O1", source]))
-    for source in sorted(path.relative_to(root).as_posix() for path in root.glob("tests/*.ir")):
+    ir_sources = sorted(path.relative_to(root).as_posix()
+                        for pattern in ("tests/ir/*.ir", "tests/interop/*/*.ir")
+                        for path in root.glob(pattern))
+    for source in ir_sources:
         result.append((f"ir/{source}.o", ["--emit=obj", source]))
         result.append((f"ir/{source}.O1.exe", ["--emit=exe", "-O1", source]))
     for target in TARGETS:

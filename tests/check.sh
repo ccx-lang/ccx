@@ -309,9 +309,9 @@ reject_layout 'struct lib::Hidden hidden;' 'module does not export structure tag
 reject_layout 'return handle.secret->value;' 'incomplete structure type: ccx.module.layout.lib.Secret'
 
 # Structure results of ?:, = and , are rvalues whose members and methods see a copy.
-"$ccx" --emit=ir tests/aggregate_views.ccx -o "$tmp/aggregate_views.ir"
+"$ccx" --emit=ir tests/language/aggregate_views.ccx -o "$tmp/aggregate_views.ir"
 "$ccx" --emit=exe "$tmp/aggregate_views.ir" -o "$tmp/aggregate_views_from_ir"
-"$ccx" --emit=exe tests/aggregate_views.ccx -o "$tmp/aggregate_views"
+"$ccx" --emit=exe tests/language/aggregate_views.ccx -o "$tmp/aggregate_views"
 cmp "$tmp/aggregate_views" "$tmp/aggregate_views_from_ir"
 reject_view()
 {
@@ -566,7 +566,7 @@ sed 's/^layout 4 8 8;$/layout 4 4 8;/' targets/x86-64-linux-lp64.target > "$tmp/
 sed '/^layout /a\
 layout.long 4;
 ' "$tmp/x86_layout.target" > "$tmp/x86_llp64.target"
-"$ccx" --target-file="$tmp/x86_llp64.target" --emit=ir tests/llp64.ccx -o "$tmp/x86_llp64.ir"
+"$ccx" --target-file="$tmp/x86_llp64.target" --emit=ir tests/language/llp64.ccx -o "$tmp/x86_llp64.ir"
 "$ccx" --target-file="$tmp/x86_llp64.target" --emit=obj "$tmp/x86_llp64.ir" -o "$tmp/x86_llp64.o"
 "$ccx" --target-file="$tmp/x86_llp64.target" --emit=exe "$tmp/x86_llp64.o" -o "$tmp/x86_llp64"
 for kind in ir o; do
@@ -649,19 +649,19 @@ printf 'module t.call_answer;\nextern "C" int answer(void) { return 42; }\n' > "
 "$ccx" --target-file="$tmp/paired.target" --emit=exe "$tmp/short_call.o" "$tmp/call_answer.o" -o "$tmp/legacy_call_linked"
 "$ccx" --target-file="$tmp/paired.target" --emit=exe "$tmp/paired_call.o" "$tmp/call_answer.o" -o "$tmp/paired_call_linked"
 
-"$ccx" --input=ir --emit=obj tests/rv64.ir -o "$tmp/main.o"
-"$ccx" --input=ir --emit=exe tests/rv64.ir -o "$tmp/main"
-"$ccx" --input=ir --emit=exe tests/rv64.ir -o "$tmp/again"
+"$ccx" --input=ir --emit=obj tests/ir/rv64.ir -o "$tmp/main.o"
+"$ccx" --input=ir --emit=exe tests/ir/rv64.ir -o "$tmp/main"
+"$ccx" --input=ir --emit=exe tests/ir/rv64.ir -o "$tmp/again"
 cmp "$tmp/main" "$tmp/again"
 test -x "$tmp/main"
 test "$(od -An -tx1 -j 16 -N 4 "$tmp/main.o" | tr -d '[:space:]')" = 0100f300
 test "$(od -An -tx1 -j 16 -N 4 "$tmp/main" | tr -d '[:space:]')" = 0200f300
 
-"$ccx" --emit=exe tests/ir_operations.ir -o "$tmp/ir_operations"
+"$ccx" --emit=exe tests/ir/ir_operations.ir -o "$tmp/ir_operations"
 
 reject_operation()
 {
-    sed "$1" tests/ir_operations.ir > "$tmp/bad_operation.ir"
+    sed "$1" tests/ir/ir_operations.ir > "$tmp/bad_operation.ir"
     if "$ccx" --emit=obj "$tmp/bad_operation.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi
@@ -744,9 +744,9 @@ if "$ccx" target check "$tmp/bad.target" 2>"$tmp/error"; then
 fi
 grep -q "instruction fields overlap" "$tmp/error"
 
-"$ccx" --target=riscv64-linux-lp64 --emit=ir tests/members.ccx -o "$tmp/members.ir"
+"$ccx" --target=riscv64-linux-lp64 --emit=ir tests/language/members.ccx -o "$tmp/members.ir"
 "$ccx" --emit=exe "$tmp/members.ir" -o "$tmp/members_from_ir"
-"$ccx" --emit=exe tests/members.ccx -o "$tmp/members"
+"$ccx" --emit=exe tests/language/members.ccx -o "$tmp/members"
 cmp "$tmp/members" "$tmp/members_from_ir"
 sed 's/layout 4 8 8;/layout 4 4 8;/' targets/riscv64-linux-lp64.target > "$tmp/different_layout.target"
 if "$ccx" --target-file="$tmp/different_layout.target" --emit=exe "$tmp/members.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
@@ -877,8 +877,8 @@ module t.increment;
 extern "C" int increment(int n) { return n + 2; }
 C
 "$ccx" --emit=obj "$tmp/increment.ccx" -o "$tmp/increment.o"
-"$ccx" --emit=obj tests/callbacks.ccx -o "$tmp/callbacks.o"
-"$ccx" --emit=ir tests/callbacks.ccx -o "$tmp/callbacks.ir"
+"$ccx" --emit=obj tests/language/callbacks.ccx -o "$tmp/callbacks.o"
+"$ccx" --emit=ir tests/language/callbacks.ccx -o "$tmp/callbacks.ir"
 grep -q 'icall void' "$tmp/callbacks.ir"
 grep -q 'icall i32' "$tmp/callbacks.ir"
 "$ccx" --emit=obj "$tmp/callbacks.ir" -o "$tmp/callbacks_from_ir.o"
@@ -895,7 +895,7 @@ if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/callbacks.o" "$tmp/increm
 fi
 grep -q "incompatible linked function signatures: call9" "$tmp/error"
 test ! -e "$tmp/rejected"
-sed 's/(\*increment_ptr)(int)/(*increment_ptr)(long)/' tests/callbacks.ccx > "$tmp/wrong_callback.ccx"
+sed 's/(\*increment_ptr)(int)/(*increment_ptr)(long)/' tests/language/callbacks.ccx > "$tmp/wrong_callback.ccx"
 if "$ccx" --emit=obj "$tmp/wrong_callback.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -979,11 +979,11 @@ fi
 grep -q 'undefined internal symbol: ccx.module.t.undefined_static.missing' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-"$ccx" --emit=ir tests/lp64.ccx -o "$tmp/lp64.ir"
+"$ccx" --emit=ir tests/language/lp64.ccx -o "$tmp/lp64.ir"
 grep -q 'zext i64' "$tmp/lp64.ir"
 grep -q 'narrow.i8s i32' "$tmp/lp64.ir"
 grep -q 'load i8u' "$tmp/lp64.ir"
-"$ccx" --emit=exe tests/lp64.ccx -o "$tmp/lp64"
+"$ccx" --emit=exe tests/language/lp64.ccx -o "$tmp/lp64"
 "$ccx" --emit=exe "$tmp/lp64.ir" -o "$tmp/lp64_from_ir"
 cmp "$tmp/lp64" "$tmp/lp64_from_ir"
 sed 's/^char unsigned;/char signed;/' targets/riscv64-linux-lp64.target > "$tmp/signed_char.target"
@@ -1000,15 +1000,15 @@ int main(void) {
 C
 "$ccx" --target-file="$tmp/signed_char.target" --emit=exe "$tmp/signed_char.ccx" -o "$tmp/signed_char"
 
-"$ccx" --emit=ir tests/arrays.ccx -o "$tmp/arrays.ir"
-"$ccx" --emit=exe tests/arrays.ccx -o "$tmp/arrays"
+"$ccx" --emit=ir tests/language/arrays.ccx -o "$tmp/arrays.ir"
+"$ccx" --emit=exe tests/language/arrays.ccx -o "$tmp/arrays"
 "$ccx" --emit=exe "$tmp/arrays.ir" -o "$tmp/arrays_from_ir"
 cmp "$tmp/arrays" "$tmp/arrays_from_ir"
-"$ccx" --emit=ir tests/array_initializers.ccx -o "$tmp/array_initializers.ir"
-"$ccx" --emit=exe tests/array_initializers.ccx -o "$tmp/array_initializers"
+"$ccx" --emit=ir tests/language/array_initializers.ccx -o "$tmp/array_initializers.ir"
+"$ccx" --emit=exe tests/language/array_initializers.ccx -o "$tmp/array_initializers"
 "$ccx" --emit=exe "$tmp/array_initializers.ir" -o "$tmp/array_initializers_from_ir"
-"$ccx" --emit=ir tests/string_initializers.ccx -o "$tmp/string_initializers.ir"
-"$ccx" --emit=exe tests/string_initializers.ccx -o "$tmp/string_initializers"
+"$ccx" --emit=ir tests/language/string_initializers.ccx -o "$tmp/string_initializers.ir"
+"$ccx" --emit=exe tests/language/string_initializers.ccx -o "$tmp/string_initializers"
 "$ccx" --emit=exe "$tmp/string_initializers.ir" -o "$tmp/string_initializers_from_ir"
 # A string initializer stores its bytes and clears the tail in bounded loops, so the operation
 # count stays fixed as the array and the string grow.
@@ -1031,15 +1031,15 @@ if "$ccx" --emit=obj "$tmp/incomplete_array.ccx" -o "$tmp/rejected" 2>"$tmp/erro
 fi
 grep -q 'incomplete array or object size exceeds limit' "$tmp/error"
 test ! -e "$tmp/rejected"
-"$ccx" --emit=ir tests/bitwise.ccx -o "$tmp/bitwise.ir"
-"$ccx" --emit=exe tests/bitwise.ccx -o "$tmp/bitwise"
-"$ccx" --emit=exe tests/boolean.ccx -o "$tmp/boolean"
-"$ccx" --emit=ir tests/integer_widths.ccx -o "$tmp/integer_widths.ir"
+"$ccx" --emit=ir tests/language/bitwise.ccx -o "$tmp/bitwise.ir"
+"$ccx" --emit=exe tests/language/bitwise.ccx -o "$tmp/bitwise"
+"$ccx" --emit=exe tests/language/boolean.ccx -o "$tmp/boolean"
+"$ccx" --emit=ir tests/language/integer_widths.ccx -o "$tmp/integer_widths.ir"
 "$ccx" --emit=exe "$tmp/integer_widths.ir" -o "$tmp/integer_widths"
 grep -q 'load i16s' "$tmp/integer_widths.ir"
 grep -q 'load i16u' "$tmp/integer_widths.ir"
-"$ccx" --emit=exe tests/layout_c11.ccx -o "$tmp/layout_c11"
-"$ccx" --emit=ir tests/unions.ccx -o "$tmp/unions.ir"
+"$ccx" --emit=exe tests/language/layout_c11.ccx -o "$tmp/layout_c11"
+"$ccx" --emit=ir tests/language/unions.ccx -o "$tmp/unions.ir"
 "$ccx" --emit=exe "$tmp/unions.ir" -o "$tmp/unions"
 printf 'module t.bad_union;\nunion Clash { int n; }; struct Clash value;\n' > "$tmp/bad_union.ccx"
 if "$ccx" --emit=obj "$tmp/bad_union.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
@@ -1056,10 +1056,10 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=exe "$tmp/bitwise.ir" -o "$tmp/bitwise_from_ir"
 cmp "$tmp/bitwise" "$tmp/bitwise_from_ir"
 
-"$ccx" --emit=ir tests/switch.ccx -o "$tmp/switch.ir"
-"$ccx" --emit=exe tests/switch.ccx -o "$tmp/switch"
+"$ccx" --emit=ir tests/language/switch.ccx -o "$tmp/switch.ir"
+"$ccx" --emit=exe tests/language/switch.ccx -o "$tmp/switch"
 "$ccx" --emit=exe "$tmp/switch.ir" -o "$tmp/switch_from_ir"
-"$ccx" --emit=ir tests/volatile.ccx -o "$tmp/volatile.ir"
+"$ccx" --emit=ir tests/language/volatile.ccx -o "$tmp/volatile.ir"
 test "$(grep -c 'load volatile i16u ' "$tmp/volatile.ir")" -eq 7
 test "$(grep -c 'store volatile i16 ' "$tmp/volatile.ir")" -eq 1
 grep -q 'load volatile ptr ' "$tmp/volatile.ir"
@@ -1067,13 +1067,13 @@ grep -q 'load volatile i32 ' "$tmp/volatile.ir"
 grep -q 'load volatile i16u .*, align 2$' "$tmp/volatile.ir"
 grep -q 'load volatile ptr .*, align 8$' "$tmp/volatile.ir"
 "$ccx" --emit=exe "$tmp/volatile.ir" -o "$tmp/volatile"
-"$ccx" --emit=exe tests/memory_alignment.ir -o "$tmp/memory_alignment"
-sed 's/align 2/align 3/' tests/memory_alignment.ir > "$tmp/bad_alignment.ir"
+"$ccx" --emit=exe tests/ir/memory_alignment.ir -o "$tmp/memory_alignment"
+sed 's/align 2/align 3/' tests/ir/memory_alignment.ir > "$tmp/bad_alignment.ir"
 if "$ccx" --emit=exe "$tmp/bad_alignment.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
 grep -q 'invalid memory access alignment' "$tmp/error"
-sed 's/store i64/store volatile i64/' tests/memory_alignment.ir > "$tmp/unaligned_volatile.ir"
+sed 's/store i64/store volatile i64/' tests/ir/memory_alignment.ir > "$tmp/unaligned_volatile.ir"
 if "$ccx" --emit=exe "$tmp/unaligned_volatile.ir" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
@@ -1091,7 +1091,7 @@ fi
 grep -q 'assignment requires a modifiable lvalue' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-"$ccx" --emit=ir tests/goto.ccx -o "$tmp/goto.ir"
+"$ccx" --emit=ir tests/language/goto.ccx -o "$tmp/goto.ir"
 "$ccx" --emit=exe "$tmp/goto.ir" -o "$tmp/goto"
 printf 'module t.bad_goto;\nvoid bad(void) { goto missing; }\n' > "$tmp/bad_goto.ccx"
 if "$ccx" --emit=obj "$tmp/bad_goto.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
@@ -1156,8 +1156,8 @@ fi
 grep -q "enumerator is outside the range of int" "$tmp/error"
 test ! -e "$tmp/rejected"
 
-"$ccx" --emit=ir tests/constant_expressions.ccx -o "$tmp/constant_expressions.ir"
-"$ccx" --emit=exe tests/constant_expressions.ccx -o "$tmp/constant_expressions"
+"$ccx" --emit=ir tests/language/constant_expressions.ccx -o "$tmp/constant_expressions.ir"
+"$ccx" --emit=exe tests/language/constant_expressions.ccx -o "$tmp/constant_expressions"
 "$ccx" --emit=exe "$tmp/constant_expressions.ir" -o "$tmp/constant_expressions_from_ir"
 # Arguments: one line of the module, then the column and message of the expected diagnostic.
 reject_constant()
@@ -1184,10 +1184,10 @@ reject_constant 'int x; int bad[0 && x];' 21 'expected integer constant expressi
 reject_constant 'int bad[1 ? 2 3];' 15 'expected token: :'
 reject_constant 'int table[4]; int *bad = table + 1 ? 2 : 3;' 36 'expected token: ;'
 
-"$ccx" --emit=ir tests/block_static.ccx -o "$tmp/block_static.ir"
+"$ccx" --emit=ir tests/language/block_static.ccx -o "$tmp/block_static.ir"
 grep -q 'local global @ccx.static.* bss' "$tmp/block_static.ir"
 grep -q 'local global @ccx.static.* rodata' "$tmp/block_static.ir"
-"$ccx" --emit=exe tests/block_static.ccx -o "$tmp/block_static"
+"$ccx" --emit=exe tests/language/block_static.ccx -o "$tmp/block_static"
 "$ccx" --emit=exe "$tmp/block_static.ir" -o "$tmp/block_static_from_ir"
 cat > "$tmp/bad_static.ccx" <<'C'
 module t.bad_static;
@@ -1232,17 +1232,17 @@ done
 printf 'module t.data_reloc_defs;\nextern "C" int counter = 41;\nextern "C" int increment(int value) { return value + 1; }\n' \
     > "$tmp/data_reloc_defs.ccx"
 "$ccx" --emit=obj "$tmp/data_reloc_defs.ccx" -o "$tmp/data_reloc_defs.o"
-"$ccx" --emit=obj tests/data_relocations.ccx -o "$tmp/data_reloc.o"
-"$ccx" --emit=ir tests/data_relocations.ccx -o "$tmp/data_reloc.ir"
+"$ccx" --emit=obj tests/language/data_relocations.ccx -o "$tmp/data_reloc.o"
+"$ccx" --emit=ir tests/language/data_relocations.ccx -o "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.address, 0, @counter;' "$tmp/data_reloc.ir"
 grep -q 'reloc @ccx.module.tests.data_relocations.entries, 8, @increment;' "$tmp/data_reloc.ir"
 "$ccx" --emit=obj "$tmp/data_reloc.ir" -o "$tmp/data_reloc_from_ir.o"
 cmp "$tmp/data_reloc.o" "$tmp/data_reloc_from_ir.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/data_reloc.o" "$tmp/data_reloc_defs.o" -o "$tmp/data_reloc"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/data_reloc_defs.o" "$tmp/data_reloc_from_ir.o" -o "$tmp/data_reloc_reversed"
-{ sed -n 1p tests/data_relocations.ccx
+{ sed -n 1p tests/language/data_relocations.ccx
   printf 'extern "C" int counter = 41;\nextern "C" int increment(int value) { return value + 1; }\n'
-  sed 1d tests/data_relocations.ccx; } > "$tmp/direct_data_reloc.ccx"
+  sed 1d tests/language/data_relocations.ccx; } > "$tmp/direct_data_reloc.ccx"
 "$ccx" --emit=exe "$tmp/direct_data_reloc.ccx" -o "$tmp/data_reloc_direct"
 if "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/data_reloc.o" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
@@ -1266,17 +1266,17 @@ fi
 grep -q 'target lacks an absolute data relocation' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-"$ccx" --emit=ir tests/aggregate_returns.ccx -o "$tmp/aggregate_returns.ir"
+"$ccx" --emit=ir tests/language/aggregate_returns.ccx -o "$tmp/aggregate_returns.ir"
 grep -q 'call byval(16, 8) %[a-z0-9]*, @pair' "$tmp/aggregate_returns.ir"
 grep -q 'icall byval(3, 1)' "$tmp/aggregate_returns.ir"
 "$ccx" --emit=exe "$tmp/aggregate_returns.ir" -o "$tmp/aggregate_returns_from_ir"
-"$ccx" --emit=exe tests/aggregate_returns.ccx -o "$tmp/aggregate_returns"
+"$ccx" --emit=exe tests/language/aggregate_returns.ccx -o "$tmp/aggregate_returns"
 awk '
     /\/\* Callee definitions \*\// { callee = 1; next }
     /\/\* Caller definition \*\// { caller = 1; next }
     !callee || caller
-' tests/aggregate_returns.ccx > "$tmp/aggregate_caller.ccx"
-sed '/^\/\* Caller definition \*\//,$d' tests/aggregate_returns.ccx > "$tmp/aggregate_callee.ccx"
+' tests/language/aggregate_returns.ccx > "$tmp/aggregate_caller.ccx"
+sed '/^\/\* Caller definition \*\//,$d' tests/language/aggregate_returns.ccx > "$tmp/aggregate_callee.ccx"
 "$ccx" --emit=obj "$tmp/aggregate_caller.ccx" -o "$tmp/aggregate_caller.o"
 "$ccx" --emit=obj "$tmp/aggregate_callee.ccx" -o "$tmp/aggregate_callee.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/aggregate_caller.o" "$tmp/aggregate_callee.o" -o "$tmp/aggregate_linked"
@@ -1296,11 +1296,11 @@ fi
 grep -q 'incompatible linked function signatures: pair' "$tmp/error"
 test ! -e "$tmp/rejected"
 
-"$ccx" --emit=ir tests/byval.ccx -o "$tmp/byval.ir"
+"$ccx" --emit=ir tests/language/byval.ccx -o "$tmp/byval.ir"
 grep -q 'byval(12, 4)' "$tmp/byval.ir"
 grep -q 'icall i32 .*byval(2, 1)' "$tmp/byval.ir"
 "$ccx" --emit=exe "$tmp/byval.ir" -o "$tmp/byval_from_ir"
-"$ccx" --emit=exe tests/byval.ccx -o "$tmp/byval"
+"$ccx" --emit=exe tests/language/byval.ccx -o "$tmp/byval"
 cmp "$tmp/byval" "$tmp/byval_from_ir"
 
 cat > "$tmp/byval_caller.ir" <<'IR'
@@ -1342,7 +1342,7 @@ entry:
   unreachable
 }
 IR
-"$ccx" --emit=ir tests/noreturn.ccx -o "$tmp/noreturn.ir"
+"$ccx" --emit=ir tests/language/noreturn.ccx -o "$tmp/noreturn.ir"
 grep -q '^  unreachable$' "$tmp/noreturn.ir"
 "$ccx" --emit=obj "$tmp/noreturn.ir" -o "$tmp/noreturn.o"
 "$ccx" --emit=obj "$tmp/stop.ir" -o "$tmp/stop.o"
@@ -1487,13 +1487,13 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" build tests/modules/bytes_target.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_modules_bytes"
     "$ccx" build tests/modules/impl_host_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_impl_host"
     "$ccx" build tests/modules/layout_build.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_layout"
-    "$ccx" --target="$profile" --emit=exe tests/aggregate_views.ccx -o "$tmp/${arch}_aggregate_views"
+    "$ccx" --target="$profile" --emit=exe tests/language/aggregate_views.ccx -o "$tmp/${arch}_aggregate_views"
     "$ccx" build tools/runtime_bootstrap.ccx --target-file="targets/$profile.target" -o "$tmp/${arch}_runtime_bootstrap"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/constant.ir" > "$tmp/${arch}_constant.ir"
     "$ccx" --emit=bin "$tmp/${arch}_constant.ir" -o "$tmp/${arch}_constant.bin"
     bytes=$(od -An -tx1 -v "$tmp/${arch}_constant.bin" | tr -d '[:space:]')
     test "$bytes" = "$expected"
-    sed "s/^target riscv64-linux-lp64$/target $profile/" tests/ir_operations.ir > "$tmp/${arch}_ir_operations.ir"
+    sed "s/^target riscv64-linux-lp64$/target $profile/" tests/ir/ir_operations.ir > "$tmp/${arch}_ir_operations.ir"
     "$ccx" --emit=exe "$tmp/${arch}_ir_operations.ir" -o "$tmp/${arch}_ir_operations"
     sed "s/^target riscv64-linux-lp64$/target $profile/" "$tmp/trap.ir" > "$tmp/${arch}_trap.ir"
     "$ccx" --emit=bin "$tmp/${arch}_trap.ir" -o "$tmp/${arch}_trap.bin"
@@ -1502,24 +1502,24 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
         *"$trap_bytes") ;;
         *) exit 1 ;;
     esac
-    "$ccx" --target="$profile" --emit=ir tests/members.ccx -o "$tmp/${arch}_members.ir"
+    "$ccx" --target="$profile" --emit=ir tests/language/members.ccx -o "$tmp/${arch}_members.ir"
     "$ccx" --emit=exe "$tmp/${arch}_members.ir" -o "$tmp/${arch}_members_from_ir"
-    "$ccx" --target="$profile" --emit=exe tests/members.ccx -o "$tmp/${arch}_members"
-    "$ccx" --target="$profile" --emit=exe tests/bitwise.ccx -o "$tmp/${arch}_bitwise"
-    "$ccx" --target="$profile" --emit=exe tests/boolean.ccx -o "$tmp/${arch}_boolean"
-    "$ccx" --target="$profile" --emit=exe tests/integer_widths.ccx -o "$tmp/${arch}_integer_widths"
-    "$ccx" --target="$profile" --emit=exe tests/layout_c11.ccx -o "$tmp/${arch}_layout_c11"
-    "$ccx" --target="$profile" --emit=exe tests/unions.ccx -o "$tmp/${arch}_unions"
-    "$ccx" --target="$profile" --emit=exe tests/string_initializers.ccx -o "$tmp/${arch}_string_initializers"
-    "$ccx" --target="$profile" --emit=exe tests/constant_expressions.ccx -o "$tmp/${arch}_constant_expressions"
+    "$ccx" --target="$profile" --emit=exe tests/language/members.ccx -o "$tmp/${arch}_members"
+    "$ccx" --target="$profile" --emit=exe tests/language/bitwise.ccx -o "$tmp/${arch}_bitwise"
+    "$ccx" --target="$profile" --emit=exe tests/language/boolean.ccx -o "$tmp/${arch}_boolean"
+    "$ccx" --target="$profile" --emit=exe tests/language/integer_widths.ccx -o "$tmp/${arch}_integer_widths"
+    "$ccx" --target="$profile" --emit=exe tests/language/layout_c11.ccx -o "$tmp/${arch}_layout_c11"
+    "$ccx" --target="$profile" --emit=exe tests/language/unions.ccx -o "$tmp/${arch}_unions"
+    "$ccx" --target="$profile" --emit=exe tests/language/string_initializers.ccx -o "$tmp/${arch}_string_initializers"
+    "$ccx" --target="$profile" --emit=exe tests/language/constant_expressions.ccx -o "$tmp/${arch}_constant_expressions"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/unaligned_volatile.ir" > "$tmp/${arch}_memory_alignment.ir"
     "$ccx" --emit=exe "$tmp/${arch}_memory_alignment.ir" -o "$tmp/${arch}_memory_alignment"
-    "$ccx" --target="$profile" --emit=exe tests/volatile.ccx -o "$tmp/${arch}_volatile"
-    "$ccx" --target="$profile" --emit=exe tests/goto.ccx -o "$tmp/${arch}_goto"
-    "$ccx" --target="$profile" --emit=exe tests/aggregate_returns.ccx -o "$tmp/${arch}_aggregate"
+    "$ccx" --target="$profile" --emit=exe tests/language/volatile.ccx -o "$tmp/${arch}_volatile"
+    "$ccx" --target="$profile" --emit=exe tests/language/goto.ccx -o "$tmp/${arch}_goto"
+    "$ccx" --target="$profile" --emit=exe tests/language/aggregate_returns.ccx -o "$tmp/${arch}_aggregate"
     "$ccx" --target="$profile" --emit=exe "$tmp/main_args.ccx" -o "$tmp/${arch}_main_args"
     "$ccx" build "$tmp/build.ccx" --target-file="targets/$profile.target" -o "$tmp/${arch}_manifest"
-    "$ccx" --target="$profile" --emit=obj tests/data_relocations.ccx -o "$tmp/${arch}_reloc.o"
+    "$ccx" --target="$profile" --emit=obj tests/language/data_relocations.ccx -o "$tmp/${arch}_reloc.o"
     "$ccx" --target="$profile" --emit=obj "$tmp/data_reloc_defs.ccx" -o "$tmp/${arch}_reloc_defs.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/${arch}_reloc.o" "$tmp/${arch}_reloc_defs.o" -o "$tmp/${arch}_linked"
 done
@@ -1536,7 +1536,7 @@ entry:
   ret %value
 }
 IR
-sed 's/riscv64-linux-lp64/x86-64-linux-lp64/' tests/memory_alignment.ir > "$tmp/x86_half_memory.ir"
+sed 's/riscv64-linux-lp64/x86-64-linux-lp64/' tests/ir/memory_alignment.ir > "$tmp/x86_half_memory.ir"
 for base in 5 13; do
     case $base in
         5) expected='66408b6c2500480fb7ed*6644895c2500' ;;
@@ -1550,7 +1550,7 @@ for base in 5 13; do
         *) exit 1 ;;
     esac
     "$ccx" --target-file="$tmp/x86_base$base.target" --emit=exe "$tmp/x86_half_memory.ir" -o "$tmp/x86_base${base}_memory"
-    "$ccx" --target-file="$tmp/x86_base$base.target" --emit=exe tests/integer_widths.ccx -o "$tmp/x86_base${base}_widths"
+    "$ccx" --target-file="$tmp/x86_base$base.target" --emit=exe tests/language/integer_widths.ccx -o "$tmp/x86_base${base}_widths"
 done
 
 # Static ELF segments must map on 4, 16 and 64 KiB page kernels: each PT_LOAD keeps
@@ -1702,7 +1702,7 @@ for machine in arm64 x86_64; do
         x86_64) profile=x86-64-macos-lp64 ;;
     esac
     for fixture in string_initializers constant_expressions; do
-        "$ccx" --target="$profile" --emit=exe "tests/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
+        "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
         for fixture in string_initializers constant_expressions; do

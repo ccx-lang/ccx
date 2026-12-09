@@ -227,4 +227,4 @@ for path, address in zip(sys.argv[1:3], (0x80000000, 0x80001000)):
     assert struct.unpack_from("<H", data, 56) == (1,)
 PY
 
-python3 tests/rv64_virt.py "$ccx" "$tmp/virt" --compile-only
+python3 tests/virt/rv64_virt.py "$ccx" "$tmp/virt" --compile-only
