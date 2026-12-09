@@ -43,6 +43,19 @@ printf 'module target.own;\nint main(void) { return 0; }\n' > "$tmp/reserved.ccx
 single_reject 'module name reserved for target declarations' "$tmp/reserved.ccx"
 printf 'module example.unused;\nstatic int unused(void) { return 1; }\nint main(void) { return 0; }\n' > "$tmp/unused.ccx"
 single_reject 'unreferenced private definition: unused' "$tmp/unused.ccx"
+# target.linux exists only on Linux targets, and a manifest cannot supply it or another target module.
+printf 'module example.linux_only;\nimport target.linux as linux;\nint main(void) { return linux::SYS_EXIT > 0 ? 0 : 1; }\n' \
+    > "$tmp/linux_only.ccx"
+"$ccx" --emit=obj "$tmp/linux_only.ccx" -o "$tmp/linux_only.o"
+single_reject 'target module requires a Linux target: target.linux' --target=aarch64-macos-lp64 "$tmp/linux_only.ccx"
+printf 'module example.linux_only %s\nentry example.linux_only\n' "$tmp/linux_only.ccx" > "$tmp/linux_only.build"
+if "$ccx" build "$tmp/linux_only.build" --target-file=targets/aarch64-macos-lp64.target -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'target module requires a Linux target: target.linux' "$tmp/error"
+test ! -e "$tmp/rejected"
+printf 'module example.unknown_target;\nimport target.missing as missing;\nint main(void) { return 0; }\n' > "$tmp/unknown_target.ccx"
+single_reject 'unknown imported module: target.missing' "$tmp/unknown_target.ccx"
 
 # Compile modules in dependency order and link a legacy translation unit alongside them.
 printf 'int legacy_helper(void) { return 17; }\n' > "$tmp/legacy.c"
@@ -1102,6 +1115,22 @@ fi
 grep -q 'expected integer constant expression' "$tmp/error"
 test ! -e "$tmp/rejected"
 
+# A zero initializer keeps a writable object in initialized data, so a program whose uninitialized
+# objects fill BSS still links on every target.
+cat > "$tmp/full_bss.ccx" <<'EOF'
+module tests.full_bss;
+static unsigned char scratch[33554432];
+static int zero = 0;
+int main(void) { return scratch[33554431] + zero + 42; }
+EOF
+"$ccx" --emit=ir "$tmp/full_bss.ccx" -o "$tmp/full_bss.ir"
+grep -q '^local global @ccx\.module\.tests\.full_bss\.scratch bss 33554432, 1;$' "$tmp/full_bss.ir"
+grep -q '^local global @ccx\.module\.tests\.full_bss\.zero data 4, 4;$' "$tmp/full_bss.ir"
+"$ccx" --emit=exe "$tmp/full_bss.ccx" -o "$tmp/full_bss"
+for id in aarch64-linux-lp64 x86-64-linux-lp64 aarch64-macos-lp64 x86-64-macos-lp64; do
+    "$ccx" --target="$id" --emit=exe "$tmp/full_bss.ccx" -o "$tmp/full_bss-$id"
+done
+
 printf 'int counter = 41;\nint increment(int value) { return value + 1; }\n' > "$tmp/data_reloc_defs.c"
 "$ccx" --emit=obj "$tmp/data_reloc_defs.c" -o "$tmp/data_reloc_defs.o"
 "$ccx" --emit=obj tests/data_relocations.c -o "$tmp/data_reloc.o"
@@ -1468,6 +1497,7 @@ if find_linux_runner riscv64; then
     runner=$linux_runner
     run_target "$tmp/main"
     run_target "$tmp/single"
+    run_target "$tmp/full_bss"
     run_target "$tmp/single_ir"
     run_target "$tmp/single_object"
     CCX_PROFILE_FILE="$tmp/single.profile" run_target "$tmp/single_covered"

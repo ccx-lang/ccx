@@ -220,6 +220,41 @@ test -f "$report/mutation.log"
 test -x "$report/batch-1/suite"
 test -x "$report/batch-2/suite"
 
+# The test runtime keeps its zero-initialized objects in BSS, so a suite may fill initialized data up
+# to the section limit. Besides the filler, the data section holds the runtime's table of one test
+# function and, on macOS, the GOT slots of its four C library imports. One more byte must not link.
+write_filler() {
+    cat > "$work/filler.ccx" <<SOURCE
+module tests.filler;
+
+static unsigned char filler[$1] = {1};
+
+static int above(int value, int floor)
+{
+    return value > floor;
+}
+
+#test
+#mutate[above, comparison]
+void reads_filler(void)
+{
+    assert(above(filler[0], 0));
+    assert(!above(filler[1], 0));
+}
+SOURCE
+}
+printf 'module tests.filler %s/filler.ccx\ntest tests.filler\n' "$work" > "$work/filler.build"
+case $target in
+    *-macos-*) filler=$((2 * 1024 * 1024 - 8 - 4 * 8)) ;;
+    *) filler=$((2 * 1024 * 1024 - 8)) ;;
+esac
+write_filler "$filler"
+result=$(run_tests "$work/filler.build" --mutate --min-mutation-score=100)
+expect_text "Mutation score: 100% (1 killed, 0 survived, 0 uncovered, 0 errors)"
+write_filler $((filler + 1))
+expect_run 2 "$work/filler.build" --mutate
+expect_text "<test runtime>: global storage exceeds section size limit: data"
+
 mutation_rows() {
     printf '%s\n' "$1" | grep -E '^(KILLED|SURVIVED|UNCOVERED|ERROR) [0-9]' || true
 }
