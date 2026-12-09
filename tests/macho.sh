@@ -12,8 +12,8 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
-"$ccx" --target="$profile" --emit=obj tests/data_relocations.ccx -o "$tmp/data.o"
-"$ccx" --target="$profile" --emit=ir tests/data_relocations.ccx -o "$tmp/data.ir"
+"$ccx" --target="$profile" --emit=obj tests/language/data_relocations.ccx -o "$tmp/data.o"
+"$ccx" --target="$profile" --emit=ir tests/language/data_relocations.ccx -o "$tmp/data.ir"
 "$ccx" --emit=obj "$tmp/data.ir" -o "$tmp/data_from_ir.o"
 cmp "$tmp/data.o" "$tmp/data_from_ir.o"
 test "$(od -An -N8 -tx1 "$tmp/data.o" | tr -d ' \n')" = "cffaedfe$cpu"
@@ -24,8 +24,8 @@ extern "C" int counter = 40;
 extern "C" int increment(int value) { return value + 2; }
 SOURCE
 "$ccx" --target="$profile" --emit=obj "$tmp/defs.ccx" -o "$tmp/defs.o"
-"$ccx" --target="$profile" --emit=obj tests/macho_abi.ccx -o "$tmp/abi.o"
-"$ccx" --target="$profile" --emit=ir tests/macho_abi.ccx -o "$tmp/abi.ir"
+"$ccx" --target="$profile" --emit=obj tests/interop/macho/macho_abi.ccx -o "$tmp/abi.o"
+"$ccx" --target="$profile" --emit=ir tests/interop/macho/macho_abi.ccx -o "$tmp/abi.ir"
 "$ccx" --emit=obj "$tmp/abi.ir" -o "$tmp/abi_from_ir.o"
 cmp "$tmp/abi.o" "$tmp/abi_from_ir.o"
 
@@ -50,7 +50,7 @@ if cmp -s "$tmp/module_native" "$tmp/module_new_library"; then exit 1; fi
 "$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" -o "$tmp/module_new_library_cold"
 cmp "$tmp/module_new_library" "$tmp/module_new_library_cold"
 if "$ccx" --target-file="$tmp/$profile.target" --emit=exe --coverage-map="$tmp/map" \
-    tests/compile.ccx -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
+    tests/language/compile.ccx -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
 grep -q 'Mach-O coverage requires libSystem imports' "$tmp/error"
 cp targets/libsystem.imports "$tmp/libsystem.imports"
 printf '\n# Cache invalidation probe.\n' >> "$tmp/$linux.target"
@@ -61,8 +61,8 @@ cmp "$tmp/module_native" "$tmp/module_with_changed_rules"
 cp "targets/$linux.target" "$tmp/$linux.target"
 
 "$ccx" --target="$profile" --emit=exe "$tmp/data.o" "$tmp/defs.o" -o "$tmp/data_native"
-"$ccx" --target="$profile" --emit=exe tests/compile.ccx -o "$tmp/compile_native"
-"$ccx" --target="$profile" --emit=ir tests/compile.ccx -o "$tmp/compile.ir"
+"$ccx" --target="$profile" --emit=exe tests/language/compile.ccx -o "$tmp/compile_native"
+"$ccx" --target="$profile" --emit=ir tests/language/compile.ccx -o "$tmp/compile.ir"
 "$ccx" --emit=exe "$tmp/compile.ir" -o "$tmp/compile_from_ir"
 cmp "$tmp/compile_native" "$tmp/compile_from_ir"
 test "$(od -An -j12 -N4 -tx1 "$tmp/compile_native" | tr -d ' \n')" = 02000000
@@ -160,10 +160,10 @@ if [ -z "$external_clang" ]; then
     skip_check clang "no Clang for external Mach-O objects; set CCX_MACHO_CLANG"
 else
     # Darwin Clang guards coerced aggregate temporaries; the built-in linker imports no stack guard.
-    "$external_clang" -target "$arch"-apple-macos11.0 -O0 -fno-stack-protector -c tests/macho_reference.c \
+    "$external_clang" -target "$arch"-apple-macos11.0 -O0 -fno-stack-protector -c tests/interop/macho/macho_reference.c \
         -o "$tmp/reference.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/reference.o" -o "$tmp/abi_native"
-    "$external_clang" -target "$arch"-apple-macos11.0 -O2 -fno-stack-protector -c tests/macho_reference.c \
+    "$external_clang" -target "$arch"-apple-macos11.0 -O2 -fno-stack-protector -c tests/interop/macho/macho_reference.c \
         -o "$tmp/optimized.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/optimized.o" -o "$tmp/abi_optimized"
     cat > "$tmp/external.c" <<'SOURCE'
@@ -222,7 +222,7 @@ SOURCE
     } > "$tmp/many_pointers.c"
     "$external_clang" -target "$arch"-apple-macos11.0 -O1 -c "$tmp/many_pointers.c" -o "$tmp/many_pointers.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/many_pointers.o" -o "$tmp/many_pointers"
-    "$external_clang" -target "$arch"-apple-macos12.0 -c tests/macho_reference.c -o "$tmp/newer.o"
+    "$external_clang" -target "$arch"-apple-macos12.0 -c tests/interop/macho/macho_reference.c -o "$tmp/newer.o"
     if "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/newer.o" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi

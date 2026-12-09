@@ -96,7 +96,7 @@ for stage in 2 3; do
     sh tests/bare_elf.sh "$out/ccx-stage$stage"
     "$out/ccx-stage$stage" --target=riscv64-none-lp64 --emit=exe \
         --runtime=none --startup=none --entry-symbol=main \
-        --memory-layout=tests/targets/bare_elf.layout tests/compile.ccx -o "$out/bare-$stage"
+        --memory-layout=tests/targets/bare_elf.layout tests/language/compile.ccx -o "$out/bare-$stage"
 done
 cmp "$out/bare-2" "$out/bare-3"
 ```
@@ -137,7 +137,7 @@ make check-rv64-virt
 | 改动镜像中的初始化数据 | `rv64 virt: failed` | 退出 7 |
 | 空 BSS 且 `ccx_boot` 返回 | `rv64 virt: returned` | 停驻，3 秒超时 |
 
-普通场景的超时为 10 秒。五项原生测试还核对生成的启动指令和修补后的地址，检出 12 个变异体中的 11 个。[原生测试](tests/native/bare_elf.ccx) · [系统执行测试](tests/rv64_virt.py)
+普通场景的超时为 10 秒。五项原生测试还核对生成的启动指令和修补后的地址，检出 12 个变异体中的 11 个。[原生测试](tests/native/bare_elf.ccx) · [系统执行测试](tests/virt/rv64_virt.py)
 
 使用 `6c8c7d6` 验收的各目标 Stage 3 作为种子，沿用 [第 2 阶段的三代重建命令](#裸机-elf-链接验收记录)。分别用 Stage 2 和 Stage 3 执行 `ccx build tests/virt/boot.build -o virt.elf`。五个宿主生成的镜像字节一致，SHA-256 为 `336c09a6d3f162436b268c7036a3202ab68ee188c43f237afd2566cbd91ddc95`。
 

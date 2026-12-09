@@ -35,7 +35,7 @@
 - `#test` 只作用于紧随其后的函数。函数外的辅助函数和数据照常编译。编译器不删除未引用的定义，`-O0` 和 `-O1` 都把只被测试引用的私有函数和数据留在普通产物中。编译器没有警告机制，也没有未使用定义的诊断。
 - 门禁用 `-Wall -Wextra -Werror` 编译 `tools/*.ccx` 生成的宿主 C 投影，投影中未被使用的 `static` 函数会被 clang 报错。只互相引用的定义和不在投影中的模块不受这项检查。
 - 清单中的 `test` 登记会影响普通构建。登记的模块不单独作为构建根，只有被入口、`link` 或导入引用时才参与构建。宿主目标上，只有测试根把 `assert` 识别为断言，普通构建中测试根其余函数的断言以陷阱结束。模块缓存键包含测试根标记。`wasm32-none` 拒绝带 `test` 登记的清单。
-- 仓库中含 `#test` 的模块都位于 `tests/native/` 和 `tests/native_coverage_test.ccx`，所在清单都登记了 `test`，只由 `ccx test` 构建。
+- 仓库中含 `#test` 的模块都位于 `tests/native/` 和 `tests/coverage/native_coverage_test.ccx`，所在清单都登记了 `test`，只由 `ccx test` 构建。
 - 宿主构建依次构建 `Makefile` 中 `HOST_VIEW_REVISIONS` 固定的提交，生成 C 投影种子，再用种子投影 `tools/*.ccx` 清单。该种子遇到源码中的 `#test` 时报错，因此 `src/` 中没有 `#test`。Linux 和 macOS 自举读取 `bootstrap.ccx` 和 `bootstrap-macos.ccx`。`tests/native/*.build` 只由 `tests/native_test.sh` 用候选编译器运行。
 - `src/main.ccx` 的 `main` 未导出，由清单的 `entry` 选中。方法的导出随结构体布局。Wasm 导出在链接时按名称选择函数，可以选中私有函数。导出列表改变时，构建复用原有的模块对象，`tests/wasm.sh` 检查这一点。
 - 裸机 ELF 和 Wasm 的 13 个私有测试位于 `tests/native/bare_elf.helpers.ccx` 和 `tests/native/wasm.helpers.ccx`。`tests/native_test.sh` 的 `with_private_tests` 把它们追加到临时源码副本并改写清单，因此这些测试只能经该脚本运行，失败位置指向临时文件。

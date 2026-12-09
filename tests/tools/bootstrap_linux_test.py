@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from bootstrap_linux import PT_DYNAMIC, PT_INTERP, elf_problem, executed_programs, trace_problem  # noqa: E402

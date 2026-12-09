@@ -63,8 +63,8 @@ def example_checks(compiler, work, profile, target_file, log):
     work.mkdir()
     programs = {kind: work / kind for kind in ("single", "ir", "modules")}
     example = work / "example.ir"
-    for command in ([compiler, f"--target={profile}", "--emit=exe", "tests/compile.ccx", "-o", programs["single"]],
-                    [compiler, f"--target={profile}", "--emit=ir", "tests/compile.ccx", "-o", example],
+    for command in ([compiler, f"--target={profile}", "--emit=exe", "tests/language/compile.ccx", "-o", programs["single"]],
+                    [compiler, f"--target={profile}", "--emit=ir", "tests/language/compile.ccx", "-o", example],
                     [compiler, "--emit=exe", example, "-o", programs["ir"]],
                     [compiler, "build", "tests/modules/build.ccx", f"--target-file={target_file}",
                      "-o", programs["modules"]]):

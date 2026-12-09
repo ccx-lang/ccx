@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import output_corpus  # noqa: E402
@@ -35,23 +35,27 @@ class EntriesTest(unittest.TestCase):
         names = [name for name, _ in listed]
         self.assertEqual(len(names), len(set(names)))
         sources = sorted(path.relative_to(ROOT).as_posix() for path in output_corpus.single_modules(ROOT))
-        self.assertIn("tests/arrays.ccx", sources)
-        self.assertIn("tests/members.ccx", sources)
+        self.assertIn("tests/language/arrays.ccx", sources)
+        self.assertIn("tests/language/members.ccx", sources)
+        self.assertIn("tests/interop/elf/elf_abi.ccx", sources)
+        self.assertIn("tests/coverage/native_coverage.ccx", sources)
         for target in TARGETS:
             for source in sources:
                 self.assertIn(f"{target}/{source}.o", names)
                 self.assertIn(f"{target}/{source}.ir", names)
             self.assertIn(f"{target}/tests/modules/build.ccx.o", names)
-        self.assertIn("x86-64-windows-llp64/tests/compile.ccx.O1.exe", names)
-        self.assertIn("wasm32-none/tests/compile.ccx.O1.obj", names)
+        self.assertIn("x86-64-windows-llp64/tests/language/compile.ccx.O1.exe", names)
+        self.assertIn("wasm32-none/tests/language/compile.ccx.O1.obj", names)
         # Executable modules and images of the freestanding targets, and the C projection.
         for name in ("wasm32-none/tests/wasm/core.ccx.wasm", "wasm32-none/tests/wasm/module.build.wasm",
                      "riscv64-none-lp64/tests/virt/boot.build.elf", "host-c/tests/modules/bytes_host.ccx.c"):
             self.assertIn(name, names)
         for _, arguments in output_corpus.FREESTANDING:
             self.assertTrue((ROOT / arguments[-1] if arguments[0] != "build" else ROOT / arguments[1]).is_file())
-        for source in ROOT.glob("tests/*.ir"):
+        for source in (*ROOT.glob("tests/ir/*.ir"), *ROOT.glob("tests/interop/*/*.ir")):
             self.assertIn(f"ir/{source.relative_to(ROOT).as_posix()}.o", names)
+        self.assertIn("ir/tests/ir/rv64.ir.o", names)
+        self.assertIn("ir/tests/interop/coff/coff_bss.ir.o", names)
         commands = dict(listed)
         self.assertEqual(commands[compiler_entry("aarch64-macos-lp64")],
                          ["build", "bootstrap-macos.ccx", "--target-file=targets/aarch64-macos-lp64.target"])
@@ -66,12 +70,13 @@ class EntriesTest(unittest.TestCase):
         commands = dict(entries())
         for suffix in (".ir", ".o", ".O1.obj"):
             self.assertIn("--wasm-export=main=tests.members::main",
-                          commands[f"wasm32-none/tests/members.ccx{suffix}"])
-        for name in ("riscv64-linux-lp64/tests/members.ccx.o",
-                     "wasm32-none/tests/coff_abi.ccx.o", "wasm32-none/tests/macho_abi.ccx.o"):
+                          commands[f"wasm32-none/tests/language/members.ccx{suffix}"])
+        for name in ("riscv64-linux-lp64/tests/language/members.ccx.o",
+                     "wasm32-none/tests/interop/coff/coff_abi.ccx.o", "wasm32-none/tests/interop/macho/macho_abi.ccx.o"):
             self.assertFalse(any(arg.startswith("--wasm-export=") for arg in commands[name]), name)
-        # This test module needs the compiler modules from its manifest.
-        self.assertFalse("wasm32-none/tests/unit.ccx.o" in commands, "standalone corpus includes tests/unit.ccx")
+        # These fixtures need their manifests.
+        self.assertNotIn("wasm32-none/tests/unit/unit.ccx.o", commands)
+        self.assertNotIn("wasm32-none/tests/coverage/native_coverage_test.ccx.o", commands)
 
 
 class GenerateTest(unittest.TestCase):
@@ -86,7 +91,7 @@ class GenerateTest(unittest.TestCase):
     def test_records_output_diagnostic_and_status(self):
         corpus = self.work / "corpus"
         (corpus / "out").mkdir(parents=True)
-        line = run_entry(self.compiler, corpus, "a/b.o", ["--emit=obj", "tests/compile.ccx"])
+        line = run_entry(self.compiler, corpus, "a/b.o", ["--emit=obj", "tests/language/compile.ccx"])
         produced, diagnostic, status, name = line.split()
         self.assertEqual((status, name), ("0", "a/b.o"))
         self.assertEqual(produced, output_corpus.digest(b"--emit=obj\n"))
@@ -105,7 +110,7 @@ class GenerateTest(unittest.TestCase):
     def test_rejects_signals_and_other_statuses_even_when_compilers_agree(self):
         for source in ("tests/crash.c", "tests/usage.c"):
             with self.subTest(source=source):
-                self.use_entries([("x.o", ["tests/compile.ccx"]), ("y.o", [source])])
+                self.use_entries([("x.o", ["tests/language/compile.ccx"]), ("y.o", [source])])
                 out = io.StringIO()
                 directory = self.work / Path(source).stem
                 self.assertFalse(job(self.compiler, self.compiler, "x86-64-linux-lp64", directory, out))
@@ -118,7 +123,7 @@ class GenerateTest(unittest.TestCase):
                 self.assertIn("abnormal end: ", out.getvalue())
 
     def test_directories_with_equal_outputs_compare_equal(self):
-        listed = [("x.o", ["tests/compile.ccx"]), ("y.o", ["tests/fail.c"])]
+        listed = [("x.o", ["tests/language/compile.ccx"]), ("y.o", ["tests/fail.c"])]
         original = output_corpus.entries
         output_corpus.entries = lambda: listed
         self.addCleanup(setattr, output_corpus, "entries", original)
@@ -141,7 +146,7 @@ class GenerateTest(unittest.TestCase):
 
     def test_job_uploads_the_corpus_and_stage_digest_of_matching_compilers(self):
         original = output_corpus.entries
-        output_corpus.entries = lambda: [("x.o", ["tests/compile.ccx"])]
+        output_corpus.entries = lambda: [("x.o", ["tests/language/compile.ccx"])]
         self.addCleanup(setattr, output_corpus, "entries", original)
         out = io.StringIO()
         self.assertTrue(job(self.compiler, self.compiler, "x86-64-linux-lp64", self.work / "job", out))
