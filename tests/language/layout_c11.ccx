@@ -7,11 +7,15 @@ struct Outer {
     static_assert(sizeof(char) == 1, "byte size");
 };
 
-static_assert(__builtin_offsetof(struct Outer, items[2].leaf) == 6, "nested member offset");
-static_assert(__builtin_offsetof(struct Outer, last) == 8, "long member offset");
+static_assert(offsetof(struct Outer, items[2].leaf) == 6, "nested member offset");
+static_assert(offsetof(struct Outer, last) == 8, "long member offset");
 static_assert(alignof(struct Outer) == 8, "structure alignment");
 static_assert((alignof(char[3])) < alignof(short), "array alignment");
 static_assert(sizeof(alignof(long)) == sizeof(sizeof(long)), "alignment result width");
+static_assert(sizeof(offsetof(struct Outer, first)) == sizeof(sizeof(long)), "offset result width");
+
+/* offsetof(struct Outer, first) text survives projection. */
+static const char offset_spelling[] = "offsetof(struct Outer, last)";
 
 #attr[/* #attr[noreturn] text survives projection. */ noreturn]
 static void stop(void)
@@ -23,7 +27,9 @@ int main(void)
 {
     int value = 28;
     static_assert(sizeof(struct Outer) == 16, "structure size");
+    if (offset_spelling[0] != 'o')
+        return 1;
     if (value)
-        return value + __builtin_offsetof(struct Outer, items[2].leaf) + (alignof(long));
+        return value + (offsetof(struct Outer, items[2].leaf)) + (alignof(long));
     stop();
 }

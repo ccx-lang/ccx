@@ -1098,10 +1098,28 @@ printf 'module tests.invalid;\nint main(void) { return _Alignof(int); }\n' > "$t
 single_reject 'old_alignof.ccx:2:25: _Alignof was replaced by alignof' "$tmp/old_alignof.ccx"
 printf 'module tests.invalid;\nint alignof;\n' > "$tmp/alignof_keyword.ccx"
 single_reject 'alignof_keyword.ccx:2:5: keyword cannot be used as an identifier: alignof' "$tmp/alignof_keyword.ccx"
+cat > "$tmp/offsetof_statement.ccx" <<'C'
+module tests.offset_expression;
+struct S { int value; };
+static void *null_pointer = offsetof(struct S, value);
+int main(void) { offsetof(struct S, value); return null_pointer != 0; }
+C
+"$ccx" --emit=ir "$tmp/offsetof_statement.ccx" -o "$tmp/offsetof_statement.ir"
+grep -Fxq 'local global @ccx.module.tests.offset_expression.null_pointer data 8, 8;' "$tmp/offsetof_statement.ir"
+printf 'module tests.invalid;\nstruct S { int value; }; int main(void) { return __builtin_offsetof(struct S, value); }\n' \
+    > "$tmp/old_offsetof.ccx"
+single_reject 'old_offsetof.ccx:2:50: __builtin_offsetof was replaced by offsetof' "$tmp/old_offsetof.ccx"
+printf 'module tests.invalid;\nint offsetof;\n' > "$tmp/offsetof_keyword.ccx"
+single_reject 'offsetof_keyword.ccx:2:5: keyword cannot be used as an identifier: offsetof' "$tmp/offsetof_keyword.ccx"
+printf 'module tests.invalid;\nint __builtin_offsetof;\n' > "$tmp/old_offsetof_identifier.ccx"
+single_reject 'old_offsetof_identifier.ccx:2:5: __builtin_offsetof was replaced by offsetof' "$tmp/old_offsetof_identifier.ccx"
 printf 'target targets/riscv64-linux-lp64.target\nmodule tests.layout_c11 tests/language/layout_c11.ccx\nentry tests.layout_c11\n' \
     > "$tmp/layout_c11.build"
 "$ccx" build "$tmp/layout_c11.build" --emit=host-c -o "$tmp/layout_c11.c"
 grep -Fq '_Alignof(struct Outer)' "$tmp/layout_c11.c"
+grep -Fq '__builtin_offsetof(struct Outer, items[2].leaf)' "$tmp/layout_c11.c"
+grep -Fxq '/* offsetof(struct Outer, first) text survives projection. */' "$tmp/layout_c11.c"
+grep -Fq '"offsetof(struct Outer, last)"' "$tmp/layout_c11.c"
 grep -Fq '/* #attr[noreturn] text survives projection. */' "$tmp/layout_c11.c"
 grep -Fxq '_Noreturn static void stop(void)' "$tmp/layout_c11.c"
 if [ -n "$clang" ]; then
@@ -1277,6 +1295,16 @@ reject_constant 'static_assert((void)0, "void");' 15 'integer constant expressio
 reject_constant 'static_assert(_Alignof(int) == 4);' 15 '_Alignof was replaced by alignof'
 reject_constant 'static_assert(alignof(void) == 1);' 15 'type has no object layout'
 reject_constant 'int *bad = alignof(int);' 1 'static pointer initializer requires a null constant or symbol address'
+reject_constant 'struct S { int value; }; static_assert(__builtin_offsetof(struct S, value) == 0);' 40 \
+    '__builtin_offsetof was replaced by offsetof'
+reject_constant 'struct S { int items[2]; }; static_assert(offsetof(struct S, items[2]) == 0);' 43 \
+    'offsetof array index is out of bounds'
+reject_constant 'struct S { int items[2]; }; static_assert(offsetof(struct S, items[-1]) == 0);' 43 \
+    'offsetof array index is out of bounds'
+reject_constant 'struct S { int value; }; static_assert(offsetof(struct S, value[0]) == 0);' 40 \
+    'offsetof subscript requires an array member'
+reject_constant 'struct S { int first; int second; }; int *bad = offsetof(struct S, second);' 38 \
+    'static pointer initializer requires a null constant or symbol address'
 reject_constant 'int *null = (int *)0;' 13 'integer constant expression can only cast to an integer type'
 reject_constant 'int bad[1 && 1 / 0];' 16 'division by zero in constant expression'
 reject_constant 'int bad[0 || 2147483647 + 1];' 25 'signed overflow in constant expression'

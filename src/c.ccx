@@ -358,7 +358,8 @@ static int type_token(Frontend *c, const types::Parser *p)
     if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) || !abi::strcmp(token, "void") ||
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
-    if (boolean == types::BOOL_KEYWORD_NONE && !abi::alignof_keyword(token) && identifier(token)) {
+    if (boolean == types::BOOL_KEYWORD_NONE &&
+        !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) && identifier(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -1930,6 +1931,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
     char unused[types::NAME_SIZE] = {0};
     unsigned offset = 0;
     CType type;
+    abi::next(p);
     abi::expect(p, "(");
     type = declarator(c, base_type(c, 0), unused, 0);
     if (unused[0])
@@ -2037,7 +2039,7 @@ static Expr constant_unary(Frontend *c)
         result = size_of(c, loc);
     } else if (abi::alignof_keyword(p->text)) {
         result = alignment_of(c, loc);
-    } else if (abi::take(p, "__builtin_offsetof")) {
+    } else if (abi::offsetof_keyword(p->text)) {
         result = offset_of(c, loc);
     } else if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE) {
         result = boolean_literal(c, boolean);
@@ -2248,7 +2250,7 @@ static Expr primary(Frontend *c)
         abi::expect(p, ")");
         return e;
     }
-    if (abi::take(p, "__builtin_offsetof"))
+    if (abi::offsetof_keyword(p->text))
         return offset_of(c, loc);
     if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE)
         return boolean_literal(c, boolean);
@@ -3864,7 +3866,8 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     types::int64_t addend = 0;
     int addressed;
 
-    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || abi::alignof_keyword(p->text))
+    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE ||
+        abi::alignof_keyword(p->text) || abi::offsetof_keyword(p->text))
         return 0;
     addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {
