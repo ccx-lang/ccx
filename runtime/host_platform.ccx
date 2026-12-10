@@ -31,7 +31,8 @@ extern "C" int unlink(const char *path);
 extern "C" void *signal(int number, void (*handler)(int));
 extern "C" int raise(int number);
 extern "C" int nanosleep(const HostTimespec *request, HostTimespec *remaining);
-extern "C" _Noreturn void _exit(int status);
+#attr[noreturn]
+extern "C" void _exit(int status);
 extern "C" char *mkdtemp(char *path);
 extern "C" types::uint64_t host_monotonic_ns(void);
 
@@ -185,7 +186,8 @@ static void redirect(HostStream *stream, int descriptor)
 /* Runs in the forked child: start a process group for the test and its descendants, take input
    from /dev/null and send output to the files the parent opened, then execute the program. The
    output files of the other running tests stay with those tests. */
-static _Noreturn void exec_test(char **arguments, HostStream *output, HostStream *errors, void *signal_mask)
+#attr[noreturn]
+static void exec_test(char **arguments, HostStream *output, HostStream *errors, void *signal_mask)
 {
     const char message[] = "ccx test: cannot execute ";
     unsigned i;
