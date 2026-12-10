@@ -1,1 +1,2 @@
-- 语言 | 不兼容 | 用 `offsetof(type, member)` 查询成员的字节偏移。旧拼写 `__builtin_offsetof` 会报错，请改用 `offsetof`。已有名为 `offsetof` 或 `__builtin_offsetof` 的标识符需要改名。
+- 语言 | 新增 | 用 `offsetof(type, member)` 查询成员的字节偏移，无需头文件，宿主 C 输出使用 `__builtin_offsetof`。
+- 语言 | 不兼容 | `__builtin_offsetof` 已移除，请改用 `offsetof`。已有名为 `offsetof` 或 `__builtin_offsetof` 的标识符需要改名。
