@@ -174,3 +174,9 @@ jobs:
               throw "$name.exe returned $($result.ExitCode), expected 42"
             }
           }
+          $program = Join-Path (Get-Location) "build/windows-tests/unreachable.exe"
+          $result = Start-Process -FilePath $program -Wait -PassThru
+          # STATUS_ILLEGAL_INSTRUCTION (0xC000001D) as a signed 32-bit exit code.
+          if ($result.ExitCode -ne -1073741795) {
+            throw "unreachable.exe returned $($result.ExitCode), expected STATUS_ILLEGAL_INSTRUCTION"
+          }

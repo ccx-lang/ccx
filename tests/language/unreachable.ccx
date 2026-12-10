@@ -1,0 +1,17 @@
+module tests.unreachable_fixture;
+
+static const char spelling[] = "unreachable()";
+
+extern "C" int unreachable_probe(int stop)
+{
+    /* unreachable() text survives projection. */
+    stop ? (unreachable()) : (void)0;
+    return spelling[0] == 'u' ? 42 : 1;
+}
+
+int main(void)
+{
+    if (unreachable_probe(0) != 42)
+        return 1;
+    return unreachable_probe(1);
+}

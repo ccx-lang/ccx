@@ -46,6 +46,12 @@ for (const name of ["boolean", "static_assertions"]) {
     assert.equal(new WebAssembly.Instance(program).exports.run(), 42);
 }
 
+const unreachable = new WebAssembly.Module(fs.readFileSync(`${directory}/unreachable.wasm`));
+const unreachableExports = new WebAssembly.Instance(unreachable).exports;
+assert.equal(unreachableExports.probe(0), 42);
+assert.throws(() => unreachableExports.probe(1), WebAssembly.RuntimeError);
+assert.throws(() => unreachableExports.run(), WebAssembly.RuntimeError);
+
 const flow = exportsOf("flow", ["exchange", "wide_condition", "trap"]);
 assert.equal(flow.exchange(3, 7, 5), 73);
 assert.equal(flow.exchange(3, 7, 6), 37);

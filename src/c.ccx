@@ -359,7 +359,8 @@ static int type_token(Frontend *c, const types::Parser *p)
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
     if (boolean == types::BOOL_KEYWORD_NONE &&
-        !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) && identifier(token)) {
+        !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) &&
+        !abi::unreachable_keyword(token) && identifier(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -2041,6 +2042,8 @@ static Expr constant_unary(Frontend *c)
         result = alignment_of(c, loc);
     } else if (abi::offsetof_keyword(p->text)) {
         result = offset_of(c, loc);
+    } else if (abi::unreachable_keyword(p->text)) {
+        abi::fail(loc, "unreachable() is not an integer constant expression", 0);
     } else if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE) {
         result = boolean_literal(c, boolean);
     } else if (p->text[0] == '\'') {
@@ -2252,6 +2255,15 @@ static Expr primary(Frontend *c)
     }
     if (abi::offsetof_keyword(p->text))
         return offset_of(c, loc);
+    if (abi::unreachable_keyword(p->text)) {
+        abi::next(p);
+        abi::expect(p, "(");
+        if (!abi::take(p, ")"))
+            abi::fail(p->loc, "unreachable() takes no arguments", 0);
+        c->append(loc, types::UNREACHABLE);
+        c->end_block();
+        return coverage_form(rvalue(scalar(c, C_VOID), integer(loc, 0)), COVERAGE_EFFECT);
+    }
     if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE)
         return boolean_literal(c, boolean);
     if (identifier(p->text)) {
@@ -3867,7 +3879,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     int addressed;
 
     if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE ||
-        abi::alignof_keyword(p->text) || abi::offsetof_keyword(p->text))
+        abi::alignof_keyword(p->text) || abi::offsetof_keyword(p->text) || abi::unreachable_keyword(p->text))
         return 0;
     addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {
