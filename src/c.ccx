@@ -1402,11 +1402,17 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue, 0, parent.borrow_root};
 }
 
+static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Location loc)
+{
+    unsigned align, size = layout(c, element.type, &align, loc);
+    element.value = pointer_add(c, element.value, integer(loc, (types::int64_t)i * size), loc);
+    return element;
+}
+
 static Expr array_object(Frontend *c, Expr parent, unsigned i, source::Location loc)
 {
-    CType t = array_element(c, parent.type);
-    unsigned align, size = layout(c, t, &align, loc);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, i * size), loc), parent.lvalue, 0, 0};
+    Expr first = {array_element(c, parent.type), parent.value, parent.lvalue, 0, 0};
+    return indexed_object(c, first, i, loc);
 }
 
 static int integer_type(Frontend *c, CType t)
@@ -2830,14 +2836,19 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
         if (!value->name[0])
             return value->integer ? 0 : value;
         int id = abi::ir_value(c->fn, value->name);
-        if (id < 0 || c->fn->def[id].order < (int)first || (unsigned)c->fn->def[id].order >= before)
+        if (id < 0 || c->fn->def[id].order < 0 || (unsigned)c->fn->def[id].order >= before)
             return 0;
         before = (unsigned)c->fn->def[id].order;
         const types::Operation *op = &c->fn->op[before];
+        if (op->kind == types::CALL &&
+            (!abi::strcmp(op->name, "__ccx_heap_allocate") ||
+             !abi::strcmp(op->name, "__ccx_heap_allocate_record") ||
+             !abi::strcmp(op->name, "__ccx_heap_allocate_for_init")))
+            return &op->args[0];
+        /* Allocation results are SSA values. Only slot contents require a same-block search. */
+        if (before < first)
+            return 0;
         if (op->kind == types::CALL) {
-            if (!abi::strcmp(op->name, "__ccx_heap_allocate") ||
-                !abi::strcmp(op->name, "__ccx_heap_allocate_record"))
-                return &op->args[0];
             if (!abi::strcmp(op->name, "__ccx_heap_retain")) {
                 value = &op->args[0];
                 continue;
@@ -3702,11 +3713,11 @@ static Expr expression(Frontend *c)
     return e;
 }
 
-static void clear_bytes(Frontend *c, Expr dest, unsigned size, source::Location loc)
+static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, source::Location loc)
 {
     CType byte = qualification(c, scalar(c, C_UCHAR), volatile_object(c, dest.type) ? QUAL_VOLATILE : 0);
     CType address = pointer(c, byte);
-    types::Value limit = pointer_add(c, dest.value, integer(loc, size), loc), next_byte;
+    types::Value limit = pointer_add(c, dest.value, integer(loc, signed_bits(size)), loc), next_byte;
     unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
     Expr cursor, test;
     jump_value(c, loop, dest.value, loc);
@@ -3759,13 +3770,13 @@ static int zero_list(types::Parser *p)
     return 1;
 }
 
-static unsigned char *array_string(Frontend *c, types::Parser *p, CType type, unsigned *length)
+static unsigned char *array_string(Frontend *c, types::Parser *p, CType element,
+                                   types::uint64_t bound, unsigned *length)
 {
     types::Parser look = *p;
     int braced = abi::take(&look, "{");
     unsigned char *data;
-    unsigned bound = c->types[type].extent;
-    if (!character_type(c, array_element(c, type)) || abi::strcmp(look.text, "\""))
+    if (!character_type(c, element) || abi::strcmp(look.text, "\""))
         return 0;
     data = string_bytes(&look, length);
     if (bound && *length - 1 > bound)
@@ -3819,7 +3830,7 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
     if (info.kind != C_ARRAY || info.extent)
         return type;
     look = *c->p;
-    data = array_string(c, &look, type, &count);
+    data = array_string(c, &look, array_element(c, type), 0, &count);
     if (data)
         abi::host_resize(data, 0);
     else
@@ -3827,41 +3838,56 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
     return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
 }
 
-/* Copy the string bytes that fit, NUL included, and zero the rest of the array. Long runs use
-   bounded byte loops, so the operation count does not grow with the array or the string. */
-static void initialize_string(Frontend *c, Expr dest, unsigned char *data, unsigned size, source::Location loc)
+/* Explicit elements and the zero tail use the same layout for stack and heap storage. */
+static void initialize_array(Frontend *c, Expr first, types::uint64_t count, source::Location loc)
 {
-    unsigned i, extent = c->types[dest.type].extent;
-    unsigned stored = size < extent ? size : extent;
-    if (stored >= 64) {
-        Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
-        copy_bytes(c, dest, source, stored, loc);
+    types::Parser *p = c->p;
+    unsigned i = 0, size;
+    unsigned char *data = array_string(c, p, first.type, count, &size);
+    if (data) {
+        unsigned stored = size < count ? size : (unsigned)count;
+        if (stored >= 64) {
+            Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
+            copy_bytes(c, first, source, stored, loc);
+            i = stored;
+        } else {
+            for (; i < stored; ++i)
+                store(c, indexed_object(c, first, i, loc), integer(loc, data[i]), loc);
+            abi::host_resize(data, 0);
+        }
     } else {
-        for (i = 0; i < stored; ++i)
-            store(c, array_object(c, dest, i, loc), integer(loc, data[i]), loc);
-        abi::host_resize(data, 0);
+        if (!abi::take(p, "{"))
+            abi::fail(loc, "array initializer requires braces", 0);
+        if (!zero_list(p)) {
+            for (;;) {
+                if (i == count)
+                    abi::fail(p->loc, "too many array initializers", 0);
+                initialize(c, indexed_object(c, first, i++, loc), loc);
+                if (!abi::take(p, ",") || is(c, "}"))
+                    break;
+            }
+            abi::expect(p, "}");
+        }
     }
-    if (extent - stored >= 64)
-        clear_bytes(c, array_object(c, dest, stored, loc), extent - stored, loc);
-    else
-        for (i = stored; i < extent; ++i)
-            store(c, array_object(c, dest, i, loc), integer(loc, 0), loc);
+    if (i < count) {
+        unsigned alignment, stride = layout(c, first.type, &alignment, loc);
+        types::uint64_t remaining = (count - i) * stride;
+        if (remaining >= 64)
+            clear_bytes(c, indexed_object(c, first, i, loc), remaining, loc);
+        else
+            while (i < count)
+                initialize_zero(c, indexed_object(c, first, i++, loc), loc);
+    }
 }
 
 static void initialize_object(Frontend *c, Expr dest, source::Location loc)
 {
     types::Parser *p = c->p;
     if (kind(c, dest.type) == C_ARRAY) {
-        unsigned size;
-        unsigned char *data = array_string(c, p, dest.type, &size);
-        if (data) {
-            initialize_string(c, dest, data, size, loc);
-            return;
-        }
+        initialize_array(c, array_object(c, dest, 0, loc), c->types[dest.type].extent, loc);
+        return;
     }
     if (!abi::take(p, "{")) {
-        if (kind(c, dest.type) == C_ARRAY)
-            abi::fail(loc, "array initializer requires braces", 0);
         Expr source = assignment(c);
         if (heap_kind(kind(c, dest.type)))
             store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
@@ -3869,28 +3895,6 @@ static void initialize_object(Frontend *c, Expr dest, source::Location loc)
             receive_record(c, dest, source, loc);
         else
             copy_object(c, dest, source, loc);
-    } else if (kind(c, dest.type) == C_ARRAY) {
-        unsigned i = 0, count = c->types[dest.type].extent;
-        if (zero_list(p)) {
-            initialize_zero(c, dest, loc);
-            return;
-        }
-        for (;;) {
-            if (i == count)
-                abi::fail(p->loc, "too many array initializers", 0);
-            initialize(c, array_object(c, dest, i++, loc), loc);
-            if (!abi::take(p, ",") || is(c, "}"))
-                break;
-        }
-        abi::expect(p, "}");
-        if (i < count) {
-            unsigned alignment, bytes = layout(c, array_element(c, dest.type), &alignment, loc);
-            if ((count - i) * bytes >= 64)
-                clear_bytes(c, array_object(c, dest, i, loc), (count - i) * bytes, loc);
-            else
-                while (i < count)
-                    initialize_zero(c, array_object(c, dest, i++, loc), loc);
-        }
     } else if (kind(c, dest.type) != C_RECORD) {
         Expr source = assignment(c);
         if (heap_kind(kind(c, dest.type)))
@@ -4008,7 +4012,7 @@ static void global_declaration(Frontend *c, const char *id, const char *local_na
                                unsigned first_reference, source::Location loc);
 
 /* Each module owns its private drop functions, including those for imported record layouts. */
-static Expr record_drop_address(Frontend *c, CType element, unsigned stride, source::Location loc)
+static Expr heap_drop_callback(Frontend *c, CType element, unsigned stride, source::Location loc)
 {
     CType none = scalar(c, C_VOID), wide = scalar(c, C_ULLONG);
     CType address_type = pointer(c, none);
@@ -4025,6 +4029,9 @@ static Expr record_drop_address(Frontend *c, CType element, unsigned stride, sou
     signature.argc = 2;
     signature.args[0] = address_type;
     signature.args[1] = wide;
+    CType callback = pointer(c, function_type(c, &signature));
+    if (!managed_record(c, element))
+        return rvalue(callback, integer(loc, 0));
     id = abi::ir_function(c->module, name);
     if (id < 0) {
         types::Function *enclosing = c->fn;
@@ -4061,10 +4068,11 @@ static Expr record_drop_address(Frontend *c, CType element, unsigned stride, sou
     types::Operation *address = c->append(loc, types::ADDRESS);
     address->type = types::PTR;
     abi::strcpy(address->name, name);
-    return rvalue(pointer(c, function_type(c, &signature)), c->result(address, types::PTR));
+    return rvalue(callback, c->result(address, types::PTR));
 }
 
-static types::Value heap_allocate(Frontend *c, CType type, Expr count, source::Location loc)
+static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initialized,
+                                  source::Location loc)
 {
     CType wide = scalar(c, C_ULLONG);
     unsigned alignment, stride = layout(c, c->types[type].ref, &alignment, loc);
@@ -4084,11 +4092,48 @@ static types::Value heap_allocate(Frontend *c, CType type, Expr count, source::L
     }
     CType element = c->types[type].ref;
     Expr arguments[3] = {length, rvalue(wide, integer(loc, stride))};
-    if (managed_record(c, element)) {
-        arguments[2] = record_drop_address(c, element, stride, loc);
-        return heap_runtime_call(c, "__ccx_heap_allocate_record", wide, 3, arguments, loc).value;
+    if (initialized || managed_record(c, element)) {
+        arguments[2] = heap_drop_callback(c, element, stride, loc);
+        const char *symbol = initialized ? "__ccx_heap_allocate_for_init" : "__ccx_heap_allocate_record";
+        return heap_runtime_call(c, symbol, wide, 3, arguments, loc).value;
     }
     return heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc).value;
+}
+
+/* Select the constant-expression grammar only when the bound has an initializer. */
+static int heap_initializer_ahead(const types::Parser *p)
+{
+    types::Parser look = *p;
+    unsigned depth = 1;
+    while (look.text[0]) {
+        if (abi::take(&look, "["))
+            ++depth;
+        else if (abi::take(&look, "]")) {
+            if (!--depth)
+                return abi::take(&look, "=");
+        } else {
+            abi::next(&look);
+        }
+    }
+    return 0;
+}
+
+static void heap_initialize(Frontend *c, CType element, types::Value handle,
+                            types::uint64_t count, source::Location loc)
+{
+    Expr allocation = rvalue(scalar(c, C_ULLONG), handle);
+    unsigned initialize_block = c->new_block(loc), done = c->new_block(loc);
+    c->branch(allocation, initialize_block, done, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(initialize_block);
+    Expr data = heap_unary_call(c, "__ccx_heap_data", pointer(c, scalar(c, C_VOID)), allocation, loc);
+    Expr first = {element, data.value, HEAP_ELEMENT, 0, 0};
+    unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
+    enter_expression(c);
+    initialize_array(c, first, count, loc);
+    --c->expression_depth;
+    c->coverage_end(region, c->p->previous_end);
+    c->jump(done, loc);
+    c->enter_block(done);
 }
 
 static void register_managed_local(Frontend *c, Expr owner)
@@ -4125,9 +4170,19 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
     if (abi::take(p, "[")) {
         if (kind(c, type) == C_WEAK_HEAP)
             abi::fail(loc, "weak heap cannot allocate storage", 0);
-        Expr count = assignment(c);
+        int initialized = heap_initializer_ahead(p);
+        Expr count = initialized ? constant_expression(c) : assignment(c);
         abi::expect(p, "]");
-        value = heap_allocate(c, type, count, loc);
+        value = heap_allocate(c, type, count, initialized, loc);
+        if (initialized) {
+            abi::expect(p, "=");
+            if (!is(c, "{"))
+                abi::fail(p->loc, "heap allocation initializer requires braces", 0);
+            types::uint64_t extent = constant_bits(c, count);
+            if (!extent)
+                abi::fail(loc, "heap allocation initializer requires a positive bound", 0);
+            heap_initialize(c, c->types[type].ref, value, extent, p->loc);
+        }
         if (kind(c, type) == C_SHARED_HEAP) {
             CType unique = intern(c, C_HEAP, c->types[type].ref, 0);
             value = heap_acquire(c, rvalue(unique, value), type, loc);
@@ -4979,7 +5034,7 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
     int braced;
     if (kind(c, type) == C_ARRAY) {
         unsigned size;
-        unsigned char *data = array_string(c, p, type, &size);
+        unsigned char *data = array_string(c, p, array_element(c, type), c->types[type].extent, &size);
         if (data) {
             unsigned bound = c->types[type].extent;
             abi::memcpy(bytes, data, size <= bound ? size : bound);

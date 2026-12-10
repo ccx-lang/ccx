@@ -67,7 +67,8 @@ static struct Slot *lookup(const struct Table *table, Handle handle)
     return slot;
 }
 
-export Result allocate(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
+static Result allocate_storage(struct Table *table, Size count, Size stride, Drop drop,
+                               Handle *out, int clear)
 {
     unsigned char *payload;
     unsigned id, generation;
@@ -86,8 +87,9 @@ export Result allocate(struct Table *table, Size count, Size stride, Drop drop, 
     payload = table->resize(0, size);
     if (!payload)
         return NO_MEMORY;
-    for (Size i = 0; i < size; ++i)
-        payload[i] = 0;
+    if (clear)
+        for (Size i = 0; i < size; ++i)
+            payload[i] = 0;
 
     if (table->free_head) {
         id = table->free_head;
@@ -103,6 +105,17 @@ export Result allocate(struct Table *table, Size count, Size stride, Drop drop, 
     ++table->live;
     *out = ((Handle)generation << 32) | id;
     return ALLOCATED;
+}
+
+export Result allocate(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
+{
+    return allocate_storage(table, count, stride, drop, out, 1);
+}
+
+/* The compiler finishes initializing the payload before binding the owner. */
+export Result allocate_for_init(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
+{
+    return allocate_storage(table, count, stride, drop, out, 0);
 }
 
 /* The compiler uses at() only while it holds the owning slot or a strong reference. */

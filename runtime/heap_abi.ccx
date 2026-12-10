@@ -7,24 +7,33 @@ extern "C" void *__ccx_heap_resize(void *memory, unsigned long long size);
 
 static struct heap::Table heap_table;
 
-static heap::Handle allocate(heap::Size count, heap::Size stride, heap::Drop drop)
+static heap::Handle allocate(heap::Size count, heap::Size stride, heap::Drop drop, int initialized)
 {
     heap::Handle result;
     heap_table.resize = __ccx_heap_resize;
-    if (heap::allocate(&heap_table, count, stride, drop, &result) == heap::INVALID_SIZE)
+    heap::Result outcome = initialized ? heap::allocate_for_init(&heap_table, count, stride, drop, &result)
+                                       : heap::allocate(&heap_table, count, stride, drop, &result);
+    if (outcome == heap::INVALID_SIZE)
         unreachable();
     return result;
 }
 
 extern "C" unsigned long long __ccx_heap_allocate(unsigned long long count, unsigned long long stride)
 {
-    return allocate(count, stride, 0);
+    return allocate(count, stride, 0, 0);
 }
 
 extern "C" unsigned long long __ccx_heap_allocate_record(unsigned long long count, unsigned long long stride,
                                                          heap::Drop drop)
 {
-    return allocate(count, stride, drop);
+    return allocate(count, stride, drop, 0);
+}
+
+extern "C" unsigned long long __ccx_heap_allocate_for_init(unsigned long long count,
+                                                           unsigned long long stride,
+                                                           heap::Drop drop)
+{
+    return allocate(count, stride, drop, 1);
 }
 
 extern "C" void *__ccx_heap_at(unsigned long long handle, unsigned long long index)

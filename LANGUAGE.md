@@ -273,6 +273,8 @@ qemu-riscv64 build/counter
 
 原生模块可以用 `heap int data[n];` 分配零初始化元素。局部独占槽离开作用域时释放，`return data;` 将所有权交给调用方。用 `shared heap int owner = data;` 建立共享所有权，用 `weak heap int observer = owner;` 观察分配。弱引用取得强引用后才能访问元素。堆分配按构建清单链接运行时。macOS 可选用仓库提供的宿主分配器，其他原生目标由清单提供符合接口约定的分配器。[macOS 清单](tests/language/managed_heap_macos.build) · [自定义分配器示例](tests/language/managed_heap_allocator.build)
 
+`heap int data[3] = {1, 2};` 和 `shared heap int data[3] = {1, 2};` 使用普通数组的花括号初始化规则，长度须是正的整数常量表达式。分配成功后直接写入初值，省略项补零，初值过多报错。分配失败时句柄为空，初值表达式跳过求值。三种堆句柄的大小都是 8 字节。
+
 `span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](MEMORY_PRIMITIVES_DESIGN.md)
 
 WebAssembly 当前可在函数内用 `span` 借用普通数组。传递 `span` 形参需要聚合参数支持，堆运行时需要通过函数指针调用分配器和清理函数，这些用法受当前 WebAssembly 后端能力限制。

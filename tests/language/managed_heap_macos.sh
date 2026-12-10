@@ -47,6 +47,15 @@ reject()
 }
 
 reject 'int main(void) { heap int data[-1]; return 0; }' 'heap allocation size is out of range'
+reject 'int main(void) { int n = 2; heap int data[n] = {1}; return 0; }' \
+       'expected integer constant expression: n'
+reject 'int main(void) { heap int data[0] = {0}; return 0; }' \
+       'heap allocation initializer requires a positive bound'
+reject 'int main(void) { heap int data[2] = {1, 2, 3}; return 0; }' 'too many array initializers'
+reject 'int main(void) { heap int data[2] = 42; return 0; }' 'heap allocation initializer requires braces'
+reject 'int main(void) { heap const int data[2] = {1}; data[0] = 2; return 0; }' \
+       'assignment requires a modifiable lvalue'
+reject 'int main(void) { shared heap int data[2] = {1}; return data[2]; }' 'heap subscript is out of bounds'
 reject 'int main(void) { heap int data[2]; return data[-1]; }' 'negative heap subscript'
 reject 'int main(void) { heap int data[2]; return data[2]; }' 'heap subscript is out of bounds'
 reject 'int main(void) { shared heap int data[2]; return data[2]; }' 'heap subscript is out of bounds'

@@ -5,6 +5,8 @@ import tests.heap_owner as owner;
 static unsigned long long storage[1024];
 static unsigned used, released_count;
 static unsigned long long released[8];
+static unsigned long long *latest_payload;
+static unsigned initializations;
 
 extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
 {
@@ -21,7 +23,16 @@ extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
     unsigned long long *entry = &storage[used];
     used += words + 1;
     entry[0] = bytes;
-    return entry + 1;
+    latest_payload = entry + 1;
+    for (unsigned i = 0; i < words; ++i)
+        latest_payload[i] = ~0ULL;
+    return latest_payload;
+}
+
+static int initialize_value(void)
+{
+    ++initializations;
+    return latest_payload[0] == ~0ULL ? 42 : 1;
 }
 
 struct Fields {
@@ -37,19 +48,18 @@ static heap char make(unsigned count)
 
 export int main(void)
 {
-    heap char unavailable[sizeof storage];
-    shared heap char shared_unavailable[sizeof storage];
-    if (unavailable || shared_unavailable || span_size(unavailable) || span_size(shared_unavailable))
+    heap char unavailable[(1ULL << 32) + 1] = {initialize_value()};
+    shared heap char shared_unavailable[sizeof storage] = {initialize_value()};
+    if (unavailable || shared_unavailable || span_size(unavailable) ||
+        span_size(shared_unavailable) || initializations)
         return 2;
     {
-        heap struct Fields records[2];
-        records[0].first = make(11);
-        records[0].second = make(13);
-        records[1].first = make(17);
-        records[1].second = make(19);
+        heap struct Fields records[3] = {{make(11), make(13)}, {make(17), make(19)}};
+        if (records[0].first[0] || records[2].first || records[2].second)
+            return 5;
     }
     if (released_count != 5 || released[0] != 19 || released[1] != 17 ||
-        released[2] != 13 || released[3] != 11 || released[4] != 2 * sizeof(struct Fields))
+        released[2] != 13 || released[3] != 11 || released[4] != 3 * sizeof(struct Fields))
         return 1;
 
     weak heap int observer;
@@ -66,5 +76,8 @@ export int main(void)
     if (observer || expired || released_count != 7 ||
         released[5] != sizeof(int) || released[6] != 3 * sizeof(int))
         return 4;
+    heap const int values[2] = {initialize_value()};
+    if (initializations != 1 || values[0] != 42 || values[1])
+        return 6;
     return 42;
 }

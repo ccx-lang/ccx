@@ -8,6 +8,25 @@ struct Pair {
 };
 
 #test
+void initializes_heap_arrays_and_read_only_elements(void)
+{
+    heap const struct Pair records[true ? 3 : 2] = {{1, 20}, {2, 22}};
+    assert(records && records[0].first == 1 && records[1].second == 22);
+    assert(!records[2].first && !records[2].second);
+
+    shared heap const int values[3] = {20, 22};
+    weak heap const int observer = values;
+    span const int view = values;
+    assert(sizeof records == 8 && sizeof values == 8 && sizeof observer == 8);
+    assert(view[0] + view[1] == 42 && !view[2]);
+
+    heap const char label[70] = {"ccx"};
+    assert(label[2] == 'x' && !label[3] && !label[69]);
+    heap int zeros[2] = {0};
+    assert(!zeros[0] && !zeros[1]);
+}
+
+#test
 void allocates_and_returns_owners(void)
 {
     unsigned count = 3;
@@ -225,8 +244,7 @@ void drops_managed_heap_elements_recursively(void)
         nodes[1].child = make_node();
         first = nodes[0].data;
         second = nodes[1].data;
-        heap struct Node branch[2];
-        branch[0].child = make_node();
+        heap struct Node branch[2] = {{make_node()}};
         child = branch[0].child[0].data;
         assert(first && second && child);
         assert(nodes[0].data[0] == 42);

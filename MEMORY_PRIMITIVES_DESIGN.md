@@ -10,7 +10,9 @@
 owning-prefix   = "heap" | "shared" "heap" ;
 heap-prefix     = owning-prefix | "weak" "heap" ;
 heap-type       = heap-prefix element-type ;
-allocation      = owning-prefix element-type identifier "[" assignment-expression "]" ";" ;
+allocation      = owning-prefix element-type identifier
+                  ( "[" assignment-expression "]"
+                  | "[" integer-constant-expression "]" "=" braced-initializer ) ";" ;
 heap-local      = heap-type identifier [ "=" assignment-expression ] ";" ;
 span-local      = "span" element-type identifier "=" assignment-expression ";" ;
 span-parameter  = "span" element-type [ identifier ] ;
@@ -29,9 +31,11 @@ span-parameter  = "span" element-type [ identifier ] ;
 | `span const int view = data;` | 从命名对象借用只读元素，直到 `view` 所在块退出 |
 | `int sum(span const int data);` | 在调用期间借用数据，调用方保留所有权 |
 
-分配声明只用于自动局部对象，也可写在 `for` 初始化部分。每条分配声明只声明一个名字，采用一个长度后缀。接收既有值时采用初始化器，例如 `heap int data = make(8);`。`heap int data[n] = make(8);` 同时指定分配和接收，编译时报错。字段只声明句柄类型，例如 `heap int data;`。返回类型也只写 `heap int`，长度来自实际返回的分配。普通的 `int data[8];` 仍声明定长数组。
+分配声明只用于自动局部对象，也可写在 `for` 初始化部分。每条分配声明只声明一个名字，采用一个长度后缀。接收既有值时采用初始化器，例如 `heap int data = make(8);`。字段只声明句柄类型，例如 `heap int data;`。返回类型也只写 `heap int`，长度来自实际返回的分配。普通的 `int data[8];` 仍声明定长数组。
 
-`[n]` 只决定载荷长度。长度表达式求值一次，先检查非负及目标能表示的尺寸，再计算 `n * sizeof(T)`。已知无效长度编译时报错，其余尺寸错误在运行时陷入。零长度及分配失败产生空句柄，成功时按元素类型初始化为零值。空句柄可用 `!data` 检查。`span_size(data)` 返回元素个数，空独占槽或空强引用返回零。`sizeof(data)` 按已有的 `sizeof` 规则查询句柄类型大小。
+`[n]` 只决定载荷长度。长度表达式求值一次，先检查非负及目标能表示的尺寸，再计算 `n * sizeof(T)`。已知无效长度编译时报错，其余尺寸错误在运行时陷入。零长度及分配失败产生空句柄。省略初值时，分配成功后将整个载荷置零。空句柄可用 `!data` 检查。`span_size(data)` 返回元素个数，空独占槽或空强引用返回零。`sizeof(data)` 返回句柄的 8 字节大小。
+
+`heap const struct Pair items[2] = {{1, 20}, {2, 22}};` 和对应的 `shared heap` 声明接受普通数组的花括号初值。长度须是正的整数常量表达式。分配成功后，按已有的数组和字段初始化规则直接写入载荷，省略的元素和字段补零，过多初值在编译时报错。初值表达式在句柄变量绑定前求值，分配失败时跳过求值。
 
 ## 所有权与观察引用
 
