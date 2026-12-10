@@ -1034,6 +1034,18 @@ test ! -e "$tmp/rejected"
 "$ccx" --emit=ir tests/language/bitwise.ccx -o "$tmp/bitwise.ir"
 "$ccx" --emit=exe tests/language/bitwise.ccx -o "$tmp/bitwise"
 "$ccx" --emit=exe tests/language/boolean.ccx -o "$tmp/boolean"
+reject_old_bool()
+{
+    printf 'module tests.invalid;\n%s\n' "$1" > "$tmp/old_bool.ccx"
+    single_reject "old_bool.ccx:2:$2: _Bool was replaced by bool" "$tmp/old_bool.ccx"
+}
+reject_old_bool '_Bool flag; int main(void) { return flag; }' 1
+reject_old_bool 'extern "C" void take(const _Bool flag); int main(void) { return 0; }' 28
+reject_old_bool 'int main(void) { _Bool flag = 0; return flag; }' 18
+reject_old_bool 'int main(void) { return (_Bool)1; }' 26
+reject_old_bool 'static bool flag = (_Bool)1; int main(void) { return flag; }' 21
+reject_old_bool 'static_assert(sizeof(_Bool) == 1); int main(void) { return 0; }' 22
+reject_old_bool 'int _Bool; int main(void) { return _Bool; }' 5
 for keyword in bool true false; do
     printf 'module tests.invalid;\nint %s;\n' "$keyword" > "$tmp/boolean_keyword.ccx"
     single_reject "boolean_keyword.ccx:2:5: keyword cannot be used as an identifier: $keyword" "$tmp/boolean_keyword.ccx"
@@ -1042,7 +1054,7 @@ printf 'module tests.invalid;\nimport target.layout as true;\n' > "$tmp/boolean_
 single_reject 'boolean_import.ccx:2:25: keyword cannot be used as an identifier: true' "$tmp/boolean_import.ccx"
 printf 'module tests.invalid;\nint main(void) { true = false; return 0; }\n' > "$tmp/boolean_lvalue.ccx"
 single_reject 'boolean_lvalue.ccx:2:23: assignment requires a modifiable lvalue' "$tmp/boolean_lvalue.ccx"
-for value in true 1 false '(false)' '(bool)0' '(_Bool)0'; do
+for value in true 1 false '(false)' '(bool)0'; do
     printf 'module tests.invalid;\nstatic int *pointer = %s;\n' "$value" > "$tmp/boolean_pointer.ccx"
     single_reject 'boolean_pointer.ccx:2:1: static pointer initializer requires a null constant or symbol address' \
         "$tmp/boolean_pointer.ccx"
@@ -1051,9 +1063,9 @@ printf 'module tests.invalid;\nint main(void) { void *pointer = false; return po
     > "$tmp/boolean_local_pointer.ccx"
 single_reject 'boolean_local_pointer.ccx:2:23: incompatible C types' "$tmp/boolean_local_pointer.ccx"
 for cast in '(void *)false' '(int *)true' '(void *)(bool)value' '(void *)value'; do
-    printf 'module tests.invalid;\nint main(void) { _Bool value = false; return %s != 0; }\n' "$cast" \
+    printf 'module tests.invalid;\nint main(void) { bool value = false; return %s != 0; }\n' "$cast" \
         > "$tmp/boolean_pointer_cast.ccx"
-    single_reject 'boolean_pointer_cast.ccx:2:46: cannot cast a boolean value to a pointer' \
+    single_reject 'boolean_pointer_cast.ccx:2:45: cannot cast a boolean value to a pointer' \
         "$tmp/boolean_pointer_cast.ccx"
 done
 printf 'module tests.integer_pointer_cast;\nint main(void) { return (void *)0 != 0; }\n' \
@@ -1064,7 +1076,8 @@ printf 'target targets/riscv64-linux-lp64.target\nmodule tests.boolean tests/lan
     > "$tmp/boolean.build"
 "$ccx" build "$tmp/boolean.build" --emit=host-c -o "$tmp/boolean.c"
 grep -Fq 'static _Bool literal_values[] = {((_Bool)1), ((_Bool)0)};' "$tmp/boolean.c"
-grep -Fq '"bool true false"' "$tmp/boolean.c"
+grep -Fxq '/* bool true false _Bool text survives projection. */' "$tmp/boolean.c"
+grep -Fq '"bool true false _Bool"' "$tmp/boolean.c"
 clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
 if [ -n "$clang" ]; then
     "$clang" -std=c11 -Werror "$tmp/boolean.c" -o "$tmp/boolean_host"

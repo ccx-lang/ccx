@@ -23,7 +23,7 @@ union Payload {
 struct Record {
     unsigned char tag;
     /* method declarations */
-    _Bool enabled;
+    bool enabled;
     struct Header headers[2];
     union Payload payload;
     const void *context;
