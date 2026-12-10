@@ -22,7 +22,7 @@ ARTIFACTS = {
     "aarch64-macos-lp64": "macos-aarch64-macos-lp64",
     "x86-64-macos-lp64": "macos-x86-64-macos-lp64-rosetta",
 }
-DOCS = ("README.md", "LICENSE", "CHANGELOG.md")
+DOCS = ("README.md", "LICENSE", "CHANGELOG.md", "assets/ccx.svg")
 SHA256 = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
 
