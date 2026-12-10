@@ -539,12 +539,12 @@ link cache.raw_statement
 entry cache.raw_start
 MANIFEST
 "$ccx" build "$tmp/cache_abi_manifest.ccx" --cache-dir="$tmp/cache" -o "$tmp/cache_abi"
-sed 's/^extern /_Noreturn extern /' "$tmp/cache_abi_statement.ccx" > "$tmp/cache_edit"
+awk '/^extern / { print "#attr[noreturn]" } { print }' "$tmp/cache_abi_statement.ccx" > "$tmp/cache_edit"
 mv "$tmp/cache_edit" "$tmp/cache_abi_statement.ccx"
 if "$ccx" build "$tmp/cache_abi_manifest.ccx" --cache-dir="$tmp/cache" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q '_Noreturn function cannot return: returns' "$tmp/error"
+grep -q 'noreturn function cannot return: returns' "$tmp/error"
 test ! -e "$tmp/rejected"
 
 cat > "$tmp/constant.ir" <<'IR'
@@ -1089,6 +1089,8 @@ printf 'target targets/riscv64-linux-lp64.target\nmodule tests.layout_c11 tests/
     > "$tmp/layout_c11.build"
 "$ccx" build "$tmp/layout_c11.build" --emit=host-c -o "$tmp/layout_c11.c"
 grep -Fq '_Alignof(struct Outer)' "$tmp/layout_c11.c"
+grep -Fq '/* #attr[noreturn] text survives projection. */' "$tmp/layout_c11.c"
+grep -Fxq '_Noreturn static void stop(void)' "$tmp/layout_c11.c"
 if [ -n "$clang" ]; then
     "$clang" -std=c11 -pedantic-errors -Werror "$tmp/layout_c11.c" -o "$tmp/layout_c11_host"
     status=0
@@ -1434,7 +1436,8 @@ entry:
 }
 IR
 "$ccx" --emit=ir tests/language/noreturn.ccx -o "$tmp/noreturn.ir"
-grep -q '^  unreachable$' "$tmp/noreturn.ir"
+awk '/^  call void @stop\(\)$/ { getline; if ($0 == "  unreachable") found = 1 } END { exit !found }' \
+    "$tmp/noreturn.ir"
 "$ccx" --emit=obj "$tmp/noreturn.ir" -o "$tmp/noreturn.o"
 "$ccx" --emit=obj "$tmp/stop.ir" -o "$tmp/stop.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/noreturn.o" "$tmp/stop.o" -o "$tmp/noreturn"
@@ -1442,8 +1445,28 @@ printf 'module t.invalid_noreturn;\n_Noreturn void stop(void) { return; }\n' > "
 if "$ccx" --emit=obj "$tmp/invalid_noreturn.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q "_Noreturn function cannot return" "$tmp/error"
+grep -q "noreturn function cannot return" "$tmp/error"
 test ! -e "$tmp/rejected"
+
+reject_function_attribute()
+{
+    printf 'module t.invalid_noreturn;\n%s\n' "$1" > "$tmp/invalid_function_attribute.ccx"
+    single_reject "invalid_function_attribute.ccx:2:$2" "$tmp/invalid_function_attribute.ccx"
+}
+reject_function_attribute '#attr[noreturn] void stop(void) { return; }' '35: noreturn function cannot return'
+reject_function_attribute '#attr[noreturn] void stop(void) {}' '1: control reaches end of noreturn function'
+reject_function_attribute '#attr[] int value;' '1: #attr requires a function declaration: value'
+reject_function_attribute '#attr[noreturn(1)] void stop(void);' '15: noreturn attribute takes no arguments'
+reject_function_attribute '#attr[unknown] void stop(void);' '7: unknown function attribute: unknown'
+reject_function_attribute '#attr[noreturn, noreturn] extern "C" void stop(void); int main(void) { return 0; }' \
+    '17: duplicate function attribute: noreturn'
+reject_function_attribute '#attr[,noreturn] void stop(void);' '7: unknown function attribute: ,'
+reject_function_attribute '#attr[noreturn,,] void stop(void);' '16: unknown function attribute: ,'
+reject_function_attribute 'export #attr[noreturn] void stop(void);' '8: #attr must precede export'
+reject_function_attribute '#attr[noreturn]' '1: #attr requires a function declaration'
+reject_function_attribute 'void stop(#attr[noreturn] int status);' '11: expected identifier: #'
+reject_function_attribute '[[noreturn]] void stop(void);' '1: expected identifier: ['
+reject_function_attribute 'void stop [[noreturn]] (void);' '12: expected identifier: ['
 
 cat > "$tmp/trap.ir" <<'IR'
 ir 1
