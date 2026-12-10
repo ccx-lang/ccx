@@ -413,7 +413,8 @@ static void read_module(const Manifest *m, const types::Target *target, types::S
         if (!abi::strcmp(p->text, "#")) {
             types::Parser look = *p;
             abi::next(&look);
-            if (!abi::strcmp(look.text, "test") || !abi::strcmp(look.text, "mutate"))
+            if (!abi::strcmp(look.text, "test") || !abi::strcmp(look.text, "mutate") ||
+                !abi::strcmp(look.text, "attr"))
                 break;
             enabled = import_config(p, target);
         }
@@ -2177,7 +2178,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                            "extern \"C\" TestStream *fopen(const char *, const char *);\n"
                            "extern \"C\" unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
                            "extern \"C\" int fflush(TestStream *);\n"
-                           "extern \"C\" _Noreturn void exit(int);\n"
+                           "#attr[noreturn]\nextern \"C\" void exit(int);\n"
                            "static TestStream *channel;\n"
                            "static int open_channel(const char *path) {\n"
                            "  channel = fopen(path, \"wb\");\n"
@@ -2186,7 +2187,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                            "static int put(const unsigned char *bytes) {\n"
                            "  return fwrite(bytes, 1, 4, channel) == 4 && !fflush(channel);\n"
                            "}\n"
-                           "static _Noreturn void finish(int status) {\n"
+                           "#attr[noreturn]\nstatic void finish(int status) {\n"
                            "  exit(status);\n"
                            "}\n");
     } else {
@@ -2210,7 +2211,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                            "  } while (count == -4);\n"
                            "  return count == 4;\n"
                            "}\n"
-                           "static _Noreturn void finish(int status) {\n"
+                           "#attr[noreturn]\nstatic void finish(int status) {\n"
                            "  for (;;)\n"
                            "    __ccx_syscall6(status,0,0,0,0,0,nr_exit);\n"
                            "}\n");
