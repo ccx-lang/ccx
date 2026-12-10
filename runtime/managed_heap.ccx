@@ -1,0 +1,213 @@
+module runtime.managed_heap;
+
+export typedef unsigned long long Handle;
+export typedef unsigned long long Size;
+export typedef void *(*Resize)(void *memory, Size bytes);
+export typedef void (*Drop)(void *elements, Size count);
+export typedef enum { ALLOCATED, NO_MEMORY, INVALID_SIZE } Result;
+export typedef enum { RETAINED, UNAVAILABLE, REFERENCE_LIMIT } RetainResult;
+
+struct Slot {
+    void *payload;
+    Size count;
+    Size stride;
+    Drop drop;
+    unsigned generation;
+    unsigned strong;
+    unsigned next_free;
+};
+
+/* Zero-initialize the table and supply resize before use. Each table belongs to one thread.
+   The allocator returns storage aligned for any element, preserves old storage on failure,
+   and frees it when bytes is zero. Allocator callbacks do not call back into this table. */
+export struct Table {
+    struct Slot *slots;
+    Resize resize;
+    unsigned capacity;
+    unsigned used;
+    unsigned live;
+    unsigned free_head;
+};
+
+static Size size_limit(void)
+{
+    return sizeof(void *) == 4 ? (Size)~0u : ~(Size)0;
+}
+
+static int grow(struct Table *table)
+{
+    Size limit = size_limit() / sizeof(struct Slot);
+    unsigned max_slots = limit < ~0u ? (unsigned)limit : ~0u;
+    unsigned available = max_slots - table->capacity;
+    unsigned extra = table->capacity ? table->capacity : 8;
+    unsigned capacity;
+    struct Slot *slots;
+
+    if (!available)
+        return 0;
+    capacity = table->capacity + (extra < available ? extra : available);
+    slots = table->resize(table->slots, (Size)capacity * sizeof *slots);
+    if (!slots)
+        return 0;
+    table->slots = slots;
+    table->capacity = capacity;
+    return 1;
+}
+
+static struct Slot *lookup(const struct Table *table, Handle handle)
+{
+    unsigned id = (unsigned)handle;
+    struct Slot *slot;
+
+    if (!id || id > table->used)
+        return 0;
+    slot = &table->slots[id - 1];
+    if (!slot->payload || slot->generation != (unsigned)(handle >> 32))
+        return 0;
+    return slot;
+}
+
+export Result allocate(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
+{
+    unsigned char *payload;
+    unsigned id, generation;
+    struct Slot *slot;
+    Size size;
+
+    *out = 0;
+    if (!stride || count > size_limit() / stride)
+        return INVALID_SIZE;
+    if (!count)
+        return ALLOCATED;
+    if (!table->free_head && table->used == table->capacity && !grow(table))
+        return NO_MEMORY;
+
+    size = count * stride;
+    payload = table->resize(0, size);
+    if (!payload)
+        return NO_MEMORY;
+    for (Size i = 0; i < size; ++i)
+        payload[i] = 0;
+
+    if (table->free_head) {
+        id = table->free_head;
+        slot = &table->slots[id - 1];
+        table->free_head = slot->next_free;
+        generation = slot->generation;
+    } else {
+        id = ++table->used;
+        slot = &table->slots[id - 1];
+        generation = 1;
+    }
+    *slot = (struct Slot){payload, count, stride, drop, generation, 0, 0};
+    ++table->live;
+    *out = ((Handle)generation << 32) | id;
+    return ALLOCATED;
+}
+
+/* The compiler uses at() only while it holds the owning slot or a strong reference. */
+export void *at(const struct Table *table, Handle handle, Size index)
+{
+    struct Slot *slot = lookup(table, handle);
+
+    if (!slot || index >= slot->count)
+        return 0;
+    return (unsigned char *)slot->payload + index * slot->stride;
+}
+
+export Size length(const struct Table *table, Handle handle)
+{
+    struct Slot *slot = lookup(table, handle);
+    return slot ? slot->count : 0;
+}
+
+export int alive(const struct Table *table, Handle handle)
+{
+    return lookup(table, handle) != 0;
+}
+
+/* A weak observer keeps the handle value. It can acquire a strong reference only after share(). */
+export Handle share(struct Table *table, Handle *owner)
+{
+    Handle handle = *owner;
+    struct Slot *slot = lookup(table, handle);
+    if (!slot || slot->strong)
+        return 0;
+    slot->strong = 1;
+    *owner = 0;
+    return handle;
+}
+
+export RetainResult retain(struct Table *table, Handle handle)
+{
+    struct Slot *slot = lookup(table, handle);
+    if (!slot || !slot->strong)
+        return UNAVAILABLE;
+    if (slot->strong == ~0u)
+        return REFERENCE_LIMIT;
+    ++slot->strong;
+    return RETAINED;
+}
+
+static void destroy(struct Table *table, Handle handle, struct Slot *slot)
+{
+    unsigned id = (unsigned)handle;
+    void *payload = slot->payload;
+    Size count = slot->count;
+    Drop drop = slot->drop;
+
+    /* Drop may release other objects or grow the table. Invalidate first and reacquire by ID. */
+    slot->payload = 0;
+    if (drop)
+        drop(payload, count);
+    table->resize(payload, 0);
+    slot = &table->slots[id - 1];
+    if (slot->generation != ~0u) {
+        ++slot->generation;
+        slot->next_free = table->free_head;
+        table->free_head = id;
+    }
+    --table->live;
+}
+
+export int release_unique(struct Table *table, Handle *owner)
+{
+    Handle handle = *owner;
+    struct Slot *slot;
+
+    if (!handle)
+        return 1;
+    slot = lookup(table, handle);
+    if (!slot || slot->strong)
+        return 0;
+    *owner = 0;
+    destroy(table, handle, slot);
+    return 1;
+}
+
+export int release_shared(struct Table *table, Handle *owner)
+{
+    Handle handle = *owner;
+    struct Slot *slot;
+
+    if (!handle)
+        return 1;
+    slot = lookup(table, handle);
+    if (!slot || !slot->strong)
+        return 0;
+    *owner = 0;
+    if (!--slot->strong)
+        destroy(table, handle, slot);
+    return 1;
+}
+
+/* All owners must have been released. Handles are valid only in their original table lifetime. */
+export int dispose(struct Table *table)
+{
+    if (table->live)
+        return 0;
+    if (table->slots)
+        table->resize(table->slots, 0);
+    *table = (struct Table){0};
+    return 1;
+}
