@@ -1,5 +1,7 @@
 # CCX
 
+<img src="assets/ccx.svg" alt="CCX 标志" width="96" height="96" align="right">
+
 CCX 是一个可自举的编译器，编译 CCX 模块和文本 IR。CCX 语言沿用 C 的声明、类型、表达式和语句，加入模块、结构体方法和目标配置。CCX 不编译 C 源码，C 编译器生成的对象可与 CCX 产物链接。目标包定义指令编码、选指、ABI 和平台约定。CCX 按目标直接生成机器码或 WebAssembly，并用内置链接器生成可执行产物。
 
 | 输出平台 | 目标 |
