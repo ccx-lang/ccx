@@ -1461,6 +1461,14 @@ reject_function_attribute '_Noreturn extern "C" void stop(void); int main(void) 
     '1: _Noreturn was replaced by #attr[noreturn]'
 reject_function_attribute 'extern "C" _Noreturn void stop(void); int main(void) { return 0; }' \
     '12: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'int main(void) { int _Noreturn = 1; return _Noreturn; }' \
+    '22: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'struct S { int _Noreturn; }; int main(void) { return 0; }' \
+    '16: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'void f(int _Noreturn); int main(void) { return 0; }' \
+    '12: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'enum E { _Noreturn }; int main(void) { return 0; }' \
+    '10: _Noreturn was replaced by #attr[noreturn]'
 reject_function_attribute 'void stop(#attr[noreturn] int status);' '11: expected identifier: #'
 reject_function_attribute '[[noreturn]] void stop(void);' '1: expected identifier: ['
 reject_function_attribute 'void stop [[noreturn]] (void);' '12: expected identifier: ['

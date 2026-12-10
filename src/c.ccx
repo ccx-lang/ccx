@@ -4469,13 +4469,12 @@ static void external(Frontend *c)
     unsigned first_reference;
     FunctionAttributes attributes = function_attributes(c);
     const char *declaration_start;
-    const char *function_required = "#attr requires a function declaration";
     c->exporting = abi::take(c->p, "export");
     declaration_start = c->p->token_start;
     if (attributes != FUNCTION_ATTRIBUTES_NONE &&
         (!c->p->text[0] || is(c, "#") || is(c, "import") ||
          abi::static_assert_keyword(c->p->text) || impl_header(c)))
-        abi::fail(loc, function_required, 0);
+        abi::fail(loc, "#attr requires a function declaration", 0);
     if (c->test.source && c->exporting)
         abi::fail(loc, "test source cannot export declarations", 0);
     if (impl_header(c)) {
@@ -4531,7 +4530,7 @@ static void external(Frontend *c)
     base = base_type(c, 1);
     if (alias) {
         if (attributes != FUNCTION_ATTRIBUTES_NONE)
-            abi::fail(loc, function_required, 0);
+            abi::fail(loc, "#attr requires a function declaration", 0);
         typedef_names(c, base, 0, 1);
         return;
     }
@@ -4543,7 +4542,7 @@ static void external(Frontend *c)
             r->exported = 1;
         }
         if (attributes != FUNCTION_ATTRIBUTES_NONE)
-            abi::fail(loc, function_required, 0);
+            abi::fail(loc, "#attr requires a function declaration", 0);
         return;
     }
     first_reference = usage_mark(c);
@@ -4580,7 +4579,7 @@ static void external(Frontend *c)
             abi::fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
             if (attributes != FUNCTION_ATTRIBUTES_NONE)
-                abi::fail(loc, function_required, id_text);
+                abi::fail(loc, "#attr requires a function declaration", id_text);
             file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             while (abi::take(c->p, ",")) {
                 first_reference = usage_mark(c);
