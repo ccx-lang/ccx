@@ -268,7 +268,7 @@ version=$("$validator" --version)
 printf '%s\n' "$version"
 "$runner" --version
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
-"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -ffreestanding -fsyntax-only \
+"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
 for name in core optimized roundtrip boolean static_assertions flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in

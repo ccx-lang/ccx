@@ -71,14 +71,14 @@ static types::Digest *start(void)
 static void finish(const char *hex)
 {
     const unsigned char *raw = (const unsigned char *)&fenced;
-    types::size_t i = __builtin_offsetof(types::Digest, block) + sizeof fenced.state.block;
+    types::size_t i = offsetof(types::Digest, block) + sizeof fenced.state.block;
     abi::digest_finish(&fenced.state, fenced.output);
     assert(abi::strlen(hex) == 2 * types::DIGEST_SIZE);
-    for (; i < __builtin_offsetof(Fenced, output); ++i)
+    for (; i < offsetof(Fenced, output); ++i)
         assert(raw[i] == FENCE);
     for (i = 0; i < types::DIGEST_SIZE; ++i)
         assert(fenced.output[i] == hex_digit(hex[2 * i]) * 16 + hex_digit(hex[2 * i + 1]));
-    for (i = __builtin_offsetof(Fenced, output) + types::DIGEST_SIZE; i < sizeof fenced; ++i)
+    for (i = offsetof(Fenced, output) + types::DIGEST_SIZE; i < sizeof fenced; ++i)
         assert(raw[i] == FENCE);
 }
 

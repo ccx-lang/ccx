@@ -1,0 +1,1 @@
+- 语言 | 不兼容 | 用 `offsetof(type, member)` 查询成员的字节偏移。旧拼写 `__builtin_offsetof` 会报错，请改用 `offsetof`。已有名为 `offsetof` 或 `__builtin_offsetof` 的标识符需要改名。

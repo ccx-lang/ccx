@@ -200,6 +200,11 @@ extern "C" int alignof_keyword(const char *token)
     return !abi::strcmp(token, "alignof");
 }
 
+extern "C" int offsetof_keyword(const char *token)
+{
+    return !abi::strcmp(token, "offsetof");
+}
+
 extern "C" void module_identifier(Parser *p, char out[types::NAME_SIZE])
 {
     if (!abi::strcmp(p->text, "_Bool"))
@@ -210,8 +215,10 @@ extern "C" void module_identifier(Parser *p, char out[types::NAME_SIZE])
         abi::fail(p->loc, "_Alignof was replaced by alignof", 0);
     if (!abi::strcmp(p->text, "_Noreturn"))
         abi::fail(p->loc, "_Noreturn was replaced by #attr[noreturn]", 0);
+    if (!abi::strcmp(p->text, "__builtin_offsetof"))
+        abi::fail(p->loc, "__builtin_offsetof was replaced by offsetof", 0);
     if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE ||
-        static_assert_keyword(p->text) || alignof_keyword(p->text))
+        static_assert_keyword(p->text) || alignof_keyword(p->text) || offsetof_keyword(p->text))
         abi::fail(p->loc, "keyword cannot be used as an identifier", p->text);
     name(p, out);
 }
