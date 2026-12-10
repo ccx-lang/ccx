@@ -122,7 +122,7 @@ SHA256SUMS
 ccx-0.2.0-aarch64-linux-lp64/
   bin/ccx
   lib/ccx/targets/          全部 *.target、*.target.reloc 和 *.imports
-  share/doc/ccx/            README.md、LICENSE、CHANGELOG.md
+  share/doc/ccx/            README.md、LICENSE、CHANGELOG.md 和 assets/ccx.svg
   BUILDINFO
 ```
 
