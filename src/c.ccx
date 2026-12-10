@@ -355,8 +355,7 @@ static int type_token(Frontend *c, const types::Parser *p)
 {
     const char *token = p->text;
     types::BooleanKeyword boolean = abi::boolean_keyword(token);
-    if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) ||
-        !abi::strcmp(token, "_Bool") || !abi::strcmp(token, "void") ||
+    if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) || !abi::strcmp(token, "void") ||
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
     if (boolean == types::BOOL_KEYWORD_NONE && !abi::alignof_keyword(token) && identifier(token)) {
@@ -1073,7 +1072,7 @@ static CType base_type(Frontend *c, int file_scope)
     unsigned ref = 0, extent = 0;
     if (integer_specifier(p->text)) {
         base = integer_base(c, &qualified);
-    } else if (abi::take(p, "bool") || abi::take(p, "_Bool")) {
+    } else if (abi::take(p, "bool")) {
         base = C_BOOL;
     } else if (abi::take(p, "void")) {
         base = C_VOID;

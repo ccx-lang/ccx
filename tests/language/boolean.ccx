@@ -1,10 +1,11 @@
 module tests.boolean;
 static bool global_true = 128;
-static _Bool global_false;
+static bool global_false;
 static bool literal_values[] = {true, false};
-static const char spellings[] = "bool true false";
+/* bool true false _Bool text survives projection. */
+static const char spellings[] = "bool true false _Bool";
 
-static_assert(sizeof(bool) == sizeof(_Bool), "the two type spellings agree");
+static_assert(sizeof(bool) == 1, "bool occupies one byte");
 static_assert(sizeof(true) == 1 && sizeof false == 1, "the literals are boolean");
 static_assert(sizeof(+true) == sizeof(int), "unary plus promotes bool");
 static_assert((true << 5) + ~false == 31 && -true == -1, "integer constant promotions");
@@ -14,7 +15,7 @@ struct State {
     unsigned char guard;
 };
 
-static _Bool truth(unsigned long long v);
+static bool truth(unsigned long long v);
 static bool truth(unsigned long long v) { return v; }
 static bool pointer_truth(const void *p) { return p; }
 
@@ -22,12 +23,12 @@ int main(void)
 {
     struct State state = {{false, 256}, 42};
     bool b = 0x100000000ULL;
-    _Bool *legacy = &b;
+    bool *flag = &b;
     const void *pointer = &state;
 
     if (!b || !global_true || global_false || sizeof b != 1 || sizeof state != 3)
         return 1;
-    *legacy = (bool)false;
+    *flag = (bool)false;
     if (b || state.flags[0] || state.flags[1] != 1 || state.guard != 42)
         return 2;
     if (!truth(0x100000000ULL) || truth(0) || !pointer_truth(pointer) || pointer_truth(0))
