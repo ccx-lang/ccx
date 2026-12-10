@@ -245,10 +245,37 @@ jobs:
       - name: Install LLVM and verify Rosetta on Apple silicon
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
+          # Homebrew stopped building Intel macOS bottles in September 2026, so brew would build
+          # llvm@20 and its build tools from source and exceed the timeout. Intel runners use
+          # the last official x86-64 macOS package of LLVM 20 instead.
+          LLVM_X64: LLVM-20.1.7-macOS-X64
+          LLVM_X64_SHA256: ccf82ffe7e136ee49659cb57157856a7963d0950fac3d05aabba0db75bfba26f
         run: |
           uname -m
           xcodebuild -version
-          brew install llvm@20
+          if [ "$(uname -m)" = x86_64 ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/$LLVM_X64.tar.xz"
+            echo "$LLVM_X64_SHA256  $RUNNER_TEMP/llvm.tar.xz" | shasum -a 256 -c -
+            # The tests need the driver, its resource directory and llvm-readobj beside it.
+            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP" "$LLVM_X64/bin/clang" \
+              "$LLVM_X64/bin/clang-20" "$LLVM_X64/bin/llvm-readobj" "$LLVM_X64/lib/clang"
+            rm "$RUNNER_TEMP/llvm.tar.xz"
+            clang="$RUNNER_TEMP/$LLVM_X64/bin/clang"
+            # Homebrew's LLVM names the SDK in a configuration file. The release package has none.
+            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          else
+            brew install llvm@20
+            clang="$(brew --prefix llvm@20)/bin/clang"
+          fi
+          "$clang" --version
+          targets=$("$clang" --print-targets)
+          for name in aarch64 riscv64 wasm32 x86-64; do
+            printf '%s\n' "$targets" | grep -Eq "^ +$name " ||
+              { echo "::error::$clang has no $name backend"; exit 1; }
+          done
+          echo "CCX_TEST_CLANG=$clang" >> "$GITHUB_ENV"
+          echo "CCX_MACHO_CLANG=$clang" >> "$GITHUB_ENV"
           if [ "$(uname -m)" = arm64 ] && ! arch -x86_64 /usr/bin/true; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
@@ -264,8 +291,6 @@ jobs:
           CCX_NATIVE_SCOPE: ${{ matrix.native-scope }}
           CCX_REQUIRE_RUNNERS: ${{ matrix.require }}
         run: |
-          export CCX_TEST_CLANG="$(brew --prefix llvm@20)/bin/clang"
-          export CCX_MACHO_CLANG="$CCX_TEST_CLANG"
           # tests/native_test.sh of earlier commits rejects macOS targets before running any test.
           # Those commits test the target of the runner's architecture, as their own CI did.
           if [ -n "$CCX_NATIVE_TARGET" ]; then
