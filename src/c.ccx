@@ -10,7 +10,7 @@ enum { NESTING_LIMIT = 256 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
     C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG,
-    C_HEAP, C_WEAK_HEAP, C_SPAN
+    C_HEAP, C_WEAK_HEAP, C_SPAN, C_NULLPTR
 } CKind;
 typedef unsigned CType;
 enum { QUAL_CONST = 1, QUAL_VOLATILE = 2 };
@@ -58,11 +58,13 @@ typedef struct {
     types::Value value;
     int lvalue, coverage_form;
     unsigned borrow_root;
-    int through_pointer;
+    unsigned flags;
 } Expr;
 
 /* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
 enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4, HEAP_VIEW = 5 };
+/* Keep the integer constant restriction even when the value is known. */
+enum { EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2 };
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
 enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
@@ -170,7 +172,7 @@ typedef struct Frontend {
     unsigned type_count, record_count;
     Record records[C_RECORDS];
     char enums[C_RECORDS][types::NAME_SIZE];
-    unsigned enum_count, constant_depth, constant_skip, expression_depth, statement_depth;
+    unsigned enum_count, constant_depth, constant_skip, constant_initializer, expression_depth, statement_depth;
     Prototype prototypes[types::MAX_FUNCS];
     Prototype function_types[C_TYPES];
     unsigned function_type_count;
@@ -390,7 +392,7 @@ static int type_token(Frontend *c, const types::Parser *p)
     if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) || !abi::strcmp(token, "void") ||
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
-    if (boolean == types::BOOL_KEYWORD_NONE &&
+    if (boolean == types::BOOL_KEYWORD_NONE && !abi::nullptr_keyword(token) &&
         !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) &&
         !abi::unreachable_keyword(token) && abi::strcmp(token, "foreach") && identifier(token)) {
         types::Parser look = *p;
@@ -532,7 +534,7 @@ static types::Type lower_type(Frontend *c, CType type, source::Location loc)
     case C_SHORT: case C_USHORT: return types::I32;
     case C_LONG: case C_ULONG: return c->target->long_size == 4 ? types::I32 : types::I64;
     case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP: return types::I64;
-    case C_POINTER: case C_FUNCTION: return types::PTR;
+    case C_POINTER: case C_FUNCTION: case C_NULLPTR: return types::PTR;
     case C_VOID: return types::VOID;
     case C_RECORD: case C_ARRAY: abi::fail(loc, "aggregate parameter or return is not supported", 0);
     case C_SPAN: abi::fail(loc, "span has no scalar value", 0);
@@ -573,7 +575,7 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
     case C_LONG: case C_ULONG: *alignment = target->long_align; return target->long_size;
     case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP:
         *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
-    case C_POINTER: *alignment = target->ptr_align; return abi::target_pointer_size(target);
+    case C_POINTER: case C_NULLPTR: *alignment = target->ptr_align; return abi::target_pointer_size(target);
     case C_SPAN:
         *alignment = span_alignment(target);
         return rounded(span_length_offset(target) + 8, *alignment);
@@ -1309,6 +1311,12 @@ static Expr rvalue(CType type, types::Value value)
     return (Expr){type, value, 0, 0, 0, 0};
 }
 
+static Expr expression_flags(Expr e, unsigned flags)
+{
+    e.flags |= flags;
+    return e;
+}
+
 static Expr decay(Frontend *c, Expr e)
 {
     if (kind(c, e.type) == C_FUNCTION)
@@ -1405,7 +1413,7 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     if (c->types[parent.type].qualified)
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
     return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc),
-                  parent.lvalue, 0, parent.borrow_root, parent.through_pointer};
+                  parent.lvalue, 0, parent.borrow_root, parent.flags & EXPR_THROUGH_POINTER};
 }
 
 static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Location loc)
@@ -1437,8 +1445,24 @@ static int unsigned_type(Frontend *c, CType t)
 
 static int null_constant(Frontend *c, Expr e)
 {
-    return integer_type(c, e.type) && kind(c, e.type) != C_BOOL &&
-           !e.lvalue && !e.value.name[0] && !e.value.integer;
+    return kind(c, e.type) == C_NULLPTR ||
+           (integer_type(c, e.type) && kind(c, e.type) != C_BOOL &&
+            !(e.flags & EXPR_NOT_INTEGER_CONSTANT) && !e.lvalue && !e.value.name[0] && !e.value.integer);
+}
+
+/* Only the literal itself has the nullptr type, so the C11 projection's ((void *)0) stays a null
+   pointer constant. Conditional and comma expressions cannot produce it. */
+static void reject_nullptr_result(Frontend *c, CType type, source::Location loc)
+{
+    if (kind(c, type) == C_NULLPTR)
+        abi::fail(loc, "conditional or comma expression cannot produce nullptr; cast it to the target pointer type", 0);
+}
+
+/* Conditions, logical operands and bool destinations reject nullptr unless a (bool) cast is written. */
+static void reject_nullptr_truth(Frontend *c, CType type, source::Location loc)
+{
+    if (kind(c, type) == C_NULLPTR)
+        abi::fail(loc, "nullptr converts to bool only by an explicit cast", 0);
 }
 
 static CType common_pointer(Frontend *c, CType left, CType right, int relational, source::Location loc)
@@ -1475,6 +1499,8 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
         return load(c, expr, loc);
     if (kind(c, dest) == C_BOOL && heap_kind(kind(c, from)))
         return heap_condition(c, expr, loc);
+    if (kind(c, dest) == C_BOOL)
+        reject_nullptr_truth(c, from, loc);
     if (kind(c, dest) == C_BOOL && (integer_type(c, from) || kind(c, from) == C_POINTER)) {
         types::Value value = load(c, expr, loc);
         types::Operation *op = c->append(loc, types::COMPARE);
@@ -1719,6 +1745,7 @@ impl Frontend {
                 source::Location condition, source::Location condition_end)
     {
         test = decay(self, test);
+        reject_nullptr_truth(self, test.type, condition.line ? condition : loc);
         if (heap_kind(kind(self, test.type))) {
             CType boolean = scalar(self, C_BOOL);
             test = rvalue(boolean, convert(self, test, boolean, loc));
@@ -2037,7 +2064,7 @@ static CType span_element_type(Frontend *c, Expr source, source::Location loc)
     if (tag == C_SPAN || tag == C_HEAP)
         return c->types[source.type].ref;
     if (tag == C_ARRAY) {
-        if (source.through_pointer)
+        if (source.flags & EXPR_THROUGH_POINTER)
             abi::fail(loc, "span requires a stable array or heap owner", 0);
         int id = abi::ir_value(c->fn, source.value.name);
         CType element = array_element(c, source.type);
@@ -2184,6 +2211,15 @@ static Expr boolean_literal(Frontend *c, types::BooleanKeyword keyword)
     source::Location loc = c->p->loc;
     abi::next(c->p);
     return rvalue(scalar(c, C_BOOL), integer(loc, keyword == types::BOOL_KEYWORD_TRUE));
+}
+
+static Expr nullptr_literal(Frontend *c)
+{
+    source::Location loc = c->p->loc;
+    abi::next(c->p);
+    Expr e = rvalue(scalar(c, C_NULLPTR), integer(loc, 0));
+    e.flags = EXPR_NOT_INTEGER_CONSTANT;
+    return coverage_form(e, COVERAGE_ZERO);
 }
 
 enum {
@@ -2370,21 +2406,30 @@ static void enter_constant(Frontend *c, source::Location loc)
 }
 
 static Expr constant_conditional(Frontend *c);
+static CType comparison_type(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc);
+static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location loc);
 
 /* Convert booleans to zero or one. Other casts truncate, extend and apply integer promotions. */
 static Expr constant_cast(Frontend *c, CType dest, Expr value, source::Location loc)
 {
+    CKind to = kind(c, dest);
+    if (to == C_POINTER && kind(c, value.type) == C_NULLPTR)
+        return expression_flags(rvalue(dest, integer(loc, 0)), value.flags);
+    if (!integer_type(c, dest))
+        abi::fail(loc, "integer constant expression can only cast to an integer type", 0);
     types::uint64_t bits = constant_bits(c, value);
+    if (to == C_BOOL)
+        return expression_flags(constant_result(c, dest, bits != 0, loc), value.flags);
+    if (!integer_type(c, value.type))
+        abi::fail(loc, "integer constant cast requires an integer operand", 0);
     unsigned alignment, size = layout(c, dest, &alignment, loc);
-    if (kind(c, dest) == C_BOOL)
-        return constant_result(c, dest, bits != 0, loc);
     if (size < 8) {
         types::uint64_t sign = 1UL << (size * 8 - 1), mask = sign + (sign - 1);
         int negative = (bits & sign) != 0 &&
                        (character_type(c, dest) ? character_signed(c, dest) : !unsigned_type(c, dest));
         bits = negative ? bits | ~mask : bits & mask;
     }
-    return constant_result(c, promoted(c, dest, scalar(c, C_INT)), bits, loc);
+    return expression_flags(constant_result(c, promoted(c, dest, scalar(c, C_INT)), bits, loc), value.flags);
 }
 
 static Expr constant_unary(Frontend *c)
@@ -2396,7 +2441,7 @@ static Expr constant_unary(Frontend *c)
     enter_constant(c, loc);
     if (type_parenthesis(c)) {
         CType type = parenthesized_type(c, loc);
-        if (!integer_type(c, type))
+        if (!c->constant_initializer && !integer_type(c, type))
             abi::fail(loc, "integer constant expression can only cast to an integer type", 0);
         result = constant_cast(c, type, constant_unary(c), loc);
     } else if (abi::take(p, "(")) {
@@ -2407,8 +2452,14 @@ static Expr constant_unary(Frontend *c)
         types::uint64_t n;
         abi::next(p);
         result = constant_unary(c);
+        unsigned flags = result.flags;
+        if (op == '!')
+            reject_nullptr_truth(c, result.type, loc);
+        else if (!integer_type(c, result.type))
+            abi::fail(loc, "unary arithmetic requires an integer", 0);
         n = constant_bits(c, result);
-        result.type = promoted(c, result.type, scalar(c, C_INT));
+        if (op != '!')
+            result.type = promoted(c, result.type, scalar(c, C_INT));
         if (op == '-') {
             if (!unsigned_type(c, result.type) &&
                 result.value.integer == (lower_type(c, result.type, loc) == types::I32 ? (-2147483647 - 1) : (-9223372036854775807L - 1)))
@@ -2419,6 +2470,7 @@ static Expr constant_unary(Frontend *c)
         } else if (op == '!') {
             result = rvalue(scalar(c, C_INT), integer(loc, !n));
         }
+        result.flags |= flags;
     } else if (abi::take(p, "sizeof")) {
         result = size_of(c, loc);
     } else if (abi::alignof_keyword(p->text)) {
@@ -2427,6 +2479,10 @@ static Expr constant_unary(Frontend *c)
         result = offset_of(c, loc);
     } else if (abi::unreachable_keyword(p->text)) {
         abi::fail(loc, "unreachable() is not an integer constant expression", 0);
+    } else if (abi::nullptr_keyword(p->text)) {
+        if (!c->constant_initializer)
+            abi::fail(loc, "nullptr is not an integer constant expression", 0);
+        result = nullptr_literal(c);
     } else if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE) {
         result = boolean_literal(c, boolean);
     } else if (p->text[0] == '\'') {
@@ -2476,6 +2532,8 @@ static types::int64_t constant_signed_op(Frontend *c, char op, types::int64_t a,
 
 static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, source::Location loc)
 {
+    if (!integer_type(c, left.type) || !integer_type(c, right.type))
+        abi::fail(loc, "constant arithmetic requires integers", 0);
     CType t = promoted(c, left.type, op == '<' || op == '>' ? scalar(c, C_INT) : right.type);
     types::uint64_t a = constant_bits(c, left), b = constant_bits(c, right), value;
     int wide = lower_type(c, t, loc) == types::I64;
@@ -2513,6 +2571,13 @@ static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, sour
 
 static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op, source::Location loc)
 {
+    if (!integer_type(c, left.type) || !integer_type(c, right.type)) {
+        comparison_type(c, left, right, op, loc);
+        /* The constant evaluator's pointer expressions all have the null value. */
+        if (*op != '=' && *op != '!')
+            abi::fail(loc, "unsupported constant comparison operands", op);
+        return rvalue(scalar(c, C_INT), integer(loc, *op == '='));
+    }
     CType t = promoted(c, left.type, right.type);
     types::uint64_t a = constant_bits(c, left), b = constant_bits(c, right);
     int uns = unsigned_type(c, t);
@@ -2536,21 +2601,26 @@ static Expr constant_compare(Frontend *c, Expr left, Expr right, const char *op,
 
 static Expr constant_binary(Frontend *c, int minimum)
 {
+    source::Location start = c->p->loc;
     Expr e = constant_unary(c);
     types::Parser *p = c->p;
     int binding;
     while ((binding = precedence(p->text)) >= minimum) {
         source::Location loc = p->loc;
+        unsigned flags = e.flags;
         char op[3];
         Expr right;
         abi::strcpy(op, p->text);
         abi::next(p);
         if (binding <= PREC_LOGICAL_AND) {
+            source::Location right_start = p->loc;
+            reject_nullptr_truth(c, e.type, start);
             /* A false left operand decides &&, a true one decides ||, and the right is then skipped. */
             int decided = (constant_bits(c, e) != 0) == (binding == PREC_LOGICAL_OR);
             c->constant_skip += decided;
             right = constant_binary(c, binding + 1);
             c->constant_skip -= decided;
+            reject_nullptr_truth(c, right.type, right_start);
             e = rvalue(scalar(c, C_INT),
                        integer(loc, decided ? binding == PREC_LOGICAL_OR : constant_bits(c, right) != 0));
         } else {
@@ -2558,20 +2628,23 @@ static Expr constant_binary(Frontend *c, int minimum)
             e = binding == PREC_EQUALITY || binding == PREC_RELATIONAL ? constant_compare(c, e, right, op, loc)
                                                                        : constant_operation(c, e, right, *op, loc);
         }
+        e.flags |= flags | right.flags;
     }
     return e;
 }
 
-/* The arms convert to their common arithmetic type, and only the selected arm is evaluated. */
+/* The arms convert to a common type, and only the selected arm is evaluated. */
 static Expr constant_conditional(Frontend *c)
 {
     types::Parser *p = c->p;
+    source::Location start = p->loc;
     Expr test = constant_binary(c, PREC_LOGICAL_OR), yes, no;
     source::Location loc = p->loc;
     CType type;
     int truth;
     if (!abi::take(p, "?"))
         return test;
+    reject_nullptr_truth(c, test.type, start);
     enter_constant(c, loc);
     truth = constant_bits(c, test) != 0;
     c->constant_skip += !truth;
@@ -2582,21 +2655,28 @@ static Expr constant_conditional(Frontend *c)
     no = constant_conditional(c);
     c->constant_skip -= truth;
     c->constant_depth--;
-    type = promoted(c, yes.type, no.type);
-    if (!truth)
-        yes = no;
-    return constant_result(c, type, constant_bits(c, yes), loc);
+    type = conditional_type(c, yes, no, loc);
+    types::uint64_t bits = truth ? constant_bits(c, yes) : constant_bits(c, no);
+    return expression_flags(constant_result(c, type, bits, loc), test.flags | yes.flags | no.flags);
 }
 
-/* Every constant expression is evaluated in full, even an array bound inside a skipped sizeof. */
-static Expr constant_expression(Frontend *c)
+/* Start a fresh evaluation even for an array bound inside a skipped sizeof. */
+static Expr evaluate_constant(Frontend *c, unsigned initializer)
 {
     unsigned skip = c->constant_skip;
+    unsigned previous_initializer = c->constant_initializer;
     Expr e;
     c->constant_skip = 0;
+    c->constant_initializer = initializer;
     e = constant_conditional(c);
     c->constant_skip = skip;
+    c->constant_initializer = previous_initializer;
     return e;
+}
+
+static Expr constant_expression(Frontend *c)
+{
+    return evaluate_constant(c, 0);
 }
 
 static void static_assertion(Frontend *c)
@@ -2649,6 +2729,8 @@ static Expr primary(Frontend *c)
     }
     if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE)
         return boolean_literal(c, boolean);
+    if (abi::nullptr_keyword(p->text))
+        return nullptr_literal(c);
     if (identifier(p->text)) {
         char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
         const types::SourceModule *imported = read_name(c, p, id);
@@ -3038,9 +3120,11 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
                     abi::fail(loc, "weak heap must be promoted before accessing elements", 0);
                 base = heap_element(c, base, index, loc);
             } else {
-                int through_pointer = base.through_pointer || kind(c, base.type) != C_ARRAY;
+                unsigned flags = base.flags & EXPR_THROUGH_POINTER;
+                if (kind(c, base.type) != C_ARRAY)
+                    flags |= EXPR_THROUGH_POINTER;
                 address = pointer_arithmetic(c, base, index, 0, 1, loc);
-                base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0, through_pointer};
+                base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0, flags};
             }
             continue;
         }
@@ -3048,7 +3132,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
         if (arrow) {
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
-            base = (Expr){inner, load(c, base, loc), 1, 0, 0, 1};
+            base = (Expr){inner, load(c, base, loc), 1, 0, 0, EXPR_THROUGH_POINTER};
         } else {
             abi::expect(p, ".");
             if (base.lvalue == AGGREGATE_TEMPORARY && managed_record(c, base.type))
@@ -3149,6 +3233,10 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
         discard(c, source, loc);
         return rvalue(dest, integer(loc, 0));
     }
+    if (from == C_NULLPTR && to == C_BOOL)
+        return expression_flags(rvalue(dest, integer(loc, 0)), EXPR_NOT_INTEGER_CONSTANT);
+    if (from == C_NULLPTR && to == C_POINTER)
+        return rvalue(dest, convert(c, source, dest, loc));
     if (from == C_POINTER && to == C_POINTER)
         return rvalue(dest, load(c, source, loc));
     if (from == C_POINTER && integer_type(c, dest)) {
@@ -3171,7 +3259,7 @@ static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location
     }
     if (!integer_type(c, source.type) || !integer_type(c, dest))
         abi::fail(loc, "unsupported scalar cast", 0);
-    return rvalue(dest, convert(c, source, dest, loc));
+    return expression_flags(rvalue(dest, convert(c, source, dest, loc)), source.flags & EXPR_NOT_INTEGER_CONSTANT);
 }
 
 static Expr unary_expression(Frontend *c)
@@ -3209,10 +3297,11 @@ static Expr unary_expression(Frontend *c)
     if (abi::take(p, "*")) {
         Expr e = decay(c, unary(c));
         CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
-        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, 1};
+        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, EXPR_THROUGH_POINTER};
     }
     if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
+        reject_nullptr_truth(c, e.type, loc);
         if (heap_kind(kind(c, e.type)))
             e = rvalue(scalar(c, C_BOOL), heap_condition(c, e, loc));
         int form = (e.coverage_form & COVERAGE_LOGIC) | coverage_effect(c, e);
@@ -3241,8 +3330,10 @@ static Expr unary_expression(Frontend *c)
         int effects = coverage_effect(c, e);
         v = load(c, e, loc);
         e.type = promoted(c, e.type, scalar(c, C_INT));
-        if (symbol == '+')
-            return coverage_form(rvalue(e.type, v), effects);
+        if (symbol == '+') {
+            Expr result = expression_flags(rvalue(e.type, v), e.flags & EXPR_NOT_INTEGER_CONSTANT);
+            return coverage_form(result, effects);
+        }
         if (symbol == '~')
             e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "xor.i32" : "xor.i64",
                         e.type, v, integer(loc, -1), loc);
@@ -3331,27 +3422,36 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     return result;
 }
 
-static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
+static CType comparison_type(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
 {
     int equality = *symbol == '=' || *symbol == '!';
+    CKind a = kind(c, left.type), b = kind(c, right.type);
+    if (integer_type(c, left.type) && integer_type(c, right.type))
+        return promoted(c, left.type, right.type);
+    if (a == C_POINTER && b == C_POINTER)
+        return common_pointer(c, left.type, right.type, !equality, loc);
+    if (equality && a == C_POINTER && null_constant(c, right))
+        return left.type;
+    if (equality && b == C_POINTER && null_constant(c, left))
+        return right.type;
+    if (equality && null_constant(c, left) && null_constant(c, right))
+        return pointer(c, scalar(c, C_VOID));
+    if (equality && (a == C_POINTER || b == C_POINTER))
+        abi::fail(loc, "incompatible C types", 0);
+    abi::fail(loc, "unsupported comparison operand types", symbol);
+}
+
+static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
+{
     CType t;
     types::Value a, b;
     Expr answer;
     left = decay(c, left);
     right = decay(c, right);
-    if (integer_type(c, left.type) && integer_type(c, right.type))
-        t = promoted(c, left.type, right.type);
-    else if (kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER)
-        t = common_pointer(c, left.type, right.type, !equality, loc);
-    else if (equality && kind(c, left.type) == C_POINTER)
-        t = left.type;
-    else if (equality && kind(c, right.type) == C_POINTER)
-        t = right.type;
-    else
-        abi::fail(loc, "unsupported comparison operand types", symbol);
+    t = comparison_type(c, left, right, symbol, loc);
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
-    if (equality)
+    if (*symbol == '=' || *symbol == '!')
         return source_compute(c, types::COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
     if (!abi::strcmp(symbol, ">") || !abi::strcmp(symbol, "<=")) {
         types::Value saved = a;
@@ -3426,6 +3526,7 @@ static Expr binary_expr(Frontend *c, int minimum)
             c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL;
             c->enter_block(eval);
             right = decay(c, binary_operand(c, power + 1));
+            reject_nullptr_truth(c, right.type, right_start);
             if (heap_kind(kind(c, right.type))) {
                 CType boolean = scalar(c, C_BOOL);
                 right = rvalue(boolean, convert(c, right, boolean, loc));
@@ -3469,6 +3570,8 @@ static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location l
         return promoted(c, yes.type, no.type);
     if (a == C_VOID && b == C_VOID)
         return scalar(c, C_VOID);
+    if (a == C_NULLPTR)
+        reject_nullptr_result(c, no.type, loc);
     if (a == C_RECORD && qualification(c, yes.type, 0) == qualification(c, no.type, 0))
         return qualification(c, yes.type, 0);
     if (a == C_POINTER && b == C_POINTER)
@@ -3693,7 +3796,8 @@ static Expr assignment_expression(Frontend *c)
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
     c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_ASSIGNMENT;
-    return coverage_form(rvalue(lhs.type, v), COVERAGE_EFFECT);
+    Expr result = expression_flags(rvalue(lhs.type, v), EXPR_NOT_INTEGER_CONSTANT);
+    return coverage_form(result, COVERAGE_EFFECT);
 }
 
 /* Each assignment expression, including every argument and subexpression, is one level. */
@@ -3711,14 +3815,17 @@ static Expr expression(Frontend *c)
     Expr e = assignment(c);
     if (is(c, ",")) {
         int effects = 0;
+        source::Location last = c->p->loc;
         do {
             if (c->coverage && !coverage_truth(c, e, e.value))
                 effects = COVERAGE_EFFECT;
             source::Location loc = c->p->loc;
             abi::next(c->p);
             discard(c, e, loc);
+            last = c->p->loc;
             e = assignment(c);
         } while (is(c, ","));
+        reject_nullptr_result(c, e.type, last);
         if (managed_kind(kind(c, e.type)))
             abi::fail(c->p->loc, "managed object cannot be used in a comma expression", 0);
         e = decay(c, e);
@@ -3730,6 +3837,7 @@ static Expr expression(Frontend *c)
                 e.lvalue = AGGREGATE_VIEW;
         } else if (e.lvalue)
             e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
+        e.flags |= EXPR_NOT_INTEGER_CONSTANT;
         e.coverage_form = flags;
     }
     return e;
@@ -5042,7 +5150,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     types::int64_t addend = 0;
     int addressed;
 
-    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE ||
+    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || abi::nullptr_keyword(p->text) ||
         abi::alignof_keyword(p->text) || abi::offsetof_keyword(p->text) || abi::unreachable_keyword(p->text))
         return 0;
     addressed = abi::take(p, "&");
@@ -5161,11 +5269,19 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
     } else {
         if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
             unsigned align, size = layout(c, type, &align, loc);
-            Expr initializer = constant_expression(c);
+            CKind dest = kind(c, type);
+            Expr initializer = evaluate_constant(c, 1);
             types::uint64_t value = constant_bits(c, initializer);
-            if (kind(c, type) == C_POINTER && !null_constant(c, initializer))
-                abi::fail(loc, "static pointer initializer requires a null constant or symbol address", 0);
-            abi::put_le(bytes, kind(c, type) == C_BOOL ? value != 0 : value, size);
+            if (dest == C_POINTER) {
+                if (!null_constant(c, initializer) &&
+                    (kind(c, initializer.type) != C_POINTER || !pointer_assignable(c, type, initializer.type, loc)))
+                    abi::fail(loc, "static pointer initializer requires a null constant or symbol address", 0);
+            } else if (dest == C_BOOL) {
+                reject_nullptr_truth(c, initializer.type, loc);
+            } else if (!integer_type(c, initializer.type)) {
+                abi::fail(loc, "static integer initializer requires an integer", 0);
+            }
+            abi::put_le(bytes, dest == C_BOOL ? value != 0 : value, size);
         }
         if (braced) {
             abi::take(p, ",");

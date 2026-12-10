@@ -1104,6 +1104,124 @@ if [ -n "$clang" ]; then
 else
     skip_check clang 'no Clang for the C11 boolean projection; set CCX_TEST_CLANG'
 fi
+"$ccx" --emit=exe tests/language/nullptr.ccx -o "$tmp/nullptr"
+"$ccx" --emit=ir tests/language/nullptr.ccx -o "$tmp/nullptr.ir"
+grep -Fq 'load volatile ptr' "$tmp/nullptr.ir"
+
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.invalid %s/reject_nullptr.ccx\nentry tests.invalid\n' "$tmp" \
+    > "$tmp/reject_nullptr.build"
+reject_nullptr()
+{
+    printf 'module tests.invalid;\n%s\n' "$1" > "$tmp/reject_nullptr.ccx"
+    diagnostic="reject_nullptr.ccx:2:$2: $3"
+    single_reject "$diagnostic" "$tmp/reject_nullptr.ccx"
+    if "$ccx" build "$tmp/reject_nullptr.build" --emit=host-c -o "$tmp/reject_nullptr.c" 2>"$tmp/error"; then
+        printf 'host C projection unexpectedly accepted %s\n' "$1" >&2
+        exit 1
+    fi
+    grep -Fq "$diagnostic" "$tmp/error"
+    test ! -e "$tmp/reject_nullptr.c"
+}
+reject_nullptr 'int invalid = nullptr;' 1 'static integer initializer requires an integer'
+reject_nullptr 'int invalid = (int)nullptr;' 15 'integer constant cast requires an integer operand'
+reject_nullptr 'nullptr_t missing;' 1 'expected C type: nullptr_t'
+reject_nullptr 'int main(void) { return (int)nullptr; }' 25 'unsupported scalar cast'
+reject_nullptr 'int main(void) { return nullptr + 1; }' 33 'arithmetic requires integer operands'
+reject_nullptr 'static_assert(nullptr == nullptr);' 15 'nullptr is not an integer constant expression'
+reject_nullptr 'int nullptr;' 5 'keyword cannot be used as an identifier: nullptr'
+reject_nullptr 'int main(void) { return nullptr < nullptr; }' 33 'unsupported comparison operand types'
+reject_nullptr 'int main(void) { return 1 ? nullptr : 0; }' 27 'unsupported conditional operands'
+# Only an explicit (bool) cast turns nullptr into a truth value.
+nullptr_truth='nullptr converts to bool only by an explicit cast'
+reject_nullptr 'int main(void) { if (nullptr) return 1; return 0; }' 22 "$nullptr_truth"
+reject_nullptr 'int main(void) { return 1 && nullptr; }' 30 "$nullptr_truth"
+reject_nullptr 'int main(void) { return !nullptr; }' 25 "$nullptr_truth"
+reject_nullptr 'int main(void) { bool empty = nullptr; return empty ? 1 : 0; }' 23 "$nullptr_truth"
+reject_nullptr 'bool empty = nullptr;' 1 "$nullptr_truth"
+reject_nullptr 'int invalid = !nullptr;' 15 "$nullptr_truth"
+reject_nullptr 'int invalid = nullptr ? 1 : 2;' 15 "$nullptr_truth"
+reject_nullptr 'int invalid = 1 || nullptr;' 20 "$nullptr_truth"
+# Only the literal has the nullptr type, so the C11 projection keeps a null pointer constant.
+nullptr_result='conditional or comma expression cannot produce nullptr; cast it to the target pointer type'
+reject_nullptr 'int main(void) { int (*cb)(void) = 1 ? nullptr : nullptr; return cb == nullptr; }' 38 "$nullptr_result"
+reject_nullptr 'int main(void) { int *p = (0, nullptr); return p == nullptr; }' 31 "$nullptr_result"
+reject_nullptr 'int *invalid = 1 ? nullptr : nullptr;' 18 "$nullptr_result"
+# C does not treat an integer computed from nullptr as a null pointer constant.
+reject_nullptr 'int main(void) { int *p = (int)(bool)nullptr; return p == nullptr; }' 22 'incompatible C types'
+reject_nullptr 'int main(void) { int a = 0; int *p = &a; return p != (int)(bool)nullptr; }' 51 'incompatible C types'
+reject_nullptr 'int *invalid = (int)(bool)nullptr; int main(void) { return invalid == nullptr; }' 1 'static pointer initializer requires a null constant or symbol address'
+reject_nullptr 'int *invalid = nullptr != nullptr; int main(void) { return invalid == nullptr; }' 1 'static pointer initializer requires a null constant or symbol address'
+# Check each folded operand before comparing pointers or selecting a common type for ?:.
+reject_nullptr 'int invalid = (int *)nullptr == (int)(bool)nullptr; int main(void) { return invalid; }' 30 'incompatible C types'
+reject_nullptr 'int invalid = (int *)nullptr == (0 && (bool)nullptr); int main(void) { return invalid; }' 30 'incompatible C types'
+reject_nullptr 'int invalid = (int *)nullptr == (1 ? 0 : (int)(bool)nullptr); int main(void) { return invalid; }' 30 'incompatible C types'
+reject_nullptr 'int *invalid = 1 ? (int)(bool)nullptr : (int *)nullptr; int main(void) { return invalid == nullptr; }' 18 'unsupported conditional operands'
+reject_nullptr 'int *invalid = 1 ? (int *)nullptr : (nullptr != nullptr); int main(void) { return invalid == nullptr; }' 18 'unsupported conditional operands'
+# Comma and assignment expressions cannot supply an implicit integer zero conversion.
+reject_nullptr 'int main(void) { int *p = (nullptr, 0); return p == nullptr; }' 22 'incompatible C types'
+reject_nullptr 'int main(void) { int *p = +(int)((void)0, 0); return p == nullptr; }' 22 'incompatible C types'
+reject_nullptr 'int main(void) { int *p = +(bool)nullptr; return p == nullptr; }' 22 'incompatible C types'
+reject_nullptr 'int main(void) { bool b = false; int *p = (int)(b = (bool)nullptr); return p == nullptr; }' 38 'incompatible C types'
+reject_nullptr 'int main(void) { int n = 1; int *p = (n = 0); return p == nullptr; }' 33 'incompatible C types'
+
+cat > "$tmp/nullptr_expression.ccx" <<'SOURCE'
+module tests.nullptr_expression;
+static bool zero = (bool)nullptr;
+int main(void)
+{
+    nullptr;
+    bool empty = (bool)nullptr;
+    if ((bool)nullptr)
+        return 1;
+    return empty || zero || nullptr != 0 ? 2 : 42;
+}
+SOURCE
+"$ccx" --emit=exe "$tmp/nullptr_expression.ccx" -o "$tmp/nullptr_expression"
+
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.nullptr_fixture tests/language/nullptr.ccx\nentry tests.nullptr_fixture\n' \
+    > "$tmp/nullptr.build"
+"$ccx" build "$tmp/nullptr.build" --emit=host-c -o "$tmp/nullptr.c"
+grep -Fxq 'typedef int nullptr_t;' "$tmp/nullptr.c"
+grep -Fq 'return ((void *)0);' "$tmp/nullptr.c"
+grep -Fxq '/* nullptr and nullptr_t text survives projection. */' "$tmp/nullptr.c"
+grep -Fq '"nullptr and nullptr_t"' "$tmp/nullptr.c"
+if [ -n "$clang" ]; then
+    "$clang" -std=c11 -pedantic-errors -Werror "$tmp/nullptr.c" -o "$tmp/nullptr_host"
+    status=0
+    "$tmp/nullptr_host" || status=$?
+    test "$status" = 42
+fi
+
+cat > "$tmp/nullptr_provider.ccx" <<'SOURCE'
+module tests.nullptr_provider;
+export int *result(void) { return nullptr; }
+SOURCE
+cat > "$tmp/nullptr_client.ccx" <<'SOURCE'
+module tests.nullptr_client;
+import tests.nullptr_provider as provider;
+int main(void) { int *value = provider::result(); return value == nullptr ? 42 : 1; }
+SOURCE
+cat > "$tmp/nullptr_cache.build" <<MANIFEST
+target targets/riscv64-linux-lp64.target
+module tests.nullptr_provider $tmp/nullptr_provider.ccx
+module tests.nullptr_client $tmp/nullptr_client.ccx
+entry tests.nullptr_client
+MANIFEST
+"$ccx" build "$tmp/nullptr_cache.build" --cache-dir="$tmp/nullptr_cache" -o "$tmp/nullptr_cold"
+"$ccx" build "$tmp/nullptr_cache.build" --cache-dir="$tmp/nullptr_cache" --stats="$tmp/nullptr_warm.stats" -o "$tmp/nullptr_warm"
+grep -Fxq 'reused 2' "$tmp/nullptr_warm.stats"
+cmp "$tmp/nullptr_cold" "$tmp/nullptr_warm"
+# The cached client still expects an object pointer.
+cat > "$tmp/nullptr_provider.ccx" <<'SOURCE'
+module tests.nullptr_provider;
+export bool result(void) { return false; }
+SOURCE
+if "$ccx" build "$tmp/nullptr_cache.build" --cache-dir="$tmp/nullptr_cache" -o "$tmp/rejected" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'incompatible C types' "$tmp/error"
+test ! -e "$tmp/rejected"
+
 "$ccx" --emit=ir tests/language/integer_widths.ccx -o "$tmp/integer_widths.ir"
 "$ccx" --emit=exe "$tmp/integer_widths.ir" -o "$tmp/integer_widths"
 grep -q 'load i16s' "$tmp/integer_widths.ir"
@@ -1719,6 +1837,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe tests/language/members.ccx -o "$tmp/${arch}_members"
     "$ccx" --target="$profile" --emit=exe tests/language/bitwise.ccx -o "$tmp/${arch}_bitwise"
     "$ccx" --target="$profile" --emit=exe tests/language/boolean.ccx -o "$tmp/${arch}_boolean"
+    "$ccx" --target="$profile" --emit=exe tests/language/nullptr.ccx -o "$tmp/${arch}_nullptr"
     "$ccx" --target="$profile" --emit=exe tests/language/static_assertions.ccx -o "$tmp/${arch}_static_assertions"
     "$ccx" --target="$profile" --emit=exe tests/language/integer_widths.ccx -o "$tmp/${arch}_integer_widths"
     "$ccx" --target="$profile" --emit=exe tests/language/layout_c11.ccx -o "$tmp/${arch}_layout_c11"
@@ -1910,6 +2029,9 @@ if find_linux_runner riscv64; then
     run_target "$tmp/constant_expressions_from_ir"
     run_target "$tmp/bitwise"
     run_target "$tmp/boolean"
+    run_target "$tmp/nullptr"
+    run_target "$tmp/nullptr_expression"
+    run_target "$tmp/nullptr_warm"
     run_target "$tmp/static_assertions"
     run_target "$tmp/integer_widths"
     run_target "$tmp/layout_c11"
@@ -1961,7 +2083,7 @@ for machine in aarch64 x86_64; do
         runner=$linux_runner
         run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
         run_managed_heap "$native_profile"
-        for fixture in ir_operations members members_from_ir bitwise boolean static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
+        for fixture in ir_operations members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then
@@ -1979,7 +2101,7 @@ for machine in arm64 x86_64; do
         arm64) profile=aarch64-macos-lp64; trap_signal=SIGTRAP ;;
         x86_64) profile=x86-64-macos-lp64; trap_signal=SIGILL ;;
     esac
-    for fixture in string_initializers constant_expressions boolean static_assertions; do
+    for fixture in string_initializers constant_expressions boolean nullptr static_assertions; do
         "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
@@ -1990,7 +2112,7 @@ for machine in arm64 x86_64; do
         if [ -n "$clang" ]; then
             CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_macos.sh "$ccx" "$profile"
         fi
-        for fixture in string_initializers constant_expressions boolean static_assertions; do
+        for fixture in string_initializers constant_expressions boolean nullptr static_assertions; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
             test "$status" = 42

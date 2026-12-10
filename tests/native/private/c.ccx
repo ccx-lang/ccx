@@ -26,3 +26,28 @@ void recognizes_function_attribute_prefixes(void)
 
     abi::host_resize(frontend, 0);
 }
+
+#test
+#mutate[null_constant, branch, comparison, bitwise, return]
+void classifies_null_pointer_constants(void)
+{
+    source::Location loc = {"nullptr.ccx", 1, 1};
+    Frontend *frontend = abi::host_resize(0, sizeof *frontend);
+    frontend->type_count = 0;
+    CType int_type = scalar(frontend, C_INT);
+    Expr zero = rvalue(int_type, integer(loc, 0));
+    Expr literal = rvalue(scalar(frontend, C_NULLPTR), integer(loc, 0));
+    literal.flags = EXPR_NOT_INTEGER_CONSTANT;
+
+    assert(null_constant(frontend, literal));
+    assert(null_constant(frontend, zero));
+    assert(!null_constant(frontend, expression_flags(zero, EXPR_NOT_INTEGER_CONSTANT)));
+    assert(null_constant(frontend, expression_flags(zero, EXPR_THROUGH_POINTER)));
+    assert(!null_constant(frontend, rvalue(scalar(frontend, C_BOOL), integer(loc, 0))));
+    assert(!null_constant(frontend, rvalue(pointer(frontend, int_type), integer(loc, 0))));
+    assert(!null_constant(frontend, rvalue(int_type, integer(loc, 1))));
+    assert(!null_constant(frontend, rvalue(int_type, named_value(loc, "v0"))));
+    zero.lvalue = LVALUE;
+    assert(!null_constant(frontend, zero));
+    abi::host_resize(frontend, 0);
+}
