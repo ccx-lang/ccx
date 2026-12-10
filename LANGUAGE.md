@@ -220,7 +220,7 @@ parameter          = type-specifiers [ declarator ] ;
 
 ## 函数与结构体方法
 
-普通函数使用 C 风格的原型与定义。参数列表写 `(void)` 或 `()` 均表示零个参数；有参数的定义须给出参数名。调用依据原型检查参数个数与类型。函数指针使用对应的原型间接调用。文件作用域可用 `_Noreturn` 声明不返回的函数。可执行入口使用 `int main(void)` 或 `int main(int argc, char **argv)`。
+普通函数使用 C 风格的原型与定义。参数列表写 `(void)` 或 `()` 均表示零个参数；有参数的定义须给出参数名。调用依据原型检查参数个数与类型。函数指针使用对应的原型间接调用。文件作用域可在完整的函数声明或定义之前写 `#attr[noreturn]`。带该属性的函数在可达路径上执行 `return` 或到达函数体末尾时报错。属性列表以逗号分隔，未知属性报错。宿主 C 输出将 `#attr[noreturn]` 转换为 C11 的 `_Noreturn`。宿主种子迁移期间，模块也接受旧的 `_Noreturn` 声明。可执行入口使用 `int main(void)` 或 `int main(int argc, char **argv)`。
 
 ### `impl` 块
 

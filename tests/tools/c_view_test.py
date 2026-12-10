@@ -25,7 +25,7 @@ class CViewTest(unittest.TestCase):
     def test_rejects_module_syntax(self):
         for line in ("import target.layout as layout;", "export int x;",
                      "impl Box { int get(void) { return 0; } }", "#config[target.os == \"linux\"]",
-                     "#test", "#mutate[compare]", "int x = layout::CHAR_BIT;"):
+                     "#test", "#mutate[compare]", "#attr[noreturn]", "int x = layout::CHAR_BIT;"):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "^line 3: "):
                 c_view(f"module tests.view;\n\n{line}\n")
 

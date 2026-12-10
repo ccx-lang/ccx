@@ -3666,7 +3666,7 @@ static void statement_body(Frontend *c)
         if (c->block < 0)
             return;
         if (c->fn->no_return)
-            abi::fail(loc, "_Noreturn function cannot return", c->fn->name);
+            abi::fail(loc, "noreturn function cannot return", c->fn->name);
         op = c->append(loc, types::RET);
         op->source_operation = types::SOURCE_EXPLICIT;
         op->args[0] = v;
@@ -3837,7 +3837,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
             c->append(loc, types::UNREACHABLE);
         } else {
             if (f->no_return)
-                abi::fail(loc, "control reaches end of _Noreturn function", f->name);
+                abi::fail(loc, "control reaches end of noreturn function", f->name);
             if (f->result != types::VOID && abi::strcmp(f->name, "main"))
                 abi::fail(loc, "control reaches end of non-void function", f->name);
             c->append(loc, types::RET)->args[0] = integer(loc, 0);
@@ -4418,6 +4418,45 @@ static void test_definition(Frontend *c)
     definition(c, id, &decl, usage_definition(c, test->symbol, types::DEF_FUNCTION, first_reference, loc), loc);
 }
 
+typedef enum {
+    FUNCTION_ATTRIBUTES_NONE, FUNCTION_ATTRIBUTES_EMPTY, FUNCTION_ATTRIBUTES_NORETURN
+} FunctionAttributes;
+
+/* Leave comments and line breaks between the discarded tokens in the host view. */
+static void attribute_token(Frontend *c, const char *token)
+{
+    types::Parser *p = c->p;
+    const char *start = p->token_start;
+    const char *end = start + p->token_size;
+    abi::expect(p, token);
+    if (c->host_c)
+        host_edit(c, start, end);
+}
+
+static FunctionAttributes function_attributes(Frontend *c)
+{
+    types::Parser look = *c->p;
+    FunctionAttributes attributes = FUNCTION_ATTRIBUTES_EMPTY;
+    if (!abi::take(&look, "#") || abi::strcmp(look.text, "attr"))
+        return FUNCTION_ATTRIBUTES_NONE;
+    attribute_token(c, "#");
+    attribute_token(c, "attr");
+    attribute_token(c, "[");
+    while (!is(c, "]")) {
+        if (!is(c, "noreturn"))
+            abi::fail(c->p->loc, "unknown function attribute", c->p->text);
+        attribute_token(c, "noreturn");
+        if (is(c, "("))
+            abi::fail(c->p->loc, "noreturn attribute takes no arguments", 0);
+        attributes = FUNCTION_ATTRIBUTES_NORETURN;
+        if (is(c, "]"))
+            break;
+        attribute_token(c, ",");
+    }
+    attribute_token(c, "]");
+    return attributes;
+}
+
 static void external(Frontend *c)
 {
     Declarator decl;
@@ -4426,7 +4465,16 @@ static void external(Frontend *c)
     int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
     CType base, type;
     unsigned first_reference;
+    FunctionAttributes attributes = function_attributes(c);
+    const char *declaration_start;
+    const char *function_required = attributes == FUNCTION_ATTRIBUTES_NONE ?
+                                    "_Noreturn requires a function declaration" :
+                                    "#attr requires a function declaration";
     c->exporting = abi::take(c->p, "export");
+    declaration_start = c->p->token_start;
+    if (attributes != FUNCTION_ATTRIBUTES_NONE &&
+        (is(c, "#") || is(c, "import") || abi::static_assert_keyword(c->p->text) || impl_header(c)))
+        abi::fail(loc, function_required, 0);
     if (c->test.source && c->exporting)
         abi::fail(loc, "test source cannot export declarations", 0);
     if (impl_header(c)) {
@@ -4438,6 +4486,8 @@ static void external(Frontend *c)
     if (is(c, "#")) {
         types::Parser look = *c->p;
         abi::next(&look);
+        if (!abi::strcmp(look.text, "attr"))
+            abi::fail(loc, "#attr must precede a function declaration", 0);
         if (!c->exporting) {
             int test = !abi::strcmp(look.text, "test");
             if (test || !abi::strcmp(look.text, "mutate")) {
@@ -4481,8 +4531,8 @@ static void external(Frontend *c)
         abi::fail(loc, "conflicting storage classes", 0);
     base = base_type(c, 1);
     if (alias) {
-        if (no_return)
-            abi::fail(loc, "_Noreturn requires a function declaration", 0);
+        if (no_return || attributes != FUNCTION_ATTRIBUTES_NONE)
+            abi::fail(loc, function_required, 0);
         typedef_names(c, base, 0, 1);
         return;
     }
@@ -4493,8 +4543,8 @@ static void external(Frontend *c)
                 abi::fail(loc, "expected a named structure owned by the exporting module", r->name);
             r->exported = 1;
         }
-        if (no_return)
-            abi::fail(loc, "_Noreturn requires a function declaration", 0);
+        if (no_return || attributes != FUNCTION_ATTRIBUTES_NONE)
+            abi::fail(loc, function_required, 0);
         return;
     }
     first_reference = usage_mark(c);
@@ -4530,8 +4580,8 @@ static void external(Frontend *c)
         if (!abi::strncmp(id_text, "__ccx_m_", 8))
             abi::fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
-            if (no_return)
-                abi::fail(loc, "_Noreturn requires a function declaration", id_text);
+            if (no_return || attributes != FUNCTION_ATTRIBUTES_NONE)
+                abi::fail(loc, function_required, id_text);
             file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             while (abi::take(c->p, ",")) {
                 first_reference = usage_mark(c);
@@ -4568,14 +4618,19 @@ static void external(Frontend *c)
     c->module->functions[id].internal = internal;
     if (c->exporting && !c_abi)
         c->function_exports[id] = c->unit;
+    if (attributes == FUNCTION_ATTRIBUTES_NORETURN) {
+        if (c->host_c && !no_return)
+            abi::strcpy(host_edit(c, declaration_start, declaration_start)->text, "_Noreturn ");
+        no_return = 1;
+    }
     if (no_return) {
         types::Function *f = &c->module->functions[id];
         unsigned i;
         if (c->cached_returns[id])
-            abi::fail(loc, "_Noreturn function cannot return", f->name);
+            abi::fail(loc, "noreturn function cannot return", f->name);
         for (i = 0; i < f->operations; ++i)
             if (f->op[i].kind == types::RET)
-                abi::fail(loc, "_Noreturn function cannot return", f->name);
+                abi::fail(loc, "noreturn function cannot return", f->name);
         if (c_abi)
             foreign_name(c, c->unit, id_text)->explicit_no_return = 1;
         f->no_return = 1;
@@ -5151,10 +5206,10 @@ impl InterfaceReader {
             abi::fail(self->loc, "duplicate C function definition", name);
         if (flags & SNAPSHOT_NORETURN) {
             if (c->cached_returns[id])
-                abi::fail(self->loc, "_Noreturn function cannot return", name);
+                abi::fail(self->loc, "noreturn function cannot return", name);
             for (i = 0; i < f->operations; ++i)
                 if (f->op[i].kind == types::RET)
-                    abi::fail(self->loc, "_Noreturn function cannot return", name);
+                    abi::fail(self->loc, "noreturn function cannot return", name);
             f->no_return = 1;
         }
         if (flags & SNAPSHOT_DEFINITION) {

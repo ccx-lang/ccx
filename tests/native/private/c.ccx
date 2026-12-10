@@ -1,0 +1,28 @@
+module ccx.c;
+
+#test
+#mutate[function_attributes, return]
+void recognizes_function_attribute_prefixes(void)
+{
+    types::Parser p;
+    types::CSource attributed = {"#attr[noreturn,]\nvoid"};
+    types::CSource empty = {"#attr[]\nvoid"};
+    types::CSource directive = {"#test\nvoid"};
+    Frontend *frontend = abi::host_resize(0, sizeof *frontend);
+    frontend->p = &p;
+    frontend->host_c = 0;
+
+    abi::c_parser_init(&p, "attributed.ccx", &attributed);
+    assert(function_attributes(frontend) == FUNCTION_ATTRIBUTES_NORETURN);
+    assert(!abi::strcmp(p.text, "void"));
+
+    abi::c_parser_init(&p, "empty.ccx", &empty);
+    assert(function_attributes(frontend) == FUNCTION_ATTRIBUTES_EMPTY);
+    assert(!abi::strcmp(p.text, "void"));
+
+    abi::c_parser_init(&p, "directive.ccx", &directive);
+    assert(function_attributes(frontend) == FUNCTION_ATTRIBUTES_NONE);
+    assert(!abi::strcmp(p.text, "#"));
+
+    abi::host_resize(frontend, 0);
+}

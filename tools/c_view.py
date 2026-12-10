@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 DECLARATION = re.compile(r"module [A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*;", re.ASCII)
-MODULE_ONLY = re.compile(r'^[ \t]*(?:import|export|impl)\b|^[ \t]*#(?:config|test|mutate)\b|::', re.M)
+MODULE_ONLY = re.compile(r'^[ \t]*(?:import|export|impl)\b|^[ \t]*#(?:config|test|mutate|attr)\b|::', re.M)
 COMMENT_OR_LITERAL = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", re.S)
 C_LINKAGE = re.compile(r'\bextern\b\s*("C")')
 
