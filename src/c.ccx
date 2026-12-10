@@ -359,7 +359,7 @@ static int type_token(Frontend *c, const types::Parser *p)
         !abi::strcmp(token, "_Bool") || !abi::strcmp(token, "void") ||
         qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
         return 1;
-    if (boolean == types::BOOL_KEYWORD_NONE && identifier(token)) {
+    if (boolean == types::BOOL_KEYWORD_NONE && !abi::alignof_keyword(token) && identifier(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -1917,8 +1917,10 @@ static Expr size_of(Frontend *c, source::Location loc)
 
 static Expr alignment_of(Frontend *c, source::Location loc)
 {
-    CType type = parenthesized_type(c, loc);
+    CType type;
     unsigned alignment;
+    abi::next(c->p);
+    type = parenthesized_type(c, loc);
     layout(c, type, &alignment, loc);
     return rvalue(size_type(c, 1), integer(loc, alignment));
 }
@@ -2034,7 +2036,7 @@ static Expr constant_unary(Frontend *c)
         }
     } else if (abi::take(p, "sizeof")) {
         result = size_of(c, loc);
-    } else if (abi::take(p, "_Alignof")) {
+    } else if (abi::alignof_keyword(p->text)) {
         result = alignment_of(c, loc);
     } else if (abi::take(p, "__builtin_offsetof")) {
         result = offset_of(c, loc);
@@ -2505,7 +2507,7 @@ static Expr unary_expression(Frontend *c)
     const char *start = p->token_start;
     if (abi::take(p, "sizeof"))
         return size_of(c, loc);
-    if (abi::take(p, "_Alignof"))
+    if (abi::alignof_keyword(p->text))
         return alignment_of(c, loc);
     if (type_parenthesis(c)) {
         CType t = parenthesized_type(c, loc);
@@ -3863,7 +3865,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
     types::int64_t addend = 0;
     int addressed;
 
-    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE)
+    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || abi::alignof_keyword(p->text))
         return 0;
     addressed = abi::take(p, "&");
     if (!addressed && is(c, "\"")) {

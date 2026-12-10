@@ -205,7 +205,8 @@ expect_text "PASS tests.lexer::rejects_unterminated_comment"
 expect_text "PASS tests.lexer::selects_integer_literals_for_target_long_size"
 expect_text "PASS tests.lexer::classifies_c23_boolean_keywords"
 expect_text "PASS tests.lexer::recognizes_static_assert_keyword"
-expect_text "Result: 6 passed, 0 failed, 0 errors"
+expect_text "PASS tests.lexer::recognizes_alignof_keyword"
+expect_text "Result: 7 passed, 0 failed, 0 errors"
 run_tests tests/native/lexer.build --mutate --min-mutation-score=100
 result=$(run_tests tests/native/bytes.build --mutate --min-mutation-score=75)
 case "$result" in

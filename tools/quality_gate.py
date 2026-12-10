@@ -164,7 +164,7 @@ def record_layouts(clang, objcopy, compilers, report, env):
         profile = target.stem
         target_option = f"--target-file={target}"
         reference = directory / f"{profile}-clang.o"
-        command([clang, f"--target={triple}", *flags, "-std=c11", "-Wall", "-Wextra", "-Werror",
+        command([clang, f"--target={triple}", *flags, "-std=c2x", "-Wall", "-Wextra", "-Werror",
                  "-ffreestanding", "-fno-data-sections", "-c", c_source, "-o", reference], log)
         expected = read_values(reference, section)
         for name, compiler in compilers:

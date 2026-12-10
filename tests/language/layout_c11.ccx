@@ -9,8 +9,9 @@ struct Outer {
 
 static_assert(__builtin_offsetof(struct Outer, items[2].leaf) == 6, "nested member offset");
 static_assert(__builtin_offsetof(struct Outer, last) == 8, "long member offset");
-static_assert(_Alignof(struct Outer) == 8, "structure alignment");
-static_assert(_Alignof(char[3]) < _Alignof(short), "array alignment");
+static_assert(alignof(struct Outer) == 8, "structure alignment");
+static_assert((alignof(char[3])) < alignof(short), "array alignment");
+static_assert(sizeof(alignof(long)) == sizeof(sizeof(long)), "alignment result width");
 
 static _Noreturn void stop(void)
 {
@@ -22,6 +23,6 @@ int main(void)
     int value = 28;
     static_assert(sizeof(struct Outer) == 16, "structure size");
     if (value)
-        return value + __builtin_offsetof(struct Outer, items[2].leaf) + _Alignof(long);
+        return value + __builtin_offsetof(struct Outer, items[2].leaf) + (alignof(long));
     stop();
 }

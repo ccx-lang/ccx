@@ -1079,6 +1079,22 @@ fi
 grep -q 'load i16s' "$tmp/integer_widths.ir"
 grep -q 'load i16u' "$tmp/integer_widths.ir"
 "$ccx" --emit=exe tests/language/layout_c11.ccx -o "$tmp/layout_c11"
+printf 'module tests.alignment_expression;\nint main(void) { alignof(int); return 0; }\n' > "$tmp/alignof_statement.ccx"
+"$ccx" --emit=obj "$tmp/alignof_statement.ccx" -o "$tmp/alignof_statement.o"
+printf 'module tests.invalid;\nint main(void) { return _Alignof(int); }\n' > "$tmp/old_alignof.ccx"
+single_reject 'old_alignof.ccx:2:25: _Alignof was replaced by alignof' "$tmp/old_alignof.ccx"
+printf 'module tests.invalid;\nint alignof;\n' > "$tmp/alignof_keyword.ccx"
+single_reject 'alignof_keyword.ccx:2:5: keyword cannot be used as an identifier: alignof' "$tmp/alignof_keyword.ccx"
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.layout_c11 tests/language/layout_c11.ccx\nentry tests.layout_c11\n' \
+    > "$tmp/layout_c11.build"
+"$ccx" build "$tmp/layout_c11.build" --emit=host-c -o "$tmp/layout_c11.c"
+grep -Fq '_Alignof(struct Outer)' "$tmp/layout_c11.c"
+if [ -n "$clang" ]; then
+    "$clang" -std=c11 -pedantic-errors -Werror "$tmp/layout_c11.c" -o "$tmp/layout_c11_host"
+    status=0
+    "$tmp/layout_c11_host" || status=$?
+    test "$status" = 42
+fi
 "$ccx" --emit=ir tests/language/unions.ccx -o "$tmp/unions.ir"
 "$ccx" --emit=exe "$tmp/unions.ir" -o "$tmp/unions"
 printf 'module t.bad_union;\nunion Clash { int n; }; struct Clash value;\n' > "$tmp/bad_union.ccx"
@@ -1116,8 +1132,8 @@ printf 'target targets/riscv64-linux-lp64.target\nmodule tests.static_assertions
     > "$tmp/static_assertions.build"
 "$ccx" build "$tmp/static_assertions.build" --emit=host-c -o "$tmp/static_assertions.c"
 grep -Fxq '_Static_assert(1, "");' "$tmp/static_assertions.c"
-grep -Fq '/* static_assert text in comments and messages' "$tmp/static_assertions.c"
-grep -Fq '"static_assert " "message"' "$tmp/static_assertions.c"
+grep -Fxq '/* static_assert and alignof(int) text in comments survives the host C view. */' "$tmp/static_assertions.c"
+grep -Fq '"static_assert " "message with alignof(int)"' "$tmp/static_assertions.c"
 if [ -n "$clang" ]; then
     "$clang" -std=c11 -pedantic-errors -Werror "$tmp/static_assertions.c" -o "$tmp/static_assertions_host"
     status=0
@@ -1243,6 +1259,9 @@ reject_constant()
 reject_constant 'int bad[(int *)0 == 0];' 9 'integer constant expression can only cast to an integer type'
 reject_constant 'struct S { int x; }; enum { E = (struct S)1 };' 33 'integer constant expression can only cast to an integer type'
 reject_constant 'static_assert((void)0, "void");' 15 'integer constant expression can only cast to an integer type'
+reject_constant 'static_assert(_Alignof(int) == 4);' 15 '_Alignof was replaced by alignof'
+reject_constant 'static_assert(alignof(void) == 1);' 15 'type has no object layout'
+reject_constant 'int *bad = alignof(int);' 1 'static pointer initializer requires a null constant or symbol address'
 reject_constant 'int *null = (int *)0;' 13 'integer constant expression can only cast to an integer type'
 reject_constant 'int bad[1 && 1 / 0];' 16 'division by zero in constant expression'
 reject_constant 'int bad[0 || 2147483647 + 1];' 25 'signed overflow in constant expression'
