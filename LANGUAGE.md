@@ -168,7 +168,7 @@ import target.layout as layout;
 #config[target.os == "linux"]
 import target.linux as linux;
 
-_Static_assert(layout::CHAR_BIT == 8, "CCX uses 8-bit bytes");
+static_assert(layout::CHAR_BIT == 8, "CCX uses 8-bit bytes");
 ```
 
 | 目标 ID | `target.os` | `target.arch` | `target.abi` |
@@ -208,11 +208,11 @@ parameter          = type-specifiers [ declarator ] ;
 
 `char`、`signed char` 和 `unsigned char` 数组可用字符串字面量初始化，字面量外可再加一层花括号。字面量的字节依次填入数组，其后的元素为零。字面量恰好填满数组时省略末尾零字节，超出数组长度时报错。未写长度的数组取字面量长度加一。结构体字段和多维数组的元素也可这样初始化。局部数组的字符串初始化用有界的字节循环复制长字面量并清零尾部，生成的 IR 操作数不随数组长度和字面量长度增长。
 
-布局计算使用输出目标的数据布局。仓库内的 Linux 和 macOS 目标使用 LP64，`long` 为 64 位。目标描述可用 `layout.long 4;` 将 `long` 设为 32 位，以表达 LLP64。两种布局下 `short` 为 16 位，`int` 为 32 位，`long long` 与指针为 64 位，`bool` 占一个字节并保存 0 或 1。整数字面量的类型和混合整数运算的转换也按目标宽度确定。普通 `char` 的符号性由目标定义。可用 `sizeof(type)`、`sizeof expression`、`_Alignof(type)`、`__builtin_offsetof(type, member)` 检查布局。求偏移的成员路径可包含嵌套字段和常量数组下标。`sizeof` 的表达式操作数只用于查询类型。上述查询可参与整型常量表达式。用 `_Static_assert(条件, "消息");` 在文件作用域、代码块或聚合定义中检查编译期约束。
+布局计算使用输出目标的数据布局。仓库内的 Linux 和 macOS 目标使用 LP64，`long` 为 64 位。目标描述可用 `layout.long 4;` 将 `long` 设为 32 位，以表达 LLP64。两种布局下 `short` 为 16 位，`int` 为 32 位，`long long` 与指针为 64 位，`bool` 占一个字节并保存 0 或 1。整数字面量的类型和混合整数运算的转换也按目标宽度确定。普通 `char` 的符号性由目标定义。可用 `sizeof(type)`、`sizeof expression`、`_Alignof(type)`、`__builtin_offsetof(type, member)` 检查布局。求偏移的成员路径可包含嵌套字段和常量数组下标。`sizeof` 的表达式操作数只用于查询类型。上述查询可参与整型常量表达式。用 `static_assert(条件);` 或 `static_assert(条件, "消息");` 在文件作用域、代码块或聚合定义中检查编译期约束。条件为零时，诊断使用断言的源码位置，并显示提供的消息。`static_assert` 是保留关键字。旧拼写 `_Static_assert` 会报错，迁移时改用 `static_assert`。
 
 `true` 和 `false` 是 `bool` 类型的常量，分别表示 1 和 0。与其他整型操作数一起运算时，适用通常的整型提升。`bool`、`true` 和 `false` 是保留关键字。`_Bool` 与 `bool` 表示同一类型，布局和调用约定相同。当前可用值为零的非布尔整型常量表达式（如 `0`）表示空指针。将布尔值隐式或显式转换为指针会报类型错误。
 
-数组长度、`case` 标号、枚举值、`_Static_assert` 条件、静态存储对象的初始值和 `__builtin_offsetof` 的数组下标使用整型常量表达式。操作数可以是整数常量、布尔常量、字符常量、枚举常量和上述布局查询。可用的运算有括号、一元 `+`、`-`、`~`、`!`、类型转换，二元算术、移位、比较和位运算，以及 `&&`、`||` 和 `?:`，优先级与普通表达式相同。
+数组长度、`case` 标号、枚举值、静态断言条件、静态存储对象的初始值和 `__builtin_offsetof` 的数组下标使用整型常量表达式。操作数可以是整数常量、布尔常量、字符常量、枚举常量和上述布局查询。可用的运算有括号、一元 `+`、`-`、`~`、`!`、类型转换，二元算术、移位、比较和位运算，以及 `&&`、`||` 和 `?:`，优先级与普通表达式相同。
 
 - 类型转换的目标须是整数、`bool` 或枚举类型。转为 `bool` 时，零转换为 `false`，非零值转换为 `true`。转为其他整数类型时，结果按目标布局截断到目标宽度，再按目标类型的符号性扩展。普通 `char` 的符号性由输出目标决定，枚举类型按 `int` 处理。转换为指针、`void`、数组或聚合类型时报错。
 - `&&` 和 `||` 的结果为 `int` 类型的 0 或 1。`?:` 的第二和第三操作数按常用算术转换取得共同类型，结果取条件所选分支的值。
@@ -305,8 +305,8 @@ statement          = compound-statement | [ expression ] ";"
                    | "return" [ expression ] ";" | "goto" identifier ";"
                    | ( "break" | "continue" ) ";" ;
 for-init           = declaration | [ expression ] ";" ;
-static-assertion   = "_Static_assert" "(" constant-expression "," string-literal
-                     { string-literal } ")" ";" ;
+static-assertion   = "static_assert" "(" constant-expression
+                     [ "," string-literal { string-literal } ] ")" ";" ;
 ```
 
 浮点类型、变参函数、变长数组、位字段、指定成员或下标的初始化器，以及 `_Generic`、`_Atomic`、`_Alignas` 等特性不在当前语言范围内。

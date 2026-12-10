@@ -1,0 +1,2 @@
+- 语言 | 新增 | 支持 `static_assert`，消息可以省略。宿主 C 输出将省略消息的断言转换为 C11 写法。
+- 语言 | 不兼容 | `_Static_assert` 已移除，断言改用 `static_assert`。已有名为 `static_assert` 的标识符需要改名。

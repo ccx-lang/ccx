@@ -19,6 +19,8 @@ core "$tmp/core.ir" -o "$output/roundtrip.wasm"
 cmp "$output/core.wasm" "$output/roundtrip.wasm"
 "$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.boolean::main \
     tests/language/boolean.ccx -o "$output/boolean.wasm"
+"$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.static_assertions::main \
+    tests/language/static_assertions.ccx -o "$output/static_assertions.wasm"
 "$ccx" --emit=exe --wasm-export=exchange=exchange --wasm-export=wide_condition=wide_condition \
     --wasm-export=trap=trap tests/wasm/flow.ir -o "$output/flow.wasm"
 "$ccx" build tests/wasm/module.build -o "$output/module.wasm"
@@ -266,9 +268,9 @@ version=$("$validator" --version)
 printf '%s\n' "$version"
 "$runner" --version
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
-"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -ffreestanding -fsyntax-only \
+"${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean static_assertions flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;
