@@ -216,6 +216,23 @@ reject_impl()
     test ! -e "$tmp/rejected"
 }
 
+expect_trap()
+{
+    python3 - "$@" <<'PY'
+import resource
+import signal
+import subprocess
+import sys
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+expected = {-getattr(signal, name) for name in sys.argv[1].split(",")}
+command = sys.argv[2:]
+status = subprocess.run(command, timeout=10).returncode
+if status not in expected:
+    raise SystemExit(f"{command}: expected trap status {sorted(expected)}, got {status}")
+PY
+}
+
 reject_impl 'impl counter::Counter { }' 'impl requires a structure owned by this module: counter'
 reject_impl 'struct Missing; impl Missing { }' 'impl requires a defined structure tag: Missing'
 reject_impl 'union Choice { int value; }; impl Choice { }' 'impl requires a defined structure tag: Choice'
@@ -1514,6 +1531,35 @@ reject_function_attribute 'void stop(#attr[noreturn] int status);' '11: expected
 reject_function_attribute '[[noreturn]] void stop(void);' '1: expected identifier: ['
 reject_function_attribute 'void stop [[noreturn]] (void);' '12: expected identifier: ['
 
+printf 'module tests.invalid;\nint main(void) { unreachable(1); }\n' > "$tmp/unreachable_arguments.ccx"
+single_reject 'unreachable_arguments.ccx:2:30: unreachable() takes no arguments' "$tmp/unreachable_arguments.ccx"
+printf 'module tests.invalid;\nint unreachable; int main(void) { return unreachable; }\n' \
+    > "$tmp/unreachable_keyword.ccx"
+single_reject 'unreachable_keyword.ccx:2:5: keyword cannot be used as an identifier: unreachable' \
+    "$tmp/unreachable_keyword.ccx"
+printf 'module tests.invalid;\nstatic_assert(unreachable());\n' > "$tmp/unreachable_constant.ccx"
+single_reject 'unreachable_constant.ccx:2:15: unreachable() is not an integer constant expression' \
+    "$tmp/unreachable_constant.ccx"
+printf 'module tests.invalid;\nint main(void) { return unreachable(); }\n' > "$tmp/unreachable_value.ccx"
+single_reject 'unreachable_value.ccx:2:18: incompatible C types' "$tmp/unreachable_value.ccx"
+
+printf 'module tests.unevaluated;\nint main(void) { return sizeof((unreachable(), 42)); }\n' \
+    > "$tmp/unevaluated_unreachable.ccx"
+"$ccx" -O1 --emit=ir "$tmp/unevaluated_unreachable.ccx" -o "$tmp/unevaluated_unreachable.ir"
+grep -Fxq '  ret 4' "$tmp/unevaluated_unreachable.ir"
+if grep -Fxq '  unreachable' "$tmp/unevaluated_unreachable.ir"; then exit 1; fi
+
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.unreachable_fixture tests/language/unreachable.ccx\nentry tests.unreachable_fixture\n' \
+    > "$tmp/unreachable.build"
+"$ccx" build "$tmp/unreachable.build" --emit=host-c -o "$tmp/unreachable.c"
+grep -Fq '__builtin_trap()' "$tmp/unreachable.c"
+grep -Fq '/* unreachable() text survives projection. */' "$tmp/unreachable.c"
+grep -Fq '"unreachable()"' "$tmp/unreachable.c"
+if [ -n "$clang" ]; then
+    "$clang" -std=c11 -pedantic-errors -Werror "$tmp/unreachable.c" -o "$tmp/unreachable_host"
+    expect_trap SIGILL,SIGTRAP "$tmp/unreachable_host"
+fi
+
 cat > "$tmp/trap.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -1522,6 +1568,17 @@ entry:
   unreachable
 }
 IR
+printf 'module tests.source_trap;\nextern "C" void trap(void) { unreachable(); }\n' > "$tmp/source_trap.ccx"
+for profile in riscv64-linux-lp64 riscv64-none-lp64 aarch64-linux-lp64 x86-64-linux-lp64 \
+               aarch64-macos-lp64 x86-64-macos-lp64 x86-64-windows-llp64; do
+    sed "s/^target riscv64-linux-lp64$/target $profile/" "$tmp/trap.ir" > "$tmp/trap-$profile.ir"
+    "$ccx" --emit=bin "$tmp/trap-$profile.ir" -o "$tmp/trap-$profile.bin"
+    "$ccx" --target="$profile" --emit=ir "$tmp/source_trap.ccx" -o "$tmp/source_trap.ir"
+    grep -Fxq '  unreachable' "$tmp/source_trap.ir"
+    "$ccx" --emit=bin "$tmp/source_trap.ir" -o "$tmp/source_trap.bin"
+    cmp "$tmp/trap-$profile.bin" "$tmp/source_trap.bin"
+done
+test "$(od -An -tx1 -v "$tmp/trap-riscv64-linux-lp64.bin" | tr -d '[:space:]')" = 73001000
 "$ccx" build tools/parse.ccx --emit=obj -o "$tmp/own_parse.o"
 "$ccx" build tools/main.ccx --emit=obj -o "$tmp/own_main.o"
 cat > "$tmp/string_runtime.ccx" <<'MANIFEST'
@@ -1534,10 +1591,7 @@ MANIFEST
 "$ccx" build tools/ir.ccx --emit=obj -o "$tmp/own_ir.o"
 "$ccx" build tools/target.ccx --emit=obj -o "$tmp/own_target.o"
 "$ccx" build tools/parser_bootstrap.ccx --emit=obj -o "$tmp/own_test.o"
-"$ccx" --emit=obj "$tmp/trap.ir" -o "$tmp/trap.o"
-"$ccx" --emit=bin "$tmp/trap.ir" -o "$tmp/trap.bin"
-test "$(od -An -tx1 -v "$tmp/trap.bin" | tr -d '[:space:]')" = 73001000
-"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" "$tmp/trap.o" -o "$tmp/parser_bootstrap"
+"$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/own_test.o" "$tmp/own_parse.o" "$tmp/runtime_string.o" "$tmp/runtime_bytes.o" -o "$tmp/parser_bootstrap"
 cat > "$tmp/linux_runtime.ccx" <<'MANIFEST'
 target targets/riscv64-linux-lp64.target
 module ccx.location src/location.ccx
@@ -1655,9 +1709,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     test "$bytes" = "$expected"
     sed "s/^target riscv64-linux-lp64$/target $profile/" tests/ir/ir_operations.ir > "$tmp/${arch}_ir_operations.ir"
     "$ccx" --emit=exe "$tmp/${arch}_ir_operations.ir" -o "$tmp/${arch}_ir_operations"
-    sed "s/^target riscv64-linux-lp64$/target $profile/" "$tmp/trap.ir" > "$tmp/${arch}_trap.ir"
-    "$ccx" --emit=bin "$tmp/${arch}_trap.ir" -o "$tmp/${arch}_trap.bin"
-    bytes=$(od -An -tx1 -v "$tmp/${arch}_trap.bin" | tr -d '[:space:]')
+    bytes=$(od -An -tx1 -v "$tmp/trap-$profile.bin" | tr -d '[:space:]')
     case $bytes in
         *"$trap_bytes") ;;
         *) exit 1 ;;
@@ -1759,8 +1811,18 @@ run_target()
     test "$status" = 42
 }
 
+run_source_trap()
+{
+    trap_profile=$1
+    trap_signal=$2
+    shift 2
+    "$ccx" --target="$trap_profile" -O1 --emit=exe tests/language/unreachable.ccx -o "$tmp/unreachable-$trap_profile"
+    expect_trap "$trap_signal" "$@" "$tmp/unreachable-$trap_profile"
+}
+
 if find_linux_runner riscv64; then
     runner=$linux_runner
+    run_source_trap riscv64-linux-lp64 SIGTRAP ${runner:+"$runner"}
     run_target "$tmp/main"
     run_target "$tmp/single"
     run_target "$tmp/full_bss"
@@ -1841,11 +1903,12 @@ fi
 
 for machine in aarch64 x86_64; do
     case $machine in
-        aarch64) arch=arm ;;
-        x86_64) arch=x86 ;;
+        aarch64) arch=arm; native_profile=aarch64-linux-lp64; trap_signal=SIGTRAP ;;
+        x86_64) arch=x86; native_profile=x86-64-linux-lp64; trap_signal=SIGILL ;;
     esac
     if find_linux_runner "$machine"; then
         runner=$linux_runner
+        run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
         for fixture in ir_operations members members_from_ir bitwise boolean static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
@@ -1860,13 +1923,14 @@ done
 # The frontend fixtures depend on the target data layout, so they also run as Mach-O programs.
 for machine in arm64 x86_64; do
     case $machine in
-        arm64) profile=aarch64-macos-lp64 ;;
-        x86_64) profile=x86-64-macos-lp64 ;;
+        arm64) profile=aarch64-macos-lp64; trap_signal=SIGTRAP ;;
+        x86_64) profile=x86-64-macos-lp64; trap_signal=SIGILL ;;
     esac
     for fixture in string_initializers constant_expressions boolean static_assertions; do
         "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
+        run_source_trap "$profile" "$trap_signal" /usr/bin/arch "-$machine"
         for fixture in string_initializers constant_expressions boolean static_assertions; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
