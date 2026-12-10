@@ -1,0 +1,235 @@
+module tests.heap_language;
+
+import tests.heap_owner as owner;
+
+struct Pair {
+    int first;
+    int second;
+};
+
+#test
+void allocates_and_returns_owners(void)
+{
+    unsigned count = 3;
+    heap int local[count++];
+    heap int result = owner::create(5);
+    heap int empty[0];
+    assert(count == 4 && span_size(local) == 3 && span_size(result) == 5);
+    assert(result && result[0] == 42 && !result[4]);
+    assert(!empty && !span_size(empty));
+    local[2] = 8;
+    assert(local[2] == 8);
+    local = owner::create(1);
+    assert(span_size(local) == 1 && local[0] == 42);
+
+    shared heap struct Pair pair[2];
+    pair[1].second = 7;
+    assert(!pair[1].first && pair[1].second == 7);
+
+    shared heap int small[1];
+    shared heap int large[2];
+    small = large;
+    int previous = small[1]++;
+    assert(previous == 0 && small[1] == 1 && large[1] == 1);
+}
+
+#test
+void promotes_and_expires_observers(void)
+{
+    weak heap int observer;
+    {
+        heap int unique = owner::create(1);
+        observer = unique;
+        assert(observer);
+        shared heap int premature = observer;
+        assert(!premature);
+        shared heap int group = unique;
+        assert(!unique);
+        shared heap int copy = observer;
+        assert(copy && copy[0] == 42);
+        group = group;
+        assert(observer && group[0] == 42);
+    }
+    assert(!observer);
+    shared heap int recycled[1];
+    assert(recycled && !observer);
+    shared heap int expired = observer;
+    assert(!expired);
+}
+
+
+#test
+void cleans_up_each_control_flow_exit(void)
+{
+    weak heap int previous;
+    for (int i = 0; i < 2; ++i) {
+        assert(!previous);
+        heap int temporary[1];
+        previous = temporary;
+        if (!i)
+            continue;
+        break;
+    }
+    assert(!previous);
+    int visits = 0;
+    for (shared heap int owner[1]; visits < 2; ++visits) {
+        if (!visits) {
+            previous = owner;
+            continue;
+        }
+        assert(previous && owner);
+    }
+    assert(visits == 2 && !previous);
+    {
+        heap int temporary[1];
+        previous = temporary;
+        goto outside;
+    }
+outside:
+    assert(!previous);
+    int rounds = 0;
+repeat:
+    assert(!previous);
+    heap int temporary[1];
+    previous = temporary;
+    if (++rounds < 2)
+        goto repeat;
+    assert(previous);
+}
+
+static int sum(span const int values)
+{
+    int total = 0;
+    for (unsigned i = 0; i < span_size(values); ++i)
+        total += values[i];
+    return total;
+}
+
+static heap int grow(span const int old)
+{
+    heap int next[span_size(old) + 1];
+    for (unsigned i = 0; i < span_size(old); ++i)
+        next[i] = old[i];
+    return next;
+}
+
+#test
+void spans_borrow_arrays_and_heap_owners(void)
+{
+    int array[3] = {1, 2, 3};
+    heap int data = owner::create(1);
+    assert(sum(array) == 6 && sum(data) == 42);
+    assert(!span_size(span_sub(array, 3, 0)));
+    {
+        span int view = span_sub(data, 0, 1);
+        span const int copy = view;
+        view[0] += 5;
+        assert(span_size(view) == 1 && sum(copy) == 47);
+    }
+    data = grow(data);
+    assert(data[0] == 47 && !data[1]);
+    assert(sum(span_sub(data, 1, 1)) == 0);
+    assert(!span_size(span_sub(data, 2, 0)));
+    span const char text = "ccx";
+    assert(span_size(text) == 4 && text[2] == 'x' && !text[3]);
+}
+
+#test
+void transfers_records_and_releases_remaining_fields(void)
+{
+    weak heap int observed;
+    {
+        struct owner::Box box = owner::create_box(3);
+        assert(box.inner.tag == 7 && span_size(box.inner.data) == 3);
+        observed = box.inner.data;
+        assert(observed && box.inner.observer);
+        box = owner::create_box(5);
+        assert(!observed && box.inner.observer && box.inner.data[0] == 42);
+        observed = box.inner.data;
+    }
+    assert(!observed);
+
+    struct owner::Holder field = owner::return_field();
+    assert(span_size(field.data) == 2 && field.tag == 7);
+    assert(!field.observer);
+
+    struct owner::Holder empty;
+    assert(!empty.data && !empty.observer);
+    empty.data = owner::create(1);
+    {
+        span int view = empty.data;
+        view[0] += 5;
+    }
+    assert(empty.data[0] == 47);
+}
+
+struct Node {
+    heap struct Node child;
+    heap int data;
+    int numbers[2];
+};
+
+static heap struct Node make_node(void)
+{
+    heap struct Node nodes[1];
+    nodes[0].data = owner::create(1);
+    return nodes;
+}
+
+static unsigned assignment_order;
+
+static heap int marked_owner(void)
+{
+    assignment_order = assignment_order * 10 + 1;
+    return owner::create(1);
+}
+
+static unsigned marked_index(void)
+{
+    assignment_order = assignment_order * 10 + 2;
+    return 0;
+}
+
+#test
+void acquires_before_locating_the_assignment_target(void)
+{
+    heap struct Node items[1];
+    items[marked_index()].data = marked_owner();
+    assert(assignment_order == 12 && items[0].data[0] == 42);
+}
+
+#test
+void borrows_stable_record_array_fields(void)
+{
+    struct Node local;
+    heap struct Node nodes[1];
+    local.numbers[0] = 20;
+    local.numbers[1] = 1;
+    nodes[0].numbers[0] = 2;
+    nodes[0].numbers[1] = 19;
+    span const int first = local.numbers;
+    span const int second = nodes[0].numbers;
+    assert(sum(first) == 21 && sum(second) == 21);
+}
+
+#test
+void drops_managed_heap_elements_recursively(void)
+{
+    weak heap int first;
+    weak heap int second;
+    weak heap int child;
+    {
+        shared heap struct Node nodes[2];
+        nodes[0].data = owner::create(1);
+        nodes[1].data = owner::create(2);
+        nodes[1].child = make_node();
+        first = nodes[0].data;
+        second = nodes[1].data;
+        heap struct Node branch[2];
+        branch[0].child = make_node();
+        child = branch[0].child[0].data;
+        assert(first && second && child);
+        assert(nodes[0].data[0] == 42);
+    }
+    assert(!first && !second && !child);
+}

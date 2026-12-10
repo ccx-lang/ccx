@@ -35,6 +35,10 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 命令行兼容性用例随 `tests/check.sh` 验证各个编译器二进制。通用参数解析器的原生单测随 `native_test.sh` 运行，完整范围同时要求检出全部比较及分支变异。[参数解析用例](native/support/args.ccx)
 
+macOS 的 `check.sh` 在可用的 ARM64 和 x86-64 运行架构上执行受管堆用例。每个架构对拍 CCX 原生程序与 Clang 编译的宿主 C，包括清理顺序、越界信号和 C 聚合 ABI。该脚本通过原有的 Clang 检查选项使用同一宿主编译器。
+
+三个 Linux 目标在 `check.sh` 执行自定义分配器夹具，Windows x64 PE 和 RV64 `virt` 使用同一夹具。WebAssembly 目标检查数组视图的 32 位布局与越界陷入。
+
 GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役。Bootstrap 的计划任务比较当天的 UTC 日期与 `INTEL_UNTIL`。到期后，计划任务不再安排 Intel 任务，并把 Rosetta 任务的原生单测改为完整范围，使 x86-64 Mach-O 的完整原生单测转到 Rosetta 上运行，同时在运行概要中给出警告。Intel 任务在启动前就被跳过，因此标签下线后不会一直排队。GitHub 公布停用演练日期后，把 `INTEL_UNTIL` 提前到第一次演练之前。到期后删除 Intel 任务的配置。Rosetta 任务平时运行自举、回归脚本和原生单测基线，与退役后的配置只差变异测试。
 
 新增或调整检查时遵循以下规则：
@@ -54,7 +58,7 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 | Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序 |
 | macOS check | CI | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
-| Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`static_assertions`，退出状态须为 42。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |
+| Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`static_assertions`、`managed-heap`，退出状态须为 42。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |
 | Bootstrap / Plan macOS runners | Bootstrap | `ubuntu-24.04` | 无 | 按 `INTEL_UNTIL` 生成 macOS 任务矩阵和应有的语料列表，见上文 | 5 分钟 | 无 |
 | Bootstrap / Linux x86-64-linux-lp64 | Bootstrap | `ubuntu-24.04` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_linux.py`](../tools/bootstrap_linux.py) 在空 `PATH` 和 `strace` 下三代重建，只允许各代编译器运行。产物须为静态 ELF。Stage 2 与 Stage 3、种子逐字节一致。两代分别运行单文件模块、文本 IR、模块清单和错误输入诊断，以及 `bare_elf.sh`、`wasm.sh --compile-only` 和 `virt` 构建，两代的 `virt.elf` 与 `memory.wasm` 一致。[`output_corpus.py`](../tools/output_corpus.py) 要求宿主版与 Stage 3 的输出语料逐字节一致。Stage 3 也从仓库外验证安装布局，再以完整范围运行 `native_test.sh` | 30 分钟 | `corpus-ID-SHA`：语料清单与 Stage 3 摘要。`bootstrap-ID-SHA`：`bootstrap.log`、进程追踪、语料清单、变异日志 |
 | Bootstrap / Linux aarch64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 原生运行 | 同 x86-64，Stage 3 以基线范围运行 `native_test.sh` | 30 分钟 | 同 x86-64 |

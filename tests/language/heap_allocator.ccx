@@ -1,0 +1,70 @@
+module tests.heap_allocator;
+
+import tests.heap_owner as owner;
+
+static unsigned long long storage[1024];
+static unsigned used, released_count;
+static unsigned long long released[8];
+
+extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
+{
+    if (!bytes) {
+        if (old)
+            released[released_count++] = ((unsigned long long *)old)[-1];
+        return 0;
+    }
+    if (old || bytes >= sizeof storage)
+        return 0;
+    unsigned words = (unsigned)((bytes + 7) / 8);
+    if (used + words + 1 > sizeof storage / sizeof storage[0])
+        return 0;
+    unsigned long long *entry = &storage[used];
+    used += words + 1;
+    entry[0] = bytes;
+    return entry + 1;
+}
+
+struct Fields {
+    heap char first;
+    heap char second;
+};
+
+static heap char make(unsigned count)
+{
+    heap char data[count];
+    return data;
+}
+
+export int main(void)
+{
+    heap char unavailable[sizeof storage];
+    shared heap char shared_unavailable[sizeof storage];
+    if (unavailable || shared_unavailable || span_size(unavailable) || span_size(shared_unavailable))
+        return 2;
+    {
+        heap struct Fields records[2];
+        records[0].first = make(11);
+        records[0].second = make(13);
+        records[1].first = make(17);
+        records[1].second = make(19);
+    }
+    if (released_count != 5 || released[0] != 19 || released[1] != 17 ||
+        released[2] != 13 || released[3] != 11 || released[4] != 2 * sizeof(struct Fields))
+        return 1;
+
+    weak heap int observer;
+    {
+        struct owner::Box box = owner::create_box(3);
+        observer = box.inner.observer;
+        shared heap int copy = observer;
+        span int view = copy;
+        if (!observer || span_size(view) != 1 || view[0] != 42 ||
+            span_size(box.inner.data) != 3 || box.inner.tag != 7)
+            return 3;
+    }
+    shared heap int expired = observer;
+    if (observer || expired || released_count != 7 ||
+        released[5] != sizeof(int) || released[6] != 3 * sizeof(int))
+        return 4;
+    return 42;
+}

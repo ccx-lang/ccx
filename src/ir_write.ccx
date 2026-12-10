@@ -350,3 +350,787 @@ extern "C" void ir_write(const char *path, const types::Module *m)
     abi::host_write(path, text, size, 0);
     abi::host_resize(text, 0);
 }
+
+/* The managed host view uses the verified control-flow graph. All CCX-to-CCX aggregate
+   calls use explicit storage here, while imported C functions keep their native ABI. */
+typedef struct HostIR {
+    Text *text;
+    const types::Module *module;
+    const types::Target *target;
+    const types::Function *function;
+} HostIR;
+
+static const char *host_ir_type(types::Type type)
+{
+    static const char *const names[] = {"uint32_t", "uint64_t", "void *", "void"};
+    return names[type];
+}
+
+static const char *host_parameter_type(types::Type type, types::ArgumentType narrow, int native)
+{
+    static const char *const names[] = {"", "int8_t", "uint8_t", "int16_t", "uint16_t"};
+    return native && narrow != types::ARG_DEFAULT ? names[narrow] : host_ir_type(type);
+}
+
+static int host_native_symbol(const char *name)
+{
+    return abi::strncmp(name, "ccx.", sizeof "ccx." - 1) &&
+           abi::strncmp(name, "__ccx_m_", sizeof "__ccx_m_" - 1);
+}
+
+static int host_native_export(const types::Function *f)
+{
+    return !f->internal && host_native_symbol(f->name) && abi::strcmp(f->name, "main");
+}
+
+static int host_needs_abi_wrapper(const types::Function *f)
+{
+    if (f->return_layout.size)
+        return 1;
+    for (unsigned i = 0; i < f->argc; ++i)
+        if (f->def[i].byval.size || f->def[i].narrow != types::ARG_DEFAULT)
+            return 1;
+    return 0;
+}
+
+impl HostIR {
+    void index(const char *prefix, unsigned index)
+    {
+        self->text->append(prefix);
+        self->text->decimal(index);
+    }
+
+    void literal(types::int64_t value)
+    {
+        if (value == -9223372036854775807L - 1)
+            self->text->append("(-INT64_C(9223372036854775807)-1)");
+        else if (value < 0) {
+            self->text->append("(-INT64_C(");
+            self->text->decimal(-value);
+            self->text->append("))");
+        } else {
+            self->text->append("UINT64_C(");
+            self->text->decimal(value);
+            self->text->append(")");
+        }
+    }
+
+    void operand(const types::Value *value, types::Type type)
+    {
+        if (value->name[0])
+            self->index("v", (unsigned)abi::ir_value(self->function, value->name));
+        else {
+            self->text->append("(");
+            self->text->append(host_ir_type(type));
+            self->text->append(")");
+            if (type == types::PTR)
+                self->text->append("(uintptr_t)");
+            self->literal(value->integer);
+        }
+    }
+
+    void line(source::Location loc)
+    {
+        if (!loc.path || !loc.line || loc.path[0] == '<')
+            return;
+        self->text->append("#line ");
+        self->text->decimal(loc.line);
+        self->text->append(" \"");
+        const char *path = loc.path;
+        for (; *path; ++path) {
+            char byte[2] = {*path, 0};
+            if (*path == '\n' || *path == '\r')
+                abi::fail(loc, "invalid path for host C output", 0);
+            if (*path == '"' || *path == '\\')
+                self->text->append("\\");
+            self->text->append(byte);
+        }
+        self->text->append("\"\n");
+    }
+
+    void native_name(const char *name)
+    {
+        self->text->append(" __asm__(\"");
+        if (self->target->format == types::OBJECT_MACHO)
+            self->text->append("_");
+        self->text->append(name);
+        self->text->append("\")");
+    }
+
+    void layout_name(const char *prefix, types::Byval layout)
+    {
+        self->index(prefix, layout.size);
+        self->index("_", layout.alignment);
+    }
+
+    void parameter_type(types::Type type, types::Byval layout, types::ArgumentType narrow, int native)
+    {
+        if (native && layout.size)
+            self->layout_name("ccx_abi_", layout);
+        else
+            self->text->append(host_parameter_type(type, narrow, native));
+    }
+
+    void signature(const types::Function *f, const char *prefix, unsigned id, int native)
+    {
+        int indirect_result = !native && f->return_layout.size;
+        if (f->no_return)
+            self->text->append("_Noreturn ");
+        self->parameter_type(indirect_result ? types::VOID : f->result, f->return_layout,
+                             types::ARG_DEFAULT, native);
+        self->text->append(" ");
+        self->index(prefix, id);
+        self->text->append("(");
+        if (indirect_result)
+            self->text->append("void *result");
+        if (!f->argc && !indirect_result)
+            self->text->append("void");
+        for (unsigned i = 0; i < f->argc; ++i) {
+            const types::Definition *arg = &f->def[i];
+            if (i || indirect_result)
+                self->text->append(", ");
+            self->parameter_type(arg->type, arg->byval, arg->narrow, native);
+            self->text->append(" ");
+            self->index("v", i);
+            self->text->append(" __attribute__((unused))");
+        }
+        self->text->append(")");
+    }
+
+    void symbol(const char *name)
+    {
+        int function = abi::ir_function(self->module, name);
+        self->text->append("(uintptr_t)&");
+        if (function >= 0) {
+            const types::Function *f = &self->module->functions[function];
+            self->index(!f->declared && host_needs_abi_wrapper(f) ? "ccx_export" : "ccx_f", (unsigned)function);
+        } else {
+            self->index("ccx_g", (unsigned)abi::ir_global(self->module, name));
+        }
+    }
+
+    void branch(const types::Edge *edge)
+    {
+        const types::Function *f = self->function;
+        unsigned id = (unsigned)abi::ir_block(f, edge->label);
+        const types::Block *block = &f->block[id];
+        self->text->append("{ ");
+        for (unsigned i = 0; i < edge->argc; ++i) {
+            types::Type type = f->def[block->param_base + i].type;
+            self->text->append(host_ir_type(type));
+            self->text->append(" ");
+            self->index("edge", i);
+            self->text->append(" = ");
+            self->operand(&edge->args[i], type);
+            self->text->append("; ");
+        }
+        for (unsigned i = 0; i < edge->argc; ++i) {
+            self->index("v", block->param_base + i);
+            self->text->append(" = ");
+            self->index("edge", i);
+            self->text->append("; ");
+        }
+        self->text->append("goto ");
+        self->index("block", id);
+        self->text->append("; }\n");
+    }
+
+    void call(const types::Operation *op)
+    {
+        int indirect = op->kind == types::ICALL;
+        const types::Function *f = indirect ? 0 : &self->module->functions[abi::ir_function(self->module, op->name)];
+        int native = indirect || f->declared;
+        int native_result = native && op->return_layout.size;
+        int indirect_result = !native && op->return_layout.size;
+        if (native_result) {
+            self->layout_name("ccx_store_", op->return_layout);
+            self->text->append("(");
+            self->operand(&op->destination, types::PTR);
+            self->text->append(", ");
+        }
+        if (indirect) {
+            self->text->append("((");
+            self->parameter_type(op->type, op->return_layout, types::ARG_DEFAULT, 1);
+            self->text->append(" (*)(");
+            if (!op->argc)
+                self->text->append("void");
+            for (unsigned i = 0; i < op->argc; ++i) {
+                if (i)
+                    self->text->append(", ");
+                self->parameter_type(op->arg_types[i], op->arg_byval[i], op->arg_narrow[i], 1);
+            }
+            self->text->append("))(uintptr_t)");
+            self->operand(&op->callee, types::PTR);
+            self->text->append(")");
+        } else {
+            self->index("ccx_f", (unsigned)(f - self->module->functions));
+        }
+        self->text->append("(");
+        if (indirect_result)
+            self->operand(&op->destination, types::PTR);
+        for (unsigned i = 0; i < op->argc; ++i) {
+            if (i || indirect_result)
+                self->text->append(", ");
+            types::Type type = indirect ? op->arg_types[i] : f->def[i].type;
+            types::Byval layout = indirect ? op->arg_byval[i] : f->def[i].byval;
+            types::ArgumentType narrow = indirect ? op->arg_narrow[i] : f->def[i].narrow;
+            if (native && layout.size) {
+                self->layout_name("ccx_load_", layout);
+                self->text->append("(");
+                self->operand(&op->args[i], types::PTR);
+                self->text->append(")");
+                continue;
+            }
+            if (native && narrow != types::ARG_DEFAULT) {
+                self->text->append("(");
+                self->text->append(host_parameter_type(type, narrow, 1));
+                self->text->append(")");
+            }
+            self->operand(&op->args[i], type);
+        }
+        self->text->append(")");
+        if (native_result)
+            self->text->append(")");
+    }
+}
+
+static const char *host_memory_type(const types::Operation *op)
+{
+    if (!abi::strcmp(op->name, "i8s")) return "ccx_s8";
+    if (!abi::strcmp(op->name, "i8") || !abi::strcmp(op->name, "i8u")) return "ccx_u8";
+    if (!abi::strcmp(op->name, "i16s")) return "ccx_s16";
+    if (!abi::strcmp(op->name, "i16") || !abi::strcmp(op->name, "i16u")) return "ccx_u16";
+    if (op->type == types::PTR) return "ccx_ptr";
+    return op->type == types::I32 ? "ccx_u32" : "ccx_u64";
+}
+
+impl HostIR {
+    void memory(const types::Operation *op)
+    {
+        self->text->append("*(");
+        if (op->volatile_access)
+            self->text->append("volatile ");
+        self->text->append(host_memory_type(op));
+        self->text->append(" *)");
+        self->operand(&op->args[0], types::PTR);
+    }
+
+    void binary(const types::Operation *op)
+    {
+        static const char *const prefixes[] = {
+            "add.wrap.", "sub.wrap.", "mul.wrap.", "and.", "or.", "xor.", "shl.", "shr.u.", "shr.s."
+        };
+        static const char *const operators[] = {"+", "-", "*", "&", "|", "^", "<<", ">>", ">>"};
+        unsigned count = sizeof prefixes / sizeof prefixes[0], i;
+        unsigned width = op->type == types::I32 ? 32 : 64;
+        const char *name = op->name;
+        for (i = 0; i < count; ++i)
+            if (!abi::strncmp(name, prefixes[i], abi::strlen(prefixes[i])))
+                break;
+        if (i == count) {
+            if (abi::strncmp(name, "div.", 4) && abi::strncmp(name, "rem.", 4))
+                abi::fail(op->loc, "unsupported host C arithmetic operation", name);
+            self->text->append("ccx_div_");
+            self->text->append(name[4] == 's' ? "s" : "u");
+            self->text->decimal(width);
+            self->text->append("(");
+            self->operand(&op->args[0], op->type);
+            self->text->append(", ");
+            self->operand(&op->args[1], op->type);
+            self->text->append(name[0] == 'r' ? ", 1)" : ", 0)");
+            return;
+        }
+        if (i == 8)
+            self->text->append(width == 32 ? "(int32_t)" : "(int64_t)");
+        self->operand(&op->args[0], op->type);
+        self->text->append(" ");
+        self->text->append(operators[i]);
+        self->text->append(" ");
+        if (i >= 6)
+            self->text->append("(");
+        self->operand(&op->args[1], op->type);
+        if (i >= 6) {
+            self->text->append(" & ");
+            self->text->decimal(width - 1);
+            self->text->append(")");
+        }
+    }
+
+    void comparison(const types::Operation *op)
+    {
+        const char *cast = "";
+        if (!abi::strcmp(op->name, "lt.s"))
+            cast = op->type == types::I32 ? "(int32_t)" : "(int64_t)";
+        else if (op->type == types::PTR)
+            cast = "(uintptr_t)";
+        self->text->append(cast);
+        self->operand(&op->args[0], op->type);
+        self->text->append(!abi::strcmp(op->name, "eq") ? " == " : !abi::strcmp(op->name, "ne") ? " != " : " < ");
+        self->text->append(cast);
+        self->operand(&op->args[1], op->type);
+    }
+
+    void cast(const types::Operation *op)
+    {
+        types::Type input = types::I32;
+        self->text->append("(");
+        self->text->append(host_ir_type(op->type));
+        self->text->append(")");
+        if (!abi::strcmp(op->name, "ptrtoint")) {
+            self->text->append("(uintptr_t)");
+            input = types::PTR;
+        } else if (!abi::strcmp(op->name, "inttoptr")) {
+            self->text->append("(uintptr_t)");
+            input = types::I64;
+        } else if (!abi::strcmp(op->name, "trunc")) {
+            input = types::I64;
+        } else if (!abi::strcmp(op->name, "sext")) {
+            self->text->append("(int32_t)");
+        } else if (!abi::strcmp(op->name, "narrow.i8s")) {
+            self->text->append("(int32_t)(int8_t)");
+        } else if (!abi::strcmp(op->name, "narrow.i8u")) {
+            self->text->append("(uint8_t)");
+        } else if (!abi::strcmp(op->name, "narrow.i16s")) {
+            self->text->append("(int32_t)(int16_t)");
+        } else if (!abi::strcmp(op->name, "narrow.i16u")) {
+            self->text->append("(uint16_t)");
+        }
+        self->operand(&op->args[0], input);
+    }
+
+    void operation(const types::Operation *op)
+    {
+        const types::Function *f = self->function;
+        self->line(op->loc);
+        self->text->append("    ");
+        if (op->kind == types::BINARY || op->kind == types::ALLOC || op->kind == types::PTRADD ||
+            op->kind == types::PTRDIFF || op->kind == types::LOAD || op->kind == types::COMPARE ||
+            op->kind == types::CAST || op->kind == types::ADDRESS ||
+            ((op->kind == types::CALL || op->kind == types::ICALL) && op->type != types::VOID &&
+             !op->return_layout.size)) {
+            self->index("v", op->result);
+            self->text->append(" = ");
+        }
+        switch (op->kind) {
+        case types::BINARY: self->binary(op); break;
+        case types::COMPARE: self->comparison(op); break;
+        case types::CAST: self->cast(op); break;
+        case types::CALL: case types::ICALL: self->call(op); break;
+        case types::ALLOC: self->index("storage", op->result); break;
+        case types::ADDRESS:
+            self->text->append("(void *)(");
+            self->symbol(op->name);
+            self->text->append(")");
+            break;
+        case types::PTRADD: case types::PTRDIFF:
+            self->text->append(op->kind == types::PTRADD ? "(void *)(" : "(uint64_t)(");
+            self->text->append("(uintptr_t)");
+            self->operand(&op->args[0], types::PTR);
+            if (op->kind == types::PTRADD) {
+                self->text->append(" + (uintptr_t)");
+                self->operand(&op->args[1], types::I64);
+            } else {
+                self->text->append(" - (uintptr_t)");
+                self->operand(&op->args[1], types::PTR);
+            }
+            self->text->append(")");
+            break;
+        case types::LOAD:
+            if (op->type == types::I32)
+                self->text->append("(uint32_t)");
+            self->memory(op);
+            break;
+        case types::STORE:
+            self->memory(op);
+            self->text->append(" = (");
+            self->text->append(host_memory_type(op));
+            self->text->append(")");
+            self->operand(&op->args[1], op->type);
+            break;
+        case types::RET:
+            if (f->return_layout.size) {
+                self->text->append("memcpy(result, ");
+                self->operand(&op->args[0], types::PTR);
+                self->text->append(", ");
+                self->text->decimal(f->return_layout.size);
+                self->text->append("); return");
+            } else {
+                self->text->append("return");
+                if (f->result != types::VOID) {
+                    self->text->append(" ");
+                    self->operand(&op->args[0], f->result);
+                }
+            }
+            break;
+        case types::BR:
+            self->branch(&op->edges[0]);
+            return;
+        case types::CBR:
+            self->text->append("if (");
+            self->operand(&op->args[0], op->type);
+            self->text->append(") ");
+            self->branch(&op->edges[0]);
+            self->text->append("    else ");
+            self->branch(&op->edges[1]);
+            return;
+        case types::UNREACHABLE:
+            self->text->append("__builtin_trap()");
+            break;
+        }
+        self->text->append(";\n");
+    }
+}
+
+static void host_body(HostIR *writer, const types::Function *f, unsigned id)
+{
+    Text *text = writer->text;
+    writer->function = f;
+    writer->line(f->loc);
+    text->append("static ");
+    writer->signature(f, "ccx_f", id, 0);
+    text->append(" {\n");
+    for (unsigned i = 0; i < f->argc; ++i) {
+        const types::Definition *arg = &f->def[i];
+        if (!arg->byval.size)
+            continue;
+        text->append("    _Alignas(");
+        text->decimal(arg->byval.alignment);
+        text->append(") unsigned char ");
+        writer->index("copy", i);
+        text->append("[");
+        text->decimal(arg->byval.size);
+        text->append("];\n    memcpy(");
+        writer->index("copy", i);
+        text->append(", ");
+        writer->index("v", i);
+        text->append(", sizeof ");
+        writer->index("copy", i);
+        text->append(");\n    ");
+        writer->index("v", i);
+        text->append(" = ");
+        writer->index("copy", i);
+        text->append(";\n");
+    }
+    for (unsigned i = f->argc; i < f->definitions; ++i) {
+        text->append("    ");
+        text->append(host_ir_type(f->def[i].type));
+        text->append(" ");
+        writer->index("v", i);
+        text->append(" __attribute__((unused));\n");
+    }
+    for (unsigned i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (op->kind != types::ALLOC)
+            continue;
+        text->append("    _Alignas(");
+        text->decimal(op->alignment);
+        text->append(") unsigned char ");
+        writer->index("storage", op->result);
+        text->append("[");
+        text->decimal(op->size);
+        text->append("];\n");
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        writer->index("block", b);
+        text->append(": __attribute__((unused));\n");
+        for (unsigned i = block->first; i < block->end; ++i)
+            writer->operation(&f->op[i]);
+    }
+    text->append("}\n\n");
+}
+
+static void host_wrapper(HostIR *writer, const types::Function *f, unsigned id)
+{
+    Text *text = writer->text;
+    if (!abi::strcmp(f->name, "main")) {
+        if (f->result != types::I32 || f->return_layout.size ||
+            (f->argc && (f->argc != 2 || f->def[0].type != types::I32 ||
+                         f->def[1].type != types::PTR || f->def[1].byval.size)))
+            abi::fail(f->loc, "host C entry requires int main(void) or int main(int, char **)", 0);
+        text->append("int main(int argc, char **argv) {\n    ");
+        if (!f->argc)
+            text->append("(void)argc; (void)argv;\n    ");
+        text->append("return (int)");
+        writer->index("ccx_f", id);
+        text->append(f->argc ? "((uint32_t)argc, argv);\n}\n" : "();\n}\n");
+        return;
+    }
+    if (!host_native_export(f) && !host_needs_abi_wrapper(f))
+        return;
+    if (!host_native_export(f))
+        text->append("static ");
+    writer->signature(f, "ccx_export", id, 1);
+    text->append(" {\n    ");
+    if (f->return_layout.size) {
+        writer->layout_name("ccx_abi_", f->return_layout);
+        text->append(" out;\n    ");
+    } else if (f->result != types::VOID && !f->no_return) {
+        text->append("return ");
+    }
+    writer->index("ccx_f", id);
+    text->append("(");
+    if (f->return_layout.size)
+        text->append("&out");
+    for (unsigned i = 0; i < f->argc; ++i) {
+        if (i || f->return_layout.size)
+            text->append(", ");
+        if (f->def[i].byval.size)
+            text->append("&");
+        writer->index("v", i);
+    }
+    text->append(");\n");
+    if (f->no_return)
+        text->append("    __builtin_unreachable();\n");
+    else if (f->return_layout.size)
+        text->append("    return out;\n");
+    text->append("}\n\n");
+}
+
+/* CCX aggregates contain only integer and pointer fields. Give the host C compiler an
+   equally sized and aligned integer aggregate where it must classify a native C call. */
+static void host_abi_layout(HostIR *writer, unsigned *seen, types::Byval layout)
+{
+    Text *text = writer->text;
+    if (!layout.size || (seen[layout.size] & (1u << layout.alignment)))
+        return;
+    seen[layout.size] |= 1u << layout.alignment;
+    text->append("typedef struct { _Alignas(");
+    text->decimal(layout.alignment);
+    text->append(") unsigned char bytes[");
+    text->decimal(layout.size);
+    text->append("]; } ");
+    writer->layout_name("ccx_abi_", layout);
+    text->append(";\n_Static_assert(sizeof(");
+    writer->layout_name("ccx_abi_", layout);
+    text->append(") == ");
+    text->decimal(layout.size);
+    text->append(", \"CCX host aggregate size\");\nstatic inline __attribute__((unused)) ");
+    writer->layout_name("ccx_abi_", layout);
+    text->append(" ");
+    writer->layout_name("ccx_load_", layout);
+    text->append("(const void *p) { ");
+    writer->layout_name("ccx_abi_", layout);
+    text->append(" v; memcpy(&v, p, sizeof v); return v; }\n");
+    text->append("static inline __attribute__((unused)) void ");
+    writer->layout_name("ccx_store_", layout);
+    text->append("(void *p, ");
+    writer->layout_name("ccx_abi_", layout);
+    text->append(" v) { memcpy(p, &v, sizeof v); }\n");
+}
+
+static void host_abi_layouts(HostIR *writer)
+{
+    const types::Module *m = writer->module;
+    unsigned seen[types::MAX_BYVAL + 1] = {0};
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = &m->functions[i];
+        host_abi_layout(writer, seen, f->return_layout);
+        for (unsigned a = 0; a < f->argc; ++a)
+            host_abi_layout(writer, seen, f->def[a].byval);
+        for (unsigned j = 0; j < f->operations; ++j) {
+            const types::Operation *op = &f->op[j];
+            if (op->kind != types::ICALL)
+                continue;
+            host_abi_layout(writer, seen, op->return_layout);
+            for (unsigned a = 0; a < op->argc; ++a)
+                host_abi_layout(writer, seen, op->arg_byval[a]);
+        }
+    }
+}
+
+static const types::DataRelocation *host_relocation(const types::Module *m, const char *name, unsigned start)
+{
+    const types::DataRelocation *next = 0;
+    for (unsigned i = 0; i < m->relocation_count; ++i) {
+        const types::DataRelocation *r = &m->relocations[i];
+        if (r->offset >= start && (!next || r->offset < next->offset) && !abi::strcmp(r->object, name))
+            next = r;
+    }
+    return next;
+}
+
+static void host_data_type(HostIR *writer, const types::Global *g, unsigned id)
+{
+    Text *text = writer->text;
+    unsigned pointer_size = abi::target_pointer_size(writer->target);
+    unsigned start = 0;
+    text->append("struct ");
+    writer->index("ccx_data", id);
+    text->append(" {\n");
+    for (;;) {
+        const types::DataRelocation *r = host_relocation(writer->module, g->name, start);
+        unsigned next = r ? r->offset : g->size;
+        if (next > start) {
+            text->append("    unsigned char ");
+            writer->index("bytes", start);
+            text->append("[");
+            text->decimal(next - start);
+            text->append("];\n");
+        }
+        if (!r)
+            break;
+        const types::DataRelocation *following = host_relocation(writer->module, g->name, next + 1);
+        if (next > g->size || pointer_size > g->size - next ||
+            (following && following->offset - next < pointer_size))
+            abi::fail(r->loc, "invalid host C data relocation range", g->name);
+        text->append("    uintptr_t ");
+        writer->index("address", next);
+        text->append(";\n");
+        start = next + pointer_size;
+    }
+    text->append("} __attribute__((packed));\n");
+}
+
+static void host_global(HostIR *writer, unsigned id, int initialize)
+{
+    Text *text = writer->text;
+    const types::Global *g = &writer->module->globals[id];
+    unsigned start = 0, pointer_size = abi::target_pointer_size(writer->target);
+    int external = !g->internal && host_native_symbol(g->name);
+    writer->line(g->loc);
+    if (g->declared) {
+        if (!initialize) {
+            text->append("extern unsigned char ");
+            writer->index("ccx_g", id);
+            text->append("[]");
+            writer->native_name(g->name);
+            text->append(";\n");
+        }
+        return;
+    }
+    if (!initialize)
+        host_data_type(writer, g, id);
+    text->append("_Alignas(");
+    text->decimal(g->alignment);
+    text->append(") ");
+    if (!external)
+        text->append("static ");
+    else if (!initialize)
+        text->append("extern ");
+    if (g->storage == types::RODATA)
+        text->append("const ");
+    text->append("struct ");
+    writer->index("ccx_data", id);
+    text->append(" ");
+    writer->index("ccx_g", id);
+    if (!initialize) {
+        if (external)
+            writer->native_name(g->name);
+        text->append(" __attribute__((unused));\n");
+        return;
+    }
+    if (!g->initial && !host_relocation(writer->module, g->name, 0)) {
+        text->append(" = {0};\n");
+        return;
+    }
+    text->append(" = {\n");
+    for (;;) {
+        const types::DataRelocation *r = host_relocation(writer->module, g->name, start);
+        unsigned next = r ? r->offset : g->size;
+        if (next > start && g->initial) {
+            text->append("    .");
+            writer->index("bytes", start);
+            text->append(" = {");
+            for (unsigned i = start; i < next; ++i) {
+                text->decimal(g->initial[i]);
+                text->append(",");
+            }
+            text->append("},\n");
+        }
+        if (!r)
+            break;
+        text->append("    .");
+        writer->index("address", next);
+        text->append(" = ");
+        writer->symbol(r->symbol);
+        if (r->addend) {
+            text->append(" + (uintptr_t)");
+            writer->literal(r->addend);
+        }
+        text->append(",\n");
+        start = next + pointer_size;
+    }
+    text->append("};\n");
+}
+
+static void host_preamble(Text *text, const types::Target *target)
+{
+    text->append("#include <stdint.h>\n#include <string.h>\n");
+    text->append("#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n");
+    text->append("#error CCX host view requires little-endian storage\n#endif\n");
+    text->append("_Static_assert(sizeof(void *) == ");
+    text->decimal(abi::target_pointer_size(target));
+    text->append(", \"CCX host view pointer size\");\n");
+    text->append("#define CCX_MEMORY __attribute__((may_alias, aligned(1)))\n"
+                 "typedef uint8_t ccx_u8 CCX_MEMORY;\n"
+                 "typedef int8_t ccx_s8 CCX_MEMORY;\n"
+                 "typedef uint16_t ccx_u16 CCX_MEMORY;\n"
+                 "typedef int16_t ccx_s16 CCX_MEMORY;\n"
+                 "typedef uint32_t ccx_u32 CCX_MEMORY;\n"
+                 "typedef uint64_t ccx_u64 CCX_MEMORY;\n"
+                 "typedef void *ccx_ptr CCX_MEMORY;\n");
+    text->append("#define CCX_DIV_TRAPS ");
+    text->append(!abi::strcmp(target->arch, "x86_64") ? "1\n" : "0\n");
+    text->append("#define CCX_DIV_BY_ZERO ");
+    text->append(!abi::strcmp(target->arch, "riscv64") ? "-1\n" : "0\n");
+    text->append("#define CCX_DIVISION(width, minimum) \\\n"
+                 "static inline __attribute__((unused)) uint##width##_t ccx_div_u##width( \\\n"
+                 "    uint##width##_t a, uint##width##_t b, int remainder) { \\\n"
+                 "    if (!b) { if (CCX_DIV_TRAPS) __builtin_trap(); \\\n"
+                 "        return remainder ? a : (uint##width##_t)CCX_DIV_BY_ZERO; } \\\n"
+                 "    return remainder ? a % b : a / b; \\\n"
+                 "} \\\n"
+                 "static inline __attribute__((unused)) uint##width##_t ccx_div_s##width( \\\n"
+                 "    uint##width##_t a, uint##width##_t b, int remainder) { \\\n"
+                 "    int##width##_t x = (int##width##_t)a, y = (int##width##_t)b; \\\n"
+                 "    if (!y) { if (CCX_DIV_TRAPS) __builtin_trap(); \\\n"
+                 "        return remainder ? a : (uint##width##_t)CCX_DIV_BY_ZERO; } \\\n"
+                 "    if (x == minimum && y == -1) { \\\n"
+                 "        if (CCX_DIV_TRAPS) __builtin_trap(); \\\n"
+                 "        return remainder ? 0 : a; \\\n"
+                 "    } \\\n"
+                 "    return (uint##width##_t)(remainder ? x % y : x / y); \\\n"
+                 "}\n"
+                 "CCX_DIVISION(32, INT32_MIN)\nCCX_DIVISION(64, INT64_MIN)\n"
+                 "#undef CCX_DIVISION\n#undef CCX_DIV_TRAPS\n#undef CCX_DIV_BY_ZERO\n#undef CCX_MEMORY\n\n");
+}
+
+extern "C" void ir_write_host_c(const types::Module *m, const types::Target *target, const char *path)
+{
+    Text text = {0};
+    HostIR writer = {&text, m, target, 0};
+    host_preamble(&text, target);
+    host_abi_layouts(&writer);
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = &m->functions[i];
+        text.append(f->declared ? "extern " : "static ");
+        writer.signature(f, "ccx_f", i, f->declared);
+        if (f->declared)
+            writer.native_name(f->name);
+        else
+            text.append(" __attribute__((unused))");
+        text.append(";\n");
+        if (!f->declared && (host_native_export(f) || host_needs_abi_wrapper(f))) {
+            if (!host_native_export(f))
+                text.append("static ");
+            writer.signature(f, "ccx_export", i, 1);
+            if (host_native_export(f))
+                writer.native_name(f->name);
+            else
+                text.append(" __attribute__((unused))");
+            text.append(";\n");
+        }
+    }
+    for (unsigned i = 0; i < m->global_count; ++i)
+        host_global(&writer, i, 0);
+    for (unsigned i = 0; i < m->global_count; ++i)
+        host_global(&writer, i, 1);
+    for (unsigned i = 0; i < m->count; ++i)
+        if (!m->functions[i].declared) {
+            host_body(&writer, &m->functions[i], i);
+            host_wrapper(&writer, &m->functions[i], i);
+        }
+    abi::host_write(path, text.data, text.size, 0);
+    abi::host_resize(text.data, 0);
+}

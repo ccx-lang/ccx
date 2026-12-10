@@ -46,6 +46,10 @@ for (const name of ["boolean", "static_assertions"]) {
     assert.equal(new WebAssembly.Instance(program).exports.run(), 42);
 }
 
+const span = exportsOf("span", ["read"], [1, 3, 5, 6, 7, 10]);
+assert.equal(span.read(1), 42);
+assert.throws(() => span.read(3), WebAssembly.RuntimeError);
+
 const unreachable = new WebAssembly.Module(fs.readFileSync(`${directory}/unreachable.wasm`));
 const unreachableExports = new WebAssembly.Instance(unreachable).exports;
 assert.equal(unreachableExports.probe(0), 42);

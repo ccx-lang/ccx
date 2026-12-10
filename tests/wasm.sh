@@ -21,6 +21,18 @@ cmp "$output/core.wasm" "$output/roundtrip.wasm"
     tests/language/boolean.ccx -o "$output/boolean.wasm"
 "$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.static_assertions::main \
     tests/language/static_assertions.ccx -o "$output/static_assertions.wasm"
+cat > "$tmp/span.ccx" <<'EOF'
+module tests.span32;
+
+int read(unsigned index)
+{
+    const int values[3] = {12, 42, 7};
+    span const int selected = span_sub(values, index, 1);
+    return selected[0];
+}
+EOF
+"$ccx" --target=wasm32-none --emit=exe --wasm-export=read=tests.span32::read \
+    "$tmp/span.ccx" -o "$output/span.wasm"
 "$ccx" --target=wasm32-none --emit=exe --wasm-export=probe=unreachable_probe \
     --wasm-export=run=tests.unreachable_fixture::main \
     tests/language/unreachable.ccx -o "$output/unreachable.wasm"
@@ -252,7 +264,7 @@ if [ "$mode" = '--compile-only' ]; then
 fi
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 1024; ++i) printf "extern @f%d() -> i32;\n", i }'
+    awk 'BEGIN { for (i = 0; i < 1280; ++i) printf "extern @f%d() -> i32;\n", i }'
 } > "$tmp/function-limit.o"
 reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
     --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"
@@ -273,7 +285,7 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean static_assertions unreachable flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean static_assertions span unreachable flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;

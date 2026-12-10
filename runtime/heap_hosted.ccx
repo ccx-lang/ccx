@@ -1,0 +1,15 @@
+module runtime.heap_hosted;
+
+extern "C" void *realloc(void *memory, unsigned long size);
+extern "C" void free(void *memory);
+
+extern "C" void *__ccx_heap_resize(void *memory, unsigned long long size)
+{
+    if (!size) {
+        free(memory);
+        return 0;
+    }
+    if (size > ~(unsigned long)0)
+        return 0;
+    return realloc(memory, (unsigned long)size);
+}

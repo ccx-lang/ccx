@@ -316,7 +316,7 @@ mkdir -p build
 - 用 `extern @name(%arg: i32) -> i32;` 声明跨对象函数。间接调用 `%r = icall i32 %callback(i32 41)` 显式记录参数类型。聚合用 `byval(大小, 对齐)` 记录跨调用布局。聚合返回通过 `call byval(大小, 对齐) %dest, @f(...)` 指定结果存储。
 - RV64 小聚合使用寄存器、栈或两者，大聚合通过指向调用方副本的地址传递。AArch64 的大聚合返回地址使用 `x8`，放不进剩余参数寄存器的小聚合完整进入栈。x86-64 的大聚合参数按值落栈，返回使用隐藏指针。[RISC-V 整数调用约定](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#integer-calling-convention) · [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
-当前 IR 模块可容纳 1024 个函数和 4096 个全局对象。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，机器码区上限为 4 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx)
+当前 IR 模块可容纳 1280 个函数和 4096 个全局对象。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，机器码区上限为 4 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx)
 
 `make check` 运行编译、编码、对象互操作和优化回归。原生单测默认只运行基线范围，变异得分由 `make quality` 运行，设置 `CCX_NATIVE_SCOPE=full` 时 `make check` 也运行完整范围。执行目标程序所需运行环境和提交门禁见 [开发门禁](#开发门禁)。五个目标的重建流程见 [零依赖与自举](#零依赖与自举)。
 
@@ -343,6 +343,10 @@ mkdir -p build
 独占所有权转入共享时直接建立第一份强引用。弱引用保存同一个句柄值，通过校验代次与强计数尝试提升。最后一份所有权释放时先使句柄失效，再清理元素和释放载荷，最后把槽放回空闲链表。元素清理可以分配新对象或释放别的对象，析构完成后按槽号重新定位表项。
 
 句柄表由同一线程访问，分配接口由调用方提供。引用提升区分对象不可用和计数耗尽，分配区分空结果、内存不足和尺寸溢出。编译器降级使用的地址解析在所有者或强引用存活期间进行。[原生运行时回归](tests/native/support/managed_heap.ccx)
+
+[`runtime.heap_abi`](runtime/heap_abi.ccx) 提供编译器生成的调用入口，`__ccx_heap_` 前缀的 C ABI 符号保留给该模块。构建清单另外选择分配器模块，实现公开的 `extern "C" void *__ccx_heap_resize(void *memory, unsigned long long size);`。空地址和正大小分配新块，大小为零释放原块，扩容失败保留原块并返回空地址。正大小的结果满足目标支持的对象对齐。`runtime.heap_hosted` 在 macOS 上通过 `realloc` 和 `free` 实现这个接口。[macOS 清单](tests/language/managed_heap_macos.build)
+
+含受管字段的堆元素由编译器生成私有清理函数。清理函数从末尾元素向前遍历，按字段声明逆序释放元素持有的句柄。运行时在调用清理函数前使外层句柄失效，完成清理后再归还载荷。
 
 ## CCX 原生覆盖率
 
@@ -448,6 +452,8 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 `ccx build MANIFEST --emit=host-c -o FILE` 提供开发验证使用的标准 C 输出。目前支持一个使用 C 链接声明的实现模块及其声明接口和目标常量导入。有源码接口时，清单用 `entry` 选择实现模块，构建器在 C 输出旁生成 `.deps.h`，供宿主编译器读取接口。构建先用模块前端检查源码，再生成带源码位置的 C。字节操作模块由本次构建出的编译器投影。该投影供宿主单元测试、LLVM 覆盖率、模糊测试和源码变异使用。目标运行回归直接编译同一个模块。宿主 `make` 从固定历史版本构建开发用 C 输出工具，生成编译器前端、目标描述、IR、机器码、ELF、构建驱动和命令行入口等模块的宿主 C。这些模块从共享模块导入类型和 C ABI 声明。宿主种子链中的 `132873d` 引入了 `#attr[noreturn]`，用于投影采用该写法的 ABI、编译器和宿主运行时源码。仅提供源码快照的开发环境可通过 `HOST_VIEW_CCX` 指定对应的宿主工具。[字节操作模块](runtime/bytes.ccx)
 
 宿主 C 输出依据前端已经解析的方法名和接收者类型，将 `impl` 中的方法表示为普通 C 函数。每个块先发出函数原型。定义和调用都使用同一个生成的函数名，接收者作为第一个参数。非左值接收者复制进复合字面量，与目标代码中的临时副本一致。只有模块分析结束时仍为内部链接的方法才加 `static`。方法体保留原始源码行号，供 Clang 插桩和 LLVM 覆盖率报告使用。门禁用同一份用例生成宿主 C 与三个目标的 ELF，验证前向调用、`const`、函数指针字段、接收者单次求值，以及 `?:`、赋值和逗号结果作为接收者时只修改副本。[宿主与目标共用的用例](tests/modules/impl_host.ccx)
+
+使用受管类型时，宿主 C 输出从验证后的 IR 生成一个包含已选模块的 C 编译单元。标签和块参数传递沿用 IR 控制流。所有权转交、逆序清理和越界陷入使用前端已生成的操作。CCX 模块内的聚合参数通过独立副本传递，普通 C ABI 聚合由宿主编译器按目标的大小和对齐分类。生成的 `#line` 保留操作的源码位置。macOS 回归用 Clang 编译投影并执行普通 C 对象互操作及正反例。[宿主 C 与原生回归](tests/language/managed_heap_macos.sh)
 
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit/unit.ccx)
 

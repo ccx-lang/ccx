@@ -29,7 +29,7 @@ export enum {
     MAX_REG_ARGS = 16,
     MAX_ARGS = 32,
     MAX_BYVAL = 4096,
-    MAX_FUNCS = 1024,
+    MAX_FUNCS = 1280,
     MAX_GLOBALS = 4096,
     MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
     MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
@@ -275,6 +275,7 @@ export typedef struct {
     DataRelocation *relocations;
     unsigned relocation_count, relocation_capacity;
     unsigned coverage_storage; /* One-based index of the runtime counter-base pointer. */
+    int managed_host_view;
 } Module;
 
 export typedef void (*IRPassRun)(Module *module, const Target *target, void *state);
@@ -405,6 +406,8 @@ export struct SourceModule {
     Parser body;
     HostEdit *host_edits;
     unsigned host_edit_count, host_edit_capacity;
+    Location host_error_loc;
+    const char *host_error;
     SourceImport *imports;
     unsigned elf_reloc_count;
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];

@@ -12,6 +12,8 @@ mkdir -p "$out"
 "$ccx" --target="$target" --emit=exe tests/language/boolean.ccx -o "$out/boolean.exe"
 "$ccx" --target="$target" --emit=exe tests/language/static_assertions.ccx -o "$out/static_assertions.exe"
 "$ccx" --target="$target" -O1 --emit=exe tests/language/unreachable.ccx -o "$out/unreachable.exe"
+"$ccx" build tests/language/managed_heap_allocator.build --target-file="targets/$target.target" \
+    -O1 -o "$out/managed-heap.exe"
 if [ -n "$clang" ]; then
     "$ccx" --target="$target" --emit=obj tests/interop/coff/coff_abi.ccx -o "$out/ccx.obj"
     "$ccx" --emit=obj tests/interop/coff/coff_bss.ir -o "$out/bss.obj"
