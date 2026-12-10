@@ -1132,8 +1132,8 @@ printf 'target targets/riscv64-linux-lp64.target\nmodule tests.static_assertions
     > "$tmp/static_assertions.build"
 "$ccx" build "$tmp/static_assertions.build" --emit=host-c -o "$tmp/static_assertions.c"
 grep -Fxq '_Static_assert(1, "");' "$tmp/static_assertions.c"
-grep -Fq '/* static_assert text in comments and messages' "$tmp/static_assertions.c"
-grep -Fq '"static_assert " "message"' "$tmp/static_assertions.c"
+grep -Fxq '/* static_assert and alignof(int) text in comments survives the host C view. */' "$tmp/static_assertions.c"
+grep -Fq '"static_assert " "message with alignof(int)"' "$tmp/static_assertions.c"
 if [ -n "$clang" ]; then
     "$clang" -std=c11 -pedantic-errors -Werror "$tmp/static_assertions.c" -o "$tmp/static_assertions_host"
     status=0
