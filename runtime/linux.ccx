@@ -37,7 +37,8 @@ extern "C" unsigned long host_monotonic_ns(void);
 
 static void kill_test_groups(void);
 
-static _Noreturn void exit_without_profile(int status)
+#attr[noreturn]
+static void exit_without_profile(int status)
 {
     for (;;)
         __ccx_syscall6_raw(status, 0, 0, 0, 0, 0, linux::SYS_EXIT);
@@ -107,7 +108,8 @@ extern "C" void host_diagnostic(Location loc, const char *message, const char *d
     diagnostic("\n");
 }
 
-_Noreturn extern "C" void fail(Location loc, const char *message, const char *detail)
+#attr[noreturn]
+extern "C" void fail(Location loc, const char *message, const char *detail)
 {
     kill_test_groups();
     host_diagnostic(loc, message, detail);
@@ -478,8 +480,9 @@ static long test_signal_mask(unsigned long *saved, int block)
 
 /* Runs in the forked child: start a process group for the test and its descendants, take input
    from /dev/null and send output to the files the parent opened, then execute the program. */
-static _Noreturn void exec_test(char **arguments, char **environment, long output, long errors,
-                               unsigned long *signal_mask)
+#attr[noreturn]
+static void exec_test(char **arguments, char **environment, long output, long errors,
+                      unsigned long *signal_mask)
 {
     const char *file = arguments[0], *end = file;
     long input;

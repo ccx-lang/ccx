@@ -1,0 +1,1 @@
+- 开发流程 | 修复 | macOS x86-64 Intel 自举任务改用 LLVM 官方发布的 20.1.7 x86-64 二进制包，避免 Homebrew 缺少 Intel 预编译包时从源码编译 LLVM 而超时。

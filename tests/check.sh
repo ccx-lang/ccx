@@ -1441,13 +1441,6 @@ awk '/^  call void @stop\(\)$/ { getline; if ($0 == "  unreachable") found = 1 }
 "$ccx" --emit=obj "$tmp/noreturn.ir" -o "$tmp/noreturn.o"
 "$ccx" --emit=obj "$tmp/stop.ir" -o "$tmp/stop.o"
 "$ccx" --target=riscv64-linux-lp64 --emit=exe "$tmp/noreturn.o" "$tmp/stop.o" -o "$tmp/noreturn"
-printf 'module t.invalid_noreturn;\n_Noreturn void stop(void) { return; }\n' > "$tmp/invalid_noreturn.ccx"
-if "$ccx" --emit=obj "$tmp/invalid_noreturn.ccx" -o "$tmp/rejected" 2>"$tmp/error"; then
-    exit 1
-fi
-grep -q "noreturn function cannot return" "$tmp/error"
-test ! -e "$tmp/rejected"
-
 reject_function_attribute()
 {
     printf 'module t.invalid_noreturn;\n%s\n' "$1" > "$tmp/invalid_function_attribute.ccx"
@@ -1464,6 +1457,18 @@ reject_function_attribute '#attr[,noreturn] void stop(void);' '7: unknown functi
 reject_function_attribute '#attr[noreturn,,] void stop(void);' '16: unknown function attribute: ,'
 reject_function_attribute 'export #attr[noreturn] void stop(void);' '8: #attr must precede export'
 reject_function_attribute '#attr[noreturn]' '1: #attr requires a function declaration'
+reject_function_attribute '_Noreturn extern "C" void stop(void); int main(void) { return 0; }' \
+    '1: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'extern "C" _Noreturn void stop(void); int main(void) { return 0; }' \
+    '12: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'int main(void) { int _Noreturn = 1; return _Noreturn; }' \
+    '22: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'struct S { int _Noreturn; }; int main(void) { return 0; }' \
+    '16: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'void f(int _Noreturn); int main(void) { return 0; }' \
+    '12: _Noreturn was replaced by #attr[noreturn]'
+reject_function_attribute 'enum E { _Noreturn }; int main(void) { return 0; }' \
+    '10: _Noreturn was replaced by #attr[noreturn]'
 reject_function_attribute 'void stop(#attr[noreturn] int status);' '11: expected identifier: #'
 reject_function_attribute '[[noreturn]] void stop(void);' '1: expected identifier: ['
 reject_function_attribute 'void stop [[noreturn]] (void);' '12: expected identifier: ['

@@ -69,6 +69,10 @@ class PackageTest(unittest.TestCase):
                 files = {member.name.split("/", 1)[-1]: member for member in tar.getmembers() if member.isfile()}
                 self.assertEqual(set(files), {*package.package_members(self.source), "bin/ccx", "BUILDINFO"})
                 self.assertEqual(tar.extractfile(files["bin/ccx"]).read(), binary.read_bytes())
+                readme = tar.extractfile(files["share/doc/ccx/README.md"]).read().decode("utf-8")
+                self.assertIn('src="assets/ccx.svg"', readme)
+                logo = tar.extractfile(files["share/doc/ccx/assets/ccx.svg"]).read()
+                self.assertEqual(logo, (self.source / "assets/ccx.svg").read_bytes())
                 info = tar.extractfile(files["BUILDINFO"]).read().decode()
                 for line in (f"commit {COMMIT}", f"target {target}", f"bin/ccx sha256:{package.digest(binary)}",
                              "stage 3 command compiler build", "bootstrap python3 tools/"):

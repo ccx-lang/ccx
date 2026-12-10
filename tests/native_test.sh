@@ -317,7 +317,8 @@ SOURCE
 cat > "$work/process_macos.ccx" <<'SOURCE'
 module tests.process_macos;
 
-extern "C" _Noreturn void exit(int status);
+#attr[noreturn]
+extern "C" void exit(int status);
 extern "C" long write(int fd, const void *bytes, unsigned long size);
 
 export void leave(int status)
@@ -1171,7 +1172,8 @@ module tests.skips;
 typedef struct { int a, b; } Pair;
 static int calls;
 static Pair pair(int a) { Pair p = {a, a}; return p; }
-static _Noreturn void stop(void) { for (;;) {} }
+#attr[noreturn]
+static void stop(void) { for (;;) {} }
 static int both(int a, int b) { return a && b; }
 static void notify(void) { calls++; }
 static void ping(void) { notify(); }

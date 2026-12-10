@@ -4464,20 +4464,17 @@ static void external(Frontend *c)
     Declarator decl;
     char id_text[types::NAME_SIZE], symbol[types::NAME_SIZE];
     source::Location loc = c->p->loc;
-    int id, declared = 0, internal = 0, alias = 0, no_return = 0, method_record = -1, c_abi = 0;
+    int id, declared = 0, internal = 0, alias = 0, method_record = -1, c_abi = 0;
     CType base, type;
     unsigned first_reference;
     FunctionAttributes attributes = function_attributes(c);
     const char *declaration_start;
-    const char *function_required = attributes == FUNCTION_ATTRIBUTES_NONE ?
-                                    "_Noreturn requires a function declaration" :
-                                    "#attr requires a function declaration";
     c->exporting = abi::take(c->p, "export");
     declaration_start = c->p->token_start;
     if (attributes != FUNCTION_ATTRIBUTES_NONE &&
         (!c->p->text[0] || is(c, "#") || is(c, "import") ||
          abi::static_assert_keyword(c->p->text) || impl_header(c)))
-        abi::fail(loc, function_required, 0);
+        abi::fail(loc, "#attr requires a function declaration", 0);
     if (c->test.source && c->exporting)
         abi::fail(loc, "test source cannot export declarations", 0);
     if (impl_header(c)) {
@@ -4512,10 +4509,8 @@ static void external(Frontend *c)
         static_assertion(c);
         return;
     }
-    while (is(c, "_Noreturn") || is(c, "static") || is(c, "extern") || is(c, "typedef")) {
-        if (abi::take(c->p, "_Noreturn"))
-            no_return = 1;
-        else if (abi::take(c->p, "static"))
+    while (is(c, "static") || is(c, "extern") || is(c, "typedef")) {
+        if (abi::take(c->p, "static"))
             internal++;
         else if (abi::take(c->p, "extern")) {
             declared++;
@@ -4534,8 +4529,8 @@ static void external(Frontend *c)
         abi::fail(loc, "conflicting storage classes", 0);
     base = base_type(c, 1);
     if (alias) {
-        if (no_return || attributes != FUNCTION_ATTRIBUTES_NONE)
-            abi::fail(loc, function_required, 0);
+        if (attributes != FUNCTION_ATTRIBUTES_NONE)
+            abi::fail(loc, "#attr requires a function declaration", 0);
         typedef_names(c, base, 0, 1);
         return;
     }
@@ -4546,8 +4541,8 @@ static void external(Frontend *c)
                 abi::fail(loc, "expected a named structure owned by the exporting module", r->name);
             r->exported = 1;
         }
-        if (no_return || attributes != FUNCTION_ATTRIBUTES_NONE)
-            abi::fail(loc, function_required, 0);
+        if (attributes != FUNCTION_ATTRIBUTES_NONE)
+            abi::fail(loc, "#attr requires a function declaration", 0);
         return;
     }
     first_reference = usage_mark(c);
@@ -4583,8 +4578,8 @@ static void external(Frontend *c)
         if (!abi::strncmp(id_text, "__ccx_m_", 8))
             abi::fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
-            if (no_return || attributes != FUNCTION_ATTRIBUTES_NONE)
-                abi::fail(loc, function_required, id_text);
+            if (attributes != FUNCTION_ATTRIBUTES_NONE)
+                abi::fail(loc, "#attr requires a function declaration", id_text);
             file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
             while (abi::take(c->p, ",")) {
                 first_reference = usage_mark(c);
@@ -4622,13 +4617,10 @@ static void external(Frontend *c)
     if (c->exporting && !c_abi)
         c->function_exports[id] = c->unit;
     if (attributes == FUNCTION_ATTRIBUTES_NORETURN) {
-        if (c->host_c && !no_return)
-            abi::strcpy(host_edit(c, declaration_start, declaration_start)->text, "_Noreturn ");
-        no_return = 1;
-    }
-    if (no_return) {
         types::Function *f = &c->module->functions[id];
         unsigned i;
+        if (c->host_c)
+            abi::strcpy(host_edit(c, declaration_start, declaration_start)->text, "_Noreturn ");
         if (c->cached_returns[id])
             abi::fail(loc, "noreturn function cannot return", f->name);
         for (i = 0; i < f->operations; ++i)
