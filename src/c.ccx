@@ -4445,6 +4445,8 @@ static FunctionAttributes function_attributes(Frontend *c)
     while (!is(c, "]")) {
         if (!is(c, "noreturn"))
             abi::fail(c->p->loc, "unknown function attribute", c->p->text);
+        if (attributes == FUNCTION_ATTRIBUTES_NORETURN)
+            abi::fail(c->p->loc, "duplicate function attribute", c->p->text);
         attribute_token(c, "noreturn");
         if (is(c, "("))
             abi::fail(c->p->loc, "noreturn attribute takes no arguments", 0);
@@ -4473,7 +4475,8 @@ static void external(Frontend *c)
     c->exporting = abi::take(c->p, "export");
     declaration_start = c->p->token_start;
     if (attributes != FUNCTION_ATTRIBUTES_NONE &&
-        (is(c, "#") || is(c, "import") || abi::static_assert_keyword(c->p->text) || impl_header(c)))
+        (!c->p->text[0] || is(c, "#") || is(c, "import") ||
+         abi::static_assert_keyword(c->p->text) || impl_header(c)))
         abi::fail(loc, function_required, 0);
     if (c->test.source && c->exporting)
         abi::fail(loc, "test source cannot export declarations", 0);
@@ -4487,7 +4490,7 @@ static void external(Frontend *c)
         types::Parser look = *c->p;
         abi::next(&look);
         if (!abi::strcmp(look.text, "attr"))
-            abi::fail(loc, "#attr must precede a function declaration", 0);
+            abi::fail(c->p->loc, "#attr must precede export", 0);
         if (!c->exporting) {
             int test = !abi::strcmp(look.text, "test");
             if (test || !abi::strcmp(look.text, "mutate")) {

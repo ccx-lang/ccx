@@ -1458,7 +1458,12 @@ reject_function_attribute '#attr[noreturn] void stop(void) {}' '1: control reach
 reject_function_attribute '#attr[] int value;' '1: #attr requires a function declaration: value'
 reject_function_attribute '#attr[noreturn(1)] void stop(void);' '15: noreturn attribute takes no arguments'
 reject_function_attribute '#attr[unknown] void stop(void);' '7: unknown function attribute: unknown'
-reject_function_attribute 'export #attr[noreturn] void stop(void);' '1: #attr must precede a function declaration'
+reject_function_attribute '#attr[noreturn, noreturn] extern "C" void stop(void); int main(void) { return 0; }' \
+    '17: duplicate function attribute: noreturn'
+reject_function_attribute '#attr[,noreturn] void stop(void);' '7: unknown function attribute: ,'
+reject_function_attribute '#attr[noreturn,,] void stop(void);' '16: unknown function attribute: ,'
+reject_function_attribute 'export #attr[noreturn] void stop(void);' '8: #attr must precede export'
+reject_function_attribute '#attr[noreturn]' '1: #attr requires a function declaration'
 reject_function_attribute 'void stop(#attr[noreturn] int status);' '11: expected identifier: #'
 reject_function_attribute '[[noreturn]] void stop(void);' '1: expected identifier: ['
 reject_function_attribute 'void stop [[noreturn]] (void);' '12: expected identifier: ['
