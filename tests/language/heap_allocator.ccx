@@ -11,8 +11,10 @@ static unsigned initializations;
 extern "C" void *__ccx_heap_resize(void *old, unsigned long long bytes)
 {
     if (!bytes) {
-        if (old)
+        if (old) {
             released[released_count++] = ((unsigned long long *)old)[-1];
+            ((unsigned char *)old)[0] = 0;
+        }
         return 0;
     }
     if (old || bytes >= sizeof storage)
@@ -39,6 +41,21 @@ struct Fields {
     heap char first;
     heap char second;
 };
+
+struct Pair { int first, second; };
+
+static struct Pair comma_result(void)
+{
+    heap struct Pair items[1] = {{20, 22}};
+    return (0, (0, items[0]));
+}
+
+static struct Pair assignment_result(void)
+{
+    heap struct Pair items[1];
+    struct Pair replacement = {19, 23};
+    return items[0] = replacement;
+}
 
 static heap char make(unsigned count)
 {
@@ -102,5 +119,9 @@ export int main(void)
     heap const int values[2] = {initialize_value()};
     if (initializations != 1 || values[0] != 42 || values[1])
         return 6;
+    struct Pair comma = comma_result();
+    struct Pair assignment = assignment_result();
+    if (comma.first != 20 || comma.second != 22 || assignment.first != 19 || assignment.second != 23)
+        return 11;
     return 42;
 }

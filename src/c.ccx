@@ -58,10 +58,11 @@ typedef struct {
     types::Value value;
     int lvalue, coverage_form;
     unsigned borrow_root;
+    int through_pointer;
 } Expr;
 
 /* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
-enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4 };
+enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4, HEAP_VIEW = 5 };
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
 enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
@@ -69,7 +70,7 @@ enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_
 typedef struct {
     char name[types::NAME_SIZE];
     Expr object;
-    int alias, global_index;
+    int alias, global_index, initializing;
 } Local;
 
 typedef struct {
@@ -1305,7 +1306,7 @@ static types::Value integer(source::Location loc, types::int64_t n)
 
 static Expr rvalue(CType type, types::Value value)
 {
-    return (Expr){type, value, 0, 0, 0};
+    return (Expr){type, value, 0, 0, 0, 0};
 }
 
 static Expr decay(Frontend *c, Expr e)
@@ -1348,7 +1349,7 @@ static Expr object(Frontend *c, CType type, source::Location loc)
     op->type = types::PTR;
     op->size = size;
     op->alignment = align;
-    return (Expr){type, c->result(op, types::PTR), 1, 0, 0};
+    return (Expr){type, c->result(op, types::PTR), 1, 0, 0, 0};
 }
 
 static types::Value load(Frontend *c, Expr e, source::Location loc)
@@ -1403,7 +1404,8 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     CType t = m->type;
     if (c->types[parent.type].qualified)
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue, 0, parent.borrow_root};
+    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc),
+                  parent.lvalue, 0, parent.borrow_root, parent.through_pointer};
 }
 
 static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Location loc)
@@ -1415,7 +1417,7 @@ static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Locati
 
 static Expr array_object(Frontend *c, Expr parent, unsigned i, source::Location loc)
 {
-    Expr first = {array_element(c, parent.type), parent.value, parent.lvalue, 0, 0};
+    Expr first = {array_element(c, parent.type), parent.value, parent.lvalue, 0, 0, 0};
     return indexed_object(c, first, i, loc);
 }
 
@@ -1778,7 +1780,7 @@ static types::Value call_argument(Frontend *c, Expr actual, CType type, source::
         return convert(c, actual, type, loc);
     if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
         abi::fail(loc, "by-value argument requires a compatible structure", 0);
-    if (actual.lvalue == HEAP_ELEMENT || volatile_object(c, actual.type)) {
+    if (actual.lvalue == HEAP_ELEMENT || actual.lvalue == HEAP_VIEW || volatile_object(c, actual.type)) {
         Expr temp = object(c, qualification(c, type, 0), loc);
         copy_object(c, temp, actual, loc);
         return temp.value;
@@ -2011,9 +2013,9 @@ static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::L
 static Expr span_field(Frontend *c, Expr view, int length, source::Location loc)
 {
     if (!length)
-        return (Expr){pointer(c, c->types[view.type].ref), view.value, LVALUE, 0, 0};
+        return (Expr){pointer(c, c->types[view.type].ref), view.value, LVALUE, 0, 0, 0};
     types::Value address = pointer_add(c, view.value, integer(loc, span_length_offset(c->target)), loc);
-    return (Expr){scalar(c, C_ULLONG), address, LVALUE, 0, 0};
+    return (Expr){scalar(c, C_ULLONG), address, LVALUE, 0, 0, 0};
 }
 
 static Expr span_make(Frontend *c, CType type, types::Value address, types::Value count,
@@ -2035,6 +2037,8 @@ static CType span_element_type(Frontend *c, Expr source, source::Location loc)
     if (tag == C_SPAN || tag == C_HEAP)
         return c->types[source.type].ref;
     if (tag == C_ARRAY) {
+        if (source.through_pointer)
+            abi::fail(loc, "span requires a stable array or heap owner", 0);
         int id = abi::ir_value(c->fn, source.value.name);
         CType element = array_element(c, source.type);
         if (id >= 0 && c->fn->def[id].order >= 0) {
@@ -2079,7 +2083,7 @@ static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
     types::Operation *op = c->append(loc, types::ADDRESS);
     op->type = types::PTR;
     abi::strcpy(op->name, g->name);
-    Expr expr = {c->global_types[index], c->result(op, types::PTR), 1, 0, 0};
+    Expr expr = {c->global_types[index], c->result(op, types::PTR), 1, 0, 0, 0};
     if (c->coverage && g->initial && c->types[expr.type].qualified == QUAL_CONST && integer_type(c, expr.type)) {
         /* Integer initializers are already stored in the target representation. */
         unsigned i = 0;
@@ -2653,6 +2657,8 @@ static Expr primary(Frontend *c)
         int f;
         if (entry) {
             Expr object = entry->object;
+            if (entry->initializing)
+                abi::fail(loc, "managed structure cannot refer to itself in its initializer", id);
             if (entry->alias)
                 abi::fail(loc, "typedef name is not an expression", id);
             if (entry->global_index >= 0)
@@ -2885,7 +2891,7 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
     Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
                                      arguments, loc);
     unsigned root = base.borrow_root ? base.borrow_root : local_object(c, base);
-    return (Expr){c->types[base.type].ref, address.value, HEAP_ELEMENT, 0, root};
+    return (Expr){c->types[base.type].ref, address.value, HEAP_ELEMENT, 0, root, 0};
 }
 
 static void trap_if(Frontend *c, Expr condition, source::Location loc)
@@ -2904,7 +2910,7 @@ static Expr view_element(Frontend *c, CType element, types::Value base, types::V
 {
     unsigned alignment, size = layout(c, element, &alignment, loc);
     Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", scalar(c, C_ULLONG), position, integer(loc, size), loc);
-    return (Expr){element, pointer_add(c, base, bytes.value, loc), HEAP_ELEMENT, 0, root};
+    return (Expr){element, pointer_add(c, base, bytes.value, loc), HEAP_ELEMENT, 0, root, 0};
 }
 
 static Expr bounded_element(Frontend *c, CType element, types::Value base, types::Value position,
@@ -3033,8 +3039,9 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
                     abi::fail(loc, "weak heap must be promoted before accessing elements", 0);
                 base = heap_element(c, base, index, loc);
             } else {
+                int through_pointer = base.through_pointer || kind(c, base.type) != C_ARRAY;
                 address = pointer_arithmetic(c, base, index, 0, 1, loc);
-                base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0};
+                base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0, through_pointer};
             }
             continue;
         }
@@ -3042,12 +3049,12 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
         if (arrow) {
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
-            base = (Expr){inner, load(c, base, loc), 1, 0, 0};
+            base = (Expr){inner, load(c, base, loc), 1, 0, 0, 1};
         } else {
             abi::expect(p, ".");
             if (base.lvalue == AGGREGATE_TEMPORARY && managed_record(c, base.type))
                 abi::fail(loc, "store the managed return before accessing its fields", 0);
-            if (base.lvalue == AGGREGATE_VIEW)
+            if (base.lvalue == AGGREGATE_VIEW || base.lvalue == HEAP_VIEW)
                 base = aggregate_temporary(c, base, loc);
         }
         if (kind(c, base.type) != C_RECORD || !base.lvalue)
@@ -3203,7 +3210,7 @@ static Expr unary_expression(Frontend *c)
     if (abi::take(p, "*")) {
         Expr e = decay(c, unary(c));
         CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
-        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0};
+        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, 1};
     }
     if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
@@ -3368,7 +3375,7 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
     int aggregate = kind(c, type) == C_RECORD;
     block->param_base = abi::ir_define(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc), (int)id, -1);
     c->enter_block(id);
-    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0, 0};
+    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0, 0, 0};
 }
 
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
@@ -3540,9 +3547,9 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, sourc
     jump_value(c, loop, integer(loc, 0), loc);
     offset = merge(c, loop, wide, loc);
     from = (Expr){qualification(c, byte, volatile_object(c, source.type) ? QUAL_VOLATILE : 0),
-                  pointer_add(c, source.value, offset.value, loc), LVALUE, 0, 0};
+                  pointer_add(c, source.value, offset.value, loc), LVALUE, 0, 0, 0};
     to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
-                pointer_add(c, dest.value, offset.value, loc), LVALUE, 0, 0};
+                pointer_add(c, dest.value, offset.value, loc), LVALUE, 0, 0, 0};
     store(c, to, load(c, from, loc), loc);
     next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
@@ -3681,7 +3688,8 @@ static Expr assignment_expression(Frontend *c)
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
-        return (Expr){lhs.type, lhs.value, AGGREGATE_VIEW, 0, 0};
+        int view = lhs.lvalue == HEAP_ELEMENT ? HEAP_VIEW : AGGREGATE_VIEW;
+        return (Expr){lhs.type, lhs.value, view, 0, 0, 0};
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
@@ -3717,7 +3725,9 @@ static Expr expression(Frontend *c)
         e = decay(c, e);
         int flags = (e.coverage_form & ~COVERAGE_LOGIC) | effects | coverage_effect(c, e);
         if (e.lvalue && kind(c, e.type) == C_RECORD) {
-            if (e.lvalue != AGGREGATE_TEMPORARY)
+            if (e.lvalue == HEAP_ELEMENT)
+                e.lvalue = HEAP_VIEW;
+            else if (e.lvalue != AGGREGATE_TEMPORARY && e.lvalue != HEAP_VIEW)
                 e.lvalue = AGGREGATE_VIEW;
         } else if (e.lvalue)
             e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
@@ -3735,7 +3745,7 @@ static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, source::Lo
     Expr cursor, test;
     jump_value(c, loop, dest.value, loc);
     cursor = merge(c, loop, address, loc);
-    store(c, (Expr){byte, cursor.value, 1, 0, 0}, integer(loc, 0), loc);
+    store(c, (Expr){byte, cursor.value, 1, 0, 0, 0}, integer(loc, 0), loc);
     next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
     c->branch(test, end, step, loc, 0, (source::Location){0}, (source::Location){0});
@@ -3983,6 +3993,7 @@ static Local *local(Frontend *c, const char *name, Expr object, int alias, unsig
     l->object = object;
     l->alias = alias;
     l->global_index = -1;
+    l->initializing = 0;
     return l;
 }
 
@@ -4069,7 +4080,7 @@ static Expr heap_drop_callback(Frontend *c, CType element, unsigned stride, sour
         c->enter_block(body);
         Expr index = compute(c, types::BINARY, "sub.wrap.i64", wide, count.value, integer(loc, 1), loc);
         Expr offset = compute(c, types::BINARY, "mul.wrap.i64", wide, index.value, integer(loc, stride), loc);
-        Expr payload = {element, pointer_add(c, base, offset.value, loc), LVALUE, 0, 0};
+        Expr payload = {element, pointer_add(c, base, offset.value, loc), LVALUE, 0, 0, 0};
         managed_fields(c, payload, 1, loc);
         jump_value(c, head, index.value, loc);
         c->enter_block(done);
@@ -4139,7 +4150,7 @@ static void heap_initialize(Frontend *c, CType element, types::Value handle,
     c->branch(allocation, initialize_block, done, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(initialize_block);
     Expr data = heap_unary_call(c, "__ccx_heap_data", pointer(c, scalar(c, C_VOID)), allocation, loc);
-    Expr first = {element, data.value, HEAP_ELEMENT, 0, 0};
+    Expr first = {element, data.value, HEAP_ELEMENT, 0, 0, 0};
     unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
     enter_expression(c);
     initialize_array(c, first, count, loc);
@@ -4239,7 +4250,7 @@ static void declaration(Frontend *c, unsigned scope)
         if (static_storage) {
             unsigned index = c->module->global_count;
             char symbol[types::NAME_SIZE];
-            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1, 0, 0}, 0, scope, loc);
+            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1, 0, 0, 0}, 0, scope, loc);
             abi::strcpy(symbol, "ccx.static.");
             decimal(symbol + abi::strlen(symbol), index);
             entry->global_index = (int)index;
@@ -4248,11 +4259,14 @@ static void declaration(Frontend *c, unsigned scope)
             int initialized = abi::take(c->p, "=");
             CType allocation = initialized ? complete_array(c, type, loc) : type;
             Expr dest = object(c, allocation, loc);
+            int managed = managed_record(c, allocation);
             Local *entry = local(c, name_text, dest, 0, scope, loc);
             entry->object.type = type;
             if (initialized) {
                 unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
+                entry->initializing = managed;
                 initialize(c, dest, loc);
+                entry->initializing = 0;
                 if (c->coverage && c->types[allocation].qualified == QUAL_CONST && integer_type(c, allocation)) {
                     const types::Operation *init = &c->fn->op[c->fn->operations - 1];
                     types::int64_t literal;
@@ -4263,7 +4277,7 @@ static void declaration(Frontend *c, unsigned scope)
                 c->coverage_end(region, c->p->previous_end);
             }
             entry->object.type = allocation;
-            if (managed_record(c, allocation)) {
+            if (managed) {
                 if (!initialized)
                     managed_fields(c, dest, 0, loc);
                 register_managed_local(c, dest);
@@ -4970,7 +4984,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         if (!decl->params[i].name[0])
             abi::fail(loc, "parameter name required in definition", f->name);
         if (f->def[i].byval.size) {
-            dest = (Expr){t, incoming, 1, 0, 0};
+            dest = (Expr){t, incoming, 1, 0, 0, 0};
         } else {
             dest = object(c, t, loc);
             /* The spill of each parameter is a mutation site at the parameter. A method receiver

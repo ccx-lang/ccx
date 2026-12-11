@@ -108,6 +108,27 @@ reject 2:53 'goto skips managed initialization: inside' \
 reject 2:91 'switch label skips managed initialization' \
     'int main(void) { int data[1]; span int view = data; switch (1) { foreach (item in view) { case 1: return item; } } return 0; }'
 
+reject 2:69 'managed structure cannot refer to itself in its initializer: x' \
+    'struct Owner { heap int data; }; int main(void) { struct Owner x = {x.data}; return 0; }'
+reject 2:87 'managed structure cannot refer to itself in its initializer: x' \
+    'struct Owner { heap int data; }; int main(void) { struct Owner x; { struct Owner x = {x.data}; } return 0; }'
+reject 2:86 'cannot transfer ownership out of a borrowed element' \
+    'struct Entry { heap int data; }; heap int take(void) { heap struct Entry entries[1]; return entries[0].data; }'
+reject 2:47 'heap return requires the declared heap type' \
+    'heap int take(void) { weak heap int observer; return observer; }'
+reject 2:37 'span requires a stable array or heap owner' \
+    'int main(void) { int a[2]; span int v = *(int (*)[64])&a; return span_size(v); }'
+reject 2:37 'span requires a stable array or heap owner' \
+    'int main(void) { int a[2]; span int v = ((int (*)[64])&a)[0]; return span_size(v); }'
+reject 2:67 'span requires a stable array or heap owner' \
+    'struct R { int values[64]; }; int main(void) { int a[2]; span int v = ((struct R *)&a)->values; return span_size(v); }'
+reject 2:97 'managed structure cannot refer to itself in its initializer: x' \
+    'struct Owner { unsigned long bytes; heap int data; }; int main(void) { struct Owner x = {sizeof x}; return 0; }'
+reject 2:48 'span requires a stable array or heap owner' \
+    'int main(void) { int a[2] = {20, 22}; span int v = *&a; return v[0]; }'
+reject 2:81 'span requires a stable array or heap owner' \
+    'struct R { int values[2]; }; int main(void) { struct R r = {{20, 22}}; span int v = (&r)->values; return v[0]; }'
+
 cat > "$tmp/foreach-ir.ccx" <<'EOF'
 module tests.foreach_ir;
 export int sum_current(void)
