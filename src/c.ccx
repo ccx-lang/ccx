@@ -2841,8 +2841,7 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
         const types::Operation *op = &c->fn->op[before];
         if (op->kind == types::CALL &&
             (!abi::strcmp(op->name, "__ccx_heap_allocate") ||
-             !abi::strcmp(op->name, "__ccx_heap_allocate_record") ||
-             !abi::strcmp(op->name, "__ccx_heap_allocate_for_init")))
+             !abi::strcmp(op->name, "__ccx_heap_allocate_fields")))
             return &op->args[0];
         /* Allocation results are SSA values. Only slot contents require a same-block search. */
         if (before < first)
@@ -4035,64 +4034,66 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
 static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
                                unsigned first_reference, source::Location loc);
 
-/* Each module owns its private drop functions, including those for imported record layouts. */
-static Expr heap_drop_callback(Frontend *c, CType element, unsigned stride, source::Location loc)
+/* Emit owning handle offsets in the same order as local structure cleanup. */
+static void heap_field_offsets(Frontend *c, CType type, unsigned base, unsigned char *data,
+                               unsigned *size, source::Location loc)
 {
-    CType none = scalar(c, C_VOID), wide = scalar(c, C_ULLONG);
-    CType address_type = pointer(c, none);
-    Prototype signature = {0};
-    char name[types::NAME_SIZE] = "ccx.heap.drop.";
-    char *suffix = name + sizeof "ccx.heap.drop." - 1;
-    int id;
+    if (kind(c, type) == C_HEAP) {
+        if (*size == types::MAX_INITIALIZED_DATA - 4)
+            abi::fail(loc, "heap field descriptor exceeds size limit", 0);
+        if (data)
+            abi::put_le(data + *size, base, 4);
+        *size += 4;
+    } else if (managed_record(c, type)) {
+        const Record *record = &c->records[c->types[type].ref];
+        unsigned i = record->count;
+        while (i--) {
+            const Member *member = &record->members[i];
+            if (member->method < 0)
+                heap_field_offsets(c, member->type, base + member->offset, data, size, loc);
+        }
+    }
+}
 
+/* Each module owns the descriptors it uses, including those for imported layouts. */
+static Expr heap_field_descriptor(Frontend *c, CType element, unsigned stride, source::Location loc)
+{
+    char name[types::NAME_SIZE] = "ccx.heap.fields.";
+    char *suffix = name + sizeof "ccx.heap.fields." - 1;
+    CType descriptor = pointer(c, qualification(c, scalar(c, C_UINT), QUAL_CONST));
     decimal(suffix, c->unit_index);
     suffix += abi::strlen(suffix);
     *suffix++ = '.';
     decimal(suffix, c->types[element].ref);
-    signature.result = none;
-    signature.argc = 2;
-    signature.args[0] = address_type;
-    signature.args[1] = wide;
-    CType callback = pointer(c, function_type(c, &signature));
-    if (!managed_record(c, element))
-        return rvalue(callback, integer(loc, 0));
-    id = abi::ir_function(c->module, name);
-    if (id < 0) {
-        types::Function *enclosing = c->fn;
-        int enclosing_block = c->block;
-        unsigned head, body, done;
-        types::Value base, length;
-        id = add_function(c, loc, name, &signature);
-        c->fn = &c->module->functions[id];
-        c->fn->declared = 0;
-        c->fn->internal = 1;
+
+    if (abi::ir_global(c->module, name) < 0) {
+        unsigned size = 4;
+        heap_field_offsets(c, element, 0, 0, &size, loc);
+        if (size == 4)
+            return rvalue(descriptor, integer(loc, 0));
+        if (c->module->global_count == types::MAX_GLOBALS)
+            abi::fail(loc, "too many global objects for heap field descriptor", 0);
+        unsigned index = c->module->global_count++;
+        types::Global *g = &c->module->globals[index];
+        abi::memset(g, 0, sizeof *g);
         if (c->owners)
-            c->owners->functions[id] = c->unit_index;
-        base = named_value(loc, c->fn->def[0].name);
-        length = named_value(loc, c->fn->def[1].name);
-        c->enter_block(c->new_block(loc));
-        head = c->new_block(loc);
-        body = c->new_block(loc);
-        done = c->new_block(loc);
-        jump_value(c, head, length, loc);
-        Expr count = merge(c, head, wide, loc);
-        c->branch(count, body, done, loc, 0, (source::Location){0}, (source::Location){0});
-        c->enter_block(body);
-        Expr index = compute(c, types::BINARY, "sub.wrap.i64", wide, count.value, integer(loc, 1), loc);
-        Expr offset = compute(c, types::BINARY, "mul.wrap.i64", wide, index.value, integer(loc, stride), loc);
-        Expr payload = {element, pointer_add(c, base, offset.value, loc), LVALUE, 0, 0, 0};
-        managed_fields(c, payload, 1, loc);
-        jump_value(c, head, index.value, loc);
-        c->enter_block(done);
-        c->append(loc, types::RET);
-        c->end_block();
-        c->fn = enclosing;
-        c->block = enclosing_block;
+            c->owners->globals[index] = c->unit_index;
+        abi::strcpy(g->name, name);
+        g->loc = loc;
+        g->size = size + 4;
+        g->alignment = 4;
+        g->storage = types::RODATA;
+        g->internal = 1;
+        g->initial = abi::host_resize(0, g->size);
+        abi::put_le(g->initial, stride, 4);
+        size = 4;
+        heap_field_offsets(c, element, 0, g->initial, &size, loc);
+        abi::put_le(g->initial + size, ~0u, 4);
     }
     types::Operation *address = c->append(loc, types::ADDRESS);
     address->type = types::PTR;
     abi::strcpy(address->name, name);
-    return rvalue(callback, c->result(address, types::PTR));
+    return rvalue(descriptor, c->result(address, types::PTR));
 }
 
 static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initialized,
@@ -4115,11 +4116,14 @@ static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initi
         trap_if(c, negative, loc);
     }
     CType element = c->types[type].ref;
-    Expr arguments[3] = {length, rvalue(wide, integer(loc, stride))};
-    if (initialized || managed_record(c, element)) {
-        arguments[2] = heap_drop_callback(c, element, stride, loc);
-        const char *symbol = initialized ? "__ccx_heap_allocate_for_init" : "__ccx_heap_allocate_record";
-        return heap_runtime_call(c, symbol, wide, 3, arguments, loc).value;
+    Expr arguments[4] = {length, rvalue(wide, integer(loc, stride))};
+    int record = managed_record(c, element);
+    if (initialized || record) {
+        arguments[1] = rvalue(scalar(c, C_UINT), integer(loc, stride));
+        arguments[2] = record ? heap_field_descriptor(c, element, stride, loc)
+                              : rvalue(pointer(c, qualification(c, scalar(c, C_UINT), QUAL_CONST)), integer(loc, 0));
+        arguments[3] = rvalue(scalar(c, C_INT), integer(loc, !initialized));
+        return heap_runtime_call(c, "__ccx_heap_allocate_fields", wide, 4, arguments, loc).value;
     }
     return heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc).value;
 }

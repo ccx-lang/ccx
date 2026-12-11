@@ -62,6 +62,14 @@ expect_42 "$tmp/drop_order"
 project "$allocator_manifest" "$tmp/projected-order"
 expect_42 "$tmp/projected-order"
 
+for optimization in -O0 -O1; do
+    "$ccx" build tests/language/managed_heap_lifetimes.build \
+        --target-file="targets/$target.target" "$optimization" -o "$tmp/long-chain"
+    expect_42 "$tmp/long-chain"
+done
+project tests/language/managed_heap_lifetimes.build "$tmp/projected-chain"
+expect_42 "$tmp/projected-chain"
+
 cat > "$tmp/cache.ccx" <<'EOF'
 module tests.cached_owner;
 import tests.heap_owner as owner;

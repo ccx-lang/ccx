@@ -82,6 +82,7 @@ void clears_exactly_the_requested_payload(void)
 }
 
 #test
+#mutate[heap::release, branch]
 void recycled_slots_reject_old_generations(void)
 {
     Table table = {0};
@@ -162,6 +163,8 @@ void reuses_lowest_slots_across_bitmap_levels(void)
 }
 
 #test
+#mutate[heap::release, branch]
+#mutate[heap::retain, branch]
 void retains_live_handles_and_expires_observations(void)
 {
     Table table = {0};
@@ -340,5 +343,106 @@ void nested_release_defers_shrink_until_destructor_returns(void)
     *(int *)heap::at(&table, owner, 0) = 42;
     assert(heap::release(&table, &owner) && !owner);
     assert(table.capacity == 8 && !table.live && !heap::alive(&table, dropping_handle));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+struct Fields {
+    Handle first;
+    Handle second;
+};
+
+static const unsigned field_offsets[] = {
+    sizeof(struct Fields), offsetof(struct Fields, second), offsetof(struct Fields, first), ~0u
+};
+
+static Handle allocate_fields(Table *table, Size count)
+{
+    Handle owner;
+    assert(heap::allocate_fields(table, count, sizeof(struct Fields), field_offsets, &owner, 1) ==
+           heap::ALLOCATED);
+    return owner;
+}
+
+struct DropContext {
+    Table *table;
+    Handle root, parent, self, sibling, earlier, nested_owner, nested_leaf;
+};
+
+static void assert_unavailable(Table *table, Handle handle)
+{
+    assert(!heap::alive(table, handle));
+    assert(!heap::at(table, handle, 0) && !heap::length(table, handle));
+    assert(heap::retain(table, handle) == heap::UNAVAILABLE);
+}
+
+static void move_table_and_drop_fields(void *payload, Size count)
+{
+    assert(count == 1);
+    struct DropContext *context = payload;
+    Table *table = context->table;
+    assert_unavailable(table, context->root);
+    assert_unavailable(table, context->parent);
+    assert_unavailable(table, context->self);
+    assert(heap::alive(table, context->sibling) && heap::alive(table, context->earlier));
+
+    void *old_slots = table->slots;
+    Handle temporary[16];
+    for (unsigned i = 0; i < sizeof temporary / sizeof temporary[0]; ++i)
+        temporary[i] = allocate(table);
+    assert(table->slots != old_slots && table->capacity == 32);
+    assert((unsigned)temporary[0] > (unsigned)context->self);
+    assert_unavailable(table, context->root);
+    assert_unavailable(table, context->parent);
+    assert_unavailable(table, context->self);
+
+    assert(heap::release(table, &context->nested_owner) && !context->nested_owner);
+    assert_unavailable(table, context->nested_leaf);
+    for (unsigned i = sizeof temporary / sizeof temporary[0]; i; --i)
+        assert(heap::release(table, &temporary[i - 1]));
+    assert(table->capacity == 32 && table->live == 5);
+    assert(!heap::dispose(table));
+}
+
+#test
+#mutate[heap::release, branch]
+#mutate[heap::retain, branch]
+#mutate[module heap, delete]
+void field_destruction_resumes_after_a_callback_moves_the_table(void)
+{
+    Table table = {0};
+    setup(&table);
+    Handle root = allocate_fields(&table, 2);
+    Handle parent = allocate_fields(&table, 1);
+    Handle callback;
+    assert(heap::allocate(&table, 1, sizeof(struct DropContext), move_table_and_drop_fields, &callback) ==
+           heap::ALLOCATED);
+    Handle sibling = allocate(&table);
+    Handle earlier = allocate(&table);
+    Handle nested_owner = allocate_fields(&table, 1);
+    Handle nested_leaf = allocate(&table);
+
+    struct DropContext *context = heap::at(&table, callback, 0);
+    *context = (struct DropContext){&table, root, parent, callback, sibling, earlier, nested_owner, nested_leaf};
+    ((struct Fields *)heap::at(&table, root, 1))->second = parent;
+    ((struct Fields *)heap::at(&table, root, 0))->second = earlier;
+    struct Fields *children = heap::at(&table, parent, 0);
+    children->second = callback;
+    children->first = sibling;
+    ((struct Fields *)heap::at(&table, nested_owner, 0))->second = nested_leaf;
+
+    Handle stale = root;
+    assert(table.capacity == 8 && heap::release(&table, &root));
+    assert(!root && !table.live && table.capacity == 8 && live_blocks == 2);
+    assert_unavailable(&table, sibling);
+    assert_unavailable(&table, earlier);
+    Handle expired[] = {stale, parent, callback, sibling, earlier, nested_owner, nested_leaf};
+    Handle reused[sizeof expired / sizeof expired[0]];
+    for (unsigned i = 0; i < sizeof reused / sizeof reused[0]; ++i) {
+        reused[i] = allocate(&table);
+        assert((unsigned)reused[i] == (unsigned)expired[i] && reused[i] != expired[i]);
+        assert_unavailable(&table, expired[i]);
+    }
+    for (unsigned i = sizeof reused / sizeof reused[0]; i; --i)
+        assert(heap::release(&table, &reused[i - 1]));
     assert(heap::dispose(&table) && !live_blocks);
 }

@@ -37,9 +37,14 @@ static int initialize_value(void)
     return latest_payload[0] == ~0ULL ? 42 : 1;
 }
 
+struct Last {
+    heap char value;
+    weak heap char observer;
+};
+
 struct Fields {
     heap char first;
-    heap char second;
+    struct Last second;
 };
 
 struct Pair { int first, second; };
@@ -74,8 +79,9 @@ export int main(void)
         empty_copy || empty_owner || initializations)
         return 2;
     {
-        heap struct Fields records[3] = {{make(11), make(13)}, {make(17), make(19)}};
-        if (records[0].first[0] || records[2].first || records[2].second)
+        heap struct Fields records[3] = {{make(11), {make(13)}}, {make(17), {make(19)}}};
+        records[1].second.observer = records[0].first;
+        if (records[0].first[0] || records[2].first || records[2].second.value)
             return 5;
     }
     if (released_count != 5 || released[0] != 19 || released[1] != 17 ||

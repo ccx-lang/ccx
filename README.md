@@ -69,6 +69,13 @@ make
 
 基准以 TSV 输出 4 KiB 和 64 KiB 的分配、纯遍历、分配加遍历三组结果。遍历统一写入两个字段、读回并核对校验和，`malloc` 以实际分配长度限制下标。计入分配时，各组均清零并释放内存。每个用例预热一次，随后取五次总耗时的中位数，单位为毫秒。分配组的 `heap_for_ms` 列表示 `heap` 的分配、清零和释放时间。
 
+[受管对象释放基准](benchmarks/heap_release.ccx) 分别计时构建和释放深度为 20 的二叉树，以及 20 万个各含三个拥有型字段的记录。每组预热一次，输出五轮构建和释放耗时的中位数，以及最短释放耗时，单位为毫秒。
+
+```sh
+./ccx build benchmarks/heap_release_macos.build -O1 -o build/heap-release-benchmark
+./build/heap-release-benchmark
+```
+
 [句柄解析基准](benchmarks/heap_handles.ccx) 从 1 个到 2,097,152 个同时存活的句柄逐步增加表的规模。同一组分别测单句柄重复访问、顺序访问和固定种子打乱顺序后的访问。
 
 ```sh

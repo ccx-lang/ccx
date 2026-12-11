@@ -1835,6 +1835,11 @@ if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
     "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
     runner= run_target "$tmp/managed_heap_host"
     CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_abi.sh "$ccx" "$heap_host_target"
+    "$ccx" build tests/language/managed_heap_lifetimes.build \
+        --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_lifetimes.c"
+    "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+        "$tmp/managed_heap_lifetimes.c" -o "$tmp/managed_heap_lifetimes"
+    runner= run_target "$tmp/managed_heap_lifetimes"
 fi
 
 run_source_trap()
