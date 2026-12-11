@@ -717,6 +717,8 @@ static void host_view(HostText *text, const types::SourceModule *unit, const typ
 {
     types::Parser first = unit->body;
     unsigned line = first.loc.line, padding;
+    if (unit->host_error)
+        abi::fail(unit->host_error_loc, unit->host_error, 0);
     if (unit->host_edit_count) {
         types::HostEdit *scratch = abi::host_resize(0, unit->host_edit_count * sizeof *scratch);
         host_sort_edits(unit->host_edits, scratch, unit->host_edit_count);
@@ -1919,7 +1921,10 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         begin = abi::host_monotonic_ns();
     }
     if (format == types::BUILD_HOST_C) {
-        build.write_host_views(entry, output);
+        if (ir->managed_host_view)
+            abi::ir_write_host_c(ir, t, output);
+        else
+            build.write_host_views(entry, output);
     } else if (format == types::BUILD_OBJECT) {
         if (tests && tests->mutate) {
             types::MutationInput input = {tests, &owners, build.order, 0, 0};

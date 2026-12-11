@@ -255,8 +255,22 @@ void links_typed_objects_with_private_names(void)
     prepare_target();
     image = abi::wasm_link_image(&target, &module, objects, 2, exports, 2, &size);
     assert_image_digest(image, size, expected);
-    assert(abi::ir_global(&module, "ccx.wasm.local.0000.0401") >= 0);
-    assert(abi::ir_global(&module, "ccx.wasm.local.0001.0401") >= 0);
+    unsigned private_globals = 0;
+    for (unsigned i = 0; i < module.global_count; ++i) {
+        const types::Global *entry = &module.globals[i];
+        if (!entry->internal)
+            continue;
+        assert(abi::strlen(entry->name) == sizeof "ccx.wasm.local.0000.0000" - 1);
+        assert(abi::ir_function(&module, entry->name) < 0);
+        if (!abi::strncmp(entry->name, "ccx.wasm.local.0000.", sizeof "ccx.wasm.local.0000." - 1)) {
+            assert(entry->size == 8);
+            private_globals |= 1;
+        } else if (!abi::strncmp(entry->name, "ccx.wasm.local.0001.", sizeof "ccx.wasm.local.0001." - 1)) {
+            assert(entry->size == 4);
+            private_globals |= 2;
+        }
+    }
+    assert(private_globals == 3);
     abi::host_resize(image, 0);
     abi::ir_free_module(&module);
 }

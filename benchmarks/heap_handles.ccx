@@ -1,0 +1,104 @@
+module benchmarks.heap_handles;
+
+import runtime.managed_heap as heap;
+import benchmarks.timing as timing;
+
+typedef timing::U64 U64;
+extern "C" void *__ccx_heap_resize(void *memory, unsigned long long bytes);
+
+enum { HOT, SEQUENTIAL, SHUFFLED, PATTERNS };
+enum { LOOKUPS = 1 << 22, LARGE_TABLE = 1 << 20, MAX_TABLE = 1 << 21, SMALL_WINDOW = 1 << 12 };
+
+static void shuffle(heap::Handle *order, unsigned count)
+{
+    unsigned state = 0x9e3779b9u;
+    for (unsigned remaining = count; remaining > 1; --remaining) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        unsigned other = (unsigned)(((U64)state * remaining) >> 32);
+        heap::Handle last = order[remaining - 1];
+        order[remaining - 1] = order[other];
+        order[other] = last;
+    }
+}
+
+static U64 measure(const struct heap::Table *table, const heap::Handle *order, unsigned count)
+{
+    unsigned mask = count - 1;
+    unsigned found = 0;
+    U64 begin = timing::now();
+    // Each stream is a power-of-two length. Only the handle table is accessed out of order.
+    for (unsigned step = 0; step < LOOKUPS; ++step)
+        found += heap::at(table, order[step & mask], 0) != 0;
+    U64 end = timing::now();
+    return found == LOOKUPS && begin && end > begin ? end - begin : 0;
+}
+
+static bool report(const struct heap::Table *table, const heap::Handle *sequential,
+                   heap::Handle *shuffled, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        shuffled[i] = sequential[i];
+    shuffle(shuffled, count);
+
+    struct timing::Timings times[PATTERNS];
+    for (unsigned run = 0; run <= timing::SAMPLES; ++run) {
+        for (unsigned position = 0; position < PATTERNS; ++position) {
+            unsigned pattern = (position + run) % PATTERNS;
+            U64 elapsed = measure(table, pattern == SHUFFLED ? shuffled : sequential, pattern == HOT ? 1 : count);
+            if (!elapsed)
+                return false;
+            if (run)
+                times[pattern].samples[run - 1] = elapsed;
+        }
+    }
+    if (!timing::write_number(table->live, 1) || !timing::write_text(1, "\t") ||
+        !timing::write_number(count, 1) || !timing::write_text(1, "\t") || !timing::write_number(LOOKUPS, 1))
+        return false;
+    for (unsigned pattern = 0; pattern < PATTERNS; ++pattern) {
+        U64 elapsed = timing::median(&times[pattern]);
+        if (!timing::write_text(1, "\t") || !timing::write_thousandths(elapsed * 1000 / LOOKUPS))
+            return false;
+    }
+    return timing::write_text(1, "\n");
+}
+
+static bool run_count(unsigned count)
+{
+    struct heap::Table table = {0};
+    table.resize = __ccx_heap_resize;
+    heap::Handle *sequential = __ccx_heap_resize(0, (U64)count * 2 * sizeof(heap::Handle));
+    if (!sequential)
+        return false;
+    heap::Handle *shuffled = sequential + count;
+    unsigned live = 0;
+    for (; live < count; ++live) {
+        // Measure lookup only. The payload is never read, and allocation is outside the timer.
+        if (heap::allocate_for_init(&table, 1, sizeof(U64), 0, &sequential[live]) != heap::ALLOCATED)
+            break;
+    }
+
+    bool passed = live == count && table.live == count;
+    if (passed && count >= LARGE_TABLE)
+        passed = report(&table, sequential, shuffled, SMALL_WINDOW);
+    if (passed)
+        passed = report(&table, sequential, shuffled, count);
+    while (live)
+        if (!heap::release(&table, &sequential[--live]))
+            passed = false;
+    if (!heap::dispose(&table))
+        passed = false;
+    __ccx_heap_resize(sequential, 0);
+    return passed;
+}
+
+int main(void)
+{
+    if (timing::write_text(1, "live_handles\twindow_handles\tlookups\thot_ns_per_lookup\t"
+                              "sequential_ns_per_lookup\tshuffled_ns_per_lookup\n") &&
+        run_count(1) && run_count(256) && run_count(SMALL_WINDOW) &&
+        run_count(65536) && run_count(262144) && run_count(LARGE_TABLE) && run_count(MAX_TABLE))
+        return 0;
+    return timing::write_text(2, "handle benchmark failed (allocation, timing, lookup, or output)\n") ? 1 : 2;
+}

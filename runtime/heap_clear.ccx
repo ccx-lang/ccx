@@ -1,0 +1,14 @@
+module runtime.heap_clear;
+
+/* The heap allocator provides object-aligned storage. */
+export void zero(void *payload, unsigned long long bytes)
+{
+    unsigned long long *words = payload;
+    while (bytes >= sizeof *words) {
+        *words++ = 0;
+        bytes -= sizeof *words;
+    }
+    unsigned char *tail = (unsigned char *)words;
+    while (bytes)
+        tail[--bytes] = 0;
+}

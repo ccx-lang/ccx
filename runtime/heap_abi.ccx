@@ -1,0 +1,81 @@
+module runtime.heap_abi;
+
+import runtime.managed_heap as heap;
+
+/* The platform allocator is selected by the program's build manifest. */
+extern "C" void *__ccx_heap_resize(void *memory, unsigned long long size);
+
+static struct heap::Table heap_table;
+
+static heap::Handle allocate(heap::Size count, heap::Size stride, heap::Drop drop, int initialized)
+{
+    heap::Handle result;
+    heap_table.resize = __ccx_heap_resize;
+    heap::Result outcome = initialized ? heap::allocate_for_init(&heap_table, count, stride, drop, &result)
+                                       : heap::allocate(&heap_table, count, stride, drop, &result);
+    if (outcome == heap::INVALID_SIZE)
+        unreachable();
+    return result;
+}
+
+extern "C" unsigned long long __ccx_heap_allocate(unsigned long long count, unsigned long long stride)
+{
+    return allocate(count, stride, 0, 0);
+}
+
+extern "C" unsigned long long __ccx_heap_allocate_record(unsigned long long count, unsigned long long stride,
+                                                         heap::Drop drop)
+{
+    return allocate(count, stride, drop, 0);
+}
+
+extern "C" unsigned long long __ccx_heap_allocate_for_init(unsigned long long count,
+                                                           unsigned long long stride,
+                                                           heap::Drop drop)
+{
+    return allocate(count, stride, drop, 1);
+}
+
+extern "C" void *__ccx_heap_at(unsigned long long handle, unsigned long long index)
+{
+    void *element = heap::at(&heap_table, handle, index);
+    if (!element)
+        unreachable();
+    return element;
+}
+
+extern "C" void __ccx_heap_release(void *slot)
+{
+    if (!heap::release(&heap_table, slot))
+        unreachable();
+}
+
+extern "C" unsigned long long __ccx_heap_retain(unsigned long long handle)
+{
+    if (handle && heap::retain(&heap_table, handle) != heap::RETAINED)
+        unreachable();
+    return handle;
+}
+
+extern "C" unsigned long long __ccx_heap_promote(unsigned long long handle)
+{
+    heap::RetainResult result = heap::retain(&heap_table, handle);
+    if (result == heap::REFERENCE_LIMIT)
+        unreachable();
+    return result == heap::RETAINED ? handle : 0;
+}
+
+extern "C" int __ccx_heap_alive(unsigned long long handle)
+{
+    return heap::alive(&heap_table, handle);
+}
+
+extern "C" unsigned long long __ccx_heap_length(unsigned long long handle)
+{
+    return heap::length(&heap_table, handle);
+}
+
+extern "C" void *__ccx_heap_data(unsigned long long handle)
+{
+    return heap::at(&heap_table, handle, 0);
+}

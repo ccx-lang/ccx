@@ -1811,6 +1811,28 @@ run_target()
     test "$status" = 42
 }
 
+run_managed_heap()
+{
+    for optimization in -O0 -O1; do
+        "$ccx" build tests/language/managed_heap_allocator.build \
+            --target-file="targets/$1.target" "$optimization" -o "$tmp/managed-$1"
+        run_target "$tmp/managed-$1"
+    done
+}
+
+case "$(uname -s):$(uname -m)" in
+    Linux:aarch64) heap_host_target=aarch64-linux-lp64 ;;
+    Linux:riscv64) heap_host_target=riscv64-linux-lp64 ;;
+    Linux:x86_64) heap_host_target=x86-64-linux-lp64 ;;
+    *) heap_host_target= ;;
+esac
+if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
+    "$ccx" build tests/language/managed_heap_allocator.build \
+        --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
+    "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
+    runner= run_target "$tmp/managed_heap_host"
+fi
+
 run_source_trap()
 {
     trap_profile=$1
@@ -1823,6 +1845,7 @@ run_source_trap()
 if find_linux_runner riscv64; then
     runner=$linux_runner
     run_source_trap riscv64-linux-lp64 SIGTRAP ${runner:+"$runner"}
+    run_managed_heap riscv64-linux-lp64
     run_target "$tmp/main"
     run_target "$tmp/single"
     run_target "$tmp/full_bss"
@@ -1909,6 +1932,7 @@ for machine in aarch64 x86_64; do
     if find_linux_runner "$machine"; then
         runner=$linux_runner
         run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
+        run_managed_heap "$native_profile"
         for fixture in ir_operations members members_from_ir bitwise boolean static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
@@ -1931,6 +1955,9 @@ for machine in arm64 x86_64; do
     done
     if find_macos_runner "$machine"; then
         run_source_trap "$profile" "$trap_signal" /usr/bin/arch "-$machine"
+        if [ -n "$clang" ]; then
+            CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_macos.sh "$ccx" "$profile"
+        fi
         for fixture in string_initializers constant_expressions boolean static_assertions; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?

@@ -1,0 +1,344 @@
+module tests.managed_heap;
+
+import runtime.managed_heap as heap;
+
+typedef heap::Handle Handle;
+typedef heap::Size Size;
+typedef struct heap::Table Table;
+
+/* Always move on resize so a test can catch references into the old slot table. */
+static Size storage[65536];
+static Size next_word, requests, frees, live_blocks, fail_request;
+
+static void *resize(void *memory, Size bytes)
+{
+    Size *old = memory ? (Size *)memory - 1 : 0;
+    Size words = (bytes + sizeof(Size) - 1) / sizeof(Size);
+    Size *block;
+
+    if (!bytes) {
+        assert(old && *old);
+        *old = 0;
+        --live_blocks;
+        ++frees;
+        return 0;
+    }
+    ++requests;
+    if (requests == fail_request)
+        return 0;
+    assert(next_word + words + 1 <= sizeof storage / sizeof storage[0]);
+    block = &storage[next_word];
+    next_word += words + 1;
+    *block = bytes;
+    ++live_blocks;
+    for (Size i = 0; i < words; ++i)
+        block[i + 1] = ~(Size)0;
+    if (old) {
+        Size count = *old < bytes ? *old : bytes;
+        unsigned char *dest = (unsigned char *)(block + 1);
+        const unsigned char *source = (const unsigned char *)(old + 1);
+        for (Size i = 0; i < count; ++i)
+            dest[i] = source[i];
+        *old = 0;
+        --live_blocks;
+        for (Size i = 0; i < count; ++i)
+            ((unsigned char *)(old + 1))[i] = 0;
+    }
+    return block + 1;
+}
+
+static void setup(Table *table)
+{
+    assert(!live_blocks);
+    next_word = requests = frees = fail_request = 0;
+    table->resize = resize;
+}
+
+static Handle allocate(Table *table)
+{
+    Handle handle;
+    assert(heap::allocate(table, 2, sizeof(int), 0, &handle) == heap::ALLOCATED);
+    assert(handle);
+    return handle;
+}
+
+#test
+void clears_exactly_the_requested_payload(void)
+{
+    Table table = {0};
+    setup(&table);
+    for (Size bytes = 1; bytes <= 2 * sizeof(Size) + 1; ++bytes) {
+        Handle handle;
+        assert(heap::allocate(&table, bytes, 1, 0, &handle) == heap::ALLOCATED);
+        unsigned char *payload = heap::at(&table, handle, 0);
+        assert(payload);
+        for (Size i = 0; i < bytes; ++i)
+            assert(payload[i] == 0);
+        if (bytes % sizeof(Size))
+            assert(payload[bytes] == (unsigned char)~0u);
+        assert(heap::release(&table, &handle));
+    }
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
+void recycled_slots_reject_old_generations(void)
+{
+    Table table = {0};
+    Handle first, second, old_first, old_second;
+    unsigned used;
+    int *value;
+
+    setup(&table);
+    first = allocate(&table);
+    second = allocate(&table);
+    old_first = first;
+    old_second = second;
+    used = table.used;
+    assert(heap::release(&table, &first));
+    assert(heap::release(&table, &second));
+    assert(!first && !second);
+    assert(!heap::at(&table, old_second, 0));
+    first = allocate(&table);
+    second = allocate(&table);
+    assert(table.used == used);
+    assert((unsigned)first == (unsigned)old_first && first != old_first);
+    assert((unsigned)second == (unsigned)old_second && second != old_second);
+    assert(!heap::at(&table, old_first, 0) && !heap::alive(&table, old_second));
+    assert(!heap::release(&table, &old_second));
+    assert(heap::length(&table, first) == 2);
+    value = heap::at(&table, first, 1);
+    assert(value && !*value);
+    *value = 42;
+    assert(*(int *)heap::at(&table, first, 1) == 42);
+    assert(!heap::at(&table, first, 2));
+    assert(!heap::dispose(&table));
+    assert(heap::release(&table, &second));
+    assert(heap::release(&table, &first));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
+void reuses_lowest_slots_across_bitmap_levels(void)
+{
+    Table table = {0};
+    Handle owners[1058];
+    setup(&table);
+    for (unsigned i = 0; i < sizeof owners / sizeof owners[0]; ++i)
+        owners[i] = allocate(&table);
+
+    unsigned vacant[] = {0, 31, 32, 511, 1023, 1024, 1050};
+    Handle stale[sizeof vacant / sizeof vacant[0]];
+    for (unsigned i = 0; i < sizeof vacant / sizeof vacant[0]; ++i) {
+        stale[i] = owners[vacant[i]];
+        assert(heap::release(&table, &owners[vacant[i]]));
+    }
+    for (unsigned i = 0; i < sizeof vacant / sizeof vacant[0]; ++i) {
+        Handle new_owner = allocate(&table);
+        assert((unsigned)new_owner == (unsigned)stale[i] && new_owner != stale[i]);
+        assert(!heap::alive(&table, stale[i]));
+        owners[vacant[i]] = new_owner;
+        if (!i)
+            assert(heap::release(&table, &owners[1057]));
+    }
+    owners[1057] = allocate(&table);
+    assert((unsigned)owners[1057] == 1058);
+    // Keep holes in separate bitmap words while dropping an entire upper level.
+    unsigned low[] = {1, 33, 65};
+    for (unsigned i = 0; i < sizeof low / sizeof low[0]; ++i)
+        assert(heap::release(&table, &owners[low[i]]));
+    for (unsigned i = sizeof owners / sizeof owners[0]; i > 300; --i)
+        assert(heap::release(&table, &owners[i - 1]));
+    assert(table.capacity == 1024 && table.live == 297);
+    for (unsigned i = 0; i < sizeof low / sizeof low[0]; ++i) {
+        owners[low[i]] = allocate(&table);
+        assert((unsigned)owners[low[i]] == low[i] + 1);
+    }
+    owners[300] = allocate(&table);
+    assert((unsigned)owners[300] == 301);
+    for (unsigned i = 301; i; --i)
+        assert(heap::release(&table, &owners[i - 1]));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
+void retains_live_handles_and_expires_observations(void)
+{
+    Table table = {0};
+    Handle owner, independent, expired, weak, first, second;
+
+    setup(&table);
+    owner = allocate(&table);
+    weak = owner;
+    assert(heap::alive(&table, weak));
+    assert(heap::retain(&table, 0) == heap::UNAVAILABLE);
+    assert(heap::retain(&table, weak) == heap::RETAINED);
+    first = weak;
+    assert(heap::retain(&table, weak) == heap::RETAINED);
+    second = weak;
+    assert(heap::release(&table, &owner) && !owner && !frees);
+    assert(heap::release(&table, &first) && !first && !frees);
+    assert(heap::alive(&table, weak) && heap::at(&table, second, 0));
+    assert(heap::release(&table, &second) && !second && frees == 1);
+    assert(!heap::alive(&table, weak) && heap::retain(&table, weak) == heap::UNAVAILABLE);
+    assert(heap::release(&table, &second) && frees == 1);
+    independent = allocate(&table);
+    expired = independent;
+    assert(heap::retain(&table, weak) == heap::UNAVAILABLE);
+    assert(heap::release(&table, &independent));
+    assert(!heap::alive(&table, expired));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
+void allocation_failure_preserves_existing_objects(void)
+{
+    Table table = {0};
+    Handle handle = 1;
+    Handle before[8];
+
+    setup(&table);
+    assert(heap::allocate(&table, 0, 4, 0, &handle) == heap::ALLOCATED);
+    assert(!handle && !requests);
+    assert(heap::allocate(&table, ~(Size)0, 4, 0, &handle) == heap::INVALID_SIZE);
+    assert(!handle && !requests);
+    fail_request = 1;
+    assert(heap::allocate(&table, 1, 4, 0, &handle) == heap::NO_MEMORY);
+    assert(!handle && !table.used && !live_blocks);
+    for (unsigned i = 0; i < sizeof before / sizeof before[0]; ++i)
+        before[i] = allocate(&table);
+    fail_request = requests + 1;
+    assert(heap::allocate(&table, 1, 4, 0, &handle) == heap::NO_MEMORY);
+    assert(!handle && heap::alive(&table, before[0]));
+    fail_request = requests + 2;
+    assert(heap::allocate(&table, 1, 4, 0, &handle) == heap::NO_MEMORY);
+    assert(!handle && heap::alive(&table, before[0]));
+    for (unsigned i = 0; i < sizeof before / sizeof before[0]; ++i)
+        assert(heap::release(&table, &before[i]));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
+void shrinks_and_reuses_archived_ids(void)
+{
+    Table table = {0};
+    Handle owners[32];
+    setup(&table);
+    for (unsigned i = 0; i < 32; ++i)
+        owners[i] = allocate(&table);
+    *(int *)heap::at(&table, owners[0], 0) = 42;
+    Handle stale = owners[31];
+
+    for (unsigned i = 32; i > 1; --i)
+        assert(heap::release(&table, &owners[i - 1]));
+    assert(table.capacity == 8 && table.used == 8 && table.live == 1);
+    assert(*(int *)heap::at(&table, owners[0], 0) == 42 && !heap::alive(&table, stale));
+
+    for (unsigned i = 1; i < 32; ++i)
+        owners[i] = allocate(&table);
+    assert((unsigned)owners[31] == (unsigned)stale && owners[31] != stale);
+    assert(!heap::at(&table, stale, 0) && heap::at(&table, owners[31], 0));
+    for (unsigned i = 32; i; --i)
+        assert(heap::release(&table, &owners[i - 1]));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
+void failed_shrink_leaves_live_slots_and_reuse_order_intact(void)
+{
+    Table table = {0};
+    Handle owners[32];
+    setup(&table);
+    for (unsigned i = 0; i < 32; ++i)
+        owners[i] = allocate(&table);
+    for (unsigned i = 1; i < 31; ++i)
+        assert(heap::release(&table, &owners[i]));
+    assert(table.capacity == 32 && heap::alive(&table, owners[31]));
+
+    Handle stale = owners[31];
+    fail_request = requests + 1;
+    assert(heap::release(&table, &owners[31]));
+    assert(requests == fail_request && table.capacity == 32 && table.used == 32 && table.live == 1);
+    for (unsigned i = 1; i < 32; ++i)
+        owners[i] = allocate(&table);
+    assert((unsigned)owners[31] == (unsigned)stale && owners[31] != stale);
+    stale = owners[31];
+    for (unsigned i = 1; i < 31; ++i)
+        assert(heap::release(&table, &owners[i]));
+
+    // Archiving succeeds. Fail the following physical resize.
+    fail_request = requests + 2;
+    assert(heap::release(&table, &owners[31]));
+    assert(requests == fail_request && table.capacity == 32 && table.used == 32 && table.live == 1);
+    assert(heap::alive(&table, owners[0]) && !heap::alive(&table, stale));
+
+    owners[1] = allocate(&table);
+    assert((unsigned)owners[1] == 2);
+    assert(heap::release(&table, &owners[1]));
+    assert(table.capacity == 8 && heap::alive(&table, owners[0]));
+    assert(heap::release(&table, &owners[0]));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+static Table *dropping_table;
+static Handle dropping_handle, nested[8];
+static unsigned drops;
+
+static void drop(void *payload, Size count)
+{
+    assert(count == 2 && *(int *)payload == 42);
+    assert(!heap::alive(dropping_table, dropping_handle));
+    assert(!heap::dispose(dropping_table));
+    for (unsigned i = 0; i < sizeof nested / sizeof nested[0]; ++i)
+        nested[i] = allocate(dropping_table);
+    ++drops;
+}
+
+#test
+void destruction_can_grow_the_table(void)
+{
+    Table table = {0};
+    Handle owner, reused;
+
+    setup(&table);
+    dropping_table = &table;
+    assert(heap::allocate(&table, 2, sizeof(int), drop, &owner) == heap::ALLOCATED);
+    dropping_handle = owner;
+    *(int *)heap::at(&table, owner, 0) = 42;
+    assert(heap::release(&table, &owner));
+    assert(drops == 1 && !owner && !heap::alive(&table, dropping_handle));
+    reused = allocate(&table);
+    assert((unsigned)reused == (unsigned)dropping_handle);
+    assert(heap::release(&table, &reused));
+    for (unsigned i = 0; i < sizeof nested / sizeof nested[0]; ++i)
+        assert(heap::release(&table, &nested[i]));
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+static Handle released_during_drop[31];
+
+static void drop_tail(void *payload, Size count)
+{
+    assert(count == 2 && *(int *)payload == 42);
+    assert(!heap::alive(dropping_table, dropping_handle));
+    for (unsigned i = 31; i; --i)
+        assert(heap::release(dropping_table, &released_during_drop[i - 1]));
+    assert(dropping_table->capacity == 32 && dropping_table->live == 1);
+}
+
+#test
+void nested_release_defers_shrink_until_destructor_returns(void)
+{
+    Table table = {0};
+    Handle owner;
+    setup(&table);
+    for (unsigned i = 0; i < 31; ++i)
+        released_during_drop[i] = allocate(&table);
+    dropping_table = &table;
+    assert(heap::allocate(&table, 2, sizeof(int), drop_tail, &owner) == heap::ALLOCATED);
+    dropping_handle = owner;
+    *(int *)heap::at(&table, owner, 0) = 42;
+    assert(heap::release(&table, &owner) && !owner);
+    assert(table.capacity == 8 && !table.live && !heap::alive(&table, dropping_handle));
+    assert(heap::dispose(&table) && !live_blocks);
+}

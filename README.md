@@ -43,6 +43,50 @@ qemu-riscv64 build/example-rv64
 
 macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
 
+## 受管堆示例
+
+在 Apple Silicon macOS 上，从仓库根目录编译并运行 [完整示例](examples/managed_heap.ccx)。
+
+```sh
+make
+./ccx build examples/managed_heap_macos.build -o build/managed-heap-example
+./build/managed-heap-example
+```
+
+示例每完成一个场景输出一行 `passed`，全部成功时退出状态为 0。
+
+- 从函数接收运行期长度的堆分配，检查零初始化和空分配，再用可写 `span` 切片更新原数组。
+- 用花括号初始化只读的堆结构体数组并保留未写项的零值，外层 `foreach` 遍历记录，内层 `foreach` 遍历每条记录的读数。
+- 用 `heap` 复制拥有型引用，用 `weak heap` 观察并重新取得拥有型引用，验证最后一份拥有型引用离开作用域后观察引用失效。
+- 在堆数组的结构体字段里持有其他堆对象，离开作用域时递归释放这些对象。
+
+在同一环境中可构建并运行独立的 [受管堆性能基准](benchmarks/managed_heap.ccx)。
+
+```sh
+./ccx build benchmarks/managed_heap_macos.build -O1 -o build/managed-heap-benchmark
+./build/managed-heap-benchmark
+```
+
+基准以 TSV 输出 4 KiB 和 64 KiB 的分配、纯遍历、分配加遍历三组结果。遍历统一写入两个字段、读回并核对校验和，`malloc` 以实际分配长度限制下标。计入分配时，各组均清零并释放内存。每个用例预热一次，随后取五次总耗时的中位数，单位为毫秒。分配组的 `heap_for_ms` 列表示 `heap` 的分配、清零和释放时间。
+
+[句柄解析基准](benchmarks/heap_handles.ccx) 从 1 个到 2,097,152 个同时存活的句柄逐步增加表的规模。同一组分别测单句柄重复访问、顺序访问和固定种子打乱顺序后的访问。
+
+```sh
+./ccx build benchmarks/heap_handles_macos.build -O1 -o build/heap-handle-benchmark
+./build/heap-handle-benchmark
+```
+
+每个用例执行 4,194,304 次解析，取五次总耗时的中位数，换算为每次解析的纳秒数。计时只包含查找、校验和取得载荷地址，分配和释放在计时区间之外。对 1,048,576 和 2,097,152 个活句柄的表，另测只访问前 4,096 个句柄，用于区分表的总规模与实际访问范围。
+
+[句柄表缩容基准](benchmarks/heap_shrink.ccx) 先填满一张表，再按三种顺序释放到只剩 4,096 个句柄。`tail` 按槽号从尾部释放，`shuffled_tail` 打乱尾部的释放顺序并保留相同的前缀，`shuffled_all` 打乱全表的释放顺序。输出保留的最高槽号、缩容前后的容量和元数据字节数，以及批量释放、首次满足尾部缩容条件的单次释放和后续槽位复用耗时。单次释放的活句柄数记在 `trim_candidate_live_before`，没有符合条件的位置时该列为零。耗时以纳秒计，为五次测量的中位数。
+
+`shuffled_all` 还会做 128 轮替换，每轮随机释放 512 个存活对象后补上 512 个新对象。`*_after_churn` 列记录替换后剩余的最高槽号、容量和元数据字节数，`churn_ns` 记录这些轮次的分配与释放耗时。`churn_lookup_ns_per_lookup` 在替换后随机解析剩余句柄 4,194,304 次，记录每次解析的纳秒数。
+
+```sh
+./ccx build benchmarks/heap_shrink_macos.build -O1 -o build/heap-shrink-benchmark
+./build/heap-shrink-benchmark
+```
+
 ## 裸机 RV64
 
 仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。

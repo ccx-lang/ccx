@@ -9,7 +9,8 @@ enum { C_TYPES = 1536, C_RECORDS = 160, C_MEMBERS = 64, C_LOCALS = 512 };
 enum { NESTING_LIMIT = 256 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
-    C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG
+    C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG,
+    C_HEAP, C_WEAK_HEAP, C_SPAN
 } CKind;
 typedef unsigned CType;
 enum { QUAL_CONST = 1, QUAL_VOLATILE = 2 };
@@ -30,7 +31,7 @@ typedef struct {
 typedef struct Record {
     char name[types::NAME_SIZE];
     unsigned count, size, alignment, interface_id;
-    int complete, is_union, exported, public_layout;
+    int complete, is_union, exported, public_layout, managed;
     const types::SourceModule *owner;
     Member members[C_MEMBERS];
 } Record;
@@ -56,10 +57,11 @@ typedef struct {
     CType type;
     types::Value value;
     int lvalue, coverage_form;
+    unsigned borrow_root;
 } Expr;
 
 /* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
-enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3 };
+enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4 };
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
 enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
@@ -84,7 +86,7 @@ typedef struct {
 typedef struct {
     unsigned repeat;
     int done;
-    unsigned continue_site;
+    unsigned continue_site, scope;
 } Loop;
 
 typedef struct {
@@ -96,13 +98,13 @@ typedef struct {
 typedef struct {
     source::Location loc;
     char name[types::NAME_SIZE];
-    unsigned block;
+    unsigned block, heap_scope;
     int defined;
 } Label;
 
 typedef struct {
     Case labels[types::MAX_BLOCKS];
-    unsigned count;
+    unsigned count, scope;
     CType type;
     int fallback;
     source::Location fallback_end;
@@ -112,6 +114,33 @@ typedef struct {
     const types::SourceModule *source;
     unsigned functions, globals, locals, records, enums;
 } TestScope;
+
+typedef struct {
+    Expr owner;
+    unsigned parent;
+} HeapScope;
+
+typedef struct {
+    unsigned branch, label, scope;
+} Goto;
+
+typedef struct Foreach {
+    const struct Foreach *outer;
+    Expr source, index, element;
+} Foreach;
+
+typedef struct {
+    Loop *loop;
+    const Foreach *iteration;
+    Switch *selection;
+    int *break_target;
+    unsigned break_scope;
+    HeapScope *heap_scopes;
+    unsigned heap_scope, heap_count, heap_capacity;
+    Goto *gotos;
+    unsigned goto_count, goto_capacity;
+    unsigned argument_borrows[C_LOCALS];
+} ControlFlow;
 
 typedef struct Frontend {
     types::Parser *p;
@@ -151,9 +180,7 @@ typedef struct Frontend {
     unsigned label_count;
     types::Function *fn;
     Prototype *proto;
-    Loop *loop;
-    Switch *selection;
-    int *break_target;
+    ControlFlow control;
     int block;
 } Frontend;
 
@@ -253,6 +280,10 @@ static int accessible_symbol(Frontend *c, const types::SourceModule *imported, c
 static void add_foreign_name(Frontend *c, const char *id, source::Location loc)
 {
     char scoped[types::NAME_SIZE];
+    if (!abi::strncmp(id, "__ccx_heap_", sizeof "__ccx_heap_" - 1) &&
+        abi::strcmp(id, "__ccx_heap_resize") &&
+        (c->exporting || abi::strcmp(c->unit->name, "runtime.heap_abi")))
+        abi::fail(loc, "reserved heap runtime symbol", id);
     ForeignName *binding = foreign_name(c, c->unit, id);
     if (binding) {
         binding->exported |= c->exporting;
@@ -360,7 +391,7 @@ static int type_token(Frontend *c, const types::Parser *p)
         return 1;
     if (boolean == types::BOOL_KEYWORD_NONE &&
         !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) &&
-        !abi::unreachable_keyword(token) && identifier(token)) {
+        !abi::unreachable_keyword(token) && abi::strcmp(token, "foreach") && identifier(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -368,6 +399,39 @@ static int type_token(Frontend *c, const types::Parser *p)
         return entry && entry->alias;
     }
     return 0;
+}
+
+static CKind managed_prefix(Frontend *c)
+{
+    types::Parser look = *c->p;
+    const Local *entry;
+    CKind prefix;
+
+    if (!abi::strcmp(look.text, "heap"))
+        prefix = C_HEAP;
+    else if (!abi::strcmp(look.text, "weak"))
+        prefix = C_WEAK_HEAP;
+    else if (!abi::strcmp(look.text, "span"))
+        prefix = C_SPAN;
+    else
+        return C_VOID;
+    entry = ordinary(c, look.text);
+    if (entry && entry->alias)
+        return C_VOID;
+    abi::next(&look);
+    if (prefix == C_WEAK_HEAP && !abi::take(&look, "heap"))
+        return C_VOID;
+    return type_token(c, &look) ? prefix : C_VOID;
+}
+
+static int heap_kind(CKind kind)
+{
+    return kind == C_HEAP || kind == C_WEAK_HEAP;
+}
+
+static int managed_kind(CKind kind)
+{
+    return heap_kind(kind) || kind == C_SPAN;
 }
 
 static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned extent, int qualified)
@@ -413,6 +477,17 @@ static CKind kind(Frontend *c, CType type)
     return c->types[type].kind;
 }
 
+static int managed_record(Frontend *c, CType type)
+{
+    const CTypeInfo *info = &c->types[type];
+    return info->kind == C_RECORD && c->records[info->ref].managed;
+}
+
+static int managed_object(Frontend *c, CType type)
+{
+    return managed_kind(kind(c, type)) || managed_record(c, type);
+}
+
 static int character_type(Frontend *c, CType t)
 {
     CKind k = kind(c, t);
@@ -455,10 +530,11 @@ static types::Type lower_type(Frontend *c, CType type, source::Location loc)
     case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL:
     case C_SHORT: case C_USHORT: return types::I32;
     case C_LONG: case C_ULONG: return c->target->long_size == 4 ? types::I32 : types::I64;
-    case C_LLONG: case C_ULLONG: return types::I64;
+    case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP: return types::I64;
     case C_POINTER: case C_FUNCTION: return types::PTR;
     case C_VOID: return types::VOID;
     case C_RECORD: case C_ARRAY: abi::fail(loc, "aggregate parameter or return is not supported", 0);
+    case C_SPAN: abi::fail(loc, "span has no scalar value", 0);
     }
     abi::fail(loc, "unrecognized C type", 0);
 }
@@ -466,6 +542,18 @@ static types::Type lower_type(Frontend *c, CType type, source::Location loc)
 static unsigned rounded(unsigned size, unsigned alignment)
 {
     return (size + alignment - 1) & ~(alignment - 1);
+}
+
+static unsigned span_alignment(const types::Target *target)
+{
+    unsigned wide = target->long_size == 4 ? 8 : target->long_align;
+    return target->ptr_align > wide ? target->ptr_align : wide;
+}
+
+static unsigned span_length_offset(const types::Target *target)
+{
+    unsigned wide = target->long_size == 4 ? 8 : target->long_align;
+    return rounded(abi::target_pointer_size(target), wide);
 }
 
 static int complete_record(Frontend *c, const Record *record)
@@ -482,8 +570,12 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
     case C_SHORT: case C_USHORT: *alignment = 2; return 2;
     case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
     case C_LONG: case C_ULONG: *alignment = target->long_align; return target->long_size;
-    case C_LLONG: case C_ULLONG: *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
+    case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP:
+        *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
     case C_POINTER: *alignment = target->ptr_align; return abi::target_pointer_size(target);
+    case C_SPAN:
+        *alignment = span_alignment(target);
+        return rounded(span_length_offset(target) + 8, *alignment);
     case C_ARRAY: {
         unsigned extent = c->types[type].extent;
         unsigned size = layout(c, array_element(c, type), alignment, loc);
@@ -590,6 +682,14 @@ static types::HostEdit *host_edit(Frontend *c, const char *start, const char *en
     return edit;
 }
 
+static void host_view_error(Frontend *c, source::Location loc, const char *message)
+{
+    if (!c->unit->host_error) {
+        c->unit->host_error = message;
+        c->unit->host_error_loc = loc;
+    }
+}
+
 static void host_method_name(char *out, const char *symbol)
 {
     const char prefix[] = "__ccx_m_";
@@ -609,7 +709,7 @@ static void host_method_name(char *out, const char *symbol)
 
 static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
 {
-    if (kind(c, t) == C_RECORD) {
+    if (kind(c, t) == C_RECORD || kind(c, t) == C_SPAN) {
         byval->size = layout(c, t, &byval->alignment, loc);
         if (!abi::valid_byval(*byval))
             abi::fail(loc, "aggregate exceeds the supported ABI size or alignment", 0);
@@ -680,8 +780,13 @@ static Local *local(Frontend *c, const char *name, Expr object, int alias, unsig
 
 static CType declarator_type(Frontend *c, CType type)
 {
-    while (abi::take(c->p, "*"))
+    while (abi::take(c->p, "*")) {
+        if (managed_kind(kind(c, type)))
+            abi::fail(c->p->loc, "managed declarations require a simple name", 0);
+        if (managed_record(c, type))
+            abi::fail(c->p->loc, "raw pointer to a managed structure is not allowed", 0);
         type = intern(c, C_POINTER, type, take_qualifiers(c->p));
+    }
     return type;
 }
 
@@ -708,6 +813,8 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
             abi::fail(p->loc, "too many C parameters", 0);
         d->params[a].loc = p->loc;
         t = declarator(c, base_type(c, 0), d->params[a].name, 0);
+        if (heap_kind(kind(c, t)) || managed_record(c, t))
+            abi::fail(d->params[a].loc, "managed owners cannot be parameters", 0);
         if (kind(c, t) == C_VOID) {
             if (a == 0 && !d->params[a].name[0] && abi::take(p, ")"))
                 return;
@@ -725,6 +832,11 @@ static void parameter_list(Frontend *c, Declarator *d, CType result)
 static CType function_type(Frontend *c, const Prototype *sig)
 {
     unsigned i;
+    if (heap_kind(kind(c, sig->result)) || managed_record(c, sig->result))
+        abi::fail(c->p->loc, "managed return requires a direct function", 0);
+    for (i = 0; i < sig->argc; ++i)
+        if (kind(c, sig->args[i]) == C_SPAN)
+            abi::fail(c->p->loc, "span parameter requires a direct function", 0);
     for (i = 0; i < c->function_type_count; ++i) {
         const Prototype *existing = &c->function_types[i];
         if (existing->result == sig->result && existing->argc == sig->argc &&
@@ -741,6 +853,10 @@ static CType array_suffix(Frontend *c, CType base)
 {
     unsigned dimensions[32], count = 0;
     types::Parser *p = c->p;
+    if (managed_kind(kind(c, base)) && is(c, "["))
+        abi::fail(p->loc, "heap allocation is only allowed in a local declaration", 0);
+    if (managed_record(c, base) && is(c, "["))
+        abi::fail(p->loc, "arrays of managed structures require heap storage", 0);
     while (abi::take(p, "[")) {
         source::Location loc = p->loc;
         types::int64_t length = 0;
@@ -867,6 +983,8 @@ static void method_receiver(Frontend *c, Declarator *decl, unsigned record, int 
 {
     CType receiver;
     unsigned i;
+    if (c->records[record].managed)
+        abi::fail(loc, "methods on managed structures are not supported yet", c->records[record].name);
     if (implicit || !decl->type.argc || abi::strcmp(decl->params[0].name, "self")) {
         int readonly = abi::take(c->p, "const");
         if (decl->type.argc == types::MAX_ARGS)
@@ -938,6 +1056,8 @@ static void record_body(Frontend *c, Record *r, unsigned index)
             continue;
         }
         base = base_type(c, 0);
+        if (kind(c, base) == C_SPAN)
+            abi::fail(loc, "span cannot be a structure field", 0);
         do {
             char id[types::NAME_SIZE];
             CType type = declarator(c, base, id, 1);
@@ -947,12 +1067,17 @@ static void record_body(Frontend *c, Record *r, unsigned index)
                 if (!r->name[0] || r->is_union)
                     abi::fail(loc, "member methods require a named structure", id);
                 if (c->host_c)
-                    abi::fail(loc, "host C output requires impl method definitions", id);
+                    host_view_error(c, loc, "host C output requires impl method definitions");
                 parameter_list(c, &decl, type);
                 method_receiver(c, &decl, index, 0, loc);
                 declare_method(c, r, m, &decl, loc);
             } else {
                 unsigned field_align, field_size = layout(c, type, &field_align, loc);
+                if (managed_object(c, type)) {
+                    if (r->is_union)
+                        abi::fail(loc, "union cannot contain a managed field", id);
+                    r->managed = 1;
+                }
                 if (r->is_union) {
                     m->offset = 0;
                     if (field_size > size)
@@ -972,6 +1097,13 @@ static void record_body(Frontend *c, Record *r, unsigned index)
     }
     if (!data_members)
         abi::fail(p->loc, "structure requires at least one data member", r->name);
+    if (r->managed) {
+        for (unsigned i = 0; i < c->type_count; ++i) {
+            CTypeInfo type = c->types[i];
+            if (type.kind == C_POINTER && kind(c, type.ref) == C_RECORD && c->types[type.ref].ref == index)
+                abi::fail(p->loc, "raw pointer to a managed structure is not allowed", r->name);
+        }
+    }
     r->size = rounded(size, align);
     r->alignment = align;
     r->complete = 1;
@@ -1072,7 +1204,23 @@ static CType base_type(Frontend *c, int file_scope)
     int qualified = take_qualifiers(p);
     CKind base;
     unsigned ref = 0, extent = 0;
-    if (integer_specifier(p->text)) {
+    CKind managed = managed_prefix(c);
+    if (managed != C_VOID) {
+        source::Location loc = p->loc;
+        CType element;
+        if (qualified)
+            abi::fail(loc, "place qualifiers before the element type", 0);
+        if (c->host_c)
+            c->module->managed_host_view = 1;
+        abi::next(p);
+        if (managed == C_WEAK_HEAP)
+            abi::expect(p, "heap");
+        element = base_type(c, 0);
+        if (kind(c, element) == C_VOID || kind(c, element) == C_ARRAY ||
+            kind(c, element) == C_FUNCTION || managed_kind(kind(c, element)))
+            abi::fail(loc, "managed type requires a complete element object type", 0);
+        return intern(c, managed, element, 0);
+    } else if (integer_specifier(p->text)) {
         base = integer_base(c, &qualified);
     } else if (abi::take(p, "bool")) {
         base = C_BOOL;
@@ -1157,7 +1305,7 @@ static types::Value integer(source::Location loc, types::int64_t n)
 
 static Expr rvalue(CType type, types::Value value)
 {
-    return (Expr){type, value, 0, 0};
+    return (Expr){type, value, 0, 0, 0};
 }
 
 static Expr decay(Frontend *c, Expr e)
@@ -1165,6 +1313,8 @@ static Expr decay(Frontend *c, Expr e)
     if (kind(c, e.type) == C_FUNCTION)
         e.type = pointer(c, e.type);
     else if (kind(c, e.type) == C_ARRAY) {
+        if (e.lvalue == HEAP_ELEMENT)
+            abi::fail(e.value.loc, "heap array element cannot decay to a pointer", 0);
         e.type = pointer(c, array_element(c, e.type));
         e.lvalue = 0;
     }
@@ -1198,7 +1348,7 @@ static Expr object(Frontend *c, CType type, source::Location loc)
     op->type = types::PTR;
     op->size = size;
     op->alignment = align;
-    return (Expr){type, c->result(op, types::PTR), 1, 0};
+    return (Expr){type, c->result(op, types::PTR), 1, 0, 0};
 }
 
 static types::Value load(Frontend *c, Expr e, source::Location loc)
@@ -1253,14 +1403,20 @@ static Expr field_object(Frontend *c, Expr parent, const Member *m, source::Loca
     CType t = m->type;
     if (c->types[parent.type].qualified)
         t = qualification(c, t, c->types[t].qualified | c->types[parent.type].qualified);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue, 0};
+    return (Expr){t, pointer_add(c, parent.value, integer(loc, m->offset), loc), parent.lvalue, 0, parent.borrow_root};
+}
+
+static Expr indexed_object(Frontend *c, Expr element, unsigned i, source::Location loc)
+{
+    unsigned align, size = layout(c, element.type, &align, loc);
+    element.value = pointer_add(c, element.value, integer(loc, (types::int64_t)i * size), loc);
+    return element;
 }
 
 static Expr array_object(Frontend *c, Expr parent, unsigned i, source::Location loc)
 {
-    CType t = array_element(c, parent.type);
-    unsigned align, size = layout(c, t, &align, loc);
-    return (Expr){t, pointer_add(c, parent.value, integer(loc, i * size), loc), parent.lvalue, 0};
+    Expr first = {array_element(c, parent.type), parent.value, parent.lvalue, 0, 0};
+    return indexed_object(c, first, i, loc);
 }
 
 static int integer_type(Frontend *c, CType t)
@@ -1306,6 +1462,8 @@ static int pointer_assignable(Frontend *c, CType dest, CType from, source::Locat
             (kind(c, b) == C_VOID && kind(c, a) != C_FUNCTION));
 }
 
+static types::Value heap_condition(Frontend *c, Expr owner, source::Location loc);
+
 static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location loc)
 {
     expr = decay(c, expr);
@@ -1313,6 +1471,8 @@ static types::Value convert(Frontend *c, Expr expr, CType dest, source::Location
     dest = qualification(c, dest, 0);
     if (from == dest)
         return load(c, expr, loc);
+    if (kind(c, dest) == C_BOOL && heap_kind(kind(c, from)))
+        return heap_condition(c, expr, loc);
     if (kind(c, dest) == C_BOOL && (integer_type(c, from) || kind(c, from) == C_POINTER)) {
         types::Value value = load(c, expr, loc);
         types::Operation *op = c->append(loc, types::COMPARE);
@@ -1557,6 +1717,10 @@ impl Frontend {
                 source::Location condition, source::Location condition_end)
     {
         test = decay(self, test);
+        if (heap_kind(kind(self, test.type))) {
+            CType boolean = scalar(self, C_BOOL);
+            test = rvalue(boolean, convert(self, test, boolean, loc));
+        }
         types::Value truth = load(self, test, loc);
         types::Operation *op;
         self->coverage_condition(test, truth, condition, condition_end);
@@ -1574,6 +1738,20 @@ static Expr assignment(Frontend *c);
 static Expr expression(Frontend *c);
 static void copy_object(Frontend *c, Expr dest, Expr source, source::Location loc);
 static void discard(Frontend *c, Expr value, source::Location loc);
+static Expr span_bind(Frontend *c, CType type, Expr source, source::Location loc);
+static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source::Location loc);
+
+static void protect_borrow(Frontend *c, Expr expression)
+{
+    if (expression.borrow_root)
+        ++c->control.argument_borrows[expression.borrow_root - 1];
+}
+
+static void unprotect_borrow(Frontend *c, Expr expression)
+{
+    if (expression.borrow_root)
+        --c->control.argument_borrows[expression.borrow_root - 1];
+}
 
 static int volatile_object(Frontend *c, CType type)
 {
@@ -1600,7 +1778,7 @@ static types::Value call_argument(Frontend *c, Expr actual, CType type, source::
         return convert(c, actual, type, loc);
     if (qualification(c, actual.type, 0) != qualification(c, type, 0) || !actual.value.name[0])
         abi::fail(loc, "by-value argument requires a compatible structure", 0);
-    if (volatile_object(c, actual.type)) {
+    if (actual.lvalue == HEAP_ELEMENT || volatile_object(c, actual.type)) {
         Expr temp = object(c, qualification(c, type, 0), loc);
         copy_object(c, temp, actual, loc);
         return temp.value;
@@ -1613,6 +1791,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
 {
     types::Parser *p = c->p;
     types::Value args[types::MAX_ARGS];
+    unsigned borrowed[types::MAX_ARGS] = {0};
     unsigned a = 0;
     types::Operation *op;
     types::Byval layout = {0};
@@ -1627,7 +1806,15 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
             if (a == sig->argc)
                 abi::fail(p->loc, "too many function arguments", symbol);
             actual = assignment(c);
-            args[a] = call_argument(c, actual, sig->args[a], loc);
+            if (kind(c, sig->args[a]) == C_SPAN) {
+                Expr view = span_bind(c, sig->args[a], actual, loc);
+                borrowed[a] = view.borrow_root;
+                if (borrowed[a])
+                    ++c->control.argument_borrows[borrowed[a] - 1];
+                args[a] = view.value;
+            } else {
+                args[a] = call_argument(c, actual, sig->args[a], loc);
+            }
             a++;
         } while (abi::take(p, ","));
         abi::expect(p, ")");
@@ -1652,6 +1839,9 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
         abi::strcpy(op->name, symbol);
     }
     abi::memcpy(op->args, args, sig->argc * sizeof *args);
+    for (a = 0; a < sig->argc; ++a)
+        if (borrowed[a])
+            --c->control.argument_borrows[borrowed[a] - 1];
     if (layout.size) {
         op->destination = dest.value;
         dest.lvalue = AGGREGATE_TEMPORARY;
@@ -1693,6 +1883,195 @@ static Expr call_indirect(Frontend *c, Expr fn, source::Location loc)
     return call(c, &c->function_types[c->types[type].ref], 0, 0, &target, loc);
 }
 
+static Expr heap_runtime_call(Frontend *c, const char *name, CType result, unsigned argc,
+                             const Expr *arguments, source::Location loc)
+{
+    Prototype signature = {0};
+    types::Operation *op;
+    signature.result = result;
+    signature.argc = argc;
+    for (unsigned i = 0; i < argc; ++i)
+        signature.args[i] = arguments[i].type;
+    add_function(c, loc, name, &signature);
+    usage_reference(c, name);
+    op = c->append(loc, types::CALL);
+    abi::strcpy(op->name, name);
+    op->type = lower_type(c, result, loc);
+    op->argc = argc;
+    for (unsigned i = 0; i < argc; ++i)
+        op->args[i] = arguments[i].value;
+    return rvalue(result, op->type == types::VOID ? integer(loc, 0) : c->result(op, op->type));
+}
+
+static Expr heap_unary_call(Frontend *c, const char *name, CType result, Expr arg, source::Location loc)
+{
+    return heap_runtime_call(c, name, result, 1, &arg, loc);
+}
+
+static types::Value heap_condition(Frontend *c, Expr owner, source::Location loc)
+{
+    CKind tag = kind(c, owner.type);
+    CType wide = scalar(c, C_ULLONG);
+    types::Value handle;
+    types::Operation *op;
+    if (!owner.lvalue && tag != C_WEAK_HEAP)
+        abi::fail(loc, "store a heap return before testing it", 0);
+    handle = load(c, owner, loc);
+    if (tag == C_WEAK_HEAP)
+        return heap_unary_call(c, "__ccx_heap_alive", scalar(c, C_INT), rvalue(wide, handle), loc).value;
+    op = c->append(loc, types::COMPARE);
+    op->type = types::I64;
+    abi::strcpy(op->name, "ne");
+    op->args[0] = handle;
+    op->args[1] = integer(loc, 0);
+    return c->result(op, types::I32);
+}
+
+static void heap_release(Frontend *c, Expr owner, source::Location loc)
+{
+    CType none = scalar(c, C_VOID);
+    if (kind(c, owner.type) == C_HEAP)
+        heap_unary_call(c, "__ccx_heap_release",
+                        none, rvalue(pointer(c, none), owner.value), loc);
+}
+
+/* Clearing a transferred record leaves its other C fields alone. */
+static void managed_fields(Frontend *c, Expr object, int release, source::Location loc)
+{
+    if (managed_record(c, object.type)) {
+        const Record *record = &c->records[c->types[object.type].ref];
+        unsigned i = record->count;
+        while (i--) {
+            const Member *member = &record->members[i];
+            if (member->method < 0 && managed_object(c, member->type))
+                managed_fields(c, field_object(c, object, member, loc), release, loc);
+        }
+    } else if (heap_kind(kind(c, object.type))) {
+        if (release)
+            heap_release(c, object, loc);
+        else
+            store(c, object, integer(loc, 0), loc);
+    }
+}
+
+static unsigned local_object(Frontend *c, Expr object)
+{
+    unsigned i = c->local_count;
+    while (i--)
+        if (c->locals[i].object.lvalue && !abi::strcmp(c->locals[i].object.value.name, object.value.name))
+            return i + 1;
+    return 0;
+}
+
+static void check_heap_borrow(Frontend *c, Expr owner, source::Location loc)
+{
+    unsigned root = owner.borrow_root ? owner.borrow_root : local_object(c, owner);
+    if (!root)
+        return;
+    if (c->control.argument_borrows[root - 1])
+        abi::fail(loc, "heap owner is still borrowed in this expression", 0);
+    for (unsigned i = root; i < c->local_count; ++i) {
+        if (c->locals[i].object.borrow_root == root) {
+            if (!c->locals[i].name[0])
+                abi::fail(loc, "heap owner is borrowed by foreach", 0);
+            abi::fail(loc, "heap owner is borrowed by a local span", c->locals[i].name);
+        }
+    }
+}
+
+static types::Value heap_return(Frontend *c, Expr source, CType type, source::Location loc)
+{
+    if (source.type != type)
+        abi::fail(loc, "heap return requires the declared heap type", 0);
+    types::Value value = load(c, source, loc);
+    if (source.lvalue && kind(c, type) != C_WEAK_HEAP) {
+        if (source.lvalue == HEAP_ELEMENT)
+            abi::fail(loc, "cannot transfer ownership out of a borrowed element", 0);
+        check_heap_borrow(c, source, loc);
+        store(c, source, integer(loc, 0), loc);
+    }
+    return value;
+}
+
+static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::Location loc)
+{
+    CKind from = kind(c, source.type), to = kind(c, type);
+    CType wide = scalar(c, C_ULLONG);
+    if (!heap_kind(from) || c->types[source.type].ref != c->types[type].ref)
+        abi::fail(loc, "heap assignment requires a compatible element type", 0);
+    if (to == C_WEAK_HEAP && from != C_WEAK_HEAP && !source.lvalue)
+        abi::fail(loc, "weak heap requires a named owner", 0);
+    if (to == C_WEAK_HEAP || (from == C_HEAP && !source.lvalue))
+        return load(c, source, loc);
+    Expr handle = rvalue(wide, load(c, source, loc));
+    return heap_unary_call(c, from == C_WEAK_HEAP ? "__ccx_heap_promote" : "__ccx_heap_retain",
+                           wide, handle, loc).value;
+}
+
+static Expr span_field(Frontend *c, Expr view, int length, source::Location loc)
+{
+    if (!length)
+        return (Expr){pointer(c, c->types[view.type].ref), view.value, LVALUE, 0, 0};
+    types::Value address = pointer_add(c, view.value, integer(loc, span_length_offset(c->target)), loc);
+    return (Expr){scalar(c, C_ULLONG), address, LVALUE, 0, 0};
+}
+
+static Expr span_make(Frontend *c, CType type, types::Value address, types::Value count,
+                      unsigned root, source::Location loc)
+{
+    Expr view = object(c, type, loc);
+    view.borrow_root = root;
+    store(c, span_field(c, view, 0, loc), address, loc);
+    store(c, span_field(c, view, 1, loc), count, loc);
+    return view;
+}
+
+static CType span_element_type(Frontend *c, Expr source, source::Location loc)
+{
+    CKind tag = kind(c, source.type);
+    if (!source.lvalue ||
+        (source.lvalue == HEAP_ELEMENT && (tag != C_ARRAY || !source.borrow_root)))
+        abi::fail(loc, "span requires a stable array or heap owner", 0);
+    if (tag == C_SPAN || tag == C_HEAP)
+        return c->types[source.type].ref;
+    if (tag == C_ARRAY) {
+        int id = abi::ir_value(c->fn, source.value.name);
+        CType element = array_element(c, source.type);
+        if (id >= 0 && c->fn->def[id].order >= 0) {
+            const types::Operation *op = &c->fn->op[c->fn->def[id].order];
+            if (op->source_operation == types::SOURCE_STRING)
+                return qualification(c, element, QUAL_CONST);
+            if (op->kind == types::ADDRESS || source.borrow_root || local_object(c, source))
+                return element;
+        }
+    }
+    abi::fail(loc, "span requires a stable array or heap owner", 0);
+}
+
+static Expr span_bind(Frontend *c, CType type, Expr source, source::Location loc)
+{
+    CType element = span_element_type(c, source, loc), dest = c->types[type].ref;
+    CKind tag = kind(c, source.type);
+    if (qualification(c, element, 0) != qualification(c, dest, 0) ||
+        (c->types[element].qualified & ~c->types[dest].qualified))
+        abi::fail(loc, "span element types or qualifiers do not match", 0);
+    if (tag == C_SPAN) {
+        source.type = type;
+        return source;
+    }
+    if (tag == C_ARRAY)
+        return span_make(c, type, source.value, integer(loc, c->types[source.type].extent), source.borrow_root, loc);
+
+    unsigned root = source.borrow_root ? source.borrow_root : local_object(c, source);
+    if (!root)
+        abi::fail(loc, "span requires a named heap owner", 0);
+    CType wide = scalar(c, C_ULLONG), ptr = pointer(c, scalar(c, C_VOID));
+    Expr handle = rvalue(wide, load(c, source, loc));
+    Expr count = heap_unary_call(c, "__ccx_heap_length", wide, handle, loc);
+    Expr address = heap_unary_call(c, "__ccx_heap_data", ptr, handle, loc);
+    return span_make(c, type, address.value, count.value, root, loc);
+}
+
 static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
 {
     usage_reference(c, c->module->globals[index].name);
@@ -1700,7 +2079,7 @@ static Expr global_expr(Frontend *c, unsigned index, source::Location loc)
     types::Operation *op = c->append(loc, types::ADDRESS);
     op->type = types::PTR;
     abi::strcpy(op->name, g->name);
-    Expr expr = {c->global_types[index], c->result(op, types::PTR), 1, 0};
+    Expr expr = {c->global_types[index], c->result(op, types::PTR), 1, 0, 0};
     if (c->coverage && g->initial && c->types[expr.type].qualified == QUAL_CONST && integer_type(c, expr.type)) {
         /* Integer initializers are already stored in the target representation. */
         unsigned i = 0;
@@ -2273,11 +2652,14 @@ static Expr primary(Frontend *c)
         const Local *entry = file_name(c, imported, id);
         int f;
         if (entry) {
+            Expr object = entry->object;
             if (entry->alias)
                 abi::fail(loc, "typedef name is not an expression", id);
             if (entry->global_index >= 0)
                 return global_expr(c, (unsigned)entry->global_index, loc);
-            return entry->object;
+            if (!imported && kind(c, object.type) == C_RECORD && object.lvalue != HEAP_ELEMENT)
+                object.borrow_root = (unsigned)(entry - c->locals) + 1;
+            return object;
         }
         object_symbol(c, symbol, unit, id, loc);
         f = abi::ir_global(c->module, symbol);
@@ -2295,6 +2677,35 @@ static Expr primary(Frontend *c)
             abi::strcpy(op->name, symbol);
             return rvalue(function_type(c, &c->prototypes[f]), c->result(op, types::PTR));
         }
+        if (!imported && !abi::strcmp(id, "span_size") && abi::take(p, "(")) {
+            CType wide = scalar(c, C_ULLONG);
+            Expr owner = assignment(c);
+            Expr length;
+            abi::expect(p, ")");
+            if (kind(c, owner.type) == C_SPAN) {
+                length = rvalue(wide, load(c, span_field(c, owner, 1, loc), loc));
+            } else {
+                if (!heap_kind(kind(c, owner.type)) || kind(c, owner.type) == C_WEAK_HEAP || !owner.lvalue)
+                    abi::fail(loc, "span_size requires a span or named heap owner", 0);
+                Expr handle = rvalue(wide, load(c, owner, loc));
+                length = heap_unary_call(c, "__ccx_heap_length", wide, handle, loc);
+            }
+            CType size = size_type(c, 1);
+            return rvalue(size, convert(c, length, size, loc));
+        }
+        if (!imported && !abi::strcmp(id, "span_sub") && abi::take(p, "(")) {
+            Expr source = assignment(c);
+            CType element = span_element_type(c, source, loc);
+            Expr view = span_bind(c, intern(c, C_SPAN, element, 0), source, loc);
+            protect_borrow(c, view);
+            abi::expect(p, ",");
+            Expr start = assignment(c);
+            abi::expect(p, ",");
+            Expr count = assignment(c);
+            abi::expect(p, ")");
+            unprotect_borrow(c, view);
+            return span_subrange(c, view, start, count, loc);
+        }
         abi::fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
     }
     if (p->text[0] >= '0' && p->text[0] <= '9')
@@ -2310,12 +2721,14 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
                                source::Location loc);
 static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc);
 static int modifiable(Frontend *c, CType type);
+static Expr compute(Frontend *c, types::Kind k, const char *name, CType t,
+                    types::Value a, types::Value b, source::Location loc);
 
 static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source::Location loc)
 {
     Expr old, one, new_value;
     types::Value updated;
-    if (dest.lvalue != LVALUE || !modifiable(c, dest.type) ||
+    if ((dest.lvalue != LVALUE && dest.lvalue != HEAP_ELEMENT) || !modifiable(c, dest.type) ||
         (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
         abi::fail(loc, "increment requires a modifiable integer or pointer object", 0);
     old = rvalue(dest.type, load(c, dest, loc));
@@ -2358,6 +2771,224 @@ static Expr aggregate_temporary(Frontend *c, Expr view, source::Location loc)
     return temporary;
 }
 
+/* Infer an extent only from a store that precedes the use in the same basic block. */
+static const types::Operation *local_store(Frontend *c, const types::Value *object,
+                                           unsigned offset, unsigned before)
+{
+    unsigned i = before, first = c->fn->block[c->block].first;
+    while (i > first) {
+        const types::Operation *op = &c->fn->op[--i];
+        if (op->kind == types::CALL) {
+            for (unsigned arg = 0; arg < op->argc; ++arg)
+                if (!abi::strcmp(op->args[arg].name, object->name))
+                    return 0;
+        } else if (op->kind == types::STORE && op->args[0].name[0]) {
+            if (!offset && !abi::strcmp(op->args[0].name, object->name))
+                return op;
+            if (offset) {
+                int id = abi::ir_value(c->fn, op->args[0].name);
+                if (id >= 0 && c->fn->def[id].order >= 0) {
+                    const types::Operation *address = &c->fn->op[c->fn->def[id].order];
+                    if (address->kind == types::PTRADD && !abi::strcmp(address->args[0].name, object->name) &&
+                        !address->args[1].name[0] && address->args[1].integer == offset)
+                        return op;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void check_constant_bound(Frontend *c, const types::Value *index, const types::Value *extent,
+                                 const char *message, source::Location loc)
+{
+    types::int64_t position, count;
+    unsigned budget = NESTING_LIMIT;
+    if (coverage_constant(c->fn, index, &position, &budget) &&
+        coverage_constant(c->fn, extent, &count, &budget) &&
+        (types::uint64_t)position >= (types::uint64_t)count)
+        abi::fail(loc, message, 0);
+}
+
+static const types::Operation *heap_slot_store(Frontend *c, const types::Value *slot, unsigned before)
+{
+    int id = abi::ir_value(c->fn, slot->name);
+    if (id < 0 || c->fn->def[id].order < 0 || (unsigned)c->fn->def[id].order >= before ||
+        c->fn->op[c->fn->def[id].order].kind != types::ALLOC)
+        return 0;
+    return local_store(c, slot, 0, before);
+}
+
+/* Retaining a handle preserves its extent. */
+static const types::Value *heap_extent(Frontend *c, const types::Operation *stored)
+{
+    unsigned first = c->fn->block[c->block].first, budget = NESTING_LIMIT;
+    unsigned before = (unsigned)(stored - c->fn->op);
+    const types::Value *value = &stored->args[1];
+    while (budget--) {
+        if (!value->name[0])
+            return value->integer ? 0 : value;
+        int id = abi::ir_value(c->fn, value->name);
+        if (id < 0 || c->fn->def[id].order < 0 || (unsigned)c->fn->def[id].order >= before)
+            return 0;
+        before = (unsigned)c->fn->def[id].order;
+        const types::Operation *op = &c->fn->op[before];
+        if (op->kind == types::CALL &&
+            (!abi::strcmp(op->name, "__ccx_heap_allocate") ||
+             !abi::strcmp(op->name, "__ccx_heap_allocate_record") ||
+             !abi::strcmp(op->name, "__ccx_heap_allocate_for_init")))
+            return &op->args[0];
+        /* Allocation results are SSA values. Only slot contents require a same-block search. */
+        if (before < first)
+            return 0;
+        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_retain")) {
+            value = &op->args[0];
+            continue;
+        }
+        if (op->kind != types::LOAD)
+            return 0;
+        stored = heap_slot_store(c, &op->args[0], before);
+        if (!stored)
+            return 0;
+        before = (unsigned)(stored - c->fn->op);
+        value = &stored->args[1];
+    }
+    return 0;
+}
+
+static void check_heap_bound(Frontend *c, Expr base, const types::Value *index, source::Location loc)
+{
+    if (!local_object(c, base))
+        return;
+    const types::Operation *stored = heap_slot_store(c, &base.value, c->fn->operations);
+    const types::Value *extent = stored ? heap_extent(c, stored) : 0;
+    if (extent)
+        check_constant_bound(c, index, extent, "heap subscript is out of bounds", loc);
+}
+
+static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    types::int64_t literal;
+    unsigned budget = NESTING_LIMIT;
+    if (!base.lvalue)
+        abi::fail(loc, "store a heap return before indexing it", 0);
+    if (!integer_type(c, index.type))
+        abi::fail(loc, "heap subscript requires an integer", 0);
+    if (!index.lvalue && !unsigned_type(c, index.type) &&
+        coverage_constant(c->fn, &index.value, &literal, &budget) && literal < 0)
+        abi::fail(loc, "negative heap subscript", 0);
+    Expr position = rvalue(wide, convert(c, index, wide, loc));
+    check_heap_bound(c, base, &position.value, loc);
+    Expr handle = rvalue(wide, load(c, base, loc));
+    Expr arguments[] = {handle, position};
+    Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
+                                     arguments, loc);
+    unsigned root = base.borrow_root ? base.borrow_root : local_object(c, base);
+    return (Expr){c->types[base.type].ref, address.value, HEAP_ELEMENT, 0, root};
+}
+
+static void trap_if(Frontend *c, Expr condition, source::Location loc)
+{
+    unsigned trap = c->new_block(loc), valid = c->new_block(loc);
+    c->branch(condition, trap, valid, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(trap);
+    c->append(loc, types::UNREACHABLE);
+    c->end_block();
+    c->enter_block(valid);
+}
+
+/* The caller has already established that position is in this view. */
+static Expr view_element(Frontend *c, CType element, types::Value base, types::Value position,
+                         unsigned root, source::Location loc)
+{
+    unsigned alignment, size = layout(c, element, &alignment, loc);
+    Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", scalar(c, C_ULLONG), position, integer(loc, size), loc);
+    return (Expr){element, pointer_add(c, base, bytes.value, loc), HEAP_ELEMENT, 0, root};
+}
+
+static Expr bounded_element(Frontend *c, CType element, types::Value base, types::Value position,
+                            types::Value count, unsigned root, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    Expr in_range = compute(c, types::COMPARE, "lt.u", wide, position, count, loc);
+    trap_if(c, compute(c, types::COMPARE, "eq", scalar(c, C_INT), in_range.value, integer(loc, 0), loc), loc);
+    return view_element(c, element, base, position, root, loc);
+}
+
+static Expr span_element(Frontend *c, Expr view, Expr index, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG), element = c->types[view.type].ref;
+    if (!integer_type(c, index.type))
+        abi::fail(loc, "span subscript requires an integer", 0);
+    types::Value position = convert(c, index, wide, loc);
+    const types::Operation *stored = local_store(c, &view.value, span_length_offset(c->target),
+                                                  c->fn->operations);
+    if (stored)
+        check_constant_bound(c, &position, &stored->args[1], "span subscript is out of bounds", loc);
+    types::Value count = load(c, span_field(c, view, 1, loc), loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    return bounded_element(c, element, base, position, count, view.borrow_root, loc);
+}
+
+static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    unsigned alignment, stride = layout(c, c->types[view.type].ref, &alignment, loc);
+    if (!integer_type(c, start.type) || !integer_type(c, count.type))
+        abi::fail(loc, "span subrange requires integer bounds", 0);
+    types::Value offset = convert(c, start, wide, loc);
+    types::Value size = convert(c, count, wide, loc);
+    types::int64_t first_constant = 0, size_constant = 0, length_constant;
+    unsigned budget = NESTING_LIMIT;
+    int first_known = coverage_constant(c->fn, &offset, &first_constant, &budget);
+    budget = NESTING_LIMIT;
+    int size_known = coverage_constant(c->fn, &size, &size_constant, &budget);
+    if ((first_known && first_constant < 0 && !unsigned_type(c, start.type)) ||
+        (size_known && size_constant < 0 && !unsigned_type(c, count.type)))
+        abi::fail(loc, "negative span subrange bound", 0);
+    const types::Operation *stored = local_store(c, &view.value, span_length_offset(c->target),
+                                                  c->fn->operations);
+    budget = NESTING_LIMIT;
+    if (stored && coverage_constant(c->fn, &stored->args[1], &length_constant, &budget)) {
+        types::uint64_t first = first_known ? (types::uint64_t)first_constant : 0;
+        types::uint64_t width = size_known ? (types::uint64_t)size_constant : 0;
+        types::uint64_t extent = (types::uint64_t)length_constant;
+        if (first > extent || width > extent - first)
+            abi::fail(loc, "span subrange is out of bounds", 0);
+    }
+    types::Value length = load(c, span_field(c, view, 1, loc), loc);
+    trap_if(c, compute(c, types::COMPARE, "lt.u", wide, length, offset, loc), loc);
+    Expr available = compute(c, types::BINARY, "sub.wrap.i64", wide, length, offset, loc);
+    trap_if(c, compute(c, types::COMPARE, "lt.u", wide, available.value, size, loc), loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    Expr result = span_make(c, view.type, base, size, view.borrow_root, loc);
+    unsigned nonempty = c->new_block(loc), done = c->new_block(loc);
+    c->branch(rvalue(wide, size), nonempty, done, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(nonempty);
+    Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", wide, offset, integer(loc, stride), loc);
+    types::Value address = pointer_add(c, base, bytes.value, loc);
+    store(c, span_field(c, result, 0, loc), address, loc);
+    c->jump(done, loc);
+    c->enter_block(done);
+    return result;
+}
+
+static int current_element(Frontend *c, Expr source, Expr index, Expr *element)
+{
+    if (!source.value.name[0] || !index.value.name[0] || index.lvalue)
+        return 0;
+    for (const Foreach *iteration = c->control.iteration; iteration; iteration = iteration->outer) {
+        if (source.type == iteration->source.type && index.type == iteration->index.type &&
+            !abi::strcmp(source.value.name, iteration->source.value.name) &&
+            !abi::strcmp(index.value.name, iteration->index.value.name)) {
+            *element = iteration->element;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static Expr postfix_tail(Frontend *c, Expr base, const char *start)
 {
     types::Parser *p = c->p;
@@ -2380,20 +3011,42 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
             continue;
         }
         if (abi::take(p, "[")) {
+            protect_borrow(c, base);
             Expr index = expression(c);
+            unprotect_borrow(c, base);
             Expr address;
             abi::expect(p, "]");
-            address = pointer_arithmetic(c, base, index, 0, 1, loc);
-            base = (Expr){pointed(c, address.type, loc), address.value, 1, 0};
+            if (current_element(c, base, index, &base))
+                continue;
+            if (kind(c, base.type) == C_SPAN) {
+                base = span_element(c, base, index, loc);
+            } else if (kind(c, base.type) == C_ARRAY && base.lvalue == HEAP_ELEMENT) {
+                if (!integer_type(c, index.type))
+                    abi::fail(loc, "array subscript requires an integer", 0);
+                types::Value position = convert(c, index, scalar(c, C_ULLONG), loc);
+                types::Value count = integer(loc, c->types[base.type].extent);
+                check_constant_bound(c, &position, &count, "array subscript is out of bounds", loc);
+                base = bounded_element(c, array_element(c, base.type), base.value, position, count,
+                                       base.borrow_root, loc);
+            } else if (heap_kind(kind(c, base.type))) {
+                if (kind(c, base.type) == C_WEAK_HEAP)
+                    abi::fail(loc, "weak heap must be promoted before accessing elements", 0);
+                base = heap_element(c, base, index, loc);
+            } else {
+                address = pointer_arithmetic(c, base, index, 0, 1, loc);
+                base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0};
+            }
             continue;
         }
         arrow = abi::take(p, "->");
         if (arrow) {
             base = decay(c, base);
             CType inner = pointed(c, base.type, loc);
-            base = (Expr){inner, load(c, base, loc), 1, 0};
+            base = (Expr){inner, load(c, base, loc), 1, 0, 0};
         } else {
             abi::expect(p, ".");
+            if (base.lvalue == AGGREGATE_TEMPORARY && managed_record(c, base.type))
+                abi::fail(loc, "store the managed return before accessing its fields", 0);
             if (base.lvalue == AGGREGATE_VIEW)
                 base = aggregate_temporary(c, base, loc);
         }
@@ -2407,6 +3060,8 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
         if (!m)
             abi::fail(loc, "unknown structure member", id);
         if (m->method >= 0) {
+            if (base.lvalue == HEAP_ELEMENT)
+                abi::fail(loc, "method cannot borrow a heap element yet", id);
             Expr receiver = rvalue(pointer(c, base.type), base.value);
             if (!is(c, "("))
                 abi::fail(loc, "method must be called", id);
@@ -2525,6 +3180,8 @@ static Expr unary_expression(Frontend *c)
     if (type_parenthesis(c)) {
         CType t = parenthesized_type(c, loc);
         if (is(c, "{")) {
+            if (managed_record(c, t))
+                abi::fail(loc, "managed structure initializer requires a named object", 0);
             Expr dest = object(c, t, loc);
             initialize(c, dest, loc);
             return postfix_tail(c, dest, start);
@@ -2537,6 +3194,8 @@ static Expr unary_expression(Frontend *c)
     }
     if (abi::take(p, "&")) {
         Expr e = unary(c);
+        if (managed_object(c, e.type) || e.lvalue == HEAP_ELEMENT)
+            abi::fail(loc, "cannot take the address of a managed object or element", 0);
         if (e.lvalue != LVALUE && kind(c, e.type) != C_FUNCTION)
             abi::fail(loc, "address-of requires an lvalue", 0);
         return rvalue(pointer(c, e.type), e.value);
@@ -2544,10 +3203,12 @@ static Expr unary_expression(Frontend *c)
     if (abi::take(p, "*")) {
         Expr e = decay(c, unary(c));
         CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
-        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0};
+        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0};
     }
     if (abi::take(p, "!")) {
         Expr e = decay(c, unary(c));
+        if (heap_kind(kind(c, e.type)))
+            e = rvalue(scalar(c, C_BOOL), heap_condition(c, e, loc));
         int form = (e.coverage_form & COVERAGE_LOGIC) | coverage_effect(c, e);
         if (e.coverage_form & COVERAGE_ZERO)
             form |= COVERAGE_NONZERO;
@@ -2707,7 +3368,7 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
     int aggregate = kind(c, type) == C_RECORD;
     block->param_base = abi::ir_define(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc), (int)id, -1);
     c->enter_block(id);
-    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0};
+    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0, 0};
 }
 
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
@@ -2759,6 +3420,10 @@ static Expr binary_expr(Frontend *c, int minimum)
             c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL;
             c->enter_block(eval);
             right = decay(c, binary_operand(c, power + 1));
+            if (heap_kind(kind(c, right.type))) {
+                CType boolean = scalar(c, C_BOOL);
+                right = rvalue(boolean, convert(c, right, boolean, loc));
+            }
             types::Value right_value = load(c, right, loc);
             c->coverage_condition(right, right_value, right_start, p->previous_end);
             int truth = left_truth == short_truth ? left_truth : COVERAGE_DYNAMIC;
@@ -2777,7 +3442,9 @@ static Expr binary_expr(Frontend *c, int minimum)
             left = merge(c, join, scalar(c, C_INT), loc);
             left.coverage_form = COVERAGE_LOGIC | truth | effects;
         } else {
+            protect_borrow(c, left);
             right = binary_operand(c, power + 1);
+            unprotect_borrow(c, left);
             int effects = coverage_effect(c, left) | coverage_effect(c, right);
             left = power == PREC_EQUALITY || power == PREC_RELATIONAL
                  ? comparison(c, left, right, symbol, loc) : arithmetic(c, left, right, symbol, loc);
@@ -2790,6 +3457,8 @@ static Expr binary_expr(Frontend *c, int minimum)
 static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location loc)
 {
     CKind a = kind(c, yes.type), b = kind(c, no.type);
+    if (managed_object(c, yes.type) || managed_object(c, no.type))
+        abi::fail(loc, "conditional cannot select a managed object", 0);
     if (integer_type(c, yes.type) && integer_type(c, no.type))
         return promoted(c, yes.type, no.type);
     if (a == C_VOID && b == C_VOID)
@@ -2871,9 +3540,9 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, sourc
     jump_value(c, loop, integer(loc, 0), loc);
     offset = merge(c, loop, wide, loc);
     from = (Expr){qualification(c, byte, volatile_object(c, source.type) ? QUAL_VOLATILE : 0),
-                  pointer_add(c, source.value, offset.value, loc), LVALUE, 0};
+                  pointer_add(c, source.value, offset.value, loc), LVALUE, 0, 0};
     to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
-                pointer_add(c, dest.value, offset.value, loc), LVALUE, 0};
+                pointer_add(c, dest.value, offset.value, loc), LVALUE, 0, 0};
     store(c, to, load(c, from, loc), loc);
     next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
@@ -2883,9 +3552,35 @@ static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, sourc
     c->enter_block(end);
 }
 
+static void receive_record(Frontend *c, Expr dest, Expr source, source::Location loc)
+{
+    unsigned alignment;
+    if (source.lvalue != AGGREGATE_TEMPORARY ||
+        qualification(c, source.type, 0) != qualification(c, dest.type, 0))
+        abi::fail(loc, "managed structure requires a matching owning return value", 0);
+    copy_bytes(c, dest, source, layout(c, dest.type, &alignment, loc), loc);
+}
+
+static types::Value managed_record_return(Frontend *c, Expr source, CType type, source::Location loc)
+{
+    unsigned alignment;
+    if (qualification(c, source.type, 0) != type ||
+        (source.lvalue != LVALUE && source.lvalue != AGGREGATE_TEMPORARY))
+        abi::fail(loc, "managed return requires a local object or owning return value", 0);
+    if (source.lvalue == AGGREGATE_TEMPORARY)
+        return source.value;
+    check_heap_borrow(c, source, loc);
+    Expr result = object(c, type, loc);
+    copy_bytes(c, result, source, layout(c, type, &alignment, loc), loc);
+    managed_fields(c, source, 0, loc);
+    return result.value;
+}
+
 static void copy_object(Frontend *c, Expr dest, Expr source, source::Location loc)
 {
     CKind k = kind(c, dest.type);
+    if (managed_record(c, dest.type))
+        abi::fail(loc, "managed structure cannot be copied", 0);
     if (k == C_RECORD || k == C_ARRAY) {
         unsigned i, alignment, size;
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
@@ -2922,6 +3617,8 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
 
 static void discard(Frontend *c, Expr value, source::Location loc)
 {
+    if (heap_kind(kind(c, value.type)) || managed_record(c, value.type))
+        abi::fail(loc, "managed owner cannot be discarded", 0);
     CKind k = kind(c, value.type);
     if (value.lvalue != LVALUE || k == C_ARRAY || !volatile_object(c, value.type))
         return;
@@ -2970,14 +3667,21 @@ static Expr assignment_expression(Frontend *c)
             return lhs;
         abi::next(c->p);
     }
-    if (lhs.lvalue != LVALUE || kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
+    if ((lhs.lvalue != LVALUE && lhs.lvalue != HEAP_ELEMENT) ||
+        kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
         abi::fail(loc, "assignment requires a modifiable lvalue", 0);
+    protect_borrow(c, lhs);
     rhs = assignment(c);
+    unprotect_borrow(c, lhs);
+    if (kind(c, lhs.type) == C_SPAN)
+        abi::fail(loc, "span binding cannot be reassigned", 0);
+    if (managed_object(c, lhs.type))
+        abi::fail(loc, "managed assignment must be a standalone statement", 0);
     if (symbol[0])
         rhs = arithmetic(c, lhs, rhs, symbol, loc);
     if (kind(c, lhs.type) == C_RECORD) {
         copy_object(c, lhs, rhs, loc);
-        return (Expr){lhs.type, lhs.value, AGGREGATE_VIEW, 0};
+        return (Expr){lhs.type, lhs.value, AGGREGATE_VIEW, 0, 0};
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
@@ -3008,6 +3712,8 @@ static Expr expression(Frontend *c)
             discard(c, e, loc);
             e = assignment(c);
         } while (is(c, ","));
+        if (managed_kind(kind(c, e.type)))
+            abi::fail(c->p->loc, "managed object cannot be used in a comma expression", 0);
         e = decay(c, e);
         int flags = (e.coverage_form & ~COVERAGE_LOGIC) | effects | coverage_effect(c, e);
         if (e.lvalue && kind(c, e.type) == C_RECORD) {
@@ -3020,16 +3726,16 @@ static Expr expression(Frontend *c)
     return e;
 }
 
-static void clear_bytes(Frontend *c, Expr dest, unsigned size, source::Location loc)
+static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, source::Location loc)
 {
     CType byte = qualification(c, scalar(c, C_UCHAR), volatile_object(c, dest.type) ? QUAL_VOLATILE : 0);
     CType address = pointer(c, byte);
-    types::Value limit = pointer_add(c, dest.value, integer(loc, size), loc), next_byte;
+    types::Value limit = pointer_add(c, dest.value, integer(loc, signed_bits(size)), loc), next_byte;
     unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
     Expr cursor, test;
     jump_value(c, loop, dest.value, loc);
     cursor = merge(c, loop, address, loc);
-    store(c, (Expr){byte, cursor.value, 1, 0}, integer(loc, 0), loc);
+    store(c, (Expr){byte, cursor.value, 1, 0, 0}, integer(loc, 0), loc);
     next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
     test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
     c->branch(test, end, step, loc, 0, (source::Location){0}, (source::Location){0});
@@ -3077,13 +3783,13 @@ static int zero_list(types::Parser *p)
     return 1;
 }
 
-static unsigned char *array_string(Frontend *c, types::Parser *p, CType type, unsigned *length)
+static unsigned char *array_string(Frontend *c, types::Parser *p, CType element,
+                                   types::uint64_t bound, unsigned *length)
 {
     types::Parser look = *p;
     int braced = abi::take(&look, "{");
     unsigned char *data;
-    unsigned bound = c->types[type].extent;
-    if (!character_type(c, array_element(c, type)) || abi::strcmp(look.text, "\""))
+    if (!character_type(c, element) || abi::strcmp(look.text, "\""))
         return 0;
     data = string_bytes(&look, length);
     if (bound && *length - 1 > bound)
@@ -3137,7 +3843,7 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
     if (info.kind != C_ARRAY || info.extent)
         return type;
     look = *c->p;
-    data = array_string(c, &look, type, &count);
+    data = array_string(c, &look, array_element(c, type), 0, &count);
     if (data)
         abi::host_resize(data, 0);
     else
@@ -3145,66 +3851,69 @@ static CType complete_array(Frontend *c, CType type, source::Location loc)
     return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
 }
 
-/* Copy the string bytes that fit, NUL included, and zero the rest of the array. Long runs use
-   bounded byte loops, so the operation count does not grow with the array or the string. */
-static void initialize_string(Frontend *c, Expr dest, unsigned char *data, unsigned size, source::Location loc)
+/* Explicit elements and the zero tail use the same layout for stack and heap storage. */
+static void initialize_array(Frontend *c, Expr first, types::uint64_t count, source::Location loc)
 {
-    unsigned i, extent = c->types[dest.type].extent;
-    unsigned stored = size < extent ? size : extent;
-    if (stored >= 64) {
-        Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
-        copy_bytes(c, dest, source, stored, loc);
+    types::Parser *p = c->p;
+    unsigned i = 0, size;
+    unsigned char *data = array_string(c, p, first.type, count, &size);
+    if (data) {
+        unsigned stored = size < count ? size : (unsigned)count;
+        if (stored >= 64) {
+            Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
+            copy_bytes(c, first, source, stored, loc);
+            i = stored;
+        } else {
+            for (; i < stored; ++i)
+                store(c, indexed_object(c, first, i, loc), integer(loc, data[i]), loc);
+            abi::host_resize(data, 0);
+        }
     } else {
-        for (i = 0; i < stored; ++i)
-            store(c, array_object(c, dest, i, loc), integer(loc, data[i]), loc);
-        abi::host_resize(data, 0);
+        if (!abi::take(p, "{"))
+            abi::fail(loc, "array initializer requires braces", 0);
+        if (!zero_list(p)) {
+            for (;;) {
+                if (i == count)
+                    abi::fail(p->loc, "too many array initializers", 0);
+                initialize(c, indexed_object(c, first, i++, loc), loc);
+                if (!abi::take(p, ",") || is(c, "}"))
+                    break;
+            }
+            abi::expect(p, "}");
+        }
     }
-    if (extent - stored >= 64)
-        clear_bytes(c, array_object(c, dest, stored, loc), extent - stored, loc);
-    else
-        for (i = stored; i < extent; ++i)
-            store(c, array_object(c, dest, i, loc), integer(loc, 0), loc);
+    if (i < count) {
+        unsigned alignment, stride = layout(c, first.type, &alignment, loc);
+        types::uint64_t remaining = (count - i) * stride;
+        if (remaining >= 64)
+            clear_bytes(c, indexed_object(c, first, i, loc), remaining, loc);
+        else
+            while (i < count)
+                initialize_zero(c, indexed_object(c, first, i++, loc), loc);
+    }
 }
 
 static void initialize_object(Frontend *c, Expr dest, source::Location loc)
 {
     types::Parser *p = c->p;
     if (kind(c, dest.type) == C_ARRAY) {
-        unsigned size;
-        unsigned char *data = array_string(c, p, dest.type, &size);
-        if (data) {
-            initialize_string(c, dest, data, size, loc);
-            return;
-        }
+        initialize_array(c, array_object(c, dest, 0, loc), c->types[dest.type].extent, loc);
+        return;
     }
     if (!abi::take(p, "{")) {
-        if (kind(c, dest.type) == C_ARRAY)
-            abi::fail(loc, "array initializer requires braces", 0);
-        copy_object(c, dest, assignment(c), loc);
-    } else if (kind(c, dest.type) == C_ARRAY) {
-        unsigned i = 0, count = c->types[dest.type].extent;
-        if (zero_list(p)) {
-            initialize_zero(c, dest, loc);
-            return;
-        }
-        for (;;) {
-            if (i == count)
-                abi::fail(p->loc, "too many array initializers", 0);
-            initialize(c, array_object(c, dest, i++, loc), loc);
-            if (!abi::take(p, ",") || is(c, "}"))
-                break;
-        }
-        abi::expect(p, "}");
-        if (i < count) {
-            unsigned alignment, bytes = layout(c, array_element(c, dest.type), &alignment, loc);
-            if ((count - i) * bytes >= 64)
-                clear_bytes(c, array_object(c, dest, i, loc), (count - i) * bytes, loc);
-            else
-                while (i < count)
-                    initialize_zero(c, array_object(c, dest, i++, loc), loc);
-        }
+        Expr source = assignment(c);
+        if (heap_kind(kind(c, dest.type)))
+            store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
+        else if (managed_record(c, dest.type))
+            receive_record(c, dest, source, loc);
+        else
+            copy_object(c, dest, source, loc);
     } else if (kind(c, dest.type) != C_RECORD) {
-        copy_object(c, dest, assignment(c), loc);
+        Expr source = assignment(c);
+        if (heap_kind(kind(c, dest.type)))
+            store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
+        else
+            copy_object(c, dest, source, loc);
         abi::take(p, ",");
         abi::expect(p, "}");
     } else {
@@ -3252,7 +3961,7 @@ static void initialize(Frontend *c, Expr dest, source::Location loc)
 
 static int starts_type(Frontend *c)
 {
-    return is(c, "typedef") || is(c, "static") || type_token(c, c->p);
+    return is(c, "typedef") || is(c, "static") || managed_prefix(c) != C_VOID || type_token(c, c->p);
 }
 
 static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
@@ -3315,11 +4024,209 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
 static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
                                unsigned first_reference, source::Location loc);
 
+/* Each module owns its private drop functions, including those for imported record layouts. */
+static Expr heap_drop_callback(Frontend *c, CType element, unsigned stride, source::Location loc)
+{
+    CType none = scalar(c, C_VOID), wide = scalar(c, C_ULLONG);
+    CType address_type = pointer(c, none);
+    Prototype signature = {0};
+    char name[types::NAME_SIZE] = "ccx.heap.drop.";
+    char *suffix = name + sizeof "ccx.heap.drop." - 1;
+    int id;
+
+    decimal(suffix, c->unit_index);
+    suffix += abi::strlen(suffix);
+    *suffix++ = '.';
+    decimal(suffix, c->types[element].ref);
+    signature.result = none;
+    signature.argc = 2;
+    signature.args[0] = address_type;
+    signature.args[1] = wide;
+    CType callback = pointer(c, function_type(c, &signature));
+    if (!managed_record(c, element))
+        return rvalue(callback, integer(loc, 0));
+    id = abi::ir_function(c->module, name);
+    if (id < 0) {
+        types::Function *enclosing = c->fn;
+        int enclosing_block = c->block;
+        unsigned head, body, done;
+        types::Value base, length;
+        id = add_function(c, loc, name, &signature);
+        c->fn = &c->module->functions[id];
+        c->fn->declared = 0;
+        c->fn->internal = 1;
+        if (c->owners)
+            c->owners->functions[id] = c->unit_index;
+        base = named_value(loc, c->fn->def[0].name);
+        length = named_value(loc, c->fn->def[1].name);
+        c->enter_block(c->new_block(loc));
+        head = c->new_block(loc);
+        body = c->new_block(loc);
+        done = c->new_block(loc);
+        jump_value(c, head, length, loc);
+        Expr count = merge(c, head, wide, loc);
+        c->branch(count, body, done, loc, 0, (source::Location){0}, (source::Location){0});
+        c->enter_block(body);
+        Expr index = compute(c, types::BINARY, "sub.wrap.i64", wide, count.value, integer(loc, 1), loc);
+        Expr offset = compute(c, types::BINARY, "mul.wrap.i64", wide, index.value, integer(loc, stride), loc);
+        Expr payload = {element, pointer_add(c, base, offset.value, loc), LVALUE, 0, 0};
+        managed_fields(c, payload, 1, loc);
+        jump_value(c, head, index.value, loc);
+        c->enter_block(done);
+        c->append(loc, types::RET);
+        c->end_block();
+        c->fn = enclosing;
+        c->block = enclosing_block;
+    }
+    types::Operation *address = c->append(loc, types::ADDRESS);
+    address->type = types::PTR;
+    abi::strcpy(address->name, name);
+    return rvalue(callback, c->result(address, types::PTR));
+}
+
+static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initialized,
+                                  source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    unsigned alignment, stride = layout(c, c->types[type].ref, &alignment, loc);
+    unsigned budget = NESTING_LIMIT;
+    types::int64_t literal;
+    if (!integer_type(c, count.type))
+        abi::fail(loc, "heap allocation requires an integer size", 0);
+    Expr length = rvalue(wide, convert(c, count, wide, loc));
+    if (coverage_constant(c->fn, &length.value, &literal, &budget)) {
+        types::uint64_t limit = abi::target_pointer_size(c->target) == 4 ? 4294967295UL : ~(types::uint64_t)0;
+        if ((!unsigned_type(c, count.type) && literal < 0) ||
+            (types::uint64_t)literal > limit / stride)
+            abi::fail(loc, "heap allocation size is out of range", 0);
+    } else if (!unsigned_type(c, count.type)) {
+        Expr negative = compute(c, types::COMPARE, "lt.s", wide, length.value, integer(loc, 0), loc);
+        trap_if(c, negative, loc);
+    }
+    CType element = c->types[type].ref;
+    Expr arguments[3] = {length, rvalue(wide, integer(loc, stride))};
+    if (initialized || managed_record(c, element)) {
+        arguments[2] = heap_drop_callback(c, element, stride, loc);
+        const char *symbol = initialized ? "__ccx_heap_allocate_for_init" : "__ccx_heap_allocate_record";
+        return heap_runtime_call(c, symbol, wide, 3, arguments, loc).value;
+    }
+    return heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc).value;
+}
+
+/* Select the constant-expression grammar only when the bound has an initializer. */
+static int heap_initializer_ahead(const types::Parser *p)
+{
+    types::Parser look = *p;
+    unsigned depth = 1;
+    while (look.text[0]) {
+        if (abi::take(&look, "["))
+            ++depth;
+        else if (abi::take(&look, "]")) {
+            if (!--depth)
+                return abi::take(&look, "=");
+        } else {
+            abi::next(&look);
+        }
+    }
+    return 0;
+}
+
+static void heap_initialize(Frontend *c, CType element, types::Value handle,
+                            types::uint64_t count, source::Location loc)
+{
+    Expr allocation = rvalue(scalar(c, C_ULLONG), handle);
+    unsigned initialize_block = c->new_block(loc), done = c->new_block(loc);
+    c->branch(allocation, initialize_block, done, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(initialize_block);
+    Expr data = heap_unary_call(c, "__ccx_heap_data", pointer(c, scalar(c, C_VOID)), allocation, loc);
+    Expr first = {element, data.value, HEAP_ELEMENT, 0, 0};
+    unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
+    enter_expression(c);
+    initialize_array(c, first, count, loc);
+    --c->expression_depth;
+    c->coverage_end(region, c->p->previous_end);
+    c->jump(done, loc);
+    c->enter_block(done);
+}
+
+static void register_managed_local(Frontend *c, Expr owner)
+{
+    ControlFlow *flow = &c->control;
+    if (flow->heap_count == flow->heap_capacity) {
+        flow->heap_capacity = flow->heap_capacity ? flow->heap_capacity * 2 : 16;
+        flow->heap_scopes = abi::host_resize(flow->heap_scopes, flow->heap_capacity * sizeof *flow->heap_scopes);
+    }
+    flow->heap_scopes[flow->heap_count++] = (HeapScope){owner, flow->heap_scope};
+    flow->heap_scope = flow->heap_count;
+}
+
+static void managed_local(Frontend *c, const char *name, Expr owner, unsigned scope, source::Location loc)
+{
+    local(c, name, owner, 0, scope, loc);
+    register_managed_local(c, owner);
+}
+
+static void managed_declaration(Frontend *c, CType type, unsigned scope)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    char name[types::NAME_SIZE];
+    types::Value value = integer(loc, 0);
+    abi::module_identifier(p, name);
+    if (kind(c, type) == C_SPAN) {
+        abi::expect(p, "=");
+        Expr source = assignment(c);
+        abi::expect(p, ";");
+        managed_local(c, name, span_bind(c, type, source, loc), scope, loc);
+        return;
+    }
+    if (abi::take(p, "[")) {
+        if (kind(c, type) == C_WEAK_HEAP)
+            abi::fail(loc, "weak heap cannot allocate storage", 0);
+        int initialized = heap_initializer_ahead(p);
+        Expr count = initialized ? constant_expression(c) : assignment(c);
+        abi::expect(p, "]");
+        value = heap_allocate(c, type, count, initialized, loc);
+        if (initialized) {
+            abi::expect(p, "=");
+            if (!is(c, "{"))
+                abi::fail(p->loc, "heap allocation initializer requires braces", 0);
+            types::uint64_t extent = constant_bits(c, count);
+            if (!extent)
+                abi::fail(loc, "heap allocation initializer requires a positive bound", 0);
+            heap_initialize(c, c->types[type].ref, value, extent, p->loc);
+        }
+    } else if (abi::take(p, "=")) {
+        Expr source = assignment(c);
+        value = heap_acquire(c, source, type, loc);
+    }
+    abi::expect(p, ";");
+    Expr owner = object(c, type, loc);
+    store(c, owner, value, loc);
+    managed_local(c, name, owner, scope, loc);
+}
+
+static void heap_cleanup(Frontend *c, unsigned scope, source::Location loc)
+{
+    unsigned i = c->local_count;
+    while (i > scope) {
+        const Local *entry = &c->locals[--i];
+        if (entry->object.lvalue != HEAP_ELEMENT && managed_object(c, entry->object.type))
+            managed_fields(c, entry->object, 1, loc);
+    }
+}
+
 static void declaration(Frontend *c, unsigned scope)
 {
     int alias = abi::take(c->p, "typedef");
     int static_storage = !alias && abi::take(c->p, "static");
     CType base = base_type(c, 0);
+    if (managed_kind(kind(c, base))) {
+        if (alias || static_storage)
+            abi::fail(c->p->loc, "managed object must be an automatic local", 0);
+        managed_declaration(c, base, scope);
+        return;
+    }
     if (alias) {
         typedef_names(c, base, scope, 0);
         return;
@@ -3332,7 +4239,7 @@ static void declaration(Frontend *c, unsigned scope)
         if (static_storage) {
             unsigned index = c->module->global_count;
             char symbol[types::NAME_SIZE];
-            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1, 0}, 0, scope, loc);
+            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1, 0, 0}, 0, scope, loc);
             abi::strcpy(symbol, "ccx.static.");
             decimal(symbol + abi::strlen(symbol), index);
             entry->global_index = (int)index;
@@ -3356,6 +4263,11 @@ static void declaration(Frontend *c, unsigned scope)
                 c->coverage_end(region, c->p->previous_end);
             }
             entry->object.type = allocation;
+            if (managed_record(c, allocation)) {
+                if (!initialized)
+                    managed_fields(c, dest, 0, loc);
+                register_managed_local(c, dest);
+            }
         }
     } while (abi::take(c->p, ","));
     abi::expect(c->p, ";");
@@ -3391,6 +4303,7 @@ static Label *label(Frontend *c, source::Location loc, const char *id)
 
 static void compound(Frontend *c, unsigned scope)
 {
+    unsigned heap_scope = c->control.heap_scope;
     abi::expect(c->p, "{");
     while (!abi::take(c->p, "}")) {
         if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
@@ -3402,6 +4315,9 @@ static void compound(Frontend *c, unsigned scope)
         else
             statement(c);
     }
+    if (c->block >= 0 && c->control.heap_scope != heap_scope)
+        heap_cleanup(c, scope, c->p->loc);
+    c->control.heap_scope = heap_scope;
     c->local_count = scope;
 }
 
@@ -3418,18 +4334,20 @@ static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop,
     }
 }
 
-static void loop_body(Frontend *c, Loop *loop, unsigned body, source::Location loc)
+static void loop_body(Frontend *c, Loop *loop, source::Location loc)
 {
-    Loop *previous = c->loop;
-    int *previous_break = c->break_target;
-    c->loop = loop;
-    c->break_target = &loop->done;
-    c->enter_block(body);
+    Loop *previous = c->control.loop;
+    int *previous_break = c->control.break_target;
+    unsigned previous_break_scope = c->control.break_scope;
+    c->control.loop = loop;
+    c->control.break_target = &loop->done;
+    c->control.break_scope = loop->scope = c->local_count;
     statement(c);
     if (c->block >= 0)
         c->jump(loop->repeat, loc);
-    c->loop = previous;
-    c->break_target = previous_break;
+    c->control.loop = previous;
+    c->control.break_target = previous_break;
+    c->control.break_scope = previous_break_scope;
 }
 
 static void finish_loop(Frontend *c, const Loop *loop)
@@ -3450,6 +4368,7 @@ static void for_statement(Frontend *c, source::Location loc)
 {
     types::Parser *p = c->p;
     unsigned scope = c->local_count;
+    unsigned heap_scope = c->control.heap_scope;
     unsigned head, body;
     Loop loop;
     abi::expect(p, "(");
@@ -3464,7 +4383,7 @@ static void for_statement(Frontend *c, source::Location loc)
     }
     head = c->new_block(loc);
     body = c->new_block(loc);
-    loop = (Loop){c->new_block(loc), -1, 0};
+    loop = (Loop){c->new_block(loc), -1, 0, 0};
     c->jump(head, loc);
     c->enter_block(head);
     if (abi::take(p, ";")) {
@@ -3483,17 +4402,79 @@ static void for_statement(Frontend *c, source::Location loc)
         abi::expect(p, ")");
     }
     c->jump(head, loc);
-    loop_body(c, &loop, body, loc);
+    c->enter_block(body);
+    loop_body(c, &loop, loc);
     finish_loop(c, &loop);
+    if (c->block >= 0 && c->control.heap_scope != heap_scope)
+        heap_cleanup(c, scope, loc);
+    c->control.heap_scope = heap_scope;
+    c->local_count = scope;
+}
+
+static void foreach_statement(Frontend *c, source::Location loc)
+{
+    types::Parser *p = c->p;
+    char first[types::NAME_SIZE], second[types::NAME_SIZE];
+    unsigned scope = c->local_count, heap_scope = c->control.heap_scope;
+    abi::expect(p, "(");
+    source::Location first_loc = p->loc;
+    abi::module_identifier(p, first);
+    int indexed = abi::take(p, ",");
+    source::Location item_loc = indexed ? p->loc : first_loc;
+    if (indexed)
+        abi::module_identifier(p, second);
+    abi::expect(p, "in");
+    source::Location range_start = p->loc;
+    Expr source = expression(c);
+    source::Location range_end = p->previous_end;
+    abi::expect(p, ")");
+    CKind tag = kind(c, source.type);
+    if (tag != C_SPAN && tag != C_HEAP)
+        abi::fail(range_start, "foreach requires a span or a strong heap owner", 0);
+
+    c->module->managed_host_view = 1;
+    CType element_type = c->types[source.type].ref;
+    Expr view = span_bind(c, intern(c, C_SPAN, element_type, 0), source, range_start);
+    /* Keep the borrow live and prevent control transfers from skipping its initialization. */
+    managed_local(c, "", view, scope, loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    types::Value count = load(c, span_field(c, view, 1, loc), loc);
+    unsigned head = c->new_block(loc), body = c->new_block(loc);
+    Loop loop = {c->new_block(loc), -1, 0, 0};
+    CType wide = scalar(c, C_ULLONG);
+
+    jump_value(c, head, integer(loc, 0), loc);
+    Expr index = merge(c, head, wide, loc);
+    Expr in_range = compute(c, types::COMPARE, "lt.u", wide, index.value, count, loc);
+    conditional_loop(c, in_range, body, &loop, loc, range_start, range_end);
+    c->enter_block(loop.repeat);
+    Expr next = compute(c, types::BINARY, "add.wrap.i64", wide, index.value, integer(loc, 1), loc);
+    jump_value(c, head, next.value, loc);
+
+    c->enter_block(body);
+    Expr element = view_element(c, element_type, base, index.value, view.borrow_root, item_loc);
+    Foreach iteration = {c->control.iteration, source, index, element};
+    if (indexed) {
+        local(c, first, index, 0, scope, first_loc);
+        c->control.iteration = &iteration;
+    }
+    local(c, indexed ? second : first, element, 0, scope, item_loc);
+    loop_body(c, &loop, loc);
+    c->control.iteration = iteration.outer;
+    finish_loop(c, &loop);
+    c->control.heap_scope = heap_scope;
     c->local_count = scope;
 }
 
 static void switch_label(Frontend *c, source::Location loc)
 {
-    Switch *selection = c->selection;
+    Switch *selection = c->control.selection;
     unsigned block, i;
     if (!selection)
         abi::fail(loc, "case or default label outside a switch", 0);
+    for (i = selection->scope; i < c->local_count; ++i)
+        if (managed_object(c, c->locals[i].object.type))
+            abi::fail(loc, "switch label skips managed initialization", 0);
     block = c->new_block(loc);
     if (abi::take(c->p, "case")) {
         Expr label = constant_expression(c);
@@ -3547,8 +4528,9 @@ static void coverage_switch(Frontend *c, const Switch *selection, Expr control,
 
 static void switch_statement(Frontend *c, source::Location loc)
 {
-    Switch selection, *previous = c->selection;
-    int *previous_break = c->break_target;
+    Switch selection, *previous = c->control.selection;
+    int *previous_break = c->control.break_target;
+    unsigned previous_break_scope = c->control.break_scope;
     int done;
     unsigned dispatch, i;
     Expr control;
@@ -3569,15 +4551,17 @@ static void switch_statement(Frontend *c, source::Location loc)
     done = (int)c->new_block(loc);
     c->jump(dispatch, loc);
 
-    c->selection = &selection;
-    c->break_target = &done;
+    c->control.selection = &selection;
+    c->control.break_target = &done;
+    c->control.break_scope = selection.scope = c->local_count;
     if (!is(c, "{") && !is(c, "case") && !is(c, "default"))
         c->enter_block(c->new_block(loc));
     statement(c);
     if (c->block >= 0)
         c->jump((unsigned)done, loc);
-    c->selection = previous;
-    c->break_target = previous_break;
+    c->control.selection = previous;
+    c->control.break_target = previous_break;
+    c->control.break_scope = previous_break_scope;
 
     c->enter_block(dispatch);
     coverage_switch(c, &selection, control, value, condition, condition_end);
@@ -3642,6 +4626,144 @@ static void test_assertion(Frontend *c)
     c->enter_block(success);
 }
 
+static void heap_goto(Frontend *c, Label *label, source::Location loc)
+{
+    ControlFlow *flow = &c->control;
+    c->jump(label->block, loc);
+    if (flow->goto_count == flow->goto_capacity) {
+        flow->goto_capacity = flow->goto_capacity ? flow->goto_capacity * 2 : 8;
+        flow->gotos = abi::host_resize(flow->gotos, flow->goto_capacity * sizeof *flow->gotos);
+    }
+    flow->gotos[flow->goto_count++] = (Goto){c->fn->operations - 1,
+                                            (unsigned)(label - c->labels), flow->heap_scope};
+}
+
+static void finish_heap_gotos(Frontend *c)
+{
+    ControlFlow *flow = &c->control;
+    if (flow->heap_count) {
+        for (unsigned i = 0; i < flow->goto_count; ++i) {
+            const Goto *site = &flow->gotos[i];
+            const Label *label = &c->labels[site->label];
+            unsigned scope = site->scope;
+            source::Location loc = c->fn->op[site->branch].loc;
+            if (scope == label->heap_scope)
+                continue;
+            while (scope && scope != label->heap_scope)
+                scope = flow->heap_scopes[scope - 1].parent;
+            if (scope != label->heap_scope)
+                abi::fail(loc, "goto skips managed initialization", label->name);
+            unsigned cleanup = c->new_block(loc);
+            abi::strcpy(c->fn->op[site->branch].edges[0].label, c->fn->block[cleanup].name);
+            c->enter_block(cleanup);
+            for (scope = site->scope; scope != label->heap_scope; scope = flow->heap_scopes[scope - 1].parent)
+                managed_fields(c, flow->heap_scopes[scope - 1].owner, 1, loc);
+            c->jump(label->block, loc);
+        }
+    }
+    abi::host_resize(flow->heap_scopes, 0);
+    abi::host_resize(flow->gotos, 0);
+    *flow = (ControlFlow){0};
+}
+
+static int managed_assignment_ahead(Frontend *c)
+{
+    types::Parser look = *c->p;
+    const Local *root;
+    unsigned nested = 0;
+    while (abi::take(&look, "("))
+        ++nested;
+    root = ordinary(c, look.text);
+    if (!root || root->alias || !managed_object(c, root->object.type))
+        return 0;
+    while (look.text[0]) {
+        if (!nested) {
+            if (!abi::strcmp(look.text, "="))
+                return 1;
+            if (!abi::strcmp(look.text, ";") || !abi::strcmp(look.text, ",") ||
+                !abi::strcmp(look.text, "?") || !abi::strcmp(look.text, "}"))
+                return 0;
+        }
+        if (!abi::strcmp(look.text, "(") || !abi::strcmp(look.text, "["))
+            ++nested;
+        else if (!abi::strcmp(look.text, ")") || !abi::strcmp(look.text, "]")) {
+            if (!nested)
+                return 0;
+            --nested;
+        }
+        abi::next(&look);
+    }
+    return 0;
+}
+
+/* The probe discovers the type without retaining any evaluation of the target expression. */
+static Expr probe_assignment_target(Frontend *c)
+{
+    types::Function *f = c->fn;
+    unsigned operations = f->operations, definitions = f->definitions, blocks = f->blocks;
+    unsigned references = c->unit->usage.reference_count, globals = c->module->global_count;
+    int active = c->block;
+    types::Block block = f->block[active];
+    types::Coverage *coverage = c->coverage;
+    Expr target;
+    c->coverage = 0;
+    enter_expression(c);
+    target = conditional(c);
+    --c->expression_depth;
+    c->coverage = coverage;
+    c->unit->usage.reference_count = references;
+    while (c->module->global_count > globals) {
+        types::Global *global = &c->module->globals[--c->module->global_count];
+        abi::host_resize(global->initial, 0);
+        abi::memset(global, 0, sizeof *global);
+    }
+    f->operations = operations;
+    f->definitions = definitions;
+    f->blocks = blocks;
+    f->block[active] = block;
+    c->block = active;
+    return target;
+}
+
+static int managed_assignment(Frontend *c)
+{
+    types::Parser *p = c->p;
+    if (!managed_assignment_ahead(c))
+        return 0;
+    types::Parser start = *p;
+    Expr target = probe_assignment_target(c);
+    if (!managed_object(c, target.type)) {
+        *p = start;
+        return 0;
+    }
+    source::Location loc = p->loc;
+    if (kind(c, target.type) == C_SPAN)
+        abi::fail(loc, "span binding cannot be reassigned", 0);
+    if ((target.lvalue != LVALUE && target.lvalue != HEAP_ELEMENT) || !modifiable(c, target.type))
+        abi::fail(loc, "assignment requires a modifiable lvalue", 0);
+    abi::expect(p, "=");
+    enter_expression(c);
+    Expr source = assignment(c);
+    --c->expression_depth;
+    abi::expect(p, ";");
+    types::Parser end = *p;
+    types::Value acquired = {0};
+    if (heap_kind(kind(c, target.type)))
+        acquired = heap_acquire(c, source, target.type, loc);
+    *p = start;
+    enter_expression(c);
+    target = conditional(c);
+    --c->expression_depth;
+    *p = end;
+    check_heap_borrow(c, target, loc);
+    managed_fields(c, target, 1, loc);
+    if (managed_record(c, target.type))
+        receive_record(c, target, source, loc);
+    else
+        store(c, target, acquired, loc);
+    return 1;
+}
+
 static void statement_body(Frontend *c)
 {
     types::Parser *p = c->p;
@@ -3656,7 +4778,7 @@ static void statement_body(Frontend *c)
         abi::module_identifier(p, id);
         abi::expect(p, ";");
         dest = label(c, loc, id);
-        c->jump(dest->block, loc);
+        heap_goto(c, dest, loc);
     } else if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
         char id[types::NAME_SIZE];
         Label *dest;
@@ -3666,6 +4788,7 @@ static void statement_body(Frontend *c)
         if (dest->defined)
             abi::fail(loc, "duplicate C label", id);
         dest->defined = 1;
+        dest->heap_scope = c->control.heap_scope;
         if (c->block >= 0)
             c->jump(dest->block, loc);
         c->enter_block(dest->block);
@@ -3673,13 +4796,22 @@ static void statement_body(Frontend *c)
     } else if (abi::take(p, "return")) {
         types::Value v = integer(loc, 0);
         types::Operation *op;
-        if (kind(c, c->proto->result) != C_VOID)
-            v = call_argument(c, expression(c), c->proto->result, loc);
+        if (kind(c, c->proto->result) != C_VOID) {
+            Expr result = expression(c);
+            if (heap_kind(kind(c, c->proto->result)))
+                v = heap_return(c, result, c->proto->result, loc);
+            else if (managed_record(c, c->proto->result))
+                v = managed_record_return(c, result, c->proto->result, loc);
+            else
+                v = call_argument(c, result, c->proto->result, loc);
+        }
         abi::expect(p, ";");
         if (c->block < 0)
             return;
         if (c->fn->no_return)
             abi::fail(loc, "noreturn function cannot return", c->fn->name);
+        if (c->control.heap_scope)
+            heap_cleanup(c, 0, loc);
         op = c->append(loc, types::RET);
         op->source_operation = types::SOURCE_EXPLICIT;
         op->args[0] = v;
@@ -3731,9 +4863,11 @@ static void statement_body(Frontend *c)
         }
     } else if (abi::take(p, "for")) {
         for_statement(c, loc);
+    } else if (abi::take(p, "foreach")) {
+        foreach_statement(c, loc);
     } else if (abi::take(p, "while")) {
         Expr test;
-        Loop loop = {c->new_block(loc), -1, 0};
+        Loop loop = {c->new_block(loc), -1, 0, 0};
         unsigned body = c->new_block(loc);
         c->jump(loop.repeat, loc);
         c->enter_block(loop.repeat);
@@ -3743,14 +4877,16 @@ static void statement_body(Frontend *c)
         source::Location condition_end = p->previous_end;
         abi::expect(p, ")");
         conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
-        loop_body(c, &loop, body, loc);
+        c->enter_block(body);
+        loop_body(c, &loop, loc);
         finish_loop(c, &loop);
     } else if (abi::take(p, "do")) {
-        Loop loop = {c->new_block(loc), -1, 0};
+        Loop loop = {c->new_block(loc), -1, 0, 0};
         unsigned body = c->new_block(loc);
         Expr test;
         c->jump(body, loc);
-        loop_body(c, &loop, body, loc);
+        c->enter_block(body);
+        loop_body(c, &loop, loc);
         c->enter_block(loop.repeat);
         abi::expect(p, "while");
         abi::expect(p, "(");
@@ -3764,33 +4900,39 @@ static void statement_body(Frontend *c)
     } else if (abi::take(p, "break")) {
         types::Operation *op;
         abi::expect(p, ";");
-        if (!c->break_target)
+        if (!c->control.break_target)
             abi::fail(loc, "break outside a loop or switch", 0);
-        if (*c->break_target < 0)
-            *c->break_target = (int)c->new_block(loc);
-        op = c->jump((unsigned)*c->break_target, loc);
-        if (c->loop && c->break_target == &c->loop->done) {
+        if (*c->control.break_target < 0)
+            *c->control.break_target = (int)c->new_block(loc);
+        if (c->control.heap_scope)
+            heap_cleanup(c, c->control.break_scope, loc);
+        op = c->jump((unsigned)*c->control.break_target, loc);
+        if (c->control.loop && c->control.break_target == &c->control.loop->done) {
             op->source_operation = types::SOURCE_BREAK;
-            op->source_target = c->loop->repeat + 1;
+            op->source_target = c->control.loop->repeat + 1;
         }
     } else if (abi::take(p, "continue")) {
         types::Operation *op;
         abi::expect(p, ";");
-        if (!c->loop)
+        if (!c->control.loop)
             abi::fail(loc, "continue outside a loop", 0);
-        op = c->jump(c->loop->repeat, loc);
+        if (c->control.heap_scope)
+            heap_cleanup(c, c->control.loop->scope, loc);
+        op = c->jump(c->control.loop->repeat, loc);
         op->source_operation = types::SOURCE_CONTINUE;
-        if (c->break_target == &c->loop->done) {
-            op->source_target = c->loop->continue_site;
-            c->loop->continue_site = c->fn->operations;
+        if (c->control.break_target == &c->control.loop->done) {
+            op->source_target = c->control.loop->continue_site;
+            c->control.loop->continue_site = c->fn->operations;
         } else {
             /* A break here would leave the innermost switch. */
-            op->source_target = (unsigned)*c->break_target + 1;
+            op->source_target = (unsigned)*c->control.break_target + 1;
         }
     } else if (!abi::take(p, ";")) {
-        Expr value = expression(c);
-        discard(c, value, loc);
-        abi::expect(p, ";");
+        if (!managed_assignment(c)) {
+            Expr value = expression(c);
+            discard(c, value, loc);
+            abi::expect(p, ";");
+        }
     }
 }
 
@@ -3828,7 +4970,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         if (!decl->params[i].name[0])
             abi::fail(loc, "parameter name required in definition", f->name);
         if (f->def[i].byval.size) {
-            dest = (Expr){t, incoming, 1, 0};
+            dest = (Expr){t, incoming, 1, 0, 0};
         } else {
             dest = object(c, t, loc);
             /* The spill of each parameter is a mutation site at the parameter. A method receiver
@@ -3845,17 +4987,21 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
     for (i = 0; i < c->label_count; ++i)
         if (!c->labels[i].defined)
             abi::fail(c->labels[i].loc, "undefined C label", c->labels[i].name);
-    if (c->block >= 0) {
-        if (!abi::ir_block_reachable(f, (unsigned)c->block)) {
-            c->append(loc, types::UNREACHABLE);
-        } else {
-            if (f->no_return)
-                abi::fail(loc, "control reaches end of noreturn function", f->name);
-            if (f->result != types::VOID && abi::strcmp(f->name, "main"))
-                abi::fail(loc, "control reaches end of non-void function", f->name);
-            c->append(loc, types::RET)->args[0] = integer(loc, 0);
-        }
+    int tail = c->block;
+    unsigned ending = f->operations;
+    if (tail >= 0) {
+        c->append(loc, types::UNREACHABLE);
         c->end_block();
+    }
+    finish_heap_gotos(c);
+    if (tail >= 0 && abi::ir_block_reachable(f, (unsigned)tail)) {
+        types::Operation *op = &f->op[ending];
+        if (f->no_return)
+            abi::fail(loc, "control reaches end of noreturn function", f->name);
+        if (f->result != types::VOID && abi::strcmp(f->name, "main"))
+            abi::fail(loc, "control reaches end of non-void function", f->name);
+        op->kind = types::RET;
+        op->args[0] = integer(loc, 0);
     }
     c->reference_origin = previous_origin;
 }
@@ -3951,7 +5097,7 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
     int braced;
     if (kind(c, type) == C_ARRAY) {
         unsigned size;
-        unsigned char *data = array_string(c, p, type, &size);
+        unsigned char *data = array_string(c, p, array_element(c, type), c->types[type].extent, &size);
         if (data) {
             unsigned bound = c->types[type].extent;
             abi::memcpy(bytes, data, size <= bound ? size : bound);
@@ -4027,6 +5173,8 @@ static int readonly_object(Frontend *c, CType t)
 static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
                                unsigned first_reference, source::Location loc)
 {
+    if (managed_object(c, type))
+        abi::fail(loc, "managed object must be an automatic local", id);
     types::Module *m = c->module;
     unsigned alignment, size;
     CType declared_type = type;
@@ -4128,12 +5276,16 @@ static void host_impl_signature(Frontend *c, const ImplMethod *method, const Met
     types::HostEdit *edit;
     int readonly = source->qualifiers != body;
     while (scan.token_start < body) {
-        if (!abi::strcmp(scan.text, "{"))
-            abi::fail(scan.loc, "host C method signatures require types defined outside the signature", 0);
+        if (!abi::strcmp(scan.text, "{")) {
+            host_view_error(c, scan.loc, "host C method signatures require types defined outside the signature");
+            return;
+        }
         if (scan.token_start == source->name) {
             abi::next(&scan);
-            if (scan.token_start != parameters.token_start)
-                abi::fail(scan.loc, "host C method signature requires a C function declarator", 0);
+            if (scan.token_start != parameters.token_start) {
+                host_view_error(c, scan.loc, "host C method signature requires a C function declarator");
+                return;
+            }
         } else {
             abi::next(&scan);
         }
@@ -4542,6 +5694,12 @@ static void external(Frontend *c)
     if (internal + declared + alias > 1 || (c->exporting && internal))
         abi::fail(loc, "conflicting storage classes", 0);
     base = base_type(c, 1);
+    if (kind(c, base) == C_SPAN)
+        abi::fail(loc, "span can only be a local or a parameter", 0);
+    if (heap_kind(kind(c, base)) && (alias || c_abi))
+        abi::fail(loc, "heap return requires an ordinary CCX function", 0);
+    if (c_abi && managed_record(c, base))
+        abi::fail(loc, "managed return is not part of the C ABI", 0);
     if (alias) {
         if (attributes != FUNCTION_ATTRIBUTES_NONE)
             abi::fail(loc, "#attr requires a function declaration", 0);
@@ -4592,6 +5750,8 @@ static void external(Frontend *c)
         if (!abi::strncmp(id_text, "__ccx_m_", 8))
             abi::fail(loc, "reserved method symbol prefix", id_text);
         if (!is(c, "(")) {
+            if (heap_kind(kind(c, type)))
+                abi::fail(loc, "heap owner must be an automatic local", 0);
             if (attributes != FUNCTION_ATTRIBUTES_NONE)
                 abi::fail(loc, "#attr requires a function declaration", id_text);
             file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
@@ -4620,6 +5780,10 @@ static void external(Frontend *c)
     if (abi::ir_global(c->module, symbol) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", symbol);
     parameter_list(c, &decl, type);
+    if (c_abi)
+        for (unsigned arg = 0; arg < decl.type.argc; ++arg)
+            if (kind(c, decl.type.args[arg]) == C_SPAN)
+                abi::fail(loc, "span parameter is not part of the C ABI", 0);
     if (method_record >= 0)
         method_receiver(c, &decl, (unsigned)method_record, 0, loc);
     id = abi::ir_function(c->module, symbol);
@@ -4677,7 +5841,7 @@ static types::uint64_t hash_type(Frontend *c, types::uint64_t hash, CType type)
     CTypeInfo t = c->types[type];
     hash = hash_byte(hash, (unsigned)t.kind);
     hash = hash_byte(hash, (unsigned)t.qualified);
-    if (t.kind == C_POINTER)
+    if (t.kind == C_POINTER || managed_kind(t.kind))
         return hash_type(c, hash, t.ref);
     if (t.kind == C_ARRAY)
         return hash_type(c, hash_size(hash, t.extent), array_element(c, type));
@@ -4721,11 +5885,19 @@ static types::uint64_t hash_prototype(Frontend *c, types::uint64_t hash, const P
 {
     unsigned a;
     hash = hash_type(c, hash, decl->result);
+    if (managed_record(c, decl->result)) {
+        const Record *r = &c->records[c->types[decl->result].ref];
+        if (r->name[0])
+            hash = hash_record(c, hash, r);
+    }
     hash = hash_byte(hash, decl->argc);
     for (a = 0; a < decl->argc; ++a) {
         hash = hash_type(c, hash, decl->args[a]);
-        if (kind(c, decl->args[a]) == C_RECORD) {
-            const Record *r = &c->records[c->types[decl->args[a]].ref];
+        CType type = decl->args[a];
+        if (kind(c, type) == C_SPAN)
+            type = c->types[type].ref;
+        if (kind(c, type) == C_RECORD) {
+            const Record *r = &c->records[c->types[type].ref];
             if (r->name[0])
                 hash = hash_record(c, hash, r);
         }
@@ -4846,7 +6018,7 @@ impl InterfaceDigest {
         CTypeInfo info = c->types[type];
         self->number(info.kind);
         self->number(info.qualified);
-        if (info.kind == C_POINTER) {
+        if (info.kind == C_POINTER || managed_kind(info.kind)) {
             self->type(info.ref);
         } else if (info.kind == C_ARRAY) {
             self->number(info.extent);
@@ -5048,7 +6220,7 @@ impl InterfaceWriter {
         const CTypeInfo *info = &c->types[type];
         self->number(info->kind);
         self->number(info->qualified);
-        if (info->kind == C_POINTER) {
+        if (info->kind == C_POINTER || managed_kind(info->kind)) {
             self->type(info->ref);
         } else if (info->kind == C_ARRAY) {
             self->number(info->extent);
@@ -5280,6 +6452,8 @@ impl InterfaceReader {
                 field->method = -1;
                 field->type = self->type();
                 field->offset = self->bounded(record->size);
+                if (managed_object(c, field->type))
+                    record->managed = 1;
             }
         }
         return id;
@@ -5320,12 +6494,12 @@ impl InterfaceReader {
     CType type(void)
     {
         Frontend *c = self->frontend;
-        CKind kind = (CKind)self->bounded(C_ULLONG);
+        CKind kind = (CKind)self->bounded(C_SPAN);
         unsigned qualification = self->bounded(QUAL_CONST | QUAL_VOLATILE);
         unsigned ref = 0, extent = 0;
         if (++self->depth > C_TYPES + C_RECORDS)
             abi::fail(self->loc, "module interface type nesting limit exceeded", 0);
-        if (kind == C_POINTER) {
+        if (kind == C_POINTER || managed_kind(kind)) {
             ref = self->type();
         } else if (kind == C_ARRAY) {
             extent = self->bounded(types::MAX_GLOBAL_SIZE);

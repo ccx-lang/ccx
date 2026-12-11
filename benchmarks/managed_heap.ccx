@@ -1,0 +1,188 @@
+module benchmarks.managed_heap;
+
+import benchmarks.timing as timing;
+
+extern "C" void *malloc(unsigned long bytes);
+extern "C" void *memset(void *memory, int byte, unsigned long bytes);
+extern "C" void free(void *memory);
+typedef timing::U64 U64;
+
+struct Item { U64 key; U64 score; };
+typedef enum { ALLOCATE, TRAVERSE, COMBINED } Group;
+typedef enum { MALLOC_FOR, HEAP_FOR, SPAN_FOR, HEAP_FOREACH, SPAN_FOREACH, MODES } Mode;
+
+struct Work {
+    Group group;
+    unsigned elements, rounds, allocations, visits;
+};
+
+static U64 checked_elapsed(const struct Work *work, U64 begin, U64 end, U64 checksum)
+{
+    U64 elements = work->elements, rounds = work->rounds;
+    U64 expected = 0;
+    if (work->group != ALLOCATE)
+        expected = elements * rounds * (rounds - 1) + 3 * rounds * elements * (elements - 1) / 2;
+    return checksum == expected && begin && end > begin ? end - begin : 0;
+}
+
+static U64 measure_malloc(const struct Work *work)
+{
+    unsigned long bytes = work->elements * sizeof(struct Item);
+    U64 length = bytes / sizeof(struct Item);
+    bool traverse_only = work->group == TRAVERSE;
+    U64 checksum = 0, begin = traverse_only ? 0 : timing::now(), end = 0;
+    for (unsigned allocation = 0; allocation < work->allocations; ++allocation) {
+        struct Item *items = malloc(bytes);
+        if (!items)
+            return 0;
+        memset(items, 0, bytes);
+        if (traverse_only)
+            begin = timing::now();
+        for (unsigned visit = 0; visit < work->visits; ++visit) {
+            U64 round = allocation + visit;
+            for (U64 i = 0; i < length; ++i) {
+                struct Item *item = &items[i];
+                item->key = round + i;
+                item->score = round + 2 * i;
+            }
+            for (U64 i = 0; i < length; ++i) {
+                const struct Item *item = &items[i];
+                checksum += item->key + item->score;
+            }
+        }
+        if (traverse_only)
+            end = timing::now();
+        free(items);
+    }
+    if (!traverse_only)
+        end = timing::now();
+    return checked_elapsed(work, begin, end, checksum);
+}
+
+static U64 measure_heap(const struct Work *work, bool use_foreach)
+{
+    bool traverse_only = work->group == TRAVERSE;
+    U64 checksum = 0, begin = traverse_only ? 0 : timing::now(), end = 0;
+    for (unsigned allocation = 0; allocation < work->allocations; ++allocation) {
+        heap struct Item items[work->elements];
+        if (!items)
+            return 0;
+        if (traverse_only)
+            begin = timing::now();
+        for (unsigned visit = 0; visit < work->visits; ++visit) {
+            U64 round = allocation + visit;
+            if (use_foreach) {
+                foreach (i, item in items) {
+                    item.key = round + i;
+                    items[i].score = round + 2 * i;
+                }
+                foreach (i, item in items)
+                    checksum += item.key + items[i].score;
+            } else {
+                for (U64 i = 0; i < work->elements; ++i) {
+                    items[i].key = round + i;
+                    items[i].score = round + 2 * i;
+                }
+                for (U64 i = 0; i < work->elements; ++i)
+                    checksum += items[i].key + items[i].score;
+            }
+        }
+        if (traverse_only)
+            end = timing::now();
+    }
+    if (!traverse_only)
+        end = timing::now();
+    return checked_elapsed(work, begin, end, checksum);
+}
+
+static U64 measure_span(const struct Work *work, bool use_foreach)
+{
+    bool traverse_only = work->group == TRAVERSE;
+    U64 checksum = 0, begin = traverse_only ? 0 : timing::now(), end = 0;
+    for (unsigned allocation = 0; allocation < work->allocations; ++allocation) {
+        heap struct Item items[work->elements];
+        if (!items)
+            return 0;
+        span struct Item view = items;
+        U64 length = span_size(view);
+        if (traverse_only)
+            begin = timing::now();
+        for (unsigned visit = 0; visit < work->visits; ++visit) {
+            U64 round = allocation + visit;
+            if (use_foreach) {
+                foreach (i, item in view) {
+                    item.key = round + i;
+                    view[i].score = round + 2 * i;
+                }
+                foreach (i, item in view)
+                    checksum += item.key + view[i].score;
+            } else {
+                for (U64 i = 0; i < length; ++i) {
+                    view[i].key = round + i;
+                    view[i].score = round + 2 * i;
+                }
+                for (U64 i = 0; i < length; ++i)
+                    checksum += view[i].key + view[i].score;
+            }
+        }
+        if (traverse_only)
+            end = timing::now();
+    }
+    if (!traverse_only)
+        end = timing::now();
+    return checked_elapsed(work, begin, end, checksum);
+}
+
+static U64 measure(const struct Work *work, Mode mode)
+{
+    switch (mode) {
+    case MALLOC_FOR: return measure_malloc(work);
+    case HEAP_FOR: return measure_heap(work, false);
+    case SPAN_FOR: return measure_span(work, false);
+    case HEAP_FOREACH: return measure_heap(work, true);
+    case SPAN_FOREACH: return measure_span(work, true);
+    default: return 0;
+    }
+}
+
+static bool run_group(Group group, const char *name, unsigned elements, unsigned rounds)
+{
+    struct Work work = {group, elements, rounds, group == TRAVERSE ? 1 : rounds,
+                        group == TRAVERSE ? rounds : group == COMBINED ? 1 : 0};
+    struct timing::Timings times[MODES];
+    unsigned modes = group == ALLOCATE ? 2 : MODES;
+    // Round zero warms each case. Rotate the order of the measured cases.
+    for (unsigned run = 0; run <= timing::SAMPLES; ++run) {
+        for (unsigned position = 0; position < modes; ++position) {
+            unsigned mode = (position + run) % modes;
+            U64 elapsed = measure(&work, (Mode)mode);
+            if (!elapsed)
+                return false;
+            if (run)
+                times[mode].samples[run - 1] = elapsed;
+        }
+    }
+    if (!timing::write_text(1, name) || !timing::write_text(1, "\t") || !timing::write_number(elements * sizeof(struct Item), 1) ||
+        !timing::write_text(1, "\t") || !timing::write_number(rounds, 1))
+        return false;
+    for (unsigned mode = 0; mode < MODES; ++mode) {
+        if (!timing::write_text(1, "\t"))
+            return false;
+        if (!(mode < modes ? timing::write_thousandths(timing::median(&times[mode]) / 1000) : timing::write_text(1, "-")))
+            return false;
+    }
+    return timing::write_text(1, "\n");
+}
+
+int main(void)
+{
+    if (timing::write_text(1, "group\tbytes\trounds\tmalloc_ms\theap_for_ms\tspan_for_ms\theap_foreach_ms\tspan_foreach_ms\n") &&
+        run_group(ALLOCATE, "allocate", 256, 50000) &&
+        run_group(TRAVERSE, "traverse", 256, 50000) &&
+        run_group(COMBINED, "combined", 256, 50000) &&
+        run_group(ALLOCATE, "allocate", 4096, 3125) &&
+        run_group(TRAVERSE, "traverse", 4096, 3125) &&
+        run_group(COMBINED, "combined", 4096, 3125))
+        return 0;
+    return timing::write_text(2, "benchmark failed (allocation, timing, checksum, or output)\n") ? 1 : 2;
+}

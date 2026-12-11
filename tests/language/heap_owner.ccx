@@ -1,0 +1,33 @@
+module tests.heap_owner;
+
+export heap int create(unsigned count)
+{
+    heap int data[count];
+    if (data)
+        data[0] = 42;
+    return data;
+}
+
+export struct Holder {
+    heap int data;
+    int tag;
+    weak heap int observer;
+};
+
+export struct Box {
+    struct Holder inner;
+    heap int spare;
+};
+
+export struct Box create_box(unsigned count)
+{
+    struct Box box = {{create(count), 7}, create(1)};
+    box.inner.observer = box.spare;
+    return box;
+}
+
+export struct Holder return_field(void)
+{
+    struct Box box = create_box(2);
+    return box.inner;
+}
