@@ -1,0 +1,130 @@
+module examples.managed_heap;
+
+extern "C" unsigned long strlen(const char *text);
+extern "C" long write(int fd, const void *data, unsigned long bytes);
+
+static heap int allocate_samples(unsigned count)
+{
+    heap int samples[count];
+    return samples;
+}
+
+static int sum(span const int samples)
+{
+    int total = 0;
+    foreach (sample in samples)
+        total += sample;
+    return total;
+}
+
+static bool dynamic_buffer(void)
+{
+    heap int samples = allocate_samples(4);
+    if (!samples || sum(samples) != 0)
+        return false;
+
+    span int window = span_sub(samples, 1, 2);
+    foreach (i, sample in window)
+        sample = 20 + (int)(2 * i);
+
+    heap int empty = allocate_samples(0);
+    return !empty && !span_size(empty) &&
+           samples[0] == 0 && samples[3] == 0 && sum(samples) == 42;
+}
+
+struct Reading {
+    int channel;
+    int samples[2];
+};
+
+static bool initialized_readings(void)
+{
+    heap const struct Reading readings[3] = {{1, {9, 11}}, {2, {10, 12}}};
+    if (!readings)
+        return false;
+
+    int total = 0;
+    foreach (i, reading in readings) {
+        if (i < 2 && reading.channel != (int)(i + 1))
+            return false;
+        span const int samples = reading.samples;
+        foreach (sample in samples)
+            total += sample;
+    }
+    return total == 42 && readings[2].channel == 0 &&
+           readings[2].samples[0] == 0 && readings[2].samples[1] == 0;
+}
+
+static bool shared_lifetime(void)
+{
+    weak heap int observer;
+    {
+        shared heap int survivor;
+        {
+            heap int samples[2] = {20, 22};
+            if (!samples)
+                return false;
+            observer = samples;
+            shared heap int still_unique = observer;
+            if (still_unique)
+                return false;
+
+            shared heap int owner = samples;
+            survivor = observer;
+            if (samples || !owner || !survivor)
+                return false;
+        }
+        // The surviving strong reference keeps the buffer live.
+        if (!observer || sum(survivor) != 42)
+            return false;
+    }
+    shared heap int expired = observer;
+    return !observer && !expired;
+}
+
+struct Batch {
+    int number;
+    heap int samples;
+};
+
+static bool nested_owners(void)
+{
+    weak heap int first;
+    weak heap int second;
+    {
+        heap struct Batch batches[2] = {{1, allocate_samples(2)}, {2, allocate_samples(3)}};
+        if (!batches || !batches[0].samples || !batches[1].samples)
+            return false;
+        batches[0].samples[0] = 20;
+        batches[1].samples[0] = 22;
+        first = batches[0].samples;
+        second = batches[1].samples;
+        if (!first || !second || batches[0].number + batches[1].number != 3 ||
+            batches[0].samples[0] + batches[1].samples[0] != 42)
+            return false;
+    }
+    // Dropping the array also drops the allocations owned by its elements.
+    return !first && !second;
+}
+
+static bool write_text(int fd, const char *text)
+{
+    unsigned long bytes = strlen(text);
+    return write(fd, text, bytes) == (long)bytes;
+}
+
+static int report(bool passed, const char *scenario)
+{
+    int fd = passed ? 1 : 2;
+    return !write_text(fd, scenario) || !write_text(fd, passed ? " passed\n" : " failed\n") || !passed;
+}
+
+int main(void)
+{
+    int failures = 0;
+    failures += report(dynamic_buffer(), "dynamic buffer and writable slice");
+    failures += report(initialized_readings(), "initialized records and nested foreach");
+    failures += report(shared_lifetime(), "shared ownership and weak lifetime");
+    failures += report(nested_owners(), "heap fields and recursive cleanup");
+    return failures != 0;
+}

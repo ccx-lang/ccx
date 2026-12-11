@@ -99,6 +99,8 @@ int demo(void)
 
 `foreach (value in values)` 对 `heap`、`shared heap` 或 `span` 建立一次借用，从前向后提供本轮元素。`foreach (i, value in values)` 同时提供从零开始的只读下标。元素绑定只在本轮作用域内有效。处理 `continue`、`break` 或 `return` 时，遵循现有的局部清理规则。循环控制内置于语句，首版提供这两种语法。
 
+可运行的示例覆盖初始化、嵌套遍历和引用失效，也提供堆分配和遍历的性能对照。[示例与基准运行方式](README.md#受管堆示例)
+
 ## 分阶段验收
 
 | 阶段 | 在 macOS 先验证的可观察结果 |

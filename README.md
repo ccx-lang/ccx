@@ -43,6 +43,32 @@ qemu-riscv64 build/example-rv64
 
 macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
 
+## 受管堆示例
+
+在 Apple Silicon macOS 上，从仓库根目录编译并运行 [完整示例](examples/managed_heap.ccx)。
+
+```sh
+make
+./ccx build examples/managed_heap_macos.build -o build/managed-heap-example
+./build/managed-heap-example
+```
+
+示例每完成一个场景输出一行 `passed`，全部成功时退出状态为 0。
+
+- 从函数接收运行期长度的独占分配，检查零初始化和空分配，再用可写 `span` 切片更新原数组。
+- 用花括号初始化只读的堆结构体数组并保留未写项的零值，外层 `foreach` 遍历记录，内层 `foreach` 遍历每条记录的读数。
+- 把独占所有权转成共享所有权，从弱引用取得另一份强引用，观察最后一份强引用离开作用域后的失效。
+- 在堆数组的结构体字段里持有其他堆对象，离开作用域时递归释放这些对象。
+
+在同一环境中可构建并运行独立的 [受管堆性能基准](benchmarks/managed_heap.ccx)。
+
+```sh
+./ccx build benchmarks/managed_heap_macos.build -O1 -o build/managed-heap-benchmark
+./build/managed-heap-benchmark
+```
+
+基准以 TSV 输出 4 KiB 和 64 KiB 的分配、纯遍历、分配加遍历三组结果。遍历统一写入两个字段、读回并核对校验和，`malloc` 以实际分配长度限制下标。计入分配时，各组均清零并释放内存。每个用例预热一次，随后取五次总耗时的中位数，单位为毫秒。分配组的 `heap_for_ms` 列表示 `heap` 的分配、清零和释放时间。
+
 ## 裸机 RV64
 
 仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。
