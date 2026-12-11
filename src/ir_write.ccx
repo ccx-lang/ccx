@@ -393,6 +393,11 @@ static int host_needs_abi_wrapper(const types::Function *f)
     return 0;
 }
 
+static int host_has_c_wrapper(const types::Function *f)
+{
+    return !f->declared && (host_native_export(f) || host_needs_abi_wrapper(f));
+}
+
 impl HostIR {
     void index(const char *prefix, unsigned index)
     {
@@ -503,7 +508,7 @@ impl HostIR {
         self->text->append("(uintptr_t)&");
         if (function >= 0) {
             const types::Function *f = &self->module->functions[function];
-            self->index(!f->declared && host_needs_abi_wrapper(f) ? "ccx_export" : "ccx_f", (unsigned)function);
+            self->index(host_has_c_wrapper(f) ? "ccx_export" : "ccx_f", (unsigned)function);
         } else {
             self->index("ccx_g", (unsigned)abi::ir_global(self->module, name));
         }
@@ -856,7 +861,7 @@ static void host_wrapper(HostIR *writer, const types::Function *f, unsigned id)
         text->append(f->argc ? "((uint32_t)argc, argv);\n}\n" : "();\n}\n");
         return;
     }
-    if (!host_native_export(f) && !host_needs_abi_wrapper(f))
+    if (!host_has_c_wrapper(f))
         return;
     if (!host_native_export(f))
         text->append("static ");
@@ -1072,28 +1077,35 @@ static void host_preamble(Text *text, const types::Target *target)
                  "typedef void *ccx_ptr CCX_MEMORY;\n");
     text->append("#define CCX_DIV_TRAPS ");
     text->append(!abi::strcmp(target->arch, "x86_64") ? "1\n" : "0\n");
+    text->append("#if CCX_DIV_TRAPS\n"
+                 "#include <signal.h>\n"
+                 "#define CCX_DIV_TRAP() do { raise(SIGFPE); __builtin_trap(); } while (0)\n"
+                 "#else\n"
+                 "#define CCX_DIV_TRAP() ((void)0)\n"
+                 "#endif\n");
     text->append("#define CCX_DIV_BY_ZERO ");
     text->append(!abi::strcmp(target->arch, "riscv64") ? "-1\n" : "0\n");
     text->append("#define CCX_DIVISION(width, minimum) \\\n"
                  "static inline __attribute__((unused)) uint##width##_t ccx_div_u##width( \\\n"
                  "    uint##width##_t a, uint##width##_t b, int remainder) { \\\n"
-                 "    if (!b) { if (CCX_DIV_TRAPS) __builtin_trap(); \\\n"
+                 "    if (!b) { CCX_DIV_TRAP(); \\\n"
                  "        return remainder ? a : (uint##width##_t)CCX_DIV_BY_ZERO; } \\\n"
                  "    return remainder ? a % b : a / b; \\\n"
                  "} \\\n"
                  "static inline __attribute__((unused)) uint##width##_t ccx_div_s##width( \\\n"
                  "    uint##width##_t a, uint##width##_t b, int remainder) { \\\n"
                  "    int##width##_t x = (int##width##_t)a, y = (int##width##_t)b; \\\n"
-                 "    if (!y) { if (CCX_DIV_TRAPS) __builtin_trap(); \\\n"
+                 "    if (!y) { CCX_DIV_TRAP(); \\\n"
                  "        return remainder ? a : (uint##width##_t)CCX_DIV_BY_ZERO; } \\\n"
                  "    if (x == minimum && y == -1) { \\\n"
-                 "        if (CCX_DIV_TRAPS) __builtin_trap(); \\\n"
+                 "        CCX_DIV_TRAP(); \\\n"
                  "        return remainder ? 0 : a; \\\n"
                  "    } \\\n"
                  "    return (uint##width##_t)(remainder ? x % y : x / y); \\\n"
                  "}\n"
                  "CCX_DIVISION(32, INT32_MIN)\nCCX_DIVISION(64, INT64_MIN)\n"
-                 "#undef CCX_DIVISION\n#undef CCX_DIV_TRAPS\n#undef CCX_DIV_BY_ZERO\n#undef CCX_MEMORY\n\n");
+                 "#undef CCX_DIVISION\n#undef CCX_DIV_TRAPS\n#undef CCX_DIV_TRAP\n"
+                 "#undef CCX_DIV_BY_ZERO\n#undef CCX_MEMORY\n\n");
 }
 
 extern "C" void ir_write_host_c(const types::Module *m, const types::Target *target, const char *path)
@@ -1111,7 +1123,7 @@ extern "C" void ir_write_host_c(const types::Module *m, const types::Target *tar
         else
             text.append(" __attribute__((unused))");
         text.append(";\n");
-        if (!f->declared && (host_native_export(f) || host_needs_abi_wrapper(f))) {
+        if (host_has_c_wrapper(f)) {
             if (!host_native_export(f))
                 text.append("static ");
             writer.signature(f, "ccx_export", i, 1);

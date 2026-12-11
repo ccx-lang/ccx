@@ -459,7 +459,7 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 
 宿主 C 输出依据前端已经解析的方法名和接收者类型，将 `impl` 中的方法表示为普通 C 函数。每个块先发出函数原型。定义和调用都使用同一个生成的函数名，接收者作为第一个参数。非左值接收者复制进复合字面量，与目标代码中的临时副本一致。只有模块分析结束时仍为内部链接的方法才加 `static`。方法体保留原始源码行号，供 Clang 插桩和 LLVM 覆盖率报告使用。门禁用同一份用例生成宿主 C 与三个目标的 ELF，验证前向调用、`const`、函数指针字段、接收者单次求值，以及 `?:`、赋值和逗号结果作为接收者时只修改副本。[宿主与目标共用的用例](tests/modules/impl_host.ccx)
 
-使用受管类型时，宿主 C 输出从验证后的 IR 生成一个包含已选模块的 C 编译单元。标签和块参数传递沿用 IR 控制流。所有权转交、逆序清理和越界陷入使用前端已生成的操作。CCX 模块内的聚合参数通过独立副本传递，普通 C ABI 聚合由宿主编译器按目标的大小和对齐分类。生成的 `#line` 保留操作的源码位置。macOS 回归用 Clang 编译投影并执行普通 C 对象互操作及正反例。[宿主 C 与原生回归](tests/language/managed_heap_macos.sh)
+使用受管类型时，宿主 C 输出从验证后的 IR 生成一个包含已选模块的 C 编译单元。标签和块参数传递沿用 IR 控制流。所有权转交、逆序清理和越界陷入使用前端已生成的操作。CCX 模块内的聚合参数通过独立副本传递，普通 C ABI 聚合由宿主编译器按目标的大小和对齐分类。 CCX 内取得的 C ABI 函数地址与外部 C 代码取得的地址一致。x86-64 的整型除零在原生产物与宿主 C 投影中都触发 `SIGFPE`。生成的 `#line` 保留操作的源码位置。macOS 回归用 Clang 编译投影并执行普通 C 对象互操作及正反例。[宿主 C 与原生回归](tests/language/managed_heap_macos.sh)
 
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit/unit.ccx)
 

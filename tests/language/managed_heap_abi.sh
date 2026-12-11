@@ -31,7 +31,9 @@ module tests.managed_abi;
 struct Small { unsigned char value; };
 struct Pair { long first, second; };
 struct Wide { long first, second, third; };
+typedef int (*Callback)(int);
 
+extern "C" Callback c_get_callback(void);
 extern "C" struct Small c_small(struct Small value);
 extern "C" struct Pair c_pair(struct Pair value);
 extern "C" int c_check_wide(void);
@@ -64,6 +66,13 @@ extern "C" struct Wide ccx_wide(struct Wide value)
     return value;
 }
 
+extern "C" int ccx_callback(int value)
+{
+    return value + 2;
+}
+
+static Callback callback = ccx_callback;
+
 static struct Small increment(struct Small input)
 {
     input.value += 2;
@@ -80,7 +89,8 @@ int main(void)
     struct Small from_local = local_callback(from_c);
     struct Pair from_callback = transform(pair);
     return from_c.value == 40 && from_local.value == 42 && from_callback.first == 12 &&
-           from_callback.second == 42 && hint[0] == '4' && c_check_wide() ? 42 : 1;
+           from_callback.second == 42 && hint[0] == '4' && c_check_wide() &&
+           c_get_callback() == ccx_callback && c_get_callback() == callback && callback(40) == 42 ? 42 : 1;
 }
 EOF
 cat > "$tmp/abi_native.c" <<'EOF'
@@ -89,6 +99,9 @@ struct Pair { long first, second; };
 struct Wide { long first, second, third; };
 
 extern struct Wide ccx_wide(struct Wide value);
+extern int ccx_callback(int value);
+
+int (*c_get_callback(void))(int) { return ccx_callback; }
 
 struct Small c_small(struct Small value) {
     value.value += 3;
