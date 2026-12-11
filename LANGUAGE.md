@@ -271,9 +271,18 @@ qemu-riscv64 build/counter
 
 ### 受管堆与借用
 
-原生模块可以用 `heap int data[n];` 分配零初始化元素。局部独占槽离开作用域时释放，`return data;` 将所有权交给调用方。用 `shared heap int owner = data;` 建立共享所有权，用 `weak heap int observer = owner;` 观察分配。弱引用取得强引用后才能访问元素。堆分配按构建清单链接运行时。macOS 可选用仓库提供的宿主分配器，其他原生目标由清单提供符合接口约定的分配器。[macOS 清单](tests/language/managed_heap_macos.build) · [自定义分配器示例](tests/language/managed_heap_allocator.build)
+原生模块可以用 `heap int data[n];` 分配零初始化元素。每个 `heap` 持有一份拥有型引用，离开作用域时释放该引用，最后一份引用释放时清理对象。`return data;` 把当前引用交给调用方。
 
-`heap int data[3] = {1, 2};` 和 `shared heap int data[3] = {1, 2};` 使用普通数组的花括号初始化规则，长度须是正的整数常量表达式。分配成功后直接写入初值，省略项补零，初值过多报错。分配失败时句柄为空，初值表达式跳过求值。三种堆句柄的大小都是 8 字节。
+```c
+heap int data[2] = {20, 22};
+heap int copy = data;          // 新增一份拥有型引用，data 仍可使用
+weak heap int observer = data; // 建立观察引用，强引用计数不变
+heap int owner = observer;     // 分配仍存活时取得拥有型引用，否则为空
+```
+
+赋值遵循同样的规则，先取得右侧引用，再释放左侧旧引用。弱引用可用条件表达式检查存活状态，访问元素前须取得拥有型引用并检查其是否为空。`heap` 与 `weak heap` 句柄都占 8 字节。
+
+`heap int data[3] = {1, 2};` 使用普通数组的花括号初始化规则，长度须是正的整数常量表达式。分配成功后直接写入初值，省略项补零，初值过多报错。分配失败时句柄为空，初值表达式跳过求值。堆分配按构建清单链接运行时。macOS 可选用仓库提供的宿主分配器，其他原生目标由清单提供符合接口约定的分配器。[macOS 清单](tests/language/managed_heap_macos.build) · [自定义分配器示例](tests/language/managed_heap_allocator.build)
 
 `span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](MEMORY_PRIMITIVES_DESIGN.md)
 

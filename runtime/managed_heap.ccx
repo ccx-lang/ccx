@@ -17,7 +17,7 @@ struct Slot {
     Size stride;
     Drop drop;
     unsigned generation;
-    unsigned strong;
+    unsigned strong; /* Zero represents a live allocation's initial owner. */
     unsigned free_bits;
 };
 
@@ -225,7 +225,7 @@ export Result allocate_for_init(struct Table *table, Size count, Size stride, Dr
     return allocate_storage(table, count, stride, drop, out, 0);
 }
 
-/* The compiler uses at() only while it holds the owning slot or a strong reference. */
+/* The compiler uses at() only while it holds or borrows an owning reference. */
 export void *at(const struct Table *table, Handle handle, Size index)
 {
     struct Slot *slot = lookup(table, handle);
@@ -323,26 +323,14 @@ static void shrink_tail(struct Table *table)
     trim_free_bits(table);
 }
 
-/* A weak observer keeps the handle value. It can acquire a strong reference only after share(). */
-export Handle share(struct Table *table, Handle *owner)
-{
-    Handle handle = *owner;
-    struct Slot *slot = lookup(table, handle);
-    if (!slot || slot->strong)
-        return 0;
-    slot->strong = 1;
-    *owner = 0;
-    return handle;
-}
-
 export RetainResult retain(struct Table *table, Handle handle)
 {
     struct Slot *slot = lookup(table, handle);
-    if (!slot || !slot->strong)
+    if (!slot)
         return UNAVAILABLE;
     if (slot->strong == ~0u)
         return REFERENCE_LIMIT;
-    ++slot->strong;
+    slot->strong = slot->strong ? slot->strong + 1 : 2;
     return RETAINED;
 }
 
@@ -376,7 +364,7 @@ static void destroy(struct Table *table, Handle handle, struct Slot *slot)
         shrink_tail(table);
 }
 
-export int release_unique(struct Table *table, Handle *owner)
+export int release(struct Table *table, Handle *owner)
 {
     Handle handle = *owner;
     struct Slot *slot;
@@ -384,25 +372,10 @@ export int release_unique(struct Table *table, Handle *owner)
     if (!handle)
         return 1;
     slot = lookup(table, handle);
-    if (!slot || slot->strong)
+    if (!slot)
         return 0;
     *owner = 0;
-    destroy(table, handle, slot);
-    return 1;
-}
-
-export int release_shared(struct Table *table, Handle *owner)
-{
-    Handle handle = *owner;
-    struct Slot *slot;
-
-    if (!handle)
-        return 1;
-    slot = lookup(table, handle);
-    if (!slot || !slot->strong)
-        return 0;
-    *owner = 0;
-    if (!--slot->strong)
+    if (!slot->strong || !--slot->strong)
         destroy(table, handle, slot);
     return 1;
 }

@@ -37,7 +37,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 macOS 的 `check.sh` 在可用的 ARM64 和 x86-64 运行架构上执行受管堆用例。每个架构对拍 CCX 原生程序与 Clang 编译的宿主 C，包括清理顺序、越界信号和 C 聚合 ABI。该脚本通过原有的 Clang 检查选项使用同一宿主编译器。
 
-三个 Linux 目标在 `check.sh` 执行自定义分配器夹具，Windows x64 PE 和 RV64 `virt` 使用同一夹具。WebAssembly 目标检查数组视图的 32 位布局与越界陷入。
+三个 Linux 目标在 `check.sh` 执行自定义分配器夹具。Linux 宿主也用 Clang 编译并运行该夹具的宿主 C 投影，核对引用复制、观察引用失效和实际释放顺序。Windows x64 PE 和 RV64 `virt` 使用同一夹具。WebAssembly 目标检查数组视图的 32 位布局与越界陷入。
 
 GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役。Bootstrap 的计划任务比较当天的 UTC 日期与 `INTEL_UNTIL`。到期后，计划任务不再安排 Intel 任务，并把 Rosetta 任务的原生单测改为完整范围，使 x86-64 Mach-O 的完整原生单测转到 Rosetta 上运行，同时在运行概要中给出警告。Intel 任务在启动前就被跳过，因此标签下线后不会一直排队。GitHub 公布停用演练日期后，把 `INTEL_UNTIL` 提前到第一次演练之前。到期后删除 Intel 任务的配置。Rosetta 任务平时运行自举、回归脚本和原生单测基线，与退役后的配置只差变异测试。
 

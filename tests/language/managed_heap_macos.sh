@@ -55,13 +55,12 @@ reject 'int main(void) { heap int data[2] = {1, 2, 3}; return 0; }' 'too many ar
 reject 'int main(void) { heap int data[2] = 42; return 0; }' 'heap allocation initializer requires braces'
 reject 'int main(void) { heap const int data[2] = {1}; data[0] = 2; return 0; }' \
        'assignment requires a modifiable lvalue'
-reject 'int main(void) { shared heap int data[2] = {1}; return data[2]; }' 'heap subscript is out of bounds'
+reject 'int main(void) { shared heap int data[2] = {1}; return 0; }' 'unknown C identifier: shared'
 reject 'int main(void) { heap int data[2]; return data[-1]; }' 'negative heap subscript'
 reject 'int main(void) { heap int data[2]; return data[2]; }' 'heap subscript is out of bounds'
-reject 'int main(void) { shared heap int data[2]; return data[2]; }' 'heap subscript is out of bounds'
-reject 'int main(void) { heap int data[2]; shared heap int owner = data; return owner[2]; }' \
+reject 'int main(void) { heap int data[2] = {1}; heap int copy = data; return copy[2]; }' \
        'heap subscript is out of bounds'
-reject 'int main(void) { shared heap int data[2]; shared heap int copy = data; return copy[2]; }' \
+reject 'int main(void) { heap int data[2]; heap int copy; copy = data; return copy[2]; }' \
        'heap subscript is out of bounds'
 reject 'int main(void) { int data[2] = {0}; span int view = data; return view[2]; }' \
        'span subscript is out of bounds'
@@ -71,8 +70,11 @@ reject 'int main(void) { int data[2] = {0}; return span_size(span_sub(data, 1, 2
        'span subrange is out of bounds'
 reject 'int read(span int data) { return span_size(span_sub(data, 0, -1)); }' \
        'negative span subrange bound'
-reject 'int main(void) { heap int data[2]; heap int copy = data; return 0; }' \
-       'heap owner requires a matching owning return value'
+reject 'int main(void) { heap const int data[2]; heap int copy = data; return 0; }' \
+       'heap assignment requires a compatible element type'
+reject 'heap int make(void); int main(void) { weak heap int data = make(); return 0; }' \
+       'weak heap requires a named owner'
+reject 'int main(void) { weak heap int data[2]; return 0; }' 'weak heap cannot allocate storage'
 reject 'int main(void) { weak heap int data; return data[0]; }' \
        'weak heap must be promoted before accessing elements'
 reject 'int main(void) { heap int data[1]; int *p = &data[0]; return *p; }' \
@@ -103,8 +105,6 @@ reject 'struct Owner; typedef struct Owner *Raw; struct Owner { heap int data; }
        'raw pointer to a managed structure is not allowed'
 reject 'struct Owner { heap int data; }; int main(void) { goto next; struct Owner x; next: return 0; }' \
        'goto skips managed initialization'
-reject 'struct Owner { shared heap struct Owner link; }; int main(void) { heap struct Owner a[1]; a[0].link = a; return 0; }' \
-       'assignment target depends on the owner being transferred'
 reject 'int foreach;' 'keyword cannot be used as an identifier: foreach'
 reject 'int main(void) { int data[1]; foreach (item in data) {} return 0; }' \
     'foreach requires a span or a strong heap owner'

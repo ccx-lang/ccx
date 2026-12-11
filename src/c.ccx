@@ -10,7 +10,7 @@ enum { NESTING_LIMIT = 256 };
 typedef enum {
     C_INT, C_LONG, C_VOID, C_POINTER, C_RECORD, C_FUNCTION, C_UINT, C_ULONG,
     C_CHAR, C_SCHAR, C_UCHAR, C_ARRAY, C_ENUM, C_BOOL, C_SHORT, C_USHORT, C_LLONG, C_ULLONG,
-    C_HEAP, C_SHARED_HEAP, C_WEAK_HEAP, C_SPAN
+    C_HEAP, C_WEAK_HEAP, C_SPAN
 } CKind;
 typedef unsigned CType;
 enum { QUAL_CONST = 1, QUAL_VOLATILE = 2 };
@@ -409,8 +409,6 @@ static CKind managed_prefix(Frontend *c)
 
     if (!abi::strcmp(look.text, "heap"))
         prefix = C_HEAP;
-    else if (!abi::strcmp(look.text, "shared"))
-        prefix = C_SHARED_HEAP;
     else if (!abi::strcmp(look.text, "weak"))
         prefix = C_WEAK_HEAP;
     else if (!abi::strcmp(look.text, "span"))
@@ -421,14 +419,14 @@ static CKind managed_prefix(Frontend *c)
     if (entry && entry->alias)
         return C_VOID;
     abi::next(&look);
-    if ((prefix == C_SHARED_HEAP || prefix == C_WEAK_HEAP) && !abi::take(&look, "heap"))
+    if (prefix == C_WEAK_HEAP && !abi::take(&look, "heap"))
         return C_VOID;
     return type_token(c, &look) ? prefix : C_VOID;
 }
 
 static int heap_kind(CKind kind)
 {
-    return kind == C_HEAP || kind == C_SHARED_HEAP || kind == C_WEAK_HEAP;
+    return kind == C_HEAP || kind == C_WEAK_HEAP;
 }
 
 static int managed_kind(CKind kind)
@@ -532,7 +530,7 @@ static types::Type lower_type(Frontend *c, CType type, source::Location loc)
     case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL:
     case C_SHORT: case C_USHORT: return types::I32;
     case C_LONG: case C_ULONG: return c->target->long_size == 4 ? types::I32 : types::I64;
-    case C_LLONG: case C_ULLONG: case C_HEAP: case C_SHARED_HEAP: case C_WEAK_HEAP: return types::I64;
+    case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP: return types::I64;
     case C_POINTER: case C_FUNCTION: return types::PTR;
     case C_VOID: return types::VOID;
     case C_RECORD: case C_ARRAY: abi::fail(loc, "aggregate parameter or return is not supported", 0);
@@ -572,7 +570,7 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
     case C_SHORT: case C_USHORT: *alignment = 2; return 2;
     case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
     case C_LONG: case C_ULONG: *alignment = target->long_align; return target->long_size;
-    case C_LLONG: case C_ULLONG: case C_HEAP: case C_SHARED_HEAP: case C_WEAK_HEAP:
+    case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP:
         *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
     case C_POINTER: *alignment = target->ptr_align; return abi::target_pointer_size(target);
     case C_SPAN:
@@ -1215,7 +1213,7 @@ static CType base_type(Frontend *c, int file_scope)
         if (c->host_c)
             c->module->managed_host_view = 1;
         abi::next(p);
-        if (managed == C_SHARED_HEAP || managed == C_WEAK_HEAP)
+        if (managed == C_WEAK_HEAP)
             abi::expect(p, "heap");
         element = base_type(c, 0);
         if (kind(c, element) == C_VOID || kind(c, element) == C_ARRAY ||
@@ -1932,9 +1930,8 @@ static types::Value heap_condition(Frontend *c, Expr owner, source::Location loc
 static void heap_release(Frontend *c, Expr owner, source::Location loc)
 {
     CType none = scalar(c, C_VOID);
-    CKind tag = kind(c, owner.type);
-    if (tag == C_HEAP || tag == C_SHARED_HEAP)
-        heap_unary_call(c, tag == C_HEAP ? "__ccx_heap_release_unique" : "__ccx_heap_release_shared",
+    if (kind(c, owner.type) == C_HEAP)
+        heap_unary_call(c, "__ccx_heap_release",
                         none, rvalue(pointer(c, none), owner.value), loc);
 }
 
@@ -2002,24 +1999,10 @@ static types::Value heap_acquire(Frontend *c, Expr source, CType type, source::L
     CType wide = scalar(c, C_ULLONG);
     if (!heap_kind(from) || c->types[source.type].ref != c->types[type].ref)
         abi::fail(loc, "heap assignment requires a compatible element type", 0);
-    if (to == C_HEAP && (from != C_HEAP || source.lvalue))
-        abi::fail(loc, "heap owner requires a matching owning return value", 0);
     if (to == C_WEAK_HEAP && from != C_WEAK_HEAP && !source.lvalue)
         abi::fail(loc, "weak heap requires a named owner", 0);
-    if (to != C_SHARED_HEAP || (from == C_SHARED_HEAP && !source.lvalue))
+    if (to == C_WEAK_HEAP || (from == C_HEAP && !source.lvalue))
         return load(c, source, loc);
-    if (from == C_HEAP) {
-        if (source.lvalue == HEAP_ELEMENT)
-            abi::fail(loc, "cannot transfer ownership out of a borrowed element", 0);
-        check_heap_borrow(c, source, loc);
-        if (!source.lvalue) {
-            Expr temporary = object(c, source.type, loc);
-            store(c, temporary, source.value, loc);
-            source = temporary;
-        }
-        Expr slot = rvalue(pointer(c, scalar(c, C_VOID)), source.value);
-        return heap_unary_call(c, "__ccx_heap_share", wide, slot, loc).value;
-    }
     Expr handle = rvalue(wide, load(c, source, loc));
     return heap_unary_call(c, from == C_WEAK_HEAP ? "__ccx_heap_promote" : "__ccx_heap_retain",
                            wide, handle, loc).value;
@@ -2049,7 +2032,7 @@ static CType span_element_type(Frontend *c, Expr source, source::Location loc)
     if (!source.lvalue ||
         (source.lvalue == HEAP_ELEMENT && (tag != C_ARRAY || !source.borrow_root)))
         abi::fail(loc, "span requires a stable array or heap owner", 0);
-    if (tag == C_SPAN || tag == C_HEAP || tag == C_SHARED_HEAP)
+    if (tag == C_SPAN || tag == C_HEAP)
         return c->types[source.type].ref;
     if (tag == C_ARRAY) {
         int id = abi::ir_value(c->fn, source.value.name);
@@ -2836,7 +2819,7 @@ static const types::Operation *heap_slot_store(Frontend *c, const types::Value *
     return local_store(c, slot, 0, before);
 }
 
-/* Sharing consumes a slot, so follow the value it held before the share. */
+/* Retaining a handle preserves its extent. */
 static const types::Value *heap_extent(Frontend *c, const types::Operation *stored)
 {
     unsigned first = c->fn->block[c->block].first, budget = NESTING_LIMIT;
@@ -2858,16 +2841,12 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
         /* Allocation results are SSA values. Only slot contents require a same-block search. */
         if (before < first)
             return 0;
-        if (op->kind == types::CALL) {
-            if (!abi::strcmp(op->name, "__ccx_heap_retain")) {
-                value = &op->args[0];
-                continue;
-            }
-            if (abi::strcmp(op->name, "__ccx_heap_share"))
-                return 0;
-        } else if (op->kind != types::LOAD) {
-            return 0;
+        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_retain")) {
+            value = &op->args[0];
+            continue;
         }
+        if (op->kind != types::LOAD)
+            return 0;
         stored = heap_slot_store(c, &op->args[0], before);
         if (!stored)
             return 0;
@@ -4217,10 +4196,6 @@ static void managed_declaration(Frontend *c, CType type, unsigned scope)
                 abi::fail(loc, "heap allocation initializer requires a positive bound", 0);
             heap_initialize(c, c->types[type].ref, value, extent, p->loc);
         }
-        if (kind(c, type) == C_SHARED_HEAP) {
-            CType unique = intern(c, C_HEAP, c->types[type].ref, 0);
-            value = heap_acquire(c, rvalue(unique, value), type, loc);
-        }
     } else if (abi::take(p, "=")) {
         Expr source = assignment(c);
         value = heap_acquire(c, source, type, loc);
@@ -4454,7 +4429,7 @@ static void foreach_statement(Frontend *c, source::Location loc)
     source::Location range_end = p->previous_end;
     abi::expect(p, ")");
     CKind tag = kind(c, source.type);
-    if (tag != C_SPAN && tag != C_HEAP && tag != C_SHARED_HEAP)
+    if (tag != C_SPAN && tag != C_HEAP)
         abi::fail(range_start, "foreach requires a span or a strong heap owner", 0);
 
     c->module->managed_host_view = 1;
@@ -4773,13 +4748,8 @@ static int managed_assignment(Frontend *c)
     abi::expect(p, ";");
     types::Parser end = *p;
     types::Value acquired = {0};
-    if (heap_kind(kind(c, target.type))) {
-        if (kind(c, target.type) == C_SHARED_HEAP && kind(c, source.type) == C_HEAP && source.lvalue &&
-            target.lvalue == HEAP_ELEMENT && target.borrow_root &&
-            (target.borrow_root == local_object(c, source) || target.borrow_root == source.borrow_root))
-            abi::fail(loc, "assignment target depends on the owner being transferred", 0);
+    if (heap_kind(kind(c, target.type)))
         acquired = heap_acquire(c, source, target.type, loc);
-    }
     *p = start;
     enter_expression(c);
     target = conditional(c);

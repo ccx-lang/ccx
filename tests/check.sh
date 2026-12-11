@@ -1820,6 +1820,19 @@ run_managed_heap()
     done
 }
 
+case "$(uname -s):$(uname -m)" in
+    Linux:aarch64) heap_host_target=aarch64-linux-lp64 ;;
+    Linux:riscv64) heap_host_target=riscv64-linux-lp64 ;;
+    Linux:x86_64) heap_host_target=x86-64-linux-lp64 ;;
+    *) heap_host_target= ;;
+esac
+if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
+    "$ccx" build tests/language/managed_heap_allocator.build \
+        --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
+    "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
+    runner= run_target "$tmp/managed_heap_host"
+fi
+
 run_source_trap()
 {
     trap_profile=$1

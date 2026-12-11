@@ -55,30 +55,27 @@ static bool initialized_readings(void)
            readings[2].samples[0] == 0 && readings[2].samples[1] == 0;
 }
 
-static bool shared_lifetime(void)
+static bool owning_and_weak_references(void)
 {
     weak heap int observer;
     {
-        shared heap int survivor;
+        heap int survivor;
         {
             heap int samples[2] = {20, 22};
             if (!samples)
                 return false;
             observer = samples;
-            shared heap int still_unique = observer;
-            if (still_unique)
+            heap int acquired = observer;
+            heap int copy = samples;
+            if (!acquired || !copy || samples[0] + copy[1] != 42)
                 return false;
-
-            shared heap int owner = samples;
-            survivor = observer;
-            if (samples || !owner || !survivor)
-                return false;
+            survivor = acquired;
         }
         // The surviving strong reference keeps the buffer live.
         if (!observer || sum(survivor) != 42)
             return false;
     }
-    shared heap int expired = observer;
+    heap int expired = observer;
     return !observer && !expired;
 }
 
@@ -124,7 +121,7 @@ int main(void)
     int failures = 0;
     failures += report(dynamic_buffer(), "dynamic buffer and writable slice");
     failures += report(initialized_readings(), "initialized records and nested foreach");
-    failures += report(shared_lifetime(), "shared ownership and weak lifetime");
+    failures += report(owning_and_weak_references(), "owning references and weak observation");
     failures += report(nested_owners(), "heap fields and recursive cleanup");
     return failures != 0;
 }

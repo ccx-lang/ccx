@@ -86,7 +86,7 @@ static bool churn(struct heap::Table *table, heap::Handle *handles, struct Trial
         shuffle(handles, KEEP, 0x9e3779b9u ^ (round + 1));
         U64 begin = timing::now();
         for (unsigned i = KEEP - CHURN_BATCH; i < KEEP; ++i)
-            if (!heap::release_unique(table, &handles[i]))
+            if (!heap::release(table, &handles[i]))
                 return false;
         for (unsigned i = KEEP - CHURN_BATCH; i < KEEP; ++i)
             if (heap::allocate_for_init(table, 1, sizeof(U64), 0, &handles[i]) != heap::ALLOCATED)
@@ -135,7 +135,7 @@ static bool trial(unsigned peak, ReleaseOrder order, struct Trial *out)
         while (live > KEEP) {
             bool sample = live == threshold;
             U64 start = sample ? timing::now() : 0;
-            if (!heap::release_unique(&table, &handles[live - 1])) {
+            if (!heap::release(&table, &handles[live - 1])) {
                 passed = false;
                 break;
             }
@@ -153,7 +153,7 @@ static bool trial(unsigned peak, ReleaseOrder order, struct Trial *out)
         for (unsigned i = 0; i < RECYCLES; ++i) {
             heap::Handle handle;
             if (heap::allocate_for_init(&table, 1, sizeof(U64), 0, &handle) != heap::ALLOCATED ||
-                !heap::release_unique(&table, &handle)) {
+                !heap::release(&table, &handle)) {
                 passed = false;
                 break;
             }
@@ -163,7 +163,7 @@ static bool trial(unsigned peak, ReleaseOrder order, struct Trial *out)
     if (passed && order == SHUFFLED_ALL)
         passed = churn(&table, handles, out);
     while (live)
-        if (!heap::release_unique(&table, &handles[--live]))
+        if (!heap::release(&table, &handles[--live]))
             passed = false;
     if (!heap::dispose(&table) || allocated_bytes)
         passed = false;

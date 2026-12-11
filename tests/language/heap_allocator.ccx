@@ -4,7 +4,7 @@ import tests.heap_owner as owner;
 
 static unsigned long long storage[1024];
 static unsigned used, released_count;
-static unsigned long long released[8];
+static unsigned long long released[12];
 static unsigned long long *latest_payload;
 static unsigned initializations;
 
@@ -49,9 +49,12 @@ static heap char make(unsigned count)
 export int main(void)
 {
     heap char unavailable[(1ULL << 32) + 1] = {initialize_value()};
-    shared heap char shared_unavailable[sizeof storage] = {initialize_value()};
-    if (unavailable || shared_unavailable || span_size(unavailable) ||
-        span_size(shared_unavailable) || initializations)
+    heap char exhausted[sizeof storage] = {initialize_value()};
+    heap char empty_copy = unavailable;
+    weak heap char empty_observer = unavailable;
+    heap char empty_owner = empty_observer;
+    if (unavailable || exhausted || span_size(unavailable) || span_size(exhausted) ||
+        empty_copy || empty_owner || initializations)
         return 2;
     {
         heap struct Fields records[3] = {{make(11), make(13)}, {make(17), make(19)}};
@@ -66,16 +69,36 @@ export int main(void)
     {
         struct owner::Box box = owner::create_box(3);
         observer = box.inner.observer;
-        shared heap int copy = observer;
+        heap int copy = observer;
         span int view = copy;
         if (!observer || span_size(view) != 1 || view[0] != 42 ||
             span_size(box.inner.data) != 3 || box.inner.tag != 7)
             return 3;
     }
-    shared heap int expired = observer;
-    if (observer || expired || released_count != 7 ||
+    if (observer || released_count != 7 ||
         released[5] != sizeof(int) || released[6] != 3 * sizeof(int))
         return 4;
+    {
+        heap int survivor[1];
+        weak heap int replaced = survivor;
+        {
+            heap int data[2] = {20, 22};
+            heap int expired = observer;
+            if (!data || expired || released_count != 7)
+                return 7;
+            observer = data;
+            survivor = observer;
+            heap int copy = data;
+            copy = copy;
+            if (replaced || released_count != 8 || released[7] != sizeof(int) ||
+                data[0] + copy[1] != 42)
+                return 8;
+        }
+        if (!observer || survivor[0] + survivor[1] != 42 || released_count != 8)
+            return 9;
+    }
+    if (observer || released_count != 9 || released[8] != 2 * sizeof(int))
+        return 10;
     heap const int values[2] = {initialize_value()};
     if (initializations != 1 || values[0] != 42 || values[1])
         return 6;

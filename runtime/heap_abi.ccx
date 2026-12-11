@@ -44,15 +44,10 @@ extern "C" void *__ccx_heap_at(unsigned long long handle, unsigned long long ind
     return element;
 }
 
-extern "C" void __ccx_heap_release_unique(void *slot)
+extern "C" void __ccx_heap_release(void *slot)
 {
-    if (!heap::release_unique(&heap_table, slot))
+    if (!heap::release(&heap_table, slot))
         unreachable();
-}
-
-extern "C" unsigned long long __ccx_heap_share(void *slot)
-{
-    return heap::share(&heap_table, slot);
 }
 
 extern "C" unsigned long long __ccx_heap_retain(unsigned long long handle)
@@ -83,10 +78,4 @@ extern "C" unsigned long long __ccx_heap_length(unsigned long long handle)
 extern "C" void *__ccx_heap_data(unsigned long long handle)
 {
     return heap::at(&heap_table, handle, 0);
-}
-
-extern "C" void __ccx_heap_release_shared(void *slot)
-{
-    if (!heap::release_shared(&heap_table, slot))
-        unreachable();
 }

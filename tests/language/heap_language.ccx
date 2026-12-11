@@ -14,7 +14,7 @@ void initializes_heap_arrays_and_read_only_elements(void)
     assert(records && records[0].first == 1 && records[1].second == 22);
     assert(!records[2].first && !records[2].second);
 
-    shared heap const int values[3] = {20, 22};
+    heap const int values[3] = {20, 22};
     weak heap const int observer = values;
     span const int view = values;
     assert(sizeof records == 8 && sizeof values == 8 && sizeof observer == 8);
@@ -41,39 +41,43 @@ void allocates_and_returns_owners(void)
     local = owner::create(1);
     assert(span_size(local) == 1 && local[0] == 42);
 
-    shared heap struct Pair pair[2];
+    heap struct Pair pair[2];
     pair[1].second = 7;
     assert(!pair[1].first && pair[1].second == 7);
 
-    shared heap int small[1];
-    shared heap int large[2];
+    heap int small[1];
+    heap int large[2];
     small = large;
     int previous = small[1]++;
     assert(previous == 0 && small[1] == 1 && large[1] == 1);
 }
 
 #test
-void promotes_and_expires_observers(void)
+void retains_owners_and_promotes_observers(void)
 {
     weak heap int observer;
     {
-        heap int unique = owner::create(1);
-        observer = unique;
-        assert(observer);
-        shared heap int premature = observer;
-        assert(!premature);
-        shared heap int group = unique;
-        assert(!unique);
-        shared heap int copy = observer;
-        assert(copy && copy[0] == 42);
-        group = group;
-        assert(observer && group[0] == 42);
+        heap int survivor;
+        {
+            heap int data[2] = {20, 22};
+            span int view = data;
+            observer = data;
+            heap int acquired = observer;
+            heap int copy = data;
+            assert(acquired && copy && observer);
+            assert(data[0] + copy[1] == 42 && acquired[0] + view[1] == 42);
+            survivor = copy;
+            survivor = survivor;
+            assert(survivor && survivor[0] + survivor[1] == 42);
+        }
+        assert(observer && survivor[0] + survivor[1] == 42);
     }
     assert(!observer);
-    shared heap int recycled[1];
-    assert(recycled && !observer);
-    shared heap int expired = observer;
-    assert(!expired);
+    heap int recycled[1];
+    weak heap int replaced = recycled;
+    assert(replaced);
+    recycled = observer;
+    assert(!recycled && !replaced);
 }
 
 
@@ -91,7 +95,7 @@ void cleans_up_each_control_flow_exit(void)
     }
     assert(!previous);
     int visits = 0;
-    for (shared heap int owner[1]; visits < 2; ++visits) {
+    for (heap int owner[1]; visits < 2; ++visits) {
         if (!visits) {
             previous = owner;
             continue;
@@ -238,7 +242,7 @@ void drops_managed_heap_elements_recursively(void)
     weak heap int second;
     weak heap int child;
     {
-        shared heap struct Node nodes[2];
+        heap struct Node nodes[2];
         nodes[0].data = owner::create(1);
         nodes[1].data = owner::create(2);
         nodes[1].child = make_node();
@@ -250,6 +254,26 @@ void drops_managed_heap_elements_recursively(void)
         assert(nodes[0].data[0] == 42);
     }
     assert(!first && !second && !child);
+}
+
+#test
+void copies_ownership_out_of_a_borrowed_element(void)
+{
+    weak heap struct Node parent;
+    weak heap int child;
+    {
+        heap int survivor;
+        {
+            heap struct Node nodes[1];
+            nodes[0].data = owner::create(1);
+            parent = nodes;
+            foreach (node in nodes)
+                survivor = node.data;
+            child = survivor;
+        }
+        assert(!parent && child && survivor[0] == 42);
+    }
+    assert(!child);
 }
 
 #test
@@ -295,12 +319,12 @@ void foreach_cleans_each_iteration_without_releasing_elements(void)
 {
     int input[3] = {1, 3, 5};
     assert(sum_nested_foreach(input) == 33);
-    shared heap struct Node nodes[2];
+    heap struct Node nodes[2];
     nodes[0].data = owner::create(1);
     nodes[1].data = owner::create(2);
     weak heap int observer;
     foreach (i, node in nodes) {
-        shared heap int temporary[1];
+        heap int temporary[1];
         observer = temporary;
         node.numbers[0] = node.data[0];
         if (!i)
@@ -310,7 +334,7 @@ void foreach_cleans_each_iteration_without_releasing_elements(void)
     assert(!observer && nodes[0].data && nodes[1].data);
     assert(nodes[0].numbers[0] == 42 && nodes[1].numbers[0] == 42);
     foreach (node in nodes) {
-        shared heap int temporary[1];
+        heap int temporary[1];
         observer = temporary;
         node.numbers[1] = 1;
         goto done;
