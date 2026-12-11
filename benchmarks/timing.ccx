@@ -1,0 +1,58 @@
+module benchmarks.timing;
+
+extern "C" unsigned long strlen(const char *text);
+extern "C" long write(int fd, const void *data, unsigned long bytes);
+
+struct Timestamp { long seconds; long nanoseconds; };
+extern "C" int clock_gettime(int clock, struct Timestamp *stamp);
+
+enum { CLOCK_MONOTONIC = 6 };
+export enum { SAMPLES = 5 };
+export typedef unsigned long long U64;
+
+export U64 now(void)
+{
+    struct Timestamp stamp;
+    if (clock_gettime(CLOCK_MONOTONIC, &stamp))
+        return 0;
+    return (U64)stamp.seconds * 1000000000ULL + (U64)stamp.nanoseconds;
+}
+
+export struct Timings { U64 samples[SAMPLES]; };
+
+export U64 median(struct Timings *times)
+{
+    for (unsigned i = 1; i < SAMPLES; ++i) {
+        U64 value = times->samples[i];
+        unsigned j = i;
+        while (j && times->samples[j - 1] > value) {
+            times->samples[j] = times->samples[j - 1];
+            --j;
+        }
+        times->samples[j] = value;
+    }
+    return times->samples[SAMPLES / 2];
+}
+
+export bool write_text(int fd, const char *text)
+{
+    unsigned long bytes = strlen(text);
+    return write(fd, text, bytes) == (long)bytes;
+}
+
+export bool write_number(U64 value, unsigned min_digits)
+{
+    char digits[20];
+    unsigned start = sizeof digits;
+    do {
+        digits[--start] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value || sizeof digits - start < min_digits);
+    unsigned bytes = sizeof digits - start;
+    return write(1, digits + start, bytes) == (long)bytes;
+}
+
+export bool write_thousandths(U64 value)
+{
+    return write_number(value / 1000, 1) && write_text(1, ".") && write_number(value % 1000, 3);
+}
