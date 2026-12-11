@@ -105,6 +105,69 @@ reject 'struct Owner { heap int data; }; int main(void) { goto next; struct Owne
        'goto skips managed initialization'
 reject 'struct Owner { shared heap struct Owner link; }; int main(void) { heap struct Owner a[1]; a[0].link = a; return 0; }' \
        'assignment target depends on the owner being transferred'
+reject 'int foreach;' 'keyword cannot be used as an identifier: foreach'
+reject 'int main(void) { int data[1]; foreach (item in data) {} return 0; }' \
+    'foreach requires a span or a strong heap owner'
+reject 'int main(void) { weak heap int data; foreach (item in data) {} return 0; }' \
+    'foreach requires a span or a strong heap owner'
+reject 'int main(void) { heap int data[1]; foreach (i, item in data) { i = 0; } return 0; }' \
+    'assignment requires a modifiable lvalue'
+reject 'int main(void) { heap const int data[1]; foreach (item in data) { item = 1; } return 0; }' \
+    'assignment requires a modifiable lvalue'
+reject 'int main(void) { heap int data[1]; foreach (item in data) { int *p = &item; } return 0; }' \
+    'cannot take the address of a managed object or element'
+reject 'heap int f(void) { heap int data[1]; foreach (item in data) { return data; } return data; }' \
+    'heap owner is borrowed by foreach'
+reject 'int main(void) { int data[1]; span int view = data; goto inside; foreach (item in view) { inside: return item; } return 0; }' \
+    'goto skips managed initialization'
+reject 'int main(void) { int data[1]; span int view = data; switch (1) { foreach (item in view) { case 1: return item; } } return 0; }' \
+    'switch label skips managed initialization'
+
+cat > "$tmp/foreach-ir.ccx" <<'EOF'
+module tests.foreach_ir;
+export int sum_current(void)
+{
+    heap int items[2];
+    int sum = 0;
+    foreach (i, item in items) {
+        item = 21;
+        sum += items[i];
+    }
+    return sum;
+}
+export int sum_checked(int offset)
+{
+    heap int items[2];
+    heap int other[2];
+    int sum = 0;
+    foreach (i, item in items)
+        sum += items[i + offset] + other[i];
+    return sum;
+}
+export int sum_span(span const int view)
+{
+    int sum = 0;
+    foreach (i, item in view)
+        sum += view[i] + item;
+    return sum;
+}
+EOF
+"$ccx" --target="$target" --emit=ir -O1 "$tmp/foreach-ir.ccx" -o "$tmp/foreach-ir.ir"
+sed -n '/@ccx.module.tests.foreach_ir.sum_current(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-current.ir"
+grep -Fq 'call i64 @__ccx_heap_length' "$tmp/foreach-current.ir"
+test "$(grep -Fc 'call ptr @__ccx_heap_data' "$tmp/foreach-current.ir")" -eq 1
+if grep -Fq 'call ptr @__ccx_heap_at' "$tmp/foreach-current.ir"; then
+    printf 'current foreach element must reuse its checked address\n' >&2
+    exit 1
+fi
+sed -n '/@ccx.module.tests.foreach_ir.sum_checked(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-checked.ir"
+test "$(grep -Fc 'call ptr @__ccx_heap_at' "$tmp/foreach-checked.ir")" -eq 2
+sed -n '/@ccx.module.tests.foreach_ir.sum_span(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-span.ir"
+test "$(grep -Fc 'cmp lt.u i64' "$tmp/foreach-span.ir")" -eq 1
+if grep -Fq 'unreachable' "$tmp/foreach-span.ir"; then
+    printf 'current foreach span element must reuse its loop check\n' >&2
+    exit 1
+fi
 
 cat > "$tmp/view.ccx" <<'EOF'
 module tests.view;
@@ -144,12 +207,16 @@ int main(void)
     struct owner::Box box = owner::create_box(2);
     weak heap int first = box.inner.data;
     box = owner::create_box(1);
-    return !first && box.inner.data[0] == 42 ? box.inner.data[0] : 1;
+    int sum = 0;
+    foreach (value in box.inner.data)
+        sum += value;
+    return !first && sum == 42 ? sum : 1;
 }
 EOF
 cat > "$tmp/cache.build" <<EOF
 target targets/$target.target
 module runtime.managed_heap runtime/managed_heap.ccx
+module runtime.heap_clear runtime/heap_clear_darwin.ccx
 module runtime.heap_abi runtime/heap_abi.ccx
 module runtime.heap_hosted runtime/heap_hosted.ccx
 module tests.heap_owner tests/language/heap_owner.ccx
@@ -160,7 +227,7 @@ entry tests.cached_owner
 EOF
 "$ccx" build "$tmp/cache.build" --cache-dir="$tmp/cache" -o "$tmp/cold"
 "$ccx" build "$tmp/cache.build" --cache-dir="$tmp/cache" --stats="$tmp/warm.stats" -o "$tmp/warm"
-grep -Fxq 'reused 5' "$tmp/warm.stats"
+grep -Fxq 'reused 6' "$tmp/warm.stats"
 cmp "$tmp/cold" "$tmp/warm"
 expect_42 "$tmp/warm"
 project "$tmp/cache.build" "$tmp/projected-cache"
@@ -236,6 +303,7 @@ EOF
 cat > "$tmp/abi.build" <<EOF
 target targets/$target.target
 module runtime.managed_heap runtime/managed_heap.ccx
+module runtime.heap_clear runtime/heap_clear_darwin.ccx
 module runtime.heap_abi runtime/heap_abi.ccx
 module runtime.heap_hosted runtime/heap_hosted.ccx
 module tests.managed_abi $tmp/abi.ccx
@@ -256,6 +324,7 @@ expect_42 "$tmp/projected-abi"
 cat > "$tmp/trap.build" <<EOF
 target targets/$target.target
 module runtime.managed_heap runtime/managed_heap.ccx
+module runtime.heap_clear runtime/heap_clear_darwin.ccx
 module runtime.heap_abi runtime/heap_abi.ccx
 module runtime.heap_hosted runtime/heap_hosted.ccx
 module tests.trap $tmp/trap.ccx
@@ -282,6 +351,8 @@ PY
 }
 
 run_trap 'int main(int argc, char **argv) { heap int data[1]; return data[argc]; }'
+run_trap 'int main(int argc, char **argv) { heap int data[1]; foreach (i, item in data) { return data[i + argc]; } return 0; }'
+run_trap 'int main(int argc, char **argv) { int data[1] = {0}; span int view = data; foreach (i, item in view) { return view[i + argc]; } return 0; }'
 run_trap 'int main(int argc, char **argv) { heap char data[-argc]; return 1; }'
 run_trap 'int main(int argc, char **argv) { int a[1] = {0}; span int view = a; return view[argc]; }'
 run_trap 'int main(int argc, char **argv) { int a[1] = {0}; span int view = span_sub(a, argc, 1); return 0; }'

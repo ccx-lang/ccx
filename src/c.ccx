@@ -124,8 +124,14 @@ typedef struct {
     unsigned branch, label, scope;
 } Goto;
 
+typedef struct Foreach {
+    const struct Foreach *outer;
+    Expr source, index, element;
+} Foreach;
+
 typedef struct {
     Loop *loop;
+    const Foreach *iteration;
     Switch *selection;
     int *break_target;
     unsigned break_scope;
@@ -385,7 +391,7 @@ static int type_token(Frontend *c, const types::Parser *p)
         return 1;
     if (boolean == types::BOOL_KEYWORD_NONE &&
         !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) &&
-        !abi::unreachable_keyword(token) && identifier(token)) {
+        !abi::unreachable_keyword(token) && abi::strcmp(token, "foreach") && identifier(token)) {
         types::Parser look = *p;
         char id[types::NAME_SIZE];
         const types::SourceModule *module = read_name(c, &look, id);
@@ -1967,9 +1973,13 @@ static void check_heap_borrow(Frontend *c, Expr owner, source::Location loc)
         return;
     if (c->control.argument_borrows[root - 1])
         abi::fail(loc, "heap owner is still borrowed in this expression", 0);
-    for (unsigned i = root; i < c->local_count; ++i)
-        if (c->locals[i].object.borrow_root == root)
+    for (unsigned i = root; i < c->local_count; ++i) {
+        if (c->locals[i].object.borrow_root == root) {
+            if (!c->locals[i].name[0])
+                abi::fail(loc, "heap owner is borrowed by foreach", 0);
             abi::fail(loc, "heap owner is borrowed by a local span", c->locals[i].name);
+        }
+    }
 }
 
 static types::Value heap_return(Frontend *c, Expr source, CType type, source::Location loc)
@@ -2664,7 +2674,7 @@ static Expr primary(Frontend *c)
                 abi::fail(loc, "typedef name is not an expression", id);
             if (entry->global_index >= 0)
                 return global_expr(c, (unsigned)entry->global_index, loc);
-            if (!imported && kind(c, object.type) == C_RECORD)
+            if (!imported && kind(c, object.type) == C_RECORD && object.lvalue != HEAP_ELEMENT)
                 object.borrow_root = (unsigned)(entry - c->locals) + 1;
             return object;
         }
@@ -2909,15 +2919,22 @@ static void trap_if(Frontend *c, Expr condition, source::Location loc)
     c->enter_block(valid);
 }
 
+/* The caller has already established that position is in this view. */
+static Expr view_element(Frontend *c, CType element, types::Value base, types::Value position,
+                         unsigned root, source::Location loc)
+{
+    unsigned alignment, size = layout(c, element, &alignment, loc);
+    Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", scalar(c, C_ULLONG), position, integer(loc, size), loc);
+    return (Expr){element, pointer_add(c, base, bytes.value, loc), HEAP_ELEMENT, 0, root};
+}
+
 static Expr bounded_element(Frontend *c, CType element, types::Value base, types::Value position,
                             types::Value count, unsigned root, source::Location loc)
 {
     CType wide = scalar(c, C_ULLONG);
-    unsigned alignment, size = layout(c, element, &alignment, loc);
     Expr in_range = compute(c, types::COMPARE, "lt.u", wide, position, count, loc);
     trap_if(c, compute(c, types::COMPARE, "eq", scalar(c, C_INT), in_range.value, integer(loc, 0), loc), loc);
-    Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", wide, position, integer(loc, size), loc);
-    return (Expr){element, pointer_add(c, base, bytes.value, loc), HEAP_ELEMENT, 0, root};
+    return view_element(c, element, base, position, root, loc);
 }
 
 static Expr span_element(Frontend *c, Expr view, Expr index, source::Location loc)
@@ -2978,6 +2995,21 @@ static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source
     return result;
 }
 
+static int current_element(Frontend *c, Expr source, Expr index, Expr *element)
+{
+    if (!source.value.name[0] || !index.value.name[0] || index.lvalue)
+        return 0;
+    for (const Foreach *iteration = c->control.iteration; iteration; iteration = iteration->outer) {
+        if (source.type == iteration->source.type && index.type == iteration->index.type &&
+            !abi::strcmp(source.value.name, iteration->source.value.name) &&
+            !abi::strcmp(index.value.name, iteration->index.value.name)) {
+            *element = iteration->element;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static Expr postfix_tail(Frontend *c, Expr base, const char *start)
 {
     types::Parser *p = c->p;
@@ -3005,6 +3037,8 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
             unprotect_borrow(c, base);
             Expr address;
             abi::expect(p, "]");
+            if (current_element(c, base, index, &base))
+                continue;
             if (kind(c, base.type) == C_SPAN) {
                 base = span_element(c, base, index, loc);
             } else if (kind(c, base.type) == C_ARRAY && base.lvalue == HEAP_ELEMENT) {
@@ -4202,7 +4236,7 @@ static void heap_cleanup(Frontend *c, unsigned scope, source::Location loc)
     unsigned i = c->local_count;
     while (i > scope) {
         const Local *entry = &c->locals[--i];
-        if (managed_object(c, entry->object.type))
+        if (entry->object.lvalue != HEAP_ELEMENT && managed_object(c, entry->object.type))
             managed_fields(c, entry->object, 1, loc);
     }
 }
@@ -4325,7 +4359,7 @@ static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop,
     }
 }
 
-static void loop_body(Frontend *c, Loop *loop, unsigned body, source::Location loc)
+static void loop_body(Frontend *c, Loop *loop, source::Location loc)
 {
     Loop *previous = c->control.loop;
     int *previous_break = c->control.break_target;
@@ -4333,7 +4367,6 @@ static void loop_body(Frontend *c, Loop *loop, unsigned body, source::Location l
     c->control.loop = loop;
     c->control.break_target = &loop->done;
     c->control.break_scope = loop->scope = c->local_count;
-    c->enter_block(body);
     statement(c);
     if (c->block >= 0)
         c->jump(loop->repeat, loc);
@@ -4394,10 +4427,66 @@ static void for_statement(Frontend *c, source::Location loc)
         abi::expect(p, ")");
     }
     c->jump(head, loc);
-    loop_body(c, &loop, body, loc);
+    c->enter_block(body);
+    loop_body(c, &loop, loc);
     finish_loop(c, &loop);
     if (c->block >= 0 && c->control.heap_scope != heap_scope)
         heap_cleanup(c, scope, loc);
+    c->control.heap_scope = heap_scope;
+    c->local_count = scope;
+}
+
+static void foreach_statement(Frontend *c, source::Location loc)
+{
+    types::Parser *p = c->p;
+    char first[types::NAME_SIZE], second[types::NAME_SIZE];
+    unsigned scope = c->local_count, heap_scope = c->control.heap_scope;
+    abi::expect(p, "(");
+    source::Location first_loc = p->loc;
+    abi::module_identifier(p, first);
+    int indexed = abi::take(p, ",");
+    source::Location item_loc = indexed ? p->loc : first_loc;
+    if (indexed)
+        abi::module_identifier(p, second);
+    abi::expect(p, "in");
+    source::Location range_start = p->loc;
+    Expr source = expression(c);
+    source::Location range_end = p->previous_end;
+    abi::expect(p, ")");
+    CKind tag = kind(c, source.type);
+    if (tag != C_SPAN && tag != C_HEAP && tag != C_SHARED_HEAP)
+        abi::fail(range_start, "foreach requires a span or a strong heap owner", 0);
+
+    c->module->managed_host_view = 1;
+    CType element_type = c->types[source.type].ref;
+    Expr view = span_bind(c, intern(c, C_SPAN, element_type, 0), source, range_start);
+    /* Keep the borrow live and prevent control transfers from skipping its initialization. */
+    managed_local(c, "", view, scope, loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    types::Value count = load(c, span_field(c, view, 1, loc), loc);
+    unsigned head = c->new_block(loc), body = c->new_block(loc);
+    Loop loop = {c->new_block(loc), -1, 0, 0};
+    CType wide = scalar(c, C_ULLONG);
+
+    jump_value(c, head, integer(loc, 0), loc);
+    Expr index = merge(c, head, wide, loc);
+    Expr in_range = compute(c, types::COMPARE, "lt.u", wide, index.value, count, loc);
+    conditional_loop(c, in_range, body, &loop, loc, range_start, range_end);
+    c->enter_block(loop.repeat);
+    Expr next = compute(c, types::BINARY, "add.wrap.i64", wide, index.value, integer(loc, 1), loc);
+    jump_value(c, head, next.value, loc);
+
+    c->enter_block(body);
+    Expr element = view_element(c, element_type, base, index.value, view.borrow_root, item_loc);
+    Foreach iteration = {c->control.iteration, source, index, element};
+    if (indexed) {
+        local(c, first, index, 0, scope, first_loc);
+        c->control.iteration = &iteration;
+    }
+    local(c, indexed ? second : first, element, 0, scope, item_loc);
+    loop_body(c, &loop, loc);
+    c->control.iteration = iteration.outer;
+    finish_loop(c, &loop);
     c->control.heap_scope = heap_scope;
     c->local_count = scope;
 }
@@ -4804,6 +4893,8 @@ static void statement_body(Frontend *c)
         }
     } else if (abi::take(p, "for")) {
         for_statement(c, loc);
+    } else if (abi::take(p, "foreach")) {
+        foreach_statement(c, loc);
     } else if (abi::take(p, "while")) {
         Expr test;
         Loop loop = {c->new_block(loc), -1, 0, 0};
@@ -4816,14 +4907,16 @@ static void statement_body(Frontend *c)
         source::Location condition_end = p->previous_end;
         abi::expect(p, ")");
         conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
-        loop_body(c, &loop, body, loc);
+        c->enter_block(body);
+        loop_body(c, &loop, loc);
         finish_loop(c, &loop);
     } else if (abi::take(p, "do")) {
         Loop loop = {c->new_block(loc), -1, 0, 0};
         unsigned body = c->new_block(loc);
         Expr test;
         c->jump(body, loc);
-        loop_body(c, &loop, body, loc);
+        c->enter_block(body);
+        loop_body(c, &loop, loc);
         c->enter_block(loop.repeat);
         abi::expect(p, "while");
         abi::expect(p, "(");

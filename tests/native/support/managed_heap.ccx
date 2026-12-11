@@ -63,6 +63,25 @@ static Handle allocate(Table *table)
 }
 
 #test
+void clears_exactly_the_requested_payload(void)
+{
+    Table table = {0};
+    setup(&table);
+    for (Size bytes = 1; bytes <= 2 * sizeof(Size) + 1; ++bytes) {
+        Handle handle;
+        assert(heap::allocate(&table, bytes, 1, 0, &handle) == heap::ALLOCATED);
+        unsigned char *payload = heap::at(&table, handle, 0);
+        assert(payload);
+        for (Size i = 0; i < bytes; ++i)
+            assert(payload[i] == 0);
+        if (bytes % sizeof(Size))
+            assert(payload[bytes] == (unsigned char)~0u);
+        assert(heap::release_unique(&table, &handle));
+    }
+    assert(heap::dispose(&table) && !live_blocks);
+}
+
+#test
 void recycled_slots_reject_old_generations(void)
 {
     Table table = {0};

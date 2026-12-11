@@ -1,5 +1,7 @@
 module runtime.managed_heap;
 
+import runtime.heap_clear as memory;
+
 export typedef unsigned long long Handle;
 export typedef unsigned long long Size;
 export typedef void *(*Resize)(void *memory, Size bytes);
@@ -70,7 +72,7 @@ static struct Slot *lookup(const struct Table *table, Handle handle)
 static Result allocate_storage(struct Table *table, Size count, Size stride, Drop drop,
                                Handle *out, int clear)
 {
-    unsigned char *payload;
+    void *payload;
     unsigned id, generation;
     struct Slot *slot;
     Size size;
@@ -88,8 +90,7 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
     if (!payload)
         return NO_MEMORY;
     if (clear)
-        for (Size i = 0; i < size; ++i)
-            payload[i] = 0;
+        memory::zero(payload, size);
 
     if (table->free_head) {
         id = table->free_head;

@@ -251,3 +251,70 @@ void drops_managed_heap_elements_recursively(void)
     }
     assert(!first && !second && !child);
 }
+
+#test
+void foreach_borrows_heap_and_span_elements(void)
+{
+    heap struct Pair items[3] = {{1, 8}, {2, 9}, {3, 10}};
+    foreach (i, item in items) {
+        assert(item.first == i + 1);
+        item.first *= 2;
+        items[i].second += item.first;
+    }
+    span struct Pair view = items;
+    unsigned start = 1;
+    int result = 0;
+    foreach (i, item in span_sub(view, start++, 2)) {
+        assert(item.first == (i + 2) * 2);
+        result += item.second;
+    }
+    assert(start == 2 && result == 29 && items[0].second == 10);
+    heap int empty[0];
+    foreach (item in empty)
+        result += item;
+    assert(result == 29);
+}
+
+static int sum_nested_foreach(span const int values)
+{
+    int total = 0;
+    foreach (i, outer in values) {
+        foreach (inner in values) {
+            if (inner < outer)
+                continue;
+            total += values[i] * inner;
+            if (total == 33)
+                return total;
+        }
+    }
+    return total;
+}
+
+#test
+void foreach_cleans_each_iteration_without_releasing_elements(void)
+{
+    int input[3] = {1, 3, 5};
+    assert(sum_nested_foreach(input) == 33);
+    shared heap struct Node nodes[2];
+    nodes[0].data = owner::create(1);
+    nodes[1].data = owner::create(2);
+    weak heap int observer;
+    foreach (i, node in nodes) {
+        shared heap int temporary[1];
+        observer = temporary;
+        node.numbers[0] = node.data[0];
+        if (!i)
+            continue;
+        break;
+    }
+    assert(!observer && nodes[0].data && nodes[1].data);
+    assert(nodes[0].numbers[0] == 42 && nodes[1].numbers[0] == 42);
+    foreach (node in nodes) {
+        shared heap int temporary[1];
+        observer = temporary;
+        node.numbers[1] = 1;
+        goto done;
+    }
+done:
+    assert(!observer && nodes[0].numbers[1] == 1 && !nodes[1].numbers[1]);
+}

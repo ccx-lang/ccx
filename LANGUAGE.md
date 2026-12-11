@@ -277,6 +277,10 @@ qemu-riscv64 build/counter
 
 `span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](MEMORY_PRIMITIVES_DESIGN.md)
 
+`foreach (item in items)` 从前向后遍历 `span` 或强堆所有者。范围表达式进入循环时求值一次，空范围跳过循环体。`item` 借用当前元素，作用域限于本轮，写入可修改的元素会更新原存储。`foreach (i, item in items)` 同时绑定从零开始的只读 `unsigned long long` 下标。迭代期间必须保持源对象存活。
+
+被遍历的局部变量可以用本轮绑定的下标直接访问。例如在 `foreach (i, item in items)` 内，`items[i]` 和 `item` 共用已经验证的元素地址。`items[i + 1]`、`other[i]` 等访问沿用各自的下标检查。`foreach` 是保留关键字，`in` 在循环头连接绑定和范围表达式。
+
 WebAssembly 当前可在函数内用 `span` 借用普通数组。传递 `span` 形参需要聚合参数支持，堆运行时需要通过函数指针调用分配器和清理函数，这些用法受当前 WebAssembly 后端能力限制。
 
 ## 表达式与语句
@@ -304,7 +308,7 @@ WebAssembly 当前可在函数内用 `span` 借用普通数组。传递 `span` �
 
 解析器限制递归嵌套的深度，超出上限时报告所在的文件、行和列。单个完整表达式（含初始化器）的嵌套深度上限为 256。进入下列语法成分时深度各加一：赋值表达式（包括每个实参，以及括号和下标中的表达式），一元表达式（包括一元运算符、类型转换和 `sizeof` 的操作数），`?:` 的第三个操作数，优先级更高的二元运算右操作数，以及每层初始化花括号。例如，`return` 语句中的括号或函数调用最多嵌套 127 层，连续的一元运算符最多 254 个。函数体内语句的嵌套深度同样以 256 为上限。函数体最外层的花括号不计入，代码块、选择、循环、带标号的语句以及其中的语句各计一层。整型常量表达式中的括号、一元运算、类型转换和 `?:` 的分支另以 64 层为上限。
 
-支持代码块、空语句、表达式语句、`return`、`if/else`、`for`、`while`、`do/while`、`switch/case/default`、`break`、`continue` 和函数内标签与 `goto`。`for` 可在首项声明局部变量。`switch` 的控制表达式为整数，`case` 需要常量表达式，未退出时按源码顺序贯穿。`break` 退出最近的循环或 `switch`，`continue` 转到最近的循环的下一次迭代。
+支持代码块、空语句、表达式语句、`return`、`if/else`、`for`、`foreach`、`while`、`do/while`、`switch/case/default`、`break`、`continue` 和函数内标签与 `goto`。`for` 可在首项声明局部变量。`switch` 的控制表达式为整数，`case` 需要常量表达式，未退出时按源码顺序贯穿。`break` 退出最近的循环或 `switch`，`continue` 转到最近的循环的下一次迭代。`goto` 或 `case` 跳入 `foreach` 循环体会报错。
 
 ```ebnf
 compound-statement = "{" { block-item } "}" ;
@@ -314,6 +318,7 @@ statement          = compound-statement | [ expression ] ";"
                    | "while" "(" expression ")" statement
                    | "do" statement "while" "(" expression ")" ";"
                    | "for" "(" for-init [ expression ] ";" [ expression ] ")" statement
+                   | "foreach" "(" [ identifier "," ] identifier "in" expression ")" statement
                    | "switch" "(" expression ")" statement
                    | ( identifier | "case" constant-expression | "default" ) ":" statement
                    | "return" [ expression ] ";" | "goto" identifier ";"
