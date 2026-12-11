@@ -1826,11 +1826,15 @@ case "$(uname -s):$(uname -m)" in
     Linux:x86_64) heap_host_target=x86-64-linux-lp64 ;;
     *) heap_host_target= ;;
 esac
+if [ -n "$heap_host_target" ]; then
+    sh tests/language/managed_heap_frontend.sh "$ccx" "$heap_host_target"
+fi
 if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
     "$ccx" build tests/language/managed_heap_allocator.build \
         --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
     "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
     runner= run_target "$tmp/managed_heap_host"
+    CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_abi.sh "$ccx" "$heap_host_target"
 fi
 
 run_source_trap()

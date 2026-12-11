@@ -1,0 +1,155 @@
+#!/bin/sh
+set -eu
+
+ccx=$1
+target=$2
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+reject()
+{
+    printf 'module tests.invalid;\n%s\n' "$3" > "$tmp/invalid.ccx"
+    if "$ccx" --target="$target" --emit=ir "$tmp/invalid.ccx" -o "$tmp/invalid.ir" 2>"$tmp/error"; then
+        printf 'expected rejection: %s\n' "$3" >&2
+        exit 1
+    fi
+    if ! grep -Fxq "$tmp/invalid.ccx:$1: $2" "$tmp/error"; then
+        printf 'expected diagnostic at %s: %s\n' "$1" "$2" >&2
+        cat "$tmp/error" >&2
+        exit 1
+    fi
+    test ! -e "$tmp/invalid.ir"
+}
+
+reject 2:27 'heap allocation size is out of range' \
+    'int main(void) { heap int data[-1]; return 0; }'
+reject 2:43 'expected integer constant expression: n' \
+    'int main(void) { int n = 2; heap int data[n] = {1}; return 0; }'
+reject 2:27 'heap allocation initializer requires a positive bound' \
+    'int main(void) { heap int data[0] = {0}; return 0; }'
+reject 2:44 'too many array initializers' \
+    'int main(void) { heap int data[2] = {1, 2, 3}; return 0; }'
+reject 2:37 'heap allocation initializer requires braces' \
+    'int main(void) { heap int data[2] = 42; return 0; }'
+reject 2:56 'assignment requires a modifiable lvalue' \
+    'int main(void) { heap const int data[2] = {1}; data[0] = 2; return 0; }'
+reject 2:18 'unknown C identifier: shared' \
+    'int main(void) { shared heap int data[2] = {1}; return 0; }'
+reject 2:47 'negative heap subscript' \
+    'int main(void) { heap int data[2]; return data[-1]; }'
+reject 2:47 'heap subscript is out of bounds' \
+    'int main(void) { heap int data[2]; return data[2]; }'
+reject 2:75 'heap subscript is out of bounds' \
+    'int main(void) { heap int data[2] = {1}; heap int copy = data; return copy[2]; }'
+reject 2:75 'heap subscript is out of bounds' \
+    'int main(void) { heap int data[2]; heap int copy; copy = data; return copy[2]; }'
+reject 2:70 'span subscript is out of bounds' \
+    'int main(void) { int data[2] = {0}; span int view = data; return view[2]; }'
+reject 2:54 'span subrange is out of bounds' \
+    'int main(void) { int data[2] = {0}; return span_size(span_sub(data, 3, 0)); }'
+reject 2:54 'span subrange is out of bounds' \
+    'int main(void) { int data[2] = {0}; return span_size(span_sub(data, 1, 2)); }'
+reject 2:44 'negative span subrange bound' \
+    'int read(span int data) { return span_size(span_sub(data, 0, -1)); }'
+reject 2:51 'heap assignment requires a compatible element type' \
+    'int main(void) { heap const int data[2]; heap int copy = data; return 0; }'
+reject 2:53 'weak heap requires a named owner' \
+    'heap int make(void); int main(void) { weak heap int data = make(); return 0; }'
+reject 2:32 'weak heap cannot allocate storage' \
+    'int main(void) { weak heap int data[2]; return 0; }'
+reject 2:49 'weak heap must be promoted before accessing elements' \
+    'int main(void) { weak heap int data; return data[0]; }'
+reject 2:45 'cannot take the address of a managed object or element' \
+    'int main(void) { heap int data[1]; int *p = &data[0]; return *p; }'
+reject 2:1 'reserved heap runtime symbol: __ccx_heap_data' \
+    'extern "C" void *__ccx_heap_data(unsigned long long handle);'
+reject 2:1 'reserved heap runtime symbol: __ccx_heap_at' \
+    'extern "C" void *__ccx_heap_at(unsigned long long handle, unsigned long long index);'
+reject 2:18 'goto skips managed initialization: next' \
+    'int main(void) { goto next; heap int data[1]; next: return 0; }'
+reject 2:49 'switch label skips managed initialization' \
+    'int main(void) { switch (1) { heap int data[1]; case 1: return 1; } return 0; }'
+reject 2:84 'heap owner is borrowed by a local span: view' \
+    'heap int make(void); int main(void) { heap int data[1]; span int view = data; data = make(); return 0; }'
+reject 2:28 'span element types or qualifiers do not match' \
+    'int main(void) { span char view = "ccx"; return 0; }'
+reject 2:1 'span parameter is not part of the C ABI' \
+    'extern "C" int native(span int view);'
+reject 2:80 'managed structure requires a matching owning return value' \
+    'struct Owner { heap int data; }; int main(void) { struct Owner x; struct Owner y = x; return 0; }'
+reject 2:42 'managed owners cannot be parameters' \
+    'struct Owner { heap int data; }; int use(struct Owner owner);'
+reject 2:53 'arrays of managed structures require heap storage' \
+    'struct Owner { heap int data; }; struct Owner owners[2];'
+reject 2:15 'union cannot contain a managed field: data' \
+    'union Owner { heap int data; int ordinary; };'
+reject 2:80 'cannot take the address of a managed object or element' \
+    'struct Owner { heap int data; }; int main(void) { struct Owner x; return (bool)&x; }'
+reject 2:73 'raw pointer to a managed structure is not allowed: ccx.module.tests.invalid.Owner' \
+    'struct Owner; typedef struct Owner *Raw; struct Owner { heap int data; };'
+reject 2:51 'goto skips managed initialization: next' \
+    'struct Owner { heap int data; }; int main(void) { goto next; struct Owner x; next: return 0; }'
+reject 2:5 'keyword cannot be used as an identifier: foreach' \
+    'int foreach;'
+reject 2:48 'foreach requires a span or a strong heap owner' \
+    'int main(void) { int data[1]; foreach (item in data) {} return 0; }'
+reject 2:55 'foreach requires a span or a strong heap owner' \
+    'int main(void) { weak heap int data; foreach (item in data) {} return 0; }'
+reject 2:66 'assignment requires a modifiable lvalue' \
+    'int main(void) { heap int data[1]; foreach (i, item in data) { i = 0; } return 0; }'
+reject 2:72 'assignment requires a modifiable lvalue' \
+    'int main(void) { heap const int data[1]; foreach (item in data) { item = 1; } return 0; }'
+reject 2:70 'cannot take the address of a managed object or element' \
+    'int main(void) { heap int data[1]; foreach (item in data) { int *p = &item; } return 0; }'
+reject 2:63 'heap owner is borrowed by foreach' \
+    'heap int f(void) { heap int data[1]; foreach (item in data) { return data; } return data; }'
+reject 2:53 'goto skips managed initialization: inside' \
+    'int main(void) { int data[1]; span int view = data; goto inside; foreach (item in view) { inside: return item; } return 0; }'
+reject 2:91 'switch label skips managed initialization' \
+    'int main(void) { int data[1]; span int view = data; switch (1) { foreach (item in view) { case 1: return item; } } return 0; }'
+
+cat > "$tmp/foreach-ir.ccx" <<'EOF'
+module tests.foreach_ir;
+export int sum_current(void)
+{
+    heap int items[2];
+    int sum = 0;
+    foreach (i, item in items) {
+        item = 21;
+        sum += items[i];
+    }
+    return sum;
+}
+export int sum_checked(int offset)
+{
+    heap int items[2];
+    heap int other[2];
+    int sum = 0;
+    foreach (i, item in items)
+        sum += items[i + offset] + other[i];
+    return sum;
+}
+export int sum_span(span const int view)
+{
+    int sum = 0;
+    foreach (i, item in view)
+        sum += view[i] + item;
+    return sum;
+}
+EOF
+"$ccx" --target="$target" --emit=ir -O1 "$tmp/foreach-ir.ccx" -o "$tmp/foreach-ir.ir"
+sed -n '/@ccx.module.tests.foreach_ir.sum_current(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-current.ir"
+grep -Fq 'call i64 @__ccx_heap_length' "$tmp/foreach-current.ir"
+test "$(grep -Fc 'call ptr @__ccx_heap_data' "$tmp/foreach-current.ir")" -eq 1
+if grep -Fq 'call ptr @__ccx_heap_at' "$tmp/foreach-current.ir"; then
+    printf 'current foreach element must reuse its checked address\n' >&2
+    exit 1
+fi
+sed -n '/@ccx.module.tests.foreach_ir.sum_checked(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-checked.ir"
+test "$(grep -Fc 'call ptr @__ccx_heap_at' "$tmp/foreach-checked.ir")" -eq 2
+sed -n '/@ccx.module.tests.foreach_ir.sum_span(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-span.ir"
+test "$(grep -Fc 'cmp lt.u i64' "$tmp/foreach-span.ir")" -eq 1
+if grep -Fq 'unreachable' "$tmp/foreach-span.ir"; then
+    printf 'current foreach span element must reuse its loop check\n' >&2
+    exit 1
+fi
