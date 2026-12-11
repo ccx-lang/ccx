@@ -159,10 +159,10 @@ static struct Slot *lookup(const struct Table *table, Handle handle)
     struct Slot *slot;
 
     if (!id || id > table->used)
-        return 0;
+        return nullptr;
     slot = &table->slots[id - 1];
     if (!slot->payload || slot->generation != (unsigned)(handle >> 32))
-        return 0;
+        return nullptr;
     return slot;
 }
 
@@ -185,7 +185,7 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
             if (table->used == table->capacity && !grow(table))
                 return NO_MEMORY;
             struct Slot *retired = &table->slots[table->used++];
-            retired->payload = 0;
+            retired->payload = nullptr;
             retired->generation = 0;
         }
         if (table->used == table->capacity && !grow(table))
@@ -193,7 +193,7 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
     }
 
     size = count * stride;
-    payload = table->resize(0, size);
+    payload = table->resize(nullptr, size);
     if (!payload)
         return NO_MEMORY;
     if (clear)
@@ -215,7 +215,7 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
     slot->payload = payload;
     slot->count = count;
     slot->extent.stride = stride;
-    slot->field_drop = fields != 0;
+    slot->field_drop = fields != nullptr;
     if (fields)
         slot->cleanup.fields = fields;
     else
@@ -231,13 +231,13 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
 
 export Result allocate(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
 {
-    return allocate_storage(table, count, stride, drop, 0, out, 1);
+    return allocate_storage(table, count, stride, drop, nullptr, out, 1);
 }
 
 /* The compiler finishes initializing the payload before binding the owner. */
 export Result allocate_for_init(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
 {
-    return allocate_storage(table, count, stride, drop, 0, out, 0);
+    return allocate_storage(table, count, stride, drop, nullptr, out, 0);
 }
 
 /* The static descriptor starts with the stride and lists owning field offsets
@@ -245,7 +245,7 @@ export Result allocate_for_init(struct Table *table, Size count, Size stride, Dr
 export Result allocate_fields(struct Table *table, Size count, unsigned stride,
                               const unsigned *fields, Handle *out, int clear)
 {
-    return allocate_storage(table, count, stride, 0, fields, out, clear);
+    return allocate_storage(table, count, stride, nullptr, fields, out, clear);
 }
 
 /* The compiler uses at() only while it holds or borrows an owning reference. */
@@ -254,7 +254,7 @@ export void *at(const struct Table *table, Handle handle, Size index)
     struct Slot *slot = lookup(table, handle);
 
     if (!slot || index >= slot->count)
-        return 0;
+        return nullptr;
     return (unsigned char *)slot->payload + index * slot->extent.stride;
 }
 
@@ -266,7 +266,7 @@ export Size length(const struct Table *table, Handle handle)
 
 export int alive(const struct Table *table, Handle handle)
 {
-    return lookup(table, handle) != 0;
+    return lookup(table, handle) != nullptr;
 }
 
 static int reserve_history(struct Table *table)
@@ -323,7 +323,7 @@ static void shrink_tail(struct Table *table)
         return;
 
     int truncate = capacity < table->used;
-    int had_history = table->history != 0;
+    int had_history = table->history != nullptr;
     if (truncate) {
         if (!reserve_history(table))
             return;
@@ -334,7 +334,7 @@ static void shrink_tail(struct Table *table)
     if (!slots) {
         if (truncate && !had_history) {
             table->resize(table->history, 0);
-            table->history = 0;
+            table->history = nullptr;
             table->history_used = 0;
         }
         return;
@@ -383,14 +383,14 @@ static void destroy(struct Table *table, unsigned id, struct Slot *slot)
     Drop drop = slot->cleanup.callback;
 
     /* Drop may release other objects or grow the table. Invalidate first and reacquire by ID. */
-    slot->payload = 0;
+    slot->payload = nullptr;
     if (drop) {
         ++table->drop_depth;
         drop(payload, slot->count);
         --table->drop_depth;
         slot = &table->slots[id - 1];
     }
-    finish_destroy(table, id, slot, payload, drop != 0);
+    finish_destroy(table, id, slot, payload, drop != nullptr);
 }
 
 static int take_owner(struct Slot *slot, Handle *owner)
@@ -402,7 +402,7 @@ static int take_owner(struct Slot *slot, Handle *owner)
 static void begin_field_drop(struct Slot *slot, unsigned parent)
 {
     slot->extent.pending_payload = slot->payload;
-    slot->payload = 0;
+    slot->payload = nullptr;
     slot->strong = parent;
 }
 
@@ -434,7 +434,7 @@ static void destroy_fields(struct Table *table, unsigned id, struct Slot *slot)
                 unsigned child_id = (unsigned)handle;
                 if (!child->field_drop && !child->cleanup.callback) {
                     void *payload = child->payload;
-                    child->payload = 0;
+                    child->payload = nullptr;
                     finish_destroy(table, child_id, child, payload, 0);
                     continue;
                 }

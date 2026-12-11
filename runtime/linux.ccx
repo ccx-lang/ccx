@@ -120,7 +120,7 @@ extern "C" void fail(Location loc, const char *message, const char *detail)
 static void release(Allocation *allocation)
 {
     if (syscall3(linux::SYS_MUNMAP, (long)allocation, (long)(sizeof *allocation + allocation->size), 0) < 0)
-        fail((Location){0}, "cannot release memory", 0);
+        fail((Location){0}, "cannot release memory", nullptr);
 }
 
 extern "C" int host_has_fast_memcpy(void)
@@ -130,22 +130,22 @@ extern "C" int host_has_fast_memcpy(void)
 
 extern "C" void *host_resize(void *old, size_t size)
 {
-    Allocation *previous = old ? (Allocation *)old - 1 : 0;
+    Allocation *previous = old ? (Allocation *)old - 1 : nullptr;
     Allocation *next;
     long mapping;
     if (!size) {
         if (previous)
             release(previous);
-        return 0;
+        return nullptr;
     }
     if (previous && previous->size == size)
         return old;
     if (size > 18446744073709551615UL - sizeof *next)
-        fail((Location){0}, "out of memory", 0);
+        fail((Location){0}, "out of memory", nullptr);
     mapping = __ccx_syscall6(0, (long)(size + sizeof *next), PROT_READ_WRITE,
                              MAP_PRIVATE_ANONYMOUS, -1, 0, linux::SYS_MMAP);
     if (mapping < 0 && mapping >= -4095)
-        fail((Location){0}, "out of memory", 0);
+        fail((Location){0}, "out of memory", nullptr);
     next = (Allocation *)mapping;
     next->size = size;
     if (previous) {
@@ -174,17 +174,17 @@ static unsigned char *read_binary(const char *path, size_t *size, size_t limit, 
     unsigned char *data;
     size_t offset = 0;
     if ((optional == READ_CACHE && fd < 0) || (optional && (fd == -ERROR_NOT_FOUND || fd == -ERROR_NOT_DIRECTORY)))
-        return 0;
+        return nullptr;
     if (fd < 0)
-        fail(loc, "cannot open input", 0);
+        fail(loc, "cannot open input", nullptr);
     length = syscall3(linux::SYS_LSEEK, fd, 0, SEEK_END);
     if (length < 0 || (size_t)length > limit || syscall3(linux::SYS_LSEEK, fd, 0, SEEK_START) < 0) {
         syscall3(linux::SYS_CLOSE, fd, 0, 0);
         if (optional == READ_CACHE)
-            return 0;
-        fail(loc, "cannot read input size or file exceeds input limit", 0);
+            return nullptr;
+        fail(loc, "cannot read input size or file exceeds input limit", nullptr);
     }
-    data = host_resize(0, (size_t)length + 1);
+    data = host_resize(nullptr, (size_t)length + 1);
     while (offset < (size_t)length) {
         long amount = syscall3(linux::SYS_READ, fd, (long)(data + offset), length - (long)offset);
         if (amount == -ERROR_INTERRUPTED)
@@ -193,16 +193,16 @@ static unsigned char *read_binary(const char *path, size_t *size, size_t limit, 
             syscall3(linux::SYS_CLOSE, fd, 0, 0);
             host_resize(data, 0);
             if (optional == READ_CACHE)
-                return 0;
-            fail(loc, "cannot read input", 0);
+                return nullptr;
+            fail(loc, "cannot read input", nullptr);
         }
         offset += (size_t)amount;
     }
     if (syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0) {
         host_resize(data, 0);
         if (optional == READ_CACHE)
-            return 0;
-        fail(loc, "cannot read input", 0);
+            return nullptr;
+        fail(loc, "cannot read input", nullptr);
     }
     data[length] = 0;
     *size = (size_t)length;
@@ -224,7 +224,7 @@ static char *read_text(const char *path, int optional)
     size_t size;
     unsigned char *data = read_binary(path, &size, MAX_INPUT_SIZE, optional);
     if (data && memchr(data, 0, size))
-        fail((Location){path, 0, 0}, "NUL in text input", 0);
+        fail((Location){path, 0, 0}, "NUL in text input", nullptr);
     return (char *)data;
 }
 
@@ -265,7 +265,7 @@ static long create_temporary(char *temporary, size_t length, long mode)
 static int replace_file(const char *path, const void *bytes, size_t size, int kind)
 {
     size_t length = strlen(path);
-    char *temporary = host_resize(0, length + sizeof temporary_suffix);
+    char *temporary = host_resize(nullptr, length + sizeof temporary_suffix);
     int result = REPLACED;
     long fd;
     memcpy(temporary, path, length);
@@ -298,18 +298,18 @@ extern "C" void host_write(const char *path, const void *bytes, size_t size, int
         /* Device paths such as /dev/null cannot be replaced by rename. */
         long fd = open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, 0666);
         if (fd < 0)
-            fail(loc, "cannot open output", 0);
+            fail(loc, "cannot open output", nullptr);
         if (!write_all(fd, bytes, size) || syscall3(linux::SYS_CLOSE, fd, 0, 0) < 0)
-            fail(loc, "cannot write output", 0);
+            fail(loc, "cannot write output", nullptr);
         return;
     }
     result = replace_file(path, bytes, size, executable ? OUTPUT_EXECUTABLE : OUTPUT_PLAIN);
     if (result == CANNOT_OPEN)
-        fail(loc, "cannot open output", 0);
+        fail(loc, "cannot open output", nullptr);
     if (result == CANNOT_SET_MODE)
-        fail(loc, "cannot set executable permissions", 0);
+        fail(loc, "cannot set executable permissions", nullptr);
     if (result != REPLACED)
-        fail(loc, "cannot write output", 0);
+        fail(loc, "cannot write output", nullptr);
 }
 
 extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
@@ -343,7 +343,7 @@ static long make_directory(const char *path, long mode)
 extern "C" void host_cache_directory(const char *path)
 {
     size_t length = strlen(path), i;
-    char *probe = host_resize(0, length + sizeof "/.");
+    char *probe = host_resize(nullptr, length + sizeof "/.");
     memcpy(probe, path, length + 1);
     for (i = 1; i + 1 < length; ++i)
         if (probe[i] == '/' && probe[i - 1] != '/') {
@@ -354,7 +354,7 @@ extern "C" void host_cache_directory(const char *path)
     make_directory(probe, 0700);
     memcpy(probe + length, "/.", sizeof "/.");
     if (make_directory(probe, 0700) != -ERROR_EXISTS)
-        fail((Location){path, 0, 0}, "cannot create directory", 0);
+        fail((Location){path, 0, 0}, "cannot create directory", nullptr);
     host_resize(probe, 0);
 }
 

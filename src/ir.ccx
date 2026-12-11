@@ -81,7 +81,7 @@ static types::Type parameter_type(types::Parser *p, types::Byval *byval)
     byval->alignment = abi::bounded(p, 8);
     abi::expect(p, ")");
     if (!abi::valid_byval(*byval))
-        abi::fail(loc, "invalid byval size or alignment", 0);
+        abi::fail(loc, "invalid byval size or alignment", nullptr);
     return types::PTR;
 }
 
@@ -101,7 +101,7 @@ static types::Type argument_type(types::Parser *p, types::Byval *byval, types::A
 extern "C" void ir_reserve_definitions(types::Function *f, unsigned count, source::Location loc)
 {
     if (count > types::MAX_VALUES)
-        abi::fail(loc, "too many SSA definitions", 0);
+        abi::fail(loc, "too many SSA definitions", nullptr);
     if (count > f->def_capacity) {
         unsigned capacity = f->def_capacity ? f->def_capacity * 2 : 8;
         if (capacity < count)
@@ -145,13 +145,13 @@ static unsigned params(types::Parser *p, types::Function *f, int block)
         types::Byval byval = {0};
         types::ArgumentType narrow = types::ARG_DEFAULT;
         if (count == types::MAX_ARGS)
-            abi::fail(loc, "too many parameters", 0);
+            abi::fail(loc, "too many parameters", nullptr);
         abi::expect(p, "%");
         abi::name(p, id);
         abi::expect(p, ":");
         t = block < 0 ? argument_type(p, &byval, &narrow) : parameter_type(p, &byval);
         if (block >= 0 && byval.size)
-            abi::fail(loc, "byval is only permitted on function parameters", 0);
+            abi::fail(loc, "byval is only permitted on function parameters", nullptr);
         index = abi::ir_define(f, loc, id, t, block, -1);
         f->def[index].byval = byval;
         f->def[index].narrow = narrow;
@@ -177,7 +177,7 @@ static unsigned args(types::Parser *p, types::Value out[types::MAX_ARGS])
         return 0;
     do {
         if (count == types::MAX_ARGS)
-            abi::fail(p->loc, "too many arguments", 0);
+            abi::fail(p->loc, "too many arguments", nullptr);
         value(p, &out[count++]);
     } while (abi::take(p, ","));
     abi::expect(p, ")");
@@ -231,7 +231,7 @@ static void memory_alignment(types::Parser *p, types::Operation *op)
     abi::expect(p, "align");
     op->alignment = abi::bounded(p, 4096);
     if (!op->alignment || (op->alignment & (op->alignment - 1)))
-        abi::fail(op->loc, "invalid memory access alignment", 0);
+        abi::fail(op->loc, "invalid memory access alignment", nullptr);
 }
 
 static void operands(types::Parser *p, types::Operation *op)
@@ -263,7 +263,7 @@ static void parse_call(types::Parser *p, types::Operation *op)
             do {
                 unsigned i = op->argc;
                 if (i == types::MAX_ARGS)
-                    abi::fail(p->loc, "too many indirect call arguments", 0);
+                    abi::fail(p->loc, "too many indirect call arguments", nullptr);
                 op->arg_types[i] = argument_type(p, &op->arg_byval[i], &op->arg_narrow[i]);
                 value(p, &op->args[i]);
                 op->argc++;
@@ -375,7 +375,7 @@ static types::Kind operation(types::Parser *p, types::Function *f, int block)
             op->kind = types::CAST;
             op->type = type(p);
             if (op->type != (extending ? types::I64 : types::I32))
-                abi::fail(op->loc, "invalid integer conversion destination", 0);
+                abi::fail(op->loc, "invalid integer conversion destination", nullptr);
             value(p, &op->args[0]);
         } else {
             types::size_t length;
@@ -402,7 +402,7 @@ static void function(types::Parser *p, types::Module *m, int declared, int inter
 {
     types::Function *f;
     if (m->count == types::MAX_FUNCS)
-        abi::fail(p->loc, "too many functions", 0);
+        abi::fail(p->loc, "too many functions", nullptr);
     f = &m->functions[m->count];
     f->loc = p->loc;
     abi::expect(p, "@");
@@ -473,7 +473,7 @@ extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const
     types::DataRelocation *reloc;
     unsigned index = m->relocation_count;
     if (index == types::MAX_DATA_RELOCS)
-        abi::fail(loc, "too many IR data relocations", 0);
+        abi::fail(loc, "too many IR data relocations", nullptr);
     if (index == m->relocation_capacity) {
         m->relocation_capacity = index ? index * 2 : 8;
         m->relocations = abi::host_resize(m->relocations, m->relocation_capacity * sizeof *m->relocations);
@@ -549,7 +549,7 @@ static void invalid_ir(const char *pass, source::Location loc,
     if (pass) {
         const char prefix[] = "invalid IR after ";
         const char separator[] = ": ";
-        char *context = abi::host_resize(0, sizeof prefix + sizeof separator +
+        char *context = abi::host_resize(nullptr, sizeof prefix + sizeof separator +
                                             abi::strlen(pass) + abi::strlen(message));
         abi::strcpy(context, prefix);
         abi::strcat(context, pass);
@@ -562,7 +562,7 @@ static void invalid_ir(const char *pass, source::Location loc,
 
 static void dominance(const types::Function *f, BlockSet *dom, const char *pass)
 {
-    BlockSet *pred = abi::host_resize(0, f->blocks * sizeof *pred);
+    BlockSet *pred = abi::host_resize(nullptr, f->blocks * sizeof *pred);
     BlockSet reachable;
     unsigned b, i, e, w;
     int changed;
@@ -611,12 +611,12 @@ static void check_value(const types::Function *f, const BlockSet *dom, unsigned 
     int index;
     const types::Definition *d;
     if (expected == types::VOID)
-        invalid_ir(pass, v->loc, "void is not an operand type", 0);
+        invalid_ir(pass, v->loc, "void is not an operand type", nullptr);
     if (!v->name[0]) {
         if (expected == types::I32 && (v->integer < (-2147483647 - 1) || v->integer > 2147483647))
-            invalid_ir(pass, v->loc, "literal does not fit i32", 0);
+            invalid_ir(pass, v->loc, "literal does not fit i32", nullptr);
         if (expected == types::PTR && v->integer)
-            invalid_ir(pass, v->loc, "pointer literal must be null", 0);
+            invalid_ir(pass, v->loc, "pointer literal must be null", nullptr);
         return;
     }
     index = abi::ir_value(f, v->name);
@@ -659,7 +659,7 @@ static void validate(const types::Module *m, const types::Function *f, const cha
     BlockSet *dom;
     unsigned b, i, e, a;
     validate_blocks(f, pass);
-    dom = abi::host_resize(0, f->blocks * sizeof *dom);
+    dom = abi::host_resize(nullptr, f->blocks * sizeof *dom);
     dominance(f, dom, pass);
     for (b = 0; b < f->blocks; ++b) {
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
@@ -673,7 +673,7 @@ static void validate(const types::Module *m, const types::Function *f, const cha
                     invalid_ir(pass, op->loc, "unsupported comparison", op->name);
             } else if (op->kind == types::ALLOC) {
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
-                    invalid_ir(pass, op->loc, "invalid stack object size or alignment", 0);
+                    invalid_ir(pass, op->loc, "invalid stack object size or alignment", nullptr);
             } else if (op->kind == types::ADDRESS) {
                 int object = abi::ir_global(m, op->name);
                 int function = abi::ir_function(m, op->name);
@@ -690,7 +690,7 @@ static void validate(const types::Module *m, const types::Function *f, const cha
                 check_value(f, &dom[b], b, i, &op->args[1], types::PTR, pass);
             } else if (op->kind == types::LOAD || op->kind == types::STORE) {
                 if (op->type == types::VOID)
-                    invalid_ir(pass, op->loc, "memory access requires a value type", 0);
+                    invalid_ir(pass, op->loc, "memory access requires a value type", nullptr);
                 check_value(f, &dom[b], b, i, &op->args[0], types::PTR, pass);
                 if (op->kind == types::STORE)
                     check_value(f, &dom[b], b, i, &op->args[1], op->type, pass);
@@ -698,11 +698,11 @@ static void validate(const types::Module *m, const types::Function *f, const cha
                 types::Type input;
                 if (!abi::strcmp(op->name, "inttoptr")) {
                     if (op->type != types::PTR)
-                        invalid_ir(pass, op->loc, "inttoptr requires a pointer result", 0);
+                        invalid_ir(pass, op->loc, "inttoptr requires a pointer result", nullptr);
                     input = types::I64;
                 } else {
                     if (op->type != types::I32 && op->type != types::I64)
-                        invalid_ir(pass, op->loc, "integer conversion requires integer result", 0);
+                        invalid_ir(pass, op->loc, "integer conversion requires integer result", nullptr);
                     input = !abi::strcmp(op->name, "ptrtoint") ? types::PTR :
                             !abi::strcmp(op->name, "trunc") ? types::I64 : types::I32;
                 }
@@ -753,7 +753,7 @@ static void parse_global(types::Module *m, types::Parser *p, int declared, int i
     unsigned i = 0;
     source::Location loc = p->loc;
     if (m->global_count == types::MAX_GLOBALS)
-        abi::fail(loc, "too many global objects", 0);
+        abi::fail(loc, "too many global objects", nullptr);
     g = &m->globals[m->global_count];
     g->loc = loc;
     abi::expect(p, "@");
@@ -779,7 +779,7 @@ static void parse_global(types::Module *m, types::Parser *p, int declared, int i
     if (abi::take(p, "=")) {
         if (g->declared || g->storage == types::BSS || g->size > types::MAX_INITIALIZED_DATA)
             abi::fail(loc, "invalid initializer for global object", g->name);
-        g->initial = abi::host_resize(0, g->size);
+        g->initial = abi::host_resize(nullptr, g->size);
         abi::memset(g->initial, 0, g->size);
         abi::expect(p, "{");
         if (!abi::take(p, "}")) {
@@ -821,7 +821,7 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
     if (abi::take(p, "layout")) {
         m->layout = abi::bounded(p, 4294967295U);
         if (!m->layout)
-            abi::fail(p->loc, "data-layout ID must be nonzero", 0);
+            abi::fail(p->loc, "data-layout ID must be nonzero", nullptr);
     }
     while (*p->text) {
         int internal, declared;
@@ -890,7 +890,7 @@ static void validate_module(const types::Module *m, const char *pass)
 
 extern "C" void ir_validate(const types::Module *m)
 {
-    validate_module(m, 0);
+    validate_module(m, nullptr);
 }
 
 extern "C" void ir_process(types::Module *m, const types::Target *target,

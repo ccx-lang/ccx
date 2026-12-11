@@ -28,7 +28,7 @@ impl WasmBytes {
     {
         types::size_t length = self->size + count;
         if (count > types::MAX_CODE - self->size)
-            abi::fail((source::Location){0}, "WebAssembly output exceeds size limit", 0);
+            abi::fail((source::Location){0}, "WebAssembly output exceeds size limit", nullptr);
         if (length > self->capacity) {
             types::size_t capacity = self->capacity ? 2 * self->capacity : 128;
             if (capacity < length)
@@ -835,7 +835,7 @@ static void merge_global(types::Module *module, types::Global *g)
         out = &module->globals[module->global_count++];
     }
     *out = *g;
-    g->initial = 0;
+    g->initial = nullptr;
 }
 
 static void merge_object(types::Module *module, types::Module *unit, const types::ObjectImage *object, unsigned index,
@@ -847,12 +847,12 @@ static void merge_object(types::Module *module, types::Module *unit, const types
     unsigned i;
     if (object->size < sizeof "ir 1\ntarget " - 1 ||
         abi::memcmp(object->bytes, "ir 1\ntarget ", sizeof "ir 1\ntarget " - 1))
-        abi::fail(loc, "expected CCX WebAssembly object", 0);
-    text = abi::host_resize(0, object->size + 1);
+        abi::fail(loc, "expected CCX WebAssembly object", nullptr);
+    text = abi::host_resize(nullptr, object->size + 1);
     abi::memcpy(text, object->bytes, object->size);
     text[object->size] = 0;
     if (abi::strlen(text) != object->size)
-        abi::fail(loc, "NUL byte in CCX WebAssembly object", 0);
+        abi::fail(loc, "NUL byte in CCX WebAssembly object", nullptr);
     abi::parser_init(&parser, object->path, text);
     abi::ir_parse(unit, &parser);
     if (abi::strcmp(unit->target, module->target) || unit->layout != module->layout)
@@ -884,7 +884,7 @@ extern "C" unsigned char *wasm_link_image(const types::Target *target, types::Mo
         abi::fail((source::Location){0}, "too many WebAssembly exports", target->name);
     private.entries = exports;
     private.count = export_count;
-    unit = abi::host_resize(0, sizeof *unit);
+    unit = abi::host_resize(nullptr, sizeof *unit);
     abi::memset(unit, 0, sizeof *unit);
     abi::strcpy(module->target, target->name);
     module->layout = abi::target_layout(target);

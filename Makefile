@@ -25,7 +25,8 @@ check: export CCX_NATIVE_SCOPE ?= baseline
 HOST_VIEW_CCX ?= build/host-view-seed
 HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	66b1c30876fd9e684329c3b9d1e74aa09d397d19 3830f4473b61af380304d8a25bfbb42f3f9f3ed6 \
-	04c7481dcb914028ac95e086691cb28d3a671728 132873d9c474ceb7c8096805977f7db380d9252c
+	04c7481dcb914028ac95e086691cb28d3a671728 132873d9c474ceb7c8096805977f7db380d9252c \
+	6c8eac769aac89308a195814a7deaced2116079b
 HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
 .PHONY: all check check-rv64-virt check-wasm quality coverage-native clean clean-reports

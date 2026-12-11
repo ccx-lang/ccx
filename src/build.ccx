@@ -39,7 +39,7 @@ static int module_component_first(char ch)
 static char *normal_path(const char *path)
 {
     types::size_t length = abi::strlen(path), size = 0, base, last, n;
-    char *out = abi::host_resize(0, length + 2);
+    char *out = abi::host_resize(nullptr, length + 2);
     const char *cursor = path, *start;
     if (*path == '/')
         out[size++] = '/';
@@ -170,7 +170,7 @@ impl Manifest {
         for (i = 0; i < self->module_count; ++i)
             if (!abi::strcmp(self->modules[i].name, id))
                 return &self->modules[i];
-        return 0;
+        return nullptr;
     }
 
     void add_module(char *value, source::Location loc)
@@ -182,7 +182,7 @@ impl Manifest {
         if (self->find_module(value))
             abi::fail(loc, "duplicate module in manifest", value);
         if (self->module_count == types::MAX_FUNCS)
-            abi::fail(loc, "too many manifest modules", 0);
+            abi::fail(loc, "too many manifest modules", nullptr);
         self->modules = abi::host_resize(self->modules, (self->module_count + 1) * sizeof *self->modules);
         unit = &self->modules[self->module_count++];
         abi::memset(unit, 0, sizeof *unit);
@@ -206,7 +206,7 @@ impl Manifest {
             unit->test_path = test->path;
         }
         abi::host_resize(self->test_sources, 0);
-        self->test_sources = 0;
+        self->test_sources = nullptr;
     }
 
     void read(char *text, const char *path)
@@ -238,21 +238,21 @@ impl Manifest {
                     abi::fail(loc, "missing manifest directive value", key);
                 if (!abi::strcmp(key, "target")) {
                     if (self->target)
-                        abi::fail(loc, "duplicate manifest target", 0);
+                        abi::fail(loc, "duplicate manifest target", nullptr);
                     self->target = value;
                 } else if (!abi::strcmp(key, "output")) {
                     if (self->output)
-                        abi::fail(loc, "duplicate manifest output", 0);
+                        abi::fail(loc, "duplicate manifest output", nullptr);
                     self->output = value;
                 } else if (!abi::strcmp(key, "entry")) {
                     if (self->entry)
-                        abi::fail(loc, "duplicate manifest entry module", 0);
+                        abi::fail(loc, "duplicate manifest entry module", nullptr);
                     self->entry = value;
                 } else if (!abi::strcmp(key, "module")) {
                     self->add_module(value, loc);
                 } else if (!abi::strcmp(key, "link")) {
                     if (self->link_count == types::MAX_FUNCS)
-                        abi::fail(loc, "too many linked modules", 0);
+                        abi::fail(loc, "too many linked modules", nullptr);
                     self->links[self->link_count++] = value;
                 } else if (!abi::strcmp(key, "import-library")) {
                     if (self->library_count == types::MAX_TARGET_IMPORTS)
@@ -281,7 +281,7 @@ impl Manifest {
             ++loc.line;
         }
         if (!self->module_count)
-            abi::fail((source::Location){path, 0, 0}, "manifest requires at least one module", 0);
+            abi::fail((source::Location){path, 0, 0}, "manifest requires at least one module", nullptr);
         self->attach_test_sources();
     }
 }
@@ -295,7 +295,7 @@ static int config_predicate(types::Parser *p, const types::Target *target, unsig
     source::Location loc = p->loc;
     int match, negate;
     if (depth == MAX_CONFIG_DEPTH)
-        abi::fail(loc, "module configuration nesting limit reached", 0);
+        abi::fail(loc, "module configuration nesting limit reached", nullptr);
     if (abi::take(p, "!"))
         return !config_predicate(p, target, depth + 1);
     if (abi::take(p, "(")) {
@@ -320,7 +320,7 @@ static int config_predicate(types::Parser *p, const types::Target *target, unsig
     if (!negate)
         abi::expect(p, "==");
     if (abi::strcmp(p->text, "\""))
-        abi::fail(p->loc, "configuration requires a string value", 0);
+        abi::fail(p->loc, "configuration requires a string value", nullptr);
     match = abi::strlen(property) == p->token_size - 2 &&
             !abi::memcmp(p->token_start + 1, property, p->token_size - 2);
     abi::next(p);
@@ -354,17 +354,17 @@ static int import_config(types::Parser *p, const types::Target *target)
     int enabled;
     for (; start != p->token_start; ++start)
         if (!horizontal_space(*start))
-            abi::fail(loc, "module configuration must begin a line", 0);
+            abi::fail(loc, "module configuration must begin a line", nullptr);
     abi::expect(p, "#");
     if (!abi::take(p, "config"))
         abi::fail(p->loc, "unknown module directive, use import for module dependencies", p->text);
     abi::expect(p, "[");
     enabled = config_expression(p, target, 0);
     if (p->loc.line != loc.line)
-        abi::fail(loc, "configuration must occupy one line", 0);
+        abi::fail(loc, "configuration must occupy one line", nullptr);
     abi::expect(p, "]");
     if (p->loc.line == loc.line)
-        abi::fail(loc, "configuration must occupy its own line", 0);
+        abi::fail(loc, "configuration must occupy its own line", nullptr);
     return enabled;
 }
 
@@ -458,13 +458,13 @@ impl ModuleBuild {
         if (unit->visit == 1)
             abi::fail(test_import ? test_import->loc : loc, "module import cycle reaches", unit->name);
         unit->visit = 1;
-        read_module(self->manifest, self->target, unit, self->builtins, 0);
+        read_module(self->manifest, self->target, unit, self->builtins, nullptr);
         for (i = 0; i < unit->import_count; ++i) {
             const types::SourceImport *import = &unit->imports[i];
             self->visit(import->module, import->loc, test_import);
         }
         if (unit->test_root && unit->test_path) {
-            types::SourceModule *test = abi::host_resize(0, sizeof *test);
+            types::SourceModule *test = abi::host_resize(nullptr, sizeof *test);
             abi::memset(test, 0, sizeof *test);
             abi::strcpy(test->name, unit->name);
             test->path = unit->test_path;
@@ -491,7 +491,7 @@ impl HostText {
         if (!size)
             return;
         if (size > 18446744073709551615UL - self->size)
-            abi::fail((source::Location){0}, "host C output exceeds size limit", 0);
+            abi::fail((source::Location){0}, "host C output exceeds size limit", nullptr);
         if (self->size + size > self->capacity) {
             types::size_t capacity = self->capacity <= 18446744073709551615UL / 2
                                      ? 2 * self->capacity : self->capacity;
@@ -521,7 +521,7 @@ impl HostText {
         self->append("\"", 1);
         for (; *path; ++path) {
             if (*path == '\n' || *path == '\r')
-                abi::fail(loc, "invalid path for host C output", 0);
+                abi::fail(loc, "invalid path for host C output", nullptr);
             if (*path == '\\' || *path == '"')
                 self->append("\\", 1);
             self->append(path, 1);
@@ -647,7 +647,7 @@ static const char *host_token_spelling(const char *token)
     case types::BOOL_KEYWORD_TYPE: return "_Bool";
     case types::BOOL_KEYWORD_TRUE: return "((_Bool)1)";
     case types::BOOL_KEYWORD_FALSE: return "((_Bool)0)";
-    default: return 0;
+    default: return nullptr;
     }
 }
 
@@ -683,7 +683,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
             continue;
         }
         if (!abi::strcmp(first->text, "::"))
-            abi::fail(first->loc, "host C output requires C linkage declarations in the module", 0);
+            abi::fail(first->loc, "host C output requires C linkage declarations in the module", nullptr);
         if (unit->host_method_edits && !abi::strncmp(first->text, "__ccx_m_", 8))
             abi::fail(first->loc, "reserved method symbol prefix", first->text);
         if (!braces && !abi::strcmp(first->text, "export")) {
@@ -698,7 +698,7 @@ static void host_range(HostText *text, const types::SourceModule *unit, const ty
                 text->append("   ", 3);
                 start = linkage.token_start + linkage.token_size;
             }
-        } else if ((replacement = host_token_spelling(first->text)) != 0) {
+        } else if ((replacement = host_token_spelling(first->text)) != nullptr) {
             text->append(start, (types::size_t)(first->token_start - start));
             text->append(replacement, abi::strlen(replacement));
             start = first->token_start + first->token_size;
@@ -720,9 +720,9 @@ static void host_view(HostText *text, const types::SourceModule *unit, const typ
     types::Parser first = unit->body;
     unsigned line = first.loc.line, padding;
     if (unit->host_error)
-        abi::fail(unit->host_error_loc, unit->host_error, 0);
+        abi::fail(unit->host_error_loc, unit->host_error, nullptr);
     if (unit->host_edit_count) {
-        types::HostEdit *scratch = abi::host_resize(0, unit->host_edit_count * sizeof *scratch);
+        types::HostEdit *scratch = abi::host_resize(nullptr, unit->host_edit_count * sizeof *scratch);
         host_sort_edits(unit->host_edits, scratch, unit->host_edit_count);
         abi::host_resize(scratch, 0);
     }
@@ -741,24 +741,25 @@ impl ModuleBuild {
     void write_host_views(const types::SourceModule *entry, const char *output) const
     {
         HostText text = {0};
-        char *header = 0;
-        const char *include = 0;
+        char *header = nullptr;
+        const char *include = nullptr;
         unsigned i;
         if (self->count > 1) {
             HostText declarations = {0};
             const char suffix[] = ".deps.h";
             const char *slash;
             if (!entry)
-                abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces", 0);
+                abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces",
+                          nullptr);
             for (i = 0; i < self->count; ++i) {
                 const types::SourceModule *unit = self->order[i];
                 if (unit == entry)
                     continue;
                 if (unit->defines_symbols)
                     abi::fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
-                host_view(&declarations, unit, self->target, 0);
+                host_view(&declarations, unit, self->target, nullptr);
             }
-            header = abi::host_resize(0, abi::strlen(output) + sizeof suffix);
+            header = abi::host_resize(nullptr, abi::strlen(output) + sizeof suffix);
             abi::strcpy(header, output);
             abi::strcat(header, suffix);
             abi::host_write(header, declarations.data, declarations.size, 0);
@@ -957,7 +958,7 @@ static void coverage_entry(types::Coverage *coverage, const types::Module *modul
     if (main->result != types::I32 || (main->argc &&
         (main->argc != 2 || main->def[0].type != types::I32 || main->def[1].type != types::PTR ||
          main->def[1].byval.size)))
-        abi::fail(main->loc, "executable entry requires main() or main(i32, ptr) returning i32", 0);
+        abi::fail(main->loc, "executable entry requires main() or main(i32, ptr) returning i32", nullptr);
     coverage->entry_args = (int)main->argc;
 }
 
@@ -993,7 +994,7 @@ static int linux_syscall_number(const types::Target *target, const char *name, c
     unsigned index;
     int number;
     const char *entry;
-    for (index = 0; (entry = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, index, &number)) != 0; ++index)
+    for (index = 0; (entry = abi::target_module_constant(target, types::MODULE_TARGET_LINUX, index, &number)) != nullptr; ++index)
         if (!abi::strcmp(entry, name))
             return number;
     if (diagnostic)
@@ -1022,7 +1023,8 @@ static void coverage_linux_prelude(HostText *text, const types::Target *target)
     text->append("enum { ", sizeof "enum { " - 1);
     for (i = 0; i < sizeof syscalls / sizeof syscalls[0]; ++i) {
         const char *name = syscalls[i].name;
-        int number = linux_syscall_number(target, name, syscalls[i].optional ? 0 : "target lacks syscall for coverage");
+        int number = linux_syscall_number(target, name,
+                                          syscalls[i].optional ? nullptr : "target lacks syscall for coverage");
         text->append(name, abi::strlen(name));
         text->append(" = ", 3);
         if (number < 0)
@@ -1163,10 +1165,10 @@ static const char coverage_macos_io[] =
     "    struct SignalAction previous;\n"
     "    if (!sigaction(signal_file_limit, &ignored, &previous)) {\n"
     "        complete = write_counts(fd, shared);\n"
-    "        sigaction(signal_file_limit, &previous, 0);\n"
+    "        sigaction(signal_file_limit, &previous, nullptr);\n"
     "    }\n"
     "    if (shared && complete) {\n"
-    "        mapping = mmap(0, size, protect_read_write, map_shared, fd, 0);\n"
+    "        mapping = mmap(nullptr, size, protect_read_write, map_shared, fd, 0);\n"
     "        complete = mapping != failed;\n"
     "    }\n"
     "    if (close(fd)) complete = 0;\n"
@@ -1230,7 +1232,7 @@ static void coverage_runtime_module(const types::Target *target, types::Module *
         "        while (name[i] && entry[i] == name[i]) ++i;\n"
         "        if (!name[i]) return entry + i;\n"
         "    }\n"
-        "    return 0;\n"
+        "    return nullptr;\n"
         "}\n"
         "static int save_pattern(const char *pattern) {\n"
         "    if (!pattern || !*pattern) return 0;\n"
@@ -1305,7 +1307,7 @@ static void coverage_runtime_module(const types::Target *target, types::Module *
     unsigned i;
     int macos = target->format == types::OBJECT_MACHO;
     if (coverage->entry_args < 0)
-        abi::fail((source::Location){0}, "missing main definition", 0);
+        abi::fail((source::Location){0}, "missing main definition", nullptr);
     abi::memcpy(header, "CCXPRO1", 8);
     digest_bytes(header + 8, map->data, map->size);
     text->append("module ccx.coverage_runtime;\n", sizeof "module ccx.coverage_runtime;\n" - 1);
@@ -1344,7 +1346,7 @@ static void coverage_runtime_module(const types::Target *target, types::Module *
     else
         text->append("    flush_profile();\n", sizeof "    flush_profile();\n" - 1);
     text->append(finish, sizeof finish);
-    abi::module_parse_single(path, text->data, target, module, 0, 0, 0);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0);
     /* This object supplies the counter pointer used by all covered translation units. */
     runtime_link_name(module, active_counts, "ccx.coverage.storage");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
@@ -1358,7 +1360,7 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
                                        const types::Coverage *coverage, const HostText *map)
 {
     HostText text = {0};
-    types::ObjectImage image = {"<coverage runtime>", 0, 0};
+    types::ObjectImage image = {"<coverage runtime>", nullptr, 0};
     int macos = target->format == types::OBJECT_MACHO;
     coverage_runtime_module(target, module, coverage, map, &text);
     abi::ir_validate(module);
@@ -1398,7 +1400,7 @@ static void coverage_link(const char *output, const char *map_path, const types:
 extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
                      types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path)
 {
-    types::ObjectImage objects[2] = {{source_path, 0, 0}};
+    types::ObjectImage objects[2] = {{source_path, nullptr, 0}};
     coverage_entry(coverage, module);
     abi::compile(code, module, target, 0, 1);
     objects[0].bytes = abi::object_image(target, module, code, 0, &objects[0].size);
@@ -1475,7 +1477,7 @@ static char *cache_path(const types::ModuleCache *cache, const unsigned char key
 {
     const char *hex = "0123456789abcdef";
     types::size_t length = abi::strlen(cache->directory);
-    char *path = abi::host_resize(0, length + 2 * types::DIGEST_SIZE + sizeof "/.o");
+    char *path = abi::host_resize(nullptr, length + 2 * types::DIGEST_SIZE + sizeof "/.o");
     unsigned i;
     abi::memcpy(path, cache->directory, length);
     path[length++] = '/';
@@ -1520,11 +1522,11 @@ static int restore_usage(types::SourceUsage *usage, const unsigned char *data, t
     if (reference_size != size)
         return 0;
     if (definition_size) {
-        usage->definitions = abi::host_resize(0, definition_size);
+        usage->definitions = abi::host_resize(nullptr, definition_size);
         abi::memcpy(usage->definitions, data + 16, definition_size);
     }
     if (reference_size) {
-        usage->references = abi::host_resize(0, reference_size);
+        usage->references = abi::host_resize(nullptr, reference_size);
         abi::memcpy(usage->references, data + 16 + definition_size, reference_size);
     }
     for (i = 0; i < definitions; ++i)
@@ -1613,7 +1615,7 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     /* Do not publish a Wasm cache entry the reader cannot use. */
     if (cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE)
         return;
-    bytes = abi::host_resize(0, length);
+    bytes = abi::host_resize(nullptr, length);
     trailer = bytes + payload;
     path = cache_path(cache, unit->cache_key);
     if (object)
@@ -1641,12 +1643,12 @@ impl ModuleBuild {
                           const types::ModuleOwnership *owners, types::Code *code,
                                         types::ObjectImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
     {
-        types::Module *view = abi::host_resize(0, sizeof *view);
+        types::Module *view = abi::host_resize(nullptr, sizeof *view);
         unsigned unit, count = 0;
         abi::strcpy(view->target, ir->target);
         view->layout = ir->layout;
         view->relocations = ir->relocation_count
-            ? abi::host_resize(0, ir->relocation_count * sizeof *view->relocations) : 0;
+            ? abi::host_resize(nullptr, ir->relocation_count * sizeof *view->relocations) : nullptr;
         for (unit = 0; unit < self->count; ++unit) {
             types::ObjectImage *object = &objects[count];
             types::SourceModule *module = self->order[unit];
@@ -1677,7 +1679,7 @@ impl ModuleBuild {
                     ++stats->generated;
                     stats->record_module(module->name, "generated");
                 } else {
-                    object = 0;
+                    object = nullptr;
                     stats->record_module(module->name, "declarations");
                 }
                 if (module->interface_data)
@@ -1710,7 +1712,7 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
     types::TestSuite *suite = input->suite;
     unsigned functions = ir->count, globals = ir->global_count, i, j;
     types::size_t size = functions * sizeof *ir->functions;
-    types::Function *original = abi::host_resize(0, size);
+    types::Function *original = abi::host_resize(nullptr, size);
     abi::memcpy(original, ir->functions, size);
     abi::ir_process(ir, target, &plan, 1);
     for (i = 0; i < suite->batch_count; ++i) {
@@ -1789,8 +1791,8 @@ static int check_source_usage(const Manifest *manifest, const types::SourceModul
     int changed, rejected = 0;
     if (!usage->definition_count)
         return 0;
-    used = abi::host_resize(0, usage->definition_count);
-    targets = abi::host_resize(0, usage->reference_count * sizeof *targets);
+    used = abi::host_resize(nullptr, usage->definition_count);
+    targets = abi::host_resize(nullptr, usage->reference_count * sizeof *targets);
     for (i = 0; i < usage->definition_count; ++i)
         used[i] = usage_selected(manifest, unit, &usage->definitions[i]);
     for (i = 0; i < usage->reference_count; ++i) {
@@ -1839,7 +1841,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
                                 types::Optimization optimization, types::TestSuite *tests)
 {
-    types::SourceModule *entry = 0;
+    types::SourceModule *entry = nullptr;
     types::SourceModule *roots[types::MAX_FUNCS];
     ModuleBuild build = {0};
     types::ModuleOwnership owners = {0};
@@ -1889,23 +1891,23 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         roots[at] = unit;
     }
     if (!root_count)
-        abi::fail((source::Location){0}, "manifest selects no modules", 0);
+        abi::fail((source::Location){0}, "manifest selects no modules", nullptr);
     for (i = 0; i < root_count; ++i)
-        build.visit(roots[i], (source::Location){roots[i]->path, 1, 1}, 0);
+        build.visit(roots[i], (source::Location){roots[i]->path, 1, 1}, nullptr);
     if (stats->enabled) {
         stats->scanned = build.count;
         stats->scanning = abi::host_monotonic_ns() - begin;
         begin = abi::host_monotonic_ns();
     }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
-                         format == types::BUILD_EXECUTABLE || tests ? &owners : 0, cache, format == types::BUILD_HOST_C,
-                         coverage, tests);
+                         format == types::BUILD_EXECUTABLE || tests ? &owners : nullptr, cache,
+                         format == types::BUILD_HOST_C, coverage, tests);
     {
         int rejected = 0;
         for (i = 0; i < build.count; ++i)
             rejected |= check_source_usage(m, build.order[i]);
         if (rejected)
-            abi::fail((source::Location){0}, "private definition check failed", 0);
+            abi::fail((source::Location){0}, "private definition check failed", nullptr);
     }
     if (tests) {
         for (i = 0; i < tests->count; ++i)
@@ -1995,7 +1997,7 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     manifest.single = 1;
     manifest.modules = &unit;
     manifest.module_count = 1;
-    manifest.entry = entry ? unit.name : 0;
+    manifest.entry = entry ? unit.name : nullptr;
     for (i = 0; i < export_count && i < types::MAX_WASM_EXPORTS; ++i)
         manifest.wasm_exports[manifest.wasm_export_count++] = exports[i];
     unit.path = path;
@@ -2006,10 +2008,11 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     build.builtins[0].kind = types::MODULE_TARGET_LAYOUT;
     abi::strcpy(build.builtins[1].name, "target.linux");
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
-    build.visit(&unit, (source::Location){path, 1, 1}, 0);
-    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : 0, 0, &cache, 0, coverage, 0);
+    build.visit(&unit, (source::Location){path, 1, 1}, nullptr);
+    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : nullptr, nullptr, &cache, 0,
+                         coverage, nullptr);
     if (check_source_usage(&manifest, &unit))
-        abi::fail((source::Location){0}, "private definition check failed", 0);
+        abi::fail((source::Location){0}, "private definition check failed", nullptr);
     abi::host_resize(unit.imports, 0);
     abi::host_resize(unit.usage.definitions, 0);
     abi::host_resize(unit.usage.references, 0);
@@ -2034,7 +2037,7 @@ static void prepare_build_outputs(const Manifest *config, const char *manifest, 
 {
     const char suffix[] = ".deps.h";
     const char *outputs[4];
-    char *header = 0;
+    char *header = nullptr;
     unsigned count = 0, i;
     outputs[count++] = output;
     if (options->statistics)
@@ -2042,7 +2045,7 @@ static void prepare_build_outputs(const Manifest *config, const char *manifest, 
     if (options->coverage_map)
         outputs[count++] = options->coverage_map;
     if (format == types::BUILD_HOST_C) {
-        header = abi::host_resize(0, abi::strlen(output) + sizeof suffix);
+        header = abi::host_resize(nullptr, abi::strlen(output) + sizeof suffix);
         abi::strcpy(header, output);
         abi::strcat(header, suffix);
         outputs[count++] = header;
@@ -2068,7 +2071,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     types::Parser p;
     types::ModuleCache cache = {0};
     types::Coverage coverage = {0};
-    types::Coverage *profile = options->coverage_map ? &coverage : 0;
+    types::Coverage *profile = options->coverage_map ? &coverage : nullptr;
     BuildStats stats = {0};
     types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
@@ -2079,31 +2082,32 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     if (!output)
         output = config.output;
     if (!output || !*output)
-        abi::fail((source::Location){manifest, 0, 0}, "manifest requires an output path", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires an output path", nullptr);
 
     if (format != types::BUILD_EXECUTABLE && (options->cache_directory || options->statistics))
-        abi::fail((source::Location){manifest, 0, 0}, "cache and statistics require executable build output", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "cache and statistics require executable build output", nullptr);
     if (format == types::BUILD_HOST_C && options->optimization != types::OPT_NONE)
-        abi::fail((source::Location){manifest, 0, 0}, "optimization requires machine code build output", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "optimization requires machine code build output", nullptr);
     if (options->statistics && path_alias(output, options->statistics))
         abi::fail((source::Location){manifest, 0, 0}, "statistics path matches output", output);
     if (profile && (format != types::BUILD_EXECUTABLE || options->cache_directory))
-        abi::fail((source::Location){manifest, 0, 0}, "coverage requires executable output without a module cache", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "coverage requires executable output without a module cache",
+                  nullptr);
     if (profile && (path_alias(output, options->coverage_map) ||
         (options->statistics && path_alias(options->statistics, options->coverage_map))))
         abi::fail((source::Location){manifest, 0, 0}, "coverage map path matches another output", options->coverage_map);
-    stats.enabled = options->statistics != 0;
+    stats.enabled = options->statistics != nullptr;
 
     if (!target_path)
         target_path = config.target;
     if (!target_path || !*target_path)
-        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", nullptr);
     description = abi::host_read(target_path);
     abi::parser_init(&p, target_path, description);
     abi::target_parse(t, &p);
     check_test_source_target(&config, t, manifest);
     wasm = t->format == types::OBJECT_WASM;
-    bare = abi::check_elf_options(&config.elf, t, format == types::BUILD_EXECUTABLE, profile != 0,
+    bare = abi::check_elf_options(&config.elf, t, format == types::BUILD_EXECUTABLE, profile != nullptr,
                                   (source::Location){manifest, 0, 0});
     prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
     if (wasm && (format == types::BUILD_HOST_C || profile || config.entry || config.test_count))
@@ -2116,7 +2120,8 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     abi::host_resize(description, 0);
     if (format != types::BUILD_EXECUTABLE) {
         types::ObjectImage object;
-        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, 0, options->optimization, 0);
+        compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, nullptr, options->optimization,
+                        nullptr);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -2125,14 +2130,14 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::host_resize(text, 0);
         return;
     }
-    i = compile_modules(&config, t, m, code, objects, format, output, &cache, &stats, profile, options->optimization, 0);
+    i = compile_modules(&config, t, m, code, objects, format, output, &cache, &stats, profile, options->optimization, nullptr);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     if (profile) {
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
     } else if (wasm) {
         abi::wasm_link(output, t, m, objects, i, config.wasm_exports, config.wasm_export_count);
     } else {
-        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : 0);
+        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr);
     }
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;
@@ -2193,7 +2198,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                            "static TestStream *channel;\n"
                            "static int open_channel(const char *path) {\n"
                            "  channel = fopen(path, \"wb\");\n"
-                           "  return channel != 0;\n"
+                           "  return channel != nullptr;\n"
                            "}\n"
                            "static int put(const unsigned char *bytes) {\n"
                            "  return fwrite(bytes, 1, 4, channel) == 4 && !fflush(channel);\n"
@@ -2282,7 +2287,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                        "  return 0;\n"
                        "}\n");
     text->append("", 1);
-    abi::module_parse_single(path, text->data, target, module, 0, 0, 0);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0);
     /* Mutated objects read the mutation switch under its C name. */
     if (suite->mutate)
         runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
@@ -2291,7 +2296,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
 static types::ObjectImage test_runtime(const types::Target *target, types::Module *module,
                                       types::Code *code, const types::TestSuite *suite)
 {
-    types::ObjectImage image = {"<test runtime>", 0, 0};
+    types::ObjectImage image = {"<test runtime>", nullptr, 0};
     HostText text = {0};
     test_runtime_module(target, module, suite, &text);
     abi::ir_validate(module);
@@ -2384,7 +2389,7 @@ static unsigned test_word(const unsigned char *data)
    character; a pattern without them must equal the name. */
 static int test_matches(const char *name, const char *pattern)
 {
-    const char *star = 0, *resume = 0;
+    const char *star = nullptr, *resume = nullptr;
     if (!pattern)
         return 1;
     while (*name) {
@@ -2490,7 +2495,7 @@ static void read_outcome(const types::TestSuite *suite, TestOutcome *result, uns
     if (!data)
         return;
     if (suite->mutate) {
-        result->reach = abi::host_resize(0, suite->site_count + 1);
+        result->reach = abi::host_resize(nullptr, suite->site_count + 1);
         abi::memset(result->reach, 0, suite->site_count + 1);
     }
     for (offset = 0; offset < size && !result->fault; offset += 4) {
@@ -2544,8 +2549,8 @@ static void finish_test(TestRun *run, const types::TestSuite *suite, int status,
         run->result.started = 0;
     abi::host_resize(run->output, 0);
     abi::host_resize(run->errors, 0);
-    run->output = 0;
-    run->errors = 0;
+    run->output = nullptr;
+    run->errors = nullptr;
 }
 
 /* Start TEST against MUTANT, 0 for the original logic. The test program creates its outcome file
@@ -2563,7 +2568,7 @@ static int start_test(TestRun *run, const types::TestSuite *suite, const types::
     run->test = test;
     run->output = test_path(directory, test, mutant, retry, test_output_suffix(0));
     run->errors = test_path(directory, test, mutant, retry, test_output_suffix(1));
-    run->result.path = test_path(directory, test, mutant, retry, 0);
+    run->result.path = test_path(directory, test, mutant, retry, nullptr);
     if (options->runner)
         *arguments++ = (char *)options->runner;
     *arguments++ = program;
@@ -2571,7 +2576,7 @@ static int start_test(TestRun *run, const types::TestSuite *suite, const types::
     if (suite->mutate)
         *arguments++ = variant.text;
     *arguments++ = run->result.path;
-    *arguments = 0;
+    *arguments = nullptr;
     handle = abi::host_start_test(argv, options->environment, options->start_timeout_ms, timeout_ms,
                                   run->result.path, run->output, run->errors);
     if (handle < 0)
@@ -2583,7 +2588,7 @@ static int wait_test(int *status, types::uint64_t *started)
 {
     int handle = abi::host_wait_test(status, started);
     if (handle < 0 || handle >= types::MAX_TEST_JOBS)
-        abi::fail((source::Location){0}, "no test process to wait for", 0);
+        abi::fail((source::Location){0}, "no test process to wait for", nullptr);
     return handle;
 }
 
@@ -2646,7 +2651,7 @@ static int test_verdict(const types::TestSuite *suite, const types::TestCase *te
         return VERDICT_ERROR;
     }
     if (result->failure) {
-        test_location(reason, "assertion at %s:%s:%s", suite->assertions[result->failure - 1].loc, 0);
+        test_location(reason, "assertion at %s:%s:%s", suite->assertions[result->failure - 1].loc, nullptr);
     } else if (result->status == TEST_TIMEOUT || (value & 127)) {
         process_status(reason, result->status);
     } else if (test->expect_exit && result->returned) {
@@ -2707,7 +2712,7 @@ static int report_test(const types::TestSuite *suite, unsigned i, TestOutcome *r
 {
     const types::TestCase *test = &suite->cases[i];
     HostText row = {0}, detail = {0};
-    const char *values[] = {0, test->name, 0};
+    const char *values[] = {nullptr, test->name, nullptr};
     int verdict = test_verdict(suite, test, result, reason);
     values[0] = result_names[verdict];
     values[2] = test_text(reason);
@@ -2722,7 +2727,7 @@ static int report_test(const types::TestSuite *suite, unsigned i, TestOutcome *r
     if (baseline && verdict == VERDICT_PASS) {
         baseline[i] = result->reach;
         durations[i] = result->elapsed;
-        result->reach = 0;
+        result->reach = nullptr;
     }
     release_outcome(result);
     abi::host_resize(row.data, 0);
@@ -2754,8 +2759,8 @@ static int run_tests(const types::TestSuite *suite, const types::TestOptions *op
         abi::fail((source::Location){0}, "no tests match the filter", options->filter);
     if (options->list)
         return 0;
-    runs = abi::host_resize(0, suite->count * sizeof *runs);
-    ended = abi::host_resize(0, suite->count);
+    runs = abi::host_resize(nullptr, suite->count * sizeof *runs);
+    ended = abi::host_resize(nullptr, suite->count);
     abi::memset(ended, 0, suite->count);
     for (;;) {
         int status, handle;
@@ -2763,7 +2768,7 @@ static int run_tests(const types::TestSuite *suite, const types::TestOptions *op
         for (; active < test_jobs(options) && next < suite->count; ++next) {
             if (!suite->cases[next].selected)
                 continue;
-            handle = start_test(&runs[next], suite, options, directory, program, next, 0, options->timeout_ms, 0);
+            handle = start_test(&runs[next], suite, options, directory, program, next, 0, options->timeout_ms, nullptr);
             if (handle < 0) {
                 ended[next] = 1;
             } else {
@@ -2827,7 +2832,7 @@ static void mutation_row(MutationSummary *summary, unsigned result, unsigned num
     const char *values[] = {result_names[result], id.text, name, mutant->before, mutant->after, decider, reason};
     source_name(name, mutant->symbol);
     test_format(&row, "%s %s ", values);
-    test_location(&row, "%s:%s:%s", mutant->loc, 0);
+    test_location(&row, "%s:%s:%s", mutant->loc, nullptr);
     test_format(&row, " %s %s -> %s", values + 2);
     if (decider)
         test_format(&row, result == RESULT_KILLED ? " by %s (%s)" : " in %s (%s)", values + 5);
@@ -2924,14 +2929,14 @@ static void finish_mutant(MutantSchedule *s, MutantVerdict *verdict)
         MutantRun *next = run->next;
         if (run->handle >= 0) {
             abi::host_cancel_test(run->handle);
-            s->jobs[run->handle].record = 0;
+            s->jobs[run->handle].record = nullptr;
         }
         s->summary->unused += !run->used;
         abi::host_resize(run->reason, 0);
         abi::host_resize(run, 0);
         run = next;
     }
-    verdict->runs = 0;
+    verdict->runs = nullptr;
     verdict->resolved = 1;
 }
 
@@ -2977,7 +2982,7 @@ static void resolve_chain(MutantSchedule *s, unsigned *head)
             if (run->verdict != VERDICT_PASS) {
                 verdict->decider = suite->cases[test].name;
                 verdict->reason = run->reason;
-                run->reason = 0;
+                run->reason = nullptr;
             }
             /* A test that only ended at its time limit would make a poor first choice. */
             if (run->verdict == VERDICT_FAIL && !run->timeout)
@@ -3092,7 +3097,7 @@ static void end_mutant_run(MutantSchedule *s, MutantJob *job)
     }
     run->timeout = result.status == TEST_TIMEOUT;
     run->elapsed = result.elapsed;
-    run->reason = reason.size ? (char *)test_text(&reason) : 0;
+    run->reason = reason.size ? (char *)test_text(&reason) : nullptr;
     run->handle = -1;
     release_outcome(&result);
 }
@@ -3101,7 +3106,7 @@ static void start_mutant_run(MutantSchedule *s, unsigned mutant, unsigned test)
 {
     MutantJob job;
     MutantVerdict *verdict = &s->verdicts[mutant];
-    MutantRun *record = abi::host_resize(0, sizeof *record);
+    MutantRun *record = abi::host_resize(nullptr, sizeof *record);
     int handle;
     abi::memset(&job, 0, sizeof job);
     abi::memset(record, 0, sizeof *record);
@@ -3113,7 +3118,7 @@ static void start_mutant_run(MutantSchedule *s, unsigned mutant, unsigned test)
     job.test = test;
     job.limit = mutant_time_limit(s->options, s->durations[test]);
     handle = start_test(&job.run, s->suite, s->options, s->directory, s->program, test,
-                        s->batch->first + mutant + 1, job.limit, 0);
+                        s->batch->first + mutant + 1, job.limit, nullptr);
     if (handle < 0) {
         end_mutant_run(s, &job);
         return;
@@ -3167,7 +3172,7 @@ static void run_mutants(const types::TestSuite *suite, const types::TestOptions 
                         MutationSummary *summary)
 {
     MutantSchedule s;
-    unsigned *latest = abi::host_resize(0, types::MAX_FUNCS * sizeof *latest);
+    unsigned *latest = abi::host_resize(nullptr, types::MAX_FUNCS * sizeof *latest);
     unsigned i, mutant = 0, test = 0;
     abi::memset(&s, 0, sizeof s);
     s.suite = suite;
@@ -3179,10 +3184,10 @@ static void run_mutants(const types::TestSuite *suite, const types::TestOptions 
     s.durations = durations;
     s.summary = summary;
     s.count = batch->end - batch->first;
-    s.verdicts = abi::host_resize(0, s.count * sizeof *s.verdicts + 1);
+    s.verdicts = abi::host_resize(nullptr, s.count * sizeof *s.verdicts + 1);
     abi::memset(s.verdicts, 0, s.count * sizeof *s.verdicts);
-    s.chains = abi::host_resize(0, s.count * sizeof *s.chains + 1);
-    s.jobs = abi::host_resize(0, types::MAX_TEST_JOBS * sizeof *s.jobs);
+    s.chains = abi::host_resize(nullptr, s.count * sizeof *s.chains + 1);
+    s.jobs = abi::host_resize(nullptr, types::MAX_TEST_JOBS * sizeof *s.jobs);
     /* Link the mutants of each function in ID order; the first one starts the chain. */
     for (i = 0; i < s.count; ++i)
         latest[suite->mutants[batch->first + i].function] = s.count;
@@ -3225,7 +3230,7 @@ static void run_mutants(const types::TestSuite *suite, const types::TestOptions 
         }
     }
     if (s.shown != s.count)
-        abi::fail((source::Location){0}, "mutation runs stopped before every mutant had a verdict", 0);
+        abi::fail((source::Location){0}, "mutation runs stopped before every mutant had a verdict", nullptr);
     abi::host_resize(s.verdicts, 0);
     abi::host_resize(s.chains, 0);
     abi::host_resize(s.jobs, 0);
@@ -3242,7 +3247,7 @@ static int mutation_score(MutationSummary *result, unsigned minimum)
     TestNumber numbers[7];
     const char *values[7];
     if (!count && !result->errors)
-        abi::fail((source::Location){0}, "the selected tests have no mutation candidates", 0);
+        abi::fail((source::Location){0}, "the selected tests have no mutation candidates", nullptr);
     score = count ? (100 * result->killed) / count : 0;
     numbers[0] = test_number(score);
     numbers[1] = test_number(result->killed);
@@ -3279,7 +3284,7 @@ static void describe_mutation_run(HostText *log, const char *manifest, const typ
     const char *none = "none";
     const char *values[] = {manifest, target->name, target_path, options->runner ? options->runner : none,
                             options->filter ? options->filter : none, timeout.text,
-                            options->batch_size ? batch.text : "automatic", minimum.text, 0, count.text};
+                            options->batch_size ? batch.text : "automatic", minimum.text, nullptr, count.text};
     const char *limits[] = {multiplier.text, lower.text, confirmation.text};
     for (i = 0; i < suite->count; ++i)
         selected += suite->cases[i].selected != 0;
@@ -3323,7 +3328,7 @@ static void describe_mutation_run(HostText *log, const char *manifest, const typ
                 }
                 group += length + (group[length] == ' ');
             }
-            test_location(log, "] at %s:%s:%s\n", selection->loc, 0);
+            test_location(log, "] at %s:%s:%s\n", selection->loc, nullptr);
         }
     }
     values[0] = mutants.text;
@@ -3334,7 +3339,7 @@ static void describe_mutation_run(HostText *log, const char *manifest, const typ
 static void link_test_program(char *program, const types::Target *target, types::Module *module,
                               types::Code *code, types::ObjectImage objects[2])
 {
-    abi::object_link_images(program, target, module, code, objects, 2, 0);
+    abi::object_link_images(program, target, module, code, objects, 2, nullptr);
     abi::code_reset(code);
     abi::ir_free_module(module);
 }
@@ -3374,22 +3379,22 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
                                 const types::TestSuite *suite, const types::TestOptions *options,
                                 types::ObjectImage objects[2])
 {
-    unsigned char **baseline = abi::host_resize(0, suite->count * sizeof *baseline);
-    types::uint64_t *durations = abi::host_resize(0, suite->count * sizeof *durations);
+    unsigned char **baseline = abi::host_resize(nullptr, suite->count * sizeof *baseline);
+    types::uint64_t *durations = abi::host_resize(nullptr, suite->count * sizeof *durations);
     MutationSummary summary = {0};
     BatchProgram current;
     unsigned i, j, built = 0;
     int status = 0, stopped = 0, first = 1;
     TestNumber batches = test_number(suite->batch_count), built_count, baseline_time, mutant_time, retried, finished;
     TestNumber jobs = test_number(test_jobs(options)), unused;
-    const char *values[] = {batches.text, 0, 0, 0, 0, 0};
+    const char *values[] = {batches.text, nullptr, nullptr, nullptr, nullptr, nullptr};
     HostText count = {0}, report = {0};
     abi::memset(&current, 0, sizeof current);
-    summary.killers = abi::host_resize(0, types::MAX_FUNCS * sizeof *summary.killers);
+    summary.killers = abi::host_resize(nullptr, types::MAX_FUNCS * sizeof *summary.killers);
     abi::memset(summary.killers, 0, types::MAX_FUNCS * sizeof *summary.killers);
     describe_mutation_run(&summary.report, manifest, target, target_path, suite, options);
     for (i = 0; i < suite->batch_count; ++i)
-        built += suite->batches[i].object.bytes != 0;
+        built += suite->batches[i].object.bytes != nullptr;
     built_count = test_number(built);
     values[0] = built_count.text;
     test_format(&count, "Mutation binaries: %s\n", values);
@@ -3424,7 +3429,7 @@ static int run_mutation_batches(const char *directory, const char *manifest, con
         abi::memset(durations, 0, suite->count * sizeof *durations);
         begin = abi::host_monotonic_ns();
         baseline_status = run_tests(suite, options, current.folder.data, current.program.data, baseline, durations,
-                                    first ? "Baseline" : 0, &summary.report);
+                                    first ? "Baseline" : nullptr, &summary.report);
         summary.baseline_time += abi::host_monotonic_ns() - begin;
         if (baseline_status && first) {
             HostText message = {0};
@@ -3489,7 +3494,7 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     BuildStats stats = {0};
     types::TestSuite suite = {0};
     types::Coverage coverage = {0};
-    types::Coverage *profile = options->coverage_map ? &coverage : 0;
+    types::Coverage *profile = options->coverage_map ? &coverage : nullptr;
     types::ObjectImage objects[3];
     types::Parser parser;
     char directory[] = "build/test/run-XXXXXX", program[sizeof directory + sizeof "/suite"];
@@ -3502,12 +3507,13 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     suite.filter = options->filter;
     config.read(text, manifest);
     if (config.wasm_export_count)
-        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", nullptr);
     if (!config.test_count && !config.test_source_count)
-        abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs",
+                  nullptr);
     target_path = options->target_path ? options->target_path : config.target;
     if (!target_path)
-        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", nullptr);
     if (profile) {
         check_build_output_path(&config, manifest, target_path, options->coverage_map);
         for (i = 0; i < config.module_count; ++i)
@@ -3529,12 +3535,12 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
         abi::coverage_begin(profile, target);
         coverage.test_profiles = 1;
     }
-    compile_modules(&config, target, module, code, options->list ? 0 : objects, types::BUILD_OBJECT,
-                    0, &cache, &stats, profile, options->optimization, &suite);
+    compile_modules(&config, target, module, code, options->list ? nullptr : objects, types::BUILD_OBJECT,
+                    nullptr, &cache, &stats, profile, options->optimization, &suite);
     if (!suite.count)
-        abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", 0);
+        abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", nullptr);
     if (options->list) {
-        status = run_tests(&suite, options, directory, program, 0, 0, 0, 0);
+        status = run_tests(&suite, options, directory, program, nullptr, nullptr, nullptr, nullptr);
     } else {
         abi::host_cache_directory("build");
         abi::host_cache_directory("build/test");
@@ -3558,7 +3564,7 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
             } else {
                 link_test_program(program, target, module, code, objects);
             }
-            status = run_tests(&suite, options, directory, program, 0, 0, "Result", 0);
+            status = run_tests(&suite, options, directory, program, nullptr, nullptr, "Result", nullptr);
             abi::host_resize(objects[0].bytes, 0);
         }
         abi::host_resize(objects[1].bytes, 0);

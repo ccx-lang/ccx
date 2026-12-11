@@ -23,7 +23,7 @@ extern "C" const types::Rule *target_rule(const types::Target *t, const char *ru
         if (!abi::strcmp(t->rules[i].name, rule))
             return &t->rules[i];
     }
-    return 0;
+    return nullptr;
 }
 
 static unsigned instruction_id(const types::Target *t, const char *insn)
@@ -44,7 +44,7 @@ static void parse_instruction(types::Target *t, types::Parser *p)
     types::uint32_t source[types::MAX_OPERANDS] = {0};
     unsigned i;
     if (t->instruction_count == types::MAX_INSNS)
-        abi::fail(loc, "too many target instructions", 0);
+        abi::fail(loc, "too many target instructions", nullptr);
     insn = &t->instructions[t->instruction_count];
     abi::name(p, insn->name);
     if (instruction_id(t, insn->name) != t->instruction_count)
@@ -60,7 +60,7 @@ static void parse_instruction(types::Target *t, types::Parser *p)
         do {
             types::Constraint *c;
             if (insn->argc == types::MAX_OPERANDS)
-                abi::fail(p->loc, "too many instruction operands", 0);
+                abi::fail(p->loc, "too many instruction operands", nullptr);
             c = &insn->constraints[insn->argc++];
             if (abi::take(p, "s"))
                 c->sign = 1;
@@ -68,7 +68,7 @@ static void parse_instruction(types::Target *t, types::Parser *p)
                 abi::expect(p, "u");
             c->width = abi::bounded(p, 32);
             if (!c->width)
-                abi::fail(p->loc, "operand width must be positive", 0);
+                abi::fail(p->loc, "operand width must be positive", nullptr);
             c->align = abi::bounded(p, c->width - 1);
         } while (abi::take(p, ","));
         abi::expect(p, ")");
@@ -78,16 +78,16 @@ static void parse_instruction(types::Target *t, types::Parser *p)
         types::Field *f;
         types::uint64_t bits;
         if (insn->fields == types::MAX_FIELDS)
-            abi::fail(p->loc, "too many instruction fields", 0);
+            abi::fail(p->loc, "too many instruction fields", nullptr);
         f = &insn->field[insn->fields++];
         if (!insn->argc)
-            abi::fail(p->loc, "operand field in operandless instruction", 0);
+            abi::fail(p->loc, "operand field in operandless instruction", nullptr);
         f->dst = abi::bounded(p, 8 * insn->bytes - 1);
         f->width = abi::bounded(p, 8 * insn->bytes - f->dst);
         f->operand = abi::bounded(p, insn->argc - 1);
         f->src = abi::bounded(p, insn->constraints[f->operand].width - 1);
         if (!f->width || f->width + f->src > insn->constraints[f->operand].width)
-            abi::fail(p->loc, "invalid operand field width", 0);
+            abi::fail(p->loc, "invalid operand field width", nullptr);
         bits = mask(f->width) << f->dst;
         if (bits & (insn->word | used))
             abi::fail(p->loc, "instruction fields overlap", insn->name);
@@ -140,7 +140,7 @@ static void parse_rule(types::Target *t, types::Parser *p)
     source::Location loc = p->loc;
     types::Rule *rule;
     if (t->rule_count == types::MAX_RULES)
-        abi::fail(loc, "too many target rules", 0);
+        abi::fail(loc, "too many target rules", nullptr);
     rule = &t->rules[t->rule_count];
     abi::name(p, rule->name);
     if (abi::target_rule(t, rule->name))
@@ -215,7 +215,7 @@ static void validate_rules(const types::Target *t, source::Location loc)
         if (!abi::strcmp(rule->name, "call") && rule->count == 2) {
             validate_split_transfer(t, rule, loc);
             if (t->call_field)
-                abi::fail(loc, "split call relocation starts at the first instruction", 0);
+                abi::fail(loc, "split call relocation starts at the first instruction", nullptr);
             continue;
         }
         if (rule_inputs(t, rule) != (t->branch_flags && !abi::strcmp(rule->name, "branch.zero")
@@ -227,7 +227,7 @@ static void validate_rules(const types::Target *t, source::Location loc)
     if (t->branch_flags) {
         const types::Rule *test = abi::target_rule(t, "branch.test");
         if (!test || rule_inputs(t, test) != 1)
-            abi::fail(loc, "flag-based branches require a one-input branch.test rule", 0);
+            abi::fail(loc, "flag-based branches require a one-input branch.test rule", nullptr);
     }
     if (t->short_call_reloc) {
         const types::Rule *rule = abi::target_rule(t, "call.short");
@@ -235,7 +235,7 @@ static void validate_rules(const types::Target *t, source::Location loc)
             abi::target_bytes(t, rule) != 4 || abi::target_rule(t, "call")->count != 2 ||
             t->short_call_reloc == t->call_reloc || t->short_call_reloc == t->addr_hi_reloc ||
             t->short_call_reloc == t->addr_lo_reloc || t->short_call_reloc == t->absolute_reloc)
-            abi::fail(loc, "invalid short call relocation description", 0);
+            abi::fail(loc, "invalid short call relocation description", nullptr);
     }
     {
         const types::Rule *jump = abi::target_rule(t, "jump.long");
@@ -244,10 +244,10 @@ static void validate_rules(const types::Target *t, source::Location loc)
     }
     if (t->call_field + 4 > abi::target_bytes(t, abi::target_rule(t, "call")) ||
         t->address_field + 4 > abi::target_bytes(t, abi::target_rule(t, "addr.high")))
-        abi::fail(loc, "relocation field exceeds its instruction size", 0);
+        abi::fail(loc, "relocation field exceeds its instruction size", nullptr);
     if (!t->rip_address && (abi::target_bytes(t, abi::target_rule(t, "addr.high")) != 4 ||
                             abi::target_bytes(t, abi::target_rule(t, "addr.low")) != 4))
-        abi::fail(loc, "paired address relocation requires two four-byte instructions", 0);
+        abi::fail(loc, "paired address relocation requires two four-byte instructions", nullptr);
     for (i = 0; i < t->rule_count; ++i) {
         const types::Rule *rule = &t->rules[i];
         types::size_t len = abi::strlen(rule->name);
@@ -267,7 +267,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     const char *slash = abi::strrchr(p->path, '/');
     types::size_t directory = slash ? (types::size_t)(slash - p->path) + 1 : 0;
     source::Location loc = p->loc;
-    types::Target *base = abi::host_resize(0, sizeof *base);
+    types::Target *base = abi::host_resize(nullptr, sizeof *base);
     types::Parser input;
     types::Digest digest;
     const char *imports[2];
@@ -276,7 +276,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::expect(p, ";");
     if (abi::strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != abi::strlen(id))
         abi::fail(loc, "invalid source target ID for machine rules", id);
-    path = abi::host_resize(0, directory + abi::strlen(id) + sizeof ".target");
+    path = abi::host_resize(nullptr, directory + abi::strlen(id) + sizeof ".target");
     abi::memcpy(path, p->path, directory);
     abi::strcpy(path + directory, id);
     abi::strcat(path, ".target");
@@ -385,14 +385,14 @@ static void parse_layout(types::Target *t, types::Parser *p, source::Location lo
     if (!t->int_align || (t->int_align & (t->int_align - 1)) ||
         !t->long_align || (t->long_align & (t->long_align - 1)) ||
         !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
-        abi::fail(loc, "invalid data-layout alignment", 0);
+        abi::fail(loc, "invalid data-layout alignment", nullptr);
     abi::expect(p, ";");
     t->long_size = 8;
     source::Location long_layout = p->loc;
     if (abi::take(p, "layout.long")) {
         t->long_size = abi::bounded(p, 8);
         if ((t->long_size != 4 && t->long_size != 8) || t->long_align > t->long_size)
-            abi::fail(long_layout, "invalid long size or alignment in data layout", 0);
+            abi::fail(long_layout, "invalid long size or alignment in data layout", nullptr);
         abi::expect(p, ";");
     }
     abi::expect(p, "char");
@@ -442,18 +442,18 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     if (abi::take(p, "text.align")) {
         t->text_align = abi::bounded(p, 16);
         if (!t->text_align || (t->text_align & (t->text_align - 1)))
-            abi::fail(loc, "text alignment must be a power of two", 0);
+            abi::fail(loc, "text alignment must be a power of two", nullptr);
         abi::expect(p, ";");
     }
     abi::expect(p, "reloc.call");
     t->call_reloc = abi::bounded(p, 4294967295U);
     if (!t->call_reloc)
-        abi::fail(loc, "call relocation type must be nonzero", 0);
+        abi::fail(loc, "call relocation type must be nonzero", nullptr);
     abi::expect(p, ";");
     if (abi::take(p, "reloc.call.short")) {
         t->short_call_reloc = abi::bounded(p, 4294967295U);
         if (!t->short_call_reloc)
-            abi::fail(loc, "short call relocation type must be nonzero", 0);
+            abi::fail(loc, "short call relocation type must be nonzero", nullptr);
         abi::expect(p, ";");
     }
     abi::expect(p, "reloc.addr");
@@ -465,17 +465,17 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->addr_low_bits = abi::bounded(p, 31);
         if (!t->addr_lo_reloc || !t->addr_low_bits || t->addr_hi_reloc == t->addr_lo_reloc ||
             t->addr_lo_reloc == t->call_reloc)
-            abi::fail(loc, "invalid paired address relocation description", 0);
+            abi::fail(loc, "invalid paired address relocation description", nullptr);
     }
     if (!t->addr_hi_reloc || (t->addr_hi_reloc == t->call_reloc && t->format != types::OBJECT_COFF))
-        abi::fail(loc, "invalid address relocation type", 0);
+        abi::fail(loc, "invalid address relocation type", nullptr);
     abi::expect(p, ";");
     if (abi::take(p, "reloc.absolute")) {
         t->absolute_reloc = abi::bounded(p, 4294967295U);
         t->absolute_reloc_supported = 1;
         if ((!t->absolute_reloc && t->format == types::OBJECT_ELF) || t->absolute_reloc == t->call_reloc ||
             t->absolute_reloc == t->addr_hi_reloc || (!t->rip_address && t->absolute_reloc == t->addr_lo_reloc))
-            abi::fail(loc, "invalid absolute address relocation description", 0);
+            abi::fail(loc, "invalid absolute address relocation description", nullptr);
         abi::expect(p, ";");
     }
     if (abi::take(p, "reloc.pc.end")) {
@@ -486,26 +486,26 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->call_field = abi::bounded(p, 4);
         t->address_field = abi::bounded(p, 4);
         if (!t->rip_address && t->address_field)
-            abi::fail(loc, "paired address relocation starts at its instruction", 0);
+            abi::fail(loc, "paired address relocation starts at its instruction", nullptr);
         abi::expect(p, ";");
     }
     abi::expect(p, "stack");
     t->stack = abi::bounded(p, 63);
     t->alignment = abi::bounded(p, 256);
     if (t->alignment < 8 || (t->alignment & (t->alignment - 1)))
-        abi::fail(loc, "stack alignment must be a power of two of at least 8", 0);
+        abi::fail(loc, "stack alignment must be a power of two of at least 8", nullptr);
     abi::expect(p, ";");
     if (abi::take(p, "stack.return")) {
         t->stack_return = abi::bounded(p, 8);
         if (t->stack_return && t->stack_return != 8)
-            abi::fail(loc, "stack return address must be eight bytes", 0);
+            abi::fail(loc, "stack return address must be eight bytes", nullptr);
         abi::expect(p, ";");
     }
     parse_layout(t, p, loc);
     abi::expect(p, "abi.aggregate");
     t->aggregate_words = abi::bounded(p, 2);
     if (!t->aggregate_words)
-        abi::fail(loc, "aggregate word limit must be positive", 0);
+        abi::fail(loc, "aggregate word limit must be positive", nullptr);
     abi::expect(p, ";");
     if (abi::take(p, "abi.aggregate.full")) {
         t->aggregate_full = 1;
@@ -544,7 +544,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     abi::expect(p, "args");
     while (!abi::take(p, ";")) {
         if (t->argc == types::MAX_REG_ARGS)
-            abi::fail(p->loc, "too many argument registers", 0);
+            abi::fail(p->loc, "too many argument registers", nullptr);
         t->args[t->argc++] = abi::bounded(p, 63);
     }
     abi::expect(p, "result");
@@ -578,39 +578,39 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
 
     if (t->stack == t->link || (regs & ((1UL << t->stack) | (1UL << t->link))))
-        abi::fail(loc, "stack or link register overlaps a reserved register", 0);
+        abi::fail(loc, "stack or link register overlaps a reserved register", nullptr);
     regs |= (1UL << t->stack) | (1UL << t->link);
     if (t->frame_register < 64) {
         types::uint64_t bit = 1UL << t->frame_register;
         if (regs & bit)
-            abi::fail(loc, "frame register overlaps a reserved register", 0);
+            abi::fail(loc, "frame register overlaps a reserved register", nullptr);
         regs |= bit;
     }
     reserved = regs;
     for (i = 0; i < t->argc; ++i) {
         types::uint64_t bit = 1UL << t->args[i];
         if (regs & bit)
-            abi::fail(loc, "overlapping argument register", 0);
+            abi::fail(loc, "overlapping argument register", nullptr);
         regs |= bit;
     }
     if (reserved & (1UL << t->result))
-        abi::fail(loc, "result register overlaps a reserved register", 0);
+        abi::fail(loc, "result register overlaps a reserved register", nullptr);
     regs |= 1UL << t->result;
     if (t->second_result < 64) {
         if (t->second_result == t->result || (reserved & (1UL << t->second_result)))
-            abi::fail(loc, "second result register overlaps a reserved register", 0);
+            abi::fail(loc, "second result register overlaps a reserved register", nullptr);
         regs |= 1UL << t->second_result;
     }
     if (t->indirect_result < 64) {
         types::uint64_t bit = 1UL << t->indirect_result;
         if (regs & bit)
-            abi::fail(loc, "indirect result register overlaps a reserved register", 0);
+            abi::fail(loc, "indirect result register overlaps a reserved register", nullptr);
         regs |= bit;
     }
     for (i = 0; i < 3; ++i) {
         types::uint64_t bit = 1UL << t->scratch[i];
         if (regs & bit)
-            abi::fail(loc, "overlapping scratch register", 0);
+            abi::fail(loc, "overlapping scratch register", nullptr);
         regs |= bit;
     }
     if (abi::take(p, "branch.flags")) {
@@ -672,7 +672,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
 
 static void read_elf_relocations(types::Target *t, const char *target_path)
 {
-    char *path = abi::host_resize(0, abi::strlen(target_path) + sizeof ".reloc");
+    char *path = abi::host_resize(nullptr, abi::strlen(target_path) + sizeof ".reloc");
     char *text;
     types::Parser parser, *p = &parser;
     abi::strcpy(path, target_path);
@@ -753,10 +753,10 @@ extern "C" char *target_import_path(const types::Target *t, const char *target_p
     types::size_t directory;
     char *path;
     if (!t->import_file[0])
-        return 0;
+        return nullptr;
     slash = abi::strrchr(target_path, '/');
     directory = slash ? (types::size_t)(slash - target_path) + 1 : 0;
-    path = abi::host_resize(0, directory + sizeof t->import_file);
+    path = abi::host_resize(nullptr, directory + sizeof t->import_file);
     abi::memcpy(path, target_path, directory);
     abi::strcpy(path + directory, t->import_file);
     return path;
@@ -774,7 +774,7 @@ extern "C" void target_parse_imports(types::Target *t, types::Parser *p)
         abi::fail(p->loc, "library imports require a Mach-O or COFF target", t->name);
     abi::expect(p, macho ? "macho" : "dll");
     if (abi::strcmp(p->text, "\"") || p->token_size < 3 || p->token_size - 2 >= sizeof library)
-        abi::fail(p->loc, "expected a quoted library name", 0);
+        abi::fail(p->loc, "expected a quoted library name", nullptr);
     length = p->token_size - 2;
     abi::memcpy(library, p->token_start + 1, length);
     library[length] = 0;
@@ -850,7 +850,7 @@ extern "C" const char *target_module_constant(const types::Target *target, types
             return "CHAR_MAX";
         }
     }
-    return 0;
+    return nullptr;
 }
 
 extern "C" unsigned target_pointer_size(const types::Target *t)
