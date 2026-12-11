@@ -176,6 +176,14 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             abi::coverage_begin(&coverage, &target);
         abi::module_parse_single(input, module_text, &target, &module, coverage_map ? &coverage : 0,
                                  command->wasm_exports, command->wasm_export_count);
+        if (exe) {
+            for (unsigned i = 0; i < module.count; ++i) {
+                const types::Function *f = &module.functions[i];
+                if (f->declared && !abi::strncmp(f->name, "__ccx_heap_", sizeof "__ccx_heap_" - 1) &&
+                    abi::strcmp(f->name, "__ccx_heap_resize"))
+                    abi::fail(f->loc, "heap operations require ccx build with a manifest linking runtime.heap_abi and an allocator", f->name);
+            }
+        }
     } else {
         char *source = abi::host_read(input);
         abi::parser_init(&p, input, source);

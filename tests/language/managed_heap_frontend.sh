@@ -129,6 +129,15 @@ reject 2:48 'span requires a stable array or heap owner' \
 reject 2:81 'span requires a stable array or heap owner' \
     'struct R { int values[2]; }; int main(void) { struct R r = {{20, 22}}; span int v = (&r)->values; return v[0]; }'
 
+printf 'module tests.single_heap; int main(void) { heap int a[1] = {42}; return a[0]; }\n' > "$tmp/single.ccx"
+if "$ccx" --target="$target" --emit=exe "$tmp/single.ccx" -o "$tmp/single" 2>"$tmp/error"; then
+    printf 'expected a missing heap runtime diagnostic\n' >&2
+    exit 1
+fi
+grep -Fxq "$tmp/single.ccx:1:53: heap operations require ccx build with a manifest linking runtime.heap_abi and an allocator: __ccx_heap_allocate_fields" "$tmp/error"
+test ! -e "$tmp/single"
+"$ccx" --target="$target" --emit=obj "$tmp/single.ccx" -o "$tmp/single.o"
+
 cat > "$tmp/foreach-ir.ccx" <<'EOF'
 module tests.foreach_ir;
 export int sum_current(void)
