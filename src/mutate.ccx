@@ -96,10 +96,10 @@ static const types::Operation *defining(const types::Function *fn, const types::
 {
     int index;
     if (!value->name[0])
-        return 0;
+        return nullptr;
     index = abi::ir_value(fn, value->name);
     if (index < 0 || fn->def[index].order < 0)
-        return 0;
+        return nullptr;
     return &fn->op[fn->def[index].order];
 }
 
@@ -229,13 +229,13 @@ static const types::Global *constant_object(const types::Module *module, const t
     int index;
     if ((op->type != types::I32 && op->type != types::I64) || op->name[0] || op->volatile_access ||
         !address || address->kind != types::ADDRESS)
-        return 0;
+        return nullptr;
     index = abi::ir_global(module, address->name);
     if (index < 0)
-        return 0;
+        return nullptr;
     object = &module->globals[index];
     if (object->declared || object->storage != types::RODATA || !object->initial || object->size != size)
-        return 0;
+        return nullptr;
     return object;
 }
 
@@ -257,7 +257,7 @@ static int moved_by_constant(const types::Module *module, const types::Function 
                                     !abi::strcmp(op->name, "trunc")))
         return moved_by_constant(module, fn, &op->args[0], depth + 1);
     if (op->kind == types::LOAD)
-        return constant_object(module, fn, op) != 0;
+        return constant_object(module, fn, op) != nullptr;
     return op->kind == types::BINARY && op->source_operation == types::SOURCE_EXPLICIT &&
            (!abi::strncmp(op->name, "add.wrap.", 9) || !abi::strncmp(op->name, "sub.wrap.", 9)) &&
            (literal_operand(fn, &op->args[0], &number) || literal_operand(fn, &op->args[1], &number));
@@ -310,7 +310,7 @@ static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
     unsigned b, e, o, depth;
     for (b = 0; b < fn->blocks; ++b) {
         const types::Block *block = &fn->block[b];
-        const types::Operation *last = block->end > block->first ? &fn->op[block->end - 1] : 0;
+        const types::Operation *last = block->end > block->first ? &fn->op[block->end - 1] : nullptr;
         unsigned count = !last ? 0 : last->kind == types::CBR ? 2 : last->kind == types::BR;
         next[2 * b] = next[2 * b + 1] = -1;
         for (e = 0; e < count; ++e)
@@ -389,17 +389,17 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
     const types::Block *arm;
     const types::Operation *jump;
     if (condition->kind != types::CBR || condition->source_operation != types::SOURCE_IF)
-        return 0;
+        return nullptr;
     yes = abi::ir_block(fn, condition->edges[0].label);
     if (yes < 0)
-        return 0;
+        return nullptr;
     arm = &fn->block[yes];
     if (arm->end != arm->first + 1)
-        return 0;
+        return nullptr;
     jump = &fn->op[arm->first];
     if ((jump->source_operation != types::SOURCE_BREAK && jump->source_operation != types::SOURCE_CONTINUE) ||
         !jump->source_fallthrough || abi::strcmp(fn->block[jump->source_fallthrough - 1].name, condition->edges[1].label))
-        return 0;
+        return nullptr;
     return jump;
 }
 
@@ -486,7 +486,7 @@ impl Scan {
     {
         types::TestSuite *suite = self->input->suite;
         types::Mutant *item;
-        unsigned char *tests = 0;
+        unsigned char *tests = nullptr;
         unsigned i;
         if (!(self->groups & group))
             return;
@@ -494,7 +494,7 @@ impl Scan {
             const types::MutationSelection *selection = &suite->selections[i];
             if ((selection->groups & group) && selects(selection, self->fn, self->owner)) {
                 if (!tests) {
-                    tests = abi::host_resize(0, suite->count);
+                    tests = abi::host_resize(nullptr, suite->count);
                     abi::memset(tests, 0, suite->count);
                 }
                 tests[selection->test] = 1;
@@ -1101,7 +1101,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
     scan.input = input;
     scan.cyclic = cyclic;
     scan.logical = logical;
-    scan.matched = abi::host_resize(0, suite->selection_count + 1);
+    scan.matched = abi::host_resize(nullptr, suite->selection_count + 1);
     abi::memset(scan.matched, 0, suite->selection_count + 1);
     for (f = 0; f < module->count; ++f) {
         const types::Function *fn = &module->functions[f];
@@ -1369,9 +1369,9 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
     for (i = end; i != first; --i)
         mutation_at[suite->mutants[i - 1].operation] = i;
 
-    function->op = 0;
-    function->block = 0;
-    function->def = abi::host_resize(0, old.definitions * sizeof *old.def);
+    function->op = nullptr;
+    function->block = nullptr;
+    function->def = abi::host_resize(nullptr, old.definitions * sizeof *old.def);
     function->def_capacity = old.definitions;
     abi::memcpy(function->def, old.def, old.definitions * sizeof *old.def);
     function->operations = function->blocks = function->op_capacity = function->block_capacity = 0;
@@ -1406,7 +1406,7 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
                 path.alternative(op, &suite->mutants[index], definition, joined, join);
                 path.enter(next);
             }
-            path.alternative(op, 0, definition, joined, join);
+            path.alternative(op, nullptr, definition, joined, join);
             if (joined) {
                 if (definition >= 0) {
                     types::Block *block = &function->block[join];
@@ -1438,7 +1438,7 @@ static void define_bound(types::Module *module, source::Location loc, const char
     types::Global *bound = new_global(module, loc, name);
     unsigned i;
     bound->storage = types::RODATA;
-    bound->initial = abi::host_resize(0, 4);
+    bound->initial = abi::host_resize(nullptr, 4);
     for (i = 0; i < 4; ++i)
         bound->initial[i] = (unsigned char)(value >> (8 * i));
 }
@@ -1465,7 +1465,7 @@ static void define_strings(types::Module *module, const types::TestSuite *suite,
         }
     }
     if (module->global_count + (sizes[0] != 0) + (sizes[1] != 0) > types::MAX_GLOBALS)
-        abi::fail(loc, "no space for mutation string objects", 0);
+        abi::fail(loc, "no space for mutation string objects", nullptr);
     for (i = 0; i < 2; ++i) {
         if (sizes[i]) {
             types::Global *object = new_global(module, loc, string_objects[i]);
@@ -1473,7 +1473,7 @@ static void define_strings(types::Module *module, const types::TestSuite *suite,
             object->alignment = 1;
             object->storage = types::RODATA;
             object->internal = 1;
-            object->initial = abi::host_resize(0, object->size);
+            object->initial = abi::host_resize(nullptr, object->size);
             abi::memset(object->initial, 0, object->size);
             if (i)
                 abi::memcpy(object->initial, other_string, sizeof other_string);
@@ -1486,7 +1486,7 @@ static void declare_runtime(types::Module *module, source::Location loc, unsigne
     types::Function *hit;
     types::Global *active;
     if (module->count == types::MAX_FUNCS || module->global_count + MUTATION_RUNTIME_GLOBALS > types::MAX_GLOBALS)
-        abi::fail(loc, "no space for mutation runtime declarations", 0);
+        abi::fail(loc, "no space for mutation runtime declarations", nullptr);
     hit = &module->functions[module->count++];
     hit->loc = loc;
     hit->declared = 1;
@@ -1551,7 +1551,7 @@ static void plan_batches(const types::Module *module, const types::Target *targe
 {
     unsigned first = 0;
     types::size_t rodata = 0;
-    suite->batches = abi::host_resize(0, suite->mutant_count * sizeof *suite->batches);
+    suite->batches = abi::host_resize(nullptr, suite->mutant_count * sizeof *suite->batches);
     while (first < suite->mutant_count) {
         types::MutationBatch *batch = &suite->batches[suite->batch_count++];
         unsigned end = first, function = types::MAX_FUNCS, site = suite->site_count;
@@ -1570,7 +1570,7 @@ static void plan_batches(const types::Module *module, const types::Target *targe
                 break;
             if (item->group == types::MUT_STRING) {
                 unsigned kind = item->operand, size = replacement_size(item);
-                const char *limit = 0;
+                const char *limit = nullptr;
                 if (!rodata)
                     rodata = mutation_rodata(module, target);
                 if (strings[kind] < size) {
@@ -1607,7 +1607,7 @@ extern "C" void ir_plan_mutations(types::Module *module, const types::Target *ta
     types::TestSuite *suite = input->suite;
     find_candidates(module, input);
     if (!suite->mutant_count)
-        abi::fail((source::Location){0}, "no eligible mutation candidates", 0);
+        abi::fail((source::Location){0}, "no eligible mutation candidates", nullptr);
     plan_batches(module, target, suite);
 }
 

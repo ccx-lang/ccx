@@ -447,23 +447,23 @@ static void promote_locals(types::Function *f, PassState *state)
         count += scalar_allocation(&f->op[i]);
     if (!count)
         return;
-    p = abi::host_resize(0, sizeof *p);
+    p = abi::host_resize(nullptr, sizeof *p);
     abi::memset(p, 0, sizeof *p);
     p->slot_count = count;
     p->pointer_width = state->pointer_width;
-    p->slots = abi::host_resize(0, count * sizeof *p->slots);
+    p->slots = abi::host_resize(nullptr, count * sizeof *p->slots);
     abi::memset(p->slots, 0, count * sizeof *p->slots);
     analyze_promotion(p, f);
     for (i = 0; i < count; ++i)
         select_scalar(p, f, &p->slots[i]);
     if (p->promoted) {
         unsigned cells = f->blocks * p->promoted;
-        ScalarValue *values = abi::host_resize(0, cells * sizeof *values);
+        ScalarValue *values = abi::host_resize(nullptr, cells * sizeof *values);
         ScalarValue *aliases;
         unsigned char replaced[types::MAX_VALUES] = {0};
         abi::memset(values, 0, cells * sizeof *values);
         add_scalar_parameters(p, f);
-        aliases = abi::host_resize(0, f->definitions * sizeof *aliases);
+        aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
         for (i = 0; i < p->reachable.count; ++i)
             rename_block(p, f, state, p->reachable.sequence[i], values, aliases, replaced);
         wire_scalar_edges(p, f, values);
@@ -598,7 +598,7 @@ typedef struct {
 
 static void propagate_constants(types::Function *f, PassState *state)
 {
-    Constant *constants = abi::host_resize(0, f->definitions * sizeof *constants);
+    Constant *constants = abi::host_resize(nullptr, f->definitions * sizeof *constants);
     Reachability r;
     unsigned b, i, j;
     if (f->definitions)
@@ -707,8 +707,8 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
     Rewrite output = {0};
     unsigned b, i, blocks = 0;
     output.fast_memcpy = fast_memcpy;
-    output.operations = abi::host_resize(0, l->count * sizeof *f->op);
-    output.definitions = abi::host_resize(0, f->definitions * sizeof *f->def);
+    output.operations = abi::host_resize(nullptr, l->count * sizeof *f->op);
+    output.definitions = abi::host_resize(nullptr, f->definitions * sizeof *f->def);
     output.def_count = f->argc;
     if (f->argc)
         abi::memcpy(output.definitions, f->def, f->argc * sizeof *f->def);
@@ -750,7 +750,7 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
 static void eliminate_dead_code(types::Function *f, PassState *state)
 {
     Reachability r;
-    Liveness *l = abi::host_resize(0, sizeof *l);
+    Liveness *l = abi::host_resize(nullptr, sizeof *l);
     unsigned b, i, j;
     abi::memset(l, 0, sizeof *l);
     reachable(&r, f);
@@ -787,7 +787,7 @@ static void check_target_operations(const types::Target *target, const types::Fu
         const types::Rule *rule;
         types::int64_t args[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], op->args[1].integer};
         if (op->kind == types::ALLOC && op->alignment > target->alignment)
-            abi::fail(op->loc, "stack object alignment exceeds target frame alignment", 0);
+            abi::fail(op->loc, "stack object alignment exceeds target frame alignment", nullptr);
         if (op->kind != types::BINARY)
             continue;
         abi::strcpy(name, op->name);
@@ -838,8 +838,8 @@ static void lower_wasm_locals(types::Module *module, const types::Target *target
 
 extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
 {
-    static const types::IRPass basic[] = {{"optimize", optimize_basic, 0}};
-    static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, 0}};
+    static const types::IRPass basic[] = {{"optimize", optimize_basic, nullptr}};
+    static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, nullptr}};
     if (target->format == types::OBJECT_WASM && strategy == types::OPT_NONE)
         abi::ir_process(module, target, wasm_locals, 1);
     else

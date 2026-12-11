@@ -4,7 +4,7 @@ import runtime.args as args;
 
 extern "C" void ccx_args_init(struct args::Parser *parser, int argc, char **argv, int first, args::Syntax syntax)
 {
-    *parser = (struct args::Parser){argc, argv, first, syntax, 0, 0};
+    *parser = (struct args::Parser){argc, argv, first, syntax, nullptr, 0};
 }
 
 static char *after_spelling(char *text, const char *spelling)
@@ -13,7 +13,7 @@ static char *after_spelling(char *text, const char *spelling)
         ++text;
         ++spelling;
     }
-    return *spelling ? 0 : text;
+    return *spelling ? nullptr : text;
 }
 
 static args::Result consume_option(struct args::Parser *parser, const struct args::Option *option,
@@ -44,7 +44,7 @@ static args::Result read_spelling(struct args::Parser *parser, const struct args
         if (option->form == args::VALUE && *suffix == '=')
             return consume_option(parser, option, suffix + 1, argument);
         if (!*suffix)
-            return consume_option(parser, option, 0, argument);
+            return consume_option(parser, option, nullptr, argument);
     }
     return args::UNKNOWN;
 }
@@ -57,21 +57,21 @@ static args::Result read_short(struct args::Parser *parser, const struct args::O
     unsigned i;
     argument->text = parser->argv[parser->index - 1];
     argument->short_name = *name;
-    parser->short_tail = *suffix ? suffix : 0;
+    parser->short_tail = *suffix ? suffix : nullptr;
     for (i = 0; i < count; ++i) {
         const struct args::Option *option = &options[i];
         const char *spelling = option->spelling;
         if (spelling[0] != '-' || spelling[1] != *name || spelling[2])
             continue;
         if (option->form == args::FLAG)
-            return consume_option(parser, option, 0, argument);
+            return consume_option(parser, option, nullptr, argument);
         if (option->form == args::NEXT_VALUE && *suffix)
             continue;
         /* A value ends the group. The rest of the token belongs to the option. */
-        parser->short_tail = 0;
+        parser->short_tail = nullptr;
         if (option->form == args::INLINE_VALUE || *suffix)
             return consume_option(parser, option, suffix, argument);
-        return consume_option(parser, option, 0, argument);
+        return consume_option(parser, option, nullptr, argument);
     }
     return args::UNKNOWN;
 }

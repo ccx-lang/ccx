@@ -325,7 +325,7 @@ static unsigned char *elf_image_at(const types::Target *target, const types::Mod
     data_rela[types::RODATA] = data_rela[types::DATA] + data_rela_size[types::DATA];
     shoff = data_rela[types::RODATA] + data_rela_size[types::RODATA];
     image_size = shoff + sections * SECTION_HEADER;
-    image = abi::host_resize(0, image_size);
+    image = abi::host_resize(nullptr, image_size);
     abi::memset(image, 0, image_size);
 
     abi::memcpy(image, "\177ELF\2\1\1", 7);
@@ -453,7 +453,7 @@ static unsigned char *elf_image_at(const types::Target *target, const types::Mod
 extern "C" unsigned char *elf_image(const types::Target *target, const types::Module *module, types::Code *code,
                          int executable, types::size_t *image_length)
 {
-    return elf_image_at(target, module, code, executable, 0, image_length);
+    return elf_image_at(target, module, code, executable, nullptr, image_length);
 }
 
 extern "C" void elf_write(const char *path, const types::Target *target, const types::Module *module, types::Code *code, int executable)
@@ -472,7 +472,7 @@ typedef struct {
 static Span range(Span file, types::uint64_t offset, types::uint64_t size, source::Location loc)
 {
     if (offset > file.size || size > file.size - offset)
-        abi::fail(loc, "ELF range falls outside file", 0);
+        abi::fail(loc, "ELF range falls outside file", nullptr);
     return (Span){file.bytes + (types::size_t)offset, (types::size_t)size};
 }
 
@@ -486,7 +486,7 @@ static Span section_contents(Span file, Span table, unsigned index,
 {
     const unsigned char *sh = section_header(table, index);
     if (abi::get_le(sh + 4, 4) != type)
-        abi::fail(loc, "unexpected ccx ELF section type", 0);
+        abi::fail(loc, "unexpected ccx ELF section type", nullptr);
     return range(file, abi::get_le(sh + 24, 8), abi::get_le(sh + 32, 8), loc);
 }
 
@@ -495,7 +495,7 @@ static const char *symbol_name(Span strings, types::uint64_t offset, source::Loc
     Span text = range(strings, offset, 0, loc);
     const unsigned char *end = abi::memchr(text.bytes, 0, strings.size - (types::size_t)offset);
     if (!end || end == text.bytes || end - text.bytes >= types::NAME_SIZE)
-        abi::fail(loc, "invalid ELF symbol name", 0);
+        abi::fail(loc, "invalid ELF symbol name", nullptr);
     return (const char *)text.bytes;
 }
 
@@ -563,7 +563,7 @@ static unsigned register_symbol(types::Module *module, const char *name, source:
             abi::fail(loc, "duplicate linked symbol", name);
     } else {
         if (module->count == types::MAX_FUNCS)
-            abi::fail(loc, "too many linked symbols", 0);
+            abi::fail(loc, "too many linked symbols", nullptr);
         id = (int)module->count++;
         f = &module->functions[id];
         abi::strcpy(f->name, name);
@@ -625,7 +625,7 @@ static unsigned register_global(types::Module *module, const char *name, source:
             abi::fail(loc, "duplicate linked symbol", name);
     } else {
         if (module->global_count == types::MAX_GLOBALS)
-            abi::fail(loc, "too many linked global objects", 0);
+            abi::fail(loc, "too many linked global objects", nullptr);
         previous = (int)module->global_count++;
         g = &module->globals[previous];
         abi::strcpy(g->name, name);
@@ -729,65 +729,65 @@ static void link_relocations(const types::Target *target, types::Code *code, sou
         LinkedSymbol s;
         types::Fixup *fix;
         if (index < first || index >= symbols.size / SYMBOL || offset >= text.size)
-            abi::fail(loc, "malformed ELF relocation", 0);
+            abi::fail(loc, "malformed ELF relocation", nullptr);
         s = ids[index - first];
         if (type == target->call_reloc) {
             if (s.kind != types::FIX_FUNCTION_ADDRESS || origin < target->call_field ||
                 addend != (types::uint64_t)relocation_addend(target, call, target->call_field))
-                abi::fail(loc, "unsupported or malformed call relocation", 0);
+                abi::fail(loc, "unsupported or malformed call relocation", nullptr);
             origin -= target->call_field;
             if (text.size - origin < call_size || abi::memcmp(text.bytes + origin, call_bytes, call_size))
-                abi::fail(loc, "unsupported or malformed call relocation", 0);
+                abi::fail(loc, "unsupported or malformed call relocation", nullptr);
             last = origin + call_size - 1;
             s.kind = types::FIX_CALL;
         } else if (type && type == target->short_call_reloc) {
             if (s.kind != types::FIX_FUNCTION_ADDRESS || addend || text.size - origin < sizeof short_bytes ||
                 abi::memcmp(text.bytes + origin, short_bytes, sizeof short_bytes))
-                abi::fail(loc, "unsupported or malformed short call relocation", 0);
+                abi::fail(loc, "unsupported or malformed short call relocation", nullptr);
             last = origin + sizeof short_bytes - 1;
             s.kind = types::FIX_SHORT_CALL;
         } else if (type == target->addr_hi_reloc && target->rip_address) {
             const types::Rule *address = abi::target_rule(target, "addr.high");
             if (origin < target->address_field ||
                 addend != (types::uint64_t)relocation_addend(target, address, target->address_field))
-                abi::fail(loc, "malformed relative address relocation", 0);
+                abi::fail(loc, "malformed relative address relocation", nullptr);
             origin -= target->address_field;
             if (text.size - origin < address_size ||
                 abi::memcmp(text.bytes + origin, address_bytes, address_size))
-                abi::fail(loc, "malformed relative address relocation", 0);
+                abi::fail(loc, "malformed relative address relocation", nullptr);
             last = origin + address_size - 1;
         } else if (type == target->addr_hi_reloc) {
             const unsigned char *lo, *anchor;
             types::uint64_t lo_info, lo_index;
             if (text.size - offset < 8 || relocs.size - i < 2 * RELA || addend)
-                abi::fail(loc, "incomplete or malformed ELF address relocation pair", 0);
+                abi::fail(loc, "incomplete or malformed ELF address relocation pair", nullptr);
             lo = r + RELA;
             lo_info = abi::get_le(lo + 8, 8);
             lo_index = lo_info >> 32;
             if (abi::get_le(lo, 8) != offset + 4 || abi::get_le(lo + 16, 8) ||
                 (types::uint32_t)lo_info != target->addr_lo_reloc)
-                abi::fail(loc, "malformed ELF address relocation pair", 0);
+                abi::fail(loc, "malformed ELF address relocation pair", nullptr);
             if (target->page_address) {
                 if (lo_index != index)
-                    abi::fail(loc, "page address relocations must name the same symbol", 0);
+                    abi::fail(loc, "page address relocations must name the same symbol", nullptr);
             } else {
                 if (lo_index < 2 || lo_index >= first)
-                    abi::fail(loc, "malformed ELF address relocation pair", 0);
+                    abi::fail(loc, "malformed ELF address relocation pair", nullptr);
                 anchor = symbols.bytes + lo_index * SYMBOL;
                 if (anchor[4] || abi::get_le(anchor + 6, 2) != TEXT || abi::get_le(anchor + 8, 8) != offset ||
                     abi::get_le(anchor + 16, 8))
-                    abi::fail(loc, "address relocation does not reference its local high anchor", 0);
+                    abi::fail(loc, "address relocation does not reference its local high anchor", nullptr);
             }
             abi::code_check_address(target, loc, text.bytes + offset);
             last += 7;
             i += RELA;
         } else {
-            abi::fail(loc, "unsupported ELF relocation type", 0);
+            abi::fail(loc, "unsupported ELF relocation type", nullptr);
         }
         if ((have_previous && origin <= previous) || origin % target->text_align)
-            abi::fail(loc, "malformed ELF relocation", 0);
+            abi::fail(loc, "malformed ELF relocation", nullptr);
         if (code->fix_count == types::MAX_FIXUPS)
-            abi::fail(loc, "too many linked relocations", 0);
+            abi::fail(loc, "too many linked relocations", nullptr);
         previous = last;
         have_previous = 1;
         fix = &code->fixups[code->fix_count++];
@@ -809,7 +809,7 @@ static void link_data_relocations(const types::Target *target, types::Code *code
     if (abi::get_le(section_meta + 40, 4) != SYMTAB ||
         abi::get_le(section_meta + 44, 4) != storage_section(storage) ||
         abi::get_le(section_meta + 56, 8) != RELA || relocs.size % RELA)
-        abi::fail(loc, "invalid ELF data relocation table", 0);
+        abi::fail(loc, "invalid ELF data relocation table", nullptr);
     for (i = 0; i < relocs.size; i += RELA) {
         const unsigned char *r = relocs.bytes + i;
         types::uint64_t offset = abi::get_le(r, 8), info = abi::get_le(r + 8, 8), index = info >> 32;
@@ -817,7 +817,7 @@ static void link_data_relocations(const types::Target *target, types::Code *code
         if (!target->absolute_reloc || (types::uint32_t)info != target->absolute_reloc ||
             index < first || index >= symbols ||
             offset > data->size || data->size - offset < 8)
-            abi::fail(loc, "malformed ELF data relocation", 0);
+            abi::fail(loc, "malformed ELF data relocation", nullptr);
         symbol = &ids[index - first];
         abi::code_add_data_fixup(code, target, (types::DataFixup){loc, data->offset + (types::size_t)offset,
                             storage, symbol->id, symbol->kind == types::FIX_FUNCTION_ADDRESS,
@@ -861,7 +861,7 @@ static const char *elf_string(Span strings, types::uint64_t offset, source::Loca
 {
     Span start = range(strings, offset, 0, loc);
     if (!abi::memchr(start.bytes, 0, strings.size - (types::size_t)offset))
-        abi::fail(loc, "unterminated ELF string", 0);
+        abi::fail(loc, "unterminated ELF string", nullptr);
     return (const char *)start.bytes;
 }
 
@@ -920,20 +920,20 @@ static ElfReference external_symbol(types::Module *module, Span strings, const u
     if (binding == 0 && kind == 4)
         return ref;
     if (binding > 1 || (kind != 0 && kind != 1 && kind != 2 && kind != 3))
-        abi::fail(loc, "unsupported external ELF symbol binding or type", 0);
+        abi::fail(loc, "unsupported external ELF symbol binding or type", nullptr);
     if (!index) {
         if (binding != 1 || offset || size)
-            abi::fail(loc, "malformed undefined external ELF symbol", 0);
+            abi::fail(loc, "malformed undefined external ELF symbol", nullptr);
         ref.name = symbol_name(strings, abi::get_le(s, 4), loc);
         return ref;
     }
     if (index >= section_count)
-        abi::fail(loc, "unsupported external ELF symbol section", 0);
+        abi::fail(loc, "unsupported external ELF symbol section", nullptr);
     section = &sections[index];
     if (!section->position.section)
         return ref;
     if (offset > section->size || size > section->size - offset)
-        abi::fail(loc, "external ELF symbol falls outside its section", 0);
+        abi::fail(loc, "external ELF symbol falls outside its section", nullptr);
     ref.position = (ElfPosition){section->position.section, section->position.offset + (types::size_t)offset};
     if (!binding)
         return ref;
@@ -941,7 +941,7 @@ static ElfReference external_symbol(types::Module *module, Span strings, const u
     if (ref.position.section == LINK_TEXT && (kind == 2 || kind == 0)) {
         if (offset == section->size)
             abi::fail(loc, "external ELF function has no code", name);
-        register_symbol(module, name, loc, 0, 0, ref.position.offset, (types::size_t)size, 0);
+        register_symbol(module, name, loc, 0, 0, ref.position.offset, (types::size_t)size, nullptr);
     } else if (ref.position.section != LINK_TEXT && (kind == 1 || kind == 0)) {
         alignment = section->alignment;
         while (offset % alignment)
@@ -972,9 +972,9 @@ static void external_relocations(const types::Target *target, ElfLink *link, Spa
     if (!table.size)
         return;
     if (section->has_relocations || section->position.section == types::BSS + 1 || table.size % RELA)
-        abi::fail(loc, "invalid external ELF relocation section", 0);
+        abi::fail(loc, "invalid external ELF relocation section", nullptr);
     section->has_relocations = 1;
-    used = abi::host_resize(0, section->size / 8 + 1);
+    used = abi::host_resize(nullptr, section->size / 8 + 1);
     abi::memset(used, 0, section->size / 8 + 1);
     for (i = 0; i < table.size; i += RELA) {
         const unsigned char *r = table.bytes + i;
@@ -987,7 +987,7 @@ static void external_relocations(const types::Target *target, ElfLink *link, Spa
         reloc = external_reloc(target, number, loc);
         if (reloc.kind == types::ELF_RELAX) {
             if (index || abi::get_le(r + 16, 8) || offset >= section->size)
-                abi::fail(loc, "malformed external ELF relaxation hint", 0);
+                abi::fail(loc, "malformed external ELF relaxation hint", nullptr);
             continue;
         }
         width = reloc.kind == types::ELF_ABS64 || reloc.kind == types::ELF_RV_CALL ? 8 : 4;
@@ -995,16 +995,16 @@ static void external_relocations(const types::Target *target, ElfLink *link, Spa
             (!refs[index].position.section && !refs[index].name) ||
             (reloc.kind >= types::ELF_ARM_BRANCH26 &&
              (section->position.section != LINK_TEXT || (offset & 3))))
-            abi::fail(loc, "invalid external ELF relocation reference", 0);
+            abi::fail(loc, "invalid external ELF relocation reference", nullptr);
         for (j = 0; j < width; ++j) {
             types::size_t byte = (types::size_t)offset + j;
             unsigned bit = 1u << (byte % 8);
             if (used[byte / 8] & bit)
-                abi::fail(loc, "overlapping external ELF relocations", 0);
+                abi::fail(loc, "overlapping external ELF relocations", nullptr);
             used[byte / 8] |= (unsigned char)bit;
         }
         if (link->count == types::MAX_FIXUPS)
-            abi::fail(loc, "too many external ELF relocations", 0);
+            abi::fail(loc, "too many external ELF relocations", nullptr);
         if (link->count == link->capacity) {
             link->capacity = link->capacity ? link->capacity * 2 : 64;
             link->patch = abi::host_resize(link->patch, link->capacity * sizeof(ElfPatch));
@@ -1026,7 +1026,7 @@ static void link_external_object(const types::Target *target, types::Module *mod
                                  ElfLink *link, Span file, Span table, Span section_names, unsigned count,
                                  source::Location loc)
 {
-    ElfInputSection *sections = abi::host_resize(0, count * sizeof(ElfInputSection));
+    ElfInputSection *sections = abi::host_resize(nullptr, count * sizeof(ElfInputSection));
     unsigned i, symbol_table = 0, string_table;
     Span symbols, strings;
     ElfReference *refs;
@@ -1045,16 +1045,16 @@ static void link_external_object(const types::Target *target, types::Module *mod
             link->text_align = sections[i].alignment;
     }
     if (!symbol_table)
-        abi::fail(loc, "missing external ELF symbol table", 0);
+        abi::fail(loc, "missing external ELF symbol table", nullptr);
     string_table = (unsigned)abi::get_le(section_header(table, symbol_table) + 40, 4);
     if (!string_table || string_table >= count)
-        abi::fail(loc, "invalid external ELF string table index", 0);
+        abi::fail(loc, "invalid external ELF string table index", nullptr);
     symbols = section_contents(file, table, symbol_table, 2, loc);
     strings = section_contents(file, table, string_table, 3, loc);
     n = symbols.size / SYMBOL;
     if (!n || symbols.size % SYMBOL || n > types::MAX_FIXUPS)
-        abi::fail(loc, "invalid external ELF symbol table size", 0);
-    refs = abi::host_resize(0, n * sizeof(ElfReference));
+        abi::fail(loc, "invalid external ELF symbol table size", nullptr);
+    refs = abi::host_resize(nullptr, n * sizeof(ElfReference));
     refs[0] = (ElfReference){0};
     for (j = 1; j < n; ++j)
         refs[j] = external_symbol(module, strings, symbols.bytes + j * SYMBOL, sections, count, loc);
@@ -1065,11 +1065,11 @@ static void link_external_object(const types::Target *target, types::Module *mod
             continue;
         applies_to = (unsigned)abi::get_le(sh + 44, 4);
         if (!applies_to || applies_to >= count)
-            abi::fail(loc, "invalid external ELF relocation target section", 0);
+            abi::fail(loc, "invalid external ELF relocation target section", nullptr);
         if (!sections[applies_to].position.section)
             continue;
         if (kind != 4 || abi::get_le(sh + 40, 4) != symbol_table || abi::get_le(sh + 56, 8) != RELA)
-            abi::fail(loc, "unsupported external ELF relocation table", 0);
+            abi::fail(loc, "unsupported external ELF relocation table", nullptr);
         external_relocations(target, link, section_contents(file, table, i, 4, loc),
                              refs, n, &sections[applies_to], loc);
     }
@@ -1103,7 +1103,7 @@ static void elf_check_value(const ElfPatch *patch, types::int64_t value, unsigne
 {
     types::int64_t limit = 1L << (bits - 1);
     if (value < -limit || value >= limit || value % alignment)
-        abi::fail(patch->loc, "external ELF relocation falls outside its encoding range or alignment", 0);
+        abi::fail(patch->loc, "external ELF relocation falls outside its encoding range or alignment", nullptr);
 }
 
 static void patch_riscv(const ElfPatch *patch, unsigned char *p, types::int64_t value)
@@ -1135,7 +1135,7 @@ static void patch_riscv(const ElfPatch *patch, unsigned char *p, types::int64_t 
         word = (word & 0x1fff07fU) | ((bits & 0xfe0U) << 20) | ((bits & 0x1fU) << 7);
         break;
     default:
-        abi::fail(patch->loc, "invalid RISC-V relocation operation", 0);
+        abi::fail(patch->loc, "invalid RISC-V relocation operation", nullptr);
     }
     abi::put_le(p, word, 4);
 }
@@ -1150,7 +1150,7 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
         return;
     }
     if (address > 4294967295UL)
-        abi::fail(patch->loc, "external ELF relocation address exceeds image range", 0);
+        abi::fail(patch->loc, "external ELF relocation address exceeds image range", nullptr);
     value = (types::int64_t)address;
     delta = value - (types::int64_t)place;
     switch (patch->reloc.kind) {
@@ -1177,7 +1177,7 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
     case types::ELF_ARM_LO12:
         word = (unsigned)address & 4095U;
         if (word & ((1u << patch->reloc.shift) - 1))
-            abi::fail(patch->loc, "unaligned external ELF page offset", 0);
+            abi::fail(patch->loc, "unaligned external ELF page offset", nullptr);
         abi::put_le(p, (abi::get_le(p, 4) & 0xffc003ffUL) | ((word >> patch->reloc.shift) << 10), 4);
         break;
     case types::ELF_RV_CALL:
@@ -1198,12 +1198,12 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
 static void resolve_external_elf(ElfLink *link, const types::Module *module, types::Code *code,
                                  const types::size_t offsets[LINK_TEXT + 1])
 {
-    unsigned i, *highs = 0;
+    unsigned i, *highs = nullptr;
     for (i = 0; i < link->count; ++i) {
         ElfPatch *patch = &link->patch[i];
         if (patch->reloc.kind == types::ELF_RV_PCREL_HI20) {
             if (!highs) {
-                highs = abi::host_resize(0, (code->size / 4 + 1) * sizeof(unsigned));
+                highs = abi::host_resize(nullptr, (code->size / 4 + 1) * sizeof(unsigned));
                 abi::memset(highs, 0, (code->size / 4 + 1) * sizeof(unsigned));
             }
             highs[patch->site.offset / 4] = i + 1;
@@ -1218,7 +1218,7 @@ static void resolve_external_elf(ElfLink *link, const types::Module *module, typ
             ElfPosition label = patch->symbol;
             if (patch->addend || label.section != LINK_TEXT || label.offset >= code->size ||
                 label.offset % 4 || !highs || !highs[label.offset / 4])
-                abi::fail(patch->loc, "external ELF low relocation has no matching high relocation", 0);
+                abi::fail(patch->loc, "external ELF low relocation has no matching high relocation", nullptr);
             referent = &link->patch[highs[label.offset / 4] - 1];
             anchor = position_address(label, offsets);
         }
@@ -1276,19 +1276,19 @@ static void link_object(const types::Target *target, types::Module *module, type
     symbols = syms.size / SYMBOL;
     if (abi::get_le(section_meta + 40, 4) != STRTAB || abi::get_le(section_meta + 56, 8) != SYMBOL ||
         syms.size % SYMBOL || first_global < 2 || first_global > symbols)
-        abi::fail(loc, "invalid ELF symbol table", 0);
+        abi::fail(loc, "invalid ELF symbol table", nullptr);
     while (first_named < first_global && !syms.bytes[first_named * SYMBOL + 4])
         first_named++;
     type_stride = types.size == (symbols - first_named) * LEGACY_FN_TYPES ? LEGACY_FN_TYPES : FN_TYPES;
     if (symbols - first_named > types::MAX_FUNCS + types::MAX_GLOBALS ||
         types.size != (symbols - first_named) * type_stride)
-        abi::fail(loc, "invalid ELF symbol table", 0);
+        abi::fail(loc, "invalid ELF symbol table", nullptr);
     section_meta = section_header(table, RELATEXT);
     if (abi::get_le(section_meta + 40, 4) != SYMTAB || abi::get_le(section_meta + 44, 4) != TEXT ||
         abi::get_le(section_meta + 56, 8) != RELA || relocs.size % RELA)
-        abi::fail(loc, "invalid ELF relocation table", 0);
+        abi::fail(loc, "invalid ELF relocation table", nullptr);
     if (text.size % target->text_align || text.size > types::MAX_CODE - start)
-        abi::fail(loc, "object code exceeds size limit or is misaligned", 0);
+        abi::fail(loc, "object code exceeds size limit or is misaligned", nullptr);
     abi::memcpy(code->bytes + start, text.bytes, text.size);
     code->size += text.size;
     link_sections(table, file, code, data, loc);
@@ -1337,7 +1337,7 @@ static void finish_link(const types::Target *target, types::Module *symbols, typ
     if (start_data >= 0)
         abi::fail(symbols->globals[start_data].loc, "symbol reserved by executable startup", "_start");
     if (main_id < 0 || symbols->functions[main_id].declared)
-        abi::fail((source::Location){0}, "missing main definition", 0);
+        abi::fail((source::Location){0}, "missing main definition", nullptr);
     main = &symbols->functions[main_id];
     if (main->link_untyped) {
         abi::ir_reserve_definitions(main, 2, main->loc);
@@ -1426,13 +1426,13 @@ static void bare_layout(ElfPlacement *placement, const char *path, const types::
     abi::parser_init(&p, path, source);
     abi::expect(&p, "memory");
     if (abi::unsigned_number(&p) != 1)
-        abi::fail(p.loc, "unsupported bare ELF layout version", 0);
+        abi::fail(p.loc, "unsupported bare ELF layout version", nullptr);
     abi::expect(&p, ";");
     abi::expect(&p, "ram");
     ram = abi::unsigned_number(&p);
     size = abi::unsigned_number(&p);
     if (!size || ram > 0xffffffffUL || size > 0xffffffffUL - ram)
-        abi::fail(p.loc, "invalid bare ELF RAM range", 0);
+        abi::fail(p.loc, "invalid bare ELF RAM range", nullptr);
     ram_end = ram + size;
     abi::expect(&p, ";");
     abi::expect(&p, "text");
@@ -1461,7 +1461,7 @@ static void bare_layout(ElfPlacement *placement, const char *path, const types::
     placement->stack_top = abi::unsigned_number(&p);
     size = abi::unsigned_number(&p);
     if (!size || size % target->alignment)
-        abi::fail(p.loc, "invalid bare ELF stack size", 0);
+        abi::fail(p.loc, "invalid bare ELF stack size", nullptr);
     placement->stack_top = bare_range(&p, "stack", placement->stack_top, size, end, ram_end, target->alignment);
     abi::expect(&p, ";");
     abi::expect(&p, "");
@@ -1492,10 +1492,10 @@ static void bare_virt_entry(const types::Target *target, types::Module *symbols,
     if (target->machine != 243 || abi::strcmp(target->arch, "riscv64") || abi::strcmp(target->abi, "lp64"))
         abi::fail(loc, "rv64.virt startup requires an RV64 LP64 target", target->name);
     if (boot < 0 || symbols->functions[boot].declared)
-        abi::fail(loc, "rv64.virt startup requires a definition of ccx_boot", 0);
+        abi::fail(loc, "rv64.virt startup requires a definition of ccx_boot", nullptr);
     function = &symbols->functions[boot];
     if (function->link_untyped || function->argc || function->result != types::VOID)
-        abi::fail(function->loc, "rv64.virt startup requires void ccx_boot(void)", 0);
+        abi::fail(function->loc, "rv64.virt startup requires void ccx_boot(void)", nullptr);
     if (abi::strlen(entry) >= types::NAME_SIZE)
         abi::fail(loc, "bare ELF startup symbol is too long", entry);
     abi::code_rv64_virt_start(code, target, loc, stack, bss_start, bss_end, (unsigned)boot);

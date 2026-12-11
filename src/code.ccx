@@ -82,7 +82,7 @@ impl Emitter {
         types::int64_t operands[types::MAX_OPERANDS] = {a, b, c};
         unsigned size = abi::target_bytes(self->target, rule);
         if (self->code->size > types::MAX_CODE - size)
-            abi::fail(loc, "machine code exceeds size limit", 0);
+            abi::fail(loc, "machine code exceeds size limit", nullptr);
         abi::target_encode(self->target, rule, operands, loc, self->code->bytes + self->code->size);
         self->code->size += size;
     }
@@ -121,7 +121,7 @@ impl Emitter {
     {
         types::Fixup *fix;
         if (self->code->fix_count == types::MAX_FIXUPS)
-            abi::fail(loc, "too many unresolved code references", 0);
+            abi::fail(loc, "too many unresolved code references", nullptr);
         fix = &self->code->fixups[self->code->fix_count++];
         fix->loc = loc;
         fix->offset = self->code->size;
@@ -199,7 +199,7 @@ impl Emitter {
         } else {
             unsigned address = self->target->scratch[2];
             if (address == reg)
-                abi::fail(loc, "stack address register cannot be spilled", 0);
+                abi::fail(loc, "stack address register cannot be spilled", nullptr);
             self->stack_address(loc, address, offset);
             self->emit(byte ? "mem.store.i8" : "mem.store.i64", loc, reg, address);
         }
@@ -341,7 +341,7 @@ impl Emitter {
     CallLayout call_layout(const types::Operation *op, const types::Module *m)
     {
         CallLayout layout = {0};
-        const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : 0;
+        const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : nullptr;
         unsigned a, reg = code_byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
         if (reg && !self->target->argc)
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
@@ -754,7 +754,7 @@ impl Emitter {
         types::size_t offsets[types::MAX_BLOCKS];
         unsigned i, b, a, first_fix = self->code->fix_count;
         f->offset = self->code->size;
-        self->objects = abi::host_resize(0, f->definitions * sizeof *self->objects);
+        self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
 
         for (i = 0; i < f->operations; ++i) {
             const types::Operation *op = &f->op[i];
@@ -797,7 +797,7 @@ impl Emitter {
             if (op->kind != types::ALLOC)
                 continue;
             if (op->alignment > t->alignment)
-                abi::fail(op->loc, "stack object alignment exceeds target frame alignment", 0);
+                abi::fail(op->loc, "stack object alignment exceeds target frame alignment", nullptr);
             self->frame = align_up(self->frame, op->alignment);
             self->objects[op->result] = self->frame;
             self->frame += op->size;
@@ -1006,7 +1006,7 @@ extern "C" void code_bind_main(types::Code *code, const types::Target *target, c
     if (main->result != types::I32 || (main->argc &&
         (main->argc != 2 || main->def[0].type != types::I32 || main->def[1].type != types::PTR ||
          main->def[1].byval.size)))
-        abi::fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", 0);
+        abi::fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", nullptr);
     if (main->argc) {
         Emitter e = {0};
         if (target->argc < 2)
@@ -1110,14 +1110,14 @@ extern "C" void code_check_address(const types::Target *target, source::Location
     unsigned width = target->rip_address ? abi::target_bytes(target, required(target, "addr.high", loc)) : 8;
     code_patch_address(target, loc, expected, target->rip_address && target->pc_end ? width : 0, 0);
     if (abi::memcmp(expected, bytes, width))
-        abi::fail(loc, "invalid instructions in address relocation pair", 0);
+        abi::fail(loc, "invalid instructions in address relocation pair", nullptr);
 }
 
 extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend)
 {
     types::uint64_t result = address + (types::uint64_t)addend;
     if ((addend < 0 && result > address) || (addend > 0 && result < address))
-        abi::fail(loc, "data relocation address overflows", 0);
+        abi::fail(loc, "data relocation address overflows", nullptr);
     return result;
 }
 
@@ -1174,18 +1174,18 @@ extern "C" void code_add_data_fixup(types::Code *code, const types::Target *targ
     if (!target->absolute_reloc_supported)
         abi::fail(fix.loc, "target lacks an absolute data relocation", target->name);
     if (fix.function && fix.addend)
-        abi::fail(fix.loc, "function pointer relocation cannot have an addend", 0);
+        abi::fail(fix.loc, "function pointer relocation cannot have an addend", nullptr);
     if (fix.storage == types::BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
-        abi::fail(fix.loc, "absolute data relocation exceeds section size", 0);
+        abi::fail(fix.loc, "absolute data relocation exceeds section size", nullptr);
     if (abi::memcmp(data->bytes + fix.offset, zero, sizeof zero))
-        abi::fail(fix.loc, "data relocation requires zero initial bytes", 0);
+        abi::fail(fix.loc, "data relocation requires zero initial bytes", nullptr);
     if (code->data_fix_count == types::MAX_DATA_RELOCS)
-        abi::fail(fix.loc, "too many linked data relocations", 0);
+        abi::fail(fix.loc, "too many linked data relocations", nullptr);
     for (i = 0; i < code->data_fix_count; ++i) {
         const types::DataFixup *other = &code->data_fixups[i];
         if (other->storage == fix.storage && other->offset < fix.offset + sizeof zero &&
             fix.offset < other->offset + sizeof zero)
-            abi::fail(fix.loc, "overlapping absolute data relocations", 0);
+            abi::fail(fix.loc, "overlapping absolute data relocations", nullptr);
     }
     code->data_fixups[code->data_fix_count++] = fix;
 }
@@ -1239,11 +1239,11 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
     e.code = code;
     e.target = target;
     if (!executable && !relocatable && m->global_count)
-        abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", 0);
+        abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
         main_id = abi::ir_function(m, "main");
         if (main_id < 0 || m->functions[main_id].declared || m->functions[main_id].internal)
-            abi::fail((source::Location){0}, "missing main definition", 0);
+            abi::fail((source::Location){0}, "missing main definition", nullptr);
         abi::code_start(code, target);
     }
     for (i = 0; i < m->count; ++i) {

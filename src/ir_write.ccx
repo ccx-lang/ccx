@@ -14,7 +14,7 @@ impl Text {
     {
         types::size_t n = abi::strlen(s);
         if (self->limit && n > self->limit - self->size)
-            abi::fail((source::Location){0}, "WebAssembly object exceeds size limit", 0);
+            abi::fail((source::Location){0}, "WebAssembly object exceeds size limit", nullptr);
         if (n > self->capacity - self->size) {
             types::size_t capacity = self->capacity ? self->capacity * 2 : 256;
             if (capacity < self->size + n)
@@ -445,7 +445,7 @@ impl HostIR {
         for (; *path; ++path) {
             char byte[2] = {*path, 0};
             if (*path == '\n' || *path == '\r')
-                abi::fail(loc, "invalid path for host C output", 0);
+                abi::fail(loc, "invalid path for host C output", nullptr);
             if (*path == '"' || *path == '\\')
                 self->text->append("\\");
             self->text->append(byte);
@@ -543,7 +543,8 @@ impl HostIR {
     void call(const types::Operation *op)
     {
         int indirect = op->kind == types::ICALL;
-        const types::Function *f = indirect ? 0 : &self->module->functions[abi::ir_function(self->module, op->name)];
+        const types::Function *f = indirect ? nullptr
+                                            : &self->module->functions[abi::ir_function(self->module, op->name)];
         int native = indirect || f->declared;
         int native_result = native && op->return_layout.size;
         int indirect_result = !native && op->return_layout.size;
@@ -852,7 +853,7 @@ static void host_wrapper(HostIR *writer, const types::Function *f, unsigned id)
         if (f->result != types::I32 || f->return_layout.size ||
             (f->argc && (f->argc != 2 || f->def[0].type != types::I32 ||
                          f->def[1].type != types::PTR || f->def[1].byval.size)))
-            abi::fail(f->loc, "host C entry requires int main(void) or int main(int, char **)", 0);
+            abi::fail(f->loc, "host C entry requires int main(void) or int main(int, char **)", nullptr);
         text->append("int main(int argc, char **argv) {\n    ");
         if (!f->argc)
             text->append("(void)argc; (void)argv;\n    ");
@@ -946,7 +947,7 @@ static void host_abi_layouts(HostIR *writer)
 
 static const types::DataRelocation *host_relocation(const types::Module *m, const char *name, unsigned start)
 {
-    const types::DataRelocation *next = 0;
+    const types::DataRelocation *next = nullptr;
     for (unsigned i = 0; i < m->relocation_count; ++i) {
         const types::DataRelocation *r = &m->relocations[i];
         if (r->offset >= start && (!next || r->offset < next->offset) && !abi::strcmp(r->object, name))
@@ -1111,7 +1112,7 @@ static void host_preamble(Text *text, const types::Target *target)
 extern "C" void ir_write_host_c(const types::Module *m, const types::Target *target, const char *path)
 {
     Text text = {0};
-    HostIR writer = {&text, m, target, 0};
+    HostIR writer = {&text, m, target, nullptr};
     host_preamble(&text, target);
     host_abi_layouts(&writer);
     for (unsigned i = 0; i < m->count; ++i) {

@@ -93,11 +93,11 @@ extern "C" void *host_resize(void *old, size_t size)
     void *ptr;
     if (!size) {
         free(old);
-        return 0;
+        return nullptr;
     }
     ptr = realloc(old, size);
     if (!ptr)
-        fail((Location){0}, "out of memory", 0);
+        fail((Location){0}, "out of memory", nullptr);
     return ptr;
 }
 
@@ -112,23 +112,23 @@ static unsigned char *read_binary(const char *path, size_t *size, size_t limit, 
     long length;
     size_t amount;
     if (!file && (optional == READ_CACHE || (optional && missing)))
-        return 0;
+        return nullptr;
     if (!file)
-        fail(loc, "cannot open input", 0);
+        fail(loc, "cannot open input", nullptr);
     length = host_platform_input_length(file);
     if (length < 0 || (size_t)length > limit) {
         host_platform_close(file);
         if (optional == READ_CACHE)
-            return 0;
-        fail(loc, "cannot read input size or file exceeds input limit", 0);
+            return nullptr;
+        fail(loc, "cannot read input size or file exceeds input limit", nullptr);
     }
-    data = host_resize(0, (size_t)length + 1);
+    data = host_resize(nullptr, (size_t)length + 1);
     amount = host_platform_read(file, data, (size_t)length);
     if (host_platform_close(file) || amount != (size_t)length) {
         free(data);
         if (optional == READ_CACHE)
-            return 0;
-        fail(loc, "cannot read input", 0);
+            return nullptr;
+        fail(loc, "cannot read input", nullptr);
     }
     data[length] = 0;
     *size = (size_t)length;
@@ -150,7 +150,7 @@ static char *read_text(const char *path, int optional)
     size_t length;
     unsigned char *data = read_binary(path, &length, MAX_INPUT_SIZE, optional);
     if (data && abi::memchr(data, 0, length))
-        fail((Location){path, 0, 0}, "NUL in text input", 0);
+        fail((Location){path, 0, 0}, "NUL in text input", nullptr);
     return (char *)data;
 }
 
@@ -182,11 +182,11 @@ static void *create_temporary(char *temporary, size_t length)
         void *file;
         for (i = 0; i < 16; ++i)
             temporary[length + 5 + i] = digits[(value >> (4 * i)) & 15];
-        file = host_platform_open(temporary, "wbx", 0);
+        file = host_platform_open(temporary, "wbx", nullptr);
         if (file || host_platform_error() != ERROR_EXISTS)
             return file;
     }
-    return 0;
+    return nullptr;
 }
 
 /* Write a sibling temporary file and rename it over PATH so readers never see a partial
@@ -194,7 +194,7 @@ static void *create_temporary(char *temporary, size_t length)
 static int replace_file(const char *path, const void *bytes, size_t size, int kind)
 {
     size_t length = abi::strlen(path);
-    char *temporary = host_resize(0, length + sizeof temporary_suffix);
+    char *temporary = host_resize(nullptr, length + sizeof temporary_suffix);
     void *file;
     int result = REPLACED;
     abi::memcpy(temporary, path, length);
@@ -221,20 +221,20 @@ extern "C" void host_write(const char *path, const void *bytes, size_t size, int
     int result;
     if (!abi::strncmp(path, "/dev/", 5)) {
         /* Device paths such as /dev/null cannot be replaced by rename. */
-        void *file = host_platform_open(path, "wb", 0);
+        void *file = host_platform_open(path, "wb", nullptr);
         if (!file)
-            fail(loc, "cannot open output", 0);
+            fail(loc, "cannot open output", nullptr);
         if (host_platform_write_and_close(file, bytes, size))
-            fail(loc, "cannot write output", 0);
+            fail(loc, "cannot write output", nullptr);
         return;
     }
     result = replace_file(path, bytes, size, executable ? OUTPUT_EXECUTABLE : OUTPUT_PLAIN);
     if (result == CANNOT_OPEN)
-        fail(loc, "cannot open output", 0);
+        fail(loc, "cannot open output", nullptr);
     if (result == CANNOT_SET_MODE)
-        fail(loc, "cannot set executable permissions", 0);
+        fail(loc, "cannot set executable permissions", nullptr);
     if (result != REPLACED)
-        fail(loc, "cannot write output", 0);
+        fail(loc, "cannot write output", nullptr);
 }
 
 extern "C" unsigned char *host_read_cache(const char *path, size_t *size)
@@ -256,7 +256,7 @@ extern "C" unsigned char *host_executable_bytes(const char *program, size_t *siz
 {
     char buffer[4096];
     const char *path = host_platform_executable_path(buffer, sizeof buffer);
-    unsigned char *data = path ? read_binary(path, size, MAX_INPUT_SIZE, READ_CACHE) : 0;
+    unsigned char *data = path ? read_binary(path, size, MAX_INPUT_SIZE, READ_CACHE) : nullptr;
     return data ? data : read_binary(program, size, MAX_INPUT_SIZE, READ_CACHE);
 }
 
@@ -265,7 +265,7 @@ extern "C" unsigned char *host_executable_bytes(const char *program, size_t *siz
 extern "C" void host_cache_directory(const char *path)
 {
     size_t length = abi::strlen(path), i;
-    char *probe = host_resize(0, length + sizeof "/.");
+    char *probe = host_resize(nullptr, length + sizeof "/.");
     abi::memcpy(probe, path, length + 1);
     for (i = 1; i + 1 < length; ++i)
         if (probe[i] == '/' && probe[i - 1] != '/') {
@@ -276,7 +276,7 @@ extern "C" void host_cache_directory(const char *path)
     host_platform_make_directory(probe, 0700);
     abi::strcpy(probe + length, "/.");
     if (host_platform_make_directory(probe, 0700) != ERROR_EXISTS)
-        fail((Location){path, 0, 0}, "cannot create directory", 0);
+        fail((Location){path, 0, 0}, "cannot create directory", nullptr);
     free(probe);
 }
 
