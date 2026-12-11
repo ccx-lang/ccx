@@ -1,0 +1,219 @@
+module benchmarks.heap_shrink;
+
+import runtime.managed_heap as heap;
+import benchmarks.timing as timing;
+
+typedef timing::U64 U64;
+extern "C" void *__ccx_heap_resize(void *memory, unsigned long long bytes);
+
+enum { KEEP = 4096, RECYCLES = 262144, HEADER_WORDS = 2, CHURN_ROUNDS = 128, CHURN_BATCH = KEEP / 8 };
+enum { CHURN_LOOKUPS = 1 << 22 };
+typedef enum { TAIL, SHUFFLED_TAIL, SHUFFLED_ALL } ReleaseOrder;
+static U64 allocated_bytes;
+
+/* Track the bytes requested by the runtime without counting the accounting header. */
+static void *tracked_resize(void *payload, U64 bytes)
+{
+    U64 *header = payload ? (U64 *)payload - HEADER_WORDS : 0;
+    U64 previous = header ? *header : 0;
+    if (!bytes) {
+        __ccx_heap_resize(header, 0);
+        allocated_bytes -= previous;
+        return 0;
+    }
+    U64 *block = __ccx_heap_resize(header, bytes + HEADER_WORDS * sizeof(U64));
+    if (!block)
+        return 0;
+    *block = bytes;
+    allocated_bytes = allocated_bytes - previous + bytes;
+    return block + HEADER_WORDS;
+}
+
+static void shuffle(heap::Handle *handles, unsigned count, unsigned state)
+{
+    for (unsigned remaining = count; remaining > 1; --remaining) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        unsigned index = (unsigned)(((U64)state * remaining) >> 32);
+        heap::Handle last = handles[remaining - 1];
+        handles[remaining - 1] = handles[index];
+        handles[index] = last;
+    }
+}
+
+/* Releasing from the back reaches the first eligible trim when the last
+   live slot above the original quarter-capacity boundary is released. */
+static unsigned first_trim_candidate(const heap::Handle *handles, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        if ((unsigned)handles[i] > count / 4)
+            return i < KEEP ? 0 : i + 1;
+    return 0;
+}
+
+struct Trial {
+    unsigned highest_kept, capacity_before, capacity_after, trim_candidate;
+    unsigned highest_after_churn, capacity_after_churn;
+    U64 metadata_before, metadata_after, metadata_after_churn;
+    U64 release_ns, threshold_ns, recycle_ns, churn_ns, churn_lookup_ns;
+};
+
+static unsigned highest_kept(const heap::Handle *handles)
+{
+    unsigned highest = 0;
+    for (unsigned i = 0; i < KEEP; ++i)
+        if ((unsigned)handles[i] > highest)
+            highest = (unsigned)handles[i];
+    return highest;
+}
+
+static U64 lookup_after_churn(const struct heap::Table *table, const heap::Handle *handles)
+{
+    unsigned found = 0;
+    U64 begin = timing::now();
+    for (unsigned step = 0; step < CHURN_LOOKUPS; ++step)
+        found += heap::at(table, handles[step & (KEEP - 1)], 0) != 0;
+    U64 end = timing::now();
+    return found == CHURN_LOOKUPS && begin && end > begin ? end - begin : 0;
+}
+
+/* Replace random subsets of the surviving objects while preserving the live count. */
+static bool churn(struct heap::Table *table, heap::Handle *handles, struct Trial *out)
+{
+    U64 elapsed = 0;
+    for (unsigned round = 0; round < CHURN_ROUNDS; ++round) {
+        shuffle(handles, KEEP, 0x9e3779b9u ^ (round + 1));
+        U64 begin = timing::now();
+        for (unsigned i = KEEP - CHURN_BATCH; i < KEEP; ++i)
+            if (!heap::release_unique(table, &handles[i]))
+                return false;
+        for (unsigned i = KEEP - CHURN_BATCH; i < KEEP; ++i)
+            if (heap::allocate_for_init(table, 1, sizeof(U64), 0, &handles[i]) != heap::ALLOCATED)
+                return false;
+        U64 end = timing::now();
+        if (!begin || end < begin)
+            return false;
+        elapsed += end - begin;
+    }
+    out->highest_after_churn = highest_kept(handles);
+    out->capacity_after_churn = table->capacity;
+    out->metadata_after_churn = allocated_bytes - (U64)KEEP * sizeof(U64);
+    out->churn_ns = elapsed;
+    shuffle(handles, KEEP, 0x4f1bbcddu);
+    out->churn_lookup_ns = lookup_after_churn(table, handles);
+    return table->live == KEEP && out->churn_lookup_ns;
+}
+
+static bool trial(unsigned peak, ReleaseOrder order, struct Trial *out)
+{
+    if (allocated_bytes)
+        return false;
+    struct heap::Table table = {0};
+    table.resize = tracked_resize;
+    heap::Handle *handles = __ccx_heap_resize(0, (U64)peak * sizeof(heap::Handle));
+    if (!handles)
+        return false;
+    unsigned live = 0;
+    for (; live < peak; ++live)
+        if (heap::allocate_for_init(&table, 1, sizeof(U64), 0, &handles[live]) != heap::ALLOCATED)
+            break;
+
+    bool passed = live == peak && table.capacity == peak;
+    if (passed) {
+        if (order == SHUFFLED_TAIL)
+            shuffle(handles + KEEP, peak - KEEP, 0x9e3779b9u);
+        else if (order == SHUFFLED_ALL)
+            shuffle(handles, peak, 0x9e3779b9u);
+        out->highest_kept = highest_kept(handles);
+        out->capacity_before = table.capacity;
+        out->metadata_before = allocated_bytes - (U64)peak * sizeof(U64);
+        unsigned threshold = first_trim_candidate(handles, peak);
+        out->trim_candidate = threshold;
+        out->threshold_ns = 0;
+        U64 begin = timing::now();
+        while (live > KEEP) {
+            bool sample = live == threshold;
+            U64 start = sample ? timing::now() : 0;
+            if (!heap::release_unique(&table, &handles[live - 1])) {
+                passed = false;
+                break;
+            }
+            --live;
+            if (sample)
+                out->threshold_ns = timing::now() - start;
+        }
+        out->release_ns = timing::now() - begin;
+        out->capacity_after = table.capacity;
+        out->metadata_after = allocated_bytes - (U64)live * sizeof(U64);
+        passed = passed && heap::alive(&table, handles[0]) && table.live == KEEP;
+    }
+    if (passed) {
+        U64 begin = timing::now();
+        for (unsigned i = 0; i < RECYCLES; ++i) {
+            heap::Handle handle;
+            if (heap::allocate_for_init(&table, 1, sizeof(U64), 0, &handle) != heap::ALLOCATED ||
+                !heap::release_unique(&table, &handle)) {
+                passed = false;
+                break;
+            }
+        }
+        out->recycle_ns = timing::now() - begin;
+    }
+    if (passed && order == SHUFFLED_ALL)
+        passed = churn(&table, handles, out);
+    while (live)
+        if (!heap::release_unique(&table, &handles[--live]))
+            passed = false;
+    if (!heap::dispose(&table) || allocated_bytes)
+        passed = false;
+    __ccx_heap_resize(handles, 0);
+    return passed;
+}
+
+static bool column(U64 number)
+{
+    return timing::write_text(1, "\t") && timing::write_number(number, 1);
+}
+
+static bool run_peak(unsigned peak, ReleaseOrder order, const char *name)
+{
+    struct Trial result = {0};
+    struct timing::Timings release, threshold, recycle, churn_time, churn_lookup;
+    for (unsigned run = 0; run <= timing::SAMPLES; ++run) {
+        if (!trial(peak, order, &result))
+            return false;
+        if (run) {
+            release.samples[run - 1] = result.release_ns;
+            threshold.samples[run - 1] = result.threshold_ns;
+            recycle.samples[run - 1] = result.recycle_ns;
+            churn_time.samples[run - 1] = result.churn_ns;
+            churn_lookup.samples[run - 1] = result.churn_lookup_ns;
+        }
+    }
+    return timing::write_text(1, name) && column(peak) && column(KEEP) && column(result.highest_kept) &&
+           column(result.capacity_before) && column(result.capacity_after) &&
+           column(result.metadata_before) && column(result.metadata_after) &&
+           column(timing::median(&release)) && column(result.trim_candidate) && column(timing::median(&threshold)) &&
+           column(timing::median(&recycle)) && column(RECYCLES) &&
+           column(result.highest_after_churn) && column(result.capacity_after_churn) &&
+           column(result.metadata_after_churn) && column(timing::median(&churn_time)) && timing::write_text(1, "\t") &&
+           (order == SHUFFLED_ALL ? timing::write_thousandths(timing::median(&churn_lookup) * 1000 / CHURN_LOOKUPS)
+                                 : timing::write_text(1, "-")) &&
+           timing::write_text(1, "\n");
+}
+
+int main(void)
+{
+    if (timing::write_text(1, "order\tpeak_handles\tkept_handles\thighest_kept_id\tcapacity_before\tcapacity_after\t"
+                              "metadata_before_bytes\tmetadata_after_bytes\t"
+                              "release_ns\ttrim_candidate_live_before\tthreshold_release_ns\trecycle_ns\trecycles\t"
+                              "highest_after_churn\tcapacity_after_churn\tmetadata_after_churn_bytes\tchurn_ns\t"
+                              "churn_lookup_ns_per_lookup\n") &&
+        run_peak(1 << 18, TAIL, "tail") && run_peak(1 << 18, SHUFFLED_TAIL, "shuffled_tail") &&
+        run_peak(1 << 18, SHUFFLED_ALL, "shuffled_all") &&
+        run_peak(1 << 21, TAIL, "tail") && run_peak(1 << 21, SHUFFLED_TAIL, "shuffled_tail") &&
+        run_peak(1 << 21, SHUFFLED_ALL, "shuffled_all"))
+        return 0;
+    return timing::write_text(2, "heap shrink benchmark failed\n") ? 1 : 2;
+}

@@ -78,6 +78,15 @@ make
 
 每个用例执行 4,194,304 次解析，取五次总耗时的中位数，换算为每次解析的纳秒数。计时只包含查找、校验和取得载荷地址，分配和释放在计时区间之外。对 1,048,576 和 2,097,152 个活句柄的表，另测只访问前 4,096 个句柄，用于区分表的总规模与实际访问范围。
 
+[句柄表缩容基准](benchmarks/heap_shrink.ccx) 先填满一张表，再按三种顺序释放到只剩 4,096 个句柄。`tail` 按槽号从尾部释放，`shuffled_tail` 打乱尾部的释放顺序并保留相同的前缀，`shuffled_all` 打乱全表的释放顺序。输出保留的最高槽号、缩容前后的容量和元数据字节数，以及批量释放、首次满足尾部缩容条件的单次释放和后续槽位复用耗时。单次释放的活句柄数记在 `trim_candidate_live_before`，没有符合条件的位置时该列为零。耗时以纳秒计，为五次测量的中位数。
+
+`shuffled_all` 还会做 128 轮替换，每轮随机释放 512 个存活对象后补上 512 个新对象。`*_after_churn` 列记录替换后剩余的最高槽号、容量和元数据字节数，`churn_ns` 记录这些轮次的分配与释放耗时。`churn_lookup_ns_per_lookup` 在替换后随机解析剩余句柄 4,194,304 次，记录每次解析的纳秒数。
+
+```sh
+./ccx build benchmarks/heap_shrink_macos.build -O1 -o build/heap-shrink-benchmark
+./build/heap-shrink-benchmark
+```
+
 ## 裸机 RV64
 
 仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。

@@ -9,6 +9,8 @@ export typedef void (*Drop)(void *elements, Size count);
 export typedef enum { ALLOCATED, NO_MEMORY, INVALID_SIZE } Result;
 export typedef enum { RETAINED, UNAVAILABLE, REFERENCE_LIMIT } RetainResult;
 
+enum { MIN_CAPACITY = 8, FREE_SHIFT = 5, FREE_WORD_BITS = 1 << FREE_SHIFT };
+
 struct Slot {
     void *payload;
     Size count;
@@ -16,7 +18,7 @@ struct Slot {
     Drop drop;
     unsigned generation;
     unsigned strong;
-    unsigned next_free;
+    unsigned free_bits;
 };
 
 /* Zero-initialize the table and supply resize before use. Each table belongs to one thread.
@@ -29,6 +31,12 @@ export struct Table {
     unsigned used;
     unsigned live;
     unsigned free_head;
+    unsigned high;
+    unsigned drop_depth;
+    unsigned history_used;
+    unsigned free_level;
+    unsigned free_floor;
+    unsigned *history;
 };
 
 static Size size_limit(void)
@@ -36,12 +44,84 @@ static Size size_limit(void)
     return sizeof(void *) == 4 ? (Size)~0u : ~(Size)0;
 }
 
+/* An aligned group stores its leaf bitmap in the first slot and its summary
+   words in the following slots. These words are independent of slot ownership. */
+static unsigned top_free_level(unsigned capacity)
+{
+    unsigned level = 0;
+    for (unsigned index = capacity - 1; index >= FREE_WORD_BITS; index >>= FREE_SHIFT)
+        ++level;
+    return level;
+}
+
+static unsigned lowest_bit(unsigned bits)
+{
+    unsigned bit = 0;
+    if (!(bits & 0xffffu)) { bits >>= 16; bit += 16; }
+    if (!(bits & 0xffu)) { bits >>= 8; bit += 8; }
+    if (!(bits & 0xfu)) { bits >>= 4; bit += 4; }
+    if (!(bits & 3u)) { bits >>= 2; bit += 2; }
+    return bit + !(bits & 1u);
+}
+
+/* Cache the smallest free ID separately. With no cached ID, free_floor is
+   a lower bound on the remaining bitmap IDs. Releasing the last allocated
+   minimum can refill the cache without moving another ID out of the bitmap. */
+static void remember_free(struct Table *table, unsigned id)
+{
+    unsigned head = table->free_head;
+    if (!head && (id <= table->free_floor || !table->slots[table->free_level].free_bits)) {
+        table->free_head = id;
+        return;
+    }
+    if (id < head) {
+        table->free_head = id;
+        id = head;
+    }
+    unsigned group = id - 1;
+    for (unsigned level = 0;; ++level) {
+        unsigned base = (group & ~(FREE_WORD_BITS - 1u)) << (level * FREE_SHIFT);
+        unsigned *word = &table->slots[base + level].free_bits;
+        unsigned previous = *word;
+        *word = previous | (1u << (group & (FREE_WORD_BITS - 1u)));
+        if (previous || level == table->free_level)
+            break;
+        group >>= FREE_SHIFT;
+    }
+}
+
+static unsigned take_lowest_bit(struct Table *table)
+{
+    unsigned level = table->free_level;
+    unsigned bits = table->slots[level].free_bits;
+    if (!bits)
+        return 0;
+
+    unsigned base = 0;
+    while (level) {
+        base += lowest_bit(bits) << (level * FREE_SHIFT);
+        --level;
+        bits = table->slots[base + level].free_bits;
+    }
+    unsigned index = base + lowest_bit(bits);
+    for (unsigned group = index;; ++level) {
+        unsigned block = (group & ~(FREE_WORD_BITS - 1u)) << (level * FREE_SHIFT);
+        unsigned *word = &table->slots[block + level].free_bits;
+        *word &= *word - 1;
+        if (*word || level == table->free_level)
+            break;
+        group >>= FREE_SHIFT;
+    }
+    return index + 1;
+}
+
 static int grow(struct Table *table)
 {
     Size limit = size_limit() / sizeof(struct Slot);
     unsigned max_slots = limit < ~0u ? (unsigned)limit : ~0u;
+    max_slots &= ~(MIN_CAPACITY - 1u);
     unsigned available = max_slots - table->capacity;
-    unsigned extra = table->capacity ? table->capacity : 8;
+    unsigned extra = table->capacity ? table->capacity : MIN_CAPACITY;
     unsigned capacity;
     struct Slot *slots;
 
@@ -53,6 +133,12 @@ static int grow(struct Table *table)
         return 0;
     table->slots = slots;
     table->capacity = capacity;
+    table->free_level = top_free_level(capacity);
+    for (unsigned level = 0; level <= table->free_level; ++level) {
+        Size span = (Size)1 << ((level + 1) * FREE_SHIFT);
+        for (Size i = level; i < capacity; i += span)
+            slots[i].free_bits = 0;
+    }
     return 1;
 }
 
@@ -82,8 +168,18 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
         return INVALID_SIZE;
     if (!count)
         return ALLOCATED;
-    if (!table->free_head && table->used == table->capacity && !grow(table))
-        return NO_MEMORY;
+    int reusable = table->free_head || (table->capacity && table->slots[table->free_level].free_bits);
+    if (!reusable) {
+        while (table->used < table->history_used && !table->history[table->used]) {
+            if (table->used == table->capacity && !grow(table))
+                return NO_MEMORY;
+            struct Slot *retired = &table->slots[table->used++];
+            retired->payload = 0;
+            retired->generation = 0;
+        }
+        if (table->used == table->capacity && !grow(table))
+            return NO_MEMORY;
+    }
 
     size = count * stride;
     payload = table->resize(0, size);
@@ -92,17 +188,27 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
     if (clear)
         memory::zero(payload, size);
 
-    if (table->free_head) {
+    if (reusable) {
         id = table->free_head;
+        if (!id)
+            id = take_lowest_bit(table);
+        table->free_head = 0;
+        table->free_floor = id;
         slot = &table->slots[id - 1];
-        table->free_head = slot->next_free;
         generation = slot->generation;
     } else {
         id = ++table->used;
         slot = &table->slots[id - 1];
-        generation = 1;
+        generation = id <= table->history_used ? table->history[id - 1] : 1;
     }
-    *slot = (struct Slot){payload, count, stride, drop, generation, 0, 0};
+    slot->payload = payload;
+    slot->count = count;
+    slot->stride = stride;
+    slot->drop = drop;
+    slot->generation = generation;
+    slot->strong = 0;
+    if (id > table->high)
+        table->high = id;
     ++table->live;
     *out = ((Handle)generation << 32) | id;
     return ALLOCATED;
@@ -140,6 +246,83 @@ export int alive(const struct Table *table, Handle handle)
     return lookup(table, handle) != 0;
 }
 
+static int reserve_history(struct Table *table)
+{
+    if (table->history_used < table->used) {
+        unsigned *history = table->resize(table->history, (Size)table->used * sizeof *history);
+        if (!history)
+            return 0;
+        table->history = history;
+        table->history_used = table->used;
+    }
+    return 1;
+}
+
+/* Leaf words for retained IDs are still valid after resizing. Clip the last
+   leaf word and rebuild just the summaries for the smaller range. */
+static void trim_free_bits(struct Table *table)
+{
+    unsigned used = table->used;
+    unsigned partial = used & (FREE_WORD_BITS - 1u);
+    if (table->free_head > used)
+        table->free_head = 0;
+    if (partial)
+        table->slots[used - partial].free_bits &= (1u << partial) - 1;
+    table->free_level = top_free_level(table->capacity);
+    for (unsigned level = 1; level <= table->free_level; ++level) {
+        Size child_span = (Size)1 << (level * FREE_SHIFT);
+        Size span = child_span * FREE_WORD_BITS;
+        for (Size base = 0; base < table->capacity; base += span) {
+            unsigned bits = 0;
+            for (unsigned child = 0; child < FREE_WORD_BITS; ++child) {
+                Size start = base + child * child_span;
+                if (start >= used)
+                    break;
+                if (table->slots[start + level - 1].free_bits)
+                    bits |= 1u << child;
+            }
+            table->slots[base + level].free_bits = bits;
+        }
+    }
+}
+
+static void shrink_tail(struct Table *table)
+{
+    unsigned high = table->high;
+    while (high && !table->slots[high - 1].payload)
+        --high;
+    table->high = high;
+
+    unsigned capacity = table->capacity;
+    while (capacity > MIN_CAPACITY && high <= capacity / 4)
+        capacity = (capacity / 2) & ~(MIN_CAPACITY - 1u);
+    if (capacity == table->capacity)
+        return;
+
+    int truncate = capacity < table->used;
+    int had_history = table->history != 0;
+    if (truncate) {
+        if (!reserve_history(table))
+            return;
+        for (unsigned i = capacity; i < table->used; ++i)
+            table->history[i] = table->slots[i].generation;
+    }
+    struct Slot *slots = table->resize(table->slots, (Size)capacity * sizeof *slots);
+    if (!slots) {
+        if (truncate && !had_history) {
+            table->resize(table->history, 0);
+            table->history = 0;
+            table->history_used = 0;
+        }
+        return;
+    }
+    table->slots = slots;
+    table->capacity = capacity;
+    if (truncate)
+        table->used = capacity;
+    trim_free_bits(table);
+}
+
 /* A weak observer keeps the handle value. It can acquire a strong reference only after share(). */
 export Handle share(struct Table *table, Handle *owner)
 {
@@ -172,16 +355,25 @@ static void destroy(struct Table *table, Handle handle, struct Slot *slot)
 
     /* Drop may release other objects or grow the table. Invalidate first and reacquire by ID. */
     slot->payload = 0;
-    if (drop)
+    if (drop) {
+        ++table->drop_depth;
         drop(payload, count);
+        --table->drop_depth;
+    }
     table->resize(payload, 0);
     slot = &table->slots[id - 1];
     if (slot->generation != ~0u) {
         ++slot->generation;
-        slot->next_free = table->free_head;
-        table->free_head = id;
+        remember_free(table, id);
+    } else {
+        slot->generation = 0;
     }
-    --table->live;
+    unsigned live = table->live - 1, capacity = table->capacity;
+    table->live = live;
+    unsigned threshold = capacity / 4;
+    if (capacity > MIN_CAPACITY && live <= threshold && !table->drop_depth &&
+        (id == table->high || live == threshold || drop))
+        shrink_tail(table);
 }
 
 export int release_unique(struct Table *table, Handle *owner)
@@ -222,6 +414,8 @@ export int dispose(struct Table *table)
         return 0;
     if (table->slots)
         table->resize(table->slots, 0);
+    if (table->history)
+        table->resize(table->history, 0);
     *table = (struct Table){0};
     return 1;
 }
