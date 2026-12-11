@@ -1,0 +1,91 @@
+module benchmarks.heap_release;
+
+import benchmarks.timing as timing;
+
+typedef timing::U64 U64;
+enum { TREE_DEPTH = 20, RECORDS = 200000 };
+
+struct Node {
+    heap struct Node left;
+    heap struct Node right;
+};
+
+struct Record {
+    heap int first;
+    heap int second;
+    heap int third;
+};
+
+struct Sample {
+    U64 build;
+    U64 release;
+};
+
+static heap struct Node tree(unsigned depth)
+{
+    heap struct Node root[1];
+    if (!root)
+        unreachable();
+    if (depth) {
+        root[0].left = tree(depth - 1);
+        root[0].right = tree(depth - 1);
+    }
+    return root;
+}
+
+static heap int leaf(void)
+{
+    heap int value[1];
+    if (!value)
+        unreachable();
+    return value;
+}
+
+static struct Sample measure(bool records)
+{
+    U64 start = timing::now(), built;
+    if (records) {
+        heap struct Record items[RECORDS];
+        if (!items)
+            unreachable();
+        for (unsigned i = 0; i < RECORDS; ++i) {
+            items[i].first = leaf();
+            items[i].second = leaf();
+            items[i].third = leaf();
+        }
+        built = timing::now();
+    } else {
+        heap struct Node root = tree(TREE_DEPTH);
+        built = timing::now();
+    }
+    U64 released = timing::now();
+    if (!start || built <= start || released <= built)
+        unreachable();
+    return (struct Sample){built - start, released - built};
+}
+
+static bool report(const char *name, bool records, unsigned count)
+{
+    struct timing::Timings build, release;
+    U64 best = ~(U64)0;
+    measure(records);
+    for (unsigned i = 0; i < timing::SAMPLES; ++i) {
+        struct Sample sample = measure(records);
+        build.samples[i] = sample.build;
+        release.samples[i] = sample.release;
+        if (sample.release < best)
+            best = sample.release;
+    }
+    return timing::write_text(1, name) && timing::write_text(1, "\t") && timing::write_number(count, 1) &&
+           timing::write_text(1, "\t") && timing::write_thousandths(timing::median(&build) / 1000) &&
+           timing::write_text(1, "\t") && timing::write_thousandths(timing::median(&release) / 1000) &&
+           timing::write_text(1, "\t") && timing::write_thousandths(best / 1000) && timing::write_text(1, "\n");
+}
+
+int main(void)
+{
+    bool ok = timing::write_text(1, "case\tobjects\tbuild_median_ms\trelease_median_ms\trelease_best_ms\n") &&
+              report("binary_tree", false, (1u << (TREE_DEPTH + 1)) - 1) &&
+              report("record_array", true, RECORDS);
+    return ok ? 0 : 1;
+}

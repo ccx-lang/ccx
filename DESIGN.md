@@ -348,7 +348,7 @@ mkdir -p build
 
 [`runtime.heap_abi`](runtime/heap_abi.ccx) 提供编译器生成的调用入口，`__ccx_heap_` 前缀的 C ABI 符号保留给该模块。构建清单另外选择分配器模块，实现公开的 `extern "C" void *__ccx_heap_resize(void *memory, unsigned long long size);`。空地址和正大小分配新块，大小为零释放原块，扩容失败保留原块并返回空地址。正大小的结果满足目标支持的对象对齐。`runtime.heap_hosted` 在 macOS 上通过 `realloc` 和 `free` 实现这个接口。[macOS 清单](tests/language/managed_heap_macos.build)
 
-含受管字段的堆元素由编译器生成私有清理函数。清理函数从末尾元素向前遍历，按字段声明逆序释放元素持有的句柄。运行时在调用清理函数前使外层句柄失效，完成清理后再归还载荷。
+编译器为堆元素生成私有的拥有型字段偏移表。运行时从末尾元素向前遍历，按字段声明逆序释放句柄。开始清理时即使该句柄失效。处理同一元素的字段时复用元素地址。子对象没有拥有型字段或底层清理回调时可直接归还载荷。需要进入子对象或执行回调时，先保存父槽号和当前遍历位置，使运行时能够恢复父对象的清理。遍历使用固定深度的调用栈和已有槽项。通过底层句柄表接口注册的清理回调仍同步执行，回调返回后按槽号重新定位。
 
 无初值的分配通过清单中的 `runtime.heap_clear` 模块清零载荷。macOS 宿主清单使用 libSystem 的 `memset`，裸机或自定义分配器清单可以使用仓库提供的按字清零实现。带花括号初值的分配由编译器在分配成功后逐项写入，并初始化省略的元素与字段。这个路径在载荷写入完毕后才绑定所有者，使初始化表达式无法经由该声明访问尚未初始化的元素。
 
@@ -459,7 +459,7 @@ python3 tools/coverage.py build/bytes.map build/test/run-XXXXXX/result-*.profile
 
 宿主 C 输出依据前端已经解析的方法名和接收者类型，将 `impl` 中的方法表示为普通 C 函数。每个块先发出函数原型。定义和调用都使用同一个生成的函数名，接收者作为第一个参数。非左值接收者复制进复合字面量，与目标代码中的临时副本一致。只有模块分析结束时仍为内部链接的方法才加 `static`。方法体保留原始源码行号，供 Clang 插桩和 LLVM 覆盖率报告使用。门禁用同一份用例生成宿主 C 与三个目标的 ELF，验证前向调用、`const`、函数指针字段、接收者单次求值，以及 `?:`、赋值和逗号结果作为接收者时只修改副本。[宿主与目标共用的用例](tests/modules/impl_host.ccx)
 
-使用受管类型时，宿主 C 输出从验证后的 IR 生成一个包含已选模块的 C 编译单元。标签和块参数传递沿用 IR 控制流。所有权转交、逆序清理和越界陷入使用前端已生成的操作。CCX 模块内的聚合参数通过独立副本传递，普通 C ABI 聚合由宿主编译器按目标的大小和对齐分类。生成的 `#line` 保留操作的源码位置。macOS 回归用 Clang 编译投影并执行普通 C 对象互操作及正反例。[宿主 C 与原生回归](tests/language/managed_heap_macos.sh)
+使用受管类型时，宿主 C 输出从验证后的 IR 生成一个包含已选模块的 C 编译单元。标签和块参数传递沿用 IR 控制流。所有权转交、逆序清理和越界陷入使用前端已生成的操作。CCX 模块内的聚合参数通过独立副本传递，普通 C ABI 聚合由宿主编译器按目标的大小和对齐分类。 CCX 内取得的 C ABI 函数地址与外部 C 代码取得的地址一致。x86-64 的整型除零在原生产物与宿主 C 投影中都触发 `SIGFPE`。生成的 `#line` 保留操作的源码位置。macOS 回归用 Clang 编译投影并执行普通 C 对象互操作及正反例。[宿主 C 与原生回归](tests/language/managed_heap_macos.sh)
 
 宿主文件读写、诊断、缓存和系统 ABI 绑定均使用 CCX。宿主构建按自身平台选择 Linux 或 Darwin 绑定，macOS 自举清单选择相同的 Darwin 模块，并直接生成供 Apple `ld` 验证的编译器对象。Linux 静态自举清单继续链接系统调用运行时。编译器单元测试直接导入 CCX 类型与 ABI 模块，在宿主门禁中转成 C 执行。libFuzzer 驱动使用 C 的 `setjmp` 和 `longjmp`，从同一组 CCX 模块生成所需声明。[宿主运行时](runtime/host.ccx) · [平台绑定](runtime/host_platform.ccx) · [macOS 自举清单](bootstrap-macos.ccx) · [单元测试](tests/unit/unit.ccx)
 

@@ -11,14 +11,25 @@ export typedef enum { RETAINED, UNAVAILABLE, REFERENCE_LIMIT } RetainResult;
 
 enum { MIN_CAPACITY = 8, FREE_SHIFT = 5, FREE_WORD_BITS = 1 << FREE_SHIFT };
 
+union Cleanup {
+    Drop callback;
+    const unsigned *fields;
+};
+
+union Extent {
+    Size stride;
+    void *pending_payload;
+};
+
 struct Slot {
     void *payload;
     Size count;
-    Size stride;
-    Drop drop;
+    union Extent extent;
+    union Cleanup cleanup;
     unsigned generation;
     unsigned strong; /* Zero represents a live allocation's initial owner. */
     unsigned free_bits;
+    unsigned field_drop; /* For a pending field cleanup, holds the next descriptor index. */
 };
 
 /* Zero-initialize the table and supply resize before use. Each table belongs to one thread.
@@ -156,7 +167,7 @@ static struct Slot *lookup(const struct Table *table, Handle handle)
 }
 
 static Result allocate_storage(struct Table *table, Size count, Size stride, Drop drop,
-                               Handle *out, int clear)
+                               const unsigned *fields, Handle *out, int clear)
 {
     void *payload;
     unsigned id, generation;
@@ -203,8 +214,12 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
     }
     slot->payload = payload;
     slot->count = count;
-    slot->stride = stride;
-    slot->drop = drop;
+    slot->extent.stride = stride;
+    slot->field_drop = fields != 0;
+    if (fields)
+        slot->cleanup.fields = fields;
+    else
+        slot->cleanup.callback = drop;
     slot->generation = generation;
     slot->strong = 0;
     if (id > table->high)
@@ -216,13 +231,21 @@ static Result allocate_storage(struct Table *table, Size count, Size stride, Dro
 
 export Result allocate(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
 {
-    return allocate_storage(table, count, stride, drop, out, 1);
+    return allocate_storage(table, count, stride, drop, 0, out, 1);
 }
 
 /* The compiler finishes initializing the payload before binding the owner. */
 export Result allocate_for_init(struct Table *table, Size count, Size stride, Drop drop, Handle *out)
 {
-    return allocate_storage(table, count, stride, drop, out, 0);
+    return allocate_storage(table, count, stride, drop, 0, out, 0);
+}
+
+/* The static descriptor starts with the stride and lists owning field offsets
+   in release order, terminated by ~0u. It must outlive the allocation. */
+export Result allocate_fields(struct Table *table, Size count, unsigned stride,
+                              const unsigned *fields, Handle *out, int clear)
+{
+    return allocate_storage(table, count, stride, 0, fields, out, clear);
 }
 
 /* The compiler uses at() only while it holds or borrows an owning reference. */
@@ -232,7 +255,7 @@ export void *at(const struct Table *table, Handle handle, Size index)
 
     if (!slot || index >= slot->count)
         return 0;
-    return (unsigned char *)slot->payload + index * slot->stride;
+    return (unsigned char *)slot->payload + index * slot->extent.stride;
 }
 
 export Size length(const struct Table *table, Handle handle)
@@ -334,34 +357,111 @@ export RetainResult retain(struct Table *table, Handle handle)
     return RETAINED;
 }
 
-static void destroy(struct Table *table, Handle handle, struct Slot *slot)
+static void finish_destroy(struct Table *table, unsigned id, struct Slot *slot,
+                           void *payload, int had_cleanup)
 {
-    unsigned id = (unsigned)handle;
-    void *payload = slot->payload;
-    Size count = slot->count;
-    Drop drop = slot->drop;
-
-    /* Drop may release other objects or grow the table. Invalidate first and reacquire by ID. */
-    slot->payload = 0;
-    if (drop) {
-        ++table->drop_depth;
-        drop(payload, count);
-        --table->drop_depth;
-    }
+    /* The allocator does not reenter the table. Callers with a Drop callback reload the slot. */
     table->resize(payload, 0);
-    slot = &table->slots[id - 1];
     if (slot->generation != ~0u) {
         ++slot->generation;
         remember_free(table, id);
     } else {
         slot->generation = 0;
     }
-    unsigned live = table->live - 1, capacity = table->capacity;
-    table->live = live;
-    unsigned threshold = capacity / 4;
-    if (capacity > MIN_CAPACITY && live <= threshold && !table->drop_depth &&
-        (id == table->high || live == threshold || drop))
-        shrink_tail(table);
+    unsigned live = --table->live;
+    if (!table->drop_depth) {
+        unsigned capacity = table->capacity, threshold = capacity / 4;
+        if (capacity > MIN_CAPACITY && live <= threshold &&
+            (id == table->high || live == threshold || had_cleanup))
+            shrink_tail(table);
+    }
+}
+
+static void destroy(struct Table *table, unsigned id, struct Slot *slot)
+{
+    void *payload = slot->payload;
+    Drop drop = slot->cleanup.callback;
+
+    /* Drop may release other objects or grow the table. Invalidate first and reacquire by ID. */
+    slot->payload = 0;
+    if (drop) {
+        ++table->drop_depth;
+        drop(payload, slot->count);
+        --table->drop_depth;
+        slot = &table->slots[id - 1];
+    }
+    finish_destroy(table, id, slot, payload, drop != 0);
+}
+
+static int take_owner(struct Slot *slot, Handle *owner)
+{
+    *owner = 0;
+    return !slot->strong || !--slot->strong;
+}
+
+static void begin_field_drop(struct Slot *slot, unsigned parent)
+{
+    slot->extent.pending_payload = slot->payload;
+    slot->payload = 0;
+    slot->strong = parent;
+}
+
+/* Pending slots hold a parent ID, the remaining element count and the next field
+   index. This walks depth-first without allocating or keeping one native frame
+   per child. A pending slot cannot be looked up or reused. */
+static void destroy_fields(struct Table *table, unsigned id, struct Slot *slot)
+{
+    ++table->drop_depth;
+    begin_field_drop(slot, 0);
+    for (;;) {
+        slot = &table->slots[id - 1];
+        const unsigned *fields = slot->cleanup.fields;
+        unsigned next = slot->field_drop;
+        Size remaining = slot->count;
+        do {
+            unsigned char *element = (unsigned char *)slot->extent.pending_payload +
+                                     (remaining - 1) * fields[0];
+            while (fields[next] != ~0u) {
+                Handle *owner = (Handle *)(element + fields[next++]);
+                Handle handle = *owner;
+                if (!handle)
+                    continue;
+                struct Slot *child = lookup(table, handle);
+                if (!child)
+                    unreachable();
+                if (!take_owner(child, owner))
+                    continue;
+                unsigned child_id = (unsigned)handle;
+                if (!child->field_drop && !child->cleanup.callback) {
+                    void *payload = child->payload;
+                    child->payload = 0;
+                    finish_destroy(table, child_id, child, payload, 0);
+                    continue;
+                }
+
+                /* Save the cursor before descending or entering a callback that can move the table. */
+                slot->count = remaining;
+                slot->field_drop = next;
+                if (child->field_drop) {
+                    begin_field_drop(child, id);
+                    id = child_id;
+                } else {
+                    destroy(table, child_id, child);
+                }
+                goto resume;
+            }
+            next = 1;
+        } while (--remaining);
+        unsigned parent = slot->strong;
+        if (!parent)
+            --table->drop_depth;
+        finish_destroy(table, id, slot, slot->extent.pending_payload, 1);
+        if (!parent)
+            break;
+        id = parent;
+    resume:
+        ;
+    }
 }
 
 export int release(struct Table *table, Handle *owner)
@@ -374,9 +474,12 @@ export int release(struct Table *table, Handle *owner)
     slot = lookup(table, handle);
     if (!slot)
         return 0;
-    *owner = 0;
-    if (!slot->strong || !--slot->strong)
-        destroy(table, handle, slot);
+    if (take_owner(slot, owner)) {
+        if (slot->field_drop)
+            destroy_fields(table, (unsigned)handle, slot);
+        else
+            destroy(table, (unsigned)handle, slot);
+    }
     return 1;
 }
 

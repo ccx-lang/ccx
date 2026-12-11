@@ -32,6 +32,15 @@ case "$result" in
 esac
 all_rows=$(mutation_rows "$result")
 
+
+# Check that the mixed callback and field-cleanup case detects broken slot invalidation
+# and lost cleanup. Some selected functions also serve allocation and other table paths.
+result=$(run_tests tests/native/support/managed_heap.build --mutate --min-mutation-score=69)
+expect_text "Baseline: 10 passed, 0 failed, 0 errors"
+expect_rows '^KILLED .*::begin_field_drop store ptr -> delete by tests\.managed_heap::field_destruction_' \
+    '^KILLED .*::destroy_fields call @[^ ]*\.destroy -> delete by tests\.managed_heap::field_destruction_' \
+    '^KILLED .*::destroy_fields call @[^ ]*\.finish_destroy -> delete by tests\.managed_heap::field_destruction_'
+
 # Batch 1 of the mutation-operator roadmap: early returns, forced conditions, case arms that never
 # match, default call results, assigned values and parameters, and literals replaced by 1. Each
 # group kills mutants; the survivors are explained in tests/native/operators_batch1.ccx.

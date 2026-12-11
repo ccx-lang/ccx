@@ -1826,12 +1826,40 @@ case "$(uname -s):$(uname -m)" in
     Linux:x86_64) heap_host_target=x86-64-linux-lp64 ;;
     *) heap_host_target= ;;
 esac
+if [ -n "$heap_host_target" ]; then
+    sh tests/language/managed_heap_frontend.sh "$ccx" "$heap_host_target"
+fi
 if [ -n "$clang" ] && [ -n "$heap_host_target" ]; then
     "$ccx" build tests/language/managed_heap_allocator.build \
         --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_host.c"
     "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/managed_heap_host.c" -o "$tmp/managed_heap_host"
     runner= run_target "$tmp/managed_heap_host"
+    CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_abi.sh "$ccx" "$heap_host_target"
+    "$ccx" build tests/language/managed_heap_lifetimes.build \
+        --target-file="targets/$heap_host_target.target" --emit=host-c -o "$tmp/managed_heap_lifetimes.c"
+    "$clang" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+        "$tmp/managed_heap_lifetimes.c" -o "$tmp/managed_heap_lifetimes"
+    runner= run_target "$tmp/managed_heap_lifetimes"
 fi
+
+run_divide_trap()
+{
+    divide_profile=$1
+    shift
+    "$ccx" --target="$divide_profile" -O1 --emit=exe tests/language/divide_trap.ccx -o "$tmp/divide-native"
+    expect_trap SIGFPE "$@" "$tmp/divide-native"
+    case "$divide_profile:$(uname -s):$(uname -m)" in
+        x86-64-macos-lp64:Darwin:*) set -- -arch x86_64 ;;
+        x86-64-linux-lp64:Linux:*) set -- ;;
+        *) return ;;
+    esac
+    if [ -n "$clang" ]; then
+        "$ccx" build tests/language/divide_trap.build \
+            --target-file="targets/$divide_profile.target" --emit=host-c -o "$tmp/divide-host.c"
+        "$clang" "$@" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror "$tmp/divide-host.c" -o "$tmp/divide-host"
+        expect_trap SIGFPE "$tmp/divide-host"
+    fi
+}
 
 run_source_trap()
 {
@@ -1937,6 +1965,7 @@ for machine in aarch64 x86_64; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then
+            run_divide_trap "$native_profile" ${runner:+"$runner"}
             for fixture in base5_memory base5_widths base13_memory base13_widths llp64; do
                 run_target "$tmp/x86_$fixture"
             done
@@ -1955,6 +1984,9 @@ for machine in arm64 x86_64; do
     done
     if find_macos_runner "$machine"; then
         run_source_trap "$profile" "$trap_signal" /usr/bin/arch "-$machine"
+        if [ "$machine" = x86_64 ]; then
+            run_divide_trap "$profile" /usr/bin/arch "-$machine"
+        fi
         if [ -n "$clang" ]; then
             CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_macos.sh "$ccx" "$profile"
         fi

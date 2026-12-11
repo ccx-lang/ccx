@@ -284,7 +284,7 @@ heap int owner = observer;     // 分配仍存活时取得拥有型引用，否�
 
 `heap int data[3] = {1, 2};` 使用普通数组的花括号初始化规则，长度须是正的整数常量表达式。分配成功后直接写入初值，省略项补零，初值过多报错。分配失败时句柄为空，初值表达式跳过求值。堆分配按构建清单链接运行时。macOS 可选用仓库提供的宿主分配器，其他原生目标由清单提供符合接口约定的分配器。[macOS 清单](tests/language/managed_heap_macos.build) · [自定义分配器示例](tests/language/managed_heap_allocator.build)
 
-`span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](MEMORY_PRIMITIVES_DESIGN.md)
+`span T` 可作自动变量或函数形参。它借用命名数组、堆所有者和其他视图，支持受检查的下标、`span_size` 与 `span_sub`。通过裸指针访问的数组没有可用于绑定 `span` 的长度保证。数组视图可以单文件编译。结构体可以包含受管句柄，按声明逆序清理字段，也可以通过 CCX 函数返回转交。含受管字段的结构体在初值中引用自身会报错。使用受管类型的清单可用 `--emit=host-c` 将已选模块投影为同一个 C 编译单元。[语法设计](MEMORY_PRIMITIVES_DESIGN.md)
 
 `foreach (item in items)` 从前向后遍历 `span` 或强堆所有者。范围表达式进入循环时求值一次，空范围跳过循环体。`item` 借用当前元素，作用域限于本轮，写入可修改的元素会更新原存储。`foreach (i, item in items)` 同时绑定从零开始的只读 `unsigned long long` 下标。迭代期间必须保持源对象存活。
 
