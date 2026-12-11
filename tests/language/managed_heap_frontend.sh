@@ -124,6 +124,12 @@ reject 2:67 'span requires a stable array or heap owner' \
     'struct R { int values[64]; }; int main(void) { int a[2]; span int v = ((struct R *)&a)->values; return span_size(v); }'
 reject 2:97 'managed structure cannot refer to itself in its initializer: x' \
     'struct Owner { unsigned long bytes; heap int data; }; int main(void) { struct Owner x = {sizeof x}; return 0; }'
+reject 2:27 'heap assignment requires a compatible element type' \
+    'int main(void) { heap int data = nullptr; return 0; }'
+reject 2:32 'heap assignment requires a compatible element type' \
+    'int main(void) { weak heap int observer = nullptr; return 0; }'
+reject 2:27 'span requires a stable array or heap owner' \
+    'int main(void) { span int view = nullptr; return 0; }'
 reject 2:48 'span requires a stable array or heap owner' \
     'int main(void) { int a[2] = {20, 22}; span int v = *&a; return v[0]; }'
 reject 2:81 'span requires a stable array or heap owner' \

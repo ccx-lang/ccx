@@ -190,6 +190,11 @@ extern "C" types::BooleanKeyword boolean_keyword(const char *token)
     return types::BOOL_KEYWORD_NONE;
 }
 
+extern "C" int nullptr_keyword(const char *token)
+{
+    return !abi::strcmp(token, "nullptr");
+}
+
 extern "C" int static_assert_keyword(const char *token)
 {
     return !abi::strcmp(token, "static_assert");
@@ -222,7 +227,7 @@ extern "C" void module_identifier(Parser *p, char out[types::NAME_SIZE])
         abi::fail(p->loc, "_Noreturn was replaced by #attr[noreturn]", 0);
     if (!abi::strcmp(p->text, "__builtin_offsetof"))
         abi::fail(p->loc, "__builtin_offsetof was replaced by offsetof", 0);
-    if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE ||
+    if (boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || nullptr_keyword(p->text) ||
         static_assert_keyword(p->text) || alignof_keyword(p->text) || offsetof_keyword(p->text) ||
         unreachable_keyword(p->text) || !abi::strcmp(p->text, "foreach"))
         abi::fail(p->loc, "keyword cannot be used as an identifier", p->text);

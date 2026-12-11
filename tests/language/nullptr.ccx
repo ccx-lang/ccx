@@ -1,0 +1,66 @@
+module tests.nullptr_fixture;
+
+typedef int nullptr_t;
+typedef int (*Callback)(void);
+
+struct Slot {
+    char tag;
+    int *pointer;
+    int (*callback)(void);
+};
+
+static_assert(sizeof(nullptr) == sizeof(void *), "literal width");
+
+/* nullptr and nullptr_t text survives projection. */
+static const char spelling[] = "nullptr and nullptr_t";
+static struct Slot slot = {42, (nullptr), nullptr};
+static int *object_pointer = (int *)nullptr;
+static int *selected_pointer = 1 ? (int *)nullptr : nullptr;
+static bool equal_nulls = (int *)nullptr == nullptr;
+static bool equal_legacy_nulls = (nullptr == nullptr) && ((int *)nullptr == 0);
+static int *selected_legacy_null = (bool)nullptr ? (int *)nullptr : 0;
+static Callback cast_callback = (Callback)nullptr;
+static int calls;
+static int rewrites;
+static int answer = 42;
+
+static int *produce(void)
+{
+    ++calls;
+    return nullptr;
+}
+
+static bool empty_callback(int (*callback)(void))
+{
+    return callback == nullptr;
+}
+
+static Callback no_callback(void)
+{
+    return nullptr;
+}
+
+int main(void)
+{
+    nullptr_t expected = 42;
+    bool converted_null = (bool)nullptr;
+    int *volatile pointer = produce();
+    int (*callback)(void) = calls == 1 ? slot.callback : nullptr;
+    Callback chosen = calls == 1 ? nullptr : (Callback)nullptr;
+    Callback kept = (++rewrites, (Callback)nullptr);
+    void *legacy = 0;
+    int *fallback = calls == 1 ? &answer : nullptr;
+    (void)nullptr;
+
+    if (calls != 1 || converted_null || !equal_nulls || !equal_legacy_nulls || spelling[0] != 'n')
+        return 1;
+    if (pointer != nullptr || nullptr != slot.pointer || object_pointer != (nullptr) ||
+        selected_pointer != nullptr || !empty_callback(callback) || !empty_callback(nullptr))
+        return 2;
+    if (legacy != nullptr || (void *)nullptr != legacy || selected_legacy_null != nullptr)
+        return 3;
+    if (chosen != nullptr || kept != nullptr || rewrites != 1 || cast_callback != nullptr ||
+        no_callback() != nullptr)
+        return 5;
+    return fallback == &answer && *fallback == slot.tag && *fallback == expected ? *fallback : 4;
+}
