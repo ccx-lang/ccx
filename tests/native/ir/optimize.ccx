@@ -351,6 +351,180 @@ void checks_inline_capacity_before_copying(void)
     }
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_unrolled_effect_order_and_final_header_values(void)
+{
+    optimize(abi::host_read("tests/ir/unroll_fixed.ir"));
+    const types::Function *fixed = function("fixed");
+    assert(!count(fixed, types::CBR) && count(fixed, types::CALL) == 7);
+    assert(!abi::strcmp(fixed->def[fixed->op[0].result].name, "ccx.unroll.3"));
+    for (unsigned i = 0; i < 6; ++i)
+        literal(&fixed->op[i].args[0], i + 1);
+    const types::Operation *entry = last(fixed, "entry");
+    assert(entry->kind == types::BR && !abi::strcmp(entry->edges[0].label, "head"));
+    literal(&entry->edges[0].args[0], 3);
+    literal(&entry->edges[0].args[1], 2);
+    literal(&entry->edges[0].args[2], 1);
+    const types::Operation *trace = defining(fixed, "head_trace");
+    assert(trace->kind == types::CALL && !abi::strcmp(trace->name, "tick"));
+    named(&defining(fixed, "difference")->args[0], "head_trace");
+    const types::Function *zero = function("zero");
+    assert(!count(zero, types::CBR) && count(zero, types::CALL) == 1);
+    literal(&defining(zero, "head_trace")->args[0], 9);
+}
+
+static void fixed_loop_text(const char *name, const char *initial, const char *predicate,
+                            unsigned body_edge, const char *update, unsigned calls)
+{
+    put("func @"); put(name); put("() -> void {\nentry:\n  br head("); put(initial);
+    put(")\nhead(%i: i32):\n  %test = cmp "); put(predicate);
+    put(body_edge ? "\n  cbr i32 %test, exit, body\nbody:\n" : "\n  cbr i32 %test, body, exit\nbody:\n");
+    for (unsigned i = 0; i < calls; ++i)
+        put("  call void @sink(%i)\n");
+    put("  %next = "); put(update);
+    put("\n  br head(%next)\nexit:\n  ret\n}\n");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void counts_wrapping_descending_and_inverted_inductions(void)
+{
+    start_text();
+    put("extern @sink(%x: i32) -> void;\n");
+    fixed_loop_text("wrap", "-2", "ne i32 %i, 1", 0, "add.wrap.i32 %i, 1", 1);
+    fixed_loop_text("signed_edge", "2147483646", "lt.s i32 %i, 0", 1, "add.wrap.i32 1, %i", 1);
+    fixed_loop_text("descending", "8", "lt.u i32 2, %i", 0, "sub.wrap.i32 %i, 2", 1);
+    fixed_loop_text("eight", "0", "lt.u i32 %i, 8", 0, "add.wrap.i32 %i, 1", 4);
+    fixed_loop_text("nine", "0", "lt.u i32 %i, 9", 0, "add.wrap.i32 %i, 1", 1);
+    fixed_loop_text("too_large", "0", "lt.u i32 %i, 8", 0, "add.wrap.i32 %i, 1", 5);
+    fixed_loop_text("stationary", "1", "ne i32 %i, 0", 0, "add.wrap.i32 %i, 0", 1);
+    fixed_loop_text("cross_sub", "0", "lt.u i32 %i, 4", 0, "sub.wrap.i32 6, %i", 1);
+    optimize(text);
+    const types::Function *f = function("wrap");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
+    literal(&f->op[0].args[0], -2);
+    literal(&f->op[1].args[0], -1);
+    literal(&f->op[2].args[0], 0);
+    f = function("signed_edge");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 2);
+    literal(&f->op[0].args[0], 2147483646);
+    literal(&f->op[1].args[0], 2147483647);
+    f = function("descending");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
+    literal(&f->op[0].args[0], 8);
+    literal(&f->op[2].args[0], 4);
+    f = function("eight");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 32);
+    assert(count(function("nine"), types::CBR) == 1);
+    assert(count(function("too_large"), types::CBR) == 1);
+    assert(count(function("stationary"), types::CBR) == 1);
+    assert(count(function("cross_sub"), types::CBR) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_bypassed_and_unproven_loops(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @take(%p: ptr) -> void;\nextern @sink(%x: i32) -> void;\n"
+             "func @bypass(%flag: i32) -> void {\nentry:\n  cbr i32 %flag, head(0), body(1)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 3\n  cbr i32 %test, body(%i), exit\n"
+             "body(%j: i32):\n  call void @sink(%j)\n  %next = add.wrap.i32 %j, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n"
+             "func @allocated() -> void {\nentry:\n  br head(0)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 3\n  cbr i32 %test, body, exit\n"
+             "body:\n  %slot = alloc 4, 4\n  call void @take(%slot)\n"
+             "  %next = add.wrap.i32 %i, 1\n  br head(%next)\nexit:\n  ret\n}\n"
+             "func @runtime_limit(%limit: i32) -> void {\nentry:\n  br head(0)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, %limit\n  cbr i32 %test, body, exit\n"
+             "body:\n  call void @sink(%i)\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n"
+             "func @runtime_start(%start: i32) -> void {\nentry:\n  br head(%start)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 3\n  cbr i32 %test, body, exit\n"
+             "body:\n  call void @sink(%i)\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n"
+             "func @xor_step() -> void {\nentry:\n  br head(1)\n"
+             "head(%i: i32):\n  %test = cmp ne i32 %i, 0\n  cbr i32 %test, body, exit\n"
+             "body:\n  call void @sink(%i)\n  %next = xor.i32 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n");
+    assert(count(function("bypass"), types::CBR) == 2);
+    assert(count(function("allocated"), types::CBR) == 1 && count(function("allocated"), types::ALLOC) == 1);
+    assert(count(function("runtime_limit"), types::CBR) == 1);
+    assert(count(function("runtime_start"), types::CBR) == 1);
+    assert(count(function("xor_step"), types::CBR) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void unfolds_multiple_loops_and_reversed_block_order(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\nextern @sink(%x: i32) -> void;\n"
+             "func @two() -> void {\nentry:\n  br pre\n"
+             "body:\n  call void @sink(%i)\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+             "pre:\n  call void @sink(9)\n  br head(0)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 2\n  %inverted = cmp eq i32 %test, 0\n"
+             "  cbr i32 %inverted, middle, body\n"
+             "middle:\n  call void @sink(8)\n  br second(3)\n"
+             "second(%j: i32):\n  %more = cmp lt.u i32 %j, 5\n  cbr i32 %more, again, exit\n"
+             "again:\n  call void @sink(%j)\n  %step = add.wrap.i32 %j, 1\n  br second(%step)\n"
+             "exit:\n  ret\n}\n");
+    const types::Function *f = function("two");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 6);
+    const types::Operation *pre = &f->op[block(f, "pre")->first];
+    literal(&pre[0].args[0], 9);
+    literal(&pre[1].args[0], 0);
+    literal(&pre[2].args[0], 1);
+    const types::Operation *mid = &f->op[block(f, "middle")->first];
+    literal(&mid[0].args[0], 8);
+    literal(&mid[1].args[0], 3);
+    literal(&mid[2].args[0], 4);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_unrolled_operations_and_definitions_before_copying(void)
+{
+    for (unsigned extra = 0; extra < 4; ++extra) {
+        unsigned padding = extra < 2 ? types::MAX_IR_OPS - 10 + extra : types::MAX_VALUES - 15 + extra;
+        start_text();
+        put("extern @tick() -> void;\nextern @value() -> i32;\n"
+            "func @limit(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32) -> void {\n"
+            "entry:\n");
+        for (unsigned i = 0; i < padding; ++i) {
+            if (extra < 2) {
+                put("  call void @tick()\n");
+            } else {
+                put("  %v"); put_number(i); put(" = call i32 @value()\n");
+            }
+        }
+        put("  br head(0)\nhead(%i: i32):\n  %test = cmp lt.u i32 %i, 1\n"
+            "  cbr i32 %test, body, exit\nbody:\n  call void @tick()\n"
+            "  %next = add.wrap.i32 %i, 1\n  br head(%next)\nexit:\n  ret\n}\n");
+        optimize(text);
+        const types::Function *f = function("limit");
+        assert(count(f, types::CBR) == (extra & 1));
+        assert(count(f, types::CALL) == padding + 1);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void unfolds_a_wide_self_backedge_across_the_low_word_boundary(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\nextern @sink_wide(%x: i64) -> void;\n"
+             "func @wide() -> i64 {\nentry:\n  br head(4294967295)\nhead(%i: i64):\n"
+             "  call void @sink_wide(%i)\n  %next = add.wrap.i64 %i, 1\n"
+             "  %test = cmp lt.u i64 %i, 4294967297\n  cbr i32 %test, head(%next), exit\n"
+             "exit:\n  ret %i\n}\n");
+    const types::Function *f = function("wide");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
+    literal(&f->op[0].args[0], 4294967295L);
+    literal(&f->op[1].args[0], 4294967296L);
+    literal(&last(f, "entry")->edges[0].args[0], 4294967297L);
+    named(&last(f, "exit")->args[0], "i");
+}
+
 static const char promotion_module[] =
     "ir 1\ntarget riscv64-linux-lp64\n"
     /* Full-width accesses of each type; the stored values replace the loads. */

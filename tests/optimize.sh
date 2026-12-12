@@ -146,11 +146,24 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     grep -q 'load volatile i32' "$tmp/inlined_read.ir"
     if grep -q 'call i32 @ccx.module.tests.module_local_inline.read_slot' "$tmp/inlined_read.ir"; then exit 1; fi
 
+    sed "s/^target .*/target $target/" tests/ir/unroll_fixed.ir > "$tmp/unroll_input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/unroll_input.ir" -o "$tmp/unrolled.ir"
+    sed -n '/^func @fixed(/,/^}/p' "$tmp/unrolled.ir" > "$tmp/unrolled_fixed.ir"
+    test "$(grep -c ' = call i32 @tick' "$tmp/unrolled_fixed.ir")" -eq 7
+    if grep -Eq '^body:|^latch:|^  cbr ' "$tmp/unrolled_fixed.ir"; then exit 1; fi
+    grep -Fxq '  br head(3, 2, 1)' "$tmp/unrolled_fixed.ir"
+    "$ccx" --emit=ir -O1 "$tmp/unrolled.ir" -o "$tmp/unrolled_again.ir"
+    cmp "$tmp/unrolled.ir" "$tmp/unrolled_again.ir"
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/unroll_fixed.ccx -o "$tmp/unrolled_source.ir"
+    sed -n '/^local func @ccx\.module\.tests\.unroll_fixed\.reduce4(/,/^}/p' "$tmp/unrolled_source.ir" > "$tmp/reduce4.ir"
+    test "$(grep -c ' = load i32 ' "$tmp/reduce4.ir")" -eq 4
+    if grep -q '^  cbr ' "$tmp/reduce4.ir"; then exit 1; fi
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
                    tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
                    tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/address_recurrence.ir \
-                   tests/ir/loop_exits.ir tests/ir/guard_facts.ir; do
+                   tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -160,7 +173,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx \
                    tests/language/aggregate_scalarization.ccx tests/language/loop_normalization.ccx \
                    tests/language/loop_invariants.ccx tests/language/address_recurrence.ccx \
-                   tests/language/loop_exits.ccx tests/language/span_guard.ccx tests/language/module_local_inline.ccx; do
+                   tests/language/loop_exits.ccx tests/language/span_guard.ccx tests/language/module_local_inline.ccx \
+                   tests/language/unroll_fixed.ccx; do
         for opt in -O0 -O1; do
             "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
             run_target "$target" "$tmp/test"

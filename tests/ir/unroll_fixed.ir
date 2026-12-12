@@ -1,0 +1,66 @@
+ir 1
+target riscv64-linux-lp64
+local global @trace data 4, 4;
+
+local func @tick(%digit: i32) -> i32 {
+entry:
+  %p = addr @trace
+  %old = load volatile i32 %p, align 4
+  %prefix = mul.wrap.i32 %old, 10
+  %next = add.wrap.i32 %prefix, %digit
+  store volatile i32 %p, %next, align 4
+  ret %next
+}
+
+func @fixed() -> i32 {
+entry:
+  br head(0, 1, 2)
+head(%ccx.unroll.0: i32, %a: i32, %b: i32):
+  %even = mul.wrap.i32 %ccx.unroll.0, 2
+  %head_digit = add.wrap.i32 %even, 1
+  %head_trace = call i32 @tick(%head_digit)
+  %condition = cmp lt.u i32 %ccx.unroll.0, 3
+  cbr i32 %condition, body(%a, %b), exit
+body(%left: i32, %right: i32):
+  %body_digit = add.wrap.i32 %head_digit, 1
+  %body_trace = call i32 @tick(%body_digit)
+  br latch(%right, %left)
+latch(%next_left: i32, %next_right: i32):
+  %next = add.wrap.i32 %ccx.unroll.0, 1
+  br head(%next, %next_left, %next_right)
+exit:
+  %difference = sub.wrap.i32 %head_trace, 1234567
+  %checked = mul.wrap.i32 %difference, 100
+  %x = mul.wrap.i32 %a, 17
+  %y = mul.wrap.i32 %b, 8
+  %sum = add.wrap.i32 %x, %y
+  %answer = add.wrap.i32 %sum, %checked
+  ret %answer
+}
+
+func @zero() -> i32 {
+entry:
+  br head(3)
+head(%i: i32):
+  %head_trace = call i32 @tick(9)
+  %condition = cmp lt.u i32 %i, 2
+  cbr i32 %condition, body, exit
+body:
+  %body_trace = call i32 @tick(8)
+  %next = add.wrap.i32 %i, 1
+  br head(%next)
+exit:
+  ret %head_trace
+}
+
+func @main() -> i32 {
+entry:
+  %answer = call i32 @fixed()
+  %after_zero = call i32 @zero()
+  %ok = cmp eq i32 %after_zero, 12345679
+  cbr i32 %ok, success, failure
+success:
+  ret %answer
+failure:
+  ret 1
+}

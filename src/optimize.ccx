@@ -2129,6 +2129,247 @@ static void rewrite_exits(types::Function *f, const LoopExits *p, int fast_memcp
     out.replace(f);
 }
 
+static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
+                                                unsigned char *inverted);
+
+enum { UNROLL_TRIPS = 8, UNROLL_BLOCKS = 8, UNROLL_GROWTH = 48, UNROLL_LOOPS = 4 };
+
+typedef struct {
+    unsigned block[UNROLL_BLOCKS], blocks, preheader, body_edge, trips, operations, definitions;
+    unsigned char segment[types::MAX_BLOCKS];
+} UnrollPlan;
+
+typedef struct {
+    types::Value arguments[UNROLL_BLOCKS][types::MAX_ARGS];
+    types::uint16_t definition[types::MAX_VALUES];
+} UnrollValues;
+
+/* Follow the selected edge through a single-entry chain back to the header. */
+static int unroll_shape(UnrollPlan *plan, const types::Function *f, const LoopGraph *g,
+                        unsigned header, unsigned edge)
+{
+    unsigned incoming = 2 * header + edge + 1;
+    unsigned current = g->target[incoming - 1] - 1;
+    plan->block[0] = header;
+    plan->segment[header] = 1;
+    plan->blocks = 1;
+    while (current != header) {
+        if (!current || plan->blocks == UNROLL_BLOCKS || g->incoming[current] != incoming ||
+            g->next[incoming - 1] || f->op[f->block[current].end - 1].kind != types::BR)
+            return 0;
+        plan->block[plan->blocks++] = current;
+        plan->segment[current] = (unsigned char)plan->blocks;
+        incoming = 2 * current + 1;
+        current = g->target[incoming - 1] - 1;
+    }
+    unsigned first = g->incoming[header];
+    unsigned second = g->next[first - 1];
+    if (!second || g->next[second - 1] || (first != incoming && second != incoming))
+        return 0;
+    plan->preheader = ((first == incoming ? second : first) - 1) / 2;
+    plan->body_edge = edge;
+    return !plan->segment[plan->preheader] && f->op[f->block[plan->preheader].end - 1].kind == types::BR;
+}
+
+static int unroll_trip_count(UnrollPlan *plan, const types::Function *f)
+{
+    const types::Block *head = &f->block[plan->block[0]];
+    const types::Block *pre = &f->block[plan->preheader], *latch = &f->block[plan->block[plan->blocks - 1]];
+    const types::Operation *term = &f->op[head->end - 1], *test, *step;
+    const types::Value *value, *initial, *back, *increment;
+    types::uint64_t limit, amount, current;
+    unsigned char inverted = 0;
+    unsigned index, width, side;
+    int id, order;
+    test = term->args[0].name[0] ? branch_predicate(f, &term->args[0], &inverted) : nullptr;
+    if (!test || (test->type != types::I32 && test->type != types::I64))
+        return 0;
+    value = constant_operand(test, &limit, 1);
+    if (!value)
+        return 0;
+    id = abi::ir_value(f, value->name);
+    if (id < (int)head->param_base || (unsigned)id >= head->param_base + head->argc)
+        return 0;
+    index = (unsigned)id - head->param_base;
+    initial = &f->op[pre->end - 1].edges[0].args[index];
+    back = &f->op[latch->end - 1].edges[plan->blocks == 1 ? plan->body_edge : 0].args[index];
+    if (initial->name[0] || !back->name[0])
+        return 0;
+    id = abi::ir_value(f, back->name);
+    order = f->def[id].order;
+    if (order < 0)
+        return 0;
+    step = &f->op[order];
+    Binary kind = binary_operation(step);
+    if (step->type != test->type || (kind != BIN_ADD && kind != BIN_SUB))
+        return 0;
+    increment = constant_operand(step, &amount, kind == BIN_ADD);
+    if (!increment || abi::strcmp(increment->name, value->name))
+        return 0;
+    if (kind == BIN_SUB)
+        amount = 0 - amount;
+    width = test->type == types::I32 ? 32 : 64;
+    side = value == &test->args[1];
+    current = (types::uint64_t)initial->integer;
+    /* Evaluate only this comparison and its wrapping induction update. All
+       other loop operations still execute in their original order. */
+    types::Operation comparison = {0};
+    abi::strcpy(comparison.name, test->name);
+    comparison.args[side ^ 1].integer = signed_value(limit, width);
+    for (unsigned trips = 0; trips <= UNROLL_TRIPS; ++trips) {
+        types::int64_t truth;
+        comparison.args[side].integer = signed_value(current, width);
+        fold_compare(&comparison, &truth);
+        if (((truth == 0) ^ inverted) != plan->body_edge) {
+            plan->trips = trips;
+            return 1;
+        }
+        current += amount;
+    }
+    return 0;
+}
+
+static int reserve_unroll(UnrollPlan *plan, const types::Function *f)
+{
+    unsigned operations = 0, definitions = 0;
+    for (unsigned i = 0; i < plan->blocks; ++i) {
+        const types::Block *block = &f->block[plan->block[i]];
+        for (unsigned j = block->first; j + 1 < block->end; ++j) {
+            const types::Operation *op = &f->op[j];
+            if (op->kind == types::ALLOC)
+                return 0;
+            ++operations;
+            definitions += defines_value(op);
+        }
+    }
+    operations *= plan->trips;
+    plan->operations = f->operations + operations;
+    plan->definitions = f->definitions + definitions * plan->trips;
+    return operations <= UNROLL_GROWTH && plan->operations <= types::MAX_IR_OPS &&
+           plan->definitions <= types::MAX_VALUES;
+}
+
+static void unroll_operand(types::Value *value, const types::Function *f, const UnrollPlan *plan,
+                           const UnrollValues *values, const Rewrite *out)
+{
+    const types::Definition *def;
+    unsigned id, segment;
+    if (!value->name[0])
+        return;
+    id = (unsigned)abi::ir_value(f, value->name);
+    def = &f->def[id];
+    if (def->block < 0 || !(segment = plan->segment[def->block]))
+        return;
+    if (def->order < 0)
+        *value = values->arguments[segment - 1][id - f->block[def->block].param_base];
+    else
+        abi::strcpy(value->name, out->definitions[values->definition[id]].name);
+}
+
+static void clone_unroll_block(Rewrite *out, const types::Function *f, const UnrollPlan *plan,
+                               UnrollValues *values, unsigned b, unsigned *serial)
+{
+    const types::Block *block = &f->block[b];
+    for (unsigned i = block->first; i + 1 < block->end; ++i) {
+        types::OperationInputs inputs;
+        out->operation(f, plan->preheader, i);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        abi::ir_operation_inputs(&inputs, f, op);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            unroll_operand(inputs.values[a], f, plan, values, out);
+        if (defines_value(op)) {
+            char *name = out->definitions[op->result].name;
+            do {
+                numbered_name(name, "ccx.unroll.", (*serial)++);
+            } while (abi::ir_value(f, name) >= 0);
+            values->definition[f->op[i].result] = (types::uint16_t)op->result;
+        }
+    }
+}
+
+static void write_unrolled_iterations(Rewrite *out, const types::Function *f, const UnrollPlan *plan, unsigned term)
+{
+    UnrollValues values;
+    unsigned serial = 0;
+    const types::Edge *entry = &f->op[term].edges[0];
+    for (unsigned a = 0; a < entry->argc; ++a)
+        values.arguments[0][a] = entry->args[a];
+    for (unsigned trip = 0; trip < plan->trips; ++trip) {
+        for (unsigned i = 0; i < plan->blocks; ++i) {
+            unsigned b = plan->block[i], next = i + 1 == plan->blocks ? 0 : i + 1;
+            const types::Edge *edge = &f->op[f->block[b].end - 1].edges[i ? 0 : plan->body_edge];
+            types::Value arguments[types::MAX_ARGS];
+            clone_unroll_block(out, f, plan, &values, b, &serial);
+            /* Read all incoming values before changing any block parameter. */
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                arguments[a] = edge->args[a];
+                unroll_operand(&arguments[a], f, plan, &values, out);
+            }
+            for (unsigned a = 0; a < edge->argc; ++a)
+                values.arguments[next][a] = arguments[a];
+        }
+    }
+    out->operation(f, plan->preheader, term);
+    types::Edge *final = &out->operations[out->op_count - 1].edges[0];
+    for (unsigned a = 0; a < final->argc; ++a)
+        final->args[a] = values.arguments[0][a];
+}
+
+static void apply_unroll(types::Function *f, const UnrollPlan *plan, PassState *state)
+{
+    Rewrite out = {0};
+    types::Block *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
+    out.reserve(f, plan->operations, plan->definitions, state->fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        unsigned i = block.first;
+        block.first = out.op_count;
+        out.parameters(f, &block, b);
+        for (; i + 1 < block.end; ++i)
+            out.operation(f, b, i);
+        if (b == plan->preheader) {
+            write_unrolled_iterations(&out, f, plan, i);
+        } else {
+            out.operation(f, b, i);
+            if (b == plan->block[0]) {
+                types::Operation *term = &out.operations[out.op_count - 1];
+                term->args[0].name[0] = 0;
+                term->args[0].integer = plan->body_edge != 0;
+                fold_branch(term);
+            }
+        }
+        block.end = out.op_count;
+        blocks[b] = block;
+    }
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->block_capacity = f->blocks;
+    out.replace(f);
+    abi::memset(state->removed, 0, sizeof state->removed);
+    simplify_control_flow(f, state);
+    abi::memset(state->removed, 0, sizeof state->removed);
+    propagate_values(f, state);
+    simplify_branches(f, state);
+    simplify_control_flow(f, state);
+}
+
+static int unroll_fixed_loop(types::Function *f, PassState *state, const LoopGraph *g, const LoopOrder *loops)
+{
+    for (unsigned i = 0; i < f->blocks; ++i) {
+        unsigned b = loops->order[i];
+        if (!loops->header[b] || f->op[f->block[b].end - 1].kind != types::CBR)
+            continue;
+        for (unsigned edge = 0; edge < 2; ++edge) {
+            UnrollPlan plan = {0};
+            if (unroll_shape(&plan, f, g, b, edge) && unroll_trip_count(&plan, f) && reserve_unroll(&plan, f)) {
+                apply_unroll(f, &plan, state);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void optimize_loop_regions(types::Function *f, PassState *state)
 {
     LoopGraph graph;
@@ -2136,6 +2377,12 @@ static void optimize_loop_regions(types::Function *f, PassState *state)
         return;
     LoopOrder loops = {0};
     loop_order(&graph, &loops);
+    for (unsigned n = 0; n < UNROLL_LOOPS && unroll_fixed_loop(f, state, &graph, &loops); ++n) {
+        if (!optimize_loops(f, state) || !loop_graph(&graph, f))
+            return;
+        abi::memset(&loops, 0, sizeof loops);
+        loop_order(&graph, &loops);
+    }
     if (reduce_loop_addresses(f, state, &graph, &loops)) {
         abi::memset(state->removed, 0, sizeof state->removed);
         simplify_control_flow(f, state);
