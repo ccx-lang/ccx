@@ -1497,6 +1497,138 @@ void reserves_space_for_preheaders_and_their_parameters(void)
     }
 }
 
+static unsigned position(const types::Function *f, const char *value, const char *where)
+{
+    const types::Operation *op = defining(f, value);
+    const types::Block *b = block(f, where);
+    assert(op >= &f->op[b->first] && op < &f->op[b->end - 1]);
+    return (unsigned)(op - f->op);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void hoists_invariants_into_a_new_preheader_in_dependency_order(void)
+{
+    types::Function *f;
+    unsigned product, shift, address;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @gather(%base: ptr, %a: i64, %b: i64, %limit: i64, %choose: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %choose, head(0, 1), head(0, 5)\n"
+             "head(%index: i64, %sum: i64):\n  %more = cmp lt.u i64 %index, %limit\n"
+             "  cbr i32 %more, calculate, done\n"
+             "consume:\n  %address = ptradd %base, %shift\n  %byte = load volatile i64 %address\n"
+             "  %total = add.wrap.i64 %sum, %byte\n  %next = add.wrap.i64 %index, 1\n"
+             "  br head(%next, %total)\n"
+             "calculate:\n  %product = mul.wrap.i64 %a, %b\n  %shift = shl.i64 %product, 3\n"
+             "  br consume\n"
+             "done:\n  ret %sum\n}\n");
+    f = function("gather");
+    product = position(f, "product", "ccx.preheader.1");
+    shift = position(f, "shift", "ccx.preheader.1");
+    address = position(f, "address", "ccx.preheader.1");
+    assert(product < shift && shift < address);
+    position(f, "byte", "consume");
+    position(f, "more", "head");
+    position(f, "total", "consume");
+    assert(!abi::strcmp(last(f, "consume")->edges[0].label, "head"));
+    named(&last(f, "consume")->edges[0].args[1], "total");
+    assert(abi::ir_block(f, "calculate") < 0);
+    run_passes();
+    assert(position(f, "product", "ccx.preheader.1") == product);
+    assert(position(f, "address", "ccx.preheader.1") == address);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void hoists_at_the_outermost_invariant_loop_and_retains_unsafe_operations(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @record(%p: ptr, %value: i64, %d: i64, %s: i64, %large: i64) -> void;\n"
+             "func @nested(%base: i64, %factor: i64, %amount: i64, %outer_again: i32, %inner_again: i32) -> i64 {\n"
+             "entry:\n  br outer(3)\n"
+             "outer(%index: i64):\n  %scale = mul.wrap.i64 %base, %factor\n  br inner\n"
+             "inner:\n  %shared = xor.i64 %scale, 17\n  %dependent = mul.wrap.i64 %index, %factor\n"
+             "  %divided = div.u.i64 %base, %factor\n  %dynamic = shr.u.i64 %base, %amount\n"
+             "  %large = shl.i64 %base, 64\n  %slot = alloc 16, 8\n  %offset = ptradd %slot, 8\n"
+             "  %result = xor.i64 %shared, %dependent\n"
+             "  call void @record(%offset, %result, %divided, %dynamic, %large)\n"
+             "  cbr i32 %inner_again, inner, latch\n"
+             "latch:\n  %next = add.wrap.i64 %index, 1\n  cbr i32 %outer_again, outer(%next), done\n"
+             "done:\n  ret %index\n}\n"
+             "func @irreducible(%value: i64, %choose: i32, %again: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %choose, a, b\n"
+             "a:\n  %left = mul.wrap.i64 %value, 3\n  cbr i32 %again, b, done(%left)\n"
+             "b:\n  %right = mul.wrap.i64 %value, 5\n  cbr i32 %again, a, done(%right)\n"
+             "done(%answer: i64):\n  ret %answer\n}\n"
+             "func @detour(%value: i64, %choose: i32, %again: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %choose, head, side\n"
+             "head:\n  cbr i32 %again, latch, side\n"
+             "latch:\n  cbr i32 %choose, head, done(%value)\n"
+             "side:\n  %outside = mul.wrap.i64 %value, 3\n  cbr i32 %again, head, done(%outside)\n"
+             "done(%answer: i64):\n  ret %answer\n}\n"
+             "func @entry_loop(%p: ptr, %value: i32, %again: i32) -> i32 {\n"
+             "entry:\n  %fixed = add.wrap.i32 %value, 7\n  %product = mul.wrap.i32 %fixed, 3\n"
+             "  %wide = shl.i32 %value, 32\n  %read = load volatile i32 %p\n"
+             "  %partial = add.wrap.i32 %product, %read\n  %combined = xor.i32 %partial, %wide\n"
+             "  cbr i32 %again, entry, done\n"
+             "done:\n  ret %combined\n}\n"
+             "extern @escape(%p: ptr) -> void;\n"
+             "func @frame(%again: i32) -> void {\n"
+             "entry:\n  %slot = alloc 16, 8\n  br loop\n"
+             "loop:\n  %offset = ptradd %slot, 8\n  call void @escape(%offset)\n"
+             "  cbr i32 %again, loop, done\n"
+             "done:\n  ret\n}\n");
+    f = function("nested");
+    assert(f->blocks == 5);
+    position(f, "scale", "entry");
+    position(f, "shared", "entry");
+    position(f, "dependent", "outer");
+    position(f, "result", "outer");
+    position(f, "divided", "inner");
+    position(f, "dynamic", "inner");
+    position(f, "large", "inner");
+    position(f, "slot", "inner");
+    position(f, "offset", "inner");
+    assert(count(f, types::CALL) == 1);
+    f = function("irreducible");
+    assert(f->blocks == 4);
+    position(f, "left", "a");
+    position(f, "right", "b");
+    f = function("detour");
+    position(f, "outside", "side");
+    assert(!abi::strcmp(last(f, "latch")->edges[0].label, "head"));
+    f = function("entry_loop");
+    position(f, "fixed", "ccx.preheader.1");
+    position(f, "product", "ccx.preheader.1");
+    position(f, "wide", "entry");
+    position(f, "read", "entry");
+    position(f, "partial", "entry");
+    f = function("frame");
+    position(f, "slot", "entry");
+    position(f, "offset", "loop");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void moves_invariants_with_a_full_operation_table(void)
+{
+    types::Function *f;
+    start_text();
+    put("extern @effect() -> void;\nextern @use(%x: i64) -> void;\n"
+        "func @full(%a: i64, %b: i64, %again: i32) -> i64 {\nentry:\n");
+    for (unsigned i = 0; i < types::MAX_IR_OPS - 6; ++i)
+        put("  call void @effect()\n");
+    put("  br head\n"
+        "head:\n  %value = mul.wrap.i64 %a, %b\n  cbr i32 %again, body, done\n"
+        "body:\n  call void @use(%value)\n  br head\n"
+        "done:\n  ret %value\n}\n");
+    optimize(text);
+    f = function("full");
+    assert(f->operations == types::MAX_IR_OPS && f->blocks == 4 && f->definitions == 4);
+    assert(position(f, "value", "entry") == types::MAX_IR_OPS - 6);
+}
+
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void propagates_scalar_identities(void)

@@ -93,9 +93,26 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=ir -O1 tests/language/loop_normalization.ccx -o "$tmp/loops_module.ir"
     grep -q '^ccx\.preheader\.1' "$tmp/loops_module.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/loop_invariants.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/invariants.ir"
+    sed -n '/^func @reduce(/,/^}/p' "$tmp/invariants.ir" > "$tmp/reduce.ir"
+    sed -n '/^entry:$/,/^head(/p' "$tmp/reduce.ir" > "$tmp/preheader.ir"
+    grep -q '^  %product = mul.wrap.i64 %a, %b$' "$tmp/preheader.ir"
+    grep -q '^  %biased = add.wrap.i64 %product, 7$' "$tmp/preheader.ir"
+    sed -n '/^body:$/,/^next(/p' "$tmp/reduce.ir" > "$tmp/body.ir"
+    grep -q '^  %part = div.u.i64 %biased, %divisor$' "$tmp/body.ir"
+    grep -q '^  %byte = load volatile i64 %base' "$tmp/body.ir"
+    "$ccx" --emit=ir -O1 "$tmp/invariants.ir" -o "$tmp/invariants_again.ir"
+    cmp "$tmp/invariants.ir" "$tmp/invariants_again.ir"
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/loop_invariants.ccx -o "$tmp/source_invariants.ir"
+    sed -n '/^local func @ccx\.module\.tests\.loop_invariants\.reduce(/,/^b1(/p' \
+        "$tmp/source_invariants.ir" > "$tmp/source_preheader.ir"
+    grep -Eq '^  %v[0-9]+ = mul.wrap.i64 %a1, %a2$' "$tmp/source_preheader.ir"
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
-                   tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir tests/ir/loop_normalization.ir; do
+                   tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
+                   tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -103,7 +120,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
         done
     done
     for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx \
-                   tests/language/aggregate_scalarization.ccx tests/language/loop_normalization.ccx; do
+                   tests/language/aggregate_scalarization.ccx tests/language/loop_normalization.ccx \
+                   tests/language/loop_invariants.ccx; do
         for opt in -O0 -O1; do
             "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
             run_target "$target" "$tmp/test"
