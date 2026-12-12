@@ -538,7 +538,7 @@ static void check_folded_call(const char *name, const types::int64_t *expected, 
     types::Function *f = function(name);
     const types::Operation *call = &f->op[0];
     unsigned i;
-    assert(f->operations == 2 && f->definitions == 0);
+    assert(f->operations == 2 && f->definitions == f->argc);
     assert(call->kind == types::CALL && call->argc == argc);
     for (i = 0; i < argc; ++i)
         literal(&call->args[i], expected[i]);
@@ -1048,8 +1048,8 @@ void ignores_stale_heap_contents(void)
     put("  ret %v79\n}\n");
     parse(text);
     f = function("chain");
-    /* The constant table of the propagation pass has one 16-byte entry per definition. */
-    dirty_heap(f->definitions * 16);
+    /* The value table of the propagation pass has one 24-byte entry per definition. */
+    dirty_heap(f->definitions * 24);
     run_passes();
     assert(f->operations == 80 && f->definitions == 80);
     named(&f->op[0].args[0], "x");
@@ -1334,6 +1334,102 @@ void reuses_only_matching_local_pure_expressions(void)
     named(&op->args[0], "v1");
     named(&op->args[1], "v20");
     literal(&defining(f, "recompute")->args[1], 1024);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void folds_proven_integer_ranges(void)
+{
+    static const types::int64_t bits[] = {0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
+    static const types::int64_t casts[] = {1, 1, 1, 0, 1, 1, 1, 1, 0, 1};
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @check(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32,"
+             " %g: i32, %h: i32, %i: i32, %j: i32) -> void;\n"
+             "func @bits(%x: i32, %y: i64) -> void {\nentry:\n"
+             "  %mask = and.i32 %x, 65535\n  %big = and.i64 1099511627775, %y\n"
+             "  %right32 = shr.u.i32 %x, 31\n  %right64 = shr.u.i64 %y, 1\n"
+             "  %cmp = cmp lt.s i64 %y, -5\n"
+             "  %low = cmp lt.s i32 %mask, 0\n  %high = cmp lt.u i32 65535, %mask\n"
+             "  %outside = cmp eq i32 %mask, 65536\n  %different = cmp ne i64 1099511627776, %big\n"
+             "  %small = cmp lt.s i32 %right32, 2\n  %nonnegative = cmp lt.s i64 -1, %right64\n"
+             "  %flag = cmp lt.u i32 %cmp, 2\n  %unsigned_high = cmp lt.u i64 %big, -9223372036854775808\n"
+             "  %unsigned_left = cmp lt.u i32 -1, %mask\n  %unsigned_zero = cmp lt.u i32 %x, 0\n"
+             "  call void @check(%low, %high, %outside, %different, %small, %nonnegative,"
+             " %flag, %unsigned_high, %unsigned_left, %unsigned_zero)\n  ret\n}\n"
+             "func @casts(%x: i32) -> void {\nentry:\n"
+             "  %s8 = narrow.i8s i32 %x\n  %u8 = narrow.i8u i32 %x\n"
+             "  %s16 = narrow.i16s i32 %x\n  %u16 = narrow.i16u i32 %x\n"
+             "  %raw_signed = sext i64 %x\n  %raw_unsigned = zext i64 %x\n"
+             "  %duplicate = narrow.i8s i32 %x\n  %reused = or.i32 0, %duplicate\n"
+             "  %signed_byte = sext i64 %reused\n  %unsigned_byte = zext i64 %u8\n"
+             "  %zero = cmp lt.s i32 -1, %u8\n  %byte = cmp lt.u i32 %u8, 256\n"
+             "  %word = cmp lt.u i32 %u16, 65536\n  %negative = cmp lt.s i32 %s16, -32768\n"
+             "  %signed_low = cmp lt.s i64 -129, %signed_byte\n  %signed_high = cmp lt.s i64 %signed_byte, 128\n"
+             "  %positive_high = cmp lt.s i64 %unsigned_byte, 256\n"
+             "  %wide_high = cmp lt.s i64 %raw_signed, 2147483648\n"
+             "  %wide_low = cmp lt.s i64 %raw_signed, -2147483648\n"
+             "  %wide_unsigned = cmp lt.u i64 %raw_unsigned, 4294967296\n"
+             "  call void @check(%zero, %byte, %word, %negative, %signed_low, %signed_high,"
+             " %positive_high, %wide_high, %wide_low, %wide_unsigned)\n  ret\n}\n"
+             "func @negative(%x: i32) -> i32 {\nentry:\n"
+             "  %sign = or.i32 -128, %x\n  %order = cmp lt.u i32 %sign, -129\n"
+             "  %extended = zext i64 %sign\n  %minimum = cmp lt.u i64 4294967167, %extended\n"
+             "  %result = sub.wrap.i32 %minimum, %order\n  ret %result\n}\n"
+             "func @join(%flag: i32, %x: i32) -> i32 {\nentry:\n"
+             "  %byte = narrow.i8u i32 %x\n  cbr i32 %flag, merge(%byte), merge(%x)\n"
+             "merge(%value: i32):\n"
+             "  %guaranteed = cmp lt.u i32 %byte, 256\n  %unknown = cmp lt.u i32 %value, 256\n"
+             "  %result = add.wrap.i32 %guaranteed, %unknown\n  ret %result\n}\n");
+    check_folded_call("bits", bits, 10);
+    check_folded_call("casts", casts, 10);
+    f = function("negative");
+    assert(f->operations == 1);
+    literal(&last(f, "entry")->args[0], 1);
+    f = function("join");
+    literal(&defining(f, "result")->args[0], 1);
+    named(&defining(f, "result")->args[1], "unknown");
+    named(&defining(f, "unknown")->args[0], "value");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void retains_comparisons_with_ambiguous_ranges(void)
+{
+    static const char *const kept[] = {
+        "sign_crossing", "crossing_right", "equals_upper", "signed_upper", "wraps", "negative_mask",
+        "wide_shift", "negative_shift", "pointer", "extended_negative", "touches", "at_upper",
+        "word_sign", "address_order", "truncated_order", "dynamic_order"
+    };
+    const types::Operation *call;
+    const types::Function *f;
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @check(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32,"
+             " %g: i32, %h: i32, %i: i32, %j: i32, %k: i32, %l: i32, %m: i32, %n: i32, %o: i32, %p: i32) -> void;\n"
+             "func @unknown(%x: i32, %y: i64, %p: ptr) -> void {\nentry:\n"
+             "  %s8 = narrow.i8s i32 %x\n  %u8 = narrow.i8u i32 %x\n"
+             "  %sign_crossing = cmp lt.u i32 %s8, 256\n  %crossing_right = cmp lt.u i32 100, %s8\n"
+             "  %equals_upper = cmp eq i32 %u8, 255\n  %signed_upper = cmp lt.s i32 254, %u8\n"
+             "  %increment = add.wrap.i32 %u8, 2147483647\n  %wraps = cmp lt.s i32 %increment, 0\n"
+             "  %sign = and.i32 %x, -2147483648\n  %negative_mask = cmp lt.s i32 %sign, 0\n"
+             "  %wide = shr.u.i64 %y, 64\n  %wide_shift = cmp lt.s i64 %wide, 0\n"
+             "  %negative = shr.u.i32 %x, -1\n  %negative_shift = cmp lt.u i32 %negative, 2\n"
+             "  %pointer = cmp eq ptr %p, 0\n"
+             "  %extended = zext i64 %s8\n  %extended_negative = cmp lt.u i64 %extended, 256\n"
+             "  %touches = cmp ne i32 255, %u8\n  %at_upper = cmp lt.s i32 %u8, 255\n"
+             "  %word = narrow.i16s i32 %x\n  %word_sign = cmp lt.s i32 0, %word\n"
+             "  %address = ptrtoint i64 %p\n  %address_order = cmp lt.s i64 %address, 32768\n"
+             "  %truncated = trunc i32 %y\n  %truncated_order = cmp lt.s i32 %truncated, 32768\n"
+             "  %dynamic = and.i32 %x, %truncated\n  %dynamic_order = cmp lt.s i32 %dynamic, 32768\n"
+             "  call void @check(%sign_crossing, %crossing_right, %equals_upper, %signed_upper, %wraps,"
+             " %negative_mask, %wide_shift, %negative_shift, %pointer, %extended_negative, %touches,"
+             " %at_upper, %word_sign, %address_order, %truncated_order, %dynamic_order)\n  ret\n}\n");
+    f = function("unknown");
+    call = last(f, "entry") - 1;
+    assert(call->kind == types::CALL && call->argc == sizeof kept / sizeof kept[0]);
+    for (i = 0; i < call->argc; ++i)
+        named(&call->args[i], kept[i]);
 }
 
 /* -O0 runs no passes: nothing folds or disappears. */

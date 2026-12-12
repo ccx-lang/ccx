@@ -64,17 +64,29 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --emit=ir -O1 "$tmp/reused.ir" -o "$tmp/reused_again.ir"
     cmp "$tmp/reused.ir" "$tmp/reused_again.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/value_ranges.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/ranges.ir"
+    if grep -Eq '^  %(mask_bound|below_min|fits) =' "$tmp/ranges.ir"; then exit 1; fi
+    grep -q '^  %crossing = cmp lt.u i32 %byte, 256$' "$tmp/ranges.ir"
+    "$ccx" --emit=ir -O1 "$tmp/ranges.ir" -o "$tmp/ranges_again.ir"
+    cmp "$tmp/ranges.ir" "$tmp/ranges_again.ir"
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/value_ranges.ccx -o "$tmp/ranges_module.ir"
+    if grep -Eq '^  %[^ ]+ = cmp lt\.[su] i64 .* (256|-2147483648|4294967296)$' "$tmp/ranges_module.ir"; then exit 1; fi
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
-                   tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir; do
+                   tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
+                   tests/ir/value_ranges.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
             run_target "$target" "$tmp/test"
         done
     done
-    for opt in -O0 -O1; do
-        "$ccx" --target="$target" --emit=exe "$opt" tests/language/promote.ccx -o "$tmp/test"
-        run_target "$target" "$tmp/test"
+    for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx; do
+        for opt in -O0 -O1; do
+            "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
+            run_target "$target" "$tmp/test"
+        done
     done
     for fixture in tests/language/aggregate_returns.ccx tests/language/volatile.ccx; do
         "$ccx" --target="$target" --emit=exe -O1 "$fixture" -o "$tmp/test"

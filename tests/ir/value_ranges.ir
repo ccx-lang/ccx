@@ -1,0 +1,42 @@
+ir 1
+target aarch64-macos-lp64
+
+func @classify(%input: i32, %negative: i32, %calls: ptr) -> i32 {
+entry:
+  %before = load volatile i32 %calls, align 4
+  %after = add.wrap.i32 %before, 1
+  store volatile i32 %calls, %after, align 4
+  %masked = and.i32 %input, 255
+  %wide_mask = zext i64 %masked
+  %mask_bound = cmp lt.u i64 %wide_mask, 256
+  cbr i32 %mask_bound, signed_bound, failure
+signed_bound:
+  %wide_signed = sext i64 %input
+  %below_min = cmp lt.s i64 %wide_signed, -2147483648
+  cbr i32 %below_min, failure, unsigned_bound
+unsigned_bound:
+  %wide_unsigned = zext i64 %input
+  %fits = cmp lt.u i64 %wide_unsigned, 4294967296
+  cbr i32 %fits, classify, failure
+classify:
+  %byte = narrow.i8s i32 %input
+  %crossing = cmp lt.u i32 %byte, 256
+  %correct = cmp ne i32 %crossing, %negative
+  cbr i32 %correct, success, failure
+success:
+  ret 20
+failure:
+  ret 0
+}
+
+func @main() -> i32 {
+entry:
+  %calls = alloc 4, 4
+  store volatile i32 %calls, 0, align 4
+  %a = call i32 @classify(127, 0, %calls)
+  %b = call i32 @classify(-1, 1, %calls)
+  %count = load volatile i32 %calls, align 4
+  %sum = add.wrap.i32 %a, %b
+  %result = add.wrap.i32 %sum, %count
+  ret %result
+}
