@@ -182,7 +182,8 @@ if grep -Fq 'call ptr @__ccx_heap_at' "$tmp/foreach-current.ir"; then
     exit 1
 fi
 sed -n '/@ccx.module.tests.foreach_ir.sum_checked(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-checked.ir"
-test "$(grep -Fc 'call ptr @__ccx_heap_at' "$tmp/foreach-checked.ir")" -eq 2
+test "$(grep -Fc 'cmp lt.u i64' "$tmp/foreach-checked.ir")" -eq 3
+test "$(grep -c '^  unreachable$' "$tmp/foreach-checked.ir")" -eq 2
 sed -n '/@ccx.module.tests.foreach_ir.sum_span(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-span.ir"
 test "$(grep -Fc 'cmp lt.u i64' "$tmp/foreach-span.ir")" -eq 1
 if grep -Fq 'unreachable' "$tmp/foreach-span.ir"; then

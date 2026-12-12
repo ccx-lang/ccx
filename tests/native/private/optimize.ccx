@@ -3,6 +3,118 @@ module ccx.optimize;
 static types::Module inline_module;
 
 #test
+#mutate[reserve_heap_loop, arithmetic, comparison, bitwise, return, unary]
+void reserves_heap_loop_rewrites_at_ir_limits(void)
+{
+    types::Function f = {0};
+    HeapLoop plan = {0};
+    assert(!reserve_heap_loop(&plan, &f));
+    plan.accesses = 3;
+    f.blocks = types::MAX_BLOCKS - 4;
+    f.operations = types::MAX_IR_OPS - 13;
+    f.definitions = types::MAX_VALUES - 9;
+    assert(reserve_heap_loop(&plan, &f));
+    assert(plan.blocks == types::MAX_BLOCKS && plan.operations == types::MAX_IR_OPS &&
+           plan.definitions == types::MAX_VALUES);
+    ++f.blocks;
+    assert(!reserve_heap_loop(&plan, &f));
+    --f.blocks;
+    ++f.operations;
+    assert(!reserve_heap_loop(&plan, &f));
+    --f.operations;
+    ++f.definitions;
+    assert(!reserve_heap_loop(&plan, &f));
+}
+
+#test
+#mutate[declare_heap_view, arithmetic, comparison, bitwise, return, unary]
+void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
+{
+    types::Module *m = &inline_module;
+    source::Location loc = {0};
+    m->count = types::MAX_FUNCS - 1;
+    assert(!declare_heap_view(m, loc) && m->count == types::MAX_FUNCS - 1);
+    --m->count;
+    assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
+    int length = abi::ir_function(m, "__ccx_heap_length"), data = abi::ir_function(m, "__ccx_heap_data");
+    assert(length >= 0 && data >= 0 && length != data);
+    types::Function *extent = &m->functions[length], *payload = &m->functions[data];
+    assert(extent->declared && extent->result == types::I64 && extent->argc == 1 && extent->def[0].type == types::I64);
+    assert(payload->declared && payload->result == types::PTR && payload->argc == 1 && payload->def[0].type == types::I64);
+    assert(extent->def[0].block == -1 && extent->def[0].order == -1);
+    assert(payload->def[0].block == -1 && payload->def[0].order == -1);
+    assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
+    extent->internal = 1;
+    assert(!declare_heap_view(m, loc));
+    extent->internal = 0;
+    extent->no_return = 1;
+    assert(!declare_heap_view(m, loc));
+    extent->no_return = 0;
+    extent->def[0].byval.size = 8;
+    assert(!declare_heap_view(m, loc));
+    extent->def[0].byval.size = 0;
+    extent->def[0].narrow = types::ARG_I8U;
+    assert(!declare_heap_view(m, loc));
+    extent->def[0].narrow = types::ARG_DEFAULT;
+    payload->return_layout.size = 8;
+    assert(!declare_heap_view(m, loc));
+    abi::ir_free_module(m);
+
+    m->global_count = 1;
+    abi::strcpy(m->globals[0].name, "__ccx_heap_data");
+    assert(!declare_heap_view(m, loc) && m->count == 0);
+    abi::ir_free_module(m);
+    assert(declare_heap_view(m, loc) && declare_heap_view(m, loc) && m->count == 2);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[hoist_heap_view, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_heap_loop, arithmetic, comparison, bitwise, return, unary]
+void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "heap-entry.ir",
+                     "ir 1\ntarget riscv64-linux-lp64\n"
+                     "extern @__ccx_heap_at(%h: i64, %i: i64) -> ptr;\n"
+                     "func @test(%count: i64, %enter: i32) -> void {\nentry:\n"
+                     "  %slot = alloc 8, 8\n  store i64 %slot, 0, align 8\n  cbr i32 %enter, head(0), exit\n"
+                     "head(%i: i64):\n  %h = load i64 %slot, align 8\n"
+                     "  %p = call ptr @__ccx_heap_at(%h, %i)\n  store i32 %p, 42, align 4\n"
+                     "  %next = add.wrap.i64 %i, 1\n  %more = cmp lt.u i64 %next, %count\n"
+                     "  cbr i32 %more, head(%next), exit\nexit:\n  ret\n}\n");
+    abi::ir_parse(m, &parser);
+    types::Function *f = &m->functions[abi::ir_function(m, "test")];
+    LoopGraph graph;
+    LoopOrder loops = {0};
+    PassState state = {0};
+    state.module = m;
+    state.heap_views = 1;
+    assert(loop_graph(&graph, f));
+    loop_order(&graph, &loops);
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    f->op[f->def[abi::ir_value(f, "h")].order].source_operation = types::SOURCE_HEAP_HANDLE;
+    types::Operation *access = &f->op[f->def[abi::ir_value(f, "p")].order];
+    access->size = 4;
+    access->source_operation = types::SOURCE_HEAP_SUBSCRIPT;
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    assert(optimize_loops(f, &state) && loop_graph(&graph, f));
+    loops = (LoopOrder){0};
+    loop_order(&graph, &loops);
+    state.heap_views = 0;
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    state.heap_views = 1;
+    m->global_count = 1;
+    abi::strcpy(m->globals[0].name, "__ccx_heap_length");
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    m->global_count = 0;
+    assert(hoist_heap_view(f, &state, &graph, &loops));
+    abi::ir_validate(m);
+    abi::ir_free_module(m);
+}
+
+#test
 #mutate[inline_bucket, arithmetic, comparison, bitwise, return, unary]
 #mutate[write_inline_call, arithmetic, comparison, bitwise, return, unary]
 void probes_inline_name_collisions_and_keeps_typed_results(void)

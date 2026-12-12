@@ -1977,9 +1977,11 @@ static types::Value heap_condition(Frontend *c, Expr owner, source::Location loc
 static void heap_release(Frontend *c, Expr owner, source::Location loc)
 {
     CType none = scalar(c, C_VOID);
-    if (kind(c, owner.type) == C_HEAP)
+    if (kind(c, owner.type) == C_HEAP) {
         heap_unary_call(c, "__ccx_heap_release",
                         none, rvalue(pointer(c, none), owner.value), loc);
+        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_HEAP_RELEASE;
+    }
 }
 
 /* Clearing a transferred record leaves its other C fields alone. */
@@ -2985,12 +2987,23 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
         abi::fail(loc, "negative heap subscript", nullptr);
     Expr position = rvalue(wide, convert(c, index, wide, loc));
     check_heap_bound(c, base, &position.value, loc);
+    CType element = c->types[base.type].ref;
+    unsigned local = base.borrow_root ? 0 : local_object(c, base);
+    unsigned handle_load = c->fn->operations;
     Expr handle = rvalue(wide, load(c, base, loc));
     Expr arguments[] = {handle, position};
     Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
                                      arguments, loc);
-    unsigned root = base.borrow_root ? base.borrow_root : local_object(c, base);
-    return (Expr){c->types[base.type].ref, address.value, HEAP_ELEMENT, 0, root, 0};
+    if (local && base.lvalue == LVALUE &&
+        (kind(c, element) != C_RECORD || complete_record(c, &c->records[c->types[element].ref]))) {
+        types::Operation *lookup = &c->fn->op[c->fn->operations - 1];
+        unsigned alignment;
+        lookup->size = layout(c, element, &alignment, loc);
+        lookup->source_operation = types::SOURCE_HEAP_SUBSCRIPT;
+        c->fn->op[handle_load].source_operation = types::SOURCE_HEAP_HANDLE;
+    }
+    unsigned root = base.borrow_root ? base.borrow_root : local;
+    return (Expr){element, address.value, HEAP_ELEMENT, 0, root, 0};
 }
 
 static void trap_if(Frontend *c, Expr condition, source::Location loc)

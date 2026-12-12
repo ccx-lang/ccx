@@ -1,0 +1,136 @@
+module tests.heap_loop_hoist;
+
+typedef unsigned long long U64;
+
+extern "C" void *realloc(void *address, unsigned long bytes);
+extern "C" void free(void *address);
+extern "C" void *memcpy(void *dest, const void *source, unsigned long bytes);
+extern "C" long write(int descriptor, const void *data, unsigned long bytes);
+
+static int reject_payload;
+static unsigned relocations;
+static volatile U64 start_index;
+
+extern "C" void *__ccx_heap_resize(void *address, U64 bytes)
+{
+    U64 *previous = address ? (U64 *)address - 1 : nullptr;
+    if (!bytes) {
+        free(previous);
+        return nullptr;
+    }
+    if (reject_payload && bytes == sizeof(int))
+        return nullptr;
+    U64 *block = realloc(nullptr, (unsigned long)(bytes + sizeof(U64)));
+    if (!block)
+        return nullptr;
+    *block = bytes;
+    if (previous) {
+        memcpy(block + 1, previous + 1, (unsigned long)(bytes < *previous ? bytes : *previous));
+        free(previous);
+        ++relocations;
+    }
+    return block + 1;
+}
+
+static void grow_table(unsigned remaining)
+{
+    if (remaining) {
+        heap char item[1];
+        if (!item)
+            unreachable();
+        grow_table(remaining - 1);
+    }
+}
+
+struct Cell { char ready; int value; int other; };
+
+static int stable_after_call(U64 count)
+{
+    heap struct Cell data[count];
+    int sum = 0;
+    unsigned before = relocations;
+    for (U64 i = 0; i < count; ++i) {
+        data[i].ready = 1;
+        grow_table(80);
+        data[i].value = (int)i + 20;
+        sum += data[i].ready + data[i].value;
+    }
+    return relocations > before ? sum : -1;
+}
+
+static int maybe_access(U64 length, U64 iterations, int read_element)
+{
+    heap int data[length];
+    int sum = 0;
+    for (U64 i = 0; i < iterations; ++i) {
+        if (read_element)
+            sum += data[i];
+        ++sum;
+    }
+    return sum;
+}
+
+static heap int make_owner(int value)
+{
+    heap int data[1];
+    data[0] = value;
+    return data;
+}
+
+static int rebound(U64 count)
+{
+    heap int data = make_owner(1);
+    int sum = 0;
+    for (U64 i = 0; i < count; ++i) {
+        sum += data[i - i];
+        data = make_owner(20 + (int)i);
+        sum += data[i - i];
+    }
+    return sum;
+}
+
+static int later_preheader(U64 count)
+{
+    heap int data = make_owner(42);
+    U64 i;
+    int sum = 0;
+    if (0)
+        goto loop;
+    goto entry;
+loop:
+    sum += data[i++];
+    if (i < count)
+        goto loop;
+    return sum;
+entry:
+    i = start_index;
+    goto loop;
+}
+
+static int index_with_effect(int index)
+{
+    write(1, "[", 1);
+    return index;
+}
+
+static int trap_at_access(int start)
+{
+    heap int data[2];
+    int sum = 0;
+    for (int i = start; i < 3; ++i) {
+        sum += data[index_with_effect(i)];
+        write(1, "]", 1);
+    }
+    return sum;
+}
+
+export int main(int argc, char **argv)
+{
+    if (argc > 1)
+        return trap_at_access(2 - argc);
+    if (stable_after_call(2) != 43 || rebound(2) != 62 || later_preheader(1) != 42 ||
+        maybe_access(0, 0, 1) != 0 || maybe_access(0, 3, 0) != 3 || maybe_access(2, 2, 1) != 2)
+        return 1;
+    reject_payload = 1;
+    return maybe_access(1, 3, 0) == 3 ? 42 : 2;
+}
