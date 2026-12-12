@@ -106,6 +106,29 @@ python3 tools/benchmark_loops.py ./ccx build/loop-baseline --rustc rustc
 
 输出目录保留对象和汇编。`report.json` 记录每轮数据、编译命令和耗时、编译器摘要及对象代码节大小。可用汇编核对热循环每次迭代的栈访问和调用次数。[分层优化计划](OPTIMIZATION_PLAN.md#实施顺序)
 
+
+### 指令路径周期估算
+
+对能固定执行路径的优化，先比较动态指令数和固定 CPU 模型的周期，再运行有校验值的完整负载。macOS ARM64 上可用 LLDB 和 LLVM 的 `llvm-mca` 比较两份可执行文件。下面构建同一求和内核的两个优化档，各跟踪一次四元素调用。
+
+```sh
+mkdir -p build/cycle-kernels
+for opt in O0 O1; do
+    ./ccx build benchmarks/loop_kernels_macos.build --emit=obj "-$opt" \
+        -o "build/cycle-kernels/$opt.o"
+    clang -arch arm64 -mmacosx-version-min=11.0 -O2 benchmarks/loop_driver.c \
+        "build/cycle-kernels/$opt.o" -o "build/cycle-kernels/$opt"
+done
+python3 tools/benchmark_cycles.py --cpu apple-m1 --symbol benchmark_sum \
+    build/cycle-kernels/O0 build/cycle-kernels/O1 build/sum-cycles -- 4
+```
+
+`--` 后的参数原样传给两份程序。选取带符号、可由 LLDB 启动且在一次调用内完成的内核。跟踪从函数入口到首次返回，要求沿途留在该函数内。总指令数上限默认 4096，可用 `--max-instructions` 调整。若 LLVM 未加入 PATH，通过 `--llvm-mca /path/to/llvm-mca` 指定。
+
+工具记录每条实际执行指令的地址偏移和原始编码，将其按执行顺序送入 `llvm-mca`，再逐条核对模型使用的编码。相对位移在模型输入中用占位符表示。路径、模型输入、完整报告、工具版本和二进制摘要保存在新的输出目录。固定机器码、输入、CPU 模型和工具版本即可复算周期。实测包含实际取指、缓存、分支预测以及多次调用之间的依赖。[LLVM 指令调度分析](https://llvm.org/docs/CommandGuide/llvm-mca.html)
+
+本地工具验收用 `sh tests/benchmark_cycles.sh /path/to/llvm-mca`。
+
 ## 裸机 RV64
 
 仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。
