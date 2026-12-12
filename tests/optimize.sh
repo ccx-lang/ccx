@@ -119,10 +119,19 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=ir -O1 tests/language/address_recurrence.ccx -o "$tmp/source_addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %v[0-9]+, 8$' "$tmp/source_addresses.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/loop_exits.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loop_exits.ir"
+    test "$(grep -c '^ccx\.exit\.[0-9]' "$tmp/loop_exits.ir")" -eq 3
+    "$ccx" --emit=ir -O1 "$tmp/loop_exits.ir" -o "$tmp/loop_exits_again.ir"
+    cmp "$tmp/loop_exits.ir" "$tmp/loop_exits_again.ir"
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/loop_exits.ccx -o "$tmp/source_exits.ir"
+    grep -Eq '^ccx\.exit\.[0-9]' "$tmp/source_exits.ir"
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
                    tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
-                   tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/address_recurrence.ir; do
+                   tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/address_recurrence.ir \
+                   tests/ir/loop_exits.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -131,7 +140,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     done
     for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx \
                    tests/language/aggregate_scalarization.ccx tests/language/loop_normalization.ccx \
-                   tests/language/loop_invariants.ccx tests/language/address_recurrence.ccx; do
+                   tests/language/loop_invariants.ccx tests/language/address_recurrence.ccx \
+                   tests/language/loop_exits.ccx; do
         for opt in -O0 -O1; do
             "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
             run_target "$target" "$tmp/test"

@@ -1076,6 +1076,26 @@ typedef struct Rewrite {
 } Rewrite;
 
 impl Rewrite {
+    void reserve(const types::Function *f, unsigned operations, unsigned definitions, int fast_memcpy)
+    {
+        self->fast_memcpy = fast_memcpy;
+        self->operations = abi::host_resize(nullptr, operations * sizeof *f->op);
+        self->definitions = abi::host_resize(nullptr, definitions * sizeof *f->def);
+        self->def_count = f->argc;
+        if (f->argc)
+            abi::memcpy(self->definitions, f->def, f->argc * sizeof *f->def);
+    }
+
+    void replace(types::Function *f)
+    {
+        abi::host_resize(f->op, 0);
+        abi::host_resize(f->def, 0);
+        f->op = self->operations;
+        f->op_capacity = f->operations = self->op_count;
+        f->def = self->definitions;
+        f->def_capacity = f->definitions = self->def_count;
+    }
+
     void parameters(const types::Function *f, types::Block *block, unsigned index)
     {
         unsigned base = self->def_count;
@@ -1109,12 +1129,7 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
 {
     Rewrite output = {0};
     unsigned b, i, blocks = 0;
-    output.fast_memcpy = fast_memcpy;
-    output.operations = abi::host_resize(nullptr, l->count * sizeof *f->op);
-    output.definitions = abi::host_resize(nullptr, f->definitions * sizeof *f->def);
-    output.def_count = f->argc;
-    if (f->argc)
-        abi::memcpy(output.definitions, f->def, f->argc * sizeof *f->def);
+    output.reserve(f, l->count, f->definitions, fast_memcpy);
 
     /* An alloc denotes a frame slot even if its original block cannot execute. */
     for (b = 1; b < f->blocks; ++b)
@@ -1136,12 +1151,7 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
         block.end = output.op_count;
         f->block[blocks++] = block;
     }
-    abi::host_resize(f->op, 0);
-    abi::host_resize(f->def, 0);
-    f->op = output.operations;
-    f->op_capacity = f->operations = output.op_count;
-    f->def = output.definitions;
-    f->def_capacity = f->definitions = output.def_count;
+    output.replace(f);
     f->blocks = blocks;
 }
 
@@ -1543,39 +1553,48 @@ static void write_hoists(Rewrite *out, const types::Function *f, const LoopMotio
         out->operation(f, index, op - 1);
 }
 
+static void forwarding_parameters(Rewrite *out, const types::Function *f, const types::Block *dest,
+                                  types::Block *block, unsigned index, const char *prefix, unsigned *serial)
+{
+    block->loc = dest->loc;
+    block->first = out->op_count;
+    block->param_base = out->def_count;
+    block->argc = dest->argc;
+    for (unsigned a = 0; a < dest->argc; ++a) {
+        types::Definition *param = &out->definitions[out->def_count++];
+        *param = f->def[dest->param_base + a];
+        param->block = (int)index;
+        do {
+            numbered_name(param->name, prefix, (*serial)++);
+        } while (abi::ir_value(f, param->name) >= 0);
+    }
+}
+
+static void forwarding_branch(Rewrite *out, types::Block *block, const types::Block *dest)
+{
+    types::Operation *jump = &out->operations[out->op_count++];
+    block->end = out->op_count;
+    abi::memset(jump, 0, sizeof *jump);
+    jump->kind = types::BR;
+    jump->loc = block->loc;
+    abi::strcpy(jump->edges[0].label, dest->name);
+    jump->edges[0].argc = block->argc;
+    for (unsigned a = 0; a < block->argc; ++a) {
+        const types::Definition *param = &out->definitions[block->param_base + a];
+        jump->edges[0].args[a].loc = param->loc;
+        abi::strcpy(jump->edges[0].args[a].name, param->name);
+    }
+}
+
 static void write_preheader(Rewrite *out, types::Block *block, unsigned index,
                             const types::Function *f, unsigned b,
                             unsigned label, unsigned *serial, const LoopMotion *motion)
 {
     const types::Block *header = &f->block[b];
-    types::Operation *jump;
-    unsigned a;
-    block->loc = header->loc;
     numbered_name(block->name, "ccx.preheader.", label);
-    block->first = out->op_count;
-    block->param_base = out->def_count;
-    block->argc = header->argc;
-    for (a = 0; a < header->argc; ++a) {
-        types::Definition *param = &out->definitions[out->def_count++];
-        *param = f->def[header->param_base + a];
-        param->block = (int)index;
-        do {
-            numbered_name(param->name, "ccx.loop.arg.", (*serial)++);
-        } while (abi::ir_value(f, param->name) >= 0);
-    }
+    forwarding_parameters(out, f, header, block, index, "ccx.loop.arg.", serial);
     write_hoists(out, f, motion, index, b);
-    jump = &out->operations[out->op_count++];
-    block->end = out->op_count;
-    abi::memset(jump, 0, sizeof *jump);
-    jump->kind = types::BR;
-    jump->loc = block->loc;
-    abi::strcpy(jump->edges[0].label, header->name);
-    jump->edges[0].argc = header->argc;
-    for (a = 0; a < header->argc; ++a) {
-        const types::Definition *param = &out->definitions[block->param_base + a];
-        jump->edges[0].args[a].loc = param->loc;
-        abi::strcpy(jump->edges[0].args[a].name, param->name);
-    }
+    forwarding_branch(out, block, header);
 }
 
 /* Keep preheaders immediately before their loop headers in machine layout. */
@@ -1586,12 +1605,7 @@ static int rewrite_loops(types::Function *f, const LoopGraph *g, const Preheader
     types::Block *blocks = abi::host_resize(nullptr, (f->blocks + p->blocks) * sizeof *blocks);
     unsigned b, i, e, next = 0, serial = 0;
     int emptied = 0;
-    out.fast_memcpy = fast_memcpy;
-    out.operations = abi::host_resize(nullptr, (f->operations + p->blocks) * sizeof *f->op);
-    out.definitions = abi::host_resize(nullptr, (f->definitions + p->parameters) * sizeof *f->def);
-    out.def_count = f->argc;
-    if (f->argc)
-        abi::memcpy(out.definitions, f->def, f->argc * sizeof *f->def);
+    out.reserve(f, f->operations + p->blocks, f->definitions + p->parameters, fast_memcpy);
     for (b = 0; b < f->blocks; ++b) {
         types::Block block = f->block[b];
         unsigned start;
@@ -1621,18 +1635,13 @@ static int rewrite_loops(types::Function *f, const LoopGraph *g, const Preheader
         blocks[next++] = block;
     }
     abi::host_resize(f->block, 0);
-    abi::host_resize(f->op, 0);
-    abi::host_resize(f->def, 0);
     f->block = blocks;
     f->blocks = f->block_capacity = next;
-    f->op = out.operations;
-    f->operations = f->op_capacity = out.op_count;
-    f->def = out.definitions;
-    f->definitions = f->def_capacity = out.def_count;
+    out.replace(f);
     return emptied;
 }
 
-static int prepare_loops(types::Function *f, PassState *state)
+static int prepare_loops(types::Function *f, PassState *state, int *has_backedge)
 {
     LoopGraph graph;
     int emptied = 0;
@@ -1649,6 +1658,7 @@ static int prepare_loops(types::Function *f, PassState *state)
             if (loops.header[header]) {
                 unsigned char bypass[types::MAX_BLOCKS] = {0};
                 int preheader;
+                *has_backedge = 1;
                 reach_without(&graph, 0, header, bypass);
                 preheader = plan_preheader(&plan, &graph, f, header, bypass);
                 if (preheader < 0)
@@ -1671,9 +1681,10 @@ static int prepare_loops(types::Function *f, PassState *state)
     return emptied;
 }
 
-static void optimize_loops(types::Function *f, PassState *state)
+static int optimize_loops(types::Function *f, PassState *state)
 {
-    while (prepare_loops(f, state)) {
+    int has_backedge = 0;
+    while (prepare_loops(f, state, &has_backedge)) {
         unsigned blocks = f->blocks;
         /* Moving the last computation may expose a forwarder. Reestablish
            preheaders after simplification changes the block set. */
@@ -1682,6 +1693,7 @@ static void optimize_loops(types::Function *f, PassState *state)
         if (f->blocks == blocks)
             break;
     }
+    return has_backedge;
 }
 
 typedef struct {
@@ -1916,12 +1928,7 @@ static int rewrite_addresses(types::Function *f, const LoopGraph *g, const LoopA
     Rewrite out = {0};
     unsigned b, serial = 0;
     int emptied = 0;
-    out.fast_memcpy = fast_memcpy;
-    out.operations = abi::host_resize(nullptr, p->operations * sizeof *f->op);
-    out.definitions = abi::host_resize(nullptr, p->definitions * sizeof *f->def);
-    out.def_count = f->argc;
-    if (f->argc)
-        abi::memcpy(out.definitions, f->def, f->argc * sizeof *f->def);
+    out.reserve(f, p->operations, p->definitions, fast_memcpy);
     for (b = 0; b < f->blocks; ++b) {
         types::Block block = f->block[b];
         const types::Operation *term = &f->op[block.end - 1];
@@ -1961,19 +1968,12 @@ static int rewrite_addresses(types::Function *f, const LoopGraph *g, const LoopA
         block.end = out.op_count;
         f->block[b] = block;
     }
-    abi::host_resize(f->op, 0);
-    abi::host_resize(f->def, 0);
-    f->op = out.operations;
-    f->operations = f->op_capacity = out.op_count;
-    f->def = out.definitions;
-    f->definitions = f->def_capacity = out.def_count;
+    out.replace(f);
     return emptied;
 }
 
-static void reduce_loop_addresses(types::Function *f, PassState *state)
+static int reduce_loop_addresses(types::Function *f, PassState *state, const LoopGraph *graph, const LoopOrder *loops)
 {
-    LoopGraph graph;
-    LoopOrder loops = {0};
     const types::Rule *immediate;
     LoopAddresses *plan;
     unsigned i;
@@ -1981,9 +1981,8 @@ static void reduce_loop_addresses(types::Function *f, PassState *state)
     for (i = 0; i < f->operations; ++i)
         if (f->op[i].kind == types::PTRADD && f->op[i].args[1].name[0])
             break;
-    if (i == f->operations || !loop_graph(&graph, f))
-        return;
-    loop_order(&graph, &loops);
+    if (i == f->operations)
+        return 0;
     plan = abi::host_resize(nullptr, sizeof *plan);
     abi::memset(plan, 0, sizeof *plan);
     plan->items = abi::host_resize(nullptr, (f->operations / 2) * sizeof *plan->items);
@@ -2003,17 +2002,155 @@ static void reduce_loop_addresses(types::Function *f, PassState *state)
             }
     }
     for (i = 0; i < f->blocks; ++i)
-        if (loops.header[i])
-            plan_address_loop(plan, f, &graph, state->target, immediate, i);
+        if (loops->header[i])
+            plan_address_loop(plan, f, graph, state->target, immediate, i);
     if (plan->count)
-        emptied = rewrite_addresses(f, &graph, plan, state->fast_memcpy);
+        emptied = rewrite_addresses(f, graph, plan, state->fast_memcpy);
     abi::host_resize(plan->items, 0);
     abi::host_resize(plan, 0);
-    if (emptied) {
+    return emptied;
+}
+
+typedef struct {
+    /* Entry links and edge redirects use one-based indices into labels. */
+    types::uint16_t first[types::MAX_BLOCKS], next[types::MAX_BLOCKS], redirect[LOOP_EDGES];
+    unsigned labels[types::MAX_BLOCKS], blocks, parameters, serial;
+} LoopExits;
+
+static void classify_loop_exits(const LoopGraph *g, const LoopOrder *loops, const types::Function *f,
+                                types::uint16_t *exited)
+{
+    for (unsigned i = 0; i < f->blocks; ++i) {
+        unsigned header = loops->order[i];
+        unsigned char bypass[types::MAX_BLOCKS] = {0}, member[types::MAX_BLOCKS] = {0};
+        if (!loops->header[header])
+            continue;
+        reach_without(g, 0, header, bypass);
+        if (existing_preheader(g, header, bypass) == NO_NATURAL_BACKEDGE)
+            continue;
+        loop_members(g, header, bypass, member);
+        /* Visiting outer headers first leaves the innermost exited loop on
+           each edge. Two natural loops that share a block are nested. */
+        for (unsigned b = 0; b < f->blocks; ++b) {
+            if (!member[b])
+                continue;
+            for (unsigned e = 0; e < 2; ++e) {
+                unsigned slot = 2 * b + e, dest = g->target[slot];
+                if (dest && !member[dest - 1])
+                    exited[slot] = (types::uint16_t)(header + 1);
+            }
+        }
+    }
+}
+
+static void plan_exit(LoopExits *p, const LoopGraph *g, const types::Function *f,
+                      const types::uint16_t *exited, unsigned dest)
+{
+    types::uint16_t group[types::MAX_BLOCKS + 1] = {0};
+    unsigned e, first = g->incoming[dest], count = 0, parameters;
+    int shared = dest == 0; /* The call into block zero is an external entrance. */
+    char label[types::NAME_SIZE];
+    if (!first)
+        return;
+    for (e = first; e; e = g->next[e - 1]) {
+        unsigned loop = exited[e - 1];
+        shared |= loop != exited[first - 1];
+        if (loop && !group[loop]) {
+            group[loop] = 1;
+            ++count;
+        }
+    }
+    /* Reserve every exit group at this destination before redirecting edges. */
+    parameters = count * f->block[dest].argc;
+    if (!shared || !count || f->blocks + p->blocks + count > types::MAX_BLOCKS ||
+        f->operations + p->blocks + count > types::MAX_IR_OPS ||
+        f->definitions + p->parameters + parameters > types::MAX_VALUES)
+        return;
+    abi::memset(group, 0, sizeof group);
+    for (e = first; e; e = g->next[e - 1]) {
+        unsigned loop = exited[e - 1];
+        if (!loop)
+            continue;
+        if (!group[loop]) {
+            unsigned block = p->blocks++;
+            do {
+                numbered_name(label, "ccx.exit.", ++p->serial);
+            } while (abi::ir_block(f, label) >= 0);
+            p->labels[block] = p->serial;
+            p->next[block] = p->first[dest];
+            group[loop] = p->first[dest] = (types::uint16_t)(block + 1);
+        }
+        p->redirect[e - 1] = group[loop];
+    }
+    p->parameters += parameters;
+}
+
+static void write_exits(Rewrite *out, types::Block *blocks, unsigned *index, const types::Function *f,
+                        const LoopExits *p, unsigned dest, unsigned *serial)
+{
+    for (unsigned e = p->first[dest]; e; e = p->next[e - 1]) {
+        types::Block *block = &blocks[*index];
+        numbered_name(block->name, "ccx.exit.", p->labels[e - 1]);
+        forwarding_parameters(out, f, &f->block[dest], block, (*index)++, "ccx.exit.arg.", serial);
+        forwarding_branch(out, block, &f->block[dest]);
+    }
+}
+
+static void rewrite_exits(types::Function *f, const LoopExits *p, int fast_memcpy)
+{
+    Rewrite out = {0};
+    types::Block *blocks = abi::host_resize(nullptr, (f->blocks + p->blocks) * sizeof *blocks);
+    unsigned b, i, e, next = 0, serial = 0;
+    out.reserve(f, f->operations + p->blocks, f->definitions + p->parameters, fast_memcpy);
+    for (b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        types::Operation *term;
+        if (b)
+            write_exits(&out, blocks, &next, f, p, b, &serial);
+        out.parameters(f, &block, next);
+        i = block.first;
+        block.first = out.op_count;
+        for (; i < block.end; ++i)
+            out.operation(f, next, i);
+        term = &out.operations[out.op_count - 1];
+        for (e = 0; e < edge_count(term); ++e) {
+            unsigned forwarder = p->redirect[2 * b + e];
+            if (forwarder)
+                numbered_name(term->edges[e].label, "ccx.exit.", p->labels[forwarder - 1]);
+        }
+        block.end = out.op_count;
+        blocks[next++] = block;
+        if (!b)
+            write_exits(&out, blocks, &next, f, p, b, &serial);
+    }
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->blocks = f->block_capacity = next;
+    out.replace(f);
+}
+
+static void optimize_loop_regions(types::Function *f, PassState *state)
+{
+    LoopGraph graph;
+    if (!optimize_loops(f, state) || !loop_graph(&graph, f))
+        return;
+    LoopOrder loops = {0};
+    loop_order(&graph, &loops);
+    if (reduce_loop_addresses(f, state, &graph, &loops)) {
         abi::memset(state->removed, 0, sizeof state->removed);
         simplify_control_flow(f, state);
-        optimize_loops(f, state);
+        if (!optimize_loops(f, state) || !loop_graph(&graph, f))
+            return;
+        abi::memset(&loops, 0, sizeof loops);
+        loop_order(&graph, &loops);
     }
+    LoopExits exits = {0};
+    types::uint16_t exited[LOOP_EDGES] = {0};
+    classify_loop_exits(&graph, &loops, f, exited);
+    for (unsigned b = 0; b < f->blocks; ++b)
+        plan_exit(&exits, &graph, f, exited, b);
+    if (exits.blocks)
+        rewrite_exits(f, &exits, state->fast_memcpy);
 }
 
 static void check_target_operations(const types::Target *target, const types::Function *f)
@@ -2066,7 +2203,7 @@ static void run_passes(types::Module *module, const types::Target *target, const
 static void optimize_basic(types::Module *module, const types::Target *target, void *context)
 {
     static const Pass passes[] = {
-        promote_locals, propagate_values, simplify_branches, simplify_control_flow, optimize_loops, reduce_loop_addresses
+        promote_locals, propagate_values, simplify_branches, simplify_control_flow, optimize_loop_regions
     };
     (void)context;
     run_passes(module, target, passes, sizeof passes / sizeof passes[0]);

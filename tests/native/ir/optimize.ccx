@@ -1463,7 +1463,7 @@ void reserves_space_for_preheaders_and_their_parameters(void)
     load_target();
     for (unsigned value_calls = 0; value_calls < 2; ++value_calls) {
         unsigned limit = value_calls ? types::MAX_VALUES : types::MAX_IR_OPS;
-        unsigned required = value_calls ? 9 : 7;
+        unsigned required = value_calls ? 9 : 8;
         for (unsigned space = 0; space < 2; ++space) {
             types::Function *f;
             start_text();
@@ -1482,14 +1482,15 @@ void reserves_space_for_preheaders_and_their_parameters(void)
             put("  cbr i32 %flag, first(%initial), first(%alternative)\n"
                 "first(%a: i32):\n  %next_a = add.wrap.i32 %a, %step\n"
                 "  cbr i32 %again, first(%next_a), between\n"
-                "between:\n  cbr i32 %flag, second(%a), done\n"
+                "between:\n  cbr i32 %flag, second(%a), bypass\n"
                 "second(%b: i32):\n  %next_b = add.wrap.i32 %b, %step\n"
                 "  cbr i32 %again, second(%next_b), done\n"
-                "done:\n  ret %a\n}\n");
+                "done:\n  ret %a\n"
+                "bypass:\n  ret %a\n}\n");
             parse(text);
             run_passes();
             f = function("limit");
-            assert(f->blocks == 5 + space);
+            assert(f->blocks == 6 + space);
             assert((value_calls ? f->definitions : f->operations) == limit);
             assert(!abi::strcmp(last(f, "entry")->edges[0].label, space ? "ccx.preheader.1" : "first"));
             assert(!abi::strcmp(last(f, "between")->edges[0].label, "second"));
@@ -1503,6 +1504,198 @@ static unsigned position(const types::Function *f, const char *value, const char
     const types::Block *b = block(f, where);
     assert(op >= &f->op[b->first] && op < &f->op[b->end - 1]);
     return (unsigned)(op - f->op);
+}
+
+static const types::Edge *dedicated_exit(const types::Function *f, const char *source,
+                                        unsigned edge, const char *dest)
+{
+    const types::Edge *incoming = &last(f, source)->edges[edge];
+    const types::Block *exit = block(f, incoming->label);
+    const types::Operation *jump = &f->op[exit->first];
+    assert(exit->end == exit->first + 1 && jump->kind == types::BR);
+    assert(!abi::strncmp(exit->name, "ccx.exit.", 9));
+    assert(!abi::strcmp(jump->edges[0].label, dest));
+    assert(exit->argc == incoming->argc && exit->argc == jump->edges[0].argc);
+    for (unsigned a = 0; a < exit->argc; ++a) {
+        const types::Definition *forwarded = &f->def[exit->param_base + a];
+        assert(forwarded->type == f->def[block(f, dest)->param_base + a].type);
+        named(&jump->edges[0].args[a], forwarded->name);
+    }
+    return incoming;
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void separates_nested_loop_exits_and_keeps_each_edge_argument(void)
+{
+    types::Function *f;
+    const types::Edge *inside, *outside, *back;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @mark() -> void;\n"
+             "func @nested(%ccx.exit.arg.0: i64, %enter: i32, %keep: i32, %again: i32, %cycle: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %enter, prepare, ccx.exit.1(10, %ccx.exit.arg.0)\n"
+             "prepare:\n  call void @mark()\n  br outer(5, 7)\n"
+             "outer(%x: i64, %y: i64):\n  %u = add.wrap.i64 %x, 1\n"
+             "  cbr i32 %keep, inner(%u), ccx.exit.1(%x, %y)\n"
+             "inner(%v: i64):\n  cbr i32 %again, latch, ccx.exit.1(%y, %v)\n"
+             "latch:\n  %next = add.wrap.i64 %v, 1\n  cbr i32 %cycle, inner(%next), outer(%next, %x)\n"
+             "ccx.exit.1(%a: i64, %b: i64):\n  %result = sub.wrap.i64 %a, %b\n  ret %result\n}\n");
+    f = function("nested");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        assert(f->blocks == 10);
+        inside = dedicated_exit(f, "inner", 1, "ccx.exit.1");
+        outside = dedicated_exit(f, "outer", 1, "ccx.exit.1");
+        assert(abi::strcmp(inside->label, outside->label));
+        named(&inside->args[0], "y");
+        named(&inside->args[1], "v");
+        named(&outside->args[0], "x");
+        named(&outside->args[1], "y");
+        back = dedicated_exit(f, "latch", 1, "outer");
+        assert(!abi::strcmp(back->label, "ccx.exit.2"));
+        parameter(f, back->label, 0, "ccx.exit.arg.1", types::I64);
+        named(&back->args[0], "next");
+        named(&back->args[1], "x");
+        assert(!abi::strcmp(last(f, "entry")->edges[1].label, "ccx.exit.1"));
+        literal(&last(f, "entry")->edges[1].args[0], 10);
+        named(&last(f, "entry")->edges[1].args[1], "ccx.exit.arg.0");
+        assert(!abi::strcmp(last(f, "prepare")->edges[0].label, "outer"));
+        assert(!abi::strcmp(last(f, "latch")->edges[0].label, "inner"));
+        run_passes();
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void groups_exit_edges_of_one_loop_inside_an_irreducible_region(void)
+{
+    types::Function *f;
+    const types::Edge *first, *second;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @mixed(%choose: i32, %again: i32, %p: ptr, %q: ptr) -> ptr {\n"
+             "entry:\n  cbr i32 %choose, a, b\n"
+             "a:\n  cbr i32 %again, b, done(%p)\n"
+             "b:\n  cbr i32 %choose, inner, a\n"
+             "inner:\n  cbr i32 %again, test, done(%p)\n"
+             "test:\n  cbr i32 %choose, latch, done(%q)\n"
+             "latch:\n  cbr i32 %again, inner, a\n"
+             "done(%result: ptr):\n  ret %result\n}\n");
+    f = function("mixed");
+    assert(f->blocks == 10);
+    first = dedicated_exit(f, "inner", 1, "done");
+    second = dedicated_exit(f, "test", 1, "done");
+    assert(!abi::strcmp(first->label, second->label));
+    named(&first->args[0], "p");
+    named(&second->args[0], "q");
+    dedicated_exit(f, "latch", 1, "a");
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "a"));
+    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "b"));
+    assert(!abi::strcmp(last(f, "b")->edges[1].label, "a"));
+    assert(!abi::strcmp(last(f, "a")->edges[1].label, "done"));
+}
+
+enum { EXIT_BLOCKS, EXIT_OPERATIONS, EXIT_DEFINITIONS };
+
+static void exit_capacity_text(unsigned limit, unsigned space)
+{
+    unsigned blocks = limit == EXIT_BLOCKS ? types::MAX_BLOCKS - 9 - space : 1;
+    unsigned calls = limit == EXIT_OPERATIONS ? types::MAX_IR_OPS - 11 - space
+                     : limit == EXIT_DEFINITIONS ? types::MAX_VALUES - 16 - space : 1;
+    start_text();
+    put("extern @effect() -> void;\nextern @value() -> i32;\n"
+        "func @limit(%choose: i32, %again: i32");
+    if (limit == EXIT_DEFINITIONS)
+        for (unsigned i = 0; i < 12; ++i) {
+            put(", %unused");
+            put_number(i);
+            put(": i32");
+        }
+    put(") -> i32 {\nentry:\n  cbr i32 %choose, pad0, bypass\n"
+        "bypass:\n  cbr i32 %again, done(10), alternate(11)\n");
+    for (unsigned b = 0; b < blocks; ++b) {
+        put("pad");
+        put_number(b);
+        put(":\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (limit == EXIT_DEFINITIONS) {
+                put("  %value");
+                put_number(i);
+                put(" = call i32 @value()\n");
+            } else {
+                put("  call void @effect()\n");
+            }
+        }
+        if (b + 1 == blocks) {
+            put("  br outer\n");
+        } else {
+            put("  br pad");
+            put_number(b + 1);
+            put("\n");
+        }
+    }
+    put("outer:\n  cbr i32 %choose, inner_entry, done(20)\n"
+        "inner_entry:\n  call void @effect()\n  br inner\n"
+        "inner:\n  cbr i32 %choose, body, done(30)\n"
+        "body:\n  cbr i32 %again, inner, latch\n"
+        "latch:\n  cbr i32 %again, outer, alternate(1)\n"
+        "done(%x: i32):\n  ret %x\nalternate(%y: i32):\n  ret %y\n}\n");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_exit_groups_at_each_destination_together(void)
+{
+    for (unsigned limit = EXIT_BLOCKS; limit <= EXIT_DEFINITIONS; ++limit)
+        for (unsigned space = 1; space <= 3; ++space) {
+            types::Function *f;
+            exit_capacity_text(limit, space);
+            optimize(text);
+            f = function("limit");
+            if (limit == EXIT_BLOCKS)
+                assert(f->blocks == types::MAX_BLOCKS);
+            else if (limit == EXIT_OPERATIONS)
+                assert(f->operations == types::MAX_IR_OPS);
+            else
+                assert(f->definitions == types::MAX_VALUES);
+            if (space != 2) {
+                literal(&dedicated_exit(f, "latch", 1, "alternate")->args[0], 1);
+            } else {
+                assert(!abi::strcmp(last(f, "latch")->edges[1].label, "alternate"));
+            }
+            if (space == 1) {
+                assert(!abi::strcmp(last(f, "outer")->edges[1].label, "done"));
+                assert(!abi::strcmp(last(f, "inner")->edges[1].label, "done"));
+            } else {
+                const types::Edge *outer = dedicated_exit(f, "outer", 1, "done");
+                const types::Edge *inner = dedicated_exit(f, "inner", 1, "done");
+                assert(abi::strcmp(outer->label, inner->label));
+                literal(&outer->args[0], 20);
+                literal(&inner->args[0], 30);
+            }
+        }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void separates_a_loop_exit_from_the_implicit_function_entry(void)
+{
+    types::Function *f;
+    start_text();
+    put("extern @effect() -> void;\nextern @sink(%p: ptr) -> void;\n"
+        "func @reenter(%base: ptr, %again: i32) -> void {\nentry:\n");
+    /* The filled op table prevents adding an entry preheader. Address
+       recurrence frees one slot for the inner loop's dedicated exit. */
+    for (unsigned i = 0; i < types::MAX_IR_OPS - 7; ++i)
+        put("  call void @effect()\n");
+    put("  br inner(0)\n"
+        "inner(%index: i64):\n  %scaled = mul.wrap.i64 %index, 8\n  %p = ptradd %base, %scaled\n"
+        "  call void @sink(%p)\n  cbr i32 %again, latch, entry\n"
+        "latch:\n  %next = add.wrap.i64 %index, 1\n  br inner(%next)\n}\n");
+    optimize(text);
+    f = function("reenter");
+    assert(f->blocks == 4 && f->operations == types::MAX_IR_OPS);
+    assert(!abi::strcmp(f->block[0].name, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "inner"));
+    dedicated_exit(f, "inner", 1, "entry");
 }
 
 #test
