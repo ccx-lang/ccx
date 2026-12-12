@@ -559,6 +559,26 @@ static void coalesce_edge_results(const types::Function *f, const types::Target 
 static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
                                 const BinaryFusion *fusions);
 
+/* Call-spanning values already have their locations. Reuse only registers
+   untouched by that allocation, preserving all previously assigned intervals. */
+static void reuse_preserved_registers(const unsigned *starts, unsigned points, const LiveInterval *intervals,
+                                      ValueLocation *locations, types::uint64_t available)
+{
+    unsigned active[64] = {0};
+    for (unsigned point = 0; point < points; ++point)
+        for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
+            if (locations[id - 1].reg)
+                continue;
+            types::uint64_t mask = available >> 1;
+            for (unsigned reg = 1; mask; ++reg, mask >>= 1)
+                if ((mask & 1) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
+                    active[reg] = id;
+                    locations[id - 1].reg = reg;
+                    break;
+                }
+        }
+}
+
 static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
                                    BinaryFusion *fusions)
 {
@@ -585,6 +605,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         interval->next = starts[interval->first];
         starts[interval->first] = id;
     }
+    types::uint64_t unused_preserved = registers->preserved;
+    int has_spills = 0;
     for (unsigned point = 0; point < points; ++point) {
         for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
             types::uint64_t mask = intervals[id - 1].across_call ? registers->preserved : registers->leaf;
@@ -594,11 +616,16 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
                 if ((mask & (1ULL << reg)) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
                     active[reg] = id;
                     locations[id - 1].reg = reg;
+                    unused_preserved &= ~(1ULL << reg);
                     break;
                 }
             }
+            has_spills |= locations[id - 1].reg == 0;
         }
     }
+    /* Keep the existing frame policy for functions that saved no register. */
+    if (has_spills && unused_preserved && unused_preserved != registers->preserved)
+        reuse_preserved_registers(starts, points, intervals, locations, unused_preserved);
     if (call_results || t->optimization.edge_coalescing)
         coalesce_edge_results(f, t, blocks, intervals, locations);
     types::uint64_t free_registers = registers->leaf;

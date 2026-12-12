@@ -56,6 +56,17 @@ Ldone:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #48
     ret
+.globl _probe_register_pressure
+.p2align 2
+_probe_register_pressure:
+    stp x20, x30, [sp, #-16]!
+    mov x20, #113
+    bl _register_pressure
+    cmp x20, #113
+    csel x0, x0, xzr, eq
+    ldp x20, x30, [sp], #16
+    ret
+
 SOURCE
 
 cat > "$tmp/driver.c" <<'SOURCE'
@@ -68,6 +79,7 @@ extern U64 register_stack_call(U64 keep);
 extern U64 register_disjoint_call(U64 keep, int invoke);
 extern U64 register_outgoing_call(U64 keep);
 extern U64 register_result_at_call(U64 input);
+extern U64 probe_register_pressure(U64 keep);
 extern U64 register_loop_call(U64 input, U64 limit);
 extern U64 coalesced_call_loop(U64 input, U64 limit);
 extern U64 call_keeps_parameter(U64 input, U64 limit, U64 *observed);
@@ -84,6 +96,7 @@ int main(void)
     assert(register_disjoint_call(keep, 1) == 31);
     assert(register_outgoing_call(keep) == keep);
     assert(register_result_at_call(keep) == keep + 7);
+    assert(probe_register_pressure(keep) == (keep ^ 3) + 7);
     assert(register_loop_call(keep, 0) == keep);
     assert(register_loop_call(keep, 4) == keep + 6);
     assert(coalesced_call_loop(keep, 0) == keep);
@@ -115,7 +128,7 @@ function_body()
         $0 == symbol { printing = 1; next }
         printing && /^[^[:space:]]+:/ { exit }
         printing { print }
-    ' "$tmp/allocated.s"
+    ' "${2:-$tmp/allocated.s}"
 }
 
 for func in register_disjoint_call register_result_at_call; do
@@ -146,6 +159,20 @@ sed 's/abi\.call\.preserved .*/abi.call.preserved 19;/' "targets/$target.target"
 "$ccx" --target-file="$tmp/reduced.target" --emit=obj -O1 "$fixture" -o "$tmp/reduced.o"
 ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/abi.s" "$tmp/reduced.o" -o "$tmp/reduced"
 "$tmp/reduced"
+
+# Leave one caller-saved register and two preserved ones. The first
+# preserved register spans the call, and the second can hold the addend.
+sed -e 's/abi\.leaf\.registers .*/abi.leaf.registers 12;/' \
+    -e 's/abi\.call\.preserved .*/abi.call.preserved 19 20;/' \
+    "targets/$target.target" > "$tmp/pressure.target"
+"$ccx" --target-file="$tmp/pressure.target" --emit=obj -O1 "$fixture" -o "$tmp/pressure.o"
+${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/abi.s" "$tmp/pressure.o" -o "$tmp/pressure"
+"$tmp/pressure"
+otool -tvV "$tmp/pressure.o" > "$tmp/pressure.s"
+function_body register_pressure "$tmp/pressure.s" > "$tmp/part.s"
+grep -Eq '[[:space:]]add[[:space:]]+x20, x12, #0x4' "$tmp/part.s"
+grep -Eq '[[:space:]]str[[:space:]]+x20, \[sp' "$tmp/part.s"
+grep -Eq '[[:space:]]ldr[[:space:]]+x20, \[sp' "$tmp/part.s"
 
 sed 's/abi\.call\.preserved .*/abi.call.preserved 18;/' "targets/$target.target" > "$tmp/overlap.target"
 if "$ccx" --target-file="$tmp/overlap.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2> "$tmp/error"; then
