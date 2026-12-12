@@ -1,0 +1,29 @@
+module benchmarks.loop_kernels;
+
+typedef unsigned long long U64;
+
+extern "C" U64 benchmark_step(U64 value, U64 index);
+
+extern "C" U64 benchmark_sum(const U64 *data, U64 count)
+{
+    U64 sum = 0;
+    for (U64 i = 0; i < count; ++i)
+        sum += data[i];
+    return sum;
+}
+
+extern "C" U64 benchmark_serial(U64 value, U64 count)
+{
+    for (U64 i = 0; i < count; ++i) {
+        value ^= value >> 13;
+        value = value * 0x9E3779B185EBCA87ULL + i;
+    }
+    return value;
+}
+
+extern "C" U64 benchmark_call(U64 value, U64 count)
+{
+    for (U64 i = 0; i < count; ++i)
+        value = benchmark_step(value, i);
+    return value;
+}

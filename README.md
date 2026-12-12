@@ -94,6 +94,18 @@ make
 ./build/heap-shrink-benchmark
 ```
 
+## 标量循环性能基准
+
+在 macOS ARM64 上构建 CCX 后，用同一组内核对比 `-O0`、`-O1`，以及 Clang `-O2` 的向量和标量档。Clang 编译 CCX 内核的 C 投影。加上 `--rustc rustc` 可用优化后的 Rust 内核作对照。
+
+```sh
+python3 tools/benchmark_loops.py ./ccx build/loop-baseline --rustc rustc
+```
+
+每次运行请使用新的输出目录。默认每个用例处理 100 万项，独立运行九次，可用 `--elements` 和 `--runs` 调整。计时驱动在每个进程中先预热，再计时和校验裸指针求和、串行整数运算、循环内调用，以及 CCX 的 `heap[i]`、`span[i]` 和 `foreach`。分配、填充、释放和校验在计时区间之外。三个受管用例共用同一数组，`span` 在计时前绑定，`foreach` 的进入借用计入遍历时间。各档轮换运行顺序，输出中位数、最短和最长耗时及校验值。
+
+输出目录保留对象和汇编。`report.json` 记录每轮数据、编译命令和耗时、编译器摘要及对象代码节大小。可用汇编核对热循环每次迭代的栈访问和调用次数。[分层优化计划](OPTIMIZATION_PLAN.md#实施顺序)
+
 ## 裸机 RV64
 
 仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。
