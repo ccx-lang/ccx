@@ -693,6 +693,20 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
                 t->registers.preserved |= bit;
             } while (!abi::take(p, ";"));
         }
+        if (abi::take(p, "abi.direct.instructions")) {
+            do {
+                char instruction_name[types::NAME_SIZE];
+                source::Location instruction_loc = p->loc;
+                abi::name(p, instruction_name);
+                unsigned index = instruction_id(t, instruction_name);
+                if (index == t->instruction_count)
+                    abi::fail(instruction_loc, "unknown direct instruction", instruction_name);
+                types::uint64_t bit = 1ULL << index;
+                if (t->registers.direct_instructions & bit)
+                    abi::fail(instruction_loc, "duplicate direct instruction", instruction_name);
+                t->registers.direct_instructions |= bit;
+            } while (!abi::take(p, ";"));
+        }
         /* Allocation choices affect the object cache, while the object ABI is identical. */
         *profile_end = allocation;
     }

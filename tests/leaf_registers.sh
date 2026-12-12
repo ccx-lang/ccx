@@ -16,6 +16,8 @@ extern void leaf_swap(U64 count, U64 a, U64 b, U64 c, U64 d, U64 *out);
 extern U64 leaf_scramble(int flag, U64 start);
 extern U64 leaf_reenter(U64 value);
 extern U64 leaf_stack(U64 a, U64 b, U64 c, U64 d, U64 e, U64 f, U64 g, U64 h, U64 ninth);
+extern int leaf_operands(int *slot, int bias);
+extern int leaf_narrow(const unsigned char *data, unsigned char *out);
 extern U64 counter;
 
 int main(void)
@@ -34,6 +36,15 @@ int main(void)
     assert(leaf_scramble(0, start) == ((71ULL + 412) ^ (12ULL - 1001) ^ (start * 19) ^ (51 ^ offset)));
     assert(leaf_reenter(42) == 44 && counter == 3);
     assert(leaf_stack(start, 1, 2, 3, 4, 5, 6, 7, offset) == start + offset);
+    int slot[2] = {0x7fffef02, 211};
+    unsigned first = (unsigned)slot[0] + 97;
+    int remainder = (int)(first + 4095 + 4096) % 97;
+    assert((unsigned)leaf_operands(slot, 97) == first + (unsigned)remainder + 1);
+    assert(slot[0] == remainder && slot[1] == 211);
+    const unsigned char narrow[3] = {0x80, 0x00, 0x81};
+    unsigned char copied[3] = {0};
+    assert(leaf_narrow(narrow, copied) == -32640);
+    assert(copied[0] == 0x80 && copied[1] == 0x80 && copied[2] == 0x80);
     return 0;
 }
 SOURCE
@@ -48,7 +59,11 @@ otool -tvV "$tmp/leaf-O0.o" | sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' > "$tmp/bas
 otool -tvV "$tmp/leaf-O1.o" | sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' > "$tmp/allocated.s"
 grep -q '^_leaf_sum:' "$tmp/allocated.s"
 grep -q 'ldr.*\[sp' "$tmp/baseline.s"
-grep -q 'ldr.*\[x' "$tmp/allocated.s"
+register='x1[2-7]'
+grep -Eq "ldr[[:space:]]+$register, \[$register\]" "$tmp/allocated.s"
+grep -Eq "add[[:space:]]+$register, $register, $register[[:space:]]*$" "$tmp/allocated.s"
+otool -tvV "$tmp/leaf-O1.o" | sed -n '/^_leaf_swap:/,/^_leaf_scramble:/p' > "$tmp/store.s"
+grep -Eq "str[[:space:]]+$register, \[$register\]" "$tmp/store.s"
 if grep -Eq '(ldr|str).*\[sp' "$tmp/allocated.s"; then
     cat "$tmp/allocated.s" >&2
     exit 1
@@ -60,6 +75,33 @@ sed 's/abi\.leaf\.registers .*/abi.leaf.registers 12 13;/' "targets/$target.targ
 ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/reduced.o" -o "$tmp/reduced"
 "$tmp/reduced"
 otool -tvV "$tmp/reduced.o" | grep -q 'str.*\[sp'
+
+# The allocator chooses x16 and x17. This package limits add and i32
+# normalization to x0 through x15 and gives the unmarked store a writeback.
+mkdir "$tmp/limited"
+cp targets/libsystem.imports "$tmp/limited/"
+sed 's/abi\.leaf\.registers .*/abi.leaf.registers 16 17;/' \
+    "targets/$target.target" > "$tmp/limited/$target.target"
+sed -E \
+    -e '/^insn (add|sbfm) /s/u 5 0/u 4 0/g' \
+    -e '/^insn (add|sbfm) /s/ 5 ([012] 0;)/ 4 \1/g' \
+    -e '/^insn str\.w /i\
+insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }
+' \
+    -e 's/^rule mem\.store\.i32 .*/rule mem.store.i32 str.w.post ($0, $1);/' \
+    targets/aarch64-linux-lp64.target > "$tmp/limited/aarch64-linux-lp64.target"
+"$ccx" --target-file="$tmp/limited/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/limited.o"
+${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/limited.o" -o "$tmp/limited-run"
+"$tmp/limited-run"
+otool -tvV "$tmp/limited.o" | sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' > "$tmp/limited.s"
+grep -Eq 'add[[:space:]]+x9, x9, x10' "$tmp/limited.s"
+
+sed 's/^abi\.direct\.instructions .*/abi.direct.instructions nonexistent;/' \
+    "targets/$target.target" > "$tmp/invalid-direct.target"
+if "$ccx" --target-file="$tmp/invalid-direct.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'unknown direct instruction: nonexistent' "$tmp/error"
 
 sed 's/abi\.leaf\.registers .*/abi.leaf.registers 11;/' "targets/$target.target" > "$tmp/overlap.target"
 if "$ccx" --target-file="$tmp/overlap.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2> "$tmp/error"; then
@@ -84,7 +126,7 @@ target targets/$target.target
 module leaf $tmp/leaf.ccx
 entry leaf
 SOURCE
-sed '/^abi\.leaf\.registers /d; /^abi\.call\.preserved /d' "targets/$target.target" > "$tmp/legacy.target"
+sed '/^abi\.leaf\.registers /d; /^abi\.call\.preserved /d; /^abi\.direct\.instructions /d' "targets/$target.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O0 "$tmp/leaf.ccx" -o "$tmp/legacy.o"
 "$ccx" --target="$target" --emit=obj -O0 "$tmp/leaf.ccx" -o "$tmp/default.o"
 cmp "$tmp/legacy.o" "$tmp/default.o"
@@ -101,5 +143,16 @@ grep -q '^reused 0$' "$tmp/legacy.stats"
 "$tmp/legacy"
 cmp "$tmp/cold" "$tmp/warm"
 if cmp -s "$tmp/cold" "$tmp/legacy"; then
+    exit 1
+fi
+
+# Changing only direct instruction selection must invalidate the usual cache,
+# while objects remain compatible with the default profile.
+sed '/^abi\.direct\.instructions /d' "targets/$target.target" > "$tmp/scratch.target"
+"$ccx" build "$tmp/leaf.build" --target-file="$tmp/scratch.target" \
+    --cache-dir="$tmp/cache" --stats="$tmp/scratch.stats" -O1 -o "$tmp/scratch"
+grep -q '^reused 0$' "$tmp/scratch.stats"
+"$tmp/scratch"
+if cmp -s "$tmp/cold" "$tmp/scratch"; then
     exit 1
 fi

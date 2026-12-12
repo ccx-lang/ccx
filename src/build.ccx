@@ -1434,9 +1434,10 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     abi::put_le(strategy, options->optimization, sizeof strategy);
     abi::digest_update(&digest, strategy, sizeof strategy);
     if (options->optimization == types::OPT_BASIC && target->registers.leaf) {
-        unsigned char registers[16];
+        unsigned char registers[24];
         abi::put_le(registers, target->registers.leaf, 8);
         abi::put_le(registers + 8, target->registers.preserved, 8);
+        abi::put_le(registers + 16, target->registers.direct_instructions, 8);
         abi::digest_update(&digest, registers, sizeof registers);
     }
     abi::digest_finish(&digest, cache->target);

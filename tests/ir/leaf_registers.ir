@@ -80,3 +80,30 @@ done(%address: ptr, %value: i64):
   %sum = add.wrap.i64 %item, %value
   ret %sum
 }
+
+func @leaf_operands(%slot: ptr, %bias: i32) -> i32 {
+entry:
+  %input = load volatile i32 %slot, align 4
+  %first = add.wrap.i32 %input, %bias
+  %small = add.wrap.i32 %first, 4095
+  %large = add.wrap.i32 %small, 4096
+  %negative = cmp lt.s i32 %large, 0
+  %remainder = rem.s.i32 %large, %bias
+  store volatile i32 %slot, %remainder, align 4
+  %observed = load volatile i32 %slot, align 4
+  %result = add.wrap.i32 %observed, %first
+  %checked = add.wrap.i32 %result, %negative
+  ret %checked
+}
+
+func @leaf_narrow(%data: ptr, %out: ptr) -> i32 {
+entry:
+  %byte = load volatile i8s %data, align 1
+  %following = ptradd %data, 1
+  %half = load volatile i16s %following, align 1
+  %sum = add.wrap.i32 %byte, %half
+  store volatile i8 %out, %byte, align 1
+  %next = ptradd %out, 1
+  store volatile i16 %next, %sum, align 1
+  ret %sum
+}

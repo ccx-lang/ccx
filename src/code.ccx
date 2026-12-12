@@ -455,17 +455,52 @@ impl Emitter {
             self->stack_store(loc, reg, self->slot(id), 0);
     }
 
-    void read_value(const types::Value *v, unsigned reg)
+    unsigned assigned_register(unsigned id, unsigned fallback)
+    {
+        return self->locations && self->locations[id].reg ? self->locations[id].reg : fallback;
+    }
+
+    unsigned value_register(const types::Value *v, unsigned reg, int direct)
     {
         if (v->name[0]) {
             unsigned index = (unsigned)abi::ir_value(self->function, v->name);
             if (stack_object(self->function, index))
                 self->stack_address(v->loc, reg, self->objects[index]);
+            else if (direct && self->locations[index].reg)
+                return self->locations[index].reg;
             else
                 self->read_location(v->loc, index, reg);
         } else {
             self->literal(v->loc, reg, v->integer);
         }
+        return reg;
+    }
+
+    void read_value(const types::Value *v, unsigned reg)
+    {
+        self->value_register(v, reg, 0);
+    }
+
+    int direct_operands(const types::Rule *rule, unsigned inputs)
+    {
+        /* The target opts in only when register sources remain unchanged,
+           including when the result reuses a source's register. */
+        if (!self->locations || rule->count != 1)
+            return 0;
+        const types::RuleStep *step = &rule->steps[0];
+        if (!(self->target->registers.direct_instructions & (1ULL << step->instruction)) ||
+            step->dynamic != (1U << inputs) - 1)
+            return 0;
+        for (unsigned i = 0; i < inputs; ++i)
+            if (step->bindings[i] != i)
+                return 0;
+        return 1;
+    }
+
+    int fits_operands(const types::Rule *rule, unsigned first, unsigned second, types::int64_t third)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {first, second, third};
+        return abi::target_fits(self->target, rule, operands);
     }
 
     void canonical_i32(source::Location loc, unsigned reg, types::Type type)
@@ -478,23 +513,37 @@ impl Emitter {
     {
         char name[types::NAME_SIZE + 4];
         types::size_t length = abi::strlen(op->name);
-        const types::Rule *immediate;
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
-        types::int64_t operands[types::MAX_OPERANDS] = {a, a, op->args[1].integer};
         abi::memcpy(name, op->name, length);
         abi::strcpy(name + length, ".imm");
-        immediate = abi::target_rule(self->target, name);
-        self->read_value(&op->args[0], a);
-        if (!op->args[1].name[0] && immediate && abi::target_fits(self->target, immediate, operands)) {
-            self->emit_rule(immediate, op->loc, a, a, operands[2]);
-        } else {
+        const types::Rule *rule = abi::target_rule(self->target, name);
+        int immediate = !op->args[1].name[0] && rule &&
+                        self->fits_operands(rule, a, a, op->args[1].integer);
+        if (!immediate) {
             abi::strcpy(name + length, ".reg");
-            self->read_value(&op->args[1], b);
-            self->emit_rule(required(self->target, name, op->loc), op->loc, a, a, b);
+            rule = required(self->target, name, op->loc);
         }
-        self->canonical_i32(op->loc, a, op->type);
-        self->write_location(op->loc, op->result, a);
+
+        int direct = self->direct_operands(rule, 3);
+        unsigned result = direct ? self->assigned_register(op->result, a) : a;
+        if (result != a && op->type == types::I32 && self->target->normalize_i32 &&
+            !self->encodes("trunc.i32", op->loc, result, 0, 0))
+            result = a;
+        unsigned left = self->value_register(&op->args[0], a, direct);
+        types::int64_t right = immediate ? op->args[1].integer : self->value_register(&op->args[1], b, direct);
+        if (direct && !self->fits_operands(rule, result, left, right)) {
+            self->move_register(op->loc, a, left);
+            if (!immediate) {
+                self->move_register(op->loc, b, (unsigned)right);
+                right = b;
+            }
+            result = left = a;
+        }
+        self->emit_rule(rule, op->loc, result, left, right);
+        self->canonical_i32(op->loc, result, op->type);
+        self->write_location(op->loc, op->result, result);
     }
+
 }
 
 extern "C" int code_byval_indirect(const types::Target *t, types::Byval b)
@@ -866,26 +915,39 @@ impl Emitter {
     {
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
         unsigned width = memory_width(op);
-        self->read_value(&op->args[0], a);
         if (op->alignment && op->alignment < width && !self->target->unaligned_memory) {
+            self->read_value(&op->args[0], a);
             self->bytewise_memory(op, width);
             return;
         }
-        if (op->kind == types::STORE) {
-            const char *rule = !abi::strcmp(op->name, "i16") ? "mem.store.i16"
-                             : op->name[0] ? "mem.store.i8"
-                             : op->type == types::I32 ? "mem.store.i32" : "mem.store.i64";
-            self->read_value(&op->args[1], b);
-            self->emit(rule, op->loc, b, a);
-            return;
-        }
-        if (!abi::strncmp(op->name, "i16", 3))
-            self->emit(op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u", op->loc, a, a);
-        else if (op->name[0])
-            self->emit(op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
+
+        int store = op->kind == types::STORE;
+        const char *name;
+        if (store)
+            name = width == 2 ? "mem.store.i16" : width == 1 ? "mem.store.i8"
+                 : width == 4 ? "mem.store.i32" : "mem.store.i64";
+        else if (width == 2)
+            name = op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u";
+        else if (width == 1)
+            name = op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u";
         else
-            self->emit(op->type == types::I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
-        self->write_location(op->loc, op->result, a);
+            name = width == 4 ? "mem.load.i32" : "mem.load.i64";
+
+        const types::Rule *rule = required(self->target, name, op->loc);
+        int direct = self->direct_operands(rule, 2);
+        unsigned address = self->value_register(&op->args[0], a, direct);
+        unsigned value = store ? self->value_register(&op->args[1], b, direct)
+                       : direct ? self->assigned_register(op->result, a) : a;
+        if (direct && !self->fits_operands(rule, value, address, 0)) {
+            self->move_register(op->loc, a, address);
+            if (store)
+                self->move_register(op->loc, b, value);
+            address = a;
+            value = store ? b : a;
+        }
+        self->emit_rule(rule, op->loc, value, address, 0);
+        if (!store)
+            self->write_location(op->loc, op->result, value);
     }
 
     void compare(const types::Operation *op)
