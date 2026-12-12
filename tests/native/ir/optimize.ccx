@@ -174,12 +174,12 @@ static types::Function *heap_loop(const char *initialize, const char *before_loo
     for (unsigned i = 0; i < f->operations; ++i) {
         types::Operation *op = &f->op[i];
         if (op->kind == types::LOAD && op->type == types::I64)
-            op->source_operation = types::SOURCE_HEAP_HANDLE;
+            op->heap_origin = types::HEAP_ORIGIN_HANDLE;
         if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_release"))
-            op->source_operation = types::SOURCE_HEAP_RELEASE;
+            op->heap_origin = types::HEAP_ORIGIN_RELEASE;
         if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_at")) {
             op->size = 4;
-            op->source_operation = types::SOURCE_HEAP_SUBSCRIPT;
+            op->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
         }
     }
     run_passes();

@@ -208,9 +208,11 @@ export typedef struct {
     Type type;
     unsigned result;
     unsigned argc;
-    /* ALLOC size, or element stride for SOURCE_HEAP_SUBSCRIPT. */
+    /* ALLOC size, or element stride for HEAP_ORIGIN_SUBSCRIPT. */
     unsigned size, alignment;
-    int volatile_access, source_operation;
+    int volatile_access;
+    /* Source marking for mutation and independent provenance for managed heap optimization. */
+    uint16_t source_operation, heap_origin;
     /* An explicit source operator of an unsigned C type. Names such as sub.wrap.i32 leave out the
        signedness that a mutation replacing the operator with a division needs. */
     int source_unsigned;
@@ -512,9 +514,11 @@ export enum {
 export enum {
     SOURCE_EXPLICIT = 1, SOURCE_UNARY, SOURCE_IF, SOURCE_LOOP, SOURCE_LOGICAL, SOURCE_CASE,
     SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER, SOURCE_SUBSCRIPT,
-    SOURCE_LOGICAL_RIGHT, SOURCE_BREAK, SOURCE_CONTINUE, SOURCE_STRING,
-    /* Private stack-slot load, subscript and cleanup calls, and lowered heap guard. */
-    SOURCE_HEAP_HANDLE, SOURCE_HEAP_SUBSCRIPT, SOURCE_HEAP_RELEASE, SOURCE_HEAP_BOUND
+    SOURCE_LOGICAL_RIGHT, SOURCE_BREAK, SOURCE_CONTINUE, SOURCE_STRING
+};
+
+export enum {
+    HEAP_ORIGIN_HANDLE = 1, HEAP_ORIGIN_SUBSCRIPT, HEAP_ORIGIN_RELEASE, HEAP_ORIGIN_BOUND
 };
 
 export typedef struct {

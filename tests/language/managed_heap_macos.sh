@@ -31,6 +31,18 @@ expect_42()
 "$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target"
 "$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target" -O1
 
+# Inspect the selected mutation sites as well as the program's result.
+"$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target" \
+    --filter=tests.heap_language::mutates_source_calls_and_pointer_subscripts --mutate > "$tmp/heap-mutations"
+if grep -Eq 'read_heap_and_pointer call @__ccx_heap_' "$tmp/heap-mutations"; then
+    cat "$tmp/heap-mutations" >&2
+    exit 1
+fi
+grep -Fq 'read_heap_and_pointer call @ccx.module.tests.heap_language.choose_middle -> skip call, 0' "$tmp/heap-mutations"
+grep -Fq 'read_heap_and_pointer call @ccx.module.tests.heap_language.choose_middle -> call, then 0' "$tmp/heap-mutations"
+grep -Fq 'read_heap_and_pointer subscript -> index + 1' "$tmp/heap-mutations"
+grep -Fq 'read_heap_and_pointer subscript -> index - 1' "$tmp/heap-mutations"
+
 sh tests/language/managed_heap_frontend.sh "$ccx" "$target"
 
 cat > "$tmp/view.ccx" <<'EOF'

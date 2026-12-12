@@ -1999,7 +1999,7 @@ static void heap_release(Frontend *c, Expr owner, source::Location loc)
     if (kind(c, owner.type) == C_HEAP) {
         heap_unary_call(c, "__ccx_heap_release",
                         none, rvalue(pointer(c, none), owner.value), loc);
-        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_HEAP_RELEASE;
+        c->fn->op[c->fn->operations - 1].heap_origin = types::HEAP_ORIGIN_RELEASE;
     }
 }
 
@@ -3029,8 +3029,8 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
         types::Operation *lookup = &c->fn->op[c->fn->operations - 1];
         unsigned alignment;
         lookup->size = layout(c, element, &alignment, loc);
-        lookup->source_operation = types::SOURCE_HEAP_SUBSCRIPT;
-        c->fn->op[handle_load].source_operation = types::SOURCE_HEAP_HANDLE;
+        lookup->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
+        c->fn->op[handle_load].heap_origin = types::HEAP_ORIGIN_HANDLE;
     }
     unsigned root = base.borrow_root ? base.borrow_root : local;
     return (Expr){element, address.value, HEAP_ELEMENT, 0, root, 0};

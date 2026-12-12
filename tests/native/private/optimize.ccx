@@ -94,10 +94,10 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     assert(loop_graph(&graph, f));
     loop_order(&graph, &loops);
     assert(!hoist_heap_view(f, &state, &graph, &loops));
-    f->op[f->def[abi::ir_value(f, "h")].order].source_operation = types::SOURCE_HEAP_HANDLE;
+    f->op[f->def[abi::ir_value(f, "h")].order].heap_origin = types::HEAP_ORIGIN_HANDLE;
     types::Operation *access = &f->op[f->def[abi::ir_value(f, "p")].order];
     access->size = 4;
-    access->source_operation = types::SOURCE_HEAP_SUBSCRIPT;
+    access->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
     assert(!hoist_heap_view(f, &state, &graph, &loops));
     assert(optimize_loops(f, &state) && loop_graph(&graph, f));
     loops = (LoopOrder){0};
@@ -333,10 +333,10 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     assert(operations == f->operations + 10 && definitions == f->definitions + 13);
 
     types::Operation *check = &f->op[f->block[check_id].first];
-    check->source_operation = types::SOURCE_HEAP_BOUND;
+    check->heap_origin = types::HEAP_ORIGIN_BOUND;
     plan = (BoundLoop){0};
     assert(!plan_bound_loop(&plan, f, &graph, head));
-    check->source_operation = 0;
+    check->heap_origin = 0;
     abi::strcpy(check->args[1].name, "limit");
     plan = (BoundLoop){0};
     assert(!plan_bound_loop(&plan, f, &graph, head));

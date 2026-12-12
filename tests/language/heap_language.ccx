@@ -192,6 +192,32 @@ struct Node {
     int numbers[2];
 };
 
+static unsigned choose_middle(void)
+{
+    return 1;
+}
+
+static int read_heap_and_pointer(void)
+{
+    heap struct Node nodes[1];
+    nodes[0].data = owner::create(1);
+    weak heap int first = nodes[0].data;
+    assert(first);
+    nodes[0].data = owner::create(1);
+    assert(!first);
+
+    int values[] = {0, 42, 0};
+    const int *pointer = values;
+    return nodes[0].data[0] + pointer[choose_middle()] - 42;
+}
+
+#test
+#mutate[read_heap_and_pointer, call, call_result, delete, boundary]
+void mutates_source_calls_and_pointer_subscripts(void)
+{
+    assert(read_heap_and_pointer() == 42);
+}
+
 static heap struct Node make_node(void)
 {
     heap struct Node nodes[1];
