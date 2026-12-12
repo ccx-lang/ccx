@@ -1,0 +1,21 @@
+ir 1
+target aarch64-macos-lp64
+
+extern @clobber(%left: i64, %right: i64) -> i64;
+extern @clobber_stack(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %ninth: i64) -> i64;
+
+func @register_calls(%keep: i64, %indirect: ptr) -> i64 {
+entry:
+  %direct = call i64 @clobber(%keep, 17)
+  %indirect_result = icall i64 %indirect(i64 %direct, i64 69)
+  %combined = xor.i64 %direct, %indirect_result
+  %result = add.wrap.i64 %keep, %combined
+  ret %result
+}
+
+func @register_stack_call(%keep: i64) -> i64 {
+entry:
+  %call = call i64 @clobber_stack(%keep, 3, 4, 5, 6, 7, 8, 9, 83)
+  %result = add.wrap.i64 %keep, %call
+  ret %result
+}

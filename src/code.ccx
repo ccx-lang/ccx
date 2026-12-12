@@ -15,6 +15,8 @@ typedef struct Emitter {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
+    unsigned preserved_slot;
+    types::uint64_t preserved;
     unsigned return_slot, scratch_slot, link_slot, frame_record;
     unsigned *objects;
     ValueLocation *locations;
@@ -33,7 +35,12 @@ typedef struct {
     unsigned first, last, next;
 } LiveInterval;
 
-static int is_leaf_scalar(const types::Function *f)
+static int call_operation(const types::Operation *op)
+{
+    return op->kind == types::CALL || op->kind == types::ICALL;
+}
+
+static int can_allocate(const types::Function *f, const types::Module *m, int allow_calls)
 {
     unsigned i;
     if (f->return_layout.size || !f->definitions)
@@ -41,9 +48,19 @@ static int is_leaf_scalar(const types::Function *f)
     for (i = 0; i < f->argc; ++i)
         if (f->def[i].byval.size)
             return 0;
-    for (i = 0; i < f->operations; ++i)
-        if (f->op[i].kind == types::CALL || f->op[i].kind == types::ICALL)
+    for (i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (!call_operation(op))
+            continue;
+        if (!allow_calls || op->return_layout.size)
             return 0;
+        const types::Function *callee = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : nullptr;
+        for (unsigned a = 0; a < op->argc; ++a) {
+            types::Byval layout = callee ? callee->def[a].byval : op->arg_byval[a];
+            if (layout.size)
+                return 0;
+        }
+    }
     return 1;
 }
 
@@ -142,12 +159,13 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
     abi::host_resize(blocks, 0);
 }
 
-static unsigned allocate_leaf(const types::Function *f, types::uint64_t mask, ValueLocation *locations)
+static unsigned allocate_registers(const types::Function *f, const types::TargetRegisters *registers,
+                                   ValueLocation *locations, types::uint64_t *preserved)
 {
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
     unsigned points = 4 * f->operations;
     unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
-    unsigned active[64] = {0}, slots = 0;
+    unsigned active[64] = {0}, slots = 0, next_call = 0;
     abi::memset(starts, 0, points * sizeof *starts);
     abi::memset(locations, 0, f->definitions * sizeof *locations);
     measure_intervals(f, intervals);
@@ -159,13 +177,20 @@ static unsigned allocate_leaf(const types::Function *f, types::uint64_t mask, Va
         starts[interval->first] = id;
     }
     for (unsigned point = 0; point < points; ++point) {
+        /* Call operands can use caller-saved registers. Values alive after the call
+           need preserved registers or stack slots. Treat a call result as a new definition. */
+        while (next_call < f->operations && (4 * next_call + 2 <= point || !call_operation(&f->op[next_call])))
+            ++next_call;
         for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
+            types::uint64_t mask = next_call < f->operations && 4 * next_call + 2 <= intervals[id - 1].last
+                                 ? registers->preserved : registers->leaf;
             /* A value keeps its assigned location throughout its interval. Under pressure,
                subsequent values receive their own spill slots. */
             for (unsigned reg = 1; reg < 64; ++reg) {
                 if ((mask & (1ULL << reg)) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
                     active[reg] = id;
                     locations[id - 1].reg = reg;
+                    *preserved |= registers->preserved & (1ULL << reg);
                     break;
                 }
             }
@@ -383,6 +408,21 @@ impl Emitter {
     {
         if (destination != source)
             self->emit("add.wrap.i64.imm", loc, destination, source);
+    }
+
+    void transfer_preserved(source::Location loc, int restore)
+    {
+        unsigned slot = self->preserved_slot;
+        types::uint64_t registers = self->preserved;
+        for (unsigned reg = 0; registers; ++reg, registers >>= 1) {
+            if (!(registers & 1))
+                continue;
+            if (restore)
+                self->stack_load(loc, reg, slot);
+            else
+                self->stack_store(loc, reg, slot, 0);
+            slot += 8;
+        }
     }
 
     void read_location(source::Location loc, unsigned id, unsigned reg)
@@ -1003,15 +1043,15 @@ impl Emitter {
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
         f->offset = self->code->size;
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
-        if (m->optimization == types::OPT_BASIC && t->registers.leaf && is_leaf_scalar(f)) {
+        if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, m, t->registers.preserved != 0)) {
             self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
-            slots = allocate_leaf(f, t->registers.leaf, self->locations);
+            slots = allocate_registers(f, &t->registers, self->locations, &self->preserved);
         }
 
         for (i = 0; i < f->operations; ++i) {
             const types::Operation *op = &f->op[i];
             unsigned size = 0;
-            if ((op->kind == types::CALL || op->kind == types::ICALL) && !coverage_marker(m, op)) {
+            if (call_operation(op) && !coverage_marker(m, op)) {
                 self->save_link = !t->stack_return;
                 size = self->call_layout(op, m).space;
             } else if (!self->locations && (op->kind == types::BR || op->kind == types::CBR)) {
@@ -1029,6 +1069,9 @@ impl Emitter {
             self->link_slot = self->frame_record + 8;
             self->frame = self->frame_record + 16;
         }
+        self->preserved_slot = self->frame;
+        for (types::uint64_t registers = self->preserved; registers; registers >>= 1)
+            self->frame += 8 * (unsigned)(registers & 1);
         if (t->save_scratch) {
             self->scratch_slot = self->frame;
             self->frame += 8;
@@ -1077,6 +1120,7 @@ impl Emitter {
                 f->scratch_offset = self->scratch_slot;
             }
         }
+        self->transfer_preserved(f->loc, 0);
         self->incoming_parameters();
 
         for (b = 0; b < f->blocks; ++b) {
@@ -1098,6 +1142,7 @@ impl Emitter {
                     break;
                 case types::RET:
                     self->return_value(op);
+                    self->transfer_preserved(op->loc, 1);
                     if (t->save_scratch)
                         self->stack_load(op->loc, t->scratch[2], self->scratch_slot);
                     if (self->save_link) {
@@ -1178,6 +1223,7 @@ impl Emitter {
         }
         self->code->fix_count = a;
         f->size = self->code->size - f->offset;
+        self->preserved = 0;
         abi::host_resize(self->locations, 0);
         self->locations = nullptr;
         abi::host_resize(self->objects, 0);

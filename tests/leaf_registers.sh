@@ -84,7 +84,7 @@ target targets/$target.target
 module leaf $tmp/leaf.ccx
 entry leaf
 SOURCE
-sed '/^abi\.leaf\.registers /d' "targets/$target.target" > "$tmp/legacy.target"
+sed '/^abi\.leaf\.registers /d; /^abi\.call\.preserved /d' "targets/$target.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O0 "$tmp/leaf.ccx" -o "$tmp/legacy.o"
 "$ccx" --target="$target" --emit=obj -O0 "$tmp/leaf.ccx" -o "$tmp/default.o"
 cmp "$tmp/legacy.o" "$tmp/default.o"

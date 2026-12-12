@@ -682,6 +682,17 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
             regs |= bit;
             t->registers.leaf |= bit;
         } while (!abi::take(p, ";"));
+        if (abi::take(p, "abi.call.preserved")) {
+            do {
+                source::Location reg_loc = p->loc;
+                unsigned reg = abi::bounded(p, 63);
+                types::uint64_t bit = 1ULL << reg;
+                if (reg < 19 || reg > 28 || (regs & bit))
+                    abi::fail(reg_loc, "invalid or overlapping preserved allocation register", t->name);
+                regs |= bit;
+                t->registers.preserved |= bit;
+            } while (!abi::take(p, ";"));
+        }
         /* Allocation choices affect the object cache, while the object ABI is identical. */
         *profile_end = allocation;
     }
