@@ -326,17 +326,15 @@ static void check_promotions(void)
 
     f = function("merge");
     promoted(f);
-    assert(f->blocks == 4 && f->block[3].argc == 2);
+    assert(f->blocks == 2 && block(f, "join")->argc == 2);
     parameter(f, "join", 0, "existing", types::I32);
     parameter(f, "join", 1, "ccx.ssa.0", types::I32);
-    op = last(f, "set_a");
-    assert(op->edges[0].argc == 2);
+    op = last(f, "entry");
+    assert(op->kind == types::CBR && op->edges[0].argc == 2 && op->edges[1].argc == 2);
     literal(&op->edges[0].args[0], 9);
     literal(&op->edges[0].args[1], 33);
-    op = last(f, "set_b");
-    assert(op->edges[0].argc == 2);
-    literal(&op->edges[0].args[0], 10);
-    named(&op->edges[0].args[1], "flag");
+    literal(&op->edges[1].args[0], 10);
+    named(&op->edges[1].args[1], "flag");
     op = defining(f, "total");
     named(&op->args[0], "existing");
     named(&op->args[1], "ccx.ssa.0");
@@ -374,31 +372,33 @@ static void check_promotions(void)
     promoted(f);
     parameter(f, "join", 0, "ccx.ssa.10", types::I32);
     parameter(f, "join", 1, "ccx.ssa.11", types::I64);
-    literal(&last(f, "left")->edges[0].args[0], 1);
-    literal(&last(f, "left")->edges[0].args[1], 3);
-    literal(&last(f, "right")->edges[0].args[0], 2);
-    literal(&last(f, "right")->edges[0].args[1], 4);
+    op = last(f, "entry");
+    assert(op->kind == types::CBR);
+    literal(&op->edges[0].args[0], 1);
+    literal(&op->edges[0].args[1], 3);
+    literal(&op->edges[1].args[0], 2);
+    literal(&op->edges[1].args[1], 4);
     named(&defining(f, "sum")->args[0], "ccx.ssa.10");
 
     f = function("early_join");
     promoted(f);
     assert(abi::ir_block(f, "join") == 1);
     parameter(f, "join", 0, "ccx.ssa.0", types::I32);
-    literal(&last(f, "a")->edges[0].args[0], 1);
-    literal(&last(f, "b")->edges[0].args[0], 2);
+    literal(&last(f, "entry")->edges[0].args[0], 1);
+    literal(&last(f, "entry")->edges[1].args[0], 2);
     named(&last(f, "join")->args[0], "ccx.ssa.0");
 
     f = function("second_edge");
     promoted(f);
     op = last(f, "entry");
-    assert(op->kind == types::CBR && op->edges[0].argc == 0 && op->edges[1].argc == 1);
+    assert(op->kind == types::CBR && op->edges[0].argc == 1 && op->edges[1].argc == 1);
+    literal(&op->edges[0].args[0], 6);
     literal(&op->edges[1].args[0], 5);
-    literal(&last(f, "mid")->edges[0].args[0], 6);
     named(&last(f, "join")->args[0], "ccx.ssa.0");
 
     f = function("same_target");
     promoted(f);
-    assert(block(f, "head")->argc == 1 && !block(f, "exit")->argc && !block(f, "after")->argc);
+    assert(block(f, "head")->argc == 1 && abi::ir_block(f, "exit") < 0 && !block(f, "after")->argc);
     named(&last(f, "after")->args[0], "ccx.ssa.0");
 
     f = function("layout");
@@ -661,9 +661,9 @@ void removes_dead_code(void)
            defined(f, "used") && defined(f, "wide") && defined(f, "result") && defined(f, "indirect"));
 
     f = function("blocks");
-    assert(f->blocks == 4 && f->definitions == 9);
+    assert(f->blocks == 3 && f->definitions == 9);
     assert(abi::ir_block(f, "entry") == 0 && abi::ir_block(f, "result") == 1 && abi::ir_block(f, "setup") == 2 &&
-           abi::ir_block(f, "other") == 3);
+           abi::ir_block(f, "other") < 0);
     assert(f->op[0].kind == types::ALLOC && f->op[0].size == 4 && f->op[0].alignment == 4);
     assert(f->def[f->op[0].result].block == 0 && f->block[0].end == 2);
     parameter(f, "result", 0, "value", types::I32);
@@ -799,7 +799,8 @@ void propagates_and_simplifies(void)
     named(&op->args[0], "flag");
     assert(!abi::strcmp(op->edges[0].label, "one") && !abi::strcmp(op->edges[1].label, "two"));
     f = function("inner");
-    assert(f->blocks == 5 && count(f, types::CBR) == 0 && count(f, types::UNREACHABLE) == 0);
+    assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "fourth"));
 }
 
 /* Slots stay in memory when promotion could change behaviour. */
@@ -926,8 +927,13 @@ static void check_chain(void)
         numbered(n, 'n', k);
         assert(op->kind == types::BINARY && !abi::strcmp(f->def[op->result].name, n));
         literal(&op->args[1], k);
-        assert(op[1].kind == types::CBR && op[1].edges[1].argc == 1);
-        named(&op[1].edges[1].args[0], n);
+        if (k == 254) {
+            assert(op[1].kind == types::BR && op[1].edges[0].argc == 1);
+            named(&op[1].edges[0].args[0], n);
+        } else {
+            assert(op[1].kind == types::CBR && op[1].edges[1].argc == 1);
+            named(&op[1].edges[1].args[0], n);
+        }
     }
 }
 
@@ -1047,6 +1053,103 @@ void ignores_stale_heap_contents(void)
     assert(f->operations == 80 && f->definitions == 80);
     named(&f->op[0].args[0], "x");
     named(&last(f, "entry")->args[0], "v79");
+}
+
+/* Compose edge arguments in order and distinguish different values for the same destination. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void threads_forwarding_blocks(void)
+{
+    types::Function *f;
+    const types::Operation *term;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @select(%flag: i32, %a: i32, %b: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %flag, first(%a, %b), join(%b, %a, 3)\n"
+             "first(%x: i32, %y: i32):\n  br second(%y, %x)\n"
+             "second(%p: i32, %q: i32):\n  br third(%p, %q)\n"
+             "join(%left: i32, %right: i32, %extra: i32):\n"
+             "  %sum = add.wrap.i32 %left, %extra\n  %result = sub.wrap.i32 %sum, %right\n  ret %result\n"
+             "third(%u: i32, %v: i32):\n  br join(%v, %u, 3)\n}\n"
+             "func @different_literals(%flag: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %flag, done(19), done(31)\n"
+             "done(%result: i32):\n  ret %result\n}\n");
+    f = function("select");
+    assert(f->blocks == 2);
+    term = last(f, "entry");
+    assert(term->kind == types::CBR);
+    assert(!abi::strcmp(term->edges[0].label, "join") && !abi::strcmp(term->edges[1].label, "join"));
+    named(&term->edges[0].args[0], "a");
+    named(&term->edges[0].args[1], "b");
+    named(&term->edges[1].args[0], "b");
+    named(&term->edges[1].args[1], "a");
+    literal(&term->edges[0].args[2], 3);
+    literal(&term->edges[1].args[2], 3);
+    run_passes();
+    assert(f->blocks == 2 && last(f, "entry")->kind == types::CBR);
+    term = last(function("different_literals"), "entry");
+    assert(term->kind == types::CBR);
+    literal(&term->edges[0].args[0], 19);
+    literal(&term->edges[1].args[0], 31);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void folds_equal_edges_but_keeps_the_condition_effects(void)
+{
+    types::Function *f;
+    const types::Operation *term;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @effect() -> i32;\n"
+             "func @choose(%input: i32) -> i32 {\nentry:\n"
+             "  %condition = call i32 @effect()\n"
+             "  cbr i32 %condition, first(%input), join(%input, 3)\n"
+             "first(%x: i32):\n  br join(%x, 3)\n"
+             "join(%a: i32, %b: i32):\n  %result = add.wrap.i32 %a, %b\n  ret %result\n}\n"
+             "func @cascade(%input: i32) -> i32 {\nentry:\n  br check(%input)\n"
+             "check(%value: i32):\n  %condition = cmp eq i32 %value, 0\n"
+             "  cbr i32 %condition, relay(%value), done(%value)\n"
+             "relay(%x: i32):\n  br done(%x)\n"
+             "done(%result: i32):\n  ret %result\n}\n");
+    f = function("choose");
+    assert(f->blocks == 2 && count(f, types::CALL) == 1);
+    term = last(f, "entry");
+    assert(term->kind == types::BR && !abi::strcmp(term->edges[0].label, "join"));
+    named(&term->edges[0].args[0], "input");
+    literal(&term->edges[0].args[1], 3);
+    f = function("cascade");
+    assert(f->blocks == 2 && f->operations == 2);
+    term = last(f, "entry");
+    assert(term->kind == types::BR && !abi::strcmp(term->edges[0].label, "done"));
+    named(&term->edges[0].args[0], "input");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_escaping_parameters_and_forwarding_cycles(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @keep(%flag: i32, %input: i32) -> i32 {\nentry:\n"
+             "  cbr i32 %flag, keep(%input), first(1)\n"
+             "keep(%value: i32):\n  br done\n"
+             "done:\n  ret %value\n"
+             "first(%x: i32):\n  br second(%x)\n"
+             "second(%y: i32):\n  br first(%y)\n}\n"
+             "extern @again() -> i32;\n"
+             "func @entry_loop() -> i32 {\n"
+             "entry:\n  br body\n"
+             "body:\n  %more = call i32 @again()\n  cbr i32 %more, entry, done\n"
+             "done:\n  ret %more\n}\n");
+    f = function("keep");
+    assert(f->blocks == 5);
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "keep"));
+    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "first"));
+    named(&last(f, "done")->args[0], "value");
+    named(&last(f, "first")->edges[0].args[0], "x");
+    named(&last(f, "second")->edges[0].args[0], "y");
+    f = function("entry_loop");
+    assert(f->blocks == 3);
+    assert(!abi::strcmp(last(f, "body")->edges[0].label, "entry"));
 }
 
 /* -O0 runs no passes: nothing folds or disappears. */

@@ -58,7 +58,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     new_size=$(wc -c < "$tmp/new.bin")
     test "$new_size" -lt "$old_size"
 
-    for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir; do
+    for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir tests/ir/control_flow.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -81,8 +81,7 @@ done
 
 "$ccx" --emit=ir -O1 tests/ir/promote.ir -o "$tmp/promoted.ir"
 grep -q '^join(%existing: i32, %ccx.ssa.0: i32):$' "$tmp/promoted.ir"
-grep -q '^  br join(9, 33)$' "$tmp/promoted.ir"
-grep -q '^  br join(10, 32)$' "$tmp/promoted.ir"
+grep -q '^  cbr i32 %flag, join(9, 33), join(10, 32)$' "$tmp/promoted.ir"
 if grep -q '^unreachable_predecessor:' "$tmp/promoted.ir"; then exit 1; fi
 for symbol in maybe_uninitialized narrow_access overlapping_type_access; do
     sed -n "/^func @$symbol(/,/^}/p" "$tmp/promoted.ir" > "$tmp/guarded.ir"

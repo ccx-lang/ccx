@@ -1,0 +1,63 @@
+ir 1
+target aarch64-macos-lp64
+
+global @calls bss 4, 4;
+
+func @choose(%flag: i32, %a: i32, %b: i32) -> i32 {
+entry:
+  cbr i32 %flag, first(%a, %b), done(%b, %a, 3)
+first(%x: i32, %y: i32):
+  br second(%y, %x)
+second(%p: i32, %q: i32):
+  br done_from(%p, %q)
+done(%left: i32, %right: i32, %extra: i32):
+  %sum = add.wrap.i32 %left, %extra
+  %result = sub.wrap.i32 %sum, %right
+  ret %result
+done_from(%u: i32, %v: i32):
+  br done(%v, %u, 3)
+}
+
+func @effect() -> i32 {
+entry:
+  %address = addr @calls
+  %before = load volatile i32 %address, align 4
+  %after = add.wrap.i32 %before, 1
+  store volatile i32 %address, %after, align 4
+  ret %before
+}
+
+func @equal_edges(%value: i32) -> i32 {
+entry:
+  %condition = call i32 @effect()
+  cbr i32 %condition, first(%value), done(%value, 3)
+first(%x: i32):
+  br done(%x, 3)
+done(%base: i32, %extra: i32):
+  %sum = add.wrap.i32 %base, %extra
+  ret %sum
+}
+
+func @main() -> i32 {
+entry:
+  %a = call i32 @choose(1, 9, 2)
+  %b = call i32 @choose(0, 9, 2)
+  %c = call i32 @equal_edges(10)
+  %d = call i32 @equal_edges(12)
+  %address = addr @calls
+  %calls = load volatile i32 %address, align 4
+  %a_ok = cmp eq i32 %a, 10
+  %b_ok = cmp eq i32 %b, -4
+  %c_ok = cmp eq i32 %c, 13
+  %d_ok = cmp eq i32 %d, 15
+  %calls_ok = cmp eq i32 %calls, 2
+  %ab = and.i32 %a_ok, %b_ok
+  %cd = and.i32 %c_ok, %d_ok
+  %abcd = and.i32 %ab, %cd
+  %ok = and.i32 %abcd, %calls_ok
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

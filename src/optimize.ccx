@@ -90,21 +90,21 @@ typedef struct {
     unsigned char multiple_predecessors[types::MAX_BLOCKS], new_params[types::MAX_BLOCKS];
 } Promotion;
 
-static unsigned definition_bucket(const Promotion *p, const types::Function *f, const char *name)
+static unsigned definition_bucket(const types::uint16_t *names, const types::Function *f, const char *name)
 {
     unsigned hash = 2166136261U, at, id;
     const char *s;
     for (s = name; *s; ++s)
         hash = (hash ^ (unsigned char)*s) * 16777619U;
     at = hash & (SSA_BUCKETS - 1);
-    while ((id = p->names[at]) && abi::strcmp(f->def[id - 1].name, name))
+    while ((id = names[at]) && abi::strcmp(f->def[id - 1].name, name))
         at = (at + 1) & (SSA_BUCKETS - 1);
     return at;
 }
 
 static unsigned definition_id(const Promotion *p, const types::Function *f, const char *name)
 {
-    return p->names[definition_bucket(p, f, name)];
+    return p->names[definition_bucket(p->names, f, name)];
 }
 
 static int scalar_allocation(const types::Operation *op)
@@ -152,7 +152,7 @@ static void analyze_promotion(Promotion *p, const types::Function *f)
     unsigned b, i, e, next = 0;
     reachable(&p->reachable, f);
     for (i = 0; i < f->definitions; ++i)
-        p->names[definition_bucket(p, f, f->def[i].name)] = (types::uint16_t)(i + 1);
+        p->names[definition_bucket(p->names, f, f->def[i].name)] = (types::uint16_t)(i + 1);
     for (i = 0; i < f->operations; ++i) {
         const types::Operation *op = &f->op[i];
         if (scalar_allocation(op)) {
@@ -304,7 +304,7 @@ static void add_scalar_parameters(Promotion *p, types::Function *f)
                 continue;
             do {
                 scalar_parameter_name(name, serial++);
-                at = definition_bucket(p, f, name);
+                at = definition_bucket(p->names, f, name);
             } while (p->names[at]);
             id = abi::ir_define(f, block->loc, name, slot->type, (int)b, -1) + 1;
             p->names[at] = slot->params[b] = (types::uint16_t)id;
@@ -585,18 +585,43 @@ static void propagate_constants(types::Function *f, PassState *state)
     abi::host_resize(constants, 0);
 }
 
+static int identical_edges(const types::Edge *left, const types::Edge *right)
+{
+    unsigned remaining = left->argc;
+    if (remaining != right->argc || abi::strcmp(left->label, right->label))
+        return 0;
+    while (remaining) {
+        --remaining;
+        const types::Value *a = &left->args[remaining], *b = &right->args[remaining];
+        if (a->name[0] || b->name[0]) {
+            if (abi::strcmp(a->name, b->name))
+                return 0;
+        } else if (a->integer != b->integer) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void fold_branch(types::Operation *op)
+{
+    if (op->kind != types::CBR)
+        return;
+    if (op->args[0].name[0]) {
+        if (!identical_edges(&op->edges[0], &op->edges[1]))
+            return;
+    } else if (!op->args[0].integer) {
+        op->edges[0] = op->edges[1];
+    }
+    op->kind = types::BR;
+}
+
 static void simplify_branches(types::Function *f, PassState *state)
 {
     unsigned i;
     (void)state;
-    for (i = 0; i < f->blocks; ++i) {
-        types::Operation *op = &f->op[f->block[i].end - 1];
-        if (op->kind != types::CBR || op->args[0].name[0])
-            continue;
-        if (!op->args[0].integer)
-            op->edges[0] = op->edges[1];
-        op->kind = types::BR;
-    }
+    for (i = 0; i < f->blocks; ++i)
+        fold_branch(&f->op[f->block[i].end - 1]);
 }
 
 static int discardable(const types::Operation *op)
@@ -702,15 +727,13 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
     f->blocks = blocks;
 }
 
-static void eliminate_dead_code(types::Function *f, PassState *state)
+static void mark_live_code(types::Function *f, const PassState *state, Reachability *r, Liveness *l)
 {
-    Reachability r;
-    Liveness *l = abi::host_resize(nullptr, sizeof *l);
     unsigned b, i, j;
     abi::memset(l, 0, sizeof *l);
-    reachable(&r, f);
-    for (b = 0; b < r.count; ++b) {
-        const types::Block *block = &f->block[r.sequence[b]];
+    reachable(r, f);
+    for (b = 0; b < r->count; ++b) {
+        const types::Block *block = &f->block[r->sequence[b]];
         for (i = block->first; i < block->end; ++i)
             if (!state->removed[i] && !discardable(&f->op[i]))
                 l->mark(i);
@@ -727,9 +750,135 @@ static void eliminate_dead_code(types::Function *f, PassState *state)
             }
         }
     }
+}
+
+static int find_forwarders(types::Function *f, const Reachability *r, const Liveness *l,
+                          const types::Edge *forward[types::MAX_BLOCKS])
+{
+    types::uint16_t names[SSA_BUCKETS];
+    unsigned b, i, a, candidates = 0;
+    int has_parameters = 0;
+    /* Entry stays a branch destination even when its initial operation is a jump. */
+    for (b = 1; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        const types::Operation *op = &f->op[block->end - 1];
+        if (!r->seen[b] || op->kind != types::BR)
+            continue;
+        for (i = block->first; i + 1 < block->end && !l->live[i]; ++i) {
+        }
+        if (i + 1 != block->end)
+            continue;
+        forward[b] = &op->edges[0];
+        ++candidates;
+        if (!block->argc)
+            continue;
+        if (!has_parameters) {
+            abi::memset(names, 0, sizeof names);
+            has_parameters = 1;
+        }
+        for (a = 0; a < block->argc; ++a) {
+            unsigned id = block->param_base + a;
+            names[definition_bucket(names, f, f->def[id].name)] = (types::uint16_t)(id + 1);
+        }
+    }
+    if (!has_parameters)
+        return candidates != 0;
+    /* A forwarded block's parameters may only be used by its outgoing edge. */
+    for (b = 0; b < f->blocks; ++b)
+        for (i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::OperationInputs inputs;
+            if (!l->live[i])
+                continue;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (a = 0; a < inputs.count; ++a) {
+                const types::Value *value = inputs.values[a];
+                unsigned id;
+                if (!value->name[0])
+                    continue;
+                id = names[definition_bucket(names, f, value->name)];
+                if (id && (unsigned)f->def[id - 1].block != b)
+                    forward[f->def[id - 1].block] = nullptr;
+            }
+        }
+    return 1;
+}
+
+static int thread_edge(const types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
+                       types::Edge *edge)
+{
+    unsigned b = (unsigned)abi::ir_block(f, edge->label), remaining = f->blocks;
+    const types::Value *incoming = edge->args;
+    const types::Edge *outgoing;
+    types::Value buffer[2][types::MAX_ARGS];
+    unsigned slot = 0, a;
+    if (!forward[b])
+        return 0;
+    do {
+        const types::Block *block = &f->block[b];
+        /* A cycle consisting entirely of forwarding blocks must keep its control flow. */
+        if (!remaining--)
+            return 0;
+        outgoing = forward[b];
+        for (a = 0; a < outgoing->argc; ++a) {
+            const types::Value *value = &outgoing->args[a];
+            if (value->name[0])
+                for (unsigned p = 0; p < block->argc; ++p)
+                    if (!abi::strcmp(value->name, f->def[block->param_base + p].name)) {
+                        value = &incoming[p];
+                        break;
+                    }
+            buffer[slot][a] = *value;
+        }
+        incoming = buffer[slot];
+        slot ^= 1;
+        b = (unsigned)abi::ir_block(f, outgoing->label);
+    } while (forward[b]);
+    abi::strcpy(edge->label, outgoing->label);
+    edge->argc = outgoing->argc;
+    for (a = 0; a < edge->argc; ++a)
+        edge->args[a] = incoming[a];
+    return 1;
+}
+
+static int thread_forwarders(types::Function *f, const Reachability *r, const Liveness *l)
+{
+    const types::Edge *forward[types::MAX_BLOCKS] = {0};
+    unsigned i, e;
+    int changed = 0;
+    if (!find_forwarders(f, r, l, forward))
+        return 0;
+    for (i = 0; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        types::Operation *op = &f->op[f->block[b].end - 1];
+        if (forward[b])
+            continue;
+        for (e = 0; e < edge_count(op); ++e)
+            changed |= thread_edge(f, forward, &op->edges[e]);
+        fold_branch(op);
+    }
+    return changed;
+}
+
+static void clean_control_flow(types::Function *f, PassState *state, int thread)
+{
+    Reachability r;
+    Liveness *l = abi::host_resize(nullptr, sizeof *l);
+    do {
+        mark_live_code(f, state, &r, l);
+    } while (thread && thread_forwarders(f, &r, l));
     if (l->count != f->operations || r.count != f->blocks)
         compact(f, &r, l, state->fast_memcpy);
     abi::host_resize(l, 0);
+}
+
+static void eliminate_dead_code(types::Function *f, PassState *state)
+{
+    clean_control_flow(f, state, 0);
+}
+
+static void simplify_control_flow(types::Function *f, PassState *state)
+{
+    clean_control_flow(f, state, 1);
 }
 
 static void check_target_operations(const types::Target *target, const types::Function *f)
@@ -779,7 +928,9 @@ static void run_passes(types::Module *module, const types::Target *target, const
 
 static void optimize_basic(types::Module *module, const types::Target *target, void *context)
 {
-    static const Pass passes[] = {promote_locals, propagate_constants, simplify_branches, eliminate_dead_code};
+    static const Pass passes[] = {
+        promote_locals, propagate_constants, simplify_branches, simplify_control_flow
+    };
     (void)context;
     run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
 }
