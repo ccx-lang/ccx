@@ -6,7 +6,7 @@ module tests.ir;
  * so it is a #test[exit=1] of its own; the module it rejects differs from an accepted one in
  * the checked property only.
  *
- * Every surviving mutant runs all of the 128 tests that reach it, so the selected groups are
+ * Every surviving mutant runs all of the tests that reach it, so the selected groups are
  * those that decide what the validator accepts: comparisons and bounds, arithmetic, bitwise
  * masks, return values and negations. All groups were measured once (see TESTING_PLAN.md);
  * the survivors of the other groups are not analysed one by one here.
@@ -301,6 +301,51 @@ void parses_module_model(void)
     check_model_blocks();
     check_model_memory();
     check_model_calls();
+}
+
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void enumerates_call_and_control_operands_in_use_order(void)
+{
+    types::OperationInputs inputs;
+    validate(model);
+    const types::Function *main = function("main");
+    types::Operation *op = &main->op[12];
+    abi::ir_operation_inputs(&inputs, main, op);
+    assert(inputs.count == 5 && inputs.values[0] == &op->destination);
+    for (unsigned i = 0; i < op->argc; ++i)
+        assert(inputs.values[i + 1] == &op->args[i]);
+
+    op = &main->op[14];
+    abi::ir_operation_inputs(&inputs, main, op);
+    assert(inputs.count == 4 && inputs.values[0] == &op->callee);
+    for (unsigned i = 0; i < op->argc; ++i)
+        assert(inputs.values[i + 1] == &op->args[i]);
+
+    op = &main->op[17];
+    abi::ir_operation_inputs(&inputs, main, op);
+    assert(inputs.count == 2 && inputs.values[0] == &op->edges[0].args[0]);
+    assert(inputs.values[1] == &op->edges[0].args[1]);
+
+    const types::Function *helper = function("helper");
+    abi::ir_operation_inputs(&inputs, helper, &helper->op[0]);
+    assert(inputs.count == 0);
+    abi::ir_free_module(&module);
+
+    check_module("func @same(%cond: i32, %callee: ptr, %dest: ptr) -> i32 {\nentry:\n"
+                 "  icall byval(16, 8) %dest, %callee(i32 7)\n"
+                 "  cbr i32 %cond, done(41), done(42)\ndone(%value: i32):\n  ret %value\n}\n");
+    const types::Function *same = function("same");
+    op = &same->op[0];
+    abi::ir_operation_inputs(&inputs, same, op);
+    assert(inputs.count == 3 && inputs.values[0] == &op->callee);
+    assert(inputs.values[1] == &op->destination && inputs.values[2] == &op->args[0]);
+    op = &same->op[1];
+    abi::ir_operation_inputs(&inputs, same, op);
+    assert(inputs.count == 3 && inputs.values[0] == &op->args[0]);
+    assert(inputs.values[1] == &op->edges[0].args[0] && inputs.values[2] == &op->edges[1].args[0]);
+    abi::ir_operation_inputs(&inputs, same, &same->op[2]);
+    assert(inputs.count == 1 && inputs.values[0] == &same->op[2].args[0]);
 }
 
 /* Values at the edge of each accepted range. */
