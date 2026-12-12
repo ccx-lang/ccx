@@ -2372,6 +2372,30 @@ void removes_self_forwarded_loop_parameters_before_hoisting(void)
 
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_loop_parameters_forwarded_through_merges(void)
+{
+    optimize(abi::host_read("tests/ir/loop_parameter_merges.ir"));
+    const types::Function *f = function("joined");
+    assert(block(f, "head")->argc == 2 && block(f, "join")->argc == 1);
+    const types::Operation *done = defining(f, last(f, "done")->args[0].name);
+    named(&done->args[0], "initial");
+    named(&done->args[1], "total");
+    assert(last(f, "join")->edges[0].argc == 2);
+    named(&last(f, "join")->edges[0].args[1], "updated");
+
+    f = function("differing");
+    assert(block(f, "head")->argc == 3 && block(f, "join")->argc == 2);
+    named(&last(f, "odd")->edges[0].args[0], "changed");
+    named(&last(f, "even")->edges[0].args[0], "state");
+
+    f = function("swapped");
+    assert(block(f, "head")->argc == 4 && block(f, "join")->argc == 3);
+    named(&last(f, "join")->edges[0].args[1], "right_copy");
+    named(&last(f, "join")->edges[0].args[2], "left_copy");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void hoists_invariants_into_a_new_preheader_in_dependency_order(void)
 {
     types::Function *f;

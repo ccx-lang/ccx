@@ -1338,12 +1338,29 @@ static ScalarValue parameter_alias(const ScalarValue *aliases, unsigned id)
     return aliases[id - 1];
 }
 
+/* A merge may carry an unchanged header parameter back to its own slot. */
+static int forwards_to_parameter(const types::Function *f, const LoopGraph *g, unsigned source,
+                                 unsigned parameter, unsigned forwarded)
+{
+    const types::Definition *def = &f->def[parameter - 1];
+    if (def->block < 0 || def->order >= 0)
+        return 0;
+    unsigned dest = (unsigned)def->block;
+    unsigned argument = parameter - 1 - f->block[dest].param_base;
+    const types::Operation *term = &f->op[f->block[source].end - 1];
+    for (unsigned e = 0; e < edge_count(term); ++e)
+        if (g->target[2 * source + e] == dest + 1 &&
+            !abi::strcmp(term->edges[e].args[argument].name, f->def[forwarded - 1].name))
+            return 1;
+    return 0;
+}
+
 static int resolve_loop_parameter(const types::Function *f, const Reachability *r, const LoopGraph *g,
                                   const types::uint16_t *names, ScalarValue *aliases, unsigned b, unsigned a)
 {
     unsigned id = f->block[b].param_base + a + 1;
     ScalarValue incoming = {0};
-    int self = 0, initial = 0;
+    int self = 0, initial = 0, merge = 0;
     for (unsigned e = g->incoming[b]; e; e = g->next[e - 1]) {
         unsigned slot = e - 1, predecessor = slot / 2;
         if (!r->seen[predecessor])
@@ -1360,12 +1377,15 @@ static int resolve_loop_parameter(const types::Function *f, const Reachability *
         if (initial && (value.definition != incoming.definition ||
                         (!value.definition && value.literal != incoming.literal)))
             return 0;
+        merge |= initial;
         incoming = value;
         initial = 1;
     }
     /* On the first entrance the parameter's own definition is unavailable.
-       The common initial operand therefore dominates this block. */
-    if (!self || !initial)
+       The common initial operand therefore dominates this block. A merge
+       returning that operand to its original slot can expose a self edge. */
+    if (!initial || (!self && (!merge || !incoming.definition ||
+                              !forwards_to_parameter(f, g, b, incoming.definition, id))))
         return 0;
     aliases[id - 1] = incoming;
     return 1;

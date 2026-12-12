@@ -1,0 +1,94 @@
+ir 1
+target riscv64-linux-lp64
+
+func @joined(%count: i64, %initial: i64) -> i64 {
+entry:
+  br head(0, %initial, 0)
+head(%index: i64, %state: i64, %total: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, parity, done
+parity:
+  %bit = and.i64 %index, 1
+  cbr i64 %bit, odd, even
+odd:
+  %odd_total = add.wrap.i64 %total, 3
+  br join(%state, %odd_total)
+even:
+  %even_total = add.wrap.i64 %total, 7
+  br join(%state, %even_total)
+join(%carry: i64, %updated: i64):
+  %next = add.wrap.i64 %index, 1
+  br head(%next, %carry, %updated)
+done:
+  %result = add.wrap.i64 %state, %total
+  ret %result
+}
+
+func @differing(%count: i64, %initial: i64) -> i64 {
+entry:
+  br head(0, %initial, 0)
+head(%index: i64, %state: i64, %total: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, parity, done
+parity:
+  %bit = and.i64 %index, 1
+  cbr i64 %bit, odd, even
+odd:
+  %changed = add.wrap.i64 %state, 3
+  %odd_total = add.wrap.i64 %total, 3
+  br join(%changed, %odd_total)
+even:
+  %even_total = add.wrap.i64 %total, 7
+  br join(%state, %even_total)
+join(%carry: i64, %updated: i64):
+  %next = add.wrap.i64 %index, 1
+  br head(%next, %carry, %updated)
+done:
+  %result = add.wrap.i64 %state, %total
+  ret %result
+}
+
+func @swapped(%count: i64, %first: i64, %second: i64) -> i64 {
+entry:
+  br head(0, %first, %second, 0)
+head(%index: i64, %left: i64, %right: i64, %total: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, parity, done
+parity:
+  %bit = and.i64 %index, 1
+  cbr i64 %bit, odd, even
+odd:
+  %odd_total = add.wrap.i64 %total, 3
+  br join(%left, %right, %odd_total)
+even:
+  %even_total = add.wrap.i64 %total, 7
+  br join(%left, %right, %even_total)
+join(%left_copy: i64, %right_copy: i64, %updated: i64):
+  %next = add.wrap.i64 %index, 1
+  br head(%next, %right_copy, %left_copy, %updated)
+done:
+  %ten_left = mul.wrap.i64 %left, 10
+  %pair = add.wrap.i64 %ten_left, %right
+  %result = add.wrap.i64 %pair, %total
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %empty = call i64 @joined(0, 9)
+  %joined = call i64 @joined(4, 23)
+  %differing = call i64 @differing(4, 23)
+  %swapped = call i64 @swapped(3, 7, 11)
+  %a = cmp eq i64 %empty, 9
+  %b = cmp eq i64 %joined, 43
+  %c = cmp eq i64 %differing, 49
+  %d = cmp eq i64 %swapped, 134
+  %ab = and.i32 %a, %b
+  %cd = and.i32 %c, %d
+  %ok = and.i32 %ab, %cd
+  cbr i32 %ok, correct, incorrect
+correct:
+  ret 42
+incorrect:
+  ret 1
+}
