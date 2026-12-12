@@ -431,12 +431,12 @@ ccx.build::normal_path lt.u -> lt-or-equal
 ccx.build::normal_path logical not -> drop logical not
 ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants that survive"
 
-# Single-module builds, import resolution, the generated runtimes and the Wasm output check, whose
-# section placement, link names and source locations an end-to-end run shows only through its
-# output. Every mutant is killed.
+# Checks for builds, imports, SSA naming, generated runtimes and Wasm output include details
+# such as section placement, link names and source locations. Every mutant is killed.
 result=$(run_tests tests/native/support/driver.build --mutate --min-mutation-score=100) || fail "driver mutants"
-expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 100% \(126 killed, 0 survived, 0 uncovered, 0 errors\)$' \
+expect_rows '^Baseline: 33 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 100% \(129 killed, 0 survived, 0 uncovered, 0 errors\)$' \
+    '^KILLED .* ccx\.c::define_numbered_value lt\.s -> lt-or-equal by ccx\.c::defines_numbered_values_after_rewind' \
     '^KILLED .* ccx\.c::intern_extent ret -> ret 0 by ccx\.c::interns_types_with_collisions_and_at_capacity' \
     '^KILLED .* ccx\.c::null_constant and\.i32 -> or\.i32 by ccx\.c::classifies_null_pointer_constants' \
     '^KILLED .* ccx\.c::zero_store_width lt\.u 1 -> lt\.u 0 by ccx\.c::picks_aligned_zero_stores'

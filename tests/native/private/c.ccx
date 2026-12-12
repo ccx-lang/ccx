@@ -148,3 +148,35 @@ void interns_types_with_collisions_and_at_capacity(void)
     assert(frontend->type_count == C_TYPES);
     (void)intern_extent(frontend, C_ARRAY, element, C_TYPES + 5000, 0);
 }
+
+#test
+#mutate[define_numbered_value, comparison, return]
+void defines_numbered_values_after_rewind(void)
+{
+    source::Location loc = {"rewind.ccx", 7, 2};
+    types::Function f = {0};
+    char name[types::NAME_SIZE];
+    assert(define_numbered_value(&f, loc, name, types::I32, -1, -1) == 0);
+    assert(!abi::strcmp(name, "a0") && !abi::strcmp(f.def[0].name, "a0"));
+    assert(define_numbered_value(&f, loc, name, types::PTR, -1, -1) == 1);
+    assert(!abi::strcmp(name, "a1") && !abi::strcmp(f.def[1].name, "a1"));
+
+    assert(define_numbered_value(&f, loc, name, types::PTR, 0, 0) == 2);
+    assert(!abi::strcmp(name, "v2") && !abi::strcmp(f.def[2].name, "v2"));
+    f.def[2].narrow = types::ARG_I16U;
+    f.def[2].byval = (types::Byval){16, 8};
+
+    f.definitions = 2;
+    loc.line = 8;
+    assert(define_numbered_value(&f, loc, name, types::I64, 1, -1) == 2);
+    assert(!abi::strcmp(name, "v2") && abi::ir_value(&f, name) == 2);
+    assert(f.def[2].type == types::I64 && f.def[2].block == 1 && f.def[2].order == -1);
+    assert(f.def[2].loc.line == 8 && f.def[2].narrow == types::ARG_DEFAULT);
+    assert(!f.def[2].byval.size && !f.def[2].byval.alignment);
+
+    for (unsigned i = 3; i <= 10; ++i)
+        assert(define_numbered_value(&f, loc, name, types::I64, 1, (int)i) == i);
+    assert(!abi::strcmp(name, "v10") && abi::ir_value(&f, name) == 10);
+    assert(!abi::strcmp(f.def[2].name, "v2") && f.definitions == 11);
+    abi::ir_free_function(&f);
+}

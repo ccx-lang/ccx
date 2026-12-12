@@ -179,12 +179,11 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
             inputs->values[inputs->count++] = &op->edges[e].args[i];
 }
 
-extern "C" unsigned ir_define(types::Function *f, source::Location loc, const char *id, types::Type t, int block, int order)
+extern "C" unsigned ir_define_fresh(types::Function *f, source::Location loc, const char *id,
+                                    types::Type t, int block, int order)
 {
     types::Definition *def;
     unsigned index = f->definitions;
-    if (abi::ir_value(f, id) >= 0)
-        abi::fail(loc, "duplicate SSA definition", id);
     if (t == types::VOID)
         abi::fail(loc, "SSA definition cannot have void type", id);
     abi::ir_reserve_definitions(f, index + 1, loc);
@@ -197,6 +196,13 @@ extern "C" unsigned ir_define(types::Function *f, source::Location loc, const ch
     def->byval = (types::Byval){0};
     def->narrow = types::ARG_DEFAULT;
     return index;
+}
+
+extern "C" unsigned ir_define(types::Function *f, source::Location loc, const char *id, types::Type t, int block, int order)
+{
+    if (abi::ir_value(f, id) >= 0)
+        abi::fail(loc, "duplicate SSA definition", id);
+    return ir_define_fresh(f, loc, id, t, block, order);
 }
 
 static unsigned params(types::Parser *p, types::Function *f, int block)

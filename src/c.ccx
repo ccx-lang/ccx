@@ -661,6 +661,15 @@ static void numbered(char out[types::NAME_SIZE], char prefix, unsigned n)
     decimal(out + 1, n);
 }
 
+static unsigned define_numbered_value(types::Function *f, source::Location loc, char name[types::NAME_SIZE],
+                                      types::Type type, int block, int order)
+{
+    /* Source lowering names every definition by its position. Speculation can
+       rewind the count, so each reused position is fresh in the live prefix. */
+    numbered(name, block < 0 ? 'a' : 'v', f->definitions);
+    return abi::ir_define_fresh(f, loc, name, type, block, order);
+}
+
 static void method_name(char out[types::NAME_SIZE], const char *tag, const char *name, source::Location loc)
 {
     char tag_size[16], name_size[16];
@@ -770,11 +779,9 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
     abi::strcpy(f->name, symbol);
     for (a = 0; a < sig->argc; ++a) {
         char id_name[types::NAME_SIZE];
-        unsigned index;
         types::Byval b = {0};
         types::Type t = abi_type(c, sig->args[a], &b, loc);
-        numbered(id_name, 'a', a);
-        index = abi::ir_define(f, loc, id_name, t, -1, -1);
+        unsigned index = define_numbered_value(f, loc, id_name, t, -1, -1);
         f->def[index].byval = b;
         f->def[index].narrow = argument_type(c, sig->args[a]);
     }
@@ -1351,8 +1358,7 @@ impl Frontend {
     types::Value result(types::Operation *op, types::Type type)
     {
         char id[types::NAME_SIZE];
-        numbered(id, 'v', self->fn->definitions);
-        op->result = abi::ir_define(self->fn, op->loc, id, type, self->block, (int)self->fn->operations - 1);
+        op->result = define_numbered_value(self->fn, op->loc, id, type, self->block, (int)self->fn->operations - 1);
         return named_value(op->loc, id);
     }
 }
@@ -3481,10 +3487,10 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
 {
     char value[types::NAME_SIZE];
     types::Block *block = &c->fn->block[id];
-    numbered(value, 'v', c->fn->definitions);
     block->argc = 1;
     int aggregate = kind(c, type) == C_RECORD;
-    block->param_base = abi::ir_define(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc), (int)id, -1);
+    block->param_base = define_numbered_value(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc),
+                                             (int)id, -1);
     c->enter_block(id);
     return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0, 0, 0};
 }
