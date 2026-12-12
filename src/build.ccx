@@ -779,13 +779,13 @@ typedef struct {
     unsigned char functions[types::MAX_FUNCS], globals[types::MAX_GLOBALS];
 } ObjectSymbols;
 
-static void include_symbol(ObjectSymbols *symbols, const types::Module *ir, const char *name)
+static void include_symbol(ObjectSymbols *symbols, const types::IRSymbolIndex *index, const char *name)
 {
-    int id = abi::ir_global(ir, name);
-    if (id >= 0)
-        symbols->globals[id] = 1;
+    const types::IRSymbol *symbol = abi::ir_find_symbol(index, name);
+    if (symbol->object)
+        symbols->globals[symbol->object - 1] = 1;
     else
-        symbols->functions[abi::ir_function(ir, name)] = 1;
+        symbols->functions[symbol->function - 1] = 1;
 }
 
 static int generated_global(const types::Global *global)
@@ -816,9 +816,10 @@ static void insert_global(types::Module *view, const types::Global *global, int 
     view->globals[at].declared = declared;
 }
 
-static int object_view(types::Module *view, const types::Module *ir, const types::ModuleOwnership *owners,
-                       unsigned unit)
+static int object_view(types::Module *view, const types::IRSymbolIndex *index,
+                       const types::ModuleOwnership *owners, unsigned unit)
 {
+    const types::Module *ir = index->module;
     ObjectSymbols symbols = {0};
     unsigned i;
     int has_definitions = 0;
@@ -832,7 +833,7 @@ static int object_view(types::Module *view, const types::Module *ir, const types
         for (j = 0; j < function->operations; ++j) {
             const types::Operation *op = &function->op[j];
             if (op->kind == types::ADDRESS || op->kind == types::CALL)
-                include_symbol(&symbols, ir, op->name);
+                include_symbol(&symbols, index, op->name);
         }
     }
     for (i = 0; i < ir->global_count; ++i)
@@ -844,9 +845,9 @@ static int object_view(types::Module *view, const types::Module *ir, const types
         symbols.globals[ir->coverage_storage - 1] = 1;
     for (i = 0; i < ir->relocation_count; ++i) {
         const types::DataRelocation *relocation = &ir->relocations[i];
-        unsigned id = (unsigned)abi::ir_global(ir, relocation->object);
+        unsigned id = abi::ir_find_symbol(index, relocation->object)->object - 1;
         if (owners->globals[id] == unit) {
-            include_symbol(&symbols, ir, relocation->symbol);
+            include_symbol(&symbols, index, relocation->symbol);
             view->relocations[view->relocation_count++] = *relocation;
         }
     }
@@ -1658,6 +1659,7 @@ impl ModuleBuild {
                                         types::ObjectImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
     {
         types::Module *view = abi::host_resize(nullptr, sizeof *view);
+        types::IRSymbolIndex index = {0};
         unsigned unit, count = 0;
         abi::strcpy(view->target, ir->target);
         view->layout = ir->layout;
@@ -1680,7 +1682,9 @@ impl ModuleBuild {
                     stats->record_module(module->name, "declarations reused");
                 }
             } else {
-                if (object_view(view, ir, owners, unit + 1)) {
+                if (!index.entries)
+                    abi::ir_index_symbols(&index, ir);
+                if (object_view(view, &index, owners, unit + 1)) {
                     object->path = module->path;
                     if (self->target->format == types::OBJECT_WASM) {
                         object->bytes = abi::wasm_object_image(view, &object->size);
@@ -1702,6 +1706,7 @@ impl ModuleBuild {
                 abi::host_resize(module->interface_data, 0);
             }
         }
+        abi::host_resize(index.entries, 0);
         abi::host_resize(view->relocations, 0);
         abi::host_resize(view, 0);
         return count;

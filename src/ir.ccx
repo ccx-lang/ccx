@@ -728,17 +728,7 @@ static void validate_blocks(const types::Function *f, const char *pass)
     }
 }
 
-typedef struct {
-    types::uint16_t function, object;
-} IRSymbol;
-
-typedef struct {
-    const types::Module *module;
-    IRSymbol *entries;
-    unsigned mask;
-} IRSymbols;
-
-static IRSymbol *symbol_entry(const IRSymbols *symbols, const char *name)
+static types::IRSymbol *symbol_entry(const types::IRSymbolIndex *symbols, const char *name)
 {
     const types::Module *m = symbols->module;
     unsigned hash = 2166136261U;
@@ -746,7 +736,7 @@ static IRSymbol *symbol_entry(const IRSymbols *symbols, const char *name)
         hash = (hash ^ (unsigned char)*p) * 16777619U;
     unsigned slot = hash & symbols->mask;
     for (;;) {
-        IRSymbol *entry = &symbols->entries[slot];
+        types::IRSymbol *entry = &symbols->entries[slot];
         if (!entry->function && !entry->object)
             return entry;
         const char *candidate = entry->function ? m->functions[entry->function - 1].name :
@@ -757,7 +747,7 @@ static IRSymbol *symbol_entry(const IRSymbols *symbols, const char *name)
     }
 }
 
-static void index_symbols(IRSymbols *symbols, const types::Module *m)
+extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, const types::Module *m)
 {
     unsigned capacity = 1;
     unsigned count = m->count + m->global_count;
@@ -769,18 +759,23 @@ static void index_symbols(IRSymbols *symbols, const types::Module *m)
     symbols->mask = capacity - 1;
     /* Keep both namespaces for validation and the first match within each. */
     for (unsigned i = 0; i < m->count; ++i) {
-        IRSymbol *entry = symbol_entry(symbols, m->functions[i].name);
+        types::IRSymbol *entry = symbol_entry(symbols, m->functions[i].name);
         if (!entry->function)
             entry->function = (types::uint16_t)(i + 1);
     }
     for (unsigned i = 0; i < m->global_count; ++i) {
-        IRSymbol *entry = symbol_entry(symbols, m->globals[i].name);
+        types::IRSymbol *entry = symbol_entry(symbols, m->globals[i].name);
         if (!entry->object)
             entry->object = (types::uint16_t)(i + 1);
     }
 }
 
-static void validate(const IRSymbols *symbols, const types::Function *f, const char *pass)
+extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *symbols, const char *name)
+{
+    return symbol_entry(symbols, name);
+}
+
+static void validate(const types::IRSymbolIndex *symbols, const types::Function *f, const char *pass)
 {
     const types::Module *m = symbols->module;
     BlockSet *dom;
@@ -802,7 +797,7 @@ static void validate(const IRSymbols *symbols, const types::Function *f, const c
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
                     invalid_ir(pass, op->loc, "invalid stack object size or alignment", nullptr);
             } else if (op->kind == types::ADDRESS) {
-                const IRSymbol *symbol = symbol_entry(symbols, op->name);
+                const types::IRSymbol *symbol = symbol_entry(symbols, op->name);
                 int object = (int)symbol->object - 1;
                 int function = (int)symbol->function - 1;
                 if (object < 0 && function < 0)
@@ -969,7 +964,7 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
     }
 }
 
-static void validate_data_relocations(const IRSymbols *symbols, const char *pass)
+static void validate_data_relocations(const types::IRSymbolIndex *symbols, const char *pass)
 {
     const types::Module *m = symbols->module;
     unsigned i, j;
@@ -977,7 +972,7 @@ static void validate_data_relocations(const IRSymbols *symbols, const char *pass
     for (i = 0; i < m->relocation_count; ++i) {
         const types::DataRelocation *reloc = &m->relocations[i];
         int object = (int)symbol_entry(symbols, reloc->object)->object - 1;
-        const IRSymbol *symbol = symbol_entry(symbols, reloc->symbol);
+        const types::IRSymbol *symbol = symbol_entry(symbols, reloc->symbol);
         int data = (int)symbol->object - 1;
         int function = (int)symbol->function - 1;
         const types::Global *g;
@@ -1009,8 +1004,8 @@ static void validate_data_relocations(const IRSymbols *symbols, const char *pass
 static void validate_module(const types::Module *m, const char *pass)
 {
     unsigned i;
-    IRSymbols symbols;
-    index_symbols(&symbols, m);
+    types::IRSymbolIndex symbols;
+    ir_index_symbols(&symbols, m);
     validate_data_relocations(&symbols, pass);
     for (i = 0; i < m->global_count; ++i)
         if (symbol_entry(&symbols, m->globals[i].name)->function)

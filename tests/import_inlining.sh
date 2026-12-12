@@ -10,6 +10,7 @@ cat > "$tmp/lib.ccx" <<'SOURCE'
 module test.cross_inline_lib;
 static unsigned counter = 3;
 static unsigned adjust(unsigned value) { return value + 9; }
+export unsigned public_counter = 17;
 export unsigned step(unsigned value) { return value + 2; }
 export unsigned read_cell(const volatile unsigned char *cell) { return *cell; }
 export void write_cell(volatile unsigned char *cell, unsigned value) { *cell = (unsigned char)value; }
@@ -24,12 +25,19 @@ SOURCE
 cat > "$tmp/main.ccx" <<'SOURCE'
 module test.cross_inline_main;
 import test.cross_inline_lib as lib;
+static const struct {
+    unsigned *counter;
+    unsigned (*step)(unsigned);
+} imported = {&lib::public_counter, lib::step};
+
 int main(int argc, char **argv)
 {
     volatile unsigned char cell = 0;
     unsigned seed = (unsigned)argc + 10;
     lib::write_cell(&cell, 261);
     lib::read_cell(&cell);
+    if (*imported.counter != 17 || imported.step(1) != lib::step(1))
+        return 3;
     if (lib::mix(seed + 5, seed + 1) != 0x8000000000000004ULL)
         return 2;
     return (int)(lib::step(seed) + lib::read_cell(&cell) + lib::read_counter() +
@@ -52,6 +60,8 @@ run_result()
 check_codegen()
 {
     otool -rv "$1" > "$tmp/relocations"
+    grep -Eq 'UNSIGND[[:space:]].*_ccx\.module\.test\.cross_inline_lib\.public_counter$' "$tmp/relocations"
+    grep -Eq 'UNSIGND[[:space:]].*_ccx\.module\.test\.cross_inline_lib\.step$' "$tmp/relocations"
     if [ "$2" = inlined ]; then
         if grep -Eq 'BR26[[:space:]].*\.step$' "$tmp/relocations"; then
             printf 'Unexpected call to step in %s\n' "$1" >&2

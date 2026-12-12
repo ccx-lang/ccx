@@ -42,7 +42,7 @@ void checks_numbered_definition_candidates(void)
 
 #test
 #mutate[symbol_entry, arithmetic, comparison, bitwise, return, unary]
-#mutate[index_symbols, arithmetic, comparison, bitwise, return, unary]
+#mutate[ir_index_symbols, arithmetic, comparison, bitwise, return, unary]
 void indexes_first_symbols_across_collisions_and_namespaces(void)
 {
     types::Module *m = abi::host_resize(nullptr, sizeof *m);
@@ -57,17 +57,17 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     abi::strcpy(m->globals[2].name, "key74");
     abi::strcpy(m->globals[3].name, "key89");
 
-    IRSymbols symbols;
-    index_symbols(&symbols, m);
+    types::IRSymbolIndex symbols;
+    ir_index_symbols(&symbols, m);
     /* These names start at the last slot of a 16-entry table. */
     assert(symbols.mask == 15 && symbol_entry(&symbols, "key9") == &symbols.entries[15]);
-    const IRSymbol *both = symbol_entry(&symbols, "key12");
+    const types::IRSymbol *both = symbol_entry(&symbols, "key12");
     assert(both == &symbols.entries[0] && both->function == 2 && both->object == 1);
     assert(symbol_entry(&symbols, "key9")->function == 1);
     assert(symbol_entry(&symbols, "key38")->function == 4);
     assert(symbol_entry(&symbols, "key74")->object == 2);
     assert(symbol_entry(&symbols, "key89")->object == 4);
-    const IRSymbol *missing = symbol_entry(&symbols, "key100");
+    const types::IRSymbol *missing = symbol_entry(&symbols, "key100");
     assert(missing == &symbols.entries[4] && !missing->function && !missing->object);
     abi::host_resize(symbols.entries, 0);
     abi::host_resize(m, 0);
