@@ -39,7 +39,7 @@ typedef struct {
 typedef struct {
     unsigned first, last, next;
     unsigned across_call, uses;
-    int branch_only;
+    int elided;
 } LiveInterval;
 
 typedef struct {
@@ -150,7 +150,7 @@ static void plan_compare_branches(const types::Function *f, LiveInterval *interv
         branches[b].first = first;
         branches[b].false_condition = 1 + compare_condition(&f->op[first], invert);
         for (unsigned i = first; i < end; ++i)
-            intervals[f->op[i].result].branch_only = 1;
+            intervals[f->op[i].result].elided = 1;
     }
 }
 
@@ -306,7 +306,7 @@ static int measure_intervals(const types::Function *f, LiveInterval *intervals, 
         intervals[id].first = intervals[id].last = point;
         intervals[id].across_call = 0;
         intervals[id].uses = 0;
-        intervals[id].branch_only = 0;
+        intervals[id].elided = 0;
         /* Function arguments are set in the prologue, which a jump to entry skips. */
         if (def->block >= 0)
             blocks[block].def[id / 64] |= 1ULL << (id % 64);
@@ -379,6 +379,37 @@ static int measure_intervals(const types::Function *f, LiveInterval *intervals, 
         }
     }
     return call_results;
+}
+
+static void plan_multiply_adds(const types::Function *f, LiveInterval *intervals, unsigned char *addends,
+                               int normalize_i32)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned i = block->first + 1; i < block->end; ++i) {
+            const types::Operation *mul = &f->op[i - 1], *add = &f->op[i];
+            if (mul->kind != types::BINARY || add->kind != types::BINARY || mul->type != add->type ||
+                mul->name[0] != 'm' || add->name[0] != 'a' || intervals[mul->result].uses != 1)
+                continue;
+            int word = mul->type == types::I32;
+            if ((word && !normalize_i32) || abi::strcmp(mul->name, word ? "mul.wrap.i32" : "mul.wrap.i64") ||
+                abi::strcmp(add->name, word ? "add.wrap.i32" : "add.wrap.i64"))
+                continue;
+            unsigned addend;
+            if (is_definition(f, &add->args[0], mul->result))
+                addend = 1;
+            else if (is_definition(f, &add->args[1], mul->result))
+                addend = 0;
+            else
+                continue;
+            addends[i - 1] = (unsigned char)(addend + 1);
+            intervals[mul->result].elided = 1;
+            /* The fused instruction reads both multiplicands at the add's use position. */
+            for (unsigned a = 0; a < 2; ++a)
+                if (mul->args[a].name[0])
+                    extend_interval(&intervals[abi::ir_value(f, mul->args[a].name)], 4 * i + 1);
+        }
+    }
 }
 
 /* A contiguous interval can include blocks where a parameter's old value is
@@ -459,7 +490,8 @@ static void coalesce_call_results(const types::Function *f, const LiveBlock *blo
 }
 
 static unsigned allocate_registers(const types::Function *f, const types::Target *t,
-                                   ValueLocation *locations, types::uint64_t *preserved, CompareBranch *branches)
+                                   ValueLocation *locations, types::uint64_t *preserved, CompareBranch *branches,
+                                   unsigned char *addends)
 {
     const types::TargetRegisters *registers = &t->registers;
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
@@ -472,9 +504,11 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
     int call_results = measure_intervals(f, intervals, blocks);
     if (branches)
         plan_compare_branches(f, intervals, branches);
+    if (addends)
+        plan_multiply_adds(f, intervals, addends, t->normalize_i32);
     for (unsigned id = f->definitions; id; --id) {
         LiveInterval *interval = &intervals[id - 1];
-        if (interval->branch_only || stack_object(f, id - 1))
+        if (interval->elided || stack_object(f, id - 1))
             continue;
         interval->next = starts[interval->first];
         starts[interval->first] = id;
@@ -499,7 +533,7 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
         unsigned reg = locations[id].reg;
         if (reg)
             *preserved |= registers->preserved & (1ULL << reg);
-        else if (!intervals[id].branch_only)
+        else if (!intervals[id].elided)
             locations[id].slot = slots++;
     }
     abi::host_resize(starts, 0);
@@ -569,9 +603,9 @@ static unsigned align_up(unsigned offset, unsigned alignment)
 
 impl Emitter {
     void emit_rule(const types::Rule *rule, source::Location loc,
-                   types::int64_t a, types::int64_t b, types::int64_t c)
+                   types::int64_t a, types::int64_t b, types::int64_t c, types::int64_t d)
     {
-        types::int64_t operands[types::MAX_OPERANDS] = {a, b, c};
+        types::int64_t operands[types::MAX_OPERANDS] = {a, b, c, d};
         unsigned size = abi::target_bytes(self->target, rule);
         if (self->code->size > types::MAX_CODE - size)
             abi::fail(loc, "machine code exceeds size limit", nullptr);
@@ -581,7 +615,7 @@ impl Emitter {
 
     void emit(const char *name, source::Location loc, types::int64_t a, types::int64_t b)
     {
-        self->emit_rule(required(self->target, name, loc), loc, a, b, 0);
+        self->emit_rule(required(self->target, name, loc), loc, a, b, 0, 0);
     }
 
     void relative_operands(const types::Rule *rule, types::size_t from, types::size_t to,
@@ -658,12 +692,12 @@ impl Emitter {
             ++lane;
         }
         unsigned seed = rules[invert ? types::MOVE_WIDE_ONES : types::MOVE_WIDE_ZERO] - 1;
-        self->emit_rule(&t->rules[seed], loc, reg, bits & 65535, lane);
+        self->emit_rule(&t->rules[seed], loc, reg, bits & 65535, lane, 0);
         const types::Rule *insert = &t->rules[rules[types::MOVE_WIDE_INSERT] - 1];
         for (bits >>= 16, ++lane; bits; bits >>= 16, ++lane) {
             unsigned chunk = (unsigned)(bits & 65535);
             if (chunk)
-                self->emit_rule(insert, loc, reg, invert ? 65535 ^ chunk : chunk, lane);
+                self->emit_rule(insert, loc, reg, invert ? 65535 ^ chunk : chunk, lane, 0);
         }
     }
 
@@ -673,7 +707,7 @@ impl Emitter {
         const types::Rule *initial = required(self->target, seed, loc);
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
-            self->emit_rule(initial, loc, reg, integer, 0);
+            self->emit_rule(initial, loc, reg, integer, 0, 0);
         } else if (self->move_wide) {
             self->literal_wide(loc, reg, (types::uint64_t)integer);
         } else {
@@ -681,7 +715,7 @@ impl Emitter {
             unsigned shift = 56;
             while (shift && !(bytes >> shift))
                 shift -= 8;
-            self->emit_rule(initial, loc, reg, (types::int64_t)(bytes >> shift), 0);
+            self->emit_rule(initial, loc, reg, (types::int64_t)(bytes >> shift), 0, 0);
             while (shift) {
                 unsigned byte;
                 shift -= 8;
@@ -875,9 +909,26 @@ impl Emitter {
             }
             result = left = a;
         }
-        self->emit_rule(rule, op->loc, result, left, right);
+        self->emit_rule(rule, op->loc, result, left, right, 0);
         self->canonical_i32(op->loc, result, op->type);
         self->write_location(op->loc, op->result, result);
+    }
+
+    void multiply_add(const types::Operation *mul, const types::Operation *add, unsigned addend)
+    {
+        const types::Target *t = self->target;
+        unsigned scratch = t->scratch[0];
+        unsigned result = self->assigned_register(add->result, scratch);
+        int word = add->type == types::I32;
+        unsigned rule = word ? t->optimization.multiply_add_i32 : t->optimization.multiply_add_i64;
+        if (result != scratch && word && t->normalize_i32 && !self->encodes("trunc.i32", add->loc, result, 0, 0))
+            result = scratch;
+        unsigned left = self->value_register(&mul->args[0], scratch, 1);
+        unsigned right = self->value_register(&mul->args[1], t->scratch[1], 1);
+        unsigned extra = self->value_register(&add->args[addend], t->scratch[2], 1);
+        self->emit_rule(&t->rules[rule - 1], add->loc, result, left, right, extra);
+        self->canonical_i32(add->loc, result, add->type);
+        self->write_location(add->loc, add->result, result);
     }
 
 }
@@ -1013,7 +1064,7 @@ impl Emitter {
             int byte = b.alignment < 8 || b.size - i < 8;
             const char *rule = byte ? "mem.load.off.i8u" : "mem.load.off.i64";
             if (self->encodes(rule, loc, val, src, i)) {
-                self->emit_rule(required(self->target, rule, loc), loc, val, src, i);
+                self->emit_rule(required(self->target, rule, loc), loc, val, src, i, 0);
             } else {
                 self->literal(loc, address, i);
                 self->emit("mem.addr.dynamic", loc, address, src);
@@ -1106,10 +1157,10 @@ impl Emitter {
         self->emit("mem.load.i64", op->loc, address, address);
         types::int64_t args[types::MAX_OPERANDS] = {address, address, offset};
         if (offset && add_immediate && abi::target_fits(target, add_immediate, args)) {
-            self->emit_rule(add_immediate, op->loc, address, address, offset);
+            self->emit_rule(add_immediate, op->loc, address, address, offset, 0);
         } else if (offset) {
             self->literal(op->loc, value, offset);
-            self->emit_rule(required(target, "add.wrap.i64.reg", op->loc), op->loc, address, address, value);
+            self->emit_rule(required(target, "add.wrap.i64.reg", op->loc), op->loc, address, address, value, 0);
         }
         self->emit("mem.load.i64", op->loc, value, address);
         self->emit("const.more", op->loc, value, 1);
@@ -1232,11 +1283,11 @@ impl Emitter {
             }
             return;
         }
-        self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, value, address, width - 1);
+        self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, value, address, width - 1, 0);
         for (i = width - 1; i != 0; --i) {
             self->emit("shift8", loc, value, 0);
-            self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, byte, address, i - 1);
-            self->emit_rule(required(t, "or.i64.reg", loc), loc, value, value, byte);
+            self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, byte, address, i - 1, 0);
+            self->emit_rule(required(t, "or.i64.reg", loc), loc, value, value, byte, 0);
         }
         if (width == 4) {
             self->emit("trunc.i32", loc, value, 0);
@@ -1281,7 +1332,7 @@ impl Emitter {
             address = a;
             value = store ? b : a;
         }
-        self->emit_rule(rule, op->loc, value, address, 0);
+        self->emit_rule(rule, op->loc, value, address, 0, 0);
         if (!store)
             self->write_location(op->loc, op->result, value);
     }
@@ -1313,7 +1364,7 @@ impl Emitter {
             left = a;
             right = b;
         }
-        self->emit_rule(rule, op->loc, left, right, 0);
+        self->emit_rule(rule, op->loc, left, right, 0, 0);
     }
 
     unsigned location_id(unsigned id) const
@@ -1429,12 +1480,12 @@ impl Emitter {
                                                 : skip_rule;
             unsigned target = (unsigned)abi::ir_block(f, op->edges[1 - adjacent].label);
             *direct = (ConditionalJump){rule, op->loc, self->code->size, target, reg, register_input};
-            self->emit_rule(rule, op->loc, reg, 0, 0);
+            self->emit_rule(rule, op->loc, reg, 0, 0, 0);
             self->edge(&op->edges[adjacent], op->loc, fallthrough);
             return 1;
         }
         types::size_t skip = self->code->size;
-        self->emit_rule(skip_rule, op->loc, reg, 0, 0);
+        self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
         self->edge(&op->edges[first], op->loc, f->blocks);
         self->patch_rule(skip_rule, op->loc, skip, self->code->size, reg, register_input);
         self->edge(&op->edges[1 - first], op->loc, fallthrough);
@@ -1559,14 +1610,14 @@ impl Emitter {
                 initial = t->registers.args[abi::ir_value(self->function, sum.initial->name)];
             else
                 self->literal_using(loc, initial, sum.initial->integer, "sum.seed", "sum.seed.shift", "sum.seed.more");
-            self->emit_rule(add, loc, total, total, initial);
+            self->emit_rule(add, loc, total, total, initial, 0);
         }
 
         types::size_t no_tail = self->code->size;
         self->emit("sum.none", loc, counter, 0);
         loop = self->code->size;
         self->emit("sum.tail_load", loc, t->result, cursor);
-        self->emit_rule(add, loc, total, total, t->result);
+        self->emit_rule(add, loc, total, total, t->result, 0);
         self->emit("sum.decrement", loc, counter, 0);
         back = self->code->size;
         self->emit("sum.more", loc, counter, 0);
@@ -1591,6 +1642,7 @@ impl Emitter {
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
         unsigned jump_count = 0;
         CompareBranch *branches = nullptr;
+        unsigned char *addends = nullptr;
         f->offset = self->code->size;
         if (m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
             VectorSum sum;
@@ -1604,7 +1656,11 @@ impl Emitter {
                 branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);
                 abi::memset(branches, 0, f->blocks * sizeof *branches);
             }
-            slots = allocate_registers(f, t, self->locations, &self->preserved, branches);
+            if (t->optimization.multiply_add_i32) {
+                addends = abi::host_resize(nullptr, f->operations * sizeof *addends);
+                abi::memset(addends, 0, f->operations * sizeof *addends);
+            }
+            slots = allocate_registers(f, t, self->locations, &self->preserved, branches, addends);
         }
 
         for (i = 0; i < f->operations; ++i) {
@@ -1697,7 +1753,12 @@ impl Emitter {
                 case types::BINARY:
                 case types::PTRADD:
                 case types::PTRDIFF:
-                    self->binary(op);
+                    if (addends && addends[i]) {
+                        self->multiply_add(op, &f->op[i + 1], addends[i] - 1);
+                        ++i;
+                    } else {
+                        self->binary(op);
+                    }
                     break;
                 case types::CALL:
                 case types::ICALL:
@@ -1788,6 +1849,7 @@ impl Emitter {
         self->locations = nullptr;
         abi::host_resize(self->objects, 0);
         abi::host_resize(branches, 0);
+        abi::host_resize(addends, 0);
         return fits;
     }
 }
@@ -1828,19 +1890,19 @@ extern "C" void code_rv64_virt_start(types::Code *code, const types::Target *tar
     e.target = target;
     /* FIX_OBJECT in forward() emits addr.high/addr.low into scratch[0]. */
     e.forward(loc, stack, types::FIX_OBJECT);
-    e.emit_rule(add, loc, target->stack, address, 0);
+    e.emit_rule(add, loc, target->stack, address, 0, 0);
     e.forward(loc, bss_start, types::FIX_OBJECT);
-    e.emit_rule(add, loc, cursor, address, 0);
+    e.emit_rule(add, loc, cursor, address, 0, 0);
     e.forward(loc, bss_end, types::FIX_OBJECT);
 
     /* Test before storing so an empty BSS writes nothing. Byte stores handle
        a BSS whose size is not a multiple of an RV64 word. */
     loop = code->size;
-    e.emit_rule(sub, loc, remaining, address, cursor);
+    e.emit_rule(sub, loc, remaining, address, cursor, 0);
     done = code->size;
     e.emit("branch.zero", loc, remaining, 0);
     e.emit("mem.store.i8", loc, 0, cursor);
-    e.emit_rule(add, loc, cursor, cursor, 1);
+    e.emit_rule(add, loc, cursor, cursor, 1, 0);
     e.emit("jump", loc, (types::int64_t)loop - (types::int64_t)code->size, 0);
     e.patch("branch.zero", loc, done, code->size, remaining, 1);
     e.forward(loc, boot, types::FIX_CALL);
@@ -1883,7 +1945,7 @@ extern "C" void code_bind_main(types::Code *code, const types::Target *target, c
             types::size_t jump = code->size;
             const types::Rule *long_jump = abi::target_rule(target, "jump.long");
             if (long_jump && !e.encodes("jump", loc, (types::int64_t)main->offset - (types::int64_t)jump, 0, 0)) {
-                e.emit_rule(long_jump, loc, 0, 0, 0);
+                e.emit_rule(long_jump, loc, 0, 0, 0, 0);
                 e.patch_split(long_jump, loc, jump, main->offset);
             } else {
                 e.emit("jump", loc, 0, 0);

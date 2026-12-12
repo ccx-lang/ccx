@@ -120,7 +120,7 @@ grep -Fxq 'reused 0' "$tmp/legacy.stats"
 mkdir "$tmp/expanded"
 cp targets/libsystem.imports "$tmp/expanded/"
 sed '/^rule add\.wrap\.i64\.imm /d' targets/aarch64-linux-lp64.target > "$tmp/expanded/aarch64-linux-lp64.target"
-awk '
+sed '/^opt\.multiply\.add /,/^}$/d' "targets/$target.target" | awk '
     /^rule import\.stub / {
         for (i = 0; i < 12; ++i)
             print "insn pad.wide." i " 0xd503201f () { }"
@@ -129,7 +129,7 @@ awk '
     /^abi\.leaf\.registers / { print "rule add.wrap.i64.imm addi.wide ($0, $1, $2);" }
     /^abi\.direct\.instructions / { sub(/ addi /, " addi.wide ") }
     { print }
-' "targets/$target.target" > "$tmp/expanded/$target.target"
+' > "$tmp/expanded/$target.target"
 cat > "$tmp/direct.ir" <<'SOURCE'
 ir 1
 target aarch64-macos-lp64

@@ -1,0 +1,84 @@
+ir 1
+target aarch64-macos-lp64
+
+func @multiply_add_long(%left: i64, %right: i64, %bias: i64) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  %sum = add.wrap.i64 %product, %bias
+  ret %sum
+}
+
+func @multiply_add_word(%left: i32, %right: i32, %bias: i32) -> i32 {
+entry:
+  %product = mul.wrap.i32 %left, %right
+  %sum = add.wrap.i32 %bias, %product
+  ret %sum
+}
+
+func @multiply_add_word_sign(%left: i32, %right: i32, %bias: i32) -> i32 {
+entry:
+  %product = mul.wrap.i32 %left, %right
+  %sum = add.wrap.i32 %product, %bias
+  %negative = cmp lt.s i32 %sum, 0
+  cbr i32 %negative, yes, no
+yes:
+  ret -1
+no:
+  ret 1
+}
+
+func @multiply_add_immediate(%left: i64, %right: i64) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  %sum = add.wrap.i64 %product, -7046029288634856825
+  ret %sum
+}
+
+func @multiply_add_spilled(%out: ptr, %left: i64, %right: i64, %bias: i64) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  %sum = add.wrap.i64 %product, %bias
+  store volatile i64 %out, %sum, align 8
+  ret %sum
+}
+
+func @shared_product(%out: ptr, %left: i64, %right: i64, %bias: i64) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  %sum = add.wrap.i64 %product, %bias
+  store volatile i64 %out, %product, align 8
+  ret %sum
+}
+
+func @separated_product(%out: ptr, %left: i64, %right: i64, %bias: i64) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  store volatile i64 %out, %bias, align 8
+  %sum = add.wrap.i64 %product, %bias
+  ret %sum
+}
+
+func @edge_product(%left: i64, %right: i64, %bias: i64, %use_sum: i32) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  %sum = add.wrap.i64 %product, %bias
+  cbr i32 %use_sum, join(%sum), join(%product)
+join(%selected: i64):
+  ret %selected
+}
+
+func @multiply_add_far(%out: ptr, %left: i64, %right: i64, %bias: i64, %flag: i32) -> i64 {
+entry:
+  %product = mul.wrap.i64 %left, %right
+  %sum = add.wrap.i64 %product, %bias
+  cbr i32 %flag, near, far
+near:
+  store volatile i64 %out, -7046029288634856825, align 8
+  store volatile i64 %out, -7046029288634856824, align 8
+  store volatile i64 %out, -7046029288634856823, align 8
+  store volatile i64 %out, -7046029288634856822, align 8
+  store volatile i64 %out, %sum, align 8
+  ret %sum
+far:
+  ret -7
+}

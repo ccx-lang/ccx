@@ -303,6 +303,44 @@ void rejects_wide_immediate_rule_with_short_lane(void)
             "insn movk.wide 0xf2800000 (u 5 0, u 16 0, u 1 0) { 0 5 0 0; 5 16 1 0; 21 1 2 0; }", 0, 0);
 }
 
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_integer_multiply_add(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    const types::Rule *word = abi::target_rule(&target, "madd.i32");
+    const types::Rule *long_word = abi::target_rule(&target, "madd.i64");
+    assert(word && word == &target.rules[target.optimization.multiply_add_i32 - 1]);
+    assert(long_word && long_word == &target.rules[target.optimization.multiply_add_i64 - 1]);
+    types::int64_t fields[types::MAX_OPERANDS] = {0, 1, 2, 3};
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, 31};
+    assert(abi::target_word(&target, word, fields, here) == 0x1b020c20);
+    assert(abi::target_word(&target, long_word, fields, here) == 0x9b020c20);
+    assert(abi::target_word(&target, word, upper, here) == 0x1b1f7fff);
+    assert(abi::target_word(&target, long_word, upper, here) == 0x9b1f7fff);
+}
+
+#test[exit=1, stderr="integer multiply-add requires exactly its own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_integer_multiply_add_rules(void)
+{
+    rejects(arm_macos, "rule madd.i64 madd ($0, $1, $2, $3);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid integer multiply-add rule: madd.i32"]
+#mutate[module target_module, comparison, unary]
+void rejects_unknown_word_multiply_add_rule(void)
+{
+    rejects(arm_macos, "rule madd.i32", "rule madd.unexpected", 0, 0);
+}
+
+#test[exit=1, stderr="invalid integer multiply-add rule: madd.i64"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_long_multiply_add_rule_missing_addend(void)
+{
+    rejects(arm_macos, "madd ($0, $1, $2, $3)", "madd ($0, $1, $2, 0)", 0, 0);
+}
+
 #test[exit=1]
 #mutate[abi::target_word, constant]
 void rejects_two_instruction_word(void)

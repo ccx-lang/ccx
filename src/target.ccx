@@ -254,12 +254,8 @@ static void parse_compare_branch(types::Target *t, types::Parser *p)
     }
 }
 
-static void parse_move_wide(types::Target *t, types::Parser *p)
+static unsigned parse_optimization_rules(types::Target *t, types::Parser *p)
 {
-    static const char *const names[types::MOVE_WIDE_RULES] = {
-        "const.wide.zero", "const.wide.ones", "const.wide.insert"
-    };
-    source::Location loc = p->loc;
     unsigned first = t->rule_count;
     abi::expect(p, "{");
     while (abi::take(p, "insn"))
@@ -267,17 +263,50 @@ static void parse_move_wide(types::Target *t, types::Parser *p)
     while (abi::take(p, "rule"))
         parse_rule(t, p);
     abi::expect(p, "}");
+    return first;
+}
+
+static int single_word_rule(const types::Target *t, const types::Rule *rule, unsigned first,
+                            unsigned inputs, const types::int64_t *upper)
+{
+    return rule && rule >= &t->rules[first] && rule->count == 1 && rule_inputs(t, rule) == inputs &&
+           abi::target_bytes(t, rule) == 4 && abi::target_fits(t, rule, upper);
+}
+
+static void parse_move_wide(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::MOVE_WIDE_RULES] = {
+        "const.wide.zero", "const.wide.ones", "const.wide.insert"
+    };
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
     if (t->rule_count != first + types::MOVE_WIDE_RULES)
         abi::fail(loc, "wide immediates require exactly their own rules", t->name);
     /* Odd upper endpoints establish the ranges and exclude alignment constraints. */
     types::int64_t upper[types::MAX_OPERANDS] = {31, 65535, 3};
     for (unsigned i = 0; i < types::MOVE_WIDE_RULES; ++i) {
         const types::Rule *rule = abi::target_rule(t, names[i]);
-        if (!rule || rule < &t->rules[first] || rule->count != 1 || rule_inputs(t, rule) != 7 ||
-            abi::target_bytes(t, rule) != 4 || !abi::target_fits(t, rule, upper))
+        if (!single_word_rule(t, rule, first, 7, upper))
             abi::fail(loc, "invalid wide immediate rule", names[i]);
         t->optimization.move_wide[i] = (types::uint16_t)(rule - t->rules + 1);
     }
+}
+
+static void parse_multiply_add(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rule_count != first + 2)
+        abi::fail(loc, "integer multiply-add requires exactly its own rules", t->name);
+    const types::Rule *word = abi::target_rule(t, "madd.i32");
+    const types::Rule *long_word = abi::target_rule(t, "madd.i64");
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, 31};
+    if (!single_word_rule(t, word, first, 15, upper))
+        abi::fail(loc, "invalid integer multiply-add rule", "madd.i32");
+    if (!single_word_rule(t, long_word, first, 15, upper))
+        abi::fail(loc, "invalid integer multiply-add rule", "madd.i64");
+    t->optimization.multiply_add_i32 = (types::uint16_t)(word - t->rules + 1);
+    t->optimization.multiply_add_i64 = (types::uint16_t)(long_word - t->rules + 1);
 }
 
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
@@ -327,6 +356,8 @@ static void parse_register_allocation(types::Target *t, types::Parser *p, types:
         parse_compare_branch(t, p);
     if (abi::take(p, "opt.move.wide"))
         parse_move_wide(t, p);
+    if (abi::take(p, "opt.multiply.add"))
+        parse_multiply_add(t, p);
     if (p->token_start != optimization) {
         types::Digest digest;
         abi::digest_init(&digest);
