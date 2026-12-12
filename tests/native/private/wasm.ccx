@@ -1,4 +1,39 @@
 module ccx.wasm;
+
+#test
+#mutate[function_body, arithmetic]
+#mutate[operation, arithmetic]
+void dispatches_one_block_with_a_backedge(void)
+{
+    const unsigned char expected[] = {
+        0x02, 0x01, 0x7f, 0x02, 0x7f, /* Slot, frame and selector locals. */
+        0x23, 0x00, 0x41, 0x80, 0x04, 0x49, 0x04, 0x40, 0x00, 0x0b,
+        0x23, 0x00, 0x41, 0x80, 0x02, 0x6b, 0x21, 0x01,
+        0x20, 0x01, 0x24, 0x00, 0x20, 0x01, 0x41, 0x00, 0x6a, 0x21, 0x00,
+        0x02, 0x40, 0x03, 0x40, 0x02, 0x40,
+        0x20, 0x02, 0x0e, 0x01, 0x00, 0x02, /* Case 0 or default outside the loop. */
+        0x0b, 0x41, 0x00, 0x21, 0x02, 0x0c, 0x00,
+        0x0b, 0x0b, 0x00, 0x0b
+    };
+    source::Location loc = {0};
+    types::Function f = {0};
+    types::Block *entry = abi::ir_append_block(&f, loc);
+    types::Operation *slot = abi::ir_append(&f, loc, types::ALLOC);
+    slot->result = abi::ir_define(&f, loc, "slot", types::PTR, 0, 0);
+    slot->size = slot->alignment = 8;
+    types::Operation *branch = abi::ir_append(&f, loc, types::BR);
+    abi::strcpy(entry->name, "entry");
+    abi::strcpy(branch->edges[0].label, "entry");
+    entry->end = 2;
+    WasmBytes bytes = {0};
+    WasmModule wasm = {0};
+    wasm.stack_floor = 256;
+    function_body(&bytes, &wasm, &f);
+    assert(bytes.size == sizeof expected && !abi::memcmp(bytes.data, expected, bytes.size));
+    abi::host_resize(bytes.data, 0);
+    abi::ir_free_function(&f);
+}
+
 #test
 #mutate[comparison, arithmetic, comparison, branch]
 void emits_only_supported_integer_comparisons(void)

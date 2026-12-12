@@ -264,8 +264,9 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
 # Growth and the output limit have their existing survivors. The object copy
 # mutant underallocates the text buffer but survives with these allocator sizes.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
-expect_rows '^Baseline: 30 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 98% \(173 killed, 3 survived, 0 uncovered, 0 errors\)$' \
+expect_rows '^Baseline: 31 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 98% \(179 killed, 3 survived, 0 uncovered, 0 errors\)$' \
+    'ccx\.wasm::operation add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::dispatches_one_block_with_a_backedge' \
     'ccx\.wasm::frame_size .* by ccx\.wasm::lays_out_a_frame_that_fits_exactly' \
     'ccx\.wasm::same_function_type .* by ccx\.wasm::checks_each_part_of_a_linked_function_type' \
     'ccx\.wasm::resolve_exports .* by ccx\.wasm::resolves_public_and_private_exports_without_touching_extra_slots'

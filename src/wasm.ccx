@@ -6,8 +6,9 @@ import ccx.abi as abi;
 
 enum {
     WASM_I32 = 0x7f, WASM_I64 = 0x7e, WASM_EMPTY = 0x40,
-    WASM_UNREACHABLE = 0x00, WASM_LOOP = 0x03, WASM_IF = 0x04, WASM_ELSE = 0x05, WASM_END = 0x0b,
-    WASM_BR = 0x0c, WASM_RETURN = 0x0f, WASM_CALL = 0x10, LOCAL_GET = 0x20, LOCAL_SET = 0x21,
+    WASM_UNREACHABLE = 0x00, WASM_BLOCK = 0x02, WASM_LOOP = 0x03, WASM_IF = 0x04, WASM_ELSE = 0x05,
+    WASM_END = 0x0b, WASM_BR = 0x0c, WASM_BR_TABLE = 0x0e, WASM_RETURN = 0x0f, WASM_CALL = 0x10,
+    LOCAL_GET = 0x20, LOCAL_SET = 0x21,
     GLOBAL_GET = 0x23, GLOBAL_SET = 0x24,
     I32_LOAD = 0x28, I64_LOAD = 0x29, I32_LOAD8_S = 0x2c, I32_LOAD16_S = 0x2e,
     I32_STORE = 0x36, I64_STORE = 0x37, I32_STORE8 = 0x3a, I32_STORE16 = 0x3b,
@@ -193,7 +194,7 @@ static void cast(WasmBytes *body, const WasmModule *wasm, const types::Function 
     }
 }
 
-static void edge(WasmBytes *body, const types::Function *f, const types::Edge *edge)
+static void edge(WasmBytes *body, const types::Function *f, const types::Edge *edge, unsigned selector)
 {
     unsigned destination = (unsigned)abi::ir_block(f, edge->label), i;
     unsigned base = f->block[destination].param_base;
@@ -203,7 +204,7 @@ static void edge(WasmBytes *body, const types::Function *f, const types::Edge *e
     while (i)
         body->instruction(LOCAL_SET, base + --i);
     body->constant(types::I32, destination);
-    body->instruction(LOCAL_SET, f->definitions);
+    body->instruction(LOCAL_SET, selector);
 }
 
 static void call(WasmBytes *body, const WasmModule *wasm, const types::Function *f, const types::Operation *op)
@@ -254,9 +255,9 @@ static void memory_access(WasmBytes *body, const types::Function *f, const types
 }
 
 static void operation(WasmBytes *body, const WasmModule *wasm, const types::Function *f,
-                      const types::Operation *op, unsigned frame)
+                      const types::Operation *op, unsigned frame, unsigned loop_depth)
 {
-    unsigned opcode;
+    unsigned opcode, selector = f->definitions + (frame != 0);
     switch (op->kind) {
     case types::BINARY:
     case types::COMPARE:
@@ -305,19 +306,19 @@ static void operation(WasmBytes *body, const WasmModule *wasm, const types::Func
             body->byte(I32_EQZ);
         }
         body->block(WASM_IF);
-        edge(body, f, &op->edges[0]);
+        edge(body, f, &op->edges[0], selector);
         body->byte(WASM_ELSE);
-        edge(body, f, &op->edges[1]);
+        edge(body, f, &op->edges[1], selector);
         body->byte(WASM_END);
-        body->instruction(WASM_BR, 1);
+        body->instruction(WASM_BR, loop_depth);
         return;
     case types::BR:
-        edge(body, f, &op->edges[0]);
-        body->instruction(WASM_BR, 1);
+        edge(body, f, &op->edges[0], selector);
+        body->instruction(WASM_BR, loop_depth);
         return;
     case types::RET:
         if (frame) {
-            body->instruction(LOCAL_GET, f->definitions + 1);
+            body->instruction(LOCAL_GET, f->definitions);
             body->constant(types::I32, frame);
             body->byte(I32_ADD);
             body->instruction(GLOBAL_SET, 0);
@@ -381,7 +382,7 @@ static unsigned frame_size(const WasmModule *wasm, const types::Function *f, uns
 static void enter_frame(WasmBytes *body, const WasmModule *wasm, const types::Function *f,
                         unsigned frame, const unsigned *slots)
 {
-    unsigned base = f->definitions + 1, i;
+    unsigned base = f->definitions, i;
     /* Check before subtracting so an exhausted stack cannot wrap into data. */
     body->instruction(GLOBAL_GET, 0);
     body->constant(types::I32, wasm->stack_floor + frame);
@@ -408,17 +409,18 @@ static void function_body(WasmBytes *body, const WasmModule *wasm, const types::
 {
     unsigned i, b, slots[types::MAX_IR_OPS];
     unsigned frame = frame_size(wasm, f, slots);
+    types::Kind first_end = f->op[f->block[0].end - 1].kind;
+    int dispatch = f->blocks > 1 || first_end == types::BR || first_end == types::CBR;
+    unsigned control_locals = (frame != 0) + dispatch;
     if (f->block[0].argc)
         unsupported(wasm, f, f->block[0].loc, "entry block parameters");
-    body->uleb(f->definitions - f->argc + 1 + (frame != 0));
+    body->uleb(f->definitions - f->argc + (control_locals != 0));
     for (i = f->argc; i < f->definitions; ++i) {
         body->uleb(1);
         body->byte(value_type(f->def[i].type));
     }
-    body->uleb(1);
-    body->byte(WASM_I32);
-    if (frame) {
-        body->uleb(1);
+    if (control_locals) {
+        body->uleb(control_locals);
         body->byte(WASM_I32);
     }
     for (i = 0; i < f->argc; ++i) {
@@ -433,21 +435,29 @@ static void function_body(WasmBytes *body, const WasmModule *wasm, const types::
     if (frame)
         enter_frame(body, wasm, f, frame, slots);
 
-    /* The zero-initialized extra local selects a CFG block. Each arm either
-       returns or sets the next index and branches to the enclosing loop. */
-    body->block(WASM_LOOP);
-    for (b = 0; b < f->blocks; ++b) {
-        body->instruction(LOCAL_GET, f->definitions);
-        body->constant(types::I32, b);
-        body->byte(I32_EQ);
-        body->block(WASM_IF);
-        for (i = f->block[b].first; i < f->block[b].end; ++i)
-            operation(body, wasm, f, &f->op[i], frame);
-        body->byte(WASM_END);
+    if (dispatch) {
+        /* Case zero is innermost. An invalid index skips the loop and traps. */
+        body->block(WASM_BLOCK);
+        body->block(WASM_LOOP);
+        for (b = 0; b < f->blocks; ++b)
+            body->block(WASM_BLOCK);
+        body->instruction(LOCAL_GET, f->definitions + (frame != 0));
+        body->instruction(WASM_BR_TABLE, f->blocks);
+        for (b = 0; b < f->blocks; ++b)
+            body->uleb(b);
+        body->uleb(f->blocks + 1);
     }
-    body->byte(WASM_UNREACHABLE);
-    body->byte(WASM_END);
-    body->byte(WASM_UNREACHABLE);
+    for (b = 0; b < f->blocks; ++b) {
+        if (dispatch)
+            body->byte(WASM_END);
+        for (i = f->block[b].first; i < f->block[b].end; ++i)
+            operation(body, wasm, f, &f->op[i], frame, f->blocks - 1 - b);
+    }
+    if (dispatch) {
+        body->byte(WASM_END);
+        body->byte(WASM_END);
+        body->byte(WASM_UNREACHABLE);
+    }
     body->byte(WASM_END);
 }
 

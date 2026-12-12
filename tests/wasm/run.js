@@ -63,6 +63,23 @@ assert.equal(flow.wide_condition(0n), 0);
 assert.equal(flow.wide_condition(-1n), 42);
 assert.throws(() => flow.trap(), WebAssembly.RuntimeError);
 
+const dispatch = exportsOf("dispatch", ["dispatch", "repeat", "iterations"], [1, 3, 5, 7, 10]);
+const expectedTable = [0x0e];
+const labels = [256, ...Array.from({ length: 256 }, (_, i) => i), 257];
+for (const label of labels) {
+    if (label < 128)
+        expectedTable.push(label);
+    else
+        expectedTable.push(0x80 | (label & 0x7f), label >> 7);
+}
+assert(fs.readFileSync(`${directory}/dispatch.wasm`).includes(Buffer.from(expectedTable)));
+assert.equal(dispatch.dispatch(0, 0), 0);
+assert.equal(dispatch.dispatch(9, 0), 45);
+assert.equal(dispatch.dispatch(9, 1), 255);
+assert.equal(dispatch.iterations(), 0);
+assert.throws(() => dispatch.repeat(), WebAssembly.RuntimeError);
+assert.equal(dispatch.iterations(), 5);
+
 const moduleExports = exportsOf("module", ["answer", "alias"]);
 assert.equal(moduleExports.answer(41), 42);
 assert.equal(moduleExports.alias(-1), 0);

@@ -42,6 +42,54 @@ EOF
     tests/language/unreachable.ccx -o "$output/unreachable.wasm"
 "$ccx" --emit=exe --wasm-export=exchange=exchange --wasm-export=wide_condition=wide_condition \
     --wasm-export=trap=trap tests/wasm/flow.ir -o "$output/flow.wasm"
+{
+    cat <<'EOF'
+ir 1
+target wasm32-none
+global @count bss 4, 4;
+global @trace bss 4, 4;
+func @dispatch(%n: i32, %select: i32) -> i32 {
+entry:
+  %trace = addr @trace
+  cbr i32 %select, block2, last(%n, 0)
+finish(%total: i32):
+  ret %total
+EOF
+    awk 'BEGIN {
+        for (i = 2; i <= 254; ++i) {
+            printf "block%d:\n  store volatile i32 %%trace, %d, align 4\n", i, i
+            if (i < 254)
+                printf "  br block%d\n", i + 1
+        }
+    }'
+    cat <<'EOF'
+  %seen = load volatile i32 %trace, align 4
+  br last(1, %seen)
+last(%remaining: i32, %sum: i32):
+  %next = sub.wrap.i32 %remaining, 1
+  %value = add.wrap.i32 %sum, %remaining
+  cbr i32 %remaining, last(%next, %value), finish(%sum)
+}
+func @repeat() -> void {
+entry:
+  %address = addr @count
+  %previous = load i32 %address, align 4
+  %next = add.wrap.i32 %previous, 1
+  store i32 %address, %next, align 4
+  %remaining = sub.wrap.i32 5, %next
+  %guard = div.u.i32 42, %remaining
+  br entry
+}
+func @iterations() -> i32 {
+entry:
+  %address = addr @count
+  %value = load i32 %address, align 4
+  ret %value
+}
+EOF
+} > "$tmp/dispatch.ir"
+"$ccx" --emit=exe --wasm-export=dispatch=dispatch --wasm-export=repeat=repeat \
+    --wasm-export=iterations=iterations "$tmp/dispatch.ir" -o "$output/dispatch.wasm"
 "$ccx" build tests/wasm/module.build -o "$output/module.wasm"
 "$ccx" build tests/wasm/module.build -o "$tmp/repeated.wasm"
 cmp "$output/module.wasm" "$tmp/repeated.wasm"
@@ -289,7 +337,7 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow dispatch module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;
