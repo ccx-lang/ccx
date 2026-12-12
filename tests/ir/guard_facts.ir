@@ -1,0 +1,66 @@
+ir 1
+target aarch64-macos-lp64
+
+func @walk(%start: i64, %bound: i64, %stop: i64) -> i64 {
+entry:
+  br head(%start, 0)
+head(%i: i64, %total: i64):
+  %more = cmp lt.u i64 %i, %bound
+  cbr i32 %more, check, done
+check:
+  %inside = cmp lt.u i64 %i, %bound
+  %outside = cmp eq i32 %inside, 0
+  cbr i32 %outside, trap, body
+body:
+  %last = cmp eq i64 %i, %stop
+  cbr i32 %last, done, next
+next:
+  %sum = add.wrap.i64 %total, %i
+  %advanced = add.wrap.i64 %i, 1
+  br head(%advanced, %sum)
+trap:
+  unreachable
+done:
+  ret %total
+}
+
+func @saved(%bound: i64) -> i64 {
+entry:
+  br head(0, 0)
+head(%i: i64, %history: i32):
+  cbr i32 %history, fresh, guard
+guard:
+  %old = cmp lt.u i64 %i, %bound
+  cbr i32 %old, step, done(1)
+step:
+  %next = add.wrap.i64 %i, 1
+  br head(%next, %old)
+fresh:
+  %new = cmp lt.u i64 %i, %bound
+  cbr i32 %new, done(2), done(3)
+done(%result: i64):
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %empty = call i64 @walk(0, 0, 5)
+  %high = call i64 @walk(-1, 5, 5)
+  %normal = call i64 @walk(0, 4, 7)
+  %early = call i64 @walk(0, 4, 2)
+  %next = call i64 @saved(1)
+  %empty_ok = cmp eq i64 %empty, 0
+  %high_ok = cmp eq i64 %high, 0
+  %normal_ok = cmp eq i64 %normal, 6
+  %early_ok = cmp eq i64 %early, 1
+  %saved_ok = cmp eq i64 %next, 3
+  %first = and.i32 %empty_ok, %high_ok
+  %second = and.i32 %normal_ok, %early_ok
+  %third = and.i32 %first, %second
+  %ok = and.i32 %third, %saved_ok
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

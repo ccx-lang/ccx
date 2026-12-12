@@ -142,3 +142,18 @@ run_trap 'int main(int argc, char **argv) { int data[1] = {0}; span int view = d
 run_trap 'int main(int argc, char **argv) { heap char data[-argc]; return 1; }'
 run_trap 'int main(int argc, char **argv) { int a[1] = {0}; span int view = a; return view[argc]; }'
 run_trap 'int main(int argc, char **argv) { int a[1] = {0}; span int view = span_sub(a, argc, 1); return 0; }'
+
+for optimization in -O0 -O1; do
+    "$ccx" --target="$target" --emit=exe "$optimization" tests/language/span_guard.ccx -o "$tmp/span-guard-$optimization"
+    expect_42 "$tmp/span-guard-$optimization"
+    python3 - "$tmp/span-guard-$optimization" <<'PY'
+import signal
+import subprocess
+import sys
+
+for arguments in (["bypass"], ["different", "span"], ["oversized", "span", "subrange"]):
+    result = subprocess.run([sys.argv[1], *arguments]).returncode
+    if result not in (-signal.SIGILL, -signal.SIGTRAP):
+        raise SystemExit(f"expected a span bounds trap for {arguments}, got {result}")
+PY
+done

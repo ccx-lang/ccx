@@ -1506,6 +1506,137 @@ static unsigned position(const types::Function *f, const char *value, const char
     return (unsigned)(op - f->op);
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void proves_repeated_branches_on_loop_and_join_paths(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @keep() -> void;\nextern @unexpected() -> void;\n"
+             "func @loop(%count: i64) -> i64 {\nentry:\n  br head(0)\n"
+             "head(%i: i64):\n  %condition = cmp lt.u i64 %i, %count\n"
+             "  cbr i32 %condition, check, done\n"
+             "check:\n  call void @keep()\n  %duplicate = cmp lt.u i64 %i, %count\n"
+             "  %negative = cmp eq i32 0, %duplicate\n  cbr i32 %negative, trap, body\n"
+             "body:\n  %next = add.wrap.i64 %i, 1\n  br head(%next)\n"
+             "trap:\n  call void @unexpected()\n  unreachable\n"
+             "done:\n  ret %i\n}\n"
+             "func @join(%choose: i32, %pos: i64, %limit: i64) -> i32 {\n"
+             "entry:\n  cbr i32 %choose, left, right\n"
+             "left:\n  %left_cmp = cmp lt.u i64 %pos, %limit\n"
+             "  %same = cmp eq i32 %left_cmp, 1\n  cbr i32 %same, check, fail\n"
+             "right:\n  %right_cmp = cmp lt.u i64 %pos, %limit\n"
+             "  %flip = cmp ne i32 1, %right_cmp\n  %again = cmp eq i32 %flip, 0\n"
+             "  cbr i32 %again, check, fail\n"
+             "check:\n  call void @keep()\n  %check_cmp = cmp lt.u i64 %pos, %limit\n"
+             "  %invalid = cmp ne i32 %check_cmp, 1\n  cbr i32 %invalid, trap, done\n"
+             "trap:\n  unreachable\nfail:\n  ret 0\ndone:\n  ret 1\n}\n"
+             "func @false_path(%value: i32) -> i32 {\n"
+             "entry:\n  %guard = cmp lt.s i32 %value, 8\n"
+             "  cbr i32 %guard, positive, check\n"
+             "check:\n  %repeat = cmp lt.s i32 %value, 8\n  %not = cmp eq i32 %repeat, 0\n"
+             "  cbr i32 %not, done, trap\n"
+             "trap:\n  unreachable\npositive:\n  ret 1\ndone:\n  ret 2\n}\n"
+             "func @stacked(%a: i64, %b: i64, %c: i32, %d: i32) -> i32 {\n"
+             "entry:\n  %p = cmp eq i64 %a, %b\n  cbr i32 %p, same, fail\n"
+             "same:\n  %commuted = cmp eq i64 %b, %a\n  cbr i32 %commuted, next, fail\n"
+             "next:\n  %q = cmp lt.s i32 %c, %d\n  cbr i32 %q, check, fail\n"
+             "check:\n  %q_again = cmp lt.s i32 %c, %d\n  cbr i32 %q_again, done, fail\n"
+             "done:\n  ret 1\nfail:\n  ret 0\n}\n");
+    f = function("loop");
+    assert(count(f, types::COMPARE) == 1 && last(f, "head")->kind == types::CBR);
+    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->edges[0].label, "body"));
+    assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
+    f = function("join");
+    assert(!defined(f, "check_cmp") && !defined(f, "invalid"));
+    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->edges[0].label, "done"));
+    assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
+    f = function("false_path");
+    assert(count(f, types::COMPARE) == 1 && count(f, types::UNREACHABLE) == 0);
+    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "done"));
+    literal(&last(f, "done")->args[0], 2);
+    f = function("stacked");
+    assert(count(f, types::COMPARE) == 2 && !defined(f, "commuted") && !defined(f, "q_again"));
+    assert(last(f, "entry")->kind == types::CBR && last(f, "next")->kind == types::CBR);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void retains_mixed_paths_and_distinct_or_saved_comparisons(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @parallel(%pos: i64, %len: i64) -> i32 {\nentry:\n"
+             "  %first = cmp lt.u i64 %pos, %len\n  cbr i32 %first, check(9), check(13)\n"
+             "check(%x: i32):\n  %repeat = cmp lt.u i64 %pos, %len\n"
+             "  cbr i32 %repeat, a, b\na:\n  ret %x\nb:\n  ret 0\n}\n"
+             "func @bypass(%pos: i64, %len: i64, %skip: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %skip, check, guarded\n"
+             "guarded:\n  %first = cmp lt.u i64 %pos, %len\n  cbr i32 %first, check, fail\n"
+             "check:\n  %repeat = cmp lt.u i64 %pos, %len\n  cbr i32 %repeat, done, fail\n"
+             "done:\n  ret 1\nfail:\n  ret 0\n}\n"
+             "func @different(%pos: i64, %len: i64, %other: i64) -> i32 {\n"
+             "entry:\n  %guard = cmp lt.u i64 %pos, %len\n  cbr i32 %guard, checked, fail\n"
+             "checked:\n  %reversed = cmp lt.u i64 %len, %pos\n  cbr i32 %reversed, a, signed_check\n"
+             "signed_check:\n  %signed = cmp lt.s i64 %pos, %len\n  cbr i32 %signed, b, other_check\n"
+             "other_check:\n  %changed = cmp lt.u i64 %pos, %other\n  cbr i32 %changed, c, fail\n"
+             "a:\n  ret 1\nb:\n  ret 2\nc:\n  ret 3\nfail:\n  ret 0\n}\n"
+             "func @nonboolean(%value: i32) -> i32 {\n"
+             "entry:\n  %true = cmp ne i32 %value, 0\n  cbr i32 %true, checked, fail\n"
+             "checked:\n  %one = cmp eq i32 %value, 1\n  cbr i32 %one, done, fail\n"
+             "done:\n  ret 1\nfail:\n  ret 0\n}\n"
+             "func @saved(%start: i64, %limit: i64) -> i64 {\n"
+             "entry:\n  br head(%start, 0)\n"
+             "head(%i: i64, %history: i32):\n  cbr i32 %history, fresh, guard\n"
+             "guard:\n  %older = cmp lt.u i64 %i, %limit\n"
+             "  cbr i32 %older, step, done(1)\n"
+             "step:\n  %next = add.wrap.i64 %i, 1\n  br head(%next, %older)\n"
+             "fresh:\n  %newer = cmp lt.u i64 %i, %limit\n"
+             "  cbr i32 %newer, done(2), done(3)\n"
+             "done(%result: i64):\n  ret %result\n}\n");
+    f = function("parallel");
+    assert(last(f, "check")->kind == types::CBR);
+    literal(&last(f, "entry")->edges[0].args[0], 9);
+    literal(&last(f, "entry")->edges[1].args[0], 13);
+    assert(last(function("bypass"), "check")->kind == types::CBR);
+    f = function("different");
+    assert(last(f, "checked")->kind == types::CBR && last(f, "signed_check")->kind == types::CBR);
+    assert(last(f, "other_check")->kind == types::CBR);
+    assert(last(function("nonboolean"), "checked")->kind == types::CBR);
+    f = function("saved");
+    assert(last(f, "fresh")->kind == types::CBR);
+    named(&last(f, "step")->edges[0].args[1], "older");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void bounds_boolean_unwrapping_depth(void)
+{
+    for (unsigned wrappers = 8; wrappers <= 9; ++wrappers) {
+        types::Function *f;
+        start_text();
+        put("func @bounded(%value: i64, %limit: i64) -> i32 {\nentry:\n"
+            "  %p0 = cmp lt.u i64 %value, %limit\n  cbr i32 %p0, test, fail\ntest:\n");
+        for (unsigned i = 1; i <= wrappers; ++i) {
+            put("  %p");
+            put_number(i);
+            put(" = cmp eq i32 %p");
+            put_number(i - 1);
+            put(", 1\n");
+        }
+        put("  cbr i32 %p");
+        put_number(wrappers);
+        put(", done, fail\ndone:\n  ret 1\nfail:\n  ret 0\n}\n");
+        optimize(text);
+        f = function("bounded");
+        if (wrappers == 8) {
+            assert(!defined(f, "p8") && !abi::strcmp(last(f, "entry")->edges[0].label, "done"));
+        } else {
+            assert(defined(f, "p9") && last(f, "test")->kind == types::CBR);
+        }
+    }
+}
+
 static const types::Edge *dedicated_exit(const types::Function *f, const char *source,
                                         unsigned edge, const char *dest)
 {

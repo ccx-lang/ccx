@@ -2153,6 +2153,144 @@ static void optimize_loop_regions(types::Function *f, PassState *state)
         rewrite_exits(f, &exits, state->fast_memcpy);
 }
 
+enum { GUARD_FALSE = 1, GUARD_TRUE = 2, GUARD_UNKNOWN = GUARD_FALSE | GUARD_TRUE,
+       GUARD_BUCKETS = 2 * types::MAX_BLOCKS, GUARD_WRAPPER_LIMIT = 8 };
+
+typedef struct {
+    /* A group is identified by the one-based index of its first branch block. */
+    types::uint16_t group[types::MAX_BLOCKS], repeat_groups[types::MAX_BLOCKS];
+    unsigned char inverted[types::MAX_BLOCKS], repeated[types::MAX_BLOCKS];
+    /* Each selected edge is encoded as twice its source block plus its slot. */
+    types::uint16_t selected[types::MAX_BLOCKS];
+    unsigned repeat_count, selected_count;
+} GuardBranches;
+
+static const types::Operation *comparison_of(const types::Function *f, const types::Value *value)
+{
+    int order = f->def[abi::ir_value(f, value->name)].order;
+    if (order < 0)
+        return nullptr;
+    const types::Operation *op = &f->op[order];
+    return op->kind == types::COMPARE ? op : nullptr;
+}
+
+static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
+                                                unsigned char *inverted)
+{
+    const types::Operation *compare = comparison_of(f, value);
+    unsigned depth = 0;
+    while (depth < GUARD_WRAPPER_LIMIT && compare && compare->type == types::I32) {
+        unsigned eq = !abi::strcmp(compare->name, "eq");
+        types::uint64_t bit;
+        const types::Value *named;
+        const types::Operation *inner;
+        if (!eq && abi::strcmp(compare->name, "ne"))
+            break;
+        named = constant_operand(compare, &bit, 1);
+        if (!named || bit > 1)
+            break;
+        inner = comparison_of(f, named);
+        if (!inner)
+            break;
+        /* The comparison result is a boolean. Testing it for 0 or 1
+           only changes which edge carries the inner predicate's truth. */
+        *inverted ^= bit != eq;
+        compare = inner;
+        ++depth;
+    }
+    return compare;
+}
+
+static void group_guard_branches(const types::Function *f, GuardBranches *guards)
+{
+    ExpressionEntry expressions[GUARD_BUCKETS] = {0};
+    types::uint16_t leader[types::MAX_VALUES];
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Operation *term = &f->op[f->block[b].end - 1], *compare;
+        unsigned previous, group;
+        if (term->kind != types::CBR || !term->args[0].name[0])
+            continue;
+        compare = branch_predicate(f, &term->args[0], &guards->inverted[b]);
+        if (!compare)
+            continue;
+        previous = local_expression(f, (unsigned)(compare - f->op), 1, expressions, GUARD_BUCKETS, 2, BIN_OTHER);
+        if (previous) {
+            group = leader[previous - 1];
+            if (!guards->repeated[group - 1]) {
+                guards->repeated[group - 1] = 1;
+                guards->repeat_groups[guards->repeat_count++] = (types::uint16_t)group;
+            }
+        } else {
+            group = b + 1;
+        }
+        leader[compare->result] = guards->group[b] = (types::uint16_t)group;
+    }
+}
+
+static void guard_outcomes(const types::Function *f, const LoopGraph *graph, GuardBranches *guards, unsigned group)
+{
+    /* Any first path to an operand's defining block precedes the group's
+       tests, which all need that definition. Its state is therefore unknown,
+       including on paths that later reexecute the definition at a loop head. */
+    /* Each block can gain each truth value at most once. */
+    unsigned char possible[types::MAX_BLOCKS] = {GUARD_UNKNOWN};
+    types::uint16_t pending[2 * types::MAX_BLOCKS] = {0};
+    unsigned i, count = 1;
+    for (i = 0; i < count; ++i) {
+        unsigned b = pending[i];
+        for (unsigned e = 0; e < 2; ++e) {
+            unsigned edge = graph->target[2 * b + e], dest, next = possible[b];
+            if (!edge)
+                continue;
+            dest = edge - 1;
+            if (guards->group[b] == group)
+                next &= e == guards->inverted[b] ? GUARD_TRUE : GUARD_FALSE;
+            next |= possible[dest];
+            if (next != possible[dest]) {
+                possible[dest] = (unsigned char)next;
+                pending[count++] = (types::uint16_t)dest;
+            }
+        }
+    }
+    for (i = 0; i < f->blocks; ++i) {
+        if (guards->group[i] != group)
+            continue;
+        if (possible[i] == GUARD_TRUE || possible[i] == GUARD_FALSE) {
+            unsigned edge = (possible[i] == GUARD_FALSE) ^ guards->inverted[i];
+            guards->selected[guards->selected_count++] = (types::uint16_t)(2 * i + edge);
+        }
+    }
+}
+
+static void fold_guarded_branches(types::Function *f, PassState *state)
+{
+    unsigned branches = 0, b, i;
+    for (b = 0; b < f->blocks && branches < 2; ++b)
+        branches += f->op[f->block[b].end - 1].kind == types::CBR;
+    if (branches < 2)
+        return;
+    GuardBranches guards = {0};
+    group_guard_branches(f, &guards);
+    if (!guards.repeat_count)
+        return;
+    LoopGraph graph;
+    loop_graph(&graph, f);
+    for (i = 0; i < guards.repeat_count; ++i)
+        guard_outcomes(f, &graph, &guards, guards.repeat_groups[i]);
+    /* Apply results only after all proofs have used the original graph. */
+    for (i = 0; i < guards.selected_count; ++i) {
+        unsigned slot = guards.selected[i];
+        types::Operation *term = &f->op[f->block[slot / 2].end - 1];
+        term->args[0].name[0] = 0;
+        term->args[0].integer = slot % 2 == 0;
+        fold_branch(term);
+    }
+    if (guards.selected_count) {
+        abi::memset(state->removed, 0, sizeof state->removed);
+        simplify_control_flow(f, state);
+    }
+}
+
 static void check_target_operations(const types::Target *target, const types::Function *f)
 {
     unsigned i;
@@ -2203,7 +2341,8 @@ static void run_passes(types::Module *module, const types::Target *target, const
 static void optimize_basic(types::Module *module, const types::Target *target, void *context)
 {
     static const Pass passes[] = {
-        promote_locals, propagate_values, simplify_branches, simplify_control_flow, optimize_loop_regions
+        promote_locals, propagate_values, simplify_branches, simplify_control_flow,
+        fold_guarded_branches, optimize_loop_regions
     };
     (void)context;
     run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
