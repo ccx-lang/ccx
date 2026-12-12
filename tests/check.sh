@@ -6,6 +6,7 @@ ccx=$1
 sh tests/test_source.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 sh tests/copy_order.sh "$ccx"
+sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 

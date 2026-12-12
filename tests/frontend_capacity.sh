@@ -1,0 +1,95 @@
+#!/bin/sh
+set -eu
+
+ccx=$1
+target=$2
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+write_provider()
+{
+    awk -v records="$1" -v enums="$2" 'BEGIN {
+        print "module capacity.provider;"
+        for (i = 1; i <= records; ++i)
+            printf "export struct R%d { int value; };\n", i
+        for (i = 1; i <= enums; ++i)
+            printf "export enum E%d { V%d = %d };\n", i, i, i
+    }' > "$tmp/provider.ccx"
+}
+
+reject()
+{
+    diagnostic=$1
+    shift
+    status=0
+    "$ccx" "$@" -o "$tmp/rejected" > "$tmp/out" 2> "$tmp/diagnostic" || status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fq "$diagnostic" "$tmp/diagnostic"; then
+        cat "$tmp/diagnostic" >&2
+        printf 'expected rejection with %s\n' "$diagnostic" >&2
+        exit 1
+    fi
+    test ! -e "$tmp/rejected"
+}
+
+for count in 192 193 256; do
+    write_provider "$count" "$count"
+    "$ccx" --target="$target" --emit=ir "$tmp/provider.ccx" -o "$tmp/accepted.ir"
+done
+write_provider 257 0
+reject 'too many structure types: ccx.module.capacity.provider.R257' --target="$target" --emit=ir "$tmp/provider.ccx"
+write_provider 0 257
+reject 'duplicate enum or too many enum types: ccx.module.capacity.provider.E257' --target="$target" --emit=ir "$tmp/provider.ccx"
+
+write_provider 256 256
+cat >> "$tmp/provider.ccx" <<'SOURCE'
+export int read_last(const struct R256 *value, enum E256 tag) {
+    return value->value + tag - 256;
+}
+SOURCE
+cat > "$tmp/entry.ccx" <<'SOURCE'
+module capacity.entry;
+import capacity.provider as p;
+export int read_cached(const struct p::R256 *value, enum p::E256 tag) {
+    return p::read_last(value, tag);
+}
+int main(void) {
+    struct p::R256 value = {42};
+    enum p::E256 tag = p::V256;
+    return tag == 256 && read_cached(&value, tag) == 42 ? 42 : 1;
+}
+SOURCE
+cat > "$tmp/capacity.build" <<MANIFEST
+target targets/$target.target
+module capacity.provider $tmp/provider.ccx
+module capacity.entry $tmp/entry.ccx
+entry capacity.entry
+MANIFEST
+"$ccx" build "$tmp/capacity.build" --cache-dir="$tmp/cache" -o "$tmp/cold"
+"$ccx" build "$tmp/capacity.build" --cache-dir="$tmp/cache" --stats="$tmp/warm.stats" -o "$tmp/warm"
+grep -Fxq 'reused 2' "$tmp/warm.stats"
+cmp "$tmp/cold" "$tmp/warm"
+# Force the consumer to resolve both high-numbered types from the cached provider.
+sed 's/read_cached(&value, tag) == 42/read_cached(\&value, tag) + 1 == 43/' \
+    "$tmp/entry.ccx" > "$tmp/entry-edited.ccx"
+mv "$tmp/entry-edited.ccx" "$tmp/entry.ccx"
+"$ccx" build "$tmp/capacity.build" --cache-dir="$tmp/cache" --stats="$tmp/mixed.stats" -o "$tmp/mixed"
+grep -Fxq 'module capacity.provider reused' "$tmp/mixed.stats"
+grep -Fxq 'module capacity.entry generated' "$tmp/mixed.stats"
+"$ccx" build "$tmp/capacity.build" -o "$tmp/clean"
+cmp "$tmp/clean" "$tmp/mixed"
+
+# This root is parsed first. The provider's independent cache key remains valid.
+cp "$tmp/capacity.build" "$tmp/overflow.build"
+printf 'module capacity.a_prefix %s\nlink capacity.a_prefix\n' "$tmp/prefix.ccx" >> "$tmp/overflow.build"
+printf 'module capacity.a_prefix;\nexport struct R { int value; };\n' > "$tmp/prefix.ccx"
+reject "$tmp/provider.ccx:1:1: too many structure types: ccx.module.capacity.provider.R256" \
+    build "$tmp/overflow.build" --cache-dir="$tmp/cache"
+printf 'module capacity.a_prefix;\nexport enum E { V };\n' > "$tmp/prefix.ccx"
+reject "$tmp/provider.ccx:1:1: too many enum types: ccx.module.capacity.provider.E256" \
+    build "$tmp/overflow.build" --cache-dir="$tmp/cache"
+
+if [ "${3:-}" = --run ]; then
+    status=0
+    "$tmp/mixed" || status=$?
+    test "$status" -eq 42
+fi
