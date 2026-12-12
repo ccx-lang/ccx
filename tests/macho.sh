@@ -235,6 +235,7 @@ if find_macos_runner "$arch"; then
         sh tests/call_registers.sh "$ccx"
         sh tests/vector_sum_i64.sh "$ccx"
         sh tests/compare_branches.sh "$ccx"
+        sh tests/fallthrough.sh "$ccx"
     fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)
