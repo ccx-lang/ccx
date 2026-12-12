@@ -132,6 +132,43 @@ void reads_wasm32_layout(void)
     assert(target.long_size == 4 && abi::target_pointer_size(&target) == 8);
 }
 
+
+#test[exit=1, stderr="overlapping scratch register"]
+#mutate[module target_module, bitwise, shift]
+void rejects_scratch_overlapping_indirect_result(void)
+{
+    rejects(arm_macos, "scratch 9 10 11;", "scratch 9 10 8;", 0, 0);
+}
+
+#test[exit=1, stderr="invalid or overlapping leaf allocation register"]
+#mutate[module target_module, bitwise, shift]
+void rejects_duplicate_leaf_register(void)
+{
+    rejects(arm_macos, "abi.leaf.registers 12 13", "abi.leaf.registers 12 12", 0, 0);
+}
+
+#test[exit=1, stderr="invalid or overlapping preserved allocation register"]
+#mutate[module target_module, bitwise, shift]
+void rejects_duplicate_preserved_register(void)
+{
+    rejects(arm_macos, "abi.call.preserved 19 20", "abi.call.preserved 19 19", 0, 0);
+}
+
+#test[exit=1, stderr="vector sum requires call-clobbered scratch registers"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_preserved_vector_sum_scratch(void)
+{
+    rejects(arm_macos, "scratch 9 10 11;", "scratch 9 10 19;",
+            "abi.call.preserved 19 20", "abi.call.preserved 20");
+}
+
+#test[exit=1, stderr="invalid vector sum rule: sum.pad"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_invalid_last_vector_sum_rule(void)
+{
+    rejects(arm_macos, "rule sum.pad nop ();", "rule sum.pad movz ($0, 0);", 0, 0);
+}
+
 #test[exit=1, stderr="Wasm target requires the wasm32-none ILP32 layout"]
 #mutate[module target_module, comparison]
 void rejects_wasm32_with_wide_pointer_layout(void)

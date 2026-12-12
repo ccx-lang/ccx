@@ -1,0 +1,156 @@
+#!/bin/sh
+set -eu
+
+ccx=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+target=aarch64-macos-lp64
+fixture=tests/ir/vector_sum_i64.ir
+
+cat > "$tmp/driver.c" <<'C'
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+extern uint64_t seeded_sum(uint64_t seed, uint64_t count, const void *data);
+extern uint64_t volatile_sum(const uint64_t *data, uint64_t count);
+extern uint64_t strided_sum(const uint64_t *data, uint64_t count);
+
+int main(void)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *buffer = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(buffer != MAP_FAILED);
+    assert(mprotect(buffer + page, page, PROT_NONE) == 0);
+    assert(seeded_sum(UINT64_MAX, 0, buffer + page) == UINT64_MAX);
+    assert(volatile_sum((const uint64_t *)(buffer + page), 0) == 0);
+
+    for (unsigned pad = 0; pad <= 1; ++pad) {
+        for (uint64_t n = 1; n <= 257; ++n) {
+            unsigned char *data = buffer + page - n * sizeof(uint64_t) - pad;
+            uint64_t total = 0, seed = UINT64_C(0xFEDCBA9876543210) + n;
+            for (uint64_t i = 0; i < n; ++i) {
+                uint64_t value = UINT64_C(0x7FFFFFFF80000000) + (i * 173) % 2063;
+                memcpy(data + i * sizeof value, &value, sizeof value);
+                total += value;
+            }
+            assert(seeded_sum(seed, n, data) == total + seed);
+            if (!pad)
+                assert(volatile_sum((const uint64_t *)data, n) == total);
+        }
+    }
+    assert(munmap(buffer, 2 * page) == 0);
+    const uint64_t strided[] = {1, 0, 2, UINT64_MAX, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8};
+    assert(strided_sum(strided, 8) == 36);
+    return 0;
+}
+C
+
+run_object() {
+    ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$1" -o "$tmp/run"
+    "$tmp/run"
+}
+
+for opt in O0 O1; do
+    "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/$opt.o"
+    run_object "$tmp/$opt.o"
+done
+
+otool -tvV "$tmp/O1.o" > "$tmp/vector.s"
+sed -n '/^_seeded_sum:/,/^_volatile_sum:/p' "$tmp/vector.s" |
+    grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+'
+sed -n '/^_volatile_sum:/,$p' "$tmp/vector.s" > "$tmp/scalar.s"
+if grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/scalar.s"; then
+    exit 1
+fi
+
+cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
+sed '/^opt\.sum\.i64 /,$d' "targets/$target.target" > "$tmp/scalar.target"
+"$ccx" --target-file="$tmp/scalar.target" --emit=obj -O0 "$fixture" -o "$tmp/scalar-O0.o"
+cmp "$tmp/O0.o" "$tmp/scalar-O0.o"
+"$ccx" --target-file="$tmp/scalar.target" --emit=obj -O1 "$fixture" -o "$tmp/scalar-O1.o"
+otool -tvV "$tmp/scalar-O1.o" > "$tmp/scalar-only.s"
+if grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/scalar-only.s"; then
+    exit 1
+fi
+run_object "$tmp/scalar-O1.o"
+for symbol in _volatile_sum _strided_sum; do
+    scalar=$(nm -n "$tmp/scalar-O1.o" | awk -v symbol="$symbol" '$3 == symbol {print $1}')
+    vector=$(nm -n "$tmp/O1.o" | awk -v symbol="$symbol" '$3 == symbol {print $1}')
+    test "$((0x$scalar % 32))" -eq "$((0x$vector % 32))"
+done
+
+mkdir "$tmp/optional-only"
+cp "targets/$target.target" targets/libsystem.imports "$tmp/optional-only/"
+sed '/^rule and\.i64\.reg /d' targets/aarch64-linux-lp64.target > "$tmp/optional-only/aarch64-linux-lp64.target"
+"$ccx" --target-file="$tmp/optional-only/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/optional.o"
+run_object "$tmp/optional.o"
+otool -tvV "$tmp/optional.o" | grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+'
+
+sed '/^}$/i\
+  rule unexpected.optimization ret ();
+' "targets/$target.target" > "$tmp/invalid.target"
+if "$ccx" --target-file="$tmp/invalid.target" --emit=obj -O0 "$fixture" -o "$tmp/invalid.o" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'vector sum requires exactly its own rules' "$tmp/error"
+
+sed 's/^opt\.sum\.i64 align 32/opt.sum.i64 align 3/' "targets/$target.target" > "$tmp/invalid.target"
+if "$ccx" --target-file="$tmp/invalid.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'invalid vector sum prefix alignment' "$tmp/error"
+
+sed '/^reloc\.call /i\
+text.align 2;
+' "targets/$target.target" > "$tmp/invalid.target"
+if "$ccx" --target-file="$tmp/invalid.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'vector sum requires four-byte instruction alignment' "$tmp/error"
+
+cat > "$tmp/source.ccx" <<'CCX'
+module tests.vector_sum;
+typedef unsigned long long U64;
+
+extern "C" U64 source_sum(const U64 *data, U64 count)
+{
+    U64 sum = 0xD23456789ABCDEFFULL;
+    for (U64 i = 0; i < count; ++i)
+        sum += data[i];
+    return sum;
+}
+
+int main(int argc, char **argv)
+{
+    const U64 values[] = {1, 2, 3, 4, 5};
+    return argv && argc == 5 && source_sum(values, (unsigned)argc) == 0xD23456789ABCDF0EULL ? 0 : 1;
+}
+CCX
+cat > "$tmp/source.build" <<MANIFEST
+target targets/$target.target
+module tests.vector_sum $tmp/source.ccx
+entry tests.vector_sum
+MANIFEST
+"$ccx" build "$tmp/source.build" -O1 --cache-dir="$tmp/cache" -o "$tmp/source"
+"$tmp/source" a b c d
+otool -tvV "$tmp/source" > "$tmp/source.s"
+grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/source.s"
+"$ccx" build "$tmp/source.build" --target-file="$tmp/scalar.target" -O1 \
+    --cache-dir="$tmp/cache" --stats="$tmp/scalar.stats" -o "$tmp/source-scalar"
+grep -q '^reused 0$' "$tmp/scalar.stats"
+"$tmp/source-scalar" a b c d
+
+sed 's/^opt\.sum\.i64 align 32/opt.sum.i64 align 16/' "targets/$target.target" > "$tmp/align16.target"
+"$ccx" build "$tmp/source.build" --target-file="$tmp/align16.target" -O1 \
+    --cache-dir="$tmp/cache" --stats="$tmp/align16.stats" -o "$tmp/source-align16"
+grep -q '^reused 0$' "$tmp/align16.stats"
+"$tmp/source-align16" a b c d
+if cmp -s "$tmp/source" "$tmp/source-align16"; then
+    exit 1
+fi
+"$ccx" --target-file="$tmp/scalar.target" --emit=exe "$tmp/source.ccx" -o "$tmp/from-legacy"
+"$tmp/from-legacy" a b c d

@@ -168,6 +168,63 @@ static unsigned rule_inputs(const types::Target *t, const types::Rule *rule)
     return slots;
 }
 
+/* The optional rules describe a four-element chunk and use call-clobbered
+   vector registers. They extend code generation without changing the object ABI. */
+static void parse_vector_sum(types::Target *t, types::Parser *p)
+{
+    static const struct {
+        const char *key;
+        unsigned inputs;
+        int one_instruction;
+    } expected[] = {
+        {"sum.groups", 2, 0}, {"sum.high", 2, 0}, {"sum.check_end", 2, 0},
+        {"sum.overflow", 1, 1}, {"sum.more", 2, 1}, {"sum.zero", 0, 0},
+        {"sum.chunk", 1, 0}, {"sum.result", 1, 0}, {"sum.decrement", 1, 0},
+        {"sum.copy", 2, 0}, {"sum.add", 3, 0}, {"sum.tail_count", 2, 0},
+        {"sum.tail_load", 2, 0}, {"sum.none", 2, 1}, {"sum.return", 0, 0},
+        {"sum.seed", 2, 0}, {"sum.seed.shift", 1, 0}, {"sum.seed.more", 2, 0},
+        {"sum.pad", 0, 1},
+    };
+    source::Location loc = p->loc;
+    const char *begin = p->token_start;
+    if (t->text_align != 4)
+        abi::fail(loc, "vector sum requires four-byte instruction alignment", t->name);
+    if (!t->unaligned_memory || t->branch_flags || t->save_scratch)
+        abi::fail(loc, "vector sum requires unaligned loads and register branches", t->name);
+    for (unsigned i = 0; i < 3; ++i)
+        if (t->scratch[i] < 9 || t->scratch[i] > 17)
+            abi::fail(loc, "vector sum requires call-clobbered scratch registers", t->name);
+
+    unsigned alignment = t->text_align;
+    if (abi::take(p, "align")) {
+        alignment = abi::bounded(p, 256);
+        if (alignment < t->text_align || (alignment & (alignment - 1)))
+            abi::fail(loc, "invalid vector sum prefix alignment", t->name);
+    }
+    unsigned first = t->rule_count;
+    abi::expect(p, "{");
+    while (abi::take(p, "insn"))
+        parse_instruction(t, p);
+    while (abi::take(p, "rule"))
+        parse_rule(t, p);
+    abi::expect(p, "}");
+    unsigned count = sizeof expected / sizeof expected[0];
+    if (t->rule_count != first + count)
+        abi::fail(loc, "vector sum requires exactly its own rules", t->name);
+    for (unsigned i = 0; i < count; ++i) {
+        const types::Rule *rule = abi::target_rule(t, expected[i].key);
+        if (!rule || rule < &t->rules[first] || rule_inputs(t, rule) != (1U << expected[i].inputs) - 1 ||
+            (expected[i].one_instruction && (rule->count != 1 || abi::target_bytes(t, rule) != 4)))
+            abi::fail(loc, "invalid vector sum rule", expected[i].key);
+    }
+
+    types::Digest digest;
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, begin, (types::size_t)(p->token_start - begin));
+    abi::digest_finish(&digest, t->optimization.digest);
+    t->optimization.vector_sum_alignment = alignment;
+}
+
 static int patched_rule(const char *name)
 {
     return !abi::strcmp(name, "call") || !abi::strcmp(name, "jump") || !abi::strcmp(name, "branch.zero") ||
@@ -707,7 +764,9 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
                 t->registers.direct_instructions |= bit;
             } while (!abi::take(p, ";"));
         }
-        /* Allocation choices affect the object cache, while the object ABI is identical. */
+        if (abi::take(p, "opt.sum.i64"))
+            parse_vector_sum(t, p);
+        /* Optimization choices affect the object cache, while the object ABI is identical. */
         *profile_end = allocation;
     }
     abi::expect(p, "");

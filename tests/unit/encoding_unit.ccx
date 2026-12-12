@@ -291,12 +291,13 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
 {
     static const struct {
         const char *path, *base;
-        unsigned machine, instructions;
+        unsigned machine, instructions, rules;
     } targets[] = {
-        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 1},
-        {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2}
+        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 11, 21},
+        {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2, 2}
     };
     const unsigned char stub[] = {0x30, 0x1a, 0x09, 0xb0, 0x10, 0x0e, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6};
+    const unsigned char chunk[] = {0x42, 0x0d, 0xc1, 0xac, 0x00, 0x84, 0xe2, 0x4e, 0x21, 0x84, 0xe3, 0x4e};
     types::int64_t args[types::MAX_OPERANDS] = {0x12345, 0x18};
     unsigned i;
     for (i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
@@ -320,8 +321,11 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         if (target->format != types::OBJECT_MACHO || target->machine != targets[i].machine ||
             target->min_os != 0x0b0000 || abi::target_layout(target) != 0x01040808)
             return "Mach-O target header";
-        if (target->instruction_count != instructions + targets[i].instructions || target->rule_count != rules + 2)
+        if (target->instruction_count != instructions + targets[i].instructions || target->rule_count != rules + targets[i].rules)
             return "Mach-O target extends the imported machine rules";
+        if (target->optimization.vector_sum_alignment != (i == 0 ? 32U : 0U) ||
+            zero_digest(target->optimization.digest) != (i != 0))
+            return "only the ARM64 Mach-O target has optional vector sum rules";
         if (target->import_count || target->syscall_count || target->elf_reloc_count)
             return "Mach-O target keeps its library symbols separate from machine rules";
         imports = abi::target_import_path(target, targets[i].path);
@@ -350,6 +354,18 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             abi::target_encode(target, rule, args, here, code->bytes);
             if (abi::memcmp(code->bytes, stub, sizeof stub) || !untouched(code->bytes, 12, 16, 0xa5))
                 return "ARM64 import stub encoding";
+            const types::Rule *add = abi::target_rule(target, "add.wrap.i64.reg");
+            if (target->registers.leaf != 0x3f000ULL || target->registers.preserved != 0x1ff80000ULL ||
+                !add || !(target->registers.direct_instructions & (1ULL << add->steps[0].instruction)))
+                return "ARM64 optimization register masks";
+            const types::Rule *sum = abi::target_rule(target, "sum.chunk");
+            types::int64_t vector_args[types::MAX_OPERANDS] = {10};
+            if (!sum || abi::target_bytes(target, sum) != sizeof chunk)
+                return "ARM64 vector sum chunk is three instructions";
+            abi::memset(code->bytes, 0xa5, 16);
+            abi::target_encode(target, sum, vector_args, here, code->bytes);
+            if (abi::memcmp(code->bytes, chunk, sizeof chunk) || !untouched(code->bytes, 12, 16, 0xa5))
+                return "ARM64 vector sum chunk encoding";
         }
         abi::memcpy(digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof digest);
         if (!parse_edited(target, targets[i].path, 0, "imports.from libsystem.imports;",
@@ -359,6 +375,16 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             abi::memcmp(digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof digest) ||
             !abi::memcmp(digest, target->object_profiles[types::TARGET_PROFILE_LEGACY], sizeof digest))
             return "legacy libSystem imports retain the machine profile";
+        if (i == 0) {
+            if (!parse_edited(target, targets[i].path, 0, "opt.sum.i64 align 32", "opt.sum.i64 align 4", 0, 0) ||
+                target->optimization.vector_sum_alignment != 4 ||
+                abi::memcmp(digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof digest))
+                return "ARM64 vector sum supports minimum prefix alignment and preserves the object profile";
+            if (!parse_edited(target, targets[i].path, 0, "scratch 9 10 11;", "scratch 9 10 17;",
+                              "abi.leaf.registers 12 13 14 15 16 17;", "abi.leaf.registers 12 13 14 15 16;") ||
+                target->scratch[2] != 17 || !target->optimization.vector_sum_alignment)
+                return "ARM64 vector sum accepts a call-clobbered scratch register at the upper boundary";
+        }
         abi::host_resize(base, 0);
     }
     return 0;

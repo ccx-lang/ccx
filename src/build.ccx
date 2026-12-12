@@ -1439,6 +1439,8 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
         abi::put_le(registers + 8, target->registers.preserved, 8);
         abi::put_le(registers + 16, target->registers.direct_instructions, 8);
         abi::digest_update(&digest, registers, sizeof registers);
+        if (target->optimization.vector_sum_alignment)
+            abi::digest_update(&digest, target->optimization.digest, sizeof target->optimization.digest);
     }
     abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);

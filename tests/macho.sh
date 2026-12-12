@@ -233,6 +233,7 @@ if find_macos_runner "$arch"; then
     if [ "$arch" = arm64 ]; then
         sh tests/leaf_registers.sh "$ccx"
         sh tests/call_registers.sh "$ccx"
+        sh tests/vector_sum_i64.sh "$ccx"
     fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)

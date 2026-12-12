@@ -65,6 +65,130 @@ static int can_allocate(const types::Function *f, const types::Module *m, int al
     return 1;
 }
 
+typedef struct {
+    unsigned base, count;
+    const types::Value *initial;
+} VectorSum;
+
+static int is_definition(const types::Function *f, const types::Value *value, unsigned id)
+{
+    return value->name[0] && !abi::strcmp(value->name, f->def[id].name);
+}
+
+static int constant_value(const types::Value *value, types::int64_t integer)
+{
+    return !value->name[0] && value->integer == integer;
+}
+
+static int block_parameter(const types::Function *f, const types::Block *block, const types::Value *value)
+{
+    for (unsigned i = 0; i < block->argc; ++i)
+        if (is_definition(f, value, block->param_base + i))
+            return (int)i;
+    return -1;
+}
+
+static const types::Operation *defining_operation(const types::Function *f, const types::Value *value)
+{
+    int id = value->name[0] ? abi::ir_value(f, value->name) : -1;
+    return id >= 0 && f->def[id].order >= 0 ? &f->op[f->def[id].order] : nullptr;
+}
+
+static const types::Value *other_sum_input(const types::Function *f, const types::Operation *op, unsigned id)
+{
+    if (!op || op->kind != types::BINARY || abi::strcmp(op->name, "add.wrap.i64"))
+        return nullptr;
+    if (is_definition(f, &op->args[0], id))
+        return &op->args[1];
+    return is_definition(f, &op->args[1], id) ? &op->args[0] : nullptr;
+}
+
+/* Work from validated SSA. The fast path implements the entire leaf reduction,
+   so its loop must account for every operation aside from the count test and
+   return. In particular, an extra store, call or volatile access is observable. */
+static int find_vector_sum(VectorSum *sum, const types::Function *f, const types::Target *t)
+{
+    if (f->blocks < 4 || f->result != types::I64 || f->return_layout.size || f->argc > t->registers.argc)
+        return 0;
+    for (unsigned a = 0; a < f->argc; ++a)
+        if (f->def[a].byval.size)
+            return 0;
+
+    const types::Block *entry = &f->block[0];
+    const types::Operation *start = &f->op[entry->first];
+    if (entry->end - entry->first != 1 || start->kind != types::BR || start->edges[0].argc != 3)
+        return 0;
+    unsigned head_id = (unsigned)abi::ir_block(f, start->edges[0].label);
+    if (!head_id)
+        return 0;
+    const types::Block *head = &f->block[head_id];
+    if (head->argc != 3 || head->end - head->first != 2)
+        return 0;
+    const types::Operation *compare = &f->op[head->first], *branch = compare + 1;
+    if (compare->kind != types::COMPARE || compare->type != types::I64 || abi::strcmp(compare->name, "lt.u") ||
+        branch->kind != types::CBR || branch->edges[0].argc || branch->edges[1].argc ||
+        !is_definition(f, &branch->args[0], compare->result))
+        return 0;
+    int index = block_parameter(f, head, &compare->args[0]);
+    int count = abi::ir_value(f, compare->args[1].name);
+    if (index < 0 || count < 0 || (unsigned)count >= f->argc || !constant_value(&start->edges[0].args[index], 0))
+        return 0;
+
+    unsigned exit_id = (unsigned)abi::ir_block(f, branch->edges[1].label);
+    const types::Block *exit_block = &f->block[exit_id];
+    const types::Operation *finish = &f->op[exit_block->first];
+    if (exit_block->end - exit_block->first != 1 || finish->kind != types::RET)
+        return 0;
+    int accumulator = block_parameter(f, head, &finish->args[0]);
+    if (accumulator < 0 || accumulator == index)
+        return 0;
+    /* The third parameter is the address updated on the backedge. */
+    unsigned cursor = 3 - (unsigned)index - (unsigned)accumulator;
+    int base = abi::ir_value(f, start->edges[0].args[cursor].name);
+    if (base < 0 || (unsigned)base >= f->argc || f->def[base].type != types::PTR)
+        return 0;
+    sum->initial = &start->edges[0].args[accumulator];
+    if (sum->initial->name[0]) {
+        int initial = abi::ir_value(f, sum->initial->name);
+        if (initial < 0 || (unsigned)initial >= f->argc)
+            return 0;
+    }
+
+    const types::Edge *edge = &branch->edges[0];
+    unsigned blocks = 3, operations = 0;
+    for (unsigned id = (unsigned)abi::ir_block(f, edge->label); id != head_id;
+         id = (unsigned)abi::ir_block(f, edge->label)) {
+        const types::Block *body = &f->block[id];
+        const types::Operation *jump = &f->op[body->end - 1];
+        if (!id || id == exit_id || blocks == f->blocks || body->argc || jump->kind != types::BR)
+            return 0;
+        ++blocks;
+        operations += body->end - body->first - 1;
+        edge = &jump->edges[0];
+    }
+    if (blocks != f->blocks || operations != 4)
+        return 0;
+
+    const types::Operation *increment = defining_operation(f, &edge->args[index]);
+    const types::Value *step = other_sum_input(f, increment, head->param_base + (unsigned)index);
+    const types::Operation *address = defining_operation(f, &edge->args[cursor]);
+    if (!step || !constant_value(step, 1) || !address || address->kind != types::PTRADD ||
+        !is_definition(f, &address->args[0], head->param_base + cursor) ||
+        !constant_value(&address->args[1], 8))
+        return 0;
+
+    const types::Operation *add = defining_operation(f, &edge->args[accumulator]);
+    const types::Value *element = other_sum_input(f, add, head->param_base + (unsigned)accumulator);
+    const types::Operation *load = element ? defining_operation(f, element) : nullptr;
+    if (!load || load->kind != types::LOAD || load->type != types::I64 || load->name[0] ||
+        load->volatile_access || !is_definition(f, &load->args[0], head->param_base + cursor))
+        return 0;
+
+    sum->base = t->registers.args[base];
+    sum->count = t->registers.args[count];
+    return 1;
+}
+
 static int stack_object(const types::Function *f, unsigned id)
 {
     int order = f->def[id].order;
@@ -339,9 +463,10 @@ impl Emitter {
         }
     }
 
-    void literal(source::Location loc, unsigned reg, types::int64_t integer)
+    void literal_using(source::Location loc, unsigned reg, types::int64_t integer,
+                       const char *seed, const char *shift_byte, const char *append_byte)
     {
-        const types::Rule *initial = required(self->target, "const", loc);
+        const types::Rule *initial = required(self->target, seed, loc);
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
             self->emit_rule(initial, loc, reg, integer, 0);
@@ -355,11 +480,16 @@ impl Emitter {
                 unsigned byte;
                 shift -= 8;
                 byte = (unsigned)((bytes >> shift) & 255);
-                self->emit("shift8", loc, reg, 0);
+                self->emit(shift_byte, loc, reg, 0);
                 if (byte)
-                    self->emit("const.more", loc, reg, byte);
+                    self->emit(append_byte, loc, reg, byte);
             }
         }
+    }
+
+    void literal(source::Location loc, unsigned reg, types::int64_t integer)
+    {
+        self->literal_using(loc, reg, integer, "const", "shift8", "const.more");
     }
 
     unsigned slot(unsigned index) const
@@ -1111,6 +1241,64 @@ impl Emitter {
         }
     }
 
+    void vector_sum(VectorSum sum)
+    {
+        const types::Target *t = self->target;
+        source::Location loc = self->function->loc;
+        unsigned counter = t->scratch[0], cursor = t->scratch[1], total = t->scratch[2];
+        /* Preserve incoming argument registers until all guards have succeeded. */
+        self->emit("sum.groups", loc, counter, sum.count);
+        types::size_t short_input = self->code->size;
+        self->emit("sum.none", loc, counter, 0);
+        self->emit("sum.high", loc, total, sum.count);
+        types::size_t count_overflow = self->code->size;
+        self->emit("sum.more", loc, total, 0);
+        self->emit("sum.check_end", loc, sum.base, sum.count);
+        types::size_t end_overflow = self->code->size;
+        self->emit("sum.overflow", loc, 0, 0);
+
+        self->emit("sum.copy", loc, cursor, sum.base);
+        self->emit("sum.zero", loc, 0, 0);
+        types::size_t loop = self->code->size;
+        self->emit("sum.chunk", loc, cursor, 0);
+        self->emit("sum.decrement", loc, counter, 0);
+        types::size_t back = self->code->size;
+        self->emit("sum.more", loc, counter, 0);
+        self->patch("sum.more", loc, back, loop, counter, 1);
+        self->emit("sum.tail_count", loc, counter, sum.count);
+        self->emit("sum.result", loc, total, 0);
+
+        const types::Rule *add = required(t, "sum.add", loc);
+        if (!constant_value(sum.initial, 0)) {
+            unsigned initial = t->result;
+            if (sum.initial->name[0])
+                initial = t->registers.args[abi::ir_value(self->function, sum.initial->name)];
+            else
+                self->literal_using(loc, initial, sum.initial->integer, "sum.seed", "sum.seed.shift", "sum.seed.more");
+            self->emit_rule(add, loc, total, total, initial);
+        }
+
+        types::size_t no_tail = self->code->size;
+        self->emit("sum.none", loc, counter, 0);
+        loop = self->code->size;
+        self->emit("sum.tail_load", loc, t->result, cursor);
+        self->emit_rule(add, loc, total, total, t->result);
+        self->emit("sum.decrement", loc, counter, 0);
+        back = self->code->size;
+        self->emit("sum.more", loc, counter, 0);
+        self->patch("sum.more", loc, back, loop, counter, 1);
+        self->patch("sum.none", loc, no_tail, self->code->size, counter, 1);
+        self->emit("sum.copy", loc, t->result, total);
+        self->emit("sum.return", loc, 0, 0);
+        /* Preserve alignment within the fallback and subsequent functions. */
+        while ((self->code->size - self->function->offset) % t->optimization.vector_sum_alignment)
+            self->emit("sum.pad", loc, 0, 0);
+        types::size_t fallback = self->code->size;
+        self->patch("sum.none", loc, short_input, fallback, counter, 1);
+        self->patch("sum.more", loc, count_overflow, fallback, total, 1);
+        self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
+    }
+
     void generate(const types::Module *m)
     {
         const types::Target *t = self->target;
@@ -1118,6 +1306,11 @@ impl Emitter {
         types::size_t offsets[types::MAX_BLOCKS];
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
         f->offset = self->code->size;
+        if (m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
+            VectorSum sum;
+            if (find_vector_sum(&sum, f, t))
+                self->vector_sum(sum);
+        }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
         if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, m, t->registers.preserved != 0)) {
             self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
