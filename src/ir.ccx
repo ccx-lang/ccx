@@ -111,6 +111,45 @@ extern "C" void ir_reserve_definitions(types::Function *f, unsigned count, sourc
     }
 }
 
+extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f, types::Operation *op)
+{
+    unsigned argc = 0, i, e;
+    unsigned edges = op->kind == types::CBR ? 2 : (unsigned)(op->kind == types::BR);
+    inputs->count = 0;
+    switch (op->kind) {
+    case types::ICALL:
+    case types::CALL:
+        if (op->kind == types::ICALL)
+            inputs->values[inputs->count++] = &op->callee;
+        if (op->return_layout.size)
+            inputs->values[inputs->count++] = &op->destination;
+        argc = op->argc;
+        break;
+    case types::RET:
+        argc = f->result != types::VOID;
+        break;
+    case types::CBR:
+    case types::LOAD:
+    case types::CAST:
+        argc = 1;
+        break;
+    case types::BINARY:
+    case types::COMPARE:
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::STORE:
+        argc = 2;
+        break;
+    default:
+        break;
+    }
+    for (i = 0; i < argc; ++i)
+        inputs->values[inputs->count++] = &op->args[i];
+    for (e = 0; e < edges; ++e)
+        for (i = 0; i < op->edges[e].argc; ++i)
+            inputs->values[inputs->count++] = &op->edges[e].args[i];
+}
+
 extern "C" unsigned ir_define(types::Function *f, source::Location loc, const char *id, types::Type t, int block, int order)
 {
     types::Definition *def;

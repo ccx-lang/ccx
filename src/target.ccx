@@ -259,7 +259,8 @@ static void validate_rules(const types::Target *t, source::Location loc)
     }
 }
 
-static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2]);
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
+                         const char **profile_end);
 
 static void import_rules(types::Target *t, types::Parser *p)
 {
@@ -270,7 +271,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     types::Target *base = abi::host_resize(nullptr, sizeof *base);
     types::Parser input;
     types::Digest digest;
-    const char *imports[2];
+    const char *imports[2], *profile_end;
     char *text;
     abi::name(p, id);
     abi::expect(p, ";");
@@ -281,9 +282,10 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::strcpy(path + directory, id);
     abi::strcat(path, ".target");
     text = abi::host_read(path);
+    profile_end = text + abi::strlen(text);
     abi::memset(base, 0, sizeof *base);
     abi::parser_init(&input, path, text);
-    parse_target(base, &input, 0, imports);
+    parse_target(base, &input, 0, imports, &profile_end);
     if (abi::strcmp(base->name, id) || !t->arch[0] || abi::strcmp(base->arch, t->arch))
         abi::fail(loc, "source target for machine rules has a different identity or architecture", id);
     t->instruction_count = base->instruction_count;
@@ -291,7 +293,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::memcpy(t->instructions, base->instructions, sizeof t->instructions);
     abi::memcpy(t->rules, base->rules, sizeof t->rules);
     abi::digest_init(&digest);
-    abi::digest_update(&digest, text, abi::strlen(text));
+    abi::digest_update(&digest, text, (types::size_t)(profile_end - text));
     abi::digest_finish(&digest, t->rule_source);
     abi::host_resize(text, 0);
     abi::host_resize(path, 0);
@@ -315,8 +317,8 @@ static void validate_macho(const types::Target *t, source::Location loc)
 
 static void validate_win64(const types::Target *t, source::Location loc)
 {
-    if (t->win64 && (abi::strcmp(t->arch, "x86_64") || t->argc != 4 || t->args[0] != 1 || t->args[1] != 2 ||
-        t->args[2] != 8 || t->args[3] != 9 || t->stack != 4 || t->stack_return != 8 || t->alignment != 16 ||
+    if (t->win64 && (abi::strcmp(t->arch, "x86_64") || t->registers.argc != 4 || t->registers.args[0] != 1 || t->registers.args[1] != 2 ||
+        t->registers.args[2] != 8 || t->registers.args[3] != 9 || t->stack != 4 || t->stack_return != 8 || t->alignment != 16 ||
         t->result != 0 || t->second_result != 64 || t->indirect_result != 64 || t->aggregate_words != 1 ||
         !t->return_pointer || t->aggregate_stack || t->packed_arguments || !t->branch_flags || !t->normalize_i32 ||
         t->scratch[0] != 10 || t->scratch[1] != 11 || t->scratch[2] != 12 || !t->save_scratch))
@@ -414,7 +416,8 @@ static void parse_wasm_target(types::Target *t, types::Parser *p, source::Locati
     abi::expect(p, "");
 }
 
-static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2])
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
+                         const char **profile_end)
 {
     unsigned i;
     types::uint64_t regs = 0, reserved;
@@ -543,9 +546,9 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
     abi::expect(p, "args");
     while (!abi::take(p, ";")) {
-        if (t->argc == types::MAX_REG_ARGS)
+        if (t->registers.argc == types::MAX_REG_ARGS)
             abi::fail(p->loc, "too many argument registers", nullptr);
-        t->args[t->argc++] = abi::bounded(p, 63);
+        t->registers.args[t->registers.argc++] = abi::bounded(p, 63);
     }
     abi::expect(p, "result");
     t->result = abi::bounded(p, 63);
@@ -587,8 +590,8 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         regs |= bit;
     }
     reserved = regs;
-    for (i = 0; i < t->argc; ++i) {
-        types::uint64_t bit = 1UL << t->args[i];
+    for (i = 0; i < t->registers.argc; ++i) {
+        types::uint64_t bit = 1UL << t->registers.args[i];
         if (regs & bit)
             abi::fail(loc, "overlapping argument register", nullptr);
         regs |= bit;
@@ -663,6 +666,25 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         parse_instruction(t, p);
     while (abi::take(p, "rule"))
         parse_rule(t, p);
+    const char *allocation = p->token_start;
+    if (abi::take(p, "abi.leaf.registers")) {
+        if (t->format != types::OBJECT_MACHO || t->machine != 0x0100000c ||
+            abi::strcmp(t->arch, "aarch64") || abi::strcmp(t->abi, "darwin"))
+            abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin", t->name);
+        if (!abi::target_rule(t, "add.wrap.i64.imm"))
+            abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
+        do {
+            source::Location reg_loc = p->loc;
+            unsigned reg = abi::bounded(p, 63);
+            types::uint64_t bit = 1ULL << reg;
+            if (reg < 12 || reg > 17 || (regs & bit))
+                abi::fail(reg_loc, "invalid or overlapping leaf allocation register", t->name);
+            regs |= bit;
+            t->registers.leaf |= bit;
+        } while (!abi::take(p, ";"));
+        /* Allocation choices affect the object cache, while the object ABI is identical. */
+        *profile_end = allocation;
+    }
     abi::expect(p, "");
     validate_rules(t, loc);
     if (t->format == types::OBJECT_MACHO)
@@ -725,12 +747,13 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
 {
     const char *description = p->token_start;
     const char *imports[2];
+    const char *profile_end = description + abi::strlen(description);
     types::Digest digest;
-    parse_target(t, p, 1, imports);
+    parse_target(t, p, 1, imports, &profile_end);
     if (t->format == types::OBJECT_MACHO) {
         abi::strcpy(t->macho_library, abi::target_libsystem_name());
         abi::digest_init(&digest);
-        abi::digest_update(&digest, description, abi::strlen(description));
+        abi::digest_update(&digest, description, (types::size_t)(profile_end - description));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
         abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_LEGACY]);
     }
@@ -741,7 +764,7 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
            stable across inline imports, sidecars and changes to the sidecar reference. */
         abi::digest_init(&digest);
         abi::digest_update(&digest, description, (types::size_t)(imports[0] - description));
-        abi::digest_update(&digest, imports[1], abi::strlen(imports[1]));
+        abi::digest_update(&digest, imports[1], (types::size_t)(profile_end - imports[1]));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
         abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_COMPILE]);
     }

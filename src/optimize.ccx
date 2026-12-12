@@ -4,13 +4,6 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-enum { MAX_INPUTS = 2 * types::MAX_ARGS + 1 };
-
-typedef struct {
-    types::Value *values[MAX_INPUTS];
-    unsigned count;
-} Inputs;
-
 static unsigned edge_count(const types::Operation *op)
 {
     return op->kind == types::CBR ? 2 : op->kind == types::BR;
@@ -34,44 +27,6 @@ static int defines_value(const types::Operation *op)
     default:
         return 0;
     }
-}
-
-static void operation_inputs(Inputs *inputs, const types::Function *f, types::Operation *op)
-{
-    unsigned argc = 0, i, e;
-    inputs->count = 0;
-    switch (op->kind) {
-    case types::ICALL:
-    case types::CALL:
-        if (op->kind == types::ICALL)
-            inputs->values[inputs->count++] = &op->callee;
-        if (op->return_layout.size)
-            inputs->values[inputs->count++] = &op->destination;
-        argc = op->argc;
-        break;
-    case types::RET:
-        argc = f->result != types::VOID;
-        break;
-    case types::CBR:
-    case types::LOAD:
-    case types::CAST:
-        argc = 1;
-        break;
-    case types::BINARY:
-    case types::COMPARE:
-    case types::PTRADD:
-    case types::PTRDIFF:
-    case types::STORE:
-        argc = 2;
-        break;
-    default:
-        break;
-    }
-    for (i = 0; i < argc; ++i)
-        inputs->values[inputs->count++] = &op->args[i];
-    for (e = 0; e < edge_count(op); ++e)
-        for (i = 0; i < op->edges[e].argc; ++i)
-            inputs->values[inputs->count++] = &op->edges[e].args[i];
 }
 
 typedef struct {
@@ -160,9 +115,9 @@ static int scalar_allocation(const types::Operation *op)
 static void collect_scalar_access(Promotion *p, const types::Function *f, unsigned b, unsigned i)
 {
     types::Operation *op = &f->op[i];
-    Inputs inputs;
+    types::OperationInputs inputs;
     unsigned j;
-    operation_inputs(&inputs, f, op);
+    abi::ir_operation_inputs(&inputs, f, op);
     for (j = 0; j < inputs.count; ++j) {
         const types::Value *input = inputs.values[j];
         unsigned id, index, width;
@@ -389,8 +344,8 @@ static void rename_block(Promotion *p, types::Function *f, PassState *state, uns
     for (i = block->first; i < block->end; ++i) {
         types::Operation *op = &f->op[i];
         unsigned slot = p->access_slot[i];
-        Inputs inputs;
-        operation_inputs(&inputs, f, op);
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, op);
         for (j = 0; j < inputs.count; ++j) {
             types::Value *input = inputs.values[j];
             if (input->name[0]) {
@@ -608,11 +563,11 @@ static void propagate_constants(types::Function *f, PassState *state)
         const types::Block *block = &f->block[r.sequence[b]];
         for (i = block->first; i < block->end; ++i) {
             types::Operation *op = &f->op[i];
-            Inputs inputs;
+            types::OperationInputs inputs;
             types::int64_t result;
             if (state->removed[i])
                 continue;
-            operation_inputs(&inputs, f, op);
+            abi::ir_operation_inputs(&inputs, f, op);
             for (j = 0; j < inputs.count; ++j) {
                 types::Value *v = inputs.values[j];
                 if (v->name[0]) {
@@ -761,8 +716,8 @@ static void eliminate_dead_code(types::Function *f, PassState *state)
                 l->mark(i);
     }
     for (i = 0; i < l->count; ++i) {
-        Inputs inputs;
-        operation_inputs(&inputs, f, &f->op[l->work[i]]);
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[l->work[i]]);
         for (j = 0; j < inputs.count; ++j) {
             const types::Value *v = inputs.values[j];
             if (v->name[0]) {
@@ -840,6 +795,7 @@ extern "C" void ir_prepare(types::Module *module, const types::Target *target, t
 {
     static const types::IRPass basic[] = {{"optimize", optimize_basic, nullptr}};
     static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, nullptr}};
+    module->optimization = strategy;
     if (target->format == types::OBJECT_WASM && strategy == types::OPT_NONE)
         abi::ir_process(module, target, wasm_locals, 1);
     else

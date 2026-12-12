@@ -230,6 +230,9 @@ SOURCE
 fi
 
 if find_macos_runner "$arch"; then
+    if [ "$arch" = arm64 ]; then
+        sh tests/leaf_registers.sh "$ccx"
+    fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)
     xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \

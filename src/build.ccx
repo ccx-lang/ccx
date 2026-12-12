@@ -1433,6 +1433,11 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     }
     abi::put_le(strategy, options->optimization, sizeof strategy);
     abi::digest_update(&digest, strategy, sizeof strategy);
+    if (options->optimization == types::OPT_BASIC && target->registers.leaf) {
+        unsigned char registers[8];
+        abi::put_le(registers, target->registers.leaf, sizeof registers);
+        abi::digest_update(&digest, registers, sizeof registers);
+    }
     abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);
     cache->directory = options->cache_directory;
@@ -1647,6 +1652,7 @@ impl ModuleBuild {
         unsigned unit, count = 0;
         abi::strcpy(view->target, ir->target);
         view->layout = ir->layout;
+        view->optimization = ir->optimization;
         view->relocations = ir->relocation_count
             ? abi::host_resize(nullptr, ir->relocation_count * sizeof *view->relocations) : nullptr;
         for (unit = 0; unit < self->count; ++unit) {

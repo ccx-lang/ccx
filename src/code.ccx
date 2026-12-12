@@ -4,6 +4,10 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
+typedef struct {
+    unsigned reg, slot;
+} ValueLocation;
+
 typedef struct Emitter {
     types::Code *code;
     const types::Target *target;
@@ -13,8 +17,167 @@ typedef struct Emitter {
     unsigned save_link;
     unsigned return_slot, scratch_slot, link_slot, frame_record;
     unsigned *objects;
+    ValueLocation *locations;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
+
+enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
+enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
+
+typedef struct {
+    types::uint64_t use[LIVE_WORDS], def[LIVE_WORDS], in[LIVE_WORDS];
+    unsigned successors[2], count;
+} LiveBlock;
+
+typedef struct {
+    unsigned first, last, next;
+} LiveInterval;
+
+static int is_leaf_scalar(const types::Function *f)
+{
+    unsigned i;
+    if (f->return_layout.size || !f->definitions)
+        return 0;
+    for (i = 0; i < f->argc; ++i)
+        if (f->def[i].byval.size)
+            return 0;
+    for (i = 0; i < f->operations; ++i)
+        if (f->op[i].kind == types::CALL || f->op[i].kind == types::ICALL)
+            return 0;
+    return 1;
+}
+
+static int stack_object(const types::Function *f, unsigned id)
+{
+    int order = f->def[id].order;
+    return order >= 0 && f->op[order].kind == types::ALLOC;
+}
+
+static void extend_interval(LiveInterval *interval, unsigned point)
+{
+    if (point < interval->first)
+        interval->first = point;
+    if (point > interval->last)
+        interval->last = point;
+}
+
+static types::uint64_t live_out(const LiveBlock *blocks, const LiveBlock *block, unsigned word)
+{
+    types::uint64_t values = 0;
+    for (unsigned edge = 0; edge < block->count; ++edge)
+        values |= blocks[block->successors[edge]].in[word];
+    return values;
+}
+
+static void measure_intervals(const types::Function *f, LiveInterval *intervals)
+{
+    LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
+    unsigned words = (f->definitions + 63) / 64;
+    int changed;
+    abi::memset(blocks, 0, f->blocks * sizeof *blocks);
+
+    /* A block entry, instruction use, and instruction definition occupy distinct positions. */
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        const types::Definition *def = &f->def[id];
+        unsigned block = def->block < 0 ? 0 : (unsigned)def->block;
+        unsigned point = def->order < 0 ? 4 * f->block[block].first : 4 * (unsigned)def->order + 2;
+        intervals[id].first = intervals[id].last = point;
+        /* Function arguments are set in the prologue, which a jump to entry skips. */
+        if (def->block >= 0)
+            blocks[block].def[id / 64] |= 1ULL << (id % 64);
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        LiveBlock *live = &blocks[b];
+        const types::Operation *term = &f->op[block->end - 1];
+        live->count = term->kind == types::CBR ? 2 : (unsigned)(term->kind == types::BR);
+        for (unsigned e = 0; e < live->count; ++e)
+            live->successors[e] = (unsigned)abi::ir_block(f, term->edges[e].label);
+        for (unsigned i = block->first; i < block->end; ++i) {
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (!inputs.values[a]->name[0])
+                    continue;
+                unsigned id = (unsigned)abi::ir_value(f, inputs.values[a]->name);
+                if (stack_object(f, id))
+                    continue;
+                extend_interval(&intervals[id], 4 * i + 1);
+                types::uint64_t bit = 1ULL << (id % 64);
+                if (!(live->def[id / 64] & bit))
+                    live->use[id / 64] |= bit;
+            }
+        }
+    }
+
+    /* Edge arguments are uses in the predecessor. Target parameters are definitions on entry. */
+    do {
+        changed = 0;
+        for (unsigned b = f->blocks; b; --b) {
+            LiveBlock *live = &blocks[b - 1];
+            for (unsigned word = 0; word < words; ++word) {
+                types::uint64_t in = live->use[word] | (live_out(blocks, live, word) & ~live->def[word]);
+                if (in != live->in[word]) {
+                    live->in[word] = in;
+                    changed = 1;
+                }
+            }
+        }
+    } while (changed);
+
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        const LiveBlock *live = &blocks[b];
+        for (unsigned word = 0; word < words; ++word) {
+            types::uint64_t in = live->in[word], out = live_out(blocks, live, word);
+            for (unsigned bit = 0; in || out; ++bit, in >>= 1, out >>= 1) {
+                LiveInterval *interval = &intervals[64 * word + bit];
+                if (in & 1)
+                    extend_interval(interval, 4 * block->first);
+                if (out & 1)
+                    extend_interval(interval, 4 * (block->end - 1) + 1);
+            }
+        }
+    }
+    abi::host_resize(blocks, 0);
+}
+
+static unsigned allocate_leaf(const types::Function *f, types::uint64_t mask, ValueLocation *locations)
+{
+    LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
+    unsigned points = 4 * f->operations;
+    unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
+    unsigned active[64] = {0}, slots = 0;
+    abi::memset(starts, 0, points * sizeof *starts);
+    abi::memset(locations, 0, f->definitions * sizeof *locations);
+    measure_intervals(f, intervals);
+    for (unsigned id = f->definitions; id; --id) {
+        LiveInterval *interval = &intervals[id - 1];
+        if (stack_object(f, id - 1))
+            continue;
+        interval->next = starts[interval->first];
+        starts[interval->first] = id;
+    }
+    for (unsigned point = 0; point < points; ++point) {
+        for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
+            /* A value keeps its assigned location throughout its interval. Under pressure,
+               subsequent values receive their own spill slots. */
+            for (unsigned reg = 1; reg < 64; ++reg) {
+                if ((mask & (1ULL << reg)) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
+                    active[reg] = id;
+                    locations[id - 1].reg = reg;
+                    break;
+                }
+            }
+        }
+    }
+    for (unsigned id = 0; id < f->definitions; ++id)
+        if (!locations[id].reg)
+            locations[id].slot = slots++;
+    abi::host_resize(starts, 0);
+    abi::host_resize(intervals, 0);
+    return slots;
+}
 
 extern "C" void put_le(unsigned char *dst, types::uint64_t value, unsigned width)
 {
@@ -162,7 +325,7 @@ impl Emitter {
 
     unsigned slot(unsigned index) const
     {
-        return self->reserve + 8 * index;
+        return self->reserve + 8 * (self->locations ? self->locations[index].slot : index);
     }
 
     int encodes(const char *name, source::Location loc, types::int64_t a, types::int64_t b, types::int64_t c)
@@ -216,15 +379,36 @@ impl Emitter {
         }
     }
 
+    void move_register(source::Location loc, unsigned destination, unsigned source)
+    {
+        if (destination != source)
+            self->emit("add.wrap.i64.imm", loc, destination, source);
+    }
+
+    void read_location(source::Location loc, unsigned id, unsigned reg)
+    {
+        if (self->locations && self->locations[id].reg)
+            self->move_register(loc, reg, self->locations[id].reg);
+        else
+            self->stack_load(loc, reg, self->slot(id));
+    }
+
+    void write_location(source::Location loc, unsigned id, unsigned reg)
+    {
+        if (self->locations && self->locations[id].reg)
+            self->move_register(loc, self->locations[id].reg, reg);
+        else
+            self->stack_store(loc, reg, self->slot(id), 0);
+    }
+
     void read_value(const types::Value *v, unsigned reg)
     {
         if (v->name[0]) {
             unsigned index = (unsigned)abi::ir_value(self->function, v->name);
-            int order = self->function->def[index].order;
-            if (order >= 0 && self->function->op[order].kind == types::ALLOC)
+            if (stack_object(self->function, index))
                 self->stack_address(v->loc, reg, self->objects[index]);
             else
-                self->stack_load(v->loc, reg, self->slot(index));
+                self->read_location(v->loc, index, reg);
         } else {
             self->literal(v->loc, reg, v->integer);
         }
@@ -255,7 +439,7 @@ impl Emitter {
             self->emit_rule(required(self->target, name, op->loc), op->loc, a, a, b);
         }
         self->canonical_i32(op->loc, a, op->type);
-        self->stack_store(op->loc, a, self->slot(op->result), 0);
+        self->write_location(op->loc, op->result, a);
     }
 }
 
@@ -289,14 +473,14 @@ static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, 
 {
     ArgumentPlacement place;
     int large = code_byval_indirect(t, b);
-    unsigned available = t->argc - *reg;
+    unsigned available = t->registers.argc - *reg;
     place.indirect = large && !t->aggregate_stack;
     place.words = !b.size || place.indirect ? 1 : align_up(b.size, 8) / 8;
     place.registers = place.words < available ? place.words : available;
     if (t->aggregate_stack && b.size && (large || place.registers < place.words)) {
         place.registers = 0;
     } else if (t->aggregate_full && place.registers < place.words) {
-        *reg = t->argc;
+        *reg = t->registers.argc;
         place.registers = 0;
     }
     place.reg = *reg;
@@ -323,9 +507,9 @@ static unsigned indirect_result_register(const types::Target *target, source::Lo
 {
     if (target->indirect_result < 64)
         return target->indirect_result;
-    if (!target->argc)
+    if (!target->registers.argc)
         abi::fail(loc, "target lacks an aggregate return pointer register", target->name);
-    return target->args[(*reg)++];
+    return target->registers.args[(*reg)++];
 }
 
 typedef struct {
@@ -343,7 +527,7 @@ impl Emitter {
         CallLayout layout = {0};
         const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : nullptr;
         unsigned a, reg = code_byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
-        if (reg && !self->target->argc)
+        if (reg && !self->target->registers.argc)
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
         if (self->target->win64)
             layout.space = WIN64_SHADOW_SIZE;
@@ -523,7 +707,7 @@ impl Emitter {
                     continue;
             }
             for (i = 0; i < place.words; ++i) {
-                unsigned reg = i < place.registers ? target->args[place.reg + i] : target->scratch[0];
+                unsigned reg = i < place.registers ? target->registers.args[place.reg + i] : target->scratch[0];
                 if (!b.size) {
                     self->read_value(&op->args[a], reg);
                     if (target->packed_arguments && i < place.registers)
@@ -554,7 +738,7 @@ impl Emitter {
             }
         } else if (op->type != types::VOID) {
             self->canonical_i32(op->loc, target->result, op->type);
-            self->stack_store(op->loc, target->result, self->slot(op->result), 0);
+            self->write_location(op->loc, op->result, target->result);
         }
     }
 
@@ -621,7 +805,7 @@ impl Emitter {
             self->emit("narrow.i16.high", loc, value, 0);
             self->emit("narrow.i16s.low", loc, value, 0);
         }
-        self->stack_store(loc, value, self->slot(op->result), 0);
+        self->write_location(loc, op->result, value);
     }
 
     void memory(const types::Operation *op)
@@ -647,7 +831,7 @@ impl Emitter {
             self->emit(op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
         else
             self->emit(op->type == types::I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
-        self->stack_store(op->loc, a, self->slot(op->result), 0);
+        self->write_location(op->loc, op->result, a);
     }
 
     void compare(const types::Operation *op)
@@ -661,7 +845,63 @@ impl Emitter {
             self->emit("cmp.diff", op->loc, a, b);
             self->emit(!abi::strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
         }
-        self->stack_store(op->loc, a, self->slot(op->result), 0);
+        self->write_location(op->loc, op->result, a);
+    }
+
+    unsigned location_id(unsigned id) const
+    {
+        unsigned reg = self->locations[id].reg;
+        return reg ? reg : 64 + self->locations[id].slot;
+    }
+
+    void parallel_copy(const types::Edge *edge, const types::Block *block, source::Location loc)
+    {
+        unsigned source[types::MAX_ARGS], destination[types::MAX_ARGS];
+        unsigned active = 0, scratch = self->target->scratch[0], save = self->target->scratch[1];
+        for (unsigned i = 0; i < edge->argc; ++i) {
+            const types::Value *value = &edge->args[i];
+            source[i] = COPY_MATERIALIZE;
+            if (value->name[0]) {
+                unsigned id = (unsigned)abi::ir_value(self->function, value->name);
+                if (!stack_object(self->function, id))
+                    source[i] = self->location_id(id);
+            }
+            destination[i] = self->location_id(block->param_base + i);
+            if (source[i] != destination[i])
+                active |= 1U << i;
+        }
+        while (active) {
+            unsigned pending = active;
+            for (unsigned i = 0; i < edge->argc; ++i) {
+                if (!(active & (1U << i)))
+                    continue;
+                unsigned j;
+                for (j = 0; j < edge->argc; ++j)
+                    if ((active & (1U << j)) && destination[i] == source[j])
+                        break;
+                if (j != edge->argc)
+                    continue;
+                unsigned id = block->param_base + i;
+                unsigned reg = self->locations[id].reg ? self->locations[id].reg : scratch;
+                if (source[i] == COPY_SAVED)
+                    self->move_register(loc, reg, save);
+                else
+                    self->read_value(&edge->args[i], reg);
+                if (!self->locations[id].reg)
+                    self->write_location(loc, id, reg);
+                active &= ~(1U << i);
+            }
+            if (active != pending)
+                continue;
+            /* Save the old destination of one move to open a cycle. */
+            unsigned i = 0;
+            while (!(active & (1U << i)))
+                ++i;
+            self->read_location(loc, block->param_base + i, save);
+            for (unsigned j = 0; j < edge->argc; ++j)
+                if ((active & (1U << j)) && source[j] == destination[i])
+                    source[j] = COPY_SAVED;
+        }
     }
 
     void edge(const types::Edge *edge, source::Location loc)
@@ -669,6 +909,11 @@ impl Emitter {
         unsigned id = (unsigned)abi::ir_block(self->function, edge->label);
         const types::Block *block = &self->function->block[id];
         unsigned i, reg = self->target->scratch[0];
+        if (self->locations) {
+            self->parallel_copy(edge, block, loc);
+            self->forward(loc, id, types::FIX_BLOCK);
+            return;
+        }
         for (i = 0; i < edge->argc; ++i) {
             self->read_value(&edge->args[i], reg);
             self->stack_store(loc, reg, 8 * i, 0);
@@ -701,7 +946,7 @@ impl Emitter {
                 continue;
             }
             for (i = 0; i < place.words; ++i) {
-                unsigned value = i < place.registers ? t->args[place.reg + i] : t->scratch[0];
+                unsigned value = i < place.registers ? t->registers.args[place.reg + i] : t->scratch[0];
                 if (i >= place.registers)
                     self->load_argument(f->loc, value, stack_base + place.stack + (i - place.registers) * 8,
                                         f->def[a].type, f->def[a].narrow);
@@ -710,7 +955,10 @@ impl Emitter {
                         self->narrow_argument(f->loc, value, f->def[a].narrow);
                     self->canonical_i32(f->loc, value, f->def[a].type);
                 }
-                self->stack_store(f->loc, value, direct ? self->parameters[a] + i * 8 : self->slot(a), 0);
+                if (direct)
+                    self->stack_store(f->loc, value, self->parameters[a] + i * 8, 0);
+                else
+                    self->write_location(f->loc, a, value);
             }
             if (direct) {
                 unsigned pointer = t->scratch[0];
@@ -752,9 +1000,13 @@ impl Emitter {
         const types::Target *t = self->target;
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
-        unsigned i, b, a, first_fix = self->code->fix_count;
+        unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
         f->offset = self->code->size;
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
+        if (m->optimization == types::OPT_BASIC && t->registers.leaf && is_leaf_scalar(f)) {
+            self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
+            slots = allocate_leaf(f, t->registers.leaf, self->locations);
+        }
 
         for (i = 0; i < f->operations; ++i) {
             const types::Operation *op = &f->op[i];
@@ -762,7 +1014,7 @@ impl Emitter {
             if ((op->kind == types::CALL || op->kind == types::ICALL) && !coverage_marker(m, op)) {
                 self->save_link = !t->stack_return;
                 size = self->call_layout(op, m).space;
-            } else if (op->kind == types::BR || op->kind == types::CBR) {
+            } else if (!self->locations && (op->kind == types::BR || op->kind == types::CBR)) {
                 size = op->edges[0].argc * 8;
                 if (op->edges[1].argc * 8 > size)
                     size = op->edges[1].argc * 8;
@@ -770,7 +1022,7 @@ impl Emitter {
             if (size > self->reserve)
                 self->reserve = size;
         }
-        self->link_slot = self->slot(f->definitions);
+        self->link_slot = self->reserve + 8 * slots;
         self->frame = self->link_slot + 8 * self->save_link;
         if (self->save_link && t->frame_register < 64) {
             self->frame_record = align_up(self->link_slot, 16);
@@ -901,7 +1153,7 @@ impl Emitter {
                     } else if (op->type == types::I32 || !abi::strcmp(op->name, "sext")) {
                         self->emit(op->type == types::I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
                     }
-                    self->stack_store(op->loc, reg, self->slot(op->result), 0);
+                    self->write_location(op->loc, op->result, reg);
                     break;
                 }
                 case types::ADDRESS: {
@@ -910,7 +1162,7 @@ impl Emitter {
                         self->forward(op->loc, (unsigned)id, types::FIX_OBJECT);
                     else
                         self->forward(op->loc, (unsigned)abi::ir_function(m, op->name), types::FIX_FUNCTION_ADDRESS);
-                    self->stack_store(op->loc, t->scratch[0], self->slot(op->result), 0);
+                    self->write_location(op->loc, op->result, t->scratch[0]);
                     break;
                 }
                 }
@@ -926,6 +1178,8 @@ impl Emitter {
         }
         self->code->fix_count = a;
         f->size = self->code->size - f->offset;
+        abi::host_resize(self->locations, 0);
+        self->locations = nullptr;
         abi::host_resize(self->objects, 0);
     }
 }
@@ -1009,14 +1263,14 @@ extern "C" void code_bind_main(types::Code *code, const types::Target *target, c
         abi::fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", nullptr);
     if (main->argc) {
         Emitter e = {0};
-        if (target->argc < 2)
+        if (target->registers.argc < 2)
             abi::fail(loc, "executable entry requires two argument registers", target->name);
         /* Keep the return address set by _start's call to this trampoline. */
         e.code = code;
         e.target = target;
         entry = code->size;
-        e.emit("entry.argc", loc, target->args[0], target->stack);
-        e.emit("entry.argv", loc, target->args[1], target->stack);
+        e.emit("entry.argc", loc, target->registers.args[0], target->stack);
+        e.emit("entry.argv", loc, target->registers.args[1], target->stack);
         {
             types::size_t jump = code->size;
             const types::Rule *long_jump = abi::target_rule(target, "jump.long");
@@ -1044,12 +1298,12 @@ static void bind_syscall(types::Code *code, const types::Target *target, types::
     for (arg = 0; arg < f->argc; ++arg)
         if (f->def[arg].type != types::I64)
             abi::fail(loc, "invalid runtime syscall signature", f->name);
-    if (target->argc < f->argc && !(target->syscall_stack && target->argc == 6))
+    if (target->registers.argc < f->argc && !(target->syscall_stack && target->registers.argc == 6))
         abi::fail(loc, "target cannot pass runtime syscall arguments", target->name);
     e.code = code;
     e.target = target;
     f->offset = code->size;
-    e.emit("syscall.number", loc, target->syscall_stack ? 0 : target->args[6], 0);
+    e.emit("syscall.number", loc, target->syscall_stack ? 0 : target->registers.args[6], 0);
     e.emit("syscall.enter", loc, 0, 0);
     e.emit("return", loc, 0, 0);
     f->size = code->size - f->offset;
