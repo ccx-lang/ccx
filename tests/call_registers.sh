@@ -65,12 +65,22 @@ typedef unsigned long long U64;
 extern U64 clobber(U64 a, U64 b);
 extern U64 probe(U64 keep, U64 (*indirect)(U64, U64));
 extern U64 register_stack_call(U64 keep);
+extern U64 register_disjoint_call(U64 keep, int invoke);
+extern U64 register_outgoing_call(U64 keep);
+extern U64 register_result_at_call(U64 input);
+extern U64 register_loop_call(U64 input, U64 limit);
 
 int main(void)
 {
     const U64 keep = 0xFBADBEEF01234567ULL;
     assert(probe(keep, clobber) == keep + ((keep + 17) ^ (keep + 86)));
     assert(register_stack_call(keep) == keep + keep + 83);
+    assert(register_disjoint_call(keep, 0) == keep);
+    assert(register_disjoint_call(keep, 1) == 31);
+    assert(register_outgoing_call(keep) == keep);
+    assert(register_result_at_call(keep) == keep + 7);
+    assert(register_loop_call(keep, 0) == keep);
+    assert(register_loop_call(keep, 4) == keep + 6);
     return 0;
 }
 SOURCE
@@ -84,6 +94,24 @@ otool -tvV "$tmp/call-O1.o" > "$tmp/allocated.s"
 grep -q 'str.*x19, \[sp' "$tmp/allocated.s"
 grep -q 'ldr.*x19, \[sp' "$tmp/allocated.s"
 grep -q 'blr' "$tmp/allocated.s"
+
+function_body()
+{
+    awk -v symbol="_$1:" '
+        $0 == symbol { printing = 1; next }
+        printing && /^[^[:space:]]+:/ { exit }
+        printing { print }
+    ' "$tmp/allocated.s"
+}
+
+for func in register_disjoint_call register_result_at_call; do
+    function_body "$func" > "$tmp/part.s"
+    grep -Eq '[[:space:]]bl[[:space:]]' "$tmp/part.s"
+    if grep -Eq '(^|[^[:alnum:]_])x(19|2[0-8])([^[:alnum:]_]|$)' "$tmp/part.s"; then exit 1; fi
+done
+function_body register_outgoing_call > "$tmp/part.s"
+grep -q 'str.*x19, \[sp' "$tmp/part.s"
+grep -q 'ldr.*x19, \[sp' "$tmp/part.s"
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
 sed 's/abi\.call\.preserved .*/abi.call.preserved 19;/' "targets/$target.target" > "$tmp/reduced.target"

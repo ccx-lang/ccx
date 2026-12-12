@@ -19,3 +19,45 @@ entry:
   %result = add.wrap.i64 %keep, %call
   ret %result
 }
+
+func @register_disjoint_call(%keep: i64, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, invoke, keep_path
+invoke:
+  %answer = call i64 @clobber(11, 20)
+  ret %answer
+keep_path:
+  ret %keep
+}
+
+func @register_outgoing_call(%keep: i64) -> i64 {
+entry:
+  %ignored = call i64 @clobber(11, 20)
+  br after
+after:
+  ret %keep
+}
+
+func @register_result_at_call(%input: i64) -> i64 {
+entry:
+  %result = call i64 @clobber(%input, 7)
+  br after
+after:
+  ret %result
+}
+
+func @register_loop_call(%input: i64, %limit: i64) -> i64 {
+entry:
+  br head(0, %input)
+head(%index: i64, %value: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke(%index), done
+done:
+  ret %value
+invoke(%step: i64):
+  %result = call i64 @clobber(%value, %step)
+  br latch
+latch:
+  %next = add.wrap.i64 %step, 1
+  br head(%next, %result)
+}

@@ -28,11 +28,12 @@ enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
 
 typedef struct {
     types::uint64_t use[LIVE_WORDS], def[LIVE_WORDS], in[LIVE_WORDS];
-    unsigned successors[2], count;
+    unsigned successors[2], count, last_call;
 } LiveBlock;
 
 typedef struct {
     unsigned first, last, next;
+    unsigned across_call;
 } LiveInterval;
 
 static int call_operation(const types::Operation *op)
@@ -86,6 +87,13 @@ static types::uint64_t live_out(const LiveBlock *blocks, const LiveBlock *block,
     return values;
 }
 
+/* Calls are recorded as one-based instruction indices. A result defined by
+   that call is available only after the caller-saved registers are clobbered. */
+static int defined_before_call(const types::Definition *def, unsigned block, unsigned call)
+{
+    return def->block != (int)block || def->order + 1 < (int)call;
+}
+
 static void measure_intervals(const types::Function *f, LiveInterval *intervals)
 {
     LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
@@ -99,6 +107,7 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
         unsigned block = def->block < 0 ? 0 : (unsigned)def->block;
         unsigned point = def->order < 0 ? 4 * f->block[block].first : 4 * (unsigned)def->order + 2;
         intervals[id].first = intervals[id].last = point;
+        intervals[id].across_call = 0;
         /* Function arguments are set in the prologue, which a jump to entry skips. */
         if (def->block >= 0)
             blocks[block].def[id / 64] |= 1ULL << (id % 64);
@@ -111,8 +120,9 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
         for (unsigned e = 0; e < live->count; ++e)
             live->successors[e] = (unsigned)abi::ir_block(f, term->edges[e].label);
         for (unsigned i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
             types::OperationInputs inputs;
-            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            abi::ir_operation_inputs(&inputs, f, op);
             for (unsigned a = 0; a < inputs.count; ++a) {
                 if (!inputs.values[a]->name[0])
                     continue;
@@ -120,10 +130,15 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
                 if (stack_object(f, id))
                     continue;
                 extend_interval(&intervals[id], 4 * i + 1);
+                if (live->last_call && defined_before_call(&f->def[id], b, live->last_call))
+                    intervals[id].across_call = 1;
                 types::uint64_t bit = 1ULL << (id % 64);
                 if (!(live->def[id / 64] & bit))
                     live->use[id / 64] |= bit;
             }
+            /* The call's operands are consumed before it clobbers registers. */
+            if (call_operation(op))
+                live->last_call = i + 1;
         }
     }
 
@@ -148,11 +163,15 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
         for (unsigned word = 0; word < words; ++word) {
             types::uint64_t in = live->in[word], out = live_out(blocks, live, word);
             for (unsigned bit = 0; in || out; ++bit, in >>= 1, out >>= 1) {
-                LiveInterval *interval = &intervals[64 * word + bit];
+                unsigned id = 64 * word + bit;
+                LiveInterval *interval = &intervals[id];
                 if (in & 1)
                     extend_interval(interval, 4 * block->first);
-                if (out & 1)
+                if (out & 1) {
                     extend_interval(interval, 4 * (block->end - 1) + 1);
+                    if (live->last_call && defined_before_call(&f->def[id], b, live->last_call))
+                        interval->across_call = 1;
+                }
             }
         }
     }
@@ -165,7 +184,7 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
     unsigned points = 4 * f->operations;
     unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
-    unsigned active[64] = {0}, slots = 0, next_call = 0;
+    unsigned active[64] = {0}, slots = 0;
     abi::memset(starts, 0, points * sizeof *starts);
     abi::memset(locations, 0, f->definitions * sizeof *locations);
     measure_intervals(f, intervals);
@@ -177,13 +196,8 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
         starts[interval->first] = id;
     }
     for (unsigned point = 0; point < points; ++point) {
-        /* Call operands can use caller-saved registers. Values alive after the call
-           need preserved registers or stack slots. Treat a call result as a new definition. */
-        while (next_call < f->operations && (4 * next_call + 2 <= point || !call_operation(&f->op[next_call])))
-            ++next_call;
         for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
-            types::uint64_t mask = next_call < f->operations && 4 * next_call + 2 <= intervals[id - 1].last
-                                 ? registers->preserved : registers->leaf;
+            types::uint64_t mask = intervals[id - 1].across_call ? registers->preserved : registers->leaf;
             /* A value keeps its assigned location throughout its interval. Under pressure,
                subsequent values receive their own spill slots. */
             for (unsigned reg = 1; reg < 64; ++reg) {
