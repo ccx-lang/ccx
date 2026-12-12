@@ -1845,6 +1845,7 @@ static int optimize_loops(types::Function *f, PassState *state)
 typedef struct {
     unsigned address, index, parameter;
     types::uint64_t scale;
+    const types::Value *bias;
 } AddressRecurrence;
 
 typedef struct {
@@ -1915,13 +1916,32 @@ static int shares_address_step(const LoopAddresses *p, const types::Function *f,
            r->scale * first == r->scale * second;
 }
 
+/* Return whether the initial index needs an addition in the preheader. */
+static int initial_address_index(const AddressRecurrence *r, const types::Value *initial, types::Value *index)
+{
+    *index = *initial;
+    if (!r->bias)
+        return 0;
+    if (value_is(initial, 0)) {
+        *index = *r->bias;
+        return 0;
+    }
+    if (!initial->name[0] && !r->bias->name[0]) {
+        index->integer = signed_value((types::uint64_t)initial->integer + (types::uint64_t)r->bias->integer, 64);
+        return 0;
+    }
+    return 1;
+}
+
 static int recurrence_cost(const LoopAddresses *p, const types::Function *f, const LoopGraph *g,
                            const types::Target *target, const types::Rule *immediate,
                            unsigned header, unsigned address_block, const AddressRecurrence *r)
 {
     unsigned preheader = p->entry[header], e;
     const types::Value *initial = &f->op[f->block[preheader].end - 1].edges[0].args[r->index];
-    int cost = initial->name[0] ? 2 : ((types::uint64_t)initial->integer * r->scale != 0);
+    types::Value index;
+    int addition = initial_address_index(r, initial, &index);
+    int cost = addition + (addition || index.name[0] ? 2 : ((types::uint64_t)index.integer * r->scale != 0));
     unsigned char skipped[types::MAX_BLOCKS] = {0};
     reach_without(g, header, address_block, skipped);
     for (e = g->incoming[header]; e; e = g->next[e - 1]) {
@@ -1946,6 +1966,42 @@ static int recurrence_cost(const LoopAddresses *p, const types::Function *f, con
     return cost;
 }
 
+static int address_index(const types::Function *f, const types::Definition *def, unsigned header,
+                         AddressRecurrence *r)
+{
+    unsigned id = (unsigned)(def - f->def);
+    unsigned index = id - f->block[header].param_base;
+    if (index >= f->block[header].argc)
+        return 0;
+    r->parameter = id;
+    r->index = index;
+    return 1;
+}
+
+static int biased_address_index(const LoopAddresses *p, const types::Function *f, const unsigned char *member,
+                                const types::Definition *offset, unsigned header, AddressRecurrence *r)
+{
+    if (offset->order < 0 || !member[offset->block] || p->replaced[offset->order] ||
+        p->uses[offset - f->def] != 1)
+        return 0;
+    const types::Operation *sum = &f->op[offset->order];
+    if (sum->type != types::I64 || binary_operation(sum) != BIN_ADD)
+        return 0;
+    for (unsigned a = 0; a < 2; ++a) {
+        const types::Value *index = &sum->args[a], *bias = &sum->args[a ^ 1];
+        if (!index->name[0] || !address_index(f, address_definition(p, f, index), header, r))
+            continue;
+        if (bias->name[0]) {
+            const types::Definition *fixed = address_definition(p, f, bias);
+            if (fixed->block >= 0 && member[fixed->block])
+                return 0;
+        }
+        r->bias = bias;
+        return 1;
+    }
+    return 0;
+}
+
 static void plan_address(LoopAddresses *p, const types::Function *f, const LoopGraph *g,
                          const types::Target *target, const types::Rule *immediate, const unsigned char *member,
                          unsigned header, unsigned block, unsigned address)
@@ -1953,7 +2009,7 @@ static void plan_address(LoopAddresses *p, const types::Function *f, const LoopG
     const types::Operation *op = &f->op[address], *mul;
     const types::Definition *product, *index;
     const types::Value *induction;
-    AddressRecurrence recurrence;
+    AddressRecurrence recurrence = {0};
     int cost;
     unsigned operations, definitions;
     if (op->kind != types::PTRADD || !op->args[1].name[0] || p->replaced[address])
@@ -1968,9 +2024,8 @@ static void plan_address(LoopAddresses *p, const types::Function *f, const LoopG
     if (!induction || recurrence.scale <= 1)
         return;
     index = address_definition(p, f, induction);
-    recurrence.parameter = (unsigned)(index - f->def);
-    recurrence.index = recurrence.parameter - f->block[header].param_base;
-    if (recurrence.index >= f->block[header].argc)
+    if (!address_index(f, index, header, &recurrence) &&
+        !biased_address_index(p, f, member, index, header, &recurrence))
         return;
     if (op->args[0].name[0]) {
         const types::Definition *base = address_definition(p, f, &op->args[0]);
@@ -1982,14 +2037,17 @@ static void plan_address(LoopAddresses *p, const types::Function *f, const LoopG
     cost = recurrence_cost(p, f, g, target, immediate, header, block, &recurrence);
     if (cost < 0)
         return;
-    operations = p->operations - 2 + (unsigned)cost;
-    definitions = p->definitions - 1 + (unsigned)cost;
+    unsigned extra = recurrence.bias != nullptr;
+    operations = p->operations - 2 - extra + (unsigned)cost;
+    definitions = p->definitions - 1 - extra + (unsigned)cost;
     if (operations > types::MAX_IR_OPS || definitions > types::MAX_VALUES)
         return;
     p->items[p->count++] = recurrence;
     p->operations = operations;
     p->definitions = definitions;
     p->replaced[address] = p->replaced[product->order] = 1;
+    if (recurrence.bias)
+        p->replaced[index->order] = 1;
 }
 
 static void plan_address_loop(LoopAddresses *p, const types::Function *f, const LoopGraph *g,
@@ -2014,9 +2072,11 @@ static void plan_address_loop(LoopAddresses *p, const types::Function *f, const 
     p->end[header] = p->count;
 }
 
+enum { STRIDE_POINTER, STRIDE_SCALE, STRIDE_INDEX };
+
 static void stride_operation(Rewrite *out, const types::Function *f, unsigned block, unsigned *serial,
                              types::Value *result, const types::Value *left, const types::Value *right,
-                             int multiply)
+                             unsigned operation)
 {
     types::Operation *op = &out->operations[out->op_count];
     types::Definition *def = &out->definitions[out->def_count];
@@ -2024,9 +2084,9 @@ static void stride_operation(Rewrite *out, const types::Function *f, unsigned bl
     abi::memset(op, 0, sizeof *op);
     abi::memset(def, 0, sizeof *def);
     op->loc = loc;
-    op->kind = multiply ? types::BINARY : types::PTRADD;
-    op->type = multiply ? types::I64 : types::PTR;
-    abi::strcpy(op->name, multiply ? "mul.wrap.i64" : "add.wrap.i64");
+    op->kind = operation == STRIDE_POINTER ? types::PTRADD : types::BINARY;
+    op->type = operation == STRIDE_POINTER ? types::PTR : types::I64;
+    abi::strcpy(op->name, operation == STRIDE_SCALE ? "mul.wrap.i64" : "add.wrap.i64");
     op->args[0] = *left;
     op->args[1] = *right;
     def->loc = loc;
@@ -2050,11 +2110,14 @@ static void recurrence_argument(Rewrite *out, const types::Function *f, const Lo
     types::Value base, offset = {initial->loc, "", 0};
     if (block == p->entry[header]) {
         base = address->args[0];
-        if (initial->name[0]) {
+        types::Value index;
+        if (initial_address_index(r, initial, &index))
+            stride_operation(out, f, block, serial, &index, initial, r->bias, STRIDE_INDEX);
+        if (index.name[0]) {
             offset.integer = signed_value(r->scale, 64);
-            stride_operation(out, f, block, serial, &offset, initial, &offset, 1);
+            stride_operation(out, f, block, serial, &offset, &index, &offset, STRIDE_SCALE);
         } else {
-            offset.integer = signed_value((types::uint64_t)initial->integer * r->scale, 64);
+            offset.integer = signed_value((types::uint64_t)index.integer * r->scale, 64);
         }
     } else {
         types::uint64_t step = 0;
@@ -2064,7 +2127,7 @@ static void recurrence_argument(Rewrite *out, const types::Function *f, const Lo
         offset.integer = signed_value(r->scale * step, 64);
     }
     if (offset.name[0] || offset.integer)
-        stride_operation(out, f, block, serial, result, &base, &offset, 0);
+        stride_operation(out, f, block, serial, result, &base, &offset, STRIDE_POINTER);
     else
         *result = base;
 }

@@ -128,6 +128,15 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=ir -O1 tests/language/address_recurrence.ccx -o "$tmp/source_addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %v[0-9]+, 8$' "$tmp/source_addresses.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/biased_address_recurrence.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/biased_addresses.ir"
+    sed -n '/^func @biased(/,/^}/p' "$tmp/biased_addresses.ir" > "$tmp/biased.ir"
+    grep -Fxq 'head(%index: i64, %iteration: i64, %cursor: ptr):' "$tmp/biased.ir"
+    grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 8$' "$tmp/biased.ir"
+    grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 24$' "$tmp/biased.ir"
+    "$ccx" --emit=ir -O1 "$tmp/biased_addresses.ir" -o "$tmp/biased_again.ir"
+    cmp "$tmp/biased_addresses.ir" "$tmp/biased_again.ir"
+
     sed "s/^target .*/target $target/" tests/ir/loop_exits.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loop_exits.ir"
     test "$(grep -c '^ccx\.exit\.[0-9]' "$tmp/loop_exits.ir")" -eq 3
@@ -170,7 +179,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
                    tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
                    tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/loop_parameters.ir \
-                   tests/ir/address_recurrence.ir \
+                   tests/ir/address_recurrence.ir tests/ir/biased_address_recurrence.ir \
                    tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do

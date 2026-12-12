@@ -2681,6 +2681,42 @@ void preserves_shared_products_bypassed_addresses_and_variable_recurrences(void)
 
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void initializes_address_recurrences_with_loop_invariant_biases(void)
+{
+    optimize(abi::host_read("tests/ir/biased_address_recurrence.ir"));
+    const types::Function *f = function("biased");
+    parameter(f, "head", 2, "cursor", types::PTR);
+    assert(!defined(f, "shifted") && !defined(f, "scaled"));
+    const types::Operation *entry = defining(f, last(f, "entry")->edges[0].args[2].name);
+    named(&entry->args[0], "base");
+    const types::Operation *scale = defining(f, entry->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
+    literal(&scale->args[1], 8);
+    const types::Operation *sum = defining(f, scale->args[0].name);
+    assert(!abi::strcmp(sum->name, "add.wrap.i64"));
+    named(&sum->args[0], "start");
+    named(&sum->args[1], "bias");
+    const types::Operation *latch = last(f, "latch");
+    literal(&defining(f, latch->edges[0].args[2].name)->args[1], 8);
+    literal(&defining(f, latch->edges[1].args[2].name)->args[1], 24);
+
+    f = function("wrap_zero");
+    named(&last(f, "entry")->edges[0].args[2], "base");
+    literal(&defining(f, last(f, "latch")->edges[0].args[2].name)->args[1], -8);
+    f = function("from_zero");
+    parameter(f, "head", 1, "cursor", types::PTR);
+    entry = defining(f, last(f, "entry")->edges[0].args[1].name);
+    scale = defining(f, entry->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
+    named(&scale->args[0], "bias");
+    literal(&scale->args[1], 8);
+    position(function("shared"), "shifted", "head");
+    position(function("shared"), "scaled", "head");
+    position(function("changing"), "scaled", "head");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void respects_address_recurrence_table_capacity(void)
 {
     for (unsigned variant = 0; variant < 6; ++variant) {
@@ -2724,6 +2760,40 @@ void respects_address_recurrence_table_capacity(void)
             assert(f->operations == calls + (wrapped_initial ? 8 : variant ? 7 : 5) && !defined(f, "s"));
             parameter(f, "head", 1, "p", types::PTR);
         }
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void accounts_for_biased_address_setup_at_capacity(void)
+{
+    for (unsigned variant = 0; variant < 4; ++variant) {
+        int definitions = variant >= 2;
+        int room = variant % 2;
+        unsigned calls = definitions ? types::MAX_VALUES - 10 : types::MAX_IR_OPS - 7;
+        calls -= room;
+        start_text();
+        put(definitions ? "extern @get() -> i32;\n" : "extern @effect() -> void;\n");
+        put("func @full(%base: ptr, %initial: i64, %bias: i64, %again: i32) -> ptr {\nentry:\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (definitions) {
+                put("  %x");
+                put_number(i);
+                put(" = call i32 @get()\n");
+            } else {
+                put("  call void @effect()\n");
+            }
+        }
+        put("  br head(%initial)\n"
+            "head(%i: i64):\n  %sum = add.wrap.i64 %i, %bias\n"
+            "  %s = mul.wrap.i64 %sum, 8\n  %p = ptradd %base, %s\n"
+            "  %next = add.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n"
+            "done:\n  ret %p\n}\n");
+        optimize(text);
+        const types::Function *f = function("full");
+        assert(block(f, "head")->argc == (room ? 2 : 1));
+        assert(f->operations == calls + (room ? 8 : 7));
+        assert(f->definitions == calls * definitions + (room ? 11 : 9));
     }
 }
 
