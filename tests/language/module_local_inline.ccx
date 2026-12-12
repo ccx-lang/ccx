@@ -1,0 +1,58 @@
+module tests.module_local_inline;
+
+static int calls;
+static volatile int slot;
+
+static int mark(int value)
+{
+    ++calls;
+    return value;
+}
+
+static int pick(int value, int ignored)
+{
+    return value + 2;
+}
+
+static volatile int *address(void)
+{
+    return &slot;
+}
+
+static void set(volatile int *p, int value)
+{
+    *p = value;
+}
+
+static int read_slot(volatile int *p)
+{
+    return *p;
+}
+
+static int optional_read(int flag, volatile int *p)
+{
+    return flag ? read_slot(p) : 0;
+}
+
+static int bigger(unsigned long long a, unsigned long long b)
+{
+    return a > b;
+}
+
+static int narrow(unsigned char value)
+{
+    return value;
+}
+
+int main(void)
+{
+    volatile int *p = address();
+    int picked = pick(mark(19), mark(123));
+    set(p, 17);
+    if (*p != 17 || calls != 2)
+        return 1;
+    set(p, 9);
+    if (optional_read(0, nullptr) != 0)
+        return 2;
+    return picked + calls + optional_read(1, p) + bigger(4294967296ULL, 1) + narrow(9);
+}

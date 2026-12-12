@@ -145,6 +145,88 @@ static void named(const types::Value *v, const char *name)
     assert(!abi::strcmp(v->name, name));
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void inlines_owned_calls_in_operand_and_effect_order(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "local global @data data 4, 4;\n"
+          "local func @address() -> ptr {\nentry:\n  %p = addr @data\n  ret %p\n}\n"
+          "local func @write(%p: ptr, %n: i32) -> void {\nentry:\n"
+          "  store volatile i32 %p, %n, align 4\n  ret\n}\n"
+          "local func @less(%a: i64, %b: i64) -> i32 {\nentry:\n"
+          "  %l = cmp lt.u i64 %a, %b\n  ret %l\n}\n"
+          "func @caller(%ccx.inline.0: i64, %y: i64, %out: ptr) -> i32 {\nentry:\n"
+          "  %sum = add.wrap.i64 %ccx.inline.0, %y\n  %p = call ptr @address()\n"
+          "  call void @write(%p, 13)\n  call void @write(%out, 9)\n"
+          "  %l = call i32 @less(%sum, %y)\n  ret %l\n}\n");
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *f = function("caller");
+    check_tables(f);
+    assert(f->operations == 6 && !count(f, types::CALL));
+    assert(!function("address")->declared && function("address")->internal);
+    assert(f->op[1].kind == types::ADDRESS && !abi::strcmp(f->op[1].name, "data"));
+    assert(!abi::strcmp(f->def[f->op[1].result].name, "ccx.inline.1"));
+    named(&f->op[2].args[0], f->def[f->op[1].result].name);
+    named(&f->op[3].args[0], "out");
+    literal(&f->op[2].args[1], 13);
+    literal(&f->op[3].args[1], 9);
+    assert(f->op[2].kind == types::STORE && f->op[2].volatile_access && f->op[2].alignment == 4);
+    assert(f->op[3].kind == types::STORE && f->op[3].volatile_access && f->op[3].alignment == 4);
+    assert(f->op[4].kind == types::COMPARE && f->op[4].type == types::I64);
+    assert(f->def[f->op[4].result].type == types::I32);
+    named(&f->op[4].args[0], "sum");
+    named(&f->op[4].args[1], "y");
+    named(&f->op[5].args[0], f->def[f->op[4].result].name);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_calls_across_ownership_and_abi_boundaries(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "local func @other() -> i32 {\nentry:\n  ret 4\n}\n"
+          "local func @unowned() -> i32 {\nentry:\n  ret 3\n}\n"
+          "func @public() -> i32 {\nentry:\n  ret 2\n}\n"
+          "local func @narrow(%v: i8s) -> i32 {\nentry:\n  ret %v\n}\n"
+          "local func @copy(%p: byval(4, 4)) -> i32 {\nentry:\n"
+          "  %v = load i32 %p\n  ret %v\n}\n"
+          "local func @nothing() -> void {\nentry:\n  ret\n}\n"
+          "local func @nested() -> i32 {\nentry:\n  %x = call i32 @public()\n  ret %x\n}\n"
+          "local func @aggregate(%p: ptr) -> byval(4, 4) {\nentry:\n  ret %p\n}\n"
+          "func @caller(%p: ptr) -> i32 {\nentry:\n"
+          "  %a = call i32 @other()\n  %b = call i32 @unowned()\n  %c = call i32 @public()\n"
+          "  %d = call i32 @narrow(42)\n  %e = call i32 @copy(%p)\n  call void @nothing()\n"
+          "  %g = call i32 @nested()\n"
+          "  %fn = addr @other\n  %v = icall i32 %fn()\n  ret %v\n}\n"
+          "func @return_buffer(%out: ptr, %p: ptr) -> void {\nentry:\n"
+          "  call byval(4, 4) %out, @aggregate(%p)\n  ret\n}\n"
+          "func @without_owner() -> i32 {\nentry:\n  %v = call i32 @unowned()\n  ret %v\n}\n");
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    owners.functions[0] = 2;
+    owners.functions[1] = 0;
+    owners.functions[module.count - 1] = 0;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *f = function("caller");
+    check_tables(f);
+    assert(count(f, types::CALL) == 6 && count(f, types::ICALL) == 1);
+    assert(!abi::strcmp(f->op[0].name, "other") && !abi::strcmp(f->op[1].name, "unowned"));
+    assert(!abi::strcmp(f->op[2].name, "public") && !abi::strcmp(f->op[3].name, "narrow"));
+    assert(!abi::strcmp(f->op[4].name, "copy") && !abi::strcmp(f->op[5].name, "nested"));
+    assert(f->op[6].kind == types::ADDRESS);
+    f = function("return_buffer");
+    assert(f->op[0].kind == types::CALL && f->op[0].return_layout.size == 4);
+    named(&f->op[0].destination, "out");
+    assert(count(function("without_owner"), types::CALL) == 1);
+}
+
 static void parameter(const types::Function *f, const char *name, unsigned index, const char *value,
                       types::Type type)
 {
@@ -190,6 +272,83 @@ static void start_text(void)
 {
     text_size = 0;
     put("ir 1\ntarget riscv64-linux-lp64\n");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void budgets_expanded_bodies_and_call_sites(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    start_text();
+    put("local func @grow(%a: i32) -> i32 {\nentry:\n");
+    put("  %s1 = mul.wrap.i32 %a, 3\n  %s2 = xor.i32 %s1, 117\n  %s3 = shr.u.i32 %s2, 1\n"
+        "  %s4 = add.wrap.i32 %s3, 33\n  %s5 = mul.wrap.i32 %s4, 7\n  %s6 = sub.wrap.i32 %s5, 2\n  ret %s6\n}\n"
+        "local func @identity(%a: i32) -> i32 {\nentry:\n  ret %a\n}\n"
+        "local func @large(%p: ptr) -> void {\nentry:\n");
+    for (unsigned i = 0; i < 7; ++i)
+        put("  store volatile i32 %p, 5\n");
+    put("  ret\n}\n"
+        "func @body_budget(%a: i32) -> i32 {\nentry:\n");
+    for (unsigned i = 0; i < 5; ++i) {
+        put("  %v"); put_number(i); put(" = call i32 @grow(");
+        if (i) {
+            put("%v"); put_number(i - 1);
+        } else {
+            put("%a");
+        }
+        put(")\n");
+    }
+    put("  ret %v4\n}\nfunc @call_budget(%p: ptr) -> i32 {\nentry:\n");
+    for (unsigned i = 0; i < 9; ++i) {
+        put("  %v"); put_number(i); put(" = call i32 @identity(42)\n");
+    }
+    put("  ret %v8\n}\nfunc @body_size(%p: ptr) -> void {\nentry:\n  call void @large(%p)\n  ret\n}\n");
+    parse(text);
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *f = function("body_budget");
+    assert(count(f, types::CALL) == 1 && count(f, types::BINARY) == 24);
+    check_tables(f);
+    f = function("call_budget");
+    assert(count(f, types::CALL) == 1 && !abi::strcmp(f->op[0].name, "identity"));
+    check_tables(f);
+    f = function("body_size");
+    assert(count(f, types::CALL) == 1 && !abi::strcmp(f->op[0].name, "large"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void checks_inline_capacity_before_copying(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    for (unsigned extra = 0; extra < 4; ++extra) {
+        unsigned calls = extra >= 2 ? types::MAX_VALUES - 3 - extra : types::MAX_IR_OPS - 3 + extra;
+        start_text();
+        put("extern @tick() -> void;\nextern @value() -> i32;\n"
+            "local func @inc(%x: i32) -> i32 {\nentry:\n  %a = add.wrap.i32 %x, 1\n  ret %a\n}\n"
+            "func @limit(%x: i32, %a: i32, %b: i32, %c: i32) -> i32 {\nentry:\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (extra >= 2) {
+                put("  %v"); put_number(i); put(" = call i32 @value()\n");
+            } else {
+                put("  call void @tick()\n");
+            }
+        }
+        put("  %result = call i32 @inc(%x)\n  ret %result\n}\n");
+        parse(text);
+        owners.functions[2] = owners.functions[3] = 1;
+        abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+        const types::Function *f = function("limit");
+        assert(count(f, types::CALL) == calls + (extra == 1 || extra == 2));
+        if (extra >= 2)
+            assert(f->definitions == types::MAX_VALUES - (extra == 3));
+        else
+            assert(f->operations == types::MAX_IR_OPS - (extra == 0));
+        check_tables(f);
+    }
 }
 
 static const char promotion_module[] =

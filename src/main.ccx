@@ -126,6 +126,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     const source::Location loc = {0};
     types::Parser p;
     types::Coverage coverage = {0};
+    types::ModuleOwnership owners = {0};
     char *module_text = nullptr;
     unsigned arg;
     int exe, emit_ir, bare, module_input = !abi::strcmp(mode, "module");
@@ -176,7 +177,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
         abi::module_parse_single(input, module_text, &target, &module, coverage_map ? &coverage : nullptr,
-                                 command->wasm_exports, command->wasm_export_count);
+                                 command->wasm_exports, command->wasm_export_count, &owners);
         if (exe) {
             for (unsigned i = 0; i < module.count; ++i) {
                 const types::Function *f = &module.functions[i];
@@ -200,7 +201,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);
     }
-    abi::ir_prepare(&module, &target, command->optimization);
+    abi::ir_prepare_source(&module, &target, command->optimization, module_input ? &owners : nullptr);
 
     if (exe && !bare && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))

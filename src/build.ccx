@@ -1346,7 +1346,7 @@ static void coverage_runtime_module(const types::Target *target, types::Module *
     else
         text->append("    flush_profile();\n", sizeof "    flush_profile();\n" - 1);
     text->append(finish, sizeof finish);
-    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0, nullptr);
     /* This object supplies the counter pointer used by all covered translation units. */
     runtime_link_name(module, active_counts, "ccx.coverage.storage");
     abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
@@ -1907,7 +1907,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         begin = abi::host_monotonic_ns();
     }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
-                         format == types::BUILD_EXECUTABLE || tests ? &owners : nullptr, cache,
+                         format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
+                         cache,
                          format == types::BUILD_HOST_C, coverage, tests);
     {
         int rejected = 0;
@@ -1921,7 +1922,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
         check_mutation_scopes(ir, &owners, build.order, tests);
     }
-    abi::ir_prepare(ir, t, optimization);
+    abi::ir_prepare_source(ir, t, optimization, &owners);
     if (coverage)
         coverage_entry(coverage, ir);
     if (stats->enabled) {
@@ -1993,7 +1994,8 @@ extern "C" void wasm_output_check(const types::Target *target, const char *forma
    an export. The IR keeps path in its source locations, so the caller owns path and text and keeps them
    until the IR module is freed. */
 extern "C" void module_parse_single(const char *path, char *text, const types::Target *target, types::Module *module,
-                                    types::Coverage *coverage, const types::WasmExport *exports, unsigned export_count)
+                                    types::Coverage *coverage, const types::WasmExport *exports, unsigned export_count,
+                                    types::ModuleOwnership *owners)
 {
     Manifest manifest = {0};
     ModuleBuild build = {0};
@@ -2016,7 +2018,7 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     abi::strcpy(build.builtins[1].name, "target.linux");
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
     build.visit(&unit, (source::Location){path, 1, 1}, nullptr);
-    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : nullptr, nullptr, &cache, 0,
+    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : nullptr, owners, &cache, 0,
                          coverage, nullptr);
     if (check_source_usage(&manifest, &unit))
         abi::fail((source::Location){0}, "private definition check failed", nullptr);
@@ -2294,7 +2296,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                        "  return 0;\n"
                        "}\n");
     text->append("", 1);
-    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0, nullptr);
     /* Mutated objects read the mutation switch under its C name. */
     if (suite->mutate)
         runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");

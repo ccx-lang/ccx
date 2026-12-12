@@ -291,7 +291,7 @@ static void exercise(unsigned char kind)
     }
     if (kind == 'M') {
         /* One module that imports target modules only, as single-file compilation accepts. */
-        module_parse_single("input.ccx", host_read("input.c"), &target, &module, NULL, NULL, 0);
+        module_parse_single("input.ccx", host_read("input.c"), &target, &module, NULL, NULL, 0, NULL);
     } else {
         const char *text = host_read("input.c");
         parser_init(&p, "input.ir", text);

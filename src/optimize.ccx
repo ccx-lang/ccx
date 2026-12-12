@@ -2318,10 +2318,186 @@ static void check_target_operations(const types::Target *target, const types::Fu
 
 typedef void (*Pass)(types::Function *, PassState *);
 
-static void run_passes(types::Module *module, const types::Target *target, const Pass *passes, unsigned count)
+enum { INLINE_BODY_LIMIT = 6, INLINE_CALL_LIMIT = 8, INLINE_GROWTH_LIMIT = 24, INLINE_BUCKETS = 4096 };
+
+typedef struct {
+    types::uint16_t callee[types::MAX_IR_OPS];
+    unsigned operations, definitions, calls;
+} InlinePlan;
+
+static int inline_candidate(const types::Function *f)
+{
+    if (!f->internal || f->declared || f->no_return || f->return_layout.size || f->blocks != 1 ||
+        f->operations > INLINE_BODY_LIMIT + 1 || f->definitions - f->argc > INLINE_BODY_LIMIT ||
+        f->op[f->block[0].end - 1].kind != types::RET)
+        return 0;
+    for (unsigned i = 0; i < f->argc; ++i)
+        if (f->def[i].byval.size || f->def[i].narrow != types::ARG_DEFAULT)
+            return 0;
+    for (unsigned i = f->block[0].first; i + 1 < f->block[0].end; ++i) {
+        switch (f->op[i].kind) {
+        case types::BINARY:
+        case types::COMPARE:
+        case types::CAST:
+        case types::PTRADD:
+        case types::PTRDIFF:
+        case types::ADDRESS:
+        case types::LOAD:
+        case types::STORE:
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static unsigned inline_bucket(const types::Module *m, const types::ModuleOwnership *owners,
+                              const types::uint16_t *table, unsigned unit, const char *name)
+{
+    unsigned slot = hash_name(2166136261U ^ unit, name) & (INLINE_BUCKETS - 1), id;
+    while ((id = table[slot]) && (owners->functions[id - 1] != unit || abi::strcmp(m->functions[id - 1].name, name)))
+        slot = (slot + 1) & (INLINE_BUCKETS - 1);
+    return slot;
+}
+
+static void plan_inline_calls(InlinePlan *plan, const types::Module *m, const types::ModuleOwnership *owners,
+                              const types::uint16_t *table, unsigned caller)
+{
+    const types::Function *f = &m->functions[caller];
+    plan->operations = f->operations;
+    plan->definitions = f->definitions;
+    for (unsigned i = 0; i < f->operations && plan->calls < INLINE_CALL_LIMIT; ++i) {
+        const types::Operation *call = &f->op[i];
+        unsigned id, operations, definitions;
+        const types::Function *callee;
+        if (call->kind != types::CALL)
+            continue;
+        id = table[inline_bucket(m, owners, table, owners->functions[caller], call->name)];
+        if (!id)
+            continue;
+        callee = &m->functions[id - 1];
+        /* Replace the call with the body and an identity for a scalar result. */
+        unsigned body = callee->block[0].end - callee->block[0].first - 1;
+        operations = plan->operations - 1 + body + (call->type != types::VOID);
+        definitions = plan->definitions + callee->definitions - callee->argc;
+        if (operations > f->operations + INLINE_GROWTH_LIMIT || operations > types::MAX_IR_OPS ||
+            definitions > types::MAX_VALUES)
+            continue;
+        plan->callee[i] = (types::uint16_t)id;
+        plan->operations = operations;
+        plan->definitions = definitions;
+        ++plan->calls;
+    }
+}
+
+static void inline_operand(types::Value *value, const types::Function *callee, const types::Operation *call,
+                           const Rewrite *out, const unsigned *renamed)
+{
+    if (value->name[0]) {
+        unsigned id = (unsigned)abi::ir_value(callee, value->name);
+        if (id < callee->argc)
+            *value = call->args[id];
+        else
+            abi::strcpy(value->name, out->definitions[renamed[id - callee->argc]].name);
+    }
+}
+
+static void write_inline_call(Rewrite *out, const types::Function *f, const types::Function *callee,
+                              unsigned b, unsigned index, unsigned *serial)
+{
+    const types::Operation *call = &f->op[index];
+    unsigned end = callee->block[0].end - 1, renamed[INLINE_BODY_LIMIT];
+    for (unsigned i = callee->block[0].first; i < end; ++i) {
+        types::OperationInputs inputs;
+        out->operation(callee, b, i);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        abi::ir_operation_inputs(&inputs, f, op);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            inline_operand(inputs.values[a], callee, call, out, renamed);
+        if (defines_value(op)) {
+            char *name = out->definitions[op->result].name;
+            do {
+                numbered_name(name, "ccx.inline.", (*serial)++);
+            } while (abi::ir_value(f, name) >= 0);
+            renamed[callee->op[i].result - callee->argc] = op->result;
+        }
+    }
+    if (call->type != types::VOID) {
+        out->operation(f, b, index);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        op->kind = call->type == types::PTR ? types::PTRADD : types::BINARY;
+        abi::strcpy(op->name, call->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
+        op->source_operation = 0;
+        op->argc = 0;
+        op->args[0] = callee->op[end].args[0];
+        inline_operand(&op->args[0], callee, call, out, renamed);
+        op->args[1] = (types::Value){op->loc, "", 0};
+    }
+}
+
+static void apply_inline_plan(const types::Module *m, types::Function *f, const InlinePlan *plan, int fast_memcpy)
+{
+    Rewrite out = {0};
+    unsigned serial = 0;
+    out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *block = &f->block[b];
+        unsigned i = block->first, end = block->end;
+        block->first = out.op_count;
+        out.parameters(f, block, b);
+        for (; i < end; ++i) {
+            unsigned id = plan->callee[i];
+            if (id)
+                write_inline_call(&out, f, &m->functions[id - 1], b, i, &serial);
+            else
+                out.operation(f, b, i);
+        }
+        block->end = out.op_count;
+    }
+    out.replace(f);
+}
+
+static void run_function_passes(types::Function *f, PassState *state, const Pass *passes, unsigned count)
+{
+    abi::memset(state->removed, 0, sizeof state->removed);
+    for (unsigned i = 0; i < count; ++i)
+        passes[i](f, state);
+}
+
+static void inline_private_calls(types::Module *m, const types::ModuleOwnership *owners, PassState *state,
+                                 const Pass *passes, unsigned count)
+{
+    types::uint16_t table[INLINE_BUCKETS] = {0};
+    unsigned char available[types::MAX_FUNCS + 1] = {0};
+    /* Eligibility is fixed for this pass, so expanding a caller cannot make it
+       a new source of inline bodies. Eligible bodies contain no calls. */
+    for (unsigned i = 0; i < m->count; ++i) {
+        unsigned unit = owners->functions[i];
+        const types::Function *f = &m->functions[i];
+        if (unit && inline_candidate(f)) {
+            table[inline_bucket(m, owners, table, unit, f->name)] = (types::uint16_t)(i + 1);
+            available[unit] = 1;
+        }
+    }
+    for (unsigned i = 0; i < m->count; ++i) {
+        types::Function *f = &m->functions[i];
+        if (!f->declared && available[owners->functions[i]]) {
+            InlinePlan plan = {0};
+            plan_inline_calls(&plan, m, owners, table, i);
+            if (plan.calls) {
+                apply_inline_plan(m, f, &plan, state->fast_memcpy);
+                run_function_passes(f, state, passes, count);
+            }
+        }
+    }
+}
+
+static void run_passes(types::Module *module, const types::Target *target, const Pass *passes, unsigned count,
+                       const types::ModuleOwnership *owners)
 {
     PassState state;
-    unsigned f, pass;
+    unsigned f;
     state.fast_memcpy = abi::host_has_fast_memcpy();
     state.split_aggregates = module->optimization == types::OPT_BASIC;
     state.pointer_width = abi::target_pointer_size(target);
@@ -2332,10 +2508,10 @@ static void run_passes(types::Module *module, const types::Target *target, const
             continue;
         if (target->format != types::OBJECT_WASM)
             check_target_operations(target, function);
-        abi::memset(state.removed, 0, sizeof state.removed);
-        for (pass = 0; pass < count; ++pass)
-            passes[pass](function, &state);
+        run_function_passes(function, &state, passes, count);
     }
+    if (owners)
+        inline_private_calls(module, owners, &state, passes, count);
 }
 
 static void optimize_basic(types::Module *module, const types::Target *target, void *context)
@@ -2344,24 +2520,29 @@ static void optimize_basic(types::Module *module, const types::Target *target, v
         promote_locals, propagate_values, simplify_branches, simplify_control_flow,
         fold_guarded_branches, optimize_loop_regions
     };
-    (void)context;
-    run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
+    run_passes(module, target, passes, sizeof passes / sizeof passes[0], (const types::ModuleOwnership *)context);
 }
 
 static void lower_wasm_locals(types::Module *module, const types::Target *target, void *context)
 {
     static const Pass passes[] = {promote_locals, eliminate_dead_code};
     (void)context;
-    run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
+    run_passes(module, target, passes, sizeof passes / sizeof passes[0], nullptr);
 }
 
-extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
+extern "C" void ir_prepare_source(types::Module *module, const types::Target *target, types::Optimization strategy,
+                                    const types::ModuleOwnership *owners)
 {
-    static const types::IRPass basic[] = {{"optimize", optimize_basic, nullptr}};
+    const types::IRPass basic[] = {{"optimize", optimize_basic, (void *)owners}};
     static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, nullptr}};
     module->optimization = strategy;
     if (target->format == types::OBJECT_WASM && strategy == types::OPT_NONE)
         abi::ir_process(module, target, wasm_locals, 1);
     else
         abi::ir_process(module, target, basic, strategy == types::OPT_BASIC);
+}
+
+extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
+{
+    ir_prepare_source(module, target, strategy, nullptr);
 }

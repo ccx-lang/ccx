@@ -9,9 +9,11 @@ printf 'module t.increment;\nextern "C" int increment(int value) { return value 
 
 run()
 {
+    expected=$1
+    shift
     status=0
     "$@" || status=$?
-    test "$status" -eq 42
+    test "$status" -eq "$expected"
 }
 
 run_target()
@@ -29,12 +31,12 @@ run_target()
     case "$machine" in
         macos-*)
             if find_macos_runner "${machine#macos-}"; then
-                run /usr/bin/arch -"${machine#macos-}" "$executable"
+                run "${3:-42}" /usr/bin/arch -"${machine#macos-}" "$executable"
             fi
             ;;
         *)
             if find_linux_runner "$machine"; then
-                run ${linux_runner:+"$linux_runner"} "$executable"
+                run "${3:-42}" ${linux_runner:+"$linux_runner"} "$executable"
             fi
             ;;
     esac
@@ -136,6 +138,14 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     sed -n '/^local func @ccx\.module\.tests\.span_guard\.sum(/,/^}/p' "$tmp/span_guard.ir" > "$tmp/span_sum.ir"
     test "$(grep -c '^  unreachable$' "$tmp/span_sum.ir")" -eq 1
 
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/module_local_inline.ccx -o "$tmp/inlined.ir"
+    sed -n '/^func @main(/,/^}/p' "$tmp/inlined.ir" > "$tmp/inlined_main.ir"
+    grep -q 'call i32 @ccx.module.tests.module_local_inline.narrow(9)' "$tmp/inlined_main.ir"
+    if grep -Eq 'call .*@ccx\.module\.tests\.module_local_inline\.(pick|set|address|bigger)\(' "$tmp/inlined_main.ir"; then exit 1; fi
+    sed -n '/^local func @ccx\.module\.tests\.module_local_inline\.optional_read(/,/^}/p' "$tmp/inlined.ir" > "$tmp/inlined_read.ir"
+    grep -q 'load volatile i32' "$tmp/inlined_read.ir"
+    if grep -q 'call i32 @ccx.module.tests.module_local_inline.read_slot' "$tmp/inlined_read.ir"; then exit 1; fi
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
                    tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
@@ -150,7 +160,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx \
                    tests/language/aggregate_scalarization.ccx tests/language/loop_normalization.ccx \
                    tests/language/loop_invariants.ccx tests/language/address_recurrence.ccx \
-                   tests/language/loop_exits.ccx tests/language/span_guard.ccx; do
+                   tests/language/loop_exits.ccx tests/language/span_guard.ccx tests/language/module_local_inline.ccx; do
         for opt in -O0 -O1; do
             "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
             run_target "$target" "$tmp/test"
@@ -164,6 +174,35 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=obj -O1 "$tmp/increment.ccx" -o "$tmp/increment.o"
     "$ccx" --target="$target" --emit=exe "$tmp/callbacks.o" "$tmp/increment.o" -o "$tmp/test"
     run_target "$target" "$tmp/test"
+
+    cat > "$tmp/inline_lib.ccx" <<'SOURCE'
+module test.inline_lib;
+static int increment(int value) { return value + 2; }
+export int answer(int value) { return increment(value); }
+SOURCE
+    cat > "$tmp/inline_main.ccx" <<'SOURCE'
+module test.inline_main;
+import test.inline_lib as lib;
+int main(void) { return lib::answer(40); }
+SOURCE
+    printf 'target targets/%s.target\nmodule test.inline_lib %s\nmodule test.inline_main %s\nentry test.inline_main\n' \
+        "$target" "$tmp/inline_lib.ccx" "$tmp/inline_main.ccx" > "$tmp/inline.build"
+    "$ccx" build "$tmp/inline.build" -O1 --cache-dir="$tmp/inline-cache" -o "$tmp/inline_cold"
+    "$ccx" build "$tmp/inline.build" -O1 --cache-dir="$tmp/inline-cache" --stats="$tmp/inline_stats" -o "$tmp/inline_warm"
+    cmp "$tmp/inline_cold" "$tmp/inline_warm"
+    grep -Fxq 'reused 2' "$tmp/inline_stats"
+    run_target "$target" "$tmp/inline_warm"
+    "$ccx" build "$tmp/inline.build" -O1 --emit=obj -o "$tmp/inline.o"
+    "$ccx" --target="$target" --emit=exe "$tmp/inline.o" -o "$tmp/inline_from_object"
+    run_target "$target" "$tmp/inline_from_object"
+    sed 's/value + 2/value + 3/' "$tmp/inline_lib.ccx" > "$tmp/inline_edit.ccx"
+    mv "$tmp/inline_edit.ccx" "$tmp/inline_lib.ccx"
+    "$ccx" build "$tmp/inline.build" -O1 --cache-dir="$tmp/inline-cache" --stats="$tmp/inline_stats" -o "$tmp/inline_changed"
+    grep -Fxq 'module test.inline_lib generated' "$tmp/inline_stats"
+    grep -Fxq 'module test.inline_main reused' "$tmp/inline_stats"
+    "$ccx" build "$tmp/inline.build" -O1 -o "$tmp/inline_clean"
+    cmp "$tmp/inline_changed" "$tmp/inline_clean"
+    run_target "$target" "$tmp/inline_changed" 43
 done
 
 "$ccx" --emit=ir -O1 tests/ir/promote.ir -o "$tmp/promoted.ir"

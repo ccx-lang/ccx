@@ -1,0 +1,43 @@
+module ccx.optimize;
+
+static types::Module inline_module;
+
+#test
+#mutate[inline_bucket, arithmetic, comparison, bitwise, return, unary]
+#mutate[write_inline_call, arithmetic, comparison, bitwise, return, unary]
+void probes_inline_name_collisions_and_keeps_typed_results(void)
+{
+    types::Parser parser;
+    types::ModuleOwnership owners = {0};
+    types::uint16_t table[INLINE_BUCKETS] = {0};
+    abi::parser_init(&parser, "inline.ir",
+                     "ir 1\ntarget riscv64-linux-lp64\n"
+                     "local func @inline_collision3499(%p: ptr) -> ptr {\nentry:\n  ret %p\n}\n"
+                     "local func @inline_collision5264(%n: i32) -> i32 {\nentry:\n  ret %n\n}\n"
+                     "func @caller(%p: ptr) -> i32 {\nentry:\n"
+                     "  %q = call ptr @inline_collision3499(%p)\n"
+                     "  %value = call i32 @inline_collision5264(42)\n  ret %value\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    owners.functions[0] = owners.functions[1] = 1;
+    unsigned slot = inline_bucket(&inline_module, &owners, table, 1, inline_module.functions[0].name);
+    assert(slot == INLINE_BUCKETS - 1);
+    table[slot] = 1;
+    slot = inline_bucket(&inline_module, &owners, table, 1, inline_module.functions[1].name);
+    assert(slot == 0);
+    table[slot] = 2;
+    assert(inline_bucket(&inline_module, &owners, table, 1, inline_module.functions[1].name) == 0);
+
+    types::Function *caller = &inline_module.functions[2];
+    InlinePlan plan = {0};
+    plan.callee[0] = 1;
+    plan.callee[1] = 2;
+    plan.operations = caller->operations;
+    plan.definitions = caller->definitions;
+    apply_inline_plan(&inline_module, caller, &plan, 1);
+    abi::ir_validate(&inline_module);
+    assert(caller->op[0].kind == types::PTRADD && caller->op[0].type == types::PTR);
+    assert(caller->op[1].kind == types::BINARY && caller->op[1].type == types::I32);
+    assert(!abi::strcmp(caller->op[1].name, "add.wrap.i32"));
+    assert(!abi::strcmp(caller->op[0].args[0].name, "p") && caller->op[1].args[0].integer == 42);
+    abi::ir_free_module(&inline_module);
+}
