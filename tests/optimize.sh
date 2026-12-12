@@ -95,6 +95,13 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=ir -O1 tests/language/loop_normalization.ccx -o "$tmp/loops_module.ir"
     grep -q '^ccx\.preheader\.1' "$tmp/loops_module.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/loop_parameters.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loop_parameters.ir"
+    sed -n '/^func @row_product(/,/^head(/p' "$tmp/loop_parameters.ir" > "$tmp/row_entry.ir"
+    grep -Fxq '  %seed = load volatile i64 %address' "$tmp/row_entry.ir"
+    grep -Fxq '  %offset = mul.wrap.i64 %row, %width' "$tmp/row_entry.ir"
+    grep -Fxq 'head(%index: i64, %sum: i64):' "$tmp/row_entry.ir"
+
     sed "s/^target .*/target $target/" tests/ir/loop_invariants.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/invariants.ir"
     sed -n '/^func @reduce(/,/^}/p' "$tmp/invariants.ir" > "$tmp/reduce.ir"
@@ -162,7 +169,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
                    tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
-                   tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/address_recurrence.ir \
+                   tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/loop_parameters.ir \
+                   tests/ir/address_recurrence.ir \
                    tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do

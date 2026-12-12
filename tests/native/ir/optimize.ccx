@@ -2329,6 +2329,49 @@ void separates_a_loop_exit_from_the_implicit_function_entry(void)
 
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_self_forwarded_loop_parameters_before_hoisting(void)
+{
+    optimize(abi::host_read("tests/ir/loop_parameters.ir"));
+    const types::Function *row = function("row_product");
+    const types::Block *header = &row->block[abi::ir_block(row, "head")];
+    assert(header->argc == 2);
+    assert(position(row, "seed", "entry") < position(row, "offset", "entry"));
+    const types::Operation *incoming = last(row, "entry");
+    assert(incoming->edges[0].argc == 2);
+    literal(&incoming->edges[0].args[0], 0);
+    literal(&incoming->edges[0].args[1], 0);
+    const types::Operation *backedge = last(row, "body");
+    assert(backedge->edges[0].argc == 2);
+    named(&backedge->edges[0].args[0], "next");
+    named(&backedge->edges[0].args[1], "total");
+
+    const types::Function *rotate = function("rotate");
+    const types::Operation *start = last(rotate, "entry");
+    assert(start->kind == types::CBR);
+    literal(&start->edges[0].args[0], 1);
+    literal(&start->edges[1].args[0], 2);
+    backedge = last(rotate, "body");
+    assert(backedge->edges[0].argc == 4);
+    named(&backedge->edges[0].args[1], "right");
+    named(&backedge->edges[0].args[2], "left");
+
+    const types::Function *stable = function("stable_pair");
+    start = last(stable, "entry");
+    assert(start->kind == types::CBR);
+    assert(start->edges[0].argc == 1 && start->edges[1].argc == 1);
+    literal(&start->edges[0].args[0], 0);
+    literal(&start->edges[1].args[0], 1);
+    literal(&last(stable, "done")->args[0], 7);
+
+    const types::Function *cycle = function("two_cycle");
+    backedge = last(cycle, "body");
+    assert(backedge->kind == types::BR && backedge->edges[0].argc == 2);
+    named(&backedge->edges[0].args[0], "second");
+    named(&backedge->edges[0].args[1], "first");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void hoists_invariants_into_a_new_preheader_in_dependency_order(void)
 {
     types::Function *f;

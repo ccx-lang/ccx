@@ -1305,14 +1305,182 @@ static int thread_forwarders(types::Function *f, const Reachability *r, const Li
     return changed;
 }
 
+enum { LOOP_EDGES = 2 * types::MAX_BLOCKS, DFS_ACTIVE = 1, DFS_DONE = 2 };
+
+typedef struct {
+    /* Each source owns two edge slots. Links and destinations are one-based. */
+    types::uint16_t target[LOOP_EDGES], next[LOOP_EDGES], incoming[types::MAX_BLOCKS];
+} LoopGraph;
+
+static int loop_graph(LoopGraph *g, const types::Function *f)
+{
+    unsigned b, e;
+    int may_loop = 0;
+    abi::memset(g, 0, sizeof *g);
+    for (b = 0; b < f->blocks; ++b) {
+        const types::Operation *term = &f->op[f->block[b].end - 1];
+        for (e = 0; e < edge_count(term); ++e) {
+            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            unsigned slot = 2 * b + e;
+            g->target[slot] = (types::uint16_t)(dest + 1);
+            g->next[slot] = g->incoming[dest];
+            g->incoming[dest] = (types::uint16_t)(slot + 1);
+            may_loop |= dest <= b;
+        }
+    }
+    return may_loop;
+}
+
+static ScalarValue parameter_alias(const ScalarValue *aliases, unsigned id)
+{
+    while (aliases[id - 1].definition && aliases[id - 1].definition != id)
+        id = aliases[id - 1].definition;
+    return aliases[id - 1];
+}
+
+static int resolve_loop_parameter(const types::Function *f, const Reachability *r, const LoopGraph *g,
+                                  const types::uint16_t *names, ScalarValue *aliases, unsigned b, unsigned a)
+{
+    unsigned id = f->block[b].param_base + a + 1;
+    ScalarValue incoming = {0};
+    int self = 0, initial = 0;
+    for (unsigned e = g->incoming[b]; e; e = g->next[e - 1]) {
+        unsigned slot = e - 1, predecessor = slot / 2;
+        if (!r->seen[predecessor])
+            continue;
+        const types::Operation *term = &f->op[f->block[predecessor].end - 1];
+        const types::Value *arg = &term->edges[slot % 2].args[a];
+        ScalarValue value = {0, arg->integer};
+        if (arg->name[0])
+            value = parameter_alias(aliases, names[definition_bucket(names, f, arg->name)]);
+        if (value.definition == id) {
+            self = 1;
+            continue;
+        }
+        if (initial && (value.definition != incoming.definition ||
+                        (!value.definition && value.literal != incoming.literal)))
+            return 0;
+        incoming = value;
+        initial = 1;
+    }
+    /* On the first entrance the parameter's own definition is unavailable.
+       The common initial operand therefore dominates this block. */
+    if (!self || !initial)
+        return 0;
+    aliases[id - 1] = incoming;
+    return 1;
+}
+
+static void apply_loop_parameters(types::Function *f, const Reachability *r, const LoopGraph *g,
+                                  const types::uint16_t *names, const ScalarValue *aliases)
+{
+    for (unsigned i = 0; i < r->count; ++i) {
+        const types::Block *block = &f->block[r->sequence[i]];
+        for (unsigned j = block->first; j < block->end; ++j) {
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[j]);
+            for (unsigned k = 0; k < inputs.count; ++k) {
+                types::Value *value = inputs.values[k];
+                if (value->name[0]) {
+                    unsigned id = names[definition_bucket(names, f, value->name)];
+                    if (aliases[id - 1].definition != id) {
+                        ScalarValue replacement = parameter_alias(aliases, id);
+                        write_scalar_value(value, f, &replacement);
+                    }
+                }
+            }
+        }
+    }
+    /* Filter arguments against the original parameter positions before
+       compacting the definitions in each block. */
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Operation *term = &f->op[f->block[b].end - 1];
+        for (unsigned e = 0; e < edge_count(term); ++e) {
+            types::Edge *edge = &term->edges[e];
+            const types::Block *dest = &f->block[g->target[2 * b + e] - 1];
+            unsigned kept = 0;
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                unsigned id = dest->param_base + a;
+                if (aliases[id].definition == id + 1) {
+                    if (kept != a)
+                        edge->args[kept] = edge->args[a];
+                    ++kept;
+                }
+            }
+            edge->argc = kept;
+        }
+        fold_branch(term);
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *block = &f->block[b];
+        unsigned kept = 0;
+        for (unsigned a = 0; a < block->argc; ++a) {
+            unsigned id = block->param_base + a;
+            if (aliases[id].definition == id + 1) {
+                if (kept != a)
+                    f->def[block->param_base + kept] = f->def[id];
+                ++kept;
+            }
+        }
+        block->argc = kept;
+    }
+}
+
+static int simplify_loop_parameters(types::Function *f, const Reachability *r)
+{
+    unsigned i = 1;
+    while (i < r->count && !f->block[r->sequence[i]].argc)
+        ++i;
+    if (i == r->count)
+        return 0;
+    LoopGraph graph;
+    if (!loop_graph(&graph, f))
+        return 0;
+    types::uint16_t names[SSA_BUCKETS] = {0};
+    ScalarValue *aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
+    int changed = 0;
+    for (unsigned d = 0; d < f->definitions; ++d) {
+        const types::Definition *def = &f->def[d];
+        aliases[d] = (ScalarValue){d + 1, 0};
+        /* Promotion and parameter filtering can leave inactive copies. */
+        if (def->block >= 0 && def->order < 0) {
+            const types::Block *block = &f->block[def->block];
+            if (d < block->param_base || d - block->param_base >= block->argc)
+                continue;
+        }
+        names[definition_bucket(names, f, def->name)] = (types::uint16_t)(d + 1);
+    }
+    for (; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        for (unsigned a = 0; a < f->block[b].argc; ++a) {
+            /* Leave pointer parameters in the shapes expected by checked
+               loop versioning and address recurrence. */
+            if (f->def[f->block[b].param_base + a].type != types::PTR)
+                changed |= resolve_loop_parameter(f, r, &graph, names, aliases, b, a);
+        }
+    }
+    if (changed)
+        apply_loop_parameters(f, r, &graph, names, aliases);
+    abi::host_resize(aliases, 0);
+    return changed;
+}
+
 static void clean_control_flow(types::Function *f, PassState *state, int thread)
 {
     Reachability r;
     Liveness *l = abi::host_resize(nullptr, sizeof *l);
-    do {
+    int parameters_removed = 0;
+    for (;;) {
         mark_live_code(f, state, &r, l);
-    } while (thread && thread_forwarders(f, &r, l));
-    if (l->count != f->operations || r.count != f->blocks)
+        if (!thread)
+            break;
+        if (thread_forwarders(f, &r, l))
+            continue;
+        if (!simplify_loop_parameters(f, &r))
+            break;
+        parameters_removed = 1;
+    }
+    if (parameters_removed || l->count != f->operations || r.count != f->blocks)
         compact(f, &r, l, state->fast_memcpy);
     abi::host_resize(l, 0);
 }
@@ -1326,13 +1494,6 @@ static void simplify_control_flow(types::Function *f, PassState *state)
 {
     clean_control_flow(f, state, 1);
 }
-
-enum { LOOP_EDGES = 2 * types::MAX_BLOCKS, DFS_ACTIVE = 1, DFS_DONE = 2 };
-
-typedef struct {
-    /* Each source owns two edge slots. Links and destinations are one-based. */
-    types::uint16_t target[LOOP_EDGES], next[LOOP_EDGES], incoming[types::MAX_BLOCKS];
-} LoopGraph;
 
 typedef struct {
     unsigned label[types::MAX_BLOCKS], blocks, parameters, serial;
@@ -1353,25 +1514,6 @@ typedef struct {
     unsigned char moved[types::MAX_IR_OPS];
     unsigned count;
 } LoopMotion;
-
-static int loop_graph(LoopGraph *g, const types::Function *f)
-{
-    unsigned b, e;
-    int may_loop = 0;
-    abi::memset(g, 0, sizeof *g);
-    for (b = 0; b < f->blocks; ++b) {
-        const types::Operation *term = &f->op[f->block[b].end - 1];
-        for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
-            unsigned slot = 2 * b + e;
-            g->target[slot] = (types::uint16_t)(dest + 1);
-            g->next[slot] = g->incoming[dest];
-            g->incoming[dest] = (types::uint16_t)(slot + 1);
-            may_loop |= dest <= b;
-        }
-    }
-    return may_loop;
-}
 
 /* A dominance backedge must target an active ancestor in a depth-first walk.
    The preorder visits each definition's block before the blocks it dominates. */
