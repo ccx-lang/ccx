@@ -728,8 +728,61 @@ static void validate_blocks(const types::Function *f, const char *pass)
     }
 }
 
-static void validate(const types::Module *m, const types::Function *f, const char *pass)
+typedef struct {
+    types::uint16_t function, object;
+} IRSymbol;
+
+typedef struct {
+    const types::Module *module;
+    IRSymbol *entries;
+    unsigned mask;
+} IRSymbols;
+
+static IRSymbol *symbol_entry(const IRSymbols *symbols, const char *name)
 {
+    const types::Module *m = symbols->module;
+    unsigned hash = 2166136261U;
+    for (const char *p = name; *p; ++p)
+        hash = (hash ^ (unsigned char)*p) * 16777619U;
+    unsigned slot = hash & symbols->mask;
+    for (;;) {
+        IRSymbol *entry = &symbols->entries[slot];
+        if (!entry->function && !entry->object)
+            return entry;
+        const char *candidate = entry->function ? m->functions[entry->function - 1].name :
+                                m->globals[entry->object - 1].name;
+        if (!abi::strcmp(candidate, name))
+            return entry;
+        slot = (slot + 1) & symbols->mask;
+    }
+}
+
+static void index_symbols(IRSymbols *symbols, const types::Module *m)
+{
+    unsigned capacity = 1;
+    unsigned count = m->count + m->global_count;
+    while (capacity < 2 * count)
+        capacity *= 2;
+    symbols->module = m;
+    symbols->entries = abi::host_resize(nullptr, capacity * sizeof *symbols->entries);
+    abi::memset(symbols->entries, 0, capacity * sizeof *symbols->entries);
+    symbols->mask = capacity - 1;
+    /* Keep both namespaces for validation and the first match within each. */
+    for (unsigned i = 0; i < m->count; ++i) {
+        IRSymbol *entry = symbol_entry(symbols, m->functions[i].name);
+        if (!entry->function)
+            entry->function = (types::uint16_t)(i + 1);
+    }
+    for (unsigned i = 0; i < m->global_count; ++i) {
+        IRSymbol *entry = symbol_entry(symbols, m->globals[i].name);
+        if (!entry->object)
+            entry->object = (types::uint16_t)(i + 1);
+    }
+}
+
+static void validate(const IRSymbols *symbols, const types::Function *f, const char *pass)
+{
+    const types::Module *m = symbols->module;
     BlockSet *dom;
     unsigned b, i, e, a;
     validate_blocks(f, pass);
@@ -749,8 +802,9 @@ static void validate(const types::Module *m, const types::Function *f, const cha
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
                     invalid_ir(pass, op->loc, "invalid stack object size or alignment", nullptr);
             } else if (op->kind == types::ADDRESS) {
-                int object = abi::ir_global(m, op->name);
-                int function = abi::ir_function(m, op->name);
+                const IRSymbol *symbol = symbol_entry(symbols, op->name);
+                int object = (int)symbol->object - 1;
+                int function = (int)symbol->function - 1;
                 if (object < 0 && function < 0)
                     invalid_ir(pass, op->loc, "unknown address symbol", op->name);
                 if ((object >= 0 && m->globals[object].internal && m->globals[object].declared) ||
@@ -782,7 +836,7 @@ static void validate(const types::Module *m, const types::Function *f, const cha
                 }
                 check_value(f, &dom[b], b, i, &op->args[0], input, pass);
             } else if (op->kind == types::CALL) {
-                int id = abi::ir_function(m, op->name);
+                int id = (int)symbol_entry(symbols, op->name)->function - 1;
                 const types::Function *callee;
                 if (id < 0)
                     invalid_ir(pass, op->loc, "undefined function", op->name);
@@ -915,15 +969,17 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
     }
 }
 
-static void validate_data_relocations(const types::Module *m, const char *pass)
+static void validate_data_relocations(const IRSymbols *symbols, const char *pass)
 {
+    const types::Module *m = symbols->module;
     unsigned i, j;
     unsigned width = m->layout & types::LAYOUT_POINTER32 ? 4 : 8;
     for (i = 0; i < m->relocation_count; ++i) {
         const types::DataRelocation *reloc = &m->relocations[i];
-        int object = abi::ir_global(m, reloc->object);
-        int data = abi::ir_global(m, reloc->symbol);
-        int function = abi::ir_function(m, reloc->symbol);
+        int object = (int)symbol_entry(symbols, reloc->object)->object - 1;
+        const IRSymbol *symbol = symbol_entry(symbols, reloc->symbol);
+        int data = (int)symbol->object - 1;
+        int function = (int)symbol->function - 1;
         const types::Global *g;
         if (object < 0)
             invalid_ir(pass, reloc->loc, "unknown data relocation destination", reloc->object);
@@ -953,13 +1009,16 @@ static void validate_data_relocations(const types::Module *m, const char *pass)
 static void validate_module(const types::Module *m, const char *pass)
 {
     unsigned i;
-    validate_data_relocations(m, pass);
+    IRSymbols symbols;
+    index_symbols(&symbols, m);
+    validate_data_relocations(&symbols, pass);
     for (i = 0; i < m->global_count; ++i)
-        if (abi::ir_function(m, m->globals[i].name) >= 0)
+        if (symbol_entry(&symbols, m->globals[i].name)->function)
             invalid_ir(pass, m->globals[i].loc, "symbol is both a function and a global object", m->globals[i].name);
     for (i = 0; i < m->count; ++i)
         if (!m->functions[i].declared)
-            validate(m, &m->functions[i], pass);
+            validate(&symbols, &m->functions[i], pass);
+    abi::host_resize(symbols.entries, 0);
 }
 
 extern "C" void ir_validate(const types::Module *m)

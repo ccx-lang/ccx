@@ -604,6 +604,41 @@ void rejects_invalid_ir_before_passes(void)
     abi::ir_process(&module, &target, &pass, 1);
 }
 
+static void rename_symbols(types::Module *m, const types::Target *machine, void *context)
+{
+    (void)machine;
+    (void)context;
+    abi::strcpy(m->functions[0].name, "changed_function");
+    abi::strcpy(m->globals[0].name, "changed_data");
+    abi::strcpy(m->relocations[0].object, "changed_data");
+    abi::strcpy(m->relocations[0].symbol, "changed_function");
+    abi::strcpy(m->functions[1].op[0].name, "changed_data");
+    abi::strcpy(m->functions[1].op[1].name, "changed_function");
+}
+
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void resolves_renamed_functions_and_data_after_a_pass(void)
+{
+    const types::IRPass pass = {"rename-symbols", rename_symbols, nullptr};
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "global @original_data data 8, 8;\nreloc @original_data, 0, @original_function;\n"
+          "extern @original_function(%loc: ptr) -> i32;\nfunc @caller() -> i32 {\nentry:\n"
+          "  %loc = addr @original_data\n  %r = call i32 @original_function(%loc)\n  ret %r\n}\n");
+    abi::ir_process(&module, &target, &pass, 1);
+    assert(abi::ir_function(&module, "changed_function") == 0);
+    assert(abi::ir_global(&module, "changed_data") == 0);
+}
+
+#test[exit=1, stderr="test.ir:5:7: unknown data relocation destination: missing"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void diagnoses_bad_relocations_before_symbol_name_conflicts(void)
+{
+    validate("ir 1\ntarget riscv64-linux-lp64\n"
+             "global @shared data 8, 8;\nextern @shared() -> i32;\n"
+             "reloc @missing, 0, @shared;\n");
+}
+
 /*
  * A module at the block limit. A value defined in the second block reaches the last one, so
  * the dominator sets of all 256 blocks matter. One more function and global follow.
