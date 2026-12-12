@@ -1,0 +1,37 @@
+ir 1
+target aarch64-macos-lp64
+
+func @walk(%start: i64, %count: i64, %short: i32) -> i64 {
+entry:
+  cbr i32 %short, head(%start, 0), head(7, 0)
+head(%index: i64, %iteration: i64):
+  %scaled = mul.wrap.i64 %index, 8
+  %cursor = ptradd 0, %scaled
+  %more = cmp lt.u i64 %iteration, %count
+  cbr i32 %more, latch, done
+latch:
+  %one = add.wrap.i64 %index, 1
+  %three = add.wrap.i64 %index, 3
+  %next = add.wrap.i64 %iteration, 1
+  cbr i32 %short, head(%one, %next), head(%three, %next)
+done:
+  %result = ptrdiff %cursor, 0
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %empty = call i64 @walk(-1, 0, 1)
+  %wrapped = call i64 @walk(-1, 2, 1)
+  %strided = call i64 @walk(0, 3, 0)
+  %empty_ok = cmp eq i64 %empty, -8
+  %wrapped_ok = cmp eq i64 %wrapped, 8
+  %strided_ok = cmp eq i64 %strided, 128
+  %part = and.i32 %empty_ok, %wrapped_ok
+  %ok = and.i32 %part, %strided_ok
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

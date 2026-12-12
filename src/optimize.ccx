@@ -59,6 +59,7 @@ typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
     int fast_memcpy, split_aggregates;
     unsigned pointer_width;
+    const types::Target *target;
 } PassState;
 
 enum {
@@ -1388,31 +1389,31 @@ static void loop_order(const LoopGraph *g, LoopOrder *loops)
     }
 }
 
-static void reach_around_header(const LoopGraph *g, unsigned header, unsigned char *bypass)
+static void reach_without(const LoopGraph *g, unsigned start, unsigned omit, unsigned char *seen)
 {
-    types::uint16_t queue[types::MAX_BLOCKS] = {0};
+    types::uint16_t queue[types::MAX_BLOCKS];
     unsigned i, count = 1;
-    if (!header)
+    if (start == omit)
         return;
-    bypass[0] = 1;
+    queue[0] = (types::uint16_t)start;
+    seen[start] = 1;
     for (i = 0; i < count; ++i) {
         unsigned b = queue[i], e;
         for (e = 0; e < 2; ++e) {
             unsigned edge = g->target[2 * b + e];
-            if (edge && edge - 1 != header && !bypass[edge - 1]) {
-                bypass[edge - 1] = 1;
+            if (edge && edge - 1 != omit && !seen[edge - 1]) {
+                seen[edge - 1] = 1;
                 queue[count++] = (types::uint16_t)(edge - 1);
             }
         }
     }
 }
 
-/* Return an existing preheader, or the header's index for a new preheader. */
-static int plan_preheader(Preheaders *p, const LoopGraph *g, const types::Function *f,
-                          unsigned header, const unsigned char *bypass)
+enum { NO_NATURAL_BACKEDGE = -1, NEEDS_PREHEADER = -2 };
+
+static int existing_preheader(const LoopGraph *g, unsigned header, const unsigned char *bypass)
 {
-    unsigned e, outside = 0, incoming = 0, predecessor = 0, argc = f->block[header].argc;
-    char label[types::NAME_SIZE];
+    unsigned e, outside = 0, incoming = 0, predecessor = 0;
     for (e = g->incoming[header]; e; e = g->next[e - 1]) {
         ++incoming;
         if (bypass[(e - 1) / 2]) {
@@ -1423,11 +1424,23 @@ static int plan_preheader(Preheaders *p, const LoopGraph *g, const types::Functi
     /* After CFG cleanup every block is reachable. A predecessor unreachable
        without the header is dominated by it and forms a natural backedge. */
     if (outside == incoming)
-        return -1;
+        return NO_NATURAL_BACKEDGE;
     /* A single unconditional predecessor already provides a preheader.
        The entry block instead has an implicit incoming edge from the caller. */
     if (outside == 1 && !g->target[2 * predecessor + 1])
         return (int)predecessor;
+    return NEEDS_PREHEADER;
+}
+
+/* Return an existing preheader, or the header's index for a new preheader. */
+static int plan_preheader(Preheaders *p, const LoopGraph *g, const types::Function *f,
+                          unsigned header, const unsigned char *bypass)
+{
+    int existing = existing_preheader(g, header, bypass);
+    unsigned e, argc = f->block[header].argc;
+    char label[types::NAME_SIZE];
+    if (existing != NEEDS_PREHEADER)
+        return existing;
     if (f->blocks + p->blocks == types::MAX_BLOCKS || f->operations + p->blocks == types::MAX_IR_OPS ||
         f->definitions + p->parameters + argc > types::MAX_VALUES)
         return -1;
@@ -1636,7 +1649,7 @@ static int prepare_loops(types::Function *f, PassState *state)
             if (loops.header[header]) {
                 unsigned char bypass[types::MAX_BLOCKS] = {0};
                 int preheader;
-                reach_around_header(&graph, header, bypass);
+                reach_without(&graph, 0, header, bypass);
                 preheader = plan_preheader(&plan, &graph, f, header, bypass);
                 if (preheader < 0)
                     continue;
@@ -1668,6 +1681,338 @@ static void optimize_loops(types::Function *f, PassState *state)
         simplify_control_flow(f, state);
         if (f->blocks == blocks)
             break;
+    }
+}
+
+typedef struct {
+    unsigned address, index, parameter;
+    types::uint64_t scale;
+} AddressRecurrence;
+
+typedef struct {
+    AddressRecurrence *items;
+    types::uint16_t names[SSA_BUCKETS], entry[types::MAX_BLOCKS];
+    unsigned first[types::MAX_BLOCKS], end[types::MAX_BLOCKS], count;
+    unsigned char uses[types::MAX_VALUES], replaced[types::MAX_IR_OPS];
+    unsigned operations, definitions;
+} LoopAddresses;
+
+static const types::Definition *address_definition(const LoopAddresses *p, const types::Function *f,
+                                                   const types::Value *value)
+{
+    return &f->def[p->names[definition_bucket(p->names, f, value->name)] - 1];
+}
+
+/* Split a commutative operation into its named operand and integer constant. */
+static const types::Value *constant_operand(const types::Operation *op, types::uint64_t *constant, int commute)
+{
+    if (op->args[0].name[0] && !op->args[1].name[0]) {
+        *constant = (types::uint64_t)op->args[1].integer;
+        return &op->args[0];
+    }
+    if (commute && !op->args[0].name[0] && op->args[1].name[0]) {
+        *constant = (types::uint64_t)op->args[0].integer;
+        return &op->args[1];
+    }
+    return nullptr;
+}
+
+static int induction_step(const LoopAddresses *p, const types::Function *f, const types::Value *argument,
+                          unsigned parameter, types::uint64_t *step)
+{
+    const types::Definition *def;
+    const types::Operation *op;
+    const types::Value *index;
+    Binary kind;
+    *step = 0;
+    if (!argument->name[0])
+        return 0;
+    def = address_definition(p, f, argument);
+    if (def == &f->def[parameter])
+        return 1;
+    if (def->order < 0)
+        return 0;
+    op = &f->op[def->order];
+    kind = binary_operation(op);
+    if (kind != BIN_ADD && kind != BIN_SUB)
+        return 0;
+    index = constant_operand(op, step, kind == BIN_ADD);
+    if (!index || address_definition(p, f, index) != &f->def[parameter])
+        return 0;
+    if (kind == BIN_SUB)
+        *step = 0 - *step;
+    return 1;
+}
+
+static int shares_address_step(const LoopAddresses *p, const types::Function *f, const LoopGraph *g,
+                               const AddressRecurrence *r, unsigned slot)
+{
+    const types::Operation *term;
+    types::uint64_t first, second;
+    if (slot % 2 == 0 || g->target[slot - 1] != g->target[slot])
+        return 0;
+    term = &f->op[f->block[slot / 2].end - 1];
+    return induction_step(p, f, &term->edges[0].args[r->index], r->parameter, &first) &&
+           induction_step(p, f, &term->edges[1].args[r->index], r->parameter, &second) &&
+           r->scale * first == r->scale * second;
+}
+
+static int recurrence_cost(const LoopAddresses *p, const types::Function *f, const LoopGraph *g,
+                           const types::Target *target, const types::Rule *immediate,
+                           unsigned header, unsigned address_block, const AddressRecurrence *r)
+{
+    unsigned preheader = p->entry[header], e;
+    const types::Value *initial = &f->op[f->block[preheader].end - 1].edges[0].args[r->index];
+    int cost = initial->name[0] ? 2 : ((types::uint64_t)initial->integer * r->scale != 0);
+    unsigned char skipped[types::MAX_BLOCKS] = {0};
+    reach_without(g, header, address_block, skipped);
+    for (e = g->incoming[header]; e; e = g->next[e - 1]) {
+        unsigned slot = e - 1, b = slot / 2;
+        const types::Operation *term = &f->op[f->block[b].end - 1];
+        types::uint64_t step;
+        types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], 0};
+        if (b == preheader)
+            continue;
+        if (!induction_step(p, f, &term->edges[slot % 2].args[r->index], r->parameter, &step))
+            return -1;
+        operands[2] = signed_value(r->scale * step, 64);
+        if (!operands[2])
+            continue;
+        /* Keep the update on paths that already computed the address, and
+           avoid materializing a large constant inside a native loop. */
+        if (skipped[b] || (target->format != types::OBJECT_WASM &&
+                           (!immediate || !abi::target_fits(target, immediate, operands))))
+            return -1;
+        cost += !shares_address_step(p, f, g, r, slot);
+    }
+    return cost;
+}
+
+static void plan_address(LoopAddresses *p, const types::Function *f, const LoopGraph *g,
+                         const types::Target *target, const types::Rule *immediate, const unsigned char *member,
+                         unsigned header, unsigned block, unsigned address)
+{
+    const types::Operation *op = &f->op[address], *mul;
+    const types::Definition *product, *index;
+    const types::Value *induction;
+    AddressRecurrence recurrence;
+    int cost;
+    unsigned operations, definitions;
+    if (op->kind != types::PTRADD || !op->args[1].name[0] || p->replaced[address])
+        return;
+    product = address_definition(p, f, &op->args[1]);
+    if (product->order < 0 || p->uses[product - f->def] != 1 || !member[product->block])
+        return;
+    mul = &f->op[product->order];
+    if (binary_operation(mul) != BIN_MUL)
+        return;
+    induction = constant_operand(mul, &recurrence.scale, 1);
+    if (!induction || recurrence.scale <= 1)
+        return;
+    index = address_definition(p, f, induction);
+    recurrence.parameter = (unsigned)(index - f->def);
+    recurrence.index = recurrence.parameter - f->block[header].param_base;
+    if (recurrence.index >= f->block[header].argc)
+        return;
+    if (op->args[0].name[0]) {
+        const types::Definition *base = address_definition(p, f, &op->args[0]);
+        if ((base->block >= 0 && member[base->block]) ||
+            (base->order >= 0 && f->op[base->order].kind == types::ALLOC))
+            return;
+    }
+    recurrence.address = address;
+    cost = recurrence_cost(p, f, g, target, immediate, header, block, &recurrence);
+    if (cost < 0)
+        return;
+    operations = p->operations - 2 + (unsigned)cost;
+    definitions = p->definitions - 1 + (unsigned)cost;
+    if (operations > types::MAX_IR_OPS || definitions > types::MAX_VALUES)
+        return;
+    p->items[p->count++] = recurrence;
+    p->operations = operations;
+    p->definitions = definitions;
+    p->replaced[address] = p->replaced[product->order] = 1;
+}
+
+static void plan_address_loop(LoopAddresses *p, const types::Function *f, const LoopGraph *g,
+                              const types::Target *target, const types::Rule *immediate, unsigned header)
+{
+    unsigned char bypass[types::MAX_BLOCKS] = {0}, member[types::MAX_BLOCKS] = {0};
+    int preheader;
+    unsigned limit = p->count + types::MAX_ARGS - f->block[header].argc;
+    reach_without(g, 0, header, bypass);
+    preheader = existing_preheader(g, header, bypass);
+    if (preheader < 0 || p->count == limit)
+        return;
+    p->entry[header] = (types::uint16_t)preheader;
+    p->first[header] = p->count;
+    loop_members(g, header, bypass, member);
+    for (unsigned b = 0; b < f->blocks && p->count < limit; ++b) {
+        if (!member[b])
+            continue;
+        for (unsigned i = f->block[b].first; i + 1 < f->block[b].end && p->count < limit; ++i)
+            plan_address(p, f, g, target, immediate, member, header, b, i);
+    }
+    p->end[header] = p->count;
+}
+
+static void stride_operation(Rewrite *out, const types::Function *f, unsigned block, unsigned *serial,
+                             types::Value *result, const types::Value *left, const types::Value *right,
+                             int multiply)
+{
+    types::Operation *op = &out->operations[out->op_count];
+    types::Definition *def = &out->definitions[out->def_count];
+    source::Location loc = right->loc;
+    abi::memset(op, 0, sizeof *op);
+    abi::memset(def, 0, sizeof *def);
+    op->loc = loc;
+    op->kind = multiply ? types::BINARY : types::PTRADD;
+    op->type = multiply ? types::I64 : types::PTR;
+    abi::strcpy(op->name, multiply ? "mul.wrap.i64" : "add.wrap.i64");
+    op->args[0] = *left;
+    op->args[1] = *right;
+    def->loc = loc;
+    def->type = op->type;
+    def->block = (int)block;
+    def->order = (int)out->op_count++;
+    op->result = out->def_count++;
+    do {
+        numbered_name(def->name, "ccx.stride.", (*serial)++);
+    } while (abi::ir_value(f, def->name) >= 0);
+    abi::memset(result, 0, sizeof *result);
+    result->loc = loc;
+    abi::strcpy(result->name, def->name);
+}
+
+static void recurrence_argument(Rewrite *out, const types::Function *f, const LoopAddresses *p,
+                                const AddressRecurrence *r, unsigned block, unsigned header,
+                                const types::Value *initial, unsigned *serial, types::Value *result)
+{
+    const types::Operation *address = &f->op[r->address];
+    types::Value base, offset = {initial->loc, "", 0};
+    if (block == p->entry[header]) {
+        base = address->args[0];
+        if (initial->name[0]) {
+            offset.integer = signed_value(r->scale, 64);
+            stride_operation(out, f, block, serial, &offset, initial, &offset, 1);
+        } else {
+            offset.integer = signed_value((types::uint64_t)initial->integer * r->scale, 64);
+        }
+    } else {
+        types::uint64_t step = 0;
+        induction_step(p, f, initial, r->parameter, &step);
+        base = (types::Value){address->loc, "", 0};
+        abi::strcpy(base.name, f->def[address->result].name);
+        offset.integer = signed_value(r->scale * step, 64);
+    }
+    if (offset.name[0] || offset.integer)
+        stride_operation(out, f, block, serial, result, &base, &offset, 0);
+    else
+        *result = base;
+}
+
+static int rewrite_addresses(types::Function *f, const LoopGraph *g, const LoopAddresses *p, int fast_memcpy)
+{
+    Rewrite out = {0};
+    unsigned b, serial = 0;
+    int emptied = 0;
+    out.fast_memcpy = fast_memcpy;
+    out.operations = abi::host_resize(nullptr, p->operations * sizeof *f->op);
+    out.definitions = abi::host_resize(nullptr, p->definitions * sizeof *f->def);
+    out.def_count = f->argc;
+    if (f->argc)
+        abi::memcpy(out.definitions, f->def, f->argc * sizeof *f->def);
+    for (b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        const types::Operation *term = &f->op[block.end - 1];
+        types::Value args[2][types::MAX_ARGS];
+        unsigned argc[2] = {0}, start = out.op_count, i, e;
+        out.parameters(f, &block, b);
+        for (i = p->first[b]; i < p->end[b]; ++i) {
+            types::Definition *def = &out.definitions[out.def_count++];
+            *def = f->def[f->op[p->items[i].address].result];
+            def->block = (int)b;
+            def->order = -1;
+            ++block.argc;
+        }
+        for (i = block.first; i + 1 < block.end; ++i)
+            if (!p->replaced[i])
+                out.operation(f, b, i);
+        for (e = 0; e < edge_count(term); ++e) {
+            unsigned slot = 2 * b + e, header = g->target[slot] - 1;
+            for (i = p->first[header]; i < p->end[header]; ++i) {
+                const AddressRecurrence *r = &p->items[i];
+                types::Value *arg = &args[e][argc[e]++];
+                if (shares_address_step(p, f, g, r, slot))
+                    *arg = args[0][i - p->first[header]];
+                else
+                    recurrence_argument(&out, f, p, r, b, header, &term->edges[e].args[r->index], &serial, arg);
+            }
+        }
+        if (out.op_count == start && block.first + 1 < block.end && term->kind == types::BR)
+            emptied = 1;
+        out.operation(f, b, block.end - 1);
+        for (e = 0; e < edge_count(term); ++e) {
+            types::Edge *edge = &out.operations[out.op_count - 1].edges[e];
+            for (i = 0; i < argc[e]; ++i)
+                edge->args[edge->argc++] = args[e][i];
+        }
+        block.first = start;
+        block.end = out.op_count;
+        f->block[b] = block;
+    }
+    abi::host_resize(f->op, 0);
+    abi::host_resize(f->def, 0);
+    f->op = out.operations;
+    f->operations = f->op_capacity = out.op_count;
+    f->def = out.definitions;
+    f->definitions = f->def_capacity = out.def_count;
+    return emptied;
+}
+
+static void reduce_loop_addresses(types::Function *f, PassState *state)
+{
+    LoopGraph graph;
+    LoopOrder loops = {0};
+    const types::Rule *immediate;
+    LoopAddresses *plan;
+    unsigned i;
+    int emptied = 0;
+    for (i = 0; i < f->operations; ++i)
+        if (f->op[i].kind == types::PTRADD && f->op[i].args[1].name[0])
+            break;
+    if (i == f->operations || !loop_graph(&graph, f))
+        return;
+    loop_order(&graph, &loops);
+    plan = abi::host_resize(nullptr, sizeof *plan);
+    abi::memset(plan, 0, sizeof *plan);
+    plan->items = abi::host_resize(nullptr, (f->operations / 2) * sizeof *plan->items);
+    plan->operations = f->operations;
+    plan->definitions = f->definitions;
+    immediate = abi::target_rule(state->target, "add.wrap.i64.imm");
+    for (i = 0; i < f->definitions; ++i)
+        plan->names[definition_bucket(plan->names, f, f->def[i].name)] = (types::uint16_t)(i + 1);
+    for (i = 0; i < f->operations; ++i) {
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            if (inputs.values[a]->name[0]) {
+                unsigned id = (unsigned)(address_definition(plan, f, inputs.values[a]) - f->def);
+                if (plan->uses[id] < 2)
+                    ++plan->uses[id];
+            }
+    }
+    for (i = 0; i < f->blocks; ++i)
+        if (loops.header[i])
+            plan_address_loop(plan, f, &graph, state->target, immediate, i);
+    if (plan->count)
+        emptied = rewrite_addresses(f, &graph, plan, state->fast_memcpy);
+    abi::host_resize(plan->items, 0);
+    abi::host_resize(plan, 0);
+    if (emptied) {
+        abi::memset(state->removed, 0, sizeof state->removed);
+        simplify_control_flow(f, state);
+        optimize_loops(f, state);
     }
 }
 
@@ -1705,6 +2050,7 @@ static void run_passes(types::Module *module, const types::Target *target, const
     state.fast_memcpy = abi::host_has_fast_memcpy();
     state.split_aggregates = module->optimization == types::OPT_BASIC;
     state.pointer_width = abi::target_pointer_size(target);
+    state.target = target;
     for (f = 0; f < module->count; ++f) {
         types::Function *function = &module->functions[f];
         if (function->declared)
@@ -1720,7 +2066,7 @@ static void run_passes(types::Module *module, const types::Target *target, const
 static void optimize_basic(types::Module *module, const types::Target *target, void *context)
 {
     static const Pass passes[] = {
-        promote_locals, propagate_values, simplify_branches, simplify_control_flow, optimize_loops
+        promote_locals, propagate_values, simplify_branches, simplify_control_flow, optimize_loops, reduce_loop_addresses
     };
     (void)context;
     run_passes(module, target, passes, sizeof passes / sizeof passes[0]);

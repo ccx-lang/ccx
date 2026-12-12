@@ -1631,6 +1631,269 @@ void moves_invariants_with_a_full_operation_table(void)
 
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reduces_addresses_with_distinct_initial_and_backedge_arguments(void)
+{
+    types::Function *f;
+    const types::Operation *term, *next, *seed;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @effect() -> void;\n"
+             "func @pair(%ccx.stride.0: i64, %a: ptr, %b: ptr, %which: i32, %again: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %which, head(%ccx.stride.0), head(7)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 8, %i\n  %p = ptradd %a, %s\n"
+             "  %t = mul.wrap.i64 %i, 2\n  %q = ptradd %b, %t\n"
+             "  %distance = ptrdiff %p, %q\n  cbr i32 %again, gate, done\n"
+             "gate:\n  cbr i32 %which, latch, hold\n"
+             "latch:\n  %one = add.wrap.i64 1, %i\n  %three = sub.wrap.i64 %i, -3\n"
+             "  cbr i32 %which, head(%one), head(%three)\n"
+             "hold:\n  call void @effect()\n  br head(%i)\n"
+             "done:\n  ret %distance\n}\n");
+    f = function("pair");
+    assert(block(f, "head")->argc == 3 && !defined(f, "s") && !defined(f, "t"));
+    parameter(f, "head", 0, "i", types::I64);
+    parameter(f, "head", 1, "p", types::PTR);
+    parameter(f, "head", 2, "q", types::PTR);
+    term = last(f, "ccx.preheader.1");
+    assert(term->edges[0].argc == 3);
+    for (unsigned a = 1; a < 3; ++a) {
+        next = defining(f, term->edges[0].args[a].name);
+        assert(next->kind == types::PTRADD);
+        named(&next->args[0], a == 1 ? "a" : "b");
+        named(&next->args[1], a == 1 ? "ccx.stride.1" : "ccx.stride.3");
+        seed = defining(f, next->args[1].name);
+        assert(seed->kind == types::BINARY && !abi::strcmp(seed->name, "mul.wrap.i64"));
+        named(&seed->args[0], "ccx.loop.arg.0");
+        literal(&seed->args[1], a == 1 ? 8 : 2);
+    }
+    term = last(f, "latch");
+    named(&term->edges[0].args[0], "one");
+    named(&term->edges[1].args[0], "three");
+    for (unsigned e = 0; e < 2; ++e) {
+        assert(term->edges[e].argc == 3);
+        next = defining(f, term->edges[e].args[1].name);
+        assert(next->kind == types::PTRADD);
+        named(&next->args[0], "p");
+        literal(&next->args[1], e ? 24 : 8);
+        next = defining(f, term->edges[e].args[2].name);
+        named(&next->args[0], "q");
+        literal(&next->args[1], e ? 6 : 2);
+    }
+    term = last(f, "hold");
+    named(&term->edges[0].args[1], "p");
+    named(&term->edges[0].args[2], "q");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void shares_equal_address_updates_and_handles_negative_immediates(void)
+{
+    types::Function *f;
+    const types::Operation *term, *ptr;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @sink(%p: ptr, %i: i64) -> void;\n"
+             "func @equal(%base: ptr, %choose: i32, %again: i32) -> void {\n"
+             "entry:\n  br prime(0)\n"
+             "prime(%j: i64):\n  %prime_scale = mul.wrap.i64 %j, 8\n  %prime_ptr = ptradd %base, %prime_scale\n"
+             "  call void @sink(%prime_ptr, %j)\n  %prime_next = add.wrap.i64 %j, 1\n"
+             "  cbr i32 %again, prime(%prime_next), setup\n"
+             "setup:\n  call void @sink(%base, 0)\n  br head(0, 0)\n"
+             "head(%i: i64, %other: i64):\n  cbr i32 %again, address, done\n"
+             "address:\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n  br latch\n"
+             "latch:\n  call void @sink(%p, %other)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %choose, head(%next, 3), head(%next, 7)\n"
+             "done:\n  ret\n}\n"
+             "func @negative(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(-1)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = sub.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @forwarder(%base: ptr, %again: i32) -> void {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  cbr i32 %again, address, done\n"
+             "address:\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n  br latch\n"
+             "latch:\n  call void @sink(%p, %i)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret\n}\n");
+    assert(abi::ir_block(function("forwarder"), "address") < 0);
+    f = function("equal");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        assert(abi::ir_block(f, "address") < 0 && count(f, types::PTRADD) == 2);
+        term = last(f, "latch");
+        literal(&term->edges[0].args[1], 3);
+        literal(&term->edges[1].args[1], 7);
+        named(&term->edges[0].args[2], term->edges[1].args[2].name);
+        run_passes();
+    }
+    f = function("negative");
+    assert(f->operations == 6);
+    parameter(f, "head", 1, "p", types::PTR);
+    ptr = defining(f, last(f, "entry")->edges[0].args[1].name);
+    named(&ptr->args[0], "base");
+    literal(&ptr->args[1], -8);
+    ptr = defining(f, last(f, "head")->edges[0].args[1].name);
+    named(&ptr->args[0], "p");
+    literal(&ptr->args[1], -8);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_shared_products_bypassed_addresses_and_variable_recurrences(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @sink(%p: ptr, %i: i64) -> void;\n"
+             "func @shared(%base: ptr, %again: i32) -> void {\n"
+             "entry:\n  br head(0, 0)\n"
+             "head(%i: i64, %previous: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  call void @sink(%p, %previous)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %again, head(%next, %s), done\n"
+             "done:\n  ret\n}\n"
+             "func @conditional(%base: ptr, %use: i32, %again: i32) -> void {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  cbr i32 %use, body, latch\n"
+             "latch:\n  %next = add.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret\n"
+             "body:\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n  call void @sink(%p, %i)\n"
+             "  br latch\n}\n"
+             "func @variable(%base: ptr, %step: i64, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = add.wrap.i64 %i, %step\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @wide(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = add.wrap.i64 %i, 1024\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @reset(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  cbr i32 %again, head(9), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @other_index(%base: ptr, %input: i64, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  cbr i32 %again, head(%input), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @other_step(%base: ptr, %input: i64, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = add.wrap.i64 %input, 1\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @non_affine(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = xor.i64 %i, 3\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @frame(%again: i32) -> void {\n"
+             "entry:\n  %slot = alloc 32, 8\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %slot, %s\n"
+             "  call void @sink(%p, %i)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret\n}\n"
+             "func @changing_base(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0, %base)\n"
+             "head(%i: i64, %b: ptr):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %b, %s\n"
+             "  %next = add.wrap.i64 %i, 1\n  %b_next = ptradd %b, 32\n"
+             "  cbr i32 %again, head(%next, %b_next), done\n"
+             "done:\n  ret %p\n}\n");
+    f = function("shared");
+    position(f, "s", "head");
+    position(f, "p", "head");
+    assert(block(f, "head")->argc == 2);
+    f = function("conditional");
+    position(f, "p", "body");
+    f = function("variable");
+    position(f, "p", "head");
+    f = function("wide");
+    position(f, "p", "head");
+    position(function("reset"), "p", "head");
+    position(function("other_index"), "p", "head");
+    position(function("other_step"), "p", "head");
+    position(function("non_affine"), "p", "head");
+    position(function("frame"), "p", "head");
+    position(function("changing_base"), "p", "head");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void respects_address_recurrence_table_capacity(void)
+{
+    for (unsigned variant = 0; variant < 6; ++variant) {
+        types::Function *f;
+        unsigned definition_limit = variant == 3 || variant == 4;
+        unsigned wrapped_initial = variant == 5;
+        unsigned calls = definition_limit ? types::MAX_VALUES - 7 : types::MAX_IR_OPS - 6;
+        if (variant == 2)
+            calls -= 1;
+        if (variant == 4 || wrapped_initial)
+            calls -= 2;
+        start_text();
+        put(definition_limit ? "extern @get() -> i32;\n" : "extern @effect() -> void;\n");
+        put("func @full(%base: ptr, %initial: i64, %again: i32) -> ptr {\nentry:\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (definition_limit) {
+                put("  %x");
+                put_number(i);
+                put(" = call i32 @get()\n");
+            } else {
+                put("  call void @effect()\n");
+            }
+        }
+        if (wrapped_initial)
+            put("  br head(2305843009213693952)\n");
+        else
+            put(variant ? "  br head(%initial)\n" : "  br head(0)\n");
+        put("head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n");
+        if (wrapped_initial)
+            put("  cbr i32 %again, latch, done\nlatch:\n  %next = add.wrap.i64 %i, 1\n"
+                "  %far = add.wrap.i64 %i, 2\n  cbr i32 %again, head(%next), head(%far)\n");
+        else
+            put("  %next = add.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n");
+        put("done:\n  ret %p\n}\n");
+        optimize(text);
+        f = function("full");
+        if (variant == 1 || variant == 3) {
+            assert(f->operations == calls + 6 && block(f, "head")->argc == 1);
+            position(f, "p", "head");
+        } else {
+            assert(f->operations == calls + (wrapped_initial ? 8 : variant ? 7 : 5) && !defined(f, "s"));
+            parameter(f, "head", 1, "p", types::PTR);
+        }
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_address_parameters_without_exceeding_edge_capacity(void)
+{
+    types::Function *f;
+    start_text();
+    put("func @limit(%base: ptr, %again: i32) -> i64 {\nentry:\n  br head(0");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i)
+        put(", 0");
+    put(")\nhead(%i: i64");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i) {
+        put(", %unused");
+        put_number(i);
+        put(": i64");
+    }
+    put("):\n  %m = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %m\n"
+        "  %n = mul.wrap.i64 %i, 16\n  %q = ptradd %base, %n\n"
+        "  %distance = ptrdiff %p, %q\n  %next = add.wrap.i64 %i, 1\n"
+        "  cbr i32 %again, head(%next");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i)
+        put(", 0");
+    put("), done\ndone:\n  ret %distance\n}\n");
+    optimize(text);
+    f = function("limit");
+    assert(block(f, "head")->argc == types::MAX_ARGS);
+    parameter(f, "head", types::MAX_ARGS - 1, "p", types::PTR);
+    position(f, "q", "head");
+    assert(last(f, "head")->edges[0].argc == types::MAX_ARGS);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void propagates_scalar_identities(void)
 {
     types::Function *f;
