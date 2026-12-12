@@ -1,0 +1,126 @@
+module tests.empty_initializers;
+
+struct Point {
+    int *at;
+    int x;
+};
+
+struct Wide {
+    long long words[12];
+    char *name;
+};
+
+union Slot {
+    char *text;
+    long long bits;
+};
+
+enum Mode { MODE_ON = 3 };
+
+/* Empty braces clear the padding after tag as well. */
+struct Padded {
+    char tag;
+    int value;
+};
+
+struct Holder {
+    struct Padded inner;
+    long long wide;
+};
+
+static int number = {};
+static int *pointer = {};
+static bool flag = {};
+static enum Mode mode = {};
+static int numbers[3] = {};
+static const struct Wide wide = {};
+static union Slot slot = {};
+static struct Point points[2] = {{}, {&number, 4}};
+
+static long long calls;
+
+static long long next_wide(void)
+{
+    return ++calls;
+}
+
+static bool all_zero(const void *object, unsigned size)
+{
+    const unsigned char *bytes = object;
+    for (unsigned i = 0; i < size; ++i)
+        if (bytes[i])
+            return false;
+    return true;
+}
+
+static void scribble(void *object, unsigned size)
+{
+    unsigned char *bytes = object;
+    for (unsigned i = 0; i < size; ++i)
+        bytes[i] = 0xa5;
+}
+
+/* Each round leaves nonzero bytes in the same frame for the next round to clear. */
+static int clears_locals(int round)
+{
+    int value = {};
+    int *address = {};
+    bool set = {};
+    enum Mode current = {};
+    int small[4] = {};
+    struct Wide large = {};
+    union Slot entry = {};
+    struct Point nested[2] = {{}, {nullptr, 5}};
+    struct Point literal = (struct Point){};
+    static struct Point kept = {};
+    struct Padded padded = {};
+    struct Padded padded_array[3] = {};
+    struct Holder holder = {{}, next_wide()};
+
+    if (value || address != nullptr || set || current != 0 || small[0] || small[3])
+        return 1;
+    for (int i = 0; i < 12; ++i)
+        if (large.words[i])
+            return 2;
+    if (large.name != nullptr || entry.bits || entry.text != nullptr)
+        return 3;
+    if (nested[0].at != nullptr || nested[0].x || nested[1].at != nullptr || nested[1].x != 5)
+        return 4;
+    if (literal.at != nullptr || literal.x || ((struct Point){}).x)
+        return 5;
+    if (kept.at != nullptr || kept.x != round)
+        return 6;
+    if (!all_zero(&padded, sizeof padded) || !all_zero(padded_array, sizeof padded_array) ||
+        !all_zero(&holder.inner, sizeof holder.inner) || holder.wide != round + 1)
+        return 7;
+    kept.x = round + 1;
+    scribble(&value, sizeof value);
+    scribble(&address, sizeof address);
+    scribble(&set, sizeof set);
+    scribble(&current, sizeof current);
+    scribble(small, sizeof small);
+    scribble(&large, sizeof large);
+    scribble(&entry, sizeof entry);
+    scribble(nested, sizeof nested);
+    scribble(&literal, sizeof literal);
+    scribble(&padded, sizeof padded);
+    scribble(padded_array, sizeof padded_array);
+    scribble(&holder, sizeof holder);
+    return 0;
+}
+
+int main(void)
+{
+    if (number || pointer != nullptr || flag || mode != 0)
+        return 21;
+    if (numbers[2] || wide.words[11] || wide.name != nullptr || slot.bits || slot.text != nullptr)
+        return 22;
+    if (points[0].at != nullptr || points[0].x || points[1].at != &number || points[1].x != 4)
+        return 23;
+    for (int round = 0; round < 2; ++round) {
+        int status = clears_locals(round);
+        if (status)
+            return 10 * round + status;
+    }
+    return 42;
+}

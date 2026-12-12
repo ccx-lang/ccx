@@ -21,6 +21,8 @@ cmp "$output/core.wasm" "$output/roundtrip.wasm"
     tests/language/boolean.ccx -o "$output/boolean.wasm"
 "$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.nullptr_fixture::main \
     tests/language/nullptr.ccx -o "$output/nullptr.wasm"
+"$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.empty_initializers::main \
+    tests/language/empty_initializers.ccx -o "$output/empty_initializers.wasm"
 "$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.static_assertions::main \
     tests/language/static_assertions.ccx -o "$output/static_assertions.wasm"
 cat > "$tmp/span.ccx" <<'EOF'
@@ -287,7 +289,7 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean nullptr static_assertions span unreachable flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;

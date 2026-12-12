@@ -41,7 +41,7 @@ for (const name of ["core", "optimized", "roundtrip"]) {
     assert.equal(core.offsets(104), -7);
 }
 
-for (const name of ["boolean", "nullptr", "static_assertions"]) {
+for (const name of ["boolean", "nullptr", "empty_initializers", "static_assertions"]) {
     const program = new WebAssembly.Module(fs.readFileSync(`${directory}/${name}.wasm`));
     assert.equal(new WebAssembly.Instance(program).exports.run(), 42);
 }

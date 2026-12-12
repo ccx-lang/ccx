@@ -435,9 +435,10 @@ ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants
 # section placement, link names and source locations an end-to-end run shows only through its
 # output. Every mutant is killed.
 result=$(run_tests tests/native/support/driver.build --mutate --min-mutation-score=100) || fail "driver mutants"
-expect_rows '^Baseline: 29 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 100% \(95 killed, 0 survived, 0 uncovered, 0 errors\)$' \
-    '^KILLED .* ccx\.c::null_constant and\.i32 -> or\.i32 by ccx\.c::classifies_null_pointer_constants'
+expect_rows '^Baseline: 31 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 100% \(122 killed, 0 survived, 0 uncovered, 0 errors\)$' \
+    '^KILLED .* ccx\.c::null_constant and\.i32 -> or\.i32 by ccx\.c::classifies_null_pointer_constants' \
+    '^KILLED .* ccx\.c::zero_store_width lt\.u 1 -> lt\.u 0 by ccx\.c::picks_aligned_zero_stores'
 
 # Text IR parser and validator (src/ir.ccx) and the -O1 passes (src/optimize.ccx). Each run
 # already starts one test process per processor. Mutants that loop forever end at the time limit
