@@ -118,7 +118,7 @@ flowchart TD
 | 原生后端 | 通过目标包描述可分配寄存器、固定操作数、调用破坏集合和合法指令。由后端负责活跃区间、寄存器分配、溢出槽、块边并行复制和栈帧布局。局部指令合并、调度和分支布局按目标及基准逐步加入。 |
 | Wasm 后端 | 共用 SSA IR 优化。单独改善结构化控制流、块分派和本地变量的使用，按 Wasm 验证器、运行时和产物大小验收。 |
 
-`ir_prepare` 继续作为单文件源码、文本 IR 和清单构建的公共入口。扩展现有 `ir_process` 的登记方式，使 pass 的名称、执行范围和顺序可定位。转换后按需重算受影响的分析。出现可测的重复分析成本时，再加入缓存和显式失效规则。IR 的块参数直接提供合流语义，原生后端在分配阶段处理边上的并行复制。[现有优化入口](src/optimize.ccx) · [IR 验证和调度](src/ir.ccx#L935) · [LLVM 分析失效](https://llvm.org/docs/NewPassManager.html#implementing-analysis-invalidation)
+`ir_prepare` 继续作为单文件源码、文本 IR 和清单构建的公共入口。函数 pass 按执行顺序登记名称。`--stats` 分开记录源码分析、完整 IR 验证、函数步骤及模块内联，并单列调用方在内联后运行的函数步骤。每个函数仍按原顺序跑完函数步骤，模块内联使用已经简化的函数体，整个优化过程沿用入口和出口的完整验证。转换后按需重算受影响的分析。出现可测的重复分析成本时，再加入缓存和显式失效规则。IR 的块参数直接提供合流语义，原生后端在分配阶段处理边上的并行复制。[优化入口](src/optimize.ccx) · [IR 验证和调度](src/ir.ccx) · [LLVM 分析失效](https://llvm.org/docs/NewPassManager.html#implementing-analysis-invalidation)
 
 每个 pass 按 CCX IR 的显式位宽、环绕运算和陷阱语义判断转换是否合法。无溢出、无别名和可提前执行都需要各自的证明。对无法分析的调用按可能读写内存处理。保持 `volatile`、求值副作用、清理和陷阱的可观察顺序。LLVM 的 `nsw`、`nuw` 和 `inbounds` 规则建立在 LLVM IR 的契约上，移植算法时要重新核对这些前提。[CCX IR 优化语义](DESIGN.md#ir-优化策略) · [LLVM IR 语义](https://llvm.org/docs/LangRef.html) · [LLVM 别名与内存效果](https://llvm.org/docs/AliasAnalysis.html)
 

@@ -264,13 +264,44 @@ void keeps_checks_for_heap_slots_that_cannot_be_snapshotted(void)
     }
 }
 
+static void record_inliner_pipeline(void *state, const char *scope, const char *name, unsigned runs,
+                                    types::uint64_t elapsed)
+{
+    static const char *expected[][2] = {
+        {"validation", "input"},
+        {"function", "promote_locals"},
+        {"function", "propagate_values"},
+        {"function", "simplify_branches"},
+        {"function", "simplify_control_flow"},
+        {"function", "fold_guarded_branches"},
+        {"function", "optimize_loop_regions"},
+        {"module", "inline_module_calls"},
+        {"after-inline", "promote_locals"},
+        {"after-inline", "propagate_values"},
+        {"after-inline", "simplify_branches"},
+        {"after-inline", "simplify_control_flow"},
+        {"after-inline", "fold_guarded_branches"},
+        {"after-inline", "optimize_loop_regions"},
+        {"validation", "output"}
+    };
+    unsigned index = (*(unsigned *)state)++;
+    (void)elapsed;
+    assert(index < sizeof expected / sizeof expected[0]);
+    assert(!abi::strcmp(scope, expected[index][0]));
+    assert(!abi::strcmp(name, expected[index][1]));
+    assert(runs == (!abi::strcmp(scope, "function") ? 4 : 1));
+}
+
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void inlines_owned_calls_in_operand_and_effect_order(void)
 {
     types::ModuleOwnership owners = {0};
+    unsigned records = 0;
+    const types::IRProfile profile = {record_inliner_pipeline, &records};
     load_target();
     parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "extern @unknown() -> i32;\n"
           "local global @data data 4, 4;\n"
           "local func @address() -> ptr {\nentry:\n  %p = addr @data\n  ret %p\n}\n"
           "local func @write(%p: ptr, %n: i32) -> void {\nentry:\n"
@@ -283,7 +314,8 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
           "  %l = call i32 @less(%sum, %y)\n  ret %l\n}\n");
     for (unsigned i = 0; i < module.count; ++i)
         owners.functions[i] = 1;
-    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
+    assert(records == 15);
     const types::Function *f = function("caller");
     check_tables(f);
     assert(f->operations == 6 && !count(f, types::CALL));

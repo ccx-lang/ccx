@@ -3199,8 +3199,6 @@ static void check_target_operations(const types::Target *target, const types::Fu
     }
 }
 
-typedef void (*Pass)(types::Function *, PassState *);
-
 enum { INLINE_BODY_LIMIT = 6, INLINE_CALL_LIMIT = 8, INLINE_GROWTH_LIMIT = 24, INLINE_BUCKETS = 4096 };
 
 typedef struct {
@@ -3500,18 +3498,53 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
     out.replace(f);
 }
 
-static void run_function_passes(types::Function *f, PassState *state, const Pass *passes, unsigned count)
+typedef void (*FunctionPassRun)(types::Function *, PassState *);
+
+typedef struct {
+    const char *name;
+    FunctionPassRun run;
+} FunctionPass;
+
+static const FunctionPass basic_passes[] = {
+    {"promote_locals", promote_locals},
+    {"propagate_values", propagate_values},
+    {"simplify_branches", simplify_branches},
+    {"simplify_control_flow", simplify_control_flow},
+    {"fold_guarded_branches", fold_guarded_branches},
+    {"optimize_loop_regions", optimize_loop_regions}
+};
+
+static const FunctionPass wasm_local_passes[] = {
+    {"promote_locals", promote_locals},
+    {"eliminate_dead_code", eliminate_dead_code}
+};
+
+typedef struct {
+    const FunctionPass *passes;
+    unsigned count;
+    const types::ModuleOwnership *owners;
+    const types::IRProfile *profile;
+} Pipeline;
+
+static void run_function_passes(types::Function *f, PassState *state, const Pipeline *pipeline,
+                                types::uint64_t *timings)
 {
     abi::memset(state->removed, 0, sizeof state->removed);
-    for (unsigned i = 0; i < count; ++i)
-        passes[i](f, state);
+    for (unsigned i = 0; i < pipeline->count; ++i) {
+        types::uint64_t begin = timings ? abi::host_monotonic_ns() : 0;
+        pipeline->passes[i].run(f, state);
+        if (timings)
+            timings[i] += abi::host_monotonic_ns() - begin;
+    }
 }
 
-static void inline_module_calls(types::Module *m, const types::ModuleOwnership *owners, PassState *state,
-                                const Pass *passes, unsigned count)
+static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, types::uint64_t *timings)
 {
+    types::Module *m = state->module;
+    const types::ModuleOwnership *owners = pipeline->owners;
     types::uint16_t table[INLINE_BUCKETS] = {0};
     unsigned char available[types::MAX_FUNCS + 1] = {0};
+    unsigned changed = 0;
     ImportedInline imports = {0};
     if (owners->module_count > 1)
         load_imported_inline(&imports, m, owners, available);
@@ -3532,7 +3565,8 @@ static void inline_module_calls(types::Module *m, const types::ModuleOwnership *
             plan_inline_calls(&plan, m, owners, table, &imports, i);
             if (plan.calls) {
                 apply_inline_plan(m, imports.bodies, f, &plan, state->fast_memcpy);
-                run_function_passes(f, state, passes, count);
+                run_function_passes(f, state, pipeline, timings);
+                ++changed;
             }
         }
     }
@@ -3540,13 +3574,29 @@ static void inline_module_calls(types::Module *m, const types::ModuleOwnership *
         abi::ir_free_module(imports.bodies);
         abi::host_resize(imports.bodies, 0);
     }
+    return changed;
 }
 
-static void run_passes(types::Module *module, const types::Target *target, const Pass *passes, unsigned count,
-                       const types::ModuleOwnership *owners)
+static void record_function_passes(const Pipeline *pipeline, const types::uint64_t *timings,
+                                   const char *scope, unsigned runs)
 {
+    const types::IRProfile *profile = pipeline->profile;
+    if (runs)
+        for (unsigned i = 0; i < pipeline->count; ++i)
+            profile->record(profile->state, scope, pipeline->passes[i].name, runs, timings[i]);
+}
+
+static void run_passes(types::Module *module, const types::Target *target, void *context)
+{
+    const Pipeline *pipeline = (const Pipeline *)context;
+    const types::IRProfile *profile = pipeline->profile;
+    types::uint64_t samples[sizeof basic_passes / sizeof basic_passes[0]];
+    types::uint64_t *timings = profile ? samples : nullptr;
     PassState state;
-    unsigned f;
+    unsigned functions = 0;
+    static_assert(sizeof wasm_local_passes <= sizeof basic_passes);
+    if (timings)
+        abi::memset(timings, 0, sizeof samples);
     state.fast_memcpy = abi::host_has_fast_memcpy();
     state.split_aggregates = module->optimization == types::OPT_BASIC;
     state.pointer_width = abi::target_pointer_size(target);
@@ -3557,44 +3607,52 @@ static void run_passes(types::Module *module, const types::Target *target, const
                        abi::target_rule(target, "mul.wrap.i64.reg") && abi::target_rule(target, "add.wrap.i64.reg");
     state.target = target;
     state.module = module;
-    for (f = 0; f < module->count; ++f) {
+    for (unsigned f = 0; f < module->count; ++f) {
         types::Function *function = &module->functions[f];
         if (function->declared)
             continue;
         if (target->format != types::OBJECT_WASM)
             check_target_operations(target, function);
-        run_function_passes(function, &state, passes, count);
+        run_function_passes(function, &state, pipeline, timings);
+        ++functions;
     }
-    if (owners)
-        inline_module_calls(module, owners, &state, passes, count);
+    if (timings)
+        record_function_passes(pipeline, timings, "function", functions);
+    if (pipeline->owners) {
+        types::uint64_t begin = 0;
+        if (timings) {
+            abi::memset(timings, 0, sizeof samples);
+            begin = abi::host_monotonic_ns();
+        }
+        unsigned changed = inline_module_calls(&state, pipeline, timings);
+        if (timings) {
+            types::uint64_t elapsed = abi::host_monotonic_ns() - begin;
+            for (unsigned i = 0; i < pipeline->count; ++i)
+                elapsed -= timings[i];
+            profile->record(profile->state, "module", "inline_module_calls", 1, elapsed);
+            record_function_passes(pipeline, timings, "after-inline", changed);
+        }
+    }
 }
 
-static void optimize_basic(types::Module *module, const types::Target *target, void *context)
+extern "C" void ir_prepare_source_profiled(types::Module *module, const types::Target *target,
+                 types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile)
 {
-    static const Pass passes[] = {
-        promote_locals, propagate_values, simplify_branches, simplify_control_flow,
-        fold_guarded_branches, optimize_loop_regions
-    };
-    run_passes(module, target, passes, sizeof passes / sizeof passes[0], (const types::ModuleOwnership *)context);
-}
-
-static void lower_wasm_locals(types::Module *module, const types::Target *target, void *context)
-{
-    static const Pass passes[] = {promote_locals, eliminate_dead_code};
-    (void)context;
-    run_passes(module, target, passes, sizeof passes / sizeof passes[0], nullptr);
+    int wasm_lowering = target->format == types::OBJECT_WASM && strategy == types::OPT_NONE;
+    Pipeline pipeline = {basic_passes, sizeof basic_passes / sizeof basic_passes[0], owners, profile};
+    types::IRPass pass = {"optimize", run_passes, &pipeline};
+    module->optimization = strategy;
+    if (wasm_lowering) {
+        pipeline = (Pipeline){wasm_local_passes, sizeof wasm_local_passes / sizeof wasm_local_passes[0], nullptr, profile};
+        pass.name = "wasm locals";
+    }
+    abi::ir_process_profiled(module, target, &pass, wasm_lowering || strategy == types::OPT_BASIC, profile);
 }
 
 extern "C" void ir_prepare_source(types::Module *module, const types::Target *target, types::Optimization strategy,
                                     const types::ModuleOwnership *owners)
 {
-    const types::IRPass basic[] = {{"optimize", optimize_basic, (void *)owners}};
-    static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, nullptr}};
-    module->optimization = strategy;
-    if (target->format == types::OBJECT_WASM && strategy == types::OPT_NONE)
-        abi::ir_process(module, target, wasm_locals, 1);
-    else
-        abi::ir_process(module, target, basic, strategy == types::OPT_BASIC);
+    ir_prepare_source_profiled(module, target, strategy, owners, nullptr);
 }
 
 extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)

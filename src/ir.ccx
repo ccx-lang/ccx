@@ -1036,13 +1036,27 @@ extern "C" void ir_validate(const types::Module *m)
     validate_module(m, nullptr);
 }
 
+static void validate_step(const types::Module *m, const char *pass, const types::IRProfile *profile)
+{
+    types::uint64_t begin = profile ? abi::host_monotonic_ns() : 0;
+    validate_module(m, pass);
+    if (profile)
+        profile->record(profile->state, "validation", pass ? "output" : "input", 1, abi::host_monotonic_ns() - begin);
+}
+
+extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
+                 const types::IRPass *passes, unsigned count, const types::IRProfile *profile)
+{
+    unsigned i;
+    validate_step(m, nullptr, profile);
+    for (i = 0; i < count; ++i) {
+        passes[i].run(m, target, passes[i].state);
+        validate_step(m, passes[i].name, profile);
+    }
+}
+
 extern "C" void ir_process(types::Module *m, const types::Target *target,
                             const types::IRPass *passes, unsigned count)
 {
-    unsigned i;
-    ir_validate(m);
-    for (i = 0; i < count; ++i) {
-        passes[i].run(m, target, passes[i].state);
-        validate_module(m, passes[i].name);
-    }
+    ir_process_profiled(m, target, passes, count, nullptr);
 }

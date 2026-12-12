@@ -886,8 +886,8 @@ static void name_object_locals(types::Module *view)
 typedef struct BuildStats {
     int enabled;
     unsigned scanned, analyzed, generated, reused;
-    types::uint64_t scanning, analysis, generation, linking;
-    HostText modules;
+    types::uint64_t scanning, analysis, source_analysis, generation, linking;
+    HostText modules, passes;
 } BuildStats;
 
 static void stat_number(HostText *text, const char *name, types::uint64_t n)
@@ -895,6 +895,20 @@ static void stat_number(HostText *text, const char *name, types::uint64_t n)
     text->append(name, abi::strlen(name));
     text->append(" ", 1);
     text->decimal(n);
+    text->append("\n", 1);
+}
+
+static void record_ir_pass(void *context, const char *scope, const char *name, unsigned runs, types::uint64_t elapsed)
+{
+    HostText *text = (HostText *)context;
+    text->append("pass ", 5);
+    text->append(scope, abi::strlen(scope));
+    text->append(" ", 1);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(runs);
+    text->append(" ", 1);
+    text->decimal(elapsed);
     text->append("\n", 1);
 }
 
@@ -919,12 +933,15 @@ impl BuildStats {
         stat_number(&report, "reused", self->reused);
         stat_number(&report, "scan_ns", self->scanning);
         stat_number(&report, "analyze_ns", self->analysis);
+        stat_number(&report, "source_analysis_ns", self->source_analysis);
         stat_number(&report, "objects_ns", self->generation);
         stat_number(&report, "link_ns", self->linking);
         stat_number(&report, "total_ns", elapsed);
+        report.append(self->passes.data, self->passes.size);
         report.append(self->modules.data, self->modules.size);
         abi::host_write(path, report.data, report.size, 0);
         abi::host_resize(report.data, 0);
+        abi::host_resize(self->passes.data, 0);
         abi::host_resize(self->modules.data, 0);
     }
 }
@@ -1940,7 +1957,13 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
         check_mutation_scopes(ir, &owners, build.order, tests);
     }
-    abi::ir_prepare_source(ir, t, optimization, &owners);
+    if (stats->enabled) {
+        const types::IRProfile profile = {record_ir_pass, &stats->passes};
+        stats->source_analysis = abi::host_monotonic_ns() - begin;
+        abi::ir_prepare_source_profiled(ir, t, optimization, &owners, &profile);
+    } else {
+        abi::ir_prepare_source(ir, t, optimization, &owners);
+    }
     if (coverage)
         coverage_entry(coverage, ir);
     if (stats->enabled) {

@@ -90,7 +90,15 @@ EOF
 } > "$tmp/dispatch.ir"
 "$ccx" --emit=exe --wasm-export=dispatch=dispatch --wasm-export=repeat=repeat \
     --wasm-export=iterations=iterations "$tmp/dispatch.ir" -o "$output/dispatch.wasm"
-"$ccx" build tests/wasm/module.build -o "$output/module.wasm"
+"$ccx" build tests/wasm/module.build --stats="$tmp/module.stats" -o "$output/module.wasm"
+sed -n 's/^pass \(.*\) [0-9][0-9]*$/\1/p' "$tmp/module.stats" > "$tmp/module.passes"
+cat > "$tmp/wasm-passes" <<'EOF'
+validation input 1
+function promote_locals 2
+function eliminate_dead_code 2
+validation output 1
+EOF
+cmp "$tmp/wasm-passes" "$tmp/module.passes"
 "$ccx" build tests/wasm/module.build -o "$tmp/repeated.wasm"
 cmp "$output/module.wasm" "$tmp/repeated.wasm"
 sed 's/app.math::answer/app.math::increment/' tests/wasm/module.build > "$tmp/private.build"
