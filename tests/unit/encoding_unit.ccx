@@ -293,7 +293,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         const char *path, *base;
         unsigned machine, instructions, rules;
     } targets[] = {
-        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 23, 39},
+        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 24, 44},
         {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2, 2}
     };
     const unsigned char stub[] = {0x30, 0x1a, 0x09, 0xb0, 0x10, 0x0e, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6};
@@ -324,6 +324,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         if (target->instruction_count != instructions + targets[i].instructions || target->rule_count != rules + targets[i].rules)
             return "Mach-O target extends the imported machine rules";
         if (target->optimization.vector_sum_alignment != (i == 0 ? 32U : 0U) ||
+            target->optimization.vector_sum_interleave != (unsigned)(i == 0) ||
             (target->optimization.compare_flags != 0) != (i == 0) ||
             (target->optimization.move_wide[types::MOVE_WIDE_ZERO] != 0) != (i == 0) ||
             (target->optimization.multiply_add_i32 != 0) != (i == 0) ||

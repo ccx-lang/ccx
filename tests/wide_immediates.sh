@@ -122,7 +122,7 @@ cp targets/libsystem.imports "$tmp/expanded/"
 sed '/^rule add\.wrap\.i64\.imm /d' targets/aarch64-linux-lp64.target > "$tmp/expanded/aarch64-linux-lp64.target"
 sed '/^opt\.multiply\.add /,/^}$/d; /^opt\.logical\.shift /,/^}$/d' "targets/$target.target" | awk '
     /^rule import\.stub / {
-        for (i = 0; i < 12; ++i)
+        for (i = 0; i < 11; ++i)
             print "insn pad.wide." i " 0xd503201f () { }"
         print "insn addi.wide 0x91000000 (u 5 0, u 5 0, u 12 0) { 0 5 0 0; 5 5 1 0; 10 12 2 0; }"
     }

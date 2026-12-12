@@ -61,13 +61,23 @@ done
 
 otool -tvV "$tmp/O1.o" > "$tmp/vector.s"
 sed -n '/^_seeded_sum:/,/^_volatile_sum:/p' "$tmp/vector.s" |
-    grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+'
+    grep -Eq 'ldp[[:space:]]+q6, q7'
 sed -n '/^_volatile_sum:/,$p' "$tmp/vector.s" > "$tmp/scalar.s"
 if grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/scalar.s"; then
     exit 1
 fi
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
+sed 's/^opt\.sum\.i64 align 32 interleave {/opt.sum.i64 align 32 {/; /^  insn neon\.ldp4\.second /d; /^  rule sum\.pair\.groups /,/^}$/ { /^}$/!d; }' \
+    "targets/$target.target" > "$tmp/single.target"
+"$ccx" --target-file="$tmp/single.target" --emit=obj -O0 "$fixture" -o "$tmp/single-O0.o"
+cmp "$tmp/O0.o" "$tmp/single-O0.o"
+"$ccx" --target-file="$tmp/single.target" --emit=obj -O1 "$fixture" -o "$tmp/single-O1.o"
+run_object "$tmp/single-O1.o"
+otool -tvV "$tmp/single-O1.o" > "$tmp/single.s"
+grep -Eq 'ldp[[:space:]]+q2, q3' "$tmp/single.s"
+if grep -Eq 'ldp[[:space:]]+q6, q7' "$tmp/single.s"; then exit 1; fi
+
 sed '/^opt\.sum\.i64 /,/^}$/d' "targets/$target.target" > "$tmp/scalar.target"
 "$ccx" --target-file="$tmp/scalar.target" --emit=obj -O0 "$fixture" -o "$tmp/scalar-O0.o"
 cmp "$tmp/O0.o" "$tmp/scalar-O0.o"
@@ -137,8 +147,16 @@ entry tests.vector_sum
 MANIFEST
 "$ccx" build "$tmp/source.build" -O1 --cache-dir="$tmp/cache" -o "$tmp/source"
 "$tmp/source" a b c d
+"$ccx" build "$tmp/source.build" -O1 --cache-dir="$tmp/cache" --stats="$tmp/warm.stats" -o "$tmp/source-warm"
+grep -q '^reused 1$' "$tmp/warm.stats"
+cmp "$tmp/source" "$tmp/source-warm"
 otool -tvV "$tmp/source" > "$tmp/source.s"
-grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/source.s"
+grep -Eq 'ldp[[:space:]]+q6, q7' "$tmp/source.s"
+"$ccx" build "$tmp/source.build" --target-file="$tmp/single.target" -O1 \
+    --cache-dir="$tmp/cache" --stats="$tmp/single.stats" -o "$tmp/source-single"
+grep -q '^reused 0$' "$tmp/single.stats"
+"$tmp/source-single" a b c d
+if cmp -s "$tmp/source" "$tmp/source-single"; then exit 1; fi
 "$ccx" build "$tmp/source.build" --target-file="$tmp/scalar.target" -O1 \
     --cache-dir="$tmp/cache" --stats="$tmp/scalar.stats" -o "$tmp/source-scalar"
 grep -q '^reused 0$' "$tmp/scalar.stats"
@@ -154,5 +172,6 @@ grep -q '^reused 0$' "$tmp/align256.stats"
 if cmp -s "$tmp/source" "$tmp/source-align256"; then
     exit 1
 fi
-"$ccx" --target-file="$tmp/scalar.target" --emit=exe "$tmp/source.ccx" -o "$tmp/from-legacy"
+"$ccx" --target="$target" --emit=obj -O1 "$tmp/source.ccx" -o "$tmp/source-pair.o"
+"$ccx" --target-file="$tmp/single.target" --emit=exe "$tmp/source-pair.o" -o "$tmp/from-legacy"
 "$tmp/from-legacy" a b c d

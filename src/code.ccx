@@ -1814,12 +1814,32 @@ impl Emitter {
 
         self->emit("sum.copy", loc, cursor, sum.base);
         self->emit("sum.zero", loc, 0, 0);
-        types::size_t loop = self->code->size;
-        self->emit("sum.chunk", loc, cursor, 0);
-        self->emit("sum.decrement", loc, counter, 0);
-        types::size_t back = self->code->size;
-        self->emit("sum.more", loc, counter, 0);
-        self->patch("sum.more", loc, back, loop, counter, 1);
+        if (t->optimization.vector_sum_interleave) {
+            self->emit("sum.pair.groups", loc, counter, sum.count);
+            types::size_t single_chunk = self->code->size;
+            self->emit("sum.none", loc, counter, 0);
+            self->emit("sum.pair.zero", loc, 0, 0);
+            types::size_t loop = self->code->size;
+            self->emit("sum.pair.chunk", loc, cursor, 0);
+            self->emit("sum.decrement", loc, counter, 0);
+            types::size_t back = self->code->size;
+            self->emit("sum.more", loc, counter, 0);
+            self->patch("sum.more", loc, back, loop, counter, 1);
+            self->emit("sum.pair.fold", loc, 0, 0);
+            self->emit("sum.pair.tail", loc, counter, sum.count);
+            types::size_t no_single_chunk = self->code->size;
+            self->emit("sum.none", loc, counter, 0);
+            self->patch("sum.none", loc, single_chunk, self->code->size, counter, 1);
+            self->emit("sum.chunk", loc, cursor, 0);
+            self->patch("sum.none", loc, no_single_chunk, self->code->size, counter, 1);
+        } else {
+            types::size_t loop = self->code->size;
+            self->emit("sum.chunk", loc, cursor, 0);
+            self->emit("sum.decrement", loc, counter, 0);
+            types::size_t back = self->code->size;
+            self->emit("sum.more", loc, counter, 0);
+            self->patch("sum.more", loc, back, loop, counter, 1);
+        }
         self->emit("sum.tail_count", loc, counter, sum.count);
         self->emit("sum.result", loc, total, 0);
 
@@ -1835,11 +1855,11 @@ impl Emitter {
 
         types::size_t no_tail = self->code->size;
         self->emit("sum.none", loc, counter, 0);
-        loop = self->code->size;
+        types::size_t loop = self->code->size;
         self->emit("sum.tail_load", loc, t->result, cursor);
         self->emit_rule(add, loc, total, total, t->result, 0);
         self->emit("sum.decrement", loc, counter, 0);
-        back = self->code->size;
+        types::size_t back = self->code->size;
         self->emit("sum.more", loc, counter, 0);
         self->patch("sum.more", loc, back, loop, counter, 1);
         self->patch("sum.none", loc, no_tail, self->code->size, counter, 1);

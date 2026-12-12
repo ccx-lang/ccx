@@ -170,6 +170,59 @@ void rejects_invalid_last_vector_sum_rule(void)
 }
 
 #test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, pointer, return]
+void encodes_interleaved_vector_sum(void)
+{
+    const unsigned char expected[] = {
+        0x42, 0x0d, 0xc1, 0xac, 0x46, 0x1d, 0xc1, 0xac,
+        0x00, 0x84, 0xe2, 0x4e, 0x21, 0x84, 0xe3, 0x4e,
+        0x84, 0x84, 0xe6, 0x4e, 0xa5, 0x84, 0xe7, 0x4e
+    };
+    unsigned char actual[sizeof expected];
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.vector_sum_interleave == 1);
+    const types::Rule *pair = abi::target_rule(&target, "sum.pair.chunk");
+    assert(pair && abi::target_bytes(&target, pair) == sizeof expected);
+    types::int64_t args[types::MAX_OPERANDS] = {10};
+    abi::target_encode(&target, pair, args, here, actual);
+    assert(!abi::memcmp(actual, expected, sizeof expected));
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, unary]
+void parses_single_chunk_vector_sum(void)
+{
+    const char *pair_rules =
+        "  rule sum.pair.groups ubfm ($0, $1, 3, 63);\n"
+        "  rule sum.pair.zero { neon.zero (4); neon.zero (5); }\n"
+        "  rule sum.pair.chunk {\n"
+        "    neon.ldp4 ($0); neon.ldp4.second ($0);\n"
+        "    neon.add.2d (0, 0, 2); neon.add.2d (1, 1, 3);\n"
+        "    neon.add.2d (4, 4, 6); neon.add.2d (5, 5, 7);\n"
+        "  }\n"
+        "  rule sum.pair.fold { neon.add.2d (0, 0, 4); neon.add.2d (1, 1, 5); }\n"
+        "  rule sum.pair.tail ubfm ($0, $1, 2, 2);\n";
+    assert(checks::parse_edited(&target, arm_macos, 0, "align 32 interleave {", "align 32 {", pair_rules, ""));
+    assert(target.optimization.vector_sum_alignment == 32);
+    assert(target.optimization.vector_sum_interleave == 0);
+    assert(abi::target_rule(&target, "sum.chunk"));
+}
+
+#test[exit=1, stderr="vector sum requires exactly its own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_missing_interleaved_vector_rule(void)
+{
+    rejects(arm_macos, "rule sum.pair.tail ubfm ($0, $1, 2, 2);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid vector sum rule: sum.pair.tail"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_missing_interleaved_count_operand(void)
+{
+    rejects(arm_macos, "rule sum.pair.tail ubfm ($0, $1, 2, 2);", "rule sum.pair.tail ubfm ($0, $0, 2, 2);", 0, 0);
+}
+
+#test
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
 void encodes_compare_branch_conditions_and_displacements(void)
 {

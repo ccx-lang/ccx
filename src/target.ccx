@@ -168,8 +168,10 @@ static unsigned rule_inputs(const types::Target *t, const types::Rule *rule)
     return slots;
 }
 
-/* The optional rules describe a four-element chunk and use call-clobbered
-   vector registers. They extend code generation without changing the object ABI. */
+enum { VECTOR_SUM_INTERLEAVED_RULES = 5 };
+
+/* The optional rules describe one or two four-element chunks and use
+   call-clobbered vector registers. */
 static void parse_vector_sum(types::Target *t, types::Parser *p)
 {
     static const struct {
@@ -184,6 +186,8 @@ static void parse_vector_sum(types::Target *t, types::Parser *p)
         {"sum.tail_load", 2, 0}, {"sum.none", 2, 1}, {"sum.return", 0, 0},
         {"sum.seed", 2, 0}, {"sum.seed.shift", 1, 0}, {"sum.seed.more", 2, 0},
         {"sum.pad", 0, 1},
+        {"sum.pair.groups", 2, 0}, {"sum.pair.zero", 0, 0}, {"sum.pair.chunk", 1, 0},
+        {"sum.pair.fold", 0, 0}, {"sum.pair.tail", 2, 0},
     };
     source::Location loc = p->loc;
     if (t->text_align != 4)
@@ -200,6 +204,7 @@ static void parse_vector_sum(types::Target *t, types::Parser *p)
         if (alignment < t->text_align || (alignment & (alignment - 1)))
             abi::fail(loc, "invalid vector sum prefix alignment", t->name);
     }
+    int interleave = abi::take(p, "interleave");
     unsigned first = t->rule_count;
     abi::expect(p, "{");
     while (abi::take(p, "insn"))
@@ -208,6 +213,8 @@ static void parse_vector_sum(types::Target *t, types::Parser *p)
         parse_rule(t, p);
     abi::expect(p, "}");
     unsigned count = sizeof expected / sizeof expected[0];
+    if (!interleave)
+        count -= VECTOR_SUM_INTERLEAVED_RULES;
     if (t->rule_count != first + count)
         abi::fail(loc, "vector sum requires exactly its own rules", t->name);
     for (unsigned i = 0; i < count; ++i) {
@@ -218,6 +225,7 @@ static void parse_vector_sum(types::Target *t, types::Parser *p)
     }
 
     t->optimization.vector_sum_alignment = alignment;
+    t->optimization.vector_sum_interleave = (unsigned)interleave;
 }
 
 static void parse_compare_branch(types::Target *t, types::Parser *p)
