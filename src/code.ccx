@@ -559,21 +559,86 @@ static void coalesce_edge_results(const types::Function *f, const types::Target 
 static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
                                 const BinaryFusion *fusions);
 
+static int leaf_may_repeat(const LiveBlock *blocks, unsigned count)
+{
+    int may_loop = 0;
+    for (unsigned b = 0; b < count; ++b) {
+        if (blocks[b].last_call)
+            return 0;
+        for (unsigned e = 0; e < blocks[b].count; ++e)
+            may_loop |= blocks[b].successors[e] <= b;
+    }
+    return may_loop;
+}
+
+static int block_repeats(const LiveBlock *blocks, unsigned start)
+{
+    unsigned char visited[types::MAX_BLOCKS] = {0};
+    types::uint16_t pending[types::MAX_BLOCKS];
+    unsigned count = 1;
+    pending[0] = (types::uint16_t)start;
+    for (unsigned i = 0; i < count; ++i) {
+        const LiveBlock *block = &blocks[pending[i]];
+        for (unsigned e = 0; e < block->count; ++e) {
+            unsigned next = block->successors[e];
+            if (next == start)
+                return 1;
+            if (!visited[next]) {
+                visited[next] = 1;
+                pending[count++] = (types::uint16_t)next;
+            }
+        }
+    }
+    return 0;
+}
+
+/* A store for a definition or a reload for an external operand repeats
+   when its block can reach itself. Live-through values alone do not spill
+   inside that block. */
+static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
+                              const LiveInterval *intervals, const ValueLocation *locations,
+                              types::uint64_t *selected)
+{
+    types::uint64_t spilled[LIVE_WORDS] = {0};
+    unsigned words = (f->definitions + 63) / 64;
+    int found = 0;
+    for (unsigned id = 0; id < f->definitions; ++id)
+        if (!locations[id].reg && !intervals[id].elided && !stack_object(f, id))
+            spilled[id / 64] |= 1ULL << (id % 64);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int repeats = -1;
+        for (unsigned w = 0; w < words; ++w) {
+            types::uint64_t candidates = (blocks[b].def[w] | blocks[b].use[w]) & spilled[w];
+            if (!candidates)
+                continue;
+            if (repeats < 0)
+                repeats = block_repeats(blocks, b);
+            if (!repeats)
+                break;
+            selected[w] |= candidates;
+            found = 1;
+        }
+    }
+    return found;
+}
+
 /* Call-spanning values already have their locations. Reuse only registers
    untouched by that allocation, preserving all previously assigned intervals. */
 static void reuse_preserved_registers(const unsigned *starts, unsigned points, const LiveInterval *intervals,
-                                      ValueLocation *locations, types::uint64_t available)
+                                      ValueLocation *locations, types::uint64_t available,
+                                      const types::uint64_t *selected)
 {
     unsigned active[64] = {0};
     for (unsigned point = 0; point < points; ++point)
         for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
-            if (locations[id - 1].reg)
+            unsigned index = id - 1;
+            if (locations[index].reg || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
                 continue;
             types::uint64_t mask = available >> 1;
             for (unsigned reg = 1; mask; ++reg, mask >>= 1)
                 if ((mask & 1) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
                     active[reg] = id;
-                    locations[id - 1].reg = reg;
+                    locations[index].reg = reg;
                     break;
                 }
         }
@@ -623,9 +688,15 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
             has_spills |= locations[id - 1].reg == 0;
         }
     }
-    /* Keep the existing frame policy for functions that saved no register. */
-    if (has_spills && unused_preserved && unused_preserved != registers->preserved)
-        reuse_preserved_registers(starts, points, intervals, locations, unused_preserved);
+    if (has_spills && unused_preserved) {
+        if (unused_preserved != registers->preserved) {
+            reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, nullptr);
+        } else if (leaf_may_repeat(blocks, f->blocks)) {
+            types::uint64_t selected[LIVE_WORDS] = {0};
+            if (select_loop_spills(f, blocks, intervals, locations, selected))
+                reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, selected);
+        }
+    }
     if (call_results || t->optimization.edge_coalescing)
         coalesce_edge_results(f, t, blocks, intervals, locations);
     types::uint64_t free_registers = registers->leaf;
@@ -1066,27 +1137,6 @@ static const types::Rule *binary_rule(Emitter *self, const types::Operation *op,
     return rule;
 }
 
-static int block_repeats(const LiveBlock *blocks, unsigned start)
-{
-    unsigned char visited[types::MAX_BLOCKS] = {0};
-    types::uint16_t pending[types::MAX_BLOCKS];
-    unsigned count = 1;
-    pending[0] = (types::uint16_t)start;
-    for (unsigned i = 0; i < count; ++i) {
-        const LiveBlock *block = &blocks[pending[i]];
-        for (unsigned e = 0; e < block->count; ++e) {
-            unsigned next = block->successors[e];
-            if (next == start)
-                return 1;
-            if (!visited[next]) {
-                visited[next] = 1;
-                pending[count++] = (types::uint16_t)next;
-            }
-        }
-    }
-    return 0;
-}
-
 static unsigned loop_constant_cost(Emitter *emitter, const types::Rule *seed, const types::Value *value,
                                    unsigned operand)
 {
@@ -1119,14 +1169,7 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
                                 const BinaryFusion *fusions)
 {
     const types::Function *f = emitter->function;
-    int may_loop = 0;
-    for (unsigned b = 0; b < f->blocks; ++b) {
-        if (blocks[b].last_call)
-            return;
-        for (unsigned e = 0; e < blocks[b].count; ++e)
-            may_loop |= blocks[b].successors[e] <= b;
-    }
-    if (!may_loop)
+    if (!leaf_may_repeat(blocks, f->blocks))
         return;
     const types::Rule *seed = abi::target_rule(emitter->target, "const");
     if (!seed)

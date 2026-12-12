@@ -7,12 +7,44 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 target=aarch64-macos-lp64
 fixture=tests/ir/leaf_registers.ir
 
+cat > "$tmp/probe.s" <<'SOURCE'
+.text
+.globl _probe_leaf_sum
+.p2align 2
+_probe_leaf_sum:
+    adrp x8, _leaf_sum@PAGE
+    add x8, x8, _leaf_sum@PAGEOFF
+    b Lprobe
+
+.globl _probe_leaf_swap
+.p2align 2
+_probe_leaf_swap:
+    adrp x8, _leaf_swap@PAGE
+    add x8, x8, _leaf_swap@PAGEOFF
+Lprobe:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    mov x19, #113
+    mov x20, #217
+    blr x8
+    cmp x19, #113
+    b.ne Lbad
+    cmp x20, #217
+    b.ne Lbad
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+Lbad:
+    brk #0
+SOURCE
+
 cat > "$tmp/driver.c" <<'SOURCE'
 #include <assert.h>
 
 typedef unsigned long long U64;
-extern U64 leaf_sum(const U64 *data, U64 count);
-extern void leaf_swap(U64 count, U64 a, U64 b, U64 c, U64 d, U64 *out);
+extern U64 probe_leaf_sum(const U64 *data, U64 count);
+extern void probe_leaf_swap(U64 count, U64 a, U64 b, U64 c, U64 d, U64 *out);
 extern U64 leaf_scramble(int flag, U64 start);
 extern U64 leaf_reenter(U64 value);
 extern U64 leaf_stack(U64 a, U64 b, U64 c, U64 d, U64 e, U64 f, U64 g, U64 h, U64 ninth);
@@ -23,11 +55,12 @@ extern U64 counter;
 int main(void)
 {
     const U64 data[] = {0xFEDCBA9876543210ULL, 41, 0x124456789ABCDEF0ULL, 85};
-    assert(leaf_sum(data, 0) == 0);
-    assert(leaf_sum(data, 4) == data[0] + data[1] + data[2] + data[3]);
+    assert(probe_leaf_sum(data, 0) == 0);
+    assert(probe_leaf_sum(data, 3) == data[0] + data[1] + data[2]);
+    assert(probe_leaf_sum(data, 4) == data[0] + data[1] + data[2] + data[3]);
     for (unsigned count = 0; count < 6; ++count) {
         U64 output[4] = {0};
-        leaf_swap(count, data[0], data[1], data[2], data[3], output);
+        probe_leaf_swap(count, data[0], data[1], data[2], data[3], output);
         for (unsigned i = 0; i < 4; ++i)
             assert(output[i] == data[i ^ (count & 1)]);
     }
@@ -51,7 +84,7 @@ SOURCE
 
 for opt in O0 O1; do
     "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/leaf-$opt.o"
-    ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/leaf-$opt.o" -o "$tmp/leaf"
+    ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/leaf-$opt.o" -o "$tmp/leaf"
     "$tmp/leaf"
 done
 
@@ -72,9 +105,28 @@ fi
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
 sed 's/abi\.leaf\.registers .*/abi.leaf.registers 12 13;/' "targets/$target.target" > "$tmp/reduced.target"
 "$ccx" --target-file="$tmp/reduced.target" --emit=obj -O1 "$fixture" -o "$tmp/reduced.o"
-${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/reduced.o" -o "$tmp/reduced"
+${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/reduced.o" -o "$tmp/reduced"
 "$tmp/reduced"
-otool -tvV "$tmp/reduced.o" | grep -q 'str.*\[sp'
+otool -tvV "$tmp/reduced.o" > "$tmp/reduced.s"
+sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' "$tmp/reduced.s" > "$tmp/reduced_sum.s"
+grep -Eq 'ldr[[:space:]]+x2[0-8], \[x(19|2[0-8])\]' "$tmp/reduced_sum.s"
+grep -Eq 'str[[:space:]]+x19, \[sp' "$tmp/reduced_sum.s"
+grep -Eq 'ldr[[:space:]]+x19, \[sp' "$tmp/reduced_sum.s"
+sed -n '/^_leaf_scramble:/,/^_leaf_reenter:/p' "$tmp/reduced.s" > "$tmp/acyclic.s"
+grep -Eq 'str.*\[sp' "$tmp/acyclic.s"
+if grep -Eq '(^|[^[:alnum:]_])x(19|2[0-8])([^[:alnum:]_]|$)' "$tmp/acyclic.s"; then
+    exit 1
+fi
+
+# The loop still runs correctly when its spill budget is one preserved register.
+sed 's/abi\.call\.preserved .*/abi.call.preserved 19;/' "$tmp/reduced.target" > "$tmp/one.target"
+"$ccx" --target-file="$tmp/one.target" --emit=obj -O1 "$fixture" -o "$tmp/one.o"
+${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/one.o" -o "$tmp/one"
+"$tmp/one"
+otool -tvV "$tmp/one.o" > "$tmp/one.s"
+sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' "$tmp/one.s" > "$tmp/one_sum.s"
+grep -Eq 'str[[:space:]]+x19, \[sp' "$tmp/one_sum.s"
+grep -Eq 'str[[:space:]]+x9, \[sp' "$tmp/one_sum.s"
 
 # The allocator chooses x16 and x17. This package limits add and i32
 # normalization to x0 through x15 and gives the unmarked store a writeback.
@@ -90,7 +142,7 @@ sed -E \
     -e 's/^rule mem\.store\.i32 .*/rule mem.store.i32 str.w.post ($0, $1);/' \
     targets/aarch64-linux-lp64.target > "$tmp/limited/aarch64-linux-lp64.target"
 "$ccx" --target-file="$tmp/limited/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/limited.o"
-${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/limited.o" -o "$tmp/limited-run"
+${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/limited.o" -o "$tmp/limited-run"
 "$tmp/limited-run"
 otool -tvV "$tmp/limited.o" | sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' > "$tmp/limited.s"
 grep -Eq 'add[[:space:]]+x9, x9, x10' "$tmp/limited.s"
