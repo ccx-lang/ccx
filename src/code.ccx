@@ -33,8 +33,14 @@ typedef struct {
 
 typedef struct {
     unsigned first, last, next;
-    unsigned across_call;
+    unsigned across_call, uses;
+    int branch_only;
 } LiveInterval;
+
+typedef struct {
+    const types::Rule *skip;
+    unsigned first;
+} CompareBranch;
 
 static int call_operation(const types::Operation *op)
 {
@@ -78,6 +84,64 @@ static int is_definition(const types::Function *f, const types::Value *value, un
 static int constant_value(const types::Value *value, types::int64_t integer)
 {
     return !value->name[0] && value->integer == integer;
+}
+
+/* The terminator may forward its condition as an edge argument. Count those
+   uses along with the explicit condition before eliminating any definition. */
+static int single_compare_use(const types::Function *f, const LiveInterval *intervals,
+                              const types::Operation *op, const types::Value *value)
+{
+    return op->kind == types::COMPARE && intervals[op->result].uses == 1 && is_definition(f, value, op->result);
+}
+
+static const types::Value *comparison_to_zero(const types::Operation *op)
+{
+    if (op->type != types::I32 || (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne")))
+        return nullptr;
+    if (constant_value(&op->args[1], 0))
+        return &op->args[0];
+    return constant_value(&op->args[0], 0) ? &op->args[1] : nullptr;
+}
+
+static unsigned compare_condition(const types::Operation *op, int invert)
+{
+    if (!abi::strcmp(op->name, "eq"))
+        return invert ? types::BRANCH_NE : types::BRANCH_EQ;
+    if (!abi::strcmp(op->name, "ne"))
+        return invert ? types::BRANCH_EQ : types::BRANCH_NE;
+    if (!abi::strcmp(op->name, "lt.s"))
+        return invert ? types::BRANCH_GE_S : types::BRANCH_LT_S;
+    return invert ? types::BRANCH_GE_U : types::BRANCH_LT_U;
+}
+
+static void plan_compare_branches(const types::Function *f, const types::Target *t,
+                                  LiveInterval *intervals, CompareBranch *branches)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        unsigned end = block->end - 1;
+        const types::Operation *term = &f->op[end];
+        if (term->kind != types::CBR || end == block->first ||
+            !single_compare_use(f, intervals, &f->op[end - 1], &term->args[0]))
+            continue;
+
+        /* Skip the true edge when the full comparison chain is false. */
+        unsigned first = end - 1;
+        int invert = 1;
+        while (first > block->first) {
+            const types::Operation *op = &f->op[first];
+            const types::Value *tested = comparison_to_zero(op);
+            if (!tested || !single_compare_use(f, intervals, &f->op[first - 1], tested))
+                break;
+            invert ^= op->name[0] == 'e';
+            --first;
+        }
+        unsigned condition = compare_condition(&f->op[first], invert);
+        branches[b].first = first;
+        branches[b].skip = &t->rules[t->optimization.compare_branch[condition] - 1];
+        for (unsigned i = first; i < end; ++i)
+            intervals[f->op[i].result].branch_only = 1;
+    }
 }
 
 static int block_parameter(const types::Function *f, const types::Block *block, const types::Value *value)
@@ -232,6 +296,8 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
         unsigned point = def->order < 0 ? 4 * f->block[block].first : 4 * (unsigned)def->order + 2;
         intervals[id].first = intervals[id].last = point;
         intervals[id].across_call = 0;
+        intervals[id].uses = 0;
+        intervals[id].branch_only = 0;
         /* Function arguments are set in the prologue, which a jump to entry skips. */
         if (def->block >= 0)
             blocks[block].def[id / 64] |= 1ULL << (id % 64);
@@ -253,6 +319,7 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
                 unsigned id = (unsigned)abi::ir_value(f, inputs.values[a]->name);
                 if (stack_object(f, id))
                     continue;
+                ++intervals[id].uses;
                 extend_interval(&intervals[id], 4 * i + 1);
                 if (live->last_call && defined_before_call(&f->def[id], b, live->last_call))
                     intervals[id].across_call = 1;
@@ -302,9 +369,10 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
     abi::host_resize(blocks, 0);
 }
 
-static unsigned allocate_registers(const types::Function *f, const types::TargetRegisters *registers,
-                                   ValueLocation *locations, types::uint64_t *preserved)
+static unsigned allocate_registers(const types::Function *f, const types::Target *t,
+                                   ValueLocation *locations, types::uint64_t *preserved, CompareBranch *branches)
 {
+    const types::TargetRegisters *registers = &t->registers;
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
     unsigned points = 4 * f->operations;
     unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
@@ -312,9 +380,11 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
     abi::memset(starts, 0, points * sizeof *starts);
     abi::memset(locations, 0, f->definitions * sizeof *locations);
     measure_intervals(f, intervals);
+    if (branches)
+        plan_compare_branches(f, t, intervals, branches);
     for (unsigned id = f->definitions; id; --id) {
         LiveInterval *interval = &intervals[id - 1];
-        if (stack_object(f, id - 1))
+        if (interval->branch_only || stack_object(f, id - 1))
             continue;
         interval->next = starts[interval->first];
         starts[interval->first] = id;
@@ -335,7 +405,7 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
         }
     }
     for (unsigned id = 0; id < f->definitions; ++id)
-        if (!locations[id].reg)
+        if (!locations[id].reg && !intervals[id].branch_only)
             locations[id].slot = slots++;
     abi::host_resize(starts, 0);
     abi::host_resize(intervals, 0);
@@ -418,18 +488,23 @@ impl Emitter {
         self->emit_rule(required(self->target, name, loc), loc, a, b, 0);
     }
 
-    void patch(const char *name, source::Location loc, types::size_t from, types::size_t to,
-               types::int64_t first, int conditional)
+    void patch_rule(const types::Rule *rule, source::Location loc, types::size_t from, types::size_t to,
+                    types::int64_t first, int register_input)
     {
-        const types::Rule *rule = required(self->target, name, loc);
         types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
         types::int64_t operands[types::MAX_OPERANDS] = {0};
         if (self->target->pc_end)
             distance -= abi::target_bytes(self->target, rule);
-        operands[0] = conditional ? first : distance;
-        if (conditional)
+        operands[0] = register_input ? first : distance;
+        if (register_input)
             operands[1] = distance;
         abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
+    }
+
+    void patch(const char *name, source::Location loc, types::size_t from, types::size_t to,
+               types::int64_t first, int register_input)
+    {
+        self->patch_rule(required(self->target, name, loc), loc, from, to, first, register_input);
     }
 
     void patch_split(const types::Rule *rule, source::Location loc,
@@ -1094,6 +1169,22 @@ impl Emitter {
         self->write_location(op->loc, op->result, a);
     }
 
+    void compare_flags(const types::Operation *op)
+    {
+        const types::Target *t = self->target;
+        const types::Rule *rule = &t->rules[t->optimization.compare_flags - 1];
+        unsigned a = t->scratch[0], b = t->scratch[1];
+        unsigned left = self->value_register(&op->args[0], a, 1);
+        unsigned right = self->value_register(&op->args[1], b, 1);
+        if (!self->fits_operands(rule, left, right, 0)) {
+            self->move_register(op->loc, a, left);
+            self->move_register(op->loc, b, right);
+            left = a;
+            right = b;
+        }
+        self->emit_rule(rule, op->loc, left, right, 0);
+    }
+
     unsigned location_id(unsigned id) const
     {
         unsigned reg = self->locations[id].reg;
@@ -1169,6 +1260,28 @@ impl Emitter {
             self->stack_store(loc, reg, self->slot(block->param_base + i), 0);
         }
         self->forward(loc, id, types::FIX_BLOCK);
+    }
+
+    void conditional_edges(const types::Operation *op, const types::Rule *skip_rule)
+    {
+        const types::Target *t = self->target;
+        unsigned reg = 0;
+        int register_input = 0;
+        if (!skip_rule) {
+            self->read_value(&op->args[0], t->scratch[0]);
+            if (t->branch_flags)
+                self->emit("branch.test", op->loc, t->scratch[0], 0);
+            else {
+                reg = t->scratch[0];
+                register_input = 1;
+            }
+            skip_rule = required(t, "branch.zero", op->loc);
+        }
+        types::size_t skip = self->code->size;
+        self->emit_rule(skip_rule, op->loc, reg, 0, 0);
+        self->edge(&op->edges[0], op->loc);
+        self->patch_rule(skip_rule, op->loc, skip, self->code->size, reg, register_input);
+        self->edge(&op->edges[1], op->loc);
     }
 
     void incoming_parameters()
@@ -1305,6 +1418,7 @@ impl Emitter {
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
+        CompareBranch *branches = nullptr;
         f->offset = self->code->size;
         if (m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
             VectorSum sum;
@@ -1314,7 +1428,11 @@ impl Emitter {
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
         if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, m, t->registers.preserved != 0)) {
             self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
-            slots = allocate_registers(f, &t->registers, self->locations, &self->preserved);
+            if (t->optimization.compare_flags) {
+                branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);
+                abi::memset(branches, 0, f->blocks * sizeof *branches);
+            }
+            slots = allocate_registers(f, t, self->locations, &self->preserved, branches);
         }
 
         for (i = 0; i < f->operations; ++i) {
@@ -1393,9 +1511,15 @@ impl Emitter {
         self->incoming_parameters();
 
         for (b = 0; b < f->blocks; ++b) {
+            const CompareBranch *branch = branches ? &branches[b] : nullptr;
             offsets[b] = self->code->size;
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
                 const types::Operation *op = &f->op[i];
+                if (branch && branch->skip && i == branch->first) {
+                    self->compare_flags(op);
+                    i = f->block[b].end - 1;
+                    op = &f->op[i];
+                }
                 switch (op->kind) {
                 case types::BINARY:
                 case types::PTRADD:
@@ -1429,18 +1553,9 @@ impl Emitter {
                 case types::BR:
                     self->edge(&op->edges[0], op->loc);
                     break;
-                case types::CBR: {
-                    types::size_t skip;
-                    self->read_value(&op->args[0], t->scratch[0]);
-                    if (t->branch_flags)
-                        self->emit("branch.test", op->loc, t->scratch[0], 0);
-                    skip = self->code->size;
-                    self->emit("branch.zero", op->loc, t->branch_flags ? 0 : t->scratch[0], 0);
-                    self->edge(&op->edges[0], op->loc);
-                    self->patch("branch.zero", op->loc, skip, self->code->size, t->scratch[0], !t->branch_flags);
-                    self->edge(&op->edges[1], op->loc);
+                case types::CBR:
+                    self->conditional_edges(op, branch ? branch->skip : nullptr);
                     break;
-                }
                 case types::ALLOC:
                     break;
                 case types::LOAD:
@@ -1496,6 +1611,7 @@ impl Emitter {
         abi::host_resize(self->locations, 0);
         self->locations = nullptr;
         abi::host_resize(self->objects, 0);
+        abi::host_resize(branches, 0);
     }
 }
 

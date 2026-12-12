@@ -169,6 +169,73 @@ void rejects_invalid_last_vector_sum_rule(void)
     rejects(arm_macos, "rule sum.pad nop ();", "rule sum.pad movz ($0, 0);", 0, 0);
 }
 
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_compare_branch_conditions_and_displacements(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    const types::Rule *compare = abi::target_rule(&target, "compare.flags");
+    assert(compare && compare == &target.rules[target.optimization.compare_flags - 1]);
+    types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
+    assert(abi::target_word(&target, compare, operands, here) == 0xeb11019f);
+    const char *names[] = {"branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"};
+    unsigned conditions[] = {0, 1, 11, 10, 3, 2};
+    for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
+        const types::Rule *branch = abi::target_rule(&target, names[i]);
+        assert(branch && branch == &target.rules[target.optimization.compare_branch[i] - 1]);
+        operands[0] = 8;
+        assert(abi::target_word(&target, branch, operands, here) == (0x54000040 | conditions[i]));
+        operands[0] = -4;
+        assert(abi::target_word(&target, branch, operands, here) == (0x54ffffe0 | conditions[i]));
+        operands[0] = -1048576;
+        assert(abi::target_fits(&target, branch, operands));
+        operands[0] = 1048572;
+        assert(abi::target_fits(&target, branch, operands));
+        operands[0] = 1048576;
+        assert(!abi::target_fits(&target, branch, operands));
+    }
+    assert(checks::parse_edited(&target, arm_macos, 0,
+                                "rule compare.flags cmp ($0, $1);\n  rule branch.eq b.cond (0, $0);",
+                                "rule branch.eq b.cond (0, $0);\n  rule compare.flags cmp ($0, $1);", 0, 0));
+    assert(target.optimization.compare_branch[types::BRANCH_EQ] < target.optimization.compare_flags);
+}
+
+#test[exit=1, stderr="compare branches require normalized i32 and four-byte alignment"]
+#mutate[module target_module, comparison, unary]
+void rejects_compare_branches_without_normalized_words(void)
+{
+    rejects(arm_macos, "abi.normalize.i32;", "", 0, 0);
+}
+
+#test[exit=1, stderr="compare branches require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_compare_branch_rules(void)
+{
+    rejects(arm_macos, "rule branch.ge.u b.cond (2, $0);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid flag-setting compare rule"]
+#mutate[module target_module, comparison, unary]
+void rejects_compare_rule_missing_second_operand(void)
+{
+    rejects(arm_macos, "rule compare.flags cmp ($0, $1);", "rule compare.flags cmp ($0, 0);", 0, 0);
+}
+
+#test[exit=1, stderr="invalid flag-based conditional branch rule: branch.ge.u"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_compare_branch_missing_a_condition(void)
+{
+    rejects(arm_macos, "rule branch.ge.u", "rule branch.unexpected", 0, 0);
+}
+
+#test[exit=1, stderr="invalid flag-based conditional branch rule: branch.eq"]
+#mutate[module target_module, comparison, unary]
+void rejects_compare_branch_with_short_displacement(void)
+{
+    rejects(arm_macos, "insn b.cond 0x54000000 (u 4 0, s 21 2) { 0 4 0 0; 5 19 1 2; }",
+            "insn b.cond 0x54000000 (u 4 0, s 20 2) { 0 4 0 0; 5 18 1 2; }", 0, 0);
+}
+
 #test[exit=1, stderr="Wasm target requires the wasm32-none ILP32 layout"]
 #mutate[module target_module, comparison]
 void rejects_wasm32_with_wide_pointer_layout(void)

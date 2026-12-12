@@ -1,0 +1,103 @@
+ir 1
+target aarch64-macos-lp64
+
+extern @observe(%value: i32) -> void;
+
+func @unsigned_words(%left: i32, %right: i32, %a: i64, %b: i64) -> i64 {
+entry:
+  %less = cmp lt.u i32 %left, %right
+  %not_less = cmp eq i32 0, %less
+  %yes = cmp eq i32 %not_less, 0
+  cbr i32 %yes, join(%a, %b), join(%b, %a)
+join(%first: i64, %second: i64):
+  %difference = sub.wrap.i64 %first, %second
+  ret %difference
+}
+
+func @signed_words(%left: i32, %right: i32) -> i32 {
+entry:
+  %less = cmp lt.s i32 %left, %right
+  cbr i32 %less, yes, no
+yes:
+  ret 42
+no:
+  ret -7
+}
+
+func @signed_longs(%left: i64, %right: i64) -> i32 {
+entry:
+  %less = cmp lt.s i64 %left, %right
+  %not_less = cmp eq i32 %less, 0
+  cbr i32 %not_less, yes, no
+yes:
+  ret 42
+no:
+  ret -7
+}
+
+func @unsigned_longs(%left: i64, %right: i64) -> i32 {
+entry:
+  %less = cmp lt.u i64 %left, %right
+  %not_less = cmp eq i32 %less, 0
+  cbr i32 %not_less, yes, no
+yes:
+  ret 42
+no:
+  ret -7
+}
+
+func @equal_pointers(%left: ptr, %right: ptr) -> i32 {
+entry:
+  %same = cmp eq ptr %left, %right
+  %boolean = cmp ne i32 0, %same
+  cbr i32 %boolean, yes, no
+yes:
+  ret 42
+no:
+  ret -7
+}
+
+func @unequal_longs(%left: i64, %right: i64) -> i32 {
+entry:
+  %different = cmp ne i64 %left, %right
+  cbr i32 %different, yes, no
+yes:
+  ret 42
+no:
+  ret -7
+}
+
+func @used_on_edge(%left: i64, %right: i64) -> i32 {
+entry:
+  %less = cmp lt.u i64 %left, %right
+  cbr i32 %less, join(%less, 42), join(%less, -7)
+join(%value: i32, %seed: i32):
+  %sum = add.wrap.i32 %value, %seed
+  ret %sum
+}
+
+func @used_in_successor(%left: i64, %right: i64, %next: i64) -> i32 {
+entry:
+  %less = cmp lt.s i64 %left, %right
+  %negated = cmp eq i32 %less, 0
+  cbr i32 %negated, yes, no
+yes:
+  call void @observe(%negated)
+  %second = cmp lt.u i64 %next, %left
+  cbr i32 %second, middle, no
+middle:
+  ret 42
+no:
+  ret %less
+}
+
+func @separated_by_call(%left: i64, %right: i64) -> i32 {
+entry:
+  %less = cmp lt.u i64 %left, %right
+  call void @observe(17)
+  cbr i32 %less, yes, no
+yes:
+  ret 42
+no:
+  ret -7
+}

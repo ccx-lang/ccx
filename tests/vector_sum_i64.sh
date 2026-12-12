@@ -68,7 +68,7 @@ if grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/scalar.s"; then
 fi
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
-sed '/^opt\.sum\.i64 /,$d' "targets/$target.target" > "$tmp/scalar.target"
+sed '/^opt\.sum\.i64 /,/^}$/d' "targets/$target.target" > "$tmp/scalar.target"
 "$ccx" --target-file="$tmp/scalar.target" --emit=obj -O0 "$fixture" -o "$tmp/scalar-O0.o"
 cmp "$tmp/O0.o" "$tmp/scalar-O0.o"
 "$ccx" --target-file="$tmp/scalar.target" --emit=obj -O1 "$fixture" -o "$tmp/scalar-O1.o"

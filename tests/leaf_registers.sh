@@ -80,14 +80,13 @@ otool -tvV "$tmp/reduced.o" | grep -q 'str.*\[sp'
 # normalization to x0 through x15 and gives the unmarked store a writeback.
 mkdir "$tmp/limited"
 cp targets/libsystem.imports "$tmp/limited/"
-sed 's/abi\.leaf\.registers .*/abi.leaf.registers 16 17;/' \
+sed -e 's/abi\.leaf\.registers .*/abi.leaf.registers 16 17;/' \
+    -e '/^abi\.direct\.instructions /s/ str\.w / /' \
     "targets/$target.target" > "$tmp/limited/$target.target"
 sed -E \
     -e '/^insn (add|sbfm) /s/u 5 0/u 4 0/g' \
     -e '/^insn (add|sbfm) /s/ 5 ([012] 0;)/ 4 \1/g' \
-    -e '/^insn str\.w /i\
-insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }
-' \
+    -e 's/^insn str\.w .*/insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }/' \
     -e 's/^rule mem\.store\.i32 .*/rule mem.store.i32 str.w.post ($0, $1);/' \
     targets/aarch64-linux-lp64.target > "$tmp/limited/aarch64-linux-lp64.target"
 "$ccx" --target-file="$tmp/limited/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/limited.o"

@@ -63,3 +63,15 @@ opt.sum.i64 align 32 {
   rule sum.seed.shift ubfm ($0, $0, 56, 55);
   rule sum.seed.more addi ($0, $0, $1);
 }
+
+# Both widths use CMP on normalized integer registers. B.cond consumes NZCV.
+opt.compare.branch {
+  insn b.cond 0x54000000 (u 4 0, s 21 2) { 0 4 0 0; 5 19 1 2; }
+  rule compare.flags cmp ($0, $1);
+  rule branch.eq b.cond (0, $0);
+  rule branch.ne b.cond (1, $0);
+  rule branch.lt.s b.cond (11, $0);
+  rule branch.ge.s b.cond (10, $0);
+  rule branch.lt.u b.cond (3, $0);
+  rule branch.ge.u b.cond (2, $0);
+}
