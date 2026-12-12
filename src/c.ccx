@@ -6481,6 +6481,29 @@ static int imports_module(const types::SourceModule *unit, const types::SourceMo
     return 0;
 }
 
+static void digest_inline_image(types::SourceModule *unit)
+{
+    if (unit->inline_size) {
+        types::Digest digest;
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, unit->inline_data, unit->inline_size);
+        abi::digest_finish(&digest, unit->inline_digest);
+    }
+}
+
+static void snapshot_inline_exports(Frontend *c, types::SourceModule *unit)
+{
+    types::uint16_t ids[types::MAX_FUNCS];
+    unsigned count = 0;
+    for (unsigned i = 0; i < c->module->count; ++i)
+        if (c->function_exports[i] == unit && c->owners->functions[i] == c->unit_index)
+            ids[count++] = (types::uint16_t)i;
+    if (count) {
+        abi::inline_export_image(c->module, c->target, unit, ids, count);
+        digest_inline_image(unit);
+    }
+}
+
 static void snapshot_interface(Frontend *c, types::SourceModule *unit, const unsigned char *previous_no_return)
 {
     InterfaceWriter writer = {0};
@@ -6543,6 +6566,9 @@ static void snapshot_interface(Frontend *c, types::SourceModule *unit, const uns
                 writer.global((unsigned)abi::ir_global(c->module, binding->name));
         }
     writer.number(0);
+    writer.number(unit->inline_size);
+    if (unit->inline_size)
+        abi::memcpy(writer.space(unit->inline_size), unit->inline_data, unit->inline_size);
     unit->interface_data = writer.data;
     unit->interface_size = writer.size;
 }
@@ -6829,8 +6855,15 @@ static int restore_interface(Frontend *c, types::SourceModule *unit)
             }
         }
     }
-    if (reader.next != reader.end)
-        abi::fail(reader.loc, "extra bytes in module interface", nullptr);
+    types::uint64_t size = reader.number();
+    if (size != (types::uint64_t)(reader.end - reader.next) ||
+        (size && (reader.next[size - 1] || abi::strlen((const char *)reader.next) != size - 1)))
+        abi::fail(reader.loc, "invalid inline image extent in module interface", nullptr);
+    if (size) {
+        unit->inline_data = (unsigned char *)reader.next;
+        unit->inline_size = (types::size_t)size;
+        digest_inline_image(unit);
+    }
     return 1;
 }
 
@@ -6989,6 +7022,8 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         usage_roots(c, unit);
         if (host_c)
             host_method_linkage(c, unit);
+        if (owners && owners->module_count)
+            snapshot_inline_exports(c, unit);
         if (cache->directory) {
             module_interface(c, unit);
             snapshot_interface(c, unit, previous_no_return);

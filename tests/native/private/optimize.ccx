@@ -120,7 +120,7 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
 void probes_inline_name_collisions_and_keeps_typed_results(void)
 {
     types::Parser parser;
-    types::ModuleOwnership owners = {0};
+    types::uint16_t units[types::MAX_FUNCS] = {1, 1};
     types::uint16_t table[INLINE_BUCKETS] = {0};
     abi::parser_init(&parser, "inline.ir",
                      "ir 1\ntarget riscv64-linux-lp64\n"
@@ -130,14 +130,13 @@ void probes_inline_name_collisions_and_keeps_typed_results(void)
                      "  %q = call ptr @inline_collision3499(%p)\n"
                      "  %value = call i32 @inline_collision5264(42)\n  ret %value\n}\n");
     abi::ir_parse(&inline_module, &parser);
-    owners.functions[0] = owners.functions[1] = 1;
-    unsigned slot = inline_bucket(&inline_module, &owners, table, 1, inline_module.functions[0].name);
+    unsigned slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[0].name);
     assert(slot == INLINE_BUCKETS - 1);
     table[slot] = 1;
-    slot = inline_bucket(&inline_module, &owners, table, 1, inline_module.functions[1].name);
+    slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[1].name);
     assert(slot == 0);
     table[slot] = 2;
-    assert(inline_bucket(&inline_module, &owners, table, 1, inline_module.functions[1].name) == 0);
+    assert(inline_bucket(&inline_module, units, table, 1, inline_module.functions[1].name) == 0);
 
     types::Function *caller = &inline_module.functions[2];
     InlinePlan plan = {0};
@@ -145,11 +144,143 @@ void probes_inline_name_collisions_and_keeps_typed_results(void)
     plan.callee[1] = 2;
     plan.operations = caller->operations;
     plan.definitions = caller->definitions;
-    apply_inline_plan(&inline_module, caller, &plan, 1);
+    apply_inline_plan(&inline_module, nullptr, caller, &plan, 1);
     abi::ir_validate(&inline_module);
     assert(caller->op[0].kind == types::PTRADD && caller->op[0].type == types::PTR);
     assert(caller->op[1].kind == types::BINARY && caller->op[1].type == types::I32);
     assert(!abi::strcmp(caller->op[1].name, "add.wrap.i32"));
     assert(!abi::strcmp(caller->op[0].args[0].name, "p") && caller->op[1].args[0].integer == 42);
     abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[export_inline_candidate, arithmetic, comparison, bitwise, return, unary]
+#mutate[inline_export_image, arithmetic, comparison, bitwise, return, unary]
+#mutate[inline_signature_matches, arithmetic, comparison, bitwise, return, unary]
+#mutate[directly_imports, arithmetic, comparison, bitwise, return, unary]
+#mutate[load_imported_inline, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_inline_calls, arithmetic, comparison, bitwise, return, unary]
+#mutate[apply_inline_plan, arithmetic, comparison, bitwise, return, unary]
+void inlines_only_bodies_from_directly_imported_active_modules(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    types::Target *target = abi::host_resize(nullptr, sizeof *target);
+    abi::memset(target, 0, sizeof *target);
+    const char *target_path = "targets/riscv64-linux-lp64.target";
+    abi::parser_init(&parser, target_path, abi::host_read(target_path));
+    abi::target_parse(target, &parser);
+
+    types::SourceModule provider = {0}, other = {0}, caller = {0}, outsider = {0}, cached = {0}, ignored = {0};
+    abi::parser_init(&parser, "provider.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @stack() -> ptr {\nentry:\n  %slot = alloc 8, 8\n  ret %slot\n}\n"
+                     "func @difference(%a: i64, %b: i64) -> i64 {\nentry:\n"
+                     "  %slot = alloc 8, 8\n  store i64 %slot, %a\n  %value = load i64 %slot\n"
+                     "  %result = sub.wrap.i64 %value, %b\n  ret %result\n}\n"
+                     "func @wrapper() -> i64 {\nentry:\n  %x = call i64 @difference(9, 4)\n  ret %x\n}\n"
+                     "func @empty() -> void {\nentry:\n  ret\n}\n"
+                     "func @constant() -> i64 {\nentry:\n  ret 7\n}\n");
+    abi::ir_parse(m, &parser);
+    const types::uint16_t candidates[] = {0, 1, 2, 3};
+    inline_export_image(m, target, &provider, candidates, 4);
+    inline_export_image(m, target, &other, candidates + 3, 0);
+    assert(provider.inline_size && provider.inline_data[provider.inline_size - 1] == 0);
+    assert(!other.inline_size);
+    const types::uint16_t constant[] = {4};
+    inline_export_image(m, target, &other, constant, 1);
+    assert(other.inline_size);
+    abi::ir_free_module(m);
+
+    abi::parser_init(&parser, "caller.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "extern @difference(%a: i64, %b: i64) -> i64;\n"
+                     "extern @empty() -> void;\nextern @wrapper() -> i64;\nextern @constant() -> i64;\n"
+                     "func @caller() -> i64 {\nentry:\n  call void @empty()\n"
+                     "  %x = call i64 @difference(59, 17)\n  %unused = call i64 @wrapper()\n  ret %x\n}\n"
+                     "func @outsider() -> i64 {\nentry:\n  %x = call i64 @difference(8, 3)\n"
+                     "  %y = call i64 @constant()\n  %z = add.wrap.i64 %x, %y\n  ret %z\n}\n");
+    abi::ir_parse(m, &parser);
+    types::SourceImport direct[2] = {0}, indirect[2] = {0}, dormant[1] = {0};
+    direct[0].module = &cached;
+    direct[1].module = &provider;
+    indirect[0].module = &other;
+    indirect[1].module = &provider;
+    dormant[0].module = &ignored;
+    caller.imports = direct;
+    caller.import_count = 2;
+    outsider.imports = indirect;
+    outsider.import_count = 1;
+    cached.imports = dormant;
+    cached.import_count = 1;
+    other.build_index = 1;
+    ignored.build_index = 5;
+    ignored.inline_size = 1;
+    ignored.inline_data = (unsigned char *)"";
+    provider.path = "provider.ir";
+    other.path = "other.ir";
+    types::SourceModule *modules[] = {&provider, &other, &caller, &outsider, &cached, &ignored};
+    types::ModuleOwnership owners = {0};
+    owners.modules = modules;
+    owners.module_count = 6;
+    owners.functions[0] = 5;
+    owners.functions[4] = 3;
+    owners.functions[5] = 4;
+    /* The entries outside the module's live function and import ranges are ignored. */
+    owners.functions[6] = 5;
+    abi::ir_prepare_source(m, target, types::OPT_BASIC, &owners);
+
+    const types::Function *expanded = &m->functions[4];
+    assert(expanded->operations == 2 && expanded->op[0].kind == types::CALL);
+    assert(!abi::strcmp(expanded->op[0].name, "wrapper"));
+    assert(expanded->op[1].kind == types::RET && expanded->op[1].args[0].integer == 42);
+    const types::Function *restricted = &m->functions[5];
+    assert(restricted->operations == 3 && restricted->op[0].kind == types::CALL);
+    assert(!abi::strcmp(restricted->op[0].name, "difference"));
+    assert(restricted->op[1].kind == types::BINARY && restricted->op[1].args[1].integer == 7);
+    abi::ir_free_module(m);
+    abi::host_resize(provider.inline_data, 0);
+    abi::host_resize(other.inline_data, 0);
+    abi::host_resize(target, 0);
+}
+
+#test
+#mutate[export_inline_candidate, arithmetic, comparison, bitwise, return, unary]
+#mutate[inline_signature_matches, arithmetic, comparison, bitwise, return, unary]
+void enforces_import_body_and_signature_limits(void)
+{
+    types::Function body = {0}, declaration = {0};
+    types::Block block = {0};
+    types::Definition body_arguments[2] = {0}, declaration_arguments[2] = {0};
+    types::Operation *ops = abi::host_resize(nullptr, 33 * sizeof *ops);
+    abi::memset(ops, 0, 33 * sizeof *ops);
+    body.block = &block;
+    body.blocks = 1;
+    body.op = ops;
+    body.operations = block.end = 32;
+    for (unsigned i = 0; i < 31; ++i)
+        ops[i].kind = types::BINARY;
+    ops[31].kind = types::RET;
+    ops[32].kind = types::ADDRESS;
+    assert(export_inline_candidate(&body));
+    ++body.operations;
+    ++block.end;
+    ops[32].kind = types::RET;
+    assert(!export_inline_candidate(&body));
+    --body.operations;
+    --block.end;
+    ops[1].kind = types::ADDRESS;
+    assert(!export_inline_candidate(&body));
+    abi::host_resize(ops, 0);
+
+    body.result = declaration.result = types::I64;
+    body.argc = declaration.argc = 2;
+    body.def = body_arguments;
+    declaration.def = declaration_arguments;
+    body_arguments[0].type = declaration_arguments[0].type = types::PTR;
+    body_arguments[1].type = declaration_arguments[1].type = types::I32;
+    assert(inline_signature_matches(&body, &declaration));
+    declaration.no_return = 1;
+    assert(!inline_signature_matches(&body, &declaration));
+    declaration.no_return = 0;
+    declaration_arguments[1].narrow = types::ARG_I8U;
+    assert(!inline_signature_matches(&body, &declaration));
 }

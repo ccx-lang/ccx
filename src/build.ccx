@@ -476,6 +476,7 @@ impl ModuleBuild {
             }
         }
         unit->visit = 2;
+        unit->build_index = self->count;
         self->order[self->count++] = unit;
     }
 }
@@ -1469,7 +1470,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     types::Digest digest;
     unsigned i;
     abi::digest_init(&digest);
-    digest_string(&digest, "ccx-module-4");
+    digest_string(&digest, "ccx-module-5");
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     digest_string(&digest, module->name);
@@ -1481,6 +1482,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
         digest_string(&digest, import->alias);
         digest_string(&digest, import->module->name);
         abi::digest_update(&digest, import->module->interface_digest, types::DIGEST_SIZE);
+        abi::digest_update(&digest, import->module->inline_digest, types::DIGEST_SIZE);
     }
     abi::digest_finish(&digest, module->cache_key);
 }
@@ -1912,6 +1914,11 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         stats->scanning = abi::host_monotonic_ns() - begin;
         begin = abi::host_monotonic_ns();
     }
+    if (optimization == types::OPT_BASIC && !tests && !coverage && format != types::BUILD_HOST_C &&
+        (build.count > 1 || cache->directory)) {
+        owners.modules = build.order;
+        owners.module_count = build.count;
+    }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
                          cache,
@@ -1972,6 +1979,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             abi::host_resize(test->imports, 0);
             abi::host_resize(test, 0);
         }
+        if (!m->modules[i].artifact)
+            abi::host_resize(m->modules[i].inline_data, 0);
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
         abi::host_resize(m->modules[i].host_edits, 0);
