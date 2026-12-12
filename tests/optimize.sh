@@ -58,8 +58,14 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     new_size=$(wc -c < "$tmp/new.bin")
     test "$new_size" -lt "$old_size"
 
+    sed "s/^target .*/target $target/" tests/ir/local_redundancy.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/reused.ir"
+    if grep -Eq '^  %(same|matches_again) =' "$tmp/reused.ir"; then exit 1; fi
+    "$ccx" --emit=ir -O1 "$tmp/reused.ir" -o "$tmp/reused_again.ir"
+    cmp "$tmp/reused.ir" "$tmp/reused_again.ir"
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
-                   tests/ir/control_flow.ir tests/ir/scalar_values.ir; do
+                   tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"

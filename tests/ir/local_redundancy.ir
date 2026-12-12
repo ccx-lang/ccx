@@ -1,0 +1,45 @@
+ir 1
+target aarch64-macos-lp64
+
+func @increment(%p: ptr) -> void {
+entry:
+  %old = load i32 %p, align 4
+  %new = add.wrap.i32 %old, 1
+  store i32 %p, %new, align 4
+  ret
+}
+
+func @compute(%p: ptr, %x: i64, %y: i64) -> i32 {
+entry:
+  %old = load i32 %p, align 4
+  %sum = add.wrap.i64 %x, %y
+  call void @increment(%p)
+  %alias = xor.i64 %x, 0
+  %same = add.wrap.i64 %y, %alias
+  call void @increment(%p)
+  %new = load i32 %p, align 4
+  %expected = add.wrap.i64 %y, 4294967296
+  %different = add.wrap.i64 %y, 8589934592
+  %matches = cmp eq i64 %sum, %expected
+  %matches_again = cmp eq i64 %expected, %same
+  %distinct = cmp ne i64 %same, %different
+  %ascending = cmp lt.u i64 %y, %x
+  %descending = cmp lt.u i64 %x, %y
+  %checked = and.i32 %matches, %matches_again
+  %ordered = sub.wrap.i32 %ascending, %descending
+  %flags = and.i32 %distinct, %ordered
+  %ok = and.i32 %checked, %flags
+  %counts = add.wrap.i32 %old, %new
+  %small = trunc i32 %same
+  %subtotal = add.wrap.i32 %counts, %small
+  %result = add.wrap.i32 %subtotal, %ok
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %p = alloc 4, 4
+  store i32 %p, 16, align 4
+  %result = call i32 @compute(%p, 4294967296, 7)
+  ret %result
+}

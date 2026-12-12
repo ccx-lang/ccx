@@ -1212,6 +1212,130 @@ void simplifies_known_values_without_dropping_effects(void)
     assert(f->operations == 4 && defined(f, "negate") && defined(f, "shift"));
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reuses_only_matching_local_pure_expressions(void)
+{
+    const types::Operation *op;
+    const types::Function *f;
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "global @one bss 4, 4;\nglobal @two bss 4, 4;\n"
+             "extern @use(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64) -> void;\n"
+             "extern @addresses(%a: ptr, %b: ptr, %c: ptr, %d: ptr) -> void;\n"
+             "func @reuse(%x: i64, %y: i64, %flag: i32) -> i64 {\nentry:\n"
+             "  %first = add.wrap.i64 %x, %y\n  %alias = xor.i64 %x, 0\n"
+             "  %swapped = add.wrap.i64 %y, %alias\n"
+             "  %low = add.wrap.i64 %x, 2\n  %high = add.wrap.i64 %x, 1099511627778\n"
+             "  %high_again = add.wrap.i64 %x, 1099511627778\n  %difference = sub.wrap.i64 %x, %y\n"
+             "  %reversed = sub.wrap.i64 %y, %x\n"
+             "  call void @use(%first, %swapped, %low, %high, %high_again, %difference)\n"
+             "  cbr i32 %flag, left, right\n"
+             "left:\n  %local = add.wrap.i64 %x, %y\n  ret %local\n"
+             "right:\n  ret %reversed\n}\n"
+             /* The two subtraction keys start in the last bucket of the 16-entry table. */
+             "func @collisions(%x: i64) -> i64 {\nentry:\n"
+             "  %first = sub.wrap.i64 %x, 13\n  %second = sub.wrap.i64 %x, 29\n"
+             "  %repeat_second = sub.wrap.i64 %x, 29\n  %repeat_first = sub.wrap.i64 %x, 13\n"
+             "  %combined = add.wrap.i64 %repeat_first, %repeat_second\n  ret %combined\n}\n"
+             "func @keys(%p: ptr, %a: i32, %b: i32, %x: i64, %y: i64) -> i32 {\nentry:\n"
+             "  %base = addr @one\n  %base_again = addr @one\n  %other = addr @two\n"
+             "  %at = ptradd %p, 4\n  %at_again = ptradd %p, 4\n"
+             "  call void @addresses(%base_again, %other, %at, %at_again)\n"
+             "  %delta = ptrdiff %at, %p\n  %delta_again = ptrdiff %at_again, %p\n"
+             "  %short_address = ptrtoint i32 %at\n  %long_address = ptrtoint i64 %at\n"
+             "  %widen = sext i64 %a\n  %widen_again = sext i64 %a\n"
+             "  %unsigned = zext i64 %a\n"
+             "  call void @use(%delta, %delta_again, %widen, %widen_again, %unsigned, %long_address)\n"
+             "  %narrow = cmp eq i32 %a, %b\n  %wide = cmp eq i64 %x, %y\n"
+             "  %wide_again = cmp eq i64 %y, %x\n"
+             "  %left = cmp lt.s i64 %x, %y\n  %right = cmp lt.s i64 %y, %x\n"
+             "  %opposite = cmp ne i64 %x, %y\n"
+             "  %both = add.wrap.i32 %narrow, %wide_again\n"
+             "  %ordered = add.wrap.i32 %left, %right\n"
+             "  %sum = add.wrap.i32 %both, %ordered\n  %result = add.wrap.i32 %sum, %opposite\n"
+             "  %with_address = add.wrap.i32 %result, %short_address\n  ret %with_address\n}\n"
+             "func @effects(%p: ptr, %a: i32, %b: i32) -> i32 {\nentry:\n"
+             "  %object = alloc 4, 4\n  %other = alloc 4, 4\n"
+             "  call void @addresses(%p, %p, %object, %other)\n"
+             "  %before = load i32 %p, align 4\n  %v = load volatile i32 %p, align 4\n"
+             "  store i32 %p, %a, align 4\n"
+             "  %after = load i32 %p, align 4\n  %w = load volatile i32 %p, align 4\n"
+             "  %a_div = div.s.i32 %a, %b\n  %b_div = div.s.i32 %a, %b\n"
+             "  %a_rem = rem.s.i32 %a, %b\n  %b_rem = rem.s.i32 %a, %b\n"
+             "  call void @addresses(%p, %p, %object, %other)\n  ret %after\n}\n");
+    f = function("reuse");
+    op = &f->op[block(f, "entry")->end - 2];
+    assert(op->kind == types::CALL);
+    named(&op->args[0], "first");
+    named(&op->args[1], "first");
+    named(&op->args[2], "low");
+    named(&op->args[3], "high");
+    named(&op->args[4], "high");
+    named(&op->args[5], "difference");
+    assert(!defined(f, "swapped") && !defined(f, "high_again"));
+    named(&last(f, "left")->args[0], "local");
+    named(&last(f, "right")->args[0], "reversed");
+    f = function("collisions");
+    assert(f->operations == 4);
+    op = defining(f, "combined");
+    named(&op->args[0], "first");
+    named(&op->args[1], "second");
+    f = function("keys");
+    assert(count(f, types::ADDRESS) == 2 && count(f, types::PTRADD) == 1);
+    assert(count(f, types::PTRDIFF) == 1 && count(f, types::CAST) == 4);
+    op = defining(f, "at") + 1;
+    assert(op->kind == types::CALL && !abi::strcmp(op->name, "addresses"));
+    named(&op->args[0], "base");
+    named(&op->args[1], "other");
+    named(&op->args[2], "at");
+    named(&op->args[3], "at");
+    op = defining(f, "unsigned") + 1;
+    assert(op->kind == types::CALL && !abi::strcmp(op->name, "use"));
+    named(&op->args[0], "delta");
+    named(&op->args[1], "delta");
+    named(&op->args[2], "widen");
+    named(&op->args[3], "widen");
+    named(&op->args[4], "unsigned");
+    named(&op->args[5], "long_address");
+    named(&defining(f, "delta")->args[0], "at");
+    named(&defining(f, "both")->args[0], "narrow");
+    named(&defining(f, "both")->args[1], "wide");
+    named(&defining(f, "ordered")->args[0], "left");
+    named(&defining(f, "ordered")->args[1], "right");
+    named(&defining(f, "result")->args[1], "opposite");
+    named(&defining(f, "with_address")->args[1], "short_address");
+    f = function("effects");
+    assert(count(f, types::ALLOC) == 2 && count(f, types::LOAD) == 4);
+    assert(count(f, types::CALL) == 2 && count(f, types::STORE) == 1);
+    assert(count(f, types::BINARY) == 4);
+    assert(defining(f, "v")->volatile_access && defining(f, "w")->volatile_access);
+    named(&last(f, "entry")->args[0], "after");
+
+    /* Twenty distinct keys collide in the 64-entry table. The first and latest survive,
+       and the replaced sixteenth expression is computed again with its own operand. */
+    start_text();
+    put("func @dense(%x: i64) -> i64 {\nentry:\n");
+    for (i = 1; i <= 20; ++i) {
+        put("  %v");
+        put_number(i);
+        put(" = sub.wrap.i64 %x, ");
+        put_number(i * 64);
+        put("\n");
+    }
+    put("  %first_again = sub.wrap.i64 %x, 64\n  %last_again = sub.wrap.i64 %x, 1280\n"
+        "  %recompute = sub.wrap.i64 %x, 1024\n"
+        "  %combined = add.wrap.i64 %first_again, %last_again\n"
+        "  %result = add.wrap.i64 %combined, %recompute\n  ret %result\n}\n");
+    parse(text);
+    run_passes();
+    f = function("dense");
+    op = defining(f, "combined");
+    named(&op->args[0], "v1");
+    named(&op->args[1], "v20");
+    literal(&defining(f, "recompute")->args[1], 1024);
+}
+
 /* -O0 runs no passes: nothing folds or disappears. */
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]

@@ -61,6 +61,7 @@ typedef struct {
 
 enum {
     SSA_BUCKETS = 2 * types::MAX_VALUES,
+    EXPRESSION_PROBES = 16,
     SLOT_WRITTEN = 1, SLOT_LIVE_IN = 2,
     REACH_UNSET = 1, REACH_MULTIPLE = types::MAX_IR_OPS + 2
 };
@@ -90,13 +91,16 @@ typedef struct {
     unsigned char multiple_predecessors[types::MAX_BLOCKS], new_params[types::MAX_BLOCKS];
 } Promotion;
 
+static unsigned hash_name(unsigned hash, const char *name)
+{
+    for (; *name; ++name)
+        hash = (hash ^ (unsigned char)*name) * 16777619U;
+    return hash;
+}
+
 static unsigned definition_bucket(const types::uint16_t *names, const types::Function *f, const char *name)
 {
-    unsigned hash = 2166136261U, at, id;
-    const char *s;
-    for (s = name; *s; ++s)
-        hash = (hash ^ (unsigned char)*s) * 16777619U;
-    at = hash & (SSA_BUCKETS - 1);
+    unsigned at = hash_name(2166136261U, name) & (SSA_BUCKETS - 1), id;
     while ((id = names[at]) && abi::strcmp(f->def[id - 1].name, name))
         at = (at + 1) & (SSA_BUCKETS - 1);
     return at;
@@ -463,6 +467,27 @@ static Binary binary_kind(const char *name)
     return BIN_OTHER;
 }
 
+static Binary binary_operation(const types::Operation *op)
+{
+    return op->kind == types::BINARY ? binary_kind(op->name) : BIN_OTHER;
+}
+
+static int pure_expression(const types::Operation *op, Binary binary)
+{
+    switch (op->kind) {
+    case types::BINARY:
+        return binary != BIN_OTHER;
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::COMPARE:
+    case types::CAST:
+    case types::ADDRESS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int fold_binary(const types::Operation *op, types::int64_t *answer)
 {
     unsigned width = op->type == types::I32 ? 32 : 64;
@@ -561,12 +586,11 @@ static int value_is(const types::Value *value, types::int64_t literal)
     return !value->name[0] && value->integer == literal;
 }
 
-static int simplify_scalar(const types::Operation *op, types::Value *result)
+static int simplify_scalar(const types::Operation *op, Binary kind, types::Value *result)
 {
     const types::Value *a = &op->args[0], *b = &op->args[1];
     types::int64_t identity;
     int commutative = 0;
-    Binary kind;
     if (op->kind == types::PTRADD && value_is(b, 0)) {
         *result = *a;
         return 1;
@@ -576,9 +600,6 @@ static int simplify_scalar(const types::Operation *op, types::Value *result)
         result->integer = !abi::strcmp(op->name, "eq");
         return 1;
     }
-    if (op->kind != types::BINARY)
-        return 0;
-    kind = binary_kind(op->name);
     switch (kind) {
     case BIN_ADD:
     case BIN_OR:
@@ -617,12 +638,68 @@ static int simplify_scalar(const types::Operation *op, types::Value *result)
     return 1;
 }
 
+typedef struct {
+    /* The one-based block number makes entries from previous blocks empty. */
+    types::uint16_t block, operation;
+} ExpressionEntry;
+
+static int commutative_expression(const types::Operation *op, Binary binary)
+{
+    return binary == BIN_ADD || binary == BIN_MUL || binary == BIN_AND ||
+           binary == BIN_OR || binary == BIN_XOR ||
+           (op->kind == types::COMPARE && (!abi::strcmp(op->name, "eq") || !abi::strcmp(op->name, "ne")));
+}
+
+static int same_expression(const types::Operation *left, const types::Operation *right,
+                           unsigned arity, Binary binary)
+{
+    if (left->kind != right->kind || left->type != right->type || abi::strcmp(left->name, right->name))
+        return 0;
+    if (arity == 0)
+        return 1;
+    if (same_value(&left->args[0], &right->args[0]) &&
+        (arity == 1 || same_value(&left->args[1], &right->args[1])))
+        return 1;
+    return commutative_expression(left, binary) && same_value(&left->args[0], &right->args[1]) &&
+           same_value(&left->args[1], &right->args[0]);
+}
+
+static unsigned local_expression(const types::Function *f, unsigned i, unsigned block,
+                                 ExpressionEntry *table, unsigned buckets, unsigned arity, Binary binary)
+{
+    const types::Operation *op = &f->op[i];
+    unsigned arg, hash = hash_name((unsigned)op->kind, op->name), at, probes = 0;
+    /* Swapping operands preserves the bucket. Equality checks order when it matters. */
+    for (arg = 0; arg < arity; ++arg) {
+        const types::Value *value = &op->args[arg];
+        hash += value->name[0] ? hash_name(2166136261U, value->name) : (unsigned)value->integer;
+    }
+    at = hash & (buckets - 1);
+    while (table[at].block == block) {
+        const types::Operation *previous = &f->op[table[at].operation];
+        if (same_expression(op, previous, arity, binary))
+            return previous->result + 1;
+        /* A dense collision chain may lose a cached expression. Bound the search cost. */
+        if (++probes == EXPRESSION_PROBES)
+            break;
+        if (++at == buckets)
+            at = 0;
+    }
+    table[at] = (ExpressionEntry){(types::uint16_t)block, (types::uint16_t)i};
+    return 0;
+}
+
 static void propagate_values(types::Function *f, PassState *state)
 {
     ValueFact *facts = abi::host_resize(nullptr, f->definitions * sizeof *facts);
     types::uint16_t names[SSA_BUCKETS] = {0};
+    ExpressionEntry *expressions;
     Reachability r;
-    unsigned b, i, j;
+    unsigned b, i, j, buckets = 1;
+    while (buckets < 2 * f->operations)
+        buckets *= 2;
+    expressions = abi::host_resize(nullptr, buckets * sizeof *expressions);
+    abi::memset(expressions, 0, buckets * sizeof *expressions);
     if (f->definitions)
         abi::memset(facts, 0, f->definitions * sizeof *facts);
     /* Promotion can leave earlier copies of block parameters until compaction. */
@@ -636,6 +713,8 @@ static void propagate_values(types::Function *f, PassState *state)
             types::OperationInputs inputs;
             types::int64_t literal;
             types::Value replacement;
+            Binary binary;
+            unsigned definition;
             if (state->removed[i])
                 continue;
             abi::ir_operation_inputs(&inputs, f, op);
@@ -655,12 +734,20 @@ static void propagate_values(types::Function *f, PassState *state)
             }
             if (ir_fold_operation(op, &literal)) {
                 facts[op->result] = (ValueFact){1, 0, literal};
-            } else if (simplify_scalar(op, &replacement)) {
-                unsigned definition = replacement.name[0] ? names[definition_bucket(names, f, replacement.name)] : 0;
+                continue;
+            }
+            binary = binary_operation(op);
+            if (simplify_scalar(op, binary, &replacement)) {
+                definition = replacement.name[0] ? names[definition_bucket(names, f, replacement.name)] : 0;
                 facts[op->result] = (ValueFact){1, definition, definition ? 0 : replacement.integer};
+            } else if (pure_expression(op, binary)) {
+                definition = local_expression(f, i, b + 1, expressions, buckets, inputs.count, binary);
+                if (definition)
+                    facts[op->result] = (ValueFact){1, definition, 0};
             }
         }
     }
+    abi::host_resize(expressions, 0);
     abi::host_resize(facts, 0);
 }
 
@@ -701,19 +788,7 @@ static void simplify_branches(types::Function *f, PassState *state)
 
 static int discardable(const types::Operation *op)
 {
-    switch (op->kind) {
-    case types::BINARY:
-        return binary_kind(op->name) != BIN_OTHER;
-    case types::ALLOC:
-    case types::PTRADD:
-    case types::PTRDIFF:
-    case types::COMPARE:
-    case types::CAST:
-    case types::ADDRESS:
-        return 1;
-    default:
-        return 0;
-    }
+    return op->kind == types::ALLOC || pure_expression(op, binary_operation(op));
 }
 
 typedef struct Liveness {
