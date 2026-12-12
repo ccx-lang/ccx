@@ -82,6 +82,49 @@ cmp "$tmp/O0.o" "$tmp/legacy-O0.o"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O1 "$fixture" -o "$tmp/legacy-O1.o"
 run_object "$tmp/legacy-O1.o"
 
+# Wide move rules can be enabled without an allocation declaration.
+sed '/^abi\.leaf\.registers /,$d' "targets/$target.target" > "$tmp/plain.target"
+sed -n '/^opt\.move\.wide /,/^}$/p' "targets/$target.target" > "$tmp/wide.rules"
+cat "$tmp/plain.target" "$tmp/wide.rules" > "$tmp/wide-only.target"
+"$ccx" --target-file="$tmp/plain.target" --emit=obj -O0 "$fixture" -o "$tmp/plain-O0.o"
+"$ccx" --target-file="$tmp/wide-only.target" --emit=obj -O0 "$fixture" -o "$tmp/wide-only-O0.o"
+cmp "$tmp/plain-O0.o" "$tmp/wide-only-O0.o"
+"$ccx" --target-file="$tmp/wide-only.target" --emit=obj -O1 "$fixture" -o "$tmp/wide-only-O1.o"
+run_object "$tmp/wide-only-O1.o"
+otool -s __TEXT __text "$tmp/wide-only-O1.o" | sed '1d' > "$tmp/wide-only.bytes"
+cmp "$tmp/expected.bytes" "$tmp/wide-only.bytes"
+
+# Only base rules are inherited. The source and the importing target can
+# each declare the same optional wide rules independently.
+awk '/^insn / { emit = 1 } /^rule / { exit } emit' targets/aarch64-linux-lp64.target > "$tmp/shared.insns"
+sed -n '/^rule /,$p' targets/aarch64-linux-lp64.target > "$tmp/shared.rules"
+awk -v insns="$tmp/shared.insns" -v rules="$tmp/shared.rules" '
+    /^target / { $2 = "wide-base" }
+    /^rules.from / {
+        while ((getline line < insns) > 0) print line
+        close(insns)
+        next
+    }
+    !core_rules && /^rule / {
+        while ((getline line < rules) > 0) print line
+        close(rules)
+        core_rules = 1
+    }
+    { print }
+' "$tmp/wide-only.target" > "$tmp/wide-base.target"
+sed 's/^rules\.from aarch64-linux-lp64;/rules.from wide-base;/; /^insn br /d; /^rule import\./d' \
+    "$tmp/wide-only.target" > "$tmp/wide-derived.target"
+"$ccx" --target-file="$tmp/wide-derived.target" --emit=obj -O1 "$fixture" -o "$tmp/wide-derived.o"
+run_object "$tmp/wide-derived.o"
+otool -s __TEXT __text "$tmp/wide-derived.o" | sed '1d' > "$tmp/wide-derived.bytes"
+cmp "$tmp/expected.bytes" "$tmp/wide-derived.bytes"
+
+cat targets/aarch64-linux-lp64.target "$tmp/wide.rules" > "$tmp/unsupported.target"
+if "$ccx" --target-file="$tmp/unsupported.target" --emit=obj -O1 "$fixture" -o "$tmp/unsupported.o" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'optional optimization rules require AArch64 Darwin' "$tmp/error"
+
 sed '/^  insn movk\.wide /s/u 2 0/u 1 0/; /^  insn movk\.wide /s/21 2 2 0/21 1 2 0/' \
     "targets/$target.target" > "$tmp/invalid.target"
 if "$ccx" --target-file="$tmp/invalid.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2>"$tmp/error"; then
@@ -115,6 +158,32 @@ grep -Fxq 'reused 0' "$tmp/legacy.stats"
 "$ccx" --target="$target" --emit=obj -O1 "$tmp/main.ccx" -o "$tmp/main.o"
 "$ccx" --target-file="$tmp/legacy.target" --emit=exe "$tmp/main.o" -o "$tmp/legacy-link"
 "$tmp/legacy-link"
+
+for opt in O0 O1; do
+    "$ccx" build "$tmp/main.build" --target-file="$tmp/plain.target" "-$opt" \
+        --cache-dir="$tmp/independent-cache" -o "$tmp/plain-$opt"
+    "$ccx" build "$tmp/main.build" --target-file="$tmp/wide-only.target" "-$opt" \
+        --cache-dir="$tmp/independent-cache" --stats="$tmp/wide-only.stats" -o "$tmp/wide-only-$opt"
+    "$ccx" build "$tmp/main.build" --target-file="$tmp/wide-only.target" "-$opt" \
+        --cache-dir="$tmp/independent-cache" --stats="$tmp/wide-only-warm.stats" -o "$tmp/wide-warm"
+    if [ "$opt" = O0 ]; then
+        grep -Fxq 'reused 1' "$tmp/wide-only.stats"
+    else
+        grep -Fxq 'reused 0' "$tmp/wide-only.stats"
+    fi
+    grep -Fxq 'reused 1' "$tmp/wide-only-warm.stats"
+    cmp "$tmp/wide-only-$opt" "$tmp/wide-warm"
+    "$tmp/plain-$opt"
+    "$tmp/wide-only-$opt"
+done
+cmp "$tmp/plain-O0" "$tmp/wide-only-O0"
+if cmp -s "$tmp/plain-O1" "$tmp/wide-only-O1"; then
+    exit 1
+fi
+
+"$ccx" --target-file="$tmp/wide-only.target" --emit=obj -O1 "$tmp/main.ccx" -o "$tmp/wide-only-main.o"
+"$ccx" --target-file="$tmp/plain.target" --emit=exe "$tmp/wide-only-main.o" -o "$tmp/from-wide-only"
+"$tmp/from-wide-only"
 
 # Put an instruction used by direct selection above the old 64-entry limit.
 mkdir "$tmp/expanded"

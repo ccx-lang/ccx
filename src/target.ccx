@@ -337,10 +337,15 @@ static void parse_shifted_logical(types::Target *t, types::Parser *p)
     }
 }
 
+static int aarch64_darwin_optimizations(const types::Target *t)
+{
+    return t->format == types::OBJECT_MACHO && t->machine == 0x0100000c &&
+           !abi::strcmp(t->arch, "aarch64") && !abi::strcmp(t->abi, "darwin");
+}
+
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
 {
-    if (t->format != types::OBJECT_MACHO || t->machine != 0x0100000c ||
-        abi::strcmp(t->arch, "aarch64") || abi::strcmp(t->abi, "darwin"))
+    if (!aarch64_darwin_optimizations(t))
         abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin", t->name);
     if (!abi::target_rule(t, "add.wrap.i64.imm"))
         abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
@@ -377,6 +382,11 @@ static void parse_register_allocation(types::Target *t, types::Parser *p, types:
             t->registers.direct_instructions[index] = 1;
         } while (!abi::take(p, ";"));
     }
+}
+
+static void parse_target_optimizations(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
     const char *optimization = p->token_start;
     if (abi::take(p, "opt.sum.i64"))
         parse_vector_sum(t, p);
@@ -395,6 +405,8 @@ static void parse_register_allocation(types::Target *t, types::Parser *p, types:
     if (t->optimization.edge_coalescing != 0)
         abi::expect(p, ";");
     if (p->token_start != optimization) {
+        if (!aarch64_darwin_optimizations(t))
+            abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
         types::Digest digest;
         abi::digest_init(&digest);
         abi::digest_update(&digest, optimization, (types::size_t)(p->token_start - optimization));
@@ -493,8 +505,12 @@ static void validate_rules(const types::Target *t, source::Location loc)
     }
 }
 
+typedef struct {
+    unsigned instructions, rules;
+} CoreRuleCounts;
+
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
-                         const char **profile_end);
+                         const char **profile_end, CoreRuleCounts *core);
 
 static void import_rules(types::Target *t, types::Parser *p)
 {
@@ -506,6 +522,7 @@ static void import_rules(types::Target *t, types::Parser *p)
     types::Parser input;
     types::Digest digest;
     const char *imports[2], *profile_end;
+    CoreRuleCounts core = {0};
     char *text;
     abi::name(p, id);
     abi::expect(p, ";");
@@ -519,13 +536,13 @@ static void import_rules(types::Target *t, types::Parser *p)
     profile_end = text + abi::strlen(text);
     abi::memset(base, 0, sizeof *base);
     abi::parser_init(&input, path, text);
-    parse_target(base, &input, 0, imports, &profile_end);
+    parse_target(base, &input, 0, imports, &profile_end, &core);
     if (abi::strcmp(base->name, id) || !t->arch[0] || abi::strcmp(base->arch, t->arch))
         abi::fail(loc, "source target for machine rules has a different identity or architecture", id);
-    t->instruction_count = base->instruction_count;
-    t->rule_count = base->rule_count;
-    abi::memcpy(t->instructions, base->instructions, sizeof t->instructions);
-    abi::memcpy(t->rules, base->rules, sizeof t->rules);
+    t->instruction_count = core.instructions;
+    t->rule_count = core.rules;
+    abi::memcpy(t->instructions, base->instructions, core.instructions * sizeof t->instructions[0]);
+    abi::memcpy(t->rules, base->rules, core.rules * sizeof t->rules[0]);
     abi::digest_init(&digest);
     abi::digest_update(&digest, text, (types::size_t)(profile_end - text));
     abi::digest_finish(&digest, t->rule_source);
@@ -651,7 +668,7 @@ static void parse_wasm_target(types::Target *t, types::Parser *p, source::Locati
 }
 
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
-                         const char **profile_end)
+                         const char **profile_end, CoreRuleCounts *core)
 {
     unsigned i;
     types::uint64_t regs = 0, reserved;
@@ -900,12 +917,15 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         parse_instruction(t, p);
     while (abi::take(p, "rule"))
         parse_rule(t, p);
-    const char *allocation = p->token_start;
-    if (abi::take(p, "abi.leaf.registers")) {
+    if (core)
+        *core = (CoreRuleCounts){t->instruction_count, t->rule_count};
+    const char *configuration = p->token_start;
+    if (abi::take(p, "abi.leaf.registers"))
         parse_register_allocation(t, p, regs);
-        /* Optimization choices affect the object cache, while the object ABI is identical. */
-        *profile_end = allocation;
-    }
+    parse_target_optimizations(t, p);
+    /* Optional allocation and optimization settings share the base object ABI. */
+    if (p->token_start != configuration)
+        *profile_end = configuration;
     abi::expect(p, "");
     validate_rules(t, loc);
     if (t->format == types::OBJECT_MACHO)
@@ -970,7 +990,7 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
     const char *imports[2];
     const char *profile_end = description + abi::strlen(description);
     types::Digest digest;
-    parse_target(t, p, 1, imports, &profile_end);
+    parse_target(t, p, 1, imports, &profile_end, nullptr);
     if (t->format == types::OBJECT_MACHO) {
         abi::strcpy(t->macho_library, abi::target_libsystem_name());
         abi::digest_init(&digest);

@@ -68,6 +68,14 @@ if grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/scalar.s"; then
 fi
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
+sed '/^abi\.leaf\.registers /,$d' "targets/$target.target" > "$tmp/vector-only.target"
+sed -n '/^opt\.sum\.i64 /,/^}$/p' "targets/$target.target" >> "$tmp/vector-only.target"
+"$ccx" --target-file="$tmp/vector-only.target" --emit=obj -O1 "$fixture" -o "$tmp/vector-only.o"
+run_object "$tmp/vector-only.o"
+otool -tvV "$tmp/vector-only.o" > "$tmp/vector-only.s"
+sed -n '/^_seeded_sum:/,/^_volatile_sum:/p' "$tmp/vector-only.s" |
+    grep -Eq 'ldp[[:space:]]+q6, q7'
+
 sed 's/^opt\.sum\.i64 align 32 interleave {/opt.sum.i64 align 32 {/; /^  insn neon\.ldp4\.second /d; /^  rule sum\.pair\.groups /,/^}$/ { /^}$/!d; }' \
     "targets/$target.target" > "$tmp/single.target"
 "$ccx" --target-file="$tmp/single.target" --emit=obj -O0 "$fixture" -o "$tmp/single-O0.o"
