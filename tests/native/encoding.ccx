@@ -341,6 +341,23 @@ void rejects_long_multiply_add_rule_missing_addend(void)
     rejects(arm_macos, "madd ($0, $1, $2, $3)", "madd ($0, $1, $2, 0)", 0, 0);
 }
 
+#test
+#mutate[module target_module, comparison, unary]
+void parses_optional_loop_constants(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.loop_constants == 1);
+    assert(checks::parse_edited(&target, arm_macos, 0, "opt.loop.constants;", "", 0, 0));
+    assert(target.optimization.loop_constants == 0);
+}
+
+#test[exit=1, stderr="expected token: ;"]
+#mutate[module target_module, comparison, unary]
+void rejects_loop_constants_without_terminator(void)
+{
+    rejects(arm_macos, "opt.loop.constants;", "opt.loop.constants", 0, 0);
+}
+
 #test[exit=1]
 #mutate[abi::target_word, constant]
 void rejects_two_instruction_word(void)

@@ -12,6 +12,20 @@ typedef struct {
     unsigned result, scratch, link, record;
 } FrameSlots;
 
+/* Darwin offers x12–x17 for caller-saved allocation. */
+enum { LOOP_CONSTANT_REGISTERS = 6 };
+
+typedef struct {
+    types::int64_t integer;
+    unsigned reg, moves;
+} LoopConstant;
+
+typedef struct {
+    int wide;
+    unsigned count;
+    LoopConstant loop[LOOP_CONSTANT_REGISTERS];
+} Constants;
+
 typedef struct Emitter {
     types::Code *code;
     const types::Target *target;
@@ -24,12 +38,13 @@ typedef struct Emitter {
     FrameSlots frame_slots;
     unsigned *objects;
     ValueLocation *locations;
-    int move_wide;
+    Constants constants;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
 
 enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
 enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
+enum { OPERAND_SCRATCH, OPERAND_ASSIGNED, OPERAND_ARITHMETIC };
 
 typedef struct {
     types::uint64_t use[LIVE_WORDS], def[LIVE_WORDS], in[LIVE_WORDS];
@@ -489,10 +504,15 @@ static void coalesce_call_results(const types::Function *f, const LiveBlock *blo
     }
 }
 
-static unsigned allocate_registers(const types::Function *f, const types::Target *t,
-                                   ValueLocation *locations, types::uint64_t *preserved, CompareBranch *branches,
+static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
+                                const unsigned char *addends);
+
+static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
                                    unsigned char *addends)
 {
+    const types::Function *f = emitter->function;
+    const types::Target *t = emitter->target;
+    ValueLocation *locations = emitter->locations;
     const types::TargetRegisters *registers = &t->registers;
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
     LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
@@ -529,13 +549,17 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
     }
     if (call_results)
         coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
+    types::uint64_t free_registers = registers->leaf;
     for (unsigned id = 0; id < f->definitions; ++id) {
         unsigned reg = locations[id].reg;
-        if (reg)
-            *preserved |= registers->preserved & (1ULL << reg);
-        else if (!intervals[id].elided)
+        if (reg) {
+            emitter->preserved |= registers->preserved & (1ULL << reg);
+            free_registers &= ~(1ULL << reg);
+        } else if (!intervals[id].elided)
             locations[id].slot = slots++;
     }
+    if (emitter->constants.wide && t->optimization.loop_constants && free_registers)
+        plan_loop_constants(emitter, blocks, free_registers, addends);
     abi::host_resize(starts, 0);
     abi::host_resize(blocks, 0);
     abi::host_resize(intervals, 0);
@@ -600,6 +624,21 @@ static unsigned align_up(unsigned offset, unsigned alignment)
 {
     return (offset + alignment - 1) & ~(alignment - 1);
 }
+
+static unsigned wide_move_count(types::uint64_t bits, int *invert)
+{
+    unsigned zeros = 0, ones = 0;
+    for (unsigned lane = 0; lane < 4; ++lane) {
+        unsigned chunk = (unsigned)((bits >> (16 * lane)) & 65535);
+        zeros += chunk == 0;
+        ones += chunk == 65535;
+    }
+    *invert = ones > zeros;
+    unsigned moves = 4 - (*invert ? ones : zeros);
+    return moves ? moves : 1;
+}
+
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate);
 
 impl Emitter {
     void emit_rule(const types::Rule *rule, source::Location loc,
@@ -677,13 +716,8 @@ impl Emitter {
     {
         const types::Target *t = self->target;
         const types::uint16_t *rules = t->optimization.move_wide;
-        unsigned zeros = 0, ones = 0;
-        for (unsigned lane = 0; lane < 4; ++lane) {
-            unsigned chunk = (unsigned)((bits >> (16 * lane)) & 65535);
-            zeros += chunk == 0;
-            ones += chunk == 65535;
-        }
-        int invert = ones > zeros;
+        int invert;
+        wide_move_count(bits, &invert);
         if (invert)
             bits = ~bits;
         unsigned lane = 0;
@@ -708,7 +742,7 @@ impl Emitter {
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
             self->emit_rule(initial, loc, reg, integer, 0, 0);
-        } else if (self->move_wide) {
+        } else if (self->constants.wide) {
             self->literal_wide(loc, reg, (types::uint64_t)integer);
         } else {
             types::uint64_t bytes = (types::uint64_t)integer;
@@ -830,17 +864,21 @@ impl Emitter {
         return self->locations && self->locations[id].reg ? self->locations[id].reg : fallback;
     }
 
-    unsigned value_register(const types::Value *v, unsigned reg, int direct)
+    unsigned value_register(const types::Value *v, unsigned reg, int mode)
     {
         if (v->name[0]) {
             unsigned index = (unsigned)abi::ir_value(self->function, v->name);
             if (stack_object(self->function, index))
                 self->stack_address(v->loc, reg, self->objects[index]);
-            else if (direct && self->locations[index].reg)
+            else if (mode != OPERAND_SCRATCH && self->locations[index].reg)
                 return self->locations[index].reg;
             else
                 self->read_location(v->loc, index, reg);
         } else {
+            if (mode == OPERAND_ARITHMETIC)
+                for (unsigned i = 0; i < self->constants.count; ++i)
+                    if (self->constants.loop[i].integer == v->integer)
+                        return self->constants.loop[i].reg;
             self->literal(v->loc, reg, v->integer);
         }
         return reg;
@@ -848,7 +886,7 @@ impl Emitter {
 
     void read_value(const types::Value *v, unsigned reg)
     {
-        self->value_register(v, reg, 0);
+        self->value_register(v, reg, OPERAND_SCRATCH);
     }
 
     int direct_operands(const types::Rule *rule, unsigned inputs)
@@ -881,30 +919,23 @@ impl Emitter {
 
     void binary(const types::Operation *op)
     {
-        char name[types::NAME_SIZE + 4];
-        types::size_t length = abi::strlen(op->name);
+        int immediate;
+        const types::Rule *rule = binary_rule(self, op, &immediate);
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
-        abi::memcpy(name, op->name, length);
-        abi::strcpy(name + length, ".imm");
-        const types::Rule *rule = abi::target_rule(self->target, name);
-        int immediate = !op->args[1].name[0] && rule &&
-                        self->fits_operands(rule, a, a, op->args[1].integer);
-        if (!immediate) {
-            abi::strcpy(name + length, ".reg");
-            rule = required(self->target, name, op->loc);
-        }
-
         int direct = self->direct_operands(rule, 3);
         unsigned result = direct ? self->assigned_register(op->result, a) : a;
         if (result != a && op->type == types::I32 && self->target->normalize_i32 &&
             !self->encodes("trunc.i32", op->loc, result, 0, 0))
             result = a;
-        unsigned left = self->value_register(&op->args[0], a, direct);
-        types::int64_t right = immediate ? op->args[1].integer : self->value_register(&op->args[1], b, direct);
+        int mode = direct ? OPERAND_ARITHMETIC : OPERAND_SCRATCH;
+        unsigned left = self->value_register(&op->args[0], a, mode);
+        types::int64_t right = immediate ? op->args[1].integer : self->value_register(&op->args[1], b, mode);
         if (direct && !self->fits_operands(rule, result, left, right)) {
-            self->move_register(op->loc, a, left);
+            if (left != a)
+                self->read_value(&op->args[0], a);
             if (!immediate) {
-                self->move_register(op->loc, b, (unsigned)right);
+                if ((unsigned)right != b)
+                    self->read_value(&op->args[1], b);
                 right = b;
             }
             result = left = a;
@@ -923,14 +954,138 @@ impl Emitter {
         unsigned rule = word ? t->optimization.multiply_add_i32 : t->optimization.multiply_add_i64;
         if (result != scratch && word && t->normalize_i32 && !self->encodes("trunc.i32", add->loc, result, 0, 0))
             result = scratch;
-        unsigned left = self->value_register(&mul->args[0], scratch, 1);
-        unsigned right = self->value_register(&mul->args[1], t->scratch[1], 1);
-        unsigned extra = self->value_register(&add->args[addend], t->scratch[2], 1);
+        unsigned left = self->value_register(&mul->args[0], scratch, OPERAND_ARITHMETIC);
+        unsigned right = self->value_register(&mul->args[1], t->scratch[1], OPERAND_ARITHMETIC);
+        unsigned extra = self->value_register(&add->args[addend], t->scratch[2], OPERAND_ARITHMETIC);
         self->emit_rule(&t->rules[rule - 1], add->loc, result, left, right, extra);
         self->canonical_i32(add->loc, result, add->type);
         self->write_location(add->loc, add->result, result);
     }
 
+}
+
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate)
+{
+    char name[types::NAME_SIZE + 4];
+    types::size_t length = abi::strlen(op->name);
+    unsigned scratch = self->target->scratch[0];
+    abi::memcpy(name, op->name, length);
+    abi::strcpy(name + length, ".imm");
+    const types::Rule *rule = abi::target_rule(self->target, name);
+    *immediate = !op->args[1].name[0] && rule &&
+                 self->fits_operands(rule, scratch, scratch, op->args[1].integer);
+    if (!*immediate) {
+        abi::strcpy(name + length, ".reg");
+        rule = required(self->target, name, op->loc);
+    }
+    return rule;
+}
+
+static int block_repeats(const LiveBlock *blocks, unsigned start)
+{
+    unsigned char visited[types::MAX_BLOCKS] = {0};
+    types::uint16_t pending[types::MAX_BLOCKS];
+    unsigned count = 1;
+    pending[0] = (types::uint16_t)start;
+    for (unsigned i = 0; i < count; ++i) {
+        const LiveBlock *block = &blocks[pending[i]];
+        for (unsigned e = 0; e < block->count; ++e) {
+            unsigned next = block->successors[e];
+            if (next == start)
+                return 1;
+            if (!visited[next]) {
+                visited[next] = 1;
+                pending[count++] = (types::uint16_t)next;
+            }
+        }
+    }
+    return 0;
+}
+
+static unsigned loop_constant_cost(Emitter *emitter, const types::Rule *seed, const types::Value *value,
+                                   unsigned operand)
+{
+    if (value->name[0])
+        return 0;
+    int invert;
+    unsigned moves = wide_move_count((types::uint64_t)value->integer, &invert);
+    unsigned scratch = emitter->target->scratch[operand];
+    return moves > 1 && !emitter->fits_operands(seed, scratch, value->integer, 0) ? moves : 0;
+}
+
+static void remember_loop_constant(Emitter *emitter, unsigned limit, types::int64_t integer, unsigned moves)
+{
+    unsigned cheapest = 0;
+    unsigned count = emitter->constants.count;
+    for (unsigned i = 0; i < count; ++i) {
+        if (emitter->constants.loop[i].integer == integer)
+            return;
+        if (emitter->constants.loop[i].moves < emitter->constants.loop[cheapest].moves)
+            cheapest = i;
+    }
+    if (count < limit)
+        cheapest = emitter->constants.count++;
+    else if (moves <= emitter->constants.loop[cheapest].moves)
+        return;
+    emitter->constants.loop[cheapest] = (LoopConstant){integer, 0, moves};
+}
+
+static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
+                                const unsigned char *addends)
+{
+    const types::Function *f = emitter->function;
+    int may_loop = 0;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        if (blocks[b].last_call)
+            return;
+        for (unsigned e = 0; e < blocks[b].count; ++e)
+            may_loop |= blocks[b].successors[e] <= b;
+    }
+    if (!may_loop)
+        return;
+    const types::Rule *seed = abi::target_rule(emitter->target, "const");
+    if (!seed)
+        return;
+    unsigned available[LOOP_CONSTANT_REGISTERS], limit = 0;
+    for (unsigned reg = 0; free_registers && limit < LOOP_CONSTANT_REGISTERS; ++reg, free_registers >>= 1)
+        if (free_registers & 1)
+            available[limit++] = reg;
+
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int repeats = -1;
+        for (unsigned i = f->block[b].first; i < f->block[b].end && repeats; ++i) {
+            const types::Operation *op = &f->op[i];
+            if (op->kind != types::BINARY)
+                continue;
+            const types::Value *inputs[3] = {&op->args[0], &op->args[1], nullptr};
+            if (addends && addends[i]) {
+                inputs[2] = &f->op[i + 1].args[addends[i] - 1];
+                ++i;
+            }
+            unsigned moves[3];
+            for (unsigned a = 0; a < 3; ++a)
+                moves[a] = inputs[a] ? loop_constant_cost(emitter, seed, inputs[a], a) : 0;
+            if (!(moves[0] || moves[1] || moves[2]))
+                continue;
+            if (!inputs[2]) {
+                int immediate;
+                const types::Rule *rule = binary_rule(emitter, op, &immediate);
+                if (!emitter->direct_operands(rule, 3) ||
+                    !emitter->fits_operands(rule, 31, 31, immediate ? op->args[1].integer : 31))
+                    continue;
+                if (immediate)
+                    moves[1] = 0;
+            }
+            if (repeats < 0)
+                repeats = block_repeats(blocks, b);
+            if (repeats)
+                for (unsigned a = 0; a < 3; ++a)
+                    if (moves[a])
+                        remember_loop_constant(emitter, limit, inputs[a]->integer, moves[a]);
+        }
+    }
+    for (unsigned i = 0; i < emitter->constants.count; ++i)
+        emitter->constants.loop[i].reg = available[i];
 }
 
 extern "C" int code_byval_indirect(const types::Target *t, types::Byval b)
@@ -1356,8 +1511,8 @@ impl Emitter {
         const types::Target *t = self->target;
         const types::Rule *rule = &t->rules[t->optimization.compare_flags - 1];
         unsigned a = t->scratch[0], b = t->scratch[1];
-        unsigned left = self->value_register(&op->args[0], a, 1);
-        unsigned right = self->value_register(&op->args[1], b, 1);
+        unsigned left = self->value_register(&op->args[0], a, OPERAND_ASSIGNED);
+        unsigned right = self->value_register(&op->args[1], b, OPERAND_ASSIGNED);
         if (!self->fits_operands(rule, left, right, 0)) {
             self->move_register(op->loc, a, left);
             self->move_register(op->loc, b, right);
@@ -1660,7 +1815,7 @@ impl Emitter {
                 addends = abi::host_resize(nullptr, f->operations * sizeof *addends);
                 abi::memset(addends, 0, f->operations * sizeof *addends);
             }
-            slots = allocate_registers(f, t, self->locations, &self->preserved, branches, addends);
+            slots = allocate_registers(self, branches, addends);
         }
 
         for (i = 0; i < f->operations; ++i) {
@@ -1737,6 +1892,11 @@ impl Emitter {
         }
         self->transfer_preserved(f->loc, 0);
         self->incoming_parameters();
+        /* Backedges to the first block must skip the constant initialization. */
+        for (i = 0; i < self->constants.count; ++i) {
+            const LoopConstant *constant = &self->constants.loop[i];
+            self->literal_wide(f->loc, constant->reg, (types::uint64_t)constant->integer);
+        }
 
         for (b = 0; b < f->blocks; ++b) {
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
@@ -1845,6 +2005,7 @@ impl Emitter {
             f->size = self->code->size - f->offset;
         }
         self->preserved = 0;
+        self->constants.count = 0;
         abi::host_resize(self->locations, 0);
         self->locations = nullptr;
         abi::host_resize(self->objects, 0);
@@ -2163,7 +2324,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
     int main_id = -1;
     e.code = code;
     e.target = target;
-    e.move_wide = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
+    e.constants.wide = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {

@@ -238,6 +238,7 @@ if find_macos_runner "$arch"; then
         sh tests/fallthrough.sh "$ccx"
         sh tests/wide_immediates.sh "$ccx"
         sh tests/multiply_add.sh "$ccx"
+        sh tests/loop_constants.sh "$ccx"
     fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)

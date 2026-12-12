@@ -1,0 +1,94 @@
+ir 1
+target aarch64-macos-lp64
+
+extern @clobber() -> void;
+
+func @wide_recurrence(%count: i64, %initial: i64) -> i64 {
+entry:
+  br head(%count, %initial)
+head(%left: i64, %value: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %mixed = xor.i64 %value, -7046029288634856825
+  %product = mul.wrap.i64 %mixed, -7046029288634856825
+  %next = add.wrap.i64 %product, 4886718345
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%remaining, %next)
+exit:
+  ret %value
+}
+
+func @entry_backedge(%state: ptr, %count: ptr) -> i64 {
+entry:
+  %value = load volatile i64 %state, align 8
+  %next = xor.i64 %value, -7046029288634856825
+  store volatile i64 %state, %next, align 8
+  %left = load volatile i64 %count, align 8
+  %remaining = sub.wrap.i64 %left, 1
+  store volatile i64 %count, %remaining, align 8
+  %done = cmp eq i64 %remaining, 0
+  cbr i32 %done, exit, entry
+exit:
+  ret %next
+}
+
+func @wide_with_call(%state: ptr, %count: ptr) -> i64 {
+entry:
+  br body
+body:
+  %value = load volatile i64 %state, align 8
+  %next = xor.i64 %value, -7046029288634856825
+  store volatile i64 %state, %next, align 8
+  call void @clobber()
+  %left = load volatile i64 %count, align 8
+  %remaining = sub.wrap.i64 %left, 1
+  store volatile i64 %count, %remaining, align 8
+  %done = cmp eq i64 %remaining, 0
+  cbr i32 %done, exit, body
+exit:
+  ret %next
+}
+
+func @backward_without_cycle(%initial: i64, %out: ptr, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, later, exit
+body:
+  %answer = xor.i64 %initial, -7046029288634856825
+  store volatile i64 %out, %answer, align 8
+  ret %answer
+later:
+  %value = load volatile i64 %out, align 8
+  %check = cmp eq i64 %value, %initial
+  cbr i32 %check, body, exit
+exit:
+  ret %initial
+}
+
+func @short_branch_retry(%state: ptr, %count: i64, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, near, far
+near:
+  store volatile i64 %state, -7046029288634856825, align 8
+  store volatile i64 %state, -7046029288634856824, align 8
+  store volatile i64 %state, -7046029288634856823, align 8
+  store volatile i64 %state, -7046029288634856822, align 8
+  %stored = load volatile i64 %state, align 8
+  ret %stored
+far:
+  %observed = load volatile i64 %state, align 8
+  store volatile i64 %state, %observed, align 8
+  br head(%count)
+head(%left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %current = load volatile i64 %state, align 8
+  %next = xor.i64 %current, -7046029288634856825
+  store volatile i64 %state, %next, align 8
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%remaining)
+exit:
+  %result = load volatile i64 %state, align 8
+  ret %result
+}
