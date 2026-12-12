@@ -44,26 +44,37 @@ class HostLoad:
                 for key in MEMORY_KEYS} | {"pressure": int(pressure)}
 
 
-def measurement(image, case, machine):
-    cpu_before = machine.cpu()
+def run_workload(image, case):
     start = perf_counter_ns()
     process = subprocess.Popen([image, *case], stdout=subprocess.PIPE)
     with process.stdout as output:
         raw_checksum = output.read()
     _, status, usage = os.wait4(process.pid, 0)
     wall = perf_counter_ns() - start
-    cpu_after = machine.cpu()
     process.returncode = os.waitstatus_to_exitcode(status)
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, process.args, raw_checksum)
-    ticks = [(after - before) & 0xffffffff for before, after in zip(cpu_before, cpu_after)]
     return {
         "checksum": int(raw_checksum),
         "cpu_ns": round((usage.ru_utime + usage.ru_stime) * 1e9),
         "wall_ns": wall,
         "max_rss": usage.ru_maxrss,
+    }
+
+
+def measurement(image, case, machine, repetitions):
+    cpu_before = machine.cpu()
+    runs = [run_workload(image, case) for _ in range(repetitions)]
+    cpu_after = machine.cpu()
+    ticks = [(after - before) & 0xffffffff for before, after in zip(cpu_before, cpu_after)]
+    return {
+        "checksum": runs[0]["checksum"],
+        "cpu_ns": round(sum(run["cpu_ns"] for run in runs) / repetitions),
+        "wall_ns": round(sum(run["wall_ns"] for run in runs) / repetitions),
+        "max_rss": max(run["max_rss"] for run in runs),
         "idle": ticks[CPU_IDLE] / sum(ticks) if sum(ticks) else None,
         "cpu_ticks": ticks,
+        "runs": runs,
     }
 
 
@@ -93,6 +104,7 @@ def benchmark(args):
         "images": {key: file_info(path) for key, path in paths.items()},
         "inputs": [file_info(path.resolve(strict=True)) for path in args.input],
         "limits": limits,
+        "repetitions": args.repetitions,
         "cases": [],
     }
     machine = HostLoad()
@@ -105,14 +117,14 @@ def benchmark(args):
         for number in range(args.runs + 1):
             order = labels if number % 2 == 0 else labels[::-1]
             first = machine.memory()
-            samples = {key: measurement(paths[key], (name, size), machine) for key in order}
+            samples = {key: measurement(paths[key], (name, size), machine, args.repetitions) for key in order}
             last = machine.memory()
             reasons = excluded(samples, first, last, limits)
             if number == 0:
                 reasons.append("warmup")
                 result["checksum"] = samples["before"]["checksum"]
             expected = result["checksum"]
-            if any(sample["checksum"] != expected for sample in samples.values()):
+            if any(run["checksum"] != expected for sample in samples.values() for run in sample["runs"]):
                 reasons.append("checksum mismatch")
             result["pairs"].append({
                 "order": order, "samples": samples, "excluded": reasons,
@@ -145,13 +157,14 @@ def main():
     parser.add_argument("--case", action="append", type=case_arg, required=True, metavar="NAME=SIZE")
     parser.add_argument("--input", action="append", type=Path, default=[], help="hash a build input or compiler")
     parser.add_argument("--runs", type=int, default=9, help="pairs per case after one warmup pair")
+    parser.add_argument("--repetitions", type=int, default=1, help="executions per side in each pair")
     parser.add_argument("--min-idle", type=float, default=.30)
     parser.add_argument("--max-idle-delta", type=float, default=.15)
     parser.add_argument("--max-swapins", type=int, default=128)
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("host pressure collection requires macOS")
-    if not (args.runs > 0 and 0 <= args.min_idle <= 1 and 0 <= args.max_idle_delta <= 1 and args.max_swapins >= 0):
+    if not (args.runs > 0 and args.repetitions > 0 and 0 <= args.min_idle <= 1 and 0 <= args.max_idle_delta <= 1 and args.max_swapins >= 0):
         parser.error("invalid pair count or pressure limit")
     try:
         benchmark(args)

@@ -129,7 +129,7 @@ python3 tools/benchmark_cycles.py --cpu apple-m1 --symbol benchmark_sum \
 
 本地工具验收用 `sh tests/benchmark_cycles.sh /path/to/llvm-mca`。
 
-对于已编译的两个基准程序，可以按固定参数交替运行。每个程序接收用例名和规模，输出一个整数校验值。报告记录输入与程序的 SHA-256、每对的顺序、CPU 时间、墙钟时间和拒绝原因。CPU 空闲率或内存压力不符合条件时整对剔除，原始数据仍写入报告。
+对于已编译的两个基准程序，可以按固定参数交替运行。每个程序接收用例名和规模，输出一个整数校验值。报告记录输入与程序的 SHA-256、每对的顺序、CPU 时间、墙钟时间和拒绝原因。CPU 空闲率或内存压力不符合条件时整对剔除，原始数据仍写入报告。对运行时间短的用例，可用 `--repetitions` 增加每侧执行次数。工具在整侧采集 CPU 计数，报告保留每次执行的数据并按单次执行给出平均耗时。
 
 ```sh
 python3 tools/benchmark_pair.py build/before build/after build/workload-pairs \
