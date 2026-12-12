@@ -1228,43 +1228,64 @@ typedef struct {
     types::ArgumentType narrow[types::MAX_ARGS];
     ArgumentPlacement arg[types::MAX_ARGS];
     unsigned copies[types::MAX_ARGS];
-    unsigned space, return_copy;
+    unsigned space, return_copy, callee;
 } CallLayout;
 
+typedef struct {
+    CallLayout *direct;
+    unsigned char ready[types::MAX_FUNCS];
+} CallLayouts;
+
 impl Emitter {
-    CallLayout call_layout(const types::Operation *op, const types::Module *m)
+    void place_call(CallLayout *layout, const types::Operation *op, const types::Function *f)
     {
-        CallLayout layout = {0};
-        const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : nullptr;
         unsigned a, reg = code_byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
         if (reg && !self->target->registers.argc)
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
-        if (self->target->win64)
-            layout.space = WIN64_SHADOW_SIZE;
+        layout->space = self->target->win64 ? WIN64_SHADOW_SIZE : 0;
         for (a = 0; a < op->argc; ++a) {
-            layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
-            layout.type[a] = f ? f->def[a].type : op->arg_types[a];
-            layout.narrow[a] = f ? f->def[a].narrow : op->arg_narrow[a];
-            layout.arg[a] = argument_place(self->target, layout.byval[a], layout.type[a], layout.narrow[a],
-                                           &reg, &layout.space);
+            layout->byval[a] = f ? f->def[a].byval : op->arg_byval[a];
+            layout->type[a] = f ? f->def[a].type : op->arg_types[a];
+            layout->narrow[a] = f ? f->def[a].narrow : op->arg_narrow[a];
+            layout->arg[a] = argument_place(self->target, layout->byval[a], layout->type[a], layout->narrow[a],
+                                            &reg, &layout->space);
         }
-        layout.space = align_up(layout.space, 8);
+        layout->space = align_up(layout->space, 8);
         for (a = 0; a < op->argc; ++a) {
-            types::Byval b = layout.byval[a];
+            types::Byval b = layout->byval[a];
             if (!b.size)
                 continue;
-            if (layout.arg[a].stack_copy) {
-                layout.copies[a] = layout.arg[a].stack;
+            if (layout->arg[a].stack_copy) {
+                layout->copies[a] = layout->arg[a].stack;
             } else {
-                if (self->target->win64 && layout.arg[a].indirect)
-                    layout.space = align_up(layout.space, 16);
-                layout.copies[a] = layout.space;
-                layout.space += align_up(b.size, 8);
+                if (self->target->win64 && layout->arg[a].indirect)
+                    layout->space = align_up(layout->space, 16);
+                layout->copies[a] = layout->space;
+                layout->space += align_up(b.size, 8);
             }
         }
         if (op->return_layout.size && !code_byval_indirect(self->target, op->return_layout)) {
-            layout.return_copy = layout.space;
-            layout.space += align_up(op->return_layout.size, 8);
+            layout->return_copy = layout->space;
+            layout->space += align_up(op->return_layout.size, 8);
+        }
+    }
+
+    const CallLayout *call_layout(CallLayouts *layouts, const types::Operation *op,
+                                   const types::Module *m, CallLayout *indirect)
+    {
+        if (op->kind == types::ICALL) {
+            self->place_call(indirect, op, nullptr);
+            return indirect;
+        }
+        unsigned id = (unsigned)abi::ir_function(m, op->name);
+        if (!layouts->direct)
+            layouts->direct = abi::host_resize(nullptr, m->count * sizeof *layouts->direct);
+        CallLayout *layout = &layouts->direct[id];
+        /* Validation matches each direct call to this signature. */
+        if (!layouts->ready[id]) {
+            self->place_call(layout, op, &m->functions[id]);
+            layout->callee = id;
+            layouts->ready[id] = 1;
         }
         return layout;
     }
@@ -1399,20 +1420,19 @@ impl Emitter {
         }
     }
 
-    void call(const types::Operation *op, const types::Module *module)
+    void call(const types::Operation *op, const CallLayout *layout)
     {
         const types::Target *target = self->target;
-        CallLayout layout = self->call_layout(op, module);
         int indirect = code_byval_indirect(target, op->return_layout);
         unsigned a, first_reg = 0;
         if (indirect)
             self->read_value(&op->destination, indirect_result_register(target, op->loc, &first_reg));
         for (a = 0; a < op->argc; ++a) {
-            types::Byval b = layout.byval[a];
-            ArgumentPlacement place = layout.arg[a];
+            types::Byval b = layout->byval[a];
+            ArgumentPlacement place = layout->arg[a];
             unsigned i;
             if (b.size) {
-                self->copy_argument(&op->args[a], b, layout.copies[a]);
+                self->copy_argument(&op->args[a], b, layout->copies[a]);
                 if (place.stack_copy)
                     continue;
             }
@@ -1421,28 +1441,28 @@ impl Emitter {
                 if (!b.size) {
                     self->read_value(&op->args[a], reg);
                     if (target->packed_arguments && i < place.registers)
-                        self->narrow_argument(op->loc, reg, layout.narrow[a]);
+                        self->narrow_argument(op->loc, reg, layout->narrow[a]);
                 } else if (place.indirect)
-                    self->stack_address(op->loc, reg, layout.copies[a]);
+                    self->stack_address(op->loc, reg, layout->copies[a]);
                 else
-                    self->stack_load(op->loc, reg, layout.copies[a] + i * 8);
+                    self->stack_load(op->loc, reg, layout->copies[a] + i * 8);
                 if (i >= place.registers)
                     self->spill_argument(op->loc, reg, place.stack + (i - place.registers) * 8,
-                                         layout.type[a], layout.narrow[a]);
+                                         layout->type[a], layout->narrow[a]);
             }
         }
         if (op->kind == types::ICALL) {
             self->read_value(&op->callee, target->scratch[0]);
             self->emit("call.indirect", op->loc, target->scratch[0], 0);
         } else {
-            self->forward(op->loc, (unsigned)abi::ir_function(module, op->name), types::FIX_CALL);
+            self->forward(op->loc, layout->callee, types::FIX_CALL);
         }
         if (op->return_layout.size) {
             if (!indirect) {
                 unsigned i;
                 for (i = 0; i < align_up(op->return_layout.size, 8) / 8; ++i)
-                    self->stack_store(op->loc, result_register(target, op->loc, i), layout.return_copy + i * 8, 0);
-                self->stack_address(op->loc, target->scratch[0], layout.return_copy);
+                    self->stack_store(op->loc, result_register(target, op->loc, i), layout->return_copy + i * 8, 0);
+                self->stack_address(op->loc, target->scratch[0], layout->return_copy);
                 self->read_value(&op->destination, target->scratch[1]);
                 self->copy_memory(op->loc, op->return_layout);
             }
@@ -1874,7 +1894,7 @@ impl Emitter {
         self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
     }
 
-    int generate(const types::Module *m, ConditionalJump *jumps)
+    int generate(const types::Module *m, ConditionalJump *jumps, CallLayouts *layouts)
     {
         const types::Target *t = self->target;
         types::Function *f = self->function;
@@ -1883,6 +1903,7 @@ impl Emitter {
         unsigned jump_count = 0;
         CompareBranch *branches = nullptr;
         BinaryFusion *fusions = nullptr;
+        CallLayout indirect;
         f->offset = self->code->size;
         if (m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
             VectorSum sum;
@@ -1908,7 +1929,7 @@ impl Emitter {
             unsigned size = 0;
             if (call_operation(op) && !coverage_marker(m, op)) {
                 self->save_link = !t->stack_return;
-                size = self->call_layout(op, m).space;
+                size = self->call_layout(layouts, op, m, &indirect)->space;
             } else if (!self->locations && (op->kind == types::BR || op->kind == types::CBR)) {
                 size = op->edges[0].argc * 8;
                 if (op->edges[1].argc * 8 > size)
@@ -2010,7 +2031,7 @@ impl Emitter {
                     if (coverage_marker(m, op))
                         self->count_coverage(op, m->coverage_storage - 1);
                     else
-                        self->call(op, m);
+                        self->call(op, self->call_layout(layouts, op, m, &indirect));
                     break;
                 case types::RET:
                     self->return_value(op);
@@ -2405,6 +2426,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
 {
     Emitter e = {0};
     ConditionalJump jumps[types::MAX_BLOCKS];
+    CallLayouts layouts = {0};
     unsigned i;
     int main_id = -1;
     e.code = code;
@@ -2425,15 +2447,16 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
         e.reserve = e.frame = e.save_link = 0;
         types::size_t offset = code->size;
         unsigned first_fix = code->fix_count;
-        if (!e.generate(m, m->optimization == types::OPT_BASIC ? jumps : nullptr)) {
+        if (!e.generate(m, m->optimization == types::OPT_BASIC ? jumps : nullptr, &layouts)) {
             /* An out-of-range direct edge requires the local conditional and
                ordinary jump. Discard this function's tentative bytes and fixups. */
             code->size = offset;
             code->fix_count = first_fix;
             e.reserve = e.frame = e.save_link = 0;
-            e.generate(m, nullptr);
+            e.generate(m, nullptr, &layouts);
         }
     }
+    abi::host_resize(layouts.direct, 0);
     if (executable)
         abi::code_bind_main(code, target, &m->functions[main_id]);
     for (i = 0; i < m->global_count; ++i) {

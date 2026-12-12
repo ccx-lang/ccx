@@ -177,3 +177,54 @@ SOURCE
 grep -q '^reused 0$' "$tmp/reduced.stats"
 "$tmp/normal"
 "$tmp/reduced-cache"
+
+# The first two objects each define their own first callee, with different ABI layouts.
+cat > "$tmp/layout_left.ccx" <<'SOURCE'
+module test.layout_left;
+static int distance(int value, int limit)
+{
+    if (value < limit)
+        return value + limit;
+    return value - limit;
+}
+export int first(int value) { return distance(value, 5); }
+export int second(int value) { return distance(value, 13); }
+SOURCE
+cat > "$tmp/layout_right.ccx" <<'SOURCE'
+module test.layout_right;
+struct Triple { int first; int second; int third; };
+static struct Triple adjust(int a, int b, int c, int d, int e, int f, int g, int h,
+                            signed char delta, struct Triple value)
+{
+    if (a + b + c + d + e + f + g + h != 36)
+        return (struct Triple){0, 0, 0};
+    value.first += a + h + delta;
+    return value;
+}
+export int adjusted(int value)
+{
+    struct Triple original = {value, 41, -6};
+    struct Triple result = adjust(1, 2, 3, 4, 5, 6, 7, 8, -7, original);
+    return original.first == value && result.second == 41 && result.third == -6 ? result.first : -1;
+}
+SOURCE
+cat > "$tmp/layout_entry.ccx" <<'SOURCE'
+module test.layout_entry;
+import test.layout_left as left;
+import test.layout_right as right;
+int main(void)
+{
+    return left::first(10) == 5 && left::second(10) == 23 && right::adjusted(40) == 42 ? 0 : 1;
+}
+SOURCE
+cat > "$tmp/layout.build" <<SOURCE
+target targets/$target.target
+module test.layout_left $tmp/layout_left.ccx
+module test.layout_right $tmp/layout_right.ccx
+module test.layout_entry $tmp/layout_entry.ccx
+entry test.layout_entry
+SOURCE
+for opt in O0 O1; do
+    "$ccx" build "$tmp/layout.build" "-$opt" -o "$tmp/layout"
+    "$tmp/layout"
+done
