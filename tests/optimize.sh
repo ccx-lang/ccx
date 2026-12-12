@@ -85,9 +85,17 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     if grep -Eq ' alloc | store | load ptr | load i32 ' "$tmp/sum.ir"; then exit 1; fi
     test "$(grep -c ' = load i64 ' "$tmp/sum.ir")" -eq 1
 
+    sed "s/^target .*/target $target/" tests/ir/loop_normalization.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loops.ir"
+    test "$(grep -c '^ccx\.preheader\.1' "$tmp/loops.ir")" -eq 2
+    "$ccx" --emit=ir -O1 "$tmp/loops.ir" -o "$tmp/loops_again.ir"
+    cmp "$tmp/loops.ir" "$tmp/loops_again.ir"
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/loop_normalization.ccx -o "$tmp/loops_module.ir"
+    grep -q '^ccx\.preheader\.1' "$tmp/loops_module.ir"
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
-                   tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir; do
+                   tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir tests/ir/loop_normalization.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -95,7 +103,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
         done
     done
     for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx \
-                   tests/language/aggregate_scalarization.ccx; do
+                   tests/language/aggregate_scalarization.ccx tests/language/loop_normalization.ccx; do
         for opt in -O0 -O1; do
             "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
             run_target "$target" "$tmp/test"

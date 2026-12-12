@@ -1305,20 +1305,196 @@ void keeps_escaping_parameters_and_forwarding_cycles(void)
              "first(%x: i32):\n  br second(%x)\n"
              "second(%y: i32):\n  br first(%y)\n}\n"
              "extern @again() -> i32;\n"
-             "func @entry_loop() -> i32 {\n"
-             "entry:\n  br body\n"
-             "body:\n  %more = call i32 @again()\n  cbr i32 %more, entry, done\n"
-             "done:\n  ret %more\n}\n");
+             "func @entry_loop(%a: i32, %b: i32) -> i32 {\n"
+             "entry:\n  br relay(%b, %a)\n"
+             "relay(%x: i32, %y: i32):\n  br body(%y, %x)\n"
+             "body(%p: i32, %q: i32):\n  %more = call i32 @again()\n  cbr i32 %more, entry, done\n"
+             "done:\n  %sum = add.wrap.i32 %p, %q\n  ret %sum\n}\n");
     f = function("keep");
-    assert(f->blocks == 5);
+    assert(f->blocks == 6);
     assert(!abi::strcmp(last(f, "entry")->edges[0].label, "keep"));
-    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "first"));
+    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "ccx.preheader.1"));
+    literal(&last(f, "entry")->edges[1].args[0], 1);
+    parameter(f, "ccx.preheader.1", 0, "ccx.loop.arg.0", types::I32);
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "first"));
+    named(&last(f, "ccx.preheader.1")->edges[0].args[0], "ccx.loop.arg.0");
     named(&last(f, "done")->args[0], "value");
     named(&last(f, "first")->edges[0].args[0], "x");
     named(&last(f, "second")->edges[0].args[0], "y");
     f = function("entry_loop");
     assert(f->blocks == 3);
-    assert(!abi::strcmp(last(f, "body")->edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "body"));
+    assert(!abi::strcmp(last(f, "body")->edges[0].label, "body"));
+    named(&last(f, "entry")->edges[0].args[0], "a");
+    named(&last(f, "entry")->edges[0].args[1], "b");
+    named(&last(f, "body")->edges[0].args[0], "a");
+    named(&last(f, "body")->edges[0].args[1], "b");
+    run_passes();
+    assert(f->blocks == 3 && !abi::strcmp(last(f, "body")->edges[0].label, "body"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void normalizes_nested_loops_and_preserves_edge_arguments(void)
+{
+    types::Function *f;
+    const types::Operation *term;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @nested(%ccx.loop.arg.0: i64, %enter: i32, %again: i32) -> i64 {\n"
+             "ccx.preheader.1:\n  cbr i32 %enter, outer(5, 1), outer(9, 2)\n"
+             "outer(%total: i64, %step: i64):\n  cbr i32 %enter, inner(%total), done\n"
+             "inner(%index: i64):\n  %next = add.wrap.i64 %index, %ccx.loop.arg.0\n"
+             "  cbr i32 %again, inner(%next), latch\n"
+             "latch:\n  %sum = add.wrap.i64 %next, %total\n"
+             "  cbr i32 %again, outer(%sum, %step), done\n"
+             "done:\n  ret %total\n}\n");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        f = function("nested");
+        assert(f->blocks == 7);
+        term = last(f, "ccx.preheader.1");
+        assert(term->kind == types::CBR && term->edges[0].argc == 2 && term->edges[1].argc == 2);
+        assert(!abi::strcmp(term->edges[0].label, "ccx.preheader.2"));
+        assert(!abi::strcmp(term->edges[1].label, "ccx.preheader.2"));
+        literal(&term->edges[0].args[0], 5);
+        literal(&term->edges[1].args[0], 9);
+        literal(&term->edges[0].args[1], 1);
+        literal(&term->edges[1].args[1], 2);
+        parameter(f, "ccx.preheader.2", 0, "ccx.loop.arg.1", types::I64);
+        parameter(f, "ccx.preheader.2", 1, "ccx.loop.arg.2", types::I64);
+        parameter(f, "ccx.preheader.3", 0, "ccx.loop.arg.3", types::I64);
+        term = last(f, "ccx.preheader.2");
+        assert(term->kind == types::BR && term->edges[0].argc == 2);
+        assert(!abi::strcmp(term->edges[0].label, "outer"));
+        named(&term->edges[0].args[0], "ccx.loop.arg.1");
+        named(&term->edges[0].args[1], "ccx.loop.arg.2");
+        term = last(f, "ccx.preheader.3");
+        assert(term->kind == types::BR && term->edges[0].argc == 1);
+        assert(!abi::strcmp(term->edges[0].label, "inner"));
+        named(&term->edges[0].args[0], "ccx.loop.arg.3");
+        assert(!abi::strcmp(last(f, "outer")->edges[0].label, "ccx.preheader.3"));
+        named(&last(f, "outer")->edges[0].args[0], "total");
+        assert(!abi::strcmp(last(f, "inner")->edges[0].label, "inner"));
+        named(&last(f, "inner")->edges[0].args[0], "next");
+        assert(!abi::strcmp(last(f, "latch")->edges[0].label, "outer"));
+        named(&last(f, "latch")->edges[0].args[0], "sum");
+        run_passes();
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void normalizes_implicit_entries_and_natural_loops_in_irreducible_regions(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @again() -> i32;\n"
+             "func @entry_loop() -> i32 {\n"
+             "entry:\n  %more = call i32 @again()\n"
+             "  cbr i32 %more, entry, done\ndone:\n  ret %more\n}\n"
+             "func @forever() -> void {\nentry:\n  br relay\nrelay:\n  br entry\n}\n"
+             "func @mixed(%flag: i32, %again: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %flag, a, b\n"
+             "a:\n  cbr i32 %again, b, inner\n"
+             "b:\n  cbr i32 %flag, inner, a\n"
+             "inner:\n  cbr i32 %again, latch, exit\n"
+             "latch:\n  cbr i32 %flag, inner, exit\n"
+             "exit:\n  ret 0\n}\n");
+    f = function("entry_loop");
+    assert(f->blocks == 3 && !abi::strcmp(f->block[0].name, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "entry"));
+    f = function("forever");
+    assert(f->blocks == 2);
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "entry"));
+    f = function("mixed");
+    assert(f->blocks == 7);
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "a"));
+    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "b"));
+    assert(!abi::strcmp(last(f, "a")->edges[1].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "b")->edges[0].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "inner"));
+    assert(!abi::strcmp(last(f, "latch")->edges[0].label, "inner"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void respects_the_loop_block_limit(void)
+{
+    types::Function *f;
+    unsigned extra;
+    start_text();
+    put("extern @effect() -> void;\n");
+    for (extra = 0; extra < 2; ++extra) {
+        unsigned n = types::MAX_BLOCKS - 4 + extra;
+        put("func @limit");
+        put_number(extra);
+        put("(%enter: i32, %again: i32) -> i32 {\n"
+            "entry:\n  cbr i32 %enter, head, b0\n"
+            "head:\n  cbr i32 %again, head, done\n"
+            "done:\n  ret %again\n");
+        for (unsigned i = 0; i < n; ++i) {
+            put("b");
+            put_number(i);
+            put(":\n  call void @effect()\n  br ");
+            if (i + 1 == n) {
+                put("head\n");
+            } else {
+                put("b");
+                put_number(i + 1);
+                put("\n");
+            }
+        }
+        put("}\n");
+    }
+    optimize(text);
+    f = function("limit0");
+    assert(f->blocks == types::MAX_BLOCKS);
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "ccx.preheader.1"));
+    f = function("limit1");
+    assert(f->blocks == types::MAX_BLOCKS);
+    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "head"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_space_for_preheaders_and_their_parameters(void)
+{
+    load_target();
+    for (unsigned value_calls = 0; value_calls < 2; ++value_calls) {
+        unsigned limit = value_calls ? types::MAX_VALUES : types::MAX_IR_OPS;
+        unsigned required = value_calls ? 9 : 7;
+        for (unsigned space = 0; space < 2; ++space) {
+            types::Function *f;
+            start_text();
+            put("extern @effect() -> void;\nextern @value() -> i32;\n"
+                "func @limit(%flag: i32, %again: i32, %initial: i32, %alternative: i32, %step: i32) -> i32 {\n"
+                "entry:\n");
+            for (unsigned i = 0; i < limit - required - space; ++i) {
+                if (value_calls) {
+                    put("  %value");
+                    put_number(i);
+                    put(" = call i32 @value()\n");
+                } else {
+                    put("  call void @effect()\n");
+                }
+            }
+            put("  cbr i32 %flag, first(%initial), first(%alternative)\n"
+                "first(%a: i32):\n  %next_a = add.wrap.i32 %a, %step\n"
+                "  cbr i32 %again, first(%next_a), between\n"
+                "between:\n  cbr i32 %flag, second(%a), done\n"
+                "second(%b: i32):\n  %next_b = add.wrap.i32 %b, %step\n"
+                "  cbr i32 %again, second(%next_b), done\n"
+                "done:\n  ret %a\n}\n");
+            parse(text);
+            run_passes();
+            f = function("limit");
+            assert(f->blocks == 5 + space);
+            assert((value_calls ? f->definitions : f->operations) == limit);
+            assert(!abi::strcmp(last(f, "entry")->edges[0].label, space ? "ccx.preheader.1" : "first"));
+            assert(!abi::strcmp(last(f, "between")->edges[0].label, "second"));
+        }
+    }
 }
 
 #test
