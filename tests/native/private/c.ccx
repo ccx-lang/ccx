@@ -98,6 +98,7 @@ void classifies_null_pointer_constants(void)
     source::Location loc = {"nullptr.ccx", 1, 1};
     Frontend *frontend = abi::host_resize(0, sizeof *frontend);
     frontend->type_count = 0;
+    abi::memset(frontend->type_index, 0, sizeof frontend->type_index);
     CType int_type = scalar(frontend, C_INT);
     Expr zero = rvalue(int_type, integer(loc, 0));
     Expr literal = rvalue(scalar(frontend, C_NULLPTR), integer(loc, 0));
@@ -114,4 +115,36 @@ void classifies_null_pointer_constants(void)
     zero.lvalue = LVALUE;
     assert(!null_constant(frontend, zero));
     abi::host_resize(frontend, 0);
+}
+
+#test[exit=1, stderr="type-limit.ccx:1:1: too many C types"]
+#mutate[intern_extent, return]
+void interns_types_with_collisions_and_at_capacity(void)
+{
+    Frontend *frontend = abi::host_resize(nullptr, sizeof *frontend);
+    types::Parser parser = {0};
+    parser.loc = (source::Location){"type-limit.ccx", 1, 1};
+    frontend->p = &parser;
+    frontend->type_count = 0;
+    abi::memset(frontend->type_index, 0, sizeof frontend->type_index);
+
+    CType element = scalar(frontend, C_INT);
+    /* These extents for element zero collide in the last bucket. */
+    CType first = intern_extent(frontend, C_ARRAY, element, 1529, 0);
+    CType second = intern_extent(frontend, C_ARRAY, element, 4268, 0);
+    assert(element == 0 && first == 1 && second == 2);
+    assert(intern_extent(frontend, C_ARRAY, element, 1529, QUAL_CONST) == 3);
+    assert(intern_extent(frontend, C_ARRAY, element, 1529, QUAL_VOLATILE) == 4);
+    CType other = scalar(frontend, C_UINT);
+    assert(intern_extent(frontend, C_ARRAY, other, 1529, 0) == 6);
+    assert(pointer(frontend, element) == 7);
+    for (unsigned n = 8; n < C_TYPES; ++n)
+        assert(intern_extent(frontend, C_ARRAY, element, n + 5000, 0) == n);
+
+    assert(intern_extent(frontend, C_ARRAY, element, 4268, 0) == second);
+    assert(intern_extent(frontend, C_ARRAY, element, 1529, 0) == first);
+    assert(scalar(frontend, C_INT) == element);
+    assert(intern_extent(frontend, C_ARRAY, element, C_TYPES + 4999, 0) == C_TYPES - 1);
+    assert(frontend->type_count == C_TYPES);
+    (void)intern_extent(frontend, C_ARRAY, element, C_TYPES + 5000, 0);
 }

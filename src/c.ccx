@@ -5,6 +5,7 @@ import ccx.types as types;
 import ccx.abi as abi;
 
 enum { C_TYPES = 1536, C_RECORDS = 192, C_MEMBERS = 64, C_LOCALS = 512 };
+enum { C_TYPE_BUCKETS = 4096 };
 /* Parser recursion depth for one full expression and for nested statements. */
 enum { NESTING_LIMIT = 256 };
 typedef enum {
@@ -169,6 +170,7 @@ typedef struct Frontend {
     ForeignName *foreign;
     unsigned export_count, foreign_count;
     CTypeInfo types[C_TYPES];
+    types::uint16_t type_index[C_TYPE_BUCKETS];
     unsigned type_count, record_count;
     Record records[C_RECORDS];
     char enums[C_RECORDS][types::NAME_SIZE];
@@ -439,16 +441,24 @@ static int managed_kind(CKind kind)
 
 static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned extent, int qualified)
 {
-    unsigned i;
-    for (i = 0; i < c->type_count; ++i) {
-        CTypeInfo t = c->types[i];
-        if (t.kind == kind && t.ref == ref && t.extent == extent && t.qualified == qualified)
-            return i;
+    unsigned hash = ((unsigned)kind ^ ((unsigned)qualified << 8)) * 16777619U;
+    hash = (hash ^ ref) * 16777619U;
+    hash = (hash ^ extent) * 16777619U;
+    unsigned bucket = (hash ^ (hash >> 16)) & (C_TYPE_BUCKETS - 1);
+    unsigned index;
+    /* Zero marks an empty bucket. The type ID is its original insertion order. */
+    while ((index = c->type_index[bucket])) {
+        const CTypeInfo *t = &c->types[index - 1];
+        if (t->kind == kind && t->ref == ref && t->extent == extent && t->qualified == qualified)
+            return index - 1;
+        bucket = (bucket + 1) & (C_TYPE_BUCKETS - 1);
     }
-    if (i == C_TYPES)
+    index = c->type_count;
+    if (index == C_TYPES)
         abi::fail(c->p->loc, "too many C types", nullptr);
-    c->types[c->type_count++] = (CTypeInfo){kind, ref, extent, qualified};
-    return i;
+    c->types[index] = (CTypeInfo){kind, ref, extent, qualified};
+    c->type_index[bucket] = (types::uint16_t)++c->type_count;
+    return index;
 }
 
 static CType intern(Frontend *c, CKind kind, unsigned ref, int qualified)
