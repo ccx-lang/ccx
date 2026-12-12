@@ -1,0 +1,98 @@
+ir 1
+target wasm32-none
+global @seen bss 4, 4;
+
+func @chain(%x: i32, %salt: i64) -> i64 {
+entry:
+  %extended = zext i64 %x
+  %product = mul.wrap.i64 %extended, 5
+  %answer = sub.wrap.i64 %product, %salt
+  ret %answer
+}
+
+func @mixed(%n: i32, %wide: i64, %salt: i32) -> i64 {
+entry:
+  %slot = alloc 8, 8
+  store volatile i64 %slot, %wide, align 8
+  %loaded = load volatile i64 %slot, align 8
+  br loop(%loaded, 4294967303, %n, %salt, %slot)
+loop(%left: i64, %right: i64, %remaining: i32, %scale: i32, %address: ptr):
+  %more = cmp ne i32 %remaining, 0
+  cbr i32 %more, step, finish(%left, %scale, %address)
+step:
+  %next = sub.wrap.i32 %remaining, 1
+  br loop(%right, %left, %next, %scale, %address)
+finish(%swapped: i64, %final_scale: i32, %keep: ptr):
+  %original = load volatile i64 %keep, align 8
+  %bits = xor.i64 %original, %swapped
+  %extended = zext i64 %final_scale
+  %answer = add.wrap.i64 %bits, %extended
+  ret %answer
+}
+
+func @values(%x: i32, %y: i32) -> i32 {
+entry:
+  %address = addr @seen
+  %duplicate = add.wrap.i32 %x, 3
+  %first = sub.wrap.i32 %duplicate, %y
+  store volatile i32 %address, %duplicate, align 4
+  %right = mul.wrap.i32 %y, 17
+  %answer = sub.wrap.i32 %first, %right
+  ret %answer
+}
+
+func @earlier(%x: i32) -> i32 {
+entry:
+  br compute
+use:
+  %answer = add.wrap.i32 %base, 5
+  ret %answer
+compute:
+  %base = mul.wrap.i32 %x, 3
+  %positive = cmp ne i32 %base, 0
+  cbr i32 %positive, use, zero
+zero:
+  ret 0
+}
+
+func @ordered(%divisor: i32) -> i32 {
+entry:
+  %where = addr @seen
+  store volatile i32 %where, 13, align 4
+  %division = div.u.i32 84, %divisor
+  %answer = add.wrap.i32 %division, 5
+  store volatile i32 %where, %answer, align 4
+  ret %answer
+}
+
+func @observed() -> i32 {
+entry:
+  %where = addr @seen
+  %current = load volatile i32 %where, align 4
+  ret %current
+}
+
+func @framed(%x: i32) -> i32 {
+entry:
+  %only = alloc 4, 4
+  store volatile i32 %only, %x, align 4
+  ret %x
+}
+
+func @recurrence(%rounds: i32, %seed: i32) -> i32 {
+entry:
+  br head(%rounds, %seed)
+head(%remaining: i32, %state: i32):
+  %more = cmp ne i32 %remaining, 0
+  cbr i32 %more, step, finish(%state)
+step:
+  %mixed = xor.i32 %state, %remaining
+  %product = mul.wrap.i32 %mixed, 33
+  %shifted = shr.u.i32 %product, 17
+  %salted = xor.i32 %shifted, -1640531527
+  %updated = add.wrap.i32 %salted, %state
+  %next = sub.wrap.i32 %remaining, 1
+  br head(%next, %updated)
+finish(%result: i32):
+  ret %result
+}

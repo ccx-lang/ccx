@@ -90,6 +90,46 @@ EOF
 } > "$tmp/dispatch.ir"
 "$ccx" --emit=exe --wasm-export=dispatch=dispatch --wasm-export=repeat=repeat \
     --wasm-export=iterations=iterations "$tmp/dispatch.ir" -o "$output/dispatch.wasm"
+{
+    cat tests/wasm/stack_operands.ir
+    awk 'BEGIN {
+        print "func @wide_locals(%arg: i32) -> i32 {\nentry:"
+        for (i = 0; i < 130; ++i)
+            printf "  %%val%d = add.wrap.i32 %%arg, %d\n", i, i
+        print "  %sum1 = add.wrap.i32 %val0, %val1"
+        for (i = 2; i < 130; ++i)
+            printf "  %%sum%d = add.wrap.i32 %%sum%d, %%val%d\n", i, i - 1, i
+        print "  ret %sum129\n}"
+    }'
+} > "$tmp/stack_operands.ir"
+for opt in 0 1; do
+    "$ccx" -O"$opt" --emit=exe --wasm-export=chain=chain --wasm-export=mixed=mixed \
+        --wasm-export=values=values --wasm-export=earlier=earlier --wasm-export=ordered=ordered \
+        --wasm-export=observed=observed --wasm-export=framed=framed --wasm-export=recurrence=recurrence \
+        --wasm-export=wide_locals=wide_locals \
+        "$tmp/stack_operands.ir" -o "$output/stack-operands-$opt.wasm"
+done
+{
+    cat <<'EOF'
+ir 1
+target wasm32-none
+func @full_locals(%address: ptr, %seed: i64, %other: ptr) -> i64 {
+entry:
+  %slot = alloc 8, 8
+  store volatile i64 %slot, %seed, align 8
+  br head(%seed)
+head(%unused_seed: i64):
+EOF
+    awk 'BEGIN { for (i = 0; i < 4090; ++i) printf "  %%v%d = load volatile i64 %%address, align 8\n", i }'
+    cat <<'EOF'
+  %v4090 = load volatile i64 %other, align 8
+  store volatile i64 %address, %v4089, align 8
+  ret %v4090
+}
+EOF
+} > "$tmp/full_locals.ir"
+"$ccx" --emit=exe --wasm-export=run=full_locals --wasm-export=memory=@memory \
+    "$tmp/full_locals.ir" -o "$output/full-locals.wasm"
 "$ccx" build tests/wasm/module.build --stats="$tmp/module.stats" -o "$output/module.wasm"
 sed -n 's/^pass \(.*\) [0-9][0-9]*$/\1/p' "$tmp/module.stats" > "$tmp/module.passes"
 cat > "$tmp/wasm-passes" <<'EOF'
@@ -345,7 +385,7 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow dispatch module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow dispatch stack-operands-0 stack-operands-1 full-locals module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;

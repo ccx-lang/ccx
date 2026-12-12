@@ -80,6 +80,47 @@ assert.equal(dispatch.iterations(), 0);
 assert.throws(() => dispatch.repeat(), WebAssembly.RuntimeError);
 assert.equal(dispatch.iterations(), 5);
 
+for (const name of ["stack-operands-0", "stack-operands-1"]) {
+    const ops = exportsOf(name, ["chain", "mixed", "values", "earlier", "ordered", "observed", "framed", "recurrence", "wide_locals"],
+        [1, 3, 5, 6, 7, 10]);
+    const bytes = fs.readFileSync(`${directory}/${name}.wasm`);
+    // chain: no declared locals, two parameter reads, and the result left on the operand stack.
+    assert(bytes.includes(Buffer.from([0x00, 0x20, 0x00, 0xad, 0x42, 0x05, 0x7e, 0x20, 0x01, 0x7d, 0x0f, 0x0b])));
+    assert.equal(ops.chain(-1, 9n), 21474836466n);
+    const wide = 0x200000005n;
+    for (let i = 0; i < 4100; ++i) {
+        const swapped = (i & 1) ? 0x100000007n : wide;
+        assert.equal(ops.mixed(i & 1, wide, 129), (wide ^ swapped) + 129n);
+    }
+    assert.equal(ops.values(100, 4), 31);
+    assert.equal(ops.observed(), 103);
+    assert.equal(ops.earlier(0), 0);
+    assert.equal(ops.earlier(12), 41);
+    assert.throws(() => ops.ordered(0), WebAssembly.RuntimeError);
+    assert.equal(ops.observed(), 13);
+    assert.equal(ops.ordered(3), 33);
+    assert.equal(ops.observed(), 33);
+    assert.equal(ops.framed(29), 29);
+    assert.equal(ops.recurrence(0, 0x521), 0x521);
+    assert.equal(ops.recurrence(1, 0x521), -1640530214);
+    assert.equal(ops.wide_locals(19), 10855);
+    if (name === "stack-operands-0") {
+        assert(bytes.includes(Buffer.from([0x01, 0x82, 0x01, 0x7f]))); // 130 declared i32 locals.
+        assert(bytes.includes(Buffer.from([0x20, 0x82, 0x01])));       // local.get 130.
+    }
+}
+
+const full = exportsOf("full-locals", ["run", "memory"], [1, 3, 5, 6, 7, 10]);
+const fullBytes = fs.readFileSync(`${directory}/full-locals.wasm`);
+assert(fullBytes.includes(Buffer.from([0x20, 0x80, 0x20]))); // local.get 4096.
+assert(fullBytes.includes(Buffer.from([0x20, 0x81, 0x20]))); // local.get 4097.
+const high = 0x71234567abcdef01n;
+const fullMemory = new DataView(full.memory.buffer);
+fullMemory.setBigUint64(16, high, true);
+fullMemory.setBigUint64(24, high + 1n, true);
+assert.equal(full.run(16, 42n, 24), high + 1n);
+assert.equal(fullMemory.getBigUint64(16, true), high);
+
 const moduleExports = exportsOf("module", ["answer", "alias"]);
 assert.equal(moduleExports.answer(41), 42);
 assert.equal(moduleExports.alias(-1), 0);
