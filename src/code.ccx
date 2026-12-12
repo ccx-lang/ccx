@@ -474,12 +474,12 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
 }
 
 /* A contiguous interval can include blocks where a parameter's old value is
-   dead. Check the call's remaining instructions and the live-in sets to
+   dead. Check the defining block's remaining instructions and the live-in sets to
    distinguish that from a value needed along a different successor. */
-static int parameter_live_after_call(const types::Function *f, const LiveBlock *blocks,
-                                     const types::Definition *call, unsigned last_block, unsigned parameter)
+static int parameter_live_after_result(const types::Function *f, const LiveBlock *blocks,
+                                       const types::Definition *definition, unsigned last_block, unsigned parameter)
 {
-    unsigned first = (unsigned)call->block;
+    unsigned first = (unsigned)definition->block;
     unsigned word = parameter / 64;
     types::uint64_t bit = 1ULL << (parameter % 64);
     if (live_out(blocks, &blocks[first], word) & bit)
@@ -487,7 +487,7 @@ static int parameter_live_after_call(const types::Function *f, const LiveBlock *
     for (unsigned b = first + 1; b <= last_block; ++b)
         if ((blocks[b].in[word] | blocks[b].def[word]) & bit)
             return 1;
-    for (unsigned i = (unsigned)call->order + 1; i < f->block[first].end; ++i) {
+    for (unsigned i = (unsigned)definition->order + 1; i < f->block[first].end; ++i) {
         types::OperationInputs inputs;
         abi::ir_operation_inputs(&inputs, f, &f->op[i]);
         for (unsigned a = 0; a < inputs.count; ++a)
@@ -497,18 +497,13 @@ static int parameter_live_after_call(const types::Function *f, const LiveBlock *
     return 0;
 }
 
-static void coalesce_call_results(const types::Function *f, const LiveBlock *blocks,
-                                  LiveInterval *intervals, ValueLocation *locations,
-                                  types::uint64_t preserved)
+static void coalesce_edge_results(const types::Function *f, const types::Target *target,
+                                  const LiveBlock *blocks, LiveInterval *intervals, ValueLocation *locations)
 {
     unsigned assigned[64] = {0};
-    for (unsigned i = 0; i < f->definitions; ++i) {
-        unsigned reg = locations[i].reg;
-        if (reg) {
-            intervals[i].next = assigned[reg];
-            assigned[reg] = i + 1;
-        }
-    }
+    int indexed = 0;
+    types::uint64_t preserved = target->registers.preserved;
+    int ordinary_results = target->optimization.edge_coalescing != 0;
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned end = f->block[b].end - 1;
         const types::Operation *term = &f->op[end];
@@ -523,11 +518,22 @@ static void coalesce_call_results(const types::Function *f, const LiveBlock *blo
                 unsigned id = (unsigned)abi::ir_value(f, edge->args[a].name);
                 unsigned old = locations[id].reg;
                 LiveInterval *result = &intervals[id];
-                const types::Definition *call = &f->def[id];
-                if (!old || old == reg || result->uses != 1 || call->order < 0 ||
-                    !call_operation(&f->op[call->order]) || result->first != 4 * (unsigned)call->order + 2 ||
+                const types::Definition *definition = &f->def[id];
+                if (!old || old == reg || result->uses != 1 || definition->order < 0 ||
+                    (!ordinary_results && !call_operation(&f->op[definition->order])) ||
+                    result->first != 4 * (unsigned)definition->order + 2 ||
                     result->last != 4 * end + 1 || (result->across_call && !(preserved & (1ULL << reg))))
                     continue;
+                if (!indexed) {
+                    for (unsigned i = 0; i < f->definitions; ++i) {
+                        unsigned assigned_reg = locations[i].reg;
+                        if (assigned_reg) {
+                            intervals[i].next = assigned[assigned_reg];
+                            assigned[assigned_reg] = i + 1;
+                        }
+                    }
+                    indexed = 1;
+                }
                 /* Only the copy destination may overlap the result's
                    interval. Keep checking earlier coalescings for conflicts. */
                 unsigned other = assigned[reg];
@@ -536,7 +542,7 @@ static void coalesce_call_results(const types::Function *f, const LiveBlock *blo
                     if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
                         break;
                 }
-                if (other || parameter_live_after_call(f, blocks, call, b, parameter))
+                if (other || parameter_live_after_result(f, blocks, definition, b, parameter))
                     continue;
                 unsigned *link = &assigned[old];
                 while (*link != id + 1)
@@ -593,8 +599,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
             }
         }
     }
-    if (call_results)
-        coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
+    if (call_results || t->optimization.edge_coalescing)
+        coalesce_edge_results(f, t, blocks, intervals, locations);
     types::uint64_t free_registers = registers->leaf;
     for (unsigned id = 0; id < f->definitions; ++id) {
         unsigned reg = locations[id].reg;

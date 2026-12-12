@@ -1,0 +1,129 @@
+ir 1
+target aarch64-macos-lp64
+
+extern @clobber_edges() -> void;
+
+func @fused_edge_result(%initial: i64, %count: i64, %factor: i64) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %product = mul.wrap.i64 %state, %factor
+  %result = add.wrap.i64 %product, %left
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%result, %remaining)
+exit:
+  ret %state
+}
+
+func @self_edge_result(%out: ptr, %initial: i64, %count: i64) -> i64 {
+entry:
+  br loop(%initial, %count)
+loop(%state: i64, %left: i64):
+  store volatile i64 %out, %state, align 8
+  %result = add.wrap.i64 %state, 7
+  %remaining = sub.wrap.i64 %left, 1
+  %again = cmp lt.u i64 1, %left
+  cbr i32 %again, loop(%result, %remaining), exit
+exit:
+  ret %remaining
+}
+
+func @edge_live_on_exit(%initial: i64, %count: i64) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %result = add.wrap.i64 %state, 7
+  %remaining = sub.wrap.i64 %left, 1
+  %again = cmp lt.u i64 1, %left
+  cbr i32 %again, head(%result, %remaining), exit
+exit:
+  ret %state
+}
+
+func @edge_live_as_argument(%initial: i64, %count: i64, %flag: i32) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %result = add.wrap.i64 %state, 7
+  %remaining = sub.wrap.i64 %left, 1
+  cbr i32 %flag, head(%result, %remaining), head(%state, %remaining)
+exit:
+  ret %state
+}
+
+func @edge_conflicting_results(%initial: i64, %count: i64, %salt: i64, %flag: i32) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %prefix = xor.i64 %state, %salt
+  %first = add.wrap.i64 %prefix, 7
+  %second = add.wrap.i64 %prefix, 29
+  %remaining = sub.wrap.i64 %left, 1
+  cbr i32 %flag, head(%first, %remaining), head(%second, %remaining)
+exit:
+  ret %state
+}
+
+func @edge_multiple_predecessors(%initial: i64, %count: i64, %flag: i32) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, choose
+choose:
+  cbr i32 %flag, first, second
+first:
+  %first_result = add.wrap.i64 %state, 7
+  %first_remaining = sub.wrap.i64 %left, 1
+  br head(%first_result, %first_remaining)
+second:
+  %second_result = xor.i64 %state, 29
+  %second_remaining = sub.wrap.i64 %left, 1
+  br head(%second_result, %second_remaining)
+exit:
+  ret %state
+}
+
+func @edge_result_across_blocks(%out: ptr, %initial: i64, %count: i64) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, produce
+produce:
+  %result = add.wrap.i64 %state, 7
+  br observe
+observe:
+  store volatile i64 %out, %left, align 8
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%result, %remaining)
+exit:
+  ret %state
+}
+
+func @edge_result_across_call(%initial: i64, %count: i64) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%state: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %result = add.wrap.i64 %state, 7
+  call void @clobber_edges()
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%result, %remaining)
+exit:
+  ret %state
+}

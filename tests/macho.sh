@@ -240,6 +240,7 @@ if find_macos_runner "$arch"; then
         sh tests/multiply_add.sh "$ccx"
         sh tests/loop_constants.sh "$ccx"
         sh tests/shifted_logical.sh "$ccx"
+        sh tests/edge_results.sh "$ccx"
     fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)

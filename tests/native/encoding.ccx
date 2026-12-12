@@ -391,6 +391,25 @@ void rejects_shifted_logical_rule_with_word_range(void)
     rejects(arm_macos, "rule and.shifted.i64 and.shift (", "rule and.shifted.i64 and.shift.w (", 0, 0);
 }
 
+#test
+#mutate[module target_module, comparison, unary]
+void parses_optional_edge_coalescing(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.edge_coalescing == 0);
+    assert(checks::parse_edited(&target, arm_macos, 0, "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}",
+                               "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}\nopt.edge.coalescing;", 0, 0));
+    assert(target.optimization.edge_coalescing == 1);
+}
+
+#test[exit=1, stderr="expected token: ;"]
+#mutate[module target_module, comparison, unary]
+void rejects_edge_coalescing_without_terminator(void)
+{
+    rejects(arm_macos, "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}",
+            "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}\nopt.edge.coalescing", 0, 0);
+}
+
 #test[exit=1]
 #mutate[abi::target_word, constant]
 void rejects_two_instruction_word(void)
