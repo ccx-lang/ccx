@@ -129,6 +129,14 @@ python3 tools/benchmark_cycles.py --cpu apple-m1 --symbol benchmark_sum \
 
 本地工具验收用 `sh tests/benchmark_cycles.sh /path/to/llvm-mca`。
 
+对于已编译的两个基准程序，可以按固定参数交替运行。每个程序接收用例名和规模，输出一个整数校验值。报告记录输入与程序的 SHA-256、每对的顺序、CPU 时间、墙钟时间和拒绝原因。CPU 空闲率或内存压力不符合条件时整对剔除，原始数据仍写入报告。
+
+```sh
+python3 tools/benchmark_pair.py build/before build/after build/workload-pairs \
+  --case matmul=512 --case sieve=10000000 --case collatz=2000000 \
+  --input path/to/bench.ccx
+```
+
 ## 裸机 RV64
 
 仓库内的示例为 QEMU RV64 `virt` 板生成裸机 ELF。CCX 生成的入口设置栈、清零 BSS，再调用应用的 `ccx_boot`。
