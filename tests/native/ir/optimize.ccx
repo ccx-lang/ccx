@@ -812,7 +812,7 @@ void keeps_unpromotable_slots(void)
     static const char *const kept[] = {
         "maybe_uninitialized", "narrow", "mixed_types", "escapes_to_call", "address_stored", "volatile_load",
         "volatile_store", "wide_access", "narrow_access", "overaligned_access", "underaligned_slot",
-        "small_slot", "large_slot", "aggregate_destination", "pointer_arithmetic", "loop_uninitialized"
+        "small_slot", "aggregate_destination", "pointer_arithmetic", "loop_uninitialized"
     };
     unsigned i;
     optimize("ir 1\ntarget riscv64-linux-lp64\n"
@@ -840,15 +840,13 @@ void keeps_unpromotable_slots(void)
              "func @wide_access() -> i64 {\nentry:\n"
              "  %slot = alloc 4, 4\n  store i64 %slot, 1\n  %value = load i64 %slot\n  ret %value\n}\n"
              "func @narrow_access() -> i32 {\nentry:\n"
-             "  %slot = alloc 8, 8\n  store i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "  %slot = alloc 8, 8\n  store i64 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
              "func @overaligned_access() -> i32 {\nentry:\n"
              "  %slot = alloc 4, 4\n  store i32 %slot, 1, align 8\n  %value = load i32 %slot\n  ret %value\n}\n"
              "func @underaligned_slot() -> i32 {\nentry:\n"
              "  %slot = alloc 4, 2\n  store i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
              "func @small_slot() -> i32 {\nentry:\n"
              "  %slot = alloc 2, 4\n  store i16 %slot, 1\n  %value = load i16s %slot\n  ret %value\n}\n"
-             "func @large_slot() -> i64 {\nentry:\n"
-             "  %slot = alloc 16, 16\n  store i64 %slot, 1\n  %value = load i64 %slot\n  ret %value\n}\n"
              "func @aggregate_destination() -> i64 {\nentry:\n"
              "  %slot = alloc 8, 8\n  call byval(8, 8) %slot, @make()\n  %value = load i64 %slot\n  ret %value\n}\n"
              "func @pointer_arithmetic() -> i32 {\nentry:\n"
@@ -864,6 +862,176 @@ void keeps_unpromotable_slots(void)
         assert(defining(f, "slot")->kind == types::ALLOC);
         assert(defining(f, "value")->kind == types::LOAD);
     }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void promotes_disjoint_aggregate_fields(void)
+{
+    const types::Function *f;
+    const types::Operation *term, *call;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @consume(%length: i64, %base: ptr) -> i64;\n"
+             "func @merge(%flag: i32, %p: ptr, %q: ptr) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %len = ptradd %slot, 8\n  cbr i32 %flag, left, right\n"
+             "join:\n  %field = ptradd %slot, 8\n  %length = load i64 %field, align 8\n"
+             "  %base = load ptr %slot, align 8\n  %result = call i64 @consume(%length, %base)\n  ret %result\n"
+             "left:\n  %end = ptradd %len, 8\n  %back = ptradd %end, -8\n"
+             "  store i64 %back, 40, align 8\n  store ptr %slot, %p, align 8\n  br join\n"
+             "right:\n  store i64 %len, 30, align 8\n  store ptr %slot, %q, align 8\n  br join\n}\n"
+             "func @later_definition(%input: i32) -> i32 {\nentry:\n  br setup\n"
+             "use:\n  %result = load i32 %address, align 4\n  ret %result\n"
+             "setup:\n  %slot = alloc 65536, 4\n  %address = ptradd %slot, 65532\n"
+             "  %end = ptradd %address, 4\n  %back = ptradd %end, -4\n"
+             "  store i32 %back, %input, align 4\n  br use\n}\n"
+             "func @packed() -> i32 {\nentry:\n"
+             "  %slot = alloc 12, 4\n  %middle = ptradd %slot, 4\n  %end = ptradd %middle, 4\n"
+             "  %base = ptradd %middle, -4\n  store i32 %base, 3\n  store i32 %middle, 9\n  store i32 %end, 30\n"
+             "  %a = load i32 %slot\n  %b = load i32 %middle\n  %c = load i32 %end\n"
+             "  %first = add.wrap.i32 %a, %b\n  %sum = add.wrap.i32 %first, %c\n  ret %sum\n}\n"
+             "func @objects(%p: ptr) -> i64 {\nentry:\n"
+             "  %a = alloc 16, 8\n  %b = alloc 16, 8\n  %a1 = ptradd %a, 8\n  %b1 = ptradd %b, 8\n"
+             "  store i64 %a1, 42\n  store ptr %b1, %p\n  %wide = load i64 %a1\n  %base = load ptr %b1\n"
+             "  %result = call i64 @consume(%wide, %base)\n  ret %result\n}\n"
+             "func @partial(%flag: i32) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %maybe = ptradd %slot, 8\n  store i64 %slot, 17\n"
+             "  cbr i32 %flag, initialize, finish\n"
+             "initialize:\n  store i64 %maybe, 25\n  br finish\n"
+             "finish:\n  %a = load i64 %slot\n  %b = load i64 %maybe\n"
+             "  %sum = add.wrap.i64 %a, %b\n  ret %sum\n}\n");
+    f = function("merge");
+    promoted(f);
+    assert(!count(f, types::PTRADD) && f->blocks == 2);
+    parameter(f, "join", 0, "ccx.ssa.0", types::I64);
+    parameter(f, "join", 1, "ccx.ssa.1", types::PTR);
+    term = last(f, "entry");
+    literal(&term->edges[0].args[0], 40);
+    named(&term->edges[0].args[1], "p");
+    literal(&term->edges[1].args[0], 30);
+    named(&term->edges[1].args[1], "q");
+    call = defining(f, "result");
+    named(&call->args[0], "ccx.ssa.0");
+    named(&call->args[1], "ccx.ssa.1");
+    f = function("later_definition");
+    promoted(f);
+    named(&last(f, "use")->args[0], "input");
+    f = function("packed");
+    promoted(f);
+    literal(&last(f, "entry")->args[0], 42);
+    f = function("objects");
+    promoted(f);
+    call = defining(f, "result");
+    literal(&call->args[0], 42);
+    named(&call->args[1], "p");
+    f = function("partial");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1 && count(f, types::STORE) == 1);
+    literal(&defining(f, "sum")->args[0], 17);
+    named(&defining(f, "sum")->args[1], "b");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void retains_aggregate_storage_for_unsafe_fields(void)
+{
+    static const char *const kept[] = {
+        "escape_field", "branch_argument", "overlap_upper", "volatile_field", "dynamic_field",
+        "one_past", "overaligned_field", "narrow_field", "wrapping_offset", "outside_left",
+        "pointer_value", "misaligned_field", "partial_tail", "outside_right"
+    };
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @escape(%p: ptr) -> void;\n"
+             "func @escape_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  %alias = ptradd %address, 0\n"
+             "  store i64 %slot, 2\n  call void @escape(%alias)\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @branch_argument() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 5\n  br use(%address)\n"
+             "use(%p: ptr):\n  store i64 %p, 6\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @overlap_upper() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %upper = ptradd %slot, 12\n  %wide = ptradd %slot, 8\n"
+             "  store i32 %upper, 3\n  store i64 %wide, 4\n  %value = load i64 %wide\n  ret %value\n}\n"
+             "func @volatile_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store volatile i64 %address, 9, align 8\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @dynamic_field(%offset: i64) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, %offset\n  store i64 %slot, 2\n"
+             "  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @one_past() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 16\n  store i64 %slot, 2\n"
+             "  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @overaligned_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 12\n  store i64 %slot, 2\n"
+             "  store i32 %address, 9, align 8\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @narrow_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store i8 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @wrapping_offset() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %interior = ptradd %slot, 8\n  %address = ptradd %interior, 9223372036854775807\n"
+             "  store i64 %slot, 2\n  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @outside_left() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %interior = ptradd %slot, 8\n  %address = ptradd %interior, -16\n"
+             "  store i64 %slot, 2\n  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @pointer_value(%sink: ptr) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store ptr %sink, %address\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @misaligned_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 4\n"
+             "  store i64 %address, 9, align 4\n  %value = load i64 %address, align 4\n  ret %value\n}\n"
+             "func @partial_tail() -> i64 {\nentry:\n"
+             "  %slot = alloc 12, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @outside_right() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %interior = ptradd %slot, 8\n  %address = ptradd %interior, 16\n"
+             "  store i64 %slot, 2\n  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n");
+    for (i = 0; i < sizeof kept / sizeof kept[0]; ++i) {
+        const types::Function *f = function(kept[i]);
+        assert(defining(f, "slot")->kind == types::ALLOC);
+        assert(defining(f, "value")->kind == types::LOAD);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_internal_stack_objects_beyond_text_limit(void)
+{
+    types::Function *f;
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @large() -> i32 {\nentry:\n"
+          "  %slot = alloc 65536, 4\n  %low = ptradd %slot, 4\n  %high = ptradd %slot, 65540\n"
+          "  store i32 %low, 21\n  store i32 %high, 47\n  %value = load i32 %low\n  ret %value\n}\n");
+    f = function("large");
+    f->op[0].size = 65544;
+    run_passes();
+    assert(defining(f, "slot")->size == 65544 && defining(f, "value")->kind == types::LOAD);
+}
+
+/* Exercise the O0 lowering policy using the IR pass alone. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void lowers_only_whole_scalar_slots_in_wasm_o0(void)
+{
+    const types::Function *f;
+    load_target();
+    target.format = types::OBJECT_WASM;
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @scalar() -> i64 {\nentry:\n"
+          "  %small = alloc 4, 4\n  %wide = alloc 8, 8\n  store i32 %small, 21\n  store i64 %wide, 22\n"
+          "  %a = load i32 %small\n  %b = load i64 %wide\n  %sext = sext i64 %a\n"
+          "  %result = add.wrap.i64 %sext, %b\n  ret %result\n}\n"
+          "func @fields() -> i64 {\nentry:\n"
+          "  %record = alloc 16, 8\n  %address = ptradd %record, 8\n  store i64 %address, 42\n"
+          "  %result = load i64 %address\n  ret %result\n}\n"
+          "func @incomplete() -> i32 {\nentry:\n"
+          "  %slot = alloc 8, 8\n  store i32 %slot, 42\n  %result = load i32 %slot\n  ret %result\n}\n");
+    abi::ir_prepare(&module, &target, types::OPT_NONE);
+    f = function("scalar");
+    promoted(f);
+    literal(&defining(f, "sext")->args[0], 21);
+    literal(&defining(f, "result")->args[1], 22);
+    f = function("fields");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1);
+    f = function("incomplete");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1);
 }
 
 /*
@@ -1528,7 +1696,7 @@ void rejects_register_operand_without_register_rule(void)
  * Mutants of the selected groups that these tests leave alive, and why none can kill them:
  *
  * - Loop bounds changed from < to <= read one element past the count, and that element never
- *   changes the result. operation_inputs: args[argc] is never named. analyze_promotion,
+ *   changes the result. operation_inputs: args[argc] is never named. collect_stack_objects,
  *   promote_locals, select_scalar and add_scalar_parameters: the definition, operation,
  *   block or slot past the count is unused memory that is zero or past every alloc, or the
  *   block index has no predecessors, parameters or reachable bit. find_reaching_stores,

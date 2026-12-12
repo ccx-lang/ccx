@@ -1,0 +1,29 @@
+module tests.aggregate_scalarization;
+
+struct View {
+    const long long *base;
+    unsigned length;
+};
+
+static long long sum(const long long *a, const long long *b, int choose_right)
+{
+    struct View view;
+    if (choose_right) {
+        view.base = b;
+        view.length = 1;
+    } else {
+        view.base = a;
+        view.length = 2;
+    }
+    long long result = 0;
+    for (unsigned i = 0; i < view.length; ++i)
+        result += view.base[i];
+    return result;
+}
+
+int main(void)
+{
+    long long a[] = {4294967300LL, 14};
+    long long b[] = {24, 99};
+    return sum(a, b, 0) == 4294967314LL && sum(a, b, 1) == 24 ? 42 : 1;
+}

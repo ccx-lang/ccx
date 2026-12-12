@@ -73,16 +73,29 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --target="$target" --emit=ir -O1 tests/language/value_ranges.ccx -o "$tmp/ranges_module.ir"
     if grep -Eq '^  %[^ ]+ = cmp lt\.[su] i64 .* (256|-2147483648|4294967296)$' "$tmp/ranges_module.ir"; then exit 1; fi
 
+    sed "s/^target .*/target $target/" tests/ir/aggregate_scalarization.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/aggregate.ir"
+    sed -n '/^func @choose(/,/^}/p' "$tmp/aggregate.ir" > "$tmp/choose.ir"
+    if grep -Eq ' alloc | store | load ptr ' "$tmp/choose.ir"; then exit 1; fi
+    test "$(grep -c ' = load i64 ' "$tmp/choose.ir")" -eq 1
+    "$ccx" --emit=ir -O1 "$tmp/aggregate.ir" -o "$tmp/aggregate_again.ir"
+    cmp "$tmp/aggregate.ir" "$tmp/aggregate_again.ir"
+    "$ccx" --target="$target" --emit=ir -O1 tests/language/aggregate_scalarization.ccx -o "$tmp/aggregate_module.ir"
+    sed -n '/^local func @ccx\.module\.tests\.aggregate_scalarization\.sum(/,/^}/p' "$tmp/aggregate_module.ir" > "$tmp/sum.ir"
+    if grep -Eq ' alloc | store | load ptr | load i32 ' "$tmp/sum.ir"; then exit 1; fi
+    test "$(grep -c ' = load i64 ' "$tmp/sum.ir")" -eq 1
+
     for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
-                   tests/ir/value_ranges.ir; do
+                   tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
             run_target "$target" "$tmp/test"
         done
     done
-    for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx; do
+    for fixture in tests/language/promote.ccx tests/language/value_ranges.ccx \
+                   tests/language/aggregate_scalarization.ccx; do
         for opt in -O0 -O1; do
             "$ccx" --target="$target" --emit=exe "$opt" "$fixture" -o "$tmp/test"
             run_target "$target" "$tmp/test"

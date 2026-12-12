@@ -1,0 +1,42 @@
+ir 1
+target aarch64-macos-lp64
+
+func @choose(%flag: i32, %a: ptr, %b: ptr) -> i64 {
+entry:
+  %record = alloc 16, 8
+  %length = ptradd %record, 8
+  cbr i32 %flag, left, right
+left:
+  store ptr %record, %a, align 8
+  store i64 %length, 11, align 8
+  br join
+right:
+  store ptr %record, %b, align 8
+  store i64 %length, 17, align 8
+  br join
+join:
+  %limit_address = ptradd %record, 8
+  %limit = load i64 %limit_address, align 8
+  %base = load ptr %record, align 8
+  %value = load i64 %base, align 8
+  %result = add.wrap.i64 %value, %limit
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %a = alloc 8, 8
+  %b = alloc 8, 8
+  store i64 %a, 4294967305, align 8
+  store i64 %b, 5, align 8
+  %left = call i64 @choose(1, %a, %b)
+  %right = call i64 @choose(0, %a, %b)
+  %left_ok = cmp eq i64 %left, 4294967316
+  %right_ok = cmp eq i64 %right, 22
+  %ok = and.i32 %left_ok, %right_ok
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}
