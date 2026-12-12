@@ -18,7 +18,8 @@ import sys
 for args, output, status in (([], b"", 42), (["short"], b"+++", None),
                              (["empty", "view"], b"+", None),
                              (["offset", "out", "of-bounds"], b"", None),
-                             (["fast", "with", "side", "effects"], b"++", 8)):
+                             (["fast", "with", "side", "effects"], b"++", 8),
+                             (["bounds", "in", "the", "fourth", "loop"], b"", None)):
     original, optimized = (subprocess.run([image, *args], capture_output=True) for image in sys.argv[1:])
     if status is None:
         assert original.returncode in (-signal.SIGILL, -signal.SIGTRAP), original
@@ -30,10 +31,14 @@ PY
 
 "$ccx" --target="$target" -O1 --emit=ir "$source" -o "$tmp/first.ir"
 "$ccx" --target="$target" -O1 --emit=ir "$tmp/first.ir" -o "$tmp/second.ir"
-for name in sum visible_sum shifted; do
+for name in sum visible_sum shifted budgeted_sum; do
     sed -n "/^local func @ccx\.module\.tests\.span_loop_versioning\.$name(/,/^}/p" \
         "$tmp/first.ir" > "$tmp/$name.ir"
 done
+
+# A scalar call was inlined, but the cumulative budget still covers only three loops.
+grep -Eq '^  %ccx\.inline\.[0-9]+ = add\.wrap\.i64' "$tmp/budgeted_sum.ir"
+test "$(grep -Ec '^  %ccx\.bound\.value\.[0-9]+ = cmp lt\.u i64 %a0, %a[12]$' "$tmp/budgeted_sum.ir")" -eq 3
 
 for name in sum visible_sum; do
     test "$(grep -c '^  cbr .*ccx\.bound\.fast\.' "$tmp/$name.ir")" -eq 2
@@ -41,8 +46,13 @@ for name in sum visible_sum; do
     grep -Eq '^ccx\.bound\.fast\.[0-9]+\(.+: ptr' "$tmp/$name.ir"
 done
 if grep -q 'ccx\.bound\.fast\.' "$tmp/shifted.ir"; then exit 1; fi
-test "$(grep -c '^ccx\.bound\.fast\.' "$tmp/first.ir")" -eq \
-     "$(grep -c '^ccx\.bound\.fast\.' "$tmp/second.ir")"
+# Re-optimizing an existing fast/slow pair must preserve its version count.
+count_original_versions()
+{
+    sed '/^local func @ccx\.module\.tests\.span_loop_versioning\.budgeted_sum(/,/^}/d' "$1" |
+        grep -c '^ccx\.bound\.fast\.'
+}
+test "$(count_original_versions "$tmp/first.ir")" -eq "$(count_original_versions "$tmp/second.ir")"
 
 "$ccx" --target="$target" -O1 --emit=ir benchmarks/loop_managed.ccx -o "$tmp/managed.ir"
 python3 - "$tmp/managed.ir" <<'PY'

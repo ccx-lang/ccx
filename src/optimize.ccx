@@ -57,6 +57,8 @@ static void reachable(Reachability *r, const types::Function *f)
 
 typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
+    /* Both function pipelines spend from the same per-function budget. */
+    unsigned char bound_versions[types::MAX_FUNCS];
     int fast_memcpy, split_aggregates, heap_views;
     unsigned pointer_width;
     const types::Target *target;
@@ -3019,7 +3021,9 @@ static void optimize_loop_regions(types::Function *f, PassState *state)
         abi::memset(&loops, 0, sizeof loops);
         loop_order(&graph, &loops);
     }
-    for (unsigned n = 0; n < BOUND_VERSIONS && version_bound_loop(f, state, &graph, &loops); ++n) {
+    unsigned char *versions = &state->bound_versions[f - state->module->functions];
+    while (*versions < BOUND_VERSIONS && version_bound_loop(f, state, &graph, &loops)) {
+        ++*versions;
         abi::memset(state->removed, 0, sizeof state->removed);
         simplify_control_flow(f, state);
         if (!loop_graph(&graph, f))
@@ -3608,6 +3612,7 @@ static void run_passes(types::Module *module, const types::Target *target, void 
                        abi::target_rule(target, "mul.wrap.i64.reg") && abi::target_rule(target, "add.wrap.i64.reg");
     state.target = target;
     state.module = module;
+    abi::memset(state.bound_versions, 0, sizeof state.bound_versions);
     for (unsigned f = 0; f < module->count; ++f) {
         types::Function *function = &module->functions[f];
         if (function->declared)
