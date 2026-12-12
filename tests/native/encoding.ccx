@@ -358,6 +358,39 @@ void rejects_loop_constants_without_terminator(void)
     rejects(arm_macos, "opt.loop.constants;", "opt.loop.constants", 0, 0);
 }
 
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_shifted_logical_boundaries(void)
+{
+    const char *const names[] = {
+        "and.shifted.i32", "or.shifted.i32", "xor.shifted.i32",
+        "and.shifted.i64", "or.shifted.i64", "xor.shifted.i64"
+    };
+    const unsigned shifts[] = {31, 39, 95, 191, 63, 77};
+    const types::uint32_t expected[] = {0x0a027c20, 0x2a421c20, 0x4a827c20, 0x8a82fc20, 0xaa02fc20, 0xca423420};
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules[target.optimization.shifted_logical[i] - 1]);
+        types::int64_t fields[types::MAX_OPERANDS] = {0, 1, 2, shifts[i]};
+        assert(abi::target_word(&target, rule, fields, here) == expected[i]);
+    }
+}
+
+#test[exit=1, stderr="shifted logical operations require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_shifted_logical_rules(void)
+{
+    rejects(arm_macos, "rule and.shifted.i32 and.shift.w ($0, $1, $2, $3);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid shifted logical rule: and.shifted.i64"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_shifted_logical_rule_with_word_range(void)
+{
+    rejects(arm_macos, "rule and.shifted.i64 and.shift (", "rule and.shifted.i64 and.shift.w (", 0, 0);
+}
+
 #test[exit=1]
 #mutate[abi::target_word, constant]
 void rejects_two_instruction_word(void)

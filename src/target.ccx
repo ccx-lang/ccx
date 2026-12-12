@@ -309,6 +309,26 @@ static void parse_multiply_add(types::Target *t, types::Parser *p)
     t->optimization.multiply_add_i64 = (types::uint16_t)(long_word - t->rules + 1);
 }
 
+static void parse_shifted_logical(types::Target *t, types::Parser *p)
+{
+    static const char *const names[2 * types::SHIFT_LOGICAL_OPS] = {
+        "and.shifted.i32", "or.shifted.i32", "xor.shifted.i32",
+        "and.shifted.i64", "or.shifted.i64", "xor.shifted.i64"
+    };
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rule_count != first + 2 * types::SHIFT_LOGICAL_OPS)
+        abi::fail(loc, "shifted logical operations require exactly their own rules", t->name);
+    for (unsigned i = 0; i < 2 * types::SHIFT_LOGICAL_OPS; ++i) {
+        /* LSL, LSR and ASR each encode a full range of amounts. */
+        types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, i < types::SHIFT_LOGICAL_OPS ? 95 : 191};
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 15, upper))
+            abi::fail(loc, "invalid shifted logical rule", names[i]);
+        t->optimization.shifted_logical[i] = (types::uint16_t)(rule - t->rules + 1);
+    }
+}
+
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
 {
     if (t->format != types::OBJECT_MACHO || t->machine != 0x0100000c ||
@@ -361,6 +381,8 @@ static void parse_register_allocation(types::Target *t, types::Parser *p, types:
     t->optimization.loop_constants = (unsigned)abi::take(p, "opt.loop.constants");
     if (t->optimization.loop_constants != 0)
         abi::expect(p, ";");
+    if (abi::take(p, "opt.logical.shift"))
+        parse_shifted_logical(t, p);
     if (p->token_start != optimization) {
         types::Digest digest;
         abi::digest_init(&digest);
