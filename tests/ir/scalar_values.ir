@@ -1,0 +1,54 @@
+ir 1
+target aarch64-macos-lp64
+
+global @calls bss 4, 4;
+
+func @effect(%input: i64) -> i64 {
+entry:
+  %address = addr @calls
+  %before = load volatile i32 %address, align 4
+  %after = add.wrap.i32 %before, 1
+  store volatile i32 %address, %after, align 4
+  ret %input
+}
+
+func @read(%p: ptr, %flag: i32) -> i64 {
+entry:
+  %base = ptradd %p, 0
+  cbr i32 %flag, left, right
+left:
+  %same = ptradd %base, 0
+  br done(%same)
+right:
+  br done(%p)
+done(%selected: ptr):
+  %loaded = load volatile i64 %selected, align 8
+  %a = mul.wrap.i64 1, %loaded
+  %b = and.i64 -1, %a
+  %c = shr.u.i64 %b, 0
+  %d = xor.i64 %c, 0
+  %effect_value = call i64 @effect(%d)
+  %zero = sub.wrap.i64 %effect_value, %effect_value
+  %answer = add.wrap.i64 %d, %zero
+  ret %answer
+}
+
+func @main() -> i32 {
+entry:
+  %object = alloc 8, 8
+  store volatile i64 %object, -9223372036854775741, align 8
+  %a = call i64 @read(%object, 0)
+  %b = call i64 @read(%object, 1)
+  %address = addr @calls
+  %count = load volatile i32 %address, align 4
+  %a_ok = cmp eq i64 %a, -9223372036854775741
+  %b_ok = cmp eq i64 %b, -9223372036854775741
+  %count_ok = cmp eq i32 %count, 2
+  %both = and.i32 %a_ok, %b_ok
+  %ok = and.i32 %both, %count_ok
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

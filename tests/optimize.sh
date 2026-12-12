@@ -58,7 +58,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     new_size=$(wc -c < "$tmp/new.bin")
     test "$new_size" -lt "$old_size"
 
-    for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir tests/ir/control_flow.ir; do
+    for fixture in tests/ir/optimize.ir tests/ir/ir_operations.ir tests/ir/promote.ir \
+                   tests/ir/control_flow.ir tests/ir/scalar_values.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"

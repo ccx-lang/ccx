@@ -221,7 +221,9 @@ static const char promotion_module[] =
     "set_a:\n  store i32 %slot, 33\n  br join(9)\n"
     "set_b:\n  store i32 %slot, %flag\n  br join(10)\n"
     "unreachable_predecessor:\n  br join(1)\n"
-    "join(%existing: i32):\n  %value = load i32 %slot\n  %total = add.wrap.i32 %existing, %value\n"
+    "join(%existing: i32):\n  %value = load i32 %slot\n"
+    "  %existing_alias = add.wrap.i32 %existing, 0\n  %value_alias = mul.wrap.i32 %value, 1\n"
+    "  %total = add.wrap.i32 %existing_alias, %value_alias\n"
     "  ret %total\n}\n"
     /* Loop-carried slots; %copy stores a value that is itself a new header parameter. */
     "func @loop(%n: i32) -> i32 {\nentry:\n"
@@ -338,6 +340,7 @@ static void check_promotions(void)
     op = defining(f, "total");
     named(&op->args[0], "existing");
     named(&op->args[1], "ccx.ssa.0");
+    assert(!defined(f, "existing_alias") && !defined(f, "value_alias"));
 
     f = function("loop");
     promoted(f);
@@ -745,12 +748,10 @@ void propagates_and_simplifies(void)
     optimize(propagation_module);
 
     f = function("flow");
-    op = defining(f, "q");
-    named(&op->args[0], "p");
-    literal(&op->args[1], 0);
+    assert(!defined(f, "q"));
     op = last(f, "entry") - 4;
     assert(op->kind == types::STORE);
-    named(&op->args[0], "q");
+    named(&op->args[0], "p");
     literal(&op->args[1], 42);
     op = defining(f, "r");
     literal(&op->args[0], 42);
@@ -1152,6 +1153,65 @@ void keeps_escaping_parameters_and_forwarding_cycles(void)
     assert(!abi::strcmp(last(f, "body")->edges[0].label, "entry"));
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void propagates_scalar_identities(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @identity(%value: i64) -> i64 {\nentry:\n"
+             "  %a = add.wrap.i64 %value, 0\n  %b = add.wrap.i64 0, %a\n"
+             "  %c = mul.wrap.i64 %b, 1\n  %d = mul.wrap.i64 1, %c\n"
+             "  %e = sub.wrap.i64 %d, 0\n  %f = and.i64 -1, %e\n"
+             "  %g = and.i64 %f, -1\n  %h = and.i64 %g, %value\n"
+             "  %i = or.i64 %h, 0\n  %j = or.i64 0, %i\n  %k = or.i64 %j, %value\n"
+             "  %l = xor.i64 0, %k\n  %m = xor.i64 %l, 0\n"
+             "  %n = shl.i64 %m, 0\n  %o = shr.s.i64 %n, 0\n  %p = shr.u.i64 %o, 0\n"
+             "  ret %p\n}\n"
+             "func @across(%p: ptr, %flag: i32) -> ptr {\nentry:\n"
+             "  %first = ptradd %p, 0\n  cbr i32 %flag, left, right\n"
+             "left:\n  %left_address = ptradd %first, 0\n  br done(%left_address)\n"
+             "right:\n  %right_address = ptradd %first, 0\n  br done(%right_address)\n"
+             "done(%result: ptr):\n  ret %result\n}\n");
+    f = function("identity");
+    assert(f->operations == 1);
+    named(&last(f, "entry")->args[0], "value");
+    f = function("across");
+    assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
+    named(&last(f, "entry")->edges[0].args[0], "p");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void simplifies_known_values_without_dropping_effects(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @effect(%x: i32) -> i32;\n"
+             "func @values(%x: i32, %p: ptr) -> i32 {\nentry:\n"
+             "  %v = load volatile i32 %p, align 4\n  %n = call i32 @effect(%v)\n"
+             "  %q = div.s.i32 %x, %n\n"
+             "  %a = mul.wrap.i32 %n, 0\n  %b = mul.wrap.i32 0, %q\n"
+             "  %c = and.i32 %x, 0\n  %d = and.i32 0, %q\n"
+             "  %e = sub.wrap.i32 %q, %q\n  %f = xor.i32 %v, %v\n"
+             "  %same = cmp eq ptr %p, %p\n  %different = cmp ne i32 %x, %x\n"
+             "  %signed = cmp lt.s i32 %q, %q\n  %unsigned = cmp lt.u i32 %n, %n\n"
+             "  %g = or.i32 %a, %b\n  %h = or.i32 %c, %d\n  %i = or.i32 %e, %f\n"
+             "  %j = or.i32 %g, %h\n  %k = or.i32 %i, %j\n"
+             "  %l = or.i32 %k, %different\n  %m = or.i32 %l, %signed\n"
+             "  %z = or.i32 %m, %unsigned\n  %answer = add.wrap.i32 %z, %same\n  ret %answer\n}\n"
+             "func @keep(%x: i32) -> i32 {\nentry:\n"
+             "  %negate = sub.wrap.i32 0, %x\n  %shift = shr.u.i32 %x, 1\n"
+             "  %result = add.wrap.i32 %negate, %shift\n  ret %result\n}\n");
+    f = function("values");
+    assert(f->operations == 4 && count(f, types::CALL) == 1);
+    assert(defining(f, "v")->volatile_access);
+    assert(!abi::strcmp(defining(f, "q")->name, "div.s.i32"));
+    literal(&last(f, "entry")->args[0], 1);
+    f = function("keep");
+    assert(f->operations == 4 && defined(f, "negate") && defined(f, "shift"));
+}
+
 /* -O0 runs no passes: nothing folds or disappears. */
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
@@ -1252,7 +1312,7 @@ void rejects_register_operand_without_register_rule(void)
  *   promote_locals, select_scalar and add_scalar_parameters: the definition, operation,
  *   block or slot past the count is unused memory that is zero or past every alloc, or the
  *   block index has no predecessors, parameters or reachable bit. find_reaching_stores,
- *   propagate_constants, eliminate_dead_code and promote_locals' renaming loop: the
+ *   propagate_values, mark_live_code and promote_locals' renaming loop: the
  *   reachability sequence is zero past its count, so the entry block is visited again, and
  *   every pass over it is idempotent. rename_block, add_scalar_parameters and
  *   wire_scalar_edges read the slot after the last one, which lies past the slot array; it
@@ -1268,7 +1328,7 @@ void rejects_register_operand_without_register_rule(void)
  *   successor or edge reads it.
  * - signed_value and fold_binary test the top bit with a right shift of a masked unsigned
  *   value; an arithmetic shift gives a nonzero result exactly when the logical one does.
- * - eliminate_dead_code compacts when l->count != f->operations or r.count != f->blocks.
+ * - clean_control_flow compacts when l->count != f->operations or r.count != f->blocks.
  *   An unreachable block always holds an unmarked terminator, so the second test never
  *   decides alone and == there changes nothing.
  *

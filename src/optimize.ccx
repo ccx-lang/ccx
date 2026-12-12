@@ -547,42 +547,121 @@ extern "C" int ir_fold_operation(const types::Operation *op, types::int64_t *ans
 }
 
 typedef struct {
-    int known;
-    types::int64_t value;
-} Constant;
+    unsigned known, definition;
+    types::int64_t literal;
+} ValueFact;
 
-static void propagate_constants(types::Function *f, PassState *state)
+static int same_value(const types::Value *a, const types::Value *b)
 {
-    Constant *constants = abi::host_resize(nullptr, f->definitions * sizeof *constants);
+    return a->name[0] || b->name[0] ? !abi::strcmp(a->name, b->name) : a->integer == b->integer;
+}
+
+static int value_is(const types::Value *value, types::int64_t literal)
+{
+    return !value->name[0] && value->integer == literal;
+}
+
+static int simplify_scalar(const types::Operation *op, types::Value *result)
+{
+    const types::Value *a = &op->args[0], *b = &op->args[1];
+    types::int64_t identity;
+    int commutative = 0;
+    Binary kind;
+    if (op->kind == types::PTRADD && value_is(b, 0)) {
+        *result = *a;
+        return 1;
+    }
+    if (op->kind == types::COMPARE && same_value(a, b)) {
+        result->name[0] = 0;
+        result->integer = !abi::strcmp(op->name, "eq");
+        return 1;
+    }
+    if (op->kind != types::BINARY)
+        return 0;
+    kind = binary_kind(op->name);
+    switch (kind) {
+    case BIN_ADD:
+    case BIN_OR:
+    case BIN_XOR:
+        identity = 0;
+        commutative = 1;
+        break;
+    case BIN_MUL:
+        identity = 1;
+        commutative = 1;
+        break;
+    case BIN_AND:
+        identity = -1;
+        commutative = 1;
+        break;
+    case BIN_SUB:
+    case BIN_SHL:
+    case BIN_SHR_SIGNED:
+    case BIN_SHR_UNSIGNED:
+        identity = 0;
+        break;
+    default:
+        return 0;
+    }
+    if (value_is(b, identity) || ((kind == BIN_OR || kind == BIN_AND) && same_value(a, b))) {
+        *result = *a;
+    } else if (commutative && value_is(a, identity)) {
+        *result = *b;
+    } else if (((kind == BIN_SUB || kind == BIN_XOR) && same_value(a, b)) ||
+               ((kind == BIN_MUL || kind == BIN_AND) && (value_is(a, 0) || value_is(b, 0)))) {
+        result->name[0] = 0;
+        result->integer = 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static void propagate_values(types::Function *f, PassState *state)
+{
+    ValueFact *facts = abi::host_resize(nullptr, f->definitions * sizeof *facts);
+    types::uint16_t names[SSA_BUCKETS] = {0};
     Reachability r;
     unsigned b, i, j;
     if (f->definitions)
-        abi::memset(constants, 0, f->definitions * sizeof *constants);
+        abi::memset(facts, 0, f->definitions * sizeof *facts);
+    /* Promotion can leave earlier copies of block parameters until compaction. */
+    for (i = f->definitions; i; --i)
+        names[definition_bucket(names, f, f->def[i - 1].name)] = (types::uint16_t)i;
     reachable(&r, f);
     for (b = 0; b < r.count; ++b) {
         const types::Block *block = &f->block[r.sequence[b]];
         for (i = block->first; i < block->end; ++i) {
             types::Operation *op = &f->op[i];
             types::OperationInputs inputs;
-            types::int64_t result;
+            types::int64_t literal;
+            types::Value replacement;
             if (state->removed[i])
                 continue;
             abi::ir_operation_inputs(&inputs, f, op);
             for (j = 0; j < inputs.count; ++j) {
                 types::Value *v = inputs.values[j];
                 if (v->name[0]) {
-                    const Constant *constant = &constants[abi::ir_value(f, v->name)];
-                    if (constant->known) {
+                    const ValueFact *fact = &facts[names[definition_bucket(names, f, v->name)] - 1];
+                    if (!fact->known)
+                        continue;
+                    if (fact->definition)
+                        abi::strcpy(v->name, f->def[fact->definition - 1].name);
+                    else {
                         v->name[0] = 0;
-                        v->integer = constant->value;
+                        v->integer = fact->literal;
                     }
                 }
             }
-            if (ir_fold_operation(op, &result))
-                constants[op->result] = (Constant){1, result};
+            if (ir_fold_operation(op, &literal)) {
+                facts[op->result] = (ValueFact){1, 0, literal};
+            } else if (simplify_scalar(op, &replacement)) {
+                unsigned definition = replacement.name[0] ? names[definition_bucket(names, f, replacement.name)] : 0;
+                facts[op->result] = (ValueFact){1, definition, definition ? 0 : replacement.integer};
+            }
         }
     }
-    abi::host_resize(constants, 0);
+    abi::host_resize(facts, 0);
 }
 
 static int identical_edges(const types::Edge *left, const types::Edge *right)
@@ -593,12 +672,8 @@ static int identical_edges(const types::Edge *left, const types::Edge *right)
     while (remaining) {
         --remaining;
         const types::Value *a = &left->args[remaining], *b = &right->args[remaining];
-        if (a->name[0] || b->name[0]) {
-            if (abi::strcmp(a->name, b->name))
-                return 0;
-        } else if (a->integer != b->integer) {
+        if (!same_value(a, b))
             return 0;
-        }
     }
     return 1;
 }
@@ -929,7 +1004,7 @@ static void run_passes(types::Module *module, const types::Target *target, const
 static void optimize_basic(types::Module *module, const types::Target *target, void *context)
 {
     static const Pass passes[] = {
-        promote_locals, propagate_constants, simplify_branches, simplify_control_flow
+        promote_locals, propagate_values, simplify_branches, simplify_control_flow
     };
     (void)context;
     run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
