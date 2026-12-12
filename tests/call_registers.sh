@@ -69,6 +69,11 @@ extern U64 register_disjoint_call(U64 keep, int invoke);
 extern U64 register_outgoing_call(U64 keep);
 extern U64 register_result_at_call(U64 input);
 extern U64 register_loop_call(U64 input, U64 limit);
+extern U64 coalesced_call_loop(U64 input, U64 limit);
+extern U64 call_keeps_parameter(U64 input, U64 limit, U64 *observed);
+extern U64 call_keeps_other_edge(U64 input, U64 limit, int update);
+extern U64 call_result_crosses_call(U64 input, U64 limit);
+extern U64 call_results_on_predecessors(U64 left, U64 right, U64 limit, int swap);
 
 int main(void)
 {
@@ -81,6 +86,15 @@ int main(void)
     assert(register_result_at_call(keep) == keep + 7);
     assert(register_loop_call(keep, 0) == keep);
     assert(register_loop_call(keep, 4) == keep + 6);
+    assert(coalesced_call_loop(keep, 0) == keep);
+    assert(coalesced_call_loop(keep, 4) == keep + 6);
+    U64 observed = 0;
+    assert(call_keeps_parameter(keep, 4, &observed) == keep + 6 && observed == keep + 3);
+    assert(call_keeps_other_edge(keep, 4, 0) == keep);
+    assert(call_keeps_other_edge(keep, 4, 1) == keep + 28);
+    assert(call_result_crosses_call(keep, 4) == keep + 6);
+    assert(call_results_on_predecessors(keep, 9, 3, 0) == keep - 15);
+    assert(call_results_on_predecessors(keep, 9, 3, 1) == 10 - keep);
     return 0;
 }
 SOURCE
@@ -112,6 +126,20 @@ done
 function_body register_outgoing_call > "$tmp/part.s"
 grep -q 'str.*x19, \[sp' "$tmp/part.s"
 grep -q 'ldr.*x19, \[sp' "$tmp/part.s"
+
+# The call returns the next iteration's first argument into the same location
+# used to prepare that argument. An intermediate register would leave a copy
+# on the backedge.
+function_body coalesced_call_loop > "$tmp/part.s"
+if ! awk '
+    $2 == "add" && $3 == "x0," { input = $4 }
+    $2 == "bl" { call = 1; next }
+    call && !checked { checked = ($2 == "add" && $3 == input && $4 == "x0,") ? 1 : -1 }
+    END { exit checked != 1 }
+' "$tmp/part.s"; then
+    printf '%s\n' 'expected the call result to reuse the loop value register' >&2
+    exit 1
+fi
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
 sed 's/abi\.call\.preserved .*/abi.call.preserved 19;/' "targets/$target.target" > "$tmp/reduced.target"

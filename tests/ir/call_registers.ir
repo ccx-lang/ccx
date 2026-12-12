@@ -61,3 +61,87 @@ latch:
   %next = add.wrap.i64 %step, 1
   br head(%next, %result)
 }
+
+func @coalesced_call_loop(%input: i64, %limit: i64) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, %index)
+  br latch
+latch:
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_keeps_parameter(%input: i64, %limit: i64, %observed: ptr) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, %index)
+  store volatile i64 %observed, %value, align 8
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_keeps_other_edge(%input: i64, %limit: i64, %update: i32) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, 7)
+  cbr i32 %update, latch, done
+latch:
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_result_crosses_call(%input: i64, %limit: i64) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, %index)
+  %ignored = call i64 @clobber(19, 31)
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_results_on_predecessors(%left: i64, %right: i64, %limit: i64, %swap: i32) -> i64 {
+entry:
+  br head(%left, %right, 0)
+head(%a: i64, %b: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, choose, done
+choose:
+  %next = add.wrap.i64 %index, 1
+  cbr i32 %swap, swapped, ordered
+swapped:
+  %first = call i64 @clobber(%a, 1)
+  %second = call i64 @clobber(%b, 2)
+  br head(%second, %first, %next)
+done:
+  %difference = sub.wrap.i64 %a, %b
+  ret %difference
+ordered:
+  %other_first = call i64 @clobber(%a, 3)
+  %other_second = call i64 @clobber(%b, 5)
+  br head(%other_first, %other_second, %next)
+}

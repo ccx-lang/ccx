@@ -287,11 +287,10 @@ static int defined_before_call(const types::Definition *def, unsigned block, uns
     return def->block != (int)block || def->order + 1 < (int)call;
 }
 
-static void measure_intervals(const types::Function *f, LiveInterval *intervals)
+static int measure_intervals(const types::Function *f, LiveInterval *intervals, LiveBlock *blocks)
 {
-    LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
     unsigned words = (f->definitions + 63) / 64;
-    int changed;
+    int changed, call_results = 0;
     abi::memset(blocks, 0, f->blocks * sizeof *blocks);
 
     /* A block entry, instruction use, and instruction definition occupy distinct positions. */
@@ -333,8 +332,11 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
                     live->use[id / 64] |= bit;
             }
             /* The call's operands are consumed before it clobbers registers. */
-            if (call_operation(op))
+            if (call_operation(op)) {
                 live->last_call = i + 1;
+                if (op->type != types::VOID)
+                    call_results = 1;
+            }
         }
     }
 
@@ -371,7 +373,84 @@ static void measure_intervals(const types::Function *f, LiveInterval *intervals)
             }
         }
     }
-    abi::host_resize(blocks, 0);
+    return call_results;
+}
+
+/* A contiguous interval can include blocks where a parameter's old value is
+   dead. Check the call's remaining instructions and the live-in sets to
+   distinguish that from a value needed along a different successor. */
+static int parameter_live_after_call(const types::Function *f, const LiveBlock *blocks,
+                                     const types::Definition *call, unsigned last_block, unsigned parameter)
+{
+    unsigned first = (unsigned)call->block;
+    unsigned word = parameter / 64;
+    types::uint64_t bit = 1ULL << (parameter % 64);
+    if (live_out(blocks, &blocks[first], word) & bit)
+        return 1;
+    for (unsigned b = first + 1; b <= last_block; ++b)
+        if ((blocks[b].in[word] | blocks[b].def[word]) & bit)
+            return 1;
+    for (unsigned i = (unsigned)call->order + 1; i < f->block[first].end; ++i) {
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            if (is_definition(f, inputs.values[a], parameter))
+                return 1;
+    }
+    return 0;
+}
+
+static void coalesce_call_results(const types::Function *f, const LiveBlock *blocks,
+                                  LiveInterval *intervals, ValueLocation *locations,
+                                  types::uint64_t preserved)
+{
+    unsigned assigned[64] = {0};
+    for (unsigned i = 0; i < f->definitions; ++i) {
+        unsigned reg = locations[i].reg;
+        if (reg) {
+            intervals[i].next = assigned[reg];
+            assigned[reg] = i + 1;
+        }
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        unsigned end = f->block[b].end - 1;
+        const types::Operation *term = &f->op[end];
+        for (unsigned e = 0; e < blocks[b].count; ++e) {
+            const types::Edge *edge = &term->edges[e];
+            unsigned base = f->block[blocks[b].successors[e]].param_base;
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                unsigned parameter = base + a;
+                unsigned reg = locations[parameter].reg;
+                if (!reg || !edge->args[a].name[0])
+                    continue;
+                unsigned id = (unsigned)abi::ir_value(f, edge->args[a].name);
+                unsigned old = locations[id].reg;
+                LiveInterval *result = &intervals[id];
+                const types::Definition *call = &f->def[id];
+                if (!old || old == reg || result->uses != 1 || call->order < 0 ||
+                    !call_operation(&f->op[call->order]) || result->first != 4 * (unsigned)call->order + 2 ||
+                    result->last != 4 * end + 1 || (result->across_call && !(preserved & (1ULL << reg))))
+                    continue;
+                /* Only the copy destination may overlap the result's
+                   interval. Keep checking earlier coalescings for conflicts. */
+                unsigned other = assigned[reg];
+                for (; other; other = intervals[other - 1].next) {
+                    const LiveInterval *occupant = &intervals[other - 1];
+                    if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
+                        break;
+                }
+                if (other || parameter_live_after_call(f, blocks, call, b, parameter))
+                    continue;
+                unsigned *link = &assigned[old];
+                while (*link != id + 1)
+                    link = &intervals[*link - 1].next;
+                *link = result->next;
+                result->next = assigned[reg];
+                assigned[reg] = id + 1;
+                locations[id].reg = reg;
+            }
+        }
+    }
 }
 
 static unsigned allocate_registers(const types::Function *f, const types::Target *t,
@@ -379,12 +458,13 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
 {
     const types::TargetRegisters *registers = &t->registers;
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
+    LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
     unsigned points = 4 * f->operations;
     unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
     unsigned active[64] = {0}, slots = 0;
     abi::memset(starts, 0, points * sizeof *starts);
     abi::memset(locations, 0, f->definitions * sizeof *locations);
-    measure_intervals(f, intervals);
+    int call_results = measure_intervals(f, intervals, blocks);
     if (branches)
         plan_compare_branches(f, intervals, branches);
     for (unsigned id = f->definitions; id; --id) {
@@ -403,16 +483,22 @@ static unsigned allocate_registers(const types::Function *f, const types::Target
                 if ((mask & (1ULL << reg)) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
                     active[reg] = id;
                     locations[id - 1].reg = reg;
-                    *preserved |= registers->preserved & (1ULL << reg);
                     break;
                 }
             }
         }
     }
-    for (unsigned id = 0; id < f->definitions; ++id)
-        if (!locations[id].reg && !intervals[id].branch_only)
+    if (call_results)
+        coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        unsigned reg = locations[id].reg;
+        if (reg)
+            *preserved |= registers->preserved & (1ULL << reg);
+        else if (!intervals[id].branch_only)
             locations[id].slot = slots++;
+    }
     abi::host_resize(starts, 0);
+    abi::host_resize(blocks, 0);
     abi::host_resize(intervals, 0);
     return slots;
 }
