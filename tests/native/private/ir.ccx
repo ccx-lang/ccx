@@ -42,11 +42,17 @@ void checks_numbered_definition_candidates(void)
 
 #test
 #mutate[symbol_entry, arithmetic, comparison, bitwise, return, unary]
-#mutate[ir_index_symbols, arithmetic, comparison, bitwise, return, unary]
+#mutate[ir_extend_symbol_index, arithmetic, comparison, bitwise, return, unary]
 void indexes_first_symbols_across_collisions_and_namespaces(void)
 {
     types::Module *m = abi::host_resize(nullptr, sizeof *m);
     abi::memset(m, 0, sizeof *m);
+    types::IRSymbolIndex symbols;
+    ir_index_symbols(&symbols, m);
+    assert(symbols.entries && symbols.mask == 0);
+    const types::IRSymbol *missing = symbol_entry(&symbols, "key100");
+    assert(!missing->function && !missing->object);
+
     m->count = m->global_count = 4;
     abi::strcpy(m->functions[0].name, "key9");
     abi::strcpy(m->functions[1].name, "key12");
@@ -57,8 +63,7 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     abi::strcpy(m->globals[2].name, "key74");
     abi::strcpy(m->globals[3].name, "key89");
 
-    types::IRSymbolIndex symbols;
-    ir_index_symbols(&symbols, m);
+    ir_extend_symbol_index(&symbols);
     /* These names start at the last slot of a 16-entry table. */
     assert(symbols.mask == 15 && symbol_entry(&symbols, "key9") == &symbols.entries[15]);
     const types::IRSymbol *both = symbol_entry(&symbols, "key12");
@@ -67,8 +72,20 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     assert(symbol_entry(&symbols, "key38")->function == 4);
     assert(symbol_entry(&symbols, "key74")->object == 2);
     assert(symbol_entry(&symbols, "key89")->object == 4);
-    const types::IRSymbol *missing = symbol_entry(&symbols, "key100");
+    missing = symbol_entry(&symbols, "key100");
     assert(missing == &symbols.entries[4] && !missing->function && !missing->object);
+
+    abi::strcpy(m->globals[m->global_count++].name, "key9");
+    ir_extend_symbol_index(&symbols);
+    both = symbol_entry(&symbols, "key9");
+    assert(symbols.mask == 31 && both->function == 1 && both->object == 5);
+    abi::strcpy(m->functions[m->count++].name, "key89");
+    ir_extend_symbol_index(&symbols);
+    both = symbol_entry(&symbols, "key89");
+    assert(symbols.mask == 31 && both->function == 5 && both->object == 4);
+    both = symbol_entry(&symbols, "key12");
+    assert(both->function == 2 && both->object == 1);
+
     abi::host_resize(symbols.entries, 0);
     abi::host_resize(m, 0);
 }

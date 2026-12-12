@@ -747,27 +747,39 @@ static types::IRSymbol *symbol_entry(const types::IRSymbolIndex *symbols, const 
     }
 }
 
-extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, const types::Module *m)
+extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *symbols)
 {
-    unsigned capacity = 1;
+    const types::Module *m = symbols->module;
+    unsigned capacity = symbols->mask + 1;
     unsigned count = m->count + m->global_count;
-    while (capacity < 2 * count)
-        capacity *= 2;
-    symbols->module = m;
-    symbols->entries = abi::host_resize(nullptr, capacity * sizeof *symbols->entries);
-    abi::memset(symbols->entries, 0, capacity * sizeof *symbols->entries);
-    symbols->mask = capacity - 1;
-    /* Keep both namespaces for validation and the first match within each. */
-    for (unsigned i = 0; i < m->count; ++i) {
+    if (!symbols->entries || capacity < 2 * count) {
+        while (capacity < 2 * count)
+            capacity *= 2;
+        symbols->entries = abi::host_resize(symbols->entries, capacity * sizeof *symbols->entries);
+        abi::memset(symbols->entries, 0, capacity * sizeof *symbols->entries);
+        symbols->mask = capacity - 1;
+        symbols->functions = symbols->globals = 0;
+    }
+    /* Keep both namespaces and the first match within each. */
+    for (unsigned i = symbols->functions; i < m->count; ++i) {
         types::IRSymbol *entry = symbol_entry(symbols, m->functions[i].name);
         if (!entry->function)
             entry->function = (types::uint16_t)(i + 1);
     }
-    for (unsigned i = 0; i < m->global_count; ++i) {
+    for (unsigned i = symbols->globals; i < m->global_count; ++i) {
         types::IRSymbol *entry = symbol_entry(symbols, m->globals[i].name);
         if (!entry->object)
             entry->object = (types::uint16_t)(i + 1);
     }
+    symbols->functions = m->count;
+    symbols->globals = m->global_count;
+}
+
+extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, const types::Module *m)
+{
+    *symbols = (types::IRSymbolIndex){0};
+    symbols->module = m;
+    ir_extend_symbol_index(symbols);
 }
 
 extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *symbols, const char *name)

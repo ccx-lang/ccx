@@ -149,6 +149,7 @@ typedef struct {
 typedef struct Frontend {
     types::Parser *p;
     types::Module *module;
+    types::IRSymbolIndex symbols;
     const types::Target *target;
     types::SourceModule *unit;
     TestScope test;
@@ -188,6 +189,24 @@ typedef struct Frontend {
     ControlFlow control;
     int block;
 } Frontend;
+
+static const types::IRSymbol *find_symbol(Frontend *c, const char *name)
+{
+    types::IRSymbolIndex *index = &c->symbols;
+    if (!index->entries || index->functions != c->module->count || index->globals != c->module->global_count)
+        abi::ir_extend_symbol_index(index);
+    return abi::ir_find_symbol(index, name);
+}
+
+static int find_function(Frontend *c, const char *name)
+{
+    return (int)find_symbol(c, name)->function - 1;
+}
+
+static int find_global(Frontend *c, const char *name)
+{
+    return (int)find_symbol(c, name)->object - 1;
+}
 
 static int is(Frontend *c, const char *token)
 {
@@ -295,7 +314,7 @@ static void add_foreign_name(Frontend *c, const char *id, source::Location loc)
         return;
     }
     scoped_symbol(scoped, c->unit, id, loc);
-    if (abi::ir_function(c->module, scoped) >= 0 || abi::ir_global(c->module, scoped) >= 0)
+    if (find_function(c, scoped) >= 0 || find_global(c, scoped) >= 0)
         abi::fail(loc, "conflicting C ABI binding and module declaration", id);
     c->foreign = abi::host_resize(c->foreign, (c->foreign_count + 1) * sizeof *c->foreign);
     binding = &c->foreign[c->foreign_count++];
@@ -331,8 +350,8 @@ static void check_test_declaration(Frontend *c, const char *id, source::Location
         char symbol[types::NAME_SIZE];
         int f, g;
         scoped_symbol(symbol, c->unit, id, loc);
-        f = abi::ir_function(c->module, symbol);
-        g = abi::ir_global(c->module, symbol);
+        f = find_function(c, symbol);
+        g = find_global(c, symbol);
         if ((f >= 0 && (unsigned)f < c->test.functions) || (g >= 0 && (unsigned)g < c->test.globals))
             abi::fail(loc, "test declaration shadows production name", id);
     }
@@ -757,7 +776,7 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
 {
     types::Function *f;
     unsigned a;
-    int id = abi::ir_function(c->module, symbol);
+    int id = find_function(c, symbol);
     if (id >= 0) {
         Prototype *previous = &c->prototypes[id];
         if (previous->result != sig->result || previous->argc != sig->argc)
@@ -1161,7 +1180,7 @@ static CType enum_type(Frontend *c, int file_scope)
             abi::module_identifier(p, id);
             check_test_declaration(c, id, loc);
             scoped_symbol(symbol, c->unit, id, loc);
-            if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
+            if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
                 abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
             if (abi::take(p, "=")) {
                 Expr e = constant_expression(c);
@@ -2302,6 +2321,21 @@ static CType parenthesized_type(Frontend *c, source::Location loc)
 
 static Expr unary(Frontend *c);
 
+static void discard_temporary_globals(Frontend *c, unsigned count)
+{
+    /* Discard indexed suffixes before their names can be reused by the next expression. */
+    if (c->symbols.globals > count) {
+        abi::host_resize(c->symbols.entries, 0);
+        c->symbols.entries = nullptr;
+        c->symbols.globals = 0;
+    }
+    while (c->module->global_count > count) {
+        types::Global *g = &c->module->globals[--c->module->global_count];
+        abi::host_resize(g->initial, 0);
+        abi::memset(g, 0, sizeof *g);
+    }
+}
+
 /* Parse and type-check an unevaluated operand before discarding the IR it produced. */
 static CType unevaluated_type(Frontend *c, source::Location loc)
 {
@@ -2327,11 +2361,7 @@ static CType unevaluated_type(Frontend *c, source::Location loc)
     c->coverage = nullptr;
     t = unary(c).type;
     c->coverage = coverage;
-    while (c->module->global_count > globals) {
-        types::Global *g = &c->module->globals[--c->module->global_count];
-        abi::host_resize(g->initial, 0);
-        abi::memset(g, 0, sizeof *g);
-    }
+    discard_temporary_globals(c, globals);
     if (!temporary) {
         f->operations = operations;
         f->definitions = definitions;
@@ -2770,11 +2800,11 @@ static Expr primary(Frontend *c)
             return object;
         }
         object_symbol(c, symbol, unit, id, loc);
-        f = abi::ir_global(c->module, symbol);
+        f = find_global(c, symbol);
         if (f >= 0 && accessible_symbol(c, imported, id, c->global_exports[f] != nullptr))
             return global_expr(c, (unsigned)f, loc);
         function_symbol(c, symbol, unit, id, loc);
-        f = abi::ir_function(c->module, symbol);
+        f = find_function(c, symbol);
         if (f >= 0 && accessible_symbol(c, imported, id, c->function_exports[f] != nullptr)) {
             types::Operation *op;
             if (is(c, "("))
@@ -4207,7 +4237,7 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
             char symbol[types::NAME_SIZE];
             check_test_declaration(c, id, loc);
             scoped_symbol(symbol, c->unit, id, loc);
-            if (abi::ir_global(c->module, symbol) >= 0 || abi::ir_function(c->module, symbol) >= 0)
+            if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
                 abi::fail(loc, "typedef conflicts with an ordinary identifier", id);
         }
         entry = local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
@@ -4261,7 +4291,7 @@ static Expr heap_field_descriptor(Frontend *c, CType element, unsigned stride, s
     *suffix++ = '.';
     decimal(suffix, c->types[element].ref);
 
-    if (abi::ir_global(c->module, name) < 0) {
+    if (find_global(c, name) < 0) {
         unsigned size = 4;
         heap_field_offsets(c, element, 0, nullptr, &size, loc);
         if (size == 4)
@@ -4925,11 +4955,7 @@ static Expr probe_assignment_target(Frontend *c)
     --c->expression_depth;
     c->coverage = coverage;
     c->unit->usage.reference_count = references;
-    while (c->module->global_count > globals) {
-        types::Global *global = &c->module->globals[--c->module->global_count];
-        abi::host_resize(global->initial, 0);
-        abi::memset(global, 0, sizeof *global);
-    }
+    discard_temporary_globals(c, globals);
     f->operations = operations;
     f->definitions = definitions;
     f->blocks = blocks;
@@ -5253,9 +5279,9 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
         const Local *entry = file_name(c, imported, id);
         int global, function;
         object_symbol(c, qualified, unit, id, loc);
-        global = entry ? entry->global_index : abi::ir_global(c->module, qualified);
+        global = entry ? entry->global_index : find_global(c, qualified);
         function_symbol(c, qualified, unit, id, loc);
-        function = entry ? -1 : abi::ir_function(c->module, qualified);
+        function = entry ? -1 : find_function(c, qualified);
         if (global >= 0 && !accessible_symbol(c, imported, id, c->global_exports[global] != nullptr))
             global = -1;
         if (function >= 0 && !accessible_symbol(c, imported, id, c->function_exports[function] != nullptr))
@@ -5402,7 +5428,7 @@ static void global_declaration(Frontend *c, const char *id, const char *local_na
     types::Module *m = c->module;
     unsigned alignment, size;
     CType declared_type = type;
-    int index = abi::ir_global(m, id);
+    int index = find_global(c, id);
     int initialized = abi::take(c->p, "=");
     unsigned origin = c->reference_origin;
     types::Global *g;
@@ -5415,7 +5441,7 @@ static void global_declaration(Frontend *c, const char *id, const char *local_na
     size = layout(c, type, &alignment, loc);
     if (!abi::strcmp(id, "_start"))
         abi::fail(loc, "symbol reserved by executable startup", id);
-    if (abi::ir_function(m, id) >= 0)
+    if (find_function(c, id) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", id);
     if (index < 0) {
         if (m->global_count == types::MAX_GLOBALS)
@@ -5468,7 +5494,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
     else if (foreign_name(c, c->unit, id))
         abi::fail(loc, "C ABI declaration must spell extern \"C\"", id);
     object_symbol(c, symbol, c->unit, id, loc);
-    previous = abi::ir_global(c->module, symbol);
+    previous = find_global(c, symbol);
     if (c->exporting && previous >= 0)
         c->module->globals[previous].internal = 0;
     if (!c_abi)
@@ -5477,7 +5503,7 @@ static void file_object(Frontend *c, const char *id, CType type, int external, i
         c->unit->defines_symbols = 1;
     global_declaration(c, symbol, nullptr, type, external, internal, first_reference, loc);
     if (c->exporting && !c_abi)
-        c->global_exports[abi::ir_global(c->module, symbol)] = c->unit;
+        c->global_exports[find_global(c, symbol)] = c->unit;
 }
 
 typedef struct {
@@ -5701,7 +5727,7 @@ static void test_mutation(Frontend *c)
         selection.owner = foreign_name(c, unit, id) ? nullptr : unit;
         function_symbol(c, selection.symbol, unit, id, selection.loc);
         if (owner) {
-            int function = abi::ir_function(c->module, selection.symbol);
+            int function = find_function(c, selection.symbol);
             if (function < 0 || !accessible_symbol(c, owner, id, c->function_exports[function] == owner))
                 abi::fail(selection.loc, "mutation target must be an exported function", id);
         }
@@ -6002,7 +6028,7 @@ static void external(Frontend *c)
         if (!c_abi && !c->exporting && abi::strcmp(symbol, "main"))
             internal = 1;
     }
-    if (abi::ir_global(c->module, symbol) >= 0)
+    if (find_global(c, symbol) >= 0)
         abi::fail(loc, "symbol is both a function and a global object", symbol);
     parameter_list(c, &decl, type);
     if (c_abi)
@@ -6011,7 +6037,7 @@ static void external(Frontend *c)
                 abi::fail(loc, "span parameter is not part of the C ABI", nullptr);
     if (method_record >= 0)
         method_receiver(c, &decl, (unsigned)method_record, 0, loc);
-    id = abi::ir_function(c->module, symbol);
+    id = find_function(c, symbol);
     if (id >= 0) {
         internal = c->exporting ? 0 : c->module->functions[id].internal;
     }
@@ -6306,12 +6332,12 @@ static void module_interface(Frontend *c, types::SourceModule *unit)
     for (i = 0; i < c->foreign_count; ++i)
         if (c->foreign[i].module == unit && c->foreign[i].exported) {
             const char *name = c->foreign[i].name;
-            int function = abi::ir_function(c->module, name);
+            int function = find_function(c, name);
             interface.number(function >= 0 ? 7 : 8);
             if (function >= 0)
                 interface.function((unsigned)function);
             else
-                interface.global((unsigned)abi::ir_global(c->module, name));
+                interface.global((unsigned)find_global(c, name));
         }
     abi::digest_finish(&interface.digest, unit->interface_digest);
 }
@@ -6516,7 +6542,7 @@ static void snapshot_interface(Frontend *c, types::SourceModule *unit, const uns
         int id;
         if (binding->module != unit && (!binding->exported || !imports_module(unit, binding->module)))
             continue;
-        id = abi::ir_function(c->module, binding->name);
+        id = find_function(c, binding->name);
         if (id >= 0) {
             writer.name(binding->name);
             writer.number(previous_no_return[id]);
@@ -6556,14 +6582,14 @@ static void snapshot_interface(Frontend *c, types::SourceModule *unit, const uns
     for (i = 0; i < c->foreign_count; ++i)
         if (c->foreign[i].module == unit) {
             const ForeignName *binding = &c->foreign[i];
-            int id = abi::ir_function(c->module, binding->name);
+            int id = find_function(c, binding->name);
             writer.number(id >= 0 ? SNAPSHOT_FOREIGN_FUNCTION : SNAPSHOT_FOREIGN_GLOBAL);
             writer.number((binding->exported ? SNAPSHOT_VISIBLE : 0) |
                                      (binding->explicit_no_return ? SNAPSHOT_EXPLICIT_NORETURN : 0));
             if (id >= 0)
                 writer.function((unsigned)id);
             else
-                writer.global((unsigned)abi::ir_global(c->module, binding->name));
+                writer.global((unsigned)find_global(c, binding->name));
         }
     writer.number(0);
     writer.number(unit->inline_size);
@@ -6697,7 +6723,7 @@ impl InterfaceReader {
                 const char *symbol = self->name();
                 unsigned method_flags = self->bounded(15);
                 self->function(symbol, method_flags, 0, 0);
-                field->method = abi::ir_function(c->module, symbol);
+                field->method = find_function(c, symbol);
                 field->type = c->prototypes[field->method].result;
             } else {
                 field->method = -1;
@@ -6776,7 +6802,7 @@ impl InterfaceReader {
         unsigned alignment = self->bounded(types::MAX_GLOBAL_SIZE);
         unsigned readonly = self->bounded(1);
         CType type = self->type();
-        int id = abi::ir_global(c->module, name);
+        int id = find_global(c, name);
         types::Global *global;
         if (binding) {
             c->exporting = (binding & SNAPSHOT_VISIBLE) != 0;
@@ -6819,7 +6845,7 @@ static int restore_interface(Frontend *c, types::SourceModule *unit)
     for (i = 0; i < guards; ++i) {
         const char *name = reader.name();
         unsigned no_return = reader.bounded(1);
-        int id = abi::ir_function(c->module, name);
+        int id = find_function(c, name);
         if (no_return != (unsigned)(id >= 0 && c->module->functions[id].no_return))
             return 0;
     }
@@ -6872,6 +6898,7 @@ static Frontend *start_frontend(types::Module *m, const types::Target *t)
     Frontend *c = abi::host_resize(nullptr, sizeof *c);
     abi::memset(c, 0, sizeof *c);
     c->module = m;
+    c->symbols.module = m;
     c->target = t;
     abi::strcpy(m->target, t->name);
     m->layout = abi::target_layout(t);
@@ -6971,10 +6998,10 @@ static void usage_roots(Frontend *c, types::SourceModule *unit)
         types::SourceDefinition *definition = &unit->usage.definitions[i];
         int public;
         if (definition->flags & types::DEF_FUNCTION) {
-            int function = abi::ir_function(c->module, definition->name);
+            int function = find_function(c, definition->name);
             public = !c->module->functions[function].internal;
         } else {
-            int object = abi::ir_global(c->module, definition->name);
+            int object = find_global(c, definition->name);
             public = !c->module->globals[object].internal;
         }
         if (public)
@@ -7030,6 +7057,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         }
     }
     function_shapes(c);
+    abi::host_resize(c->symbols.entries, 0);
     abi::host_resize(c->exports, 0);
     abi::host_resize(c->foreign, 0);
     abi::host_resize(c, 0);

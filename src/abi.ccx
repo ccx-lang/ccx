@@ -53,9 +53,11 @@ export extern "C" int ir_fold_operation(const types::Operation *op, types::int64
 export extern "C" void ir_free_function(types::Function *f);
 export extern "C" void ir_free_module(types::Module *m);
 export extern "C" int ir_function(const types::Module *m, const char *name);
-/* Keep module symbol names and order fixed until entries are released with host_resize. */
+/* Build a fresh index. Release entries with host_resize. */
 export extern "C" void ir_index_symbols(types::IRSymbolIndex *index, const types::Module *m);
-/* The returned entry borrows index storage. IDs are one-based, with zero for a missing namespace. */
+/* Index appended symbols. Keep the indexed prefixes intact while entries are retained. */
+export extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *index);
+/* Entries last until the index is extended or released. IDs are one-based, with zero for a miss. */
 export extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *index, const char *name);
 export extern "C" int ir_global(const types::Module *m, const char *name);
 export extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f,

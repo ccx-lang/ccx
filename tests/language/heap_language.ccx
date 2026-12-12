@@ -207,17 +207,19 @@ static heap int marked_owner(void)
     return owner::create(1);
 }
 
-static unsigned marked_index(void)
+static unsigned marked_index(const char *text)
 {
     assignment_order = assignment_order * 10 + 2;
-    return 0;
+    return text[0] == 'a' ? 0 : 1;
 }
 
 #test
 void acquires_before_locating_the_assignment_target(void)
 {
     heap struct Node items[1];
-    items[marked_index()].data = marked_owner();
+    assert(sizeof(("temporary", marked_index("unused"))) == sizeof(unsigned));
+    assert(assignment_order == 0);
+    items[("probe", marked_index("assignment"))].data = marked_owner();
     assert(assignment_order == 12 && items[0].data[0] == 42);
 }
 

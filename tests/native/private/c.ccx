@@ -180,3 +180,41 @@ void defines_numbered_values_after_rewind(void)
     assert(!abi::strcmp(f.def[2].name, "v2") && f.definitions == 11);
     abi::ir_free_function(&f);
 }
+
+#test
+#mutate[discard_temporary_globals, comparison]
+void finds_appended_symbols_after_reusing_a_global_slot(void)
+{
+    types::Module *module = abi::host_resize(nullptr, sizeof *module);
+    Frontend *c = abi::host_resize(nullptr, sizeof *c);
+    abi::memset(module, 0, sizeof *module);
+    abi::memset(c, 0, sizeof *c);
+    c->module = module;
+    c->symbols.module = module;
+
+    assert(find_function(c, "function") == -1 && find_global(c, "persistent") == -1);
+    abi::strcpy(module->functions[module->count++].name, "function");
+    abi::strcpy(module->globals[module->global_count++].name, "persistent");
+    abi::strcpy(module->globals[module->global_count++].name, "temporary");
+    assert(find_global(c, "temporary") == 1 && find_function(c, "function") == 0);
+
+    types::IRSymbol *entries = c->symbols.entries;
+    discard_temporary_globals(c, 2);
+    assert(c->symbols.entries == entries);
+    discard_temporary_globals(c, 1);
+    assert(!c->symbols.entries && module->global_count == 1);
+    abi::strcpy(module->globals[module->global_count++].name, "replacement");
+    assert(find_global(c, "replacement") == 1 && find_global(c, "temporary") == -1);
+    assert(find_global(c, "persistent") == 0 && find_function(c, "function") == 0);
+
+    entries = c->symbols.entries;
+    abi::strcpy(module->functions[module->count++].name, "later");
+    assert(find_function(c, "later") == 1 && c->symbols.entries == entries);
+    abi::strcpy(module->globals[module->global_count++].name, "last");
+    assert(find_global(c, "last") == 2 && find_global(c, "replacement") == 1);
+    assert(find_function(c, "later") == 1 && find_function(c, "function") == 0);
+
+    abi::host_resize(c->symbols.entries, 0);
+    abi::host_resize(c, 0);
+    abi::host_resize(module, 0);
+}
