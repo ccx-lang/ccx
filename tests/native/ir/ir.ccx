@@ -1006,20 +1006,32 @@ void rejects_use_after_false_edge(void)
     check_body("  br c\nc:\n  cbr i32 %x, a, b\na:\n  %v = add.wrap.i32 %x, 1\n  ret %v\nb:\n  ret %v\n", "");
 }
 
-/* Dominator sets span several words; here the blocks involved lie past the first 64. */
-#test[exit=1]
+/* The last block's second edge bypasses the definition in a later word. */
+#test[exit=1, stderr="SSA definition does not dominate use: v"]
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_use_outside_dominance_in_later_blocks(void)
 {
-    unsigned i;
+    unsigned last = types::MAX_BLOCKS - 1;
     start_large();
-    put("func @high(%x: i32) -> i32 {\nentry:\n  cbr i32 %x, b65, b66\n");
-    for (i = 1; i < 65; ++i) {
+    put("func @high(%x: i32) -> i32 {\nentry:\n  cbr i32 %x, b65, b");
+    put_number(last);
+    put("\n");
+    for (unsigned i = 1; i <= last; ++i) {
         put("b");
         put_number(i);
-        put(":\n  ret 0\n");
+        if (i == 65)
+            put(":\n  %v = add.wrap.i32 %x, 1\n  br b67\n");
+        else if (i == 67)
+            put(":\n  ret %v\n");
+        else if (i == last) {
+            put(":\n  cbr i32 %x, b");
+            put_number(last);
+            put(", b67\n");
+        } else {
+            put(":\n  ret 0\n");
+        }
     }
-    put("b65:\n  %v = add.wrap.i32 %x, 1\n  br b67\nb66:\n  br b67\nb67:\n  ret %v\n}\n");
+    put("}\n");
     validate(large);
 }
 
@@ -1389,7 +1401,7 @@ void rejects_block_without_terminator(void) { tables()->op[1].kind = types::COMP
  * - check_value: an ALLOC at operation 0 lies in the entry block, which dominates every use, so
  *   order >= 0 and order > 0 accept the same uses.
  * - validate_data_relocations: offset == size is rejected by the size - offset < 8 test too.
- * - Sizes of allocations (ir_data_relocation, dominance and validate: count * size ->
+ * - Sizes of allocations (ir_data_relocation and validate: count * size ->
  *   count + size, and the matching clear) and of the message buffer in invalid_ir. Fresh
  *   allocations come back zeroed, writes past a short block stay in allocator slack, and the
  *   message only reaches standard error. A memory checker would see these; assertions do not.

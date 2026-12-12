@@ -636,11 +636,12 @@ static void invalid_ir(const char *pass, source::Location loc,
 
 static void dominance(const types::Function *f, BlockSet *dom, const char *pass)
 {
-    BlockSet *pred = abi::host_resize(nullptr, f->blocks * sizeof *pred);
+    /* Each source owns two edge slots. Incoming links are one-based. */
+    types::uint16_t incoming[types::MAX_BLOCKS], next[2 * types::MAX_BLOCKS];
     BlockSet reachable;
-    unsigned b, i, e, w;
+    unsigned b, e, w;
     int changed;
-    abi::memset(pred, 0, f->blocks * sizeof *pred);
+    abi::memset(incoming, 0, f->blocks * sizeof *incoming);
     reachable_blocks(f, &reachable);
     abi::memset(&dom[0], 0, sizeof dom[0]);
     dom[0].add(0);
@@ -650,7 +651,9 @@ static void dominance(const types::Function *f, BlockSet *dom, const char *pass)
             int dest = abi::ir_block(f, op->edges[e].label);
             if (dest < 0)
                 invalid_ir(pass, op->loc, "unknown branch destination", op->edges[e].label);
-            pred[dest].add(b);
+            unsigned slot = 2 * b + e;
+            next[slot] = incoming[dest];
+            incoming[dest] = (types::uint16_t)(slot + 1);
         }
         if (b && reachable.contains(b))
             dom[b] = reachable;
@@ -663,11 +666,12 @@ static void dominance(const types::Function *f, BlockSet *dom, const char *pass)
             BlockSet result = reachable;
             if (!reachable.contains(b))
                 continue;
-            for (i = 0; i < f->blocks; ++i) {
-                if (!pred[b].contains(i) || !reachable.contains(i))
+            for (unsigned link = incoming[b]; link; link = next[link - 1]) {
+                unsigned source = (link - 1) / 2;
+                if (!reachable.contains(source))
                     continue;
                 for (w = 0; w < SET_WORDS; ++w)
-                    result.word[w] &= dom[i].word[w];
+                    result.word[w] &= dom[source].word[w];
             }
             result.add(b);
             if (abi::memcmp(&result, &dom[b], sizeof result)) {
@@ -676,7 +680,6 @@ static void dominance(const types::Function *f, BlockSet *dom, const char *pass)
             }
         }
     } while (changed);
-    abi::host_resize(pred, 0);
 }
 
 static void check_value(const types::Function *f, const BlockSet *dom, unsigned block,

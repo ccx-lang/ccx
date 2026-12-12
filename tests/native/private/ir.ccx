@@ -89,3 +89,28 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     abi::host_resize(symbols.entries, 0);
     abi::host_resize(m, 0);
 }
+
+#test
+#mutate[dominance, arithmetic, comparison, bitwise, unary]
+void intersects_only_reachable_predecessors(void)
+{
+    types::Module *m = abi::host_resize(nullptr, sizeof *m);
+    abi::memset(m, 0, sizeof *m);
+    types::Parser parser;
+    const char *text = "ir 1\ntarget riscv64-linux-lp64\n"
+                       "func @paths(%flag: i32) -> i32 {\nentry:\n  br prefix\n"
+                       "prefix:\n  br split\nsplit:\n  cbr i32 %flag, left, right\n"
+                       "left:\n  br join(1)\nright:\n  cbr i32 %flag, join(2), join(3)\n"
+                       "dead:\n  br join(4)\njoin(%value: i32):\n  cbr i32 %flag, entry, done\n"
+                       "done:\n  ret %value\n}\n";
+    abi::parser_init(&parser, "dominators.ir", text);
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    BlockSet sets[8];
+    dominance(&m->functions[0], sets, nullptr);
+    assert(sets[0].word[0] == 1 && sets[1].word[0] == 3 && sets[2].word[0] == 7);
+    assert(sets[3].word[0] == 15 && sets[4].word[0] == 23 && sets[5].word[0] == ~0ULL);
+    assert(sets[6].word[0] == 71 && sets[7].word[0] == 199);
+    abi::ir_free_module(m);
+    abi::host_resize(m, 0);
+}
