@@ -917,6 +917,33 @@ void rejects_missing_type_separator(void) { check_body("  %v = add_wrap_i32 1, 2
 void rejects_unsupported_integer_type(void) { check_body("  %v = add.wrap.i16 1, 2\n  ret %v\n", ""); }
 
 /* Validation of values, types and control flow. */
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void resolves_numbered_and_arbitrary_names_by_their_full_spelling(void)
+{
+    check_module("func @names(%a0: i32, %v4: i32, %v2: i32, %a01: i32, %ordinary: i32, "
+                 "%v: i32, %v2_suffix: i32, %v4294967296: i32, %v10: i32, %v4096: i32, "
+                 "%v010: i32, %a11: i32) -> i32 {\nentry:\n"
+                 "  %v12 = add.wrap.i32 %v4, %a0\n  ret %v12\n}\n");
+    const types::Function *f = function("names");
+    assert(abi::ir_value(f, "a0") == 0 && abi::ir_value(f, "v4") == 1);
+    assert(abi::ir_value(f, "v2") == 2 && abi::ir_value(f, "a01") == 3);
+    assert(abi::ir_value(f, "v") == 5 && abi::ir_value(f, "v2_suffix") == 6);
+    assert(abi::ir_value(f, "v4294967296") == 7 && abi::ir_value(f, "v10") == 8);
+    assert(abi::ir_value(f, "v4096") == 9 && abi::ir_value(f, "v010") == 10);
+    assert(abi::ir_value(f, "a11") == 11 && abi::ir_value(f, "v12") == 12);
+    assert(abi::ir_value(f, "v3") == -1 && abi::ir_value(f, "a2") == -1);
+    assert(abi::ir_value(f, "v999999999999999999") == -1);
+}
+
+#test[exit=1, stderr="test.ir:5:3: duplicate SSA definition: v1"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_numbered_name_in_another_slot(void)
+{
+    check_module("func @names(%v1: i32) -> i32 {\nentry:\n"
+                 "  %v1 = add.wrap.i32 40, 2\n  ret %v1\n}\n");
+}
+
 #test[exit=1]
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_unknown_branch_destination(void) { check_body("  br nowhere\n", ""); }

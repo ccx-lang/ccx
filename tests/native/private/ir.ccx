@@ -1,0 +1,41 @@
+module ccx.ir;
+
+#test
+#mutate[numbered_definition, arithmetic, comparison, bitwise, return, unary]
+void checks_numbered_definition_candidates(void)
+{
+    types::Definition definitions[12] = {0};
+    types::Function f = {0};
+    f.def = definitions;
+    f.definitions = 11;
+    f.def_capacity = 12;
+    abi::strcpy(definitions[0].name, "a0");
+    definitions[0].block = definitions[0].order = -1;
+    abi::strcpy(definitions[2].name, "v2_suffix");
+    abi::strcpy(definitions[4].name, "v4");
+    abi::strcpy(definitions[10].name, "v010");
+    abi::strcpy(definitions[11].name, "v11");
+
+    assert(numbered_definition(&f, "a0") == 0);
+    assert(numbered_definition(&f, "v4") == 4);
+    assert(numbered_definition(&f, "v010") == 10);
+    assert(numbered_definition(&f, "v11") == -1);
+    assert(numbered_definition(&f, "v2") == -1);
+    assert(numbered_definition(&f, "v2_suffix") == -1);
+    assert(numbered_definition(&f, "v") == -1);
+    assert(numbered_definition(&f, "v99999999999999999") == -1);
+
+    abi::strcpy(definitions[10].name, "a:");
+    assert(numbered_definition(&f, "a:") == -1);
+    abi::strcpy(definitions[10].name, "v0:");
+    assert(numbered_definition(&f, "v0:") == -1);
+
+    /* During scalar promotion, the original block parameter and its copy
+       coexist. Here the suffix identifies the second one. */
+    abi::strcpy(definitions[3].name, "v3");
+    definitions[3].order = -1;
+    definitions[3].block = 1;
+    definitions[1] = definitions[3];
+    assert(numbered_definition(&f, "v3") == -1);
+    assert(abi::ir_value(&f, "v3") == 1);
+}

@@ -37,9 +37,38 @@ extern "C" int ir_block(const types::Function *f, const char *name)
     return -1;
 }
 
+/* Numbered names identify a candidate, which may move during IR rewriting. */
+static int numbered_definition(const types::Function *f, const char *name)
+{
+    if (name[0] != 'a' && name[0] != 'v')
+        return -1;
+    const char *suffix = name + 1;
+    unsigned digit = (unsigned)(*suffix - '0');
+    unsigned index = 0;
+    if (digit >= 10)
+        return -1;
+    do {
+        index = index * 10 + digit;
+        if (index >= f->definitions)
+            return -1;
+        digit = (unsigned)(*++suffix - '0');
+    } while (digit < 10);
+    if (*suffix)
+        return -1;
+    const types::Definition *candidate = &f->def[index];
+    /* Scalar promotion can temporarily copy a block parameter under the same
+       name. Preserve the original definition's priority while both exist. */
+    if (candidate->order < 0 && candidate->block >= 0)
+        return -1;
+    return abi::strcmp(candidate->name, name) ? -1 : (int)index;
+}
+
 extern "C" int ir_value(const types::Function *f, const char *name)
 {
     unsigned i;
+    int index = numbered_definition(f, name);
+    if (index >= 0)
+        return index;
     for (i = 0; i < f->definitions; ++i)
         if (!abi::strcmp(f->def[i].name, name))
             return (int)i;
