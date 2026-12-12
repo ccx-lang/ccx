@@ -83,6 +83,36 @@ done:
   ret %result
 }
 
+func @subtract_bias(%base: ptr, %bias: i64, %n: i64) -> i64 {
+entry:
+  br head(0)
+head(%index: i64):
+  %shifted = sub.wrap.i64 %index, %bias
+  %scaled = mul.wrap.i64 %shifted, 8
+  %cursor = ptradd %base, %scaled
+  %next = add.wrap.i64 %index, 1
+  %more = cmp lt.u i64 %index, %n
+  cbr i32 %more, head(%next), done
+done:
+  %result = ptrdiff %cursor, %base
+  ret %result
+}
+
+func @nested_bias(%base: ptr, %bias: i64, %n: i64) -> i64 {
+entry:
+  br head(0)
+head(%index: i64):
+  %next = add.wrap.i64 %index, 1
+  %shifted = add.wrap.i64 %next, %bias
+  %scaled = mul.wrap.i64 %shifted, 8
+  %cursor = ptradd %base, %scaled
+  %more = cmp lt.u i64 %index, %n
+  cbr i32 %more, head(%next), done
+done:
+  %result = ptrdiff %cursor, %base
+  ret %result
+}
+
 func @main() -> i32 {
 entry:
   %base = alloc 8, 8
@@ -102,13 +132,19 @@ entry:
   %f = cmp eq i64 %shared, 24
   %g = cmp eq i64 %changed, 136
   %h = cmp eq i64 %from_zero, -8
+  %negative_bias = call i64 @subtract_bias(%base, 3, 1)
+  %nested_bias = call i64 @nested_bias(%base, 3, 1)
+  %j = cmp eq i64 %negative_bias, -16
+  %k = cmp eq i64 %nested_bias, 40
+  %jk = and.i32 %j, %k
   %ab = and.i32 %a, %b
   %cd = and.i32 %c, %d
   %ef = and.i32 %e, %f
   %abcd = and.i32 %ab, %cd
   %efg = and.i32 %ef, %g
   %whole = and.i32 %abcd, %efg
-  %ok = and.i32 %whole, %h
+  %hjk = and.i32 %h, %jk
+  %ok = and.i32 %whole, %hjk
   cbr i32 %ok, success, failure
 success:
   ret 42
