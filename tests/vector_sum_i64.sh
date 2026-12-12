@@ -144,12 +144,14 @@ grep -Eq 'ldp[[:space:]]+q[0-9]+, q[0-9]+' "$tmp/source.s"
 grep -q '^reused 0$' "$tmp/scalar.stats"
 "$tmp/source-scalar" a b c d
 
-sed 's/^opt\.sum\.i64 align 32/opt.sum.i64 align 16/' "targets/$target.target" > "$tmp/align16.target"
-"$ccx" build "$tmp/source.build" --target-file="$tmp/align16.target" -O1 \
-    --cache-dir="$tmp/cache" --stats="$tmp/align16.stats" -o "$tmp/source-align16"
-grep -q '^reused 0$' "$tmp/align16.stats"
-"$tmp/source-align16" a b c d
-if cmp -s "$tmp/source" "$tmp/source-align16"; then
+# The shorter prefix can round to the same length at alignments 16 and 32.
+# Use a larger alignment that changes this fixture's prefix padding.
+sed 's/^opt\.sum\.i64 align 32/opt.sum.i64 align 256/' "targets/$target.target" > "$tmp/align256.target"
+"$ccx" build "$tmp/source.build" --target-file="$tmp/align256.target" -O1 \
+    --cache-dir="$tmp/cache" --stats="$tmp/align256.stats" -o "$tmp/source-align256"
+grep -q '^reused 0$' "$tmp/align256.stats"
+"$tmp/source-align256" a b c d
+if cmp -s "$tmp/source" "$tmp/source-align256"; then
     exit 1
 fi
 "$ccx" --target-file="$tmp/scalar.target" --emit=exe "$tmp/source.ccx" -o "$tmp/from-legacy"

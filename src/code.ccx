@@ -8,6 +8,10 @@ typedef struct {
     unsigned reg, slot;
 } ValueLocation;
 
+typedef struct {
+    unsigned result, scratch, link, record;
+} FrameSlots;
+
 typedef struct Emitter {
     types::Code *code;
     const types::Target *target;
@@ -17,9 +21,10 @@ typedef struct Emitter {
     unsigned save_link;
     unsigned preserved_slot;
     types::uint64_t preserved;
-    unsigned return_slot, scratch_slot, link_slot, frame_record;
+    FrameSlots frame_slots;
     unsigned *objects;
     ValueLocation *locations;
+    int move_wide;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
 
@@ -634,6 +639,34 @@ impl Emitter {
         }
     }
 
+    void literal_wide(source::Location loc, unsigned reg, types::uint64_t bits)
+    {
+        const types::Target *t = self->target;
+        const types::uint16_t *rules = t->optimization.move_wide;
+        unsigned zeros = 0, ones = 0;
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            unsigned chunk = (unsigned)((bits >> (16 * lane)) & 65535);
+            zeros += chunk == 0;
+            ones += chunk == 65535;
+        }
+        int invert = ones > zeros;
+        if (invert)
+            bits = ~bits;
+        unsigned lane = 0;
+        while (bits && !(bits & 65535)) {
+            bits >>= 16;
+            ++lane;
+        }
+        unsigned seed = rules[invert ? types::MOVE_WIDE_ONES : types::MOVE_WIDE_ZERO] - 1;
+        self->emit_rule(&t->rules[seed], loc, reg, bits & 65535, lane);
+        const types::Rule *insert = &t->rules[rules[types::MOVE_WIDE_INSERT] - 1];
+        for (bits >>= 16, ++lane; bits; bits >>= 16, ++lane) {
+            unsigned chunk = (unsigned)(bits & 65535);
+            if (chunk)
+                self->emit_rule(insert, loc, reg, invert ? 65535 ^ chunk : chunk, lane);
+        }
+    }
+
     void literal_using(source::Location loc, unsigned reg, types::int64_t integer,
                        const char *seed, const char *shift_byte, const char *append_byte)
     {
@@ -641,6 +674,8 @@ impl Emitter {
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
             self->emit_rule(initial, loc, reg, integer, 0);
+        } else if (self->move_wide) {
+            self->literal_wide(loc, reg, (types::uint64_t)integer);
         } else {
             types::uint64_t bytes = (types::uint64_t)integer;
             unsigned shift = 56;
@@ -789,7 +824,7 @@ impl Emitter {
         if (!self->locations || rule->count != 1)
             return 0;
         const types::RuleStep *step = &rule->steps[0];
-        if (!(self->target->registers.direct_instructions & (1ULL << step->instruction)) ||
+        if (!self->target->registers.direct_instructions[step->instruction] ||
             step->dynamic != (1U << inputs) - 1)
             return 0;
         for (unsigned i = 0; i < inputs; ++i)
@@ -1156,15 +1191,15 @@ impl Emitter {
                 self->read_value(&op->args[0], t->result);
         } else if (code_byval_indirect(t, layout)) {
             self->read_value(&op->args[0], t->scratch[0]);
-            self->stack_load(op->loc, t->scratch[1], self->return_slot);
+            self->stack_load(op->loc, t->scratch[1], self->frame_slots.result);
             self->copy_memory(op->loc, layout);
             if (t->return_pointer)
-                self->stack_load(op->loc, t->result, self->return_slot);
+                self->stack_load(op->loc, t->result, self->frame_slots.result);
         } else {
             unsigned i;
-            self->copy_argument(&op->args[0], layout, self->return_slot);
+            self->copy_argument(&op->args[0], layout, self->frame_slots.result);
             for (i = 0; i < align_up(layout.size, 8) / 8; ++i)
-                self->stack_load(op->loc, result_register(t, op->loc, i), self->return_slot + i * 8);
+                self->stack_load(op->loc, result_register(t, op->loc, i), self->frame_slots.result + i * 8);
         }
     }
 }
@@ -1427,7 +1462,7 @@ impl Emitter {
         unsigned a, reg = 0, stack = t->win64 ? WIN64_SHADOW_SIZE : 0, stack_base = self->frame + t->stack_return;
         if (code_byval_indirect(t, f->return_layout)) {
             unsigned pointer = indirect_result_register(t, f->loc, &reg);
-            self->stack_store(f->loc, pointer, self->return_slot, 0);
+            self->stack_store(f->loc, pointer, self->frame_slots.result, 0);
         }
         for (a = 0; a < f->argc; ++a) {
             types::Byval b = f->def[a].byval;
@@ -1586,22 +1621,22 @@ impl Emitter {
             if (size > self->reserve)
                 self->reserve = size;
         }
-        self->link_slot = self->reserve + 8 * slots;
-        self->frame = self->link_slot + 8 * self->save_link;
+        self->frame_slots.link = self->reserve + 8 * slots;
+        self->frame = self->frame_slots.link + 8 * self->save_link;
         if (self->save_link && t->frame_register < 64) {
-            self->frame_record = align_up(self->link_slot, 16);
-            self->link_slot = self->frame_record + 8;
-            self->frame = self->frame_record + 16;
+            self->frame_slots.record = align_up(self->frame_slots.link, 16);
+            self->frame_slots.link = self->frame_slots.record + 8;
+            self->frame = self->frame_slots.record + 16;
         }
         self->preserved_slot = self->frame;
         for (types::uint64_t registers = self->preserved; registers; registers >>= 1)
             self->frame += 8 * (unsigned)(registers & 1);
         if (t->save_scratch) {
-            self->scratch_slot = self->frame;
+            self->frame_slots.scratch = self->frame;
             self->frame += 8;
         }
         if (f->return_layout.size) {
-            self->return_slot = self->frame;
+            self->frame_slots.result = self->frame;
             self->frame += code_byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
         }
         for (a = 0; a < f->argc; ++a) {
@@ -1631,17 +1666,17 @@ impl Emitter {
             f->stack_adjust_end = (unsigned)(self->code->size - f->offset);
         }
         if (self->save_link) {
-            self->stack_store(f->loc, t->link, self->link_slot, 0);
+            self->stack_store(f->loc, t->link, self->frame_slots.link, 0);
             if (t->frame_register < 64) {
-                self->stack_store(f->loc, t->frame_register, self->frame_record, 0);
-                self->stack_address(f->loc, t->frame_register, self->frame_record);
+                self->stack_store(f->loc, t->frame_register, self->frame_slots.record, 0);
+                self->stack_address(f->loc, t->frame_register, self->frame_slots.record);
             }
         }
         if (t->save_scratch) {
-            self->stack_store(f->loc, t->scratch[2], self->scratch_slot, 0);
+            self->stack_store(f->loc, t->scratch[2], self->frame_slots.scratch, 0);
             if (t->format == types::OBJECT_COFF) {
                 f->scratch_save_end = (unsigned)(self->code->size - f->offset);
-                f->scratch_offset = self->scratch_slot;
+                f->scratch_offset = self->frame_slots.scratch;
             }
         }
         self->transfer_preserved(f->loc, 0);
@@ -1675,11 +1710,11 @@ impl Emitter {
                     self->return_value(op);
                     self->transfer_preserved(op->loc, 1);
                     if (t->save_scratch)
-                        self->stack_load(op->loc, t->scratch[2], self->scratch_slot);
+                        self->stack_load(op->loc, t->scratch[2], self->frame_slots.scratch);
                     if (self->save_link) {
-                        self->stack_load(op->loc, t->link, self->link_slot);
+                        self->stack_load(op->loc, t->link, self->frame_slots.link);
                         if (t->frame_register < 64)
-                            self->stack_load(op->loc, t->frame_register, self->frame_record);
+                            self->stack_load(op->loc, t->frame_register, self->frame_slots.record);
                     }
                     if (self->frame)
                         self->adjust_stack(op->loc, self->frame);
@@ -2066,6 +2101,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
     int main_id = -1;
     e.code = code;
     e.target = target;
+    e.move_wide = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {

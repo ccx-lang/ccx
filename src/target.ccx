@@ -254,6 +254,87 @@ static void parse_compare_branch(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_move_wide(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::MOVE_WIDE_RULES] = {
+        "const.wide.zero", "const.wide.ones", "const.wide.insert"
+    };
+    source::Location loc = p->loc;
+    unsigned first = t->rule_count;
+    abi::expect(p, "{");
+    while (abi::take(p, "insn"))
+        parse_instruction(t, p);
+    while (abi::take(p, "rule"))
+        parse_rule(t, p);
+    abi::expect(p, "}");
+    if (t->rule_count != first + types::MOVE_WIDE_RULES)
+        abi::fail(loc, "wide immediates require exactly their own rules", t->name);
+    /* Odd upper endpoints establish the ranges and exclude alignment constraints. */
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 65535, 3};
+    for (unsigned i = 0; i < types::MOVE_WIDE_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!rule || rule < &t->rules[first] || rule->count != 1 || rule_inputs(t, rule) != 7 ||
+            abi::target_bytes(t, rule) != 4 || !abi::target_fits(t, rule, upper))
+            abi::fail(loc, "invalid wide immediate rule", names[i]);
+        t->optimization.move_wide[i] = (types::uint16_t)(rule - t->rules + 1);
+    }
+}
+
+static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
+{
+    if (t->format != types::OBJECT_MACHO || t->machine != 0x0100000c ||
+        abi::strcmp(t->arch, "aarch64") || abi::strcmp(t->abi, "darwin"))
+        abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin", t->name);
+    if (!abi::target_rule(t, "add.wrap.i64.imm"))
+        abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
+    do {
+        source::Location reg_loc = p->loc;
+        unsigned reg = abi::bounded(p, 63);
+        types::uint64_t bit = 1ULL << reg;
+        if (reg < 12 || reg > 17 || (regs & bit))
+            abi::fail(reg_loc, "invalid or overlapping leaf allocation register", t->name);
+        regs |= bit;
+        t->registers.leaf |= bit;
+    } while (!abi::take(p, ";"));
+    if (abi::take(p, "abi.call.preserved")) {
+        do {
+            source::Location reg_loc = p->loc;
+            unsigned reg = abi::bounded(p, 63);
+            types::uint64_t bit = 1ULL << reg;
+            if (reg < 19 || reg > 28 || (regs & bit))
+                abi::fail(reg_loc, "invalid or overlapping preserved allocation register", t->name);
+            regs |= bit;
+            t->registers.preserved |= bit;
+        } while (!abi::take(p, ";"));
+    }
+    if (abi::take(p, "abi.direct.instructions")) {
+        do {
+            char instruction_name[types::NAME_SIZE];
+            source::Location instruction_loc = p->loc;
+            abi::name(p, instruction_name);
+            unsigned index = instruction_id(t, instruction_name);
+            if (index == t->instruction_count)
+                abi::fail(instruction_loc, "unknown direct instruction", instruction_name);
+            if (t->registers.direct_instructions[index])
+                abi::fail(instruction_loc, "duplicate direct instruction", instruction_name);
+            t->registers.direct_instructions[index] = 1;
+        } while (!abi::take(p, ";"));
+    }
+    const char *optimization = p->token_start;
+    if (abi::take(p, "opt.sum.i64"))
+        parse_vector_sum(t, p);
+    if (abi::take(p, "opt.compare.branch"))
+        parse_compare_branch(t, p);
+    if (abi::take(p, "opt.move.wide"))
+        parse_move_wide(t, p);
+    if (p->token_start != optimization) {
+        types::Digest digest;
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, optimization, (types::size_t)(p->token_start - optimization));
+        abi::digest_finish(&digest, t->optimization.digest);
+    }
+}
+
 static int patched_rule(const char *name)
 {
     return !abi::strcmp(name, "call") || !abi::strcmp(name, "jump") || !abi::strcmp(name, "branch.zero") ||
@@ -754,56 +835,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         parse_rule(t, p);
     const char *allocation = p->token_start;
     if (abi::take(p, "abi.leaf.registers")) {
-        if (t->format != types::OBJECT_MACHO || t->machine != 0x0100000c ||
-            abi::strcmp(t->arch, "aarch64") || abi::strcmp(t->abi, "darwin"))
-            abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin", t->name);
-        if (!abi::target_rule(t, "add.wrap.i64.imm"))
-            abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
-        do {
-            source::Location reg_loc = p->loc;
-            unsigned reg = abi::bounded(p, 63);
-            types::uint64_t bit = 1ULL << reg;
-            if (reg < 12 || reg > 17 || (regs & bit))
-                abi::fail(reg_loc, "invalid or overlapping leaf allocation register", t->name);
-            regs |= bit;
-            t->registers.leaf |= bit;
-        } while (!abi::take(p, ";"));
-        if (abi::take(p, "abi.call.preserved")) {
-            do {
-                source::Location reg_loc = p->loc;
-                unsigned reg = abi::bounded(p, 63);
-                types::uint64_t bit = 1ULL << reg;
-                if (reg < 19 || reg > 28 || (regs & bit))
-                    abi::fail(reg_loc, "invalid or overlapping preserved allocation register", t->name);
-                regs |= bit;
-                t->registers.preserved |= bit;
-            } while (!abi::take(p, ";"));
-        }
-        if (abi::take(p, "abi.direct.instructions")) {
-            do {
-                char instruction_name[types::NAME_SIZE];
-                source::Location instruction_loc = p->loc;
-                abi::name(p, instruction_name);
-                unsigned index = instruction_id(t, instruction_name);
-                if (index == t->instruction_count)
-                    abi::fail(instruction_loc, "unknown direct instruction", instruction_name);
-                types::uint64_t bit = 1ULL << index;
-                if (t->registers.direct_instructions & bit)
-                    abi::fail(instruction_loc, "duplicate direct instruction", instruction_name);
-                t->registers.direct_instructions |= bit;
-            } while (!abi::take(p, ";"));
-        }
-        const char *optimization = p->token_start;
-        if (abi::take(p, "opt.sum.i64"))
-            parse_vector_sum(t, p);
-        if (abi::take(p, "opt.compare.branch"))
-            parse_compare_branch(t, p);
-        if (p->token_start != optimization) {
-            types::Digest digest;
-            abi::digest_init(&digest);
-            abi::digest_update(&digest, optimization, (types::size_t)(p->token_start - optimization));
-            abi::digest_finish(&digest, t->optimization.digest);
-        }
+        parse_register_allocation(t, p, regs);
         /* Optimization choices affect the object cache, while the object ABI is identical. */
         *profile_end = allocation;
     }

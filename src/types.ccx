@@ -19,7 +19,7 @@ export enum {
     COFF_SYMBOL_SIZE = 18,
     COFF_RELOC_OVERFLOW = 0x01000000,
     COFF_AMD64_ADDR32NB = 3,
-    MAX_INSNS = 64,
+    MAX_INSNS = 80,
     MAX_RULES = 128,
     MAX_RULE_STEPS = 8,
     MAX_TARGET_SYSCALLS = 32,
@@ -124,16 +124,19 @@ export typedef struct {
 
 export typedef struct {
     unsigned args[MAX_REG_ARGS], argc;
-    uint64_t leaf, preserved, direct_instructions;
+    uint64_t leaf, preserved;
+    uint8_t direct_instructions[MAX_INSNS];
 } TargetRegisters;
 
 /* Each condition's index differs from its complement in the low bit. */
 export enum { BRANCH_EQ, BRANCH_NE, BRANCH_LT_S, BRANCH_GE_S, BRANCH_LT_U, BRANCH_GE_U, BRANCH_CONDITIONS };
+export enum { MOVE_WIDE_ZERO, MOVE_WIDE_ONES, MOVE_WIDE_INSERT, MOVE_WIDE_RULES };
 
 export typedef struct {
     unsigned vector_sum_alignment;
     /* One-based lowering rules for a flag-setting compare and its branches. */
     uint16_t compare_flags, compare_branch[BRANCH_CONDITIONS];
+    uint16_t move_wide[MOVE_WIDE_RULES];
     unsigned char digest[DIGEST_SIZE];
 } TargetOptimization;
 

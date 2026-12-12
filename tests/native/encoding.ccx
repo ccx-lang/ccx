@@ -243,6 +243,66 @@ void rejects_wasm32_with_wide_pointer_layout(void)
     rejects(wasm, "layout 4 4 4;", "layout 4 4 8;", 0, 0);
 }
 
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_wide_immediates_at_operand_bounds(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    const char *names[] = {"const.wide.zero", "const.wide.ones", "const.wide.insert"};
+    unsigned opcodes[] = {0xd2800000, 0x92800000, 0xf2800000};
+    types::int64_t lower[types::MAX_OPERANDS] = {0, 0, 0};
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 65535, 3};
+    for (unsigned i = 0; i < types::MOVE_WIDE_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules[target.optimization.move_wide[i] - 1]);
+        assert(abi::target_word(&target, rule, lower, here) == opcodes[i]);
+        assert(abi::target_word(&target, rule, upper, here) == (opcodes[i] | 0x7fffff));
+    }
+}
+
+#test[exit=1, stderr="wide immediates require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_wide_immediate_rules(void)
+{
+    rejects(arm_macos, "rule const.wide.insert movk.wide ($0, $1, $2);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, comparison, unary]
+void rejects_unknown_wide_immediate_rule(void)
+{
+    rejects(arm_macos, "rule const.wide.insert", "rule const.wide.unexpected", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_wide_immediate_rule_missing_lane(void)
+{
+    rejects(arm_macos, "movk.wide ($0, $1, $2)", "movk.wide ($0, $1, 0)", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_multi_instruction_wide_immediate_rule(void)
+{
+    rejects(arm_macos, "movk.wide ($0, $1, $2);", "{ movk.wide ($0, $1, $2); ret (); }", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_oversized_wide_immediate_instruction(void)
+{
+    rejects(arm_macos, "insn movk.wide 0xf2800000", "insn movk.wide 0xf2800000 size 8", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, comparison, unary]
+void rejects_wide_immediate_rule_with_short_lane(void)
+{
+    rejects(arm_macos, "insn movk.wide 0xf2800000 (u 5 0, u 16 0, u 2 0) { 0 5 0 0; 5 16 1 0; 21 2 2 0; }",
+            "insn movk.wide 0xf2800000 (u 5 0, u 16 0, u 1 0) { 0 5 0 0; 5 16 1 0; 21 1 2 0; }", 0, 0);
+}
+
 #test[exit=1]
 #mutate[abi::target_word, constant]
 void rejects_two_instruction_word(void)
