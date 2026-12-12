@@ -284,3 +284,202 @@ void enforces_import_body_and_signature_limits(void)
     declaration_arguments[1].narrow = types::ARG_I8U;
     assert(!inline_signature_matches(&body, &declaration));
 }
+
+#test
+#mutate[unsigned_bound, arithmetic, comparison, bitwise, return, unary]
+#mutate[bound_loop_shape, arithmetic, comparison, bitwise, return, unary]
+#mutate[is_bounds_fallback, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_bound_loop, arithmetic, comparison, bitwise, return, unary]
+#mutate[write_bound_block, arithmetic, comparison, bitwise, return, unary]
+#mutate[apply_bound_loop, arithmetic, comparison, bitwise, return, unary]
+#mutate[version_bound_loop, arithmetic, comparison, bitwise, return, unary]
+void versions_a_checked_loop_and_merges_its_exit_values(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "bounds.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @bounds(%start: i64, %length: i64, %limit: i64) -> i64 {\nccx.bound.fast.1:\n"
+                     "  br prepare\nprepare:\n"
+                     "  br head(%start, 17)\n"
+                     "head(%i: i64, %total: i64):\n  %more = cmp lt.u i64 %i, %limit\n"
+                     "  %done = cmp eq i32 %more, 0\n  cbr i32 %done, exit(%i), check(%i)\n"
+                     "trap:\n  unreachable\n"
+                     "check(%forwarded: i64):\n  %inside = cmp lt.u i64 %i, %length\n"
+                     "  %outside = cmp eq i32 %inside, 0\n  cbr i32 %outside, trap, body(%forwarded)\n"
+                     "body(%value: i64):\n  %sum = add.wrap.i64 %total, %value\n"
+                     "  %next = add.wrap.i64 %i, 1\n  br head(%next, %sum)\n"
+                     "exit(%last: i64):\n  %delta = sub.wrap.i64 %total, %last\n"
+                     "  %with_index = add.wrap.i64 %delta, %i\n  %result = add.wrap.i64 %with_index, %total\n"
+                     "  ret %result\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = &m->functions[0];
+    LoopGraph graph;
+    LoopOrder loops = {0};
+    assert(loop_graph(&graph, f));
+    loop_order(&graph, &loops);
+    unsigned prepare = (unsigned)abi::ir_block(f, "prepare");
+    unsigned head = (unsigned)abi::ir_block(f, "head");
+    unsigned check_id = (unsigned)abi::ir_block(f, "check");
+    unsigned trap_id = (unsigned)abi::ir_block(f, "trap");
+    unsigned exit_id = (unsigned)abi::ir_block(f, "exit");
+    BoundLoop plan = {0};
+    assert(plan_bound_loop(&plan, f, &graph, head));
+    assert(plan.head == head && plan.preheader == prepare && plan.blocks == 3);
+    assert(plan.check == check_id && plan.valid_edge == 1 && plan.exit == exit_id && plan.exit_edge == 0);
+    assert(plan.live_count == 2 && !abi::strcmp(f->def[plan.live[0]].name, "total"));
+    assert(!abi::strcmp(f->def[plan.live[1]].name, "i"));
+    unsigned operations = plan.operations, definitions = plan.definitions;
+    assert(operations == f->operations + 10 && definitions == f->definitions + 13);
+
+    types::Operation *check = &f->op[f->block[check_id].first];
+    check->source_operation = types::SOURCE_HEAP_BOUND;
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    check->source_operation = 0;
+    abi::strcpy(check->args[1].name, "limit");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(check->args[1].name, "total");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(check->args[1].name, "length");
+    abi::strcpy(check->args[0].name, "forwarded");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(check->args[0].name, "i");
+    types::Operation *head_test = &f->op[f->block[head].first];
+    abi::strcpy(head_test->name, "lt.s");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(head_test->name, "lt.u");
+    abi::strcpy(head_test->args[0].name, "start");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(head_test->args[0].name, "i");
+    types::Operation *trap = &f->op[f->block[trap_id].first];
+    trap->kind = types::RET;
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    trap->kind = types::UNREACHABLE;
+
+    types::Operation *head_branch = &f->op[f->block[head].end - 1];
+    types::Edge saved = head_branch->edges[0];
+    head_branch->edges[0] = head_branch->edges[1];
+    head_branch->edges[1] = saved;
+    abi::strcpy(head_branch->args[0].name, "more");
+    types::Operation *check_branch = &f->op[f->block[check_id].end - 1];
+    saved = check_branch->edges[0];
+    check_branch->edges[0] = check_branch->edges[1];
+    check_branch->edges[1] = saved;
+    abi::strcpy(check_branch->args[0].name, "inside");
+    assert(loop_graph(&graph, f));
+
+    PassState state = {0};
+    assert(version_bound_loop(f, &state, &graph, &loops));
+    abi::ir_validate(m);
+    assert(f->blocks == 10 && f->operations == operations && f->definitions == definitions);
+    const types::Operation *dispatch = &f->op[f->block[prepare].first];
+    assert(dispatch->kind == types::COMPARE && dispatch[1].kind == types::CBR);
+    assert(!abi::strcmp(dispatch->args[0].name, "length") && !abi::strcmp(dispatch->args[1].name, "limit"));
+    assert(dispatch[1].edges[0].args[1].integer == 17 && dispatch[1].edges[1].args[1].integer == 17);
+    assert(!abi::strcmp(dispatch[1].edges[1].label, "ccx.bound.fast.2"));
+    const types::Operation *fast_check = &f->op[f->block[prepare + 2].end - 1];
+    assert(fast_check->kind == types::BR && fast_check->edges[0].argc == 1);
+    assert(!abi::strcmp(fast_check->edges[0].label, f->block[prepare + 3].name));
+    int exit = abi::ir_block(f, "exit"), check_block = abi::ir_block(f, "check");
+    assert(exit >= 0 && check_block >= 0 && f->block[exit].argc == 3);
+    assert(f->op[f->block[check_block].end - 1].kind == types::CBR);
+    assert(!abi::strcmp(f->def[f->block[exit].param_base + 1].name, "total"));
+    assert(f->def[f->block[exit].param_base + 1].order == -1);
+    assert(!abi::strcmp(f->def[f->block[exit].param_base + 2].name, "i"));
+    assert(optimize_loops(f, &state) && loop_graph(&graph, f));
+    loops = (LoopOrder){0};
+    loop_order(&graph, &loops);
+    assert(!version_bound_loop(f, &state, &graph, &loops));
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[reserve_bound_copy, arithmetic, comparison, bitwise, return, unary]
+void reserves_copy_only_within_loop_and_ir_budgets(void)
+{
+    types::Function f = {0};
+    BoundLoop plan = {0};
+    plan.blocks = 3;
+    plan.live_count = 2;
+    f.blocks = types::MAX_BLOCKS - plan.blocks;
+    f.operations = types::MAX_IR_OPS - BOUND_GROWTH - 1;
+    f.definitions = types::MAX_VALUES - 13;
+    assert(reserve_bound_copy(&plan, &f, BOUND_GROWTH, 11));
+    assert(plan.operations == types::MAX_IR_OPS && plan.definitions == types::MAX_VALUES);
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH, 12));
+    ++f.blocks;
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH, 11));
+    --f.blocks;
+    ++f.operations;
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH, 11));
+    f.operations = 1;
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH + 1, 11));
+}
+
+#test
+#mutate[bound_loop_shape, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_bound_loop, arithmetic, comparison, bitwise, return, unary]
+void rejects_unsafe_or_full_checked_loop_shapes(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    const char *path = "tests/ir/checked_loop_refusals.ir";
+    char *text = abi::host_read(path);
+    abi::parser_init(&parser, path, text);
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    assert(m->count == 5);
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = &m->functions[i];
+        LoopGraph graph;
+        BoundLoop plan = {0};
+        assert(loop_graph(&graph, f));
+        unsigned head = (unsigned)abi::ir_block(f, "head");
+        assert(!plan_bound_loop(&plan, f, &graph, head));
+    }
+    abi::ir_free_module(m);
+    abi::host_resize(text, 0);
+}
+
+#test
+#mutate[is_bounds_fallback, arithmetic, comparison, bitwise, return, unary, remainder]
+#mutate[next_bound_name, arithmetic, comparison, bitwise, return, unary]
+void recognizes_existing_bound_dispatch_and_avoids_name_collisions(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "dispatch.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @dispatch(%ccx.bound.value.1: i64, %length: i64) -> i64 {\nentry:\n  br dispatch\n"
+                     "dispatch:\n  %slow = cmp lt.u i64 %length, %ccx.bound.value.1\n"
+                     "  cbr i32 %slow, checked, fast\n"
+                     "checked:\n  ret 1\nfast:\n  ret 2\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = &m->functions[0];
+    LoopGraph graph;
+    assert(!loop_graph(&graph, f));
+    BoundLoop plan = {0};
+    const types::Operation *guard = &f->op[f->block[1].first];
+    plan.length = &guard->args[0];
+    plan.limit = &guard->args[1];
+    plan.preheader = 2;
+    assert(is_bounds_fallback(&plan, f, &graph));
+    plan.preheader = 0;
+    assert(!is_bounds_fallback(&plan, f, &graph));
+    plan.preheader = 3;
+    assert(!is_bounds_fallback(&plan, f, &graph));
+    plan.preheader = 2;
+    plan.limit = plan.length;
+    assert(!is_bounds_fallback(&plan, f, &graph));
+    unsigned serial = 0;
+    assert(next_bound_name(f, &serial) == 2 && serial == 2);
+    assert(next_bound_name(f, &serial) == 3 && serial == 3);
+    abi::ir_free_module(m);
+}

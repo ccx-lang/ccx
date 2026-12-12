@@ -1,0 +1,50 @@
+module tests.span_loop_versioning;
+
+typedef unsigned long long U64;
+extern "C" long write(int fd, const void *data, unsigned long size);
+
+static U64 sum(U64 length, U64 start, U64 count, U64 total)
+{
+    U64 data[4] = {3, 5, 7, 11};
+    span U64 view = span_sub(data, 0, length);
+    for (U64 i = start; i < count; ++i)
+        total += view[i];
+    return total;
+}
+
+static U64 visible_sum(U64 length, U64 count)
+{
+    U64 data[4] = {3, 5, 7, 11};
+    span U64 view = span_sub(data, 0, length);
+    U64 total = 0;
+    for (U64 i = 0; i < count; ++i) {
+        write(1, "+", 1);
+        total += view[i];
+    }
+    return total;
+}
+
+static U64 shifted(U64 length, U64 count)
+{
+    U64 data[4] = {3, 5, 7, 11};
+    span U64 view = span_sub(data, 0, length);
+    U64 total = 0;
+    for (U64 i = 0; i < count; ++i)
+        total += view[i + 1];
+    return total;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2)
+        return (int)visible_sum(2, 3);
+    if (argc == 3)
+        return (int)visible_sum(0, 1);
+    if (argc == 4)
+        return (int)shifted(2, 2);
+    if (argc == 5)
+        return (int)visible_sum(4, 2);
+    return sum(0, 0, 0, 13) == 13 && sum(2, 4, 4, 19) == 19 &&
+           sum(2, 0, 2, 27) == 35 && sum(4, 1, 3, 43) == 55 &&
+           sum(4, 0, 4, 71) == 97 && shifted(4, 2) == 12 ? 42 : 1;
+}

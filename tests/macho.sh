@@ -242,6 +242,7 @@ if find_macos_runner "$arch"; then
         sh tests/shifted_logical.sh "$ccx"
         sh tests/edge_results.sh "$ccx"
         sh tests/import_inlining.sh "$ccx"
+        sh tests/span_loop_versioning.sh "$ccx"
     fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)

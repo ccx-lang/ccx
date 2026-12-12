@@ -2853,6 +2853,19 @@ void reuses_only_matching_local_pure_expressions(void)
 
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void limits_checked_loop_versions_per_pass(void)
+{
+    optimize(abi::host_read("tests/ir/checked_loop_versions.ir"));
+    const types::Function *f = function("checked_loops");
+    /* Three transition stores, four checked bodies and three fast bodies. */
+    assert(count(f, types::STORE) == 10 && count(f, types::UNREACHABLE) == 1);
+    run_passes();
+    /* The fourth loop can be optimized on a later pass. */
+    assert(count(f, types::STORE) == 11 && count(f, types::UNREACHABLE) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void folds_proven_integer_ranges(void)
 {
     static const types::int64_t bits[] = {0, 0, 0, 1, 1, 1, 1, 1, 0, 0};

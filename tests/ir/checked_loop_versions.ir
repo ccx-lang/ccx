@@ -1,0 +1,60 @@
+ir 1
+target riscv64-linux-lp64
+
+func @checked_loops(%out: ptr, %limit: i64, %length: i64) -> void {
+entry:
+  br head1(0)
+head1(%i1: i64):
+  %more1 = cmp lt.u i64 %i1, %limit
+  cbr i32 %more1, check1, prepare2
+check1:
+  %inside1 = cmp lt.u i64 %i1, %length
+  cbr i32 %inside1, body1, trap
+body1:
+  store volatile i64 %out, %i1, align 8
+  %next1 = add.wrap.i64 %i1, 1
+  br head1(%next1)
+prepare2:
+  store volatile i64 %out, 12, align 8
+  br head2(0)
+head2(%i2: i64):
+  %more2 = cmp lt.u i64 %i2, %limit
+  cbr i32 %more2, check2, prepare3
+check2:
+  %inside2 = cmp lt.u i64 %i2, %length
+  cbr i32 %inside2, body2, trap
+body2:
+  store volatile i64 %out, %i2, align 8
+  %next2 = add.wrap.i64 %i2, 1
+  br head2(%next2)
+prepare3:
+  store volatile i64 %out, 23, align 8
+  br head3(0)
+head3(%i3: i64):
+  %more3 = cmp lt.u i64 %i3, %limit
+  cbr i32 %more3, check3, prepare4
+check3:
+  %inside3 = cmp lt.u i64 %i3, %length
+  cbr i32 %inside3, body3, trap
+body3:
+  store volatile i64 %out, %i3, align 8
+  %next3 = add.wrap.i64 %i3, 1
+  br head3(%next3)
+prepare4:
+  store volatile i64 %out, 34, align 8
+  br head4(0)
+head4(%i4: i64):
+  %more4 = cmp lt.u i64 %i4, %limit
+  cbr i32 %more4, check4, done
+check4:
+  %inside4 = cmp lt.u i64 %i4, %length
+  cbr i32 %inside4, body4, trap
+body4:
+  store volatile i64 %out, %i4, align 8
+  %next4 = add.wrap.i64 %i4, 1
+  br head4(%next4)
+done:
+  ret
+trap:
+  unreachable
+}

@@ -1,0 +1,103 @@
+ir 1
+target riscv64-linux-lp64
+
+func @multiple_entries(%limit: i64, %length: i64, %select: i32) -> void {
+entry:
+  cbr i32 %select, first, second
+first:
+  br head(0)
+second:
+  br head(1)
+head(%i: i64):
+  %more = cmp lt.u i64 %i, %limit
+  cbr i32 %more, check, exit
+check:
+  %inside = cmp lt.u i64 %i, %length
+  cbr i32 %inside, body, trap
+body:
+  %next = add.wrap.i64 %i, 1
+  br head(%next)
+trap:
+  unreachable
+exit:
+  ret
+}
+
+func @side_check(%limit: i64, %length: i64) -> void {
+entry:
+  br head(0)
+exit:
+  br check
+head(%i: i64):
+  %more = cmp lt.u i64 %i, %limit
+  cbr i32 %more, check, exit
+check:
+  %inside = cmp lt.u i64 %i, %length
+  cbr i32 %inside, body, trap
+body:
+  %next = add.wrap.i64 %i, 1
+  br head(%next)
+trap:
+  unreachable
+}
+
+func @shared_exit(%limit: i64, %length: i64, %skip: i32) -> i64 {
+entry:
+  cbr i32 %skip, bypass, prepare
+bypass:
+  br exit(17)
+prepare:
+  br head(0)
+head(%i: i64):
+  %more = cmp lt.u i64 %i, %limit
+  cbr i32 %more, check, exit(%i)
+check:
+  %inside = cmp lt.u i64 %i, %length
+  cbr i32 %inside, body, trap
+body:
+  %next = add.wrap.i64 %i, 1
+  br head(%next)
+trap:
+  unreachable
+exit(%last: i64):
+  ret %last
+}
+
+func @stack_slot(%limit: i64, %length: i64) -> void {
+entry:
+  br head(0)
+head(%i: i64):
+  %more = cmp lt.u i64 %i, %limit
+  cbr i32 %more, check, exit
+check:
+  %inside = cmp lt.u i64 %i, %length
+  cbr i32 %inside, body, trap
+body:
+  %slot = alloc 8, 8
+  store volatile i64 %slot, %i, align 8
+  %next = add.wrap.i64 %i, 1
+  br head(%next)
+trap:
+  unreachable
+exit:
+  ret
+}
+
+func @full_exit(%limit: i64, %length: i64) -> i64 {
+entry:
+  br head(0)
+head(%i: i64):
+  %more = cmp lt.u i64 %i, %limit
+  cbr i32 %more, check, exit(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+check:
+  %inside = cmp lt.u i64 %i, %length
+  cbr i32 %inside, body, trap
+body:
+  %next = add.wrap.i64 %i, 1
+  br head(%next)
+trap:
+  unreachable
+exit(%p0: i64, %p1: i64, %p2: i64, %p3: i64, %p4: i64, %p5: i64, %p6: i64, %p7: i64, %p8: i64, %p9: i64, %p10: i64, %p11: i64, %p12: i64, %p13: i64, %p14: i64, %p15: i64, %p16: i64, %p17: i64, %p18: i64, %p19: i64, %p20: i64, %p21: i64, %p22: i64, %p23: i64, %p24: i64, %p25: i64, %p26: i64, %p27: i64, %p28: i64, %p29: i64, %p30: i64, %p31: i64):
+  %result = add.wrap.i64 %p31, %i
+  ret %result
+}
