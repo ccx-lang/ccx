@@ -11,6 +11,7 @@ mkdir -p "$out"
 "$ccx" build tests/modules/build.ccx --target-file="targets/$target.target" -o "$out/modules.exe"
 "$ccx" --target="$target" --emit=exe tests/language/boolean.ccx -o "$out/boolean.exe"
 "$ccx" --target="$target" --emit=exe tests/language/nullptr.ccx -o "$out/nullptr.exe"
+"$ccx" --target="$target" --emit=exe tests/language/empty_initializers.ccx -o "$out/empty_initializers.exe"
 "$ccx" --target="$target" --emit=exe tests/language/static_assertions.ccx -o "$out/static_assertions.exe"
 "$ccx" --target="$target" -O1 --emit=exe tests/language/unreachable.ccx -o "$out/unreachable.exe"
 "$ccx" build tests/language/managed_heap_allocator.build --target-file="targets/$target.target" \

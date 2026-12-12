@@ -4,7 +4,7 @@ import tests.heap_owner as owner;
 
 static unsigned long long storage[1024];
 static unsigned used, released_count;
-static unsigned long long released[12];
+static unsigned long long released[16];
 static unsigned long long *latest_payload;
 static unsigned initializations;
 
@@ -48,6 +48,7 @@ struct Fields {
 };
 
 struct Pair { int first, second; };
+struct Padded { char tag; int value; };
 
 static struct Pair comma_result(void)
 {
@@ -125,6 +126,19 @@ export int main(void)
     heap const int values[2] = {initialize_value()};
     if (initializations != 1 || values[0] != 42 || values[1])
         return 6;
+    {
+        heap struct Padded padded[2] = {};
+        const unsigned char *bytes = (const unsigned char *)latest_payload;
+        if (!padded)
+            return 13;
+        for (unsigned i = 0; i < sizeof(struct Padded) * 2; ++i)
+            if (bytes[i])
+                return 13;
+        heap struct Pair cleared[2] = {};
+        heap long long wide[10] = {};
+        if (!cleared || cleared[0].first || cleared[1].second || !wide || wide[0] || wide[9])
+            return 12;
+    }
     struct Pair comma = comma_result();
     struct Pair assignment = assignment_result();
     if (comma.first != 20 || comma.second != 22 || assignment.first != 19 || assignment.second != 23)

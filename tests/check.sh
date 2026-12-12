@@ -1024,6 +1024,14 @@ cmp "$tmp/arrays" "$tmp/arrays_from_ir"
 "$ccx" --emit=ir tests/language/array_initializers.ccx -o "$tmp/array_initializers.ir"
 "$ccx" --emit=exe tests/language/array_initializers.ccx -o "$tmp/array_initializers"
 "$ccx" --emit=exe "$tmp/array_initializers.ir" -o "$tmp/array_initializers_from_ir"
+"$ccx" --emit=ir tests/language/empty_initializers.ccx -o "$tmp/empty_initializers.ir"
+"$ccx" --emit=exe tests/language/empty_initializers.ccx -o "$tmp/empty_initializers"
+"$ccx" --emit=exe "$tmp/empty_initializers.ir" -o "$tmp/empty_initializers_from_ir"
+"$ccx" -O1 --emit=exe tests/language/empty_initializers.ccx -o "$tmp/empty_initializers_optimized"
+printf 'module tests.invalid;\nint main(void) { int values[] = {}; return 0; }\n' > "$tmp/empty_unsized.ccx"
+single_reject 'empty_unsized.ccx:2:22: empty initializer cannot determine array size' "$tmp/empty_unsized.ccx"
+printf 'module tests.invalid;\nstatic int values[] = {};\nint main(void) { return values[0]; }\n' > "$tmp/empty_unsized_static.ccx"
+single_reject 'empty_unsized_static.ccx:2:1: empty initializer cannot determine array size' "$tmp/empty_unsized_static.ccx"
 "$ccx" --emit=ir tests/language/string_initializers.ccx -o "$tmp/string_initializers.ir"
 "$ccx" --emit=exe tests/language/string_initializers.ccx -o "$tmp/string_initializers"
 "$ccx" --emit=exe "$tmp/string_initializers.ir" -o "$tmp/string_initializers_from_ir"
@@ -1191,6 +1199,115 @@ if [ -n "$clang" ]; then
     "$tmp/nullptr_host" || status=$?
     test "$status" = 42
 fi
+# Top-level and static empty braces keep the source view, spelled {0}. The host compiler clears
+# the whole object for an all-zero initializer, padding included.
+cat > "$tmp/empty_view.ccx" <<'SOURCE'
+module tests.empty_view;
+
+struct Point {
+    int *at;
+    int x;
+};
+
+/* Empty braces {} in comments and strings survive the host C view. */
+static const char braces[] = "{}";
+static int number = {};
+static struct Point points[2] = {{}, {&number, 4}};
+
+struct Padded {
+    char tag;
+    int value;
+};
+
+static void idle(void) {}
+
+/* Each round checks the padding that the previous round filled in the same frame. */
+static int padded_round(int round)
+{
+    struct Padded value = {};
+    unsigned char *bytes = (unsigned char *)&value;
+    for (unsigned i = 0; i < sizeof value; ++i) {
+        if (bytes[i])
+            return 0;
+        bytes[i] = 0xa5;
+    }
+    return round + 1;
+}
+
+int main(void)
+{
+    struct Point local = {};
+    struct Point literal = (struct Point){};
+    idle();
+    if (padded_round(0) != 1 || padded_round(1) != 2)
+        return 2;
+    return braces[0] == '{' && !number && points[1].at == &number && !local.at && !literal.x ? 42 : 1;
+}
+SOURCE
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.empty_view %s/empty_view.ccx\nentry tests.empty_view\n' "$tmp" \
+    > "$tmp/empty_view.build"
+"$ccx" build "$tmp/empty_view.build" --emit=host-c -o "$tmp/empty_view.c"
+grep -Fxq 'static int number = {0};' "$tmp/empty_view.c"
+grep -Fxq 'static struct Point points[2] = {{0}, {&number, 4}};' "$tmp/empty_view.c"
+grep -Fxq '    struct Point local = {0};' "$tmp/empty_view.c"
+grep -Fxq '    struct Point literal = (struct Point){0};' "$tmp/empty_view.c"
+grep -Fxq '    struct Padded value = {0};' "$tmp/empty_view.c"
+grep -Fxq '/* Empty braces {} in comments and strings survive the host C view. */' "$tmp/empty_view.c"
+grep -Fxq 'static const char braces[] = "{}";' "$tmp/empty_view.c"
+grep -Fxq 'static void idle(void) {}' "$tmp/empty_view.c"
+# C11 leaves the padding of a nested {0} member unspecified once a sibling runs code, so empty
+# braces nested in an automatic object take the host C from the IR.
+printf 'target targets/riscv64-linux-lp64.target\nmodule tests.empty_initializers tests/language/empty_initializers.ccx\nentry tests.empty_initializers\n' \
+    > "$tmp/empty_initializers.build"
+"$ccx" build "$tmp/empty_initializers.build" --emit=host-c -o "$tmp/empty_initializers.c"
+if grep -Fq 'struct Holder' "$tmp/empty_initializers.c"; then
+    exit 1
+fi
+if [ -n "$clang" ]; then
+    for view in empty_view empty_initializers; do
+        "$clang" -std=c11 -pedantic-errors -Werror "$tmp/$view.c" -o "$tmp/${view}_host"
+        status=0
+        "$tmp/${view}_host" || status=$?
+        test "$status" = 42
+    done
+fi
+# The IR host view names C symbols with the label prefix of the compiler that builds it, so the
+# view from an ELF or a Mach-O manifest links C code built for the host either way.
+cat > "$tmp/empty_external.ccx" <<'SOURCE'
+module tests.empty_external;
+struct Padded { char tag; int value; };
+struct Holder { struct Padded inner; long long wide; };
+extern "C" long long next_value(void);
+extern "C" int c_offset;
+extern "C" int ccx_bias = 2;
+extern "C" int ccx_seed(void) { return 5; }
+int main(void)
+{
+    struct Holder holder = {{}, next_value()};
+    if (holder.inner.tag || holder.inner.value || c_offset != 30)
+        return 1;
+    return (int)holder.wide + 5;
+}
+SOURCE
+cat > "$tmp/empty_external_c.c" <<'SOURCE'
+int c_offset = 30;
+extern int ccx_bias;
+int ccx_seed(void);
+long long next_value(void) { return c_offset + ccx_seed() + ccx_bias; }
+SOURCE
+for view_target in riscv64-linux-lp64 aarch64-macos-lp64; do
+    printf 'target targets/%s.target\nmodule tests.empty_external %s/empty_external.ccx\nentry tests.empty_external\n' \
+        "$view_target" "$tmp" > "$tmp/empty_external.build"
+    "$ccx" build "$tmp/empty_external.build" --emit=host-c -o "$tmp/empty_external_$view_target.c"
+    grep -Fq '__asm__(CCX_NATIVE "next_value")' "$tmp/empty_external_$view_target.c"
+    if [ -n "$clang" ]; then
+        "$clang" -std=c11 -pedantic-errors -Werror "$tmp/empty_external_$view_target.c" "$tmp/empty_external_c.c" \
+            -o "$tmp/empty_external_host"
+        status=0
+        "$tmp/empty_external_host" || status=$?
+        test "$status" = 42
+    fi
+done
 
 cat > "$tmp/nullptr_provider.ccx" <<'SOURCE'
 module tests.nullptr_provider;
@@ -1843,6 +1960,7 @@ for profile in aarch64-linux-lp64 x86-64-linux-lp64; do
     "$ccx" --target="$profile" --emit=exe tests/language/layout_c11.ccx -o "$tmp/${arch}_layout_c11"
     "$ccx" --target="$profile" --emit=exe tests/language/unions.ccx -o "$tmp/${arch}_unions"
     "$ccx" --target="$profile" --emit=exe tests/language/string_initializers.ccx -o "$tmp/${arch}_string_initializers"
+    "$ccx" --target="$profile" --emit=exe tests/language/empty_initializers.ccx -o "$tmp/${arch}_empty_initializers"
     "$ccx" --target="$profile" --emit=exe tests/language/constant_expressions.ccx -o "$tmp/${arch}_constant_expressions"
     sed "s/riscv64-linux-lp64/$profile/" "$tmp/unaligned_volatile.ir" > "$tmp/${arch}_memory_alignment.ir"
     "$ccx" --emit=exe "$tmp/${arch}_memory_alignment.ir" -o "$tmp/${arch}_memory_alignment"
@@ -2022,6 +2140,9 @@ if find_linux_runner riscv64; then
     run_target "$tmp/arrays"
     run_target "$tmp/array_initializers"
     run_target "$tmp/array_initializers_from_ir"
+    run_target "$tmp/empty_initializers"
+    run_target "$tmp/empty_initializers_from_ir"
+    run_target "$tmp/empty_initializers_optimized"
     run_target "$tmp/string_initializers"
     run_target "$tmp/string_initializers_from_ir"
     run_target "$tmp/long_string"
@@ -2083,7 +2204,7 @@ for machine in aarch64 x86_64; do
         runner=$linux_runner
         run_source_trap "$native_profile" "$trap_signal" ${runner:+"$runner"}
         run_managed_heap "$native_profile"
-        for fixture in ir_operations members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers constant_expressions; do
+        for fixture in ir_operations members members_from_ir bitwise boolean nullptr static_assertions integer_widths layout_c11 unions volatile memory_alignment modules modules_platform modules_abi modules_bytes impl_host layout aggregate_views runtime_bootstrap goto aggregate main_args manifest linked string_initializers empty_initializers constant_expressions; do
             run_target "$tmp/${arch}_$fixture"
         done
         if [ "$arch" = x86 ]; then
@@ -2101,7 +2222,7 @@ for machine in arm64 x86_64; do
         arm64) profile=aarch64-macos-lp64; trap_signal=SIGTRAP ;;
         x86_64) profile=x86-64-macos-lp64; trap_signal=SIGILL ;;
     esac
-    for fixture in string_initializers constant_expressions boolean nullptr static_assertions; do
+    for fixture in string_initializers empty_initializers constant_expressions boolean nullptr static_assertions; do
         "$ccx" --target="$profile" --emit=exe "tests/language/$fixture.ccx" -o "$tmp/macos_${machine}_$fixture"
     done
     if find_macos_runner "$machine"; then
@@ -2112,7 +2233,7 @@ for machine in arm64 x86_64; do
         if [ -n "$clang" ]; then
             CCX_TEST_CLANG="$clang" sh tests/language/managed_heap_macos.sh "$ccx" "$profile"
         fi
-        for fixture in string_initializers constant_expressions boolean nullptr static_assertions; do
+        for fixture in string_initializers empty_initializers constant_expressions boolean nullptr static_assertions; do
             status=0
             /usr/bin/arch -"$machine" "$tmp/macos_${machine}_$fixture" || status=$?
             test "$status" = 42

@@ -453,11 +453,11 @@ impl HostIR {
         self->text->append("\"\n");
     }
 
+    /* C symbols take the label prefix of the compiler that builds the host view, so C objects
+       built for the host link whichever target the manifest names. */
     void native_name(const char *name)
     {
-        self->text->append(" __asm__(\"");
-        if (self->target->format == types::OBJECT_MACHO)
-            self->text->append("_");
+        self->text->append(" __asm__(CCX_NATIVE \"");
         self->text->append(name);
         self->text->append("\")");
     }
@@ -1068,6 +1068,11 @@ static void host_preamble(Text *text, const types::Target *target)
     text->append("_Static_assert(sizeof(void *) == ");
     text->decimal(abi::target_pointer_size(target));
     text->append(", \"CCX host view pointer size\");\n");
+    text->append("#ifndef __USER_LABEL_PREFIX__\n"
+                 "#error CCX host view requires __USER_LABEL_PREFIX__\n#endif\n"
+                 "#define CCX_LABEL_TEXT(prefix) #prefix\n"
+                 "#define CCX_LABEL(prefix) CCX_LABEL_TEXT(prefix)\n"
+                 "#define CCX_NATIVE CCX_LABEL(__USER_LABEL_PREFIX__)\n");
     text->append("#define CCX_MEMORY __attribute__((may_alias, aligned(1)))\n"
                  "typedef uint8_t ccx_u8 CCX_MEMORY;\n"
                  "typedef int8_t ccx_s8 CCX_MEMORY;\n"

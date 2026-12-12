@@ -28,6 +28,70 @@ void recognizes_function_attribute_prefixes(void)
 }
 
 #test
+#mutate[zero_store_width, arithmetic, comparison, logical, constant, return]
+void picks_aligned_zero_stores(void)
+{
+    assert(zero_store_width(0, 8, 8) == 8);
+    assert(zero_store_width(8, 16, 8) == 8);
+    assert(zero_store_width(4, 8, 8) == 4);
+    assert(zero_store_width(0, 7, 8) == 4);
+    assert(zero_store_width(4, 7, 8) == 2);
+    assert(zero_store_width(6, 7, 8) == 1);
+    assert(zero_store_width(0, 8, 4) == 4);
+    assert(zero_store_width(0, 6, 2) == 2);
+    assert(zero_store_width(2, 8, 8) == 2);
+    assert(zero_store_width(0, 32, 16) == 8);
+    /* The width never drops to zero, so clearing always advances. */
+    assert(zero_store_width(3, 3, 8) == 1);
+}
+
+#test
+#mutate[empty_braces, branch, return]
+void records_empty_braces_for_the_host_view(void)
+{
+    types::Parser p;
+    types::CSource empty = {"} tail"};
+    types::CSource zero = {"0}"};
+    types::SourceModule *unit = abi::host_resize(0, sizeof *unit);
+    types::Module *module = abi::host_resize(0, sizeof *module);
+    Frontend *frontend = abi::host_resize(0, sizeof *frontend);
+    const char *close;
+    abi::memset(unit, 0, sizeof *unit);
+    abi::memset(module, 0, sizeof *module);
+    frontend->p = &p;
+    frontend->unit = unit;
+    frontend->module = module;
+    frontend->host_c = 1;
+
+    abi::c_parser_init(&p, "empty.ccx", &empty);
+    close = p.token_start;
+    assert(empty_braces(frontend, 0));
+    assert(!abi::strcmp(p.text, "tail"));
+    assert(unit->host_edit_count == 1);
+    assert(unit->host_edits[0].start == close && unit->host_edits[0].end == close);
+    assert(!abi::strcmp(unit->host_edits[0].text, "0"));
+    assert(!module->managed_host_view);
+
+    abi::c_parser_init(&p, "zero.ccx", &zero);
+    assert(!empty_braces(frontend, 1));
+    assert(!abi::strcmp(p.text, "0") && unit->host_edit_count == 1 && !module->managed_host_view);
+
+    /* A nested member of an automatic object needs the IR to clear its padding. */
+    abi::c_parser_init(&p, "empty.ccx", &empty);
+    assert(empty_braces(frontend, 1) && unit->host_edit_count == 2 && module->managed_host_view);
+
+    frontend->host_c = 0;
+    module->managed_host_view = 0;
+    abi::c_parser_init(&p, "empty.ccx", &empty);
+    assert(empty_braces(frontend, 1) && unit->host_edit_count == 2 && !module->managed_host_view);
+
+    abi::host_resize(unit->host_edits, 0);
+    abi::host_resize(unit, 0);
+    abi::host_resize(module, 0);
+    abi::host_resize(frontend, 0);
+}
+
+#test
 #mutate[null_constant, branch, comparison, bitwise, return]
 void classifies_null_pointer_constants(void)
 {
