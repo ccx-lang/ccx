@@ -284,12 +284,19 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
         {"after-inline", "optimize_loop_regions"},
         {"validation", "output"}
     };
-    unsigned index = (*(unsigned *)state)++;
-    (void)elapsed;
+    types::uint64_t *report = state;
+    unsigned index = (unsigned)report[0]++;
     assert(index < sizeof expected / sizeof expected[0]);
     assert(!abi::strcmp(scope, expected[index][0]));
     assert(!abi::strcmp(name, expected[index][1]));
-    assert(runs == (!abi::strcmp(scope, "function") ? 4 : 1));
+    if (!abi::strcmp(scope, "function"))
+        assert(runs == 5);
+    else if (!abi::strcmp(scope, "after-inline"))
+        assert(runs == 2);
+    else
+        assert(runs == 1);
+    assert(elapsed <= abi::host_monotonic_ns() - report[1]);
+    report[2] += elapsed;
 }
 
 #test
@@ -297,8 +304,8 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
 void inlines_owned_calls_in_operand_and_effect_order(void)
 {
     types::ModuleOwnership owners = {0};
-    unsigned records = 0;
-    const types::IRProfile profile = {record_inliner_pipeline, &records};
+    types::uint64_t report[3] = {0}; /* Rows, initial time, and total reported time. */
+    const types::IRProfile profile = {record_inliner_pipeline, report};
     load_target();
     parse("ir 1\ntarget riscv64-linux-lp64\n"
           "extern @unknown() -> i32;\n"
@@ -311,11 +318,14 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
           "func @caller(%ccx.inline.0: i64, %y: i64, %out: ptr) -> i32 {\nentry:\n"
           "  %sum = add.wrap.i64 %ccx.inline.0, %y\n  %p = call ptr @address()\n"
           "  call void @write(%p, 13)\n  call void @write(%out, 9)\n"
-          "  %l = call i32 @less(%sum, %y)\n  ret %l\n}\n");
+          "  %l = call i32 @less(%sum, %y)\n  ret %l\n}\n"
+          "func @another(%out: ptr) -> void {\nentry:\n  call void @write(%out, 19)\n  ret\n}\n");
     for (unsigned i = 0; i < module.count; ++i)
         owners.functions[i] = 1;
+    report[1] = abi::host_monotonic_ns();
     abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
-    assert(records == 15);
+    assert(report[0] == 15);
+    assert(report[2] <= abi::host_monotonic_ns() - report[1]);
     const types::Function *f = function("caller");
     check_tables(f);
     assert(f->operations == 6 && !count(f, types::CALL));
@@ -333,6 +343,10 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
     named(&f->op[4].args[0], "sum");
     named(&f->op[4].args[1], "y");
     named(&f->op[5].args[0], f->def[f->op[4].result].name);
+    f = function("another");
+    assert(f->operations == 2 && f->op[0].kind == types::STORE && f->op[0].volatile_access);
+    named(&f->op[0].args[0], "out");
+    literal(&f->op[0].args[1], 19);
 }
 
 #test
