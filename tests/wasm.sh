@@ -364,7 +364,7 @@ if [ "$mode" = '--compile-only' ]; then
 fi
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 1344; ++i) printf "extern @f%d() -> i32;\n", i }'
+    awk 'BEGIN { for (i = 0; i < 1408; ++i) printf "extern @f%d() -> i32;\n", i }'
 } > "$tmp/function-limit.o"
 reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
     --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"

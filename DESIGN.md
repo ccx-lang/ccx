@@ -430,7 +430,7 @@ mkdir -p build
 - 用 `extern @name(%arg: i32) -> i32;` 声明跨对象函数。间接调用 `%r = icall i32 %callback(i32 41)` 显式记录参数类型。聚合用 `byval(大小, 对齐)` 记录跨调用布局。聚合返回通过 `call byval(大小, 对齐) %dest, @f(...)` 指定结果存储。
 - RV64 小聚合使用寄存器、栈或两者，大聚合通过指向调用方副本的地址传递。AArch64 的大聚合返回地址使用 `x8`，放不进剩余参数寄存器的小聚合完整进入栈。x86-64 的大聚合参数按值落栈，返回使用隐藏指针。[RISC-V 整数调用约定](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#integer-calling-convention) · [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
-当前 IR 模块可容纳 1344 个函数和 4096 个全局对象。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，机器码区上限为 4 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx)
+当前 IR 模块可容纳 1408 个函数和 4096 个全局对象。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，机器码区上限为 4 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx)
 
 `make check` 运行编译、编码、对象互操作和优化回归。原生单测默认只运行基线范围，变异得分由 `make quality` 运行，设置 `CCX_NATIVE_SCOPE=full` 时 `make check` 也运行完整范围。执行目标程序所需运行环境和提交门禁见 [开发门禁](#开发门禁)。五个目标的重建流程见 [零依赖与自举](#零依赖与自举)。
 
