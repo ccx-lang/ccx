@@ -126,13 +126,14 @@ typedef struct {
     LoopSample samples[LOOP_PHASES];
     types::uint64_t started;
     unsigned phase;
+    types::IRClock clock;
 } LoopProfile;
 
 static void profile_loop_phase(LoopProfile *profile, unsigned phase)
 {
     if (!profile)
         return;
-    types::uint64_t now = abi::host_monotonic_ns();
+    types::uint64_t now = profile->clock();
     if (profile->phase < LOOP_PHASES)
         profile->samples[profile->phase].elapsed += now - profile->started;
     profile->phase = phase;
@@ -4108,10 +4109,10 @@ static void run_function_passes(unsigned index, PassState *state, const Pipeline
     preserve_analyses(&state->flow, 0);
     abi::memset(state->removed, 0, sizeof state->removed);
     for (unsigned i = 0; i < schedule->count; ++i) {
-        types::uint64_t begin = timings ? abi::host_monotonic_ns() : 0;
+        types::uint64_t begin = timings ? pipeline->profile->clock() : 0;
         preserve_analyses(&state->flow, schedule->passes[i].run(f, state));
         if (timings)
-            timings[i] += abi::host_monotonic_ns() - begin;
+            timings[i] += pipeline->profile->clock() - begin;
     }
 }
 
@@ -4185,8 +4186,10 @@ static void run_passes(types::Module *module, const types::Target *target, void 
     LoopProfile loops = {0};
     unsigned functions = 0;
     static_assert(sizeof wasm_local_passes <= sizeof basic_passes);
-    if (timings)
+    if (timings) {
         abi::memset(timings, 0, sizeof samples);
+        loops.clock = profile->clock;
+    }
     state.fast_memcpy = abi::host_has_fast_memcpy();
     state.split_aggregates = module->optimization == types::OPT_BASIC;
     state.pointer_width = abi::target_pointer_size(target);
@@ -4221,11 +4224,11 @@ static void run_passes(types::Module *module, const types::Target *target, void 
         if (timings) {
             abi::memset(timings, 0, sizeof samples);
             abi::memset(loops.samples, 0, sizeof loops.samples);
-            begin = abi::host_monotonic_ns();
+            begin = profile->clock();
         }
         unsigned changed = inline_module_calls(&state, pipeline, timings);
         if (timings) {
-            types::uint64_t elapsed = abi::host_monotonic_ns() - begin;
+            types::uint64_t elapsed = profile->clock() - begin;
             for (unsigned i = 0; i < schedule->count; ++i)
                 elapsed -= timings[i];
             profile->record(profile->state, "module", schedule->inline_pass, 1, elapsed);

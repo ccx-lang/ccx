@@ -274,6 +274,13 @@ void keeps_checks_for_heap_slots_that_cannot_be_snapshotted(void)
     }
 }
 
+static types::uint64_t profile_ticks;
+
+static types::uint64_t test_profile_clock(void)
+{
+    return ++profile_ticks;
+}
+
 static void record_inliner_pipeline(void *state, const char *scope, const char *name, unsigned runs,
                                     types::uint64_t elapsed)
 {
@@ -313,7 +320,10 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
     assert(!abi::strcmp(scope, expected[index].scope));
     assert(!abi::strcmp(name, expected[index].name));
     assert(runs == expected[index].runs);
-    assert(elapsed <= abi::host_monotonic_ns() - report[1]);
+    assert(elapsed <= profile_ticks - report[1]);
+    /* Sixteen nested function passes leave seventeen one-tick gaps. */
+    if (!abi::strcmp(scope, "module"))
+        assert(elapsed == 17);
     if (abi::strcmp(scope, "loop") && abi::strcmp(scope, "after-inline-loop"))
         report[2] += elapsed;
 }
@@ -336,7 +346,7 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
 {
     types::ModuleOwnership owners = {0};
     types::uint64_t report[4] = {0}; /* Pass rows, start time, total elapsed, analysis rows. */
-    const types::IRProfile profile = {record_inliner_pipeline, report, record_inliner_analysis};
+    const types::IRProfile profile = {record_inliner_pipeline, report, record_inliner_analysis, test_profile_clock};
     load_target();
     parse("ir 1\ntarget riscv64-linux-lp64\n"
           "extern @unknown() -> i32;\n"
@@ -355,10 +365,11 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
           "head:\n  cbr i32 %cond, head, done\ndone:\n  ret\n}\n");
     for (unsigned i = 0; i < module.count; ++i)
         owners.functions[i] = 1;
-    report[1] = abi::host_monotonic_ns();
+    profile_ticks = 0;
+    report[1] = test_profile_clock();
     abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
     assert(report[0] == 25 && report[3] == 4);
-    assert(report[2] <= abi::host_monotonic_ns() - report[1]);
+    assert(report[2] <= profile_ticks - report[1]);
     const types::Function *f = function("caller");
     check_tables(f);
     assert(f->operations == 6 && !count(f, types::CALL));

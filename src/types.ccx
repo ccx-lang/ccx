@@ -191,6 +191,67 @@ export typedef struct {
 
 export typedef enum { OPT_NONE, OPT_BASIC } Optimization;
 export typedef enum { I32, I64, PTR, VOID } Type;
+
+export typedef enum {
+    META_NONE, META_BOOL, META_INT, META_UINT, META_RANGE, META_RATIO, META_STRING,
+    META_LOCATION, META_TYPE, META_ANCHOR, META_NODE, META_LIST, META_RECORD, META_BYTES
+} MetaTag;
+
+/* References are one-based IDs in the owning pool. Scalars use a and b directly. */
+export typedef struct {
+    MetaTag tag;
+    uint32_t reserved;
+    uint64_t a, b;
+} MetaValue;
+
+export typedef struct {
+    uint32_t name, reserved;
+    MetaValue value;
+} MetaField;
+
+export typedef struct {
+    void *data;
+    unsigned count, capacity;
+} MetaBuffer;
+
+export typedef struct {
+    unsigned first, count, hash;
+} MetaSlice;
+
+export typedef struct {
+    MetaBuffer data, slices;
+    unsigned *slots;
+    unsigned slot_count;
+} MetaIntern;
+
+export typedef struct {
+    unsigned kind, fields, parent;
+    int distinct, discarded;
+} MetaNode;
+
+/* Registered node kinds use an exact, named field schema. */
+export typedef struct {
+    const char *name;
+    const char *const *fields;
+    const MetaTag *tags;
+    unsigned count;
+} MetaKind;
+
+export typedef enum {
+    META_NO_ENTITY, META_FUNCTION, META_GLOBAL, META_BLOCK, META_OPERATION, META_DEFINITION
+} MetaEntity;
+
+export typedef struct {
+    MetaIntern bytes, lists, records;
+    MetaBuffer nodes, anchors, declarations;
+    MetaIntern text_labels;
+    MetaBuffer text_nodes, text_order;
+    MetaBuffer pass_shapes, pass_bytes;
+    unsigned *node_slots;
+    unsigned node_slot_count, value_node_count, local_anchors;
+    int pending_retirement;
+} MetaPool;
+
 export typedef enum { ARG_DEFAULT, ARG_I8S, ARG_I8U, ARG_I16S, ARG_I16U } ArgumentType;
 export typedef enum {
     BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS,
@@ -269,6 +330,7 @@ export typedef struct {
     unsigned source_target, source_fallthrough;
     /* One-based operation index of an associated source condition or short-circuit operation. */
     unsigned source_condition;
+    uint32_t anchor;
     Byval return_layout;
     /* Ordinary operands, the branch condition, or the prefix of call arguments. */
     Value args[IR_INLINE_ARGS];
@@ -287,12 +349,14 @@ export typedef struct {
     int block, order;
     Byval byval;
     ArgumentType narrow;
+    uint32_t anchor;
 } Definition;
 
 export typedef struct {
     Location loc;
     char name[NAME_SIZE];
     unsigned param_base, argc, first, end;
+    uint32_t anchor;
 } Block;
 
 export typedef struct {
@@ -307,6 +371,7 @@ export typedef struct {
     Operation *op;
     OperandPool operand_pool;
     unsigned def_capacity, block_capacity, op_capacity;
+    uint32_t anchor;
     size_t offset, size;
     /* Win64 unwind offsets point to the instruction ends, relative to the function.
        The save slot itself is relative to RSP after stack allocation. */
@@ -342,6 +407,7 @@ export typedef struct {
     Storage storage;
     int declared, internal, link_untyped;
     int link_absolute; /* The linker stores an absolute address in offset for ELF SHN_ABS. */
+    uint32_t anchor;
     size_t offset;
     unsigned char *initial;
 } Global;
@@ -383,6 +449,7 @@ export typedef struct {
     unsigned coverage_storage; /* One-based index of the runtime counter-base pointer. */
     int managed_host_view;
     Optimization optimization;
+    MetaPool *attributes; /* Owned by this module and allocated on demand. */
 } Module;
 
 export typedef struct {
@@ -407,11 +474,13 @@ export typedef void (*IRPassRecord)(void *state, const char *scope, const char *
                                    unsigned runs, uint64_t elapsed);
 
 export typedef void (*IRAnalysisRecord)(void *state, const char *name, unsigned hits, unsigned rebuilds);
+export typedef uint64_t (*IRClock)(void);
 
 export typedef struct {
     IRPassRecord record;
     void *state;
     IRAnalysisRecord analysis;
+    IRClock clock;
 } IRProfile;
 
 export typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS, FIX_SHORT_CALL } FixKind;
