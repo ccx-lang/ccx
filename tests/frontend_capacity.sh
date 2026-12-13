@@ -113,6 +113,29 @@ MANIFEST
 grep -Fxq 'reused 2' "$tmp/functions.stats"
 cmp "$tmp/functions-cold" "$tmp/functions-warm"
 
+# The first heap subscript adds the 33rd function while parsing the call's arguments.
+cat > "$tmp/growing-call.ccx" <<'SOURCE'
+module capacity.growth;
+static int combine(int left, int right) { return left * 5 + right; }
+static heap int make_values(void) {
+    heap int values[1] = {8};
+    return values;
+}
+SOURCE
+awk 'BEGIN { for (i = 0; i < 26; ++i) printf "extern \"C\" int pad%d(void);\n", i }' >> "$tmp/growing-call.ccx"
+cat >> "$tmp/growing-call.ccx" <<'SOURCE'
+int main(void) {
+    heap int values = make_values();
+    return combine(values[0], 2);
+}
+SOURCE
+"$ccx" --target="$target" --emit=ir "$tmp/growing-call.ccx" -o "$tmp/growing-call.ir"
+test "$(awk '/^(local )?(func|extern) @/ {
+    if ($0 ~ /^extern @__ccx_heap_at\(/) { print count; exit }
+    ++count
+}' "$tmp/growing-call.ir")" -eq 32
+grep -Eq 'call i32 @ccx\.module\.capacity\.growth\.combine\(%v[0-9]+, 2\)' "$tmp/growing-call.ir"
+
 if [ "${3:-}" = --run ]; then
     shift 3
     for executable in "$tmp/mixed" "$tmp/functions-warm"; do
