@@ -1,0 +1,44 @@
+ir 1
+target riscv64-linux-lp64
+
+func @linear(%take: i32, %trace: ptr, %substitute: i64) -> i64 {
+entry:
+  cbr i32 %take, first, other
+first:
+  %before = load volatile i64 %trace, align 8
+  store volatile i64 %trace, 3, align 8
+  br middle(%before)
+other:
+  store volatile i64 %trace, 99, align 8
+  br finish(%substitute)
+middle(%received: i64):
+  %current = load volatile i64 %trace, align 8
+  br tail(%received, %current)
+tail(%earlier: i64, %current_snapshot: i64):
+  %sum = add.wrap.i64 %earlier, %current_snapshot
+  br finish(%sum)
+finish(%result: i64):
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %trace = alloc 8, 8
+  store volatile i64 %trace, 39, align 8
+  %left = call i64 @linear(1, %trace, 9)
+  %left_trace = load volatile i64 %trace, align 8
+  %right = call i64 @linear(0, %trace, 9)
+  %right_trace = load volatile i64 %trace, align 8
+  %a = cmp eq i64 %left, 42
+  %b = cmp eq i64 %left_trace, 3
+  %c = cmp eq i64 %right, 9
+  %d = cmp eq i64 %right_trace, 99
+  %ab = and.i32 %a, %b
+  %cd = and.i32 %c, %d
+  %ok = and.i32 %ab, %cd
+  cbr i32 %ok, passed, failed
+passed:
+  ret 42
+failed:
+  ret 1
+}

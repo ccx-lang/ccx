@@ -257,9 +257,10 @@ jobs:
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" \
               "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/$LLVM_X64.tar.xz"
             echo "$LLVM_X64_SHA256  $RUNNER_TEMP/llvm.tar.xz" | shasum -a 256 -c -
-            # The tests need the driver, its resource directory and llvm-readobj beside it.
+            # Keep the driver, its resource directory and the object tools used by the tests together.
             tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP" "$LLVM_X64/bin/clang" \
-              "$LLVM_X64/bin/clang-20" "$LLVM_X64/bin/llvm-readobj" "$LLVM_X64/lib/clang"
+              "$LLVM_X64/bin/clang-20" "$LLVM_X64/bin/llvm-readobj" "$LLVM_X64/bin/llvm-objdump" \
+              "$LLVM_X64/bin/llvm-nm" "$LLVM_X64/lib/clang"
             rm "$RUNNER_TEMP/llvm.tar.xz"
             clang="$RUNNER_TEMP/$LLVM_X64/bin/clang"
             # Homebrew's LLVM names the SDK in a configuration file. The release package has none.
@@ -268,6 +269,13 @@ jobs:
             brew install llvm@20
             clang="$(brew --prefix llvm@20)/bin/clang"
           fi
+          llvm_bin=$(dirname "$clang")
+          for tool in llvm-readobj llvm-objdump llvm-nm; do
+            if [ ! -x "$llvm_bin/$tool" ]; then
+              echo "::error::Missing LLVM object tool $llvm_bin/$tool"
+              exit 1
+            fi
+          done
           "$clang" --version
           targets=$("$clang" --print-targets)
           for name in aarch64 riscv64 wasm32 x86-64; do
@@ -276,6 +284,7 @@ jobs:
           done
           echo "CCX_TEST_CLANG=$clang" >> "$GITHUB_ENV"
           echo "CCX_MACHO_CLANG=$clang" >> "$GITHUB_ENV"
+          echo "CCX_LLVM_OBJDUMP=$llvm_bin/llvm-objdump" >> "$GITHUB_ENV"
           if [ "$(uname -m)" = arm64 ] && ! arch -x86_64 /usr/bin/true; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi

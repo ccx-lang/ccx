@@ -57,7 +57,7 @@ static void unit_parse(const char *id, const char *text, const types::WasmExport
 {
     unit_load(id);
     abi::strcpy(unit_source, text);
-    abi::module_parse_single("unit.ccx", unit_source, &unit_target, &unit_module, 0, exports, count);
+    abi::module_parse_single("unit.ccx", unit_source, &unit_target, &unit_module, 0, exports, count, 0);
 }
 
 static types::Global *unit_global(const char *name)
@@ -72,7 +72,7 @@ static unsigned unit_addresses(const char *name)
 {
     unsigned count = 0, i;
     for (i = 0; i < unit_module.count; ++i) {
-        const types::Function *function = &unit_module.functions[i];
+        const types::Function *function = unit_module.functions[i];
         for (unsigned j = 0; j < function->operations; ++j)
             if (function->op[j].kind == types::ADDRESS && !abi::strcmp(function->op[j].name, name))
                 ++count;
@@ -92,7 +92,7 @@ static void unit_clobber_stack(void)
 static int unit_located_in(const char *path)
 {
     for (unsigned i = 0; i < unit_module.count; ++i) {
-        const types::Function *function = &unit_module.functions[i];
+        const types::Function *function = unit_module.functions[i];
         for (unsigned j = 0; j < function->operations; ++j)
             if (!function->op[j].loc.path || abi::strcmp(function->op[j].loc.path, path))
                 return 0;
@@ -118,10 +118,10 @@ static int unit_compares_with(const char *name, long constant)
 {
     int index = abi::ir_function(&unit_module, name);
     assert(index >= 0);
-    const types::Function *function = &unit_module.functions[index];
+    const types::Function *function = unit_module.functions[index];
     for (unsigned i = 0; i < function->operations; ++i) {
         const types::Operation *op = &function->op[i];
-        if (op->kind == types::COMPARE && !op->args[1].name[0] && op->args[1].integer == constant)
+        if (op->kind == types::COMPARE && !op->args[1].name[0] && op->args[1].data.integer == constant)
             return 1;
     }
     return 0;
@@ -376,7 +376,7 @@ static int unit_call_arguments(const char *caller, const char *callee)
 {
     int index = abi::ir_function(&unit_module, caller);
     assert(index >= 0);
-    const types::Function *function = &unit_module.functions[index];
+    const types::Function *function = unit_module.functions[index];
     for (unsigned i = 0; i < function->operations; ++i) {
         const types::Operation *op = &function->op[i];
         if (op->kind == types::CALL && !abi::strcmp(op->name, callee))
@@ -408,7 +408,7 @@ void keeps_the_coverage_counter_pointer_in_bss_under_its_link_name(void)
     assert(abi::ir_function(&unit_module, "ccx.coverage.syscall6") >= 0);
     /* A program reads its profile path from the environment. */
     assert(unit_string("CCX_PROFILE_FILE=") && !unit_compares_with("ccx.coverage.start", 3));
-    assert(unit_module.functions[abi::ir_function(&unit_module, "main")].argc == 0);
+    assert(unit_module.functions[abi::ir_function(&unit_module, "main")]->argc == 0);
     assert(unit_call_arguments("ccx.coverage.start", "main") == 0);
 }
 
@@ -420,7 +420,7 @@ void keeps_the_coverage_counter_pointer_in_bss_under_its_link_name(void)
 void declares_the_two_argument_main_of_the_program(void)
 {
     unit_coverage_runtime("riscv64-linux-lp64", 0, 2);
-    const types::Function *main = &unit_module.functions[abi::ir_function(&unit_module, "main")];
+    const types::Function *main = unit_module.functions[abi::ir_function(&unit_module, "main")];
     assert(main->argc == 2 && !main->abi_shape);
     assert(unit_call_arguments("ccx.coverage.start", "main") == 2);
     /* On Linux the start function writes the profile after main returns. */

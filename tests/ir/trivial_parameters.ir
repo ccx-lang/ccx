@@ -1,0 +1,70 @@
+ir 1
+target riscv64-linux-lp64
+
+func @choose(%pick: i32, %input: i64, %trace: ptr) -> i64 {
+entry:
+  cbr i32 %pick, left, right
+left:
+  store volatile i64 %trace, 11, align 8
+  br merge(%input, 7, 3)
+right:
+  store volatile i64 %trace, 22, align 8
+  br merge(%input, 7, 5)
+merge(%same: i64, %factor: i64, %distinct: i64):
+  %scaled = mul.wrap.i64 %same, %factor
+  %result = add.wrap.i64 %scaled, %distinct
+  ret %result
+}
+
+func @licm_passthrough(%base: i64, %width: i64, %limit: i64, %pick: i32, %trace: ptr) -> i64 {
+entry:
+  br head(0, 0)
+head(%index: i64, %sum: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, dispatch, done
+dispatch:
+  cbr i32 %pick, left, right
+left:
+  store volatile i64 %trace, 11, align 8
+  br join(%width)
+right:
+  store volatile i64 %trace, 22, align 8
+  br join(%width)
+join(%stride: i64):
+  %invariant = mul.wrap.i64 %base, %stride
+  %updated = add.wrap.i64 %sum, %invariant
+  %next = add.wrap.i64 %index, 1
+  br head(%next, %updated)
+done:
+  ret %sum
+}
+
+func @main() -> i32 {
+entry:
+  %trace = alloc 8, 8
+  %left = call i64 @choose(1, 5, %trace)
+  %left_trace = load volatile i64 %trace, align 8
+  %right = call i64 @choose(0, 5, %trace)
+  %right_trace = load volatile i64 %trace, align 8
+  %iterations = call i64 @licm_passthrough(2, 7, 3, 1, %trace)
+  %empty = call i64 @licm_passthrough(2, 7, 0, 0, %trace)
+  %loop_trace = load volatile i64 %trace, align 8
+  %a = cmp eq i64 %left, 38
+  %b = cmp eq i64 %left_trace, 11
+  %c = cmp eq i64 %right, 40
+  %d = cmp eq i64 %right_trace, 22
+  %e = cmp eq i64 %iterations, 42
+  %f = cmp eq i64 %empty, 0
+  %g = cmp eq i64 %loop_trace, 11
+  %ab = and.i32 %a, %b
+  %cd = and.i32 %c, %d
+  %ef = and.i32 %e, %f
+  %abcd = and.i32 %ab, %cd
+  %efg = and.i32 %ef, %g
+  %ok = and.i32 %abcd, %efg
+  cbr i32 %ok, correct, incorrect
+correct:
+  ret 42
+incorrect:
+  ret 1
+}

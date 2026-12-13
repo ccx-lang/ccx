@@ -1,0 +1,109 @@
+ir 1
+target aarch64-macos-lp64
+
+global @counter data 8, 8 = {0};
+
+func @leaf_sum(%data: ptr, %count: i64) -> i64 {
+entry:
+  br head(0, 0)
+head(%i: i64, %sum: i64):
+  %more = cmp lt.u i64 %i, %count
+  cbr i32 %more, body, done
+body:
+  %offset = mul.wrap.i64 %i, 8
+  %address = ptradd %data, %offset
+  %item = load i64 %address, align 8
+  %total = add.wrap.i64 %sum, %item
+  %next = add.wrap.i64 %i, 1
+  br head(%next, %total)
+done:
+  ret %sum
+}
+
+func @leaf_swap(%count: i64, %a: i64, %b: i64, %c: i64, %d: i64, %out: ptr) -> void {
+entry:
+  br head(0, %a, %b, %c, %d)
+head(%i: i64, %first: i64, %second: i64, %third: i64, %fourth: i64):
+  %more = cmp lt.u i64 %i, %count
+  cbr i32 %more, body, done
+done:
+  store i64 %out, %first, align 8
+  %one = ptradd %out, 8
+  store i64 %one, %second, align 8
+  %two = ptradd %out, 16
+  store i64 %two, %third, align 8
+  %three = ptradd %out, 24
+  store i64 %three, %fourth, align 8
+  ret
+body:
+  %next = add.wrap.i64 %i, 1
+  br head(%next, %second, %first, %fourth, %third)
+}
+
+func @leaf_scramble(%flag: i32, %start: i64) -> i64 {
+entry:
+  br give
+join(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64):
+  %first = add.wrap.i64 %a, %h
+  %second = sub.wrap.i64 %b, %g
+  %third = mul.wrap.i64 %c, %f
+  %fourth = xor.i64 %d, %e
+  %left = xor.i64 %first, %second
+  %right = xor.i64 %third, %fourth
+  %result = xor.i64 %left, %right
+  ret %result
+give:
+  %offset = add.wrap.i64 %start, 4097
+  cbr i32 %flag, join(%start, 1, %offset, 17, 81, 99, 101, 255), join(71, 12, %start, 51, %offset, 19, 1001, 412)
+}
+
+func @leaf_reenter(%value: i64) -> i64 {
+entry:
+  %address = addr @counter
+  %old = load volatile i64 %address, align 8
+  %answer = add.wrap.i64 %value, %old
+  %next = add.wrap.i64 %old, 1
+  store volatile i64 %address, %next, align 8
+  %again = cmp lt.u i64 %next, 3
+  cbr i32 %again, entry, done
+done:
+  ret %answer
+}
+
+func @leaf_stack(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %ninth: i64) -> i64 {
+entry:
+  %slot = alloc 8, 8
+  store volatile i64 %slot, %a, align 8
+  br done(%slot, %ninth)
+done(%address: ptr, %value: i64):
+  %item = load volatile i64 %address, align 8
+  %sum = add.wrap.i64 %item, %value
+  ret %sum
+}
+
+func @leaf_operands(%slot: ptr, %bias: i32) -> i32 {
+entry:
+  %input = load volatile i32 %slot, align 4
+  %first = add.wrap.i32 %input, %bias
+  %small = add.wrap.i32 %first, 4095
+  %large = add.wrap.i32 %small, 4096
+  %negative = cmp lt.s i32 %large, 0
+  %remainder = rem.s.i32 %large, %bias
+  store volatile i32 %slot, %remainder, align 4
+  %observed = load volatile i32 %slot, align 4
+  %result = add.wrap.i32 %observed, %first
+  %checked = add.wrap.i32 %result, %negative
+  ret %checked
+}
+
+func @leaf_narrow(%data: ptr, %out: ptr) -> i32 {
+entry:
+  %byte = load volatile i8s %data, align 1
+  %following = ptradd %data, 1
+  %half = load volatile i16s %following, align 1
+  %sum = add.wrap.i32 %byte, %half
+  store volatile i8 %out, %byte, align 1
+  %next = ptradd %out, 1
+  store volatile i16 %next, %sum, align 1
+  ret %sum
+}

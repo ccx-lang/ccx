@@ -4,6 +4,28 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
+typedef struct {
+    unsigned reg, slot;
+} ValueLocation;
+
+typedef struct {
+    unsigned result, scratch, link, record;
+} FrameSlots;
+
+/* Darwin offers x12–x17 for caller-saved allocation. */
+enum { LOOP_CONSTANT_REGISTERS = 6 };
+
+typedef struct {
+    types::int64_t integer;
+    unsigned reg, moves;
+} LoopConstant;
+
+typedef struct {
+    int wide;
+    unsigned count;
+    LoopConstant loop[LOOP_CONSTANT_REGISTERS];
+} Constants;
+
 typedef struct Emitter {
     types::Code *code;
     const types::Target *target;
@@ -11,10 +33,679 @@ typedef struct Emitter {
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
-    unsigned return_slot, scratch_slot, link_slot, frame_record;
+    unsigned preserved_slot;
+    types::uint64_t preserved;
+    FrameSlots frame_slots;
     unsigned *objects;
+    ValueLocation *locations;
+    Constants constants;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
+
+enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
+enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
+enum { OPERAND_SCRATCH, OPERAND_ASSIGNED, OPERAND_ARITHMETIC };
+
+typedef struct {
+    types::uint64_t use[LIVE_WORDS], def[LIVE_WORDS], in[LIVE_WORDS];
+    unsigned successors[2], count, last_call;
+} LiveBlock;
+
+typedef struct {
+    unsigned first, last, next;
+    unsigned across_call, uses;
+    int elided;
+} LiveInterval;
+
+typedef struct {
+    unsigned first, false_condition;
+} CompareBranch;
+
+typedef struct {
+    types::uint16_t rule;
+    types::uint8_t other, shift; /* Shift operand plus one. Zero selects multiply-add. */
+} BinaryFusion;
+
+typedef struct {
+    const types::Rule *rule;
+    source::Location loc;
+    types::size_t offset;
+    unsigned block, reg;
+    int register_input;
+} ConditionalJump;
+
+static int call_operation(const types::Operation *op)
+{
+    return op->kind == types::CALL || op->kind == types::ICALL;
+}
+
+static int can_allocate(const types::Function *f, int allow_calls)
+{
+    if (!f->definitions)
+        return 0;
+    if (!allow_calls)
+        for (unsigned i = 0; i < f->operations; ++i)
+            if (call_operation(&f->op[i]))
+                return 0;
+    return 1;
+}
+
+typedef struct {
+    unsigned base, count;
+    const types::Value *initial;
+} VectorSum;
+
+static int is_definition(const types::Value *value, unsigned id)
+{
+    return value->name[0] && value->data.definition == id + 1;
+}
+
+static int constant_value(const types::Value *value, types::int64_t integer)
+{
+    return !value->name[0] && value->data.integer == integer;
+}
+
+/* The terminator may forward its condition as an edge argument. Count those
+   uses along with the explicit condition before eliminating any definition. */
+static int single_compare_use(const LiveInterval *intervals,
+                              const types::Operation *op, const types::Value *value)
+{
+    return op->kind == types::COMPARE && intervals[op->result].uses == 1 && is_definition(value, op->result);
+}
+
+static const types::Value *comparison_to_zero(const types::Operation *op)
+{
+    if (op->type != types::I32 || (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne")))
+        return nullptr;
+    if (constant_value(&op->args[1], 0))
+        return &op->args[0];
+    return constant_value(&op->args[0], 0) ? &op->args[1] : nullptr;
+}
+
+static unsigned compare_condition(const types::Operation *op, int invert)
+{
+    if (!abi::strcmp(op->name, "eq"))
+        return invert ? types::BRANCH_NE : types::BRANCH_EQ;
+    if (!abi::strcmp(op->name, "ne"))
+        return invert ? types::BRANCH_EQ : types::BRANCH_NE;
+    if (op->name[3] == 's')
+        return invert ? types::BRANCH_GE_S : types::BRANCH_LT_S;
+    return invert ? types::BRANCH_GE_U : types::BRANCH_LT_U;
+}
+
+static void plan_compare_branches(const types::Function *f, LiveInterval *intervals, CompareBranch *branches)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        unsigned end = block->end - 1;
+        const types::Operation *term = &f->op[end];
+        if (term->kind != types::CBR || end == block->first ||
+            !single_compare_use(intervals, &f->op[end - 1], &term->args[0]))
+            continue;
+
+        /* Skip the true edge when the full comparison chain is false. */
+        unsigned first = end - 1;
+        int invert = 1;
+        while (first > block->first) {
+            const types::Operation *op = &f->op[first];
+            const types::Value *tested = comparison_to_zero(op);
+            if (!tested || !single_compare_use(intervals, &f->op[first - 1], tested))
+                break;
+            invert ^= op->name[0] == 'e';
+            --first;
+        }
+        branches[b].first = first;
+        branches[b].false_condition = 1 + compare_condition(&f->op[first], invert);
+        for (unsigned i = first; i < end; ++i)
+            intervals[f->op[i].result].elided = 1;
+    }
+}
+
+static int block_parameter(const types::Block *block, const types::Value *value)
+{
+    for (unsigned i = 0; i < block->argc; ++i)
+        if (is_definition(value, block->param_base + i))
+            return (int)i;
+    return -1;
+}
+
+static const types::Operation *defining_operation(const types::Function *f, const types::Value *value)
+{
+    int id = value->name[0] ? (int)value->data.definition - 1 : -1;
+    return id >= 0 && f->def[id].order >= 0 ? &f->op[f->def[id].order] : nullptr;
+}
+
+static const types::Value *other_sum_input(const types::Operation *op, unsigned id)
+{
+    if (!op || op->kind != types::BINARY || abi::strcmp(op->name, "add.wrap.i64"))
+        return nullptr;
+    if (is_definition(&op->args[0], id))
+        return &op->args[1];
+    return is_definition(&op->args[1], id) ? &op->args[0] : nullptr;
+}
+
+/* Work from validated SSA. The fast path implements the entire leaf reduction,
+   so its loop must account for every operation aside from the count test and
+   return. In particular, an extra store, call or volatile access is observable. */
+static int find_vector_sum(VectorSum *sum, const types::Function *f, const types::Target *t)
+{
+    if (f->blocks < 4 || f->result != types::I64 || f->return_layout.size || f->argc > t->registers.argc)
+        return 0;
+    for (unsigned a = 0; a < f->argc; ++a)
+        if (f->def[a].byval.size)
+            return 0;
+
+    const types::Block *entry = &f->block[0];
+    const types::Operation *start = &f->op[entry->first];
+    if (entry->end - entry->first != 1 || start->kind != types::BR || start->payload.edges[0].argc != 3)
+        return 0;
+    unsigned head_id = start->payload.edges[0].block - 1;
+    if (!head_id)
+        return 0;
+    const types::Block *head = &f->block[head_id];
+    if (head->argc != 3 || head->end - head->first != 2)
+        return 0;
+    const types::Operation *compare = &f->op[head->first], *branch = compare + 1;
+    if (compare->kind != types::COMPARE || compare->type != types::I64 || abi::strcmp(compare->name, "lt.u") ||
+        branch->kind != types::CBR || branch->payload.edges[0].argc || branch->payload.edges[1].argc ||
+        !is_definition(&branch->args[0], compare->result))
+        return 0;
+    int index = block_parameter(head, &compare->args[0]);
+    int count = compare->args[1].name[0] ? (int)compare->args[1].data.definition - 1 : -1;
+    if (index < 0 || count < 0 || (unsigned)count >= f->argc || !constant_value(&start->payload.edges[0].args[index], 0))
+        return 0;
+
+    unsigned exit_id = branch->payload.edges[1].block - 1;
+    const types::Block *exit_block = &f->block[exit_id];
+    const types::Operation *finish = &f->op[exit_block->first];
+    if (exit_block->end - exit_block->first != 1 || finish->kind != types::RET)
+        return 0;
+    int accumulator = block_parameter(head, &finish->args[0]);
+    if (accumulator < 0 || accumulator == index)
+        return 0;
+    /* The third parameter is the address updated on the backedge. */
+    unsigned cursor = 3 - (unsigned)index - (unsigned)accumulator;
+    const types::Value *base_value = &start->payload.edges[0].args[cursor];
+    int base = base_value->name[0] ? (int)base_value->data.definition - 1 : -1;
+    if (base < 0 || (unsigned)base >= f->argc || f->def[base].type != types::PTR)
+        return 0;
+    sum->initial = &start->payload.edges[0].args[accumulator];
+    if (sum->initial->name[0]) {
+        int initial = (int)sum->initial->data.definition - 1;
+        if (initial < 0 || (unsigned)initial >= f->argc)
+            return 0;
+    }
+
+    const types::Edge *edge = &branch->payload.edges[0];
+    unsigned blocks = 3, operations = 0;
+    for (unsigned id = edge->block - 1; id != head_id; id = edge->block - 1) {
+        const types::Block *body = &f->block[id];
+        const types::Operation *jump = &f->op[body->end - 1];
+        if (!id || id == exit_id || blocks == f->blocks || body->argc || jump->kind != types::BR)
+            return 0;
+        ++blocks;
+        operations += body->end - body->first - 1;
+        edge = &jump->payload.edges[0];
+    }
+    if (blocks != f->blocks || operations != 4)
+        return 0;
+
+    const types::Operation *increment = defining_operation(f, &edge->args[index]);
+    const types::Value *step = other_sum_input(increment, head->param_base + (unsigned)index);
+    const types::Operation *address = defining_operation(f, &edge->args[cursor]);
+    if (!step || !constant_value(step, 1) || !address || address->kind != types::PTRADD ||
+        !is_definition(&address->args[0], head->param_base + cursor) ||
+        !constant_value(&address->args[1], 8))
+        return 0;
+
+    const types::Operation *add = defining_operation(f, &edge->args[accumulator]);
+    const types::Value *element = other_sum_input(add, head->param_base + (unsigned)accumulator);
+    const types::Operation *load = element ? defining_operation(f, element) : nullptr;
+    if (!load || load->kind != types::LOAD || load->type != types::I64 || load->name[0] ||
+        load->volatile_access || !is_definition(&load->args[0], head->param_base + cursor))
+        return 0;
+
+    sum->base = t->registers.args[base];
+    sum->count = t->registers.args[count];
+    return 1;
+}
+
+static int stack_object(const types::Function *f, unsigned id)
+{
+    int order = f->def[id].order;
+    return order >= 0 && f->op[order].kind == types::ALLOC;
+}
+
+static void extend_interval(LiveInterval *interval, unsigned point)
+{
+    if (point < interval->first)
+        interval->first = point;
+    if (point > interval->last)
+        interval->last = point;
+}
+
+static types::uint64_t live_out(const LiveBlock *blocks, const LiveBlock *block, unsigned word)
+{
+    types::uint64_t values = 0;
+    for (unsigned edge = 0; edge < block->count; ++edge)
+        values |= blocks[block->successors[edge]].in[word];
+    return values;
+}
+
+/* Calls are recorded as one-based instruction indices. A result defined by
+   that call is available only after the caller-saved registers are clobbered. */
+static int defined_before_call(const types::Definition *def, unsigned block, unsigned call)
+{
+    return def->block != (int)block || def->order + 1 < (int)call;
+}
+
+static int measure_intervals(const types::Function *f, const types::Target *target,
+                             LiveInterval *intervals, LiveBlock *blocks)
+{
+    unsigned words = (f->definitions + 63) / 64;
+    int changed, call_results = 0;
+    abi::memset(blocks, 0, f->blocks * sizeof *blocks);
+
+    /* A block entry, instruction use, and instruction definition occupy distinct positions. */
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        const types::Definition *def = &f->def[id];
+        unsigned block = def->block < 0 ? 0 : (unsigned)def->block;
+        unsigned point = def->order < 0 ? 4 * f->block[block].first : 4 * (unsigned)def->order + 2;
+        intervals[id].first = intervals[id].last = point;
+        intervals[id].across_call = 0;
+        intervals[id].uses = 0;
+        intervals[id].elided = 0;
+        /* Function arguments are set in the prologue, which a jump to entry skips. */
+        if (def->block >= 0)
+            blocks[block].def[id / 64] |= 1ULL << (id % 64);
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        LiveBlock *live = &blocks[b];
+        const types::Operation *term = &f->op[block->end - 1];
+        live->count = term->kind == types::CBR ? 2 : (unsigned)(term->kind == types::BR);
+        for (unsigned e = 0; e < live->count; ++e)
+            live->successors[e] = term->payload.edges[e].block - 1;
+        for (unsigned i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            types::OperationInputs inputs;
+            int copy_result = op->return_layout.size && !abi::code_byval_indirect(target, op->return_layout);
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (!inputs.values[a]->name[0])
+                    continue;
+                unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+                if (stack_object(f, id))
+                    continue;
+                /* The caller copies a register return through this address after the call. */
+                int after_call = copy_result && inputs.values[a] == &op->payload.call.destination;
+                ++intervals[id].uses;
+                extend_interval(&intervals[id], 4 * i + (after_call ? 3 : 1));
+                if (after_call || (live->last_call && defined_before_call(&f->def[id], b, live->last_call)))
+                    intervals[id].across_call = 1;
+                types::uint64_t bit = 1ULL << (id % 64);
+                if (!(live->def[id / 64] & bit))
+                    live->use[id / 64] |= bit;
+            }
+            if (call_operation(op)) {
+                live->last_call = i + 1;
+                if (op->type != types::VOID && !op->return_layout.size)
+                    call_results = 1;
+            }
+        }
+    }
+
+    /* Edge arguments are uses in the predecessor. Target parameters are definitions on entry. */
+    do {
+        changed = 0;
+        for (unsigned b = f->blocks; b; --b) {
+            LiveBlock *live = &blocks[b - 1];
+            for (unsigned word = 0; word < words; ++word) {
+                types::uint64_t in = live->use[word] | (live_out(blocks, live, word) & ~live->def[word]);
+                if (in != live->in[word]) {
+                    live->in[word] = in;
+                    changed = 1;
+                }
+            }
+        }
+    } while (changed);
+
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        const LiveBlock *live = &blocks[b];
+        for (unsigned word = 0; word < words; ++word) {
+            types::uint64_t in = live->in[word], out = live_out(blocks, live, word);
+            for (unsigned bit = 0; in || out; ++bit, in >>= 1, out >>= 1) {
+                unsigned id = 64 * word + bit;
+                LiveInterval *interval = &intervals[id];
+                if (in & 1)
+                    extend_interval(interval, 4 * block->first);
+                if (out & 1) {
+                    extend_interval(interval, 4 * (block->end - 1) + 1);
+                    if (live->last_call && defined_before_call(&f->def[id], b, live->last_call))
+                        interval->across_call = 1;
+                }
+            }
+        }
+    }
+    return call_results;
+}
+
+static unsigned shifted_operand(const types::Operation *op, int word)
+{
+    if (op->args[1].name[0])
+        return 0;
+    unsigned width = word ? 32 : 64;
+    types::uint64_t amount = (types::uint64_t)op->args[1].data.integer;
+    if (amount >= width)
+        return 0;
+    if (!abi::strcmp(op->name, word ? "shl.i32" : "shl.i64"))
+        return (unsigned)amount + 1;
+    if (!abi::strcmp(op->name, word ? "shr.u.i32" : "shr.u.i64"))
+        return width + (unsigned)amount + 1;
+    if (!abi::strcmp(op->name, word ? "shr.s.i32" : "shr.s.i64"))
+        return 2 * width + (unsigned)amount + 1;
+    return 0;
+}
+
+static unsigned shifted_logical_rule(const types::Target *target, const types::Operation *op, int word)
+{
+    unsigned index;
+    if (!abi::strcmp(op->name, word ? "and.i32" : "and.i64"))
+        index = types::SHIFT_LOGICAL_AND;
+    else if (!abi::strcmp(op->name, word ? "or.i32" : "or.i64"))
+        index = types::SHIFT_LOGICAL_OR;
+    else if (!abi::strcmp(op->name, word ? "xor.i32" : "xor.i64"))
+        index = types::SHIFT_LOGICAL_XOR;
+    else
+        return 0;
+    return target->optimization.shifted_logical[index + (word ? 0 : types::SHIFT_LOGICAL_OPS)];
+}
+
+static void plan_binary_fusions(const types::Function *f, const types::Target *target,
+                                LiveInterval *intervals, BinaryFusion *fusions)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned i = block->first + 1; i < block->end; ++i) {
+            const types::Operation *first = &f->op[i - 1], *second = &f->op[i];
+            if (first->kind != types::BINARY || (first->name[0] != 'm' && first->name[0] != 's') ||
+                second->kind != types::BINARY || first->type != second->type ||
+                intervals[first->result].uses != 1)
+                continue;
+            int word = first->type == types::I32;
+            if (word && !target->normalize_i32)
+                continue;
+            unsigned rule = 0, shift = 0;
+            if (first->name[0] == 'm' && second->name[0] == 'a' &&
+                !abi::strcmp(first->name, word ? "mul.wrap.i32" : "mul.wrap.i64") &&
+                !abi::strcmp(second->name, word ? "add.wrap.i32" : "add.wrap.i64")) {
+                rule = word ? target->optimization.multiply_add_i32 : target->optimization.multiply_add_i64;
+            } else if (first->name[0] == 's' && target->optimization.shifted_logical[0]) {
+                shift = shifted_operand(first, word);
+                if (shift)
+                    rule = shifted_logical_rule(target, second, word);
+            }
+            if (!rule)
+                continue;
+            unsigned other;
+            if (is_definition(&second->args[0], first->result))
+                other = 1;
+            else if (is_definition(&second->args[1], first->result))
+                other = 0;
+            else
+                continue;
+            fusions[i - 1] = (BinaryFusion){(types::uint16_t)rule, (types::uint8_t)other, (types::uint8_t)shift};
+            intervals[first->result].elided = 1;
+            /* All inputs are live together at the consuming operation's use position. */
+            for (unsigned a = 0; a < 2; ++a)
+                if (first->args[a].name[0])
+                    extend_interval(&intervals[first->args[a].data.definition - 1], 4 * i + 1);
+        }
+    }
+}
+
+/* A contiguous interval can include blocks where a parameter's old value is
+   dead. Check the defining block's remaining instructions and the live-in sets to
+   distinguish that from a value needed along a different successor. */
+static int parameter_live_after_result(const types::Function *f, const LiveBlock *blocks,
+                                       const types::Definition *definition, unsigned last_block, unsigned parameter)
+{
+    unsigned first = (unsigned)definition->block;
+    unsigned word = parameter / 64;
+    types::uint64_t bit = 1ULL << (parameter % 64);
+    if (live_out(blocks, &blocks[first], word) & bit)
+        return 1;
+    for (unsigned b = first + 1; b <= last_block; ++b)
+        if ((blocks[b].in[word] | blocks[b].def[word]) & bit)
+            return 1;
+    for (unsigned i = (unsigned)definition->order + 1; i < f->block[first].end; ++i) {
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            if (is_definition(inputs.values[a], parameter))
+                return 1;
+    }
+    return 0;
+}
+
+static void coalesce_call_results(const types::Function *f, const LiveBlock *blocks,
+                                  LiveInterval *intervals, ValueLocation *locations,
+                                  types::uint64_t preserved)
+{
+    unsigned assigned[64] = {0};
+    int indexed = 0;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        unsigned end = f->block[b].end - 1;
+        const types::Operation *term = &f->op[end];
+        for (unsigned e = 0; e < blocks[b].count; ++e) {
+            const types::Edge *edge = &term->payload.edges[e];
+            unsigned base = f->block[blocks[b].successors[e]].param_base;
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                unsigned parameter = base + a;
+                unsigned reg = locations[parameter].reg;
+                if (!reg || !edge->args[a].name[0])
+                    continue;
+                unsigned id = (unsigned)edge->args[a].data.definition - 1;
+                unsigned old = locations[id].reg;
+                LiveInterval *result = &intervals[id];
+                const types::Definition *definition = &f->def[id];
+                if (!old || old == reg || result->uses != 1 || definition->order < 0 ||
+                    !call_operation(&f->op[definition->order]) ||
+                    result->first != 4 * (unsigned)definition->order + 2 ||
+                    result->last != 4 * end + 1 || (result->across_call && !(preserved & (1ULL << reg))))
+                    continue;
+                if (!indexed) {
+                    for (unsigned i = 0; i < f->definitions; ++i) {
+                        unsigned assigned_reg = locations[i].reg;
+                        if (assigned_reg) {
+                            intervals[i].next = assigned[assigned_reg];
+                            assigned[assigned_reg] = i + 1;
+                        }
+                    }
+                    indexed = 1;
+                }
+                /* Only the copy destination may overlap the result's
+                   interval. Keep checking earlier coalescings for conflicts. */
+                unsigned other = assigned[reg];
+                for (; other; other = intervals[other - 1].next) {
+                    const LiveInterval *occupant = &intervals[other - 1];
+                    if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
+                        break;
+                }
+                if (other || parameter_live_after_result(f, blocks, definition, b, parameter))
+                    continue;
+                unsigned *link = &assigned[old];
+                while (*link != id + 1)
+                    link = &intervals[*link - 1].next;
+                *link = result->next;
+                result->next = assigned[reg];
+                assigned[reg] = id + 1;
+                locations[id].reg = reg;
+            }
+        }
+    }
+}
+
+static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
+                                const BinaryFusion *fusions);
+
+static int leaf_may_repeat(const LiveBlock *blocks, unsigned count)
+{
+    int may_loop = 0;
+    for (unsigned b = 0; b < count; ++b) {
+        if (blocks[b].last_call)
+            return 0;
+        for (unsigned e = 0; e < blocks[b].count; ++e)
+            may_loop |= blocks[b].successors[e] <= b;
+    }
+    return may_loop;
+}
+
+static int block_repeats(const LiveBlock *blocks, unsigned start)
+{
+    unsigned char visited[types::MAX_BLOCKS] = {0};
+    types::uint16_t pending[types::MAX_BLOCKS];
+    unsigned count = 1;
+    pending[0] = (types::uint16_t)start;
+    for (unsigned i = 0; i < count; ++i) {
+        const LiveBlock *block = &blocks[pending[i]];
+        for (unsigned e = 0; e < block->count; ++e) {
+            unsigned next = block->successors[e];
+            if (next == start)
+                return 1;
+            if (!visited[next]) {
+                visited[next] = 1;
+                pending[count++] = (types::uint16_t)next;
+            }
+        }
+    }
+    return 0;
+}
+
+/* A store for a definition or a reload for an external operand repeats
+   when its block can reach itself. Live-through values alone do not spill
+   inside that block. */
+static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
+                              const LiveInterval *intervals, const ValueLocation *locations,
+                              types::uint64_t *selected)
+{
+    types::uint64_t spilled[LIVE_WORDS] = {0};
+    unsigned words = (f->definitions + 63) / 64;
+    int found = 0;
+    for (unsigned id = 0; id < f->definitions; ++id)
+        if (!locations[id].reg && !intervals[id].elided && !stack_object(f, id))
+            spilled[id / 64] |= 1ULL << (id % 64);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int repeats = -1;
+        for (unsigned w = 0; w < words; ++w) {
+            types::uint64_t candidates = (blocks[b].def[w] | blocks[b].use[w]) & spilled[w];
+            if (!candidates)
+                continue;
+            if (repeats < 0)
+                repeats = block_repeats(blocks, b);
+            if (!repeats)
+                break;
+            selected[w] |= candidates;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+/* Call-spanning values already have their locations. Reuse only registers
+   untouched by that allocation, preserving all previously assigned intervals. */
+static void reuse_preserved_registers(const unsigned *starts, unsigned points, const LiveInterval *intervals,
+                                      ValueLocation *locations, types::uint64_t available,
+                                      const types::uint64_t *selected)
+{
+    unsigned active[64] = {0};
+    for (unsigned point = 0; point < points; ++point)
+        for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
+            unsigned index = id - 1;
+            if (locations[index].reg || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
+                continue;
+            types::uint64_t mask = available >> 1;
+            for (unsigned reg = 1; mask; ++reg, mask >>= 1)
+                if ((mask & 1) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
+                    active[reg] = id;
+                    locations[index].reg = reg;
+                    break;
+                }
+        }
+}
+
+static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
+                                   BinaryFusion *fusions)
+{
+    const types::Function *f = emitter->function;
+    const types::Target *t = emitter->target;
+    ValueLocation *locations = emitter->locations;
+    const types::TargetRegisters *registers = &t->registers;
+    LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
+    LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
+    unsigned points = 4 * f->operations;
+    unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
+    unsigned active[64] = {0}, slots = 0;
+    abi::memset(starts, 0, points * sizeof *starts);
+    abi::memset(locations, 0, f->definitions * sizeof *locations);
+    int call_results = measure_intervals(f, t, intervals, blocks);
+    if (branches)
+        plan_compare_branches(f, intervals, branches);
+    if (fusions)
+        plan_binary_fusions(f, t, intervals, fusions);
+    for (unsigned id = f->definitions; id; --id) {
+        LiveInterval *interval = &intervals[id - 1];
+        if (interval->elided || stack_object(f, id - 1))
+            continue;
+        interval->next = starts[interval->first];
+        starts[interval->first] = id;
+    }
+    types::uint64_t unused_preserved = registers->preserved;
+    int has_spills = 0;
+    for (unsigned point = 0; point < points; ++point) {
+        for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
+            types::uint64_t mask = intervals[id - 1].across_call ? registers->preserved : registers->leaf;
+            /* A value keeps its assigned location throughout its interval. Under pressure,
+               subsequent values receive their own spill slots. */
+            for (unsigned reg = 1; reg < 64; ++reg) {
+                if ((mask & (1ULL << reg)) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
+                    active[reg] = id;
+                    locations[id - 1].reg = reg;
+                    unused_preserved &= ~(1ULL << reg);
+                    break;
+                }
+            }
+            has_spills |= locations[id - 1].reg == 0;
+        }
+    }
+    if (has_spills && unused_preserved) {
+        if (unused_preserved != registers->preserved) {
+            reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, nullptr);
+        } else if (leaf_may_repeat(blocks, f->blocks)) {
+            types::uint64_t selected[LIVE_WORDS] = {0};
+            if (select_loop_spills(f, blocks, intervals, locations, selected))
+                reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, selected);
+        }
+    }
+    if (call_results)
+        coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
+    types::uint64_t free_registers = registers->leaf;
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        unsigned reg = locations[id].reg;
+        if (reg) {
+            emitter->preserved |= registers->preserved & (1ULL << reg);
+            free_registers &= ~(1ULL << reg);
+        } else if (!intervals[id].elided)
+            locations[id].slot = slots++;
+    }
+    if (emitter->constants.wide && t->optimization.loop_constants && free_registers)
+        plan_loop_constants(emitter, blocks, free_registers, fusions);
+    abi::host_resize(starts, 0);
+    abi::host_resize(blocks, 0);
+    abi::host_resize(intervals, 0);
+    return slots;
+}
 
 extern "C" void put_le(unsigned char *dst, types::uint64_t value, unsigned width)
 {
@@ -75,13 +766,35 @@ static unsigned align_up(unsigned offset, unsigned alignment)
     return (offset + alignment - 1) & ~(alignment - 1);
 }
 
+static unsigned wide_move_count(types::uint64_t bits, int *invert)
+{
+    unsigned zeros = 0, ones = 0;
+    for (unsigned lane = 0; lane < 4; ++lane) {
+        unsigned chunk = (unsigned)((bits >> (16 * lane)) & 65535);
+        zeros += chunk == 0;
+        ones += chunk == 65535;
+    }
+    *invert = ones > zeros;
+    unsigned moves = 4 - (*invert ? ones : zeros);
+    return moves ? moves : 1;
+}
+
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate);
+
+static const types::Rule *stack_adjustment_rule(const types::Target *t, unsigned index,
+                                                const types::int64_t operands[types::MAX_OPERANDS])
+{
+    const types::Rule *rule = &t->rules.entries[t->optimization.stack_adjust[index] - 1];
+    return abi::target_fits(t, rule, operands) ? rule : nullptr;
+}
+
 impl Emitter {
     void emit_rule(const types::Rule *rule, source::Location loc,
-                   types::int64_t a, types::int64_t b, types::int64_t c)
+                   types::int64_t a, types::int64_t b, types::int64_t c, types::int64_t d)
     {
-        types::int64_t operands[types::MAX_OPERANDS] = {a, b, c};
+        types::int64_t operands[types::MAX_OPERANDS] = {a, b, c, d};
         unsigned size = abi::target_bytes(self->target, rule);
-        if (self->code->size > types::MAX_CODE - size)
+        if (self->code->size > types::MAX_NATIVE_CODE - size)
             abi::fail(loc, "machine code exceeds size limit", nullptr);
         abi::target_encode(self->target, rule, operands, loc, self->code->bytes + self->code->size);
         self->code->size += size;
@@ -89,21 +802,31 @@ impl Emitter {
 
     void emit(const char *name, source::Location loc, types::int64_t a, types::int64_t b)
     {
-        self->emit_rule(required(self->target, name, loc), loc, a, b, 0);
+        self->emit_rule(required(self->target, name, loc), loc, a, b, 0, 0);
+    }
+
+    void relative_operands(const types::Rule *rule, types::size_t from, types::size_t to,
+                           types::int64_t first, int register_input, types::int64_t *operands)
+    {
+        types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
+        if (self->target->pc_end)
+            distance -= abi::target_bytes(self->target, rule);
+        operands[0] = register_input ? first : distance;
+        operands[1] = register_input ? distance : 0;
+    }
+
+    void patch_rule(const types::Rule *rule, source::Location loc, types::size_t from, types::size_t to,
+                    types::int64_t first, int register_input)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {0};
+        self->relative_operands(rule, from, to, first, register_input, operands);
+        abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
     }
 
     void patch(const char *name, source::Location loc, types::size_t from, types::size_t to,
-               types::int64_t first, int conditional)
+               types::int64_t first, int register_input)
     {
-        const types::Rule *rule = required(self->target, name, loc);
-        types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
-        types::int64_t operands[types::MAX_OPERANDS] = {0};
-        if (self->target->pc_end)
-            distance -= abi::target_bytes(self->target, rule);
-        operands[0] = conditional ? first : distance;
-        if (conditional)
-            operands[1] = distance;
-        abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
+        self->patch_rule(required(self->target, name, loc), loc, from, to, first, register_input);
     }
 
     void patch_split(const types::Rule *rule, source::Location loc,
@@ -137,32 +860,63 @@ impl Emitter {
         }
     }
 
-    void literal(source::Location loc, unsigned reg, types::int64_t integer)
+    void literal_wide(source::Location loc, unsigned reg, types::uint64_t bits)
     {
-        const types::Rule *initial = required(self->target, "const", loc);
+        const types::Target *t = self->target;
+        const types::uint16_t *rules = t->optimization.move_wide;
+        int invert;
+        wide_move_count(bits, &invert);
+        if (invert)
+            bits = ~bits;
+        unsigned lane = 0;
+        while (bits && !(bits & 65535)) {
+            bits >>= 16;
+            ++lane;
+        }
+        unsigned seed = rules[invert ? types::MOVE_WIDE_ONES : types::MOVE_WIDE_ZERO] - 1;
+        self->emit_rule(&t->rules.entries[seed], loc, reg, bits & 65535, lane, 0);
+        const types::Rule *insert = &t->rules.entries[rules[types::MOVE_WIDE_INSERT] - 1];
+        for (bits >>= 16, ++lane; bits; bits >>= 16, ++lane) {
+            unsigned chunk = (unsigned)(bits & 65535);
+            if (chunk)
+                self->emit_rule(insert, loc, reg, invert ? 65535 ^ chunk : chunk, lane, 0);
+        }
+    }
+
+    void literal_using(source::Location loc, unsigned reg, types::int64_t integer,
+                       const char *seed, const char *shift_byte, const char *append_byte)
+    {
+        const types::Rule *initial = required(self->target, seed, loc);
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
-            self->emit_rule(initial, loc, reg, integer, 0);
+            self->emit_rule(initial, loc, reg, integer, 0, 0);
+        } else if (self->constants.wide) {
+            self->literal_wide(loc, reg, (types::uint64_t)integer);
         } else {
             types::uint64_t bytes = (types::uint64_t)integer;
             unsigned shift = 56;
             while (shift && !(bytes >> shift))
                 shift -= 8;
-            self->emit_rule(initial, loc, reg, (types::int64_t)(bytes >> shift), 0);
+            self->emit_rule(initial, loc, reg, (types::int64_t)(bytes >> shift), 0, 0);
             while (shift) {
                 unsigned byte;
                 shift -= 8;
                 byte = (unsigned)((bytes >> shift) & 255);
-                self->emit("shift8", loc, reg, 0);
+                self->emit(shift_byte, loc, reg, 0);
                 if (byte)
-                    self->emit("const.more", loc, reg, byte);
+                    self->emit(append_byte, loc, reg, byte);
             }
         }
     }
 
+    void literal(source::Location loc, unsigned reg, types::int64_t integer)
+    {
+        self->literal_using(loc, reg, integer, "const", "shift8", "const.more");
+    }
+
     unsigned slot(unsigned index) const
     {
-        return self->reserve + 8 * index;
+        return self->reserve + 8 * (self->locations ? self->locations[index].slot : index);
     }
 
     int encodes(const char *name, source::Location loc, types::int64_t a, types::int64_t b, types::int64_t c)
@@ -205,29 +959,102 @@ impl Emitter {
         }
     }
 
-    void adjust_stack(source::Location loc, types::int64_t offset)
+    void adjust_stack(source::Location loc, types::int64_t offset, types::Optimization optimization)
     {
+        const types::Target *t = self->target;
         if (self->encodes("adjust", loc, offset, 0, 0)) {
             self->emit("adjust", loc, offset, 0);
-        } else {
-            unsigned reg = self->target->scratch[2];
-            self->literal(loc, reg, offset);
-            self->emit("adjust.dynamic", loc, reg, 0);
+            return;
         }
+        if (optimization == types::OPT_BASIC && t->optimization.stack_adjust[types::STACK_SUBTRACT]) {
+            int subtract = offset < 0;
+            types::int64_t operands[types::MAX_OPERANDS] = {subtract ? -offset : offset};
+            unsigned shifted = subtract ? types::STACK_SUBTRACT_SHIFTED : types::STACK_ADD_SHIFTED;
+            const types::Rule *rule = subtract ? stack_adjustment_rule(t, types::STACK_SUBTRACT, operands) : nullptr;
+            if (!rule)
+                rule = stack_adjustment_rule(t, shifted, operands);
+            if (rule) {
+                self->emit_rule(rule, loc, operands[0], 0, 0, 0);
+                return;
+            }
+        }
+        unsigned reg = t->scratch[2];
+        self->literal(loc, reg, offset);
+        self->emit("adjust.dynamic", loc, reg, 0);
+    }
+
+    void move_register(source::Location loc, unsigned destination, unsigned source)
+    {
+        if (destination != source)
+            self->emit("add.wrap.i64.imm", loc, destination, source);
+    }
+
+    void read_location(source::Location loc, unsigned id, unsigned reg)
+    {
+        if (self->locations && self->locations[id].reg)
+            self->move_register(loc, reg, self->locations[id].reg);
+        else
+            self->stack_load(loc, reg, self->slot(id));
+    }
+
+    void write_location(source::Location loc, unsigned id, unsigned reg)
+    {
+        if (self->locations && self->locations[id].reg)
+            self->move_register(loc, self->locations[id].reg, reg);
+        else
+            self->stack_store(loc, reg, self->slot(id), 0);
+    }
+
+    unsigned assigned_register(unsigned id, unsigned fallback)
+    {
+        return self->locations && self->locations[id].reg ? self->locations[id].reg : fallback;
+    }
+
+    unsigned value_register(const types::Value *v, unsigned reg, int mode)
+    {
+        if (v->name[0]) {
+            unsigned index = (unsigned)v->data.definition - 1;
+            if (stack_object(self->function, index))
+                self->stack_address(v->loc, reg, self->objects[index]);
+            else if (mode != OPERAND_SCRATCH && self->locations[index].reg)
+                return self->locations[index].reg;
+            else
+                self->read_location(v->loc, index, reg);
+        } else {
+            if (mode == OPERAND_ARITHMETIC)
+                for (unsigned i = 0; i < self->constants.count; ++i)
+                    if (self->constants.loop[i].integer == v->data.integer)
+                        return self->constants.loop[i].reg;
+            self->literal(v->loc, reg, v->data.integer);
+        }
+        return reg;
     }
 
     void read_value(const types::Value *v, unsigned reg)
     {
-        if (v->name[0]) {
-            unsigned index = (unsigned)abi::ir_value(self->function, v->name);
-            int order = self->function->def[index].order;
-            if (order >= 0 && self->function->op[order].kind == types::ALLOC)
-                self->stack_address(v->loc, reg, self->objects[index]);
-            else
-                self->stack_load(v->loc, reg, self->slot(index));
-        } else {
-            self->literal(v->loc, reg, v->integer);
-        }
+        self->value_register(v, reg, OPERAND_SCRATCH);
+    }
+
+    int direct_operands(const types::Rule *rule, unsigned inputs)
+    {
+        /* The target opts in only when register sources remain unchanged,
+           including when the result reuses a source's register. */
+        if (!self->locations || rule->count != 1)
+            return 0;
+        const types::RuleStep *step = &rule->steps[0];
+        if (!self->target->instructions.entries[step->instruction].direct ||
+            step->dynamic != (1U << inputs) - 1)
+            return 0;
+        for (unsigned i = 0; i < inputs; ++i)
+            if (step->bindings[i] != i)
+                return 0;
+        return 1;
+    }
+
+    int fits_operands(const types::Rule *rule, unsigned first, unsigned second, types::int64_t third)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {first, second, third};
+        return abi::target_fits(self->target, rule, operands);
     }
 
     void canonical_i32(source::Location loc, unsigned reg, types::Type type)
@@ -238,25 +1065,216 @@ impl Emitter {
 
     void binary(const types::Operation *op)
     {
-        char name[types::NAME_SIZE + 4];
-        types::size_t length = abi::strlen(op->name);
-        const types::Rule *immediate;
+        int immediate;
+        const types::Rule *rule = binary_rule(self, op, &immediate);
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
-        types::int64_t operands[types::MAX_OPERANDS] = {a, a, op->args[1].integer};
-        abi::memcpy(name, op->name, length);
-        abi::strcpy(name + length, ".imm");
-        immediate = abi::target_rule(self->target, name);
-        self->read_value(&op->args[0], a);
-        if (!op->args[1].name[0] && immediate && abi::target_fits(self->target, immediate, operands)) {
-            self->emit_rule(immediate, op->loc, a, a, operands[2]);
-        } else {
-            abi::strcpy(name + length, ".reg");
-            self->read_value(&op->args[1], b);
-            self->emit_rule(required(self->target, name, op->loc), op->loc, a, a, b);
+        int direct = self->direct_operands(rule, 3);
+        unsigned result = direct ? self->assigned_register(op->result, a) : a;
+        if (result != a && op->type == types::I32 && self->target->normalize_i32 &&
+            !self->encodes("trunc.i32", op->loc, result, 0, 0))
+            result = a;
+        int mode = direct ? OPERAND_ARITHMETIC : OPERAND_SCRATCH;
+        unsigned left = self->value_register(&op->args[0], a, mode);
+        types::int64_t right = immediate ? op->args[1].data.integer : self->value_register(&op->args[1], b, mode);
+        if (direct && !self->fits_operands(rule, result, left, right)) {
+            if (left != a)
+                self->read_value(&op->args[0], a);
+            if (!immediate) {
+                if ((unsigned)right != b)
+                    self->read_value(&op->args[1], b);
+                right = b;
+            }
+            result = left = a;
         }
-        self->canonical_i32(op->loc, a, op->type);
-        self->stack_store(op->loc, a, self->slot(op->result), 0);
+        self->emit_rule(rule, op->loc, result, left, right, 0);
+        self->canonical_i32(op->loc, result, op->type);
+        self->write_location(op->loc, op->result, result);
     }
+
+    void fused_binary(const types::Operation *first, const types::Operation *second, const BinaryFusion *fusion)
+    {
+        const types::Target *t = self->target;
+        unsigned scratch = t->scratch[0];
+        unsigned result = self->assigned_register(second->result, scratch);
+        if (result != scratch && second->type == types::I32 && !self->encodes("trunc.i32", second->loc, result, 0, 0))
+            result = scratch;
+        const types::Value *other = &second->args[fusion->other];
+        unsigned left, right, extra;
+        if (fusion->shift) {
+            left = self->value_register(other, scratch, OPERAND_ARITHMETIC);
+            right = self->value_register(&first->args[0], t->scratch[1], OPERAND_ARITHMETIC);
+            extra = fusion->shift - 1;
+        } else {
+            left = self->value_register(&first->args[0], scratch, OPERAND_ARITHMETIC);
+            right = self->value_register(&first->args[1], t->scratch[1], OPERAND_ARITHMETIC);
+            extra = self->value_register(other, t->scratch[2], OPERAND_ARITHMETIC);
+        }
+        self->emit_rule(&t->rules.entries[fusion->rule - 1], second->loc, result, left, right, extra);
+        self->canonical_i32(second->loc, result, second->type);
+        self->write_location(second->loc, second->result, result);
+    }
+
+}
+
+static void transfer_stack_register(Emitter *emitter, source::Location loc, unsigned reg, unsigned slot, int restore)
+{
+    if (restore)
+        emitter->stack_load(loc, reg, slot);
+    else
+        emitter->stack_store(loc, reg, slot, 0);
+}
+
+static int transfer_stack_pair(Emitter *emitter, const types::Rule *rule, source::Location loc,
+                               unsigned first, unsigned second, unsigned slot, int restore)
+{
+    types::int64_t operands[types::MAX_OPERANDS] = {first, second, slot, restore};
+    if (!rule || !abi::target_fits(emitter->target, rule, operands))
+        return 0;
+    emitter->emit_rule(rule, loc, first, second, slot, restore);
+    return 1;
+}
+
+static void transfer_frame_record(Emitter *emitter, const types::Rule *pair, source::Location loc, int restore)
+{
+    const types::Target *t = emitter->target;
+    if (!emitter->save_link)
+        return;
+    int has_frame = t->frame_register < 64;
+    if (has_frame && transfer_stack_pair(emitter, pair, loc, t->frame_register, t->link,
+                                         emitter->frame_slots.record, restore))
+        return;
+    transfer_stack_register(emitter, loc, t->link, emitter->frame_slots.link, restore);
+    if (has_frame)
+        transfer_stack_register(emitter, loc, t->frame_register, emitter->frame_slots.record, restore);
+}
+
+static void transfer_preserved(Emitter *emitter, const types::Rule *pair, source::Location loc, int restore)
+{
+    unsigned slot = emitter->preserved_slot;
+    types::uint64_t registers = emitter->preserved;
+    for (unsigned reg = 0; registers; ++reg, registers >>= 1) {
+        if (!(registers & 1))
+            continue;
+        types::uint64_t remaining = registers >> 1;
+        if (pair && remaining) {
+            unsigned second = reg + 1;
+            while (!(remaining & 1)) {
+                remaining >>= 1;
+                ++second;
+            }
+            if (transfer_stack_pair(emitter, pair, loc, reg, second, slot, restore)) {
+                slot += 16;
+                reg = second;
+                registers = remaining;
+                continue;
+            }
+        }
+        transfer_stack_register(emitter, loc, reg, slot, restore);
+        slot += 8;
+    }
+}
+
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate)
+{
+    char name[types::NAME_SIZE + 4];
+    types::size_t length = abi::strlen(op->name);
+    unsigned scratch = self->target->scratch[0];
+    abi::memcpy(name, op->name, length);
+    abi::strcpy(name + length, ".imm");
+    const types::Rule *rule = abi::target_rule(self->target, name);
+    *immediate = !op->args[1].name[0] && rule &&
+                 self->fits_operands(rule, scratch, scratch, op->args[1].data.integer);
+    if (!*immediate) {
+        abi::strcpy(name + length, ".reg");
+        rule = required(self->target, name, op->loc);
+    }
+    return rule;
+}
+
+static unsigned loop_constant_cost(Emitter *emitter, const types::Rule *seed, const types::Value *value,
+                                   unsigned operand)
+{
+    if (value->name[0])
+        return 0;
+    int invert;
+    unsigned moves = wide_move_count((types::uint64_t)value->data.integer, &invert);
+    unsigned scratch = emitter->target->scratch[operand];
+    return moves > 1 && !emitter->fits_operands(seed, scratch, value->data.integer, 0) ? moves : 0;
+}
+
+static void remember_loop_constant(Emitter *emitter, unsigned limit, types::int64_t integer, unsigned moves)
+{
+    unsigned cheapest = 0;
+    unsigned count = emitter->constants.count;
+    for (unsigned i = 0; i < count; ++i) {
+        if (emitter->constants.loop[i].integer == integer)
+            return;
+        if (emitter->constants.loop[i].moves < emitter->constants.loop[cheapest].moves)
+            cheapest = i;
+    }
+    if (count < limit)
+        cheapest = emitter->constants.count++;
+    else if (moves <= emitter->constants.loop[cheapest].moves)
+        return;
+    emitter->constants.loop[cheapest] = (LoopConstant){integer, 0, moves};
+}
+
+static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
+                                const BinaryFusion *fusions)
+{
+    const types::Function *f = emitter->function;
+    if (!leaf_may_repeat(blocks, f->blocks))
+        return;
+    const types::Rule *seed = abi::target_rule(emitter->target, "const");
+    if (!seed)
+        return;
+    unsigned available[LOOP_CONSTANT_REGISTERS], limit = 0;
+    for (unsigned reg = 0; free_registers && limit < LOOP_CONSTANT_REGISTERS; ++reg, free_registers >>= 1)
+        if (free_registers & 1)
+            available[limit++] = reg;
+
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int repeats = -1;
+        for (unsigned i = f->block[b].first; i < f->block[b].end && repeats; ++i) {
+            const types::Operation *op = &f->op[i];
+            if (op->kind != types::BINARY)
+                continue;
+            const types::Value *inputs[3] = {&op->args[0], &op->args[1], nullptr};
+            const BinaryFusion *fusion = fusions && fusions[i].rule ? &fusions[i] : nullptr;
+            if (fusion) {
+                const types::Value *other = &f->op[i + 1].args[fusion->other];
+                if (fusion->shift) {
+                    inputs[0] = other;
+                    inputs[1] = &op->args[0];
+                } else {
+                    inputs[2] = other;
+                }
+                ++i;
+            }
+            unsigned moves[3];
+            for (unsigned a = 0; a < 3; ++a)
+                moves[a] = inputs[a] ? loop_constant_cost(emitter, seed, inputs[a], a) : 0;
+            if (!(moves[0] || moves[1] || moves[2]))
+                continue;
+            if (!fusion) {
+                int immediate;
+                const types::Rule *rule = binary_rule(emitter, op, &immediate);
+                if (!emitter->direct_operands(rule, 3) ||
+                    !emitter->fits_operands(rule, 31, 31, immediate ? op->args[1].data.integer : 31))
+                    continue;
+                if (immediate)
+                    moves[1] = 0;
+            }
+            if (repeats < 0)
+                repeats = block_repeats(blocks, b);
+            if (repeats)
+                for (unsigned a = 0; a < 3; ++a)
+                    if (moves[a])
+                        remember_loop_constant(emitter, limit, inputs[a]->data.integer, moves[a]);
+        }
+    }
+    for (unsigned i = 0; i < emitter->constants.count; ++i)
+        emitter->constants.loop[i].reg = available[i];
 }
 
 extern "C" int code_byval_indirect(const types::Target *t, types::Byval b)
@@ -289,14 +1307,14 @@ static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, 
 {
     ArgumentPlacement place;
     int large = code_byval_indirect(t, b);
-    unsigned available = t->argc - *reg;
+    unsigned available = t->registers.argc - *reg;
     place.indirect = large && !t->aggregate_stack;
     place.words = !b.size || place.indirect ? 1 : align_up(b.size, 8) / 8;
     place.registers = place.words < available ? place.words : available;
     if (t->aggregate_stack && b.size && (large || place.registers < place.words)) {
         place.registers = 0;
     } else if (t->aggregate_full && place.registers < place.words) {
-        *reg = t->argc;
+        *reg = t->registers.argc;
         place.registers = 0;
     }
     place.reg = *reg;
@@ -323,9 +1341,9 @@ static unsigned indirect_result_register(const types::Target *target, source::Lo
 {
     if (target->indirect_result < 64)
         return target->indirect_result;
-    if (!target->argc)
+    if (!target->registers.argc)
         abi::fail(loc, "target lacks an aggregate return pointer register", target->name);
-    return target->args[(*reg)++];
+    return target->registers.args[(*reg)++];
 }
 
 typedef struct {
@@ -334,43 +1352,64 @@ typedef struct {
     types::ArgumentType narrow[types::MAX_ARGS];
     ArgumentPlacement arg[types::MAX_ARGS];
     unsigned copies[types::MAX_ARGS];
-    unsigned space, return_copy;
+    unsigned space, return_copy, callee;
 } CallLayout;
 
+typedef struct {
+    CallLayout *direct;
+    unsigned char ready[types::MAX_FUNCS];
+} CallLayouts;
+
 impl Emitter {
-    CallLayout call_layout(const types::Operation *op, const types::Module *m)
+    void place_call(CallLayout *layout, const types::Operation *op, const types::Function *f)
     {
-        CallLayout layout = {0};
-        const types::Function *f = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : nullptr;
         unsigned a, reg = code_byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
-        if (reg && !self->target->argc)
+        if (reg && !self->target->registers.argc)
             abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
-        if (self->target->win64)
-            layout.space = WIN64_SHADOW_SIZE;
+        layout->space = self->target->win64 ? WIN64_SHADOW_SIZE : 0;
         for (a = 0; a < op->argc; ++a) {
-            layout.byval[a] = f ? f->def[a].byval : op->arg_byval[a];
-            layout.type[a] = f ? f->def[a].type : op->arg_types[a];
-            layout.narrow[a] = f ? f->def[a].narrow : op->arg_narrow[a];
-            layout.arg[a] = argument_place(self->target, layout.byval[a], layout.type[a], layout.narrow[a],
-                                           &reg, &layout.space);
+            layout->byval[a] = f ? f->def[a].byval : op->payload.call.arg_layout[a].byval;
+            layout->type[a] = f ? f->def[a].type : op->payload.call.arg_layout[a].type;
+            layout->narrow[a] = f ? f->def[a].narrow : op->payload.call.arg_layout[a].narrow;
+            layout->arg[a] = argument_place(self->target, layout->byval[a], layout->type[a], layout->narrow[a],
+                                            &reg, &layout->space);
         }
-        layout.space = align_up(layout.space, 8);
+        layout->space = align_up(layout->space, 8);
         for (a = 0; a < op->argc; ++a) {
-            types::Byval b = layout.byval[a];
+            types::Byval b = layout->byval[a];
             if (!b.size)
                 continue;
-            if (layout.arg[a].stack_copy) {
-                layout.copies[a] = layout.arg[a].stack;
+            if (layout->arg[a].stack_copy) {
+                layout->copies[a] = layout->arg[a].stack;
             } else {
-                if (self->target->win64 && layout.arg[a].indirect)
-                    layout.space = align_up(layout.space, 16);
-                layout.copies[a] = layout.space;
-                layout.space += align_up(b.size, 8);
+                if (self->target->win64 && layout->arg[a].indirect)
+                    layout->space = align_up(layout->space, 16);
+                layout->copies[a] = layout->space;
+                layout->space += align_up(b.size, 8);
             }
         }
         if (op->return_layout.size && !code_byval_indirect(self->target, op->return_layout)) {
-            layout.return_copy = layout.space;
-            layout.space += align_up(op->return_layout.size, 8);
+            layout->return_copy = layout->space;
+            layout->space += align_up(op->return_layout.size, 8);
+        }
+    }
+
+    const CallLayout *call_layout(CallLayouts *layouts, const types::Operation *op,
+                                   const types::Module *m, CallLayout *indirect)
+    {
+        if (op->kind == types::ICALL) {
+            self->place_call(indirect, op, nullptr);
+            return indirect;
+        }
+        unsigned id = (unsigned)abi::ir_function(m, op->name);
+        if (!layouts->direct)
+            layouts->direct = abi::host_resize(nullptr, m->count * sizeof *layouts->direct);
+        CallLayout *layout = &layouts->direct[id];
+        /* Validation matches each direct call to this signature. */
+        if (!layouts->ready[id]) {
+            self->place_call(layout, op, m->functions[id]);
+            layout->callee = id;
+            layouts->ready[id] = 1;
         }
         return layout;
     }
@@ -390,7 +1429,7 @@ impl Emitter {
             int byte = b.alignment < 8 || b.size - i < 8;
             const char *rule = byte ? "mem.load.off.i8u" : "mem.load.off.i64";
             if (self->encodes(rule, loc, val, src, i)) {
-                self->emit_rule(required(self->target, rule, loc), loc, val, src, i);
+                self->emit_rule(required(self->target, rule, loc), loc, val, src, i, 0);
             } else {
                 self->literal(loc, address, i);
                 self->emit("mem.addr.dynamic", loc, address, src);
@@ -478,15 +1517,15 @@ impl Emitter {
         const types::Target *target = self->target;
         const types::Rule *add_immediate = abi::target_rule(target, "add.wrap.i64.imm");
         unsigned address = target->scratch[0], value = target->scratch[1], condition = target->scratch[2];
-        unsigned offset = 8 * (unsigned)op->args[0].integer;
+        unsigned offset = 8 * (unsigned)op->args[0].data.integer;
         self->forward(op->loc, storage, types::FIX_OBJECT);
         self->emit("mem.load.i64", op->loc, address, address);
         types::int64_t args[types::MAX_OPERANDS] = {address, address, offset};
         if (offset && add_immediate && abi::target_fits(target, add_immediate, args)) {
-            self->emit_rule(add_immediate, op->loc, address, address, offset);
+            self->emit_rule(add_immediate, op->loc, address, address, offset, 0);
         } else if (offset) {
             self->literal(op->loc, value, offset);
-            self->emit_rule(required(target, "add.wrap.i64.reg", op->loc), op->loc, address, address, value);
+            self->emit_rule(required(target, "add.wrap.i64.reg", op->loc), op->loc, address, address, value, 0);
         }
         self->emit("mem.load.i64", op->loc, value, address);
         self->emit("const.more", op->loc, value, 1);
@@ -505,56 +1544,55 @@ impl Emitter {
         }
     }
 
-    void call(const types::Operation *op, const types::Module *module)
+    void call(const types::Operation *op, const CallLayout *layout)
     {
         const types::Target *target = self->target;
-        CallLayout layout = self->call_layout(op, module);
         int indirect = code_byval_indirect(target, op->return_layout);
         unsigned a, first_reg = 0;
         if (indirect)
-            self->read_value(&op->destination, indirect_result_register(target, op->loc, &first_reg));
+            self->read_value(&op->payload.call.destination, indirect_result_register(target, op->loc, &first_reg));
         for (a = 0; a < op->argc; ++a) {
-            types::Byval b = layout.byval[a];
-            ArgumentPlacement place = layout.arg[a];
+            types::Byval b = layout->byval[a];
+            ArgumentPlacement place = layout->arg[a];
             unsigned i;
             if (b.size) {
-                self->copy_argument(&op->args[a], b, layout.copies[a]);
+                self->copy_argument(abi::ir_argument(op, a), b, layout->copies[a]);
                 if (place.stack_copy)
                     continue;
             }
             for (i = 0; i < place.words; ++i) {
-                unsigned reg = i < place.registers ? target->args[place.reg + i] : target->scratch[0];
+                unsigned reg = i < place.registers ? target->registers.args[place.reg + i] : target->scratch[0];
                 if (!b.size) {
-                    self->read_value(&op->args[a], reg);
+                    self->read_value(abi::ir_argument(op, a), reg);
                     if (target->packed_arguments && i < place.registers)
-                        self->narrow_argument(op->loc, reg, layout.narrow[a]);
+                        self->narrow_argument(op->loc, reg, layout->narrow[a]);
                 } else if (place.indirect)
-                    self->stack_address(op->loc, reg, layout.copies[a]);
+                    self->stack_address(op->loc, reg, layout->copies[a]);
                 else
-                    self->stack_load(op->loc, reg, layout.copies[a] + i * 8);
+                    self->stack_load(op->loc, reg, layout->copies[a] + i * 8);
                 if (i >= place.registers)
                     self->spill_argument(op->loc, reg, place.stack + (i - place.registers) * 8,
-                                         layout.type[a], layout.narrow[a]);
+                                         layout->type[a], layout->narrow[a]);
             }
         }
         if (op->kind == types::ICALL) {
-            self->read_value(&op->callee, target->scratch[0]);
+            self->read_value(&op->payload.call.callee, target->scratch[0]);
             self->emit("call.indirect", op->loc, target->scratch[0], 0);
         } else {
-            self->forward(op->loc, (unsigned)abi::ir_function(module, op->name), types::FIX_CALL);
+            self->forward(op->loc, layout->callee, types::FIX_CALL);
         }
         if (op->return_layout.size) {
             if (!indirect) {
                 unsigned i;
                 for (i = 0; i < align_up(op->return_layout.size, 8) / 8; ++i)
-                    self->stack_store(op->loc, result_register(target, op->loc, i), layout.return_copy + i * 8, 0);
-                self->stack_address(op->loc, target->scratch[0], layout.return_copy);
-                self->read_value(&op->destination, target->scratch[1]);
+                    self->stack_store(op->loc, result_register(target, op->loc, i), layout->return_copy + i * 8, 0);
+                self->stack_address(op->loc, target->scratch[0], layout->return_copy);
+                self->read_value(&op->payload.call.destination, target->scratch[1]);
                 self->copy_memory(op->loc, op->return_layout);
             }
         } else if (op->type != types::VOID) {
             self->canonical_i32(op->loc, target->result, op->type);
-            self->stack_store(op->loc, target->result, self->slot(op->result), 0);
+            self->write_location(op->loc, op->result, target->result);
         }
     }
 
@@ -568,15 +1606,15 @@ impl Emitter {
                 self->read_value(&op->args[0], t->result);
         } else if (code_byval_indirect(t, layout)) {
             self->read_value(&op->args[0], t->scratch[0]);
-            self->stack_load(op->loc, t->scratch[1], self->return_slot);
+            self->stack_load(op->loc, t->scratch[1], self->frame_slots.result);
             self->copy_memory(op->loc, layout);
             if (t->return_pointer)
-                self->stack_load(op->loc, t->result, self->return_slot);
+                self->stack_load(op->loc, t->result, self->frame_slots.result);
         } else {
             unsigned i;
-            self->copy_argument(&op->args[0], layout, self->return_slot);
+            self->copy_argument(&op->args[0], layout, self->frame_slots.result);
             for (i = 0; i < align_up(layout.size, 8) / 8; ++i)
-                self->stack_load(op->loc, result_register(t, op->loc, i), self->return_slot + i * 8);
+                self->stack_load(op->loc, result_register(t, op->loc, i), self->frame_slots.result + i * 8);
         }
     }
 }
@@ -609,11 +1647,11 @@ impl Emitter {
             }
             return;
         }
-        self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, value, address, width - 1);
+        self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, value, address, width - 1, 0);
         for (i = width - 1; i != 0; --i) {
             self->emit("shift8", loc, value, 0);
-            self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, byte, address, i - 1);
-            self->emit_rule(required(t, "or.i64.reg", loc), loc, value, value, byte);
+            self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, byte, address, i - 1, 0);
+            self->emit_rule(required(t, "or.i64.reg", loc), loc, value, value, byte, 0);
         }
         if (width == 4) {
             self->emit("trunc.i32", loc, value, 0);
@@ -621,63 +1659,216 @@ impl Emitter {
             self->emit("narrow.i16.high", loc, value, 0);
             self->emit("narrow.i16s.low", loc, value, 0);
         }
-        self->stack_store(loc, value, self->slot(op->result), 0);
+        self->write_location(loc, op->result, value);
     }
 
     void memory(const types::Operation *op)
     {
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
         unsigned width = memory_width(op);
-        self->read_value(&op->args[0], a);
         if (op->alignment && op->alignment < width && !self->target->unaligned_memory) {
+            self->read_value(&op->args[0], a);
             self->bytewise_memory(op, width);
             return;
         }
-        if (op->kind == types::STORE) {
-            const char *rule = !abi::strcmp(op->name, "i16") ? "mem.store.i16"
-                             : op->name[0] ? "mem.store.i8"
-                             : op->type == types::I32 ? "mem.store.i32" : "mem.store.i64";
-            self->read_value(&op->args[1], b);
-            self->emit(rule, op->loc, b, a);
-            return;
-        }
-        if (!abi::strncmp(op->name, "i16", 3))
-            self->emit(op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u", op->loc, a, a);
-        else if (op->name[0])
-            self->emit(op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u", op->loc, a, a);
+
+        int store = op->kind == types::STORE;
+        const char *name;
+        if (store)
+            name = width == 2 ? "mem.store.i16" : width == 1 ? "mem.store.i8"
+                 : width == 4 ? "mem.store.i32" : "mem.store.i64";
+        else if (width == 2)
+            name = op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u";
+        else if (width == 1)
+            name = op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u";
         else
-            self->emit(op->type == types::I32 ? "mem.load.i32" : "mem.load.i64", op->loc, a, a);
-        self->stack_store(op->loc, a, self->slot(op->result), 0);
+            name = width == 4 ? "mem.load.i32" : "mem.load.i64";
+
+        const types::Rule *rule = required(self->target, name, op->loc);
+        int direct = self->direct_operands(rule, 2);
+        unsigned address = self->value_register(&op->args[0], a, direct);
+        unsigned value = store ? self->value_register(&op->args[1], b, direct)
+                       : direct ? self->assigned_register(op->result, a) : a;
+        if (direct && !self->fits_operands(rule, value, address, 0)) {
+            self->move_register(op->loc, a, address);
+            if (store)
+                self->move_register(op->loc, b, value);
+            address = a;
+            value = store ? b : a;
+        }
+        self->emit_rule(rule, op->loc, value, address, 0, 0);
+        if (!store)
+            self->write_location(op->loc, op->result, value);
     }
 
     void compare(const types::Operation *op)
     {
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
-        self->read_value(&op->args[0], a);
-        self->read_value(&op->args[1], b);
-        if (!abi::strcmp(op->name, "lt.s") || !abi::strcmp(op->name, "lt.u")) {
+        unsigned reverse = op->name[0] == 'g';
+        self->read_value(&op->args[reverse], a);
+        self->read_value(&op->args[1 - reverse], b);
+        if (op->name[2] == '.') {
             self->emit(op->name[3] == 's' ? "cmp.lt.s" : "cmp.lt.u", op->loc, a, b);
         } else {
             self->emit("cmp.diff", op->loc, a, b);
             self->emit(!abi::strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
         }
-        self->stack_store(op->loc, a, self->slot(op->result), 0);
+        self->write_location(op->loc, op->result, a);
     }
 
-    void edge(const types::Edge *edge, source::Location loc)
+    void compare_flags(const types::Operation *op)
     {
-        unsigned id = (unsigned)abi::ir_block(self->function, edge->label);
+        const types::Target *t = self->target;
+        const types::Rule *rule = &t->rules.entries[t->optimization.compare_flags - 1];
+        unsigned a = t->scratch[0], b = t->scratch[1];
+        unsigned reverse = op->name[0] == 'g';
+        unsigned left = self->value_register(&op->args[reverse], a, OPERAND_ASSIGNED);
+        unsigned right = self->value_register(&op->args[1 - reverse], b, OPERAND_ASSIGNED);
+        if (!self->fits_operands(rule, left, right, 0)) {
+            self->move_register(op->loc, a, left);
+            self->move_register(op->loc, b, right);
+            left = a;
+            right = b;
+        }
+        self->emit_rule(rule, op->loc, left, right, 0, 0);
+    }
+
+    unsigned location_id(unsigned id) const
+    {
+        unsigned reg = self->locations[id].reg;
+        return reg ? reg : 64 + self->locations[id].slot;
+    }
+
+    void parallel_copy(const types::Edge *edge, const types::Block *block, source::Location loc)
+    {
+        unsigned source[types::MAX_ARGS], destination[types::MAX_ARGS];
+        unsigned active = 0, scratch = self->target->scratch[0], save = self->target->scratch[1];
+        for (unsigned i = 0; i < edge->argc; ++i) {
+            const types::Value *value = &edge->args[i];
+            source[i] = COPY_MATERIALIZE;
+            if (value->name[0]) {
+                unsigned id = (unsigned)value->data.definition - 1;
+                if (!stack_object(self->function, id))
+                    source[i] = self->location_id(id);
+            }
+            destination[i] = self->location_id(block->param_base + i);
+            if (source[i] != destination[i])
+                active |= 1U << i;
+        }
+        while (active) {
+            unsigned pending = active;
+            for (unsigned i = 0; i < edge->argc; ++i) {
+                if (!(active & (1U << i)))
+                    continue;
+                unsigned j;
+                for (j = 0; j < edge->argc; ++j)
+                    if ((active & (1U << j)) && destination[i] == source[j])
+                        break;
+                if (j != edge->argc)
+                    continue;
+                unsigned id = block->param_base + i;
+                unsigned reg = self->locations[id].reg ? self->locations[id].reg : scratch;
+                if (source[i] == COPY_SAVED)
+                    self->move_register(loc, reg, save);
+                else
+                    self->read_value(&edge->args[i], reg);
+                if (!self->locations[id].reg)
+                    self->write_location(loc, id, reg);
+                active &= ~(1U << i);
+            }
+            if (active != pending)
+                continue;
+            /* Save the old destination of one move to open a cycle. */
+            unsigned i = 0;
+            while (!(active & (1U << i)))
+                ++i;
+            self->read_location(loc, block->param_base + i, save);
+            for (unsigned j = 0; j < edge->argc; ++j)
+                if ((active & (1U << j)) && source[j] == destination[i])
+                    source[j] = COPY_SAVED;
+        }
+    }
+
+    void edge(const types::Edge *edge, source::Location loc, unsigned fallthrough)
+    {
+        unsigned id = edge->block - 1;
         const types::Block *block = &self->function->block[id];
         unsigned i, reg = self->target->scratch[0];
-        for (i = 0; i < edge->argc; ++i) {
-            self->read_value(&edge->args[i], reg);
-            self->stack_store(loc, reg, 8 * i, 0);
+        if (self->locations) {
+            self->parallel_copy(edge, block, loc);
+        } else {
+            for (i = 0; i < edge->argc; ++i) {
+                self->read_value(&edge->args[i], reg);
+                self->stack_store(loc, reg, 8 * i, 0);
+            }
+            for (i = 0; i < edge->argc; ++i) {
+                self->stack_load(loc, reg, 8 * i);
+                self->stack_store(loc, reg, self->slot(block->param_base + i), 0);
+            }
         }
-        for (i = 0; i < edge->argc; ++i) {
-            self->stack_load(loc, reg, 8 * i);
-            self->stack_store(loc, reg, self->slot(block->param_base + i), 0);
+        if (id != fallthrough)
+            self->forward(loc, id, types::FIX_BLOCK);
+    }
+
+    int conditional_edges(const types::Operation *op, const CompareBranch *branch,
+                           unsigned fallthrough, ConditionalJump *direct)
+    {
+        const types::Target *t = self->target;
+        const types::Function *f = self->function;
+        const types::Rule *skip_rule;
+        unsigned adjacent = 2, first = 0, reg = 0;
+        int register_input = 0;
+        unsigned condition = branch ? branch->false_condition : 0;
+        if (fallthrough < f->blocks) {
+            if (op->payload.edges[1].block == fallthrough + 1)
+                adjacent = 1;
+            else if (op->payload.edges[0].block == fallthrough + 1)
+                adjacent = 0;
         }
-        self->forward(loc, id, types::FIX_BLOCK);
+        if (condition) {
+            first = adjacent == 0;
+            /* Opposite predicates are paired. Reversing the paths keeps the
+               short conditional jump aimed at the second edge's copies. */
+            skip_rule = &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ first] - 1];
+        } else {
+            self->read_value(&op->args[0], t->scratch[0]);
+            if (t->branch_flags)
+                self->emit("branch.test", op->loc, t->scratch[0], 0);
+            else {
+                reg = t->scratch[0];
+                register_input = 1;
+            }
+            skip_rule = required(t, "branch.zero", op->loc);
+        }
+        if (direct && adjacent < 2 && (condition || adjacent == 0) && !op->payload.edges[1 - adjacent].argc) {
+            const types::Rule *rule = condition ? &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ adjacent] - 1]
+                                                : skip_rule;
+            unsigned target = op->payload.edges[1 - adjacent].block - 1;
+            *direct = (ConditionalJump){rule, op->loc, self->code->size, target, reg, register_input};
+            self->emit_rule(rule, op->loc, reg, 0, 0, 0);
+            self->edge(&op->payload.edges[adjacent], op->loc, fallthrough);
+            return 1;
+        }
+        types::size_t skip = self->code->size;
+        self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
+        self->edge(&op->payload.edges[first], op->loc, f->blocks);
+        self->patch_rule(skip_rule, op->loc, skip, self->code->size, reg, register_input);
+        self->edge(&op->payload.edges[1 - first], op->loc, fallthrough);
+        return 0;
+    }
+
+    int resolve_conditional_jumps(const ConditionalJump *jumps, unsigned count, const types::size_t *offsets)
+    {
+        for (unsigned i = 0; i < count; ++i) {
+            const ConditionalJump *jump = &jumps[i];
+            types::int64_t operands[types::MAX_OPERANDS] = {0};
+            self->relative_operands(jump->rule, jump->offset, offsets[jump->block], jump->reg,
+                                    jump->register_input, operands);
+            if (!abi::target_fits(self->target, jump->rule, operands))
+                return 0;
+            abi::target_encode(self->target, jump->rule, operands, jump->loc, self->code->bytes + jump->offset);
+        }
+        return 1;
     }
 
     void incoming_parameters()
@@ -687,7 +1878,7 @@ impl Emitter {
         unsigned a, reg = 0, stack = t->win64 ? WIN64_SHADOW_SIZE : 0, stack_base = self->frame + t->stack_return;
         if (code_byval_indirect(t, f->return_layout)) {
             unsigned pointer = indirect_result_register(t, f->loc, &reg);
-            self->stack_store(f->loc, pointer, self->return_slot, 0);
+            self->stack_store(f->loc, pointer, self->frame_slots.result, 0);
         }
         for (a = 0; a < f->argc; ++a) {
             types::Byval b = f->def[a].byval;
@@ -697,11 +1888,11 @@ impl Emitter {
             if (place.stack_copy) {
                 unsigned pointer = t->scratch[0];
                 self->stack_address(f->loc, pointer, stack_base + place.stack);
-                self->stack_store(f->loc, pointer, self->slot(a), 0);
+                self->write_location(f->loc, a, pointer);
                 continue;
             }
             for (i = 0; i < place.words; ++i) {
-                unsigned value = i < place.registers ? t->args[place.reg + i] : t->scratch[0];
+                unsigned value = i < place.registers ? t->registers.args[place.reg + i] : t->scratch[0];
                 if (i >= place.registers)
                     self->load_argument(f->loc, value, stack_base + place.stack + (i - place.registers) * 8,
                                         f->def[a].type, f->def[a].narrow);
@@ -710,12 +1901,15 @@ impl Emitter {
                         self->narrow_argument(f->loc, value, f->def[a].narrow);
                     self->canonical_i32(f->loc, value, f->def[a].type);
                 }
-                self->stack_store(f->loc, value, direct ? self->parameters[a] + i * 8 : self->slot(a), 0);
+                if (direct)
+                    self->stack_store(f->loc, value, self->parameters[a] + i * 8, 0);
+                else
+                    self->write_location(f->loc, a, value);
             }
             if (direct) {
                 unsigned pointer = t->scratch[0];
                 self->stack_address(f->loc, pointer, self->parameters[a]);
-                self->stack_store(f->loc, pointer, self->slot(a), 0);
+                self->write_location(f->loc, a, pointer);
             }
         }
     }
@@ -747,42 +1941,146 @@ impl Emitter {
         }
     }
 
-    void generate(const types::Module *m)
+    void vector_sum(VectorSum sum)
     {
         const types::Target *t = self->target;
+        source::Location loc = self->function->loc;
+        unsigned counter = t->scratch[0], cursor = t->scratch[1], total = t->scratch[2];
+        /* Preserve incoming argument registers until all guards have succeeded. */
+        self->emit("sum.groups", loc, counter, sum.count);
+        types::size_t short_input = self->code->size;
+        self->emit("sum.none", loc, counter, 0);
+        self->emit("sum.high", loc, total, sum.count);
+        types::size_t count_overflow = self->code->size;
+        self->emit("sum.more", loc, total, 0);
+        self->emit("sum.check_end", loc, sum.base, sum.count);
+        types::size_t end_overflow = self->code->size;
+        self->emit("sum.overflow", loc, 0, 0);
+
+        self->emit("sum.copy", loc, cursor, sum.base);
+        self->emit("sum.zero", loc, 0, 0);
+        if (t->optimization.vector_sum_interleave) {
+            self->emit("sum.pair.groups", loc, counter, sum.count);
+            types::size_t single_chunk = self->code->size;
+            self->emit("sum.none", loc, counter, 0);
+            self->emit("sum.pair.zero", loc, 0, 0);
+            types::size_t loop = self->code->size;
+            self->emit("sum.pair.chunk", loc, cursor, 0);
+            self->emit("sum.decrement", loc, counter, 0);
+            types::size_t back = self->code->size;
+            self->emit("sum.more", loc, counter, 0);
+            self->patch("sum.more", loc, back, loop, counter, 1);
+            self->emit("sum.pair.fold", loc, 0, 0);
+            self->emit("sum.pair.tail", loc, counter, sum.count);
+            types::size_t no_single_chunk = self->code->size;
+            self->emit("sum.none", loc, counter, 0);
+            self->patch("sum.none", loc, single_chunk, self->code->size, counter, 1);
+            self->emit("sum.chunk", loc, cursor, 0);
+            self->patch("sum.none", loc, no_single_chunk, self->code->size, counter, 1);
+        } else {
+            types::size_t loop = self->code->size;
+            self->emit("sum.chunk", loc, cursor, 0);
+            self->emit("sum.decrement", loc, counter, 0);
+            types::size_t back = self->code->size;
+            self->emit("sum.more", loc, counter, 0);
+            self->patch("sum.more", loc, back, loop, counter, 1);
+        }
+        self->emit("sum.tail_count", loc, counter, sum.count);
+        self->emit("sum.result", loc, total, 0);
+
+        const types::Rule *add = required(t, "sum.add", loc);
+        if (!constant_value(sum.initial, 0)) {
+            unsigned initial = t->result;
+            if (sum.initial->name[0])
+                initial = t->registers.args[sum.initial->data.definition - 1];
+            else
+                self->literal_using(loc, initial, sum.initial->data.integer, "sum.seed", "sum.seed.shift", "sum.seed.more");
+            self->emit_rule(add, loc, total, total, initial, 0);
+        }
+
+        types::size_t no_tail = self->code->size;
+        self->emit("sum.none", loc, counter, 0);
+        types::size_t loop = self->code->size;
+        self->emit("sum.tail_load", loc, t->result, cursor);
+        self->emit_rule(add, loc, total, total, t->result, 0);
+        self->emit("sum.decrement", loc, counter, 0);
+        types::size_t back = self->code->size;
+        self->emit("sum.more", loc, counter, 0);
+        self->patch("sum.more", loc, back, loop, counter, 1);
+        self->patch("sum.none", loc, no_tail, self->code->size, counter, 1);
+        self->emit("sum.copy", loc, t->result, total);
+        self->emit("sum.return", loc, 0, 0);
+        /* Preserve alignment within the fallback and subsequent functions. */
+        while ((self->code->size - self->function->offset) % t->optimization.vector_sum_alignment)
+            self->emit("sum.pad", loc, 0, 0);
+        types::size_t fallback = self->code->size;
+        self->patch("sum.none", loc, short_input, fallback, counter, 1);
+        self->patch("sum.more", loc, count_overflow, fallback, total, 1);
+        self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
+    }
+
+    int generate(const types::Module *m, ConditionalJump *jumps, CallLayouts *layouts)
+    {
+        const types::Target *t = self->target;
+        unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
+        const types::Rule *pair = pair_index ? &t->rules.entries[pair_index - 1] : nullptr;
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
-        unsigned i, b, a, first_fix = self->code->fix_count;
+        unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
+        unsigned jump_count = 0;
+        CompareBranch *branches = nullptr;
+        BinaryFusion *fusions = nullptr;
+        CallLayout indirect;
         f->offset = self->code->size;
+        if (m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
+            VectorSum sum;
+            if (find_vector_sum(&sum, f, t))
+                self->vector_sum(sum);
+        }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
+        if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, t->registers.preserved != 0)) {
+            self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
+            if (t->optimization.compare_flags) {
+                branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);
+                abi::memset(branches, 0, f->blocks * sizeof *branches);
+            }
+            if (t->optimization.multiply_add_i32 || t->optimization.shifted_logical[0]) {
+                fusions = abi::host_resize(nullptr, f->operations * sizeof *fusions);
+                abi::memset(fusions, 0, f->operations * sizeof *fusions);
+            }
+            slots = allocate_registers(self, branches, fusions);
+        }
 
         for (i = 0; i < f->operations; ++i) {
             const types::Operation *op = &f->op[i];
             unsigned size = 0;
-            if ((op->kind == types::CALL || op->kind == types::ICALL) && !coverage_marker(m, op)) {
+            if (call_operation(op) && !coverage_marker(m, op)) {
                 self->save_link = !t->stack_return;
-                size = self->call_layout(op, m).space;
-            } else if (op->kind == types::BR || op->kind == types::CBR) {
-                size = op->edges[0].argc * 8;
-                if (op->edges[1].argc * 8 > size)
-                    size = op->edges[1].argc * 8;
+                size = self->call_layout(layouts, op, m, &indirect)->space;
+            } else if (!self->locations && (op->kind == types::BR || op->kind == types::CBR)) {
+                size = op->payload.edges[0].argc * 8;
+                if (op->payload.edges[1].argc * 8 > size)
+                    size = op->payload.edges[1].argc * 8;
             }
             if (size > self->reserve)
                 self->reserve = size;
         }
-        self->link_slot = self->slot(f->definitions);
-        self->frame = self->link_slot + 8 * self->save_link;
+        self->frame_slots.link = self->reserve + 8 * slots;
+        self->frame = self->frame_slots.link + 8 * self->save_link;
         if (self->save_link && t->frame_register < 64) {
-            self->frame_record = align_up(self->link_slot, 16);
-            self->link_slot = self->frame_record + 8;
-            self->frame = self->frame_record + 16;
+            self->frame_slots.record = align_up(self->frame_slots.link, 16);
+            self->frame_slots.link = self->frame_slots.record + 8;
+            self->frame = self->frame_slots.record + 16;
         }
+        self->preserved_slot = self->frame;
+        for (types::uint64_t registers = self->preserved; registers; registers >>= 1)
+            self->frame += 8 * (unsigned)(registers & 1);
         if (t->save_scratch) {
-            self->scratch_slot = self->frame;
+            self->frame_slots.scratch = self->frame;
             self->frame += 8;
         }
         if (f->return_layout.size) {
-            self->return_slot = self->frame;
+            self->frame_slots.result = self->frame;
             self->frame += code_byval_indirect(t, f->return_layout) ? 8 : align_up(f->return_layout.size, 8);
         }
         for (a = 0; a < f->argc; ++a) {
@@ -806,75 +2104,77 @@ impl Emitter {
         if (t->win64 && self->frame >= 4096)
             self->probe_win64_stack(f->loc);
         if (self->frame)
-            self->adjust_stack(f->loc, -(types::int64_t)self->frame);
+            self->adjust_stack(f->loc, -(types::int64_t)self->frame, m->optimization);
         if (t->format == types::OBJECT_COFF) {
             f->frame_size = self->frame;
             f->stack_adjust_end = (unsigned)(self->code->size - f->offset);
         }
-        if (self->save_link) {
-            self->stack_store(f->loc, t->link, self->link_slot, 0);
-            if (t->frame_register < 64) {
-                self->stack_store(f->loc, t->frame_register, self->frame_record, 0);
-                self->stack_address(f->loc, t->frame_register, self->frame_record);
-            }
-        }
+        transfer_frame_record(self, pair, f->loc, 0);
+        if (self->save_link && t->frame_register < 64)
+            self->stack_address(f->loc, t->frame_register, self->frame_slots.record);
         if (t->save_scratch) {
-            self->stack_store(f->loc, t->scratch[2], self->scratch_slot, 0);
+            self->stack_store(f->loc, t->scratch[2], self->frame_slots.scratch, 0);
             if (t->format == types::OBJECT_COFF) {
                 f->scratch_save_end = (unsigned)(self->code->size - f->offset);
-                f->scratch_offset = self->scratch_slot;
+                f->scratch_offset = self->frame_slots.scratch;
             }
         }
+        transfer_preserved(self, pair, f->loc, 0);
         self->incoming_parameters();
+        /* Backedges to the first block must skip the constant initialization. */
+        for (i = 0; i < self->constants.count; ++i) {
+            const LoopConstant *constant = &self->constants.loop[i];
+            self->literal_wide(f->loc, constant->reg, (types::uint64_t)constant->integer);
+        }
 
         for (b = 0; b < f->blocks; ++b) {
+            const CompareBranch *branch = branches ? &branches[b] : nullptr;
+            unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
             offsets[b] = self->code->size;
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
                 const types::Operation *op = &f->op[i];
+                if (branch && branch->false_condition && i == branch->first) {
+                    self->compare_flags(op);
+                    i = f->block[b].end - 1;
+                    op = &f->op[i];
+                }
                 switch (op->kind) {
                 case types::BINARY:
                 case types::PTRADD:
                 case types::PTRDIFF:
-                    self->binary(op);
+                    if (fusions && fusions[i].rule) {
+                        self->fused_binary(op, &f->op[i + 1], &fusions[i]);
+                        ++i;
+                    } else {
+                        self->binary(op);
+                    }
                     break;
                 case types::CALL:
                 case types::ICALL:
                     if (coverage_marker(m, op))
                         self->count_coverage(op, m->coverage_storage - 1);
                     else
-                        self->call(op, m);
+                        self->call(op, self->call_layout(layouts, op, m, &indirect));
                     break;
                 case types::RET:
                     self->return_value(op);
+                    transfer_preserved(self, pair, op->loc, 1);
                     if (t->save_scratch)
-                        self->stack_load(op->loc, t->scratch[2], self->scratch_slot);
-                    if (self->save_link) {
-                        self->stack_load(op->loc, t->link, self->link_slot);
-                        if (t->frame_register < 64)
-                            self->stack_load(op->loc, t->frame_register, self->frame_record);
-                    }
+                        self->stack_load(op->loc, t->scratch[2], self->frame_slots.scratch);
+                    transfer_frame_record(self, pair, op->loc, 1);
                     if (self->frame)
-                        self->adjust_stack(op->loc, self->frame);
+                        self->adjust_stack(op->loc, self->frame, m->optimization);
                     self->emit("return", op->loc, 0, 0);
                     break;
                 case types::UNREACHABLE:
                     self->emit("trap", op->loc, 0, 0);
                     break;
                 case types::BR:
-                    self->edge(&op->edges[0], op->loc);
+                    self->edge(&op->payload.edges[0], op->loc, fallthrough);
                     break;
-                case types::CBR: {
-                    types::size_t skip;
-                    self->read_value(&op->args[0], t->scratch[0]);
-                    if (t->branch_flags)
-                        self->emit("branch.test", op->loc, t->scratch[0], 0);
-                    skip = self->code->size;
-                    self->emit("branch.zero", op->loc, t->branch_flags ? 0 : t->scratch[0], 0);
-                    self->edge(&op->edges[0], op->loc);
-                    self->patch("branch.zero", op->loc, skip, self->code->size, t->scratch[0], !t->branch_flags);
-                    self->edge(&op->edges[1], op->loc);
+                case types::CBR:
+                    jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, jumps ? &jumps[jump_count] : nullptr);
                     break;
-                }
                 case types::ALLOC:
                     break;
                 case types::LOAD:
@@ -901,7 +2201,7 @@ impl Emitter {
                     } else if (op->type == types::I32 || !abi::strcmp(op->name, "sext")) {
                         self->emit(op->type == types::I32 ? "trunc.i32" : "sext.i64", op->loc, reg, 0);
                     }
-                    self->stack_store(op->loc, reg, self->slot(op->result), 0);
+                    self->write_location(op->loc, op->result, reg);
                     break;
                 }
                 case types::ADDRESS: {
@@ -910,23 +2210,33 @@ impl Emitter {
                         self->forward(op->loc, (unsigned)id, types::FIX_OBJECT);
                     else
                         self->forward(op->loc, (unsigned)abi::ir_function(m, op->name), types::FIX_FUNCTION_ADDRESS);
-                    self->stack_store(op->loc, t->scratch[0], self->slot(op->result), 0);
+                    self->write_location(op->loc, op->result, t->scratch[0]);
                     break;
                 }
                 }
             }
         }
-        a = first_fix;
-        for (i = first_fix; i < self->code->fix_count; ++i) {
-            types::Fixup *fix = &self->code->fixups[i];
-            if (fix->kind != types::FIX_BLOCK)
-                self->code->fixups[a++] = *fix;
-            else
-                self->patch("jump", fix->loc, fix->offset, offsets[fix->target], 0, 0);
+        int fits = self->resolve_conditional_jumps(jumps, jump_count, offsets);
+        if (fits) {
+            a = first_fix;
+            for (i = first_fix; i < self->code->fix_count; ++i) {
+                types::Fixup *fix = &self->code->fixups[i];
+                if (fix->kind != types::FIX_BLOCK)
+                    self->code->fixups[a++] = *fix;
+                else
+                    self->patch("jump", fix->loc, fix->offset, offsets[fix->target], 0, 0);
+            }
+            self->code->fix_count = a;
+            f->size = self->code->size - f->offset;
         }
-        self->code->fix_count = a;
-        f->size = self->code->size - f->offset;
+        self->preserved = 0;
+        self->constants.count = 0;
+        abi::host_resize(self->locations, 0);
+        self->locations = nullptr;
         abi::host_resize(self->objects, 0);
+        abi::host_resize(branches, 0);
+        abi::host_resize(fusions, 0);
+        return fits;
     }
 }
 
@@ -966,19 +2276,19 @@ extern "C" void code_rv64_virt_start(types::Code *code, const types::Target *tar
     e.target = target;
     /* FIX_OBJECT in forward() emits addr.high/addr.low into scratch[0]. */
     e.forward(loc, stack, types::FIX_OBJECT);
-    e.emit_rule(add, loc, target->stack, address, 0);
+    e.emit_rule(add, loc, target->stack, address, 0, 0);
     e.forward(loc, bss_start, types::FIX_OBJECT);
-    e.emit_rule(add, loc, cursor, address, 0);
+    e.emit_rule(add, loc, cursor, address, 0, 0);
     e.forward(loc, bss_end, types::FIX_OBJECT);
 
     /* Test before storing so an empty BSS writes nothing. Byte stores handle
        a BSS whose size is not a multiple of an RV64 word. */
     loop = code->size;
-    e.emit_rule(sub, loc, remaining, address, cursor);
+    e.emit_rule(sub, loc, remaining, address, cursor, 0);
     done = code->size;
     e.emit("branch.zero", loc, remaining, 0);
     e.emit("mem.store.i8", loc, 0, cursor);
-    e.emit_rule(add, loc, cursor, cursor, 1);
+    e.emit_rule(add, loc, cursor, cursor, 1, 0);
     e.emit("jump", loc, (types::int64_t)loop - (types::int64_t)code->size, 0);
     e.patch("branch.zero", loc, done, code->size, remaining, 1);
     e.forward(loc, boot, types::FIX_CALL);
@@ -1009,19 +2319,19 @@ extern "C" void code_bind_main(types::Code *code, const types::Target *target, c
         abi::fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", nullptr);
     if (main->argc) {
         Emitter e = {0};
-        if (target->argc < 2)
+        if (target->registers.argc < 2)
             abi::fail(loc, "executable entry requires two argument registers", target->name);
         /* Keep the return address set by _start's call to this trampoline. */
         e.code = code;
         e.target = target;
         entry = code->size;
-        e.emit("entry.argc", loc, target->args[0], target->stack);
-        e.emit("entry.argv", loc, target->args[1], target->stack);
+        e.emit("entry.argc", loc, target->registers.args[0], target->stack);
+        e.emit("entry.argv", loc, target->registers.args[1], target->stack);
         {
             types::size_t jump = code->size;
             const types::Rule *long_jump = abi::target_rule(target, "jump.long");
             if (long_jump && !e.encodes("jump", loc, (types::int64_t)main->offset - (types::int64_t)jump, 0, 0)) {
-                e.emit_rule(long_jump, loc, 0, 0, 0);
+                e.emit_rule(long_jump, loc, 0, 0, 0, 0);
                 e.patch_split(long_jump, loc, jump, main->offset);
             } else {
                 e.emit("jump", loc, 0, 0);
@@ -1044,12 +2354,12 @@ static void bind_syscall(types::Code *code, const types::Target *target, types::
     for (arg = 0; arg < f->argc; ++arg)
         if (f->def[arg].type != types::I64)
             abi::fail(loc, "invalid runtime syscall signature", f->name);
-    if (target->argc < f->argc && !(target->syscall_stack && target->argc == 6))
+    if (target->registers.argc < f->argc && !(target->syscall_stack && target->registers.argc == 6))
         abi::fail(loc, "target cannot pass runtime syscall arguments", target->name);
     e.code = code;
     e.target = target;
     f->offset = code->size;
-    e.emit("syscall.number", loc, target->syscall_stack ? 0 : target->args[6], 0);
+    e.emit("syscall.number", loc, target->syscall_stack ? 0 : target->registers.args[6], 0);
     e.emit("syscall.enter", loc, 0, 0);
     e.emit("return", loc, 0, 0);
     f->size = code->size - f->offset;
@@ -1063,12 +2373,12 @@ extern "C" void code_bind_runtime(types::Code *code, const types::Target *target
         const types::Fixup *fix = &code->fixups[i];
         if (fix->kind == types::FIX_CALL || fix->kind == types::FIX_SHORT_CALL ||
             fix->kind == types::FIX_FUNCTION_ADDRESS)
-            bind_syscall(code, target, &m->functions[fix->target], fix->loc);
+            bind_syscall(code, target, m->functions[fix->target], fix->loc);
     }
     for (i = 0; i < code->data_fix_count; ++i) {
         const types::DataFixup *fix = &code->data_fixups[i];
         if (fix->function)
-            bind_syscall(code, target, &m->functions[fix->target], fix->loc);
+            bind_syscall(code, target, m->functions[fix->target], fix->loc);
     }
 }
 
@@ -1125,7 +2435,7 @@ static types::size_t symbol_address(const types::Module *module, source::Locatio
                              int function, types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
 {
     if (function) {
-        const types::Function *f = &module->functions[target];
+        const types::Function *f = module->functions[target];
         if (f->declared)
             abi::fail(loc, "undefined linked symbol", f->name);
         return text + f->offset;
@@ -1234,27 +2544,40 @@ extern "C" types::size_t code_data(types::Code *code, types::Storage storage, so
 extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
 {
     Emitter e = {0};
+    ConditionalJump jumps[types::MAX_BLOCKS];
+    CallLayouts layouts = {0};
     unsigned i;
     int main_id = -1;
     e.code = code;
     e.target = target;
+    e.constants.wide = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
         main_id = abi::ir_function(m, "main");
-        if (main_id < 0 || m->functions[main_id].declared || m->functions[main_id].internal)
+        if (main_id < 0 || m->functions[main_id]->declared || m->functions[main_id]->internal)
             abi::fail((source::Location){0}, "missing main definition", nullptr);
         abi::code_start(code, target);
     }
     for (i = 0; i < m->count; ++i) {
-        e.function = &m->functions[i];
+        e.function = m->functions[i];
         if (e.function->declared)
             continue;
         e.reserve = e.frame = e.save_link = 0;
-        e.generate(m);
+        types::size_t offset = code->size;
+        unsigned first_fix = code->fix_count;
+        if (!e.generate(m, m->optimization == types::OPT_BASIC ? jumps : nullptr, &layouts)) {
+            /* An out-of-range direct edge requires the local conditional and
+               ordinary jump. Discard this function's tentative bytes and fixups. */
+            code->size = offset;
+            code->fix_count = first_fix;
+            e.reserve = e.frame = e.save_link = 0;
+            e.generate(m, nullptr, &layouts);
+        }
     }
+    abi::host_resize(layouts.direct, 0);
     if (executable)
-        abi::code_bind_main(code, target, &m->functions[main_id]);
+        abi::code_bind_main(code, target, m->functions[main_id]);
     for (i = 0; i < m->global_count; ++i) {
         types::Global *g = &m->globals[i];
         if (!g->declared)

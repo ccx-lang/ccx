@@ -27,3 +27,107 @@ rules.from aarch64-linux-lp64;
 insn br 0xd61f0000 (u 5 0) { 5 5 0 0; }
 rule import.stub { adrp (16, $0); ldr (16, 16, $1); br (16); }
 rule import.address { adrp ($0, $1); ldr ($0, $0, $2); }
+abi.leaf.registers 12 13 14 15 16 17;
+abi.call.preserved 19 20 21 22 23 24 25 26 27 28;
+abi.direct.instructions addi.w addi add.w add sub.w sub mul.w mul sdiv.w sdiv udiv.w udiv and.w and orr.w orr eor.w eor lslv.w lslv lsrv.w lsrv asrv.w asrv ldrsw ldr ldrsb ldrb ldrsh ldrh str.w str strb strh;
+
+# Four i64 values per chunk. Two chunks use four accumulators in v0-v7.
+opt.sum.i64 align 32 interleave {
+  insn neon.zero 0x4f00e400 (u 5 0) { 0 5 0 0; }
+  insn neon.ldp4 0xacc10c02 (u 5 0) { 5 5 0 0; }
+  insn neon.ldp4.second 0xacc11c06 (u 5 0) { 5 5 0 0; }
+  insn neon.add.2d 0x4ee08400 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn neon.addp.d 0x5ef1b800 () { }
+  insn neon.fmov.x 0x9e660000 (u 5 0) { 0 5 0 0; }
+  insn cmn.lsl3 0xab000c1f (u 5 0, u 5 0) { 5 5 0 0; 16 5 1 0; }
+  insn b.carry 0x54000002 (s 21 2) { 5 19 0 2; }
+  insn cbnz 0xb5000000 (u 5 0, s 21 2) { 0 5 0 0; 5 19 1 2; }
+  insn sub.one 0xd1000400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }
+  insn nop 0xd503201f () { }
+  rule sum.groups ubfm ($0, $1, 2, 63);
+  rule sum.high ubfm ($0, $1, 61, 63);
+  rule sum.check_end cmn.lsl3 ($0, $1);
+  rule sum.overflow b.carry ($0);
+  rule sum.more cbnz ($0, $1);
+  rule sum.zero { neon.zero (0); neon.zero (1); }
+  rule sum.chunk { neon.ldp4 ($0); neon.add.2d (0, 0, 2); neon.add.2d (1, 1, 3); }
+  rule sum.result { neon.add.2d (0, 0, 1); neon.addp.d (); neon.fmov.x ($0); }
+  rule sum.decrement sub.one ($0, $0);
+  rule sum.copy addi ($0, $1, 0);
+  rule sum.add add ($0, $1, $2);
+  rule sum.tail_count ubfm ($0, $1, 0, 1);
+  rule sum.tail_load { ldr ($0, $1, 0); addi ($1, $1, 8); }
+  rule sum.none cbz ($0, $1);
+  rule sum.return ret ();
+  rule sum.pad nop ();
+  rule sum.seed movz ($0, $1);
+  rule sum.seed.shift ubfm ($0, $0, 56, 55);
+  rule sum.seed.more addi ($0, $0, $1);
+  rule sum.pair.groups ubfm ($0, $1, 3, 63);
+  rule sum.pair.zero { neon.zero (4); neon.zero (5); }
+  rule sum.pair.chunk {
+    neon.ldp4 ($0); neon.ldp4.second ($0);
+    neon.add.2d (0, 0, 2); neon.add.2d (1, 1, 3);
+    neon.add.2d (4, 4, 6); neon.add.2d (5, 5, 7);
+  }
+  rule sum.pair.fold { neon.add.2d (0, 0, 4); neon.add.2d (1, 1, 5); }
+  rule sum.pair.tail ubfm ($0, $1, 2, 2);
+}
+
+# Both widths use CMP on normalized integer registers. B.cond consumes NZCV.
+opt.compare.branch {
+  insn b.cond 0x54000000 (u 4 0, s 21 2) { 0 4 0 0; 5 19 1 2; }
+  rule compare.flags cmp ($0, $1);
+  rule branch.eq b.cond (0, $0);
+  rule branch.ne b.cond (1, $0);
+  rule branch.lt.s b.cond (11, $0);
+  rule branch.ge.s b.cond (10, $0);
+  rule branch.lt.u b.cond (3, $0);
+  rule branch.ge.u b.cond (2, $0);
+}
+
+opt.move.wide {
+  insn movz.wide 0xd2800000 (u 5 0, u 16 0, u 2 0) { 0 5 0 0; 5 16 1 0; 21 2 2 0; }
+  insn movn.wide 0x92800000 (u 5 0, u 16 0, u 2 0) { 0 5 0 0; 5 16 1 0; 21 2 2 0; }
+  insn movk.wide 0xf2800000 (u 5 0, u 16 0, u 2 0) { 0 5 0 0; 5 16 1 0; 21 2 2 0; }
+  rule const.wide.zero movz.wide ($0, $1, $2);
+  rule const.wide.ones movn.wide ($0, $1, $2);
+  rule const.wide.insert movk.wide ($0, $1, $2);
+}
+
+opt.multiply.add {
+  insn madd.w 0x1b000000 (u 5 0, u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 5 3 0; }
+  insn madd 0x9b000000 (u 5 0, u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 5 3 0; }
+  rule madd.i32 madd.w ($0, $1, $2, $3);
+  rule madd.i64 madd ($0, $1, $2, $3);
+}
+
+opt.loop.constants;
+
+opt.logical.shift {
+  insn and.shift.w 0x0a000000 (u 5 0, u 5 0, u 5 0, u 7 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 5 3 0; 22 2 3 5; }
+  insn orr.shift.w 0x2a000000 (u 5 0, u 5 0, u 5 0, u 7 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 5 3 0; 22 2 3 5; }
+  insn eor.shift.w 0x4a000000 (u 5 0, u 5 0, u 5 0, u 7 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 5 3 0; 22 2 3 5; }
+  insn and.shift 0x8a000000 (u 5 0, u 5 0, u 5 0, u 8 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 6 3 0; 22 2 3 6; }
+  insn orr.shift 0xaa000000 (u 5 0, u 5 0, u 5 0, u 8 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 6 3 0; 22 2 3 6; }
+  insn eor.shift 0xca000000 (u 5 0, u 5 0, u 5 0, u 8 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; 10 6 3 0; 22 2 3 6; }
+  rule and.shifted.i32 and.shift.w ($0, $1, $2, $3);
+  rule or.shifted.i32 orr.shift.w ($0, $1, $2, $3);
+  rule xor.shifted.i32 eor.shift.w ($0, $1, $2, $3);
+  rule and.shifted.i64 and.shift ($0, $1, $2, $3);
+  rule or.shifted.i64 orr.shift ($0, $1, $2, $3);
+  rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);
+}
+
+opt.stack.pair {
+  insn ldstp.sp 0xa90003e0 (u 5 0, u 5 0, s 10 3, u 1 0) { 0 5 0 0; 10 5 1 0; 15 7 2 3; 22 1 3 0; }
+  rule stack.pair ldstp.sp ($0, $1, $2, $3);
+}
+
+opt.stack.adjust {
+  insn subi.sp 0xd10003ff (u 12 0) { 10 12 0 0; }
+  insn addsubi.sp.shifted 0x914003ff (u 1 0, u 24 12) { 30 1 0 0; 10 12 1 12; }
+  rule adjust.down subi.sp ($0);
+  rule adjust.up.shifted addsubi.sp.shifted (0, $0);
+  rule adjust.down.shifted addsubi.sp.shifted (1, $0);
+}

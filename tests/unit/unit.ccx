@@ -62,9 +62,9 @@ static void ir_model(void)
     abi::ir_validate(&module);
     check(abi::ir_function(&module, "main") == 0, "main function index");
     check(abi::ir_global(&module, "counter") == 0, "counter global index");
-    check(abi::ir_block(&module.functions[0], "done") == 1, "done block index");
-    check(module.functions[0].block[1].argc == 1, "done block has one argument");
-    check(module.functions[0].def[abi::ir_value(&module.functions[0], "p")].type == types::PTR,
+    check(abi::ir_block(module.functions[0], "done") == 1, "done block index");
+    check(module.functions[0]->block[1].argc == 1, "done block has one argument");
+    check(module.functions[0]->def[abi::ir_value(module.functions[0], "p")].type == types::PTR,
           "p has pointer type");
     check(module.globals[0].initial[0] == 42 && module.globals[0].initial[3] == 0, "counter initializer is zero-padded");
     abi::ir_free_module(&module);
@@ -77,17 +77,17 @@ typedef struct {
 static void edit_return(types::Module *ir, const types::Target *machine, void *context)
 {
     const ReturnEdit *edit = context;
-    types::Operation *op = &ir->functions[0].op[0];
+    types::Operation *op = &ir->functions[0]->op[0];
     check(machine == &target, "IR pass receives the selected target");
-    check(op->args[0].integer == edit->before, "passes run in the declared order");
-    op->args[0].integer = edit->after;
+    check(op->args[0].data.integer == edit->before, "passes run in the declared order");
+    op->args[0].data.integer = edit->after;
 }
 
 static void invalid_return(types::Module *ir, const types::Target *machine, void *context)
 {
     (void)machine;
     (void)context;
-    ir->functions[0].op[0].kind = types::LOAD;
+    ir->functions[0]->op[0].kind = types::LOAD;
 }
 
 static void ir_pipeline_input(void)
@@ -104,14 +104,14 @@ static void ir_pipeline(void)
     types::IRPass passes[] = {{"first", edit_return, &edits[0]}, {"second", edit_return, &edits[1]}};
     ir_pipeline_input();
     abi::ir_process(&module, &target, passes, sizeof passes / sizeof passes[0]);
-    check(module.functions[0].op[0].args[0].integer == 42, "pipeline leaves the final result in the module");
+    check(module.functions[0]->op[0].args[0].data.integer == 42, "pipeline leaves the final result in the module");
     abi::ir_free_module(&module);
 }
 
 static int has_operation(types::Kind kind, const char *name, types::size_t length)
 {
     for (unsigned i = 0; i < module.count; ++i) {
-        const types::Function *function = &module.functions[i];
+        const types::Function *function = module.functions[i];
         for (unsigned j = 0; j < function->operations; ++j) {
             const types::Operation *op = &function->op[j];
             if (op->kind == kind && abi::strlen(op->name) == length && !abi::strncmp(op->name, name, length))
@@ -135,18 +135,17 @@ static void ir_coverage(void)
     abi::ir_parse(&module, &p);
     abi::ir_validate(&module);
     for (unsigned i = 0; i < module.count; ++i)
-        for (unsigned j = 0; j < module.functions[i].operations; ++j)
-            seen |= 1u << module.functions[i].op[j].kind;
+        for (unsigned j = 0; j < module.functions[i]->operations; ++j)
+            seen |= 1u << module.functions[i]->op[j].kind;
     check(seen == (1u << (types::PTRDIFF + 1)) - 1u, "fixture covers every IR operation kind");
     for (unsigned i = 0; i < sizeof casts / sizeof casts[0]; ++i)
         check(has_operation(types::CAST, casts[i], abi::strlen(casts[i])), "fixture covers the cast operation");
     for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
         char *description = abi::host_read(targets[i]);
-        abi::memset(&target, 0, sizeof target);
         abi::parser_init(&p, targets[i], description);
         abi::target_parse(&target, &p);
-        for (unsigned j = 0; j < target.rule_count; ++j) {
-            const char *name = target.rules[j].name;
+        for (unsigned j = 0; j < target.rules.count; ++j) {
+            const char *name = target.rules.entries[j].name;
             types::size_t length = abi::strlen(name);
             if (length > 8 && (!abi::strcmp(name + length - 8, ".i32.reg") || !abi::strcmp(name + length - 8, ".i64.reg")) &&
                 !has_operation(types::BINARY, name, length - 4)) {
@@ -182,7 +181,7 @@ static void bare_options(void)
 {
     types::ElfOptions options = {0};
     source::Location loc = {0};
-    abi::memset(&target, 0, sizeof target);
+    abi::target_reset(&target);
     target.format = types::OBJECT_ELF;
     abi::strcpy(target.os, "none");
     check(abi::set_elf_option(&options, "entry-symbol", "boot", loc), "recognize bare ELF entry option");
@@ -219,5 +218,6 @@ int main(int argc, char **argv)
             ran++;
         }
     }
+    abi::target_reset(&target);
     return ran ? 0 : 3;
 }

@@ -2,6 +2,7 @@ module tests.windows;
 
 import ccx.abi as abi;
 import ccx.types as types;
+import ccx.location as source;
 import ccx.coff as coff;
 import ccx.pe as pe;
 #config[target.os == "linux"]
@@ -64,9 +65,10 @@ static void prepare(void)
     abi::target_read_imports(&target, imports);
     abi::host_resize(imports, 0);
     abi::target_read_imports(&target, "tests/targets/user32.imports");
+    abi::ir_reserve_functions(&module, 2, (source::Location){0});
     module.count = 2;
-    function(&module.functions[0], "late_function", 16, 0x80028, 0x80000);
-    function(&module.functions[1], "main", 0, 40, 32);
+    function(module.functions[0], "late_function", 16, 0x80028, 0x80000);
+    function(module.functions[1], "main", 0, 40, 32);
     code.size = 32;
 }
 
@@ -100,15 +102,16 @@ static types::ObjectImage imported_object(void)
     static unsigned char writable[] = {0x13, 0x57, 0x9b};
     static unsigned char readonly[8];
     unsigned i;
+    abi::ir_reserve_functions(&module, 5, (source::Location){0});
     module.count = 5;
-    module.functions[0].offset = 24;
-    module.functions[0].size = 8;
-    module.functions[1].size = 20;
+    module.functions[0]->offset = 24;
+    module.functions[0]->size = 8;
+    module.functions[1]->size = 20;
     code.size = 4097; /* The following 8192-byte-aligned section must skip one page. */
     code.fix_count = 3;
     for (i = 0; i < code.fix_count; ++i) {
-        abi::strcpy(module.functions[i + 2].name, names[i]);
-        module.functions[i + 2].declared = 1;
+        abi::strcpy(module.functions[i + 2]->name, names[i]);
+        module.functions[i + 2]->declared = 1;
         code.fixups[i].kind = types::FIX_CALL;
         code.fixups[i].target = i + 2;
         code.fixups[i].offset = 6 * i;
@@ -258,12 +261,12 @@ void aligns_lookup_table_after_four_dll_descriptors(void)
 void validates_main_only_for_coff_definitions(void)
 {
     prepare();
-    module.functions[1].result = types::I32;
+    module.functions[1]->result = types::I32;
     abi::pe_check_main(&target, &module);
-    module.functions[1].result = types::I64;
-    module.functions[1].declared = 1;
+    module.functions[1]->result = types::I64;
+    module.functions[1]->declared = 1;
     abi::pe_check_main(&target, &module);
-    module.functions[1].declared = 0;
+    module.functions[1]->declared = 0;
     target.format = types::OBJECT_ELF;
     abi::pe_check_main(&target, &module);
 }
@@ -273,8 +276,8 @@ void validates_main_only_for_coff_definitions(void)
 void rejects_typed_main_with_arguments(void)
 {
     prepare();
-    module.functions[1].result = types::I32;
-    module.functions[1].argc = 1;
+    module.functions[1]->result = types::I32;
+    module.functions[1]->argc = 1;
     abi::pe_check_main(&target, &module);
 }
 
@@ -283,8 +286,8 @@ void rejects_typed_main_with_arguments(void)
 void rejects_internal_main(void)
 {
     prepare();
-    module.functions[1].result = types::I32;
-    module.functions[1].internal = 1;
+    module.functions[1]->result = types::I32;
+    module.functions[1]->internal = 1;
     abi::pe_check_main(&target, &module);
 }
 
@@ -445,10 +448,10 @@ void writes_scaled_unwind_at_the_encoding_boundary(void)
         1, 9, 3, 0, 9, 0xc4, 0x0f, 0, 4, 0xf2, 0, 0, 0, 0, 0, 0
     };
     prepare();
-    function(&module.functions[0], "late_function", 16, 524280, 524280);
-    module.functions[0].stack_adjust_end = 254;
-    module.functions[0].scratch_save_end = 255;
-    function(&module.functions[1], "main", 0, 128, 120);
+    function(module.functions[0], "late_function", 16, 524280, 524280);
+    module.functions[0]->stack_adjust_end = 254;
+    module.functions[0]->scratch_save_end = 255;
+    function(module.functions[1], "main", 0, 128, 120);
     types::ObjectImage object = make_object();
     const unsigned char *header = section(object.bytes, ".xdata");
     const unsigned char *unwind = object.bytes + read_word(header + 20, 4);
@@ -463,6 +466,67 @@ static void global(types::Global *symbol, const char *name, types::Storage stora
     abi::strcpy(symbol->name, name);
     symbol->storage = storage;
     symbol->offset = offset;
+}
+
+#test
+#mutate[abi::coff_object, arithmetic, constant, bitwise, direction, comparison]
+void writes_coff_function_names_at_the_inline_limit(void)
+{
+    prepare();
+    abi::strcpy(module.functions[0]->name, "eight_fn");
+    abi::strcpy(module.functions[1]->name, "nine_func");
+
+    types::ObjectImage object = make_object();
+    unsigned symbol_offset = read_word(object.bytes + 8, 4);
+    assert(read_word(object.bytes + 12, 4) == 3);
+    assert(object.size == symbol_offset + 3 * 18 + 14);
+    const unsigned char *symbols = object.bytes + symbol_offset;
+    assert(!abi::memcmp(symbols + 18, "eight_fn", 8));
+    assert(read_word(symbols + 18 + 8, 4) == 16);
+    assert(read_word(symbols + 36, 4) == 0 && read_word(symbols + 40, 4) == 4);
+    assert(read_word(symbols + 54, 4) == 14 && !abi::strcmp((const char *)symbols + 58, "nine_func"));
+    abi::host_resize(object.bytes, 0);
+}
+
+#test
+#mutate[abi::coff_object, arithmetic, constant, bitwise, direction, comparison]
+void writes_data_only_coff_symbols_and_relocations(void)
+{
+    static unsigned char writable[16] = {0, 0, 0, 0, 0, 0, 0, 0, 42};
+    prepare();
+    module.count = 0;
+    module.global_count = 4;
+    code.size = 0;
+    global(&module.globals[0], "seven", types::DATA, 0);
+    global(&module.globals[1], "eightchr", types::DATA, 8);
+    global(&module.globals[2], "ninechars", types::DATA, 0);
+    module.globals[2].declared = 1;
+    global(&module.globals[3], "unused_symbol", types::DATA, 0);
+    module.globals[3].declared = 1;
+    code.data[types::DATA] = (types::Data){sizeof writable, sizeof writable, 8, writable};
+    code.data_fix_count = 1;
+    code.data_fixups[0].storage = types::DATA;
+    code.data_fixups[0].target = 2;
+
+    types::ObjectImage object = make_object();
+    unsigned symbol_offset = read_word(object.bytes + 8, 4);
+    assert(read_word(object.bytes + 12, 4) == 4);
+    assert(object.size == symbol_offset + 4 * 18 + 14);
+    const unsigned char *symbols = object.bytes + symbol_offset;
+    assert(!abi::memcmp(symbols + 18, "seven", 6));
+    assert(!abi::memcmp(symbols + 36, "eightchr", 8));
+    assert(read_word(symbols + 36 + 8, 4) == 8);
+    assert(read_word(symbols + 54, 4) == 0 && read_word(symbols + 58, 4) == 4);
+    assert(read_word(symbols + 54 + 12, 2) == 0);
+    assert(read_word(symbols + 72, 4) == 14 && !abi::strcmp((const char *)symbols + 76, "ninechars"));
+
+    const unsigned char *data = section(object.bytes, ".data");
+    const unsigned char *relocation = object.bytes + read_word(data + 24, 4);
+    assert(read_word(data + 16, 4) == sizeof writable && read_word(data + 32, 2) == 1);
+    assert(object.bytes[read_word(data + 20, 4) + 8] == 42);
+    assert(read_word(relocation, 4) == 0 && read_word(relocation + 4, 4) == 3);
+    assert(read_word(relocation + 8, 2) == target.absolute_reloc);
+    abi::host_resize(object.bytes, 0);
 }
 
 #test
@@ -554,8 +618,8 @@ void orders_grouped_sections_with_default_alignment(void)
         unsigned char *input = (unsigned char *)section(objects[i].bytes, ".rdata");
         abi::memcpy(input, i ? ".rdata$A" : ".rdata$Z", 8);
         abi::put_le(input + 36, 0x40000040, 4);
-        module.functions[0].internal = 1;
-        module.functions[1].internal = 1;
+        module.functions[0]->internal = 1;
+        module.functions[1]->internal = 1;
     }
     types::size_t size;
     unsigned char *image = abi::pe_image("grouped.exe", &target, objects, 2, &size);
@@ -575,15 +639,15 @@ void resolves_a_relative_reference_to_another_object(void)
     types::ObjectImage objects[2];
     types::size_t size;
     prepare();
-    module.functions[0].declared = 1;
+    module.functions[0]->declared = 1;
     code.size = 16;
     code.fix_count = 1;
     code.fixups[0].kind = types::FIX_CALL;
     code.bytes[0] = 0xe8;
     objects[0] = make_object();
     module.count = 1;
-    module.functions[0].declared = 0;
-    module.functions[0].offset = 0;
+    module.functions[0]->declared = 0;
+    module.functions[0]->offset = 0;
     code.fix_count = 0;
     code.bytes[0] = 0xc3;
     objects[1] = make_object();
@@ -606,13 +670,14 @@ void keeps_entry_symbol_after_growing_globals(void)
 {
     unsigned i;
     prepare();
+    abi::ir_reserve_functions(&module, 40, (source::Location){0});
     module.count = 40;
     code.size = 16 * module.count;
     for (i = 2; i < module.count; ++i) {
         char name[] = "public_00";
         name[7] = (char)('0' + i / 10);
         name[8] = (char)('0' + i % 10);
-        function(&module.functions[i], name, 16 * i, 40, 32);
+        function(module.functions[i], name, 16 * i, 40, 32);
     }
     unsigned char *image = link_image(make_object());
     assert(read_word(pe_section(image, ".pdata") + 8, 4) == 41 * 12);
@@ -770,7 +835,7 @@ void rejects_a_missing_exit_process_import(void)
 void rejects_an_unencodable_coff_prologue(void)
 {
     prepare();
-    module.functions[0].stack_adjust_end = 256;
+    module.functions[0]->stack_adjust_end = 256;
     types::ObjectImage object = make_object();
     abi::host_resize(object.bytes, 0);
 }

@@ -48,7 +48,7 @@ impl Text {
             self->append("%");
             self->append(v->name);
         } else {
-            self->decimal(v->integer);
+            self->decimal(v->data.integer);
         }
     }
 
@@ -120,7 +120,7 @@ impl Text {
         self->param_type(op->type, op->return_layout);
         if (op->return_layout.size) {
             self->append(" ");
-            self->value(&op->destination);
+            self->value(&op->payload.call.destination);
             self->append(",");
         }
     }
@@ -156,21 +156,27 @@ impl Text {
             self->call_result(op);
             self->append(" @");
             self->append(op->name);
-            self->args(op->args, op->argc);
+            self->append("(");
+            for (unsigned i = 0; i < op->argc; ++i) {
+                if (i)
+                    self->append(", ");
+                self->value(abi::ir_argument(op, i));
+            }
+            self->append(")");
             break;
         case types::ICALL: {
             unsigned i;
             self->append("icall ");
             self->call_result(op);
             self->append(" ");
-            self->value(&op->callee);
+            self->value(&op->payload.call.callee);
             self->append("(");
             for (i = 0; i < op->argc; ++i) {
                 if (i)
                     self->append(", ");
-                self->argument_type(op->arg_types[i], op->arg_byval[i], op->arg_narrow[i]);
+                self->argument_type(op->payload.call.arg_layout[i].type, op->payload.call.arg_layout[i].byval, op->payload.call.arg_layout[i].narrow);
                 self->append(" ");
-                self->value(&op->args[i]);
+                self->value(abi::ir_argument(op, i));
             }
             self->append(")");
             break;
@@ -187,7 +193,7 @@ impl Text {
             break;
         case types::BR:
             self->append("br ");
-            self->edge(&op->edges[0]);
+            self->edge(&op->payload.edges[0]);
             break;
         case types::CBR:
             self->append("cbr ");
@@ -195,9 +201,9 @@ impl Text {
             self->append(" ");
             self->value(&op->args[0]);
             self->append(", ");
-            self->edge(&op->edges[0]);
+            self->edge(&op->payload.edges[0]);
             self->append(", ");
-            self->edge(&op->edges[1]);
+            self->edge(&op->payload.edges[1]);
             break;
         case types::ALLOC:
             self->append("alloc ");
@@ -307,7 +313,7 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
         t.append(";\n");
     }
     for (i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         t.append(f->internal ? "\nlocal " : "\n");
         t.append(f->declared ? "extern @" : "func @");
         t.append(f->name);
@@ -341,6 +347,14 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
 extern "C" unsigned char *wasm_object_image(const types::Module *m, types::size_t *size)
 {
     return ir_image(m, size, types::MAX_WASM_OBJECT_SIZE);
+}
+
+extern "C" unsigned char *ir_text_image(const types::Module *m, types::size_t *size)
+{
+    unsigned char *text = ir_image(m, size, 0);
+    text = abi::host_resize(text, *size + 1);
+    text[(*size)++] = 0;
+    return text;
 }
 
 extern "C" void ir_write(const char *path, const types::Module *m)
@@ -423,14 +437,14 @@ impl HostIR {
     void operand(const types::Value *value, types::Type type)
     {
         if (value->name[0])
-            self->index("v", (unsigned)abi::ir_value(self->function, value->name));
+            self->index("v", (unsigned)value->data.definition - 1);
         else {
             self->text->append("(");
             self->text->append(host_ir_type(type));
             self->text->append(")");
             if (type == types::PTR)
                 self->text->append("(uintptr_t)");
-            self->literal(value->integer);
+            self->literal(value->data.integer);
         }
     }
 
@@ -507,7 +521,7 @@ impl HostIR {
         int function = abi::ir_function(self->module, name);
         self->text->append("(uintptr_t)&");
         if (function >= 0) {
-            const types::Function *f = &self->module->functions[function];
+            const types::Function *f = self->module->functions[function];
             self->index(host_has_c_wrapper(f) ? "ccx_export" : "ccx_f", (unsigned)function);
         } else {
             self->index("ccx_g", (unsigned)abi::ir_global(self->module, name));
@@ -517,7 +531,7 @@ impl HostIR {
     void branch(const types::Edge *edge)
     {
         const types::Function *f = self->function;
-        unsigned id = (unsigned)abi::ir_block(f, edge->label);
+        unsigned id = edge->block - 1;
         const types::Block *block = &f->block[id];
         self->text->append("{ ");
         for (unsigned i = 0; i < edge->argc; ++i) {
@@ -543,15 +557,15 @@ impl HostIR {
     void call(const types::Operation *op)
     {
         int indirect = op->kind == types::ICALL;
-        const types::Function *f = indirect ? nullptr
-                                            : &self->module->functions[abi::ir_function(self->module, op->name)];
+        unsigned id = indirect ? 0 : (unsigned)abi::ir_function(self->module, op->name);
+        const types::Function *f = indirect ? nullptr : self->module->functions[id];
         int native = indirect || f->declared;
         int native_result = native && op->return_layout.size;
         int indirect_result = !native && op->return_layout.size;
         if (native_result) {
             self->layout_name("ccx_store_", op->return_layout);
             self->text->append("(");
-            self->operand(&op->destination, types::PTR);
+            self->operand(&op->payload.call.destination, types::PTR);
             self->text->append(", ");
         }
         if (indirect) {
@@ -563,27 +577,27 @@ impl HostIR {
             for (unsigned i = 0; i < op->argc; ++i) {
                 if (i)
                     self->text->append(", ");
-                self->parameter_type(op->arg_types[i], op->arg_byval[i], op->arg_narrow[i], 1);
+                self->parameter_type(op->payload.call.arg_layout[i].type, op->payload.call.arg_layout[i].byval, op->payload.call.arg_layout[i].narrow, 1);
             }
             self->text->append("))(uintptr_t)");
-            self->operand(&op->callee, types::PTR);
+            self->operand(&op->payload.call.callee, types::PTR);
             self->text->append(")");
         } else {
-            self->index("ccx_f", (unsigned)(f - self->module->functions));
+            self->index("ccx_f", id);
         }
         self->text->append("(");
         if (indirect_result)
-            self->operand(&op->destination, types::PTR);
+            self->operand(&op->payload.call.destination, types::PTR);
         for (unsigned i = 0; i < op->argc; ++i) {
             if (i || indirect_result)
                 self->text->append(", ");
-            types::Type type = indirect ? op->arg_types[i] : f->def[i].type;
-            types::Byval layout = indirect ? op->arg_byval[i] : f->def[i].byval;
-            types::ArgumentType narrow = indirect ? op->arg_narrow[i] : f->def[i].narrow;
+            types::Type type = indirect ? op->payload.call.arg_layout[i].type : f->def[i].type;
+            types::Byval layout = indirect ? op->payload.call.arg_layout[i].byval : f->def[i].byval;
+            types::ArgumentType narrow = indirect ? op->payload.call.arg_layout[i].narrow : f->def[i].narrow;
             if (native && layout.size) {
                 self->layout_name("ccx_load_", layout);
                 self->text->append("(");
-                self->operand(&op->args[i], types::PTR);
+                self->operand(abi::ir_argument(op, i), types::PTR);
                 self->text->append(")");
                 continue;
             }
@@ -592,7 +606,7 @@ impl HostIR {
                 self->text->append(host_parameter_type(type, narrow, 1));
                 self->text->append(")");
             }
-            self->operand(&op->args[i], type);
+            self->operand(abi::ir_argument(op, i), type);
         }
         self->text->append(")");
         if (native_result)
@@ -665,13 +679,13 @@ impl HostIR {
     void comparison(const types::Operation *op)
     {
         const char *cast = "";
-        if (!abi::strcmp(op->name, "lt.s"))
+        if (op->name[2] == '.' && op->name[3] == 's')
             cast = op->type == types::I32 ? "(int32_t)" : "(int64_t)";
         else if (op->type == types::PTR)
             cast = "(uintptr_t)";
         self->text->append(cast);
         self->operand(&op->args[0], op->type);
-        self->text->append(!abi::strcmp(op->name, "eq") ? " == " : !abi::strcmp(op->name, "ne") ? " != " : " < ");
+        self->text->append(!abi::strcmp(op->name, "eq") ? " == " : !abi::strcmp(op->name, "ne") ? " != " : op->name[0] == 'g' ? " > " : " < ");
         self->text->append(cast);
         self->operand(&op->args[1], op->type);
     }
@@ -769,15 +783,15 @@ impl HostIR {
             }
             break;
         case types::BR:
-            self->branch(&op->edges[0]);
+            self->branch(&op->payload.edges[0]);
             return;
         case types::CBR:
             self->text->append("if (");
             self->operand(&op->args[0], op->type);
             self->text->append(") ");
-            self->branch(&op->edges[0]);
+            self->branch(&op->payload.edges[0]);
             self->text->append("    else ");
-            self->branch(&op->edges[1]);
+            self->branch(&op->payload.edges[1]);
             return;
         case types::UNREACHABLE:
             self->text->append("__builtin_trap()");
@@ -930,7 +944,7 @@ static void host_abi_layouts(HostIR *writer)
     const types::Module *m = writer->module;
     unsigned seen[types::MAX_BYVAL + 1] = {0};
     for (unsigned i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         host_abi_layout(writer, seen, f->return_layout);
         for (unsigned a = 0; a < f->argc; ++a)
             host_abi_layout(writer, seen, f->def[a].byval);
@@ -940,7 +954,7 @@ static void host_abi_layouts(HostIR *writer)
                 continue;
             host_abi_layout(writer, seen, op->return_layout);
             for (unsigned a = 0; a < op->argc; ++a)
-                host_abi_layout(writer, seen, op->arg_byval[a]);
+                host_abi_layout(writer, seen, op->payload.call.arg_layout[a].byval);
         }
     }
 }
@@ -1121,7 +1135,7 @@ extern "C" void ir_write_host_c(const types::Module *m, const types::Target *tar
     host_preamble(&text, target);
     host_abi_layouts(&writer);
     for (unsigned i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         text.append(f->declared ? "extern " : "static ");
         writer.signature(f, "ccx_f", i, f->declared);
         if (f->declared)
@@ -1145,9 +1159,9 @@ extern "C" void ir_write_host_c(const types::Module *m, const types::Target *tar
     for (unsigned i = 0; i < m->global_count; ++i)
         host_global(&writer, i, 1);
     for (unsigned i = 0; i < m->count; ++i)
-        if (!m->functions[i].declared) {
-            host_body(&writer, &m->functions[i], i);
-            host_wrapper(&writer, &m->functions[i], i);
+        if (!m->functions[i]->declared) {
+            host_body(&writer, m->functions[i], i);
+            host_wrapper(&writer, m->functions[i], i);
         }
     abi::host_write(path, text.data, text.size, 0);
     abi::host_resize(text.data, 0);

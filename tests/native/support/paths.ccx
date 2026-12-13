@@ -1,4 +1,4 @@
-module tests.paths;
+module ccx.build;
 
 /*
  * Build-driver logic in src/build.ccx that runs without the file system: path_alias, which the
@@ -6,11 +6,8 @@ module tests.paths;
  * and source digest set up by coverage_begin. path_alias drops empty and "." segments and folds
  * "name/.." without resolving links, so equal results mean the same path text, not the same file.
  *
- * normal_path is private, so the path tests select the whole module. The rest of src/build.ccx
- * reads manifests and sources and stays uncovered here; tests/native_mutation.sh checks the rows of
- * normal_path, path_alias and coverage_begin. The module scope leaves out the branch and delete
- * groups, which add several mutation binaries of the whole compiler for little gain over the
- * comparison group; coverage_begin selects them by name.
+ * The test source shares the driver module so it can select normal_path along with
+ * path_alias and coverage_begin. The cases below isolate their path and coverage contracts.
  *
  * path_alias only reveals whether two results are equal, so these normal_path mutants survive
  * as equivalent:
@@ -23,9 +20,6 @@ module tests.paths;
  * - "out[size++] = '.'" -> "out[size] = '.'" turns the empty result into "" instead of ".".
  */
 
-import ccx.abi as abi;
-import ccx.types as types;
-import ccx.build as build;
 #config[target.os == "linux"]
 import runtime.linux as linux;
 #config[target.os == "linux"]
@@ -56,7 +50,8 @@ static void different(const char *left, const char *right)
 }
 
 #test
-#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[normal_path, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[abi::path_alias, arithmetic, comparison, bitwise, unary, constant, return, pointer]
 void drops_empty_and_dot_segments(void)
 {
     same("a/b", "a/b");
@@ -80,7 +75,8 @@ void drops_empty_and_dot_segments(void)
 }
 
 #test
-#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[normal_path, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[abi::path_alias, arithmetic, comparison, bitwise, unary, constant, return, pointer]
 void folds_parent_segments(void)
 {
     same("a/..", ".");
@@ -105,7 +101,8 @@ void folds_parent_segments(void)
 
 /* A relative path keeps leading ".." segments; they never fold into each other. */
 #test
-#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[normal_path, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[abi::path_alias, arithmetic, comparison, bitwise, unary, constant, return, pointer]
 void keeps_leading_parent_segments(void)
 {
     same("../a", "../a");
@@ -131,7 +128,8 @@ void keeps_leading_parent_segments(void)
 
 /* An absolute path keeps its root; ".." at the root stays at the root. */
 #test
-#mutate[module build, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[normal_path, arithmetic, comparison, bitwise, unary, constant, return, pointer]
+#mutate[abi::path_alias, arithmetic, comparison, bitwise, unary, constant, return, pointer]
 void keeps_the_root_of_absolute_paths(void)
 {
     same("/", "/");
@@ -179,21 +177,21 @@ static void starts_coverage(const char *os, int format)
 }
 
 #test
-#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return, pointer]
 void starts_coverage_for_linux_elf(void)
 {
     starts_coverage("linux", types::OBJECT_ELF);
 }
 
 #test
-#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return, pointer]
 void starts_coverage_for_macos_mach_o(void)
 {
     starts_coverage("macos", types::OBJECT_MACHO);
 }
 
 #test[exit=1]
-#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return, pointer]
 void rejects_coverage_for_linux_mach_o(void)
 {
     abi::strcpy(target.name, "probe");
@@ -203,7 +201,7 @@ void rejects_coverage_for_linux_mach_o(void)
 }
 
 #test[exit=1]
-#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return, pointer]
 void rejects_coverage_for_macos_elf(void)
 {
     abi::strcpy(target.name, "probe");
@@ -213,7 +211,7 @@ void rejects_coverage_for_macos_elf(void)
 }
 
 #test[exit=1]
-#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return]
+#mutate[abi::coverage_begin, arithmetic, comparison, bitwise, branch, unary, constant, delete, return, pointer]
 void rejects_coverage_for_other_systems(void)
 {
     abi::strcpy(target.name, "probe");

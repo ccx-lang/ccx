@@ -1,0 +1,56 @@
+module tests.span_guard;
+
+typedef unsigned long long U64;
+
+static int visits;
+
+static int sum(U64 length, U64 stop)
+{
+    int data[4] = {3, 5, 7, 11};
+    span int view = span_sub(data, 0, length);
+    int total = 0;
+    visits = 0;
+    for (U64 i = 0; i < span_size(view); ++i) {
+        if (i == stop)
+            break;
+        ++visits;
+        total += view[i];
+    }
+    return total;
+}
+
+static int bypass(U64 index, int direct)
+{
+    int data[2] = {7, 42};
+    span int view = data;
+    if (direct)
+        goto access;
+    if (index >= span_size(view))
+        return -1;
+access:
+    return view[index];
+}
+
+static int shorter(U64 index)
+{
+    int data[3] = {42, 7, 9};
+    span int view = data;
+    span int sub = span_sub(view, 0, 1);
+    if (index >= span_size(view))
+        return -1;
+    return sub[index];
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2)
+        return bypass((U64)(argc - 3), 1);
+    if (argc == 3)
+        return shorter((U64)(argc - 2));
+    if (argc == 4)
+        return sum((U64)(argc + 1), 9);
+    return sum(0, 5) == 0 && visits == 0 &&
+           sum(4, 2) == 8 && visits == 2 &&
+           sum(3, 4) == 15 && visits == 3 &&
+           bypass(1, 0) == 42 && shorter(0) == 42 ? 42 : 1;
+}

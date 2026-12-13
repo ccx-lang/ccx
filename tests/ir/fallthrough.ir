@@ -1,0 +1,97 @@
+ir 1
+target aarch64-macos-lp64
+
+extern @observe_far(%value: i64) -> void;
+
+func @adjacent_args(%out: ptr, %a: i64, %b: i64) -> i64 {
+entry:
+  store i64 %out, %a, align 8
+  br next(%b, %a)
+next(%first: i64, %second: i64):
+  %slot = ptradd %out, 8
+  store i64 %slot, %first, align 8
+  ret %second
+}
+
+func @true_next(%out: ptr, %a: i64, %b: i64, %value: i64) -> i64 {
+entry:
+  %yes = cmp lt.s i64 %value, 0
+  cbr i32 %yes, take(%b, %a), reject(%a, %b)
+take(%first: i64, %second: i64):
+  store i64 %out, %first, align 8
+  ret %second
+reject(%other: i64, %rest: i64):
+  store i64 %out, %other, align 8
+  ret %rest
+}
+
+func @false_next(%out: ptr, %a: i64, %b: i64, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, take(%b, %a), reject(%a, %b)
+reject(%other: i64, %rest: i64):
+  store i64 %out, %other, align 8
+  ret %rest
+take(%first: i64, %second: i64):
+  store i64 %out, %first, align 8
+  ret %second
+}
+
+func @same_next(%out: ptr, %a: i64, %b: i64, %value: i64) -> i64 {
+entry:
+  %yes = cmp ne i64 %value, 0
+  cbr i32 %yes, join(%a, %b), join(%b, %a)
+join(%first: i64, %second: i64):
+  store i64 %out, %first, align 8
+  ret %second
+}
+
+func @nonadjacent(%out: ptr, %a: i64, %b: i64, %flag: i32) -> i64 {
+entry:
+  br dispatch
+other:
+  store i64 %out, %b, align 8
+  ret %a
+dispatch:
+  store i64 %out, 0, align 8
+  cbr i32 %flag, other, finish
+finish:
+  store i64 %out, %a, align 8
+  ret %b
+}
+
+func @reenter(%counter: ptr) -> i64 {
+entry:
+  %anchor = alloc 8, 8
+  br body
+body:
+  %current = load volatile i64 %counter, align 8
+  %next = sub.wrap.i64 %current, 1
+  store volatile i64 %counter, %next, align 8
+  store volatile i64 %anchor, %next, align 8
+  %again = cmp ne i64 %next, 0
+  cbr i32 %again, entry, done
+done:
+  ret %next
+}
+
+func @far_conditional(%out: ptr, %flag: i32, %a: i64, %b: i64) -> i32 {
+entry:
+  cbr i32 %flag, near(%b, %a), far
+near(%first: i64, %second: i64):
+  store volatile i64 %out, 1, align 8
+  store volatile i64 %out, 2, align 8
+  store volatile i64 %out, 3, align 8
+  store volatile i64 %out, 4, align 8
+  store volatile i64 %out, 5, align 8
+  store volatile i64 %out, 6, align 8
+  store volatile i64 %out, 7, align 8
+  store volatile i64 %out, 8, align 8
+  store volatile i64 %out, 9, align 8
+  store volatile i64 %out, 10, align 8
+  store volatile i64 %out, 11, align 8
+  store volatile i64 %out, %first, align 8
+  call void @observe_far(%second)
+  ret 42
+far:
+  ret -7
+}

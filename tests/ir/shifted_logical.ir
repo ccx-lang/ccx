@@ -1,0 +1,131 @@
+ir 1
+target aarch64-macos-lp64
+
+func @and_lsl_word(%value: i32, %other: i32) -> i32 {
+entry:
+  %shifted = shl.i32 %value, 31
+  %result = and.i32 %shifted, %other
+  ret %result
+}
+
+func @or_lsr_word(%value: i32, %other: i32) -> i32 {
+entry:
+  %shifted = shr.u.i32 %value, 7
+  %result = or.i32 %other, %shifted
+  ret %result
+}
+
+func @xor_asr_word_sign(%value: i32, %other: i32) -> i32 {
+entry:
+  %shifted = shr.s.i32 %value, 31
+  %result = xor.i32 %other, %shifted
+  %negative = cmp lt.s i32 %result, 0
+  cbr i32 %negative, yes, no
+yes:
+  ret -1
+no:
+  ret 1
+}
+
+func @and_asr_long(%value: i64, %other: i64) -> i64 {
+entry:
+  %shifted = shr.s.i64 %value, 63
+  %result = and.i64 %other, %shifted
+  ret %result
+}
+
+func @or_lsl_long(%value: i64, %other: i64) -> i64 {
+entry:
+  %shifted = shl.i64 %value, 63
+  %result = or.i64 %shifted, %other
+  ret %result
+}
+
+func @xor_lsr_long_spill(%out: ptr, %value: i64, %other: i64) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, 13
+  %result = xor.i64 %other, %shifted
+  store volatile i64 %out, %result, align 8
+  ret %result
+}
+
+func @shifted_recurrence(%initial: i64, %count: i64) -> i64 {
+entry:
+  br head(%initial, %count)
+head(%value: i64, %left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %shifted = shr.u.i64 %value, 13
+  %mixed = xor.i64 -7046029288634856825, %shifted
+  %product = mul.wrap.i64 %mixed, -7046029288634856825
+  %sum = add.wrap.i64 %product, %left
+  %next = sub.wrap.i64 %left, 1
+  br head(%sum, %next)
+exit:
+  ret %value
+}
+
+func @shared_shift(%out: ptr, %value: i64, %other: i64, %flag: i32) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, 13
+  %result = xor.i64 %other, %shifted
+  store volatile i64 %out, %shifted, align 8
+  cbr i32 %flag, join(%result), join(%shifted)
+join(%selected: i64):
+  ret %selected
+}
+
+func @edge_shift_use(%value: i64, %other: i64, %flag: i32) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, 13
+  %result = xor.i64 %other, %shifted
+  cbr i32 %flag, join(%result), join(%shifted)
+join(%selected: i64):
+  ret %selected
+}
+
+func @separated_shift(%out: ptr, %value: i64, %other: i64) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, 13
+  store volatile i64 %out, %other, align 8
+  %result = xor.i64 %other, %shifted
+  ret %result
+}
+
+func @dynamic_shift(%value: i64, %other: i64, %amount: i64) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, %amount
+  %result = xor.i64 %other, %shifted
+  ret %result
+}
+
+func @out_of_range_shift(%value: i64, %other: i64) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, 64
+  %result = xor.i64 %other, %shifted
+  ret %result
+}
+
+func @negative_shift(%value: i32, %other: i32) -> i32 {
+entry:
+  %shifted = shl.i32 %value, -1
+  %result = xor.i32 %other, %shifted
+  ret %result
+}
+
+func @shifted_far(%out: ptr, %value: i64, %other: i64, %flag: i32) -> i64 {
+entry:
+  %shifted = shr.u.i64 %value, 13
+  %result = xor.i64 %other, %shifted
+  cbr i32 %flag, near, far
+near:
+  store volatile i64 %out, -7046029288634856825, align 8
+  store volatile i64 %out, -7046029288634856824, align 8
+  store volatile i64 %out, -7046029288634856823, align 8
+  store volatile i64 %out, -7046029288634856822, align 8
+  store volatile i64 %out, %result, align 8
+  ret %result
+far:
+  ret %other
+}

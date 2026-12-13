@@ -6,6 +6,22 @@ ccx=$1
 sh tests/test_source.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 sh tests/copy_order.sh "$ccx"
+for branch_target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64; do
+    sh tests/fallthrough.sh "$ccx" "$branch_target"
+    sh tests/span_loop_versioning.sh "$ccx" "$branch_target"
+    sh tests/import_inlining.sh "$ccx" "$branch_target"
+    sh tests/heap_loop_hoist.sh "$ccx" "$branch_target"
+    sh tests/integer_workloads.sh "$ccx" "$branch_target"
+done
+if find_linux_runner riscv64; then
+    if [ -n "$linux_runner" ]; then
+        sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64 --run "$linux_runner"
+    else
+        sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64 --run
+    fi
+else
+    sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 

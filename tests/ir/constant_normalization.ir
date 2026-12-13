@@ -1,0 +1,109 @@
+ir 1
+target riscv64-linux-lp64
+
+func @constants(%x: i64, %n: i32) -> i32 {
+entry:
+  %tripled = mul.wrap.i64 3, %x
+  %difference = sub.wrap.i64 %tripled, -9223372036854775808
+  %narrow = sub.wrap.i32 %n, -2147483648
+  %wide_matches = cmp eq i64 -9223372036854775802, %difference
+  %narrow_matches = cmp eq i32 -2147483639, %narrow
+  %next = sub.wrap.i32 %n, -1
+  %next_matches = cmp eq i32 %next, 10
+  %minima_match = and.i32 %wide_matches, %narrow_matches
+  %ok = and.i32 %minima_match, %next_matches
+  ret %ok
+}
+
+func @rescale(%x: i64, %n: i32) -> i64 {
+entry:
+  %triple = mul.wrap.i64 %x, 3
+  %fifteen = mul.wrap.i64 %triple, 5
+  %twice = shl.i32 %n, 1
+  %sixteen = shl.i32 %twice, 3
+  %extended = zext i64 %sixteen
+  %s31 = shl.i32 %n, 31
+  %s32 = shl.i32 %s31, 1
+  %zero = zext i64 %s32
+  %sum = add.wrap.i64 %fifteen, %extended
+  %answer = add.wrap.i64 %sum, %zero
+  ret %answer
+}
+
+func @ordering(%input: i64) -> i32 {
+entry:
+  %signed_more = cmp lt.s i64 1, %input
+  %unsigned_more = cmp gt.u i64 %input, 1
+  %signed_bit = shl.i32 %signed_more, 1
+  %result = or.i32 %signed_bit, %unsigned_more
+  ret %result
+}
+
+func @branch_ordered(%input: i64) -> i32 {
+entry:
+  %more = cmp gt.s i64 %input, 4
+  cbr i32 %more, beyond, small
+beyond:
+  ret 1
+small:
+  ret 0
+}
+
+func @power_of_two(%input: i64) -> i64 {
+entry:
+  %twice = mul.wrap.i64 %input, 2
+  %scaled = mul.wrap.i64 8, %twice
+  ret %scaled
+}
+
+func @dominating_scale(%input: i64) -> i64 {
+entry:
+  br calculate
+done:
+  %combined_scale = mul.wrap.i64 %component, 5
+  ret %combined_scale
+calculate:
+  %component = mul.wrap.i64 3, %input
+  br done
+}
+
+func @main() -> i32 {
+entry:
+  %yes = call i32 @constants(2, 9)
+  %wrong_x = call i32 @constants(3, 9)
+  %wrong_n = call i32 @constants(2, 8)
+  %right = cmp eq i32 %yes, 1
+  %bad_x = cmp eq i32 %wrong_x, 0
+  %bad_n = cmp eq i32 %wrong_n, 0
+  %negatives = and.i32 %bad_x, %bad_n
+  %scalar_ok = and.i32 %right, %negatives
+  %rescaled = call i64 @rescale(2, 9)
+  %scale_ok = cmp eq i64 %rescaled, 174
+  %constants_ok = and.i32 %scalar_ok, %scale_ok
+  %both = call i32 @ordering(2)
+  %unsigned = call i32 @ordering(-1)
+  %neither = call i32 @ordering(1)
+  %both_ok = cmp eq i32 %both, 3
+  %unsigned_ok = cmp eq i32 %unsigned, 1
+  %neither_ok = cmp eq i32 %neither, 0
+  %first = and.i32 %both_ok, %unsigned_ok
+  %ordered_ok = and.i32 %first, %neither_ok
+  %prior_ok = and.i32 %constants_ok, %ordered_ok
+  %beyond = call i32 @branch_ordered(5)
+  %small = call i32 @branch_ordered(-1)
+  %beyond_ok = cmp eq i32 %beyond, 1
+  %small_ok = cmp eq i32 %small, 0
+  %branch_ok = and.i32 %beyond_ok, %small_ok
+  %ordered_and_branch_ok = and.i32 %prior_ok, %branch_ok
+  %scaled = call i64 @power_of_two(7)
+  %power_ok = cmp eq i64 %scaled, 112
+  %late_scale = call i64 @dominating_scale(-2)
+  %late_ok = cmp eq i64 %late_scale, -30
+  %scaling_ok = and.i32 %power_ok, %late_ok
+  %ok = and.i32 %ordered_and_branch_ok, %scaling_ok
+  cbr i32 %ok, passed, failed
+passed:
+  ret 42
+failed:
+  ret 1
+}

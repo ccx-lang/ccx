@@ -4,13 +4,6 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-enum { MAX_INPUTS = 2 * types::MAX_ARGS + 1 };
-
-typedef struct {
-    types::Value *values[MAX_INPUTS];
-    unsigned count;
-} Inputs;
-
 static unsigned edge_count(const types::Operation *op)
 {
     return op->kind == types::CBR ? 2 : op->kind == types::BR;
@@ -36,47 +29,10 @@ static int defines_value(const types::Operation *op)
     }
 }
 
-static void operation_inputs(Inputs *inputs, const types::Function *f, types::Operation *op)
-{
-    unsigned argc = 0, i, e;
-    inputs->count = 0;
-    switch (op->kind) {
-    case types::ICALL:
-    case types::CALL:
-        if (op->kind == types::ICALL)
-            inputs->values[inputs->count++] = &op->callee;
-        if (op->return_layout.size)
-            inputs->values[inputs->count++] = &op->destination;
-        argc = op->argc;
-        break;
-    case types::RET:
-        argc = f->result != types::VOID;
-        break;
-    case types::CBR:
-    case types::LOAD:
-    case types::CAST:
-        argc = 1;
-        break;
-    case types::BINARY:
-    case types::COMPARE:
-    case types::PTRADD:
-    case types::PTRDIFF:
-    case types::STORE:
-        argc = 2;
-        break;
-    default:
-        break;
-    }
-    for (i = 0; i < argc; ++i)
-        inputs->values[inputs->count++] = &op->args[i];
-    for (e = 0; e < edge_count(op); ++e)
-        for (i = 0; i < op->edges[e].argc; ++i)
-            inputs->values[inputs->count++] = &op->edges[e].args[i];
-}
-
 typedef struct {
     unsigned char seen[types::MAX_BLOCKS];
     unsigned sequence[types::MAX_BLOCKS], count;
+    int entry_targeted;
 } Reachability;
 
 /* Every reachable block is visited after its dominators. */
@@ -89,7 +45,8 @@ static void reachable(Reachability *r, const types::Function *f)
     for (i = 0; i < r->count; ++i) {
         const types::Operation *term = &f->op[f->block[r->sequence[i]].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->payload.edges[e]);
+            r->entry_targeted |= dest == 0;
             if (!r->seen[dest]) {
                 r->seen[dest] = 1;
                 r->sequence[r->count++] = dest;
@@ -98,22 +55,115 @@ static void reachable(Reachability *r, const types::Function *f)
     }
 }
 
+enum { LOOP_EDGES = 2 * types::MAX_BLOCKS, DFS_ACTIVE = 1, DFS_DONE = 2 };
+
+typedef struct {
+    types::uint16_t order[types::MAX_BLOCKS];
+    unsigned char header[types::MAX_BLOCKS];
+} LoopOrder;
+
+enum {
+    PRESERVE_CONTROL_FLOW = 1,
+    ANALYSIS_REACHABILITY = 0, ANALYSIS_LOOP_GRAPH, ANALYSIS_LOOP_ORDER, ANALYSIS_DOMINANCE, ANALYSIS_COUNT
+};
+
+typedef struct {
+    unsigned hits, rebuilds;
+} AnalysisCounts;
+
+typedef struct {
+    unsigned generation, versions[ANALYSIS_COUNT];
+    AnalysisCounts counts[ANALYSIS_COUNT];
+    Reachability reachability;
+    types::IRGraph graph;
+    LoopOrder order;
+    types::IRDominance dominance;
+} ControlFlowAnalysis;
+
+static void preserve_analyses(ControlFlowAnalysis *analysis, unsigned preserved)
+{
+    if (!(preserved & PRESERVE_CONTROL_FLOW))
+        ++analysis->generation;
+}
+
+static int rebuild_analysis(ControlFlowAnalysis *analysis, unsigned kind)
+{
+    unsigned current = analysis->generation + 1;
+    if (analysis->versions[kind] == current) {
+        ++analysis->counts[kind].hits;
+        return 0;
+    }
+    analysis->versions[kind] = current;
+    return 1;
+}
+
+static const Reachability *analyze_reachability(ControlFlowAnalysis *analysis, const types::Function *f)
+{
+    if (rebuild_analysis(analysis, ANALYSIS_REACHABILITY)) {
+        reachable(&analysis->reachability, f);
+        ++analysis->counts[ANALYSIS_REACHABILITY].rebuilds;
+    }
+    return &analysis->reachability;
+}
+
+static const types::IRGraph *analyze_loop_graph(ControlFlowAnalysis *analysis, const types::Function *f)
+{
+    if (rebuild_analysis(analysis, ANALYSIS_LOOP_GRAPH)) {
+        abi::ir_graph(&analysis->graph, f, 0);
+        ++analysis->counts[ANALYSIS_LOOP_GRAPH].rebuilds;
+    }
+    return &analysis->graph;
+}
+
+enum { LOOP_NORMALIZE, LOOP_UNROLL, LOOP_HEAP_VIEWS, LOOP_ADDRESSES, LOOP_BOUNDS, LOOP_CLEANUP, LOOP_PHASES };
+
+typedef struct {
+    types::uint64_t elapsed;
+    unsigned runs;
+} LoopSample;
+
+typedef struct {
+    LoopSample samples[LOOP_PHASES];
+    types::uint64_t started;
+    unsigned phase;
+} LoopProfile;
+
+static void profile_loop_phase(LoopProfile *profile, unsigned phase)
+{
+    if (!profile)
+        return;
+    types::uint64_t now = abi::host_monotonic_ns();
+    if (profile->phase < LOOP_PHASES)
+        profile->samples[profile->phase].elapsed += now - profile->started;
+    profile->phase = phase;
+    profile->started = now;
+    if (phase < LOOP_PHASES)
+        ++profile->samples[phase].runs;
+}
+
 typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
-    int fast_memcpy;
+    ControlFlowAnalysis flow;
+    /* Both function pipelines spend from the same per-function budget. */
+    unsigned char bound_versions[types::MAX_FUNCS];
+    unsigned function_index;
+    int fast_memcpy, split_aggregates, heap_views;
     unsigned pointer_width;
+    const types::Target *target;
+    types::Module *module;
+    LoopProfile *loop_profile;
 } PassState;
 
 enum {
     SSA_BUCKETS = 2 * types::MAX_VALUES,
+    EXPRESSION_PROBES = 16,
     SLOT_WRITTEN = 1, SLOT_LIVE_IN = 2,
     REACH_UNSET = 1, REACH_MULTIPLE = types::MAX_IR_OPS + 2
 };
 
 typedef struct {
-    unsigned first_access, last_access, promoted, alignment, size;
+    unsigned first_access, last_access, promoted, object;
     types::Type type;
-    int escapes;
     unsigned char flags[types::MAX_BLOCKS];
     types::uint16_t params[types::MAX_BLOCKS], incoming[types::MAX_BLOCKS];
 } ScalarSlot;
@@ -124,96 +174,136 @@ typedef struct {
 } ScalarValue;
 
 typedef struct {
-    Reachability reachable;
+    unsigned object, offset;
+} StackAddress;
+
+typedef struct {
+    const types::Operation *allocation;
+    unsigned first_access, last_access;
+    int escapes;
+} StackObject;
+
+typedef struct {
+    types::uint16_t block, next, offset, slot;
+} StackAccess;
+
+typedef struct {
+    StackAddress *addresses;
+    StackObject *objects;
+    unsigned count;
+} StackObjects;
+
+typedef struct {
+    const Reachability *reachable;
+    StackObjects stack;
     ScalarSlot *slots;
-    unsigned slot_count, promoted, new_definitions, pointer_width;
-    types::uint16_t names[SSA_BUCKETS], slot_for_def[types::MAX_VALUES];
-    types::uint16_t access_slot[types::MAX_IR_OPS], access_next[types::MAX_IR_OPS];
-    types::uint16_t access_block[types::MAX_IR_OPS];
+    unsigned slot_count, slot_capacity, promoted, new_definitions, pointer_width;
+    types::uint16_t names[SSA_BUCKETS];
+    StackAccess access[types::MAX_IR_OPS];
     types::uint16_t predecessor[types::MAX_BLOCKS];
     types::uint16_t successors[types::MAX_BLOCKS][2];
     unsigned char multiple_predecessors[types::MAX_BLOCKS], new_params[types::MAX_BLOCKS];
 } Promotion;
 
-static unsigned definition_bucket(const Promotion *p, const types::Function *f, const char *name)
+static unsigned hash_name(unsigned hash, const char *name)
 {
-    unsigned hash = 2166136261U, at, id;
-    const char *s;
-    for (s = name; *s; ++s)
-        hash = (hash ^ (unsigned char)*s) * 16777619U;
-    at = hash & (SSA_BUCKETS - 1);
-    while ((id = p->names[at]) && abi::strcmp(f->def[id - 1].name, name))
+    for (; *name; ++name)
+        hash = (hash ^ (unsigned char)*name) * 16777619U;
+    return hash;
+}
+
+static unsigned definition_bucket(const types::uint16_t *names, const types::Function *f, const char *name)
+{
+    unsigned at = hash_name(2166136261U, name) & (SSA_BUCKETS - 1), id;
+    while ((id = names[at]) && abi::strcmp(f->def[id - 1].name, name))
         at = (at + 1) & (SSA_BUCKETS - 1);
     return at;
 }
 
 static unsigned definition_id(const Promotion *p, const types::Function *f, const char *name)
 {
-    return p->names[definition_bucket(p, f, name)];
+    return p->names[definition_bucket(p->names, f, name)];
 }
 
-static int scalar_allocation(const types::Operation *op)
+static int promotable_allocation(const types::Operation *op, int split)
 {
-    return op->kind == types::ALLOC && (op->size == 4 || op->size == 8) && op->alignment >= op->size;
+    return op->kind == types::ALLOC && op->size >= 4 && op->size <= types::MAX_STACK_OBJECT && op->alignment >= 4 &&
+           (split || ((op->size == 4 || op->size == 8) && op->alignment >= op->size));
 }
 
-static void collect_scalar_access(Promotion *p, const types::Function *f, unsigned b, unsigned i)
+static unsigned access_width(const Promotion *p, types::Type type)
+{
+    return type == types::PTR ? p->pointer_width : type == types::I32 ? 4 : 8;
+}
+
+static void collect_stack_access(Promotion *p, const types::Function *f, unsigned b, unsigned i,
+                                 int split)
 {
     types::Operation *op = &f->op[i];
-    Inputs inputs;
+    types::OperationInputs inputs;
     unsigned j;
-    operation_inputs(&inputs, f, op);
+    abi::ir_operation_inputs(&inputs, f, op);
     for (j = 0; j < inputs.count; ++j) {
         const types::Value *input = inputs.values[j];
-        unsigned id, index, width;
-        ScalarSlot *slot;
+        const StackAddress *address;
+        StackObject *object;
+        const types::Operation *allocation;
+        unsigned width;
         if (!input->name[0])
             continue;
-        id = definition_id(p, f, input->name);
-        index = p->slot_for_def[id - 1];
-        if (!index)
+        address = &p->stack.addresses[definition_id(p, f, input->name) - 1];
+        if (!address->object)
             continue;
-        slot = &p->slots[index - 1];
-        width = op->type == types::PTR ? p->pointer_width : op->type == types::I32 ? 4 : 8;
+        object = &p->stack.objects[address->object - 1];
+        if (object->escapes)
+            continue;
+        allocation = object->allocation;
+        if (split && op->kind == types::PTRADD && input == &op->args[0] && !op->args[1].name[0]) {
+            types::int64_t delta = op->args[1].data.integer;
+            if (delta >= -(types::int64_t)address->offset && delta <= allocation->size - address->offset) {
+                p->stack.addresses[op->result] = (StackAddress){address->object, (unsigned)(address->offset + delta)};
+                continue;
+            }
+        }
+        width = access_width(p, op->type);
         if ((op->kind != types::LOAD && op->kind != types::STORE) || input != &op->args[0] ||
-            op->volatile_access || op->name[0] || width != slot->size || op->alignment > slot->alignment ||
-            (slot->first_access && slot->type != op->type)) {
-            slot->escapes = 1;
+            op->volatile_access || op->name[0] || (!split && width != allocation->size) ||
+            width > allocation->size - address->offset || width > allocation->alignment ||
+            (address->offset & (width - 1)) || op->alignment > allocation->alignment ||
+            (op->alignment && (address->offset & (op->alignment - 1)))) {
+            object->escapes = 1;
             continue;
         }
-        p->access_slot[i] = (types::uint16_t)index;
-        p->access_block[i] = (types::uint16_t)b;
-        slot->type = op->type;
-        if (slot->last_access)
-            p->access_next[slot->last_access - 1] = (types::uint16_t)(i + 1);
+        p->access[i].block = (types::uint16_t)b;
+        p->access[i].offset = (types::uint16_t)address->offset;
+        if (object->last_access)
+            p->access[object->last_access - 1].next = (types::uint16_t)(i + 1);
         else
-            slot->first_access = i + 1;
-        slot->last_access = i + 1;
+            object->first_access = i + 1;
+        object->last_access = i + 1;
     }
 }
 
-static void analyze_promotion(Promotion *p, const types::Function *f)
+static void collect_stack_objects(Promotion *p, const types::Function *f, int split)
 {
-    unsigned b, i, e, next = 0;
-    reachable(&p->reachable, f);
+    unsigned b, i, e, order;
     for (i = 0; i < f->definitions; ++i)
-        p->names[definition_bucket(p, f, f->def[i].name)] = (types::uint16_t)(i + 1);
+        p->names[definition_bucket(p->names, f, f->def[i].name)] = (types::uint16_t)(i + 1);
     for (i = 0; i < f->operations; ++i) {
         const types::Operation *op = &f->op[i];
-        if (scalar_allocation(op)) {
-            ScalarSlot *slot = &p->slots[next++];
-            slot->size = op->size;
-            slot->alignment = op->alignment;
-            p->slot_for_def[op->result] = (types::uint16_t)next;
+        if (promotable_allocation(op, split)) {
+            p->stack.objects[p->stack.count].allocation = op;
+            p->stack.addresses[op->result].object = ++p->stack.count;
         }
     }
-    for (b = 0; b < f->blocks; ++b) {
+    /* Constant address expressions are visited before their uses, even if a
+     * dominating block appears later in the input. Allocations are frame slots. */
+    for (order = 0; order < p->reachable->count; ++order) {
+        b = p->reachable->sequence[order];
         const types::Block *block = &f->block[b];
         const types::Operation *term = &f->op[block->end - 1];
-        if (!p->reachable.seen[b])
-            continue;
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->payload.edges[e]);
             p->successors[b][e] = (types::uint16_t)(dest + 1);
             if (!p->predecessor[dest])
                 p->predecessor[dest] = (types::uint16_t)(b + 1);
@@ -221,16 +311,84 @@ static void analyze_promotion(Promotion *p, const types::Function *f)
                 p->multiple_predecessors[dest] = 1;
         }
         for (i = block->first; i < block->end; ++i)
-            collect_scalar_access(p, f, b, i);
+            collect_stack_access(p, f, b, i, split);
     }
+}
+
+static unsigned field_at(const Promotion *p, unsigned object, unsigned index)
+{
+    return index && p->slots[index - 1].object == object ? index : 0;
+}
+
+static unsigned add_scalar_slot(Promotion *p, unsigned object, types::Type type)
+{
+    ScalarSlot *slot;
+    if (p->slot_count == p->slot_capacity) {
+        p->slot_capacity *= 2;
+        p->slots = abi::host_resize(p->slots, p->slot_capacity * sizeof *p->slots);
+    }
+    slot = &p->slots[p->slot_count++];
+    abi::memset(slot, 0, sizeof *slot);
+    slot->object = object;
+    slot->type = type;
+    return p->slot_count;
+}
+
+static void partition_stack_objects(Promotion *p, const types::Function *f, unsigned max_size)
+{
+    types::size_t bytes = (max_size / 4) * sizeof(types::uint16_t);
+    types::uint16_t *cells = abi::host_resize(nullptr, bytes);
+    unsigned object;
+    abi::memset(cells, 0, bytes);
+    /* All collected accesses are aligned 4- or 8-byte fields. Each table
+     * entry is a four-byte cell tagged by its scalar slot's owning object. */
+    for (object = 1; object <= p->stack.count; ++object) {
+        StackObject *root = &p->stack.objects[object - 1];
+        unsigned i, next;
+        if (root->escapes)
+            continue;
+        for (i = root->first_access; i; i = next) {
+            StackAccess *access = &p->access[i - 1];
+            const types::Operation *op = &f->op[i - 1];
+            unsigned cell = access->offset / 4;
+            unsigned width = access_width(p, op->type);
+            unsigned index = field_at(p, object, cells[cell]);
+            ScalarSlot *slot;
+            if (index) {
+                if (p->slots[index - 1].type != op->type) {
+                    root->escapes = 1;
+                    break;
+                }
+            } else {
+                if (width == 8 && field_at(p, object, cells[cell + 1])) {
+                    root->escapes = 1;
+                    break;
+                }
+                index = add_scalar_slot(p, object, op->type);
+                cells[cell] = (types::uint16_t)index;
+                if (width == 8)
+                    cells[cell + 1] = (types::uint16_t)index;
+            }
+            next = access->next;
+            access->next = 0;
+            access->slot = (types::uint16_t)index;
+            slot = &p->slots[index - 1];
+            if (slot->last_access)
+                p->access[slot->last_access - 1].next = (types::uint16_t)i;
+            else
+                slot->first_access = i;
+            slot->last_access = i;
+        }
+    }
+    abi::host_resize(cells, 0);
 }
 
 static void find_live_inputs(const Promotion *p, const types::Function *f, ScalarSlot *slot)
 {
     unsigned i, b, e;
     int changed;
-    for (i = slot->first_access; i; i = p->access_next[i - 1]) {
-        unsigned char *flags = &slot->flags[p->access_block[i - 1]];
+    for (i = slot->first_access; i; i = p->access[i - 1].next) {
+        unsigned char *flags = &slot->flags[p->access[i - 1].block];
         if (f->op[i - 1].kind == types::STORE)
             *flags |= SLOT_WRITTEN;
         else if (!(*flags & SLOT_WRITTEN))
@@ -238,8 +396,8 @@ static void find_live_inputs(const Promotion *p, const types::Function *f, Scala
     }
     do {
         changed = 0;
-        for (i = p->reachable.count; i; --i) {
-            b = p->reachable.sequence[i - 1];
+        for (i = p->reachable->count; i; --i) {
+            b = p->reachable->sequence[i - 1];
             if (slot->flags[b] & (SLOT_WRITTEN | SLOT_LIVE_IN))
                 continue;
             for (e = 0; e < 2 && p->successors[b][e]; ++e)
@@ -252,28 +410,46 @@ static void find_live_inputs(const Promotion *p, const types::Function *f, Scala
     } while (changed);
 }
 
-/* A single reaching store already dominates a live-in use. Joins only need
- * parameters when their incoming values can come from different stores. */
+static int same_value(const types::Value *a, const types::Value *b)
+{
+    return a->name[0] || b->name[0] ? !abi::strcmp(a->name, b->name) : a->data.integer == b->data.integer;
+}
+
+static int same_reaching_value(const types::Function *f, unsigned a, unsigned b)
+{
+    if (a == b)
+        return 1;
+    if (a == REACH_UNSET || b == REACH_UNSET || a == REACH_MULTIPLE || b == REACH_MULTIPLE)
+        return 0;
+    return same_value(&f->op[a - 2].args[1], &f->op[b - 2].args[1]);
+}
+
+/* One representative store suffices when every reaching store writes the
+ * same literal or SSA definition. The representative block need not dominate. */
 static void find_reaching_stores(const Promotion *p, const types::Function *f, ScalarSlot *slot)
 {
     types::uint16_t last[types::MAX_BLOCKS] = {0};
     unsigned i, b, e;
     int changed;
-    for (i = slot->first_access; i; i = p->access_next[i - 1])
+    for (i = slot->first_access; i; i = p->access[i - 1].next)
         if (f->op[i - 1].kind == types::STORE)
-            last[p->access_block[i - 1]] = (types::uint16_t)(i + 1);
+            last[p->access[i - 1].block] = (types::uint16_t)(i + 1);
     slot->incoming[0] = REACH_UNSET;
     do {
         changed = 0;
-        for (i = 0; i < p->reachable.count; ++i) {
+        for (i = 0; i < p->reachable->count; ++i) {
             unsigned value;
-            b = p->reachable.sequence[i];
+            b = p->reachable->sequence[i];
             value = last[b] ? last[b] : slot->incoming[b];
             if (!value)
                 continue;
             for (e = 0; e < 2 && p->successors[b][e]; ++e) {
                 types::uint16_t *incoming = &slot->incoming[p->successors[b][e] - 1];
-                unsigned joined = !*incoming || *incoming == value ? value : REACH_MULTIPLE;
+                unsigned joined = *incoming;
+                if (!joined)
+                    joined = value;
+                else if (!same_reaching_value(f, joined, value))
+                    joined = REACH_MULTIPLE;
                 if (joined != *incoming) {
                     *incoming = (types::uint16_t)joined;
                     changed = 1;
@@ -292,7 +468,7 @@ static int needs_parameter(const Promotion *p, const ScalarSlot *slot, unsigned 
 static void select_scalar(Promotion *p, const types::Function *f, ScalarSlot *slot)
 {
     unsigned b, need = 0;
-    if (slot->escapes || !slot->first_access)
+    if (p->stack.objects[slot->object - 1].escapes)
         return;
     find_live_inputs(p, f, slot);
     /* Entry liveness means some path reaches a load without writing the slot. */
@@ -315,7 +491,7 @@ static void select_scalar(Promotion *p, const types::Function *f, ScalarSlot *sl
             ++p->new_params[b];
 }
 
-static void scalar_parameter_name(char *name, unsigned n)
+static void numbered_name(char *name, const char *prefix, unsigned n)
 {
     char digits[12];
     unsigned cursor = sizeof digits;
@@ -324,7 +500,7 @@ static void scalar_parameter_name(char *name, unsigned n)
         digits[--cursor] = (char)('0' + n % 10);
         n /= 10;
     } while (n);
-    abi::strcpy(name, "ccx.ssa.");
+    abi::strcpy(name, prefix);
     abi::strcat(name, digits + cursor);
 }
 
@@ -348,8 +524,8 @@ static void add_scalar_parameters(Promotion *p, types::Function *f)
             if (!slot->promoted || !needs_parameter(p, slot, b))
                 continue;
             do {
-                scalar_parameter_name(name, serial++);
-                at = definition_bucket(p, f, name);
+                numbered_name(name, "ccx.ssa.", serial++);
+                at = definition_bucket(p->names, f, name);
             } while (p->names[at]);
             id = abi::ir_define(f, block->loc, name, slot->type, (int)b, -1) + 1;
             p->names[at] = slot->params[b] = (types::uint16_t)id;
@@ -360,11 +536,30 @@ static void add_scalar_parameters(Promotion *p, types::Function *f)
 
 static void write_scalar_value(types::Value *out, const types::Function *f, const ScalarValue *value)
 {
-    out->integer = value->literal;
-    if (value->definition)
+    if (value->definition) {
         abi::strcpy(out->name, f->def[value->definition - 1].name);
-    else
+        out->data.definition = value->definition;
+    } else {
         out->name[0] = 0;
+        out->data.integer = value->literal;
+    }
+}
+
+static void replace_promoted_operand(const Promotion *p, const types::Function *f, types::Value *input,
+                                      const ScalarValue *aliases, const unsigned char *replaced)
+{
+    if (input->name[0]) {
+        unsigned id = definition_id(p, f, input->name) - 1;
+        if (replaced[id])
+            write_scalar_value(input, f, &aliases[id]);
+    }
+}
+
+static ScalarValue stored_scalar(const Promotion *p, const types::Function *f, const types::Value *stored)
+{
+    if (stored->name[0])
+        return (ScalarValue){definition_id(p, f, stored->name), 0};
+    return (ScalarValue){0, stored->data.integer};
 }
 
 static void rename_block(Promotion *p, types::Function *f, PassState *state, unsigned b,
@@ -378,36 +573,32 @@ static void rename_block(Promotion *p, types::Function *f, PassState *state, uns
         unsigned index = slot->promoted;
         if (!index || !(slot->flags[b] & SLOT_LIVE_IN))
             continue;
-        if (slot->params[b])
+        unsigned prior = slot->incoming[b];
+        if (slot->params[b]) {
             current[index - 1].definition = slot->params[b];
-        else {
-            unsigned prior = slot->incoming[b];
-            unsigned origin = prior == REACH_MULTIPLE ? p->predecessor[b] - 1 : p->access_block[prior - 2];
-            current[index - 1] = values[origin * p->promoted + index - 1];
+        } else if (prior == REACH_MULTIPLE) {
+            unsigned predecessor = p->predecessor[b] - 1;
+            current[index - 1] = values[predecessor * p->promoted + index - 1];
+        } else {
+            types::Value stored = f->op[prior - 2].args[1];
+            replace_promoted_operand(p, f, &stored, aliases, replaced);
+            current[index - 1] = stored_scalar(p, f, &stored);
         }
     }
     for (i = block->first; i < block->end; ++i) {
         types::Operation *op = &f->op[i];
-        unsigned slot = p->access_slot[i];
-        Inputs inputs;
-        operation_inputs(&inputs, f, op);
-        for (j = 0; j < inputs.count; ++j) {
-            types::Value *input = inputs.values[j];
-            if (input->name[0]) {
-                unsigned id = definition_id(p, f, input->name) - 1;
-                if (replaced[id])
-                    write_scalar_value(input, f, &aliases[id]);
-            }
-        }
+        unsigned slot = p->access[i].slot;
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, op);
+        for (j = 0; j < inputs.count; ++j)
+            replace_promoted_operand(p, f, inputs.values[j], aliases, replaced);
         if (slot && p->slots[slot - 1].promoted) {
             ScalarValue *value = &current[p->slots[slot - 1].promoted - 1];
             if (op->kind == types::LOAD) {
                 aliases[op->result] = *value;
                 replaced[op->result] = 1;
             } else {
-                const types::Value *stored = &op->args[1];
-                value->definition = stored->name[0] ? definition_id(p, f, stored->name) : 0;
-                value->literal = stored->integer;
+                *value = stored_scalar(p, f, &op->args[1]);
             }
             state->removed[i] = 1;
         }
@@ -421,40 +612,54 @@ static void wire_scalar_edges(const Promotion *p, types::Function *f, const Scal
     for (b = 0; b < f->blocks; ++b) {
         types::Operation *term = &f->op[f->block[b].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            types::Edge *edge = &term->edges[e];
-            unsigned dest = (unsigned)abi::ir_block(f, edge->label);
+            types::Edge *edge = &term->payload.edges[e];
+            unsigned dest = (unsigned)abi::ir_edge_block(f, edge);
             if (!p->new_params[dest])
                 continue;
+            unsigned next = edge->argc;
+            abi::ir_resize_edge(&f->operand_pool, edge, next + p->new_params[dest]);
             for (i = 0; i < p->slot_count; ++i) {
                 const ScalarSlot *slot = &p->slots[i];
                 types::Value *arg;
                 if (!slot->params[dest])
                     continue;
-                arg = &edge->args[edge->argc++];
+                arg = &edge->args[next++];
                 arg->loc = term->loc;
-                write_scalar_value(arg, f, p->reachable.seen[b]
+                write_scalar_value(arg, f, p->reachable->seen[b]
                     ? &values[b * p->promoted + slot->promoted - 1] : &unused);
             }
         }
     }
 }
 
-static void promote_locals(types::Function *f, PassState *state)
+static unsigned promote_locals(types::Function *f, PassState *state)
 {
     Promotion *p;
-    unsigned i, count = 0;
-    for (i = 0; i < f->operations; ++i)
-        count += scalar_allocation(&f->op[i]);
+    unsigned i, count = 0, max_size = 0;
+    for (i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (promotable_allocation(op, state->split_aggregates)) {
+            ++count;
+            if (op->size > max_size)
+                max_size = op->size;
+        }
+    }
     if (!count)
-        return;
+        return PRESERVE_CONTROL_FLOW;
     p = abi::host_resize(nullptr, sizeof *p);
     abi::memset(p, 0, sizeof *p);
-    p->slot_count = count;
+    p->slot_capacity = count;
     p->pointer_width = state->pointer_width;
+    p->stack.objects = abi::host_resize(nullptr, count * sizeof *p->stack.objects);
+    p->stack.addresses = abi::host_resize(nullptr, f->definitions * sizeof *p->stack.addresses);
+    abi::memset(p->stack.objects, 0, count * sizeof *p->stack.objects);
+    abi::memset(p->stack.addresses, 0, f->definitions * sizeof *p->stack.addresses);
     p->slots = abi::host_resize(nullptr, count * sizeof *p->slots);
-    abi::memset(p->slots, 0, count * sizeof *p->slots);
-    analyze_promotion(p, f);
-    for (i = 0; i < count; ++i)
+    p->reachable = analyze_reachability(&state->flow, f);
+    collect_stack_objects(p, f, state->split_aggregates);
+    partition_stack_objects(p, f, max_size);
+    abi::host_resize(p->stack.addresses, 0);
+    for (i = 0; i < p->slot_count; ++i)
         select_scalar(p, f, &p->slots[i]);
     if (p->promoted) {
         unsigned cells = f->blocks * p->promoted;
@@ -464,14 +669,16 @@ static void promote_locals(types::Function *f, PassState *state)
         abi::memset(values, 0, cells * sizeof *values);
         add_scalar_parameters(p, f);
         aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
-        for (i = 0; i < p->reachable.count; ++i)
-            rename_block(p, f, state, p->reachable.sequence[i], values, aliases, replaced);
+        for (i = 0; i < p->reachable->count; ++i)
+            rename_block(p, f, state, p->reachable->sequence[i], values, aliases, replaced);
         wire_scalar_edges(p, f, values);
         abi::host_resize(aliases, 0);
         abi::host_resize(values, 0);
     }
     abi::host_resize(p->slots, 0);
+    abi::host_resize(p->stack.objects, 0);
     abi::host_resize(p, 0);
+    return PRESERVE_CONTROL_FLOW;
 }
 
 static types::uint64_t bit_mask(unsigned width)
@@ -508,15 +715,36 @@ static Binary binary_kind(const char *name)
     return BIN_OTHER;
 }
 
+static Binary binary_operation(const types::Operation *op)
+{
+    return op->kind == types::BINARY ? binary_kind(op->name) : BIN_OTHER;
+}
+
+static int pure_expression(const types::Operation *op, Binary binary)
+{
+    switch (op->kind) {
+    case types::BINARY:
+        return binary != BIN_OTHER;
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::COMPARE:
+    case types::CAST:
+    case types::ADDRESS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int fold_binary(const types::Operation *op, types::int64_t *answer)
 {
-    unsigned width = op->type == types::I32 ? 32 : 64;
-    types::uint64_t mask = bit_mask(width), result;
-    types::uint64_t a = (types::uint64_t)op->args[0].integer & mask;
-    types::uint64_t b = (types::uint64_t)op->args[1].integer & mask;
-    Binary kind = binary_kind(op->name);
     if (op->args[1].name[0])
         return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t mask = bit_mask(width), result;
+    types::uint64_t a = (types::uint64_t)op->args[0].data.integer & mask;
+    types::uint64_t b = (types::uint64_t)op->args[1].data.integer & mask;
+    Binary kind = binary_kind(op->name);
     switch (kind) {
     case BIN_ADD: result = a + b; break;
     case BIN_SUB: result = a - b; break;
@@ -542,14 +770,15 @@ static int fold_binary(const types::Operation *op, types::int64_t *answer)
 
 static int fold_compare(const types::Operation *op, types::int64_t *answer)
 {
-    types::int64_t a = op->args[0].integer, b = op->args[1].integer;
     if (op->args[1].name[0])
         return 0;
+    unsigned reverse = op->name[0] == 'g';
+    types::int64_t a = op->args[reverse].data.integer, b = op->args[1 - reverse].data.integer;
     if (!abi::strcmp(op->name, "eq"))
         *answer = a == b;
     else if (!abi::strcmp(op->name, "ne"))
         *answer = a != b;
-    else if (!abi::strcmp(op->name, "lt.s"))
+    else if (op->name[3] == 's')
         *answer = a < b;
     else
         *answer = (types::uint64_t)a < (types::uint64_t)b;
@@ -558,7 +787,7 @@ static int fold_compare(const types::Operation *op, types::int64_t *answer)
 
 static int fold_cast(const types::Operation *op, types::int64_t *answer)
 {
-    types::int64_t value = op->args[0].integer;
+    types::int64_t value = op->args[0].data.integer;
     if (!abi::strcmp(op->name, "trunc"))
         *answer = signed_value((types::uint64_t)value, 32);
     else if (!abi::strcmp(op->name, "sext"))
@@ -592,78 +821,369 @@ extern "C" int ir_fold_operation(const types::Operation *op, types::int64_t *ans
 }
 
 typedef struct {
-    int known;
-    types::int64_t value;
-} Constant;
+    types::int64_t lower, upper;
+} IntegerRange;
 
-static void propagate_constants(types::Function *f, PassState *state)
+typedef struct {
+    unsigned known, definition;
+    IntegerRange range;
+} ValueFact;
+
+typedef struct {
+    const types::Function *function;
+    ValueFact *facts;
+    types::uint16_t names[SSA_BUCKETS];
+} ValuePropagation;
+
+static unsigned value_definition(const ValuePropagation *p, const char *name)
 {
-    Constant *constants = abi::host_resize(nullptr, f->definitions * sizeof *constants);
-    Reachability r;
-    unsigned b, i, j;
-    if (f->definitions)
-        abi::memset(constants, 0, f->definitions * sizeof *constants);
-    reachable(&r, f);
-    for (b = 0; b < r.count; ++b) {
-        const types::Block *block = &f->block[r.sequence[b]];
+    return p->names[definition_bucket(p->names, p->function, name)];
+}
+
+static void full_integer_range(IntegerRange *range, unsigned width)
+{
+    range->upper = (types::int64_t)bit_mask(width - 1);
+    range->lower = -range->upper - 1;
+}
+
+/* The name of a forwarded operand already denotes its canonical definition. */
+static void operand_range(const ValuePropagation *p, const types::Value *value, unsigned width,
+                          IntegerRange *range)
+{
+    if (!value->name[0]) {
+        *range = (IntegerRange){value->data.integer, value->data.integer};
+    } else {
+        const ValueFact *fact = &p->facts[value_definition(p, value->name) - 1];
+        if (fact->known)
+            *range = fact->range;
+        else
+            full_integer_range(range, width);
+    }
+}
+
+/* Bias the unsigned ordering into the signed domain used for comparisons. */
+static void unsigned_order(IntegerRange *range, unsigned width)
+{
+    if ((range->lower ^ range->upper) < 0) {
+        full_integer_range(range, width);
+    } else {
+        types::uint64_t sign = 1UL << (width - 1);
+        range->lower = signed_value((types::uint64_t)range->lower ^ sign, width);
+        range->upper = signed_value((types::uint64_t)range->upper ^ sign, width);
+    }
+}
+
+static int fold_range_comparison(const ValuePropagation *p, const types::Operation *op,
+                                 types::int64_t *answer)
+{
+    IntegerRange a, b;
+    unsigned width;
+    if (op->type == types::PTR)
+        return 0;
+    width = op->type == types::I32 ? 32 : 64;
+    unsigned reverse = op->name[0] == 'g';
+    operand_range(p, &op->args[reverse], width, &a);
+    operand_range(p, &op->args[1 - reverse], width, &b);
+    if (op->name[2] == '.' && op->name[3] == 'u') {
+        unsigned_order(&a, width);
+        unsigned_order(&b, width);
+    } else if (op->name[2] != '.') {
+        if (a.upper >= b.lower && b.upper >= a.lower)
+            return 0;
+        *answer = !abi::strcmp(op->name, "ne");
+        return 1;
+    }
+    if (a.upper < b.lower) {
+        *answer = 1;
+    } else if (a.lower >= b.upper) {
+        *answer = 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int cast_range(const ValuePropagation *p, const types::Operation *op, IntegerRange *range)
+{
+    IntegerRange input;
+    if (op->type == types::I64 && !abi::strcmp(op->name, "sext")) {
+        operand_range(p, &op->args[0], 32, range);
+    } else if (op->type == types::I64 && !abi::strcmp(op->name, "zext")) {
+        operand_range(p, &op->args[0], 32, &input);
+        if ((input.lower ^ input.upper) < 0)
+            *range = (IntegerRange){0, 4294967295L};
+        else
+            *range = (IntegerRange){(types::uint32_t)input.lower, (types::uint32_t)input.upper};
+    } else if (op->type != types::I32) {
+        return 0;
+    } else if (!abi::strcmp(op->name, "narrow.i8s")) {
+        *range = (IntegerRange){-128, 127};
+    } else if (!abi::strcmp(op->name, "narrow.i8u")) {
+        *range = (IntegerRange){0, 255};
+    } else if (!abi::strcmp(op->name, "narrow.i16s")) {
+        *range = (IntegerRange){-32768, 32767};
+    } else if (!abi::strcmp(op->name, "narrow.i16u")) {
+        *range = (IntegerRange){0, 65535};
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int operation_range(const ValuePropagation *p, const types::Operation *op, Binary binary,
+                           IntegerRange *range)
+{
+    const types::Value *a = &op->args[0], *b = &op->args[1];
+    if (op->kind == types::COMPARE) {
+        *range = (IntegerRange){0, 1};
+    } else if (op->kind == types::CAST) {
+        return cast_range(p, op, range);
+    } else if (binary == BIN_AND || binary == BIN_OR) {
+        const types::Value *mask = a->name[0] ? b : a;
+        if (mask->name[0])
+            return 0;
+        if (binary == BIN_AND && mask->data.integer >= 0)
+            *range = (IntegerRange){0, mask->data.integer};
+        else if (binary == BIN_OR && mask->data.integer < 0)
+            *range = (IntegerRange){mask->data.integer, -1};
+        else
+            return 0;
+    } else if (binary == BIN_SHR_UNSIGNED) {
+        unsigned width = op->type == types::I32 ? 32 : 64;
+        if (b->name[0] || b->data.integer <= 0 || b->data.integer >= width)
+            return 0;
+        *range = (IntegerRange){0, (types::int64_t)bit_mask(width - (unsigned)b->data.integer)};
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int value_is(const types::Value *value, types::int64_t literal)
+{
+    return !value->name[0] && value->data.integer == literal;
+}
+
+static int simplify_scalar(const types::Operation *op, Binary kind, types::Value *result)
+{
+    const types::Value *a = &op->args[0], *b = &op->args[1];
+    types::int64_t identity;
+    int commutative = 0;
+    if (op->kind == types::PTRADD && value_is(b, 0)) {
+        *result = *a;
+        return 1;
+    }
+    if (op->kind == types::COMPARE && same_value(a, b)) {
+        result->name[0] = 0;
+        result->data.integer = !abi::strcmp(op->name, "eq");
+        return 1;
+    }
+    switch (kind) {
+    case BIN_ADD:
+    case BIN_OR:
+    case BIN_XOR:
+        identity = 0;
+        commutative = 1;
+        break;
+    case BIN_MUL:
+        identity = 1;
+        commutative = 1;
+        break;
+    case BIN_AND:
+        identity = -1;
+        commutative = 1;
+        break;
+    case BIN_SUB:
+    case BIN_SHL:
+    case BIN_SHR_SIGNED:
+    case BIN_SHR_UNSIGNED:
+        identity = 0;
+        break;
+    default:
+        return 0;
+    }
+    if (value_is(b, identity) || ((kind == BIN_OR || kind == BIN_AND) && same_value(a, b))) {
+        *result = *a;
+    } else if (commutative && value_is(a, identity)) {
+        *result = *b;
+    } else if (((kind == BIN_SUB || kind == BIN_XOR) && same_value(a, b)) ||
+               ((kind == BIN_MUL || kind == BIN_AND) && (value_is(a, 0) || value_is(b, 0)))) {
+        result->name[0] = 0;
+        result->data.integer = 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    /* The one-based block number makes entries from previous blocks empty. */
+    types::uint16_t block, operation;
+} ExpressionEntry;
+
+static int commutative_expression(const types::Operation *op, Binary binary)
+{
+    return binary == BIN_ADD || binary == BIN_MUL || binary == BIN_AND ||
+           binary == BIN_OR || binary == BIN_XOR ||
+           (op->kind == types::COMPARE && (!abi::strcmp(op->name, "eq") || !abi::strcmp(op->name, "ne")));
+}
+
+static int same_expression(const types::Operation *left, const types::Operation *right,
+                           unsigned arity, Binary binary)
+{
+    if (left->kind != right->kind || left->type != right->type || abi::strcmp(left->name, right->name))
+        return 0;
+    if (arity == 0)
+        return 1;
+    if (same_value(&left->args[0], &right->args[0]) &&
+        (arity == 1 || same_value(&left->args[1], &right->args[1])))
+        return 1;
+    return commutative_expression(left, binary) && same_value(&left->args[0], &right->args[1]) &&
+           same_value(&left->args[1], &right->args[0]);
+}
+
+static unsigned local_expression(const types::Function *f, unsigned i, unsigned block,
+                                 ExpressionEntry *table, unsigned buckets, unsigned arity, Binary binary)
+{
+    const types::Operation *op = &f->op[i];
+    unsigned arg, hash = hash_name((unsigned)op->kind, op->name), at, probes = 0;
+    /* Swapping operands preserves the bucket. Equality checks order when it matters. */
+    for (arg = 0; arg < arity; ++arg) {
+        const types::Value *value = &op->args[arg];
+        hash += value->name[0] ? hash_name(2166136261U, value->name) : (unsigned)value->data.integer;
+    }
+    at = hash & (buckets - 1);
+    while (table[at].block == block) {
+        const types::Operation *previous = &f->op[table[at].operation];
+        if (same_expression(op, previous, arity, binary))
+            return previous->result + 1;
+        /* A dense collision chain may lose a cached expression. Bound the search cost. */
+        if (++probes == EXPRESSION_PROBES)
+            break;
+        if (++at == buckets)
+            at = 0;
+    }
+    table[at] = (ExpressionEntry){(types::uint16_t)block, (types::uint16_t)i};
+    return 0;
+}
+
+static unsigned propagate_values(types::Function *f, PassState *state)
+{
+    ValuePropagation p = {0};
+    types::size_t fact_bytes = f->definitions * sizeof *p.facts, expression_bytes;
+    ExpressionEntry *expressions;
+    const Reachability *r = analyze_reachability(&state->flow, f);
+    unsigned b, i, j, buckets = 1;
+    p.function = f;
+    p.facts = abi::host_resize(nullptr, fact_bytes);
+    while (buckets < 2 * f->operations)
+        buckets *= 2;
+    expression_bytes = buckets * sizeof *expressions;
+    expressions = abi::host_resize(nullptr, expression_bytes);
+    abi::memset(expressions, 0, expression_bytes);
+    if (fact_bytes)
+        abi::memset(p.facts, 0, fact_bytes);
+    /* Promotion can leave earlier copies of block parameters until compaction. */
+    for (i = f->definitions; i; --i)
+        p.names[definition_bucket(p.names, f, f->def[i - 1].name)] = (types::uint16_t)i;
+    for (b = 0; b < r->count; ++b) {
+        const types::Block *block = &f->block[r->sequence[b]];
         for (i = block->first; i < block->end; ++i) {
             types::Operation *op = &f->op[i];
-            Inputs inputs;
-            types::int64_t result;
+            types::OperationInputs inputs;
+            types::int64_t literal;
+            types::Value replacement;
+            IntegerRange range;
+            Binary binary;
+            unsigned definition;
             if (state->removed[i])
                 continue;
-            operation_inputs(&inputs, f, op);
+            abi::ir_operation_inputs(&inputs, f, op);
             for (j = 0; j < inputs.count; ++j) {
                 types::Value *v = inputs.values[j];
                 if (v->name[0]) {
-                    const Constant *constant = &constants[abi::ir_value(f, v->name)];
-                    if (constant->known) {
+                    const ValueFact *fact = &p.facts[value_definition(&p, v->name) - 1];
+                    if (!fact->known)
+                        continue;
+                    if (fact->definition)
+                        abi::strcpy(v->name, f->def[fact->definition - 1].name);
+                    else if (fact->range.lower == fact->range.upper) {
                         v->name[0] = 0;
-                        v->integer = constant->value;
+                        v->data.integer = fact->range.lower;
                     }
                 }
             }
-            if (ir_fold_operation(op, &result))
-                constants[op->result] = (Constant){1, result};
+            if (ir_fold_operation(op, &literal)) {
+                p.facts[op->result] = (ValueFact){1, 0, {literal, literal}};
+                continue;
+            }
+            binary = binary_operation(op);
+            if (simplify_scalar(op, binary, &replacement)) {
+                definition = replacement.name[0] ? value_definition(&p, replacement.name) : 0;
+                literal = definition ? 0 : replacement.data.integer;
+                p.facts[op->result] = (ValueFact){1, definition, {literal, literal}};
+            } else if (op->kind == types::COMPARE && fold_range_comparison(&p, op, &literal)) {
+                p.facts[op->result] = (ValueFact){1, 0, {literal, literal}};
+            } else if (pure_expression(op, binary)) {
+                definition = local_expression(f, i, b + 1, expressions, buckets, inputs.count, binary);
+                if (definition)
+                    p.facts[op->result] = (ValueFact){1, definition, {0, 0}};
+                else if (operation_range(&p, op, binary, &range))
+                    p.facts[op->result] = (ValueFact){1, 0, range};
+            }
         }
     }
-    abi::host_resize(constants, 0);
+    abi::host_resize(expressions, 0);
+    abi::host_resize(p.facts, 0);
+    return PRESERVE_CONTROL_FLOW;
 }
 
-static void simplify_branches(types::Function *f, PassState *state)
+static int identical_edges(const types::Edge *left, const types::Edge *right)
 {
-    unsigned i;
-    (void)state;
-    for (i = 0; i < f->blocks; ++i) {
-        types::Operation *op = &f->op[f->block[i].end - 1];
-        if (op->kind != types::CBR || op->args[0].name[0])
-            continue;
-        if (!op->args[0].integer)
-            op->edges[0] = op->edges[1];
-        op->kind = types::BR;
+    unsigned remaining = left->argc;
+    if (remaining != right->argc || abi::strcmp(left->label, right->label))
+        return 0;
+    while (remaining) {
+        --remaining;
+        const types::Value *a = &left->args[remaining], *b = &right->args[remaining];
+        if (!same_value(a, b))
+            return 0;
     }
+    return 1;
+}
+
+static int fold_branch(types::Operation *op)
+{
+    if (op->kind != types::CBR)
+        return 0;
+    if (op->args[0].name[0]) {
+        if (!identical_edges(&op->payload.edges[0], &op->payload.edges[1]))
+            return 0;
+    } else if (!op->args[0].data.integer) {
+        op->payload.edges[0] = op->payload.edges[1];
+    }
+    op->kind = types::BR;
+    return 1;
+}
+
+static unsigned simplify_branches(types::Function *f, PassState *state)
+{
+    int folded = 0;
+    (void)state;
+    for (unsigned b = 0; b < f->blocks; ++b)
+        folded |= fold_branch(&f->op[f->block[b].end - 1]);
+    return folded ? 0 : PRESERVE_CONTROL_FLOW;
 }
 
 static int discardable(const types::Operation *op)
 {
-    switch (op->kind) {
-    case types::BINARY:
-        return binary_kind(op->name) != BIN_OTHER;
-    case types::ALLOC:
-    case types::PTRADD:
-    case types::PTRDIFF:
-    case types::COMPARE:
-    case types::CAST:
-    case types::ADDRESS:
-        return 1;
-    default:
-        return 0;
-    }
+    return op->kind == types::ALLOC || pure_expression(op, binary_operation(op)) ||
+           (op->kind == types::LOAD && op->heap_origin == types::HEAP_ORIGIN_HANDLE && !op->volatile_access);
 }
 
 typedef struct Liveness {
-    unsigned char live[types::MAX_IR_OPS];
-    unsigned work[types::MAX_IR_OPS], count;
+    unsigned char live[types::MAX_IR_OPS], parameters[types::MAX_VALUES];
+    unsigned work[types::MAX_IR_OPS + types::MAX_VALUES], count, queued;
 } Liveness;
 
 impl Liveness {
@@ -671,7 +1191,39 @@ impl Liveness {
     {
         if (!self->live[index]) {
             self->live[index] = 1;
-            self->work[self->count++] = index;
+            self->work[self->queued++] = index;
+            ++self->count;
+        }
+    }
+
+    void mark_parameter(unsigned id)
+    {
+        if (!self->parameters[id]) {
+            self->parameters[id] = 1;
+            self->work[self->queued++] = types::MAX_IR_OPS + id;
+        }
+    }
+
+    void mark_value(const types::Function *f, const types::Value *value)
+    {
+        if (!value->name[0])
+            return;
+        unsigned id = (unsigned)abi::ir_value(f, value->name);
+        const types::Definition *def = &f->def[id];
+        if (def->order >= 0) {
+            self->mark((unsigned)def->order);
+        } else if (def->block >= 0) {
+            const types::Block *block = &f->block[def->block];
+            /* Promotion may have moved the active copy to a new parameter range. */
+            if (id < block->param_base || id - block->param_base >= block->argc) {
+                unsigned end = block->param_base + block->argc;
+                id = block->param_base;
+                while (id < end && abi::strcmp(f->def[id].name, value->name))
+                    ++id;
+                if (id == end)
+                    abi::fail(value->loc, "missing active block parameter", value->name);
+            }
+            self->mark_parameter(id);
         }
     }
 }
@@ -679,11 +1231,45 @@ impl Liveness {
 typedef struct Rewrite {
     types::Operation *operations;
     types::Definition *definitions;
+    types::OperandPool operand_pool;
     unsigned op_count, def_count;
     int fast_memcpy;
 } Rewrite;
 
 impl Rewrite {
+    void reserve(const types::Function *f, unsigned operations, unsigned definitions, int fast_memcpy)
+    {
+        self->fast_memcpy = fast_memcpy;
+        self->operations = abi::host_resize(nullptr, operations * sizeof *f->op);
+        self->definitions = abi::host_resize(nullptr, definitions * sizeof *f->def);
+        self->def_count = f->argc;
+        if (f->argc)
+            abi::memcpy(self->definitions, f->def, f->argc * sizeof *f->def);
+    }
+
+    void replace(types::Function *f)
+    {
+        abi::host_resize(f->op, 0);
+        abi::host_resize(f->def, 0);
+        abi::ir_rewind_operands(&f->operand_pool, (types::OperandPool){0});
+        f->op = self->operations;
+        f->op_capacity = f->operations = self->op_count;
+        f->def = self->definitions;
+        f->def_capacity = f->definitions = self->def_count;
+        f->operand_pool = self->operand_pool;
+    }
+
+    void parameters(const types::Function *f, types::Block *block, unsigned index)
+    {
+        unsigned base = self->def_count;
+        for (unsigned i = 0; i < block->argc; ++i) {
+            types::Definition *def = &self->definitions[self->def_count++];
+            *def = f->def[block->param_base + i];
+            def->block = (int)index;
+        }
+        block->param_base = base;
+    }
+
     void operation(const types::Function *f, unsigned block, unsigned index)
     {
         types::Operation *op = &self->operations[self->op_count];
@@ -691,6 +1277,7 @@ impl Rewrite {
             abi::memcpy(op, &f->op[index], sizeof *op);
         else
             *op = f->op[index];
+        abi::ir_copy_operands(&self->operand_pool, op);
         if (defines_value(op)) {
             types::Definition *def = &self->definitions[self->def_count];
             *def = f->def[op->result];
@@ -706,12 +1293,7 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
 {
     Rewrite output = {0};
     unsigned b, i, blocks = 0;
-    output.fast_memcpy = fast_memcpy;
-    output.operations = abi::host_resize(nullptr, l->count * sizeof *f->op);
-    output.definitions = abi::host_resize(nullptr, f->definitions * sizeof *f->def);
-    output.def_count = f->argc;
-    if (f->argc)
-        abi::memcpy(output.definitions, f->def, f->argc * sizeof *f->def);
+    output.reserve(f, l->count, f->definitions, fast_memcpy);
 
     /* An alloc denotes a frame slot even if its original block cannot execute. */
     for (b = 1; b < f->blocks; ++b)
@@ -722,59 +1304,2308 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
 
     for (b = 0; b < f->blocks; ++b) {
         types::Block block = f->block[b];
-        unsigned start = blocks ? output.op_count : 0, params = output.def_count;
+        unsigned start = blocks ? output.op_count : 0;
         if (!r->seen[b])
             continue;
-        for (i = 0; i < block.argc; ++i) {
-            types::Definition *def = &output.definitions[output.def_count++];
-            *def = f->def[block.param_base + i];
-            def->block = (int)blocks;
-        }
+        output.parameters(f, &block, blocks);
         for (i = block.first; i < block.end; ++i)
             if (l->live[i])
                 output.operation(f, blocks, i);
-        block.param_base = params;
         block.first = start;
         block.end = output.op_count;
         f->block[blocks++] = block;
     }
-    abi::host_resize(f->op, 0);
-    abi::host_resize(f->def, 0);
-    f->op = output.operations;
-    f->op_capacity = f->operations = output.op_count;
-    f->def = output.definitions;
-    f->def_capacity = f->definitions = output.def_count;
+    output.replace(f);
     f->blocks = blocks;
 }
 
-static void eliminate_dead_code(types::Function *f, PassState *state)
+static void mark_live_code(types::Function *f, PassState *state, const Reachability *r, Liveness *l)
 {
-    Reachability r;
-    Liveness *l = abi::host_resize(nullptr, sizeof *l);
-    unsigned b, i, j;
-    abi::memset(l, 0, sizeof *l);
-    reachable(&r, f);
-    for (b = 0; b < r.count; ++b) {
-        const types::Block *block = &f->block[r.sequence[b]];
-        for (i = block->first; i < block->end; ++i)
+    const types::IRGraph *graph = nullptr;
+    abi::memset(l->live, 0, f->operations);
+    abi::memset(l->parameters, 0, f->definitions);
+    l->queued = l->count = 0;
+    for (unsigned b = 0; b < r->count; ++b) {
+        const types::Block *block = &f->block[r->sequence[b]];
+        for (unsigned i = block->first; i < block->end; ++i)
             if (!state->removed[i] && !discardable(&f->op[i]))
                 l->mark(i);
     }
-    for (i = 0; i < l->count; ++i) {
-        Inputs inputs;
-        operation_inputs(&inputs, f, &f->op[l->work[i]]);
-        for (j = 0; j < inputs.count; ++j) {
-            const types::Value *v = inputs.values[j];
-            if (v->name[0]) {
-                int order = f->def[abi::ir_value(f, v->name)].order;
-                if (order >= 0)
-                    l->mark((unsigned)order);
+    for (unsigned i = 0; i < l->queued; ++i) {
+        unsigned item = l->work[i];
+        if (item < types::MAX_IR_OPS) {
+            types::Operation *op = &f->op[item];
+            if (op->kind == types::CBR) {
+                l->mark_value(f, &op->args[0]);
+            } else if (op->kind != types::BR) {
+                types::OperationInputs inputs;
+                abi::ir_operation_inputs(&inputs, f, op);
+                for (unsigned j = 0; j < inputs.count; ++j)
+                    l->mark_value(f, inputs.values[j]);
+            }
+        } else {
+            /* Incoming operands are read only for a live destination slot. A
+               cycle of parameters that feeds no live operation stays dead. */
+            unsigned id = item - types::MAX_IR_OPS;
+            unsigned b = (unsigned)f->def[id].block;
+            unsigned a = id - f->block[b].param_base;
+            if (!graph)
+                graph = analyze_loop_graph(&state->flow, f);
+            for (unsigned e = graph->incoming[b]; e; e = graph->next[e - 1]) {
+                unsigned predecessor = (e - 1) / 2;
+                if (r->seen[predecessor]) {
+                    const types::Operation *term = &f->op[f->block[predecessor].end - 1];
+                    l->mark_value(f, &term->payload.edges[(e - 1) % 2].args[a]);
+                }
             }
         }
     }
-    if (l->count != f->operations || r.count != f->blocks)
-        compact(f, &r, l, state->fast_memcpy);
+}
+
+static int find_forwarders(types::Function *f, const Reachability *r, const Liveness *l,
+                          const types::Edge *forward[types::MAX_BLOCKS])
+{
+    types::uint16_t names[SSA_BUCKETS];
+    unsigned b, i, a, candidates = 0;
+    int has_parameters = 0;
+    /* Also thread explicit edges through an empty entry. The implicit entry
+       from the caller continues to use the first block. */
+    for (b = r->entry_targeted ? 0 : 1; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        const types::Operation *op = &f->op[block->end - 1];
+        if (!r->seen[b] || op->kind != types::BR)
+            continue;
+        for (i = block->first; i + 1 < block->end && !l->live[i]; ++i) {
+        }
+        if (i + 1 != block->end)
+            continue;
+        forward[b] = &op->payload.edges[0];
+        ++candidates;
+        if (!block->argc)
+            continue;
+        if (!has_parameters) {
+            abi::memset(names, 0, sizeof names);
+            has_parameters = 1;
+        }
+        for (a = 0; a < block->argc; ++a) {
+            unsigned id = block->param_base + a;
+            names[definition_bucket(names, f, f->def[id].name)] = (types::uint16_t)(id + 1);
+        }
+    }
+    if (!has_parameters)
+        return candidates != 0;
+    /* A forwarded block's parameters may only be used by its outgoing edge. */
+    for (b = 0; b < f->blocks; ++b)
+        for (i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::OperationInputs inputs;
+            if (!l->live[i])
+                continue;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (a = 0; a < inputs.count; ++a) {
+                const types::Value *value = inputs.values[a];
+                unsigned id;
+                if (!value->name[0])
+                    continue;
+                id = names[definition_bucket(names, f, value->name)];
+                if (id && (unsigned)f->def[id - 1].block != b)
+                    forward[f->def[id - 1].block] = nullptr;
+            }
+        }
+    return 1;
+}
+
+static int thread_edge(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
+                       types::Edge *edge)
+{
+    unsigned b = (unsigned)abi::ir_edge_block(f, edge), remaining = f->blocks;
+    const types::Value *incoming = edge->args;
+    const types::Edge *outgoing;
+    types::Value buffer[2][types::MAX_ARGS];
+    unsigned slot = 0, a;
+    if (!forward[b])
+        return 0;
+    do {
+        const types::Block *block = &f->block[b];
+        /* A cycle consisting entirely of forwarding blocks must keep its control flow. */
+        if (!remaining--)
+            return 0;
+        outgoing = forward[b];
+        for (a = 0; a < outgoing->argc; ++a) {
+            const types::Value *value = &outgoing->args[a];
+            if (value->name[0])
+                for (unsigned p = 0; p < block->argc; ++p)
+                    if (!abi::strcmp(value->name, f->def[block->param_base + p].name)) {
+                        value = &incoming[p];
+                        break;
+                    }
+            buffer[slot][a] = *value;
+        }
+        incoming = buffer[slot];
+        slot ^= 1;
+        b = (unsigned)abi::ir_edge_block(f, outgoing);
+    } while (forward[b]);
+    abi::ir_set_edge(f, edge, b);
+    abi::ir_resize_edge(&f->operand_pool, edge, outgoing->argc);
+    for (a = 0; a < edge->argc; ++a)
+        edge->args[a] = incoming[a];
+    return 1;
+}
+
+enum { THREADED_EDGE = 1, FOLDED_BRANCH = 2 };
+
+static unsigned thread_successors(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
+                                  unsigned block)
+{
+    types::Operation *op = &f->op[f->block[block].end - 1];
+    unsigned changes = 0;
+    for (unsigned e = 0; e < edge_count(op); ++e)
+        changes |= (unsigned)thread_edge(f, forward, &op->payload.edges[e]);
+    return changes | (fold_branch(op) ? FOLDED_BRANCH : 0);
+}
+
+static unsigned thread_forwarders(types::Function *f, const Reachability *r, const Liveness *l)
+{
+    const types::Edge *forward[types::MAX_BLOCKS] = {0};
+    const types::Edge *entry;
+    unsigned changed;
+    if (!find_forwarders(f, r, l, forward))
+        return 0;
+    /* Thread the entry's own edges first so a forwarding cycle through it can
+       still reduce to a self-edge. Then thread other blocks through the entry. */
+    entry = forward[0];
+    forward[0] = nullptr;
+    changed = thread_successors(f, forward, 0);
+    forward[0] = entry;
+    for (unsigned i = 1; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        if (!forward[b])
+            changed |= thread_successors(f, forward, b);
+    }
+    return changed;
+}
+
+static const types::IRDominance *analyze_dominance(ControlFlowAnalysis *analysis, const types::IRGraph *graph)
+{
+    if (rebuild_analysis(analysis, ANALYSIS_DOMINANCE)) {
+        abi::ir_analyze_dominance(&analysis->dominance, graph);
+        ++analysis->counts[ANALYSIS_DOMINANCE].rebuilds;
+    }
+    return &analysis->dominance;
+}
+
+static ScalarValue parameter_alias(const ScalarValue *aliases, unsigned id)
+{
+    while (aliases[id - 1].definition && aliases[id - 1].definition != id)
+        id = aliases[id - 1].definition;
+    return aliases[id - 1];
+}
+
+static int resolve_block_parameter(const types::Function *f, const Reachability *r, const types::IRGraph *g,
+                                   const types::uint16_t *names, ScalarValue *aliases, unsigned b, unsigned a)
+{
+    unsigned id = f->block[b].param_base + a + 1;
+    ScalarValue incoming = {0};
+    int self = 0, initial = 0, merge = 0;
+    for (unsigned e = g->incoming[b]; e; e = g->next[e - 1]) {
+        unsigned slot = e - 1, predecessor = slot / 2;
+        if (!r->seen[predecessor])
+            continue;
+        const types::Operation *term = &f->op[f->block[predecessor].end - 1];
+        const types::Value *arg = &term->payload.edges[slot % 2].args[a];
+        ScalarValue value = arg->name[0]
+            ? parameter_alias(aliases, names[definition_bucket(names, f, arg->name)])
+            : (ScalarValue){0, arg->data.integer};
+        if (value.definition == id) {
+            self = 1;
+            continue;
+        }
+        if (initial && (value.definition != incoming.definition ||
+                        (!value.definition && value.literal != incoming.literal)))
+            return 0;
+        merge |= initial;
+        incoming = value;
+        initial = 1;
+    }
+    /* The first arrival cannot read the current parameter. A common value
+       on all other incoming edges therefore dominates the use. */
+    if (!initial || (!self && !merge))
+        return 0;
+    aliases[id - 1] = incoming;
+    return 1;
+}
+
+static void replace_parameter_uses(types::Function *f, const Reachability *r,
+                                   const types::uint16_t *names, const ScalarValue *aliases, const Liveness *l)
+{
+    for (unsigned i = 0; i < r->count; ++i) {
+        const types::Block *block = &f->block[r->sequence[i]];
+        for (unsigned j = block->first; j < block->end; ++j) {
+            if (l && !l->live[j])
+                continue;
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[j]);
+            for (unsigned k = 0; k < inputs.count; ++k) {
+                types::Value *value = inputs.values[k];
+                if (value->name[0]) {
+                    unsigned id = names[definition_bucket(names, f, value->name)];
+                    if (aliases[id - 1].definition != id) {
+                        ScalarValue replacement = parameter_alias(aliases, id);
+                        write_scalar_value(value, f, &replacement);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static int filter_block_parameters(types::Function *f, const types::IRGraph *g, const unsigned char *keep)
+{
+    int folded = 0;
+    /* Filter arguments against the original parameter positions before
+       compacting the definitions in each block. */
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Operation *term = &f->op[f->block[b].end - 1];
+        for (unsigned e = 0; e < edge_count(term); ++e) {
+            types::Edge *edge = &term->payload.edges[e];
+            const types::Block *dest = &f->block[g->target[2 * b + e] - 1];
+            unsigned kept = 0;
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                unsigned id = dest->param_base + a;
+                if (keep[id]) {
+                    if (kept != a)
+                        edge->args[kept] = edge->args[a];
+                    ++kept;
+                }
+            }
+            edge->argc = kept;
+        }
+        folded |= fold_branch(term);
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *block = &f->block[b];
+        unsigned kept = 0;
+        for (unsigned a = 0; a < block->argc; ++a) {
+            unsigned id = block->param_base + a;
+            if (keep[id]) {
+                if (kept != a)
+                    f->def[block->param_base + kept] = f->def[id];
+                ++kept;
+            }
+        }
+        block->argc = kept;
+    }
+    return folded;
+}
+
+static int simplify_block_parameters(types::Function *f, PassState *state, const Reachability *r,
+                                     const Liveness *l)
+{
+    unsigned i = 1;
+    while (i < r->count && !f->block[r->sequence[i]].argc)
+        ++i;
+    if (i == r->count)
+        return 0;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    types::uint16_t names[SSA_BUCKETS] = {0};
+    ScalarValue *aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
+    int changed = 0;
+    for (unsigned d = 0; d < f->definitions; ++d) {
+        const types::Definition *def = &f->def[d];
+        aliases[d] = (ScalarValue){d + 1, 0};
+        /* Promotion and parameter filtering can leave inactive copies. */
+        if (def->block >= 0 && def->order < 0) {
+            const types::Block *block = &f->block[def->block];
+            if (d < block->param_base || d - block->param_base >= block->argc)
+                continue;
+        }
+        names[definition_bucket(names, f, def->name)] = (types::uint16_t)(d + 1);
+    }
+    for (; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        for (unsigned a = 0; a < f->block[b].argc; ++a) {
+            /* Leave pointer parameters in the shapes expected by checked
+               loop versioning and address recurrence. */
+            if (f->def[f->block[b].param_base + a].type != types::PTR)
+                changed |= resolve_block_parameter(f, r, graph, names, aliases, b, a);
+        }
+    }
+    if (changed) {
+        unsigned char keep[types::MAX_VALUES];
+        for (unsigned d = 0; d < f->definitions; ++d)
+            keep[d] = aliases[d].definition == d + 1;
+        replace_parameter_uses(f, r, names, aliases, l);
+        if (filter_block_parameters(f, graph, keep))
+            preserve_analyses(&state->flow, 0);
+    }
+    abi::host_resize(aliases, 0);
+    return changed;
+}
+
+static int has_dead_block_parameters(const types::Function *f, const Reachability *r, const Liveness *l)
+{
+    for (unsigned i = 1; i < r->count; ++i) {
+        const types::Block *block = &f->block[r->sequence[i]];
+        for (unsigned a = 0; a < block->argc; ++a)
+            if (!l->parameters[block->param_base + a])
+                return 1;
+    }
+    return 0;
+}
+
+enum { CLEAN_LIVENESS, CLEAN_PARAMETERS, CLEAN_FORWARDERS };
+
+static unsigned clean_control_flow(types::Function *f, PassState *state, unsigned mode)
+{
+    const Reachability *r;
+    Liveness *l = abi::host_resize(nullptr, sizeof *l);
+    int parameters_removed = 0;
+    for (;;) {
+        r = analyze_reachability(&state->flow, f);
+        mark_live_code(f, state, r, l);
+        if (has_dead_block_parameters(f, r, l)) {
+            parameters_removed = 1;
+            const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+            if (filter_block_parameters(f, graph, l->parameters)) {
+                preserve_analyses(&state->flow, 0);
+                continue;
+            }
+        }
+        if (mode == CLEAN_FORWARDERS) {
+            unsigned changes = thread_forwarders(f, r, l);
+            if (changes)
+                preserve_analyses(&state->flow, 0);
+            if (changes & THREADED_EDGE)
+                continue;
+        }
+        if (mode == CLEAN_LIVENESS || !simplify_block_parameters(f, state, r, l))
+            break;
+        parameters_removed = 1;
+    }
+    int drops_blocks = r->count != f->blocks;
+    if (parameters_removed || l->count != f->operations || drops_blocks)
+        compact(f, r, l, state->fast_memcpy);
     abi::host_resize(l, 0);
+    return drops_blocks ? 0 : PRESERVE_CONTROL_FLOW;
+}
+
+static unsigned eliminate_dead_code(types::Function *f, PassState *state)
+{
+    return clean_control_flow(f, state, CLEAN_LIVENESS);
+}
+
+static unsigned simplify_control_flow(types::Function *f, PassState *state)
+{
+    return clean_control_flow(f, state, CLEAN_FORWARDERS);
+}
+
+static unsigned clean_changed_values(types::Function *f, PassState *state, unsigned mode)
+{
+    abi::memset(state->removed, 0, sizeof state->removed);
+    preserve_analyses(&state->flow, propagate_values(f, state));
+    preserve_analyses(&state->flow, simplify_branches(f, state));
+    return clean_control_flow(f, state, mode);
+}
+
+static unsigned merge_linear_blocks(types::Function *f, PassState *state)
+{
+    if (f->blocks < 2)
+        return PRESERVE_CONTROL_FLOW;
+    const Reachability *r = analyze_reachability(&state->flow, f);
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    types::uint16_t next[types::MAX_BLOCKS] = {0};
+    unsigned char merged[types::MAX_BLOCKS] = {0};
+    unsigned count = 0;
+    for (unsigned b = 1; b < f->blocks; ++b) {
+        unsigned incoming = graph->incoming[b];
+        if (!r->seen[b] || !incoming || graph->next[incoming - 1])
+            continue;
+        unsigned predecessor = (incoming - 1) / 2;
+        const types::Block *source = &f->block[predecessor], *target = &f->block[b];
+        /* Moving an earlier destination after its predecessor can extend
+           live intervals through an intervening loop. */
+        if (!r->seen[predecessor] || predecessor >= b || source->first + 1 == source->end ||
+            target->first + 1 == target->end ||
+            f->op[source->end - 1].kind != types::BR || f->op[target->end - 1].kind != types::BR)
+            continue;
+        next[predecessor] = (types::uint16_t)(b + 1);
+        merged[b] = 1;
+        ++count;
+    }
+    if (!count)
+        return PRESERVE_CONTROL_FLOW;
+
+    types::uint16_t names[SSA_BUCKETS] = {0};
+    ScalarValue *aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
+    for (unsigned d = 0; d < f->definitions; ++d) {
+        names[definition_bucket(names, f, f->def[d].name)] = (types::uint16_t)(d + 1);
+        aliases[d] = (ScalarValue){d + 1, 0};
+    }
+    for (unsigned source = 0; source < f->blocks; ++source) {
+        if (!next[source])
+            continue;
+        const types::Block *target = &f->block[next[source] - 1];
+        const types::Edge *edge = &f->op[f->block[source].end - 1].payload.edges[0];
+        for (unsigned a = 0; a < target->argc; ++a) {
+            const types::Value *operand = &edge->args[a];
+            aliases[target->param_base + a] = operand->name[0]
+                ? (ScalarValue){names[definition_bucket(names, f, operand->name)], 0}
+                : (ScalarValue){0, operand->data.integer};
+        }
+    }
+    replace_parameter_uses(f, r, names, aliases, nullptr);
+    abi::host_resize(aliases, 0);
+
+    unsigned capacity = f->blocks - count, written = 0;
+    types::Block *blocks = abi::host_resize(nullptr, capacity * sizeof *blocks);
+    Rewrite output = {0};
+    output.reserve(f, f->operations - count, f->definitions, state->fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        if (merged[b])
+            continue;
+        types::Block block = f->block[b];
+        block.first = output.op_count;
+        output.parameters(f, &block, written);
+        unsigned member = b;
+        for (;;) {
+            const types::Block *current = &f->block[member];
+            unsigned end = current->end - (next[member] != 0);
+            for (unsigned i = current->first; i < end; ++i)
+                output.operation(f, written, i);
+            if (!next[member])
+                break;
+            member = next[member] - 1;
+        }
+        block.end = output.op_count;
+        blocks[written++] = block;
+    }
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->blocks = f->block_capacity = written;
+    output.replace(f);
+    preserve_analyses(&state->flow, 0);
+    return clean_changed_values(f, state, CLEAN_PARAMETERS);
+}
+
+typedef struct {
+    unsigned label[types::MAX_BLOCKS], blocks, parameters, serial;
+    unsigned char redirect[LOOP_EDGES];
+} Preheaders;
+
+typedef struct {
+    types::uint16_t names[SSA_BUCKETS];
+    /* Operation lists indexed by loop header. before_branch maps an existing
+       preheader to its loop header. Both lists and header links are one-based. */
+    types::uint16_t first[types::MAX_BLOCKS], last[types::MAX_BLOCKS], before_branch[types::MAX_BLOCKS];
+    types::uint16_t next[types::MAX_IR_OPS];
+    unsigned char moved[types::MAX_IR_OPS];
+    unsigned count;
+} LoopMotion;
+
+/* A dominance backedge must target an active ancestor in a depth-first walk.
+   The preorder visits each definition's block before the blocks it dominates. */
+static void loop_order(const types::IRGraph *g, LoopOrder *loops)
+{
+    unsigned char visit[types::MAX_BLOCKS] = {DFS_ACTIVE};
+    unsigned char cursor[types::MAX_BLOCKS] = {0};
+    types::uint16_t stack[types::MAX_BLOCKS] = {0};
+    unsigned depth = 1, order = 1;
+    loops->order[0] = 0;
+    while (depth) {
+        unsigned b = stack[depth - 1], dest;
+        if (cursor[b] == 2) {
+            visit[b] = DFS_DONE;
+            --depth;
+            continue;
+        }
+        dest = g->target[2 * b + cursor[b]++];
+        if (!dest)
+            continue;
+        --dest;
+        if (visit[dest] == DFS_ACTIVE) {
+            loops->header[dest] = 1;
+        } else if (!visit[dest]) {
+            visit[dest] = DFS_ACTIVE;
+            loops->order[order++] = (types::uint16_t)dest;
+            stack[depth++] = (types::uint16_t)dest;
+        }
+    }
+}
+
+static const LoopOrder *analyze_loop_order(ControlFlowAnalysis *analysis, const types::IRGraph *graph)
+{
+    if (rebuild_analysis(analysis, ANALYSIS_LOOP_ORDER)) {
+        abi::memset(&analysis->order, 0, sizeof analysis->order);
+        loop_order(graph, &analysis->order);
+        ++analysis->counts[ANALYSIS_LOOP_ORDER].rebuilds;
+    }
+    return &analysis->order;
+}
+
+static void reach_without(const types::IRGraph *g, unsigned start, unsigned omit, unsigned char *seen)
+{
+    types::uint16_t queue[types::MAX_BLOCKS];
+    unsigned i, count = 1;
+    if (start == omit)
+        return;
+    queue[0] = (types::uint16_t)start;
+    seen[start] = 1;
+    for (i = 0; i < count; ++i) {
+        unsigned b = queue[i], e;
+        for (e = 0; e < 2; ++e) {
+            unsigned edge = g->target[2 * b + e];
+            if (edge && edge - 1 != omit && !seen[edge - 1]) {
+                seen[edge - 1] = 1;
+                queue[count++] = (types::uint16_t)(edge - 1);
+            }
+        }
+    }
+}
+
+enum { NO_NATURAL_BACKEDGE = -1, NEEDS_PREHEADER = -2 };
+
+static int entry_bypasses(const types::IRDominance *dom, unsigned header, unsigned block)
+{
+    return dom->first[block] && !abi::ir_dominates(dom, header, block);
+}
+
+static int existing_preheader(const types::IRGraph *g, unsigned header, const types::IRDominance *dom)
+{
+    unsigned e, outside = 0, incoming = 0, predecessor = 0;
+    for (e = g->incoming[header]; e; e = g->next[e - 1]) {
+        ++incoming;
+        if (entry_bypasses(dom, header, (e - 1) / 2)) {
+            ++outside;
+            predecessor = (e - 1) / 2;
+        }
+    }
+    /* After CFG cleanup every block is reachable. A predecessor unreachable
+       without the header is dominated by it and forms a natural backedge. */
+    if (outside == incoming)
+        return NO_NATURAL_BACKEDGE;
+    /* A single unconditional predecessor already provides a preheader.
+       The entry block instead has an implicit incoming edge from the caller. */
+    if (outside == 1 && !g->target[2 * predecessor + 1])
+        return (int)predecessor;
+    return NEEDS_PREHEADER;
+}
+
+/* Return an existing preheader, or the header's index for a new preheader. */
+static int plan_preheader(Preheaders *p, const types::IRGraph *g, const types::Function *f,
+                          unsigned header, const types::IRDominance *dom)
+{
+    int existing = existing_preheader(g, header, dom);
+    unsigned e, argc = f->block[header].argc;
+    char label[types::NAME_SIZE];
+    if (existing != NEEDS_PREHEADER)
+        return existing;
+    if (f->blocks + p->blocks == types::MAX_BLOCKS || f->operations + p->blocks == types::MAX_IR_OPS ||
+        f->definitions + p->parameters + argc > types::MAX_VALUES)
+        return -1;
+    do {
+        numbered_name(label, "ccx.preheader.", ++p->serial);
+    } while (abi::ir_block(f, label) >= 0);
+    p->label[header] = p->serial;
+    ++p->blocks;
+    p->parameters += argc;
+    for (e = g->incoming[header]; e; e = g->next[e - 1])
+        if (entry_bypasses(dom, header, (e - 1) / 2))
+            p->redirect[e - 1] = 1;
+    return (int)header;
+}
+
+static void loop_members(const types::IRGraph *g, unsigned header, const types::IRDominance *dom,
+                         unsigned char *member)
+{
+    types::uint16_t queue[types::MAX_BLOCKS];
+    unsigned i, count = 1;
+    queue[0] = (types::uint16_t)header;
+    member[header] = 1;
+    /* Walk backwards from the backedges through blocks dominated by the header. */
+    for (i = 0; i < count; ++i) {
+        unsigned e;
+        for (e = g->incoming[queue[i]]; e; e = g->next[e - 1]) {
+            unsigned pred = (e - 1) / 2;
+            if (!member[pred] && !entry_bypasses(dom, header, pred)) {
+                member[pred] = 1;
+                queue[count++] = (types::uint16_t)pred;
+            }
+        }
+    }
+}
+
+static int speculatable(const types::Operation *op)
+{
+    Binary binary = binary_operation(op);
+    if (binary == BIN_SHL || binary == BIN_SHR_SIGNED || binary == BIN_SHR_UNSIGNED)
+        return !op->args[1].name[0] &&
+               (types::uint64_t)op->args[1].data.integer < (op->type == types::I32 ? 32U : 64U);
+    return pure_expression(op, binary);
+}
+
+static int invariant_inputs(const LoopMotion *motion, const types::Function *f, types::Operation *op,
+                            const unsigned char *member)
+{
+    types::OperationInputs inputs;
+    unsigned a;
+    abi::ir_operation_inputs(&inputs, f, op);
+    for (a = 0; a < inputs.count; ++a) {
+        const char *name = inputs.values[a]->name;
+        const types::Definition *def;
+        if (!name[0])
+            continue;
+        def = &f->def[motion->names[definition_bucket(motion->names, f, name)] - 1];
+        /* The verifier exempts frame slots from dominance. Their address is
+           assigned at the alloc in the IR-to-C projection. */
+        if (def->order >= 0 && f->op[def->order].kind == types::ALLOC)
+            return 0;
+        /* A definition already selected for this loop or a containing loop
+           will execute before this header. Other in-loop definitions vary. */
+        if (def->block >= 0 && member[def->block] &&
+            (def->order < 0 || !motion->moved[def->order]))
+            return 0;
+    }
+    return 1;
+}
+
+static void plan_hoists(LoopMotion *motion, types::Function *f, const types::IRGraph *g,
+                        const LoopOrder *loops, unsigned header, const types::IRDominance *dom, unsigned preheader)
+{
+    unsigned char member[types::MAX_BLOCKS] = {0};
+    unsigned i, j;
+    loop_members(g, header, dom, member);
+    for (i = 0; i < f->blocks; ++i) {
+        unsigned b = loops->order[i];
+        if (!member[b])
+            continue;
+        for (j = f->block[b].first; j + 1 < f->block[b].end; ++j) {
+            if (motion->moved[j] || !speculatable(&f->op[j]) || !invariant_inputs(motion, f, &f->op[j], member))
+                continue;
+            if (motion->last[header])
+                motion->next[motion->last[header] - 1] = (types::uint16_t)(j + 1);
+            else
+                motion->first[header] = (types::uint16_t)(j + 1);
+            motion->last[header] = (types::uint16_t)(j + 1);
+            motion->moved[j] = 1;
+            ++motion->count;
+        }
+    }
+    if (preheader != header && motion->first[header])
+        motion->before_branch[preheader] = (types::uint16_t)(header + 1);
+}
+
+static void write_hoists(Rewrite *out, const types::Function *f, const LoopMotion *motion,
+                         unsigned index, unsigned header)
+{
+    for (unsigned op = motion->first[header]; op; op = motion->next[op - 1])
+        out->operation(f, index, op - 1);
+}
+
+static void forwarding_parameters(Rewrite *out, const types::Function *f, const types::Block *dest,
+                                  types::Block *block, unsigned index, const char *prefix, unsigned *serial)
+{
+    block->loc = dest->loc;
+    block->first = out->op_count;
+    block->param_base = out->def_count;
+    block->argc = dest->argc;
+    for (unsigned a = 0; a < dest->argc; ++a) {
+        types::Definition *param = &out->definitions[out->def_count++];
+        *param = f->def[dest->param_base + a];
+        param->block = (int)index;
+        do {
+            numbered_name(param->name, prefix, (*serial)++);
+        } while (abi::ir_value(f, param->name) >= 0);
+    }
+}
+
+static void forwarding_branch(Rewrite *out, types::Block *block, const types::Block *dest)
+{
+    types::Operation *jump = &out->operations[out->op_count++];
+    block->end = out->op_count;
+    abi::memset(jump, 0, sizeof *jump);
+    jump->kind = types::BR;
+    jump->loc = block->loc;
+    abi::strcpy(jump->payload.edges[0].label, dest->name);
+    abi::ir_resize_edge(&out->operand_pool, &jump->payload.edges[0], block->argc);
+    for (unsigned a = 0; a < block->argc; ++a) {
+        const types::Definition *param = &out->definitions[block->param_base + a];
+        jump->payload.edges[0].args[a].loc = param->loc;
+        abi::strcpy(jump->payload.edges[0].args[a].name, param->name);
+    }
+}
+
+static void write_preheader(Rewrite *out, types::Block *block, unsigned index,
+                            const types::Function *f, unsigned b,
+                            unsigned label, unsigned *serial, const LoopMotion *motion)
+{
+    const types::Block *header = &f->block[b];
+    numbered_name(block->name, "ccx.preheader.", label);
+    forwarding_parameters(out, f, header, block, index, "ccx.loop.arg.", serial);
+    write_hoists(out, f, motion, index, b);
+    forwarding_branch(out, block, header);
+}
+
+/* Keep preheaders immediately before their loop headers in machine layout. */
+static int rewrite_loops(types::Function *f, const types::IRGraph *g, const Preheaders *p,
+                         const LoopMotion *motion, int fast_memcpy)
+{
+    Rewrite out = {0};
+    types::Block *blocks = abi::host_resize(nullptr, (f->blocks + p->blocks) * sizeof *blocks);
+    unsigned b, i, e, next = 0, serial = 0;
+    int emptied = 0;
+    out.reserve(f, f->operations + p->blocks, f->definitions + p->parameters, fast_memcpy);
+    for (b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        unsigned start;
+        types::Operation *term;
+        if (p->label[b]) {
+            write_preheader(&out, &blocks[next], next, f, b, p->label[b], &serial, motion);
+            ++next;
+        }
+        start = out.op_count;
+        out.parameters(f, &block, next);
+        for (i = block.first; i + 1 < block.end; ++i)
+            if (!motion->moved[i])
+                out.operation(f, next, i);
+        if (motion->before_branch[b])
+            write_hoists(&out, f, motion, next, motion->before_branch[b] - 1);
+        if (out.op_count == start && i != block.first && f->op[i].kind == types::BR)
+            emptied = 1;
+        out.operation(f, next, i);
+        term = &out.operations[out.op_count - 1];
+        for (e = 0; e < edge_count(term); ++e) {
+            unsigned edge = 2 * b + e;
+            if (p->redirect[edge])
+                numbered_name(term->payload.edges[e].label, "ccx.preheader.", p->label[g->target[edge] - 1]);
+        }
+        block.first = start;
+        block.end = out.op_count;
+        blocks[next++] = block;
+    }
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->blocks = f->block_capacity = next;
+    out.replace(f);
+    return emptied;
+}
+
+static int prepare_loops(types::Function *f, PassState *state, int *has_backedge, int *changed)
+{
+    int emptied = 0;
+    if (f->blocks == 1 && !edge_count(&f->op[f->block[0].end - 1]))
+        return 0;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    if (graph->may_loop) {
+        const LoopOrder *loops = analyze_loop_order(&state->flow, graph);
+        Preheaders plan = {0};
+        LoopMotion *motion = nullptr;
+        const types::IRDominance *dom = nullptr;
+        unsigned i;
+        for (i = 0; i < f->blocks; ++i) {
+            unsigned header = loops->order[i];
+            if (loops->header[header]) {
+                int preheader;
+                *has_backedge = 1;
+                if (!dom)
+                    dom = analyze_dominance(&state->flow, graph);
+                preheader = plan_preheader(&plan, graph, f, header, dom);
+                if (preheader < 0)
+                    continue;
+                if (!motion) {
+                    motion = abi::host_resize(nullptr, sizeof *motion);
+                    abi::memset(motion, 0, sizeof *motion);
+                    for (unsigned j = 0; j < f->definitions; ++j)
+                        motion->names[definition_bucket(motion->names, f, f->def[j].name)] = (types::uint16_t)(j + 1);
+                }
+                plan_hoists(motion, f, graph, loops, header, dom, (unsigned)preheader);
+            }
+        }
+        if (motion) {
+            if (plan.blocks || motion->count) {
+                *changed = 1;
+                emptied = rewrite_loops(f, graph, &plan, motion, state->fast_memcpy);
+                if (plan.blocks) {
+                    preserve_analyses(&state->flow, 0);
+                    /* Remove equal incoming operands while retaining the preheaders. */
+                    abi::memset(state->removed, 0, sizeof state->removed);
+                    preserve_analyses(&state->flow, clean_control_flow(f, state, CLEAN_PARAMETERS));
+                }
+            }
+            abi::host_resize(motion, 0);
+        }
+    }
+    return emptied;
+}
+
+static int optimize_loops(types::Function *f, PassState *state, int *changed)
+{
+    int has_backedge = 0;
+    while (prepare_loops(f, state, &has_backedge, changed)) {
+        unsigned blocks = f->blocks;
+        /* Moving the last computation may expose a forwarder. Reestablish
+           preheaders after simplification changes the block set. */
+        abi::memset(state->removed, 0, sizeof state->removed);
+        preserve_analyses(&state->flow, simplify_control_flow(f, state));
+        if (f->blocks == blocks)
+            break;
+    }
+    return has_backedge;
+}
+
+typedef struct {
+    unsigned address, index, parameter;
+    types::uint64_t scale;
+    const types::Value *bias;
+} AddressRecurrence;
+
+typedef struct {
+    AddressRecurrence *items;
+    types::uint16_t names[SSA_BUCKETS], entry[types::MAX_BLOCKS];
+    unsigned first[types::MAX_BLOCKS], end[types::MAX_BLOCKS], count;
+    unsigned char uses[types::MAX_VALUES], replaced[types::MAX_IR_OPS];
+    unsigned operations, definitions;
+} LoopAddresses;
+
+static const types::Definition *address_definition(const LoopAddresses *p, const types::Function *f,
+                                                   const types::Value *value)
+{
+    return &f->def[p->names[definition_bucket(p->names, f, value->name)] - 1];
+}
+
+/* Split a commutative operation into its named operand and integer constant. */
+static const types::Value *constant_operand(const types::Operation *op, types::uint64_t *constant, int commute)
+{
+    if (op->args[0].name[0] && !op->args[1].name[0]) {
+        *constant = (types::uint64_t)op->args[1].data.integer;
+        return &op->args[0];
+    }
+    if (commute && !op->args[0].name[0] && op->args[1].name[0]) {
+        *constant = (types::uint64_t)op->args[0].data.integer;
+        return &op->args[1];
+    }
+    return nullptr;
+}
+
+static int induction_step(const LoopAddresses *p, const types::Function *f, const types::Value *argument,
+                          unsigned parameter, types::uint64_t *step)
+{
+    const types::Definition *def;
+    const types::Operation *op;
+    const types::Value *index;
+    Binary kind;
+    *step = 0;
+    if (!argument->name[0])
+        return 0;
+    def = address_definition(p, f, argument);
+    if (def == &f->def[parameter])
+        return 1;
+    if (def->order < 0)
+        return 0;
+    op = &f->op[def->order];
+    kind = binary_operation(op);
+    if (kind != BIN_ADD && kind != BIN_SUB)
+        return 0;
+    index = constant_operand(op, step, kind == BIN_ADD);
+    if (!index || address_definition(p, f, index) != &f->def[parameter])
+        return 0;
+    if (kind == BIN_SUB)
+        *step = 0 - *step;
+    return 1;
+}
+
+static int shares_address_step(const LoopAddresses *p, const types::Function *f, const types::IRGraph *g,
+                               const AddressRecurrence *r, unsigned slot)
+{
+    const types::Operation *term;
+    types::uint64_t first, second;
+    if (slot % 2 == 0 || g->target[slot - 1] != g->target[slot])
+        return 0;
+    term = &f->op[f->block[slot / 2].end - 1];
+    return induction_step(p, f, &term->payload.edges[0].args[r->index], r->parameter, &first) &&
+           induction_step(p, f, &term->payload.edges[1].args[r->index], r->parameter, &second) &&
+           r->scale * first == r->scale * second;
+}
+
+/* Return whether the initial index needs an addition in the preheader. */
+static int initial_address_index(const AddressRecurrence *r, const types::Value *initial, types::Value *index)
+{
+    *index = *initial;
+    if (!r->bias)
+        return 0;
+    if (value_is(initial, 0)) {
+        *index = *r->bias;
+        return 0;
+    }
+    if (!initial->name[0] && !r->bias->name[0]) {
+        index->data.integer = signed_value((types::uint64_t)initial->data.integer + (types::uint64_t)r->bias->data.integer, 64);
+        return 0;
+    }
+    return 1;
+}
+
+static int recurrence_cost(const LoopAddresses *p, const types::Function *f, const types::IRGraph *g,
+                           const types::Target *target, const types::Rule *immediate,
+                           unsigned header, unsigned address_block, const AddressRecurrence *r)
+{
+    unsigned preheader = p->entry[header], e;
+    const types::Value *initial = &f->op[f->block[preheader].end - 1].payload.edges[0].args[r->index];
+    types::Value index;
+    int addition = initial_address_index(r, initial, &index);
+    int cost = addition + (addition || index.name[0] ? 2 : ((types::uint64_t)index.data.integer * r->scale != 0));
+    unsigned char skipped[types::MAX_BLOCKS] = {0};
+    reach_without(g, header, address_block, skipped);
+    for (e = g->incoming[header]; e; e = g->next[e - 1]) {
+        unsigned slot = e - 1, b = slot / 2;
+        const types::Operation *term = &f->op[f->block[b].end - 1];
+        types::uint64_t step;
+        types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], 0};
+        if (b == preheader)
+            continue;
+        if (!induction_step(p, f, &term->payload.edges[slot % 2].args[r->index], r->parameter, &step))
+            return -1;
+        operands[2] = signed_value(r->scale * step, 64);
+        if (!operands[2])
+            continue;
+        /* Keep the update on paths that already computed the address, and
+           avoid materializing a large constant inside a native loop. */
+        if (skipped[b] || (target->format != types::OBJECT_WASM &&
+                           (!immediate || !abi::target_fits(target, immediate, operands))))
+            return -1;
+        cost += !shares_address_step(p, f, g, r, slot);
+    }
+    return cost;
+}
+
+static int address_index(const types::Function *f, const types::Definition *def, unsigned header,
+                         AddressRecurrence *r)
+{
+    unsigned id = (unsigned)(def - f->def);
+    unsigned index = id - f->block[header].param_base;
+    if (index >= f->block[header].argc)
+        return 0;
+    r->parameter = id;
+    r->index = index;
+    return 1;
+}
+
+static int biased_address_index(const LoopAddresses *p, const types::Function *f, const unsigned char *member,
+                                const types::Definition *offset, unsigned header, AddressRecurrence *r)
+{
+    if (offset->order < 0 || !member[offset->block] || p->replaced[offset->order] ||
+        p->uses[offset - f->def] != 1)
+        return 0;
+    const types::Operation *sum = &f->op[offset->order];
+    if (sum->type != types::I64 || binary_operation(sum) != BIN_ADD)
+        return 0;
+    for (unsigned a = 0; a < 2; ++a) {
+        const types::Value *index = &sum->args[a], *bias = &sum->args[a ^ 1];
+        if (!index->name[0] || !address_index(f, address_definition(p, f, index), header, r))
+            continue;
+        if (bias->name[0]) {
+            const types::Definition *fixed = address_definition(p, f, bias);
+            if (fixed->block >= 0 && member[fixed->block])
+                return 0;
+        }
+        r->bias = bias;
+        return 1;
+    }
+    return 0;
+}
+
+static void plan_address(LoopAddresses *p, const types::Function *f, const types::IRGraph *g,
+                         const types::Target *target, const types::Rule *immediate, const unsigned char *member,
+                         unsigned header, unsigned block, unsigned address)
+{
+    const types::Operation *op = &f->op[address], *mul;
+    const types::Definition *product, *index;
+    const types::Value *induction;
+    AddressRecurrence recurrence = {0};
+    int cost;
+    unsigned operations, definitions;
+    if (op->kind != types::PTRADD || !op->args[1].name[0] || p->replaced[address])
+        return;
+    product = address_definition(p, f, &op->args[1]);
+    if (product->order < 0 || p->uses[product - f->def] != 1 || !member[product->block])
+        return;
+    mul = &f->op[product->order];
+    if (binary_operation(mul) != BIN_MUL)
+        return;
+    induction = constant_operand(mul, &recurrence.scale, 1);
+    if (!induction || recurrence.scale <= 1)
+        return;
+    index = address_definition(p, f, induction);
+    if (!address_index(f, index, header, &recurrence) &&
+        !biased_address_index(p, f, member, index, header, &recurrence))
+        return;
+    if (op->args[0].name[0]) {
+        const types::Definition *base = address_definition(p, f, &op->args[0]);
+        if ((base->block >= 0 && member[base->block]) ||
+            (base->order >= 0 && f->op[base->order].kind == types::ALLOC))
+            return;
+    }
+    recurrence.address = address;
+    cost = recurrence_cost(p, f, g, target, immediate, header, block, &recurrence);
+    if (cost < 0)
+        return;
+    unsigned extra = recurrence.bias != nullptr;
+    operations = p->operations - 2 - extra + (unsigned)cost;
+    definitions = p->definitions - 1 - extra + (unsigned)cost;
+    if (operations > types::MAX_IR_OPS || definitions > types::MAX_VALUES)
+        return;
+    p->items[p->count++] = recurrence;
+    p->operations = operations;
+    p->definitions = definitions;
+    p->replaced[address] = p->replaced[product->order] = 1;
+    if (recurrence.bias)
+        p->replaced[index->order] = 1;
+}
+
+static void plan_address_loop(LoopAddresses *p, const types::Function *f, const types::IRGraph *g,
+                              const types::Target *target, const types::Rule *immediate, unsigned header,
+                              const types::IRDominance *dom)
+{
+    unsigned char member[types::MAX_BLOCKS] = {0};
+    int preheader;
+    unsigned limit = p->count + types::MAX_ARGS - f->block[header].argc;
+    preheader = existing_preheader(g, header, dom);
+    if (preheader < 0 || p->count == limit)
+        return;
+    p->entry[header] = (types::uint16_t)preheader;
+    p->first[header] = p->count;
+    loop_members(g, header, dom, member);
+    for (unsigned b = 0; b < f->blocks && p->count < limit; ++b) {
+        if (!member[b])
+            continue;
+        for (unsigned i = f->block[b].first; i + 1 < f->block[b].end && p->count < limit; ++i)
+            plan_address(p, f, g, target, immediate, member, header, b, i);
+    }
+    p->end[header] = p->count;
+}
+
+enum { STRIDE_POINTER, STRIDE_SCALE, STRIDE_INDEX };
+
+static void stride_operation(Rewrite *out, const types::Function *f, unsigned block, unsigned *serial,
+                             types::Value *result, const types::Value *left, const types::Value *right,
+                             unsigned operation)
+{
+    types::Operation *op = &out->operations[out->op_count];
+    types::Definition *def = &out->definitions[out->def_count];
+    source::Location loc = right->loc;
+    abi::memset(op, 0, sizeof *op);
+    abi::memset(def, 0, sizeof *def);
+    op->loc = loc;
+    op->kind = operation == STRIDE_POINTER ? types::PTRADD : types::BINARY;
+    op->type = operation == STRIDE_POINTER ? types::PTR : types::I64;
+    abi::strcpy(op->name, operation == STRIDE_SCALE ? "mul.wrap.i64" : "add.wrap.i64");
+    op->args[0] = *left;
+    op->args[1] = *right;
+    def->loc = loc;
+    def->type = op->type;
+    def->block = (int)block;
+    def->order = (int)out->op_count++;
+    op->result = out->def_count++;
+    do {
+        numbered_name(def->name, "ccx.stride.", (*serial)++);
+    } while (abi::ir_value(f, def->name) >= 0);
+    abi::memset(result, 0, sizeof *result);
+    result->loc = loc;
+    abi::strcpy(result->name, def->name);
+}
+
+static void recurrence_argument(Rewrite *out, const types::Function *f, const LoopAddresses *p,
+                                const AddressRecurrence *r, unsigned block, unsigned header,
+                                const types::Value *initial, unsigned *serial, types::Value *result)
+{
+    const types::Operation *address = &f->op[r->address];
+    types::Value base, offset = {initial->loc, "", {0}};
+    if (block == p->entry[header]) {
+        base = address->args[0];
+        types::Value index;
+        if (initial_address_index(r, initial, &index))
+            stride_operation(out, f, block, serial, &index, initial, r->bias, STRIDE_INDEX);
+        if (index.name[0]) {
+            offset.data.integer = signed_value(r->scale, 64);
+            stride_operation(out, f, block, serial, &offset, &index, &offset, STRIDE_SCALE);
+        } else {
+            offset.data.integer = signed_value((types::uint64_t)index.data.integer * r->scale, 64);
+        }
+    } else {
+        types::uint64_t step = 0;
+        induction_step(p, f, initial, r->parameter, &step);
+        base = (types::Value){address->loc, "", {0}};
+        abi::strcpy(base.name, f->def[address->result].name);
+        offset.data.integer = signed_value(r->scale * step, 64);
+    }
+    if (offset.name[0] || offset.data.integer)
+        stride_operation(out, f, block, serial, result, &base, &offset, STRIDE_POINTER);
+    else
+        *result = base;
+}
+
+static int rewrite_addresses(types::Function *f, const types::IRGraph *g, const LoopAddresses *p, int fast_memcpy)
+{
+    Rewrite out = {0};
+    unsigned b, serial = 0;
+    int emptied = 0;
+    out.reserve(f, p->operations, p->definitions, fast_memcpy);
+    for (b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        const types::Operation *term = &f->op[block.end - 1];
+        types::Value args[2][types::MAX_ARGS];
+        unsigned argc[2] = {0}, start = out.op_count, i, e;
+        out.parameters(f, &block, b);
+        for (i = p->first[b]; i < p->end[b]; ++i) {
+            types::Definition *def = &out.definitions[out.def_count++];
+            *def = f->def[f->op[p->items[i].address].result];
+            def->block = (int)b;
+            def->order = -1;
+            ++block.argc;
+        }
+        for (i = block.first; i + 1 < block.end; ++i)
+            if (!p->replaced[i])
+                out.operation(f, b, i);
+        for (e = 0; e < edge_count(term); ++e) {
+            unsigned slot = 2 * b + e, header = g->target[slot] - 1;
+            for (i = p->first[header]; i < p->end[header]; ++i) {
+                const AddressRecurrence *r = &p->items[i];
+                types::Value *arg = &args[e][argc[e]++];
+                if (shares_address_step(p, f, g, r, slot))
+                    *arg = args[0][i - p->first[header]];
+                else
+                    recurrence_argument(&out, f, p, r, b, header, &term->payload.edges[e].args[r->index], &serial, arg);
+            }
+        }
+        if (out.op_count == start && block.first + 1 < block.end && term->kind == types::BR)
+            emptied = 1;
+        out.operation(f, b, block.end - 1);
+        for (e = 0; e < edge_count(term); ++e) {
+            types::Edge *edge = &out.operations[out.op_count - 1].payload.edges[e];
+            unsigned next = edge->argc;
+            abi::ir_resize_edge(&out.operand_pool, edge, next + argc[e]);
+            for (i = 0; i < argc[e]; ++i)
+                edge->args[next + i] = args[e][i];
+        }
+        block.first = start;
+        block.end = out.op_count;
+        f->block[b] = block;
+    }
+    out.replace(f);
+    return emptied;
+}
+
+enum { ADDRESS_REWRITTEN = 1, ADDRESS_EMPTIED };
+
+static unsigned reduce_loop_addresses(types::Function *f, PassState *state, const types::IRGraph *graph, const LoopOrder *loops)
+{
+    const types::Rule *immediate;
+    LoopAddresses *plan;
+    unsigned i;
+    unsigned change = 0;
+    for (i = 0; i < f->operations; ++i)
+        if (f->op[i].kind == types::PTRADD && f->op[i].args[1].name[0])
+            break;
+    if (i == f->operations)
+        return 0;
+    plan = abi::host_resize(nullptr, sizeof *plan);
+    abi::memset(plan, 0, sizeof *plan);
+    plan->items = abi::host_resize(nullptr, (f->operations / 2) * sizeof *plan->items);
+    plan->operations = f->operations;
+    plan->definitions = f->definitions;
+    immediate = abi::target_rule(state->target, "add.wrap.i64.imm");
+    for (i = 0; i < f->definitions; ++i)
+        plan->names[definition_bucket(plan->names, f, f->def[i].name)] = (types::uint16_t)(i + 1);
+    for (i = 0; i < f->operations; ++i) {
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            if (inputs.values[a]->name[0]) {
+                unsigned id = (unsigned)(address_definition(plan, f, inputs.values[a]) - f->def);
+                if (plan->uses[id] < 2)
+                    ++plan->uses[id];
+            }
+    }
+    const types::IRDominance *dom = nullptr;
+    for (i = 0; i < f->blocks; ++i) {
+        if (loops->header[i]) {
+            if (!dom)
+                dom = analyze_dominance(&state->flow, graph);
+            plan_address_loop(plan, f, graph, state->target, immediate, i, dom);
+        }
+    }
+    if (plan->count)
+        change = rewrite_addresses(f, graph, plan, state->fast_memcpy) ? ADDRESS_EMPTIED : ADDRESS_REWRITTEN;
+    abi::host_resize(plan->items, 0);
+    abi::host_resize(plan, 0);
+    return change;
+}
+
+static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
+                                                unsigned char *inverted);
+
+enum { UNROLL_TRIPS = 8, UNROLL_BLOCKS = 8, UNROLL_GROWTH = 48, UNROLL_LOOPS = 4 };
+
+typedef struct {
+    unsigned block[UNROLL_BLOCKS], blocks, preheader, body_edge, trips, operations, definitions;
+    unsigned char segment[types::MAX_BLOCKS];
+} UnrollPlan;
+
+typedef struct {
+    types::Value arguments[UNROLL_BLOCKS][types::MAX_ARGS];
+    types::uint16_t definition[types::MAX_VALUES];
+} UnrollValues;
+
+/* Follow the selected edge through a single-entry chain back to the header. */
+static int unroll_shape(UnrollPlan *plan, const types::Function *f, const types::IRGraph *g,
+                        unsigned header, unsigned edge)
+{
+    unsigned incoming = 2 * header + edge + 1;
+    unsigned current = g->target[incoming - 1] - 1;
+    plan->block[0] = header;
+    plan->segment[header] = 1;
+    plan->blocks = 1;
+    while (current != header) {
+        if (!current || plan->blocks == UNROLL_BLOCKS || g->incoming[current] != incoming ||
+            g->next[incoming - 1] || f->op[f->block[current].end - 1].kind != types::BR)
+            return 0;
+        plan->block[plan->blocks++] = current;
+        plan->segment[current] = (unsigned char)plan->blocks;
+        incoming = 2 * current + 1;
+        current = g->target[incoming - 1] - 1;
+    }
+    unsigned first = g->incoming[header];
+    unsigned second = g->next[first - 1];
+    if (!second || g->next[second - 1] || (first != incoming && second != incoming))
+        return 0;
+    plan->preheader = ((first == incoming ? second : first) - 1) / 2;
+    plan->body_edge = edge;
+    return !plan->segment[plan->preheader] && f->op[f->block[plan->preheader].end - 1].kind == types::BR;
+}
+
+static int unroll_trip_count(UnrollPlan *plan, const types::Function *f)
+{
+    const types::Block *head = &f->block[plan->block[0]];
+    const types::Block *pre = &f->block[plan->preheader], *latch = &f->block[plan->block[plan->blocks - 1]];
+    const types::Operation *term = &f->op[head->end - 1], *test, *step;
+    const types::Value *value, *initial, *back, *increment;
+    types::uint64_t limit, amount, current;
+    unsigned char inverted = 0;
+    unsigned index, width, side;
+    int id, order;
+    test = term->args[0].name[0] ? branch_predicate(f, &term->args[0], &inverted) : nullptr;
+    if (!test || (test->type != types::I32 && test->type != types::I64))
+        return 0;
+    value = constant_operand(test, &limit, 1);
+    if (!value)
+        return 0;
+    id = abi::ir_value(f, value->name);
+    if (id < (int)head->param_base || (unsigned)id >= head->param_base + head->argc)
+        return 0;
+    index = (unsigned)id - head->param_base;
+    initial = &f->op[pre->end - 1].payload.edges[0].args[index];
+    back = &f->op[latch->end - 1].payload.edges[plan->blocks == 1 ? plan->body_edge : 0].args[index];
+    if (initial->name[0] || !back->name[0])
+        return 0;
+    id = abi::ir_value(f, back->name);
+    order = f->def[id].order;
+    if (order < 0)
+        return 0;
+    step = &f->op[order];
+    Binary kind = binary_operation(step);
+    if (step->type != test->type || (kind != BIN_ADD && kind != BIN_SUB))
+        return 0;
+    increment = constant_operand(step, &amount, kind == BIN_ADD);
+    if (!increment || abi::strcmp(increment->name, value->name))
+        return 0;
+    if (kind == BIN_SUB)
+        amount = 0 - amount;
+    width = test->type == types::I32 ? 32 : 64;
+    side = value == &test->args[1];
+    current = (types::uint64_t)initial->data.integer;
+    /* Evaluate only this comparison and its wrapping induction update. All
+       other loop operations still execute in their original order. */
+    types::Operation comparison = {0};
+    abi::strcpy(comparison.name, test->name);
+    comparison.args[side ^ 1].data.integer = signed_value(limit, width);
+    for (unsigned trips = 0; trips <= UNROLL_TRIPS; ++trips) {
+        types::int64_t truth;
+        comparison.args[side].data.integer = signed_value(current, width);
+        fold_compare(&comparison, &truth);
+        if (((truth == 0) ^ inverted) != plan->body_edge) {
+            plan->trips = trips;
+            return 1;
+        }
+        current += amount;
+    }
+    return 0;
+}
+
+static int reserve_unroll(UnrollPlan *plan, const types::Function *f)
+{
+    unsigned operations = 0, definitions = 0;
+    for (unsigned i = 0; i < plan->blocks; ++i) {
+        const types::Block *block = &f->block[plan->block[i]];
+        for (unsigned j = block->first; j + 1 < block->end; ++j) {
+            const types::Operation *op = &f->op[j];
+            if (op->kind == types::ALLOC)
+                return 0;
+            ++operations;
+            definitions += defines_value(op);
+        }
+    }
+    operations *= plan->trips;
+    plan->operations = f->operations + operations;
+    plan->definitions = f->definitions + definitions * plan->trips;
+    return operations <= UNROLL_GROWTH && plan->operations <= types::MAX_IR_OPS &&
+           plan->definitions <= types::MAX_VALUES;
+}
+
+static void unroll_operand(types::Value *value, const types::Function *f, const UnrollPlan *plan,
+                           const UnrollValues *values, const Rewrite *out)
+{
+    const types::Definition *def;
+    unsigned id, segment;
+    if (!value->name[0])
+        return;
+    id = (unsigned)abi::ir_value(f, value->name);
+    def = &f->def[id];
+    if (def->block < 0 || !(segment = plan->segment[def->block]))
+        return;
+    if (def->order < 0)
+        *value = values->arguments[segment - 1][id - f->block[def->block].param_base];
+    else
+        abi::strcpy(value->name, out->definitions[values->definition[id]].name);
+}
+
+static void clone_unroll_block(Rewrite *out, const types::Function *f, const UnrollPlan *plan,
+                               UnrollValues *values, unsigned b, unsigned *serial)
+{
+    const types::Block *block = &f->block[b];
+    for (unsigned i = block->first; i + 1 < block->end; ++i) {
+        types::OperationInputs inputs;
+        out->operation(f, plan->preheader, i);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        abi::ir_operation_inputs(&inputs, f, op);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            unroll_operand(inputs.values[a], f, plan, values, out);
+        if (defines_value(op)) {
+            char *name = out->definitions[op->result].name;
+            do {
+                numbered_name(name, "ccx.unroll.", (*serial)++);
+            } while (abi::ir_value(f, name) >= 0);
+            values->definition[f->op[i].result] = (types::uint16_t)op->result;
+        }
+    }
+}
+
+static void write_unrolled_iterations(Rewrite *out, const types::Function *f, const UnrollPlan *plan, unsigned term)
+{
+    UnrollValues values;
+    unsigned serial = 0;
+    const types::Edge *entry = &f->op[term].payload.edges[0];
+    for (unsigned a = 0; a < entry->argc; ++a)
+        values.arguments[0][a] = entry->args[a];
+    for (unsigned trip = 0; trip < plan->trips; ++trip) {
+        for (unsigned i = 0; i < plan->blocks; ++i) {
+            unsigned b = plan->block[i], next = i + 1 == plan->blocks ? 0 : i + 1;
+            const types::Edge *edge = &f->op[f->block[b].end - 1].payload.edges[i ? 0 : plan->body_edge];
+            types::Value arguments[types::MAX_ARGS];
+            clone_unroll_block(out, f, plan, &values, b, &serial);
+            /* Read all incoming values before changing any block parameter. */
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                arguments[a] = edge->args[a];
+                unroll_operand(&arguments[a], f, plan, &values, out);
+            }
+            for (unsigned a = 0; a < edge->argc; ++a)
+                values.arguments[next][a] = arguments[a];
+        }
+    }
+    out->operation(f, plan->preheader, term);
+    types::Edge *final = &out->operations[out->op_count - 1].payload.edges[0];
+    for (unsigned a = 0; a < final->argc; ++a)
+        final->args[a] = values.arguments[0][a];
+}
+
+static void apply_unroll(types::Function *f, const UnrollPlan *plan, PassState *state)
+{
+    Rewrite out = {0};
+    types::Block *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
+    out.reserve(f, plan->operations, plan->definitions, state->fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        unsigned i = block.first;
+        block.first = out.op_count;
+        out.parameters(f, &block, b);
+        for (; i + 1 < block.end; ++i)
+            out.operation(f, b, i);
+        if (b == plan->preheader) {
+            write_unrolled_iterations(&out, f, plan, i);
+        } else {
+            out.operation(f, b, i);
+            if (b == plan->block[0]) {
+                types::Operation *term = &out.operations[out.op_count - 1];
+                term->args[0].name[0] = 0;
+                term->args[0].data.integer = plan->body_edge != 0;
+                fold_branch(term);
+            }
+        }
+        block.end = out.op_count;
+        blocks[b] = block;
+    }
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->block_capacity = f->blocks;
+    out.replace(f);
+    preserve_analyses(&state->flow, 0);
+    abi::memset(state->removed, 0, sizeof state->removed);
+    preserve_analyses(&state->flow, simplify_control_flow(f, state));
+    abi::memset(state->removed, 0, sizeof state->removed);
+    preserve_analyses(&state->flow, propagate_values(f, state));
+    preserve_analyses(&state->flow, simplify_branches(f, state));
+    preserve_analyses(&state->flow, simplify_control_flow(f, state));
+}
+
+static int unroll_fixed_loop(types::Function *f, PassState *state, const types::IRGraph *g, const LoopOrder *loops)
+{
+    for (unsigned i = 0; i < f->blocks; ++i) {
+        unsigned b = loops->order[i];
+        if (!loops->header[b] || f->op[f->block[b].end - 1].kind != types::CBR)
+            continue;
+        for (unsigned edge = 0; edge < 2; ++edge) {
+            UnrollPlan plan = {0};
+            if (unroll_shape(&plan, f, g, b, edge) && unroll_trip_count(&plan, f) && reserve_unroll(&plan, f)) {
+                apply_unroll(f, &plan, state);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+enum { HEAP_VIEW_LIMIT = 8 };
+
+typedef struct {
+    types::Value slot;
+    unsigned preheader, alignment, accesses;
+    unsigned blocks, operations, definitions;
+    unsigned char checked[types::MAX_IR_OPS];
+} HeapLoop;
+
+static const types::Operation *heap_subscript_load(const types::Function *f, const types::Operation *access,
+                                                   const unsigned char *member)
+{
+    if (access->heap_origin != types::HEAP_ORIGIN_SUBSCRIPT || access->kind != types::CALL ||
+        access->argc != 2 || access->type != types::PTR || abi::strcmp(access->name, "__ccx_heap_at") ||
+        !access->size || !access->args[0].name[0])
+        return nullptr;
+    const types::Definition *handle = &f->def[abi::ir_value(f, access->args[0].name)];
+    if (handle->order < 0 || !member[handle->block])
+        return nullptr;
+    const types::Operation *load = &f->op[handle->order];
+    return load->kind == types::LOAD && load->heap_origin == types::HEAP_ORIGIN_HANDLE &&
+           !load->volatile_access && load->args[0].name[0] ? load : nullptr;
+}
+
+/* A direct store must initialize the private frame slot on every entry. While
+   the loop runs, the slot can be read but cannot be rebound, released or aliased. */
+static int stable_heap_owner(types::Function *f, const types::IRDominance *dom, const unsigned char *member,
+                             const char *slot, unsigned preheader)
+{
+    int initialized = 0;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::Operation *op = &f->op[i];
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (abi::strcmp(inputs.values[a]->name, slot))
+                    continue;
+                if (inputs.values[a] != &op->args[0] || op->volatile_access)
+                    return 0;
+                if (op->kind == types::LOAD && op->type == types::I64)
+                    continue;
+                if (member[b])
+                    return 0;
+                if (op->kind == types::CALL && op->heap_origin == types::HEAP_ORIGIN_RELEASE &&
+                    op->argc == 1 && !abi::strcmp(op->name, "__ccx_heap_release"))
+                    continue;
+                if (op->kind != types::STORE || op->type != types::I64)
+                    return 0;
+                if (!initialized)
+                    initialized = !entry_bypasses(dom, b, preheader);
+            }
+        }
+    }
+    return initialized;
+}
+
+static int reserve_heap_loop(HeapLoop *plan, const types::Function *f)
+{
+    if (!plan->accesses)
+        return 0;
+    plan->blocks = f->blocks + 1 + plan->accesses;
+    plan->operations = f->operations + 4 + 3 * plan->accesses;
+    plan->definitions = f->definitions + 3 + 2 * plan->accesses;
+    return plan->blocks <= types::MAX_BLOCKS && plan->operations <= types::MAX_IR_OPS &&
+           plan->definitions <= types::MAX_VALUES;
+}
+
+static int plan_heap_loop(HeapLoop *plan, types::Function *f, const types::IRGraph *g, unsigned header,
+                         const types::IRDominance *dom)
+{
+    unsigned char member[types::MAX_BLOCKS] = {0};
+    unsigned char tried[types::MAX_VALUES] = {0};
+    int entry = existing_preheader(g, header, dom);
+    if (entry < 0)
+        return 0;
+    loop_members(g, header, dom, member);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        if (!member[b])
+            continue;
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            const types::Operation *load = heap_subscript_load(f, &f->op[i], member);
+            if (!load)
+                continue;
+            unsigned id = (unsigned)abi::ir_value(f, load->args[0].name);
+            if (!plan->accesses) {
+                const types::Definition *slot = &f->def[id];
+                if (tried[id] || slot->order < 0 || f->op[slot->order].kind != types::ALLOC ||
+                    f->op[slot->order].size != 8)
+                    continue;
+                tried[id] = 1;
+                if (!stable_heap_owner(f, dom, member, slot->name, (unsigned)entry))
+                    continue;
+                plan->slot = load->args[0];
+                plan->preheader = (unsigned)entry;
+                plan->alignment = f->op[slot->order].alignment;
+            }
+            if (!abi::strcmp(load->args[0].name, plan->slot.name)) {
+                plan->checked[i] = 1;
+                ++plan->accesses;
+            }
+        }
+    }
+    return reserve_heap_loop(plan, f);
+}
+
+static const char *heap_view_symbol(unsigned address)
+{
+    return address ? "__ccx_heap_data" : "__ccx_heap_length";
+}
+
+static int declare_heap_view(types::Module *m, source::Location loc)
+{
+    unsigned missing = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const char *symbol = heap_view_symbol(i);
+        int id = abi::ir_function(m, symbol);
+        if (id >= 0) {
+            const types::Function *f = m->functions[id];
+            if (f->internal || f->no_return || f->argc != 1 || f->result != (i ? types::PTR : types::I64) ||
+                f->def[0].type != types::I64 || f->def[0].byval.size || f->return_layout.size ||
+                f->def[0].narrow != types::ARG_DEFAULT)
+                return 0;
+        } else if (abi::ir_global(m, symbol) >= 0) {
+            return 0;
+        } else {
+            missing |= 1U << i;
+        }
+    }
+    if (m->count + (unsigned)((missing & 1) != 0) + (unsigned)((missing & 2) != 0) > types::MAX_FUNCS)
+        return 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (missing & (1U << i)) {
+            types::Function *f = abi::ir_append_function(m, loc);
+            f->declared = 1;
+            f->argc = 1;
+            f->result = i ? types::PTR : types::I64;
+            abi::strcpy(f->name, heap_view_symbol(i));
+            abi::ir_define_fresh(f, loc, "a0", types::I64, -1, -1);
+        }
+    }
+    return 1;
+}
+
+static types::Operation *append_operation(Rewrite *out, types::Kind kind, types::Type type, source::Location loc)
+{
+    types::Operation *op = &out->operations[out->op_count++];
+    abi::memset(op, 0, sizeof *op);
+    op->kind = kind;
+    op->type = type;
+    op->loc = loc;
+    return op;
+}
+
+static types::Value heap_value(const types::Function *f, unsigned *serial, source::Location loc)
+{
+    types::Value value = {loc, "", {0}};
+    do {
+        numbered_name(value.name, "ccx.heap.value.", (*serial)++);
+    } while (abi::ir_value(f, value.name) >= 0);
+    return value;
+}
+
+static void define_result(Rewrite *out, unsigned block, types::Type type, const char *name)
+{
+    types::Operation *op = &out->operations[out->op_count - 1];
+    types::Definition *def = &out->definitions[out->def_count];
+    abi::memset(def, 0, sizeof *def);
+    def->loc = op->loc;
+    def->type = type;
+    def->block = (int)block;
+    def->order = (int)out->op_count - 1;
+    abi::strcpy(def->name, name);
+    op->result = out->def_count++;
+}
+
+static void heap_view_snapshot(Rewrite *out, const types::Function *f, const HeapLoop *plan,
+                               unsigned block, unsigned *serial, const types::Value *view, source::Location loc)
+{
+    types::Operation *load = append_operation(out, types::LOAD, types::I64, loc);
+    load->args[0] = plan->slot;
+    load->alignment = plan->alignment;
+    types::Value handle = heap_value(f, serial, loc);
+    define_result(out, block, types::I64, handle.name);
+    /* Neither helper traps on an empty owner. Cache the payload, since a call
+       in the loop can move the handle table while the owner remains live. */
+    for (unsigned i = 0; i < 2; ++i) {
+        types::Operation *call = append_operation(out, types::CALL, i ? types::PTR : types::I64, loc);
+        abi::strcpy(call->name, heap_view_symbol(i));
+        call->argc = 1;
+        call->args[0] = handle;
+        define_result(out, block, call->type, view[i].name);
+    }
+}
+
+static void heap_block_name(const types::Function *f, char *label, unsigned *serial)
+{
+    do {
+        numbered_name(label, "ccx.heap.checked.", (*serial)++);
+    } while (abi::ir_block(f, label) >= 0);
+}
+
+static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, int fast_memcpy)
+{
+    Rewrite out = {0};
+    unsigned next = 0, serial = 0;
+    types::Block *blocks = abi::host_resize(nullptr, plan->blocks * sizeof *blocks);
+    types::Block trap = {0};
+    types::Value view[2];
+    trap.loc = f->block[plan->preheader].loc;
+    /* A predecessor need not be stored before its successors in the IR. */
+    view[0] = heap_value(f, &serial, trap.loc);
+    view[1] = heap_value(f, &serial, trap.loc);
+    out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
+    heap_block_name(f, trap.name, &serial);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        block.first = out.op_count;
+        out.parameters(f, &block, next);
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            const types::Operation *access = &f->op[i];
+            source::Location loc = access->loc;
+            if (b == plan->preheader && i + 1 == f->block[b].end)
+                heap_view_snapshot(&out, f, plan, next, &serial, view, loc);
+            if (!plan->checked[i]) {
+                out.operation(f, next, i);
+                continue;
+            }
+
+            types::Operation *cmp = append_operation(&out, types::COMPARE, types::I64, loc);
+            abi::strcpy(cmp->name, "lt.u");
+            cmp->heap_origin = types::HEAP_ORIGIN_BOUND;
+            cmp->args[0] = access->args[1];
+            cmp->args[1] = view[0];
+            types::Value in_range = heap_value(f, &serial, loc);
+            define_result(&out, next, types::I32, in_range.name);
+            types::Operation *branch = append_operation(&out, types::CBR, types::I32, loc);
+            branch->args[0] = in_range;
+            heap_block_name(f, branch->payload.edges[0].label, &serial);
+            abi::strcpy(branch->payload.edges[1].label, trap.name);
+            block.end = out.op_count;
+            blocks[next++] = block;
+            block = (types::Block){0};
+            block.loc = loc;
+            block.first = out.op_count;
+            abi::strcpy(block.name, branch->payload.edges[0].label);
+
+            types::Operation *scale = append_operation(&out, types::BINARY, types::I64, loc);
+            abi::strcpy(scale->name, "mul.wrap.i64");
+            scale->args[0] = access->args[1];
+            scale->args[1] = (types::Value){loc, "", {access->size}};
+            types::Value offset = heap_value(f, &serial, loc);
+            define_result(&out, next, types::I64, offset.name);
+            types::Operation *address = append_operation(&out, types::PTRADD, types::PTR, loc);
+            abi::strcpy(address->name, "add.wrap.i64");
+            address->args[0] = view[1];
+            address->args[1] = offset;
+            define_result(&out, next, types::PTR, f->def[access->result].name);
+        }
+        block.end = out.op_count;
+        blocks[next++] = block;
+    }
+    trap.first = out.op_count;
+    append_operation(&out, types::UNREACHABLE, types::VOID, trap.loc);
+    trap.end = out.op_count;
+    blocks[next++] = trap;
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->blocks = f->block_capacity = next;
+    out.replace(f);
+}
+
+static int hoist_heap_view(types::Function *f, PassState *state, const types::IRGraph *g, const LoopOrder *loops)
+{
+    unsigned i;
+    if (!state->heap_views)
+        return 0;
+    for (i = 0; i < f->operations; ++i)
+        if (f->op[i].heap_origin == types::HEAP_ORIGIN_SUBSCRIPT)
+            break;
+    if (i == f->operations)
+        return 0;
+    const types::IRDominance *dom = nullptr;
+    for (unsigned b = 1; b < f->blocks; ++b) {
+        if (!loops->header[b])
+            continue;
+        if (!dom)
+            dom = analyze_dominance(&state->flow, g);
+        HeapLoop plan = {0};
+        if (plan_heap_loop(&plan, f, g, b, dom)) {
+            if (!declare_heap_view(state->module, f->loc))
+                return 0;
+            rewrite_heap_loop(f, &plan, state->fast_memcpy);
+            preserve_analyses(&state->flow, 0);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+enum { BOUND_VERSIONS = 3, BOUND_BLOCKS = 8, BOUND_GROWTH = 48 };
+
+typedef struct {
+    unsigned head, preheader, exit, exit_edge, check, valid_edge;
+    unsigned blocks, operations, definitions, live_count;
+    const types::Value *limit, *length;
+    types::uint16_t order[BOUND_BLOCKS];
+    unsigned char member[types::MAX_BLOCKS];
+    types::uint16_t live[types::MAX_ARGS];
+} BoundLoop;
+
+static const types::Operation *unsigned_bound(const types::Function *f, const types::Operation *term,
+                                               unsigned char *inverted)
+{
+    if (term->kind != types::CBR || !term->args[0].name[0])
+        return nullptr;
+    const types::Operation *cmp = branch_predicate(f, &term->args[0], inverted);
+    return cmp && cmp->type == types::I64 && !abi::strcmp(cmp->name, "lt.u") ? cmp : nullptr;
+}
+
+static int bare_trap(const types::Function *f, const types::Block *block)
+{
+    return block->end - block->first == 1 && f->op[block->first].kind == types::UNREACHABLE;
+}
+
+/* Follow a single-entry chain, allowing a single bounds branch whose other
+   successor immediately traps. The checked copy retains every operation. */
+static int bound_loop_shape(BoundLoop *plan, const types::Function *f, const types::IRGraph *g,
+                             const types::Operation *test, unsigned body_edge)
+{
+    unsigned slot = 2 * plan->head + body_edge;
+    unsigned current = g->target[slot] - 1;
+    plan->order[0] = (types::uint16_t)plan->head;
+    plan->member[plan->head] = 1;
+    plan->blocks = 1;
+    while (current != plan->head) {
+        const types::Block *block = &f->block[current];
+        const types::Operation *term = &f->op[block->end - 1];
+        unsigned edge = 0;
+        if (!current || plan->blocks == BOUND_BLOCKS || g->incoming[current] != slot + 1 || g->next[slot])
+            return 0;
+        if (term->kind != types::BR) {
+            unsigned char inverted = 0;
+            const types::Operation *cmp = unsigned_bound(f, term, &inverted);
+            if (!cmp || cmp->heap_origin == types::HEAP_ORIGIN_BOUND || plan->length ||
+                !same_value(&test->args[0], &cmp->args[0]) ||
+                same_value(&test->args[1], &cmp->args[1]))
+                return 0;
+            const types::Block *trap = &f->block[g->target[2 * current + (inverted ^ 1)] - 1];
+            if (!bare_trap(f, trap))
+                return 0;
+            plan->check = current;
+            plan->valid_edge = edge = inverted;
+            plan->length = &cmp->args[1];
+        }
+        plan->order[plan->blocks++] = (types::uint16_t)current;
+        plan->member[current] = 1;
+        slot = 2 * current + edge;
+        current = g->target[slot] - 1;
+    }
+    unsigned first = g->incoming[plan->head], second = g->next[first - 1];
+    if (!plan->length || !second || g->next[second - 1])
+        return 0;
+    /* The traversed backedge is one of the two predecessors. Other edges
+       from the chain lead only to the normal exit or the trap. */
+    plan->preheader = ((first == slot + 1 ? second : first) - 1) / 2;
+    return !g->target[2 * plan->preheader + 1];
+}
+
+/* A dedicated preheader introduced on a later -O1 pass can still have the
+   original version dispatch as its only predecessor. */
+static int is_bounds_fallback(const BoundLoop *plan, const types::Function *f, const types::IRGraph *g)
+{
+    unsigned incoming = g->incoming[plan->preheader];
+    unsigned char inverted = 0;
+    if (!incoming)
+        return 0;
+    unsigned slot = incoming - 1;
+    if (g->next[slot])
+        return 0;
+    const types::Block *pred = &f->block[slot / 2];
+    const types::Operation *cmp = unsigned_bound(f, &f->op[pred->end - 1], &inverted);
+    return cmp && slot % 2 == inverted &&
+           same_value(&cmp->args[0], plan->length) && same_value(&cmp->args[1], plan->limit);
+}
+
+static int reserve_bound_copy(BoundLoop *plan, const types::Function *f, unsigned operations, unsigned definitions)
+{
+    plan->operations = f->operations + operations + 1;
+    plan->definitions = f->definitions + definitions + plan->live_count;
+    return operations <= BOUND_GROWTH && f->blocks + plan->blocks <= types::MAX_BLOCKS &&
+           plan->operations <= types::MAX_IR_OPS && plan->definitions <= types::MAX_VALUES;
+}
+
+static int plan_bound_loop(BoundLoop *plan, const types::Function *f, const types::IRGraph *g, unsigned head)
+{
+    const types::Block *header = &f->block[head];
+    unsigned char inverted = 0;
+    const types::Operation *test = unsigned_bound(f, &f->op[header->end - 1], &inverted);
+    if (!test || !test->args[0].name[0])
+        return 0;
+    const types::Definition *index = &f->def[abi::ir_value(f, test->args[0].name)];
+    if (index->block != (int)head || index->order != -1)
+        return 0;
+    plan->head = head;
+    plan->exit_edge = inverted ^ 1;
+    unsigned exit_slot = 2 * head + plan->exit_edge;
+    plan->exit = g->target[exit_slot] - 1;
+    if (!plan->exit || g->incoming[plan->exit] != exit_slot + 1 || g->next[exit_slot])
+        return 0;
+    plan->limit = &test->args[1];
+    if (!bound_loop_shape(plan, f, g, test, inverted) || is_bounds_fallback(plan, f, g))
+        return 0;
+    /* The single-entry chain from the preheader to the check has no intervening
+       external block. Verified operands defined outside the chain are available
+       at the incoming branch. */
+    const types::Value *bounds[] = {plan->limit, plan->length};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (bounds[i]->name[0]) {
+            int owner = f->def[abi::ir_value(f, bounds[i]->name)].block;
+            if (owner >= 0 && plan->member[owner])
+                return 0;
+        }
+    }
+
+    unsigned copied = 0, defs = 1, max_live = types::MAX_ARGS - f->block[plan->exit].argc;
+    unsigned char escaping[types::MAX_VALUES] = {0};
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        if (plan->member[b]) {
+            copied += block->end - block->first;
+            defs += block->argc;
+            for (unsigned i = block->first; i < block->end; ++i) {
+                if (f->op[i].kind == types::ALLOC)
+                    return 0;
+                defs += defines_value(&f->op[i]);
+            }
+        } else {
+            /* In the cleaned CFG, escaping values must be available even on
+               the zero-trip exit from the header. Pass them through that exit. */
+            for (unsigned i = block->first; i < block->end; ++i) {
+                types::OperationInputs inputs;
+                abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+                for (unsigned j = 0; j < inputs.count; ++j) {
+                    const types::Value *value = inputs.values[j];
+                    if (!value->name[0])
+                        continue;
+                    unsigned id = (unsigned)abi::ir_value(f, value->name);
+                    if (id < f->argc || !plan->member[f->def[id].block] || escaping[id])
+                        continue;
+                    if (plan->live_count == max_live)
+                        return 0;
+                    escaping[id] = 1;
+                    plan->live[plan->live_count++] = (types::uint16_t)id;
+                }
+            }
+        }
+    }
+    return reserve_bound_copy(plan, f, copied, defs);
+}
+
+typedef struct {
+    unsigned labels[types::MAX_BLOCKS], fast[types::MAX_VALUES], checked[types::MAX_VALUES], condition;
+} BoundNames;
+
+static unsigned next_bound_name(const types::Function *f, unsigned *serial)
+{
+    char name[types::NAME_SIZE];
+    do {
+        numbered_name(name, "ccx.bound.value.", ++*serial);
+    } while (abi::ir_value(f, name) >= 0);
+    return *serial;
+}
+
+static void bound_name(char *name, const BoundNames *names, unsigned id, int clone)
+{
+    unsigned serial = clone ? names->fast[id] : names->checked[id];
+    if (serial)
+        numbered_name(name, "ccx.bound.value.", serial);
+}
+
+static void write_bound_block(Rewrite *out, types::Block *block, const types::Function *f,
+                               const types::IRGraph *g, const BoundLoop *plan, const BoundNames *names,
+                               unsigned b, unsigned next, int clone)
+{
+    *block = f->block[b];
+    if (clone)
+        numbered_name(block->name, "ccx.bound.fast.", names->labels[b]);
+    block->first = out->op_count;
+    out->parameters(f, block, next);
+    if (plan->member[b])
+        for (unsigned a = 0; a < block->argc; ++a)
+            bound_name(out->definitions[block->param_base + a].name, names, f->block[b].param_base + a, clone);
+    if (b == plan->exit) {
+        /* Keep the original SSA names for uses beyond the merged exit. */
+        for (unsigned a = 0; a < plan->live_count; ++a) {
+            types::Definition *value = &out->definitions[out->def_count++];
+            *value = f->def[plan->live[a]];
+            value->block = (int)next;
+            value->order = -1;
+        }
+        block->argc += plan->live_count;
+    }
+
+    unsigned end = f->block[b].end;
+    for (unsigned i = f->block[b].first; i < end; ++i) {
+        if (b == plan->preheader && i + 1 == end) {
+            types::Operation *cmp = append_operation(out, types::COMPARE, types::I64, f->op[i].loc);
+            char name[types::NAME_SIZE];
+            numbered_name(name, "ccx.bound.value.", names->condition);
+            abi::strcpy(cmp->name, "lt.u");
+            cmp->args[0] = *plan->length;
+            cmp->args[1] = *plan->limit;
+            define_result(out, next, types::I32, name);
+        }
+        out->operation(f, next, i);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        if (plan->member[b]) {
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (unsigned j = 0; j < inputs.count; ++j) {
+                types::Value *value = inputs.values[j];
+                if (value->name[0])
+                    bound_name(value->name, names, (unsigned)abi::ir_value(f, value->name), clone);
+            }
+            if (defines_value(op))
+                bound_name(out->definitions[op->result].name, names, f->op[i].result, clone);
+        }
+    }
+
+    types::Operation *term = &out->operations[out->op_count - 1];
+    if (clone) {
+        for (unsigned e = 0; e < edge_count(term); ++e) {
+            unsigned dest = g->target[2 * b + e] - 1;
+            if (plan->member[dest])
+                numbered_name(term->payload.edges[e].label, "ccx.bound.fast.", names->labels[dest]);
+        }
+        if (b == plan->check) {
+            term->payload.edges[0] = term->payload.edges[plan->valid_edge];
+            term->kind = types::BR;
+        }
+    } else if (b == plan->preheader) {
+        term->kind = types::CBR;
+        term->type = types::I32;
+        numbered_name(term->args[0].name, "ccx.bound.value.", names->condition);
+        abi::ir_copy_edge(&out->operand_pool, &term->payload.edges[1], &term->payload.edges[0]);
+        numbered_name(term->payload.edges[1].label, "ccx.bound.fast.", names->labels[plan->head]);
+    }
+    if (b == plan->head) {
+        types::Edge *edge = &term->payload.edges[plan->exit_edge];
+        unsigned next = edge->argc;
+        abi::ir_resize_edge(&out->operand_pool, edge, next + plan->live_count);
+        for (unsigned a = 0; a < plan->live_count; ++a) {
+            unsigned id = plan->live[a];
+            types::Value *value = &edge->args[next + a];
+            *value = (types::Value){f->def[id].loc, "", {0}};
+            bound_name(value->name, names, id, clone);
+        }
+    }
+    block->end = out->op_count;
+}
+
+static void apply_bound_loop(types::Function *f, const types::IRGraph *g, const BoundLoop *plan, int fast_memcpy)
+{
+    BoundNames names = {0};
+    char label[types::NAME_SIZE];
+    unsigned blocks = f->blocks + plan->blocks, serial = 0, label_serial = 0, next = 0;
+    for (unsigned i = 0; i < plan->blocks; ++i) {
+        do {
+            numbered_name(label, "ccx.bound.fast.", ++label_serial);
+        } while (abi::ir_block(f, label) >= 0);
+        names.labels[plan->order[i]] = label_serial;
+    }
+    for (unsigned id = f->argc; id < f->definitions; ++id)
+        if (plan->member[f->def[id].block])
+            names.fast[id] = next_bound_name(f, &serial);
+    for (unsigned a = 0; a < plan->live_count; ++a)
+        names.checked[plan->live[a]] = next_bound_name(f, &serial);
+    names.condition = next_bound_name(f, &serial);
+
+    Rewrite out = {0};
+    types::Block *result = abi::host_resize(nullptr, blocks * sizeof *result);
+    out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        write_bound_block(&out, &result[next], f, g, plan, &names, b, next, 0);
+        ++next;
+        if (b != plan->preheader)
+            continue;
+        /* Lay out the fast loop in execution order immediately after dispatch. */
+        for (unsigned i = 0; i < plan->blocks; ++i) {
+            write_bound_block(&out, &result[next], f, g, plan, &names, plan->order[i], next, 1);
+            ++next;
+        }
+    }
+    abi::host_resize(f->block, 0);
+    f->block = result;
+    f->blocks = f->block_capacity = next;
+    out.replace(f);
+}
+
+static int version_bound_loop(types::Function *f, PassState *state, const types::IRGraph *g, const LoopOrder *loops)
+{
+    unsigned b;
+    for (b = 0; b < f->blocks; ++b)
+        if (bare_trap(f, &f->block[b]))
+            break;
+    if (b == f->blocks)
+        return 0;
+    for (unsigned i = 0; i < f->blocks; ++i) {
+        unsigned head = loops->order[i];
+        if (!head || !loops->header[head])
+            continue;
+        BoundLoop plan = {0};
+        if (plan_bound_loop(&plan, f, g, head)) {
+            apply_bound_loop(f, g, &plan, state->fast_memcpy);
+            preserve_analyses(&state->flow, 0);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned optimize_loop_regions(types::Function *f, PassState *state)
+{
+    ControlFlowAnalysis *analysis = &state->flow;
+    int changed = 0;
+    profile_loop_phase(state->loop_profile, LOOP_NORMALIZE);
+    if (!optimize_loops(f, state, &changed))
+        goto finished;
+    const types::IRGraph *graph = analyze_loop_graph(analysis, f);
+    if (!graph->may_loop)
+        goto finished;
+    const LoopOrder *loops = analyze_loop_order(analysis, graph);
+    profile_loop_phase(state->loop_profile, LOOP_UNROLL);
+    for (unsigned n = 0; n < UNROLL_LOOPS && unroll_fixed_loop(f, state, graph, loops); ++n) {
+        changed = 1;
+        if (!optimize_loops(f, state, &changed))
+            goto finished;
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    profile_loop_phase(state->loop_profile, LOOP_HEAP_VIEWS);
+    for (unsigned n = 0; n < HEAP_VIEW_LIMIT && hoist_heap_view(f, state, graph, loops); ++n) {
+        changed = 1;
+        abi::memset(state->removed, 0, sizeof state->removed);
+        preserve_analyses(analysis, simplify_control_flow(f, state));
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    profile_loop_phase(state->loop_profile, LOOP_ADDRESSES);
+    unsigned addresses = reduce_loop_addresses(f, state, graph, loops);
+    if (addresses) {
+        changed = 1;
+        abi::memset(state->removed, 0, sizeof state->removed);
+        unsigned cleanup = addresses == ADDRESS_EMPTIED ? CLEAN_FORWARDERS : CLEAN_PARAMETERS;
+        preserve_analyses(analysis, clean_control_flow(f, state, cleanup));
+        if (addresses == ADDRESS_EMPTIED && !optimize_loops(f, state, &changed))
+            goto finished;
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    profile_loop_phase(state->loop_profile, LOOP_BOUNDS);
+    unsigned char *versions = &state->bound_versions[state->function_index];
+    while (*versions < BOUND_VERSIONS && version_bound_loop(f, state, graph, loops)) {
+        ++*versions;
+        changed = 1;
+        abi::memset(state->removed, 0, sizeof state->removed);
+        preserve_analyses(analysis, simplify_control_flow(f, state));
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+finished:
+    if (changed) {
+        profile_loop_phase(state->loop_profile, LOOP_CLEANUP);
+        preserve_analyses(analysis, clean_changed_values(f, state, CLEAN_PARAMETERS));
+    }
+    profile_loop_phase(state->loop_profile, LOOP_PHASES);
+    return PRESERVE_CONTROL_FLOW;
+}
+
+enum { GUARD_FALSE = 1, GUARD_TRUE = 2, GUARD_UNKNOWN = GUARD_FALSE | GUARD_TRUE,
+       GUARD_BUCKETS = 2 * types::MAX_BLOCKS, GUARD_WRAPPER_LIMIT = 8 };
+
+typedef struct {
+    /* A group is identified by the one-based index of its first branch block. */
+    types::uint16_t group[types::MAX_BLOCKS], repeat_groups[types::MAX_BLOCKS];
+    unsigned char inverted[types::MAX_BLOCKS], repeated[types::MAX_BLOCKS];
+    /* Each selected edge is encoded as twice its source block plus its slot. */
+    types::uint16_t selected[types::MAX_BLOCKS];
+    unsigned repeat_count, selected_count;
+} GuardBranches;
+
+static const types::Operation *comparison_of(const types::Function *f, const types::Value *value)
+{
+    int order = f->def[abi::ir_value(f, value->name)].order;
+    if (order < 0)
+        return nullptr;
+    const types::Operation *op = &f->op[order];
+    return op->kind == types::COMPARE ? op : nullptr;
+}
+
+static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
+                                                unsigned char *inverted)
+{
+    const types::Operation *compare = comparison_of(f, value);
+    unsigned depth = 0;
+    while (depth < GUARD_WRAPPER_LIMIT && compare && compare->type == types::I32) {
+        unsigned eq = !abi::strcmp(compare->name, "eq");
+        types::uint64_t bit;
+        const types::Value *named;
+        const types::Operation *inner;
+        if (!eq && abi::strcmp(compare->name, "ne"))
+            break;
+        named = constant_operand(compare, &bit, 1);
+        if (!named || bit > 1)
+            break;
+        inner = comparison_of(f, named);
+        if (!inner)
+            break;
+        /* The comparison result is a boolean. Testing it for 0 or 1
+           only changes which edge carries the inner predicate's truth. */
+        *inverted ^= bit != eq;
+        compare = inner;
+        ++depth;
+    }
+    return compare;
+}
+
+static void group_guard_branches(const types::Function *f, GuardBranches *guards)
+{
+    ExpressionEntry expressions[GUARD_BUCKETS] = {0};
+    types::uint16_t leader[types::MAX_VALUES];
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Operation *term = &f->op[f->block[b].end - 1], *compare;
+        unsigned previous, group;
+        if (term->kind != types::CBR || !term->args[0].name[0])
+            continue;
+        compare = branch_predicate(f, &term->args[0], &guards->inverted[b]);
+        if (!compare)
+            continue;
+        previous = local_expression(f, (unsigned)(compare - f->op), 1, expressions, GUARD_BUCKETS, 2, BIN_OTHER);
+        if (previous) {
+            group = leader[previous - 1];
+            if (!guards->repeated[group - 1]) {
+                guards->repeated[group - 1] = 1;
+                guards->repeat_groups[guards->repeat_count++] = (types::uint16_t)group;
+            }
+        } else {
+            group = b + 1;
+        }
+        leader[compare->result] = guards->group[b] = (types::uint16_t)group;
+    }
+}
+
+static void guard_outcomes(const types::Function *f, const types::IRGraph *graph, GuardBranches *guards, unsigned group)
+{
+    /* Any first path to an operand's defining block precedes the group's
+       tests, which all need that definition. Its state is therefore unknown,
+       including on paths that later reexecute the definition at a loop head. */
+    /* Each block can gain each truth value at most once. */
+    unsigned char possible[types::MAX_BLOCKS] = {GUARD_UNKNOWN};
+    types::uint16_t pending[2 * types::MAX_BLOCKS] = {0};
+    unsigned i, count = 1;
+    for (i = 0; i < count; ++i) {
+        unsigned b = pending[i];
+        for (unsigned e = 0; e < 2; ++e) {
+            unsigned edge = graph->target[2 * b + e], dest, next = possible[b];
+            if (!edge)
+                continue;
+            dest = edge - 1;
+            if (guards->group[b] == group)
+                next &= e == guards->inverted[b] ? GUARD_TRUE : GUARD_FALSE;
+            next |= possible[dest];
+            if (next != possible[dest]) {
+                possible[dest] = (unsigned char)next;
+                pending[count++] = (types::uint16_t)dest;
+            }
+        }
+    }
+    for (i = 0; i < f->blocks; ++i) {
+        if (guards->group[i] != group)
+            continue;
+        if (possible[i] == GUARD_TRUE || possible[i] == GUARD_FALSE) {
+            unsigned edge = (possible[i] == GUARD_FALSE) ^ guards->inverted[i];
+            guards->selected[guards->selected_count++] = (types::uint16_t)(2 * i + edge);
+        }
+    }
+}
+
+static unsigned fold_guarded_branches(types::Function *f, PassState *state)
+{
+    unsigned branches = 0, b, i;
+    for (b = 0; b < f->blocks && branches < 2; ++b)
+        branches += f->op[f->block[b].end - 1].kind == types::CBR;
+    if (branches < 2)
+        goto preserved;
+    GuardBranches guards = {0};
+    group_guard_branches(f, &guards);
+    if (!guards.repeat_count)
+        goto preserved;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    for (i = 0; i < guards.repeat_count; ++i)
+        guard_outcomes(f, graph, &guards, guards.repeat_groups[i]);
+    /* Apply results only after all proofs have used the original graph. */
+    for (i = 0; i < guards.selected_count; ++i) {
+        unsigned slot = guards.selected[i];
+        types::Operation *term = &f->op[f->block[slot / 2].end - 1];
+        term->args[0].name[0] = 0;
+        term->args[0].data.integer = slot % 2 == 0;
+        fold_branch(term);
+    }
+    if (guards.selected_count) {
+        preserve_analyses(&state->flow, 0);
+        abi::memset(state->removed, 0, sizeof state->removed);
+        return simplify_control_flow(f, state);
+    }
+preserved:
+    return PRESERVE_CONTROL_FLOW;
 }
 
 static void check_target_operations(const types::Target *target, const types::Function *f)
@@ -785,7 +3616,6 @@ static void check_target_operations(const types::Target *target, const types::Fu
         char name[types::NAME_SIZE + 4];
         char *suffix;
         const types::Rule *rule;
-        types::int64_t args[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], op->args[1].integer};
         if (op->kind == types::ALLOC && op->alignment > target->alignment)
             abi::fail(op->loc, "stack object alignment exceeds target frame alignment", nullptr);
         if (op->kind != types::BINARY)
@@ -797,51 +3627,626 @@ static void check_target_operations(const types::Target *target, const types::Fu
             continue;
         abi::strcpy(suffix, ".imm");
         rule = abi::target_rule(target, name);
-        if (!rule || op->args[1].name[0] || !abi::target_fits(target, rule, args))
-            abi::fail(op->loc, "target lacks arithmetic rule", op->name);
+        if (rule && !op->args[1].name[0]) {
+            types::int64_t args[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], op->args[1].data.integer};
+            if (abi::target_fits(target, rule, args))
+                continue;
+        }
+        abi::fail(op->loc, "target lacks arithmetic rule", op->name);
     }
 }
 
-typedef void (*Pass)(types::Function *, PassState *);
+enum { INLINE_BODY_LIMIT = 6, INLINE_CALL_LIMIT = 8, INLINE_GROWTH_LIMIT = 24, INLINE_BUCKETS = 4096 };
+static_assert(types::MAX_FUNCS < INLINE_BUCKETS);
+static_assert(2 * types::MAX_FUNCS <= 65535);
 
-static void run_passes(types::Module *module, const types::Target *target, const Pass *passes, unsigned count)
+typedef struct {
+    types::uint16_t callee[types::MAX_IR_OPS];
+    unsigned operations, definitions, calls;
+} InlinePlan;
+
+static int inline_scalar_signature(const types::Function *f)
 {
+    if (f->declared || f->no_return || f->return_layout.size || f->blocks != 1 ||
+        f->op[f->block[0].end - 1].kind != types::RET)
+        return 0;
+    for (unsigned i = 0; i < f->argc; ++i)
+        if (f->def[i].byval.size || f->def[i].narrow != types::ARG_DEFAULT)
+            return 0;
+    return 1;
+}
+
+static int inline_candidate(const types::Function *f)
+{
+    if (!inline_scalar_signature(f) || f->operations > INLINE_BODY_LIMIT + 1 ||
+        f->definitions - f->argc > INLINE_BODY_LIMIT)
+        return 0;
+    for (unsigned i = f->block[0].first; i + 1 < f->block[0].end; ++i) {
+        switch (f->op[i].kind) {
+        case types::BINARY:
+        case types::COMPARE:
+        case types::CAST:
+        case types::PTRADD:
+        case types::PTRDIFF:
+        case types::ADDRESS:
+        case types::LOAD:
+        case types::STORE:
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Limit the raw body as well as the simplified body. Parameter stack slots
+   can disappear in simplification. Calls and symbol references cannot enter
+   an import image, even if a later pass could fold them away. */
+static int export_inline_candidate(const types::Function *f)
+{
+    if (f->internal || f->operations > 32 || !inline_scalar_signature(f))
+        return 0;
+    for (unsigned i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (op->kind == types::CALL || op->kind == types::ICALL || op->kind == types::ADDRESS)
+            return 0;
+    }
+    return 1;
+}
+
+extern "C" void inline_export_image(const types::Module *m, const types::Target *target,
+                                     types::SourceModule *unit, const types::uint16_t *ids, unsigned count)
+{
+    types::Module *image = nullptr;
+    for (unsigned i = 0; i < count; ++i) {
+        const types::Function *f = m->functions[ids[i]];
+        if (!export_inline_candidate(f))
+            continue;
+        if (!image) {
+            image = abi::host_resize(nullptr, sizeof *image);
+            abi::memset(image, 0, sizeof *image);
+            abi::strcpy(image->target, m->target);
+            image->layout = m->layout;
+        }
+        types::Function *copy = abi::ir_append_function(image, f->loc);
+        *copy = *f;
+        copy->operand_pool = (types::OperandPool){0};
+        copy->def_capacity = f->definitions;
+        copy->block_capacity = 1;
+        copy->op_capacity = f->operations;
+        copy->def = abi::host_resize(nullptr, f->definitions * sizeof *f->def);
+        copy->block = abi::host_resize(nullptr, sizeof *f->block);
+        copy->op = abi::host_resize(nullptr, f->operations * sizeof *f->op);
+        if (f->definitions)
+            abi::memcpy(copy->def, f->def, f->definitions * sizeof *f->def);
+        *copy->block = *f->block;
+        abi::memcpy(copy->op, f->op, f->operations * sizeof *f->op);
+    }
+    if (!image)
+        return;
+    abi::ir_prepare(image, target, types::OPT_BASIC);
+    unsigned written = 0;
+    for (unsigned i = 0; i < image->count; ++i) {
+        types::Function *f = image->functions[i];
+        if (inline_candidate(f)) {
+            image->functions[i] = image->functions[written];
+            image->functions[written++] = f;
+        } else {
+            abi::ir_free_function(f);
+        }
+    }
+    image->count = written;
+    if (written)
+        unit->inline_data = abi::ir_text_image(image, &unit->inline_size);
+    abi::ir_free_module(image);
+    abi::host_resize(image, 0);
+}
+
+static unsigned inline_bucket(const types::Module *m, const types::uint16_t *units,
+                              const types::uint16_t *table, unsigned unit, const char *name)
+{
+    unsigned slot = hash_name(2166136261U ^ unit, name) & (INLINE_BUCKETS - 1), id;
+    while ((id = table[slot]) && ((units && units[id - 1] != unit) || abi::strcmp(m->functions[id - 1]->name, name)))
+        slot = (slot + 1) & (INLINE_BUCKETS - 1);
+    return slot;
+}
+
+typedef struct {
+    types::Module *bodies;
+    const types::SourceModule *providers[types::MAX_FUNCS];
+    types::uint16_t symbols[INLINE_BUCKETS];
+} ImportedInline;
+
+static int directly_imports(const types::SourceModule *unit, const types::SourceModule *provider)
+{
+    for (unsigned i = 0; i < unit->import_count; ++i)
+        if (unit->imports[i].module == provider)
+            return 1;
+    return 0;
+}
+
+static int inline_signature_matches(const types::Function *body, const types::Function *declaration)
+{
+    if (declaration->internal || declaration->no_return || declaration->return_layout.size ||
+        body->result != declaration->result || body->argc != declaration->argc)
+        return 0;
+    for (unsigned i = 0; i < body->argc; ++i)
+        if (body->def[i].type != declaration->def[i].type || declaration->def[i].byval.size ||
+            declaration->def[i].narrow != types::ARG_DEFAULT)
+            return 0;
+    return 1;
+}
+
+static void load_imported_inline(ImportedInline *imports, const types::Module *m,
+                                 const types::ModuleOwnership *owners, unsigned char *available)
+{
+    unsigned char active[types::MAX_INPUTS] = {0};
+    unsigned char needed[types::MAX_INPUTS] = {0};
+    for (unsigned i = 0; i < m->count; ++i)
+        if (!m->functions[i]->declared && owners->functions[i])
+            active[owners->functions[i] - 1] = 1;
+    for (unsigned u = 0; u < owners->module_count; ++u) {
+        if (!active[u])
+            continue;
+        const types::SourceModule *consumer = owners->modules[u];
+        for (unsigned i = 0; i < consumer->import_count; ++i) {
+            const types::SourceModule *provider = consumer->imports[i].module;
+            if (provider->inline_size) {
+                needed[provider->build_index] = 1;
+                available[u + 1] = 1;
+            }
+        }
+    }
+    for (unsigned u = 0; u < owners->module_count; ++u) {
+        if (!needed[u])
+            continue;
+        const types::SourceModule *provider = owners->modules[u];
+        if (!imports->bodies) {
+            imports->bodies = abi::host_resize(nullptr, sizeof *imports->bodies);
+            abi::memset(imports->bodies, 0, sizeof *imports->bodies);
+        }
+        types::Parser parser;
+        abi::parser_init(&parser, provider->path, (const char *)provider->inline_data);
+        unsigned first = imports->bodies->count;
+        abi::ir_parse(imports->bodies, &parser);
+        if (abi::strcmp(imports->bodies->target, m->target) || imports->bodies->layout != m->layout ||
+            imports->bodies->global_count || imports->bodies->relocation_count)
+            abi::fail(parser.loc, "invalid imported inline image", provider->name);
+        for (unsigned i = first; i < imports->bodies->count; ++i)
+            imports->providers[i] = provider;
+    }
+    if (imports->bodies) {
+        abi::ir_validate(imports->bodies);
+        for (unsigned i = 0; i < imports->bodies->count; ++i) {
+            const types::Function *body = imports->bodies->functions[i];
+            int id = abi::ir_function(m, body->name);
+            if (id < 0 || !export_inline_candidate(body) || !inline_candidate(body) ||
+                !inline_signature_matches(body, m->functions[id]))
+                abi::fail(body->loc, "invalid imported inline definition", body->name);
+            unsigned slot = inline_bucket(imports->bodies, nullptr, imports->symbols, 0, body->name);
+            imports->symbols[slot] = (types::uint16_t)(i + 1);
+        }
+    }
+}
+
+static void plan_inline_calls(InlinePlan *plan, const types::Module *m, const types::ModuleOwnership *owners,
+                              const types::uint16_t *table, const ImportedInline *imports, unsigned caller)
+{
+    const types::Function *f = m->functions[caller];
+    plan->operations = f->operations;
+    plan->definitions = f->definitions;
+    for (unsigned i = 0; i < f->operations && plan->calls < INLINE_CALL_LIMIT; ++i) {
+        const types::Operation *call = &f->op[i];
+        unsigned id, operations, definitions;
+        const types::Function *callee;
+        if (call->kind != types::CALL)
+            continue;
+        unsigned unit = owners->functions[caller];
+        id = table[inline_bucket(m, owners->functions, table, unit, call->name)];
+        if (id) {
+            callee = m->functions[id - 1];
+        } else if (imports->bodies) {
+            unsigned slot = inline_bucket(imports->bodies, nullptr, imports->symbols, 0, call->name);
+            unsigned found = imports->symbols[slot];
+            if (!found || !directly_imports(owners->modules[unit - 1], imports->providers[found - 1]))
+                continue;
+            id = types::MAX_FUNCS + found;
+            callee = imports->bodies->functions[found - 1];
+        } else {
+            continue;
+        }
+        /* Replace the call with the body and an identity for a scalar result. */
+        unsigned body = callee->block[0].end - callee->block[0].first - 1;
+        operations = plan->operations - 1 + body + (call->type != types::VOID);
+        definitions = plan->definitions + callee->definitions - callee->argc;
+        if (operations > f->operations + INLINE_GROWTH_LIMIT || operations > types::MAX_IR_OPS ||
+            definitions > types::MAX_VALUES)
+            continue;
+        plan->callee[i] = (types::uint16_t)id;
+        plan->operations = operations;
+        plan->definitions = definitions;
+        ++plan->calls;
+    }
+}
+
+static void inline_operand(types::Value *value, const types::Function *callee, const types::Operation *call,
+                           const Rewrite *out, const unsigned *renamed)
+{
+    if (value->name[0]) {
+        unsigned id = (unsigned)abi::ir_value(callee, value->name);
+        if (id < callee->argc)
+            *value = *abi::ir_argument(call, id);
+        else
+            abi::strcpy(value->name, out->definitions[renamed[id - callee->argc]].name);
+    }
+}
+
+static void write_inline_call(Rewrite *out, const types::Function *f, const types::Function *callee,
+                              unsigned b, unsigned index, unsigned *serial)
+{
+    const types::Operation *call = &f->op[index];
+    unsigned end = callee->block[0].end - 1, renamed[INLINE_BODY_LIMIT];
+    for (unsigned i = callee->block[0].first; i < end; ++i) {
+        types::OperationInputs inputs;
+        out->operation(callee, b, i);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        abi::ir_operation_inputs(&inputs, f, op);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            inline_operand(inputs.values[a], callee, call, out, renamed);
+        if (defines_value(op)) {
+            char *name = out->definitions[op->result].name;
+            do {
+                numbered_name(name, "ccx.inline.", (*serial)++);
+            } while (abi::ir_value(f, name) >= 0);
+            renamed[callee->op[i].result - callee->argc] = op->result;
+        }
+    }
+    if (call->type != types::VOID) {
+        out->operation(f, b, index);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        op->kind = call->type == types::PTR ? types::PTRADD : types::BINARY;
+        abi::strcpy(op->name, call->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
+        op->source_operation = 0;
+        op->heap_origin = 0;
+        op->argc = 0;
+        op->args[0] = callee->op[end].args[0];
+        inline_operand(&op->args[0], callee, call, out, renamed);
+        op->args[1] = (types::Value){op->loc, "", {0}};
+    }
+}
+
+static void apply_inline_plan(const types::Module *m, const types::Module *imports, types::Function *f,
+                              const InlinePlan *plan, int fast_memcpy)
+{
+    Rewrite out = {0};
+    unsigned serial = 0;
+    out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *block = &f->block[b];
+        unsigned i = block->first, end = block->end;
+        block->first = out.op_count;
+        out.parameters(f, block, b);
+        for (; i < end; ++i) {
+            unsigned id = plan->callee[i];
+            if (id > types::MAX_FUNCS)
+                write_inline_call(&out, f, imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial);
+            else if (id)
+                write_inline_call(&out, f, m->functions[id - 1], b, i, &serial);
+            else
+                out.operation(f, b, i);
+        }
+        block->end = out.op_count;
+    }
+    out.replace(f);
+}
+
+static int fits_binary_constant(const types::Target *target, const char *name, types::int64_t value)
+{
+    if (target->format == types::OBJECT_WASM)
+        return 1;
+    const types::Rule *rule = abi::target_rule(target, name);
+    types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], value};
+    return rule && abi::target_fits(target, rule, operands);
+}
+
+static int combine_constant_scaling(const types::Function *f, types::Operation *op, Binary binary,
+                                    const types::Target *target)
+{
+    if ((binary != BIN_MUL && binary != BIN_SHL) || !op->args[0].name[0] || op->args[1].name[0])
+        return 0;
+    int order = f->def[abi::ir_value(f, op->args[0].name)].order;
+    if (order < 0)
+        return 0;
+    const types::Operation *inner = &f->op[order];
+    if (inner->type != op->type || binary_operation(inner) != binary || inner->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t a = (types::uint64_t)inner->args[1].data.integer;
+    types::uint64_t b = (types::uint64_t)op->args[1].data.integer;
+    types::Value source = inner->args[0];
+    types::int64_t literal;
+    if (binary == BIN_MUL) {
+        literal = signed_value(a * b, width);
+    } else {
+        if (a >= width || b >= width)
+            return 0;
+        literal = (types::int64_t)(a + b);
+        if (literal >= (types::int64_t)width) {
+            /* Each original shift is in range, but their composition is zero. */
+            source = (types::Value){source.loc, "", {0}};
+            literal = 0;
+        }
+    }
+    if (target->format != types::OBJECT_WASM) {
+        char rule_name[types::NAME_SIZE + 4];
+        abi::strcpy(rule_name, op->name);
+        abi::strcat(rule_name, ".reg");
+        if (!abi::target_rule(target, rule_name)) {
+            abi::strcpy(rule_name + abi::strlen(op->name), ".imm");
+            if (!fits_binary_constant(target, rule_name, literal))
+                return 0;
+        }
+    }
+    op->args[0] = source;
+    op->args[1].data.integer = literal;
+    return 1;
+}
+
+static int reduce_power_of_two_multiply(types::Operation *op, const types::Target *target)
+{
+    if (!op->args[0].name[0] || op->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t factor = (types::uint64_t)op->args[1].data.integer & bit_mask(width);
+    if (factor < 2 || (factor & (factor - 1)))
+        return 0;
+    unsigned shift = 0;
+    while (factor > 1) {
+        ++shift;
+        factor >>= 1;
+    }
+    const char *rule = op->type == types::I32 ? "shl.i32.imm" : "shl.i64.imm";
+    if (!fits_binary_constant(target, rule, (types::int64_t)shift))
+        return 0;
+    abi::strcpy(op->name, op->type == types::I32 ? "shl.i32" : "shl.i64");
+    op->args[1].data.integer = shift;
+    return 1;
+}
+
+static unsigned normalize_integer_constants(types::Function *f, PassState *state)
+{
+    int changed = 0;
+    const Reachability *reachable = analyze_reachability(&state->flow, f);
+    /* Visit dominating definitions first, even if their blocks are printed later. */
+    for (unsigned order = 0; order < reachable->count; ++order) {
+        const types::Block *block = &f->block[reachable->sequence[order]];
+        for (unsigned i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            if (op->kind != types::BINARY && op->kind != types::COMPARE)
+                continue;
+            Binary binary = binary_operation(op);
+            int ordered = op->kind == types::COMPARE && op->name[2] == '.';
+            if (!op->args[0].name[0] && op->args[1].name[0] && (ordered || commutative_expression(op, binary))) {
+                types::Value first = op->args[0];
+                op->args[0] = op->args[1];
+                op->args[1] = first;
+                if (ordered)
+                    op->name[0] = op->name[0] == 'l' ? 'g' : 'l';
+                changed = 1;
+            } else if (binary == BIN_SUB && op->args[0].name[0] && !op->args[1].name[0]) {
+                unsigned width = op->type == types::I32 ? 32 : 64;
+                types::int64_t negative = signed_value(0 - (types::uint64_t)op->args[1].data.integer, width);
+                const char *add_immediate = op->type == types::I32 ? "add.wrap.i32.imm" : "add.wrap.i64.imm";
+                if (fits_binary_constant(state->target, add_immediate, negative)) {
+                    abi::strcpy(op->name, op->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
+                    op->args[1].data.integer = negative;
+                    changed = 1;
+                }
+            }
+            changed |= combine_constant_scaling(f, op, binary, state->target);
+            if (binary == BIN_MUL && reduce_power_of_two_multiply(op, state->target)) {
+                changed = 1;
+                combine_constant_scaling(f, op, BIN_SHL, state->target);
+            }
+        }
+    }
+    return changed ? clean_changed_values(f, state, CLEAN_FORWARDERS) : PRESERVE_CONTROL_FLOW;
+}
+
+/* Return the analyses still valid at exit. Changes followed by another
+   analysis query must invalidate the affected results within the pass. */
+typedef unsigned (*FunctionPassRun)(types::Function *, PassState *);
+
+typedef struct {
+    const char *name;
+    FunctionPassRun run;
+} FunctionPass;
+
+static const FunctionPass basic_passes[] = {
+    {"promote_locals", promote_locals},
+    {"propagate_values", propagate_values},
+    {"simplify_branches", simplify_branches},
+    {"simplify_control_flow", simplify_control_flow},
+    {"fold_guarded_branches", fold_guarded_branches},
+    {"optimize_loop_regions", optimize_loop_regions},
+    {"merge_linear_blocks", merge_linear_blocks},
+    {"normalize_integer_constants", normalize_integer_constants}
+};
+
+static const FunctionPass wasm_local_passes[] = {
+    {"promote_locals", promote_locals},
+    {"eliminate_dead_code", eliminate_dead_code}
+};
+
+typedef struct {
+    const FunctionPass *passes;
+    unsigned count;
+    const types::ModuleOwnership *owners;
+    const types::IRProfile *profile;
+} Pipeline;
+
+static void run_function_passes(unsigned index, PassState *state, const Pipeline *pipeline,
+                                types::uint64_t *timings)
+{
+    types::Function *f = state->module->functions[index];
+    state->function_index = index;
+    preserve_analyses(&state->flow, 0);
+    abi::memset(state->removed, 0, sizeof state->removed);
+    for (unsigned i = 0; i < pipeline->count; ++i) {
+        types::uint64_t begin = timings ? abi::host_monotonic_ns() : 0;
+        preserve_analyses(&state->flow, pipeline->passes[i].run(f, state));
+        if (timings)
+            timings[i] += abi::host_monotonic_ns() - begin;
+    }
+}
+
+static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, types::uint64_t *timings)
+{
+    types::Module *m = state->module;
+    const types::ModuleOwnership *owners = pipeline->owners;
+    types::uint16_t table[INLINE_BUCKETS] = {0};
+    unsigned char available[types::MAX_INPUTS + 1] = {0};
+    unsigned changed = 0;
+    ImportedInline imports = {0};
+    if (owners->module_count > 1)
+        load_imported_inline(&imports, m, owners, available);
+    /* Eligibility is fixed for this pass, so expanding a caller cannot make it
+       a new source of inline bodies. Eligible bodies contain no calls. */
+    for (unsigned i = 0; i < m->count; ++i) {
+        unsigned unit = owners->functions[i];
+        const types::Function *f = m->functions[i];
+        if (unit && f->internal && inline_candidate(f)) {
+            table[inline_bucket(m, owners->functions, table, unit, f->name)] = (types::uint16_t)(i + 1);
+            available[unit] = 1;
+        }
+    }
+    for (unsigned i = 0; i < m->count; ++i) {
+        types::Function *f = m->functions[i];
+        if (!f->declared && available[owners->functions[i]]) {
+            InlinePlan plan = {0};
+            plan_inline_calls(&plan, m, owners, table, &imports, i);
+            if (plan.calls) {
+                apply_inline_plan(m, imports.bodies, f, &plan, state->fast_memcpy);
+                run_function_passes(i, state, pipeline, timings);
+                ++changed;
+            }
+        }
+    }
+    if (imports.bodies) {
+        abi::ir_free_module(imports.bodies);
+        abi::host_resize(imports.bodies, 0);
+    }
+    return changed;
+}
+
+static void record_function_passes(const Pipeline *pipeline, const types::uint64_t *timings,
+                                   const char *scope, unsigned runs)
+{
+    const types::IRProfile *profile = pipeline->profile;
+    if (runs)
+        for (unsigned i = 0; i < pipeline->count; ++i)
+            profile->record(profile->state, scope, pipeline->passes[i].name, runs, timings[i]);
+}
+
+static void record_loop_phases(const types::IRProfile *profile, const LoopProfile *loops, const char *scope)
+{
+    static const char *const names[LOOP_PHASES] = {
+        "normalize", "unroll", "hoist_heap_views", "reduce_addresses", "version_bounds", "cleanup"
+    };
+    for (unsigned i = 0; i < LOOP_PHASES; ++i)
+        if (loops->samples[i].runs)
+            profile->record(profile->state, scope, names[i], loops->samples[i].runs, loops->samples[i].elapsed);
+}
+
+static void run_passes(types::Module *module, const types::Target *target, void *context)
+{
+    const Pipeline *pipeline = (const Pipeline *)context;
+    const types::IRProfile *profile = pipeline->profile;
+    types::uint64_t samples[sizeof basic_passes / sizeof basic_passes[0]];
+    types::uint64_t *timings = profile ? samples : nullptr;
     PassState state;
-    unsigned f, pass;
+    LoopProfile loops = {0};
+    unsigned functions = 0;
+    static_assert(sizeof wasm_local_passes <= sizeof basic_passes);
+    if (timings)
+        abi::memset(timings, 0, sizeof samples);
     state.fast_memcpy = abi::host_has_fast_memcpy();
+    state.split_aggregates = module->optimization == types::OPT_BASIC;
     state.pointer_width = abi::target_pointer_size(target);
-    for (f = 0; f < module->count; ++f) {
-        types::Function *function = &module->functions[f];
+    /* Runtime probes are observable in coverage builds. Custom targets may
+       also omit a rule needed to express the inlined checked address. */
+    state.heap_views = state.pointer_width == 8 && !module->coverage_storage &&
+                       abi::target_rule(target, "cmp.lt.u") && abi::target_rule(target, "trap") &&
+                       abi::target_rule(target, "mul.wrap.i64.reg") && abi::target_rule(target, "add.wrap.i64.reg");
+    state.target = target;
+    state.module = module;
+    state.loop_profile = profile ? &loops : nullptr;
+    loops.phase = LOOP_PHASES;
+    abi::memset(state.bound_versions, 0, sizeof state.bound_versions);
+    state.flow.generation = 0;
+    abi::memset(state.flow.versions, 0, sizeof state.flow.versions);
+    abi::memset(state.flow.counts, 0, sizeof state.flow.counts);
+    for (unsigned f = 0; f < module->count; ++f) {
+        types::Function *function = module->functions[f];
         if (function->declared)
             continue;
         if (target->format != types::OBJECT_WASM)
             check_target_operations(target, function);
-        abi::memset(state.removed, 0, sizeof state.removed);
-        for (pass = 0; pass < count; ++pass)
-            passes[pass](function, &state);
+        run_function_passes(f, &state, pipeline, timings);
+        ++functions;
+    }
+    if (timings) {
+        record_function_passes(pipeline, timings, "function", functions);
+        record_loop_phases(profile, &loops, "loop");
+    }
+    if (pipeline->owners) {
+        types::uint64_t begin = 0;
+        if (timings) {
+            abi::memset(timings, 0, sizeof samples);
+            abi::memset(loops.samples, 0, sizeof loops.samples);
+            begin = abi::host_monotonic_ns();
+        }
+        unsigned changed = inline_module_calls(&state, pipeline, timings);
+        if (timings) {
+            types::uint64_t elapsed = abi::host_monotonic_ns() - begin;
+            for (unsigned i = 0; i < pipeline->count; ++i)
+                elapsed -= timings[i];
+            profile->record(profile->state, "module", "inline_module_calls", 1, elapsed);
+            record_function_passes(pipeline, timings, "after-inline", changed);
+            record_loop_phases(profile, &loops, "after-inline-loop");
+        }
+    }
+    if (profile && profile->analysis) {
+        static const char *const names[ANALYSIS_COUNT] = {"reachability", "loop_graph", "loop_order", "dominance"};
+        for (unsigned i = 0; i < ANALYSIS_COUNT; ++i) {
+            const AnalysisCounts *count = &state.flow.counts[i];
+            if (count->hits || count->rebuilds)
+                profile->analysis(profile->state, names[i], count->hits, count->rebuilds);
+        }
     }
 }
 
-static void optimize_basic(types::Module *module, const types::Target *target, void *context)
+extern "C" void ir_prepare_source_profiled(types::Module *module, const types::Target *target,
+                 types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile)
 {
-    static const Pass passes[] = {promote_locals, propagate_constants, simplify_branches, eliminate_dead_code};
-    (void)context;
-    run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
+    int wasm_lowering = target->format == types::OBJECT_WASM && strategy == types::OPT_NONE;
+    Pipeline pipeline = {basic_passes, sizeof basic_passes / sizeof basic_passes[0], owners, profile};
+    types::IRPass pass = {"optimize", run_passes, &pipeline};
+    module->optimization = strategy;
+    if (wasm_lowering) {
+        pipeline = (Pipeline){wasm_local_passes, sizeof wasm_local_passes / sizeof wasm_local_passes[0], nullptr, profile};
+        pass.name = "wasm locals";
+    }
+    abi::ir_process_profiled(module, target, &pass, wasm_lowering || strategy == types::OPT_BASIC, profile);
 }
 
-static void lower_wasm_locals(types::Module *module, const types::Target *target, void *context)
+extern "C" void ir_prepare_source(types::Module *module, const types::Target *target, types::Optimization strategy,
+                                    const types::ModuleOwnership *owners)
 {
-    static const Pass passes[] = {promote_locals, eliminate_dead_code};
-    (void)context;
-    run_passes(module, target, passes, sizeof passes / sizeof passes[0]);
+    ir_prepare_source_profiled(module, target, strategy, owners, nullptr);
 }
 
 extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
 {
-    static const types::IRPass basic[] = {{"optimize", optimize_basic, nullptr}};
-    static const types::IRPass wasm_locals[] = {{"wasm locals", lower_wasm_locals, nullptr}};
-    if (target->format == types::OBJECT_WASM && strategy == types::OPT_NONE)
-        abi::ir_process(module, target, wasm_locals, 1);
-    else
-        abi::ir_process(module, target, basic, strategy == types::OPT_BASIC);
+    ir_prepare_source(module, target, strategy, nullptr);
 }

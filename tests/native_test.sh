@@ -282,6 +282,24 @@ expect_rows() {
 # The full scope also runs the mutation-score suites; the baseline scope keeps the mutation smoke
 # tests above and the test-runner checks below.
 if [ "$native_scope" = full ]; then
+    case "$target" in
+        *-macos-*) bootstrap_manifest=bootstrap-macos.ccx ;;
+        *) bootstrap_manifest=bootstrap.ccx ;;
+    esac
+    "$ccx" build "$bootstrap_manifest" --target-file="$target" -O1 \
+        --stats="$work/bootstrap.stats" -o "$work/bootstrap"
+    awk '
+        $1 == "capacity" { spare[$2] = $4 - $3 }
+        END {
+            count = split("records enums types prototypes functions globals", names)
+            for (i = 1; i <= count; ++i)
+                if (!(names[i] in spare) || spare[names[i]] < 32) {
+                    printf "bootstrap capacity %s has %d spare slots; need 32\n", \
+                        names[i], spare[names[i]] > "/dev/stderr"
+                    exit 1
+                }
+        }
+    ' "$work/bootstrap.stats"
     . tests/native_mutation.sh
 fi
 

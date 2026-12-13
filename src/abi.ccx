@@ -43,20 +43,56 @@ export extern "C" types::Operation *ir_append(types::Function *f, source::Locati
 export extern "C" types::Block *ir_append_block(types::Function *f, source::Location loc);
 export extern "C" int ir_block(const types::Function *f, const char *name);
 export extern "C" int ir_block_reachable(const types::Function *f, unsigned index);
+export extern "C" int ir_edge_block(const types::Function *f, const types::Edge *edge);
+export extern "C" void ir_resize_edge(types::OperandPool *pool, types::Edge *edge, unsigned count);
+export extern "C" void ir_copy_edge(types::OperandPool *pool, types::Edge *out, const types::Edge *source);
+export extern "C" void ir_rewind_operands(types::OperandPool *pool, types::OperandPool mark);
+export extern "C" void ir_init_call_operands(types::OperandPool *pool, types::Operation *op, unsigned count);
+export extern "C" void ir_copy_operands(types::OperandPool *pool, types::Operation *copy);
+export extern "C" void ir_set_edge(const types::Function *f, types::Edge *edge, unsigned block);
+/* Read a complete CFG with valid destinations. RESOLVED uses validated edge indices. */
+export extern "C" void ir_graph(types::IRGraph *graph, const types::Function *f, int resolved);
+export extern "C" void ir_analyze_dominance(types::IRDominance *dom, const types::IRGraph *graph);
+export extern "C" int ir_dominates(const types::IRDominance *dom, unsigned ancestor, unsigned block);
 export extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const char *object,
                        unsigned offset, const char *symbol, types::int64_t addend);
 export extern "C" unsigned ir_define(types::Function *f, source::Location loc, const char *id, types::Type type, int block, int order);
+/* The caller supplies a name that it has made unique within this function. */
+export extern "C" unsigned ir_define_fresh(types::Function *f, source::Location loc, const char *id,
+                                           types::Type type, int block, int order);
 export extern "C" int ir_fold_operation(const types::Operation *op, types::int64_t *answer);
 export extern "C" void ir_free_function(types::Function *f);
+export extern "C" void ir_reserve_functions(types::Module *m, unsigned count, source::Location loc);
+export extern "C" types::Function *ir_append_function(types::Module *m, source::Location loc);
+export extern "C" void ir_free_function_table(types::Module *m);
 export extern "C" void ir_free_module(types::Module *m);
 export extern "C" int ir_function(const types::Module *m, const char *name);
+/* Build a fresh index. Release entries with host_resize. */
+export extern "C" void ir_index_symbols(types::IRSymbolIndex *index, const types::Module *m);
+/* Index appended symbols. Keep the indexed prefixes intact while entries are retained. */
+export extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *index);
+/* Entries last until the index is extended or released. IDs are one-based, with zero for a miss. */
+export extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *index, const char *name);
 export extern "C" int ir_global(const types::Module *m, const char *name);
+/* Operand indices beyond the inline prefix are valid only for calls. */
+export extern "C" const types::Value *ir_argument(const types::Operation *op, unsigned index);
+export extern "C" types::Value *ir_argument_ref(types::Operation *op, unsigned index);
+export extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f,
+                                            types::Operation *op);
 export extern "C" void ir_parse(types::Module *m, types::Parser *p);
 export extern "C" void ir_reserve_definitions(types::Function *f, unsigned count, source::Location loc);
-export extern "C" void ir_validate(const types::Module *m);
+export extern "C" void ir_validate(types::Module *m);
 export extern "C" void ir_process(types::Module *m, const types::Target *target,
                     const types::IRPass *passes, unsigned count);
+export extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
+                   const types::IRPass *passes, unsigned count, const types::IRProfile *profile);
 export extern "C" void ir_prepare(types::Module *m, const types::Target *target, types::Optimization strategy);
+export extern "C" void ir_prepare_source(types::Module *m, const types::Target *target, types::Optimization strategy,
+                                          const types::ModuleOwnership *owners);
+export extern "C" void ir_prepare_source_profiled(types::Module *m, const types::Target *target,
+                 types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile);
+export extern "C" void inline_export_image(const types::Module *m, const types::Target *target,
+                                             types::SourceModule *unit, const types::uint16_t *ids, unsigned count);
 export extern "C" int ir_value(const types::Function *f, const char *name);
 export extern "C" int memcmp(const void *a, const void *b, types::size_t size);
 export extern "C" void *memset(void *dst, int byte, types::size_t size);
@@ -76,7 +112,9 @@ export extern "C" unsigned target_layout(const types::Target *t);
 export extern "C" unsigned target_pointer_size(const types::Target *t);
 export extern "C" const char *target_libsystem_name(void);
 export extern "C" const char *target_module_constant(const types::Target *target, types::ModuleKind kind, unsigned index, int *value);
+/* Initialize a target to zero before first use. Replacing or resetting it releases its tables. */
 export extern "C" void target_parse(types::Target *t, types::Parser *p);
+export extern "C" void target_reset(types::Target *t);
 export extern "C" void target_parse_imports(types::Target *t, types::Parser *p);
 export extern "C" void target_read_imports(types::Target *t, const char *path);
 export extern "C" const types::Rule *target_rule(const types::Target *t, const char *name);
@@ -169,7 +207,7 @@ export extern "C" unsigned c_literal_byte(const unsigned char **input, const uns
 export extern "C" types::uint64_t c_number(types::Parser *p, unsigned long_size, int *is_unsigned, int *is_long);
 export extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
                      const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
-                     int host_c, types::Coverage *coverage, types::TestSuite *tests);
+                     int host_c, types::Coverage *coverage, types::TestSuite *tests, types::FrontendUsage *usage);
 export extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target);
 export extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
                      types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path);
@@ -185,7 +223,8 @@ export extern "C" int unreachable_keyword(const char *token);
 export extern "C" void module_identifier(types::Parser *p, char out[types::NAME_SIZE]);
 export extern "C" void module_parse_single(const char *path, char *text, const types::Target *target,
                                            types::Module *module, types::Coverage *coverage,
-                                           const types::WasmExport *exports, unsigned export_count);
+                                           const types::WasmExport *exports, unsigned export_count,
+                                           types::ModuleOwnership *owners);
 export extern "C" void wasm_output_check(const types::Target *target, const char *format, unsigned exports,
                                          int module_input, source::Location loc);
 export extern "C" char *host_read(const char *path);
@@ -205,5 +244,6 @@ export extern "C" void digest_update(types::Digest *d, const void *data, types::
 export extern "C" void digest_finish(types::Digest *d, unsigned char output[types::DIGEST_SIZE]);
 
 export extern "C" void ir_write(const char *path, const types::Module *m);
+export extern "C" unsigned char *ir_text_image(const types::Module *m, types::size_t *size);
 export extern "C" void ir_write_host_c(const types::Module *m, const types::Target *target, const char *path);
 export extern "C" unsigned char *wasm_object_image(const types::Module *m, types::size_t *size);

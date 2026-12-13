@@ -1,0 +1,23 @@
+module ccx.target;
+
+#test
+#mutate[validate_rules, comparison]
+void validates_only_populated_rules(void)
+{
+    const char *path = "targets/riscv64-linux-lp64.target";
+    char *text = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+
+    abi::parser_init(&parser, path, text);
+    abi::target_parse(&target, &parser);
+    assert(target.rules.count < target.rules.capacity);
+
+    types::Rule *spare = &target.rules.entries[target.rules.count];
+    abi::memset(spare, 0, sizeof *spare);
+    abi::strcpy(spare->name, "spare.reg");
+    validate_rules(&target, parser.loc);
+
+    abi::target_reset(&target);
+    abi::host_resize(text, 0);
+}

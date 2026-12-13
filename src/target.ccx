@@ -4,6 +4,9 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
+/* Optional lowering rules use one-based 16-bit indices. */
+enum { MAX_TARGET_RULES = 65535 };
+
 static types::uint64_t mask(unsigned width)
 {
     return width == 64 ? 18446744073709551615UL : (1UL << width) - 1;
@@ -19,9 +22,9 @@ static int fits(types::Constraint c, types::int64_t value)
 extern "C" const types::Rule *target_rule(const types::Target *t, const char *rule)
 {
     unsigned i;
-    for (i = 0; i < t->rule_count; ++i) {
-        if (!abi::strcmp(t->rules[i].name, rule))
-            return &t->rules[i];
+    for (i = 0; i < t->rules.count; ++i) {
+        if (!abi::strcmp(t->rules.entries[i].name, rule))
+            return &t->rules.entries[i];
     }
     return nullptr;
 }
@@ -29,11 +32,11 @@ extern "C" const types::Rule *target_rule(const types::Target *t, const char *ru
 static unsigned instruction_id(const types::Target *t, const char *insn)
 {
     unsigned i;
-    for (i = 0; i < t->instruction_count; ++i) {
-        if (!abi::strcmp(t->instructions[i].name, insn))
+    for (i = 0; i < t->instructions.count; ++i) {
+        if (!abi::strcmp(t->instructions.entries[i].name, insn))
             return i;
     }
-    return t->instruction_count;
+    return t->instructions.count;
 }
 
 static void parse_instruction(types::Target *t, types::Parser *p)
@@ -43,11 +46,18 @@ static void parse_instruction(types::Target *t, types::Parser *p)
     types::uint64_t used = 0;
     types::uint32_t source[types::MAX_OPERANDS] = {0};
     unsigned i;
-    if (t->instruction_count == types::MAX_INSNS)
-        abi::fail(loc, "too many target instructions", nullptr);
-    insn = &t->instructions[t->instruction_count];
+    if (t->instructions.count == t->instructions.capacity) {
+        types::size_t capacity = t->instructions.capacity ? (types::size_t)t->instructions.capacity * 2 : 64;
+        if (capacity < t->instructions.capacity || capacity > (types::size_t)-1 / sizeof *insn ||
+            capacity > (unsigned)-1)
+            abi::fail(loc, "too many target instructions", nullptr);
+        t->instructions.entries = abi::host_resize(t->instructions.entries, capacity * sizeof *insn);
+        t->instructions.capacity = (unsigned)capacity;
+    }
+    insn = &t->instructions.entries[t->instructions.count];
+    abi::memset(insn, 0, sizeof *insn);
     abi::name(p, insn->name);
-    if (instruction_id(t, insn->name) != t->instruction_count)
+    if (instruction_id(t, insn->name) != t->instructions.count)
         abi::fail(loc, "duplicate target instruction", insn->name);
     insn->word = abi::unsigned_number(p);
     insn->bytes = abi::take(p, "size") ? abi::bounded(p, 8) : 4;
@@ -100,7 +110,7 @@ static void parse_instruction(types::Target *t, types::Parser *p)
         if ((source[i] | mask(c.align)) != mask(c.width))
             abi::fail(loc, "instruction operand bits are missing", insn->name);
     }
-    t->instruction_count++;
+    t->instructions.count++;
 }
 
 static void parse_rule_step(const types::Target *t, types::Parser *p, types::Rule *rule)
@@ -115,9 +125,9 @@ static void parse_rule_step(const types::Target *t, types::Parser *p, types::Rul
     step = &rule->steps[rule->count++];
     abi::name(p, insn_name);
     step->instruction = instruction_id(t, insn_name);
-    if (step->instruction == t->instruction_count)
+    if (step->instruction == t->instructions.count)
         abi::fail(loc, "unknown target instruction", insn_name);
-    insn = &t->instructions[step->instruction];
+    insn = &t->instructions.entries[step->instruction];
     abi::expect(p, "(");
     for (i = 0; i < insn->argc; ++i) {
         if (i)
@@ -139,9 +149,17 @@ static void parse_rule(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
     types::Rule *rule;
-    if (t->rule_count == types::MAX_RULES)
-        abi::fail(loc, "too many target rules", nullptr);
-    rule = &t->rules[t->rule_count];
+    if (t->rules.count == t->rules.capacity) {
+        if (t->rules.capacity == MAX_TARGET_RULES)
+            abi::fail(loc, "too many target rules", nullptr);
+        unsigned capacity = t->rules.capacity ? t->rules.capacity * 2 : 64;
+        if (capacity > MAX_TARGET_RULES)
+            capacity = MAX_TARGET_RULES;
+        t->rules.entries = abi::host_resize(t->rules.entries, capacity * sizeof *rule);
+        t->rules.capacity = capacity;
+    }
+    rule = &t->rules.entries[t->rules.count];
+    abi::memset(rule, 0, sizeof *rule);
     abi::name(p, rule->name);
     if (abi::target_rule(t, rule->name))
         abi::fail(loc, "duplicate target rule", rule->name);
@@ -153,7 +171,7 @@ static void parse_rule(types::Target *t, types::Parser *p)
     } else {
         parse_rule_step(t, p, rule);
     }
-    t->rule_count++;
+    t->rules.count++;
 }
 
 static unsigned rule_inputs(const types::Target *t, const types::Rule *rule)
@@ -161,11 +179,287 @@ static unsigned rule_inputs(const types::Target *t, const types::Rule *rule)
     unsigned i, j, slots = 0;
     for (i = 0; i < rule->count; ++i) {
         const types::RuleStep *step = &rule->steps[i];
-        for (j = 0; j < t->instructions[step->instruction].argc; ++j)
+        for (j = 0; j < t->instructions.entries[step->instruction].argc; ++j)
             if (step->dynamic & (1u << j))
                 slots |= 1u << step->bindings[j];
     }
     return slots;
+}
+
+enum { VECTOR_SUM_INTERLEAVED_RULES = 5 };
+
+/* The optional rules describe one or two four-element chunks and use
+   call-clobbered vector registers. */
+static void parse_vector_sum(types::Target *t, types::Parser *p)
+{
+    static const struct {
+        const char *key;
+        unsigned inputs;
+        int one_instruction;
+    } expected[] = {
+        {"sum.groups", 2, 0}, {"sum.high", 2, 0}, {"sum.check_end", 2, 0},
+        {"sum.overflow", 1, 1}, {"sum.more", 2, 1}, {"sum.zero", 0, 0},
+        {"sum.chunk", 1, 0}, {"sum.result", 1, 0}, {"sum.decrement", 1, 0},
+        {"sum.copy", 2, 0}, {"sum.add", 3, 0}, {"sum.tail_count", 2, 0},
+        {"sum.tail_load", 2, 0}, {"sum.none", 2, 1}, {"sum.return", 0, 0},
+        {"sum.seed", 2, 0}, {"sum.seed.shift", 1, 0}, {"sum.seed.more", 2, 0},
+        {"sum.pad", 0, 1},
+        {"sum.pair.groups", 2, 0}, {"sum.pair.zero", 0, 0}, {"sum.pair.chunk", 1, 0},
+        {"sum.pair.fold", 0, 0}, {"sum.pair.tail", 2, 0},
+    };
+    source::Location loc = p->loc;
+    if (t->text_align != 4)
+        abi::fail(loc, "vector sum requires four-byte instruction alignment", t->name);
+    if (!t->unaligned_memory || t->branch_flags || t->save_scratch)
+        abi::fail(loc, "vector sum requires unaligned loads and register branches", t->name);
+    for (unsigned i = 0; i < 3; ++i)
+        if (t->scratch[i] < 9 || t->scratch[i] > 17)
+            abi::fail(loc, "vector sum requires call-clobbered scratch registers", t->name);
+
+    unsigned alignment = t->text_align;
+    if (abi::take(p, "align")) {
+        alignment = abi::bounded(p, 256);
+        if (alignment < t->text_align || (alignment & (alignment - 1)))
+            abi::fail(loc, "invalid vector sum prefix alignment", t->name);
+    }
+    int interleave = abi::take(p, "interleave");
+    unsigned first = t->rules.count;
+    abi::expect(p, "{");
+    while (abi::take(p, "insn"))
+        parse_instruction(t, p);
+    while (abi::take(p, "rule"))
+        parse_rule(t, p);
+    abi::expect(p, "}");
+    unsigned count = sizeof expected / sizeof expected[0];
+    if (!interleave)
+        count -= VECTOR_SUM_INTERLEAVED_RULES;
+    if (t->rules.count != first + count)
+        abi::fail(loc, "vector sum requires exactly its own rules", t->name);
+    for (unsigned i = 0; i < count; ++i) {
+        const types::Rule *rule = abi::target_rule(t, expected[i].key);
+        if (!rule || rule < &t->rules.entries[first] || rule_inputs(t, rule) != (1U << expected[i].inputs) - 1 ||
+            (expected[i].one_instruction && (rule->count != 1 || abi::target_bytes(t, rule) != 4)))
+            abi::fail(loc, "invalid vector sum rule", expected[i].key);
+    }
+
+    t->optimization.vector_sum_alignment = alignment;
+    t->optimization.vector_sum_interleave = (unsigned)interleave;
+}
+
+static void parse_compare_branch(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::BRANCH_CONDITIONS] = {
+        "branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"
+    };
+    source::Location loc = p->loc;
+    unsigned first = t->rules.count;
+    if (!t->normalize_i32 || t->text_align != 4)
+        abi::fail(loc, "compare branches require normalized i32 and four-byte alignment", t->name);
+    abi::expect(p, "{");
+    while (abi::take(p, "insn"))
+        parse_instruction(t, p);
+    while (abi::take(p, "rule"))
+        parse_rule(t, p);
+    abi::expect(p, "}");
+    if (t->rules.count != first + 1 + types::BRANCH_CONDITIONS)
+        abi::fail(loc, "compare branches require exactly their own rules", t->name);
+    const types::Rule *compare = abi::target_rule(t, "compare.flags");
+    types::int64_t operands[types::MAX_OPERANDS] = {t->scratch[0], t->scratch[1]};
+    if (!compare || compare < &t->rules.entries[first] || compare->count != 1 || rule_inputs(t, compare) != 3 ||
+        abi::target_bytes(t, compare) != 4 || !abi::target_fits(t, compare, operands))
+        abi::fail(loc, "invalid flag-setting compare rule", t->name);
+    t->optimization.compare_flags = (types::uint16_t)(compare - t->rules.entries + 1);
+    for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
+        const types::Rule *branch = abi::target_rule(t, names[i]);
+        types::int64_t backward[types::MAX_OPERANDS] = {-1048576}, forward[types::MAX_OPERANDS] = {1048572};
+        if (!branch || branch < &t->rules.entries[first] || branch->count != 1 || rule_inputs(t, branch) != 1 ||
+            abi::target_bytes(t, branch) != 4 || !abi::target_fits(t, branch, backward) ||
+            !abi::target_fits(t, branch, forward))
+            abi::fail(loc, "invalid flag-based conditional branch rule", names[i]);
+        t->optimization.compare_branch[i] = (types::uint16_t)(branch - t->rules.entries + 1);
+    }
+}
+
+static unsigned parse_optimization_rules(types::Target *t, types::Parser *p)
+{
+    unsigned first = t->rules.count;
+    abi::expect(p, "{");
+    while (abi::take(p, "insn"))
+        parse_instruction(t, p);
+    while (abi::take(p, "rule"))
+        parse_rule(t, p);
+    abi::expect(p, "}");
+    return first;
+}
+
+static int single_word_rule(const types::Target *t, const types::Rule *rule, unsigned first,
+                            unsigned inputs, const types::int64_t *upper)
+{
+    return rule && rule >= &t->rules.entries[first] && rule->count == 1 && rule_inputs(t, rule) == inputs &&
+           abi::target_bytes(t, rule) == 4 && abi::target_fits(t, rule, upper);
+}
+
+static void parse_move_wide(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::MOVE_WIDE_RULES] = {
+        "const.wide.zero", "const.wide.ones", "const.wide.insert"
+    };
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + types::MOVE_WIDE_RULES)
+        abi::fail(loc, "wide immediates require exactly their own rules", t->name);
+    /* Odd upper endpoints establish the ranges and exclude alignment constraints. */
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 65535, 3};
+    for (unsigned i = 0; i < types::MOVE_WIDE_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 7, upper))
+            abi::fail(loc, "invalid wide immediate rule", names[i]);
+        t->optimization.move_wide[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
+static void parse_multiply_add(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + 2)
+        abi::fail(loc, "integer multiply-add requires exactly its own rules", t->name);
+    const types::Rule *word = abi::target_rule(t, "madd.i32");
+    const types::Rule *long_word = abi::target_rule(t, "madd.i64");
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, 31};
+    if (!single_word_rule(t, word, first, 15, upper))
+        abi::fail(loc, "invalid integer multiply-add rule", "madd.i32");
+    if (!single_word_rule(t, long_word, first, 15, upper))
+        abi::fail(loc, "invalid integer multiply-add rule", "madd.i64");
+    t->optimization.multiply_add_i32 = (types::uint16_t)(word - t->rules.entries + 1);
+    t->optimization.multiply_add_i64 = (types::uint16_t)(long_word - t->rules.entries + 1);
+}
+
+static void parse_shifted_logical(types::Target *t, types::Parser *p)
+{
+    static const char *const names[2 * types::SHIFT_LOGICAL_OPS] = {
+        "and.shifted.i32", "or.shifted.i32", "xor.shifted.i32",
+        "and.shifted.i64", "or.shifted.i64", "xor.shifted.i64"
+    };
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + 2 * types::SHIFT_LOGICAL_OPS)
+        abi::fail(loc, "shifted logical operations require exactly their own rules", t->name);
+    for (unsigned i = 0; i < 2 * types::SHIFT_LOGICAL_OPS; ++i) {
+        /* LSL, LSR and ASR each encode a full range of amounts. */
+        types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, i < types::SHIFT_LOGICAL_OPS ? 95 : 191};
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 15, upper))
+            abi::fail(loc, "invalid shifted logical rule", names[i]);
+        t->optimization.shifted_logical[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
+static void parse_stack_adjustment(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::STACK_ADJUST_RULES] = {
+        "adjust.down", "adjust.up.shifted", "adjust.down.shifted"
+    };
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + types::STACK_ADJUST_RULES)
+        abi::fail(loc, "stack adjustment requires exactly its own rules", t->name);
+    for (unsigned i = 0; i < types::STACK_ADJUST_RULES; ++i) {
+        types::int64_t upper[types::MAX_OPERANDS] = {i == types::STACK_SUBTRACT ? 4095 : 4095L << 12};
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 1, upper))
+            abi::fail(loc, "invalid immediate stack adjustment rule", names[i]);
+        t->optimization.stack_adjust[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
+static void parse_stack_pair(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 504, 1};
+    const types::Rule *rule = abi::target_rule(t, "stack.pair");
+    if (t->rules.count != first + 1 || !single_word_rule(t, rule, first, 15, upper))
+        abi::fail(loc, "invalid stack register pair rule", t->name);
+    t->optimization.stack_pair = (types::uint16_t)(rule - t->rules.entries + 1);
+}
+
+static int aarch64_darwin_optimizations(const types::Target *t)
+{
+    return t->format == types::OBJECT_MACHO && t->machine == 0x0100000c &&
+           !abi::strcmp(t->arch, "aarch64") && !abi::strcmp(t->abi, "darwin");
+}
+
+static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
+{
+    if (!aarch64_darwin_optimizations(t))
+        abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin", t->name);
+    if (!abi::target_rule(t, "add.wrap.i64.imm"))
+        abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
+    do {
+        source::Location reg_loc = p->loc;
+        unsigned reg = abi::bounded(p, 63);
+        types::uint64_t bit = 1ULL << reg;
+        if (reg < 12 || reg > 17 || (regs & bit))
+            abi::fail(reg_loc, "invalid or overlapping leaf allocation register", t->name);
+        regs |= bit;
+        t->registers.leaf |= bit;
+    } while (!abi::take(p, ";"));
+    if (abi::take(p, "abi.call.preserved")) {
+        do {
+            source::Location reg_loc = p->loc;
+            unsigned reg = abi::bounded(p, 63);
+            types::uint64_t bit = 1ULL << reg;
+            if (reg < 19 || reg > 28 || (regs & bit))
+                abi::fail(reg_loc, "invalid or overlapping preserved allocation register", t->name);
+            regs |= bit;
+            t->registers.preserved |= bit;
+        } while (!abi::take(p, ";"));
+    }
+    if (abi::take(p, "abi.direct.instructions")) {
+        do {
+            char instruction_name[types::NAME_SIZE];
+            source::Location instruction_loc = p->loc;
+            abi::name(p, instruction_name);
+            unsigned index = instruction_id(t, instruction_name);
+            if (index == t->instructions.count)
+                abi::fail(instruction_loc, "unknown direct instruction", instruction_name);
+            if (t->instructions.entries[index].direct)
+                abi::fail(instruction_loc, "duplicate direct instruction", instruction_name);
+            t->instructions.entries[index].direct = 1;
+        } while (!abi::take(p, ";"));
+    }
+}
+
+static void parse_target_optimizations(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    const char *optimization = p->token_start;
+    if (abi::take(p, "opt.sum.i64"))
+        parse_vector_sum(t, p);
+    if (abi::take(p, "opt.compare.branch"))
+        parse_compare_branch(t, p);
+    if (abi::take(p, "opt.move.wide"))
+        parse_move_wide(t, p);
+    if (abi::take(p, "opt.multiply.add"))
+        parse_multiply_add(t, p);
+    t->optimization.loop_constants = (unsigned)abi::take(p, "opt.loop.constants");
+    if (t->optimization.loop_constants != 0)
+        abi::expect(p, ";");
+    if (abi::take(p, "opt.logical.shift"))
+        parse_shifted_logical(t, p);
+    if (abi::take(p, "opt.stack.pair"))
+        parse_stack_pair(t, p);
+    if (abi::take(p, "opt.stack.adjust"))
+        parse_stack_adjustment(t, p);
+    if (p->token_start != optimization) {
+        if (!aarch64_darwin_optimizations(t))
+            abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
+        types::Digest digest;
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, optimization, (types::size_t)(p->token_start - optimization));
+        abi::digest_finish(&digest, t->optimization.digest);
+    }
 }
 
 static int patched_rule(const char *name)
@@ -178,8 +472,8 @@ static void validate_split_transfer(const types::Target *target, const types::Ru
 {
     if (target->page_address || target->rip_address || target->pc_end || rule->count != 2 ||
         rule_inputs(target, rule) != 3 ||
-        target->instructions[rule->steps[0].instruction].bytes != 4 ||
-        target->instructions[rule->steps[1].instruction].bytes != 4)
+        target->instructions.entries[rule->steps[0].instruction].bytes != 4 ||
+        target->instructions.entries[rule->steps[1].instruction].bytes != 4)
         abi::fail(loc, "split transfer requires two four-byte instructions and PC-relative high and low inputs", rule->name);
 }
 
@@ -248,8 +542,8 @@ static void validate_rules(const types::Target *t, source::Location loc)
     if (!t->rip_address && (abi::target_bytes(t, abi::target_rule(t, "addr.high")) != 4 ||
                             abi::target_bytes(t, abi::target_rule(t, "addr.low")) != 4))
         abi::fail(loc, "paired address relocation requires two four-byte instructions", nullptr);
-    for (i = 0; i < t->rule_count; ++i) {
-        const types::Rule *rule = &t->rules[i];
+    for (i = 0; i < t->rules.count; ++i) {
+        const types::Rule *rule = &t->rules.entries[i];
         types::size_t len = abi::strlen(rule->name);
         if (len >= 4 && (!abi::strcmp(rule->name + len - 4, ".reg") ||
                          !abi::strcmp(rule->name + len - 4, ".imm"))) {
@@ -259,7 +553,12 @@ static void validate_rules(const types::Target *t, source::Location loc)
     }
 }
 
-static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2]);
+typedef struct {
+    unsigned instructions, rules;
+} CoreRuleCounts;
+
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
+                         const char **profile_end, CoreRuleCounts *core);
 
 static void import_rules(types::Target *t, types::Parser *p)
 {
@@ -270,7 +569,8 @@ static void import_rules(types::Target *t, types::Parser *p)
     types::Target *base = abi::host_resize(nullptr, sizeof *base);
     types::Parser input;
     types::Digest digest;
-    const char *imports[2];
+    const char *imports[2], *profile_end;
+    CoreRuleCounts core = {0};
     char *text;
     abi::name(p, id);
     abi::expect(p, ";");
@@ -281,17 +581,21 @@ static void import_rules(types::Target *t, types::Parser *p)
     abi::strcpy(path + directory, id);
     abi::strcat(path, ".target");
     text = abi::host_read(path);
+    profile_end = text + abi::strlen(text);
     abi::memset(base, 0, sizeof *base);
     abi::parser_init(&input, path, text);
-    parse_target(base, &input, 0, imports);
+    parse_target(base, &input, 0, imports, &profile_end, &core);
     if (abi::strcmp(base->name, id) || !t->arch[0] || abi::strcmp(base->arch, t->arch))
         abi::fail(loc, "source target for machine rules has a different identity or architecture", id);
-    t->instruction_count = base->instruction_count;
-    t->rule_count = base->rule_count;
-    abi::memcpy(t->instructions, base->instructions, sizeof t->instructions);
-    abi::memcpy(t->rules, base->rules, sizeof t->rules);
+    t->instructions = base->instructions;
+    t->instructions.count = core.instructions;
+    t->rules = base->rules;
+    t->rules.count = core.rules;
+    /* Allocation settings belong to the importing target. */
+    for (unsigned i = 0; i < t->instructions.count; ++i)
+        t->instructions.entries[i].direct = 0;
     abi::digest_init(&digest);
-    abi::digest_update(&digest, text, abi::strlen(text));
+    abi::digest_update(&digest, text, (types::size_t)(profile_end - text));
     abi::digest_finish(&digest, t->rule_source);
     abi::host_resize(text, 0);
     abi::host_resize(path, 0);
@@ -315,8 +619,8 @@ static void validate_macho(const types::Target *t, source::Location loc)
 
 static void validate_win64(const types::Target *t, source::Location loc)
 {
-    if (t->win64 && (abi::strcmp(t->arch, "x86_64") || t->argc != 4 || t->args[0] != 1 || t->args[1] != 2 ||
-        t->args[2] != 8 || t->args[3] != 9 || t->stack != 4 || t->stack_return != 8 || t->alignment != 16 ||
+    if (t->win64 && (abi::strcmp(t->arch, "x86_64") || t->registers.argc != 4 || t->registers.args[0] != 1 || t->registers.args[1] != 2 ||
+        t->registers.args[2] != 8 || t->registers.args[3] != 9 || t->stack != 4 || t->stack_return != 8 || t->alignment != 16 ||
         t->result != 0 || t->second_result != 64 || t->indirect_result != 64 || t->aggregate_words != 1 ||
         !t->return_pointer || t->aggregate_stack || t->packed_arguments || !t->branch_flags || !t->normalize_i32 ||
         t->scratch[0] != 10 || t->scratch[1] != 11 || t->scratch[2] != 12 || !t->save_scratch))
@@ -414,7 +718,8 @@ static void parse_wasm_target(types::Target *t, types::Parser *p, source::Locati
     abi::expect(p, "");
 }
 
-static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2])
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
+                         const char **profile_end, CoreRuleCounts *core)
 {
     unsigned i;
     types::uint64_t regs = 0, reserved;
@@ -543,9 +848,9 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
     abi::expect(p, "args");
     while (!abi::take(p, ";")) {
-        if (t->argc == types::MAX_REG_ARGS)
+        if (t->registers.argc == types::MAX_REG_ARGS)
             abi::fail(p->loc, "too many argument registers", nullptr);
-        t->args[t->argc++] = abi::bounded(p, 63);
+        t->registers.args[t->registers.argc++] = abi::bounded(p, 63);
     }
     abi::expect(p, "result");
     t->result = abi::bounded(p, 63);
@@ -587,8 +892,8 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         regs |= bit;
     }
     reserved = regs;
-    for (i = 0; i < t->argc; ++i) {
-        types::uint64_t bit = 1UL << t->args[i];
+    for (i = 0; i < t->registers.argc; ++i) {
+        types::uint64_t bit = 1UL << t->registers.args[i];
         if (regs & bit)
             abi::fail(loc, "overlapping argument register", nullptr);
         regs |= bit;
@@ -663,6 +968,15 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         parse_instruction(t, p);
     while (abi::take(p, "rule"))
         parse_rule(t, p);
+    if (core)
+        *core = (CoreRuleCounts){t->instructions.count, t->rules.count};
+    const char *configuration = p->token_start;
+    if (abi::take(p, "abi.leaf.registers"))
+        parse_register_allocation(t, p, regs);
+    parse_target_optimizations(t, p);
+    /* Optional allocation and optimization settings share the base object ABI. */
+    if (p->token_start != configuration)
+        *profile_end = configuration;
     abi::expect(p, "");
     validate_rules(t, loc);
     if (t->format == types::OBJECT_MACHO)
@@ -721,16 +1035,25 @@ extern "C" const char *target_libsystem_name(void)
     return "/usr/lib/libSystem.B.dylib";
 }
 
+extern "C" void target_reset(types::Target *t)
+{
+    abi::host_resize(t->instructions.entries, 0);
+    abi::host_resize(t->rules.entries, 0);
+    abi::memset(t, 0, sizeof *t);
+}
+
 extern "C" void target_parse(types::Target *t, types::Parser *p)
 {
     const char *description = p->token_start;
     const char *imports[2];
+    const char *profile_end = description + abi::strlen(description);
     types::Digest digest;
-    parse_target(t, p, 1, imports);
+    target_reset(t);
+    parse_target(t, p, 1, imports, &profile_end, nullptr);
     if (t->format == types::OBJECT_MACHO) {
         abi::strcpy(t->macho_library, abi::target_libsystem_name());
         abi::digest_init(&digest);
-        abi::digest_update(&digest, description, abi::strlen(description));
+        abi::digest_update(&digest, description, (types::size_t)(profile_end - description));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
         abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_LEGACY]);
     }
@@ -741,7 +1064,7 @@ extern "C" void target_parse(types::Target *t, types::Parser *p)
            stable across inline imports, sidecars and changes to the sidecar reference. */
         abi::digest_init(&digest);
         abi::digest_update(&digest, description, (types::size_t)(imports[0] - description));
-        abi::digest_update(&digest, imports[1], abi::strlen(imports[1]));
+        abi::digest_update(&digest, imports[1], (types::size_t)(profile_end - imports[1]));
         abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
         abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_COMPILE]);
     }
@@ -868,7 +1191,7 @@ extern "C" unsigned target_layout(const types::Target *t)
 
 static int step_fits(const types::Target *t, const types::RuleStep *step, const types::int64_t *args)
 {
-    const types::Instruction *insn = &t->instructions[step->instruction];
+    const types::Instruction *insn = &t->instructions.entries[step->instruction];
     unsigned i;
     for (i = 0; i < insn->argc; ++i)
         if (!fits(insn->constraints[i], operand(step, args, i)))
@@ -889,7 +1212,7 @@ static types::uint64_t encode_step(const types::Target *t, const types::Rule *ru
                             const types::int64_t *args, source::Location loc)
 {
     const types::RuleStep *step = &rule->steps[index];
-    const types::Instruction *insn = &t->instructions[step->instruction];
+    const types::Instruction *insn = &t->instructions.entries[step->instruction];
     types::uint64_t word = insn->word;
     unsigned i;
     if (!step_fits(t, step, args))
@@ -906,7 +1229,7 @@ extern "C" unsigned target_bytes(const types::Target *t, const types::Rule *rule
 {
     unsigned i, bytes = 0;
     for (i = 0; i < rule->count; ++i)
-        bytes += t->instructions[rule->steps[i].instruction].bytes;
+        bytes += t->instructions.entries[rule->steps[i].instruction].bytes;
     return bytes;
 }
 
@@ -915,7 +1238,7 @@ extern "C" void target_encode(const types::Target *t, const types::Rule *rule, c
 {
     unsigned i;
     for (i = 0; i < rule->count; ++i) {
-        unsigned size = t->instructions[rule->steps[i].instruction].bytes;
+        unsigned size = t->instructions.entries[rule->steps[i].instruction].bytes;
         abi::put_le(out, encode_step(t, rule, i, args, loc), size);
         out += size;
     }

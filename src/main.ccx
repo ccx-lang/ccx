@@ -108,7 +108,7 @@ static int run_build_command(int argc, char **argv)
 static void link_wasm_files(const char *output, const char *const *inputs, unsigned count,
                             const types::WasmExport *exports, unsigned export_count)
 {
-    types::ObjectImage objects[types::MAX_FUNCS];
+    types::ObjectImage objects[types::MAX_INPUTS];
     unsigned i;
     for (i = 0; i < count; ++i) {
         objects[i].path = inputs[i];
@@ -126,6 +126,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     const source::Location loc = {0};
     types::Parser p;
     types::Coverage coverage = {0};
+    types::ModuleOwnership owners = {0};
     char *module_text = nullptr;
     unsigned arg;
     int exe, emit_ir, bare, module_input = !abi::strcmp(mode, "module");
@@ -176,10 +177,10 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
         abi::module_parse_single(input, module_text, &target, &module, coverage_map ? &coverage : nullptr,
-                                 command->wasm_exports, command->wasm_export_count);
+                                 command->wasm_exports, command->wasm_export_count, &owners);
         if (exe) {
             for (unsigned i = 0; i < module.count; ++i) {
-                const types::Function *f = &module.functions[i];
+                const types::Function *f = module.functions[i];
                 if (f->declared && !abi::strncmp(f->name, "__ccx_heap_", sizeof "__ccx_heap_" - 1) &&
                     abi::strcmp(f->name, "__ccx_heap_resize"))
                     abi::fail(f->loc, "heap operations require ccx build with a manifest linking runtime.heap_abi and an allocator", f->name);
@@ -200,7 +201,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);
     }
-    abi::ir_prepare(&module, &target, command->optimization);
+    abi::ir_prepare_source(&module, &target, command->optimization, module_input ? &owners : nullptr);
 
     if (exe && !bare && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))
@@ -244,6 +245,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
 int main(int argc, char **argv)
 {
     const char *path = nullptr;
+    int result = 0;
     switch (cli::ccx_cli_command(argc, argv, &path)) {
     case cli::VERSION: {
         const char *version = abi::ccx_version();
@@ -253,16 +255,21 @@ int main(int argc, char **argv)
         return 0;
     }
     case cli::TEST:
-        return run_test_command(argc, argv);
+        result = run_test_command(argc, argv);
+        break;
     case cli::BUILD:
-        return run_build_command(argc, argv);
+        result = run_build_command(argc, argv);
+        break;
     case cli::TARGET_CHECK:
         choose_target(nullptr, path, nullptr, nullptr, nullptr, 0, 1);
-        return 0;
+        break;
     default: {
         struct cli::CompileCommand command;
         cli::ccx_cli_read_compile(argc, argv, &command);
-        return run_compile_command(&command);
+        result = run_compile_command(&command);
+        break;
     }
     }
+    abi::target_reset(&target);
+    return result;
 }

@@ -35,9 +35,9 @@ static void passes(const char *error)
  * rule lookup and the description parser. The constant group only selects exported functions:
  * in the parser every bound and register number is a literal that valid descriptions never reach.
  *
- * Surviving mutants, all equivalent for the shipped descriptions:
+ * Surviving mutants for the native encoding fixtures:
  * - `i < count` -> `i <= count` in instruction_id, rule_inputs (twice), target_fits, encode_step,
- *   read_elf_relocations and the arithmetic-rule loop of validate_rules. The extra iteration
+ *   and read_elf_relocations. The extra iteration
  *   reads the zeroed entry past the last one (an empty name, a step without dynamic operands
  *   whose zero constants fit, a field of width 0, relocation type 0) or, in instruction_id, the
  *   instruction being added, whose index is also the not-found result.
@@ -58,6 +58,12 @@ static void passes(const char *error)
  *   rounding; only a memory checker observes it.
  * - The extra duplicate check in target_parse_imports reads an empty slot. A valid symbol
  *   cannot match it, and the table limit is checked before the loop.
+ * - The growth guards in parse_instruction and parse_rule change only at capacities the
+ *   fixtures do not reach. The import_rules loop mutants do not change the base instructions
+ *   tested here because their direct flags are already zero. The shell regression in
+ *   wide_immediates.sh uses an imported target with a nonzero flag.
+ * - The platform and stack adjustment mutants relax checks. The shipped descriptions
+ *   already meet the platform restriction and use the full immediate range.
  */
 
 #test
@@ -128,8 +134,178 @@ void reads_wasm32_layout(void)
     assert(abi::target_pointer_size(&target) == 4 && abi::target_layout(&target) == 0x07040404U);
     assert(checks::parse_edited(&target, riscv, 0, 0, 0, 0, 0));
     assert(abi::target_pointer_size(&target) == 8);
+    assert(target.rules.capacity >= target.rules.count &&
+           !(target.rules.capacity & (target.rules.capacity - 1)));
     assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
     assert(target.long_size == 4 && abi::target_pointer_size(&target) == 8);
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.instructions.entries && target.rules.entries && target.optimization.stack_pair);
+    assert(target.instructions.capacity >= target.instructions.count &&
+           !(target.instructions.capacity & (target.instructions.capacity - 1)));
+    assert(checks::parse_edited(&target, wasm, 0, 0, 0, 0, 0));
+    assert(!target.instructions.entries && !target.rules.entries && !target.optimization.stack_pair);
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.stack_pair &&
+           abi::target_rule(&target, "stack.pair") == &target.rules.entries[target.optimization.stack_pair - 1]);
+    abi::target_reset(&target);
+    assert(!target.instructions.entries && !target.rules.entries && !target.rules.count);
+}
+
+
+#test[exit=1, stderr="overlapping scratch register"]
+#mutate[module target_module, bitwise, shift]
+void rejects_scratch_overlapping_indirect_result(void)
+{
+    rejects(arm_macos, "scratch 9 10 11;", "scratch 9 10 8;", 0, 0);
+}
+
+#test[exit=1, stderr="invalid or overlapping leaf allocation register"]
+#mutate[module target_module, bitwise, shift]
+void rejects_duplicate_leaf_register(void)
+{
+    rejects(arm_macos, "abi.leaf.registers 12 13", "abi.leaf.registers 12 12", 0, 0);
+}
+
+#test[exit=1, stderr="invalid or overlapping preserved allocation register"]
+#mutate[module target_module, bitwise, shift]
+void rejects_duplicate_preserved_register(void)
+{
+    rejects(arm_macos, "abi.call.preserved 19 20", "abi.call.preserved 19 19", 0, 0);
+}
+
+#test[exit=1, stderr="vector sum requires call-clobbered scratch registers"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_preserved_vector_sum_scratch(void)
+{
+    rejects(arm_macos, "scratch 9 10 11;", "scratch 9 10 19;",
+            "abi.call.preserved 19 20", "abi.call.preserved 20");
+}
+
+#test[exit=1, stderr="invalid vector sum rule: sum.pad"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_invalid_last_vector_sum_rule(void)
+{
+    rejects(arm_macos, "rule sum.pad nop ();", "rule sum.pad movz ($0, 0);", 0, 0);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, pointer, return]
+void encodes_interleaved_vector_sum(void)
+{
+    const unsigned char expected[] = {
+        0x42, 0x0d, 0xc1, 0xac, 0x46, 0x1d, 0xc1, 0xac,
+        0x00, 0x84, 0xe2, 0x4e, 0x21, 0x84, 0xe3, 0x4e,
+        0x84, 0x84, 0xe6, 0x4e, 0xa5, 0x84, 0xe7, 0x4e
+    };
+    unsigned char actual[sizeof expected];
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.vector_sum_interleave == 1);
+    const types::Rule *pair = abi::target_rule(&target, "sum.pair.chunk");
+    assert(pair && abi::target_bytes(&target, pair) == sizeof expected);
+    types::int64_t args[types::MAX_OPERANDS] = {10};
+    abi::target_encode(&target, pair, args, here, actual);
+    assert(!abi::memcmp(actual, expected, sizeof expected));
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, unary]
+void parses_single_chunk_vector_sum(void)
+{
+    const char *pair_rules =
+        "  rule sum.pair.groups ubfm ($0, $1, 3, 63);\n"
+        "  rule sum.pair.zero { neon.zero (4); neon.zero (5); }\n"
+        "  rule sum.pair.chunk {\n"
+        "    neon.ldp4 ($0); neon.ldp4.second ($0);\n"
+        "    neon.add.2d (0, 0, 2); neon.add.2d (1, 1, 3);\n"
+        "    neon.add.2d (4, 4, 6); neon.add.2d (5, 5, 7);\n"
+        "  }\n"
+        "  rule sum.pair.fold { neon.add.2d (0, 0, 4); neon.add.2d (1, 1, 5); }\n"
+        "  rule sum.pair.tail ubfm ($0, $1, 2, 2);\n";
+    assert(checks::parse_edited(&target, arm_macos, 0, "align 32 interleave {", "align 32 {", pair_rules, ""));
+    assert(target.optimization.vector_sum_alignment == 32);
+    assert(target.optimization.vector_sum_interleave == 0);
+    assert(abi::target_rule(&target, "sum.chunk"));
+}
+
+#test[exit=1, stderr="vector sum requires exactly its own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_missing_interleaved_vector_rule(void)
+{
+    rejects(arm_macos, "rule sum.pair.tail ubfm ($0, $1, 2, 2);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid vector sum rule: sum.pair.tail"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_missing_interleaved_count_operand(void)
+{
+    rejects(arm_macos, "rule sum.pair.tail ubfm ($0, $1, 2, 2);", "rule sum.pair.tail ubfm ($0, $0, 2, 2);", 0, 0);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_compare_branch_conditions_and_displacements(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    const types::Rule *compare = abi::target_rule(&target, "compare.flags");
+    assert(compare && compare == &target.rules.entries[target.optimization.compare_flags - 1]);
+    types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
+    assert(abi::target_word(&target, compare, operands, here) == 0xeb11019f);
+    const char *names[] = {"branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"};
+    unsigned conditions[] = {0, 1, 11, 10, 3, 2};
+    for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
+        const types::Rule *branch = abi::target_rule(&target, names[i]);
+        assert(branch && branch == &target.rules.entries[target.optimization.compare_branch[i] - 1]);
+        operands[0] = 8;
+        assert(abi::target_word(&target, branch, operands, here) == (0x54000040 | conditions[i]));
+        operands[0] = -4;
+        assert(abi::target_word(&target, branch, operands, here) == (0x54ffffe0 | conditions[i]));
+        operands[0] = -1048576;
+        assert(abi::target_fits(&target, branch, operands));
+        operands[0] = 1048572;
+        assert(abi::target_fits(&target, branch, operands));
+        operands[0] = 1048576;
+        assert(!abi::target_fits(&target, branch, operands));
+    }
+    assert(checks::parse_edited(&target, arm_macos, 0,
+                                "rule compare.flags cmp ($0, $1);\n  rule branch.eq b.cond (0, $0);",
+                                "rule branch.eq b.cond (0, $0);\n  rule compare.flags cmp ($0, $1);", 0, 0));
+    assert(target.optimization.compare_branch[types::BRANCH_EQ] < target.optimization.compare_flags);
+}
+
+#test[exit=1, stderr="compare branches require normalized i32 and four-byte alignment"]
+#mutate[module target_module, comparison, unary]
+void rejects_compare_branches_without_normalized_words(void)
+{
+    rejects(arm_macos, "abi.normalize.i32;", "", 0, 0);
+}
+
+#test[exit=1, stderr="compare branches require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_compare_branch_rules(void)
+{
+    rejects(arm_macos, "rule branch.ge.u b.cond (2, $0);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid flag-setting compare rule"]
+#mutate[module target_module, comparison, unary]
+void rejects_compare_rule_missing_second_operand(void)
+{
+    rejects(arm_macos, "rule compare.flags cmp ($0, $1);", "rule compare.flags cmp ($0, 0);", 0, 0);
+}
+
+#test[exit=1, stderr="invalid flag-based conditional branch rule: branch.ge.u"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_compare_branch_missing_a_condition(void)
+{
+    rejects(arm_macos, "rule branch.ge.u", "rule branch.unexpected", 0, 0);
+}
+
+#test[exit=1, stderr="invalid flag-based conditional branch rule: branch.eq"]
+#mutate[module target_module, comparison, unary]
+void rejects_compare_branch_with_short_displacement(void)
+{
+    rejects(arm_macos, "insn b.cond 0x54000000 (u 4 0, s 21 2) { 0 4 0 0; 5 19 1 2; }",
+            "insn b.cond 0x54000000 (u 4 0, s 20 2) { 0 4 0 0; 5 18 1 2; }", 0, 0);
 }
 
 #test[exit=1, stderr="Wasm target requires the wasm32-none ILP32 layout"]
@@ -137,6 +313,161 @@ void reads_wasm32_layout(void)
 void rejects_wasm32_with_wide_pointer_layout(void)
 {
     rejects(wasm, "layout 4 4 4;", "layout 4 4 8;", 0, 0);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_wide_immediates_at_operand_bounds(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    const char *names[] = {"const.wide.zero", "const.wide.ones", "const.wide.insert"};
+    unsigned opcodes[] = {0xd2800000, 0x92800000, 0xf2800000};
+    types::int64_t lower[types::MAX_OPERANDS] = {0, 0, 0};
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 65535, 3};
+    for (unsigned i = 0; i < types::MOVE_WIDE_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules.entries[target.optimization.move_wide[i] - 1]);
+        assert(abi::target_word(&target, rule, lower, here) == opcodes[i]);
+        assert(abi::target_word(&target, rule, upper, here) == (opcodes[i] | 0x7fffff));
+    }
+}
+
+#test[exit=1, stderr="wide immediates require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_wide_immediate_rules(void)
+{
+    rejects(arm_macos, "rule const.wide.insert movk.wide ($0, $1, $2);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, comparison, unary]
+void rejects_unknown_wide_immediate_rule(void)
+{
+    rejects(arm_macos, "rule const.wide.insert", "rule const.wide.unexpected", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_wide_immediate_rule_missing_lane(void)
+{
+    rejects(arm_macos, "movk.wide ($0, $1, $2)", "movk.wide ($0, $1, 0)", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_multi_instruction_wide_immediate_rule(void)
+{
+    rejects(arm_macos, "movk.wide ($0, $1, $2);", "{ movk.wide ($0, $1, $2); ret (); }", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_oversized_wide_immediate_instruction(void)
+{
+    rejects(arm_macos, "insn movk.wide 0xf2800000", "insn movk.wide 0xf2800000 size 8", 0, 0);
+}
+
+#test[exit=1, stderr="invalid wide immediate rule: const.wide.insert"]
+#mutate[module target_module, comparison, unary]
+void rejects_wide_immediate_rule_with_short_lane(void)
+{
+    rejects(arm_macos, "insn movk.wide 0xf2800000 (u 5 0, u 16 0, u 2 0) { 0 5 0 0; 5 16 1 0; 21 2 2 0; }",
+            "insn movk.wide 0xf2800000 (u 5 0, u 16 0, u 1 0) { 0 5 0 0; 5 16 1 0; 21 1 2 0; }", 0, 0);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_integer_multiply_add(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    const types::Rule *word = abi::target_rule(&target, "madd.i32");
+    const types::Rule *long_word = abi::target_rule(&target, "madd.i64");
+    assert(word && word == &target.rules.entries[target.optimization.multiply_add_i32 - 1]);
+    assert(long_word && long_word == &target.rules.entries[target.optimization.multiply_add_i64 - 1]);
+    types::int64_t fields[types::MAX_OPERANDS] = {0, 1, 2, 3};
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, 31};
+    assert(abi::target_word(&target, word, fields, here) == 0x1b020c20);
+    assert(abi::target_word(&target, long_word, fields, here) == 0x9b020c20);
+    assert(abi::target_word(&target, word, upper, here) == 0x1b1f7fff);
+    assert(abi::target_word(&target, long_word, upper, here) == 0x9b1f7fff);
+}
+
+#test[exit=1, stderr="integer multiply-add requires exactly its own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_integer_multiply_add_rules(void)
+{
+    rejects(arm_macos, "rule madd.i64 madd ($0, $1, $2, $3);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid integer multiply-add rule: madd.i32"]
+#mutate[module target_module, comparison, unary]
+void rejects_unknown_word_multiply_add_rule(void)
+{
+    rejects(arm_macos, "rule madd.i32", "rule madd.unexpected", 0, 0);
+}
+
+#test[exit=1, stderr="invalid integer multiply-add rule: madd.i64"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_long_multiply_add_rule_missing_addend(void)
+{
+    rejects(arm_macos, "madd ($0, $1, $2, $3)", "madd ($0, $1, $2, 0)", 0, 0);
+}
+
+#test
+#mutate[module target_module, comparison, unary]
+void parses_optional_loop_constants(void)
+{
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.loop_constants == 1);
+    assert(checks::parse_edited(&target, arm_macos, 0, "opt.loop.constants;", "", 0, 0));
+    assert(target.optimization.loop_constants == 0);
+}
+
+#test[exit=1, stderr="expected token: ;"]
+#mutate[module target_module, comparison, unary]
+void rejects_loop_constants_without_terminator(void)
+{
+    rejects(arm_macos, "opt.loop.constants;", "opt.loop.constants", 0, 0);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_shifted_logical_boundaries(void)
+{
+    const char *const names[] = {
+        "and.shifted.i32", "or.shifted.i32", "xor.shifted.i32",
+        "and.shifted.i64", "or.shifted.i64", "xor.shifted.i64"
+    };
+    const unsigned shifts[] = {31, 39, 95, 191, 63, 77};
+    const types::uint32_t expected[] = {0x0a027c20, 0x2a421c20, 0x4a827c20, 0x8a82fc20, 0xaa02fc20, 0xca423420};
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules.entries[target.optimization.shifted_logical[i] - 1]);
+        types::int64_t fields[types::MAX_OPERANDS] = {0, 1, 2, shifts[i]};
+        assert(abi::target_word(&target, rule, fields, here) == expected[i]);
+    }
+}
+
+#test[exit=1, stderr="shifted logical operations require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_incomplete_shifted_logical_rules(void)
+{
+    rejects(arm_macos, "rule and.shifted.i32 and.shift.w ($0, $1, $2, $3);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid shifted logical rule: and.shifted.i64"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_shifted_logical_rule_with_word_range(void)
+{
+    rejects(arm_macos, "rule and.shifted.i64 and.shift (", "rule and.shifted.i64 and.shift.w (", 0, 0);
+}
+
+#test[exit=1, stderr="expected token"]
+void rejects_experimental_edge_coalescing(void)
+{
+    rejects(arm_macos, "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}",
+            "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}\nopt.edge.coalescing;", 0, 0);
 }
 
 #test[exit=1]

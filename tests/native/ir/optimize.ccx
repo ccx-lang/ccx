@@ -30,9 +30,10 @@ static void load_target(void)
 {
     const char *path = "targets/riscv64-linux-lp64.target";
     types::Parser p;
-    abi::memset(&target, 0, sizeof target);
-    abi::parser_init(&p, path, abi::host_read(path));
+    char *description = abi::host_read(path);
+    abi::parser_init(&p, path, description);
     abi::target_parse(&target, &p);
+    abi::host_resize(description, 0);
 }
 
 static void parse(const char *text)
@@ -47,7 +48,7 @@ static types::Function *function(const char *name)
 {
     int index = abi::ir_function(&module, name);
     assert(index >= 0);
-    return &module.functions[index];
+    return module.functions[index];
 }
 
 /* Every definition records the block and position of its operation after compaction. */
@@ -90,8 +91,8 @@ static void run_passes(void)
     unsigned i;
     abi::ir_prepare(&module, &target, types::OPT_BASIC);
     for (i = 0; i < module.count; ++i)
-        if (!module.functions[i].declared)
-            check_tables(&module.functions[i]);
+        if (!module.functions[i]->declared)
+            check_tables(module.functions[i]);
 }
 
 static void optimize(const char *text)
@@ -126,6 +127,15 @@ static const types::Operation *last(const types::Function *f, const char *name)
     return &f->op[block(f, name)->end - 1];
 }
 
+static const types::Edge *exit_to(const types::Function *f, const char *source,
+                                  unsigned edge, const char *destination)
+{
+    const types::Edge *incoming = &last(f, source)->payload.edges[edge];
+    assert(!abi::strcmp(incoming->label, destination));
+    assert(incoming->argc == block(f, destination)->argc);
+    return incoming;
+}
+
 static unsigned count(const types::Function *f, types::Kind kind)
 {
     unsigned i, n = 0;
@@ -137,12 +147,282 @@ static unsigned count(const types::Function *f, types::Kind kind)
 static void literal(const types::Value *v, types::int64_t expected)
 {
     assert(!v->name[0]);
-    assert(v->integer == expected);
+    assert(v->data.integer == expected);
 }
 
 static void named(const types::Value *v, const char *name)
 {
     assert(!abi::strcmp(v->name, name));
+}
+
+static types::Function *heap_loop(const char *initialize, const char *before_loop, const char *in_loop,
+                                 const char *load_handle, const char *declarations)
+{
+    char text[4096];
+    abi::strcpy(text, "ir 1\ntarget riscv64-linux-lp64\n"
+                     "extern @__ccx_heap_at(%h: i64, %i: i64) -> ptr;\n"
+                     "extern @__ccx_heap_release(%slot: ptr) -> void;\n"
+                     "extern @escape(%slot: ptr) -> void;\n");
+    abi::strcat(text, declarations);
+    abi::strcat(text, "func @access(%handle: i64, %n: i64, %index: i64) -> void {\n"
+                     "entry:\n  %slot = alloc 8, 8\n");
+    abi::strcat(text, initialize);
+    abi::strcat(text, "  br prepare\n"
+                     "head(%i: i64):\n  %more = cmp lt.u i64 %i, %n\n  cbr i32 %more, read, exit\nread:\n");
+    abi::strcat(text, load_handle);
+    abi::strcat(text, "  %position = call ptr @__ccx_heap_at(%h, %index)\n"
+                     "  store i32 %position, 42, align 4\n"
+                     "  %second = call ptr @__ccx_heap_at(%h, %i)\n"
+                     "  store i32 %second, 43, align 4\n");
+    abi::strcat(text, in_loop);
+    abi::strcat(text, "  %next = add.wrap.i64 %i, 1\n  br head(%next)\n"
+                     "exit:\n  call void @__ccx_heap_release(%slot)\n  ret\nprepare:\n");
+    abi::strcat(text, before_loop);
+    abi::strcat(text, "  br head(0)\n}\n");
+    parse(text);
+    types::Function *f = function("access");
+    for (unsigned i = 0; i < f->operations; ++i) {
+        types::Operation *op = &f->op[i];
+        if (op->kind == types::LOAD && op->type == types::I64)
+            op->heap_origin = types::HEAP_ORIGIN_HANDLE;
+        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_release"))
+            op->heap_origin = types::HEAP_ORIGIN_RELEASE;
+        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_at")) {
+            op->size = 4;
+            op->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
+        }
+    }
+    run_passes();
+    return f;
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
+{
+    load_target();
+    const types::Function *f = heap_loop("  store i64 %slot, 0, align 8\n",
+                                         "  store i64 %slot, %handle, align 8\n", "",
+                                         "  %h = load i64 %slot, align 8\n", "");
+    const types::Block *prepare = block(f, "entry");
+    assert(abi::ir_block(f, "prepare") < 0 && block(f, "read") > prepare);
+    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 1);
+    assert(count(f, types::LOAD) == 1 && count(f, types::COMPARE) == 3);
+    const types::Operation *length = &f->op[prepare->first + 4];
+    const types::Operation *payload = length + 1;
+    assert(length->kind == types::CALL && length->type == types::I64 && length->argc == 1);
+    assert(payload->kind == types::CALL && payload->type == types::PTR && payload->argc == 1);
+    assert(!abi::strcmp(length->name, "__ccx_heap_length") && !abi::strcmp(payload->name, "__ccx_heap_data"));
+    const types::Operation *owner = defining(f, length->args[0].name);
+    assert(owner->kind == types::LOAD && owner->alignment == 8);
+    named(&owner->args[0], "slot");
+    named(&payload->args[0], length->args[0].name);
+    const types::Operation *checked = last(f, "read");
+    const types::Operation *compare = defining(f, checked->args[0].name);
+    assert(checked->kind == types::CBR && compare->kind == types::COMPARE && compare->type == types::I64);
+    assert(!abi::strcmp(compare->name, "lt.u"));
+    named(&compare->args[0], "index");
+    named(&compare->args[1], f->def[length->result].name);
+    assert(last(f, checked->payload.edges[1].label)->kind == types::UNREACHABLE);
+    const types::Operation *position = defining(f, "position");
+    assert(position->kind == types::PTRADD);
+    named(&position->args[0], f->def[payload->result].name);
+    const types::Operation *scale = defining(f, position->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
+    named(&scale->args[0], "index");
+    literal(&scale->args[1], 4);
+
+    /* A declaration emitted by an earlier span query can be reused. */
+    f = heap_loop("  store i64 %slot, %handle, align 8\n", "", "", "  %h = load i64 %slot, align 8\n",
+                  "extern @__ccx_heap_length(%h: i64) -> i64;\n");
+    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 1);
+    assert(function("__ccx_heap_length")->declared && function("__ccx_heap_data")->declared);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_checks_for_heap_slots_that_cannot_be_snapshotted(void)
+{
+    const char *initialize = "  store i64 %slot, %handle, align 8\n";
+    const char *load_handle = "  %h = load i64 %slot, align 8\n";
+    const char *changes[] = {"  call void @__ccx_heap_release(%slot)\n",
+                             "  store i64 %slot, 0, align 8\n",
+                             "  call void @escape(%slot)\n"};
+    load_target();
+    for (unsigned i = 0; i < sizeof changes / sizeof changes[0]; ++i) {
+        const types::Function *f = heap_loop(initialize, "", changes[i], load_handle, "");
+        assert(count(f, types::UNREACHABLE) == 0);
+        assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
+    }
+    const types::Function *f = heap_loop("", "", "", load_handle, "");
+    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 0);
+    f = heap_loop(initialize, "", "", "  %h = load volatile i64 %slot, align 8\n", "");
+    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 0);
+    f = heap_loop(initialize, "  call void @escape(%slot)\n", "", load_handle, "");
+    assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
+    f = heap_loop(initialize, "  %alias = alloc 8, 8\n  store ptr %alias, %slot, align 8\n"
+                              "  call void @escape(%alias)\n", "", load_handle, "");
+    assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
+
+    const char *conflicts[] = {"extern @__ccx_heap_data(%h: i64) -> i64;\n",
+                               "extern @__ccx_heap_length(%h: i32) -> i64;\n",
+                               "extern @__ccx_heap_length(%h: i64, %extra: ptr) -> i64;\n"};
+    for (unsigned i = 0; i < sizeof conflicts / sizeof conflicts[0]; ++i) {
+        f = heap_loop(initialize, "", "", load_handle, conflicts[i]);
+        assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
+        assert(count(f, types::UNREACHABLE) == 0);
+    }
+}
+
+static void record_inliner_pipeline(void *state, const char *scope, const char *name, unsigned runs,
+                                    types::uint64_t elapsed)
+{
+    static const struct {
+        const char *scope, *name;
+        unsigned runs;
+    } expected[] = {
+        {"validation", "input", 1},
+        {"function", "promote_locals", 6},
+        {"function", "propagate_values", 6},
+        {"function", "simplify_branches", 6},
+        {"function", "simplify_control_flow", 6},
+        {"function", "fold_guarded_branches", 6},
+        {"function", "optimize_loop_regions", 6},
+        {"function", "merge_linear_blocks", 6},
+        {"function", "normalize_integer_constants", 6},
+        {"loop", "normalize", 6},
+        {"loop", "unroll", 1},
+        {"loop", "hoist_heap_views", 1},
+        {"loop", "reduce_addresses", 1},
+        {"loop", "version_bounds", 1},
+        {"module", "inline_module_calls", 1},
+        {"after-inline", "promote_locals", 2},
+        {"after-inline", "propagate_values", 2},
+        {"after-inline", "simplify_branches", 2},
+        {"after-inline", "simplify_control_flow", 2},
+        {"after-inline", "fold_guarded_branches", 2},
+        {"after-inline", "optimize_loop_regions", 2},
+        {"after-inline", "merge_linear_blocks", 2},
+        {"after-inline", "normalize_integer_constants", 2},
+        {"after-inline-loop", "normalize", 2},
+        {"validation", "output", 1}
+    };
+    types::uint64_t *report = state;
+    unsigned index = (unsigned)report[0]++;
+    assert(index < sizeof expected / sizeof expected[0]);
+    assert(!abi::strcmp(scope, expected[index].scope));
+    assert(!abi::strcmp(name, expected[index].name));
+    assert(runs == expected[index].runs);
+    assert(elapsed <= abi::host_monotonic_ns() - report[1]);
+    if (abi::strcmp(scope, "loop") && abi::strcmp(scope, "after-inline-loop"))
+        report[2] += elapsed;
+}
+
+static void record_inliner_analysis(void *state, const char *name, unsigned hits, unsigned rebuilds)
+{
+    types::uint64_t *report = state;
+    static const char *const names[] = {"reachability", "loop_graph", "loop_order", "dominance"};
+    unsigned row = (unsigned)report[3]++;
+    assert(row < sizeof names / sizeof names[0] && !abi::strcmp(name, names[row]));
+    unsigned expected = row ? 1 : 8;
+    /* Constant normalization reuses reachability on each initial and post-inline run. */
+    unsigned reuse = row == 0 ? expected + 1 : row == 1;
+    assert(hits == expected - (row == 3) + reuse && rebuilds == expected);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void inlines_owned_calls_in_operand_and_effect_order(void)
+{
+    types::ModuleOwnership owners = {0};
+    types::uint64_t report[4] = {0}; /* Pass rows, start time, total elapsed, analysis rows. */
+    const types::IRProfile profile = {record_inliner_pipeline, report, record_inliner_analysis};
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "extern @unknown() -> i32;\n"
+          "local global @data data 4, 4;\n"
+          "local func @address() -> ptr {\nentry:\n  %p = addr @data\n  ret %p\n}\n"
+          "local func @write(%p: ptr, %n: i32) -> void {\nentry:\n"
+          "  store volatile i32 %p, %n, align 4\n  ret\n}\n"
+          "local func @less(%a: i64, %b: i64) -> i32 {\nentry:\n"
+          "  %l = cmp lt.u i64 %a, %b\n  ret %l\n}\n"
+          "func @caller(%ccx.inline.0: i64, %y: i64, %out: ptr) -> i32 {\nentry:\n"
+          "  %sum = add.wrap.i64 %ccx.inline.0, %y\n  %p = call ptr @address()\n"
+          "  call void @write(%p, 13)\n  call void @write(%out, 9)\n"
+          "  %l = call i32 @less(%sum, %y)\n  ret %l\n}\n"
+          "func @another(%out: ptr) -> void {\nentry:\n  call void @write(%out, 19)\n  ret\n}\n"
+          "func @loop(%cond: i32) -> void {\nentry:\n  br head\n"
+          "head:\n  cbr i32 %cond, head, done\ndone:\n  ret\n}\n");
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    report[1] = abi::host_monotonic_ns();
+    abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
+    assert(report[0] == 25 && report[3] == 4);
+    assert(report[2] <= abi::host_monotonic_ns() - report[1]);
+    const types::Function *f = function("caller");
+    check_tables(f);
+    assert(f->operations == 6 && !count(f, types::CALL));
+    assert(!function("address")->declared && function("address")->internal);
+    assert(f->op[1].kind == types::ADDRESS && !abi::strcmp(f->op[1].name, "data"));
+    assert(!abi::strcmp(f->def[f->op[1].result].name, "ccx.inline.1"));
+    named(&f->op[2].args[0], f->def[f->op[1].result].name);
+    named(&f->op[3].args[0], "out");
+    literal(&f->op[2].args[1], 13);
+    literal(&f->op[3].args[1], 9);
+    assert(f->op[2].kind == types::STORE && f->op[2].volatile_access && f->op[2].alignment == 4);
+    assert(f->op[3].kind == types::STORE && f->op[3].volatile_access && f->op[3].alignment == 4);
+    assert(f->op[4].kind == types::COMPARE && f->op[4].type == types::I64);
+    assert(f->def[f->op[4].result].type == types::I32);
+    named(&f->op[4].args[0], "sum");
+    named(&f->op[4].args[1], "y");
+    named(&f->op[5].args[0], f->def[f->op[4].result].name);
+    f = function("another");
+    assert(f->operations == 2 && f->op[0].kind == types::STORE && f->op[0].volatile_access);
+    named(&f->op[0].args[0], "out");
+    literal(&f->op[0].args[1], 19);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_calls_across_ownership_and_abi_boundaries(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "local func @other() -> i32 {\nentry:\n  ret 4\n}\n"
+          "local func @unowned() -> i32 {\nentry:\n  ret 3\n}\n"
+          "func @public() -> i32 {\nentry:\n  ret 2\n}\n"
+          "local func @narrow(%v: i8s) -> i32 {\nentry:\n  ret %v\n}\n"
+          "local func @copy(%p: byval(4, 4)) -> i32 {\nentry:\n"
+          "  %v = load i32 %p\n  ret %v\n}\n"
+          "local func @nothing() -> void {\nentry:\n  ret\n}\n"
+          "local func @nested() -> i32 {\nentry:\n  %x = call i32 @public()\n  ret %x\n}\n"
+          "local func @aggregate(%p: ptr) -> byval(4, 4) {\nentry:\n  ret %p\n}\n"
+          "func @caller(%p: ptr) -> i32 {\nentry:\n"
+          "  %a = call i32 @other()\n  %b = call i32 @unowned()\n  %c = call i32 @public()\n"
+          "  %d = call i32 @narrow(42)\n  %e = call i32 @copy(%p)\n  call void @nothing()\n"
+          "  %g = call i32 @nested()\n"
+          "  %fn = addr @other\n  %v = icall i32 %fn()\n  ret %v\n}\n"
+          "func @return_buffer(%out: ptr, %p: ptr) -> void {\nentry:\n"
+          "  call byval(4, 4) %out, @aggregate(%p)\n  ret\n}\n"
+          "func @without_owner() -> i32 {\nentry:\n  %v = call i32 @unowned()\n  ret %v\n}\n");
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    owners.functions[0] = 2;
+    owners.functions[1] = 0;
+    owners.functions[module.count - 1] = 0;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *f = function("caller");
+    check_tables(f);
+    assert(count(f, types::CALL) == 6 && count(f, types::ICALL) == 1);
+    assert(!abi::strcmp(f->op[0].name, "other") && !abi::strcmp(f->op[1].name, "unowned"));
+    assert(!abi::strcmp(f->op[2].name, "public") && !abi::strcmp(f->op[3].name, "narrow"));
+    assert(!abi::strcmp(f->op[4].name, "copy") && !abi::strcmp(f->op[5].name, "nested"));
+    assert(f->op[6].kind == types::ADDRESS);
+    f = function("return_buffer");
+    assert(f->op[0].kind == types::CALL && f->op[0].return_layout.size == 4);
+    named(&f->op[0].payload.call.destination, "out");
+    assert(count(function("without_owner"), types::CALL) == 1);
 }
 
 static void parameter(const types::Function *f, const char *name, unsigned index, const char *value,
@@ -192,6 +472,257 @@ static void start_text(void)
     put("ir 1\ntarget riscv64-linux-lp64\n");
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void budgets_expanded_bodies_and_call_sites(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    start_text();
+    put("local func @grow(%a: i32) -> i32 {\nentry:\n");
+    put("  %s1 = mul.wrap.i32 %a, 3\n  %s2 = xor.i32 %s1, 117\n  %s3 = shr.u.i32 %s2, 1\n"
+        "  %s4 = add.wrap.i32 %s3, 33\n  %s5 = mul.wrap.i32 %s4, 7\n  %s6 = sub.wrap.i32 %s5, 2\n  ret %s6\n}\n"
+        "local func @identity(%a: i32) -> i32 {\nentry:\n  ret %a\n}\n"
+        "local func @large(%p: ptr) -> void {\nentry:\n");
+    for (unsigned i = 0; i < 7; ++i)
+        put("  store volatile i32 %p, 5\n");
+    put("  ret\n}\n"
+        "func @body_budget(%a: i32) -> i32 {\nentry:\n");
+    for (unsigned i = 0; i < 5; ++i) {
+        put("  %v"); put_number(i); put(" = call i32 @grow(");
+        if (i) {
+            put("%v"); put_number(i - 1);
+        } else {
+            put("%a");
+        }
+        put(")\n");
+    }
+    put("  ret %v4\n}\nfunc @call_budget(%p: ptr) -> i32 {\nentry:\n");
+    for (unsigned i = 0; i < 9; ++i) {
+        put("  %v"); put_number(i); put(" = call i32 @identity(42)\n");
+    }
+    put("  ret %v8\n}\nfunc @body_size(%p: ptr) -> void {\nentry:\n  call void @large(%p)\n  ret\n}\n");
+    parse(text);
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *f = function("body_budget");
+    assert(count(f, types::CALL) == 1 && count(f, types::BINARY) == 24);
+    check_tables(f);
+    f = function("call_budget");
+    assert(count(f, types::CALL) == 1 && !abi::strcmp(f->op[0].name, "identity"));
+    check_tables(f);
+    f = function("body_size");
+    assert(count(f, types::CALL) == 1 && !abi::strcmp(f->op[0].name, "large"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void checks_inline_capacity_before_copying(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    for (unsigned extra = 0; extra < 4; ++extra) {
+        unsigned calls = extra >= 2 ? types::MAX_VALUES - 3 - extra : types::MAX_IR_OPS - 3 + extra;
+        start_text();
+        put("extern @tick() -> void;\nextern @value() -> i32;\n"
+            "local func @inc(%x: i32) -> i32 {\nentry:\n  %a = add.wrap.i32 %x, 1\n  ret %a\n}\n"
+            "func @limit(%x: i32, %a: i32, %b: i32, %c: i32) -> i32 {\nentry:\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (extra >= 2) {
+                put("  %v"); put_number(i); put(" = call i32 @value()\n");
+            } else {
+                put("  call void @tick()\n");
+            }
+        }
+        put("  %result = call i32 @inc(%x)\n  ret %result\n}\n");
+        parse(text);
+        owners.functions[2] = owners.functions[3] = 1;
+        abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+        const types::Function *f = function("limit");
+        assert(count(f, types::CALL) == calls + (extra == 1 || extra == 2));
+        if (extra >= 2)
+            assert(f->definitions == types::MAX_VALUES - (extra == 3));
+        else
+            assert(f->operations == types::MAX_IR_OPS - (extra == 0));
+        check_tables(f);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_unrolled_effect_order_and_final_header_values(void)
+{
+    optimize(abi::host_read("tests/ir/unroll_fixed.ir"));
+    const types::Function *fixed = function("fixed");
+    assert(!count(fixed, types::CBR) && count(fixed, types::CALL) == 7);
+    assert(!abi::strcmp(fixed->def[fixed->op[0].result].name, "ccx.unroll.3"));
+    for (unsigned i = 0; i < 6; ++i)
+        literal(&fixed->op[i].args[0], i + 1);
+    exit_to(fixed, "entry", 0, "exit");
+    literal(&defining(fixed, "answer")->args[1], 42);
+    const types::Operation *trace = defining(fixed, "head_trace");
+    assert(trace->kind == types::CALL && !abi::strcmp(trace->name, "tick"));
+    named(&defining(fixed, "difference")->args[0], "head_trace");
+    const types::Function *zero = function("zero");
+    assert(!count(zero, types::CBR) && count(zero, types::CALL) == 1);
+    literal(&defining(zero, "head_trace")->args[0], 9);
+}
+
+static void fixed_loop_text(const char *name, const char *initial, const char *predicate,
+                            unsigned body_edge, const char *update, unsigned calls)
+{
+    put("func @"); put(name); put("() -> void {\nentry:\n  br head("); put(initial);
+    put(")\nhead(%i: i32):\n  %test = cmp "); put(predicate);
+    put(body_edge ? "\n  cbr i32 %test, exit, body\nbody:\n" : "\n  cbr i32 %test, body, exit\nbody:\n");
+    for (unsigned i = 0; i < calls; ++i)
+        put("  call void @sink(%i)\n");
+    put("  %next = "); put(update);
+    put("\n  br head(%next)\nexit:\n  ret\n}\n");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void counts_wrapping_descending_and_inverted_inductions(void)
+{
+    start_text();
+    put("extern @sink(%x: i32) -> void;\n");
+    fixed_loop_text("wrap", "-2", "ne i32 %i, 1", 0, "add.wrap.i32 %i, 1", 1);
+    fixed_loop_text("signed_edge", "2147483646", "lt.s i32 %i, 0", 1, "add.wrap.i32 1, %i", 1);
+    fixed_loop_text("descending", "8", "lt.u i32 2, %i", 0, "sub.wrap.i32 %i, 2", 1);
+    fixed_loop_text("eight", "0", "lt.u i32 %i, 8", 0, "add.wrap.i32 %i, 1", 4);
+    fixed_loop_text("nine", "0", "lt.u i32 %i, 9", 0, "add.wrap.i32 %i, 1", 1);
+    fixed_loop_text("too_large", "0", "lt.u i32 %i, 8", 0, "add.wrap.i32 %i, 1", 5);
+    fixed_loop_text("stationary", "1", "ne i32 %i, 0", 0, "add.wrap.i32 %i, 0", 1);
+    fixed_loop_text("cross_sub", "0", "lt.u i32 %i, 4", 0, "sub.wrap.i32 6, %i", 1);
+    optimize(text);
+    const types::Function *f = function("wrap");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
+    literal(&f->op[0].args[0], -2);
+    literal(&f->op[1].args[0], -1);
+    literal(&f->op[2].args[0], 0);
+    f = function("signed_edge");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 2);
+    literal(&f->op[0].args[0], 2147483646);
+    literal(&f->op[1].args[0], 2147483647);
+    f = function("descending");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
+    literal(&f->op[0].args[0], 8);
+    literal(&f->op[2].args[0], 4);
+    f = function("eight");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 32);
+    assert(count(function("nine"), types::CBR) == 1);
+    assert(count(function("too_large"), types::CBR) == 1);
+    f = function("stationary");
+    assert(count(f, types::CALL) == 1 && !count(f, types::RET));
+    exit_to(f, "head", 0, "body");
+    exit_to(f, "body", 0, "head");
+    assert(count(function("cross_sub"), types::CBR) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_bypassed_and_unproven_loops(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @take(%p: ptr) -> void;\nextern @sink(%x: i32) -> void;\n"
+             "func @bypass(%flag: i32) -> void {\nentry:\n  cbr i32 %flag, head(0), body(1)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 3\n  cbr i32 %test, body(%i), exit\n"
+             "body(%j: i32):\n  call void @sink(%j)\n  %next = add.wrap.i32 %j, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n"
+             "func @allocated() -> void {\nentry:\n  br head(0)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 3\n  cbr i32 %test, body, exit\n"
+             "body:\n  %slot = alloc 4, 4\n  call void @take(%slot)\n"
+             "  %next = add.wrap.i32 %i, 1\n  br head(%next)\nexit:\n  ret\n}\n"
+             "func @runtime_limit(%limit: i32) -> void {\nentry:\n  br head(0)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, %limit\n  cbr i32 %test, body, exit\n"
+             "body:\n  call void @sink(%i)\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n"
+             "func @runtime_start(%start: i32) -> void {\nentry:\n  br head(%start)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 3\n  cbr i32 %test, body, exit\n"
+             "body:\n  call void @sink(%i)\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n"
+             "func @xor_step() -> void {\nentry:\n  br head(1)\n"
+             "head(%i: i32):\n  %test = cmp ne i32 %i, 0\n  cbr i32 %test, body, exit\n"
+             "body:\n  call void @sink(%i)\n  %next = xor.i32 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\n}\n");
+    assert(count(function("bypass"), types::CBR) == 2);
+    assert(count(function("allocated"), types::CBR) == 1 && count(function("allocated"), types::ALLOC) == 1);
+    assert(count(function("runtime_limit"), types::CBR) == 1);
+    assert(count(function("runtime_start"), types::CBR) == 1);
+    assert(count(function("xor_step"), types::CBR) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void unfolds_multiple_loops_and_reversed_block_order(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\nextern @sink(%x: i32) -> void;\n"
+             "func @two() -> void {\nentry:\n  br pre\n"
+             "body:\n  call void @sink(%i)\n  %next = add.wrap.i32 %i, 1\n  br head(%next)\n"
+             "pre:\n  call void @sink(9)\n  br head(0)\n"
+             "head(%i: i32):\n  %test = cmp lt.u i32 %i, 2\n  %inverted = cmp eq i32 %test, 0\n"
+             "  cbr i32 %inverted, middle, body\n"
+             "middle:\n  call void @sink(8)\n  br second(3)\n"
+             "second(%j: i32):\n  %more = cmp lt.u i32 %j, 5\n  cbr i32 %more, again, exit\n"
+             "again:\n  call void @sink(%j)\n  %step = add.wrap.i32 %j, 1\n  br second(%step)\n"
+             "exit:\n  ret\n}\n");
+    const types::Function *f = function("two");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 6);
+    const types::Operation *pre = &f->op[block(f, "pre")->first];
+    literal(&pre[0].args[0], 9);
+    literal(&pre[1].args[0], 0);
+    literal(&pre[2].args[0], 1);
+    literal(&pre[3].args[0], 8);
+    literal(&pre[4].args[0], 3);
+    literal(&pre[5].args[0], 4);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_unrolled_operations_and_definitions_before_copying(void)
+{
+    for (unsigned extra = 0; extra < 4; ++extra) {
+        unsigned padding = extra < 2 ? types::MAX_IR_OPS - 10 + extra : types::MAX_VALUES - 15 + extra;
+        start_text();
+        put("extern @tick() -> void;\nextern @value() -> i32;\n"
+            "func @limit(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32) -> void {\n"
+            "entry:\n");
+        for (unsigned i = 0; i < padding; ++i) {
+            if (extra < 2) {
+                put("  call void @tick()\n");
+            } else {
+                put("  %v"); put_number(i); put(" = call i32 @value()\n");
+            }
+        }
+        put("  br head(0)\nhead(%i: i32):\n  %test = cmp lt.u i32 %i, 1\n"
+            "  cbr i32 %test, body, exit\nbody:\n  call void @tick()\n"
+            "  %next = add.wrap.i32 %i, 1\n  br head(%next)\nexit:\n  ret\n}\n");
+        optimize(text);
+        const types::Function *f = function("limit");
+        assert(count(f, types::CBR) == (extra & 1));
+        assert(count(f, types::CALL) == padding + 1);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void unfolds_a_wide_self_backedge_across_the_low_word_boundary(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\nextern @sink_wide(%x: i64) -> void;\n"
+             "func @wide() -> i64 {\nentry:\n  br head(4294967295)\nhead(%i: i64):\n"
+             "  call void @sink_wide(%i)\n  %next = add.wrap.i64 %i, 1\n"
+             "  %test = cmp lt.u i64 %i, 4294967297\n  cbr i32 %test, head(%next), exit\n"
+             "exit:\n  ret %i\n}\n");
+    const types::Function *f = function("wide");
+    assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
+    literal(&f->op[0].args[0], 4294967295L);
+    literal(&f->op[1].args[0], 4294967296L);
+    literal(&f->op[2].args[0], 4294967297L);
+    exit_to(f, "entry", 0, "exit");
+    literal(&last(f, "exit")->args[0], 4294967297L);
+}
+
 static const char promotion_module[] =
     "ir 1\ntarget riscv64-linux-lp64\n"
     /* Full-width accesses of each type; the stored values replace the loads. */
@@ -221,7 +752,9 @@ static const char promotion_module[] =
     "set_a:\n  store i32 %slot, 33\n  br join(9)\n"
     "set_b:\n  store i32 %slot, %flag\n  br join(10)\n"
     "unreachable_predecessor:\n  br join(1)\n"
-    "join(%existing: i32):\n  %value = load i32 %slot\n  %total = add.wrap.i32 %existing, %value\n"
+    "join(%existing: i32):\n  %value = load i32 %slot\n"
+    "  %existing_alias = add.wrap.i32 %existing, 0\n  %value_alias = mul.wrap.i32 %value, 1\n"
+    "  %total = add.wrap.i32 %existing_alias, %value_alias\n"
     "  ret %total\n}\n"
     /* Loop-carried slots; %copy stores a value that is itself a new header parameter. */
     "func @loop(%n: i32) -> i32 {\nentry:\n"
@@ -326,20 +859,19 @@ static void check_promotions(void)
 
     f = function("merge");
     promoted(f);
-    assert(f->blocks == 4 && f->block[3].argc == 2);
+    assert(f->blocks == 2 && block(f, "join")->argc == 2);
     parameter(f, "join", 0, "existing", types::I32);
     parameter(f, "join", 1, "ccx.ssa.0", types::I32);
-    op = last(f, "set_a");
-    assert(op->edges[0].argc == 2);
-    literal(&op->edges[0].args[0], 9);
-    literal(&op->edges[0].args[1], 33);
-    op = last(f, "set_b");
-    assert(op->edges[0].argc == 2);
-    literal(&op->edges[0].args[0], 10);
-    named(&op->edges[0].args[1], "flag");
+    op = last(f, "entry");
+    assert(op->kind == types::CBR && op->payload.edges[0].argc == 2 && op->payload.edges[1].argc == 2);
+    literal(&op->payload.edges[0].args[0], 9);
+    literal(&op->payload.edges[0].args[1], 33);
+    literal(&op->payload.edges[1].args[0], 10);
+    named(&op->payload.edges[1].args[1], "flag");
     op = defining(f, "total");
     named(&op->args[0], "existing");
     named(&op->args[1], "ccx.ssa.0");
+    assert(!defined(f, "existing_alias") && !defined(f, "value_alias"));
 
     f = function("loop");
     promoted(f);
@@ -348,15 +880,15 @@ static void check_promotions(void)
     parameter(f, "head", 1, "ccx.ssa.1", types::I32);
     parameter(f, "head", 2, "ccx.ssa.2", types::I32);
     op = last(f, "entry");
-    assert(op->kind == types::BR && op->edges[0].argc == 3);
-    literal(&op->edges[0].args[0], 0);
-    literal(&op->edges[0].args[1], 0);
-    literal(&op->edges[0].args[2], 0);
+    assert(op->kind == types::BR && op->payload.edges[0].argc == 3);
+    literal(&op->payload.edges[0].args[0], 0);
+    literal(&op->payload.edges[0].args[1], 0);
+    literal(&op->payload.edges[0].args[2], 0);
     op = last(f, "body");
-    assert(op->edges[0].argc == 3);
-    named(&op->edges[0].args[0], "i2");
-    named(&op->edges[0].args[1], "s2");
-    named(&op->edges[0].args[2], "ccx.ssa.0");
+    assert(op->payload.edges[0].argc == 3);
+    named(&op->payload.edges[0].args[0], "i2");
+    named(&op->payload.edges[0].args[1], "s2");
+    named(&op->payload.edges[0].args[2], "ccx.ssa.0");
     op = defining(f, "s2");
     named(&op->args[0], "ccx.ssa.1");
     named(&op->args[1], "ccx.ssa.0");
@@ -374,31 +906,33 @@ static void check_promotions(void)
     promoted(f);
     parameter(f, "join", 0, "ccx.ssa.10", types::I32);
     parameter(f, "join", 1, "ccx.ssa.11", types::I64);
-    literal(&last(f, "left")->edges[0].args[0], 1);
-    literal(&last(f, "left")->edges[0].args[1], 3);
-    literal(&last(f, "right")->edges[0].args[0], 2);
-    literal(&last(f, "right")->edges[0].args[1], 4);
+    op = last(f, "entry");
+    assert(op->kind == types::CBR);
+    literal(&op->payload.edges[0].args[0], 1);
+    literal(&op->payload.edges[0].args[1], 3);
+    literal(&op->payload.edges[1].args[0], 2);
+    literal(&op->payload.edges[1].args[1], 4);
     named(&defining(f, "sum")->args[0], "ccx.ssa.10");
 
     f = function("early_join");
     promoted(f);
     assert(abi::ir_block(f, "join") == 1);
     parameter(f, "join", 0, "ccx.ssa.0", types::I32);
-    literal(&last(f, "a")->edges[0].args[0], 1);
-    literal(&last(f, "b")->edges[0].args[0], 2);
+    literal(&last(f, "entry")->payload.edges[0].args[0], 1);
+    literal(&last(f, "entry")->payload.edges[1].args[0], 2);
     named(&last(f, "join")->args[0], "ccx.ssa.0");
 
     f = function("second_edge");
     promoted(f);
     op = last(f, "entry");
-    assert(op->kind == types::CBR && op->edges[0].argc == 0 && op->edges[1].argc == 1);
-    literal(&op->edges[1].args[0], 5);
-    literal(&last(f, "mid")->edges[0].args[0], 6);
+    assert(op->kind == types::CBR && op->payload.edges[0].argc == 1 && op->payload.edges[1].argc == 1);
+    literal(&op->payload.edges[0].args[0], 6);
+    literal(&op->payload.edges[1].args[0], 5);
     named(&last(f, "join")->args[0], "ccx.ssa.0");
 
     f = function("same_target");
     promoted(f);
-    assert(block(f, "head")->argc == 1 && !block(f, "exit")->argc && !block(f, "after")->argc);
+    assert(block(f, "head")->argc == 1 && abi::ir_block(f, "exit") < 0 && !block(f, "after")->argc);
     named(&last(f, "after")->args[0], "ccx.ssa.0");
 
     f = function("layout");
@@ -421,11 +955,14 @@ static void check_promotions(void)
  * A join with PARAMS parameters receives two slots; each new parameter needs room. The join
  * is block 1, the first block that the parameter checks visit.
  */
-static void join_text(unsigned params, unsigned slots)
+static void join_text(unsigned params, unsigned slots, const char *shared_value)
 {
     unsigned i, side;
+    const char *initial[] = {shared_value ? shared_value : "1", shared_value ? shared_value : "3"};
     start_text();
-    put("func @main(%flag: i32) -> i32 {\nentry:\n  %a = alloc 4, 4\n  %b = alloc 4, 4\n");
+    put("func @main(%flag: i32, %input: i32) -> i32 {\nentry:\n  %a = alloc 4, 4\n  %b = alloc 4, 4\n");
+    if (shared_value && shared_value[0] == '%')
+        put("  %origin = alloc 4, 4\n  store i32 %origin, %input\n  %shared = load i32 %origin\n");
     put("  cbr i32 %flag, left, right\njoin(");
     for (i = 0; i < params; ++i) {
         put(i ? ", %p" : "%p");
@@ -434,12 +971,28 @@ static void join_text(unsigned params, unsigned slots)
     }
     put("):\n  %va = load i32 %a\n");
     put(slots == 2 ? "  %vb = load i32 %b\n" : "  %vb = add.wrap.i32 0, 0\n");
-    put("  %sum = add.wrap.i32 %va, %vb\n  ret %sum\n");
+    put("  %sum0 = add.wrap.i32 %va, %vb\n");
+    for (i = 0; i < params; ++i) {
+        put("  %sum");
+        put_number(i + 1);
+        put(" = add.wrap.i32 %sum");
+        put_number(i);
+        put(", %p");
+        put_number(i);
+        put("\n");
+    }
+    put("  ret %sum");
+    put_number(params);
+    put("\n");
     for (side = 0; side < 2; ++side) {
-        put(side ? "right:\n  store i32 %a, 3\n  store i32 %b, 4\n  br join("
-                 : "left:\n  store i32 %a, 1\n  store i32 %b, 2\n  br join(");
-        for (i = 0; i < params; ++i)
-            put(i ? ", 0" : "0");
+        put(side ? "right:\n  store i32 %a, " : "left:\n  store i32 %a, ");
+        put(initial[side]);
+        put(side ? "\n  store i32 %b, 4\n  br join(" : "\n  store i32 %b, 2\n  br join(");
+        for (i = 0; i < params; ++i) {
+            if (i)
+                put(", ");
+            put_number(side);
+        }
         put(")\n");
     }
     put("}\n");
@@ -454,7 +1007,7 @@ void promotes_scalar_slots(void)
     check_promotions();
 
     /* The second slot would exceed the parameter limit of the join. */
-    join_text(31, 2);
+    join_text(31, 2, nullptr);
     optimize(text);
     f = function("main");
     assert(block(f, "join")->argc == 32);
@@ -462,11 +1015,25 @@ void promotes_scalar_slots(void)
     parameter(f, "join", 31, "ccx.ssa.0", types::I32);
     assert(defining(f, "vb")->kind == types::LOAD);
 
-    join_text(32, 1);
+    join_text(32, 1, nullptr);
     optimize(text);
     f = function("main");
     assert(block(f, "join")->argc == 32);
     assert(defined(f, "a") && defining(f, "va")->kind == types::LOAD);
+
+    /* Identical values in separate stores need no extra parameter at a full join. */
+    join_text(32, 1, "%shared");
+    optimize(text);
+    f = function("main");
+    assert(block(f, "join")->argc == 32);
+    assert(!defined(f, "a") && !defined(f, "origin") && !defined(f, "va"));
+    named(&defining(f, "sum1")->args[0], "input");
+
+    join_text(32, 1, "42");
+    optimize(text);
+    f = function("main");
+    assert(block(f, "join")->argc == 32 && !defined(f, "a"));
+    literal(&defining(f, "sum1")->args[1], 42);
 }
 
 /* Integer operations fold at their own width, wrap, and keep sign-extended results. */
@@ -535,10 +1102,10 @@ static void check_folded_call(const char *name, const types::int64_t *expected, 
     types::Function *f = function(name);
     const types::Operation *call = &f->op[0];
     unsigned i;
-    assert(f->operations == 2 && f->definitions == 0);
+    assert(f->operations == 2 && f->definitions == f->argc);
     assert(call->kind == types::CALL && call->argc == argc);
     for (i = 0; i < argc; ++i)
-        literal(&call->args[i], expected[i]);
+        literal(abi::ir_argument(call, i), expected[i]);
 }
 
 #test
@@ -571,7 +1138,7 @@ void folds_constants(void)
     call = last(f, "entry") - 1;
     assert(call->kind == types::CALL);
     for (i = 0; i < 10; ++i)
-        named(&call->args[i], kept[i]);
+        named(abi::ir_argument(call, i), kept[i]);
     /* The unused division and remainder stay because they may trap. */
     assert(defining(f, "rem")->kind == types::BINARY && defined(f, "unused_div"));
     literal(&defining(f, "div")->args[0], 43);
@@ -627,7 +1194,7 @@ static const char dead_code_module[] =
      * edges. The escaping slot makes promotion scan every operand.
      */
     "extern @a_function_whose_name_fills_most_of_the_name_buffer_of_an_operation_xx() -> void;\n"
-    "extern @hold(%p: ptr) -> void;\n"
+    "extern @hold(%p: ptr) -> void;\nextern @consume(%n: i32) -> void;\n"
     "func @probe(%x: i32) -> void {\nentry:\n  %slot = alloc 4, 4\n  call void @hold(%slot)\n"
     "  %v = add.wrap.i32 %x, 1\n  cbr i32 %x, next, wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,"
     " 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, %v)\n"
@@ -637,7 +1204,7 @@ static const char dead_code_module[] =
     "wide(%w0: i32, %w1: i32, %w2: i32, %w3: i32, %w4: i32, %w5: i32, %w6: i32, %w7: i32, %w8: i32,"
     " %w9: i32, %w10: i32, %w11: i32, %w12: i32, %w13: i32, %w14: i32, %w15: i32, %w16: i32, %w17: i32,"
     " %w18: i32, %w19: i32, %w20: i32, %w21: i32, %w22: i32, %w23: i32, %w24: i32, %w25: i32, %w26: i32,"
-    " %w27: i32, %w28: i32, %w29: i32, %w30: i32, %w31: i32):\n  ret\n}\n"
+    " %w27: i32, %w28: i32, %w29: i32, %w30: i32, %w31: i32):\n  call void @consume(%w31)\n  ret\n}\n"
     /* Promotion marks operations of the first function; the marks must not leak. */
     "func @promoted(%x: i32) -> i32 {\nentry:\n"
     "  %slot = alloc 4, 4\n  store i32 %slot, %x\n  %v = load i32 %slot\n  ret %v\n}\n"
@@ -661,14 +1228,14 @@ void removes_dead_code(void)
            defined(f, "used") && defined(f, "wide") && defined(f, "result") && defined(f, "indirect"));
 
     f = function("blocks");
-    assert(f->blocks == 4 && f->definitions == 9);
+    assert(f->blocks == 3 && f->definitions == 9);
     assert(abi::ir_block(f, "entry") == 0 && abi::ir_block(f, "result") == 1 && abi::ir_block(f, "setup") == 2 &&
-           abi::ir_block(f, "other") == 3);
+           abi::ir_block(f, "other") < 0);
     assert(f->op[0].kind == types::ALLOC && f->op[0].size == 4 && f->op[0].alignment == 4);
     assert(f->def[f->op[0].result].block == 0 && f->block[0].end == 2);
     parameter(f, "result", 0, "value", types::I32);
     parameter(f, "result", 1, "other", types::I64);
-    named(&last(f, "setup")->edges[0].args[1], "wide");
+    named(&last(f, "setup")->payload.edges[0].args[1], "wide");
     assert(!defined(f, "dead_value") && !defined(f, "unused"));
 
     f = function("two_objects");
@@ -679,7 +1246,7 @@ void removes_dead_code(void)
     assert(f->operations == 6 && f->definitions == 4);
     op = &f->op[1];
     assert(op->kind == types::CALL && op->return_layout.size == 16);
-    named(&op->destination, "aggregate");
+    named(&op->payload.call.destination, "aggregate");
     assert(defined(f, "aggregate") && defined(f, "function") && defined(f, "r") && !defined(f, "unused"));
     named(&last(f, "entry")->args[0], "n");
 
@@ -694,13 +1261,29 @@ void removes_dead_code(void)
 
     f = function("probe");
     assert(f->blocks == 4);
-    named(&last(f, "entry")->edges[1].args[31], "v");
+    const types::Edge *wide = &last(f, "entry")->payload.edges[1];
+    assert(wide->argc == 1);
+    named(&wide->args[0], "v");
+    parameter(f, "wide", 0, "w31", types::I32);
 
     f = function("promoted");
     assert(f->operations == 1);
     named(&f->op[0].args[0], "x");
     f = function("kept");
     assert(f->operations == 3 && f->op[0].kind == types::STORE && f->op[1].kind == types::LOAD);
+
+    optimize(abi::host_read("tests/ir/dead_parameters.ir"));
+    f = function("cycle");
+    parameter(f, "head", 1, "keep", types::I64);
+    assert(block(f, "head")->argc == 2 && block(f, "latch")->argc == 1);
+    assert(!defined(f, "dead_x") && !defined(f, "dead_y") && !defined(f, "dead_next"));
+    assert(!defined(f, "unused") && count(f, types::CALL) == 1 && count(f, types::LOAD) == 1);
+    named(&exit_to(f, "head", 0, "latch")->args[0], "keep");
+    named(&exit_to(f, "head", 1, "done")->args[0], "keep");
+    f = function("select");
+    assert(count(f, types::CALL) == 2 && last(f, "entry")->kind == types::BR);
+    f = function("checked");
+    assert(defined(f, "unused_division") && !defined(f, "unused_quotient"));
 }
 
 static const char propagation_module[] =
@@ -745,24 +1328,22 @@ void propagates_and_simplifies(void)
     optimize(propagation_module);
 
     f = function("flow");
-    op = defining(f, "q");
-    named(&op->args[0], "p");
-    literal(&op->args[1], 0);
-    op = last(f, "entry") - 4;
+    assert(!defined(f, "q"));
+    op = defining(f, "r") - 1;
     assert(op->kind == types::STORE);
-    named(&op->args[0], "q");
+    named(&op->args[0], "p");
     literal(&op->args[1], 42);
     op = defining(f, "r");
     literal(&op->args[0], 42);
     literal(&op->args[1], 42);
     op = defining(f, "s");
-    named(&op->callee, "fp");
+    named(&op->payload.call.callee, "fp");
     literal(&op->args[0], 42);
     literal(&op->args[1], 21);
     op = last(f, "entry");
-    assert(op->kind == types::BR && op->edges[0].argc == 2);
-    literal(&op->edges[0].args[0], 42);
-    named(&op->edges[0].args[1], "t");
+    assert(op->kind == types::BR && op->payload.edges[0].argc == 1);
+    literal(&op->payload.edges[0].args[0], 42);
+    assert(!defined(f, "t"));
     /* Block parameters are not constants even when an edge passes one. */
     op = defining(f, "w");
     named(&op->args[0], "u");
@@ -772,34 +1353,35 @@ void propagates_and_simplifies(void)
 
     f = function("second");
     op = last(f, "entry");
-    assert(op->kind == types::CBR && op->edges[1].argc == 2);
-    named(&op->edges[1].args[0], "v");
-    literal(&op->edges[1].args[1], 5);
+    assert(op->kind == types::CBR && op->payload.edges[1].argc == 2);
+    named(&op->payload.edges[1].args[0], "v");
+    literal(&op->payload.edges[1].args[1], 5);
     assert(!defined(f, "c"));
 
     f = function("taken");
     assert(f->blocks == 2 && f->operations == 2);
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "yes"));
-    literal(&op->edges[0].args[0], 7);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "yes"));
+    literal(&op->payload.edges[0].args[0], 7);
     f = function("skipped");
     assert(f->blocks == 2 && f->operations == 2);
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "answer") && op->edges[0].argc == 1);
-    literal(&op->edges[0].args[0], 42);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "answer") && op->payload.edges[0].argc == 1);
+    literal(&op->payload.edges[0].args[0], 42);
     f = function("wide");
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "high") && f->blocks == 2);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "high") && f->blocks == 2);
     f = function("negative");
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "set") && f->blocks == 2);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "set") && f->blocks == 2);
     f = function("unknown");
     op = last(f, "entry");
     assert(op->kind == types::CBR && f->blocks == 3);
     named(&op->args[0], "flag");
-    assert(!abi::strcmp(op->edges[0].label, "one") && !abi::strcmp(op->edges[1].label, "two"));
+    assert(!abi::strcmp(op->payload.edges[0].label, "one") && !abi::strcmp(op->payload.edges[1].label, "two"));
     f = function("inner");
-    assert(f->blocks == 5 && count(f, types::CBR) == 0 && count(f, types::UNREACHABLE) == 0);
+    assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "fourth"));
 }
 
 /* Slots stay in memory when promotion could change behaviour. */
@@ -810,7 +1392,7 @@ void keeps_unpromotable_slots(void)
     static const char *const kept[] = {
         "maybe_uninitialized", "narrow", "mixed_types", "escapes_to_call", "address_stored", "volatile_load",
         "volatile_store", "wide_access", "narrow_access", "overaligned_access", "underaligned_slot",
-        "small_slot", "large_slot", "aggregate_destination", "pointer_arithmetic", "loop_uninitialized"
+        "small_slot", "aggregate_destination", "pointer_arithmetic", "loop_uninitialized"
     };
     unsigned i;
     optimize("ir 1\ntarget riscv64-linux-lp64\n"
@@ -838,15 +1420,13 @@ void keeps_unpromotable_slots(void)
              "func @wide_access() -> i64 {\nentry:\n"
              "  %slot = alloc 4, 4\n  store i64 %slot, 1\n  %value = load i64 %slot\n  ret %value\n}\n"
              "func @narrow_access() -> i32 {\nentry:\n"
-             "  %slot = alloc 8, 8\n  store i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
+             "  %slot = alloc 8, 8\n  store i64 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
              "func @overaligned_access() -> i32 {\nentry:\n"
              "  %slot = alloc 4, 4\n  store i32 %slot, 1, align 8\n  %value = load i32 %slot\n  ret %value\n}\n"
              "func @underaligned_slot() -> i32 {\nentry:\n"
              "  %slot = alloc 4, 2\n  store i32 %slot, 1\n  %value = load i32 %slot\n  ret %value\n}\n"
              "func @small_slot() -> i32 {\nentry:\n"
              "  %slot = alloc 2, 4\n  store i16 %slot, 1\n  %value = load i16s %slot\n  ret %value\n}\n"
-             "func @large_slot() -> i64 {\nentry:\n"
-             "  %slot = alloc 16, 16\n  store i64 %slot, 1\n  %value = load i64 %slot\n  ret %value\n}\n"
              "func @aggregate_destination() -> i64 {\nentry:\n"
              "  %slot = alloc 8, 8\n  call byval(8, 8) %slot, @make()\n  %value = load i64 %slot\n  ret %value\n}\n"
              "func @pointer_arithmetic() -> i32 {\nentry:\n"
@@ -862,6 +1442,176 @@ void keeps_unpromotable_slots(void)
         assert(defining(f, "slot")->kind == types::ALLOC);
         assert(defining(f, "value")->kind == types::LOAD);
     }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void promotes_disjoint_aggregate_fields(void)
+{
+    const types::Function *f;
+    const types::Operation *term, *call;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @consume(%length: i64, %base: ptr) -> i64;\n"
+             "func @merge(%flag: i32, %p: ptr, %q: ptr) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %len = ptradd %slot, 8\n  cbr i32 %flag, left, right\n"
+             "join:\n  %field = ptradd %slot, 8\n  %length = load i64 %field, align 8\n"
+             "  %base = load ptr %slot, align 8\n  %result = call i64 @consume(%length, %base)\n  ret %result\n"
+             "left:\n  %end = ptradd %len, 8\n  %back = ptradd %end, -8\n"
+             "  store i64 %back, 40, align 8\n  store ptr %slot, %p, align 8\n  br join\n"
+             "right:\n  store i64 %len, 30, align 8\n  store ptr %slot, %q, align 8\n  br join\n}\n"
+             "func @later_definition(%input: i32) -> i32 {\nentry:\n  br setup\n"
+             "use:\n  %result = load i32 %address, align 4\n  ret %result\n"
+             "setup:\n  %slot = alloc 65536, 4\n  %address = ptradd %slot, 65532\n"
+             "  %end = ptradd %address, 4\n  %back = ptradd %end, -4\n"
+             "  store i32 %back, %input, align 4\n  br use\n}\n"
+             "func @packed() -> i32 {\nentry:\n"
+             "  %slot = alloc 12, 4\n  %middle = ptradd %slot, 4\n  %end = ptradd %middle, 4\n"
+             "  %base = ptradd %middle, -4\n  store i32 %base, 3\n  store i32 %middle, 9\n  store i32 %end, 30\n"
+             "  %a = load i32 %slot\n  %b = load i32 %middle\n  %c = load i32 %end\n"
+             "  %first = add.wrap.i32 %a, %b\n  %sum = add.wrap.i32 %first, %c\n  ret %sum\n}\n"
+             "func @objects(%p: ptr) -> i64 {\nentry:\n"
+             "  %a = alloc 16, 8\n  %b = alloc 16, 8\n  %a1 = ptradd %a, 8\n  %b1 = ptradd %b, 8\n"
+             "  store i64 %a1, 42\n  store ptr %b1, %p\n  %wide = load i64 %a1\n  %base = load ptr %b1\n"
+             "  %result = call i64 @consume(%wide, %base)\n  ret %result\n}\n"
+             "func @partial(%flag: i32) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %maybe = ptradd %slot, 8\n  store i64 %slot, 17\n"
+             "  cbr i32 %flag, initialize, finish\n"
+             "initialize:\n  store i64 %maybe, 25\n  br finish\n"
+             "finish:\n  %a = load i64 %slot\n  %b = load i64 %maybe\n"
+             "  %sum = add.wrap.i64 %a, %b\n  ret %sum\n}\n");
+    f = function("merge");
+    promoted(f);
+    assert(!count(f, types::PTRADD) && f->blocks == 2);
+    parameter(f, "join", 0, "ccx.ssa.0", types::I64);
+    parameter(f, "join", 1, "ccx.ssa.1", types::PTR);
+    term = last(f, "entry");
+    literal(&term->payload.edges[0].args[0], 40);
+    named(&term->payload.edges[0].args[1], "p");
+    literal(&term->payload.edges[1].args[0], 30);
+    named(&term->payload.edges[1].args[1], "q");
+    call = defining(f, "result");
+    named(&call->args[0], "ccx.ssa.0");
+    named(&call->args[1], "ccx.ssa.1");
+    f = function("later_definition");
+    promoted(f);
+    named(&last(f, "use")->args[0], "input");
+    f = function("packed");
+    promoted(f);
+    literal(&last(f, "entry")->args[0], 42);
+    f = function("objects");
+    promoted(f);
+    call = defining(f, "result");
+    literal(&call->args[0], 42);
+    named(&call->args[1], "p");
+    f = function("partial");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1 && count(f, types::STORE) == 1);
+    literal(&defining(f, "sum")->args[1], 17);
+    named(&defining(f, "sum")->args[0], "b");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void retains_aggregate_storage_for_unsafe_fields(void)
+{
+    static const char *const kept[] = {
+        "escape_field", "branch_argument", "overlap_upper", "volatile_field", "dynamic_field",
+        "one_past", "overaligned_field", "narrow_field", "wrapping_offset", "outside_left",
+        "pointer_value", "misaligned_field", "partial_tail", "outside_right"
+    };
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @escape(%p: ptr) -> void;\n"
+             "func @escape_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  %alias = ptradd %address, 0\n"
+             "  store i64 %slot, 2\n  call void @escape(%alias)\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @branch_argument() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 5\n  br use(%address)\n"
+             "use(%p: ptr):\n  store i64 %p, 6\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @overlap_upper() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %upper = ptradd %slot, 12\n  %wide = ptradd %slot, 8\n"
+             "  store i32 %upper, 3\n  store i64 %wide, 4\n  %value = load i64 %wide\n  ret %value\n}\n"
+             "func @volatile_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store volatile i64 %address, 9, align 8\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @dynamic_field(%offset: i64) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, %offset\n  store i64 %slot, 2\n"
+             "  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @one_past() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 16\n  store i64 %slot, 2\n"
+             "  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @overaligned_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 12\n  store i64 %slot, 2\n"
+             "  store i32 %address, 9, align 8\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @narrow_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store i8 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @wrapping_offset() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %interior = ptradd %slot, 8\n  %address = ptradd %interior, 9223372036854775807\n"
+             "  store i64 %slot, 2\n  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @outside_left() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %interior = ptradd %slot, 8\n  %address = ptradd %interior, -16\n"
+             "  store i64 %slot, 2\n  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @pointer_value(%sink: ptr) -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store ptr %sink, %address\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @misaligned_field() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %address = ptradd %slot, 4\n"
+             "  store i64 %address, 9, align 4\n  %value = load i64 %address, align 4\n  ret %value\n}\n"
+             "func @partial_tail() -> i64 {\nentry:\n"
+             "  %slot = alloc 12, 8\n  %address = ptradd %slot, 8\n  store i64 %slot, 2\n"
+             "  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n"
+             "func @outside_right() -> i64 {\nentry:\n"
+             "  %slot = alloc 16, 8\n  %interior = ptradd %slot, 8\n  %address = ptradd %interior, 16\n"
+             "  store i64 %slot, 2\n  store i64 %address, 9\n  %value = load i64 %slot\n  ret %value\n}\n");
+    for (i = 0; i < sizeof kept / sizeof kept[0]; ++i) {
+        const types::Function *f = function(kept[i]);
+        assert(defining(f, "slot")->kind == types::ALLOC);
+        assert(defining(f, "value")->kind == types::LOAD);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_internal_stack_objects_beyond_text_limit(void)
+{
+    types::Function *f;
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @large() -> i32 {\nentry:\n"
+          "  %slot = alloc 65536, 4\n  %low = ptradd %slot, 4\n  %high = ptradd %slot, 65540\n"
+          "  store i32 %low, 21\n  store i32 %high, 47\n  %value = load i32 %low\n  ret %value\n}\n");
+    f = function("large");
+    f->op[0].size = 65544;
+    run_passes();
+    assert(defining(f, "slot")->size == 65544 && defining(f, "value")->kind == types::LOAD);
+}
+
+/* Exercise the O0 lowering policy using the IR pass alone. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void lowers_only_whole_scalar_slots_in_wasm_o0(void)
+{
+    const types::Function *f;
+    load_target();
+    target.format = types::OBJECT_WASM;
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @scalar() -> i64 {\nentry:\n"
+          "  %small = alloc 4, 4\n  %wide = alloc 8, 8\n  store i32 %small, 21\n  store i64 %wide, 22\n"
+          "  %a = load i32 %small\n  %b = load i64 %wide\n  %sext = sext i64 %a\n"
+          "  %result = add.wrap.i64 %sext, %b\n  ret %result\n}\n"
+          "func @fields() -> i64 {\nentry:\n"
+          "  %record = alloc 16, 8\n  %address = ptradd %record, 8\n  store i64 %address, 42\n"
+          "  %result = load i64 %address\n  ret %result\n}\n"
+          "func @incomplete() -> i32 {\nentry:\n"
+          "  %slot = alloc 8, 8\n  store i32 %slot, 42\n  %result = load i32 %slot\n  ret %result\n}\n");
+    abi::ir_prepare(&module, &target, types::OPT_NONE);
+    f = function("scalar");
+    promoted(f);
+    literal(&defining(f, "sext")->args[0], 21);
+    literal(&defining(f, "result")->args[1], 22);
+    f = function("fields");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1);
+    f = function("incomplete");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1);
 }
 
 /*
@@ -926,8 +1676,13 @@ static void check_chain(void)
         numbered(n, 'n', k);
         assert(op->kind == types::BINARY && !abi::strcmp(f->def[op->result].name, n));
         literal(&op->args[1], k);
-        assert(op[1].kind == types::CBR && op[1].edges[1].argc == 1);
-        named(&op[1].edges[1].args[0], n);
+        if (k == 254) {
+            assert(op[1].kind == types::BR && op[1].payload.edges[0].argc == 1);
+            named(&op[1].payload.edges[0].args[0], n);
+        } else {
+            assert(op[1].kind == types::CBR && op[1].payload.edges[1].argc == 1);
+            named(&op[1].payload.edges[1].args[0], n);
+        }
     }
 }
 
@@ -1041,12 +1796,1464 @@ void ignores_stale_heap_contents(void)
     put("  ret %v79\n}\n");
     parse(text);
     f = function("chain");
-    /* The constant table of the propagation pass has one 16-byte entry per definition. */
-    dirty_heap(f->definitions * 16);
+    /* The value table of the propagation pass has one 24-byte entry per definition. */
+    dirty_heap(f->definitions * 24);
     run_passes();
     assert(f->operations == 80 && f->definitions == 80);
     named(&f->op[0].args[0], "x");
     named(&last(f, "entry")->args[0], "v79");
+}
+
+/* Compose edge arguments in order and distinguish different values for the same destination. */
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void threads_forwarding_blocks(void)
+{
+    types::Function *f;
+    const types::Operation *term;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @select(%flag: i32, %a: i32, %b: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %flag, first(%a, %b), join(%b, %a, 3)\n"
+             "first(%x: i32, %y: i32):\n  br second(%y, %x)\n"
+             "second(%p: i32, %q: i32):\n  br third(%p, %q)\n"
+             "join(%left: i32, %right: i32, %extra: i32):\n"
+             "  %sum = add.wrap.i32 %left, %extra\n  %result = sub.wrap.i32 %sum, %right\n  ret %result\n"
+             "third(%u: i32, %v: i32):\n  br join(%v, %u, 3)\n}\n"
+             "func @different_literals(%flag: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %flag, done(19), done(31)\n"
+             "done(%result: i32):\n  ret %result\n}\n");
+    f = function("select");
+    assert(f->blocks == 2);
+    term = last(f, "entry");
+    assert(term->kind == types::CBR);
+    assert(!abi::strcmp(term->payload.edges[0].label, "join") && !abi::strcmp(term->payload.edges[1].label, "join"));
+    assert(term->payload.edges[0].argc == 2 && term->payload.edges[1].argc == 2);
+    named(&term->payload.edges[0].args[0], "a");
+    named(&term->payload.edges[0].args[1], "b");
+    named(&term->payload.edges[1].args[0], "b");
+    named(&term->payload.edges[1].args[1], "a");
+    literal(&defining(f, "sum")->args[1], 3);
+    run_passes();
+    assert(f->blocks == 2 && last(f, "entry")->kind == types::CBR);
+    term = last(function("different_literals"), "entry");
+    assert(term->kind == types::CBR);
+    literal(&term->payload.edges[0].args[0], 19);
+    literal(&term->payload.edges[1].args[0], 31);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void folds_equal_edges_but_keeps_the_condition_effects(void)
+{
+    types::Function *f;
+    const types::Operation *term;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @effect() -> i32;\n"
+             "func @choose(%input: i32) -> i32 {\nentry:\n"
+             "  %condition = call i32 @effect()\n"
+             "  cbr i32 %condition, first(%input), join(%input, 3)\n"
+             "first(%x: i32):\n  br join(%x, 3)\n"
+             "join(%a: i32, %b: i32):\n  %result = add.wrap.i32 %a, %b\n  ret %result\n}\n"
+             "func @cascade(%input: i32) -> i32 {\nentry:\n  br check(%input)\n"
+             "check(%value: i32):\n  %condition = cmp eq i32 %value, 0\n"
+             "  cbr i32 %condition, relay(%value), done(%value)\n"
+             "relay(%x: i32):\n  br done(%x)\n"
+             "done(%result: i32):\n  ret %result\n}\n");
+    f = function("choose");
+    assert(f->blocks == 2 && count(f, types::CALL) == 1);
+    term = last(f, "entry");
+    assert(term->kind == types::BR && !abi::strcmp(term->payload.edges[0].label, "join"));
+    named(&term->payload.edges[0].args[0], "input");
+    literal(&term->payload.edges[0].args[1], 3);
+    f = function("cascade");
+    assert(f->blocks == 2 && f->operations == 2);
+    term = last(f, "entry");
+    assert(term->kind == types::BR && !abi::strcmp(term->payload.edges[0].label, "done"));
+    named(&term->payload.edges[0].args[0], "input");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_escaping_parameters_and_forwarding_cycles(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @keep(%flag: i32, %input: i32) -> i32 {\nentry:\n"
+             "  cbr i32 %flag, keep(%input), first(1)\n"
+             "keep(%value: i32):\n  br done\n"
+             "done:\n  ret %value\n"
+             "first(%x: i32):\n  br second(%x)\n"
+             "second(%y: i32):\n  br first(%y)\n}\n"
+             "extern @again() -> i32;\n"
+             "func @entry_loop(%a: i32, %b: i32) -> i32 {\n"
+             "entry:\n  br relay(%b, %a)\n"
+             "relay(%x: i32, %y: i32):\n  br body(%y, %x)\n"
+             "body(%p: i32, %q: i32):\n  %more = call i32 @again()\n  cbr i32 %more, entry, done\n"
+             "done:\n  %sum = add.wrap.i32 %p, %q\n  ret %sum\n}\n");
+    f = function("keep");
+    assert(f->blocks == 6);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "keep"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "ccx.preheader.1"));
+    assert(!last(f, "entry")->payload.edges[1].argc);
+    exit_to(f, "ccx.preheader.1", 0, "first");
+    named(&last(f, "done")->args[0], "value");
+    assert(!exit_to(f, "first", 0, "second")->argc);
+    assert(!exit_to(f, "second", 0, "first")->argc);
+    f = function("entry_loop");
+    assert(f->blocks == 3);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "body"));
+    assert(!abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
+    assert(!last(f, "entry")->payload.edges[0].argc && !last(f, "body")->payload.edges[0].argc);
+    named(&defining(f, "sum")->args[0], "a");
+    named(&defining(f, "sum")->args[1], "b");
+    run_passes();
+    assert(f->blocks == 3 && !abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
+    optimize(abi::host_read("tests/ir/linear_blocks.ir"));
+    f = function("linear");
+    assert(abi::ir_block(f, "middle") < 0 && abi::ir_block(f, "tail") < 0);
+    const types::Block *chain = block(f, "first");
+    assert(f->op[chain->first].kind == types::LOAD && f->op[chain->first + 1].kind == types::STORE);
+    assert(f->op[chain->first + 2].kind == types::LOAD);
+    const types::Operation *sum = defining(f, "sum");
+    named(&sum->args[0], "before");
+    named(&sum->args[1], "current");
+    named(&exit_to(f, "first", 0, "finish")->args[0], "sum");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void normalizes_nested_loops_and_preserves_edge_arguments(void)
+{
+    types::Function *f;
+    const types::Operation *term;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @nested(%ccx.loop.arg.0: i64, %enter: i32, %again: i32) -> i64 {\n"
+             "ccx.preheader.1:\n  cbr i32 %enter, outer(5, 1), outer(9, 2)\n"
+             "outer(%total: i64, %step: i64):\n  cbr i32 %enter, inner(%total), done\n"
+             "inner(%index: i64):\n  %next = add.wrap.i64 %index, %ccx.loop.arg.0\n"
+             "  cbr i32 %again, inner(%next), latch\n"
+             "latch:\n  %weighted = add.wrap.i64 %next, %step\n  %sum = add.wrap.i64 %weighted, %total\n"
+             "  cbr i32 %again, outer(%sum, %step), done\n"
+             "done:\n  ret %total\n}\n");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        f = function("nested");
+        assert(f->blocks == 7);
+        term = last(f, "ccx.preheader.1");
+        assert(term->kind == types::CBR && term->payload.edges[0].argc == 2 && term->payload.edges[1].argc == 2);
+        assert(!abi::strcmp(term->payload.edges[0].label, "ccx.preheader.2"));
+        assert(!abi::strcmp(term->payload.edges[1].label, "ccx.preheader.2"));
+        literal(&term->payload.edges[0].args[0], 5);
+        literal(&term->payload.edges[1].args[0], 9);
+        literal(&term->payload.edges[0].args[1], 1);
+        literal(&term->payload.edges[1].args[1], 2);
+        parameter(f, "ccx.preheader.2", 0, "ccx.loop.arg.1", types::I64);
+        parameter(f, "ccx.preheader.2", 1, "ccx.loop.arg.2", types::I64);
+        parameter(f, "ccx.preheader.3", 0, "ccx.loop.arg.3", types::I64);
+        term = last(f, "ccx.preheader.2");
+        assert(term->kind == types::BR && term->payload.edges[0].argc == 1);
+        assert(!abi::strcmp(term->payload.edges[0].label, "outer"));
+        named(&term->payload.edges[0].args[0], "ccx.loop.arg.1");
+        named(&defining(f, "weighted")->args[1], "ccx.loop.arg.2");
+        term = last(f, "ccx.preheader.3");
+        assert(term->kind == types::BR && term->payload.edges[0].argc == 1);
+        assert(!abi::strcmp(term->payload.edges[0].label, "inner"));
+        named(&term->payload.edges[0].args[0], "ccx.loop.arg.3");
+        assert(!abi::strcmp(last(f, "outer")->payload.edges[0].label, "ccx.preheader.3"));
+        named(&last(f, "outer")->payload.edges[0].args[0], "total");
+        assert(!abi::strcmp(last(f, "inner")->payload.edges[0].label, "inner"));
+        named(&last(f, "inner")->payload.edges[0].args[0], "next");
+        assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "outer"));
+        assert(last(f, "latch")->payload.edges[0].argc == 1);
+        named(&last(f, "latch")->payload.edges[0].args[0], "sum");
+        run_passes();
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void normalizes_implicit_entries_and_natural_loops_in_irreducible_regions(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @again() -> i32;\n"
+             "func @entry_loop() -> i32 {\n"
+             "entry:\n  %more = call i32 @again()\n"
+             "  cbr i32 %more, entry, done\ndone:\n  ret %more\n}\n"
+             "func @forever() -> void {\nentry:\n  br relay\nrelay:\n  br entry\n}\n"
+             "func @mixed(%flag: i32, %again: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %flag, a, b\n"
+             "a:\n  cbr i32 %again, b, inner\n"
+             "b:\n  cbr i32 %flag, inner, a\n"
+             "inner:\n  cbr i32 %again, latch, exit\n"
+             "latch:\n  cbr i32 %flag, inner, exit\n"
+             "exit:\n  ret 0\n}\n");
+    f = function("entry_loop");
+    assert(f->blocks == 3 && !abi::strcmp(f->block[0].name, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "entry"));
+    f = function("forever");
+    assert(f->blocks == 2);
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "entry"));
+    f = function("mixed");
+    assert(f->blocks == 7);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "a"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "b"));
+    assert(!abi::strcmp(last(f, "a")->payload.edges[1].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "b")->payload.edges[0].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "inner"));
+    assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "inner"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void respects_the_loop_block_limit(void)
+{
+    types::Function *f;
+    unsigned extra;
+    start_text();
+    put("extern @effect() -> void;\n");
+    for (extra = 0; extra < 2; ++extra) {
+        unsigned n = types::MAX_BLOCKS - 4 + extra;
+        put("func @limit");
+        put_number(extra);
+        put("(%enter: i32, %again: i32) -> i32 {\n"
+            "entry:\n  cbr i32 %enter, head, b0\n"
+            "head:\n  cbr i32 %again, head, done\n"
+            "done:\n  ret %again\n");
+        for (unsigned i = 0; i < n; ++i) {
+            put("b");
+            put_number(i);
+            put(":\n  call void @effect()\n  br ");
+            if (i + 1 == n) {
+                put("head\n");
+            } else {
+                put("b");
+                put_number(i + 1);
+                put("\n");
+            }
+        }
+        put("}\n");
+    }
+    optimize(text);
+    f = function("limit0");
+    assert(f->blocks == 5 && count(f, types::CALL) == types::MAX_BLOCKS - 4);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "ccx.preheader.1"));
+    f = function("limit1");
+    assert(f->blocks == 4 && count(f, types::CALL) == types::MAX_BLOCKS - 3);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "head"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_space_for_preheaders_and_their_parameters(void)
+{
+    load_target();
+    for (unsigned value_calls = 0; value_calls < 2; ++value_calls) {
+        unsigned limit = value_calls ? types::MAX_VALUES : types::MAX_IR_OPS;
+        unsigned required = value_calls ? 9 : 8;
+        for (unsigned space = 0; space < 2; ++space) {
+            types::Function *f;
+            start_text();
+            put("extern @effect() -> void;\nextern @value() -> i32;\n"
+                "func @limit(%flag: i32, %again: i32, %initial: i32, %alternative: i32, %step: i32) -> i32 {\n"
+                "entry:\n");
+            for (unsigned i = 0; i < limit - required - space; ++i) {
+                if (value_calls) {
+                    put("  %value");
+                    put_number(i);
+                    put(" = call i32 @value()\n");
+                } else {
+                    put("  call void @effect()\n");
+                }
+            }
+            put("  cbr i32 %flag, first(%initial), first(%alternative)\n"
+                "first(%a: i32):\n  %next_a = add.wrap.i32 %a, %step\n"
+                "  cbr i32 %again, first(%next_a), between\n"
+                "between:\n  cbr i32 %flag, second(%a), bypass\n"
+                "second(%b: i32):\n  %next_b = add.wrap.i32 %b, %step\n"
+                "  cbr i32 %again, second(%next_b), done\n"
+                "done:\n  ret %b\n"
+                "bypass:\n  ret %a\n}\n");
+            parse(text);
+            run_passes();
+            f = function("limit");
+            assert(f->blocks == 6 + space);
+            assert((value_calls ? f->definitions : f->operations) == limit);
+            assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, space ? "ccx.preheader.1" : "first"));
+            assert(!abi::strcmp(last(f, "between")->payload.edges[0].label, "second"));
+        }
+    }
+}
+
+static unsigned position(const types::Function *f, const char *value, const char *where)
+{
+    const types::Operation *op = defining(f, value);
+    const types::Block *b = block(f, where);
+    assert(op >= &f->op[b->first] && op < &f->op[b->end - 1]);
+    return (unsigned)(op - f->op);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void proves_repeated_branches_on_loop_and_join_paths(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @keep() -> void;\nextern @unexpected() -> void;\n"
+             "func @loop(%count: i64) -> i64 {\nentry:\n  br head(0)\n"
+             "head(%i: i64):\n  %condition = cmp lt.u i64 %i, %count\n"
+             "  cbr i32 %condition, check, done\n"
+             "check:\n  call void @keep()\n  %duplicate = cmp lt.u i64 %i, %count\n"
+             "  %negative = cmp eq i32 0, %duplicate\n  cbr i32 %negative, trap, body\n"
+             "body:\n  %next = add.wrap.i64 %i, 1\n  br head(%next)\n"
+             "trap:\n  call void @unexpected()\n  unreachable\n"
+             "done:\n  ret %i\n}\n"
+             "func @join(%choose: i32, %pos: i64, %limit: i64) -> i32 {\n"
+             "entry:\n  cbr i32 %choose, left, right\n"
+             "left:\n  %left_cmp = cmp lt.u i64 %pos, %limit\n"
+             "  %same = cmp eq i32 %left_cmp, 1\n  cbr i32 %same, check, fail\n"
+             "right:\n  %right_cmp = cmp lt.u i64 %pos, %limit\n"
+             "  %flip = cmp ne i32 1, %right_cmp\n  %again = cmp eq i32 %flip, 0\n"
+             "  cbr i32 %again, check, fail\n"
+             "check:\n  call void @keep()\n  %check_cmp = cmp lt.u i64 %pos, %limit\n"
+             "  %invalid = cmp ne i32 %check_cmp, 1\n  cbr i32 %invalid, trap, done\n"
+             "trap:\n  unreachable\nfail:\n  ret 0\ndone:\n  ret 1\n}\n"
+             "func @false_path(%value: i32) -> i32 {\n"
+             "entry:\n  %guard = cmp lt.s i32 %value, 8\n"
+             "  cbr i32 %guard, positive, check\n"
+             "check:\n  %repeat = cmp lt.s i32 %value, 8\n  %not = cmp eq i32 %repeat, 0\n"
+             "  cbr i32 %not, done, trap\n"
+             "trap:\n  unreachable\npositive:\n  ret 1\ndone:\n  ret 2\n}\n"
+             "func @stacked(%a: i64, %b: i64, %c: i32, %d: i32) -> i32 {\n"
+             "entry:\n  %p = cmp eq i64 %a, %b\n  cbr i32 %p, same, fail\n"
+             "same:\n  %commuted = cmp eq i64 %b, %a\n  cbr i32 %commuted, next, fail\n"
+             "next:\n  %q = cmp lt.s i32 %c, %d\n  cbr i32 %q, check, fail\n"
+             "check:\n  %q_again = cmp lt.s i32 %c, %d\n  cbr i32 %q_again, done, fail\n"
+             "done:\n  ret 1\nfail:\n  ret 0\n}\n");
+    f = function("loop");
+    assert(count(f, types::COMPARE) == 1 && last(f, "head")->kind == types::CBR);
+    assert(abi::ir_block(f, "body") < 0 && exit_to(f, "check", 0, "head")->argc == 1);
+    assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
+    f = function("join");
+    assert(!defined(f, "check_cmp") && !defined(f, "invalid"));
+    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->payload.edges[0].label, "done"));
+    assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
+    f = function("false_path");
+    assert(count(f, types::COMPARE) == 1 && count(f, types::UNREACHABLE) == 0);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "done"));
+    literal(&last(f, "done")->args[0], 2);
+    f = function("stacked");
+    assert(count(f, types::COMPARE) == 2 && !defined(f, "commuted") && !defined(f, "q_again"));
+    assert(last(f, "entry")->kind == types::CBR && last(f, "next")->kind == types::CBR);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void retains_mixed_paths_and_distinct_or_saved_comparisons(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @parallel(%pos: i64, %len: i64) -> i32 {\nentry:\n"
+             "  %first = cmp lt.u i64 %pos, %len\n  cbr i32 %first, check(9), check(13)\n"
+             "check(%x: i32):\n  %repeat = cmp lt.u i64 %pos, %len\n"
+             "  cbr i32 %repeat, a, b\na:\n  ret %x\nb:\n  ret 0\n}\n"
+             "func @bypass(%pos: i64, %len: i64, %skip: i32) -> i32 {\n"
+             "entry:\n  cbr i32 %skip, check, guarded\n"
+             "guarded:\n  %first = cmp lt.u i64 %pos, %len\n  cbr i32 %first, check, fail\n"
+             "check:\n  %repeat = cmp lt.u i64 %pos, %len\n  cbr i32 %repeat, done, fail\n"
+             "done:\n  ret 1\nfail:\n  ret 0\n}\n"
+             "func @different(%pos: i64, %len: i64, %other: i64) -> i32 {\n"
+             "entry:\n  %guard = cmp lt.u i64 %pos, %len\n  cbr i32 %guard, checked, fail\n"
+             "checked:\n  %reversed = cmp lt.u i64 %len, %pos\n  cbr i32 %reversed, a, signed_check\n"
+             "signed_check:\n  %signed = cmp lt.s i64 %pos, %len\n  cbr i32 %signed, b, other_check\n"
+             "other_check:\n  %changed = cmp lt.u i64 %pos, %other\n  cbr i32 %changed, c, fail\n"
+             "a:\n  ret 1\nb:\n  ret 2\nc:\n  ret 3\nfail:\n  ret 0\n}\n"
+             "func @nonboolean(%value: i32) -> i32 {\n"
+             "entry:\n  %true = cmp ne i32 %value, 0\n  cbr i32 %true, checked, fail\n"
+             "checked:\n  %one = cmp eq i32 %value, 1\n  cbr i32 %one, done, fail\n"
+             "done:\n  ret 1\nfail:\n  ret 0\n}\n"
+             "func @saved(%start: i64, %limit: i64) -> i64 {\n"
+             "entry:\n  br head(%start, 0)\n"
+             "head(%i: i64, %history: i32):\n  cbr i32 %history, fresh, guard\n"
+             "guard:\n  %older = cmp lt.u i64 %i, %limit\n"
+             "  cbr i32 %older, step, done(1)\n"
+             "step:\n  %next = add.wrap.i64 %i, 1\n  br head(%next, %older)\n"
+             "fresh:\n  %newer = cmp lt.u i64 %i, %limit\n"
+             "  cbr i32 %newer, done(2), done(3)\n"
+             "done(%result: i64):\n  ret %result\n}\n");
+    f = function("parallel");
+    assert(last(f, "check")->kind == types::CBR);
+    literal(&last(f, "entry")->payload.edges[0].args[0], 9);
+    literal(&last(f, "entry")->payload.edges[1].args[0], 13);
+    assert(last(function("bypass"), "check")->kind == types::CBR);
+    f = function("different");
+    assert(last(f, "checked")->kind == types::CBR && last(f, "signed_check")->kind == types::CBR);
+    assert(last(f, "other_check")->kind == types::CBR);
+    assert(last(function("nonboolean"), "checked")->kind == types::CBR);
+    f = function("saved");
+    assert(last(f, "fresh")->kind == types::CBR);
+    named(&last(f, "step")->payload.edges[0].args[1], "older");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void bounds_boolean_unwrapping_depth(void)
+{
+    for (unsigned wrappers = 8; wrappers <= 9; ++wrappers) {
+        types::Function *f;
+        start_text();
+        put("func @bounded(%value: i64, %limit: i64) -> i32 {\nentry:\n"
+            "  %p0 = cmp lt.u i64 %value, %limit\n  cbr i32 %p0, test, fail\ntest:\n");
+        for (unsigned i = 1; i <= wrappers; ++i) {
+            put("  %p");
+            put_number(i);
+            put(" = cmp eq i32 %p");
+            put_number(i - 1);
+            put(", 1\n");
+        }
+        put("  cbr i32 %p");
+        put_number(wrappers);
+        put(", done, fail\ndone:\n  ret 1\nfail:\n  ret 0\n}\n");
+        optimize(text);
+        f = function("bounded");
+        if (wrappers == 8) {
+            assert(!defined(f, "p8") && !abi::strcmp(last(f, "entry")->payload.edges[0].label, "done"));
+        } else {
+            assert(defined(f, "p9") && last(f, "test")->kind == types::CBR);
+        }
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_each_edge_argument_on_nested_loop_exits(void)
+{
+    types::Function *f;
+    const types::Edge *inside, *outside, *back;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @mark() -> void;\n"
+             "func @nested(%ccx.exit.arg.0: i64, %enter: i32, %keep: i32, %again: i32, %cycle: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %enter, prepare, ccx.exit.1(10, %ccx.exit.arg.0)\n"
+             "prepare:\n  call void @mark()\n  br outer(5, 7)\n"
+             "outer(%x: i64, %y: i64):\n  %u = add.wrap.i64 %x, 1\n"
+             "  cbr i32 %keep, inner(%u), ccx.exit.1(%x, %y)\n"
+             "inner(%v: i64):\n  cbr i32 %again, latch, ccx.exit.1(%y, %v)\n"
+             "latch:\n  %next = add.wrap.i64 %v, 1\n  cbr i32 %cycle, inner(%next), outer(%next, %x)\n"
+             "ccx.exit.1(%a: i64, %b: i64):\n  %result = sub.wrap.i64 %a, %b\n  ret %result\n}\n");
+    f = function("nested");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        assert(f->blocks == 7);
+        inside = exit_to(f, "inner", 1, "ccx.exit.1");
+        outside = exit_to(f, "outer", 1, "ccx.exit.1");
+        named(&inside->args[0], "y");
+        named(&inside->args[1], "v");
+        named(&outside->args[0], "x");
+        named(&outside->args[1], "y");
+        back = exit_to(f, "latch", 1, "outer");
+        named(&back->args[0], "next");
+        named(&back->args[1], "x");
+        assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "ccx.exit.1"));
+        literal(&last(f, "entry")->payload.edges[1].args[0], 10);
+        named(&last(f, "entry")->payload.edges[1].args[1], "ccx.exit.arg.0");
+        assert(!abi::strcmp(last(f, "prepare")->payload.edges[0].label, "outer"));
+        assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "inner"));
+        run_passes();
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_loop_exit_arguments_inside_an_irreducible_region(void)
+{
+    types::Function *f;
+    const types::Edge *first, *second;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @mixed(%choose: i32, %again: i32, %p: ptr, %q: ptr) -> ptr {\n"
+             "entry:\n  cbr i32 %choose, a, b\n"
+             "a:\n  cbr i32 %again, b, done(%p)\n"
+             "b:\n  cbr i32 %choose, inner, a\n"
+             "inner:\n  cbr i32 %again, test, done(%p)\n"
+             "test:\n  cbr i32 %choose, latch, done(%q)\n"
+             "latch:\n  cbr i32 %again, inner, a\n"
+             "done(%result: ptr):\n  ret %result\n}\n");
+    f = function("mixed");
+    assert(f->blocks == 8);
+    first = exit_to(f, "inner", 1, "done");
+    second = exit_to(f, "test", 1, "done");
+    named(&first->args[0], "p");
+    named(&second->args[0], "q");
+    exit_to(f, "latch", 1, "a");
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "a"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "b"));
+    assert(!abi::strcmp(last(f, "b")->payload.edges[1].label, "a"));
+    assert(!abi::strcmp(last(f, "a")->payload.edges[1].label, "done"));
+}
+
+enum { EXIT_BLOCKS, EXIT_OPERATIONS, EXIT_DEFINITIONS };
+
+static void exit_capacity_text(unsigned limit, unsigned space)
+{
+    unsigned blocks = limit == EXIT_BLOCKS ? types::MAX_BLOCKS - 9 - space : 1;
+    unsigned calls = limit == EXIT_OPERATIONS ? types::MAX_IR_OPS - 11 - space
+                     : limit == EXIT_DEFINITIONS ? types::MAX_VALUES - 16 - space : 1;
+    start_text();
+    put("extern @effect() -> void;\nextern @value() -> i32;\n"
+        "func @limit(%choose: i32, %again: i32");
+    if (limit == EXIT_DEFINITIONS)
+        for (unsigned i = 0; i < 12; ++i) {
+            put(", %unused");
+            put_number(i);
+            put(": i32");
+        }
+    put(") -> i32 {\nentry:\n  cbr i32 %choose, pad0, bypass\n"
+        "bypass:\n  cbr i32 %again, done(10), alternate(11)\n");
+    for (unsigned b = 0; b < blocks; ++b) {
+        put("pad");
+        put_number(b);
+        put(":\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (limit == EXIT_DEFINITIONS) {
+                put("  %value");
+                put_number(i);
+                put(" = call i32 @value()\n");
+            } else {
+                put("  call void @effect()\n");
+            }
+        }
+        if (b + 1 == blocks) {
+            put("  br outer\n");
+        } else {
+            put("  br pad");
+            put_number(b + 1);
+            put("\n");
+        }
+    }
+    put("outer:\n  cbr i32 %choose, inner_entry, done(20)\n"
+        "inner_entry:\n  call void @effect()\n  br inner\n"
+        "inner:\n  cbr i32 %choose, body, done(30)\n"
+        "body:\n  cbr i32 %again, inner, latch\n"
+        "latch:\n  cbr i32 %again, outer, alternate(1)\n"
+        "done(%x: i32):\n  ret %x\nalternate(%y: i32):\n  ret %y\n}\n");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_loop_exit_arguments_near_each_ir_capacity(void)
+{
+    for (unsigned limit = EXIT_BLOCKS; limit <= EXIT_DEFINITIONS; ++limit)
+        for (unsigned space = 1; space <= 3; ++space) {
+            types::Function *f;
+            exit_capacity_text(limit, space);
+            optimize(text);
+            f = function("limit");
+            if (limit == EXIT_BLOCKS)
+                assert(f->blocks == 10 && count(f, types::CALL) == types::MAX_BLOCKS - 8 - space);
+            else if (limit == EXIT_OPERATIONS)
+                assert(f->operations == types::MAX_IR_OPS - space);
+            else
+                assert(f->definitions == types::MAX_VALUES - space);
+            literal(&exit_to(f, "latch", 1, "alternate")->args[0], 1);
+            literal(&exit_to(f, "outer", 1, "done")->args[0], 20);
+            literal(&exit_to(f, "inner", 1, "done")->args[0], 30);
+            literal(&exit_to(f, "bypass", 0, "done")->args[0], 10);
+            literal(&exit_to(f, "bypass", 1, "alternate")->args[0], 11);
+        }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_a_loop_exit_back_to_the_implicit_function_entry(void)
+{
+    types::Function *f;
+    start_text();
+    put("extern @effect() -> void;\nextern @sink(%p: ptr, %value: i64) -> void;\n"
+        "func @reenter(%base: ptr, %again: i32) -> void {\nentry:\n");
+    /* The full op table prevents adding an entry preheader before address recurrence. */
+    for (unsigned i = 0; i < types::MAX_IR_OPS - 7; ++i)
+        put("  call void @effect()\n");
+    put("  br inner(0)\n"
+        "inner(%index: i64):\n  %scaled = mul.wrap.i64 %index, 8\n  %p = ptradd %base, %scaled\n"
+        "  call void @sink(%p, %index)\n  cbr i32 %again, latch, entry\n"
+        "latch:\n  %next = add.wrap.i64 %index, 1\n  br inner(%next)\n}\n");
+    optimize(text);
+    f = function("reenter");
+    assert(f->blocks == 3 && f->operations == types::MAX_IR_OPS - 1);
+    assert(!abi::strcmp(f->block[0].name, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "inner"));
+    exit_to(f, "inner", 1, "entry");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_self_forwarded_loop_parameters_before_hoisting(void)
+{
+    optimize(abi::host_read("tests/ir/loop_parameters.ir"));
+    const types::Function *row = function("row_product");
+    const types::Block *header = &row->block[abi::ir_block(row, "head")];
+    assert(header->argc == 2);
+    assert(position(row, "seed", "entry") < position(row, "offset", "entry"));
+    const types::Operation *incoming = last(row, "entry");
+    assert(incoming->payload.edges[0].argc == 2);
+    literal(&incoming->payload.edges[0].args[0], 0);
+    literal(&incoming->payload.edges[0].args[1], 0);
+    const types::Operation *backedge = last(row, "body");
+    assert(backedge->payload.edges[0].argc == 2);
+    named(&backedge->payload.edges[0].args[0], "next");
+    named(&backedge->payload.edges[0].args[1], "total");
+
+    const types::Function *rotate = function("rotate");
+    const types::Operation *start = last(rotate, "entry");
+    assert(start->kind == types::CBR);
+    literal(&start->payload.edges[0].args[0], 1);
+    literal(&start->payload.edges[1].args[0], 2);
+    backedge = last(rotate, "body");
+    assert(backedge->payload.edges[0].argc == 3);
+    named(&backedge->payload.edges[0].args[0], "right");
+    named(&backedge->payload.edges[0].args[1], "left");
+    named(&defining(rotate, "prefix")->args[0], "ccx.loop.arg.0");
+
+    const types::Function *stable = function("stable_pair");
+    start = last(stable, "entry");
+    assert(start->kind == types::CBR);
+    assert(start->payload.edges[0].argc == 1 && start->payload.edges[1].argc == 1);
+    literal(&start->payload.edges[0].args[0], 0);
+    literal(&start->payload.edges[1].args[0], 1);
+    literal(&last(stable, "done")->args[0], 7);
+
+    const types::Function *cycle = function("two_cycle");
+    backedge = last(cycle, "body");
+    assert(backedge->kind == types::BR && backedge->payload.edges[0].argc == 2);
+    named(&backedge->payload.edges[0].args[0], "second");
+    named(&backedge->payload.edges[0].args[1], "first");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_loop_parameters_forwarded_through_merges(void)
+{
+    optimize(abi::host_read("tests/ir/loop_parameter_merges.ir"));
+    const types::Function *f = function("joined");
+    assert(block(f, "head")->argc == 2 && block(f, "join")->argc == 1);
+    const types::Operation *done = defining(f, last(f, "done")->args[0].name);
+    named(&done->args[0], "initial");
+    named(&done->args[1], "total");
+    assert(last(f, "join")->payload.edges[0].argc == 2);
+    named(&last(f, "join")->payload.edges[0].args[1], "updated");
+
+    f = function("differing");
+    assert(block(f, "head")->argc == 3 && block(f, "join")->argc == 2);
+    named(&last(f, "odd")->payload.edges[0].args[0], "changed");
+    named(&last(f, "even")->payload.edges[0].args[0], "state");
+
+    f = function("swapped");
+    assert(block(f, "head")->argc == 4 && block(f, "join")->argc == 1);
+    named(&last(f, "join")->payload.edges[0].args[1], "right");
+    named(&last(f, "join")->payload.edges[0].args[2], "left");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_common_operands_from_acyclic_merges(void)
+{
+    optimize(abi::host_read("tests/ir/trivial_parameters.ir"));
+    const types::Function *f = function("choose");
+    assert(block(f, "merge")->argc == 1);
+    assert(!defined(f, "same") && !defined(f, "factor") && defined(f, "distinct"));
+    const types::Operation *product = defining(f, "scaled");
+    named(&product->args[0], "input");
+    literal(&product->args[1], 7);
+    literal(&last(f, "left")->payload.edges[0].args[0], 3);
+    literal(&last(f, "right")->payload.edges[0].args[0], 5);
+    assert(count(f, types::STORE) == 2);
+
+    f = function("licm_passthrough");
+    assert(!defined(f, "stride"));
+    product = defining(f, "invariant");
+    assert(product < &f->op[block(f, "entry")->end]);
+    named(&product->args[0], "base");
+    named(&product->args[1], "width");
+    assert(count(f, types::STORE) == 2);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void hoists_invariants_into_a_new_preheader_in_dependency_order(void)
+{
+    types::Function *f;
+    unsigned product, shift, address;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @gather(%base: ptr, %a: i64, %b: i64, %limit: i64, %choose: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %choose, head(0, 1), head(0, 5)\n"
+             "head(%index: i64, %sum: i64):\n  %more = cmp lt.u i64 %index, %limit\n"
+             "  cbr i32 %more, calculate, done\n"
+             "consume:\n  %address = ptradd %base, %shift\n  %byte = load volatile i64 %address\n"
+             "  %total = add.wrap.i64 %sum, %byte\n  %next = add.wrap.i64 %index, 1\n"
+             "  br head(%next, %total)\n"
+             "calculate:\n  %product = mul.wrap.i64 %a, %b\n  %shift = shl.i64 %product, 3\n"
+             "  br consume\n"
+             "done:\n  ret %sum\n}\n");
+    f = function("gather");
+    product = position(f, "product", "ccx.preheader.1");
+    shift = position(f, "shift", "ccx.preheader.1");
+    address = position(f, "address", "ccx.preheader.1");
+    assert(product < shift && shift < address);
+    position(f, "byte", "consume");
+    position(f, "more", "head");
+    position(f, "total", "consume");
+    assert(!abi::strcmp(last(f, "consume")->payload.edges[0].label, "head"));
+    named(&last(f, "consume")->payload.edges[0].args[1], "total");
+    assert(abi::ir_block(f, "calculate") < 0);
+    run_passes();
+    assert(position(f, "product", "ccx.preheader.1") == product);
+    assert(position(f, "address", "ccx.preheader.1") == address);
+    optimize(abi::host_read("tests/ir/duplicate_hoists.ir"));
+    f = function("duplicates");
+    assert(!defined(f, "right_product"));
+    assert(position(f, "left_product", "entry") < position(f, "biased", "entry"));
+    named(&defining(f, "biased")->args[0], "left_product");
+    assert(count(f, types::STORE) == 2 && count(f, types::LOAD) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void hoists_at_the_outermost_invariant_loop_and_retains_unsafe_operations(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @record(%p: ptr, %value: i64, %d: i64, %s: i64, %large: i64) -> void;\n"
+             "func @nested(%base: i64, %factor: i64, %amount: i64, %outer_again: i32, %inner_again: i32) -> i64 {\n"
+             "entry:\n  br outer(3)\n"
+             "outer(%index: i64):\n  %scale = mul.wrap.i64 %base, %factor\n  br inner\n"
+             "inner:\n  %shared = xor.i64 %scale, 17\n  %dependent = mul.wrap.i64 %index, %factor\n"
+             "  %divided = div.u.i64 %base, %factor\n  %dynamic = shr.u.i64 %base, %amount\n"
+             "  %large = shl.i64 %base, 64\n  %slot = alloc 16, 8\n  %offset = ptradd %slot, 8\n"
+             "  %result = xor.i64 %shared, %dependent\n"
+             "  call void @record(%offset, %result, %divided, %dynamic, %large)\n"
+             "  cbr i32 %inner_again, inner, latch\n"
+             "latch:\n  %next = add.wrap.i64 %index, 1\n  cbr i32 %outer_again, outer(%next), done\n"
+             "done:\n  ret %index\n}\n"
+             "func @irreducible(%value: i64, %choose: i32, %again: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %choose, a, b\n"
+             "a:\n  %left = mul.wrap.i64 %value, 3\n  cbr i32 %again, b, done(%left)\n"
+             "b:\n  %right = mul.wrap.i64 %value, 5\n  cbr i32 %again, a, done(%right)\n"
+             "done(%answer: i64):\n  ret %answer\n}\n"
+             "func @detour(%value: i64, %choose: i32, %again: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %choose, head, side\n"
+             "head:\n  cbr i32 %again, latch, side\n"
+             "latch:\n  cbr i32 %choose, head, done(%value)\n"
+             "side:\n  %outside = mul.wrap.i64 %value, 3\n  cbr i32 %again, head, done(%outside)\n"
+             "done(%answer: i64):\n  ret %answer\n}\n"
+             "func @entry_loop(%p: ptr, %value: i32, %again: i32) -> i32 {\n"
+             "entry:\n  %fixed = add.wrap.i32 %value, 7\n  %product = mul.wrap.i32 %fixed, 3\n"
+             "  %wide = shl.i32 %value, 32\n  %read = load volatile i32 %p\n"
+             "  %partial = add.wrap.i32 %product, %read\n  %combined = xor.i32 %partial, %wide\n"
+             "  cbr i32 %again, entry, done\n"
+             "done:\n  ret %combined\n}\n"
+             "extern @escape(%p: ptr) -> void;\n"
+             "func @frame(%again: i32) -> void {\n"
+             "entry:\n  %slot = alloc 16, 8\n  br loop\n"
+             "loop:\n  %offset = ptradd %slot, 8\n  call void @escape(%offset)\n"
+             "  cbr i32 %again, loop, done\n"
+             "done:\n  ret\n}\n");
+    f = function("nested");
+    assert(f->blocks == 5);
+    position(f, "scale", "entry");
+    position(f, "shared", "entry");
+    position(f, "dependent", "outer");
+    position(f, "result", "outer");
+    position(f, "divided", "inner");
+    position(f, "dynamic", "inner");
+    position(f, "large", "inner");
+    position(f, "slot", "inner");
+    position(f, "offset", "inner");
+    assert(count(f, types::CALL) == 1);
+    f = function("irreducible");
+    assert(f->blocks == 4);
+    position(f, "left", "a");
+    position(f, "right", "b");
+    f = function("detour");
+    position(f, "outside", "side");
+    assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "head"));
+    f = function("entry_loop");
+    position(f, "fixed", "ccx.preheader.1");
+    position(f, "product", "ccx.preheader.1");
+    position(f, "wide", "entry");
+    position(f, "read", "entry");
+    position(f, "partial", "entry");
+    f = function("frame");
+    position(f, "slot", "entry");
+    position(f, "offset", "loop");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void moves_invariants_with_a_full_operation_table(void)
+{
+    types::Function *f;
+    start_text();
+    put("extern @effect() -> void;\nextern @use(%x: i64) -> void;\n"
+        "func @full(%a: i64, %b: i64, %again: i32) -> i64 {\nentry:\n");
+    for (unsigned i = 0; i < types::MAX_IR_OPS - 6; ++i)
+        put("  call void @effect()\n");
+    put("  br head\n"
+        "head:\n  %value = mul.wrap.i64 %a, %b\n  cbr i32 %again, body, done\n"
+        "body:\n  call void @use(%value)\n  br head\n"
+        "done:\n  ret %value\n}\n");
+    optimize(text);
+    f = function("full");
+    assert(f->operations == types::MAX_IR_OPS && f->blocks == 4 && f->definitions == 4);
+    assert(position(f, "value", "entry") == types::MAX_IR_OPS - 6);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reduces_addresses_with_distinct_initial_and_backedge_arguments(void)
+{
+    types::Function *f;
+    const types::Operation *term, *next, *seed;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @effect() -> void;\n"
+             "func @pair(%ccx.stride.0: i64, %a: ptr, %b: ptr, %which: i32, %again: i32) -> i64 {\n"
+             "entry:\n  cbr i32 %which, head(%ccx.stride.0), head(7)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 8, %i\n  %p = ptradd %a, %s\n"
+             "  %t = mul.wrap.i64 %i, 2\n  %q = ptradd %b, %t\n"
+             "  %distance = ptrdiff %p, %q\n  cbr i32 %again, gate, done\n"
+             "gate:\n  cbr i32 %which, latch, hold\n"
+             "latch:\n  %one = add.wrap.i64 1, %i\n  %three = sub.wrap.i64 %i, -3\n"
+             "  cbr i32 %which, head(%one), head(%three)\n"
+             "hold:\n  call void @effect()\n  br head(%i)\n"
+             "done:\n  ret %distance\n}\n");
+    f = function("pair");
+    assert(block(f, "head")->argc == 2 && !defined(f, "s") && !defined(f, "t") && !defined(f, "i"));
+    parameter(f, "head", 0, "p", types::PTR);
+    parameter(f, "head", 1, "q", types::PTR);
+    term = last(f, "ccx.preheader.1");
+    assert(term->payload.edges[0].argc == 2);
+    for (unsigned a = 0; a < 2; ++a) {
+        next = defining(f, term->payload.edges[0].args[a].name);
+        assert(next->kind == types::PTRADD);
+        named(&next->args[0], a == 0 ? "a" : "b");
+        named(&next->args[1], a == 0 ? "ccx.stride.1" : "ccx.stride.3");
+        seed = defining(f, next->args[1].name);
+        assert(seed->kind == types::BINARY && !abi::strcmp(seed->name, "mul.wrap.i64"));
+        named(&seed->args[0], "ccx.loop.arg.0");
+        literal(&seed->args[1], a == 0 ? 8 : 2);
+    }
+    term = last(f, "latch");
+    assert(!defined(f, "one") && !defined(f, "three"));
+    for (unsigned e = 0; e < 2; ++e) {
+        assert(term->payload.edges[e].argc == 2);
+        next = defining(f, term->payload.edges[e].args[0].name);
+        assert(next->kind == types::PTRADD);
+        named(&next->args[0], "p");
+        literal(&next->args[1], e ? 24 : 8);
+        next = defining(f, term->payload.edges[e].args[1].name);
+        named(&next->args[0], "q");
+        literal(&next->args[1], e ? 6 : 2);
+    }
+    term = last(f, "hold");
+    named(&term->payload.edges[0].args[0], "p");
+    named(&term->payload.edges[0].args[1], "q");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void shares_equal_address_updates_and_handles_negative_immediates(void)
+{
+    types::Function *f;
+    const types::Operation *term, *ptr;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @sink(%p: ptr, %i: i64) -> void;\n"
+             "func @equal(%base: ptr, %choose: i32, %again: i32) -> void {\n"
+             "entry:\n  br prime(0)\n"
+             "prime(%j: i64):\n  %prime_scale = mul.wrap.i64 %j, 8\n  %prime_ptr = ptradd %base, %prime_scale\n"
+             "  call void @sink(%prime_ptr, %j)\n  %prime_next = add.wrap.i64 %j, 1\n"
+             "  cbr i32 %again, prime(%prime_next), setup\n"
+             "setup:\n  call void @sink(%base, 0)\n  br head(0, 0)\n"
+             "head(%i: i64, %other: i64):\n  cbr i32 %again, address, done\n"
+             "address:\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n  br latch\n"
+             "latch:\n  call void @sink(%p, %other)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %choose, head(%next, 3), head(%next, 7)\n"
+             "done:\n  ret\n}\n"
+             "func @negative(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(-1)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = sub.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @forwarder(%base: ptr, %again: i32) -> void {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  cbr i32 %again, address, done\n"
+             "address:\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n  br latch\n"
+             "latch:\n  call void @sink(%p, %i)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret\n}\n");
+    assert(abi::ir_block(function("forwarder"), "address") < 0);
+    f = function("equal");
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        assert(abi::ir_block(f, "address") < 0 && count(f, types::PTRADD) == 2);
+        term = last(f, "latch");
+        literal(&term->payload.edges[0].args[0], 3);
+        literal(&term->payload.edges[1].args[0], 7);
+        named(&term->payload.edges[0].args[1], term->payload.edges[1].args[1].name);
+        run_passes();
+    }
+    f = function("negative");
+    assert(f->operations == 5);
+    parameter(f, "head", 0, "p", types::PTR);
+    ptr = defining(f, last(f, "entry")->payload.edges[0].args[0].name);
+    named(&ptr->args[0], "base");
+    literal(&ptr->args[1], -8);
+    ptr = defining(f, last(f, "head")->payload.edges[0].args[0].name);
+    named(&ptr->args[0], "p");
+    literal(&ptr->args[1], -8);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_shared_products_bypassed_addresses_and_variable_recurrences(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @sink(%p: ptr, %i: i64) -> void;\n"
+             "func @shared(%base: ptr, %again: i32) -> void {\n"
+             "entry:\n  br head(0, 0)\n"
+             "head(%i: i64, %previous: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  call void @sink(%p, %previous)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %again, head(%next, %s), done\n"
+             "done:\n  ret\n}\n"
+             "func @conditional(%base: ptr, %use: i32, %again: i32) -> void {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  cbr i32 %use, body, latch\n"
+             "latch:\n  %next = add.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret\n"
+             "body:\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n  call void @sink(%p, %i)\n"
+             "  br latch\n}\n"
+             "func @variable(%base: ptr, %step: i64, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = add.wrap.i64 %i, %step\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @wide(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = add.wrap.i64 %i, 1024\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @reset(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  cbr i32 %again, head(9), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @other_index(%base: ptr, %input: i64, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  cbr i32 %again, head(%input), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @other_step(%base: ptr, %input: i64, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = add.wrap.i64 %input, 1\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @non_affine(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n"
+             "  %next = xor.i64 %i, 3\n  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret %p\n}\n"
+             "func @frame(%again: i32) -> void {\n"
+             "entry:\n  %slot = alloc 32, 8\n  br head(0)\n"
+             "head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %slot, %s\n"
+             "  call void @sink(%p, %i)\n  %next = add.wrap.i64 %i, 1\n"
+             "  cbr i32 %again, head(%next), done\n"
+             "done:\n  ret\n}\n"
+             "func @changing_base(%base: ptr, %again: i32) -> ptr {\n"
+             "entry:\n  br head(0, %base)\n"
+             "head(%i: i64, %b: ptr):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %b, %s\n"
+             "  %next = add.wrap.i64 %i, 1\n  %b_next = ptradd %b, 32\n"
+             "  cbr i32 %again, head(%next, %b_next), done\n"
+             "done:\n  ret %p\n}\n");
+    f = function("shared");
+    position(f, "s", "head");
+    position(f, "p", "head");
+    assert(block(f, "head")->argc == 2);
+    f = function("conditional");
+    position(f, "p", "body");
+    f = function("variable");
+    position(f, "p", "head");
+    f = function("wide");
+    position(f, "p", "head");
+    position(function("reset"), "p", "head");
+    position(function("other_index"), "p", "head");
+    position(function("other_step"), "p", "head");
+    position(function("non_affine"), "p", "head");
+    position(function("frame"), "p", "head");
+    position(function("changing_base"), "p", "head");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void initializes_address_recurrences_with_loop_invariant_biases(void)
+{
+    optimize(abi::host_read("tests/ir/biased_address_recurrence.ir"));
+    const types::Function *f = function("biased");
+    parameter(f, "head", 1, "cursor", types::PTR);
+    assert(!defined(f, "shifted") && !defined(f, "scaled"));
+    const types::Operation *entry = defining(f, last(f, "entry")->payload.edges[0].args[1].name);
+    named(&entry->args[0], "base");
+    const types::Operation *scale = defining(f, entry->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
+    literal(&scale->args[1], 8);
+    const types::Operation *sum = defining(f, scale->args[0].name);
+    assert(!abi::strcmp(sum->name, "add.wrap.i64"));
+    named(&sum->args[0], "start");
+    named(&sum->args[1], "bias");
+    const types::Operation *latch = last(f, "latch");
+    literal(&defining(f, latch->payload.edges[0].args[1].name)->args[1], 8);
+    literal(&defining(f, latch->payload.edges[1].args[1].name)->args[1], 24);
+
+    f = function("wrap_zero");
+    named(&last(f, "entry")->payload.edges[0].args[1], "base");
+    literal(&defining(f, last(f, "latch")->payload.edges[0].args[1].name)->args[1], -8);
+    f = function("from_zero");
+    parameter(f, "head", 1, "cursor", types::PTR);
+    entry = defining(f, last(f, "entry")->payload.edges[0].args[1].name);
+    scale = defining(f, entry->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
+    named(&scale->args[0], "bias");
+    literal(&scale->args[1], 8);
+    position(function("shared"), "shifted", "head");
+    position(function("shared"), "scaled", "head");
+    position(function("changing"), "scaled", "head");
+    position(function("subtract_bias"), "scaled", "head");
+    position(function("nested_bias"), "scaled", "head");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void respects_address_recurrence_table_capacity(void)
+{
+    for (unsigned variant = 0; variant < 6; ++variant) {
+        types::Function *f;
+        unsigned definition_limit = variant == 3 || variant == 4;
+        unsigned wrapped_initial = variant == 5;
+        unsigned calls = definition_limit ? types::MAX_VALUES - 7 : types::MAX_IR_OPS - 6;
+        if (variant == 2)
+            calls -= 1;
+        if (variant == 4 || wrapped_initial)
+            calls -= 2;
+        start_text();
+        put(definition_limit ? "extern @get() -> i32;\n" : "extern @effect() -> void;\n");
+        put("func @full(%base: ptr, %initial: i64, %again: i32) -> ptr {\nentry:\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (definition_limit) {
+                put("  %x");
+                put_number(i);
+                put(" = call i32 @get()\n");
+            } else {
+                put("  call void @effect()\n");
+            }
+        }
+        if (wrapped_initial)
+            put("  br head(2305843009213693952)\n");
+        else
+            put(variant ? "  br head(%initial)\n" : "  br head(0)\n");
+        put("head(%i: i64):\n  %s = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %s\n");
+        if (wrapped_initial)
+            put("  cbr i32 %again, latch, done\nlatch:\n  %next = add.wrap.i64 %i, 1\n"
+                "  %far = add.wrap.i64 %i, 2\n  cbr i32 %again, head(%next), head(%far)\n");
+        else
+            put("  %next = add.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n");
+        put("done:\n  ret %p\n}\n");
+        optimize(text);
+        f = function("full");
+        if (variant == 1 || variant == 3) {
+            assert(f->operations == calls + 6 && block(f, "head")->argc == 1);
+            position(f, "p", "head");
+        } else {
+            assert(f->operations == calls + (wrapped_initial ? 6 : variant ? 6 : 4) && !defined(f, "s"));
+            parameter(f, "head", 0, "p", types::PTR);
+        }
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void accounts_for_biased_address_setup_at_capacity(void)
+{
+    for (unsigned variant = 0; variant < 4; ++variant) {
+        int definitions = variant >= 2;
+        int room = variant % 2;
+        unsigned calls = definitions ? types::MAX_VALUES - 10 : types::MAX_IR_OPS - 7;
+        calls -= room;
+        start_text();
+        put(definitions ? "extern @get() -> i32;\n" : "extern @effect() -> void;\n");
+        put("func @full(%base: ptr, %initial: i64, %bias: i64, %again: i32) -> ptr {\nentry:\n");
+        for (unsigned i = 0; i < calls; ++i) {
+            if (definitions) {
+                put("  %x");
+                put_number(i);
+                put(" = call i32 @get()\n");
+            } else {
+                put("  call void @effect()\n");
+            }
+        }
+        put("  br head(%initial)\n"
+            "head(%i: i64):\n  %sum = add.wrap.i64 %i, %bias\n"
+            "  %s = mul.wrap.i64 %sum, 8\n  %p = ptradd %base, %s\n"
+            "  %next = add.wrap.i64 %i, 1\n  cbr i32 %again, head(%next), done\n"
+            "done:\n  ret %p\n}\n");
+        optimize(text);
+        const types::Function *f = function("full");
+        assert(block(f, "head")->argc == 1);
+        parameter(f, "head", 0, room ? "p" : "i", room ? types::PTR : types::I64);
+        assert(f->operations == calls + 7);
+        assert(f->definitions == calls * definitions + 9);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reserves_address_parameters_without_exceeding_edge_capacity(void)
+{
+    types::Function *f;
+    start_text();
+    put("extern @observe(%i: i64");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i) {
+        put(", %extra");
+        put_number(i);
+        put(": i64");
+    }
+    put(") -> void;\n"
+        "func @limit(%base: ptr, %again: i32) -> i64 {\nentry:\n  br head(0");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i)
+        put(", 0");
+    put(")\nhead(%i: i64");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i) {
+        put(", %extra");
+        put_number(i);
+        put(": i64");
+    }
+    put("):\n  %m = mul.wrap.i64 %i, 8\n  %p = ptradd %base, %m\n"
+        "  %n = mul.wrap.i64 %i, 16\n  %q = ptradd %base, %n\n"
+        "  %distance = ptrdiff %p, %q\n  call void @observe(%i");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i) {
+        put(", %extra");
+        put_number(i);
+    }
+    put(")\n  %next = add.wrap.i64 %i, 1\n"
+        "  cbr i32 %again, head(%next");
+    for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i)
+        put(", 1");
+    put("), done\ndone:\n  ret %distance\n}\n");
+    optimize(text);
+    f = function("limit");
+    assert(block(f, "head")->argc == types::MAX_ARGS);
+    parameter(f, "head", types::MAX_ARGS - 1, "p", types::PTR);
+    position(f, "q", "head");
+    assert(last(f, "head")->payload.edges[0].argc == types::MAX_ARGS);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void propagates_scalar_identities(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "func @identity(%value: i64) -> i64 {\nentry:\n"
+             "  %a = add.wrap.i64 %value, 0\n  %b = add.wrap.i64 0, %a\n"
+             "  %c = mul.wrap.i64 %b, 1\n  %d = mul.wrap.i64 1, %c\n"
+             "  %e = sub.wrap.i64 %d, 0\n  %f = and.i64 -1, %e\n"
+             "  %g = and.i64 %f, -1\n  %h = and.i64 %g, %value\n"
+             "  %i = or.i64 %h, 0\n  %j = or.i64 0, %i\n  %k = or.i64 %j, %value\n"
+             "  %l = xor.i64 0, %k\n  %m = xor.i64 %l, 0\n"
+             "  %n = shl.i64 %m, 0\n  %o = shr.s.i64 %n, 0\n  %p = shr.u.i64 %o, 0\n"
+             "  ret %p\n}\n"
+             "func @across(%p: ptr, %flag: i32) -> ptr {\nentry:\n"
+             "  %first = ptradd %p, 0\n  cbr i32 %flag, left, right\n"
+             "left:\n  %left_address = ptradd %first, 0\n  br done(%left_address)\n"
+             "right:\n  %right_address = ptradd %first, 0\n  br done(%right_address)\n"
+             "done(%result: ptr):\n  ret %result\n}\n");
+    f = function("identity");
+    assert(f->operations == 1);
+    named(&last(f, "entry")->args[0], "value");
+    f = function("across");
+    assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
+    named(&last(f, "entry")->payload.edges[0].args[0], "p");
+    optimize(abi::host_read("tests/ir/constant_normalization.ir"));
+    f = function("rescale");
+    named(&defining(f, "fifteen")->args[0], "x");
+    literal(&defining(f, "fifteen")->args[1], 15);
+    named(&defining(f, "sixteen")->args[0], "n");
+    literal(&defining(f, "sixteen")->args[1], 4);
+    assert(!defined(f, "triple") && !defined(f, "twice") && !defined(f, "s31") && !defined(f, "s32"));
+    f = function("dominating_scale");
+    named(&defining(f, "combined_scale")->args[0], "input");
+    literal(&defining(f, "combined_scale")->args[1], 15);
+    assert(!defined(f, "component"));
+    assert(abi::ir_block(f, "calculate") < 0);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void simplifies_known_values_without_dropping_effects(void)
+{
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @effect(%x: i32) -> i32;\n"
+             "func @values(%x: i32, %p: ptr) -> i32 {\nentry:\n"
+             "  %v = load volatile i32 %p, align 4\n  %n = call i32 @effect(%v)\n"
+             "  %q = div.s.i32 %x, %n\n"
+             "  %a = mul.wrap.i32 %n, 0\n  %b = mul.wrap.i32 0, %q\n"
+             "  %c = and.i32 %x, 0\n  %d = and.i32 0, %q\n"
+             "  %e = sub.wrap.i32 %q, %q\n  %f = xor.i32 %v, %v\n"
+             "  %same = cmp eq ptr %p, %p\n  %different = cmp ne i32 %x, %x\n"
+             "  %signed = cmp lt.s i32 %q, %q\n  %unsigned = cmp lt.u i32 %n, %n\n"
+             "  %g = or.i32 %a, %b\n  %h = or.i32 %c, %d\n  %i = or.i32 %e, %f\n"
+             "  %j = or.i32 %g, %h\n  %k = or.i32 %i, %j\n"
+             "  %l = or.i32 %k, %different\n  %m = or.i32 %l, %signed\n"
+             "  %z = or.i32 %m, %unsigned\n  %answer = add.wrap.i32 %z, %same\n  ret %answer\n}\n"
+             "func @keep(%x: i32) -> i32 {\nentry:\n"
+             "  %negate = sub.wrap.i32 0, %x\n  %shift = shr.u.i32 %x, 1\n"
+             "  %result = add.wrap.i32 %negate, %shift\n  ret %result\n}\n");
+    f = function("values");
+    assert(f->operations == 4 && count(f, types::CALL) == 1);
+    assert(defining(f, "v")->volatile_access);
+    assert(!abi::strcmp(defining(f, "q")->name, "div.s.i32"));
+    literal(&last(f, "entry")->args[0], 1);
+    f = function("keep");
+    assert(f->operations == 4 && defined(f, "negate") && defined(f, "shift"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void reuses_only_matching_local_pure_expressions(void)
+{
+    const types::Operation *op;
+    const types::Function *f;
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "global @one bss 4, 4;\nglobal @two bss 4, 4;\n"
+             "extern @use(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64) -> void;\n"
+             "extern @addresses(%a: ptr, %b: ptr, %c: ptr, %d: ptr) -> void;\n"
+             "func @reuse(%x: i64, %y: i64, %flag: i32) -> i64 {\nentry:\n"
+             "  %first = add.wrap.i64 %x, %y\n  %alias = xor.i64 %x, 0\n"
+             "  %swapped = add.wrap.i64 %y, %alias\n"
+             "  %low = add.wrap.i64 %x, 2\n  %high = add.wrap.i64 %x, 1099511627778\n"
+             "  %high_again = add.wrap.i64 %x, 1099511627778\n  %difference = sub.wrap.i64 %x, %y\n"
+             "  %reversed = sub.wrap.i64 %y, %x\n"
+             "  call void @use(%first, %swapped, %low, %high, %high_again, %difference)\n"
+             "  cbr i32 %flag, left, right\n"
+             "left:\n  %local = add.wrap.i64 %x, %y\n  ret %local\n"
+             "right:\n  ret %reversed\n}\n"
+             /* The two subtraction keys start in the last bucket of the 16-entry table. */
+             "func @collisions(%x: i64) -> i64 {\nentry:\n"
+             "  %first = sub.wrap.i64 %x, 13\n  %second = sub.wrap.i64 %x, 29\n"
+             "  %repeat_second = sub.wrap.i64 %x, 29\n  %repeat_first = sub.wrap.i64 %x, 13\n"
+             "  %combined = add.wrap.i64 %repeat_first, %repeat_second\n  ret %combined\n}\n"
+             "func @keys(%p: ptr, %a: i32, %b: i32, %x: i64, %y: i64) -> i32 {\nentry:\n"
+             "  %base = addr @one\n  %base_again = addr @one\n  %other = addr @two\n"
+             "  %at = ptradd %p, 4\n  %at_again = ptradd %p, 4\n"
+             "  call void @addresses(%base_again, %other, %at, %at_again)\n"
+             "  %delta = ptrdiff %at, %p\n  %delta_again = ptrdiff %at_again, %p\n"
+             "  %short_address = ptrtoint i32 %at\n  %long_address = ptrtoint i64 %at\n"
+             "  %widen = sext i64 %a\n  %widen_again = sext i64 %a\n"
+             "  %unsigned = zext i64 %a\n"
+             "  call void @use(%delta, %delta_again, %widen, %widen_again, %unsigned, %long_address)\n"
+             "  %narrow = cmp eq i32 %a, %b\n  %wide = cmp eq i64 %x, %y\n"
+             "  %wide_again = cmp eq i64 %y, %x\n"
+             "  %left = cmp lt.s i64 %x, %y\n  %right = cmp lt.s i64 %y, %x\n"
+             "  %opposite = cmp ne i64 %x, %y\n"
+             "  %both = add.wrap.i32 %narrow, %wide_again\n"
+             "  %ordered = add.wrap.i32 %left, %right\n"
+             "  %sum = add.wrap.i32 %both, %ordered\n  %result = add.wrap.i32 %sum, %opposite\n"
+             "  %with_address = add.wrap.i32 %result, %short_address\n  ret %with_address\n}\n"
+             "func @effects(%p: ptr, %a: i32, %b: i32) -> i32 {\nentry:\n"
+             "  %object = alloc 4, 4\n  %other = alloc 4, 4\n"
+             "  call void @addresses(%p, %p, %object, %other)\n"
+             "  %before = load i32 %p, align 4\n  %v = load volatile i32 %p, align 4\n"
+             "  store i32 %p, %a, align 4\n"
+             "  %after = load i32 %p, align 4\n  %w = load volatile i32 %p, align 4\n"
+             "  %a_div = div.s.i32 %a, %b\n  %b_div = div.s.i32 %a, %b\n"
+             "  %a_rem = rem.s.i32 %a, %b\n  %b_rem = rem.s.i32 %a, %b\n"
+             "  call void @addresses(%p, %p, %object, %other)\n  ret %after\n}\n");
+    f = function("reuse");
+    op = &f->op[block(f, "entry")->end - 2];
+    assert(op->kind == types::CALL);
+    named(&op->args[0], "first");
+    named(&op->args[1], "first");
+    named(abi::ir_argument(op, 2), "low");
+    named(abi::ir_argument(op, 3), "high");
+    named(abi::ir_argument(op, 4), "high");
+    named(abi::ir_argument(op, 5), "difference");
+    assert(!defined(f, "swapped") && !defined(f, "high_again"));
+    named(&last(f, "left")->args[0], "local");
+    named(&last(f, "right")->args[0], "reversed");
+    f = function("collisions");
+    assert(f->operations == 4);
+    op = defining(f, "combined");
+    named(&op->args[0], "first");
+    named(&op->args[1], "second");
+    f = function("keys");
+    assert(count(f, types::ADDRESS) == 2 && count(f, types::PTRADD) == 1);
+    assert(count(f, types::PTRDIFF) == 1 && count(f, types::CAST) == 4);
+    op = defining(f, "at") + 1;
+    assert(op->kind == types::CALL && !abi::strcmp(op->name, "addresses"));
+    named(&op->args[0], "base");
+    named(&op->args[1], "other");
+    named(abi::ir_argument(op, 2), "at");
+    named(abi::ir_argument(op, 3), "at");
+    op = defining(f, "unsigned") + 1;
+    assert(op->kind == types::CALL && !abi::strcmp(op->name, "use"));
+    named(&op->args[0], "delta");
+    named(&op->args[1], "delta");
+    named(abi::ir_argument(op, 2), "widen");
+    named(abi::ir_argument(op, 3), "widen");
+    named(abi::ir_argument(op, 4), "unsigned");
+    named(abi::ir_argument(op, 5), "long_address");
+    named(&defining(f, "delta")->args[0], "at");
+    named(&defining(f, "both")->args[0], "narrow");
+    named(&defining(f, "both")->args[1], "wide");
+    named(&defining(f, "ordered")->args[0], "left");
+    named(&defining(f, "ordered")->args[1], "right");
+    named(&defining(f, "result")->args[1], "opposite");
+    named(&defining(f, "with_address")->args[1], "short_address");
+    f = function("effects");
+    assert(count(f, types::ALLOC) == 2 && count(f, types::LOAD) == 4);
+    assert(count(f, types::CALL) == 2 && count(f, types::STORE) == 1);
+    assert(count(f, types::BINARY) == 4);
+    assert(defining(f, "v")->volatile_access && defining(f, "w")->volatile_access);
+    named(&last(f, "entry")->args[0], "after");
+
+    /* Twenty distinct keys collide in the 64-entry table. The first and latest survive,
+       and the replaced sixteenth expression is computed again with its own operand. */
+    start_text();
+    put("func @dense(%x: i64) -> i64 {\nentry:\n");
+    for (i = 1; i <= 20; ++i) {
+        put("  %v");
+        put_number(i);
+        put(" = sub.wrap.i64 %x, ");
+        put_number(i * 64);
+        put("\n");
+    }
+    put("  %first_again = sub.wrap.i64 %x, 64\n  %last_again = sub.wrap.i64 %x, 1280\n"
+        "  %recompute = sub.wrap.i64 %x, 1024\n"
+        "  %combined = add.wrap.i64 %first_again, %last_again\n"
+        "  %result = add.wrap.i64 %combined, %recompute\n  ret %result\n}\n");
+    parse(text);
+    run_passes();
+    f = function("dense");
+    op = defining(f, "combined");
+    named(&op->args[0], "v1");
+    named(&op->args[1], "v20");
+    literal(&defining(f, "recompute")->args[1], -1024);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void limits_checked_loop_versions_per_pass(void)
+{
+    optimize(abi::host_read("tests/ir/checked_loop_versions.ir"));
+    const types::Function *f = function("checked_loops");
+    /* Three transition stores, four checked bodies and three fast bodies. */
+    assert(count(f, types::STORE) == 10 && count(f, types::UNREACHABLE) == 1);
+    run_passes();
+    /* The fourth loop can be optimized on a later pass. */
+    assert(count(f, types::STORE) == 11 && count(f, types::UNREACHABLE) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void folds_proven_integer_ranges(void)
+{
+    static const types::int64_t bits[] = {0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
+    static const types::int64_t casts[] = {1, 1, 1, 0, 1, 1, 1, 1, 0, 1};
+    types::Function *f;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @check(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32,"
+             " %g: i32, %h: i32, %i: i32, %j: i32) -> void;\n"
+             "func @bits(%x: i32, %y: i64) -> void {\nentry:\n"
+             "  %mask = and.i32 %x, 65535\n  %big = and.i64 1099511627775, %y\n"
+             "  %right32 = shr.u.i32 %x, 31\n  %right64 = shr.u.i64 %y, 1\n"
+             "  %cmp = cmp lt.s i64 %y, -5\n"
+             "  %low = cmp lt.s i32 %mask, 0\n  %high = cmp lt.u i32 65535, %mask\n"
+             "  %outside = cmp eq i32 %mask, 65536\n  %different = cmp ne i64 1099511627776, %big\n"
+             "  %small = cmp lt.s i32 %right32, 2\n  %nonnegative = cmp lt.s i64 -1, %right64\n"
+             "  %flag = cmp lt.u i32 %cmp, 2\n  %unsigned_high = cmp lt.u i64 %big, -9223372036854775808\n"
+             "  %unsigned_left = cmp lt.u i32 -1, %mask\n  %unsigned_zero = cmp lt.u i32 %x, 0\n"
+             "  call void @check(%low, %high, %outside, %different, %small, %nonnegative,"
+             " %flag, %unsigned_high, %unsigned_left, %unsigned_zero)\n  ret\n}\n"
+             "func @casts(%x: i32) -> void {\nentry:\n"
+             "  %s8 = narrow.i8s i32 %x\n  %u8 = narrow.i8u i32 %x\n"
+             "  %s16 = narrow.i16s i32 %x\n  %u16 = narrow.i16u i32 %x\n"
+             "  %raw_signed = sext i64 %x\n  %raw_unsigned = zext i64 %x\n"
+             "  %duplicate = narrow.i8s i32 %x\n  %reused = or.i32 0, %duplicate\n"
+             "  %signed_byte = sext i64 %reused\n  %unsigned_byte = zext i64 %u8\n"
+             "  %zero = cmp lt.s i32 -1, %u8\n  %byte = cmp lt.u i32 %u8, 256\n"
+             "  %word = cmp lt.u i32 %u16, 65536\n  %negative = cmp lt.s i32 %s16, -32768\n"
+             "  %signed_low = cmp lt.s i64 -129, %signed_byte\n  %signed_high = cmp lt.s i64 %signed_byte, 128\n"
+             "  %positive_high = cmp lt.s i64 %unsigned_byte, 256\n"
+             "  %wide_high = cmp lt.s i64 %raw_signed, 2147483648\n"
+             "  %wide_low = cmp lt.s i64 %raw_signed, -2147483648\n"
+             "  %wide_unsigned = cmp lt.u i64 %raw_unsigned, 4294967296\n"
+             "  call void @check(%zero, %byte, %word, %negative, %signed_low, %signed_high,"
+             " %positive_high, %wide_high, %wide_low, %wide_unsigned)\n  ret\n}\n"
+             "func @negative(%x: i32) -> i32 {\nentry:\n"
+             "  %sign = or.i32 -128, %x\n  %order = cmp lt.u i32 %sign, -129\n"
+             "  %extended = zext i64 %sign\n  %minimum = cmp lt.u i64 4294967167, %extended\n"
+             "  %result = sub.wrap.i32 %minimum, %order\n  ret %result\n}\n"
+             "func @join(%flag: i32, %x: i32) -> i32 {\nentry:\n"
+             "  %byte = narrow.i8u i32 %x\n  cbr i32 %flag, merge(%byte), merge(%x)\n"
+             "merge(%value: i32):\n"
+             "  %guaranteed = cmp lt.u i32 %byte, 256\n  %unknown = cmp lt.u i32 %value, 256\n"
+             "  %result = add.wrap.i32 %guaranteed, %unknown\n  ret %result\n}\n");
+    check_folded_call("bits", bits, 10);
+    check_folded_call("casts", casts, 10);
+    f = function("negative");
+    assert(f->operations == 1);
+    literal(&last(f, "entry")->args[0], 1);
+    f = function("join");
+    literal(&defining(f, "result")->args[1], 1);
+    named(&defining(f, "result")->args[0], "unknown");
+    named(&defining(f, "unknown")->args[0], "value");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void retains_comparisons_with_ambiguous_ranges(void)
+{
+    static const char *const kept[] = {
+        "sign_crossing", "crossing_right", "equals_upper", "signed_upper", "wraps", "negative_mask",
+        "wide_shift", "negative_shift", "pointer", "extended_negative", "touches", "at_upper",
+        "word_sign", "address_order", "truncated_order", "dynamic_order"
+    };
+    const types::Operation *call;
+    const types::Function *f;
+    unsigned i;
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "extern @check(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32,"
+             " %g: i32, %h: i32, %i: i32, %j: i32, %k: i32, %l: i32, %m: i32, %n: i32, %o: i32, %p: i32) -> void;\n"
+             "func @unknown(%x: i32, %y: i64, %p: ptr) -> void {\nentry:\n"
+             "  %s8 = narrow.i8s i32 %x\n  %u8 = narrow.i8u i32 %x\n"
+             "  %sign_crossing = cmp lt.u i32 %s8, 256\n  %crossing_right = cmp lt.u i32 100, %s8\n"
+             "  %equals_upper = cmp eq i32 %u8, 255\n  %signed_upper = cmp lt.s i32 254, %u8\n"
+             "  %increment = add.wrap.i32 %u8, 2147483647\n  %wraps = cmp lt.s i32 %increment, 0\n"
+             "  %sign = and.i32 %x, -2147483648\n  %negative_mask = cmp lt.s i32 %sign, 0\n"
+             "  %wide = shr.u.i64 %y, 64\n  %wide_shift = cmp lt.s i64 %wide, 0\n"
+             "  %negative = shr.u.i32 %x, -1\n  %negative_shift = cmp lt.u i32 %negative, 2\n"
+             "  %pointer = cmp eq ptr %p, 0\n"
+             "  %extended = zext i64 %s8\n  %extended_negative = cmp lt.u i64 %extended, 256\n"
+             "  %touches = cmp ne i32 255, %u8\n  %at_upper = cmp lt.s i32 %u8, 255\n"
+             "  %word = narrow.i16s i32 %x\n  %word_sign = cmp lt.s i32 0, %word\n"
+             "  %address = ptrtoint i64 %p\n  %address_order = cmp lt.s i64 %address, 32768\n"
+             "  %truncated = trunc i32 %y\n  %truncated_order = cmp lt.s i32 %truncated, 32768\n"
+             "  %dynamic = and.i32 %x, %truncated\n  %dynamic_order = cmp lt.s i32 %dynamic, 32768\n"
+             "  call void @check(%sign_crossing, %crossing_right, %equals_upper, %signed_upper, %wraps,"
+             " %negative_mask, %wide_shift, %negative_shift, %pointer, %extended_negative, %touches,"
+             " %at_upper, %word_sign, %address_order, %truncated_order, %dynamic_order)\n  ret\n}\n");
+    f = function("unknown");
+    call = last(f, "entry") - 1;
+    assert(call->kind == types::CALL && call->argc == sizeof kept / sizeof kept[0]);
+    for (i = 0; i < call->argc; ++i)
+        named(abi::ir_argument(call, i), kept[i]);
 }
 
 /* -O0 runs no passes: nothing folds or disappears. */
@@ -1093,12 +3300,12 @@ void accepts_target_operations(void)
     prepare("ir 1\ntarget riscv64-linux-lp64\n"
             "extern @use(%p: ptr) -> void;\n"
             "func @main() -> void {\nentry:\n  %slot = alloc 4, 16\n  call void @use(%slot)\n  ret\n}\n");
-    assert(module.functions[1].op[0].kind == types::ALLOC && module.functions[1].op[0].alignment == 16);
+    assert(module.functions[1]->op[0].kind == types::ALLOC && module.functions[1]->op[0].alignment == 16);
     immediate_only();
     prepare("ir 1\ntarget riscv64-linux-lp64\n"
             "func @main(%x: i32) -> i32 {\nentry:\n"
             "  %a = add.wrap.i32 %x, 2047\n  %b = add.wrap.i32 %a, -2048\n  ret %b\n}\n");
-    assert(module.functions[0].operations == 3);
+    assert(module.functions[0]->operations == 3);
 }
 
 /* Each rejected operation follows an accepted one, so the check must visit every operation. */
@@ -1145,11 +3352,11 @@ void rejects_register_operand_without_register_rule(void)
  * Mutants of the selected groups that these tests leave alive, and why none can kill them:
  *
  * - Loop bounds changed from < to <= read one element past the count, and that element never
- *   changes the result. operation_inputs: args[argc] is never named. analyze_promotion,
+ *   changes the result. operation_inputs: args[argc] is never named. collect_stack_objects,
  *   promote_locals, select_scalar and add_scalar_parameters: the definition, operation,
  *   block or slot past the count is unused memory that is zero or past every alloc, or the
  *   block index has no predecessors, parameters or reachable bit. find_reaching_stores,
- *   propagate_constants, eliminate_dead_code and promote_locals' renaming loop: the
+ *   propagate_values, mark_live_code and promote_locals' renaming loop: the
  *   reachability sequence is zero past its count, so the entry block is visited again, and
  *   every pass over it is idempotent. rename_block, add_scalar_parameters and
  *   wire_scalar_edges read the slot after the last one, which lies past the slot array; it
@@ -1165,7 +3372,7 @@ void rejects_register_operand_without_register_rule(void)
  *   successor or edge reads it.
  * - signed_value and fold_binary test the top bit with a right shift of a masked unsigned
  *   value; an arithmetic shift gives a nonzero result exactly when the logical one does.
- * - eliminate_dead_code compacts when l->count != f->operations or r.count != f->blocks.
+ * - clean_control_flow compacts when l->count != f->operations or r.count != f->blocks.
  *   An unreachable block always holds an unmarked terminator, so the second test never
  *   decides alone and == there changes nothing.
  *

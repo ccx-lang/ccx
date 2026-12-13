@@ -14,8 +14,8 @@ typedef struct {
 typedef struct Manifest {
     const char *target, *output, *entry;
     types::ElfOptions elf;
-    const char *links[types::MAX_FUNCS];
-    const char *tests[types::MAX_FUNCS];
+    const char *links[types::MAX_INPUTS];
+    const char *tests[types::MAX_INPUTS];
     const char *libraries[types::MAX_TARGET_IMPORTS];
     types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     types::SourceModule *modules;
@@ -181,7 +181,7 @@ impl Manifest {
             abi::fail(loc, "module name reserved for target declarations", value);
         if (self->find_module(value))
             abi::fail(loc, "duplicate module in manifest", value);
-        if (self->module_count == types::MAX_FUNCS)
+        if (self->module_count == types::MAX_INPUTS)
             abi::fail(loc, "too many manifest modules", nullptr);
         self->modules = abi::host_resize(self->modules, (self->module_count + 1) * sizeof *self->modules);
         unit = &self->modules[self->module_count++];
@@ -251,7 +251,7 @@ impl Manifest {
                 } else if (!abi::strcmp(key, "module")) {
                     self->add_module(value, loc);
                 } else if (!abi::strcmp(key, "link")) {
-                    if (self->link_count == types::MAX_FUNCS)
+                    if (self->link_count == types::MAX_INPUTS)
                         abi::fail(loc, "too many linked modules", nullptr);
                     self->links[self->link_count++] = value;
                 } else if (!abi::strcmp(key, "import-library")) {
@@ -261,12 +261,12 @@ impl Manifest {
                 } else if (!abi::strcmp(key, "wasm-export")) {
                     self->add_wasm_export(value, loc);
                 } else if (!abi::strcmp(key, "test")) {
-                    if (self->test_count == types::MAX_FUNCS)
+                    if (self->test_count == types::MAX_INPUTS)
                         abi::fail(loc, "too many test roots", value);
                     self->tests[self->test_count++] = value;
                 } else if (!abi::strcmp(key, "test-source")) {
                     const char *test_path = manifest_module_path(value, loc);
-                    if (self->test_source_count == types::MAX_FUNCS)
+                    if (self->test_source_count == types::MAX_INPUTS)
                         abi::fail(loc, "too many test sources", value);
                     self->test_sources = abi::host_resize(self->test_sources,
                                       (self->test_source_count + 1) * sizeof *self->test_sources);
@@ -445,7 +445,7 @@ typedef struct ModuleBuild {
     const Manifest *manifest;
     const types::Target *target;
     types::SourceModule builtins[2];
-    types::SourceModule *order[types::MAX_FUNCS];
+    types::SourceModule *order[types::MAX_INPUTS];
     unsigned count;
 } ModuleBuild;
 
@@ -476,6 +476,7 @@ impl ModuleBuild {
             }
         }
         unit->visit = 2;
+        unit->build_index = self->count;
         self->order[self->count++] = unit;
     }
 }
@@ -778,13 +779,13 @@ typedef struct {
     unsigned char functions[types::MAX_FUNCS], globals[types::MAX_GLOBALS];
 } ObjectSymbols;
 
-static void include_symbol(ObjectSymbols *symbols, const types::Module *ir, const char *name)
+static void include_symbol(ObjectSymbols *symbols, const types::IRSymbolIndex *index, const char *name)
 {
-    int id = abi::ir_global(ir, name);
-    if (id >= 0)
-        symbols->globals[id] = 1;
+    const types::IRSymbol *symbol = abi::ir_find_symbol(index, name);
+    if (symbol->object)
+        symbols->globals[symbol->object - 1] = 1;
     else
-        symbols->functions[abi::ir_function(ir, name)] = 1;
+        symbols->functions[symbol->function - 1] = 1;
 }
 
 static int generated_global(const types::Global *global)
@@ -795,13 +796,15 @@ static int generated_global(const types::Global *global)
 
 static void insert_function(types::Module *view, const types::Function *function, int declared)
 {
-    unsigned at = view->count++;
-    while (at && abi::strcmp(function->name, view->functions[at - 1].name) < 0) {
+    unsigned at = view->count;
+    types::Function *copy = abi::ir_append_function(view, function->loc);
+    *copy = *function;
+    copy->declared = declared;
+    while (at && abi::strcmp(function->name, view->functions[at - 1]->name) < 0) {
         view->functions[at] = view->functions[at - 1];
         --at;
     }
-    view->functions[at] = *function;
-    view->functions[at].declared = declared;
+    view->functions[at] = copy;
 }
 
 static void insert_global(types::Module *view, const types::Global *global, int declared)
@@ -815,15 +818,16 @@ static void insert_global(types::Module *view, const types::Global *global, int 
     view->globals[at].declared = declared;
 }
 
-static int object_view(types::Module *view, const types::Module *ir, const types::ModuleOwnership *owners,
-                       unsigned unit)
+static int object_view(types::Module *view, const types::IRSymbolIndex *index,
+                       const types::ModuleOwnership *owners, unsigned unit)
 {
+    const types::Module *ir = index->module;
     ObjectSymbols symbols = {0};
     unsigned i;
     int has_definitions = 0;
     view->count = view->global_count = view->relocation_count = view->coverage_storage = 0;
     for (i = 0; i < ir->count; ++i) {
-        const types::Function *function = &ir->functions[i];
+        const types::Function *function = ir->functions[i];
         unsigned j;
         if (owners->functions[i] != unit)
             continue;
@@ -831,7 +835,7 @@ static int object_view(types::Module *view, const types::Module *ir, const types
         for (j = 0; j < function->operations; ++j) {
             const types::Operation *op = &function->op[j];
             if (op->kind == types::ADDRESS || op->kind == types::CALL)
-                include_symbol(&symbols, ir, op->name);
+                include_symbol(&symbols, index, op->name);
         }
     }
     for (i = 0; i < ir->global_count; ++i)
@@ -843,15 +847,15 @@ static int object_view(types::Module *view, const types::Module *ir, const types
         symbols.globals[ir->coverage_storage - 1] = 1;
     for (i = 0; i < ir->relocation_count; ++i) {
         const types::DataRelocation *relocation = &ir->relocations[i];
-        unsigned id = (unsigned)abi::ir_global(ir, relocation->object);
+        unsigned id = abi::ir_find_symbol(index, relocation->object)->object - 1;
         if (owners->globals[id] == unit) {
-            include_symbol(&symbols, ir, relocation->symbol);
+            include_symbol(&symbols, index, relocation->symbol);
             view->relocations[view->relocation_count++] = *relocation;
         }
     }
     for (i = 0; i < ir->count; ++i)
         if (symbols.functions[i])
-            insert_function(view, &ir->functions[i], owners->functions[i] != unit);
+            insert_function(view, ir->functions[i], owners->functions[i] != unit);
     for (i = 0; i < ir->global_count; ++i)
         if (symbols.globals[i] && !generated_global(&ir->globals[i]))
             insert_global(view, &ir->globals[i], owners->globals[i] != unit);
@@ -884,8 +888,9 @@ static void name_object_locals(types::Module *view)
 typedef struct BuildStats {
     int enabled;
     unsigned scanned, analyzed, generated, reused;
-    types::uint64_t scanning, analysis, generation, linking;
-    HostText modules;
+    types::uint64_t scanning, analysis, source_analysis, generation, linking;
+    types::FrontendUsage frontend;
+    HostText modules, passes;
 } BuildStats;
 
 static void stat_number(HostText *text, const char *name, types::uint64_t n)
@@ -893,6 +898,43 @@ static void stat_number(HostText *text, const char *name, types::uint64_t n)
     text->append(name, abi::strlen(name));
     text->append(" ", 1);
     text->decimal(n);
+    text->append("\n", 1);
+}
+
+static void stat_capacity(HostText *text, const char *name, types::CapacityUsage usage)
+{
+    text->append("capacity ", 9);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(usage.used);
+    text->append(" ", 1);
+    text->decimal(usage.limit);
+    text->append("\n", 1);
+}
+
+static void record_ir_pass(void *context, const char *scope, const char *name, unsigned runs, types::uint64_t elapsed)
+{
+    HostText *text = (HostText *)context;
+    text->append("pass ", 5);
+    text->append(scope, abi::strlen(scope));
+    text->append(" ", 1);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(runs);
+    text->append(" ", 1);
+    text->decimal(elapsed);
+    text->append("\n", 1);
+}
+
+static void record_ir_analysis(void *context, const char *name, unsigned hits, unsigned rebuilds)
+{
+    HostText *text = (HostText *)context;
+    text->append("analysis ", 9);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(hits);
+    text->append(" ", 1);
+    text->decimal(rebuilds);
     text->append("\n", 1);
 }
 
@@ -917,12 +959,21 @@ impl BuildStats {
         stat_number(&report, "reused", self->reused);
         stat_number(&report, "scan_ns", self->scanning);
         stat_number(&report, "analyze_ns", self->analysis);
+        stat_number(&report, "source_analysis_ns", self->source_analysis);
         stat_number(&report, "objects_ns", self->generation);
         stat_number(&report, "link_ns", self->linking);
         stat_number(&report, "total_ns", elapsed);
+        stat_capacity(&report, "records", self->frontend.records);
+        stat_capacity(&report, "enums", self->frontend.enums);
+        stat_capacity(&report, "types", self->frontend.types);
+        stat_capacity(&report, "prototypes", self->frontend.prototypes);
+        stat_capacity(&report, "functions", self->frontend.functions);
+        stat_capacity(&report, "globals", self->frontend.globals);
+        report.append(self->passes.data, self->passes.size);
         report.append(self->modules.data, self->modules.size);
         abi::host_write(path, report.data, report.size, 0);
         abi::host_resize(report.data, 0);
+        abi::host_resize(self->passes.data, 0);
         abi::host_resize(self->modules.data, 0);
     }
 }
@@ -952,9 +1003,9 @@ static void coverage_entry(types::Coverage *coverage, const types::Module *modul
 {
     int id = abi::ir_function(module, "main");
     const types::Function *main;
-    if (id < 0 || module->functions[id].declared || module->functions[id].internal)
+    if (id < 0 || module->functions[id]->declared || module->functions[id]->internal)
         return;
-    main = &module->functions[id];
+    main = module->functions[id];
     if (main->result != types::I32 || (main->argc &&
         (main->argc != 2 || main->def[0].type != types::I32 || main->def[1].type != types::PTR ||
          main->def[1].byval.size)))
@@ -1206,7 +1257,7 @@ static void runtime_link_name(types::Module *module, const char *private_name, c
     abi::strcpy(global->name, name);
     global->internal = 0;
     for (i = 0; i < module->count; ++i) {
-        types::Function *function = &module->functions[i];
+        types::Function *function = module->functions[i];
         for (unsigned j = 0; j < function->operations; ++j) {
             types::Operation *op = &function->op[j];
             if (op->kind == types::ADDRESS && !abi::strcmp(op->name, private_name))
@@ -1346,14 +1397,14 @@ static void coverage_runtime_module(const types::Target *target, types::Module *
     else
         text->append("    flush_profile();\n", sizeof "    flush_profile();\n" - 1);
     text->append(finish, sizeof finish);
-    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0, nullptr);
     /* This object supplies the counter pointer used by all covered translation units. */
     runtime_link_name(module, active_counts, "ccx.coverage.storage");
-    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")].name, "ccx.coverage.start");
+    abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_start")]->name, "ccx.coverage.start");
     if (!macos)
-        abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")].name, "ccx.coverage.syscall6");
+        abi::strcpy(module->functions[abi::ir_function(module, "__ccx_cov_syscall6")]->name, "ccx.coverage.syscall6");
     /* The entry ABI accepts any pointer type for argv. */
-    module->functions[abi::ir_function(module, "main")].abi_shape = 0;
+    module->functions[abi::ir_function(module, "main")]->abi_shape = 0;
 }
 
 static types::ObjectImage coverage_runtime(const types::Target *target, types::Module *module, types::Code *code,
@@ -1368,7 +1419,7 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
     if (!macos) {
         /* Emit the raw stub into the runtime object with local binding so the link-time
            exit hook and any user implementation cannot intercept the profile's own I/O. */
-        types::Function *raw = &module->functions[abi::ir_function(module, "__ccx_coverage_syscall6")];
+        types::Function *raw = module->functions[abi::ir_function(module, "__ccx_coverage_syscall6")];
         abi::strcpy(raw->name, "__ccx_syscall6");
         abi::code_bind_runtime(code, target, module);
         raw->internal = 1;
@@ -1433,6 +1484,20 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     }
     abi::put_le(strategy, options->optimization, sizeof strategy);
     abi::digest_update(&digest, strategy, sizeof strategy);
+    if (options->optimization == types::OPT_BASIC && target->registers.leaf) {
+        unsigned char registers[16];
+        abi::put_le(registers, target->registers.leaf, 8);
+        abi::put_le(registers + 8, target->registers.preserved, 8);
+        abi::digest_update(&digest, registers, sizeof registers);
+        for (unsigned i = 0; i < target->instructions.count; ++i)
+            abi::digest_update(&digest, &target->instructions.entries[i].direct, 1);
+    }
+    if (options->optimization == types::OPT_BASIC &&
+        (target->optimization.vector_sum_alignment || target->optimization.compare_flags ||
+         target->optimization.move_wide[types::MOVE_WIDE_ZERO] || target->optimization.multiply_add_i32 ||
+         target->optimization.loop_constants || target->optimization.shifted_logical[0] ||
+         target->optimization.stack_adjust[types::STACK_SUBTRACT] || target->optimization.stack_pair))
+        abi::digest_update(&digest, target->optimization.digest, sizeof target->optimization.digest);
     abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);
     cache->directory = options->cache_directory;
@@ -1457,7 +1522,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     types::Digest digest;
     unsigned i;
     abi::digest_init(&digest);
-    digest_string(&digest, "ccx-module-4");
+    digest_string(&digest, "ccx-module-5");
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     digest_string(&digest, module->name);
@@ -1469,6 +1534,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
         digest_string(&digest, import->alias);
         digest_string(&digest, import->module->name);
         abi::digest_update(&digest, import->module->interface_digest, types::DIGEST_SIZE);
+        abi::digest_update(&digest, import->module->inline_digest, types::DIGEST_SIZE);
     }
     abi::digest_finish(&digest, module->cache_key);
 }
@@ -1644,9 +1710,14 @@ impl ModuleBuild {
                                         types::ObjectImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
     {
         types::Module *view = abi::host_resize(nullptr, sizeof *view);
+        types::IRSymbolIndex index = {0};
         unsigned unit, count = 0;
+        view->functions = nullptr;
+        view->function_pages = nullptr;
+        view->function_capacity = view->count = 0;
         abi::strcpy(view->target, ir->target);
         view->layout = ir->layout;
+        view->optimization = ir->optimization;
         view->relocations = ir->relocation_count
             ? abi::host_resize(nullptr, ir->relocation_count * sizeof *view->relocations) : nullptr;
         for (unit = 0; unit < self->count; ++unit) {
@@ -1665,7 +1736,9 @@ impl ModuleBuild {
                     stats->record_module(module->name, "declarations reused");
                 }
             } else {
-                if (object_view(view, ir, owners, unit + 1)) {
+                if (!index.entries)
+                    abi::ir_index_symbols(&index, ir);
+                if (object_view(view, &index, owners, unit + 1)) {
                     object->path = module->path;
                     if (self->target->format == types::OBJECT_WASM) {
                         object->bytes = abi::wasm_object_image(view, &object->size);
@@ -1687,6 +1760,8 @@ impl ModuleBuild {
                 abi::host_resize(module->interface_data, 0);
             }
         }
+        abi::host_resize(index.entries, 0);
+        abi::ir_free_function_table(view);
         abi::host_resize(view->relocations, 0);
         abi::host_resize(view, 0);
         return count;
@@ -1711,9 +1786,9 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
     types::IRPass apply = {"mutation guards", abi::ir_mutate, input};
     types::TestSuite *suite = input->suite;
     unsigned functions = ir->count, globals = ir->global_count, i, j;
-    types::size_t size = functions * sizeof *ir->functions;
-    types::Function *original = abi::host_resize(nullptr, size);
-    abi::memcpy(original, ir->functions, size);
+    types::Function *original = abi::host_resize(nullptr, functions * sizeof(types::Function));
+    for (j = 0; j < functions; ++j)
+        original[j] = *ir->functions[j];
     abi::ir_process(ir, target, &plan, 1);
     for (i = 0; i < suite->batch_count; ++i) {
         types::MutationBatch *batch = &suite->batches[i];
@@ -1726,12 +1801,13 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
         batch->object.path = "<mutation batch>";
         batch->object.bytes = abi::object_image(target, ir, code, 0, &batch->object.size);
         abi::code_reset(code);
-        for (j = 0; j < functions; ++j)
-            if (ir->functions[j].op != original[j].op)
-                abi::ir_free_function(&ir->functions[j]);
+        for (j = 0; j < functions; ++j) {
+            if (ir->functions[j]->op != original[j].op)
+                abi::ir_free_function(ir->functions[j]);
+            *ir->functions[j] = original[j];
+        }
         for (j = functions; j < ir->count; ++j)
-            abi::ir_free_function(&ir->functions[j]);
-        abi::memcpy(ir->functions, original, size);
+            abi::ir_free_function(ir->functions[j]);
         ir->count = functions;
         for (j = globals; j < ir->global_count; ++j)
             abi::host_resize(ir->globals[j].initial, 0);
@@ -1842,7 +1918,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
                                 types::Optimization optimization, types::TestSuite *tests)
 {
     types::SourceModule *entry = nullptr;
-    types::SourceModule *roots[types::MAX_FUNCS];
+    types::SourceModule *roots[types::MAX_INPUTS];
     ModuleBuild build = {0};
     types::ModuleOwnership owners = {0};
     unsigned i, root_count = 0, object_count = 0;
@@ -1899,9 +1975,16 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         stats->scanning = abi::host_monotonic_ns() - begin;
         begin = abi::host_monotonic_ns();
     }
+    if (optimization == types::OPT_BASIC && !tests && !coverage && format != types::BUILD_HOST_C &&
+        (build.count > 1 || cache->directory)) {
+        owners.modules = build.order;
+        owners.module_count = build.count;
+    }
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
-                         format == types::BUILD_EXECUTABLE || tests ? &owners : nullptr, cache,
-                         format == types::BUILD_HOST_C, coverage, tests);
+                         format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
+                         cache,
+                         format == types::BUILD_HOST_C, coverage, tests,
+                         stats->enabled ? &stats->frontend : nullptr);
     {
         int rejected = 0;
         for (i = 0; i < build.count; ++i)
@@ -1914,7 +1997,13 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
         check_mutation_scopes(ir, &owners, build.order, tests);
     }
-    abi::ir_prepare(ir, t, optimization);
+    if (stats->enabled) {
+        const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis};
+        stats->source_analysis = abi::host_monotonic_ns() - begin;
+        abi::ir_prepare_source_profiled(ir, t, optimization, &owners, &profile);
+    } else {
+        abi::ir_prepare_source(ir, t, optimization, &owners);
+    }
     if (coverage)
         coverage_entry(coverage, ir);
     if (stats->enabled) {
@@ -1958,6 +2047,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             abi::host_resize(test->imports, 0);
             abi::host_resize(test, 0);
         }
+        if (!m->modules[i].artifact)
+            abi::host_resize(m->modules[i].inline_data, 0);
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
         abi::host_resize(m->modules[i].host_edits, 0);
@@ -1986,7 +2077,8 @@ extern "C" void wasm_output_check(const types::Target *target, const char *forma
    an export. The IR keeps path in its source locations, so the caller owns path and text and keeps them
    until the IR module is freed. */
 extern "C" void module_parse_single(const char *path, char *text, const types::Target *target, types::Module *module,
-                                    types::Coverage *coverage, const types::WasmExport *exports, unsigned export_count)
+                                    types::Coverage *coverage, const types::WasmExport *exports, unsigned export_count,
+                                    types::ModuleOwnership *owners)
 {
     Manifest manifest = {0};
     ModuleBuild build = {0};
@@ -2009,8 +2101,8 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     abi::strcpy(build.builtins[1].name, "target.linux");
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
     build.visit(&unit, (source::Location){path, 1, 1}, nullptr);
-    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : nullptr, nullptr, &cache, 0,
-                         coverage, nullptr);
+    abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : nullptr, owners, &cache, 0,
+                         coverage, nullptr, nullptr);
     if (check_source_usage(&manifest, &unit))
         abi::fail((source::Location){0}, "private definition check failed", nullptr);
     abi::host_resize(unit.imports, 0);
@@ -2067,7 +2159,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
     Manifest config = {0};
-    types::ObjectImage objects[types::MAX_FUNCS + 1];
+    types::ObjectImage objects[types::MAX_INPUTS + 1];
     types::Parser p;
     types::ModuleCache cache = {0};
     types::Coverage coverage = {0};
@@ -2287,7 +2379,7 @@ static void test_runtime_module(const types::Target *target, types::Module *modu
                        "  return 0;\n"
                        "}\n");
     text->append("", 1);
-    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0, nullptr);
     /* Mutated objects read the mutation switch under its C name. */
     if (suite->mutate)
         runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
@@ -2462,7 +2554,7 @@ static void check_mutation_scopes(const types::Module *ir, const types::ModuleOw
         if (!selection->symbol[0])
             continue;
         which = abi::ir_function(ir, selection->symbol);
-        if (which >= 0 && !ir->functions[which].declared && owners->functions[which] &&
+        if (which >= 0 && !ir->functions[which]->declared && owners->functions[which] &&
             (!selection->owner || modules[owners->functions[which] - 1] == selection->owner))
             continue;
         source_name(name, selection->symbol);

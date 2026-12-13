@@ -154,29 +154,35 @@ static types::int64_t relocation_addend(const types::Target *target, const types
 }
 
 typedef struct {
-    types::size_t functions[types::MAX_FUNCS], objects[types::MAX_GLOBALS];
+    types::size_t *functions, *objects;
     types::size_t first_named, first_global, count;
 } SymbolPlan;
 
 static void plan_symbols(SymbolPlan *plan, const types::Module *module, const types::Code *code,
                          types::size_t anchors, int executable, int linux_start)
 {
-    unsigned char functions_used[types::MAX_FUNCS] = {0}, objects_used[types::MAX_GLOBALS] = {0};
+    unsigned entries = module->count + module->global_count;
     types::size_t i;
     int internal;
+    if (entries) {
+        plan->functions = abi::host_resize(nullptr, entries * sizeof *plan->functions);
+        plan->objects = plan->functions + module->count;
+        abi::memset(plan->functions, 0, entries * sizeof *plan->functions);
+    }
+    /* Number referenced declarations along with definitions in binding order. */
     for (i = 0; i < code->fix_count && !executable; ++i) {
         const types::Fixup *fix = &code->fixups[i];
         if (fix->kind == types::FIX_OBJECT)
-            objects_used[fix->target] = 1;
+            plan->objects[fix->target] = 1;
         else
-            functions_used[fix->target] = 1;
+            plan->functions[fix->target] = 1;
     }
     for (i = 0; i < code->data_fix_count && !executable; ++i) {
         const types::DataFixup *fix = &code->data_fixups[i];
         if (fix->function)
-            functions_used[fix->target] = 1;
+            plan->functions[fix->target] = 1;
         else
-            objects_used[fix->target] = 1;
+            plan->objects[fix->target] = 1;
     }
     plan->first_named = 2 + anchors;
     plan->count = plan->first_named;
@@ -187,13 +193,13 @@ static void plan_symbols(SymbolPlan *plan, const types::Module *module, const ty
                 plan->count++;
         }
         for (i = 0; i < module->count; ++i) {
-            const types::Function *f = &module->functions[i];
-            if (f->internal == internal && (!f->declared || functions_used[i]))
+            const types::Function *f = module->functions[i];
+            if (f->internal == internal && (!f->declared || plan->functions[i]))
                 plan->functions[i] = plan->count++;
         }
         for (i = 0; i < module->global_count; ++i) {
             const types::Global *g = &module->globals[i];
-            if (g->internal == internal && (!g->declared || objects_used[i]))
+            if (g->internal == internal && (!g->declared || plan->objects[i]))
                 plan->objects[i] = plan->count++;
         }
     }
@@ -206,7 +212,7 @@ static void write_named_symbols(unsigned char *symbols, unsigned char *strings, 
 {
     types::size_t i;
     for (i = 0; i < module->count; ++i) {
-        const types::Function *f = &module->functions[i];
+        const types::Function *f = module->functions[i];
         types::size_t id = plan->functions[i];
         types::size_t length = abi::strlen(f->name) + 1;
         if (!id)
@@ -300,11 +306,11 @@ static unsigned char *elf_image_at(const types::Target *target, const types::Mod
     plan_symbols(&plan, module, code, anchors, executable, linux_start);
     sym_size = plan.count * SYMBOL;
     for (i = 0; i < module->count; ++i)
-        if (plan.functions[i] && module->functions[i].return_layout.size)
+        if (plan.functions[i] && module->functions[i]->return_layout.size)
             type_stride = FN_TYPES;
     type_size = executable ? 0 : (plan.count - plan.first_named) * type_stride;
     for (i = 0; i < module->count; ++i) {
-        const types::Function *f = &module->functions[i];
+        const types::Function *f = module->functions[i];
         if (plan.functions[i]) {
             str_size += abi::strlen(f->name) + 1;
         }
@@ -446,6 +452,7 @@ static unsigned char *elf_image_at(const types::Target *target, const types::Mod
     }
     write_named_symbols(image + symtab, image + strtab, image + types, &plan, module, next_name,
                         executable, type_stride, text_addr, base, data_address);
+    abi::host_resize(plan.functions, 0);
     *image_length = image_size;
     return image;
 }
@@ -503,7 +510,7 @@ static int external_function(const types::Module *module, const char *name)
 {
     unsigned i;
     for (i = 0; i < module->count; ++i)
-        if (!module->functions[i].internal && !abi::strcmp(module->functions[i].name, name))
+        if (!module->functions[i]->internal && !abi::strcmp(module->functions[i]->name, name))
             return (int)i;
     return -1;
 }
@@ -551,7 +558,7 @@ static unsigned register_symbol(types::Module *module, const char *name, source:
         abi::fail(loc, "symbol is both a function and a global object", name);
     if (id >= 0) {
         unsigned char previous[FN_TYPES];
-        f = &module->functions[id];
+        f = module->functions[id];
         if (!untyped && !f->link_untyped) {
             signature(previous, f);
             if (abi::memcmp(previous, type, TYPE_BYTES) || f->return_layout.size != returns.size ||
@@ -564,8 +571,8 @@ static unsigned register_symbol(types::Module *module, const char *name, source:
     } else {
         if (module->count == types::MAX_FUNCS)
             abi::fail(loc, "too many linked symbols", nullptr);
-        id = (int)module->count++;
-        f = &module->functions[id];
+        id = (int)module->count;
+        f = abi::ir_append_function(module, loc);
         abi::strcpy(f->name, name);
         f->declared = 1;
         f->link_untyped = 1;
@@ -889,7 +896,7 @@ static ElfInputSection external_section(const types::Target *target, types::Code
         if (section.alignment < target->text_align)
             section.alignment = target->text_align;
         start = align_to(code->size, section.alignment);
-        if (section.alignment > EXE_TEXT || start > types::MAX_CODE || size > types::MAX_CODE - start ||
+        if (section.alignment > EXE_TEXT || start > types::MAX_NATIVE_CODE || size > types::MAX_NATIVE_CODE - start ||
             size % target->text_align)
             abi::fail(loc, "external ELF text exceeds size or alignment limit", name);
         section.position = (ElfPosition){LINK_TEXT, start};
@@ -1088,8 +1095,8 @@ static ElfPosition patch_symbol(const ElfPatch *patch, const types::Module *modu
     if (patch->symbol.section)
         return patch->symbol;
     id = external_function(module, patch->name);
-    if (id >= 0 && !module->functions[id].declared)
-        return (ElfPosition){LINK_TEXT, module->functions[id].offset};
+    if (id >= 0 && !module->functions[id]->declared)
+        return (ElfPosition){LINK_TEXT, module->functions[id]->offset};
     id = external_global(module, patch->name);
     if (id >= 0 && !module->globals[id].declared) {
         const types::Global *g = &module->globals[id];
@@ -1238,7 +1245,7 @@ static void link_object(const types::Target *target, types::Module *module, type
     unsigned sections = (unsigned)abi::get_le(header + 60, 2);
     unsigned section_name_table = (unsigned)abi::get_le(header + 62, 2);
     Span table, text, syms, strings, relocs, profile, types, section_names;
-    LinkedSymbol ids[types::MAX_FUNCS + types::MAX_GLOBALS];
+    LinkedSymbol *ids;
     LinkedData data[types::STORAGE_COUNT];
     types::size_t first_named = 2, first_global, symbols, start = code->size, i, type_stride;
     types::size_t target_name_size = abi::strlen(target->name) + 1;
@@ -1287,11 +1294,12 @@ static void link_object(const types::Target *target, types::Module *module, type
     if (abi::get_le(section_meta + 40, 4) != SYMTAB || abi::get_le(section_meta + 44, 4) != TEXT ||
         abi::get_le(section_meta + 56, 8) != RELA || relocs.size % RELA)
         abi::fail(loc, "invalid ELF relocation table", nullptr);
-    if (text.size % target->text_align || text.size > types::MAX_CODE - start)
+    if (text.size % target->text_align || text.size > types::MAX_NATIVE_CODE - start)
         abi::fail(loc, "object code exceeds size limit or is misaligned", nullptr);
     abi::memcpy(code->bytes + start, text.bytes, text.size);
     code->size += text.size;
     link_sections(table, file, code, data, loc);
+    ids = abi::host_resize(nullptr, (symbols - first_named) * sizeof *ids);
     for (i = first_named; i < symbols; ++i) {
         const unsigned char *s = syms.bytes + i * SYMBOL;
         unsigned char sig[FN_TYPES] = {0};
@@ -1322,6 +1330,7 @@ static void link_object(const types::Target *target, types::Module *module, type
         link_data_relocations(target, code, loc, file, table, types::DATA, &data[types::DATA], ids, first_named, symbols);
         link_data_relocations(target, code, loc, file, table, types::RODATA, &data[types::RODATA], ids, first_named, symbols);
     }
+    abi::host_resize(ids, 0);
 }
 
 static void finish_link(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -1333,12 +1342,12 @@ static void finish_link(const types::Target *target, types::Module *symbols, typ
     types::Function *main;
     unsigned i;
     if (start_fn >= 0)
-        abi::fail(symbols->functions[start_fn].loc, "symbol reserved by executable startup", "_start");
+        abi::fail(symbols->functions[start_fn]->loc, "symbol reserved by executable startup", "_start");
     if (start_data >= 0)
         abi::fail(symbols->globals[start_data].loc, "symbol reserved by executable startup", "_start");
-    if (main_id < 0 || symbols->functions[main_id].declared)
+    if (main_id < 0 || symbols->functions[main_id]->declared)
         abi::fail((source::Location){0}, "missing main definition", nullptr);
-    main = &symbols->functions[main_id];
+    main = symbols->functions[main_id];
     if (main->link_untyped) {
         abi::ir_reserve_definitions(main, 2, main->loc);
         main->argc = 2;
@@ -1392,8 +1401,8 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
         int stub = external_function(symbols, "__ccx_syscall6");
         int hook = external_function(symbols, "ccx.coverage.syscall6");
         /* Supply the exit-aware stub only for unresolved calls to the runtime entry. */
-        if (stub >= 0 && symbols->functions[stub].declared && hook >= 0 && !symbols->functions[hook].declared) {
-            const types::Function *function = &symbols->functions[hook];
+        if (stub >= 0 && symbols->functions[stub]->declared && hook >= 0 && !symbols->functions[hook]->declared) {
+            const types::Function *function = symbols->functions[hook];
             unsigned char sig[FN_TYPES];
             signature(sig, function);
             register_symbol(symbols, "__ccx_syscall6", function->loc, 0, 0, function->offset, function->size, sig);
@@ -1491,9 +1500,9 @@ static void bare_virt_entry(const types::Target *target, types::Module *symbols,
     const types::Function *function;
     if (target->machine != 243 || abi::strcmp(target->arch, "riscv64") || abi::strcmp(target->abi, "lp64"))
         abi::fail(loc, "rv64.virt startup requires an RV64 LP64 target", target->name);
-    if (boot < 0 || symbols->functions[boot].declared)
+    if (boot < 0 || symbols->functions[boot]->declared)
         abi::fail(loc, "rv64.virt startup requires a definition of ccx_boot", nullptr);
-    function = &symbols->functions[boot];
+    function = symbols->functions[boot];
     if (function->link_untyped || function->argc || function->result != types::VOID)
         abi::fail(function->loc, "rv64.virt startup requires void ccx_boot(void)", nullptr);
     if (abi::strlen(entry) >= types::NAME_SIZE)
@@ -1523,13 +1532,13 @@ extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Mod
     entry = external_function(symbols, options->entry);
     if (external_global(symbols, options->entry) >= 0)
         abi::fail(loc, "bare ELF entry must be a text function", options->entry);
-    if (entry < 0 || symbols->functions[entry].declared)
+    if (entry < 0 || symbols->functions[entry]->declared)
         abi::fail(loc, "missing bare ELF entry definition", options->entry);
-    if (symbols->functions[entry].offset >= code->size || symbols->functions[entry].offset % target->text_align)
+    if (symbols->functions[entry]->offset >= code->size || symbols->functions[entry]->offset % target->text_align)
         abi::fail(loc, "bare ELF entry must lie in aligned text", options->entry);
     bare_layout(&placement, options->layout, target, code);
     placement.text_align = link.text_align;
-    placement.entry = placement.text + symbols->functions[entry].offset;
+    placement.entry = placement.text + symbols->functions[entry]->offset;
     symbols->globals[bss_start].offset = placement.address[types::BSS];
     symbols->globals[bss_end].offset = placement.address[types::BSS] + code->data[types::BSS].size;
     symbols->globals[stack].offset = placement.stack_top;

@@ -19,8 +19,6 @@ export enum {
     COFF_SYMBOL_SIZE = 18,
     COFF_RELOC_OVERFLOW = 0x01000000,
     COFF_AMD64_ADDR32NB = 3,
-    MAX_INSNS = 64,
-    MAX_RULES = 128,
     MAX_RULE_STEPS = 8,
     MAX_TARGET_SYSCALLS = 32,
     MAX_TARGET_IMPORTS = 64,
@@ -29,7 +27,8 @@ export enum {
     MAX_REG_ARGS = 16,
     MAX_ARGS = 32,
     MAX_BYVAL = 4096,
-    MAX_FUNCS = 1280,
+    MAX_INPUTS = 1408,
+    MAX_FUNCS = 2048,
     MAX_GLOBALS = 4096,
     MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
     MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
@@ -37,7 +36,7 @@ export enum {
     MAX_VALUES = 4096,
     MAX_IR_OPS = 4096,
     MAX_STACK_OBJECT = (64 * 1024),
-    MAX_CODE = (4 * 1024 * 1024),
+    MAX_NATIVE_CODE = (8 * 1024 * 1024),
     MAX_FIXUPS = (512 * 1024),
     MAX_DATA_RELOCS = 4096
 };
@@ -87,6 +86,7 @@ export typedef struct {
     char name[NAME_SIZE];
     uint64_t word;
     unsigned bytes, argc, fields;
+    uint8_t direct;
     Constraint constraints[MAX_OPERANDS];
     Field field[MAX_FIELDS];
 } Instruction;
@@ -123,6 +123,40 @@ export typedef struct {
 } ElfReloc;
 
 export typedef struct {
+    unsigned args[MAX_REG_ARGS], argc;
+    uint64_t leaf, preserved;
+} TargetRegisters;
+
+/* Each condition's index differs from its complement in the low bit. */
+export enum { BRANCH_EQ, BRANCH_NE, BRANCH_LT_S, BRANCH_GE_S, BRANCH_LT_U, BRANCH_GE_U, BRANCH_CONDITIONS };
+export enum { MOVE_WIDE_ZERO, MOVE_WIDE_ONES, MOVE_WIDE_INSERT, MOVE_WIDE_RULES };
+export enum { SHIFT_LOGICAL_AND, SHIFT_LOGICAL_OR, SHIFT_LOGICAL_XOR, SHIFT_LOGICAL_OPS };
+export enum { STACK_SUBTRACT, STACK_ADD_SHIFTED, STACK_SUBTRACT_SHIFTED, STACK_ADJUST_RULES };
+
+export typedef struct {
+    unsigned vector_sum_alignment, vector_sum_interleave;
+    /* One-based lowering rules for a flag-setting compare and its branches. */
+    uint16_t compare_flags, compare_branch[BRANCH_CONDITIONS];
+    uint16_t move_wide[MOVE_WIDE_RULES];
+    uint16_t multiply_add_i32, multiply_add_i64;
+    uint16_t shifted_logical[2 * SHIFT_LOGICAL_OPS];
+    uint16_t stack_adjust[STACK_ADJUST_RULES];
+    uint16_t stack_pair;
+    unsigned loop_constants;
+    unsigned char digest[DIGEST_SIZE];
+} TargetOptimization;
+
+export typedef struct {
+    Instruction *entries;
+    unsigned count, capacity;
+} TargetInstructions;
+
+export typedef struct {
+    Rule *entries;
+    unsigned count, capacity;
+} TargetRules;
+
+export typedef struct {
     char name[NAME_SIZE];
     char os[NAME_SIZE], arch[NAME_SIZE], abi[NAME_SIZE];
     ObjectFormat format;
@@ -138,10 +172,11 @@ export typedef struct {
     int packed_arguments, win64;
     unsigned int_align, long_align, ptr_align, long_size;
     unsigned char_signed;
-    unsigned args[MAX_REG_ARGS], argc;
-    unsigned instruction_count, rule_count, syscall_count;
+    TargetRegisters registers;
+    unsigned syscall_count;
     char syscall_names[MAX_TARGET_SYSCALLS][NAME_SIZE];
     unsigned syscall_numbers[MAX_TARGET_SYSCALLS];
+    TargetOptimization optimization;
     unsigned char rule_source[DIGEST_SIZE];
     unsigned char object_profiles[2][DIGEST_SIZE];
     unsigned elf_reloc_count;
@@ -150,8 +185,8 @@ export typedef struct {
     unsigned import_count;
     char imports[MAX_TARGET_IMPORTS][NAME_SIZE];
     char import_libraries[MAX_TARGET_IMPORTS][NAME_SIZE];
-    Instruction instructions[MAX_INSNS];
-    Rule rules[MAX_RULES];
+    TargetInstructions instructions;
+    TargetRules rules;
 } Target;
 
 export typedef enum { OPT_NONE, OPT_BASIC } Optimization;
@@ -162,21 +197,58 @@ export typedef enum {
     UNREACHABLE, PTRDIFF
 } Kind;
 
+export typedef union {
+    int64_t integer;
+    /* One-based definition of a named operand after verification. */
+    uint64_t definition;
+} ValueData;
+
 export typedef struct {
     Location loc;
     char name[NAME_SIZE];
-    int64_t integer;
+    ValueData data;
 } Value;
+
+export typedef struct OperandChunk {
+    struct OperandChunk *previous;
+    unsigned capacity;
+} OperandChunk;
+
+export typedef struct {
+    OperandChunk *chunk;
+    unsigned used;
+} OperandPool;
 
 export typedef struct {
     char label[NAME_SIZE];
     unsigned argc;
-    Value args[MAX_ARGS];
+    /* One-based destination in the current block table. Zero means unresolved. */
+    unsigned block;
+    Value *args;
 } Edge;
 
 export typedef struct {
     unsigned size, alignment;
 } Byval;
+
+export enum { IR_INLINE_ARGS = 2 };
+
+export typedef struct {
+    Type type;
+    ArgumentType narrow;
+    Byval byval;
+} CallArgumentLayout;
+
+export typedef struct {
+    Value callee, destination;
+    Value *tail;
+    CallArgumentLayout *arg_layout;
+} CallOperands;
+
+export typedef union {
+    CallOperands call;
+    Edge edges[2];
+} OperationPayload;
 
 export typedef struct {
     Location loc;
@@ -185,8 +257,11 @@ export typedef struct {
     Type type;
     unsigned result;
     unsigned argc;
+    /* ALLOC size, or element stride for HEAP_ORIGIN_SUBSCRIPT. */
     unsigned size, alignment;
-    int volatile_access, source_operation;
+    int volatile_access;
+    /* Source marking for mutation and independent provenance for managed heap optimization. */
+    uint16_t source_operation, heap_origin;
     /* An explicit source operator of an unsigned C type. Names such as sub.wrap.i32 leave out the
        signedness that a mutation replacing the operator with a division needs. */
     int source_unsigned;
@@ -194,14 +269,16 @@ export typedef struct {
     unsigned source_target, source_fallthrough;
     /* One-based operation index of an associated source condition or short-circuit operation. */
     unsigned source_condition;
-    Value callee, destination;
     Byval return_layout;
-    Type arg_types[MAX_ARGS];
-    ArgumentType arg_narrow[MAX_ARGS];
-    Byval arg_byval[MAX_ARGS];
-    Value args[MAX_ARGS];
-    Edge edges[2];
+    /* Ordinary operands, the branch condition, or the prefix of call arguments. */
+    Value args[IR_INLINE_ARGS];
+    OperationPayload payload;
 } Operation;
+
+export typedef struct {
+    Value *values[2 * MAX_ARGS + 1];
+    unsigned count;
+} OperationInputs;
 
 export typedef struct {
     Location loc;
@@ -228,6 +305,7 @@ export typedef struct {
     Definition *def;
     Block *block;
     Operation *op;
+    OperandPool operand_pool;
     unsigned def_capacity, block_capacity, op_capacity;
     size_t offset, size;
     /* Win64 unwind offsets point to the instruction ends, relative to the function.
@@ -235,6 +313,25 @@ export typedef struct {
     unsigned frame_size, stack_adjust_end, scratch_save_end, scratch_offset;
     uint64_t abi_shape;
 } Function;
+
+export enum { IR_FUNCTION_PAGE_SIZE = 32 };
+
+export typedef struct FunctionPage {
+    struct FunctionPage *previous;
+    Function entries[IR_FUNCTION_PAGE_SIZE];
+} FunctionPage;
+
+export typedef struct {
+    /* A block owns two edge slots. Both destinations and incoming links are one-based. */
+    uint16_t target[2 * MAX_BLOCKS], next[2 * MAX_BLOCKS], incoming[MAX_BLOCKS];
+    unsigned blocks;
+    int may_loop;
+} IRGraph;
+
+export typedef struct {
+    /* Parent IDs and tree intervals are one-based. Unreachable blocks have no interval. */
+    uint16_t parent[MAX_BLOCKS], first[MAX_BLOCKS], end[MAX_BLOCKS];
+} IRDominance;
 
 export typedef enum { DATA, RODATA, BSS, STORAGE_COUNT } Storage;
 
@@ -266,17 +363,37 @@ export typedef struct {
 } DataRelocation;
 
 export typedef struct {
+    unsigned used, limit;
+} CapacityUsage;
+
+export typedef struct {
+    CapacityUsage records, enums, types, prototypes, functions, globals;
+} FrontendUsage;
+
+export typedef struct {
     char target[NAME_SIZE];
     unsigned layout;
-    unsigned count;
-    Function functions[MAX_FUNCS];
+    unsigned count, function_capacity;
+    Function **functions;
+    FunctionPage *function_pages;
     unsigned global_count;
     Global globals[MAX_GLOBALS];
     DataRelocation *relocations;
     unsigned relocation_count, relocation_capacity;
     unsigned coverage_storage; /* One-based index of the runtime counter-base pointer. */
     int managed_host_view;
+    Optimization optimization;
 } Module;
+
+export typedef struct {
+    uint16_t function, object;
+} IRSymbol;
+
+export typedef struct {
+    const Module *module;
+    IRSymbol *entries;
+    unsigned mask, functions, globals;
+} IRSymbolIndex;
 
 export typedef void (*IRPassRun)(Module *module, const Target *target, void *state);
 
@@ -285,6 +402,17 @@ export typedef struct {
     IRPassRun run;
     void *state;
 } IRPass;
+
+export typedef void (*IRPassRecord)(void *state, const char *scope, const char *name,
+                                   unsigned runs, uint64_t elapsed);
+
+export typedef void (*IRAnalysisRecord)(void *state, const char *name, unsigned hits, unsigned rebuilds);
+
+export typedef struct {
+    IRPassRecord record;
+    void *state;
+    IRAnalysisRecord analysis;
+} IRProfile;
 
 export typedef enum { FIX_BLOCK, FIX_CALL, FIX_OBJECT, FIX_FUNCTION_ADDRESS, FIX_SHORT_CALL } FixKind;
 
@@ -313,7 +441,7 @@ export typedef struct {
 export typedef struct {
     size_t size, entry_size;
     unsigned fix_count, data_fix_count;
-    unsigned char bytes[MAX_CODE];
+    unsigned char bytes[MAX_NATIVE_CODE];
     Fixup fixups[MAX_FIXUPS];
     DataFixup data_fixups[MAX_DATA_RELOCS];
     Data data[STORAGE_COUNT];
@@ -411,16 +539,20 @@ export struct SourceModule {
     SourceImport *imports;
     unsigned elf_reloc_count;
     ElfReloc elf_relocs[MAX_ELF_RELOC_KINDS];
-    unsigned import_count;
+    unsigned import_count, build_index;
     ModuleKind kind;
     int visit, defines_symbols, test_root, test_module, host_method_edits;
     unsigned char interface_digest[DIGEST_SIZE], cache_key[DIGEST_SIZE];
     unsigned char *artifact, *interface_data;
     size_t interface_size, object_size;
+    unsigned char inline_digest[DIGEST_SIZE], *inline_data;
+    size_t inline_size;
 };
 
 export typedef struct {
     uint16_t functions[MAX_FUNCS], globals[MAX_GLOBALS];
+    SourceModule *const *modules;
+    unsigned module_count;
 } ModuleOwnership;
 
 export typedef struct {
@@ -461,6 +593,10 @@ export enum {
     SOURCE_EXPLICIT = 1, SOURCE_UNARY, SOURCE_IF, SOURCE_LOOP, SOURCE_LOGICAL, SOURCE_CASE,
     SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER, SOURCE_SUBSCRIPT,
     SOURCE_LOGICAL_RIGHT, SOURCE_BREAK, SOURCE_CONTINUE, SOURCE_STRING
+};
+
+export enum {
+    HEAP_ORIGIN_HANDLE = 1, HEAP_ORIGIN_SUBSCRIPT, HEAP_ORIGIN_RELEASE, HEAP_ORIGIN_BOUND
 };
 
 export typedef struct {

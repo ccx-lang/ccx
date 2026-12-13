@@ -1,0 +1,178 @@
+ir 1
+target aarch64-macos-lp64
+
+extern @clobber(%left: i64, %right: i64) -> i64;
+extern @clobber_stack(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %ninth: i64) -> i64;
+extern @clobber_pair(%left: i64, %right: i64) -> byval(16, 8);
+extern @read_large_frame(%input: byval(512, 8)) -> i64;
+
+func @register_frame_far(%input: ptr) -> i64 {
+entry:
+  %value = call i64 @read_large_frame(%input)
+  ret %value
+}
+
+func @register_pair_call(%out: ptr, %keep: i64) -> i64 {
+entry:
+  %augmented = add.wrap.i64 %keep, 2
+  call byval(16, 8) %out, @clobber_pair(%augmented, 29)
+  ret %augmented
+}
+
+func @register_large_call(%out: ptr, %make: ptr, %input: i64) -> void {
+entry:
+  %augmented = add.wrap.i64 %input, 5
+  icall byval(24, 8) %out, %make(i64 %augmented, i64 53)
+  ret
+}
+
+func @register_calls(%keep: i64, %indirect: ptr) -> i64 {
+entry:
+  %direct = call i64 @clobber(%keep, 17)
+  %indirect_result = icall i64 %indirect(i64 %direct, i64 69)
+  %combined = xor.i64 %direct, %indirect_result
+  %result = add.wrap.i64 %keep, %combined
+  ret %result
+}
+
+func @register_stack_call(%keep: i64) -> i64 {
+entry:
+  %call = call i64 @clobber_stack(%keep, 3, 4, 5, 6, 7, 8, 9, 83)
+  %result = add.wrap.i64 %keep, %call
+  ret %result
+}
+
+func @register_disjoint_call(%keep: i64, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, invoke, keep_path
+invoke:
+  %answer = call i64 @clobber(11, 20)
+  ret %answer
+keep_path:
+  ret %keep
+}
+
+func @register_outgoing_call(%keep: i64) -> i64 {
+entry:
+  %ignored = call i64 @clobber(11, 20)
+  br after
+after:
+  ret %keep
+}
+
+func @register_result_at_call(%input: i64) -> i64 {
+entry:
+  %result = call i64 @clobber(%input, 7)
+  br after
+after:
+  ret %result
+}
+
+func @register_pressure(%keep: i64) -> i64 {
+entry:
+  %value = call i64 @clobber(1, 2)
+  %addend = add.wrap.i64 %value, 4
+  %mixed = xor.i64 %keep, %value
+  %result = add.wrap.i64 %addend, %mixed
+  ret %result
+}
+
+func @register_loop_call(%input: i64, %limit: i64) -> i64 {
+entry:
+  br head(0, %input)
+head(%index: i64, %value: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke(%index), done
+done:
+  ret %value
+invoke(%step: i64):
+  %result = call i64 @clobber(%value, %step)
+  br latch
+latch:
+  %next = add.wrap.i64 %step, 1
+  br head(%next, %result)
+}
+
+func @coalesced_call_loop(%input: i64, %limit: i64) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, %index)
+  br latch
+latch:
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_keeps_parameter(%input: i64, %limit: i64, %observed: ptr) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, %index)
+  store volatile i64 %observed, %value, align 8
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_keeps_other_edge(%input: i64, %limit: i64, %update: i32) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, 7)
+  cbr i32 %update, latch, done
+latch:
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_result_crosses_call(%input: i64, %limit: i64) -> i64 {
+entry:
+  br head(%input, 0)
+head(%value: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, invoke, done
+invoke:
+  %result = call i64 @clobber(%value, %index)
+  %ignored = call i64 @clobber(19, 31)
+  %next = add.wrap.i64 %index, 1
+  br head(%result, %next)
+done:
+  ret %value
+}
+
+func @call_results_on_predecessors(%left: i64, %right: i64, %limit: i64, %swap: i32) -> i64 {
+entry:
+  br head(%left, %right, 0)
+head(%a: i64, %b: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, choose, done
+choose:
+  %next = add.wrap.i64 %index, 1
+  cbr i32 %swap, swapped, ordered
+swapped:
+  %first = call i64 @clobber(%a, 1)
+  %second = call i64 @clobber(%b, 2)
+  br head(%second, %first, %next)
+done:
+  %difference = sub.wrap.i64 %a, %b
+  ret %difference
+ordered:
+  %other_first = call i64 @clobber(%a, 3)
+  %other_second = call i64 @clobber(%b, 5)
+  br head(%other_first, %other_second, %next)
+}

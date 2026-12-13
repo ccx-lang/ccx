@@ -1,4 +1,138 @@
 module ccx.wasm;
+
+static void expect_stack_value(const WasmLocals *locals, const char *name, int expected)
+{
+    int id = abi::ir_value(locals->function, name);
+    assert(id >= 0 && (locals->index[id] == STACK_VALUE) == expected);
+}
+
+#test
+#mutate[find_stack_values, arithmetic, comparison, branch]
+#mutate[declare_locals, arithmetic, comparison, branch]
+#mutate[value, comparison, branch]
+void keeps_only_adjacent_first_operands_on_the_stack(void)
+{
+    static types::Module module;
+    const char *path = "tests/wasm/stack_operands.ir";
+    char *text = abi::host_read(path);
+    types::Parser parser;
+    abi::parser_init(&parser, path, text);
+    abi::ir_parse(&module, &parser);
+    abi::ir_validate(&module);
+
+    WasmBytes bytes = {0};
+    WasmModule wasm = {0};
+    const unsigned char chain[] = {
+        0, 0x20, 0, 0xad, 0x42, 5, 0x7e, 0x20, 1, 0x7d, 0x0f, 0x0b
+    };
+    types::Function *linear = module.functions[0];
+    /* Spare entries can contain old operations and blocks after an IR rewrite. */
+    assert(linear->op_capacity > linear->operations && linear->block_capacity > linear->blocks);
+    linear->op[linear->operations] = linear->op[linear->operations - 1];
+    linear->block[linear->blocks] = linear->block[0];
+    function_body(&bytes, &wasm, linear);
+    assert(bytes.size == sizeof chain && !abi::memcmp(bytes.data, chain, bytes.size));
+
+    WasmLocals locals;
+    locals.function = module.functions[1];
+    find_stack_values(&locals);
+    expect_stack_value(&locals, "slot", 0); /* Initialized by the prologue. */
+    expect_stack_value(&locals, "loaded", 1); /* Unconditional edge's first argument. */
+    expect_stack_value(&locals, "more", 1); /* Consumed before the Wasm if. */
+    expect_stack_value(&locals, "next", 0); /* Later edge argument. */
+    expect_stack_value(&locals, "original", 1);
+    expect_stack_value(&locals, "extended", 0); /* Right operand. */
+    expect_stack_value(&locals, "answer", 1);
+    bytes.size = 0;
+    unsigned past_end = locals.function->definitions;
+    locals.index[past_end] = LOCAL_VALUE;
+    declare_locals(&bytes, &locals, 2);
+    const unsigned char groups[] = {2, 9, 0x7f, 5, 0x7e};
+    assert(bytes.size == sizeof groups && !abi::memcmp(bytes.data, groups, bytes.size));
+    assert(locals.index[0] == 0 && locals.index[1] == 1 && locals.index[2] == 2);
+    assert(locals.frame_local == 10);
+    assert(locals.index[abi::ir_value(locals.function, "left")] == 12);
+    assert(locals.index[past_end] == LOCAL_VALUE);
+
+    locals.function = module.functions[2];
+    find_stack_values(&locals);
+    expect_stack_value(&locals, "duplicate", 0); /* A second use prevents stack forwarding. */
+    expect_stack_value(&locals, "right", 0);
+    locals.function = module.functions[3];
+    find_stack_values(&locals);
+    expect_stack_value(&locals, "base", 0); /* Cross-block use occurs earlier in storage. */
+    expect_stack_value(&locals, "positive", 1);
+    locals.function = module.functions[6];
+    find_stack_values(&locals);
+    expect_stack_value(&locals, "only", 0); /* Adjacent sole use of a frame slot. */
+
+    types::Function no_values = {0};
+    source::Location loc = {0};
+    types::Block *entry = abi::ir_append_block(&no_values, loc);
+    types::Operation *store = abi::ir_append(&no_values, loc, types::STORE);
+    store->type = types::I32;
+    store->alignment = 4;
+    abi::ir_append(&no_values, loc, types::RET);
+    entry->end = 2;
+    no_values.result = types::I32;
+    locals.function = &no_values;
+    /* A non-defining instruction's unused result field is zero. */
+    find_stack_values(&locals);
+    abi::ir_free_function(&no_values);
+
+    types::Function full = {0};
+    full.definitions = types::MAX_VALUES;
+    full.def = abi::host_resize(nullptr, full.definitions * sizeof *full.def);
+    for (unsigned i = 0; i < full.definitions; ++i)
+        full.def[i].type = types::I64;
+    locals.function = &full;
+    abi::memset(locals.index, 0, sizeof locals.index);
+    bytes.size = 0;
+    declare_locals(&bytes, &locals, 2);
+    assert(locals.index[types::MAX_VALUES - 2] == types::MAX_VALUES &&
+           locals.index[types::MAX_VALUES - 2] != STACK_VALUE);
+    assert(locals.index[types::MAX_VALUES - 1] == types::MAX_VALUES + 1 &&
+           locals.index[types::MAX_VALUES - 1] != STACK_VALUE);
+    abi::host_resize(full.def, 0);
+    abi::host_resize(bytes.data, 0);
+    abi::ir_free_module(&module);
+    abi::host_resize(text, 0);
+}
+
+#test
+#mutate[function_body, arithmetic]
+#mutate[operation, arithmetic]
+void dispatches_one_block_with_a_backedge(void)
+{
+    const unsigned char expected[] = {
+        0x01, 0x03, 0x7f, /* Slot, frame and selector locals. */
+        0x23, 0x00, 0x41, 0x80, 0x04, 0x49, 0x04, 0x40, 0x00, 0x0b,
+        0x23, 0x00, 0x41, 0x80, 0x02, 0x6b, 0x21, 0x01,
+        0x20, 0x01, 0x24, 0x00, 0x20, 0x01, 0x41, 0x00, 0x6a, 0x21, 0x00,
+        0x02, 0x40, 0x03, 0x40, 0x02, 0x40,
+        0x20, 0x02, 0x0e, 0x01, 0x00, 0x02, /* Case 0 or default outside the loop. */
+        0x0b, 0x41, 0x00, 0x21, 0x02, 0x0c, 0x00,
+        0x0b, 0x0b, 0x00, 0x0b
+    };
+    source::Location loc = {0};
+    types::Function f = {0};
+    types::Block *entry = abi::ir_append_block(&f, loc);
+    types::Operation *slot = abi::ir_append(&f, loc, types::ALLOC);
+    slot->result = abi::ir_define(&f, loc, "slot", types::PTR, 0, 0);
+    slot->size = slot->alignment = 8;
+    types::Operation *branch = abi::ir_append(&f, loc, types::BR);
+    abi::strcpy(entry->name, "entry");
+    abi::ir_set_edge(&f, &branch->payload.edges[0], 0);
+    entry->end = 2;
+    WasmBytes bytes = {0};
+    WasmModule wasm = {0};
+    wasm.stack_floor = 256;
+    function_body(&bytes, &wasm, &f);
+    assert(bytes.size == sizeof expected && !abi::memcmp(bytes.data, expected, bytes.size));
+    abi::host_resize(bytes.data, 0);
+    abi::ir_free_function(&f);
+}
+
 #test
 #mutate[comparison, arithmetic, comparison, branch]
 void emits_only_supported_integer_comparisons(void)
@@ -11,9 +145,13 @@ void emits_only_supported_integer_comparisons(void)
     assert(comparison(&op) == I64_EQ + 1);
     abi::strcpy(op.name, "lt.s");
     assert(comparison(&op) == I64_EQ + 2);
+    abi::strcpy(op.name, "gt.s");
+    assert(comparison(&op) == I64_EQ + 4);
     op.type = types::I32;
     abi::strcpy(op.name, "lt.u");
     assert(comparison(&op) == I32_EQ + 3);
+    abi::strcpy(op.name, "gt.u");
+    assert(comparison(&op) == I32_EQ + 5);
     abi::strcpy(op.name, "unknown");
     assert(comparison(&op) == 0);
 }
@@ -23,35 +161,35 @@ void emits_only_supported_integer_comparisons(void)
 void caps_memory_alignment_and_preserves_access_width(void)
 {
     WasmBytes bytes = {0};
-    types::Function function = {0};
+    WasmLocals locals = {0};
     types::Operation op = {0};
     op.kind = types::LOAD;
     op.type = types::I64;
     op.alignment = 16;
-    memory_access(&bytes, &function, &op);
+    memory_access(&bytes, &locals, &op);
     assert(bytes.size == 5 && bytes.data[2] == I64_LOAD && bytes.data[3] == 3 && bytes.data[4] == 0);
     bytes.size = 0;
     op.alignment = 4;
-    memory_access(&bytes, &function, &op);
+    memory_access(&bytes, &locals, &op);
     assert(bytes.size == 5 && bytes.data[3] == 2);
     bytes.size = 0;
     op.type = types::I32;
     abi::strcpy(op.name, "i8u");
-    memory_access(&bytes, &function, &op);
+    memory_access(&bytes, &locals, &op);
     assert(bytes.size == 5 && bytes.data[2] == I32_LOAD8_S + 1 && bytes.data[3] == 0);
     bytes.size = 0;
     abi::strcpy(op.name, "i16s");
-    memory_access(&bytes, &function, &op);
+    memory_access(&bytes, &locals, &op);
     assert(bytes.size == 5 && bytes.data[2] == I32_LOAD16_S && bytes.data[3] == 1);
     bytes.size = 0;
     op.kind = types::STORE;
     abi::strcpy(op.name, "i16");
-    memory_access(&bytes, &function, &op);
+    memory_access(&bytes, &locals, &op);
     assert(bytes.size == 7 && bytes.data[4] == I32_STORE16 && bytes.data[5] == 1);
     bytes.size = 0;
     op.name[0] = 0;
     op.type = types::PTR;
-    memory_access(&bytes, &function, &op);
+    memory_access(&bytes, &locals, &op);
     assert(bytes.size == 7 && bytes.data[4] == I32_STORE && bytes.data[5] == 2);
     abi::host_resize(bytes.data, 0);
 }
@@ -158,8 +296,7 @@ void resolves_public_and_private_exports_without_touching_extra_slots(void)
     };
     types::WasmExport resolved[3] = {0};
     PrivateExports private = {0};
-    module.count = 1;
-    abi::strcpy(module.functions[0].name, "shared");
+    abi::strcpy(abi::ir_append_function(&module, (source::Location){0})->name, "shared");
     private.entries = entries;
     private.count = 2;
     private.matches[0] = 2;
@@ -169,4 +306,5 @@ void resolves_public_and_private_exports_without_touching_extra_slots(void)
     assert(!abi::strcmp(resolved[0].symbol, "shared"));
     assert(!abi::strcmp(resolved[1].symbol, private.names[1]));
     assert(!resolved[2].symbol);
+    abi::ir_free_module(&module);
 }

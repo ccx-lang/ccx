@@ -31,6 +31,18 @@ expect_42()
 "$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target"
 "$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target" -O1
 
+# Inspect the selected mutation sites as well as the program's result.
+"$ccx" test tests/language/managed_heap_macos.build --target-file="targets/$target.target" \
+    --filter=tests.heap_language::mutates_source_calls_and_pointer_subscripts --mutate > "$tmp/heap-mutations"
+if grep -Eq 'read_heap_and_pointer call @__ccx_heap_' "$tmp/heap-mutations"; then
+    cat "$tmp/heap-mutations" >&2
+    exit 1
+fi
+grep -Fq 'read_heap_and_pointer call @ccx.module.tests.heap_language.choose_middle -> skip call, 0' "$tmp/heap-mutations"
+grep -Fq 'read_heap_and_pointer call @ccx.module.tests.heap_language.choose_middle -> call, then 0' "$tmp/heap-mutations"
+grep -Fq 'read_heap_and_pointer subscript -> index + 1' "$tmp/heap-mutations"
+grep -Fq 'read_heap_and_pointer subscript -> index - 1' "$tmp/heap-mutations"
+
 sh tests/language/managed_heap_frontend.sh "$ccx" "$target"
 
 cat > "$tmp/view.ccx" <<'EOF'
@@ -69,6 +81,11 @@ for optimization in -O0 -O1; do
 done
 project tests/language/managed_heap_lifetimes.build "$tmp/projected-chain"
 expect_42 "$tmp/projected-chain"
+
+sh tests/heap_loop_hoist.sh "$ccx" "$target"
+loop_manifest=tests/language/heap_loop_hoist_macos.build
+project "$loop_manifest" "$tmp/heap-projected"
+expect_42 "$tmp/heap-projected"
 
 cat > "$tmp/cache.ccx" <<'EOF'
 module tests.cached_owner;
@@ -142,3 +159,18 @@ run_trap 'int main(int argc, char **argv) { int data[1] = {0}; span int view = d
 run_trap 'int main(int argc, char **argv) { heap char data[-argc]; return 1; }'
 run_trap 'int main(int argc, char **argv) { int a[1] = {0}; span int view = a; return view[argc]; }'
 run_trap 'int main(int argc, char **argv) { int a[1] = {0}; span int view = span_sub(a, argc, 1); return 0; }'
+
+for optimization in -O0 -O1; do
+    "$ccx" --target="$target" --emit=exe "$optimization" tests/language/span_guard.ccx -o "$tmp/span-guard-$optimization"
+    expect_42 "$tmp/span-guard-$optimization"
+    python3 - "$tmp/span-guard-$optimization" <<'PY'
+import signal
+import subprocess
+import sys
+
+for arguments in (["bypass"], ["different", "span"], ["oversized", "span", "subrange"]):
+    result = subprocess.run([sys.argv[1], *arguments]).returncode
+    if result not in (-signal.SIGILL, -signal.SIGTRAP):
+        raise SystemExit(f"expected a span bounds trap for {arguments}, got {result}")
+PY
+done

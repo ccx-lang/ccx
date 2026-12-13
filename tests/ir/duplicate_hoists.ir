@@ -1,0 +1,46 @@
+ir 1
+target aarch64-macos-lp64
+
+func @duplicates(%a: i64, %b: i64, %count: i64, %choose: i32, %trace: ptr) -> i64 {
+entry:
+  br head(0)
+head(%index: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, dispatch, done
+dispatch:
+  cbr i32 %choose, left, right
+left:
+  %left_product = mul.wrap.i64 %a, %b
+  store volatile i64 %trace, %left_product
+  br latch
+right:
+  %right_product = mul.wrap.i64 %a, %b
+  %biased = add.wrap.i64 %right_product, 3
+  store volatile i64 %trace, %biased
+  br latch
+latch:
+  %next = add.wrap.i64 %index, 1
+  br head(%next)
+done:
+  %seen = load volatile i64 %trace
+  ret %seen
+}
+
+func @main() -> i32 {
+entry:
+  %trace = alloc 8, 8
+  store volatile i64 %trace, 19
+  %a = call i64 @duplicates(7, 6, 0, 1, %trace)
+  %b = call i64 @duplicates(7, 6, 2, 1, %trace)
+  %c = call i64 @duplicates(7, 6, 2, 0, %trace)
+  %got_a = cmp eq i64 %a, 19
+  %got_b = cmp eq i64 %b, 42
+  %got_c = cmp eq i64 %c, 45
+  %first = and.i32 %got_a, %got_b
+  %all = and.i32 %first, %got_c
+  cbr i32 %all, pass, fail
+pass:
+  ret 42
+fail:
+  ret 1
+}

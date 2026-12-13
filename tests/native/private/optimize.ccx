@@ -1,0 +1,1025 @@
+module ccx.optimize;
+
+static types::Module inline_module;
+
+#test
+#mutate[abi::ir_fold_operation, return]
+#mutate[fold_compare, arithmetic, return]
+#mutate[fold_binary, shift]
+#mutate[simplify_scalar, unary]
+void distinguishes_literal_and_identical_value_comparisons(void)
+{
+    types::Operation op = {0};
+    types::int64_t answer;
+    types::Value result;
+    op.kind = types::COMPARE;
+    op.type = types::I64;
+    op.args[0].data.integer = -2;
+    op.args[1].data.integer = 3;
+    abi::strcpy(op.name, "lt.s");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 1);
+    abi::strcpy(op.name, "lt.u");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 0);
+    abi::strcpy(op.name, "gt.s");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 0);
+    abi::strcpy(op.name, "gt.u");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 1);
+
+    abi::strcpy(op.args[0].name, "value");
+    abi::strcpy(op.args[1].name, "value");
+    assert(!abi::ir_fold_operation(&op, &answer));
+    abi::strcpy(op.name, "eq");
+    assert(simplify_scalar(&op, binary_operation(&op), &result) && !result.name[0] && result.data.integer == 1);
+    abi::strcpy(op.name, "ne");
+    assert(simplify_scalar(&op, binary_operation(&op), &result) && !result.name[0] && result.data.integer == 0);
+
+    op = (types::Operation){0};
+    op.kind = types::BINARY;
+    op.type = types::I64;
+    op.args[0].data.integer = -16;
+    op.args[1].data.integer = 1;
+    abi::strcpy(op.name, "shr.s.i64");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == -8);
+    abi::strcpy(op.name, "shr.u.i64");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 9223372036854775800LL);
+}
+
+#test
+#mutate[reduce_power_of_two_multiply, arithmetic, comparison, bitwise, return, shift]
+#mutate[fits_binary_constant, return]
+void reduces_only_encodable_power_of_two_factors(void)
+{
+    types::Target target = {0};
+    types::Operation op = {0};
+    op.kind = types::BINARY;
+    op.type = types::I64;
+    abi::strcpy(op.name, "mul.wrap.i64");
+    abi::strcpy(op.args[0].name, "input");
+    op.args[1].data.integer = 16;
+    target.format = types::OBJECT_ELF;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "mul.wrap.i64") && value_is(&op.args[1], 16));
+
+    target.format = types::OBJECT_WASM;
+    op.args[1].data.integer = 0;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    op.args[1].data.integer = 1;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    op.args[1].data.integer = 3;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    abi::strcpy(op.args[1].name, "factor");
+    assert(!reduce_power_of_two_multiply(&op, &target));
+
+    op.args[1].name[0] = 0;
+    op.args[0].name[0] = 0;
+    op.args[1].data.integer = 8;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    abi::strcpy(op.args[0].name, "input");
+    op.args[1].data.integer = -9223372036854775807LL - 1;
+    assert(reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "shl.i64") && value_is(&op.args[1], 63));
+
+    op.type = types::I32;
+    abi::strcpy(op.name, "mul.wrap.i32");
+    op.args[1].data.integer = -2147483647 - 1;
+    assert(reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "shl.i32") && value_is(&op.args[1], 31));
+}
+
+#test
+#mutate[combine_constant_scaling, arithmetic, comparison, return, unary]
+void retains_shifts_outside_the_composition_range(void)
+{
+    types::Parser parser;
+    types::Target target = {0};
+    abi::parser_init(&parser, "scaling_ranges.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @scale(%input: i64) -> i64 {\nentry:\n"
+        "  %wide = shl.i64 %input, 64\n  %late = shl.i64 %wide, 1\n"
+        "  %first = shl.i64 %input, 1\n  %overshift = shl.i64 %first, 64\n"
+        "  %combined = shl.i64 %first, 3\n"
+        "  %step = add.wrap.i64 %input, 1\n  %offset = shl.i64 %step, 3\n"
+        "  ret %combined\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    target.format = types::OBJECT_WASM;
+    assert(!combine_constant_scaling(f, &f->op[0], BIN_SHL, &target));
+    assert(!combine_constant_scaling(f, &f->op[1], BIN_SHL, &target));
+    assert(!combine_constant_scaling(f, &f->op[3], BIN_SHL, &target));
+    assert(!combine_constant_scaling(f, &f->op[6], BIN_SHL, &target));
+    target.format = types::OBJECT_ELF;
+    assert(!combine_constant_scaling(f, &f->op[4], BIN_SHL, &target));
+    assert(!abi::strcmp(f->op[4].args[0].name, "first") && value_is(&f->op[4].args[1], 3));
+    target.format = types::OBJECT_WASM;
+    assert(combine_constant_scaling(f, &f->op[4], BIN_SHL, &target));
+    assert(!abi::strcmp(f->op[4].args[0].name, "input") && value_is(&f->op[4].args[1], 4));
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[normalize_integer_constants, arithmetic, comparison, bitwise, return, unary]
+#mutate[clean_changed_values, return]
+void normalizes_constant_operands_and_reports_control_flow_changes(void)
+{
+    types::Parser parser;
+    types::Target target = {0};
+    PassState state = {0};
+    target.format = types::OBJECT_WASM;
+    state.target = &target;
+    abi::parser_init(&parser, "constant_operands.ir",
+        "ir 1\ntarget wasm32-none\n"
+        "func @ops(%x: i64, %n: i32, %trace: ptr) -> void {\nentry:\n"
+        "  %order = cmp gt.s i64 1, %x\n  %equal = cmp eq i64 7, %x\n"
+        "  %difference = sub.wrap.i64 %x, 1099511627779\n  %narrow = sub.wrap.i32 %n, 3\n"
+        "  %first = mul.wrap.i64 %x, 2\n  %chain = mul.wrap.i64 %first, 4\n"
+        "  store volatile i32 %trace, %order\n  store volatile i32 %trace, %equal\n"
+        "  store volatile i64 %trace, %difference\n  store volatile i32 %trace, %narrow\n"
+        "  store volatile i64 %trace, %chain\n  ret\n}\n"
+        "func @forward(%n: i64) -> i64 {\nentry:\n  br source\n"
+        "use:\n  %answer = mul.wrap.i64 %factor, 5\n  ret %answer\n"
+        "source:\n  %factor = mul.wrap.i64 3, %n\n  br use\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    assert(normalize_integer_constants(f, &state) == PRESERVE_CONTROL_FLOW);
+    abi::ir_validate(&inline_module);
+    const char *names[] = {"order", "equal", "difference", "narrow", "chain"};
+    const char *opcodes[] = {"lt.s", "eq", "add.wrap.i64", "add.wrap.i32", "shl.i64"};
+    const types::int64_t literals[] = {1, 7, -1099511627779L, -3, 3};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        int id = abi::ir_value(f, names[i]);
+        assert(id >= 0 && f->def[id].order >= 0);
+        const types::Operation *op = &f->op[f->def[id].order];
+        assert(!abi::strcmp(op->name, opcodes[i]));
+        assert(!abi::strcmp(op->args[0].name, i == 3 ? "n" : "x"));
+        assert(value_is(&op->args[1], literals[i]));
+    }
+    assert(abi::ir_value(f, "first") < 0);
+
+    f = inline_module.functions[1];
+    preserve_analyses(&state.flow, 0);
+    assert(normalize_integer_constants(f, &state) == 0);
+    abi::ir_validate(&inline_module);
+    assert(f->blocks == 2 && abi::ir_block(f, "source") < 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[cast_range, comparison]
+#mutate[operation_range, comparison]
+void preserves_unsigned_range_boundaries(void)
+{
+    types::Operation op = {0};
+    IntegerRange range;
+    op.kind = types::BINARY;
+    op.type = types::I64;
+    abi::strcpy(op.args[0].name, "value");
+
+    assert(operation_range(nullptr, &op, BIN_AND, &range) && range.lower == 0 && range.upper == 0);
+    assert(!operation_range(nullptr, &op, BIN_OR, &range));
+    assert(!operation_range(nullptr, &op, BIN_SHR_UNSIGNED, &range));
+    op.args[1].data.integer = 1;
+    assert(operation_range(nullptr, &op, BIN_SHR_UNSIGNED, &range));
+    assert(range.lower == 0 && range.upper == 9223372036854775807LL);
+
+    op = (types::Operation){0};
+    op.kind = types::CAST;
+    op.type = types::I64;
+    abi::strcpy(op.name, "zext");
+    op.args[0].data.integer = -1;
+    assert(cast_range(nullptr, &op, &range));
+    assert(range.lower == 4294967295L && range.upper == 4294967295L);
+}
+
+#test
+#mutate[bare_trap, comparison, return]
+#mutate[fold_guarded_branches, return]
+void keeps_an_effect_before_a_trap(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @side_effect() -> void;\n"
+        "func @check(%flag: i32) -> void {\nentry:\n"
+        "  cbr i32 %flag, bare, effect\n"
+        "bare:\n"
+        "  unreachable\n"
+        "effect:\n"
+        "  call void @side_effect()\n"
+        "  unreachable\n}\n"
+        "func @repeated(%flag: i32) -> void {\nentry:\n"
+        "  %condition1 = cmp lt.s i32 %flag, 17\n"
+        "  cbr i32 %condition1, duplicate, done\n"
+        "duplicate:\n"
+        "  %condition2 = cmp lt.s i32 %flag, 17\n"
+        "  cbr i32 %condition2, work, impossible\n"
+        "work:\n"
+        "  call void @side_effect()\n"
+        "  br done\n"
+        "impossible:\n"
+        "  unreachable\n"
+        "done:\n"
+        "  ret\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "traps.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *function = inline_module.functions[1];
+    assert(bare_trap(function, &function->block[1]));
+    assert(!bare_trap(function, &function->block[2]));
+    PassState state = {0};
+    assert(fold_guarded_branches(function, &state) == PRESERVE_CONTROL_FLOW);
+    function = inline_module.functions[2];
+    abi::memset(&state, 0, sizeof state);
+    unsigned blocks_before = function->blocks;
+    assert(fold_guarded_branches(function, &state) == 0);
+    assert(function->blocks < blocks_before);
+    abi::ir_validate(&inline_module);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[analyze_dominance, arithmetic, comparison, bitwise, return, unary]
+#mutate[rebuild_analysis, arithmetic, comparison, bitwise, return, unary]
+#mutate[preserve_analyses, arithmetic, comparison, bitwise, return, unary]
+#mutate[clean_control_flow, arithmetic, comparison, bitwise, return, unary]
+#mutate[simplify_branches, arithmetic, comparison, bitwise, return, unary]
+void reuses_control_flow_until_fold_or_compaction(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "analysis.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @effect() -> void;\n"
+        "func @f(%cond: i32, %input: i32) -> i32 {\nentry:\n"
+        "  %slot = alloc 4, 4\n  store i32 %slot, %input, align 4\n  br head\n"
+        "head:\n  %saved = load i32 %slot, align 4\n  cbr i32 %cond, busy, done\n"
+        "busy:\n  call void @effect()\n  br head\ndone:\n  ret %saved\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = m->functions[1];
+    PassState state = {0};
+    state.pointer_width = 8;
+    ControlFlowAnalysis *analysis = &state.flow;
+    assert(analyze_reachability(analysis, f)->count == 4);
+    const types::IRGraph *graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 3 && graph->target[3] == 4 && graph->may_loop);
+    assert(analyze_loop_order(analysis, graph)->header[1]);
+    assert(abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
+
+    preserve_analyses(analysis, promote_locals(f, &state));
+    preserve_analyses(analysis, propagate_values(f, &state));
+    assert(analysis->counts[ANALYSIS_REACHABILITY].hits == 2);
+    assert(analysis->counts[ANALYSIS_REACHABILITY].rebuilds == 1);
+    graph = analyze_loop_graph(analysis, f);
+    analyze_loop_order(analysis, graph);
+    assert(analysis->counts[ANALYSIS_LOOP_GRAPH].hits == 1);
+    assert(analysis->counts[ANALYSIS_LOOP_ORDER].hits == 1);
+
+    unsigned operations = f->operations;
+    unsigned preserved = eliminate_dead_code(f, &state);
+    assert(preserved == PRESERVE_CONTROL_FLOW && f->blocks == 4 && f->operations < operations);
+    preserve_analyses(analysis, preserved);
+    graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 3 && graph->target[3] == 4);
+    assert(analysis->counts[ANALYSIS_LOOP_GRAPH].hits == 2);
+    assert(abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
+    assert(analysis->counts[ANALYSIS_DOMINANCE].hits == 1);
+    abi::memset(state.removed, 0, sizeof state.removed);
+
+    types::Operation *test = &f->op[f->block[1].end - 1];
+    test->args[0].name[0] = 0;
+    test->args[0].data.integer = 0;
+    preserve_analyses(analysis, simplify_branches(f, &state));
+    const Reachability *reachable = analyze_reachability(analysis, f);
+    assert(f->blocks == 4 && reachable->count == 3 && !reachable->seen[2]);
+    graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 4 && !graph->target[3]);
+    assert(!analyze_loop_order(analysis, graph)->header[1]);
+    assert(!abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
+
+    preserve_analyses(analysis, eliminate_dead_code(f, &state));
+    assert(f->blocks == 3 && analyze_reachability(analysis, f)->seen[2]);
+    graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 3);
+    assert(abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
+    assert(analysis->counts[ANALYSIS_DOMINANCE].rebuilds == 3);
+    assert(analysis->counts[ANALYSIS_REACHABILITY].rebuilds == 3);
+    assert(analysis->counts[ANALYSIS_LOOP_GRAPH].rebuilds == 3);
+    assert(analysis->counts[ANALYSIS_LOOP_ORDER].rebuilds == 2);
+    abi::ir_validate(m);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[thread_successors, arithmetic, comparison, bitwise, return, unary]
+#mutate[clean_control_flow, arithmetic, comparison, bitwise, return, unary]
+void refreshes_incoming_edges_when_only_a_duplicate_branch_folds(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "duplicates.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @effect() -> void;\n"
+        "func @f(%cond: i32) -> void {\nentry:\n"
+        "  cbr i32 %cond, effect, effect\n"
+        "effect:\n  call void @effect()\n  br spin\nspin:\n  br spin\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = m->functions[1];
+    PassState state = {0};
+    const types::IRGraph *graph = analyze_loop_graph(&state.flow, f);
+    assert(graph->incoming[1] == 2 && graph->next[1] == 1);
+    preserve_analyses(&state.flow, simplify_control_flow(f, &state));
+    graph = analyze_loop_graph(&state.flow, f);
+    assert(f->blocks == 3 && f->op[0].kind == types::BR);
+    assert(graph->incoming[1] == 1 && !graph->next[0]);
+    assert(state.flow.counts[ANALYSIS_LOOP_GRAPH].rebuilds == 2);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[reserve_heap_loop, arithmetic, comparison, bitwise, return, unary]
+void reserves_heap_loop_rewrites_at_ir_limits(void)
+{
+    types::Function f = {0};
+    HeapLoop plan = {0};
+    assert(!reserve_heap_loop(&plan, &f));
+    plan.accesses = 3;
+    f.blocks = types::MAX_BLOCKS - 4;
+    f.operations = types::MAX_IR_OPS - 13;
+    f.definitions = types::MAX_VALUES - 9;
+    assert(reserve_heap_loop(&plan, &f));
+    assert(plan.blocks == types::MAX_BLOCKS && plan.operations == types::MAX_IR_OPS &&
+           plan.definitions == types::MAX_VALUES);
+    ++f.blocks;
+    assert(!reserve_heap_loop(&plan, &f));
+    --f.blocks;
+    ++f.operations;
+    assert(!reserve_heap_loop(&plan, &f));
+    --f.operations;
+    ++f.definitions;
+    assert(!reserve_heap_loop(&plan, &f));
+}
+
+#test
+#mutate[declare_heap_view, arithmetic, comparison, bitwise, return, unary]
+void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
+{
+    types::Module *m = &inline_module;
+    source::Location loc = {0};
+    abi::ir_reserve_functions(m, types::MAX_FUNCS - 1, loc);
+    m->count = types::MAX_FUNCS - 1;
+    assert(!declare_heap_view(m, loc) && m->count == types::MAX_FUNCS - 1);
+    --m->count;
+    assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
+    int length = abi::ir_function(m, "__ccx_heap_length"), data = abi::ir_function(m, "__ccx_heap_data");
+    assert(length >= 0 && data >= 0 && length != data);
+    types::Function *extent = m->functions[length], *payload = m->functions[data];
+    assert(extent->declared && extent->result == types::I64 && extent->argc == 1 && extent->def[0].type == types::I64);
+    assert(payload->declared && payload->result == types::PTR && payload->argc == 1 && payload->def[0].type == types::I64);
+    assert(extent->def[0].block == -1 && extent->def[0].order == -1);
+    assert(payload->def[0].block == -1 && payload->def[0].order == -1);
+    assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
+    extent->internal = 1;
+    assert(!declare_heap_view(m, loc));
+    extent->internal = 0;
+    extent->no_return = 1;
+    assert(!declare_heap_view(m, loc));
+    extent->no_return = 0;
+    extent->def[0].byval.size = 8;
+    assert(!declare_heap_view(m, loc));
+    extent->def[0].byval.size = 0;
+    extent->def[0].narrow = types::ARG_I8U;
+    assert(!declare_heap_view(m, loc));
+    extent->def[0].narrow = types::ARG_DEFAULT;
+    payload->return_layout.size = 8;
+    assert(!declare_heap_view(m, loc));
+    abi::ir_free_module(m);
+
+    m->global_count = 1;
+    abi::strcpy(m->globals[0].name, "__ccx_heap_data");
+    assert(!declare_heap_view(m, loc) && m->count == 0);
+    abi::ir_free_module(m);
+    assert(declare_heap_view(m, loc) && declare_heap_view(m, loc) && m->count == 2);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[hoist_heap_view, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_heap_loop, arithmetic, comparison, bitwise, return, unary]
+void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "heap-entry.ir",
+                     "ir 1\ntarget riscv64-linux-lp64\n"
+                     "extern @__ccx_heap_at(%h: i64, %i: i64) -> ptr;\n"
+                     "func @test(%count: i64, %enter: i32) -> void {\nentry:\n"
+                     "  %slot = alloc 8, 8\n  store i64 %slot, 0, align 8\n  cbr i32 %enter, head(0), exit\n"
+                     "head(%i: i64):\n  %h = load i64 %slot, align 8\n"
+                     "  %p = call ptr @__ccx_heap_at(%h, %i)\n  store i32 %p, 42, align 4\n"
+                     "  %next = add.wrap.i64 %i, 1\n  %more = cmp lt.u i64 %next, %count\n"
+                     "  cbr i32 %more, head(%next), exit\nexit:\n  ret\n}\n");
+    abi::ir_parse(m, &parser);
+    types::Function *f = m->functions[abi::ir_function(m, "test")];
+    types::IRGraph graph;
+    LoopOrder loops = {0};
+    PassState state = {0};
+    state.module = m;
+    state.heap_views = 1;
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
+    loop_order(&graph, &loops);
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    f->op[f->def[abi::ir_value(f, "h")].order].heap_origin = types::HEAP_ORIGIN_HANDLE;
+    types::Operation *access = &f->op[f->def[abi::ir_value(f, "p")].order];
+    access->size = 4;
+    access->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    int changed = 0;
+    assert(optimize_loops(f, &state, &changed));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
+    loops = (LoopOrder){0};
+    loop_order(&graph, &loops);
+    state.heap_views = 0;
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    state.heap_views = 1;
+    m->global_count = 1;
+    abi::strcpy(m->globals[0].name, "__ccx_heap_length");
+    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    m->global_count = 0;
+    assert(hoist_heap_view(f, &state, &graph, &loops));
+    abi::ir_validate(m);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[inline_bucket, arithmetic, comparison, bitwise, return, unary]
+#mutate[write_inline_call, arithmetic, comparison, bitwise, return, unary]
+void probes_inline_name_collisions_and_keeps_typed_results(void)
+{
+    types::Parser parser;
+    types::uint16_t units[types::MAX_FUNCS] = {1, 1};
+    types::uint16_t table[INLINE_BUCKETS] = {0};
+    abi::parser_init(&parser, "inline.ir",
+                     "ir 1\ntarget riscv64-linux-lp64\n"
+                     "local func @inline_collision3499(%p: ptr) -> ptr {\nentry:\n  ret %p\n}\n"
+                     "local func @inline_collision5264(%n: i32) -> i32 {\nentry:\n  ret %n\n}\n"
+                     "func @caller(%p: ptr) -> i32 {\nentry:\n"
+                     "  %q = call ptr @inline_collision3499(%p)\n"
+                     "  %value = call i32 @inline_collision5264(42)\n  ret %value\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    unsigned slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[0]->name);
+    assert(slot == INLINE_BUCKETS - 1);
+    table[slot] = 1;
+    slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[1]->name);
+    assert(slot == 0);
+    table[slot] = 2;
+    assert(inline_bucket(&inline_module, units, table, 1, inline_module.functions[1]->name) == 0);
+
+    types::Function *caller = inline_module.functions[2];
+    InlinePlan plan = {0};
+    plan.callee[0] = 1;
+    plan.callee[1] = 2;
+    plan.operations = caller->operations;
+    plan.definitions = caller->definitions;
+    apply_inline_plan(&inline_module, nullptr, caller, &plan, 1);
+    abi::ir_validate(&inline_module);
+    assert(caller->op[0].kind == types::PTRADD && caller->op[0].type == types::PTR);
+    assert(caller->op[1].kind == types::BINARY && caller->op[1].type == types::I32);
+    assert(!abi::strcmp(caller->op[1].name, "add.wrap.i32"));
+    assert(!abi::strcmp(caller->op[0].args[0].name, "p") && caller->op[1].args[0].data.integer == 42);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[export_inline_candidate, arithmetic, comparison, bitwise, return, unary]
+#mutate[inline_export_image, arithmetic, comparison, bitwise, return, unary]
+#mutate[inline_signature_matches, arithmetic, comparison, bitwise, return, unary]
+#mutate[directly_imports, arithmetic, comparison, bitwise, return, unary]
+#mutate[load_imported_inline, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_inline_calls, arithmetic, comparison, bitwise, return, unary]
+#mutate[apply_inline_plan, arithmetic, comparison, bitwise, return, unary]
+void inlines_only_bodies_from_directly_imported_active_modules(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    types::Target *target = abi::host_resize(nullptr, sizeof *target);
+    abi::memset(target, 0, sizeof *target);
+    const char *target_path = "targets/riscv64-linux-lp64.target";
+    char *description = abi::host_read(target_path);
+    abi::parser_init(&parser, target_path, description);
+    abi::target_parse(target, &parser);
+    abi::host_resize(description, 0);
+
+    types::SourceModule provider = {0}, other = {0}, caller = {0}, outsider = {0}, cached = {0}, ignored = {0};
+    abi::parser_init(&parser, "provider.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @stack() -> ptr {\nentry:\n  %slot = alloc 8, 8\n  ret %slot\n}\n"
+                     "func @difference(%a: i64, %b: i64) -> i64 {\nentry:\n"
+                     "  %slot = alloc 8, 8\n  store i64 %slot, %a\n  %value = load i64 %slot\n"
+                     "  %result = sub.wrap.i64 %value, %b\n  ret %result\n}\n"
+                     "func @wrapper() -> i64 {\nentry:\n  %x = call i64 @difference(9, 4)\n  ret %x\n}\n"
+                     "func @empty() -> void {\nentry:\n  ret\n}\n"
+                     "func @constant() -> i64 {\nentry:\n  ret 7\n}\n");
+    abi::ir_parse(m, &parser);
+    const types::uint16_t candidates[] = {0, 1, 2, 3};
+    inline_export_image(m, target, &provider, candidates, 4);
+    inline_export_image(m, target, &other, candidates + 3, 0);
+    assert(provider.inline_size && provider.inline_data[provider.inline_size - 1] == 0);
+    assert(!other.inline_size);
+    const types::uint16_t constant[] = {4};
+    inline_export_image(m, target, &other, constant, 1);
+    assert(other.inline_size);
+    abi::ir_free_module(m);
+
+    abi::parser_init(&parser, "caller.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "extern @difference(%a: i64, %b: i64) -> i64;\n"
+                     "extern @empty() -> void;\nextern @wrapper() -> i64;\nextern @constant() -> i64;\n"
+                     "func @caller() -> i64 {\nentry:\n  call void @empty()\n"
+                     "  %x = call i64 @difference(59, 17)\n  %unused = call i64 @wrapper()\n  ret %x\n}\n"
+                     "func @outsider() -> i64 {\nentry:\n  %x = call i64 @difference(8, 3)\n"
+                     "  %y = call i64 @constant()\n  %z = add.wrap.i64 %x, %y\n  ret %z\n}\n");
+    abi::ir_parse(m, &parser);
+    types::SourceImport direct[2] = {0}, indirect[2] = {0}, dormant[1] = {0};
+    direct[0].module = &cached;
+    direct[1].module = &provider;
+    indirect[0].module = &other;
+    indirect[1].module = &provider;
+    dormant[0].module = &ignored;
+    caller.imports = direct;
+    caller.import_count = 2;
+    outsider.imports = indirect;
+    outsider.import_count = 1;
+    cached.imports = dormant;
+    cached.import_count = 1;
+    other.build_index = 1;
+    ignored.build_index = 5;
+    ignored.inline_size = 1;
+    ignored.inline_data = (unsigned char *)"";
+    provider.path = "provider.ir";
+    other.path = "other.ir";
+    types::SourceModule *modules[] = {&provider, &other, &caller, &outsider, &cached, &ignored};
+    types::ModuleOwnership owners = {0};
+    owners.modules = modules;
+    owners.module_count = 6;
+    owners.functions[0] = 5;
+    owners.functions[4] = 3;
+    owners.functions[5] = 4;
+    /* The entries outside the module's live function and import ranges are ignored. */
+    owners.functions[6] = 5;
+    abi::ir_prepare_source(m, target, types::OPT_BASIC, &owners);
+
+    const types::Function *expanded = m->functions[4];
+    assert(expanded->operations == 2 && expanded->op[0].kind == types::CALL);
+    assert(!abi::strcmp(expanded->op[0].name, "wrapper"));
+    assert(expanded->op[1].kind == types::RET && expanded->op[1].args[0].data.integer == 42);
+    const types::Function *restricted = m->functions[5];
+    assert(restricted->operations == 3 && restricted->op[0].kind == types::CALL);
+    assert(!abi::strcmp(restricted->op[0].name, "difference"));
+    assert(restricted->op[1].kind == types::BINARY && restricted->op[1].args[1].data.integer == 7);
+    abi::ir_free_module(m);
+    abi::host_resize(provider.inline_data, 0);
+    abi::host_resize(other.inline_data, 0);
+    abi::target_reset(target);
+    abi::host_resize(target, 0);
+}
+
+#test
+#mutate[export_inline_candidate, arithmetic, comparison, bitwise, return, unary]
+#mutate[inline_signature_matches, arithmetic, comparison, bitwise, return, unary]
+void enforces_import_body_and_signature_limits(void)
+{
+    types::Function body = {0}, declaration = {0};
+    types::Block block = {0};
+    types::Definition body_arguments[2] = {0}, declaration_arguments[2] = {0};
+    types::Operation *ops = abi::host_resize(nullptr, 33 * sizeof *ops);
+    abi::memset(ops, 0, 33 * sizeof *ops);
+    body.block = &block;
+    body.blocks = 1;
+    body.op = ops;
+    body.operations = block.end = 32;
+    for (unsigned i = 0; i < 31; ++i)
+        ops[i].kind = types::BINARY;
+    ops[31].kind = types::RET;
+    ops[32].kind = types::ADDRESS;
+    assert(export_inline_candidate(&body));
+    ++body.operations;
+    ++block.end;
+    ops[32].kind = types::RET;
+    assert(!export_inline_candidate(&body));
+    --body.operations;
+    --block.end;
+    ops[1].kind = types::ADDRESS;
+    assert(!export_inline_candidate(&body));
+    abi::host_resize(ops, 0);
+
+    body.result = declaration.result = types::I64;
+    body.argc = declaration.argc = 2;
+    body.def = body_arguments;
+    declaration.def = declaration_arguments;
+    body_arguments[0].type = declaration_arguments[0].type = types::PTR;
+    body_arguments[1].type = declaration_arguments[1].type = types::I32;
+    assert(inline_signature_matches(&body, &declaration));
+    declaration.no_return = 1;
+    assert(!inline_signature_matches(&body, &declaration));
+    declaration.no_return = 0;
+    declaration_arguments[1].narrow = types::ARG_I8U;
+    assert(!inline_signature_matches(&body, &declaration));
+}
+
+#test
+#mutate[unsigned_bound, arithmetic, comparison, bitwise, return, unary]
+#mutate[bound_loop_shape, arithmetic, comparison, bitwise, return, unary]
+#mutate[is_bounds_fallback, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_bound_loop, arithmetic, comparison, bitwise, return, unary]
+#mutate[write_bound_block, arithmetic, comparison, bitwise, return, unary]
+#mutate[apply_bound_loop, arithmetic, comparison, bitwise, return, unary]
+#mutate[version_bound_loop, arithmetic, comparison, bitwise, return, unary]
+void versions_a_checked_loop_and_merges_its_exit_values(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "bounds.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @bounds(%start: i64, %length: i64, %limit: i64) -> i64 {\nccx.bound.fast.1:\n"
+                     "  br prepare\nprepare:\n"
+                     "  br head(%start, 17)\n"
+                     "head(%i: i64, %total: i64):\n  %more = cmp lt.u i64 %i, %limit\n"
+                     "  %done = cmp eq i32 %more, 0\n  cbr i32 %done, exit(%i), check(%i)\n"
+                     "trap:\n  unreachable\n"
+                     "check(%forwarded: i64):\n  %inside = cmp lt.u i64 %i, %length\n"
+                     "  %outside = cmp eq i32 %inside, 0\n  cbr i32 %outside, trap, body(%forwarded)\n"
+                     "body(%value: i64):\n  %sum = add.wrap.i64 %total, %value\n"
+                     "  %next = add.wrap.i64 %i, 1\n  br head(%next, %sum)\n"
+                     "exit(%last: i64):\n  %delta = sub.wrap.i64 %total, %last\n"
+                     "  %with_index = add.wrap.i64 %delta, %i\n  %result = add.wrap.i64 %with_index, %total\n"
+                     "  ret %result\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = m->functions[0];
+    types::IRGraph graph;
+    LoopOrder loops = {0};
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
+    loop_order(&graph, &loops);
+    unsigned prepare = (unsigned)abi::ir_block(f, "prepare");
+    unsigned head = (unsigned)abi::ir_block(f, "head");
+    unsigned check_id = (unsigned)abi::ir_block(f, "check");
+    unsigned trap_id = (unsigned)abi::ir_block(f, "trap");
+    unsigned exit_id = (unsigned)abi::ir_block(f, "exit");
+    BoundLoop plan = {0};
+    assert(plan_bound_loop(&plan, f, &graph, head));
+    assert(plan.head == head && plan.preheader == prepare && plan.blocks == 3);
+    assert(plan.check == check_id && plan.valid_edge == 1 && plan.exit == exit_id && plan.exit_edge == 0);
+    assert(plan.live_count == 2 && !abi::strcmp(f->def[plan.live[0]].name, "total"));
+    assert(!abi::strcmp(f->def[plan.live[1]].name, "i"));
+    unsigned operations = plan.operations, definitions = plan.definitions;
+    assert(operations == f->operations + 10 && definitions == f->definitions + 13);
+
+    types::Operation *check = &f->op[f->block[check_id].first];
+    check->heap_origin = types::HEAP_ORIGIN_BOUND;
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    check->heap_origin = 0;
+    abi::strcpy(check->args[1].name, "limit");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(check->args[1].name, "total");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(check->args[1].name, "length");
+    abi::strcpy(check->args[0].name, "forwarded");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(check->args[0].name, "i");
+    types::Operation *head_test = &f->op[f->block[head].first];
+    abi::strcpy(head_test->name, "lt.s");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(head_test->name, "lt.u");
+    abi::strcpy(head_test->args[0].name, "start");
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    abi::strcpy(head_test->args[0].name, "i");
+    types::Operation *trap = &f->op[f->block[trap_id].first];
+    trap->kind = types::RET;
+    plan = (BoundLoop){0};
+    assert(!plan_bound_loop(&plan, f, &graph, head));
+    trap->kind = types::UNREACHABLE;
+
+    types::Operation *head_branch = &f->op[f->block[head].end - 1];
+    types::Edge saved = head_branch->payload.edges[0];
+    head_branch->payload.edges[0] = head_branch->payload.edges[1];
+    head_branch->payload.edges[1] = saved;
+    abi::strcpy(head_branch->args[0].name, "more");
+    types::Operation *check_branch = &f->op[f->block[check_id].end - 1];
+    saved = check_branch->payload.edges[0];
+    check_branch->payload.edges[0] = check_branch->payload.edges[1];
+    check_branch->payload.edges[1] = saved;
+    abi::strcpy(check_branch->args[0].name, "inside");
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
+
+    PassState state = {0};
+    assert(version_bound_loop(f, &state, &graph, &loops));
+    abi::ir_validate(m);
+    assert(f->blocks == 10 && f->operations == operations && f->definitions == definitions);
+    const types::Operation *dispatch = &f->op[f->block[prepare].first];
+    assert(dispatch->kind == types::COMPARE && dispatch[1].kind == types::CBR);
+    assert(!abi::strcmp(dispatch->args[0].name, "length") && !abi::strcmp(dispatch->args[1].name, "limit"));
+    assert(dispatch[1].payload.edges[0].args[1].data.integer == 17 && dispatch[1].payload.edges[1].args[1].data.integer == 17);
+    assert(dispatch[1].payload.edges[0].args != dispatch[1].payload.edges[1].args);
+    assert(!abi::strcmp(dispatch[1].payload.edges[1].label, "ccx.bound.fast.2"));
+    const types::Operation *fast_check = &f->op[f->block[prepare + 2].end - 1];
+    assert(fast_check->kind == types::BR && fast_check->payload.edges[0].argc == 1);
+    assert(!abi::strcmp(fast_check->payload.edges[0].label, f->block[prepare + 3].name));
+    int exit = abi::ir_block(f, "exit"), check_block = abi::ir_block(f, "check");
+    assert(exit >= 0 && check_block >= 0 && f->block[exit].argc == 3);
+    assert(f->op[f->block[check_block].end - 1].kind == types::CBR);
+    assert(!abi::strcmp(f->def[f->block[exit].param_base + 1].name, "total"));
+    assert(f->def[f->block[exit].param_base + 1].order == -1);
+    assert(!abi::strcmp(f->def[f->block[exit].param_base + 2].name, "i"));
+    int changed = 0;
+    assert(optimize_loops(f, &state, &changed));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
+    loops = (LoopOrder){0};
+    loop_order(&graph, &loops);
+    assert(!version_bound_loop(f, &state, &graph, &loops));
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[reserve_bound_copy, arithmetic, comparison, bitwise, return, unary]
+void reserves_copy_only_within_loop_and_ir_budgets(void)
+{
+    types::Function f = {0};
+    BoundLoop plan = {0};
+    plan.blocks = 3;
+    plan.live_count = 2;
+    f.blocks = types::MAX_BLOCKS - plan.blocks;
+    f.operations = types::MAX_IR_OPS - BOUND_GROWTH - 1;
+    f.definitions = types::MAX_VALUES - 13;
+    assert(reserve_bound_copy(&plan, &f, BOUND_GROWTH, 11));
+    assert(plan.operations == types::MAX_IR_OPS && plan.definitions == types::MAX_VALUES);
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH, 12));
+    ++f.blocks;
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH, 11));
+    --f.blocks;
+    ++f.operations;
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH, 11));
+    f.operations = 1;
+    assert(!reserve_bound_copy(&plan, &f, BOUND_GROWTH + 1, 11));
+}
+
+#test
+#mutate[bound_loop_shape, arithmetic, comparison, bitwise, return, unary]
+#mutate[plan_bound_loop, arithmetic, comparison, bitwise, return, unary]
+void rejects_unsafe_or_full_checked_loop_shapes(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    const char *path = "tests/ir/checked_loop_refusals.ir";
+    char *text = abi::host_read(path);
+    abi::parser_init(&parser, path, text);
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    assert(m->count == 5);
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = m->functions[i];
+        types::IRGraph graph;
+        BoundLoop plan = {0};
+        abi::ir_graph(&graph, f, 0);
+        assert(graph.may_loop);
+        unsigned head = (unsigned)abi::ir_block(f, "head");
+        assert(!plan_bound_loop(&plan, f, &graph, head));
+    }
+    abi::ir_free_module(m);
+    abi::host_resize(text, 0);
+}
+
+#test
+#mutate[is_bounds_fallback, arithmetic, comparison, bitwise, return, unary, remainder]
+#mutate[next_bound_name, arithmetic, comparison, bitwise, return, unary]
+void recognizes_existing_bound_dispatch_and_avoids_name_collisions(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "dispatch.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "func @dispatch(%ccx.bound.value.1: i64, %length: i64) -> i64 {\nentry:\n  br dispatch\n"
+                     "dispatch:\n  %slow = cmp lt.u i64 %length, %ccx.bound.value.1\n"
+                     "  cbr i32 %slow, checked, fast\n"
+                     "checked:\n  ret 1\nfast:\n  ret 2\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = m->functions[0];
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 0);
+    assert(!graph.may_loop);
+    BoundLoop plan = {0};
+    const types::Operation *guard = &f->op[f->block[1].first];
+    plan.length = &guard->args[0];
+    plan.limit = &guard->args[1];
+    plan.preheader = 2;
+    assert(is_bounds_fallback(&plan, f, &graph));
+    plan.preheader = 0;
+    assert(!is_bounds_fallback(&plan, f, &graph));
+    plan.preheader = 3;
+    assert(!is_bounds_fallback(&plan, f, &graph));
+    plan.preheader = 2;
+    plan.limit = plan.length;
+    assert(!is_bounds_fallback(&plan, f, &graph));
+    unsigned serial = 0;
+    assert(next_bound_name(f, &serial) == 2 && serial == 2);
+    assert(next_bound_name(f, &serial) == 3 && serial == 3);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[find_reaching_stores, comparison]
+#mutate[rename_block, comparison]
+void limits_scalar_promotion_to_reachable_blocks_and_registered_slots(void)
+{
+    Promotion *promotion = abi::host_resize(nullptr, sizeof *promotion);
+    abi::memset(promotion, 0, sizeof *promotion);
+    ScalarSlot slots[2] = {0};
+    promotion->slots = slots;
+    promotion->slot_count = 1;
+    promotion->slot_capacity = 2;
+
+    Reachability reach = {0};
+    reach.seen[0] = reach.count = 1;
+    /* The extra entry models storage outside the active traversal. */
+    reach.sequence[1] = 1;
+    promotion->reachable = &reach;
+    promotion->successors[1][0] = 2;
+    promotion->access[0].block = 1;
+    slots[0].first_access = 1;
+    types::Operation store = {0};
+    store.kind = types::STORE;
+    types::Block blocks[2] = {0};
+    types::Function function = {0};
+    function.blocks = 2;
+    function.block = blocks;
+    function.op = &store;
+    find_reaching_stores(promotion, &function, &slots[0]);
+    assert(slots[0].incoming[0] == REACH_UNSET && !slots[0].incoming[1]);
+
+    promotion->promoted = 1;
+    slots[0].promoted = slots[1].promoted = 1;
+    slots[0].flags[0] = slots[1].flags[0] = SLOT_LIVE_IN;
+    slots[0].params[0] = 3;
+    slots[1].params[0] = 7;
+    ScalarValue value = {0}, alias = {0};
+    unsigned char replaced = 0;
+    PassState state = {0};
+    rename_block(promotion, &function, &state, 0, &value, &alias, &replaced);
+    assert(value.definition == 3);
+    abi::host_resize(promotion, 0);
+}
+
+#test
+#mutate[shares_address_step, arithmetic, comparison, return]
+void shares_only_equal_wrapped_address_steps_on_paired_edges(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "address_steps.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @steps(%flag: i32) -> void {\nentry:\n  br head(0)\n"
+        "head(%index: i64):\n  %small = add.wrap.i64 %index, 1\n"
+        "  %wrapped = add.wrap.i64 %index, 2305843009213693953\n"
+        "  cbr i32 %flag, head(%small), head(%wrapped)\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 0);
+    LoopAddresses *plan = abi::host_resize(nullptr, sizeof *plan);
+    abi::memset(plan, 0, sizeof *plan);
+    for (unsigned d = 0; d < f->definitions; ++d)
+        plan->names[definition_bucket(plan->names, f, f->def[d].name)] = (types::uint16_t)(d + 1);
+    unsigned head = (unsigned)abi::ir_block(f, "head");
+    unsigned first_edge = 2 * head;
+    AddressRecurrence recurrence = {0};
+    recurrence.parameter = f->block[head].param_base;
+    recurrence.scale = 8;
+    assert(!shares_address_step(plan, f, &graph, &recurrence, first_edge));
+    assert(shares_address_step(plan, f, &graph, &recurrence, first_edge + 1));
+    graph.target[first_edge] = 1;
+    assert(!shares_address_step(plan, f, &graph, &recurrence, first_edge + 1));
+    abi::host_resize(plan, 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[initial_address_index, arithmetic, comparison, return, unary]
+void folds_only_known_initial_address_biases(void)
+{
+    AddressRecurrence recurrence = {0};
+    types::Value initial = {0}, bias = {0}, result;
+    initial.data.integer = 17;
+    assert(!initial_address_index(&recurrence, &initial, &result) && value_is(&result, 17));
+
+    recurrence.bias = &bias;
+    initial.data.integer = 0;
+    bias.data.integer = -3;
+    assert(!initial_address_index(&recurrence, &initial, &result) && value_is(&result, -3));
+    initial.data.integer = 9223372036854775807LL;
+    bias.data.integer = 1;
+    assert(!initial_address_index(&recurrence, &initial, &result) &&
+           value_is(&result, -9223372036854775807LL - 1));
+
+    abi::strcpy(initial.name, "start");
+    assert(initial_address_index(&recurrence, &initial, &result) && !abi::strcmp(result.name, "start"));
+    initial.name[0] = 0;
+    initial.data.integer = 17;
+    abi::strcpy(bias.name, "bias");
+    assert(initial_address_index(&recurrence, &initial, &result) && value_is(&result, 17));
+}
+
+#test
+#mutate[merge_linear_blocks, arithmetic, comparison, bitwise, return, unary]
+void merges_forward_linear_chains_with_consistent_definition_tables(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "linear_merge.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @linear(%take: i32, %trace: ptr, %input: i64) -> i64 {\nentry:\n"
+        "  cbr i32 %take, start, other\n"
+        "start:\n  store volatile i64 %trace, %input\n  br step(%input, 7)\n"
+        "other:\n  br done(11)\n"
+        "step(%first: i64, %second: i64):\n  store volatile i64 %trace, %second\n"
+        "  br combine(%first, %second)\n"
+        "combine(%left: i64, %right: i64):\n  %sum = add.wrap.i64 %left, %right\n"
+        "  br done(%sum)\n"
+        "done(%answer: i64):\n  ret %answer\n}\n"
+        "func @fold(%p: ptr) -> void {\nentry:\n  store volatile i64 %p, 4\n  br prepare(7)\n"
+        "prepare(%input: i64):\n  %test = cmp eq i64 %input, 7\n  br branch\n"
+        "branch:\n  cbr i32 %test, done, cold\n"
+        "cold:\n  store volatile i64 %p, 8\n  ret\n"
+        "done:\n  ret\n}\n"
+        "func @reenter(%p: ptr) -> void {\nentry:\n  store volatile i64 %p, 1\n  br step\n"
+        "step:\n  store volatile i64 %p, 2\n  br entry\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    PassState state = {0};
+    unsigned old_operations = f->operations;
+    assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
+    abi::ir_validate(&inline_module);
+    assert(f->blocks == 4 && f->operations == old_operations - 2);
+    unsigned start = (unsigned)abi::ir_block(f, "start");
+    assert(abi::ir_block(f, "step") < 0 && abi::ir_block(f, "combine") < 0);
+    assert(f->op[f->block[start].first].kind == types::STORE);
+    const types::Operation *sum = &f->op[f->def[abi::ir_value(f, "sum")].order];
+    assert(sum->kind == types::BINARY && f->def[sum->result].block == (int)start);
+    assert(!abi::strcmp(sum->args[0].name, "input") && value_is(&sum->args[1], 7));
+    f = inline_module.functions[1];
+    preserve_analyses(&state.flow, 0);
+    assert(merge_linear_blocks(f, &state) == 0);
+    assert(abi::ir_block(f, "prepare") < 0 && abi::ir_block(f, "cold") < 0);
+
+    f = inline_module.functions[2];
+    preserve_analyses(&state.flow, 0);
+    assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
+    assert(f->blocks == 1 && f->operations == 3);
+    assert(!abi::strcmp(f->op[2].payload.edges[0].label, "entry"));
+    abi::ir_validate(&inline_module);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[merge_linear_blocks, arithmetic, comparison, bitwise, return, unary]
+void retains_non_linear_and_unreachable_block_boundaries(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "linear_limits.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @single() -> void {\nentry:\n  ret\n}\n"
+        "func @isolated(%p: ptr) -> void {\nentry:\n  ret\n"
+        "a:\n  store volatile i64 %p, 1\n  br b\nb:\n  store volatile i64 %p, 2\n  br a\n}\n"
+        "func @backward(%p: ptr) -> void {\nentry:\n  br source\n"
+        "target:\n  store volatile i64 %p, 1\n  br done\n"
+        "source:\n  store volatile i64 %p, 2\n  br target\ndone:\n  ret\n}\n"
+        "func @conditional(%p: ptr, %pick: i32) -> void {\nentry:\n"
+        "  store volatile i64 %p, 1\n  cbr i32 %pick, arm, done\n"
+        "arm:\n  store volatile i64 %p, 2\n  br done\ndone:\n  ret\n}\n"
+        "func @joined(%p: ptr, %pick: i32) -> void {\nentry:\n"
+        "  cbr i32 %pick, first, second\n"
+        "first:\n  store volatile i64 %p, 1\n  br join\n"
+        "second:\n  store volatile i64 %p, 2\n  br join\n"
+        "join:\n  store volatile i64 %p, 3\n  br done\n"
+        "done:\n  ret\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    PassState state = {0};
+    for (unsigned i = 0; i < inline_module.count; ++i) {
+        types::Function *f = inline_module.functions[i];
+        preserve_analyses(&state.flow, 0);
+        unsigned before = f->blocks;
+        assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
+        assert(f->blocks == before);
+    }
+    abi::ir_free_module(&inline_module);
+}

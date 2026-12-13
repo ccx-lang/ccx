@@ -25,6 +25,18 @@ cmp "$output/core.wasm" "$output/roundtrip.wasm"
     tests/language/empty_initializers.ccx -o "$output/empty_initializers.wasm"
 "$ccx" --target=wasm32-none --emit=exe --wasm-export=run=tests.static_assertions::main \
     tests/language/static_assertions.ccx -o "$output/static_assertions.wasm"
+sed 's/^target .*/target wasm32-none/' tests/ir/dead_parameters.ir > "$tmp/dead_parameters.ir"
+for opt in 0 1; do
+    "$ccx" --emit=exe "-O$opt" --wasm-export=run=main --wasm-export=checked=checked \
+        "$tmp/dead_parameters.ir" -o "$output/dead-parameters-$opt.wasm"
+done
+sed 's/^target .*/target wasm32-none/' tests/ir/constant_normalization.ir > "$tmp/constant_normalization.ir"
+for opt in 0 1; do
+    "$ccx" --emit=exe "-O$opt" --wasm-export=run=main "$tmp/constant_normalization.ir" \
+        -o "$output/constant-normalization-$opt.wasm"
+done
+"$ccx" --emit=ir -O1 "$tmp/constant_normalization.ir" -o "$tmp/normalized_wasm.ir"
+grep -Fxq '  %scaled = shl.i64 %input, 4' "$tmp/normalized_wasm.ir"
 cat > "$tmp/span.ccx" <<'EOF'
 module tests.span32;
 
@@ -42,7 +54,103 @@ EOF
     tests/language/unreachable.ccx -o "$output/unreachable.wasm"
 "$ccx" --emit=exe --wasm-export=exchange=exchange --wasm-export=wide_condition=wide_condition \
     --wasm-export=trap=trap tests/wasm/flow.ir -o "$output/flow.wasm"
-"$ccx" build tests/wasm/module.build -o "$output/module.wasm"
+{
+    cat <<'EOF'
+ir 1
+target wasm32-none
+global @count bss 4, 4;
+global @trace bss 4, 4;
+func @dispatch(%n: i32, %select: i32) -> i32 {
+entry:
+  %trace = addr @trace
+  cbr i32 %select, block2, last(%n, 0)
+finish(%total: i32):
+  ret %total
+EOF
+    awk 'BEGIN {
+        for (i = 2; i <= 254; ++i) {
+            printf "block%d:\n  store volatile i32 %%trace, %d, align 4\n", i, i
+            if (i < 254)
+                printf "  br block%d\n", i + 1
+        }
+    }'
+    cat <<'EOF'
+  %seen = load volatile i32 %trace, align 4
+  br last(1, %seen)
+last(%remaining: i32, %sum: i32):
+  %next = sub.wrap.i32 %remaining, 1
+  %value = add.wrap.i32 %sum, %remaining
+  cbr i32 %remaining, last(%next, %value), finish(%sum)
+}
+func @repeat() -> void {
+entry:
+  %address = addr @count
+  %previous = load i32 %address, align 4
+  %next = add.wrap.i32 %previous, 1
+  store i32 %address, %next, align 4
+  %remaining = sub.wrap.i32 5, %next
+  %guard = div.u.i32 42, %remaining
+  br entry
+}
+func @iterations() -> i32 {
+entry:
+  %address = addr @count
+  %value = load i32 %address, align 4
+  ret %value
+}
+EOF
+} > "$tmp/dispatch.ir"
+"$ccx" --emit=exe --wasm-export=dispatch=dispatch --wasm-export=repeat=repeat \
+    --wasm-export=iterations=iterations "$tmp/dispatch.ir" -o "$output/dispatch.wasm"
+{
+    cat tests/wasm/stack_operands.ir
+    awk 'BEGIN {
+        print "func @wide_locals(%arg: i32) -> i32 {\nentry:"
+        for (i = 0; i < 130; ++i)
+            printf "  %%val%d = add.wrap.i32 %%arg, %d\n", i, i
+        print "  %sum1 = add.wrap.i32 %val0, %val1"
+        for (i = 2; i < 130; ++i)
+            printf "  %%sum%d = add.wrap.i32 %%sum%d, %%val%d\n", i, i - 1, i
+        print "  ret %sum129\n}"
+    }'
+} > "$tmp/stack_operands.ir"
+for opt in 0 1; do
+    "$ccx" -O"$opt" --emit=exe --wasm-export=chain=chain --wasm-export=mixed=mixed \
+        --wasm-export=values=values --wasm-export=earlier=earlier --wasm-export=ordered=ordered \
+        --wasm-export=observed=observed --wasm-export=framed=framed --wasm-export=recurrence=recurrence \
+        --wasm-export=wide_locals=wide_locals \
+        "$tmp/stack_operands.ir" -o "$output/stack-operands-$opt.wasm"
+done
+{
+    cat <<'EOF'
+ir 1
+target wasm32-none
+func @full_locals(%address: ptr, %seed: i64, %other: ptr) -> i64 {
+entry:
+  %slot = alloc 8, 8
+  br head(%seed)
+head(%saved_seed: i64):
+  store volatile i64 %slot, %saved_seed, align 8
+EOF
+    awk 'BEGIN { for (i = 0; i < 4090; ++i) printf "  %%v%d = load volatile i64 %%address, align 8\n", i }'
+    cat <<'EOF'
+  %v4090 = load volatile i64 %other, align 8
+  store volatile i64 %address, %v4089, align 8
+  ret %v4090
+}
+EOF
+} > "$tmp/full_locals.ir"
+"$ccx" --emit=exe --wasm-export=run=full_locals --wasm-export=memory=@memory \
+    "$tmp/full_locals.ir" -o "$output/full-locals.wasm"
+"$ccx" build tests/wasm/module.build --stats="$tmp/module.stats" -o "$output/module.wasm"
+sed -n 's/^pass \(.*\) [0-9][0-9]*$/\1/p' "$tmp/module.stats" > "$tmp/module.passes"
+cat > "$tmp/wasm-passes" <<'EOF'
+validation input 1
+function promote_locals 2
+function eliminate_dead_code 2
+validation output 1
+EOF
+cmp "$tmp/wasm-passes" "$tmp/module.passes"
 "$ccx" build tests/wasm/module.build -o "$tmp/repeated.wasm"
 cmp "$output/module.wasm" "$tmp/repeated.wasm"
 sed 's/app.math::answer/app.math::increment/' tests/wasm/module.build > "$tmp/private.build"
@@ -268,10 +376,44 @@ if [ "$mode" = '--compile-only' ]; then
 fi
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 1280; ++i) printf "extern @f%d() -> i32;\n", i }'
+    awk 'BEGIN { for (i = 0; i < 2048; ++i) printf "extern @f%d() -> i32;\n", i }'
 } > "$tmp/function-limit.o"
 reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
     --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    awk 'BEGIN { for (i = 0; i < 1408; ++i) printf "extern @f%d() -> i32;\n", i }'
+    printf 'local func @helper() -> i32 { entry: ret 20 }\n'
+    awk 'BEGIN { for (i = 1408; i < 2044; ++i) printf "extern @f%d() -> i32;\n", i }'
+    cat <<'IR'
+local global @cell data 4, 4 = {22};
+func @high() -> i32 {
+entry:
+  %p = addr @cell
+  %value = load i32 %p
+  %left = call i32 @helper()
+  %sum = add.wrap.i32 %left, %value
+  ret %sum
+}
+IR
+} > "$tmp/private-high.o"
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    cat <<'IR'
+local func @helper() -> i32 { entry: ret 7 }
+local global @cell data 4, 4 = {12};
+func @other() -> i32 {
+entry:
+  %p = addr @cell
+  %value = load i32 %p
+  %left = call i32 @helper()
+  %sum = add.wrap.i32 %left, %value
+  ret %sum
+}
+IR
+} > "$tmp/private-other.o"
+"$ccx" --target=wasm32-none --emit=exe --wasm-export=high=high --wasm-export=other=other \
+    "$tmp/private-high.o" "$tmp/private-other.o" -o "$output/function-limit-linked.wasm"
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
     awk 'BEGIN { for (i = 0; i < 4096; ++i) printf "extern global @g%d bss 4, 4;\n", i }'
@@ -289,13 +431,18 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions dead-parameters-0 dead-parameters-1 constant-normalization-0 constant-normalization-1 span unreachable flow dispatch stack-operands-0 stack-operands-1 full-locals module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single function-limit-linked; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;
     esac
 done
 "$runner" tests/wasm/run.js "$output"
+"$runner" -e '
+    const bytes = require("fs").readFileSync(process.argv[1]);
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+    if (instance.exports.high() !== 42 || instance.exports.other() !== 19) process.exit(1);
+' "$output/function-limit-linked.wasm"
 
 . tests/runner.sh
 for machine in riscv64 aarch64 x86_64; do

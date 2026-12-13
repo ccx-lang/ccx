@@ -1,0 +1,48 @@
+ir 1
+target aarch64-macos-lp64
+
+func @reduce(%base: ptr, %divisor: i64, %a: i64, %b: i64, %count: i64, %use: i32) -> i64 {
+entry:
+  br head(0, 0)
+head(%index: i64, %sum: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, check, done
+check:
+  %last = cmp eq i64 %index, 3
+  cbr i32 %last, done, guard
+guard:
+  cbr i32 %use, body, next(%sum)
+body:
+  %product = mul.wrap.i64 %a, %b
+  %biased = add.wrap.i64 %product, 7
+  %part = div.u.i64 %biased, %divisor
+  %byte = load volatile i64 %base
+  %term = add.wrap.i64 %byte, %part
+  %with_index = add.wrap.i64 %term, %index
+  %total = add.wrap.i64 %sum, %with_index
+  br next(%total)
+next(%updated: i64):
+  %step = add.wrap.i64 %index, 1
+  br head(%step, %updated)
+done:
+  ret %sum
+}
+
+func @main() -> i32 {
+entry:
+  %data = alloc 8, 8
+  store i64 %data, 9
+  %empty = call i64 @reduce(0, 0, 5, 9, 0, 1)
+  %skipped = call i64 @reduce(0, 0, 5, 9, 9, 0)
+  %active = call i64 @reduce(%data, 4, 5, 9, 9, 1)
+  %empty_ok = cmp eq i64 %empty, 0
+  %skipped_ok = cmp eq i64 %skipped, 0
+  %active_ok = cmp eq i64 %active, 69
+  %safe = and.i32 %empty_ok, %skipped_ok
+  %ok = and.i32 %safe, %active_ok
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

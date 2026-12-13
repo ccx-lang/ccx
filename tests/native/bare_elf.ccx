@@ -57,8 +57,8 @@ void uses_function_offset_for_entry(void)
     int entry = abi::ir_function(&module, "boot");
     int bss_end = abi::ir_global(&module, "__bss_end");
     assert(size > 4096);
-    assert(entry >= 0 && module.functions[entry].offset);
-    assert(abi::get_le(result + 24, 8) == 0x80000000UL + module.functions[entry].offset);
+    assert(entry >= 0 && module.functions[entry]->offset);
+    assert(abi::get_le(result + 24, 8) == 0x80000000UL + module.functions[entry]->offset);
     assert(abi::get_le(result + 56, 2) == 2);
     text = result + abi::get_le(result + 32, 8);
     assert(abi::get_le(text + 4, 4) == 5);
@@ -114,10 +114,10 @@ void emits_virt_startup(void)
     unsigned char *result = image("_start", "rv64.virt", &size);
     const unsigned char *stub;
     int entry = abi::ir_function(&module, "_start"), boot = abi::ir_function(&module, "ccx_boot");
-    assert(entry >= 0 && boot >= 0 && module.functions[entry].size == 64 && size > 4096);
+    assert(entry >= 0 && boot >= 0 && module.functions[entry]->size == 64 && size > 4096);
     pc = abi::get_le(result + 24, 8);
-    assert(pc == 0x80000000UL + module.functions[entry].offset);
-    stub = code.bytes + module.functions[entry].offset;
+    assert(pc == 0x80000000UL + module.functions[entry]->offset);
+    stub = code.bytes + module.functions[entry]->offset;
     assert(pc_relative(stub, pc) == 0x80100000UL);
     assert(abi::get_le(stub + 8, 4) == 0x00028113U);  /* addi sp, t0, 0 */
     assert(pc_relative(stub + 12, pc + 12) == 0x80090000UL);
@@ -128,7 +128,7 @@ void emits_virt_startup(void)
     assert(abi::get_le(stub + 40, 4) == 0x00030023U); /* sb zero, 0(t1) */
     assert(abi::get_le(stub + 44, 4) == 0x00130313U); /* addi t1, t1, 1 */
     assert(abi::get_le(stub + 48, 4) == 0xff1ff06fU); /* jal zero, -16 */
-    assert(pc_relative(stub + 52, pc + 52) == 0x80000000UL + module.functions[boot].offset);
+    assert(pc_relative(stub + 52, pc + 52) == 0x80000000UL + module.functions[boot]->offset);
     assert(abi::get_le(stub + 60, 4) == 0x0000006fU); /* jal zero, 0 */
     abi::host_resize(result, 0);
     abi::ir_free_module(&module);

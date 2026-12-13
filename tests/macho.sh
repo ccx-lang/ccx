@@ -166,6 +166,10 @@ else
     "$external_clang" -target "$arch"-apple-macos11.0 -O2 -fno-stack-protector -c tests/interop/macho/macho_reference.c \
         -o "$tmp/optimized.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/optimized.o" -o "$tmp/abi_optimized"
+    if [ "$arch" = arm64 ]; then
+        "$ccx" --target="$profile" --emit=obj -O1 tests/interop/macho/macho_abi.ccx -o "$tmp/abi-O1.o"
+        "$ccx" --target="$profile" --emit=exe "$tmp/abi-O1.o" "$tmp/optimized.o" -o "$tmp/abi_both_optimized"
+    fi
     cat > "$tmp/external.c" <<'SOURCE'
 extern int provided(int);
 extern int count;
@@ -194,6 +198,18 @@ SOURCE
     "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.ccx" -o "$tmp/from_ccx.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" -o "$tmp/external"
     "$ccx" --target="$profile" --emit=exe "$tmp/external.o" "$tmp/from_ccx.o" -o "$tmp/external_reversed"
+    # Keep the entry and its relocations before the padding in both images.
+    printf '.text\n.globl _capacity_padding\n_capacity_padding:\n.space %s\n' 4194304 > "$tmp/padding.s"
+    "$external_clang" -target "$arch"-apple-macos11.0 -c "$tmp/padding.s" -o "$tmp/padding.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" "$tmp/padding.o" -o "$tmp/large_text"
+    printf '.text\n.globl _capacity_padding\n_capacity_padding:\n.space %s\n' 8388608 > "$tmp/padding.s"
+    "$external_clang" -target "$arch"-apple-macos11.0 -c "$tmp/padding.s" -o "$tmp/padding.o"
+    if "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" "$tmp/padding.o" \
+        -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'linked Mach-O code exceeds limit or is misaligned' "$tmp/error"
+    test ! -e "$tmp/rejected"
     # More section-relative pointers than linked symbols: x86-64 Clang emits r_extern=0 relocations
     # into __cstring, and they share one anchor per output section.
     {
@@ -230,6 +246,23 @@ SOURCE
 fi
 
 if find_macos_runner "$arch"; then
+    sh tests/frontend_capacity.sh "$ccx" "$profile" --run /usr/bin/arch -"$arch"
+    if [ "$arch" = arm64 ]; then
+        sh tests/integer_workloads.sh "$ccx" "$profile"
+        sh tests/leaf_registers.sh "$ccx"
+        sh tests/call_registers.sh "$ccx"
+        sh tests/vector_sum_i64.sh "$ccx"
+        sh tests/compare_branches.sh "$ccx"
+        sh tests/fallthrough.sh "$ccx"
+        sh tests/wide_immediates.sh "$ccx"
+        sh tests/multiply_add.sh "$ccx"
+        sh tests/loop_constants.sh "$ccx"
+        sh tests/shifted_logical.sh "$ccx"
+        sh tests/stack_adjust.sh "$ccx"
+        sh tests/edge_results.sh "$ccx"
+        sh tests/import_inlining.sh "$ccx"
+        sh tests/span_loop_versioning.sh "$ccx"
+    fi
     sdk=$(xcrun --show-sdk-path)
     sdk_version=$(xcrun --show-sdk-version)
     xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
@@ -241,11 +274,16 @@ if find_macos_runner "$arch"; then
     xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/addends_system" "$tmp/addends.o" "$tmp/values.o"
     for fixture in data abi modules data_native module_native compile_native imports addends addends_system \
-                   abi_native abi_optimized external external_reversed many_pointers; do
+                   abi_native abi_optimized external external_reversed large_text many_pointers; do
         result=0
         /usr/bin/arch -"$arch" "$tmp/$fixture" || result=$?
         test "$result" -eq 42
     done
+    if [ "$arch" = arm64 ]; then
+        result=0
+        /usr/bin/arch -arm64 "$tmp/abi_both_optimized" || result=$?
+        test "$result" -eq 42
+    fi
     codesign --verify --strict "$tmp/compile_native"
     codesign --verify --strict "$tmp/imports"
     cp "$tmp/compile_native" "$tmp/modified"

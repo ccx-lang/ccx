@@ -1,0 +1,91 @@
+ir 1
+target riscv64-linux-lp64
+
+func @row_product(%row: i64, %width: i64, %count: i64, %address: ptr) -> i64 {
+entry:
+  %seed = load volatile i64 %address
+  br head(%row, %seed, 5, 0, 0)
+dead:
+  br head(19, 20, 21, 0, 0)
+head(%fixed: i64, %step: i64, %bias: i64, %index: i64, %sum: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, body, done
+body:
+  %offset = mul.wrap.i64 %fixed, %width
+  %base = add.wrap.i64 %offset, %step
+  %term = add.wrap.i64 %base, %bias
+  %total = add.wrap.i64 %sum, %term
+  %next = add.wrap.i64 %index, 1
+  br head(%fixed, %step, %bias, %next, %total)
+done:
+  ret %sum
+}
+
+func @rotate(%choose: i32, %count: i64) -> i64 {
+entry:
+  cbr i32 %choose, head(1, 3, 4, 0), head(2, 3, 4, 0)
+head(%different: i64, %left: i64, %right: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %count
+  cbr i32 %more, body, done
+body:
+  %next = add.wrap.i64 %index, 1
+  br head(%different, %right, %left, %next)
+done:
+  %prefix = mul.wrap.i64 %different, 100
+  %tens = mul.wrap.i64 %left, 10
+  %suffix = add.wrap.i64 %tens, %right
+  %result = add.wrap.i64 %prefix, %suffix
+  ret %result
+}
+
+func @stable_pair(%choose: i32, %limit: i64, %address: ptr) -> i64 {
+entry:
+  cbr i32 %choose, head(7, 0), head(7, 1)
+head(%constant: i64, %index: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, body, done
+body:
+  store volatile i64 %address, %constant
+  %next = add.wrap.i64 %index, 1
+  br head(%constant, %next)
+done:
+  ret %constant
+}
+
+func @two_cycle(%address: ptr) -> i64 {
+entry:
+  br head(0, 9)
+head(%first: i64, %second: i64):
+  %more = cmp lt.u i64 %first, 3
+  cbr i32 %more, body, done
+body:
+  store volatile i64 %address, %first
+  br head(%second, %first)
+done:
+  ret %first
+}
+
+func @main() -> i32 {
+entry:
+  %data = alloc 8, 8
+  store i64 %data, 3
+  %sum = call i64 @row_product(2, 3, 3, %data)
+  %first = call i64 @rotate(1, 1)
+  %second = call i64 @rotate(0, 2)
+  %stable = call i64 @stable_pair(1, 2, %data)
+  %swapped = call i64 @two_cycle(%data)
+  %stable_ok = cmp eq i64 %stable, 7
+  %swapped_ok = cmp eq i64 %swapped, 9
+  %new_ok = and.i32 %stable_ok, %swapped_ok
+  %sum_ok = cmp eq i64 %sum, 42
+  %first_ok = cmp eq i64 %first, 143
+  %second_ok = cmp eq i64 %second, 234
+  %both = and.i32 %first_ok, %second_ok
+  %old_ok = and.i32 %sum_ok, %both
+  %ok = and.i32 %old_ok, %new_ok
+  cbr i32 %ok, correct, incorrect
+correct:
+  ret 42
+incorrect:
+  ret 1
+}

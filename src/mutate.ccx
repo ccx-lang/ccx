@@ -31,7 +31,7 @@ static types::Value literal(source::Location loc, types::int64_t n)
 {
     types::Value value = {0};
     value.loc = loc;
-    value.integer = n;
+    value.data.integer = n;
     return value;
 }
 
@@ -89,7 +89,7 @@ static types::int64_t minimum(types::Type type)
 
 static int is_literal(const types::Value *value, types::int64_t integer)
 {
-    return !value->name[0] && value->integer == integer;
+    return !value->name[0] && value->data.integer == integer;
 }
 
 static const types::Operation *defining(const types::Function *fn, const types::Value *value)
@@ -108,18 +108,18 @@ static int literal_operand(const types::Function *fn, const types::Value *value,
 {
     const types::Operation *cast;
     if (!value->name[0]) {
-        *out = value->integer;
+        *out = value->data.integer;
         return 1;
     }
     cast = defining(fn, value);
     if (!cast || cast->kind != types::CAST || cast->args[0].name[0])
         return 0;
     if (!abi::strcmp(cast->name, "sext"))
-        *out = cast->args[0].integer;
+        *out = cast->args[0].data.integer;
     else if (!abi::strcmp(cast->name, "zext"))
-        *out = (types::int64_t)((types::uint64_t)cast->args[0].integer & 4294967295UL);
+        *out = (types::int64_t)((types::uint64_t)cast->args[0].data.integer & 4294967295UL);
     else if (!abi::strcmp(cast->name, "trunc"))
-        *out = wrap(types::I32, cast->args[0].integer);
+        *out = wrap(types::I32, cast->args[0].data.integer);
     else
         return 0;
     return 1;
@@ -130,7 +130,7 @@ static int zero_value(const types::Function *fn, const types::Value *value, unsi
 {
     const types::Operation *op;
     if (!value->name[0])
-        return !value->integer;
+        return !value->data.integer;
     op = defining(fn, value);
     if (!op || depth == 4)
         return 0;
@@ -149,13 +149,18 @@ static unsigned operand_count(const types::Operation *op)
 /* Whether OP reads VALUE as an operand, a callee, a destination or a block argument. */
 static int reads_value(const types::Operation *op, const char *value)
 {
-    unsigned a, e, count = operand_count(op);
-    int reads = !abi::strcmp(op->callee.name, value) || !abi::strcmp(op->destination.name, value);
-    for (a = 0; a < count; ++a)
-        reads |= !abi::strcmp(op->args[a].name, value);
-    for (e = 0; e < 2; ++e)
-        for (a = 0; a < op->edges[e].argc; ++a)
-            reads |= !abi::strcmp(op->edges[e].args[a].name, value);
+    unsigned count = operand_count(op);
+    unsigned edges = op->kind == types::CBR ? 2 : (unsigned)(op->kind == types::BR);
+    int reads = 0;
+    if (op->kind == types::ICALL)
+        reads = !abi::strcmp(op->payload.call.callee.name, value);
+    if ((op->kind == types::CALL || op->kind == types::ICALL) && op->return_layout.size)
+        reads |= !abi::strcmp(op->payload.call.destination.name, value);
+    for (unsigned a = 0; a < count; ++a)
+        reads |= !abi::strcmp(abi::ir_argument(op, a)->name, value);
+    for (unsigned e = 0; e < edges; ++e)
+        for (unsigned a = 0; a < op->payload.edges[e].argc; ++a)
+            reads |= !abi::strcmp(op->payload.edges[e].args[a].name, value);
     return reads;
 }
 
@@ -314,7 +319,7 @@ static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
         unsigned count = !last ? 0 : last->kind == types::CBR ? 2 : last->kind == types::BR;
         next[2 * b] = next[2 * b + 1] = -1;
         for (e = 0; e < count; ++e)
-            next[2 * b + e] = abi::ir_block(fn, last->edges[e].label);
+            next[2 * b + e] = abi::ir_edge_block(fn, &last->payload.edges[e]);
     }
     abi::memset(cyclic, 0, fn->operations);
     for (b = 0; b < fn->blocks; ++b) {
@@ -343,7 +348,7 @@ static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
    Returning to the edited jump just repeats the search from the replacement destination. */
 static int escape_after_break(const types::Function *fn, const types::Operation *jump, unsigned destination)
 {
-    int exit = abi::ir_block(fn, jump->edges[0].label);
+    int exit = abi::ir_edge_block(fn, &jump->payload.edges[0]);
     unsigned char seen[types::MAX_BLOCKS] = {0};
     unsigned pending[types::MAX_BLOCKS], count = 1;
     pending[0] = destination;
@@ -363,7 +368,7 @@ static int escape_after_break(const types::Function *fn, const types::Operation 
             end = first + 1;
         }
         for (edge = first; edge < end; ++edge) {
-            int next = abi::ir_block(fn, last->edges[edge].label);
+            int next = abi::ir_edge_block(fn, &last->payload.edges[edge]);
             if (next >= 0 && !seen[next]) {
                 seen[next] = 1;
                 pending[count++] = (unsigned)next;
@@ -378,8 +383,8 @@ static int repeats_loop_jump(const types::Function *fn, const types::Operation *
 {
     const types::Block *block = &fn->block[jump->source_fallthrough - 1];
     const types::Operation *last = &fn->op[block->first];
-    return block->end == block->first + 1 && last->kind == types::BR && !last->edges[0].argc &&
-           !abi::strcmp(last->edges[0].label, jump->edges[0].label);
+    return block->end == block->first + 1 && last->kind == types::BR && !last->payload.edges[0].argc &&
+           !abi::strcmp(last->payload.edges[0].label, jump->payload.edges[0].label);
 }
 
 /* Recognize an if whose true arm contains only a loop jump to be removed. */
@@ -390,7 +395,7 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
     const types::Operation *jump;
     if (condition->kind != types::CBR || condition->source_operation != types::SOURCE_IF)
         return nullptr;
-    yes = abi::ir_block(fn, condition->edges[0].label);
+    yes = abi::ir_edge_block(fn, &condition->payload.edges[0]);
     if (yes < 0)
         return nullptr;
     arm = &fn->block[yes];
@@ -398,7 +403,7 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
         return nullptr;
     jump = &fn->op[arm->first];
     if ((jump->source_operation != types::SOURCE_BREAK && jump->source_operation != types::SOURCE_CONTINUE) ||
-        !jump->source_fallthrough || abi::strcmp(fn->block[jump->source_fallthrough - 1].name, condition->edges[1].label))
+        !jump->source_fallthrough || abi::strcmp(fn->block[jump->source_fallthrough - 1].name, condition->payload.edges[1].label))
         return nullptr;
     return jump;
 }
@@ -408,8 +413,8 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
 static int pure_logical_literal(const types::Function *fn, const types::Operation *left, int disjunction,
                                 const types::Operation *right)
 {
-    const types::Operation *truth = defining(fn, &right->edges[0].args[0]);
-    int evaluated = abi::ir_block(fn, left->edges[disjunction].label);
+    const types::Operation *truth = defining(fn, &right->payload.edges[0].args[0]);
+    int evaluated = abi::ir_edge_block(fn, &left->payload.edges[disjunction]);
     types::int64_t literal;
     return evaluated >= 0 && truth && truth == &fn->op[fn->block[evaluated].first] && truth + 1 == right &&
            truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") && is_literal(&truth->args[1], 0) &&
@@ -601,7 +606,7 @@ impl Scan {
         int relational = !abi::strncmp(op->name, "lt.", 3);
         const types::Value *left = &op->args[0], *right = &op->args[1];
         int same = left->name[0] ? !abi::strcmp(left->name, right->name)
-                                 : !right->name[0] && left->integer == right->integer;
+                                 : !right->name[0] && left->data.integer == right->data.integer;
         if (relational && !same)
             self->offer(types::MUT_DIRECTION, MUTATE_EXCHANGE, 0, 0, "", op->name, "swap operands");
         /* Negating == and != repeats the comparison group. */
@@ -772,7 +777,7 @@ impl Scan {
                 return;
             if (op->kind == types::CALL) {
                 int callee = abi::ir_function(self->module, op->name);
-                if (callee < 0 || self->module->functions[callee].no_return)
+                if (callee < 0 || self->module->functions[callee]->no_return)
                     return;
                 text_put(before, "call @");
                 text_put(before, op->name);
@@ -781,7 +786,7 @@ impl Scan {
             }
             /* Without the call, the caller's own objects could stay uninitialized. */
             for (i = 0; i < op->argc; ++i)
-                if (local_address(self->fn, &op->args[i], 0))
+                if (local_address(self->fn, abi::ir_argument(op, i), 0))
                     return;
         }
         self->offer(types::MUT_DELETE, MUTATE_DELETE, 0, 0, "", before, "delete");
@@ -807,7 +812,7 @@ impl Scan {
             for (i = 0; i < 3; ++i) {
                 types::int64_t value = i == 2 ? -1 : (types::int64_t)i;
                 char after[types::NAME_SIZE];
-                if (returns && wrap(fn->result, op->args[0].integer) == value)
+                if (returns && wrap(fn->result, op->args[0].data.integer) == value)
                     continue;
                 after[0] = 0;
                 text_put(after, "ret ");
@@ -831,7 +836,7 @@ impl Scan {
             text_put(before, "case");
             if (match && match->kind == types::COMPARE && !match->args[1].name[0]) {
                 text_put(before, " ");
-                text_number(before, match->args[1].integer);
+                text_number(before, match->args[1].data.integer);
             }
             self->offer(types::MUT_CASE, MUTATE_OPERAND, 0, 0, "", before, "never matches");
             return;
@@ -839,9 +844,9 @@ impl Scan {
         if (!(self->groups & types::MUT_CONDITION) ||
             (source != types::SOURCE_IF && source != types::SOURCE_LOOP && source != types::SOURCE_CONDITIONAL))
             return;
-        if (!literal_test || !op->args[0].integer)
+        if (!literal_test || !op->args[0].data.integer)
             self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 1, "", construct, "always true");
-        if (!literal_test || op->args[0].integer) {
+        if (!literal_test || op->args[0].data.integer) {
             const types::Operation *jump = direct_loop_jump(self->fn, op);
             unsigned groups = types::MUT_CONDITION;
             if (jump) {
@@ -870,7 +875,7 @@ impl Scan {
         before[0] = 0;
         if (op->kind == types::CALL) {
             int callee = abi::ir_function(self->module, op->name);
-            if (callee < 0 || self->module->functions[callee].no_return)
+            if (callee < 0 || self->module->functions[callee]->no_return)
                 return;
             text_put(before, "call @");
             text_put(before, op->name);
@@ -878,7 +883,7 @@ impl Scan {
             text_put(before, "call indirect");
         }
         for (i = 0; i < op->argc; ++i)
-            skippable &= !local_address(self->fn, &op->args[i], 0);
+            skippable &= !local_address(self->fn, abi::ir_argument(op, i), 0);
         if (skippable)
             self->offer(types::MUT_CALL, MUTATE_VALUE, 0, 0, "", before,
                         op->type == types::PTR ? "skip call, null" : "skip call, 0");
@@ -915,15 +920,15 @@ impl Scan {
         if (!(self->groups & types::MUT_LOGICAL) || !op->source_target || !op->source_condition)
             return;
         shortcut = &self->fn->block[op->source_target - 1];
-        edge = &self->fn->op[shortcut->first].edges[0];
-        disjunction = edge->args[0].integer != 0;
+        edge = &self->fn->op[shortcut->first].payload.edges[0];
+        disjunction = edge->args[0].data.integer != 0;
         name = disjunction ? "||" : "&&";
         if (op->kind == types::BR) {
             const types::Operation *left = &self->fn->op[op->source_condition - 1];
-            const types::Value *value = &op->edges[0].args[0];
+            const types::Value *value = &op->payload.edges[0].args[0];
             const types::Operation *truth = defining(self->fn, value);
             types::int64_t literal;
-            int join = abi::ir_block(self->fn, edge->label);
+            int join = abi::ir_edge_block(self->fn, edge);
             if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0) ||
                 (literal_operand(self->fn, &left->args[0], &literal) && (literal != 0) == disjunction) ||
                 pure_logical_literal(self->fn, left, disjunction, op))
@@ -950,7 +955,7 @@ impl Scan {
     {
         int breaks = op->source_operation == types::SOURCE_BREAK;
         const char *name = breaks ? "break" : "continue";
-        if (!(self->groups & types::MUT_LOOP_JUMP) || op->edges[0].argc)
+        if (!(self->groups & types::MUT_LOOP_JUMP) || op->payload.edges[0].argc)
             return;
         if (op->source_target && !self->fn->block[op->source_target - 1].argc &&
             (!breaks || escape_after_break(self->fn, op, op->source_target - 1)))
@@ -979,7 +984,7 @@ impl Scan {
             reader = &self->fn->op[at];
             /* Diagnostic text passed directly to the compiler's failure routine. */
             if (reader->kind == types::CALL && !abi::strcmp(reader->name, "fail") && reader->argc == 3 &&
-                (!abi::strcmp(reader->args[1].name, value) || !abi::strcmp(reader->args[2].name, value)))
+                (!abi::strcmp(reader->args[1].name, value) || !abi::strcmp(abi::ir_argument(reader, 2)->name, value)))
                 return;
         }
         index = abi::ir_global(self->module, op->name);
@@ -1005,7 +1010,7 @@ impl Scan {
         } else if (source == types::SOURCE_UNARY) {
             self->unary(op);
         } else if (source && op->kind == types::CBR) {
-            if (abi::strcmp(op->edges[0].label, op->edges[1].label)) {
+            if (abi::strcmp(op->payload.edges[0].label, op->payload.edges[1].label)) {
                 self->offer(types::MUT_BRANCH, MUTATE_SWAP, 0, 0, "", "cbr", "swap successors");
                 self->forced(op);
                 if (source == types::SOURCE_LOGICAL)
@@ -1053,9 +1058,9 @@ static unsigned logical_values(const types::Function *fn, LogicalValue *out)
         const char *value;
         unsigned at = 0, n;
         int join;
-        if (op->kind != types::BR || op->source_operation != types::SOURCE_LOGICAL || op->edges[0].argc != 1)
+        if (op->kind != types::BR || op->source_operation != types::SOURCE_LOGICAL || op->payload.edges[0].argc != 1)
             continue;
-        join = abi::ir_block(fn, op->edges[0].label);
+        join = abi::ir_edge_block(fn, &op->payload.edges[0]);
         if (join < 0 || fn->block[join].argc != 1)
             continue;
         value = fn->def[fn->block[join].param_base].name;
@@ -1064,14 +1069,14 @@ static unsigned logical_values(const types::Function *fn, LogicalValue *out)
         /* A value passed on to another block, such as an arm of ?:, has no operand to invert. */
         reader = &fn->op[at];
         n = operand_count(reader);
-        for (k = 0; k < n && abi::strcmp(reader->args[k].name, value); ++k)
+        for (k = 0; k < n && abi::strcmp(abi::ir_argument(reader, k)->name, value); ++k)
             ;
         if (k == n)
             continue;
         out[count].loc = op->loc;
         out[count].reader = at;
         out[count].operand = k;
-        out[count].disjunction = op->edges[0].args[0].integer != 0;
+        out[count].disjunction = op->payload.edges[0].args[0].data.integer != 0;
         ++count;
     }
     return count;
@@ -1092,7 +1097,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
         const types::MutationSelection *selection = &suite->selections[i];
         if (selection->symbol[0]) {
             int which = abi::ir_function(module, selection->symbol);
-            if (which < 0 || module->functions[which].declared || !input->owners->functions[which] ||
+            if (which < 0 || module->functions[which]->declared || !input->owners->functions[which] ||
                 (selection->owner && input->modules[input->owners->functions[which] - 1] != selection->owner))
                 abi::fail(selection->loc, "mutation target has no CCX definition in the selected scope", selection->symbol);
         }
@@ -1104,7 +1109,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
     scan.matched = abi::host_resize(nullptr, suite->selection_count + 1);
     abi::memset(scan.matched, 0, suite->selection_count + 1);
     for (f = 0; f < module->count; ++f) {
-        const types::Function *fn = &module->functions[f];
+        const types::Function *fn = module->functions[f];
         unsigned entry;
         if (fn->declared || !input->owners->functions[f] || !abi::strncmp(fn->name, "__ccx_test_", 11))
             continue;
@@ -1226,25 +1231,33 @@ impl Path {
         types::Operation *op = self->op(loc, types::CBR);
         op->type = types::I32;
         op->args[0] = value;
-        abi::strcpy(op->edges[0].label, self->fn->block[yes].name);
-        abi::strcpy(op->edges[1].label, self->fn->block[no].name);
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], yes);
+        abi::ir_set_edge(self->fn, &op->payload.edges[1], no);
         self->end();
     }
 
     void jump(source::Location loc, unsigned join)
     {
         types::Operation *op = self->op(loc, types::BR);
-        abi::strcpy(op->edges[0].label, self->fn->block[join].name);
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], join);
         self->end();
     }
 
     void merge_result(source::Location loc, unsigned join, types::Value value)
     {
         types::Operation *op = self->op(loc, types::BR);
-        abi::strcpy(op->edges[0].label, self->fn->block[join].name);
-        op->edges[0].argc = 1;
-        op->edges[0].args[0] = value;
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], join);
+        abi::ir_resize_edge(&self->fn->operand_pool, &op->payload.edges[0], 1);
+        op->payload.edges[0].args[0] = value;
         self->end();
+    }
+
+    types::Operation *copy(const types::Operation *original)
+    {
+        types::Operation *op = self->op(original->loc, original->kind);
+        *op = *original;
+        abi::ir_copy_operands(&self->fn->operand_pool, op);
+        return op;
     }
 
     types::Value active(source::Location loc, unsigned site)
@@ -1288,7 +1301,7 @@ impl Path {
         }
         /* An adjusted or inverted operand is computed before the copy of the operation that reads it. */
         if (mutant && (mutant->action == MUTATE_ADJUST || mutant->action == MUTATE_INVERT)) {
-            types::Value input = original->args[mutant->operand];
+            types::Value input = *abi::ir_argument(original, mutant->operand);
             types::Type type = self->fn->def[abi::ir_value(self->fn, input.name)].type;
             char name[types::NAME_SIZE];
             if (mutant->action == MUTATE_INVERT) {
@@ -1300,23 +1313,23 @@ impl Path {
                 changed = self->binary(loc, type, name, input, literal(loc, mutant->value));
             }
         }
-        op = self->op(loc, original->kind);
-        *op = *original;
+        op = self->copy(original);
         if (mutant && (mutant->action == MUTATE_SWAP || mutant->action == MUTATE_LOGICAL)) {
-            op->edges[0] = original->edges[1];
-            op->edges[1] = original->edges[0];
+            types::Edge saved = op->payload.edges[0];
+            op->payload.edges[0] = op->payload.edges[1];
+            op->payload.edges[1] = saved;
             if (mutant->action == MUTATE_LOGICAL) {
-                types::Edge *shortcut = &op->edges[mutant->operand];
+                types::Edge *shortcut = &op->payload.edges[mutant->operand];
                 abi::strcpy(shortcut->label, mutant->opcode);
-                shortcut->argc = 1;
+                abi::ir_resize_edge(&self->fn->operand_pool, shortcut, 1);
                 shortcut->args[0] = literal(loc, mutant->value);
             }
         } else if (mutant && mutant->action == MUTATE_EDGE_VALUE) {
-            op->edges[0].args[0] = literal(loc, mutant->value);
+            op->payload.edges[0].args[0] = literal(loc, mutant->value);
         } else if (mutant && mutant->action == MUTATE_JUMP) {
-            abi::strcpy(op->edges[0].label, mutant->opcode);
+            abi::strcpy(op->payload.edges[0].label, mutant->opcode);
         } else if (mutant && mutant->action == MUTATE_OPERAND) {
-            op->args[mutant->operand] = literal(loc, mutant->value);
+            *abi::ir_argument_ref(op, mutant->operand) = literal(loc, mutant->value);
             /* A literal branch condition is an integer; a pointer literal could only be null. */
             if (op->kind == types::CBR)
                 op->type = types::I32;
@@ -1339,7 +1352,7 @@ impl Path {
             self->merge_result(loc, join, self->compare(loc, types::I32, "eq", value, literal(loc, 0)));
             return;
         } else if (mutant && (mutant->action == MUTATE_ADJUST || mutant->action == MUTATE_INVERT)) {
-            op->args[mutant->operand] = changed;
+            *abi::ir_argument_ref(op, mutant->operand) = changed;
         } else if (mutant) {
             abi::strcpy(op->name, mutant->opcode);
         }
@@ -1371,6 +1384,8 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
 
     function->op = nullptr;
     function->block = nullptr;
+    /* The original function and its operands remain owned by the batch snapshot. */
+    function->operand_pool = (types::OperandPool){0};
     function->def = abi::host_resize(nullptr, old.definitions * sizeof *old.def);
     function->def_capacity = old.definitions;
     abi::memcpy(function->def, old.def, old.definitions * sizeof *old.def);
@@ -1390,7 +1405,7 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
                     function->def[definition].block = (int)path.block;
                     function->def[definition].order = (int)function->operations;
                 }
-                *path.op(op->loc, op->kind) = *op;
+                path.copy(op);
                 continue;
             }
             /* Operations that fall through, with or without a result, continue in a join block. */
@@ -1487,8 +1502,7 @@ static void declare_runtime(types::Module *module, source::Location loc, unsigne
     types::Global *active;
     if (module->count == types::MAX_FUNCS || module->global_count + MUTATION_RUNTIME_GLOBALS > types::MAX_GLOBALS)
         abi::fail(loc, "no space for mutation runtime declarations", nullptr);
-    hit = &module->functions[module->count++];
-    hit->loc = loc;
+    hit = abi::ir_append_function(module, loc);
     hit->declared = 1;
     hit->argc = 1;
     hit->result = types::VOID;
@@ -1561,12 +1575,12 @@ static void plan_batches(const types::Module *module, const types::Target *targe
         batch->first = first;
         while (end < suite->mutant_count && (!suite->batch_size || end - first < suite->batch_size)) {
             const types::Mutant *item = &suite->mutants[end];
-            MutationBudget cost = added_cost(&module->functions[item->function], item, site != item->site);
+            MutationBudget cost = added_cost(module->functions[item->function], item, site != item->site);
             if (function != item->function) {
                 function = item->function;
                 used = (MutationBudget){0};
             }
-            if (!fits_mutant(&module->functions[function], used, cost))
+            if (!fits_mutant(module->functions[function], used, cost))
                 break;
             if (item->group == types::MUT_STRING) {
                 unsigned kind = item->operand, size = replacement_size(item);
@@ -1623,7 +1637,7 @@ extern "C" void ir_mutate(types::Module *module, const types::Target *target, vo
         unsigned function = suite->mutants[first].function, end = first + 1;
         while (end < input->end && suite->mutants[end].function == function)
             ++end;
-        rewrite_function(&module->functions[function], suite, first, end);
+        rewrite_function(module->functions[function], suite, first, end);
         first = end;
     }
 }

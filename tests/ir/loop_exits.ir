@@ -1,0 +1,43 @@
+ir 1
+target aarch64-macos-lp64
+
+func @walk(%enter: i32, %outer_limit: i64, %inner_limit: i64, %value: i64) -> i64 {
+entry:
+  cbr i32 %enter, outer(0, 2), done(%value, 1)
+outer(%round: i64, %base: i64):
+  %more = cmp lt.u i64 %round, %outer_limit
+  cbr i32 %more, inner(0), done(%base, %round)
+inner(%index: i64):
+  %repeat = cmp lt.u i64 %index, %inner_limit
+  cbr i32 %repeat, body, done(%round, %index)
+body:
+  %advanced = add.wrap.i64 %index, 1
+  %last = cmp eq i64 %index, 1
+  %next_round = add.wrap.i64 %round, 1
+  %new_base = add.wrap.i64 %base, 3
+  cbr i32 %last, outer(%next_round, %new_base), inner(%advanced)
+done(%x: i64, %y: i64):
+  %scaled = mul.wrap.i64 %x, 10
+  %result = add.wrap.i64 %scaled, %y
+  ret %result
+}
+
+func @main() -> i32 {
+entry:
+  %bypass = call i64 @walk(0, 2, 3, 7)
+  %empty = call i64 @walk(1, 0, 3, 7)
+  %early = call i64 @walk(1, 4, 1, 7)
+  %full = call i64 @walk(1, 2, 3, 7)
+  %bypass_ok = cmp eq i64 %bypass, 71
+  %empty_ok = cmp eq i64 %empty, 20
+  %early_ok = cmp eq i64 %early, 1
+  %full_ok = cmp eq i64 %full, 82
+  %first = and.i32 %bypass_ok, %empty_ok
+  %second = and.i32 %early_ok, %full_ok
+  %ok = and.i32 %first, %second
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

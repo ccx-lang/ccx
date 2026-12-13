@@ -97,7 +97,9 @@ void classifies_null_pointer_constants(void)
 {
     source::Location loc = {"nullptr.ccx", 1, 1};
     Frontend *frontend = abi::host_resize(0, sizeof *frontend);
-    frontend->type_count = 0;
+    frontend->types = nullptr;
+    frontend->type_count = frontend->type_capacity = 0;
+    abi::memset(frontend->type_index, 0, sizeof frontend->type_index);
     CType int_type = scalar(frontend, C_INT);
     Expr zero = rvalue(int_type, integer(loc, 0));
     Expr literal = rvalue(scalar(frontend, C_NULLPTR), integer(loc, 0));
@@ -113,5 +115,110 @@ void classifies_null_pointer_constants(void)
     assert(!null_constant(frontend, rvalue(int_type, named_value(loc, "v0"))));
     zero.lvalue = LVALUE;
     assert(!null_constant(frontend, zero));
+    abi::host_resize(frontend->types, 0);
     abi::host_resize(frontend, 0);
+}
+
+#test[exit=1, stderr="type-limit.ccx:1:1: too many C types"]
+#mutate[intern_extent, return]
+void interns_types_with_collisions_and_at_capacity(void)
+{
+    Frontend *frontend = abi::host_resize(nullptr, sizeof *frontend);
+    types::Parser parser = {0};
+    parser.loc = (source::Location){"type-limit.ccx", 1, 1};
+    frontend->p = &parser;
+    frontend->types = nullptr;
+    frontend->type_count = frontend->type_capacity = 0;
+    abi::memset(frontend->type_index, 0, sizeof frontend->type_index);
+
+    CType element = scalar(frontend, C_INT);
+    /* These extents for element zero collide in the last bucket. */
+    CType first = intern_extent(frontend, C_ARRAY, element, 1529, 0);
+    CType second = intern_extent(frontend, C_ARRAY, element, 4268, 0);
+    assert(element == 0 && first == 1 && second == 2);
+    assert(intern_extent(frontend, C_ARRAY, element, 1529, QUAL_CONST) == 3);
+    assert(intern_extent(frontend, C_ARRAY, element, 1529, QUAL_VOLATILE) == 4);
+    CType other = scalar(frontend, C_UINT);
+    assert(intern_extent(frontend, C_ARRAY, other, 1529, 0) == 6);
+    assert(pointer(frontend, element) == 7);
+    for (unsigned n = 8; n < C_TYPES; ++n)
+        assert(intern_extent(frontend, C_ARRAY, element, n + 5000, 0) == n);
+
+    assert(intern_extent(frontend, C_ARRAY, element, 4268, 0) == second);
+    assert(intern_extent(frontend, C_ARRAY, element, 1529, 0) == first);
+    assert(scalar(frontend, C_INT) == element);
+    assert(intern_extent(frontend, C_ARRAY, element, C_TYPES + 4999, 0) == C_TYPES - 1);
+    assert(frontend->type_count == C_TYPES);
+    (void)intern_extent(frontend, C_ARRAY, element, C_TYPES + 5000, 0);
+}
+
+#test
+#mutate[define_numbered_value, comparison, return]
+void defines_numbered_values_after_rewind(void)
+{
+    source::Location loc = {"rewind.ccx", 7, 2};
+    types::Function f = {0};
+    char name[types::NAME_SIZE];
+    assert(define_numbered_value(&f, loc, name, types::I32, -1, -1) == 0);
+    assert(!abi::strcmp(name, "a0") && !abi::strcmp(f.def[0].name, "a0"));
+    assert(define_numbered_value(&f, loc, name, types::PTR, -1, -1) == 1);
+    assert(!abi::strcmp(name, "a1") && !abi::strcmp(f.def[1].name, "a1"));
+
+    assert(define_numbered_value(&f, loc, name, types::PTR, 0, 0) == 2);
+    assert(!abi::strcmp(name, "v2") && !abi::strcmp(f.def[2].name, "v2"));
+    f.def[2].narrow = types::ARG_I16U;
+    f.def[2].byval = (types::Byval){16, 8};
+
+    f.definitions = 2;
+    loc.line = 8;
+    assert(define_numbered_value(&f, loc, name, types::I64, 1, -1) == 2);
+    assert(!abi::strcmp(name, "v2") && abi::ir_value(&f, name) == 2);
+    assert(f.def[2].type == types::I64 && f.def[2].block == 1 && f.def[2].order == -1);
+    assert(f.def[2].loc.line == 8 && f.def[2].narrow == types::ARG_DEFAULT);
+    assert(!f.def[2].byval.size && !f.def[2].byval.alignment);
+
+    for (unsigned i = 3; i <= 10; ++i)
+        assert(define_numbered_value(&f, loc, name, types::I64, 1, (int)i) == i);
+    assert(!abi::strcmp(name, "v10") && abi::ir_value(&f, name) == 10);
+    assert(!abi::strcmp(f.def[2].name, "v2") && f.definitions == 11);
+    abi::ir_free_function(&f);
+}
+
+#test
+#mutate[discard_temporary_globals, comparison]
+void finds_appended_symbols_after_reusing_a_global_slot(void)
+{
+    types::Module *module = abi::host_resize(nullptr, sizeof *module);
+    Frontend *c = abi::host_resize(nullptr, sizeof *c);
+    abi::memset(module, 0, sizeof *module);
+    abi::memset(c, 0, sizeof *c);
+    c->module = module;
+    c->symbols.module = module;
+
+    assert(find_function(c, "function") == -1 && find_global(c, "persistent") == -1);
+    abi::strcpy(abi::ir_append_function(module, (source::Location){0})->name, "function");
+    abi::strcpy(module->globals[module->global_count++].name, "persistent");
+    abi::strcpy(module->globals[module->global_count++].name, "temporary");
+    assert(find_global(c, "temporary") == 1 && find_function(c, "function") == 0);
+
+    types::IRSymbol *entries = c->symbols.entries;
+    discard_temporary_globals(c, 2);
+    assert(c->symbols.entries == entries);
+    discard_temporary_globals(c, 1);
+    assert(!c->symbols.entries && module->global_count == 1);
+    abi::strcpy(module->globals[module->global_count++].name, "replacement");
+    assert(find_global(c, "replacement") == 1 && find_global(c, "temporary") == -1);
+    assert(find_global(c, "persistent") == 0 && find_function(c, "function") == 0);
+
+    entries = c->symbols.entries;
+    abi::strcpy(abi::ir_append_function(module, (source::Location){0})->name, "later");
+    assert(find_function(c, "later") == 1 && c->symbols.entries == entries);
+    abi::strcpy(module->globals[module->global_count++].name, "last");
+    assert(find_global(c, "last") == 2 && find_global(c, "replacement") == 1);
+    assert(find_function(c, "later") == 1 && find_function(c, "function") == 0);
+
+    abi::host_resize(c->symbols.entries, 0);
+    abi::host_resize(c, 0);
+    abi::ir_free_module(module);
+    abi::host_resize(module, 0);
 }

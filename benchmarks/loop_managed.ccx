@@ -1,0 +1,41 @@
+module benchmarks.loop_managed;
+
+typedef unsigned long long U64;
+
+struct Sample {
+    U64 checksum, nanoseconds;
+};
+
+extern "C" U64 benchmark_now(void);
+
+extern "C" int benchmark_managed(U64 count, struct Sample *samples)
+{
+    heap U64 data[count];
+    if (count && !data)
+        return 0;
+    for (U64 i = 0; i < count; ++i)
+        data[i] = i;
+    span U64 view = data;
+
+    U64 sum = 0;
+    U64 start = benchmark_now();
+    for (U64 i = 0; i < count; ++i)
+        sum += data[i];
+    U64 end = benchmark_now();
+    samples[0] = (struct Sample){sum, end - start};
+
+    sum = 0;
+    start = benchmark_now();
+    for (U64 i = 0; i < count; ++i)
+        sum += view[i];
+    end = benchmark_now();
+    samples[1] = (struct Sample){sum, end - start};
+
+    sum = 0;
+    start = benchmark_now();
+    foreach (item in data)
+        sum += item;
+    end = benchmark_now();
+    samples[2] = (struct Sample){sum, end - start};
+    return 1;
+}

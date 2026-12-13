@@ -1,0 +1,64 @@
+ir 1
+target aarch64-macos-lp64
+
+func @loop(%start: i64, %limit: i64, %choose_entry: i32, %choose_latch: i32) -> i64 {
+entry:
+  cbr i32 %choose_entry, left, right
+left:
+  %left_start = add.wrap.i64 %start, 1
+  br head(0, %left_start)
+right:
+  %right_start = add.wrap.i64 %start, 2
+  br head(0, %right_start)
+head(%index: i64, %sum: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, body, done
+body:
+  cbr i32 %choose_latch, first_latch, second_latch
+first_latch:
+  %first_index = add.wrap.i64 %index, 1
+  %first_sum = add.wrap.i64 %sum, 4
+  br head(%first_index, %first_sum)
+second_latch:
+  %second_index = add.wrap.i64 %index, 1
+  %second_sum = add.wrap.i64 %sum, 6
+  br head(%second_index, %second_sum)
+done:
+  ret %sum
+}
+
+func @entry_loop(%state: ptr, %limit: i32) -> i32 {
+entry:
+  %value = load i32 %state
+  %next = add.wrap.i32 %value, 1
+  store i32 %state, %next
+  %more = cmp lt.u i32 %next, %limit
+  cbr i32 %more, entry, done
+done:
+  ret %next
+}
+
+func @main() -> i32 {
+entry:
+  %state = alloc 4, 4
+  store i32 %state, 0
+  %count = call i32 @entry_loop(%state, 3)
+  %stored = load i32 %state
+  %empty = call i64 @loop(3, 0, 0, 0)
+  %left = call i64 @loop(0, 3, 1, 1)
+  %right = call i64 @loop(6, 5, 0, 0)
+  %empty_ok = cmp eq i64 %empty, 5
+  %left_ok = cmp eq i64 %left, 13
+  %right_ok = cmp eq i64 %right, 38
+  %count_ok = cmp eq i32 %count, 3
+  %stored_ok = cmp eq i32 %stored, 3
+  %first = and.i32 %empty_ok, %left_ok
+  %second = and.i32 %right_ok, %count_ok
+  %third = and.i32 %second, %stored_ok
+  %ok = and.i32 %first, %third
+  cbr i32 %ok, success, failure
+success:
+  ret 42
+failure:
+  ret 1
+}

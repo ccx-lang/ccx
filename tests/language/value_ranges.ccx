@@ -1,0 +1,20 @@
+module tests.value_ranges;
+
+static int classify(int input, int negative, volatile int *calls)
+{
+    ++*calls;
+    unsigned long masked = (unsigned)input & 255U;
+    long signed_wide = input;
+    unsigned long unsigned_wide = (unsigned)input;
+    if (masked >= 256UL || signed_wide < -2147483648L || unsigned_wide >= 4294967296UL)
+        return 0;
+    return ((unsigned)(signed char)input < 256U) != negative ? 20 : 0;
+}
+
+int main(void)
+{
+    volatile int calls = 0;
+    int a = classify(127, 0, &calls);
+    int b = classify(-1, 1, &calls);
+    return a + b + calls;
+}

@@ -261,18 +261,26 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
     ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
 [ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
 
-# Growth and the output limit have their existing survivors. The object copy
-# mutant underallocates the text buffer but survives with these allocator sizes.
+# The allocation size edits can survive with these allocator sizes. The
+# stack-forwarding bound edit has the same result for resolved operands.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
-expect_rows '^Baseline: 30 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 98% \(173 killed, 3 survived, 0 uncovered, 0 errors\)$' \
+expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 97% \(237 killed, 7 survived, 0 uncovered, 0 errors\)$' \
+    'ccx\.wasm::comparison add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::emits_only_supported_integer_comparisons' \
+    'ccx\.wasm::find_stack_values ne -> eq by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
+    'ccx\.wasm::declare_locals lt\.u -> lt-or-equal by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
+    'ccx\.wasm::operation add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::dispatches_one_block_with_a_backedge' \
     'ccx\.wasm::frame_size .* by ccx\.wasm::lays_out_a_frame_that_fits_exactly' \
     'ccx\.wasm::same_function_type .* by ccx\.wasm::checks_each_part_of_a_linked_function_type' \
     'ccx\.wasm::resolve_exports .* by ccx\.wasm::resolves_public_and_private_exports_without_touching_extra_slots'
 expected=$(sort <<'ROWS'
 ccx.module.ccx.wasm.WasmBytes::append mul.wrap.i64 -> add.wrap.i64
 ccx.module.ccx.wasm.WasmBytes::append sub.wrap.i64 -> add.wrap.i64
+ccx.wasm::find_stack_values lt.u -> lt-or-equal
 ccx.wasm::merge_object add.wrap.i64 -> sub.wrap.i64
+wasm_image add.wrap.i32 -> sub.wrap.i32
+wasm_image mul.wrap.i64 -> add.wrap.i64
+wasm_image mul.wrap.i64 -> add.wrap.i64
 ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "WebAssembly lowering survivors"
@@ -288,8 +296,10 @@ esac
 # Require coverage of every candidate and pin the observed non-layout survivors separately
 # from the eight reviewed equivalent PE layout mutations.
 result=$(run_tests tests/native/windows.build --mutate --min-mutation-score=81) || fail "Windows object and image mutants"
-expect_rows '^Baseline: 29 passed, 0 failed, 0 errors$' \
+expect_rows '^Baseline: 31 passed, 0 failed, 0 errors$' \
     '^Mutation score: [0-9]+% \([0-9]+ killed, [0-9]+ survived, 0 uncovered, 0 errors\)$' \
+    'coff_object lt\.u 8 -> lt\.u 9 by tests\.windows::writes_coff_function_names_at_the_inline_limit' \
+    'coff_object lt\.u 8 -> lt\.u 9 by tests\.windows::writes_data_only_coff_symbols_and_relocations' \
     '^KILLED [0-9]+ .* code_byval_indirect and\.i32 -> or\.i32 by tests\.windows::passes_only_scalar_sized_win64_aggregates_directly' \
     '^KILLED [0-9]+ .* ccx\.coff::section_header lt\.u -> lt-or-equal by tests\.windows::links_through_relocation_count_boundary' \
     '^KILLED [0-9]+ .* ccx\.pe::plan_parts lt\.s -> swap operands by tests\.windows::orders_grouped_sections_with_default_alignment' \
@@ -329,25 +339,35 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 [ "$actual" = "$(sed '/^#/d' "$windows_allocator_mutants")" ] || fail "Windows allocator-dependent mutations differ"
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
+# Targets may partition these mutants differently as their emitted sizes differ.
+expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation binaries: 5"*"Mutation score: 95% (421 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (542 killed, 26 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
+ccx.target::aarch64_darwin_optimizations ret -> ret 1
 ccx.target::encode_step lt.u -> lt-or-equal
 ccx.target::encode_step shr.u.i64 -> shr.s.i64
+ccx.target::import_rules add.wrap.i32 -> sub.wrap.i32
 ccx.target::import_rules add.wrap.i64 -> sub.wrap.i64
+ccx.target::import_rules lt.u -> lt-or-equal
 ccx.target::instruction_id lt.u -> lt-or-equal
+ccx.target::parse_instruction div.u.i64 -> mul.wrap.i64
+ccx.target::parse_instruction lt.u -> lt-or-equal
+ccx.target::parse_instruction lt.u -> lt-or-equal
+ccx.target::parse_instruction lt.u -> lt-or-equal
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
+ccx.target::parse_rule lt.u -> lt-or-equal
+ccx.target::parse_stack_adjustment shl.i64 -> shr.u.i64
 ccx.target::read_elf_relocations add.wrap.i64 -> sub.wrap.i64
 ccx.target::read_elf_relocations lt.u -> lt-or-equal
 ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::step_fits lt.u -> lt-or-equal
 ccx.target::validate_rules logical not -> drop logical not
-ccx.target::validate_rules lt.u -> lt-or-equal
 ccx.target::validate_rules lt.u -> lt-or-equal
 put_le shr.u.i64 -> shr.s.i64
 target_fits lt.u -> lt-or-equal
@@ -357,6 +377,8 @@ ROWS
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
+    ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
+    ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
 # The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
 reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'
@@ -416,14 +438,12 @@ expect_run 0 tests/native/support/strings.build --mutate --min-mutation-score=98
 expect_text "Mutation score: 98% (82 killed, 1 survived, 0 uncovered, 0 errors)"
 expect_rows '^SURVIVED [0-9]+ runtime/bytes\.ccx:[0-9:]+ ccx_runtime_memmove lt\.u -> lt-or-equal$'
 
-# normal_path is private, so its tests select all of src/build.ccx; the rest of the module stays
-# uncovered. Every mutant of the three functions under test is reached, and only the equivalent
-# ones listed in tests/native/support/paths.ccx survive.
-expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=4
-expect_text "PASS tests.paths::rejects_coverage_for_other_systems"
-expect_text "PASS tests.paths::starts_coverage_for_macos_mach_o"
-rows=$(mutation_rows "$result" | grep -E ' (ccx\.build::normal_path|path_alias|coverage_begin) ' || true)
-[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 91 ] || fail "path mutants killed"
+# The private test source selects the three functions under test.
+expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=94
+expect_text "PASS ccx.build::rejects_coverage_for_other_systems"
+expect_text "PASS ccx.build::starts_coverage_for_macos_mach_o"
+expect_text "Mutation score: 94% (91 killed, 5 survived, 0 uncovered, 0 errors)"
+rows=$(mutation_rows "$result")
 survivors=$(printf '%s\n' "$rows" | grep -v '^KILLED ' | sed -E 's/^[A-Z]+ [0-9]+ [^ ]+ //')
 [ "$survivors" = "ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 3
 ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 1
@@ -431,12 +451,14 @@ ccx.build::normal_path lt.u -> lt-or-equal
 ccx.build::normal_path logical not -> drop logical not
 ccx.build::normal_path add.wrap.i64 1 -> add.wrap.i64 0" ] || fail "path mutants that survive"
 
-# Single-module builds, import resolution, the generated runtimes and the Wasm output check, whose
-# section placement, link names and source locations an end-to-end run shows only through its
-# output. Every mutant is killed.
+# Checks for builds, imports, SSA naming, generated runtimes and Wasm output include details
+# such as section placement, link names and source locations. Every mutant is killed.
 result=$(run_tests tests/native/support/driver.build --mutate --min-mutation-score=100) || fail "driver mutants"
-expect_rows '^Baseline: 31 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 100% \(122 killed, 0 survived, 0 uncovered, 0 errors\)$' \
+expect_rows '^Baseline: 34 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 100% \(131 killed, 0 survived, 0 uncovered, 0 errors\)$' \
+    '^KILLED .* ccx\.c::define_numbered_value lt\.s -> lt-or-equal by ccx\.c::defines_numbered_values_after_rewind' \
+    '^KILLED .* ccx\.c::discard_temporary_globals lt\.u -> lt-or-equal by ccx\.c::finds_appended_symbols_after_reusing_a_global_slot' \
+    '^KILLED .* ccx\.c::intern_extent ret -> ret 0 by ccx\.c::interns_types_with_collisions_and_at_capacity' \
     '^KILLED .* ccx\.c::null_constant and\.i32 -> or\.i32 by ccx\.c::classifies_null_pointer_constants' \
     '^KILLED .* ccx\.c::zero_store_width lt\.u 1 -> lt\.u 0 by ccx\.c::picks_aligned_zero_stores'
 

@@ -1,0 +1,40 @@
+module tests.loop_exits;
+
+static int visits;
+
+static int walk(int enter, int outer_limit, int inner_limit, int value)
+{
+    int x = 2;
+    int y;
+    visits = 0;
+    if (!enter) {
+        x = value;
+        y = 1;
+        goto done;
+    }
+    for (int round = 0; ; ++round) {
+        if (round == outer_limit) {
+            y = round;
+            goto done;
+        }
+        for (int index = 0; index < 2; ++index) {
+            if (index == inner_limit) {
+                x = round;
+                y = index;
+                goto done;
+            }
+            ++visits;
+        }
+        x += 3;
+    }
+done:
+    return x * 10 + y;
+}
+
+int main(void)
+{
+    return walk(0, 2, 3, 7) == 71 && visits == 0 &&
+           walk(1, 0, 3, 7) == 20 && visits == 0 &&
+           walk(1, 4, 1, 7) == 1 && visits == 1 &&
+           walk(1, 2, 3, 7) == 82 && visits == 4 ? 42 : 1;
+}

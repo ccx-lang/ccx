@@ -1,0 +1,23 @@
+module tests.loop_invariants;
+
+typedef unsigned long long U64;
+
+static U64 reduce(const volatile U64 *data, U64 a, U64 b, U64 count, int use)
+{
+    U64 sum = 0;
+    for (U64 index = 0; index < count; ++index) {
+        if (index == 3)
+            break;
+        if (use)
+            sum += (a * b + 7) + *data + index;
+    }
+    return sum;
+}
+
+int main(void)
+{
+    U64 data = 9;
+    return reduce(nullptr, 5, 9, 0, 1) == 0 &&
+           reduce(nullptr, 5, 9, 9, 0) == 0 &&
+           reduce(&data, 5, 9, 9, 1) == 186 ? 42 : 1;
+}
