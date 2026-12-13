@@ -1036,6 +1036,118 @@ void preserves_wide_call_and_branch_operands_in_compact_storage(void)
     abi::ir_free_module(&module);
 }
 
+static void check_managed_operands(types::Function *f, unsigned index, types::Kind kind,
+                                   const char *spelling, const char *symbol, types::Type result,
+                                   unsigned count)
+{
+    types::Operation *op = &f->op[index];
+    types::OperationInputs inputs;
+    assert(op->kind == kind && op->type == result);
+    assert(!abi::strcmp(abi::ir_managed_spelling(kind), spelling));
+    assert(!abi::strcmp(op->name, symbol) && op->argc == count);
+    abi::ir_operation_inputs(&inputs, f, op);
+    assert(inputs.count == count);
+    for (unsigned a = 0; a < count; ++a)
+        assert(inputs.values[a] == abi::ir_argument(op, a));
+}
+
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void lowers_validated_managed_operations_to_the_runtime_abi(void)
+{
+    check_module(
+        "extern @__ccx_heap_at(%handle: i64, %index: i64) -> ptr;\n"
+        "extern @__ccx_heap_release(%slot: ptr) -> void;\n"
+        "extern @__ccx_heap_length(%handle: i64) -> i64;\n"
+        "extern @__ccx_heap_allocate(%count: i64, %stride: i64) -> i64;\n"
+        "extern @__ccx_heap_allocate_fields(%count: i64, %stride: i32, %fields: ptr, %n: i32) -> i64;\n"
+        "func @read(%fields: ptr) -> i64 {\nentry:\n"
+        "  %slot = alloc 8, 8\n  %first = heap.allocate 17, 24\n  store i64 %slot, %first, align 8\n"
+        "  %handle = heap.load %slot, align 8\n  %item = heap.at %handle, 6\n"
+        "  %length = heap.length %handle\n  heap.release %slot\n  ret %length\n}\n"
+        "func @allocate(%fields: ptr) -> i64 {\nentry:\n"
+        "  %handle = heap.allocate.fields 11, 32, %fields, 3\n"
+        "  %length = call i64 @__ccx_heap_length(%handle)\n  ret %length\n}\n");
+    types::Function *read = function("read");
+    types::Function *allocate = function("allocate");
+    types::Operation *load = &read->op[3];
+    types::Operation *fields = &allocate->op[0];
+    types::OperationInputs inputs;
+    check_managed_operands(read, 1, types::HEAP_ALLOC, "heap.allocate", "__ccx_heap_allocate", types::I64, 2);
+    check_managed_operands(read, 4, types::HEAP_AT, "heap.at", "__ccx_heap_at", types::PTR, 2);
+    check_managed_operands(read, 5, types::HEAP_LENGTH, "heap.length", "__ccx_heap_length", types::I64, 1);
+    check_managed_operands(read, 6, types::HEAP_RELEASE, "heap.release", "__ccx_heap_release", types::VOID, 1);
+    check_managed_operands(allocate, 0, types::HEAP_ALLOC_FIELDS, "heap.allocate.fields",
+                           "__ccx_heap_allocate_fields", types::I64, 4);
+    assert(!abi::ir_managed_spelling(types::HEAP_LOAD) && !abi::ir_managed_spelling(types::CALL));
+    assert(!abi::ir_managed_spelling((types::Kind)(types::HEAP_ALLOC_FIELDS + 1)));
+    assert(load->kind == types::HEAP_LOAD && load->type == types::I64 && load->alignment == 8);
+    abi::ir_operation_inputs(&inputs, read, load);
+    assert(inputs.count == 1 && !abi::strcmp(inputs.values[0]->name, "slot"));
+    assert(read->op[1].args[0].data.integer == 17 && read->op[1].args[1].data.integer == 24);
+    assert(!abi::strcmp(read->op[4].args[0].name, "handle") && read->op[4].args[1].data.integer == 6);
+    assert(!abi::strcmp(read->op[5].args[0].name, "handle") && !abi::strcmp(read->op[6].args[0].name, "slot"));
+    assert(allocate->op[1].kind == types::CALL);
+
+    abi::ir_lower_managed(&module);
+    abi::ir_validate(&module);
+    assert(read->op[0].kind == types::ALLOC && read->op[1].kind == types::CALL && read->op[2].kind == types::STORE);
+    assert(load->kind == types::LOAD && load->type == types::I64 && load->alignment == 8);
+    assert(read->op[4].kind == types::CALL && read->op[5].kind == types::CALL && read->op[6].kind == types::CALL);
+    assert(read->op[7].kind == types::RET && allocate->op[2].kind == types::RET);
+    assert(fields->kind == types::CALL && allocate->op[1].kind == types::CALL);
+    assert(!abi::strcmp(fields->name, "__ccx_heap_allocate_fields") && fields->argc == 4);
+    assert(abi::ir_argument(fields, 0)->data.integer == 11 && abi::ir_argument(fields, 1)->data.integer == 32);
+    assert(!abi::strcmp(abi::ir_argument(fields, 2)->name, "fields") && abi::ir_argument(fields, 3)->data.integer == 3);
+    abi::ir_free_module(&module);
+}
+
+static void validate_managed_load(const char *slot_and_load)
+{
+    abi::strcpy(text, header);
+    abi::strcat(text, "func @read(%pointer: ptr) -> i64 {\nentry:\n");
+    abi::strcat(text, slot_and_load);
+    abi::strcat(text, "  ret %handle\n}\n");
+    validate(text);
+}
+
+#test[exit=1, stderr="heap.load requires an aligned eight-byte frame slot"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_heap_load_from_pointer_parameter(void)
+{
+    validate_managed_load("  %handle = heap.load %pointer, align 8\n");
+}
+
+#test[exit=1, stderr="heap.load requires an aligned eight-byte frame slot"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_heap_load_from_short_slot(void)
+{
+    validate_managed_load("  %slot = alloc 4, 8\n  %handle = heap.load %slot, align 8\n");
+}
+
+#test[exit=1, stderr="heap.load requires an aligned eight-byte frame slot"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_heap_load_with_excessive_alignment(void)
+{
+    validate_managed_load("  %slot = alloc 8, 4\n  %handle = heap.load %slot, align 8\n");
+}
+
+#test[exit=1, stderr="invalid managed runtime signature: __ccx_heap_at"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_narrowed_index_in_managed_runtime_signature(void)
+{
+    check_module("extern @__ccx_heap_at(%handle: i64, %index: i32) -> ptr;\n"
+                 "func @find(%handle: i64) -> ptr {\nentry:\n  %item = heap.at %handle, 7\n  ret %item\n}\n");
+}
+
+#test[exit=1, stderr="invalid managed runtime signature: __ccx_heap_release"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_byval_argument_in_managed_runtime_signature(void)
+{
+    check_module("extern @__ccx_heap_release(%slot: byval(8, 8)) -> void;\n"
+                 "func @drop(%slot: ptr) -> void {\nentry:\n  heap.release %slot\n  ret\n}\n");
+}
+
 /* Long lists: one entry past the limit of 32. */
 static void long_list(const char *before, const char *item, const char *after)
 {

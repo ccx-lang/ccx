@@ -193,7 +193,7 @@ int      meta_locate(MetaIndex *, AnchorId, unsigned *block, unsigned *op);     
 
 ### 1.7 文本 IR 语法
 
-语法是通用的，新增种类不需要改解析器。下例中的 `heap.at` 是拟新增的指令，语法也只是示意：
+语法是通用的，新增种类不需要改解析器。下例用 `heap.at` 示意计划中的 `loop` 节点和挂载：
 
 ```
 !1 = distinct src.construct {kind: "function", loc: "bench.ccx":38:1}
@@ -201,7 +201,7 @@ int      meta_locate(MetaIndex *, AnchorId, unsigned *block, unsigned *op);     
 !3 = distinct src.construct {kind: "heap.subscript", loc: "bench.ccx":42:13, parent: !2}
 !4 = distinct loop {source: !2, trip.max: 1024, unrolled: 4}
 
-func @sum(%h: ptr, %n: i64) -> i64 !origin(!1) {
+func @sum(%h: i64, %n: i64) -> i64 !origin(!1) {
 entry:
   br head(0, 0)
 head(%i: i64, %s: i64) !loop(!4):
@@ -371,6 +371,8 @@ body:
 `src.operation` 记录操作的 `kind`、`loc`、`unsigned` 和可缺省的 `target`、`fallthrough`、`condition`。前两个控制引用指向块，后一个指向指令。`parent` 指向 `src.construct` 构造树。源码路径存为池内字符串编号。前端完成函数降低后才给实体分配锚点并转换引用，类型探测回滚时丢弃暂存的出处。实体移动沿用原锚点，引用目标退役时对应字段变为 `none`。
 
 S2 通过源码 IR 的显式出处输出和 `-O0` 变异使用该结构。S6 在启用 `-O1` 变异前验证优化后的目标块和贯穿块引用，并处理复制体及退役引用。
+
+S3 把分配、句柄读取、下标、长度和释放保留为核心 IR 操作，选指及宿主 C 输出前再降低为普通访存或运行时调用。外提只复用在循环中保持稳定的所有者。栈槽的非空赋值都来自步长一致的受管分配时，外提使用已证实的常量步长，其余情况从运行时取得实际步长。每次访问检查无符号下标。循环中有可能改变句柄状态的调用时，只有来源能追溯到分配的句柄才可外提，每个访问点也检查快照的句柄代次。外提生成的比较以 `heap.length` 为长度来源，普通循环版本化由此识别已展开的受管检查。合成锚点记录来历，剥离 meta 后仍可按同样规则优化。[受管 IR](DESIGN.md#文本-ir)
 
 P0-3 已由 `7666e29` 窄修复，S3 在 P7 的受管循环之前从结构上取代它。S7 随 P5 的 MIR 实施。
 

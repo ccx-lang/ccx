@@ -89,6 +89,17 @@ static int rebound(U64 count)
     return sum;
 }
 
+static int returned_owner_after_call(U64 count)
+{
+    heap int data = make_owner(42);
+    int sum = 0;
+    for (U64 i = 0; i < count; ++i) {
+        grow_table(1);
+        sum += data[0];
+    }
+    return sum;
+}
+
 static int later_preheader(U64 count)
 {
     heap int data = make_owner(42);
@@ -132,6 +143,7 @@ export int main(int argc, char **argv)
     if (argc > 1)
         return trap_at_access(2 - argc);
     if (stable_after_call(2) != 43 || rebound(2) != 62 || later_preheader(1) != 42 ||
+        returned_owner_after_call(2) != 84 ||
         maybe_access(0, 0, 1) != 0 || maybe_access(0, 3, 0) != 3 || maybe_access(2, 2, 1) != 2)
         return 1;
     reject_payload = 1;

@@ -209,6 +209,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         module.layout = abi::target_layout(&target);
     }
     abi::ir_prepare_source(&module, &target, command->optimization, module_input ? &owners : nullptr);
+    if (!emit_ir)
+        abi::ir_lower_managed(&module);
 
     if (exe && !bare && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))

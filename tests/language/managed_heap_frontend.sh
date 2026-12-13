@@ -179,7 +179,7 @@ EOF
 sed -n '/@ccx.module.tests.foreach_ir.sum_current(/,/^}/p' "$tmp/foreach-ir.ir" > "$tmp/foreach-current.ir"
 grep -Fq 'call i64 @__ccx_heap_length' "$tmp/foreach-current.ir"
 test "$(grep -Fc 'call ptr @__ccx_heap_data' "$tmp/foreach-current.ir")" -eq 1
-if grep -Fq 'call ptr @__ccx_heap_at' "$tmp/foreach-current.ir"; then
+if grep -Fq ' = heap.at ' "$tmp/foreach-current.ir"; then
     printf 'current foreach element must reuse its checked address\n' >&2
     exit 1
 fi

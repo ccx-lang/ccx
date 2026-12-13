@@ -70,10 +70,11 @@ static void check_tables(const types::Function *f)
         assert(b ? block->first == f->block[b - 1].end : block->first == 0);
         for (i = block->first; i < block->end; ++i) {
             const types::Operation *op = &f->op[i];
-            int value = op->kind == types::BINARY || op->kind == types::ALLOC || op->kind == types::PTRADD ||
-                        op->kind == types::PTRDIFF || op->kind == types::LOAD || op->kind == types::COMPARE ||
-                        op->kind == types::CAST || op->kind == types::ADDRESS ||
-                        ((op->kind == types::CALL || op->kind == types::ICALL) && op->type != types::VOID &&
+            types::Kind kind = abi::ir_machine_kind(op->kind);
+            int value = kind == types::BINARY || kind == types::ALLOC || kind == types::PTRADD ||
+                        kind == types::PTRDIFF || kind == types::LOAD || kind == types::COMPARE ||
+                        kind == types::CAST || kind == types::ADDRESS ||
+                        ((kind == types::CALL || kind == types::ICALL) && op->type != types::VOID &&
                          !op->return_layout.size);
             if (value) {
                 assert(op->result == defined);
@@ -170,28 +171,17 @@ static types::Function *heap_loop(const char *initialize, const char *before_loo
     abi::strcat(text, "  br prepare\n"
                      "head(%i: i64):\n  %more = cmp lt.u i64 %i, %n\n  cbr i32 %more, read, exit\nread:\n");
     abi::strcat(text, load_handle);
-    abi::strcat(text, "  %position = call ptr @__ccx_heap_at(%h, %index)\n"
+    abi::strcat(text, "  %position = heap.at %h, %index\n"
                      "  store i32 %position, 42, align 4\n"
-                     "  %second = call ptr @__ccx_heap_at(%h, %i)\n"
+                     "  %second = heap.at %h, %i\n"
                      "  store i32 %second, 43, align 4\n");
     abi::strcat(text, in_loop);
     abi::strcat(text, "  %next = add.wrap.i64 %i, 1\n  br head(%next)\n"
-                     "exit:\n  call void @__ccx_heap_release(%slot)\n  ret\nprepare:\n");
+                     "exit:\n  heap.release %slot\n  ret\nprepare:\n");
     abi::strcat(text, before_loop);
     abi::strcat(text, "  br head(0)\n}\n");
     parse(text);
     types::Function *f = function("access");
-    for (unsigned i = 0; i < f->operations; ++i) {
-        types::Operation *op = &f->op[i];
-        if (op->kind == types::LOAD && op->type == types::I64)
-            op->heap_origin = types::HEAP_ORIGIN_HANDLE;
-        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_release"))
-            op->heap_origin = types::HEAP_ORIGIN_RELEASE;
-        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_at")) {
-            op->size = 4;
-            op->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
-        }
-    }
     run_passes();
     return f;
 }
@@ -203,18 +193,21 @@ void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
     load_target();
     const types::Function *f = heap_loop("  store i64 %slot, 0, align 8\n",
                                          "  store i64 %slot, %handle, align 8\n", "",
-                                         "  %h = load i64 %slot, align 8\n", "");
+                                         "  %h = heap.load %slot, align 8\n", "");
     const types::Block *prepare = block(f, "entry");
     assert(abi::ir_block(f, "prepare") < 0 && block(f, "read") > prepare);
-    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 1);
-    assert(count(f, types::LOAD) == 1 && count(f, types::COMPARE) == 3);
+    assert(count(f, types::CALL) == 2 && count(f, types::UNREACHABLE) == 1);
+    assert(count(f, types::HEAP_LOAD) == 1 && count(f, types::HEAP_RELEASE) == 1 && count(f, types::COMPARE) == 3);
     const types::Operation *length = &f->op[prepare->first + 4];
     const types::Operation *payload = length + 1;
-    assert(length->kind == types::CALL && length->type == types::I64 && length->argc == 1);
+    const types::Operation *stride = payload + 1;
+    assert(length->kind == types::HEAP_LENGTH && length->type == types::I64 && length->argc == 1);
     assert(payload->kind == types::CALL && payload->type == types::PTR && payload->argc == 1);
+    assert(stride->kind == types::CALL && stride->type == types::I64 && stride->argc == 1);
     assert(!abi::strcmp(length->name, "__ccx_heap_length") && !abi::strcmp(payload->name, "__ccx_heap_data"));
+    assert(!abi::strcmp(stride->name, "__ccx_heap_stride"));
     const types::Operation *owner = defining(f, length->args[0].name);
-    assert(owner->kind == types::LOAD && owner->alignment == 8);
+    assert(owner->kind == types::HEAP_LOAD && owner->alignment == 8);
     named(&owner->args[0], "slot");
     named(&payload->args[0], length->args[0].name);
     const types::Operation *checked = last(f, "read");
@@ -230,12 +223,12 @@ void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
     const types::Operation *scale = defining(f, position->args[1].name);
     assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
     named(&scale->args[0], "index");
-    literal(&scale->args[1], 4);
+    named(&scale->args[1], f->def[stride->result].name);
 
     /* A declaration emitted by an earlier span query can be reused. */
-    f = heap_loop("  store i64 %slot, %handle, align 8\n", "", "", "  %h = load i64 %slot, align 8\n",
+    f = heap_loop("  store i64 %slot, %handle, align 8\n", "", "", "  %h = heap.load %slot, align 8\n",
                   "extern @__ccx_heap_length(%h: i64) -> i64;\n");
-    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 1);
+    assert(count(f, types::CALL) == 2 && count(f, types::UNREACHABLE) == 1);
     assert(function("__ccx_heap_length")->declared && function("__ccx_heap_data")->declared);
 }
 
@@ -244,20 +237,21 @@ void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
 void keeps_checks_for_heap_slots_that_cannot_be_snapshotted(void)
 {
     const char *initialize = "  store i64 %slot, %handle, align 8\n";
-    const char *load_handle = "  %h = load i64 %slot, align 8\n";
-    const char *changes[] = {"  call void @__ccx_heap_release(%slot)\n",
+    const char *load_handle = "  %h = heap.load %slot, align 8\n";
+    const char *changes[] = {"  heap.release %slot\n",
                              "  store i64 %slot, 0, align 8\n",
-                             "  call void @escape(%slot)\n"};
+                             "  call void @escape(%slot)\n",
+                             "  call void @observe()\n"};
     load_target();
     for (unsigned i = 0; i < sizeof changes / sizeof changes[0]; ++i) {
-        const types::Function *f = heap_loop(initialize, "", changes[i], load_handle, "");
-        assert(count(f, types::UNREACHABLE) == 0);
-        assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
+        const types::Function *f = heap_loop(initialize, "", changes[i], load_handle,
+                                             "extern @observe() -> void;\n");
+        assert(count(f, types::UNREACHABLE) == 0 && count(f, types::HEAP_AT) == 2);
     }
     const types::Function *f = heap_loop("", "", "", load_handle, "");
-    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 0);
+    assert(count(f, types::HEAP_AT) == 2 && count(f, types::UNREACHABLE) == 0);
     f = heap_loop(initialize, "", "", "  %h = load volatile i64 %slot, align 8\n", "");
-    assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 0);
+    assert(count(f, types::HEAP_AT) == 2 && count(f, types::UNREACHABLE) == 0);
     f = heap_loop(initialize, "  call void @escape(%slot)\n", "", load_handle, "");
     assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
     f = heap_loop(initialize, "  %alias = alloc 8, 8\n  store ptr %alias, %slot, align 8\n"
@@ -272,6 +266,71 @@ void keeps_checks_for_heap_slots_that_cannot_be_snapshotted(void)
         assert(!abi::strcmp(defining(f, "position")->name, "__ccx_heap_at"));
         assert(count(f, types::UNREACHABLE) == 0);
     }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void checks_each_access_to_a_known_heap_in_a_loop_with_calls(void)
+{
+    load_target();
+    const types::Function *f = heap_loop("  store i64 %slot, 0, align 8\n",
+        "  %owner = heap.allocate 12, 24\n  store i64 %slot, %owner, align 8\n",
+        "  call void @observe()\n", "  %h = heap.load %slot, align 8\n",
+        "extern @__ccx_heap_allocate(%count: i64, %stride: i64) -> i64;\nextern @observe() -> void;\n");
+    assert(count(f, types::HEAP_AT) == 0 && count(f, types::HEAP_LENGTH) == 1);
+    assert(abi::ir_function(&module, "__ccx_heap_alive") >= 0 && abi::ir_function(&module, "__ccx_heap_stride") < 0);
+    const types::Operation *position = defining(f, "position");
+    assert(position->kind == types::PTRADD);
+    const types::Operation *scale = defining(f, position->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64") && !scale->args[1].name[0] && scale->args[1].data.integer == 24);
+    named(&scale->args[0], "index");
+    const char *indices[] = {"index", "i"};
+    const types::Operation *branch = last(f, "read");
+    for (unsigned i = 0; i < sizeof indices / sizeof indices[0]; ++i) {
+        assert(branch->kind == types::CBR);
+        assert(last(f, branch->payload.edges[1].label)->kind == types::UNREACHABLE);
+        const types::Operation *guard = defining(f, branch->args[0].name);
+        assert(guard->kind == types::BINARY && !abi::strcmp(guard->name, "and.i32"));
+        const types::Operation *bounds = defining(f, guard->args[0].name);
+        assert(bounds->kind == types::COMPARE && !abi::strcmp(bounds->name, "lt.u"));
+        named(&bounds->args[0], indices[i]);
+        const types::Operation *length = defining(f, bounds->args[1].name);
+        assert(length->kind == types::HEAP_LENGTH);
+        const types::Operation *live = defining(f, guard->args[1].name);
+        assert(live->kind == types::CALL && !abi::strcmp(live->name, "__ccx_heap_alive") && live->argc == 1);
+        named(&live->args[0], length->args[0].name);
+        branch = last(f, branch->payload.edges[0].label);
+    }
+    assert(branch->kind == types::BR && branch->payload.edges[0].argc == 2);
+    const types::Operation *advance = defining(f, branch->payload.edges[0].args[1].name);
+    assert(advance->kind == types::PTRADD && !advance->args[1].name[0] && advance->args[1].data.integer == 24);
+    named(&advance->args[0], "second");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void queries_the_stride_when_heap_allocations_disagree(void)
+{
+    load_target();
+    const types::Function *f = heap_loop(
+        "  %fields = addr @fields\n"
+        "  %first = heap.allocate 12, 24\n  store i64 %slot, %first, align 8\n",
+        "  heap.release %slot\n  %second_owner = heap.allocate.fields 12, 32, %fields, 1\n"
+        "  store i64 %slot, %second_owner, align 8\n",
+        "  call void @observe()\n", "  %h = heap.load %slot, align 8\n",
+        "global @fields rodata 8, 4 = {32, 0, 0, 0, 255, 255, 255, 255};\n"
+        "extern @__ccx_heap_allocate(%count: i64, %stride: i64) -> i64;\n"
+        "extern @__ccx_heap_allocate_fields(%count: i64, %stride: i32, %fields: ptr, %clear: i32) -> i64;\n"
+        "extern @observe() -> void;\n");
+    assert(count(f, types::HEAP_AT) == 0 && count(f, types::HEAP_LENGTH) == 1);
+    assert(count(f, types::HEAP_ALLOC) == 1 && count(f, types::HEAP_ALLOC_FIELDS) == 1);
+    const types::Operation *position = defining(f, "position");
+    const types::Operation *scale = defining(f, position->args[1].name);
+    const types::Operation *stride = defining(f, scale->args[1].name);
+    assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
+    assert(stride->kind == types::CALL && !abi::strcmp(stride->name, "__ccx_heap_stride"));
+    const types::Operation *handle = defining(f, stride->args[0].name);
+    assert(handle->kind == types::HEAP_LOAD && !abi::strcmp(handle->args[0].name, "slot"));
 }
 
 static types::uint64_t profile_ticks;

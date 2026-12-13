@@ -363,6 +363,25 @@ void refreshes_incoming_edges_when_only_a_duplicate_branch_folds(void)
 }
 
 #test
+#mutate[allocation_stride, arithmetic, comparison, bitwise, return, unary]
+void recognizes_constant_heap_strides_only_within_the_supported_width(void)
+{
+    types::Operation allocation = {0};
+    allocation.kind = types::HEAP_ALLOC;
+    assert(!allocation_stride(nullptr) && !allocation_stride(&allocation));
+    allocation.args[1].data.integer = -1;
+    assert(!allocation_stride(&allocation));
+    allocation.args[1].data.integer = 4294967295LL;
+    assert(allocation_stride(&allocation) == 4294967295U);
+    ++allocation.args[1].data.integer;
+    assert(!allocation_stride(&allocation));
+    allocation.args[1].data.integer = 24;
+    assert(allocation_stride(&allocation) == 24);
+    abi::strcpy(allocation.args[1].name, "stride");
+    assert(!allocation_stride(&allocation));
+}
+
+#test
 #mutate[reserve_heap_loop, arithmetic, comparison, bitwise, return, unary]
 void reserves_heap_loop_rewrites_at_ir_limits(void)
 {
@@ -371,8 +390,8 @@ void reserves_heap_loop_rewrites_at_ir_limits(void)
     assert(!reserve_heap_loop(&plan, &f));
     plan.accesses = 3;
     f.blocks = types::MAX_BLOCKS - 4;
-    f.operations = types::MAX_IR_OPS - 13;
-    f.definitions = types::MAX_VALUES - 9;
+    f.operations = types::MAX_IR_OPS - 14;
+    f.definitions = types::MAX_VALUES - 10;
     assert(reserve_heap_loop(&plan, &f));
     assert(plan.blocks == types::MAX_BLOCKS && plan.operations == types::MAX_IR_OPS &&
            plan.definitions == types::MAX_VALUES);
@@ -384,6 +403,11 @@ void reserves_heap_loop_rewrites_at_ir_limits(void)
     --f.operations;
     ++f.definitions;
     assert(!reserve_heap_loop(&plan, &f));
+    plan.check_alive = 1;
+    f.operations = types::MAX_IR_OPS - 20;
+    f.definitions = types::MAX_VALUES - 16;
+    assert(reserve_heap_loop(&plan, &f));
+    assert(plan.operations == types::MAX_IR_OPS && plan.definitions == types::MAX_VALUES);
 }
 
 #test
@@ -394,9 +418,9 @@ void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
     source::Location loc = {0};
     abi::ir_reserve_functions(m, types::MAX_FUNCS - 1, loc);
     m->count = types::MAX_FUNCS - 1;
-    assert(!declare_heap_view(m, loc) && m->count == types::MAX_FUNCS - 1);
-    --m->count;
-    assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
+    assert(!declare_heap_view(m, loc, 1, 0) && m->count == types::MAX_FUNCS - 1);
+    m->count -= 2;
+    assert(declare_heap_view(m, loc, 1, 0) && m->count == types::MAX_FUNCS);
     int length = abi::ir_function(m, "__ccx_heap_length"), data = abi::ir_function(m, "__ccx_heap_data");
     assert(length >= 0 && data >= 0 && length != data);
     types::Function *extent = m->functions[length], *payload = m->functions[data];
@@ -404,28 +428,31 @@ void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
     assert(payload->declared && payload->result == types::PTR && payload->argc == 1 && payload->def[0].type == types::I64);
     assert(extent->def[0].block == -1 && extent->def[0].order == -1);
     assert(payload->def[0].block == -1 && payload->def[0].order == -1);
-    assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
+    assert(declare_heap_view(m, loc, 1, 0) && m->count == types::MAX_FUNCS);
     extent->internal = 1;
-    assert(!declare_heap_view(m, loc));
+    assert(!declare_heap_view(m, loc, 1, 0));
     extent->internal = 0;
     extent->no_return = 1;
-    assert(!declare_heap_view(m, loc));
+    assert(!declare_heap_view(m, loc, 1, 0));
     extent->no_return = 0;
     extent->def[0].byval.size = 8;
-    assert(!declare_heap_view(m, loc));
+    assert(!declare_heap_view(m, loc, 1, 0));
     extent->def[0].byval.size = 0;
     extent->def[0].narrow = types::ARG_I8U;
-    assert(!declare_heap_view(m, loc));
+    assert(!declare_heap_view(m, loc, 1, 0));
     extent->def[0].narrow = types::ARG_DEFAULT;
     payload->return_layout.size = 8;
-    assert(!declare_heap_view(m, loc));
+    assert(!declare_heap_view(m, loc, 1, 0));
     abi::ir_free_module(m);
 
     m->global_count = 1;
     abi::strcpy(m->globals[0].name, "__ccx_heap_data");
-    assert(!declare_heap_view(m, loc) && m->count == 0);
+    assert(!declare_heap_view(m, loc, 1, 0) && m->count == 0);
     abi::ir_free_module(m);
-    assert(declare_heap_view(m, loc) && declare_heap_view(m, loc) && m->count == 2);
+    assert(declare_heap_view(m, loc, 1, 0) && declare_heap_view(m, loc, 1, 0) && m->count == 3);
+    assert(declare_heap_view(m, loc, 1, 1) && m->count == 4);
+    int alive = abi::ir_function(m, "__ccx_heap_alive");
+    assert(alive >= 0 && m->functions[alive]->result == types::I32);
     abi::ir_free_module(m);
 }
 
@@ -456,10 +483,9 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     assert(graph.may_loop);
     loop_order(&graph, &loops);
     assert(!hoist_heap_view(f, &state, &graph, &loops));
-    f->op[f->def[abi::ir_value(f, "h")].order].heap_origin = types::HEAP_ORIGIN_HANDLE;
+    f->op[f->def[abi::ir_value(f, "h")].order].kind = types::HEAP_LOAD;
     types::Operation *access = &f->op[f->def[abi::ir_value(f, "p")].order];
-    access->size = 4;
-    access->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
+    access->kind = types::HEAP_AT;
     assert(!hoist_heap_view(f, &state, &graph, &loops));
     int changed = 0;
     assert(optimize_loops(f, &state, &changed));
@@ -666,8 +692,9 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     types::Module *m = &inline_module;
     types::Parser parser;
     abi::parser_init(&parser, "bounds.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+                     "extern @__ccx_heap_length(%handle: i64) -> i64;\n"
                      "func @bounds(%start: i64, %length: i64, %limit: i64) -> i64 {\nccx.bound.fast.1:\n"
-                     "  br prepare\nprepare:\n"
+                     "  br prepare\nprepare:\n  %snapshot = heap.length %length\n"
                      "  br head(%start, 17)\n"
                      "head(%i: i64, %total: i64):\n  %more = cmp lt.u i64 %i, %limit\n"
                      "  %done = cmp eq i32 %more, 0\n  cbr i32 %done, exit(%i), check(%i)\n"
@@ -681,7 +708,7 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
                      "  ret %result\n}\n");
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
-    types::Function *f = m->functions[0];
+    types::Function *f = m->functions[abi::ir_function(m, "bounds")];
     types::IRGraph graph;
     LoopOrder loops = {0};
     abi::ir_graph(&graph, f, 0);
@@ -702,10 +729,11 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     assert(operations == f->operations + 10 && definitions == f->definitions + 13);
 
     types::Operation *check = &f->op[f->block[check_id].first];
-    check->heap_origin = types::HEAP_ORIGIN_BOUND;
+    const types::Value constant_length = {0};
+    assert(!heap_view_length(f, &constant_length));
+    abi::strcpy(check->args[1].name, "snapshot");
     plan = (BoundLoop){0};
     assert(!plan_bound_loop(&plan, f, &graph, head));
-    check->heap_origin = 0;
     abi::strcpy(check->args[1].name, "limit");
     plan = (BoundLoop){0};
     assert(!plan_bound_loop(&plan, f, &graph, head));
@@ -749,7 +777,7 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     assert(version_bound_loop(f, &state, &graph, &loops));
     abi::ir_validate(m);
     assert(f->blocks == 10 && f->operations == operations && f->definitions == definitions);
-    const types::Operation *dispatch = &f->op[f->block[prepare].first];
+    const types::Operation *dispatch = &f->op[f->block[prepare].end - 2];
     assert(dispatch->kind == types::COMPARE && dispatch[1].kind == types::CBR);
     assert(!abi::strcmp(dispatch->args[0].name, "length") && !abi::strcmp(dispatch->args[1].name, "limit"));
     assert(dispatch[1].payload.edges[0].args[1].data.integer == 17 && dispatch[1].payload.edges[1].args[1].data.integer == 17);

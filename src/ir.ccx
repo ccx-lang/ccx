@@ -222,6 +222,26 @@ static unsigned edges(const types::Operation *op)
     return op->kind == types::CBR ? 2 : (unsigned)(op->kind == types::BR);
 }
 
+extern "C" types::Kind ir_machine_kind(types::Kind kind)
+{
+    switch (kind) {
+    case types::HEAP_LOAD: return types::LOAD;
+    case types::HEAP_AT: case types::HEAP_RELEASE: case types::HEAP_LENGTH:
+    case types::HEAP_ALLOC: case types::HEAP_ALLOC_FIELDS: return types::CALL;
+    default: return kind;
+    }
+}
+
+/* The validated instructions already carry their runtime symbol and ABI operands. */
+extern "C" void ir_lower_managed(types::Module *m)
+{
+    for (unsigned i = 0; i < m->count; ++i) {
+        types::Function *f = m->functions[i];
+        for (unsigned j = 0; j < f->operations; ++j)
+            f->op[j].kind = ir_machine_kind(f->op[j].kind);
+    }
+}
+
 extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f, types::Operation *op)
 {
     unsigned argc = 0, i, e;
@@ -230,6 +250,11 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
     switch (op->kind) {
     case types::ICALL:
     case types::CALL:
+    case types::HEAP_AT:
+    case types::HEAP_RELEASE:
+    case types::HEAP_LENGTH:
+    case types::HEAP_ALLOC:
+    case types::HEAP_ALLOC_FIELDS:
         if (op->kind == types::ICALL)
             inputs->values[inputs->count++] = &op->payload.call.callee;
         if (op->return_layout.size)
@@ -241,6 +266,7 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
         break;
     case types::CBR:
     case types::LOAD:
+    case types::HEAP_LOAD:
     case types::CAST:
         argc = 1;
         break;
@@ -424,7 +450,7 @@ extern "C" void ir_init_call_operands(types::OperandPool *pool, types::Operation
 /* Rehome the variable-length operands after copying an Operation by value. */
 extern "C" void ir_copy_operands(types::OperandPool *pool, types::Operation *op)
 {
-    if (op->kind == types::CALL || op->kind == types::ICALL) {
+    if (ir_machine_kind(op->kind) == types::CALL || op->kind == types::ICALL) {
         const types::Value *tail = op->payload.call.tail;
         const types::CallArgumentLayout *layout = op->payload.call.arg_layout;
         if (!tail && !layout)
@@ -511,6 +537,46 @@ static void operands(types::Parser *p, types::Operation *op)
     value(p, &op->args[1]);
 }
 
+typedef struct {
+    const char *instruction, *symbol;
+    types::Type result;
+    unsigned count;
+    types::Type arguments[4];
+} ManagedCall;
+
+static const ManagedCall managed_calls[] = {
+    {"heap.at", "__ccx_heap_at", types::PTR, 2, {types::I64, types::I64}},
+    {"heap.release", "__ccx_heap_release", types::VOID, 1, {types::PTR}},
+    {"heap.length", "__ccx_heap_length", types::I64, 1, {types::I64}},
+    {"heap.allocate", "__ccx_heap_allocate", types::I64, 2, {types::I64, types::I64}},
+    {"heap.allocate.fields", "__ccx_heap_allocate_fields", types::I64, 4, {types::I64, types::I32, types::PTR, types::I32}},
+};
+
+static const ManagedCall *managed_call(types::Kind kind)
+{
+    return kind >= types::HEAP_AT && kind <= types::HEAP_ALLOC_FIELDS ? &managed_calls[kind - types::HEAP_AT] : nullptr;
+}
+
+extern "C" const char *ir_managed_spelling(types::Kind kind)
+{
+    const ManagedCall *call = managed_call(kind);
+    return call ? call->instruction : nullptr;
+}
+
+static void parse_managed_call(types::Parser *p, types::Function *f, types::Operation *op, types::Kind kind)
+{
+    const ManagedCall *call = managed_call(kind);
+    op->kind = kind;
+    op->type = call->result;
+    abi::strcpy(op->name, call->symbol);
+    ir_init_call_operands(&f->operand_pool, op, call->count);
+    for (unsigned i = 0; i < call->count; ++i) {
+        if (i)
+            abi::expect(p, ",");
+        value(p, ir_argument_ref(op, i));
+    }
+}
+
 static void parse_call(types::Parser *p, types::Function *f, types::Operation *op)
 {
     int indirect = abi::take(p, "icall");
@@ -578,6 +644,8 @@ static types::Kind operation(types::Parser *p, types::Module *m, types::Function
         edge(p, f, &op->payload.edges[0]);
         abi::expect(p, ",");
         edge(p, f, &op->payload.edges[1]);
+    } else if (abi::take(p, "heap.release")) {
+        parse_managed_call(p, f, op, types::HEAP_RELEASE);
     } else if (abi::take(p, "store")) {
         op->kind = types::STORE;
         op->volatile_access = abi::take(p, "volatile");
@@ -606,6 +674,19 @@ static types::Kind operation(types::Parser *p, types::Module *m, types::Function
             parse_call(p, f, op);
             if (op->return_layout.size)
                 abi::fail(op->loc, "aggregate call uses a result destination", op->name);
+        } else if (abi::take(p, "heap.load")) {
+            op->kind = types::HEAP_LOAD;
+            op->type = types::I64;
+            value(p, &op->args[0]);
+            memory_alignment(p, op);
+        } else if (abi::take(p, "heap.at")) {
+            parse_managed_call(p, f, op, types::HEAP_AT);
+        } else if (abi::take(p, "heap.length")) {
+            parse_managed_call(p, f, op, types::HEAP_LENGTH);
+        } else if (abi::take(p, "heap.allocate")) {
+            parse_managed_call(p, f, op, types::HEAP_ALLOC);
+        } else if (abi::take(p, "heap.allocate.fields")) {
+            parse_managed_call(p, f, op, types::HEAP_ALLOC_FIELDS);
         } else if (abi::take(p, "addr")) {
             op->kind = types::ADDRESS;
             op->type = types::PTR;
@@ -1192,6 +1273,34 @@ extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *sym
     return symbol_entry(symbols, name);
 }
 
+static void check_managed_load(const types::Function *f, const types::Operation *op, const char *pass)
+{
+    const types::Operation *slot = nullptr;
+    if (op->args[0].name[0]) {
+        const types::Definition *def = &f->def[op->args[0].data.definition - 1];
+        if (def->order >= 0)
+            slot = &f->op[def->order];
+    }
+    if (!slot || slot->kind != types::ALLOC || slot->size != 8 ||
+        op->type != types::I64 || op->name[0] || op->volatile_access || !op->alignment ||
+        (op->alignment & (op->alignment - 1)) || op->alignment > slot->alignment)
+        invalid_ir(pass, op->loc, "heap.load requires an aligned eight-byte frame slot", nullptr);
+}
+
+static void check_managed_call(const types::Function *callee, const types::Operation *op, const char *pass)
+{
+    const ManagedCall *call = managed_call(op->kind);
+    if (!call)
+        return;
+    if (abi::strcmp(call->symbol, op->name) || callee->internal || callee->no_return || callee->return_layout.size ||
+        callee->argc != call->count || callee->result != call->result)
+        invalid_ir(pass, op->loc, "invalid managed runtime signature", call->symbol);
+    for (unsigned i = 0; i < callee->argc; ++i)
+        if (callee->def[i].type != call->arguments[i] ||
+            callee->def[i].narrow != types::ARG_DEFAULT || callee->def[i].byval.size)
+            invalid_ir(pass, op->loc, "invalid managed runtime signature", call->symbol);
+}
+
 static void validate(const types::IRSymbolIndex *symbols, types::Function *f, DefinitionNames *names, const char *pass)
 {
     const types::Module *m = symbols->module;
@@ -1231,12 +1340,14 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
             } else if (op->kind == types::PTRDIFF) {
                 check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
                 check_value(f, names, &dom, b, i, &op->args[1], types::PTR, pass);
-            } else if (op->kind == types::LOAD || op->kind == types::STORE) {
+            } else if (op->kind == types::LOAD || op->kind == types::STORE || op->kind == types::HEAP_LOAD) {
                 if (op->type == types::VOID)
                     invalid_ir(pass, op->loc, "memory access requires a value type", nullptr);
                 check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
                 if (op->kind == types::STORE)
                     check_value(f, names, &dom, b, i, &op->args[1], op->type, pass);
+                if (op->kind == types::HEAP_LOAD)
+                    check_managed_load(f, op, pass);
             } else if (op->kind == types::CAST) {
                 types::Type input;
                 if (!abi::strcmp(op->name, "inttoptr")) {
@@ -1250,12 +1361,13 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                             !abi::strcmp(op->name, "trunc") ? types::I64 : types::I32;
                 }
                 check_value(f, names, &dom, b, i, &op->args[0], input, pass);
-            } else if (op->kind == types::CALL) {
+            } else if (ir_machine_kind(op->kind) == types::CALL) {
                 int id = (int)symbol_entry(symbols, op->name)->function - 1;
                 const types::Function *callee;
                 if (id < 0)
                     invalid_ir(pass, op->loc, "undefined function", op->name);
                 callee = m->functions[id];
+                check_managed_call(callee, op, pass);
                 if (callee->internal && callee->declared)
                     invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
                 if (op->type != callee->result || op->argc != callee->argc ||
