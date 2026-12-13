@@ -73,6 +73,8 @@ reject 2:84 'heap owner is borrowed by a local span: view' \
     'heap int make(void); int main(void) { heap int data[1]; span int view = data; data = make(); return 0; }'
 reject 2:28 'span element types or qualifiers do not match' \
     'int main(void) { span char view = "ccx"; return 0; }'
+reject 2:28 'span element types or qualifiers do not match' \
+    'int main(void) { span char view = span_sub(("ccx"), 0, 1); return 0; }'
 reject 2:1 'span parameter is not part of the C ABI' \
     'extern "C" int native(span int view);'
 reject 2:80 'managed structure requires a matching owning return value' \

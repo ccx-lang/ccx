@@ -4,7 +4,7 @@ import ccx.abi as abi;
 import ccx.location as source;
 import ccx.types as types;
 
-enum { META_MERGED_IN_STEP = 1, META_ORIGIN_CONFLICT = 2 };
+enum { META_MERGED_IN_STEP = 1, META_ORIGIN_CONFLICT = 2, META_SYNTHETIC = 4 };
 
 static void append_pass_id(types::MetaBuffer *buffer, unsigned id);
 
@@ -213,10 +213,17 @@ export const types::MetaNode *view_node(const types::MetaPool *pool, unsigned id
 
 static int name_matches(const types::MetaPool *pool, unsigned id, const char *spelling);
 
+enum { SOURCE_OPERATION_FIELDS = 6 };
+
+static int source_node(const types::MetaPool *pool, unsigned kind)
+{
+    return name_matches(pool, kind, "src.construct") || name_matches(pool, kind, "src.operation");
+}
+
 /* The parent is stored once in the node record. Convert the textual field at
    ingress and synthesize it on output. */
 static unsigned normalize_construct(types::MetaPool *pool, unsigned fields, unsigned *parent,
-                                     int creating, source::Location loc)
+                                     unsigned limit, int creating, source::Location loc)
 {
     unsigned count;
     const types::MetaField *values = view_record(pool, fields, &count);
@@ -231,9 +238,9 @@ static unsigned normalize_construct(types::MetaPool *pool, unsigned fields, unsi
         if (creating && *parent && *parent != id)
             abi::fail(loc, "conflicting IR source construct parents", nullptr);
         *parent = id;
-        if (count > 3)
+        if (count > limit + 1)
             abi::fail(loc, "IR attribute node has the wrong fields", nullptr);
-        types::MetaField remaining[2];
+        types::MetaField remaining[SOURCE_OPERATION_FIELDS];
         for (unsigned j = 0, w = 0; j < count; ++j)
             if (j != i)
                 remaining[w++] = values[j];
@@ -253,10 +260,11 @@ export unsigned node(types::MetaPool *pool, unsigned kind, unsigned fields, int 
 {
     if (!kind || kind > pool->bytes.slices.count || !fields || fields > pool->records.slices.count)
         abi::fail(loc, "invalid IR attribute node", nullptr);
-    if (name_matches(pool, kind, "src.construct")) {
+    if (source_node(pool, kind)) {
         if (!distinct)
             abi::fail(loc, "IR source construct must be distinct", nullptr);
-        fields = normalize_construct(pool, fields, &parent, 1, loc);
+        unsigned limit = name_matches(pool, kind, "src.operation") ? SOURCE_OPERATION_FIELDS : 2;
+        fields = normalize_construct(pool, fields, &parent, limit, 1, loc);
     }
     if (parent) {
         const types::MetaNode *ancestor = view_node(pool, parent);
@@ -303,8 +311,10 @@ export void replace_fields(types::MetaPool *pool, unsigned id, unsigned fields, 
     if (!node || !node->distinct || !fields || fields > pool->records.slices.count)
         abi::fail(loc, "cannot update IR attribute node", nullptr);
     types::MetaNode *nodes = pool->nodes.data;
-    if (name_matches(pool, node->kind, "src.construct"))
-        fields = normalize_construct(pool, fields, &nodes[id - 1].parent, 0, loc);
+    if (source_node(pool, node->kind)) {
+        unsigned limit = name_matches(pool, node->kind, "src.operation") ? SOURCE_OPERATION_FIELDS : 2;
+        fields = normalize_construct(pool, fields, &nodes[id - 1].parent, limit, 0, loc);
+    }
     nodes[id - 1].fields = fields;
     invalidate_index(pool);
 }
@@ -394,6 +404,16 @@ export types::MetaPool *module_pool(types::Module *module)
     return module->attributes;
 }
 
+extern "C" types::MetaPool *ir_meta_module_pool(types::Module *module)
+{
+    return module_pool(module);
+}
+
+extern "C" unsigned ir_meta_new_anchor(types::MetaPool *pool, types::MetaEntity kind, source::Location loc)
+{
+    return anchor(pool, kind, loc);
+}
+
 extern "C" void ir_free_attribute_pool(types::MetaPool *pool)
 {
     if (pool) {
@@ -447,8 +467,13 @@ static int name_matches(const types::MetaPool *pool, unsigned id, const char *sp
 
 static const char *const construct_fields[] = {"kind", "loc"};
 static const types::MetaTag construct_tags[] = {types::META_STRING, types::META_LOCATION};
+static const char *const operation_fields[] = {"kind", "loc", "unsigned", "target", "fallthrough", "condition"};
+static const types::MetaTag operation_tags[] = {
+    types::META_STRING, types::META_LOCATION, types::META_BOOL, types::META_ANCHOR, types::META_ANCHOR, types::META_ANCHOR,
+};
 static const types::MetaKind node_kinds[] = {
     {"src.construct", construct_fields, construct_tags, 2},
+    {"src.operation", operation_fields, operation_tags, SOURCE_OPERATION_FIELDS},
     {nullptr, nullptr, nullptr, 0},
 };
 
@@ -501,7 +526,15 @@ export void check_schema(const types::MetaPool *pool, unsigned name, unsigned id
             ++index;
         if (index == kind->count)
             abi::fail(loc, "IR attribute node has the wrong fields", pass);
-        if (kind->tags[index] != fields[i].value.tag)
+        types::MetaValue value = fields[i].value;
+        if (kind->fields == operation_fields && kind->tags[index] == types::META_ANCHOR) {
+            if (value.tag == types::META_NONE)
+                continue;
+            types::MetaEntity expected = index == 5 ? types::META_OPERATION : types::META_BLOCK;
+            if (value.tag == types::META_ANCHOR && entity(pool, (unsigned)value.a) != expected)
+                abi::fail(loc, "IR source reference has the wrong entity kind", pass);
+        }
+        if (kind->tags[index] != value.tag)
             abi::fail(loc, "IR attribute field has the wrong type", pass);
     }
 }
@@ -646,13 +679,12 @@ static types::MetaValue read_number(types::Parser *p)
     return (types::MetaValue){tag, 0, raw, 0};
 }
 
-static types::MetaValue read_anchor(types::MetaPool *pool, types::Parser *p, int operation)
+/* Parser-only reference form. Resolved values always use the actual entity kind. */
+enum { TEXT_OPERATION_POSITION = types::META_DEFINITION + 1 };
+
+static types::MetaValue read_anchor(types::MetaPool *pool, types::Parser *p)
 {
     unsigned symbol = read_name(pool, p);
-    if (operation) {
-        abi::expect(p, "%");
-        return (types::MetaValue){types::META_ANCHOR, types::META_OPERATION, symbol, read_name(pool, p)};
-    }
     if (abi::take(p, "^"))
         return (types::MetaValue){types::META_ANCHOR, types::META_BLOCK, symbol, read_name(pool, p)};
     if (abi::take(p, "%"))
@@ -660,13 +692,37 @@ static types::MetaValue read_anchor(types::MetaPool *pool, types::Parser *p, int
     return (types::MetaValue){types::META_ANCHOR, 0, symbol, 0};
 }
 
-static types::MetaValue read_scoped_anchor(types::MetaPool *pool, types::Parser *p,
-                                          const char *scope, types::MetaEntity kind)
+static unsigned scoped_symbol(types::MetaPool *pool, types::Parser *p, const char *scope)
 {
     if (!scope)
         abi::fail(p->loc, "IR attribute local reference requires a function name", nullptr);
-    unsigned symbol = bytes(pool, scope, (unsigned)abi::strlen(scope), p->loc);
+    return bytes(pool, scope, (unsigned)abi::strlen(scope), p->loc);
+}
+
+static types::MetaValue read_scoped_anchor(types::MetaPool *pool, types::Parser *p,
+                                          const char *scope, types::MetaEntity kind)
+{
+    unsigned symbol = scoped_symbol(pool, p, scope);
     return (types::MetaValue){types::META_ANCHOR, kind, symbol, read_name(pool, p)};
+}
+
+static types::MetaValue read_operation_anchor(types::MetaPool *pool, types::Parser *p, const char *scope)
+{
+    abi::expect(p, "(");
+    unsigned symbol = abi::take(p, "@") ? read_name(pool, p) : scoped_symbol(pool, p, scope);
+    types::MetaValue value = {types::META_ANCHOR, types::META_OPERATION, symbol, 0};
+    if (abi::take(p, "^")) {
+        unsigned block = read_name(pool, p);
+        abi::expect(p, ":");
+        types::uint64_t position = abi::bounded(p, types::MAX_IR_OPS - 1);
+        value.reserved = TEXT_OPERATION_POSITION;
+        value.b = (position << 32) | block;
+    } else {
+        abi::expect(p, "%");
+        value.b = read_name(pool, p);
+    }
+    abi::expect(p, ")");
+    return value;
 }
 
 static types::MetaValue read_value(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth)
@@ -683,23 +739,13 @@ static types::MetaValue read_value(types::MetaPool *pool, types::Parser *p, cons
     if (abi::take(p, "!"))
         return (types::MetaValue){types::META_NODE, 0, read_label(pool, p), 0};
     if (abi::take(p, "@"))
-        return read_anchor(pool, p, 0);
+        return read_anchor(pool, p);
     if (abi::take(p, "%"))
         return read_scoped_anchor(pool, p, scope, types::META_DEFINITION);
     if (abi::take(p, "^"))
         return read_scoped_anchor(pool, p, scope, types::META_BLOCK);
-    if (abi::take(p, "op")) {
-        abi::expect(p, "(");
-        types::MetaValue value;
-        if (abi::take(p, "@")) {
-            value = read_anchor(pool, p, 1);
-        } else {
-            abi::expect(p, "%");
-            value = read_scoped_anchor(pool, p, scope, types::META_OPERATION);
-        }
-        abi::expect(p, ")");
-        return value;
-    }
+    if (abi::take(p, "op"))
+        return read_operation_anchor(pool, p, scope);
     if (abi::take(p, "["))
         return (types::MetaValue){types::META_LIST, 0, read_list(pool, p, scope, depth + 1), 0};
     if (!abi::strcmp(p->text, "{"))
@@ -750,7 +796,7 @@ extern "C" void ir_read_attribute_node(types::Module *m, types::Parser *p)
     unsigned kind = read_name(pool, p);
     if (!node_kind(pool, kind, node_kinds) && !experimental(pool, kind))
         abi::fail(kind_loc, "unknown IR attribute node kind", nullptr);
-    if (!(flags & META_DISTINCT) && name_matches(pool, kind, "src.construct"))
+    if (!(flags & META_DISTINCT) && source_node(pool, kind))
         abi::fail(kind_loc, "IR source construct must be distinct", nullptr);
     unsigned fields = read_record(pool, p, nullptr, 0);
     nodes = pool->text_nodes.data;
@@ -822,17 +868,26 @@ static void copy_name(const types::MetaPool *pool, unsigned id, char spelling[ty
     spelling[length] = 0;
 }
 
-static unsigned resolve_local_anchor(types::MetaPool *pool, types::Function *f, unsigned id,
-                                     types::MetaEntity kind, source::Location loc)
+static unsigned resolve_local_anchor(types::MetaPool *pool, types::Function *f, types::uint64_t reference,
+                                     unsigned format, source::Location loc)
 {
     char spelling[types::NAME_SIZE];
-    copy_name(pool, id, spelling);
+    copy_name(pool, (unsigned)reference, spelling);
+    types::MetaEntity kind = (types::MetaEntity)format;
     types::uint32_t *binding;
-    if (kind == types::META_BLOCK) {
+    if (format == types::META_BLOCK || format == TEXT_OPERATION_POSITION) {
         int index = abi::ir_block(f, spelling);
         if (index < 0)
             abi::fail(loc, "unknown IR attribute block", spelling);
-        binding = &f->block[index].anchor;
+        types::Block *block = &f->block[index];
+        binding = &block->anchor;
+        if (format == TEXT_OPERATION_POSITION) {
+            unsigned position = (unsigned)(reference >> 32);
+            if (position >= block->end - block->first)
+                abi::fail(loc, "IR attribute operation position is outside its block", spelling);
+            kind = types::META_OPERATION;
+            binding = &f->op[block->first + position].anchor;
+        }
     } else {
         int index = abi::ir_value(f, spelling);
         if (index < 0)
@@ -859,7 +914,7 @@ static unsigned resolve_symbol_anchor(types::Module *m, const types::MetaValue *
     if (value->reserved) {
         if (function < 0 || m->functions[function]->declared)
             abi::fail(loc, "IR attribute local reference requires a function body", spelling);
-        return resolve_local_anchor(pool, m->functions[function], (unsigned)value->b, (types::MetaEntity)value->reserved, loc);
+        return resolve_local_anchor(pool, m->functions[function], value->b, value->reserved, loc);
     }
     if (function >= 0) {
         types::Function *f = m->functions[function];
@@ -1165,6 +1220,96 @@ export unsigned origin(const types::MetaPool *pool, unsigned id)
     return at ? (unsigned)rows[at - 1].value.a : 0;
 }
 
+extern "C" unsigned ir_meta_origin_node(const types::MetaPool *pool, unsigned owner)
+{
+    return origin(pool, owner);
+}
+
+/* Indexed by the SOURCE_* constants. The first entry describes an implicit
+   operation that has a source location but carries no mutation marker. */
+static const char *const source_operations[] = {
+    "implicit", "explicit", "unary", "if", "loop", "logical", "case", "conditional", "assignment",
+    "parameter", "subscript", "logical-right", "break", "continue", "string",
+};
+
+static types::MetaValue source_location(types::MetaPool *pool, source::Location loc)
+{
+    unsigned path = bytes(pool, loc.path, (unsigned)abi::strlen(loc.path), loc);
+    return (types::MetaValue){types::META_LOCATION, 0, path, ((types::uint64_t)loc.line << 32) | loc.column};
+}
+
+extern "C" unsigned ir_meta_source_construct(types::MetaPool *pool, const char *kind, unsigned parent, source::Location loc)
+{
+    types::MetaField fields[] = {
+        {bytes(pool, "kind", 4, loc), 0, {types::META_STRING, 0, bytes(pool, kind, (unsigned)abi::strlen(kind), loc), 0}},
+        {bytes(pool, "loc", 3, loc), 0, source_location(pool, loc)},
+    };
+    unsigned name = bytes(pool, "src.construct", sizeof "src.construct" - 1, loc);
+    return node(pool, name, record(pool, fields, 2, loc), 1, parent, loc);
+}
+
+extern "C" void ir_meta_attach_source(types::MetaPool *pool, unsigned owner, unsigned source_node, source::Location loc)
+{
+    unsigned name = bytes(pool, "origin", 6, loc);
+    set(pool, owner, name, (types::MetaValue){types::META_NODE, 0, source_node, 0}, loc);
+}
+
+extern "C" unsigned ir_meta_source_operation(types::MetaPool *pool, types::SourceOperation op, unsigned parent,
+                                             source::Location loc)
+{
+    const char *kind = source_operations[op.kind];
+    types::MetaValue values[] = {
+        {types::META_STRING, 0, bytes(pool, kind, (unsigned)abi::strlen(kind), loc), 0},
+        source_location(pool, loc),
+        {types::META_BOOL, 0, (unsigned)op.is_unsigned, 0},
+        {op.target ? types::META_ANCHOR : types::META_NONE, 0, op.target, 0},
+        {op.fallthrough ? types::META_ANCHOR : types::META_NONE, 0, op.fallthrough, 0},
+        {op.condition ? types::META_ANCHOR : types::META_NONE, 0, op.condition, 0},
+    };
+    types::MetaField fields[SOURCE_OPERATION_FIELDS];
+    for (unsigned i = 0; i < SOURCE_OPERATION_FIELDS; ++i) {
+        const char *name = operation_fields[i];
+        fields[i] = (types::MetaField){bytes(pool, name, (unsigned)abi::strlen(name), loc), 0, values[i]};
+    }
+    unsigned name = bytes(pool, "src.operation", sizeof "src.operation" - 1, loc);
+    return node(pool, name, record(pool, fields, SOURCE_OPERATION_FIELDS, loc), 1, parent, loc);
+}
+
+extern "C" types::SourceOperation ir_meta_source_operation_at(const types::MetaPool *pool, unsigned owner)
+{
+    types::SourceOperation op = {0};
+    unsigned id = origin(pool, owner);
+    if (!id)
+        return op;
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    if (anchors[owner - 1].flags & META_SYNTHETIC)
+        return op;
+    const types::MetaNode *entry = view_node(pool, id);
+    if (!name_matches(pool, entry->kind, "src.operation"))
+        return op;
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, entry->fields, &count);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned value = (unsigned)fields[i].value.a, name = fields[i].name;
+        if (name_matches(pool, name, "kind")) {
+            for (unsigned k = 1; k < sizeof source_operations / sizeof source_operations[0]; ++k)
+                if (name_matches(pool, value, source_operations[k])) {
+                    op.kind = k;
+                    break;
+                }
+        } else if (name_matches(pool, name, "unsigned")) {
+            op.is_unsigned = (int)value;
+        } else if (name_matches(pool, name, "target")) {
+            op.target = value;
+        } else if (name_matches(pool, name, "fallthrough")) {
+            op.fallthrough = value;
+        } else if (name_matches(pool, name, "condition")) {
+            op.condition = value;
+        }
+    }
+    return op;
+}
+
 static void remove_attachment(types::MetaAnchor *owner, unsigned *link, const types::MetaAttachment *row)
 {
     if (owner->origin == *link)
@@ -1202,6 +1347,15 @@ extern "C" void ir_meta_rewrite(types::MetaPool *pool, unsigned id)
     filter_attachments(pool, id, 0);
 }
 
+extern "C" void ir_meta_synthesize(types::MetaPool *pool, unsigned id)
+{
+    ir_meta_rewrite(pool, id);
+    if (entity(pool, id) != types::META_NO_ENTITY) {
+        types::MetaAnchor *anchors = pool->anchors.data;
+        anchors[id - 1].flags |= META_SYNTHETIC;
+    }
+}
+
 export unsigned original(const types::MetaPool *pool, unsigned id)
 {
     if (!pool || id > pool->anchors.count)
@@ -1234,7 +1388,7 @@ extern "C" unsigned ir_meta_clone(types::MetaPool *pool, unsigned from, unsigned
     unsigned id = anchor(pool, entity(pool, from), loc);
     types::MetaAnchor *anchors = pool->anchors.data;
     anchors[id - 1].clone_of = from;
-    anchors[id - 1].flags = anchors[from - 1].flags & META_ORIGIN_CONFLICT;
+    anchors[id - 1].flags = anchors[from - 1].flags & (META_ORIGIN_CONFLICT | META_SYNTHETIC);
     for (unsigned at = anchors[from - 1].first; at;) {
         const types::MetaAttachment *rows = pool->attachments.data;
         types::MetaAttachment row = rows[at - 1];
@@ -1356,16 +1510,15 @@ static void validate_attachments(const types::MetaPool *pool, const char *pass)
     }
 }
 
-static void bind_symbol(const types::MetaPool *pool, const char **symbols, unsigned id, types::MetaEntity kind,
-                        const char *name, const char *scope, source::Location loc, const char *pass)
+static void bind_symbol(const types::MetaPool *pool, types::MetaTextBinding *symbols, unsigned id,
+                        types::MetaEntity kind, types::MetaTextBinding binding,
+                        source::Location loc, const char *pass)
 {
     if (!id)
         return;
-    types::size_t index = 2 * (types::size_t)(id - 1);
-    if (entity(pool, id) != kind || symbols[index])
+    if (entity(pool, id) != kind || symbols[id - 1].name)
         abi::fail(loc, "invalid or duplicate IR attribute anchor", pass);
-    symbols[index] = name;
-    symbols[index + 1] = scope;
+    symbols[id - 1] = binding;
 }
 
 static const char *operation_name(const types::Function *f, unsigned index)
@@ -1415,47 +1568,57 @@ static void validate_range_type(const types::MetaPool *pool, unsigned id, types:
     }
 }
 
-static void bind_locals(const types::MetaPool *pool, const char **symbols, const types::Function *f, const char *pass)
+static void bind_locals(const types::MetaPool *pool, types::MetaTextBinding *symbols,
+                         const types::Function *f, const char *pass)
 {
     for (unsigned i = 0; i < f->blocks; ++i) {
         const types::Block *block = &f->block[i];
-        bind_symbol(pool, symbols, block->anchor, types::META_BLOCK, block->name, f->name, block->loc, pass);
-    }
-    for (unsigned i = 0; i < f->definitions; ++i) {
-        const types::Definition *def = &f->def[i];
-        bind_symbol(pool, symbols, def->anchor, types::META_DEFINITION, def->name, f->name, def->loc, pass);
-        validate_range_type(pool, def->anchor, def->type, def->loc, pass);
-    }
-    for (unsigned i = 0; i < f->operations; ++i) {
-        const types::Operation *op = &f->op[i];
-        if (op->anchor) {
-            const char *name = operation_name(f, i);
-            bind_symbol(pool, symbols, op->anchor, types::META_OPERATION, name, f->name, op->loc, pass);
+        bind_symbol(pool, symbols, block->anchor, types::META_BLOCK,
+                    (types::MetaTextBinding){block->name, f->name, 0}, block->loc, pass);
+        for (unsigned o = block->first; o < block->end; ++o) {
+            const types::Operation *op = &f->op[o];
+            if (!op->anchor)
+                continue;
+            const char *name = operation_name(f, o);
+            types::MetaTextBinding binding = {name, f->name, 0};
+            if (!*name) {
+                binding.name = block->name;
+                binding.operation_in_block = o - block->first + 1;
+            }
+            bind_symbol(pool, symbols, op->anchor, types::META_OPERATION, binding, op->loc, pass);
             validate_range_type(pool, op->anchor, *name ? f->def[op->result].type : types::VOID, op->loc, pass);
         }
     }
+    for (unsigned i = 0; i < f->definitions; ++i) {
+        const types::Definition *def = &f->def[i];
+        bind_symbol(pool, symbols, def->anchor, types::META_DEFINITION,
+                    (types::MetaTextBinding){def->name, f->name, 0}, def->loc, pass);
+        validate_range_type(pool, def->anchor, def->type, def->loc, pass);
+    }
 }
 
-static const char **bound_symbols(const types::Module *m, const char *pass)
+static types::MetaTextBinding *bound_symbols(const types::Module *m, const char *pass)
 {
     const types::MetaPool *pool = m->attributes;
-    types::size_t size = pool->anchors.count * (2 * sizeof(const char *));
-    const char **symbols = abi::host_resize(nullptr, size);
+    types::size_t size = (types::size_t)pool->anchors.count * sizeof(types::MetaTextBinding);
+    types::MetaTextBinding *symbols = abi::host_resize(nullptr, size);
     if (size)
         abi::memset(symbols, 0, size);
     for (unsigned i = 0; i < m->count; ++i) {
         const types::Function *f = m->functions[i];
-        bind_symbol(pool, symbols, f->anchor, types::META_FUNCTION, f->name, nullptr, f->loc, pass);
+        bind_symbol(pool, symbols, f->anchor, types::META_FUNCTION,
+                    (types::MetaTextBinding){f->name, nullptr, 0}, f->loc, pass);
         if (pool->local_anchors && !f->declared)
             bind_locals(pool, symbols, f, pass);
     }
     for (unsigned i = 0; i < m->global_count; ++i) {
         const types::Global *g = &m->globals[i];
-        bind_symbol(pool, symbols, g->anchor, types::META_GLOBAL, g->name, nullptr, g->loc, pass);
+        bind_symbol(pool, symbols, g->anchor, types::META_GLOBAL,
+                    (types::MetaTextBinding){g->name, nullptr, 0}, g->loc, pass);
     }
     const types::MetaAnchor *anchors = pool->anchors.data;
     for (unsigned i = 0; i < pool->anchors.count; ++i)
-        if (anchors[i].entity != types::META_NO_ENTITY && !symbols[2 * (types::size_t)i])
+        if (anchors[i].entity != types::META_NO_ENTITY && !symbols[i].name)
             abi::fail((source::Location){0}, "unbound IR attribute anchor", pass);
     return symbols;
 }
@@ -1719,6 +1882,28 @@ static void mark_experimental_node(types::MetaPool *pool, types::MetaNode *nodes
     }
 }
 
+/* Deleted source references become absent. Live references still name the
+   same entity even if the optimizer moves it or rewrites its contents. */
+static void clear_retired_source_references(types::MetaPool *pool, types::MetaNode *node)
+{
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, node->fields, &count);
+    if (count != SOURCE_OPERATION_FIELDS)
+        return;
+    types::MetaField updated[SOURCE_OPERATION_FIELDS];
+    int changed = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        updated[i] = fields[i];
+        if (updated[i].value.tag == types::META_ANCHOR &&
+            entity(pool, (unsigned)updated[i].value.a) == types::META_NO_ENTITY) {
+            updated[i].value = (types::MetaValue){0};
+            changed = 1;
+        }
+    }
+    if (changed)
+        node->fields = record(pool, updated, count, (source::Location){0});
+}
+
 static void discard_stale_nodes(types::MetaPool *pool, const unsigned char *changed)
 {
     if (!pool->nodes.count)
@@ -1733,6 +1918,8 @@ static void discard_stale_nodes(types::MetaPool *pool, const unsigned char *chan
     for (unsigned i = 0; i < pool->nodes.count; ++i) {
         if (nodes[i].discarded)
             continue;
+        if (pool->pending_retirement && name_matches(pool, nodes[i].kind, "src.operation"))
+            clear_retired_source_references(pool, &nodes[i]);
         unsigned parent = nodes[i].parent;
         int stale = walk_attribute_record(pool, nodes[i].fields, changed, &links, heads, i + 1);
         if (parent && parent <= pool->nodes.count) {
@@ -1880,7 +2067,7 @@ extern "C" void ir_check_attribute_nodes(types::Module *m, const char *pass)
     if (pass && (pool->local_anchors || pool->pending_retirement))
         finish_local_rewrite(m, nullptr);
     validate_attachments(pool, pass);
-    const char **symbols = bound_symbols(m, pass);
+    types::MetaTextBinding *symbols = bound_symbols(m, pass);
     abi::host_resize(symbols, 0);
     validate_node_parents(pool, pass);
     const types::MetaNode *nodes = pool->nodes.data;
@@ -1948,11 +2135,11 @@ static void write_bytes(const types::MetaPool *pool, unsigned id, void *writer, 
         append(writer, "\"");
 }
 
-static void write_value(const types::MetaPool *pool, const char *const *symbols, const unsigned *labels,
+static void write_value(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
                         const types::MetaValue *value,
                         void *writer, AppendAttribute append);
 
-static void write_record(const types::MetaPool *pool, const char *const *symbols, const unsigned *labels,
+static void write_record(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
                          unsigned id, unsigned parent, void *writer, AppendAttribute append)
 {
     unsigned count;
@@ -1972,7 +2159,7 @@ static void write_record(const types::MetaPool *pool, const char *const *symbols
     append(writer, "}");
 }
 
-static void write_list(const types::MetaPool *pool, const char *const *symbols, const unsigned *labels, unsigned id,
+static void write_list(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels, unsigned id,
                        void *writer, AppendAttribute append)
 {
     unsigned count;
@@ -1986,30 +2173,32 @@ static void write_list(const types::MetaPool *pool, const char *const *symbols, 
     append(writer, "]");
 }
 
-static void write_anchor(const types::MetaPool *pool, const char *const *symbols, unsigned anchor_id,
+static void write_anchor(const types::MetaPool *pool, const types::MetaTextBinding *symbols, unsigned anchor_id,
                          void *writer, AppendAttribute append)
 {
     types::MetaEntity kind = entity(pool, anchor_id);
     if (kind == types::META_NO_ENTITY)
         abi::fail((source::Location){0}, "IR attribute anchor has no text binding", nullptr);
-    types::size_t index = 2 * (types::size_t)(anchor_id - 1);
-    const char *name = symbols[index];
-    const char *scope = symbols[index + 1];
-    if (!name || !*name)
+    const types::MetaTextBinding *binding = &symbols[anchor_id - 1];
+    if (!binding->name || !*binding->name)
         abi::fail((source::Location){0}, "IR attribute anchor has no text binding", nullptr);
     if (kind == types::META_OPERATION)
         append(writer, "op(");
     append(writer, "@");
-    if (scope) {
-        append(writer, scope);
-        append(writer, kind == types::META_BLOCK ? "^" : "%");
+    if (binding->scope) {
+        append(writer, binding->scope);
+        append(writer, kind == types::META_BLOCK || binding->operation_in_block ? "^" : "%");
     }
-    append(writer, name);
+    append(writer, binding->name);
+    if (binding->operation_in_block) {
+        append(writer, ":");
+        write_unsigned(writer, append, binding->operation_in_block - 1);
+    }
     if (kind == types::META_OPERATION)
         append(writer, ")");
 }
 
-static void write_value(const types::MetaPool *pool, const char *const *symbols, const unsigned *labels,
+static void write_value(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
                         const types::MetaValue *value,
                         void *writer, AppendAttribute append)
 {
@@ -2187,6 +2376,11 @@ export int locate(const types::Module *m, unsigned id, types::MetaLocation *loca
     return location->entity != types::META_NO_ENTITY;
 }
 
+extern "C" int ir_meta_locate(const types::Module *m, unsigned id, types::MetaLocation *location)
+{
+    return locate(m, id, location);
+}
+
 /* Return the total count. Write at most limit IDs, in anchor order. */
 export unsigned find(const types::Module *m, unsigned kind, const types::MetaValue *match,
                       unsigned *out, unsigned limit)
@@ -2317,7 +2511,7 @@ extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaText
         append(writer, entry->distinct ? " = distinct " : " = ");
         write_bytes(pool, entry->kind, writer, append, 0, 0);
         append(writer, " ");
-        unsigned parent = name_matches(pool, entry->kind, "src.construct") ? entry->parent : 0;
+        unsigned parent = source_node(pool, entry->kind) ? entry->parent : 0;
         write_record(pool, text->symbols, labels, entry->fields, parent, writer, append);
         append(writer, "\n");
     }

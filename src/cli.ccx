@@ -281,7 +281,10 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
         case OPT_TARGET_PATH: compile->target_path = arg.value; break;
         case OPT_OUTPUT: compile->output = arg.value; break;
         case OPT_EMIT: compile->format = arg.value; break;
-        case OPT_IR_META: compile->ir_meta = ir_meta_level(arg.value, loc); break;
+        case OPT_IR_META:
+            compile->ir_meta = ir_meta_level(arg.value, loc);
+            compile->source_origins = compile->ir_meta >= types::META_PRINT_ORIGIN;
+            break;
         case OPT_LEVEL: compile->optimization = optimization_level(&arg); break;
         case OPT_COVERAGE: compile->coverage_map = arg.value; break;
         case OPT_RUNTIME: abi::set_elf_option(&compile->link, "runtime", arg.value, loc); break;

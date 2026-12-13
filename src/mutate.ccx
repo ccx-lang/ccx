@@ -197,13 +197,13 @@ static unsigned readers(const types::Function *fn, const char *value, unsigned *
  * repeats the branch group's swap of its successors, and negating the operand of a logical not
  * repeats the unary group's removal of that not.
  */
-static int used_as_value(const types::Function *fn, const char *value)
+static int used_as_value(const types::MetaPool *pool, const types::Function *fn, const char *value)
 {
     unsigned i;
     for (i = 0; i < fn->operations; ++i) {
         const types::Operation *op = &fn->op[i];
         if (reads_value(op, value) && op->kind != types::CBR &&
-            !(op->kind == types::COMPARE && op->source_operation == types::SOURCE_UNARY))
+            !(op->kind == types::COMPARE && abi::ir_meta_source_operation_at(pool, op->anchor).kind == types::SOURCE_UNARY))
             return 1;
     }
     return 0;
@@ -211,17 +211,18 @@ static int used_as_value(const types::Function *fn, const char *value)
 
 /* Whether the result of a relational comparison is used other than as a condition. The comparison
    of <= and >= is followed by the `eq result, 0` that turns it into the source result. */
-static int relation_used(const types::Function *fn, const types::Operation *op)
+static int relation_used(const types::MetaPool *pool, const types::Function *fn, const types::Operation *op)
 {
     const char *value = fn->def[op->result].name;
     unsigned reader = 0;
     if (readers(fn, value, &reader) == 1) {
         const types::Operation *inverse = &fn->op[reader];
-        if (inverse->kind == types::COMPARE && !inverse->source_operation && !abi::strcmp(inverse->name, "eq") &&
+        if (inverse->kind == types::COMPARE && !abi::ir_meta_source_operation_at(pool, inverse->anchor).kind &&
+            !abi::strcmp(inverse->name, "eq") &&
             !abi::strcmp(inverse->args[0].name, value) && is_literal(&inverse->args[1], 0))
             value = fn->def[inverse->result].name;
     }
-    return used_as_value(fn, value);
+    return used_as_value(pool, fn, value);
 }
 
 /* A load of a read-only integer object of its own size: a named constant with a known value. */
@@ -263,7 +264,7 @@ static int moved_by_constant(const types::Module *module, const types::Function 
         return moved_by_constant(module, fn, &op->args[0], depth + 1);
     if (op->kind == types::LOAD)
         return constant_object(module, fn, op) != nullptr;
-    return op->kind == types::BINARY && op->source_operation == types::SOURCE_EXPLICIT &&
+    return op->kind == types::BINARY && abi::ir_meta_source_operation_at(module->attributes, op->anchor).kind == types::SOURCE_EXPLICIT &&
            (!abi::strncmp(op->name, "add.wrap.", 9) || !abi::strncmp(op->name, "sub.wrap.", 9)) &&
            (literal_operand(fn, &op->args[0], &number) || literal_operand(fn, &op->args[1], &number));
 }
@@ -379,21 +380,30 @@ static int escape_after_break(const types::Function *fn, const types::Operation 
 }
 
 /* A fallthrough block that immediately takes the original edge has the same effect. */
-static int repeats_loop_jump(const types::Function *fn, const types::Operation *jump)
+static int repeats_loop_jump(const types::Function *fn, const types::Operation *jump, const types::Block *block)
 {
-    const types::Block *block = &fn->block[jump->source_fallthrough - 1];
     const types::Operation *last = &fn->op[block->first];
     return block->end == block->first + 1 && last->kind == types::BR && !last->payload.edges[0].argc &&
            !abi::strcmp(last->payload.edges[0].label, jump->payload.edges[0].label);
 }
 
-/* Recognize an if whose true arm contains only a loop jump to be removed. */
-static const types::Operation *direct_loop_jump(const types::Function *fn, const types::Operation *condition)
+static int source_index(const types::Module *module, unsigned function, unsigned anchor, types::MetaEntity entity)
 {
+    types::MetaLocation loc;
+    if (!abi::ir_meta_locate(module, anchor, &loc) || loc.function != function || loc.entity != entity)
+        return -1;
+    return (int)loc.index;
+}
+
+/* Recognize an if whose true arm contains only a loop jump to be removed. */
+static const types::Operation *direct_loop_jump(const types::Module *module, unsigned function,
+                                                const types::Operation *condition, int *fallthrough, int *breaks)
+{
+    const types::Function *fn = module->functions[function];
     int yes;
     const types::Block *arm;
     const types::Operation *jump;
-    if (condition->kind != types::CBR || condition->source_operation != types::SOURCE_IF)
+    if (condition->kind != types::CBR)
         return nullptr;
     yes = abi::ir_edge_block(fn, &condition->payload.edges[0]);
     if (yes < 0)
@@ -402,8 +412,11 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
     if (arm->end != arm->first + 1)
         return nullptr;
     jump = &fn->op[arm->first];
-    if ((jump->source_operation != types::SOURCE_BREAK && jump->source_operation != types::SOURCE_CONTINUE) ||
-        !jump->source_fallthrough || abi::strcmp(fn->block[jump->source_fallthrough - 1].name, condition->payload.edges[1].label))
+    types::SourceOperation origin = abi::ir_meta_source_operation_at(module->attributes, jump->anchor);
+    *fallthrough = source_index(module, function, origin.fallthrough, types::META_BLOCK);
+    *breaks = origin.kind == types::SOURCE_BREAK;
+    if ((!*breaks && origin.kind != types::SOURCE_CONTINUE) || *fallthrough < 0 ||
+        abi::strcmp(fn->block[*fallthrough].name, condition->payload.edges[1].label))
         return nullptr;
     return jump;
 }
@@ -531,7 +544,7 @@ impl Scan {
         self->offer(group, MUTATE_RENAME, 0, 0, opcode, before, after);
     }
 
-    void operators(const types::Operation *op)
+    void operators(const types::Operation *op, int is_unsigned)
     {
         char name[types::NAME_SIZE];
         unsigned i;
@@ -553,7 +566,7 @@ impl Scan {
             name[0] = 0;
             text_put(name, binary[i].after);
             if (!abi::strcmp(binary[i].after, "div."))
-                text_put(name, op->source_unsigned ? "u." : "s.");
+                text_put(name, is_unsigned ? "u." : "s.");
             text_put(name, abi::ir_type_name(op->type));
             if (self->becomes_identity(op, name))
                 continue;
@@ -610,7 +623,7 @@ impl Scan {
         if (relational && !same)
             self->offer(types::MUT_DIRECTION, MUTATE_EXCHANGE, 0, 0, "", op->name, "swap operands");
         /* Negating == and != repeats the comparison group. */
-        if (relational && (self->groups & types::MUT_NEGATE) && relation_used(self->fn, op))
+        if (relational && (self->groups & types::MUT_NEGATE) && relation_used(self->module->attributes, self->fn, op))
             self->offer(types::MUT_NEGATE, MUTATE_NEGATE, 0, 0, "", op->name, "negate");
         if ((op->type != types::I32 && op->type != types::I64) || moved_by_constant(self->module, self->fn, left, 0) ||
             moved_by_constant(self->module, self->fn, right, 0))
@@ -825,9 +838,9 @@ impl Scan {
     }
 
     /* Force the condition of an if, a loop or ?:, or let a switch case comparison never match. */
-    void forced(const types::Operation *op)
+    void forced(const types::Operation *op, unsigned source)
     {
-        int source = op->source_operation, literal_test = !op->args[0].name[0];
+        int literal_test = !op->args[0].name[0];
         const char *construct = source == types::SOURCE_IF ? "if" : source == types::SOURCE_LOOP ? "loop" : "?:";
         if (source == types::SOURCE_CASE) {
             const types::Operation *match = defining(self->fn, &op->args[0]);
@@ -847,12 +860,13 @@ impl Scan {
         if (!literal_test || !op->args[0].data.integer)
             self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 1, "", construct, "always true");
         if (!literal_test || op->args[0].data.integer) {
-            const types::Operation *jump = direct_loop_jump(self->fn, op);
+            int fallthrough, breaks;
+            const types::Operation *jump =
+                source == types::SOURCE_IF ? direct_loop_jump(self->module, self->function, op, &fallthrough, &breaks) : nullptr;
             unsigned groups = types::MUT_CONDITION;
             if (jump) {
-                unsigned fallthrough = jump->source_fallthrough - 1;
-                if (repeats_loop_jump(self->fn, jump) ||
-                    (jump->source_operation == types::SOURCE_BREAK && !escape_after_break(self->fn, jump, fallthrough)))
+                if (repeats_loop_jump(self->fn, jump, &self->fn->block[fallthrough]) ||
+                    (breaks && !escape_after_break(self->fn, jump, (unsigned)fallthrough)))
                     return;
                 /* Associate the single candidate with tests that selected either group. */
                 groups |= types::MUT_LOOP_JUMP;
@@ -894,15 +908,15 @@ impl Scan {
     }
 
     /* Store zero or null instead of the value of a source assignment or of a parameter. */
-    void stored_default(const types::Operation *op)
+    void stored_default(const types::Operation *op, unsigned source)
     {
         char before[types::NAME_SIZE];
-        if (op->source_operation == types::SOURCE_PARAMETER) {
+        if (source == types::SOURCE_PARAMETER) {
             self->offer(types::MUT_PARAMETER, MUTATE_OPERAND, 1, 0, "", "parameter",
                         op->type == types::PTR ? "null" : "0");
             return;
         }
-        if (op->source_operation != types::SOURCE_ASSIGNMENT || zero_value(self->fn, &op->args[1], 0))
+        if (source != types::SOURCE_ASSIGNMENT || zero_value(self->fn, &op->args[1], 0))
             return;
         before[0] = 0;
         text_put(before, "store ");
@@ -911,20 +925,24 @@ impl Scan {
                     op->type == types::PTR ? "store null" : "store 0");
     }
 
-    void logical_operator(const types::Operation *op)
+    void logical_operator(const types::Operation *op, types::SourceOperation origin)
     {
         const types::Block *shortcut;
         const types::Edge *edge;
         const char *name;
         int disjunction;
-        if (!(self->groups & types::MUT_LOGICAL) || !op->source_target || !op->source_condition)
+        if (!(self->groups & types::MUT_LOGICAL))
             return;
-        shortcut = &self->fn->block[op->source_target - 1];
+        int target = source_index(self->module, self->function, origin.target, types::META_BLOCK);
+        int condition = source_index(self->module, self->function, origin.condition, types::META_OPERATION);
+        if (target < 0 || condition < 0)
+            return;
+        shortcut = &self->fn->block[target];
         edge = &self->fn->op[shortcut->first].payload.edges[0];
         disjunction = edge->args[0].data.integer != 0;
         name = disjunction ? "||" : "&&";
         if (op->kind == types::BR) {
-            const types::Operation *left = &self->fn->op[op->source_condition - 1];
+            const types::Operation *left = &self->fn->op[condition];
             const types::Value *value = &op->payload.edges[0].args[0];
             const types::Operation *truth = defining(self->fn, value);
             types::int64_t literal;
@@ -939,7 +957,7 @@ impl Scan {
                   (literal != 0) != disjunction))
                 self->offer(types::MUT_LOGICAL, MUTATE_EDGE_VALUE, 0, !disjunction, "", name, "ignore right");
         } else {
-            const types::Operation *right = &self->fn->op[op->source_condition - 1];
+            const types::Operation *right = &self->fn->op[condition];
             types::int64_t literal;
             /* For a pure right literal, forcing its evaluation repeats the original or the swap. */
             if (!literal_operand(self->fn, &op->args[0], &literal) &&
@@ -951,22 +969,25 @@ impl Scan {
         }
     }
 
-    void loop_jump(const types::Operation *op)
+    void loop_jump(const types::Operation *op, types::SourceOperation origin)
     {
-        int breaks = op->source_operation == types::SOURCE_BREAK;
+        int breaks = origin.kind == types::SOURCE_BREAK;
         const char *name = breaks ? "break" : "continue";
         if (!(self->groups & types::MUT_LOOP_JUMP) || op->payload.edges[0].argc)
             return;
-        if (op->source_target && !self->fn->block[op->source_target - 1].argc &&
-            (!breaks || escape_after_break(self->fn, op, op->source_target - 1)))
-            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_target - 1].name,
+        int target = source_index(self->module, self->function, origin.target, types::META_BLOCK);
+        int fallthrough = source_index(self->module, self->function, origin.fallthrough, types::META_BLOCK);
+        int condition = source_index(self->module, self->function, origin.condition, types::META_OPERATION);
+        if (target >= 0 && !self->fn->block[target].argc &&
+            (!breaks || escape_after_break(self->fn, op, (unsigned)target)))
+            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[target].name,
                         name, breaks ? "continue" : "break");
-        if (op->source_fallthrough && !self->fn->block[op->source_fallthrough - 1].argc &&
-            !repeats_loop_jump(self->fn, op) &&
-            (!(self->groups & types::MUT_CONDITION) || !op->source_condition ||
-             is_literal(&self->fn->op[op->source_condition - 1].args[0], 0)) &&
-            (!breaks || escape_after_break(self->fn, op, op->source_fallthrough - 1)))
-            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[op->source_fallthrough - 1].name,
+        if (fallthrough >= 0 && !self->fn->block[fallthrough].argc &&
+            !repeats_loop_jump(self->fn, op, &self->fn->block[fallthrough]) &&
+            (!(self->groups & types::MUT_CONDITION) || condition < 0 ||
+             is_literal(&self->fn->op[condition].args[0], 0)) &&
+            (!breaks || escape_after_break(self->fn, op, (unsigned)fallthrough)))
+            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[fallthrough].name,
                         name, "fall through");
     }
 
@@ -1001,9 +1022,10 @@ impl Scan {
 
     void inspect(const types::Operation *op)
     {
-        int source = op->source_operation;
+        types::SourceOperation origin = abi::ir_meta_source_operation_at(self->module->attributes, op->anchor);
+        unsigned source = origin.kind;
         if (source == types::SOURCE_EXPLICIT && (op->kind == types::BINARY || op->kind == types::COMPARE)) {
-            self->operators(op);
+            self->operators(op, origin.is_unsigned);
             self->constants(op);
             if (op->kind == types::COMPARE)
                 self->relations(op);
@@ -1012,14 +1034,14 @@ impl Scan {
         } else if (source && op->kind == types::CBR) {
             if (abi::strcmp(op->payload.edges[0].label, op->payload.edges[1].label)) {
                 self->offer(types::MUT_BRANCH, MUTATE_SWAP, 0, 0, "", "cbr", "swap successors");
-                self->forced(op);
+                self->forced(op, source);
                 if (source == types::SOURCE_LOGICAL)
-                    self->logical_operator(op);
+                    self->logical_operator(op, origin);
             }
         } else if (source == types::SOURCE_LOGICAL_RIGHT) {
-            self->logical_operator(op);
+            self->logical_operator(op, origin);
         } else if (source == types::SOURCE_BREAK || source == types::SOURCE_CONTINUE) {
-            self->loop_jump(op);
+            self->loop_jump(op, origin);
         } else if (source == types::SOURCE_STRING) {
             self->string_literal(op);
         } else if (source && op->kind == types::RET) {
@@ -1034,11 +1056,11 @@ impl Scan {
                 self->offer(types::MUT_POINTER, MUTATE_OPERAND, 0, 0, "", "ret", "ret null");
             }
         } else if (source == types::SOURCE_PARAMETER) {
-            self->stored_default(op);
+            self->stored_default(op, source);
         } else if (source && (op->kind == types::CALL || op->kind == types::ICALL || op->kind == types::STORE)) {
             self->deletion(op);
             if (op->kind == types::STORE)
-                self->stored_default(op);
+                self->stored_default(op, source);
             else
                 self->call_default(op);
         } else if (source == types::SOURCE_SUBSCRIPT) {
@@ -1050,7 +1072,7 @@ impl Scan {
 }
 
 /* Collect the values of && and || in FN that exactly one operation reads, and not as a condition. */
-static unsigned logical_values(const types::Function *fn, LogicalValue *out)
+static unsigned logical_values(const types::MetaPool *pool, const types::Function *fn, LogicalValue *out)
 {
     unsigned i, k, count = 0;
     for (i = 0; i < fn->operations; ++i) {
@@ -1058,13 +1080,14 @@ static unsigned logical_values(const types::Function *fn, LogicalValue *out)
         const char *value;
         unsigned at = 0, n;
         int join;
-        if (op->kind != types::BR || op->source_operation != types::SOURCE_LOGICAL || op->payload.edges[0].argc != 1)
+        if (op->kind != types::BR || op->payload.edges[0].argc != 1 ||
+            abi::ir_meta_source_operation_at(pool, op->anchor).kind != types::SOURCE_LOGICAL)
             continue;
         join = abi::ir_edge_block(fn, &op->payload.edges[0]);
         if (join < 0 || fn->block[join].argc != 1)
             continue;
         value = fn->def[fn->block[join].param_base].name;
-        if (readers(fn, value, &at) != 1 || !used_as_value(fn, value))
+        if (readers(fn, value, &at) != 1 || !used_as_value(pool, fn, value))
             continue;
         /* A value passed on to another block, such as an arm of ?:, has no operand to invert. */
         reader = &fn->op[at];
@@ -1128,7 +1151,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
                 scan.groups |= suite->selections[i].groups;
         if (scan.groups)
             mark_cycles(fn, cyclic);
-        scan.logical_count = scan.groups & types::MUT_NEGATE ? logical_values(fn, logical) : 0;
+        scan.logical_count = scan.groups & types::MUT_NEGATE ? logical_values(module->attributes, fn, logical) : 0;
         for (o = 0; scan.groups && o < fn->operations; ++o) {
             unsigned before_count = suite->mutant_count;
             scan.operation = o;

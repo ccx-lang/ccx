@@ -119,6 +119,9 @@ static void link_wasm_files(const char *output, const char *const *inputs, unsig
         abi::host_resize(objects[i].bytes, 0);
 }
 
+/* A printed module can contain an origin node for each lowered operation. */
+enum { MAX_TEXT_IR_INPUT = 64 * 1024 * 1024 };
+
 static int run_compile_command(const struct cli::CompileCommand *command)
 {
     const char *format = command->format, *mode = command->mode;
@@ -176,6 +179,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         module_text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
+        module.track_source_origins = emit_ir && command->source_origins;
         abi::module_parse_single(input, module_text, &target, &module, coverage_map ? &coverage : nullptr,
                                  command->wasm_exports, command->wasm_export_count, &owners);
         if (exe) {
@@ -187,7 +191,10 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             }
         }
     } else {
-        char *source = abi::host_read(input);
+        types::size_t input_size;
+        char *source = (char *)abi::host_read_bounded(input, &input_size, MAX_TEXT_IR_INPUT, 0);
+        if (abi::memchr(source, 0, input_size))
+            abi::fail((source::Location){input, 0, 0}, "NUL in text input", nullptr);
         abi::parser_init(&p, input, source);
         abi::ir_parse(&module, &p);
         abi::host_resize(source, 0);

@@ -3938,11 +3938,10 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
     if (call->type != types::VOID) {
         out->operation(f, b, index);
         types::Operation *op = &out->operations[out->op_count - 1];
-        abi::ir_meta_rewrite(out->attributes, op->anchor);
+        abi::ir_meta_synthesize(out->attributes, op->anchor);
         abi::ir_meta_rewrite(out->attributes, out->definitions[op->result].anchor);
         op->kind = call->type == types::PTR ? types::PTRADD : types::BINARY;
         abi::strcpy(op->name, call->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
-        op->source_operation = 0;
         op->heap_origin = 0;
         op->argc = 0;
         op->args[0] = callee->op[end].args[0];

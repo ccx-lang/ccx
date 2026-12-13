@@ -91,6 +91,104 @@ for target in riscv64-linux-lp64 aarch64-macos-lp64 wasm32-none; do
     done
 done
 
+cat > "$tmp/operation-positions.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+!9 = x.effects {load: op(@read^entry:0), store: op(@write^entry:0), exit: op(@write^entry:1)}
+func @write(%address: ptr, %input: i32) -> void {
+entry:
+  store volatile i32 %address, %input, align 4 !x.resume(op(^entry:1))
+  ret
+}
+func @read(%address: ptr) -> i32 {
+entry:
+  %result = load volatile i32 %address, align 4
+  ret %result
+}
+IR
+for level in 0 1; do
+    "$ccx" "-O$level" --emit=ir "$tmp/operation-positions.ir" -o "$tmp/positions-once.ir"
+    "$ccx" "-O$level" --emit=ir "$tmp/positions-once.ir" -o "$tmp/positions-twice.ir"
+    cmp "$tmp/positions-once.ir" "$tmp/positions-twice.ir"
+    grep -Fxq '!1 = x.effects {exit: op(@write^entry:1), load: op(@read%result), store: op(@write^entry:0)}' "$tmp/positions-twice.ir"
+    grep -Fq '!x.resume(op(@write^entry:1))' "$tmp/positions-twice.ir"
+    "$ccx" "-O$level" --emit=ir --ir-meta=none "$tmp/positions-twice.ir" -o "$tmp/positions-plain.ir"
+    "$ccx" "-O$level" --emit=obj "$tmp/positions-twice.ir" -o "$tmp/positions-annotated.o"
+    "$ccx" "-O$level" --emit=obj "$tmp/positions-plain.ir" -o "$tmp/positions-plain.o"
+    cmp "$tmp/positions-annotated.o" "$tmp/positions-plain.o"
+done
+
+cat > "$tmp/source-references.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+!4 = distinct src.construct {kind: "if", loc: "source.ccx":3:2}
+!9 = distinct src.operation {kind: "continue", loc: "source.ccx":4:3, parent: !4, unsigned: false, target: @f^live, fallthrough: @f^unused, condition: op(@f^entry:1)}
+!10 = distinct src.operation {kind: "break", loc: "source.ccx":5:3, parent: !4, unsigned: false, target: @f^live, fallthrough: @f^arm, condition: op(@f^unused:0)}
+func @f(%choice: i32, %address: ptr) -> i32 {
+prefix:
+  store volatile i32 %address, 0, align 4
+  br entry
+entry:
+  store volatile i32 %address, 1, align 4
+  br dispatch
+dispatch:
+  cbr i32 %choice, arm, live
+unused:
+  ret 3
+arm:
+  ret 5 !origin(!9)
+live:
+  ret 7 !origin(!10)
+}
+IR
+"$ccx" -O0 --emit=ir --ir-meta=origin "$tmp/source-references.ir" -o "$tmp/source-original.ir"
+grep -Fq 'condition: op(@f^entry:1), fallthrough: @f^unused' "$tmp/source-original.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/source-references.ir" -o "$tmp/source-optimized.ir"
+grep -Fq 'condition: op(@f^prefix:2), fallthrough: none' "$tmp/source-optimized.ir"
+grep -Fq 'condition: none, fallthrough: @f^arm, kind: "break", loc: "source.ccx":5:3, target: @f^live' "$tmp/source-optimized.ir"
+grep -Fq 'ret 5 !origin(' "$tmp/source-optimized.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/source-optimized.ir" -o "$tmp/source-round-trip.ir"
+cmp "$tmp/source-optimized.ir" "$tmp/source-round-trip.ir"
+
+{
+    # Keep the IR small in memory while exercising the file input boundary.
+    dd if=/dev/zero bs=1048576 count=16 2>/dev/null | tr '\000' ' '
+    printf '\n'
+    cat "$tmp/source-optimized.ir"
+} > "$tmp/large-origins.ir"
+"$ccx" --emit=ir --ir-meta=origin "$tmp/large-origins.ir" -o "$tmp/large-round-trip.ir"
+cmp "$tmp/source-optimized.ir" "$tmp/large-round-trip.ir"
+
+cat > "$tmp/control.ccx" <<'CCX'
+module tests.source_origins;
+int main(void)
+{
+    int sum = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (i == 2 && sum == 1)
+            continue;
+        if (i == 4)
+            break;
+        sum += i;
+    }
+    return sum == 4 ? 0 : 1;
+}
+CCX
+for level in 0 1; do
+    "$ccx" "-O$level" --emit=ir --ir-meta=origin "$tmp/control.ccx" -o "$tmp/control-origins.ir"
+    "$ccx" -O0 --emit=ir --ir-meta=origin "$tmp/control-origins.ir" -o "$tmp/control-round-trip.ir"
+    cmp "$tmp/control-origins.ir" "$tmp/control-round-trip.ir"
+    "$ccx" -O0 --emit=ir --ir-meta=none "$tmp/control-origins.ir" -o "$tmp/control-stripped.ir"
+    "$ccx" "-O$level" --emit=ir "$tmp/control.ccx" -o "$tmp/control-plain.ir"
+    cmp "$tmp/control-stripped.ir" "$tmp/control-plain.ir"
+    if [ "$level" -eq 0 ]; then
+        # The alternate continue exits at b4 and the alternate break repeats at b3.
+        # Their enclosing conditions' false edges enter b9 and b11 respectively.
+        grep -Eq 'src.operation \{condition: op\(@main\^b7:0\), fallthrough: @main\^b9, kind: "continue".*target: @main\^b4,' "$tmp/control-origins.ir"
+        grep -Eq 'src.operation \{condition: op\(@main\^b9:2\), fallthrough: @main\^b11, kind: "break".*target: @main\^b3,' "$tmp/control-origins.ir"
+    fi
+done
+
 cat > "$tmp/interleaved.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -303,6 +401,8 @@ reject_attribute 'IR attribute local reference requires a function body: missing
 reject_attribute 'unknown IR attribute block: missing' '!1 = x.check {block: @f^missing}' 'func @f() -> void { entry: ret }'
 reject_attribute 'unknown IR attribute definition: missing' '!1 = x.check {definition: @f%missing}' 'func @f() -> void { entry: ret }'
 reject_attribute 'IR attribute operation requires an instruction result: arg' '!1 = x.check {instruction: op(@f%arg)}' 'func @f(%arg: i32) -> i32 { entry: ret %arg }'
+reject_attribute 'IR attribute operation position is outside its block: entry' '!1 = x.check {instruction: op(@f^entry:1)}' 'func @f() -> void { entry: ret }'
+reject_attribute 'unknown IR attribute block: missing' '!1 = x.check {instruction: op(@f^missing:0)}' 'func @f() -> void { entry: ret }'
 reject_attribute 'duplicate IR attribute field' '!1 = x.check {a: 1, a: 2}'
 reject_attribute 'invalid IR attribute hex byte' '!1 = x.check {bytes: x"a"}'
 reject_attribute 'unterminated quoted IR attribute value' '!1 = x.check {name: "missing}'
