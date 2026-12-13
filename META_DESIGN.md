@@ -193,18 +193,18 @@ int      meta_locate(MetaIndex *, AnchorId, unsigned *block, unsigned *op);     
 
 ### 1.7 文本 IR 语法
 
-语法是通用的，新增种类不需要改解析器。下例用 `heap.at` 示意计划中的 `loop` 节点和挂载：
+语法是通用的，新增种类不需要改解析器。下例示意 `loop` 节点和挂载：
 
 ```
 !1 = distinct src.construct {kind: "function", loc: "bench.ccx":38:1}
 !2 = distinct src.construct {kind: "foreach", loc: "bench.ccx":41:5, parent: !1}
 !3 = distinct src.construct {kind: "heap.subscript", loc: "bench.ccx":42:13, parent: !2}
-!4 = distinct loop {source: !2, trip.max: 1024, unrolled: 4}
+!4 = distinct loop {heap.views: 0, unrolled: 0, versions: 0}
 
 func @sum(%h: i64, %n: i64) -> i64 !origin(!1) {
 entry:
   br head(0, 0)
-head(%i: i64, %s: i64) !loop(!4):
+head(%i: i64, %s: i64) !loop(!4) !origin(!2):
   ...
   cbr i32 %c, body, exit !origin(!2) !hint.prob(1023:1)
 body:
@@ -373,6 +373,8 @@ body:
 S2 通过源码 IR 的显式出处输出和 `-O0` 变异使用该结构。S6 在启用 `-O1` 变异前验证优化后的目标块和贯穿块引用，并处理复制体及退役引用。
 
 S3 把分配、句柄读取、下标、长度和释放保留为核心 IR 操作，选指及宿主 C 输出前再降低为普通访存或运行时调用。外提只复用在循环中保持稳定的所有者。栈槽的非空赋值都来自步长一致的受管分配时，外提使用已证实的常量步长，其余情况从运行时取得实际步长。每次访问检查无符号下标。循环中有可能改变句柄状态的调用时，只有来源能追溯到分配的句柄才可外提，每个访问点也检查快照的句柄代次。外提生成的比较以 `heap.length` 为长度来源，普通循环版本化由此识别已展开的受管检查。合成锚点记录来历，剥离 meta 后仍可按同样规则优化。[受管 IR](DESIGN.md#文本-ir)
+
+S4 将 `loop` 作为独立节点挂在循环头块上。`heap.views`、`unrolled` 和 `versions` 分别记录已成功完成的外提、展开和版本化次数。循环出处沿同一锚点的 `origin` 读取。原地改写和移动保留循环身份，版本化副本引用同一节点。跳过仍有自然回边的转发头时，后继沿用原节点。涉及两个活跃循环身份的转发保留原控制流。回边消失后，旧身份不会转给后续循环。`code`、`origin` 和 `all` 保留循环计数，`none` 可丢弃计数并保留程序语义。输入中的计数只参与预算判定，循环结构、边界证明和容量仍由优化器核对。[循环边界回归](tests/span_loop_versioning.sh)
 
 P0-3 已由 `7666e29` 窄修复，S3 在 P7 的受管循环之前从结构上取代它。S7 随 P5 的 MIR 实施。
 

@@ -56,7 +56,7 @@ for args, output, status in (([], b"", 42), (["short"], b"+++", None),
                              (["empty", "view"], b"+", None),
                              (["offset", "out", "of-bounds"], b"", None),
                              (["fast", "with", "side", "effects"], b"++", 8),
-                             (["bounds", "in", "the", "fourth", "loop"], b"", None)):
+                             (["bounds", "in", "the", "fifth", "loop"], b"", None)):
     original, optimized = (subprocess.run([*prefix, image, *args], capture_output=True)
                            for image in (first, second))
     if status is None:
@@ -68,16 +68,35 @@ for args, output, status in (([], b"", 42), (["short"], b"+++", None),
 PY
 fi
 
-"$ccx" --target="$target" -O1 --emit=ir "$source" -o "$tmp/first.ir"
-"$ccx" --target="$target" -O1 --emit=ir "$tmp/first.ir" -o "$tmp/second.ir"
+"$ccx" --target="$target" -O1 --emit=ir --ir-meta=code "$source" -o "$tmp/first.ir"
+"$ccx" --target="$target" -O1 --emit=ir --ir-meta=code "$tmp/first.ir" -o "$tmp/second.ir"
+"$ccx" --emit=ir --ir-meta=code "$tmp/first.ir" -o "$tmp/round-trip.ir"
+cmp "$tmp/first.ir" "$tmp/round-trip.ir"
+sed -e '/^static U64 add_bias(/,/^}/d' -e 's/U64 total = add_bias(count);/U64 total = count + 1;/' \
+    "$source" > "$tmp/no-inline.ccx"
+"$ccx" --target="$target" -O1 --emit=ir --ir-meta=code "$tmp/no-inline.ccx" -o "$tmp/no-inline.ir"
 for name in sum visible_sum shifted budgeted_sum; do
     sed -n "/^local func @ccx\.module\.tests\.span_loop_versioning\.$name(/,/^}/p" \
         "$tmp/first.ir" > "$tmp/$name.ir"
 done
 
-# A scalar call was inlined, but the cumulative budget still covers only three loops.
+# Each of the five checked loops gets one version with or without the inlined call.
 grep -Eq '^  %ccx\.inline\.[0-9]+ = add\.wrap\.i64' "$tmp/budgeted_sum.ir"
-test "$(grep -Ec '^  %ccx\.bound\.value\.[0-9]+ = cmp lt\.u i64 %a0, %a[12]$' "$tmp/budgeted_sum.ir")" -eq 3
+python3 - "$tmp/first.ir" "$tmp/second.ir" "$tmp/no-inline.ir" <<'PY'
+from collections import Counter
+from pathlib import Path
+import re
+import sys
+
+for path in sys.argv[1:]:
+    text = Path(path).read_text()
+    function = re.search(r'^local func @ccx\.module\.tests\.span_loop_versioning\.budgeted_sum\(.*?^}',
+                         text, re.MULTILINE | re.DOTALL)[0]
+    versions = Counter(re.findall(r'!loop\(!([0-9]+)\):$', function, re.MULTILINE))
+    assert sorted(versions.values()) == [2] * 5, (path, versions)
+    for label in versions:
+        assert f'!{label} = distinct loop {{heap.views: 0, unrolled: 0, versions: 1}}' in text, path
+PY
 
 for name in sum visible_sum; do
     test "$(grep -c '^  cbr .*ccx\.bound\.fast\.' "$tmp/$name.ir")" -eq 2
@@ -85,13 +104,7 @@ for name in sum visible_sum; do
     grep -Eq '^ccx\.bound\.fast\.[0-9]+\(.+: ptr' "$tmp/$name.ir"
 done
 if grep -q 'ccx\.bound\.fast\.' "$tmp/shifted.ir"; then exit 1; fi
-# Re-optimizing an existing fast/slow pair must preserve its version count.
-count_original_versions()
-{
-    sed '/^local func @ccx\.module\.tests\.span_loop_versioning\.budgeted_sum(/,/^}/d' "$1" |
-        grep -c '^ccx\.bound\.fast\.'
-}
-test "$(count_original_versions "$tmp/first.ir")" -eq "$(count_original_versions "$tmp/second.ir")"
+test "$(grep -c '^ccx\.bound\.fast\.' "$tmp/first.ir")" -eq "$(grep -c '^ccx\.bound\.fast\.' "$tmp/second.ir")"
 
 "$ccx" --target="$target" -O1 --emit=ir benchmarks/loop_managed.ccx -o "$tmp/managed.ir"
 python3 - "$tmp/managed.ir" <<'PY'

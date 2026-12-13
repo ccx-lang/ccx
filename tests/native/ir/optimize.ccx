@@ -156,8 +156,8 @@ static void named(const types::Value *v, const char *name)
     assert(!abi::strcmp(v->name, name));
 }
 
-static types::Function *heap_loop(const char *initialize, const char *before_loop, const char *in_loop,
-                                 const char *load_handle, const char *declarations)
+static types::Function *parse_heap_loop(const char *initialize, const char *before_loop, const char *in_loop,
+                                       const char *load_handle, const char *declarations)
 {
     char text[4096];
     abi::strcpy(text, "ir 1\ntarget riscv64-linux-lp64\n"
@@ -181,9 +181,24 @@ static types::Function *heap_loop(const char *initialize, const char *before_loo
     abi::strcat(text, before_loop);
     abi::strcat(text, "  br head(0)\n}\n");
     parse(text);
-    types::Function *f = function("access");
+    return function("access");
+}
+
+static types::Function *heap_loop(const char *initialize, const char *before_loop, const char *in_loop,
+                                 const char *load_handle, const char *declarations)
+{
+    types::Function *f = parse_heap_loop(initialize, before_loop, in_loop, load_handle, declarations);
     run_passes();
     return f;
+}
+
+static void seed_loop_count(types::Function *f, const char *label, types::LoopTransform kind, unsigned count)
+{
+    int index = abi::ir_block(f, label);
+    assert(index >= 0);
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    for (unsigned i = 0; i < count; ++i)
+        abi::ir_meta_count_loop_transform(pool, &f->block[index], kind);
 }
 
 #test
@@ -331,6 +346,24 @@ void queries_the_stride_when_heap_allocations_disagree(void)
     assert(stride->kind == types::CALL && !abi::strcmp(stride->name, "__ccx_heap_stride"));
     const types::Operation *handle = defining(f, stride->args[0].name);
     assert(handle->kind == types::HEAP_LOAD && !abi::strcmp(handle->args[0].name, "slot"));
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void respects_the_remaining_heap_view_budget_at_each_loop(void)
+{
+    load_target();
+    for (unsigned used = 7; used <= 8; ++used) {
+        types::Function *f = parse_heap_loop("  store i64 %slot, %handle, align 8\n", "", "",
+                                             "  %h = heap.load %slot, align 8\n", "");
+        seed_loop_count(f, "head", types::LOOP_TRANSFORM_HEAP_VIEW, used);
+        run_passes();
+        unsigned accesses = used == 7 ? 0 : 2;
+        assert(count(f, types::HEAP_AT) == accesses);
+        assert(abi::ir_meta_loop_count(module.attributes, block(f, "head")->anchor, types::LOOP_TRANSFORM_HEAP_VIEW) == 8);
+        run_passes();
+        assert(count(f, types::HEAP_AT) == accesses);
+    }
 }
 
 static types::uint64_t profile_ticks;
@@ -637,6 +670,21 @@ void preserves_unrolled_effect_order_and_final_header_values(void)
     const types::Function *zero = function("zero");
     assert(!count(zero, types::CBR) && count(zero, types::CALL) == 1);
     literal(&defining(zero, "head_trace")->args[0], 9);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_unroll_budgets_independent_for_two_eligible_loops(void)
+{
+    load_target();
+    parse(abi::host_read("tests/ir/unroll_fixed.ir"));
+    types::Function *fixed = function("fixed"), *zero = function("zero");
+    seed_loop_count(fixed, "head", types::LOOP_TRANSFORM_UNROLL, 4);
+    seed_loop_count(zero, "head", types::LOOP_TRANSFORM_UNROLL, 3);
+    run_passes();
+    assert(count(fixed, types::CBR) == 1 && count(fixed, types::CALL) == 2);
+    assert(count(zero, types::CBR) == 0 && count(zero, types::CALL) == 1);
+    assert(abi::ir_meta_loop_count(module.attributes, block(fixed, "head")->anchor, types::LOOP_TRANSFORM_UNROLL) == 4);
 }
 
 static void fixed_loop_text(const char *name, const char *initial, const char *predicate,
@@ -3219,15 +3267,113 @@ void reuses_only_matching_local_pure_expressions(void)
 
 #test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
-void limits_checked_loop_versions_per_pass(void)
+void counts_checked_loop_versions_independently_across_passes(void)
 {
-    optimize(abi::host_read("tests/ir/checked_loop_versions.ir"));
-    const types::Function *f = function("checked_loops");
-    /* Three transition stores, four checked bodies and three fast bodies. */
-    assert(count(f, types::STORE) == 10 && count(f, types::UNREACHABLE) == 1);
-    run_passes();
-    /* The fourth loop can be optimized on a later pass. */
+    const char *fixture = abi::host_read("tests/ir/checked_loop_versions.ir");
+    optimize(fixture);
+    types::Function *f = function("checked_loops");
+    /* Three transition stores and four pairs of checked and fast bodies. */
     assert(count(f, types::STORE) == 11 && count(f, types::UNREACHABLE) == 1);
+    run_passes();
+    assert(count(f, types::STORE) == 11 && count(f, types::UNREACHABLE) == 1);
+
+    parse(fixture);
+    f = function("checked_loops");
+    seed_loop_count(f, "head1", types::LOOP_TRANSFORM_VERSION, 3);
+    seed_loop_count(f, "head2", types::LOOP_TRANSFORM_VERSION, 2);
+    run_passes();
+    assert(count(f, types::STORE) == 10 && count(f, types::UNREACHABLE) == 1);
+    assert(abi::ir_meta_loop_count(module.attributes, block(f, "head1")->anchor, types::LOOP_TRANSFORM_VERSION) == 3);
+    assert(abi::ir_meta_loop_count(module.attributes, block(f, "head2")->anchor, types::LOOP_TRANSFORM_VERSION) == 3);
+    assert(abi::ir_meta_loop_count(module.attributes, block(f, "head3")->anchor, types::LOOP_TRANSFORM_VERSION) == 1);
+    run_passes();
+    assert(count(f, types::STORE) == 10 && count(f, types::UNREACHABLE) == 1);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_the_budget_when_forwarding_an_empty_loop_header(void)
+{
+    load_target();
+    for (unsigned distinct_successor = 0; distinct_successor < 2; ++distinct_successor) {
+        start_text();
+        put("!3 = distinct loop {heap.views: 0, unrolled: 0, versions: 3}\n");
+        if (distinct_successor)
+            put("!4 = distinct loop {heap.views: 0, unrolled: 0, versions: 0}\n");
+        put("func @checked(%out: ptr, %limit: i64, %length: i64, %inner: i32) -> void {\n"
+            "entry:\n  br gate(0)\n"
+            "gate(%gate_index: i64) !loop(!3):\n  br relay(%gate_index)\n"
+            "relay(%relay_index: i64):\n  br head(%relay_index)\n"
+            "head(%i: i64)");
+        if (distinct_successor)
+            put(" !loop(!4)");
+        put(":\n  %more = cmp lt.u i64 %i, %limit\n  cbr i32 %more, check, exit\n"
+            "check:\n  %inside = cmp lt.u i64 %i, %length\n  cbr i32 %inside, body, trap\n"
+            "body:\n  store volatile i64 %out, %i, align 8\n  %next = add.wrap.i64 %i, 1\n");
+        if (distinct_successor)
+            put("  cbr i32 %inner, head(%next), gate(%next)\n");
+        else
+            put("  br gate(%next)\n");
+        put("exit:\n  ret\ntrap:\n  unreachable\n}\n");
+        parse(text);
+        types::Function *f = function("checked");
+        unsigned loop = abi::ir_meta_loop_id(module.attributes, block(f, "gate")->anchor);
+        assert(loop);
+        run_passes();
+        assert(count(f, types::STORE) == 1 && count(f, types::UNREACHABLE) == 1);
+        if (distinct_successor) {
+            assert(abi::ir_meta_loop_id(module.attributes, block(f, "gate")->anchor) == loop);
+            assert(abi::ir_meta_loop_id(module.attributes, block(f, "head")->anchor) != loop);
+        } else {
+            assert(abi::ir_block(f, "gate") < 0 && abi::ir_block(f, "relay") < 0);
+            assert(abi::ir_meta_loop_id(module.attributes, block(f, "head")->anchor) == loop);
+            assert(abi::ir_meta_loop_count(module.attributes, block(f, "head")->anchor, types::LOOP_TRANSFORM_VERSION) == 3);
+        }
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void lets_linear_blocks_merge_after_their_old_loops_disappear(void)
+{
+    load_target();
+    for (unsigned distinct = 0; distinct < 2; ++distinct) {
+        start_text();
+        put("!1 = distinct loop {heap.views: 0, unrolled: 0, versions: 1}\n"
+            "!2 = distinct loop {heap.views: 2, unrolled: 0, versions: 0}\n"
+            "func @chain(%out: ptr) -> void {\nentry !loop(!1):\n"
+            "  store volatile i32 %out, 1\n  br middle\n"
+            "middle:\n  store volatile i32 %out, 2\n  br last\n");
+        put(distinct ? "last !loop(!2):\n" : "last !loop(!1):\n");
+        put("  store volatile i32 %out, 3\n  br exit\nexit:\n  ret\n}\n");
+        parse(text);
+        run_passes();
+        const types::Function *f = function("chain");
+        assert(abi::ir_block(f, "middle") < 0 && count(f, types::STORE) == 3);
+        assert(abi::ir_meta_loop_count(module.attributes, block(f, "entry")->anchor, types::LOOP_TRANSFORM_VERSION) == 1);
+        assert(f->blocks == 2 && abi::ir_block(f, "last") < 0);
+        assert(abi::ir_meta_loop_count(module.attributes, block(f, "entry")->anchor, types::LOOP_TRANSFORM_HEAP_VIEW) == 0);
+    }
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void does_not_spend_a_later_loops_budget_when_an_earlier_loop_disappears(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+             "!1 = distinct loop {heap.views: 0, unrolled: 0, versions: 3}\n"
+             "func @checked(%out: ptr, %limit: i64, %length: i64) -> void {\n"
+             "entry:\n  br finished_head\n"
+             "finished_head !loop(!1):\n  cbr i32 0, finished_body, head(0)\n"
+             "finished_body:\n  store volatile i64 %out, 42\n  br finished_head\n"
+             "head(%i: i64):\n  %more = cmp lt.u i64 %i, %limit\n  cbr i32 %more, check, exit\n"
+             "check:\n  %inside = cmp lt.u i64 %i, %length\n  cbr i32 %inside, body, trap\n"
+             "body:\n  store volatile i64 %out, %i, align 8\n  %next = add.wrap.i64 %i, 1\n  br head(%next)\n"
+             "exit:\n  ret\ntrap:\n  unreachable\n}\n");
+    const types::Function *f = function("checked");
+    assert(abi::ir_block(f, "finished_head") < 0 && abi::ir_block(f, "finished_body") < 0);
+    assert(count(f, types::STORE) == 2 && count(f, types::UNREACHABLE) == 1);
+    assert(abi::ir_meta_loop_count(module.attributes, block(f, "head")->anchor, types::LOOP_TRANSFORM_VERSION) == 1);
 }
 
 #test

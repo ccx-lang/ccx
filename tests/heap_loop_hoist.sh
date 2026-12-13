@@ -84,7 +84,7 @@ expect_42()
     fi
 }
 
-"$ccx" --target="$target" --emit=ir -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
+"$ccx" --target="$target" --emit=ir --ir-meta=code -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
 for name in stable_after_call maybe_access later_preheader trap_at_access; do
     sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"
     test "$(grep -c ' = heap.length ' "$tmp/function.ir")" -eq 1
@@ -111,11 +111,14 @@ test "$(grep -c ' = heap.at ' "$tmp/function.ir")" -eq 2
 sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.returned_owner_after_call(/,/^}/p' "$tmp/heap_loop.ir" > "$tmp/function.ir"
 test "$(grep -c ' = heap.at ' "$tmp/function.ir")" -eq 1
 "$ccx" --target="$target" --emit=ir --ir-meta=none -O0 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_unoptimized.ir"
-"$ccx" --emit=ir -O1 "$tmp/heap_unoptimized.ir" -o "$tmp/heap_text.ir"
+"$ccx" --emit=ir --ir-meta=code -O1 "$tmp/heap_unoptimized.ir" -o "$tmp/heap_text.ir"
 cmp "$tmp/heap_loop.ir" "$tmp/heap_text.ir"
 "$ccx" --target="$target" --emit=ir --ir-meta=origin -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_origin.ir"
+"$ccx" --emit=ir --ir-meta=code -O0 "$tmp/heap_origin.ir" -o "$tmp/heap_code.ir"
+cmp "$tmp/heap_text.ir" "$tmp/heap_code.ir"
+"$ccx" --emit=ir --ir-meta=none -O0 "$tmp/heap_text.ir" -o "$tmp/heap_core.ir"
 "$ccx" --emit=ir --ir-meta=none -O0 "$tmp/heap_origin.ir" -o "$tmp/heap_stripped.ir"
-cmp "$tmp/heap_text.ir" "$tmp/heap_stripped.ir"
+cmp "$tmp/heap_core.ir" "$tmp/heap_stripped.ir"
 "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/heap_text.ir" -o "$tmp/heap_reoptimized.ir"
 if grep -q '^ccx\.bound\.fast\.' "$tmp/heap_reoptimized.ir"; then exit 1; fi
 

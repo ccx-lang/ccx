@@ -105,6 +105,34 @@ void retrieves_the_origin_attachment_by_anchor(void)
     attributes::release(&pool);
 }
 
+#test
+void shares_loop_counts_with_clones_and_retains_them_across_rewrites(void)
+{
+    types::MetaPool pool = {0};
+    types::Block first = {0}, independent = {0};
+    first.loc = independent.loc = here;
+    abi::ir_meta_track_loop(&pool, &first);
+    abi::ir_meta_track_loop(&pool, &first);
+    abi::ir_meta_track_loop(&pool, &independent);
+    assert(first.anchor && independent.anchor != first.anchor && pool.nodes.count == 2);
+    abi::ir_meta_count_loop_transform(&pool, &first, types::LOOP_TRANSFORM_VERSION);
+
+    types::Block clone = first;
+    clone.anchor = abi::ir_meta_clone(&pool, first.anchor, 0, here);
+    assert(clone.anchor && clone.anchor != first.anchor);
+    abi::ir_meta_rewrite(&pool, clone.anchor);
+    abi::ir_meta_count_loop_transform(&pool, &clone, types::LOOP_TRANSFORM_HEAP_VIEW);
+    abi::ir_meta_count_loop_transform(&pool, &clone, types::LOOP_TRANSFORM_UNROLL);
+    assert(!abi::ir_meta_bind_loop(&pool, &independent, abi::ir_meta_loop_id(&pool, clone.anchor)));
+    unsigned survivor = abi::ir_meta_merge(&pool, 0, clone.anchor, here);
+    assert(abi::ir_meta_loop_count(&pool, first.anchor, types::LOOP_TRANSFORM_HEAP_VIEW) == 1);
+    assert(abi::ir_meta_loop_count(&pool, survivor, types::LOOP_TRANSFORM_VERSION) == 1);
+    assert(abi::ir_meta_loop_count(&pool, survivor, types::LOOP_TRANSFORM_UNROLL) == 1);
+    assert(abi::ir_meta_loop_count(&pool, clone.anchor, types::LOOP_TRANSFORM_VERSION) == 0);
+    assert(abi::ir_meta_loop_count(&pool, independent.anchor, types::LOOP_TRANSFORM_VERSION) == 0);
+    attributes::release(&pool);
+}
+
 #test[exit=1]
 void rejects_out_of_scope_registered_attachments(void)
 {

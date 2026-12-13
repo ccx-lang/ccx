@@ -179,7 +179,7 @@ for level in 0 1; do
     "$ccx" -O0 --emit=ir --ir-meta=origin "$tmp/control-origins.ir" -o "$tmp/control-round-trip.ir"
     cmp "$tmp/control-origins.ir" "$tmp/control-round-trip.ir"
     "$ccx" -O0 --emit=ir --ir-meta=none "$tmp/control-origins.ir" -o "$tmp/control-stripped.ir"
-    "$ccx" "-O$level" --emit=ir "$tmp/control.ccx" -o "$tmp/control-plain.ir"
+    "$ccx" "-O$level" --emit=ir --ir-meta=none "$tmp/control.ccx" -o "$tmp/control-plain.ir"
     cmp "$tmp/control-stripped.ir" "$tmp/control-plain.ir"
     if [ "$level" -eq 0 ]; then
         # The alternate continue exits at b4 and the alternate break repeats at b3.
@@ -418,6 +418,15 @@ reject_attribute 'IR attribute local reference requires a function name' 'global
 reject_attribute 'IR range attachment exceeds the width of its integer value' 'func @f(%x: i32 !fact.range(0..4294967296)) -> i32 { entry: ret %x }'
 reject_attribute 'IR range attachment exceeds the width of its integer value' 'func @f(%p: ptr !fact.range(0..2)) -> void { entry: ret }'
 reject_attribute 'IR source construct must be distinct' '!1 = src.construct {kind: "function", loc: "f.ccx":1:1}'
+reject_attribute 'IR loop node must be distinct' '!1 = loop {heap.views: 0, unrolled: 0, versions: 0}'
+reject_attribute 'IR loop count is outside the unsigned 32-bit range' \
+    '!1 = distinct loop {heap.views: 0, unrolled: -1, versions: 0}'
+reject_attribute 'IR loop count is outside the unsigned 32-bit range' \
+    '!1 = distinct loop {heap.views: 4294967296, unrolled: 0, versions: 0}'
+reject_attribute 'IR loop attachment requires a loop node' '!1 = x.not_loop {}' \
+    'func @f() -> void { entry !loop(!1): ret }'
+reject_attribute 'IR attachment kind is not allowed on this entity' \
+    '!1 = distinct loop {heap.views: 0, unrolled: 0, versions: 0}' 'func @f() -> void !loop(!1) { entry: ret }'
 reject_attribute 'IR attribute node has the wrong fields' '!1 = distinct src.construct {kind: "function"}'
 reject_attribute 'IR source construct requires a source construct parent' '!1 = x.sample {}' \
     '!2 = distinct src.construct {kind: "if", loc: "f.ccx":1:1, parent: !1}'

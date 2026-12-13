@@ -151,9 +151,6 @@ static void profile_loop_phase(LoopProfile *profile, unsigned phase)
 typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
     ControlFlowAnalysis flow;
-    /* Both function pipelines spend from the same per-function budget. */
-    unsigned char bound_versions[types::MAX_FUNCS];
-    unsigned function_index;
     int fast_memcpy, split_aggregates, heap_views;
     unsigned pointer_width;
     const types::Target *target;
@@ -1424,13 +1421,13 @@ static int find_forwarders(types::Function *f, const Reachability *r, const Live
 }
 
 static int thread_edge(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
-                       types::Edge *edge)
+                       types::Edge *edge, const unsigned *loop_ids, types::MetaPool *attributes)
 {
     unsigned b = (unsigned)abi::ir_edge_block(f, edge), remaining = f->blocks;
     const types::Value *incoming = edge->args;
     const types::Edge *outgoing;
     types::Value buffer[2][types::MAX_ARGS];
-    unsigned slot = 0, a;
+    unsigned slot = 0, a, loop = 0;
     if (!forward[b])
         return 0;
     do {
@@ -1438,6 +1435,11 @@ static int thread_edge(types::Function *f, const types::Edge *const forward[type
         /* A cycle consisting entirely of forwarding blocks must keep its control flow. */
         if (!remaining--)
             return 0;
+        if (loop_ids[b]) {
+            if (loop && loop != loop_ids[b])
+                return 0;
+            loop = loop_ids[b];
+        }
         outgoing = forward[b];
         for (a = 0; a < outgoing->argc; ++a) {
             const types::Value *value = &outgoing->args[a];
@@ -1453,6 +1455,8 @@ static int thread_edge(types::Function *f, const types::Edge *const forward[type
         slot ^= 1;
         b = (unsigned)abi::ir_edge_block(f, outgoing);
     } while (forward[b]);
+    if (loop && !abi::ir_meta_bind_loop(attributes, &f->block[b], loop))
+        return 0;
     abi::ir_set_edge(f, edge, b);
     abi::ir_resize_edge(&f->operand_pool, edge, outgoing->argc);
     for (a = 0; a < edge->argc; ++a)
@@ -1463,32 +1467,67 @@ static int thread_edge(types::Function *f, const types::Edge *const forward[type
 enum { THREADED_EDGE = 1, FOLDED_BRANCH = 2 };
 
 static unsigned thread_successors(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
-                                  unsigned block)
+                                  unsigned block, const unsigned *loop_ids, types::MetaPool *attributes)
 {
     types::Operation *op = &f->op[f->block[block].end - 1];
     unsigned changes = 0;
     for (unsigned e = 0; e < edge_count(op); ++e)
-        changes |= (unsigned)thread_edge(f, forward, &op->payload.edges[e]);
+        changes |= (unsigned)thread_edge(f, forward, &op->payload.edges[e], loop_ids, attributes);
     return changes | (fold_branch(op) ? FOLDED_BRANCH : 0);
 }
 
-static unsigned thread_forwarders(types::Function *f, const Reachability *r, const Liveness *l)
+static const types::IRDominance *analyze_dominance(ControlFlowAnalysis *analysis, const types::IRGraph *graph);
+
+/* A removed backedge can turn an old loop header into a plain forwarder.
+   Only headers with a current natural backedge carry a budget to a successor. */
+static void forwarding_loop_ids(types::Function *f, PassState *state, const Reachability *r,
+                                const types::Edge *const forward[types::MAX_BLOCKS], unsigned *loop_ids)
+{
+    unsigned b;
+    for (b = 0; b < f->blocks; ++b)
+        if (forward[b] && f->block[b].anchor && abi::ir_meta_loop_id(state->attributes, f->block[b].anchor))
+            break;
+    if (b == f->blocks)
+        return;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    const types::IRDominance *dom = analyze_dominance(&state->flow, graph);
+    for (b = 0; b < f->blocks; ++b) {
+        unsigned anchor = f->block[b].anchor;
+        unsigned id = abi::ir_meta_loop_id(state->attributes, anchor);
+        if (!id || !r->seen[b])
+            continue;
+        for (unsigned edge = graph->incoming[b]; edge; edge = graph->next[edge - 1]) {
+            unsigned pred = (edge - 1) / 2;
+            if (r->seen[pred] && abi::ir_dominates(dom, b, pred)) {
+                loop_ids[b] = id;
+                break;
+            }
+        }
+        if (!loop_ids[b])
+            abi::ir_meta_detach_loop(state->attributes, anchor);
+    }
+}
+
+static unsigned thread_forwarders(types::Function *f, PassState *state, const Reachability *r, const Liveness *l)
 {
     const types::Edge *forward[types::MAX_BLOCKS] = {0};
+    unsigned loop_ids[types::MAX_BLOCKS] = {0};
     const types::Edge *entry;
     unsigned changed;
     if (!find_forwarders(f, r, l, forward))
         return 0;
+    if (state->attributes)
+        forwarding_loop_ids(f, state, r, forward, loop_ids);
     /* Thread the entry's own edges first so a forwarding cycle through it can
        still reduce to a self-edge. Then thread other blocks through the entry. */
     entry = forward[0];
     forward[0] = nullptr;
-    changed = thread_successors(f, forward, 0);
+    changed = thread_successors(f, forward, 0, loop_ids, state->attributes);
     forward[0] = entry;
     for (unsigned i = 1; i < r->count; ++i) {
         unsigned b = r->sequence[i];
         if (!forward[b])
-            changed |= thread_successors(f, forward, b);
+            changed |= thread_successors(f, forward, b, loop_ids, state->attributes);
     }
     return changed;
 }
@@ -1680,7 +1719,7 @@ static unsigned clean_control_flow(types::Function *f, PassState *state, unsigne
             }
         }
         if (mode == CLEAN_FORWARDERS) {
-            unsigned changes = thread_forwarders(f, r, l);
+            unsigned changes = thread_forwarders(f, state, r, l);
             if (changes)
                 preserve_analyses(&state->flow, 0);
             if (changes & THREADED_EDGE)
@@ -1736,6 +1775,10 @@ static unsigned merge_linear_blocks(types::Function *f, PassState *state)
             target->first + 1 == target->end ||
             f->op[source->end - 1].kind != types::BR || f->op[target->end - 1].kind != types::BR)
             continue;
+        /* A reachable non-entry block with one incoming edge cannot have a
+           natural backedge. An old node on it does not belong to the chain. */
+        if (target->anchor)
+            abi::ir_meta_detach_loop(state->attributes, target->anchor);
         next[predecessor] = (types::uint16_t)(b + 1);
         merged[b] = 1;
         ++count;
@@ -2130,6 +2173,9 @@ static int prepare_loops(types::Function *f, PassState *state, int *has_backedge
                 preheader = plan_preheader(&plan, graph, f, header, dom);
                 if (preheader < 0)
                     continue;
+                if (!state->attributes && state->module)
+                    state->attributes = abi::ir_meta_module_pool(state->module);
+                abi::ir_meta_track_loop(state->attributes, &f->block[header]);
                 if (!motion) {
                     motion = abi::host_resize(nullptr, sizeof *motion);
                     abi::memset(motion, 0, sizeof *motion);
@@ -2561,7 +2607,7 @@ static unsigned reduce_loop_addresses(types::Function *f, PassState *state, cons
 static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
                                                 unsigned char *inverted);
 
-enum { UNROLL_TRIPS = 8, UNROLL_BLOCKS = 8, UNROLL_GROWTH = 48, UNROLL_LOOPS = 4 };
+enum { UNROLL_TRIPS = 8, UNROLL_BLOCKS = 8, UNROLL_GROWTH = 48, UNROLL_LIMIT = 4 };
 
 typedef struct {
     unsigned block[UNROLL_BLOCKS], blocks, preheader, body_edge, trips, operations, definitions;
@@ -2791,11 +2837,14 @@ static int unroll_fixed_loop(types::Function *f, PassState *state, const types::
 {
     for (unsigned i = 0; i < f->blocks; ++i) {
         unsigned b = loops->order[i];
-        if (!loops->header[b] || f->op[f->block[b].end - 1].kind != types::CBR)
+        types::Block *header = &f->block[b];
+        if (!loops->header[b] || f->op[header->end - 1].kind != types::CBR ||
+            abi::ir_meta_loop_count(state->attributes, header->anchor, types::LOOP_TRANSFORM_UNROLL) >= UNROLL_LIMIT)
             continue;
         for (unsigned edge = 0; edge < 2; ++edge) {
             UnrollPlan plan = {0};
             if (unroll_shape(&plan, f, g, b, edge) && unroll_trip_count(&plan, f) && reserve_unroll(&plan, f)) {
+                abi::ir_meta_count_loop_transform(state->attributes, header, types::LOOP_TRANSFORM_UNROLL);
                 apply_unroll(f, &plan, state);
                 return 1;
             }
@@ -3188,7 +3237,9 @@ static int hoist_heap_view(types::Function *f, PassState *state, const types::IR
         return 0;
     const types::IRDominance *dom = nullptr;
     for (unsigned b = 1; b < f->blocks; ++b) {
-        if (!loops->header[b])
+        types::Block *header = &f->block[b];
+        if (!loops->header[b] ||
+            abi::ir_meta_loop_count(state->attributes, header->anchor, types::LOOP_TRANSFORM_HEAP_VIEW) >= HEAP_VIEW_LIMIT)
             continue;
         if (!dom)
             dom = analyze_dominance(&state->flow, g);
@@ -3198,6 +3249,7 @@ static int hoist_heap_view(types::Function *f, PassState *state, const types::IR
                 continue;
             if (!declare_heap_view(state->module, f->loc, !plan.stride, plan.check_alive))
                 return 0;
+            abi::ir_meta_count_loop_transform(state->attributes, header, types::LOOP_TRANSFORM_HEAP_VIEW);
             rewrite_heap_loop(f, &plan, state->attributes, state->fast_memcpy);
             preserve_analyses(&state->flow, 0);
             return 1;
@@ -3536,10 +3588,13 @@ static int version_bound_loop(types::Function *f, PassState *state, const types:
         return 0;
     for (unsigned i = 0; i < f->blocks; ++i) {
         unsigned head = loops->order[i];
-        if (!head || !loops->header[head])
+        types::Block *header = &f->block[head];
+        if (!head || !loops->header[head] ||
+            abi::ir_meta_loop_count(state->attributes, header->anchor, types::LOOP_TRANSFORM_VERSION) >= BOUND_VERSIONS)
             continue;
         BoundLoop plan = {0};
         if (plan_bound_loop(&plan, f, g, head)) {
+            abi::ir_meta_count_loop_transform(state->attributes, header, types::LOOP_TRANSFORM_VERSION);
             apply_bound_loop(f, g, &plan, state);
             preserve_analyses(&state->flow, 0);
             return 1;
@@ -3560,7 +3615,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
         goto finished;
     const LoopOrder *loops = analyze_loop_order(analysis, graph);
     profile_loop_phase(state->loop_profile, LOOP_UNROLL);
-    for (unsigned n = 0; n < UNROLL_LOOPS && unroll_fixed_loop(f, state, graph, loops); ++n) {
+    while (unroll_fixed_loop(f, state, graph, loops)) {
         changed = 1;
         if (!optimize_loops(f, state, &changed))
             goto finished;
@@ -3570,7 +3625,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
         loops = analyze_loop_order(analysis, graph);
     }
     profile_loop_phase(state->loop_profile, LOOP_HEAP_VIEWS);
-    for (unsigned n = 0; n < HEAP_VIEW_LIMIT && hoist_heap_view(f, state, graph, loops); ++n) {
+    while (hoist_heap_view(f, state, graph, loops)) {
         changed = 1;
         abi::memset(state->removed, 0, sizeof state->removed);
         preserve_analyses(analysis, simplify_control_flow(f, state));
@@ -3594,9 +3649,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
         loops = analyze_loop_order(analysis, graph);
     }
     profile_loop_phase(state->loop_profile, LOOP_BOUNDS);
-    unsigned char *versions = &state->bound_versions[state->function_index];
-    while (*versions < BOUND_VERSIONS && version_bound_loop(f, state, graph, loops)) {
-        ++*versions;
+    while (version_bound_loop(f, state, graph, loops)) {
         changed = 1;
         abi::memset(state->removed, 0, sizeof state->removed);
         preserve_analyses(analysis, simplify_control_flow(f, state));
@@ -4254,7 +4307,6 @@ static void run_function_passes(unsigned index, PassState *state, const Pipeline
 {
     types::Function *f = state->module->functions[index];
     const PassSchedule *schedule = pipeline->schedule;
-    state->function_index = index;
     preserve_analyses(&state->flow, 0);
     abi::memset(state->removed, 0, sizeof state->removed);
     for (unsigned i = 0; i < schedule->count; ++i) {
@@ -4356,7 +4408,6 @@ static void run_passes(types::Module *module, const types::Target *target, void 
     state.attributes = module->attributes;
     state.loop_profile = profile ? &loops : nullptr;
     loops.phase = LOOP_PHASES;
-    abi::memset(state.bound_versions, 0, sizeof state.bound_versions);
     state.flow.generation = 0;
     abi::memset(state.flow.versions, 0, sizeof state.flow.versions);
     abi::memset(state.flow.counts, 0, sizeof state.flow.counts);

@@ -119,14 +119,14 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     grep -q '^ccx\.preheader\.1' "$tmp/loops_module.ir"
 
     sed "s/^target .*/target $target/" tests/ir/loop_parameters.ir > "$tmp/input.ir"
-    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loop_parameters.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/input.ir" -o "$tmp/loop_parameters.ir"
     sed -n '/^func @row_product(/,/^head(/p' "$tmp/loop_parameters.ir" > "$tmp/row_entry.ir"
     grep -Fxq '  %seed = load volatile i64 %address' "$tmp/row_entry.ir"
     grep -Fxq '  %offset = mul.wrap.i64 %row, %width' "$tmp/row_entry.ir"
     grep -Fxq 'head(%index: i64, %sum: i64):' "$tmp/row_entry.ir"
 
     sed "s/^target .*/target $target/" tests/ir/loop_parameter_merges.ir > "$tmp/input.ir"
-    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loop_merges.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/input.ir" -o "$tmp/loop_merges.ir"
     sed -n '/^func @joined(/,/^}/p' "$tmp/loop_merges.ir" > "$tmp/joined.ir"
     grep -Fxq 'head(%index: i64, %total: i64):' "$tmp/joined.ir"
     grep -Fxq 'join(%updated: i64):' "$tmp/joined.ir"
@@ -141,7 +141,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     grep -Fxq '  %invariant = mul.wrap.i64 %base, %width' "$tmp/licm_entry.ir"
 
     sed "s/^target .*/target $target/" tests/ir/dead_parameters.ir > "$tmp/input.ir"
-    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/dead_parameters.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/input.ir" -o "$tmp/dead_parameters.ir"
     grep -Fxq 'head(%index: i64, %keep: i64):' "$tmp/dead_parameters.ir"
     grep -Fxq '  cbr i32 %more, latch(%keep), done(%keep)' "$tmp/dead_parameters.ir"
     grep -Fxq 'latch(%forward: i64):' "$tmp/dead_parameters.ir"
@@ -151,7 +151,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     grep -Fxq '  %second = call i64 @record(%trace, 21)' "$tmp/dead_parameters.ir"
     grep -Fxq '  %unused_division = div.s.i64 42, %divisor' "$tmp/dead_parameters.ir"
     if grep -Eq '%dead_(x|y|next)|%unused_(quotient|result)|%unused =|cbr i32 %pick' "$tmp/dead_parameters.ir"; then exit 1; fi
-    "$ccx" --emit=ir -O1 "$tmp/dead_parameters.ir" -o "$tmp/dead_parameters_again.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/dead_parameters.ir" -o "$tmp/dead_parameters_again.ir"
     cmp "$tmp/dead_parameters.ir" "$tmp/dead_parameters_again.ir"
 
     sed "s/^target .*/target $target/" tests/ir/duplicate_hoists.ir > "$tmp/input.ir"
@@ -185,22 +185,22 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     grep -Eq '^  %v[0-9]+ = mul.wrap.i64 %a1, %a2$' "$tmp/source_preheader.ir"
 
     sed "s/^target .*/target $target/" tests/ir/address_recurrence.ir > "$tmp/input.ir"
-    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/addresses.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/input.ir" -o "$tmp/addresses.ir"
     grep -q '^head(%iteration: i64, %cursor: ptr):$' "$tmp/addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 8$' "$tmp/addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 24$' "$tmp/addresses.ir"
-    "$ccx" --emit=ir -O1 "$tmp/addresses.ir" -o "$tmp/addresses_again.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/addresses.ir" -o "$tmp/addresses_again.ir"
     cmp "$tmp/addresses.ir" "$tmp/addresses_again.ir"
     "$ccx" --target="$target" --emit=ir -O1 tests/language/address_recurrence.ccx -o "$tmp/source_addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %v[0-9]+, 8$' "$tmp/source_addresses.ir"
 
     sed "s/^target .*/target $target/" tests/ir/biased_address_recurrence.ir > "$tmp/input.ir"
-    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/biased_addresses.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/input.ir" -o "$tmp/biased_addresses.ir"
     sed -n '/^func @biased(/,/^}/p' "$tmp/biased_addresses.ir" > "$tmp/biased.ir"
     grep -Fxq 'head(%iteration: i64, %cursor: ptr):' "$tmp/biased.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 8$' "$tmp/biased.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 24$' "$tmp/biased.ir"
-    "$ccx" --emit=ir -O1 "$tmp/biased_addresses.ir" -o "$tmp/biased_again.ir"
+    "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/biased_addresses.ir" -o "$tmp/biased_again.ir"
     cmp "$tmp/biased_addresses.ir" "$tmp/biased_again.ir"
 
     sed "s/^target .*/target $target/" tests/ir/loop_exits.ir > "$tmp/input.ir"
@@ -324,7 +324,7 @@ sed -n '/^func @pointer_value(/,/^}/p' "$tmp/promoted.ir" | grep -q '^  ret %inp
 "$ccx" --emit=ir -O1 "$tmp/promoted.ir" -o "$tmp/promoted_again.ir"
 cmp "$tmp/promoted.ir" "$tmp/promoted_again.ir"
 
-"$ccx" --emit=ir -O1 tests/language/promote.ccx -o "$tmp/promoted_c.ir"
+"$ccx" --emit=ir --ir-meta=none -O1 tests/language/promote.ccx -o "$tmp/promoted_c.ir"
 sed -n '/^local func @ccx\.module\.tests\.promote\.loop_accumulate(/,/^}/p' "$tmp/promoted_c.ir" > "$tmp/promoted_loop.ir"
 grep -Eq '^b[0-9]+\(%ccx\.ssa\.0: i32, %ccx\.ssa\.1: i32\):$' "$tmp/promoted_loop.ir"
 if grep -Eq ' alloc | load | store ' "$tmp/promoted_loop.ir"; then exit 1; fi
