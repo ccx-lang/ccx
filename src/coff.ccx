@@ -100,9 +100,15 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
                                       const types::Code *code, types::size_t *size)
 {
     CoffSection sections[SECTION_COUNT] = {0};
-    unsigned functions[types::MAX_FUNCS] = {0}, globals[types::MAX_GLOBALS] = {0};
+    unsigned entries = module->count + module->global_count;
+    unsigned *functions = nullptr, *globals = nullptr;
     types::size_t size_strings = 4, cursor = 4, next = types::COFF_HEADER_SIZE + SECTION_COUNT * types::COFF_SECTION_SIZE;
     unsigned i, count = 1, defined = 0, record = 0;
+    if (entries) {
+        functions = abi::host_resize(nullptr, entries * sizeof *functions);
+        globals = functions + module->count;
+        abi::memset(functions, 0, entries * sizeof *functions);
+    }
     sections[TEXT].size = code->size;
     sections[TEXT].alignment = target->text_align;
     sections[TEXT].count = code->fix_count;
@@ -230,5 +236,6 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
         relocation(image + section->relocations, fix->offset, id - 1, target->absolute_reloc);
         section->relocations += types::COFF_RELOCATION_SIZE;
     }
+    abi::host_resize(functions, 0);
     return image;
 }

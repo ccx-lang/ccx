@@ -469,6 +469,67 @@ static void global(types::Global *symbol, const char *name, types::Storage stora
 }
 
 #test
+#mutate[abi::coff_object, arithmetic, constant, bitwise, direction, comparison]
+void writes_coff_function_names_at_the_inline_limit(void)
+{
+    prepare();
+    abi::strcpy(module.functions[0]->name, "eight_fn");
+    abi::strcpy(module.functions[1]->name, "nine_func");
+
+    types::ObjectImage object = make_object();
+    unsigned symbol_offset = read_word(object.bytes + 8, 4);
+    assert(read_word(object.bytes + 12, 4) == 3);
+    assert(object.size == symbol_offset + 3 * 18 + 14);
+    const unsigned char *symbols = object.bytes + symbol_offset;
+    assert(!abi::memcmp(symbols + 18, "eight_fn", 8));
+    assert(read_word(symbols + 18 + 8, 4) == 16);
+    assert(read_word(symbols + 36, 4) == 0 && read_word(symbols + 40, 4) == 4);
+    assert(read_word(symbols + 54, 4) == 14 && !abi::strcmp((const char *)symbols + 58, "nine_func"));
+    abi::host_resize(object.bytes, 0);
+}
+
+#test
+#mutate[abi::coff_object, arithmetic, constant, bitwise, direction, comparison]
+void writes_data_only_coff_symbols_and_relocations(void)
+{
+    static unsigned char writable[16] = {0, 0, 0, 0, 0, 0, 0, 0, 42};
+    prepare();
+    module.count = 0;
+    module.global_count = 4;
+    code.size = 0;
+    global(&module.globals[0], "seven", types::DATA, 0);
+    global(&module.globals[1], "eightchr", types::DATA, 8);
+    global(&module.globals[2], "ninechars", types::DATA, 0);
+    module.globals[2].declared = 1;
+    global(&module.globals[3], "unused_symbol", types::DATA, 0);
+    module.globals[3].declared = 1;
+    code.data[types::DATA] = (types::Data){sizeof writable, sizeof writable, 8, writable};
+    code.data_fix_count = 1;
+    code.data_fixups[0].storage = types::DATA;
+    code.data_fixups[0].target = 2;
+
+    types::ObjectImage object = make_object();
+    unsigned symbol_offset = read_word(object.bytes + 8, 4);
+    assert(read_word(object.bytes + 12, 4) == 4);
+    assert(object.size == symbol_offset + 4 * 18 + 14);
+    const unsigned char *symbols = object.bytes + symbol_offset;
+    assert(!abi::memcmp(symbols + 18, "seven", 6));
+    assert(!abi::memcmp(symbols + 36, "eightchr", 8));
+    assert(read_word(symbols + 36 + 8, 4) == 8);
+    assert(read_word(symbols + 54, 4) == 0 && read_word(symbols + 58, 4) == 4);
+    assert(read_word(symbols + 54 + 12, 2) == 0);
+    assert(read_word(symbols + 72, 4) == 14 && !abi::strcmp((const char *)symbols + 76, "ninechars"));
+
+    const unsigned char *data = section(object.bytes, ".data");
+    const unsigned char *relocation = object.bytes + read_word(data + 24, 4);
+    assert(read_word(data + 16, 4) == sizeof writable && read_word(data + 32, 2) == 1);
+    assert(object.bytes[read_word(data + 20, 4) + 8] == 42);
+    assert(read_word(relocation, 4) == 0 && read_word(relocation + 4, 4) == 3);
+    assert(read_word(relocation + 8, 2) == target.absolute_reloc);
+    abi::host_resize(object.bytes, 0);
+}
+
+#test
 #mutate[module coff, arithmetic, constant, bitwise, direction, comparison]
 #mutate[module pe, arithmetic, constant, bitwise, direction, branch]
 void links_global_addresses_and_ignores_absolute_metadata(void)

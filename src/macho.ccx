@@ -21,7 +21,7 @@ typedef struct {
 } MachSection;
 
 typedef struct {
-    unsigned functions[types::MAX_FUNCS], globals[types::MAX_GLOBALS];
+    unsigned *functions, *globals;
     unsigned locals, defined, count;
     types::size_t strings;
 } MachSymbols;
@@ -49,34 +49,40 @@ static unsigned symbol_group(int internal, int declared)
 
 static void plan_symbols(MachSymbols *plan, const types::Module *module, const types::Code *code)
 {
-    unsigned char function_used[types::MAX_FUNCS] = {0}, global_used[types::MAX_GLOBALS] = {0};
+    unsigned entries = module->count + module->global_count;
     unsigned i, group;
+    if (entries) {
+        plan->functions = abi::host_resize(nullptr, entries * sizeof *plan->functions);
+        plan->globals = plan->functions + module->count;
+        abi::memset(plan->functions, 0, entries * sizeof *plan->functions);
+    }
+    /* A referenced declaration starts with a nonzero mark and gets its index in its group. */
     for (i = 0; i < code->fix_count; ++i) {
         const types::Fixup *fix = &code->fixups[i];
         if (fix->kind == types::FIX_OBJECT)
-            global_used[fix->target] = 1;
+            plan->globals[fix->target] = 1;
         else
-            function_used[fix->target] = 1;
+            plan->functions[fix->target] = 1;
     }
     for (i = 0; i < code->data_fix_count; ++i) {
         const types::DataFixup *fix = &code->data_fixups[i];
         if (fix->function)
-            function_used[fix->target] = 1;
+            plan->functions[fix->target] = 1;
         else
-            global_used[fix->target] = 1;
+            plan->globals[fix->target] = 1;
     }
     plan->strings = 1;
     for (group = 0; group < 3; ++group) {
         for (i = 0; i < module->count; ++i) {
             const types::Function *f = module->functions[i];
-            if (symbol_group(f->internal, f->declared) == group && (!f->declared || function_used[i])) {
+            if (symbol_group(f->internal, f->declared) == group && (!f->declared || plan->functions[i])) {
                 plan->functions[i] = ++plan->count;
                 plan->strings += abi::strlen(f->name) + 2;
             }
         }
         for (i = 0; i < module->global_count; ++i) {
             const types::Global *g = &module->globals[i];
-            if (symbol_group(g->internal, g->declared) == group && (!g->declared || global_used[i])) {
+            if (symbol_group(g->internal, g->declared) == group && (!g->declared || plan->globals[i])) {
                 plan->globals[i] = ++plan->count;
                 plan->strings += abi::strlen(g->name) + 2;
             }
@@ -272,6 +278,7 @@ extern "C" unsigned char *macho_object(const types::Target *target, const types:
                           g->declared ? 0 : sections[section].address + g->offset);
     }
     write_relocations(image, target, code, sections, &symbols, data);
+    abi::host_resize(symbols.functions, 0);
     abi::memcpy(image + strtab + strings, object_profile_magic, sizeof object_profile_magic);
     abi::memcpy(image + strtab + strings + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_COMPILE], types::DIGEST_SIZE);
     return image;
@@ -307,8 +314,8 @@ typedef struct {
 typedef struct {
     const types::Target *target;
     types::Code *code;
-    LinkedMachSymbol symbols[MAX_MACH_SYMBOLS];
-    unsigned count;
+    LinkedMachSymbol *symbols;
+    unsigned count, symbol_capacity;
     unsigned section_anchors[MACH_SECTION_COUNT]; /* Pseudo-symbol id + 1 at each output section start. */
     MachRelocation *relocations;
     unsigned relocation_count, relocation_capacity;
@@ -349,8 +356,16 @@ static unsigned register_symbol(MachLink *link, const char *name, source::Locati
     if (id == MAX_MACH_SYMBOLS) {
         if (link->count == MAX_MACH_SYMBOLS)
             abi::fail(loc, "too many linked Mach-O symbols", name);
+        if (link->count == link->symbol_capacity) {
+            unsigned capacity = link->symbol_capacity ? link->symbol_capacity * 2 : 64;
+            if (capacity > MAX_MACH_SYMBOLS)
+                capacity = MAX_MACH_SYMBOLS;
+            link->symbols = abi::host_resize(link->symbols, capacity * sizeof *link->symbols);
+            link->symbol_capacity = capacity;
+        }
         id = link->count++;
         symbol = &link->symbols[id];
+        abi::memset(symbol, 0, sizeof *symbol);
         symbol->name = name;
         symbol->section = MACH_UNDEFINED;
         symbol->loc = loc;
@@ -1406,6 +1421,7 @@ extern "C" void macho_link(const char *path, const types::Target *target, types:
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);
     prepare_imports(link);
     write_executable(path, link, link->symbols[main_id].offset);
+    abi::host_resize(link->symbols, 0);
     abi::host_resize(link->relocations, 0);
     abi::host_resize(link, 0);
 }

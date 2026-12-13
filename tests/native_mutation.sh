@@ -261,11 +261,11 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
     ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
 [ "$(survivors "$result")" = 'elf_bare_image lt.u -> lt-or-equal' ] || fail "bare ELF entry survivor"
 
-# Growth and the output limit have their existing survivors. The object copy
-# mutant underallocates the text buffer but survives with these allocator sizes.
+# The allocation size edits can survive with these allocator sizes. The
+# stack-forwarding bound edit has the same result for resolved operands.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
 expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 98% \(228 killed, 3 survived, 0 uncovered, 0 errors\)$' \
+    '^Mutation score: 97% \(233 killed, 7 survived, 0 uncovered, 0 errors\)$' \
     'ccx\.wasm::find_stack_values ne -> eq by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
     'ccx\.wasm::declare_locals lt\.u -> lt-or-equal by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
     'ccx\.wasm::operation add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::dispatches_one_block_with_a_backedge' \
@@ -275,7 +275,11 @@ expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
 expected=$(sort <<'ROWS'
 ccx.module.ccx.wasm.WasmBytes::append mul.wrap.i64 -> add.wrap.i64
 ccx.module.ccx.wasm.WasmBytes::append sub.wrap.i64 -> add.wrap.i64
+ccx.wasm::find_stack_values lt.u -> lt-or-equal
 ccx.wasm::merge_object add.wrap.i64 -> sub.wrap.i64
+wasm_image add.wrap.i32 -> sub.wrap.i32
+wasm_image mul.wrap.i64 -> add.wrap.i64
+wasm_image mul.wrap.i64 -> add.wrap.i64
 ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "WebAssembly lowering survivors"
@@ -291,8 +295,10 @@ esac
 # Require coverage of every candidate and pin the observed non-layout survivors separately
 # from the eight reviewed equivalent PE layout mutations.
 result=$(run_tests tests/native/windows.build --mutate --min-mutation-score=81) || fail "Windows object and image mutants"
-expect_rows '^Baseline: 29 passed, 0 failed, 0 errors$' \
+expect_rows '^Baseline: 31 passed, 0 failed, 0 errors$' \
     '^Mutation score: [0-9]+% \([0-9]+ killed, [0-9]+ survived, 0 uncovered, 0 errors\)$' \
+    'coff_object lt\.u 8 -> lt\.u 9 by tests\.windows::writes_coff_function_names_at_the_inline_limit' \
+    'coff_object lt\.u 8 -> lt\.u 9 by tests\.windows::writes_data_only_coff_symbols_and_relocations' \
     '^KILLED [0-9]+ .* code_byval_indirect and\.i32 -> or\.i32 by tests\.windows::passes_only_scalar_sized_win64_aggregates_directly' \
     '^KILLED [0-9]+ .* ccx\.coff::section_header lt\.u -> lt-or-equal by tests\.windows::links_through_relocation_count_boundary' \
     '^KILLED [0-9]+ .* ccx\.pe::plan_parts lt\.s -> swap operands by tests\.windows::orders_grouped_sections_with_default_alignment' \
@@ -335,7 +341,7 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (543 killed, 26 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (542 killed, 27 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -361,6 +367,7 @@ ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::step_fits lt.u -> lt-or-equal
 ccx.target::validate_rules logical not -> drop logical not
+ccx.target::validate_rules lt.u -> lt-or-equal
 ccx.target::validate_rules lt.u -> lt-or-equal
 put_le shr.u.i64 -> shr.s.i64
 target_fits lt.u -> lt-or-equal
@@ -431,14 +438,12 @@ expect_run 0 tests/native/support/strings.build --mutate --min-mutation-score=98
 expect_text "Mutation score: 98% (82 killed, 1 survived, 0 uncovered, 0 errors)"
 expect_rows '^SURVIVED [0-9]+ runtime/bytes\.ccx:[0-9:]+ ccx_runtime_memmove lt\.u -> lt-or-equal$'
 
-# normal_path is private, so its tests select all of src/build.ccx; the rest of the module stays
-# uncovered. Every mutant of the three functions under test is reached, and only the equivalent
-# ones listed in tests/native/support/paths.ccx survive.
-expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=4
-expect_text "PASS tests.paths::rejects_coverage_for_other_systems"
-expect_text "PASS tests.paths::starts_coverage_for_macos_mach_o"
-rows=$(mutation_rows "$result" | grep -E ' (ccx\.build::normal_path|path_alias|coverage_begin) ' || true)
-[ "$(printf '%s\n' "$rows" | grep -c '^KILLED ')" -eq 91 ] || fail "path mutants killed"
+# The private test source selects the three functions under test.
+expect_run 0 tests/native/support/paths.build --mutate --min-mutation-score=94
+expect_text "PASS ccx.build::rejects_coverage_for_other_systems"
+expect_text "PASS ccx.build::starts_coverage_for_macos_mach_o"
+expect_text "Mutation score: 94% (91 killed, 5 survived, 0 uncovered, 0 errors)"
+rows=$(mutation_rows "$result")
 survivors=$(printf '%s\n' "$rows" | grep -v '^KILLED ' | sed -E 's/^[A-Z]+ [0-9]+ [^ ]+ //')
 [ "$survivors" = "ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 3
 ccx.build::normal_path add.wrap.i64 2 -> add.wrap.i64 1

@@ -3,6 +3,90 @@ module ccx.optimize;
 static types::Module inline_module;
 
 #test
+#mutate[abi::ir_fold_operation, return]
+#mutate[fold_compare, return]
+#mutate[fold_binary, shift]
+#mutate[simplify_scalar, unary]
+void distinguishes_literal_and_identical_value_comparisons(void)
+{
+    types::Operation op = {0};
+    types::int64_t answer;
+    types::Value result;
+    op.kind = types::COMPARE;
+    op.type = types::I64;
+    op.args[0].data.integer = -2;
+    op.args[1].data.integer = 3;
+    abi::strcpy(op.name, "lt.s");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 1);
+    abi::strcpy(op.name, "lt.u");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 0);
+
+    abi::strcpy(op.args[0].name, "value");
+    abi::strcpy(op.args[1].name, "value");
+    assert(!abi::ir_fold_operation(&op, &answer));
+    abi::strcpy(op.name, "eq");
+    assert(simplify_scalar(&op, binary_operation(&op), &result) && !result.name[0] && result.data.integer == 1);
+    abi::strcpy(op.name, "ne");
+    assert(simplify_scalar(&op, binary_operation(&op), &result) && !result.name[0] && result.data.integer == 0);
+
+    op = (types::Operation){0};
+    op.kind = types::BINARY;
+    op.type = types::I64;
+    op.args[0].data.integer = -16;
+    op.args[1].data.integer = 1;
+    abi::strcpy(op.name, "shr.s.i64");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == -8);
+    abi::strcpy(op.name, "shr.u.i64");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 9223372036854775800LL);
+}
+
+#test
+#mutate[bare_trap, comparison, return]
+#mutate[fold_guarded_branches, return]
+void keeps_an_effect_before_a_trap(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @side_effect() -> void;\n"
+        "func @check(%flag: i32) -> void {\nentry:\n"
+        "  cbr i32 %flag, bare, effect\n"
+        "bare:\n"
+        "  unreachable\n"
+        "effect:\n"
+        "  call void @side_effect()\n"
+        "  unreachable\n}\n"
+        "func @repeated(%flag: i32) -> void {\nentry:\n"
+        "  %condition1 = cmp lt.s i32 %flag, 17\n"
+        "  cbr i32 %condition1, duplicate, done\n"
+        "duplicate:\n"
+        "  %condition2 = cmp lt.s i32 %flag, 17\n"
+        "  cbr i32 %condition2, work, impossible\n"
+        "work:\n"
+        "  call void @side_effect()\n"
+        "  br done\n"
+        "impossible:\n"
+        "  unreachable\n"
+        "done:\n"
+        "  ret\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "traps.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *function = inline_module.functions[1];
+    assert(bare_trap(function, &function->block[1]));
+    assert(!bare_trap(function, &function->block[2]));
+    PassState state = {0};
+    assert(fold_guarded_branches(function, &state) == PRESERVE_CONTROL_FLOW);
+    function = inline_module.functions[2];
+    abi::memset(&state, 0, sizeof state);
+    unsigned blocks_before = function->blocks;
+    assert(fold_guarded_branches(function, &state) == 0);
+    assert(function->blocks < blocks_before);
+    abi::ir_validate(&inline_module);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
 #mutate[analyze_dominance, arithmetic, comparison, bitwise, return, unary]
 #mutate[rebuild_analysis, arithmetic, comparison, bitwise, return, unary]
 #mutate[preserve_analyses, arithmetic, comparison, bitwise, return, unary]

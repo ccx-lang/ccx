@@ -104,8 +104,7 @@ impl WasmBytes {
 typedef struct {
     const types::Target *target;
     const types::Module *module;
-    unsigned index[types::MAX_FUNCS];
-    unsigned address[types::MAX_GLOBALS];
+    unsigned *index, *address;
     unsigned count, pages, stack_floor;
 } WasmModule;
 
@@ -703,6 +702,12 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
     wasm.module = module;
     if (!count)
         abi::fail((source::Location){0}, "WebAssembly requires at least one explicit export", target->name);
+    unsigned entries = module->count + module->global_count;
+    if (entries) {
+        wasm.index = abi::host_resize(nullptr, entries * sizeof *wasm.index);
+        wasm.address = wasm.index + module->count;
+        abi::memset(wasm.address, 0, module->global_count * sizeof *wasm.address);
+    }
     layout_memory(&wasm, exports, count);
     for (i = 0; i < module->count; ++i)
         if (!module->functions[i]->declared)
@@ -735,6 +740,7 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
     }
     image.section(10, &section);
     write_data(&image, &section, &wasm);
+    abi::host_resize(wasm.index, 0);
     abi::host_resize(body.data, 0);
     abi::host_resize(section.data, 0);
     *size = image.size;
