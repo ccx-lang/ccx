@@ -1790,6 +1790,10 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
     for (j = 0; j < functions; ++j)
         original[j] = *ir->functions[j];
     abi::ir_process(ir, target, &plan, 1);
+    /* Each batch rewrites a temporary view of the original operations. Keep
+       the anchors for the restored IR out of those temporary pass steps. */
+    types::MetaPool *attributes = ir->attributes;
+    ir->attributes = nullptr;
     for (i = 0; i < suite->batch_count; ++i) {
         types::MutationBatch *batch = &suite->batches[i];
         if (!batch_selected(suite, batch))
@@ -1814,6 +1818,7 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
         abi::memset(ir->globals + globals, 0, (ir->global_count - globals) * sizeof *ir->globals);
         ir->global_count = globals;
     }
+    ir->attributes = attributes;
     abi::host_resize(original, 0);
 }
 
@@ -1980,6 +1985,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         owners.modules = build.order;
         owners.module_count = build.count;
     }
+    ir->track_source_origins = tests && tests->mutate;
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
                          cache,

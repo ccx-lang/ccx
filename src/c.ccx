@@ -90,8 +90,9 @@ typedef struct {
 
 /* A temporary owns fresh storage. A view is a structure rvalue that still reads another object. */
 enum { LVALUE = 1, AGGREGATE_TEMPORARY = 2, AGGREGATE_VIEW = 3, HEAP_ELEMENT = 4, HEAP_VIEW = 5 };
-/* Keep the integer constant restriction even when the value is known. */
-enum { EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2 };
+/* Keep the integer constant restriction even when the value is known. A span over a
+   string literal uses read-only elements while the expression keeps its C array type. */
+enum { EXPR_THROUGH_POINTER = 1, EXPR_NOT_INTEGER_CONSTANT = 2, EXPR_STRING_LITERAL = 4 };
 /* Keep logical chains from counting their combined result and retain the known truth of a
    conditional expression whose selected arm is constant even though its IR uses a merge. */
 enum { COVERAGE_DYNAMIC = 0, COVERAGE_LOGIC = 1, COVERAGE_NONZERO = 2, COVERAGE_ZERO = 4, COVERAGE_EFFECT = 8 };
@@ -172,6 +173,21 @@ typedef struct {
     unsigned argument_borrows[C_LOCALS];
 } ControlFlow;
 
+typedef struct {
+    unsigned parent, kind;
+    int is_unsigned;
+    /* One-based positions exist only while lowering this function. */
+    unsigned target, fallthrough, condition, next_continue;
+} PendingSource;
+
+typedef struct {
+    types::Function *function;
+    unsigned parent;
+    PendingSource *operations;
+    unsigned capacity;
+    PendingSource ignored;
+} SourceTrace;
+
 typedef struct Frontend {
     types::Parser *p;
     types::Module *module;
@@ -210,6 +226,7 @@ typedef struct Frontend {
     types::Function *fn;
     CType function_result;
     ControlFlow control;
+    SourceTrace trace;
     int block;
 } Frontend;
 
@@ -1458,7 +1475,28 @@ impl Frontend {
     {
         if (self->block < 0)
             abi::fail(loc, "statement is unreachable in this frontend", nullptr);
-        return abi::ir_append(self->fn, loc, k);
+        unsigned index = self->fn->operations;
+        types::Operation *op = abi::ir_append(self->fn, loc, k);
+        if (self->trace.function == self->fn) {
+            if (index == self->trace.capacity) {
+                self->trace.capacity = self->fn->op_capacity;
+                self->trace.operations = abi::host_resize(self->trace.operations,
+                    self->trace.capacity * sizeof *self->trace.operations);
+            }
+            self->trace.operations[index] = (PendingSource){self->trace.parent, 0, 0, 0, 0, 0, 0};
+        }
+        return op;
+    }
+
+    PendingSource *source_at(unsigned index)
+    {
+        return self->trace.function == self->fn ? &self->trace.operations[index] : &self->trace.ignored;
+    }
+
+    void mark_source(unsigned kind)
+    {
+        if (self->trace.function == self->fn)
+            self->trace.operations[self->fn->operations - 1].kind = kind;
     }
 
     types::Value result(types::Operation *op, types::Type type)
@@ -1467,6 +1505,60 @@ impl Frontend {
         op->result = define_numbered_value(self->fn, op->loc, id, type, self->block, (int)self->fn->operations - 1);
         return named_value(op->loc, id);
     }
+}
+
+static unsigned begin_source_construct(Frontend *c, const char *kind, source::Location loc)
+{
+    unsigned previous = c->trace.parent;
+    if (c->trace.function && c->trace.function == c->fn)
+        c->trace.parent = abi::ir_meta_source_construct(c->module->attributes, kind, previous, loc);
+    return previous;
+}
+
+/* Build the references after parsing. Speculative operations that were rewound
+   have no anchors, and an operation appended later overwrites their parent slot. */
+static void bind_source_origins(Frontend *c, types::Function *f)
+{
+    types::MetaPool *pool = c->module->attributes;
+    unsigned function = c->trace.parent;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *block = &f->block[b];
+        block->anchor = abi::ir_meta_new_anchor(pool, types::META_BLOCK, block->loc);
+        unsigned parent = block->first < block->end ? c->trace.operations[block->first].parent : function;
+        unsigned origin = abi::ir_meta_source_construct(pool, "basic block", parent, block->loc);
+        abi::ir_meta_attach_source(pool, block->anchor, origin, block->loc);
+    }
+    for (unsigned i = 0; i < f->operations; ++i)
+        f->op[i].anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, f->op[i].loc);
+    for (unsigned i = 0; i < f->operations; ++i) {
+        types::Operation *op = &f->op[i];
+        const PendingSource *pending = &c->trace.operations[i];
+        types::SourceOperation source = {pending->kind, pending->is_unsigned, 0, 0, 0};
+        if (pending->target)
+            source.target = f->block[pending->target - 1].anchor;
+        if (pending->fallthrough)
+            source.fallthrough = f->block[pending->fallthrough - 1].anchor;
+        if (pending->condition)
+            source.condition = f->op[pending->condition - 1].anchor;
+        unsigned node = abi::ir_meta_source_operation(pool, source, pending->parent, op->loc);
+        abi::ir_meta_attach_source(pool, op->anchor, node, op->loc);
+    }
+    for (unsigned i = 0; i < f->definitions; ++i) {
+        types::Definition *def = &f->def[i];
+        def->anchor = abi::ir_meta_new_anchor(pool, types::META_DEFINITION, def->loc);
+        unsigned node;
+        if (def->order >= 0) {
+            node = abi::ir_meta_origin_node(pool, f->op[def->order].anchor);
+        } else {
+            unsigned parent = def->block < 0 ? function : abi::ir_meta_origin_node(pool, f->block[def->block].anchor);
+            node = abi::ir_meta_source_construct(pool, "parameter", parent, def->loc);
+        }
+        abi::ir_meta_attach_source(pool, def->anchor, node, def->loc);
+    }
+    f->anchor = abi::ir_meta_new_anchor(pool, types::META_FUNCTION, f->loc);
+    abi::ir_meta_attach_source(pool, f->anchor, function, f->loc);
+    c->trace.function = nullptr;
+    c->trace.parent = 0;
 }
 
 static Expr object(Frontend *c, CType type, source::Location loc)
@@ -1878,7 +1970,7 @@ impl Frontend {
         types::Operation *op;
         self->coverage_condition(test, truth, condition, condition_end);
         op = self->append(loc, types::CBR);
-        op->source_operation = origin;
+        self->mark_source((unsigned)origin);
         op->type = lower_type(self, test.type, loc);
         op->args[0] = truth;
         abi::ir_set_edge(self->fn, &op->payload.edges[0], yes);
@@ -1978,7 +2070,7 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     if (layout.size)
         dest = object(c, sig->result, loc);
     op = c->append(loc, callee ? types::ICALL : types::CALL);
-    op->source_operation = types::SOURCE_EXPLICIT;
+    c->mark_source(types::SOURCE_EXPLICIT);
     op->return_layout = layout;
     op->type = t;
     abi::ir_init_call_operands(&c->fn->operand_pool, op, a);
@@ -2205,7 +2297,7 @@ static CType span_element_type(Frontend *c, Expr source, source::Location loc)
         CType element = array_element(c, source.type);
         if (id >= 0 && c->fn->def[id].order >= 0) {
             const types::Operation *op = &c->fn->op[c->fn->def[id].order];
-            if (op->source_operation == types::SOURCE_STRING)
+            if (source.flags & EXPR_STRING_LITERAL)
                 return qualification(c, element, QUAL_CONST);
             if (op->kind == types::ADDRESS || source.borrow_root || local_object(c, source))
                 return element;
@@ -2323,7 +2415,8 @@ static Expr string_literal(Frontend *c)
     source::Location loc = c->p->loc;
     unsigned index = string_object(c);
     Expr value = global_expr(c, index, loc);
-    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_STRING;
+    c->mark_source(types::SOURCE_STRING);
+    value.flags |= EXPR_STRING_LITERAL;
     return value;
 }
 
@@ -2972,7 +3065,7 @@ static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source:
     new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc);
     updated = convert(c, new_value, dest.type, loc);
     store(c, dest, updated, loc);
-    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
+    c->mark_source(types::SOURCE_EXPLICIT);
     return coverage_form(postfix ? old : rvalue(dest.type, updated), COVERAGE_EFFECT);
 }
 
@@ -3341,7 +3434,7 @@ static Expr source_compute(Frontend *c, types::Kind kind, const char *name, CTyp
                            types::Value a, types::Value b, source::Location loc)
 {
     Expr result = compute(c, kind, name, type, a, b, loc);
-    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_EXPLICIT;
+    c->mark_source(types::SOURCE_EXPLICIT);
     return result;
 }
 
@@ -3367,7 +3460,7 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
     if (size != 1) {
         index = compute(c, types::BINARY, "mul.wrap.i64", wide, index, integer(loc, size), loc).value;
         if (subscript)
-            c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_SUBSCRIPT;
+            c->mark_source(types::SOURCE_SUBSCRIPT);
     }
     if (subtract)
         index = compute(c, types::BINARY, "sub.wrap.i64", wide, integer(loc, 0), index, loc).value;
@@ -3375,7 +3468,7 @@ static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract
     address = pointer_add(c, address, index, loc);
     /* A literal zero index adds no operation. */
     if (subscript && size == 1 && c->fn->operations != operations)
-        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_SUBSCRIPT;
+        c->mark_source(types::SOURCE_SUBSCRIPT);
     return rvalue(base.type, address);
 }
 
@@ -3470,7 +3563,7 @@ static Expr unary_expression(Frontend *c)
             form |= COVERAGE_ZERO;
         e = compute(c, types::COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
         e.coverage_form = form;
-        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_UNARY;
+        c->mark_source(types::SOURCE_UNARY);
         return e;
     }
     if (is(c, "++") || is(c, "--")) {
@@ -3499,7 +3592,7 @@ static Expr unary_expression(Frontend *c)
         else
             e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
                         e.type, integer(loc, 0), v, loc);
-        c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_UNARY;
+        c->mark_source(types::SOURCE_UNARY);
         return coverage_form(e, effects);
     }
     return postfix_tail(c, primary(c), start);
@@ -3577,7 +3670,7 @@ static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, s
     a = convert(c, left, t, loc);
     b = convert(c, right, t, loc);
     result = source_compute(c, types::BINARY, opcode, t, a, b, loc);
-    c->fn->op[c->fn->operations - 1].source_unsigned = unsigned_type(c, t);
+    c->source_at(c->fn->operations - 1)->is_unsigned = unsigned_type(c, t);
     return result;
 }
 
@@ -3678,11 +3771,11 @@ static Expr binary_expr(Frontend *c, int minimum)
             c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc,
                       types::SOURCE_LOGICAL, left_start, left_end);
             unsigned left_branch = c->fn->operations - 1;
-            c->fn->op[left_branch].source_target = shortcut + 1;
+            c->source_at(left_branch)->target = shortcut + 1;
             c->enter_block(shortcut);
             jump_value(c, join, integer(loc, disjunction), loc);
             /* The value of && or || is the parameter of the join block that this jump targets. */
-            c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_LOGICAL;
+            c->mark_source(types::SOURCE_LOGICAL);
             c->enter_block(eval);
             right = decay(c, binary_operand(c, power + 1));
             reject_nullptr_truth(c, right.type, right_start);
@@ -3701,10 +3794,10 @@ static Expr binary_expr(Frontend *c, int minimum)
             right = compute(c, types::COMPARE, "ne", right.type, right_value, integer(loc, 0), loc);
             jump_value(c, join, right.value, loc);
             unsigned right_jump = c->fn->operations - 1;
-            c->fn->op[right_jump].source_operation = types::SOURCE_LOGICAL_RIGHT;
-            c->fn->op[right_jump].source_target = shortcut + 1;
-            c->fn->op[right_jump].source_condition = left_branch + 1;
-            c->fn->op[left_branch].source_condition = right_jump + 1;
+            c->mark_source(types::SOURCE_LOGICAL_RIGHT);
+            c->source_at(right_jump)->target = shortcut + 1;
+            c->source_at(right_jump)->condition = left_branch + 1;
+            c->source_at(left_branch)->condition = right_jump + 1;
             left = merge(c, join, scalar(c, C_INT), loc);
             left.coverage_form = COVERAGE_LOGIC | truth | effects;
         } else {
@@ -3954,7 +4047,7 @@ static Expr assignment_expression(Frontend *c)
     }
     v = convert(c, rhs, lhs.type, loc);
     store(c, lhs, v, loc);
-    c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_ASSIGNMENT;
+    c->mark_source(types::SOURCE_ASSIGNMENT);
     Expr result = expression_flags(rvalue(lhs.type, v), EXPR_NOT_INTEGER_CONSTANT);
     return coverage_form(result, COVERAGE_EFFECT);
 }
@@ -4645,21 +4738,25 @@ static Label *label(Frontend *c, source::Location loc, const char *id)
 static void compound(Frontend *c, unsigned scope)
 {
     unsigned heap_scope = c->control.heap_scope;
+    unsigned parent = begin_source_construct(c, "block", c->p->loc);
     abi::expect(c->p, "{");
     while (!abi::take(c->p, "}")) {
         if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
             c->enter_block(c->new_block(c->p->loc));
         if (abi::static_assert_keyword(c->p->text))
             static_assertion(c);
-        else if (starts_type(c))
+        else if (starts_type(c)) {
+            unsigned enclosing = begin_source_construct(c, "declaration", c->p->loc);
             declaration(c, scope);
-        else
+            c->trace.parent = enclosing;
+        } else
             statement(c);
     }
     if (c->block >= 0 && c->control.heap_scope != heap_scope)
         heap_cleanup(c, scope, c->p->loc);
     c->control.heap_scope = heap_scope;
     c->local_count = scope;
+    c->trace.parent = parent;
 }
 
 static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop,
@@ -4697,9 +4794,9 @@ static void finish_loop(Frontend *c, const Loop *loop)
     /* Pending continues link to each other by one-based operation index until the loop exit
        is known. A continue can precede the first break or, in a do loop, the exit condition. */
     while (site) {
-        types::Operation *op = &c->fn->op[site - 1];
-        site = op->source_target;
-        op->source_target = (unsigned)(loop->done + 1);
+        PendingSource *origin = c->source_at(site - 1);
+        site = origin->next_continue;
+        origin->target = (unsigned)(loop->done + 1);
     }
     if (loop->done >= 0)
         c->enter_block((unsigned)loop->done);
@@ -5153,7 +5250,7 @@ static void statement_body(Frontend *c)
         if (c->control.heap_scope)
             heap_cleanup(c, 0, loc);
         op = c->append(loc, types::RET);
-        op->source_operation = types::SOURCE_EXPLICIT;
+        c->mark_source(types::SOURCE_EXPLICIT);
         op->args[0] = v;
         c->end_block();
     } else if (abi::take(p, "switch")) {
@@ -5191,12 +5288,12 @@ static void statement_body(Frontend *c)
             const types::Block *arm = &c->fn->block[yes];
             if (c->block >= 0) {
                 c->jump(no, loc);
-            } else if (arm->end > arm->first) {
-                types::Operation *last = &c->fn->op[arm->end - 1];
-                if (last->source_operation == types::SOURCE_BREAK || last->source_operation == types::SOURCE_CONTINUE) {
-                    last->source_fallthrough = no + 1;
+            } else if (c->trace.function && arm->end > arm->first) {
+                PendingSource *last = c->source_at(arm->end - 1);
+                if (last->kind == types::SOURCE_BREAK || last->kind == types::SOURCE_CONTINUE) {
+                    last->fallthrough = no + 1;
                     if (arm->end == arm->first + 1)
-                        last->source_condition = condition;
+                        last->condition = condition;
                 }
             }
             c->enter_block(no);
@@ -5238,7 +5335,6 @@ static void statement_body(Frontend *c)
         conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
         finish_loop(c, &loop);
     } else if (abi::take(p, "break")) {
-        types::Operation *op;
         abi::expect(p, ";");
         if (!c->control.break_target)
             abi::fail(loc, "break outside a loop or switch", nullptr);
@@ -5246,26 +5342,29 @@ static void statement_body(Frontend *c)
             *c->control.break_target = (int)c->new_block(loc);
         if (c->control.heap_scope)
             heap_cleanup(c, c->control.break_scope, loc);
-        op = c->jump((unsigned)*c->control.break_target, loc);
-        if (c->control.loop && c->control.break_target == &c->control.loop->done) {
-            op->source_operation = types::SOURCE_BREAK;
-            op->source_target = c->control.loop->repeat + 1;
+        c->jump((unsigned)*c->control.break_target, loc);
+        if (c->trace.function && c->control.loop && c->control.break_target == &c->control.loop->done) {
+            PendingSource *origin = c->source_at(c->fn->operations - 1);
+            origin->kind = types::SOURCE_BREAK;
+            origin->target = c->control.loop->repeat + 1;
         }
     } else if (abi::take(p, "continue")) {
-        types::Operation *op;
         abi::expect(p, ";");
         if (!c->control.loop)
             abi::fail(loc, "continue outside a loop", nullptr);
         if (c->control.heap_scope)
             heap_cleanup(c, c->control.loop->scope, loc);
-        op = c->jump(c->control.loop->repeat, loc);
-        op->source_operation = types::SOURCE_CONTINUE;
-        if (c->control.break_target == &c->control.loop->done) {
-            op->source_target = c->control.loop->continue_site;
-            c->control.loop->continue_site = c->fn->operations;
-        } else {
-            /* A break here would leave the innermost switch. */
-            op->source_target = (unsigned)*c->control.break_target + 1;
+        c->jump(c->control.loop->repeat, loc);
+        if (c->trace.function) {
+            PendingSource *origin = c->source_at(c->fn->operations - 1);
+            origin->kind = types::SOURCE_CONTINUE;
+            if (c->control.break_target == &c->control.loop->done) {
+                origin->next_continue = c->control.loop->continue_site;
+                c->control.loop->continue_site = c->fn->operations;
+            } else {
+                /* A break here would leave the innermost switch. */
+                origin->target = (unsigned)*c->control.break_target + 1;
+            }
         }
     } else if (!abi::take(p, ";")) {
         if (!managed_assignment(c)) {
@@ -5283,7 +5382,17 @@ static void statement(Frontend *c)
     enter_nesting(&c->statement_depth, "statement nesting limit reached", p->loc);
     if (c->coverage && !is(c, "{") && !is(c, ";") && !is(c, "case") && !is(c, "default") && !label_ahead(p))
         region = c->coverage_region(p->loc, types::COVERAGE_LINE);
+    unsigned parent = c->trace.parent;
+    if (parent && !is(c, "{") && !is(c, ";")) {
+        const char *kind = "statement";
+        if (is(c, "if") || is(c, "for") || is(c, "foreach") || is(c, "while") || is(c, "do") ||
+            is(c, "switch") || is(c, "case") || is(c, "default") || is(c, "return") || is(c, "goto") ||
+            is(c, "break") || is(c, "continue"))
+            kind = p->text;
+        parent = begin_source_construct(c, kind, p->loc);
+    }
     statement_body(c);
+    c->trace.parent = parent;
     c->coverage_end(region, p->previous_end);
     --c->statement_depth;
 }
@@ -5302,6 +5411,11 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
     if (c->owners)
         c->owners->functions[id] = c->unit_index;
     f->loc = loc;
+    if (c->module->track_source_origins) {
+        types::MetaPool *pool = abi::ir_meta_module_pool(c->module);
+        c->trace.function = f;
+        c->trace.parent = abi::ir_meta_source_construct(pool, "function", 0, loc);
+    }
     c->enter_block(c->new_block(loc));
     for (i = 0; i < decl->type.argc; ++i) {
         CType t = decl->params[i].type;
@@ -5317,7 +5431,7 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
                is not a value that the caller chooses. */
             store(c, dest, incoming, decl->params[i].loc.path ? decl->params[i].loc : loc);
             if (i || abi::strcmp(decl->params[i].name, "self"))
-                c->fn->op[c->fn->operations - 1].source_operation = types::SOURCE_PARAMETER;
+                c->mark_source(types::SOURCE_PARAMETER);
         }
         local(c, decl->params[i].name, dest, 0, scope, loc);
     }
@@ -5343,6 +5457,8 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         op->kind = types::RET;
         op->args[0] = integer(loc, 0);
     }
+    if (c->trace.function)
+        bind_source_origins(c, f);
     c->reference_origin = previous_origin;
 }
 
@@ -7160,6 +7276,17 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         }
     }
     function_shapes(c);
+    if (m->track_source_origins) {
+        for (i = 0; i < m->global_count; ++i) {
+            types::Global *g = &m->globals[i];
+            if (!g->loc.path || !g->loc.line || !g->loc.column)
+                continue;
+            types::MetaPool *pool = abi::ir_meta_module_pool(m);
+            g->anchor = abi::ir_meta_new_anchor(pool, types::META_GLOBAL, g->loc);
+            unsigned node = abi::ir_meta_source_construct(pool, "global", 0, g->loc);
+            abi::ir_meta_attach_source(pool, g->anchor, node, g->loc);
+        }
+    }
     if (usage) {
         usage->records = (types::CapacityUsage){c->records.count, C_RECORDS};
         usage->enums = (types::CapacityUsage){c->enum_count, C_ENUMS};
@@ -7181,5 +7308,6 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
     abi::host_resize(c->function_types, 0);
     abi::host_resize(c->exports, 0);
     abi::host_resize(c->foreign, 0);
+    abi::host_resize(c->trace.operations, 0);
     abi::host_resize(c, 0);
 }

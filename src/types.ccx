@@ -292,11 +292,24 @@ export typedef struct {
 export typedef enum { META_PRINT_NONE, META_PRINT_CODE, META_PRINT_ORIGIN, META_PRINT_ALL } MetaPrint;
 
 export typedef struct {
+    const char *name, *scope;
+    /* One-based position for operations without an SSA result, zero for names. */
+    unsigned operation_in_block;
+} MetaTextBinding;
+
+export typedef struct {
     const MetaPool *pool;
-    const char **symbols;
+    MetaTextBinding *symbols;
     unsigned *labels;
     MetaPrint level;
 } MetaTextOutput;
+
+/* Control references are module-local anchors. */
+export typedef struct {
+    unsigned kind;
+    int is_unsigned;
+    unsigned target, fallthrough, condition;
+} SourceOperation;
 
 export typedef enum { ARG_DEFAULT, ARG_I8S, ARG_I8U, ARG_I16S, ARG_I16U } ArgumentType;
 export typedef enum {
@@ -367,15 +380,7 @@ export typedef struct {
     /* ALLOC size, or element stride for HEAP_ORIGIN_SUBSCRIPT. */
     unsigned size, alignment;
     int volatile_access;
-    /* Source marking for mutation and independent provenance for managed heap optimization. */
-    uint16_t source_operation, heap_origin;
-    /* An explicit source operator of an unsigned C type. Names such as sub.wrap.i32 leave out the
-       signedness that a mutation replacing the operator with a division needs. */
-    int source_unsigned;
-    /* One-based block indices for the short-circuit path, or alternatives to a loop jump. */
-    unsigned source_target, source_fallthrough;
-    /* One-based operation index of an associated source condition or short-circuit operation. */
-    unsigned source_condition;
+    uint16_t heap_origin;
     uint32_t anchor;
     Byval return_layout;
     /* Ordinary operands, the branch condition, or the prefix of call arguments. */
@@ -496,6 +501,7 @@ export typedef struct {
     int managed_host_view;
     Optimization optimization;
     MetaPool *attributes; /* Owned by this module and allocated on demand. */
+    int track_source_origins; /* Frontend request for source provenance. */
 } Module;
 
 export typedef struct {
@@ -694,7 +700,7 @@ export enum {
 };
 
 /*
- * Operation.source_operation: an explicit source operator, or a unary one lowered to a binary form.
+ * SourceOperation.kind: an explicit source operator, or a unary one lowered to a binary form.
  * A conditional branch records which construct it tests: an if statement, a loop condition, the
  * left operand of && or ||, a switch case comparison or the condition of ?:. The jump that ends
  * the short-circuit side of && or || is also marked SOURCE_LOGICAL; its target block receives the
