@@ -65,6 +65,18 @@ for arch in riscv64 aarch64 x86_64; do
     "$ccx" --target="$profile" --emit=exe "$tmp/main.o" -o "$tmp/standalone"
     run_elf "$tmp/standalone"
 
+    printf '.text\n.globl capacity_padding\ncapacity_padding:\n.space %s\n' 4194304 > "$tmp/padding.s"
+    "$clang" --target="$arch-linux-gnu" "$@" -c "$tmp/padding.s" -o "$tmp/padding.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/main.o" "$tmp/padding.o" -o "$tmp/large_text"
+    run_elf "$tmp/large_text"
+    printf '.text\n.globl capacity_padding\ncapacity_padding:\n.space %s\n' 8388608 > "$tmp/padding.s"
+    "$clang" --target="$arch-linux-gnu" "$@" -c "$tmp/padding.s" -o "$tmp/padding.o"
+    if "$ccx" --target="$profile" --emit=exe "$tmp/main.o" "$tmp/padding.o" -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'external ELF text exceeds size or alignment limit' "$tmp/error"
+    test ! -e "$tmp/rejected"
+
     if "$ccx" --target="$profile" --emit=exe "$tmp/reference.o" "$tmp/main.o" -o "$tmp/rejected" 2>"$tmp/error"; then
         exit 1
     fi

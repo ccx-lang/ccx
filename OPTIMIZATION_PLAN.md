@@ -491,7 +491,7 @@ Darwin 的 `opt.sum.i64 align 32 interleave` 用四个 NEON 累加器交错处�
 | --- | --- | --- |
 | P0 | 恢复记录与枚举容量，分离堆优化和源码变异的出处，统一 `span` 版本化预算，补齐三个 Linux 目标的执行回归。 | 随对应分支完成合入验收。循环出口规整和普通结果合并已暂缓，按实际使用点和收益再安排。 |
 | P1 | macOS ARM64 与三个 Linux 目标均有九个内核的配对计时、校验值和机器码断言。 | 后续性能改动沿用配对办法和样本筛选规则。 |
-| P2 | 等值块参数（`2a1b390`）、死块参数（`d11f58a`）、按到达值合流（`ade4a53`）、循环变换后的传播（`5f18714`）、直线块合并（`7d1231e`）和常量规范化（`66a7371`）已分别通过完整门禁。五目标三代重建的 Stage 2 和 Stage 3 各自逐字节一致。 | 合入验收须处理 macOS x86-64 驱动原生套件已有的机器码容量限制。 |
+| P2 | 等值块参数（`2a1b390`）、死块参数（`d11f58a`）、按到达值合流（`ade4a53`）、循环变换后的传播（`5f18714`）、直线块合并（`7d1231e`）和常量规范化（`66a7371`）已分别通过完整门禁。原生机器码扩容后，macOS x86-64 驱动原生套件通过。 | 完成合入验收。 |
 | P3 | AArch64 Darwin 已有聚合 ABI 分配、空闲保留寄存器复用、叶函数溢出、栈调整立即数和成对保存。目标包可以独立声明优化规则。 | AArch64 Linux 先开放分配和可选规则。RV64 先验证寄存器集合。x86-64 的分配依赖 P5 对指令隐式寄存器的建模。 |
 | P4 | SSA 名称、操作数和控制流边已索引化。操作数已压缩并入池，同一函数的控制流分析可在多个 pass 间复用，目标规则、函数、前端类型与链接符号表已按需分配。现有 `FunctionPass` 表已用于函数级调度与计时。 | 在现有调度表上补齐阶段和优化档声明、pass 后校验及变换通知接入点。记录表按页分配，上限为 256，类型表上限为 1536。 |
 | P5 至 P7 | 待实施。 | 按下列依赖推进 MIR、选指和 `-O2`。 |
@@ -985,7 +985,11 @@ Linux AArch64 的 `sieve`、`collatz` 分别为 0.96× 和 0.98×，Linux RV64 �
 | macOS ARM64 | `f11649054969337f4e6cd3d201e6a16bc40f797ab9b6468c77afd13e39cad269` | `66fd49f528b8e9096a2064758cc06e32f18c4faf1f88ad5fc0e92eec068b1ff5` |
 | macOS x86-64 | `c86058ea01be9bd9c4afebc96c2bb9d22ac5d5a12aa98a76ed40321805d3130b` | `6da768828413d669ac1d12119bf63a56295e09d125cea0580adc166a7110aeee` |
 
-macOS x86-64 经 Rosetta 通过构建边界、签名、两代语义和 Stage 3 的优化回归。最后的暂存树另通过了 x86-64 Mach-O 的 87 项优化器原生单测。自举脚本的驱动原生套件仍会触及 4 MiB 机器码容量。用 `7d1231e` 的源码重建原生编译器，再执行 `ccx test tests/native/support/driver.build -O0 --target-file=targets/x86-64-macos-lp64.target`，也得到相同诊断。该容量问题保留为 macOS x86-64 合入验收的待办。
+macOS x86-64 经 Rosetta 通过构建边界、签名、两代语义和 Stage 3 的优化回归。最后的暂存树另通过了 x86-64 Mach-O 的 87 项优化器原生单测。当时自举脚本的驱动原生套件触及 4 MiB 机器码容量。用 `7d1231e` 的源码重建原生编译器，再执行 `ccx test tests/native/support/driver.build -O0 --target-file=targets/x86-64-macos-lp64.target`，也得到相同诊断。[容量修复](#p2-原生机器码容量)
+
+### P2 原生机器码容量
+
+macOS x86-64 驱动套件的 `__text` 为 4,300,591 字节。将原生发射及 ELF 和 Mach-O 文本合并的容量提高到 8 MiB 后，`ccx test tests/native/support/driver.build -O0 --target-file=targets/x86-64-macos-lp64.target` 的 34 项测试全部通过。随后运行 `CCX_NATIVE_SCOPE=baseline CCX_NATIVE_TARGET=x86-64-macos-lp64 sh tests/native_test.sh CCX`，基线套件也通过。Wasm 二进制仍使用独立的 4 MiB 上限。[容量与链接回归](DESIGN.md#ir-契约)
 
 ### 直线块合并
 

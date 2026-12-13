@@ -420,7 +420,7 @@ static void input_section(MachLink *link, const types::ObjectImage *input, const
     if (kind == MACH_TEXT) {
         types::Code *code = link->code;
         section->merged = align_to(code->size, section->alignment);
-        if (section->merged > types::MAX_CODE || size > types::MAX_CODE - section->merged ||
+        if (section->merged > types::MAX_NATIVE_CODE || size > types::MAX_NATIVE_CODE - section->merged ||
             (section->merged | size) % link->target->text_align)
             abi::fail(loc, "linked Mach-O code exceeds limit or is misaligned", nullptr);
         abi::memset(code->bytes + code->size, 0, section->merged - code->size);
@@ -1010,7 +1010,7 @@ static void prepare_imports(MachLink *link)
         if (!stub)
             abi::fail(symbol->loc, "target lacks a libSystem call stub", target->name);
         width = abi::target_bytes(target, stub);
-        if (width > types::MAX_CODE - code->size)
+        if (width > types::MAX_NATIVE_CODE - code->size)
             abi::fail(symbol->loc, "Mach-O call stubs exceed text size limit", symbol->name);
         symbol->imported = 1;
         symbol->stub = code->size;

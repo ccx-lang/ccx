@@ -17,6 +17,7 @@ enum {
     I32_SHL = 0x74, I32_SHR_S = 0x75, I32_WRAP_I64 = 0xa7,
     I64_EXTEND_I32_S = 0xac, I64_EXTEND_I32_U = 0xad,
     PAGE_SIZE = 65536, STACK_SIZE = 16 * PAGE_SIZE, STACK_ALIGNMENT = 256,
+    MAX_WASM_IMAGE = (4 * 1024 * 1024),
     /* The frame and selector can consume two indices before the i64 group. */
     STACK_VALUE = types::MAX_VALUES + 2, LOCAL_VALUE
 };
@@ -32,14 +33,14 @@ impl WasmBytes {
     void append(const void *data, types::size_t count)
     {
         types::size_t length = self->size + count;
-        if (count > types::MAX_CODE - self->size)
+        if (count > MAX_WASM_IMAGE - self->size)
             abi::fail((source::Location){0}, "WebAssembly output exceeds size limit", nullptr);
         if (length > self->capacity) {
             types::size_t capacity = self->capacity ? 2 * self->capacity : 128;
             if (capacity < length)
                 capacity = length;
-            if (capacity > types::MAX_CODE)
-                capacity = types::MAX_CODE;
+            if (capacity > MAX_WASM_IMAGE)
+                capacity = MAX_WASM_IMAGE;
             self->data = abi::host_resize(self->data, capacity);
             self->capacity = capacity;
         }

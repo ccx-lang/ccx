@@ -198,6 +198,18 @@ SOURCE
     "$ccx" --target="$profile" --emit=obj "$tmp/from_ccx.ccx" -o "$tmp/from_ccx.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" -o "$tmp/external"
     "$ccx" --target="$profile" --emit=exe "$tmp/external.o" "$tmp/from_ccx.o" -o "$tmp/external_reversed"
+    # Keep the entry and its relocations before the padding in both images.
+    printf '.text\n.globl _capacity_padding\n_capacity_padding:\n.space %s\n' 4194304 > "$tmp/padding.s"
+    "$external_clang" -target "$arch"-apple-macos11.0 -c "$tmp/padding.s" -o "$tmp/padding.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" "$tmp/padding.o" -o "$tmp/large_text"
+    printf '.text\n.globl _capacity_padding\n_capacity_padding:\n.space %s\n' 8388608 > "$tmp/padding.s"
+    "$external_clang" -target "$arch"-apple-macos11.0 -c "$tmp/padding.s" -o "$tmp/padding.o"
+    if "$ccx" --target="$profile" --emit=exe "$tmp/from_ccx.o" "$tmp/external.o" "$tmp/padding.o" \
+        -o "$tmp/rejected" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'linked Mach-O code exceeds limit or is misaligned' "$tmp/error"
+    test ! -e "$tmp/rejected"
     # More section-relative pointers than linked symbols: x86-64 Clang emits r_extern=0 relocations
     # into __cstring, and they share one anchor per output section.
     {
@@ -262,7 +274,7 @@ if find_macos_runner "$arch"; then
     xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
         -lSystem -o "$tmp/addends_system" "$tmp/addends.o" "$tmp/values.o"
     for fixture in data abi modules data_native module_native compile_native imports addends addends_system \
-                   abi_native abi_optimized external external_reversed many_pointers; do
+                   abi_native abi_optimized external external_reversed large_text many_pointers; do
         result=0
         /usr/bin/arch -"$arch" "$tmp/$fixture" || result=$?
         test "$result" -eq 42
