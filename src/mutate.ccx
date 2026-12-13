@@ -1247,7 +1247,7 @@ impl Path {
     {
         types::Operation *op = self->op(loc, types::BR);
         abi::ir_set_edge(self->fn, &op->payload.edges[0], join);
-        abi::ir_resize_edge(&self->fn->edge_operands, &op->payload.edges[0], 1);
+        abi::ir_resize_edge(&self->fn->operand_pool, &op->payload.edges[0], 1);
         op->payload.edges[0].args[0] = value;
         self->end();
     }
@@ -1255,10 +1255,8 @@ impl Path {
     types::Operation *copy(const types::Operation *original)
     {
         types::Operation *op = self->op(original->loc, original->kind);
-        unsigned edges = original->kind == types::CBR ? 2 : (unsigned)(original->kind == types::BR);
         *op = *original;
-        for (unsigned e = 0; e < edges; ++e)
-            abi::ir_copy_edge(&self->fn->edge_operands, &op->payload.edges[e], &original->payload.edges[e]);
+        abi::ir_copy_operands(&self->fn->operand_pool, op);
         return op;
     }
 
@@ -1323,7 +1321,7 @@ impl Path {
             if (mutant->action == MUTATE_LOGICAL) {
                 types::Edge *shortcut = &op->payload.edges[mutant->operand];
                 abi::strcpy(shortcut->label, mutant->opcode);
-                abi::ir_resize_edge(&self->fn->edge_operands, shortcut, 1);
+                abi::ir_resize_edge(&self->fn->operand_pool, shortcut, 1);
                 shortcut->args[0] = literal(loc, mutant->value);
             }
         } else if (mutant && mutant->action == MUTATE_EDGE_VALUE) {
@@ -1387,7 +1385,7 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
     function->op = nullptr;
     function->block = nullptr;
     /* The original function and its operands remain owned by the batch snapshot. */
-    function->edge_operands = (types::EdgeOperands){0};
+    function->operand_pool = (types::OperandPool){0};
     function->def = abi::host_resize(nullptr, old.definitions * sizeof *old.def);
     function->def_capacity = old.definitions;
     abi::memcpy(function->def, old.def, old.definitions * sizeof *old.def);

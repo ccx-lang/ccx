@@ -208,15 +208,15 @@ export typedef struct {
     ValueData data;
 } Value;
 
-export typedef struct EdgeOperandChunk {
-    struct EdgeOperandChunk *previous;
+export typedef struct OperandChunk {
+    struct OperandChunk *previous;
     unsigned capacity;
-} EdgeOperandChunk;
+} OperandChunk;
 
 export typedef struct {
-    EdgeOperandChunk *chunk;
+    OperandChunk *chunk;
     unsigned used;
-} EdgeOperands;
+} OperandPool;
 
 export typedef struct {
     char label[NAME_SIZE];
@@ -233,11 +233,15 @@ export typedef struct {
 export enum { IR_INLINE_ARGS = 2 };
 
 export typedef struct {
-    Value tail[MAX_ARGS - IR_INLINE_ARGS];
+    Type type;
+    ArgumentType narrow;
+    Byval byval;
+} CallArgumentLayout;
+
+export typedef struct {
     Value callee, destination;
-    Type arg_types[MAX_ARGS];
-    ArgumentType arg_narrow[MAX_ARGS];
-    Byval arg_byval[MAX_ARGS];
+    Value *tail;
+    CallArgumentLayout *arg_layout;
 } CallOperands;
 
 export typedef union {
@@ -300,7 +304,7 @@ export typedef struct {
     Definition *def;
     Block *block;
     Operation *op;
-    EdgeOperands edge_operands;
+    OperandPool operand_pool;
     unsigned def_capacity, block_capacity, op_capacity;
     size_t offset, size;
     /* Win64 unwind offsets point to the instruction ends, relative to the function.

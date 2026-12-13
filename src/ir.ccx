@@ -217,10 +217,15 @@ extern "C" types::Value *ir_argument_ref(types::Operation *op, unsigned index)
     return (types::Value *)ir_argument(op, index);
 }
 
+static unsigned edges(const types::Operation *op)
+{
+    return op->kind == types::CBR ? 2 : (unsigned)(op->kind == types::BR);
+}
+
 extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f, types::Operation *op)
 {
     unsigned argc = 0, i, e;
-    unsigned edges = op->kind == types::CBR ? 2 : (unsigned)(op->kind == types::BR);
+    unsigned count = edges(op);
     inputs->count = 0;
     switch (op->kind) {
     case types::ICALL:
@@ -251,7 +256,7 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
     }
     for (i = 0; i < argc; ++i)
         inputs->values[inputs->count++] = ir_argument_ref(op, i);
-    for (e = 0; e < edges; ++e)
+    for (e = 0; e < count; ++e)
         for (i = 0; i < op->payload.edges[e].argc; ++i)
             inputs->values[inputs->count++] = &op->payload.edges[e].args[i];
 }
@@ -335,42 +340,49 @@ static void value(types::Parser *p, types::Value *v)
         v->data.integer = abi::number(p);
 }
 
-/* Chunks never move. A checkpoint includes the used prefix of its newest chunk. */
-static types::Value *edge_operands(types::EdgeOperands *pool, unsigned count)
+enum {
+    OPERAND_ALIGNMENT = alignof(types::Value),
+    INITIAL_OPERAND_BYTES = 8 * sizeof(types::Value),
+    OPERAND_CHUNK_BYTES = 256 * sizeof(types::Value)
+};
+
+/* Chunks never move. All slices start at a Value-aligned byte offset. */
+static unsigned char *take_operands(types::OperandPool *pool, unsigned bytes)
 {
-    static_assert(sizeof(types::EdgeOperandChunk) % alignof(types::Value) == 0);
-    types::EdgeOperandChunk *chunk = pool->chunk;
-    if (!chunk || count > chunk->capacity - pool->used) {
-        unsigned capacity = chunk ? chunk->capacity * 2 : 8;
-        if (capacity > 256)
-            capacity = 256;
-        if (capacity < count)
-            capacity = count;
-        chunk = abi::host_resize(nullptr, sizeof *chunk + capacity * sizeof(types::Value));
+    static_assert(sizeof(types::OperandChunk) % alignof(types::Value) == 0);
+    types::OperandChunk *chunk = pool->chunk;
+    bytes = (bytes + OPERAND_ALIGNMENT - 1) / OPERAND_ALIGNMENT * OPERAND_ALIGNMENT;
+    if (!chunk || bytes > chunk->capacity - pool->used) {
+        unsigned capacity = chunk ? chunk->capacity * 2 : INITIAL_OPERAND_BYTES;
+        if (capacity > OPERAND_CHUNK_BYTES)
+            capacity = OPERAND_CHUNK_BYTES;
+        if (capacity < bytes)
+            capacity = bytes;
+        chunk = abi::host_resize(nullptr, sizeof *chunk + capacity);
         chunk->previous = pool->chunk;
         chunk->capacity = capacity;
         pool->chunk = chunk;
         pool->used = 0;
     }
-    types::Value *values = (types::Value *)(chunk + 1) + pool->used;
-    pool->used += count;
+    unsigned char *values = (unsigned char *)(chunk + 1) + pool->used;
+    pool->used += bytes;
     return values;
 }
 
-extern "C" void ir_rewind_edge_operands(types::EdgeOperands *pool, types::EdgeOperands mark)
+extern "C" void ir_rewind_operands(types::OperandPool *pool, types::OperandPool mark)
 {
     while (pool->chunk != mark.chunk) {
-        types::EdgeOperandChunk *chunk = pool->chunk;
+        types::OperandChunk *chunk = pool->chunk;
         pool->chunk = chunk->previous;
         abi::host_resize(chunk, 0);
     }
     pool->used = mark.used;
 }
 
-extern "C" void ir_resize_edge(types::EdgeOperands *pool, types::Edge *edge, unsigned count)
+extern "C" void ir_resize_edge(types::OperandPool *pool, types::Edge *edge, unsigned count)
 {
     if (count > edge->argc) {
-        types::Value *args = edge_operands(pool, count);
+        types::Value *args = (types::Value *)take_operands(pool, count * sizeof(types::Value));
         if (edge->argc)
             abi::memcpy(args, edge->args, edge->argc * sizeof *args);
         abi::memset(args + edge->argc, 0, (count - edge->argc) * sizeof *args);
@@ -381,15 +393,49 @@ extern "C" void ir_resize_edge(types::EdgeOperands *pool, types::Edge *edge, uns
     edge->argc = count;
 }
 
-extern "C" void ir_copy_edge(types::EdgeOperands *pool, types::Edge *out, const types::Edge *source)
+extern "C" void ir_copy_edge(types::OperandPool *pool, types::Edge *out, const types::Edge *source)
 {
     types::Value *args = nullptr;
     if (source->argc) {
-        args = edge_operands(pool, source->argc);
+        args = (types::Value *)take_operands(pool, source->argc * sizeof *args);
         abi::memcpy(args, source->args, source->argc * sizeof *args);
     }
     *out = *source;
     out->args = args;
+}
+
+/* Allocate storage for an operation whose kind and argument count are known.
+   The constructor writes each active argument and any indirect signature. */
+extern "C" void ir_init_call_operands(types::OperandPool *pool, types::Operation *op, unsigned count)
+{
+    static_assert(alignof(types::Value) >= alignof(types::CallArgumentLayout));
+    unsigned prefix = count < types::IR_INLINE_ARGS ? count : types::IR_INLINE_ARGS;
+    unsigned tail_bytes = (count - prefix) * sizeof(types::Value);
+    unsigned layout_bytes = op->kind == types::ICALL ? count * sizeof(types::CallArgumentLayout) : 0;
+    unsigned char *storage = tail_bytes || layout_bytes ? take_operands(pool, tail_bytes + layout_bytes) : nullptr;
+    op->argc = count;
+    op->payload.call.tail = tail_bytes ? (types::Value *)storage : nullptr;
+    op->payload.call.arg_layout = layout_bytes ? (types::CallArgumentLayout *)(storage + tail_bytes) : nullptr;
+}
+
+/* Rehome the variable-length operands after copying an Operation by value. */
+extern "C" void ir_copy_operands(types::OperandPool *pool, types::Operation *op)
+{
+    if (op->kind == types::CALL || op->kind == types::ICALL) {
+        const types::Value *tail = op->payload.call.tail;
+        const types::CallArgumentLayout *layout = op->payload.call.arg_layout;
+        if (!tail && !layout)
+            return;
+        ir_init_call_operands(pool, op, op->argc);
+        if (tail)
+            abi::memcpy(op->payload.call.tail, tail, (op->argc - types::IR_INLINE_ARGS) * sizeof *tail);
+        if (layout)
+            abi::memcpy(op->payload.call.arg_layout, layout, op->argc * sizeof *layout);
+    } else {
+        unsigned count = edges(op);
+        for (unsigned e = 0; e < count; ++e)
+            ir_copy_edge(pool, &op->payload.edges[e], &op->payload.edges[e]);
+    }
 }
 
 static void edge(types::Parser *p, types::Function *f, types::Edge *e)
@@ -408,7 +454,7 @@ static void edge(types::Parser *p, types::Function *f, types::Edge *e)
     } while (abi::take(p, ","));
     abi::expect(p, ")");
     e->argc = count;
-    e->args = edge_operands(&f->edge_operands, count);
+    e->args = (types::Value *)take_operands(&f->operand_pool, count * sizeof *args);
     abi::memcpy(e->args, args, count * sizeof *args);
 }
 
@@ -462,7 +508,7 @@ static void operands(types::Parser *p, types::Operation *op)
     value(p, &op->args[1]);
 }
 
-static void parse_call(types::Parser *p, types::Operation *op)
+static void parse_call(types::Parser *p, types::Function *f, types::Operation *op)
 {
     int indirect = abi::take(p, "icall");
     op->kind = indirect ? types::ICALL : types::CALL;
@@ -482,18 +528,29 @@ static void parse_call(types::Parser *p, types::Operation *op)
     abi::expect(p, "(");
     if (abi::take(p, ")"))
         return;
+    types::Value args[types::MAX_ARGS];
+    types::CallArgumentLayout layout[types::MAX_ARGS];
+    unsigned count = 0;
     do {
-        unsigned i = op->argc;
-        if (i == types::MAX_ARGS)
+        if (count == types::MAX_ARGS)
             abi::fail(p->loc, indirect ? "too many indirect call arguments" : "too many arguments", nullptr);
         if (indirect) {
-            types::CallOperands *call = &op->payload.call;
-            call->arg_types[i] = argument_type(p, &call->arg_byval[i], &call->arg_narrow[i]);
+            types::CallArgumentLayout *arg = &layout[count];
+            *arg = (types::CallArgumentLayout){0};
+            arg->type = argument_type(p, &arg->byval, &arg->narrow);
         }
-        value(p, ir_argument_ref(op, i));
-        ++op->argc;
+        args[count].name[0] = 0;
+        args[count].data.integer = 0;
+        value(p, &args[count++]);
     } while (abi::take(p, ","));
     abi::expect(p, ")");
+    ir_init_call_operands(&f->operand_pool, op, count);
+    unsigned prefix = count < types::IR_INLINE_ARGS ? count : types::IR_INLINE_ARGS;
+    abi::memcpy(op->args, args, prefix * sizeof *args);
+    if (count > prefix)
+        abi::memcpy(op->payload.call.tail, args + prefix, (count - prefix) * sizeof *args);
+    if (indirect)
+        abi::memcpy(op->payload.call.arg_layout, layout, count * sizeof *layout);
 }
 
 static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNames *names, int block)
@@ -530,7 +587,7 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
         operands(p, op);
         memory_alignment(p, op);
     } else if (!abi::strcmp(p->text, "call") || !abi::strcmp(p->text, "icall")) {
-        parse_call(p, op);
+        parse_call(p, f, op);
         if (op->type != types::VOID && !op->return_layout.size)
             abi::fail(op->loc, "standalone call requires void or a result destination", op->name);
     } else {
@@ -540,7 +597,7 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
         abi::name(p, id);
         abi::expect(p, "=");
         if (!abi::strcmp(p->text, "call") || !abi::strcmp(p->text, "icall")) {
-            parse_call(p, op);
+            parse_call(p, f, op);
             if (op->return_layout.size)
                 abi::fail(op->loc, "aggregate call uses a result destination", op->name);
         } else if (abi::take(p, "addr")) {
@@ -677,7 +734,7 @@ extern "C" void ir_free_function(types::Function *f)
     abi::host_resize(f->def, 0);
     abi::host_resize(f->block, 0);
     abi::host_resize(f->op, 0);
-    ir_rewind_edge_operands(&f->edge_operands, (types::EdgeOperands){0});
+    ir_rewind_operands(&f->operand_pool, (types::OperandPool){0});
     abi::memset(f, 0, sizeof *f);
 }
 
@@ -709,11 +766,6 @@ extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const
     reloc->addend = addend;
     abi::strcpy(reloc->object, object);
     abi::strcpy(reloc->symbol, symbol);
-}
-
-static unsigned edges(const types::Operation *op)
-{
-    return op->kind == types::CBR ? 2 : op->kind == types::BR;
 }
 
 enum { SET_WORDS = (types::MAX_BLOCKS + 63) / 64 };
@@ -1160,7 +1212,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 if (op->return_layout.size)
                     check_value(f, names, &dom, b, i, &op->payload.call.destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, names, &dom, b, i, ir_argument_ref(op, a), op->payload.call.arg_types[a], pass);
+                    check_value(f, names, &dom, b, i, ir_argument_ref(op, a), op->payload.call.arg_layout[a].type, pass);
             } else if (op->kind == types::RET && f->result != types::VOID) {
                 check_value(f, names, &dom, b, i, &op->args[0], f->result, pass);
             } else if (op->kind == types::CBR) {

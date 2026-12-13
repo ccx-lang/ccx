@@ -1894,12 +1894,14 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     op->source_operation = types::SOURCE_EXPLICIT;
     op->return_layout = layout;
     op->type = t;
-    op->argc = a;
+    abi::ir_init_call_operands(&c->fn->operand_pool, op, a);
     if (callee) {
         op->payload.call.callee = *callee;
         for (a = 0; a < sig->argc; ++a) {
-            op->payload.call.arg_types[a] = abi_type(c, sig->args[a], &op->payload.call.arg_byval[a], loc);
-            op->payload.call.arg_narrow[a] = argument_type(c, sig->args[a]);
+            types::CallArgumentLayout *arg = &op->payload.call.arg_layout[a];
+            arg->byval = (types::Byval){0};
+            arg->type = abi_type(c, sig->args[a], &arg->byval, loc);
+            arg->narrow = argument_type(c, sig->args[a]);
         }
     } else {
         abi::strcpy(op->name, symbol);
@@ -1966,7 +1968,7 @@ static Expr heap_runtime_call(Frontend *c, const char *name, CType result, unsig
     op = c->append(loc, types::CALL);
     abi::strcpy(op->name, name);
     op->type = lower_type(c, result, loc);
-    op->argc = argc;
+    abi::ir_init_call_operands(&c->fn->operand_pool, op, argc);
     for (unsigned i = 0; i < argc; ++i)
         *abi::ir_argument_ref(op, i) = arguments[i].value;
     return rvalue(result, op->type == types::VOID ? integer(loc, 0) : c->result(op, op->type));
@@ -2361,13 +2363,13 @@ static CType unevaluated_type(Frontend *c, source::Location loc)
     operations = f->operations;
     definitions = f->definitions;
     blocks = f->blocks;
-    types::EdgeOperands edge_mark = f->edge_operands;
+    types::OperandPool operand_mark = f->operand_pool;
     c->coverage = nullptr;
     t = unary(c).type;
     c->coverage = coverage;
     discard_temporary_globals(c, globals);
     if (!temporary) {
-        abi::ir_rewind_edge_operands(&f->edge_operands, edge_mark);
+        abi::ir_rewind_operands(&f->operand_pool, operand_mark);
         f->operations = operations;
         f->definitions = definitions;
         f->blocks = blocks;
@@ -3546,7 +3548,7 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
 {
     types::Operation *op = c->jump(id, loc);
-    abi::ir_resize_edge(&c->fn->edge_operands, &op->payload.edges[0], 1);
+    abi::ir_resize_edge(&c->fn->operand_pool, &op->payload.edges[0], 1);
     op->payload.edges[0].args[0] = v;
 }
 
@@ -4949,7 +4951,7 @@ static Expr probe_assignment_target(Frontend *c)
 {
     types::Function *f = c->fn;
     unsigned operations = f->operations, definitions = f->definitions, blocks = f->blocks;
-    types::EdgeOperands edge_mark = f->edge_operands;
+    types::OperandPool operand_mark = f->operand_pool;
     unsigned references = c->unit->usage.reference_count, globals = c->module->global_count;
     int active = c->block;
     types::Block block = f->block[active];
@@ -4962,7 +4964,7 @@ static Expr probe_assignment_target(Frontend *c)
     c->coverage = coverage;
     c->unit->usage.reference_count = references;
     discard_temporary_globals(c, globals);
-    abi::ir_rewind_edge_operands(&f->edge_operands, edge_mark);
+    abi::ir_rewind_operands(&f->operand_pool, operand_mark);
     f->operations = operations;
     f->definitions = definitions;
     f->blocks = blocks;

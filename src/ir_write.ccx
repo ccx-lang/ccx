@@ -174,7 +174,7 @@ impl Text {
             for (i = 0; i < op->argc; ++i) {
                 if (i)
                     self->append(", ");
-                self->argument_type(op->payload.call.arg_types[i], op->payload.call.arg_byval[i], op->payload.call.arg_narrow[i]);
+                self->argument_type(op->payload.call.arg_layout[i].type, op->payload.call.arg_layout[i].byval, op->payload.call.arg_layout[i].narrow);
                 self->append(" ");
                 self->value(abi::ir_argument(op, i));
             }
@@ -577,7 +577,7 @@ impl HostIR {
             for (unsigned i = 0; i < op->argc; ++i) {
                 if (i)
                     self->text->append(", ");
-                self->parameter_type(op->payload.call.arg_types[i], op->payload.call.arg_byval[i], op->payload.call.arg_narrow[i], 1);
+                self->parameter_type(op->payload.call.arg_layout[i].type, op->payload.call.arg_layout[i].byval, op->payload.call.arg_layout[i].narrow, 1);
             }
             self->text->append("))(uintptr_t)");
             self->operand(&op->payload.call.callee, types::PTR);
@@ -591,9 +591,9 @@ impl HostIR {
         for (unsigned i = 0; i < op->argc; ++i) {
             if (i || indirect_result)
                 self->text->append(", ");
-            types::Type type = indirect ? op->payload.call.arg_types[i] : f->def[i].type;
-            types::Byval layout = indirect ? op->payload.call.arg_byval[i] : f->def[i].byval;
-            types::ArgumentType narrow = indirect ? op->payload.call.arg_narrow[i] : f->def[i].narrow;
+            types::Type type = indirect ? op->payload.call.arg_layout[i].type : f->def[i].type;
+            types::Byval layout = indirect ? op->payload.call.arg_layout[i].byval : f->def[i].byval;
+            types::ArgumentType narrow = indirect ? op->payload.call.arg_layout[i].narrow : f->def[i].narrow;
             if (native && layout.size) {
                 self->layout_name("ccx_load_", layout);
                 self->text->append("(");
@@ -954,7 +954,7 @@ static void host_abi_layouts(HostIR *writer)
                 continue;
             host_abi_layout(writer, seen, op->return_layout);
             for (unsigned a = 0; a < op->argc; ++a)
-                host_abi_layout(writer, seen, op->payload.call.arg_byval[a]);
+                host_abi_layout(writer, seen, op->payload.call.arg_layout[a].byval);
         }
     }
 }

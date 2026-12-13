@@ -276,12 +276,12 @@ static void check_model_calls(void)
     assert(!abi::strcmp(op->payload.call.destination.name, "slot") && !abi::strcmp(abi::ir_argument(op, 2)->name, "e"));
     op = &f->op[13];
     assert(op->type == types::VOID && !abi::strcmp(op->payload.call.callee.name, "fn") && op->argc == 1);
-    assert(op->payload.call.arg_types[0] == types::PTR && op->payload.call.arg_narrow[0] == types::ARG_DEFAULT);
+    assert(op->payload.call.arg_layout[0].type == types::PTR && op->payload.call.arg_layout[0].narrow == types::ARG_DEFAULT);
     op = &f->op[14];
     assert(op->type == types::I32 && op->argc == 3 && op->result == 13);
-    assert(op->payload.call.arg_types[0] == types::I32 && op->payload.call.arg_narrow[0] == types::ARG_I8U);
-    assert(op->payload.call.arg_types[1] == types::PTR && op->payload.call.arg_byval[1].size == 8 && op->payload.call.arg_byval[1].alignment == 8);
-    assert(op->payload.call.arg_types[2] == types::I64 && !op->payload.call.arg_byval[2].size && !abi::strcmp(abi::ir_argument(op, 2)->name, "e"));
+    assert(op->payload.call.arg_layout[0].type == types::I32 && op->payload.call.arg_layout[0].narrow == types::ARG_I8U);
+    assert(op->payload.call.arg_layout[1].type == types::PTR && op->payload.call.arg_layout[1].byval.size == 8 && op->payload.call.arg_layout[1].byval.alignment == 8);
+    assert(op->payload.call.arg_layout[2].type == types::I64 && !op->payload.call.arg_layout[2].byval.size && !abi::strcmp(abi::ir_argument(op, 2)->name, "e"));
     op = &f->op[16];
     assert(op->type == types::I32 && !abi::strcmp(op->args[0].name, "c"));
     assert(!abi::strcmp(op->payload.edges[0].label, "left") && op->payload.edges[0].argc == 1);
@@ -340,6 +340,7 @@ void enumerates_call_and_control_operands_in_use_order(void)
     abi::ir_operation_inputs(&inputs, same, op);
     assert(inputs.count == 3 && inputs.values[0] == &op->payload.call.callee);
     assert(inputs.values[1] == &op->payload.call.destination && inputs.values[2] == &op->args[0]);
+    assert(!op->payload.call.tail && op->payload.call.arg_layout[0].type == types::I32);
     op = &same->op[1];
     abi::ir_operation_inputs(&inputs, same, op);
     assert(inputs.count == 3 && inputs.values[0] == &op->args[0]);
@@ -868,18 +869,18 @@ static void numbered_parameters(void)
 static void check_edge_operand_pool(void)
 {
     types::Function temporary = {0};
-    types::EdgeOperands *pool = &temporary.edge_operands;
+    types::OperandPool *pool = &temporary.operand_pool;
     types::Edge before = {0}, probe = {0}, copy = {0};
     abi::ir_resize_edge(pool, &before, 0);
     assert(!pool->chunk && !before.args);
     abi::ir_resize_edge(pool, &before, 1);
     before.args[0].data.integer = 42;
-    types::EdgeOperands mark = *pool;
-    abi::ir_resize_edge(pool, &probe, 1);
-    assert(pool->chunk == mark.chunk && pool->used > mark.used);
+    types::OperandPool mark = *pool;
+    abi::ir_resize_edge(pool, &probe, 7);
+    assert(pool->chunk == mark.chunk && pool->used == mark.chunk->capacity);
     abi::ir_resize_edge(pool, &probe, types::MAX_ARGS);
     assert(pool->chunk != mark.chunk && before.args[0].data.integer == 42);
-    abi::ir_rewind_edge_operands(pool, mark);
+    abi::ir_rewind_operands(pool, mark);
     assert(pool->chunk == mark.chunk && pool->used == mark.used);
 
     abi::ir_resize_edge(pool, &before, types::MAX_ARGS);
@@ -894,14 +895,76 @@ static void check_edge_operand_pool(void)
     assert(!copy.argc && !copy.args);
     abi::ir_free_function(&temporary);
     assert(!pool->chunk && !pool->used);
+
+    abi::ir_resize_edge(pool, &copy, 8);
+    unsigned first_capacity = pool->chunk->capacity;
+    assert(first_capacity == 8 * sizeof(types::Value));
+    abi::ir_resize_edge(pool, &copy, 9);
+    assert(pool->chunk->capacity == 2 * first_capacity);
+    abi::ir_free_function(&temporary);
+}
+
+static void check_copied_operands(const types::Function *f)
+{
+    types::Function owner = {0};
+    types::OperandPool *pool = &owner.operand_pool;
+    types::Operation copy = f->op[0];
+    abi::ir_copy_operands(pool, &copy);
+    assert(!copy.payload.call.arg_layout && copy.payload.call.tail != f->op[0].payload.call.tail);
+    assert(pool->used == (types::MAX_ARGS - types::IR_INLINE_ARGS) * sizeof(types::Value));
+    for (unsigned a = 0; a < types::MAX_ARGS; ++a)
+        assert(abi::ir_argument(&copy, a)->data.integer == 10 + a);
+
+    const types::Operation *indirect = &f->op[1];
+    copy = *indirect;
+    abi::ir_copy_operands(pool, &copy);
+    assert(copy.payload.call.arg_layout[30].narrow == types::ARG_I16U);
+    assert(copy.payload.call.arg_layout[31].byval.size == 8);
+    assert(abi::ir_argument(&copy, 30)->data.integer == 123);
+    assert(!abi::strcmp(abi::ir_argument(&copy, 31)->name, "dest"));
+    abi::ir_argument_ref(&copy, 30)->data.integer = 456;
+    copy.payload.call.arg_layout[31].byval.size = 16;
+    assert(abi::ir_argument(&copy, 30)->data.integer == 456 && abi::ir_argument(indirect, 30)->data.integer == 123);
+    assert(indirect->payload.call.arg_layout[31].byval.size == 8);
+
+    copy = f->op[2];
+    abi::ir_copy_operands(pool, &copy);
+    for (unsigned e = 0; e < 2; ++e) {
+        assert(copy.payload.edges[e].args != f->op[2].payload.edges[e].args);
+        assert(copy.payload.edges[e].args[31].data.integer == 100 * (e + 1) + 31);
+    }
+    abi::ir_free_function(&owner);
+}
+
+static void check_inline_call_operands(void)
+{
+    types::Function owner = {0};
+    types::OperandPool *pool = &owner.operand_pool;
+    types::Operation op = {0};
+    op.kind = types::CALL;
+    abi::ir_init_call_operands(pool, &op, types::IR_INLINE_ARGS);
+    abi::ir_copy_operands(pool, &op);
+    assert(op.argc == types::IR_INLINE_ARGS && !op.payload.call.tail && !op.payload.call.arg_layout && !pool->chunk);
+    op.kind = types::ICALL;
+    abi::ir_init_call_operands(pool, &op, 0);
+    abi::ir_copy_operands(pool, &op);
+    assert(!op.argc && !op.payload.call.tail && !op.payload.call.arg_layout && !pool->chunk);
+    abi::ir_init_call_operands(pool, &op, 1);
+    op.payload.call.arg_layout[0] = (types::CallArgumentLayout){types::I32, types::ARG_I16S, {0}};
+    const types::CallArgumentLayout *layout = op.payload.call.arg_layout;
+    abi::ir_copy_operands(pool, &op);
+    assert(op.argc == 1 && !op.payload.call.tail && op.payload.call.arg_layout != layout);
+    assert(op.payload.call.arg_layout[0].narrow == types::ARG_I16S);
+    abi::ir_free_function(&owner);
 }
 
 #test
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void preserves_wide_call_and_branch_operands_in_compact_storage(void)
 {
-    static_assert(sizeof(types::Operation) < 4608);
+    static_assert(sizeof(types::Operation) < 640);
     check_edge_operand_pool();
+    check_inline_call_operands();
     start_large();
     put("extern @wide(");
     numbered_parameters();
@@ -928,6 +991,7 @@ void preserves_wide_call_and_branch_operands_in_compact_storage(void)
     abi::ir_operation_inputs(&inputs, f, &f->op[0]);
     assert(inputs.count == types::MAX_ARGS && inputs.values[1] == &f->op[0].args[1]);
     assert(inputs.values[2] == &f->op[0].payload.call.tail[0]);
+    assert(!f->op[0].payload.call.arg_layout);
     for (unsigned a = 0; a < types::MAX_ARGS; ++a)
         assert(inputs.values[a]->data.integer == 10 + a);
 
@@ -935,18 +999,15 @@ void preserves_wide_call_and_branch_operands_in_compact_storage(void)
     abi::ir_operation_inputs(&inputs, f, indirect);
     assert(inputs.count == types::MAX_ARGS + 2);
     assert(inputs.values[0] == &indirect->payload.call.callee && inputs.values[1] == &indirect->payload.call.destination);
-    assert(indirect->payload.call.arg_narrow[30] == types::ARG_I16U && inputs.values[32]->data.integer == 123);
-    assert(indirect->payload.call.arg_byval[31].size == 8 && !abi::strcmp(inputs.values[33]->name, "dest"));
-    types::Operation copy = *indirect;
-    abi::ir_argument_ref(&copy, 30)->data.integer = 456;
-    assert(abi::ir_argument(&copy, 30)->data.integer == 456 && inputs.values[32]->data.integer == 123);
-
+    assert(indirect->payload.call.arg_layout[30].narrow == types::ARG_I16U && inputs.values[32]->data.integer == 123);
+    assert(indirect->payload.call.arg_layout[31].byval.size == 8 && !abi::strcmp(inputs.values[33]->name, "dest"));
     abi::ir_operation_inputs(&inputs, f, &f->op[2]);
     assert(inputs.count == 2 * types::MAX_ARGS + 1 && inputs.values[0] == &f->op[2].args[0]);
     for (unsigned a = 0; a < types::MAX_ARGS; ++a) {
         assert(inputs.values[1 + a]->data.integer == 100 + a);
         assert(inputs.values[1 + types::MAX_ARGS + a]->data.integer == 200 + a);
     }
+    check_copied_operands(f);
     abi::ir_free_module(&module);
 }
 
