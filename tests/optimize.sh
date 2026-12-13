@@ -383,7 +383,11 @@ test "$(grep -c '^pass ' "$tmp/stats")" -eq 1
 grep -q '^generated 1$' "$tmp/stats"
 grep -q '^reused 0$' "$tmp/stats"
 grep -qx 'analysis reachability 2 1' "$tmp/stats"
-sed -n 's/^pass \(.*\) [0-9][0-9]*$/\1/p' "$tmp/stats" > "$tmp/native-passes"
+sed -En '/^pass([[:space:]]|$)/ {
+    s/^pass //
+    s/ [0-9]+$//
+    p
+}' "$tmp/stats" > "$tmp/native-passes"
 cat > "$tmp/expected-passes" <<'EOF'
 validation input 1
 function promote_locals 1

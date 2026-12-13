@@ -143,7 +143,11 @@ EOF
 "$ccx" --emit=exe --wasm-export=run=full_locals --wasm-export=memory=@memory \
     "$tmp/full_locals.ir" -o "$output/full-locals.wasm"
 "$ccx" build tests/wasm/module.build --stats="$tmp/module.stats" -o "$output/module.wasm"
-sed -n 's/^pass \(.*\) [0-9][0-9]*$/\1/p' "$tmp/module.stats" > "$tmp/module.passes"
+sed -En '/^pass([[:space:]]|$)/ {
+    s/^pass //
+    s/ [0-9]+$//
+    p
+}' "$tmp/module.stats" > "$tmp/module.passes"
 cat > "$tmp/wasm-passes" <<'EOF'
 validation input 1
 function promote_locals 2
