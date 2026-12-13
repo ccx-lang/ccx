@@ -79,6 +79,34 @@ void writes_core_sections(void)
 
 #test
 #mutate[module backend, arithmetic]
+void encodes_core_checks_at_their_original_use_positions(void)
+{
+    static const unsigned char instructions[] = {
+        0x01, 0x01, 0x7f,                         /* One i32 local for the checked SSA result. */
+        0x20, 0x00, 0x41, 0x7f, 0x48, 0x04, 0x40, /* If %x is below the signed lower bound, */
+        0x41, 0x82, 0x80, 0x80, 0x80, 0x78,       /* compare with the unsigned upper bound. */
+        0x20, 0x00, 0x49, 0x04, 0x40, 0x00, 0x0b, 0x0b,
+        0x20, 0x01, 0x50, 0x45, 0x04, 0x40, 0x00, 0x0b, /* Trap on a nonzero i64 guard. */
+        0x20, 0x00, 0x41, 0x06, 0x6a, 0x21, 0x02, /* Save the result before checking it. */
+        0x20, 0x02, 0x45, 0x04, 0x40, 0x00, 0x0b, 0x20, 0x02, 0x0f, 0x0b
+    };
+    prepare("ir 1\ntarget wasm32-none\n"
+            "func @answer(%x: i32, %flag: i64) -> i32 {\nentry:\n"
+            "  check.range i32 %x, -1, 2147483650\n"
+            "  check.false i64 %flag\n"
+            "  %value = add.wrap.i32 %x, 6\n"
+            "  check.true i32 %value\n"
+            "  ret %value\n}\n");
+    types::WasmExport entry = {"answer", "answer", (source::Location){0}};
+    types::size_t size;
+    unsigned char *image = abi::wasm_image(&target, &module, &entry, 1, &size);
+    assert(size == 87 && !abi::memcmp(image + size - sizeof instructions, instructions, sizeof instructions));
+    abi::host_resize(image, 0);
+    abi::ir_free_module(&module);
+}
+
+#test
+#mutate[module backend, arithmetic]
 #mutate[abi::wasm_image, comparison, branch]
 void writes_typed_control_flow(void)
 {

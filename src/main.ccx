@@ -155,6 +155,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             abi::fail(loc, "object linking requires --emit=exe", nullptr);
         if (command->optimization != types::OPT_NONE)
             abi::fail(loc, "optimization requires module or IR input", nullptr);
+        if (command->check_facts)
+            abi::fail(loc, "--check-facts requires module or IR input", nullptr);
         choose_target(command->target_id, command->target_path, out, nullptr, command->libraries,
                       command->library_count, 1);
         abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
@@ -208,6 +210,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);
     }
+    module.check_facts = command->check_facts;
+    module.emit_facts = emit_ir && command->source_origins && command->ir_meta == types::META_PRINT_ALL;
     abi::ir_prepare_source(&module, &target, command->optimization, module_input ? &owners : nullptr);
     if (!emit_ir)
         abi::ir_lower_managed(&module);

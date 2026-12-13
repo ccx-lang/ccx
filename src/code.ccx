@@ -1716,6 +1716,74 @@ impl Emitter {
         self->write_location(op->loc, op->result, a);
     }
 
+}
+
+static void compare_check_bound(Emitter *emitter, const types::IRCheck *check, unsigned upper)
+{
+    const types::Target *t = emitter->target;
+    unsigned a = t->scratch[0], b = t->scratch[1];
+    types::int64_t bound = upper ? check->upper : check->lower;
+    if (check->type == types::I32)
+        bound = (int)bound;
+    emitter->read_value(&check->value, upper ? b : a);
+    emitter->literal(check->value.loc, upper ? a : b, bound);
+    int uns = (check->mode & types::CHECK_UNSIGNED) || (upper && (check->mode & types::CHECK_WRAP));
+    emitter->emit(uns ? "cmp.lt.u" : "cmp.lt.s", check->value.loc, a, b);
+}
+
+static types::size_t skip_check_failure(Emitter *emitter, source::Location loc)
+{
+    const types::Target *t = emitter->target;
+    if (t->branch_flags)
+        emitter->emit("branch.test", loc, t->scratch[0], 0);
+    types::size_t skip = emitter->code->size;
+    emitter->emit("branch.zero", loc, t->branch_flags ? 0 : t->scratch[0], 0);
+    return skip;
+}
+
+static void finish_check_branch(Emitter *emitter, source::Location loc, types::size_t skip)
+{
+    const types::Target *t = emitter->target;
+    emitter->patch("branch.zero", loc, skip, emitter->code->size, t->scratch[0], !t->branch_flags);
+}
+
+static void trap_if_nonzero(Emitter *emitter, source::Location loc)
+{
+    types::size_t skip = skip_check_failure(emitter, loc);
+    emitter->emit("trap", loc, 0, 0);
+    finish_check_branch(emitter, loc, skip);
+}
+
+static void emit_check(Emitter *emitter, const types::IRCheck *check)
+{
+    source::Location loc = check->value.loc;
+    if (check->kind != types::CHECK_RANGE) {
+        unsigned reg = emitter->target->scratch[0];
+        emitter->read_value(&check->value, reg);
+        if (check->kind == types::CHECK_TRUE)
+            emitter->emit("cmp.eqz", loc, reg, 0);
+        trap_if_nonzero(emitter, loc);
+        return;
+    }
+    if (check->mode & types::CHECK_WRAP) {
+        compare_check_bound(emitter, check, 0);
+        types::size_t pass = skip_check_failure(emitter, loc);
+        compare_check_bound(emitter, check, 1);
+        trap_if_nonzero(emitter, loc);
+        finish_check_branch(emitter, loc, pass);
+        return;
+    }
+    if (check->mode & types::CHECK_LOWER) {
+        compare_check_bound(emitter, check, 0);
+        trap_if_nonzero(emitter, loc);
+    }
+    if (check->mode & types::CHECK_UPPER) {
+        compare_check_bound(emitter, check, 1);
+        trap_if_nonzero(emitter, loc);
+    }
+}
+
+impl Emitter {
     void compare_flags(const types::Operation *op)
     {
         const types::Target *t = self->target;
@@ -2027,18 +2095,19 @@ impl Emitter {
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
-        unsigned jump_count = 0;
+        unsigned jump_count = 0, next_check = 0;
         CompareBranch *branches = nullptr;
         BinaryFusion *fusions = nullptr;
         CallLayout indirect;
         f->offset = self->code->size;
-        if (m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
+        if (!f->check_count && m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
             VectorSum sum;
             if (find_vector_sum(&sum, f, t))
                 self->vector_sum(sum);
         }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
-        if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, t->registers.preserved != 0)) {
+        if (!f->check_count && m->optimization == types::OPT_BASIC && t->registers.leaf &&
+            can_allocate(f, t->registers.preserved != 0)) {
             self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
             if (t->optimization.compare_flags) {
                 branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);
@@ -2132,6 +2201,8 @@ impl Emitter {
             unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
             offsets[b] = self->code->size;
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
+                while (next_check < f->check_count && f->checks[next_check].before == i)
+                    emit_check(self, &f->checks[next_check++]);
                 const types::Operation *op = &f->op[i];
                 if (branch && branch->false_condition && i == branch->first) {
                     self->compare_flags(op);

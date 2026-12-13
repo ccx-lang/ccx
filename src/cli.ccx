@@ -10,7 +10,7 @@ enum {
     OPT_INPUT, OPT_TARGET, OPT_TARGET_PATH, OPT_OUTPUT, OPT_EMIT, OPT_LEVEL, OPT_COVERAGE,
     OPT_IMPORT_LIBRARY, OPT_WASM_EXPORT, OPT_RUNTIME, OPT_STARTUP, OPT_ENTRY, OPT_LAYOUT,
     OPT_CACHE, OPT_STATS, OPT_LIST, OPT_MUTATE, OPT_BATCH, OPT_SCORE, OPT_FILTER, OPT_RUNNER,
-    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPT_IR_META, OPTION_COUNT
+    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPT_IR_META, OPT_CHECK_FACTS, OPTION_COUNT
 };
 
 static const struct args::Option compile_options[] = {
@@ -20,6 +20,7 @@ static const struct args::Option compile_options[] = {
     {"-o", OPT_OUTPUT, args::NEXT_VALUE},
     {"--emit=", OPT_EMIT, args::INLINE_VALUE},
     {"--ir-meta=", OPT_IR_META, args::INLINE_VALUE},
+    {"--check-facts", OPT_CHECK_FACTS, args::FLAG},
     {"-O", OPT_LEVEL, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
     {"--import-library=", OPT_IMPORT_LIBRARY, args::INLINE_VALUE},
@@ -36,6 +37,7 @@ static const struct args::Option build_options[] = {
     {"--cache-dir=", OPT_CACHE, args::INLINE_VALUE},
     {"--stats=", OPT_STATS, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
+    {"--check-facts", OPT_CHECK_FACTS, args::FLAG},
     {"-O", OPT_LEVEL, args::INLINE_VALUE},
     {"-o", OPT_OUTPUT, args::NEXT_VALUE},
 };
@@ -49,6 +51,7 @@ static const struct args::Option test_options[] = {
     {"--target-file=", OPT_TARGET_PATH, args::INLINE_VALUE},
     {"--runner=", OPT_RUNNER, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
+    {"--check-facts", OPT_CHECK_FACTS, args::FLAG},
     {"--start-timeout-ms=", OPT_START_TIMEOUT, args::INLINE_VALUE},
     {"--timeout-ms=", OPT_TIMEOUT, args::INLINE_VALUE},
     {"--timeout-multiplier=", OPT_MULTIPLIER, args::INLINE_VALUE},
@@ -116,7 +119,7 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
 {
     const char usage[] = "ccx test MANIFEST [--list] [--filter=PATTERN] [--mutate] [--min-mutation-score=PERCENT] "
                          "[--mutation-batch-size=N] [--target-file=FILE] [--runner=PROGRAM] [--start-timeout-ms=N] "
-                         "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [-O0|-O1]";
+                         "[--timeout-ms=N] [--timeout-multiplier=K] [--jobs=N] [--coverage-map=FILE] [--check-facts] [-O0|-O1]";
     const source::Location loc = {0};
     struct args::Parser parser;
     struct args::Argument arg;
@@ -147,6 +150,7 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
         case OPT_TARGET_PATH: options->target_path = arg.value; break;
         case OPT_RUNNER: options->runner = arg.value; break;
         case OPT_COVERAGE: options->coverage_map = arg.value; break;
+        case OPT_CHECK_FACTS: options->check_facts = 1; break;
         case OPT_START_TIMEOUT:
             options->start_timeout_ms = test_number(&arg, "<test start timeout>", 1, 3600000, "invalid test start timeout");
             break;
@@ -173,7 +177,7 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
 
 extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildCommand *build)
 {
-    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [-O0|-O1] [-o OUTPUT]";
+    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--coverage-map=FILE] [--check-facts] [-O0|-O1] [-o OUTPUT]";
     const source::Location loc = {0};
     struct args::Parser parser;
     struct args::Argument arg;
@@ -195,6 +199,7 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
         case OPT_CACHE: build->options.cache_directory = arg.value; break;
         case OPT_STATS: build->options.statistics = arg.value; break;
         case OPT_COVERAGE: build->options.coverage_map = arg.value; break;
+        case OPT_CHECK_FACTS: build->options.check_facts = 1; break;
         case OPT_LEVEL: build->options.optimization = optimization_level(&arg); break;
         case OPT_EMIT:
             if (!abi::strcmp(arg.value, "host-c"))
@@ -286,6 +291,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
             compile->source_origins = compile->ir_meta >= types::META_PRINT_ORIGIN;
             break;
         case OPT_LEVEL: compile->optimization = optimization_level(&arg); break;
+        case OPT_CHECK_FACTS: compile->check_facts = 1; break;
         case OPT_COVERAGE: compile->coverage_map = arg.value; break;
         case OPT_RUNTIME: abi::set_elf_option(&compile->link, "runtime", arg.value, loc); break;
         case OPT_STARTUP: abi::set_elf_option(&compile->link, "startup", arg.value, loc); break;
@@ -296,7 +302,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
     if (!compile->input_count || !compile->output)
         abi::fail(loc, "usage",
              "ccx --input=module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
-             "[--ir-meta=none|code|origin|all] "
+             "[--ir-meta=none|code|origin|all] [--check-facts] "
              "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
              "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
     if (seen[OPT_IR_META] && abi::strcmp(compile->format, "ir"))

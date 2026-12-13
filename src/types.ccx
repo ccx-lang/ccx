@@ -192,6 +192,8 @@ export typedef struct {
 export typedef enum { OPT_NONE, OPT_BASIC } Optimization;
 export typedef enum { I32, I64, PTR, VOID } Type;
 
+export enum { CHECK_LOWER = 1, CHECK_UPPER = 2, CHECK_UNSIGNED = 4, CHECK_WRAP = 8 };
+
 export typedef enum {
     META_NONE, META_BOOL, META_INT, META_UINT, META_RANGE, META_RATIO, META_STRING,
     META_LOCATION, META_TYPE, META_ANCHOR, META_NODE, META_LIST, META_RECORD, META_BYTES
@@ -413,6 +415,17 @@ export typedef struct {
     uint32_t anchor;
 } Block;
 
+export typedef enum { CHECK_RANGE, CHECK_TRUE, CHECK_FALSE } CheckKind;
+
+/* These checks execute before an ordinary operation and do not produce SSA values. */
+export typedef struct {
+    Value value;
+    int64_t lower, upper;
+    unsigned before, mode;
+    Type type;
+    CheckKind kind;
+} IRCheck;
+
 export typedef struct {
     Location loc;
     char name[NAME_SIZE];
@@ -424,6 +437,8 @@ export typedef struct {
     Block *block;
     Operation *op;
     OperandPool operand_pool;
+    IRCheck *checks;
+    unsigned check_count, check_capacity;
     unsigned def_capacity, block_capacity, op_capacity;
     uint32_t anchor;
     size_t offset, size;
@@ -505,6 +520,7 @@ export typedef struct {
     Optimization optimization;
     MetaPool *attributes; /* Owned by this module and allocated on demand. */
     int track_source_origins; /* Frontend request for source provenance. */
+    int check_facts, emit_facts;
 } Module;
 
 export typedef struct {
@@ -770,13 +786,14 @@ export typedef struct {
     unsigned timeout_multiplier;
     /* Test processes that run at the same time, from 1 to MAX_TEST_JOBS. */
     unsigned jobs;
-    int list, mutate;
+    int list, mutate, check_facts;
     Optimization optimization;
 } TestOptions;
 
 export typedef struct {
     const char *program, *cache_directory, *statistics, *coverage_map;
     Optimization optimization;
+    int check_facts;
 } BuildOptions;
 
 export typedef enum { BUILD_EXECUTABLE, BUILD_OBJECT, BUILD_HOST_C } BuildFormat;
