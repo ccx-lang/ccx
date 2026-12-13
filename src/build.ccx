@@ -1781,8 +1781,45 @@ static int batch_selected(const types::TestSuite *suite, const types::MutationBa
     return 0;
 }
 
+/* The mutator already gives edited functions their own operations. The optimizer
+   can also rewrite functions outside the mutation scopes, so detach the rest. */
+static void own_mutation_body(types::Function *f, const types::Function *original)
+{
+    if (f->op == original->op) {
+        f->def_capacity = f->definitions;
+        f->block_capacity = f->blocks;
+        f->op_capacity = f->operations;
+        f->def = abi::host_resize(nullptr, f->definitions * sizeof *f->def);
+        f->block = abi::host_resize(nullptr, f->blocks * sizeof *f->block);
+        f->op = abi::host_resize(nullptr, f->operations * sizeof *f->op);
+        f->operand_pool = (types::OperandPool){0};
+        if (f->definitions)
+            abi::memcpy(f->def, original->def, f->definitions * sizeof *f->def);
+        if (f->blocks)
+            abi::memcpy(f->block, original->block, f->blocks * sizeof *f->block);
+        if (f->operations)
+            abi::memcpy(f->op, original->op, f->operations * sizeof *f->op);
+        for (unsigned i = 0; i < f->operations; ++i)
+            abi::ir_copy_operands(&f->operand_pool, &f->op[i]);
+    }
+    f->check_capacity = f->check_count;
+    f->checks = abi::host_resize(nullptr, f->check_count * sizeof *f->checks);
+    if (f->check_count)
+        abi::memcpy(f->checks, original->checks, f->check_count * sizeof *f->checks);
+
+    /* Tests and the mutation plan retain the original pool. A variant may
+       allocate its own pool during optimization, with independent anchor IDs. */
+    f->anchor = 0;
+    for (unsigned i = 0; i < f->definitions; ++i)
+        f->def[i].anchor = 0;
+    for (unsigned i = 0; i < f->blocks; ++i)
+        f->block[i].anchor = 0;
+    for (unsigned i = 0; i < f->operations; ++i)
+        f->op[i].anchor = 0;
+}
+
 static void compile_mutation_batches(types::Module *ir, const types::Target *target, types::Code *code,
-                                     types::MutationInput *input)
+                                     types::MutationInput *input, types::Optimization optimization)
 {
     types::IRPass plan = {"mutation plan", abi::ir_plan_mutations, input};
     types::IRPass apply = {"mutation guards", abi::ir_mutate, input};
@@ -1792,35 +1829,62 @@ static void compile_mutation_batches(types::Module *ir, const types::Target *tar
     for (j = 0; j < functions; ++j)
         original[j] = *ir->functions[j];
     abi::ir_process(ir, target, &plan, 1);
-    /* Each batch rewrites a temporary view of the original operations. Keep
-       the anchors for the restored IR out of those temporary pass steps. */
+
+    int optimize = optimization == types::OPT_BASIC;
     types::MetaPool *attributes = ir->attributes;
+    types::Module *variant = optimize ? abi::host_resize(nullptr, sizeof *variant) : ir;
     ir->attributes = nullptr;
     for (i = 0; i < suite->batch_count; ++i) {
         types::MutationBatch *batch = &suite->batches[i];
         if (!batch_selected(suite, batch))
             continue;
+        if (optimize) {
+            *variant = *ir;
+            variant->count = variant->function_capacity = 0;
+            variant->functions = nullptr;
+            variant->function_pages = nullptr;
+            for (j = 0; j < functions; ++j)
+                *abi::ir_append_function(variant, original[j].loc) = original[j];
+            for (j = 0; j < globals; ++j)
+                variant->globals[j].anchor = 0;
+        }
         input->first = batch->first;
         input->end = batch->end;
-        abi::ir_process(ir, target, &apply, 1);
-        abi::compile(code, ir, target, 0, 1);
+        abi::ir_process(variant, target, &apply, 1);
+        if (optimize) {
+            for (j = 0; j < functions; ++j)
+                own_mutation_body(variant->functions[j], &original[j]);
+            /* Guards are inserted once at the original source operation.
+               Optimizer copies execute the same mutant ID and hit counter. */
+            abi::ir_prepare_source(variant, target, optimization, input->owners);
+            abi::ir_lower_managed(variant);
+        }
+        abi::compile(code, variant, target, 0, 1);
         batch->object.path = "<mutation batch>";
-        batch->object.bytes = abi::object_image(target, ir, code, 0, &batch->object.size);
+        batch->object.bytes = abi::object_image(target, variant, code, 0, &batch->object.size);
         abi::code_reset(code);
         for (j = 0; j < functions; ++j) {
-            if (ir->functions[j]->op != original[j].op)
-                abi::ir_free_function(ir->functions[j]);
-            *ir->functions[j] = original[j];
+            if (optimize || variant->functions[j]->op != original[j].op)
+                abi::ir_free_function(variant->functions[j]);
+            if (!optimize)
+                *variant->functions[j] = original[j];
         }
-        for (j = functions; j < ir->count; ++j)
-            abi::ir_free_function(ir->functions[j]);
-        ir->count = functions;
-        for (j = globals; j < ir->global_count; ++j)
-            abi::host_resize(ir->globals[j].initial, 0);
-        abi::memset(ir->globals + globals, 0, (ir->global_count - globals) * sizeof *ir->globals);
-        ir->global_count = globals;
+        for (j = functions; j < variant->count; ++j)
+            abi::ir_free_function(variant->functions[j]);
+        for (j = globals; j < variant->global_count; ++j)
+            abi::host_resize(variant->globals[j].initial, 0);
+        if (optimize) {
+            abi::ir_free_attribute_pool(variant->attributes);
+            abi::ir_free_function_table(variant);
+        } else {
+            variant->count = functions;
+            abi::memset(variant->globals + globals, 0, (variant->global_count - globals) * sizeof *variant->globals);
+            variant->global_count = globals;
+        }
     }
     ir->attributes = attributes;
+    if (optimize)
+        abi::host_resize(variant, 0);
     abi::host_resize(original, 0);
 }
 
@@ -2005,16 +2069,19 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             tests->cases[i].selected = test_matches(tests->cases[i].name, tests->filter);
         check_mutation_scopes(ir, &owners, build.order, tests);
     }
+    int optimized_mutation = tests && tests->mutate && optimization == types::OPT_BASIC;
+    types::Optimization prepare = optimized_mutation ? types::OPT_NONE : optimization;
     if (stats->enabled) {
         const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis, abi::host_monotonic_ns};
         stats->source_analysis = abi::host_monotonic_ns() - begin;
-        abi::ir_prepare_source_profiled(ir, t, optimization, &owners, &profile);
+        abi::ir_prepare_source_profiled(ir, t, prepare, &owners, &profile);
     } else {
-        abi::ir_prepare_source(ir, t, optimization, &owners);
+        abi::ir_prepare_source(ir, t, prepare, &owners);
     }
     if (coverage)
         coverage_entry(coverage, ir);
-    abi::ir_lower_managed(ir);
+    if (!optimized_mutation)
+        abi::ir_lower_managed(ir);
     if (stats->enabled) {
         for (i = 0; i < build.count; ++i)
             if (!build.order[i]->artifact)
@@ -2029,8 +2096,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             build.write_host_views(entry, output);
     } else if (format == types::BUILD_OBJECT) {
         if (tests && tests->mutate) {
-            types::MutationInput input = {tests, &owners, build.order, 0, 0};
-            compile_mutation_batches(ir, t, code, &input);
+            types::MutationInput input = {tests, &owners, build.order, 0, 0, optimization};
+            compile_mutation_batches(ir, t, code, &input, optimization);
         } else if (objects) {
             objects[0].path = build.order[0]->path;
             if (t->format == types::OBJECT_WASM) {

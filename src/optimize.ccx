@@ -1158,15 +1158,19 @@ static int identical_edges(const types::Edge *left, const types::Edge *right)
     return 1;
 }
 
-static int fold_branch(types::Operation *op)
+static int fold_branch(types::Operation *op, types::MetaPool *attributes)
 {
     if (op->kind != types::CBR)
         return 0;
     if (op->args[0].name[0]) {
         if (!identical_edges(&op->payload.edges[0], &op->payload.edges[1]))
             return 0;
+        abi::ir_meta_fold_edges(attributes, op, 3);
     } else if (!op->args[0].data.integer) {
+        abi::ir_meta_fold_edges(attributes, op, 2);
         op->payload.edges[0] = op->payload.edges[1];
+    } else {
+        abi::ir_meta_fold_edges(attributes, op, 1);
     }
     op->kind = types::BR;
     return 1;
@@ -1175,9 +1179,8 @@ static int fold_branch(types::Operation *op)
 static unsigned simplify_branches(types::Function *f, PassState *state)
 {
     int folded = 0;
-    (void)state;
     for (unsigned b = 0; b < f->blocks; ++b)
-        folded |= fold_branch(&f->op[f->block[b].end - 1]);
+        folded |= fold_branch(&f->op[f->block[b].end - 1], state->attributes);
     return folded ? 0 : PRESERVE_CONTROL_FLOW;
 }
 
@@ -1421,9 +1424,10 @@ static int find_forwarders(types::Function *f, const Reachability *r, const Live
 }
 
 static int thread_edge(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
-                       types::Edge *edge, const unsigned *loop_ids, types::MetaPool *attributes)
+                       types::Operation *branch, unsigned successor, const unsigned *loop_ids, types::MetaPool *attributes)
 {
-    unsigned b = (unsigned)abi::ir_edge_block(f, edge), remaining = f->blocks;
+    types::Edge *edge = &branch->payload.edges[successor];
+    unsigned first = (unsigned)abi::ir_edge_block(f, edge), b = first, remaining = f->blocks;
     const types::Value *incoming = edge->args;
     const types::Edge *outgoing;
     types::Value buffer[2][types::MAX_ARGS];
@@ -1457,6 +1461,11 @@ static int thread_edge(types::Function *f, const types::Edge *const forward[type
     } while (forward[b]);
     if (loop && !abi::ir_meta_bind_loop(attributes, &f->block[b], loop))
         return 0;
+    if (attributes)
+        for (unsigned hop = first; hop != b; hop = (unsigned)abi::ir_edge_block(f, forward[hop])) {
+            abi::ir_meta_thread_jump(attributes, branch, successor, &f->op[f->block[hop].end - 1]);
+            abi::ir_meta_forward_block(attributes, &f->block[hop], &f->block[b]);
+        }
     abi::ir_set_edge(f, edge, b);
     abi::ir_resize_edge(&f->operand_pool, edge, outgoing->argc);
     for (a = 0; a < edge->argc; ++a)
@@ -1472,8 +1481,8 @@ static unsigned thread_successors(types::Function *f, const types::Edge *const f
     types::Operation *op = &f->op[f->block[block].end - 1];
     unsigned changes = 0;
     for (unsigned e = 0; e < edge_count(op); ++e)
-        changes |= (unsigned)thread_edge(f, forward, &op->payload.edges[e], loop_ids, attributes);
-    return changes | (fold_branch(op) ? FOLDED_BRANCH : 0);
+        changes |= (unsigned)thread_edge(f, forward, op, e, loop_ids, attributes);
+    return changes | (fold_branch(op, attributes) ? FOLDED_BRANCH : 0);
 }
 
 static const types::IRDominance *analyze_dominance(ControlFlowAnalysis *analysis, const types::IRGraph *graph);
@@ -1606,7 +1615,8 @@ static void replace_parameter_uses(types::Function *f, const Reachability *r,
     }
 }
 
-static int filter_block_parameters(types::Function *f, const types::IRGraph *g, const unsigned char *keep)
+static int filter_block_parameters(types::Function *f, const types::IRGraph *g, const unsigned char *keep,
+                                   types::MetaPool *attributes)
 {
     int folded = 0;
     /* Filter arguments against the original parameter positions before
@@ -1627,7 +1637,7 @@ static int filter_block_parameters(types::Function *f, const types::IRGraph *g, 
             }
             edge->argc = kept;
         }
-        folded |= fold_branch(term);
+        folded |= fold_branch(term, attributes);
     }
     for (unsigned b = 0; b < f->blocks; ++b) {
         types::Block *block = &f->block[b];
@@ -1682,7 +1692,7 @@ static int simplify_block_parameters(types::Function *f, PassState *state, const
         for (unsigned d = 0; d < f->definitions; ++d)
             keep[d] = aliases[d].definition == d + 1;
         replace_parameter_uses(f, r, names, aliases, l);
-        if (filter_block_parameters(f, graph, keep))
+        if (filter_block_parameters(f, graph, keep, state->attributes))
             preserve_analyses(&state->flow, 0);
     }
     abi::host_resize(aliases, 0);
@@ -1713,7 +1723,7 @@ static unsigned clean_control_flow(types::Function *f, PassState *state, unsigne
         if (has_dead_block_parameters(f, r, l)) {
             parameters_removed = 1;
             const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
-            if (filter_block_parameters(f, graph, l->parameters)) {
+            if (filter_block_parameters(f, graph, l->parameters, state->attributes)) {
                 preserve_analyses(&state->flow, 0);
                 continue;
             }
@@ -1828,7 +1838,12 @@ static unsigned merge_linear_blocks(types::Function *f, PassState *state)
             if (!next[member])
                 break;
             member = next[member] - 1;
-            block.anchor = abi::ir_meta_merge(state->attributes, block.anchor, f->block[member].anchor, block.loc);
+            const types::Block *entry = &f->block[member];
+            unsigned first = entry->first;
+            while (discardable(&f->op[first]))
+                ++first;
+            abi::ir_meta_absorb_jump(state->attributes, entry, &f->op[first], &f->op[end]);
+            block.anchor = abi::ir_meta_merge(state->attributes, block.anchor, entry->anchor, block.loc);
         }
         block.end = output.op_count;
         blocks[written++] = block;
@@ -2765,19 +2780,59 @@ static void clone_unroll_block(Rewrite *out, const types::Function *f, const Unr
     }
 }
 
+typedef struct {
+    const types::Operation *operation;
+    unsigned position;
+} JumpOrigin;
+
+typedef struct PendingJumps {
+    JumpOrigin *positions;
+    unsigned count;
+} PendingJumps;
+
+impl PendingJumps {
+    void add(const types::Operation *op, unsigned position)
+    {
+        if (op->anchor)
+            self->positions[self->count++] = (JumpOrigin){op, position};
+    }
+
+    void place(Rewrite *out, unsigned first)
+    {
+        if (!self->count)
+            return;
+        while (first < out->op_count && discardable(&out->operations[first]))
+            ++first;
+        if (first == out->op_count)
+            return;
+        while (self->count) {
+            const JumpOrigin *jump = &self->positions[--self->count];
+            abi::ir_meta_place_jump(out->attributes, &out->operations[first], jump->operation, jump->position);
+        }
+    }
+}
+
 static void write_unrolled_iterations(Rewrite *out, const types::Function *f, const UnrollPlan *plan, unsigned term)
 {
     UnrollValues values;
     unsigned serial = 0;
+    JumpOrigin positions[UNROLL_TRIPS * UNROLL_BLOCKS + 1];
+    PendingJumps pending = {positions, 0};
+    pending.add(&f->op[term], 0);
     const types::Edge *entry = &f->op[term].payload.edges[0];
     for (unsigned a = 0; a < entry->argc; ++a)
         values.arguments[0][a] = entry->args[a];
     for (unsigned trip = 0; trip < plan->trips; ++trip) {
         for (unsigned i = 0; i < plan->blocks; ++i) {
             unsigned b = plan->block[i], next = i + 1 == plan->blocks ? 0 : i + 1;
-            const types::Edge *edge = &f->op[f->block[b].end - 1].payload.edges[i ? 0 : plan->body_edge];
+            const types::Operation *jump = &f->op[f->block[b].end - 1];
+            unsigned successor = i ? 0 : plan->body_edge;
+            const types::Edge *edge = &jump->payload.edges[successor];
             types::Value arguments[types::MAX_ARGS];
+            unsigned first = out->op_count;
             clone_unroll_block(out, f, plan, &values, b, &serial);
+            pending.place(out, first);
+            pending.add(jump, successor);
             /* Read all incoming values before changing any block parameter. */
             for (unsigned a = 0; a < edge->argc; ++a) {
                 arguments[a] = edge->args[a];
@@ -2788,7 +2843,10 @@ static void write_unrolled_iterations(Rewrite *out, const types::Function *f, co
         }
     }
     out->operation(f, plan->preheader, term);
-    types::Edge *final = &out->operations[out->op_count - 1].payload.edges[0];
+    types::Operation *branch = &out->operations[out->op_count - 1];
+    abi::ir_meta_move_operation_position(out->attributes, branch);
+    pending.place(out, out->op_count - 1);
+    types::Edge *final = &branch->payload.edges[0];
     for (unsigned a = 0; a < final->argc; ++a)
         final->args[a] = values.arguments[0][a];
 }
@@ -2804,17 +2862,31 @@ static void apply_unroll(types::Function *f, const UnrollPlan *plan, PassState *
         unsigned i = block.first;
         block.first = out.op_count;
         out.parameters(f, &block, b);
-        for (; i + 1 < block.end; ++i)
+        int copied_header = b == plan->block[0] && plan->trips;
+        for (; i + 1 < block.end; ++i) {
             out.operation(f, b, i);
+            if (copied_header) {
+                types::Operation *op = &out.operations[out.op_count - 1];
+                op->anchor = abi::ir_meta_clone(out.attributes, op->anchor, 0, op->loc);
+            }
+        }
         if (b == plan->preheader) {
             write_unrolled_iterations(&out, f, plan, i);
         } else {
             out.operation(f, b, i);
             if (b == plan->block[0]) {
+                /* With copied trips the old header is no longer a unique entry. */
                 types::Operation *term = &out.operations[out.op_count - 1];
+                if (copied_header) {
+                    block.anchor = abi::ir_meta_clone(out.attributes, block.anchor, 0, block.loc);
+                    /* The old condition also ran before each copied body. */
+                    abi::ir_meta_ambiguous_position(out.attributes, term->anchor);
+                    term->anchor = abi::ir_meta_clone(out.attributes, term->anchor, 0, term->loc);
+                }
+                abi::ir_meta_rewrite(out.attributes, term->anchor);
                 term->args[0].name[0] = 0;
                 term->args[0].data.integer = plan->body_edge != 0;
-                fold_branch(term);
+                fold_branch(term, out.attributes);
             }
         }
         block.end = out.op_count;
@@ -3795,10 +3867,12 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
         }
         if (b == plan->check) {
             abi::ir_meta_rewrite(out->attributes, term->anchor);
+            abi::ir_meta_fold_edges(out->attributes, term, 1U << plan->valid_edge);
             term->payload.edges[0] = term->payload.edges[plan->valid_edge];
             term->kind = types::BR;
         }
     } else if (b == plan->preheader) {
+        abi::ir_meta_split_edge(out->attributes, term);
         term->kind = types::CBR;
         term->type = types::I32;
         numbered_name(term->args[0].name, "ccx.bound.value.", names->condition);
@@ -4076,7 +4150,7 @@ static unsigned fold_guarded_branches(types::Function *f, PassState *state)
         types::Operation *term = &f->op[f->block[slot / 2].end - 1];
         term->args[0].name[0] = 0;
         term->args[0].data.integer = slot % 2 == 0;
-        fold_branch(term);
+        fold_branch(term, state->attributes);
     }
     if (guards.selected_count) {
         preserve_analyses(&state->flow, 0);
@@ -4253,7 +4327,7 @@ static int prove_runtime_checks(types::Module *m, types::Function *f, const Reac
             types::Operation *term = &f->op[f->block[b].end - 1];
             term->args[0].name[0] = 0;
             term->args[0].data.integer = selected[b] == 1;
-            fold_branch(term);
+            fold_branch(term, m->attributes);
             changed = 1;
         }
     }
@@ -4609,6 +4683,7 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
     if (call->type != types::VOID) {
         out->operation(f, b, index);
         types::Operation *op = &out->operations[out->op_count - 1];
+        abi::ir_meta_move_operation_position(out->attributes, op);
         abi::ir_meta_synthesize(out->attributes, op->anchor);
         abi::ir_meta_rewrite(out->attributes, out->definitions[op->result].anchor);
         op->kind = call->type == types::PTR ? types::PTRADD : types::BINARY;
@@ -4632,14 +4707,25 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
         unsigned i = block->first, end = block->end;
         block->first = out.op_count;
         out.parameters(f, block, b);
+        JumpOrigin positions[2 * INLINE_CALL_LIMIT];
+        PendingJumps pending = {positions, 0};
         for (; i < end; ++i) {
-            unsigned id = plan->callee[i];
-            if (id > types::MAX_FUNCS)
+            unsigned id = plan->callee[i], first = out.op_count;
+            if (id)
+                pending.add(&f->op[i], types::META_JUMP_CALL);
+            const types::Operation *ret = nullptr;
+            if (id > types::MAX_FUNCS) {
                 write_inline_call(&out, f, imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial, nullptr);
-            else if (id)
-                write_inline_call(&out, f, m->functions[id - 1], b, i, &serial, m->attributes);
-            else
+            } else if (id) {
+                const types::Function *callee = m->functions[id - 1];
+                write_inline_call(&out, f, callee, b, i, &serial, m->attributes);
+                ret = &callee->op[callee->block[0].end - 1];
+            } else {
                 out.operation(f, b, i);
+            }
+            pending.place(&out, first);
+            if (ret)
+                pending.add(ret, types::META_JUMP_RETURN);
         }
         block->end = out.op_count;
     }

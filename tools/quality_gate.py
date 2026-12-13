@@ -583,11 +583,11 @@ def verify_native_regions(compiler, directory, runner, env):
     return file["regions"]
 
 
-def run_covered_tests(compiler, output, target, runner, log, env, pattern, status):
+def run_covered_tests(compiler, output, target, runner, log, env, pattern, status, optimization):
     result, mapping = output / "tests.txt", output / "suite.map"
     options = [f"--runner={runner[0]}"] if runner else []
     command([compiler, "test", COVERAGE_TEST_MANIFEST, f"--target-file=targets/{target}.target",
-             f"--coverage-map={mapping}", f"--filter={pattern}", "--jobs=2", *options],
+             f"--coverage-map={mapping}", f"--filter={pattern}", "--jobs=2", optimization, *options],
             log, env, expected=status, output=result)
     prefix = "Tests: "
     directory, = (ROOT / line.removeprefix(prefix) for line in result.read_text().splitlines()
@@ -611,23 +611,39 @@ def verify_native_test_coverage(compiler, directory, rv64, env):
         targets.append(("x86-64-macos-lp64", []))
     tool = [sys.executable, ROOT / "tools/coverage.py"]
     for target, runner in targets:
-        for name, pattern, count, status in (("passes", "*uses_*", 2, 0), ("fails", "*fails_after_running", 1, 1)):
-            output = directory / target / name
-            output.mkdir(parents=True)
-            log = output / "test.log"
-            ignored = output / "parent.profile"
-            mapping, profiles = run_covered_tests(compiler, output, target, runner, log,
-                                                  {**env, "CCX_PROFILE_FILE": str(ignored)},
-                                                  pattern, status)
-            if (ignored.exists() or len(profiles) != count or
-                    any(not re.fullmatch(r"result-.*\.[1-9]\d*\.profile", profile.name) for profile in profiles)):
-                raise GateError(f"test processes did not write distinct PID-named suite profiles. See {log}")
-            report = output / "coverage.json"
-            command([*tool, mapping, *profiles], log, output=report)
-            file = json.loads(report.read_text())["files"][str(COVERAGE_TEST_SOURCE)]
-            branch, = file["branches"]
-            if (branch["true"], branch["false"]) != (1, int(status == 0)):
-                raise GateError(f"incorrect coverage of selected test branches. See {log}")
+        cases = (("passes", "*uses_*", 2, 0, [(1, 1), (0, 0)]),
+                 ("fails", "*fails_after_running", 1, 1, [(1, 0), (0, 0)]),
+                 ("clones", "*counts_clones", 1, 0, [(0, 0), (3, 1)]))
+        for name, pattern, count, status, expected_branches in cases:
+            reports = []
+            for optimization in ("-O0", "-O1"):
+                output = directory / target / name / optimization[1:]
+                output.mkdir(parents=True)
+                log = output / "test.log"
+                ignored = output / "parent.profile"
+                mapping, profiles = run_covered_tests(compiler, output, target, runner, log,
+                                                      {**env, "CCX_PROFILE_FILE": str(ignored)},
+                                                      pattern, status, optimization)
+                if (ignored.exists() or len(profiles) != count or
+                        any(not re.fullmatch(r"result-.*\.[1-9]\d*\.profile", profile.name) for profile in profiles)):
+                    raise GateError(f"test processes did not write distinct PID-named suite profiles. See {log}")
+                report = output / "coverage.json"
+                command([*tool, mapping, *profiles], log, output=report)
+                reports.append(json.loads(report.read_text()))
+                if name == "clones" and target == "riscv64-linux-lp64":
+                    assembly = output / "clone-loop.asm"
+                    command([env["CCX_LLVM_OBJDUMP"], "--no-show-raw-insn",
+                             "--disassemble-symbols=ccx.module.tests.coverage_suite.clone_loop",
+                             profiles[0].parent / "suite"], log, output=assembly)
+                    copies = len(re.findall(r"^\s*[0-9a-f]+:\s+xor\s", assembly.read_text(), re.MULTILINE))
+                    if copies != (3 if optimization == "-O1" else 1):
+                        raise GateError(f"coverage fixture did not exercise the expected loop copies. See {assembly}")
+            file = reports[0]["files"][str(COVERAGE_TEST_SOURCE)]
+            branches = [(branch["true"], branch["false"]) for branch in file["branches"]]
+            if branches != expected_branches:
+                raise GateError(f"incorrect coverage of selected test branches. See {output.parent}")
+            if reports[0] != reports[1]:
+                raise GateError(f"optimization changed native test coverage. See {output.parent}")
     output = directory / "options"
     output.mkdir()
     log = output / "options.log"
@@ -929,7 +945,7 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
         elif label == "coverage-test-worker-path":
             ignored = directory / "parent.profile"
             _, profiles = run_covered_tests(compiler, directory, "riscv64-linux-lp64", runner, log,
-                                             {**env, "CCX_PROFILE_FILE": str(ignored)}, "*uses_*", 0)
+                                             {**env, "CCX_PROFILE_FILE": str(ignored)}, "*uses_*", 0, "-O0")
             killed = ignored.is_file() and not profiles
         elif label in ("coverage-pid-template", "coverage-profile-collision"):
             program, mapping = directory / "coverage", directory / "coverage.map"

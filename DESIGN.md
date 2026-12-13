@@ -559,7 +559,7 @@ make coverage-native COVERAGE_SEED=./ccx-stage3 COVERAGE_TARGET=aarch64-linux-lp
 
 在 macOS 上用 `COVERAGE_TARGET=aarch64-macos-lp64` 或 `COVERAGE_TARGET=x86-64-macos-lp64` 选择架构。Apple Silicon 可经 Rosetta 执行后一种目标。
 
-用 `ccx test MANIFEST --coverage-map=FILE` 记录普通测试运行中的模块代码。测试驱动在 `Tests:` 所打印的目录按工作进程和写出时的 PID 生成 `result-*.profile`。计数文件以 0600 权限创建。在容器中运行时，用运行进程所属的 UID 读取或复制报告。即使多个容器的进程号相同，结果路径也各自独立。该选项用于执行未变异的测试，可与 `--filter`、`--jobs` 及 `--runner` 组合。
+用 `ccx test MANIFEST --coverage-map=FILE` 记录普通测试运行中的模块代码。测试驱动在 `Tests:` 所打印的目录按工作进程和写出时的 PID 生成 `result-*.profile`。计数文件以 0600 权限创建。在容器中运行时，用运行进程所属的 UID 读取或复制报告。即使多个容器的进程号相同，结果路径也各自独立。该选项用于执行未变异的测试，可与 `-O1`、`--filter`、`--jobs` 及 `--runner` 组合。优化后的探针仍计入同一源码位置。
 
 ```sh
 ./ccx test tests/native/bytes.build --coverage-map=build/bytes.map

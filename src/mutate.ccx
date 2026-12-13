@@ -68,7 +68,7 @@ static int terminator(types::Kind kind)
 
 static int has_result(const types::Operation *op)
 {
-    if (op->kind == types::CALL || op->kind == types::ICALL)
+    if (abi::ir_machine_kind(op->kind) == types::CALL || op->kind == types::ICALL)
         return op->type != types::VOID;
     return op->kind != types::STORE && !terminator(op->kind);
 }
@@ -143,7 +143,7 @@ static int zero_value(const types::Function *fn, const types::Value *value, unsi
 /* The number of operands of OP: the arguments of a call, otherwise two. */
 static unsigned operand_count(const types::Operation *op)
 {
-    return op->kind == types::CALL || op->kind == types::ICALL ? op->argc : 2;
+    return abi::ir_machine_kind(op->kind) == types::CALL || op->kind == types::ICALL ? op->argc : 2;
 }
 
 /* Whether OP reads VALUE as an operand, a callee, a destination or a block argument. */
@@ -154,7 +154,7 @@ static int reads_value(const types::Operation *op, const char *value)
     int reads = 0;
     if (op->kind == types::ICALL)
         reads = !abi::strcmp(op->payload.call.callee.name, value);
-    if ((op->kind == types::CALL || op->kind == types::ICALL) && op->return_layout.size)
+    if ((abi::ir_machine_kind(op->kind) == types::CALL || op->kind == types::ICALL) && op->return_layout.size)
         reads |= !abi::strcmp(op->payload.call.destination.name, value);
     for (unsigned a = 0; a < count; ++a)
         reads |= !abi::strcmp(abi::ir_argument(op, a)->name, value);
@@ -262,7 +262,7 @@ static int moved_by_constant(const types::Module *module, const types::Function 
     if (op->kind == types::CAST && (!abi::strcmp(op->name, "sext") || !abi::strcmp(op->name, "zext") ||
                                     !abi::strcmp(op->name, "trunc")))
         return moved_by_constant(module, fn, &op->args[0], depth + 1);
-    if (op->kind == types::LOAD)
+    if (abi::ir_machine_kind(op->kind) == types::LOAD)
         return constant_object(module, fn, op) != nullptr;
     return op->kind == types::BINARY && abi::ir_meta_source_operation_at(module->attributes, op->anchor).kind == types::SOURCE_EXPLICIT &&
            (!abi::strncmp(op->name, "add.wrap.", 9) || !abi::strncmp(op->name, "sub.wrap.", 9)) &&
@@ -788,7 +788,7 @@ impl Scan {
         } else {
             if (op->type != types::VOID || op->return_layout.size)
                 return;
-            if (op->kind == types::CALL) {
+            if (abi::ir_machine_kind(op->kind) == types::CALL) {
                 int callee = abi::ir_function(self->module, op->name);
                 if (callee < 0 || self->module->functions[callee]->no_return)
                     return;
@@ -887,7 +887,7 @@ impl Scan {
         if (op->type == types::VOID || op->return_layout.size)
             return;
         before[0] = 0;
-        if (op->kind == types::CALL) {
+        if (abi::ir_machine_kind(op->kind) == types::CALL) {
             int callee = abi::ir_function(self->module, op->name);
             if (callee < 0 || self->module->functions[callee]->no_return)
                 return;
@@ -1004,7 +1004,7 @@ impl Scan {
         if (readers(self->fn, value, &at) == 1) {
             reader = &self->fn->op[at];
             /* Diagnostic text passed directly to the compiler's failure routine. */
-            if (reader->kind == types::CALL && !abi::strcmp(reader->name, "fail") && reader->argc == 3 &&
+            if (abi::ir_machine_kind(reader->kind) == types::CALL && !abi::strcmp(reader->name, "fail") && reader->argc == 3 &&
                 (!abi::strcmp(reader->args[1].name, value) || !abi::strcmp(abi::ir_argument(reader, 2)->name, value)))
                 return;
         }
@@ -1024,6 +1024,7 @@ impl Scan {
     {
         types::SourceOperation origin = abi::ir_meta_source_operation_at(self->module->attributes, op->anchor);
         unsigned source = origin.kind;
+        types::Kind kind = abi::ir_machine_kind(op->kind);
         if (source == types::SOURCE_EXPLICIT && (op->kind == types::BINARY || op->kind == types::COMPARE)) {
             self->operators(op, origin.is_unsigned);
             self->constants(op);
@@ -1057,7 +1058,7 @@ impl Scan {
             }
         } else if (source == types::SOURCE_PARAMETER) {
             self->stored_default(op, source);
-        } else if (source && (op->kind == types::CALL || op->kind == types::ICALL || op->kind == types::STORE)) {
+        } else if (source && (kind == types::CALL || kind == types::ICALL || kind == types::STORE)) {
             self->deletion(op);
             if (op->kind == types::STORE)
                 self->stored_default(op, source);
@@ -1065,7 +1066,7 @@ impl Scan {
                 self->call_default(op);
         } else if (source == types::SOURCE_SUBSCRIPT) {
             self->subscript(op);
-        } else if (op->kind == types::LOAD) {
+        } else if (kind == types::LOAD) {
             self->named_constant(op);
         }
     }
@@ -1302,6 +1303,38 @@ impl Path {
         return self->result(op, types::I32);
     }
 
+    /* Both bitwise alternatives use the same already evaluated operands.
+       Select the value without adding control flow to the containing loop. */
+    void select_bitwise(const types::Operation *original, const types::Mutant *mutant, unsigned id, unsigned definition)
+    {
+        source::Location loc = original->loc;
+        types::Type type = original->type;
+        int wide = type == types::I64;
+        const char *xor_opcode = wide ? "xor.i64" : "xor.i32";
+        types::Value active = self->active(loc, mutant->site);
+        types::Value match = self->compare(loc, types::I32, "eq", active, literal(loc, id));
+        if (wide) {
+            types::Operation *cast = self->op(loc, types::CAST);
+            cast->type = type;
+            abi::strcpy(cast->name, "zext");
+            cast->args[0] = match;
+            match = self->result(cast, type);
+        }
+        types::Value mask = self->binary(loc, type, wide ? "sub.wrap.i64" : "sub.wrap.i32", literal(loc, 0), match);
+        types::Value value = self->binary(loc, type, original->name, original->args[0], original->args[1]);
+        types::Value changed = self->binary(loc, type, mutant->opcode, original->args[0], original->args[1]);
+        types::Value difference = self->binary(loc, type, xor_opcode, value, changed);
+        types::Value selected = self->binary(loc, type, wide ? "and.i64" : "and.i32", difference, mask);
+        types::Operation *result = self->op(loc, types::BINARY);
+        result->type = type;
+        abi::strcpy(result->name, xor_opcode);
+        result->args[0] = value;
+        result->args[1] = selected;
+        result->result = definition;
+        self->fn->def[definition].block = (int)self->block;
+        self->fn->def[definition].order = (int)self->fn->operations - 1;
+    }
+
     /* Emit the original operation, or one mutant of it, and continue at the join block. */
     void alternative(const types::Operation *original, const types::Mutant *mutant, int definition,
                      int joined, unsigned join)
@@ -1429,6 +1462,10 @@ static void rewrite_function(types::Function *function, const types::TestSuite *
                     function->def[definition].order = (int)function->operations;
                 }
                 path.copy(op);
+                continue;
+            }
+            if (suite->mutants[ordinal - 1].select_result) {
+                path.select_bitwise(op, &suite->mutants[ordinal - 1], ordinal, (unsigned)definition);
                 continue;
             }
             /* Operations that fall through, with or without a result, continue in a join block. */
@@ -1568,6 +1605,15 @@ static int fits_mutant(const types::Function *function, MutationBudget used, Mut
            function->operations + used.operations + cost.operations <= types::MAX_IR_OPS;
 }
 
+static int mask_rules(const types::Target *target, types::Type type)
+{
+    int wide = type == types::I64;
+    return abi::target_rule(target, wide ? "sub.wrap.i64.reg" : "sub.wrap.i32.reg") &&
+           abi::target_rule(target, wide ? "and.i64.reg" : "and.i32.reg") &&
+           abi::target_rule(target, wide ? "xor.i64.reg" : "xor.i32.reg") &&
+           (!wide || (abi::target_rule(target, "zext.i64.high") && abi::target_rule(target, "zext.i64.low")));
+}
+
 /* Use the same global order and alignment as compile. The two runtime bounds precede the
    byte-aligned string replacements. Mach-O also links the test runtime's "wb" mode string. */
 static types::size_t mutation_rodata(const types::Module *module, const types::Target *target)
@@ -1584,8 +1630,9 @@ static types::size_t mutation_rodata(const types::Module *module, const types::T
     return ((size + 3) & ~(types::size_t)3) + 8 + (target->format == types::OBJECT_MACHO ? sizeof "wb" : 0);
 }
 
-static void plan_batches(const types::Module *module, const types::Target *target, types::TestSuite *suite)
+static void plan_batches(const types::Module *module, const types::Target *target, const types::MutationInput *input)
 {
+    types::TestSuite *suite = input->suite;
     unsigned first = 0;
     types::size_t rodata = 0;
     suite->batches = abi::host_resize(nullptr, suite->mutant_count * sizeof *suite->batches);
@@ -1597,13 +1644,25 @@ static void plan_batches(const types::Module *module, const types::Target *targe
         abi::memset(batch, 0, sizeof *batch);
         batch->first = first;
         while (end < suite->mutant_count && (!suite->batch_size || end - first < suite->batch_size)) {
-            const types::Mutant *item = &suite->mutants[end];
+            types::Mutant *item = &suite->mutants[end];
             MutationBudget cost = added_cost(module->functions[item->function], item, site != item->site);
             if (function != item->function) {
                 function = item->function;
                 used = (MutationBudget){0};
             }
-            if (!fits_mutant(module->functions[function], used, cost))
+            const types::Function *fn = module->functions[function];
+            if (input->optimization == types::OPT_BASIC && (item->group & (types::MUT_BITWISE | types::MUT_BITWISE_EXTRA)) &&
+                item->action == MUTATE_RENAME && (!end || suite->mutants[end - 1].site != item->site) &&
+                (end + 1 == suite->mutant_count || suite->mutants[end + 1].site != item->site) &&
+                mask_rules(target, fn->op[item->operation].type)) {
+                unsigned wide = fn->op[item->operation].type == types::I64;
+                MutationBudget select = {0, 8 + wide, 9 + wide};
+                if (fits_mutant(fn, used, select)) {
+                    cost = select;
+                    item->select_result = 1;
+                }
+            }
+            if (!fits_mutant(fn, used, cost))
                 break;
             if (item->group == types::MUT_STRING) {
                 unsigned kind = item->operand, size = replacement_size(item);
@@ -1645,7 +1704,7 @@ extern "C" void ir_plan_mutations(types::Module *module, const types::Target *ta
     find_candidates(module, input);
     if (!suite->mutant_count)
         abi::fail((source::Location){0}, "no eligible mutation candidates", nullptr);
-    plan_batches(module, target, suite);
+    plan_batches(module, target, input);
 }
 
 extern "C" void ir_mutate(types::Module *module, const types::Target *target, void *state)

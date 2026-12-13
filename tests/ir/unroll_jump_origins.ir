@@ -1,0 +1,41 @@
+ir 1
+target riscv64-linux-lp64
+!1 = distinct src.operation {condition: none, fallthrough: none, kind: "break", loc: "fixture.ccx":9:3, target: @fixed^head, unsigned: false}
+!2 = distinct src.operation {condition: none, fallthrough: none, kind: "continue", loc: "fixture.ccx":10:3, target: op(@fixed^head:2), unsigned: false}
+local global @trace data 4, 4;
+
+local func @tick(%digit: i32) -> i32 {
+entry:
+  %p = addr @trace
+  %old = load volatile i32 %p, align 4
+  %prefix = mul.wrap.i32 %old, 10
+  %next = add.wrap.i32 %prefix, %digit
+  store volatile i32 %p, %next, align 4
+  ret %next
+}
+
+func @fixed() -> i32 {
+entry:
+  br head(0, 1, 2) !src.jump.0([!1])
+head(%ccx.unroll.0: i32, %a: i32, %b: i32):
+  %even = mul.wrap.i32 %ccx.unroll.0, 2
+  %head_digit = add.wrap.i32 %even, 1
+  %head_trace = call i32 @tick(%head_digit)
+  %condition = cmp lt.u i32 %ccx.unroll.0, 3
+  cbr i32 %condition, body(%a, %b), exit !fact.guard(true)
+body(%left: i32, %right: i32):
+  %body_digit = add.wrap.i32 %head_digit, 1
+  %body_trace = call i32 @tick(%body_digit)
+  br latch(%right, %left)
+latch(%next_left: i32, %next_right: i32):
+  %next = add.wrap.i32 %ccx.unroll.0, 1
+  br head(%next, %next_left, %next_right) !src.jump.0([!2])
+exit:
+  %difference = sub.wrap.i32 %head_trace, 1234567
+  %checked = mul.wrap.i32 %difference, 100
+  %x = mul.wrap.i32 %a, 17
+  %y = mul.wrap.i32 %b, 8
+  %sum = add.wrap.i32 %x, %y
+  %answer = add.wrap.i32 %sum, %checked
+  ret %answer
+}

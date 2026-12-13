@@ -64,7 +64,7 @@ ccx test range.build --filter=tests.range::contains_checks_boundaries
 ccx test range.build -O1
 ```
 
-开发者用第一条命令运行原生单元测试，用第二条命令先检查原版，再运行变异体。`--list` 列出测试全名，`--filter` 按全名选择测试，可用 `*` 和 `?` 通配，不含通配符时须与全名相同。`ccx test` 在本机运行对应架构产物。交叉验证可显式给出 `--target-file=FILE` 和已有的目标运行器，例如 RV64 使用 `--runner=qemu-riscv64`。普通测试可用 `-O1` 验证优化构建，变异基线仍用 `-O0`。
+开发者用第一条命令运行原生单元测试，用第二条命令先检查原版，再运行变异体。`--list` 列出测试全名，`--filter` 按全名选择测试，可用 `*` 和 `?` 通配，不含通配符时须与全名相同。`ccx test` 在本机运行对应架构产物。交叉验证可显式给出 `--target-file=FILE` 和已有的目标运行器，例如 RV64 使用 `--runner=qemu-riscv64`。普通测试、变异和覆盖率均可用 `-O1` 验证优化构建。默认优化档为 `-O0`。
 
 例如，编译器可以把私有辅助函数 `below_upper` 的 `value < upper` 改成 `value <= upper`。测试仍调用 `contains` 并执行原来的四条断言，最后一条会因为错误地纳入上界而失败。若删去这条断言，其余三条仍会执行到上界比较，却都无法区分这一变异。只想衡量 `contains` 的函数体时，可以写 `#mutate[range::contains]`。
 
@@ -161,6 +161,8 @@ CCX IR 会为地址计算、短路和对象复制生成额外指令。前端提�
 到达率回答哪些实现路径被运行，检出率回答断言能识别多少自动构造的行为变化。测试过滤器改变时，报告同时显示所选代码范围和实际参与的测试。
 
 ## 一次编译，逐个启用变异体
+
+两档从原始 IR 登记相同的源码变异点。`-O1` 先为每批插入变异守卫，再重新推导事实和优化。回归用外层条件变异使内层陷入重新可达的用例验证这一顺序，并对照两档及拆批前后的变异编号、结论和得分。对同一原位置只启用一个纯位运算改写且目标规则和容量允许时，用位掩码选择运算结果。展开复制的探针继续使用原编号。[原生回归](tests/native_test.sh)
 
 `ccx test` 生成普通测试程序。`ccx test --mutate` 单独生成带变异开关的测试程序。两个入口复用相同的测试定义。变异模式在同一次前端分析中收集候选，按确定的顺序编号，再为一批候选统一生成 IR、编码和链接。驱动随后反复启动同一个可执行文件。Mull 在 IR 中加入条件开关，`cargo-gamma` 也把多个变异编入同一个测试程序，并通过进程启动时读取的选择器逐个启用。[Mull 设计](https://mull.readthedocs.io/en/latest/HowMullWorks.html#design) · [cargo-gamma 选择协议](https://docs.rs/cargo-gamma-rt/latest/gamma_rt/#selection-protocol)
 

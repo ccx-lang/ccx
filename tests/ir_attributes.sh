@@ -91,6 +91,19 @@ for target in riscv64-linux-lp64 aarch64-macos-lp64 wasm32-none; do
     done
 done
 
+"$ccx" -O0 --emit=ir --ir-meta=origin tests/ir/jump_forward_origins.ir -o "$tmp/jump-o0.ir"
+grep -Fq 'fallthrough: @run^next_stub, kind: "break", loc: "fixture.ccx":9:3, target: @run^target_stub' "$tmp/jump-o0.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin tests/ir/jump_forward_origins.ir -o "$tmp/jump-o1.ir"
+grep -Eq '^!([0-9]+) = distinct src.operation \{condition: op\(@run\^entry:0\), fallthrough: @run\^fall, kind: "break", loc: "fixture.ccx":9:3, target: @run\^target,' "$tmp/jump-o1.ir"
+grep -Eq 'cbr i32 %cond, done, fall !src.jump.0\(\[![0-9]+\]\)' "$tmp/jump-o1.ir"
+! grep -Eq '^(jump|next_stub|target_stub):' "$tmp/jump-o1.ir" || exit 1
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/jump-o1.ir" -o "$tmp/jump-reloaded.ir"
+cmp "$tmp/jump-o1.ir" "$tmp/jump-reloaded.ir"
+"$ccx" -O1 --emit=obj "$tmp/jump-o1.ir" -o "$tmp/jump-annotated.o"
+"$ccx" -O1 --emit=ir --ir-meta=none tests/ir/jump_forward_origins.ir -o "$tmp/jump-core.ir"
+"$ccx" -O1 --emit=obj "$tmp/jump-core.ir" -o "$tmp/jump-core.o"
+cmp "$tmp/jump-annotated.o" "$tmp/jump-core.o"
+
 cat > "$tmp/operation-positions.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -188,6 +201,34 @@ for level in 0 1; do
         grep -Eq 'src.operation \{condition: op\(@main\^b9:2\), fallthrough: @main\^b11, kind: "break".*target: @main\^b3,' "$tmp/control-origins.ir"
     fi
 done
+
+# A merged block can start after an effect in its new block.
+cat > "$tmp/merged-jump.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+!1 = distinct src.operation {condition: op(@run^entry:0), fallthrough: @run^done, kind: "break", loc: "fixture.ccx":7:3, target: @run^middle, unsigned: false}
+!2 = distinct src.operation {condition: none, fallthrough: none, kind: "continue", loc: "fixture.ccx":9:3, target: @run^done, unsigned: false}
+func @run(%cond: i32, %ptr: ptr) -> i32 {
+entry:
+  cbr i32 %cond, prefix, done !src.jump.0([!1])
+prefix:
+  store volatile i32 %ptr, 11, align 4
+  br middle !origin(!2)
+middle:
+  %dead = add.wrap.i32 %cond, 1
+  store volatile i32 %ptr, 22, align 4
+  br done
+done:
+  ret 42
+}
+IR
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/merged-jump.ir" -o "$tmp/merged-jump-out.ir"
+! grep -Eq '^middle:|%dead' "$tmp/merged-jump-out.ir" || exit 1
+grep -Fq 'fallthrough: @run^done, kind: "break", loc: "fixture.ccx":7:3, target: op(@run^prefix:1)' "$tmp/merged-jump-out.ir"
+grep -Fxq '  store volatile i32 %ptr, 11, align 4' "$tmp/merged-jump-out.ir"
+grep -Fxq '  store volatile i32 %ptr, 22, align 4 !src.jump.before([!2])' "$tmp/merged-jump-out.ir"
+"$ccx" -O0 --emit=ir --ir-meta=origin "$tmp/merged-jump-out.ir" -o "$tmp/merged-jump-reloaded.ir"
+cmp "$tmp/merged-jump-out.ir" "$tmp/merged-jump-reloaded.ir"
 
 cat > "$tmp/interleaved.ir" <<'IR'
 ir 1
@@ -360,6 +401,23 @@ test "$(grep -c 'call i32 @tick(.*) !origin(!1)' "$tmp/unrolled.ir")" -eq 3
 "$ccx" -O1 --emit=obj "$tmp/unrolled.ir" -o "$tmp/unrolled.o"
 "$ccx" -O1 --emit=obj tests/ir/unroll_fixed.ir -o "$tmp/plain.o"
 cmp "$tmp/unrolled.o" "$tmp/plain.o"
+
+"$ccx" -O1 --emit=ir --ir-meta=origin tests/ir/unroll_jump_origins.ir -o "$tmp/unroll-jumps.ir"
+grep -Fq 'call i32 @tick(1) !src.jump.before([!1])' "$tmp/unroll-jumps.ir"
+for digit in 3 5 7; do
+    grep -Fq "call i32 @tick($digit) !src.jump.before([!2])" "$tmp/unroll-jumps.ir"
+done
+test "$(grep -c '!src.jump.before' "$tmp/unroll-jumps.ir")" -eq 4
+test "$(grep -c 'target: none, unsigned: false}' "$tmp/unroll-jumps.ir")" -eq 2
+"$ccx" -O0 --emit=ir --ir-meta=origin "$tmp/unroll-jumps.ir" -o "$tmp/unroll-jumps-reloaded.ir"
+cmp "$tmp/unroll-jumps.ir" "$tmp/unroll-jumps-reloaded.ir"
+
+sed -e 's/target: @fixed\^head,/target: op(@fixed^head:4),/' -e 's/cmp lt.u i32 %ccx.unroll.0, 3/cmp lt.u i32 %ccx.unroll.0, 1/' \
+    tests/ir/unroll_jump_origins.ir > "$tmp/unroll-one-jump.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/unroll-one-jump.ir" -o "$tmp/unroll-one-jump-out.ir"
+grep -Fq 'call i32 @tick(1) !src.jump.before([!1])' "$tmp/unroll-one-jump-out.ir"
+grep -Fq 'call i32 @tick(3) !src.jump.before([!2])' "$tmp/unroll-one-jump-out.ir"
+grep -Fq 'kind: "break", loc: "fixture.ccx":9:3, target: none' "$tmp/unroll-one-jump-out.ir"
 
 # Accepted raw string bytes should fit the same read limit after writing them back.
 python3 - "$tmp" <<'PY'

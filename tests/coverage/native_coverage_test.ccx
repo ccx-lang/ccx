@@ -24,3 +24,18 @@ void fails_after_running(void)
 {
     assert(choose(1) == 2);
 }
+
+static volatile unsigned word = 5U;
+
+static unsigned clone_loop(unsigned value)
+{
+    for (unsigned i = 0; i < 3U; ++i)
+        value = (value << 1) ^ word;
+    return value;
+}
+
+#test
+void counts_clones(void)
+{
+    assert(clone_loop(3U) == 3U);
+}
