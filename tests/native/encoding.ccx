@@ -46,8 +46,6 @@ static void passes(const char *error)
  *   constraint of width 0 and sign 5, which accepts the small step header that follows.
  * - `len >= 4` -> `len > 4` in validate_rules: rule names start with a letter, so a four-byte
  *   name never ends in ".imm" or ".reg".
- * - The additional iteration through the rule table in validate_rules has no effect
- *   for these descriptions. The rule array's capacity exceeds its populated count.
  * - `8 * bytes - 1`, `argc - 1` and `width - 1` -> `+ 1` as bounds of field destinations,
  *   operands and sources in parse_instruction: a field at the newly allowed value has no room
  *   left and fails the field width check, so the description is still rejected with status 1.
@@ -465,23 +463,11 @@ void rejects_shifted_logical_rule_with_word_range(void)
     rejects(arm_macos, "rule and.shifted.i64 and.shift (", "rule and.shifted.i64 and.shift.w (", 0, 0);
 }
 
-#test
-#mutate[module target_module, comparison, unary]
-void parses_optional_edge_coalescing(void)
-{
-    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
-    assert(target.optimization.edge_coalescing == 0);
-    assert(checks::parse_edited(&target, arm_macos, 0, "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}",
-                               "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}\nopt.edge.coalescing;", 0, 0));
-    assert(target.optimization.edge_coalescing == 1);
-}
-
-#test[exit=1, stderr="expected token: ;"]
-#mutate[module target_module, comparison, unary]
-void rejects_edge_coalescing_without_terminator(void)
+#test[exit=1, stderr="expected token"]
+void rejects_experimental_edge_coalescing(void)
 {
     rejects(arm_macos, "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}",
-            "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}\nopt.edge.coalescing", 0, 0);
+            "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}\nopt.edge.coalescing;", 0, 0);
 }
 
 #test[exit=1]

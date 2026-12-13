@@ -145,11 +145,11 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
 
     sed "s/^target .*/target $target/" tests/ir/loop_exits.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/loop_exits.ir"
-    test "$(grep -c '^ccx\.exit\.[0-9]' "$tmp/loop_exits.ir")" -eq 3
+    if grep -Eq '^ccx\.exit\.[0-9]' "$tmp/loop_exits.ir"; then exit 1; fi
     "$ccx" --emit=ir -O1 "$tmp/loop_exits.ir" -o "$tmp/loop_exits_again.ir"
     cmp "$tmp/loop_exits.ir" "$tmp/loop_exits_again.ir"
     "$ccx" --target="$target" --emit=ir -O1 tests/language/loop_exits.ccx -o "$tmp/source_exits.ir"
-    grep -Eq '^ccx\.exit\.[0-9]' "$tmp/source_exits.ir"
+    if grep -Eq '^ccx\.exit\.[0-9]' "$tmp/source_exits.ir"; then exit 1; fi
 
     sed "s/^target .*/target $target/" tests/ir/guard_facts.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/guard_facts.ir"

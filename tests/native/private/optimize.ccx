@@ -41,6 +41,33 @@ void distinguishes_literal_and_identical_value_comparisons(void)
 }
 
 #test
+#mutate[cast_range, comparison]
+#mutate[operation_range, comparison]
+void preserves_unsigned_range_boundaries(void)
+{
+    types::Operation op = {0};
+    IntegerRange range;
+    op.kind = types::BINARY;
+    op.type = types::I64;
+    abi::strcpy(op.args[0].name, "value");
+
+    assert(operation_range(nullptr, &op, BIN_AND, &range) && range.lower == 0 && range.upper == 0);
+    assert(!operation_range(nullptr, &op, BIN_OR, &range));
+    assert(!operation_range(nullptr, &op, BIN_SHR_UNSIGNED, &range));
+    op.args[1].data.integer = 1;
+    assert(operation_range(nullptr, &op, BIN_SHR_UNSIGNED, &range));
+    assert(range.lower == 0 && range.upper == 9223372036854775807LL);
+
+    op = (types::Operation){0};
+    op.kind = types::CAST;
+    op.type = types::I64;
+    abi::strcpy(op.name, "zext");
+    op.args[0].data.integer = -1;
+    assert(cast_range(nullptr, &op, &range));
+    assert(range.lower == 4294967295L && range.upper == 4294967295L);
+}
+
+#test
 #mutate[bare_trap, comparison, return]
 #mutate[fold_guarded_branches, return]
 void keeps_an_effect_before_a_trap(void)

@@ -489,13 +489,12 @@ static int parameter_live_after_result(const types::Function *f, const LiveBlock
     return 0;
 }
 
-static void coalesce_edge_results(const types::Function *f, const types::Target *target,
-                                  const LiveBlock *blocks, LiveInterval *intervals, ValueLocation *locations)
+static void coalesce_call_results(const types::Function *f, const LiveBlock *blocks,
+                                  LiveInterval *intervals, ValueLocation *locations,
+                                  types::uint64_t preserved)
 {
     unsigned assigned[64] = {0};
     int indexed = 0;
-    types::uint64_t preserved = target->registers.preserved;
-    int ordinary_results = target->optimization.edge_coalescing != 0;
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned end = f->block[b].end - 1;
         const types::Operation *term = &f->op[end];
@@ -512,7 +511,7 @@ static void coalesce_edge_results(const types::Function *f, const types::Target 
                 LiveInterval *result = &intervals[id];
                 const types::Definition *definition = &f->def[id];
                 if (!old || old == reg || result->uses != 1 || definition->order < 0 ||
-                    (!ordinary_results && !call_operation(&f->op[definition->order])) ||
+                    !call_operation(&f->op[definition->order]) ||
                     result->first != 4 * (unsigned)definition->order + 2 ||
                     result->last != 4 * end + 1 || (result->across_call && !(preserved & (1ULL << reg))))
                     continue;
@@ -689,8 +688,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
                 reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, selected);
         }
     }
-    if (call_results || t->optimization.edge_coalescing)
-        coalesce_edge_results(f, t, blocks, intervals, locations);
+    if (call_results)
+        coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
     types::uint64_t free_registers = registers->leaf;
     for (unsigned id = 0; id < f->definitions; ++id) {
         unsigned reg = locations[id].reg;

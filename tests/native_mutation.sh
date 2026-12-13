@@ -341,7 +341,7 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (542 killed, 27 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (542 killed, 26 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -367,7 +367,6 @@ ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::step_fits lt.u -> lt-or-equal
 ccx.target::validate_rules logical not -> drop logical not
-ccx.target::validate_rules lt.u -> lt-or-equal
 ccx.target::validate_rules lt.u -> lt-or-equal
 put_le shr.u.i64 -> shr.s.i64
 target_fits lt.u -> lt-or-equal

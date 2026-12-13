@@ -71,83 +71,12 @@ run_object() {
     "$tmp/run"
 }
 
-function_body() {
-    awk -v symbol="_$2:" '
-        $1 == symbol { body = 1; next }
-        body && $1 ~ /^_/ { exit }
-        body { print }
-    ' "$1"
-}
+for opt in O0 O1; do
+    "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/$opt.o"
+    run_object "$tmp/$opt.o"
+done
 
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
-opt_target="$tmp/coalesced.target"
-cp "targets/$target.target" "$opt_target"
-printf '\nopt.edge.coalescing;\n' >> "$opt_target"
-for opt in O0 O1; do
-    "$ccx" --target-file="$opt_target" --emit=obj "-$opt" "$fixture" -o "$tmp/$opt.o"
-    "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/legacy-$opt.o"
-    run_object "$tmp/$opt.o"
-    run_object "$tmp/legacy-$opt.o"
-done
-cmp "$tmp/O0.o" "$tmp/legacy-O0.o"
-otool -tvV "$tmp/O1.o" > "$tmp/O1.s"
-otool -tvV "$tmp/legacy-O1.o" > "$tmp/legacy.s"
-function_body "$tmp/O1.s" fused_edge_result | awk '$2 == "madd" && $3 == $4 { same = 1 } END { exit !same }'
-function_body "$tmp/legacy.s" fused_edge_result | awk '$2 == "madd" && $3 != $4 { copy = 1 } END { exit !copy }'
-
-# Both edge operands are live until the branch. Only the first can reuse the destination.
-function_body "$tmp/O1.s" edge_conflicting_results | awk '
-    $2 == "eor" { state = $4 }
-    $2 == "add" && $5 == "#0x7" { first = $3 }
-    $2 == "add" && $5 == "#0x1d" { second = $3 }
-    END { exit !(state && state == first && second && state != second) }
-'
-function_body "$tmp/O1.s" edge_multiple_predecessors | awk '
-    $2 == "add" && $5 == "#0x7" && $3 == $4 { first = $3 }
-    $2 == "eor" && $3 == $4 { second = $3 }
-    END { exit !(first && first == second) }
-'
-function_body "$tmp/O1.s" edge_result_across_blocks | awk '
-    $2 == "add" && $5 == "#0x7" && $3 == $4 { same = 1 }
-    END { exit !same }
-'
-
-sed 's/^abi\.leaf\.registers .*/abi.leaf.registers 12;/' "$opt_target" > "$tmp/spill.target"
+sed 's/^abi\.leaf\.registers .*/abi.leaf.registers 12;/' "targets/$target.target" > "$tmp/spill.target"
 "$ccx" --target-file="$tmp/spill.target" --emit=obj -O1 "$fixture" -o "$tmp/spill.o"
 run_object "$tmp/spill.o"
-
-cat > "$tmp/main.ccx" <<'SOURCE'
-module tests.edge_results;
-typedef unsigned long long U64;
-
-extern "C" U64 recurrence(U64 value, U64 count)
-{
-    for (U64 index = 0; index < count; ++index)
-        value = value * 33 + index;
-    return value;
-}
-
-int main(int argc, char **argv)
-{
-    return argv && recurrence(1, (U64)argc + 2) == 35972 ? 0 : 1;
-}
-SOURCE
-cat > "$tmp/main.build" <<MANIFEST
-target targets/$target.target
-module tests.edge_results $tmp/main.ccx
-entry tests.edge_results
-MANIFEST
-for mode in cold warm; do
-    "$ccx" build "$tmp/main.build" --target-file="$opt_target" -O1 \
-        --cache-dir="$tmp/cache" --stats="$tmp/$mode.stats" -o "$tmp/$mode"
-done
-grep -Fxq 'reused 1' "$tmp/warm.stats"
-cmp "$tmp/cold" "$tmp/warm"
-"$ccx" build "$tmp/main.build" -O1 --cache-dir="$tmp/cache" --stats="$tmp/legacy.stats" -o "$tmp/legacy"
-grep -Fxq 'reused 0' "$tmp/legacy.stats"
-if cmp -s "$tmp/cold" "$tmp/legacy"; then exit 1; fi
-"$tmp/cold"
-"$tmp/legacy"
-"$ccx" --target-file="$opt_target" --emit=obj -O1 "$tmp/main.ccx" -o "$tmp/main.o"
-"$ccx" --target="$target" --emit=exe "$tmp/main.o" -o "$tmp/legacy-link"
-"$tmp/legacy-link"
