@@ -189,7 +189,8 @@ fi
 mkdir "$tmp/expanded"
 cp targets/libsystem.imports "$tmp/expanded/"
 sed '/^rule add\.wrap\.i64\.imm /d' targets/aarch64-linux-lp64.target > "$tmp/expanded/aarch64-linux-lp64.target"
-sed '/^opt\.multiply\.add /,/^}$/d; /^opt\.logical\.shift /,/^}$/d' "targets/$target.target" | awk '
+sed '/^opt\.multiply\.add /,/^}$/d; /^opt\.logical\.shift /,/^}$/d; /^opt\.stack\.adjust /,/^}$/d' \
+    "targets/$target.target" | awk '
     /^rule import\.stub / {
         for (i = 0; i < 11; ++i)
             print "insn pad.wide." i " 0xd503201f () { }"

@@ -244,6 +244,7 @@ if find_macos_runner "$arch"; then
         sh tests/multiply_add.sh "$ccx"
         sh tests/loop_constants.sh "$ccx"
         sh tests/shifted_logical.sh "$ccx"
+        sh tests/stack_adjust.sh "$ccx"
         sh tests/edge_results.sh "$ccx"
         sh tests/import_inlining.sh "$ccx"
         sh tests/span_loop_versioning.sh "$ccx"

@@ -780,6 +780,13 @@ static unsigned wide_move_count(types::uint64_t bits, int *invert)
 
 static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate);
 
+static const types::Rule *stack_adjustment_rule(const types::Target *t, unsigned index,
+                                                const types::int64_t operands[types::MAX_OPERANDS])
+{
+    const types::Rule *rule = &t->rules[t->optimization.stack_adjust[index] - 1];
+    return abi::target_fits(t, rule, operands) ? rule : nullptr;
+}
+
 impl Emitter {
     void emit_rule(const types::Rule *rule, source::Location loc,
                    types::int64_t a, types::int64_t b, types::int64_t c, types::int64_t d)
@@ -951,15 +958,28 @@ impl Emitter {
         }
     }
 
-    void adjust_stack(source::Location loc, types::int64_t offset)
+    void adjust_stack(source::Location loc, types::int64_t offset, types::Optimization optimization)
     {
+        const types::Target *t = self->target;
         if (self->encodes("adjust", loc, offset, 0, 0)) {
             self->emit("adjust", loc, offset, 0);
-        } else {
-            unsigned reg = self->target->scratch[2];
-            self->literal(loc, reg, offset);
-            self->emit("adjust.dynamic", loc, reg, 0);
+            return;
         }
+        if (optimization == types::OPT_BASIC && t->optimization.stack_adjust[types::STACK_SUBTRACT]) {
+            int subtract = offset < 0;
+            types::int64_t operands[types::MAX_OPERANDS] = {subtract ? -offset : offset};
+            unsigned shifted = subtract ? types::STACK_SUBTRACT_SHIFTED : types::STACK_ADD_SHIFTED;
+            const types::Rule *rule = subtract ? stack_adjustment_rule(t, types::STACK_SUBTRACT, operands) : nullptr;
+            if (!rule)
+                rule = stack_adjustment_rule(t, shifted, operands);
+            if (rule) {
+                self->emit_rule(rule, loc, operands[0], 0, 0, 0);
+                return;
+            }
+        }
+        unsigned reg = t->scratch[2];
+        self->literal(loc, reg, offset);
+        self->emit("adjust.dynamic", loc, reg, 0);
     }
 
     void move_register(source::Location loc, unsigned destination, unsigned source)
@@ -2037,7 +2057,7 @@ impl Emitter {
         if (t->win64 && self->frame >= 4096)
             self->probe_win64_stack(f->loc);
         if (self->frame)
-            self->adjust_stack(f->loc, -(types::int64_t)self->frame);
+            self->adjust_stack(f->loc, -(types::int64_t)self->frame, m->optimization);
         if (t->format == types::OBJECT_COFF) {
             f->frame_size = self->frame;
             f->stack_adjust_end = (unsigned)(self->code->size - f->offset);
@@ -2104,7 +2124,7 @@ impl Emitter {
                             self->stack_load(op->loc, t->frame_register, self->frame_slots.record);
                     }
                     if (self->frame)
-                        self->adjust_stack(op->loc, self->frame);
+                        self->adjust_stack(op->loc, self->frame, m->optimization);
                     self->emit("return", op->loc, 0, 0);
                     break;
                 case types::UNREACHABLE:

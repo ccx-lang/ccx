@@ -118,3 +118,11 @@ opt.logical.shift {
   rule or.shifted.i64 orr.shift ($0, $1, $2, $3);
   rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);
 }
+
+opt.stack.adjust {
+  insn subi.sp 0xd10003ff (u 12 0) { 10 12 0 0; }
+  insn addsubi.sp.shifted 0x914003ff (u 1 0, u 24 12) { 30 1 0 0; 10 12 1 12; }
+  rule adjust.down subi.sp ($0);
+  rule adjust.up.shifted addsubi.sp.shifted (0, $0);
+  rule adjust.down.shifted addsubi.sp.shifted (1, $0);
+}

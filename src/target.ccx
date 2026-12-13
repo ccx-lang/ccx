@@ -337,6 +337,24 @@ static void parse_shifted_logical(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_stack_adjustment(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::STACK_ADJUST_RULES] = {
+        "adjust.down", "adjust.up.shifted", "adjust.down.shifted"
+    };
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rule_count != first + types::STACK_ADJUST_RULES)
+        abi::fail(loc, "stack adjustment requires exactly its own rules", t->name);
+    for (unsigned i = 0; i < types::STACK_ADJUST_RULES; ++i) {
+        types::int64_t upper[types::MAX_OPERANDS] = {i == types::STACK_SUBTRACT ? 4095 : 4095L << 12};
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 1, upper))
+            abi::fail(loc, "invalid immediate stack adjustment rule", names[i]);
+        t->optimization.stack_adjust[i] = (types::uint16_t)(rule - t->rules + 1);
+    }
+}
+
 static int aarch64_darwin_optimizations(const types::Target *t)
 {
     return t->format == types::OBJECT_MACHO && t->machine == 0x0100000c &&
@@ -401,6 +419,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
         abi::expect(p, ";");
     if (abi::take(p, "opt.logical.shift"))
         parse_shifted_logical(t, p);
+    if (abi::take(p, "opt.stack.adjust"))
+        parse_stack_adjustment(t, p);
     t->optimization.edge_coalescing = (unsigned)abi::take(p, "opt.edge.coalescing");
     if (t->optimization.edge_coalescing != 0)
         abi::expect(p, ";");

@@ -450,8 +450,8 @@ void parses_optional_edge_coalescing(void)
 {
     assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
     assert(target.optimization.edge_coalescing == 0);
-    assert(checks::parse_edited(&target, arm_macos, 0, "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}",
-                               "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}\nopt.edge.coalescing;", 0, 0));
+    assert(checks::parse_edited(&target, arm_macos, 0, "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}",
+                               "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}\nopt.edge.coalescing;", 0, 0));
     assert(target.optimization.edge_coalescing == 1);
 }
 
@@ -459,8 +459,8 @@ void parses_optional_edge_coalescing(void)
 #mutate[module target_module, comparison, unary]
 void rejects_edge_coalescing_without_terminator(void)
 {
-    rejects(arm_macos, "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}",
-            "rule xor.shifted.i64 eor.shift ($0, $1, $2, $3);\n}\nopt.edge.coalescing", 0, 0);
+    rejects(arm_macos, "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}",
+            "rule adjust.down.shifted addsubi.sp.shifted (1, $0);\n}\nopt.edge.coalescing", 0, 0);
 }
 
 #test[exit=1]
