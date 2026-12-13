@@ -2187,7 +2187,7 @@ static void heap_release(Frontend *c, Expr owner, source::Location loc)
     if (kind(c, owner.type) == C_HEAP) {
         heap_unary_call(c, "__ccx_heap_release",
                         none, rvalue(pointer(c, none), owner.value), loc);
-        c->fn->op[c->fn->operations - 1].heap_origin = types::HEAP_ORIGIN_RELEASE;
+        c->fn->op[c->fn->operations - 1].kind = types::HEAP_RELEASE;
     }
 }
 
@@ -3107,7 +3107,7 @@ static const types::Operation *local_store(Frontend *c, const types::Value *obje
     unsigned i = before, first = c->fn->block[c->block].first;
     while (i > first) {
         const types::Operation *op = &c->fn->op[--i];
-        if (op->kind == types::CALL) {
+        if (abi::ir_machine_kind(op->kind) == types::CALL) {
             for (unsigned arg = 0; arg < op->argc; ++arg)
                 if (!abi::strcmp(abi::ir_argument(op, arg)->name, object->name))
                     return nullptr;
@@ -3162,9 +3162,7 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
             return nullptr;
         before = (unsigned)c->fn->def[id].order;
         const types::Operation *op = &c->fn->op[before];
-        if (op->kind == types::CALL &&
-            (!abi::strcmp(op->name, "__ccx_heap_allocate") ||
-             !abi::strcmp(op->name, "__ccx_heap_allocate_fields")))
+        if (op->kind == types::HEAP_ALLOC || op->kind == types::HEAP_ALLOC_FIELDS)
             return &op->args[0];
         /* Allocation results are SSA values. Only slot contents require a same-block search. */
         if (before < first)
@@ -3173,7 +3171,7 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
             value = &op->args[0];
             continue;
         }
-        if (op->kind != types::LOAD)
+        if (op->kind != types::LOAD && op->kind != types::HEAP_LOAD)
             return nullptr;
         stored = heap_slot_store(c, &op->args[0], before);
         if (!stored)
@@ -3215,13 +3213,13 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
     Expr arguments[] = {handle, position};
     Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
                                      arguments, loc);
+    c->fn->op[c->fn->operations - 1].kind = types::HEAP_AT;
     if (local && base.lvalue == LVALUE &&
         (kind(c, element) != C_RECORD || complete_record(c, c->records.items[c->types[element].ref]))) {
-        types::Operation *lookup = &c->fn->op[c->fn->operations - 1];
         unsigned alignment;
-        lookup->size = layout(c, element, &alignment, loc);
-        lookup->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
-        c->fn->op[handle_load].heap_origin = types::HEAP_ORIGIN_HANDLE;
+        (void)layout(c, element, &alignment, loc);
+        if (!c->fn->op[handle_load].volatile_access)
+            c->fn->op[handle_load].kind = types::HEAP_LOAD;
     }
     unsigned root = base.borrow_root ? base.borrow_root : local;
     return (Expr){element, address.value, HEAP_ELEMENT, 0, root, 0};
@@ -4539,9 +4537,13 @@ static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initi
         arguments[2] = record ? heap_field_descriptor(c, element, stride, loc)
                               : rvalue(pointer(c, qualification(c, scalar(c, C_UINT), QUAL_CONST)), integer(loc, 0));
         arguments[3] = rvalue(scalar(c, C_INT), integer(loc, !initialized));
-        return heap_runtime_call(c, "__ccx_heap_allocate_fields", wide, 4, arguments, loc).value;
+        Expr handle = heap_runtime_call(c, "__ccx_heap_allocate_fields", wide, 4, arguments, loc);
+        c->fn->op[c->fn->operations - 1].kind = types::HEAP_ALLOC_FIELDS;
+        return handle.value;
     }
-    return heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc).value;
+    Expr handle = heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc);
+    c->fn->op[c->fn->operations - 1].kind = types::HEAP_ALLOC;
+    return handle.value;
 }
 
 /* Select the constant-expression grammar only when the bound has an initializer. */

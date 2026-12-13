@@ -87,29 +87,73 @@ expect_42()
 "$ccx" --target="$target" --emit=ir -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
 for name in stable_after_call maybe_access later_preheader trap_at_access; do
     sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"
-    test "$(grep -c 'call .* @__ccx_heap_length(' "$tmp/function.ir")" -eq 1
+    test "$(grep -c ' = heap.length ' "$tmp/function.ir")" -eq 1
     test "$(grep -c 'call .* @__ccx_heap_data(' "$tmp/function.ir")" -eq 1
     test "$(grep -c '^  unreachable$' "$tmp/function.ir")" -eq 1
-    if grep -q 'call .* @__ccx_heap_at(' "$tmp/function.ir"; then exit 1; fi
+    if grep -q ' = heap.at ' "$tmp/function.ir"; then exit 1; fi
+    if [ "$name" = stable_after_call ]; then
+        # An allocation of Cell gives the snapshot its constant 12-byte stride.
+        if grep -Fq '@__ccx_heap_stride(' "$tmp/function.ir"; then exit 1; fi
+        # Calls in the loop can invalidate a previously snapshotted generation.
+        test "$(grep -c 'call i32 @__ccx_heap_alive(' "$tmp/function.ir")" -eq 4
+    fi
     if [ "$name" = later_preheader ]; then
+        # The owner comes from another function and uses the runtime's actual stride.
+        test "$(grep -c 'call .* @__ccx_heap_stride(' "$tmp/function.ir")" -eq 1
+        if grep -Fq '@__ccx_heap_alive(' "$tmp/function.ir"; then exit 1; fi
         awk '/ = cmp .*%ccx\.heap\.value\./ { check = NR }
-             /call i64 @__ccx_heap_length/ { query = NR }
+             / = heap.length / { query = NR }
              END { exit !(check && query && check < query) }' "$tmp/function.ir"
     fi
 done
 sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.rebound(/,/^}/p' "$tmp/heap_loop.ir" > "$tmp/function.ir"
-test "$(grep -c 'call .* @__ccx_heap_at(' "$tmp/function.ir")" -eq 2
-"$ccx" --target="$target" --emit=ir -O0 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_unoptimized.ir"
+test "$(grep -c ' = heap.at ' "$tmp/function.ir")" -eq 2
+sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.returned_owner_after_call(/,/^}/p' "$tmp/heap_loop.ir" > "$tmp/function.ir"
+test "$(grep -c ' = heap.at ' "$tmp/function.ir")" -eq 1
+"$ccx" --target="$target" --emit=ir --ir-meta=none -O0 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_unoptimized.ir"
 "$ccx" --emit=ir -O1 "$tmp/heap_unoptimized.ir" -o "$tmp/heap_text.ir"
-sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.stable_after_call(/,/^}/p' "$tmp/heap_text.ir" > "$tmp/function.ir"
+cmp "$tmp/heap_loop.ir" "$tmp/heap_text.ir"
+"$ccx" --target="$target" --emit=ir --ir-meta=origin -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_origin.ir"
+"$ccx" --emit=ir --ir-meta=none -O0 "$tmp/heap_origin.ir" -o "$tmp/heap_stripped.ir"
+cmp "$tmp/heap_text.ir" "$tmp/heap_stripped.ir"
+"$ccx" --emit=ir --ir-meta=none -O1 "$tmp/heap_text.ir" -o "$tmp/heap_reoptimized.ir"
+if grep -q '^ccx\.bound\.fast\.' "$tmp/heap_reoptimized.ir"; then exit 1; fi
+
+# Calling the same ABI name cannot make a plain call eligible for heap hoisting.
+sed -E 's/= heap\.at ([^,]+), (.+)$/= call ptr @__ccx_heap_at(\1, \2)/' "$tmp/heap_unoptimized.ir" > "$tmp/heap_calls.ir"
+"$ccx" --emit=ir -O1 "$tmp/heap_calls.ir" -o "$tmp/heap_calls_optimized.ir"
+sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.stable_after_call(/,/^}/p' "$tmp/heap_calls_optimized.ir" > "$tmp/function.ir"
 test "$(grep -c 'call .* @__ccx_heap_at(' "$tmp/function.ir")" -eq 4
 
-for optimization in -O0 -O1; do
-    "$ccx" build "$loop_manifest" --target-file="targets/$target.target" \
-        "$optimization" -o "$tmp/heap-loop"
-    expect_42 "$tmp/heap-loop"
+cat > "$tmp/invalid-load.ir" <<IR
+ir 1
+target $target
+func @load_handle(%address: ptr) -> i64 {
+entry:
+  %handle = heap.load %address, align 8
+  ret %handle
+}
+IR
+if "$ccx" --emit=ir "$tmp/invalid-load.ir" -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
+grep -Fq 'heap.load requires an aligned eight-byte frame slot' "$tmp/error"
+cat > "$tmp/invalid-signature.ir" <<IR
+ir 1
+target $target
+extern @__ccx_heap_at(%handle: i64, %index: i32) -> ptr;
+func @subscript(%handle: i64) -> ptr {
+entry:
+  %item = heap.at %handle, 0
+  ret %item
+}
+IR
+if "$ccx" --emit=ir "$tmp/invalid-signature.ir" -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
+grep -Fq 'invalid managed runtime signature: __ccx_heap_at' "$tmp/error"
+
+expect_behavior()
+{
+    expect_42 "$1"
     if [ "$runnable" = 1 ]; then
-        python3 - "$tmp/heap-loop" "$runner" <<'PY'
+        python3 - "$1" "$runner" <<'PY'
 import signal
 import subprocess
 import sys
@@ -123,7 +167,23 @@ for args, expected in ((["past-end"], b"[][]["), (["negative", "index"], b"[")):
         raise SystemExit(f"unexpected heap bounds result for {args}: {result.returncode}, {result.stdout!r}")
 PY
     fi
+}
+
+for optimization in -O0 -O1; do
+    "$ccx" build "$loop_manifest" --target-file="targets/$target.target" \
+        "$optimization" -o "$tmp/heap-loop"
+    expect_behavior "$tmp/heap-loop"
 done
+
+# Exercise the parsed IR with the same runtime and allocator as the source build.
+sed '/^module tests\.heap_loop_hoist /d; /^entry /d' "$loop_manifest" > "$tmp/heap_runtime.build"
+"$ccx" build "$tmp/heap_runtime.build" --target-file="targets/$target.target" --emit=obj -o "$tmp/heap_runtime.o"
+for image in heap_text heap_reoptimized; do
+    "$ccx" --emit=obj "$tmp/$image.ir" -o "$tmp/$image.o"
+    "$ccx" --input=obj --emit=exe --target="$target" "$tmp/$image.o" "$tmp/heap_runtime.o" -o "$tmp/$image"
+    expect_behavior "$tmp/$image"
+done
+
 "$ccx" build "$loop_manifest" --target-file="targets/$target.target" -O1 \
     --cache-dir="$tmp/loop-cache" -o "$tmp/heap-cold"
 "$ccx" build "$loop_manifest" --target-file="targets/$target.target" -O1 \

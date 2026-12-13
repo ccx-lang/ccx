@@ -146,10 +146,11 @@ impl Text {
     void emit_operation(const types::Function *f, const types::Operation *op)
     {
         const char *type = abi::ir_type_name(op->type);
+        types::Kind machine = abi::ir_machine_kind(op->kind);
         self->append("  ");
         if (op->kind == types::BINARY || op->kind == types::ALLOC || op->kind == types::PTRADD || op->kind == types::PTRDIFF ||
-            op->kind == types::LOAD || op->kind == types::COMPARE || op->kind == types::CAST || op->kind == types::ADDRESS ||
-            ((op->kind == types::CALL || op->kind == types::ICALL) && op->type != types::VOID && !op->return_layout.size)) {
+            machine == types::LOAD || op->kind == types::COMPARE || op->kind == types::CAST || op->kind == types::ADDRESS ||
+            ((machine == types::CALL || op->kind == types::ICALL) && op->type != types::VOID && !op->return_layout.size)) {
             self->append("%");
             self->append(f->def[op->result].name);
             self->attachments(f->def[op->result].anchor);
@@ -161,6 +162,24 @@ impl Text {
             self->append(op->name);
             self->append(" ");
             self->operands(op);
+            break;
+        case types::HEAP_AT:
+        case types::HEAP_RELEASE:
+        case types::HEAP_LENGTH:
+        case types::HEAP_ALLOC:
+        case types::HEAP_ALLOC_FIELDS:
+            self->append(abi::ir_managed_spelling(op->kind));
+            self->append(" ");
+            for (unsigned i = 0; i < op->argc; ++i) {
+                if (i)
+                    self->append(", ");
+                self->value(abi::ir_argument(op, i));
+            }
+            break;
+        case types::HEAP_LOAD:
+            self->append("heap.load ");
+            self->value(&op->args[0]);
+            self->memory_alignment(op);
             break;
         case types::CALL:
             self->append("call ");
@@ -823,6 +842,8 @@ impl HostIR {
         case types::UNREACHABLE:
             self->text->append("__builtin_trap()");
             break;
+        default:
+            abi::fail(op->loc, "operation must be lowered before host C output", op->name);
         }
         self->text->append(";\n");
     }

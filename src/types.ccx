@@ -314,7 +314,7 @@ export typedef struct {
 export typedef enum { ARG_DEFAULT, ARG_I8S, ARG_I8U, ARG_I16S, ARG_I16U } ArgumentType;
 export typedef enum {
     BINARY, CALL, ICALL, RET, BR, CBR, ALLOC, PTRADD, LOAD, STORE, COMPARE, CAST, ADDRESS,
-    UNREACHABLE, PTRDIFF
+    UNREACHABLE, PTRDIFF, HEAP_LOAD, HEAP_AT, HEAP_RELEASE, HEAP_LENGTH, HEAP_ALLOC, HEAP_ALLOC_FIELDS
 } Kind;
 
 export typedef union {
@@ -377,10 +377,9 @@ export typedef struct {
     Type type;
     unsigned result;
     unsigned argc;
-    /* ALLOC size, or element stride for HEAP_ORIGIN_SUBSCRIPT. */
+    /* ALLOC size. */
     unsigned size, alignment;
     int volatile_access;
-    uint16_t heap_origin;
     uint32_t anchor;
     Byval return_layout;
     /* Ordinary operands, the branch condition, or the prefix of call arguments. */
@@ -714,10 +713,6 @@ export enum {
     SOURCE_EXPLICIT = 1, SOURCE_UNARY, SOURCE_IF, SOURCE_LOOP, SOURCE_LOGICAL, SOURCE_CASE,
     SOURCE_CONDITIONAL, SOURCE_ASSIGNMENT, SOURCE_PARAMETER, SOURCE_SUBSCRIPT,
     SOURCE_LOGICAL_RIGHT, SOURCE_BREAK, SOURCE_CONTINUE, SOURCE_STRING
-};
-
-export enum {
-    HEAP_ORIGIN_HANDLE = 1, HEAP_ORIGIN_SUBSCRIPT, HEAP_ORIGIN_RELEASE, HEAP_ORIGIN_BOUND
 };
 
 export typedef struct {
