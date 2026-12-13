@@ -139,6 +139,13 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --emit=ir -O1 "$tmp/dead_parameters.ir" -o "$tmp/dead_parameters_again.ir"
     cmp "$tmp/dead_parameters.ir" "$tmp/dead_parameters_again.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/duplicate_hoists.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/duplicate_hoists.ir"
+    test "$(grep -Fc ' = mul.wrap.i64 %a, %b' "$tmp/duplicate_hoists.ir")" -eq 1
+    grep -Fxq '  %biased = add.wrap.i64 %left_product, 3' "$tmp/duplicate_hoists.ir"
+    "$ccx" --emit=ir -O1 "$tmp/duplicate_hoists.ir" -o "$tmp/duplicate_hoists_again.ir"
+    cmp "$tmp/duplicate_hoists.ir" "$tmp/duplicate_hoists_again.ir"
+
     sed "s/^target .*/target $target/" tests/ir/loop_invariants.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/invariants.ir"
     sed -n '/^func @reduce(/,/^}/p' "$tmp/invariants.ir" > "$tmp/reduce.ir"
@@ -218,7 +225,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
                    tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/loop_parameters.ir \
                    tests/ir/loop_parameter_merges.ir tests/ir/trivial_parameters.ir tests/ir/dead_parameters.ir \
                    tests/ir/address_recurrence.ir tests/ir/biased_address_recurrence.ir \
-                   tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir; do
+                   tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir \
+                   tests/ir/duplicate_hoists.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"

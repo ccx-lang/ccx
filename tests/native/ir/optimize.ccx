@@ -610,7 +610,10 @@ void counts_wrapping_descending_and_inverted_inductions(void)
     assert(!count(f, types::CBR) && count(f, types::CALL) == 32);
     assert(count(function("nine"), types::CBR) == 1);
     assert(count(function("too_large"), types::CBR) == 1);
-    assert(count(function("stationary"), types::CBR) == 1);
+    f = function("stationary");
+    assert(count(f, types::CALL) == 1 && !count(f, types::RET));
+    exit_to(f, "head", 0, "body");
+    exit_to(f, "body", 0, "head");
     assert(count(function("cross_sub"), types::CBR) == 1);
 }
 
@@ -2491,6 +2494,12 @@ void hoists_invariants_into_a_new_preheader_in_dependency_order(void)
     run_passes();
     assert(position(f, "product", "ccx.preheader.1") == product);
     assert(position(f, "address", "ccx.preheader.1") == address);
+    optimize(abi::host_read("tests/ir/duplicate_hoists.ir"));
+    f = function("duplicates");
+    assert(!defined(f, "right_product"));
+    assert(position(f, "left_product", "entry") < position(f, "biased", "entry"));
+    named(&defining(f, "biased")->args[0], "left_product");
+    assert(count(f, types::STORE) == 2 && count(f, types::LOAD) == 1);
 }
 
 #test

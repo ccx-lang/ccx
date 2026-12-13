@@ -312,7 +312,8 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     access->size = 4;
     access->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
     assert(!hoist_heap_view(f, &state, &graph, &loops));
-    assert(optimize_loops(f, &state));
+    int changed = 0;
+    assert(optimize_loops(f, &state, &changed));
     abi::ir_graph(&graph, f, 0);
     assert(graph.may_loop);
     loops = (LoopOrder){0};
@@ -614,7 +615,8 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     assert(!abi::strcmp(f->def[f->block[exit].param_base + 1].name, "total"));
     assert(f->def[f->block[exit].param_base + 1].order == -1);
     assert(!abi::strcmp(f->def[f->block[exit].param_base + 2].name, "i"));
-    assert(optimize_loops(f, &state));
+    int changed = 0;
+    assert(optimize_loops(f, &state, &changed));
     abi::ir_graph(&graph, f, 0);
     assert(graph.may_loop);
     loops = (LoopOrder){0};
@@ -750,4 +752,63 @@ void limits_scalar_promotion_to_reachable_blocks_and_registered_slots(void)
     rename_block(promotion, &function, &state, 0, &value, &alias, &replaced);
     assert(value.definition == 3);
     abi::host_resize(promotion, 0);
+}
+
+#test
+#mutate[shares_address_step, arithmetic, comparison, return]
+void shares_only_equal_wrapped_address_steps_on_paired_edges(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "address_steps.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @steps(%flag: i32) -> void {\nentry:\n  br head(0)\n"
+        "head(%index: i64):\n  %small = add.wrap.i64 %index, 1\n"
+        "  %wrapped = add.wrap.i64 %index, 2305843009213693953\n"
+        "  cbr i32 %flag, head(%small), head(%wrapped)\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 0);
+    LoopAddresses *plan = abi::host_resize(nullptr, sizeof *plan);
+    abi::memset(plan, 0, sizeof *plan);
+    for (unsigned d = 0; d < f->definitions; ++d)
+        plan->names[definition_bucket(plan->names, f, f->def[d].name)] = (types::uint16_t)(d + 1);
+    unsigned head = (unsigned)abi::ir_block(f, "head");
+    unsigned first_edge = 2 * head;
+    AddressRecurrence recurrence = {0};
+    recurrence.parameter = f->block[head].param_base;
+    recurrence.scale = 8;
+    assert(!shares_address_step(plan, f, &graph, &recurrence, first_edge));
+    assert(shares_address_step(plan, f, &graph, &recurrence, first_edge + 1));
+    graph.target[first_edge] = 1;
+    assert(!shares_address_step(plan, f, &graph, &recurrence, first_edge + 1));
+    abi::host_resize(plan, 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[initial_address_index, arithmetic, comparison, return, unary]
+void folds_only_known_initial_address_biases(void)
+{
+    AddressRecurrence recurrence = {0};
+    types::Value initial = {0}, bias = {0}, result;
+    initial.data.integer = 17;
+    assert(!initial_address_index(&recurrence, &initial, &result) && value_is(&result, 17));
+
+    recurrence.bias = &bias;
+    initial.data.integer = 0;
+    bias.data.integer = -3;
+    assert(!initial_address_index(&recurrence, &initial, &result) && value_is(&result, -3));
+    initial.data.integer = 9223372036854775807LL;
+    bias.data.integer = 1;
+    assert(!initial_address_index(&recurrence, &initial, &result) &&
+           value_is(&result, -9223372036854775807LL - 1));
+
+    abi::strcpy(initial.name, "start");
+    assert(initial_address_index(&recurrence, &initial, &result) && !abi::strcmp(result.name, "start"));
+    initial.name[0] = 0;
+    initial.data.integer = 17;
+    abi::strcpy(bias.name, "bias");
+    assert(initial_address_index(&recurrence, &initial, &result) && value_is(&result, 17));
 }
