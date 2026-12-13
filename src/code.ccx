@@ -988,21 +988,6 @@ impl Emitter {
             self->emit("add.wrap.i64.imm", loc, destination, source);
     }
 
-    void transfer_preserved(source::Location loc, int restore)
-    {
-        unsigned slot = self->preserved_slot;
-        types::uint64_t registers = self->preserved;
-        for (unsigned reg = 0; registers; ++reg, registers >>= 1) {
-            if (!(registers & 1))
-                continue;
-            if (restore)
-                self->stack_load(loc, reg, slot);
-            else
-                self->stack_store(loc, reg, slot, 0);
-            slot += 8;
-        }
-    }
-
     void read_location(source::Location loc, unsigned id, unsigned reg)
     {
         if (self->locations && self->locations[id].reg)
@@ -1128,6 +1113,64 @@ impl Emitter {
         self->write_location(second->loc, second->result, result);
     }
 
+}
+
+static void transfer_stack_register(Emitter *emitter, source::Location loc, unsigned reg, unsigned slot, int restore)
+{
+    if (restore)
+        emitter->stack_load(loc, reg, slot);
+    else
+        emitter->stack_store(loc, reg, slot, 0);
+}
+
+static int transfer_stack_pair(Emitter *emitter, const types::Rule *rule, source::Location loc,
+                               unsigned first, unsigned second, unsigned slot, int restore)
+{
+    types::int64_t operands[types::MAX_OPERANDS] = {first, second, slot, restore};
+    if (!rule || !abi::target_fits(emitter->target, rule, operands))
+        return 0;
+    emitter->emit_rule(rule, loc, first, second, slot, restore);
+    return 1;
+}
+
+static void transfer_frame_record(Emitter *emitter, const types::Rule *pair, source::Location loc, int restore)
+{
+    const types::Target *t = emitter->target;
+    if (!emitter->save_link)
+        return;
+    int has_frame = t->frame_register < 64;
+    if (has_frame && transfer_stack_pair(emitter, pair, loc, t->frame_register, t->link,
+                                         emitter->frame_slots.record, restore))
+        return;
+    transfer_stack_register(emitter, loc, t->link, emitter->frame_slots.link, restore);
+    if (has_frame)
+        transfer_stack_register(emitter, loc, t->frame_register, emitter->frame_slots.record, restore);
+}
+
+static void transfer_preserved(Emitter *emitter, const types::Rule *pair, source::Location loc, int restore)
+{
+    unsigned slot = emitter->preserved_slot;
+    types::uint64_t registers = emitter->preserved;
+    for (unsigned reg = 0; registers; ++reg, registers >>= 1) {
+        if (!(registers & 1))
+            continue;
+        types::uint64_t remaining = registers >> 1;
+        if (pair && remaining) {
+            unsigned second = reg + 1;
+            while (!(remaining & 1)) {
+                remaining >>= 1;
+                ++second;
+            }
+            if (transfer_stack_pair(emitter, pair, loc, reg, second, slot, restore)) {
+                slot += 16;
+                reg = second;
+                registers = remaining;
+                continue;
+            }
+        }
+        transfer_stack_register(emitter, loc, reg, slot, restore);
+        slot += 8;
+    }
 }
 
 static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate)
@@ -1977,6 +2020,8 @@ impl Emitter {
     int generate(const types::Module *m, ConditionalJump *jumps, CallLayouts *layouts)
     {
         const types::Target *t = self->target;
+        unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
+        const types::Rule *pair = pair_index ? &t->rules[pair_index - 1] : nullptr;
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
@@ -2062,13 +2107,9 @@ impl Emitter {
             f->frame_size = self->frame;
             f->stack_adjust_end = (unsigned)(self->code->size - f->offset);
         }
-        if (self->save_link) {
-            self->stack_store(f->loc, t->link, self->frame_slots.link, 0);
-            if (t->frame_register < 64) {
-                self->stack_store(f->loc, t->frame_register, self->frame_slots.record, 0);
-                self->stack_address(f->loc, t->frame_register, self->frame_slots.record);
-            }
-        }
+        transfer_frame_record(self, pair, f->loc, 0);
+        if (self->save_link && t->frame_register < 64)
+            self->stack_address(f->loc, t->frame_register, self->frame_slots.record);
         if (t->save_scratch) {
             self->stack_store(f->loc, t->scratch[2], self->frame_slots.scratch, 0);
             if (t->format == types::OBJECT_COFF) {
@@ -2076,7 +2117,7 @@ impl Emitter {
                 f->scratch_offset = self->frame_slots.scratch;
             }
         }
-        self->transfer_preserved(f->loc, 0);
+        transfer_preserved(self, pair, f->loc, 0);
         self->incoming_parameters();
         /* Backedges to the first block must skip the constant initialization. */
         for (i = 0; i < self->constants.count; ++i) {
@@ -2115,14 +2156,10 @@ impl Emitter {
                     break;
                 case types::RET:
                     self->return_value(op);
-                    self->transfer_preserved(op->loc, 1);
+                    transfer_preserved(self, pair, op->loc, 1);
                     if (t->save_scratch)
                         self->stack_load(op->loc, t->scratch[2], self->frame_slots.scratch);
-                    if (self->save_link) {
-                        self->stack_load(op->loc, t->link, self->frame_slots.link);
-                        if (t->frame_register < 64)
-                            self->stack_load(op->loc, t->frame_register, self->frame_slots.record);
-                    }
+                    transfer_frame_record(self, pair, op->loc, 1);
                     if (self->frame)
                         self->adjust_stack(op->loc, self->frame, m->optimization);
                     self->emit("return", op->loc, 0, 0);

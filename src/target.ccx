@@ -355,6 +355,17 @@ static void parse_stack_adjustment(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_stack_pair(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    unsigned first = parse_optimization_rules(t, p);
+    types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 504, 1};
+    const types::Rule *rule = abi::target_rule(t, "stack.pair");
+    if (t->rule_count != first + 1 || !single_word_rule(t, rule, first, 15, upper))
+        abi::fail(loc, "invalid stack register pair rule", t->name);
+    t->optimization.stack_pair = (types::uint16_t)(rule - t->rules + 1);
+}
+
 static int aarch64_darwin_optimizations(const types::Target *t)
 {
     return t->format == types::OBJECT_MACHO && t->machine == 0x0100000c &&
@@ -419,6 +430,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
         abi::expect(p, ";");
     if (abi::take(p, "opt.logical.shift"))
         parse_shifted_logical(t, p);
+    if (abi::take(p, "opt.stack.pair"))
+        parse_stack_pair(t, p);
     if (abi::take(p, "opt.stack.adjust"))
         parse_stack_adjustment(t, p);
     t->optimization.edge_coalescing = (unsigned)abi::take(p, "opt.edge.coalescing");

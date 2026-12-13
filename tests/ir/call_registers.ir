@@ -4,6 +4,13 @@ target aarch64-macos-lp64
 extern @clobber(%left: i64, %right: i64) -> i64;
 extern @clobber_stack(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %ninth: i64) -> i64;
 extern @clobber_pair(%left: i64, %right: i64) -> byval(16, 8);
+extern @read_large_frame(%input: byval(512, 8)) -> i64;
+
+func @register_frame_far(%input: ptr) -> i64 {
+entry:
+  %value = call i64 @read_large_frame(%input)
+  ret %value
+}
 
 func @register_pair_call(%out: ptr, %keep: i64) -> i64 {
 entry:

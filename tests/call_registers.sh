@@ -20,6 +20,14 @@ _clobber_stack:
 _clobber_pair:
     b _clobber
 
+.globl _read_large_frame
+.p2align 2
+_read_large_frame:
+    ldr x1, [x0, #504]
+    str xzr, [x0, #504]
+    add x0, x1, #1
+    ret
+
 .globl _clobber
 .p2align 2
 _clobber:
@@ -64,12 +72,12 @@ Ldone:
 .globl _probe_register_pressure
 .p2align 2
 _probe_register_pressure:
-    stp x20, x30, [sp, #-16]!
-    mov x20, #113
+    stp x21, x30, [sp, #-16]!
+    mov x21, #113
     bl _register_pressure
-    cmp x20, #113
+    cmp x21, #113
     csel x0, x0, xzr, eq
-    ldp x20, x30, [sp], #16
+    ldp x21, x30, [sp], #16
     ret
 
 SOURCE
@@ -82,6 +90,7 @@ struct Pair { U64 first, second; };
 struct Large { U64 first, second, third; };
 extern U64 register_pair_call(struct Pair *out, U64 keep);
 extern void register_large_call(struct Large *out, struct Large (*make)(U64, U64), U64 input);
+extern U64 register_frame_far(const U64 *input);
 extern U64 clobber(U64 a, U64 b);
 extern U64 probe(U64 keep, U64 (*indirect)(U64, U64));
 extern U64 register_stack_call(U64 keep);
@@ -110,6 +119,9 @@ int main(void)
     struct Large large = {0, 0, 0};
     register_large_call(&large, make_large, keep);
     assert(large.first == keep + 5 && large.second == 53 && large.third == ((keep + 5) ^ 53));
+    U64 frame_input[64] = {0};
+    frame_input[63] = keep;
+    assert(register_frame_far(frame_input) == keep + 1 && frame_input[63] == keep);
     assert(probe(keep, clobber) == keep + ((keep + 17) ^ (keep + 86)));
     assert(register_stack_call(keep) == keep + keep + 83);
     assert(register_disjoint_call(keep, 0) == keep);
@@ -159,6 +171,15 @@ done
 function_body register_outgoing_call > "$tmp/part.s"
 grep -q 'str.*x19, \[sp' "$tmp/part.s"
 grep -q 'ldr.*x19, \[sp' "$tmp/part.s"
+grep -Eq '[[:space:]]stp[[:space:]]+x29, x30, \[sp' "$tmp/part.s"
+grep -Eq '[[:space:]]ldp[[:space:]]+x29, x30, \[sp' "$tmp/part.s"
+
+# A 512-byte outgoing copy places the frame record beyond the paired offset range.
+function_body register_frame_far > "$tmp/part.s"
+for reg in x29 x30; do
+    grep -Eq "[[:space:]]str[[:space:]]+$reg, \[sp" "$tmp/part.s"
+    grep -Eq "[[:space:]]ldr[[:space:]]+$reg, \[sp" "$tmp/part.s"
+done
 
 # The small result is copied through its destination after the call.
 function_body register_pair_call > "$tmp/part.s"
@@ -188,19 +209,19 @@ sed 's/abi\.call\.preserved .*/abi.call.preserved 19;/' "targets/$target.target"
 ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/abi.s" "$tmp/reduced.o" -o "$tmp/reduced"
 "$tmp/reduced"
 
-# Leave one caller-saved register and two preserved ones. The first
-# preserved register spans the call, and the second can hold the addend.
+# Leave one caller-saved register and two non-consecutive preserved ones.
+# The first spans the call, and the second can hold the addend.
 sed -e 's/abi\.leaf\.registers .*/abi.leaf.registers 12;/' \
-    -e 's/abi\.call\.preserved .*/abi.call.preserved 19 20;/' \
+    -e 's/abi\.call\.preserved .*/abi.call.preserved 19 21;/' \
     "targets/$target.target" > "$tmp/pressure.target"
 "$ccx" --target-file="$tmp/pressure.target" --emit=obj -O1 "$fixture" -o "$tmp/pressure.o"
 ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/abi.s" "$tmp/pressure.o" -o "$tmp/pressure"
 "$tmp/pressure"
 otool -tvV "$tmp/pressure.o" > "$tmp/pressure.s"
 function_body register_pressure "$tmp/pressure.s" > "$tmp/part.s"
-grep -Eq '[[:space:]]add[[:space:]]+x20, x12, #0x4' "$tmp/part.s"
-grep -Eq '[[:space:]]str[[:space:]]+x20, \[sp' "$tmp/part.s"
-grep -Eq '[[:space:]]ldr[[:space:]]+x20, \[sp' "$tmp/part.s"
+grep -Eq '[[:space:]]add[[:space:]]+x21, x12, #0x4' "$tmp/part.s"
+grep -Eq '[[:space:]]stp[[:space:]]+x19, x21, \[sp' "$tmp/part.s"
+grep -Eq '[[:space:]]ldp[[:space:]]+x19, x21, \[sp' "$tmp/part.s"
 
 sed 's/abi\.call\.preserved .*/abi.call.preserved 18;/' "targets/$target.target" > "$tmp/overlap.target"
 if "$ccx" --target-file="$tmp/overlap.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2> "$tmp/error"; then
@@ -283,3 +304,23 @@ for opt in O0 O1; do
     "$ccx" build "$tmp/layout.build" "-$opt" -o "$tmp/layout"
     "$tmp/layout"
 done
+
+# Enable paired transfers by themselves, including for callers using stack slots.
+sed '/^abi\.leaf\.registers /,$d' "targets/$target.target" > "$tmp/plain.target"
+sed -n '/^opt\.stack\.pair /,/^}$/p' "targets/$target.target" > "$tmp/pair.rules"
+cat "$tmp/plain.target" "$tmp/pair.rules" > "$tmp/pair.target"
+for config in plain pair; do
+    "$ccx" build "$tmp/layout.build" --target-file="$tmp/$config.target" -O0 -o "$tmp/$config-O0"
+    "$ccx" build "$tmp/layout.build" --target-file="$tmp/$config.target" -O1 \
+        --cache-dir="$tmp/pair-cache" --stats="$tmp/$config.stats" -o "$tmp/$config-O1"
+    grep -Fxq 'reused 0' "$tmp/$config.stats"
+    "$tmp/$config-O1"
+done
+cmp "$tmp/plain-O0" "$tmp/pair-O0"
+if cmp -s "$tmp/plain-O1" "$tmp/pair-O1"; then exit 1; fi
+
+sed 's/15 7 2 3;/15 6 2 3;/; s/s 10 3, u 1 0/s 9 3, u 1 0/' "$tmp/pair.target" > "$tmp/bad-pair.target"
+if "$ccx" --target-file="$tmp/bad-pair.target" --emit=obj -O1 "$fixture" -o "$tmp/invalid.o" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -q 'invalid stack register pair rule' "$tmp/error"

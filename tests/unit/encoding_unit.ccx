@@ -293,7 +293,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         const char *path, *base;
         unsigned machine, instructions, rules;
     } targets[] = {
-        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 26, 47},
+        {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 27, 48},
         {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2, 2}
     };
     const unsigned char stub[] = {0x30, 0x1a, 0x09, 0xb0, 0x10, 0x0e, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6};
@@ -331,6 +331,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             target->optimization.loop_constants != (unsigned)(i == 0) ||
             (target->optimization.shifted_logical[0] != 0) != (i == 0) ||
             (target->optimization.stack_adjust[types::STACK_SUBTRACT] != 0) != (i == 0) ||
+            (target->optimization.stack_pair != 0) != (i == 0) ||
             target->optimization.edge_coalescing ||
             zero_digest(target->optimization.digest) != (i != 0))
             return "ARM64 Mach-O optional code generation rules";
@@ -374,6 +375,16 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             abi::target_encode(target, sum, vector_args, here, code->bytes);
             if (abi::memcmp(code->bytes, chunk, sizeof chunk) || !untouched(code->bytes, 12, 16, 0xa5))
                 return "ARM64 vector sum chunk encoding";
+            const types::Rule *pair = &target->rules[target->optimization.stack_pair - 1];
+            types::int64_t pair_args[types::MAX_OPERANDS] = {19, 21, 504, 0};
+            if (abi::target_word(target, pair, pair_args, here) != 0xa91fd7f3U)
+                return "ARM64 register pair store at maximum offset";
+            pair_args[3] = 1;
+            if (abi::target_word(target, pair, pair_args, here) != 0xa95fd7f3U)
+                return "ARM64 register pair load at maximum offset";
+            pair_args[2] = 512;
+            if (abi::target_fits(target, pair, pair_args))
+                return "ARM64 register pair rejects offset beyond maximum";
             static const unsigned stack_words[types::STACK_ADJUST_RULES] = {0xd13fffffU, 0x917fffffU, 0xd17fffffU};
             for (unsigned adjustment = 0; adjustment < types::STACK_ADJUST_RULES; ++adjustment) {
                 unsigned index = target->optimization.stack_adjust[adjustment];
