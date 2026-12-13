@@ -562,3 +562,11 @@ collatz 保留 1/7 对样本，进程 CPU 中位数为 1543.88 → 1610.47 ms，
 用 `ea9bb51` 的 Git 归档作为两版编译器的固定输入，运行 `ccx build bootstrap-macos.ccx -O1 --target-file=targets/aarch64-macos-lp64.target` 冷构建。7 对样本均通过 CPU 空闲率和内存压力筛选。进程 CPU 时间中位数为 2072.28 → 1482.75 ms，同对降幅中位数为 27.82%，范围为 27.29% 至 29.02%。墙钟时间中位数为 2080.99 → 1494.66 ms。产物 `__TEXT,__text` 从 1,553,360 减至 1,173,236 字节，下降 24.47%。各次构建均与该侧参考产物逐字节一致，参考摘要分别为 `5f5c447f74df4c075229ff4675882c537a9b6d6dbc57553c26155e55a154624f` 和 `cb1528ccf4e5ddf974bde59a0982726031a2de0dc4b22f175d493f74038a6931`。[配对工具](tools/benchmark_pair.py)
 
 候选源码本机三代自举通过，Stage 2 和 Stage 3 的 SHA-256 均为 `db21de098cb7a4421f4b265607c29228882b74902544b7ad4367ed64579f1409`。宿主及原生回归通过，驱动的 131 个变异全部检出。
+
+### ARM64 栈指针立即数调整
+
+`1e8fff9` 通过 `opt.stack.adjust` 为 Darwin ARM64 的 `-O1` 使用立即数调整 SP。执行夹具检查零帧、16 字节、4080 字节、4096 字节和 4112 字节帧。最大编码值和越界在宿主编码单测覆盖。无该声明时生成原有机器码。独立冷编译的 `-O0` 对象逐字节一致，`-O1` 区分缓存，目标对象可与基本配置互链。[栈帧调整回归](tests/stack_adjust.sh) · [编码单测](tests/unit/encoding_unit.ccx)
+
+使用同一候选 Stage 3 和 `adbd325` 的 Git 归档，仅切换目标包的栈调整声明。生成编译器的 `__TEXT,__text` 从 1,173,228 减至 1,168,904 字节。以同一参数执行带 `volatile` 局部变量的 `frame(41)`，指令数为 11 → 10，LLVM 20.1.8 的 `apple-m1` 模型为 13 → 11 周期。冷构建计时开始前机器空闲率连续低于 30%，该轮只记录机器码证据。[周期工具](tools/benchmark_cycles.py)
+
+固定种子 `db21de098cb7a4421f4b265607c29228882b74902544b7ad4367ed64579f1409` 用 `adbd325` 的 `aarch64-macos-lp64.target` 及同提交的共享规则和导入文件构建候选源码。命令为 `SEED build bootstrap-macos.ccx -O1 --target-file=OLD/targets/aarch64-macos-lp64.target -o TRANSITION`。过渡种子摘要为 `48ea801af767e071a2383cde686167e9a18fb9c4284af93bf8583c164be99049`。旧、新 Darwin 目标描述摘要分别为 `31c5f0496a717b8df09fd03213bfe34ee1fb08a38e82adfac8cf2c71a59c7d6b` 和 `da976e78a1c6aa488ec3645b37b4d6a7915ac27e7f574df2c410de6c5fffd017`。用过渡种子和新目标包三代自举通过，Stage 2 和 Stage 3 摘要均为 `ca11edbfff5fb26b4522eb7f99357581ea08db33e52817149d6ab81fb3fe4b5a`。本机宿主与原生回归通过，驱动的 131 个变异全部检出。
