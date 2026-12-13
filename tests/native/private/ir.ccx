@@ -146,7 +146,7 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
 }
 
 #test
-#mutate[dominance, arithmetic, comparison, bitwise, unary]
+#mutate[ir_graph, arithmetic, comparison, bitwise, return, unary]
 void intersects_only_reachable_predecessors(void)
 {
     types::Module *m = abi::host_resize(nullptr, sizeof *m);
@@ -165,19 +165,112 @@ void intersects_only_reachable_predecessors(void)
     assert(!left->block && abi::ir_edge_block(f, left) == 3);
     abi::ir_validate(m);
     assert(left->block == 4);
-    BlockSet sets[8];
-    dominance(f, sets);
-    assert(sets[0].word[0] == 1 && sets[1].word[0] == 3 && sets[2].word[0] == 7);
-    assert(sets[3].word[0] == 15 && sets[4].word[0] == 23 && sets[5].word[0] == ~0ULL);
-    assert(sets[6].word[0] == 71 && sets[7].word[0] == 199);
+    types::IRGraph graph;
+    types::IRDominance dom;
+    ir_graph(&graph, f, 1);
+    ir_analyze_dominance(&dom, &graph);
+    const unsigned expected[] = {1, 1, 2, 3, 3, 0, 3, 7};
+    for (unsigned b = 0; b < graph.blocks; ++b)
+        assert(dom.parent[b] == expected[b]);
+    assert(ir_dominates(&dom, 2, 6) && !ir_dominates(&dom, 3, 6));
+    assert(!dom.first[5] && !ir_dominates(&dom, 0, 5) && !ir_dominates(&dom, 5, 7));
 
     /* Reordering blocks can leave a copied edge's old index in range. */
     types::Block previous = f->block[3];
     f->block[3] = f->block[4];
     f->block[4] = previous;
     assert(abi::ir_edge_block(f, left) == 4);
+    ir_graph(&graph, f, 0);
+    assert(graph.target[2 * 2] == 5);
     abi::ir_validate(m);
     assert(left->block == 5);
+    abi::ir_free_module(m);
+    abi::host_resize(m, 0);
+}
+
+/* The oracle compares entry reachability before and after removing a node. */
+static unsigned reachable_without(const types::IRGraph *g, unsigned omit)
+{
+    unsigned seen = omit == 0 ? 0 : 1, previous;
+    do {
+        previous = seen;
+        for (unsigned b = 0; b < g->blocks; ++b) {
+            if (!(seen & (1U << b)))
+                continue;
+            for (unsigned e = 0; e < 2; ++e) {
+                unsigned dest = g->target[2 * b + e];
+                if (dest && dest - 1 != omit)
+                    seen |= 1U << (dest - 1);
+            }
+        }
+    } while (seen != previous);
+    return seen;
+}
+
+#test
+#mutate[postorder, arithmetic, comparison, bitwise, return, unary]
+#mutate[common_dominator, arithmetic, comparison, bitwise, return, unary]
+#mutate[immediate_dominators, arithmetic, comparison, bitwise, return, unary]
+#mutate[dominance_intervals, arithmetic, comparison, bitwise, return, unary]
+#mutate[ir_dominates, arithmetic, comparison, bitwise, return, unary]
+void matches_vertex_removal_on_all_three_block_graphs(void)
+{
+    static const unsigned children[][2] = {
+        {0, 0}, {1, 0}, {2, 0}, {3, 0},
+        {1, 1}, {1, 2}, {1, 3}, {2, 1}, {2, 2}, {2, 3}, {3, 1}, {3, 2}, {3, 3}
+    };
+    const unsigned choices = sizeof children / sizeof children[0];
+    types::IRDominance dom;
+    abi::memset(&dom, 255, sizeof dom);
+    for (unsigned shape = 0; shape < choices * choices * choices; ++shape) {
+        types::IRGraph graph = {0};
+        graph.blocks = 3;
+        unsigned current = shape;
+        for (unsigned b = 0; b < graph.blocks; ++b) {
+            const unsigned *out = children[current % choices];
+            current /= choices;
+            for (unsigned e = 0; e < 2 && out[e]; ++e) {
+                unsigned slot = 2 * b + e, dest = out[e] - 1;
+                graph.target[slot] = (types::uint16_t)out[e];
+                graph.next[slot] = graph.incoming[dest];
+                graph.incoming[dest] = (types::uint16_t)(slot + 1);
+            }
+        }
+        ir_analyze_dominance(&dom, &graph);
+        unsigned full = reachable_without(&graph, graph.blocks);
+        assert(dom.parent[0] == 1 && dom.first[0] == 1);
+        for (unsigned a = 0; a < graph.blocks; ++a) {
+            unsigned dominated = full & ~reachable_without(&graph, a);
+            assert(!!dom.first[a] == !!(full & (1U << a)));
+            assert(!!dom.parent[a] == !!dom.first[a] && !!dom.end[a] == !!dom.first[a]);
+            for (unsigned b = 0; b < graph.blocks; ++b) {
+                int expected = (dominated >> b) & 1U;
+                assert(ir_dominates(&dom, a, b) == expected);
+                if (expected && a != b)
+                    assert(ir_dominates(&dom, a, dom.parent[b] - 1));
+            }
+        }
+    }
+}
+
+#test
+#mutate[immediate_dominators, arithmetic, comparison, bitwise, return, unary]
+void revisits_dominators_after_a_later_cyclic_predecessor(void)
+{
+    types::Module *m = abi::host_resize(nullptr, sizeof *m);
+    abi::memset(m, 0, sizeof *m);
+    types::Parser parser;
+    abi::parser_init(&parser, "two-entries.ir",
+        "ir 1\ntarget riscv64-linux-lp64\nfunc @cycle(%flag: i32) -> void {\nentry:\n"
+        "  cbr i32 %flag, left, right\nleft:\n  br inner\ninner:\n  br right\nright:\n  br inner\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::IRGraph graph;
+    types::IRDominance dom;
+    ir_graph(&graph, &m->functions[0], 1);
+    ir_analyze_dominance(&dom, &graph);
+    assert(dom.parent[1] == 1 && dom.parent[2] == 1 && dom.parent[3] == 1);
+    assert(!ir_dominates(&dom, 1, 2) && !ir_dominates(&dom, 3, 2));
     abi::ir_free_module(m);
     abi::host_resize(m, 0);
 }

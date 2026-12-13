@@ -1018,6 +1018,40 @@ void rejects_missing_type_separator(void) { check_body("  %v = add_wrap_i32 1, 2
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_unsupported_integer_type(void) { check_body("  %v = add.wrap.i16 1, 2\n  ret %v\n", ""); }
 
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void accepts_cross_block_use_in_unreachable_code(void)
+{
+    check_module("func @unreachable_use() -> i32 {\nentry:\n  ret 0\n"
+                 "dead:\n  ret %late\nother:\n  %late = add.wrap.i32 40, 2\n  ret %late\n}\n");
+}
+
+#test[exit=1, stderr="test.ir:7:23: SSA definition does not dominate use: late"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_same_block_forward_use_in_unreachable_code(void)
+{
+    check_module("func @unreachable_use() -> i32 {\nentry:\n  ret 0\n"
+                 "dead:\n  %use = add.wrap.i32 %late, 0\n  %late = add.wrap.i32 40, 2\n  ret %use\n}\n");
+}
+
+static void move_definition_outside_function(types::Module *ir, const types::Target *machine, void *context)
+{
+    (void)machine;
+    (void)context;
+    types::Function *f = &ir->functions[0];
+    f->def[0].block = (int)f->blocks;
+}
+
+#test[exit=1, stderr="test.ir:8:7: invalid IR after move definition: SSA definition does not dominate use: value"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_reachable_use_of_definition_moved_outside_blocks(void)
+{
+    const types::IRPass pass = {"move definition", move_definition_outside_function, nullptr};
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @moved_definition() -> i32 {\nentry:\n"
+          "  %value = add.wrap.i32 40, 2\n  br use\nuse:\n  ret %value\n}\n");
+    abi::ir_process(&module, &target, &pass, 1);
+}
+
 /* Validation of values, types and control flow. */
 #test
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]

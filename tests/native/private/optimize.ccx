@@ -3,6 +3,7 @@ module ccx.optimize;
 static types::Module inline_module;
 
 #test
+#mutate[analyze_dominance, arithmetic, comparison, bitwise, return, unary]
 #mutate[rebuild_analysis, arithmetic, comparison, bitwise, return, unary]
 #mutate[preserve_analyses, arithmetic, comparison, bitwise, return, unary]
 #mutate[clean_control_flow, arithmetic, comparison, bitwise, return, unary]
@@ -25,9 +26,10 @@ void reuses_control_flow_until_fold_or_compaction(void)
     state.pointer_width = 8;
     ControlFlowAnalysis *analysis = &state.flow;
     assert(analyze_reachability(analysis, f)->count == 4);
-    const LoopGraph *graph = analyze_loop_graph(analysis, f);
+    const types::IRGraph *graph = analyze_loop_graph(analysis, f);
     assert(graph->target[2] == 3 && graph->target[3] == 4 && graph->may_loop);
     assert(analyze_loop_order(analysis, graph)->header[1]);
+    assert(abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
 
     preserve_analyses(analysis, promote_locals(f, &state));
     preserve_analyses(analysis, propagate_values(f, &state));
@@ -45,6 +47,8 @@ void reuses_control_flow_until_fold_or_compaction(void)
     graph = analyze_loop_graph(analysis, f);
     assert(graph->target[2] == 3 && graph->target[3] == 4);
     assert(analysis->counts[ANALYSIS_LOOP_GRAPH].hits == 2);
+    assert(abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
+    assert(analysis->counts[ANALYSIS_DOMINANCE].hits == 1);
     abi::memset(state.removed, 0, sizeof state.removed);
 
     types::Operation *test = &f->op[f->block[1].end - 1];
@@ -56,10 +60,14 @@ void reuses_control_flow_until_fold_or_compaction(void)
     graph = analyze_loop_graph(analysis, f);
     assert(graph->target[2] == 4 && !graph->target[3]);
     assert(!analyze_loop_order(analysis, graph)->header[1]);
+    assert(!abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
 
     preserve_analyses(analysis, eliminate_dead_code(f, &state));
     assert(f->blocks == 3 && analyze_reachability(analysis, f)->seen[2]);
-    assert(analyze_loop_graph(analysis, f)->target[2] == 3);
+    graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 3);
+    assert(abi::ir_dominates(analyze_dominance(analysis, graph), 1, 2));
+    assert(analysis->counts[ANALYSIS_DOMINANCE].rebuilds == 3);
     assert(analysis->counts[ANALYSIS_REACHABILITY].rebuilds == 3);
     assert(analysis->counts[ANALYSIS_LOOP_GRAPH].rebuilds == 3);
     assert(analysis->counts[ANALYSIS_LOOP_ORDER].rebuilds == 2);
@@ -84,7 +92,7 @@ void refreshes_incoming_edges_when_only_a_duplicate_branch_folds(void)
     abi::ir_validate(m);
     types::Function *f = &m->functions[1];
     PassState state = {0};
-    const LoopGraph *graph = analyze_loop_graph(&state.flow, f);
+    const types::IRGraph *graph = analyze_loop_graph(&state.flow, f);
     assert(graph->incoming[1] == 2 && graph->next[1] == 1);
     preserve_analyses(&state.flow, simplify_control_flow(f, &state));
     graph = analyze_loop_graph(&state.flow, f);
@@ -178,12 +186,13 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
                      "  cbr i32 %more, head(%next), exit\nexit:\n  ret\n}\n");
     abi::ir_parse(m, &parser);
     types::Function *f = &m->functions[abi::ir_function(m, "test")];
-    LoopGraph graph;
+    types::IRGraph graph;
     LoopOrder loops = {0};
     PassState state = {0};
     state.module = m;
     state.heap_views = 1;
-    assert(loop_graph(&graph, f));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
     loop_order(&graph, &loops);
     assert(!hoist_heap_view(f, &state, &graph, &loops));
     f->op[f->def[abi::ir_value(f, "h")].order].heap_origin = types::HEAP_ORIGIN_HANDLE;
@@ -191,7 +200,9 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     access->size = 4;
     access->heap_origin = types::HEAP_ORIGIN_SUBSCRIPT;
     assert(!hoist_heap_view(f, &state, &graph, &loops));
-    assert(optimize_loops(f, &state) && loop_graph(&graph, f));
+    assert(optimize_loops(f, &state));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
     loops = (LoopOrder){0};
     loop_order(&graph, &loops);
     state.heap_views = 0;
@@ -409,9 +420,10 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
     types::Function *f = &m->functions[0];
-    LoopGraph graph;
+    types::IRGraph graph;
     LoopOrder loops = {0};
-    assert(loop_graph(&graph, f));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
     loop_order(&graph, &loops);
     unsigned prepare = (unsigned)abi::ir_block(f, "prepare");
     unsigned head = (unsigned)abi::ir_block(f, "head");
@@ -468,7 +480,8 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     check_branch->edges[0] = check_branch->edges[1];
     check_branch->edges[1] = saved;
     abi::strcpy(check_branch->args[0].name, "inside");
-    assert(loop_graph(&graph, f));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
 
     PassState state = {0};
     assert(version_bound_loop(f, &state, &graph, &loops));
@@ -488,7 +501,9 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     assert(!abi::strcmp(f->def[f->block[exit].param_base + 1].name, "total"));
     assert(f->def[f->block[exit].param_base + 1].order == -1);
     assert(!abi::strcmp(f->def[f->block[exit].param_base + 2].name, "i"));
-    assert(optimize_loops(f, &state) && loop_graph(&graph, f));
+    assert(optimize_loops(f, &state));
+    abi::ir_graph(&graph, f, 0);
+    assert(graph.may_loop);
     loops = (LoopOrder){0};
     loop_order(&graph, &loops);
     assert(!version_bound_loop(f, &state, &graph, &loops));
@@ -533,9 +548,10 @@ void rejects_unsafe_or_full_checked_loop_shapes(void)
     assert(m->count == 5);
     for (unsigned i = 0; i < m->count; ++i) {
         const types::Function *f = &m->functions[i];
-        LoopGraph graph;
+        types::IRGraph graph;
         BoundLoop plan = {0};
-        assert(loop_graph(&graph, f));
+        abi::ir_graph(&graph, f, 0);
+        assert(graph.may_loop);
         unsigned head = (unsigned)abi::ir_block(f, "head");
         assert(!plan_bound_loop(&plan, f, &graph, head));
     }
@@ -558,8 +574,9 @@ void recognizes_existing_bound_dispatch_and_avoids_name_collisions(void)
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
     types::Function *f = &m->functions[0];
-    LoopGraph graph;
-    assert(!loop_graph(&graph, f));
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 0);
+    assert(!graph.may_loop);
     BoundLoop plan = {0};
     const types::Operation *guard = &f->op[f->block[1].first];
     plan.length = &guard->args[0];

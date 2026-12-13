@@ -303,7 +303,7 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
 static void record_inliner_analysis(void *state, const char *name, unsigned hits, unsigned rebuilds)
 {
     types::uint64_t *report = state;
-    static const char *const names[] = {"reachability", "loop_graph", "loop_order"};
+    static const char *const names[] = {"reachability", "loop_graph", "loop_order", "dominance"};
     unsigned row = (unsigned)report[3]++;
     assert(row < sizeof names / sizeof names[0] && !abi::strcmp(name, names[row]));
     unsigned expected = row ? 1 : 8;
@@ -337,7 +337,7 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
         owners.functions[i] = 1;
     report[1] = abi::host_monotonic_ns();
     abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
-    assert(report[0] == 15 && report[3] == 3);
+    assert(report[0] == 15 && report[3] == 4);
     assert(report[2] <= abi::host_monotonic_ns() - report[1]);
     const types::Function *f = function("caller");
     check_tables(f);

@@ -665,7 +665,7 @@ impl BlockSet {
     }
 }
 
-static void reachable_blocks(const types::Function *f, BlockSet *result, int resolved)
+static void reachable_blocks(const types::Function *f, BlockSet *result)
 {
     int changed;
     abi::memset(result, 0, sizeof *result);
@@ -681,7 +681,7 @@ static void reachable_blocks(const types::Function *f, BlockSet *result, int res
                 continue;
             op = &f->op[block->end - 1];
             for (e = 0; e < edges(op); ++e) {
-                int dest = resolved ? (int)op->edges[e].block - 1 : ir_edge_block(f, &op->edges[e]);
+                int dest = ir_edge_block(f, &op->edges[e]);
                 if (dest >= 0 && !result->contains((unsigned)dest)) {
                     result->add((unsigned)dest);
                     changed = 1;
@@ -694,7 +694,7 @@ static void reachable_blocks(const types::Function *f, BlockSet *result, int res
 extern "C" int ir_block_reachable(const types::Function *f, unsigned index)
 {
     BlockSet result;
-    reachable_blocks(f, &result, 0);
+    reachable_blocks(f, &result);
     return result.contains(index);
 }
 
@@ -761,53 +761,151 @@ static void resolve_edges(types::Function *f, const char *pass)
     }
 }
 
-static void dominance(const types::Function *f, BlockSet *dom)
+extern "C" void ir_graph(types::IRGraph *g, const types::Function *f, int resolved)
 {
-    /* Each source owns two edge slots. Incoming links are one-based. */
-    types::uint16_t incoming[types::MAX_BLOCKS], next[2 * types::MAX_BLOCKS];
-    BlockSet reachable;
-    unsigned b, e, w;
-    int changed;
-    abi::memset(incoming, 0, f->blocks * sizeof *incoming);
-    reachable_blocks(f, &reachable, 1);
-    abi::memset(&dom[0], 0, sizeof dom[0]);
-    dom[0].add(0);
-    for (b = 0; b < f->blocks; ++b) {
-        const types::Operation *op = &f->op[f->block[b].end - 1];
-        for (e = 0; e < edges(op); ++e) {
-            unsigned dest = op->edges[e].block - 1;
+    g->blocks = f->blocks;
+    g->may_loop = 0;
+    abi::memset(g->target, 0, 2 * g->blocks * sizeof *g->target);
+    abi::memset(g->incoming, 0, g->blocks * sizeof *g->incoming);
+    for (unsigned b = 0; b < g->blocks; ++b) {
+        const types::Operation *term = &f->op[f->block[b].end - 1];
+        for (unsigned e = 0; e < edges(term); ++e) {
+            unsigned dest = resolved ? term->edges[e].block - 1 : (unsigned)ir_edge_block(f, &term->edges[e]);
             unsigned slot = 2 * b + e;
-            next[slot] = incoming[dest];
-            incoming[dest] = (types::uint16_t)(slot + 1);
+            g->target[slot] = (types::uint16_t)(dest + 1);
+            g->next[slot] = g->incoming[dest];
+            g->incoming[dest] = (types::uint16_t)(slot + 1);
+            g->may_loop |= dest <= b;
         }
-        if (b && reachable.contains(b))
-            dom[b] = reachable;
-        else if (b)
-            abi::memset(&dom[b], 255, sizeof dom[b]);
     }
+}
+
+/* Rank is the one-based postorder position. Zero marks an undiscovered block. */
+static unsigned postorder(const types::IRGraph *g, types::uint16_t *order, types::uint16_t *rank)
+{
+    types::uint16_t stack[types::MAX_BLOCKS];
+    unsigned char cursor[types::MAX_BLOCKS];
+    unsigned depth = 1, count = 0;
+    abi::memset(rank, 0, g->blocks * sizeof *rank);
+    stack[0] = cursor[0] = 0;
+    rank[0] = 1;
+    while (depth) {
+        unsigned b = stack[depth - 1];
+        if (cursor[b] == 2) {
+            order[count++] = (types::uint16_t)b;
+            rank[b] = (types::uint16_t)count;
+            --depth;
+            continue;
+        }
+        unsigned dest = g->target[2 * b + cursor[b]++];
+        if (dest && !rank[dest - 1]) {
+            rank[dest - 1] = 1;
+            cursor[dest - 1] = 0;
+            stack[depth++] = (types::uint16_t)(dest - 1);
+        }
+    }
+    return count;
+}
+
+/* Each immediate-dominator link leads to a higher postorder rank. */
+static unsigned common_dominator(const types::uint16_t *parent, const types::uint16_t *rank,
+                                 unsigned a, unsigned b)
+{
+    while (a != b) {
+        while (rank[a - 1] < rank[b - 1])
+            a = parent[a - 1];
+        while (rank[b - 1] < rank[a - 1])
+            b = parent[b - 1];
+    }
+    return a;
+}
+
+static void immediate_dominators(types::IRDominance *dom, const types::IRGraph *g,
+                                 const types::uint16_t *order, const types::uint16_t *rank, unsigned count)
+{
+    int changed;
+    abi::memset(dom->parent, 0, g->blocks * sizeof *dom->parent);
+    dom->parent[0] = 1;
     do {
         changed = 0;
-        for (b = 1; b < f->blocks; ++b) {
-            BlockSet result = reachable;
-            if (!reachable.contains(b))
-                continue;
-            for (unsigned link = incoming[b]; link; link = next[link - 1]) {
-                unsigned source = (link - 1) / 2;
-                if (!reachable.contains(source))
-                    continue;
-                for (w = 0; w < SET_WORDS; ++w)
-                    result.word[w] &= dom[source].word[w];
+        for (unsigned i = count - 1; i; --i) {
+            unsigned b = order[i - 1], parent = 0;
+            for (unsigned link = g->incoming[b]; link; link = g->next[link - 1]) {
+                unsigned pred = (link - 1) / 2;
+                if (dom->parent[pred])
+                    parent = parent ? common_dominator(dom->parent, rank, parent, pred + 1) : pred + 1;
             }
-            result.add(b);
-            if (abi::memcmp(&result, &dom[b], sizeof result)) {
-                dom[b] = result;
+            if (dom->parent[b] != parent) {
+                dom->parent[b] = (types::uint16_t)parent;
                 changed = 1;
             }
         }
     } while (changed);
 }
 
-static void check_value(const types::Function *f, DefinitionNames *names, const BlockSet *dom, unsigned block,
+/* Number the dominator tree in preorder so subtree membership is an interval test. */
+static void dominance_intervals(types::IRDominance *dom, const types::IRGraph *g)
+{
+    types::uint16_t child[types::MAX_BLOCKS], sibling[types::MAX_BLOCKS], stack[types::MAX_BLOCKS];
+    abi::memset(child, 0, g->blocks * sizeof *child);
+    abi::memset(dom->first, 0, g->blocks * sizeof *dom->first);
+    abi::memset(dom->end, 0, g->blocks * sizeof *dom->end);
+    for (unsigned b = 1; b < g->blocks; ++b) {
+        if (dom->parent[b]) {
+            unsigned p = dom->parent[b] - 1;
+            sibling[b] = child[p];
+            child[p] = (types::uint16_t)(b + 1);
+        }
+    }
+    unsigned depth = 1, serial = 1;
+    stack[0] = 0;
+    dom->first[0] = 1;
+    while (depth) {
+        unsigned b = stack[depth - 1], next = child[b];
+        if (next) {
+            --next;
+            child[b] = sibling[next];
+            dom->first[next] = (types::uint16_t)++serial;
+            stack[depth++] = (types::uint16_t)next;
+        } else {
+            dom->end[b] = (types::uint16_t)(serial + 1);
+            --depth;
+        }
+    }
+}
+
+extern "C" void ir_analyze_dominance(types::IRDominance *dom, const types::IRGraph *g)
+{
+    types::uint16_t order[types::MAX_BLOCKS], rank[types::MAX_BLOCKS];
+    unsigned count = postorder(g, order, rank);
+    immediate_dominators(dom, g, order, rank, count);
+    dominance_intervals(dom, g);
+}
+
+extern "C" int ir_dominates(const types::IRDominance *dom, unsigned ancestor, unsigned block)
+{
+    unsigned first = dom->first[ancestor];
+    return first && first <= dom->first[block] && dom->first[block] < dom->end[ancestor];
+}
+
+typedef struct {
+    types::IRDominance tree;
+    int ready;
+} ValidationDominance;
+
+/* A cross-block use of a non-entry definition needs the full CFG query. */
+static int dominates_use(ValidationDominance *dom, const types::Function *f, unsigned definition, unsigned use)
+{
+    if (!dom->ready) {
+        types::IRGraph graph;
+        ir_graph(&graph, f, 1);
+        ir_analyze_dominance(&dom->tree, &graph);
+        dom->ready = 1;
+    }
+    return !dom->tree.first[use] || (definition < f->blocks && ir_dominates(&dom->tree, definition, use));
+}
+
+static void check_value(const types::Function *f, DefinitionNames *names, ValidationDominance *dom, unsigned block,
                         unsigned order, types::Value *v, types::Type expected, const char *pass)
 {
     int index;
@@ -830,8 +928,8 @@ static void check_value(const types::Function *f, DefinitionNames *names, const 
         invalid_ir(pass, v->loc, "SSA value has wrong type", v->name);
     if (d->order >= 0 && f->op[d->order].kind == types::ALLOC)
         return;
-    if (d->block >= 0 && (!dom->contains((unsigned)d->block) ||
-        ((unsigned)d->block == block && d->order >= (int)order)))
+    if (d->block >= 0 && ((unsigned)d->block == block ? d->order >= (int)order :
+                        (d->block && !dominates_use(dom, f, (unsigned)d->block, block))))
         invalid_ir(pass, v->loc, "SSA definition does not dominate use", v->name);
 }
 
@@ -919,19 +1017,18 @@ extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *sym
 static void validate(const types::IRSymbolIndex *symbols, types::Function *f, DefinitionNames *names, const char *pass)
 {
     const types::Module *m = symbols->module;
-    BlockSet *dom;
+    ValidationDominance dom;
     unsigned b, i, e, a;
     validate_blocks(f, pass);
     names->capacity = 0;
     resolve_edges(f, pass);
-    dom = abi::host_resize(nullptr, f->blocks * sizeof *dom);
-    dominance(f, dom);
+    dom.ready = 0;
     for (b = 0; b < f->blocks; ++b) {
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
             types::Operation *op = &f->op[i];
             if (op->kind == types::BINARY || op->kind == types::COMPARE) {
-                check_value(f, names, &dom[b], b, i, &op->args[0], op->type, pass);
-                check_value(f, names, &dom[b], b, i, &op->args[1], op->type, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], op->type, pass);
+                check_value(f, names, &dom, b, i, &op->args[1], op->type, pass);
                 if (op->kind == types::COMPARE && abi::strcmp(op->name, "eq") &&
                     abi::strcmp(op->name, "ne") && abi::strcmp(op->name, "lt.u") &&
                     (abi::strcmp(op->name, "lt.s") || op->type == types::PTR))
@@ -949,17 +1046,17 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                     (function >= 0 && m->functions[function].internal && m->functions[function].declared))
                     invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
             } else if (op->kind == types::PTRADD) {
-                check_value(f, names, &dom[b], b, i, &op->args[0], types::PTR, pass);
-                check_value(f, names, &dom[b], b, i, &op->args[1], types::I64, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->args[1], types::I64, pass);
             } else if (op->kind == types::PTRDIFF) {
-                check_value(f, names, &dom[b], b, i, &op->args[0], types::PTR, pass);
-                check_value(f, names, &dom[b], b, i, &op->args[1], types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->args[1], types::PTR, pass);
             } else if (op->kind == types::LOAD || op->kind == types::STORE) {
                 if (op->type == types::VOID)
                     invalid_ir(pass, op->loc, "memory access requires a value type", nullptr);
-                check_value(f, names, &dom[b], b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
                 if (op->kind == types::STORE)
-                    check_value(f, names, &dom[b], b, i, &op->args[1], op->type, pass);
+                    check_value(f, names, &dom, b, i, &op->args[1], op->type, pass);
             } else if (op->kind == types::CAST) {
                 types::Type input;
                 if (!abi::strcmp(op->name, "inttoptr")) {
@@ -972,7 +1069,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                     input = !abi::strcmp(op->name, "ptrtoint") ? types::PTR :
                             !abi::strcmp(op->name, "trunc") ? types::I64 : types::I32;
                 }
-                check_value(f, names, &dom[b], b, i, &op->args[0], input, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], input, pass);
             } else if (op->kind == types::CALL) {
                 int id = (int)symbol_entry(symbols, op->name)->function - 1;
                 const types::Function *callee;
@@ -986,19 +1083,19 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                     op->return_layout.alignment != callee->return_layout.alignment)
                     invalid_ir(pass, op->loc, "call does not match function signature", op->name);
                 if (op->return_layout.size)
-                    check_value(f, names, &dom[b], b, i, &op->destination, types::PTR, pass);
+                    check_value(f, names, &dom, b, i, &op->destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, names, &dom[b], b, i, &op->args[a], callee->def[a].type, pass);
+                    check_value(f, names, &dom, b, i, &op->args[a], callee->def[a].type, pass);
             } else if (op->kind == types::ICALL) {
-                check_value(f, names, &dom[b], b, i, &op->callee, types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->callee, types::PTR, pass);
                 if (op->return_layout.size)
-                    check_value(f, names, &dom[b], b, i, &op->destination, types::PTR, pass);
+                    check_value(f, names, &dom, b, i, &op->destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, names, &dom[b], b, i, &op->args[a], op->arg_types[a], pass);
+                    check_value(f, names, &dom, b, i, &op->args[a], op->arg_types[a], pass);
             } else if (op->kind == types::RET && f->result != types::VOID) {
-                check_value(f, names, &dom[b], b, i, &op->args[0], f->result, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], f->result, pass);
             } else if (op->kind == types::CBR) {
-                check_value(f, names, &dom[b], b, i, &op->args[0], op->type, pass);
+                check_value(f, names, &dom, b, i, &op->args[0], op->type, pass);
             }
             for (e = 0; e < edges(op); ++e) {
                 types::Edge *edge = &op->edges[e];
@@ -1006,11 +1103,10 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 if (edge->argc != dest->argc)
                     invalid_ir(pass, op->loc, "branch argument count does not match block", edge->label);
                 for (a = 0; a < edge->argc; ++a)
-                    check_value(f, names, &dom[b], b, i, &edge->args[a], f->def[dest->param_base + a].type, pass);
+                    check_value(f, names, &dom, b, i, &edge->args[a], f->def[dest->param_base + a].type, pass);
             }
         }
     }
-    abi::host_resize(dom, 0);
 }
 
 static void parse_global(types::Module *m, types::Parser *p, int declared, int internal)
