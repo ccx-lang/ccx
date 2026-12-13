@@ -392,8 +392,10 @@ static int aarch64_darwin_optimizations(const types::Target *t)
 
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
 {
-    if (!aarch64_darwin_optimizations(t))
-        abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin", t->name);
+    if (!aarch64_darwin_optimizations(t) &&
+        (t->format != types::OBJECT_ELF || t->machine != 183 ||
+         abi::strcmp(t->arch, "aarch64") || abi::strcmp(t->abi, "aapcs64")))
+        abi::fail(p->loc, "register allocation requires AArch64 Darwin or AAPCS64", t->name);
     if (!abi::target_rule(t, "add.wrap.i64.imm"))
         abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
     do {

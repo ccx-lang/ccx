@@ -6,6 +6,8 @@ ccx=$1
 sh tests/test_source.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 sh tests/copy_order.sh "$ccx"
+sh tests/leaf_registers.sh "$ccx" aarch64-linux-lp64
+sh tests/call_registers.sh "$ccx" aarch64-linux-lp64
 for branch_target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64; do
     sh tests/fallthrough.sh "$ccx" "$branch_target"
     sh tests/span_loop_versioning.sh "$ccx" "$branch_target"

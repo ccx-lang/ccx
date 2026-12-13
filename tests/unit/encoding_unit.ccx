@@ -345,8 +345,15 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             return "Mach-O link reads the libSystem install name and symbols";
         abi::host_resize(table, 0);
         abi::host_resize(imports, 0);
+        /* Imported machine rules end before the source target's allocation settings. */
+        const char allocation[] = "\nabi.leaf.registers ";
+        const char *core_end = base;
+        while (*core_end && abi::strncmp(core_end, allocation, sizeof allocation - 1))
+            ++core_end;
+        if (*core_end)
+            ++core_end;
         abi::digest_init(&state);
-        abi::digest_update(&state, base, abi::strlen(base));
+        abi::digest_update(&state, base, (types::size_t)(core_end - base));
         abi::digest_finish(&state, digest);
         if (abi::memcmp(digest, target->rule_source, sizeof digest) || zero_digest(target->object_profiles[types::TARGET_PROFILE_COMPILE]))
             return "Mach-O target records its rule source and object profile";

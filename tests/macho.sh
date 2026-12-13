@@ -53,7 +53,7 @@ if "$ccx" --target-file="$tmp/$profile.target" --emit=exe --coverage-map="$tmp/m
     tests/language/compile.ccx -o "$tmp/rejected" 2>"$tmp/error"; then exit 1; fi
 grep -q 'Mach-O coverage requires libSystem imports' "$tmp/error"
 cp targets/libsystem.imports "$tmp/libsystem.imports"
-printf '\n# Cache invalidation probe.\n' >> "$tmp/$linux.target"
+{ printf '# Imported rules cache invalidation probe.\n'; cat "targets/$linux.target"; } > "$tmp/$linux.target"
 "$ccx" build tests/modules/build.ccx --target-file="$tmp/$profile.target" \
     --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/module_with_changed_rules"
 grep -q '^reused 0$' "$tmp/stats"

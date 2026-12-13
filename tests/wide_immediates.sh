@@ -97,7 +97,8 @@ cmp "$tmp/expected.bytes" "$tmp/wide-only.bytes"
 # Only base rules are inherited. The source and the importing target can
 # each declare the same optional wide rules independently.
 awk '/^insn / { emit = 1 } /^rule / { exit } emit' targets/aarch64-linux-lp64.target > "$tmp/shared.insns"
-sed -n '/^rule /,$p' targets/aarch64-linux-lp64.target > "$tmp/shared.rules"
+awk '/^abi\.leaf\.registers / { exit } /^rule / { emit = 1 } emit' \
+    targets/aarch64-linux-lp64.target > "$tmp/shared.rules"
 awk -v insns="$tmp/shared.insns" -v rules="$tmp/shared.rules" '
     /^target / { $2 = "wide-base" }
     /^rules.from / {
@@ -194,6 +195,7 @@ mkdir "$tmp/expanded"
 cp targets/libsystem.imports "$tmp/expanded/"
 awk '
     /^rule add\.wrap\.i64\.imm / { next }
+    /^abi\.leaf\.registers / { exit }
     /^insn / { ++instructions }
     /^rule / {
         if (!rules)
