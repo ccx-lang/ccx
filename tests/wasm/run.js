@@ -46,6 +46,13 @@ for (const name of ["boolean", "nullptr", "empty_initializers", "static_assertio
     assert.equal(new WebAssembly.Instance(program).exports.run(), 42);
 }
 
+for (const name of ["dead-parameters-0", "dead-parameters-1"]) {
+    const program = exportsOf(name, ["run", "checked"], [1, 3, 5, 6, 7, 10]);
+    assert.equal(program.run(), 42);
+    assert.equal(program.checked(7n), 42);
+    assert.throws(() => program.checked(0n), WebAssembly.RuntimeError);
+}
+
 const span = exportsOf("span", ["read"], [1, 3, 5, 6, 7, 10]);
 assert.equal(span.read(1), 42);
 assert.throws(() => span.read(3), WebAssembly.RuntimeError);

@@ -117,6 +117,20 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     sed -n '/^func @licm_passthrough(/,/^head(/p' "$tmp/trivial_parameters.ir" > "$tmp/licm_entry.ir"
     grep -Fxq '  %invariant = mul.wrap.i64 %base, %width' "$tmp/licm_entry.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/dead_parameters.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/dead_parameters.ir"
+    grep -Fxq 'head(%index: i64, %keep: i64):' "$tmp/dead_parameters.ir"
+    grep -Fxq '  cbr i32 %more, latch(%keep), done(%keep)' "$tmp/dead_parameters.ir"
+    grep -Fxq 'latch(%forward: i64):' "$tmp/dead_parameters.ir"
+    grep -Fxq '  %called = call i64 @record(%trace, 11)' "$tmp/dead_parameters.ir"
+    grep -Fxq '  %loaded = load volatile i64 %trace, align 8' "$tmp/dead_parameters.ir"
+    grep -Fxq '  %first = call i64 @record(%trace, 15)' "$tmp/dead_parameters.ir"
+    grep -Fxq '  %second = call i64 @record(%trace, 21)' "$tmp/dead_parameters.ir"
+    grep -Fxq '  %unused_division = div.s.i64 42, %divisor' "$tmp/dead_parameters.ir"
+    if grep -Eq '%dead_(x|y|next)|%unused_(quotient|result)|%unused =|cbr i32 %pick' "$tmp/dead_parameters.ir"; then exit 1; fi
+    "$ccx" --emit=ir -O1 "$tmp/dead_parameters.ir" -o "$tmp/dead_parameters_again.ir"
+    cmp "$tmp/dead_parameters.ir" "$tmp/dead_parameters_again.ir"
+
     sed "s/^target .*/target $target/" tests/ir/loop_invariants.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/invariants.ir"
     sed -n '/^func @reduce(/,/^}/p' "$tmp/invariants.ir" > "$tmp/reduce.ir"
@@ -135,7 +149,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
 
     sed "s/^target .*/target $target/" tests/ir/address_recurrence.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/addresses.ir"
-    grep -q '^head(%index: i64, %iteration: i64, %cursor: ptr):$' "$tmp/addresses.ir"
+    grep -q '^head(%iteration: i64, %cursor: ptr):$' "$tmp/addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 8$' "$tmp/addresses.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 24$' "$tmp/addresses.ir"
     "$ccx" --emit=ir -O1 "$tmp/addresses.ir" -o "$tmp/addresses_again.ir"
@@ -146,7 +160,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     sed "s/^target .*/target $target/" tests/ir/biased_address_recurrence.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/biased_addresses.ir"
     sed -n '/^func @biased(/,/^}/p' "$tmp/biased_addresses.ir" > "$tmp/biased.ir"
-    grep -Fxq 'head(%index: i64, %iteration: i64, %cursor: ptr):' "$tmp/biased.ir"
+    grep -Fxq 'head(%iteration: i64, %cursor: ptr):' "$tmp/biased.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 8$' "$tmp/biased.ir"
     grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %cursor, 24$' "$tmp/biased.ir"
     "$ccx" --emit=ir -O1 "$tmp/biased_addresses.ir" -o "$tmp/biased_again.ir"
@@ -194,7 +208,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
                    tests/ir/control_flow.ir tests/ir/scalar_values.ir tests/ir/local_redundancy.ir \
                    tests/ir/value_ranges.ir tests/ir/aggregate_scalarization.ir \
                    tests/ir/loop_normalization.ir tests/ir/loop_invariants.ir tests/ir/loop_parameters.ir \
-                   tests/ir/loop_parameter_merges.ir tests/ir/trivial_parameters.ir \
+                   tests/ir/loop_parameter_merges.ir tests/ir/trivial_parameters.ir tests/ir/dead_parameters.ir \
                    tests/ir/address_recurrence.ir tests/ir/biased_address_recurrence.ir \
                    tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"

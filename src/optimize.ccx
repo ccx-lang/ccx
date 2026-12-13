@@ -106,6 +106,15 @@ static const Reachability *analyze_reachability(ControlFlowAnalysis *analysis, c
     return &analysis->reachability;
 }
 
+static const types::IRGraph *analyze_loop_graph(ControlFlowAnalysis *analysis, const types::Function *f)
+{
+    if (rebuild_analysis(analysis, ANALYSIS_LOOP_GRAPH)) {
+        abi::ir_graph(&analysis->graph, f, 0);
+        ++analysis->counts[ANALYSIS_LOOP_GRAPH].rebuilds;
+    }
+    return &analysis->graph;
+}
+
 enum { LOOP_NORMALIZE, LOOP_UNROLL, LOOP_HEAP_VIEWS, LOOP_ADDRESSES, LOOP_BOUNDS, LOOP_PHASES };
 
 typedef struct {
@@ -1145,8 +1154,8 @@ static int discardable(const types::Operation *op)
 }
 
 typedef struct Liveness {
-    unsigned char live[types::MAX_IR_OPS];
-    unsigned work[types::MAX_IR_OPS], count;
+    unsigned char live[types::MAX_IR_OPS], parameters[types::MAX_VALUES];
+    unsigned work[types::MAX_IR_OPS + types::MAX_VALUES], count, queued;
 } Liveness;
 
 impl Liveness {
@@ -1154,7 +1163,39 @@ impl Liveness {
     {
         if (!self->live[index]) {
             self->live[index] = 1;
-            self->work[self->count++] = index;
+            self->work[self->queued++] = index;
+            ++self->count;
+        }
+    }
+
+    void mark_parameter(unsigned id)
+    {
+        if (!self->parameters[id]) {
+            self->parameters[id] = 1;
+            self->work[self->queued++] = types::MAX_IR_OPS + id;
+        }
+    }
+
+    void mark_value(const types::Function *f, const types::Value *value)
+    {
+        if (!value->name[0])
+            return;
+        unsigned id = (unsigned)abi::ir_value(f, value->name);
+        const types::Definition *def = &f->def[id];
+        if (def->order >= 0) {
+            self->mark((unsigned)def->order);
+        } else if (def->block >= 0) {
+            const types::Block *block = &f->block[def->block];
+            /* Promotion may have moved the active copy to a new parameter range. */
+            if (id < block->param_base || id - block->param_base >= block->argc) {
+                unsigned end = block->param_base + block->argc;
+                id = block->param_base;
+                while (id < end && abi::strcmp(f->def[id].name, value->name))
+                    ++id;
+                if (id == end)
+                    abi::fail(value->loc, "missing active block parameter", value->name);
+            }
+            self->mark_parameter(id);
         }
     }
 }
@@ -1250,25 +1291,44 @@ static void compact(types::Function *f, const Reachability *r, const Liveness *l
     f->blocks = blocks;
 }
 
-static void mark_live_code(types::Function *f, const PassState *state, const Reachability *r, Liveness *l)
+static void mark_live_code(types::Function *f, PassState *state, const Reachability *r, Liveness *l)
 {
-    unsigned b, i, j;
-    abi::memset(l, 0, sizeof *l);
-    for (b = 0; b < r->count; ++b) {
+    const types::IRGraph *graph = nullptr;
+    abi::memset(l->live, 0, f->operations);
+    abi::memset(l->parameters, 0, f->definitions);
+    l->queued = l->count = 0;
+    for (unsigned b = 0; b < r->count; ++b) {
         const types::Block *block = &f->block[r->sequence[b]];
-        for (i = block->first; i < block->end; ++i)
+        for (unsigned i = block->first; i < block->end; ++i)
             if (!state->removed[i] && !discardable(&f->op[i]))
                 l->mark(i);
     }
-    for (i = 0; i < l->count; ++i) {
-        types::OperationInputs inputs;
-        abi::ir_operation_inputs(&inputs, f, &f->op[l->work[i]]);
-        for (j = 0; j < inputs.count; ++j) {
-            const types::Value *v = inputs.values[j];
-            if (v->name[0]) {
-                int order = f->def[abi::ir_value(f, v->name)].order;
-                if (order >= 0)
-                    l->mark((unsigned)order);
+    for (unsigned i = 0; i < l->queued; ++i) {
+        unsigned item = l->work[i];
+        if (item < types::MAX_IR_OPS) {
+            types::Operation *op = &f->op[item];
+            if (op->kind == types::CBR) {
+                l->mark_value(f, &op->args[0]);
+            } else if (op->kind != types::BR) {
+                types::OperationInputs inputs;
+                abi::ir_operation_inputs(&inputs, f, op);
+                for (unsigned j = 0; j < inputs.count; ++j)
+                    l->mark_value(f, inputs.values[j]);
+            }
+        } else {
+            /* Incoming operands are read only for a live destination slot. A
+               cycle of parameters that feeds no live operation stays dead. */
+            unsigned id = item - types::MAX_IR_OPS;
+            unsigned b = (unsigned)f->def[id].block;
+            unsigned a = id - f->block[b].param_base;
+            if (!graph)
+                graph = analyze_loop_graph(&state->flow, f);
+            for (unsigned e = graph->incoming[b]; e; e = graph->next[e - 1]) {
+                unsigned predecessor = (e - 1) / 2;
+                if (r->seen[predecessor]) {
+                    const types::Operation *term = &f->op[f->block[predecessor].end - 1];
+                    l->mark_value(f, &term->payload.edges[(e - 1) % 2].args[a]);
+                }
             }
         }
     }
@@ -1396,15 +1456,6 @@ static unsigned thread_forwarders(types::Function *f, const Reachability *r, con
     return changed;
 }
 
-static const types::IRGraph *analyze_loop_graph(ControlFlowAnalysis *analysis, const types::Function *f)
-{
-    if (rebuild_analysis(analysis, ANALYSIS_LOOP_GRAPH)) {
-        abi::ir_graph(&analysis->graph, f, 0);
-        ++analysis->counts[ANALYSIS_LOOP_GRAPH].rebuilds;
-    }
-    return &analysis->graph;
-}
-
 static const types::IRDominance *analyze_dominance(ControlFlowAnalysis *analysis, const types::IRGraph *graph)
 {
     if (rebuild_analysis(analysis, ANALYSIS_DOMINANCE)) {
@@ -1455,14 +1506,14 @@ static int resolve_block_parameter(const types::Function *f, const Reachability 
     return 1;
 }
 
-static void apply_block_parameters(types::Function *f, const Reachability *r, const types::IRGraph *g,
-                                   const types::uint16_t *names, const ScalarValue *aliases,
-                                   ControlFlowAnalysis *analysis)
+static void replace_parameter_uses(types::Function *f, const Reachability *r,
+                                   const types::uint16_t *names, const ScalarValue *aliases, const Liveness *l)
 {
-    int folded = 0;
     for (unsigned i = 0; i < r->count; ++i) {
         const types::Block *block = &f->block[r->sequence[i]];
         for (unsigned j = block->first; j < block->end; ++j) {
+            if (!l->live[j])
+                continue;
             types::OperationInputs inputs;
             abi::ir_operation_inputs(&inputs, f, &f->op[j]);
             for (unsigned k = 0; k < inputs.count; ++k) {
@@ -1477,6 +1528,11 @@ static void apply_block_parameters(types::Function *f, const Reachability *r, co
             }
         }
     }
+}
+
+static int filter_block_parameters(types::Function *f, const types::IRGraph *g, const unsigned char *keep)
+{
+    int folded = 0;
     /* Filter arguments against the original parameter positions before
        compacting the definitions in each block. */
     for (unsigned b = 0; b < f->blocks; ++b) {
@@ -1487,7 +1543,7 @@ static void apply_block_parameters(types::Function *f, const Reachability *r, co
             unsigned kept = 0;
             for (unsigned a = 0; a < edge->argc; ++a) {
                 unsigned id = dest->param_base + a;
-                if (aliases[id].definition == id + 1) {
+                if (keep[id]) {
                     if (kept != a)
                         edge->args[kept] = edge->args[a];
                     ++kept;
@@ -1502,7 +1558,7 @@ static void apply_block_parameters(types::Function *f, const Reachability *r, co
         unsigned kept = 0;
         for (unsigned a = 0; a < block->argc; ++a) {
             unsigned id = block->param_base + a;
-            if (aliases[id].definition == id + 1) {
+            if (keep[id]) {
                 if (kept != a)
                     f->def[block->param_base + kept] = f->def[id];
                 ++kept;
@@ -1510,11 +1566,11 @@ static void apply_block_parameters(types::Function *f, const Reachability *r, co
         }
         block->argc = kept;
     }
-    if (folded)
-        preserve_analyses(analysis, 0);
+    return folded;
 }
 
-static int simplify_block_parameters(types::Function *f, PassState *state, const Reachability *r)
+static int simplify_block_parameters(types::Function *f, PassState *state, const Reachability *r,
+                                     const Liveness *l)
 {
     unsigned i = 1;
     while (i < r->count && !f->block[r->sequence[i]].argc)
@@ -1545,10 +1601,27 @@ static int simplify_block_parameters(types::Function *f, PassState *state, const
                 changed |= resolve_block_parameter(f, r, graph, names, aliases, b, a);
         }
     }
-    if (changed)
-        apply_block_parameters(f, r, graph, names, aliases, &state->flow);
+    if (changed) {
+        unsigned char keep[types::MAX_VALUES];
+        for (unsigned d = 0; d < f->definitions; ++d)
+            keep[d] = aliases[d].definition == d + 1;
+        replace_parameter_uses(f, r, names, aliases, l);
+        if (filter_block_parameters(f, graph, keep))
+            preserve_analyses(&state->flow, 0);
+    }
     abi::host_resize(aliases, 0);
     return changed;
+}
+
+static int has_dead_block_parameters(const types::Function *f, const Reachability *r, const Liveness *l)
+{
+    for (unsigned i = 1; i < r->count; ++i) {
+        const types::Block *block = &f->block[r->sequence[i]];
+        for (unsigned a = 0; a < block->argc; ++a)
+            if (!l->parameters[block->param_base + a])
+                return 1;
+    }
+    return 0;
 }
 
 enum { CLEAN_LIVENESS, CLEAN_PARAMETERS, CLEAN_FORWARDERS };
@@ -1561,6 +1634,14 @@ static unsigned clean_control_flow(types::Function *f, PassState *state, unsigne
     for (;;) {
         r = analyze_reachability(&state->flow, f);
         mark_live_code(f, state, r, l);
+        if (has_dead_block_parameters(f, r, l)) {
+            parameters_removed = 1;
+            const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+            if (filter_block_parameters(f, graph, l->parameters)) {
+                preserve_analyses(&state->flow, 0);
+                continue;
+            }
+        }
         if (mode == CLEAN_FORWARDERS) {
             unsigned changes = thread_forwarders(f, r, l);
             if (changes)
@@ -1568,7 +1649,7 @@ static unsigned clean_control_flow(types::Function *f, PassState *state, unsigne
             if (changes & THREADED_EDGE)
                 continue;
         }
-        if (mode == CLEAN_LIVENESS || !simplify_block_parameters(f, state, r))
+        if (mode == CLEAN_LIVENESS || !simplify_block_parameters(f, state, r, l))
             break;
         parameters_removed = 1;
     }
@@ -2294,12 +2375,14 @@ static int rewrite_addresses(types::Function *f, const types::IRGraph *g, const 
     return emptied;
 }
 
-static int reduce_loop_addresses(types::Function *f, PassState *state, const types::IRGraph *graph, const LoopOrder *loops)
+enum { ADDRESS_REWRITTEN = 1, ADDRESS_EMPTIED };
+
+static unsigned reduce_loop_addresses(types::Function *f, PassState *state, const types::IRGraph *graph, const LoopOrder *loops)
 {
     const types::Rule *immediate;
     LoopAddresses *plan;
     unsigned i;
-    int emptied = 0;
+    unsigned change = 0;
     for (i = 0; i < f->operations; ++i)
         if (f->op[i].kind == types::PTRADD && f->op[i].args[1].name[0])
             break;
@@ -2332,10 +2415,10 @@ static int reduce_loop_addresses(types::Function *f, PassState *state, const typ
         }
     }
     if (plan->count)
-        emptied = rewrite_addresses(f, graph, plan, state->fast_memcpy);
+        change = rewrite_addresses(f, graph, plan, state->fast_memcpy) ? ADDRESS_EMPTIED : ADDRESS_REWRITTEN;
     abi::host_resize(plan->items, 0);
     abi::host_resize(plan, 0);
-    return emptied;
+    return change;
 }
 
 static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
@@ -3231,10 +3314,12 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
         loops = analyze_loop_order(analysis, graph);
     }
     profile_loop_phase(state->loop_profile, LOOP_ADDRESSES);
-    if (reduce_loop_addresses(f, state, graph, loops)) {
+    unsigned addresses = reduce_loop_addresses(f, state, graph, loops);
+    if (addresses) {
         abi::memset(state->removed, 0, sizeof state->removed);
-        preserve_analyses(analysis, simplify_control_flow(f, state));
-        if (!optimize_loops(f, state))
+        unsigned cleanup = addresses == ADDRESS_EMPTIED ? CLEAN_FORWARDERS : CLEAN_PARAMETERS;
+        preserve_analyses(analysis, clean_control_flow(f, state, cleanup));
+        if (addresses == ADDRESS_EMPTIED && !optimize_loops(f, state))
             goto preserved;
         graph = analyze_loop_graph(analysis, f);
         if (!graph->may_loop)

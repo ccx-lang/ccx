@@ -1,0 +1,64 @@
+ir 1
+target riscv64-linux-lp64
+
+func @record(%trace: ptr, %value: i64) -> i64 {
+entry:
+  store volatile i64 %trace, %value, align 8
+  ret %value
+}
+
+func @cycle(%limit: i64, %seed: i64, %trace: ptr) -> i64 {
+entry:
+  %called = call i64 @record(%trace, 11)
+  %loaded = load volatile i64 %trace, align 8
+  %unused = add.wrap.i64 %seed, 23
+  br head(0, %seed, %called, %unused)
+head(%index: i64, %keep: i64, %dead_x: i64, %dead_y: i64):
+  %more = cmp lt.u i64 %index, %limit
+  cbr i32 %more, latch(%keep, %dead_x, %dead_y), done(%keep)
+latch(%forward: i64, %left: i64, %right: i64):
+  %next = add.wrap.i64 %index, 1
+  %incremented = add.wrap.i64 %forward, 1
+  %dead_next = add.wrap.i64 %right, %loaded
+  br head(%next, %incremented, %dead_next, %left)
+done(%out: i64):
+  ret %out
+}
+
+func @select(%pick: i32, %trace: ptr) -> i64 {
+entry:
+  %first = call i64 @record(%trace, 15)
+  %second = call i64 @record(%trace, 21)
+  cbr i32 %pick, merge(39, %first), merge(39, %second)
+merge(%value: i64, %unused_result: i64):
+  ret %value
+}
+
+func @checked(%divisor: i64) -> i32 {
+entry:
+  %unused_division = div.s.i64 42, %divisor
+  br finish(%unused_division)
+finish(%unused_quotient: i64):
+  ret 42
+}
+
+func @main() -> i32 {
+entry:
+  %trace = alloc 8, 8
+  %value = call i64 @cycle(3, 39, %trace)
+  %cycle_trace = load volatile i64 %trace, align 8
+  %selected = call i64 @select(0, %trace)
+  %select_trace = load volatile i64 %trace, align 8
+  %a = cmp eq i64 %value, 42
+  %b = cmp eq i64 %cycle_trace, 11
+  %c = cmp eq i64 %selected, 39
+  %d = cmp eq i64 %select_trace, 21
+  %ab = and.i32 %a, %b
+  %cd = and.i32 %c, %d
+  %ok = and.i32 %ab, %cd
+  cbr i32 %ok, correct, incorrect
+correct:
+  ret 42
+incorrect:
+  ret 1
+}
