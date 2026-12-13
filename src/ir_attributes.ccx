@@ -260,6 +260,8 @@ export unsigned node(types::MetaPool *pool, unsigned kind, unsigned fields, int 
 {
     if (!kind || kind > pool->bytes.slices.count || !fields || fields > pool->records.slices.count)
         abi::fail(loc, "invalid IR attribute node", nullptr);
+    if (name_matches(pool, kind, "loop") && !distinct)
+        abi::fail(loc, "IR loop node must be distinct", nullptr);
     if (source_node(pool, kind)) {
         if (!distinct)
             abi::fail(loc, "IR source construct must be distinct", nullptr);
@@ -330,6 +332,8 @@ export unsigned anchor(types::MetaPool *pool, types::MetaEntity entity, source::
     invalidate_index(pool);
     if (entity >= types::META_BLOCK)
         ++pool->local_anchors;
+    if (entity >= types::META_OPERATION)
+        pool->has_value_anchors = 1;
     return pool->anchors.count;
 }
 
@@ -471,9 +475,12 @@ static const char *const operation_fields[] = {"kind", "loc", "unsigned", "targe
 static const types::MetaTag operation_tags[] = {
     types::META_STRING, types::META_LOCATION, types::META_BOOL, types::META_ANCHOR, types::META_ANCHOR, types::META_ANCHOR,
 };
+static const char *const loop_fields[types::LOOP_TRANSFORM_COUNT] = {"unrolled", "heap.views", "versions"};
+static const types::MetaTag loop_tags[] = {types::META_INT, types::META_INT, types::META_INT};
 static const types::MetaKind node_kinds[] = {
     {"src.construct", construct_fields, construct_tags, 2},
     {"src.operation", operation_fields, operation_tags, SOURCE_OPERATION_FIELDS},
+    {"loop", loop_fields, loop_tags, types::LOOP_TRANSFORM_COUNT},
     {nullptr, nullptr, nullptr, 0},
 };
 
@@ -497,6 +504,7 @@ static const types::MetaAttachmentKind attachment_kinds[] = {
                (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_NODE, types::META_ORIGIN, 0},
     {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, 1},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
+    {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
 };
 
 static const types::MetaAttachmentKind *attachment_kind(const types::MetaPool *pool, unsigned name)
@@ -536,6 +544,8 @@ export void check_schema(const types::MetaPool *pool, unsigned name, unsigned id
         }
         if (kind->tags[index] != value.tag)
             abi::fail(loc, "IR attribute field has the wrong type", pass);
+        if (kind->fields == loop_fields && value.a > 4294967295U)
+            abi::fail(loc, "IR loop count is outside the unsigned 32-bit range", pass);
     }
 }
 
@@ -1138,6 +1148,9 @@ static const char *attachment_error(const types::MetaPool *pool, unsigned id, un
         return "IR attachment value has the wrong type";
     if (!valid_value(pool, value, 0))
         return "invalid IR attachment value or reference";
+    if (registered && registered->category == types::META_LOOP &&
+        !name_matches(pool, view_node(pool, (unsigned)value->a)->kind, "loop"))
+        return "IR loop attachment requires a loop node";
     return nullptr;
 }
 
@@ -1183,6 +1196,79 @@ export void set(types::MetaPool *pool, unsigned id, unsigned kind, types::MetaVa
         owner->flags &= ~META_ORIGIN_CONFLICT;
     }
     invalidate_index(pool);
+}
+
+extern "C" unsigned ir_meta_loop_id(const types::MetaPool *pool, unsigned id)
+{
+    if (entity(pool, id) != types::META_BLOCK)
+        return 0;
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
+    for (unsigned at = anchors[id - 1].first; at; at = rows[at - 1].next)
+        if (name_matches(pool, rows[at - 1].kind, "loop"))
+            return (unsigned)rows[at - 1].value.a;
+    return 0;
+}
+
+/* A forwarded header can adopt an identity only if it does not already
+   account for a different loop. Keep the node itself so all copies agree. */
+extern "C" int ir_meta_bind_loop(types::MetaPool *pool, types::Block *header, unsigned id)
+{
+    unsigned existing = ir_meta_loop_id(pool, header->anchor);
+    if (existing)
+        return existing == id;
+    if (!header->anchor)
+        header->anchor = anchor(pool, types::META_BLOCK, header->loc);
+    unsigned kind = bytes(pool, "loop", sizeof "loop" - 1, header->loc);
+    set(pool, header->anchor, kind, (types::MetaValue){types::META_NODE, 0, id, 0}, header->loc);
+    return 1;
+}
+
+extern "C" void ir_meta_track_loop(types::MetaPool *pool, types::Block *header)
+{
+    if (!pool || ir_meta_loop_id(pool, header->anchor))
+        return;
+    unsigned kind = bytes(pool, "loop", sizeof "loop" - 1, header->loc);
+    types::MetaField fields[types::LOOP_TRANSFORM_COUNT] = {0};
+    for (unsigned i = 0; i < types::LOOP_TRANSFORM_COUNT; ++i) {
+        fields[i].name = bytes(pool, loop_fields[i], (unsigned)abi::strlen(loop_fields[i]), header->loc);
+        fields[i].value.tag = types::META_INT;
+    }
+    unsigned id = node(pool, kind, record(pool, fields, types::LOOP_TRANSFORM_COUNT, header->loc), 1, 0, header->loc);
+    ir_meta_bind_loop(pool, header, id);
+}
+
+static unsigned loop_field(const types::MetaPool *pool, const types::MetaField *fields, types::LoopTransform kind)
+{
+    for (unsigned i = 0; i < types::LOOP_TRANSFORM_COUNT; ++i)
+        if (name_matches(pool, fields[i].name, loop_fields[kind]))
+            return i;
+    abi::fail((source::Location){0}, "missing IR loop count", loop_fields[kind]);
+}
+
+extern "C" unsigned ir_meta_loop_count(const types::MetaPool *pool, unsigned owner, types::LoopTransform kind)
+{
+    unsigned id = ir_meta_loop_id(pool, owner);
+    if (!id)
+        return 0;
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, view_node(pool, id)->fields, &count);
+    return (unsigned)fields[loop_field(pool, fields, kind)].value.a;
+}
+
+extern "C" void ir_meta_count_loop_transform(types::MetaPool *pool, types::Block *header, types::LoopTransform kind)
+{
+    if (!pool)
+        return;
+    ir_meta_track_loop(pool, header);
+    unsigned id = ir_meta_loop_id(pool, header->anchor), count;
+    const types::MetaField *current = view_record(pool, view_node(pool, id)->fields, &count);
+    types::MetaField fields[types::LOOP_TRANSFORM_COUNT];
+    abi::memcpy(fields, current, sizeof fields);
+    types::MetaValue *value = &fields[loop_field(pool, fields, kind)].value;
+    if (value->a < 4294967295U)
+        ++value->a;
+    replace_fields(pool, id, record(pool, fields, types::LOOP_TRANSFORM_COUNT, header->loc), header->loc);
 }
 
 extern "C" void ir_resolve_attribute_nodes(types::Module *m)
@@ -1317,6 +1403,28 @@ static void remove_attachment(types::MetaAnchor *owner, unsigned *link, const ty
     *link = row->next;
 }
 
+extern "C" void ir_meta_detach_loop(types::MetaPool *pool, unsigned id)
+{
+    if (entity(pool, id) != types::META_BLOCK)
+        return;
+    types::MetaAnchor *anchors = pool->anchors.data;
+    types::MetaAnchor *owner = &anchors[id - 1];
+    types::MetaAttachment *rows = pool->attachments.data;
+    for (unsigned *link = &owner->first; *link; link = &rows[*link - 1].next) {
+        const types::MetaAttachment *row = &rows[*link - 1];
+        if (name_matches(pool, row->kind, "loop")) {
+            remove_attachment(owner, link, row);
+            invalidate_index(pool);
+            return;
+        }
+    }
+}
+
+static int persistent_attachment(const types::MetaAttachmentKind *kind)
+{
+    return kind && (kind->category == types::META_ORIGIN || kind->category == types::META_LOOP);
+}
+
 static void filter_attachments(types::MetaPool *pool, unsigned id, int moved)
 {
     if (!pool || entity(pool, id) == types::META_NO_ENTITY)
@@ -1328,7 +1436,7 @@ static void filter_attachments(types::MetaPool *pool, unsigned id, int moved)
     while (*link) {
         types::MetaAttachment *row = &rows[*link - 1];
         const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
-        int discard = moved ? kind && kind->control_dependent : !kind || kind->category != types::META_ORIGIN;
+        int discard = moved ? kind && kind->control_dependent : !persistent_attachment(kind);
         if (discard)
             remove_attachment(owner, link, row);
         else
@@ -1482,7 +1590,8 @@ extern "C" unsigned ir_meta_merge(types::MetaPool *pool, unsigned keep, unsigned
         types::MetaAttachment row = rows[at - 1];
         at = row.next;
         const types::MetaAttachmentKind *kind = attachment_kind(pool, row.kind);
-        if (kind && (kind->category == types::META_HINT || (kind->category == types::META_ORIGIN && merged_origin)) &&
+        if (kind && (kind->category == types::META_HINT || kind->category == types::META_LOOP ||
+                     (kind->category == types::META_ORIGIN && merged_origin)) &&
             !get(pool, keep, row.kind))
             set(pool, keep, row.kind, row.value, loc);
     }
@@ -1653,6 +1762,8 @@ static void observe_locals(types::Module *m, types::Function *scope, unsigned ch
             continue;
         for (unsigned j = 0; j < f->blocks; ++j)
             observe_local(m->attributes, uses, &f->block[j].anchor, types::META_BLOCK);
+        if (uses && !m->attributes->has_value_anchors)
+            continue;
         for (unsigned j = 0; j < f->definitions; ++j)
             observe_local(m->attributes, uses, &f->def[j].anchor, types::META_DEFINITION);
         for (unsigned j = 0; j < f->operations; ++j)
@@ -1763,6 +1874,8 @@ static void observe_local_shapes(types::Module *m, types::Function *scope, unsig
                 observe_shape(pool, block->anchor, &shape, changed);
             }
         }
+        if (!pool->has_value_anchors)
+            continue;
         for (unsigned j = 0; j < f->definitions; ++j) {
             const types::Definition *def = &f->def[j];
             if (def->anchor <= limit && entity(pool, def->anchor) == types::META_DEFINITION) {
@@ -1952,7 +2065,7 @@ static void discard_stale_attachments(types::MetaPool *pool, const unsigned char
         while (*link) {
             types::MetaAttachment *row = &rows[*link - 1];
             const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
-            if ((changed[i] && !(owner->flags & META_MERGED_IN_STEP) && (!kind || kind->category != types::META_ORIGIN)) ||
+            if ((changed[i] && !(owner->flags & META_MERGED_IN_STEP) && !persistent_attachment(kind)) ||
                 !valid_value(pool, &row->value, 0) ||
                 (!kind && walk_attribute_value(pool, &row->value, changed, nullptr, nullptr, 0))) {
                 remove_attachment(owner, link, row);
@@ -2454,14 +2567,27 @@ export unsigned users(const types::Module *m, unsigned node, unsigned *out, unsi
     return count;
 }
 
-static unsigned char *visible_origin_nodes(const types::MetaPool *pool)
+static int attachment_visible(const types::MetaPool *pool, const types::MetaAttachment *row, types::MetaPrint level)
+{
+    if (level == types::META_PRINT_ALL)
+        return 1;
+    const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
+    return kind && (kind->category == types::META_LOOP ||
+                    (kind->category == types::META_ORIGIN && level == types::META_PRINT_ORIGIN));
+}
+
+static unsigned char *visible_nodes(const types::MetaPool *pool, types::MetaPrint level)
 {
     MetaNodeQueue queue = {0};
     queue.seen = abi::host_resize(nullptr, pool->nodes.count);
     queue.ids = abi::host_resize(nullptr, pool->nodes.count * sizeof *queue.ids);
     abi::memset(queue.seen, 0, pool->nodes.count);
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
     for (unsigned i = 0; i < pool->anchors.count; ++i)
-        add_visible_node(&queue, origin(pool, i + 1));
+        for (unsigned at = anchors[i].first; at; at = rows[at - 1].next)
+            if (attachment_visible(pool, &rows[at - 1], level))
+                visit_node_refs(pool, &rows[at - 1].value, &queue, add_visible_node);
     const types::MetaNode *nodes = pool->nodes.data;
     for (unsigned i = 0; i < queue.count; ++i) {
         const types::MetaNode *entry = &nodes[queue.ids[i] - 1];
@@ -2488,7 +2614,7 @@ extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaText
     unsigned *labels = abi::host_resize(nullptr, size);
     unsigned *order = abi::host_resize(nullptr, size);
     text->labels = labels;
-    unsigned char *visible = text->level == types::META_PRINT_ORIGIN ? visible_origin_nodes(pool) : nullptr;
+    unsigned char *visible = text->level == types::META_PRINT_ALL ? nullptr : visible_nodes(pool, text->level);
     abi::memset(labels, 0, size);
     const unsigned *declarations = pool->declarations.data;
     unsigned count = 0;
@@ -2528,9 +2654,9 @@ extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned
     const types::MetaAnchor *anchors = pool->anchors.data;
     const types::MetaAttachment *rows = pool->attachments.data;
     for (unsigned at = anchors[owner - 1].first; at; at = rows[at - 1].next) {
-        if (text->level == types::META_PRINT_ORIGIN && at != anchors[owner - 1].origin)
-            continue;
         const types::MetaAttachment *row = &rows[at - 1];
+        if (!attachment_visible(pool, row, text->level))
+            continue;
         append(writer, " !");
         write_bytes(pool, row->kind, writer, append, 0, 0);
         append(writer, "(");
