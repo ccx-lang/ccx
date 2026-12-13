@@ -383,6 +383,26 @@ test "$(grep -c '^pass ' "$tmp/stats")" -eq 1
 grep -q '^generated 1$' "$tmp/stats"
 grep -q '^reused 0$' "$tmp/stats"
 grep -qx 'analysis reachability 2 1' "$tmp/stats"
+sed -En '/^pass([[:space:]]|$)/ {
+    s/^pass //
+    s/ [0-9]+$//
+    p
+}' "$tmp/stats" > "$tmp/native-passes"
+cat > "$tmp/expected-passes" <<'EOF'
+validation input 1
+function promote_locals 1
+function propagate_values 1
+function simplify_branches 1
+function simplify_control_flow 1
+function fold_guarded_branches 1
+function optimize_loop_regions 1
+function merge_linear_blocks 1
+function normalize_integer_constants 1
+loop normalize 1
+module inline_module_calls 1
+validation output 1
+EOF
+cmp "$tmp/expected-passes" "$tmp/native-passes"
 "$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/warm"
 cmp "$tmp/first" "$tmp/warm"
 grep -q '^reused 1$' "$tmp/stats"
