@@ -68,6 +68,21 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     grep -Fxq '  store volatile i32 %trace, 17' "$tmp/pointer_merge.ir"
     if grep -Eq 'alloc |load ptr|store ptr|^join\(' "$tmp/pointer_merge.ir"; then exit 1; fi
 
+    sed "s/^target .*/target $target/" tests/ir/constant_normalization.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/constant_normalization.ir"
+    grep -Fxq '  %tripled = mul.wrap.i64 %x, 3' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %difference = sub.wrap.i64 %tripled, -9223372036854775808' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %next = add.wrap.i32 %n, 1' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %wide_matches = cmp eq i64 %difference, -9223372036854775802' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %fifteen = mul.wrap.i64 %x, 15' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %sixteen = shl.i32 %n, 4' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %combined_scale = mul.wrap.i64 %input, 15' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %signed_more = cmp gt.s i64 %input, 1' "$tmp/constant_normalization.ir"
+    grep -Fxq '  %unsigned_more = cmp gt.u i64 %input, 1' "$tmp/constant_normalization.ir"
+    if grep -Eq '^  %(triple|twice|s31|s32) =' "$tmp/constant_normalization.ir"; then exit 1; fi
+    "$ccx" --emit=ir -O1 "$tmp/constant_normalization.ir" -o "$tmp/constant_normalization_again.ir"
+    cmp "$tmp/constant_normalization.ir" "$tmp/constant_normalization_again.ir"
+
     sed "s/^target .*/target $target/" tests/ir/local_redundancy.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/reused.ir"
     if grep -Eq '^  %(same|matches_again) =' "$tmp/reused.ir"; then exit 1; fi
@@ -218,7 +233,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     sed -n '/^func @fixed(/,/^}/p' "$tmp/unrolled.ir" > "$tmp/unrolled_fixed.ir"
     test "$(grep -c ' = call i32 @tick' "$tmp/unrolled_fixed.ir")" -eq 7
     if grep -Eq '^body:|^latch:|^  cbr ' "$tmp/unrolled_fixed.ir"; then exit 1; fi
-    grep -Fxq '  %answer = add.wrap.i32 42, %checked' "$tmp/unrolled_fixed.ir"
+    grep -Fxq '  %answer = add.wrap.i32 %checked, 42' "$tmp/unrolled_fixed.ir"
     "$ccx" --emit=ir -O1 "$tmp/unrolled.ir" -o "$tmp/unrolled_again.ir"
     cmp "$tmp/unrolled.ir" "$tmp/unrolled_again.ir"
     "$ccx" --target="$target" --emit=ir -O1 tests/language/unroll_fixed.ccx -o "$tmp/unrolled_source.ir"
@@ -233,7 +248,8 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
                    tests/ir/loop_parameter_merges.ir tests/ir/trivial_parameters.ir tests/ir/dead_parameters.ir \
                    tests/ir/address_recurrence.ir tests/ir/biased_address_recurrence.ir \
                    tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir \
-                   tests/ir/duplicate_hoists.ir tests/ir/linear_blocks.ir; do
+                   tests/ir/duplicate_hoists.ir tests/ir/linear_blocks.ir \
+                   tests/ir/constant_normalization.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"
@@ -366,7 +382,7 @@ test "$(grep -c '^pass ' "$tmp/stats")" -eq 1
 "$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/first"
 grep -q '^generated 1$' "$tmp/stats"
 grep -q '^reused 0$' "$tmp/stats"
-grep -qx 'analysis reachability 1 1' "$tmp/stats"
+grep -qx 'analysis reachability 2 1' "$tmp/stats"
 "$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/warm"
 cmp "$tmp/first" "$tmp/warm"
 grep -q '^reused 1$' "$tmp/stats"
@@ -389,6 +405,16 @@ reject 'unsupported optimization option' --emit=exe -O2 "$tmp/constant.ccx"
 reject 'duplicate optimization option' build "$tmp/build.ccx" -O0 -O1
 reject 'optimization requires machine code' build "$tmp/build.ccx" --emit=host-c -O1
 reject 'optimization requires module or IR input' --target=riscv64-linux-lp64 --emit=exe -O1 "$tmp/module.o"
+cat > "$tmp/signed_pointer_order.ir" <<'EOF'
+ir 1
+target riscv64-linux-lp64
+func @compare(%left: ptr, %right: ptr) -> i32 {
+entry:
+  %result = cmp gt.s ptr %left, %right
+  ret %result
+}
+EOF
+reject 'unsupported comparison: gt.s' --emit=ir -O1 "$tmp/signed_pointer_order.ir"
 sed 's/%dead_value = mul.wrap.i32/%dead_value = unknown.i32/' tests/ir/optimize.ir > "$tmp/bad.ir"
 reject 'target lacks arithmetic rule: unknown.i32' --emit=ir -O1 "$tmp/bad.ir"
 sed 's/store i32 %slot, 123/store i32 %undefined, 123/' tests/ir/optimize.ir > "$tmp/bad.ir"

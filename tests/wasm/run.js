@@ -53,6 +53,10 @@ for (const name of ["dead-parameters-0", "dead-parameters-1"]) {
     assert.throws(() => program.checked(0n), WebAssembly.RuntimeError);
 }
 
+for (const name of ["constant-normalization-0", "constant-normalization-1"]) {
+    assert.equal(exportsOf(name, ["run"]).run(), 42);
+}
+
 const span = exportsOf("span", ["read"], [1, 3, 5, 6, 7, 10]);
 assert.equal(span.read(1), 42);
 assert.throws(() => span.read(3), WebAssembly.RuntimeError);

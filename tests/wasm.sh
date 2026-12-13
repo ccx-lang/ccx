@@ -30,6 +30,13 @@ for opt in 0 1; do
     "$ccx" --emit=exe "-O$opt" --wasm-export=run=main --wasm-export=checked=checked \
         "$tmp/dead_parameters.ir" -o "$output/dead-parameters-$opt.wasm"
 done
+sed 's/^target .*/target wasm32-none/' tests/ir/constant_normalization.ir > "$tmp/constant_normalization.ir"
+for opt in 0 1; do
+    "$ccx" --emit=exe "-O$opt" --wasm-export=run=main "$tmp/constant_normalization.ir" \
+        -o "$output/constant-normalization-$opt.wasm"
+done
+"$ccx" --emit=ir -O1 "$tmp/constant_normalization.ir" -o "$tmp/normalized_wasm.ir"
+grep -Fxq '  %scaled = shl.i64 %input, 4' "$tmp/normalized_wasm.ir"
 cat > "$tmp/span.ccx" <<'EOF'
 module tests.span32;
 
@@ -424,7 +431,7 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions dead-parameters-0 dead-parameters-1 span unreachable flow dispatch stack-operands-0 stack-operands-1 full-locals module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single function-limit-linked; do
+for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions dead-parameters-0 dead-parameters-1 constant-normalization-0 constant-normalization-1 span unreachable flow dispatch stack-operands-0 stack-operands-1 full-locals module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single function-limit-linked; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;

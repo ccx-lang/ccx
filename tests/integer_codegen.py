@@ -20,12 +20,12 @@ COUNTS = {
         "hashmap": (14, 0), "mandelbrot": (25, 0), "particles": (12, 0), "vm": (254, 3),
     },
     "riscv64-linux-lp64": {
-        "fib": (42, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (75, 53), "sort": (25, 18),
-        "hashmap": (36, 22), "mandelbrot": (76, 50), "particles": (31, 16), "vm": (477, 261),
+        "fib": (40, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (75, 53), "sort": (24, 18),
+        "hashmap": (36, 22), "mandelbrot": (76, 50), "particles": (31, 16), "vm": (476, 261),
     },
     "x86-64-linux-lp64": {
-        "fib": (46, 26), "sieve": (34, 17), "matmul": (55, 34), "collatz": (89, 53), "sort": (30, 18),
-        "hashmap": (43, 22), "mandelbrot": (94, 50), "particles": (30, 16), "vm": (573, 261),
+        "fib": (44, 26), "sieve": (34, 17), "matmul": (55, 34), "collatz": (89, 53), "sort": (29, 18),
+        "hashmap": (43, 22), "mandelbrot": (94, 50), "particles": (30, 16), "vm": (572, 261),
     },
 }
 
@@ -34,6 +34,7 @@ INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 BRANCH_TARGET = re.compile(r"(?:^|,\s*)0x([0-9a-f]+) <")
 ARM_SP = re.compile(r"\[(sp|x29)\b")
 X86_SP = re.compile(r"\([^)]*%(rsp|rbp)\b")
+NEGATIVE_ONE = re.compile(r"(?<!\S)\$?-(?:0x)?1(?=,|\s|$)")
 X86_STORE = re.compile(r",\s*(?:-?0x[0-9a-f]+)?\(")
 
 
@@ -113,7 +114,10 @@ def partition_loop(body):
     # The right pivot scan combines an unsigned key comparison with index decrement.
     def right_scan(region):
         opcodes = {op for _, op, _ in region}
-        return bool(opcodes & {"b.lo", "b.hs", "cset", "setb", "sltu"}) and bool(opcodes & {"sub", "subq"})
+        decrement = opcodes & {"sub", "subq"} or any(
+            op in {"addi", "addq"} and NEGATIVE_ONE.search(operands) for _, op, operands in region
+        )
+        return bool(opcodes & {"b.lo", "b.hs", "cset", "setb", "sltu"}) and bool(decrement)
 
     return innermost_loop(body, right_scan, "quicksort")
 

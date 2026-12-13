@@ -289,6 +289,7 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
         {"function", "fold_guarded_branches", 6},
         {"function", "optimize_loop_regions", 6},
         {"function", "merge_linear_blocks", 6},
+        {"function", "normalize_integer_constants", 6},
         {"loop", "normalize", 6},
         {"loop", "unroll", 1},
         {"loop", "hoist_heap_views", 1},
@@ -302,6 +303,7 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
         {"after-inline", "fold_guarded_branches", 2},
         {"after-inline", "optimize_loop_regions", 2},
         {"after-inline", "merge_linear_blocks", 2},
+        {"after-inline", "normalize_integer_constants", 2},
         {"after-inline-loop", "normalize", 2},
         {"validation", "output", 1}
     };
@@ -323,7 +325,8 @@ static void record_inliner_analysis(void *state, const char *name, unsigned hits
     unsigned row = (unsigned)report[3]++;
     assert(row < sizeof names / sizeof names[0] && !abi::strcmp(name, names[row]));
     unsigned expected = row ? 1 : 8;
-    unsigned reuse = row == 0 || row == 1;
+    /* Constant normalization reuses reachability on each initial and post-inline run. */
+    unsigned reuse = row == 0 ? expected + 1 : row == 1;
     assert(hits == expected - (row == 3) + reuse && rebuilds == expected);
 }
 
@@ -354,7 +357,7 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
         owners.functions[i] = 1;
     report[1] = abi::host_monotonic_ns();
     abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
-    assert(report[0] == 23 && report[3] == 4);
+    assert(report[0] == 25 && report[3] == 4);
     assert(report[2] <= abi::host_monotonic_ns() - report[1]);
     const types::Function *f = function("caller");
     check_tables(f);
@@ -557,7 +560,7 @@ void preserves_unrolled_effect_order_and_final_header_values(void)
     for (unsigned i = 0; i < 6; ++i)
         literal(&fixed->op[i].args[0], i + 1);
     exit_to(fixed, "entry", 0, "exit");
-    literal(&defining(fixed, "answer")->args[0], 42);
+    literal(&defining(fixed, "answer")->args[1], 42);
     const types::Operation *trace = defining(fixed, "head_trace");
     assert(trace->kind == types::CALL && !abi::strcmp(trace->name, "tick"));
     named(&defining(fixed, "difference")->args[0], "head_trace");
@@ -1030,7 +1033,7 @@ void promotes_scalar_slots(void)
     optimize(text);
     f = function("main");
     assert(block(f, "join")->argc == 32 && !defined(f, "a"));
-    literal(&defining(f, "sum1")->args[0], 42);
+    literal(&defining(f, "sum1")->args[1], 42);
 }
 
 /* Integer operations fold at their own width, wrap, and keep sign-extended results. */
@@ -1502,8 +1505,8 @@ void promotes_disjoint_aggregate_fields(void)
     named(&call->args[1], "p");
     f = function("partial");
     assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 1 && count(f, types::STORE) == 1);
-    literal(&defining(f, "sum")->args[0], 17);
-    named(&defining(f, "sum")->args[1], "b");
+    literal(&defining(f, "sum")->args[1], 17);
+    named(&defining(f, "sum")->args[0], "b");
 }
 
 #test
@@ -2975,6 +2978,18 @@ void propagates_scalar_identities(void)
     f = function("across");
     assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
     named(&last(f, "entry")->payload.edges[0].args[0], "p");
+    optimize(abi::host_read("tests/ir/constant_normalization.ir"));
+    f = function("rescale");
+    named(&defining(f, "fifteen")->args[0], "x");
+    literal(&defining(f, "fifteen")->args[1], 15);
+    named(&defining(f, "sixteen")->args[0], "n");
+    literal(&defining(f, "sixteen")->args[1], 4);
+    assert(!defined(f, "triple") && !defined(f, "twice") && !defined(f, "s31") && !defined(f, "s32"));
+    f = function("dominating_scale");
+    named(&defining(f, "combined_scale")->args[0], "input");
+    literal(&defining(f, "combined_scale")->args[1], 15);
+    assert(!defined(f, "component"));
+    assert(abi::ir_block(f, "calculate") < 0);
 }
 
 #test
@@ -3129,7 +3144,7 @@ void reuses_only_matching_local_pure_expressions(void)
     op = defining(f, "combined");
     named(&op->args[0], "v1");
     named(&op->args[1], "v20");
-    literal(&defining(f, "recompute")->args[1], 1024);
+    literal(&defining(f, "recompute")->args[1], -1024);
 }
 
 #test
@@ -3196,8 +3211,8 @@ void folds_proven_integer_ranges(void)
     assert(f->operations == 1);
     literal(&last(f, "entry")->args[0], 1);
     f = function("join");
-    literal(&defining(f, "result")->args[0], 1);
-    named(&defining(f, "result")->args[1], "unknown");
+    literal(&defining(f, "result")->args[1], 1);
+    named(&defining(f, "result")->args[0], "unknown");
     named(&defining(f, "unknown")->args[0], "value");
 }
 

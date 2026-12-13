@@ -265,7 +265,8 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
 # stack-forwarding bound edit has the same result for resolved operands.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
 expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 97% \(233 killed, 7 survived, 0 uncovered, 0 errors\)$' \
+    '^Mutation score: 97% \(237 killed, 7 survived, 0 uncovered, 0 errors\)$' \
+    'ccx\.wasm::comparison add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::emits_only_supported_integer_comparisons' \
     'ccx\.wasm::find_stack_values ne -> eq by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
     'ccx\.wasm::declare_locals lt\.u -> lt-or-equal by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
     'ccx\.wasm::operation add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::dispatches_one_block_with_a_backedge' \

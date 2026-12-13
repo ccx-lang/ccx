@@ -4,7 +4,7 @@ static types::Module inline_module;
 
 #test
 #mutate[abi::ir_fold_operation, return]
-#mutate[fold_compare, return]
+#mutate[fold_compare, arithmetic, return]
 #mutate[fold_binary, shift]
 #mutate[simplify_scalar, unary]
 void distinguishes_literal_and_identical_value_comparisons(void)
@@ -20,6 +20,10 @@ void distinguishes_literal_and_identical_value_comparisons(void)
     assert(abi::ir_fold_operation(&op, &answer) && answer == 1);
     abi::strcpy(op.name, "lt.u");
     assert(abi::ir_fold_operation(&op, &answer) && answer == 0);
+    abi::strcpy(op.name, "gt.s");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 0);
+    abi::strcpy(op.name, "gt.u");
+    assert(abi::ir_fold_operation(&op, &answer) && answer == 1);
 
     abi::strcpy(op.args[0].name, "value");
     abi::strcpy(op.args[1].name, "value");
@@ -38,6 +42,127 @@ void distinguishes_literal_and_identical_value_comparisons(void)
     assert(abi::ir_fold_operation(&op, &answer) && answer == -8);
     abi::strcpy(op.name, "shr.u.i64");
     assert(abi::ir_fold_operation(&op, &answer) && answer == 9223372036854775800LL);
+}
+
+#test
+#mutate[reduce_power_of_two_multiply, arithmetic, comparison, bitwise, return, shift]
+#mutate[fits_binary_constant, return]
+void reduces_only_encodable_power_of_two_factors(void)
+{
+    types::Target target = {0};
+    types::Operation op = {0};
+    op.kind = types::BINARY;
+    op.type = types::I64;
+    abi::strcpy(op.name, "mul.wrap.i64");
+    abi::strcpy(op.args[0].name, "input");
+    op.args[1].data.integer = 16;
+    target.format = types::OBJECT_ELF;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "mul.wrap.i64") && value_is(&op.args[1], 16));
+
+    target.format = types::OBJECT_WASM;
+    op.args[1].data.integer = 0;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    op.args[1].data.integer = 1;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    op.args[1].data.integer = 3;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    abi::strcpy(op.args[1].name, "factor");
+    assert(!reduce_power_of_two_multiply(&op, &target));
+
+    op.args[1].name[0] = 0;
+    op.args[0].name[0] = 0;
+    op.args[1].data.integer = 8;
+    assert(!reduce_power_of_two_multiply(&op, &target));
+    abi::strcpy(op.args[0].name, "input");
+    op.args[1].data.integer = -9223372036854775807LL - 1;
+    assert(reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "shl.i64") && value_is(&op.args[1], 63));
+
+    op.type = types::I32;
+    abi::strcpy(op.name, "mul.wrap.i32");
+    op.args[1].data.integer = -2147483647 - 1;
+    assert(reduce_power_of_two_multiply(&op, &target));
+    assert(!abi::strcmp(op.name, "shl.i32") && value_is(&op.args[1], 31));
+}
+
+#test
+#mutate[combine_constant_scaling, arithmetic, comparison, return, unary]
+void retains_shifts_outside_the_composition_range(void)
+{
+    types::Parser parser;
+    types::Target target = {0};
+    abi::parser_init(&parser, "scaling_ranges.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @scale(%input: i64) -> i64 {\nentry:\n"
+        "  %wide = shl.i64 %input, 64\n  %late = shl.i64 %wide, 1\n"
+        "  %first = shl.i64 %input, 1\n  %overshift = shl.i64 %first, 64\n"
+        "  %combined = shl.i64 %first, 3\n"
+        "  %step = add.wrap.i64 %input, 1\n  %offset = shl.i64 %step, 3\n"
+        "  ret %combined\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    target.format = types::OBJECT_WASM;
+    assert(!combine_constant_scaling(f, &f->op[0], BIN_SHL, &target));
+    assert(!combine_constant_scaling(f, &f->op[1], BIN_SHL, &target));
+    assert(!combine_constant_scaling(f, &f->op[3], BIN_SHL, &target));
+    assert(!combine_constant_scaling(f, &f->op[6], BIN_SHL, &target));
+    target.format = types::OBJECT_ELF;
+    assert(!combine_constant_scaling(f, &f->op[4], BIN_SHL, &target));
+    assert(!abi::strcmp(f->op[4].args[0].name, "first") && value_is(&f->op[4].args[1], 3));
+    target.format = types::OBJECT_WASM;
+    assert(combine_constant_scaling(f, &f->op[4], BIN_SHL, &target));
+    assert(!abi::strcmp(f->op[4].args[0].name, "input") && value_is(&f->op[4].args[1], 4));
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[normalize_integer_constants, arithmetic, comparison, bitwise, return, unary]
+#mutate[clean_changed_values, return]
+void normalizes_constant_operands_and_reports_control_flow_changes(void)
+{
+    types::Parser parser;
+    types::Target target = {0};
+    PassState state = {0};
+    target.format = types::OBJECT_WASM;
+    state.target = &target;
+    abi::parser_init(&parser, "constant_operands.ir",
+        "ir 1\ntarget wasm32-none\n"
+        "func @ops(%x: i64, %n: i32, %trace: ptr) -> void {\nentry:\n"
+        "  %order = cmp gt.s i64 1, %x\n  %equal = cmp eq i64 7, %x\n"
+        "  %difference = sub.wrap.i64 %x, 1099511627779\n  %narrow = sub.wrap.i32 %n, 3\n"
+        "  %first = mul.wrap.i64 %x, 2\n  %chain = mul.wrap.i64 %first, 4\n"
+        "  store volatile i32 %trace, %order\n  store volatile i32 %trace, %equal\n"
+        "  store volatile i64 %trace, %difference\n  store volatile i32 %trace, %narrow\n"
+        "  store volatile i64 %trace, %chain\n  ret\n}\n"
+        "func @forward(%n: i64) -> i64 {\nentry:\n  br source\n"
+        "use:\n  %answer = mul.wrap.i64 %factor, 5\n  ret %answer\n"
+        "source:\n  %factor = mul.wrap.i64 3, %n\n  br use\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    assert(normalize_integer_constants(f, &state) == PRESERVE_CONTROL_FLOW);
+    abi::ir_validate(&inline_module);
+    const char *names[] = {"order", "equal", "difference", "narrow", "chain"};
+    const char *opcodes[] = {"lt.s", "eq", "add.wrap.i64", "add.wrap.i32", "shl.i64"};
+    const types::int64_t literals[] = {1, 7, -1099511627779L, -3, 3};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        int id = abi::ir_value(f, names[i]);
+        assert(id >= 0 && f->def[id].order >= 0);
+        const types::Operation *op = &f->op[f->def[id].order];
+        assert(!abi::strcmp(op->name, opcodes[i]));
+        assert(!abi::strcmp(op->args[0].name, i == 3 ? "n" : "x"));
+        assert(value_is(&op->args[1], literals[i]));
+    }
+    assert(abi::ir_value(f, "first") < 0);
+
+    f = inline_module.functions[1];
+    preserve_analyses(&state.flow, 0);
+    assert(normalize_integer_constants(f, &state) == 0);
+    abi::ir_validate(&inline_module);
+    assert(f->blocks == 2 && abi::ir_block(f, "source") < 0);
+    abi::ir_free_module(&inline_module);
 }
 
 #test

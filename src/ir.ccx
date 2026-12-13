@@ -1198,7 +1198,9 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 check_value(f, names, &dom, b, i, &op->args[1], op->type, pass);
                 if (op->kind == types::COMPARE && abi::strcmp(op->name, "eq") &&
                     abi::strcmp(op->name, "ne") && abi::strcmp(op->name, "lt.u") &&
-                    (abi::strcmp(op->name, "lt.s") || op->type == types::PTR))
+                    abi::strcmp(op->name, "gt.u") &&
+                    (op->type == types::PTR ||
+                     (abi::strcmp(op->name, "lt.s") && abi::strcmp(op->name, "gt.s"))))
                     invalid_ir(pass, op->loc, "unsupported comparison", op->name);
             } else if (op->kind == types::ALLOC) {
                 if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))

@@ -772,12 +772,13 @@ static int fold_compare(const types::Operation *op, types::int64_t *answer)
 {
     if (op->args[1].name[0])
         return 0;
-    types::int64_t a = op->args[0].data.integer, b = op->args[1].data.integer;
+    unsigned reverse = op->name[0] == 'g';
+    types::int64_t a = op->args[reverse].data.integer, b = op->args[1 - reverse].data.integer;
     if (!abi::strcmp(op->name, "eq"))
         *answer = a == b;
     else if (!abi::strcmp(op->name, "ne"))
         *answer = a != b;
-    else if (!abi::strcmp(op->name, "lt.s"))
+    else if (op->name[3] == 's')
         *answer = a < b;
     else
         *answer = (types::uint64_t)a < (types::uint64_t)b;
@@ -880,12 +881,13 @@ static int fold_range_comparison(const ValuePropagation *p, const types::Operati
     if (op->type == types::PTR)
         return 0;
     width = op->type == types::I32 ? 32 : 64;
-    operand_range(p, &op->args[0], width, &a);
-    operand_range(p, &op->args[1], width, &b);
-    if (!abi::strcmp(op->name, "lt.u")) {
+    unsigned reverse = op->name[0] == 'g';
+    operand_range(p, &op->args[reverse], width, &a);
+    operand_range(p, &op->args[1 - reverse], width, &b);
+    if (op->name[2] == '.' && op->name[3] == 'u') {
         unsigned_order(&a, width);
         unsigned_order(&b, width);
-    } else if (abi::strcmp(op->name, "lt.s")) {
+    } else if (op->name[2] != '.') {
         if (a.upper >= b.lower && b.upper >= a.lower)
             return 0;
         *answer = !abi::strcmp(op->name, "ne");
@@ -1696,12 +1698,12 @@ static unsigned simplify_control_flow(types::Function *f, PassState *state)
     return clean_control_flow(f, state, CLEAN_FORWARDERS);
 }
 
-static unsigned clean_changed_values(types::Function *f, PassState *state)
+static unsigned clean_changed_values(types::Function *f, PassState *state, unsigned mode)
 {
     abi::memset(state->removed, 0, sizeof state->removed);
     preserve_analyses(&state->flow, propagate_values(f, state));
     preserve_analyses(&state->flow, simplify_branches(f, state));
-    return clean_control_flow(f, state, CLEAN_PARAMETERS);
+    return clean_control_flow(f, state, mode);
 }
 
 static unsigned merge_linear_blocks(types::Function *f, PassState *state)
@@ -1781,7 +1783,7 @@ static unsigned merge_linear_blocks(types::Function *f, PassState *state)
     f->blocks = f->block_capacity = written;
     output.replace(f);
     preserve_analyses(&state->flow, 0);
-    return clean_changed_values(f, state);
+    return clean_changed_values(f, state, CLEAN_PARAMETERS);
 }
 
 typedef struct {
@@ -3460,7 +3462,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
 finished:
     if (changed) {
         profile_loop_phase(state->loop_profile, LOOP_CLEANUP);
-        preserve_analyses(analysis, clean_changed_values(f, state));
+        preserve_analyses(analysis, clean_changed_values(f, state, CLEAN_PARAMETERS));
     }
     profile_loop_phase(state->loop_profile, LOOP_PHASES);
     return PRESERVE_CONTROL_FLOW;
@@ -3938,6 +3940,119 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
     out.replace(f);
 }
 
+static int fits_binary_constant(const types::Target *target, const char *name, types::int64_t value)
+{
+    if (target->format == types::OBJECT_WASM)
+        return 1;
+    const types::Rule *rule = abi::target_rule(target, name);
+    types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], value};
+    return rule && abi::target_fits(target, rule, operands);
+}
+
+static int combine_constant_scaling(const types::Function *f, types::Operation *op, Binary binary,
+                                    const types::Target *target)
+{
+    if ((binary != BIN_MUL && binary != BIN_SHL) || !op->args[0].name[0] || op->args[1].name[0])
+        return 0;
+    int order = f->def[abi::ir_value(f, op->args[0].name)].order;
+    if (order < 0)
+        return 0;
+    const types::Operation *inner = &f->op[order];
+    if (inner->type != op->type || binary_operation(inner) != binary || inner->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t a = (types::uint64_t)inner->args[1].data.integer;
+    types::uint64_t b = (types::uint64_t)op->args[1].data.integer;
+    types::Value source = inner->args[0];
+    types::int64_t literal;
+    if (binary == BIN_MUL) {
+        literal = signed_value(a * b, width);
+    } else {
+        if (a >= width || b >= width)
+            return 0;
+        literal = (types::int64_t)(a + b);
+        if (literal >= (types::int64_t)width) {
+            /* Each original shift is in range, but their composition is zero. */
+            source = (types::Value){source.loc, "", {0}};
+            literal = 0;
+        }
+    }
+    if (target->format != types::OBJECT_WASM) {
+        char rule_name[types::NAME_SIZE + 4];
+        abi::strcpy(rule_name, op->name);
+        abi::strcat(rule_name, ".reg");
+        if (!abi::target_rule(target, rule_name)) {
+            abi::strcpy(rule_name + abi::strlen(op->name), ".imm");
+            if (!fits_binary_constant(target, rule_name, literal))
+                return 0;
+        }
+    }
+    op->args[0] = source;
+    op->args[1].data.integer = literal;
+    return 1;
+}
+
+static int reduce_power_of_two_multiply(types::Operation *op, const types::Target *target)
+{
+    if (!op->args[0].name[0] || op->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t factor = (types::uint64_t)op->args[1].data.integer & bit_mask(width);
+    if (factor < 2 || (factor & (factor - 1)))
+        return 0;
+    unsigned shift = 0;
+    while (factor > 1) {
+        ++shift;
+        factor >>= 1;
+    }
+    const char *rule = op->type == types::I32 ? "shl.i32.imm" : "shl.i64.imm";
+    if (!fits_binary_constant(target, rule, (types::int64_t)shift))
+        return 0;
+    abi::strcpy(op->name, op->type == types::I32 ? "shl.i32" : "shl.i64");
+    op->args[1].data.integer = shift;
+    return 1;
+}
+
+static unsigned normalize_integer_constants(types::Function *f, PassState *state)
+{
+    int changed = 0;
+    const Reachability *reachable = analyze_reachability(&state->flow, f);
+    /* Visit dominating definitions first, even if their blocks are printed later. */
+    for (unsigned order = 0; order < reachable->count; ++order) {
+        const types::Block *block = &f->block[reachable->sequence[order]];
+        for (unsigned i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            if (op->kind != types::BINARY && op->kind != types::COMPARE)
+                continue;
+            Binary binary = binary_operation(op);
+            int ordered = op->kind == types::COMPARE && op->name[2] == '.';
+            if (!op->args[0].name[0] && op->args[1].name[0] && (ordered || commutative_expression(op, binary))) {
+                types::Value first = op->args[0];
+                op->args[0] = op->args[1];
+                op->args[1] = first;
+                if (ordered)
+                    op->name[0] = op->name[0] == 'l' ? 'g' : 'l';
+                changed = 1;
+            } else if (binary == BIN_SUB && op->args[0].name[0] && !op->args[1].name[0]) {
+                unsigned width = op->type == types::I32 ? 32 : 64;
+                types::int64_t negative = signed_value(0 - (types::uint64_t)op->args[1].data.integer, width);
+                const char *add_immediate = op->type == types::I32 ? "add.wrap.i32.imm" : "add.wrap.i64.imm";
+                if (fits_binary_constant(state->target, add_immediate, negative)) {
+                    abi::strcpy(op->name, op->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
+                    op->args[1].data.integer = negative;
+                    changed = 1;
+                }
+            }
+            changed |= combine_constant_scaling(f, op, binary, state->target);
+            if (binary == BIN_MUL && reduce_power_of_two_multiply(op, state->target)) {
+                changed = 1;
+                combine_constant_scaling(f, op, BIN_SHL, state->target);
+            }
+        }
+    }
+    return changed ? clean_changed_values(f, state, CLEAN_FORWARDERS) : PRESERVE_CONTROL_FLOW;
+}
+
 /* Return the analyses still valid at exit. Changes followed by another
    analysis query must invalidate the affected results within the pass. */
 typedef unsigned (*FunctionPassRun)(types::Function *, PassState *);
@@ -3954,7 +4069,8 @@ static const FunctionPass basic_passes[] = {
     {"simplify_control_flow", simplify_control_flow},
     {"fold_guarded_branches", fold_guarded_branches},
     {"optimize_loop_regions", optimize_loop_regions},
-    {"merge_linear_blocks", merge_linear_blocks}
+    {"merge_linear_blocks", merge_linear_blocks},
+    {"normalize_integer_constants", normalize_integer_constants}
 };
 
 static const FunctionPass wasm_local_passes[] = {

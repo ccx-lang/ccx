@@ -679,13 +679,13 @@ impl HostIR {
     void comparison(const types::Operation *op)
     {
         const char *cast = "";
-        if (!abi::strcmp(op->name, "lt.s"))
+        if (op->name[2] == '.' && op->name[3] == 's')
             cast = op->type == types::I32 ? "(int32_t)" : "(int64_t)";
         else if (op->type == types::PTR)
             cast = "(uintptr_t)";
         self->text->append(cast);
         self->operand(&op->args[0], op->type);
-        self->text->append(!abi::strcmp(op->name, "eq") ? " == " : !abi::strcmp(op->name, "ne") ? " != " : " < ");
+        self->text->append(!abi::strcmp(op->name, "eq") ? " == " : !abi::strcmp(op->name, "ne") ? " != " : op->name[0] == 'g' ? " > " : " < ");
         self->text->append(cast);
         self->operand(&op->args[1], op->type);
     }

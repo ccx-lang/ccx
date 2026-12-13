@@ -128,7 +128,7 @@ static unsigned compare_condition(const types::Operation *op, int invert)
         return invert ? types::BRANCH_NE : types::BRANCH_EQ;
     if (!abi::strcmp(op->name, "ne"))
         return invert ? types::BRANCH_EQ : types::BRANCH_NE;
-    if (!abi::strcmp(op->name, "lt.s"))
+    if (op->name[3] == 's')
         return invert ? types::BRANCH_GE_S : types::BRANCH_LT_S;
     return invert ? types::BRANCH_GE_U : types::BRANCH_LT_U;
 }
@@ -1704,9 +1704,10 @@ impl Emitter {
     void compare(const types::Operation *op)
     {
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
-        self->read_value(&op->args[0], a);
-        self->read_value(&op->args[1], b);
-        if (!abi::strcmp(op->name, "lt.s") || !abi::strcmp(op->name, "lt.u")) {
+        unsigned reverse = op->name[0] == 'g';
+        self->read_value(&op->args[reverse], a);
+        self->read_value(&op->args[1 - reverse], b);
+        if (op->name[2] == '.') {
             self->emit(op->name[3] == 's' ? "cmp.lt.s" : "cmp.lt.u", op->loc, a, b);
         } else {
             self->emit("cmp.diff", op->loc, a, b);
@@ -1720,8 +1721,9 @@ impl Emitter {
         const types::Target *t = self->target;
         const types::Rule *rule = &t->rules.entries[t->optimization.compare_flags - 1];
         unsigned a = t->scratch[0], b = t->scratch[1];
-        unsigned left = self->value_register(&op->args[0], a, OPERAND_ASSIGNED);
-        unsigned right = self->value_register(&op->args[1], b, OPERAND_ASSIGNED);
+        unsigned reverse = op->name[0] == 'g';
+        unsigned left = self->value_register(&op->args[reverse], a, OPERAND_ASSIGNED);
+        unsigned right = self->value_register(&op->args[1 - reverse], b, OPERAND_ASSIGNED);
         if (!self->fits_operands(rule, left, right, 0)) {
             self->move_register(op->loc, a, left);
             self->move_register(op->loc, b, right);
