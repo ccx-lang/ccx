@@ -313,7 +313,7 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
         t.append(";\n");
     }
     for (i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         t.append(f->internal ? "\nlocal " : "\n");
         t.append(f->declared ? "extern @" : "func @");
         t.append(f->name);
@@ -521,7 +521,7 @@ impl HostIR {
         int function = abi::ir_function(self->module, name);
         self->text->append("(uintptr_t)&");
         if (function >= 0) {
-            const types::Function *f = &self->module->functions[function];
+            const types::Function *f = self->module->functions[function];
             self->index(host_has_c_wrapper(f) ? "ccx_export" : "ccx_f", (unsigned)function);
         } else {
             self->index("ccx_g", (unsigned)abi::ir_global(self->module, name));
@@ -557,8 +557,8 @@ impl HostIR {
     void call(const types::Operation *op)
     {
         int indirect = op->kind == types::ICALL;
-        const types::Function *f = indirect ? nullptr
-                                            : &self->module->functions[abi::ir_function(self->module, op->name)];
+        unsigned id = indirect ? 0 : (unsigned)abi::ir_function(self->module, op->name);
+        const types::Function *f = indirect ? nullptr : self->module->functions[id];
         int native = indirect || f->declared;
         int native_result = native && op->return_layout.size;
         int indirect_result = !native && op->return_layout.size;
@@ -583,7 +583,7 @@ impl HostIR {
             self->operand(&op->payload.call.callee, types::PTR);
             self->text->append(")");
         } else {
-            self->index("ccx_f", (unsigned)(f - self->module->functions));
+            self->index("ccx_f", id);
         }
         self->text->append("(");
         if (indirect_result)
@@ -944,7 +944,7 @@ static void host_abi_layouts(HostIR *writer)
     const types::Module *m = writer->module;
     unsigned seen[types::MAX_BYVAL + 1] = {0};
     for (unsigned i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         host_abi_layout(writer, seen, f->return_layout);
         for (unsigned a = 0; a < f->argc; ++a)
             host_abi_layout(writer, seen, f->def[a].byval);
@@ -1135,7 +1135,7 @@ extern "C" void ir_write_host_c(const types::Module *m, const types::Target *tar
     host_preamble(&text, target);
     host_abi_layouts(&writer);
     for (unsigned i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         text.append(f->declared ? "extern " : "static ");
         writer.signature(f, "ccx_f", i, f->declared);
         if (f->declared)
@@ -1159,9 +1159,9 @@ extern "C" void ir_write_host_c(const types::Module *m, const types::Target *tar
     for (unsigned i = 0; i < m->global_count; ++i)
         host_global(&writer, i, 1);
     for (unsigned i = 0; i < m->count; ++i)
-        if (!m->functions[i].declared) {
-            host_body(&writer, &m->functions[i], i);
-            host_wrapper(&writer, &m->functions[i], i);
+        if (!m->functions[i]->declared) {
+            host_body(&writer, m->functions[i], i);
+            host_wrapper(&writer, m->functions[i], i);
         }
     abi::host_write(path, text.data, text.size, 0);
     abi::host_resize(text.data, 0);

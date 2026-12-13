@@ -786,12 +786,9 @@ static int add_function(Frontend *c, source::Location loc, const char *symbol, c
                 abi::fail(loc, "incompatible function parameter type", symbol);
         return id;
     }
-    if (c->module->count == types::MAX_FUNCS)
-        abi::fail(loc, "too many functions", nullptr);
-    id = (int)c->module->count++;
+    id = (int)c->module->count;
+    f = abi::ir_append_function(c->module, loc);
     c->prototypes[id] = *sig;
-    f = &c->module->functions[id];
-    f->loc = loc;
     f->declared = 1;
     f->argc = sig->argc;
     f->result = abi_type(c, sig->result, &f->return_layout, loc);
@@ -1054,7 +1051,7 @@ static void declare_method(Frontend *c, const Record *r, Member *m, const Declar
     char symbol[types::NAME_SIZE];
     method_name(symbol, r->name, m->name, loc);
     m->method = add_function(c, loc, symbol, &decl->type);
-    c->module->functions[m->method].internal = !r->public_layout;
+    c->module->functions[m->method]->internal = !r->public_layout;
 }
 
 /*
@@ -1071,7 +1068,7 @@ static void publish_layout(Frontend *c, Record *r)
         const Member *m = &r->members[i];
         CType field = m->type;
         if (m->method >= 0) {
-            c->module->functions[m->method].internal = 0;
+            c->module->functions[m->method]->internal = 0;
             continue;
         }
         while (kind(c, field) == C_ARRAY)
@@ -1736,7 +1733,7 @@ impl Frontend {
         record->first = coverage->counters;
         record->kind = site;
         op = self->append(loc, types::CALL);
-        abi::strcpy(op->name, self->module->functions[*function - 1].name);
+        abi::strcpy(op->name, self->module->functions[*function - 1]->name);
         op->type = types::VOID;
         op->argc = count;
         op->args[0] = integer(loc, coverage->counters);
@@ -1934,8 +1931,8 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
 
 static Expr call_fn(Frontend *c, unsigned id, const Expr *receiver, source::Location loc)
 {
-    usage_reference(c, c->module->functions[id].name);
-    const types::Function *f = &c->module->functions[id];
+    usage_reference(c, c->module->functions[id]->name);
+    const types::Function *f = c->module->functions[id];
     Expr e = call(c, &c->prototypes[id], f->name, receiver, nullptr, loc);
     if (f->no_return) {
         c->append(loc, types::UNREACHABLE);
@@ -2893,7 +2890,7 @@ static void host_method_call(Frontend *c, const Record *r, unsigned id, const ch
     c->unit->host_method_edits = 1;
     /* A call wrapping an earlier call at the same position must open first. */
     edit->order = -edit->order;
-    host_method_name(edit->text, c->module->functions[id].name);
+    host_method_name(edit->text, c->module->functions[id]->name);
     if (temporary) {
         abi::strcat(edit->text, "((struct ");
         abi::strcat(edit->text, abi::strrchr(r->name, '.') + 1);
@@ -5199,7 +5196,7 @@ static void statement(Frontend *c)
 static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigned origin, source::Location loc)
 {
     unsigned i, scope = c->local_count, previous_origin = c->reference_origin;
-    types::Function *f = &c->module->functions[id];
+    types::Function *f = c->module->functions[id];
     if (!f->declared || c->cached_function[id])
         abi::fail(loc, "duplicate C function definition", f->name);
     c->reference_origin = origin;
@@ -5300,7 +5297,7 @@ static int static_address(Frontend *c, CType type, const types::Global *object,
             symbol = c->module->globals[global].name;
             from = pointer(c, addressed ? source : array_element(c, source));
         } else if (function >= 0) {
-            symbol = c->module->functions[function].name;
+            symbol = c->module->functions[function]->name;
             from = pointer(c, function_type(c, &c->prototypes[function]));
         } else if (addressed) {
             abi::fail(loc, "static pointer initializer requires a symbol with static storage", p->text);
@@ -5529,7 +5526,7 @@ typedef struct {
 static void host_impl_signature(Frontend *c, const ImplMethod *method, const MethodSource *source,
                                 const char *tag)
 {
-    const types::Function *f = &c->module->functions[method->id];
+    const types::Function *f = c->module->functions[method->id];
     const char *body = method->body.token_start;
     types::Parser scan = source->signature, parameters = source->parameters;
     types::HostEdit *edit;
@@ -5655,7 +5652,7 @@ static void impl_block(Frontend *c)
         method_receiver(c, &method->decl, (unsigned)index, 1, loc);
         declare_method(c, r, m, &method->decl, loc);
         method->id = (unsigned)m->method;
-        method->origin = usage_definition(c, c->module->functions[method->id].name,
+        method->origin = usage_definition(c, c->module->functions[method->id]->name,
                                           types::DEF_FUNCTION, first_reference, loc);
         method->body = *p;
         if (c->host_c) {
@@ -5675,7 +5672,7 @@ static void impl_block(Frontend *c)
     for (i = 0; i < count; ++i) {
         ImplMethod *method = &methods[i];
         c->p = &method->body;
-        definition(c, method->id, &method->decl, method->origin, c->module->functions[method->id].loc);
+        definition(c, method->id, &method->decl, method->origin, c->module->functions[method->id]->loc);
     }
     c->p = p;
     if (count)
@@ -6003,7 +6000,7 @@ static void external(Frontend *c)
         m = r->find_member(member);
         if (!m || m->method < 0)
             abi::fail(loc, "method definition has no matching declaration", member);
-        abi::strcpy(symbol, c->module->functions[m->method].name);
+        abi::strcpy(symbol, c->module->functions[m->method]->name);
     } else {
         if (ordinary(c, id_text))
             abi::fail(loc, "declaration conflicts with a typedef name", id_text);
@@ -6048,14 +6045,14 @@ static void external(Frontend *c)
         method_receiver(c, &decl, (unsigned)method_record, 0, loc);
     id = find_function(c, symbol);
     if (id >= 0) {
-        internal = c->exporting ? 0 : c->module->functions[id].internal;
+        internal = c->exporting ? 0 : c->module->functions[id]->internal;
     }
     id = add_function(c, loc, symbol, &decl.type);
-    c->module->functions[id].internal = internal;
+    c->module->functions[id]->internal = internal;
     if (c->exporting && !c_abi)
         c->function_exports[id] = c->unit;
     if (attributes == FUNCTION_ATTRIBUTES_NORETURN) {
-        types::Function *f = &c->module->functions[id];
+        types::Function *f = c->module->functions[id];
         unsigned i;
         if (c->host_c)
             abi::strcpy(host_edit(c, declaration_start, declaration_start)->text, "_Noreturn ");
@@ -6172,14 +6169,14 @@ static void function_shapes(Frontend *c)
     if (c->module->layout & types::LAYOUT_POINTER32)
         basis = hash_size(basis, c->module->layout);
     for (i = 0; i < c->module->count; ++i)
-        c->module->functions[i].abi_shape = hash_prototype(c, basis, &c->prototypes[i]);
+        c->module->functions[i]->abi_shape = hash_prototype(c, basis, &c->prototypes[i]);
     for (i = 0; i < c->record_count; ++i) {
         const Record *r = &c->records[i];
         types::uint64_t layout_hash = hash_record(c, basis, r);
         for (j = 0; j < r->count; ++j) {
             int id = r->members[j].method;
             if (id >= 0)
-                c->module->functions[id].abi_shape =
+                c->module->functions[id]->abi_shape =
                     hash_prototype(c, layout_hash, &c->prototypes[id]);
         }
     }
@@ -6218,7 +6215,7 @@ impl InterfaceDigest {
     void function(unsigned id)
     {
         Frontend *c = self->frontend;
-        const types::Function *function = &c->module->functions[id];
+        const types::Function *function = c->module->functions[id];
         self->name(function->name);
         self->number(function->no_return);
         self->prototype(&c->prototypes[id]);
@@ -6402,7 +6399,7 @@ impl InterfaceWriter {
     void function(unsigned id)
     {
         Frontend *c = self->frontend;
-        const types::Function *f = &c->module->functions[id];
+        const types::Function *f = c->module->functions[id];
         int defined = c->owners->functions[id] == c->unit_index;
         int returns = 0;
         unsigned i;
@@ -6668,7 +6665,7 @@ impl InterfaceReader {
             foreign_name(c, c->unit, name)->explicit_no_return = (binding & SNAPSHOT_EXPLICIT_NORETURN) != 0;
         }
         id = (unsigned)add_function(c, self->loc, name, &prototype);
-        f = &c->module->functions[id];
+        f = c->module->functions[id];
         if ((flags & SNAPSHOT_DEFINITION) && (!f->declared || c->cached_function[id]))
             abi::fail(self->loc, "duplicate C function definition", name);
         if (flags & SNAPSHOT_NORETURN) {
@@ -6855,7 +6852,7 @@ static int restore_interface(Frontend *c, types::SourceModule *unit)
         const char *name = reader.name();
         unsigned no_return = reader.bounded(1);
         int id = find_function(c, name);
-        if (no_return != (unsigned)(id >= 0 && c->module->functions[id].no_return))
+        if (no_return != (unsigned)(id >= 0 && c->module->functions[id]->no_return))
             return 0;
     }
     while ((action = reader.bounded(SNAPSHOT_FOREIGN_GLOBAL)) != 0) {
@@ -6937,7 +6934,7 @@ static void host_method_linkage(Frontend *c, types::SourceModule *unit)
     unsigned i;
     for (i = 0; i < c->module->count; ++i) {
         unsigned edit = c->host_static_edits[i];
-        if (edit && !c->module->functions[i].internal)
+        if (edit && !c->module->functions[i]->internal)
             unit->host_edits[edit - 1].text[0] = 0;
         c->host_static_edits[i] = 0;
     }
@@ -7008,7 +7005,7 @@ static void usage_roots(Frontend *c, types::SourceModule *unit)
         int public;
         if (definition->flags & types::DEF_FUNCTION) {
             int function = find_function(c, definition->name);
-            public = !c->module->functions[function].internal;
+            public = !c->module->functions[function]->internal;
         } else {
             int object = find_global(c, definition->name);
             public = !c->module->globals[object].internal;
@@ -7050,7 +7047,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
                 abi::memset(&unit->usage, 0, sizeof unit->usage);
             }
             for (j = 0; j < m->count; ++j)
-                previous_no_return[j] = (unsigned char)(m->functions[j].no_return != 0);
+                previous_no_return[j] = (unsigned char)(m->functions[j]->no_return != 0);
         }
         parse_unit(c, &body, unit->text);
         if (unit->test_source)

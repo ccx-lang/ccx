@@ -111,6 +111,7 @@ typedef struct {
     ControlFlowAnalysis flow;
     /* Both function pipelines spend from the same per-function budget. */
     unsigned char bound_versions[types::MAX_FUNCS];
+    unsigned function_index;
     int fast_memcpy, split_aggregates, heap_views;
     unsigned pointer_width;
     const types::Target *target;
@@ -2805,7 +2806,7 @@ static int declare_heap_view(types::Module *m, source::Location loc)
         const char *symbol = heap_view_symbol(i);
         int id = abi::ir_function(m, symbol);
         if (id >= 0) {
-            const types::Function *f = &m->functions[id];
+            const types::Function *f = m->functions[id];
             if (f->internal || f->no_return || f->argc != 1 || f->result != (i ? types::PTR : types::I64) ||
                 f->def[0].type != types::I64 || f->def[0].byval.size || f->return_layout.size ||
                 f->def[0].narrow != types::ARG_DEFAULT)
@@ -2820,9 +2821,7 @@ static int declare_heap_view(types::Module *m, source::Location loc)
         return 0;
     for (unsigned i = 0; i < 2; ++i) {
         if (missing & (1U << i)) {
-            types::Function *f = &m->functions[m->count++];
-            abi::memset(f, 0, sizeof *f);
-            f->loc = loc;
+            types::Function *f = abi::ir_append_function(m, loc);
             f->declared = 1;
             f->argc = 1;
             f->result = i ? types::PTR : types::I64;
@@ -3346,7 +3345,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
             goto preserved;
         loops = analyze_loop_order(analysis, graph);
     }
-    unsigned char *versions = &state->bound_versions[f - state->module->functions];
+    unsigned char *versions = &state->bound_versions[state->function_index];
     while (*versions < BOUND_VERSIONS && version_bound_loop(f, state, graph, loops)) {
         ++*versions;
         abi::memset(state->removed, 0, sizeof state->removed);
@@ -3598,7 +3597,7 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target 
 {
     types::Module *image = nullptr;
     for (unsigned i = 0; i < count; ++i) {
-        const types::Function *f = &m->functions[ids[i]];
+        const types::Function *f = m->functions[ids[i]];
         if (!export_inline_candidate(f))
             continue;
         if (!image) {
@@ -3607,7 +3606,7 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target 
             abi::strcpy(image->target, m->target);
             image->layout = m->layout;
         }
-        types::Function *copy = &image->functions[image->count++];
+        types::Function *copy = abi::ir_append_function(image, f->loc);
         *copy = *f;
         copy->operand_pool = (types::OperandPool){0};
         copy->def_capacity = f->definitions;
@@ -3626,9 +3625,10 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target 
     abi::ir_prepare(image, target, types::OPT_BASIC);
     unsigned written = 0;
     for (unsigned i = 0; i < image->count; ++i) {
-        types::Function *f = &image->functions[i];
+        types::Function *f = image->functions[i];
         if (inline_candidate(f)) {
-            image->functions[written++] = *f;
+            image->functions[i] = image->functions[written];
+            image->functions[written++] = f;
         } else {
             abi::ir_free_function(f);
         }
@@ -3644,7 +3644,7 @@ static unsigned inline_bucket(const types::Module *m, const types::uint16_t *uni
                               const types::uint16_t *table, unsigned unit, const char *name)
 {
     unsigned slot = hash_name(2166136261U ^ unit, name) & (INLINE_BUCKETS - 1), id;
-    while ((id = table[slot]) && ((units && units[id - 1] != unit) || abi::strcmp(m->functions[id - 1].name, name)))
+    while ((id = table[slot]) && ((units && units[id - 1] != unit) || abi::strcmp(m->functions[id - 1]->name, name)))
         slot = (slot + 1) & (INLINE_BUCKETS - 1);
     return slot;
 }
@@ -3681,7 +3681,7 @@ static void load_imported_inline(ImportedInline *imports, const types::Module *m
     unsigned char active[types::MAX_FUNCS] = {0};
     unsigned char needed[types::MAX_FUNCS] = {0};
     for (unsigned i = 0; i < m->count; ++i)
-        if (!m->functions[i].declared && owners->functions[i])
+        if (!m->functions[i]->declared && owners->functions[i])
             active[owners->functions[i] - 1] = 1;
     for (unsigned u = 0; u < owners->module_count; ++u) {
         if (!active[u])
@@ -3716,10 +3716,10 @@ static void load_imported_inline(ImportedInline *imports, const types::Module *m
     if (imports->bodies) {
         abi::ir_validate(imports->bodies);
         for (unsigned i = 0; i < imports->bodies->count; ++i) {
-            const types::Function *body = &imports->bodies->functions[i];
+            const types::Function *body = imports->bodies->functions[i];
             int id = abi::ir_function(m, body->name);
             if (id < 0 || !export_inline_candidate(body) || !inline_candidate(body) ||
-                !inline_signature_matches(body, &m->functions[id]))
+                !inline_signature_matches(body, m->functions[id]))
                 abi::fail(body->loc, "invalid imported inline definition", body->name);
             unsigned slot = inline_bucket(imports->bodies, nullptr, imports->symbols, 0, body->name);
             imports->symbols[slot] = (types::uint16_t)(i + 1);
@@ -3730,7 +3730,7 @@ static void load_imported_inline(ImportedInline *imports, const types::Module *m
 static void plan_inline_calls(InlinePlan *plan, const types::Module *m, const types::ModuleOwnership *owners,
                               const types::uint16_t *table, const ImportedInline *imports, unsigned caller)
 {
-    const types::Function *f = &m->functions[caller];
+    const types::Function *f = m->functions[caller];
     plan->operations = f->operations;
     plan->definitions = f->definitions;
     for (unsigned i = 0; i < f->operations && plan->calls < INLINE_CALL_LIMIT; ++i) {
@@ -3742,14 +3742,14 @@ static void plan_inline_calls(InlinePlan *plan, const types::Module *m, const ty
         unsigned unit = owners->functions[caller];
         id = table[inline_bucket(m, owners->functions, table, unit, call->name)];
         if (id) {
-            callee = &m->functions[id - 1];
+            callee = m->functions[id - 1];
         } else if (imports->bodies) {
             unsigned slot = inline_bucket(imports->bodies, nullptr, imports->symbols, 0, call->name);
             unsigned found = imports->symbols[slot];
             if (!found || !directly_imports(owners->modules[unit - 1], imports->providers[found - 1]))
                 continue;
             id = types::MAX_FUNCS + found;
-            callee = &imports->bodies->functions[found - 1];
+            callee = imports->bodies->functions[found - 1];
         } else {
             continue;
         }
@@ -3827,9 +3827,9 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
         for (; i < end; ++i) {
             unsigned id = plan->callee[i];
             if (id > types::MAX_FUNCS)
-                write_inline_call(&out, f, &imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial);
+                write_inline_call(&out, f, imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial);
             else if (id)
-                write_inline_call(&out, f, &m->functions[id - 1], b, i, &serial);
+                write_inline_call(&out, f, m->functions[id - 1], b, i, &serial);
             else
                 out.operation(f, b, i);
         }
@@ -3868,9 +3868,11 @@ typedef struct {
     const types::IRProfile *profile;
 } Pipeline;
 
-static void run_function_passes(types::Function *f, PassState *state, const Pipeline *pipeline,
+static void run_function_passes(unsigned index, PassState *state, const Pipeline *pipeline,
                                 types::uint64_t *timings)
 {
+    types::Function *f = state->module->functions[index];
+    state->function_index = index;
     preserve_analyses(&state->flow, 0);
     abi::memset(state->removed, 0, sizeof state->removed);
     for (unsigned i = 0; i < pipeline->count; ++i) {
@@ -3895,20 +3897,20 @@ static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, 
        a new source of inline bodies. Eligible bodies contain no calls. */
     for (unsigned i = 0; i < m->count; ++i) {
         unsigned unit = owners->functions[i];
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         if (unit && f->internal && inline_candidate(f)) {
             table[inline_bucket(m, owners->functions, table, unit, f->name)] = (types::uint16_t)(i + 1);
             available[unit] = 1;
         }
     }
     for (unsigned i = 0; i < m->count; ++i) {
-        types::Function *f = &m->functions[i];
+        types::Function *f = m->functions[i];
         if (!f->declared && available[owners->functions[i]]) {
             InlinePlan plan = {0};
             plan_inline_calls(&plan, m, owners, table, &imports, i);
             if (plan.calls) {
                 apply_inline_plan(m, imports.bodies, f, &plan, state->fast_memcpy);
-                run_function_passes(f, state, pipeline, timings);
+                run_function_passes(i, state, pipeline, timings);
                 ++changed;
             }
         }
@@ -3955,12 +3957,12 @@ static void run_passes(types::Module *module, const types::Target *target, void 
     abi::memset(state.flow.versions, 0, sizeof state.flow.versions);
     abi::memset(state.flow.counts, 0, sizeof state.flow.counts);
     for (unsigned f = 0; f < module->count; ++f) {
-        types::Function *function = &module->functions[f];
+        types::Function *function = module->functions[f];
         if (function->declared)
             continue;
         if (target->format != types::OBJECT_WASM)
             check_target_operations(target, function);
-        run_function_passes(function, &state, pipeline, timings);
+        run_function_passes(f, &state, pipeline, timings);
         ++functions;
     }
     if (timings)

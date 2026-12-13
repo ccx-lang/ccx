@@ -313,6 +313,13 @@ export typedef struct {
     uint64_t abi_shape;
 } Function;
 
+export enum { IR_FUNCTION_PAGE_SIZE = 32 };
+
+export typedef struct FunctionPage {
+    struct FunctionPage *previous;
+    Function entries[IR_FUNCTION_PAGE_SIZE];
+} FunctionPage;
+
 export typedef struct {
     /* A block owns two edge slots. Both destinations and incoming links are one-based. */
     uint16_t target[2 * MAX_BLOCKS], next[2 * MAX_BLOCKS], incoming[MAX_BLOCKS];
@@ -357,8 +364,9 @@ export typedef struct {
 export typedef struct {
     char target[NAME_SIZE];
     unsigned layout;
-    unsigned count;
-    Function functions[MAX_FUNCS];
+    unsigned count, function_capacity;
+    Function **functions;
+    FunctionPage *function_pages;
     unsigned global_count;
     Global globals[MAX_GLOBALS];
     DataRelocation *relocations;

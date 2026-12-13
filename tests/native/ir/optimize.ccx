@@ -48,7 +48,7 @@ static types::Function *function(const char *name)
 {
     int index = abi::ir_function(&module, name);
     assert(index >= 0);
-    return &module.functions[index];
+    return module.functions[index];
 }
 
 /* Every definition records the block and position of its operation after compaction. */
@@ -91,8 +91,8 @@ static void run_passes(void)
     unsigned i;
     abi::ir_prepare(&module, &target, types::OPT_BASIC);
     for (i = 0; i < module.count; ++i)
-        if (!module.functions[i].declared)
-            check_tables(&module.functions[i]);
+        if (!module.functions[i]->declared)
+            check_tables(module.functions[i]);
 }
 
 static void optimize(const char *text)
@@ -3202,12 +3202,12 @@ void accepts_target_operations(void)
     prepare("ir 1\ntarget riscv64-linux-lp64\n"
             "extern @use(%p: ptr) -> void;\n"
             "func @main() -> void {\nentry:\n  %slot = alloc 4, 16\n  call void @use(%slot)\n  ret\n}\n");
-    assert(module.functions[1].op[0].kind == types::ALLOC && module.functions[1].op[0].alignment == 16);
+    assert(module.functions[1]->op[0].kind == types::ALLOC && module.functions[1]->op[0].alignment == 16);
     immediate_only();
     prepare("ir 1\ntarget riscv64-linux-lp64\n"
             "func @main(%x: i32) -> i32 {\nentry:\n"
             "  %a = add.wrap.i32 %x, 2047\n  %b = add.wrap.i32 %a, -2048\n  ret %b\n}\n");
-    assert(module.functions[0].operations == 3);
+    assert(module.functions[0]->operations == 3);
 }
 
 /* Each rejected operation follows an accepted one, so the check must visit every operation. */

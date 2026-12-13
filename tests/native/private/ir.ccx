@@ -108,11 +108,12 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     const types::IRSymbol *missing = symbol_entry(&symbols, "key100");
     assert(!missing->function && !missing->object);
 
+    abi::ir_reserve_functions(m, 4, (source::Location){0});
     m->count = m->global_count = 4;
-    abi::strcpy(m->functions[0].name, "key9");
-    abi::strcpy(m->functions[1].name, "key12");
-    abi::strcpy(m->functions[2].name, "key9");
-    abi::strcpy(m->functions[3].name, "key38");
+    abi::strcpy(m->functions[0]->name, "key9");
+    abi::strcpy(m->functions[1]->name, "key12");
+    abi::strcpy(m->functions[2]->name, "key9");
+    abi::strcpy(m->functions[3]->name, "key38");
     abi::strcpy(m->globals[0].name, "key12");
     abi::strcpy(m->globals[1].name, "key74");
     abi::strcpy(m->globals[2].name, "key74");
@@ -134,7 +135,7 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     ir_extend_symbol_index(&symbols);
     both = symbol_entry(&symbols, "key9");
     assert(symbols.mask == 31 && both->function == 1 && both->object == 5);
-    abi::strcpy(m->functions[m->count++].name, "key89");
+    abi::strcpy(abi::ir_append_function(m, (source::Location){0})->name, "key89");
     ir_extend_symbol_index(&symbols);
     both = symbol_entry(&symbols, "key89");
     assert(symbols.mask == 31 && both->function == 5 && both->object == 4);
@@ -142,6 +143,7 @@ void indexes_first_symbols_across_collisions_and_namespaces(void)
     assert(both->function == 2 && both->object == 1);
 
     abi::host_resize(symbols.entries, 0);
+    abi::ir_free_module(m);
     abi::host_resize(m, 0);
 }
 
@@ -160,7 +162,7 @@ void intersects_only_reachable_predecessors(void)
                        "done:\n  ret %value\n}\n";
     abi::parser_init(&parser, "dominators.ir", text);
     abi::ir_parse(m, &parser);
-    types::Function *f = &m->functions[0];
+    types::Function *f = m->functions[0];
     types::Edge *left = &f->op[f->block[2].end - 1].payload.edges[0];
     assert(!left->block && abi::ir_edge_block(f, left) == 3);
     abi::ir_validate(m);
@@ -267,7 +269,7 @@ void revisits_dominators_after_a_later_cyclic_predecessor(void)
     abi::ir_validate(m);
     types::IRGraph graph;
     types::IRDominance dom;
-    ir_graph(&graph, &m->functions[0], 1);
+    ir_graph(&graph, m->functions[0], 1);
     ir_analyze_dominance(&dom, &graph);
     assert(dom.parent[1] == 1 && dom.parent[2] == 1 && dom.parent[3] == 1);
     assert(!ir_dominates(&dom, 1, 2) && !ir_dominates(&dom, 3, 2));

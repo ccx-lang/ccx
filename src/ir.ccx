@@ -8,7 +8,7 @@ extern "C" int ir_function(const types::Module *m, const char *name)
 {
     unsigned i;
     for (i = 0; i < m->count; ++i)
-        if (!abi::strcmp(m->functions[i].name, name))
+        if (!abi::strcmp(m->functions[i]->name, name))
             return (int)i;
     return -1;
 }
@@ -678,19 +678,51 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
     return op->kind;
 }
 
+enum { FUNCTION_SLOT_LIMIT = (types::MAX_FUNCS + types::IR_FUNCTION_PAGE_SIZE - 1) /
+                             types::IR_FUNCTION_PAGE_SIZE * types::IR_FUNCTION_PAGE_SIZE };
+
+/* The index may move, but each Function keeps its address until the module is freed. */
+extern "C" void ir_reserve_functions(types::Module *m, unsigned count, source::Location loc)
+{
+    if (count > types::MAX_FUNCS)
+        abi::fail(loc, "too many functions", nullptr);
+    if (count <= m->function_capacity)
+        return;
+    unsigned capacity = m->function_capacity ? m->function_capacity : types::IR_FUNCTION_PAGE_SIZE;
+    while (capacity < count)
+        capacity *= 2;
+    if (capacity > FUNCTION_SLOT_LIMIT)
+        capacity = FUNCTION_SLOT_LIMIT;
+    m->functions = abi::host_resize(m->functions, capacity * sizeof *m->functions);
+    for (unsigned base = m->function_capacity; base < capacity; base += types::IR_FUNCTION_PAGE_SIZE) {
+        types::FunctionPage *page = abi::host_resize(nullptr, sizeof(types::FunctionPage));
+        page->previous = m->function_pages;
+        m->function_pages = page;
+        abi::memset(page->entries, 0, sizeof page->entries);
+        for (unsigned slot = 0; slot < types::IR_FUNCTION_PAGE_SIZE; ++slot)
+            m->functions[base + slot] = &page->entries[slot];
+    }
+    m->function_capacity = capacity;
+}
+
+extern "C" types::Function *ir_append_function(types::Module *m, source::Location loc)
+{
+    abi::ir_reserve_functions(m, m->count + 1, loc);
+    types::Function *f = m->functions[m->count++];
+    abi::memset(f, 0, sizeof *f);
+    f->loc = loc;
+    return f;
+}
+
 static void function(types::Parser *p, types::Module *m, DefinitionNames *names, int declared, int internal)
 {
-    types::Function *f;
+    unsigned index = m->count;
     names->capacity = 0;
-    if (m->count == types::MAX_FUNCS)
-        abi::fail(p->loc, "too many functions", nullptr);
-    f = &m->functions[m->count];
-    f->loc = p->loc;
+    types::Function *f = abi::ir_append_function(m, p->loc);
     abi::expect(p, "@");
     abi::name(p, f->name);
-    if (abi::ir_function(m, f->name) >= 0)
+    if (abi::ir_function(m, f->name) != (int)index)
         abi::fail(f->loc, "duplicate function", f->name);
-    m->count++;
     f->argc = params(p, f, names, -1);
     abi::expect(p, "->");
     f->result = parameter_type(p, &f->return_layout);
@@ -742,11 +774,25 @@ extern "C" void ir_free_module(types::Module *m)
 {
     unsigned i;
     for (i = 0; i < m->count; ++i)
-        abi::ir_free_function(&m->functions[i]);
+        abi::ir_free_function(m->functions[i]);
     for (i = 0; i < m->global_count; ++i)
         abi::host_resize(m->globals[i].initial, 0);
+    abi::ir_free_function_table(m);
     abi::host_resize(m->relocations, 0);
     abi::memset(m, 0, sizeof *m);
+}
+
+/* Object views own their function headers and borrow the payloads. */
+extern "C" void ir_free_function_table(types::Module *m)
+{
+    while (m->function_pages) {
+        types::FunctionPage *page = m->function_pages;
+        m->function_pages = page->previous;
+        abi::host_resize(page, 0);
+    }
+    abi::host_resize(m->functions, 0);
+    m->functions = nullptr;
+    m->count = m->function_capacity = 0;
 }
 
 extern "C" void ir_data_relocation(types::Module *m, source::Location loc, const char *object,
@@ -1087,7 +1133,7 @@ static types::IRSymbol *symbol_entry(const types::IRSymbolIndex *symbols, const 
         types::IRSymbol *entry = &symbols->entries[slot];
         if (!entry->function && !entry->object)
             return entry;
-        const char *candidate = entry->function ? m->functions[entry->function - 1].name :
+        const char *candidate = entry->function ? m->functions[entry->function - 1]->name :
                                 m->globals[entry->object - 1].name;
         if (!abi::strcmp(candidate, name))
             return entry;
@@ -1110,7 +1156,7 @@ extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *symbols)
     }
     /* Keep both namespaces and the first match within each. */
     for (unsigned i = symbols->functions; i < m->count; ++i) {
-        types::IRSymbol *entry = symbol_entry(symbols, m->functions[i].name);
+        types::IRSymbol *entry = symbol_entry(symbols, m->functions[i]->name);
         if (!entry->function)
             entry->function = (types::uint16_t)(i + 1);
     }
@@ -1164,7 +1210,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 if (object < 0 && function < 0)
                     invalid_ir(pass, op->loc, "unknown address symbol", op->name);
                 if ((object >= 0 && m->globals[object].internal && m->globals[object].declared) ||
-                    (function >= 0 && m->functions[function].internal && m->functions[function].declared))
+                    (function >= 0 && m->functions[function]->internal && m->functions[function]->declared))
                     invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
             } else if (op->kind == types::PTRADD) {
                 check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
@@ -1196,7 +1242,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                 const types::Function *callee;
                 if (id < 0)
                     invalid_ir(pass, op->loc, "undefined function", op->name);
-                callee = &m->functions[id];
+                callee = m->functions[id];
                 if (callee->internal && callee->declared)
                     invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
                 if (op->type != callee->result || op->argc != callee->argc ||
@@ -1344,7 +1390,7 @@ static void validate_data_relocations(const types::IRSymbolIndex *symbols, const
             invalid_ir(pass, reloc->loc, "data relocation exceeds initialized storage", reloc->object);
         if ((data < 0 && function < 0) ||
             (data >= 0 && m->globals[data].internal && m->globals[data].declared) ||
-            (function >= 0 && m->functions[function].internal && m->functions[function].declared))
+            (function >= 0 && m->functions[function]->internal && m->functions[function]->declared))
             invalid_ir(pass, reloc->loc, "unknown data relocation symbol", reloc->symbol);
         if (data < 0 && reloc->addend)
             invalid_ir(pass, reloc->loc, "function pointer relocation cannot have an addend", reloc->symbol);
@@ -1373,8 +1419,8 @@ static void validate_module(types::Module *m, const char *pass)
         if (symbol_entry(&symbols, m->globals[i].name)->function)
             invalid_ir(pass, m->globals[i].loc, "symbol is both a function and a global object", m->globals[i].name);
     for (i = 0; i < m->count; ++i)
-        if (!m->functions[i].declared)
-            validate(&symbols, &m->functions[i], &names, pass);
+        if (!m->functions[i]->declared)
+            validate(&symbols, m->functions[i], &names, pass);
     abi::host_resize(symbols.entries, 0);
 }
 

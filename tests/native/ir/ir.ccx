@@ -48,7 +48,7 @@ static types::Function *function(const char *name)
 {
     int index = abi::ir_function(&module, name);
     assert(index >= 0);
-    return &module.functions[index];
+    return module.functions[index];
 }
 
 static const char header[] = "ir 1\ntarget riscv64-linux-lp64\n";
@@ -199,7 +199,7 @@ static void check_model_symbols(void)
     assert(!abi::strcmp(module.relocations[1].symbol, "zeroed") && module.relocations[1].loc.line == 8);
 
     assert(module.count == 3);
-    f = &module.functions[0];
+    f = module.functions[0];
     assert(!abi::strcmp(f->name, "callee") && f->declared && !f->internal && f->argc == 4 && !f->blocks);
     assert(f->result == types::PTR && f->return_layout.size == 16 && f->return_layout.alignment == 8);
     assert(f->abi_shape == 3);
@@ -210,7 +210,7 @@ static void check_model_symbols(void)
     check_definition(f, 2, "c", types::I64, -1, -1);
     check_definition(f, 3, "d", types::I32, -1, -1);
     assert(f->def[3].narrow == types::ARG_I16S && f->def[2].narrow == types::ARG_DEFAULT);
-    f = &module.functions[1];
+    f = module.functions[1];
     assert(f->internal && !f->declared && f->result == types::VOID && f->blocks == 1 && !f->abi_shape);
 }
 
@@ -520,11 +520,11 @@ static void check_module_lookups(void)
     assert(abi::ir_function(&module, "g2") == -1);
     assert(abi::ir_global(&module, "g2") == 2 && abi::ir_global(&module, "g1") == 1);
     assert(abi::ir_global(&module, "f2") == -1);
-    abi::strcpy(module.functions[module.count].name, "ghost");
+    abi::strcpy(module.functions[module.count]->name, "ghost");
     abi::strcpy(module.globals[module.global_count].name, "ghost");
     assert(abi::ir_function(&module, "ghost") == -1 && abi::ir_global(&module, "ghost") == -1);
     {
-        types::Function *g = &module.functions[2];
+        types::Function *g = module.functions[2];
         assert(abi::ir_block_reachable(g, 0) == 1 && abi::ir_block_reachable(g, 1) == 1);
         assert(abi::ir_block_reachable(g, 2) == 0 && abi::ir_block_reachable(g, 3) == 1);
         /* An empty block has no terminator to follow. */
@@ -540,6 +540,29 @@ static void check_module_lookups(void)
     assert(!module.count && !module.global_count && !module.relocations && !module.relocation_count);
 }
 
+static void check_function_growth(void)
+{
+    abi::ir_reserve_functions(&module, 0, api);
+    assert(!module.count && !module.function_capacity && !module.functions && !module.function_pages);
+    abi::ir_reserve_functions(&module, types::IR_FUNCTION_PAGE_SIZE, api);
+    assert(!module.count && module.function_capacity == types::IR_FUNCTION_PAGE_SIZE);
+    assert(module.function_pages && !module.function_pages->previous);
+    types::Function *first = abi::ir_append_function(&module, api);
+    abi::strcpy(first->name, "first");
+    first->declared = 1;
+    abi::ir_define(first, api, "x", types::I32, -1, -1);
+    for (unsigned i = 1; i <= 2 * types::IR_FUNCTION_PAGE_SIZE; ++i) {
+        types::Function *f = abi::ir_append_function(&module, api);
+        assert(module.count == i + 1 && f == module.functions[i] && f != first);
+        assert(f->loc.column == api.column && !f->name[0] && !f->definitions && !f->op && !f->operand_pool.chunk);
+        assert(module.functions[0] == first && first->definitions == 1);
+        assert(!abi::strcmp(first->name, "first") && first->def[0].type == types::I32);
+    }
+    assert(module.function_capacity == 4 * types::IR_FUNCTION_PAGE_SIZE);
+    abi::ir_free_module(&module);
+    assert(!module.count && !module.function_capacity && !module.functions && !module.function_pages);
+}
+
 /* The lookup and table helpers of the C ABI, used by every IR producer. */
 #test
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
@@ -549,6 +572,7 @@ void manages_tables(void)
     check_definitions();
     check_names();
     check_module_lookups();
+    check_function_growth();
 }
 
 typedef struct {
@@ -560,7 +584,7 @@ static types::Target target;
 static void edit_return(types::Module *ir, const types::Target *machine, void *context)
 {
     ReturnEdit *edit = context;
-    types::Operation *op = &ir->functions[0].op[0];
+    types::Operation *op = &ir->functions[0]->op[0];
     assert(machine == &target);
     assert(op->args[0].data.integer == edit->before);
     op->args[0].data.integer = edit->after;
@@ -570,7 +594,7 @@ static void exchange_parameters(types::Module *ir, const types::Target *machine,
 {
     (void)machine;
     (void)context;
-    types::Function *f = &ir->functions[0];
+    types::Function *f = ir->functions[0];
     assert(f->op[0].args[0].data.definition == 1);
     assert(f->op[0].payload.edges[0].args[0].data.definition == 2);
     types::Definition parameter = f->def[0];
@@ -588,7 +612,7 @@ void rebinds_named_operands_after_definition_table_changes(void)
           "func @test(%cond: i32, %rhs: i64) -> i64 {\nentry:\n"
           "  cbr i32 %cond, join(%rhs), join(-9223372036854775808)\n"
           "join(%result: i64):\n  ret %result\n}\n");
-    types::Function *f = &module.functions[0];
+    types::Function *f = module.functions[0];
     abi::ir_process(&module, &target, &pass, 1);
     assert(f->op[0].args[0].data.definition == 2);
     assert(f->op[0].payload.edges[0].args[0].data.definition == 1);
@@ -601,7 +625,7 @@ static void rename_operand_to_missing_value(types::Module *ir, const types::Targ
 {
     (void)machine;
     (void)context;
-    abi::strcpy(ir->functions[0].op[0].args[0].name, "missing");
+    abi::strcpy(ir->functions[0]->op[0].args[0].name, "missing");
 }
 
 #test[exit=1, stderr="test.ir:5:7: invalid IR after rename operand: undefined SSA value: missing"]
@@ -618,7 +642,7 @@ static void break_return(types::Module *ir, const types::Target *machine, void *
 {
     (void)machine;
     (void)context;
-    ir->functions[0].op[0].kind = types::LOAD;
+    ir->functions[0]->op[0].kind = types::LOAD;
 }
 
 static void record_validation(void *context, const char *scope, const char *name, unsigned runs,
@@ -645,9 +669,9 @@ void runs_passes_in_order(void)
     const types::IRProfile profile = {record_validation, window, nullptr};
     abi::ir_process_profiled(&module, &target, passes, 2, &profile);
     assert(window[1] == 3);
-    assert(module.functions[0].op[0].args[0].data.integer == 42);
+    assert(module.functions[0]->op[0].args[0].data.integer == 42);
     abi::ir_process(&module, &target, passes + 2, 1);
-    assert(module.functions[0].op[0].args[0].data.integer == 43);
+    assert(module.functions[0]->op[0].args[0].data.integer == 43);
     abi::ir_process(&module, &target, passes, 0);
 }
 
@@ -676,12 +700,12 @@ static void rename_symbols(types::Module *m, const types::Target *machine, void 
 {
     (void)machine;
     (void)context;
-    abi::strcpy(m->functions[0].name, "changed_function");
+    abi::strcpy(m->functions[0]->name, "changed_function");
     abi::strcpy(m->globals[0].name, "changed_data");
     abi::strcpy(m->relocations[0].object, "changed_data");
     abi::strcpy(m->relocations[0].symbol, "changed_function");
-    abi::strcpy(m->functions[1].op[0].name, "changed_data");
-    abi::strcpy(m->functions[1].op[1].name, "changed_function");
+    abi::strcpy(m->functions[1]->op[0].name, "changed_data");
+    abi::strcpy(m->functions[1]->op[1].name, "changed_function");
 }
 
 #test
@@ -749,9 +773,10 @@ static types::Function *operations(unsigned count)
 static void prefill(unsigned functions, unsigned globals)
 {
     unsigned i;
+    abi::ir_reserve_functions(&module, functions, api);
     for (i = 0; i < functions; ++i) {
-        abi::strcpy(module.functions[i].name, "F");
-        module.functions[i].declared = 1;
+        abi::strcpy(module.functions[i]->name, "F");
+        module.functions[i]->declared = 1;
     }
     for (i = 0; i < globals; ++i)
         abi::strcpy(module.globals[i].name, "G");
@@ -1203,7 +1228,7 @@ static void move_definition_outside_function(types::Module *ir, const types::Tar
 {
     (void)machine;
     (void)context;
-    types::Function *f = &ir->functions[0];
+    types::Function *f = ir->functions[0];
     f->def[0].block = (int)f->blocks;
 }
 
@@ -1254,7 +1279,7 @@ static void exchange_indexed_parameters(types::Module *m, const types::Target *t
 {
     (void)target;
     (void)state;
-    types::Function *f = &m->functions[0];
+    types::Function *f = m->functions[0];
     types::Definition first = f->def[0];
     f->def[0] = f->def[1];
     f->def[1] = first;
@@ -1322,7 +1347,7 @@ static void duplicate_block(types::Module *m, const types::Target *target, void 
 {
     (void)target;
     (void)context;
-    abi::strcpy(m->functions[0].block[1].name, m->functions[0].block[2].name);
+    abi::strcpy(m->functions[0]->block[1].name, m->functions[0]->block[2].name);
 }
 
 #test[exit=1, stderr="test.ir:8:1: invalid IR after duplicate block: duplicate basic block: done"]
@@ -1667,7 +1692,7 @@ static types::Function *tables(void)
           "func @main(%x: i32) -> i32 {\nentry:\n  %y = add.wrap.i32 %x, 1\n  br next(%y)\n"
           "next(%z: i32):\n  ret %z\n}\n"
           "func @id(%a: i32) -> i32 {\nentry:\n  ret %a\n}\n");
-    return &module.functions[0];
+    return module.functions[0];
 }
 
 /* Every table may be exactly full. */
@@ -1680,7 +1705,7 @@ void accepts_full_tables(void)
     f->op_capacity = f->operations;
     f->def_capacity = f->definitions;
     abi::ir_validate(&module);
-    assert(module.functions[1].argc == module.functions[1].definitions);
+    assert(module.functions[1]->argc == module.functions[1]->definitions);
     assert(f->block[1].param_base + f->block[1].argc == f->definitions);
 }
 

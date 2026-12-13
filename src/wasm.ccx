@@ -224,7 +224,7 @@ static void edge(WasmBytes *body, const WasmLocals *locals, const types::Edge *e
 static void call(WasmBytes *body, const WasmModule *wasm, const WasmLocals *locals, const types::Operation *op)
 {
     unsigned id = (unsigned)abi::ir_function(wasm->module, op->name), a;
-    const types::Function *callee = &wasm->module->functions[id];
+    const types::Function *callee = wasm->module->functions[id];
     if (callee->declared)
         abi::fail(op->loc, "undefined WebAssembly function", op->name);
     for (a = 0; a < op->argc; ++a)
@@ -551,7 +551,7 @@ static void layout_memory(WasmModule *wasm, const types::WasmExport *exports, un
         if (!abi::strcmp(exports[i].symbol, "@memory"))
             needed = 1;
     for (i = 0; i < module->count; ++i) {
-        const types::Function *f = &module->functions[i];
+        const types::Function *f = module->functions[i];
         for (j = 0; j < f->operations; ++j) {
             types::Kind kind = f->op[j].kind;
             if (kind == types::ALLOC)
@@ -686,7 +686,7 @@ static void write_exports(WasmBytes *section, const WasmModule *wasm, const type
             section->instruction(2, 0);
         } else {
             int id = export_symbol(wasm->module, entry);
-            if (id < 0 || wasm->module->functions[id].declared)
+            if (id < 0 || wasm->module->functions[id]->declared)
                 abi::fail(entry->loc, "missing WebAssembly export definition", entry->symbol);
             section->instruction(0, wasm->index[id]);
         }
@@ -705,14 +705,14 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
         abi::fail((source::Location){0}, "WebAssembly requires at least one explicit export", target->name);
     layout_memory(&wasm, exports, count);
     for (i = 0; i < module->count; ++i)
-        if (!module->functions[i].declared)
+        if (!module->functions[i]->declared)
             wasm.index[i] = wasm.count++;
 
     image.append("\0asm\1\0\0\0", 8);
     section.uleb(wasm.count);
     for (i = 0; i < module->count; ++i)
-        if (!module->functions[i].declared)
-            function_type(&section, &wasm, &module->functions[i]);
+        if (!module->functions[i]->declared)
+            function_type(&section, &wasm, module->functions[i]);
     image.section(1, &section);
 
     section.uleb(wasm.count);
@@ -726,10 +726,10 @@ extern "C" unsigned char *wasm_image(const types::Target *target, const types::M
 
     section.uleb(wasm.count);
     for (i = 0; i < module->count; ++i) {
-        if (module->functions[i].declared)
+        if (module->functions[i]->declared)
             continue;
         body.size = 0;
-        function_body(&body, &wasm, &module->functions[i]);
+        function_body(&body, &wasm, module->functions[i]);
         section.uleb((unsigned)body.size);
         section.append(body.data, body.size);
     }
@@ -781,7 +781,7 @@ static void collect_private_exports(PrivateExports *private, const types::Module
     unsigned i;
     for (i = 0; i < private->count; ++i) {
         int id = export_symbol(unit, &private->entries[i]);
-        if (id >= 0 && unit->functions[id].internal && !unit->functions[id].declared) {
+        if (id >= 0 && unit->functions[id]->internal && !unit->functions[id]->declared) {
             if (!private->matches[i])
                 local_name(private->names[i], index, (unsigned)id);
             ++private->matches[i];
@@ -797,7 +797,7 @@ static void resolve_exports(types::WasmExport *resolved, const PrivateExports *p
         resolved[i] = *entry;
         if (private->matches[i]) {
             int id = export_symbol(module, entry);
-            if (id >= 0 && !module->functions[id].declared)
+            if (id >= 0 && !module->functions[id]->declared)
                 continue;
             if (private->matches[i] > 1)
                 abi::fail(entry->loc, "ambiguous private WebAssembly export", entry->symbol);
@@ -813,7 +813,7 @@ static void relocate_local_name(const types::Module *unit, unsigned index, char 
         local_name(name, index, types::MAX_FUNCS + (unsigned)id);
     } else {
         id = abi::ir_function(unit, name);
-        if (id >= 0 && unit->functions[id].internal)
+        if (id >= 0 && unit->functions[id]->internal)
             local_name(name, index, (unsigned)id);
     }
 }
@@ -828,7 +828,7 @@ static void scope_object(types::Module *unit, unsigned index)
 {
     unsigned i, j;
     for (i = 0; i < unit->count; ++i) {
-        types::Function *f = &unit->functions[i];
+        types::Function *f = unit->functions[i];
         check_object_name(f->name, f->loc);
         for (j = 0; j < f->operations; ++j) {
             types::Operation *op = &f->op[j];
@@ -842,8 +842,8 @@ static void scope_object(types::Module *unit, unsigned index)
         relocate_local_name(unit, index, r->symbol);
     }
     for (i = 0; i < unit->count; ++i)
-        if (unit->functions[i].internal)
-            local_name(unit->functions[i].name, index, i);
+        if (unit->functions[i]->internal)
+            local_name(unit->functions[i]->name, index, i);
     for (i = 0; i < unit->global_count; ++i) {
         types::Global *g = &unit->globals[i];
         check_object_name(g->name, g->loc);
@@ -873,7 +873,7 @@ static void merge_function(types::Module *module, types::Function *f)
     int id = abi::ir_function(module, f->name);
     types::Function *out;
     if (id >= 0) {
-        out = &module->functions[id];
+        out = module->functions[id];
         if (!same_function_type(out, f))
             abi::fail(f->loc, "incompatible WebAssembly function signature", f->name);
         if (!f->declared && !out->declared)
@@ -889,7 +889,7 @@ static void merge_function(types::Module *module, types::Function *f)
     } else {
         if (module->count == types::MAX_FUNCS)
             abi::fail(f->loc, "too many linked WebAssembly functions", f->name);
-        out = &module->functions[module->count++];
+        out = abi::ir_append_function(module, f->loc);
     }
     *out = *f;
     abi::memset(f, 0, sizeof *f);
@@ -940,7 +940,7 @@ static void merge_object(types::Module *module, types::Module *unit, const types
     collect_private_exports(private, unit, index);
     scope_object(unit, index);
     for (i = 0; i < unit->count; ++i)
-        merge_function(module, &unit->functions[i]);
+        merge_function(module, unit->functions[i]);
     for (i = 0; i < unit->global_count; ++i)
         merge_global(module, &unit->globals[i]);
     for (i = 0; i < unit->relocation_count; ++i) {

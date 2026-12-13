@@ -777,7 +777,7 @@ impl Scan {
                 return;
             if (op->kind == types::CALL) {
                 int callee = abi::ir_function(self->module, op->name);
-                if (callee < 0 || self->module->functions[callee].no_return)
+                if (callee < 0 || self->module->functions[callee]->no_return)
                     return;
                 text_put(before, "call @");
                 text_put(before, op->name);
@@ -875,7 +875,7 @@ impl Scan {
         before[0] = 0;
         if (op->kind == types::CALL) {
             int callee = abi::ir_function(self->module, op->name);
-            if (callee < 0 || self->module->functions[callee].no_return)
+            if (callee < 0 || self->module->functions[callee]->no_return)
                 return;
             text_put(before, "call @");
             text_put(before, op->name);
@@ -1097,7 +1097,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
         const types::MutationSelection *selection = &suite->selections[i];
         if (selection->symbol[0]) {
             int which = abi::ir_function(module, selection->symbol);
-            if (which < 0 || module->functions[which].declared || !input->owners->functions[which] ||
+            if (which < 0 || module->functions[which]->declared || !input->owners->functions[which] ||
                 (selection->owner && input->modules[input->owners->functions[which] - 1] != selection->owner))
                 abi::fail(selection->loc, "mutation target has no CCX definition in the selected scope", selection->symbol);
         }
@@ -1109,7 +1109,7 @@ static void find_candidates(const types::Module *module, const types::MutationIn
     scan.matched = abi::host_resize(nullptr, suite->selection_count + 1);
     abi::memset(scan.matched, 0, suite->selection_count + 1);
     for (f = 0; f < module->count; ++f) {
-        const types::Function *fn = &module->functions[f];
+        const types::Function *fn = module->functions[f];
         unsigned entry;
         if (fn->declared || !input->owners->functions[f] || !abi::strncmp(fn->name, "__ccx_test_", 11))
             continue;
@@ -1502,8 +1502,7 @@ static void declare_runtime(types::Module *module, source::Location loc, unsigne
     types::Global *active;
     if (module->count == types::MAX_FUNCS || module->global_count + MUTATION_RUNTIME_GLOBALS > types::MAX_GLOBALS)
         abi::fail(loc, "no space for mutation runtime declarations", nullptr);
-    hit = &module->functions[module->count++];
-    hit->loc = loc;
+    hit = abi::ir_append_function(module, loc);
     hit->declared = 1;
     hit->argc = 1;
     hit->result = types::VOID;
@@ -1576,12 +1575,12 @@ static void plan_batches(const types::Module *module, const types::Target *targe
         batch->first = first;
         while (end < suite->mutant_count && (!suite->batch_size || end - first < suite->batch_size)) {
             const types::Mutant *item = &suite->mutants[end];
-            MutationBudget cost = added_cost(&module->functions[item->function], item, site != item->site);
+            MutationBudget cost = added_cost(module->functions[item->function], item, site != item->site);
             if (function != item->function) {
                 function = item->function;
                 used = (MutationBudget){0};
             }
-            if (!fits_mutant(&module->functions[function], used, cost))
+            if (!fits_mutant(module->functions[function], used, cost))
                 break;
             if (item->group == types::MUT_STRING) {
                 unsigned kind = item->operand, size = replacement_size(item);
@@ -1638,7 +1637,7 @@ extern "C" void ir_mutate(types::Module *module, const types::Target *target, vo
         unsigned function = suite->mutants[first].function, end = first + 1;
         while (end < input->end && suite->mutants[end].function == function)
             ++end;
-        rewrite_function(&module->functions[function], suite, first, end);
+        rewrite_function(module->functions[function], suite, first, end);
         first = end;
     }
 }

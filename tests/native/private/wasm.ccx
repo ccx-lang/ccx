@@ -25,7 +25,7 @@ void keeps_only_adjacent_first_operands_on_the_stack(void)
     const unsigned char chain[] = {
         0, 0x20, 0, 0xad, 0x42, 5, 0x7e, 0x20, 1, 0x7d, 0x0f, 0x0b
     };
-    types::Function *linear = &module.functions[0];
+    types::Function *linear = module.functions[0];
     /* Spare entries can contain old operations and blocks after an IR rewrite. */
     assert(linear->op_capacity > linear->operations && linear->block_capacity > linear->blocks);
     linear->op[linear->operations] = linear->op[linear->operations - 1];
@@ -34,7 +34,7 @@ void keeps_only_adjacent_first_operands_on_the_stack(void)
     assert(bytes.size == sizeof chain && !abi::memcmp(bytes.data, chain, bytes.size));
 
     WasmLocals locals;
-    locals.function = &module.functions[1];
+    locals.function = module.functions[1];
     find_stack_values(&locals);
     expect_stack_value(&locals, "slot", 0); /* Initialized by the prologue. */
     expect_stack_value(&locals, "loaded", 1); /* Unconditional edge's first argument. */
@@ -54,15 +54,15 @@ void keeps_only_adjacent_first_operands_on_the_stack(void)
     assert(locals.index[abi::ir_value(locals.function, "left")] == 12);
     assert(locals.index[past_end] == LOCAL_VALUE);
 
-    locals.function = &module.functions[2];
+    locals.function = module.functions[2];
     find_stack_values(&locals);
     expect_stack_value(&locals, "duplicate", 0); /* A second use prevents stack forwarding. */
     expect_stack_value(&locals, "right", 0);
-    locals.function = &module.functions[3];
+    locals.function = module.functions[3];
     find_stack_values(&locals);
     expect_stack_value(&locals, "base", 0); /* Cross-block use occurs earlier in storage. */
     expect_stack_value(&locals, "positive", 1);
-    locals.function = &module.functions[6];
+    locals.function = module.functions[6];
     find_stack_values(&locals);
     expect_stack_value(&locals, "only", 0); /* Adjacent sole use of a frame slot. */
 
@@ -292,8 +292,7 @@ void resolves_public_and_private_exports_without_touching_extra_slots(void)
     };
     types::WasmExport resolved[3] = {0};
     PrivateExports private = {0};
-    module.count = 1;
-    abi::strcpy(module.functions[0].name, "shared");
+    abi::strcpy(abi::ir_append_function(&module, (source::Location){0})->name, "shared");
     private.entries = entries;
     private.count = 2;
     private.matches[0] = 2;
@@ -303,4 +302,5 @@ void resolves_public_and_private_exports_without_touching_extra_slots(void)
     assert(!abi::strcmp(resolved[0].symbol, "shared"));
     assert(!abi::strcmp(resolved[1].symbol, private.names[1]));
     assert(!resolved[2].symbol);
+    abi::ir_free_module(&module);
 }

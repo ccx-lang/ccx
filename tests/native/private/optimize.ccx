@@ -21,7 +21,7 @@ void reuses_control_flow_until_fold_or_compaction(void)
         "busy:\n  call void @effect()\n  br head\ndone:\n  ret %saved\n}\n");
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
-    types::Function *f = &m->functions[1];
+    types::Function *f = m->functions[1];
     PassState state = {0};
     state.pointer_width = 8;
     ControlFlowAnalysis *analysis = &state.flow;
@@ -90,7 +90,7 @@ void refreshes_incoming_edges_when_only_a_duplicate_branch_folds(void)
         "effect:\n  call void @effect()\n  br spin\nspin:\n  br spin\n}\n");
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
-    types::Function *f = &m->functions[1];
+    types::Function *f = m->functions[1];
     PassState state = {0};
     const types::IRGraph *graph = analyze_loop_graph(&state.flow, f);
     assert(graph->incoming[1] == 2 && graph->next[1] == 1);
@@ -132,13 +132,14 @@ void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
 {
     types::Module *m = &inline_module;
     source::Location loc = {0};
+    abi::ir_reserve_functions(m, types::MAX_FUNCS - 1, loc);
     m->count = types::MAX_FUNCS - 1;
     assert(!declare_heap_view(m, loc) && m->count == types::MAX_FUNCS - 1);
     --m->count;
     assert(declare_heap_view(m, loc) && m->count == types::MAX_FUNCS);
     int length = abi::ir_function(m, "__ccx_heap_length"), data = abi::ir_function(m, "__ccx_heap_data");
     assert(length >= 0 && data >= 0 && length != data);
-    types::Function *extent = &m->functions[length], *payload = &m->functions[data];
+    types::Function *extent = m->functions[length], *payload = m->functions[data];
     assert(extent->declared && extent->result == types::I64 && extent->argc == 1 && extent->def[0].type == types::I64);
     assert(payload->declared && payload->result == types::PTR && payload->argc == 1 && payload->def[0].type == types::I64);
     assert(extent->def[0].block == -1 && extent->def[0].order == -1);
@@ -185,7 +186,7 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
                      "  %next = add.wrap.i64 %i, 1\n  %more = cmp lt.u i64 %next, %count\n"
                      "  cbr i32 %more, head(%next), exit\nexit:\n  ret\n}\n");
     abi::ir_parse(m, &parser);
-    types::Function *f = &m->functions[abi::ir_function(m, "test")];
+    types::Function *f = m->functions[abi::ir_function(m, "test")];
     types::IRGraph graph;
     LoopOrder loops = {0};
     PassState state = {0};
@@ -233,15 +234,15 @@ void probes_inline_name_collisions_and_keeps_typed_results(void)
                      "  %q = call ptr @inline_collision3499(%p)\n"
                      "  %value = call i32 @inline_collision5264(42)\n  ret %value\n}\n");
     abi::ir_parse(&inline_module, &parser);
-    unsigned slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[0].name);
+    unsigned slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[0]->name);
     assert(slot == INLINE_BUCKETS - 1);
     table[slot] = 1;
-    slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[1].name);
+    slot = inline_bucket(&inline_module, units, table, 1, inline_module.functions[1]->name);
     assert(slot == 0);
     table[slot] = 2;
-    assert(inline_bucket(&inline_module, units, table, 1, inline_module.functions[1].name) == 0);
+    assert(inline_bucket(&inline_module, units, table, 1, inline_module.functions[1]->name) == 0);
 
-    types::Function *caller = &inline_module.functions[2];
+    types::Function *caller = inline_module.functions[2];
     InlinePlan plan = {0};
     plan.callee[0] = 1;
     plan.callee[1] = 2;
@@ -333,11 +334,11 @@ void inlines_only_bodies_from_directly_imported_active_modules(void)
     owners.functions[6] = 5;
     abi::ir_prepare_source(m, target, types::OPT_BASIC, &owners);
 
-    const types::Function *expanded = &m->functions[4];
+    const types::Function *expanded = m->functions[4];
     assert(expanded->operations == 2 && expanded->op[0].kind == types::CALL);
     assert(!abi::strcmp(expanded->op[0].name, "wrapper"));
     assert(expanded->op[1].kind == types::RET && expanded->op[1].args[0].data.integer == 42);
-    const types::Function *restricted = &m->functions[5];
+    const types::Function *restricted = m->functions[5];
     assert(restricted->operations == 3 && restricted->op[0].kind == types::CALL);
     assert(!abi::strcmp(restricted->op[0].name, "difference"));
     assert(restricted->op[1].kind == types::BINARY && restricted->op[1].args[1].data.integer == 7);
@@ -419,7 +420,7 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
                      "  ret %result\n}\n");
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
-    types::Function *f = &m->functions[0];
+    types::Function *f = m->functions[0];
     types::IRGraph graph;
     LoopOrder loops = {0};
     abi::ir_graph(&graph, f, 0);
@@ -548,7 +549,7 @@ void rejects_unsafe_or_full_checked_loop_shapes(void)
     abi::ir_validate(m);
     assert(m->count == 5);
     for (unsigned i = 0; i < m->count; ++i) {
-        const types::Function *f = &m->functions[i];
+        const types::Function *f = m->functions[i];
         types::IRGraph graph;
         BoundLoop plan = {0};
         abi::ir_graph(&graph, f, 0);
@@ -574,7 +575,7 @@ void recognizes_existing_bound_dispatch_and_avoids_name_collisions(void)
                      "checked:\n  ret 1\nfast:\n  ret 2\n}\n");
     abi::ir_parse(m, &parser);
     abi::ir_validate(m);
-    types::Function *f = &m->functions[0];
+    types::Function *f = m->functions[0];
     types::IRGraph graph;
     abi::ir_graph(&graph, f, 0);
     assert(!graph.may_loop);
