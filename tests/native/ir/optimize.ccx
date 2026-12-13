@@ -268,36 +268,41 @@ void keeps_checks_for_heap_slots_that_cannot_be_snapshotted(void)
 static void record_inliner_pipeline(void *state, const char *scope, const char *name, unsigned runs,
                                     types::uint64_t elapsed)
 {
-    static const char *expected[][2] = {
-        {"validation", "input"},
-        {"function", "promote_locals"},
-        {"function", "propagate_values"},
-        {"function", "simplify_branches"},
-        {"function", "simplify_control_flow"},
-        {"function", "fold_guarded_branches"},
-        {"function", "optimize_loop_regions"},
-        {"module", "inline_module_calls"},
-        {"after-inline", "promote_locals"},
-        {"after-inline", "propagate_values"},
-        {"after-inline", "simplify_branches"},
-        {"after-inline", "simplify_control_flow"},
-        {"after-inline", "fold_guarded_branches"},
-        {"after-inline", "optimize_loop_regions"},
-        {"validation", "output"}
+    static const struct {
+        const char *scope, *name;
+        unsigned runs;
+    } expected[] = {
+        {"validation", "input", 1},
+        {"function", "promote_locals", 6},
+        {"function", "propagate_values", 6},
+        {"function", "simplify_branches", 6},
+        {"function", "simplify_control_flow", 6},
+        {"function", "fold_guarded_branches", 6},
+        {"function", "optimize_loop_regions", 6},
+        {"loop", "normalize", 6},
+        {"loop", "unroll", 1},
+        {"loop", "hoist_heap_views", 1},
+        {"loop", "reduce_addresses", 1},
+        {"loop", "version_bounds", 1},
+        {"module", "inline_module_calls", 1},
+        {"after-inline", "promote_locals", 2},
+        {"after-inline", "propagate_values", 2},
+        {"after-inline", "simplify_branches", 2},
+        {"after-inline", "simplify_control_flow", 2},
+        {"after-inline", "fold_guarded_branches", 2},
+        {"after-inline", "optimize_loop_regions", 2},
+        {"after-inline-loop", "normalize", 2},
+        {"validation", "output", 1}
     };
     types::uint64_t *report = state;
     unsigned index = (unsigned)report[0]++;
     assert(index < sizeof expected / sizeof expected[0]);
-    assert(!abi::strcmp(scope, expected[index][0]));
-    assert(!abi::strcmp(name, expected[index][1]));
-    if (!abi::strcmp(scope, "function"))
-        assert(runs == 6);
-    else if (!abi::strcmp(scope, "after-inline"))
-        assert(runs == 2);
-    else
-        assert(runs == 1);
+    assert(!abi::strcmp(scope, expected[index].scope));
+    assert(!abi::strcmp(name, expected[index].name));
+    assert(runs == expected[index].runs);
     assert(elapsed <= abi::host_monotonic_ns() - report[1]);
-    report[2] += elapsed;
+    if (abi::strcmp(scope, "loop") && abi::strcmp(scope, "after-inline-loop"))
+        report[2] += elapsed;
 }
 
 static void record_inliner_analysis(void *state, const char *name, unsigned hits, unsigned rebuilds)
@@ -337,7 +342,7 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
         owners.functions[i] = 1;
     report[1] = abi::host_monotonic_ns();
     abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
-    assert(report[0] == 15 && report[3] == 4);
+    assert(report[0] == 21 && report[3] == 4);
     assert(report[2] <= abi::host_monotonic_ns() - report[1]);
     const types::Function *f = function("caller");
     check_tables(f);

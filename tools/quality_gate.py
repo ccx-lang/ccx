@@ -1027,6 +1027,7 @@ def run(args, report):
     env["CCX_MACHO_CLANG"] = clang
     env["CCX_TEST_CLANG"] = clang
     env["CCX_COFF_READOBJ"] = executable("llvm-readobj", args.llvm_bin)
+    env["CCX_LLVM_OBJDUMP"] = executable("llvm-objdump", args.llvm_bin)
     env["QEMU_SYSTEM_RISCV64"] = qemu_system
     env["CCX_WASM_VALIDATOR"] = wasm_validator
     env["CCX_WASM_NODE"] = wasm_node

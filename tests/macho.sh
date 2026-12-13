@@ -236,6 +236,7 @@ fi
 if find_macos_runner "$arch"; then
     sh tests/frontend_capacity.sh "$ccx" "$profile" --run /usr/bin/arch -"$arch"
     if [ "$arch" = arm64 ]; then
+        sh tests/integer_workloads.sh "$ccx" "$profile"
         sh tests/leaf_registers.sh "$ccx"
         sh tests/call_registers.sh "$ccx"
         sh tests/vector_sum_i64.sh "$ccx"

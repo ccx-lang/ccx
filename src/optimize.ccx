@@ -106,6 +106,32 @@ static const Reachability *analyze_reachability(ControlFlowAnalysis *analysis, c
     return &analysis->reachability;
 }
 
+enum { LOOP_NORMALIZE, LOOP_UNROLL, LOOP_HEAP_VIEWS, LOOP_ADDRESSES, LOOP_BOUNDS, LOOP_PHASES };
+
+typedef struct {
+    types::uint64_t elapsed;
+    unsigned runs;
+} LoopSample;
+
+typedef struct {
+    LoopSample samples[LOOP_PHASES];
+    types::uint64_t started;
+    unsigned phase;
+} LoopProfile;
+
+static void profile_loop_phase(LoopProfile *profile, unsigned phase)
+{
+    if (!profile)
+        return;
+    types::uint64_t now = abi::host_monotonic_ns();
+    if (profile->phase < LOOP_PHASES)
+        profile->samples[profile->phase].elapsed += now - profile->started;
+    profile->phase = phase;
+    profile->started = now;
+    if (phase < LOOP_PHASES)
+        ++profile->samples[phase].runs;
+}
+
 typedef struct {
     unsigned char removed[types::MAX_IR_OPS];
     ControlFlowAnalysis flow;
@@ -116,6 +142,7 @@ typedef struct {
     unsigned pointer_width;
     const types::Target *target;
     types::Module *module;
+    LoopProfile *loop_profile;
 } PassState;
 
 enum {
@@ -3193,12 +3220,14 @@ static int version_bound_loop(types::Function *f, PassState *state, const types:
 static unsigned optimize_loop_regions(types::Function *f, PassState *state)
 {
     ControlFlowAnalysis *analysis = &state->flow;
+    profile_loop_phase(state->loop_profile, LOOP_NORMALIZE);
     if (!optimize_loops(f, state))
         goto preserved;
     const types::IRGraph *graph = analyze_loop_graph(analysis, f);
     if (!graph->may_loop)
         goto preserved;
     const LoopOrder *loops = analyze_loop_order(analysis, graph);
+    profile_loop_phase(state->loop_profile, LOOP_UNROLL);
     for (unsigned n = 0; n < UNROLL_LOOPS && unroll_fixed_loop(f, state, graph, loops); ++n) {
         if (!optimize_loops(f, state))
             goto preserved;
@@ -3207,6 +3236,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
             goto preserved;
         loops = analyze_loop_order(analysis, graph);
     }
+    profile_loop_phase(state->loop_profile, LOOP_HEAP_VIEWS);
     for (unsigned n = 0; n < HEAP_VIEW_LIMIT && hoist_heap_view(f, state, graph, loops); ++n) {
         abi::memset(state->removed, 0, sizeof state->removed);
         preserve_analyses(analysis, simplify_control_flow(f, state));
@@ -3215,6 +3245,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
             goto preserved;
         loops = analyze_loop_order(analysis, graph);
     }
+    profile_loop_phase(state->loop_profile, LOOP_ADDRESSES);
     if (reduce_loop_addresses(f, state, graph, loops)) {
         abi::memset(state->removed, 0, sizeof state->removed);
         preserve_analyses(analysis, simplify_control_flow(f, state));
@@ -3225,6 +3256,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
             goto preserved;
         loops = analyze_loop_order(analysis, graph);
     }
+    profile_loop_phase(state->loop_profile, LOOP_BOUNDS);
     unsigned char *versions = &state->bound_versions[state->function_index];
     while (*versions < BOUND_VERSIONS && version_bound_loop(f, state, graph, loops)) {
         ++*versions;
@@ -3236,6 +3268,7 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
         loops = analyze_loop_order(analysis, graph);
     }
 preserved:
+    profile_loop_phase(state->loop_profile, LOOP_PHASES);
     return PRESERVE_CONTROL_FLOW;
 }
 
@@ -3804,6 +3837,16 @@ static void record_function_passes(const Pipeline *pipeline, const types::uint64
             profile->record(profile->state, scope, pipeline->passes[i].name, runs, timings[i]);
 }
 
+static void record_loop_phases(const types::IRProfile *profile, const LoopProfile *loops, const char *scope)
+{
+    static const char *const names[LOOP_PHASES] = {
+        "normalize", "unroll", "hoist_heap_views", "reduce_addresses", "version_bounds"
+    };
+    for (unsigned i = 0; i < LOOP_PHASES; ++i)
+        if (loops->samples[i].runs)
+            profile->record(profile->state, scope, names[i], loops->samples[i].runs, loops->samples[i].elapsed);
+}
+
 static void run_passes(types::Module *module, const types::Target *target, void *context)
 {
     const Pipeline *pipeline = (const Pipeline *)context;
@@ -3811,6 +3854,7 @@ static void run_passes(types::Module *module, const types::Target *target, void 
     types::uint64_t samples[sizeof basic_passes / sizeof basic_passes[0]];
     types::uint64_t *timings = profile ? samples : nullptr;
     PassState state;
+    LoopProfile loops = {0};
     unsigned functions = 0;
     static_assert(sizeof wasm_local_passes <= sizeof basic_passes);
     if (timings)
@@ -3825,6 +3869,8 @@ static void run_passes(types::Module *module, const types::Target *target, void 
                        abi::target_rule(target, "mul.wrap.i64.reg") && abi::target_rule(target, "add.wrap.i64.reg");
     state.target = target;
     state.module = module;
+    state.loop_profile = profile ? &loops : nullptr;
+    loops.phase = LOOP_PHASES;
     abi::memset(state.bound_versions, 0, sizeof state.bound_versions);
     state.flow.generation = 0;
     abi::memset(state.flow.versions, 0, sizeof state.flow.versions);
@@ -3838,12 +3884,15 @@ static void run_passes(types::Module *module, const types::Target *target, void 
         run_function_passes(f, &state, pipeline, timings);
         ++functions;
     }
-    if (timings)
+    if (timings) {
         record_function_passes(pipeline, timings, "function", functions);
+        record_loop_phases(profile, &loops, "loop");
+    }
     if (pipeline->owners) {
         types::uint64_t begin = 0;
         if (timings) {
             abi::memset(timings, 0, sizeof samples);
+            abi::memset(loops.samples, 0, sizeof loops.samples);
             begin = abi::host_monotonic_ns();
         }
         unsigned changed = inline_module_calls(&state, pipeline, timings);
@@ -3853,6 +3902,7 @@ static void run_passes(types::Module *module, const types::Target *target, void 
                 elapsed -= timings[i];
             profile->record(profile->state, "module", "inline_module_calls", 1, elapsed);
             record_function_passes(pipeline, timings, "after-inline", changed);
+            record_loop_phases(profile, &loops, "after-inline-loop");
         }
     }
     if (profile && profile->analysis) {

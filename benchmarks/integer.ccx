@@ -1,0 +1,424 @@
+module benchmarks.integer;
+
+// Integer workloads from cxx-test/src/ccx/bench.ccx.
+// Usage: bench NAME N. Each case prints one decimal checksum.
+
+typedef unsigned char U8;
+typedef unsigned U32;
+typedef unsigned long long U64;
+typedef long long I64;
+
+extern "C" void *realloc(void *memory, unsigned long size);
+extern "C" void free(void *memory);
+extern "C" long write(int fd, const void *data, unsigned long size);
+
+struct Rng {
+    U64 state;
+};
+
+impl Rng {
+    U64 next(void) {
+        self->state += 0x9E3779B97F4A7C15ULL;
+        U64 z = self->state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+}
+
+static void *allocate(U64 bytes)
+{
+    return realloc(nullptr, bytes ? bytes : 1);
+}
+
+// 1. Recursive calls.
+static U64 fib(U64 n)
+{
+    return n < 2 ? n : fib(n - 1) + fib(n - 2);
+}
+
+// 2. Sieve of Eratosthenes over bytes, eight passes.
+static U64 sieve(U64 n)
+{
+    U8 *flags = (U8 *)allocate(n + 1);
+    U64 total = 0;
+    for (int rep = 0; rep < 8; ++rep) {
+        for (U64 i = 0; i <= n; ++i)
+            flags[i] = 1;
+        for (U64 i = 2; i * i <= n; ++i)
+            if (flags[i])
+                for (U64 j = i * i; j <= n; j += i)
+                    flags[j] = 0;
+        U64 count = 0;
+        for (U64 i = 2; i <= n; ++i)
+            count += flags[i];
+        total += count;
+    }
+    free(flags);
+    return total;
+}
+
+// 3. Square matrix multiply on wrapping 32-bit integers, i-k-j order.
+static U64 matmul(U64 n)
+{
+    U32 *a = (U32 *)allocate(n * n * 4);
+    U32 *b = (U32 *)allocate(n * n * 4);
+    U32 *c = (U32 *)allocate(n * n * 4);
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j) {
+            a[i * n + j] = (U32)((i * 31 + j * 17) & 1023);
+            b[i * n + j] = (U32)((i * 13 + j * 29 + 7) & 1023);
+            c[i * n + j] = 0;
+        }
+    for (U64 i = 0; i < n; ++i)
+        for (U64 k = 0; k < n; ++k) {
+            U32 aik = a[i * n + k];
+            for (U64 j = 0; j < n; ++j)
+                c[i * n + j] += aik * b[k * n + j];
+        }
+    U64 h = 0;
+    for (U64 i = 0; i < n * n; ++i)
+        h = h * 31 + c[i];
+    free(a);
+    free(b);
+    free(c);
+    return h;
+}
+
+// 4. Collatz chain lengths below n.
+static U64 collatz(U64 n)
+{
+    U64 total = 0, best = 0, best_start = 0;
+    for (U64 start = 1; start < n; ++start) {
+        U64 x = start, steps = 0;
+        while (x != 1) {
+            if (x & 1)
+                x = 3 * x + 1;
+            else
+                x >>= 1;
+            ++steps;
+        }
+        total += steps;
+        if (steps > best) {
+            best = steps;
+            best_start = start;
+        }
+    }
+    return total ^ (best_start << 32) ^ best;
+}
+
+// 5. Quicksort of pseudo-random 64-bit keys.
+static void quicksort(U64 *a, I64 lo, I64 hi)
+{
+    while (lo < hi) {
+        if (hi - lo < 16) {
+            for (I64 i = lo + 1; i <= hi; ++i) {
+                U64 v = a[i];
+                I64 j = i - 1;
+                while (j >= lo && a[j] > v) {
+                    a[j + 1] = a[j];
+                    --j;
+                }
+                a[j + 1] = v;
+            }
+            return;
+        }
+        U64 pivot = a[lo + (hi - lo) / 2];
+        I64 i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] < pivot)
+                ++i;
+            while (a[j] > pivot)
+                --j;
+            if (i <= j) {
+                U64 t = a[i];
+                a[i] = a[j];
+                a[j] = t;
+                ++i;
+                --j;
+            }
+        }
+        if (j - lo < hi - i) {
+            quicksort(a, lo, j);
+            lo = i;
+        } else {
+            quicksort(a, i, hi);
+            hi = j;
+        }
+    }
+}
+
+static U64 sort(U64 n)
+{
+    U64 *a = (U64 *)allocate(n * 8);
+    struct Rng rng = {42};
+    for (U64 i = 0; i < n; ++i)
+        a[i] = rng.next();
+    quicksort(a, 0, (I64)n - 1);
+    U64 h = 0;
+    for (U64 i = 0; i < n; ++i) {
+        if (i && a[i - 1] > a[i]) {
+            free(a);
+            return 0;
+        }
+        h = h * 1000003 + a[i];
+    }
+    free(a);
+    return h;
+}
+
+// 6. Open-addressing hash table with linear probing.
+static U64 hashmap(U64 n)
+{
+    U64 bits = 1;
+    while (((U64)1 << bits) < 2 * n)
+        ++bits;
+    U64 capacity = (U64)1 << bits, mask = capacity - 1;
+    U64 *keys = (U64 *)allocate(capacity * 8);
+    U64 *values = (U64 *)allocate(capacity * 8);
+    for (U64 i = 0; i < capacity; ++i) {
+        keys[i] = 0;
+        values[i] = 0;
+    }
+    struct Rng rng = {42};
+    for (U64 i = 0; i < n; ++i) {
+        U64 key = rng.next() | 1;
+        U64 slot = (key * 0x9E3779B97F4A7C15ULL) >> (64 - bits);
+        while (keys[slot] != 0 && keys[slot] != key)
+            slot = (slot + 1) & mask;
+        keys[slot] = key;
+        values[slot] = i;
+    }
+    U64 sum = 0, misses = 0;
+    struct Rng hits = {42};
+    struct Rng others = {1234567};
+    for (U64 i = 0; i < 2 * n; ++i) {
+        U64 key = (i & 1 ? others.next() : hits.next()) | 1;
+        U64 slot = (key * 0x9E3779B97F4A7C15ULL) >> (64 - bits);
+        while (keys[slot] != 0 && keys[slot] != key)
+            slot = (slot + 1) & mask;
+        if (keys[slot] == key)
+            sum += values[slot];
+        else
+            ++misses;
+    }
+    free(keys);
+    free(values);
+    return sum * 7 + misses;
+}
+
+// 7. Fixed-point Mandelbrot set, Q24.
+static U64 mandelbrot(U64 n)
+{
+    I64 size = (I64)n, total = 0;
+    for (I64 py = 0; py < size; ++py) {
+        I64 ci = ((py * 2) << 24) / size - ((I64)1 << 24);
+        for (I64 px = 0; px < size; ++px) {
+            I64 cr = ((px * 3) << 24) / size - ((I64)2 << 24);
+            I64 zr = 0, zi = 0;
+            I64 iteration = 0;
+            while (iteration < 200) {
+                I64 zr2 = (zr * zr) >> 24;
+                I64 zi2 = (zi * zi) >> 24;
+                if (zr2 + zi2 > ((I64)4 << 24))
+                    break;
+                zi = ((zr * zi) >> 23) + ci;
+                zr = zr2 - zi2 + cr;
+                ++iteration;
+            }
+            total += iteration;
+        }
+    }
+    return (U64)total;
+}
+
+// 8. Particles updated through struct methods.
+struct Particle {
+    I64 x, y, vx, vy;
+};
+
+impl Particle {
+    void step(I64 width, I64 height) {
+        self->vy += 3;
+        self->x += self->vx;
+        self->y += self->vy;
+        if (self->x < 0) {
+            self->x = -self->x;
+            self->vx = -self->vx;
+        } else if (self->x > width) {
+            self->x = 2 * width - self->x;
+            self->vx = -self->vx;
+        }
+        if (self->y < 0) {
+            self->y = -self->y;
+            self->vy = -self->vy;
+        } else if (self->y > height) {
+            self->y = 2 * height - self->y;
+            self->vy = -self->vy;
+        }
+    }
+}
+
+static U64 particles(U64 steps)
+{
+    U64 count = 4096;
+    I64 width = (I64)1 << 20, height = (I64)1 << 20;
+    struct Particle *items = (struct Particle *)allocate(count * sizeof(struct Particle));
+    struct Rng rng = {7};
+    for (U64 i = 0; i < count; ++i) {
+        items[i].x = (I64)(rng.next() % (U64)width);
+        items[i].y = (I64)(rng.next() % (U64)height);
+        items[i].vx = (I64)(rng.next() % 1024) - 512;
+        items[i].vy = (I64)(rng.next() % 1024) - 512;
+    }
+    for (U64 s = 0; s < steps; ++s)
+        for (U64 i = 0; i < count; ++i)
+            items[i].step(width, height);
+    U64 h = 0;
+    for (U64 i = 0; i < count; ++i)
+        h = h * 31 + (U64)(items[i].x ^ items[i].y) + (U64)items[i].vx * 3 + (U64)items[i].vy;
+    free(items);
+    return h;
+}
+
+// 9. Register bytecode interpreter dispatched by switch.
+enum {
+    OP_LOADI,
+    OP_ADD,
+    OP_SUB,
+    OP_MUL,
+    OP_XOR,
+    OP_SHR,
+    OP_JNZ,
+    OP_DEC,
+    OP_HALT
+};
+
+static U32 encode(U32 op, U32 a, U32 b, U32 c)
+{
+    return op << 24 | a << 16 | b << 8 | c;
+}
+
+static U64 vm(U64 n)
+{
+    if (!n)
+        return 0;
+    U32 code[16];
+    code[0] = encode(OP_LOADI, 0, 0, 0);
+    code[1] = encode(OP_LOADI, 2, 0, 1);
+    code[2] = encode(OP_LOADI, 3, 0, (U32)(13 + (n & 3)));
+    code[3] = encode(OP_ADD, 0, 0, 1);
+    code[4] = encode(OP_SHR, 4, 0, 7);
+    code[5] = encode(OP_XOR, 0, 0, 4);
+    code[6] = encode(OP_MUL, 5, 0, 3);
+    code[7] = encode(OP_ADD, 0, 5, 2);
+    code[8] = encode(OP_SUB, 6, 1, 2);
+    code[9] = encode(OP_DEC, 1, 0, 0);
+    code[10] = encode(OP_JNZ, 1, 0, 3);
+    code[11] = encode(OP_HALT, 0, 0, 0);
+    U64 r[8] = {};
+    r[1] = n;
+    U64 pc = 0;
+    for (;;) {
+        U32 ins = code[pc++];
+        U32 a = (ins >> 16) & 255, b = (ins >> 8) & 255, c = ins & 255;
+        switch (ins >> 24) {
+        case OP_LOADI:
+            r[a] = (U64)(b << 8 | c);
+            break;
+        case OP_ADD:
+            r[a] = r[b] + r[c];
+            break;
+        case OP_SUB:
+            r[a] = r[b] - r[c];
+            break;
+        case OP_MUL:
+            r[a] = r[b] * r[c];
+            break;
+        case OP_XOR:
+            r[a] = r[b] ^ r[c];
+            break;
+        case OP_SHR:
+            r[a] = r[b] >> c;
+            break;
+        case OP_JNZ:
+            if (r[a])
+                pc = b << 8 | c;
+            break;
+        case OP_DEC:
+            --r[a];
+            break;
+        default:
+            return r[0] ^ r[6];
+        }
+    }
+}
+
+static bool same(const char *left, const char *right)
+{
+    while (*left && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+static bool parse(const char *text, U64 *value)
+{
+    U64 result = 0;
+    if (!*text)
+        return false;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9')
+            return false;
+        U64 digit = (U64)(*text - '0');
+        if (result > (18446744073709551615ULL - digit) / 10)
+            return false;
+        result = result * 10 + digit;
+    }
+    *value = result;
+    return true;
+}
+
+static void print(U64 value)
+{
+    char text[24];
+    int at = 23;
+    text[at] = '\n';
+    do {
+        text[--at] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    write(1, text + at, (unsigned long)(24 - at));
+}
+
+int main(int argc, char **argv)
+{
+    U64 n = 0;
+    if (argc != 3 || !parse(argv[2], &n))
+        return 2;
+    const char *name = argv[1];
+    U64 result;
+    if (same(name, "fib"))
+        result = fib(n);
+    else if (same(name, "sieve"))
+        result = sieve(n);
+    else if (same(name, "matmul"))
+        result = matmul(n);
+    else if (same(name, "collatz"))
+        result = collatz(n);
+    else if (same(name, "sort"))
+        result = sort(n);
+    else if (same(name, "hashmap"))
+        result = hashmap(n);
+    else if (same(name, "mandelbrot"))
+        result = mandelbrot(n);
+    else if (same(name, "particles"))
+        result = particles(n);
+    else if (same(name, "vm"))
+        result = vm(n);
+    else
+        return 2;
+    print(result);
+    return 0;
+}

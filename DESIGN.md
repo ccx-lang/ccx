@@ -90,7 +90,7 @@ IR 基础指令包括整数运算与转换、对象地址与字节偏移、内�
 
 函数优化步骤共用按代次存放的可达性、入边图和循环访问顺序。步骤返回仍可用的分析集合。改变分支、裁掉块或插入块的步骤在再次查询前使结果失效。只换操作数、块实参或移动运算时仍可使用当前拓扑。切换函数或内联后重新运行时进入新代次，以块号保存的结果可跨操作存储搬迁使用。循环分析在同一代次复用支配树，用它判断来自入口的绕行路径。从循环头出发的局部可达性仍按实际边遍历。`--stats` 的 `analysis <name> <hits> <rebuilds>` 按整次 IR 准备汇总命中与重建，包含内联后的调用方。[分析复用](src/optimize.ccx) · [统计输出](src/build.ccx)
 
-`ccx build --stats=FILE` 在 `analyze_ns` 内单列 `source_analysis_ns`，计量自扫描结束到首次验证完整 IR 之前的分析。完整 IR 的准备阶段按 `pass <scope> <name> <runs> <ns>` 记录。`validation` 记录整模块验证，`function` 按登记顺序汇总有定义的函数，`module` 记录模块内联，`after-inline` 单列被改写调用方重新运行的函数步骤。每行的次数为执行该步骤的次数，耗时为对应各次的纳秒之和。模块内联耗时扣除了单列的调用方步骤。子步骤成本归入其所在的具名步骤，源码分析期间准备内联快照的时间计入 `source_analysis_ns`。从缓存恢复的声明不计入函数步骤的执行次数。仅请求统计时读取这些计时点。[登记与执行](src/optimize.ccx) · [统计输出](src/build.ccx)
+`ccx build --stats=FILE` 在 `analyze_ns` 内单列 `source_analysis_ns`，计量自扫描结束到首次验证完整 IR 之前的分析。完整 IR 的准备阶段按 `pass <scope> <name> <runs> <ns>` 记录。`validation` 记录整模块验证，`function` 按登记顺序汇总有定义的函数，`module` 记录模块内联，`after-inline` 单列被改写调用方重新运行的函数步骤。每行的次数为执行该步骤的次数，耗时为对应各次的纳秒之和。模块内联耗时扣除了单列的调用方步骤。`loop` 和 `after-inline-loop` 分别记录两轮中实际进入的循环规整、展开、堆视图外提、地址递推和边界版本化。这些耗时已计入各自的 `optimize_loop_regions` 总行。源码分析期间准备内联快照的时间计入 `source_analysis_ns`。从缓存恢复的声明不计入函数步骤的执行次数。仅请求统计时读取这些计时点。[登记与执行](src/optimize.ccx) · [统计输出](src/build.ccx)
 
 `capacity <name> <used> <limit>` 记录源码分析结束时的记录、枚举、类型、函数指针签名、函数及全局对象用量。缓存命中时，统计本次从接口恢复的条目。完整原生套件冷构建自举清单，要求各表至少有 32 个空余项。
 

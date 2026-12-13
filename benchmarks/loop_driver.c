@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 typedef unsigned long long U64;
@@ -22,9 +23,11 @@ U64 benchmark_step(U64 value, U64 index)
     return (value ^ (value >> 13)) * 0x9E3779B185EBCA87ULL + index;
 }
 
+static clockid_t timing_clock = CLOCK_UPTIME_RAW;
+
 U64 benchmark_now(void)
 {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return clock_gettime_nsec_np(timing_clock);
 }
 
 static int run(const U64 *data, U64 count, U64 expected_sum, U64 expected_serial, int report)
@@ -65,7 +68,11 @@ static int run(const U64 *data, U64 count, U64 expected_sum, U64 expected_serial
 int main(int argc, char **argv)
 {
     char *end;
-    if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '9')
+    if (argc == 3 && !strcmp(argv[2], "--thread-cpu"))
+        timing_clock = CLOCK_THREAD_CPUTIME_ID;
+    else if (argc != 2)
+        return 1;
+    if (argv[1][0] < '0' || argv[1][0] > '9')
         return 1;
     errno = 0;
     U64 count = strtoull(argv[1], &end, 10);

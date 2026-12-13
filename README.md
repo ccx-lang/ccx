@@ -102,10 +102,28 @@ make
 python3 tools/benchmark_loops.py ./ccx build/loop-baseline --rustc rustc
 ```
 
+用两份 CCX 比较同一优化档时，按对交替执行，每个内核以线程 CPU 时钟计时。报告保留热身、接受和剔除的原始样本及筛选原因。可用 `--repetitions` 增加每侧的重复次数，并用 `--min-idle`、`--max-idle-delta`、`--max-swapins` 调整筛选条件。
+
+```sh
+python3 tools/benchmark_loops.py ./ccx-before build/loop-comparison --compare-compiler ./ccx-after --repetitions 3
+```
+
 每次运行请使用新的输出目录。默认每个用例处理 100 万项，独立运行九次，可用 `--elements` 和 `--runs` 调整。计时驱动在每个进程中先预热，再计时和校验裸指针求和、串行整数运算、循环内调用，以及 CCX 的 `heap[i]`、`span[i]` 和 `foreach`。分配、填充、释放和校验在计时区间之外。三个受管用例共用同一数组，`span` 在计时前绑定，`foreach` 的进入借用计入遍历时间。各档轮换运行顺序，输出中位数、最短和最长耗时及校验值。
 
 输出目录保留对象和汇编。`report.json` 记录每轮数据、编译命令和耗时、编译器摘要及对象代码节大小。可用汇编核对热循环每次迭代的栈访问和调用次数。[分层优化计划](OPTIMIZATION_PLAN.md#实施顺序)
 
+### 九个整数内核
+
+`benchmarks/integer.ccx` 来自同一工作区的 `cxx-test/src/ccx/bench.ccx`，原文件 SHA-256 为 `44767d49b5b5c39aa3d266174ec5ea5d31b668290fb8931e7af5ba32517b67c7`。程序接收内核名和规模，输出一个十进制校验值。`make check` 在 Darwin ARM64 和三个 Linux 目标上核对两档校验值。
+
+```sh
+./ccx build benchmarks/integer_macos.build -O1 -o build/integer-macos
+build/integer-macos matmul 16
+./ccx build benchmarks/integer_linux.build --target-file=targets/riscv64-linux-lp64.target -O1 -o build/integer-rv64
+qemu-riscv64 build/integer-rv64 matmul 16
+```
+
+机器码回归定位矩阵乘的乘积内循环和筛法的合数标记内循环，分别核对指令数和栈访存数。`make quality` 使用指定 LLVM 工具目录，`make check` 可通过 `CCX_LLVM_OBJDUMP` 指定反汇编器。
 
 ### 指令路径周期估算
 

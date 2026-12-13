@@ -62,18 +62,21 @@ def run_workload(image, case):
     }
 
 
+def cpu_availability(before, after):
+    ticks = [(end - start) & 0xffffffff for start, end in zip(before, after)]
+    return {"idle": ticks[CPU_IDLE] / sum(ticks) if sum(ticks) else None, "cpu_ticks": ticks}
+
+
 def measurement(image, case, machine, repetitions):
     cpu_before = machine.cpu()
     runs = [run_workload(image, case) for _ in range(repetitions)]
     cpu_after = machine.cpu()
-    ticks = [(after - before) & 0xffffffff for before, after in zip(cpu_before, cpu_after)]
     return {
         "checksum": runs[0]["checksum"],
         "cpu_ns": round(sum(run["cpu_ns"] for run in runs) / repetitions),
         "wall_ns": round(sum(run["wall_ns"] for run in runs) / repetitions),
         "max_rss": max(run["max_rss"] for run in runs),
-        "idle": ticks[CPU_IDLE] / sum(ticks) if sum(ticks) else None,
-        "cpu_ticks": ticks,
+        **cpu_availability(cpu_before, cpu_after),
         "runs": runs,
     }
 

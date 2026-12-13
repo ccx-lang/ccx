@@ -229,10 +229,12 @@ SOURCE
     grep -Eq '^source_analysis_ns [0-9]+$' "$tmp/inline_stats"
     grep -Eq '^pass module inline_module_calls 1 [0-9]+$' "$tmp/inline_stats"
     grep -Eq '^pass after-inline promote_locals [1-9][0-9]* [0-9]+$' "$tmp/inline_stats"
+    grep -Eq '^pass loop normalize [1-9][0-9]* [0-9]+$' "$tmp/inline_stats"
+    grep -Eq '^pass after-inline-loop normalize [1-9][0-9]* [0-9]+$' "$tmp/inline_stats"
     "$ccx" build "$tmp/inline.build" -O1 --cache-dir="$tmp/inline-cache" --stats="$tmp/inline_stats" -o "$tmp/inline_warm"
     cmp "$tmp/inline_cold" "$tmp/inline_warm"
     grep -Fxq 'reused 2' "$tmp/inline_stats"
-    if grep -Eq '^pass (function|after-inline) ' "$tmp/inline_stats"; then exit 1; fi
+    if grep -Eq '^pass (function|after-inline|loop|after-inline-loop) ' "$tmp/inline_stats"; then exit 1; fi
     run_target "$target" "$tmp/inline_warm"
     "$ccx" build "$tmp/inline.build" -O1 --emit=obj -o "$tmp/inline.o"
     "$ccx" --target="$target" --emit=exe "$tmp/inline.o" -o "$tmp/inline_from_object"
