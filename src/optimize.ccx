@@ -152,6 +152,7 @@ typedef struct {
     unsigned pointer_width;
     const types::Target *target;
     types::Module *module;
+    types::MetaPool *attributes;
     LoopProfile *loop_profile;
 } PassState;
 
@@ -1127,9 +1128,10 @@ static unsigned propagate_values(types::Function *f, PassState *state)
                 p.facts[op->result] = (ValueFact){1, 0, {literal, literal}};
             } else if (pure_expression(op, binary)) {
                 definition = local_expression(f, i, b + 1, expressions, buckets, inputs.count, binary);
-                if (definition)
+                if (definition) {
+                    abi::ir_meta_merge_value_operations(state->attributes, f, definition, i);
                     p.facts[op->result] = (ValueFact){1, definition, {0, 0}};
-                else if (operation_range(&p, op, binary, &range))
+                } else if (operation_range(&p, op, binary, &range))
                     p.facts[op->result] = (ValueFact){1, 0, range};
             }
         }
@@ -1233,6 +1235,7 @@ typedef struct Rewrite {
     types::Operation *operations;
     types::Definition *definitions;
     types::OperandPool operand_pool;
+    types::MetaPool *attributes;
     unsigned op_count, def_count;
     int fast_memcpy;
 } Rewrite;
@@ -1770,11 +1773,14 @@ static unsigned merge_linear_blocks(types::Function *f, PassState *state)
         for (;;) {
             const types::Block *current = &f->block[member];
             unsigned end = current->end - (next[member] != 0);
-            for (unsigned i = current->first; i < end; ++i)
+            for (unsigned i = current->first; i < end; ++i) {
+                abi::ir_meta_move_between_blocks(state->attributes, f, i, member, b);
                 output.operation(f, written, i);
+            }
             if (!next[member])
                 break;
             member = next[member] - 1;
+            block.anchor = abi::ir_meta_merge(state->attributes, block.anchor, f->block[member].anchor, block.loc);
         }
         block.end = output.op_count;
         blocks[written++] = block;
@@ -1997,8 +2003,13 @@ static void plan_hoists(LoopMotion *motion, types::Function *f, const types::IRG
 static void write_hoists(Rewrite *out, const types::Function *f, const LoopMotion *motion,
                          unsigned index, unsigned header)
 {
-    for (unsigned op = motion->first[header]; op; op = motion->next[op - 1])
-        out->operation(f, index, op - 1);
+    for (unsigned op = motion->first[header]; op; op = motion->next[op - 1]) {
+        unsigned moved_index = op - 1;
+        const types::Operation *moved = &f->op[moved_index];
+        abi::ir_meta_move(out->attributes, moved->anchor);
+        abi::ir_meta_move(out->attributes, f->def[moved->result].anchor);
+        out->operation(f, index, moved_index);
+    }
 }
 
 static void forwarding_parameters(Rewrite *out, const types::Function *f, const types::Block *dest,
@@ -2008,10 +2019,12 @@ static void forwarding_parameters(Rewrite *out, const types::Function *f, const 
     block->first = out->op_count;
     block->param_base = out->def_count;
     block->argc = dest->argc;
+    block->anchor = 0;
     for (unsigned a = 0; a < dest->argc; ++a) {
         types::Definition *param = &out->definitions[out->def_count++];
         *param = f->def[dest->param_base + a];
         param->block = (int)index;
+        param->anchor = abi::ir_meta_clone(out->attributes, param->anchor, 0, param->loc);
         do {
             numbered_name(param->name, prefix, (*serial)++);
         } while (abi::ir_value(f, param->name) >= 0);
@@ -2047,13 +2060,14 @@ static void write_preheader(Rewrite *out, types::Block *block, unsigned index,
 
 /* Keep preheaders immediately before their loop headers in machine layout. */
 static int rewrite_loops(types::Function *f, const types::IRGraph *g, const Preheaders *p,
-                         const LoopMotion *motion, int fast_memcpy)
+                         const LoopMotion *motion, PassState *state)
 {
     Rewrite out = {0};
     types::Block *blocks = abi::host_resize(nullptr, (f->blocks + p->blocks) * sizeof *blocks);
     unsigned b, i, e, next = 0, serial = 0;
     int emptied = 0;
-    out.reserve(f, f->operations + p->blocks, f->definitions + p->parameters, fast_memcpy);
+    out.attributes = state->attributes;
+    out.reserve(f, f->operations + p->blocks, f->definitions + p->parameters, state->fast_memcpy);
     for (b = 0; b < f->blocks; ++b) {
         types::Block block = f->block[b];
         unsigned start;
@@ -2123,7 +2137,7 @@ static int prepare_loops(types::Function *f, PassState *state, int *has_backedge
         if (motion) {
             if (plan.blocks || motion->count) {
                 *changed = 1;
-                emptied = rewrite_loops(f, graph, &plan, motion, state->fast_memcpy);
+                emptied = rewrite_loops(f, graph, &plan, motion, state);
                 if (plan.blocks) {
                     preserve_analyses(&state->flow, 0);
                     /* Remove equal incoming operands while retaining the preheaders. */
@@ -2684,11 +2698,14 @@ static void clone_unroll_block(Rewrite *out, const types::Function *f, const Unr
         types::OperationInputs inputs;
         out->operation(f, plan->preheader, i);
         types::Operation *op = &out->operations[out->op_count - 1];
+        op->anchor = abi::ir_meta_clone(out->attributes, op->anchor, 0, op->loc);
         abi::ir_operation_inputs(&inputs, f, op);
         for (unsigned a = 0; a < inputs.count; ++a)
             unroll_operand(inputs.values[a], f, plan, values, out);
         if (defines_value(op)) {
-            char *name = out->definitions[op->result].name;
+            types::Definition *definition = &out->definitions[op->result];
+            definition->anchor = abi::ir_meta_clone(out->attributes, definition->anchor, 0, definition->loc);
+            char *name = definition->name;
             do {
                 numbered_name(name, "ccx.unroll.", (*serial)++);
             } while (abi::ir_value(f, name) >= 0);
@@ -2729,6 +2746,7 @@ static void apply_unroll(types::Function *f, const UnrollPlan *plan, PassState *
 {
     Rewrite out = {0};
     types::Block *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
+    out.attributes = state->attributes;
     out.reserve(f, plan->operations, plan->definitions, state->fast_memcpy);
     for (unsigned b = 0; b < f->blocks; ++b) {
         types::Block block = f->block[b];
@@ -3267,13 +3285,18 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
                                unsigned b, unsigned next, int clone)
 {
     *block = f->block[b];
-    if (clone)
+    if (clone) {
         numbered_name(block->name, "ccx.bound.fast.", names->labels[b]);
+        block->anchor = abi::ir_meta_clone(out->attributes, block->anchor, 0, block->loc);
+    }
     block->first = out->op_count;
     out->parameters(f, block, next);
     if (plan->member[b])
-        for (unsigned a = 0; a < block->argc; ++a)
-            bound_name(out->definitions[block->param_base + a].name, names, f->block[b].param_base + a, clone);
+        for (unsigned a = 0; a < block->argc; ++a) {
+            types::Definition *parameter = &out->definitions[block->param_base + a];
+            parameter->anchor = abi::ir_meta_copy_anchor(out->attributes, parameter->anchor, clone, parameter->loc);
+            bound_name(parameter->name, names, f->block[b].param_base + a, clone);
+        }
     if (b == plan->exit) {
         /* Keep the original SSA names for uses beyond the merged exit. */
         for (unsigned a = 0; a < plan->live_count; ++a) {
@@ -3281,6 +3304,7 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
             *value = f->def[plan->live[a]];
             value->block = (int)next;
             value->order = -1;
+            value->anchor = abi::ir_meta_clone(out->attributes, value->anchor, 0, value->loc);
         }
         block->argc += plan->live_count;
     }
@@ -3299,6 +3323,7 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
         out->operation(f, next, i);
         types::Operation *op = &out->operations[out->op_count - 1];
         if (plan->member[b]) {
+            op->anchor = abi::ir_meta_copy_anchor(out->attributes, op->anchor, clone, op->loc);
             types::OperationInputs inputs;
             abi::ir_operation_inputs(&inputs, f, op);
             for (unsigned j = 0; j < inputs.count; ++j) {
@@ -3306,8 +3331,11 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
                 if (value->name[0])
                     bound_name(value->name, names, (unsigned)abi::ir_value(f, value->name), clone);
             }
-            if (defines_value(op))
-                bound_name(out->definitions[op->result].name, names, f->op[i].result, clone);
+            if (defines_value(op)) {
+                types::Definition *definition = &out->definitions[op->result];
+                definition->anchor = abi::ir_meta_copy_anchor(out->attributes, definition->anchor, clone, definition->loc);
+                bound_name(definition->name, names, f->op[i].result, clone);
+            }
         }
     }
 
@@ -3319,6 +3347,7 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
                 numbered_name(term->payload.edges[e].label, "ccx.bound.fast.", names->labels[dest]);
         }
         if (b == plan->check) {
+            abi::ir_meta_rewrite(out->attributes, term->anchor);
             term->payload.edges[0] = term->payload.edges[plan->valid_edge];
             term->kind = types::BR;
         }
@@ -3343,7 +3372,7 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
     block->end = out->op_count;
 }
 
-static void apply_bound_loop(types::Function *f, const types::IRGraph *g, const BoundLoop *plan, int fast_memcpy)
+static void apply_bound_loop(types::Function *f, const types::IRGraph *g, const BoundLoop *plan, PassState *state)
 {
     BoundNames names = {0};
     char label[types::NAME_SIZE];
@@ -3363,7 +3392,8 @@ static void apply_bound_loop(types::Function *f, const types::IRGraph *g, const 
 
     Rewrite out = {0};
     types::Block *result = abi::host_resize(nullptr, blocks * sizeof *result);
-    out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
+    out.attributes = state->attributes;
+    out.reserve(f, plan->operations, plan->definitions, state->fast_memcpy);
     for (unsigned b = 0; b < f->blocks; ++b) {
         write_bound_block(&out, &result[next], f, g, plan, &names, b, next, 0);
         ++next;
@@ -3395,7 +3425,7 @@ static int version_bound_loop(types::Function *f, PassState *state, const types:
             continue;
         BoundLoop plan = {0};
         if (plan_bound_loop(&plan, f, g, head)) {
-            apply_bound_loop(f, g, &plan, state->fast_memcpy);
+            apply_bound_loop(f, g, &plan, state);
             preserve_analyses(&state->flow, 0);
             return 1;
         }
@@ -3883,7 +3913,7 @@ static void inline_operand(types::Value *value, const types::Function *callee, c
 }
 
 static void write_inline_call(Rewrite *out, const types::Function *f, const types::Function *callee,
-                              unsigned b, unsigned index, unsigned *serial)
+                              unsigned b, unsigned index, unsigned *serial, types::MetaPool *callee_pool)
 {
     const types::Operation *call = &f->op[index];
     unsigned end = callee->block[0].end - 1, renamed[INLINE_BODY_LIMIT];
@@ -3891,11 +3921,14 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
         types::OperationInputs inputs;
         out->operation(callee, b, i);
         types::Operation *op = &out->operations[out->op_count - 1];
+        op->anchor = abi::ir_meta_clone(callee_pool, op->anchor, call->anchor, op->loc);
         abi::ir_operation_inputs(&inputs, f, op);
         for (unsigned a = 0; a < inputs.count; ++a)
             inline_operand(inputs.values[a], callee, call, out, renamed);
         if (defines_value(op)) {
-            char *name = out->definitions[op->result].name;
+            types::Definition *definition = &out->definitions[op->result];
+            definition->anchor = abi::ir_meta_clone(callee_pool, definition->anchor, call->anchor, definition->loc);
+            char *name = definition->name;
             do {
                 numbered_name(name, "ccx.inline.", (*serial)++);
             } while (abi::ir_value(f, name) >= 0);
@@ -3905,6 +3938,8 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
     if (call->type != types::VOID) {
         out->operation(f, b, index);
         types::Operation *op = &out->operations[out->op_count - 1];
+        abi::ir_meta_rewrite(out->attributes, op->anchor);
+        abi::ir_meta_rewrite(out->attributes, out->definitions[op->result].anchor);
         op->kind = call->type == types::PTR ? types::PTRADD : types::BINARY;
         abi::strcpy(op->name, call->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
         op->source_operation = 0;
@@ -3921,6 +3956,7 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
 {
     Rewrite out = {0};
     unsigned serial = 0;
+    out.attributes = m->attributes;
     out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
     for (unsigned b = 0; b < f->blocks; ++b) {
         types::Block *block = &f->block[b];
@@ -3930,9 +3966,9 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
         for (; i < end; ++i) {
             unsigned id = plan->callee[i];
             if (id > types::MAX_FUNCS)
-                write_inline_call(&out, f, imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial);
+                write_inline_call(&out, f, imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial, nullptr);
             else if (id)
-                write_inline_call(&out, f, m->functions[id - 1], b, i, &serial);
+                write_inline_call(&out, f, m->functions[id - 1], b, i, &serial, m->attributes);
             else
                 out.operation(f, b, i);
         }
@@ -4110,7 +4146,9 @@ static void run_function_passes(unsigned index, PassState *state, const Pipeline
     abi::memset(state->removed, 0, sizeof state->removed);
     for (unsigned i = 0; i < schedule->count; ++i) {
         types::uint64_t begin = timings ? pipeline->profile->clock() : 0;
+        abi::ir_meta_begin_step(state->module, f);
         preserve_analyses(&state->flow, schedule->passes[i].run(f, state));
+        abi::ir_meta_end_step(state->module, f);
         if (timings)
             timings[i] += pipeline->profile->clock() - begin;
     }
@@ -4142,7 +4180,9 @@ static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, 
             InlinePlan plan = {0};
             plan_inline_calls(&plan, m, owners, table, &imports, i);
             if (plan.calls) {
+                abi::ir_meta_begin_step(m, f);
                 apply_inline_plan(m, imports.bodies, f, &plan, state->fast_memcpy);
+                abi::ir_meta_end_step(m, f);
                 run_function_passes(i, state, pipeline, timings);
                 ++changed;
             }
@@ -4200,6 +4240,7 @@ static void run_passes(types::Module *module, const types::Target *target, void 
                        abi::target_rule(target, "mul.wrap.i64.reg") && abi::target_rule(target, "add.wrap.i64.reg");
     state.target = target;
     state.module = module;
+    state.attributes = module->attributes;
     state.loop_profile = profile ? &loops : nullptr;
     loops.phase = LOOP_PHASES;
     abi::memset(state.bound_versions, 0, sizeof state.bound_versions);

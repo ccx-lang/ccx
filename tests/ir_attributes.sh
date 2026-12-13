@@ -41,6 +41,56 @@ for target in riscv64-linux-lp64 aarch64-macos-lp64 wasm32-none; do
     done
 done
 
+cat > "$tmp/attached" <<'IR'
+global @table data 1, 1 = {42} !origin(!90);
+func @main(%input: i32 !fact.range(-1..255)) -> i32 !x.local({block: ^entry, value: %input}) !origin(!90) {
+entry !hint.prob(2:1):
+  %pointer = addr @table
+  %result !fact.range(0..255) = load volatile i8u %pointer !x.operation(op(%result)) !origin(!91)
+  ret %result !origin(!90)
+}
+!90 = distinct x.source {call: !91}
+!91 = distinct x.source {owner: !90}
+!92 = x.unrelated {}
+IR
+cat > "$tmp/attachment-core" <<'IR'
+global @table data 1, 1 = {42};
+func @main(%input: i32) -> i32 {
+entry:
+  %pointer = addr @table
+  %result = load volatile i8u %pointer
+  ret %result
+}
+IR
+for target in riscv64-linux-lp64 aarch64-macos-lp64 wasm32-none; do
+    printf 'ir 1\ntarget %s\n' "$target" > "$tmp/header"
+    cat "$tmp/header" "$tmp/attached" > "$tmp/attached.ir"
+    cat "$tmp/header" "$tmp/attachment-core" > "$tmp/attachment-core.ir"
+    for level in 0 1; do
+        "$ccx" "-O$level" --emit=ir "$tmp/attached.ir" -o "$tmp/once.ir"
+        "$ccx" "-O$level" --emit=ir "$tmp/once.ir" -o "$tmp/twice.ir"
+        cmp "$tmp/once.ir" "$tmp/twice.ir"
+        grep -Fq 'ret %result !origin(!1)' "$tmp/twice.ir"
+        grep -Fq '!origin(!1) !x.local({block: @main^entry, value: @main%input})' "$tmp/twice.ir"
+        grep -Fq '%result !fact.range(0..255) = load volatile i8u %pointer !origin(!2) !x.operation(op(@main%result))' "$tmp/twice.ir"
+        "$ccx" "-O$level" --emit=ir --ir-meta=origin "$tmp/attached.ir" -o "$tmp/origins.ir"
+        "$ccx" "-O$level" --emit=ir --ir-meta=origin "$tmp/origins.ir" -o "$tmp/origins-twice.ir"
+        cmp "$tmp/origins.ir" "$tmp/origins-twice.ir"
+        test "$(grep -c '^!' "$tmp/origins.ir")" -eq 2
+        grep -Fq '!1 = distinct x.source {call: !2}' "$tmp/origins.ir"
+        grep -Fq 'load volatile i8u %pointer !origin(!2)' "$tmp/origins.ir"
+        ! grep -Eq '!(fact|hint|x\.)' "$tmp/origins.ir" || exit 1
+        "$ccx" "-O$level" --emit=ir "$tmp/attachment-core.ir" -o "$tmp/core.ir"
+        for print in none code; do
+            "$ccx" "-O$level" --emit=ir --ir-meta="$print" "$tmp/attached.ir" -o "$tmp/filtered.ir"
+            cmp "$tmp/core.ir" "$tmp/filtered.ir"
+        done
+        "$ccx" "-O$level" --emit=obj "$tmp/twice.ir" -o "$tmp/annotated.o"
+        "$ccx" "-O$level" --emit=obj "$tmp/attachment-core.ir" -o "$tmp/plain.o"
+        cmp "$tmp/annotated.o" "$tmp/plain.o"
+    done
+done
+
 cat > "$tmp/interleaved.ir" <<'IR'
 ir 1
 target riscv64-linux-lp64
@@ -113,7 +163,7 @@ target wasm32-none
 !14 = x.symbol {ref: @main}
 func @main(%input: i32) -> i32 {
 entry:
-  %result = mul.wrap.i32 %input, 4
+  %result !fact.range(0..255) = mul.wrap.i32 %input, 4 !hint.prob(3:1) !x.extra(123) !origin(!14)
   ret %result
 }
 IR
@@ -121,9 +171,97 @@ IR
 "$ccx" -O1 --emit=ir "$tmp/rewrite.ir" -o "$tmp/rewritten.ir"
 test "$(grep -c '^!' "$tmp/unrewritten.ir")" -eq 4
 grep -Fq 'mul.wrap.i32 %input, 4' "$tmp/unrewritten.ir"
+grep -Fq '!fact.range(0..255) = mul.wrap.i32 %input, 4 !hint.prob(3:1) !origin(!4) !x.extra(123)' "$tmp/unrewritten.ir"
 test "$(grep -c '^!' "$tmp/rewritten.ir")" -eq 1
 grep -Fxq '!1 = x.symbol {ref: @main}' "$tmp/rewritten.ir"
-grep -Fq 'shl.i32 %input, 2' "$tmp/rewritten.ir"
+grep -Fq '%result = shl.i32 %input, 2 !origin(!1)' "$tmp/rewritten.ir"
+! grep -Eq '!(fact|hint|x\.)' "$tmp/rewritten.ir" || exit 1
+
+cat > "$tmp/merged.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+!2 = distinct src.construct {kind: "entry", loc: "f.ccx":2:1, parent: !1}
+!3 = distinct src.construct {kind: "body", loc: "f.ccx":3:1, parent: !1}
+!1 = distinct src.construct {kind: "if", loc: "f.ccx":1:1}
+global @g data 4, 4;
+func @f() -> i32 {
+entry !origin(!2):
+  %p = addr @g
+  %a = load volatile i32 %p, align 4
+  br body
+body !hint.prob(3:1) !origin(!3) !x.extra(1):
+  %b !fact.range(0..15) = load volatile i32 %p, align 4 !fact.range(0..15) !origin(!3)
+  br done
+done:
+  %sum = add.wrap.i32 %a, %b
+  ret %sum
+}
+IR
+"$ccx" -O0 --emit=ir "$tmp/merged.ir" -o "$tmp/merged-once.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/merged-once.ir" -o "$tmp/merged-out.ir"
+grep -Fxq 'entry !origin(!2):' "$tmp/merged-out.ir"
+grep -Fxq '!2 = distinct src.construct {kind: "if", loc: "f.ccx":1:1}' "$tmp/merged-out.ir"
+"$ccx" -O1 --emit=ir "$tmp/merged-once.ir" -o "$tmp/merged-all.ir"
+grep -Fxq 'entry !hint.prob(3:1) !origin(!3):' "$tmp/merged-all.ir"
+grep -Fq '%b = load volatile i32 %p, align 4 !origin(!2)' "$tmp/merged-all.ir"
+! grep -Eq '^body|!x.extra|!fact.range' "$tmp/merged-all.ir" || exit 1
+
+for side in entry body; do
+    sed -e 's/^entry .*/entry:/' -e 's/^body .*/body:/' \
+        -e "s/^$side:/$side !hint.prob(3:1):/" "$tmp/merged.ir" > "$tmp/one-hint.ir"
+    "$ccx" -O1 --emit=ir "$tmp/one-hint.ir" -o "$tmp/one-hint-out.ir"
+    grep -Fxq 'entry !hint.prob(3:1):' "$tmp/one-hint-out.ir"
+done
+
+sed 's/^entry !origin(!2):/entry !hint.prob(5:1):/' "$tmp/merged.ir" > "$tmp/one-origin.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/one-origin.ir" -o "$tmp/one-origin-direct.ir"
+"$ccx" -O0 --emit=ir --ir-meta=origin "$tmp/one-origin.ir" -o "$tmp/one-origin-before.ir"
+"$ccx" -O1 --emit=ir --ir-meta=origin "$tmp/one-origin-before.ir" -o "$tmp/one-origin-after.ir"
+cmp "$tmp/one-origin-direct.ir" "$tmp/one-origin-after.ir"
+grep -Fxq 'entry !origin(!1):' "$tmp/one-origin-direct.ir"
+
+cat > "$tmp/cse.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+!1 = distinct src.construct {kind: "function", loc: "f.ccx":1:1}
+!2 = distinct src.construct {kind: "left", loc: "f.ccx":2:1, parent: !1}
+!3 = distinct src.construct {kind: "right", loc: "f.ccx":3:1, parent: !1}
+func @f(%arg: i32, %trace: ptr) -> i32 {
+entry:
+  %first !fact.range(-7..7) = add.wrap.i32 %arg, 3 !fact.range(-7..7) !origin(!2)
+  %second !fact.range(-32..32) = add.wrap.i32 %arg, 3 !fact.range(-32..32) !origin(!3)
+  store volatile i32 %trace, %first, align 4
+  ret %second
+}
+IR
+"$ccx" -O1 --emit=ir "$tmp/cse.ir" -o "$tmp/cse-out.ir"
+grep -Fq '%first !fact.range(-32..32) = add.wrap.i32 %arg, 3 !fact.range(-32..32) !origin(!1)' "$tmp/cse-out.ir"
+! grep -Fq '%second' "$tmp/cse-out.ir" || exit 1
+
+cat > "$tmp/cse-normalize.ir" <<'IR'
+ir 1
+target riscv64-linux-lp64
+func @f(%arg: i32, %trace: ptr) -> i32 {
+entry:
+  %first = add.wrap.i32 3, %arg !hint.prob(3:1)
+  %second = add.wrap.i32 3, %arg
+  store volatile i32 %trace, %first, align 4
+  ret %second
+}
+IR
+"$ccx" -O1 --emit=ir "$tmp/cse-normalize.ir" -o "$tmp/cse-normalize-out.ir"
+grep -Fxq '  %first = add.wrap.i32 %arg, 3' "$tmp/cse-normalize-out.ir"
+! grep -Fq '!hint.prob' "$tmp/cse-normalize-out.ir" || exit 1
+
+sed 's/^  %body_trace = call i32 @tick(%body_digit)$/& !origin(!10) !x.extra(1)/' \
+    tests/ir/unroll_fixed.ir > "$tmp/unroll.ir"
+printf '\n!10 = distinct x.source {}\n' >> "$tmp/unroll.ir"
+"$ccx" -O1 --emit=ir "$tmp/unroll.ir" -o "$tmp/unrolled.ir"
+test "$(grep -c 'call i32 @tick(.*) !origin(!1)' "$tmp/unrolled.ir")" -eq 3
+! grep -Fq '!x.extra' "$tmp/unrolled.ir" || exit 1
+"$ccx" -O1 --emit=obj "$tmp/unrolled.ir" -o "$tmp/unrolled.o"
+"$ccx" -O1 --emit=obj tests/ir/unroll_fixed.ir -o "$tmp/plain.o"
+cmp "$tmp/unrolled.o" "$tmp/plain.o"
 
 # Accepted raw string bytes should fit the same read limit after writing them back.
 python3 - "$tmp" <<'PY'
@@ -170,3 +308,19 @@ reject_attribute 'invalid IR attribute hex byte' '!1 = x.check {bytes: x"a"}'
 reject_attribute 'unterminated quoted IR attribute value' '!1 = x.check {name: "missing}'
 reject_attribute 'IR attribute ratio requires a nonnegative numerator and positive denominator' '!1 = x.check {ratio: 1:0}'
 reject_attribute 'IR attribute range is reversed' '!1 = x.check {range: 2..-4}'
+reject_attribute 'unknown IR attachment kind' 'func @f() -> void !originn(1) { entry: ret }'
+reject_attribute 'IR attachment kind is not allowed on this entity' 'func @f() -> void !fact.range(1..2) { entry: ret }'
+reject_attribute 'IR attachment value has the wrong type' 'func @f() -> void { entry !hint.prob(1): ret }'
+reject_attribute 'duplicate IR attachment kind' 'func @f() -> void { entry: ret !x.test(1) !x.test(2) }'
+reject_attribute 'undefined IR attribute node' 'func @f() -> void !origin(!9) { entry: ret }'
+reject_attribute 'IR attachment requires a definition in a function body' 'extern @f(%x: i32 !fact.range(0..2)) -> void;'
+reject_attribute 'IR attribute local reference requires a function name' 'global @g data 1, 1 !x.anchor(%x);'
+reject_attribute 'IR range attachment exceeds the width of its integer value' 'func @f(%x: i32 !fact.range(0..4294967296)) -> i32 { entry: ret %x }'
+reject_attribute 'IR range attachment exceeds the width of its integer value' 'func @f(%p: ptr !fact.range(0..2)) -> void { entry: ret }'
+reject_attribute 'IR source construct must be distinct' '!1 = src.construct {kind: "function", loc: "f.ccx":1:1}'
+reject_attribute 'IR attribute node has the wrong fields' '!1 = distinct src.construct {kind: "function"}'
+reject_attribute 'IR source construct requires a source construct parent' '!1 = x.sample {}' \
+    '!2 = distinct src.construct {kind: "if", loc: "f.ccx":1:1, parent: !1}'
+reject_attribute 'cycle between IR source construct parents' \
+    '!1 = distinct src.construct {kind: "if", loc: "f.ccx":1:1, parent: !2}' \
+    '!2 = distinct src.construct {kind: "return", loc: "f.ccx":2:1, parent: !1}'

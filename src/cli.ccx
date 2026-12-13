@@ -10,7 +10,7 @@ enum {
     OPT_INPUT, OPT_TARGET, OPT_TARGET_PATH, OPT_OUTPUT, OPT_EMIT, OPT_LEVEL, OPT_COVERAGE,
     OPT_IMPORT_LIBRARY, OPT_WASM_EXPORT, OPT_RUNTIME, OPT_STARTUP, OPT_ENTRY, OPT_LAYOUT,
     OPT_CACHE, OPT_STATS, OPT_LIST, OPT_MUTATE, OPT_BATCH, OPT_SCORE, OPT_FILTER, OPT_RUNNER,
-    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPTION_COUNT
+    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPT_IR_META, OPTION_COUNT
 };
 
 static const struct args::Option compile_options[] = {
@@ -19,6 +19,7 @@ static const struct args::Option compile_options[] = {
     {"--target-file=", OPT_TARGET_PATH, args::INLINE_VALUE},
     {"-o", OPT_OUTPUT, args::NEXT_VALUE},
     {"--emit=", OPT_EMIT, args::INLINE_VALUE},
+    {"--ir-meta=", OPT_IR_META, args::INLINE_VALUE},
     {"-O", OPT_LEVEL, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
     {"--import-library=", OPT_IMPORT_LIBRARY, args::INLINE_VALUE},
@@ -232,6 +233,15 @@ static void add_wasm_export(struct cli::CompileCommand *compile, char *value, so
     compile->wasm_exports[compile->wasm_export_count++] = (types::WasmExport){value, symbol, loc};
 }
 
+static types::MetaPrint ir_meta_level(const char *value, source::Location loc)
+{
+    static const char *const names[] = {"none", "code", "origin", "all"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (!abi::strcmp(value, names[i]))
+            return (types::MetaPrint)i;
+    abi::fail(loc, "expected --ir-meta=none|code|origin|all", value);
+}
+
 extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileCommand *compile)
 {
     const source::Location loc = {0};
@@ -242,6 +252,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
     args::ccx_args_init(&parser, argc, argv, 1, args::LITERAL_OPTIONS);
     *compile = (struct cli::CompileCommand){0};
     compile->format = "obj";
+    compile->ir_meta = types::META_PRINT_ALL;
     while ((result = args::ccx_args_next(&parser, compile_options, sizeof compile_options / sizeof compile_options[0], &arg)) != args::END) {
         if (result == args::POSITIONAL && compile->input_count < types::MAX_INPUTS) {
             compile->inputs[compile->input_count++] = arg.text;
@@ -270,6 +281,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
         case OPT_TARGET_PATH: compile->target_path = arg.value; break;
         case OPT_OUTPUT: compile->output = arg.value; break;
         case OPT_EMIT: compile->format = arg.value; break;
+        case OPT_IR_META: compile->ir_meta = ir_meta_level(arg.value, loc); break;
         case OPT_LEVEL: compile->optimization = optimization_level(&arg); break;
         case OPT_COVERAGE: compile->coverage_map = arg.value; break;
         case OPT_RUNTIME: abi::set_elf_option(&compile->link, "runtime", arg.value, loc); break;
@@ -281,7 +293,10 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
     if (!compile->input_count || !compile->output)
         abi::fail(loc, "usage",
              "ccx --input=module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
+             "[--ir-meta=none|code|origin|all] "
              "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
              "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
+    if (seen[OPT_IR_META] && abi::strcmp(compile->format, "ir"))
+        abi::fail(loc, "--ir-meta requires --emit=ir", nullptr);
     compile->mode = input_mode(compile->inputs[0], compile->mode, loc);
 }

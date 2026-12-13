@@ -68,11 +68,27 @@ export extern "C" void ir_free_function_table(types::Module *m);
 export extern "C" void ir_free_module(types::Module *m);
 export extern "C" void ir_free_attribute_pool(types::MetaPool *pool);
 export extern "C" void ir_read_attribute_node(types::Module *m, types::Parser *p);
+export extern "C" void ir_read_attachments(types::Module *m, types::Parser *p, types::uint32_t *owner,
+                                          types::MetaEntity entity, const char *scope);
 export extern "C" void ir_resolve_attribute_nodes(types::Module *m);
 export extern "C" void ir_save_attribute_shapes(types::Module *m);
 export extern "C" void ir_check_attribute_nodes(types::Module *m, const char *pass);
-export extern "C" void ir_write_attribute_nodes(const types::Module *m, void *writer,
-                                                void (*append)(void *, const char *));
+export extern "C" void ir_meta_begin_step(types::Module *m, types::Function *scope);
+export extern "C" void ir_meta_end_step(types::Module *m, types::Function *scope);
+export extern "C" void ir_meta_move(types::MetaPool *pool, unsigned id);
+export extern "C" void ir_meta_rewrite(types::MetaPool *pool, unsigned id);
+export extern "C" unsigned ir_meta_clone(types::MetaPool *pool, unsigned from, unsigned call, source::Location loc);
+export extern "C" unsigned ir_meta_copy_anchor(types::MetaPool *pool, unsigned id, int duplicate, source::Location loc);
+export extern "C" unsigned ir_meta_merge(types::MetaPool *pool, unsigned keep, unsigned gone, source::Location loc);
+export extern "C" void ir_meta_move_between_blocks(types::MetaPool *pool, const types::Function *f,
+                                                  unsigned index, unsigned from, unsigned to);
+/* DEFINITION is the one-based definition ID recorded by value propagation. */
+export extern "C" void ir_meta_merge_value_operations(types::MetaPool *pool, types::Function *f,
+                                                      unsigned definition, unsigned redundant);
+export extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaTextOutput *text,
+                                                void *writer, void (*append)(void *, const char *));
+export extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned owner,
+                                            void *writer, void (*append)(void *, const char *));
 export extern "C" int ir_function(const types::Module *m, const char *name);
 /* Build a fresh index. Release entries with host_resize. */
 export extern "C" void ir_index_symbols(types::IRSymbolIndex *index, const types::Module *m);
@@ -250,7 +266,7 @@ export extern "C" void digest_init(types::Digest *d);
 export extern "C" void digest_update(types::Digest *d, const void *data, types::size_t size);
 export extern "C" void digest_finish(types::Digest *d, unsigned char output[types::DIGEST_SIZE]);
 
-export extern "C" void ir_write(const char *path, const types::Module *m);
+export extern "C" void ir_write(const char *path, const types::Module *m, types::MetaPrint level);
 export extern "C" unsigned char *ir_text_image(const types::Module *m, types::size_t *size);
 export extern "C" void ir_write_host_c(const types::Module *m, const types::Target *target, const char *path);
 export extern "C" unsigned char *wasm_object_image(const types::Module *m, types::size_t *size);
