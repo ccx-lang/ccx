@@ -957,8 +957,11 @@ static void join_text(unsigned params, unsigned slots)
     for (side = 0; side < 2; ++side) {
         put(side ? "right:\n  store i32 %a, 3\n  store i32 %b, 4\n  br join("
                  : "left:\n  store i32 %a, 1\n  store i32 %b, 2\n  br join(");
-        for (i = 0; i < params; ++i)
-            put(i ? ", 0" : "0");
+        for (i = 0; i < params; ++i) {
+            if (i)
+                put(", ");
+            put_number(side);
+        }
         put(")\n");
     }
     put("}\n");
@@ -1763,12 +1766,12 @@ void threads_forwarding_blocks(void)
     term = last(f, "entry");
     assert(term->kind == types::CBR);
     assert(!abi::strcmp(term->payload.edges[0].label, "join") && !abi::strcmp(term->payload.edges[1].label, "join"));
+    assert(term->payload.edges[0].argc == 2 && term->payload.edges[1].argc == 2);
     named(&term->payload.edges[0].args[0], "a");
     named(&term->payload.edges[0].args[1], "b");
     named(&term->payload.edges[1].args[0], "b");
     named(&term->payload.edges[1].args[1], "a");
-    literal(&term->payload.edges[0].args[2], 3);
-    literal(&term->payload.edges[1].args[2], 3);
+    literal(&defining(f, "sum")->args[1], 3);
     run_passes();
     assert(f->blocks == 2 && last(f, "entry")->kind == types::CBR);
     term = last(function("different_literals"), "entry");
@@ -1841,10 +1844,9 @@ void keeps_escaping_parameters_and_forwarding_cycles(void)
     assert(f->blocks == 3);
     assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "body"));
     assert(!abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
-    named(&last(f, "entry")->payload.edges[0].args[0], "a");
-    named(&last(f, "entry")->payload.edges[0].args[1], "b");
-    named(&last(f, "body")->payload.edges[0].args[0], "a");
-    named(&last(f, "body")->payload.edges[0].args[1], "b");
+    assert(!last(f, "entry")->payload.edges[0].argc && !last(f, "body")->payload.edges[0].argc);
+    named(&defining(f, "sum")->args[0], "a");
+    named(&defining(f, "sum")->args[1], "b");
     run_passes();
     assert(f->blocks == 3 && !abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
 }
@@ -1861,7 +1863,7 @@ void normalizes_nested_loops_and_preserves_edge_arguments(void)
              "outer(%total: i64, %step: i64):\n  cbr i32 %enter, inner(%total), done\n"
              "inner(%index: i64):\n  %next = add.wrap.i64 %index, %ccx.loop.arg.0\n"
              "  cbr i32 %again, inner(%next), latch\n"
-             "latch:\n  %sum = add.wrap.i64 %next, %total\n"
+             "latch:\n  %weighted = add.wrap.i64 %next, %step\n  %sum = add.wrap.i64 %weighted, %total\n"
              "  cbr i32 %again, outer(%sum, %step), done\n"
              "done:\n  ret %total\n}\n");
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -1879,10 +1881,10 @@ void normalizes_nested_loops_and_preserves_edge_arguments(void)
         parameter(f, "ccx.preheader.2", 1, "ccx.loop.arg.2", types::I64);
         parameter(f, "ccx.preheader.3", 0, "ccx.loop.arg.3", types::I64);
         term = last(f, "ccx.preheader.2");
-        assert(term->kind == types::BR && term->payload.edges[0].argc == 2);
+        assert(term->kind == types::BR && term->payload.edges[0].argc == 1);
         assert(!abi::strcmp(term->payload.edges[0].label, "outer"));
         named(&term->payload.edges[0].args[0], "ccx.loop.arg.1");
-        named(&term->payload.edges[0].args[1], "ccx.loop.arg.2");
+        named(&defining(f, "weighted")->args[1], "ccx.loop.arg.2");
         term = last(f, "ccx.preheader.3");
         assert(term->kind == types::BR && term->payload.edges[0].argc == 1);
         assert(!abi::strcmp(term->payload.edges[0].label, "inner"));
@@ -1892,6 +1894,7 @@ void normalizes_nested_loops_and_preserves_edge_arguments(void)
         assert(!abi::strcmp(last(f, "inner")->payload.edges[0].label, "inner"));
         named(&last(f, "inner")->payload.edges[0].args[0], "next");
         assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "outer"));
+        assert(last(f, "latch")->payload.edges[0].argc == 1);
         named(&last(f, "latch")->payload.edges[0].args[0], "sum");
         run_passes();
     }
@@ -2345,9 +2348,10 @@ void removes_self_forwarded_loop_parameters_before_hoisting(void)
     literal(&start->payload.edges[0].args[0], 1);
     literal(&start->payload.edges[1].args[0], 2);
     backedge = last(rotate, "body");
-    assert(backedge->payload.edges[0].argc == 4);
-    named(&backedge->payload.edges[0].args[1], "right");
-    named(&backedge->payload.edges[0].args[2], "left");
+    assert(backedge->payload.edges[0].argc == 3);
+    named(&backedge->payload.edges[0].args[0], "right");
+    named(&backedge->payload.edges[0].args[1], "left");
+    named(&defining(rotate, "prefix")->args[0], "ccx.loop.arg.0");
 
     const types::Function *stable = function("stable_pair");
     start = last(stable, "entry");
@@ -2383,9 +2387,33 @@ void removes_loop_parameters_forwarded_through_merges(void)
     named(&last(f, "even")->payload.edges[0].args[0], "state");
 
     f = function("swapped");
-    assert(block(f, "head")->argc == 4 && block(f, "join")->argc == 3);
-    named(&last(f, "join")->payload.edges[0].args[1], "right_copy");
-    named(&last(f, "join")->payload.edges[0].args[2], "left_copy");
+    assert(block(f, "head")->argc == 4 && block(f, "join")->argc == 1);
+    named(&last(f, "join")->payload.edges[0].args[1], "right");
+    named(&last(f, "join")->payload.edges[0].args[2], "left");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void removes_common_operands_from_acyclic_merges(void)
+{
+    optimize(abi::host_read("tests/ir/trivial_parameters.ir"));
+    const types::Function *f = function("choose");
+    assert(block(f, "merge")->argc == 1);
+    assert(!defined(f, "same") && !defined(f, "factor") && defined(f, "distinct"));
+    const types::Operation *product = defining(f, "scaled");
+    named(&product->args[0], "input");
+    literal(&product->args[1], 7);
+    literal(&last(f, "left")->payload.edges[0].args[0], 3);
+    literal(&last(f, "right")->payload.edges[0].args[0], 5);
+    assert(count(f, types::STORE) == 2);
+
+    f = function("licm_passthrough");
+    assert(!defined(f, "stride"));
+    product = defining(f, "invariant");
+    assert(product < &f->op[block(f, "entry")->end]);
+    named(&product->args[0], "base");
+    named(&product->args[1], "width");
+    assert(count(f, types::STORE) == 2);
 }
 
 #test
@@ -2837,7 +2865,7 @@ void reserves_address_parameters_without_exceeding_edge_capacity(void)
         "  %distance = ptrdiff %p, %q\n  %next = add.wrap.i64 %i, 1\n"
         "  cbr i32 %again, head(%next");
     for (unsigned i = 0; i < types::MAX_ARGS - 2; ++i)
-        put(", 0");
+        put(", 1");
     put("), done\ndone:\n  ret %distance\n}\n");
     optimize(text);
     f = function("limit");

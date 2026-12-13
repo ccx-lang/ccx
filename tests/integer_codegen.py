@@ -12,20 +12,20 @@ import tempfile
 # The inclusive loop region begins at the backward branch's destination.
 COUNTS = {
     "aarch64-linux-lp64": {
-        "fib": (56, 26), "sieve": (43, 29), "matmul": (48, 34), "collatz": (93, 69), "sort": (27, 17),
-        "hashmap": (57, 42), "mandelbrot": (112, 82), "particles": (30, 16), "vm": (495, 261),
+        "fib": (56, 26), "sieve": (29, 17), "matmul": (48, 34), "collatz": (77, 53), "sort": (27, 17),
+        "hashmap": (37, 22), "mandelbrot": (78, 50), "particles": (30, 16), "vm": (495, 261),
     },
     "aarch64-macos-lp64": {
-        "fib": (26, 4), "sieve": (11, 0), "matmul": (13, 0), "collatz": (29, 0), "sort": (10, 0),
-        "hashmap": (19, 0), "mandelbrot": (35, 0), "particles": (12, 0), "vm": (254, 3),
+        "fib": (26, 4), "sieve": (7, 0), "matmul": (13, 0), "collatz": (27, 0), "sort": (10, 0),
+        "hashmap": (14, 0), "mandelbrot": (25, 0), "particles": (12, 0), "vm": (254, 3),
     },
     "riscv64-linux-lp64": {
-        "fib": (42, 26), "sieve": (41, 29), "matmul": (45, 34), "collatz": (91, 69), "sort": (25, 18),
-        "hashmap": (56, 42), "mandelbrot": (110, 82), "particles": (31, 16), "vm": (477, 261),
+        "fib": (42, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (75, 53), "sort": (25, 18),
+        "hashmap": (36, 22), "mandelbrot": (76, 50), "particles": (31, 16), "vm": (477, 261),
     },
     "x86-64-linux-lp64": {
-        "fib": (46, 26), "sieve": (48, 29), "matmul": (55, 34), "collatz": (105, 69), "sort": (30, 18),
-        "hashmap": (63, 42), "mandelbrot": (128, 82), "particles": (30, 16), "vm": (573, 261),
+        "fib": (46, 26), "sieve": (34, 17), "matmul": (55, 34), "collatz": (89, 53), "sort": (30, 18),
+        "hashmap": (43, 22), "mandelbrot": (94, 50), "particles": (30, 16), "vm": (573, 261),
     },
 }
 
@@ -124,7 +124,13 @@ def probing_loop(body):
         opcodes = {op for _, op, _ in region}
         return bool(opcodes & {"and", "andq"}) and bool(opcodes & {"mul", "imulq"})
 
-    return innermost_loop(body, masks_slot, "hashmap")
+    # Select the first probing loop, for insertion. The later lookup loop may
+    # have the same shape and instruction count after integer parameter cleanup.
+    for start, end in backward_edges(body):
+        region = body[start:end + 1]
+        if masks_slot(region):
+            return region
+    raise ValueError("could not find the insertion probe loop in hashmap")
 
 
 def escape_loop(body):
