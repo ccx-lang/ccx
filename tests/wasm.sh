@@ -364,10 +364,44 @@ if [ "$mode" = '--compile-only' ]; then
 fi
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
-    awk 'BEGIN { for (i = 0; i < 1408; ++i) printf "extern @f%d() -> i32;\n", i }'
+    awk 'BEGIN { for (i = 0; i < 2048; ++i) printf "extern @f%d() -> i32;\n", i }'
 } > "$tmp/function-limit.o"
 reject 'too many linked WebAssembly functions' --target=wasm32-none --emit=exe \
     --wasm-export=offset=offset "$tmp/function-limit.o" "$tmp/provider.o"
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    awk 'BEGIN { for (i = 0; i < 1408; ++i) printf "extern @f%d() -> i32;\n", i }'
+    printf 'local func @helper() -> i32 { entry: ret 20 }\n'
+    awk 'BEGIN { for (i = 1408; i < 2044; ++i) printf "extern @f%d() -> i32;\n", i }'
+    cat <<'IR'
+local global @cell data 4, 4 = {22};
+func @high() -> i32 {
+entry:
+  %p = addr @cell
+  %value = load i32 %p
+  %left = call i32 @helper()
+  %sum = add.wrap.i32 %left, %value
+  ret %sum
+}
+IR
+} > "$tmp/private-high.o"
+{
+    sed -n '1,3p' tests/wasm/memory_encoding.ir
+    cat <<'IR'
+local func @helper() -> i32 { entry: ret 7 }
+local global @cell data 4, 4 = {12};
+func @other() -> i32 {
+entry:
+  %p = addr @cell
+  %value = load i32 %p
+  %left = call i32 @helper()
+  %sum = add.wrap.i32 %left, %value
+  ret %sum
+}
+IR
+} > "$tmp/private-other.o"
+"$ccx" --target=wasm32-none --emit=exe --wasm-export=high=high --wasm-export=other=other \
+    "$tmp/private-high.o" "$tmp/private-other.o" -o "$output/function-limit-linked.wasm"
 {
     sed -n '1,3p' tests/wasm/memory_encoding.ir
     awk 'BEGIN { for (i = 0; i < 4096; ++i) printf "extern global @g%d bss 4, 4;\n", i }'
@@ -385,13 +419,18 @@ printf '%s\n' "$version"
 python3 tools/c_view.py tests/wasm/layout.ccx "$tmp/layout.c"
 "${CCX_TEST_CLANG:-clang}" --target=wasm32-unknown-unknown -std=c2x -include stddef.h -ffreestanding -fsyntax-only \
     -Wno-extern-initializer "$tmp/layout.c"
-for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow dispatch stack-operands-0 stack-operands-1 full-locals module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single; do
+for name in core optimized roundtrip boolean nullptr empty_initializers static_assertions span unreachable flow dispatch stack-operands-0 stack-operands-1 full-locals module private private-c encoding memory memory-optimized modules-object memory-encoding stack objects reversed large single function-limit-linked; do
     case "$version" in
         wasm-tools*) "$validator" validate --features=mvp "$output/$name.wasm" ;;
         *) "$validator" "$output/$name.wasm" ;;
     esac
 done
 "$runner" tests/wasm/run.js "$output"
+"$runner" -e '
+    const bytes = require("fs").readFileSync(process.argv[1]);
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+    if (instance.exports.high() !== 42 || instance.exports.other() !== 19) process.exit(1);
+' "$output/function-limit-linked.wasm"
 
 . tests/runner.sh
 for machine in riscv64 aarch64 x86_64; do

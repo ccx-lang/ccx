@@ -14,8 +14,8 @@ typedef struct {
 typedef struct Manifest {
     const char *target, *output, *entry;
     types::ElfOptions elf;
-    const char *links[types::MAX_FUNCS];
-    const char *tests[types::MAX_FUNCS];
+    const char *links[types::MAX_INPUTS];
+    const char *tests[types::MAX_INPUTS];
     const char *libraries[types::MAX_TARGET_IMPORTS];
     types::WasmExport wasm_exports[types::MAX_WASM_EXPORTS];
     types::SourceModule *modules;
@@ -181,7 +181,7 @@ impl Manifest {
             abi::fail(loc, "module name reserved for target declarations", value);
         if (self->find_module(value))
             abi::fail(loc, "duplicate module in manifest", value);
-        if (self->module_count == types::MAX_FUNCS)
+        if (self->module_count == types::MAX_INPUTS)
             abi::fail(loc, "too many manifest modules", nullptr);
         self->modules = abi::host_resize(self->modules, (self->module_count + 1) * sizeof *self->modules);
         unit = &self->modules[self->module_count++];
@@ -251,7 +251,7 @@ impl Manifest {
                 } else if (!abi::strcmp(key, "module")) {
                     self->add_module(value, loc);
                 } else if (!abi::strcmp(key, "link")) {
-                    if (self->link_count == types::MAX_FUNCS)
+                    if (self->link_count == types::MAX_INPUTS)
                         abi::fail(loc, "too many linked modules", nullptr);
                     self->links[self->link_count++] = value;
                 } else if (!abi::strcmp(key, "import-library")) {
@@ -261,12 +261,12 @@ impl Manifest {
                 } else if (!abi::strcmp(key, "wasm-export")) {
                     self->add_wasm_export(value, loc);
                 } else if (!abi::strcmp(key, "test")) {
-                    if (self->test_count == types::MAX_FUNCS)
+                    if (self->test_count == types::MAX_INPUTS)
                         abi::fail(loc, "too many test roots", value);
                     self->tests[self->test_count++] = value;
                 } else if (!abi::strcmp(key, "test-source")) {
                     const char *test_path = manifest_module_path(value, loc);
-                    if (self->test_source_count == types::MAX_FUNCS)
+                    if (self->test_source_count == types::MAX_INPUTS)
                         abi::fail(loc, "too many test sources", value);
                     self->test_sources = abi::host_resize(self->test_sources,
                                       (self->test_source_count + 1) * sizeof *self->test_sources);
@@ -445,7 +445,7 @@ typedef struct ModuleBuild {
     const Manifest *manifest;
     const types::Target *target;
     types::SourceModule builtins[2];
-    types::SourceModule *order[types::MAX_FUNCS];
+    types::SourceModule *order[types::MAX_INPUTS];
     unsigned count;
 } ModuleBuild;
 
@@ -1901,7 +1901,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
                                 types::Optimization optimization, types::TestSuite *tests)
 {
     types::SourceModule *entry = nullptr;
-    types::SourceModule *roots[types::MAX_FUNCS];
+    types::SourceModule *roots[types::MAX_INPUTS];
     ModuleBuild build = {0};
     types::ModuleOwnership owners = {0};
     unsigned i, root_count = 0, object_count = 0;
@@ -2141,7 +2141,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
     Manifest config = {0};
-    types::ObjectImage objects[types::MAX_FUNCS + 1];
+    types::ObjectImage objects[types::MAX_INPUTS + 1];
     types::Parser p;
     types::ModuleCache cache = {0};
     types::Coverage coverage = {0};

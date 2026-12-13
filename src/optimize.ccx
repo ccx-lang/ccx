@@ -3537,6 +3537,8 @@ static void check_target_operations(const types::Target *target, const types::Fu
 }
 
 enum { INLINE_BODY_LIMIT = 6, INLINE_CALL_LIMIT = 8, INLINE_GROWTH_LIMIT = 24, INLINE_BUCKETS = 4096 };
+static_assert(types::MAX_FUNCS < INLINE_BUCKETS);
+static_assert(2 * types::MAX_FUNCS <= 65535);
 
 typedef struct {
     types::uint16_t callee[types::MAX_IR_OPS];
@@ -3678,8 +3680,8 @@ static int inline_signature_matches(const types::Function *body, const types::Fu
 static void load_imported_inline(ImportedInline *imports, const types::Module *m,
                                  const types::ModuleOwnership *owners, unsigned char *available)
 {
-    unsigned char active[types::MAX_FUNCS] = {0};
-    unsigned char needed[types::MAX_FUNCS] = {0};
+    unsigned char active[types::MAX_INPUTS] = {0};
+    unsigned char needed[types::MAX_INPUTS] = {0};
     for (unsigned i = 0; i < m->count; ++i)
         if (!m->functions[i]->declared && owners->functions[i])
             active[owners->functions[i] - 1] = 1;
@@ -3888,7 +3890,7 @@ static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, 
     types::Module *m = state->module;
     const types::ModuleOwnership *owners = pipeline->owners;
     types::uint16_t table[INLINE_BUCKETS] = {0};
-    unsigned char available[types::MAX_FUNCS + 1] = {0};
+    unsigned char available[types::MAX_INPUTS + 1] = {0};
     unsigned changed = 0;
     ImportedInline imports = {0};
     if (owners->module_count > 1)

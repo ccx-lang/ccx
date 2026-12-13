@@ -88,8 +88,36 @@ printf 'module capacity.a_prefix;\nexport enum E { V };\n' > "$tmp/prefix.ccx"
 reject "$tmp/provider.ccx:1:1: too many enum types: ccx.module.capacity.provider.E256" \
     build "$tmp/overflow.build" --cache-dir="$tmp/cache"
 
+awk 'BEGIN {
+    print "module capacity.functions;"
+    print "static int pad0(void) { return 0; }"
+    for (i = 1; i < 1500; ++i)
+        printf "static int pad%d(void) { return pad%d(); }\n", i, i - 1
+    print "export extern \"C\" int late(int n) { return n + 6 + (n < 0 ? pad1499() : 0); }"
+    print "static int (*volatile selected)(int) = late;"
+    print "export int indirect(int n) { return selected(n); }"
+}' > "$tmp/functions.ccx"
+cat > "$tmp/caller.ccx" <<'SOURCE'
+module capacity.caller;
+import capacity.functions as f;
+int main(void) { return f::late(14) + f::indirect(16); }
+SOURCE
+cat > "$tmp/functions.build" <<MANIFEST
+target targets/$target.target
+module capacity.functions $tmp/functions.ccx
+module capacity.caller $tmp/caller.ccx
+entry capacity.caller
+MANIFEST
+"$ccx" build "$tmp/functions.build" -O1 --cache-dir="$tmp/cache" -o "$tmp/functions-cold"
+"$ccx" build "$tmp/functions.build" -O1 --cache-dir="$tmp/cache" --stats="$tmp/functions.stats" -o "$tmp/functions-warm"
+grep -Fxq 'reused 2' "$tmp/functions.stats"
+cmp "$tmp/functions-cold" "$tmp/functions-warm"
+
 if [ "${3:-}" = --run ]; then
-    status=0
-    "$tmp/mixed" || status=$?
-    test "$status" -eq 42
+    shift 3
+    for executable in "$tmp/mixed" "$tmp/functions-warm"; do
+        status=0
+        "$@" "$executable" || status=$?
+        test "$status" -eq 42
+    done
 fi

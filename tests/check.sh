@@ -6,7 +6,15 @@ ccx=$1
 sh tests/test_source.sh "$ccx"
 sh tests/source_usage.sh "$ccx"
 sh tests/copy_order.sh "$ccx"
-sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64
+if find_linux_runner riscv64; then
+    if [ -n "$linux_runner" ]; then
+        sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64 --run "$linux_runner"
+    else
+        sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64 --run
+    fi
+else
+    sh tests/frontend_capacity.sh "$ccx" riscv64-linux-lp64
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
