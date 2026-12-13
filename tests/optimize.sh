@@ -60,6 +60,14 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     new_size=$(wc -c < "$tmp/new.bin")
     test "$new_size" -lt "$old_size"
 
+    sed "s/^target .*/target $target/" tests/ir/promote.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/promoted.ir"
+    sed -n '/^func @pointer_merge(/,/^}/p' "$tmp/promoted.ir" > "$tmp/pointer_merge.ir"
+    grep -Fxq '  ret %input' "$tmp/pointer_merge.ir"
+    grep -Fxq '  store volatile i32 %trace, 11' "$tmp/pointer_merge.ir"
+    grep -Fxq '  store volatile i32 %trace, 17' "$tmp/pointer_merge.ir"
+    if grep -Eq 'alloc |load ptr|store ptr|^join\(' "$tmp/pointer_merge.ir"; then exit 1; fi
+
     sed "s/^target .*/target $target/" tests/ir/local_redundancy.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/reused.ir"
     if grep -Eq '^  %(same|matches_again) =' "$tmp/reused.ir"; then exit 1; fi

@@ -410,8 +410,22 @@ static void find_live_inputs(const Promotion *p, const types::Function *f, Scala
     } while (changed);
 }
 
-/* A single reaching store already dominates a live-in use. Joins only need
- * parameters when their incoming values can come from different stores. */
+static int same_value(const types::Value *a, const types::Value *b)
+{
+    return a->name[0] || b->name[0] ? !abi::strcmp(a->name, b->name) : a->data.integer == b->data.integer;
+}
+
+static int same_reaching_value(const types::Function *f, unsigned a, unsigned b)
+{
+    if (a == b)
+        return 1;
+    if (a == REACH_UNSET || b == REACH_UNSET || a == REACH_MULTIPLE || b == REACH_MULTIPLE)
+        return 0;
+    return same_value(&f->op[a - 2].args[1], &f->op[b - 2].args[1]);
+}
+
+/* One representative store suffices when every reaching store writes the
+ * same literal or SSA definition. The representative block need not dominate. */
 static void find_reaching_stores(const Promotion *p, const types::Function *f, ScalarSlot *slot)
 {
     types::uint16_t last[types::MAX_BLOCKS] = {0};
@@ -431,7 +445,11 @@ static void find_reaching_stores(const Promotion *p, const types::Function *f, S
                 continue;
             for (e = 0; e < 2 && p->successors[b][e]; ++e) {
                 types::uint16_t *incoming = &slot->incoming[p->successors[b][e] - 1];
-                unsigned joined = !*incoming || *incoming == value ? value : REACH_MULTIPLE;
+                unsigned joined = *incoming;
+                if (!joined)
+                    joined = value;
+                else if (!same_reaching_value(f, joined, value))
+                    joined = REACH_MULTIPLE;
                 if (joined != *incoming) {
                     *incoming = (types::uint16_t)joined;
                     changed = 1;
@@ -527,6 +545,23 @@ static void write_scalar_value(types::Value *out, const types::Function *f, cons
     }
 }
 
+static void replace_promoted_operand(const Promotion *p, const types::Function *f, types::Value *input,
+                                      const ScalarValue *aliases, const unsigned char *replaced)
+{
+    if (input->name[0]) {
+        unsigned id = definition_id(p, f, input->name) - 1;
+        if (replaced[id])
+            write_scalar_value(input, f, &aliases[id]);
+    }
+}
+
+static ScalarValue stored_scalar(const Promotion *p, const types::Function *f, const types::Value *stored)
+{
+    if (stored->name[0])
+        return (ScalarValue){definition_id(p, f, stored->name), 0};
+    return (ScalarValue){0, stored->data.integer};
+}
+
 static void rename_block(Promotion *p, types::Function *f, PassState *state, unsigned b,
                          ScalarValue *values, ScalarValue *aliases, unsigned char *replaced)
 {
@@ -538,12 +573,16 @@ static void rename_block(Promotion *p, types::Function *f, PassState *state, uns
         unsigned index = slot->promoted;
         if (!index || !(slot->flags[b] & SLOT_LIVE_IN))
             continue;
-        if (slot->params[b])
+        unsigned prior = slot->incoming[b];
+        if (slot->params[b]) {
             current[index - 1].definition = slot->params[b];
-        else {
-            unsigned prior = slot->incoming[b];
-            unsigned origin = prior == REACH_MULTIPLE ? p->predecessor[b] - 1 : p->access[prior - 2].block;
-            current[index - 1] = values[origin * p->promoted + index - 1];
+        } else if (prior == REACH_MULTIPLE) {
+            unsigned predecessor = p->predecessor[b] - 1;
+            current[index - 1] = values[predecessor * p->promoted + index - 1];
+        } else {
+            types::Value stored = f->op[prior - 2].args[1];
+            replace_promoted_operand(p, f, &stored, aliases, replaced);
+            current[index - 1] = stored_scalar(p, f, &stored);
         }
     }
     for (i = block->first; i < block->end; ++i) {
@@ -551,23 +590,15 @@ static void rename_block(Promotion *p, types::Function *f, PassState *state, uns
         unsigned slot = p->access[i].slot;
         types::OperationInputs inputs;
         abi::ir_operation_inputs(&inputs, f, op);
-        for (j = 0; j < inputs.count; ++j) {
-            types::Value *input = inputs.values[j];
-            if (input->name[0]) {
-                unsigned id = definition_id(p, f, input->name) - 1;
-                if (replaced[id])
-                    write_scalar_value(input, f, &aliases[id]);
-            }
-        }
+        for (j = 0; j < inputs.count; ++j)
+            replace_promoted_operand(p, f, inputs.values[j], aliases, replaced);
         if (slot && p->slots[slot - 1].promoted) {
             ScalarValue *value = &current[p->slots[slot - 1].promoted - 1];
             if (op->kind == types::LOAD) {
                 aliases[op->result] = *value;
                 replaced[op->result] = 1;
             } else {
-                const types::Value *stored = &op->args[1];
-                value->definition = stored->name[0] ? definition_id(p, f, stored->name) : 0;
-                value->literal = stored->name[0] ? 0 : stored->data.integer;
+                *value = stored_scalar(p, f, &op->args[1]);
             }
             state->removed[i] = 1;
         }
@@ -924,11 +955,6 @@ static int operation_range(const ValuePropagation *p, const types::Operation *op
         return 0;
     }
     return 1;
-}
-
-static int same_value(const types::Value *a, const types::Value *b)
-{
-    return a->name[0] || b->name[0] ? !abi::strcmp(a->name, b->name) : a->data.integer == b->data.integer;
 }
 
 static int value_is(const types::Value *value, types::int64_t literal)

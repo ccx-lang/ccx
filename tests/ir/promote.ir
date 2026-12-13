@@ -55,6 +55,23 @@ entry:
   ret %value
 }
 
+func @pointer_merge(%flag: i32, %input: ptr, %trace: ptr) -> ptr {
+entry:
+  %slot = alloc 8, 8
+  cbr i32 %flag, left, right
+left:
+  store ptr %slot, %input
+  store volatile i32 %trace, 11
+  br join
+right:
+  store volatile i32 %trace, 17
+  store ptr %slot, %input
+  br join
+join:
+  %loaded = load ptr %slot
+  ret %loaded
+}
+
 func @main() -> i32 {
 entry:
   %a = call i32 @merge(1)
@@ -65,6 +82,20 @@ entry:
   %p = call ptr @pointer_value(%value)
   store i32 %p, 42
   %loaded = load i32 %value
+  %trace = alloc 4, 4
+  %from_left = call ptr @pointer_merge(1, %value, %trace)
+  %left_trace = load volatile i32 %trace
+  %from_right = call ptr @pointer_merge(0, %value, %trace)
+  %right_trace = load volatile i32 %trace
+  %left_offset = ptrdiff %from_left, %value
+  %right_offset = ptrdiff %from_right, %value
+  %left_match = cmp eq i64 %left_offset, 0
+  %right_match = cmp eq i64 %right_offset, 0
+  %left_effect = cmp eq i32 %left_trace, 11
+  %right_effect = cmp eq i32 %right_trace, 17
+  %pointer_match = and.i32 %left_match, %right_match
+  %effects_match = and.i32 %left_effect, %right_effect
+  %merge_ok = and.i32 %pointer_match, %effects_match
   %ok_a = cmp eq i32 %a, 42
   %ok_b = cmp eq i32 %b, 42
   %ok_c = cmp eq i32 %c, 42
@@ -73,7 +104,8 @@ entry:
   %pair_a = and.i32 %ok_a, %ok_b
   %pair_b = and.i32 %ok_c, %ok_d
   %pairs = and.i32 %pair_a, %pair_b
-  %all = and.i32 %pairs, %ok_e
+  %earlier = and.i32 %pairs, %ok_e
+  %all = and.i32 %earlier, %merge_ok
   cbr i32 %all, pass, fail
 pass:
   ret 42

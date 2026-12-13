@@ -949,11 +949,14 @@ static void check_promotions(void)
  * A join with PARAMS parameters receives two slots; each new parameter needs room. The join
  * is block 1, the first block that the parameter checks visit.
  */
-static void join_text(unsigned params, unsigned slots)
+static void join_text(unsigned params, unsigned slots, const char *shared_value)
 {
     unsigned i, side;
+    const char *initial[] = {shared_value ? shared_value : "1", shared_value ? shared_value : "3"};
     start_text();
-    put("func @main(%flag: i32) -> i32 {\nentry:\n  %a = alloc 4, 4\n  %b = alloc 4, 4\n");
+    put("func @main(%flag: i32, %input: i32) -> i32 {\nentry:\n  %a = alloc 4, 4\n  %b = alloc 4, 4\n");
+    if (shared_value && shared_value[0] == '%')
+        put("  %origin = alloc 4, 4\n  store i32 %origin, %input\n  %shared = load i32 %origin\n");
     put("  cbr i32 %flag, left, right\njoin(");
     for (i = 0; i < params; ++i) {
         put(i ? ", %p" : "%p");
@@ -976,8 +979,9 @@ static void join_text(unsigned params, unsigned slots)
     put_number(params);
     put("\n");
     for (side = 0; side < 2; ++side) {
-        put(side ? "right:\n  store i32 %a, 3\n  store i32 %b, 4\n  br join("
-                 : "left:\n  store i32 %a, 1\n  store i32 %b, 2\n  br join(");
+        put(side ? "right:\n  store i32 %a, " : "left:\n  store i32 %a, ");
+        put(initial[side]);
+        put(side ? "\n  store i32 %b, 4\n  br join(" : "\n  store i32 %b, 2\n  br join(");
         for (i = 0; i < params; ++i) {
             if (i)
                 put(", ");
@@ -997,7 +1001,7 @@ void promotes_scalar_slots(void)
     check_promotions();
 
     /* The second slot would exceed the parameter limit of the join. */
-    join_text(31, 2);
+    join_text(31, 2, nullptr);
     optimize(text);
     f = function("main");
     assert(block(f, "join")->argc == 32);
@@ -1005,11 +1009,25 @@ void promotes_scalar_slots(void)
     parameter(f, "join", 31, "ccx.ssa.0", types::I32);
     assert(defining(f, "vb")->kind == types::LOAD);
 
-    join_text(32, 1);
+    join_text(32, 1, nullptr);
     optimize(text);
     f = function("main");
     assert(block(f, "join")->argc == 32);
     assert(defined(f, "a") && defining(f, "va")->kind == types::LOAD);
+
+    /* Identical values in separate stores need no extra parameter at a full join. */
+    join_text(32, 1, "%shared");
+    optimize(text);
+    f = function("main");
+    assert(block(f, "join")->argc == 32);
+    assert(!defined(f, "a") && !defined(f, "origin") && !defined(f, "va"));
+    named(&defining(f, "sum1")->args[0], "input");
+
+    join_text(32, 1, "42");
+    optimize(text);
+    f = function("main");
+    assert(block(f, "join")->argc == 32 && !defined(f, "a"));
+    literal(&defining(f, "sum1")->args[0], 42);
 }
 
 /* Integer operations fold at their own width, wrap, and keep sign-extended results. */

@@ -708,3 +708,46 @@ void recognizes_existing_bound_dispatch_and_avoids_name_collisions(void)
     assert(next_bound_name(f, &serial) == 3 && serial == 3);
     abi::ir_free_module(m);
 }
+
+#test
+#mutate[find_reaching_stores, comparison]
+#mutate[rename_block, comparison]
+void limits_scalar_promotion_to_reachable_blocks_and_registered_slots(void)
+{
+    Promotion *promotion = abi::host_resize(nullptr, sizeof *promotion);
+    abi::memset(promotion, 0, sizeof *promotion);
+    ScalarSlot slots[2] = {0};
+    promotion->slots = slots;
+    promotion->slot_count = 1;
+    promotion->slot_capacity = 2;
+
+    Reachability reach = {0};
+    reach.seen[0] = reach.count = 1;
+    /* The extra entry models storage outside the active traversal. */
+    reach.sequence[1] = 1;
+    promotion->reachable = &reach;
+    promotion->successors[1][0] = 2;
+    promotion->access[0].block = 1;
+    slots[0].first_access = 1;
+    types::Operation store = {0};
+    store.kind = types::STORE;
+    types::Block blocks[2] = {0};
+    types::Function function = {0};
+    function.blocks = 2;
+    function.block = blocks;
+    function.op = &store;
+    find_reaching_stores(promotion, &function, &slots[0]);
+    assert(slots[0].incoming[0] == REACH_UNSET && !slots[0].incoming[1]);
+
+    promotion->promoted = 1;
+    slots[0].promoted = slots[1].promoted = 1;
+    slots[0].flags[0] = slots[1].flags[0] = SLOT_LIVE_IN;
+    slots[0].params[0] = 3;
+    slots[1].params[0] = 7;
+    ScalarValue value = {0}, alias = {0};
+    unsigned char replaced = 0;
+    PassState state = {0};
+    rename_block(promotion, &function, &state, 0, &value, &alias, &replaced);
+    assert(value.definition == 3);
+    abi::host_resize(promotion, 0);
+}
