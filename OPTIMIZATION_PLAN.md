@@ -849,3 +849,19 @@ macOS ARM64 宿主 C 布局报告中，枚举表改动使 `sizeof(Frontend)` 从
 `--stats` 在源码分析结束时记录六张表的已用量及上限。容量夹具检查冷热缓存下记录和枚举达到 256 项，容量报告完整，最终产物字节一致。用同一个 macOS ARM64 编译器冷构建三个 Linux 与两个 macOS 自举目标，五个目标都使用 213 个记录类型，上限为 256。Linux 使用 1,349 个类型和 1,297 个函数，macOS 使用 1,353 个类型和 1,333 个函数。完整原生套件要求六张表各保留至少 32 项余量。[统计格式](DESIGN.md#ir-优化策略)
 
 暂存树 `8ff8fa1b2dde94e6ab53ee3f8e2fbc51d252da47` 在 Linux AArch64 Docker 中通过完整 `make quality`。LLVM 行与分支覆盖率为 94.31% 和 83.70%，ASan/UBSan 模糊测试运行 20,000 次。macOS ARM64 独立自举的 Stage 2 与 Stage 3 的 SHA-256 均为 `6f70d677b73c911b025eee16facab3b245e5224f1aa685cb905cb24b0689b7cf`。
+
+### 撤下两项实验后的自举验证
+
+以树 `b2bb1bc68ecfc366f09446bc5c649d93c56c19d6` 为固定源码，使用仓库默认目标包和对应自举清单。三个 Linux 目标用 `tools/bootstrap_linux.py SEED OUTPUT --target TARGET -O1`，macOS ARM64 和 x86-64 用 `tools/bootstrap_macos.py SEED OUTPUT --target TARGET -O1`。macOS x86-64 经 Rosetta 执行，Linux RV64 在 AArch64 Docker 中经 binfmt 注册的 QEMU 执行。每个目标均通过构建进程边界、产物格式和两代语义检查，Stage 2 与 Stage 3 逐字节一致。完整门禁树对编码测试另加一条规则表边界用例。
+
+| 目标 | 种子 SHA-256 | Stage 2 与 Stage 3 SHA-256 |
+| --- | --- | --- |
+| Linux AArch64 | `e36c66802cfb608efd26cdacad0d1fb93f0b8ee63069f0f2cb6fa1fd5324ad22` | `e36c66802cfb608efd26cdacad0d1fb93f0b8ee63069f0f2cb6fa1fd5324ad22` |
+| Linux RV64 | `2b45cc02be01c4baee7885f9215aad78fac99e9aa251cb848fed04fc5574b4d5` | `2b45cc02be01c4baee7885f9215aad78fac99e9aa251cb848fed04fc5574b4d5` |
+| Linux x86-64 | `3fd42236a8dfe497e86af7727489acfb31409fb17dae7efcefdbf11dc8785f39` | `3fd42236a8dfe497e86af7727489acfb31409fb17dae7efcefdbf11dc8785f39` |
+| macOS ARM64 | `6f70d677b73c911b025eee16facab3b245e5224f1aa685cb905cb24b0689b7cf` | `84014efe4228e7dcd0d236879791674f9fa917f9c1d62dba0bd1abf27f088377` |
+| macOS x86-64 | `01b84232fcc5d1cc7eb05f7c49d25d630b3ff75086aff3ef37c42ff6f8f0a260` | `01b84232fcc5d1cc7eb05f7c49d25d630b3ff75086aff3ef37c42ff6f8f0a260` |
+
+Linux AArch64 和 macOS ARM64 的编码变异测试均检出 542 个变异，26 个存活，520 个变异位置全部执行。规则表夹具在有效范围之后填入会触发校验错误的内容，验证检查只访问已登记的规则。
+
+最终暂存树 `b0d8df0d0c69762cce2357682a8e40d543d25438` 在 Linux AArch64 Docker 中通过完整 `make quality`。优化器变异检出 1,609 个，177 个存活，得分 90%。LLVM 行与分支覆盖率为 94.29% 和 83.70%，通过 20,000 次 ASan/UBSan 模糊测试。
