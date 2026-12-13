@@ -30,6 +30,7 @@ static const types::MetaKind schema[] = {
 void releases_the_lazy_module_pool_with_the_ir(void)
 {
     assert(!module_ir.attributes);
+    assert(!attributes::get(nullptr, 0, 0));
     types::MetaPool *pool = attributes::module_pool(&module_ir);
     assert(pool == attributes::module_pool(&module_ir));
     assert(attributes::bytes(pool, "one", 3, here) == 1);
@@ -56,6 +57,70 @@ void retains_anchor_identity_across_growth_and_retirement(void)
     assert(attributes::entity(&pool, 0) == types::META_NO_ENTITY);
     assert(attributes::entity(&pool, dead + 131) == types::META_NO_ENTITY);
     attributes::release(&pool);
+}
+
+#test
+void replaces_same_kind_attachments_and_preserves_other_anchors(void)
+{
+    types::MetaPool pool = {0};
+    unsigned first = attributes::anchor(&pool, types::META_OPERATION, here);
+    unsigned second = attributes::anchor(&pool, types::META_OPERATION, here);
+    unsigned range = attributes::bytes(&pool, "fact.range", 10, here);
+    unsigned prob = attributes::bytes(&pool, "hint.prob", 9, here);
+    assert(!attributes::get(&pool, first, range));
+    attributes::set(&pool, first, range, (types::MetaValue){types::META_RANGE, 0, 1, 9}, here);
+    attributes::set(&pool, second, range, (types::MetaValue){types::META_RANGE, 0, 8, 16}, here);
+    attributes::set(&pool, first, prob, (types::MetaValue){types::META_RATIO, 0, 3, 4}, here);
+    attributes::set(&pool, first, range, (types::MetaValue){types::META_RANGE, 0, 2, 6}, here);
+    assert(pool.attachments.count == 3);
+    for (unsigned i = 0; i < 100; ++i) {
+        unsigned id = attributes::anchor(&pool, types::META_DEFINITION, here);
+        attributes::set(&pool, id, range, (types::MetaValue){types::META_RANGE, 0, 0, i}, here);
+    }
+    const types::MetaValue *value = attributes::get(&pool, first, range);
+    assert(value && value->a == 2 && value->b == 6);
+    value = attributes::get(&pool, first, prob);
+    assert(value && value->a == 3 && value->b == 4);
+    attributes::retire_anchor(&pool, first);
+    assert(!attributes::get(&pool, first, range));
+    value = attributes::get(&pool, second, range);
+    assert(value && value->a == 8 && value->b == 16);
+    attributes::release(&pool);
+}
+
+#test
+void retrieves_the_origin_attachment_by_anchor(void)
+{
+    types::MetaPool pool = {0};
+    unsigned id = attributes::anchor(&pool, types::META_FUNCTION, here);
+    unsigned kind = attributes::bytes(&pool, "x.construct", 11, here);
+    unsigned field = attributes::bytes(&pool, "origin", 6, here);
+    unsigned fields = attributes::record(&pool, nullptr, 0, here);
+    unsigned node = attributes::node(&pool, kind, fields, 1, 0, here);
+    assert(!attributes::origin(&pool, id));
+    attributes::set(&pool, id, field, (types::MetaValue){types::META_NODE, 0, node, 0}, here);
+    assert(attributes::origin(&pool, id) == node);
+    attributes::retire_anchor(&pool, id);
+    assert(!attributes::origin(&pool, id));
+    attributes::release(&pool);
+}
+
+#test[exit=1]
+void rejects_out_of_scope_registered_attachments(void)
+{
+    types::MetaPool pool = {0};
+    unsigned owner = attributes::anchor(&pool, types::META_GLOBAL, here);
+    unsigned kind = attributes::bytes(&pool, "fact.range", 10, here);
+    attributes::set(&pool, owner, kind, (types::MetaValue){types::META_RANGE, 0, 0, 5}, here);
+}
+
+#test[exit=1]
+void rejects_attachment_values_with_the_wrong_tag(void)
+{
+    types::MetaPool pool = {0};
+    unsigned owner = attributes::anchor(&pool, types::META_DEFINITION, here);
+    unsigned kind = attributes::bytes(&pool, "fact.range", 10, here);
+    attributes::set(&pool, owner, kind, (types::MetaValue){types::META_BOOL, 0, 1, 0}, here);
 }
 
 #test[exit=1]
@@ -159,9 +224,14 @@ void retains_an_instruction_anchor_when_the_instruction_moves(void)
     types::Function *f = module_ir.functions[0];
     unsigned id = f->op[0].anchor;
     assert(id && !f->op[1].anchor);
+    types::MetaLocation location;
+    assert(attributes::locate(&module_ir, id, &location));
+    assert(location.entity == types::META_OPERATION && location.index == 0);
     const types::IRPass pass = {"reorder independent operations", move_independent_operations, nullptr};
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(!f->op[0].anchor && f->op[1].anchor == id);
+    assert(attributes::locate(&module_ir, id, &location));
+    assert(location.entity == types::META_OPERATION && location.index == 1);
     assert(!attributes::view_node(module_ir.attributes, 1)->discarded);
     assert(attributes::view_node(module_ir.attributes, 2)->discarded);
     abi::ir_free_module(&module_ir);
@@ -202,6 +272,187 @@ static void rewrite_addend(types::Module *m, const types::Target *target, void *
     (void)target;
     (void)state;
     m->functions[0]->op[0].args[1].data.integer = 2;
+}
+
+#test
+void queries_attachments_and_follows_node_users_after_edits(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = distinct x.source {next: !2}\n"
+        "!2 = distinct x.source {next: !1}\n"
+        "!3 = x.independent {}\n"
+        "func @f(%input: i32) -> i32 !origin(!1) {\nentry !x.refs([!2, !2]):\n"
+        "  %result = add.wrap.i32 %input, 1 !origin(!2) !fact.range(0..11)\n  ret %result\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    abi::ir_validate(&module_ir);
+    types::MetaPool *pool = module_ir.attributes;
+    const types::Function *f = module_ir.functions[0];
+    assert(!pool->index);
+    unsigned ids[3] = {0};
+    unsigned origin_kind = attributes::bytes(pool, "origin", 6, here);
+    unsigned range_kind = attributes::bytes(pool, "fact.range", 10, here);
+    assert(attributes::find(&module_ir, origin_kind, nullptr, ids, 1) == 2);
+    assert(ids[0] == f->anchor && !ids[1]);
+    unsigned first_node = attributes::origin(pool, f->anchor);
+    unsigned second_node = attributes::origin(pool, f->op[0].anchor);
+    assert(attributes::users(&module_ir, first_node, ids, 3) == 3);
+    assert(ids[0] == f->anchor && ids[1] == f->block[0].anchor && ids[2] == f->op[0].anchor);
+    types::MetaValue match = {types::META_NODE, 0, second_node, 0};
+    assert(attributes::find(&module_ir, origin_kind, &match, ids, 3) == 1 && ids[0] == f->op[0].anchor);
+    unsigned missing_kind = attributes::bytes(pool, "x.missing", 9, here);
+    assert(attributes::find(&module_ir, missing_kind, nullptr, ids, 3) == 0);
+    types::MetaValue independent = {types::META_NODE, 0, 3, 0};
+    attributes::set(pool, f->anchor, origin_kind, independent, here);
+    assert(attributes::users(&module_ir, first_node, ids, 3) == 2);
+    assert(ids[0] == f->block[0].anchor && ids[1] == f->op[0].anchor);
+    assert(attributes::users(&module_ir, 3, ids, 3) == 1 && ids[0] == f->anchor);
+    const types::IRPass pass = {"change addend", rewrite_addend, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(attributes::origin(pool, f->op[0].anchor) == second_node);
+    assert(!attributes::find(&module_ir, range_kind, nullptr, nullptr, 0));
+    abi::ir_free_module(&module_ir);
+}
+
+#test
+void drops_scalar_attachments_after_an_untracked_rewrite_without_nodes(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @f(%input: i32) -> i32 {\nentry:\n"
+        "  %result = add.wrap.i32 %input, 1 !fact.range(0..11) !x.extra(1)\n  ret %result\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    types::MetaPool *pool = module_ir.attributes;
+    unsigned id = module_ir.functions[0]->op[0].anchor;
+    unsigned kind = attributes::bytes(pool, "fact.range", 10, here);
+    unsigned experimental = attributes::bytes(pool, "x.extra", 7, here);
+    assert(id && !pool->nodes.count && attributes::get(pool, id, kind));
+    const types::IRPass pass = {"change addend", rewrite_addend, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(module_ir.functions[0]->op[0].anchor == id);
+    assert(!attributes::get(pool, id, kind) && !attributes::get(pool, id, experimental));
+    abi::ir_free_module(&module_ir);
+}
+
+#test
+void ends_merge_notifications_before_later_attachments_are_added(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = x.instruction {ref: op(@f%result)}\n"
+        "!2 = x.instruction {ref: op(@g%result)}\n"
+        "func @f(%input: i32) -> i32 {\nentry:\n"
+        "  %result = add.wrap.i32 %input, 1\n  ret %result\n}\n"
+        "func @g(%input: i32) -> i32 {\nentry:\n"
+        "  %result = add.wrap.i32 %input, 1\n  ret %result\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    abi::ir_validate(&module_ir);
+    types::MetaPool *pool = module_ir.attributes;
+    types::Function *f = module_ir.functions[0];
+    unsigned id = f->op[0].anchor;
+    unsigned other = module_ir.functions[1]->op[0].anchor;
+    assert(id && !pool->attachments.count);
+    abi::ir_meta_begin_step(&module_ir, f);
+    assert(abi::ir_meta_merge(pool, id, 0, here) == id);
+    abi::ir_meta_end_step(&module_ir, f);
+    unsigned range = attributes::bytes(pool, "fact.range", 10, here);
+    abi::ir_meta_begin_step(&module_ir, f);
+    attributes::set(pool, id, range, (types::MetaValue){types::META_RANGE, 0, 1, 8}, here);
+    f->op[0].args[1].data.integer = 2;
+    abi::ir_meta_end_step(&module_ir, f);
+    assert(!attributes::get(pool, id, range));
+    assert(attributes::entity(pool, other) == types::META_OPERATION);
+    assert(!attributes::view_node(pool, 2)->discarded);
+    abi::ir_free_module(&module_ir);
+}
+
+#test
+void tracks_clones_and_merges_origins_and_ranges_after_transformations(void)
+{
+    types::MetaPool pool = {0};
+    unsigned origin_kind = attributes::bytes(&pool, "origin", 6, here);
+    unsigned range_kind = attributes::bytes(&pool, "fact.range", 10, here);
+    unsigned hint_kind = attributes::bytes(&pool, "hint.prob", 9, here);
+    unsigned exp_kind = attributes::bytes(&pool, "x.source", 8, here);
+    unsigned empty = attributes::record(&pool, nullptr, 0, here);
+    unsigned parent = attributes::node(&pool, exp_kind, empty, 1, 0, here);
+    unsigned left = attributes::node(&pool, exp_kind, empty, 1, parent, here);
+    unsigned right = attributes::node(&pool, exp_kind, empty, 1, parent, here);
+    unsigned a = attributes::anchor(&pool, types::META_OPERATION, here);
+    unsigned b = attributes::anchor(&pool, types::META_OPERATION, here);
+    attributes::set(&pool, a, origin_kind, (types::MetaValue){types::META_NODE, 0, left, 0}, here);
+    attributes::set(&pool, b, origin_kind, (types::MetaValue){types::META_NODE, 0, right, 0}, here);
+    attributes::set(&pool, a, range_kind, (types::MetaValue){types::META_RANGE, 0, 3, 8}, here);
+    attributes::set(&pool, b, range_kind, (types::MetaValue){types::META_RANGE, 0, 1, 5}, here);
+    attributes::set(&pool, b, hint_kind, (types::MetaValue){types::META_RATIO, 0, 2, 1}, here);
+    attributes::set(&pool, a, exp_kind, (types::MetaValue){types::META_BOOL, 0, 1, 0}, here);
+    unsigned copy = abi::ir_meta_clone(&pool, a, b, here);
+    assert(copy != a && attributes::original(&pool, copy) == a);
+    assert(attributes::get(&pool, copy, range_kind)->a == 3 && !attributes::get(&pool, copy, exp_kind));
+    const types::MetaNode *inline_node = attributes::view_node(&pool, attributes::origin(&pool, copy));
+    assert(inline_node && attributes::origin(&pool, copy) != left);
+    unsigned field_count;
+    const types::MetaField *fields = attributes::view_record(&pool, inline_node->fields, &field_count);
+    assert(field_count == 2 && fields[0].value.a == right && fields[1].value.a == left);
+    unsigned another = abi::ir_meta_clone(&pool, copy, 0, here);
+    attributes::retire_anchor(&pool, copy);
+    assert(attributes::original(&pool, another) == a);
+    abi::ir_meta_merge(&pool, a, b, here);
+    const types::MetaValue *range = attributes::get(&pool, a, range_kind);
+    assert(range && range->a == 1 && range->b == 8);
+    assert(attributes::origin(&pool, a) == parent && attributes::entity(&pool, b) == types::META_NO_ENTITY);
+    assert(attributes::get(&pool, a, hint_kind)->a == 2 && !attributes::get(&pool, a, exp_kind));
+    attributes::set(&pool, a, exp_kind, (types::MetaValue){types::META_BOOL, 0, 1, 0}, here);
+    abi::ir_meta_move(&pool, a);
+    assert(!attributes::get(&pool, a, range_kind) && attributes::get(&pool, a, exp_kind));
+    assert(attributes::get(&pool, a, hint_kind) && attributes::origin(&pool, a) == parent);
+    abi::ir_meta_rewrite(&pool, a);
+    assert(!attributes::get(&pool, a, hint_kind) && !attributes::get(&pool, a, exp_kind));
+    assert(attributes::origin(&pool, a) == parent);
+    attributes::release(&pool);
+}
+
+static void append_construct_text(void *out, const char *part)
+{
+    abi::strcat(out, part);
+}
+
+#test
+void round_trips_construct_parents_created_and_updated_by_the_node_api(void)
+{
+    types::MetaPool *pool = attributes::module_pool(&module_ir);
+    unsigned construct = attributes::bytes(pool, "src.construct", 13, here);
+    unsigned kind = attributes::bytes(pool, "kind", 4, here);
+    unsigned loc = attributes::bytes(pool, "loc", 3, here);
+    unsigned parent = attributes::bytes(pool, "parent", 6, here);
+    unsigned source_kind = attributes::bytes(pool, "if", 2, here);
+    unsigned path = attributes::bytes(pool, "f.ccx", 5, here);
+    types::MetaField values[3] = {
+        {kind, 0, {types::META_STRING, 0, source_kind, 0}},
+        {loc, 0, {types::META_LOCATION, 0, path, (1UL << 32) | 2}},
+    };
+    unsigned fields = attributes::record(pool, values, 2, here);
+    unsigned root = attributes::node(pool, construct, fields, 1, 0, here);
+    unsigned child = attributes::node(pool, construct, fields, 1, root, here);
+    unsigned moved = attributes::node(pool, construct, fields, 1, root, here);
+    values[2] = (types::MetaField){parent, 0, {types::META_NODE, 0, child, 0}};
+    attributes::replace_fields(pool, moved, attributes::record(pool, values, 3, here), here);
+    assert(attributes::view_node(pool, moved)->parent == child);
+    abi::ir_validate(&module_ir);
+    char result[512] = "ir 1\ntarget riscv64-linux-lp64\n";
+    types::MetaTextOutput output = {0};
+    output.level = types::META_PRINT_ALL;
+    abi::ir_write_attribute_nodes(&module_ir, &output, result, append_construct_text);
+    abi::host_resize(output.symbols, 0);
+    abi::host_resize(output.labels, 0);
+    abi::ir_free_module(&module_ir);
+    types::Parser parser;
+    abi::parser_init(&parser, "construct.ir", result);
+    abi::ir_parse(&module_ir, &parser);
+    abi::ir_validate(&module_ir);
+    assert(attributes::view_node(module_ir.attributes, child)->parent == root);
+    assert(attributes::view_node(module_ir.attributes, moved)->parent == child);
+    abi::ir_free_module(&module_ir);
 }
 
 #test

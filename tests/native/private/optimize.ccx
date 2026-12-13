@@ -3,6 +3,30 @@ module ccx.optimize;
 static types::Module inline_module;
 
 #test
+#mutate[hash_name, arithmetic, return]
+void returns_the_running_hash_for_symbol_names(void)
+{
+    assert(hash_name(2166136261U, "") == 2166136261U);
+    assert(hash_name(0, "a") == 1627429043U);
+    assert(hash_name(2166136261U, "ccx") == 4268741185U);
+}
+
+#test
+#mutate[reach_without, arithmetic]
+void does_not_follow_edges_from_unreached_blocks(void)
+{
+    types::IRGraph graph = {0};
+    unsigned char seen[types::MAX_BLOCKS] = {0};
+    graph.blocks = 5;
+    /* The entry points to block 1. Blocks 2 and 3 are unreachable even though
+       block 3 points to block 2. */
+    graph.target[0] = 2;
+    graph.target[6] = 3;
+    reach_without(&graph, 0, 4, seen);
+    assert(seen[0] && seen[1] && !seen[2] && !seen[3] && !seen[4]);
+}
+
+#test
 #mutate[abi::ir_fold_operation, return]
 #mutate[fold_compare, arithmetic, return]
 #mutate[fold_binary, shift]

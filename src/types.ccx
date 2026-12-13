@@ -241,16 +241,62 @@ export typedef enum {
     META_NO_ENTITY, META_FUNCTION, META_GLOBAL, META_BLOCK, META_OPERATION, META_DEFINITION
 } MetaEntity;
 
+export typedef enum { META_EXPERIMENTAL, META_ORIGIN, META_FACT, META_HINT } MetaClass;
+
+export typedef struct {
+    const char *name;
+    unsigned entities;
+    MetaTag tag;
+    MetaClass category;
+    int control_dependent;
+} MetaAttachmentKind;
+
+export typedef struct {
+    MetaEntity entity;
+    unsigned first, origin, clone_of;
+    unsigned flags;
+} MetaAnchor;
+
+export typedef struct {
+    unsigned kind, next;
+    MetaValue value;
+} MetaAttachment;
+
+/* Indices are zero based. META_NO_ENTITY denotes an unbound anchor. */
+export typedef struct {
+    MetaEntity entity;
+    unsigned function, block, index;
+} MetaLocation;
+
+export typedef struct {
+    MetaLocation *locations;
+    unsigned *kinds, *node_anchors, *node_users;
+    MetaBuffer links;
+    unsigned kind_count;
+    int valid;
+} MetaIndex;
+
 export typedef struct {
     MetaIntern bytes, lists, records;
-    MetaBuffer nodes, anchors, declarations;
+    MetaBuffer nodes, anchors, declarations, attachments;
     MetaIntern text_labels;
-    MetaBuffer text_nodes, text_order;
-    MetaBuffer pass_shapes, pass_bytes;
+    MetaBuffer text_nodes, text_order, text_attachments;
+    MetaBuffer pass_shapes, pass_bytes, pass_ids, pass_uses, pass_used_ids, pass_merged_ids;
     unsigned *node_slots;
+    MetaIndex *index;
     unsigned node_slot_count, value_node_count, local_anchors;
+    unsigned pass_anchor_count;
     int pending_retirement;
 } MetaPool;
+
+export typedef enum { META_PRINT_NONE, META_PRINT_CODE, META_PRINT_ORIGIN, META_PRINT_ALL } MetaPrint;
+
+export typedef struct {
+    const MetaPool *pool;
+    const char **symbols;
+    unsigned *labels;
+    MetaPrint level;
+} MetaTextOutput;
 
 export typedef enum { ARG_DEFAULT, ARG_I8S, ARG_I8U, ARG_I16S, ARG_I16U } ArgumentType;
 export typedef enum {

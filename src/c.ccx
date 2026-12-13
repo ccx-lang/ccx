@@ -4,7 +4,7 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-enum { C_TYPES = 1536, C_RECORDS = 256, C_MEMBERS = 64, C_LOCALS = 512 };
+enum { C_TYPES = 1536, C_RECORDS = 272, C_ENUMS = 256, C_MEMBERS = 64, C_LOCALS = 512 };
 enum { C_TYPE_BUCKETS = 4096 };
 /* Parser recursion depth for one full expression and for nested statements. */
 enum { NESTING_LIMIT = 256 };
@@ -1225,8 +1225,8 @@ static Enumeration *append_enum(Frontend *c, const char *name)
 {
     if (c->enum_count == c->enum_capacity) {
         unsigned capacity = c->enum_capacity ? 2 * c->enum_capacity : 16;
-        if (capacity > C_RECORDS)
-            capacity = C_RECORDS;
+        if (capacity > C_ENUMS)
+            capacity = C_ENUMS;
         c->enums = abi::host_resize(c->enums, capacity * sizeof *c->enums);
         c->enum_capacity = capacity;
     }
@@ -1257,7 +1257,7 @@ static CType enum_type(Frontend *c, int file_scope)
         types::int64_t n = 0;
         if (!file_scope || imported)
             abi::fail(loc, "enum definitions must be at file scope in their owning module", tag);
-        if (i < c->enum_count || i == C_RECORDS)
+        if (i < c->enum_count || i == C_ENUMS)
             abi::fail(loc, "duplicate enum or too many enum types", tag);
         Enumeration *entry = append_enum(c, tag);
         if (c->exporting)
@@ -6281,7 +6281,7 @@ typedef struct InterfaceDigest {
     Frontend *frontend;
     const types::SourceModule *unit;
     types::Digest digest;
-    unsigned records[C_RECORDS], enums[C_RECORDS];
+    unsigned records[C_RECORDS], enums[C_ENUMS];
     unsigned record_count, enum_count, owned_records, owned_enums;
 } InterfaceDigest;
 
@@ -6456,7 +6456,7 @@ typedef struct InterfaceWriter {
     Frontend *frontend;
     unsigned char *data;
     types::size_t size, capacity;
-    unsigned records[C_RECORDS], enums[C_RECORDS], record_count, enum_count;
+    unsigned records[C_RECORDS], enums[C_ENUMS], record_count, enum_count;
 } InterfaceWriter;
 
 impl InterfaceWriter {
@@ -6708,7 +6708,7 @@ typedef struct InterfaceReader {
     Frontend *frontend;
     const unsigned char *next, *end;
     source::Location loc;
-    unsigned records[C_RECORDS], enums[C_RECORDS], record_count, enum_count, depth;
+    unsigned records[C_RECORDS], enums[C_ENUMS], record_count, enum_count, depth;
 } InterfaceReader;
 
 impl InterfaceReader {
@@ -6846,7 +6846,7 @@ impl InterfaceReader {
         const char *name;
         if (encoding == SNAPSHOT_IMPORTED_TYPE) {
             name = self->name();
-            id = self->bounded(C_RECORDS);
+            id = self->bounded(C_ENUMS);
             for (i = 0; id && i < c->enum_count; ++i)
                 if (c->enums[i].interface_id == id && !abi::strcmp(c->enums[i].owner->name, name))
                     return i;
@@ -6859,12 +6859,12 @@ impl InterfaceReader {
             return self->enums[id - 1];
         }
         name = self->name();
-        if (c->enum_count == C_RECORDS || self->enum_count == C_RECORDS)
+        if (c->enum_count == C_ENUMS || self->enum_count == C_ENUMS)
             abi::fail(self->loc, "too many enum types", name);
         id = c->enum_count;
         Enumeration *entry = append_enum(c, name);
         self->enums[self->enum_count++] = id;
-        entry->interface_id = self->bounded(C_RECORDS);
+        entry->interface_id = self->bounded(C_ENUMS);
         if (self->bounded(1))
             entry->exporter = c->unit;
         return id;
@@ -7162,7 +7162,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
     function_shapes(c);
     if (usage) {
         usage->records = (types::CapacityUsage){c->records.count, C_RECORDS};
-        usage->enums = (types::CapacityUsage){c->enum_count, C_RECORDS};
+        usage->enums = (types::CapacityUsage){c->enum_count, C_ENUMS};
         usage->types = (types::CapacityUsage){c->type_count, C_TYPES};
         usage->prototypes = (types::CapacityUsage){c->function_type_count, C_TYPES};
         usage->functions = (types::CapacityUsage){m->count, types::MAX_FUNCS};

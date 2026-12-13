@@ -302,7 +302,8 @@ static unsigned define_parsed(DefinitionNames *names, types::Function *f, source
     return index;
 }
 
-static unsigned params(types::Parser *p, types::Function *f, DefinitionNames *names, int block)
+static unsigned params(types::Parser *p, types::Module *m, types::Function *f,
+                       DefinitionNames *names, int block, int declared)
 {
     unsigned count = 0;
     abi::expect(p, "(");
@@ -326,6 +327,7 @@ static unsigned params(types::Parser *p, types::Function *f, DefinitionNames *na
         index = define_parsed(names, f, loc, id, t, block, -1);
         f->def[index].byval = byval;
         f->def[index].narrow = narrow;
+        abi::ir_read_attachments(m, p, declared ? nullptr : &f->def[index].anchor, types::META_DEFINITION, f->name);
         count++;
     } while (abi::take(p, ","));
     abi::expect(p, ")");
@@ -554,7 +556,8 @@ static void parse_call(types::Parser *p, types::Function *f, types::Operation *o
         abi::memcpy(op->payload.call.arg_layout, layout, count * sizeof *layout);
 }
 
-static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNames *names, int block)
+static types::Kind operation(types::Parser *p, types::Module *m, types::Function *f,
+                             DefinitionNames *names, int block)
 {
     unsigned index = f->operations;
     types::Operation *op = abi::ir_append(f, p->loc, types::BINARY);
@@ -594,8 +597,10 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
     } else {
         char id[types::NAME_SIZE];
         types::Type result;
+        types::uint32_t result_anchor = 0;
         abi::expect(p, "%");
         abi::name(p, id);
+        abi::ir_read_attachments(m, p, &result_anchor, types::META_DEFINITION, f->name);
         abi::expect(p, "=");
         if (!abi::strcmp(p->text, "call") || !abi::strcmp(p->text, "icall")) {
             parse_call(p, f, op);
@@ -675,7 +680,9 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
         }
         result = op->kind == types::COMPARE ? types::I32 : op->type;
         op->result = define_parsed(names, f, op->loc, id, result, block, (int)index);
+        f->def[op->result].anchor = result_anchor;
     }
+    abi::ir_read_attachments(m, p, &op->anchor, types::META_OPERATION, f->name);
     return op->kind;
 }
 
@@ -724,7 +731,7 @@ static void function(types::Parser *p, types::Module *m, DefinitionNames *names,
     abi::name(p, f->name);
     if (abi::ir_function(m, f->name) != (int)index)
         abi::fail(f->loc, "duplicate function", f->name);
-    f->argc = params(p, f, names, -1);
+    f->argc = params(p, m, f, names, -1, declared);
     abi::expect(p, "->");
     f->result = parameter_type(p, &f->return_layout);
     if (abi::take(p, "abi")) {
@@ -735,6 +742,7 @@ static void function(types::Parser *p, types::Module *m, DefinitionNames *names,
     }
     f->declared = declared;
     f->internal = internal;
+    abi::ir_read_attachments(m, p, &f->anchor, types::META_FUNCTION, f->name);
     if (declared) {
         abi::expect(p, ";");
         return;
@@ -750,13 +758,14 @@ static void function(types::Parser *p, types::Module *m, DefinitionNames *names,
             abi::fail(b->loc, "duplicate basic block", b->name);
         b->param_base = f->definitions;
         if (!abi::strcmp(p->text, "("))
-            b->argc = params(p, f, names, (int)index);
+            b->argc = params(p, m, f, names, (int)index, 0);
         if (!index && b->argc)
             abi::fail(b->loc, "entry block cannot have block parameters", b->name);
+        abi::ir_read_attachments(m, p, &b->anchor, types::META_BLOCK, f->name);
         abi::expect(p, ":");
         b->first = f->operations;
         do {
-            last = operation(p, f, names, (int)index);
+            last = operation(p, m, f, names, (int)index);
         } while (last != types::RET && last != types::BR && last != types::CBR && last != types::UNREACHABLE);
         b->end = f->operations;
     } while (!abi::take(p, "}"));
@@ -1324,6 +1333,7 @@ static void parse_global(types::Module *m, types::Parser *p, int declared, int i
             abi::expect(p, "}");
         }
     }
+    abi::ir_read_attachments(m, p, &g->anchor, types::META_GLOBAL, nullptr);
     abi::expect(p, ";");
 }
 
