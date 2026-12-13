@@ -10,8 +10,15 @@ write_provider()
 {
     awk -v records="$1" -v enums="$2" 'BEGIN {
         print "module capacity.provider;"
-        for (i = 1; i <= records; ++i)
-            printf "export struct R%d { int value; };\n", i
+        for (i = 1; i <= records; ++i) {
+            # Restoring the eighth record reads its nested ninth record before the last field.
+            if (i == 8 && records > 8) {
+                print "export struct R8 { int head; struct { long value; } inner; short tail; };"
+                ++i
+            } else {
+                printf "export struct R%d { int value; };\n", i
+            }
+        }
         for (i = 1; i <= enums; ++i)
             printf "export enum E%d { V%d = %d };\n", i, i, i
     }' > "$tmp/provider.ccx"
@@ -54,7 +61,11 @@ export int read_cached(const struct p::R256 *value, enum p::E256 tag) {
 }
 int main(void) {
     struct p::R256 value = {42};
+    struct p::R8 nested = {3, {10}, 7};
     enum p::E256 tag = p::V256;
+    enum p::E1 first = p::V1;
+    if (first != 1 || nested.head != 3 || nested.inner.value != 10 || nested.tail != 7)
+        return 1;
     return tag == 256 && read_cached(&value, tag) == 42 ? 42 : 1;
 }
 SOURCE
@@ -64,10 +75,23 @@ module capacity.provider $tmp/provider.ccx
 module capacity.entry $tmp/entry.ccx
 entry capacity.entry
 MANIFEST
-"$ccx" build "$tmp/capacity.build" --cache-dir="$tmp/cache" -o "$tmp/cold"
+"$ccx" build "$tmp/capacity.build" --cache-dir="$tmp/cache" --stats="$tmp/cold.stats" -o "$tmp/cold"
 "$ccx" build "$tmp/capacity.build" --cache-dir="$tmp/cache" --stats="$tmp/warm.stats" -o "$tmp/warm"
 grep -Fxq 'reused 2' "$tmp/warm.stats"
 cmp "$tmp/cold" "$tmp/warm"
+for report in "$tmp/cold.stats" "$tmp/warm.stats"; do
+    grep -Fxq 'capacity records 256 256' "$report"
+    grep -Fxq 'capacity enums 256 256' "$report"
+    awk '$1 == "capacity" {
+        if ($3 < 0 || $3 > $4 || ++seen[$2] != 1)
+            exit 1
+    }
+    END {
+        if (!seen["records"] || !seen["enums"] || !seen["types"] ||
+            !seen["prototypes"] || !seen["functions"] || !seen["globals"])
+            exit 1
+    }' "$report"
+done
 # Force the consumer to resolve both high-numbered types from the cached provider.
 sed 's/read_cached(&value, tag) == 42/read_cached(\&value, tag) + 1 == 43/' \
     "$tmp/entry.ccx" > "$tmp/entry-edited.ccx"
@@ -136,9 +160,30 @@ test "$(awk '/^(local )?(func|extern) @/ {
 }' "$tmp/growing-call.ir")" -eq 32
 grep -Eq 'call i32 @ccx\.module\.capacity\.growth\.combine\(%v[0-9]+, 2\)' "$tmp/growing-call.ir"
 
+# The first indirect argument introduces the 17th callable type.
+cat > "$tmp/growing-prototype.ccx" <<'SOURCE'
+module capacity.prototypes;
+typedef int (*Combine)(int left, int right);
+static int combine(int left, int right) { return left * 5 + right; }
+SOURCE
+awk 'BEGIN {
+    ptr = ""
+    for (i = 1; i <= 15; ++i) {
+        ptr = ptr "*"
+        printf "typedef int (*Pad%d)(int %s value);\n", i, ptr
+    }
+}' >> "$tmp/growing-prototype.ccx"
+cat >> "$tmp/growing-prototype.ccx" <<'SOURCE'
+static Combine volatile selected = combine;
+int main(void) {
+    return selected(((int (*)(long))nullptr == nullptr) ? 8 : 0, 2);
+}
+SOURCE
+"$ccx" --target="$target" --emit=exe "$tmp/growing-prototype.ccx" -o "$tmp/growing-prototype"
+
 if [ "${3:-}" = --run ]; then
     shift 3
-    for executable in "$tmp/mixed" "$tmp/functions-warm"; do
+    for executable in "$tmp/mixed" "$tmp/functions-warm" "$tmp/growing-prototype"; do
         status=0
         "$@" "$executable" || status=$?
         test "$status" -eq 42

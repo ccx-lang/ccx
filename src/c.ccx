@@ -37,6 +37,25 @@ typedef struct Record {
     Member members[C_MEMBERS];
 } Record;
 
+enum { C_RECORD_PAGE_SIZE = 8 };
+
+typedef struct RecordPage {
+    struct RecordPage *previous;
+    Record entries[C_RECORD_PAGE_SIZE];
+} RecordPage;
+
+typedef struct {
+    Record **items;
+    RecordPage *page;
+    unsigned count, capacity;
+} RecordTable;
+
+typedef struct {
+    char name[types::NAME_SIZE];
+    const types::SourceModule *owner, *exporter;
+    unsigned interface_id;
+} Enumeration;
+
 typedef struct {
     CType result;
     unsigned argc;
@@ -170,20 +189,19 @@ typedef struct Frontend {
     FrontendFunction *functions;
     unsigned function_capacity;
     const types::SourceModule *global_exports[types::MAX_GLOBALS];
-    const types::SourceModule *enum_exports[C_RECORDS], *enum_owners[C_RECORDS];
-    unsigned enum_interface_ids[C_RECORDS];
     unsigned char cached_global[types::MAX_GLOBALS];
     ExportedName *exports;
     ForeignName *foreign;
     unsigned export_count, foreign_count;
-    CTypeInfo types[C_TYPES];
+    CTypeInfo *types;
     types::uint16_t type_index[C_TYPE_BUCKETS];
-    unsigned type_count, record_count;
-    Record records[C_RECORDS];
-    char enums[C_RECORDS][types::NAME_SIZE];
-    unsigned enum_count, constant_depth, constant_skip, constant_initializer, expression_depth, statement_depth;
-    Prototype function_types[C_TYPES];
-    unsigned function_type_count;
+    unsigned type_count, type_capacity;
+    RecordTable records;
+    Enumeration *enums;
+    unsigned enum_count, enum_capacity;
+    unsigned constant_depth, constant_skip, constant_initializer, expression_depth, statement_depth;
+    Prototype *function_types;
+    unsigned function_type_count, function_type_capacity;
     CType global_types[types::MAX_GLOBALS];
     Local locals[C_LOCALS];
     unsigned local_count;
@@ -194,6 +212,33 @@ typedef struct Frontend {
     ControlFlow control;
     int block;
 } Frontend;
+
+/* Parsing a member or restoring its type can append another record. */
+static unsigned append_record(Frontend *c, source::Location loc, const char *name)
+{
+    RecordTable *records = &c->records;
+    unsigned index = records->count, slot = index % C_RECORD_PAGE_SIZE;
+    Record *record;
+    if (index == C_RECORDS)
+        abi::fail(loc, "too many structure types", name);
+    if (index == records->capacity) {
+        unsigned capacity = records->capacity ? 2 * records->capacity : C_RECORD_PAGE_SIZE;
+        records->items = abi::host_resize(records->items, capacity * sizeof *records->items);
+        records->capacity = capacity;
+    }
+    if (!slot) {
+        RecordPage *page = abi::host_resize(nullptr, sizeof *page);
+        page->previous = records->page;
+        records->page = page;
+    }
+    record = &records->page->entries[slot];
+    abi::memset(record, 0, sizeof *record);
+    abi::strcpy(record->name, name);
+    record->owner = c->unit;
+    records->items[index] = record;
+    ++records->count;
+    return index;
+}
 
 static const types::IRSymbol *find_symbol(Frontend *c, const char *name)
 {
@@ -480,6 +525,13 @@ static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned exten
     index = c->type_count;
     if (index == C_TYPES)
         abi::fail(c->p->loc, "too many C types", nullptr);
+    if (index == c->type_capacity) {
+        unsigned capacity = c->type_capacity ? 2 * c->type_capacity : 64;
+        if (capacity > C_TYPES)
+            capacity = C_TYPES;
+        c->types = abi::host_resize(c->types, capacity * sizeof *c->types);
+        c->type_capacity = capacity;
+    }
     c->types[index] = (CTypeInfo){kind, ref, extent, qualified};
     c->type_index[bucket] = (types::uint16_t)++c->type_count;
     return index;
@@ -517,7 +569,7 @@ static CKind kind(Frontend *c, CType type)
 static int managed_record(Frontend *c, CType type)
 {
     const CTypeInfo *info = &c->types[type];
-    return info->kind == C_RECORD && c->records[info->ref].managed;
+    return info->kind == C_RECORD && c->records.items[info->ref]->managed;
 }
 
 static int managed_object(Frontend *c, CType type)
@@ -621,7 +673,7 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
         return extent * size;
     }
     case C_RECORD:
-        r = &c->records[c->types[type].ref];
+        r = c->records.items[c->types[type].ref];
         if (!complete_record(c, r))
             abi::fail(loc, "incomplete structure type", r->name);
         *alignment = r->alignment;
@@ -635,8 +687,8 @@ static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Loc
 static int tag_id(Frontend *c, const char *tag)
 {
     unsigned i;
-    for (i = 0; i < c->record_count; ++i)
-        if (!abi::strcmp(c->records[i].name, tag))
+    for (i = 0; i < c->records.count; ++i)
+        if (!abi::strcmp(c->records.items[i]->name, tag))
             return (int)i;
     return -1;
 }
@@ -898,6 +950,13 @@ static CType function_type(Frontend *c, const Prototype *sig)
     }
     if (i == C_TYPES)
         abi::fail(c->p->loc, "too many function prototypes", nullptr);
+    if (i == c->function_type_capacity) {
+        unsigned capacity = c->function_type_capacity ? 2 * c->function_type_capacity : 16;
+        if (capacity > C_TYPES)
+            capacity = C_TYPES;
+        c->function_types = abi::host_resize(c->function_types, capacity * sizeof *c->function_types);
+        c->function_type_capacity = capacity;
+    }
     c->function_types[c->function_type_count++] = *sig;
     return intern(c, C_FUNCTION, i, 0);
 }
@@ -1036,8 +1095,8 @@ static void method_receiver(Frontend *c, Declarator *decl, unsigned record, int 
 {
     CType receiver;
     unsigned i;
-    if (c->records[record].managed)
-        abi::fail(loc, "methods on managed structures are not supported yet", c->records[record].name);
+    if (c->records.items[record]->managed)
+        abi::fail(loc, "methods on managed structures are not supported yet", c->records.items[record]->name);
     if (implicit || !decl->type.argc || abi::strcmp(decl->params[0].name, "self")) {
         int readonly = abi::take(c->p, "const");
         if (decl->type.argc == types::MAX_ARGS)
@@ -1091,7 +1150,7 @@ static void publish_layout(Frontend *c, Record *r)
         while (kind(c, field) == C_ARRAY)
             field = array_element(c, field);
         if (kind(c, field) == C_RECORD)
-            publish_layout(c, &c->records[c->types[field].ref]);
+            publish_layout(c, c->records.items[c->types[field].ref]);
     }
 }
 
@@ -1162,6 +1221,23 @@ static void record_body(Frontend *c, Record *r, unsigned index)
     r->complete = 1;
 }
 
+static Enumeration *append_enum(Frontend *c, const char *name)
+{
+    if (c->enum_count == c->enum_capacity) {
+        unsigned capacity = c->enum_capacity ? 2 * c->enum_capacity : 16;
+        if (capacity > C_RECORDS)
+            capacity = C_RECORDS;
+        c->enums = abi::host_resize(c->enums, capacity * sizeof *c->enums);
+        c->enum_capacity = capacity;
+    }
+    Enumeration *entry = &c->enums[c->enum_count++];
+    abi::strcpy(entry->name, name);
+    entry->owner = c->unit;
+    entry->exporter = nullptr;
+    entry->interface_id = 0;
+    return entry;
+}
+
 static CType enum_type(Frontend *c, int file_scope)
 {
     types::Parser *p = c->p;
@@ -1172,7 +1248,7 @@ static CType enum_type(Frontend *c, int file_scope)
     if (!is(c, "{")) {
         imported = read_name(c, p, id);
         scoped_symbol(tag, imported ? imported : c->unit, id, loc);
-        for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i]); ++i)
+        for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i].name); ++i)
             continue;
     }
     if (c->test.source && !imported && i < c->test.enums && (is(c, "{") || is(c, ";")))
@@ -1183,9 +1259,9 @@ static CType enum_type(Frontend *c, int file_scope)
             abi::fail(loc, "enum definitions must be at file scope in their owning module", tag);
         if (i < c->enum_count || i == C_RECORDS)
             abi::fail(loc, "duplicate enum or too many enum types", tag);
-        c->enum_owners[c->enum_count] = c->unit;
-        c->enum_exports[c->enum_count] = c->exporting ? c->unit : nullptr;
-        abi::strcpy(c->enums[c->enum_count++], tag);
+        Enumeration *entry = append_enum(c, tag);
+        if (c->exporting)
+            entry->exporter = c->unit;
         for (;;) {
             char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
             Local *enumerator;
@@ -1210,7 +1286,7 @@ static CType enum_type(Frontend *c, int file_scope)
                 break;
         }
         abi::expect(p, "}");
-    } else if (i == c->enum_count || (imported && !c->enum_exports[i])) {
+    } else if (i == c->enum_count || (imported && !c->enums[i].exporter)) {
         abi::fail(loc, "unknown enum tag", tag);
     }
     return intern(c, C_ENUM, i, 0);
@@ -1280,7 +1356,8 @@ static CType base_type(Frontend *c, int file_scope)
     } else if (abi::take(p, "void")) {
         base = C_VOID;
     } else if (abi::take(p, "enum")) {
-        CTypeInfo e = c->types[enum_type(c, file_scope)];
+        CType enumeration = enum_type(c, file_scope);
+        CTypeInfo e = c->types[enumeration];
         base = e.kind;
         ref = e.ref;
     } else if (is(c, "struct") || is(c, "union")) {
@@ -1296,19 +1373,15 @@ static CType base_type(Frontend *c, int file_scope)
             scoped_symbol(tag, imported ? imported : c->unit, id, loc);
         }
         index = tag[0] ? tag_id(c, tag) : -1;
-        if (imported && (index < 0 || !c->records[index].exported))
+        if (imported && (index < 0 || !c->records.items[index]->exported))
             abi::fail(loc, "module does not export structure tag", tag);
         if (c->test.source && !imported && index >= 0 && (unsigned)index < c->test.records &&
             (is(c, "{") || is(c, ";")))
             abi::fail(loc, "test declaration shadows production structure", id);
         if (index < 0) {
-            if (c->record_count == C_RECORDS)
-                abi::fail(p->loc, "too many structure types", tag);
-            index = (int)c->record_count++;
-            abi::strcpy(c->records[index].name, tag);
-            c->records[index].is_union = is_union;
-            c->records[index].owner = c->unit;
-        } else if (c->records[index].is_union != is_union) {
+            index = (int)append_record(c, p->loc, tag);
+            c->records.items[index]->is_union = is_union;
+        } else if (c->records.items[index]->is_union != is_union) {
             abi::fail(p->loc, "tag already names a different record kind", tag);
         }
         if (abi::take(p, "{")) {
@@ -1316,9 +1389,9 @@ static CType base_type(Frontend *c, int file_scope)
                 abi::fail(loc, "cannot define an imported structure", tag);
             if (!file_scope && tag[0])
                 abi::fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
-            record_body(c, &c->records[index], (unsigned)index);
+            record_body(c, c->records.items[index], (unsigned)index);
             if (file_scope && c->exporting)
-                publish_layout(c, &c->records[index]);
+                publish_layout(c, c->records.items[index]);
         }
         base = C_RECORD;
         ref = (unsigned)index;
@@ -1842,7 +1915,7 @@ static int volatile_object(Frontend *c, CType type)
     if (info.kind == C_ARRAY)
         return volatile_object(c, info.ref);
     if (info.kind == C_RECORD) {
-        const Record *record = &c->records[info.ref];
+        const Record *record = c->records.items[info.ref];
         for (i = 0; i < record->count; ++i) {
             const Member *member = &record->members[i];
             if (member->method < 0 && volatile_object(c, member->type))
@@ -1967,7 +2040,9 @@ static Expr call_indirect(Frontend *c, Expr fn, source::Location loc)
     if (kind(c, type) != C_FUNCTION)
         abi::fail(loc, "called pointer does not point to a function", nullptr);
     target = load(c, fn, loc);
-    return call(c, &c->function_types[c->types[type].ref], nullptr, nullptr, &target, loc);
+    /* An argument's cast can add a prototype and move the table. */
+    Prototype signature = c->function_types[c->types[type].ref];
+    return call(c, &signature, nullptr, nullptr, &target, loc);
 }
 
 static Expr heap_runtime_call(Frontend *c, const char *name, CType result, unsigned argc,
@@ -2028,7 +2103,7 @@ static void heap_release(Frontend *c, Expr owner, source::Location loc)
 static void managed_fields(Frontend *c, Expr object, int release, source::Location loc)
 {
     if (managed_record(c, object.type)) {
-        const Record *record = &c->records[c->types[object.type].ref];
+        const Record *record = c->records.items[c->types[object.type].ref];
         unsigned i = record->count;
         while (i--) {
             const Member *member = &record->members[i];
@@ -2436,7 +2511,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
         char id[types::NAME_SIZE];
         if (kind(c, type) != C_RECORD)
             abi::fail(loc, "offsetof requires a structure member", nullptr);
-        record = &c->records[c->types[type].ref];
+        record = c->records.items[c->types[type].ref];
         abi::module_identifier(p, id);
         field = record->find_member(id);
         if (!complete_record(c, record) || !field || field->method >= 0)
@@ -3048,7 +3123,7 @@ static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location lo
     Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
                                      arguments, loc);
     if (local && base.lvalue == LVALUE &&
-        (kind(c, element) != C_RECORD || complete_record(c, &c->records[c->types[element].ref]))) {
+        (kind(c, element) != C_RECORD || complete_record(c, c->records.items[c->types[element].ref]))) {
         types::Operation *lookup = &c->fn->op[c->fn->operations - 1];
         unsigned alignment;
         lookup->size = layout(c, element, &alignment, loc);
@@ -3227,7 +3302,7 @@ static Expr postfix_tail(Frontend *c, Expr base, const char *start)
         if (kind(c, base.type) != C_RECORD || !base.lvalue)
             abi::fail(loc, "member access requires an addressable structure", nullptr);
         abi::module_identifier(p, id);
-        r = &c->records[c->types[base.type].ref];
+        r = c->records.items[c->types[base.type].ref];
         if (!complete_record(c, r))
             abi::fail(loc, "incomplete structure type", r->name);
         m = r->find_member(id);
@@ -3779,7 +3854,7 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
         if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
             abi::fail(loc, "aggregate copy requires a compatible object", nullptr);
         size = layout(c, dest.type, &alignment, loc);
-        if (size >= 64 || (k == C_RECORD && c->records[c->types[dest.type].ref].is_union)) {
+        if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
             copy_bytes(c, dest, source, size, loc);
             return;
         }
@@ -3792,7 +3867,7 @@ static void copy_object(Frontend *c, Expr dest, Expr source, source::Location lo
                 copy_object(c, to, from, loc);
             }
         } else {
-            Record *r = &c->records[c->types[dest.type].ref];
+            Record *r = c->records.items[c->types[dest.type].ref];
             for (i = 0; i < r->count; ++i) {
                 Member *m = &r->members[i];
                 if (m->method < 0) {
@@ -3832,7 +3907,7 @@ static int modifiable(Frontend *c, CType type)
     if (info.kind == C_ARRAY)
         return modifiable(c, info.ref);
     if (info.kind == C_RECORD) {
-        const Record *r = &c->records[info.ref];
+        const Record *r = c->records.items[info.ref];
         if (!r->complete)
             return 0;
         for (i = 0; i < r->count; ++i) {
@@ -3950,7 +4025,7 @@ static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
     CKind k = kind(c, dest.type);
     if (k == C_ARRAY || k == C_RECORD) {
         unsigned alignment, size = layout(c, dest.type, &alignment, loc);
-        if (size >= 64 || (k == C_RECORD && c->records[c->types[dest.type].ref].is_union)) {
+        if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
             clear_bytes(c, dest, size, loc);
             return;
         }
@@ -3960,7 +4035,7 @@ static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
         for (i = 0; i < c->types[dest.type].extent; ++i)
             initialize_zero(c, array_object(c, dest, i, loc), loc);
     } else if (k == C_RECORD) {
-        Record *r = &c->records[c->types[dest.type].ref];
+        Record *r = c->records.items[c->types[dest.type].ref];
         unsigned i;
         for (i = 0; i < r->count; ++i)
             if (r->members[i].method < 0)
@@ -4173,7 +4248,7 @@ static void initialize_object(Frontend *c, Expr dest, int nested, source::Locati
         abi::take(p, ",");
         abi::expect(p, "}");
     } else {
-        Record *r = &c->records[c->types[dest.type].ref];
+        Record *r = c->records.items[c->types[dest.type].ref];
         unsigned i = 0;
         int done = 0;
         if (zero_list(p)) {
@@ -4270,7 +4345,7 @@ static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scop
             while (kind(c, exposed) == C_ARRAY)
                 exposed = array_element(c, exposed);
             if (c->exporting && kind(c, exposed) == C_RECORD) {
-                Record *r = &c->records[c->types[exposed].ref];
+                Record *r = c->records.items[c->types[exposed].ref];
                 if (r->complete && r->owner == c->unit)
                     publish_layout(c, r);
             }
@@ -4293,7 +4368,7 @@ static void heap_field_offsets(Frontend *c, CType type, unsigned base, unsigned 
             abi::put_le(data + *size, base, 4);
         *size += 4;
     } else if (managed_record(c, type)) {
-        const Record *record = &c->records[c->types[type].ref];
+        const Record *record = c->records.items[c->types[type].ref];
         unsigned i = record->count;
         while (i--) {
             const Member *member = &record->members[i];
@@ -5391,7 +5466,7 @@ static void global_value(Frontend *c, CType type, types::Global *object, unsigne
         }
         abi::expect(p, "}");
     } else if (kind(c, type) == C_RECORD) {
-        Record *r = &c->records[c->types[type].ref];
+        Record *r = c->records.items[c->types[type].ref];
         unsigned i;
         if (!braced)
             abi::fail(loc, "global structure initializer requires braces", r->name);
@@ -5638,11 +5713,11 @@ static void impl_block(Frontend *c)
         abi::fail(loc, "impl requires a structure owned by this module", local_tag);
     scoped_symbol(tag, c->unit, local_tag, loc);
     index = tag_id(c, tag);
-    if (index < 0 || !c->records[index].complete || c->records[index].is_union)
+    if (index < 0 || !c->records.items[index]->complete || c->records.items[index]->is_union)
         abi::fail(loc, "impl requires a defined structure tag", local_tag);
     if (c->test.source && (unsigned)index < c->test.records)
         abi::fail(loc, "test file cannot add methods to a production structure", local_tag);
-    r = &c->records[index];
+    r = c->records.items[index];
     header_end = p->token_start + 1;
     abi::expect(p, "{");
     /* Register all signatures before lowering any method body. */
@@ -5985,7 +6060,7 @@ static void external(Frontend *c)
     }
     if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && abi::take(c->p, ";")) {
         if (c->exporting && kind(c, base) == C_RECORD) {
-            Record *r = &c->records[c->types[base].ref];
+            Record *r = c->records.items[c->types[base].ref];
             if (r->owner != c->unit || !r->name[0])
                 abi::fail(loc, "expected a named structure owned by the exporting module", r->name);
             r->exported = 1;
@@ -6006,7 +6081,7 @@ static void external(Frontend *c)
         method_record = index;
         if (internal || c->exporting || c_abi)
             abi::fail(loc, "member method linkage follows its structure", id_text);
-        if (index < 0 || !c->records[index].complete)
+        if (index < 0 || !c->records.items[index]->complete)
             abi::fail(loc, "unknown method structure tag", id_text);
         abi::module_identifier(c->p, member);
         if (c->test.source && (unsigned)index < c->test.records) {
@@ -6016,7 +6091,7 @@ static void external(Frontend *c)
             abi::strcat(qualified, member);
             abi::fail(loc, "test file cannot define a production method", qualified);
         }
-        r = &c->records[index];
+        r = c->records.items[index];
         m = r->find_member(member);
         if (!m || m->method < 0)
             abi::fail(loc, "method definition has no matching declaration", member);
@@ -6131,7 +6206,7 @@ static types::uint64_t hash_type(Frontend *c, types::uint64_t hash, CType type)
             hash = hash_type(c, hash, sig->args[i]);
     }
     if (t.kind == C_RECORD) {
-        const Record *r = &c->records[t.ref];
+        const Record *r = c->records.items[t.ref];
         if (r->is_union)
             hash = hash_byte(hash, 'u');
         return r->name[0] ? hash_string(hash, r->name) : hash_record(c, hash, r);
@@ -6152,8 +6227,8 @@ static types::uint64_t hash_record(Frontend *c, types::uint64_t hash, const Reco
         hash = hash_string(hash, m->name);
         hash = hash_size(hash, m->offset);
         hash = hash_type(c, hash, m->type);
-        if (kind(c, m->type) == C_RECORD && c->records[c->types[m->type].ref].name[0])
-            hash = hash_record(c, hash, &c->records[c->types[m->type].ref]);
+        if (kind(c, m->type) == C_RECORD && c->records.items[c->types[m->type].ref]->name[0])
+            hash = hash_record(c, hash, c->records.items[c->types[m->type].ref]);
     }
     return hash_byte(hash, 0);
 }
@@ -6163,7 +6238,7 @@ static types::uint64_t hash_prototype(Frontend *c, types::uint64_t hash, const P
     unsigned a;
     hash = hash_type(c, hash, decl->result);
     if (managed_record(c, decl->result)) {
-        const Record *r = &c->records[c->types[decl->result].ref];
+        const Record *r = c->records.items[c->types[decl->result].ref];
         if (r->name[0])
             hash = hash_record(c, hash, r);
     }
@@ -6174,7 +6249,7 @@ static types::uint64_t hash_prototype(Frontend *c, types::uint64_t hash, const P
         if (kind(c, type) == C_SPAN)
             type = c->types[type].ref;
         if (kind(c, type) == C_RECORD) {
-            const Record *r = &c->records[c->types[type].ref];
+            const Record *r = c->records.items[c->types[type].ref];
             if (r->name[0])
                 hash = hash_record(c, hash, r);
         }
@@ -6190,8 +6265,8 @@ static void function_shapes(Frontend *c)
         basis = hash_size(basis, c->module->layout);
     for (i = 0; i < c->module->count; ++i)
         c->module->functions[i]->abi_shape = hash_prototype(c, basis, &c->functions[i].prototype);
-    for (i = 0; i < c->record_count; ++i) {
-        const Record *r = &c->records[i];
+    for (i = 0; i < c->records.count; ++i) {
+        const Record *r = c->records.items[i];
         types::uint64_t layout_hash = hash_record(c, basis, r);
         for (j = 0; j < r->count; ++j) {
             int id = r->members[j].method;
@@ -6244,7 +6319,7 @@ impl InterfaceDigest {
     void record(unsigned id)
     {
         Frontend *c = self->frontend;
-        Record *record = &c->records[id];
+        Record *record = c->records.items[id];
         unsigned i;
         if (self->records[id]) {
             self->number(self->records[id]);
@@ -6283,10 +6358,10 @@ impl InterfaceDigest {
             return;
         }
         self->enums[id] = ++self->enum_count;
-        if (self->frontend->enum_owners[id] == self->unit)
-            self->frontend->enum_interface_ids[id] = ++self->owned_enums;
+        if (self->frontend->enums[id].owner == self->unit)
+            self->frontend->enums[id].interface_id = ++self->owned_enums;
         self->number(0);
-        self->name(self->frontend->enums[id]);
+        self->name(self->frontend->enums[id].name);
     }
 
     void type(CType type)
@@ -6326,13 +6401,13 @@ static void module_interface(Frontend *c, types::SourceModule *unit)
     interface.frontend = c;
     interface.unit = unit;
     abi::digest_init(&interface.digest);
-    for (i = 0; i < c->record_count; ++i)
-        if (c->records[i].owner == unit && c->records[i].exported) {
+    for (i = 0; i < c->records.count; ++i)
+        if (c->records.items[i]->owner == unit && c->records.items[i]->exported) {
             interface.number(1);
             interface.record(i);
         }
     for (i = 0; i < c->enum_count; ++i)
-        if (c->enum_exports[i] == unit) {
+        if (c->enums[i].exporter == unit) {
             interface.number(2);
             interface.enumeration(i);
         }
@@ -6435,7 +6510,7 @@ impl InterfaceWriter {
     void record(unsigned id)
     {
         Frontend *c = self->frontend;
-        const Record *record = &c->records[id];
+        const Record *record = c->records.items[id];
         unsigned i;
         if (record->owner != c->unit) {
             self->number(SNAPSHOT_IMPORTED_TYPE);
@@ -6473,10 +6548,10 @@ impl InterfaceWriter {
     void enumeration(unsigned id)
     {
         Frontend *c = self->frontend;
-        if (c->enum_owners[id] != c->unit) {
+        if (c->enums[id].owner != c->unit) {
             self->number(SNAPSHOT_IMPORTED_TYPE);
-            self->name(c->enum_owners[id]->name);
-            self->number(c->enum_interface_ids[id]);
+            self->name(c->enums[id].owner->name);
+            self->number(c->enums[id].interface_id);
             return;
         }
         if (self->enums[id]) {
@@ -6486,9 +6561,9 @@ impl InterfaceWriter {
         }
         self->enums[id] = ++self->enum_count;
         self->number(SNAPSHOT_NEW_TYPE);
-        self->name(c->enums[id]);
-        self->number(c->enum_interface_ids[id]);
-        self->number(c->enum_exports[id] != nullptr);
+        self->name(c->enums[id].name);
+        self->number(c->enums[id].interface_id);
+        self->number(c->enums[id].exporter != nullptr);
     }
 
     void type(CType type)
@@ -6580,13 +6655,13 @@ static void snapshot_interface(Frontend *c, types::SourceModule *unit)
         }
     }
     abi::put_le(writer.data, guards, 8);
-    for (i = 0; i < c->record_count; ++i)
-        if (c->records[i].owner == unit && c->records[i].exported) {
+    for (i = 0; i < c->records.count; ++i)
+        if (c->records.items[i]->owner == unit && c->records.items[i]->exported) {
             writer.number(SNAPSHOT_RECORD);
             writer.record(i);
         }
     for (i = 0; i < c->enum_count; ++i)
-        if (c->enum_exports[i] == unit) {
+        if (c->enums[i].exporter == unit) {
             writer.number(SNAPSHOT_ENUM);
             writer.enumeration(i);
         }
@@ -6718,8 +6793,8 @@ impl InterfaceReader {
         if (encoding == SNAPSHOT_IMPORTED_TYPE) {
             name = self->name();
             id = self->bounded(C_RECORDS);
-            for (i = 0; id && i < c->record_count; ++i)
-                if (c->records[i].interface_id == id && !abi::strcmp(c->records[i].owner->name, name))
+            for (i = 0; id && i < c->records.count; ++i)
+                if (c->records.items[i]->interface_id == id && !abi::strcmp(c->records.items[i]->owner->name, name))
                     return i;
             abi::fail(self->loc, "missing record in imported interface", name);
         }
@@ -6730,13 +6805,11 @@ impl InterfaceReader {
             return self->records[id - 1];
         }
         name = self->name();
-        if (c->record_count == C_RECORDS || self->record_count == C_RECORDS)
+        if (self->record_count == C_RECORDS)
             abi::fail(self->loc, "too many structure types", name);
-        id = c->record_count++;
+        id = append_record(c, self->loc, name);
         self->records[self->record_count++] = id;
-        record = &c->records[id];
-        abi::strcpy(record->name, name);
-        record->owner = c->unit;
+        record = c->records.items[id];
         record->interface_id = self->bounded(C_RECORDS);
         flags = self->bounded(15);
         record->complete = (flags & 1) != 0;
@@ -6775,7 +6848,7 @@ impl InterfaceReader {
             name = self->name();
             id = self->bounded(C_RECORDS);
             for (i = 0; id && i < c->enum_count; ++i)
-                if (c->enum_interface_ids[i] == id && !abi::strcmp(c->enum_owners[i]->name, name))
+                if (c->enums[i].interface_id == id && !abi::strcmp(c->enums[i].owner->name, name))
                     return i;
             abi::fail(self->loc, "missing enum in imported interface", name);
         }
@@ -6788,13 +6861,12 @@ impl InterfaceReader {
         name = self->name();
         if (c->enum_count == C_RECORDS || self->enum_count == C_RECORDS)
             abi::fail(self->loc, "too many enum types", name);
-        id = c->enum_count++;
+        id = c->enum_count;
+        Enumeration *entry = append_enum(c, name);
         self->enums[self->enum_count++] = id;
-        abi::strcpy(c->enums[id], name);
-        c->enum_owners[id] = c->unit;
-        c->enum_interface_ids[id] = self->bounded(C_RECORDS);
+        entry->interface_id = self->bounded(C_RECORDS);
         if (self->bounded(1))
-            c->enum_exports[id] = c->unit;
+            entry->exporter = c->unit;
         return id;
     }
 
@@ -6814,7 +6886,8 @@ impl InterfaceReader {
         } else if (kind == C_FUNCTION) {
             Prototype prototype = {0};
             self->prototype(&prototype);
-            ref = c->types[function_type(c, &prototype)].ref;
+            CType type = function_type(c, &prototype);
+            ref = c->types[type].ref;
         } else if (kind == C_RECORD) {
             ref = self->record();
         } else if (kind == C_ENUM) {
@@ -7014,7 +7087,7 @@ static void parse_test_source(Frontend *c, const types::SourceModule *test)
     c->test.functions = c->module->count;
     c->test.globals = c->module->global_count;
     c->test.locals = c->local_count;
-    c->test.records = c->record_count;
+    c->test.records = c->records.count;
     c->test.enums = c->enum_count;
     for (i = 0; i < test->import_count; ++i)
         check_test_declaration(c, test->imports[i].alias, test->imports[i].loc);
@@ -7042,7 +7115,7 @@ static void usage_roots(Frontend *c, types::SourceModule *unit)
 
 extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
                      const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
-                     int host_c, types::Coverage *coverage, types::TestSuite *tests)
+                     int host_c, types::Coverage *coverage, types::TestSuite *tests, types::FrontendUsage *usage)
 {
     unsigned i;
     Frontend *c = start_frontend(m, t);
@@ -7087,8 +7160,25 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         }
     }
     function_shapes(c);
+    if (usage) {
+        usage->records = (types::CapacityUsage){c->records.count, C_RECORDS};
+        usage->enums = (types::CapacityUsage){c->enum_count, C_RECORDS};
+        usage->types = (types::CapacityUsage){c->type_count, C_TYPES};
+        usage->prototypes = (types::CapacityUsage){c->function_type_count, C_TYPES};
+        usage->functions = (types::CapacityUsage){m->count, types::MAX_FUNCS};
+        usage->globals = (types::CapacityUsage){m->global_count, types::MAX_GLOBALS};
+    }
     abi::host_resize(c->symbols.entries, 0);
     abi::host_resize(c->functions, 0);
+    while (c->records.page) {
+        RecordPage *page = c->records.page;
+        c->records.page = page->previous;
+        abi::host_resize(page, 0);
+    }
+    abi::host_resize(c->records.items, 0);
+    abi::host_resize(c->enums, 0);
+    abi::host_resize(c->types, 0);
+    abi::host_resize(c->function_types, 0);
     abi::host_resize(c->exports, 0);
     abi::host_resize(c->foreign, 0);
     abi::host_resize(c, 0);

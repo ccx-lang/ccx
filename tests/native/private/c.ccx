@@ -97,7 +97,8 @@ void classifies_null_pointer_constants(void)
 {
     source::Location loc = {"nullptr.ccx", 1, 1};
     Frontend *frontend = abi::host_resize(0, sizeof *frontend);
-    frontend->type_count = 0;
+    frontend->types = nullptr;
+    frontend->type_count = frontend->type_capacity = 0;
     abi::memset(frontend->type_index, 0, sizeof frontend->type_index);
     CType int_type = scalar(frontend, C_INT);
     Expr zero = rvalue(int_type, integer(loc, 0));
@@ -114,6 +115,7 @@ void classifies_null_pointer_constants(void)
     assert(!null_constant(frontend, rvalue(int_type, named_value(loc, "v0"))));
     zero.lvalue = LVALUE;
     assert(!null_constant(frontend, zero));
+    abi::host_resize(frontend->types, 0);
     abi::host_resize(frontend, 0);
 }
 
@@ -125,7 +127,8 @@ void interns_types_with_collisions_and_at_capacity(void)
     types::Parser parser = {0};
     parser.loc = (source::Location){"type-limit.ccx", 1, 1};
     frontend->p = &parser;
-    frontend->type_count = 0;
+    frontend->types = nullptr;
+    frontend->type_count = frontend->type_capacity = 0;
     abi::memset(frontend->type_index, 0, sizeof frontend->type_index);
 
     CType element = scalar(frontend, C_INT);

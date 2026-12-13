@@ -889,6 +889,7 @@ typedef struct BuildStats {
     int enabled;
     unsigned scanned, analyzed, generated, reused;
     types::uint64_t scanning, analysis, source_analysis, generation, linking;
+    types::FrontendUsage frontend;
     HostText modules, passes;
 } BuildStats;
 
@@ -897,6 +898,17 @@ static void stat_number(HostText *text, const char *name, types::uint64_t n)
     text->append(name, abi::strlen(name));
     text->append(" ", 1);
     text->decimal(n);
+    text->append("\n", 1);
+}
+
+static void stat_capacity(HostText *text, const char *name, types::CapacityUsage usage)
+{
+    text->append("capacity ", 9);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(usage.used);
+    text->append(" ", 1);
+    text->decimal(usage.limit);
     text->append("\n", 1);
 }
 
@@ -951,6 +963,12 @@ impl BuildStats {
         stat_number(&report, "objects_ns", self->generation);
         stat_number(&report, "link_ns", self->linking);
         stat_number(&report, "total_ns", elapsed);
+        stat_capacity(&report, "records", self->frontend.records);
+        stat_capacity(&report, "enums", self->frontend.enums);
+        stat_capacity(&report, "types", self->frontend.types);
+        stat_capacity(&report, "prototypes", self->frontend.prototypes);
+        stat_capacity(&report, "functions", self->frontend.functions);
+        stat_capacity(&report, "globals", self->frontend.globals);
         report.append(self->passes.data, self->passes.size);
         report.append(self->modules.data, self->modules.size);
         abi::host_write(path, report.data, report.size, 0);
@@ -1966,7 +1984,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
                          cache,
-                         format == types::BUILD_HOST_C, coverage, tests);
+                         format == types::BUILD_HOST_C, coverage, tests,
+                         stats->enabled ? &stats->frontend : nullptr);
     {
         int rejected = 0;
         for (i = 0; i < build.count; ++i)
@@ -2084,7 +2103,7 @@ extern "C" void module_parse_single(const char *path, char *text, const types::T
     build.builtins[1].kind = types::MODULE_TARGET_LINUX;
     build.visit(&unit, (source::Location){path, 1, 1}, nullptr);
     abi::c_parse_modules(module, target, build.order, build.count, entry ? &unit : nullptr, owners, &cache, 0,
-                         coverage, nullptr);
+                         coverage, nullptr, nullptr);
     if (check_source_usage(&manifest, &unit))
         abi::fail((source::Location){0}, "private definition check failed", nullptr);
     abi::host_resize(unit.imports, 0);
