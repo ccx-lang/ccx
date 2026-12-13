@@ -277,6 +277,7 @@ extern "C" unsigned ir_define_fresh(types::Function *f, source::Location loc, co
     def->order = order;
     def->byval = (types::Byval){0};
     def->narrow = types::ARG_DEFAULT;
+    def->anchor = 0;
     return index;
 }
 
@@ -779,6 +780,7 @@ extern "C" void ir_free_module(types::Module *m)
         abi::host_resize(m->globals[i].initial, 0);
     abi::ir_free_function_table(m);
     abi::host_resize(m->relocations, 0);
+    abi::ir_free_attribute_pool(m->attributes);
     abi::memset(m, 0, sizeof *m);
 }
 
@@ -1357,6 +1359,10 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
     }
     while (*p->text) {
         int internal, declared;
+        if (abi::take(p, "!")) {
+            abi::ir_read_attribute_node(m, p);
+            continue;
+        }
         if (abi::take(p, "reloc")) {
             parse_data_relocation(m, p);
             continue;
@@ -1371,6 +1377,7 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
             function(p, m, &names, declared, internal);
         }
     }
+    abi::ir_resolve_attribute_nodes(m);
 }
 
 static void validate_data_relocations(const types::IRSymbolIndex *symbols, const char *pass)
@@ -1424,6 +1431,7 @@ static void validate_module(types::Module *m, const char *pass)
         if (!m->functions[i]->declared)
             validate(&symbols, m->functions[i], &names, pass);
     abi::host_resize(symbols.entries, 0);
+    abi::ir_check_attribute_nodes(m, pass);
 }
 
 extern "C" void ir_validate(types::Module *m)
@@ -1433,10 +1441,10 @@ extern "C" void ir_validate(types::Module *m)
 
 static void validate_step(types::Module *m, const char *pass, const types::IRProfile *profile)
 {
-    types::uint64_t begin = profile ? abi::host_monotonic_ns() : 0;
+    types::uint64_t begin = profile ? profile->clock() : 0;
     validate_module(m, pass);
     if (profile)
-        profile->record(profile->state, "validation", pass ? "output" : "input", 1, abi::host_monotonic_ns() - begin);
+        profile->record(profile->state, "validation", pass ? "output" : "input", 1, profile->clock() - begin);
 }
 
 extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
@@ -1445,6 +1453,7 @@ extern "C" void ir_process_profiled(types::Module *m, const types::Target *targe
     unsigned i;
     validate_step(m, nullptr, profile);
     for (i = 0; i < count; ++i) {
+        abi::ir_save_attribute_shapes(m);
         passes[i].run(m, target, passes[i].state);
         validate_step(m, passes[i].name, profile);
     }

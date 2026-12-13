@@ -666,7 +666,7 @@ void runs_passes_in_order(void)
                               {"third", edit_return, &edits[2]}};
     parse("ir 1\ntarget riscv64-linux-lp64\nfunc @main() -> i32 {\nentry:\n  ret 40\n}\n");
     types::uint64_t window[] = {abi::host_monotonic_ns(), 0};
-    const types::IRProfile profile = {record_validation, window, nullptr};
+    const types::IRProfile profile = {record_validation, window, nullptr, abi::host_monotonic_ns};
     abi::ir_process_profiled(&module, &target, passes, 2, &profile);
     assert(window[1] == 3);
     assert(module.functions[0]->op[0].args[0].data.integer == 42);

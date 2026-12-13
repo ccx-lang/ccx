@@ -1,0 +1,354 @@
+module tests.ir_attributes;
+
+import ccx.abi as abi;
+import ccx.ir_attributes as attributes;
+import ccx.location as source;
+import ccx.types as types;
+#config[target.os == "linux"]
+import runtime.linux as linux;
+#config[target.os == "linux"]
+import runtime.string as strings;
+#config[target.os == "linux"]
+import runtime.bytes as bytes;
+#config[target.os == "macos"]
+import runtime.host as host;
+#config[target.os == "macos"]
+import runtime.host_platform as platform;
+#config[target.os == "macos"]
+import runtime.host_darwin as darwin;
+
+static const source::Location here = {"attributes.ir", 1, 1};
+static types::Module module_ir;
+static const char *const schema_fields[] = {"count", "enabled"};
+static const types::MetaTag schema_tags[] = {types::META_UINT, types::META_BOOL};
+static const types::MetaKind schema[] = {
+    {"registered.example", schema_fields, schema_tags, 2},
+    {nullptr, nullptr, nullptr, 0}
+};
+
+#test
+void releases_the_lazy_module_pool_with_the_ir(void)
+{
+    assert(!module_ir.attributes);
+    types::MetaPool *pool = attributes::module_pool(&module_ir);
+    assert(pool == attributes::module_pool(&module_ir));
+    assert(attributes::bytes(pool, "one", 3, here) == 1);
+    abi::ir_free_module(&module_ir);
+    assert(!module_ir.attributes);
+    pool = attributes::module_pool(&module_ir);
+    assert(attributes::bytes(pool, "new", 3, here) == 1);
+    abi::ir_free_module(&module_ir);
+    abi::ir_free_module(&module_ir);
+}
+
+#test
+void retains_anchor_identity_across_growth_and_retirement(void)
+{
+    types::MetaPool pool = {0};
+    unsigned block = attributes::anchor(&pool, types::META_BLOCK, here);
+    unsigned dead = attributes::anchor(&pool, types::META_OPERATION, here);
+    attributes::retire_anchor(&pool, dead);
+    for (unsigned i = 1; i <= 130; ++i)
+        assert(attributes::anchor(&pool, types::META_DEFINITION, here) == dead + i);
+    assert(attributes::entity(&pool, block) == types::META_BLOCK);
+    assert(attributes::entity(&pool, dead) == types::META_NO_ENTITY);
+    assert(attributes::entity(&pool, dead + 130) == types::META_DEFINITION);
+    assert(attributes::entity(&pool, 0) == types::META_NO_ENTITY);
+    assert(attributes::entity(&pool, dead + 131) == types::META_NO_ENTITY);
+    attributes::release(&pool);
+}
+
+#test[exit=1]
+void rejects_two_live_symbols_with_the_same_anchor(void)
+{
+    types::MetaPool *pool = attributes::module_pool(&module_ir);
+    unsigned id = attributes::anchor(pool, types::META_GLOBAL, here);
+    module_ir.global_count = 2;
+    abi::strcpy(module_ir.globals[0].name, "left");
+    abi::strcpy(module_ir.globals[1].name, "right");
+    module_ir.globals[0].anchor = id;
+    module_ir.globals[1].anchor = id;
+    abi::ir_validate(&module_ir);
+}
+
+static void copy_anchor_without_notification(types::Module *m, const types::Target *target, void *state)
+{
+    (void)target;
+    (void)state;
+    types::Function *f = m->functions[0];
+    f->block[1].anchor = f->block[0].anchor;
+}
+
+#test
+void discards_a_reference_to_an_ambiguous_local_anchor(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = x.local {block: @f^entry}\n!2 = x.symbol {function: @f}\n"
+        "func @f() -> i32 {\nentry:\n  br tail\ntail:\n  ret 42\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    types::Function *f = module_ir.functions[0];
+    unsigned original = f->block[0].anchor;
+    assert(original && !f->block[1].anchor);
+    const types::IRPass pass = {"copy anchor", copy_anchor_without_notification, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(!f->block[0].anchor && !f->block[1].anchor);
+    assert(attributes::entity(module_ir.attributes, original) == types::META_NO_ENTITY);
+    assert(attributes::view_node(module_ir.attributes, 1)->discarded);
+    assert(!attributes::view_node(module_ir.attributes, 2)->discarded);
+    abi::ir_free_module(&module_ir);
+}
+
+static void retire_resultless_operation(types::Module *m, const types::Target *target, void *state)
+{
+    (void)target;
+    if (state) {
+        types::Operation *op = &m->functions[0]->op[0];
+        attributes::retire_anchor(m->attributes, op->anchor);
+        op->anchor = 0;
+    }
+}
+
+#test
+void keeps_a_resultless_anchor_until_explicit_retirement(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @f() -> i32 {\nentry:\n  ret 42\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    types::Operation *op = &module_ir.functions[0]->op[0];
+    types::MetaPool *pool = attributes::module_pool(&module_ir);
+    unsigned id = attributes::anchor(pool, types::META_OPERATION, here);
+    op->anchor = id;
+    unsigned kind = attributes::bytes(pool, "x.op", 4, here);
+    unsigned field = attributes::bytes(pool, "instruction", 11, here);
+    types::MetaField ref = {field, 0, {types::META_ANCHOR, 0, id, 0}};
+    unsigned fields = attributes::record(pool, &ref, 1, here);
+    unsigned node = attributes::node(pool, kind, fields, 0, 0, here);
+    types::IRPass pass = {"leave resultless operation", retire_resultless_operation, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(op->anchor == id && !attributes::view_node(pool, node)->discarded);
+    pass.name = "retire resultless operation";
+    pass.state = &module_ir;
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(!op->anchor && attributes::view_node(pool, node)->discarded);
+    abi::ir_free_module(&module_ir);
+}
+
+static void move_independent_operations(types::Module *m, const types::Target *target, void *state)
+{
+    (void)target;
+    (void)state;
+    types::Function *f = m->functions[0];
+    types::Operation first = f->op[0];
+    f->op[0] = f->op[1];
+    f->op[1] = first;
+    f->def[f->op[0].result].order = 0;
+    f->def[f->op[1].result].order = 1;
+}
+
+#test
+void retains_an_instruction_anchor_when_the_instruction_moves(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = x.instruction {ref: op(@f%first)}\n!2 = x.block {ref: @f^entry}\n"
+        "func @f(%input: i32) -> i32 {\nentry:\n"
+        "  %first = add.wrap.i32 %input, 1\n  %second = add.wrap.i32 %input, 2\n  ret %first\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    types::Function *f = module_ir.functions[0];
+    unsigned id = f->op[0].anchor;
+    assert(id && !f->op[1].anchor);
+    const types::IRPass pass = {"reorder independent operations", move_independent_operations, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(!f->op[0].anchor && f->op[1].anchor == id);
+    assert(!attributes::view_node(module_ir.attributes, 1)->discarded);
+    assert(attributes::view_node(module_ir.attributes, 2)->discarded);
+    abi::ir_free_module(&module_ir);
+}
+
+static void swap_result_bindings(types::Module *m, const types::Target *target, void *state)
+{
+    (void)target;
+    (void)state;
+    types::Function *f = m->functions[0];
+    unsigned first = f->op[0].result, second = f->op[1].result;
+    f->op[0].result = second;
+    f->op[1].result = first;
+    f->def[first].order = 1;
+    f->def[second].order = 0;
+}
+
+#test
+void discards_block_attributes_when_result_bindings_are_exchanged(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = x.block {ref: @f^entry}\nfunc @f(%input: i32) -> i32 {\nentry:\n"
+        "  %first = add.wrap.i32 %input, 1\n  %second = add.wrap.i32 %input, 2\n  ret %first\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    types::Function *f = module_ir.functions[0];
+    unsigned id = f->block[0].anchor;
+    unsigned first = f->op[0].result;
+    const types::IRPass pass = {"exchange result bindings", swap_result_bindings, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    assert(f->op[1].result == first && f->block[0].anchor == id);
+    assert(attributes::view_node(module_ir.attributes, 1)->discarded);
+    abi::ir_free_module(&module_ir);
+}
+
+static void rewrite_addend(types::Module *m, const types::Target *target, void *state)
+{
+    (void)target;
+    (void)state;
+    m->functions[0]->op[0].args[1].data.integer = 2;
+}
+
+#test
+void interns_a_new_node_after_discarding_an_equal_node(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = x.instruction {ref: op(@f%result)}\nfunc @f(%input: i32) -> i32 {\nentry:\n"
+        "  %result = add.wrap.i32 %input, 1\n  ret %result\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    types::MetaPool *pool = module_ir.attributes;
+    const types::IRPass pass = {"change addend", rewrite_addend, nullptr};
+    abi::ir_process(&module_ir, nullptr, &pass, 1);
+    const types::MetaNode *original = attributes::view_node(pool, 1);
+    assert(original->discarded);
+    unsigned kind = original->kind, fields = original->fields;
+    unsigned replacement = attributes::node(pool, kind, fields, 0, 0, here);
+    assert(replacement > 1 && !attributes::view_node(pool, replacement)->discarded);
+    for (unsigned i = 0; i < 40; ++i) {
+        types::MetaField field = {kind, 0, {types::META_UINT, 0, i, 0}};
+        unsigned other = attributes::record(pool, &field, 1, here);
+        attributes::node(pool, kind, other, 0, 0, here);
+    }
+    assert(attributes::node(pool, kind, fields, 0, 0, here) == replacement);
+    assert(attributes::view_node(pool, 1)->discarded);
+    abi::ir_validate(&module_ir);
+    abi::ir_free_module(&module_ir);
+}
+
+#test
+void interns_bytes_and_lists_across_growth(void)
+{
+    types::MetaPool pool = {0};
+    const unsigned char binary[3] = {0, 23, 0};
+    unsigned empty = attributes::bytes(&pool, nullptr, 0, here);
+    unsigned binary_id = attributes::bytes(&pool, binary, sizeof binary, here);
+    types::MetaValue sequence[2] = {{types::META_BYTES, 0, binary_id, 0}, {types::META_UINT, 0, 7, 0}};
+    unsigned list_id = attributes::list(&pool, sequence, 2, here);
+    for (unsigned i = 0; i < 130; ++i) {
+        unsigned key = attributes::bytes(&pool, &i, sizeof i, here);
+        assert(key == binary_id + i + 1);
+        types::MetaValue nested[2] = {{types::META_LIST, 0, list_id, 0}, {types::META_BYTES, 0, key, 0}};
+        assert(attributes::list(&pool, nested, 2, here) == list_id + i + 1);
+    }
+    assert(attributes::bytes(&pool, nullptr, 0, here) == empty);
+    assert(attributes::bytes(&pool, binary, sizeof binary, here) == binary_id);
+    assert(attributes::list(&pool, sequence, 2, here) == list_id);
+    unsigned count;
+    const unsigned char *stored = attributes::view_bytes(&pool, binary_id, &count);
+    assert(count == sizeof binary && !abi::memcmp(stored, binary, count));
+    const types::MetaValue *values = attributes::view_list(&pool, list_id, &count);
+    assert(count == 2 && values[0].a == binary_id && values[1].a == 7);
+    assert(!attributes::view_list(&pool, 0, &count) && count == 0);
+    attributes::release(&pool);
+    assert(attributes::bytes(&pool, binary, sizeof binary, here) == 1);
+    attributes::release(&pool);
+}
+
+#test
+void interns_a_borrowed_subrange_during_growth(void)
+{
+    types::MetaPool pool = {0};
+    const unsigned char data[8] = {33, 1, 2, 0, 4, 5, 6, 33};
+    unsigned whole = attributes::bytes(&pool, data, sizeof data, here);
+    unsigned count;
+    const unsigned char *borrowed = attributes::view_bytes(&pool, whole, &count);
+    assert(count == sizeof data);
+    unsigned part = attributes::bytes(&pool, borrowed + 1, count - 2, here);
+    const unsigned char *copied = attributes::view_bytes(&pool, part, &count);
+    assert(part != whole && count == 6 && !abi::memcmp(copied, data + 1, count));
+    attributes::release(&pool);
+}
+
+#test
+void distinguishes_node_identity_from_record_contents(void)
+{
+    types::MetaPool pool = {0};
+    unsigned kind = attributes::bytes(&pool, "x.node", 6, here);
+    unsigned left = attributes::bytes(&pool, "left", 4, here);
+    unsigned right = attributes::bytes(&pool, "right", 5, here);
+    types::MetaValue one = {types::META_UINT, 0, 1, 0};
+    types::MetaValue two = {types::META_UINT, 0, 2, 0};
+    types::MetaField first[2] = {{right, 0, two}, {left, 0, one}};
+    types::MetaField reversed[2] = {{left, 0, one}, {right, 0, two}};
+    unsigned fields = attributes::record(&pool, first, 2, here);
+    assert(attributes::record(&pool, reversed, 2, here) == fields);
+    unsigned count;
+    const types::MetaField *stored = attributes::view_record(&pool, fields, &count);
+    assert(count == 2 && stored[0].name == left && stored[1].name == right);
+    unsigned value = attributes::node(&pool, kind, fields, 0, 0, here);
+    unsigned parent = attributes::node(&pool, kind, fields, 1, 0, here);
+    unsigned child = attributes::node(&pool, kind, fields, 1, parent, here);
+    assert(child != parent && parent != value);
+    for (unsigned i = 2; i < 130; ++i) {
+        types::MetaField extra = {left, 0, {types::META_UINT, 0, i, 0}};
+        unsigned record = attributes::record(&pool, &extra, 1, here);
+        assert(attributes::node(&pool, kind, record, 0, 0, here) > child);
+    }
+    assert(attributes::node(&pool, kind, fields, 0, 0, here) == value);
+    unsigned empty = attributes::record(&pool, nullptr, 0, here);
+    attributes::replace_fields(&pool, child, empty, here);
+    assert(attributes::view_node(&pool, child)->parent == parent);
+    assert(attributes::view_node(&pool, child)->fields == empty);
+    assert(attributes::view_node(&pool, parent)->fields == fields);
+    assert(attributes::view_node(&pool, value)->fields == fields);
+    attributes::release(&pool);
+}
+
+static void check_registered_schema(types::MetaTag enabled)
+{
+    types::MetaPool pool = {0};
+    unsigned kind = attributes::bytes(&pool, "registered.example", sizeof "registered.example" - 1, here);
+    unsigned high = attributes::bytes(&pool, "enabled", 7, here);
+    unsigned low = attributes::bytes(&pool, "count", 5, here);
+    types::MetaField fields[2] = {{high, 0, {enabled, 0, 1, 0}}, {low, 0, {types::META_UINT, 0, 3, 0}}};
+    unsigned id = attributes::record(&pool, fields, 2, here);
+    attributes::check_schema(&pool, kind, id, schema, here, nullptr);
+    attributes::release(&pool);
+}
+
+#test
+void validates_registered_field_names_independent_of_interning_order(void)
+{
+    check_registered_schema(types::META_BOOL);
+}
+
+#test[exit=1]
+void rejects_a_registered_field_with_the_wrong_type(void)
+{
+    check_registered_schema(types::META_UINT);
+}
+
+#test[exit=1]
+void rejects_duplicate_field_names(void)
+{
+    types::MetaPool pool = {0};
+    unsigned name = attributes::bytes(&pool, "field", 5, here);
+    types::MetaField fields[2] = {{name, 0, {types::META_BOOL, 0, 0, 0}}, {name, 0, {types::META_BOOL, 0, 1, 0}}};
+    attributes::record(&pool, fields, 2, here);
+}
+
+#test[exit=1]
+void refuses_to_modify_a_shared_node(void)
+{
+    types::MetaPool pool = {0};
+    unsigned kind = attributes::bytes(&pool, "x.node", 6, here);
+    unsigned fields = attributes::record(&pool, nullptr, 0, here);
+    unsigned value = attributes::node(&pool, kind, fields, 0, 0, here);
+    attributes::replace_fields(&pool, value, fields, here);
+}

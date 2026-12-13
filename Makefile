@@ -12,7 +12,7 @@ HOST_RUNTIME += build/host_linux.c
 endif
 UNIT_VIEWS = build/unit.c build/lexer_unit.c build/encoding_unit.c build/data_unit.c
 CLI_VIEWS = build/main.c build/cli.c build/args.c
-HOST_VIEWS = $(CLI_VIEWS) build/version.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
+HOST_VIEWS = $(CLI_VIEWS) build/version.c $(HOST_RUNTIME) build/parse.c build/digest.c build/target.c build/ir.c build/ir_attributes.c build/optimize.c build/mutate.c build/code.c build/wasm.c build/elf.c build/macho.c build/coff.c build/pe.c build/object.c build/c.c build/ir_write.c build/build.c $(UNIT_VIEWS)
 SOURCES = $(filter-out $(UNIT_VIEWS),$(HOST_VIEWS))
 CORE_SOURCES = $(filter-out $(CLI_VIEWS),$(SOURCES))
 PYTHON ?= python3
