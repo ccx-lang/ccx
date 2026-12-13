@@ -503,6 +503,7 @@ static const types::MetaAttachmentKind attachment_kinds[] = {
     {"origin", (1U << types::META_FUNCTION) | (1U << types::META_GLOBAL) | (1U << types::META_BLOCK) |
                (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_NODE, types::META_ORIGIN, 0},
     {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, 1},
+    {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, 1},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
     {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
 };
@@ -648,6 +649,24 @@ static unsigned read_list(types::MetaPool *pool, types::Parser *p, const char *s
     unsigned id = list(pool, values.data, values.count, loc);
     abi::host_resize(values.data, 0);
     return id;
+}
+
+/* A wrapped i32 interval accepts values in either of its signed-negative
+   and unsigned-low parts. A full-width interval needs no runtime comparison. */
+extern "C" unsigned ir_check_range_mode(types::Type type, types::int64_t lower, types::int64_t upper)
+{
+    if (type == types::I64)
+        return (lower > -9223372036854775807LL - 1 ? types::CHECK_LOWER : 0) |
+               (upper < 9223372036854775807LL ? types::CHECK_UPPER : 0);
+    if (upper <= 2147483647L)
+        return (lower > -2147483648L ? types::CHECK_LOWER : 0) | (upper < 2147483647L ? types::CHECK_UPPER : 0);
+    if (lower >= 0) {
+        unsigned bounds = (lower > 0 ? types::CHECK_LOWER : 0) | (upper < 4294967295L ? types::CHECK_UPPER : 0);
+        return bounds ? bounds | types::CHECK_UNSIGNED : 0;
+    }
+    if (lower == -2147483648L || upper == 4294967295L)
+        return 0;
+    return types::CHECK_LOWER | types::CHECK_UPPER | types::CHECK_WRAP;
 }
 
 static types::MetaValue range_value(types::Parser *p, source::Location loc, types::int64_t first)
@@ -1198,6 +1217,26 @@ export void set(types::MetaPool *pool, unsigned id, unsigned kind, types::MetaVa
     invalidate_index(pool);
 }
 
+extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, unsigned id, const char *kind)
+{
+    if (entity(pool, id) == types::META_NO_ENTITY)
+        return nullptr;
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
+    for (unsigned at = anchors[id - 1].first; at; at = rows[at - 1].next)
+        if (name_matches(pool, rows[at - 1].kind, kind))
+            return &rows[at - 1].value;
+    return nullptr;
+}
+
+extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, types::MetaEntity kind,
+                                const char *spelling, types::MetaValue value, source::Location loc)
+{
+    if (!*owner)
+        *owner = anchor(pool, kind, loc);
+    set(pool, *owner, bytes(pool, spelling, (unsigned)abi::strlen(spelling), loc), value, loc);
+}
+
 extern "C" unsigned ir_meta_loop_id(const types::MetaPool *pool, unsigned id)
 {
     if (entity(pool, id) != types::META_BLOCK)
@@ -1403,21 +1442,31 @@ static void remove_attachment(types::MetaAnchor *owner, unsigned *link, const ty
     *link = row->next;
 }
 
-extern "C" void ir_meta_detach_loop(types::MetaPool *pool, unsigned id)
+static void clear_attachment(types::MetaPool *pool, unsigned id, const char *kind)
 {
-    if (entity(pool, id) != types::META_BLOCK)
+    if (entity(pool, id) == types::META_NO_ENTITY)
         return;
     types::MetaAnchor *anchors = pool->anchors.data;
     types::MetaAnchor *owner = &anchors[id - 1];
     types::MetaAttachment *rows = pool->attachments.data;
     for (unsigned *link = &owner->first; *link; link = &rows[*link - 1].next) {
         const types::MetaAttachment *row = &rows[*link - 1];
-        if (name_matches(pool, row->kind, "loop")) {
+        if (name_matches(pool, row->kind, kind)) {
             remove_attachment(owner, link, row);
             invalidate_index(pool);
             return;
         }
     }
+}
+
+extern "C" void ir_meta_detach_loop(types::MetaPool *pool, unsigned id)
+{
+    clear_attachment(pool, id, "loop");
+}
+
+extern "C" void ir_meta_clear_fact(types::MetaPool *pool, unsigned id, const char *kind)
+{
+    clear_attachment(pool, id, kind);
 }
 
 static int persistent_attachment(const types::MetaAttachmentKind *kind)
@@ -1577,7 +1626,11 @@ extern "C" unsigned ir_meta_merge(types::MetaPool *pool, unsigned keep, unsigned
             }
             row->value.a = merged_origin;
         }
-        if (kind->category == types::META_FACT) {
+        if (kind->category == types::META_FACT && row->value.tag != types::META_RANGE && row->value.a != other->a) {
+            remove_attachment(owner, link, row);
+            continue;
+        }
+        if (kind->category == types::META_FACT && row->value.tag == types::META_RANGE) {
             if ((types::int64_t)other->a < (types::int64_t)row->value.a)
                 row->value.a = other->a;
             if ((types::int64_t)other->b > (types::int64_t)row->value.b)
@@ -1696,6 +1749,8 @@ static void bind_locals(const types::MetaPool *pool, types::MetaTextBinding *sym
             }
             bind_symbol(pool, symbols, op->anchor, types::META_OPERATION, binding, op->loc, pass);
             validate_range_type(pool, op->anchor, *name ? f->def[op->result].type : types::VOID, op->loc, pass);
+            if (op->kind != types::CBR && ir_meta_fact(pool, op->anchor, "fact.guard"))
+                abi::fail(op->loc, "IR guard fact requires a conditional branch", f->name);
         }
     }
     for (unsigned i = 0; i < f->definitions; ++i) {

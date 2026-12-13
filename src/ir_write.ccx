@@ -290,6 +290,22 @@ impl Text {
         self->attachments(op->anchor);
         self->append("\n");
     }
+
+    void emit_check(const types::IRCheck *check)
+    {
+        self->append(check->kind == types::CHECK_RANGE ? "  check.range " :
+                     check->kind == types::CHECK_TRUE ? "  check.true " : "  check.false ");
+        self->append(abi::ir_type_name(check->type));
+        self->append(" ");
+        self->value(&check->value);
+        if (check->kind == types::CHECK_RANGE) {
+            self->append(", ");
+            self->decimal(check->lower);
+            self->append(", ");
+            self->decimal(check->upper);
+        }
+        self->append("\n");
+    }
 }
 
 static void append_attribute_text(void *writer, const char *text)
@@ -356,6 +372,7 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
     }
     for (i = 0; i < m->count; ++i) {
         const types::Function *f = m->functions[i];
+        unsigned next_check = 0;
         t.append(f->internal ? "\nlocal " : "\n");
         t.append(f->declared ? "extern @" : "func @");
         t.append(f->name);
@@ -379,8 +396,11 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
                 t.params(f->def + block->param_base, block->argc);
             t.attachments(block->anchor);
             t.append(":\n");
-            for (o = block->first; o < block->end; ++o)
+            for (o = block->first; o < block->end; ++o) {
+                while (next_check < f->check_count && f->checks[next_check].before == o)
+                    t.emit_check(&f->checks[next_check++]);
                 t.emit_operation(f, &f->op[o]);
+            }
         }
         t.append("}\n");
     }
@@ -736,6 +756,37 @@ impl HostIR {
         self->operand(&op->args[1], op->type);
     }
 
+    void check_bound(const types::IRCheck *check, unsigned upper)
+    {
+        types::Operation op = {0};
+        op.type = check->type;
+        op.args[upper] = check->value;
+        op.args[!upper].data.integer = upper ? check->upper : check->lower;
+        int uns = (check->mode & types::CHECK_UNSIGNED) || (upper && (check->mode & types::CHECK_WRAP));
+        abi::strcpy(op.name, uns ? "lt.u" : "lt.s");
+        self->comparison(&op);
+    }
+
+    void check(const types::IRCheck *check)
+    {
+        if (check->kind == types::CHECK_RANGE && !check->mode)
+            return;
+        self->line(check->value.loc);
+        self->text->append("    if (");
+        if (check->kind != types::CHECK_RANGE) {
+            self->operand(&check->value, check->type);
+            self->text->append(check->kind == types::CHECK_TRUE ? " == 0" : " != 0");
+        } else {
+            if (check->mode & types::CHECK_LOWER)
+                self->check_bound(check, 0);
+            if ((check->mode & (types::CHECK_LOWER | types::CHECK_UPPER)) == (types::CHECK_LOWER | types::CHECK_UPPER))
+                self->text->append(check->mode & types::CHECK_WRAP ? " && " : " || ");
+            if (check->mode & types::CHECK_UPPER)
+                self->check_bound(check, 1);
+        }
+        self->text->append(") __builtin_trap();\n");
+    }
+
     void cast(const types::Operation *op)
     {
         types::Type input = types::I32;
@@ -897,13 +948,25 @@ static void host_body(HostIR *writer, const types::Function *f, unsigned id)
         text->append("[");
         text->decimal(op->size);
         text->append("];\n");
+        if (f->check_count) {
+            /* A validated check may read a fixed frame address before its ALLOC. */
+            text->append("    ");
+            writer->index("v", op->result);
+            text->append(" = ");
+            writer->index("storage", op->result);
+            text->append(";\n");
+        }
     }
+    unsigned next_check = 0;
     for (unsigned b = 0; b < f->blocks; ++b) {
         const types::Block *block = &f->block[b];
         writer->index("block", b);
         text->append(": __attribute__((unused));\n");
-        for (unsigned i = block->first; i < block->end; ++i)
+        for (unsigned i = block->first; i < block->end; ++i) {
+            while (next_check < f->check_count && f->checks[next_check].before == i)
+                writer->check(&f->checks[next_check++]);
             writer->operation(&f->op[i]);
+        }
     }
     text->append("}\n\n");
 }

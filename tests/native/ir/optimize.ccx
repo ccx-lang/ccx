@@ -145,6 +145,75 @@ static unsigned count(const types::Function *f, types::Kind kind)
     return n;
 }
 
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void derives_checks_from_ir_and_audits_the_proof(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @bounded(%p: ptr) -> i32 {\n"
+        "start:\n  %value = load volatile i8u %p\n"
+        "  %outside = cmp lt.s i32 255, %value\n"
+        "  cbr i32 %outside, trap, safe\nsafe:\n  ret %value\ntrap:\n  unreachable\n}\n"
+        "func @guard(%i: i64) -> i32 {\n"
+        "start:\n  %inside = cmp lt.u i64 %i, 4\n  cbr i32 %inside, guarded, other\n"
+        "guarded:\n  %checked = cmp lt.u i64 %i, 8\n  cbr i32 %checked, safe, trap\n"
+        "safe:\n  ret 42\nother:\n  ret 43\ntrap:\n  unreachable\n}\n"
+        "func @required(%i: i64 !fact.range(0..3)) -> i32 {\n"
+        "start:\n  %inside = cmp lt.u i64 %i, 8\n  cbr i32 %inside, guarded, other\n"
+        "guarded:\n  %checked = cmp lt.u i64 %i, 4\n  cbr i32 %checked, safe, trap\n"
+        "safe:\n  ret 42\nother:\n  ret 43\ntrap:\n  unreachable\n}\n"
+        "func @input_claim(%i: i32 !fact.range(1..2)) -> i32 {\n"
+        "start:\n  cbr i32 %i, failure, success !fact.guard(false)\n"
+        "failure:\n  ret 1\nsuccess:\n  ret 42\n}\n"
+        "func @no_check(%p: ptr, %flag: i32) -> i32 {\n"
+        "start:\n  %addr = ptradd %p, 4\n  %value = load volatile i32 %addr\n"
+        "  cbr i32 %flag, first, end\nfirst:\n  ret %value\nend:\n  ret 42\n}\n";
+    load_target();
+    parse(text);
+    run_passes();
+    assert(!count(function("bounded"), types::UNREACHABLE) && count(function("bounded"), types::LOAD) == 1);
+    assert(!count(function("guard"), types::UNREACHABLE) && count(function("guard"), types::CBR) == 1);
+    assert(count(function("required"), types::UNREACHABLE) == 1 && count(function("required"), types::CBR) == 2);
+    assert(count(function("input_claim"), types::CBR) == 1 && !count(function("input_claim"), types::UNREACHABLE));
+
+    parse(text);
+    module.emit_facts = 1;
+    abi::ir_prepare(&module, &target, types::OPT_NONE);
+    types::Function *f = function("bounded");
+    const types::Operation *load = defining(f, "value");
+    const types::MetaValue *range = abi::ir_meta_fact(module.attributes, f->def[load->result].anchor, "fact.range");
+    assert(range && range->a == 0 && range->b == 255);
+    assert(count(f, types::UNREACHABLE) == 1);
+    f = function("no_check");
+    const types::Operation *addr = defining(f, "addr");
+    load = defining(f, "value");
+    assert(!abi::ir_meta_fact(module.attributes, f->def[addr->result].anchor, "fact.range"));
+    assert(!abi::ir_meta_fact(module.attributes, f->def[load->result].anchor, "fact.range"));
+    f = function("required");
+    range = abi::ir_meta_fact(module.attributes, f->def[0].anchor, "fact.range");
+    assert(range && range->a == 0 && range->b == 3);
+
+    parse(text);
+    module.emit_facts = 1;
+    run_passes();
+    f = function("bounded");
+    load = defining(f, "value");
+    range = abi::ir_meta_fact(module.attributes, f->def[load->result].anchor, "fact.range");
+    assert(range && range->a == 0 && range->b == 255 && !count(f, types::UNREACHABLE));
+
+    parse(text);
+    module.check_facts = 1;
+    run_passes();
+    assert(count(function("bounded"), types::UNREACHABLE) == 2 && count(function("bounded"), types::CBR) == 4);
+    assert(count(function("guard"), types::UNREACHABLE) == 2 && count(function("guard"), types::CBR) == 3);
+    f = function("input_claim");
+    assert(count(f, types::ALLOC) == 1 && count(f, types::LOAD) == 2 && count(f, types::STORE) == 2);
+    assert(count(f, types::UNREACHABLE) == 1 && count(f, types::CBR) == 4);
+    assert(!abi::ir_meta_fact(module.attributes, f->def[0].anchor, "fact.range"));
+    abi::ir_free_module(&module);
+}
+
 static void literal(const types::Value *v, types::int64_t expected)
 {
     assert(!v->name[0]);
@@ -483,6 +552,35 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
     assert(f->operations == 2 && f->op[0].kind == types::STORE && f->op[0].volatile_access);
     named(&f->op[0].args[0], "out");
     literal(&f->op[0].args[1], 19);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void preserves_check_positions_across_module_inlining(void)
+{
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "local func @checked(%x: i32) -> i32 {\nentry:\n"
+          "  check.true i32 %x\n  ret %x\n}\n"
+          "local func @plain(%x: i32) -> i32 {\nentry:\n"
+          "  %next = add.wrap.i32 %x, 5\n  ret %next\n}\n"
+          "func @normal_caller(%x: i32) -> i32 {\nentry:\n"
+          "  %checked_result = call i32 @checked(%x)\n"
+          "  %result = call i32 @plain(%checked_result)\n  ret %result\n}\n"
+          "func @checked_caller(%x: i32) -> i32 {\nentry:\n"
+          "  %result = call i32 @plain(%x)\n  check.true i32 %result\n  ret %result\n}\n");
+    types::ModuleOwnership owners = {0};
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *ordinary = function("normal_caller");
+    const types::Function *checked = function("checked_caller");
+    assert(count(ordinary, types::CALL) == 1 && !abi::strcmp(ordinary->op[0].name, "checked"));
+    assert(count(ordinary, types::BINARY) == 1);
+    assert(checked->operations == 2 && checked->op[0].kind == types::CALL);
+    assert(checked->check_count == 1 && checked->checks[0].before == 1 && checked->checks[0].value.data.definition == 2);
+    assert(function("checked")->check_count == 1 && function("checked")->checks[0].before == 0);
+    abi::ir_free_module(&module);
 }
 
 #test
