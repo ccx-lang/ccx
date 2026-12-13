@@ -520,6 +520,42 @@ extern "C" types::Operation *ir_append(types::Function *f, source::Location loc,
     return op;
 }
 
+extern "C" types::IRCheck *ir_append_check(types::Function *f)
+{
+    if (f->check_count == f->check_capacity) {
+        f->check_capacity = f->check_count ? 2 * f->check_count : 8;
+        f->checks = abi::host_resize(f->checks, f->check_capacity * sizeof *f->checks);
+    }
+    types::IRCheck *check = &f->checks[f->check_count++];
+    *check = (types::IRCheck){0};
+    return check;
+}
+
+static int parse_check(types::Parser *p, types::Function *f)
+{
+    types::CheckKind kind;
+    if (abi::take(p, "check.range"))
+        kind = types::CHECK_RANGE;
+    else if (abi::take(p, "check.true"))
+        kind = types::CHECK_TRUE;
+    else if (abi::take(p, "check.false"))
+        kind = types::CHECK_FALSE;
+    else
+        return 0;
+    types::IRCheck *check = ir_append_check(f);
+    check->kind = kind;
+    check->before = f->operations;
+    check->type = type(p);
+    value(p, &check->value);
+    if (kind == types::CHECK_RANGE) {
+        abi::expect(p, ",");
+        check->lower = abi::number(p);
+        abi::expect(p, ",");
+        check->upper = abi::number(p);
+    }
+    return 1;
+}
+
 static void memory_alignment(types::Parser *p, types::Operation *op)
 {
     if (!abi::take(p, ","))
@@ -846,6 +882,7 @@ static void function(types::Parser *p, types::Module *m, DefinitionNames *names,
         abi::expect(p, ":");
         b->first = f->operations;
         do {
+            while (parse_check(p, f)) {}
             last = operation(p, m, f, names, (int)index);
         } while (last != types::RET && last != types::BR && last != types::CBR && last != types::UNREACHABLE);
         b->end = f->operations;
@@ -857,6 +894,7 @@ extern "C" void ir_free_function(types::Function *f)
     abi::host_resize(f->def, 0);
     abi::host_resize(f->block, 0);
     abi::host_resize(f->op, 0);
+    abi::host_resize(f->checks, 0);
     ir_rewind_operands(&f->operand_pool, (types::OperandPool){0});
     abi::memset(f, 0, sizeof *f);
 }
@@ -1301,17 +1339,35 @@ static void check_managed_call(const types::Function *callee, const types::Opera
             invalid_ir(pass, op->loc, "invalid managed runtime signature", call->symbol);
 }
 
+static void validate_check(types::Function *f, types::IRCheck *check, DefinitionNames *names,
+                           ValidationDominance *dom, unsigned block, const char *pass)
+{
+    if (check->type == types::VOID)
+        invalid_ir(pass, check->value.loc, "IR check requires a value", nullptr);
+    if (check->kind == types::CHECK_RANGE) {
+        if (check->lower > check->upper || (check->type != types::I32 && check->type != types::I64) ||
+            (check->type == types::I32 && (check->lower < -2147483648L || check->upper > 4294967295L)))
+            invalid_ir(pass, check->value.loc, "IR check range does not fit its integer type", nullptr);
+        check->mode = abi::ir_check_range_mode(check->type, check->lower, check->upper);
+    }
+    check_value(f, names, dom, block, check->before, &check->value, check->type, pass);
+}
+
 static void validate(const types::IRSymbolIndex *symbols, types::Function *f, DefinitionNames *names, const char *pass)
 {
     const types::Module *m = symbols->module;
     ValidationDominance dom;
-    unsigned b, i, e, a;
+    unsigned b, i, e, a, next_check = 0;
     validate_blocks(f, pass);
+    if (f->check_count > f->check_capacity)
+        invalid_ir(pass, f->loc, "invalid IR check table", f->name);
     names->capacity = 0;
     resolve_edges(f, pass);
     dom.ready = 0;
     for (b = 0; b < f->blocks; ++b) {
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
+            while (next_check < f->check_count && f->checks[next_check].before == i)
+                validate_check(f, &f->checks[next_check++], names, &dom, b, pass);
             types::Operation *op = &f->op[i];
             if (op->kind == types::BINARY || op->kind == types::COMPARE) {
                 check_value(f, names, &dom, b, i, &op->args[0], op->type, pass);
@@ -1399,6 +1455,8 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
             }
         }
     }
+    if (next_check != f->check_count)
+        invalid_ir(pass, f->loc, "invalid IR check position", f->name);
 }
 
 static void parse_global(types::Module *m, types::Parser *p, int declared, int internal)

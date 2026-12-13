@@ -175,6 +175,60 @@ static unsigned comparison(const types::Operation *op)
     return 0;
 }
 
+static void check_bound(WasmBytes *body, const WasmLocals *locals, const types::IRCheck *check, unsigned upper)
+{
+    types::int64_t bound = upper ? check->upper : check->lower;
+    if (check->type == types::I32)
+        bound = (int)bound;
+    if (upper)
+        body->constant(check->type, bound);
+    value(body, locals, check->type, &check->value);
+    if (!upper)
+        body->constant(check->type, bound);
+    unsigned base = check->type == types::I64 ? I64_EQ : I32_EQ;
+    unsigned uns = (check->mode & types::CHECK_UNSIGNED) || (upper && (check->mode & types::CHECK_WRAP));
+    body->byte(base + 2 + uns);
+}
+
+static void trap_if(WasmBytes *body)
+{
+    body->block(WASM_IF);
+    body->byte(WASM_UNREACHABLE);
+    body->byte(WASM_END);
+}
+
+static void emit_check(WasmBytes *body, const WasmLocals *locals, const types::IRCheck *check)
+{
+    if (check->kind != types::CHECK_RANGE) {
+        value(body, locals, check->type, &check->value);
+        if (check->type == types::I64) {
+            body->byte(I64_EQZ);
+            if (check->kind == types::CHECK_FALSE)
+                body->byte(I32_EQZ);
+        } else if (check->kind == types::CHECK_TRUE) {
+            body->byte(I32_EQZ);
+        }
+        trap_if(body);
+        return;
+    }
+    if (check->mode & types::CHECK_WRAP) {
+        check_bound(body, locals, check, 0);
+        body->block(WASM_IF);
+        check_bound(body, locals, check, 1);
+        trap_if(body);
+        body->byte(WASM_END);
+        return;
+    }
+    if (check->mode & types::CHECK_LOWER) {
+        check_bound(body, locals, check, 0);
+        trap_if(body);
+    }
+    if (check->mode & types::CHECK_UPPER) {
+        check_bound(body, locals, check, 1);
+        trap_if(body);
+    }
+}
+
 static void narrow(WasmBytes *body, unsigned width, int sign)
 {
     if (sign) {
@@ -434,6 +488,8 @@ static void find_stack_values(WasmLocals *locals)
 {
     const types::Function *f = locals->function;
     abi::memset(locals->index, 0, f->definitions * sizeof locals->index[0]);
+    if (f->check_count)
+        return;
     for (unsigned b = 0; b < f->blocks; ++b) {
         const types::Block *block = &f->block[b];
         for (unsigned i = block->first; i < block->end; ++i) {
@@ -486,7 +542,7 @@ static void declare_locals(WasmBytes *body, WasmLocals *locals, unsigned control
 
 static void function_body(WasmBytes *body, const WasmModule *wasm, const types::Function *f)
 {
-    unsigned i, b, slots[types::MAX_IR_OPS];
+    unsigned i, b, next_check = 0, slots[types::MAX_IR_OPS];
     types::Kind first_end = f->op[f->block[0].end - 1].kind;
     int dispatch = f->blocks > 1 || first_end == types::BR || first_end == types::CBR;
     WasmLocals locals;
@@ -523,8 +579,11 @@ static void function_body(WasmBytes *body, const WasmModule *wasm, const types::
     for (b = 0; b < f->blocks; ++b) {
         if (dispatch)
             body->byte(WASM_END);
-        for (i = f->block[b].first; i < f->block[b].end; ++i)
+        for (i = f->block[b].first; i < f->block[b].end; ++i) {
+            while (next_check < f->check_count && f->checks[next_check].before == i)
+                emit_check(body, &locals, &f->checks[next_check++]);
             operation(body, wasm, &locals, &f->op[i], f->blocks - 1 - b);
+        }
     }
     if (dispatch) {
         body->byte(WASM_END);

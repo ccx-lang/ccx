@@ -217,6 +217,503 @@ void preserves_unsigned_range_boundaries(void)
 }
 
 #test
+#mutate[abi::ir_check_range_mode, arithmetic, comparison, bitwise, return, unary]
+#mutate[narrow_load_range, comparison, return, unary]
+void classifies_fact_interval_endpoints_and_load_widths(void)
+{
+    static const struct {
+        types::Type type;
+        types::int64_t lower, upper;
+        unsigned mode;
+    } intervals[] = {
+        {types::I64, -9223372036854775807LL - 1, 9223372036854775807LL, 0},
+        {types::I64, -9223372036854775807LL, 9223372036854775807LL, FACT_LOWER},
+        {types::I64, -9223372036854775807LL - 1, 9223372036854775806LL, FACT_UPPER},
+        {types::I64, -1, 0, FACT_LOWER | FACT_UPPER},
+        {types::I32, -2147483648L, 2147483647L, 0},
+        {types::I32, -2147483647L, 2147483647L, FACT_LOWER},
+        {types::I32, -2147483648L, 2147483646L, FACT_UPPER},
+        {types::I32, -1, 0, FACT_LOWER | FACT_UPPER},
+        {types::I32, 0, 4294967295L, 0},
+        {types::I32, 1, 4294967295L, FACT_LOWER | FACT_UNSIGNED},
+        {types::I32, 0, 4294967294L, FACT_UPPER | FACT_UNSIGNED},
+        {types::I32, 1, 2147483648L, FACT_LOWER | FACT_UPPER | FACT_UNSIGNED},
+        {types::I32, -2147483648L, 2147483648L, 0},
+        {types::I32, -1, 4294967295L, 0},
+        {types::I32, -1, 2147483648L, FACT_LOWER | FACT_UPPER | FACT_BOTH},
+    };
+    for (unsigned i = 0; i < sizeof intervals / sizeof intervals[0]; ++i) {
+        assert(abi::ir_check_range_mode(intervals[i].type, intervals[i].lower, intervals[i].upper) == intervals[i].mode);
+    }
+    static const struct {
+        const char *name;
+        types::int64_t lower, upper;
+    } loads[] = {
+        {"i8s", -128, 127}, {"i8u", 0, 255}, {"i16s", -32768, 32767}, {"i16u", 0, 65535}
+    };
+    types::Operation op = {0};
+    IntegerRange range;
+    op.kind = types::LOAD;
+    assert(!narrow_load_range(&op, &range));
+    for (unsigned i = 0; i < sizeof loads / sizeof loads[0]; ++i) {
+        abi::strcpy(op.name, loads[i].name);
+        assert(narrow_load_range(&op, &range));
+        assert(range.lower == loads[i].lower && range.upper == loads[i].upper);
+    }
+    abi::strcpy(op.name, "unknown");
+    assert(!narrow_load_range(&op, &range));
+    abi::strcpy(op.name, "i8u");
+    op.kind = types::STORE;
+    assert(!narrow_load_range(&op, &range));
+}
+
+#test
+#mutate[record_fact_check, arithmetic, comparison, bitwise, unary]
+#mutate[plan_range_check, arithmetic, comparison, bitwise, unary]
+#mutate[plan_fact_checks, arithmetic, comparison, bitwise, unary]
+#mutate[audit_function_facts, arithmetic, comparison, bitwise, return, unary]
+#mutate[write_fact_check, arithmetic, comparison, bitwise, return, unary]
+#mutate[compare_fact_bound, arithmetic, comparison, bitwise, return, unary]
+void inserts_audits_at_parameters_results_and_branches(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @sample(%n: i64 !fact.range(-2..4), %ccx.fact.value.2: ptr) -> i32 {\n"
+        "ccx.fact.block.0:\n  br next(%n)\n"
+        "next(%x: i64 !fact.range(-9223372036854775808..7)):\n"
+        "  %r !fact.range(-8..2147483650) = load i32 %ccx.fact.value.2 !fact.range(1..4294967295)\n"
+        "  %wide !fact.range(3..9223372036854775807) = load i64 %ccx.fact.value.2\n"
+        "  %ok = cmp eq i64 %x, %wide\n"
+        "  cbr i64 %wide, pass, fail !fact.guard(false)\n"
+        "pass:\n  ret 1\nfail:\n  ret %r\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "claims.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    FactAudit plan = {0};
+    plan_fact_checks(&plan, f, inline_module.attributes);
+    assert(plan.count == 6 && plan.blocks == 8 && plan.values == 7);
+    assert(plan.checks[0].before == f->block[0].first && plan.checks[0].definition == &f->def[0]);
+    assert(plan.checks[1].before == f->block[1].first && plan.checks[1].definition == &f->def[2]);
+    assert(plan.checks[2].before == 2 && plan.checks[3].before == 2);
+    assert(plan.checks[2].owner == f->def[3].anchor && plan.checks[3].owner == f->op[1].anchor);
+    assert(plan.checks[4].before == 3 && plan.checks[4].mode == FACT_LOWER);
+    assert(plan.checks[5].before == 4 && plan.checks[5].branch == &f->op[4]);
+    unsigned old_ops = f->operations, old_values = f->definitions, old_blocks = f->blocks;
+    assert(audit_function_facts(&inline_module, f, &plan, 1));
+    abi::ir_validate(&inline_module);
+    assert(f->blocks == old_blocks + 9 && f->operations == old_ops + 29 && f->definitions == old_values + 14);
+    assert(f->op[0].kind == types::ALLOC && f->op[0].size == 8 && f->op[0].alignment == 8);
+    assert(f->op[1].kind == types::STORE && f->op[1].type == types::I64 && f->op[1].volatile_access);
+    assert(!abi::strcmp(f->op[1].args[1].name, "n"));
+    assert(f->op[2].kind == types::LOAD && f->op[2].type == types::I64 && f->op[2].volatile_access);
+    assert(f->op[3].kind == types::COMPARE && f->op[3].args[1].data.integer == -2);
+    assert(f->op[5].kind == types::COMPARE && !abi::strcmp(f->op[5].name, "lt.s") && f->op[5].args[0].data.integer == 4);
+    const char *trap = f->block[f->blocks - 1].name;
+    assert(!abi::strcmp(f->op[4].payload.edges[0].label, trap));
+    assert(f->op[f->operations - 1].kind == types::UNREACHABLE);
+    unsigned mixed = (unsigned)f->def[abi::ir_value(f, "r")].order + 1;
+    assert(!abi::strcmp(f->op[mixed + 2].name, "lt.s") && f->op[mixed + 2].args[1].data.integer == -8);
+    assert(!abi::strcmp(f->op[mixed + 4].name, "lt.u") && f->op[mixed + 4].args[0].data.integer == -2147483646);
+    assert(f->block[abi::ir_edge_block(f, &f->op[mixed + 3].payload.edges[0])].first == mixed + 4);
+    assert(f->block[abi::ir_edge_block(f, &f->op[mixed + 3].payload.edges[1])].first == mixed + 6);
+    assert(!abi::strcmp(f->op[mixed + 5].payload.edges[0].label, trap));
+    unsigned guard = (unsigned)f->def[abi::ir_value(f, "ok")].order + 3;
+    assert(f->op[guard].kind == types::CBR && f->op[guard].type == types::I64);
+    assert(!abi::strcmp(f->op[guard].payload.edges[0].label, trap));
+    assert(f->block[abi::ir_edge_block(f, &f->op[guard].payload.edges[1])].first == guard + 1);
+    for (unsigned i = 0; i < plan.count; ++i)
+        assert(!abi::ir_meta_fact(inline_module.attributes, plan.checks[i].owner,
+                                plan.checks[i].mode == FACT_GUARD ? "fact.guard" : "fact.range"));
+    abi::host_resize(plan.checks, 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[stronger_bound, arithmetic, comparison, bitwise, return, unary]
+void requires_a_unique_edge_carrying_a_bound_to_the_check(void)
+{
+    RuntimeGuard guards[4] = {0};
+    Reachability r = {0};
+    types::IRGraph graph = {0};
+    types::IRDominance dom = {0};
+    types::Operation need = {0}, prove = {0};
+    r.count = 4;
+    r.sequence[1] = 1;
+    r.sequence[2] = 2;
+    r.sequence[3] = 3;
+    graph.target[0] = 2;
+    graph.target[1] = 4;
+    graph.incoming[1] = 1;
+    dom.first[1] = 2;
+    dom.first[2] = 3;
+    dom.end[1] = 4;
+    need.type = prove.type = types::I32;
+    abi::strcpy(need.args[0].name, "input");
+    abi::strcpy(prove.args[0].name, "input");
+    guards[0].predicate = &prove;
+    static const struct {
+        const char *relation;
+        types::Type type;
+        types::int64_t need, prove;
+        unsigned outcome, inverted, known;
+    } bounds[] = {
+        {"lt.s", types::I32, 7, 7, 1, 0, 1},
+        {"lt.s", types::I32, 7, 7, 0, 1, 1},
+        {"lt.s", types::I32, 3, -4, 1, 0, 1},
+        {"lt.s", types::I32, -3, 4, 1, 0, 0},
+        {"lt.s", types::I64, -3, 4, 0, 1, 1},
+        {"lt.s", types::I64, 3, -4, 0, 1, 0},
+        {"lt.s", types::I32, 7, 7, 0, 0, 0},
+        {"lt.u", types::I32, -3, 4, 1, 0, 1},
+        {"lt.u", types::I32, 3, -4, 1, 0, 0},
+        {"lt.u", types::I64, 7, 7, 0, 1, 1},
+        {"lt.u", types::I64, 7, 7, 1, 0, 1},
+        {"lt.u", types::I64, -3, 4, 0, 1, 0},
+        {"lt.u", types::I64, 3, -4, 0, 1, 1},
+        {"eq", types::I64, 3, 3, 1, 0, 0},
+    };
+    for (unsigned i = 0; i < sizeof bounds / sizeof bounds[0]; ++i) {
+        abi::strcpy(need.name, bounds[i].relation);
+        abi::strcpy(prove.name, bounds[i].relation);
+        need.type = prove.type = bounds[i].type;
+        need.args[1].data.integer = bounds[i].need;
+        prove.args[1].data.integer = bounds[i].prove;
+        guards[0].inverted = (unsigned char)bounds[i].inverted;
+        assert(stronger_bound(guards, &graph, &dom, &r, 2, &need, bounds[i].outcome) == (int)bounds[i].known);
+    }
+    abi::strcpy(need.name, "lt.u");
+    abi::strcpy(prove.name, "lt.u");
+    assert(stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    graph.next[0] = 2;
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    graph.next[0] = 0;
+    graph.target[1] = 2;
+    graph.incoming[1] = 2;
+    graph.next[1] = 1;
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    graph.next[1] = 0;
+    graph.incoming[1] = 1;
+    graph.target[1] = 4;
+    graph.target[0] = 1;
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    graph.target[0] = 2;
+    dom.end[1] = 3;
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    dom.end[1] = 4;
+    abi::strcpy(prove.args[1].name, "limit");
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    prove.args[1].name[0] = 0;
+    abi::strcpy(need.args[1].name, "limit");
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    need.args[1].name[0] = 0;
+    abi::strcpy(prove.args[0].name, "other");
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    abi::strcpy(prove.args[0].name, "input");
+    abi::strcpy(prove.name, "lt.s");
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    abi::strcpy(prove.name, "lt.u");
+    prove.type = types::I32;
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    prove.type = need.type;
+    need.args[0].name[0] = 0;
+    assert(!stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+    abi::strcpy(need.args[0].name, "input");
+    graph.target[0] = 4;
+    graph.target[1] = 2;
+    graph.incoming[1] = 2;
+    guards[0].inverted = 1;
+    assert(stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+
+    guards[0] = (RuntimeGuard){0};
+    guards[3].predicate = &prove;
+    r.sequence[1] = 3;
+    r.sequence[2] = 1;
+    r.sequence[3] = 2;
+    graph.target[0] = graph.target[1] = 4;
+    graph.target[6] = 2;
+    graph.incoming[1] = 7;
+    assert(stronger_bound(guards, &graph, &dom, &r, 2, &need, 1));
+}
+
+#test
+#mutate[runtime_check_edges, arithmetic, comparison, return, unary]
+void distinguishes_a_single_bare_trap_edge(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @check(%flag: i32) -> i32 {\n"
+        "entry:\n  cbr i32 %flag, left, right\n"
+        "left:\n  cbr i32 %flag, no, trap\n"
+        "right:\n  cbr i32 %flag, trap, yes\n"
+        "no:\n  ret 0\nyes:\n  ret 1\ntrap:\n  unreachable\n"
+        "both:\n  cbr i32 %flag, trap, second\nsecond:\n  unreachable\n"
+        "constant:\n  cbr i32 0, no, trap\nforward:\n  br no\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "check-edges.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    const types::Function *f = inline_module.functions[0];
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 0);
+    assert(runtime_check_edges(f, &graph, 0) == 0);
+    assert(runtime_check_edges(f, &graph, 1) == 1);
+    assert(runtime_check_edges(f, &graph, 2) == 2);
+    assert(runtime_check_edges(f, &graph, 6) == 0);
+    assert(runtime_check_edges(f, &graph, 8) == 0);
+    assert(runtime_check_edges(f, &graph, 9) == 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[collect_value_ranges, arithmetic, comparison, bitwise, return, unary]
+void takes_ranges_from_verified_value_definitions(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @values(%p: ptr, %unknown: i32 !fact.range(0..1)) -> i64 {\nentry:\n"
+        "  %address = ptradd %p, 8\n"
+        "  %literal = add.wrap.i32 -5, 3\n"
+        "  %narrow = load volatile i8s %p\n"
+        "  %ordinary = load i32 %address\n"
+        "  %masked = and.i32 %literal, 7\n"
+        "  br next\nnext:\n"
+        "  %extended = sext i64 %narrow\n"
+        "  ret %extended\n}\n"
+        "func @empty() -> void {\nentry:\n  ret\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "proof-values.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    const types::Function *f = inline_module.functions[0];
+    Reachability r;
+    ValuePropagation proof = {0};
+    reachable(&r, f);
+    collect_value_ranges(&proof, f, &r);
+    assert(proof.function == f && value_definition(&proof, "unknown") == 2);
+    assert(!proof.facts[1].known && !proof.facts[2].known && !proof.facts[5].known);
+    assert(proof.facts[3].known && proof.facts[3].range.lower == -2 && proof.facts[3].range.upper == -2);
+    assert(proof.facts[4].known && proof.facts[4].range.lower == -128 && proof.facts[4].range.upper == 127);
+    assert(proof.facts[6].known && proof.facts[6].range.lower == 0 && proof.facts[6].range.upper == 7);
+    assert(proof.facts[7].known && proof.facts[7].range.lower == -128 && proof.facts[7].range.upper == 127);
+    abi::host_resize(proof.facts, 0);
+
+    f = inline_module.functions[1];
+    proof = (ValuePropagation){0};
+    reachable(&r, f);
+    collect_value_ranges(&proof, f, &r);
+    assert(proof.function == f && !value_definition(&proof, "unknown"));
+    abi::host_resize(proof.facts, 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[prove_runtime_checks, arithmetic, comparison, bitwise, return, unary]
+void publishes_the_actual_proof_for_wrapped_and_inverted_guards(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @wrapped(%p: ptr) -> i32 {\n"
+        "entry:\n  %n = load volatile i8u %p\n"
+        "  %bound = add.wrap.i32 254, 1\n"
+        "  %outside = cmp lt.s i32 %bound, %n\n"
+        "  %within = cmp eq i32 %outside, 0\n"
+        "  cbr i32 %within, success, trap\nsuccess:\n  ret %n\ntrap:\n  unreachable\n}\n"
+        "func @always_traps(%p: ptr) -> i32 {\n"
+        "entry:\n  %n = load volatile i8u %p\n"
+        "  %inside = cmp lt.u i32 %n, 256\n"
+        "  cbr i32 %inside, trap, success\nsuccess:\n  ret %n\ntrap:\n  unreachable\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "wrapped-proof.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    Reachability r;
+    reachable(&r, f);
+    inline_module.check_facts = 1;
+    assert(!prove_runtime_checks(&inline_module, f, &r));
+    const types::MetaValue *fact = abi::ir_meta_fact(inline_module.attributes, f->op[4].anchor, "fact.guard");
+    assert(fact && fact->a == 1);
+    fact = abi::ir_meta_fact(inline_module.attributes, f->def[1].anchor, "fact.range");
+    assert(fact && fact->a == 0 && fact->b == 255);
+    fact = abi::ir_meta_fact(inline_module.attributes, f->def[2].anchor, "fact.range");
+    assert(fact && fact->a == 255 && fact->b == 255);
+    inline_module.check_facts = 0;
+    assert(prove_runtime_checks(&inline_module, f, &r) && f->op[4].kind == types::BR);
+    assert(!abi::strcmp(f->op[4].payload.edges[0].label, "success"));
+    f = inline_module.functions[1];
+    reachable(&r, f);
+    assert(!prove_runtime_checks(&inline_module, f, &r) && f->op[2].kind == types::CBR);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[plan_fact_checks, arithmetic, comparison, bitwise, unary]
+void plans_checks_for_every_function_and_block_parameter(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @params(%a: i32 !fact.range(0..2), %b: i64 !fact.range(1..4)) -> i32 {\n"
+        "entry:\n  br check(%a, %b)\n"
+        "check(%x: i32 !fact.range(2..8), %y: i64 !fact.range(3..10)):\n  ret %x\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "parameter-facts.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    FactAudit plan = {0};
+    plan_fact_checks(&plan, f, inline_module.attributes);
+    assert(plan.count == 4 && plan.blocks == 8 && plan.values == 8);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(plan.checks[i].before == f->block[i / 2].first && plan.checks[i].definition == &f->def[i]);
+    abi::host_resize(plan.checks, 0);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[audit_facts, comparison, return, unary]
+void audits_only_functions_in_the_current_module_view(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @included(%a: i32 !fact.range(0..2)) -> i32 {\nentry:\n  ret %a\n}\n"
+        "func @excluded(%b: i32 !fact.range(1..4)) -> i32 {\nentry:\n  ret %b\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "audit-view.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *included = inline_module.functions[0], *excluded = inline_module.functions[1];
+    inline_module.count = 1;
+    audit_facts(&inline_module, nullptr, nullptr);
+    inline_module.count = 2;
+    abi::ir_validate(&inline_module);
+    assert(included->blocks == 4 && excluded->blocks == 1);
+    assert(!abi::ir_meta_fact(inline_module.attributes, included->def[0].anchor, "fact.range"));
+    assert(abi::ir_meta_fact(inline_module.attributes, excluded->def[0].anchor, "fact.range"));
+    abi::ir_free_module(&inline_module);
+}
+
+static char *append_capacity_ir(char *out, const char *text)
+{
+    abi::strcpy(out, text);
+    return out + abi::strlen(text);
+}
+
+#test
+#mutate[audit_function_facts, arithmetic, comparison, bitwise, return, unary]
+#mutate[collect_value_ranges, arithmetic, comparison, bitwise, return, unary]
+#mutate[retain_audit_checks, arithmetic, comparison, bitwise, return, unary]
+void accounts_for_every_slot_at_the_fact_audit_capacity_boundary(void)
+{
+    unsigned blocks = types::MAX_BLOCKS - 2;
+    unsigned loads = types::MAX_IR_OPS - 5 - blocks;
+    char *text = abi::host_resize(nullptr, loads * 64 + blocks * 64 + 1024);
+    char *out = append_capacity_ir(text, "ir 1\ntarget riscv64-linux-lp64\n"
+                                  "func @limit(%p: ptr, %condition: i32, %a: i32, %b: i32) -> i32 {\nentry:\n");
+    char name[types::NAME_SIZE];
+    for (unsigned i = 0; i < loads; ++i) {
+        numbered_name(name, "%load.", i);
+        out = append_capacity_ir(out, "  ");
+        out = append_capacity_ir(out, name);
+        out = append_capacity_ir(out, " = load volatile i8u %p\n");
+    }
+    out = append_capacity_ir(out, "  cbr i32 %condition, b.1(%a), b.1(%b) !fact.guard(true)\n");
+    for (unsigned i = 1; i < blocks; ++i) {
+        numbered_name(name, "b.", i);
+        out = append_capacity_ir(out, name);
+        out = append_capacity_ir(out, "(");
+        numbered_name(name, "%arg.", i);
+        out = append_capacity_ir(out, name);
+        out = append_capacity_ir(out, ": i32):\n");
+        if (i + 1 == blocks) {
+            out = append_capacity_ir(out, "  ret ");
+            out = append_capacity_ir(out, name);
+            out = append_capacity_ir(out, "\n}\n");
+        } else {
+            out = append_capacity_ir(out, "  br ");
+            numbered_name(name, "b.", i + 1);
+            out = append_capacity_ir(out, name);
+            out = append_capacity_ir(out, "(");
+            numbered_name(name, "%arg.", i);
+            out = append_capacity_ir(out, name);
+            out = append_capacity_ir(out, ")\n");
+        }
+    }
+    types::Parser parser;
+    abi::parser_init(&parser, "audit-capacity.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    assert(f->operations == types::MAX_IR_OPS - 5);
+    assert(f->definitions == types::MAX_VALUES - 2);
+
+    Reachability r;
+    ValuePropagation proof = {0};
+    reachable(&r, f);
+    collect_value_ranges(&proof, f, &r);
+    for (unsigned i = 4; i < 4 + loads; ++i)
+        assert(proof.facts[i].known && proof.facts[i].range.lower == 0 && proof.facts[i].range.upper == 255);
+    abi::host_resize(proof.facts, 0);
+
+    FactAudit plan = {0};
+    plan_fact_checks(&plan, f, inline_module.attributes);
+    assert(plan.count == 1 && audit_function_facts(&inline_module, f, &plan, 1));
+    assert(f->blocks == types::MAX_BLOCKS && f->block_capacity == types::MAX_BLOCKS);
+    assert(f->operations == types::MAX_IR_OPS && f->op_capacity == types::MAX_IR_OPS);
+    assert(f->definitions == types::MAX_VALUES && f->def_capacity == types::MAX_VALUES);
+    abi::ir_validate(&inline_module);
+    reachable(&r, f);
+    assert(r.count == types::MAX_BLOCKS && !prove_runtime_checks(&inline_module, f, &r));
+    abi::host_resize(plan.checks, 0);
+
+    plan = (FactAudit){0};
+    abi::ir_meta_set_fact(inline_module.attributes, &f->def[1].anchor, types::META_DEFINITION, "fact.range",
+                         (types::MetaValue){types::META_RANGE, 0, 0, 1}, f->loc);
+    plan_fact_checks(&plan, f, inline_module.attributes);
+    assert(plan.count == 1 && !audit_function_facts(&inline_module, f, &plan, 1));
+    assert(f->blocks == types::MAX_BLOCKS && f->operations == types::MAX_IR_OPS && f->definitions == types::MAX_VALUES);
+    retain_audit_checks(&inline_module, f, &plan);
+    abi::ir_validate(&inline_module);
+    assert(f->check_count == 1 && f->checks[0].before == 0 && f->checks[0].value.data.definition == 2);
+    assert(f->checks[0].kind == types::CHECK_RANGE && f->checks[0].type == types::I32);
+    assert(f->checks[0].lower == 0 && f->checks[0].upper == 1);
+    assert(!abi::ir_meta_fact(inline_module.attributes, f->def[1].anchor, "fact.range"));
+    abi::host_resize(plan.checks, 0);
+    abi::ir_free_module(&inline_module);
+    abi::host_resize(text, 0);
+}
+
+#test
+#mutate[retain_audit_checks, arithmetic, comparison, bitwise, return, unary]
+void merges_new_audits_without_moving_existing_semantic_checks(void)
+{
+    static const char text[] =
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @mixed(%arg: i32 !fact.range(1..4), %p: ptr) -> i32 {\nentry:\n"
+        "  check.true ptr %p\n"
+        "  %value = load i32 %p\n"
+        "  cbr i32 %value, yes, no !fact.guard(false)\n"
+        "yes:\n  check.false i32 %arg\n  ret 1\nno:\n  ret 0\n}\n";
+    types::Parser parser;
+    abi::parser_init(&parser, "audit-order.ir", text);
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    audit_facts(&inline_module, nullptr, nullptr);
+    abi::ir_validate(&inline_module);
+    assert(f->blocks == 3 && f->operations == 4 && f->check_count == 4);
+    const types::IRCheck *c = f->checks;
+    assert(c[0].kind == types::CHECK_TRUE && c[0].before == 0 && c[0].type == types::PTR);
+    assert(c[1].kind == types::CHECK_RANGE && c[1].before == 0 && c[1].type == types::I32);
+    assert(c[1].value.data.definition == 1 && c[1].lower == 1 && c[1].upper == 4);
+    assert(c[2].kind == types::CHECK_FALSE && c[2].before == 1 && c[2].value.data.definition == 3);
+    assert(c[3].kind == types::CHECK_FALSE && c[3].before == 2 && c[3].value.data.definition == 1);
+    assert(!abi::ir_meta_fact(inline_module.attributes, f->op[1].anchor, "fact.guard"));
+    abi::ir_free_module(&inline_module);
+}
+
+#test
 #mutate[bare_trap, comparison, return]
 #mutate[fold_guarded_branches, return]
 void keeps_an_effect_before_a_trap(void)

@@ -264,12 +264,14 @@ expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
 # The allocation size edits can survive with these allocator sizes. The
 # stack-forwarding bound edit has the same result for resolved operands.
 result=$(run_tests tests/native/wasm.build --mutate --min-mutation-score=96) || fail "WebAssembly lowering mutants"
-expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
-    '^Mutation score: 97% \(237 killed, 7 survived, 0 uncovered, 0 errors\)$' \
+expect_rows '^Baseline: 33 passed, 0 failed, 0 errors$' \
+    '^Mutation score: 97% \(241 killed, 7 survived, 0 uncovered, 0 errors\)$' \
     'ccx\.wasm::comparison add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::emits_only_supported_integer_comparisons' \
     'ccx\.wasm::find_stack_values ne -> eq by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
     'ccx\.wasm::declare_locals lt\.u -> lt-or-equal by ccx\.wasm::keeps_only_adjacent_first_operands_on_the_stack' \
     'ccx\.wasm::operation add\.wrap\.i32 -> sub\.wrap\.i32 by ccx\.wasm::dispatches_one_block_with_a_backedge' \
+    'ccx\.wasm::check_bound add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.wasm::encodes_core_checks_at_their_original_use_positions' \
+    'ccx\.wasm::function_body add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.wasm::encodes_core_checks_at_their_original_use_positions' \
     'ccx\.wasm::frame_size .* by ccx\.wasm::lays_out_a_frame_that_fits_exactly' \
     'ccx\.wasm::same_function_type .* by ccx\.wasm::checks_each_part_of_a_linked_function_type' \
     'ccx\.wasm::resolve_exports .* by ccx\.wasm::resolves_public_and_private_exports_without_touching_extra_slots'

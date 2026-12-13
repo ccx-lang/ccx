@@ -82,6 +82,74 @@ static void check_module(const char *declarations)
     validate(text);
 }
 
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void validates_core_checks_at_their_use_positions(void)
+{
+    check_module(
+        "func @checked(%x: i32, %p: ptr, %flag: i64) -> i32 {\nentry:\n"
+        "  check.true ptr %p\n"
+        "  check.false i64 %flag\n"
+        "  check.range i32 %x, -2, 2147483650\n"
+        "  check.range i32 %x, -2147483648, 2147483647\n"
+        "  check.range i64 %flag, -9223372036854775808, 9\n"
+        "  check.range i32 %x, 0, 4294967295\n"
+        "  check.range i32 %x, 1, 4294967295\n"
+        "  check.range i32 %x, -7, -1\n"
+        "  %y = add.wrap.i32 %x, 1\n"
+        "  check.range i32 %y, 3, 8\n"
+        "  br next(%y)\n"
+        "next(%z: i32):\n  check.true i32 %z\n  ret %z\n}\n");
+    const types::Function *f = function("checked");
+    assert(f->operations == 3 && f->definitions == 5 && f->check_count == 10);
+    assert(f->check_capacity >= f->check_count);
+    const types::IRCheck *c = f->checks;
+    assert(c[0].kind == types::CHECK_TRUE && c[0].type == types::PTR && c[0].before == 0 && c[0].value.data.definition == 2);
+    assert(c[1].kind == types::CHECK_FALSE && c[1].type == types::I64 && c[1].before == 0 && c[1].value.data.definition == 3);
+    assert(c[2].kind == types::CHECK_RANGE && c[2].mode == (types::CHECK_LOWER | types::CHECK_UPPER | types::CHECK_WRAP));
+    assert(!c[3].mode && c[4].mode == types::CHECK_UPPER && !c[5].mode);
+    assert(c[6].mode == (types::CHECK_LOWER | types::CHECK_UNSIGNED));
+    assert(c[7].mode == (types::CHECK_LOWER | types::CHECK_UPPER));
+    assert(c[8].before == 1 && c[8].lower == 3 && c[8].upper == 8 && c[8].value.data.definition == 4);
+    assert(c[9].before == 2 && c[9].value.data.definition == 5);
+}
+
+#test[exit=1, stderr="IR check range does not fit its integer type"]
+void rejects_a_reversed_core_check_range(void)
+{
+    check_body("  check.range i32 %x, 9, 8\n  ret %x\n", "");
+}
+
+#test[exit=1, stderr="IR check range does not fit its integer type"]
+void rejects_a_pointer_core_check_range(void)
+{
+    check_body("  check.range ptr %p, 0, 1\n  ret %x\n", "");
+}
+
+#test[exit=1, stderr="IR check range does not fit its integer type"]
+void rejects_a_core_check_upper_bound_outside_i32(void)
+{
+    check_body("  check.range i32 %x, 0, 4294967296\n  ret %x\n", "");
+}
+
+#test[exit=1, stderr="IR check range does not fit its integer type"]
+void rejects_a_core_check_lower_bound_outside_i32(void)
+{
+    check_body("  check.range i32 %x, -2147483649, 1\n  ret %x\n", "");
+}
+
+#test[exit=1, stderr="IR check requires a value"]
+void rejects_a_void_core_check(void)
+{
+    check_body("  check.false void 0\n  ret %x\n", "");
+}
+
+#test[exit=1, stderr="SSA definition does not dominate use: later"]
+void rejects_a_core_check_before_its_definition(void)
+{
+    check_body("  check.true i32 %later\n  %later = add.wrap.i32 %x, 1\n  ret %later\n", "");
+}
+
 /* Text for modules too large to write out by hand. */
 static char *large;
 static types::size_t large_size, large_capacity;
