@@ -31,7 +31,7 @@ static types::Value literal(source::Location loc, types::int64_t n)
 {
     types::Value value = {0};
     value.loc = loc;
-    value.integer = n;
+    value.data.integer = n;
     return value;
 }
 
@@ -89,7 +89,7 @@ static types::int64_t minimum(types::Type type)
 
 static int is_literal(const types::Value *value, types::int64_t integer)
 {
-    return !value->name[0] && value->integer == integer;
+    return !value->name[0] && value->data.integer == integer;
 }
 
 static const types::Operation *defining(const types::Function *fn, const types::Value *value)
@@ -108,18 +108,18 @@ static int literal_operand(const types::Function *fn, const types::Value *value,
 {
     const types::Operation *cast;
     if (!value->name[0]) {
-        *out = value->integer;
+        *out = value->data.integer;
         return 1;
     }
     cast = defining(fn, value);
     if (!cast || cast->kind != types::CAST || cast->args[0].name[0])
         return 0;
     if (!abi::strcmp(cast->name, "sext"))
-        *out = cast->args[0].integer;
+        *out = cast->args[0].data.integer;
     else if (!abi::strcmp(cast->name, "zext"))
-        *out = (types::int64_t)((types::uint64_t)cast->args[0].integer & 4294967295UL);
+        *out = (types::int64_t)((types::uint64_t)cast->args[0].data.integer & 4294967295UL);
     else if (!abi::strcmp(cast->name, "trunc"))
-        *out = wrap(types::I32, cast->args[0].integer);
+        *out = wrap(types::I32, cast->args[0].data.integer);
     else
         return 0;
     return 1;
@@ -130,7 +130,7 @@ static int zero_value(const types::Function *fn, const types::Value *value, unsi
 {
     const types::Operation *op;
     if (!value->name[0])
-        return !value->integer;
+        return !value->data.integer;
     op = defining(fn, value);
     if (!op || depth == 4)
         return 0;
@@ -601,7 +601,7 @@ impl Scan {
         int relational = !abi::strncmp(op->name, "lt.", 3);
         const types::Value *left = &op->args[0], *right = &op->args[1];
         int same = left->name[0] ? !abi::strcmp(left->name, right->name)
-                                 : !right->name[0] && left->integer == right->integer;
+                                 : !right->name[0] && left->data.integer == right->data.integer;
         if (relational && !same)
             self->offer(types::MUT_DIRECTION, MUTATE_EXCHANGE, 0, 0, "", op->name, "swap operands");
         /* Negating == and != repeats the comparison group. */
@@ -807,7 +807,7 @@ impl Scan {
             for (i = 0; i < 3; ++i) {
                 types::int64_t value = i == 2 ? -1 : (types::int64_t)i;
                 char after[types::NAME_SIZE];
-                if (returns && wrap(fn->result, op->args[0].integer) == value)
+                if (returns && wrap(fn->result, op->args[0].data.integer) == value)
                     continue;
                 after[0] = 0;
                 text_put(after, "ret ");
@@ -831,7 +831,7 @@ impl Scan {
             text_put(before, "case");
             if (match && match->kind == types::COMPARE && !match->args[1].name[0]) {
                 text_put(before, " ");
-                text_number(before, match->args[1].integer);
+                text_number(before, match->args[1].data.integer);
             }
             self->offer(types::MUT_CASE, MUTATE_OPERAND, 0, 0, "", before, "never matches");
             return;
@@ -839,9 +839,9 @@ impl Scan {
         if (!(self->groups & types::MUT_CONDITION) ||
             (source != types::SOURCE_IF && source != types::SOURCE_LOOP && source != types::SOURCE_CONDITIONAL))
             return;
-        if (!literal_test || !op->args[0].integer)
+        if (!literal_test || !op->args[0].data.integer)
             self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 1, "", construct, "always true");
-        if (!literal_test || op->args[0].integer) {
+        if (!literal_test || op->args[0].data.integer) {
             const types::Operation *jump = direct_loop_jump(self->fn, op);
             unsigned groups = types::MUT_CONDITION;
             if (jump) {
@@ -916,7 +916,7 @@ impl Scan {
             return;
         shortcut = &self->fn->block[op->source_target - 1];
         edge = &self->fn->op[shortcut->first].edges[0];
-        disjunction = edge->args[0].integer != 0;
+        disjunction = edge->args[0].data.integer != 0;
         name = disjunction ? "||" : "&&";
         if (op->kind == types::BR) {
             const types::Operation *left = &self->fn->op[op->source_condition - 1];
@@ -1071,7 +1071,7 @@ static unsigned logical_values(const types::Function *fn, LogicalValue *out)
         out[count].loc = op->loc;
         out[count].reader = at;
         out[count].operand = k;
-        out[count].disjunction = op->edges[0].args[0].integer != 0;
+        out[count].disjunction = op->edges[0].args[0].data.integer != 0;
         ++count;
     }
     return count;

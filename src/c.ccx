@@ -902,7 +902,7 @@ static CType array_suffix(Frontend *c, CType base)
         if (count == sizeof dimensions / sizeof dimensions[0])
             abi::fail(loc, "too many array dimensions", nullptr);
         if (!abi::take(p, "]")) {
-            length = constant_expression(c).value.integer;
+            length = constant_expression(c).value.data.integer;
             if (length <= 0 || length > types::MAX_GLOBAL_SIZE)
                 abi::fail(loc, "invalid array bound", nullptr);
             abi::expect(p, "]");
@@ -1184,7 +1184,7 @@ static CType enum_type(Frontend *c, int file_scope)
                 abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
             if (abi::take(p, "=")) {
                 Expr e = constant_expression(c);
-                n = e.value.integer;
+                n = e.value.data.integer;
                 if (n < 0 && unsigned_type(c, e.type))
                     abi::fail(loc, "enumerator is outside the range of int", id);
             }
@@ -1338,7 +1338,7 @@ static types::Value integer(source::Location loc, types::int64_t n)
 {
     types::Value v = {0};
     v.loc = loc;
-    v.integer = n;
+    v.data.integer = n;
     return v;
 }
 
@@ -1432,7 +1432,7 @@ static void store(Frontend *c, Expr dest, types::Value value, source::Location l
 static types::Value pointer_add(Frontend *c, types::Value address, types::Value offset, source::Location loc)
 {
     types::Operation *op;
-    if (!offset.name[0] && !offset.integer)
+    if (!offset.name[0] && !offset.data.integer)
         return address;
     op = c->append(loc, types::PTRADD);
     op->type = types::PTR;
@@ -1482,7 +1482,7 @@ static int null_constant(Frontend *c, Expr e)
 {
     return kind(c, e.type) == C_NULLPTR ||
            (integer_type(c, e.type) && kind(c, e.type) != C_BOOL &&
-            !(e.flags & EXPR_NOT_INTEGER_CONSTANT) && !e.lvalue && !e.value.name[0] && !e.value.integer);
+            !(e.flags & EXPR_NOT_INTEGER_CONSTANT) && !e.lvalue && !e.value.name[0] && !e.value.data.integer);
 }
 
 /* Only the literal itself has the nullptr type, so the C11 projection's ((void *)0) stays a null
@@ -1632,7 +1632,7 @@ static int coverage_constant(const types::Function *f, const types::Value *value
                              types::int64_t *answer, unsigned *budget)
 {
     if (!value->name[0]) {
-        *answer = value->integer;
+        *answer = value->data.integer;
         return 1;
     }
     if (!*budget)
@@ -1650,8 +1650,8 @@ static int coverage_constant(const types::Function *f, const types::Value *value
         return 0;
     types::Operation folded = *op;
     folded.args[0].name[0] = folded.args[1].name[0] = 0;
-    folded.args[0].integer = lhs;
-    folded.args[1].integer = rhs;
+    folded.args[0].data.integer = lhs;
+    folded.args[1].data.integer = rhs;
     return abi::ir_fold_operation(&folded, answer) || coverage_division(op, lhs, rhs, answer);
 }
 
@@ -2284,7 +2284,7 @@ static int precedence(const char *op)
 
 static types::uint64_t constant_bits(Frontend *c, Expr e)
 {
-    types::uint64_t n = (types::uint64_t)e.value.integer;
+    types::uint64_t n = (types::uint64_t)e.value.data.integer;
     CKind k = kind(c, e.type);
     return k == C_UINT || (k == C_ULONG && c->target->long_size == 4) ? n & 4294967295U : n;
 }
@@ -2425,7 +2425,7 @@ static Expr offset_of(Frontend *c, source::Location loc)
             types::int64_t index;
             if (kind(c, type) != C_ARRAY)
                 abi::fail(loc, "offsetof subscript requires an array member", nullptr);
-            index = constant_expression(c).value.integer;
+            index = constant_expression(c).value.data.integer;
             if (index < 0 || (types::uint64_t)index >= c->types[type].extent)
                 abi::fail(loc, "offsetof array index is out of bounds", nullptr);
             type = array_element(c, type);
@@ -2512,7 +2512,7 @@ static Expr constant_unary(Frontend *c)
             result.type = promoted(c, result.type, scalar(c, C_INT));
         if (op == '-') {
             if (!unsigned_type(c, result.type) &&
-                result.value.integer == (lower_type(c, result.type, loc) == types::I32 ? (-2147483647 - 1) : (-9223372036854775807L - 1)))
+                result.value.data.integer == (lower_type(c, result.type, loc) == types::I32 ? (-2147483647 - 1) : (-9223372036854775807L - 1)))
                 constant_error(c, "signed overflow in constant expression", loc);
             result = constant_result(c, result.type, 0UL - n, loc);
         } else if (op == '~') {
@@ -2598,7 +2598,7 @@ static Expr constant_operation(Frontend *c, Expr left, Expr right, char op, sour
                 value = (types::uint64_t)constant_error(c, "invalid signed shift in constant expression", loc);
         } else {
             value = a >> b;
-            if (b && !uns && left.value.integer < 0)
+            if (b && !uns && left.value.data.integer < 0)
                 value |= 18446744073709551615UL << (64 - b);
         }
     } else if (op == '|' || op == '^' || op == '&') {
@@ -2748,7 +2748,7 @@ static void static_assertion(Frontend *c)
     closing = p->token_start;
     abi::expect(p, ")");
     abi::expect(p, ";");
-    if (!check.value.integer)
+    if (!check.value.data.integer)
         abi::fail(loc, "static assertion failed", (const char *)message);
     if (message)
         abi::host_resize(message, 0);
@@ -2928,7 +2928,7 @@ static const types::Operation *local_store(Frontend *c, const types::Value *obje
                 if (id >= 0 && c->fn->def[id].order >= 0) {
                     const types::Operation *address = &c->fn->op[c->fn->def[id].order];
                     if (address->kind == types::PTRADD && !abi::strcmp(address->args[0].name, object->name) &&
-                        !address->args[1].name[0] && address->args[1].integer == offset)
+                        !address->args[1].name[0] && address->args[1].data.integer == offset)
                         return op;
                 }
             }
@@ -2965,7 +2965,7 @@ static const types::Value *heap_extent(Frontend *c, const types::Operation *stor
     const types::Value *value = &stored->args[1];
     while (budget--) {
         if (!value->name[0])
-            return value->integer ? nullptr : value;
+            return value->data.integer ? nullptr : value;
         int id = abi::ir_value(c->fn, value->name);
         if (id < 0 || c->fn->def[id].order < 0 || (unsigned)c->fn->def[id].order >= before)
             return nullptr;
@@ -4567,7 +4567,7 @@ static void compound(Frontend *c, unsigned scope)
 static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop,
                              source::Location loc, source::Location condition_start, source::Location condition_end)
 {
-    if (!test.lvalue && !test.value.name[0] && test.value.integer) {
+    if (!test.lvalue && !test.value.name[0] && test.value.data.integer) {
         c->coverage_condition(test, test.value, condition_start, condition_end);
         c->jump(body, loc);
     } else {
@@ -4721,7 +4721,7 @@ static void switch_label(Frontend *c, source::Location loc)
     block = c->new_block(loc);
     if (abi::take(c->p, "case")) {
         Expr label = constant_expression(c);
-        types::int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.integer;
+        types::int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.data.integer;
         for (i = 0; i < selection->count; ++i)
             if (selection->labels[i].value == value)
                 abi::fail(loc, "duplicate case value", nullptr);
@@ -5779,7 +5779,7 @@ static void test_definition(Frontend *c)
         if (abi::strcmp(option, "exit"))
             abi::fail(at, "unknown test option", option);
         abi::expect(p, "=");
-        status = constant_expression(c).value.integer;
+        status = constant_expression(c).value.data.integer;
         if (status < 0 || status > 255)
             abi::fail(at, "test exit status must be from 0 to 255", nullptr);
         expect_exit = 1;
@@ -6317,7 +6317,7 @@ static void module_interface(Frontend *c, types::SourceModule *unit)
             interface.name(local->name);
             interface.type(local->object.type);
             if (!local->alias)
-                interface.number((types::uint64_t)local->object.value.integer);
+                interface.number((types::uint64_t)local->object.value.data.integer);
         }
     for (i = 0; i < c->module->count; ++i)
         if (c->function_exports[i] == unit) {
@@ -6567,7 +6567,7 @@ static void snapshot_interface(Frontend *c, types::SourceModule *unit, const uns
             writer.name(local->name);
             writer.type(local->object.type);
             if (!local->alias)
-                writer.number((types::uint64_t)local->object.value.integer);
+                writer.number((types::uint64_t)local->object.value.data.integer);
         }
     for (i = 0; i < c->module->count; ++i)
         if (c->function_exports[i] == unit) {

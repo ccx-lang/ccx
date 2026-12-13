@@ -149,7 +149,7 @@ void probes_inline_name_collisions_and_keeps_typed_results(void)
     assert(caller->op[0].kind == types::PTRADD && caller->op[0].type == types::PTR);
     assert(caller->op[1].kind == types::BINARY && caller->op[1].type == types::I32);
     assert(!abi::strcmp(caller->op[1].name, "add.wrap.i32"));
-    assert(!abi::strcmp(caller->op[0].args[0].name, "p") && caller->op[1].args[0].integer == 42);
+    assert(!abi::strcmp(caller->op[0].args[0].name, "p") && caller->op[1].args[0].data.integer == 42);
     abi::ir_free_module(&inline_module);
 }
 
@@ -233,11 +233,11 @@ void inlines_only_bodies_from_directly_imported_active_modules(void)
     const types::Function *expanded = &m->functions[4];
     assert(expanded->operations == 2 && expanded->op[0].kind == types::CALL);
     assert(!abi::strcmp(expanded->op[0].name, "wrapper"));
-    assert(expanded->op[1].kind == types::RET && expanded->op[1].args[0].integer == 42);
+    assert(expanded->op[1].kind == types::RET && expanded->op[1].args[0].data.integer == 42);
     const types::Function *restricted = &m->functions[5];
     assert(restricted->operations == 3 && restricted->op[0].kind == types::CALL);
     assert(!abi::strcmp(restricted->op[0].name, "difference"));
-    assert(restricted->op[1].kind == types::BINARY && restricted->op[1].args[1].integer == 7);
+    assert(restricted->op[1].kind == types::BINARY && restricted->op[1].args[1].data.integer == 7);
     abi::ir_free_module(m);
     abi::host_resize(provider.inline_data, 0);
     abi::host_resize(other.inline_data, 0);
@@ -385,7 +385,7 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     const types::Operation *dispatch = &f->op[f->block[prepare].first];
     assert(dispatch->kind == types::COMPARE && dispatch[1].kind == types::CBR);
     assert(!abi::strcmp(dispatch->args[0].name, "length") && !abi::strcmp(dispatch->args[1].name, "limit"));
-    assert(dispatch[1].edges[0].args[1].integer == 17 && dispatch[1].edges[1].args[1].integer == 17);
+    assert(dispatch[1].edges[0].args[1].data.integer == 17 && dispatch[1].edges[1].args[1].data.integer == 17);
     assert(!abi::strcmp(dispatch[1].edges[1].label, "ccx.bound.fast.2"));
     const types::Operation *fast_check = &f->op[f->block[prepare + 2].end - 1];
     assert(fast_check->kind == types::BR && fast_check->edges[0].argc == 1);

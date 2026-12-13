@@ -255,7 +255,7 @@ static void value(types::Parser *p, types::Value *v)
     if (abi::take(p, "%"))
         abi::name(p, v->name);
     else
-        v->integer = abi::number(p);
+        v->data.integer = abi::number(p);
 }
 
 static unsigned args(types::Parser *p, types::Value out[types::MAX_ARGS])
@@ -740,22 +740,23 @@ static void dominance(const types::Function *f, BlockSet *dom)
 }
 
 static void check_value(const types::Function *f, const BlockSet *dom, unsigned block,
-                        unsigned order, const types::Value *v, types::Type expected, const char *pass)
+                        unsigned order, types::Value *v, types::Type expected, const char *pass)
 {
     int index;
     const types::Definition *d;
     if (expected == types::VOID)
         invalid_ir(pass, v->loc, "void is not an operand type", nullptr);
     if (!v->name[0]) {
-        if (expected == types::I32 && (v->integer < (-2147483647 - 1) || v->integer > 2147483647))
+        if (expected == types::I32 && (v->data.integer < (-2147483647 - 1) || v->data.integer > 2147483647))
             invalid_ir(pass, v->loc, "literal does not fit i32", nullptr);
-        if (expected == types::PTR && v->integer)
+        if (expected == types::PTR && v->data.integer)
             invalid_ir(pass, v->loc, "pointer literal must be null", nullptr);
         return;
     }
     index = abi::ir_value(f, v->name);
     if (index < 0)
         invalid_ir(pass, v->loc, "undefined SSA value", v->name);
+    v->data.definition = (unsigned)index + 1;
     d = &f->def[index];
     if (d->type != expected)
         invalid_ir(pass, v->loc, "SSA value has wrong type", v->name);
@@ -858,7 +859,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
     dominance(f, dom);
     for (b = 0; b < f->blocks; ++b) {
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
-            const types::Operation *op = &f->op[i];
+            types::Operation *op = &f->op[i];
             if (op->kind == types::BINARY || op->kind == types::COMPARE) {
                 check_value(f, &dom[b], b, i, &op->args[0], op->type, pass);
                 check_value(f, &dom[b], b, i, &op->args[1], op->type, pass);
@@ -931,7 +932,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
                 check_value(f, &dom[b], b, i, &op->args[0], op->type, pass);
             }
             for (e = 0; e < edges(op); ++e) {
-                const types::Edge *edge = &op->edges[e];
+                types::Edge *edge = &op->edges[e];
                 const types::Block *dest = &f->block[edge->block - 1];
                 if (edge->argc != dest->argc)
                     invalid_ir(pass, op->loc, "branch argument count does not match block", edge->label);

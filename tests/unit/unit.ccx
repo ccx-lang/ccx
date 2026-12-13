@@ -79,8 +79,8 @@ static void edit_return(types::Module *ir, const types::Target *machine, void *c
     const ReturnEdit *edit = context;
     types::Operation *op = &ir->functions[0].op[0];
     check(machine == &target, "IR pass receives the selected target");
-    check(op->args[0].integer == edit->before, "passes run in the declared order");
-    op->args[0].integer = edit->after;
+    check(op->args[0].data.integer == edit->before, "passes run in the declared order");
+    op->args[0].data.integer = edit->after;
 }
 
 static void invalid_return(types::Module *ir, const types::Target *machine, void *context)
@@ -104,7 +104,7 @@ static void ir_pipeline(void)
     types::IRPass passes[] = {{"first", edit_return, &edits[0]}, {"second", edit_return, &edits[1]}};
     ir_pipeline_input();
     abi::ir_process(&module, &target, passes, sizeof passes / sizeof passes[0]);
-    check(module.functions[0].op[0].args[0].integer == 42, "pipeline leaves the final result in the module");
+    check(module.functions[0].op[0].args[0].data.integer == 42, "pipeline leaves the final result in the module");
     abi::ir_free_module(&module);
 }
 

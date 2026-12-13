@@ -134,11 +134,11 @@ typedef struct {
 static void value(WasmBytes *body, const WasmLocals *locals, types::Type type, const types::Value *v)
 {
     if (v->name[0]) {
-        unsigned index = locals->index[abi::ir_value(locals->function, v->name)];
+        unsigned index = locals->index[v->data.definition - 1];
         if (index != STACK_VALUE)
             body->instruction(LOCAL_GET, index);
     } else {
-        body->constant(type, v->integer);
+        body->constant(type, v->data.integer);
     }
 }
 
@@ -436,19 +436,19 @@ static void find_stack_values(WasmLocals *locals)
             types::OperationInputs inputs;
             unsigned first = 0;
             abi::ir_operation_inputs(&inputs, f, &f->op[i]);
-            if (inputs.count && i > block->first) {
+            if (inputs.count && inputs.values[0]->name[0] && i > block->first) {
                 const types::Operation *previous = &f->op[i - 1];
                 unsigned id = previous->result;
                 if (id < f->definitions && f->def[id].order == (int)i - 1 && previous->kind != types::ALLOC &&
-                    !abi::strcmp(f->def[id].name, inputs.values[0]->name)) {
+                    inputs.values[0]->data.definition == id + 1) {
                     locals->index[id] = locals->index[id] ? LOCAL_VALUE : STACK_VALUE;
                     first = 1;
                 }
             }
             for (unsigned a = first; a < inputs.count; ++a) {
-                const char *name = inputs.values[a]->name;
-                if (name[0])
-                    locals->index[abi::ir_value(f, name)] = LOCAL_VALUE;
+                const types::Value *input = inputs.values[a];
+                if (input->name[0])
+                    locals->index[input->data.definition - 1] = LOCAL_VALUE;
             }
         }
     }

@@ -95,22 +95,22 @@ typedef struct {
     const types::Value *initial;
 } VectorSum;
 
-static int is_definition(const types::Function *f, const types::Value *value, unsigned id)
+static int is_definition(const types::Value *value, unsigned id)
 {
-    return value->name[0] && !abi::strcmp(value->name, f->def[id].name);
+    return value->name[0] && value->data.definition == id + 1;
 }
 
 static int constant_value(const types::Value *value, types::int64_t integer)
 {
-    return !value->name[0] && value->integer == integer;
+    return !value->name[0] && value->data.integer == integer;
 }
 
 /* The terminator may forward its condition as an edge argument. Count those
    uses along with the explicit condition before eliminating any definition. */
-static int single_compare_use(const types::Function *f, const LiveInterval *intervals,
+static int single_compare_use(const LiveInterval *intervals,
                               const types::Operation *op, const types::Value *value)
 {
-    return op->kind == types::COMPARE && intervals[op->result].uses == 1 && is_definition(f, value, op->result);
+    return op->kind == types::COMPARE && intervals[op->result].uses == 1 && is_definition(value, op->result);
 }
 
 static const types::Value *comparison_to_zero(const types::Operation *op)
@@ -140,7 +140,7 @@ static void plan_compare_branches(const types::Function *f, LiveInterval *interv
         unsigned end = block->end - 1;
         const types::Operation *term = &f->op[end];
         if (term->kind != types::CBR || end == block->first ||
-            !single_compare_use(f, intervals, &f->op[end - 1], &term->args[0]))
+            !single_compare_use(intervals, &f->op[end - 1], &term->args[0]))
             continue;
 
         /* Skip the true edge when the full comparison chain is false. */
@@ -149,7 +149,7 @@ static void plan_compare_branches(const types::Function *f, LiveInterval *interv
         while (first > block->first) {
             const types::Operation *op = &f->op[first];
             const types::Value *tested = comparison_to_zero(op);
-            if (!tested || !single_compare_use(f, intervals, &f->op[first - 1], tested))
+            if (!tested || !single_compare_use(intervals, &f->op[first - 1], tested))
                 break;
             invert ^= op->name[0] == 'e';
             --first;
@@ -161,27 +161,27 @@ static void plan_compare_branches(const types::Function *f, LiveInterval *interv
     }
 }
 
-static int block_parameter(const types::Function *f, const types::Block *block, const types::Value *value)
+static int block_parameter(const types::Block *block, const types::Value *value)
 {
     for (unsigned i = 0; i < block->argc; ++i)
-        if (is_definition(f, value, block->param_base + i))
+        if (is_definition(value, block->param_base + i))
             return (int)i;
     return -1;
 }
 
 static const types::Operation *defining_operation(const types::Function *f, const types::Value *value)
 {
-    int id = value->name[0] ? abi::ir_value(f, value->name) : -1;
+    int id = value->name[0] ? (int)value->data.definition - 1 : -1;
     return id >= 0 && f->def[id].order >= 0 ? &f->op[f->def[id].order] : nullptr;
 }
 
-static const types::Value *other_sum_input(const types::Function *f, const types::Operation *op, unsigned id)
+static const types::Value *other_sum_input(const types::Operation *op, unsigned id)
 {
     if (!op || op->kind != types::BINARY || abi::strcmp(op->name, "add.wrap.i64"))
         return nullptr;
-    if (is_definition(f, &op->args[0], id))
+    if (is_definition(&op->args[0], id))
         return &op->args[1];
-    return is_definition(f, &op->args[1], id) ? &op->args[0] : nullptr;
+    return is_definition(&op->args[1], id) ? &op->args[0] : nullptr;
 }
 
 /* Work from validated SSA. The fast path implements the entire leaf reduction,
@@ -208,10 +208,10 @@ static int find_vector_sum(VectorSum *sum, const types::Function *f, const types
     const types::Operation *compare = &f->op[head->first], *branch = compare + 1;
     if (compare->kind != types::COMPARE || compare->type != types::I64 || abi::strcmp(compare->name, "lt.u") ||
         branch->kind != types::CBR || branch->edges[0].argc || branch->edges[1].argc ||
-        !is_definition(f, &branch->args[0], compare->result))
+        !is_definition(&branch->args[0], compare->result))
         return 0;
-    int index = block_parameter(f, head, &compare->args[0]);
-    int count = abi::ir_value(f, compare->args[1].name);
+    int index = block_parameter(head, &compare->args[0]);
+    int count = compare->args[1].name[0] ? (int)compare->args[1].data.definition - 1 : -1;
     if (index < 0 || count < 0 || (unsigned)count >= f->argc || !constant_value(&start->edges[0].args[index], 0))
         return 0;
 
@@ -220,17 +220,18 @@ static int find_vector_sum(VectorSum *sum, const types::Function *f, const types
     const types::Operation *finish = &f->op[exit_block->first];
     if (exit_block->end - exit_block->first != 1 || finish->kind != types::RET)
         return 0;
-    int accumulator = block_parameter(f, head, &finish->args[0]);
+    int accumulator = block_parameter(head, &finish->args[0]);
     if (accumulator < 0 || accumulator == index)
         return 0;
     /* The third parameter is the address updated on the backedge. */
     unsigned cursor = 3 - (unsigned)index - (unsigned)accumulator;
-    int base = abi::ir_value(f, start->edges[0].args[cursor].name);
+    const types::Value *base_value = &start->edges[0].args[cursor];
+    int base = base_value->name[0] ? (int)base_value->data.definition - 1 : -1;
     if (base < 0 || (unsigned)base >= f->argc || f->def[base].type != types::PTR)
         return 0;
     sum->initial = &start->edges[0].args[accumulator];
     if (sum->initial->name[0]) {
-        int initial = abi::ir_value(f, sum->initial->name);
+        int initial = (int)sum->initial->data.definition - 1;
         if (initial < 0 || (unsigned)initial >= f->argc)
             return 0;
     }
@@ -250,18 +251,18 @@ static int find_vector_sum(VectorSum *sum, const types::Function *f, const types
         return 0;
 
     const types::Operation *increment = defining_operation(f, &edge->args[index]);
-    const types::Value *step = other_sum_input(f, increment, head->param_base + (unsigned)index);
+    const types::Value *step = other_sum_input(increment, head->param_base + (unsigned)index);
     const types::Operation *address = defining_operation(f, &edge->args[cursor]);
     if (!step || !constant_value(step, 1) || !address || address->kind != types::PTRADD ||
-        !is_definition(f, &address->args[0], head->param_base + cursor) ||
+        !is_definition(&address->args[0], head->param_base + cursor) ||
         !constant_value(&address->args[1], 8))
         return 0;
 
     const types::Operation *add = defining_operation(f, &edge->args[accumulator]);
-    const types::Value *element = other_sum_input(f, add, head->param_base + (unsigned)accumulator);
+    const types::Value *element = other_sum_input(add, head->param_base + (unsigned)accumulator);
     const types::Operation *load = element ? defining_operation(f, element) : nullptr;
     if (!load || load->kind != types::LOAD || load->type != types::I64 || load->name[0] ||
-        load->volatile_access || !is_definition(f, &load->args[0], head->param_base + cursor))
+        load->volatile_access || !is_definition(&load->args[0], head->param_base + cursor))
         return 0;
 
     sum->base = t->registers.args[base];
@@ -333,7 +334,7 @@ static int measure_intervals(const types::Function *f, const types::Target *targ
             for (unsigned a = 0; a < inputs.count; ++a) {
                 if (!inputs.values[a]->name[0])
                     continue;
-                unsigned id = (unsigned)abi::ir_value(f, inputs.values[a]->name);
+                unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
                 if (stack_object(f, id))
                     continue;
                 /* The caller copies a register return through this address after the call. */
@@ -392,9 +393,11 @@ static int measure_intervals(const types::Function *f, const types::Target *targ
 
 static unsigned shifted_operand(const types::Operation *op, int word)
 {
+    if (op->args[1].name[0])
+        return 0;
     unsigned width = word ? 32 : 64;
-    types::uint64_t amount = (types::uint64_t)op->args[1].integer;
-    if (op->args[1].name[0] || amount >= width)
+    types::uint64_t amount = (types::uint64_t)op->args[1].data.integer;
+    if (amount >= width)
         return 0;
     if (!abi::strcmp(op->name, word ? "shl.i32" : "shl.i64"))
         return (unsigned)amount + 1;
@@ -446,9 +449,9 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
             if (!rule)
                 continue;
             unsigned other;
-            if (is_definition(f, &second->args[0], first->result))
+            if (is_definition(&second->args[0], first->result))
                 other = 1;
-            else if (is_definition(f, &second->args[1], first->result))
+            else if (is_definition(&second->args[1], first->result))
                 other = 0;
             else
                 continue;
@@ -457,7 +460,7 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
             /* All inputs are live together at the consuming operation's use position. */
             for (unsigned a = 0; a < 2; ++a)
                 if (first->args[a].name[0])
-                    extend_interval(&intervals[abi::ir_value(f, first->args[a].name)], 4 * i + 1);
+                    extend_interval(&intervals[first->args[a].data.definition - 1], 4 * i + 1);
         }
     }
 }
@@ -480,7 +483,7 @@ static int parameter_live_after_result(const types::Function *f, const LiveBlock
         types::OperationInputs inputs;
         abi::ir_operation_inputs(&inputs, f, &f->op[i]);
         for (unsigned a = 0; a < inputs.count; ++a)
-            if (is_definition(f, inputs.values[a], parameter))
+            if (is_definition(inputs.values[a], parameter))
                 return 1;
     }
     return 0;
@@ -504,7 +507,7 @@ static void coalesce_edge_results(const types::Function *f, const types::Target 
                 unsigned reg = locations[parameter].reg;
                 if (!reg || !edge->args[a].name[0])
                     continue;
-                unsigned id = (unsigned)abi::ir_value(f, edge->args[a].name);
+                unsigned id = (unsigned)edge->args[a].data.definition - 1;
                 unsigned old = locations[id].reg;
                 LiveInterval *result = &intervals[id];
                 const types::Definition *definition = &f->def[id];
@@ -1011,7 +1014,7 @@ impl Emitter {
     unsigned value_register(const types::Value *v, unsigned reg, int mode)
     {
         if (v->name[0]) {
-            unsigned index = (unsigned)abi::ir_value(self->function, v->name);
+            unsigned index = (unsigned)v->data.definition - 1;
             if (stack_object(self->function, index))
                 self->stack_address(v->loc, reg, self->objects[index]);
             else if (mode != OPERAND_SCRATCH && self->locations[index].reg)
@@ -1021,9 +1024,9 @@ impl Emitter {
         } else {
             if (mode == OPERAND_ARITHMETIC)
                 for (unsigned i = 0; i < self->constants.count; ++i)
-                    if (self->constants.loop[i].integer == v->integer)
+                    if (self->constants.loop[i].integer == v->data.integer)
                         return self->constants.loop[i].reg;
-            self->literal(v->loc, reg, v->integer);
+            self->literal(v->loc, reg, v->data.integer);
         }
         return reg;
     }
@@ -1073,7 +1076,7 @@ impl Emitter {
             result = a;
         int mode = direct ? OPERAND_ARITHMETIC : OPERAND_SCRATCH;
         unsigned left = self->value_register(&op->args[0], a, mode);
-        types::int64_t right = immediate ? op->args[1].integer : self->value_register(&op->args[1], b, mode);
+        types::int64_t right = immediate ? op->args[1].data.integer : self->value_register(&op->args[1], b, mode);
         if (direct && !self->fits_operands(rule, result, left, right)) {
             if (left != a)
                 self->read_value(&op->args[0], a);
@@ -1181,7 +1184,7 @@ static const types::Rule *binary_rule(Emitter *self, const types::Operation *op,
     abi::strcpy(name + length, ".imm");
     const types::Rule *rule = abi::target_rule(self->target, name);
     *immediate = !op->args[1].name[0] && rule &&
-                 self->fits_operands(rule, scratch, scratch, op->args[1].integer);
+                 self->fits_operands(rule, scratch, scratch, op->args[1].data.integer);
     if (!*immediate) {
         abi::strcpy(name + length, ".reg");
         rule = required(self->target, name, op->loc);
@@ -1195,9 +1198,9 @@ static unsigned loop_constant_cost(Emitter *emitter, const types::Rule *seed, co
     if (value->name[0])
         return 0;
     int invert;
-    unsigned moves = wide_move_count((types::uint64_t)value->integer, &invert);
+    unsigned moves = wide_move_count((types::uint64_t)value->data.integer, &invert);
     unsigned scratch = emitter->target->scratch[operand];
-    return moves > 1 && !emitter->fits_operands(seed, scratch, value->integer, 0) ? moves : 0;
+    return moves > 1 && !emitter->fits_operands(seed, scratch, value->data.integer, 0) ? moves : 0;
 }
 
 static void remember_loop_constant(Emitter *emitter, unsigned limit, types::int64_t integer, unsigned moves)
@@ -1258,7 +1261,7 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
                 int immediate;
                 const types::Rule *rule = binary_rule(emitter, op, &immediate);
                 if (!emitter->direct_operands(rule, 3) ||
-                    !emitter->fits_operands(rule, 31, 31, immediate ? op->args[1].integer : 31))
+                    !emitter->fits_operands(rule, 31, 31, immediate ? op->args[1].data.integer : 31))
                     continue;
                 if (immediate)
                     moves[1] = 0;
@@ -1268,7 +1271,7 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
             if (repeats)
                 for (unsigned a = 0; a < 3; ++a)
                     if (moves[a])
-                        remember_loop_constant(emitter, limit, inputs[a]->integer, moves[a]);
+                        remember_loop_constant(emitter, limit, inputs[a]->data.integer, moves[a]);
         }
     }
     for (unsigned i = 0; i < emitter->constants.count; ++i)
@@ -1515,7 +1518,7 @@ impl Emitter {
         const types::Target *target = self->target;
         const types::Rule *add_immediate = abi::target_rule(target, "add.wrap.i64.imm");
         unsigned address = target->scratch[0], value = target->scratch[1], condition = target->scratch[2];
-        unsigned offset = 8 * (unsigned)op->args[0].integer;
+        unsigned offset = 8 * (unsigned)op->args[0].data.integer;
         self->forward(op->loc, storage, types::FIX_OBJECT);
         self->emit("mem.load.i64", op->loc, address, address);
         types::int64_t args[types::MAX_OPERANDS] = {address, address, offset};
@@ -1743,7 +1746,7 @@ impl Emitter {
             const types::Value *value = &edge->args[i];
             source[i] = COPY_MATERIALIZE;
             if (value->name[0]) {
-                unsigned id = (unsigned)abi::ir_value(self->function, value->name);
+                unsigned id = (unsigned)value->data.definition - 1;
                 if (!stack_object(self->function, id))
                     source[i] = self->location_id(id);
             }
@@ -1988,9 +1991,9 @@ impl Emitter {
         if (!constant_value(sum.initial, 0)) {
             unsigned initial = t->result;
             if (sum.initial->name[0])
-                initial = t->registers.args[abi::ir_value(self->function, sum.initial->name)];
+                initial = t->registers.args[sum.initial->data.definition - 1];
             else
-                self->literal_using(loc, initial, sum.initial->integer, "sum.seed", "sum.seed.shift", "sum.seed.more");
+                self->literal_using(loc, initial, sum.initial->data.integer, "sum.seed", "sum.seed.shift", "sum.seed.more");
             self->emit_rule(add, loc, total, total, initial, 0);
         }
 

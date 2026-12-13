@@ -250,7 +250,7 @@ static void check_model_memory(void)
     assert(!abi::strcmp(op->name, "callee") && op->type == types::PTR);
     op = &f->op[3];
     assert(!abi::strcmp(op->name, "add.wrap.i64") && op->type == types::PTR);
-    assert(!abi::strcmp(op->args[0].name, "p") && !op->args[1].name[0] && op->args[1].integer == 8);
+    assert(!abi::strcmp(op->args[0].name, "p") && !op->args[1].name[0] && op->args[1].data.integer == 8);
     op = &f->op[4];
     assert(!abi::strcmp(op->name, "sub.wrap.i64") && op->type == types::I64);
     op = &f->op[5];
@@ -287,7 +287,7 @@ static void check_model_calls(void)
     assert(!abi::strcmp(op->edges[0].label, "left") && op->edges[0].argc == 1);
     assert(!abi::strcmp(op->edges[1].label, "right") && !op->edges[1].argc);
     op = &f->op[18];
-    assert(op->edges[0].argc == 2 && op->edges[0].args[0].integer == -1 && op->edges[0].args[1].integer == 1);
+    assert(op->edges[0].argc == 2 && op->edges[0].args[0].data.integer == -1 && op->edges[0].args[1].data.integer == 1);
     assert(!abi::strcmp(f->op[19].name, "add.wrap.i32") && f->op[19].type == types::I32);
 }
 
@@ -561,8 +561,56 @@ static void edit_return(types::Module *ir, const types::Target *machine, void *c
     ReturnEdit *edit = context;
     types::Operation *op = &ir->functions[0].op[0];
     assert(machine == &target);
-    assert(op->args[0].integer == edit->before);
-    op->args[0].integer = edit->after;
+    assert(op->args[0].data.integer == edit->before);
+    op->args[0].data.integer = edit->after;
+}
+
+static void exchange_parameters(types::Module *ir, const types::Target *machine, void *context)
+{
+    (void)machine;
+    (void)context;
+    types::Function *f = &ir->functions[0];
+    assert(f->op[0].args[0].data.definition == 1);
+    assert(f->op[0].edges[0].args[0].data.definition == 2);
+    types::Definition parameter = f->def[0];
+    f->def[0] = f->def[1];
+    f->def[1] = parameter;
+}
+
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rebinds_named_operands_after_definition_table_changes(void)
+{
+    static_assert(sizeof(types::ValueData) == sizeof(types::int64_t));
+    const types::IRPass pass = {"exchange-parameters", exchange_parameters, nullptr};
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @test(%cond: i32, %rhs: i64) -> i64 {\nentry:\n"
+          "  cbr i32 %cond, join(%rhs), join(-9223372036854775808)\n"
+          "join(%result: i64):\n  ret %result\n}\n");
+    types::Function *f = &module.functions[0];
+    abi::ir_process(&module, &target, &pass, 1);
+    assert(f->op[0].args[0].data.definition == 2);
+    assert(f->op[0].edges[0].args[0].data.definition == 1);
+    assert(f->op[0].edges[1].args[0].data.integer == -9223372036854775807L - 1);
+    assert(f->op[1].args[0].data.definition == 3);
+    abi::ir_free_module(&module);
+}
+
+static void rename_operand_to_missing_value(types::Module *ir, const types::Target *machine, void *context)
+{
+    (void)machine;
+    (void)context;
+    abi::strcpy(ir->functions[0].op[0].args[0].name, "missing");
+}
+
+#test[exit=1, stderr="test.ir:5:7: invalid IR after rename operand: undefined SSA value: missing"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_undefined_name_despite_a_previously_bound_operand(void)
+{
+    const types::IRPass pass = {"rename operand", rename_operand_to_missing_value, nullptr};
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @test(%original: i32) -> i32 {\nentry:\n  ret %original\n}\n");
+    abi::ir_process(&module, &target, &pass, 1);
 }
 
 static void break_return(types::Module *ir, const types::Target *machine, void *context)
@@ -596,9 +644,9 @@ void runs_passes_in_order(void)
     const types::IRProfile profile = {record_validation, window};
     abi::ir_process_profiled(&module, &target, passes, 2, &profile);
     assert(window[1] == 3);
-    assert(module.functions[0].op[0].args[0].integer == 42);
+    assert(module.functions[0].op[0].args[0].data.integer == 42);
     abi::ir_process(&module, &target, passes + 2, 1);
-    assert(module.functions[0].op[0].args[0].integer == 43);
+    assert(module.functions[0].op[0].args[0].data.integer == 43);
     abi::ir_process(&module, &target, passes, 0);
 }
 

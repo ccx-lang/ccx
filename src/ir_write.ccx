@@ -48,7 +48,7 @@ impl Text {
             self->append("%");
             self->append(v->name);
         } else {
-            self->decimal(v->integer);
+            self->decimal(v->data.integer);
         }
     }
 
@@ -431,14 +431,14 @@ impl HostIR {
     void operand(const types::Value *value, types::Type type)
     {
         if (value->name[0])
-            self->index("v", (unsigned)abi::ir_value(self->function, value->name));
+            self->index("v", (unsigned)value->data.definition - 1);
         else {
             self->text->append("(");
             self->text->append(host_ir_type(type));
             self->text->append(")");
             if (type == types::PTR)
                 self->text->append("(uintptr_t)");
-            self->literal(value->integer);
+            self->literal(value->data.integer);
         }
     }
 
