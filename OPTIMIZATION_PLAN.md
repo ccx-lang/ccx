@@ -570,3 +570,15 @@ collatz 保留 1/7 对样本，进程 CPU 中位数为 1543.88 → 1610.47 ms，
 使用同一候选 Stage 3 和 `adbd325` 的 Git 归档，仅切换目标包的栈调整声明。生成编译器的 `__TEXT,__text` 从 1,173,228 减至 1,168,904 字节。以同一参数执行带 `volatile` 局部变量的 `frame(41)`，指令数为 11 → 10，LLVM 20.1.8 的 `apple-m1` 模型为 13 → 11 周期。冷构建计时开始前机器空闲率连续低于 30%，该轮只记录机器码证据。[周期工具](tools/benchmark_cycles.py)
 
 固定种子 `db21de098cb7a4421f4b265607c29228882b74902544b7ad4367ed64579f1409` 用 `adbd325` 的 `aarch64-macos-lp64.target` 及同提交的共享规则和导入文件构建候选源码。命令为 `SEED build bootstrap-macos.ccx -O1 --target-file=OLD/targets/aarch64-macos-lp64.target -o TRANSITION`。过渡种子摘要为 `48ea801af767e071a2383cde686167e9a18fb9c4284af93bf8583c164be99049`。旧、新 Darwin 目标描述摘要分别为 `31c5f0496a717b8df09fd03213bfe34ee1fb08a38e82adfac8cf2c71a59c7d6b` 和 `da976e78a1c6aa488ec3645b37b4d6a7915ac27e7f574df2c410de6c5fffd017`。用过渡种子和新目标包三代自举通过，Stage 2 和 Stage 3 摘要均为 `ca11edbfff5fb26b4522eb7f99357581ea08db33e52817149d6ab81fb3fe4b5a`。本机宿主与原生回归通过，驱动的 131 个变异全部检出。
+
+### ARM64 成对保存和恢复
+
+`ef09b60` 通过 `opt.stack.pair` 将帧记录和相邻的保留寄存器槽用 `STP`、`LDP` 读写。调用夹具覆盖 `x19`、`x21` 成对传送、单寄存器、超过配对偏移范围的帧以及聚合实参副本。叶函数夹具检查无调用路径的寄存器恢复。最大正偏移 504 字节的机器字与 Clang 汇编器一致，512 字节被编码范围检查拒绝。关闭选项时保留原有指令，`-O0` 两份冷构建逐字节一致，`-O1` 的独立配置区分缓存。含 `STP`、`LDP` 的新对象也可由使用旧目标包的编译器链接并运行。[调用回归](tests/call_registers.sh) · [叶函数回归](tests/leaf_registers.sh)
+
+使用同一候选 Stage 3 和 `cbfce9f` 的 Git 归档，仅切换成对传送声明。生成编译器的 `__TEXT,__text` 从 1,170,320 减至 1,130,696 字节，下降 3.39%。`collatz(5)` 完整执行路径的指令数为 243 → 237，显式使用 SP 的访存指令由 16 降至 10。LLVM 20.1.8 的 `apple-m1` 模型两侧均为 76 周期。[周期工具](tools/benchmark_cycles.py)
+
+用生成的两份编译器对固定归档冷构建。两侧构建产物均与同一参考文件逐字节一致。首轮每侧每对执行一次，保留 2/7 对，CPU 时间同对变化为 +13.86% 和 -0.93%。复测每侧每对执行两次，保留 1/7 对，CPU 时间从 1620.19 增至 1644.26 ms。样本不足以判定整编耗时趋势。[配对工具](tools/benchmark_pair.py)
+
+固定种子 `ca11edbfff5fb26b4522eb7f99357581ea08db33e52817149d6ab81fb3fe4b5a` 用 `cbfce9f` 的目标包和上一节命令生成过渡种子 `c87fb0c0b29ab20c8f1e7db4b9956543d21a30adf293725b8ce492b5514e038c`。旧、新 Darwin 目标描述摘要分别为 `da976e78a1c6aa488ec3645b37b4d6a7915ac27e7f574df2c410de6c5fffd017` 和 `626024b25d4c31ceef0223769dede4ba38f6801c370da67b7b1d5a8e2983a096`。本机 Stage 2、Stage 3 摘要均为 `a5cd78cd11938b7bc97766a62646b45d43880c73d004dc876a32e27f5d1f9a01`。宿主与原生回归通过，驱动的 131 个变异全部检出。
+
+当前 Darwin 目标包合计 128 条规则，达到 `MAX_RULES`。下一批选指规则需要先迁移目标规则表容量。以规则索引、目标对象指纹、已有输入的机器码和原生执行结果保持一致为迁移验收。
