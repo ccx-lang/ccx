@@ -335,25 +335,81 @@ static void value(types::Parser *p, types::Value *v)
         v->data.integer = abi::number(p);
 }
 
-static unsigned args(types::Parser *p, types::Value out[types::MAX_ARGS])
+/* Chunks never move. A checkpoint includes the used prefix of its newest chunk. */
+static types::Value *edge_operands(types::EdgeOperands *pool, unsigned count)
 {
+    static_assert(sizeof(types::EdgeOperandChunk) % alignof(types::Value) == 0);
+    types::EdgeOperandChunk *chunk = pool->chunk;
+    if (!chunk || count > chunk->capacity - pool->used) {
+        unsigned capacity = chunk ? chunk->capacity * 2 : 8;
+        if (capacity > 256)
+            capacity = 256;
+        if (capacity < count)
+            capacity = count;
+        chunk = abi::host_resize(nullptr, sizeof *chunk + capacity * sizeof(types::Value));
+        chunk->previous = pool->chunk;
+        chunk->capacity = capacity;
+        pool->chunk = chunk;
+        pool->used = 0;
+    }
+    types::Value *values = (types::Value *)(chunk + 1) + pool->used;
+    pool->used += count;
+    return values;
+}
+
+extern "C" void ir_rewind_edge_operands(types::EdgeOperands *pool, types::EdgeOperands mark)
+{
+    while (pool->chunk != mark.chunk) {
+        types::EdgeOperandChunk *chunk = pool->chunk;
+        pool->chunk = chunk->previous;
+        abi::host_resize(chunk, 0);
+    }
+    pool->used = mark.used;
+}
+
+extern "C" void ir_resize_edge(types::EdgeOperands *pool, types::Edge *edge, unsigned count)
+{
+    if (count > edge->argc) {
+        types::Value *args = edge_operands(pool, count);
+        if (edge->argc)
+            abi::memcpy(args, edge->args, edge->argc * sizeof *args);
+        abi::memset(args + edge->argc, 0, (count - edge->argc) * sizeof *args);
+        edge->args = args;
+    } else if (!count) {
+        edge->args = nullptr;
+    }
+    edge->argc = count;
+}
+
+extern "C" void ir_copy_edge(types::EdgeOperands *pool, types::Edge *out, const types::Edge *source)
+{
+    types::Value *args = nullptr;
+    if (source->argc) {
+        args = edge_operands(pool, source->argc);
+        abi::memcpy(args, source->args, source->argc * sizeof *args);
+    }
+    *out = *source;
+    out->args = args;
+}
+
+static void edge(types::Parser *p, types::Function *f, types::Edge *e)
+{
+    abi::name(p, e->label);
+    if (!abi::take(p, "(") || abi::take(p, ")"))
+        return;
+    types::Value args[types::MAX_ARGS];
     unsigned count = 0;
-    if (abi::take(p, ")"))
-        return 0;
     do {
         if (count == types::MAX_ARGS)
             abi::fail(p->loc, "too many arguments", nullptr);
-        value(p, &out[count++]);
+        args[count].name[0] = 0;
+        args[count].data.integer = 0;
+        value(p, &args[count++]);
     } while (abi::take(p, ","));
     abi::expect(p, ")");
-    return count;
-}
-
-static void edge(types::Parser *p, types::Edge *e)
-{
-    abi::name(p, e->label);
-    if (abi::take(p, "("))
-        e->argc = args(p, e->args);
+    e->argc = count;
+    e->args = edge_operands(&f->edge_operands, count);
+    abi::memcpy(e->args, args, count * sizeof *args);
 }
 
 extern "C" types::Block *ir_append_block(types::Function *f, source::Location loc)
@@ -452,15 +508,15 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
         op->kind = types::UNREACHABLE;
     } else if (abi::take(p, "br")) {
         op->kind = types::BR;
-        edge(p, &op->payload.edges[0]);
+        edge(p, f, &op->payload.edges[0]);
     } else if (abi::take(p, "cbr")) {
         op->kind = types::CBR;
         op->type = type(p);
         value(p, &op->args[0]);
         abi::expect(p, ",");
-        edge(p, &op->payload.edges[0]);
+        edge(p, f, &op->payload.edges[0]);
         abi::expect(p, ",");
-        edge(p, &op->payload.edges[1]);
+        edge(p, f, &op->payload.edges[1]);
     } else if (abi::take(p, "store")) {
         op->kind = types::STORE;
         op->volatile_access = abi::take(p, "volatile");
@@ -621,6 +677,7 @@ extern "C" void ir_free_function(types::Function *f)
     abi::host_resize(f->def, 0);
     abi::host_resize(f->block, 0);
     abi::host_resize(f->op, 0);
+    ir_rewind_edge_operands(&f->edge_operands, (types::EdgeOperands){0});
     abi::memset(f, 0, sizeof *f);
 }
 

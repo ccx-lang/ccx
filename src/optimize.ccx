@@ -548,12 +548,14 @@ static void wire_scalar_edges(const Promotion *p, types::Function *f, const Scal
             unsigned dest = (unsigned)abi::ir_edge_block(f, edge);
             if (!p->new_params[dest])
                 continue;
+            unsigned next = edge->argc;
+            abi::ir_resize_edge(&f->edge_operands, edge, next + p->new_params[dest]);
             for (i = 0; i < p->slot_count; ++i) {
                 const ScalarSlot *slot = &p->slots[i];
                 types::Value *arg;
                 if (!slot->params[dest])
                     continue;
-                arg = &edge->args[edge->argc++];
+                arg = &edge->args[next++];
                 arg->loc = term->loc;
                 write_scalar_value(arg, f, p->reachable->seen[b]
                     ? &values[b * p->promoted + slot->promoted - 1] : &unused);
@@ -1132,6 +1134,7 @@ impl Liveness {
 typedef struct Rewrite {
     types::Operation *operations;
     types::Definition *definitions;
+    types::EdgeOperands edge_operands;
     unsigned op_count, def_count;
     int fast_memcpy;
 } Rewrite;
@@ -1151,10 +1154,12 @@ impl Rewrite {
     {
         abi::host_resize(f->op, 0);
         abi::host_resize(f->def, 0);
+        abi::ir_rewind_edge_operands(&f->edge_operands, (types::EdgeOperands){0});
         f->op = self->operations;
         f->op_capacity = f->operations = self->op_count;
         f->def = self->definitions;
         f->def_capacity = f->definitions = self->def_count;
+        f->edge_operands = self->edge_operands;
     }
 
     void parameters(const types::Function *f, types::Block *block, unsigned index)
@@ -1175,6 +1180,8 @@ impl Rewrite {
             abi::memcpy(op, &f->op[index], sizeof *op);
         else
             *op = f->op[index];
+        for (unsigned e = 0; e < edge_count(op); ++e)
+            abi::ir_copy_edge(&self->edge_operands, &op->payload.edges[e], &f->op[index].payload.edges[e]);
         if (defines_value(op)) {
             types::Definition *def = &self->definitions[self->def_count];
             *def = f->def[op->result];
@@ -1292,7 +1299,7 @@ static int find_forwarders(types::Function *f, const Reachability *r, const Live
     return 1;
 }
 
-static int thread_edge(const types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
+static int thread_edge(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
                        types::Edge *edge)
 {
     unsigned b = (unsigned)abi::ir_edge_block(f, edge), remaining = f->blocks;
@@ -1323,7 +1330,7 @@ static int thread_edge(const types::Function *f, const types::Edge *const forwar
         b = (unsigned)abi::ir_edge_block(f, outgoing);
     } while (forward[b]);
     abi::ir_set_edge(f, edge, b);
-    edge->argc = outgoing->argc;
+    abi::ir_resize_edge(&f->edge_operands, edge, outgoing->argc);
     for (a = 0; a < edge->argc; ++a)
         edge->args[a] = incoming[a];
     return 1;
@@ -1813,7 +1820,7 @@ static void forwarding_branch(Rewrite *out, types::Block *block, const types::Bl
     jump->kind = types::BR;
     jump->loc = block->loc;
     abi::strcpy(jump->payload.edges[0].label, dest->name);
-    jump->payload.edges[0].argc = block->argc;
+    abi::ir_resize_edge(&out->edge_operands, &jump->payload.edges[0], block->argc);
     for (unsigned a = 0; a < block->argc; ++a) {
         const types::Definition *param = &out->definitions[block->param_base + a];
         jump->payload.edges[0].args[a].loc = param->loc;
@@ -2262,8 +2269,10 @@ static int rewrite_addresses(types::Function *f, const types::IRGraph *g, const 
         out.operation(f, b, block.end - 1);
         for (e = 0; e < edge_count(term); ++e) {
             types::Edge *edge = &out.operations[out.op_count - 1].payload.edges[e];
+            unsigned next = edge->argc;
+            abi::ir_resize_edge(&out.edge_operands, edge, next + argc[e]);
             for (i = 0; i < argc[e]; ++i)
-                edge->args[edge->argc++] = args[e][i];
+                edge->args[next + i] = args[e][i];
         }
         block.first = start;
         block.end = out.op_count;
@@ -3226,14 +3235,16 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
         term->kind = types::CBR;
         term->type = types::I32;
         numbered_name(term->args[0].name, "ccx.bound.value.", names->condition);
-        term->payload.edges[1] = term->payload.edges[0];
+        abi::ir_copy_edge(&out->edge_operands, &term->payload.edges[1], &term->payload.edges[0]);
         numbered_name(term->payload.edges[1].label, "ccx.bound.fast.", names->labels[plan->head]);
     }
     if (b == plan->head) {
         types::Edge *edge = &term->payload.edges[plan->exit_edge];
+        unsigned next = edge->argc;
+        abi::ir_resize_edge(&out->edge_operands, edge, next + plan->live_count);
         for (unsigned a = 0; a < plan->live_count; ++a) {
             unsigned id = plan->live[a];
-            types::Value *value = &edge->args[edge->argc++];
+            types::Value *value = &edge->args[next + a];
             *value = (types::Value){f->def[id].loc, "", {0}};
             bound_name(value->name, names, id, clone);
         }
@@ -3599,6 +3610,7 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target 
         }
         types::Function *copy = &image->functions[image->count++];
         *copy = *f;
+        copy->edge_operands = (types::EdgeOperands){0};
         copy->def_capacity = f->definitions;
         copy->block_capacity = 1;
         copy->op_capacity = f->operations;

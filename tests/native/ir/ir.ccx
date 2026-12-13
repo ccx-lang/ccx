@@ -865,11 +865,43 @@ static void numbered_parameters(void)
     }
 }
 
+static void check_edge_operand_pool(void)
+{
+    types::Function temporary = {0};
+    types::EdgeOperands *pool = &temporary.edge_operands;
+    types::Edge before = {0}, probe = {0}, copy = {0};
+    abi::ir_resize_edge(pool, &before, 0);
+    assert(!pool->chunk && !before.args);
+    abi::ir_resize_edge(pool, &before, 1);
+    before.args[0].data.integer = 42;
+    types::EdgeOperands mark = *pool;
+    abi::ir_resize_edge(pool, &probe, 1);
+    assert(pool->chunk == mark.chunk && pool->used > mark.used);
+    abi::ir_resize_edge(pool, &probe, types::MAX_ARGS);
+    assert(pool->chunk != mark.chunk && before.args[0].data.integer == 42);
+    abi::ir_rewind_edge_operands(pool, mark);
+    assert(pool->chunk == mark.chunk && pool->used == mark.used);
+
+    abi::ir_resize_edge(pool, &before, types::MAX_ARGS);
+    assert(before.args[0].data.integer == 42 && before.args[31].data.integer == 0);
+    before.args[31].data.integer = 73;
+    abi::ir_copy_edge(pool, &copy, &before);
+    assert(copy.argc == types::MAX_ARGS && copy.args != before.args);
+    assert(copy.args[0].data.integer == 42 && copy.args[31].data.integer == 73);
+    copy.args[31].data.integer = 123;
+    assert(before.args[31].data.integer == 73);
+    abi::ir_resize_edge(pool, &copy, 0);
+    assert(!copy.argc && !copy.args);
+    abi::ir_free_function(&temporary);
+    assert(!pool->chunk && !pool->used);
+}
+
 #test
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void preserves_wide_call_and_branch_operands_in_compact_storage(void)
 {
-    static_assert(sizeof(types::Operation) < 8192);
+    static_assert(sizeof(types::Operation) < 4608);
+    check_edge_operand_pool();
     start_large();
     put("extern @wide(");
     numbered_parameters();

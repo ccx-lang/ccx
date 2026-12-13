@@ -208,12 +208,22 @@ export typedef struct {
     ValueData data;
 } Value;
 
+export typedef struct EdgeOperandChunk {
+    struct EdgeOperandChunk *previous;
+    unsigned capacity;
+} EdgeOperandChunk;
+
+export typedef struct {
+    EdgeOperandChunk *chunk;
+    unsigned used;
+} EdgeOperands;
+
 export typedef struct {
     char label[NAME_SIZE];
     unsigned argc;
     /* One-based destination in the current block table. Zero means unresolved. */
     unsigned block;
-    Value args[MAX_ARGS];
+    Value *args;
 } Edge;
 
 export typedef struct {
@@ -290,6 +300,7 @@ export typedef struct {
     Definition *def;
     Block *block;
     Operation *op;
+    EdgeOperands edge_operands;
     unsigned def_capacity, block_capacity, op_capacity;
     size_t offset, size;
     /* Win64 unwind offsets point to the instruction ends, relative to the function.

@@ -2361,11 +2361,13 @@ static CType unevaluated_type(Frontend *c, source::Location loc)
     operations = f->operations;
     definitions = f->definitions;
     blocks = f->blocks;
+    types::EdgeOperands edge_mark = f->edge_operands;
     c->coverage = nullptr;
     t = unary(c).type;
     c->coverage = coverage;
     discard_temporary_globals(c, globals);
     if (!temporary) {
+        abi::ir_rewind_edge_operands(&f->edge_operands, edge_mark);
         f->operations = operations;
         f->definitions = definitions;
         f->blocks = blocks;
@@ -3544,7 +3546,7 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
 {
     types::Operation *op = c->jump(id, loc);
-    op->payload.edges[0].argc = 1;
+    abi::ir_resize_edge(&c->fn->edge_operands, &op->payload.edges[0], 1);
     op->payload.edges[0].args[0] = v;
 }
 
@@ -4947,6 +4949,7 @@ static Expr probe_assignment_target(Frontend *c)
 {
     types::Function *f = c->fn;
     unsigned operations = f->operations, definitions = f->definitions, blocks = f->blocks;
+    types::EdgeOperands edge_mark = f->edge_operands;
     unsigned references = c->unit->usage.reference_count, globals = c->module->global_count;
     int active = c->block;
     types::Block block = f->block[active];
@@ -4959,6 +4962,7 @@ static Expr probe_assignment_target(Frontend *c)
     c->coverage = coverage;
     c->unit->usage.reference_count = references;
     discard_temporary_globals(c, globals);
+    abi::ir_rewind_edge_operands(&f->edge_operands, edge_mark);
     f->operations = operations;
     f->definitions = definitions;
     f->blocks = blocks;
