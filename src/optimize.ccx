@@ -45,7 +45,7 @@ static void reachable(Reachability *r, const types::Function *f)
     for (i = 0; i < r->count; ++i) {
         const types::Operation *term = &f->op[f->block[r->sequence[i]].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->edges[e]);
             r->entry_targeted |= dest == 0;
             if (!r->seen[dest]) {
                 r->seen[dest] = 1;
@@ -215,7 +215,7 @@ static void collect_stack_objects(Promotion *p, const types::Function *f, int sp
         const types::Block *block = &f->block[b];
         const types::Operation *term = &f->op[block->end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->edges[e]);
             p->successors[b][e] = (types::uint16_t)(dest + 1);
             if (!p->predecessor[dest])
                 p->predecessor[dest] = (types::uint16_t)(b + 1);
@@ -492,7 +492,7 @@ static void wire_scalar_edges(const Promotion *p, types::Function *f, const Scal
         types::Operation *term = &f->op[f->block[b].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
             types::Edge *edge = &term->edges[e];
-            unsigned dest = (unsigned)abi::ir_block(f, edge->label);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, edge);
             if (!p->new_params[dest])
                 continue;
             for (i = 0; i < p->slot_count; ++i) {
@@ -1239,7 +1239,7 @@ static int find_forwarders(types::Function *f, const Reachability *r, const Live
 static int thread_edge(const types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
                        types::Edge *edge)
 {
-    unsigned b = (unsigned)abi::ir_block(f, edge->label), remaining = f->blocks;
+    unsigned b = (unsigned)abi::ir_edge_block(f, edge), remaining = f->blocks;
     const types::Value *incoming = edge->args;
     const types::Edge *outgoing;
     types::Value buffer[2][types::MAX_ARGS];
@@ -1264,9 +1264,9 @@ static int thread_edge(const types::Function *f, const types::Edge *const forwar
         }
         incoming = buffer[slot];
         slot ^= 1;
-        b = (unsigned)abi::ir_block(f, outgoing->label);
+        b = (unsigned)abi::ir_edge_block(f, outgoing);
     } while (forward[b]);
-    abi::strcpy(edge->label, outgoing->label);
+    abi::ir_set_edge(f, edge, b);
     edge->argc = outgoing->argc;
     for (a = 0; a < edge->argc; ++a)
         edge->args[a] = incoming[a];
@@ -1320,7 +1320,7 @@ static int loop_graph(LoopGraph *g, const types::Function *f)
     for (b = 0; b < f->blocks; ++b) {
         const types::Operation *term = &f->op[f->block[b].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_block(f, term->edges[e].label);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->edges[e]);
             unsigned slot = 2 * b + e;
             g->target[slot] = (types::uint16_t)(dest + 1);
             g->next[slot] = g->incoming[dest];

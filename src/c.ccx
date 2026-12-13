@@ -1693,7 +1693,7 @@ impl Frontend {
     types::Operation *jump(unsigned id, source::Location loc)
     {
         types::Operation *op = self->append(loc, types::BR);
-        abi::strcpy(op->edges[0].label, self->fn->block[id].name);
+        abi::ir_set_edge(self->fn, &op->edges[0], id);
         self->end_block();
         return op;
     }
@@ -1794,8 +1794,8 @@ impl Frontend {
         op->source_operation = origin;
         op->type = lower_type(self, test.type, loc);
         op->args[0] = truth;
-        abi::strcpy(op->edges[0].label, self->fn->block[yes].name);
-        abi::strcpy(op->edges[1].label, self->fn->block[no].name);
+        abi::ir_set_edge(self->fn, &op->edges[0], yes);
+        abi::ir_set_edge(self->fn, &op->edges[1], no);
         self->end_block();
     }
 }
@@ -4897,7 +4897,7 @@ static void finish_heap_gotos(Frontend *c)
             if (scope != label->heap_scope)
                 abi::fail(loc, "goto skips managed initialization", label->name);
             unsigned cleanup = c->new_block(loc);
-            abi::strcpy(c->fn->op[site->branch].edges[0].label, c->fn->block[cleanup].name);
+            abi::ir_set_edge(c->fn, &c->fn->op[site->branch].edges[0], cleanup);
             c->enter_block(cleanup);
             for (scope = site->scope; scope != label->heap_scope; scope = flow->heap_scopes[scope - 1].parent)
                 managed_fields(c, flow->heap_scopes[scope - 1].owner, 1, loc);

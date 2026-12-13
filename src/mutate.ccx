@@ -314,7 +314,7 @@ static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
         unsigned count = !last ? 0 : last->kind == types::CBR ? 2 : last->kind == types::BR;
         next[2 * b] = next[2 * b + 1] = -1;
         for (e = 0; e < count; ++e)
-            next[2 * b + e] = abi::ir_block(fn, last->edges[e].label);
+            next[2 * b + e] = abi::ir_edge_block(fn, &last->edges[e]);
     }
     abi::memset(cyclic, 0, fn->operations);
     for (b = 0; b < fn->blocks; ++b) {
@@ -343,7 +343,7 @@ static void mark_cycles(const types::Function *fn, unsigned char *cyclic)
    Returning to the edited jump just repeats the search from the replacement destination. */
 static int escape_after_break(const types::Function *fn, const types::Operation *jump, unsigned destination)
 {
-    int exit = abi::ir_block(fn, jump->edges[0].label);
+    int exit = abi::ir_edge_block(fn, &jump->edges[0]);
     unsigned char seen[types::MAX_BLOCKS] = {0};
     unsigned pending[types::MAX_BLOCKS], count = 1;
     pending[0] = destination;
@@ -363,7 +363,7 @@ static int escape_after_break(const types::Function *fn, const types::Operation 
             end = first + 1;
         }
         for (edge = first; edge < end; ++edge) {
-            int next = abi::ir_block(fn, last->edges[edge].label);
+            int next = abi::ir_edge_block(fn, &last->edges[edge]);
             if (next >= 0 && !seen[next]) {
                 seen[next] = 1;
                 pending[count++] = (unsigned)next;
@@ -390,7 +390,7 @@ static const types::Operation *direct_loop_jump(const types::Function *fn, const
     const types::Operation *jump;
     if (condition->kind != types::CBR || condition->source_operation != types::SOURCE_IF)
         return nullptr;
-    yes = abi::ir_block(fn, condition->edges[0].label);
+    yes = abi::ir_edge_block(fn, &condition->edges[0]);
     if (yes < 0)
         return nullptr;
     arm = &fn->block[yes];
@@ -409,7 +409,7 @@ static int pure_logical_literal(const types::Function *fn, const types::Operatio
                                 const types::Operation *right)
 {
     const types::Operation *truth = defining(fn, &right->edges[0].args[0]);
-    int evaluated = abi::ir_block(fn, left->edges[disjunction].label);
+    int evaluated = abi::ir_edge_block(fn, &left->edges[disjunction]);
     types::int64_t literal;
     return evaluated >= 0 && truth && truth == &fn->op[fn->block[evaluated].first] && truth + 1 == right &&
            truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") && is_literal(&truth->args[1], 0) &&
@@ -923,7 +923,7 @@ impl Scan {
             const types::Value *value = &op->edges[0].args[0];
             const types::Operation *truth = defining(self->fn, value);
             types::int64_t literal;
-            int join = abi::ir_block(self->fn, edge->label);
+            int join = abi::ir_edge_block(self->fn, edge);
             if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0) ||
                 (literal_operand(self->fn, &left->args[0], &literal) && (literal != 0) == disjunction) ||
                 pure_logical_literal(self->fn, left, disjunction, op))
@@ -1055,7 +1055,7 @@ static unsigned logical_values(const types::Function *fn, LogicalValue *out)
         int join;
         if (op->kind != types::BR || op->source_operation != types::SOURCE_LOGICAL || op->edges[0].argc != 1)
             continue;
-        join = abi::ir_block(fn, op->edges[0].label);
+        join = abi::ir_edge_block(fn, &op->edges[0]);
         if (join < 0 || fn->block[join].argc != 1)
             continue;
         value = fn->def[fn->block[join].param_base].name;
@@ -1226,22 +1226,22 @@ impl Path {
         types::Operation *op = self->op(loc, types::CBR);
         op->type = types::I32;
         op->args[0] = value;
-        abi::strcpy(op->edges[0].label, self->fn->block[yes].name);
-        abi::strcpy(op->edges[1].label, self->fn->block[no].name);
+        abi::ir_set_edge(self->fn, &op->edges[0], yes);
+        abi::ir_set_edge(self->fn, &op->edges[1], no);
         self->end();
     }
 
     void jump(source::Location loc, unsigned join)
     {
         types::Operation *op = self->op(loc, types::BR);
-        abi::strcpy(op->edges[0].label, self->fn->block[join].name);
+        abi::ir_set_edge(self->fn, &op->edges[0], join);
         self->end();
     }
 
     void merge_result(source::Location loc, unsigned join, types::Value value)
     {
         types::Operation *op = self->op(loc, types::BR);
-        abi::strcpy(op->edges[0].label, self->fn->block[join].name);
+        abi::ir_set_edge(self->fn, &op->edges[0], join);
         op->edges[0].argc = 1;
         op->edges[0].args[0] = value;
         self->end();

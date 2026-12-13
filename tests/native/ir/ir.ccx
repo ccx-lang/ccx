@@ -529,6 +529,11 @@ static void check_module_lookups(void)
         /* An empty block has no terminator to follow. */
         g->block[1].first = g->block[1].end;
         assert(abi::ir_block_reachable(g, 1) == 1 && abi::ir_block_reachable(g, 3) == 0);
+        types::Edge *edge = &g->op[g->block[0].end - 1].edges[1];
+        assert(!edge->block);
+        abi::ir_set_edge(g, edge, 2);
+        assert(edge->block == 3 && !abi::strcmp(edge->label, "b"));
+        assert(abi::ir_block_reachable(g, 2) == 1);
     }
     abi::ir_free_module(&module);
     assert(!module.count && !module.global_count && !module.relocations && !module.relocation_count);
@@ -993,9 +998,32 @@ void rejects_duplicate_numbered_name_in_another_slot(void)
                  "  %v1 = add.wrap.i32 40, 2\n  ret %v1\n}\n");
 }
 
-#test[exit=1]
+#test[exit=1, stderr="test.ir:5:3: unknown branch destination: nowhere"]
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
-void rejects_unknown_branch_destination(void) { check_body("  br nowhere\n", ""); }
+void rejects_unknown_branch_destination(void)
+{
+    check_module("func @branch() -> void {\nentry:\n  br done\ndone:\n  ret\n}\n");
+    types::Edge *edge = &function("branch")->op[0].edges[0];
+    assert(edge->block == 2);
+    abi::strcpy(edge->label, "nowhere");
+    abi::ir_validate(&module);
+}
+
+static void duplicate_block(types::Module *m, const types::Target *target, void *context)
+{
+    (void)target;
+    (void)context;
+    abi::strcpy(m->functions[0].block[1].name, m->functions[0].block[2].name);
+}
+
+#test[exit=1, stderr="test.ir:8:1: invalid IR after duplicate block: duplicate basic block: done"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_duplicate_block_from_pass(void)
+{
+    parse("ir 1\ntarget riscv64-linux-lp64\nfunc @branch() -> void {\nentry:\n  br done\nleft:\n  ret\ndone:\n  ret\n}\n");
+    const types::IRPass pass = {"duplicate block", duplicate_block, 0};
+    abi::ir_process(&module, 0, &pass, 1);
+}
 
 #test[exit=1]
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]

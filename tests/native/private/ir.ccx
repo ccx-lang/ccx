@@ -105,12 +105,24 @@ void intersects_only_reachable_predecessors(void)
                        "done:\n  ret %value\n}\n";
     abi::parser_init(&parser, "dominators.ir", text);
     abi::ir_parse(m, &parser);
+    types::Function *f = &m->functions[0];
+    types::Edge *left = &f->op[f->block[2].end - 1].edges[0];
+    assert(!left->block && abi::ir_edge_block(f, left) == 3);
     abi::ir_validate(m);
+    assert(left->block == 4);
     BlockSet sets[8];
-    dominance(&m->functions[0], sets, nullptr);
+    dominance(f, sets);
     assert(sets[0].word[0] == 1 && sets[1].word[0] == 3 && sets[2].word[0] == 7);
     assert(sets[3].word[0] == 15 && sets[4].word[0] == 23 && sets[5].word[0] == ~0ULL);
     assert(sets[6].word[0] == 71 && sets[7].word[0] == 199);
+
+    /* Reordering blocks can leave a copied edge's old index in range. */
+    types::Block previous = f->block[3];
+    f->block[3] = f->block[4];
+    f->block[4] = previous;
+    assert(abi::ir_edge_block(f, left) == 4);
+    abi::ir_validate(m);
+    assert(left->block == 5);
     abi::ir_free_module(m);
     abi::host_resize(m, 0);
 }
