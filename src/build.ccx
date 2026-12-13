@@ -912,6 +912,18 @@ static void record_ir_pass(void *context, const char *scope, const char *name, u
     text->append("\n", 1);
 }
 
+static void record_ir_analysis(void *context, const char *name, unsigned hits, unsigned rebuilds)
+{
+    HostText *text = (HostText *)context;
+    text->append("analysis ", 9);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(hits);
+    text->append(" ", 1);
+    text->decimal(rebuilds);
+    text->append("\n", 1);
+}
+
 impl BuildStats {
     void record_module(const char *name, const char *result)
     {
@@ -1961,7 +1973,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         check_mutation_scopes(ir, &owners, build.order, tests);
     }
     if (stats->enabled) {
-        const types::IRProfile profile = {record_ir_pass, &stats->passes};
+        const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis};
         stats->source_analysis = abi::host_monotonic_ns() - begin;
         abi::ir_prepare_source_profiled(ir, t, optimization, &owners, &profile);
     } else {

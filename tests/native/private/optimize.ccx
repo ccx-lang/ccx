@@ -3,6 +3,98 @@ module ccx.optimize;
 static types::Module inline_module;
 
 #test
+#mutate[rebuild_analysis, arithmetic, comparison, bitwise, return, unary]
+#mutate[preserve_analyses, arithmetic, comparison, bitwise, return, unary]
+#mutate[clean_control_flow, arithmetic, comparison, bitwise, return, unary]
+#mutate[simplify_branches, arithmetic, comparison, bitwise, return, unary]
+void reuses_control_flow_until_fold_or_compaction(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "analysis.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @effect() -> void;\n"
+        "func @f(%cond: i32, %input: i32) -> i32 {\nentry:\n"
+        "  %slot = alloc 4, 4\n  store i32 %slot, %input, align 4\n  br head\n"
+        "head:\n  %saved = load i32 %slot, align 4\n  cbr i32 %cond, busy, done\n"
+        "busy:\n  call void @effect()\n  br head\ndone:\n  ret %saved\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = &m->functions[1];
+    PassState state = {0};
+    state.pointer_width = 8;
+    ControlFlowAnalysis *analysis = &state.flow;
+    assert(analyze_reachability(analysis, f)->count == 4);
+    const LoopGraph *graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 3 && graph->target[3] == 4 && graph->may_loop);
+    assert(analyze_loop_order(analysis, graph)->header[1]);
+
+    preserve_analyses(analysis, promote_locals(f, &state));
+    preserve_analyses(analysis, propagate_values(f, &state));
+    assert(analysis->counts[ANALYSIS_REACHABILITY].hits == 2);
+    assert(analysis->counts[ANALYSIS_REACHABILITY].rebuilds == 1);
+    graph = analyze_loop_graph(analysis, f);
+    analyze_loop_order(analysis, graph);
+    assert(analysis->counts[ANALYSIS_LOOP_GRAPH].hits == 1);
+    assert(analysis->counts[ANALYSIS_LOOP_ORDER].hits == 1);
+
+    unsigned operations = f->operations;
+    unsigned preserved = eliminate_dead_code(f, &state);
+    assert(preserved == PRESERVE_CONTROL_FLOW && f->blocks == 4 && f->operations < operations);
+    preserve_analyses(analysis, preserved);
+    graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 3 && graph->target[3] == 4);
+    assert(analysis->counts[ANALYSIS_LOOP_GRAPH].hits == 2);
+    abi::memset(state.removed, 0, sizeof state.removed);
+
+    types::Operation *test = &f->op[f->block[1].end - 1];
+    test->args[0].name[0] = 0;
+    test->args[0].data.integer = 0;
+    preserve_analyses(analysis, simplify_branches(f, &state));
+    const Reachability *reachable = analyze_reachability(analysis, f);
+    assert(f->blocks == 4 && reachable->count == 3 && !reachable->seen[2]);
+    graph = analyze_loop_graph(analysis, f);
+    assert(graph->target[2] == 4 && !graph->target[3]);
+    assert(!analyze_loop_order(analysis, graph)->header[1]);
+
+    preserve_analyses(analysis, eliminate_dead_code(f, &state));
+    assert(f->blocks == 3 && analyze_reachability(analysis, f)->seen[2]);
+    assert(analyze_loop_graph(analysis, f)->target[2] == 3);
+    assert(analysis->counts[ANALYSIS_REACHABILITY].rebuilds == 3);
+    assert(analysis->counts[ANALYSIS_LOOP_GRAPH].rebuilds == 3);
+    assert(analysis->counts[ANALYSIS_LOOP_ORDER].rebuilds == 2);
+    abi::ir_validate(m);
+    abi::ir_free_module(m);
+}
+
+#test
+#mutate[thread_successors, arithmetic, comparison, bitwise, return, unary]
+#mutate[clean_control_flow, arithmetic, comparison, bitwise, return, unary]
+void refreshes_incoming_edges_when_only_a_duplicate_branch_folds(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "duplicates.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @effect() -> void;\n"
+        "func @f(%cond: i32) -> void {\nentry:\n"
+        "  cbr i32 %cond, effect, effect\n"
+        "effect:\n  call void @effect()\n  br spin\nspin:\n  br spin\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = &m->functions[1];
+    PassState state = {0};
+    const LoopGraph *graph = analyze_loop_graph(&state.flow, f);
+    assert(graph->incoming[1] == 2 && graph->next[1] == 1);
+    preserve_analyses(&state.flow, simplify_control_flow(f, &state));
+    graph = analyze_loop_graph(&state.flow, f);
+    assert(f->blocks == 3 && f->op[0].kind == types::BR);
+    assert(graph->incoming[1] == 1 && !graph->next[0]);
+    assert(state.flow.counts[ANALYSIS_LOOP_GRAPH].rebuilds == 2);
+    abi::ir_free_module(m);
+}
+
+#test
 #mutate[reserve_heap_loop, arithmetic, comparison, bitwise, return, unary]
 void reserves_heap_loop_rewrites_at_ir_limits(void)
 {

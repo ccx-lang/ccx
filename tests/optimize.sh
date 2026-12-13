@@ -318,9 +318,11 @@ test "$(grep -c '^pass ' "$tmp/stats")" -eq 1
 "$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/first"
 grep -q '^generated 1$' "$tmp/stats"
 grep -q '^reused 0$' "$tmp/stats"
+grep -qx 'analysis reachability 1 1' "$tmp/stats"
 "$ccx" build "$tmp/build.ccx" -O1 --cache-dir="$tmp/cache" --stats="$tmp/stats" -o "$tmp/warm"
 cmp "$tmp/first" "$tmp/warm"
 grep -q '^reused 1$' "$tmp/stats"
+if grep -q '^analysis ' "$tmp/stats"; then exit 1; fi
 if cmp -s "$tmp/default" "$tmp/first"; then exit 1; fi
 run_target riscv64-linux-lp64 "$tmp/warm"
 "$ccx" build "$tmp/build.ccx" -O1 --emit=obj -o "$tmp/module.o"
