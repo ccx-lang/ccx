@@ -17,7 +17,6 @@ static void load(types::Target *target, const char *path)
 {
     types::Parser p;
     char *text = abi::host_read(path);
-    abi::memset(target, 0, sizeof *target);
     abi::parser_init(&p, path, text);
     abi::target_parse(target, &p);
     abi::host_resize(text, 0);
@@ -58,7 +57,6 @@ export extern "C" int parse_edited(types::Target *target, const char *path, cons
         text = replaced(text, again, then);
     if (!text)
         return 0;
-    abi::memset(target, 0, sizeof *target);
     abi::parser_init(&p, name ? name : path, text);
     abi::target_parse(target, &p);
     abi::host_resize(text, 0);
@@ -158,10 +156,10 @@ export extern "C" const char *verify_rule_lookup(types::Target *target)
 {
     const types::Rule *first, *last;
     load(target, "targets/riscv64-linux-lp64.target");
-    if (target->rule_count < 2 || target->rule_count >= types::MAX_RULES)
+    if (target->rules.count < 2)
         return "RV64 rule count";
-    first = &target->rules[0];
-    last = &target->rules[target->rule_count - 1];
+    first = &target->rules.entries[0];
+    last = &target->rules.entries[target->rules.count - 1];
     if (abi::target_rule(target, first->name) != first)
         return "first rule lookup";
     if (abi::target_rule(target, last->name) != last)
@@ -308,8 +306,8 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         const types::Rule *rule;
         char relocations[64], *table, *imports;
         load(target, targets[i].base);
-        instructions = target->instruction_count;
-        rules = target->rule_count;
+        instructions = target->instructions.count;
+        rules = target->rules.count;
         abi::strcpy(relocations, targets[i].base);
         abi::strcat(relocations, ".reloc");
         table = abi::host_read(relocations);
@@ -321,7 +319,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         if (target->format != types::OBJECT_MACHO || target->machine != targets[i].machine ||
             target->min_os != 0x0b0000 || abi::target_layout(target) != 0x01040808)
             return "Mach-O target header";
-        if (target->instruction_count != instructions + targets[i].instructions || target->rule_count != rules + targets[i].rules)
+        if (target->instructions.count != instructions + targets[i].instructions || target->rules.count != rules + targets[i].rules)
             return "Mach-O target extends the imported machine rules";
         if (target->optimization.vector_sum_alignment != (i == 0 ? 32U : 0U) ||
             target->optimization.vector_sum_interleave != (unsigned)(i == 0) ||
@@ -365,7 +363,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
                 return "ARM64 import stub encoding";
             const types::Rule *add = abi::target_rule(target, "add.wrap.i64.reg");
             if (target->registers.leaf != 0x3f000ULL || target->registers.preserved != 0x1ff80000ULL ||
-                !add || !target->registers.direct_instructions[add->steps[0].instruction])
+                !add || !target->instructions.entries[add->steps[0].instruction].direct)
                 return "ARM64 optimization register masks";
             const types::Rule *sum = abi::target_rule(target, "sum.chunk");
             types::int64_t vector_args[types::MAX_OPERANDS] = {10};
@@ -375,7 +373,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             abi::target_encode(target, sum, vector_args, here, code->bytes);
             if (abi::memcmp(code->bytes, chunk, sizeof chunk) || !untouched(code->bytes, 12, 16, 0xa5))
                 return "ARM64 vector sum chunk encoding";
-            const types::Rule *pair = &target->rules[target->optimization.stack_pair - 1];
+            const types::Rule *pair = &target->rules.entries[target->optimization.stack_pair - 1];
             types::int64_t pair_args[types::MAX_OPERANDS] = {19, 21, 504, 0};
             if (abi::target_word(target, pair, pair_args, here) != 0xa91fd7f3U)
                 return "ARM64 register pair store at maximum offset";
@@ -390,7 +388,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
                 unsigned index = target->optimization.stack_adjust[adjustment];
                 if (!index)
                     return "ARM64 immediate stack adjustment rule";
-                const types::Rule *stack = &target->rules[index - 1];
+                const types::Rule *stack = &target->rules.entries[index - 1];
                 types::int64_t stack_args[types::MAX_OPERANDS] = {adjustment == types::STACK_SUBTRACT ? 4095 : 4095L << 12};
                 abi::target_encode(target, stack, stack_args, here, code->bytes);
                 if (abi::get_le(code->bytes, 4) != stack_words[adjustment])

@@ -30,9 +30,10 @@ static void load_target(void)
 {
     const char *path = "targets/riscv64-linux-lp64.target";
     types::Parser p;
-    abi::memset(&target, 0, sizeof target);
-    abi::parser_init(&p, path, abi::host_read(path));
+    char *description = abi::host_read(path);
+    abi::parser_init(&p, path, description);
     abi::target_parse(&target, &p);
+    abi::host_resize(description, 0);
 }
 
 static void parse(const char *text)

@@ -1457,7 +1457,8 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
         abi::put_le(registers, target->registers.leaf, 8);
         abi::put_le(registers + 8, target->registers.preserved, 8);
         abi::digest_update(&digest, registers, sizeof registers);
-        abi::digest_update(&digest, target->registers.direct_instructions, sizeof target->registers.direct_instructions);
+        for (unsigned i = 0; i < target->instructions.count; ++i)
+            abi::digest_update(&digest, &target->instructions.entries[i].direct, 1);
     }
     if (options->optimization == types::OPT_BASIC &&
         (target->optimization.vector_sum_alignment || target->optimization.compare_flags ||

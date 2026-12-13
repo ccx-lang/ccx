@@ -335,24 +335,32 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 96% (518 killed, 18 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (543 killed, 26 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
+ccx.target::aarch64_darwin_optimizations ret -> ret 1
 ccx.target::encode_step lt.u -> lt-or-equal
 ccx.target::encode_step shr.u.i64 -> shr.s.i64
+ccx.target::import_rules add.wrap.i32 -> sub.wrap.i32
 ccx.target::import_rules add.wrap.i64 -> sub.wrap.i64
+ccx.target::import_rules lt.u -> lt-or-equal
 ccx.target::instruction_id lt.u -> lt-or-equal
+ccx.target::parse_instruction div.u.i64 -> mul.wrap.i64
+ccx.target::parse_instruction lt.u -> lt-or-equal
+ccx.target::parse_instruction lt.u -> lt-or-equal
+ccx.target::parse_instruction lt.u -> lt-or-equal
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
+ccx.target::parse_rule lt.u -> lt-or-equal
+ccx.target::parse_stack_adjustment shl.i64 -> shr.u.i64
 ccx.target::read_elf_relocations add.wrap.i64 -> sub.wrap.i64
 ccx.target::read_elf_relocations lt.u -> lt-or-equal
 ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::rule_inputs lt.u -> lt-or-equal
 ccx.target::step_fits lt.u -> lt-or-equal
 ccx.target::validate_rules logical not -> drop logical not
-ccx.target::validate_rules lt.u -> lt-or-equal
 ccx.target::validate_rules lt.u -> lt-or-equal
 put_le shr.u.i64 -> shr.s.i64
 target_fits lt.u -> lt-or-equal
@@ -362,6 +370,8 @@ ROWS
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
+    ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
+    ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
 # The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
 reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'

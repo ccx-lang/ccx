@@ -142,11 +142,10 @@ static void ir_coverage(void)
         check(has_operation(types::CAST, casts[i], abi::strlen(casts[i])), "fixture covers the cast operation");
     for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
         char *description = abi::host_read(targets[i]);
-        abi::memset(&target, 0, sizeof target);
         abi::parser_init(&p, targets[i], description);
         abi::target_parse(&target, &p);
-        for (unsigned j = 0; j < target.rule_count; ++j) {
-            const char *name = target.rules[j].name;
+        for (unsigned j = 0; j < target.rules.count; ++j) {
+            const char *name = target.rules.entries[j].name;
             types::size_t length = abi::strlen(name);
             if (length > 8 && (!abi::strcmp(name + length - 8, ".i32.reg") || !abi::strcmp(name + length - 8, ".i64.reg")) &&
                 !has_operation(types::BINARY, name, length - 4)) {
@@ -182,7 +181,7 @@ static void bare_options(void)
 {
     types::ElfOptions options = {0};
     source::Location loc = {0};
-    abi::memset(&target, 0, sizeof target);
+    abi::target_reset(&target);
     target.format = types::OBJECT_ELF;
     abi::strcpy(target.os, "none");
     check(abi::set_elf_option(&options, "entry-symbol", "boot", loc), "recognize bare ELF entry option");
@@ -219,5 +218,6 @@ int main(int argc, char **argv)
             ran++;
         }
     }
+    abi::target_reset(&target);
     return ran ? 0 : 3;
 }

@@ -245,6 +245,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
 int main(int argc, char **argv)
 {
     const char *path = nullptr;
+    int result = 0;
     switch (cli::ccx_cli_command(argc, argv, &path)) {
     case cli::VERSION: {
         const char *version = abi::ccx_version();
@@ -254,16 +255,21 @@ int main(int argc, char **argv)
         return 0;
     }
     case cli::TEST:
-        return run_test_command(argc, argv);
+        result = run_test_command(argc, argv);
+        break;
     case cli::BUILD:
-        return run_build_command(argc, argv);
+        result = run_build_command(argc, argv);
+        break;
     case cli::TARGET_CHECK:
         choose_target(nullptr, path, nullptr, nullptr, nullptr, 0, 1);
-        return 0;
+        break;
     default: {
         struct cli::CompileCommand command;
         cli::ccx_cli_read_compile(argc, argv, &command);
-        return run_compile_command(&command);
+        result = run_compile_command(&command);
+        break;
     }
     }
+    abi::target_reset(&target);
+    return result;
 }

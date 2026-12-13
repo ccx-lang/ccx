@@ -168,8 +168,10 @@ void inlines_only_bodies_from_directly_imported_active_modules(void)
     types::Target *target = abi::host_resize(nullptr, sizeof *target);
     abi::memset(target, 0, sizeof *target);
     const char *target_path = "targets/riscv64-linux-lp64.target";
-    abi::parser_init(&parser, target_path, abi::host_read(target_path));
+    char *description = abi::host_read(target_path);
+    abi::parser_init(&parser, target_path, description);
     abi::target_parse(target, &parser);
+    abi::host_resize(description, 0);
 
     types::SourceModule provider = {0}, other = {0}, caller = {0}, outsider = {0}, cached = {0}, ignored = {0};
     abi::parser_init(&parser, "provider.ir", "ir 1\ntarget riscv64-linux-lp64\n"
@@ -239,6 +241,7 @@ void inlines_only_bodies_from_directly_imported_active_modules(void)
     abi::ir_free_module(m);
     abi::host_resize(provider.inline_data, 0);
     abi::host_resize(other.inline_data, 0);
+    abi::target_reset(target);
     abi::host_resize(target, 0);
 }
 

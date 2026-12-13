@@ -110,6 +110,10 @@ awk -v insns="$tmp/shared.insns" -v rules="$tmp/shared.rules" '
         close(rules)
         core_rules = 1
     }
+    /^opt\.move\.wide / {
+        print "abi.leaf.registers 12 13;"
+        print "abi.direct.instructions addi;"
+    }
     { print }
 ' "$tmp/wide-only.target" > "$tmp/wide-base.target"
 sed 's/^rules\.from aarch64-linux-lp64;/rules.from wide-base;/; /^insn br /d; /^rule import\./d' \
@@ -185,21 +189,32 @@ fi
 "$ccx" --target-file="$tmp/plain.target" --emit=exe "$tmp/wide-only-main.o" -o "$tmp/from-wide-only"
 "$tmp/from-wide-only"
 
-# Put an instruction used by direct selection above the old 64-entry limit.
+# Grow both source tables to 128 entries, then grow them again in the importer.
 mkdir "$tmp/expanded"
 cp targets/libsystem.imports "$tmp/expanded/"
-sed '/^rule add\.wrap\.i64\.imm /d' targets/aarch64-linux-lp64.target > "$tmp/expanded/aarch64-linux-lp64.target"
-sed '/^opt\.multiply\.add /,/^}$/d; /^opt\.logical\.shift /,/^}$/d; /^opt\.stack\.pair /,/^}$/d; /^opt\.stack\.adjust /,/^}$/d' \
-    "targets/$target.target" | awk '
+awk '
+    /^rule add\.wrap\.i64\.imm / { next }
+    /^insn / { ++instructions }
+    /^rule / {
+        if (!rules)
+            for (; instructions < 128; ++instructions)
+                print "insn pad.shared." instructions " 0xd503201f () { }"
+        ++rules
+    }
+    { print }
+    END {
+        for (; rules < 128; ++rules)
+            print "rule pad.shared." rules " pad.shared.127 ();"
+    }
+' targets/aarch64-linux-lp64.target > "$tmp/expanded/aarch64-linux-lp64.target"
+awk '
     /^rule import\.stub / {
-        for (i = 0; i < 11; ++i)
-            print "insn pad.wide." i " 0xd503201f () { }"
         print "insn addi.wide 0x91000000 (u 5 0, u 5 0, u 12 0) { 0 5 0 0; 5 5 1 0; 10 12 2 0; }"
     }
     /^abi\.leaf\.registers / { print "rule add.wrap.i64.imm addi.wide ($0, $1, $2);" }
     /^abi\.direct\.instructions / { sub(/ addi /, " addi.wide ") }
     { print }
-' > "$tmp/expanded/$target.target"
+' "targets/$target.target" > "$tmp/expanded/$target.target"
 cat > "$tmp/direct.ir" <<'SOURCE'
 ir 1
 target aarch64-macos-lp64
@@ -212,11 +227,36 @@ SOURCE
 "$ccx" --target="$target" --emit=bin -O1 "$tmp/direct.ir" -o "$tmp/direct.bin"
 "$ccx" --target-file="$tmp/expanded/$target.target" --emit=bin -O1 "$tmp/direct.ir" -o "$tmp/expanded.bin"
 cmp "$tmp/direct.bin" "$tmp/expanded.bin"
+"$ccx" --target-file="$tmp/expanded/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/expanded-literal.o"
+run_object "$tmp/expanded-literal.o"
+otool -s __TEXT __text "$tmp/expanded-literal.o" | sed '1d' > "$tmp/expanded.bytes"
+cmp "$tmp/expected.bytes" "$tmp/expanded.bytes"
 
-sed '/^opt\.move\.wide /a\
-  insn pad.wide.overflow 0xd503201f () { }
-' "$tmp/expanded/$target.target" > "$tmp/expanded/overflow.target"
-if "$ccx" --target-file="$tmp/expanded/overflow.target" --emit=bin -O1 "$tmp/direct.ir" -o "$tmp/overflow.bin" 2>"$tmp/error"; then
+sed '/^abi\.direct\.instructions /s/ addi\.wide / /' "$tmp/expanded/$target.target" > "$tmp/expanded/indirect.target"
+"$ccx" --target-file="$tmp/expanded/indirect.target" --emit=bin -O1 "$tmp/direct.ir" -o "$tmp/expanded-indirect.bin"
+if cmp -s "$tmp/expanded.bin" "$tmp/expanded-indirect.bin"; then exit 1; fi
+"$ccx" build "$tmp/main.build" --target-file="$tmp/expanded/$target.target" -O1 \
+    --cache-dir="$tmp/expanded-cache" -o "$tmp/expanded-main"
+"$ccx" build "$tmp/main.build" --target-file="$tmp/expanded/indirect.target" -O1 \
+    --cache-dir="$tmp/expanded-cache" --stats="$tmp/indirect.stats" -o "$tmp/indirect-main"
+grep -Fxq 'reused 0' "$tmp/indirect.stats"
+"$tmp/expanded-main"
+"$tmp/indirect-main"
+
+# Changing only the rule source's direct instruction list must not affect its importer.
+sed '/^opt\.move\.wide /i\
+abi.leaf.registers 12 13;
+' "$tmp/wide-derived.target" > "$tmp/derived-alloc.target"
+"$ccx" --target-file="$tmp/derived-alloc.target" --emit=obj -O1 "$tmp/direct.ir" -o "$tmp/derived-alloc.o"
+sed '/^abi\.direct\.instructions /d' "$tmp/wide-base.target" > "$tmp/wide-base-indirect.target"
+mv "$tmp/wide-base-indirect.target" "$tmp/wide-base.target"
+"$ccx" --target-file="$tmp/derived-alloc.target" --emit=obj -O1 "$tmp/direct.ir" -o "$tmp/derived-alloc-indirect.o"
+cmp "$tmp/derived-alloc.o" "$tmp/derived-alloc-indirect.o"
+
+sed '/^abi\.leaf\.registers /i\
+rule pad.shared.127 pad.shared.127 ();
+' "$tmp/expanded/$target.target" > "$tmp/expanded/duplicate.target"
+if "$ccx" --target-file="$tmp/expanded/duplicate.target" --emit=bin -O1 "$tmp/direct.ir" -o "$tmp/duplicate.bin" 2>"$tmp/error"; then
     exit 1
 fi
-grep -q 'too many target instructions' "$tmp/error"
+grep -q 'duplicate target rule.*pad.shared.127' "$tmp/error"

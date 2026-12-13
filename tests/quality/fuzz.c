@@ -24,6 +24,7 @@ union Allocation {
 };
 
 static Allocation *allocations;
+static Allocation *fixture_allocations;
 static jmp_buf reject;
 static const uint8_t *input;
 static size_t input_size;
@@ -232,8 +233,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
         abort();
     parser_init(&p, rv64_target_path, source);
     target_parse(&target, &p);
-    while (allocations)
-        host_resize(allocations + 1, 0);
+    fixture_allocations = allocations;
     return 0;
 }
 
@@ -314,7 +314,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     input_size = size - 1;
     if (!setjmp(reject))
         exercise(data[0]);
-    while (allocations)
+    while (allocations != fixture_allocations)
         host_resize(allocations + 1, 0);
     return 0;
 }

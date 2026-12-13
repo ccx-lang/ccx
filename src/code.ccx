@@ -783,7 +783,7 @@ static const types::Rule *binary_rule(Emitter *self, const types::Operation *op,
 static const types::Rule *stack_adjustment_rule(const types::Target *t, unsigned index,
                                                 const types::int64_t operands[types::MAX_OPERANDS])
 {
-    const types::Rule *rule = &t->rules[t->optimization.stack_adjust[index] - 1];
+    const types::Rule *rule = &t->rules.entries[t->optimization.stack_adjust[index] - 1];
     return abi::target_fits(t, rule, operands) ? rule : nullptr;
 }
 
@@ -873,8 +873,8 @@ impl Emitter {
             ++lane;
         }
         unsigned seed = rules[invert ? types::MOVE_WIDE_ONES : types::MOVE_WIDE_ZERO] - 1;
-        self->emit_rule(&t->rules[seed], loc, reg, bits & 65535, lane, 0);
-        const types::Rule *insert = &t->rules[rules[types::MOVE_WIDE_INSERT] - 1];
+        self->emit_rule(&t->rules.entries[seed], loc, reg, bits & 65535, lane, 0);
+        const types::Rule *insert = &t->rules.entries[rules[types::MOVE_WIDE_INSERT] - 1];
         for (bits >>= 16, ++lane; bits; bits >>= 16, ++lane) {
             unsigned chunk = (unsigned)(bits & 65535);
             if (chunk)
@@ -1041,7 +1041,7 @@ impl Emitter {
         if (!self->locations || rule->count != 1)
             return 0;
         const types::RuleStep *step = &rule->steps[0];
-        if (!self->target->registers.direct_instructions[step->instruction] ||
+        if (!self->target->instructions.entries[step->instruction].direct ||
             step->dynamic != (1U << inputs) - 1)
             return 0;
         for (unsigned i = 0; i < inputs; ++i)
@@ -1108,7 +1108,7 @@ impl Emitter {
             right = self->value_register(&first->args[1], t->scratch[1], OPERAND_ARITHMETIC);
             extra = self->value_register(other, t->scratch[2], OPERAND_ARITHMETIC);
         }
-        self->emit_rule(&t->rules[fusion->rule - 1], second->loc, result, left, right, extra);
+        self->emit_rule(&t->rules.entries[fusion->rule - 1], second->loc, result, left, right, extra);
         self->canonical_i32(second->loc, result, second->type);
         self->write_location(second->loc, second->result, result);
     }
@@ -1717,7 +1717,7 @@ impl Emitter {
     void compare_flags(const types::Operation *op)
     {
         const types::Target *t = self->target;
-        const types::Rule *rule = &t->rules[t->optimization.compare_flags - 1];
+        const types::Rule *rule = &t->rules.entries[t->optimization.compare_flags - 1];
         unsigned a = t->scratch[0], b = t->scratch[1];
         unsigned left = self->value_register(&op->args[0], a, OPERAND_ASSIGNED);
         unsigned right = self->value_register(&op->args[1], b, OPERAND_ASSIGNED);
@@ -1827,7 +1827,7 @@ impl Emitter {
             first = adjacent == 0;
             /* Opposite predicates are paired. Reversing the paths keeps the
                short conditional jump aimed at the second edge's copies. */
-            skip_rule = &t->rules[t->optimization.compare_branch[(condition - 1) ^ first] - 1];
+            skip_rule = &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ first] - 1];
         } else {
             self->read_value(&op->args[0], t->scratch[0]);
             if (t->branch_flags)
@@ -1839,7 +1839,7 @@ impl Emitter {
             skip_rule = required(t, "branch.zero", op->loc);
         }
         if (direct && adjacent < 2 && (condition || adjacent == 0) && !op->edges[1 - adjacent].argc) {
-            const types::Rule *rule = condition ? &t->rules[t->optimization.compare_branch[(condition - 1) ^ adjacent] - 1]
+            const types::Rule *rule = condition ? &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ adjacent] - 1]
                                                 : skip_rule;
             unsigned target = (unsigned)abi::ir_block(f, op->edges[1 - adjacent].label);
             *direct = (ConditionalJump){rule, op->loc, self->code->size, target, reg, register_input};
@@ -2021,7 +2021,7 @@ impl Emitter {
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
-        const types::Rule *pair = pair_index ? &t->rules[pair_index - 1] : nullptr;
+        const types::Rule *pair = pair_index ? &t->rules.entries[pair_index - 1] : nullptr;
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
         unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;

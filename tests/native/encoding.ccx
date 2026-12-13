@@ -35,9 +35,9 @@ static void passes(const char *error)
  * rule lookup and the description parser. The constant group only selects exported functions:
  * in the parser every bound and register number is a literal that valid descriptions never reach.
  *
- * Surviving mutants, all equivalent for the shipped descriptions:
+ * Surviving mutants for the native encoding fixtures:
  * - `i < count` -> `i <= count` in instruction_id, rule_inputs (twice), target_fits, encode_step,
- *   read_elf_relocations and the arithmetic-rule loop of validate_rules. The extra iteration
+ *   and read_elf_relocations. The extra iteration
  *   reads the zeroed entry past the last one (an empty name, a step without dynamic operands
  *   whose zero constants fit, a field of width 0, relocation type 0) or, in instruction_id, the
  *   instruction being added, whose index is also the not-found result.
@@ -58,6 +58,12 @@ static void passes(const char *error)
  *   rounding; only a memory checker observes it.
  * - The extra duplicate check in target_parse_imports reads an empty slot. A valid symbol
  *   cannot match it, and the table limit is checked before the loop.
+ * - The growth guards in parse_instruction and parse_rule change only at capacities the
+ *   fixtures do not reach. The import_rules loop mutants do not change the base instructions
+ *   tested here because their direct flags are already zero. The shell regression in
+ *   wide_immediates.sh uses an imported target with a nonzero flag.
+ * - The platform and stack adjustment mutants relax checks. The shipped descriptions
+ *   already meet the platform restriction and use the full immediate range.
  */
 
 #test
@@ -128,8 +134,21 @@ void reads_wasm32_layout(void)
     assert(abi::target_pointer_size(&target) == 4 && abi::target_layout(&target) == 0x07040404U);
     assert(checks::parse_edited(&target, riscv, 0, 0, 0, 0, 0));
     assert(abi::target_pointer_size(&target) == 8);
+    assert(target.rules.capacity >= target.rules.count &&
+           !(target.rules.capacity & (target.rules.capacity - 1)));
     assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
     assert(target.long_size == 4 && abi::target_pointer_size(&target) == 8);
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.instructions.entries && target.rules.entries && target.optimization.stack_pair);
+    assert(target.instructions.capacity >= target.instructions.count &&
+           !(target.instructions.capacity & (target.instructions.capacity - 1)));
+    assert(checks::parse_edited(&target, wasm, 0, 0, 0, 0, 0));
+    assert(!target.instructions.entries && !target.rules.entries && !target.optimization.stack_pair);
+    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(target.optimization.stack_pair &&
+           abi::target_rule(&target, "stack.pair") == &target.rules.entries[target.optimization.stack_pair - 1]);
+    abi::target_reset(&target);
+    assert(!target.instructions.entries && !target.rules.entries && !target.rules.count);
 }
 
 
@@ -228,14 +247,14 @@ void encodes_compare_branch_conditions_and_displacements(void)
 {
     assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
     const types::Rule *compare = abi::target_rule(&target, "compare.flags");
-    assert(compare && compare == &target.rules[target.optimization.compare_flags - 1]);
+    assert(compare && compare == &target.rules.entries[target.optimization.compare_flags - 1]);
     types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
     assert(abi::target_word(&target, compare, operands, here) == 0xeb11019f);
     const char *names[] = {"branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"};
     unsigned conditions[] = {0, 1, 11, 10, 3, 2};
     for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
         const types::Rule *branch = abi::target_rule(&target, names[i]);
-        assert(branch && branch == &target.rules[target.optimization.compare_branch[i] - 1]);
+        assert(branch && branch == &target.rules.entries[target.optimization.compare_branch[i] - 1]);
         operands[0] = 8;
         assert(abi::target_word(&target, branch, operands, here) == (0x54000040 | conditions[i]));
         operands[0] = -4;
@@ -307,7 +326,7 @@ void encodes_wide_immediates_at_operand_bounds(void)
     types::int64_t upper[types::MAX_OPERANDS] = {31, 65535, 3};
     for (unsigned i = 0; i < types::MOVE_WIDE_RULES; ++i) {
         const types::Rule *rule = abi::target_rule(&target, names[i]);
-        assert(rule && rule == &target.rules[target.optimization.move_wide[i] - 1]);
+        assert(rule && rule == &target.rules.entries[target.optimization.move_wide[i] - 1]);
         assert(abi::target_word(&target, rule, lower, here) == opcodes[i]);
         assert(abi::target_word(&target, rule, upper, here) == (opcodes[i] | 0x7fffff));
     }
@@ -363,8 +382,8 @@ void encodes_integer_multiply_add(void)
     assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
     const types::Rule *word = abi::target_rule(&target, "madd.i32");
     const types::Rule *long_word = abi::target_rule(&target, "madd.i64");
-    assert(word && word == &target.rules[target.optimization.multiply_add_i32 - 1]);
-    assert(long_word && long_word == &target.rules[target.optimization.multiply_add_i64 - 1]);
+    assert(word && word == &target.rules.entries[target.optimization.multiply_add_i32 - 1]);
+    assert(long_word && long_word == &target.rules.entries[target.optimization.multiply_add_i64 - 1]);
     types::int64_t fields[types::MAX_OPERANDS] = {0, 1, 2, 3};
     types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31, 31};
     assert(abi::target_word(&target, word, fields, here) == 0x1b020c20);
@@ -424,7 +443,7 @@ void encodes_shifted_logical_boundaries(void)
     assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
         const types::Rule *rule = abi::target_rule(&target, names[i]);
-        assert(rule && rule == &target.rules[target.optimization.shifted_logical[i] - 1]);
+        assert(rule && rule == &target.rules.entries[target.optimization.shifted_logical[i] - 1]);
         types::int64_t fields[types::MAX_OPERANDS] = {0, 1, 2, shifts[i]};
         assert(abi::target_word(&target, rule, fields, here) == expected[i]);
     }
