@@ -1038,6 +1038,68 @@ void resolves_numbered_and_arbitrary_names_by_their_full_spelling(void)
     assert(abi::ir_value(f, "v999999999999999999") == -1);
 }
 
+/* key153 and key214 collide at the end of the first two indexed tables. */
+static void indexed_names_body(const char *name)
+{
+    put("func @");
+    put(name);
+    put("(%key153: i32, %key214: i32) -> i32 {\nentry:\n");
+    for (unsigned i = 0; i < 40; ++i) {
+        put("  %value");
+        put_number(i);
+        put(" = add.wrap.i32 %key153, %key214\n");
+    }
+}
+
+static void exchange_indexed_parameters(types::Module *m, const types::Target *target, void *state)
+{
+    (void)target;
+    (void)state;
+    types::Function *f = &m->functions[0];
+    types::Definition first = f->def[0];
+    f->def[0] = f->def[1];
+    f->def[1] = first;
+}
+
+#test
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void grows_and_rebuilds_indexed_definition_names(void)
+{
+    start_large();
+    indexed_names_body("first");
+    put("  ret %value39\n}\n");
+    indexed_names_body("second");
+    put("  ret %value39\n}\n");
+    parse(large);
+    const types::IRPass pass = {"exchange parameters", exchange_indexed_parameters, nullptr};
+    abi::ir_process(&module, &target, &pass, 1);
+    const types::Function *first = function("first"), *second = function("second");
+    assert(first->op[39].args[0].data.definition == 2 && first->op[39].args[1].data.definition == 1);
+    assert(second->op[39].args[0].data.definition == 1 && second->op[39].args[1].data.definition == 2);
+    assert(first->op[40].args[0].data.definition == 42 && second->op[40].args[0].data.definition == 42);
+    abi::ir_free_module(&module);
+}
+
+#test[exit=1, stderr="test.ir:45:3: duplicate SSA definition: key153"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_definition_duplicated_after_index_growth(void)
+{
+    start_large();
+    indexed_names_body("names");
+    put("  %key153 = add.wrap.i32 %key214, 1\n  ret %key153\n}\n");
+    parse(large);
+}
+
+#test[exit=1, stderr="test.ir:45:7: undefined SSA value: missing"]
+#mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
+void rejects_indexed_ssa_name_that_does_not_exist(void)
+{
+    start_large();
+    indexed_names_body("names");
+    put("  ret %missing\n}\n");
+    validate(large);
+}
+
 #test[exit=1, stderr="test.ir:5:3: duplicate SSA definition: v1"]
 #mutate[module ir_module, arithmetic, comparison, bitwise, return, unary]
 void rejects_duplicate_numbered_name_in_another_slot(void)

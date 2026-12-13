@@ -77,16 +77,69 @@ static int numbered_definition(const types::Function *f, const char *name)
     return abi::strcmp(candidate->name, name) ? -1 : (int)index;
 }
 
-extern "C" int ir_value(const types::Function *f, const char *name)
+static int search_definition(const types::Function *f, const char *name)
 {
     unsigned i;
-    int index = numbered_definition(f, name);
-    if (index >= 0)
-        return index;
     for (i = 0; i < f->definitions; ++i)
         if (!abi::strcmp(f->def[i].name, name))
             return (int)i;
     return -1;
+}
+
+extern "C" int ir_value(const types::Function *f, const char *name)
+{
+    int index = numbered_definition(f, name);
+    return index >= 0 ? index : search_definition(f, name);
+}
+
+/* The table follows a single definition array during parsing or validation. */
+enum { INDEXED_DEFINITIONS = 16 };
+
+typedef struct {
+    unsigned capacity;
+    types::uint16_t slots[2 * types::MAX_VALUES];
+} DefinitionNames;
+
+static unsigned definition_slot(const DefinitionNames *names, const types::Function *f, const char *name)
+{
+    unsigned hash = 2166136261U;
+    for (const char *p = name; *p; ++p)
+        hash = (hash ^ (unsigned char)*p) * 16777619U;
+    unsigned mask = names->capacity - 1, slot = hash & mask;
+    while (names->slots[slot] && abi::strcmp(f->def[names->slots[slot] - 1].name, name))
+        slot = (slot + 1) & mask;
+    return slot;
+}
+
+static void reserve_definition_names(DefinitionNames *names, const types::Function *f)
+{
+    if (names->capacity >= 2 * f->definitions)
+        return;
+    unsigned capacity = 2 * INDEXED_DEFINITIONS;
+    while (capacity < 2 * f->definitions)
+        capacity *= 2;
+    abi::memset(names->slots, 0, capacity * sizeof *names->slots);
+    names->capacity = capacity;
+    for (unsigned i = 0; i < f->definitions; ++i) {
+        const char *name = f->def[i].name;
+        unsigned slot = definition_slot(names, f, name);
+        /* Use the same winner as ir_value if an IR rewrite leaves a copy. */
+        if (!names->slots[slot] || numbered_definition(f, name) == (int)i)
+            names->slots[slot] = (types::uint16_t)(i + 1);
+    }
+}
+
+static int resolve_definition(DefinitionNames *names, const types::Function *f, const char *name)
+{
+    if (!names->capacity) {
+        int index = numbered_definition(f, name);
+        if (index >= 0)
+            return index;
+        if (f->definitions < INDEXED_DEFINITIONS)
+            return search_definition(f, name);
+        reserve_definition_names(names, f);
+    }
+    return (int)names->slots[definition_slot(names, f, name)] - 1;
 }
 
 static types::Type type(types::Parser *p)
@@ -219,7 +272,21 @@ extern "C" unsigned ir_define(types::Function *f, source::Location loc, const ch
     return ir_define_fresh(f, loc, id, t, block, order);
 }
 
-static unsigned params(types::Parser *p, types::Function *f, int block)
+static unsigned define_parsed(DefinitionNames *names, types::Function *f, source::Location loc,
+                              const char *id, types::Type type, int block, int order)
+{
+    if (f->definitions < INDEXED_DEFINITIONS)
+        return ir_define(f, loc, id, type, block, order);
+    reserve_definition_names(names, f);
+    unsigned slot = definition_slot(names, f, id);
+    if (names->slots[slot])
+        abi::fail(loc, "duplicate SSA definition", id);
+    unsigned index = ir_define_fresh(f, loc, id, type, block, order);
+    names->slots[slot] = (types::uint16_t)(index + 1);
+    return index;
+}
+
+static unsigned params(types::Parser *p, types::Function *f, DefinitionNames *names, int block)
 {
     unsigned count = 0;
     abi::expect(p, "(");
@@ -240,7 +307,7 @@ static unsigned params(types::Parser *p, types::Function *f, int block)
         t = block < 0 ? argument_type(p, &byval, &narrow) : parameter_type(p, &byval);
         if (block >= 0 && byval.size)
             abi::fail(loc, "byval is only permitted on function parameters", nullptr);
-        index = abi::ir_define(f, loc, id, t, block, -1);
+        index = define_parsed(names, f, loc, id, t, block, -1);
         f->def[index].byval = byval;
         f->def[index].narrow = narrow;
         count++;
@@ -361,7 +428,7 @@ static void parse_call(types::Parser *p, types::Operation *op)
     }
 }
 
-static types::Kind operation(types::Parser *p, types::Function *f, int block)
+static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNames *names, int block)
 {
     unsigned index = f->operations;
     types::Operation *op = abi::ir_append(f, p->loc, types::BINARY);
@@ -481,14 +548,15 @@ static types::Kind operation(types::Parser *p, types::Function *f, int block)
             operands(p, op);
         }
         result = op->kind == types::COMPARE ? types::I32 : op->type;
-        op->result = abi::ir_define(f, op->loc, id, result, block, (int)index);
+        op->result = define_parsed(names, f, op->loc, id, result, block, (int)index);
     }
     return op->kind;
 }
 
-static void function(types::Parser *p, types::Module *m, int declared, int internal)
+static void function(types::Parser *p, types::Module *m, DefinitionNames *names, int declared, int internal)
 {
     types::Function *f;
+    names->capacity = 0;
     if (m->count == types::MAX_FUNCS)
         abi::fail(p->loc, "too many functions", nullptr);
     f = &m->functions[m->count];
@@ -498,7 +566,7 @@ static void function(types::Parser *p, types::Module *m, int declared, int inter
     if (abi::ir_function(m, f->name) >= 0)
         abi::fail(f->loc, "duplicate function", f->name);
     m->count++;
-    f->argc = params(p, f, -1);
+    f->argc = params(p, f, names, -1);
     abi::expect(p, "->");
     f->result = parameter_type(p, &f->return_layout);
     if (abi::take(p, "abi")) {
@@ -524,13 +592,13 @@ static void function(types::Parser *p, types::Module *m, int declared, int inter
             abi::fail(b->loc, "duplicate basic block", b->name);
         b->param_base = f->definitions;
         if (!abi::strcmp(p->text, "("))
-            b->argc = params(p, f, (int)index);
+            b->argc = params(p, f, names, (int)index);
         if (!index && b->argc)
             abi::fail(b->loc, "entry block cannot have block parameters", b->name);
         abi::expect(p, ":");
         b->first = f->operations;
         do {
-            last = operation(p, f, (int)index);
+            last = operation(p, f, names, (int)index);
         } while (last != types::RET && last != types::BR && last != types::CBR && last != types::UNREACHABLE);
         b->end = f->operations;
     } while (!abi::take(p, "}"));
@@ -739,7 +807,7 @@ static void dominance(const types::Function *f, BlockSet *dom)
     } while (changed);
 }
 
-static void check_value(const types::Function *f, const BlockSet *dom, unsigned block,
+static void check_value(const types::Function *f, DefinitionNames *names, const BlockSet *dom, unsigned block,
                         unsigned order, types::Value *v, types::Type expected, const char *pass)
 {
     int index;
@@ -753,7 +821,7 @@ static void check_value(const types::Function *f, const BlockSet *dom, unsigned 
             invalid_ir(pass, v->loc, "pointer literal must be null", nullptr);
         return;
     }
-    index = abi::ir_value(f, v->name);
+    index = resolve_definition(names, f, v->name);
     if (index < 0)
         invalid_ir(pass, v->loc, "undefined SSA value", v->name);
     v->data.definition = (unsigned)index + 1;
@@ -776,7 +844,7 @@ static void validate_blocks(const types::Function *f, const char *pass)
 {
     unsigned i, op;
     if (!f->blocks || f->blocks > types::MAX_BLOCKS || f->blocks > f->block_capacity || f->operations > f->op_capacity ||
-        f->definitions > f->def_capacity || f->argc > f->definitions)
+        f->definitions > types::MAX_VALUES || f->definitions > f->def_capacity || f->argc > f->definitions)
         invalid_ir(pass, f->loc, "invalid function tables", f->name);
     for (i = 0; i < f->blocks; ++i) {
         const types::Block *block = &f->block[i];
@@ -848,12 +916,13 @@ extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *sym
     return symbol_entry(symbols, name);
 }
 
-static void validate(const types::IRSymbolIndex *symbols, types::Function *f, const char *pass)
+static void validate(const types::IRSymbolIndex *symbols, types::Function *f, DefinitionNames *names, const char *pass)
 {
     const types::Module *m = symbols->module;
     BlockSet *dom;
     unsigned b, i, e, a;
     validate_blocks(f, pass);
+    names->capacity = 0;
     resolve_edges(f, pass);
     dom = abi::host_resize(nullptr, f->blocks * sizeof *dom);
     dominance(f, dom);
@@ -861,8 +930,8 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
         for (i = f->block[b].first; i < f->block[b].end; ++i) {
             types::Operation *op = &f->op[i];
             if (op->kind == types::BINARY || op->kind == types::COMPARE) {
-                check_value(f, &dom[b], b, i, &op->args[0], op->type, pass);
-                check_value(f, &dom[b], b, i, &op->args[1], op->type, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], op->type, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[1], op->type, pass);
                 if (op->kind == types::COMPARE && abi::strcmp(op->name, "eq") &&
                     abi::strcmp(op->name, "ne") && abi::strcmp(op->name, "lt.u") &&
                     (abi::strcmp(op->name, "lt.s") || op->type == types::PTR))
@@ -880,17 +949,17 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
                     (function >= 0 && m->functions[function].internal && m->functions[function].declared))
                     invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
             } else if (op->kind == types::PTRADD) {
-                check_value(f, &dom[b], b, i, &op->args[0], types::PTR, pass);
-                check_value(f, &dom[b], b, i, &op->args[1], types::I64, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[1], types::I64, pass);
             } else if (op->kind == types::PTRDIFF) {
-                check_value(f, &dom[b], b, i, &op->args[0], types::PTR, pass);
-                check_value(f, &dom[b], b, i, &op->args[1], types::PTR, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[1], types::PTR, pass);
             } else if (op->kind == types::LOAD || op->kind == types::STORE) {
                 if (op->type == types::VOID)
                     invalid_ir(pass, op->loc, "memory access requires a value type", nullptr);
-                check_value(f, &dom[b], b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], types::PTR, pass);
                 if (op->kind == types::STORE)
-                    check_value(f, &dom[b], b, i, &op->args[1], op->type, pass);
+                    check_value(f, names, &dom[b], b, i, &op->args[1], op->type, pass);
             } else if (op->kind == types::CAST) {
                 types::Type input;
                 if (!abi::strcmp(op->name, "inttoptr")) {
@@ -903,7 +972,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
                     input = !abi::strcmp(op->name, "ptrtoint") ? types::PTR :
                             !abi::strcmp(op->name, "trunc") ? types::I64 : types::I32;
                 }
-                check_value(f, &dom[b], b, i, &op->args[0], input, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], input, pass);
             } else if (op->kind == types::CALL) {
                 int id = (int)symbol_entry(symbols, op->name)->function - 1;
                 const types::Function *callee;
@@ -917,19 +986,19 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
                     op->return_layout.alignment != callee->return_layout.alignment)
                     invalid_ir(pass, op->loc, "call does not match function signature", op->name);
                 if (op->return_layout.size)
-                    check_value(f, &dom[b], b, i, &op->destination, types::PTR, pass);
+                    check_value(f, names, &dom[b], b, i, &op->destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, &dom[b], b, i, &op->args[a], callee->def[a].type, pass);
+                    check_value(f, names, &dom[b], b, i, &op->args[a], callee->def[a].type, pass);
             } else if (op->kind == types::ICALL) {
-                check_value(f, &dom[b], b, i, &op->callee, types::PTR, pass);
+                check_value(f, names, &dom[b], b, i, &op->callee, types::PTR, pass);
                 if (op->return_layout.size)
-                    check_value(f, &dom[b], b, i, &op->destination, types::PTR, pass);
+                    check_value(f, names, &dom[b], b, i, &op->destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, &dom[b], b, i, &op->args[a], op->arg_types[a], pass);
+                    check_value(f, names, &dom[b], b, i, &op->args[a], op->arg_types[a], pass);
             } else if (op->kind == types::RET && f->result != types::VOID) {
-                check_value(f, &dom[b], b, i, &op->args[0], f->result, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], f->result, pass);
             } else if (op->kind == types::CBR) {
-                check_value(f, &dom[b], b, i, &op->args[0], op->type, pass);
+                check_value(f, names, &dom[b], b, i, &op->args[0], op->type, pass);
             }
             for (e = 0; e < edges(op); ++e) {
                 types::Edge *edge = &op->edges[e];
@@ -937,7 +1006,7 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, co
                 if (edge->argc != dest->argc)
                     invalid_ir(pass, op->loc, "branch argument count does not match block", edge->label);
                 for (a = 0; a < edge->argc; ++a)
-                    check_value(f, &dom[b], b, i, &edge->args[a], f->def[dest->param_base + a].type, pass);
+                    check_value(f, names, &dom[b], b, i, &edge->args[a], f->def[dest->param_base + a].type, pass);
             }
         }
     }
@@ -1011,6 +1080,7 @@ static void parse_data_relocation(types::Module *m, types::Parser *p)
 
 extern "C" void ir_parse(types::Module *m, types::Parser *p)
 {
+    DefinitionNames names;
     abi::expect(p, "ir");
     abi::expect(p, "1");
     abi::expect(p, "target");
@@ -1033,7 +1103,7 @@ extern "C" void ir_parse(types::Module *m, types::Parser *p)
         } else {
             if (!declared)
                 abi::expect(p, "func");
-            function(p, m, declared, internal);
+            function(p, m, &names, declared, internal);
         }
     }
 }
@@ -1079,6 +1149,7 @@ static void validate_module(types::Module *m, const char *pass)
 {
     unsigned i;
     types::IRSymbolIndex symbols;
+    DefinitionNames names;
     ir_index_symbols(&symbols, m);
     validate_data_relocations(&symbols, pass);
     for (i = 0; i < m->global_count; ++i)
@@ -1086,7 +1157,7 @@ static void validate_module(types::Module *m, const char *pass)
             invalid_ir(pass, m->globals[i].loc, "symbol is both a function and a global object", m->globals[i].name);
     for (i = 0; i < m->count; ++i)
         if (!m->functions[i].declared)
-            validate(&symbols, &m->functions[i], pass);
+            validate(&symbols, &m->functions[i], &names, pass);
     abi::host_resize(symbols.entries, 0);
 }
 

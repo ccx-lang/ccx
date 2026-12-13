@@ -41,6 +41,61 @@ void checks_numbered_definition_candidates(void)
 }
 
 #test
+#mutate[reserve_definition_names, arithmetic, comparison, bitwise, return, unary]
+#mutate[resolve_definition, arithmetic, comparison, bitwise, return, unary]
+void retains_numbered_lookup_priority_in_definition_index(void)
+{
+    types::Definition defs[INDEXED_DEFINITIONS] = {0};
+    types::Function f = {0};
+    f.def = defs;
+    f.definitions = INDEXED_DEFINITIONS;
+    abi::strcpy(defs[0].name, "v2");
+    abi::strcpy(defs[2].name, "v2");
+    abi::strcpy(defs[1].name, "v3");
+    abi::strcpy(defs[3].name, "v3");
+    defs[3].order = -1;
+    defs[3].block = 1;
+    DefinitionNames names;
+    names.capacity = 0;
+    assert(resolve_definition(&names, &f, "v2") == 2 && !names.capacity);
+    /* A spelling with no numbered candidate triggers construction. */
+    assert(resolve_definition(&names, &f, "absent") == -1);
+    assert(names.capacity == 2 * INDEXED_DEFINITIONS);
+    assert(resolve_definition(&names, &f, "v2") == 2);
+    assert(resolve_definition(&names, &f, "v3") == 1);
+}
+
+#test
+#mutate[definition_slot, arithmetic, comparison, bitwise, return, unary]
+#mutate[reserve_definition_names, arithmetic, comparison, bitwise, return, unary]
+#mutate[define_parsed, arithmetic, comparison, bitwise, return, unary]
+void indexes_appends_at_capacity_and_wraps_a_collision_chain(void)
+{
+    const char *const keys[] = {"key153", "entry0", "entry1", "entry2", "entry4", "entry5", "entry7", "entry8",
+                                "entry9", "entry11", "entry12", "entry13", "entry14", "entry15", "entry16", "entry17"};
+    source::Location loc = {0};
+    types::Function f = {0};
+    DefinitionNames names;
+    abi::memset(&names, 255, sizeof names);
+    names.capacity = 0;
+    for (unsigned i = 0; i < INDEXED_DEFINITIONS; ++i)
+        abi::ir_define_fresh(&f, loc, keys[i], types::I32, -1, -1);
+
+    assert(define_parsed(&names, &f, loc, "key214", types::I32, -1, -1) == 16);
+    assert(names.capacity == 32 && names.slots[31] == 1 && names.slots[0] == 17);
+    assert(define_parsed(&names, &f, loc, "key258", types::I32, -1, -1) == 17);
+    assert(names.capacity == 64 && names.slots[63] == 1 && names.slots[0] == 17 && names.slots[1] == 18);
+
+    /* The definition table has spare storage after appending. The next
+       rebuild may use live entries through key258, but not that tail. */
+    abi::strcpy(f.def[f.definitions].name, "spare");
+    names.capacity = 0;
+    assert(resolve_definition(&names, &f, "spare") == -1);
+    assert(resolve_definition(&names, &f, "key258") == 17);
+    abi::ir_free_function(&f);
+}
+
+#test
 #mutate[symbol_entry, arithmetic, comparison, bitwise, return, unary]
 #mutate[ir_extend_symbol_index, arithmetic, comparison, bitwise, return, unary]
 void indexes_first_symbols_across_collisions_and_namespaces(void)
