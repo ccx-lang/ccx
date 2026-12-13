@@ -228,7 +228,7 @@ static void call(WasmBytes *body, const WasmModule *wasm, const WasmLocals *loca
     if (callee->declared)
         abi::fail(op->loc, "undefined WebAssembly function", op->name);
     for (a = 0; a < op->argc; ++a)
-        value(body, locals, callee->def[a].type, &op->args[a]);
+        value(body, locals, callee->def[a].type, abi::ir_argument(op, a));
     body->instruction(WASM_CALL, wasm->index[id]);
 }
 
@@ -321,14 +321,14 @@ static void operation(WasmBytes *body, const WasmModule *wasm, const WasmLocals 
             body->byte(I32_EQZ);
         }
         body->block(WASM_IF);
-        edge(body, locals, &op->edges[0], selector);
+        edge(body, locals, &op->payload.edges[0], selector);
         body->byte(WASM_ELSE);
-        edge(body, locals, &op->edges[1], selector);
+        edge(body, locals, &op->payload.edges[1], selector);
         body->byte(WASM_END);
         body->instruction(WASM_BR, loop_depth);
         return;
     case types::BR:
-        edge(body, locals, &op->edges[0], selector);
+        edge(body, locals, &op->payload.edges[0], selector);
         body->instruction(WASM_BR, loop_depth);
         return;
     case types::RET:

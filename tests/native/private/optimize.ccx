@@ -471,14 +471,14 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     trap->kind = types::UNREACHABLE;
 
     types::Operation *head_branch = &f->op[f->block[head].end - 1];
-    types::Edge saved = head_branch->edges[0];
-    head_branch->edges[0] = head_branch->edges[1];
-    head_branch->edges[1] = saved;
+    types::Edge saved = head_branch->payload.edges[0];
+    head_branch->payload.edges[0] = head_branch->payload.edges[1];
+    head_branch->payload.edges[1] = saved;
     abi::strcpy(head_branch->args[0].name, "more");
     types::Operation *check_branch = &f->op[f->block[check_id].end - 1];
-    saved = check_branch->edges[0];
-    check_branch->edges[0] = check_branch->edges[1];
-    check_branch->edges[1] = saved;
+    saved = check_branch->payload.edges[0];
+    check_branch->payload.edges[0] = check_branch->payload.edges[1];
+    check_branch->payload.edges[1] = saved;
     abi::strcpy(check_branch->args[0].name, "inside");
     abi::ir_graph(&graph, f, 0);
     assert(graph.may_loop);
@@ -490,11 +490,11 @@ void versions_a_checked_loop_and_merges_its_exit_values(void)
     const types::Operation *dispatch = &f->op[f->block[prepare].first];
     assert(dispatch->kind == types::COMPARE && dispatch[1].kind == types::CBR);
     assert(!abi::strcmp(dispatch->args[0].name, "length") && !abi::strcmp(dispatch->args[1].name, "limit"));
-    assert(dispatch[1].edges[0].args[1].data.integer == 17 && dispatch[1].edges[1].args[1].data.integer == 17);
-    assert(!abi::strcmp(dispatch[1].edges[1].label, "ccx.bound.fast.2"));
+    assert(dispatch[1].payload.edges[0].args[1].data.integer == 17 && dispatch[1].payload.edges[1].args[1].data.integer == 17);
+    assert(!abi::strcmp(dispatch[1].payload.edges[1].label, "ccx.bound.fast.2"));
     const types::Operation *fast_check = &f->op[f->block[prepare + 2].end - 1];
-    assert(fast_check->kind == types::BR && fast_check->edges[0].argc == 1);
-    assert(!abi::strcmp(fast_check->edges[0].label, f->block[prepare + 3].name));
+    assert(fast_check->kind == types::BR && fast_check->payload.edges[0].argc == 1);
+    assert(!abi::strcmp(fast_check->payload.edges[0].label, f->block[prepare + 3].name));
     int exit = abi::ir_block(f, "exit"), check_block = abi::ir_block(f, "check");
     assert(exit >= 0 && check_block >= 0 && f->block[exit].argc == 3);
     assert(f->op[f->block[check_block].end - 1].kind == types::CBR);

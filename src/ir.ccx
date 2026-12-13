@@ -207,6 +207,16 @@ extern "C" void ir_reserve_definitions(types::Function *f, unsigned count, sourc
     }
 }
 
+extern "C" const types::Value *ir_argument(const types::Operation *op, unsigned index)
+{
+    return index < types::IR_INLINE_ARGS ? &op->args[index] : &op->payload.call.tail[index - types::IR_INLINE_ARGS];
+}
+
+extern "C" types::Value *ir_argument_ref(types::Operation *op, unsigned index)
+{
+    return (types::Value *)ir_argument(op, index);
+}
+
 extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types::Function *f, types::Operation *op)
 {
     unsigned argc = 0, i, e;
@@ -216,9 +226,9 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
     case types::ICALL:
     case types::CALL:
         if (op->kind == types::ICALL)
-            inputs->values[inputs->count++] = &op->callee;
+            inputs->values[inputs->count++] = &op->payload.call.callee;
         if (op->return_layout.size)
-            inputs->values[inputs->count++] = &op->destination;
+            inputs->values[inputs->count++] = &op->payload.call.destination;
         argc = op->argc;
         break;
     case types::RET:
@@ -240,10 +250,10 @@ extern "C" void ir_operation_inputs(types::OperationInputs *inputs, const types:
         break;
     }
     for (i = 0; i < argc; ++i)
-        inputs->values[inputs->count++] = &op->args[i];
+        inputs->values[inputs->count++] = ir_argument_ref(op, i);
     for (e = 0; e < edges; ++e)
-        for (i = 0; i < op->edges[e].argc; ++i)
-            inputs->values[inputs->count++] = &op->edges[e].args[i];
+        for (i = 0; i < op->payload.edges[e].argc; ++i)
+            inputs->values[inputs->count++] = &op->payload.edges[e].args[i];
 }
 
 extern "C" unsigned ir_define_fresh(types::Function *f, source::Location loc, const char *id,
@@ -398,34 +408,36 @@ static void operands(types::Parser *p, types::Operation *op)
 
 static void parse_call(types::Parser *p, types::Operation *op)
 {
-    op->kind = abi::take(p, "icall") ? types::ICALL : types::CALL;
-    if (op->kind == types::CALL)
+    int indirect = abi::take(p, "icall");
+    op->kind = indirect ? types::ICALL : types::CALL;
+    if (!indirect)
         abi::expect(p, "call");
     op->type = parameter_type(p, &op->return_layout);
     if (op->return_layout.size) {
-        value(p, &op->destination);
+        value(p, &op->payload.call.destination);
         abi::expect(p, ",");
     }
-    if (op->kind == types::CALL) {
+    if (indirect) {
+        value(p, &op->payload.call.callee);
+    } else {
         abi::expect(p, "@");
         abi::name(p, op->name);
-        abi::expect(p, "(");
-        op->argc = args(p, op->args);
-    } else {
-        value(p, &op->callee);
-        abi::expect(p, "(");
-        if (!abi::take(p, ")")) {
-            do {
-                unsigned i = op->argc;
-                if (i == types::MAX_ARGS)
-                    abi::fail(p->loc, "too many indirect call arguments", nullptr);
-                op->arg_types[i] = argument_type(p, &op->arg_byval[i], &op->arg_narrow[i]);
-                value(p, &op->args[i]);
-                op->argc++;
-            } while (abi::take(p, ","));
-            abi::expect(p, ")");
-        }
     }
+    abi::expect(p, "(");
+    if (abi::take(p, ")"))
+        return;
+    do {
+        unsigned i = op->argc;
+        if (i == types::MAX_ARGS)
+            abi::fail(p->loc, indirect ? "too many indirect call arguments" : "too many arguments", nullptr);
+        if (indirect) {
+            types::CallOperands *call = &op->payload.call;
+            call->arg_types[i] = argument_type(p, &call->arg_byval[i], &call->arg_narrow[i]);
+        }
+        value(p, ir_argument_ref(op, i));
+        ++op->argc;
+    } while (abi::take(p, ","));
+    abi::expect(p, ")");
 }
 
 static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNames *names, int block)
@@ -440,15 +452,15 @@ static types::Kind operation(types::Parser *p, types::Function *f, DefinitionNam
         op->kind = types::UNREACHABLE;
     } else if (abi::take(p, "br")) {
         op->kind = types::BR;
-        edge(p, &op->edges[0]);
+        edge(p, &op->payload.edges[0]);
     } else if (abi::take(p, "cbr")) {
         op->kind = types::CBR;
         op->type = type(p);
         value(p, &op->args[0]);
         abi::expect(p, ",");
-        edge(p, &op->edges[0]);
+        edge(p, &op->payload.edges[0]);
         abi::expect(p, ",");
-        edge(p, &op->edges[1]);
+        edge(p, &op->payload.edges[1]);
     } else if (abi::take(p, "store")) {
         op->kind = types::STORE;
         op->volatile_access = abi::take(p, "volatile");
@@ -681,7 +693,7 @@ static void reachable_blocks(const types::Function *f, BlockSet *result)
                 continue;
             op = &f->op[block->end - 1];
             for (e = 0; e < edges(op); ++e) {
-                int dest = ir_edge_block(f, &op->edges[e]);
+                int dest = ir_edge_block(f, &op->payload.edges[e]);
                 if (dest >= 0 && !result->contains((unsigned)dest)) {
                     result->add((unsigned)dest);
                     changed = 1;
@@ -749,7 +761,7 @@ static void resolve_edges(types::Function *f, const char *pass)
     for (unsigned b = 0; b < f->blocks; ++b) {
         types::Operation *term = &f->op[f->block[b].end - 1];
         for (unsigned e = 0; e < edges(term); ++e) {
-            types::Edge *edge = &term->edges[e];
+            types::Edge *edge = &term->payload.edges[e];
             unsigned index = edge->block - 1;
             if (index < f->blocks && !abi::strcmp(f->block[index].name, edge->label))
                 continue;
@@ -770,7 +782,7 @@ extern "C" void ir_graph(types::IRGraph *g, const types::Function *f, int resolv
     for (unsigned b = 0; b < g->blocks; ++b) {
         const types::Operation *term = &f->op[f->block[b].end - 1];
         for (unsigned e = 0; e < edges(term); ++e) {
-            unsigned dest = resolved ? term->edges[e].block - 1 : (unsigned)ir_edge_block(f, &term->edges[e]);
+            unsigned dest = resolved ? term->payload.edges[e].block - 1 : (unsigned)ir_edge_block(f, &term->payload.edges[e]);
             unsigned slot = 2 * b + e;
             g->target[slot] = (types::uint16_t)(dest + 1);
             g->next[slot] = g->incoming[dest];
@@ -1083,22 +1095,22 @@ static void validate(const types::IRSymbolIndex *symbols, types::Function *f, De
                     op->return_layout.alignment != callee->return_layout.alignment)
                     invalid_ir(pass, op->loc, "call does not match function signature", op->name);
                 if (op->return_layout.size)
-                    check_value(f, names, &dom, b, i, &op->destination, types::PTR, pass);
+                    check_value(f, names, &dom, b, i, &op->payload.call.destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, names, &dom, b, i, &op->args[a], callee->def[a].type, pass);
+                    check_value(f, names, &dom, b, i, ir_argument_ref(op, a), callee->def[a].type, pass);
             } else if (op->kind == types::ICALL) {
-                check_value(f, names, &dom, b, i, &op->callee, types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->payload.call.callee, types::PTR, pass);
                 if (op->return_layout.size)
-                    check_value(f, names, &dom, b, i, &op->destination, types::PTR, pass);
+                    check_value(f, names, &dom, b, i, &op->payload.call.destination, types::PTR, pass);
                 for (a = 0; a < op->argc; ++a)
-                    check_value(f, names, &dom, b, i, &op->args[a], op->arg_types[a], pass);
+                    check_value(f, names, &dom, b, i, ir_argument_ref(op, a), op->payload.call.arg_types[a], pass);
             } else if (op->kind == types::RET && f->result != types::VOID) {
                 check_value(f, names, &dom, b, i, &op->args[0], f->result, pass);
             } else if (op->kind == types::CBR) {
                 check_value(f, names, &dom, b, i, &op->args[0], op->type, pass);
             }
             for (e = 0; e < edges(op); ++e) {
-                types::Edge *edge = &op->edges[e];
+                types::Edge *edge = &op->payload.edges[e];
                 const types::Block *dest = &f->block[edge->block - 1];
                 if (edge->argc != dest->argc)
                     invalid_ir(pass, op->loc, "branch argument count does not match block", edge->label);

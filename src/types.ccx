@@ -220,6 +220,21 @@ export typedef struct {
     unsigned size, alignment;
 } Byval;
 
+export enum { IR_INLINE_ARGS = 2 };
+
+export typedef struct {
+    Value tail[MAX_ARGS - IR_INLINE_ARGS];
+    Value callee, destination;
+    Type arg_types[MAX_ARGS];
+    ArgumentType arg_narrow[MAX_ARGS];
+    Byval arg_byval[MAX_ARGS];
+} CallOperands;
+
+export typedef union {
+    CallOperands call;
+    Edge edges[2];
+} OperationPayload;
+
 export typedef struct {
     Location loc;
     Kind kind;
@@ -239,13 +254,10 @@ export typedef struct {
     unsigned source_target, source_fallthrough;
     /* One-based operation index of an associated source condition or short-circuit operation. */
     unsigned source_condition;
-    Value callee, destination;
     Byval return_layout;
-    Type arg_types[MAX_ARGS];
-    ArgumentType arg_narrow[MAX_ARGS];
-    Byval arg_byval[MAX_ARGS];
-    Value args[MAX_ARGS];
-    Edge edges[2];
+    /* Ordinary operands, the branch condition, or the prefix of call arguments. */
+    Value args[IR_INLINE_ARGS];
+    OperationPayload payload;
 } Operation;
 
 export typedef struct {

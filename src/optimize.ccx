@@ -45,7 +45,7 @@ static void reachable(Reachability *r, const types::Function *f)
     for (i = 0; i < r->count; ++i) {
         const types::Operation *term = &f->op[f->block[r->sequence[i]].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->edges[e]);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->payload.edges[e]);
             r->entry_targeted |= dest == 0;
             if (!r->seen[dest]) {
                 r->seen[dest] = 1;
@@ -266,7 +266,7 @@ static void collect_stack_objects(Promotion *p, const types::Function *f, int sp
         const types::Block *block = &f->block[b];
         const types::Operation *term = &f->op[block->end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->edges[e]);
+            unsigned dest = (unsigned)abi::ir_edge_block(f, &term->payload.edges[e]);
             p->successors[b][e] = (types::uint16_t)(dest + 1);
             if (!p->predecessor[dest])
                 p->predecessor[dest] = (types::uint16_t)(b + 1);
@@ -544,7 +544,7 @@ static void wire_scalar_edges(const Promotion *p, types::Function *f, const Scal
     for (b = 0; b < f->blocks; ++b) {
         types::Operation *term = &f->op[f->block[b].end - 1];
         for (e = 0; e < edge_count(term); ++e) {
-            types::Edge *edge = &term->edges[e];
+            types::Edge *edge = &term->payload.edges[e];
             unsigned dest = (unsigned)abi::ir_edge_block(f, edge);
             if (!p->new_params[dest])
                 continue;
@@ -1090,10 +1090,10 @@ static int fold_branch(types::Operation *op)
     if (op->kind != types::CBR)
         return 0;
     if (op->args[0].name[0]) {
-        if (!identical_edges(&op->edges[0], &op->edges[1]))
+        if (!identical_edges(&op->payload.edges[0], &op->payload.edges[1]))
             return 0;
     } else if (!op->args[0].data.integer) {
-        op->edges[0] = op->edges[1];
+        op->payload.edges[0] = op->payload.edges[1];
     }
     op->kind = types::BR;
     return 1;
@@ -1257,7 +1257,7 @@ static int find_forwarders(types::Function *f, const Reachability *r, const Live
         }
         if (i + 1 != block->end)
             continue;
-        forward[b] = &op->edges[0];
+        forward[b] = &op->payload.edges[0];
         ++candidates;
         if (!block->argc)
             continue;
@@ -1337,7 +1337,7 @@ static unsigned thread_successors(types::Function *f, const types::Edge *const f
     types::Operation *op = &f->op[f->block[block].end - 1];
     unsigned changes = 0;
     for (unsigned e = 0; e < edge_count(op); ++e)
-        changes |= (unsigned)thread_edge(f, forward, &op->edges[e]);
+        changes |= (unsigned)thread_edge(f, forward, &op->payload.edges[e]);
     return changes | (fold_branch(op) ? FOLDED_BRANCH : 0);
 }
 
@@ -1399,7 +1399,7 @@ static int forwards_to_parameter(const types::Function *f, const types::IRGraph 
     const types::Operation *term = &f->op[f->block[source].end - 1];
     for (unsigned e = 0; e < edge_count(term); ++e)
         if (g->target[2 * source + e] == dest + 1 &&
-            !abi::strcmp(term->edges[e].args[argument].name, f->def[forwarded - 1].name))
+            !abi::strcmp(term->payload.edges[e].args[argument].name, f->def[forwarded - 1].name))
             return 1;
     return 0;
 }
@@ -1415,7 +1415,7 @@ static int resolve_loop_parameter(const types::Function *f, const Reachability *
         if (!r->seen[predecessor])
             continue;
         const types::Operation *term = &f->op[f->block[predecessor].end - 1];
-        const types::Value *arg = &term->edges[slot % 2].args[a];
+        const types::Value *arg = &term->payload.edges[slot % 2].args[a];
         ScalarValue value = arg->name[0]
             ? parameter_alias(aliases, names[definition_bucket(names, f, arg->name)])
             : (ScalarValue){0, arg->data.integer};
@@ -1467,7 +1467,7 @@ static void apply_loop_parameters(types::Function *f, const Reachability *r, con
     for (unsigned b = 0; b < f->blocks; ++b) {
         types::Operation *term = &f->op[f->block[b].end - 1];
         for (unsigned e = 0; e < edge_count(term); ++e) {
-            types::Edge *edge = &term->edges[e];
+            types::Edge *edge = &term->payload.edges[e];
             const types::Block *dest = &f->block[g->target[2 * b + e] - 1];
             unsigned kept = 0;
             for (unsigned a = 0; a < edge->argc; ++a) {
@@ -1812,12 +1812,12 @@ static void forwarding_branch(Rewrite *out, types::Block *block, const types::Bl
     abi::memset(jump, 0, sizeof *jump);
     jump->kind = types::BR;
     jump->loc = block->loc;
-    abi::strcpy(jump->edges[0].label, dest->name);
-    jump->edges[0].argc = block->argc;
+    abi::strcpy(jump->payload.edges[0].label, dest->name);
+    jump->payload.edges[0].argc = block->argc;
     for (unsigned a = 0; a < block->argc; ++a) {
         const types::Definition *param = &out->definitions[block->param_base + a];
-        jump->edges[0].args[a].loc = param->loc;
-        abi::strcpy(jump->edges[0].args[a].name, param->name);
+        jump->payload.edges[0].args[a].loc = param->loc;
+        abi::strcpy(jump->payload.edges[0].args[a].name, param->name);
     }
 }
 
@@ -1863,7 +1863,7 @@ static int rewrite_loops(types::Function *f, const types::IRGraph *g, const Preh
         for (e = 0; e < edge_count(term); ++e) {
             unsigned edge = 2 * b + e;
             if (p->redirect[edge])
-                numbered_name(term->edges[e].label, "ccx.preheader.", p->label[g->target[edge] - 1]);
+                numbered_name(term->payload.edges[e].label, "ccx.preheader.", p->label[g->target[edge] - 1]);
         }
         block.first = start;
         block.end = out.op_count;
@@ -2003,8 +2003,8 @@ static int shares_address_step(const LoopAddresses *p, const types::Function *f,
     if (slot % 2 == 0 || g->target[slot - 1] != g->target[slot])
         return 0;
     term = &f->op[f->block[slot / 2].end - 1];
-    return induction_step(p, f, &term->edges[0].args[r->index], r->parameter, &first) &&
-           induction_step(p, f, &term->edges[1].args[r->index], r->parameter, &second) &&
+    return induction_step(p, f, &term->payload.edges[0].args[r->index], r->parameter, &first) &&
+           induction_step(p, f, &term->payload.edges[1].args[r->index], r->parameter, &second) &&
            r->scale * first == r->scale * second;
 }
 
@@ -2030,7 +2030,7 @@ static int recurrence_cost(const LoopAddresses *p, const types::Function *f, con
                            unsigned header, unsigned address_block, const AddressRecurrence *r)
 {
     unsigned preheader = p->entry[header], e;
-    const types::Value *initial = &f->op[f->block[preheader].end - 1].edges[0].args[r->index];
+    const types::Value *initial = &f->op[f->block[preheader].end - 1].payload.edges[0].args[r->index];
     types::Value index;
     int addition = initial_address_index(r, initial, &index);
     int cost = addition + (addition || index.name[0] ? 2 : ((types::uint64_t)index.data.integer * r->scale != 0));
@@ -2043,7 +2043,7 @@ static int recurrence_cost(const LoopAddresses *p, const types::Function *f, con
         types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], 0};
         if (b == preheader)
             continue;
-        if (!induction_step(p, f, &term->edges[slot % 2].args[r->index], r->parameter, &step))
+        if (!induction_step(p, f, &term->payload.edges[slot % 2].args[r->index], r->parameter, &step))
             return -1;
         operands[2] = signed_value(r->scale * step, 64);
         if (!operands[2])
@@ -2254,14 +2254,14 @@ static int rewrite_addresses(types::Function *f, const types::IRGraph *g, const 
                 if (shares_address_step(p, f, g, r, slot))
                     *arg = args[0][i - p->first[header]];
                 else
-                    recurrence_argument(&out, f, p, r, b, header, &term->edges[e].args[r->index], &serial, arg);
+                    recurrence_argument(&out, f, p, r, b, header, &term->payload.edges[e].args[r->index], &serial, arg);
             }
         }
         if (out.op_count == start && block.first + 1 < block.end && term->kind == types::BR)
             emptied = 1;
         out.operation(f, b, block.end - 1);
         for (e = 0; e < edge_count(term); ++e) {
-            types::Edge *edge = &out.operations[out.op_count - 1].edges[e];
+            types::Edge *edge = &out.operations[out.op_count - 1].payload.edges[e];
             for (i = 0; i < argc[e]; ++i)
                 edge->args[edge->argc++] = args[e][i];
         }
@@ -2424,7 +2424,7 @@ static void rewrite_exits(types::Function *f, const LoopExits *p, int fast_memcp
         for (e = 0; e < edge_count(term); ++e) {
             unsigned forwarder = p->redirect[2 * b + e];
             if (forwarder)
-                numbered_name(term->edges[e].label, "ccx.exit.", p->labels[forwarder - 1]);
+                numbered_name(term->payload.edges[e].label, "ccx.exit.", p->labels[forwarder - 1]);
         }
         block.end = out.op_count;
         blocks[next++] = block;
@@ -2499,8 +2499,8 @@ static int unroll_trip_count(UnrollPlan *plan, const types::Function *f)
     if (id < (int)head->param_base || (unsigned)id >= head->param_base + head->argc)
         return 0;
     index = (unsigned)id - head->param_base;
-    initial = &f->op[pre->end - 1].edges[0].args[index];
-    back = &f->op[latch->end - 1].edges[plan->blocks == 1 ? plan->body_edge : 0].args[index];
+    initial = &f->op[pre->end - 1].payload.edges[0].args[index];
+    back = &f->op[latch->end - 1].payload.edges[plan->blocks == 1 ? plan->body_edge : 0].args[index];
     if (initial->name[0] || !back->name[0])
         return 0;
     id = abi::ir_value(f, back->name);
@@ -2599,13 +2599,13 @@ static void write_unrolled_iterations(Rewrite *out, const types::Function *f, co
 {
     UnrollValues values;
     unsigned serial = 0;
-    const types::Edge *entry = &f->op[term].edges[0];
+    const types::Edge *entry = &f->op[term].payload.edges[0];
     for (unsigned a = 0; a < entry->argc; ++a)
         values.arguments[0][a] = entry->args[a];
     for (unsigned trip = 0; trip < plan->trips; ++trip) {
         for (unsigned i = 0; i < plan->blocks; ++i) {
             unsigned b = plan->block[i], next = i + 1 == plan->blocks ? 0 : i + 1;
-            const types::Edge *edge = &f->op[f->block[b].end - 1].edges[i ? 0 : plan->body_edge];
+            const types::Edge *edge = &f->op[f->block[b].end - 1].payload.edges[i ? 0 : plan->body_edge];
             types::Value arguments[types::MAX_ARGS];
             clone_unroll_block(out, f, plan, &values, b, &serial);
             /* Read all incoming values before changing any block parameter. */
@@ -2618,7 +2618,7 @@ static void write_unrolled_iterations(Rewrite *out, const types::Function *f, co
         }
     }
     out->operation(f, plan->preheader, term);
-    types::Edge *final = &out->operations[out->op_count - 1].edges[0];
+    types::Edge *final = &out->operations[out->op_count - 1].payload.edges[0];
     for (unsigned a = 0; a < final->argc; ++a)
         final->args[a] = values.arguments[0][a];
 }
@@ -2919,14 +2919,14 @@ static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, int fast
             define_result(&out, next, types::I32, in_range.name);
             types::Operation *branch = append_operation(&out, types::CBR, types::I32, loc);
             branch->args[0] = in_range;
-            heap_block_name(f, branch->edges[0].label, &serial);
-            abi::strcpy(branch->edges[1].label, trap.name);
+            heap_block_name(f, branch->payload.edges[0].label, &serial);
+            abi::strcpy(branch->payload.edges[1].label, trap.name);
             block.end = out.op_count;
             blocks[next++] = block;
             block = (types::Block){0};
             block.loc = loc;
             block.first = out.op_count;
-            abi::strcpy(block.name, branch->edges[0].label);
+            abi::strcpy(block.name, branch->payload.edges[0].label);
 
             types::Operation *scale = append_operation(&out, types::BINARY, types::I64, loc);
             abi::strcpy(scale->name, "mul.wrap.i64");
@@ -3216,21 +3216,21 @@ static void write_bound_block(Rewrite *out, types::Block *block, const types::Fu
         for (unsigned e = 0; e < edge_count(term); ++e) {
             unsigned dest = g->target[2 * b + e] - 1;
             if (plan->member[dest])
-                numbered_name(term->edges[e].label, "ccx.bound.fast.", names->labels[dest]);
+                numbered_name(term->payload.edges[e].label, "ccx.bound.fast.", names->labels[dest]);
         }
         if (b == plan->check) {
-            term->edges[0] = term->edges[plan->valid_edge];
+            term->payload.edges[0] = term->payload.edges[plan->valid_edge];
             term->kind = types::BR;
         }
     } else if (b == plan->preheader) {
         term->kind = types::CBR;
         term->type = types::I32;
         numbered_name(term->args[0].name, "ccx.bound.value.", names->condition);
-        term->edges[1] = term->edges[0];
-        numbered_name(term->edges[1].label, "ccx.bound.fast.", names->labels[plan->head]);
+        term->payload.edges[1] = term->payload.edges[0];
+        numbered_name(term->payload.edges[1].label, "ccx.bound.fast.", names->labels[plan->head]);
     }
     if (b == plan->head) {
-        types::Edge *edge = &term->edges[plan->exit_edge];
+        types::Edge *edge = &term->payload.edges[plan->exit_edge];
         for (unsigned a = 0; a < plan->live_count; ++a) {
             unsigned id = plan->live[a];
             types::Value *value = &edge->args[edge->argc++];
@@ -3762,7 +3762,7 @@ static void inline_operand(types::Value *value, const types::Function *callee, c
     if (value->name[0]) {
         unsigned id = (unsigned)abi::ir_value(callee, value->name);
         if (id < callee->argc)
-            *value = call->args[id];
+            *value = *abi::ir_argument(call, id);
         else
             abi::strcpy(value->name, out->definitions[renamed[id - callee->argc]].name);
     }

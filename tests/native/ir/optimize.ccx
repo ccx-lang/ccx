@@ -214,7 +214,7 @@ void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
     assert(!abi::strcmp(compare->name, "lt.u"));
     named(&compare->args[0], "index");
     named(&compare->args[1], f->def[length->result].name);
-    assert(last(f, checked->edges[1].label)->kind == types::UNREACHABLE);
+    assert(last(f, checked->payload.edges[1].label)->kind == types::UNREACHABLE);
     const types::Operation *position = defining(f, "position");
     assert(position->kind == types::PTRADD);
     named(&position->args[0], f->def[payload->result].name);
@@ -401,7 +401,7 @@ void preserves_calls_across_ownership_and_abi_boundaries(void)
     assert(f->op[6].kind == types::ADDRESS);
     f = function("return_buffer");
     assert(f->op[0].kind == types::CALL && f->op[0].return_layout.size == 4);
-    named(&f->op[0].destination, "out");
+    named(&f->op[0].payload.call.destination, "out");
     assert(count(function("without_owner"), types::CALL) == 1);
 }
 
@@ -540,10 +540,10 @@ void preserves_unrolled_effect_order_and_final_header_values(void)
     for (unsigned i = 0; i < 6; ++i)
         literal(&fixed->op[i].args[0], i + 1);
     const types::Operation *entry = last(fixed, "entry");
-    assert(entry->kind == types::BR && !abi::strcmp(entry->edges[0].label, "head"));
-    literal(&entry->edges[0].args[0], 3);
-    literal(&entry->edges[0].args[1], 2);
-    literal(&entry->edges[0].args[2], 1);
+    assert(entry->kind == types::BR && !abi::strcmp(entry->payload.edges[0].label, "head"));
+    literal(&entry->payload.edges[0].args[0], 3);
+    literal(&entry->payload.edges[0].args[1], 2);
+    literal(&entry->payload.edges[0].args[2], 1);
     const types::Operation *trace = defining(fixed, "head_trace");
     assert(trace->kind == types::CALL && !abi::strcmp(trace->name, "tick"));
     named(&defining(fixed, "difference")->args[0], "head_trace");
@@ -699,7 +699,7 @@ void unfolds_a_wide_self_backedge_across_the_low_word_boundary(void)
     assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
     literal(&f->op[0].args[0], 4294967295L);
     literal(&f->op[1].args[0], 4294967296L);
-    literal(&last(f, "entry")->edges[0].args[0], 4294967297L);
+    literal(&last(f, "entry")->payload.edges[0].args[0], 4294967297L);
     named(&last(f, "exit")->args[0], "i");
 }
 
@@ -843,11 +843,11 @@ static void check_promotions(void)
     parameter(f, "join", 0, "existing", types::I32);
     parameter(f, "join", 1, "ccx.ssa.0", types::I32);
     op = last(f, "entry");
-    assert(op->kind == types::CBR && op->edges[0].argc == 2 && op->edges[1].argc == 2);
-    literal(&op->edges[0].args[0], 9);
-    literal(&op->edges[0].args[1], 33);
-    literal(&op->edges[1].args[0], 10);
-    named(&op->edges[1].args[1], "flag");
+    assert(op->kind == types::CBR && op->payload.edges[0].argc == 2 && op->payload.edges[1].argc == 2);
+    literal(&op->payload.edges[0].args[0], 9);
+    literal(&op->payload.edges[0].args[1], 33);
+    literal(&op->payload.edges[1].args[0], 10);
+    named(&op->payload.edges[1].args[1], "flag");
     op = defining(f, "total");
     named(&op->args[0], "existing");
     named(&op->args[1], "ccx.ssa.0");
@@ -860,15 +860,15 @@ static void check_promotions(void)
     parameter(f, "head", 1, "ccx.ssa.1", types::I32);
     parameter(f, "head", 2, "ccx.ssa.2", types::I32);
     op = last(f, "entry");
-    assert(op->kind == types::BR && op->edges[0].argc == 3);
-    literal(&op->edges[0].args[0], 0);
-    literal(&op->edges[0].args[1], 0);
-    literal(&op->edges[0].args[2], 0);
+    assert(op->kind == types::BR && op->payload.edges[0].argc == 3);
+    literal(&op->payload.edges[0].args[0], 0);
+    literal(&op->payload.edges[0].args[1], 0);
+    literal(&op->payload.edges[0].args[2], 0);
     op = last(f, "body");
-    assert(op->edges[0].argc == 3);
-    named(&op->edges[0].args[0], "i2");
-    named(&op->edges[0].args[1], "s2");
-    named(&op->edges[0].args[2], "ccx.ssa.0");
+    assert(op->payload.edges[0].argc == 3);
+    named(&op->payload.edges[0].args[0], "i2");
+    named(&op->payload.edges[0].args[1], "s2");
+    named(&op->payload.edges[0].args[2], "ccx.ssa.0");
     op = defining(f, "s2");
     named(&op->args[0], "ccx.ssa.1");
     named(&op->args[1], "ccx.ssa.0");
@@ -888,26 +888,26 @@ static void check_promotions(void)
     parameter(f, "join", 1, "ccx.ssa.11", types::I64);
     op = last(f, "entry");
     assert(op->kind == types::CBR);
-    literal(&op->edges[0].args[0], 1);
-    literal(&op->edges[0].args[1], 3);
-    literal(&op->edges[1].args[0], 2);
-    literal(&op->edges[1].args[1], 4);
+    literal(&op->payload.edges[0].args[0], 1);
+    literal(&op->payload.edges[0].args[1], 3);
+    literal(&op->payload.edges[1].args[0], 2);
+    literal(&op->payload.edges[1].args[1], 4);
     named(&defining(f, "sum")->args[0], "ccx.ssa.10");
 
     f = function("early_join");
     promoted(f);
     assert(abi::ir_block(f, "join") == 1);
     parameter(f, "join", 0, "ccx.ssa.0", types::I32);
-    literal(&last(f, "entry")->edges[0].args[0], 1);
-    literal(&last(f, "entry")->edges[1].args[0], 2);
+    literal(&last(f, "entry")->payload.edges[0].args[0], 1);
+    literal(&last(f, "entry")->payload.edges[1].args[0], 2);
     named(&last(f, "join")->args[0], "ccx.ssa.0");
 
     f = function("second_edge");
     promoted(f);
     op = last(f, "entry");
-    assert(op->kind == types::CBR && op->edges[0].argc == 1 && op->edges[1].argc == 1);
-    literal(&op->edges[0].args[0], 6);
-    literal(&op->edges[1].args[0], 5);
+    assert(op->kind == types::CBR && op->payload.edges[0].argc == 1 && op->payload.edges[1].argc == 1);
+    literal(&op->payload.edges[0].args[0], 6);
+    literal(&op->payload.edges[1].args[0], 5);
     named(&last(f, "join")->args[0], "ccx.ssa.0");
 
     f = function("same_target");
@@ -1052,7 +1052,7 @@ static void check_folded_call(const char *name, const types::int64_t *expected, 
     assert(f->operations == 2 && f->definitions == f->argc);
     assert(call->kind == types::CALL && call->argc == argc);
     for (i = 0; i < argc; ++i)
-        literal(&call->args[i], expected[i]);
+        literal(abi::ir_argument(call, i), expected[i]);
 }
 
 #test
@@ -1085,7 +1085,7 @@ void folds_constants(void)
     call = last(f, "entry") - 1;
     assert(call->kind == types::CALL);
     for (i = 0; i < 10; ++i)
-        named(&call->args[i], kept[i]);
+        named(abi::ir_argument(call, i), kept[i]);
     /* The unused division and remainder stay because they may trap. */
     assert(defining(f, "rem")->kind == types::BINARY && defined(f, "unused_div"));
     literal(&defining(f, "div")->args[0], 43);
@@ -1182,7 +1182,7 @@ void removes_dead_code(void)
     assert(f->def[f->op[0].result].block == 0 && f->block[0].end == 2);
     parameter(f, "result", 0, "value", types::I32);
     parameter(f, "result", 1, "other", types::I64);
-    named(&last(f, "setup")->edges[0].args[1], "wide");
+    named(&last(f, "setup")->payload.edges[0].args[1], "wide");
     assert(!defined(f, "dead_value") && !defined(f, "unused"));
 
     f = function("two_objects");
@@ -1193,7 +1193,7 @@ void removes_dead_code(void)
     assert(f->operations == 6 && f->definitions == 4);
     op = &f->op[1];
     assert(op->kind == types::CALL && op->return_layout.size == 16);
-    named(&op->destination, "aggregate");
+    named(&op->payload.call.destination, "aggregate");
     assert(defined(f, "aggregate") && defined(f, "function") && defined(f, "r") && !defined(f, "unused"));
     named(&last(f, "entry")->args[0], "n");
 
@@ -1208,7 +1208,7 @@ void removes_dead_code(void)
 
     f = function("probe");
     assert(f->blocks == 4);
-    named(&last(f, "entry")->edges[1].args[31], "v");
+    named(&last(f, "entry")->payload.edges[1].args[31], "v");
 
     f = function("promoted");
     assert(f->operations == 1);
@@ -1268,13 +1268,13 @@ void propagates_and_simplifies(void)
     literal(&op->args[0], 42);
     literal(&op->args[1], 42);
     op = defining(f, "s");
-    named(&op->callee, "fp");
+    named(&op->payload.call.callee, "fp");
     literal(&op->args[0], 42);
     literal(&op->args[1], 21);
     op = last(f, "entry");
-    assert(op->kind == types::BR && op->edges[0].argc == 2);
-    literal(&op->edges[0].args[0], 42);
-    named(&op->edges[0].args[1], "t");
+    assert(op->kind == types::BR && op->payload.edges[0].argc == 2);
+    literal(&op->payload.edges[0].args[0], 42);
+    named(&op->payload.edges[0].args[1], "t");
     /* Block parameters are not constants even when an edge passes one. */
     op = defining(f, "w");
     named(&op->args[0], "u");
@@ -1284,35 +1284,35 @@ void propagates_and_simplifies(void)
 
     f = function("second");
     op = last(f, "entry");
-    assert(op->kind == types::CBR && op->edges[1].argc == 2);
-    named(&op->edges[1].args[0], "v");
-    literal(&op->edges[1].args[1], 5);
+    assert(op->kind == types::CBR && op->payload.edges[1].argc == 2);
+    named(&op->payload.edges[1].args[0], "v");
+    literal(&op->payload.edges[1].args[1], 5);
     assert(!defined(f, "c"));
 
     f = function("taken");
     assert(f->blocks == 2 && f->operations == 2);
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "yes"));
-    literal(&op->edges[0].args[0], 7);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "yes"));
+    literal(&op->payload.edges[0].args[0], 7);
     f = function("skipped");
     assert(f->blocks == 2 && f->operations == 2);
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "answer") && op->edges[0].argc == 1);
-    literal(&op->edges[0].args[0], 42);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "answer") && op->payload.edges[0].argc == 1);
+    literal(&op->payload.edges[0].args[0], 42);
     f = function("wide");
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "high") && f->blocks == 2);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "high") && f->blocks == 2);
     f = function("negative");
     op = last(f, "entry");
-    assert(op->kind == types::BR && !abi::strcmp(op->edges[0].label, "set") && f->blocks == 2);
+    assert(op->kind == types::BR && !abi::strcmp(op->payload.edges[0].label, "set") && f->blocks == 2);
     f = function("unknown");
     op = last(f, "entry");
     assert(op->kind == types::CBR && f->blocks == 3);
     named(&op->args[0], "flag");
-    assert(!abi::strcmp(op->edges[0].label, "one") && !abi::strcmp(op->edges[1].label, "two"));
+    assert(!abi::strcmp(op->payload.edges[0].label, "one") && !abi::strcmp(op->payload.edges[1].label, "two"));
     f = function("inner");
     assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "fourth"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "fourth"));
 }
 
 /* Slots stay in memory when promotion could change behaviour. */
@@ -1416,10 +1416,10 @@ void promotes_disjoint_aggregate_fields(void)
     parameter(f, "join", 0, "ccx.ssa.0", types::I64);
     parameter(f, "join", 1, "ccx.ssa.1", types::PTR);
     term = last(f, "entry");
-    literal(&term->edges[0].args[0], 40);
-    named(&term->edges[0].args[1], "p");
-    literal(&term->edges[1].args[0], 30);
-    named(&term->edges[1].args[1], "q");
+    literal(&term->payload.edges[0].args[0], 40);
+    named(&term->payload.edges[0].args[1], "p");
+    literal(&term->payload.edges[1].args[0], 30);
+    named(&term->payload.edges[1].args[1], "q");
     call = defining(f, "result");
     named(&call->args[0], "ccx.ssa.0");
     named(&call->args[1], "ccx.ssa.1");
@@ -1608,11 +1608,11 @@ static void check_chain(void)
         assert(op->kind == types::BINARY && !abi::strcmp(f->def[op->result].name, n));
         literal(&op->args[1], k);
         if (k == 254) {
-            assert(op[1].kind == types::BR && op[1].edges[0].argc == 1);
-            named(&op[1].edges[0].args[0], n);
+            assert(op[1].kind == types::BR && op[1].payload.edges[0].argc == 1);
+            named(&op[1].payload.edges[0].args[0], n);
         } else {
-            assert(op[1].kind == types::CBR && op[1].edges[1].argc == 1);
-            named(&op[1].edges[1].args[0], n);
+            assert(op[1].kind == types::CBR && op[1].payload.edges[1].argc == 1);
+            named(&op[1].payload.edges[1].args[0], n);
         }
     }
 }
@@ -1757,19 +1757,19 @@ void threads_forwarding_blocks(void)
     assert(f->blocks == 2);
     term = last(f, "entry");
     assert(term->kind == types::CBR);
-    assert(!abi::strcmp(term->edges[0].label, "join") && !abi::strcmp(term->edges[1].label, "join"));
-    named(&term->edges[0].args[0], "a");
-    named(&term->edges[0].args[1], "b");
-    named(&term->edges[1].args[0], "b");
-    named(&term->edges[1].args[1], "a");
-    literal(&term->edges[0].args[2], 3);
-    literal(&term->edges[1].args[2], 3);
+    assert(!abi::strcmp(term->payload.edges[0].label, "join") && !abi::strcmp(term->payload.edges[1].label, "join"));
+    named(&term->payload.edges[0].args[0], "a");
+    named(&term->payload.edges[0].args[1], "b");
+    named(&term->payload.edges[1].args[0], "b");
+    named(&term->payload.edges[1].args[1], "a");
+    literal(&term->payload.edges[0].args[2], 3);
+    literal(&term->payload.edges[1].args[2], 3);
     run_passes();
     assert(f->blocks == 2 && last(f, "entry")->kind == types::CBR);
     term = last(function("different_literals"), "entry");
     assert(term->kind == types::CBR);
-    literal(&term->edges[0].args[0], 19);
-    literal(&term->edges[1].args[0], 31);
+    literal(&term->payload.edges[0].args[0], 19);
+    literal(&term->payload.edges[1].args[0], 31);
 }
 
 #test
@@ -1793,14 +1793,14 @@ void folds_equal_edges_but_keeps_the_condition_effects(void)
     f = function("choose");
     assert(f->blocks == 2 && count(f, types::CALL) == 1);
     term = last(f, "entry");
-    assert(term->kind == types::BR && !abi::strcmp(term->edges[0].label, "join"));
-    named(&term->edges[0].args[0], "input");
-    literal(&term->edges[0].args[1], 3);
+    assert(term->kind == types::BR && !abi::strcmp(term->payload.edges[0].label, "join"));
+    named(&term->payload.edges[0].args[0], "input");
+    literal(&term->payload.edges[0].args[1], 3);
     f = function("cascade");
     assert(f->blocks == 2 && f->operations == 2);
     term = last(f, "entry");
-    assert(term->kind == types::BR && !abi::strcmp(term->edges[0].label, "done"));
-    named(&term->edges[0].args[0], "input");
+    assert(term->kind == types::BR && !abi::strcmp(term->payload.edges[0].label, "done"));
+    named(&term->payload.edges[0].args[0], "input");
 }
 
 #test
@@ -1823,25 +1823,25 @@ void keeps_escaping_parameters_and_forwarding_cycles(void)
              "done:\n  %sum = add.wrap.i32 %p, %q\n  ret %sum\n}\n");
     f = function("keep");
     assert(f->blocks == 6);
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "keep"));
-    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "ccx.preheader.1"));
-    literal(&last(f, "entry")->edges[1].args[0], 1);
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "keep"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "ccx.preheader.1"));
+    literal(&last(f, "entry")->payload.edges[1].args[0], 1);
     parameter(f, "ccx.preheader.1", 0, "ccx.loop.arg.0", types::I32);
-    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "first"));
-    named(&last(f, "ccx.preheader.1")->edges[0].args[0], "ccx.loop.arg.0");
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "first"));
+    named(&last(f, "ccx.preheader.1")->payload.edges[0].args[0], "ccx.loop.arg.0");
     named(&last(f, "done")->args[0], "value");
-    named(&last(f, "first")->edges[0].args[0], "x");
-    named(&last(f, "second")->edges[0].args[0], "y");
+    named(&last(f, "first")->payload.edges[0].args[0], "x");
+    named(&last(f, "second")->payload.edges[0].args[0], "y");
     f = function("entry_loop");
     assert(f->blocks == 3);
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "body"));
-    assert(!abi::strcmp(last(f, "body")->edges[0].label, "body"));
-    named(&last(f, "entry")->edges[0].args[0], "a");
-    named(&last(f, "entry")->edges[0].args[1], "b");
-    named(&last(f, "body")->edges[0].args[0], "a");
-    named(&last(f, "body")->edges[0].args[1], "b");
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "body"));
+    assert(!abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
+    named(&last(f, "entry")->payload.edges[0].args[0], "a");
+    named(&last(f, "entry")->payload.edges[0].args[1], "b");
+    named(&last(f, "body")->payload.edges[0].args[0], "a");
+    named(&last(f, "body")->payload.edges[0].args[1], "b");
     run_passes();
-    assert(f->blocks == 3 && !abi::strcmp(last(f, "body")->edges[0].label, "body"));
+    assert(f->blocks == 3 && !abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
 }
 
 #test
@@ -1863,31 +1863,31 @@ void normalizes_nested_loops_and_preserves_edge_arguments(void)
         f = function("nested");
         assert(f->blocks == 7);
         term = last(f, "ccx.preheader.1");
-        assert(term->kind == types::CBR && term->edges[0].argc == 2 && term->edges[1].argc == 2);
-        assert(!abi::strcmp(term->edges[0].label, "ccx.preheader.2"));
-        assert(!abi::strcmp(term->edges[1].label, "ccx.preheader.2"));
-        literal(&term->edges[0].args[0], 5);
-        literal(&term->edges[1].args[0], 9);
-        literal(&term->edges[0].args[1], 1);
-        literal(&term->edges[1].args[1], 2);
+        assert(term->kind == types::CBR && term->payload.edges[0].argc == 2 && term->payload.edges[1].argc == 2);
+        assert(!abi::strcmp(term->payload.edges[0].label, "ccx.preheader.2"));
+        assert(!abi::strcmp(term->payload.edges[1].label, "ccx.preheader.2"));
+        literal(&term->payload.edges[0].args[0], 5);
+        literal(&term->payload.edges[1].args[0], 9);
+        literal(&term->payload.edges[0].args[1], 1);
+        literal(&term->payload.edges[1].args[1], 2);
         parameter(f, "ccx.preheader.2", 0, "ccx.loop.arg.1", types::I64);
         parameter(f, "ccx.preheader.2", 1, "ccx.loop.arg.2", types::I64);
         parameter(f, "ccx.preheader.3", 0, "ccx.loop.arg.3", types::I64);
         term = last(f, "ccx.preheader.2");
-        assert(term->kind == types::BR && term->edges[0].argc == 2);
-        assert(!abi::strcmp(term->edges[0].label, "outer"));
-        named(&term->edges[0].args[0], "ccx.loop.arg.1");
-        named(&term->edges[0].args[1], "ccx.loop.arg.2");
+        assert(term->kind == types::BR && term->payload.edges[0].argc == 2);
+        assert(!abi::strcmp(term->payload.edges[0].label, "outer"));
+        named(&term->payload.edges[0].args[0], "ccx.loop.arg.1");
+        named(&term->payload.edges[0].args[1], "ccx.loop.arg.2");
         term = last(f, "ccx.preheader.3");
-        assert(term->kind == types::BR && term->edges[0].argc == 1);
-        assert(!abi::strcmp(term->edges[0].label, "inner"));
-        named(&term->edges[0].args[0], "ccx.loop.arg.3");
-        assert(!abi::strcmp(last(f, "outer")->edges[0].label, "ccx.preheader.3"));
-        named(&last(f, "outer")->edges[0].args[0], "total");
-        assert(!abi::strcmp(last(f, "inner")->edges[0].label, "inner"));
-        named(&last(f, "inner")->edges[0].args[0], "next");
-        assert(!abi::strcmp(last(f, "latch")->edges[0].label, "outer"));
-        named(&last(f, "latch")->edges[0].args[0], "sum");
+        assert(term->kind == types::BR && term->payload.edges[0].argc == 1);
+        assert(!abi::strcmp(term->payload.edges[0].label, "inner"));
+        named(&term->payload.edges[0].args[0], "ccx.loop.arg.3");
+        assert(!abi::strcmp(last(f, "outer")->payload.edges[0].label, "ccx.preheader.3"));
+        named(&last(f, "outer")->payload.edges[0].args[0], "total");
+        assert(!abi::strcmp(last(f, "inner")->payload.edges[0].label, "inner"));
+        named(&last(f, "inner")->payload.edges[0].args[0], "next");
+        assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "outer"));
+        named(&last(f, "latch")->payload.edges[0].args[0], "sum");
         run_passes();
     }
 }
@@ -1912,20 +1912,20 @@ void normalizes_implicit_entries_and_natural_loops_in_irreducible_regions(void)
              "exit:\n  ret 0\n}\n");
     f = function("entry_loop");
     assert(f->blocks == 3 && !abi::strcmp(f->block[0].name, "ccx.preheader.1"));
-    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "entry"));
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "entry"));
     f = function("forever");
     assert(f->blocks == 2);
-    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "entry"));
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "entry"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "entry"));
     f = function("mixed");
     assert(f->blocks == 7);
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "a"));
-    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "b"));
-    assert(!abi::strcmp(last(f, "a")->edges[1].label, "ccx.preheader.1"));
-    assert(!abi::strcmp(last(f, "b")->edges[0].label, "ccx.preheader.1"));
-    assert(!abi::strcmp(last(f, "ccx.preheader.1")->edges[0].label, "inner"));
-    assert(!abi::strcmp(last(f, "latch")->edges[0].label, "inner"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "a"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "b"));
+    assert(!abi::strcmp(last(f, "a")->payload.edges[1].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "b")->payload.edges[0].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "ccx.preheader.1")->payload.edges[0].label, "inner"));
+    assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "inner"));
 }
 
 #test
@@ -1961,10 +1961,10 @@ void respects_the_loop_block_limit(void)
     optimize(text);
     f = function("limit0");
     assert(f->blocks == types::MAX_BLOCKS);
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "ccx.preheader.1"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "ccx.preheader.1"));
     f = function("limit1");
     assert(f->blocks == types::MAX_BLOCKS);
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "head"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "head"));
 }
 
 #test
@@ -2003,8 +2003,8 @@ void reserves_space_for_preheaders_and_their_parameters(void)
             f = function("limit");
             assert(f->blocks == 6 + space);
             assert((value_calls ? f->definitions : f->operations) == limit);
-            assert(!abi::strcmp(last(f, "entry")->edges[0].label, space ? "ccx.preheader.1" : "first"));
-            assert(!abi::strcmp(last(f, "between")->edges[0].label, "second"));
+            assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, space ? "ccx.preheader.1" : "first"));
+            assert(!abi::strcmp(last(f, "between")->payload.edges[0].label, "second"));
         }
     }
 }
@@ -2056,15 +2056,15 @@ void proves_repeated_branches_on_loop_and_join_paths(void)
              "done:\n  ret 1\nfail:\n  ret 0\n}\n");
     f = function("loop");
     assert(count(f, types::COMPARE) == 1 && last(f, "head")->kind == types::CBR);
-    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->edges[0].label, "body"));
+    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->payload.edges[0].label, "body"));
     assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
     f = function("join");
     assert(!defined(f, "check_cmp") && !defined(f, "invalid"));
-    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->edges[0].label, "done"));
+    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->payload.edges[0].label, "done"));
     assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
     f = function("false_path");
     assert(count(f, types::COMPARE) == 1 && count(f, types::UNREACHABLE) == 0);
-    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "done"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "done"));
     literal(&last(f, "done")->args[0], 2);
     f = function("stacked");
     assert(count(f, types::COMPARE) == 2 && !defined(f, "commuted") && !defined(f, "q_again"));
@@ -2107,8 +2107,8 @@ void retains_mixed_paths_and_distinct_or_saved_comparisons(void)
              "done(%result: i64):\n  ret %result\n}\n");
     f = function("parallel");
     assert(last(f, "check")->kind == types::CBR);
-    literal(&last(f, "entry")->edges[0].args[0], 9);
-    literal(&last(f, "entry")->edges[1].args[0], 13);
+    literal(&last(f, "entry")->payload.edges[0].args[0], 9);
+    literal(&last(f, "entry")->payload.edges[1].args[0], 13);
     assert(last(function("bypass"), "check")->kind == types::CBR);
     f = function("different");
     assert(last(f, "checked")->kind == types::CBR && last(f, "signed_check")->kind == types::CBR);
@@ -2116,7 +2116,7 @@ void retains_mixed_paths_and_distinct_or_saved_comparisons(void)
     assert(last(function("nonboolean"), "checked")->kind == types::CBR);
     f = function("saved");
     assert(last(f, "fresh")->kind == types::CBR);
-    named(&last(f, "step")->edges[0].args[1], "older");
+    named(&last(f, "step")->payload.edges[0].args[1], "older");
 }
 
 #test
@@ -2141,7 +2141,7 @@ void bounds_boolean_unwrapping_depth(void)
         optimize(text);
         f = function("bounded");
         if (wrappers == 8) {
-            assert(!defined(f, "p8") && !abi::strcmp(last(f, "entry")->edges[0].label, "done"));
+            assert(!defined(f, "p8") && !abi::strcmp(last(f, "entry")->payload.edges[0].label, "done"));
         } else {
             assert(defined(f, "p9") && last(f, "test")->kind == types::CBR);
         }
@@ -2151,17 +2151,17 @@ void bounds_boolean_unwrapping_depth(void)
 static const types::Edge *dedicated_exit(const types::Function *f, const char *source,
                                         unsigned edge, const char *dest)
 {
-    const types::Edge *incoming = &last(f, source)->edges[edge];
+    const types::Edge *incoming = &last(f, source)->payload.edges[edge];
     const types::Block *exit = block(f, incoming->label);
     const types::Operation *jump = &f->op[exit->first];
     assert(exit->end == exit->first + 1 && jump->kind == types::BR);
     assert(!abi::strncmp(exit->name, "ccx.exit.", 9));
-    assert(!abi::strcmp(jump->edges[0].label, dest));
-    assert(exit->argc == incoming->argc && exit->argc == jump->edges[0].argc);
+    assert(!abi::strcmp(jump->payload.edges[0].label, dest));
+    assert(exit->argc == incoming->argc && exit->argc == jump->payload.edges[0].argc);
     for (unsigned a = 0; a < exit->argc; ++a) {
         const types::Definition *forwarded = &f->def[exit->param_base + a];
         assert(forwarded->type == f->def[block(f, dest)->param_base + a].type);
-        named(&jump->edges[0].args[a], forwarded->name);
+        named(&jump->payload.edges[0].args[a], forwarded->name);
     }
     return incoming;
 }
@@ -2197,11 +2197,11 @@ void separates_nested_loop_exits_and_keeps_each_edge_argument(void)
         parameter(f, back->label, 0, "ccx.exit.arg.1", types::I64);
         named(&back->args[0], "next");
         named(&back->args[1], "x");
-        assert(!abi::strcmp(last(f, "entry")->edges[1].label, "ccx.exit.1"));
-        literal(&last(f, "entry")->edges[1].args[0], 10);
-        named(&last(f, "entry")->edges[1].args[1], "ccx.exit.arg.0");
-        assert(!abi::strcmp(last(f, "prepare")->edges[0].label, "outer"));
-        assert(!abi::strcmp(last(f, "latch")->edges[0].label, "inner"));
+        assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "ccx.exit.1"));
+        literal(&last(f, "entry")->payload.edges[1].args[0], 10);
+        named(&last(f, "entry")->payload.edges[1].args[1], "ccx.exit.arg.0");
+        assert(!abi::strcmp(last(f, "prepare")->payload.edges[0].label, "outer"));
+        assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "inner"));
         run_passes();
     }
 }
@@ -2229,10 +2229,10 @@ void groups_exit_edges_of_one_loop_inside_an_irreducible_region(void)
     named(&first->args[0], "p");
     named(&second->args[0], "q");
     dedicated_exit(f, "latch", 1, "a");
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "a"));
-    assert(!abi::strcmp(last(f, "entry")->edges[1].label, "b"));
-    assert(!abi::strcmp(last(f, "b")->edges[1].label, "a"));
-    assert(!abi::strcmp(last(f, "a")->edges[1].label, "done"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "a"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[1].label, "b"));
+    assert(!abi::strcmp(last(f, "b")->payload.edges[1].label, "a"));
+    assert(!abi::strcmp(last(f, "a")->payload.edges[1].label, "done"));
 }
 
 enum { EXIT_BLOCKS, EXIT_OPERATIONS, EXIT_DEFINITIONS };
@@ -2301,11 +2301,11 @@ void reserves_exit_groups_at_each_destination_together(void)
             if (space != 2) {
                 literal(&dedicated_exit(f, "latch", 1, "alternate")->args[0], 1);
             } else {
-                assert(!abi::strcmp(last(f, "latch")->edges[1].label, "alternate"));
+                assert(!abi::strcmp(last(f, "latch")->payload.edges[1].label, "alternate"));
             }
             if (space == 1) {
-                assert(!abi::strcmp(last(f, "outer")->edges[1].label, "done"));
-                assert(!abi::strcmp(last(f, "inner")->edges[1].label, "done"));
+                assert(!abi::strcmp(last(f, "outer")->payload.edges[1].label, "done"));
+                assert(!abi::strcmp(last(f, "inner")->payload.edges[1].label, "done"));
             } else {
                 const types::Edge *outer = dedicated_exit(f, "outer", 1, "done");
                 const types::Edge *inner = dedicated_exit(f, "inner", 1, "done");
@@ -2336,7 +2336,7 @@ void separates_a_loop_exit_from_the_implicit_function_entry(void)
     f = function("reenter");
     assert(f->blocks == 4 && f->operations == types::MAX_IR_OPS);
     assert(!abi::strcmp(f->block[0].name, "entry"));
-    assert(!abi::strcmp(last(f, "entry")->edges[0].label, "inner"));
+    assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "inner"));
     dedicated_exit(f, "inner", 1, "entry");
 }
 
@@ -2350,37 +2350,37 @@ void removes_self_forwarded_loop_parameters_before_hoisting(void)
     assert(header->argc == 2);
     assert(position(row, "seed", "entry") < position(row, "offset", "entry"));
     const types::Operation *incoming = last(row, "entry");
-    assert(incoming->edges[0].argc == 2);
-    literal(&incoming->edges[0].args[0], 0);
-    literal(&incoming->edges[0].args[1], 0);
+    assert(incoming->payload.edges[0].argc == 2);
+    literal(&incoming->payload.edges[0].args[0], 0);
+    literal(&incoming->payload.edges[0].args[1], 0);
     const types::Operation *backedge = last(row, "body");
-    assert(backedge->edges[0].argc == 2);
-    named(&backedge->edges[0].args[0], "next");
-    named(&backedge->edges[0].args[1], "total");
+    assert(backedge->payload.edges[0].argc == 2);
+    named(&backedge->payload.edges[0].args[0], "next");
+    named(&backedge->payload.edges[0].args[1], "total");
 
     const types::Function *rotate = function("rotate");
     const types::Operation *start = last(rotate, "entry");
     assert(start->kind == types::CBR);
-    literal(&start->edges[0].args[0], 1);
-    literal(&start->edges[1].args[0], 2);
+    literal(&start->payload.edges[0].args[0], 1);
+    literal(&start->payload.edges[1].args[0], 2);
     backedge = last(rotate, "body");
-    assert(backedge->edges[0].argc == 4);
-    named(&backedge->edges[0].args[1], "right");
-    named(&backedge->edges[0].args[2], "left");
+    assert(backedge->payload.edges[0].argc == 4);
+    named(&backedge->payload.edges[0].args[1], "right");
+    named(&backedge->payload.edges[0].args[2], "left");
 
     const types::Function *stable = function("stable_pair");
     start = last(stable, "entry");
     assert(start->kind == types::CBR);
-    assert(start->edges[0].argc == 1 && start->edges[1].argc == 1);
-    literal(&start->edges[0].args[0], 0);
-    literal(&start->edges[1].args[0], 1);
+    assert(start->payload.edges[0].argc == 1 && start->payload.edges[1].argc == 1);
+    literal(&start->payload.edges[0].args[0], 0);
+    literal(&start->payload.edges[1].args[0], 1);
     literal(&last(stable, "done")->args[0], 7);
 
     const types::Function *cycle = function("two_cycle");
     backedge = last(cycle, "body");
-    assert(backedge->kind == types::BR && backedge->edges[0].argc == 2);
-    named(&backedge->edges[0].args[0], "second");
-    named(&backedge->edges[0].args[1], "first");
+    assert(backedge->kind == types::BR && backedge->payload.edges[0].argc == 2);
+    named(&backedge->payload.edges[0].args[0], "second");
+    named(&backedge->payload.edges[0].args[1], "first");
 }
 
 #test
@@ -2393,18 +2393,18 @@ void removes_loop_parameters_forwarded_through_merges(void)
     const types::Operation *done = defining(f, last(f, "done")->args[0].name);
     named(&done->args[0], "initial");
     named(&done->args[1], "total");
-    assert(last(f, "join")->edges[0].argc == 2);
-    named(&last(f, "join")->edges[0].args[1], "updated");
+    assert(last(f, "join")->payload.edges[0].argc == 2);
+    named(&last(f, "join")->payload.edges[0].args[1], "updated");
 
     f = function("differing");
     assert(block(f, "head")->argc == 3 && block(f, "join")->argc == 2);
-    named(&last(f, "odd")->edges[0].args[0], "changed");
-    named(&last(f, "even")->edges[0].args[0], "state");
+    named(&last(f, "odd")->payload.edges[0].args[0], "changed");
+    named(&last(f, "even")->payload.edges[0].args[0], "state");
 
     f = function("swapped");
     assert(block(f, "head")->argc == 4 && block(f, "join")->argc == 3);
-    named(&last(f, "join")->edges[0].args[1], "right_copy");
-    named(&last(f, "join")->edges[0].args[2], "left_copy");
+    named(&last(f, "join")->payload.edges[0].args[1], "right_copy");
+    named(&last(f, "join")->payload.edges[0].args[2], "left_copy");
 }
 
 #test
@@ -2432,8 +2432,8 @@ void hoists_invariants_into_a_new_preheader_in_dependency_order(void)
     position(f, "byte", "consume");
     position(f, "more", "head");
     position(f, "total", "consume");
-    assert(!abi::strcmp(last(f, "consume")->edges[0].label, "head"));
-    named(&last(f, "consume")->edges[0].args[1], "total");
+    assert(!abi::strcmp(last(f, "consume")->payload.edges[0].label, "head"));
+    named(&last(f, "consume")->payload.edges[0].args[1], "total");
     assert(abi::ir_block(f, "calculate") < 0);
     run_passes();
     assert(position(f, "product", "ccx.preheader.1") == product);
@@ -2499,7 +2499,7 @@ void hoists_at_the_outermost_invariant_loop_and_retains_unsafe_operations(void)
     position(f, "right", "b");
     f = function("detour");
     position(f, "outside", "side");
-    assert(!abi::strcmp(last(f, "latch")->edges[0].label, "head"));
+    assert(!abi::strcmp(last(f, "latch")->payload.edges[0].label, "head"));
     f = function("entry_loop");
     position(f, "fixed", "ccx.preheader.1");
     position(f, "product", "ccx.preheader.1");
@@ -2555,9 +2555,9 @@ void reduces_addresses_with_distinct_initial_and_backedge_arguments(void)
     parameter(f, "head", 1, "p", types::PTR);
     parameter(f, "head", 2, "q", types::PTR);
     term = last(f, "ccx.preheader.1");
-    assert(term->edges[0].argc == 3);
+    assert(term->payload.edges[0].argc == 3);
     for (unsigned a = 1; a < 3; ++a) {
-        next = defining(f, term->edges[0].args[a].name);
+        next = defining(f, term->payload.edges[0].args[a].name);
         assert(next->kind == types::PTRADD);
         named(&next->args[0], a == 1 ? "a" : "b");
         named(&next->args[1], a == 1 ? "ccx.stride.1" : "ccx.stride.3");
@@ -2567,21 +2567,21 @@ void reduces_addresses_with_distinct_initial_and_backedge_arguments(void)
         literal(&seed->args[1], a == 1 ? 8 : 2);
     }
     term = last(f, "latch");
-    named(&term->edges[0].args[0], "one");
-    named(&term->edges[1].args[0], "three");
+    named(&term->payload.edges[0].args[0], "one");
+    named(&term->payload.edges[1].args[0], "three");
     for (unsigned e = 0; e < 2; ++e) {
-        assert(term->edges[e].argc == 3);
-        next = defining(f, term->edges[e].args[1].name);
+        assert(term->payload.edges[e].argc == 3);
+        next = defining(f, term->payload.edges[e].args[1].name);
         assert(next->kind == types::PTRADD);
         named(&next->args[0], "p");
         literal(&next->args[1], e ? 24 : 8);
-        next = defining(f, term->edges[e].args[2].name);
+        next = defining(f, term->payload.edges[e].args[2].name);
         named(&next->args[0], "q");
         literal(&next->args[1], e ? 6 : 2);
     }
     term = last(f, "hold");
-    named(&term->edges[0].args[1], "p");
-    named(&term->edges[0].args[2], "q");
+    named(&term->payload.edges[0].args[1], "p");
+    named(&term->payload.edges[0].args[2], "q");
 }
 
 #test
@@ -2620,18 +2620,18 @@ void shares_equal_address_updates_and_handles_negative_immediates(void)
     for (unsigned pass = 0; pass < 2; ++pass) {
         assert(abi::ir_block(f, "address") < 0 && count(f, types::PTRADD) == 2);
         term = last(f, "latch");
-        literal(&term->edges[0].args[1], 3);
-        literal(&term->edges[1].args[1], 7);
-        named(&term->edges[0].args[2], term->edges[1].args[2].name);
+        literal(&term->payload.edges[0].args[1], 3);
+        literal(&term->payload.edges[1].args[1], 7);
+        named(&term->payload.edges[0].args[2], term->payload.edges[1].args[2].name);
         run_passes();
     }
     f = function("negative");
     assert(f->operations == 6);
     parameter(f, "head", 1, "p", types::PTR);
-    ptr = defining(f, last(f, "entry")->edges[0].args[1].name);
+    ptr = defining(f, last(f, "entry")->payload.edges[0].args[1].name);
     named(&ptr->args[0], "base");
     literal(&ptr->args[1], -8);
-    ptr = defining(f, last(f, "head")->edges[0].args[1].name);
+    ptr = defining(f, last(f, "head")->payload.edges[0].args[1].name);
     named(&ptr->args[0], "p");
     literal(&ptr->args[1], -8);
 }
@@ -2724,7 +2724,7 @@ void initializes_address_recurrences_with_loop_invariant_biases(void)
     const types::Function *f = function("biased");
     parameter(f, "head", 2, "cursor", types::PTR);
     assert(!defined(f, "shifted") && !defined(f, "scaled"));
-    const types::Operation *entry = defining(f, last(f, "entry")->edges[0].args[2].name);
+    const types::Operation *entry = defining(f, last(f, "entry")->payload.edges[0].args[2].name);
     named(&entry->args[0], "base");
     const types::Operation *scale = defining(f, entry->args[1].name);
     assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
@@ -2734,15 +2734,15 @@ void initializes_address_recurrences_with_loop_invariant_biases(void)
     named(&sum->args[0], "start");
     named(&sum->args[1], "bias");
     const types::Operation *latch = last(f, "latch");
-    literal(&defining(f, latch->edges[0].args[2].name)->args[1], 8);
-    literal(&defining(f, latch->edges[1].args[2].name)->args[1], 24);
+    literal(&defining(f, latch->payload.edges[0].args[2].name)->args[1], 8);
+    literal(&defining(f, latch->payload.edges[1].args[2].name)->args[1], 24);
 
     f = function("wrap_zero");
-    named(&last(f, "entry")->edges[0].args[2], "base");
-    literal(&defining(f, last(f, "latch")->edges[0].args[2].name)->args[1], -8);
+    named(&last(f, "entry")->payload.edges[0].args[2], "base");
+    literal(&defining(f, last(f, "latch")->payload.edges[0].args[2].name)->args[1], -8);
     f = function("from_zero");
     parameter(f, "head", 1, "cursor", types::PTR);
-    entry = defining(f, last(f, "entry")->edges[0].args[1].name);
+    entry = defining(f, last(f, "entry")->payload.edges[0].args[1].name);
     scale = defining(f, entry->args[1].name);
     assert(!abi::strcmp(scale->name, "mul.wrap.i64"));
     named(&scale->args[0], "bias");
@@ -2863,7 +2863,7 @@ void reserves_address_parameters_without_exceeding_edge_capacity(void)
     assert(block(f, "head")->argc == types::MAX_ARGS);
     parameter(f, "head", types::MAX_ARGS - 1, "p", types::PTR);
     position(f, "q", "head");
-    assert(last(f, "head")->edges[0].argc == types::MAX_ARGS);
+    assert(last(f, "head")->payload.edges[0].argc == types::MAX_ARGS);
 }
 
 #test
@@ -2891,7 +2891,7 @@ void propagates_scalar_identities(void)
     named(&last(f, "entry")->args[0], "value");
     f = function("across");
     assert(f->blocks == 2 && f->operations == 2 && last(f, "entry")->kind == types::BR);
-    named(&last(f, "entry")->edges[0].args[0], "p");
+    named(&last(f, "entry")->payload.edges[0].args[0], "p");
 }
 
 #test
@@ -2982,10 +2982,10 @@ void reuses_only_matching_local_pure_expressions(void)
     assert(op->kind == types::CALL);
     named(&op->args[0], "first");
     named(&op->args[1], "first");
-    named(&op->args[2], "low");
-    named(&op->args[3], "high");
-    named(&op->args[4], "high");
-    named(&op->args[5], "difference");
+    named(abi::ir_argument(op, 2), "low");
+    named(abi::ir_argument(op, 3), "high");
+    named(abi::ir_argument(op, 4), "high");
+    named(abi::ir_argument(op, 5), "difference");
     assert(!defined(f, "swapped") && !defined(f, "high_again"));
     named(&last(f, "left")->args[0], "local");
     named(&last(f, "right")->args[0], "reversed");
@@ -3001,16 +3001,16 @@ void reuses_only_matching_local_pure_expressions(void)
     assert(op->kind == types::CALL && !abi::strcmp(op->name, "addresses"));
     named(&op->args[0], "base");
     named(&op->args[1], "other");
-    named(&op->args[2], "at");
-    named(&op->args[3], "at");
+    named(abi::ir_argument(op, 2), "at");
+    named(abi::ir_argument(op, 3), "at");
     op = defining(f, "unsigned") + 1;
     assert(op->kind == types::CALL && !abi::strcmp(op->name, "use"));
     named(&op->args[0], "delta");
     named(&op->args[1], "delta");
-    named(&op->args[2], "widen");
-    named(&op->args[3], "widen");
-    named(&op->args[4], "unsigned");
-    named(&op->args[5], "long_address");
+    named(abi::ir_argument(op, 2), "widen");
+    named(abi::ir_argument(op, 3), "widen");
+    named(abi::ir_argument(op, 4), "unsigned");
+    named(abi::ir_argument(op, 5), "long_address");
     named(&defining(f, "delta")->args[0], "at");
     named(&defining(f, "both")->args[0], "narrow");
     named(&defining(f, "both")->args[1], "wide");
@@ -3155,7 +3155,7 @@ void retains_comparisons_with_ambiguous_ranges(void)
     call = last(f, "entry") - 1;
     assert(call->kind == types::CALL && call->argc == sizeof kept / sizeof kept[0]);
     for (i = 0; i < call->argc; ++i)
-        named(&call->args[i], kept[i]);
+        named(abi::ir_argument(call, i), kept[i]);
 }
 
 /* -O0 runs no passes: nothing folds or disappears. */

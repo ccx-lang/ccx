@@ -1693,7 +1693,7 @@ impl Frontend {
     types::Operation *jump(unsigned id, source::Location loc)
     {
         types::Operation *op = self->append(loc, types::BR);
-        abi::ir_set_edge(self->fn, &op->edges[0], id);
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], id);
         self->end_block();
         return op;
     }
@@ -1794,8 +1794,8 @@ impl Frontend {
         op->source_operation = origin;
         op->type = lower_type(self, test.type, loc);
         op->args[0] = truth;
-        abi::ir_set_edge(self->fn, &op->edges[0], yes);
-        abi::ir_set_edge(self->fn, &op->edges[1], no);
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], yes);
+        abi::ir_set_edge(self->fn, &op->payload.edges[1], no);
         self->end_block();
     }
 }
@@ -1896,20 +1896,23 @@ static Expr call(Frontend *c, const Prototype *sig, const char *symbol, const Ex
     op->type = t;
     op->argc = a;
     if (callee) {
-        op->callee = *callee;
+        op->payload.call.callee = *callee;
         for (a = 0; a < sig->argc; ++a) {
-            op->arg_types[a] = abi_type(c, sig->args[a], &op->arg_byval[a], loc);
-            op->arg_narrow[a] = argument_type(c, sig->args[a]);
+            op->payload.call.arg_types[a] = abi_type(c, sig->args[a], &op->payload.call.arg_byval[a], loc);
+            op->payload.call.arg_narrow[a] = argument_type(c, sig->args[a]);
         }
     } else {
         abi::strcpy(op->name, symbol);
     }
-    abi::memcpy(op->args, args, sig->argc * sizeof *args);
+    unsigned prefix = sig->argc < types::IR_INLINE_ARGS ? sig->argc : types::IR_INLINE_ARGS;
+    abi::memcpy(op->args, args, prefix * sizeof *args);
+    if (sig->argc > prefix)
+        abi::memcpy(op->payload.call.tail, args + prefix, (sig->argc - prefix) * sizeof *args);
     for (a = 0; a < sig->argc; ++a)
         if (borrowed[a])
             --c->control.argument_borrows[borrowed[a] - 1];
     if (layout.size) {
-        op->destination = dest.value;
+        op->payload.call.destination = dest.value;
         dest.lvalue = AGGREGATE_TEMPORARY;
         return dest;
     }
@@ -1965,7 +1968,7 @@ static Expr heap_runtime_call(Frontend *c, const char *name, CType result, unsig
     op->type = lower_type(c, result, loc);
     op->argc = argc;
     for (unsigned i = 0; i < argc; ++i)
-        op->args[i] = arguments[i].value;
+        *abi::ir_argument_ref(op, i) = arguments[i].value;
     return rvalue(result, op->type == types::VOID ? integer(loc, 0) : c->result(op, op->type));
 }
 
@@ -2918,7 +2921,7 @@ static const types::Operation *local_store(Frontend *c, const types::Value *obje
         const types::Operation *op = &c->fn->op[--i];
         if (op->kind == types::CALL) {
             for (unsigned arg = 0; arg < op->argc; ++arg)
-                if (!abi::strcmp(op->args[arg].name, object->name))
+                if (!abi::strcmp(abi::ir_argument(op, arg)->name, object->name))
                     return nullptr;
         } else if (op->kind == types::STORE && op->args[0].name[0]) {
             if (!offset && !abi::strcmp(op->args[0].name, object->name))
@@ -3541,8 +3544,8 @@ static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
 static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
 {
     types::Operation *op = c->jump(id, loc);
-    op->edges[0].argc = 1;
-    op->edges[0].args[0] = v;
+    op->payload.edges[0].argc = 1;
+    op->payload.edges[0].args[0] = v;
 }
 
 static Expr binary_expr(Frontend *c, int minimum);
@@ -4897,7 +4900,7 @@ static void finish_heap_gotos(Frontend *c)
             if (scope != label->heap_scope)
                 abi::fail(loc, "goto skips managed initialization", label->name);
             unsigned cleanup = c->new_block(loc);
-            abi::ir_set_edge(c->fn, &c->fn->op[site->branch].edges[0], cleanup);
+            abi::ir_set_edge(c->fn, &c->fn->op[site->branch].payload.edges[0], cleanup);
             c->enter_block(cleanup);
             for (scope = site->scope; scope != label->heap_scope; scope = flow->heap_scopes[scope - 1].parent)
                 managed_fields(c, flow->heap_scopes[scope - 1].owner, 1, loc);
