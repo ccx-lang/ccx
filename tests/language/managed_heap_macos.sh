@@ -82,49 +82,8 @@ done
 project tests/language/managed_heap_lifetimes.build "$tmp/projected-chain"
 expect_42 "$tmp/projected-chain"
 
-"$ccx" --target="$target" --emit=ir -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
-for name in stable_after_call maybe_access later_preheader trap_at_access; do
-    sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"
-    test "$(grep -c 'call .* @__ccx_heap_length(' "$tmp/function.ir")" -eq 1
-    test "$(grep -c 'call .* @__ccx_heap_data(' "$tmp/function.ir")" -eq 1
-    test "$(grep -c '^  unreachable$' "$tmp/function.ir")" -eq 1
-    if grep -q 'call .* @__ccx_heap_at(' "$tmp/function.ir"; then exit 1; fi
-    if [ "$name" = later_preheader ]; then
-        awk '/ = cmp .*%ccx\.heap\.value\./ { check = NR }
-             /call i64 @__ccx_heap_length/ { query = NR }
-             END { exit !(check && query && check < query) }' "$tmp/function.ir"
-    fi
-done
-sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.rebound(/,/^}/p' "$tmp/heap_loop.ir" > "$tmp/function.ir"
-test "$(grep -c 'call .* @__ccx_heap_at(' "$tmp/function.ir")" -eq 2
-"$ccx" --target="$target" --emit=ir -O0 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_unoptimized.ir"
-"$ccx" --emit=ir -O1 "$tmp/heap_unoptimized.ir" -o "$tmp/heap_text.ir"
-sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.stable_after_call(/,/^}/p' "$tmp/heap_text.ir" > "$tmp/function.ir"
-test "$(grep -c 'call .* @__ccx_heap_at(' "$tmp/function.ir")" -eq 4
-
+sh tests/heap_loop_hoist.sh "$ccx" "$target"
 loop_manifest=tests/language/heap_loop_hoist_macos.build
-for optimization in -O0 -O1; do
-    "$ccx" build "$loop_manifest" --target-file="targets/$target.target" \
-        "$optimization" -o "$tmp/heap-loop"
-    expect_42 "$tmp/heap-loop"
-    python3 - "$tmp/heap-loop" <<'PY'
-import signal
-import subprocess
-import sys
-
-for args, expected in ((["past-end"], b"[][]["), (["negative", "index"], b"[")):
-    result = subprocess.run([sys.argv[1], *args], capture_output=True)
-    if result.returncode not in (-signal.SIGILL, -signal.SIGTRAP) or result.stdout != expected:
-        raise SystemExit(f"unexpected heap bounds result for {args}: {result.returncode}, {result.stdout!r}")
-PY
-done
-"$ccx" build "$loop_manifest" --target-file="targets/$target.target" -O1 \
-    --cache-dir="$tmp/loop-cache" -o "$tmp/heap-cold"
-"$ccx" build "$loop_manifest" --target-file="targets/$target.target" -O1 \
-    --cache-dir="$tmp/loop-cache" --stats="$tmp/heap-warm.stats" -o "$tmp/heap-warm"
-grep -Fxq 'reused 4' "$tmp/heap-warm.stats"
-cmp "$tmp/heap-cold" "$tmp/heap-warm"
-expect_42 "$tmp/heap-warm"
 project "$loop_manifest" "$tmp/heap-projected"
 expect_42 "$tmp/heap-projected"
 

@@ -2,25 +2,63 @@
 set -eu
 
 ccx=$1
-target=aarch64-macos-lp64
+target=${2:-aarch64-macos-lp64}
+. tests/runner.sh
+runnable=1
+runner=
+case "$target" in
+    riscv64-linux-lp64) machine=riscv64 ;;
+    aarch64-linux-lp64) machine=aarch64 ;;
+    x86-64-linux-lp64) machine=x86_64 ;;
+    aarch64-macos-lp64) machine= ;;
+    *) exit 2 ;;
+esac
+if [ -n "$machine" ]; then
+    find_linux_runner "$machine" || runnable=0
+    runner=$linux_runner
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 source=tests/language/span_loop_versioning.ccx
 
+if [ -n "$machine" ]; then
+    cat > "$tmp/output.ccx" <<'SOURCE'
+module tests.span_output;
+import target.linux as linux;
+
+extern "C" long __ccx_syscall6(long a0, long a1, long a2, long a3, long a4, long a5, long number);
+
+export extern "C" long write(int fd, const void *data, unsigned long size)
+{
+    return __ccx_syscall6(fd, (long)data, (long)size, 0, 0, 0, linux::SYS_WRITE);
+}
+SOURCE
+    "$ccx" --target="$target" --emit=obj "$tmp/output.ccx" -o "$tmp/output.o"
+fi
 for opt in 0 1; do
-    "$ccx" --target="$target" -O"$opt" --emit=exe "$source" -o "$tmp/test$opt"
+    if [ -n "$machine" ]; then
+        "$ccx" --target="$target" -O"$opt" --emit=obj "$source" -o "$tmp/test$opt.o"
+        "$ccx" --target="$target" --emit=exe "$tmp/test$opt.o" "$tmp/output.o" -o "$tmp/test$opt"
+    else
+        "$ccx" --target="$target" -O"$opt" --emit=exe "$source" -o "$tmp/test$opt"
+    fi
 done
-python3 - "$tmp/test0" "$tmp/test1" <<'PY'
+if [ "$runnable" = 1 ]; then
+python3 - "$tmp/test0" "$tmp/test1" "$runner" <<'PY'
 import signal
 import subprocess
 import sys
+
+first, second, runner = sys.argv[1:]
+prefix = [runner] if runner else []
 
 for args, output, status in (([], b"", 42), (["short"], b"+++", None),
                              (["empty", "view"], b"+", None),
                              (["offset", "out", "of-bounds"], b"", None),
                              (["fast", "with", "side", "effects"], b"++", 8),
                              (["bounds", "in", "the", "fourth", "loop"], b"", None)):
-    original, optimized = (subprocess.run([image, *args], capture_output=True) for image in sys.argv[1:])
+    original, optimized = (subprocess.run([*prefix, image, *args], capture_output=True)
+                           for image in (first, second))
     if status is None:
         assert original.returncode in (-signal.SIGILL, -signal.SIGTRAP), original
     else:
@@ -28,6 +66,7 @@ for args, output, status in (([], b"", 42), (["short"], b"+++", None),
     assert original.stdout == optimized.stdout == output, (original, optimized)
     assert original.returncode == optimized.returncode, (original, optimized)
 PY
+fi
 
 "$ccx" --target="$target" -O1 --emit=ir "$source" -o "$tmp/first.ir"
 "$ccx" --target="$target" -O1 --emit=ir "$tmp/first.ir" -o "$tmp/second.ir"
