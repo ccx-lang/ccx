@@ -166,9 +166,9 @@ BOUNDS
         ' > "$tmp/main.s"
     fi
     # One byte load produces an unused result, and both writes are observable.
-    awk -v machine="$machine" -v load="$load" -v store="$store" '
-        $2 == load && (machine != "x86_64" || $3 ~ /\(/) { loads++ }
-        $2 == store && (machine != "x86_64" || $4 ~ /\(/) { stores++ }
+    awk -v machine="$machine" -v load_opcode="$load" -v store_opcode="$store" '
+        $2 == load_opcode && (machine != "x86_64" || $3 ~ /\(/) { loads++ }
+        $2 == store_opcode && (machine != "x86_64" || $4 ~ /\(/) { stores++ }
         END {
             if (loads != 2 || stores != 2) {
                 printf "observed %d byte loads and %d byte stores\n", loads, stores > "/dev/stderr"
