@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare scalar, managed, and reference loops on macOS ARM64."""
+"""Compare scalar and managed loops or pair the standalone integer workloads."""
 
 import argparse
 import hashlib
@@ -11,13 +11,23 @@ import subprocess
 from time import perf_counter_ns
 
 from benchmark_bootstrap import text_size
-from benchmark_pair import HostLoad, cpu_availability, excluded, file_info
+from benchmark_pair import HostLoad, case_arg, cpu_availability, excluded, file_info, measure_pairs, resolve_runner
 
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "aarch64-macos-lp64"
 RAW = ("pointer", "serial", "call")
 MANAGED = ("heap_index", "span_index", "heap_foreach")
+INTEGER_TARGETS = {
+    "aarch64-macos-lp64": ("Darwin", "arm64", None),
+    "aarch64-linux-lp64": ("Linux", "aarch64", "qemu-aarch64"),
+    "riscv64-linux-lp64": ("Linux", "riscv64", "qemu-riscv64"),
+    "x86-64-linux-lp64": ("Linux", "x86_64", "qemu-x86_64"),
+}
+INTEGER_CASES = (
+    ("fib", "34"), ("sieve", "1000000"), ("matmul", "192"), ("collatz", "250000"),
+    ("sort", "200000"), ("hashmap", "80000"), ("mandelbrot", "320"), ("particles", "500"), ("vm", "2000000"),
+)
 
 
 def capture(*command):
@@ -162,6 +172,52 @@ def measure_comparison(args, compiler, output, report):
             print(f"  {case}: {first:g} -> {last:g} ns, paired delta {delta:+g}, checksum {expected[case]}")
 
 
+def benchmark_integer(args, parser):
+    system, machine, emulator = INTEGER_TARGETS[args.integer_target]
+    if platform.system() != system:
+        parser.error(f"{args.integer_target} requires a {system} host")
+    if system == "Darwin" and platform.machine() != machine:
+        parser.error(f"{args.integer_target} requires an ARM64 Mac")
+    if args.rustc or (args.compare_compiler is None and args.compare_level is None):
+        parser.error("integer comparison requires --compare-compiler or --compare-level")
+    args.case = args.case or INTEGER_CASES
+    if any(case not in dict(INTEGER_CASES) for case, _ in args.case):
+        parser.error("unknown integer workload")
+    args.runner = args.runner or (emulator if machine != platform.machine() else None)
+    resolve_runner(args.runner)
+    if args.min_sample_ms is None:
+        # Darwin may return the same host CPU snapshot throughout a shorter batch.
+        args.min_sample_ms = 1200 if system == "Darwin" else 250
+    args.thread_cpu = True
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True)
+
+    os_name = "linux" if system == "Linux" else "macos"
+    manifest = Path("benchmarks") / f"integer_{os_name}.build"
+    target_file = Path("targets") / f"{args.integer_target}.target"
+    inputs = [manifest, Path("benchmarks/integer.ccx"), manifest.with_suffix(".ccx"),
+              Path("tools/benchmark_loops.py"), Path("tools/benchmark_pair.py")]
+    if system == "Linux":
+        inputs += [Path("src/location.ccx"), *(Path(f"runtime/{name}.ccx") for name in ("linux", "string", "bytes"))]
+    inputs += sorted((ROOT / "targets").glob("*"))
+    metadata = {"target": args.integer_target, "inputs": [file_info(ROOT / path) for path in inputs if (ROOT / path).is_file()],
+                "compilers": {}}
+    paths = {}
+    level = args.level or "O1"
+    for label, compiler, opt in (("before", args.compiler, level),
+                                 ("after", args.compare_compiler or args.compiler, args.compare_level or level)):
+        compiler = compiler.resolve(strict=True)
+        paths[label] = args.output / label
+        command = [str(compiler), "build", str(manifest), "--target-file=" + str(target_file), "-" + opt,
+                   "-o", str(paths[label])]
+        begin = perf_counter_ns()
+        subprocess.run(command, cwd=ROOT, check=True)
+        metadata["compilers"][label] = file_info(compiler) | {
+            "build": command, "opt": opt, "elapsed_ns": perf_counter_ns() - begin,
+        }
+    measure_pairs(paths, args, metadata)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -171,20 +227,34 @@ def main():
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-compiler", type=Path, help="pair each CCX level with this compiler")
     comparison.add_argument("--rustc", help="include a Rust comparison using this rustc executable")
+    parser.add_argument("--integer-target", choices=INTEGER_TARGETS, help="pair the nine standalone integer workloads")
+    parser.add_argument("--level", choices=("O0", "O1"), help="optimization level for the baseline integer build")
+    parser.add_argument("--compare-level", choices=("O0", "O1"), help="optimization level for the second integer build")
+    parser.add_argument("--case", action="append", type=case_arg, metavar="NAME=SIZE", help="select an integer workload and size")
+    parser.add_argument("--runner", help="override the integer benchmark runner")
+    parser.add_argument("--min-sample-ms", type=int, help="minimum integer batch duration per side (1200 ms on macOS, 250 on Linux)")
     parser.add_argument("--repetitions", type=int, default=1, help="runs per side of a compiler comparison pair")
     parser.add_argument("--min-idle", type=float, default=.30, help="minimum idle CPU fraction in a pair")
     parser.add_argument("--max-idle-delta", type=float, default=.15, help="maximum difference in idle fractions")
     parser.add_argument("--max-swapins", type=int, default=128, help="maximum swap-ins per pair")
     parser.add_argument("--clang", default="clang")
     args = parser.parse_args()
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        parser.error("the loop benchmark requires macOS ARM64")
     if not 0 <= args.elements <= (2**64 - 1) // 8:
         parser.error("--elements must fit a 64-bit byte size at eight bytes per element")
-    if args.runs < 1 or args.repetitions < 1:
-        parser.error("--runs and --repetitions must be positive")
+    if args.runs < 1 or args.repetitions < 1 or (args.min_sample_ms is not None and args.min_sample_ms < 0):
+        parser.error("--runs and --repetitions must be positive and --min-sample-ms must be nonnegative")
     if not (0 <= args.min_idle <= 1 and 0 <= args.max_idle_delta <= 1 and args.max_swapins >= 0):
         parser.error("invalid pressure limit")
+    if args.integer_target:
+        try:
+            benchmark_integer(args, parser)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.exit(1, f"{parser.prog}: {error}\n")
+        return
+    if any((args.level, args.compare_level, args.case, args.runner)) or args.min_sample_ms is not None:
+        parser.error("--level, --compare-level, --case, --runner and --min-sample-ms require --integer-target")
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        parser.error("the loop benchmark requires macOS ARM64")
 
     compiler = args.compiler.resolve(strict=True)
     output = args.output.resolve()

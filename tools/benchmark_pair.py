@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 from statistics import median
 import subprocess
 from time import perf_counter_ns
@@ -44,9 +45,25 @@ class HostLoad:
                 for key in MEMORY_KEYS} | {"pressure": int(pressure)}
 
 
-def run_workload(image, case):
+class LinuxLoad:
+    def cpu(self):
+        _, user, nice, system, idle, wait, irq, softirq, steal, *_ = Path("/proc/stat").read_text().splitlines()[0].split()
+        return [int(user) + int(nice), int(system) + int(irq) + int(softirq), int(idle), int(wait) + int(steal)]
+
+    def memory(self):
+        pages = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+        snapshot = {"Swapins": int(pages["pswpin"]), "Swapouts": int(pages["pswpout"])}
+        psi = Path("/proc/pressure/memory")
+        if psi.is_file():
+            full_stall = re.search(r"^full .*\btotal=(\d+)$", psi.read_text(), re.M)
+            if full_stall:
+                snapshot["memory_full_us"] = int(full_stall[1])
+        return snapshot
+
+
+def run_workload(command, thread_cpu):
     start = perf_counter_ns()
-    process = subprocess.Popen([image, *case], stdout=subprocess.PIPE)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE)
     with process.stdout as output:
         raw_checksum = output.read()
     _, status, usage = os.wait4(process.pid, 0)
@@ -54,12 +71,20 @@ def run_workload(image, case):
     process.returncode = os.waitstatus_to_exitcode(status)
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, process.args, raw_checksum)
-    return {
-        "checksum": int(raw_checksum),
+    fields = raw_checksum.split()
+    if len(fields) != (2 if thread_cpu else 1):
+        raise ValueError(f"unexpected benchmark output from {command}")
+    result = {
+        "checksum": int(fields[0]),
         "cpu_ns": round((usage.ru_utime + usage.ru_stime) * 1e9),
         "wall_ns": wall,
         "max_rss": usage.ru_maxrss,
     }
+    if thread_cpu:
+        result["thread_cpu_ns"] = int(fields[1])
+        if result["thread_cpu_ns"] < 0:
+            raise ValueError(f"negative thread CPU duration from {command}")
+    return result
 
 
 def cpu_availability(before, after):
@@ -67,14 +92,16 @@ def cpu_availability(before, after):
     return {"idle": ticks[CPU_IDLE] / sum(ticks) if sum(ticks) else None, "cpu_ticks": ticks}
 
 
-def measurement(image, case, machine, repetitions):
+def measurement(command, machine, args, metrics):
     cpu_before = machine.cpu()
-    runs = [run_workload(image, case) for _ in range(repetitions)]
+    until = perf_counter_ns() + args.min_sample_ms * 1_000_000
+    runs = []
+    while len(runs) < args.repetitions or perf_counter_ns() < until:
+        runs.append(run_workload(command, args.thread_cpu))
     cpu_after = machine.cpu()
     return {
         "checksum": runs[0]["checksum"],
-        "cpu_ns": round(sum(run["cpu_ns"] for run in runs) / repetitions),
-        "wall_ns": round(sum(run["wall_ns"] for run in runs) / repetitions),
+        **{key: round(sum(run[key] for run in runs) / len(runs)) for key in metrics},
         "max_rss": max(run["max_rss"] for run in runs),
         **cpu_availability(cpu_before, cpu_after),
         "runs": runs,
@@ -92,27 +119,43 @@ def excluded(samples, first, last, limits):
         reasons.append("too few CPU ticks")
     elif min(idle) < limits["min_idle"] or max(idle) - min(idle) > limits["max_idle_delta"]:
         reasons.append("CPU availability")
-    if (first["pressure"] != 1 or last["pressure"] != 1 or
-        any(last[key] != first[key] for key in ("Pageouts", "Swapouts")) or
+    if (first.get("pressure", 1) != 1 or last.get("pressure", 1) != 1 or
+        any(last.get(key) != first.get(key) for key in ("Pageouts", "Swapouts", "memory_full_us")) or
         last["Swapins"] - first["Swapins"] > limits["max_swapins"]):
         reasons.append("memory pressure")
     return reasons
 
 
-def benchmark(args):
-    paths = {key: getattr(args, key).resolve(strict=True) for key in ("before", "after")}
+def resolve_runner(name):
+    if not name:
+        return None
+    executable = shutil.which(name)
+    if not executable:
+        raise ValueError(f"benchmark runner not found: {name}")
+    return Path(executable).resolve(strict=True)
+
+
+def measure_pairs(paths, args, metadata):
+    runner = resolve_runner(args.runner)
     limits = {key: getattr(args, key) for key in ("min_idle", "max_idle_delta", "max_swapins")}
-    report = {
+    darwin = platform.system() == "Darwin"
+    metrics = ("thread_cpu_ns", "cpu_ns", "wall_ns") if args.thread_cpu else ("cpu_ns", "wall_ns")
+    report = metadata | {
         "host": platform.platform(),
         "images": {key: file_info(path) for key, path in paths.items()},
-        "inputs": [file_info(path.resolve(strict=True)) for path in args.input],
+        "runner": file_info(runner) if runner else None,
+        "max_rss_unit": "bytes" if darwin else "KiB",
+        "clock": "thread_cpu" if args.thread_cpu else "process_cpu",
         "limits": limits,
+        "runs": args.runs,
         "repetitions": args.repetitions,
+        "min_sample_ms": args.min_sample_ms,
         "cases": [],
     }
-    machine = HostLoad()
-    args.output.mkdir(parents=True)
+    machine = HostLoad() if darwin else LinuxLoad()
     report_path = args.output / "report.json"
+    prefix = [runner] if runner else []
+    timing_option = ["--thread-cpu"] if args.thread_cpu else []
     labels = tuple(paths)
     for name, size in args.case:
         result = {"name": name, "size": size, "checksum": None, "pairs": []}
@@ -120,7 +163,8 @@ def benchmark(args):
         for number in range(args.runs + 1):
             order = labels if number % 2 == 0 else labels[::-1]
             first = machine.memory()
-            samples = {key: measurement(paths[key], (name, size), machine, args.repetitions) for key in order}
+            samples = {key: measurement([*prefix, paths[key], name, size, *timing_option], machine, args, metrics)
+                       for key in order}
             last = machine.memory()
             reasons = excluded(samples, first, last, limits)
             if number == 0:
@@ -137,12 +181,16 @@ def benchmark(args):
             if "checksum mismatch" in reasons:
                 raise ValueError(f"{name} {size}: inconsistent checksum, see {report_path}")
         accepted = [row["samples"] for row in result["pairs"] if not row["excluded"]]
+        result["accepted_pairs"] = len(accepted)
+        result["summary"] = {}
         print(f"{name} {size}: {len(accepted)}/{args.runs} pairs, checksum {expected}", flush=True)
         if accepted:
-            for key in ("cpu_ns", "wall_ns"):
+            for key in metrics:
                 first, last = (median(row[label][key] for row in accepted) for label in labels)
-                differences = [row["after"][key] - row["before"][key] for row in accepted]
-                print(f"  median {key}: {first:g} -> {last:g} (paired delta {median(differences):+g})", flush=True)
+                delta = median(row["after"][key] - row["before"][key] for row in accepted)
+                result["summary"][key] = {"before": first, "after": last, "paired_delta": delta}
+                print(f"  median {key}: {first:g} -> {last:g} (paired delta {delta:+g})", flush=True)
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def case_arg(arg):
@@ -159,18 +207,25 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for the JSON report")
     parser.add_argument("--case", action="append", type=case_arg, required=True, metavar="NAME=SIZE")
     parser.add_argument("--input", action="append", type=Path, default=[], help="hash a build input or compiler")
+    parser.add_argument("--runner", help="executable to run the benchmark image, for example qemu-riscv64")
+    parser.add_argument("--thread-cpu", action="store_true", help="read thread CPU nanoseconds from the benchmark")
     parser.add_argument("--runs", type=int, default=9, help="pairs per case after one warmup pair")
     parser.add_argument("--repetitions", type=int, default=1, help="executions per side in each pair")
+    parser.add_argument("--min-sample-ms", type=int, default=0, help="minimum batch duration per side in each pair")
     parser.add_argument("--min-idle", type=float, default=.30)
     parser.add_argument("--max-idle-delta", type=float, default=.15)
     parser.add_argument("--max-swapins", type=int, default=128)
     args = parser.parse_args()
-    if platform.system() != "Darwin":
-        parser.error("host pressure collection requires macOS")
-    if not (args.runs > 0 and args.repetitions > 0 and 0 <= args.min_idle <= 1 and 0 <= args.max_idle_delta <= 1 and args.max_swapins >= 0):
+    if platform.system() not in {"Darwin", "Linux"}:
+        parser.error("host pressure collection requires macOS or Linux")
+    if not (args.runs > 0 and args.repetitions > 0 and args.min_sample_ms >= 0 and
+            0 <= args.min_idle <= 1 and 0 <= args.max_idle_delta <= 1 and args.max_swapins >= 0):
         parser.error("invalid pair count or pressure limit")
     try:
-        benchmark(args)
+        paths = {key: getattr(args, key).resolve(strict=True) for key in ("before", "after")}
+        metadata = {"inputs": [file_info(path.resolve(strict=True)) for path in args.input]}
+        args.output.mkdir(parents=True)
+        measure_pairs(paths, args, metadata)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 

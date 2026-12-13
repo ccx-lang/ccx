@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the instruction and stack-access counts of selected integer loops."""
 
+from collections import Counter
 from pathlib import Path
 import re
 import subprocess
@@ -10,10 +11,22 @@ import tempfile
 
 # The inclusive loop region begins at the backward branch's destination.
 COUNTS = {
-    "aarch64-linux-lp64": {"matmul": (48, 34), "sieve": (43, 29)},
-    "aarch64-macos-lp64": {"matmul": (13, 0), "sieve": (11, 0)},
-    "riscv64-linux-lp64": {"matmul": (45, 34), "sieve": (41, 29)},
-    "x86-64-linux-lp64": {"matmul": (55, 34), "sieve": (48, 29)},
+    "aarch64-linux-lp64": {
+        "fib": (56, 26), "sieve": (43, 29), "matmul": (48, 34), "collatz": (93, 69), "sort": (27, 17),
+        "hashmap": (57, 42), "mandelbrot": (112, 82), "particles": (30, 16), "vm": (495, 261),
+    },
+    "aarch64-macos-lp64": {
+        "fib": (26, 4), "sieve": (11, 0), "matmul": (13, 0), "collatz": (29, 0), "sort": (10, 0),
+        "hashmap": (19, 0), "mandelbrot": (35, 0), "particles": (12, 0), "vm": (254, 3),
+    },
+    "riscv64-linux-lp64": {
+        "fib": (42, 26), "sieve": (41, 29), "matmul": (45, 34), "collatz": (91, 69), "sort": (25, 18),
+        "hashmap": (56, 42), "mandelbrot": (110, 82), "particles": (31, 16), "vm": (477, 261),
+    },
+    "x86-64-linux-lp64": {
+        "fib": (46, 26), "sieve": (48, 29), "matmul": (55, 34), "collatz": (105, 69), "sort": (30, 18),
+        "hashmap": (63, 42), "mandelbrot": (128, 82), "particles": (30, 16), "vm": (573, 261),
+    },
 }
 
 SYMBOL = re.compile(r"^[0-9a-f]+ <([^>]+)>:$")
@@ -41,9 +54,8 @@ def function_instructions(disassembly, name):
     return body
 
 
-def innermost_loop(body, matches, name):
+def backward_edges(body):
     indices = {address: index for index, (address, _, _) in enumerate(body)}
-    regions = []
     for index, (address, opcode, operands) in enumerate(body):
         if opcode in {"bl", "jal", "jalr"} or not opcode.startswith(("b", "cb", "tb", "j")):
             continue
@@ -53,9 +65,12 @@ def innermost_loop(body, matches, name):
         destination = int(match[1], 16)
         if destination >= address or destination not in indices:
             continue
-        region = body[indices[destination]:index + 1]
-        if any(matches(*row) for row in region):
-            regions.append(region)
+        yield indices[destination], index
+
+
+def innermost_loop(body, matches, name):
+    regions = [body[start:end + 1] for start, end in backward_edges(body)]
+    regions = [region for region in regions if matches(region)]
     if not regions:
         raise ValueError(f"could not find a back edge for {name}")
     shortest = min(map(len, regions))
@@ -67,8 +82,9 @@ def innermost_loop(body, matches, name):
 
 def product_loop(body):
     # The matrix-fill and checksum loops use 64-bit multiplication.
-    def product(_address, opcode, operands):
-        return opcode in {"imull", "mulw"} or (opcode in {"mul", "madd"} and operands.startswith("w"))
+    def product(region):
+        return any(op in {"imull", "mulw"} or (op in {"mul", "madd"} and args.startswith("w"))
+                   for _, op, args in region)
 
     return innermost_loop(body, product, "matmul")
 
@@ -79,7 +95,74 @@ def marking_loop(body):
               if opcode in {"strb", "sb"} or (opcode == "movb" and X86_STORE.search(operands))]
     if len(stores) != 2:
         raise ValueError("expected two byte stores in sieve")
-    return innermost_loop(body, lambda address, _opcode, _operands: address == stores[1], "sieve")
+    return innermost_loop(body, lambda region: region[0][0] <= stores[1] <= region[-1][0], "sieve")
+
+
+def recursive_body(body):
+    if any(backward_edges(body)) or sum(op in {"bl", "call", "callq", "jal", "jalr"} for _, op, _ in body) != 2:
+        raise ValueError("expected two recursive calls in fib")
+    return body
+
+
+def parity_loop(body):
+    return innermost_loop(body, lambda region: any(op.startswith(("lsr", "srl", "shr"))
+                                                  for _, op, _ in region), "collatz")
+
+
+def partition_loop(body):
+    # The right pivot scan combines an unsigned key comparison with index decrement.
+    def right_scan(region):
+        opcodes = {op for _, op, _ in region}
+        return bool(opcodes & {"b.lo", "b.hs", "cset", "setb", "sltu"}) and bool(opcodes & {"sub", "subq"})
+
+    return innermost_loop(body, right_scan, "quicksort")
+
+
+def probing_loop(body):
+    # A collision advances the slot and masks it back into the table.
+    def masks_slot(region):
+        opcodes = {op for _, op, _ in region}
+        return bool(opcodes & {"and", "andq"}) and bool(opcodes & {"mul", "imulq"})
+
+    return innermost_loop(body, masks_slot, "hashmap")
+
+
+def escape_loop(body):
+    # An iteration rescales both squares and the cross product in Q24.
+    def rescales(region):
+        return sum(op.startswith(("asr", "sra", "sar")) for _, op, _ in region) >= 3
+
+    return innermost_loop(body, rescales, "mandelbrot")
+
+
+def particle_loop(body):
+    # The update loop makes one method call. Initialization makes four RNG calls.
+    def one_call(region):
+        return sum(op in {"bl", "call", "callq", "jal", "jalr"} for _, op, _ in region) == 1
+
+    return innermost_loop(body, one_call, "particles")
+
+
+def dispatch_region(body):
+    # Each switch case returns to the shared instruction fetch. Count the dispatch
+    # and all handlers, including the halt path, after that fetch.
+    headers = Counter(start for start, _ in backward_edges(body)).most_common(2)
+    if not headers or headers[0][1] < 2 or (len(headers) > 1 and headers[0][1] == headers[1][1]):
+        raise ValueError("expected a shared vm dispatch loop")
+    return body[headers[0][0]:]
+
+
+WORKLOADS = {
+    "fib": ("fib", recursive_body),
+    "sieve": ("sieve", marking_loop),
+    "matmul": ("matmul", product_loop),
+    "collatz": ("collatz", parity_loop),
+    "sort": ("quicksort", partition_loop),
+    "hashmap": ("hashmap", probing_loop),
+    "mandelbrot": ("mandelbrot", escape_loop),
+    "particles": ("particles", particle_loop),
+    "vm": ("vm", dispatch_region),
+}
 
 
 def uses_stack(target, opcode, operands):
@@ -100,8 +183,8 @@ def main(compiler, target, objdump):
         disassembly = subprocess.check_output(
             [objdump, "-d", "--no-show-raw-insn", *attributes, image], text=True)
 
-    for name, select in (("matmul", product_loop), ("sieve", marking_loop)):
-        loop = select(function_instructions(disassembly, name))
+    for name, (symbol, select) in WORKLOADS.items():
+        loop = select(function_instructions(disassembly, symbol))
         actual = len(loop), sum(uses_stack(target, opcode, operands) for _, opcode, operands in loop)
         expected = COUNTS[target][name]
         if actual != expected:

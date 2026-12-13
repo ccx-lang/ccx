@@ -44,6 +44,10 @@ particles 11 13334401982205286859
 vm 966 10970086448919658459
 vm 0 0
 CASES
+    "$@" "$tmp/bench" fib 25 --thread-cpu > "$tmp/timed"
+    awk 'NR == 1 { valid = ($0 == "75025") }
+         NR == 2 { valid = (valid && $0 ~ /^[0-9]+$/) }
+         END { exit !(NR == 2 && valid) }' "$tmp/timed"
     result=0
     "$@" "$tmp/bench" fib 18446744073709551616 > "$tmp/invalid-argument" || result=$?
     test "$result" -eq 2

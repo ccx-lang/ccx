@@ -5,6 +5,8 @@ import target.linux as linux;
 extern "C" void *host_resize(void *memory, unsigned long size);
 extern "C" long __ccx_syscall6(long a, long b, long c, long d, long e, long f, long number);
 
+enum { CLOCK_THREAD_CPUTIME_ID = 3 };
+
 export extern "C" void *realloc(void *memory, unsigned long size)
 {
     return host_resize(memory, size);
@@ -18,4 +20,9 @@ export extern "C" void free(void *memory)
 export extern "C" long write(int descriptor, const void *data, unsigned long size)
 {
     return __ccx_syscall6(descriptor, (long)data, (long)size, 0, 0, 0, linux::SYS_WRITE);
+}
+
+export extern "C" int benchmark_thread_clock(void *value)
+{
+    return (int)__ccx_syscall6(CLOCK_THREAD_CPUTIME_ID, (long)value, 0, 0, 0, 0, linux::SYS_CLOCK_GETTIME);
 }

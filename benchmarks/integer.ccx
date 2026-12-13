@@ -1,7 +1,7 @@
 module benchmarks.integer;
 
 // Integer workloads from cxx-test/src/ccx/bench.ccx.
-// Usage: bench NAME N. Each case prints one decimal checksum.
+// Usage: bench NAME N [--thread-cpu]. Print the checksum and optional CPU nanoseconds.
 
 typedef unsigned char U8;
 typedef unsigned U32;
@@ -11,6 +11,7 @@ typedef long long I64;
 extern "C" void *realloc(void *memory, unsigned long size);
 extern "C" void free(void *memory);
 extern "C" long write(int fd, const void *data, unsigned long size);
+extern "C" int benchmark_thread_clock(void *value);
 
 struct Rng {
     U64 state;
@@ -392,13 +393,25 @@ static void print(U64 value)
     write(1, text + at, (unsigned long)(24 - at));
 }
 
+static bool thread_cpu_ns(U64 *result)
+{
+    struct { long seconds, nanos; } clock;
+    if (benchmark_thread_clock(&clock))
+        return false;
+    *result = (U64)clock.seconds * 1000000000ULL + (U64)clock.nanos;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
-    U64 n = 0;
-    if (argc != 3 || !parse(argv[2], &n))
+    bool elapsed = argc == 4 && same(argv[3], "--thread-cpu");
+    U64 n = 0, begin = 0, end;
+    if ((argc != 3 && !elapsed) || !parse(argv[2], &n))
         return 2;
     const char *name = argv[1];
     U64 result;
+    if (elapsed && !thread_cpu_ns(&begin))
+        return 1;
     if (same(name, "fib"))
         result = fib(n);
     else if (same(name, "sieve"))
@@ -419,6 +432,10 @@ int main(int argc, char **argv)
         result = vm(n);
     else
         return 2;
+    if (elapsed && (!thread_cpu_ns(&end) || end < begin))
+        return 1;
     print(result);
+    if (elapsed)
+        print(end - begin);
     return 0;
 }

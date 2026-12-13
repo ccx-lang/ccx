@@ -123,7 +123,16 @@ build/integer-macos matmul 16
 qemu-riscv64 build/integer-rv64 matmul 16
 ```
 
-机器码回归定位矩阵乘的乘积内循环和筛法的合数标记内循环，分别核对指令数和栈访存数。`make quality` 使用指定 LLVM 工具目录，`make check` 可通过 `CCX_LLVM_OBJDUMP` 指定反汇编器。
+机器码回归核对八个循环区域和 `fib` 递归函数体的指令数与栈访存数。`make quality` 使用指定 LLVM 工具目录，`make check` 可通过 `CCX_LLVM_OBJDUMP` 指定反汇编器。
+
+用 `--integer-target` 构建并配对执行九个内核。下面比较同一编译器的两个优化档，指定 `--compare-compiler` 可比较两份编译器。
+
+```sh
+python3 tools/benchmark_loops.py ./ccx build/integer-pairs \
+  --integer-target aarch64-macos-lp64 --level O0 --compare-level O1 --runs 7
+```
+
+三个 Linux 目标在 Linux 上运行此工具。异构目标默认使用对应的 QEMU 用户态运行器，`--runner` 可指定路径。`--case matmul=192` 可选用例和规模。每个程序以 `--thread-cpu` 额外输出计时区间内的线程 CPU 纳秒数。报告保留每次执行的校验值、线程与进程 CPU 时间、墙钟时间、运行器摘要和剔除理由。采样批次默认至少持续 1200 ms（macOS）或 250 ms（Linux），可用 `--min-sample-ms` 调整。Linux 的异构运行数据用于同一目标和运行器内的对照。
 
 ### 指令路径周期估算
 
