@@ -3,6 +3,21 @@ target aarch64-macos-lp64
 
 extern @clobber(%left: i64, %right: i64) -> i64;
 extern @clobber_stack(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %ninth: i64) -> i64;
+extern @clobber_pair(%left: i64, %right: i64) -> byval(16, 8);
+
+func @register_pair_call(%out: ptr, %keep: i64) -> i64 {
+entry:
+  %augmented = add.wrap.i64 %keep, 2
+  call byval(16, 8) %out, @clobber_pair(%augmented, 29)
+  ret %augmented
+}
+
+func @register_large_call(%out: ptr, %make: ptr, %input: i64) -> void {
+entry:
+  %augmented = add.wrap.i64 %input, 5
+  icall byval(24, 8) %out, %make(i64 %augmented, i64 53)
+  ret
+}
 
 func @register_calls(%keep: i64, %indirect: ptr) -> i64 {
 entry:

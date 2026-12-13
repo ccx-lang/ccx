@@ -79,27 +79,14 @@ static int call_operation(const types::Operation *op)
     return op->kind == types::CALL || op->kind == types::ICALL;
 }
 
-static int can_allocate(const types::Function *f, const types::Module *m, int allow_calls)
+static int can_allocate(const types::Function *f, int allow_calls)
 {
-    unsigned i;
-    if (f->return_layout.size || !f->definitions)
+    if (!f->definitions)
         return 0;
-    for (i = 0; i < f->argc; ++i)
-        if (f->def[i].byval.size)
-            return 0;
-    for (i = 0; i < f->operations; ++i) {
-        const types::Operation *op = &f->op[i];
-        if (!call_operation(op))
-            continue;
-        if (!allow_calls || op->return_layout.size)
-            return 0;
-        const types::Function *callee = op->kind == types::CALL ? &m->functions[abi::ir_function(m, op->name)] : nullptr;
-        for (unsigned a = 0; a < op->argc; ++a) {
-            types::Byval layout = callee ? callee->def[a].byval : op->arg_byval[a];
-            if (layout.size)
+    if (!allow_calls)
+        for (unsigned i = 0; i < f->operations; ++i)
+            if (call_operation(&f->op[i]))
                 return 0;
-        }
-    }
     return 1;
 }
 
@@ -312,7 +299,8 @@ static int defined_before_call(const types::Definition *def, unsigned block, uns
     return def->block != (int)block || def->order + 1 < (int)call;
 }
 
-static int measure_intervals(const types::Function *f, LiveInterval *intervals, LiveBlock *blocks)
+static int measure_intervals(const types::Function *f, const types::Target *target,
+                             LiveInterval *intervals, LiveBlock *blocks)
 {
     unsigned words = (f->definitions + 63) / 64;
     int changed, call_results = 0;
@@ -341,6 +329,7 @@ static int measure_intervals(const types::Function *f, LiveInterval *intervals, 
         for (unsigned i = block->first; i < block->end; ++i) {
             types::Operation *op = &f->op[i];
             types::OperationInputs inputs;
+            int copy_result = op->return_layout.size && !abi::code_byval_indirect(target, op->return_layout);
             abi::ir_operation_inputs(&inputs, f, op);
             for (unsigned a = 0; a < inputs.count; ++a) {
                 if (!inputs.values[a]->name[0])
@@ -348,18 +337,19 @@ static int measure_intervals(const types::Function *f, LiveInterval *intervals, 
                 unsigned id = (unsigned)abi::ir_value(f, inputs.values[a]->name);
                 if (stack_object(f, id))
                     continue;
+                /* The caller copies a register return through this address after the call. */
+                int after_call = copy_result && inputs.values[a] == &op->destination;
                 ++intervals[id].uses;
-                extend_interval(&intervals[id], 4 * i + 1);
-                if (live->last_call && defined_before_call(&f->def[id], b, live->last_call))
+                extend_interval(&intervals[id], 4 * i + (after_call ? 3 : 1));
+                if (after_call || (live->last_call && defined_before_call(&f->def[id], b, live->last_call)))
                     intervals[id].across_call = 1;
                 types::uint64_t bit = 1ULL << (id % 64);
                 if (!(live->def[id / 64] & bit))
                     live->use[id / 64] |= bit;
             }
-            /* The call's operands are consumed before it clobbers registers. */
             if (call_operation(op)) {
                 live->last_call = i + 1;
-                if (op->type != types::VOID)
+                if (op->type != types::VOID && !op->return_layout.size)
                     call_results = 1;
             }
         }
@@ -658,7 +648,7 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
     unsigned active[64] = {0}, slots = 0;
     abi::memset(starts, 0, points * sizeof *starts);
     abi::memset(locations, 0, f->definitions * sizeof *locations);
-    int call_results = measure_intervals(f, intervals, blocks);
+    int call_results = measure_intervals(f, t, intervals, blocks);
     if (branches)
         plan_compare_branches(f, intervals, branches);
     if (fusions)
@@ -1833,7 +1823,7 @@ impl Emitter {
             if (place.stack_copy) {
                 unsigned pointer = t->scratch[0];
                 self->stack_address(f->loc, pointer, stack_base + place.stack);
-                self->stack_store(f->loc, pointer, self->slot(a), 0);
+                self->write_location(f->loc, a, pointer);
                 continue;
             }
             for (i = 0; i < place.words; ++i) {
@@ -1854,7 +1844,7 @@ impl Emitter {
             if (direct) {
                 unsigned pointer = t->scratch[0];
                 self->stack_address(f->loc, pointer, self->parameters[a]);
-                self->stack_store(f->loc, pointer, self->slot(a), 0);
+                self->write_location(f->loc, a, pointer);
             }
         }
     }
@@ -1981,7 +1971,7 @@ impl Emitter {
                 self->vector_sum(sum);
         }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
-        if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, m, t->registers.preserved != 0)) {
+        if (m->optimization == types::OPT_BASIC && t->registers.leaf && can_allocate(f, t->registers.preserved != 0)) {
             self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
             if (t->optimization.compare_flags) {
                 branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);

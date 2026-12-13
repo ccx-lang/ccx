@@ -166,6 +166,10 @@ else
     "$external_clang" -target "$arch"-apple-macos11.0 -O2 -fno-stack-protector -c tests/interop/macho/macho_reference.c \
         -o "$tmp/optimized.o"
     "$ccx" --target="$profile" --emit=exe "$tmp/abi.o" "$tmp/optimized.o" -o "$tmp/abi_optimized"
+    if [ "$arch" = arm64 ]; then
+        "$ccx" --target="$profile" --emit=obj -O1 tests/interop/macho/macho_abi.ccx -o "$tmp/abi-O1.o"
+        "$ccx" --target="$profile" --emit=exe "$tmp/abi-O1.o" "$tmp/optimized.o" -o "$tmp/abi_both_optimized"
+    fi
     cat > "$tmp/external.c" <<'SOURCE'
 extern int provided(int);
 extern int count;
@@ -260,6 +264,11 @@ if find_macos_runner "$arch"; then
         /usr/bin/arch -"$arch" "$tmp/$fixture" || result=$?
         test "$result" -eq 42
     done
+    if [ "$arch" = arm64 ]; then
+        result=0
+        /usr/bin/arch -arm64 "$tmp/abi_both_optimized" || result=$?
+        test "$result" -eq 42
+    fi
     codesign --verify --strict "$tmp/compile_native"
     codesign --verify --strict "$tmp/imports"
     cp "$tmp/compile_native" "$tmp/modified"

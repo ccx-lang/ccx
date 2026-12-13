@@ -15,6 +15,11 @@ _clobber_stack:
     ldr x1, [sp]
     b _clobber
 
+.globl _clobber_pair
+.p2align 2
+_clobber_pair:
+    b _clobber
+
 .globl _clobber
 .p2align 2
 _clobber:
@@ -73,6 +78,10 @@ cat > "$tmp/driver.c" <<'SOURCE'
 #include <assert.h>
 
 typedef unsigned long long U64;
+struct Pair { U64 first, second; };
+struct Large { U64 first, second, third; };
+extern U64 register_pair_call(struct Pair *out, U64 keep);
+extern void register_large_call(struct Large *out, struct Large (*make)(U64, U64), U64 input);
 extern U64 clobber(U64 a, U64 b);
 extern U64 probe(U64 keep, U64 (*indirect)(U64, U64));
 extern U64 register_stack_call(U64 keep);
@@ -87,9 +96,20 @@ extern U64 call_keeps_other_edge(U64 input, U64 limit, int update);
 extern U64 call_result_crosses_call(U64 input, U64 limit);
 extern U64 call_results_on_predecessors(U64 left, U64 right, U64 limit, int swap);
 
+static struct Large make_large(U64 first, U64 second)
+{
+    return (struct Large){first, second, first ^ second};
+}
+
 int main(void)
 {
     const U64 keep = 0xFBADBEEF01234567ULL;
+    struct Pair pair = {0, 0};
+    assert(register_pair_call(&pair, keep) == keep + 2);
+    assert(pair.first == keep + 31 && pair.second == 29);
+    struct Large large = {0, 0, 0};
+    register_large_call(&large, make_large, keep);
+    assert(large.first == keep + 5 && large.second == 53 && large.third == ((keep + 5) ^ 53));
     assert(probe(keep, clobber) == keep + ((keep + 17) ^ (keep + 86)));
     assert(register_stack_call(keep) == keep + keep + 83);
     assert(register_disjoint_call(keep, 0) == keep);
@@ -139,6 +159,14 @@ done
 function_body register_outgoing_call > "$tmp/part.s"
 grep -q 'str.*x19, \[sp' "$tmp/part.s"
 grep -q 'ldr.*x19, \[sp' "$tmp/part.s"
+
+# The small result is copied through its destination after the call.
+function_body register_pair_call > "$tmp/part.s"
+grep -Eq '[[:space:]]add[[:space:]]+x10, x19, #0x0' "$tmp/part.s"
+
+# The large result is written by the callee through Darwin's x8 argument.
+function_body register_large_call > "$tmp/part.s"
+grep -Eq '[[:space:]]add[[:space:]]+x8, x1[2-7], #0x0' "$tmp/part.s"
 
 # The call returns the next iteration's first argument into the same location
 # used to prepare that argument. An intermediate register would leave a copy
