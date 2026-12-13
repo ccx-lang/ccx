@@ -204,11 +204,11 @@ void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
     const types::Function *f = heap_loop("  store i64 %slot, 0, align 8\n",
                                          "  store i64 %slot, %handle, align 8\n", "",
                                          "  %h = load i64 %slot, align 8\n", "");
-    const types::Block *prepare = block(f, "prepare");
-    assert(block(f, "read") < prepare);
+    const types::Block *prepare = block(f, "entry");
+    assert(abi::ir_block(f, "prepare") < 0 && block(f, "read") > prepare);
     assert(count(f, types::CALL) == 3 && count(f, types::UNREACHABLE) == 1);
     assert(count(f, types::LOAD) == 1 && count(f, types::COMPARE) == 3);
-    const types::Operation *length = &f->op[prepare->first + 2];
+    const types::Operation *length = &f->op[prepare->first + 4];
     const types::Operation *payload = length + 1;
     assert(length->kind == types::CALL && length->type == types::I64 && length->argc == 1);
     assert(payload->kind == types::CALL && payload->type == types::PTR && payload->argc == 1);
@@ -288,6 +288,7 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
         {"function", "simplify_control_flow", 6},
         {"function", "fold_guarded_branches", 6},
         {"function", "optimize_loop_regions", 6},
+        {"function", "merge_linear_blocks", 6},
         {"loop", "normalize", 6},
         {"loop", "unroll", 1},
         {"loop", "hoist_heap_views", 1},
@@ -300,6 +301,7 @@ static void record_inliner_pipeline(void *state, const char *scope, const char *
         {"after-inline", "simplify_control_flow", 2},
         {"after-inline", "fold_guarded_branches", 2},
         {"after-inline", "optimize_loop_regions", 2},
+        {"after-inline", "merge_linear_blocks", 2},
         {"after-inline-loop", "normalize", 2},
         {"validation", "output", 1}
     };
@@ -321,7 +323,8 @@ static void record_inliner_analysis(void *state, const char *name, unsigned hits
     unsigned row = (unsigned)report[3]++;
     assert(row < sizeof names / sizeof names[0] && !abi::strcmp(name, names[row]));
     unsigned expected = row ? 1 : 8;
-    assert(hits == expected - (row == 3) && rebuilds == expected);
+    unsigned reuse = row == 0 || row == 1;
+    assert(hits == expected - (row == 3) + reuse && rebuilds == expected);
 }
 
 #test
@@ -351,7 +354,7 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
         owners.functions[i] = 1;
     report[1] = abi::host_monotonic_ns();
     abi::ir_prepare_source_profiled(&module, &target, types::OPT_BASIC, &owners, &profile);
-    assert(report[0] == 21 && report[3] == 4);
+    assert(report[0] == 23 && report[3] == 4);
     assert(report[2] <= abi::host_monotonic_ns() - report[1]);
     const types::Function *f = function("caller");
     check_tables(f);
@@ -553,11 +556,8 @@ void preserves_unrolled_effect_order_and_final_header_values(void)
     assert(!abi::strcmp(fixed->def[fixed->op[0].result].name, "ccx.unroll.3"));
     for (unsigned i = 0; i < 6; ++i)
         literal(&fixed->op[i].args[0], i + 1);
-    const types::Operation *entry = last(fixed, "entry");
-    assert(entry->kind == types::BR && !abi::strcmp(entry->payload.edges[0].label, "head"));
-    literal(&entry->payload.edges[0].args[0], 3);
-    literal(&entry->payload.edges[0].args[1], 2);
-    literal(&entry->payload.edges[0].args[2], 1);
+    exit_to(fixed, "entry", 0, "exit");
+    literal(&defining(fixed, "answer")->args[0], 42);
     const types::Operation *trace = defining(fixed, "head_trace");
     assert(trace->kind == types::CALL && !abi::strcmp(trace->name, "tick"));
     named(&defining(fixed, "difference")->args[0], "head_trace");
@@ -670,10 +670,9 @@ void unfolds_multiple_loops_and_reversed_block_order(void)
     literal(&pre[0].args[0], 9);
     literal(&pre[1].args[0], 0);
     literal(&pre[2].args[0], 1);
-    const types::Operation *mid = &f->op[block(f, "middle")->first];
-    literal(&mid[0].args[0], 8);
-    literal(&mid[1].args[0], 3);
-    literal(&mid[2].args[0], 4);
+    literal(&pre[3].args[0], 8);
+    literal(&pre[4].args[0], 3);
+    literal(&pre[5].args[0], 4);
 }
 
 #test
@@ -716,8 +715,9 @@ void unfolds_a_wide_self_backedge_across_the_low_word_boundary(void)
     assert(!count(f, types::CBR) && count(f, types::CALL) == 3);
     literal(&f->op[0].args[0], 4294967295L);
     literal(&f->op[1].args[0], 4294967296L);
-    literal(&last(f, "entry")->payload.edges[0].args[0], 4294967297L);
-    named(&last(f, "exit")->args[0], "i");
+    literal(&f->op[2].args[0], 4294967297L);
+    exit_to(f, "entry", 0, "exit");
+    literal(&last(f, "exit")->args[0], 4294967297L);
 }
 
 static const char promotion_module[] =
@@ -1905,6 +1905,16 @@ void keeps_escaping_parameters_and_forwarding_cycles(void)
     named(&defining(f, "sum")->args[1], "b");
     run_passes();
     assert(f->blocks == 3 && !abi::strcmp(last(f, "body")->payload.edges[0].label, "body"));
+    optimize(abi::host_read("tests/ir/linear_blocks.ir"));
+    f = function("linear");
+    assert(abi::ir_block(f, "middle") < 0 && abi::ir_block(f, "tail") < 0);
+    const types::Block *chain = block(f, "first");
+    assert(f->op[chain->first].kind == types::LOAD && f->op[chain->first + 1].kind == types::STORE);
+    assert(f->op[chain->first + 2].kind == types::LOAD);
+    const types::Operation *sum = defining(f, "sum");
+    named(&sum->args[0], "before");
+    named(&sum->args[1], "current");
+    named(&exit_to(f, "first", 0, "finish")->args[0], "sum");
 }
 
 #test
@@ -2024,10 +2034,10 @@ void respects_the_loop_block_limit(void)
     }
     optimize(text);
     f = function("limit0");
-    assert(f->blocks == types::MAX_BLOCKS);
+    assert(f->blocks == 5 && count(f, types::CALL) == types::MAX_BLOCKS - 4);
     assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "ccx.preheader.1"));
     f = function("limit1");
-    assert(f->blocks == types::MAX_BLOCKS);
+    assert(f->blocks == 4 && count(f, types::CALL) == types::MAX_BLOCKS - 3);
     assert(!abi::strcmp(last(f, "entry")->payload.edges[0].label, "head"));
 }
 
@@ -2120,7 +2130,7 @@ void proves_repeated_branches_on_loop_and_join_paths(void)
              "done:\n  ret 1\nfail:\n  ret 0\n}\n");
     f = function("loop");
     assert(count(f, types::COMPARE) == 1 && last(f, "head")->kind == types::CBR);
-    assert(last(f, "check")->kind == types::BR && !abi::strcmp(last(f, "check")->payload.edges[0].label, "body"));
+    assert(abi::ir_block(f, "body") < 0 && exit_to(f, "check", 0, "head")->argc == 1);
     assert(count(f, types::CALL) == 1 && count(f, types::UNREACHABLE) == 0);
     f = function("join");
     assert(!defined(f, "check_cmp") && !defined(f, "invalid"));
@@ -2335,7 +2345,7 @@ void preserves_loop_exit_arguments_near_each_ir_capacity(void)
             optimize(text);
             f = function("limit");
             if (limit == EXIT_BLOCKS)
-                assert(f->blocks == types::MAX_BLOCKS - space);
+                assert(f->blocks == 10 && count(f, types::CALL) == types::MAX_BLOCKS - 8 - space);
             else if (limit == EXIT_OPERATIONS)
                 assert(f->operations == types::MAX_IR_OPS - space);
             else

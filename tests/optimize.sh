@@ -146,6 +146,13 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --emit=ir -O1 "$tmp/duplicate_hoists.ir" -o "$tmp/duplicate_hoists_again.ir"
     cmp "$tmp/duplicate_hoists.ir" "$tmp/duplicate_hoists_again.ir"
 
+    sed "s/^target .*/target $target/" tests/ir/linear_blocks.ir > "$tmp/input.ir"
+    "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/linear_blocks.ir"
+    grep -Fxq '  %sum = add.wrap.i64 %before, %current' "$tmp/linear_blocks.ir"
+    if grep -Eq '^(middle|tail)\(' "$tmp/linear_blocks.ir"; then exit 1; fi
+    "$ccx" --emit=ir -O1 "$tmp/linear_blocks.ir" -o "$tmp/linear_blocks_again.ir"
+    cmp "$tmp/linear_blocks.ir" "$tmp/linear_blocks_again.ir"
+
     sed "s/^target .*/target $target/" tests/ir/loop_invariants.ir > "$tmp/input.ir"
     "$ccx" --emit=ir -O1 "$tmp/input.ir" -o "$tmp/invariants.ir"
     sed -n '/^func @reduce(/,/^}/p' "$tmp/invariants.ir" > "$tmp/reduce.ir"
@@ -211,7 +218,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     sed -n '/^func @fixed(/,/^}/p' "$tmp/unrolled.ir" > "$tmp/unrolled_fixed.ir"
     test "$(grep -c ' = call i32 @tick' "$tmp/unrolled_fixed.ir")" -eq 7
     if grep -Eq '^body:|^latch:|^  cbr ' "$tmp/unrolled_fixed.ir"; then exit 1; fi
-    grep -Fxq '  br head(3, 2, 1)' "$tmp/unrolled_fixed.ir"
+    grep -Fxq '  %answer = add.wrap.i32 42, %checked' "$tmp/unrolled_fixed.ir"
     "$ccx" --emit=ir -O1 "$tmp/unrolled.ir" -o "$tmp/unrolled_again.ir"
     cmp "$tmp/unrolled.ir" "$tmp/unrolled_again.ir"
     "$ccx" --target="$target" --emit=ir -O1 tests/language/unroll_fixed.ccx -o "$tmp/unrolled_source.ir"
@@ -226,7 +233,7 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
                    tests/ir/loop_parameter_merges.ir tests/ir/trivial_parameters.ir tests/ir/dead_parameters.ir \
                    tests/ir/address_recurrence.ir tests/ir/biased_address_recurrence.ir \
                    tests/ir/loop_exits.ir tests/ir/guard_facts.ir tests/ir/unroll_fixed.ir \
-                   tests/ir/duplicate_hoists.ir; do
+                   tests/ir/duplicate_hoists.ir tests/ir/linear_blocks.ir; do
         sed "s/^target .*/target $target/" "$fixture" > "$tmp/input.ir"
         for opt in -O0 -O1; do
             "$ccx" --emit=exe "$opt" "$tmp/input.ir" -o "$tmp/test"

@@ -812,3 +812,89 @@ void folds_only_known_initial_address_biases(void)
     abi::strcpy(bias.name, "bias");
     assert(initial_address_index(&recurrence, &initial, &result) && value_is(&result, 17));
 }
+
+#test
+#mutate[merge_linear_blocks, arithmetic, comparison, bitwise, return, unary]
+void merges_forward_linear_chains_with_consistent_definition_tables(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "linear_merge.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @linear(%take: i32, %trace: ptr, %input: i64) -> i64 {\nentry:\n"
+        "  cbr i32 %take, start, other\n"
+        "start:\n  store volatile i64 %trace, %input\n  br step(%input, 7)\n"
+        "other:\n  br done(11)\n"
+        "step(%first: i64, %second: i64):\n  store volatile i64 %trace, %second\n"
+        "  br combine(%first, %second)\n"
+        "combine(%left: i64, %right: i64):\n  %sum = add.wrap.i64 %left, %right\n"
+        "  br done(%sum)\n"
+        "done(%answer: i64):\n  ret %answer\n}\n"
+        "func @fold(%p: ptr) -> void {\nentry:\n  store volatile i64 %p, 4\n  br prepare(7)\n"
+        "prepare(%input: i64):\n  %test = cmp eq i64 %input, 7\n  br branch\n"
+        "branch:\n  cbr i32 %test, done, cold\n"
+        "cold:\n  store volatile i64 %p, 8\n  ret\n"
+        "done:\n  ret\n}\n"
+        "func @reenter(%p: ptr) -> void {\nentry:\n  store volatile i64 %p, 1\n  br step\n"
+        "step:\n  store volatile i64 %p, 2\n  br entry\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    types::Function *f = inline_module.functions[0];
+    PassState state = {0};
+    unsigned old_operations = f->operations;
+    assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
+    abi::ir_validate(&inline_module);
+    assert(f->blocks == 4 && f->operations == old_operations - 2);
+    unsigned start = (unsigned)abi::ir_block(f, "start");
+    assert(abi::ir_block(f, "step") < 0 && abi::ir_block(f, "combine") < 0);
+    assert(f->op[f->block[start].first].kind == types::STORE);
+    const types::Operation *sum = &f->op[f->def[abi::ir_value(f, "sum")].order];
+    assert(sum->kind == types::BINARY && f->def[sum->result].block == (int)start);
+    assert(!abi::strcmp(sum->args[0].name, "input") && value_is(&sum->args[1], 7));
+    f = inline_module.functions[1];
+    preserve_analyses(&state.flow, 0);
+    assert(merge_linear_blocks(f, &state) == 0);
+    assert(abi::ir_block(f, "prepare") < 0 && abi::ir_block(f, "cold") < 0);
+
+    f = inline_module.functions[2];
+    preserve_analyses(&state.flow, 0);
+    assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
+    assert(f->blocks == 1 && f->operations == 3);
+    assert(!abi::strcmp(f->op[2].payload.edges[0].label, "entry"));
+    abi::ir_validate(&inline_module);
+    abi::ir_free_module(&inline_module);
+}
+
+#test
+#mutate[merge_linear_blocks, arithmetic, comparison, bitwise, return, unary]
+void retains_non_linear_and_unreachable_block_boundaries(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "linear_limits.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @single() -> void {\nentry:\n  ret\n}\n"
+        "func @isolated(%p: ptr) -> void {\nentry:\n  ret\n"
+        "a:\n  store volatile i64 %p, 1\n  br b\nb:\n  store volatile i64 %p, 2\n  br a\n}\n"
+        "func @backward(%p: ptr) -> void {\nentry:\n  br source\n"
+        "target:\n  store volatile i64 %p, 1\n  br done\n"
+        "source:\n  store volatile i64 %p, 2\n  br target\ndone:\n  ret\n}\n"
+        "func @conditional(%p: ptr, %pick: i32) -> void {\nentry:\n"
+        "  store volatile i64 %p, 1\n  cbr i32 %pick, arm, done\n"
+        "arm:\n  store volatile i64 %p, 2\n  br done\ndone:\n  ret\n}\n"
+        "func @joined(%p: ptr, %pick: i32) -> void {\nentry:\n"
+        "  cbr i32 %pick, first, second\n"
+        "first:\n  store volatile i64 %p, 1\n  br join\n"
+        "second:\n  store volatile i64 %p, 2\n  br join\n"
+        "join:\n  store volatile i64 %p, 3\n  br done\n"
+        "done:\n  ret\n}\n");
+    abi::ir_parse(&inline_module, &parser);
+    abi::ir_validate(&inline_module);
+    PassState state = {0};
+    for (unsigned i = 0; i < inline_module.count; ++i) {
+        types::Function *f = inline_module.functions[i];
+        preserve_analyses(&state.flow, 0);
+        unsigned before = f->blocks;
+        assert(merge_linear_blocks(f, &state) == PRESERVE_CONTROL_FLOW);
+        assert(f->blocks == before);
+    }
+    abi::ir_free_module(&inline_module);
+}
