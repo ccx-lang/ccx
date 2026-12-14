@@ -251,11 +251,9 @@ void rejects_missing_interleaved_count_operand(void)
     rejects(arm_macos, "rule sum.pair.tail ubfm ($0, $1, 2, 2);", "rule sum.pair.tail ubfm ($0, $0, 2, 2);", 0, 0);
 }
 
-#test
-#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
-void encodes_compare_branch_conditions_and_displacements(void)
+static void check_compare_branch_encodings(const char *profile)
 {
-    assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
+    assert(checks::parse_edited(&target, profile, 0, 0, 0, 0, 0));
     const types::Rule *compare = abi::target_rule(&target, "compare.flags");
     assert(compare && compare == &target.rules.entries[target.optimization.compare_flags - 1]);
     types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
@@ -271,15 +269,33 @@ void encodes_compare_branch_conditions_and_displacements(void)
         assert(abi::target_word(&target, branch, operands, here) == (0x54ffffe0 | conditions[i]));
         operands[0] = -1048576;
         assert(abi::target_fits(&target, branch, operands));
+        operands[0] = -1048580;
+        assert(!abi::target_fits(&target, branch, operands));
         operands[0] = 1048572;
         assert(abi::target_fits(&target, branch, operands));
         operands[0] = 1048576;
         assert(!abi::target_fits(&target, branch, operands));
     }
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_compare_branch_conditions_and_displacements(void)
+{
+    check_compare_branch_encodings(arm_macos);
+    check_compare_branch_encodings(arm_linux);
     assert(checks::parse_edited(&target, arm_macos, 0,
                                 "rule compare.flags cmp ($0, $1);\n  rule branch.eq b.cond (0, $0);",
                                 "rule branch.eq b.cond (0, $0);\n  rule compare.flags cmp ($0, $1);", 0, 0));
     assert(target.optimization.compare_branch[types::BRANCH_EQ] < target.optimization.compare_flags);
+}
+
+#test[exit=1, stderr="optional optimization rules require AArch64 Darwin"]
+#mutate[module target_module, comparison, return, unary]
+void rejects_darwin_rules_following_linux_compare_branches(void)
+{
+    rejects(arm_linux, "rule branch.ge.u b.cond (2, $0);\n}",
+            "rule branch.ge.u b.cond (2, $0);\n}\nopt.loop.constants;", 0, 0);
 }
 
 #test[exit=1, stderr="compare branches require normalized i32 and four-byte alignment"]

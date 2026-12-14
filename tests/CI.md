@@ -41,6 +41,8 @@ macOS 的 `check.sh` 在可用的 ARM64 和 x86-64 运行架构上执行受管�
 
 AArch64 Linux 的叶函数和跨调用寄存器回归由 `check.sh` 调用。它们用 Clang 生成独立的 ELF 调用方和探针，在 AArch64 Linux 宿主或 QEMU 中执行，并核对两档优化的结果、传统对象互链及缓存。[叶函数回归](leaf_registers.sh) · [跨调用回归](call_registers.sh)
 
+`check.sh` 还在 AArch64 Linux 上执行条件跳转夹具，通过 LLVM 反汇编验证使用 NZCV 的短跳，以及大于短跳范围时生成的跳转组合。[条件跳转回归](compare_branches.sh)
+
 GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役。Bootstrap 的计划任务比较当天的 UTC 日期与 `INTEL_UNTIL`。到期后，计划任务不再安排 Intel 任务，并把 Rosetta 任务的原生单测改为完整范围，使 x86-64 Mach-O 的完整原生单测转到 Rosetta 上运行，同时在运行概要中给出警告。Intel 任务在启动前就被跳过，因此标签下线后不会一直排队。GitHub 公布停用演练日期后，把 `INTEL_UNTIL` 提前到第一次演练之前。到期后删除 Intel 任务的配置。Rosetta 任务平时运行自举、回归脚本和原生单测基线，与退役后的配置只差变异测试。
 
 新增或调整检查时遵循以下规则：
