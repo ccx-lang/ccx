@@ -37,6 +37,42 @@ def elf_symbol(image, name):
     raise AssertionError(name)
 
 
+def mach_commands(image):
+    cursor = 32
+    commands, = struct.unpack_from("<I", image, 16)
+    for _ in range(commands):
+        kind, width = struct.unpack_from("<II", image, cursor)
+        yield kind, cursor
+        cursor += width
+
+
+def mach_text(image):
+    for kind, cursor in mach_commands(image):
+        if kind == 0x19:
+            count, = struct.unpack_from("<I", image, cursor + 64)
+            for i in range(count):
+                section = cursor + 72 + 80 * i
+                if image[section:section + 16].rstrip(b"\0") == b"__text":
+                    return struct.unpack_from("<QQI", image, section + 32)
+    raise AssertionError("missing Mach-O text section")
+
+
+def pe_sections(image):
+    header, = struct.unpack_from("<I", image, 60)
+    assert image[header:header + 4] == b"PE\0\0"
+    count, = struct.unpack_from("<H", image, header + 6)
+    optional, = struct.unpack_from("<H", image, header + 20)
+    assert struct.unpack_from("<H", image, header + 24) == (0x20B,)
+    image_base, = struct.unpack_from("<Q", image, header + 48)
+    sections = {}
+    for i in range(count):
+        section = header + 24 + optional + i * 40
+        name = image[section:section + 8].rstrip(b"\0")
+        size, rva, _, raw = struct.unpack_from("<IIII", image, section + 8)
+        sections[name] = rva, size, raw
+    return image_base, sections
+
+
 def text_section(image, space):
     if space == "file":
         return 0, image
@@ -44,18 +80,12 @@ def text_section(image, space):
         _, _, _, address, start, size, *_ = elf_sections(image)[b".text"]
         return address if space == "vma" else 0, image[start:start + size]
     if image.startswith(b"\xcf\xfa\xed\xfe"):
-        cursor = 32
-        commands, = struct.unpack_from("<I", image, 16)
-        for _ in range(commands):
-            kind, width = struct.unpack_from("<II", image, cursor)
-            if kind == 0x19:
-                count, = struct.unpack_from("<I", image, cursor + 64)
-                for i in range(count):
-                    section = cursor + 72 + 80 * i
-                    if image[section:section + 16].rstrip(b"\0") == b"__text":
-                        size, start = struct.unpack_from("<QI", image, section + 40)
-                        return 0, image[start:start + size]
-            cursor += width
+        base, size, start = mach_text(image)
+        return base if space == "vma" else 0, image[start:start + size]
+    if image.startswith(b"MZ"):
+        base, sections = pe_sections(image)
+        rva, size, start = sections[b".text"]
+        return base + rva, image[start:start + size]
     else:
         count, = struct.unpack_from("<H", image, 2)
         optional, = struct.unpack_from("<H", image, 16)
@@ -134,6 +164,130 @@ def check_artifacts(compiler, root, source):
     assert any(a[0] > b[0] for a, b in zip(after, after[1:]))
 
 
+def main_offset(obj):
+    if obj.startswith(b"\xcf\xfa\xed\xfe"):
+        symtab, = [start for kind, start in mach_commands(obj) if kind == 2]
+        symbols, count, strings, _ = struct.unpack_from("<IIII", obj, symtab + 8)
+        for i in range(count):
+            start = symbols + i * 16
+            name, = struct.unpack_from("<I", obj, start)
+            if obj[strings + name:].split(b"\0", 1)[0] == b"_main":
+                return struct.unpack_from("<Q", obj, start + 8)[0] - mach_text(obj)[0]
+    else:
+        symbols, count = struct.unpack_from("<II", obj, 8)
+        for i in range(count):
+            start = symbols + i * 18
+            if obj[start:start + 8].rstrip(b"\0") == b"main":
+                return struct.unpack_from("<I", obj, start + 8)[0]
+    raise AssertionError("missing main in object")
+
+
+def linked_placement(image, obj):
+    if image.startswith(b"MZ"):
+        _, sections = pe_sections(image)
+        rva, _, raw = sections[b".text"]
+        _, _, pdata = sections[b".pdata"]
+        entry, end, unwind = struct.unpack_from("<III", image, pdata)
+        assert entry == rva
+        xdata, _, raw_unwind = sections[b".xdata"]
+        call = image[raw_unwind + unwind - xdata + 1]
+        assert image[raw + call] == 0xE8
+        main = main_offset(obj)
+        assert main > 0
+        bias = call + 5 + struct.unpack_from("<i", image, raw + call + 1)[0] - main
+        assert bias >= end - rva > 0
+        return bias
+    if image.startswith(b"\xcf\xfa\xed\xfe"):
+        _, _, raw = mach_text(image)
+        entry, = [struct.unpack_from("<Q", image, start + 8)[0]
+                  for kind, start in mach_commands(image) if kind == 0x80000028]
+        main = main_offset(obj)
+        assert main > 0
+        return entry - raw - main
+    base, _ = text_section(image, "vma")
+    boot = elf_symbol(obj, b"ccx_boot")[0]
+    assert boot > 0
+    return elf_symbol(image, b"ccx_boot")[0] - base - boot
+
+
+def check_linked_maps(compiler, root):
+    source = root / "entry.ccx"
+    source.write_text("""module tests.entry;
+extern "C" int first(void) { return 42; }
+int main(void) { return first(); }
+""")
+    macho = root / "entry-macho.ccx"
+    macho.write_text("""module tests.entry;
+extern "C" long write(int fd, const char *bytes, unsigned long size);
+extern "C" int first(void) { return 42; }
+int main(void) { return write(1, "", 0) == 0 ? first() : 1; }
+""")
+    bare = root / "entry-bare.ccx"
+    bare.write_text("""module tests.entry;
+extern "C" int first(void) { return 42; }
+extern "C" void ccx_boot(void) {}
+""")
+    layout = root / "memory.layout"
+    shutil.copyfile("boards/riscv64-virt.layout", layout)
+    distant_layout = root / "shifted.layout"
+    distant_layout.write_text(layout.read_text().replace("text 0x80000000;", "text 0x80010000;"))
+    target = root / "aarch64-macos-lp64.target"
+    target.write_text(Path("targets", target.name).read_text().replace("imports.from libsystem.imports;\n", ""))
+    shutil.copyfile("targets/aarch64-linux-lp64.target", root / "aarch64-linux-lp64.target")
+    library = root / "custom.imports"
+    library.write_text('imports 1;\nmacho "@rpath/fake/library/with/a/long/nondefault/install/name.dylib";\nsymbol write;\n')
+    custom = f"--target-file={target}"
+    imports = f"--import-library={library}"
+    bare_options = ("--runtime=none", "--startup=none", "--entry-symbol=ccx_boot", f"--memory-layout={layout}")
+    virt_options = ("--runtime=none", "--startup=rv64.virt", "--entry-symbol=_start", f"--memory-layout={distant_layout}")
+    options = [
+        ("x86-64-windows-llp64", source, (), (), False),
+        ("aarch64-macos-lp64", macho, (), (), sys.platform == "darwin" and platform.machine() == "arm64"),
+        ("x86-64-macos-lp64", macho, (), (), sys.platform == "darwin" and platform.machine() == "x86_64"),
+        ("aarch64-macos-lp64", macho, (custom,), (imports,), False),
+        ("riscv64-none-lp64", bare, (), bare_options, False),
+        ("riscv64-none-lp64", bare, (), virt_options, False),
+    ]
+    map_path, obj, linked, plain = (root / name for name in ("entry.map", "entry.o", "linked", "unmapped"))
+    for profile in ("-O0", "-O1"):
+        bases = {}
+        for name, input_file, target_args, link_args, execute in options:
+            command = [compiler, f"--target={name}", *target_args, profile, input_file]
+            subprocess.run([*command, "--emit=obj", f"--meta-map={map_path}", "-o", obj], check=True)
+            object_bytes = obj.read_bytes()
+            original = read_map(map_path.read_text(), object_bytes, name, "text", input_file)
+            exe = [*command, "--emit=exe", *link_args]
+            subprocess.run([*exe, "-o", plain], check=True)
+            subprocess.run([*exe, f"--meta-map={map_path}", "-o", linked], check=True)
+            image = linked.read_bytes()
+            assert image == plain.read_bytes(), (name, profile, link_args)
+            base, _ = text_section(image, "vma")
+            bias = linked_placement(image, object_bytes)
+            rows = read_map(map_path.read_text(), image, name, "vma", input_file)
+            assert rows == [(first + base + bias, end + base + bias, *origin)
+                            for first, end, *origin in original], (name, profile, link_args)
+            if "--startup=rv64.virt" in link_args:
+                assert all(row[1] <= elf_symbol(image, b"_start")[0] for row in rows)
+            if execute:
+                assert subprocess.run([linked], check=False).returncode == 42
+            bases[name, link_args] = base
+        assert bases["aarch64-macos-lp64", ()] != bases["aarch64-macos-lp64", (imports,)]
+        assert bases["riscv64-none-lp64", bare_options] == 0x80000000
+        assert bases["riscv64-none-lp64", virt_options] == 0x80010000
+
+    for protected, target_args, link_args, input_file in (
+        (layout, ("--target=riscv64-none-lp64",), bare_options, bare),
+        (library, (custom, imports), (), macho),
+    ):
+        alias = root / f"alias-{protected.name}"
+        os.link(protected, alias)
+        original = protected.read_bytes()
+        rejected = root / "no-image"
+        reject(compiler, "output path matches input", *target_args, "--emit=exe", *link_args,
+               f"--meta-map={alias}", input_file, "-o", rejected)
+        assert not rejected.exists() and protected.read_bytes() == alias.read_bytes() == original
+
+
 def check_vector(compiler, root):
     source = root / "vector.ccx"
     source.write_text("""module tests.vector;
@@ -185,8 +339,8 @@ def check_invalid(compiler, root, source):
     reject(compiler, "native module compilation without coverage", "--input=ir", option, *args)
     reject(compiler, "native module compilation without coverage", "--emit=exe",
            f"--coverage-map={root / 'coverage'}", option, *args)
-    reject(compiler, "hosted Linux ELF executable", "--target=aarch64-macos-lp64",
-           "--emit=exe", option, *args)
+    reject(compiler, "--meta-map requires native module compilation", "--target=wasm32-none",
+           "--emit=obj", option, *args)
     reject(compiler, "meta map path matches primary output", f"--meta-map={binary}", *args)
     reject(compiler, "output path matches input", f"--meta-map={source}", *args)
 
@@ -274,6 +428,7 @@ int main(int argc, char **argv)
 }
 """)
         check_artifacts(compiler, root, source)
+        check_linked_maps(compiler, root)
         check_vector(compiler, root)
         check_invalid(compiler, root, source)
         check_inherited_rules(compiler, root, source)

@@ -515,7 +515,7 @@ static void data_relocations(MachLink *link, const InputSection *section, types:
     }
 }
 
-static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage)
+static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage, types::LinkedText *text)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -555,6 +555,8 @@ static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int
 
     for (i = 0; i < MACH_SECTION_COUNT; ++i)
         input_section(link, input, segment + SEGMENT_COMMAND + i * SECTION_RECORD, loc, i, &sections[i]);
+    if (text)
+        text->input_offset = sections[MACH_TEXT].merged;
     ids = abi::host_resize(nullptr, count * sizeof *ids);
     for (i = 0; i < count; ++i) {
         const unsigned char *s = symbols + i * SYMBOL_RECORD;
@@ -864,7 +866,7 @@ static void external_x86_relocations(MachLink *link, const InputSection *section
     }
 }
 
-static void link_object(MachLink *link, const types::ObjectImage *input, int coverage)
+static void link_object(MachLink *link, const types::ObjectImage *input, int coverage, types::LinkedText *text)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -888,7 +890,7 @@ static void link_object(MachLink *link, const types::ObjectImage *input, int cov
     strings = object_range(input, string_offset, length, loc);
     if (input->size - (string_offset + length) >= sizeof object_profile_magic &&
         !abi::memcmp(strings + length, object_profile_magic, sizeof object_profile_magic)) {
-        link_ccx_object(link, input, coverage);
+        link_ccx_object(link, input, coverage, text);
         return;
     }
 
@@ -1299,7 +1301,8 @@ static void sign_executable(unsigned char *image, types::size_t end, types::size
     }
 }
 
-static void write_executable(const char *path, const MachLink *link, types::size_t entry)
+static unsigned char *executable_image(const MachLink *link, types::size_t entry, types::size_t *size,
+                                       types::LinkedText *text)
 {
     const types::Code *code = link->code;
     const types::Target *target = link->target;
@@ -1315,6 +1318,8 @@ static void write_executable(const char *path, const MachLink *link, types::size
     types::Digest uuid_digest;
     unsigned char hash[types::DIGEST_SIZE];
     layout_executable(&layout, code, commands);
+    if (text)
+        text->base = layout.addr[MACH_TEXT];
     resolve_link(link, &layout);
     bind_offset = layout.linkedit + align_to(layout.rebase.size, 8);
     signature_offset = align_to(bind_offset + layout.bind.size, 16);
@@ -1396,14 +1401,15 @@ static void write_executable(const char *path, const MachLink *link, types::size
     uuid[6] = (uuid[6] & 15) | 0x50;
     uuid[8] = (uuid[8] & 63) | 0x80;
     sign_executable(image, signature_offset, layout.text_end, pages, directory_size);
-    abi::host_write(path, image, total, 1);
-    abi::host_resize(image, 0);
     abi::host_resize(layout.bind.bytes, 0);
     abi::host_resize(layout.rebase.bytes, 0);
+    *size = total;
+    return image;
 }
 
-extern "C" void macho_link(const char *path, const types::Target *target, types::Code *code,
-                           const types::ObjectImage *objects, unsigned count, int coverage)
+extern "C" unsigned char *macho_image(const char *path, const types::Target *target, types::Code *code,
+                                     const types::ObjectImage *objects, unsigned count, int coverage,
+                                     types::size_t *size, types::LinkedText *text)
 {
     MachLink *link;
     unsigned i, main_id;
@@ -1415,13 +1421,23 @@ extern "C" void macho_link(const char *path, const types::Target *target, types:
     link->target = target;
     link->code = code;
     for (i = 0; i < count; ++i)
-        link_object(link, &objects[i], coverage && i + 1 == count);
+        link_object(link, &objects[i], coverage && i + 1 == count, i == 0 ? text : nullptr);
     main_id = external_symbol(link, entry, MACH_EXTERNAL);
     if (main_id == MAX_MACH_SYMBOLS || link->symbols[main_id].section != MACH_TEXT)
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);
     prepare_imports(link);
-    write_executable(path, link, link->symbols[main_id].offset);
+    unsigned char *image = executable_image(link, link->symbols[main_id].offset, size, text);
     abi::host_resize(link->symbols, 0);
     abi::host_resize(link->relocations, 0);
     abi::host_resize(link, 0);
+    return image;
+}
+
+extern "C" void macho_link(const char *path, const types::Target *target, types::Code *code,
+                           const types::ObjectImage *objects, unsigned count, int coverage)
+{
+    types::size_t size;
+    unsigned char *image = macho_image(path, target, code, objects, count, coverage, &size, nullptr);
+    abi::host_write(path, image, size, 1);
+    abi::host_resize(image, 0);
 }

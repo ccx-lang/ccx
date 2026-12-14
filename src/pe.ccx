@@ -783,7 +783,8 @@ extern "C" void pe_check_main(const types::Target *target, const types::Module *
 }
 
 extern "C" unsigned char *pe_image(const char *path, const types::Target *target,
-                                   const types::ObjectImage *objects, unsigned count, types::size_t *size)
+                                   const types::ObjectImage *objects, unsigned count, types::size_t *size,
+                                   types::LinkedText *text)
 {
     PeLink link = {0};
     unsigned i;
@@ -819,6 +820,9 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
         collect_imports(&link, &inputs[i]);
     plan_imports(&link);
     plan_image(&link);
+    /* The map is for one compiler-produced COFF object. Its first part is .text. */
+    if (text)
+        *text = (types::LinkedText){image_base + link.sections[PE_TEXT].rva, inputs[0].parts[0].merged};
     link.base_relocs = abi::host_resize(nullptr, link.relocation_count * 4);
     write_entry(&link, main);
     write_imports(&link);
@@ -836,12 +840,4 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
     abi::host_resize(inputs, 0);
     *size = link.file_size;
     return link.image;
-}
-
-extern "C" void pe_link(const char *path, const types::Target *target, const types::ObjectImage *objects, unsigned count)
-{
-    types::size_t size;
-    unsigned char *image = pe_image(path, target, objects, count, &size);
-    abi::host_write(path, image, size, 1);
-    abi::host_resize(image, 0);
 }

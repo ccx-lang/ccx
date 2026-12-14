@@ -1519,7 +1519,7 @@ static void bare_virt_entry(const types::Target *target, types::Module *symbols,
 
 extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
                                  const types::ObjectImage *images, unsigned count, const types::ElfOptions *options,
-                                 types::size_t *size)
+                                 types::size_t *size, types::uint64_t *text_base)
 {
     ElfLink link = {0};
     ElfPlacement placement = {0};
@@ -1550,5 +1550,6 @@ extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Mod
     addresses[LINK_TEXT] = placement.text;
     abi::memcpy(addresses + 1, placement.address, sizeof placement.address);
     resolve_external_elf(&link, symbols, code, addresses);
+    *text_base = placement.text;
     return elf_image_at(target, symbols, code, 1, &placement, size);
 }

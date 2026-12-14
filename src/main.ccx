@@ -197,20 +197,15 @@ static void link_wasm_files(const char *output, const char *const *inputs, unsig
 /* A printed module can contain an origin node for each lowered operation. */
 enum { MAX_TEXT_IR_INPUT = 64 * 1024 * 1024 };
 
-static void write_mapped_output(const struct cli::CompileCommand *command, int executable, types::MetaMap *map)
+static void write_meta_map(const struct cli::CompileCommand *command, const types::MetaPool *pool,
+                           types::MetaMap *map, const char *space, types::LinkedText text,
+                           const unsigned char *image, types::size_t size)
 {
-    int raw = !abi::strcmp(command->format, "bin");
-    types::size_t size = code.size;
-    unsigned char *image = raw ? code.bytes : abi::object_image(&target, &module, &code, executable, &size);
-    abi::host_write(command->output, image, size, executable);
     /* With both names new, a case-insensitive directory can reveal an alias
        only once the primary output exists. Keep that file intact. */
     if (meta_map_alias(command->meta_map, command->output, 1))
         abi::fail((source::Location){0}, "meta map path matches primary output", command->meta_map);
-    abi::ir_meta_map_write(command->meta_map, &module, map, raw ? "file" : executable ? "vma" : "text",
-                          executable ? abi::elf_executable_text_base() : 0, image, size);
-    if (!raw)
-        abi::host_resize(image, 0);
+    abi::ir_meta_map_write(command->meta_map, target.name, pool, map, space, text, image, size);
     abi::host_resize(map->keys, 0);
     abi::host_resize(map->ranges.data, 0);
 }
@@ -243,8 +238,10 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "--meta-map requires native module compilation without coverage", nullptr);
     if (meta_map && meta_map_alias(meta_map, out, 1))
         abi::fail(loc, "meta map path matches primary output", meta_map);
-    if (command->link.layout)
+    if (command->link.layout) {
         check_output(out, command->link.layout);
+        check_meta_map_input(meta_map, command->link.layout);
+    }
     for (arg = 0; arg < command->input_count; ++arg) {
         check_output(out, command->inputs[arg]);
         check_output(coverage_map, command->inputs[arg]);
@@ -279,8 +276,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&command->link, &target, exe, coverage_map != nullptr, loc);
         if (meta_map && (target.format == types::OBJECT_WASM ||
-                         (exe && (bare || abi::strcmp(target.os, "linux") || target.format != types::OBJECT_ELF))))
-            abi::fail(loc, "--meta-map requires a native object, raw binary, or hosted Linux ELF executable", target.name);
+                         (exe && target.format == types::OBJECT_ELF && !bare && abi::strcmp(target.os, "linux"))))
+            abi::fail(loc, "--meta-map requires native module compilation", target.name);
         module_text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
@@ -340,16 +337,38 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         }
     } else if (exe && (bare || target.format != types::OBJECT_ELF)) {
         types::ObjectImage object = {input, nullptr, 0};
+        types::LinkedText text = {0};
+        types::size_t size;
         abi::pe_check_main(&target, &module);
-        abi::compile(&code, &module, &target, 0, 1);
+        abi::compile_with_meta_map(&code, &module, &target, 0, 1, meta_map ? &map : nullptr);
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
         abi::code_reset(&code);
+        /* Keep the source pool for the sidecar while the linker reuses the module for symbols. */
+        types::MetaPool *origins = nullptr;
+        if (meta_map) {
+            origins = module.attributes;
+            module.attributes = nullptr;
+        }
         abi::ir_free_module(&module);
-        abi::object_link_images(out, &target, &module, &code, &object, 1, bare ? &command->link : nullptr);
+        unsigned char *image = abi::object_link_image(out, &target, &module, &code, &object, 1,
+                                                      bare ? &command->link : nullptr, &size, meta_map ? &text : nullptr);
+        abi::host_write(out, image, size, 1);
+        if (meta_map) {
+            write_meta_map(command, origins, &map, "vma", text, image, size);
+            abi::ir_free_attribute_pool(origins);
+        }
+        abi::host_resize(image, 0);
         abi::host_resize(object.bytes, 0);
     } else if (meta_map) {
+        int raw = !abi::strcmp(format, "bin");
+        types::LinkedText text = {exe ? abi::elf_executable_text_base() : 0, 0};
         abi::compile_with_meta_map(&code, &module, &target, exe, !abi::strcmp(format, "obj"), &map);
-        write_mapped_output(command, exe, &map);
+        types::size_t size = code.size;
+        unsigned char *image = raw ? code.bytes : abi::object_image(&target, &module, &code, exe, &size);
+        abi::host_write(out, image, size, exe);
+        write_meta_map(command, module.attributes, &map, raw ? "file" : exe ? "vma" : "text", text, image, size);
+        if (!raw)
+            abi::host_resize(image, 0);
     } else {
         abi::compile(&code, &module, &target, exe, !abi::strcmp(format, "obj"));
         if (!abi::strcmp(format, "bin"))
