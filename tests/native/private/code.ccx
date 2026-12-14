@@ -218,3 +218,67 @@ void selects_symbolic_flag_branches_after_layout(void)
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }
+
+#test
+void selects_symbolic_multiply_add_after_layout(void)
+{
+    const char *path = "targets/aarch64-macos-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    MachineFunction machine = {0};
+    Emitter emitter = {0};
+    source::Location word_loc = {"madd.ir", 1, 1};
+    source::Location long_loc = {"madd.ir", 2, 1};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned word_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, word_loc);
+    unsigned long_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, long_loc);
+    unsigned word_origin = abi::ir_meta_source_construct(pool, "expression", 0, word_loc);
+    unsigned long_origin = abi::ir_meta_source_construct(pool, "expression", 0, long_loc);
+    abi::ir_meta_attach_source(pool, word_anchor, word_origin, word_loc);
+    abi::ir_meta_attach_source(pool, long_anchor, long_origin, long_loc);
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.machine = &machine;
+
+    code->size = 0;
+    machine_source(&machine, pool, long_anchor);
+    emit_multiply_add(&emitter, long_loc, 0, 1, 2, 3, 4);
+    assert(machine.last_multiply_add == 1);
+    machine_reset(&machine);
+    code->size = 0;
+    assert(machine.last_multiply_add == 0 && machine.origin_count == 0);
+
+    machine_source(&machine, pool, word_anchor);
+    emit_multiply_add(&emitter, word_loc, 1, 3, 7, 11, 13);
+    machine_source(&machine, pool, long_anchor);
+    emit_multiply_add(&emitter, long_loc, 0, 5, 17, 23, 29);
+    const MachineInstruction *word = machine_instruction(&machine, 0);
+    const MachineInstruction *long_word = machine_instruction(&machine, 1);
+    assert(word->kind == MACHINE_MADD_I32 && word->selection.multiply_add.previous == 0);
+    assert(long_word->kind == MACHINE_MADD_I64 && long_word->selection.multiply_add.previous == 1);
+    assert(machine.last_multiply_add == 2 && machine.count == 2 && code->size == 8);
+    assert(word->anchor == 2 && long_word->anchor == 3);
+    assert(machine.origins[0].first == 2 && machine.origins[0].origin == word_origin);
+    assert(machine.origins[1].first == 3 && machine.origins[1].origin == long_origin);
+
+    machine_select_multiply_add(&machine, &target);
+    assert(machine.last_multiply_add == 0);
+    assert(word->kind == MACHINE_RULE && word->rule == target.optimization.multiply_add_i32 - 1);
+    assert(long_word->kind == MACHINE_RULE && long_word->rule == target.optimization.multiply_add_i64 - 1);
+    assert(word->anchor == 2 && word->offset == 0 && long_word->anchor == 3 && long_word->offset == 4);
+    assert(machine.origin_count == 2 && machine.origins[0].origin == word_origin && machine.origins[1].origin == long_origin);
+    machine_encode(&machine, &target, code->bytes);
+    const unsigned char expected[] = {0xe3, 0x34, 0x0b, 0x1b, 0x25, 0x76, 0x17, 0x9b};
+    assert(!abi::memcmp(code->bytes, expected, sizeof expected));
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
