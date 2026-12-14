@@ -32,13 +32,14 @@ typedef struct {
 
 typedef struct {
     unsigned previous; /* One-based entry ID in the current layout attempt. */
-    types::uint8_t registers[types::MAX_OPERANDS];
-} MachineMultiplyAdd;
+    types::uint8_t operands[types::MAX_OPERANDS];
+    types::uint8_t logical;
+} MachineFusion;
 
 typedef union {
     types::uint32_t operands[types::MAX_OPERANDS];
     MachineCopyUse copy;
-    MachineMultiplyAdd multiply_add;
+    MachineFusion fusion;
 } MachineSelection;
 
 /* A rule selects one machine instruction group. A repeated copy refers to
@@ -55,7 +56,7 @@ typedef struct {
 } MachineOriginRange;
 
 enum { MACHINE_PAGE_SIZE = 1024 };
-enum { MACHINE_RULE, MACHINE_COPY, MACHINE_FLAG_BRANCH, MACHINE_MADD_I32, MACHINE_MADD_I64 };
+enum { MACHINE_RULE, MACHINE_COPY, MACHINE_FLAG_BRANCH, MACHINE_MADD_I32, MACHINE_MADD_I64, MACHINE_SHIFTED_LOGICAL };
 
 typedef struct {
     MachineCopyUse groups;
@@ -69,7 +70,7 @@ typedef struct {
     unsigned count, page_count, page_capacity;
     unsigned origin_count, origin_capacity, source, origin, next_anchor;
     unsigned copy_count, copy_capacity;
-    unsigned last_multiply_add;
+    unsigned last_fusion;
 } MachineFunction;
 
 typedef struct Emitter {
@@ -108,11 +109,8 @@ typedef struct {
     unsigned first, false_condition;
 } CompareBranch;
 
-enum { FUSION_NONE, FUSION_MULTIPLY_ADD, FUSION_SHIFTED_LOGICAL };
-
 typedef struct {
-    types::uint16_t shifted_rule;
-    types::uint8_t kind, other, shift; /* Shift operand plus one. */
+    types::uint8_t kind, other, shift, logical; /* Shift operand and logical index are one based. */
 } BinaryFusion;
 
 typedef struct {
@@ -456,7 +454,7 @@ static unsigned shifted_operand(const types::Operation *op, int word)
     return 0;
 }
 
-static unsigned shifted_logical_rule(const types::Target *target, const types::Operation *op, int word)
+static unsigned shifted_logical_index(const types::Operation *op, int word)
 {
     unsigned index;
     if (!abi::strcmp(op->name, word ? "and.i32" : "and.i64"))
@@ -467,7 +465,7 @@ static unsigned shifted_logical_rule(const types::Target *target, const types::O
         index = types::SHIFT_LOGICAL_XOR;
     else
         return 0;
-    return target->optimization.shifted_logical[index + (word ? 0 : types::SHIFT_LOGICAL_OPS)];
+    return 1 + index + (word ? 0 : types::SHIFT_LOGICAL_OPS);
 }
 
 static unsigned multiply_add_rule(const types::Target *target, int word)
@@ -489,20 +487,20 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
             int word = first->type == types::I32;
             if (word && !target->normalize_i32)
                 continue;
-            unsigned kind = FUSION_NONE, rule = 0, shift = 0;
+            unsigned kind = 0, logical = 0, shift = 0;
             if (first->name[0] == 'm' && second->name[0] == 'a' &&
                 !abi::strcmp(first->name, word ? "mul.wrap.i32" : "mul.wrap.i64") &&
                 !abi::strcmp(second->name, word ? "add.wrap.i32" : "add.wrap.i64")) {
                 if (multiply_add_rule(target, word))
-                    kind = FUSION_MULTIPLY_ADD;
+                    kind = word ? MACHINE_MADD_I32 : MACHINE_MADD_I64;
             } else if (first->name[0] == 's' && target->optimization.shifted_logical[0]) {
                 shift = shifted_operand(first, word);
                 if (shift)
-                    rule = shifted_logical_rule(target, second, word);
-                if (rule)
-                    kind = FUSION_SHIFTED_LOGICAL;
+                    logical = shifted_logical_index(second, word);
+                if (logical && target->optimization.shifted_logical[logical - 1])
+                    kind = MACHINE_SHIFTED_LOGICAL;
             }
-            if (kind == FUSION_NONE)
+            if (!kind)
                 continue;
             unsigned other;
             if (is_definition(&second->args[0], first->result))
@@ -511,8 +509,8 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
                 other = 0;
             else
                 continue;
-            fusions[i - 1] = (BinaryFusion){(types::uint16_t)rule, (types::uint8_t)kind,
-                                          (types::uint8_t)other, (types::uint8_t)shift};
+            fusions[i - 1] = (BinaryFusion){(types::uint8_t)kind, (types::uint8_t)other,
+                                          (types::uint8_t)shift, (types::uint8_t)logical};
             intervals[first->result].elided = 1;
             /* All inputs are live together at the consuming operation's use position. */
             for (unsigned a = 0; a < 2; ++a)
@@ -916,13 +914,20 @@ static void machine_append(MachineFunction *machine, unsigned rule, const types:
     machine_store_operands(instruction, operands);
 }
 
-static void emit_multiply_add(Emitter *emitter, source::Location loc, int word,
-                              unsigned result, unsigned left, unsigned right, unsigned addend)
+static unsigned machine_fusion_rule(const types::Target *target, unsigned kind, unsigned logical)
+{
+    if (kind == MACHINE_SHIFTED_LOGICAL)
+        return target->optimization.shifted_logical[logical - 1];
+    return multiply_add_rule(target, kind == MACHINE_MADD_I32);
+}
+
+static void emit_machine_fusion(Emitter *emitter, source::Location loc, unsigned kind, unsigned logical,
+                                 unsigned result, unsigned left, unsigned right, unsigned extra)
 {
     const types::Target *target = emitter->target;
     /* Keep capacity and operand diagnostics at the original lowering site. */
-    const types::Rule *rule = &target->rules.entries[multiply_add_rule(target, word) - 1];
-    types::int64_t operands[types::MAX_OPERANDS] = {result, left, right, addend};
+    const types::Rule *rule = &target->rules.entries[machine_fusion_rule(target, kind, logical) - 1];
+    types::int64_t operands[types::MAX_OPERANDS] = {result, left, right, extra};
     unsigned size = abi::target_bytes(target, rule);
     if (emitter->code->size > types::MAX_NATIVE_CODE - size)
         abi::fail(loc, "machine code exceeds size limit", nullptr);
@@ -931,30 +936,31 @@ static void emit_multiply_add(Emitter *emitter, source::Location loc, int word,
 
     MachineFunction *machine = emitter->machine;
     MachineInstruction *instruction = machine_add(machine, (unsigned)emitter->code->size, 1);
-    instruction->kind = word ? MACHINE_MADD_I32 : MACHINE_MADD_I64;
-    MachineMultiplyAdd *multiply_add = &instruction->selection.multiply_add;
-    multiply_add->previous = machine->last_multiply_add;
+    instruction->kind = (types::uint8_t)kind;
+    MachineFusion *fusion = &instruction->selection.fusion;
+    fusion->previous = machine->last_fusion;
+    fusion->logical = (types::uint8_t)logical;
     for (unsigned i = 0; i < types::MAX_OPERANDS; ++i)
-        multiply_add->registers[i] = (types::uint8_t)operands[i];
-    machine->last_multiply_add = machine->count;
+        fusion->operands[i] = (types::uint8_t)operands[i];
+    machine->last_fusion = machine->count;
     emitter->code->size += size;
 }
 
-static void machine_select_multiply_add(MachineFunction *machine, const types::Target *target)
+static void machine_select_fusions(MachineFunction *machine, const types::Target *target)
 {
-    unsigned id = machine->last_multiply_add;
+    unsigned id = machine->last_fusion;
     while (id) {
         MachineInstruction *instruction = machine_instruction(machine, id - 1);
-        const MachineMultiplyAdd *multiply_add = &instruction->selection.multiply_add;
+        const MachineFusion *fusion = &instruction->selection.fusion;
         types::int64_t operands[types::MAX_OPERANDS];
         for (unsigned i = 0; i < types::MAX_OPERANDS; ++i)
-            operands[i] = multiply_add->registers[i];
-        id = multiply_add->previous;
-        instruction->rule = (types::uint16_t)(multiply_add_rule(target, instruction->kind == MACHINE_MADD_I32) - 1);
+            operands[i] = fusion->operands[i];
+        id = fusion->previous;
+        instruction->rule = (types::uint16_t)(machine_fusion_rule(target, instruction->kind, fusion->logical) - 1);
         instruction->kind = MACHINE_RULE;
         machine_store_operands(instruction, operands);
     }
-    machine->last_multiply_add = 0;
+    machine->last_fusion = 0;
 }
 
 static void machine_patch(MachineFunction *machine, const types::Target *target, const types::Rule *rule,
@@ -1015,7 +1021,7 @@ static void machine_release(MachineFunction *machine)
 static void machine_reset(MachineFunction *machine)
 {
     machine->count = machine->origin_count = 0;
-    machine->last_multiply_add = 0;
+    machine->last_fusion = 0;
     if (machine->copy_count) {
         abi::memset(machine->copies, 0, machine->copy_capacity * sizeof *machine->copies);
         machine->copy_count = 0;
@@ -1347,17 +1353,16 @@ impl Emitter {
             result = scratch;
         const types::Value *other = &second->args[fusion->other];
         unsigned left, right, extra;
-        if (fusion->kind == FUSION_SHIFTED_LOGICAL) {
+        if (fusion->kind == MACHINE_SHIFTED_LOGICAL) {
             left = self->value_register(other, scratch, OPERAND_ARITHMETIC);
             right = self->value_register(&first->args[0], t->scratch[1], OPERAND_ARITHMETIC);
             extra = fusion->shift - 1;
-            self->emit_rule(&t->rules.entries[fusion->shifted_rule - 1], second->loc, result, left, right, extra);
         } else {
             left = self->value_register(&first->args[0], scratch, OPERAND_ARITHMETIC);
             right = self->value_register(&first->args[1], t->scratch[1], OPERAND_ARITHMETIC);
             extra = self->value_register(other, t->scratch[2], OPERAND_ARITHMETIC);
-            emit_multiply_add(self, second->loc, second->type == types::I32, result, left, right, extra);
         }
+        emit_machine_fusion(self, second->loc, fusion->kind, fusion->logical, result, left, right, extra);
         self->canonical_i32(second->loc, result, second->type);
         self->write_location(second->loc, second->result, result);
     }
@@ -1491,7 +1496,7 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
             const BinaryFusion *fusion = fusions && fusions[i].kind ? &fusions[i] : nullptr;
             if (fusion) {
                 const types::Value *other = &f->op[i + 1].args[fusion->other];
-                if (fusion->kind == FUSION_SHIFTED_LOGICAL) {
+                if (fusion->kind == MACHINE_SHIFTED_LOGICAL) {
                     inputs[0] = other;
                     inputs[1] = &op->args[0];
                 } else {
@@ -2983,7 +2988,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
             e.reserve = e.frame = e.save_link = 0;
             e.generate(m, branches, 0, &layouts);
         }
-        machine_select_multiply_add(&machine, target);
+        machine_select_fusions(&machine, target);
         machine_encode(&machine, target, code->bytes);
     }
     machine_release(&machine);

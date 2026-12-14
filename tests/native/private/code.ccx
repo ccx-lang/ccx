@@ -220,7 +220,7 @@ void selects_symbolic_flag_branches_after_layout(void)
 }
 
 #test
-void selects_symbolic_multiply_add_after_layout(void)
+void selects_mixed_symbolic_fusions_after_layout(void)
 {
     const char *path = "targets/aarch64-macos-lp64.target";
     char *description = abi::host_read(path);
@@ -229,8 +229,8 @@ void selects_symbolic_multiply_add_after_layout(void)
     types::Code *code = abi::host_resize(nullptr, sizeof *code);
     MachineFunction machine = {0};
     Emitter emitter = {0};
-    source::Location word_loc = {"madd.ir", 1, 1};
-    source::Location long_loc = {"madd.ir", 2, 1};
+    source::Location word_loc = {"fusion.ir", 1, 1};
+    source::Location long_loc = {"fusion.ir", 2, 1};
 
     abi::parser_init(&parser, path, description);
     abi::target_parse(&target, &parser);
@@ -244,36 +244,51 @@ void selects_symbolic_multiply_add_after_layout(void)
     emitter.code = code;
     emitter.target = &target;
     emitter.machine = &machine;
+    unsigned xor_word = 1 + types::SHIFT_LOGICAL_XOR;
+    unsigned and_long = 1 + types::SHIFT_LOGICAL_OPS + types::SHIFT_LOGICAL_AND;
+    unsigned or_long = 1 + types::SHIFT_LOGICAL_OPS + types::SHIFT_LOGICAL_OR;
 
     code->size = 0;
     machine_source(&machine, pool, long_anchor);
-    emit_multiply_add(&emitter, long_loc, 0, 1, 2, 3, 4);
-    assert(machine.last_multiply_add == 1);
+    emit_machine_fusion(&emitter, long_loc, MACHINE_SHIFTED_LOGICAL, and_long, 1, 2, 3, 191);
+    assert(machine.last_fusion == 1);
     machine_reset(&machine);
     code->size = 0;
-    assert(machine.last_multiply_add == 0 && machine.origin_count == 0);
+    assert(machine.last_fusion == 0 && machine.origin_count == 0);
 
     machine_source(&machine, pool, word_anchor);
-    emit_multiply_add(&emitter, word_loc, 1, 3, 7, 11, 13);
+    emit_machine_fusion(&emitter, word_loc, MACHINE_MADD_I32, 0, 3, 7, 11, 13);
+    emit_machine_fusion(&emitter, word_loc, MACHINE_SHIFTED_LOGICAL, xor_word, 2, 5, 9, 95);
     machine_source(&machine, pool, long_anchor);
-    emit_multiply_add(&emitter, long_loc, 0, 5, 17, 23, 29);
-    const MachineInstruction *word = machine_instruction(&machine, 0);
-    const MachineInstruction *long_word = machine_instruction(&machine, 1);
-    assert(word->kind == MACHINE_MADD_I32 && word->selection.multiply_add.previous == 0);
-    assert(long_word->kind == MACHINE_MADD_I64 && long_word->selection.multiply_add.previous == 1);
-    assert(machine.last_multiply_add == 2 && machine.count == 2 && code->size == 8);
-    assert(word->anchor == 2 && long_word->anchor == 3);
-    assert(machine.origins[0].first == 2 && machine.origins[0].origin == word_origin);
-    assert(machine.origins[1].first == 3 && machine.origins[1].origin == long_origin);
+    emit_machine_fusion(&emitter, long_loc, MACHINE_MADD_I64, 0, 5, 17, 23, 29);
+    emit_machine_fusion(&emitter, long_loc, MACHINE_SHIFTED_LOGICAL, and_long, 6, 10, 12, 191);
+    emit_machine_fusion(&emitter, long_loc, MACHINE_SHIFTED_LOGICAL, or_long, 17, 6, 4, 0);
 
-    machine_select_multiply_add(&machine, &target);
-    assert(machine.last_multiply_add == 0);
-    assert(word->kind == MACHINE_RULE && word->rule == target.optimization.multiply_add_i32 - 1);
-    assert(long_word->kind == MACHINE_RULE && long_word->rule == target.optimization.multiply_add_i64 - 1);
-    assert(word->anchor == 2 && word->offset == 0 && long_word->anchor == 3 && long_word->offset == 4);
+    unsigned kinds[] = {MACHINE_MADD_I32, MACHINE_SHIFTED_LOGICAL, MACHINE_MADD_I64,
+                        MACHINE_SHIFTED_LOGICAL, MACHINE_SHIFTED_LOGICAL};
+    assert(machine.last_fusion == 5 && machine.count == 5 && code->size == 20);
+    for (unsigned i = 0; i < machine.count; ++i) {
+        const MachineInstruction *entry = machine_instruction(&machine, i);
+        assert(entry->kind == kinds[i] && entry->selection.fusion.previous == i);
+    }
+    assert(machine_instruction(&machine, 0)->selection.fusion.logical == 0);
+    assert(machine.origins[0].first == 2 && machine.origins[0].origin == word_origin);
+    assert(machine.origins[1].first == 4 && machine.origins[1].origin == long_origin);
+
+    machine_select_fusions(&machine, &target);
+    assert(machine.last_fusion == 0);
+    unsigned rules[] = {target.optimization.multiply_add_i32, target.optimization.shifted_logical[xor_word - 1],
+                        target.optimization.multiply_add_i64, target.optimization.shifted_logical[and_long - 1],
+                        target.optimization.shifted_logical[or_long - 1]};
+    for (unsigned i = 0; i < machine.count; ++i) {
+        const MachineInstruction *entry = machine_instruction(&machine, i);
+        assert(entry->kind == MACHINE_RULE && entry->rule + 1 == rules[i]);
+        assert(entry->anchor == 2 + i && entry->offset == 4 * i);
+    }
     assert(machine.origin_count == 2 && machine.origins[0].origin == word_origin && machine.origins[1].origin == long_origin);
     machine_encode(&machine, &target, code->bytes);
-    const unsigned char expected[] = {0xe3, 0x34, 0x0b, 0x1b, 0x25, 0x76, 0x17, 0x9b};
+    const unsigned char expected[] = {0xe3, 0x34, 0x0b, 0x1b, 0xa2, 0x7c, 0x89, 0x4a, 0x25, 0x76,
+                                      0x17, 0x9b, 0x46, 0xfd, 0x8c, 0x8a, 0xd1, 0x00, 0x04, 0xaa};
     assert(!abi::memcmp(code->bytes, expected, sizeof expected));
 
     machine_release(&machine);

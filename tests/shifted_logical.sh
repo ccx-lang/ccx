@@ -101,6 +101,19 @@ cmp "$tmp/O0.o" "$tmp/legacy-O0.o"
 run_object "$tmp/legacy-O1.o"
 if otool -tvV "$tmp/legacy-O1.o" | grep -Eq "$shifted"; then exit 1; fi
 
+# A target selects rules by operation and width even when its declarations are reordered.
+awk '
+    /^opt\.logical\.shift / { shift_block = 1 }
+    shift_block && /^[[:space:]]*rule / { rules[++count] = $0; next }
+    shift_block && /^}/ {
+        for (i = count; i > 0; --i) print rules[i]
+        shift_block = 0
+    }
+    { print }
+' "targets/$target.target" > "$tmp/reordered.target"
+"$ccx" --target-file="$tmp/reordered.target" --emit=obj -O1 "$fixture" -o "$tmp/reordered.o"
+cmp "$tmp/O1.o" "$tmp/reordered.o"
+
 # Hold the result pointer in the sole allocation register, forcing both operands to spill.
 sed 's/^abi\.leaf\.registers .*/abi.leaf.registers 12;/' "targets/$target.target" > "$tmp/spill.target"
 "$ccx" --target-file="$tmp/spill.target" --emit=obj -O1 "$fixture" -o "$tmp/spill.o"
