@@ -20,6 +20,10 @@ extern int unequal_longs(uint64_t, uint64_t);
 extern int used_on_edge(uint64_t, uint64_t);
 extern int used_in_successor(int64_t, int64_t, uint64_t);
 extern int separated_by_call(uint64_t, uint64_t);
+extern uint64_t loop_true(uint64_t *, uint64_t, uint64_t, uint64_t);
+extern uint64_t loop_false(uint64_t *, int, uint64_t);
+extern uint64_t loop_side_entry(uint64_t *, int, uint64_t);
+extern void loop_with_call(uint64_t);
 
 static int observations;
 
@@ -52,6 +56,21 @@ int main(void)
     assert(used_in_successor(41, -1, 40) == 42 && observations == 3);
     assert(separated_by_call(b, a) == 42 && observations == 23);
     assert(separated_by_call(a, b) == -7 && observations == 63);
+    for (unsigned n = 0; n <= 5; ++n) {
+        uint64_t out[] = {0, 77};
+        assert(loop_true(out, n, a, b) == (n % 2 ? b : a));
+        assert(out[0] == n && out[1] == (n ? (n % 2 ? a : b) : 77));
+        assert(loop_false(out, 0, n) == 20 + n && out[0] == 20 + n);
+        assert(loop_false(out, 1, n) == 81 && out[0] == 20 + n);
+    }
+    uint64_t out = 0;
+    assert(loop_side_entry(&out, 0, 0) == 30 && out == 30);
+    assert(loop_side_entry(&out, 0, 2) == 91 && out == 91);
+    assert(loop_side_entry(&out, 1, 0) == 91 && out == 91);
+    loop_with_call(0);
+    assert(observations == 63);
+    loop_with_call(2);
+    assert(observations == 303);
     return 0;
 }
 SOURCE
@@ -109,6 +128,45 @@ if grep -Eq '(cset|cbz)[[:space:]]' "$tmp/fused.s"; then exit 1; fi
 sed -nE '/(_used_on_edge:|<used_on_edge>:)/,$p' "$tmp/direct.s" > "$tmp/shared.s"
 test "$(grep -Ec 'cset[[:space:]]' "$tmp/shared.s")" -ge 3
 disassemble "$tmp/O0.o" | grep -Eq 'cset[[:space:]]'
+
+python3 - "$tmp/direct.s" <<'PYTHON'
+import re
+import sys
+
+loops = {name: [] for name in ("loop_true", "loop_false", "loop_side_entry", "loop_with_call")}
+symbol = None
+for line in open(sys.argv[1]):
+    label = re.fullmatch(r"(?:[0-9a-f]+ <([^>]+)>|_([a-z_]+)):\s*", line)
+    if label:
+        symbol = label[1] or label[2]
+        continue
+    if symbol not in loops:
+        continue
+    transfer = re.match(r"\s*([0-9a-f]+):?\s+(b(?:\.[a-z]+)?)\s+0x([0-9a-f]+)\b", line)
+    if transfer:
+        address, mnemonic, destination = transfer.groups()
+        loops[symbol].append((int(address, 16), mnemonic, int(destination, 16)))
+
+for name in ("loop_true", "loop_false"):
+    branches = loops[name]
+    conditions = [branch for branch in branches if branch[1] == "b.ne"]
+    assert len(conditions) == 1, (name, branches)
+    condition, _, body = conditions[0]
+    assert body < condition, (name, branches)
+    assert any(address < body < head <= condition
+               for address, mnemonic, head in branches if mnemonic == "b"), (name, branches)
+    assert all(address < destination
+               for address, mnemonic, destination in branches if mnemonic == "b"), (name, branches)
+
+for name in ("loop_side_entry", "loop_with_call"):
+    branches = loops[name]
+    conditions = [branch for branch in branches if branch[1] == "b.eq"]
+    assert len(conditions) == 1, (name, branches)
+    condition, _, exit_block = conditions[0]
+    assert condition < exit_block, (name, branches)
+    assert any(head <= condition < address
+               for address, mnemonic, head in branches if mnemonic == "b"), (name, branches)
+PYTHON
 
 sed '/^opt\.compare\.branch /,/^}$/d' "targets/$target.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O0 "$fixture" -o "$tmp/legacy-O0.o"

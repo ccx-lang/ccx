@@ -2402,6 +2402,45 @@ static int can_fold_terminal_branch(const types::Function *f, const CompareBranc
     return 1;
 }
 
+static unsigned machine_loop_preheader(const types::Function *f, const CompareBranch *branches)
+{
+    types::IRGraph graph;
+    int have_graph = 0;
+    for (unsigned h = 1; h + 2 < f->blocks; ++h) {
+        if (!branches[h].false_condition)
+            continue;
+        const types::Operation *entry = &f->op[f->block[h - 1].end - 1];
+        const types::Operation *test = &f->op[f->block[h].end - 1];
+        const types::Operation *latch = &f->op[f->block[h + 1].end - 1];
+        if (entry->kind != types::BR || entry->payload.edges[0].block != h + 1 ||
+            latch->kind != types::BR || latch->payload.edges[0].block != h + 1 ||
+            test->payload.edges[0].argc || test->payload.edges[1].argc)
+            continue;
+        unsigned yes = test->payload.edges[0].block, no = test->payload.edges[1].block;
+        if (!((yes == h + 2 && no == h + 3) || (no == h + 2 && yes == h + 3)))
+            continue;
+        if (!have_graph) {
+            abi::ir_graph(&graph, f, 1);
+            have_graph = 1;
+        }
+        /* The preheader and latch already supply two incoming edges to the
+           header, and the header supplies one incoming edge to the body. */
+        unsigned second = graph.next[graph.incoming[h] - 1];
+        if (!graph.next[second - 1] && !graph.next[graph.incoming[h + 1] - 1])
+            return h - 1;
+    }
+    return f->blocks;
+}
+
+static void move_machine_span(MachineFunction *machine, unsigned first, unsigned end,
+                              unsigned old_start, unsigned new_start)
+{
+    for (unsigned i = first; i < end; ++i) {
+        MachineInstruction *entry = machine_instruction(machine, i);
+        entry->offset = new_start + (entry->offset - old_start);
+    }
+}
+
 static void fold_terminal_branch(Emitter *emitter, unsigned branch_id, unsigned first_false,
                                  unsigned first_true, unsigned first_fix)
 {
@@ -2431,15 +2470,49 @@ static void fold_terminal_branch(Emitter *emitter, unsigned branch_id, unsigned 
        preceding the deleted jump still execute on the original true edge. */
     machine_store_operands(branch, operands);
     jump->kind = MACHINE_BRANCH_GAP;
-    for (unsigned i = first_false; i < first_true; ++i) {
-        MachineInstruction *entry = machine_instruction(machine, i);
-        entry->offset = new_false + (entry->offset - old_false);
-    }
-    for (unsigned i = first_true; i < machine->count; ++i) {
-        MachineInstruction *entry = machine_instruction(machine, i);
-        entry->offset = new_true + (entry->offset - old_true);
-    }
+    move_machine_span(machine, first_false, first_true, old_false, new_false);
+    move_machine_span(machine, first_true, machine->count, old_true, new_true);
     emitter->code->size -= jump_size;
+}
+
+static void rotate_machine_loop(Emitter *emitter, const MachineBranch *branch, unsigned entry_gap,
+                                const unsigned *spans, unsigned first_fix)
+{
+    if (branch->expanded)
+        return;
+    MachineFunction *machine = emitter->machine;
+    unsigned old_head = machine_instruction(machine, spans[1])->offset;
+    unsigned old_body = machine_instruction(machine, spans[2])->offset;
+    unsigned old_exit = spans[3] < machine->count ? machine_instruction(machine, spans[3])->offset
+                                                  : (unsigned)emitter->code->size;
+    for (unsigned i = first_fix; i < emitter->code->fix_count; ++i) {
+        unsigned offset = (unsigned)emitter->code->fixups[i].offset;
+        if (offset >= old_head && offset < old_exit)
+            return;
+    }
+
+    MachineInstruction *entry_jump = machine_instruction(machine, entry_gap - 1);
+    MachineInstruction *latch_jump = machine_instruction(machine, spans[3] - 1);
+    MachineInstruction *test = machine_instruction(machine, branch->instruction - 1);
+    unsigned jump_size = old_exit - latch_jump->offset;
+    unsigned new_body = old_head + jump_size, new_head = new_body + (latch_jump->offset - old_body);
+    unsigned new_test = new_head + (test->offset - old_head);
+    const types::Rule *jump = &emitter->target->rules.entries[latch_jump->rule];
+    MachineBranch backedge = *branch;
+    backedge.invert ^= 1;
+    const types::Rule *condition = machine_branch_rule(emitter, &backedge);
+    if (!bind_machine_transfer(emitter, nullptr, jump, branch, entry_jump->offset, new_head, 0, 0) ||
+        !bind_machine_transfer(emitter, nullptr, condition, &backedge, new_test, new_body, 1, 0))
+        return;
+
+    /* Move one jump of the same width. The exit and all other block starts
+       outside the loop keep their offsets. The latch's argument copies stay
+       in the body, and only the preheader jumps over it on first entry. */
+    move_machine_span(machine, spans[1], spans[2], old_head, new_head);
+    move_machine_span(machine, spans[2], spans[3], old_body, new_body);
+    latch_jump->kind = MACHINE_BRANCH_GAP;
+    bind_machine_transfer(emitter, entry_jump, jump, branch, entry_jump->offset, new_head, 0, 1);
+    bind_machine_transfer(emitter, test, condition, &backedge, new_test, new_body, 1, 1);
 }
 
 impl Emitter {
@@ -2815,6 +2888,23 @@ impl Emitter {
         self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
     }
 
+    void bind_block_offsets(MachineBranch *pending, unsigned jump_count, const types::size_t *offsets,
+                            unsigned first_fix)
+    {
+        self->select_machine_branches(pending, jump_count, offsets, first_fix);
+        unsigned next_fix = first_fix;
+        for (unsigned i = first_fix; i < self->code->fix_count; ++i) {
+            types::Fixup *fix = &self->code->fixups[i];
+            if (fix->kind != types::FIX_BLOCK) {
+                self->code->fixups[next_fix++] = *fix;
+            } else {
+                unsigned destination = relaxed_offset(pending, jump_count, (unsigned)offsets[fix->target]);
+                self->patch("jump", fix->loc, fix->offset, destination, 0, 0);
+            }
+        }
+        self->code->fix_count = next_fix;
+    }
+
     void generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts)
     {
         const types::Target *t = self->target;
@@ -2927,14 +3017,18 @@ impl Emitter {
         }
 
         int fold_terminal = m->optimization == types::OPT_BASIC && can_fold_terminal_branch(f, branches);
-        unsigned terminal_branch = 0, terminal_spans[3] = {0};
+        unsigned preheader = branches ? machine_loop_preheader(f, branches) : f->blocks;
+        unsigned layout_first = fold_terminal ? 0 : preheader;
+        unsigned layout_last = layout_first + (fold_terminal ? 2 : 3);
+        unsigned terminal_branch = 0, layout_spans[4] = {0}, entry_gap = 0;
+        const MachineBranch *loop_branch = nullptr;
         const types::uint8_t no_bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
         for (b = 0; b < f->blocks; ++b) {
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
             unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
             offsets[b] = self->code->size;
-            if (fold_terminal)
-                terminal_spans[b] = self->machine->count;
+            if (b >= layout_first && b <= layout_last)
+                layout_spans[b - layout_first] = self->machine->count;
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
                 while (next_check < f->check_count && f->checks[next_check].before == i) {
                     machine_source(self->machine, nullptr, 0);
@@ -2984,8 +3078,12 @@ impl Emitter {
                     break;
                 case types::BR:
                     self->edge(&op->payload.edges[0], op->loc, fallthrough);
+                    if (b == preheader)
+                        entry_gap = reserve_branch_gap(self->machine, (unsigned)self->code->size, 1);
                     break;
                 case types::CBR:
+                    if (b == preheader + 1)
+                        loop_branch = &pending[jump_count];
                     jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, &pending[jump_count],
                                                                     fold_terminal ? &terminal_branch : nullptr);
                     break;
@@ -3032,20 +3130,11 @@ impl Emitter {
                 }
             }
         }
-        self->select_machine_branches(pending, jump_count, offsets, first_fix);
-        a = first_fix;
-        for (i = first_fix; i < self->code->fix_count; ++i) {
-            types::Fixup *fix = &self->code->fixups[i];
-            if (fix->kind != types::FIX_BLOCK) {
-                self->code->fixups[a++] = *fix;
-            } else {
-                unsigned destination = relaxed_offset(pending, jump_count, (unsigned)offsets[fix->target]);
-                self->patch("jump", fix->loc, fix->offset, destination, 0, 0);
-            }
-        }
-        self->code->fix_count = a;
+        self->bind_block_offsets(pending, jump_count, offsets, first_fix);
         if (terminal_branch)
-            fold_terminal_branch(self, terminal_branch, terminal_spans[1], terminal_spans[2], first_fix);
+            fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);
+        if (loop_branch)
+            rotate_machine_loop(self, loop_branch, entry_gap, layout_spans, first_fix);
         f->size = self->code->size - f->offset;
         self->preserved = 0;
         abi::host_resize(self->locations, 0);

@@ -101,3 +101,74 @@ yes:
 no:
   ret -7
 }
+
+func @loop_true(%out: ptr, %n: i64, %a: i64, %b: i64) -> i64 {
+entry:
+  br head(%n, %a, %b)
+head(%left: i64, %first: i64, %second: i64):
+  %again = cmp ne i64 %left, 0
+  cbr i32 %again, body, exit
+body:
+  %times = load volatile i64 %out, align 8
+  %next = add.wrap.i64 %times, 1
+  store volatile i64 %out, %next, align 8
+  %result = ptradd %out, 8
+  store volatile i64 %result, %first, align 8
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%remaining, %second, %first)
+exit:
+  ret %first
+}
+
+func @loop_false(%out: ptr, %skip: i32, %n: i64) -> i64 {
+entry:
+  cbr i32 %skip, bypass, preheader
+preheader:
+  store volatile i64 %out, 20, align 8
+  br head(%n)
+head(%left: i64):
+  %done = cmp eq i64 %left, 0
+  cbr i32 %done, exit, body
+body:
+  %times = load volatile i64 %out, align 8
+  %next = add.wrap.i64 %times, 1
+  store volatile i64 %out, %next, align 8
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%remaining)
+exit:
+  %result = load volatile i64 %out, align 8
+  ret %result
+bypass:
+  ret 81
+}
+
+func @loop_side_entry(%out: ptr, %direct: i32, %n: i64) -> i64 {
+entry:
+  cbr i32 %direct, body, preheader
+preheader:
+  store volatile i64 %out, 30, align 8
+  br head(%n)
+head(%left: i64):
+  %again = cmp ne i64 %left, 0
+  cbr i32 %again, body, exit
+body:
+  store volatile i64 %out, 91, align 8
+  br head(0)
+exit:
+  %result = load volatile i64 %out, align 8
+  ret %result
+}
+
+func @loop_with_call(%n: i64) -> void {
+entry:
+  br head(%n)
+head(%left: i64):
+  %again = cmp ne i64 %left, 0
+  cbr i32 %again, body, exit
+body:
+  call void @observe(17)
+  %remaining = sub.wrap.i64 %left, 1
+  br head(%remaining)
+exit:
+  ret
+}
