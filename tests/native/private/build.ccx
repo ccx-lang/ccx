@@ -148,6 +148,38 @@ void enters_a_single_module_through_main_on_native_targets(void)
 }
 
 #test
+void keeps_source_anchors_in_the_object_view(void)
+{
+    unit_parse("riscv64-linux-lp64", "module unit.entry;\nint main(void) { return 0; }\n", 0, 0);
+    int id = abi::ir_function(&unit_module, "main");
+    assert(id >= 0);
+    types::Function *function = unit_module.functions[id];
+    types::MetaPool *attributes = abi::ir_meta_module_pool(&unit_module);
+    function->anchor = abi::ir_meta_new_anchor(attributes, types::META_FUNCTION, function->loc);
+    unsigned origin = abi::ir_meta_source_construct(attributes, "function", 0, function->loc);
+    abi::ir_meta_attach_source(attributes, function->anchor, origin, function->loc);
+    types::IRSymbolIndex index = {0};
+    types::ModuleOwnership owners = {0};
+    owners.functions[id] = 1;
+    abi::ir_index_symbols(&index, &unit_module);
+    types::Module *view = abi::host_resize(nullptr, sizeof *view);
+    view->functions = nullptr;
+    view->function_pages = nullptr;
+    view->function_capacity = 0;
+    view->attributes = nullptr;
+
+    assert(object_view(view, &index, &owners, 1));
+    assert(view->attributes == attributes && view->count == 1);
+    assert(view->functions[0]->anchor == function->anchor);
+    assert(abi::ir_meta_origin_node(view->attributes, view->functions[0]->anchor) == origin);
+
+    abi::ir_free_function_table(view);
+    abi::host_resize(view, 0);
+    abi::host_resize(index.entries, 0);
+    abi::ir_free_module(&unit_module);
+}
+
+#test
 #mutate[module_parse_single, comparison, branch, constant]
 void keeps_the_module_name_of_main_on_webassembly(void)
 {

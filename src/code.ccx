@@ -26,10 +26,49 @@ typedef struct {
     LoopConstant loop[LOOP_CONSTANT_REGISTERS];
 } Constants;
 
+typedef struct {
+    unsigned first, end;
+} MachineCopyUse;
+
+typedef union {
+    types::uint32_t operands[types::MAX_OPERANDS];
+    MachineCopyUse copy;
+} MachineSelection;
+
+/* A rule selects one machine instruction group. A repeated copy refers to
+   a previously selected sequence of groups in the current function. */
+typedef struct {
+    MachineSelection selection;
+    unsigned offset, anchor;
+    types::uint16_t rule;
+    types::uint8_t negative;
+} MachineInstruction;
+
+typedef struct {
+    unsigned first, source, origin;
+} MachineOriginRange;
+
+enum { MACHINE_PAGE_SIZE = 1024, MACHINE_COPY = types::MAX_TARGET_RULES };
+
+typedef struct {
+    MachineCopyUse groups;
+    unsigned to, size, alignment, bytes, anchors;
+} MachineCopyTemplate;
+
+typedef struct {
+    MachineInstruction **pages;
+    MachineOriginRange *origins;
+    MachineCopyTemplate *copies;
+    unsigned count, page_count, page_capacity;
+    unsigned origin_count, origin_capacity, source, origin, next_anchor;
+    unsigned copy_count, copy_capacity;
+} MachineFunction;
+
 typedef struct Emitter {
     types::Code *code;
     const types::Target *target;
     types::Function *function;
+    MachineFunction *machine;
     unsigned reserve;
     unsigned frame;
     unsigned save_link;
@@ -67,10 +106,7 @@ typedef struct {
 } BinaryFusion;
 
 typedef struct {
-    const types::Rule *rule;
-    source::Location loc;
-    types::size_t offset;
-    unsigned block, reg;
+    unsigned instruction, block, reg;
     int register_input;
 } ConditionalJump;
 
@@ -788,6 +824,138 @@ static const types::Rule *stack_adjustment_rule(const types::Target *t, unsigned
     return abi::target_fits(t, rule, operands) ? rule : nullptr;
 }
 
+static void machine_source(MachineFunction *machine, const types::MetaPool *attributes, unsigned source)
+{
+    machine->source = source;
+    machine->origin = source ? abi::ir_meta_origin_node(attributes, source) : 0;
+}
+
+static void machine_meta_lower(MachineFunction *machine, unsigned anchor)
+{
+    unsigned count = machine->origin_count;
+    unsigned previous = count ? machine->origins[count - 1].source : 0;
+    if (machine->source == previous)
+        return;
+    if (count == machine->origin_capacity) {
+        machine->origin_capacity = count ? count * 2 : 16;
+        machine->origins = abi::host_resize(machine->origins, machine->origin_capacity * sizeof *machine->origins);
+    }
+    /* Source nodes stay in the IR pool. No facts or hints have a mapping yet. */
+    machine->origins[machine->origin_count++] = (MachineOriginRange){anchor, machine->source, machine->origin};
+}
+
+static void machine_store_operands(MachineInstruction *instruction, const types::int64_t *operands)
+{
+    /* A validated rule reads signed or unsigned operands up to 32 bits.
+       Values in unused slots do not affect encoding. */
+    instruction->negative = 0;
+    for (unsigned i = 0; i < types::MAX_OPERANDS; ++i) {
+        instruction->selection.operands[i] = (types::uint32_t)operands[i];
+        instruction->negative |= (operands[i] < 0) << i;
+    }
+}
+
+static void machine_load_operands(const MachineInstruction *instruction, types::int64_t *operands)
+{
+    for (unsigned i = 0; i < types::MAX_OPERANDS; ++i) {
+        types::int64_t high = instruction->negative & (1U << i) ? 4294967296LL : 0;
+        operands[i] = (types::int64_t)instruction->selection.operands[i] - high;
+    }
+}
+
+static MachineInstruction *machine_instruction(const MachineFunction *machine, unsigned index)
+{
+    return &machine->pages[index / MACHINE_PAGE_SIZE][index % MACHINE_PAGE_SIZE];
+}
+
+static MachineInstruction *machine_add(MachineFunction *machine, unsigned rule, unsigned offset, unsigned groups)
+{
+    unsigned page = machine->count / MACHINE_PAGE_SIZE;
+    if (page == machine->page_count) {
+        if (page == machine->page_capacity) {
+            machine->page_capacity = page ? page * 2 : 4;
+            machine->pages = abi::host_resize(machine->pages, machine->page_capacity * sizeof *machine->pages);
+        }
+        machine->pages[page] = abi::host_resize(nullptr, MACHINE_PAGE_SIZE * sizeof(MachineInstruction));
+        ++machine->page_count;
+    }
+    MachineInstruction *instruction = machine_instruction(machine, machine->count++);
+    instruction->rule = (types::uint16_t)rule;
+    instruction->offset = offset;
+    instruction->anchor = machine->next_anchor + 1;
+    machine->next_anchor += groups;
+    machine_meta_lower(machine, instruction->anchor);
+    return instruction;
+}
+
+static void machine_append(MachineFunction *machine, unsigned rule, const types::int64_t *operands, unsigned offset)
+{
+    MachineInstruction *instruction = machine_add(machine, rule, offset, 1);
+    machine_store_operands(instruction, operands);
+}
+
+static void machine_patch(MachineFunction *machine, const types::Target *target, const types::Rule *rule,
+                          const types::int64_t *operands, source::Location loc, types::size_t offset)
+{
+    unsigned first = 0, end = machine->count;
+    while (first < end) {
+        unsigned middle = first + (end - first) / 2;
+        if (machine_instruction(machine, middle)->offset < offset)
+            first = middle + 1;
+        else
+            end = middle;
+    }
+    MachineInstruction *instruction = first < machine->count ? machine_instruction(machine, first) : nullptr;
+    if (!instruction || instruction->offset != offset || instruction->rule == MACHINE_COPY ||
+        &target->rules.entries[instruction->rule] != rule)
+        abi::fail(loc, "machine branch patch does not match its lowering rule", rule->name);
+    machine_store_operands(instruction, operands);
+}
+
+static void machine_encode_rule(const types::Target *target, const MachineInstruction *instruction, unsigned char *out)
+{
+    /* Lowering validates operands with their source location before saving them. */
+    types::int64_t operands[types::MAX_OPERANDS];
+    machine_load_operands(instruction, operands);
+    abi::target_encode(target, &target->rules.entries[instruction->rule], operands, (source::Location){0}, out);
+}
+
+static void machine_encode(const MachineFunction *machine, const types::Target *target, unsigned char *bytes)
+{
+    for (unsigned i = 0; i < machine->count; ++i) {
+        const MachineInstruction *instruction = machine_instruction(machine, i);
+        unsigned char *out = bytes + instruction->offset;
+        if (instruction->rule == MACHINE_COPY) {
+            const MachineCopyUse *copy = &instruction->selection.copy;
+            unsigned base = machine_instruction(machine, copy->first)->offset;
+            for (unsigned j = copy->first; j < copy->end; ++j) {
+                const MachineInstruction *entry = machine_instruction(machine, j);
+                machine_encode_rule(target, entry, out + (entry->offset - base));
+            }
+        } else {
+            machine_encode_rule(target, instruction, out);
+        }
+    }
+}
+
+static void machine_release(MachineFunction *machine)
+{
+    for (unsigned i = 0; i < machine->page_count; ++i)
+        abi::host_resize(machine->pages[i], 0);
+    abi::host_resize(machine->pages, 0);
+    abi::host_resize(machine->origins, 0);
+    abi::host_resize(machine->copies, 0);
+}
+
+static void machine_reset(MachineFunction *machine)
+{
+    machine->count = machine->origin_count = 0;
+    if (machine->copy_count) {
+        abi::memset(machine->copies, 0, machine->copy_capacity * sizeof *machine->copies);
+        machine->copy_count = 0;
+    }
+}
+
 impl Emitter {
     void emit_rule(const types::Rule *rule, source::Location loc,
                    types::int64_t a, types::int64_t b, types::int64_t c, types::int64_t d)
@@ -796,7 +964,14 @@ impl Emitter {
         unsigned size = abi::target_bytes(self->target, rule);
         if (self->code->size > types::MAX_NATIVE_CODE - size)
             abi::fail(loc, "machine code exceeds size limit", nullptr);
-        abi::target_encode(self->target, rule, operands, loc, self->code->bytes + self->code->size);
+        if (self->machine) {
+            if (!abi::target_fits(self->target, rule, operands))
+                abi::fail(loc, "operands outside target encoding range", rule->name);
+            unsigned index = (unsigned)(rule - self->target->rules.entries);
+            machine_append(self->machine, index, operands, (unsigned)self->code->size);
+        } else {
+            abi::target_encode(self->target, rule, operands, loc, self->code->bytes + self->code->size);
+        }
         self->code->size += size;
     }
 
@@ -820,7 +995,13 @@ impl Emitter {
     {
         types::int64_t operands[types::MAX_OPERANDS] = {0};
         self->relative_operands(rule, from, to, first, register_input, operands);
-        abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
+        if (self->machine) {
+            if (!abi::target_fits(self->target, rule, operands))
+                abi::fail(loc, "operands outside target encoding range", rule->name);
+            machine_patch(self->machine, self->target, rule, operands, loc, from);
+        } else {
+            abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
+        }
     }
 
     void patch(const char *name, source::Location loc, types::size_t from, types::size_t to,
@@ -1360,6 +1541,38 @@ typedef struct {
     unsigned char ready[types::MAX_FUNCS];
 } CallLayouts;
 
+static MachineCopyTemplate *copy_slot(MachineCopyTemplate *copies, unsigned capacity,
+                                      unsigned to, unsigned size, unsigned alignment)
+{
+    unsigned hash = to * 2654435761U ^ size * 2246822519U ^ alignment;
+    unsigned slot = (hash ^ (hash >> 16)) & (capacity - 1);
+    while (copies[slot].bytes) {
+        MachineCopyTemplate *copy = &copies[slot];
+        if (copy->to == to && copy->size == size && copy->alignment == alignment)
+            return copy;
+        slot = (slot + 1) & (capacity - 1);
+    }
+    return &copies[slot];
+}
+
+static MachineCopyTemplate *machine_copy_template(MachineFunction *machine, const types::Byval *object, unsigned to)
+{
+    if (machine->copy_count * 2 >= machine->copy_capacity) {
+        unsigned old_capacity = machine->copy_capacity;
+        MachineCopyTemplate *old = machine->copies;
+        machine->copy_capacity = old_capacity ? old_capacity * 2 : 16;
+        types::size_t bytes = machine->copy_capacity * sizeof *machine->copies;
+        machine->copies = abi::host_resize(nullptr, bytes);
+        abi::memset(machine->copies, 0, bytes);
+        for (unsigned i = 0; i < old_capacity; ++i) {
+            if (old[i].bytes)
+                *copy_slot(machine->copies, machine->copy_capacity, old[i].to, old[i].size, old[i].alignment) = old[i];
+        }
+        abi::host_resize(old, 0);
+    }
+    return copy_slot(machine->copies, machine->copy_capacity, to, object->size, object->alignment);
+}
+
 impl Emitter {
     void place_call(CallLayout *layout, const types::Operation *op, const types::Function *f)
     {
@@ -1419,12 +1632,25 @@ impl Emitter {
         source::Location loc = arg->loc;
         unsigned src = self->target->scratch[0], val = self->target->scratch[1];
         unsigned address = self->target->scratch[2];
+        MachineFunction *machine = self->machine;
         unsigned i;
         self->read_value(arg, src);
         if (!code_byval_indirect(self->target, b) && b.size % 8) {
             self->literal(loc, val, 0);
             self->stack_store(loc, val, dest + b.size / 8 * 8, 0);
         }
+        MachineCopyTemplate *copy = machine ? machine_copy_template(machine, &b, dest) : nullptr;
+        if (copy && copy->bytes) {
+            if (self->code->size > types::MAX_NATIVE_CODE - copy->bytes)
+                abi::fail(loc, "machine code exceeds size limit", nullptr);
+            MachineInstruction *entry = machine_add(machine, MACHINE_COPY, (unsigned)self->code->size, copy->anchors);
+            entry->selection.copy = copy->groups;
+            self->code->size += copy->bytes;
+            return;
+        }
+        unsigned first = machine ? machine->count : 0;
+        unsigned prior_anchor = machine ? machine->next_anchor : 0;
+        types::size_t start = self->code->size;
         for (i = 0; i < b.size;) {
             int byte = b.alignment < 8 || b.size - i < 8;
             const char *rule = byte ? "mem.load.off.i8u" : "mem.load.off.i64";
@@ -1437,6 +1663,11 @@ impl Emitter {
             }
             self->stack_store(loc, val, dest + i, byte);
             i += byte ? 1 : 8;
+        }
+        if (copy && machine->count > first) {
+            *copy = (MachineCopyTemplate){{first, machine->count}, dest, b.size, b.alignment,
+                                         (unsigned)(self->code->size - start), machine->next_anchor - prior_anchor};
+            ++machine->copy_count;
         }
     }
 
@@ -1912,8 +2143,9 @@ impl Emitter {
             const types::Rule *rule = condition ? &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ adjacent] - 1]
                                                 : skip_rule;
             unsigned target = op->payload.edges[1 - adjacent].block - 1;
-            *direct = (ConditionalJump){rule, op->loc, self->code->size, target, reg, register_input};
             self->emit_rule(rule, op->loc, reg, 0, 0, 0);
+            /* The one-based instruction ID survives growth of the machine plan. */
+            *direct = (ConditionalJump){self->machine->count, target, reg, register_input};
             self->edge(&op->payload.edges[adjacent], op->loc, fallthrough);
             return 1;
         }
@@ -1929,12 +2161,14 @@ impl Emitter {
     {
         for (unsigned i = 0; i < count; ++i) {
             const ConditionalJump *jump = &jumps[i];
+            MachineInstruction *instruction = machine_instruction(self->machine, jump->instruction - 1);
+            const types::Rule *rule = &self->target->rules.entries[instruction->rule];
             types::int64_t operands[types::MAX_OPERANDS] = {0};
-            self->relative_operands(jump->rule, jump->offset, offsets[jump->block], jump->reg,
+            self->relative_operands(rule, instruction->offset, offsets[jump->block], jump->reg,
                                     jump->register_input, operands);
-            if (!abi::target_fits(self->target, jump->rule, operands))
+            if (!abi::target_fits(self->target, rule, operands))
                 return 0;
-            abi::target_encode(self->target, jump->rule, operands, jump->loc, self->code->bytes + jump->offset);
+            machine_store_operands(instruction, operands);
         }
         return 1;
     }
@@ -2100,6 +2334,7 @@ impl Emitter {
         BinaryFusion *fusions = nullptr;
         CallLayout indirect;
         f->offset = self->code->size;
+        machine_source(self->machine, m->attributes, f->anchor);
         if (!f->check_count && m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
             VectorSum sum;
             if (find_vector_sum(&sum, f, t))
@@ -2201,13 +2436,17 @@ impl Emitter {
             unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
             offsets[b] = self->code->size;
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
-                while (next_check < f->check_count && f->checks[next_check].before == i)
+                while (next_check < f->check_count && f->checks[next_check].before == i) {
+                    machine_source(self->machine, nullptr, 0);
                     emit_check(self, &f->checks[next_check++]);
+                }
                 const types::Operation *op = &f->op[i];
+                machine_source(self->machine, m->attributes, op->anchor);
                 if (branch && branch->false_condition && i == branch->first) {
                     self->compare_flags(op);
                     i = f->block[b].end - 1;
                     op = &f->op[i];
+                    machine_source(self->machine, m->attributes, op->anchor);
                 }
                 switch (op->kind) {
                 case types::BINARY:
@@ -2617,12 +2856,14 @@ extern "C" types::size_t code_data(types::Code *code, types::Storage storage, so
 extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
 {
     Emitter e = {0};
+    MachineFunction machine = {0};
     ConditionalJump jumps[types::MAX_BLOCKS];
     CallLayouts layouts = {0};
     unsigned i;
     int main_id = -1;
     e.code = code;
     e.target = target;
+    e.machine = &machine;
     e.constants.wide = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
@@ -2637,17 +2878,21 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
         if (e.function->declared)
             continue;
         e.reserve = e.frame = e.save_link = 0;
+        machine_reset(&machine);
         types::size_t offset = code->size;
         unsigned first_fix = code->fix_count;
         if (!e.generate(m, m->optimization == types::OPT_BASIC ? jumps : nullptr, &layouts)) {
-            /* An out-of-range direct edge requires the local conditional and
-               ordinary jump. Discard this function's tentative bytes and fixups. */
+            /* An out-of-range direct edge needs a local conditional and an ordinary
+               jump. Discard this function's tentative layout and fixups. */
             code->size = offset;
             code->fix_count = first_fix;
+            machine_reset(&machine);
             e.reserve = e.frame = e.save_link = 0;
             e.generate(m, nullptr, &layouts);
         }
+        machine_encode(&machine, target, code->bytes);
     }
+    machine_release(&machine);
     abi::host_resize(layouts.direct, 0);
     if (executable)
         abi::code_bind_main(code, target, m->functions[main_id]);
