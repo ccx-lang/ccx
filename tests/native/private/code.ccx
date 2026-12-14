@@ -11,6 +11,7 @@ void lowers_source_origins_to_machine_groups(void)
     types::Target target = {0};
     types::Code *code = abi::host_resize(nullptr, sizeof *code);
     MachineFunction machine = {0};
+    MachineBranch pending[types::MAX_BLOCKS];
     Emitter emitter = {0};
     CallLayouts layouts = {0};
 
@@ -38,7 +39,7 @@ void lowers_source_origins_to_machine_groups(void)
     emitter.target = &target;
     emitter.function = function;
     emitter.machine = &machine;
-    assert(emitter.generate(&module, nullptr, &layouts));
+    assert(emitter.generate(&module, pending, 0, &layouts));
     assert(machine.count >= 3);
     assert(machine.origin_count == 4);
     assert(machine.origins[0].source == function->anchor && machine.origins[0].origin == function_origin);
@@ -133,7 +134,7 @@ void reuses_selected_argument_copy_across_immediate_boundary(void)
     assert(first_count > 3 && machine.copy_count == 9 && machine.origin_count == 0);
     assert(machine.count < first_count + first_count && machine.next_anchor == first_anchors * 2);
     const MachineInstruction *entry = machine_instruction(&machine, machine.count - 1);
-    assert(entry->rule == MACHINE_COPY);
+    assert(entry->kind == MACHINE_COPY);
     assert(entry->selection.copy.first > 0 && entry->selection.copy.end == first_count);
     const MachineInstruction *first = machine_instruction(&machine, entry->selection.copy.first);
     assert(entry->anchor == first->anchor + first_anchors);
@@ -142,6 +143,78 @@ void reuses_selected_argument_copy_across_immediate_boundary(void)
 
     machine_release(&machine);
     abi::host_resize(code, 0);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
+void selects_symbolic_flag_branches_after_layout(void)
+{
+    const char *path = "targets/aarch64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    MachineFunction machine = {0};
+    Emitter emitter = {0};
+    source::Location compare_loc = {"branches.ir", 1, 1};
+    source::Location branch_loc = {"branches.ir", 2, 1};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned compare_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, compare_loc);
+    unsigned branch_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, branch_loc);
+    unsigned compare_origin = abi::ir_meta_source_construct(pool, "expression", 0, compare_loc);
+    unsigned branch_origin = abi::ir_meta_source_construct(pool, "branch", 0, branch_loc);
+    abi::ir_meta_attach_source(pool, compare_anchor, compare_origin, compare_loc);
+    abi::ir_meta_attach_source(pool, branch_anchor, branch_origin, branch_loc);
+
+    code->size = 1048576;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.machine = &machine;
+    machine.next_anchor = 10;
+    machine_source(&machine, pool, compare_anchor);
+    const types::Rule *compare = &target.rules.entries[target.optimization.compare_flags - 1];
+    emitter.emit_rule(compare, compare_loc, target.scratch[0], target.scratch[1], 0, 0);
+
+    machine_source(&machine, pool, branch_anchor);
+    unsigned negative = emit_flag_branch(&emitter, branch_loc);
+    unsigned positive = emit_flag_branch(&emitter, branch_loc);
+    unsigned local = emit_flag_branch(&emitter, branch_loc);
+    const MachineInstruction *entry = machine_instruction(&machine, negative - 1);
+    assert(entry->kind == MACHINE_FLAG_BRANCH && entry->anchor == 12 && negative == 2);
+    assert(machine.origin_count == 2);
+    assert(machine.origins[0].first == 11 && machine.origins[0].origin == compare_origin);
+    assert(machine.origins[1].first == 12 && machine.origins[1].origin == branch_origin);
+    types::size_t offsets[2] = {0, machine_instruction(&machine, positive - 1)->offset + 1048572};
+    MachineBranch branches[] = {
+        {&branch_loc, negative, 0, 1 + types::BRANCH_GE_S, 0, 0, 1, 1},
+        {&branch_loc, positive, 1, 1 + types::BRANCH_LT_S, 0, 0, 1, 1},
+        {&branch_loc, local, (unsigned)code->size + 16, 1 + types::BRANCH_GE_U, 0, 0, 0, 0}
+    };
+    assert(!emitter.select_machine_branches(branches, 3, offsets));
+    assert(entry->kind == MACHINE_FLAG_BRANCH);
+    offsets[0] = 4;
+    assert(emitter.select_machine_branches(branches, 3, offsets));
+
+    types::int64_t displacements[] = {-1048576, 1048572, 20};
+    unsigned conditions[] = {types::BRANCH_LT_S, types::BRANCH_GE_S, types::BRANCH_GE_U};
+    for (unsigned i = 0; i < 3; ++i) {
+        const MachineInstruction *selected = machine_instruction(&machine, branches[i].instruction - 1);
+        types::int64_t operands[types::MAX_OPERANDS];
+        machine_load_operands(selected, operands);
+        assert(selected->kind == MACHINE_RULE);
+        assert(selected->rule == target.optimization.compare_branch[conditions[i]] - 1);
+        assert(selected->anchor == 12 + i && operands[0] == displacements[i]);
+    }
+    assert(code->size == 1048592);
+    assert(machine.origins[0].origin == compare_origin && machine.origins[1].origin == branch_origin);
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }
