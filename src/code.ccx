@@ -41,14 +41,15 @@ typedef struct {
     MachineSelection selection;
     unsigned offset, anchor;
     types::uint16_t rule;
-    types::uint8_t negative;
+    types::uint8_t negative, kind;
 } MachineInstruction;
 
 typedef struct {
     unsigned first, source, origin;
 } MachineOriginRange;
 
-enum { MACHINE_PAGE_SIZE = 1024, MACHINE_COPY = types::MAX_TARGET_RULES };
+enum { MACHINE_PAGE_SIZE = 1024 };
+enum { MACHINE_RULE, MACHINE_COPY, MACHINE_FLAG_BRANCH };
 
 typedef struct {
     MachineCopyUse groups;
@@ -106,9 +107,11 @@ typedef struct {
 } BinaryFusion;
 
 typedef struct {
-    unsigned instruction, block, reg;
-    int register_input;
-} ConditionalJump;
+    const source::Location *loc;
+    /* Direct targets are block indices. Local targets are byte offsets. */
+    unsigned instruction, destination, predicate, reg;
+    int register_input, direct, invert;
+} MachineBranch;
 
 static int call_operation(const types::Operation *op)
 {
@@ -868,7 +871,7 @@ static MachineInstruction *machine_instruction(const MachineFunction *machine, u
     return &machine->pages[index / MACHINE_PAGE_SIZE][index % MACHINE_PAGE_SIZE];
 }
 
-static MachineInstruction *machine_add(MachineFunction *machine, unsigned rule, unsigned offset, unsigned groups)
+static MachineInstruction *machine_add(MachineFunction *machine, unsigned offset, unsigned groups)
 {
     unsigned page = machine->count / MACHINE_PAGE_SIZE;
     if (page == machine->page_count) {
@@ -880,7 +883,7 @@ static MachineInstruction *machine_add(MachineFunction *machine, unsigned rule, 
         ++machine->page_count;
     }
     MachineInstruction *instruction = machine_instruction(machine, machine->count++);
-    instruction->rule = (types::uint16_t)rule;
+    instruction->kind = MACHINE_RULE;
     instruction->offset = offset;
     instruction->anchor = machine->next_anchor + 1;
     machine->next_anchor += groups;
@@ -890,7 +893,8 @@ static MachineInstruction *machine_add(MachineFunction *machine, unsigned rule, 
 
 static void machine_append(MachineFunction *machine, unsigned rule, const types::int64_t *operands, unsigned offset)
 {
-    MachineInstruction *instruction = machine_add(machine, rule, offset, 1);
+    MachineInstruction *instruction = machine_add(machine, offset, 1);
+    instruction->rule = (types::uint16_t)rule;
     machine_store_operands(instruction, operands);
 }
 
@@ -906,7 +910,7 @@ static void machine_patch(MachineFunction *machine, const types::Target *target,
             end = middle;
     }
     MachineInstruction *instruction = first < machine->count ? machine_instruction(machine, first) : nullptr;
-    if (!instruction || instruction->offset != offset || instruction->rule == MACHINE_COPY ||
+    if (!instruction || instruction->offset != offset || instruction->kind != MACHINE_RULE ||
         &target->rules.entries[instruction->rule] != rule)
         abi::fail(loc, "machine branch patch does not match its lowering rule", rule->name);
     machine_store_operands(instruction, operands);
@@ -925,7 +929,9 @@ static void machine_encode(const MachineFunction *machine, const types::Target *
     for (unsigned i = 0; i < machine->count; ++i) {
         const MachineInstruction *instruction = machine_instruction(machine, i);
         unsigned char *out = bytes + instruction->offset;
-        if (instruction->rule == MACHINE_COPY) {
+        if (instruction->kind == MACHINE_RULE) {
+            machine_encode_rule(target, instruction, out);
+        } else if (instruction->kind == MACHINE_COPY) {
             const MachineCopyUse *copy = &instruction->selection.copy;
             unsigned base = machine_instruction(machine, copy->first)->offset;
             for (unsigned j = copy->first; j < copy->end; ++j) {
@@ -933,7 +939,7 @@ static void machine_encode(const MachineFunction *machine, const types::Target *
                 machine_encode_rule(target, entry, out + (entry->offset - base));
             }
         } else {
-            machine_encode_rule(target, instruction, out);
+            abi::fail((source::Location){0}, "unresolved machine instruction", nullptr);
         }
     }
 }
@@ -1643,7 +1649,8 @@ impl Emitter {
         if (copy && copy->bytes) {
             if (self->code->size > types::MAX_NATIVE_CODE - copy->bytes)
                 abi::fail(loc, "machine code exceeds size limit", nullptr);
-            MachineInstruction *entry = machine_add(machine, MACHINE_COPY, (unsigned)self->code->size, copy->anchors);
+            MachineInstruction *entry = machine_add(machine, (unsigned)self->code->size, copy->anchors);
+            entry->kind = MACHINE_COPY;
             entry->selection.copy = copy->groups;
             self->code->size += copy->bytes;
             return;
@@ -2014,6 +2021,18 @@ static void emit_check(Emitter *emitter, const types::IRCheck *check)
     }
 }
 
+static unsigned emit_flag_branch(Emitter *emitter, source::Location loc)
+{
+    /* The target parser requires every flag branch to occupy one 4-byte word. */
+    unsigned width = 4;
+    if (emitter->code->size > types::MAX_NATIVE_CODE - width)
+        abi::fail(loc, "machine code exceeds size limit", nullptr);
+    MachineInstruction *entry = machine_add(emitter->machine, (unsigned)emitter->code->size, 1);
+    entry->kind = MACHINE_FLAG_BRANCH;
+    emitter->code->size += width;
+    return emitter->machine->count;
+}
+
 impl Emitter {
     void compare_flags(const types::Operation *op)
     {
@@ -2110,11 +2129,11 @@ impl Emitter {
     }
 
     int conditional_edges(const types::Operation *op, const CompareBranch *branch,
-                           unsigned fallthrough, ConditionalJump *direct)
+                           unsigned fallthrough, MachineBranch *pending, int allow_direct)
     {
         const types::Target *t = self->target;
         const types::Function *f = self->function;
-        const types::Rule *skip_rule;
+        const types::Rule *skip_rule = nullptr;
         unsigned adjacent = 2, first = 0, reg = 0;
         int register_input = 0;
         unsigned condition = branch ? branch->false_condition : 0;
@@ -2124,12 +2143,7 @@ impl Emitter {
             else if (op->payload.edges[0].block == fallthrough + 1)
                 adjacent = 0;
         }
-        if (condition) {
-            first = adjacent == 0;
-            /* Opposite predicates are paired. Reversing the paths keeps the
-               short conditional jump aimed at the second edge's copies. */
-            skip_rule = &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ first] - 1];
-        } else {
+        if (!condition) {
             self->read_value(&op->args[0], t->scratch[0]);
             if (t->branch_flags)
                 self->emit("branch.test", op->loc, t->scratch[0], 0);
@@ -2139,35 +2153,53 @@ impl Emitter {
             }
             skip_rule = required(t, "branch.zero", op->loc);
         }
-        if (direct && adjacent < 2 && (condition || adjacent == 0) && !op->payload.edges[1 - adjacent].argc) {
-            const types::Rule *rule = condition ? &t->rules.entries[t->optimization.compare_branch[(condition - 1) ^ adjacent] - 1]
-                                                : skip_rule;
+        if (allow_direct && adjacent < 2 && (condition || adjacent == 0) && !op->payload.edges[1 - adjacent].argc) {
             unsigned target = op->payload.edges[1 - adjacent].block - 1;
-            self->emit_rule(rule, op->loc, reg, 0, 0, 0);
-            /* The one-based instruction ID survives growth of the machine plan. */
-            *direct = (ConditionalJump){self->machine->count, target, reg, register_input};
+            if (condition)
+                emit_flag_branch(self, op->loc);
+            else
+                self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
+            *pending = (MachineBranch){&op->loc, self->machine->count, target, condition, reg, register_input, 1,
+                                       adjacent != 0};
             self->edge(&op->payload.edges[adjacent], op->loc, fallthrough);
             return 1;
         }
-        types::size_t skip = self->code->size;
-        self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
-        self->edge(&op->payload.edges[first], op->loc, f->blocks);
-        self->patch_rule(skip_rule, op->loc, skip, self->code->size, reg, register_input);
+        if (condition) {
+            /* Skip the first edge's copies and forced jump before entering the second edge. */
+            first = adjacent == 0;
+            unsigned instruction = emit_flag_branch(self, op->loc);
+            self->edge(&op->payload.edges[first], op->loc, f->blocks);
+            *pending = (MachineBranch){&op->loc, instruction, (unsigned)self->code->size, condition, 0, 0, 0,
+                                       first != 0};
+        } else {
+            types::size_t skip = self->code->size;
+            self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
+            self->edge(&op->payload.edges[0], op->loc, f->blocks);
+            self->patch_rule(skip_rule, op->loc, skip, self->code->size, reg, register_input);
+        }
         self->edge(&op->payload.edges[1 - first], op->loc, fallthrough);
-        return 0;
+        return condition != 0;
     }
 
-    int resolve_conditional_jumps(const ConditionalJump *jumps, unsigned count, const types::size_t *offsets)
+    int select_machine_branches(const MachineBranch *branches, unsigned count, const types::size_t *offsets)
     {
         for (unsigned i = 0; i < count; ++i) {
-            const ConditionalJump *jump = &jumps[i];
-            MachineInstruction *instruction = machine_instruction(self->machine, jump->instruction - 1);
-            const types::Rule *rule = &self->target->rules.entries[instruction->rule];
+            const MachineBranch *branch = &branches[i];
+            MachineInstruction *instruction = machine_instruction(self->machine, branch->instruction - 1);
+            unsigned index = instruction->kind == MACHINE_FLAG_BRANCH
+                ? self->target->optimization.compare_branch[(branch->predicate - 1) ^ branch->invert] - 1
+                : instruction->rule;
+            const types::Rule *rule = &self->target->rules.entries[index];
+            types::size_t destination = branch->direct ? offsets[branch->destination] : branch->destination;
             types::int64_t operands[types::MAX_OPERANDS] = {0};
-            self->relative_operands(rule, instruction->offset, offsets[jump->block], jump->reg,
-                                    jump->register_input, operands);
-            if (!abi::target_fits(self->target, rule, operands))
-                return 0;
+            self->relative_operands(rule, instruction->offset, destination, branch->reg, branch->register_input, operands);
+            if (!abi::target_fits(self->target, rule, operands)) {
+                if (branch->direct)
+                    return 0;
+                abi::fail(*branch->loc, "operands outside target encoding range", rule->name);
+            }
+            instruction->rule = (types::uint16_t)index;
+            instruction->kind = MACHINE_RULE;
             machine_store_operands(instruction, operands);
         }
         return 1;
@@ -2321,7 +2353,7 @@ impl Emitter {
         self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
     }
 
-    int generate(const types::Module *m, ConditionalJump *jumps, CallLayouts *layouts)
+    int generate(const types::Module *m, MachineBranch *pending, int allow_direct, CallLayouts *layouts)
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
@@ -2483,7 +2515,7 @@ impl Emitter {
                     self->edge(&op->payload.edges[0], op->loc, fallthrough);
                     break;
                 case types::CBR:
-                    jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, jumps ? &jumps[jump_count] : nullptr);
+                    jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, &pending[jump_count], allow_direct);
                     break;
                 case types::ALLOC:
                     break;
@@ -2528,7 +2560,7 @@ impl Emitter {
                 }
             }
         }
-        int fits = self->resolve_conditional_jumps(jumps, jump_count, offsets);
+        int fits = self->select_machine_branches(pending, jump_count, offsets);
         if (fits) {
             a = first_fix;
             for (i = first_fix; i < self->code->fix_count; ++i) {
@@ -2857,7 +2889,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
 {
     Emitter e = {0};
     MachineFunction machine = {0};
-    ConditionalJump jumps[types::MAX_BLOCKS];
+    MachineBranch branches[types::MAX_BLOCKS];
     CallLayouts layouts = {0};
     unsigned i;
     int main_id = -1;
@@ -2881,14 +2913,14 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
         machine_reset(&machine);
         types::size_t offset = code->size;
         unsigned first_fix = code->fix_count;
-        if (!e.generate(m, m->optimization == types::OPT_BASIC ? jumps : nullptr, &layouts)) {
+        if (!e.generate(m, branches, m->optimization == types::OPT_BASIC, &layouts)) {
             /* An out-of-range direct edge needs a local conditional and an ordinary
                jump. Discard this function's tentative layout and fixups. */
             code->size = offset;
             code->fix_count = first_fix;
             machine_reset(&machine);
             e.reserve = e.frame = e.save_link = 0;
-            e.generate(m, nullptr, &layouts);
+            e.generate(m, branches, 0, &layouts);
         }
         machine_encode(&machine, target, code->bytes);
     }
