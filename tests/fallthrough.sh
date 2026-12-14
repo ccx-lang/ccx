@@ -19,6 +19,8 @@ cat > "$tmp/driver.c" <<'SOURCE'
 extern uint64_t adjacent_args(uint64_t *, uint64_t, uint64_t);
 extern uint64_t true_next(uint64_t *, uint64_t, uint64_t, int64_t);
 extern uint64_t false_next(uint64_t *, uint64_t, uint64_t, int);
+extern uint64_t terminal_order(uint64_t *, uint64_t, uint64_t, int);
+extern int terminal_call(int);
 extern uint64_t same_next(uint64_t *, uint64_t, uint64_t, uint64_t);
 extern uint64_t nonadjacent(uint64_t *, uint64_t, uint64_t, int);
 extern uint64_t reenter(uint64_t *);
@@ -56,6 +58,8 @@ int main(void)
     assert(true_next(out, a, b, 0) == b && out[0] == a);
     assert(false_next(out, a, b, 1) == a && out[0] == b);
     assert(false_next(out, a, b, 0) == b && out[0] == a);
+    assert(terminal_order(out, a, b, 1) == a && out[0] == b);
+    assert(terminal_order(out, a, b, 0) == b && out[0] == a);
     assert(same_next(out, a, b, UINT64_MAX) == b && out[0] == a);
     assert(same_next(out, a, b, 0) == a && out[0] == b);
     assert(nonadjacent(out, a, b, 1) == a && out[0] == b);
@@ -66,6 +70,8 @@ int main(void)
     }
     assert(far_conditional(out, 0, 73, 12) == -7 && out[0] == 0 && observations == 0);
     assert(far_conditional(out, 1, 73, 12) == 42 && out[0] == 12 && observations == 1);
+    assert(terminal_call(0) == -7 && observations == 1);
+    assert(terminal_call(1) == 42 && observations == 2);
 #ifdef CCX_RV64_BRANCH_LIMITS
     check_limit(rv_forward_limit, 0);
     check_limit(rv_forward_retry, 0);
@@ -217,18 +223,22 @@ check_linux() {
             fi
         fi
         if [ -n "$objdump" ]; then
-            "$objdump" -d --no-show-raw-insn --disassemble-symbols=adjacent_args,far_conditional \
+            "$objdump" -d --no-show-raw-insn --disassemble-symbols=adjacent_args,far_conditional,terminal_order,terminal_call \
                 "$tmp/$opt.o" > "$tmp/$opt.s"
             awk -v jump="$jump" -v opt="$opt" -v target="$target" '
                 /<adjacent_args>:/ { symbol = "adjacent"; found[symbol] = 1 }
                 /<far_conditional>:/ { symbol = "conditional"; found[symbol] = 1 }
+                /<terminal_order>:/ { symbol = "terminal"; found[symbol] = 1 }
+                /<terminal_call>:/ { symbol = "call"; found[symbol] = 1 }
                 symbol && $2 ~ ("^" jump "$") { ++jumps[symbol] }
                 END {
-                    if (!found["adjacent"] || !found["conditional"] ||
+                    if (!found["adjacent"] || !found["conditional"] || !found["terminal"] || !found["call"] ||
                         jumps["adjacent"] + 0 != (opt == "O0") ||
+                        jumps["terminal"] + 0 != (opt == "O0" ? 2 : 0) ||
+                        jumps["call"] + 0 != (opt == "O0" ? 2 : 1) ||
                         (opt == "O1" && jumps["conditional"])) {
-                        printf "%s -%s unexpected jump counts (adjacent %d, conditional %d)\n", \
-                            target, opt, jumps["adjacent"], jumps["conditional"] > "/dev/stderr"
+                        printf "%s -%s unexpected jump counts (adjacent %d, conditional %d, terminal %d, call %d)\n", \
+                            target, opt, jumps["adjacent"], jumps["conditional"], jumps["terminal"], jumps["call"] > "/dev/stderr"
                         exit 1
                     }
                 }
@@ -272,9 +282,12 @@ done
 
 count_jumps "$tmp/O0.s" adjacent_args 1
 count_jumps "$tmp/O0.s" same_next 2
+count_jumps "$tmp/O0.s" terminal_order 2
 count_jumps "$tmp/O1.s" adjacent_args 0
 count_jumps "$tmp/O1.s" true_next 1
 count_jumps "$tmp/O1.s" false_next 1
+count_jumps "$tmp/O1.s" terminal_order 0
+count_jumps "$tmp/O1.s" terminal_call 1
 count_jumps "$tmp/O1.s" same_next 1
 count_jumps "$tmp/O1.s" nonadjacent 2
 count_jumps "$tmp/O1.s" reenter 0
@@ -292,6 +305,7 @@ run_object "$tmp/stack.o" "$tmp/stack.s"
 count_jumps "$tmp/stack.s" adjacent_args 0
 count_jumps "$tmp/stack.s" true_next 2
 count_jumps "$tmp/stack.s" false_next 1
+count_jumps "$tmp/stack.s" terminal_order 0
 count_jumps "$tmp/stack.s" same_next 1
 
 # Restrict CBZ to a signed seven-bit byte displacement. The near block exceeds
@@ -301,3 +315,4 @@ sed '/^insn cbz /s/(u 5 0, s 21 2) { 0 5 0 0; 5 19 1 2; }/(u 5 0, s 7 2) { 0 5 0
 "$ccx" --target-file="$tmp/stack.target" --emit=obj -O1 "$fixture" -o "$tmp/short.o"
 run_object "$tmp/short.o" "$tmp/short.s"
 count_jumps "$tmp/short.s" far_conditional 2
+count_jumps "$tmp/short.s" terminal_order 1
