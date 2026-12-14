@@ -36,10 +36,18 @@ typedef struct {
     types::uint8_t logical;
 } MachineFusion;
 
+typedef struct {
+    /* Two words keep the machine entry aligned like the other selections. */
+    types::uint32_t low, high;
+    unsigned previous;
+    types::uint8_t reg;
+} MachineWideImmediate;
+
 typedef union {
     types::uint32_t operands[types::MAX_OPERANDS];
     MachineCopyUse copy;
     MachineFusion fusion;
+    MachineWideImmediate wide;
 } MachineSelection;
 
 /* A rule selects one machine instruction group. A repeated copy refers to
@@ -56,7 +64,10 @@ typedef struct {
 } MachineOriginRange;
 
 enum { MACHINE_PAGE_SIZE = 1024 };
-enum { MACHINE_RULE, MACHINE_COPY, MACHINE_FLAG_BRANCH, MACHINE_MADD_I32, MACHINE_MADD_I64, MACHINE_SHIFTED_LOGICAL };
+enum {
+    MACHINE_RULE, MACHINE_COPY, MACHINE_FLAG_BRANCH, MACHINE_MADD_I32, MACHINE_MADD_I64,
+    MACHINE_SHIFTED_LOGICAL, MACHINE_WIDE_IMMEDIATE, MACHINE_WIDE_PART
+};
 
 typedef struct {
     MachineCopyUse groups;
@@ -70,7 +81,7 @@ typedef struct {
     unsigned count, page_count, page_capacity;
     unsigned origin_count, origin_capacity, source, origin, next_anchor;
     unsigned copy_count, copy_capacity;
-    unsigned last_fusion;
+    unsigned last_fusion, last_wide;
 } MachineFunction;
 
 typedef struct Emitter {
@@ -834,6 +845,32 @@ static unsigned wide_move_count(types::uint64_t bits, int *invert)
     return moves ? moves : 1;
 }
 
+typedef struct {
+    types::uint16_t chunk;
+    types::uint8_t lane, operation;
+} WideMove;
+
+static unsigned wide_move_plan(types::uint64_t bits, WideMove moves[4])
+{
+    int invert;
+    wide_move_count(bits, &invert);
+    if (invert)
+        bits = ~bits;
+    unsigned lane = 0;
+    while (bits && !(bits & 65535)) {
+        bits >>= 16;
+        ++lane;
+    }
+    moves[0] = (WideMove){bits & 65535, lane, invert ? types::MOVE_WIDE_ONES : types::MOVE_WIDE_ZERO};
+    unsigned next = 1;
+    for (bits >>= 16, ++lane; bits; bits >>= 16, ++lane) {
+        unsigned chunk = (unsigned)(bits & 65535);
+        if (chunk)
+            moves[next++] = (WideMove){invert ? 65535 ^ chunk : chunk, lane, types::MOVE_WIDE_INSERT};
+    }
+    return next;
+}
+
 static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate);
 
 static const types::Rule *stack_adjustment_rule(const types::Target *t, unsigned index,
@@ -963,6 +1000,27 @@ static void machine_select_fusions(MachineFunction *machine, const types::Target
     machine->last_fusion = 0;
 }
 
+static void machine_select_wide_immediates(MachineFunction *machine, const types::Target *target)
+{
+    unsigned id = machine->last_wide;
+    while (id) {
+        unsigned first = id - 1;
+        MachineWideImmediate wide = machine_instruction(machine, first)->selection.wide;
+        types::uint64_t bits = ((types::uint64_t)wide.high << 32) | wide.low;
+        WideMove moves[4];
+        unsigned count = wide_move_plan(bits, moves);
+        for (unsigned i = 0; i < count; ++i) {
+            MachineInstruction *entry = machine_instruction(machine, first + i);
+            types::int64_t operands[types::MAX_OPERANDS] = {wide.reg, moves[i].chunk, moves[i].lane, 0};
+            entry->kind = MACHINE_RULE;
+            entry->rule = target->optimization.move_wide[moves[i].operation] - 1;
+            machine_store_operands(entry, operands);
+        }
+        id = wide.previous;
+    }
+    machine->last_wide = 0;
+}
+
 static void machine_patch(MachineFunction *machine, const types::Target *target, const types::Rule *rule,
                           const types::int64_t *operands, source::Location loc, types::size_t offset)
 {
@@ -1021,7 +1079,7 @@ static void machine_release(MachineFunction *machine)
 static void machine_reset(MachineFunction *machine)
 {
     machine->count = machine->origin_count = 0;
-    machine->last_fusion = 0;
+    machine->last_fusion = machine->last_wide = 0;
     if (machine->copy_count) {
         abi::memset(machine->copies, 0, machine->copy_capacity * sizeof *machine->copies);
         machine->copy_count = 0;
@@ -1116,24 +1174,30 @@ impl Emitter {
     void literal_wide(source::Location loc, unsigned reg, types::uint64_t bits)
     {
         const types::Target *t = self->target;
-        const types::uint16_t *rules = t->optimization.move_wide;
-        int invert;
-        wide_move_count(bits, &invert);
-        if (invert)
-            bits = ~bits;
-        unsigned lane = 0;
-        while (bits && !(bits & 65535)) {
-            bits >>= 16;
-            ++lane;
+        WideMove moves[4];
+        unsigned count = wide_move_plan(bits, moves);
+        MachineFunction *machine = self->machine;
+        unsigned first = machine->count;
+        /* Reserve and validate each word in emission order. Branch offsets,
+           source anchors and copy ranges survive selection unchanged. */
+        for (unsigned i = 0; i < count; ++i) {
+            const WideMove *move = &moves[i];
+            const types::Rule *rule = &t->rules.entries[t->optimization.move_wide[move->operation] - 1];
+            unsigned size = abi::target_bytes(t, rule);
+            types::int64_t operands[types::MAX_OPERANDS] = {reg, move->chunk, move->lane, 0};
+            if (self->code->size > types::MAX_NATIVE_CODE - size)
+                abi::fail(loc, "machine code exceeds size limit", nullptr);
+            if (!abi::target_fits(t, rule, operands))
+                abi::fail(loc, "operands outside target encoding range", rule->name);
+            MachineInstruction *entry = machine_add(machine, (unsigned)self->code->size, 1);
+            entry->kind = MACHINE_WIDE_PART;
+            self->code->size += size;
         }
-        unsigned seed = rules[invert ? types::MOVE_WIDE_ONES : types::MOVE_WIDE_ZERO] - 1;
-        self->emit_rule(&t->rules.entries[seed], loc, reg, bits & 65535, lane, 0);
-        const types::Rule *insert = &t->rules.entries[rules[types::MOVE_WIDE_INSERT] - 1];
-        for (bits >>= 16, ++lane; bits; bits >>= 16, ++lane) {
-            unsigned chunk = (unsigned)(bits & 65535);
-            if (chunk)
-                self->emit_rule(insert, loc, reg, invert ? 65535 ^ chunk : chunk, lane, 0);
-        }
+        MachineInstruction *entry = machine_instruction(machine, first);
+        entry->kind = MACHINE_WIDE_IMMEDIATE;
+        entry->selection.wide = (MachineWideImmediate){(types::uint32_t)bits, (types::uint32_t)(bits >> 32),
+                                                        machine->last_wide, (types::uint8_t)reg};
+        machine->last_wide = first + 1;
     }
 
     void literal_using(source::Location loc, unsigned reg, types::int64_t integer,
@@ -2989,6 +3053,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
             e.generate(m, branches, 0, &layouts);
         }
         machine_select_fusions(&machine, target);
+        machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);
     }
     machine_release(&machine);
