@@ -4,7 +4,7 @@ set -eu
 ccx=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-target=aarch64-macos-lp64
+target=${2:-aarch64-macos-lp64}
 fixture=tests/ir/compare_branches.ir
 
 cat > "$tmp/driver.c" <<'SOURCE'
@@ -52,36 +52,70 @@ int main(void)
     assert(used_in_successor(41, -1, 40) == 42 && observations == 3);
     assert(separated_by_call(b, a) == 42 && observations == 23);
     assert(separated_by_call(a, b) == -7 && observations == 63);
+    return 0;
 }
 SOURCE
 
-run_object() {
-    ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$1" -o "$tmp/run"
-    "$tmp/run"
-}
+if [ "$target" = aarch64-linux-lp64 ]; then
+    . tests/runner.sh
+    find_linux_runner aarch64 || exit 0
+    clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
+    if [ -z "$clang" ]; then
+        skip_check clang "no Clang for AArch64 ELF compare branch tests"
+        exit 0
+    fi
+    objdump=${CCX_LLVM_OBJDUMP:-$(dirname "$clang")/llvm-objdump}
+    if [ ! -x "$objdump" ]; then objdump=$(command -v llvm-objdump || true); fi
+    if [ -z "$objdump" ]; then
+        skip_check clang "no llvm-objdump for AArch64 ELF compare branch tests"
+        exit 0
+    fi
+    sed 's/^target .*/target aarch64-linux-lp64/' "$fixture" > "$tmp/branches.ir"
+    fixture=$tmp/branches.ir
+    sed 's/^#include <assert.h>$/#define assert(test) ((test) ? (void)0 : __builtin_trap())/' \
+        "$tmp/driver.c" > "$tmp/elf-driver.c"
+    "$clang" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-pic -fno-stack-protector \
+        -c "$tmp/elf-driver.c" -o "$tmp/driver.o"
+    cp "targets/$target.target.reloc" "$tmp/legacy.target.reloc"
+
+    run_program() { ${linux_runner:+"$linux_runner"} "$@"; }
+    run_object() {
+        "$ccx" --target="$target" --emit=exe "$tmp/driver.o" "$1" -o "$tmp/run"
+        run_program "$tmp/run"
+    }
+    disassemble() { "$objdump" -d --no-show-raw-insn "$1"; }
+else
+    run_program() { "$@"; }
+    run_object() {
+        ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$1" -o "$tmp/run"
+        run_program "$tmp/run"
+    }
+    disassemble() { otool -tvV "$1"; }
+    cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
+fi
 
 for opt in O0 O1; do
     "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/$opt.o"
     run_object "$tmp/$opt.o"
 done
 
-otool -tvV "$tmp/O1.o" > "$tmp/direct.s"
-sed -n '/^_unsigned_words:/,/^_used_on_edge:/p' "$tmp/direct.s" > "$tmp/fused.s"
+disassemble "$tmp/O1.o" > "$tmp/direct.s"
+sed -nE '/(_unsigned_words:|<unsigned_words>:)/,/(_used_on_edge:|<used_on_edge>:)/p' "$tmp/direct.s" > "$tmp/fused.s"
 for condition in hs ge lt lo ne eq; do
     grep -Eq "b\.$condition[[:space:]]" "$tmp/fused.s"
 done
+awk '$2 ~ /^b\./ && previous != "cmp" { exit 1 } { previous = $2 }' "$tmp/fused.s"
 if grep -Eq '(cset|cbz)[[:space:]]' "$tmp/fused.s"; then exit 1; fi
-sed -n '/^_used_on_edge:/,$p' "$tmp/direct.s" > "$tmp/shared.s"
+sed -nE '/(_used_on_edge:|<used_on_edge>:)/,$p' "$tmp/direct.s" > "$tmp/shared.s"
 test "$(grep -Ec 'cset[[:space:]]' "$tmp/shared.s")" -ge 3
-otool -tvV "$tmp/O0.o" | grep -Eq 'cset[[:space:]]'
+disassemble "$tmp/O0.o" | grep -Eq 'cset[[:space:]]'
 
-cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
 sed '/^opt\.compare\.branch /,/^}$/d' "targets/$target.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O0 "$fixture" -o "$tmp/legacy-O0.o"
 cmp "$tmp/O0.o" "$tmp/legacy-O0.o"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O1 "$fixture" -o "$tmp/legacy-O1.o"
 run_object "$tmp/legacy-O1.o"
-otool -tvV "$tmp/legacy-O1.o" | grep -Eq 'cset[[:space:]]'
+disassemble "$tmp/legacy-O1.o" | grep -Eq 'cset[[:space:]]'
 
 cat > "$tmp/main.ccx" <<'SOURCE'
 module tests.compare_branches;
@@ -106,9 +140,73 @@ cmp "$tmp/cold" "$tmp/warm"
     --cache-dir="$tmp/cache" --stats="$tmp/legacy.stats" -o "$tmp/legacy"
 grep -Fxq 'reused 0' "$tmp/legacy.stats"
 if cmp -s "$tmp/cold" "$tmp/legacy"; then exit 1; fi
-"$tmp/cold" argument
-"$tmp/legacy" argument
+run_program "$tmp/cold" argument
+run_program "$tmp/legacy" argument
 
 "$ccx" --target="$target" --emit=obj -O1 "$tmp/main.ccx" -o "$tmp/main.o"
 "$ccx" --target-file="$tmp/legacy.target" --emit=exe "$tmp/main.o" -o "$tmp/legacy-link"
-"$tmp/legacy-link" argument
+run_program "$tmp/legacy-link" argument
+
+if [ "$target" = aarch64-linux-lp64 ]; then
+    # Stack arguments and large literals put the far edge outside B.cond's range.
+    python3 - <<'PYTHON' > "$tmp/far.ir"
+parameters = ", ".join(f"%a{i}: i64" for i in range(32))
+arguments = ", ".join(["81985529216486895"] * 31 + ["1"])
+print(f"""ir 1
+target aarch64-linux-lp64
+global @far_calls bss 8, 8;
+
+func @far_branch(%value: i64) -> i32 {{
+entry:
+  %test = cmp lt.s i64 %value, 0
+  cbr i32 %test, near, far
+near:""")
+for _ in range(2200):
+    print(f"  call void @pad({arguments})")
+print(f"""  ret 42
+far:
+  ret -7
+}}
+
+func @pad({parameters}) -> void {{
+entry:
+  %address = addr @far_calls
+  %old = load i64 %address, align 8
+  %next = add.wrap.i64 %old, %a31
+  store i64 %address, %next, align 8
+  ret
+}}""")
+PYTHON
+    cat > "$tmp/far.c" <<'SOURCE'
+#include <stdint.h>
+extern int far_branch(int64_t value);
+extern uint64_t far_calls;
+int main(void)
+{
+    if (far_branch(1) != -7 || far_calls != 0)
+        return 1;
+    if (far_branch(-1) != 42 || far_calls != 2200)
+        return 2;
+    return 0;
+}
+SOURCE
+    "$ccx" --emit=obj -O1 "$tmp/far.ir" -o "$tmp/far.o"
+    "$objdump" -d --no-show-raw-insn --stop-address=128 "$tmp/far.o" > "$tmp/far.s"
+    python3 - "$tmp/far.s" <<'PYTHON'
+import re
+import sys
+from pathlib import Path
+
+assembly = Path(sys.argv[1]).read_text()
+pair = re.search(r"^\s*([0-9a-f]+):\s+b\.lt\s+0x([0-9a-f]+)[^\n]*\n"
+                 r"\s*([0-9a-f]+):\s+b\s+0x([0-9a-f]+)", assembly, re.M)
+assert pair, assembly
+conditional, near, jump, far = (int(value, 16) for value in pair.groups())
+assert jump == conditional + 4 and near == jump + 4, assembly
+assert far - conditional > 1048572, assembly
+PYTHON
+    "$clang" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-pic -fno-stack-protector \
+        -c "$tmp/far.c" -o "$tmp/far-driver.o"
+    "$ccx" --target="$target" --emit=exe "$tmp/far-driver.o" "$tmp/far.o" -o "$tmp/far"
+    run_program "$tmp/far"
+fi

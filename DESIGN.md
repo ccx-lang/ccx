@@ -182,7 +182,7 @@ AArch64 Linux 和 macOS ARM64 的目标包用 `abi.leaf.registers` 声明可分�
 
 AArch64 目标包在寄存器分配配置中用 `abi.direct.instructions` 列出支持直接使用已分配寄存器的指令。这些指令在写入结果前读取所有源，并保持所有未被结果覆盖的源寄存器。发射器对按顺序绑定独立操作数的单条算术、指针运算和标量访存使用该声明。常量、栈对象地址与溢出值仍按需装入临时寄存器。其他规则、逐字节访存及目标编码无法容纳所选寄存器的路径使用临时寄存器。结果规范化指令的寄存器约束和算术指令分别检查。回归覆盖源与结果寄存器重合、目标立即数边界、受限的寄存器字段、有符号的窄访存及带地址写回的未标记规则。[原生操作数回归](tests/leaf_registers.sh)
 
-在启用寄存器分配的 `-O1` 中，Darwin 的 `opt.compare.branch` 可以把块末尾仅供跳转使用的比较降为相邻的 `CMP` 和 `B.cond`。分析在活跃性遍历中统计用途，包括两条边的实参以及其他块中的读取。连续的单用途布尔零值判断按极性合并，比较结果省去通用寄存器或栈槽。规范化的 i32 比较与 i64 比较共用 `compare.flags`，该规则比较完整的 64 位操作数且只写 NZCV。分支规则根据各自的有符号或无符号谓词读取 NZCV。目标在加载时校验规则绑定和短跳范围，区块摘要进入优化缓存键，Mach-O 对象可与原目标包互链。[条件跳转回归](tests/compare_branches.sh) · [Arm A64 条件跳转](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Armv8-A%20Instruction%20Set%20Architecture.pdf#page=27)
+在启用寄存器分配的 `-O1` 中，AArch64 Linux 和 Darwin 的 `opt.compare.branch` 可以把块末尾仅供跳转使用的比较降为相邻的 `CMP` 和 `B.cond`。分析在活跃性遍历中统计用途，包括两条边的实参以及其他块中的读取。连续的单用途布尔零值判断按极性合并，比较结果省去通用寄存器或栈槽。规范化的 i32 比较与 i64 比较共用 `compare.flags`，该规则比较完整的 64 位操作数且只写 NZCV。分支规则根据各自的有符号或无符号谓词读取 NZCV。目标在加载时校验规则绑定和短跳范围。远边超出短跳范围时，反向的短条件跳转越过无条件跳转。区块摘要进入优化缓存键，ELF 与 Mach-O 对象可分别与对应的基础目标包互链。[条件跳转回归](tests/compare_branches.sh) · [Arm A64 条件跳转](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Armv8-A%20Instruction%20Set%20Architecture.pdf#page=27)
 
 Darwin 的 `opt.move.wide` 在 `-O1` 下补充宽立即数规则。已有的单指令常量规则优先。对其余 64 位位型，发射器统计全零和全一的 16 位半字，选择 `MOVZ` 或 `MOVN` 初始化整个 X 寄存器，再用 `MOVK` 替换其余与填充值不同的半字。三条规则均保留 NZCV。加载目标包时检查每条规则是四字节指令，接受完整的寄存器编号、16 位立即数和半字位置。优化区块进入 `-O1` 缓存键，生成的 Mach-O 对象可与缺少该区块的目标包互链。`-O0` 和缺少该区块的目标包使用逐字节规则。[宽立即数回归](tests/wide_immediates.sh)
 
@@ -289,7 +289,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 的 Darwin 和 AAPCS64 目标可声明寄存器分配。当前 `opt.*` 扩展由 Darwin 目标声明。区块的规则按各自的能力检查；宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配和 `opt.compare.branch`。其余 `opt.*` 扩展由 Darwin 目标声明。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 ### 平台库导入清单
 

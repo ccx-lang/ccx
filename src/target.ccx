@@ -390,11 +390,15 @@ static int aarch64_darwin_optimizations(const types::Target *t)
            !abi::strcmp(t->arch, "aarch64") && !abi::strcmp(t->abi, "darwin");
 }
 
+static int aarch64_elf_aapcs64(const types::Target *t)
+{
+    return t->format == types::OBJECT_ELF && t->machine == 183 &&
+           !abi::strcmp(t->arch, "aarch64") && !abi::strcmp(t->abi, "aapcs64");
+}
+
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
 {
-    if (!aarch64_darwin_optimizations(t) &&
-        (t->format != types::OBJECT_ELF || t->machine != 183 ||
-         abi::strcmp(t->arch, "aarch64") || abi::strcmp(t->abi, "aapcs64")))
+    if (!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
         abi::fail(p->loc, "register allocation requires AArch64 Darwin or AAPCS64", t->name);
     if (!abi::target_rule(t, "add.wrap.i64.imm"))
         abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
@@ -439,8 +443,10 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
     const char *optimization = p->token_start;
     if (abi::take(p, "opt.sum.i64"))
         parse_vector_sum(t, p);
+    const char *compare_start = p->token_start;
     if (abi::take(p, "opt.compare.branch"))
         parse_compare_branch(t, p);
+    const char *compare_end = p->token_start;
     if (abi::take(p, "opt.move.wide"))
         parse_move_wide(t, p);
     if (abi::take(p, "opt.multiply.add"))
@@ -455,8 +461,12 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
     if (abi::take(p, "opt.stack.adjust"))
         parse_stack_adjustment(t, p);
     if (p->token_start != optimization) {
-        if (!aarch64_darwin_optimizations(t))
-            abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
+        if (!aarch64_darwin_optimizations(t)) {
+            if (compare_start != optimization || compare_end != p->token_start)
+                abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
+            if (!aarch64_elf_aapcs64(t))
+                abi::fail(loc, "compare branches require AArch64 Darwin or AAPCS64", t->name);
+        }
         types::Digest digest;
         abi::digest_init(&digest);
         abi::digest_update(&digest, optimization, (types::size_t)(p->token_start - optimization));

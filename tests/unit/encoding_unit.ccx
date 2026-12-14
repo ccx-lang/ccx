@@ -300,12 +300,22 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
     unsigned i;
     for (i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
         char *base = abi::host_read(targets[i].base);
+        /* Parse the core separately to count the rules and bytes imported by Mach-O. */
+        const char allocation[] = "\nabi.leaf.registers ";
+        char *core_end = base;
+        while (*core_end && abi::strncmp(core_end, allocation, sizeof allocation - 1))
+            ++core_end;
+        if (*core_end)
+            ++core_end;
+        *core_end = 0;
         unsigned instructions, rules;
         unsigned char digest[types::DIGEST_SIZE];
         types::Digest state;
+        types::Parser parser;
         const types::Rule *rule;
         char relocations[64], *table, *imports;
-        load(target, targets[i].base);
+        abi::parser_init(&parser, targets[i].base, base);
+        abi::target_parse(target, &parser);
         instructions = target->instructions.count;
         rules = target->rules.count;
         abi::strcpy(relocations, targets[i].base);
@@ -345,13 +355,6 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             return "Mach-O link reads the libSystem install name and symbols";
         abi::host_resize(table, 0);
         abi::host_resize(imports, 0);
-        /* Imported machine rules end before the source target's allocation settings. */
-        const char allocation[] = "\nabi.leaf.registers ";
-        const char *core_end = base;
-        while (*core_end && abi::strncmp(core_end, allocation, sizeof allocation - 1))
-            ++core_end;
-        if (*core_end)
-            ++core_end;
         abi::digest_init(&state);
         abi::digest_update(&state, base, (types::size_t)(core_end - base));
         abi::digest_finish(&state, digest);
