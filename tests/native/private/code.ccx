@@ -148,6 +148,107 @@ void reuses_selected_argument_copy_across_immediate_boundary(void)
 }
 
 #test
+void selects_wide_immediates_across_machine_pages(void)
+{
+    const char *path = "targets/aarch64-macos-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+    source::Location loc = {"wide.ir", 3, 7};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    code->size = 0;
+    emitter.target = &target;
+    emitter.code = code;
+    emitter.machine = &machine;
+    emitter.literal_wide(loc, 2, 0);
+    unsigned discarded = machine.next_anchor;
+    assert(machine.last_wide == 1);
+    machine_reset(&machine);
+    assert(!machine.last_wide && !machine.count);
+
+    code->size = 0;
+    const types::Rule *ret = abi::target_rule(&target, "return");
+    while (machine.count < MACHINE_PAGE_SIZE - 1)
+        emitter.emit_rule(ret, loc, 0, 0, 0, 0);
+    unsigned first = machine.count, start = (unsigned)code->size;
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, loc);
+    unsigned origin = abi::ir_meta_source_construct(pool, "literal", 0, loc);
+    abi::ir_meta_attach_source(pool, anchor, origin, loc);
+    machine_source(&machine, pool, anchor);
+    emitter.literal_wide(loc, 9, 0xFFFF12340000FFFFULL);
+    machine_source(&machine, pool, 0);
+    emitter.literal_wide(loc, 11, 0x8000000000000000ULL);
+    assert(machine.last_wide == first + 3 && machine.count == first + 3);
+    assert(machine_instruction(&machine, first)->kind == MACHINE_WIDE_IMMEDIATE);
+    assert(machine_instruction(&machine, first + 1)->kind == MACHINE_WIDE_PART);
+    machine_select_wide_immediates(&machine, &target);
+    assert(!machine.last_wide && code->size == start + 12);
+    assert(machine.origin_count == 2);
+    assert(machine.origins[0].first == discarded + first + 1 && machine.origins[0].origin == origin);
+    assert(machine.origins[1].first == discarded + first + 3 && !machine.origins[1].origin);
+
+    const unsigned operation[3] = {types::MOVE_WIDE_ONES, types::MOVE_WIDE_INSERT, types::MOVE_WIDE_ZERO};
+    const unsigned reg[3] = {9, 9, 11}, chunk[3] = {65535, 0x1234, 32768}, lane[3] = {1, 2, 3};
+    for (unsigned i = 0; i < 3; ++i) {
+        const MachineInstruction *entry = machine_instruction(&machine, first + i);
+        types::int64_t operands[types::MAX_OPERANDS];
+        machine_load_operands(entry, operands);
+        assert(entry->kind == MACHINE_RULE && entry->rule + 1 == target.optimization.move_wide[operation[i]]);
+        assert(entry->anchor == discarded + first + i + 1 && entry->offset == start + 4 * i);
+        assert(operands[0] == reg[i] && operands[1] == chunk[i] && operands[2] == lane[i] && !operands[3]);
+    }
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
+void replays_argument_copy_with_wide_immediates(void)
+{
+    const char *path = "targets/aarch64-macos-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+    types::Value argument = {0};
+    types::Byval object = {16, 8};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    code->size = 0;
+    emitter.target = &target;
+    emitter.code = code;
+    emitter.machine = &machine;
+    emitter.constants.wide = 1;
+    emitter.copy_argument(&argument, object, 65536);
+    unsigned first_count = machine.count, first_size = (unsigned)code->size, wide = machine.last_wide;
+    assert(wide && machine_instruction(&machine, wide)->kind == MACHINE_WIDE_PART);
+    emitter.copy_argument(&argument, object, 65536);
+    const MachineInstruction *replay = machine_instruction(&machine, machine.count - 1);
+    assert(replay->kind == MACHINE_COPY && replay->selection.copy.end == first_count);
+    assert(machine.last_wide == wide && code->size == first_size * 2);
+    machine_select_wide_immediates(&machine, &target);
+    machine_encode(&machine, &target, code->bytes);
+    assert(abi::memcmp(code->bytes, code->bytes + first_size, first_size) == 0);
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
 void selects_symbolic_flag_branches_after_layout(void)
 {
     const char *path = "targets/aarch64-linux-lp64.target";
