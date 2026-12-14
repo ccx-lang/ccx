@@ -119,7 +119,7 @@ import re
 import sys
 
 # Four-byte RV64IM instructions make +4092 and -4096 the last encodable distances.
-# The two retries use a local conditional branch and a separate long-range jump.
+# The two relaxed branches use a local conditional branch and a separate long-range jump.
 expected = {
     "rv_forward_limit": (4092, None),
     "rv_forward_retry": (8, 4096),
@@ -197,6 +197,14 @@ check_linux() {
     if [ "$arch" = riscv64 ]; then
         rv64_branch_limits
         set -- "$tmp/limits.o"
+    elif [ "$arch" = x86_64 ]; then
+        # A custom short JZ forces one branch to grow. The call displacement
+        # must be a multiple of four, which requires the all-long layout.
+        sed -e '/^insn call /s/(s 32 0)/(s 32 2)/' \
+            -e 's/^insn jz .*$/insn jz 0x74 size 2 (s 8 0) { 8 8 0 0; }/' \
+            "targets/$target.target" > "$tmp/aligned-call.target"
+        "$ccx" --target-file="$tmp/aligned-call.target" --emit=bin -O1 tests/ir/branch_aligned_call.ir \
+            -o "$tmp/aligned-call.bin"
     fi
     for opt in O0 O1; do
         "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/$opt.o"
