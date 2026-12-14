@@ -115,12 +115,8 @@ expect_status 2 tests/native/bytes.build --list --jobs=65
 expect_text "integer outside permitted range"
 expect_status 2 tests/native/bytes.build --list --jobs=2 --jobs=2
 expect_text "unsupported or duplicate test option: --jobs=2"
-expect_status 2 tests/native/bytes.build --mutate -O1
-expect_text "-O1 requires ordinary test execution"
-expect_status 2 tests/native/bytes.build --coverage-map=unused.map -O1
-expect_text "-O1 requires ordinary test execution"
 expect_status 2 tests/native/bytes.build --list -O1
-expect_text "-O1 requires ordinary test execution"
+expect_text "-O1 requires test execution"
 expect_status 2 tests/native/bytes.build -O0 -O1
 expect_text "duplicate optimization option"
 if [ "$runnable" = 0 ]; then
@@ -278,6 +274,117 @@ expect_rows() {
         fi
     done
 }
+
+check_mutation_copies() {
+    [ -n "${CCX_LLVM_OBJDUMP:-}" ] || return 0
+    case "$target" in
+        targets/*-linux-*.target) ;;
+        *) return 0 ;;
+    esac
+    for function in accumulate accumulate_wide; do
+        symbol=ccx.module.tests.optimized_mutation.$function
+        "$CCX_LLVM_OBJDUMP" --disassemble-symbols="$symbol" --no-show-raw-insn "$1" > "$work/$function.asm"
+        hits=$(grep -c '<__ccx_test_hit>' "$work/$function.asm" || true)
+        [ "$hits" -eq "$2" ] || fail "$function has $hits static mutation probes, expected $2"
+    done
+}
+
+# Source mutation IDs and outcomes are independent of optimization and batching.
+# Use the fixed test timeout so a delayed trap under emulation is still observed.
+cat > "$work/optimized_mutation.ccx" <<'SOURCE'
+module tests.optimized_mutation;
+
+export int guarded(unsigned index)
+{
+    if (index < 4U) {
+        if (index < 8U)
+            return 42;
+        unreachable();
+    }
+    return 43;
+}
+
+static unsigned accumulate(unsigned value)
+{
+    for (unsigned i = 0; i < 3; ++i)
+        value = (value << 1) ^ i;
+    return value;
+}
+
+static unsigned long accumulate_wide(unsigned long value)
+{
+    for (unsigned long i = 0; i < 3; ++i)
+        value = (value << 1) ^ (i << 32);
+    return value;
+}
+
+static int control(int skip, int stop)
+{
+    int sum = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (i == skip)
+            continue;
+        if (i == stop)
+            break;
+        sum += i + 1;
+    }
+    return sum;
+}
+
+#test
+#mutate[guarded, condition]
+void retains_the_check_when_a_mutant_invalidates_the_guard(void)
+{
+    assert(guarded(2) == 42);
+    assert(guarded(10) == 43);
+}
+
+#test
+#mutate[accumulate, bitwise]
+#mutate[accumulate_wide, bitwise]
+void reaches_one_site_across_all_iterations(void)
+{
+    assert(accumulate(3) == 24);
+    assert(accumulate_wide(0x100000003UL) == 0x800000018UL);
+}
+
+#test
+#mutate[control, loop_jump]
+void reaches_break_and_continue(void)
+{
+    assert(control(1, 3) == 4);
+    assert(control(3, 2) == 3);
+}
+SOURCE
+cat > "$work/optimized_mutation.build" <<MANIFEST
+module tests.optimized_mutation $work/optimized_mutation.ccx
+test tests.optimized_mutation
+MANIFEST
+expect_run 0 "$work/optimized_mutation.build" --mutate --timeout-multiplier=0 -O0
+expect_rows '^KILLED [0-9]+ .+::guarded if -> always true by .+ [(]signal [0-9]+[)]$' \
+    '^KILLED [0-9]+ .+::accumulate xor[.]i32 -> or[.]i32 ' \
+    '^KILLED [0-9]+ .+::accumulate_wide xor[.]i64 -> or[.]i64 ' \
+    '^KILLED [0-9]+ .+::control continue -> break ' \
+    '^KILLED [0-9]+ .+::control break -> fall through '
+unoptimized_rows=$(mutation_rows "$result")
+unoptimized_score=$(printf '%s\n' "$result" | sed -n '/^Mutation score: /p')
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+cp "$report/suite" "$work/unoptimized-mutation-suite"
+check_mutation_copies "$report/suite" 1
+
+expect_run 0 "$work/optimized_mutation.build" --mutate --timeout-multiplier=0 -O1
+report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
+comparison=0
+cmp -s "$work/unoptimized-mutation-suite" "$report/suite" || comparison=$?
+[ "$comparison" -eq 1 ] || fail "-O1 must optimize the mutation batch"
+check_mutation_copies "$report/suite" 3
+[ "$(mutation_rows "$result")" = "$unoptimized_rows" ] || fail "-O1 changed source mutation outcomes"
+expect_text "$unoptimized_score"
+
+expect_run 0 "$work/optimized_mutation.build" --mutate --timeout-multiplier=0 -O1 --mutation-batch-size=2
+expect_text "Mutation binaries: 5"
+[ "$(mutation_rows "$result")" = "$unoptimized_rows" ] || fail "optimized batching changed mutation outcomes"
+expect_text "$unoptimized_score"
 
 # The full scope also runs the mutation-score suites; the baseline scope keeps the mutation smoke
 # tests above and the test-runner checks below.

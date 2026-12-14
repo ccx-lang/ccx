@@ -328,7 +328,7 @@ export unsigned anchor(types::MetaPool *pool, types::MetaEntity entity, source::
         abi::fail(loc, "invalid IR anchor entity", nullptr);
     reserve(&pool->anchors, 1, sizeof(types::MetaAnchor), loc);
     types::MetaAnchor *anchors = pool->anchors.data;
-    anchors[pool->anchors.count++] = (types::MetaAnchor){entity, 0, 0, 0, 0};
+    anchors[pool->anchors.count++] = (types::MetaAnchor){entity, 0, 0, 0, 0, 0};
     invalidate_index(pool);
     if (entity >= types::META_BLOCK)
         ++pool->local_anchors;
@@ -349,7 +349,8 @@ export void retire_anchor(types::MetaPool *pool, unsigned id)
 {
     if (entity(pool, id) != types::META_NO_ENTITY) {
         types::MetaAnchor *anchors = pool->anchors.data;
-        anchors[id - 1] = (types::MetaAnchor){types::META_NO_ENTITY, 0, 0, anchors[id - 1].clone_of, 0};
+        types::MetaAnchor *old = &anchors[id - 1];
+        *old = (types::MetaAnchor){types::META_NO_ENTITY, 0, 0, old->clone_of, 0, old->forwarded};
         pool->pending_retirement = 1;
         invalidate_index(pool);
     }
@@ -393,6 +394,7 @@ export void release(types::MetaPool *pool)
     abi::host_resize(pool->pass_uses.data, 0);
     abi::host_resize(pool->pass_used_ids.data, 0);
     abi::host_resize(pool->pass_merged_ids.data, 0);
+    abi::host_resize(pool->pass_forwarded_ids.data, 0);
     abi::host_resize(pool->node_slots, 0);
     release_index(pool->index);
     abi::host_resize(pool->index, 0);
@@ -506,6 +508,9 @@ static const types::MetaAttachmentKind attachment_kinds[] = {
     {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, 1},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
     {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
+    {"src.jump.0", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
+    {"src.jump.1", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
+    {"src.jump.before", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
 };
 
 static const types::MetaAttachmentKind *attachment_kind(const types::MetaPool *pool, unsigned name)
@@ -539,8 +544,10 @@ export void check_schema(const types::MetaPool *pool, unsigned name, unsigned id
         if (kind->fields == operation_fields && kind->tags[index] == types::META_ANCHOR) {
             if (value.tag == types::META_NONE)
                 continue;
-            types::MetaEntity expected = index == 5 ? types::META_OPERATION : types::META_BLOCK;
-            if (value.tag == types::META_ANCHOR && entity(pool, (unsigned)value.a) != expected)
+            types::MetaEntity referenced = entity(pool, (unsigned)value.a);
+            /* A former block entry can be inside the block that absorbed it. */
+            if (value.tag == types::META_ANCHOR && referenced != types::META_OPERATION &&
+                (index == 5 || referenced != types::META_BLOCK))
                 abi::fail(loc, "IR source reference has the wrong entity kind", pass);
         }
         if (kind->tags[index] != value.tag)
@@ -1152,6 +1159,23 @@ static unsigned find_attachment(const types::MetaPool *pool, unsigned id, unsign
     return 0;
 }
 
+static int source_jump_node(const types::MetaPool *pool, unsigned id)
+{
+    const types::MetaNode *entry = view_node(pool, id);
+    if (!entry || !name_matches(pool, entry->kind, "src.operation"))
+        return 0;
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, entry->fields, &count);
+    for (unsigned i = 0; i < count; ++i) {
+        if (name_matches(pool, fields[i].name, "kind")) {
+            unsigned name = (unsigned)fields[i].value.a;
+            return fields[i].value.tag == types::META_STRING &&
+                   (name_matches(pool, name, "break") || name_matches(pool, name, "continue"));
+        }
+    }
+    return 0;
+}
+
 static const char *attachment_error(const types::MetaPool *pool, unsigned id, unsigned kind,
                                     const types::MetaValue *value)
 {
@@ -1170,6 +1194,13 @@ static const char *attachment_error(const types::MetaPool *pool, unsigned id, un
     if (registered && registered->category == types::META_LOOP &&
         !name_matches(pool, view_node(pool, (unsigned)value->a)->kind, "loop"))
         return "IR loop attachment requires a loop node";
+    if (registered && registered->category == types::META_EDGE_SOURCE) {
+        unsigned count;
+        const types::MetaValue *nodes = view_list(pool, (unsigned)value->a, &count);
+        for (unsigned i = 0; i < count; ++i)
+            if (nodes[i].tag != types::META_NODE || !source_jump_node(pool, (unsigned)nodes[i].a))
+                return "IR edge source attachment requires break or continue nodes";
+    }
     return nullptr;
 }
 
@@ -1471,7 +1502,177 @@ extern "C" void ir_meta_clear_fact(types::MetaPool *pool, unsigned id, const cha
 
 static int persistent_attachment(const types::MetaAttachmentKind *kind)
 {
-    return kind && (kind->category == types::META_ORIGIN || kind->category == types::META_LOOP);
+    return kind && (kind->category == types::META_ORIGIN || kind->category == types::META_LOOP ||
+                    kind->category == types::META_EDGE_SOURCE);
+}
+
+enum { JUMP_BEFORE = 2 };
+
+static const char *jump_kind(unsigned position)
+{
+    static const char *const names[] = {"src.jump.0", "src.jump.1", "src.jump.before"};
+    return names[position];
+}
+
+static unsigned jump_list(const types::MetaPool *pool, unsigned owner, unsigned edge)
+{
+    if (entity(pool, owner) != types::META_OPERATION)
+        return 0;
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
+    const char *kind = jump_kind(edge);
+    for (unsigned at = anchors[owner - 1].first; at; at = rows[at - 1].next)
+        if (name_matches(pool, rows[at - 1].kind, kind))
+            return (unsigned)rows[at - 1].value.a;
+    return 0;
+}
+
+static void append_jump(types::MetaBuffer *jumps, types::MetaValue jump, source::Location loc)
+{
+    const types::MetaValue *values = jumps->data;
+    for (unsigned i = 0; i < jumps->count; ++i)
+        if (values[i].a == jump.a)
+            return;
+    reserve(jumps, 1, sizeof(types::MetaValue), loc);
+    ((types::MetaValue *)jumps->data)[jumps->count++] = jump;
+}
+
+static void copy_jump_list(const types::MetaPool *pool, types::MetaBuffer *jumps, unsigned id, source::Location loc)
+{
+    if (!id)
+        return;
+    unsigned count;
+    const types::MetaValue *values = view_list(pool, id, &count);
+    for (unsigned i = 0; i < count; ++i)
+        append_jump(jumps, values[i], loc);
+}
+
+static void store_jump_list(types::MetaPool *pool, unsigned owner, unsigned edge, unsigned list_id, source::Location loc)
+{
+    const char *kind = jump_kind(edge);
+    if (!list_id)
+        clear_attachment(pool, owner, kind);
+    else
+        set(pool, owner, bytes(pool, kind, (unsigned)abi::strlen(kind), loc),
+            (types::MetaValue){types::META_LIST, 0, list_id, 0}, loc);
+}
+
+static void carry_jump(types::MetaPool *pool, types::Operation *destination, unsigned position,
+                       const types::Operation *jump, unsigned edge)
+{
+    unsigned id = origin(pool, jump->anchor);
+    int own_jump = id && source_jump_node(pool, id);
+    unsigned inherited = edge < JUMP_BEFORE ? jump_list(pool, jump->anchor, edge) : 0;
+    unsigned earlier = jump_list(pool, jump->anchor, JUMP_BEFORE);
+    if (!own_jump && !inherited && !earlier)
+        return;
+    if (!destination->anchor)
+        destination->anchor = anchor(pool, types::META_OPERATION, destination->loc);
+    types::MetaBuffer jumps = {0};
+    unsigned existing = jump_list(pool, destination->anchor, position);
+    if (position != JUMP_BEFORE)
+        copy_jump_list(pool, &jumps, existing, destination->loc);
+    copy_jump_list(pool, &jumps, earlier, destination->loc);
+    if (own_jump)
+        append_jump(&jumps, (types::MetaValue){types::META_NODE, 0, id, 0}, destination->loc);
+    copy_jump_list(pool, &jumps, inherited, destination->loc);
+    if (position == JUMP_BEFORE)
+        copy_jump_list(pool, &jumps, existing, destination->loc);
+    store_jump_list(pool, destination->anchor, position, list(pool, jumps.data, jumps.count, destination->loc), destination->loc);
+    abi::host_resize(jumps.data, 0);
+}
+
+extern "C" void ir_meta_thread_jump(types::MetaPool *pool, types::Operation *branch, unsigned edge,
+                                    const types::Operation *jump)
+{
+    carry_jump(pool, branch, edge, jump, 0);
+}
+
+extern "C" void ir_meta_split_edge(types::MetaPool *pool, const types::Operation *branch)
+{
+    unsigned list_id = jump_list(pool, branch->anchor, 0);
+    if (list_id)
+        store_jump_list(pool, branch->anchor, 1, list_id, branch->loc);
+}
+
+extern "C" void ir_meta_fold_edges(types::MetaPool *pool, const types::Operation *branch, unsigned paths)
+{
+    unsigned second = jump_list(pool, branch->anchor, 1);
+    if (paths == 2) {
+        store_jump_list(pool, branch->anchor, 0, second, branch->loc);
+    } else if (paths == 3 && second) {
+        types::MetaBuffer jumps = {0};
+        copy_jump_list(pool, &jumps, jump_list(pool, branch->anchor, 0), branch->loc);
+        copy_jump_list(pool, &jumps, second, branch->loc);
+        store_jump_list(pool, branch->anchor, 0, list(pool, jumps.data, jumps.count, branch->loc), branch->loc);
+        abi::host_resize(jumps.data, 0);
+    }
+    if (second)
+        store_jump_list(pool, branch->anchor, 1, 0, branch->loc);
+}
+
+/* Use a replacement only if the old block is retired in this step. */
+static void record_source_replacement(types::MetaPool *pool, unsigned from, unsigned to)
+{
+    types::MetaAnchor *anchors = pool->anchors.data;
+    types::MetaAnchor *old = &anchors[from - 1];
+    if (!old->forwarded) {
+        old->forwarded = to;
+        append_pass_id(&pool->pass_forwarded_ids, from);
+    } else if (old->forwarded != to) {
+        old->forwarded = 4294967295U;
+    }
+}
+
+extern "C" void ir_meta_forward_block(types::MetaPool *pool, const types::Block *from, types::Block *to)
+{
+    /* An anchor alone cannot describe the arguments that the old edge supplied. */
+    if (from == to || to->argc || entity(pool, from->anchor) != types::META_BLOCK)
+        return;
+    if (!to->anchor)
+        to->anchor = anchor(pool, types::META_BLOCK, to->loc);
+    record_source_replacement(pool, from->anchor, to->anchor);
+}
+
+extern "C" void ir_meta_absorb_jump(types::MetaPool *pool, const types::Block *entry,
+                                    types::Operation *first, const types::Operation *jump)
+{
+    carry_jump(pool, first, JUMP_BEFORE, jump, 0);
+    if (jump_list(pool, jump->anchor, JUMP_BEFORE))
+        record_source_replacement(pool, jump->anchor, first->anchor);
+    if (entity(pool, entry->anchor) != types::META_BLOCK)
+        return;
+    if (!first->anchor)
+        first->anchor = anchor(pool, types::META_OPERATION, first->loc);
+    record_source_replacement(pool, entry->anchor, first->anchor);
+}
+
+extern "C" void ir_meta_place_jump(types::MetaPool *pool, types::Operation *next,
+                                   const types::Operation *operation, unsigned position)
+{
+    carry_jump(pool, next, JUMP_BEFORE, operation, position);
+    if (position == types::META_JUMP_RETURN || entity(pool, operation->anchor) != types::META_OPERATION)
+        return;
+    if (!next->anchor)
+        next->anchor = anchor(pool, types::META_OPERATION, next->loc);
+    record_source_replacement(pool, operation->anchor, next->anchor);
+}
+
+extern "C" void ir_meta_ambiguous_position(types::MetaPool *pool, unsigned id)
+{
+    if (entity(pool, id) == types::META_OPERATION)
+        record_source_replacement(pool, id, 4294967295U);
+}
+
+extern "C" void ir_meta_move_operation_position(types::MetaPool *pool, types::Operation *branch)
+{
+    if (!branch->anchor)
+        return;
+    branch->anchor = abi::ir_meta_clone(pool, branch->anchor, 0, branch->loc);
+    store_jump_list(pool, branch->anchor, 0, 0, branch->loc);
+    store_jump_list(pool, branch->anchor, JUMP_BEFORE, 0, branch->loc);
+    if (source_jump_node(pool, origin(pool, branch->anchor)))
+        clear_attachment(pool, branch->anchor, "origin");
 }
 
 static void filter_attachments(types::MetaPool *pool, unsigned id, int moved)
@@ -1751,6 +1952,9 @@ static void bind_locals(const types::MetaPool *pool, types::MetaTextBinding *sym
             validate_range_type(pool, op->anchor, *name ? f->def[op->result].type : types::VOID, op->loc, pass);
             if (op->kind != types::CBR && ir_meta_fact(pool, op->anchor, "fact.guard"))
                 abi::fail(op->loc, "IR guard fact requires a conditional branch", f->name);
+            if ((op->kind != types::BR && op->kind != types::CBR && jump_list(pool, op->anchor, 0)) ||
+                (op->kind != types::CBR && jump_list(pool, op->anchor, 1)))
+                abi::fail(op->loc, "IR edge source requires an existing branch edge", f->name);
         }
     }
     for (unsigned i = 0; i < f->definitions; ++i) {
@@ -2050,8 +2254,22 @@ static void mark_experimental_node(types::MetaPool *pool, types::MetaNode *nodes
     }
 }
 
-/* Deleted source references become absent. Live references still name the
-   same entity even if the optimizer moves it or rewrites its contents. */
+static unsigned forwarded_source_ref(const types::MetaPool *pool, unsigned id)
+{
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    unsigned remaining = pool->pass_forwarded_ids.count;
+    while (id && id <= pool->anchors.count) {
+        if (anchors[id - 1].entity != types::META_NO_ENTITY)
+            return id;
+        if (!remaining--)
+            break;
+        id = anchors[id - 1].forwarded;
+    }
+    return 0;
+}
+
+/* A forwarded block has a successor. A deleted reference with no successor
+   becomes absent. Live references still name the same entity. */
 static void clear_retired_source_references(types::MetaPool *pool, types::MetaNode *node)
 {
     unsigned count;
@@ -2064,7 +2282,8 @@ static void clear_retired_source_references(types::MetaPool *pool, types::MetaNo
         updated[i] = fields[i];
         if (updated[i].value.tag == types::META_ANCHOR &&
             entity(pool, (unsigned)updated[i].value.a) == types::META_NO_ENTITY) {
-            updated[i].value = (types::MetaValue){0};
+            unsigned survivor = forwarded_source_ref(pool, (unsigned)updated[i].value.a);
+            updated[i].value = survivor ? (types::MetaValue){types::META_ANCHOR, 0, survivor, 0} : (types::MetaValue){0};
             changed = 1;
         }
     }
@@ -2140,6 +2359,15 @@ static void clear_merge_flags(types::MetaPool *pool)
     pool->pass_merged_ids.count = 0;
 }
 
+static void clear_forwarded_blocks(types::MetaPool *pool)
+{
+    const unsigned *forwarded = pool->pass_forwarded_ids.data;
+    types::MetaAnchor *anchors = pool->anchors.data;
+    for (unsigned i = 0; i < pool->pass_forwarded_ids.count; ++i)
+        anchors[forwarded[i] - 1].forwarded = 0;
+    pool->pass_forwarded_ids.count = 0;
+}
+
 /* Untracked deletion or copying has no unambiguous successor. A rewrite can
    keep its anchor while invalidating experimental nodes that depend on it. */
 static void finish_local_rewrite(types::Module *m, types::Function *scope)
@@ -2172,6 +2400,7 @@ static void finish_local_rewrite(types::Module *m, types::Function *scope)
         discard_stale_attachments(pool, uses);
     }
     clear_merge_flags(pool);
+    clear_forwarded_blocks(pool);
     pool->pending_retirement = 0;
     for (unsigned i = 0; i < pool->pass_ids.count; ++i)
         uses[shapes[i] - 1] = 0;
@@ -2628,7 +2857,8 @@ static int attachment_visible(const types::MetaPool *pool, const types::MetaAtta
         return 1;
     const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
     return kind && (kind->category == types::META_LOOP ||
-                    (kind->category == types::META_ORIGIN && level == types::META_PRINT_ORIGIN));
+                    ((kind->category == types::META_ORIGIN || kind->category == types::META_EDGE_SOURCE) &&
+                     level == types::META_PRINT_ORIGIN));
 }
 
 static unsigned char *visible_nodes(const types::MetaPool *pool, types::MetaPrint level)

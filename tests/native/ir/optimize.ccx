@@ -8,6 +8,8 @@ module tests.optimize;
  */
 
 import ccx.abi as abi;
+import ccx.ir_attributes as attributes;
+import ccx.location as source;
 import ccx.types as types;
 import ccx.optimize as optimizer;
 #config[target.os == "linux"]
@@ -49,6 +51,19 @@ static types::Function *function(const char *name)
     int index = abi::ir_function(&module, name);
     assert(index >= 0);
     return module.functions[index];
+}
+
+static types::MetaValue source_field(unsigned node, const char *name, source::Location loc)
+{
+    unsigned key = attributes::bytes(module.attributes, name, (unsigned)abi::strlen(name), loc);
+    const types::MetaNode *origin = attributes::view_node(module.attributes, node);
+    unsigned size;
+    const types::MetaField *fields = attributes::view_record(module.attributes, origin->fields, &size);
+    for (unsigned i = 0; i < size; ++i)
+        if (fields[i].name == key)
+            return fields[i].value;
+    assert(0);
+    return (types::MetaValue){0};
 }
 
 /* Every definition records the block and position of its operation after compaction. */
@@ -555,6 +570,50 @@ void inlines_owned_calls_in_operand_and_effect_order(void)
 }
 
 #test
+#mutate[module optimizer, arithmetic, comparison, unary]
+void inlining_keeps_the_original_entry_before_the_first_retained_effect(void)
+{
+    types::ModuleOwnership owners = {0};
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "!1 = distinct src.operation {kind: \"break\", loc: \"fixture.ccx\":1:1, unsigned: false, target: op(@caller^entry:1), fallthrough: none, condition: none}\n"
+          "!2 = distinct src.operation {kind: \"continue\", loc: \"fixture.ccx\":2:1, unsigned: false, target: op(@caller^entry:2), fallthrough: none, condition: none}\n"
+          "!3 = distinct src.operation {kind: \"continue\", loc: \"fixture.ccx\":3:1, unsigned: false, target: none, fallthrough: none, condition: none}\n"
+          "local func @write(%p: ptr) -> void {\nentry:\n  store volatile i32 %p, 22, align 4\n  ret !src.jump.before([!3])\n}\n"
+          "local func @empty() -> void {\nentry:\n  ret\n}\n"
+          "func @caller(%p: ptr) -> void {\nentry:\n"
+          "  store volatile i32 %p, 11, align 4\n"
+          "  call void @write(%p) !src.jump.before([!1])\n"
+          "  call void @empty() !src.jump.before([!2])\n"
+          "  store volatile i32 %p, 33, align 4\n  ret\n}\n");
+    for (unsigned i = 0; i < module.count; ++i)
+        owners.functions[i] = 1;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    const types::Function *f = function("caller");
+    assert(f->operations == 4 && !count(f, types::CALL));
+    unsigned before = attributes::bytes(module.attributes, "src.jump.before", 15, f->loc);
+    assert(!attributes::get(module.attributes, f->op[0].anchor, before));
+    const types::Function *callee = function("write");
+    const types::MetaValue *ret = attributes::get(module.attributes, callee->op[1].anchor, before);
+    assert(ret);
+    unsigned returned_count;
+    const types::MetaValue *returned = attributes::view_list(module.attributes, (unsigned)ret->a, &returned_count);
+    assert(returned_count == 1);
+    for (unsigned i = 1; i < 3; ++i) {
+        const types::MetaValue *attachment = attributes::get(module.attributes, f->op[i].anchor, before);
+        assert(attachment && f->op[i].kind == types::STORE);
+        literal(&f->op[i].args[1], (i + 1) * 11);
+        unsigned count;
+        const types::MetaValue *jumps = attributes::view_list(module.attributes, (unsigned)attachment->a, &count);
+        assert(count == i);
+        if (i == 2)
+            assert(jumps[0].a == returned[0].a);
+        types::MetaValue target = source_field((unsigned)jumps[count - 1].a, "target", f->loc);
+        assert(target.tag == types::META_ANCHOR && target.a == f->op[i].anchor);
+    }
+}
+
+#test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void preserves_check_positions_across_module_inlining(void)
 {
@@ -768,6 +827,60 @@ void preserves_unrolled_effect_order_and_final_header_values(void)
     const types::Function *zero = function("zero");
     assert(!count(zero, types::CBR) && count(zero, types::CALL) == 1);
     literal(&defining(zero, "head_trace")->args[0], 9);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison]
+void carries_a_source_jump_and_its_targets_across_forwarders(void)
+{
+    optimize(abi::host_read("tests/ir/jump_forward_origins.ir"));
+    const types::Function *f = function("run");
+    assert(abi::ir_block(f, "jump") < 0 && abi::ir_block(f, "next_stub") < 0 && abi::ir_block(f, "target_stub") < 0);
+    const types::Operation *branch = &f->op[f->block[0].end - 1];
+    assert(branch->kind == types::CBR);
+    assert(!abi::strcmp(branch->payload.edges[0].label, "done") && !abi::strcmp(branch->payload.edges[1].label, "fall"));
+    unsigned edge0 = attributes::bytes(module.attributes, "src.jump.0", 10, branch->loc);
+    const types::MetaValue *attachment = attributes::get(module.attributes, branch->anchor, edge0);
+    assert(attachment && attachment->tag == types::META_LIST);
+    unsigned size;
+    const types::MetaValue *jumps = attributes::view_list(module.attributes, (unsigned)attachment->a, &size);
+    assert(size == 1 && jumps[0].tag == types::META_NODE);
+    types::MetaValue target = source_field((unsigned)jumps[0].a, "target", branch->loc);
+    types::MetaValue fallthrough = source_field((unsigned)jumps[0].a, "fallthrough", branch->loc);
+    assert(target.tag == types::META_ANCHOR && target.a == f->block[abi::ir_block(f, "target")].anchor);
+    assert(fallthrough.tag == types::META_ANCHOR && fallthrough.a == f->block[abi::ir_block(f, "fall")].anchor);
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, unary]
+void unrolling_preserves_jump_order_at_each_copy(void)
+{
+    optimize(abi::host_read("tests/ir/unroll_jump_origins.ir"));
+    const types::Function *f = function("fixed");
+    unsigned before = attributes::bytes(module.attributes, "src.jump.before", 15, f->loc);
+    unsigned calls = 0, first_copy = 0, loop_copy = 0;
+    for (unsigned i = 0; i < f->operations; ++i) {
+        if (f->op[i].kind != types::CALL)
+            continue;
+        literal(&f->op[i].args[0], ++calls);
+        const types::MetaValue *attachment = attributes::get(module.attributes, f->op[i].anchor, before);
+        if (!(calls % 2)) {
+            assert(!attachment);
+            continue;
+        }
+        assert(attachment);
+        unsigned size;
+        const types::MetaValue *jumps = attributes::view_list(module.attributes, (unsigned)attachment->a, &size);
+        assert(size == 1 && jumps[0].tag == types::META_NODE);
+        assert(source_field((unsigned)jumps[0].a, "target", f->loc).tag == types::META_NONE);
+        if (calls == 1)
+            first_copy = (unsigned)jumps[0].a;
+        else if (calls == 3)
+            loop_copy = (unsigned)jumps[0].a;
+        else
+            assert(jumps[0].a == loop_copy);
+    }
+    assert(calls == 7 && first_copy && loop_copy && first_copy != loop_copy);
 }
 
 #test

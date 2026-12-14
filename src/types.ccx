@@ -243,7 +243,7 @@ export typedef enum {
     META_NO_ENTITY, META_FUNCTION, META_GLOBAL, META_BLOCK, META_OPERATION, META_DEFINITION
 } MetaEntity;
 
-export typedef enum { META_EXPERIMENTAL, META_ORIGIN, META_FACT, META_HINT, META_LOOP } MetaClass;
+export typedef enum { META_EXPERIMENTAL, META_ORIGIN, META_FACT, META_HINT, META_LOOP, META_EDGE_SOURCE } MetaClass;
 
 export typedef enum {
     LOOP_TRANSFORM_UNROLL, LOOP_TRANSFORM_HEAP_VIEW, LOOP_TRANSFORM_VERSION, LOOP_TRANSFORM_COUNT
@@ -260,7 +260,7 @@ export typedef struct {
 export typedef struct {
     MetaEntity entity;
     unsigned first, origin, clone_of;
-    unsigned flags;
+    unsigned flags, forwarded;
 } MetaAnchor;
 
 export typedef struct {
@@ -287,7 +287,7 @@ export typedef struct {
     MetaBuffer nodes, anchors, declarations, attachments;
     MetaIntern text_labels;
     MetaBuffer text_nodes, text_order, text_attachments;
-    MetaBuffer pass_shapes, pass_bytes, pass_ids, pass_uses, pass_used_ids, pass_merged_ids;
+    MetaBuffer pass_shapes, pass_bytes, pass_ids, pass_uses, pass_used_ids, pass_merged_ids, pass_forwarded_ids;
     unsigned *node_slots;
     MetaIndex *index;
     unsigned node_slot_count, value_node_count, local_anchors;
@@ -309,6 +309,9 @@ export typedef struct {
     unsigned *labels;
     MetaPrint level;
 } MetaTextOutput;
+
+/* Values 0 and 1 identify actual branch edges. */
+export enum { META_JUMP_CALL = 2, META_JUMP_RETURN = 3 };
 
 /* Control references are module-local anchors. */
 export typedef struct {
@@ -745,6 +748,7 @@ export typedef struct {
 export typedef struct {
     Location loc;
     unsigned function, operation, site, group, action, operand;
+    int select_result;
     int64_t value;
     char symbol[NAME_SIZE], before[NAME_SIZE], after[NAME_SIZE], opcode[NAME_SIZE];
     unsigned char *tests;
@@ -772,6 +776,7 @@ export typedef struct {
     const ModuleOwnership *owners;
     SourceModule *const *modules;
     unsigned first, end;
+    Optimization optimization;
 } MutationInput;
 
 /* The most test processes that ccx test runs at the same time. */

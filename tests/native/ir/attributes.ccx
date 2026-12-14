@@ -133,6 +133,45 @@ void shares_loop_counts_with_clones_and_retains_them_across_rewrites(void)
     attributes::release(&pool);
 }
 
+#test
+void retains_one_source_jump_identity_across_copies_and_edges(void)
+{
+    types::MetaPool pool = {0};
+    types::Operation first = {0}, second = {0}, branch = {0};
+    first.loc = second.loc = branch.loc = here;
+    first.anchor = attributes::anchor(&pool, types::META_OPERATION, here);
+    second.anchor = attributes::anchor(&pool, types::META_OPERATION, here);
+    unsigned skip = abi::ir_meta_source_operation(&pool, (types::SourceOperation){types::SOURCE_CONTINUE}, 0, here);
+    unsigned stop = abi::ir_meta_source_operation(&pool, (types::SourceOperation){types::SOURCE_BREAK}, 0, here);
+    abi::ir_meta_attach_source(&pool, first.anchor, skip, here);
+    abi::ir_meta_attach_source(&pool, second.anchor, stop, here);
+    unsigned edge0 = attributes::bytes(&pool, "src.jump.0", 10, here);
+    unsigned edge1 = attributes::bytes(&pool, "src.jump.1", 10, here);
+
+    abi::ir_meta_thread_jump(&pool, &first, 0, &second);
+    abi::ir_meta_thread_jump(&pool, &branch, 0, &first);
+    abi::ir_meta_thread_jump(&pool, &branch, 0, &second);
+    unsigned list = (unsigned)attributes::get(&pool, branch.anchor, edge0)->a;
+    unsigned count;
+    const types::MetaValue *nodes = attributes::view_list(&pool, list, &count);
+    assert(count == 2 && nodes[0].a == skip && nodes[1].a == stop);
+    abi::ir_meta_split_edge(&pool, &branch);
+    assert(attributes::get(&pool, branch.anchor, edge1)->a == list);
+
+    types::Operation clone = branch;
+    clone.anchor = abi::ir_meta_clone(&pool, branch.anchor, 0, here);
+    assert(clone.anchor != branch.anchor);
+    assert(attributes::original(&pool, clone.anchor) == branch.anchor);
+    abi::ir_meta_fold_edges(&pool, &clone, 3);
+    assert(attributes::get(&pool, clone.anchor, edge0)->a == list);
+    assert(!attributes::get(&pool, clone.anchor, edge1));
+    assert(attributes::get(&pool, branch.anchor, edge1)->a == list);
+    abi::ir_meta_fold_edges(&pool, &branch, 2);
+    assert(attributes::get(&pool, branch.anchor, edge0)->a == list);
+    assert(!attributes::get(&pool, branch.anchor, edge1));
+    attributes::release(&pool);
+}
+
 #test[exit=1]
 void rejects_out_of_scope_registered_attachments(void)
 {

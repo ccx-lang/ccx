@@ -1,0 +1,23 @@
+ir 1
+target riscv64-linux-lp64
+!6 = distinct src.operation {kind: "break", loc: "fixture.ccx":9:3, unsigned: false, target: @run^target_stub, fallthrough: @run^next_stub, condition: op(@run^entry:0)}
+func @run(%cond: i32, %next: i32, %p: ptr) -> i32 {
+entry:
+  cbr i32 %cond, jump, next_stub
+jump:
+  br done !origin(!6)
+next_stub:
+  br fall
+done:
+  ret 11
+fall:
+  store volatile i32 %p, 1, align 4
+  cbr i32 %next, target_stub, other
+target_stub:
+  br target
+target:
+  store volatile i32 %p, 2, align 4
+  ret 22
+other:
+  ret 42
+}
