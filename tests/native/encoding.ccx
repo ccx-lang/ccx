@@ -59,11 +59,10 @@ static void passes(const char *error)
  * - The extra duplicate check in target_parse_imports reads an empty slot. A valid symbol
  *   cannot match it, and the table limit is checked before the loop.
  * - The growth guards in parse_instruction and parse_rule change only at capacities the
- *   fixtures do not reach. The import_rules loop mutants do not change the base instructions
- *   tested here because their direct flags are already zero. The shell regression in
- *   wide_immediates.sh uses an imported target with a nonzero flag.
- * - The platform and stack adjustment mutants relax checks. The shipped descriptions
- *   already meet the platform restriction and use the full immediate range.
+ *   fixtures do not reach. An extra iteration of the import_rules loop clears the direct flag
+ *   of an unused instruction slot.
+ * - The stack adjustment mutant relaxes the check. The shipped descriptions use the full
+ *   immediate range.
  */
 
 #test
@@ -107,6 +106,7 @@ void reads_module_constants(void)
  */
 static const char *const riscv = "targets/riscv64-linux-lp64.target";
 static const char *const arm_macos = "targets/aarch64-macos-lp64.target";
+static const char *const arm_linux = "targets/aarch64-linux-lp64.target";
 static const char *const x86 = "targets/x86-64-linux-lp64.target";
 static const char *const windows = "targets/x86-64-windows-llp64.target";
 static const char *const wasm = "targets/wasm32-none.target";
@@ -138,6 +138,8 @@ void reads_wasm32_layout(void)
            !(target.rules.capacity & (target.rules.capacity - 1)));
     assert(checks::parse_edited(&target, windows, 0, 0, 0, 0, 0));
     assert(target.long_size == 4 && abi::target_pointer_size(&target) == 8);
+    assert(checks::parse_edited(&target, arm_linux, 0, 0, 0, 0, 0));
+    assert(target.registers.leaf == 0x3f000 && target.registers.preserved == 0x1ff80000);
     assert(checks::parse_edited(&target, arm_macos, 0, 0, 0, 0, 0));
     assert(target.instructions.entries && target.rules.entries && target.optimization.stack_pair);
     assert(target.instructions.capacity >= target.instructions.count &&
@@ -164,6 +166,14 @@ void rejects_scratch_overlapping_indirect_result(void)
 void rejects_duplicate_leaf_register(void)
 {
     rejects(arm_macos, "abi.leaf.registers 12 13", "abi.leaf.registers 12 12", 0, 0);
+}
+
+#test[exit=1, stderr="register allocation requires AArch64 Darwin or AAPCS64"]
+#mutate[module target_module, comparison, return]
+void rejects_register_allocation_for_an_unrecognized_abi(void)
+{
+    rejects(arm_linux, "platform linux aarch64 aapcs64;",
+            "platform linux aarch64 other;", 0, 0);
 }
 
 #test[exit=1, stderr="invalid or overlapping preserved allocation register"]

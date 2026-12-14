@@ -4,7 +4,7 @@ set -eu
 ccx=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-target=aarch64-macos-lp64
+target=${2:-aarch64-macos-lp64}
 fixture=tests/ir/call_registers.ir
 
 cat > "$tmp/abi.s" <<'SOURCE'
@@ -119,7 +119,7 @@ int main(void)
     struct Large large = {0, 0, 0};
     register_large_call(&large, make_large, keep);
     assert(large.first == keep + 5 && large.second == 53 && large.third == ((keep + 5) ^ 53));
-    U64 frame_input[64] = {0};
+    U64 frame_input[64];
     frame_input[63] = keep;
     assert(register_frame_far(frame_input) == keep + 1 && frame_input[63] == keep);
     assert(probe(keep, clobber) == keep + ((keep + 17) ^ (keep + 86)));
@@ -143,6 +143,19 @@ int main(void)
     return 0;
 }
 SOURCE
+
+if [ "$target" = aarch64-linux-lp64 ]; then
+    . tests/aarch64_elf_registers.sh
+    build_aarch64_elf_registers "$ccx" "$fixture" "$tmp/abi.s" "$tmp"
+    objdump=${CCX_LLVM_OBJDUMP:-$(command -v llvm-objdump || true)}
+    if [ -n "$objdump" ]; then
+        "$objdump" -d --disassemble-symbols=register_calls "$tmp/registers-O1.o" > "$tmp/call.s"
+        grep -Eq 'str[[:space:]]+x19, \[sp' "$tmp/call.s"
+        grep -Eq 'ldr[[:space:]]+x19, \[sp' "$tmp/call.s"
+        grep -Eq 'blr[[:space:]]+x[0-9]+' "$tmp/call.s"
+    fi
+    exit 0
+fi
 
 for opt in O0 O1; do
     "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/call-$opt.o"

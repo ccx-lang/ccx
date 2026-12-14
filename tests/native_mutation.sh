@@ -344,14 +344,12 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (542 killed, 26 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (546 killed, 24 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
-ccx.target::aarch64_darwin_optimizations ret -> ret 1
 ccx.target::encode_step lt.u -> lt-or-equal
 ccx.target::encode_step shr.u.i64 -> shr.s.i64
-ccx.target::import_rules add.wrap.i32 -> sub.wrap.i32
 ccx.target::import_rules add.wrap.i64 -> sub.wrap.i64
 ccx.target::import_rules lt.u -> lt-or-equal
 ccx.target::instruction_id lt.u -> lt-or-equal
@@ -379,6 +377,7 @@ ROWS
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
+    ' ccx\.target::aarch64_darwin_optimizations ret -> ret 1 by tests\.encoding::rejects_register_allocation_for_an_unrecognized_abi' \
     ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
     ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '

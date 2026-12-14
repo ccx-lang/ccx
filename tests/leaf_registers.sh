@@ -4,7 +4,7 @@ set -eu
 ccx=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-target=aarch64-macos-lp64
+target=${2:-aarch64-macos-lp64}
 fixture=tests/ir/leaf_registers.ir
 
 cat > "$tmp/probe.s" <<'SOURCE'
@@ -82,6 +82,63 @@ int main(void)
 }
 SOURCE
 
+cat > "$tmp/leaf.ccx" <<'SOURCE'
+module leaf;
+static int sum(int n) {
+    int result = 0;
+    for (int i = 0; i < n; ++i)
+        result += i;
+    return result;
+}
+int main(int argc, char **argv) {
+    return argv && sum(argc * 5) == 10 ? 0 : 1;
+}
+SOURCE
+cat > "$tmp/leaf.build" <<SOURCE
+target targets/$target.target
+module leaf $tmp/leaf.ccx
+entry leaf
+SOURCE
+
+if [ "$target" = aarch64-linux-lp64 ]; then
+    . tests/aarch64_elf_registers.sh
+    build_aarch64_elf_registers "$ccx" "$fixture" "$tmp/probe.s" "$tmp"
+
+    sed '/^abi\.leaf\.registers /,$d' "targets/$target.target" > "$tmp/plain.target"
+    cp "targets/$target.target.reloc" "$tmp/plain.target.reloc"
+    "$ccx" --target-file="$tmp/plain.target" --emit=obj -O0 "$tmp/registers.ir" -o "$tmp/plain.o"
+    cmp "$tmp/plain.o" "$tmp/registers-O0.o"
+    "$ccx" --target-file="$tmp/plain.target" --input=obj --emit=exe \
+        "$tmp/driver.o" "$tmp/probe.o" "$tmp/registers-O1.o" -o "$tmp/mixed"
+    run_aarch64_registers "$tmp/mixed"
+
+    "$ccx" build "$tmp/leaf.build" --cache-dir="$tmp/cache" -O1 -o "$tmp/cold"
+    "$ccx" build "$tmp/leaf.build" --cache-dir="$tmp/cache" --stats="$tmp/warm.stats" -O1 -o "$tmp/warm"
+    grep -qx 'reused 1' "$tmp/warm.stats"
+    cmp "$tmp/cold" "$tmp/warm"
+    "$ccx" build "$tmp/leaf.build" --target-file="$tmp/plain.target" --cache-dir="$tmp/cache" \
+        --stats="$tmp/plain.stats" -O1 -o "$tmp/plain"
+    grep -qx 'reused 0' "$tmp/plain.stats"
+    run_aarch64_registers "$tmp/cold"
+    run_aarch64_registers "$tmp/plain"
+    if cmp -s "$tmp/cold" "$tmp/plain"; then exit 1; fi
+
+    sed 's/^scratch 9 10 11;/scratch 9 10 12;/' "targets/$target.target" > "$tmp/overlap.target"
+    if "$ccx" --target-file="$tmp/overlap.target" --emit=obj -O1 "$tmp/registers.ir" \
+        -o "$tmp/rejected.o" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -q 'invalid or overlapping leaf allocation register' "$tmp/error"
+
+    objdump=${CCX_LLVM_OBJDUMP:-$(command -v llvm-objdump || true)}
+    if [ -n "$objdump" ]; then
+        "$objdump" -d --disassemble-symbols=leaf_sum "$tmp/registers-O1.o" > "$tmp/leaf.s"
+        grep -Eq 'ldr[[:space:]]+x1[2-7], \[x1[2-7]\]' "$tmp/leaf.s"
+        if grep -Eq '(ldr|str).*\[sp' "$tmp/leaf.s"; then exit 1; fi
+    fi
+    exit 0
+fi
+
 for opt in O0 O1; do
     "$ccx" --target="$target" --emit=obj "-$opt" "$fixture" -o "$tmp/leaf-$opt.o"
     ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/leaf-$opt.o" -o "$tmp/leaf"
@@ -140,6 +197,7 @@ sed -E \
     -e '/^insn (add|sbfm) /s/ 5 ([012] 0;)/ 4 \1/g' \
     -e 's/^insn str\.w .*/insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }/' \
     -e 's/^rule mem\.store\.i32 .*/rule mem.store.i32 str.w.post ($0, $1);/' \
+    -e '/^abi\.leaf\.registers /,$d' \
     targets/aarch64-linux-lp64.target > "$tmp/limited/aarch64-linux-lp64.target"
 "$ccx" --target-file="$tmp/limited/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/limited.o"
 ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/limited.o" -o "$tmp/limited-run"
@@ -160,23 +218,6 @@ if "$ccx" --target-file="$tmp/overlap.target" --emit=obj -O1 "$fixture" -o "$tmp
 fi
 grep -q 'invalid or overlapping leaf allocation register' "$tmp/error"
 
-cat > "$tmp/leaf.ccx" <<'SOURCE'
-module leaf;
-static int sum(int n) {
-    int result = 0;
-    for (int i = 0; i < n; ++i)
-        result += i;
-    return result;
-}
-int main(int argc, char **argv) {
-    return argv && sum(argc * 5) == 10 ? 0 : 1;
-}
-SOURCE
-cat > "$tmp/leaf.build" <<SOURCE
-target targets/$target.target
-module leaf $tmp/leaf.ccx
-entry leaf
-SOURCE
 sed '/^abi\.leaf\.registers /,$d' "targets/$target.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O0 "$tmp/leaf.ccx" -o "$tmp/legacy.o"
 "$ccx" --target="$target" --emit=obj -O0 "$tmp/leaf.ccx" -o "$tmp/default.o"
