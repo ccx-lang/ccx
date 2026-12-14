@@ -561,6 +561,105 @@ void retains_source_anchors_when_terminal_blocks_move(void)
 }
 
 #test
+void rotates_machine_loop_at_the_short_branch_boundary(void)
+{
+    const char *path = "targets/aarch64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    MachineFunction machine = {0};
+    Emitter emitter = {0};
+    source::Location loc = {"loop-layout.ir", 1, 1};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    const types::Rule *jump = abi::target_rule(&target, "jump");
+    const types::Rule *cmp = &target.rules.entries[target.optimization.compare_flags - 1];
+    unsigned eq = target.optimization.compare_branch[types::BRANCH_EQ] - 1;
+    unsigned ne = target.optimization.compare_branch[types::BRANCH_NE] - 1;
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned preheader = abi::ir_meta_new_anchor(pool, types::META_OPERATION, loc);
+    unsigned header = abi::ir_meta_new_anchor(pool, types::META_OPERATION, loc);
+    unsigned latch = abi::ir_meta_new_anchor(pool, types::META_OPERATION, loc);
+    emitter.code = code;
+    emitter.machine = &machine;
+    emitter.target = &target;
+
+    for (unsigned i = 0; i < 4; ++i) {
+        /* Negative B.cond boundary, one word beyond it, an unaligned entry
+           jump, and a call fixup inside the moving body. */
+        const unsigned lengths[] = {1048560, 1048564, 1048556, 1048560};
+        target.instructions.entries[jump->steps[0].instruction].constraints[0].align = i == 2 ? 5 : 2;
+        code->size = code->fix_count = 0;
+        machine_reset(&machine);
+        machine_source(&machine, pool, preheader);
+        unsigned entry_gap = reserve_branch_gap(&machine, 0, 1);
+        unsigned spans[4] = {0, machine.count};
+        machine_source(&machine, pool, header);
+        for (unsigned word = 0; word < 4; ++word)
+            emitter.emit_rule(cmp, loc, 9, 10, 0, 0);
+        unsigned condition = emit_flag_branch(&emitter, loc);
+        unsigned gap = reserve_branch_gap(&machine, 20, 1);
+        spans[2] = machine.count;
+        if (i == 3)
+            emitter.forward(loc, 0, types::FIX_CALL);
+        else
+            emitter.emit_rule(cmp, loc, 9, 10, 0, 0);
+        code->size = 20 + lengths[i];
+        machine_source(&machine, pool, latch);
+        emitter.forward(loc, 1, types::FIX_BLOCK);
+        spans[3] = machine.count;
+        unsigned exit_offset = (unsigned)code->size;
+        machine_source(&machine, nullptr, 0);
+        emitter.forward(loc, 0, types::FIX_CALL);
+        emitter.emit("return", loc, 0, 0);
+
+        types::size_t offsets[] = {0, 0, 20, exit_offset};
+        MachineBranch branch = {&loc, condition, 3, 1 + types::BRANCH_EQ, 0, 16, gap, 20, 0, 0, 0, 0};
+        emitter.bind_block_offsets(&branch, 1, offsets, 0);
+        assert(!branch.expanded);
+        const MachineInstruction *entry = machine_instruction(&machine, entry_gap - 1);
+        const MachineInstruction *test = machine_instruction(&machine, condition - 1);
+        const MachineInstruction *body = machine_instruction(&machine, spans[2]);
+        const MachineInstruction *backedge = machine_instruction(&machine, spans[3] - 1);
+        unsigned entry_anchor = entry->anchor, test_anchor = test->anchor, latch_anchor = backedge->anchor;
+        rotate_machine_loop(&emitter, &branch, entry_gap, spans, 0);
+
+        types::int64_t operands[types::MAX_OPERANDS];
+        machine_load_operands(test, operands);
+        if (i) {
+            assert(entry->kind == MACHINE_BRANCH_GAP && backedge->kind == MACHINE_RULE);
+            assert(body->offset == 20 && test->offset == 16 && test->rule == eq);
+            assert(operands[0] == exit_offset - 16);
+        } else {
+            assert(entry->kind == MACHINE_RULE && backedge->kind == MACHINE_BRANCH_GAP);
+            assert(body->offset == 4 && test->offset == 1048580 && test->rule == ne);
+            assert(operands[0] == -1048576 && backedge->offset == 1048564);
+            machine_load_operands(entry, operands);
+            assert(entry->offset == 0 && operands[0] == 1048564);
+        }
+        assert(entry->anchor == entry_anchor && test->anchor == test_anchor && backedge->anchor == latch_anchor);
+        assert(machine.origins[0].first == entry_anchor && machine.origins[0].source == preheader);
+        assert(machine.origins[1].source == header);
+        assert(machine.origins[machine.origin_count - 2].first == latch_anchor);
+        assert(machine.origins[machine.origin_count - 2].source == latch);
+        assert(code->fix_count == (i == 3 ? 2U : 1U));
+        if (i == 3)
+            assert(code->fixups[0].offset == 20);
+        assert(code->fixups[code->fix_count - 1].offset == exit_offset);
+        assert(machine_instruction(&machine, spans[3])->offset == exit_offset);
+        assert(code->size == exit_offset + 8);
+    }
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
 void relaxes_only_overflowing_branches_as_layout_grows(void)
 {
     const char *path = "targets/aarch64-linux-lp64.target";

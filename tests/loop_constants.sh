@@ -142,9 +142,11 @@ assert around_backedge(restricted)[0].count('movk') == 3
 normal = optimized['short_branch_retry']
 retry = functions(root / 'retry.s')['short_branch_retry']
 assert sum(op == 'b' for _, op, _ in normal) == 1
-# The out-of-range CBZ needs two jumps. The local loop condition stays direct.
+# The out-of-range CBZ needs two jumps. The rotated loop keeps its direct conditional backedge.
 assert sum(op == 'b' for _, op, _ in retry) == 3
-assert sum(op == 'b.eq' for _, op, _ in retry) == 1
+for body in normal, retry:
+    (address, target), = [(address, int(args, 16)) for address, op, args in body if op == 'b.ne']
+    assert target < address
 assert 'movk' not in around_backedge(retry)[1]
 PY
 
