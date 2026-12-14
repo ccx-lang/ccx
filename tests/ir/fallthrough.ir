@@ -36,6 +36,36 @@ take(%first: i64, %second: i64):
   ret %second
 }
 
+func @terminal_order(%out: ptr, %a: i64, %b: i64, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, take(%b, %a), reject
+reject:
+  store i64 %out, %a, align 8
+  ret %b
+take(%first: i64, %second: i64):
+  store volatile i64 %out, 1, align 8
+  store volatile i64 %out, 2, align 8
+  store volatile i64 %out, 3, align 8
+  store volatile i64 %out, 4, align 8
+  store volatile i64 %out, 5, align 8
+  store volatile i64 %out, 6, align 8
+  store volatile i64 %out, 7, align 8
+  store volatile i64 %out, 8, align 8
+  store volatile i64 %out, 9, align 8
+  store volatile i64 %out, %first, align 8
+  ret %second
+}
+
+func @terminal_call(%flag: i32) -> i32 {
+entry:
+  cbr i32 %flag, take, reject
+reject:
+  ret -7
+take:
+  call void @observe_far(73)
+  ret 42
+}
+
 func @same_next(%out: ptr, %a: i64, %b: i64, %value: i64) -> i64 {
 entry:
   %yes = cmp ne i64 %value, 0
