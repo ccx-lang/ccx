@@ -185,16 +185,16 @@ sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' "$tmp/one.s" > "$tmp/one_sum.s"
 grep -Eq 'str[[:space:]]+x19, \[sp' "$tmp/one_sum.s"
 grep -Eq 'str[[:space:]]+x9, \[sp' "$tmp/one_sum.s"
 
-# The allocator chooses x16 and x17. This package limits add and i32
-# normalization to x0 through x15 and gives the unmarked store a writeback.
+# The allocator chooses x16 and x17. This package limits adds and i32 normalization
+# to x0 through x15 and gives the unmarked store a writeback.
 mkdir "$tmp/limited"
 cp targets/libsystem.imports "$tmp/limited/"
 sed -e 's/abi\.leaf\.registers .*/abi.leaf.registers 16 17;/' \
     -e '/^abi\.direct\.instructions /s/ str\.w / /' \
     "targets/$target.target" > "$tmp/limited/$target.target"
 sed -E \
-    -e '/^insn (add|sbfm) /s/u 5 0/u 4 0/g' \
-    -e '/^insn (add|sbfm) /s/ 5 ([012] 0;)/ 4 \1/g' \
+    -e '/^insn (add|addi\.w|sbfm) /s/u 5 0/u 4 0/g' \
+    -e '/^insn (add|addi\.w|sbfm) /s/ 5 ([012] 0;)/ 4 \1/g' \
     -e 's/^insn str\.w .*/insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }/' \
     -e 's/^rule mem\.store\.i32 .*/rule mem.store.i32 str.w.post ($0, $1);/' \
     -e '/^abi\.leaf\.registers /,$d' \
@@ -204,6 +204,10 @@ ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "
 "$tmp/limited-run"
 otool -tvV "$tmp/limited.o" | sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' > "$tmp/limited.s"
 grep -Eq 'add[[:space:]]+x9, x9, x10' "$tmp/limited.s"
+otool -tvV "$tmp/limited.o" | sed -n '/^_leaf_operands:/,/^_leaf_narrow:/p' > "$tmp/limited-operands.s"
+grep -Eq 'add[[:space:]]+w9, w9, #0xfff' "$tmp/limited-operands.s"
+grep -Eq 'mov[[:space:]]+x10, #0x1000' "$tmp/limited-operands.s"
+grep -Eq 'add[[:space:]]+w9, w9, w10' "$tmp/limited-operands.s"
 
 sed 's/^abi\.direct\.instructions .*/abi.direct.instructions nonexistent;/' \
     "targets/$target.target" > "$tmp/invalid-direct.target"
