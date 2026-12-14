@@ -118,7 +118,7 @@ void lowers_source_origins_to_machine_groups(void)
     emitter.target = &target;
     emitter.function = function;
     emitter.machine = &machine;
-    assert(emitter.generate(&module, pending, 0, &layouts));
+    emitter.generate(&module, pending, &layouts);
     assert(machine.count >= 3);
     assert(machine.origin_count == 4);
     assert(machine.origins[0].source == function->anchor && machine.origins[0].origin == function_origin);
@@ -374,7 +374,7 @@ void binds_cached_loop_constants_to_machine_arithmetic(void)
     emitter.function = function;
     emitter.machine = &machine;
     emitter.wide_immediates = 1;
-    assert(emitter.generate(&module, pending, 0, &layouts));
+    emitter.generate(&module, pending, &layouts);
     const MachineLoopConstants *plan = &machine.loop_constants;
     assert(plan->count == 2 && plan->inputs);
     const types::uint8_t *multiply_inputs = &plan->inputs[multiply * MACHINE_ARITHMETIC_INPUTS];
@@ -453,23 +453,25 @@ void selects_symbolic_flag_branches_after_layout(void)
 
     machine_source(&machine, pool, branch_anchor);
     unsigned negative = emit_flag_branch(&emitter, branch_loc);
+    unsigned negative_end = (unsigned)code->size;
+    unsigned negative_gap = reserve_branch_gap(&machine, negative_end, 1);
     unsigned positive = emit_flag_branch(&emitter, branch_loc);
+    unsigned positive_end = (unsigned)code->size;
+    unsigned positive_gap = reserve_branch_gap(&machine, positive_end, 1);
     unsigned local = emit_flag_branch(&emitter, branch_loc);
     const MachineInstruction *entry = machine_instruction(&machine, negative - 1);
     assert(entry->kind == MACHINE_FLAG_BRANCH && entry->anchor == 12 && negative == 2);
     assert(machine.origin_count == 2);
     assert(machine.origins[0].first == 11 && machine.origins[0].origin == compare_origin);
     assert(machine.origins[1].first == 12 && machine.origins[1].origin == branch_origin);
-    types::size_t offsets[2] = {0, machine_instruction(&machine, positive - 1)->offset + 1048572};
+    types::size_t offsets[2] = {4, machine_instruction(&machine, positive - 1)->offset + 1048572};
     MachineBranch branches[] = {
-        {&branch_loc, negative, 0, 1 + types::BRANCH_GE_S, 0, 0, 1, 1},
-        {&branch_loc, positive, 1, 1 + types::BRANCH_LT_S, 0, 0, 1, 1},
-        {&branch_loc, local, (unsigned)code->size + 16, 1 + types::BRANCH_GE_U, 0, 0, 0, 0}
+        {&branch_loc, negative, 0, 1 + types::BRANCH_GE_S, 0, negative_end - 4, negative_gap, negative_end, 0, 0, 1, 0},
+        {&branch_loc, positive, 1, 1 + types::BRANCH_LT_S, 0, positive_end - 4, positive_gap, positive_end, 0, 0, 1, 0},
+        {&branch_loc, local, (unsigned)code->size + 16, 1 + types::BRANCH_GE_U, 0,
+         (unsigned)code->size - 4, 0, (unsigned)code->size, 0, 0, 0, 0}
     };
-    assert(!emitter.select_machine_branches(branches, 3, offsets));
-    assert(entry->kind == MACHINE_FLAG_BRANCH);
-    offsets[0] = 4;
-    assert(emitter.select_machine_branches(branches, 3, offsets));
+    emitter.select_machine_branches(branches, 3, offsets, 0);
 
     types::int64_t displacements[] = {-1048576, 1048572, 20};
     unsigned conditions[] = {types::BRANCH_LT_S, types::BRANCH_GE_S, types::BRANCH_GE_U};
@@ -479,9 +481,11 @@ void selects_symbolic_flag_branches_after_layout(void)
         machine_load_operands(selected, operands);
         assert(selected->kind == MACHINE_RULE);
         assert(selected->rule == target.optimization.compare_branch[conditions[i]] - 1);
-        assert(selected->anchor == 12 + i && operands[0] == displacements[i]);
+        assert(selected->anchor == 12 + 2 * i && operands[0] == displacements[i]);
     }
     assert(code->size == 1048592);
+    assert(machine_instruction(&machine, negative_gap - 1)->kind == MACHINE_BRANCH_GAP);
+    assert(machine_instruction(&machine, positive_gap - 1)->kind == MACHINE_BRANCH_GAP);
     assert(machine.origins[0].origin == compare_origin && machine.origins[1].origin == branch_origin);
 
     machine_release(&machine);
@@ -489,6 +493,99 @@ void selects_symbolic_flag_branches_after_layout(void)
     abi::ir_free_module(&module);
     abi::target_reset(&target);
     abi::host_resize(description, 0);
+}
+
+#test
+void relaxes_only_overflowing_branches_as_layout_grows(void)
+{
+    const char *path = "targets/aarch64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    MachineFunction machine = {0};
+    Emitter emitter = {0};
+    source::Location loc = {"branch-cascade.ir", 2, 1};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    unsigned equal = target.optimization.compare_branch[types::BRANCH_EQ] - 1;
+    unsigned unequal = target.optimization.compare_branch[types::BRANCH_NE] - 1;
+    target.instructions.entries[target.rules.entries[equal].steps[0].instruction].constraints[1].width = 7;
+    code->size = 0;
+    code->fix_count = 1;
+    code->fixups[0].offset = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.machine = &machine;
+    const types::size_t offsets[] = {60, 68, 12};
+    MachineBranch branches[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned start = (unsigned)code->size;
+        unsigned head = emit_flag_branch(&emitter, loc);
+        unsigned end = (unsigned)code->size;
+        unsigned gap = reserve_branch_gap(&machine, end, 1);
+        branches[i] = (MachineBranch){&loc, head, i, 1 + types::BRANCH_EQ, 0, start, gap, end, 0, 0, 0, 0};
+    }
+    emitter.forward(loc, 0, types::FIX_CALL);
+    while (code->size <= offsets[1])
+        emitter.emit("return", loc, 0, 0);
+    unsigned original_size = (unsigned)code->size;
+    emitter.select_machine_branches(branches, 3, offsets, 1);
+    assert(branches[0].expanded && branches[1].expanded && !branches[2].expanded);
+    assert(code->size == original_size + 8 && machine.count == original_size / 4 + 3);
+    assert(code->fixups[0].offset == 0 && code->fixups[1].offset == 20);
+
+    const types::Rule *jump = abi::target_rule(&target, "jump");
+    for (unsigned i = 0; i < 3; ++i) {
+        const MachineInstruction *head = machine_instruction(&machine, branches[i].instruction - 1);
+        const MachineInstruction *gap = machine_instruction(&machine, branches[i].gap - 1);
+        types::int64_t operands[types::MAX_OPERANDS];
+        machine_load_operands(head, operands);
+        assert(head->offset == i * 8 && head->anchor == 2 * i + 1);
+        if (i < 2) {
+            assert(head->rule == unequal && operands[0] == 8);
+            assert(gap->kind == MACHINE_RULE && &target.rules.entries[gap->rule] == jump);
+            machine_load_operands(gap, operands);
+            assert(gap->offset == head->offset + 4 && gap->anchor == head->anchor + 1 && operands[0] == 64);
+        } else {
+            assert(head->rule == equal && operands[0] == 4 && gap->kind == MACHINE_BRANCH_GAP);
+        }
+    }
+    machine_encode(&machine, &target, code->bytes);
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test[exit=1, stderr="branch-capacity.ir:2:1: machine code exceeds size limit"]
+void reports_a_relaxed_branch_crossing_the_text_limit(void)
+{
+    const char *path = "targets/aarch64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    MachineFunction machine = {0};
+    Emitter emitter = {0};
+    source::Location loc = {"branch-capacity.ir", 2, 1};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    unsigned start = types::MAX_NATIVE_CODE - 4;
+    code->size = start;
+    code->fix_count = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.machine = &machine;
+    unsigned head = emit_flag_branch(&emitter, loc);
+    unsigned end = (unsigned)code->size;
+    unsigned gap = reserve_branch_gap(&machine, end, 1);
+    const types::size_t offsets[] = {0};
+    MachineBranch branch = {&loc, head, 0, 1 + types::BRANCH_EQ, 0, start, gap, end, 0, 0, 0, 0};
+    emitter.select_machine_branches(&branch, 1, offsets, 0);
 }
 
 #test

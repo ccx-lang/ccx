@@ -1,0 +1,34 @@
+ir 1
+target x86-64-linux-lp64
+
+func @driver(%first: i32, %second: i32, %out: ptr) -> i32 {
+entry:
+  call void @observe(%out)
+  cbr i32 %first, middle, far
+middle:
+  cbr i32 %second, near, skip
+near:
+  store volatile i64 %out, 99, align 8
+  br skip
+skip:
+  store volatile i64 %out, 0, align 8
+  store volatile i64 %out, 1, align 8
+  store volatile i64 %out, 2, align 8
+  store volatile i64 %out, 3, align 8
+  store volatile i64 %out, 4, align 8
+  store volatile i64 %out, 5, align 8
+  store volatile i64 %out, 6, align 8
+  store volatile i64 %out, 7, align 8
+  store volatile i64 %out, 8, align 8
+  store volatile i64 %out, 9, align 8
+  store volatile i64 %out, 10, align 8
+  ret 1
+far:
+  ret 2
+}
+
+func @observe(%p: ptr) -> void {
+entry:
+  store volatile i64 %p, 17, align 8
+  ret
+}

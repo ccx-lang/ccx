@@ -66,7 +66,7 @@ typedef struct {
 enum { MACHINE_PAGE_SIZE = 1024 };
 enum {
     MACHINE_RULE, MACHINE_COPY, MACHINE_FLAG_BRANCH, MACHINE_MADD_I32, MACHINE_MADD_I64,
-    MACHINE_SHIFTED_LOGICAL, MACHINE_WIDE_IMMEDIATE, MACHINE_WIDE_PART
+    MACHINE_SHIFTED_LOGICAL, MACHINE_WIDE_IMMEDIATE, MACHINE_WIDE_PART, MACHINE_BRANCH_GAP
 };
 
 typedef struct {
@@ -127,9 +127,11 @@ typedef struct {
 
 typedef struct {
     const source::Location *loc;
-    /* Direct targets are block indices. Local targets are byte offsets. */
+    /* A nonzero gap identifies a direct branch with a block target.
+       Local destinations and insertion points are original byte offsets. */
     unsigned instruction, destination, predicate, reg;
-    int register_input, direct, invert;
+    unsigned start, gap, insertion, growth;
+    int register_input, invert, expanded;
 } MachineBranch;
 
 static int call_operation(const types::Operation *op)
@@ -1064,6 +1066,8 @@ static void machine_patch(MachineFunction *machine, const types::Target *target,
         else
             end = middle;
     }
+    while (first < machine->count && machine_instruction(machine, first)->kind == MACHINE_BRANCH_GAP)
+        ++first;
     MachineInstruction *instruction = first < machine->count ? machine_instruction(machine, first) : nullptr;
     if (!instruction || instruction->offset != offset || instruction->kind != MACHINE_RULE ||
         &target->rules.entries[instruction->rule] != rule)
@@ -1093,7 +1097,7 @@ static void machine_encode(const MachineFunction *machine, const types::Target *
                 const MachineInstruction *entry = machine_instruction(machine, j);
                 machine_encode_rule(target, entry, out + (entry->offset - base));
             }
-        } else {
+        } else if (instruction->kind != MACHINE_BRANCH_GAP) {
             abi::fail((source::Location){0}, "unresolved machine instruction", nullptr);
         }
     }
@@ -2224,6 +2228,164 @@ static unsigned emit_flag_branch(Emitter *emitter, source::Location loc)
     return emitter->machine->count;
 }
 
+static unsigned reserve_branch_gap(MachineFunction *machine, unsigned offset, unsigned jumps)
+{
+    unsigned first = machine->count + 1;
+    for (unsigned i = 0; i < jumps; ++i)
+        machine_add(machine, offset, 1)->kind = MACHINE_BRANCH_GAP;
+    return first;
+}
+
+static unsigned relaxed_offset(const MachineBranch *branches, unsigned count, unsigned offset)
+{
+    if (!count || !branches[count - 1].growth)
+        return offset;
+    unsigned first = 0, end = count;
+    while (first < end) {
+        unsigned middle = first + (end - first) / 2;
+        if (branches[middle].insertion <= offset)
+            first = middle + 1;
+        else
+            end = middle;
+    }
+    return offset + (first ? branches[first - 1].growth : 0);
+}
+
+static unsigned branch_layout_growth(MachineBranch *branches, unsigned count, unsigned jump_size)
+{
+    unsigned growth = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (branches[i].expanded)
+            growth += branches[i].predicate ? jump_size : 2 * jump_size;
+        branches[i].growth = growth;
+    }
+    return growth;
+}
+
+enum {
+    BRANCH_RELOC_CALL, BRANCH_RELOC_SHORT_CALL, BRANCH_RELOC_ADDR_HIGH, BRANCH_RELOC_ADDR_LOW,
+    BRANCH_RELOC_JUMP, BRANCH_RELOC_LONG_JUMP, BRANCH_RELOC_IMPORT_STUB, BRANCH_RELOC_IMPORT_ADDRESS
+};
+
+static int branch_growth_preserves_relocations(const types::Target *target, unsigned jump_size)
+{
+    /* Bare objects may later reference data at a fixed memory-map address. */
+    if (!abi::strcmp(target->os, "none"))
+        return 0;
+    static const char *const names[] = {
+        "call", "call.short", "addr.high", "addr.low", "jump", "jump.long", "import.stub", "import.address"
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        const types::Rule *rule = abi::target_rule(target, names[i]);
+        if (!rule)
+            continue;
+        int split_transfer = (i == BRANCH_RELOC_CALL && rule->count == 2) || i == BRANCH_RELOC_LONG_JUMP;
+        int split_address = (i == BRANCH_RELOC_ADDR_HIGH || i == BRANCH_RELOC_ADDR_LOW) && !target->rip_address;
+        int got = i == BRANCH_RELOC_IMPORT_STUB || i == BRANCH_RELOC_IMPORT_ADDRESS;
+        unsigned displacement = i == BRANCH_RELOC_ADDR_HIGH || i == BRANCH_RELOC_ADDR_LOW ||
+                                i == BRANCH_RELOC_IMPORT_ADDRESS;
+        for (unsigned s = 0; s < rule->count; ++s) {
+            const types::RuleStep *step = &rule->steps[s];
+            const types::Instruction *insn = &target->instructions.entries[step->instruction];
+            for (unsigned a = 0; a < insn->argc; ++a) {
+                if (!(step->dynamic & (1U << a)))
+                    continue;
+                types::int64_t input = step->bindings[a];
+                /* The GOT slot's page offset depends on the data layout. */
+                if (!split_transfer && input != displacement)
+                    continue;
+                types::Constraint range = insn->constraints[a];
+                if (jump_size & ((1ULL << range.align) - 1))
+                    return 0;
+                /* A split relocation can wrap the low part or change the
+                   high part independently of the raw byte displacement. */
+                int high = (split_transfer && input == 0) || (split_address && i == BRANCH_RELOC_ADDR_HIGH) ||
+                           (got && !target->rip_address);
+                if (high) {
+                    unsigned width = 32 - target->addr_low_bits + (target->page_address != 0);
+                    if (range.align || !range.sign || range.width < width)
+                        return 0;
+                } else if (split_transfer || split_address) {
+                    int page_low = split_address && target->page_address;
+                    if (page_low ? range.width - range.sign < target->addr_low_bits
+                                 : !range.sign || range.width < target->addr_low_bits)
+                        return 0;
+                } else if (i != BRANCH_RELOC_JUMP) {
+                    unsigned width = i == BRANCH_RELOC_SHORT_CALL ? 21 : target->rip_address ? 32 : 28;
+                    if (!range.sign || range.width < width)
+                        return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static const types::Rule *machine_branch_rule(Emitter *emitter, const MachineBranch *branch)
+{
+    const types::Target *target = emitter->target;
+    unsigned index;
+    if (branch->predicate) {
+        unsigned condition = (branch->predicate - 1) ^ branch->invert ^ branch->expanded;
+        index = target->optimization.compare_branch[condition] - 1;
+    } else {
+        index = machine_instruction(emitter->machine, branch->instruction - 1)->rule;
+    }
+    return &target->rules.entries[index];
+}
+
+static int bind_machine_transfer(Emitter *emitter, MachineInstruction *entry, const types::Rule *rule,
+                                 const MachineBranch *branch, unsigned from, unsigned to, int condition, int bind)
+{
+    types::int64_t operands[types::MAX_OPERANDS] = {0};
+    emitter->relative_operands(rule, from, to, branch->reg, condition && branch->register_input, operands);
+    if (!abi::target_fits(emitter->target, rule, operands)) {
+        if (bind)
+            abi::fail(*branch->loc, "operands outside target encoding range", rule->name);
+        return 0;
+    }
+    if (bind) {
+        entry->offset = from;
+        entry->rule = (types::uint16_t)(rule - emitter->target->rules.entries);
+        entry->kind = MACHINE_RULE;
+        machine_store_operands(entry, operands);
+    }
+    return 1;
+}
+
+static int bind_machine_branches(Emitter *emitter, const MachineBranch *branches, unsigned count,
+                                 const types::size_t *offsets, const types::Rule *jump, unsigned jump_size, int bind)
+{
+    MachineFunction *machine = emitter->machine;
+    for (unsigned i = 0; i < count; ++i) {
+        const MachineBranch *branch = &branches[i];
+        const types::Rule *rule = machine_branch_rule(emitter, branch);
+        MachineInstruction *head = machine_instruction(machine, branch->instruction - 1);
+        unsigned from = relaxed_offset(branches, count, branch->start);
+        unsigned target = relaxed_offset(branches, count, branch->gap ? (unsigned)offsets[branch->destination]
+                                                                        : branch->destination);
+        unsigned end = relaxed_offset(branches, count, branch->insertion);
+        unsigned destination = target;
+        if (branch->expanded)
+            destination = branch->predicate ? end : end - jump_size;
+        if (!bind_machine_transfer(emitter, head, rule, branch, from, destination, 1, bind))
+            return 0;
+        if (branch->expanded) {
+            unsigned gap = branch->gap - 1;
+            /* A non-invertible zero branch skips the adjacent copies and their
+               jump. Its taken edge starts at the second jump in the gap. */
+            if (!branch->predicate &&
+                !bind_machine_transfer(emitter, machine_instruction(machine, gap++), jump, branch,
+                                       end - 2 * jump_size, end, 0, bind))
+                return 0;
+            if (!bind_machine_transfer(emitter, machine_instruction(machine, gap), jump, branch,
+                                       end - jump_size, target, 0, bind))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 impl Emitter {
     void compare_flags(const types::Operation *op)
     {
@@ -2320,7 +2482,7 @@ impl Emitter {
     }
 
     int conditional_edges(const types::Operation *op, const CompareBranch *branch,
-                           unsigned fallthrough, MachineBranch *pending, int allow_direct)
+                          unsigned fallthrough, MachineBranch *pending)
     {
         const types::Target *t = self->target;
         const types::Function *f = self->function;
@@ -2344,24 +2506,33 @@ impl Emitter {
             }
             skip_rule = required(t, "branch.zero", op->loc);
         }
-        if (allow_direct && adjacent < 2 && (condition || adjacent == 0) && !op->payload.edges[1 - adjacent].argc) {
+        if (adjacent < 2 && (condition || adjacent == 0) && !op->payload.edges[1 - adjacent].argc) {
             unsigned target = op->payload.edges[1 - adjacent].block - 1;
+            unsigned start = (unsigned)self->code->size;
             if (condition)
                 emit_flag_branch(self, op->loc);
             else
                 self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
-            *pending = (MachineBranch){&op->loc, self->machine->count, target, condition, reg, register_input, 1,
-                                       adjacent != 0};
+            unsigned instruction = self->machine->count, insertion = (unsigned)self->code->size, gap = 0;
+            if (condition)
+                gap = reserve_branch_gap(self->machine, insertion, 1);
             self->edge(&op->payload.edges[adjacent], op->loc, fallthrough);
+            if (!condition) {
+                insertion = (unsigned)self->code->size;
+                gap = reserve_branch_gap(self->machine, insertion, 2);
+            }
+            *pending = (MachineBranch){&op->loc, instruction, target, condition, reg, start, gap, insertion, 0,
+                                       register_input, adjacent != 0, 0};
             return 1;
         }
         if (condition) {
             /* Skip the first edge's copies and forced jump before entering the second edge. */
             first = adjacent == 0;
+            unsigned start = (unsigned)self->code->size;
             unsigned instruction = emit_flag_branch(self, op->loc);
             self->edge(&op->payload.edges[first], op->loc, f->blocks);
-            *pending = (MachineBranch){&op->loc, instruction, (unsigned)self->code->size, condition, 0, 0, 0,
-                                       first != 0};
+            unsigned end = (unsigned)self->code->size;
+            *pending = (MachineBranch){&op->loc, instruction, end, condition, 0, start, 0, end, 0, 0, first != 0, 0};
         } else {
             types::size_t skip = self->code->size;
             self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
@@ -2372,28 +2543,70 @@ impl Emitter {
         return condition != 0;
     }
 
-    int select_machine_branches(const MachineBranch *branches, unsigned count, const types::size_t *offsets)
+    void select_machine_branches(MachineBranch *branches, unsigned count, const types::size_t *offsets,
+                                 unsigned first_fix)
     {
-        for (unsigned i = 0; i < count; ++i) {
-            const MachineBranch *branch = &branches[i];
-            MachineInstruction *instruction = machine_instruction(self->machine, branch->instruction - 1);
-            unsigned index = instruction->kind == MACHINE_FLAG_BRANCH
-                ? self->target->optimization.compare_branch[(branch->predicate - 1) ^ branch->invert] - 1
-                : instruction->rule;
-            const types::Rule *rule = &self->target->rules.entries[index];
-            types::size_t destination = branch->direct ? offsets[branch->destination] : branch->destination;
-            types::int64_t operands[types::MAX_OPERANDS] = {0};
-            self->relative_operands(rule, instruction->offset, destination, branch->reg, branch->register_input, operands);
-            if (!abi::target_fits(self->target, rule, operands)) {
-                if (branch->direct)
-                    return 0;
-                abi::fail(*branch->loc, "operands outside target encoding range", rule->name);
+        const types::Rule *jump = nullptr;
+        unsigned jump_size = 0, growth = 0;
+        int changed;
+        do {
+            changed = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                MachineBranch *branch = &branches[i];
+                if (!branch->gap || branch->expanded)
+                    continue;
+                const types::Rule *rule = machine_branch_rule(self, branch);
+                unsigned from = relaxed_offset(branches, count, branch->start);
+                unsigned to = relaxed_offset(branches, count, (unsigned)offsets[branch->destination]);
+                if (bind_machine_transfer(self, nullptr, rule, branch, from, to, 1, 0))
+                    continue;
+                if (!jump) {
+                    jump = required(self->target, "jump", *branch->loc);
+                    jump_size = abi::target_bytes(self->target, jump);
+                }
+                changed = branch->expanded = 1;
             }
-            instruction->rule = (types::uint16_t)index;
-            instruction->kind = MACHINE_RULE;
-            machine_store_operands(instruction, operands);
+            if (changed)
+                growth = branch_layout_growth(branches, count, jump_size);
+        } while (changed);
+
+        if (growth) {
+            /* Some custom relocation rules depend on layout across functions.
+               Keep the legacy growth at every site for those target packages. */
+            int fits = branch_growth_preserves_relocations(self->target, jump_size) &&
+                       bind_machine_branches(self, branches, count, offsets, jump, jump_size, 0);
+            for (unsigned i = first_fix; fits && i < self->code->fix_count; ++i) {
+                const types::Fixup *fix = &self->code->fixups[i];
+                if (fix->kind == types::FIX_BLOCK) {
+                    unsigned from = relaxed_offset(branches, count, (unsigned)fix->offset);
+                    unsigned to = relaxed_offset(branches, count, (unsigned)offsets[fix->target]);
+                    types::int64_t operands[types::MAX_OPERANDS] = {0};
+                    self->relative_operands(jump, from, to, 0, 0, operands);
+                    fits = abi::target_fits(self->target, jump, operands);
+                }
+            }
+            if (!fits) {
+                for (unsigned i = 0; i < count; ++i)
+                    branches[i].expanded = branches[i].gap != 0;
+                growth = branch_layout_growth(branches, count, jump_size);
+            }
+            for (unsigned i = 0; i < count; ++i)
+                if (branches[i].growth > types::MAX_NATIVE_CODE - self->code->size)
+                    abi::fail(*branches[i].loc, "machine code exceeds size limit", nullptr);
+
+            unsigned next = 0, delta = 0;
+            for (unsigned i = 0; i < self->machine->count; ++i) {
+                MachineInstruction *entry = machine_instruction(self->machine, i);
+                while (next < count && branches[next].insertion <= entry->offset)
+                    delta = branches[next++].growth;
+                entry->offset += delta;
+            }
+            for (unsigned i = first_fix; i < self->code->fix_count; ++i)
+                self->code->fixups[i].offset = relaxed_offset(branches, count, (unsigned)self->code->fixups[i].offset);
+            self->code->size += growth;
         }
-        return 1;
+
+        bind_machine_branches(self, branches, count, offsets, jump, jump_size, 1);
     }
 
     void incoming_parameters()
@@ -2544,7 +2757,7 @@ impl Emitter {
         self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
     }
 
-    int generate(const types::Module *m, MachineBranch *pending, int allow_direct, CallLayouts *layouts)
+    void generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts)
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
@@ -2711,7 +2924,7 @@ impl Emitter {
                     self->edge(&op->payload.edges[0], op->loc, fallthrough);
                     break;
                 case types::CBR:
-                    jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, &pending[jump_count], allow_direct);
+                    jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, &pending[jump_count]);
                     break;
                 case types::ALLOC:
                     break;
@@ -2756,26 +2969,25 @@ impl Emitter {
                 }
             }
         }
-        int fits = self->select_machine_branches(pending, jump_count, offsets);
-        if (fits) {
-            a = first_fix;
-            for (i = first_fix; i < self->code->fix_count; ++i) {
-                types::Fixup *fix = &self->code->fixups[i];
-                if (fix->kind != types::FIX_BLOCK)
-                    self->code->fixups[a++] = *fix;
-                else
-                    self->patch("jump", fix->loc, fix->offset, offsets[fix->target], 0, 0);
+        self->select_machine_branches(pending, jump_count, offsets, first_fix);
+        a = first_fix;
+        for (i = first_fix; i < self->code->fix_count; ++i) {
+            types::Fixup *fix = &self->code->fixups[i];
+            if (fix->kind != types::FIX_BLOCK) {
+                self->code->fixups[a++] = *fix;
+            } else {
+                unsigned destination = relaxed_offset(pending, jump_count, (unsigned)offsets[fix->target]);
+                self->patch("jump", fix->loc, fix->offset, destination, 0, 0);
             }
-            self->code->fix_count = a;
-            f->size = self->code->size - f->offset;
         }
+        self->code->fix_count = a;
+        f->size = self->code->size - f->offset;
         self->preserved = 0;
         abi::host_resize(self->locations, 0);
         self->locations = nullptr;
         abi::host_resize(self->objects, 0);
         abi::host_resize(branches, 0);
         abi::host_resize(fusions, 0);
-        return fits;
     }
 }
 
@@ -3106,17 +3318,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
             continue;
         e.reserve = e.frame = e.save_link = 0;
         machine_reset(&machine);
-        types::size_t offset = code->size;
-        unsigned first_fix = code->fix_count;
-        if (!e.generate(m, branches, m->optimization == types::OPT_BASIC, &layouts)) {
-            /* An out-of-range direct edge needs a local conditional and an ordinary
-               jump. Discard this function's tentative layout and fixups. */
-            code->size = offset;
-            code->fix_count = first_fix;
-            machine_reset(&machine);
-            e.reserve = e.frame = e.save_link = 0;
-            e.generate(m, branches, 0, &layouts);
-        }
+        e.generate(m, branches, &layouts);
         machine_select_fusions(&machine, target);
         machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);

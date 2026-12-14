@@ -199,6 +199,52 @@ sed 's/0x100000/0xfff00000/;s/0x80040000/0xff000000/;s/0x80080000/0xff001000/;s/
 sed 's/0x80000000/0x10000/g' "$tmp/far.layout" > "$tmp/invalid.layout"
 reject 'operands outside target encoding range: addr.high' link --entry-symbol=_start --memory-layout="$tmp/invalid.layout" "$tmp/support.o" "$tmp/start.o"
 
+# The fixed BSS address sits at the split address limit when both conditional
+# branches use their long form. Shortening the nearby branch moves the address
+# instruction earlier and puts the high part of the displacement out of range.
+cat > "$tmp/branch-boundary.layout" <<'LAYOUT'
+memory 1;
+ram 0x10000 0x90000000;
+text 0x10000;
+rodata 0x20000;
+data 0x30000;
+bss 0x80010000;
+stack 0x80020000 0x10000;
+LAYOUT
+cat > "$tmp/branch-boundary.ir" <<'IR'
+ir 1
+target riscv64-none-lp64
+global @padding bss 2568, 4;
+global @fixed bss 8, 4;
+func @_start(%first: i32, %second: i32, %out: ptr) -> i32 {
+entry:
+  cbr i32 %first, middle, far
+middle:
+  cbr i32 %second, near, skip
+near:
+  store volatile i64 %out, 99, align 8
+  br skip
+skip:
+IR
+awk 'BEGIN { for (i = 0; i < 380; ++i) printf "  store volatile i64 %%out, %d, align 8\n", i }' \
+    >> "$tmp/branch-boundary.ir"
+cat >> "$tmp/branch-boundary.ir" <<'IR'
+  %where = addr @fixed
+  store volatile i64 %where, 1, align 8
+  %pad = addr @padding
+  store volatile i64 %pad, 1, align 8
+  ret 1
+far:
+  ret 2
+}
+IR
+link -O1 --entry-symbol=_start --memory-layout="$tmp/branch-boundary.layout" "$tmp/branch-boundary.ir" \
+    -o "$tmp/branch-boundary-direct"
+"$ccx" --emit=obj -O1 "$tmp/branch-boundary.ir" -o "$tmp/branch-boundary.o"
+link --entry-symbol=_start --memory-layout="$tmp/branch-boundary.layout" "$tmp/branch-boundary.o" \
+    -o "$tmp/branch-boundary-linked"
+cmp "$tmp/branch-boundary-direct" "$tmp/branch-boundary-linked"
+
 # Layout changes re-link the same cached module object and move the entry address.
 cat > "$tmp/boot.ccx" <<'CCX'
 module board.boot;
