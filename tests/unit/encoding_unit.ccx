@@ -355,8 +355,16 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             return "Mach-O link reads the libSystem install name and symbols";
         abi::host_resize(table, 0);
         abi::host_resize(imports, 0);
+        const char host_statx[] = "\nsyscall SYS_HOST_STATX ";
+        const char *host_call = base;
+        while (*host_call && abi::strncmp(host_call, host_statx, sizeof host_statx - 1))
+            ++host_call;
+        const char *after = *host_call ? abi::strchr(host_call + 1, '\n') : nullptr;
+        if (!after)
+            return "Linux rule source declares the host statx call";
         abi::digest_init(&state);
-        abi::digest_update(&state, base, (types::size_t)(core_end - base));
+        abi::digest_update(&state, base, (types::size_t)(host_call + 1 - base));
+        abi::digest_update(&state, after + 1, (types::size_t)(core_end - (after + 1)));
         abi::digest_finish(&state, digest);
         if (abi::memcmp(digest, target->rule_source, sizeof digest) || zero_digest(target->object_profiles[types::TARGET_PROFILE_COMPILE]))
             return "Mach-O target records its rule source and object profile";

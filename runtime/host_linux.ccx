@@ -1,6 +1,8 @@
 module runtime.host_linux;
 
-enum { CLOCK_MONOTONIC = 1, SIGNAL_BLOCK = 0, SIGNAL_SET_MASK = 2 };
+import ccx.abi as abi;
+
+enum { CLOCK_MONOTONIC = 1, SIGNAL_BLOCK = 0, SIGNAL_SET_MASK = 2, AT_FDCWD = -100, STATX_INO = 0x100 };
 
 extern "C" int *__errno_location(void);
 extern "C" int chmod(const char *path, unsigned mode);
@@ -8,6 +10,7 @@ extern "C" int mkdir(const char *path, unsigned mode);
 extern "C" unsigned long host_platform_clock_ns(int monotonic);
 extern "C" int sched_getaffinity(int pid, unsigned long size, void *mask);
 extern "C" int sigprocmask(int how, const void *set, void *old_set);
+extern "C" int statx(int directory, const char *path, int flags, unsigned mask, void *result);
 
 extern "C" int host_platform_test_signal_mask(void *saved, int block)
 {
@@ -25,6 +28,17 @@ extern "C" const char *host_platform_executable_path(char *buffer, unsigned capa
     (void)buffer;
     (void)capacity;
     return "/proc/self/exe";
+}
+
+extern "C" unsigned host_path_key(const char *path, char *key, unsigned capacity)
+{
+    /* The Linux statx ABI places stx_ino at 0x20 and stx_dev_{major,minor} at 0x88. */
+    unsigned long info[32] = {0};
+    if (capacity < 16 || statx(AT_FDCWD, path, 0, STATX_INO, info) || !(info[0] & STATX_INO))
+        return 0;
+    abi::memcpy(key, &info[4], 8);
+    abi::memcpy(key + 8, &info[17], 8);
+    return 16;
 }
 
 extern "C" int host_platform_set_mode(const char *path, unsigned mode)

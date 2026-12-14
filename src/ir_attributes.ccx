@@ -2718,6 +2718,108 @@ static void *zero_index(unsigned count, types::size_t width)
     return data;
 }
 
+static const types::MetaValue *source_field(const types::MetaPool *pool, const types::MetaNode *entry, const char *name)
+{
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, entry->fields, &count);
+    for (unsigned i = 0; i < count; ++i)
+        if (name_matches(pool, fields[i].name, name))
+            return &fields[i].value;
+    return nullptr;
+}
+
+extern "C" void ir_meta_map_prepare(types::MetaMap *map, types::Module *m, const char *path)
+{
+    source::Location loc = {path, 0, 0};
+    types::MetaPool *pool = abi::ir_meta_module_pool(m);
+    map->path = bytes(pool, path, (unsigned)abi::strlen(path), loc);
+    map->key_count = pool->nodes.count;
+    if (!map->key_count)
+        return;
+    map->keys = zero_index(map->key_count, sizeof *map->keys);
+    unsigned *roots = zero_index(map->key_count, sizeof *roots);
+    unsigned *ordinals = zero_index(map->key_count, sizeof *ordinals);
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = m->functions[i];
+        unsigned root = f->declared ? 0 : origin(pool, f->anchor);
+        if (root) {
+            map->keys[root - 1].symbol = bytes(pool, f->name, (unsigned)abi::strlen(f->name), f->loc);
+            map->keys[root - 1].ordinal = 1;
+            roots[root - 1] = root;
+            ordinals[root - 1] = 1;
+        }
+    }
+    /* The frontend creates lexical constructs before their children and adds
+       block/parameter/operation nodes during binding. Only lexical constructs
+       get ordinals. Lowered nodes keep the enclosing construct's key. */
+    for (unsigned i = 0; i < map->key_count; ++i) {
+        const types::MetaNode *entry = view_node(pool, i + 1);
+        unsigned parent = entry->parent;
+        if (!parent || entry->discarded || parent > i || !roots[parent - 1])
+            continue;
+        unsigned root = roots[parent - 1];
+        roots[i] = root;
+        map->keys[i] = map->keys[parent - 1];
+        if (name_matches(pool, entry->kind, "src.construct")) {
+            const types::MetaValue *kind = source_field(pool, entry, "kind");
+            if (kind && !name_matches(pool, (unsigned)kind->a, "parameter") &&
+                !name_matches(pool, (unsigned)kind->a, "basic block"))
+                map->keys[i].ordinal = ++ordinals[root - 1];
+        }
+    }
+    abi::host_resize(roots, 0);
+    abi::host_resize(ordinals, 0);
+}
+
+extern "C" void ir_meta_map_add(types::MetaMap *map, unsigned first, unsigned end, unsigned anchor, unsigned origin)
+{
+    reserve(&map->ranges, 1, sizeof(types::MetaMapRange), (source::Location){0});
+    types::MetaMapRange *ranges = map->ranges.data;
+    ranges[map->ranges.count++] = (types::MetaMapRange){first, end, anchor, origin};
+}
+
+extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaMap *map, types::uint64_t base,
+                                 void *writer, AppendAttribute append)
+{
+    append(writer, "module ");
+    write_bytes(pool, map->path, writer, append, 0, 1);
+    append(writer, "\n");
+    const types::MetaMapRange *ranges = map->ranges.data;
+    for (unsigned i = 0; i < map->ranges.count; ++i) {
+        const types::MetaMapRange *range = &ranges[i];
+        unsigned id = range->origin;
+        const types::MetaNode *entry = view_node(pool, id);
+        /* Inline wrappers carry the callee's origin and a separate call site. */
+        while (entry && name_matches(pool, entry->kind, "x.inline_origin")) {
+            const types::MetaValue *source = source_field(pool, entry, "source");
+            id = source ? (unsigned)source->a : 0;
+            entry = view_node(pool, id);
+        }
+        if (!entry || id > map->key_count || !map->keys[id - 1].symbol)
+            continue;
+        const types::MetaValue *loc = source_field(pool, entry, "loc");
+        if (!loc || loc->tag != types::META_LOCATION)
+            continue;
+        const types::MetaMapKey *key = &map->keys[id - 1];
+        write_unsigned(writer, append, base + range->first);
+        append(writer, " ");
+        write_unsigned(writer, append, base + range->end);
+        append(writer, " ");
+        write_unsigned(writer, append, range->anchor);
+        append(writer, " ");
+        write_bytes(pool, key->symbol, writer, append, 0, 1);
+        append(writer, " ");
+        write_unsigned(writer, append, key->ordinal);
+        append(writer, " ");
+        write_bytes(pool, (unsigned)loc->a, writer, append, 0, 1);
+        append(writer, " ");
+        write_unsigned(writer, append, loc->b >> 32);
+        append(writer, " ");
+        write_unsigned(writer, append, (unsigned)loc->b);
+        append(writer, "\n");
+    }
+}
+
 /* Reverse queries take a verified module at a pass boundary. The pool owns
    the index and invalidates it on attachment edits and IR changes. */
 static const types::MetaIndex *indexed(const types::Module *m)

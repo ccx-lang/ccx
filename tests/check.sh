@@ -31,6 +31,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 sh tests/bare_elf.sh "$ccx"
 sh tests/wasm.sh "$ccx" --compile-only
 sh tests/ir_attributes.sh "$ccx"
+python3 tests/meta_map.py "$ccx"
 sh tests/ir_facts.sh "$ccx"
 
 # Argument errors must retain their exit status and diagnostics before reading inputs or

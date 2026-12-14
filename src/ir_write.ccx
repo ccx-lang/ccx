@@ -314,6 +314,36 @@ static void append_attribute_text(void *writer, const char *text)
     out->append(text);
 }
 
+extern "C" void ir_meta_map_write(const char *path, const types::Module *m, const types::MetaMap *map,
+                                  const char *space, types::uint64_t base, const void *image, types::size_t size)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned char hash[types::DIGEST_SIZE];
+    char digest_text[2 * types::DIGEST_SIZE + 1];
+    types::Digest digest;
+    Text text = {0};
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, image, size);
+    abi::digest_finish(&digest, hash);
+    for (unsigned i = 0; i < sizeof hash; ++i) {
+        digest_text[2 * i] = hex[hash[i] >> 4];
+        digest_text[2 * i + 1] = hex[hash[i] & 15];
+    }
+    digest_text[2 * sizeof hash] = 0;
+    text.append("ccx-meta-map 1\nsha256 ");
+    text.append(digest_text);
+    text.append("\ntarget ");
+    text.append(m->target);
+    text.append("\naddress-space ");
+    text.append(space);
+    text.append("\ntext-base ");
+    text.decimal(base);
+    text.append("\n");
+    abi::ir_meta_map_rows(m->attributes, map, base, &text, append_attribute_text);
+    abi::host_write(path, text.data, text.size, 0);
+    abi::host_resize(text.data, 0);
+}
+
 static unsigned char *ir_image(const types::Module *m, types::size_t *size, types::size_t limit,
                                types::MetaPrint print_attributes)
 {

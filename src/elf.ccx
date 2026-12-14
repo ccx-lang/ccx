@@ -247,6 +247,11 @@ static void write_named_symbols(unsigned char *symbols, unsigned char *strings, 
     }
 }
 
+extern "C" types::uint64_t elf_executable_text_base(void)
+{
+    return LOAD_ADDRESS + EXE_TEXT;
+}
+
 static unsigned char *elf_image_at(const types::Target *target, const types::Module *module, types::Code *code,
                          int executable, const ElfPlacement *placement, types::size_t *image_length)
 {
@@ -263,7 +268,7 @@ static unsigned char *elf_image_at(const types::Target *target, const types::Mod
     types::size_t i, sym_size, next_name = 1, str_size = 1;
     types::size_t text = placement ? PAGE : executable ? EXE_TEXT : OBJECT_TEXT;
     types::uint64_t base = executable && !placement ? LOAD_ADDRESS : 0;
-    types::uint64_t text_addr = placement ? placement->text : executable ? base + text : 0;
+    types::uint64_t text_addr = placement ? placement->text : executable ? elf_executable_text_base() : 0;
     int linux_start = executable && !placement;
     types::size_t end_rx, end_file, end_rw, symtab, strtab, shstrtab, rela, profile, types, shoff, image_size;
     types::size_t pairs = 0, anchors = 0;

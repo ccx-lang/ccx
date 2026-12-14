@@ -1,12 +1,18 @@
 module runtime.host_darwin;
 
+import ccx.abi as abi;
 import ccx.types as types;
 
-enum { CLOCK_MONOTONIC = 6, SIGNAL_BLOCK = 1, SIGNAL_SET_MASK = 3 };
+enum {
+    CLOCK_MONOTONIC = 6, SIGNAL_BLOCK = 1, SIGNAL_SET_MASK = 3,
+    ATTR_BIT_MAP_COUNT = 5, ATTR_CMN_DEVID = 0x2, ATTR_CMN_FILEID = 0x02000000
+};
 
 extern "C" int *__error(void);
 extern "C" int _NSGetExecutablePath(char *buffer, types::uint32_t *capacity);
 extern "C" int chmod(const char *path, types::uint16_t mode);
+extern "C" int getattrlist(const char *path, void *attributes, void *result, types::size_t capacity,
+                          unsigned long options);
 extern "C" int mkdir(const char *path, types::uint16_t mode);
 extern "C" unsigned long host_platform_clock_ns(int monotonic);
 extern "C" int sysctlbyname(const char *name, void *value, types::size_t *size, void *replacement,
@@ -27,6 +33,22 @@ extern "C" int host_platform_error(void)
 extern "C" const char *host_platform_executable_path(char *buffer, unsigned capacity)
 {
     return _NSGetExecutablePath(buffer, &capacity) == 0 ? buffer : nullptr;
+}
+
+extern "C" unsigned host_path_key(const char *path, char *key, unsigned capacity)
+{
+    const unsigned identity = ATTR_CMN_DEVID | ATTR_CMN_FILEID;
+    const unsigned returned_attributes = 0x80000000U;
+    /* The first attrlist word holds the 16-bit bitmap count and reserved bits.
+       The result has its byte count, five returned bitmaps, then the device
+       number and the file ID, packed on four-byte boundaries. */
+    unsigned attributes[6] = {ATTR_BIT_MAP_COUNT, returned_attributes | identity, 0, 0, 0, 0};
+    unsigned result[9];
+    if (capacity < 12 || getattrlist(path, attributes, result, sizeof result, 0) ||
+        result[0] != sizeof result || (result[1] & identity) != identity)
+        return 0;
+    abi::memcpy(key, &result[6], 12);
+    return 12;
 }
 
 extern "C" int host_platform_set_mode(const char *path, unsigned mode)

@@ -43,6 +43,8 @@ qemu-riscv64 build/example-rv64
 
 macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
 
+直接编译单文件模块时，为原生对象、裸码或 Linux ELF 可执行文件加上 `--meta-map=FILE` 可导出机器指令到源码行列的映射。[原生源码地址映射](DESIGN.md#原生源码地址映射)
+
 ## 受管堆示例
 
 在 Apple Silicon macOS 上，从仓库根目录编译并运行 [完整示例](examples/managed_heap.ccx)。
