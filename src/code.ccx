@@ -151,7 +151,7 @@ static int can_allocate(const types::Function *f, int allow_calls)
 }
 
 typedef struct {
-    unsigned base, count;
+    unsigned base, count, load, accumulate;
     const types::Value *initial;
 } VectorSum;
 
@@ -327,6 +327,8 @@ static int find_vector_sum(VectorSum *sum, const types::Function *f, const types
 
     sum->base = t->registers.args[base];
     sum->count = t->registers.args[count];
+    sum->load = load->anchor;
+    sum->accumulate = add->anchor;
     return 1;
 }
 
@@ -1099,6 +1101,31 @@ static void machine_encode(const MachineFunction *machine, const types::Target *
             }
         } else if (instruction->kind != MACHINE_BRANCH_GAP) {
             abi::fail((source::Location){0}, "unresolved machine instruction", nullptr);
+        }
+    }
+}
+
+static void machine_map(const MachineFunction *machine, const types::Target *target, types::MetaMap *map)
+{
+    unsigned range = 0, origin = 0;
+    for (unsigned i = 0; i < machine->count; ++i) {
+        const MachineInstruction *entry = machine_instruction(machine, i);
+        while (range < machine->origin_count && machine->origins[range].first <= entry->anchor)
+            origin = machine->origins[range++].origin;
+        if (!origin)
+            continue;
+        if (entry->kind == MACHINE_RULE) {
+            unsigned size = abi::target_bytes(target, &target->rules.entries[entry->rule]);
+            abi::ir_meta_map_add(map, entry->offset, entry->offset + size, entry->anchor, origin);
+        } else if (entry->kind == MACHINE_COPY) {
+            const MachineCopyUse *copy = &entry->selection.copy;
+            unsigned base = machine_instruction(machine, copy->first)->offset;
+            for (unsigned j = copy->first; j < copy->end; ++j) {
+                const MachineInstruction *part = machine_instruction(machine, j);
+                unsigned offset = entry->offset + (part->offset - base);
+                unsigned size = abi::target_bytes(target, &target->rules.entries[part->rule]);
+                abi::ir_meta_map_add(map, offset, offset + size, entry->anchor + (j - copy->first), origin);
+            }
         }
     }
 }
@@ -2810,7 +2837,7 @@ impl Emitter {
         }
     }
 
-    void vector_sum(VectorSum sum)
+    void vector_sum(VectorSum sum, const types::MetaPool *attributes)
     {
         const types::Target *t = self->target;
         source::Location loc = self->function->loc;
@@ -2828,6 +2855,8 @@ impl Emitter {
 
         self->emit("sum.copy", loc, cursor, sum.base);
         self->emit("sum.zero", loc, 0, 0);
+        /* The chunk rules fuse loads and additions from the accumulation. */
+        machine_source(self->machine, attributes, sum.accumulate);
         if (t->optimization.vector_sum_interleave) {
             self->emit("sum.pair.groups", loc, counter, sum.count);
             types::size_t single_chunk = self->code->size;
@@ -2870,22 +2899,27 @@ impl Emitter {
         types::size_t no_tail = self->code->size;
         self->emit("sum.none", loc, counter, 0);
         types::size_t loop = self->code->size;
+        machine_source(self->machine, attributes, sum.load);
         self->emit("sum.tail_load", loc, t->result, cursor);
+        machine_source(self->machine, attributes, sum.accumulate);
         self->emit_rule(add, loc, total, total, t->result, 0);
         self->emit("sum.decrement", loc, counter, 0);
         types::size_t back = self->code->size;
         self->emit("sum.more", loc, counter, 0);
         self->patch("sum.more", loc, back, loop, counter, 1);
         self->patch("sum.none", loc, no_tail, self->code->size, counter, 1);
+        machine_source(self->machine, attributes, self->function->anchor);
         self->emit("sum.copy", loc, t->result, total);
         self->emit("sum.return", loc, 0, 0);
         /* Preserve alignment within the fallback and subsequent functions. */
+        machine_source(self->machine, nullptr, 0);
         while ((self->code->size - self->function->offset) % t->optimization.vector_sum_alignment)
             self->emit("sum.pad", loc, 0, 0);
         types::size_t fallback = self->code->size;
         self->patch("sum.none", loc, short_input, fallback, counter, 1);
         self->patch("sum.more", loc, count_overflow, fallback, total, 1);
         self->patch("sum.overflow", loc, end_overflow, fallback, 0, 0);
+        machine_source(self->machine, attributes, self->function->anchor);
     }
 
     void bind_block_offsets(MachineBranch *pending, unsigned jump_count, const types::size_t *offsets,
@@ -2922,7 +2956,7 @@ impl Emitter {
         if (!f->check_count && m->optimization == types::OPT_BASIC && t->optimization.vector_sum_alignment) {
             VectorSum sum;
             if (find_vector_sum(&sum, f, t))
-                self->vector_sum(sum);
+                self->vector_sum(sum, m->attributes);
         }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
         if (!f->check_count && m->optimization == types::OPT_BASIC && t->registers.leaf &&
@@ -3446,7 +3480,8 @@ extern "C" types::size_t code_data(types::Code *code, types::Storage storage, so
     return offset;
 }
 
-extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
+extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const types::Target *target,
+                                      int executable, int relocatable, types::MetaMap *map)
 {
     Emitter e = {0};
     MachineFunction machine = {0};
@@ -3476,6 +3511,8 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
         machine_select_fusions(&machine, target);
         machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);
+        if (map)
+            machine_map(&machine, target, map);
     }
     machine_release(&machine);
     abi::host_resize(layouts.direct, 0);
@@ -3502,4 +3539,9 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
         const types::size_t storage[types::STORAGE_COUNT] = {0};
         abi::code_resolve(code, target, m, 0, 0, storage);
     }
+}
+
+extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
+{
+    compile_with_meta_map(code, m, target, executable, relocatable, nullptr);
 }

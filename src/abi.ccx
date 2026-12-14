@@ -86,6 +86,12 @@ export extern "C" void ir_meta_synthesize(types::MetaPool *pool, unsigned id);
 export extern "C" types::MetaPool *ir_meta_module_pool(types::Module *module);
 export extern "C" unsigned ir_meta_new_anchor(types::MetaPool *pool, types::MetaEntity entity, source::Location loc);
 export extern "C" unsigned ir_meta_origin_node(const types::MetaPool *pool, unsigned owner);
+export extern "C" void ir_meta_map_prepare(types::MetaMap *map, types::Module *m, const char *path);
+export extern "C" void ir_meta_map_add(types::MetaMap *map, unsigned first, unsigned end, unsigned anchor, unsigned origin);
+export extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaMap *map, types::uint64_t base,
+                                        void *writer, void (*append)(void *, const char *));
+export extern "C" void ir_meta_map_write(const char *path, const types::Module *module, const types::MetaMap *map,
+                                         const char *space, types::uint64_t base, const void *image, types::size_t size);
 export extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, unsigned owner, const char *kind);
 export extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, types::MetaEntity entity,
                                      const char *kind, types::MetaValue value, source::Location loc);
@@ -205,6 +211,9 @@ export extern "C" void code_start(types::Code *code, const types::Target *target
 export extern "C" void code_rv64_virt_start(types::Code *code, const types::Target *target, source::Location loc,
                              unsigned stack, unsigned bss_start, unsigned bss_end, unsigned boot);
 export extern "C" void compile(types::Code *code, types::Module *module, const types::Target *target, int executable, int relocatable);
+export extern "C" void compile_with_meta_map(types::Code *code, types::Module *module, const types::Target *target,
+                                            int executable, int relocatable, types::MetaMap *map);
+export extern "C" types::uint64_t elf_executable_text_base(void);
 export extern "C" unsigned char *elf_image(const types::Target *target, const types::Module *module, types::Code *code,
                          int executable, types::size_t *image_length);
 export extern "C" void elf_link(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -291,6 +300,7 @@ export extern "C" char *host_read(const char *path);
 export extern "C" unsigned char *host_read_cache(const char *path, types::size_t *size);
 /* Read the real executable path even if the program was started through a symlink. */
 export extern "C" int host_resolved_executable(char *path, unsigned capacity);
+export extern "C" unsigned host_path_key(const char *path, char *key, unsigned capacity);
 export extern "C" unsigned char *host_executable_bytes(const char *program, types::size_t *size);
 export extern "C" void host_cache_directory(const char *path);
 export extern "C" void host_publish_cache(const char *path, const void *bytes, types::size_t size);

@@ -10,7 +10,7 @@ enum {
     OPT_INPUT, OPT_TARGET, OPT_TARGET_PATH, OPT_OUTPUT, OPT_EMIT, OPT_LEVEL, OPT_COVERAGE,
     OPT_IMPORT_LIBRARY, OPT_WASM_EXPORT, OPT_RUNTIME, OPT_STARTUP, OPT_ENTRY, OPT_LAYOUT,
     OPT_CACHE, OPT_STATS, OPT_LIST, OPT_MUTATE, OPT_BATCH, OPT_SCORE, OPT_FILTER, OPT_RUNNER,
-    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPT_IR_META, OPT_CHECK_FACTS, OPTION_COUNT
+    OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPT_IR_META, OPT_META_MAP, OPT_CHECK_FACTS, OPTION_COUNT
 };
 
 static const struct args::Option compile_options[] = {
@@ -20,6 +20,7 @@ static const struct args::Option compile_options[] = {
     {"-o", OPT_OUTPUT, args::NEXT_VALUE},
     {"--emit=", OPT_EMIT, args::INLINE_VALUE},
     {"--ir-meta=", OPT_IR_META, args::INLINE_VALUE},
+    {"--meta-map=", OPT_META_MAP, args::INLINE_VALUE},
     {"--check-facts", OPT_CHECK_FACTS, args::FLAG},
     {"-O", OPT_LEVEL, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
@@ -278,7 +279,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
             continue;
         }
         if ((arg.id < OPT_RUNTIME || arg.id > OPT_LAYOUT) &&
-            ((arg.id == OPT_COVERAGE && !*arg.value) || !first_use(&arg, seen)))
+            (((arg.id == OPT_COVERAGE || arg.id == OPT_META_MAP) && !*arg.value) || !first_use(&arg, seen)))
             abi::fail(loc, "unsupported or duplicate argument", arg.text);
         switch (arg.id) {
         case OPT_INPUT: compile->mode = arg.value; break;
@@ -293,6 +294,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
         case OPT_LEVEL: compile->optimization = optimization_level(&arg); break;
         case OPT_CHECK_FACTS: compile->check_facts = 1; break;
         case OPT_COVERAGE: compile->coverage_map = arg.value; break;
+        case OPT_META_MAP: compile->meta_map = arg.value; break;
         case OPT_RUNTIME: abi::set_elf_option(&compile->link, "runtime", arg.value, loc); break;
         case OPT_STARTUP: abi::set_elf_option(&compile->link, "startup", arg.value, loc); break;
         case OPT_ENTRY: abi::set_elf_option(&compile->link, "entry-symbol", arg.value, loc); break;
@@ -302,7 +304,7 @@ extern "C" void ccx_cli_read_compile(int argc, char **argv, struct cli::CompileC
     if (!compile->input_count || !compile->output)
         abi::fail(loc, "usage",
              "ccx --input=module|ir|obj [--target=ID] [--target-file=FILE] --emit=ir|obj|exe|bin [--import-library=FILE] "
-             "[--ir-meta=none|code|origin|all] [--check-facts] "
+             "[--ir-meta=none|code|origin|all] [--meta-map=FILE] [--check-facts] "
              "[--runtime=none --startup=none|rv64.virt --entry-symbol=SYMBOL --memory-layout=FILE] "
              "[--wasm-export=NAME=SYMBOL] [--coverage-map=FILE] [-O0|-O1] INPUT... -o OUTPUT");
     if (seen[OPT_IR_META] && abi::strcmp(compile->format, "ir"))

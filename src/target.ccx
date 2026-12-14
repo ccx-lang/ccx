@@ -565,6 +565,7 @@ static void validate_rules(const types::Target *t, source::Location loc)
 
 typedef struct {
     unsigned instructions, rules;
+    const char *host_syscalls, *after_syscalls;
 } CoreRuleCounts;
 
 static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
@@ -601,11 +602,18 @@ static void import_rules(types::Target *t, types::Parser *p)
     t->instructions.count = core.instructions;
     t->rules = base->rules;
     t->rules.count = core.rules;
+    abi::strcpy(t->rules.source_target, id);
     /* Allocation settings belong to the importing target. */
     for (unsigned i = 0; i < t->instructions.count; ++i)
         t->instructions.entries[i].direct = 0;
     abi::digest_init(&digest);
-    abi::digest_update(&digest, text, (types::size_t)(profile_end - text));
+    /* The importing target does not expose the Linux compiler's host calls. */
+    if (core.host_syscalls) {
+        abi::digest_update(&digest, text, (types::size_t)(core.host_syscalls - text));
+        abi::digest_update(&digest, core.after_syscalls, (types::size_t)(profile_end - core.after_syscalls));
+    } else {
+        abi::digest_update(&digest, text, (types::size_t)(profile_end - text));
+    }
     abi::digest_finish(&digest, t->rule_source);
     abi::host_resize(text, 0);
     abi::host_resize(path, 0);
@@ -936,18 +944,29 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->unaligned_memory = 1;
         abi::expect(p, ";");
     }
-    while (abi::take(p, "syscall")) {
+    const char *host_syscalls = nullptr;
+    for (const char *declaration = p->token_start; abi::take(p, "syscall"); declaration = p->token_start) {
         unsigned index = t->syscall_count++;
         if (index == types::MAX_TARGET_SYSCALLS)
             abi::fail(p->loc, "too many target system calls", t->name);
         abi::name(p, t->syscall_names[index]);
         if (abi::strcmp(t->os, "linux"))
             abi::fail(p->loc, "system call declarations require a Linux platform", t->name);
+        if (!abi::strncmp(t->syscall_names[index], "SYS_HOST_", sizeof "SYS_HOST_" - 1)) {
+            if (!host_syscalls)
+                host_syscalls = declaration;
+        } else if (host_syscalls) {
+            abi::fail(p->loc, "host system calls must follow ordinary system calls", t->syscall_names[index]);
+        }
         for (i = 0; i < index; ++i)
             if (!abi::strcmp(t->syscall_names[i], t->syscall_names[index]))
                 abi::fail(p->loc, "duplicate target system call", t->syscall_names[index]);
         t->syscall_numbers[index] = abi::bounded(p, 2147483647);
         abi::expect(p, ";");
+    }
+    if (core) {
+        core->host_syscalls = host_syscalls;
+        core->after_syscalls = p->token_start;
     }
     imports[0] = p->token_start;
     while (abi::take(p, "libsystem")) {
@@ -978,8 +997,10 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         parse_instruction(t, p);
     while (abi::take(p, "rule"))
         parse_rule(t, p);
-    if (core)
-        *core = (CoreRuleCounts){t->instructions.count, t->rules.count};
+    if (core) {
+        core->instructions = t->instructions.count;
+        core->rules = t->rules.count;
+    }
     const char *configuration = p->token_start;
     if (abi::take(p, "abi.leaf.registers"))
         parse_register_allocation(t, p, regs);

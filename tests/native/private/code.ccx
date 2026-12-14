@@ -310,9 +310,19 @@ void replays_argument_copy_with_wide_immediates(void)
     emitter.code = code;
     emitter.machine = &machine;
     emitter.wide_immediates = 1;
+    source::Location first_loc = {"calls.ccx", 3, 1}, replay_loc = {"calls.ccx", 4, 1};
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned first_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, first_loc);
+    unsigned replay_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, replay_loc);
+    unsigned first_origin = abi::ir_meta_source_construct(pool, "call", 0, first_loc);
+    unsigned replay_origin = abi::ir_meta_source_construct(pool, "call", 0, replay_loc);
+    abi::ir_meta_attach_source(pool, first_anchor, first_origin, first_loc);
+    abi::ir_meta_attach_source(pool, replay_anchor, replay_origin, replay_loc);
+    machine_source(&machine, pool, first_anchor);
     emitter.copy_argument(&argument, object, 65536);
     unsigned first_count = machine.count, first_size = (unsigned)code->size, wide = machine.last_wide;
     assert(wide && machine_instruction(&machine, wide)->kind == MACHINE_WIDE_PART);
+    machine_source(&machine, pool, replay_anchor);
     emitter.copy_argument(&argument, object, 65536);
     const MachineInstruction *replay = machine_instruction(&machine, machine.count - 1);
     assert(replay->kind == MACHINE_COPY && replay->selection.copy.end == first_count);
@@ -321,8 +331,24 @@ void replays_argument_copy_with_wide_immediates(void)
     machine_encode(&machine, &target, code->bytes);
     assert(abi::memcmp(code->bytes, code->bytes + first_size, first_size) == 0);
 
+    types::MetaMap map = {0};
+    machine_map(&machine, &target, &map);
+    assert(map.ranges.count == 2 * first_count);
+    const types::MetaMapRange *ranges = map.ranges.data;
+    unsigned template_first = replay->selection.copy.first;
+    for (unsigned i = 0; i < first_count; ++i) {
+        assert(ranges[i].origin == first_origin && ranges[first_count + i].origin == replay_origin);
+        assert(ranges[first_count + i].first == ranges[i].first + first_size);
+        assert(ranges[first_count + i].end == ranges[i].end + first_size);
+        /* The load of the argument precedes the reused template. */
+        unsigned anchor = i < template_first ? machine_instruction(&machine, first_count + i)->anchor
+                                             : replay->anchor + i - template_first;
+        assert(ranges[first_count + i].anchor == anchor);
+    }
+    abi::host_resize(map.ranges.data, 0);
     machine_release(&machine);
     abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }

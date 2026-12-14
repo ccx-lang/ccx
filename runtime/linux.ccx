@@ -16,7 +16,7 @@ extern "C" int strncmp(const char *left, const char *right, size_t n);
 enum {
     AT_CURRENT_DIRECTORY = -100, ERROR_NOT_FOUND = 2, ERROR_INTERRUPTED = 4, ERROR_EXISTS = 17,
     ERROR_NOT_DIRECTORY = 20, OPEN_READ = 0, OPEN_WRITE = 1, OPEN_CREATE = 64, OPEN_EXCLUSIVE = 128,
-    OPEN_TRUNCATE = 512,
+    OPEN_TRUNCATE = 512, STATX_INO = 0x100,
     SEEK_START = 0, SEEK_END = 2, PROT_READ_WRITE = 3, MAP_PRIVATE_ANONYMOUS = 34,
     MAX_INPUT_SIZE = 16 * 1024 * 1024, CLOCK_MONOTONIC = 1
 };
@@ -325,6 +325,19 @@ extern "C" int host_resolved_executable(char *path, unsigned capacity)
         return 0;
     path[length] = 0;
     return 1;
+}
+
+extern "C" unsigned host_path_key(const char *path, char *key, unsigned capacity)
+{
+    /* The Linux statx ABI places stx_ino at 0x20 and stx_dev_{major,minor} at 0x88. */
+    unsigned long info[32] = {0};
+    if (capacity < 16 ||
+        __ccx_syscall6(AT_CURRENT_DIRECTORY, (long)path, 0, STATX_INO, (long)info, 0, linux::SYS_HOST_STATX) ||
+        !(info[0] & STATX_INO))
+        return 0;
+    memcpy(key, &info[4], 8);
+    memcpy(key + 8, &info[17], 8);
+    return 16;
 }
 
 extern "C" unsigned char *host_executable_bytes(const char *program, size_t *size)
