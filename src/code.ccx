@@ -952,6 +952,37 @@ static void machine_append(MachineFunction *machine, unsigned rule, const types:
     machine_store_operands(instruction, operands);
 }
 
+static int machine_direct_operands(Emitter *emitter, const types::Rule *rule, unsigned inputs)
+{
+    /* A marked instruction reads its sources before writing the result. */
+    if (!emitter->locations || rule->count != 1)
+        return 0;
+    const types::RuleStep *step = &rule->steps[0];
+    if (!emitter->target->instructions.entries[step->instruction].direct ||
+        step->dynamic != (1U << inputs) - 1)
+        return 0;
+    for (unsigned i = 0; i < inputs; ++i)
+        if (step->bindings[i] != i)
+            return 0;
+    return 1;
+}
+
+static unsigned machine_bind_direct_operands(const types::Target *target, const types::Rule *rule,
+                                             types::int64_t *operands, const types::int64_t *scratch)
+{
+    if (abi::target_fits(target, rule, operands))
+        return 0;
+
+    /* Keep the rule and tell lowering which operand bindings changed. */
+    unsigned changed = 0;
+    for (unsigned i = 0; i < types::MAX_OPERANDS; ++i) {
+        if (operands[i] != scratch[i])
+            changed |= 1U << i;
+        operands[i] = scratch[i];
+    }
+    return changed;
+}
+
 static unsigned machine_fusion_rule(const types::Target *target, unsigned kind, unsigned logical)
 {
     if (kind == MACHINE_SHIFTED_LOGICAL)
@@ -1372,22 +1403,6 @@ impl Emitter {
         self->value_register(v, reg, OPERAND_SCRATCH);
     }
 
-    int direct_operands(const types::Rule *rule, unsigned inputs)
-    {
-        /* The target opts in only when register sources remain unchanged,
-           including when the result reuses a source's register. */
-        if (!self->locations || rule->count != 1)
-            return 0;
-        const types::RuleStep *step = &rule->steps[0];
-        if (!self->target->instructions.entries[step->instruction].direct ||
-            step->dynamic != (1U << inputs) - 1)
-            return 0;
-        for (unsigned i = 0; i < inputs; ++i)
-            if (step->bindings[i] != i)
-                return 0;
-        return 1;
-    }
-
     int fits_operands(const types::Rule *rule, unsigned first, unsigned second, types::int64_t third)
     {
         types::int64_t operands[types::MAX_OPERANDS] = {first, second, third};
@@ -1405,7 +1420,7 @@ impl Emitter {
         int immediate;
         const types::Rule *rule = binary_rule(self, op, &immediate);
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
-        int direct = self->direct_operands(rule, 3);
+        int direct = machine_direct_operands(self, rule, 3);
         unsigned result = direct ? self->assigned_register(op->result, a) : a;
         if (result != a && op->type == types::I32 && self->target->normalize_i32 &&
             !self->encodes("trunc.i32", op->loc, result, 0, 0))
@@ -1418,15 +1433,17 @@ impl Emitter {
             right = bindings[1];
         else
             right = self->value_register(&op->args[1], b, direct);
-        if (direct && !self->fits_operands(rule, result, left, right)) {
-            if (left != a)
+        if (direct) {
+            types::int64_t operands[types::MAX_OPERANDS] = {result, left, right, 0};
+            types::int64_t scratch[types::MAX_OPERANDS] = {a, a, immediate ? right : b, 0};
+            unsigned changed = machine_bind_direct_operands(self->target, rule, operands, scratch);
+            if (changed & (1U << 1))
                 self->read_value(&op->args[0], a);
-            if (!immediate) {
-                if ((unsigned)right != b)
-                    self->read_value(&op->args[1], b);
-                right = b;
-            }
-            result = left = a;
+            if (!immediate && (changed & (1U << 2)))
+                self->read_value(&op->args[1], b);
+            result = (unsigned)operands[0];
+            left = (unsigned)operands[1];
+            right = operands[2];
         }
         self->emit_rule(rule, op->loc, result, left, right, 0);
         self->canonical_i32(op->loc, result, op->type);
@@ -1614,7 +1631,7 @@ static void machine_select_loop_constants(Emitter *emitter, const LiveBlock *blo
             if (!fusion) {
                 int immediate;
                 const types::Rule *rule = binary_rule(emitter, op, &immediate);
-                if (!emitter->direct_operands(rule, 3) ||
+                if (!machine_direct_operands(emitter, rule, 3) ||
                     !emitter->fits_operands(rule, 31, 31, immediate ? op->args[1].data.integer : 31))
                     continue;
                 if (immediate)
@@ -2093,16 +2110,20 @@ impl Emitter {
             name = width == 4 ? "mem.load.i32" : "mem.load.i64";
 
         const types::Rule *rule = required(self->target, name, op->loc);
-        int direct = self->direct_operands(rule, 2);
+        int direct = machine_direct_operands(self, rule, 2);
         unsigned address = self->value_register(&op->args[0], a, direct);
         unsigned value = store ? self->value_register(&op->args[1], b, direct)
                        : direct ? self->assigned_register(op->result, a) : a;
-        if (direct && !self->fits_operands(rule, value, address, 0)) {
-            self->move_register(op->loc, a, address);
-            if (store)
+        if (direct) {
+            types::int64_t operands[types::MAX_OPERANDS] = {value, address, 0, 0};
+            types::int64_t scratch[types::MAX_OPERANDS] = {store ? b : a, a, 0, 0};
+            unsigned changed = machine_bind_direct_operands(self->target, rule, operands, scratch);
+            if (changed & (1U << 1))
+                self->move_register(op->loc, a, address);
+            if (store && (changed & (1U << 0)))
                 self->move_register(op->loc, b, value);
-            address = a;
-            value = store ? b : a;
+            value = (unsigned)operands[0];
+            address = (unsigned)operands[1];
         }
         self->emit_rule(rule, op->loc, value, address, 0, 0);
         if (!store)

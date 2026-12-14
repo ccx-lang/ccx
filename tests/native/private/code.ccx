@@ -3,6 +3,85 @@ module ccx.code;
 static types::Module module;
 
 #test
+void binds_direct_machine_operands_before_laying_out_repairs(void)
+{
+    const char *path = "targets/aarch64-macos-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::parser_init(&parser, "direct.ir", "ir 1\ntarget aarch64-macos-lp64\n"
+        "func @f(%x: i32, %out: ptr, %word: i64) -> i32 {\nentry:\n"
+        "  %sum = add.wrap.i32 %x, 4095\n  store volatile i64 %out, %word, align 8\n"
+        "  %observed = load volatile i64 %out, align 8\n  ret %sum\n}\n");
+    abi::ir_parse(&module, &parser);
+    abi::ir_validate(&module);
+    types::Function *function = module.functions[0];
+    types::Operation *op = function->op;
+    const types::Rule *copy = abi::target_rule(&target, "add.wrap.i64.imm");
+    const types::Rule *add = abi::target_rule(&target, "add.wrap.i32.imm");
+    const types::Rule *store = abi::target_rule(&target, "mem.store.i64");
+    const types::Rule *load = abi::target_rule(&target, "mem.load.i64");
+    const types::Rule *canon = abi::target_rule(&target, "trunc.i32");
+    target.instructions.entries[add->steps[0].instruction].constraints[1].width = 4;
+    target.instructions.entries[store->steps[0].instruction].constraints[1].width = 4;
+    target.instructions.entries[load->steps[0].instruction].constraints[0].width = 4;
+
+    ValueLocation locations[5] = {{16, 0}, {17, 0}, {19, 0}, {20, 0}, {21, 0}};
+    assert(function->definitions == 5 && op[0].result == 3 && op[2].result == 4);
+    code->size = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.function = function;
+    emitter.machine = &machine;
+    emitter.locations = locations;
+    const types::uint8_t bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned origin[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        op[i].anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, op[i].loc);
+        origin[i] = abi::ir_meta_source_construct(pool, "operation", 0, op[i].loc);
+        abi::ir_meta_attach_source(pool, op[i].anchor, origin[i], op[i].loc);
+        machine_source(&machine, pool, op[i].anchor);
+        if (i == 0)
+            emitter.binary(&op[i], bindings);
+        else
+            emitter.memory(&op[i]);
+    }
+
+    const types::Rule *rules[10] = {copy, add, canon, copy, copy, copy, store, copy, load, copy};
+    const unsigned expected[10][3] = {
+        {9, 16, 0}, {9, 9, 4095}, {9, 0, 0}, {20, 9, 0},
+        {9, 17, 0}, {10, 19, 0}, {10, 9, 0},
+        {9, 17, 0}, {9, 9, 0}, {21, 9, 0}
+    };
+    assert(machine.count == 10 && code->size == 40 && machine.origin_count == 3);
+    for (unsigned i = 0; i < 10; ++i) {
+        const MachineInstruction *entry = machine_instruction(&machine, i);
+        types::int64_t operands[types::MAX_OPERANDS];
+        machine_load_operands(entry, operands);
+        assert(entry->kind == MACHINE_RULE && &target.rules.entries[entry->rule] == rules[i]);
+        assert(entry->offset == i * 4 && entry->anchor == i + 1);
+        for (unsigned a = 0; a < 3; ++a)
+            assert(operands[a] == expected[i][a]);
+    }
+    assert(machine.origins[0].first == 1 && machine.origins[0].origin == origin[0]);
+    assert(machine.origins[1].first == 5 && machine.origins[1].origin == origin[1]);
+    assert(machine.origins[2].first == 8 && machine.origins[2].origin == origin[2]);
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
 void lowers_source_origins_to_machine_groups(void)
 {
     const char *path = "targets/riscv64-linux-lp64.target";
