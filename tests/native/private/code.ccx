@@ -230,7 +230,7 @@ void replays_argument_copy_with_wide_immediates(void)
     emitter.target = &target;
     emitter.code = code;
     emitter.machine = &machine;
-    emitter.constants.wide = 1;
+    emitter.wide_immediates = 1;
     emitter.copy_argument(&argument, object, 65536);
     unsigned first_count = machine.count, first_size = (unsigned)code->size, wide = machine.last_wide;
     assert(wide && machine_instruction(&machine, wide)->kind == MACHINE_WIDE_PART);
@@ -244,6 +244,98 @@ void replays_argument_copy_with_wide_immediates(void)
 
     machine_release(&machine);
     abi::host_resize(code, 0);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
+void binds_cached_loop_constants_to_machine_arithmetic(void)
+{
+    const char *path = "targets/aarch64-macos-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+    MachineBranch pending[types::MAX_BLOCKS];
+    CallLayouts layouts = {0};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::parser_init(&parser, "loop.ir", "ir 1\ntarget aarch64-macos-lp64\n"
+        "func @f(%out: ptr, %n: i64, %x: i64) -> i64 {\nentry:\n"
+        "  %initial = xor.i64 %x, -7046029288634856825\n"
+        "  store volatile i64 %out, -7046029288634856825, align 8\n"
+        "  br loop(%initial, %n)\n"
+        "loop(%carry: i64, %left: i64):\n"
+        "  %scaled = mul.wrap.i64 %carry, -7046029288634856825\n"
+        "  %next = add.wrap.i64 %scaled, 4886718345\n"
+        "  %dec = sub.wrap.i64 %left, 1\n"
+        "  %keep = cmp ne i64 %dec, 0\n"
+        "  cbr i32 %keep, loop(%next, %dec), done\n"
+        "done:\n  ret %next\n}\n");
+    abi::ir_parse(&module, &parser);
+    abi::ir_validate(&module);
+    module.optimization = types::OPT_BASIC;
+    types::Function *function = module.functions[0];
+    unsigned arithmetic = function->block[0].first, store = arithmetic + 1, multiply = function->block[1].first;
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    function->anchor = abi::ir_meta_new_anchor(pool, types::META_FUNCTION, function->loc);
+    unsigned function_origin = abi::ir_meta_source_construct(pool, "function", 0, function->loc);
+    abi::ir_meta_attach_source(pool, function->anchor, function_origin, function->loc);
+    unsigned store_origin = abi::ir_meta_source_construct(pool, "store", function_origin, function->op[store].loc);
+    function->op[store].anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, function->op[store].loc);
+    abi::ir_meta_attach_source(pool, function->op[store].anchor, store_origin, function->op[store].loc);
+
+    code->size = 0;
+    code->fix_count = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.function = function;
+    emitter.machine = &machine;
+    emitter.wide_immediates = 1;
+    assert(emitter.generate(&module, pending, 0, &layouts));
+    const MachineLoopConstants *plan = &machine.loop_constants;
+    assert(plan->count == 2 && plan->inputs);
+    const types::uint8_t *multiply_inputs = &plan->inputs[multiply * MACHINE_ARITHMETIC_INPUTS];
+    unsigned scale = multiply_inputs[1], addend = multiply_inputs[2];
+    assert(scale && addend && scale != addend);
+    assert(plan->inputs[arithmetic * MACHINE_ARITHMETIC_INPUTS + 1] == scale);
+    const types::uint8_t *store_inputs = &plan->inputs[store * MACHINE_ARITHMETIC_INPUTS];
+    assert(!store_inputs[0] && !store_inputs[1]);
+    const types::uint8_t *add_inputs = multiply_inputs + MACHINE_ARITHMETIC_INPUTS;
+    assert(!add_inputs[0] && !add_inputs[1]);
+
+    unsigned prefix_moves = 0, store_moves = 0, multiply_adds = 0, range = 0;
+    for (unsigned i = 0; i < machine.count; ++i) {
+        const MachineInstruction *entry = machine_instruction(&machine, i);
+        if (range + 1 < machine.origin_count && machine.origins[range + 1].first == entry->anchor)
+            ++range;
+        if (entry->kind == MACHINE_WIDE_IMMEDIATE) {
+            unsigned origin = machine.origins[range].origin;
+            unsigned reg = entry->selection.wide.reg;
+            if (origin == function_origin) {
+                assert(reg == scale || reg == addend);
+                ++prefix_moves;
+            } else {
+                assert(origin == store_origin && reg != scale && reg != addend);
+                ++store_moves;
+            }
+        }
+        if (entry->kind == MACHINE_MADD_I64) {
+            assert(entry->selection.fusion.operands[2] == scale && entry->selection.fusion.operands[3] == addend);
+            ++multiply_adds;
+        }
+    }
+    assert(prefix_moves == 2 && store_moves == 1 && multiply_adds == 1);
+    machine_reset(&machine);
+    assert(!plan->count && !plan->inputs && !machine.last_wide);
+
+    abi::host_resize(layouts.direct, 0);
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }

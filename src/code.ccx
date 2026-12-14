@@ -13,18 +13,18 @@ typedef struct {
 } FrameSlots;
 
 /* AArch64 offers x12–x17 for caller-saved allocation. */
-enum { LOOP_CONSTANT_REGISTERS = 6 };
+enum { LOOP_CONSTANT_REGISTERS = 6, MACHINE_ARITHMETIC_INPUTS = 3 };
 
 typedef struct {
     types::int64_t integer;
     unsigned reg, moves;
-} LoopConstant;
+} MachineLoopConstant;
 
 typedef struct {
-    int wide;
+    types::uint8_t *inputs; /* Three bindings per IR operation, keyed by the start of a fusion. */
     unsigned count;
-    LoopConstant loop[LOOP_CONSTANT_REGISTERS];
-} Constants;
+    MachineLoopConstant initializers[LOOP_CONSTANT_REGISTERS];
+} MachineLoopConstants;
 
 typedef struct {
     unsigned first, end;
@@ -82,6 +82,7 @@ typedef struct {
     unsigned origin_count, origin_capacity, source, origin, next_anchor;
     unsigned copy_count, copy_capacity;
     unsigned last_fusion, last_wide;
+    MachineLoopConstants loop_constants;
 } MachineFunction;
 
 typedef struct Emitter {
@@ -97,13 +98,13 @@ typedef struct Emitter {
     FrameSlots frame_slots;
     unsigned *objects;
     ValueLocation *locations;
-    Constants constants;
+    int wide_immediates;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
 
 enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
 enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
-enum { OPERAND_SCRATCH, OPERAND_ASSIGNED, OPERAND_ARITHMETIC };
+enum { OPERAND_SCRATCH, OPERAND_ASSIGNED };
 
 typedef struct {
     types::uint64_t use[LIVE_WORDS], def[LIVE_WORDS], in[LIVE_WORDS];
@@ -613,8 +614,8 @@ static void coalesce_call_results(const types::Function *f, const LiveBlock *blo
     }
 }
 
-static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
-                                const BinaryFusion *fusions);
+static void machine_select_loop_constants(Emitter *emitter, const LiveBlock *blocks,
+                                          types::uint64_t free_registers, const BinaryFusion *fusions);
 
 static int leaf_may_repeat(const LiveBlock *blocks, unsigned count)
 {
@@ -765,8 +766,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         } else if (!intervals[id].elided)
             locations[id].slot = slots++;
     }
-    if (emitter->constants.wide && t->optimization.loop_constants && free_registers)
-        plan_loop_constants(emitter, blocks, free_registers, fusions);
+    if (emitter->wide_immediates && t->optimization.loop_constants && free_registers)
+        machine_select_loop_constants(emitter, blocks, free_registers, fusions);
     abi::host_resize(starts, 0);
     abi::host_resize(blocks, 0);
     abi::host_resize(intervals, 0);
@@ -1074,15 +1075,38 @@ static void machine_release(MachineFunction *machine)
     abi::host_resize(machine->pages, 0);
     abi::host_resize(machine->origins, 0);
     abi::host_resize(machine->copies, 0);
+    abi::host_resize(machine->loop_constants.inputs, 0);
 }
 
 static void machine_reset(MachineFunction *machine)
 {
     machine->count = machine->origin_count = 0;
     machine->last_fusion = machine->last_wide = 0;
+    if (machine->loop_constants.count) {
+        abi::host_resize(machine->loop_constants.inputs, 0);
+        machine->loop_constants.inputs = nullptr;
+        machine->loop_constants.count = 0;
+    }
     if (machine->copy_count) {
         abi::memset(machine->copies, 0, machine->copy_capacity * sizeof *machine->copies);
         machine->copy_count = 0;
+    }
+}
+
+static void machine_arithmetic_inputs(const types::Operation *op, const BinaryFusion *fusion,
+                                      const types::Value *inputs[3])
+{
+    inputs[0] = &op->args[0];
+    inputs[1] = &op->args[1];
+    inputs[2] = nullptr;
+    if (fusion) {
+        const types::Value *other = &op[1].args[fusion->other];
+        if (fusion->kind == MACHINE_SHIFTED_LOGICAL) {
+            inputs[1] = inputs[0];
+            inputs[0] = other;
+        } else {
+            inputs[2] = other;
+        }
     }
 }
 
@@ -1207,7 +1231,7 @@ impl Emitter {
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
             self->emit_rule(initial, loc, reg, integer, 0, 0);
-        } else if (self->constants.wide) {
+        } else if (self->wide_immediates) {
             self->literal_wide(loc, reg, (types::uint64_t)integer);
         } else {
             types::uint64_t bytes = (types::uint64_t)integer;
@@ -1338,10 +1362,6 @@ impl Emitter {
             else
                 self->read_location(v->loc, index, reg);
         } else {
-            if (mode == OPERAND_ARITHMETIC)
-                for (unsigned i = 0; i < self->constants.count; ++i)
-                    if (self->constants.loop[i].integer == v->data.integer)
-                        return self->constants.loop[i].reg;
             self->literal(v->loc, reg, v->data.integer);
         }
         return reg;
@@ -1380,7 +1400,7 @@ impl Emitter {
             self->emit("trunc.i32", loc, reg, 0);
     }
 
-    void binary(const types::Operation *op)
+    void binary(const types::Operation *op, const types::uint8_t *bindings)
     {
         int immediate;
         const types::Rule *rule = binary_rule(self, op, &immediate);
@@ -1390,9 +1410,14 @@ impl Emitter {
         if (result != a && op->type == types::I32 && self->target->normalize_i32 &&
             !self->encodes("trunc.i32", op->loc, result, 0, 0))
             result = a;
-        int mode = direct ? OPERAND_ARITHMETIC : OPERAND_SCRATCH;
-        unsigned left = self->value_register(&op->args[0], a, mode);
-        types::int64_t right = immediate ? op->args[1].data.integer : self->value_register(&op->args[1], b, mode);
+        unsigned left = direct && bindings[0] ? bindings[0] : self->value_register(&op->args[0], a, direct);
+        types::int64_t right;
+        if (immediate)
+            right = op->args[1].data.integer;
+        else if (direct && bindings[1])
+            right = bindings[1];
+        else
+            right = self->value_register(&op->args[1], b, direct);
         if (direct && !self->fits_operands(rule, result, left, right)) {
             if (left != a)
                 self->read_value(&op->args[0], a);
@@ -1408,25 +1433,22 @@ impl Emitter {
         self->write_location(op->loc, op->result, result);
     }
 
-    void fused_binary(const types::Operation *first, const types::Operation *second, const BinaryFusion *fusion)
+    void fused_binary(const types::Operation *first, const types::Operation *second, const BinaryFusion *fusion,
+                      const types::uint8_t *bindings)
     {
         const types::Target *t = self->target;
         unsigned scratch = t->scratch[0];
         unsigned result = self->assigned_register(second->result, scratch);
         if (result != scratch && second->type == types::I32 && !self->encodes("trunc.i32", second->loc, result, 0, 0))
             result = scratch;
-        const types::Value *other = &second->args[fusion->other];
-        unsigned left, right, extra;
-        if (fusion->kind == MACHINE_SHIFTED_LOGICAL) {
-            left = self->value_register(other, scratch, OPERAND_ARITHMETIC);
-            right = self->value_register(&first->args[0], t->scratch[1], OPERAND_ARITHMETIC);
-            extra = fusion->shift - 1;
-        } else {
-            left = self->value_register(&first->args[0], scratch, OPERAND_ARITHMETIC);
-            right = self->value_register(&first->args[1], t->scratch[1], OPERAND_ARITHMETIC);
-            extra = self->value_register(other, t->scratch[2], OPERAND_ARITHMETIC);
-        }
-        emit_machine_fusion(self, second->loc, fusion->kind, fusion->logical, result, left, right, extra);
+        const types::Value *inputs[3];
+        machine_arithmetic_inputs(first, fusion, inputs);
+        unsigned operands[3];
+        for (unsigned i = 0; i < 3 && inputs[i]; ++i)
+            operands[i] = bindings[i] ? bindings[i]
+                        : self->value_register(inputs[i], t->scratch[i], OPERAND_ASSIGNED);
+        unsigned extra = inputs[2] ? operands[2] : fusion->shift - 1;
+        emit_machine_fusion(self, second->loc, fusion->kind, fusion->logical, result, operands[0], operands[1], extra);
         self->canonical_i32(second->loc, result, second->type);
         self->write_location(second->loc, second->result, result);
     }
@@ -1519,25 +1541,47 @@ static unsigned loop_constant_cost(Emitter *emitter, const types::Rule *seed, co
     return moves > 1 && !emitter->fits_operands(seed, scratch, value->data.integer, 0) ? moves : 0;
 }
 
-static void remember_loop_constant(Emitter *emitter, unsigned limit, types::int64_t integer, unsigned moves)
+static void remember_loop_constant(MachineLoopConstants *plan, unsigned limit, types::int64_t integer, unsigned moves)
 {
     unsigned cheapest = 0;
-    unsigned count = emitter->constants.count;
+    unsigned count = plan->count;
     for (unsigned i = 0; i < count; ++i) {
-        if (emitter->constants.loop[i].integer == integer)
+        if (plan->initializers[i].integer == integer)
             return;
-        if (emitter->constants.loop[i].moves < emitter->constants.loop[cheapest].moves)
+        if (plan->initializers[i].moves < plan->initializers[cheapest].moves)
             cheapest = i;
     }
     if (count < limit)
-        cheapest = emitter->constants.count++;
-    else if (moves <= emitter->constants.loop[cheapest].moves)
+        cheapest = plan->count++;
+    else if (moves <= plan->initializers[cheapest].moves)
         return;
-    emitter->constants.loop[cheapest] = (LoopConstant){integer, 0, moves};
+    plan->initializers[cheapest] = (MachineLoopConstant){integer, 0, moves};
 }
 
-static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types::uint64_t free_registers,
-                                const BinaryFusion *fusions)
+static void machine_bind_loop_inputs(MachineLoopConstants *plan, const types::Function *f, const BinaryFusion *fusions)
+{
+    unsigned size = f->operations * MACHINE_ARITHMETIC_INPUTS;
+    plan->inputs = abi::host_resize(nullptr, size);
+    abi::memset(plan->inputs, 0, size);
+    /* Once initialized, a cached literal can supply arithmetic anywhere in the function. */
+    for (unsigned i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (op->kind != types::BINARY && op->kind != types::PTRADD && op->kind != types::PTRDIFF)
+            continue;
+        const BinaryFusion *fusion = fusions && fusions[i].kind ? &fusions[i] : nullptr;
+        const types::Value *inputs[3];
+        machine_arithmetic_inputs(op, fusion, inputs);
+        for (unsigned a = 0; a < 3 && inputs[a]; ++a)
+            if (!inputs[a]->name[0])
+                for (unsigned j = 0; j < plan->count; ++j)
+                    if (plan->initializers[j].integer == inputs[a]->data.integer)
+                        plan->inputs[i * MACHINE_ARITHMETIC_INPUTS + a] = (types::uint8_t)plan->initializers[j].reg;
+        i += fusion != nullptr;
+    }
+}
+
+static void machine_select_loop_constants(Emitter *emitter, const LiveBlock *blocks,
+                                          types::uint64_t free_registers, const BinaryFusion *fusions)
 {
     const types::Function *f = emitter->function;
     if (!leaf_may_repeat(blocks, f->blocks))
@@ -1545,6 +1589,7 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
     const types::Rule *seed = abi::target_rule(emitter->target, "const");
     if (!seed)
         return;
+    MachineLoopConstants *plan = &emitter->machine->loop_constants;
     unsigned available[LOOP_CONSTANT_REGISTERS], limit = 0;
     for (unsigned reg = 0; free_registers && limit < LOOP_CONSTANT_REGISTERS; ++reg, free_registers >>= 1)
         if (free_registers & 1)
@@ -1556,18 +1601,11 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
             const types::Operation *op = &f->op[i];
             if (op->kind != types::BINARY)
                 continue;
-            const types::Value *inputs[3] = {&op->args[0], &op->args[1], nullptr};
             const BinaryFusion *fusion = fusions && fusions[i].kind ? &fusions[i] : nullptr;
-            if (fusion) {
-                const types::Value *other = &f->op[i + 1].args[fusion->other];
-                if (fusion->kind == MACHINE_SHIFTED_LOGICAL) {
-                    inputs[0] = other;
-                    inputs[1] = &op->args[0];
-                } else {
-                    inputs[2] = other;
-                }
+            const types::Value *inputs[3];
+            machine_arithmetic_inputs(op, fusion, inputs);
+            if (fusion)
                 ++i;
-            }
             unsigned moves[3];
             for (unsigned a = 0; a < 3; ++a)
                 moves[a] = inputs[a] ? loop_constant_cost(emitter, seed, inputs[a], a) : 0;
@@ -1587,11 +1625,13 @@ static void plan_loop_constants(Emitter *emitter, const LiveBlock *blocks, types
             if (repeats)
                 for (unsigned a = 0; a < 3; ++a)
                     if (moves[a])
-                        remember_loop_constant(emitter, limit, inputs[a]->data.integer, moves[a]);
+                        remember_loop_constant(plan, limit, inputs[a]->data.integer, moves[a]);
         }
     }
-    for (unsigned i = 0; i < emitter->constants.count; ++i)
-        emitter->constants.loop[i].reg = available[i];
+    for (unsigned i = 0; i < plan->count; ++i)
+        plan->initializers[i].reg = available[i];
+    if (plan->count)
+        machine_bind_loop_inputs(plan, f, fusions);
 }
 
 extern "C" int code_byval_indirect(const types::Target *t, types::Byval b)
@@ -2588,11 +2628,13 @@ impl Emitter {
         transfer_preserved(self, pair, f->loc, 0);
         self->incoming_parameters();
         /* Backedges to the first block must skip the constant initialization. */
-        for (i = 0; i < self->constants.count; ++i) {
-            const LoopConstant *constant = &self->constants.loop[i];
-            self->literal_wide(f->loc, constant->reg, (types::uint64_t)constant->integer);
+        MachineLoopConstants *loop_constants = &self->machine->loop_constants;
+        for (i = 0; i < loop_constants->count; ++i) {
+            MachineLoopConstant constant = loop_constants->initializers[i];
+            self->literal_wide(f->loc, constant.reg, (types::uint64_t)constant.integer);
         }
 
+        const types::uint8_t no_bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
         for (b = 0; b < f->blocks; ++b) {
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
             unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
@@ -2613,14 +2655,17 @@ impl Emitter {
                 switch (op->kind) {
                 case types::BINARY:
                 case types::PTRADD:
-                case types::PTRDIFF:
+                case types::PTRDIFF: {
+                    const types::uint8_t *bindings = loop_constants->inputs
+                        ? &loop_constants->inputs[i * MACHINE_ARITHMETIC_INPUTS] : no_bindings;
                     if (fusions && fusions[i].kind) {
-                        self->fused_binary(op, &f->op[i + 1], &fusions[i]);
+                        self->fused_binary(op, &f->op[i + 1], &fusions[i], bindings);
                         ++i;
                     } else {
-                        self->binary(op);
+                        self->binary(op, bindings);
                     }
                     break;
+                }
                 case types::CALL:
                 case types::ICALL:
                     if (coverage_marker(m, op))
@@ -2704,7 +2749,6 @@ impl Emitter {
             f->size = self->code->size - f->offset;
         }
         self->preserved = 0;
-        self->constants.count = 0;
         abi::host_resize(self->locations, 0);
         self->locations = nullptr;
         abi::host_resize(self->objects, 0);
@@ -3026,7 +3070,7 @@ extern "C" void compile(types::Code *code, types::Module *m, const types::Target
     e.code = code;
     e.target = target;
     e.machine = &machine;
-    e.constants.wide = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
+    e.wide_immediates = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
