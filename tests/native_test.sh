@@ -290,6 +290,7 @@ check_mutation_copies() {
 }
 
 # Source mutation IDs and outcomes are independent of optimization and batching.
+# Use the fixed test timeout so a delayed trap under emulation is still observed.
 cat > "$work/optimized_mutation.ccx" <<'SOURCE'
 module tests.optimized_mutation;
 
@@ -359,7 +360,7 @@ cat > "$work/optimized_mutation.build" <<MANIFEST
 module tests.optimized_mutation $work/optimized_mutation.ccx
 test tests.optimized_mutation
 MANIFEST
-expect_run 0 "$work/optimized_mutation.build" --mutate -O0
+expect_run 0 "$work/optimized_mutation.build" --mutate --timeout-multiplier=0 -O0
 expect_rows '^KILLED [0-9]+ .+::guarded if -> always true by .+ [(]signal [0-9]+[)]$' \
     '^KILLED [0-9]+ .+::accumulate xor[.]i32 -> or[.]i32 ' \
     '^KILLED [0-9]+ .+::accumulate_wide xor[.]i64 -> or[.]i64 ' \
@@ -371,7 +372,7 @@ report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
 cp "$report/suite" "$work/unoptimized-mutation-suite"
 check_mutation_copies "$report/suite" 1
 
-expect_run 0 "$work/optimized_mutation.build" --mutate -O1
+expect_run 0 "$work/optimized_mutation.build" --mutate --timeout-multiplier=0 -O1
 report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
 comparison=0
 cmp -s "$work/unoptimized-mutation-suite" "$report/suite" || comparison=$?
@@ -380,7 +381,7 @@ check_mutation_copies "$report/suite" 3
 [ "$(mutation_rows "$result")" = "$unoptimized_rows" ] || fail "-O1 changed source mutation outcomes"
 expect_text "$unoptimized_score"
 
-expect_run 0 "$work/optimized_mutation.build" --mutate -O1 --mutation-batch-size=2
+expect_run 0 "$work/optimized_mutation.build" --mutate --timeout-multiplier=0 -O1 --mutation-batch-size=2
 expect_text "Mutation binaries: 5"
 [ "$(mutation_rows "$result")" = "$unoptimized_rows" ] || fail "optimized batching changed mutation outcomes"
 expect_text "$unoptimized_score"
