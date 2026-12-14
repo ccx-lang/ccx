@@ -1,0 +1,147 @@
+module ccx.code;
+
+static types::Module module;
+
+#test
+void lowers_source_origins_to_machine_groups(void)
+{
+    const char *path = "targets/riscv64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    MachineFunction machine = {0};
+    Emitter emitter = {0};
+    CallLayouts layouts = {0};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::parser_init(&parser, "machine.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @f(%x: i64) -> i64 {\nentry:\n"
+        "  check.range i64 %x, -1, 10\n  %sum = add.wrap.i64 %x, 3\n  ret %sum\n}\n");
+    abi::ir_parse(&module, &parser);
+    types::Function *function = module.functions[0];
+    types::Operation *sum = &function->op[0];
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    function->anchor = abi::ir_meta_new_anchor(pool, types::META_FUNCTION, function->loc);
+    sum->anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, sum->loc);
+    unsigned function_origin = abi::ir_meta_source_construct(pool, "function", 0, function->loc);
+    unsigned sum_origin = abi::ir_meta_source_construct(pool, "expression", function_origin, sum->loc);
+    abi::ir_meta_attach_source(pool, function->anchor, function_origin, function->loc);
+    abi::ir_meta_attach_source(pool, sum->anchor, sum_origin, sum->loc);
+    abi::ir_validate(&module);
+    unsigned ir_anchors = pool->anchors.count, ir_attachments = pool->attachments.count;
+
+    code->size = 0;
+    code->fix_count = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.function = function;
+    emitter.machine = &machine;
+    assert(emitter.generate(&module, nullptr, &layouts));
+    assert(machine.count >= 3);
+    assert(machine.origin_count == 4);
+    assert(machine.origins[0].source == function->anchor && machine.origins[0].origin == function_origin);
+    assert(machine.origins[1].source == 0);
+    assert(machine.origins[2].source == sum->anchor && machine.origins[2].origin == sum_origin);
+    assert(machine.origins[3].source == 0);
+    unsigned offset = 0, from_sum = 0, traps = 0, range = 0;
+    for (unsigned i = 0; i < machine.count; ++i) {
+        const MachineInstruction *instruction = machine_instruction(&machine, i);
+        const types::Rule *rule = &target.rules.entries[instruction->rule];
+        assert(instruction->anchor == i + 1);
+        if (range + 1 < machine.origin_count && machine.origins[range + 1].first == instruction->anchor)
+            ++range;
+        unsigned origin = machine.origins[range].origin;
+        assert(instruction->offset == offset);
+        offset += abi::target_bytes(&target, rule);
+        from_sum += origin == sum_origin;
+        if (!abi::strcmp(rule->name, "trap")) {
+            assert(!origin);
+            ++traps;
+        }
+    }
+    assert(offset == function->size);
+    assert(from_sum > 1 && traps == 2);
+    assert(pool->anchors.count == ir_anchors && pool->attachments.count == ir_attachments);
+
+    unsigned same_origin = abi::ir_meta_new_anchor(pool, types::META_OPERATION, sum->loc);
+    abi::ir_meta_attach_source(pool, same_origin, sum_origin, sum->loc);
+    unsigned previous_anchor = machine.next_anchor;
+    types::int64_t operands[types::MAX_OPERANDS] = {-2147483648LL, 4294967295LL, -1, 0};
+    machine.count = machine.origin_count = 0;
+    machine_source(&machine, pool, sum->anchor);
+    for (unsigned i = 0; i <= MACHINE_PAGE_SIZE; ++i)
+        machine_append(&machine, 0, operands, i);
+    machine_source(&machine, pool, same_origin);
+    machine_append(&machine, 0, operands, MACHINE_PAGE_SIZE + 1);
+    assert(machine.origin_count == 2);
+    assert(machine.origins[0].first == previous_anchor + 1);
+    assert(machine.origins[1].first == previous_anchor + MACHINE_PAGE_SIZE + 2);
+    assert(machine.origins[0].source == sum->anchor && machine.origins[1].source == same_origin);
+    assert(machine.origins[0].origin == sum_origin && machine.origins[1].origin == sum_origin);
+    const MachineInstruction *across_page = machine_instruction(&machine, MACHINE_PAGE_SIZE);
+    assert(across_page->anchor == previous_anchor + MACHINE_PAGE_SIZE + 1);
+    types::int64_t decoded[types::MAX_OPERANDS];
+    machine_load_operands(across_page, decoded);
+    for (unsigned i = 0; i < types::MAX_OPERANDS; ++i)
+        assert(operands[i] == decoded[i]);
+
+    abi::host_resize(layouts.direct, 0);
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}
+
+#test
+void reuses_selected_argument_copy_across_immediate_boundary(void)
+{
+    const char *path = "targets/riscv64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+    types::Value argument = {0};
+    types::Byval object = {21, 8};
+    unsigned char baseline[4096];
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    emitter.target = &target;
+    emitter.code = code;
+
+    code->size = 0;
+    for (unsigned pass = 0; pass < 2; ++pass)
+        for (unsigned i = 0; i < 9; ++i)
+            emitter.copy_argument(&argument, object, 2032 + i * 32);
+    types::size_t size = code->size;
+    assert(size <= sizeof baseline);
+    abi::memcpy(baseline, code->bytes, size);
+
+    code->size = 0;
+    emitter.machine = &machine;
+    for (unsigned i = 0; i < 9; ++i)
+        emitter.copy_argument(&argument, object, 2032 + i * 32);
+    unsigned first_count = machine.count, first_anchors = machine.next_anchor;
+    for (unsigned i = 0; i < 9; ++i)
+        emitter.copy_argument(&argument, object, 2032 + i * 32);
+    assert(code->size == size);
+    assert(first_count > 3 && machine.copy_count == 9 && machine.origin_count == 0);
+    assert(machine.count < first_count + first_count && machine.next_anchor == first_anchors * 2);
+    const MachineInstruction *entry = machine_instruction(&machine, machine.count - 1);
+    assert(entry->rule == MACHINE_COPY);
+    assert(entry->selection.copy.first > 0 && entry->selection.copy.end == first_count);
+    const MachineInstruction *first = machine_instruction(&machine, entry->selection.copy.first);
+    assert(entry->anchor == first->anchor + first_anchors);
+    machine_encode(&machine, &target, code->bytes);
+    assert(abi::memcmp(baseline, code->bytes, size) == 0);
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}

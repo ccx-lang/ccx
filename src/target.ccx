@@ -4,9 +4,6 @@ import ccx.location as source;
 import ccx.types as types;
 import ccx.abi as abi;
 
-/* Optional lowering rules use one-based 16-bit indices. */
-enum { MAX_TARGET_RULES = 65535 };
-
 static types::uint64_t mask(unsigned width)
 {
     return width == 64 ? 18446744073709551615UL : (1UL << width) - 1;
@@ -150,11 +147,12 @@ static void parse_rule(types::Target *t, types::Parser *p)
     source::Location loc = p->loc;
     types::Rule *rule;
     if (t->rules.count == t->rules.capacity) {
-        if (t->rules.capacity == MAX_TARGET_RULES)
+        /* Optional lowering rules use one-based 16-bit indices. */
+        if (t->rules.capacity == types::MAX_TARGET_RULES)
             abi::fail(loc, "too many target rules", nullptr);
         unsigned capacity = t->rules.capacity ? t->rules.capacity * 2 : 64;
-        if (capacity > MAX_TARGET_RULES)
-            capacity = MAX_TARGET_RULES;
+        if (capacity > types::MAX_TARGET_RULES)
+            capacity = types::MAX_TARGET_RULES;
         t->rules.entries = abi::host_resize(t->rules.entries, capacity * sizeof *rule);
         t->rules.capacity = capacity;
     }
