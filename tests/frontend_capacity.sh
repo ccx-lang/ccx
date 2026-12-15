@@ -44,25 +44,25 @@ for count in 192 193 256; do
 done
 write_provider 257 0
 "$ccx" --target="$target" --emit=ir "$tmp/provider.ccx" -o "$tmp/accepted.ir"
-write_provider 289 0
-reject 'too many structure types: ccx.module.capacity.provider.R289' --target="$target" --emit=ir "$tmp/provider.ccx"
+write_provider 321 0
+reject 'too many structure types: ccx.module.capacity.provider.R321' --target="$target" --emit=ir "$tmp/provider.ccx"
 write_provider 0 257
 reject 'duplicate enum or too many enum types: ccx.module.capacity.provider.E257' --target="$target" --emit=ir "$tmp/provider.ccx"
 
-write_provider 288 256
+write_provider 320 256
 cat >> "$tmp/provider.ccx" <<'SOURCE'
-export int read_last(const struct R288 *value, enum E256 tag) {
+export int read_last(const struct R320 *value, enum E256 tag) {
     return value->value + tag - 256;
 }
 SOURCE
 cat > "$tmp/entry.ccx" <<'SOURCE'
 module capacity.entry;
 import capacity.provider as p;
-export int read_cached(const struct p::R288 *value, enum p::E256 tag) {
+export int read_cached(const struct p::R320 *value, enum p::E256 tag) {
     return p::read_last(value, tag);
 }
 int main(void) {
-    struct p::R288 value = {42};
+    struct p::R320 value = {42};
     struct p::R8 nested = {3, {10}, 7};
     enum p::E256 tag = p::V256;
     enum p::E1 first = p::V1;
@@ -82,7 +82,7 @@ MANIFEST
 grep -Fxq 'reused 2' "$tmp/warm.stats"
 cmp "$tmp/cold" "$tmp/warm"
 for report in "$tmp/cold.stats" "$tmp/warm.stats"; do
-    grep -Fxq 'capacity records 288 288' "$report"
+    grep -Fxq 'capacity records 320 320' "$report"
     grep -Fxq 'capacity enums 256 256' "$report"
     awk '$1 == "capacity" {
         if ($3 < 0 || $3 > $4 || ++seen[$2] != 1)
@@ -108,7 +108,7 @@ cmp "$tmp/clean" "$tmp/mixed"
 cp "$tmp/capacity.build" "$tmp/overflow.build"
 printf 'module capacity.a_prefix %s\nlink capacity.a_prefix\n' "$tmp/prefix.ccx" >> "$tmp/overflow.build"
 printf 'module capacity.a_prefix;\nexport struct R { int value; };\n' > "$tmp/prefix.ccx"
-reject "$tmp/provider.ccx:1:1: too many structure types: ccx.module.capacity.provider.R288" \
+reject "$tmp/provider.ccx:1:1: too many structure types: ccx.module.capacity.provider.R320" \
     build "$tmp/overflow.build" --cache-dir="$tmp/cache"
 printf 'module capacity.a_prefix;\nexport enum E { V };\n' > "$tmp/prefix.ccx"
 reject "$tmp/provider.ccx:1:1: too many enum types: ccx.module.capacity.provider.E256" \

@@ -43,7 +43,9 @@ static unsigned char *image(const char *entry, const char *startup, types::size_
     object.bytes = abi::elf_image(&target, &module, &code, 0, &object.size);
     abi::ir_free_module(&module);
     abi::code_reset(&code);
-    output = abi::elf_bare_image(&target, &module, &code, &object, 1, &options, size);
+    types::uint64_t text_base;
+    output = abi::elf_bare_image(&target, &module, &code, &object, 1, &options, size, &text_base);
+    assert(text_base == abi::get_le(output + abi::get_le(output + 32, 8) + 16, 8));
     abi::host_resize(object.bytes, 0);
     return output;
 }

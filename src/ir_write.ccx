@@ -314,8 +314,9 @@ static void append_attribute_text(void *writer, const char *text)
     out->append(text);
 }
 
-extern "C" void ir_meta_map_write(const char *path, const types::Module *m, const types::MetaMap *map,
-                                  const char *space, types::uint64_t base, const void *image, types::size_t size)
+extern "C" void ir_meta_map_write(const char *path, const char *target, const types::MetaPool *pool,
+                                  const types::MetaMap *map, const char *space, types::LinkedText placement,
+                                  const void *image, types::size_t size)
 {
     static const char hex[] = "0123456789abcdef";
     unsigned char hash[types::DIGEST_SIZE];
@@ -333,13 +334,13 @@ extern "C" void ir_meta_map_write(const char *path, const types::Module *m, cons
     text.append("ccx-meta-map 1\nsha256 ");
     text.append(digest_text);
     text.append("\ntarget ");
-    text.append(m->target);
+    text.append(target);
     text.append("\naddress-space ");
     text.append(space);
     text.append("\ntext-base ");
-    text.decimal(base);
+    text.decimal(placement.base);
     text.append("\n");
-    abi::ir_meta_map_rows(m->attributes, map, base, &text, append_attribute_text);
+    abi::ir_meta_map_rows(pool, map, placement.base + placement.input_offset, &text, append_attribute_text);
     abi::host_write(path, text.data, text.size, 0);
     abi::host_resize(text.data, 0);
 }

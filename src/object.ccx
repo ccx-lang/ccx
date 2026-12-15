@@ -72,23 +72,35 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
     abi::host_resize(image, 0);
 }
 
+/* When requested by direct source compilation, text describes its single CCX object. */
+extern "C" unsigned char *object_link_image(const char *path, const types::Target *target, types::Module *symbols,
+                                    types::Code *code, const types::ObjectImage *images, unsigned count,
+                                    const types::ElfOptions *options, types::size_t *size, types::LinkedText *text)
+{
+    if (options) {
+        /* The CCX ELF reader copies the first input at the current text end. */
+        types::LinkedText placed = {0, code->size};
+        unsigned char *image = abi::elf_bare_image(target, symbols, code, images, count, options, size, &placed.base);
+        if (text)
+            *text = placed;
+        return image;
+    }
+    if (target->format == types::OBJECT_COFF)
+        return abi::pe_image(path, target, images, count, size, text);
+    if (target->format == types::OBJECT_MACHO)
+        return abi::macho_image(path, target, code, images, count, 0, size, text);
+    abi::elf_link_images(target, symbols, code, images, count, "main");
+    return abi::elf_image(target, symbols, code, 1, size);
+}
+
 extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
                                     types::Code *code, const types::ObjectImage *images, unsigned count,
                                     const types::ElfOptions *options)
 {
-    if (options) {
-        types::size_t size;
-        unsigned char *image = abi::elf_bare_image(target, symbols, code, images, count, options, &size);
-        abi::host_write(path, image, size, 1);
-        abi::host_resize(image, 0);
-    } else if (target->format == types::OBJECT_COFF) {
-        abi::pe_link(path, target, images, count);
-    } else if (target->format == types::OBJECT_MACHO) {
-        abi::macho_link(path, target, code, images, count, 0);
-    } else {
-        abi::elf_link_images(target, symbols, code, images, count, "main");
-        abi::elf_write(path, target, symbols, code, 1);
-    }
+    types::size_t size;
+    unsigned char *image = object_link_image(path, target, symbols, code, images, count, options, &size, nullptr);
+    abi::host_write(path, image, size, 1);
+    abi::host_resize(image, 0);
 }
 
 extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
