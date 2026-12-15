@@ -258,7 +258,7 @@ ELF 链接按各个非空输入 `.text` 的节头对齐要求放置代码，同�
 
 `tools/profile_feedback.py IMAGE MAP SAMPLES -o PROFILE` 把同一个原生可执行文件的运行地址样本聚合到稳定源码键。样本从 `ccx-pc-samples 1`、`sha256 十六进制摘要`、`text-load 十进制实际加载地址` 三行开始。其余每行给出十进制运行地址和正权重。工具校验样本及 V1 或 V2 侧车的摘要，核对 ELF、Mach-O 或 PE 实际文本节的基址和范围，将实际地址减去加载基址。V2 先使用各对象的链接基址还原地址。文本节内没有源码映射的样本跳过，文本节外的地址报告错误。反馈记录还携带采样产物的摘要和目标。跨编译要保持源码路径拼写、函数链接名及相应词法构造顺序。
 
-在单文件原生源码或文本 IR 编译中传入 `--profile=FILE`。例如 `ccx --profile=build/example.prof -O1 --emit=exe example.ccx -o build/optimized`。反馈在 IR 优化完成后按源码键进入定义函数中唯一匹配的块。三块终止布局只在两个后继都有正权重时比较样本数量，显式的冷热或分支偏好优先。样本数量描述源码构造收到的采样权重。`code`、`origin` 和 `all` 文本保留 `prof.count`，块被复制、移动或合并时相应计数失效。给文本 IR 重新匹配外部反馈时，使用带 `origin` 或 `all` 出处级别的输入。单文件 `-O0` 校验反馈格式并保持原有机器布局。清单和缓存接入另行实施。[剖析回归](tests/meta_profile.py)
+在单文件原生源码或文本 IR 编译中传入 `--profile=FILE`。例如 `ccx --profile=build/example.prof -O1 --emit=exe example.ccx -o build/optimized`。反馈在 IR 优化完成后按源码键进入定义函数中唯一匹配的块。三块终止布局只在两个后继都有正权重时比较样本数量，显式的冷热或分支偏好优先。样本数量描述源码构造收到的采样权重。`code`、`origin` 和 `all` 文本保留 `prof.count`，块被复制、移动或合并时相应计数失效。给文本 IR 重新匹配外部反馈时，使用带 `origin` 或 `all` 出处级别的输入。单文件 `-O0` 校验反馈格式并保持原有机器布局。原生清单构建也接受 `ccx build MANIFEST -O1 --profile=FILE`。每次构建只解析一次反馈，冷编与暖缓存查找共用同一份结果。模块缓存键仅计入该源码路径下排序后的符号、构造序号和权重。权重改变时重编相关模块，采样产物摘要已由转换工具核验。跨模块内联沿用现有调用方 CFG，反馈只绑定定义函数的块，因此提供方的权重变化不使无关对象失效。[单文件回归](tests/meta_profile.py) · [清单与缓存回归](tests/build_profile.py)
 
 ### 原生整数归约向量化
 
