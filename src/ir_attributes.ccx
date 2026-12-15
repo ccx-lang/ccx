@@ -3008,10 +3008,10 @@ static int profile_key_before(const types::MetaPool *pool, const ProfileSample *
     return a->ordinal < b->ordinal;
 }
 
-static ProfileSample *profile_sample(types::MetaPool *pool, const types::MetaBuffer *samples,
-                                     const ProfileSample *key)
+static unsigned profile_lower_bound(const types::MetaPool *pool, const types::MetaBuffer *samples,
+                                    const ProfileSample *key)
 {
-    ProfileSample *rows = samples->data;
+    const ProfileSample *rows = samples->data;
     unsigned first = 0, last = samples->count;
     while (first < last) {
         unsigned middle = first + (last - first) / 2;
@@ -3020,6 +3020,14 @@ static ProfileSample *profile_sample(types::MetaPool *pool, const types::MetaBuf
         else
             last = middle;
     }
+    return first;
+}
+
+static ProfileSample *profile_sample(const types::MetaPool *pool, const types::MetaBuffer *samples,
+                                     const ProfileSample *key)
+{
+    ProfileSample *rows = samples->data;
+    unsigned first = profile_lower_bound(pool, samples, key);
     if (first < samples->count && !profile_key_before(pool, key, &rows[first]))
         return &rows[first];
     return nullptr;
@@ -3098,19 +3106,46 @@ static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *sampl
     }
 }
 
-extern "C" void ir_meta_read_profile(types::Module *m, const char *path, const char *target)
+extern "C" void ir_meta_load_profile(types::Module *m, types::MetaBuffer *samples,
+                                     const char *path, const char *target)
 {
-    source::Location loc = {path, 0, 0};
-    types::MetaPool *pool = module_pool(m);
-    types::MetaBuffer samples = {0};
-    read_profile_samples(pool, &samples, path, target);
-    bind_profile_blocks(m, &samples);
+    read_profile_samples(module_pool(m), samples, path, target);
+}
+
+extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples)
+{
+    source::Location loc = {0};
+    types::MetaPool *pool = m->attributes;
+    bind_profile_blocks(m, samples);
     unsigned kind = bytes(pool, "prof.count", sizeof "prof.count" - 1, loc);
-    const ProfileSample *rows = samples.data;
-    for (unsigned i = 0; i < samples.count; ++i)
+    const ProfileSample *rows = samples->data;
+    for (unsigned i = 0; i < samples->count; ++i)
         if (rows[i].block && !rows[i].ambiguous)
             set(pool, rows[i].block, kind, (types::MetaValue){types::META_UINT, 0, rows[i].count, 0}, loc);
+}
+
+extern "C" void ir_meta_read_profile(types::Module *m, const char *path, const char *target)
+{
+    types::MetaBuffer samples = {0};
+    ir_meta_load_profile(m, &samples, path, target);
+    ir_meta_use_profile(m, &samples);
     abi::host_resize(samples.data, 0);
+}
+
+extern "C" int ir_meta_visit_profile(types::MetaPool *pool, const types::MetaBuffer *samples,
+                                    const char *path, void *context,
+                                    void (*visit)(void *, const unsigned char *, unsigned, unsigned, types::uint64_t))
+{
+    ProfileSample key = {bytes(pool, path, (unsigned)abi::strlen(path), (source::Location){path, 0, 0}),
+                         0, 0, 0, 0, 0};
+    const ProfileSample *rows = samples->data;
+    unsigned first = profile_lower_bound(pool, samples, &key), i = first;
+    for (; i < samples->count && rows[i].path == key.path; ++i) {
+        unsigned width;
+        const unsigned char *symbol = view_bytes(pool, rows[i].symbol, &width);
+        visit(context, symbol, width, rows[i].ordinal, rows[i].count);
+    }
+    return i != first;
 }
 
 static unsigned inline_source_node(types::MetaPool *pool, unsigned symbol, unsigned ordinal,

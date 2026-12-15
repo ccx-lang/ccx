@@ -1522,6 +1522,32 @@ static void digest_string(types::Digest *digest, const char *value)
     abi::digest_update(digest, value, abi::strlen(value) + 1);
 }
 
+static void digest_sample(void *context, const unsigned char *symbol, unsigned width,
+                          unsigned ordinal, types::uint64_t count)
+{
+    types::Digest *digest = context;
+    digest_number(digest, width);
+    abi::digest_update(digest, symbol, width);
+    digest_number(digest, ordinal);
+    digest_number(digest, count);
+}
+
+static void digest_module_feedback(types::Digest *digest, const types::ModuleCache *cache, const char *path)
+{
+    types::Digest feedback;
+    unsigned char hash[types::DIGEST_SIZE];
+    abi::digest_init(&feedback);
+    digest_string(&feedback, path);
+    /* The sampled executable's digest is checked during address conversion.
+       Here only this module's source keys and weights affect its object. */
+    if (abi::ir_meta_visit_profile(cache->profile_pool, cache->profile_samples,
+                                  path, &feedback, digest_sample)) {
+        abi::digest_finish(&feedback, hash);
+        digest_string(digest, "ccx-profile-1");
+        abi::digest_update(digest, hash, sizeof hash);
+    }
+}
+
 static void module_key(const types::ModuleCache *cache, types::SourceModule *module,
                        const types::SourceModule *entry)
 {
@@ -1535,6 +1561,8 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
         digest_string(&digest, "ccx-compiled-map-3");
         digest_string(&digest, module->path);
     }
+    if (cache->profile_samples)
+        digest_module_feedback(&digest, cache, module->path);
     digest_string(&digest, module->name);
     digest_number(&digest, module == entry);
     digest_string(&digest, module->text);
@@ -1700,8 +1728,10 @@ static int restore_cached_metadata(const types::ModuleCache *cache, types::Sourc
     return 1;
 }
 
-static void check_mapped_cache_path(const types::ModuleCache *cache, const char *path)
+static void check_cache_path(const types::ModuleCache *cache, const char *path)
 {
+    if (cache->profile_input)
+        abi::check_meta_map_input(path, cache->profile_input);
     if (cache->meta_map) {
         abi::check_meta_map_input(cache->meta_map, path);
         abi::check_meta_map_input(cache->output, path);
@@ -1718,7 +1748,7 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
     char *path;
     module_key(cache, unit, entry);
     path = cache_path(cache, unit->cache_key);
-    check_mapped_cache_path(cache, path);
+    check_cache_path(cache, path);
     if (cache->meta_map)
         bytes = abi::host_read_bounded(path, &size, MAX_MAPPED_CACHE_ENTRY, 1);
     else if (cache->format == types::OBJECT_WASM)
@@ -1772,7 +1802,7 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     bytes = abi::host_resize(nullptr, length);
     trailer = bytes + payload;
     path = cache_path(cache, unit->cache_key);
-    check_mapped_cache_path(cache, path);
+    check_cache_path(cache, path);
     if (object)
         abi::memcpy(bytes, object->bytes, object_size);
     abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
@@ -1801,7 +1831,7 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     abi::memcpy(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE);
     digest_bytes(bytes + length - types::DIGEST_SIZE, bytes, length - types::DIGEST_SIZE);
     abi::host_publish_cache(path, bytes, length);
-    check_mapped_cache_path(cache, path);
+    check_cache_path(cache, path);
     abi::host_resize(path, 0);
     abi::host_resize(bytes, 0);
 }
@@ -2162,7 +2192,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         owners.modules = build.order;
         owners.module_count = build.count;
     }
-    ir->track_source_origins = maps || (tests && tests->mutate);
+    ir->track_source_origins = maps || cache->profile_samples || (tests && tests->mutate);
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
                          cache,
@@ -2182,7 +2212,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     }
     int optimized_mutation = tests && tests->mutate && optimization == types::OPT_BASIC;
     types::Optimization prepare = optimized_mutation ? types::OPT_NONE : optimization;
-    if (maps)
+    if (maps || cache->profile_samples)
         abi::ir_meta_register_source_keys(ir);
     if (stats->enabled) {
         const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis, abi::host_monotonic_ns};
@@ -2195,6 +2225,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         coverage_entry(coverage, ir);
     if (!optimized_mutation)
         abi::ir_lower_managed(ir);
+    if (cache->profile_samples)
+        abi::ir_meta_use_profile(ir, cache->profile_samples);
     if (stats->enabled) {
         for (i = 0; i < build.count; ++i)
             if (!build.order[i]->artifact)
@@ -2375,6 +2407,26 @@ static void check_test_source_target(const Manifest *config, const types::Target
         abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support test-source", target->name);
 }
 
+static void load_build_feedback(types::Module *m, const types::Target *target, const types::BuildOptions *options,
+                                const char *output, types::BuildFormat format,
+                                types::ModuleCache *cache, types::MetaBuffer *samples)
+{
+    const char *input = options->profile;
+    if (!input)
+        return;
+    if (options->coverage_map || target->format == types::OBJECT_WASM || format == types::BUILD_HOST_C)
+        abi::fail((source::Location){input, 0, 0}, "--profile requires native build output without coverage", nullptr);
+    abi::check_meta_map_input(output, input);
+    abi::check_meta_map_input(options->statistics, input);
+    abi::check_meta_map_input(options->meta_map, input);
+    abi::ir_meta_load_profile(m, samples, input, target->name);
+    cache->profile_input = input;
+    if (samples->count && options->optimization == types::OPT_BASIC) {
+        cache->profile_pool = m->attributes;
+        cache->profile_samples = samples;
+    }
+}
+
 extern "C" void build_compiler(const char *manifest, const char *output, const char *target_path,
                     types::Target *t, types::Module *m, types::Code *code, types::BuildFormat format, const types::BuildOptions *options)
 {
@@ -2382,6 +2434,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     types::ObjectImage objects[types::MAX_INPUTS + 1];
     types::Parser p;
     types::ModuleCache cache = {0};
+    types::MetaBuffer feedback = {0};
     types::Coverage coverage = {0};
     types::Coverage *profile = options->coverage_map ? &coverage : nullptr;
     types::MetaMapBlock *maps = nullptr;
@@ -2445,6 +2498,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires WebAssembly output", t->name);
     if (profile)
         abi::coverage_begin(profile, t);
+    load_build_feedback(m, t, options, output, format, &cache, &feedback);
     open_cache(&cache, options, description, t);
     if (maps)
         check_build_map_outputs(options, output);
@@ -2454,6 +2508,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         types::ObjectImage object;
         compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, nullptr, options->optimization,
                         nullptr, nullptr);
+        abi::host_resize(feedback.data, 0);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -2464,6 +2519,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     }
     i = compile_modules(&config, t, m, code, objects, format, output, &cache, &stats, profile, options->optimization,
                         nullptr, maps);
+    abi::host_resize(feedback.data, 0);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     if (profile) {
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
