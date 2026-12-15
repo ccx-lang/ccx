@@ -86,6 +86,17 @@ export extern "C" void ir_meta_synthesize(types::MetaPool *pool, unsigned id);
 export extern "C" types::MetaPool *ir_meta_module_pool(types::Module *module);
 export extern "C" unsigned ir_meta_new_anchor(types::MetaPool *pool, types::MetaEntity entity, source::Location loc);
 export extern "C" unsigned ir_meta_origin_node(const types::MetaPool *pool, unsigned owner);
+export extern "C" void ir_inline_origins_project(const types::Module *source, types::Module *image, unsigned first);
+export extern "C" void ir_inline_origins_write(const types::Module *image, types::SourceModule *unit);
+export extern "C" int ir_inline_origins_valid(const unsigned char *data, types::size_t size,
+                                                const unsigned char *body, types::size_t body_size);
+export extern "C" void ir_inline_origins_read(types::InlineOrigins *origins, const types::Module *image,
+                                                unsigned first, const types::SourceModule *unit);
+export extern "C" void ir_inline_origins_import(types::MetaPool *pool, types::InlineOrigins *origins,
+                                                  const char *path, const types::Function *body);
+export extern "C" unsigned ir_inline_origin_anchor(types::MetaPool *pool, const types::InlineOrigins *origins,
+                                                     unsigned slot, unsigned call, types::MetaEntity kind,
+                                                     source::Location loc);
 export extern "C" void ir_meta_map_prepare(types::MetaMap *map, types::Module *m, const char *path);
 export extern "C" void ir_meta_map_add(types::MetaMap *map, unsigned first, unsigned end, unsigned anchor, unsigned origin);
 export extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaMap *map, types::uint64_t base,
@@ -163,7 +174,7 @@ export extern "C" void ir_prepare_source(types::Module *m, const types::Target *
 export extern "C" void ir_prepare_source_profiled(types::Module *m, const types::Target *target,
                  types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile);
 export extern "C" void inline_export_image(const types::Module *m, const types::Target *target,
-                                             types::SourceModule *unit, const types::uint16_t *ids, unsigned count);
+                                             types::SourceModule *unit, const types::uint16_t *ids, unsigned count, unsigned first);
 export extern "C" int ir_value(const types::Function *f, const char *name);
 export extern "C" int memcmp(const void *a, const void *b, types::size_t size);
 export extern "C" void *memset(void *dst, int byte, types::size_t size);

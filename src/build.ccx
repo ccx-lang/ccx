@@ -1531,7 +1531,7 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
     if (cache->meta_map) {
-        digest_string(&digest, "ccx-compiled-map-2");
+        digest_string(&digest, "ccx-compiled-map-3");
         digest_string(&digest, module->path);
     }
     digest_string(&digest, module->name);
@@ -1544,6 +1544,8 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
         digest_string(&digest, import->module->name);
         abi::digest_update(&digest, import->module->interface_digest, types::DIGEST_SIZE);
         abi::digest_update(&digest, import->module->inline_digest, types::DIGEST_SIZE);
+        if (cache->meta_map)
+            abi::digest_update(&digest, import->module->inline_origin_digest, types::DIGEST_SIZE);
     }
     abi::digest_finish(&digest, module->cache_key);
 }
@@ -1640,10 +1642,12 @@ static int matching_cache_format(types::ObjectFormat format, const unsigned char
 }
 
 static int restore_cached_metadata(const types::ModuleCache *cache, types::SourceModule *unit,
-                                   const unsigned char *data, types::size_t size)
+                                   unsigned char *interface, types::size_t interface_size,
+                                   unsigned char *data, types::size_t size)
 {
     const unsigned char *map = nullptr;
-    types::size_t map_size = 0;
+    unsigned char *origins = nullptr;
+    types::size_t map_size = 0, origin_size = 0;
     if (cache->meta_map) {
         if (size < 8)
             return 0;
@@ -1651,7 +1655,7 @@ static int restore_cached_metadata(const types::ModuleCache *cache, types::Sourc
         if (map_size > size - 8)
             return 0;
         map = data + 8;
-        data = map + map_size;
+        data += 8 + map_size;
         size -= 8 + map_size;
         /* A cached block contributes rows only. Object headers come from this link. */
         const unsigned char *row = map;
@@ -1663,11 +1667,35 @@ static int restore_cached_metadata(const types::ModuleCache *cache, types::Sourc
                 return 0;
             row = newline + 1;
         }
+        if (size < 8 || interface_size < 32)
+            return 0;
+        types::uint64_t companion_size = cache_length(data), inline_size = cache_length(interface);
+        if (companion_size > size - 8 || inline_size > interface_size - 32 ||
+            (companion_size && companion_size <= types::DIGEST_SIZE))
+            return 0;
+        const unsigned char *body = interface + interface_size - inline_size;
+        if (cache_length(body - 8) != inline_size)
+            return 0;
+        origins = data + 8;
+        if (companion_size) {
+            unsigned char checksum[types::DIGEST_SIZE];
+            digest_bytes(checksum, body, inline_size);
+            if (abi::memcmp(checksum, origins, sizeof checksum))
+                return 0;
+            origins += types::DIGEST_SIZE;
+            origin_size = companion_size - types::DIGEST_SIZE;
+        }
+        if (!abi::ir_inline_origins_valid(origins, origin_size, body, inline_size))
+            return 0;
+        data += 8 + companion_size;
+        size -= 8 + companion_size;
     }
     if (!restore_usage(&unit->usage, data, size))
         return 0;
     unit->cached_map = map;
     unit->cached_map_size = map_size;
+    unit->inline_origin_data = origin_size ? origins : nullptr;
+    unit->inline_origin_size = origin_size;
     return 1;
 }
 
@@ -1706,7 +1734,8 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
             !abi::memcmp(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE)) {
             digest_bytes(checksum, bytes, size - types::DIGEST_SIZE);
             if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum) &&
-                restore_cached_metadata(cache, unit, bytes + object + interface, payload - object - interface)) {
+                restore_cached_metadata(cache, unit, bytes + object, interface,
+                                        bytes + object + interface, payload - object - interface)) {
                 unit->artifact = bytes;
                 unit->object_size = object;
                 unit->interface_data = bytes + object;
@@ -1729,8 +1758,9 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     types::size_t reference_size = usage->reference_count * sizeof *usage->references;
     types::size_t map_size = map ? map->size : 0;
     types::size_t payload = object_size + unit->interface_size + 16 + definition_size + reference_size;
+    types::size_t companion_size = unit->inline_origin_size ? types::DIGEST_SIZE + unit->inline_origin_size : 0;
     if (cache->meta_map)
-        payload += 8 + map_size;
+        payload += 16 + map_size + companion_size;
     types::size_t length = payload + CACHE_TRAILER;
     unsigned char *bytes, *trailer, *graph;
     char *path;
@@ -1751,6 +1781,12 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
         if (map_size)
             abi::memcpy(graph + 8, map->bytes, map_size);
         graph += 8 + map_size;
+        abi::put_le(graph, companion_size, 8);
+        if (companion_size) {
+            abi::memcpy(graph + 8, unit->inline_digest, types::DIGEST_SIZE);
+            abi::memcpy(graph + 8 + types::DIGEST_SIZE, unit->inline_origin_data, unit->inline_origin_size);
+        }
+        graph += 8 + companion_size;
     }
     abi::put_le(graph, usage->definition_count, 8);
     abi::put_le(graph + 8, usage->reference_count, 8);
@@ -2203,8 +2239,10 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
             abi::host_resize(test->imports, 0);
             abi::host_resize(test, 0);
         }
-        if (!m->modules[i].artifact)
+        if (!m->modules[i].artifact) {
             abi::host_resize(m->modules[i].inline_data, 0);
+            abi::host_resize(m->modules[i].inline_origin_data, 0);
+        }
         abi::host_resize(m->modules[i].text, 0);
         abi::host_resize(m->modules[i].imports, 0);
         abi::host_resize(m->modules[i].host_edits, 0);
