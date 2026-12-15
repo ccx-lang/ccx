@@ -188,6 +188,25 @@ static void check_compile_meta_target(const char *meta_map, int executable, int 
         abi::fail(loc, "--meta-map requires native compilation", target.name);
 }
 
+static void check_compile_profile(const struct cli::CompileCommand *command, int object_input)
+{
+    if (!command->profile)
+        return;
+    if (object_input || command->coverage_map)
+        abi::fail((source::Location){0}, "--profile requires native source or IR compilation without coverage", nullptr);
+    abi::check_meta_map_input(command->output, command->profile);
+    abi::check_meta_map_input(command->meta_map, command->profile);
+}
+
+static void apply_compile_profile(const char *profile)
+{
+    if (!profile)
+        return;
+    if (target.format == types::OBJECT_WASM)
+        abi::fail((source::Location){profile, 0, 0}, "--profile requires a native target", target.name);
+    abi::ir_meta_read_profile(&module, profile, target.name);
+}
+
 static int run_compile_command(const struct cli::CompileCommand *command)
 {
     const char *format = command->format, *mode = command->mode;
@@ -214,6 +233,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "coverage map path matches executable output", out);
     if (command->input_map_count && (!object_input || !exe || !meta_map))
         abi::fail(loc, "--input-meta-map requires native object linking with --meta-map and --emit=exe", nullptr);
+    check_compile_profile(command, object_input);
     if (meta_map && !object_input && (emit_ir || coverage_map))
         abi::fail(loc, "--meta-map requires native compilation without coverage", nullptr);
     if (meta_map && object_input && !command->input_map_count)
@@ -244,7 +264,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         module_text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
-        module.track_source_origins = meta_map || (emit_ir && command->source_origins);
+        module.track_source_origins = meta_map || command->profile || (emit_ir && command->source_origins);
         abi::module_parse_single(input, module_text, &target, &module, coverage_map ? &coverage : nullptr,
                                  command->wasm_exports, command->wasm_export_count, &owners);
         if (exe) {
@@ -287,6 +307,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     if (exe && !bare && target.format == types::OBJECT_ELF &&
         (abi::ir_function(&module, "_start") >= 0 || abi::ir_global(&module, "_start") >= 0))
         abi::fail((source::Location){input, 0, 0}, "symbol reserved by executable startup", "_start");
+    apply_compile_profile(command->profile);
 
     if (coverage_map) {
         abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);

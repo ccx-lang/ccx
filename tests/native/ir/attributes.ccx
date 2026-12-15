@@ -563,6 +563,30 @@ void tracks_clones_and_merges_origins_and_ranges_after_transformations(void)
     attributes::release(&pool);
 }
 
+#test
+void profile_counts_are_specific_to_one_block(void)
+{
+    types::MetaPool pool = {0};
+    unsigned count = attributes::bytes(&pool, "prof.count", sizeof "prof.count" - 1, here);
+    unsigned cold = attributes::bytes(&pool, "hint.cold", sizeof "hint.cold" - 1, here);
+    unsigned a = attributes::anchor(&pool, types::META_BLOCK, here);
+    unsigned b = attributes::anchor(&pool, types::META_BLOCK, here);
+    attributes::set(&pool, a, count, (types::MetaValue){types::META_UINT, 0, 3, 0}, here);
+    attributes::set(&pool, a, cold, (types::MetaValue){types::META_BOOL, 0, 1, 0}, here);
+    unsigned clone = abi::ir_meta_clone(&pool, a, 0, here);
+    assert(attributes::get(&pool, a, count) && !attributes::get(&pool, clone, count));
+    assert(attributes::get(&pool, clone, cold));
+    assert(abi::ir_meta_merge(&pool, b, a, here) == b);
+    assert(!attributes::get(&pool, b, count) && attributes::get(&pool, b, cold));
+    attributes::set(&pool, b, count, (types::MetaValue){types::META_UINT, 0, 5, 0}, here);
+    assert(abi::ir_meta_merge(&pool, b, clone, here) == b);
+    assert(!attributes::get(&pool, b, count));
+    attributes::set(&pool, b, count, (types::MetaValue){types::META_UINT, 0, 7, 0}, here);
+    abi::ir_meta_move(&pool, b);
+    assert(!attributes::get(&pool, b, count));
+    attributes::release(&pool);
+}
+
 static void append_construct_text(void *out, const char *part)
 {
     abi::strcat(out, part);

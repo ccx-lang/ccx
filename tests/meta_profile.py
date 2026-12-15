@@ -1,0 +1,215 @@
+"""Exercise address-based profile feedback through the compiler's native layout."""
+
+import hashlib
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+
+MAC = "aarch64-macos-lp64"
+LINUX = "aarch64-linux-lp64"
+WINDOWS = "x86-64-windows-llp64"
+PROGRAM = """module profile.fixture;
+static volatile int score = 0;
+extern "C" int choose(volatile int *value, int v)
+{
+    if (v > 0) {
+        *value += 3;
+        return *value;
+    }
+    *value += 11;
+    return *value;
+}
+"""
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def reject(message, *args):
+    result = subprocess.run(args, capture_output=True)
+    assert result.returncode and message in result.stderr.decode(), result.stderr
+
+
+def mapped_arms(sidecar):
+    lines = sidecar.read_text().splitlines()
+    object_base = 0
+    addresses = {}
+    for line in lines[6:]:
+        if line.startswith("object "):
+            object_base = int(line.split()[1])
+            continue
+        first, _, _, symbol, ordinal, _, _, _ = line.split()
+        if bytes.fromhex(symbol) == b"choose" and int(ordinal) in (5, 7):
+            pc = object_base + int(first)
+            addresses[int(ordinal)] = min(pc, addresses.get(int(ordinal), pc))
+    assert set(addresses) == {5, 7}, lines
+    return lines[1], int(lines[4].split()[1]), addresses
+
+
+def write_samples(path, sidecar, weights):
+    digest, base, addresses = mapped_arms(sidecar)
+    load_base = 0x78001100
+    path.write_text(f"ccx-pc-samples 1\n{digest}\ntext-load {load_base}\n" +
+                    "".join(f"{load_base + addresses[ordinal] - base} {weight}\n" for ordinal, weight in weights))
+
+
+def source_args(compiler, target, source):
+    return compiler, f"--target={target}", source
+
+
+def check_source(compiler, root, target):
+    main = ("int main(void) { return choose(&score, 1); }" if target == WINDOWS else
+            "int main(int argc, char **argv) { return choose(&score, argc - 1 + (argv == nullptr)); }")
+    root.mkdir()
+    source = root / 'source with space.ccx'
+    source.write_text(PROGRAM + main + "\n")
+    exe, binary, meta, after_map, samples, profile, baseline, ir = (
+        root / name for name in ("plain", "profiled", "source.map", "after.map", "samples", "feedback", "O0", "program.ir"))
+    command = source_args(compiler, target, source)
+    tool = (sys.executable, "tools/profile_feedback.py", exe, meta, samples, "-o", profile)
+    run(*command, "-O1", "--emit=exe", f"--meta-map={meta}", "-o", exe)
+    run(*command, "-O0", "--emit=exe", "-o", baseline)
+    write_samples(samples, meta, ((7, 51), (5, 1), (7, 2)))
+    run(*tool)
+    contents = profile.read_text()
+    assert f'target {target}\n' in contents
+    expected = [f'sample x"{os.fsencode(source).hex()}" x"63686f6f7365" {ordinal} {count}'
+                for ordinal, count in ((5, 1), (7, 53))]
+    assert contents.splitlines()[3:] == expected
+    option = f"--profile={profile}"
+    run(*command, "-O0", "--emit=exe", option, "-o", binary)
+    assert binary.read_bytes() == baseline.read_bytes()
+    run(*command, "-O1", "--emit=exe", option, f"--meta-map={after_map}", "-o", binary)
+    if target != WINDOWS:
+        _, _, old = mapped_arms(meta)
+        _, _, new = mapped_arms(after_map)
+        assert old[5] < old[7] and new[7] < new[5], (target, old, new)
+        assert binary.read_bytes() != exe.read_bytes()
+    if platform.machine() in ("arm64", "aarch64") and (
+        (sys.platform == "darwin" and target == MAC) or (sys.platform == "linux" and target == LINUX)
+    ):
+        for image in (exe, binary):
+            assert subprocess.run([image]).returncode == 11
+            assert subprocess.run([image, "argument"]).returncode == 3
+    run(*command, "-O1", "--emit=ir", "--ir-meta=all", option, "-o", ir)
+    assert ir.read_text().count("!prof.count(uint(") == 2
+    original_ir = ir.read_text()
+    hot = profile.read_bytes()
+    if target == MAC:
+        roundtrip = root / "roundtrip"
+        for level in ("code", "origin", "all", "none"):
+            run(*command, "-O1", "--emit=ir", f"--ir-meta={level}", option, "-o", ir)
+            run(compiler, "--input=ir", "-O1", "--emit=exe", ir, "-o", roundtrip)
+            assert roundtrip.read_bytes() == (exe if level == "none" else binary).read_bytes()
+        ir.write_text(original_ir.replace("b1, b2", "b1, b2 !hint.prob(7:1)", 1))
+        run(compiler, "--input=ir", "-O1", "--emit=exe", option, ir, "-o", roundtrip)
+        assert roundtrip.read_bytes() == exe.read_bytes()
+
+        for weights in (((5, 1),), ((5, 3), (7, 3))):
+            write_samples(samples, meta, weights)
+            run(*tool)
+            run(*command, "-O1", "--emit=exe", option, "-o", roundtrip)
+            assert roundtrip.read_bytes() == exe.read_bytes()
+        # Feeding a different profile clears counts carried by already printed IR.
+        write_samples(samples, meta, ((7, 1),))
+        run(*tool)
+        ir.write_text(original_ir)
+        run(compiler, "--input=ir", "-O1", "--emit=exe", option, ir, "-o", roundtrip)
+        assert roundtrip.read_bytes() == exe.read_bytes()
+    profile.write_bytes(hot)
+    return source, meta, samples, profile, exe
+
+
+def check_inputs(compiler, root, files):
+    source, meta, samples, profile, exe = files
+    target = LINUX
+    result = root / "result"
+    tool = (sys.executable, "tools/profile_feedback.py", exe, meta, samples, "-o", result)
+    contents = meta.read_text()
+    write_samples(samples, meta, ((5, 1), (7, 3)))
+    good_samples = samples.read_text()
+    good_profile = profile.read_text()
+    good_map = meta.read_text()
+
+    meta.write_text(contents.replace("address-space vma", "address-space text"))
+    reject("requires a linked VMA", *tool)
+    meta.write_text(contents.replace("text-base ", "text-base 1", 1))
+    reject("text base does not match executable", *tool)
+    meta.write_text(contents.replace(hashlib.sha256(exe.read_bytes()).hexdigest(), "0" * 64, 1))
+    reject("address map SHA-256 does not match", *tool)
+    rows = good_map.splitlines()
+    overlap = rows[6].split()
+    overlap[2] = str(int(rows[-1].split()[2]) + 1)
+    meta.write_text(good_map + " ".join(overlap) + "\n")
+    reject("overlapping address map ranges", *tool)
+    meta.write_text(good_map)
+    samples.write_text(good_samples.replace(hashlib.sha256(exe.read_bytes()).hexdigest(), "0" * 64, 1))
+    reject("PC samples SHA-256 does not match", *tool)
+    samples.write_text(good_samples.replace(good_samples.splitlines()[2], "text-load 0"))
+    reject("sample address is outside", *tool)
+    assert not result.exists()
+
+    cmd = (compiler, f"--target={target}", "-O1", f"--profile={profile}", source)
+    profile.write_text(good_profile + good_profile.splitlines(keepends=True)[-1])
+    reject("keys must be sorted and unique", *cmd, "-o", result)
+    profile.write_text(good_profile.replace(f"target {target}", f"target {MAC}"))
+    reject("target does not match", *cmd, "-o", result)
+    profile.write_text(good_profile)
+    result.symlink_to(profile)
+    reject("output path matches input", *cmd, "-o", result)
+    result.unlink()
+    reject("output path matches input", *cmd, f"--meta-map={profile}", "-o", result)
+    assert profile.read_text() == good_profile and not result.exists()
+
+
+def check_group_offsets(compiler, root, source):
+    extra, first, code, obj_map, exe, meta, samples, profile = (
+        root / name for name in ("prefix.ccx", "prefix.o", "source.o", "source-object.map", "grouped",
+                                 "grouped.map", "grouped.samples", "grouped.profile"))
+    extra.write_text("module profile.prefix; extern \"C\" int prefix(void) { return 7; }\n")
+    run(compiler, f"--target={LINUX}", "-O1", extra, "-o", first)
+    run(compiler, f"--target={LINUX}", "-O1", f"--meta-map={obj_map}", source, "-o", code)
+    run(compiler, f"--target={LINUX}", "--emit=exe", f"--input-meta-map=2:{obj_map}", f"--meta-map={meta}",
+        first, code, "-o", exe)
+    lines = meta.read_text().splitlines()
+    assert lines[0] == "ccx-meta-map 2"
+    group = next(line for line in lines if line.startswith("object "))
+    assert int(group.split()[1]) > int(lines[4].split()[1])
+    write_samples(samples, meta, ((5, 20), (7, 40)))
+    run(sys.executable, "tools/profile_feedback.py", exe, meta, samples, "-o", profile)
+    expected = [f'sample x"{os.fsencode(source).hex()}" x"63686f6f7365" {ordinal} {count}'
+                for ordinal, count in ((5, 20), (7, 40))]
+    assert profile.read_text().splitlines()[3:] == expected
+
+    manifest = root / "manifest.build"
+    # Manifests use a token for each path. Keep the source spelling in its
+    # original single-file cases and use a space-free path for this entry.
+    manifest_source = root / "manifest-source.ccx"
+    manifest_source.write_bytes(source.read_bytes())
+    manifest.write_text(f"target targets/{LINUX}.target\nmodule profile.fixture {manifest_source}\n"
+                        "entry profile.fixture\n")
+    run(compiler, "build", manifest, "-O1", f"--meta-map={meta}", "-o", exe)
+    assert meta.read_text().splitlines()[5].startswith("manifest ")
+    write_samples(samples, meta, ((5, 20), (7, 40)))
+    run(sys.executable, "tools/profile_feedback.py", exe, meta, samples, "-o", profile)
+    old_path, new_path = os.fsencode(source).hex(), os.fsencode(manifest_source).hex()
+    assert profile.read_text().splitlines()[3:] == [row.replace(old_path, new_path, 1) for row in expected]
+
+
+def main(compiler):
+    with tempfile.TemporaryDirectory(prefix="ccx-profile-") as tmp:
+        root = Path(tmp)
+        check_source(compiler, root / "macho", MAC)
+        files = check_source(compiler, root / "linux", LINUX)
+        check_source(compiler, root / "pe", WINDOWS)
+        check_inputs(compiler, root, files)
+        check_group_offsets(compiler, root, files[0])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
