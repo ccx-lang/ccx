@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -97,14 +98,14 @@ def text_section(image, space):
     raise AssertionError("missing text section")
 
 
-def read_map(contents, image, target, space, source, *, empty=False):
+def read_map(contents, image, target, space, source, *, module=None, empty=False):
     lines = contents.splitlines()
     assert lines[0] == "ccx-meta-map 1"
     assert lines[1:4] == [f"sha256 {hashlib.sha256(image).hexdigest()}",
                           f"target {target}", f"address-space {space}"]
     base, text = text_section(image, space)
     assert lines[4] == f"text-base {base}"
-    assert lines[5] == "module " + os.fsencode(source).hex()
+    assert lines[5] == "module " + os.fsencode(module if module is not None else source).hex()
     rows = []
     for line in lines[6:]:
         first, end, anchor, symbol, ordinal, path, row, column = line.split()
@@ -329,17 +330,141 @@ extern "C" unsigned long long seeded_sum(unsigned long long sum, unsigned long n
     assert padding and all(not any(row[0] <= addr < row[1] for row in rows) for addr in padding)
 
 
+def check_ir_roundtrip(compiler, root):
+    source = root / 'keyed "source" ☃.ccx'
+    source.write_text("""module maps.roundtrip;
+static unsigned mix(unsigned value)
+{
+    return (value ^ 73U) + 5U;
+}
+
+int main(void)
+{
+    volatile unsigned seed = 1;
+    if (0)
+        seed = seed * 17U;
+    return (int)(mix(seed) + 1U);
+}
+""")
+    direct, from_ir = (root / name for name in ("key-direct", "key-readback"))
+    direct_map, ir_map = (root / name for name in ("key-direct.map", "key-readback.map"))
+    saved, reprinted = (root / name for name in ("keyed.ir", "keyed-reprinted.ir"))
+    for target in TARGETS:
+        for profile in ("-O0", "-O1"):
+            command = [compiler, f"--target={target}", profile, source]
+            subprocess.run([*command, "--emit=obj", f"--meta-map={direct_map}", "-o", direct], check=True)
+            image = direct.read_bytes()
+            original = read_map(direct_map.read_text(), image, target, "text", source)
+            for level in ("origin", "all"):
+                subprocess.run([*command, "--emit=ir", f"--ir-meta={level}", "-o", saved], check=True)
+                contents = saved.read_bytes()
+                if profile == "-O1" and level == "origin":
+                    # The removed assignment held ordinal 5. The return must keep ordinal 6.
+                    main_keys = set(map(int, re.findall(rb'key: \{ordinal: (\d+), symbol: "main"', contents)))
+                    assert 6 in main_keys and 5 not in main_keys, (target, main_keys)
+                subprocess.run([compiler, "--input=ir", "-O0", "--emit=ir", f"--ir-meta={level}",
+                                saved, "-o", reprinted], check=True)
+                assert reprinted.read_bytes() == contents
+                subprocess.run([compiler, "--input=ir", profile, "--emit=obj", f"--meta-map={ir_map}",
+                                saved, "-o", from_ir], check=True)
+                assert from_ir.read_bytes() == image, (target, profile, level)
+                assert read_map(ir_map.read_text(), image, target, "text", source, module=saved) == original
+            if profile == "-O1":
+                entry = elf_symbol(image, b"main")[0] if image.startswith(b"\x7fELF") else main_offset(image)
+                assert any(first >= entry and symbol.endswith(b".mix")
+                           for first, _, _, symbol, *_ in original), target
+        if target == "aarch64-macos-lp64":
+            # V1 maps from either input attach to the linked object's V2 address group.
+            linked = []
+            for obj, obj_map, owner in ((direct, direct_map, source), (from_ir, ir_map, saved)):
+                executable, map_path = root / "key-linked", root / "key-linked.map"
+                subprocess.run([compiler, "--input=obj", "--emit=exe", f"--target={target}",
+                                f"--input-meta-map=1:{obj_map}", f"--meta-map={map_path}",
+                                obj, "-o", executable], check=True)
+                lines = map_path.read_bytes().splitlines()
+                group, address, path = lines[6].split()
+                assert group == b"object" and bytes.fromhex(path.decode()) == os.fsencode(owner)
+                linked.append((executable.read_bytes(), address, lines[:6] + lines[7:]))
+            assert linked[0] == linked[1]
+        for fmt, space in (("bin", "file"), ("exe", "vma")):
+            subprocess.run([*command, f"--emit={fmt}", f"--meta-map={direct_map}", "-o", direct], check=True)
+            subprocess.run([compiler, "--input=ir", profile, f"--emit={fmt}", f"--meta-map={ir_map}",
+                            saved, "-o", from_ir], check=True)
+            image = direct.read_bytes()
+            assert from_ir.read_bytes() == image, (target, fmt)
+            assert read_map(ir_map.read_text(), image, target, space, source, module=saved) == \
+                read_map(direct_map.read_text(), image, target, space, source)
+
+    # Legacy textual IR has locations but no assigned lexical ordinals.
+    legacy = root / "unkeyed.ir"
+    legacy.write_text("""ir 1
+target riscv64-linux-lp64
+!1 = distinct src.construct {kind: "function", loc: "legacy.ccx":11:2}
+func @legacy() -> i32 !origin(!1) {
+entry:
+  ret 42 !origin(!1)
+}
+""")
+    subprocess.run([compiler, "--emit=obj", legacy, "-o", direct], check=True)
+    subprocess.run([compiler, "--input=ir", "--emit=obj", f"--meta-map={ir_map}", legacy, "-o", from_ir], check=True)
+    image = direct.read_bytes()
+    assert image == from_ir.read_bytes()
+    read_map(ir_map.read_text(), image, "riscv64-linux-lp64", "text", source, module=legacy, empty=True)
+    reject(compiler, "output path matches input", "--input=ir", legacy, f"--meta-map={legacy}", "-o", from_ir)
+    keyed = root / "external-origin.ir"
+    keyed.write_text(legacy.read_text().replace('loc: "legacy.ccx":11:2}',
+                                              'loc: "legacy.ccx":11:2, key: {symbol: "inlined.provider", ordinal: 4097}}'))
+    subprocess.run([compiler, "--input=ir", "--emit=obj", f"--meta-map={ir_map}", keyed, "-o", from_ir], check=True)
+    assert image == from_ir.read_bytes()
+    rows = read_map(ir_map.read_text(), image, "riscv64-linux-lp64", "text", "legacy.ccx", module=keyed)
+    assert all(row[3:] == (b"inlined.provider", 4097, 11, 2) for row in rows)
+    subprocess.run([compiler, "--input=ir", "--emit=ir", "--ir-meta=code", keyed, "-o", reprinted], check=True)
+    assert b"key:" not in reprinted.read_bytes()
+    wasm = root / "wasm-map.ir"
+    wasm.write_text("ir 1\ntarget wasm32-none\n")
+    reject(compiler, "--meta-map requires native compilation", "--input=ir", wasm, f"--meta-map={ir_map}", "-o", from_ir)
+
+
+def check_unmappable_origins(compiler, root):
+    target = "aarch64-macos-lp64"
+    source = root / "unmappable.ir"
+    direct, mapped = root / "unmappable-before.o", root / "unmappable.o"
+    sidecar, linked = root / "unmappable.map", root / "unmappable-linked"
+    linked_map = root / "unmappable-linked.map"
+    start = "!1 = distinct x.inline_origin {source: !2}\n"
+    origin = '!2 = distinct src.construct {kind: "function", loc: "source.ccx":1:1, key: {ordinal: 1, symbol: "main"}}\n'
+    for nodes, empty in (
+        (start + '!2 = distinct x.inline_origin {source: !1}\n', True),
+        ('!1 = distinct x.inline_origin {source: !1}\n', True),
+        ('!1 = distinct x.inline_origin {source: uint(2)}\n' + origin, True),
+        (start + origin.replace('"source.ccx"', '""'), True),
+        (start + origin.replace('"source.ccx"', r'"source\x00.ccx"'), True),
+        (start + r'!2 = distinct x.inline_source {loc: "source.ccx":1:1, ordinal: 1, symbol: "bad\x00name"}' + "\n", True),
+        (start + '!2 = distinct x.inline_origin {source: !3}\n' + origin.replace('!2', '!3'), False),
+    ):
+        source.write_text(f"ir 1\ntarget {target}\n{nodes}"
+                          "func @main() -> i32 !origin(!1) {\nentry:\n  ret 1 !origin(!1)\n}\n")
+        command = [compiler, "--input=ir", "--emit=obj", source]
+        subprocess.run([*command, "-o", direct], check=True)
+        subprocess.run([*command, f"--meta-map={sidecar}", "-o", mapped], check=True, timeout=5)
+        image = mapped.read_bytes()
+        assert image == direct.read_bytes()
+        read_map(sidecar.read_text(), image, target, "text", "source.ccx", module=source, empty=empty)
+        subprocess.run([compiler, "--input=obj", "--emit=exe", f"--target={target}",
+                        f"--input-meta-map=1:{sidecar}", f"--meta-map={linked_map}",
+                        mapped, "-o", linked], check=True)
+
+
 def check_invalid(compiler, root, source):
     binary, sidecar = root / "invalid.o", root / "invalid.map"
     args = [source, "-o", binary]
     option = f"--meta-map={sidecar}"
     reject(compiler, "unsupported or duplicate argument", "--meta-map=", *args)
     reject(compiler, "unsupported or duplicate argument", option, option, *args)
-    reject(compiler, "native module compilation without coverage", "--emit=ir", option, *args)
-    reject(compiler, "native module compilation without coverage", "--input=ir", option, *args)
-    reject(compiler, "native module compilation without coverage", "--emit=exe",
+    reject(compiler, "native compilation without coverage", "--emit=ir", option, *args)
+    reject(compiler, "native compilation without coverage", "--emit=exe",
            f"--coverage-map={root / 'coverage'}", option, *args)
-    reject(compiler, "--meta-map requires native module compilation", "--target=wasm32-none",
+    reject(compiler, "--meta-map requires native compilation", "--target=wasm32-none",
            "--emit=obj", option, *args)
     reject(compiler, "meta map path matches primary output", f"--meta-map={binary}", *args)
     reject(compiler, "output path matches input", f"--meta-map={source}", *args)
@@ -429,6 +554,8 @@ int main(int argc, char **argv)
 """)
         check_artifacts(compiler, root, source)
         check_linked_maps(compiler, root)
+        check_ir_roundtrip(compiler, root)
+        check_unmappable_origins(compiler, root)
         check_vector(compiler, root)
         check_invalid(compiler, root, source)
         check_inherited_rules(compiler, root, source)
