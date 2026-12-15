@@ -455,6 +455,110 @@ def check_unmappable_origins(compiler, root):
                         mapped, "-o", linked], check=True)
 
 
+def check_terminal_hints(compiler, root):
+    source, binary, sidecar = (root / name for name in ("terminal.ir", "terminal.o", "terminal.map"))
+    plain, printed = root / "terminal-plain.o", root / "terminal-printed.ir"
+    cases = (
+        # The output orders are for a normal zero test and for a fused flag test.
+        ("default", "", "", "", (True, False)),
+        ("false weight", " !hint.prob(0:18446744073709551615)", "", "", (False, False)),
+        ("true weight", " !hint.prob(18446744073709551615:1)", " !hint.cold(true)", "", (True, True)),
+        ("true cold", "", " !hint.cold(true)", "", (False, False)),
+        ("false cold", "", "", " !hint.cold(true)", (True, True)),
+        ("tie", " !hint.prob(1:1)", "", "", (True, False)),
+        ("both cold", "", " !hint.cold(true)", " !hint.cold(true)", (True, False)),
+        ("block weight", "", " !hint.prob(0:4)", "", (True, False)),
+        ("relocation", " !hint.prob(19:1)", "", "", (False, False)),
+        ("reversed order", " !hint.prob(1:19)", "", "", (False, False)),
+    )
+    for target in TARGETS:
+        fused = target.startswith("aarch64-")
+        for name, weight, yes, no, (plain_true_first, flags_true_first) in cases:
+            reversed_order = name == "reversed order"
+            if reversed_order and not fused:
+                continue
+            true_tail = f"yes{yes}:\n  ret 41 !origin(!4)\n"
+            false_tail = f"no{no}:\n  ret 17 !origin(!3)\n"
+            flags_blocks = true_tail + false_tail if reversed_order else false_tail + true_tail
+            contents = f"""ir 1
+target {target}
+!1 = distinct src.construct {{kind: "return", loc: "terminal.ccx":10:1, key: {{ordinal: 2, symbol: "choose"}}}}
+!2 = distinct src.construct {{kind: "return", loc: "terminal.ccx":20:1, key: {{ordinal: 3, symbol: "choose"}}}}
+!3 = distinct src.construct {{kind: "return", loc: "terminal.ccx":30:1, key: {{ordinal: 2, symbol: "flags"}}}}
+!4 = distinct src.construct {{kind: "return", loc: "terminal.ccx":40:1, key: {{ordinal: 3, symbol: "flags"}}}}
+func @choose(%out: ptr, %flag: i32, %a: i32, %b: i32) -> i32 {{
+entry:
+  cbr i32 %flag, yes(%b, %a), no{weight}
+no{no}:
+  store volatile i32 %out, %a, align 4
+  ret %b !origin(!1)
+yes(%first: i32, %second: i32){yes}:
+  store volatile i32 %out, %first, align 4
+  ret %second !origin(!2)
+}}
+func @flags(%flag: i32) -> i32 {{
+entry:
+  %take = cmp lt.s i32 %flag, 0
+  cbr i32 %take, yes, no{weight}
+{flags_blocks}}}
+"""
+            if name == "relocation":
+                contents = contents.replace("func @choose", "extern @observe() -> void;\nfunc @choose")
+                for value in ("%second", "41"):
+                    contents = contents.replace(f"  ret {value}", f"  call void @observe()\n  ret {value}")
+            source.write_text(contents)
+            command = [compiler, "--input=ir", "--emit=obj", source]
+            subprocess.run([*command, "-O0", "-o", plain], check=True)
+            if name == "default":
+                unoptimized = plain.read_bytes()
+            if name != "relocation" and not reversed_order:
+                assert plain.read_bytes() == unoptimized, (target, name)
+            subprocess.run([*command, "-O1", f"--meta-map={sidecar}", "-o", binary], check=True)
+            image = binary.read_bytes()
+            rows = read_map(sidecar.read_text(), image, target, "text", "terminal.ccx", module=source)
+            first = {line: min(row[0] for row in rows if row[5] == line) for line in (10, 20, 30, 40)}
+            assert (first[20] < first[10]) == plain_true_first, (target, name, first)
+            assert (first[40] < first[30]) == (flags_true_first if fused else plain_true_first), (target, name, first)
+            if name == "default":
+                default_image = image
+            if name in ("true weight", "false weight"):
+                subprocess.run([*command, "-O1", "-o", plain], check=True)
+                assert plain.read_bytes() == image
+                for level in ("code", "origin", "all", "none"):
+                    subprocess.run([compiler, "--input=ir", "--emit=ir", "-O1", f"--ir-meta={level}",
+                                    source, "-o", printed], check=True)
+                    subprocess.run([compiler, "--input=ir", "--emit=obj", "-O1", printed, "-o", plain], check=True)
+                    assert plain.read_bytes() == (default_image if level == "none" else image), (target, level)
+
+
+def check_hinted_short_branch_limits(compiler, root):
+    source, plain, hinted = (root / name for name in ("terminal-range.ir", "range-before", "range-after"))
+    call = "  icall void %callback(byval(4096, 8) %data)\n"
+    for hot, copies in ((True, 72), (True, 320), (False, 320)):
+        cold_body = "" if hot else call * copies
+        hot_body = call * copies if hot else ""
+        text = f"""ir 1
+target aarch64-macos-lp64
+func @check(%flag: i32, %callback: ptr, %data: ptr) -> i32 {{
+entry:
+  %test = cmp lt.s i32 %flag, 0
+  cbr i32 %test, yes, no
+no:
+{cold_body}  ret 17
+yes:
+{hot_body}  ret 41
+}}
+"""
+        source.write_text(text)
+        command = [compiler, "--input=ir", "-O1", "--emit=bin", source, "-o"]
+        subprocess.run([*command, plain], check=True)
+        source.write_text(text.replace("yes, no", "yes, no !hint.prob(25:1)"))
+        subprocess.run([*command, hinted], check=True)
+        # A large cold span already needed relaxation. A large hot span only
+        # exceeds B.cond's range when the proposed layout puts it before no.
+        assert (plain.read_bytes() == hinted.read_bytes()) == (copies == 320), (hot, copies)
+
+
 def check_invalid(compiler, root, source):
     binary, sidecar = root / "invalid.o", root / "invalid.map"
     args = [source, "-o", binary]
@@ -556,6 +660,8 @@ int main(int argc, char **argv)
         check_linked_maps(compiler, root)
         check_ir_roundtrip(compiler, root)
         check_unmappable_origins(compiler, root)
+        check_terminal_hints(compiler, root)
+        check_hinted_short_branch_limits(compiler, root)
         check_vector(compiler, root)
         check_invalid(compiler, root, source)
         check_inherited_rules(compiler, root, source)

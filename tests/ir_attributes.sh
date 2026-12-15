@@ -91,6 +91,48 @@ for target in riscv64-linux-lp64 aarch64-macos-lp64 wasm32-none; do
     done
 done
 
+cat > "$tmp/hinted-wasm.ir" <<'IR'
+ir 1
+target wasm32-none
+func @f() -> i32 {
+entry:
+  cbr i32 0, yes, no !hint.prob(9:1)
+yes !hint.cold(true):
+  ret 17
+no:
+  ret 41
+}
+IR
+sed -e 's/ !hint.prob(9:1)//' -e 's/ !hint.cold(true)//' "$tmp/hinted-wasm.ir" > "$tmp/plain-wasm.ir"
+for level in 0 1; do
+    "$ccx" "-O$level" --emit=obj "$tmp/hinted-wasm.ir" -o "$tmp/hinted-wasm.o"
+    "$ccx" "-O$level" --emit=obj "$tmp/plain-wasm.ir" -o "$tmp/plain-wasm.o"
+    cmp "$tmp/hinted-wasm.o" "$tmp/plain-wasm.o"
+done
+"$ccx" -O1 --emit=ir --ir-meta=code "$tmp/hinted-wasm.ir" -o "$tmp/hinted-wasm-out.ir"
+grep -Fq 'ret 41' "$tmp/hinted-wasm-out.ir"
+! grep -Eq 'cbr|!hint\.' "$tmp/hinted-wasm-out.ir" || exit 1
+
+cat > "$tmp/retargeted-condition.ir" <<'IR'
+ir 1
+target aarch64-linux-lp64
+func @f(%flag: i32) -> i32 {
+entry:
+  cbr i32 %flag, forwarded, no !hint.prob(1:23)
+forwarded:
+  br yes
+no:
+  ret 41
+yes:
+  ret 17
+}
+IR
+"$ccx" -O0 --emit=ir --ir-meta=code "$tmp/retargeted-condition.ir" -o "$tmp/condition-before.ir"
+grep -Fq '!hint.prob(1:23)' "$tmp/condition-before.ir"
+"$ccx" -O1 --emit=ir --ir-meta=code "$tmp/retargeted-condition.ir" -o "$tmp/condition-after.ir"
+grep -Fq 'cbr i32 %flag, yes, no' "$tmp/condition-after.ir"
+! grep -Eq '^forwarded:|!hint\.prob' "$tmp/condition-after.ir" || exit 1
+
 "$ccx" -O0 --emit=ir --ir-meta=origin tests/ir/jump_forward_origins.ir -o "$tmp/jump-o0.ir"
 grep -Fq 'fallthrough: @run^next_stub, kind: "break", loc: "fixture.ccx":9:3, target: @run^target_stub' "$tmp/jump-o0.ir"
 "$ccx" -O1 --emit=ir --ir-meta=origin tests/ir/jump_forward_origins.ir -o "$tmp/jump-o1.ir"
@@ -469,6 +511,8 @@ reject_attribute 'IR attribute range is reversed' '!1 = x.check {range: 2..-4}'
 reject_attribute 'unknown IR attachment kind' 'func @f() -> void !originn(1) { entry: ret }'
 reject_attribute 'IR attachment kind is not allowed on this entity' 'func @f() -> void !fact.range(1..2) { entry: ret }'
 reject_attribute 'IR attachment value has the wrong type' 'func @f() -> void { entry !hint.prob(1): ret }'
+reject_attribute 'IR attachment value has the wrong type' 'func @f() -> void { entry !hint.cold(1): ret }'
+reject_attribute 'IR attachment kind is not allowed on this entity' 'func @f() -> void { entry: ret !hint.cold(true) }'
 reject_attribute 'duplicate IR attachment kind' 'func @f() -> void { entry: ret !x.test(1) !x.test(2) }'
 reject_attribute 'undefined IR attribute node' 'func @f() -> void !origin(!9) { entry: ret }'
 reject_attribute 'IR attachment requires a definition in a function body' 'extern @f(%x: i32 !fact.range(0..2)) -> void;'

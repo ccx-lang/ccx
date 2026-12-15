@@ -95,10 +95,10 @@ impl Text {
             self->append(names[narrow]);
     }
 
-    void attachments(unsigned owner)
+    void attachments(unsigned owner, int conditional)
     {
         if (owner && self->attributes.pool)
-            abi::ir_write_attachments(&self->attributes, owner, self, append_attribute_text);
+            abi::ir_write_attachments(&self->attributes, owner, conditional, self, append_attribute_text);
     }
 
     void params(const types::Definition *defs, unsigned count)
@@ -112,7 +112,7 @@ impl Text {
             self->append(defs[i].name);
             self->append(": ");
             self->argument_type(defs[i].type, defs[i].byval, defs[i].narrow);
-            self->attachments(defs[i].anchor);
+            self->attachments(defs[i].anchor, 0);
         }
         self->append(")");
     }
@@ -159,7 +159,7 @@ impl Text {
             ((machine == types::CALL || op->kind == types::ICALL) && op->type != types::VOID && !op->return_layout.size)) {
             self->append("%");
             self->append(f->def[op->result].name);
-            self->attachments(f->def[op->result].anchor);
+            self->attachments(f->def[op->result].anchor, 0);
             self->append(" = ");
         }
 
@@ -293,7 +293,7 @@ impl Text {
             self->append(op->name);
             break;
         }
-        self->attachments(op->anchor);
+        self->attachments(op->anchor, op->kind == types::CBR);
         self->append("\n");
     }
 
@@ -445,7 +445,7 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
             }
             t.append("}");
         }
-        t.attachments(g->anchor);
+        t.attachments(g->anchor, 0);
         t.append(";\n");
     }
     for (i = 0; i < m->relocation_count; ++i) {
@@ -475,7 +475,7 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
             t.append(" abi ");
             t.decimal((types::int64_t)f->abi_shape);
         }
-        t.attachments(f->anchor);
+        t.attachments(f->anchor, 0);
         if (f->declared) {
             t.append(";\n");
             continue;
@@ -486,7 +486,7 @@ static unsigned char *ir_image(const types::Module *m, types::size_t *size, type
             t.append(block->name);
             if (block->argc)
                 t.params(f->def + block->param_base, block->argc);
-            t.attachments(block->anchor);
+            t.attachments(block->anchor, 0);
             t.append(":\n");
             for (o = block->first; o < block->end; ++o) {
                 while (next_check < f->check_count && f->checks[next_check].before == o)
