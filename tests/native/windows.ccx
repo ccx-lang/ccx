@@ -201,7 +201,8 @@ void writes_pe_headers_entry_and_import_tables(void)
     target.import_libraries[6][11] = 'Y';
     types::ObjectImage object = imported_object();
     types::size_t size;
-    types::LinkedText placement = {0};
+    types::size_t text_offset = 0;
+    types::LinkedText placement = {0, &text_offset};
     unsigned char *image = abi::pe_image("native-imports.exe", &target, &object, 1, &size, &placement);
     assert(size == 8704 && object.size == 4708);
     assert(!abi::memcmp(image, "MZ", 2) && read_word(image + 60, 4) == 128);
@@ -228,7 +229,7 @@ void writes_pe_headers_entry_and_import_tables(void)
     check_import_tables(image + 7680);
     assert(!abi::memcmp(image + 1024, entry, sizeof entry));
     assert(!abi::memcmp(image + 1024 + sizeof entry, main_code, sizeof main_code));
-    assert(placement.input_offset == sizeof entry);
+    assert(text_offset == sizeof entry);
     assert(!abi::memcmp(image + 1024 + sizeof entry + 4097, thunks, sizeof thunks));
     /* Include the remaining section flags, symbol records and alignment padding. */
     expect_digest(image, size, expected_pe);
@@ -654,7 +655,9 @@ void resolves_a_relative_reference_to_another_object(void)
     code.fix_count = 0;
     code.bytes[0] = 0xc3;
     objects[1] = make_object();
-    unsigned char *image = abi::pe_image("cross-object.exe", &target, objects, 2, &size, nullptr);
+    types::size_t offsets[3] = {0, 0, 91};
+    types::LinkedText placement = {0, offsets};
+    unsigned char *image = abi::pe_image("cross-object.exe", &target, objects, 2, &size, &placement);
     const unsigned char *text = pe_section(image, ".text");
     const unsigned char *code_bytes = image + read_word(text + 20, 4);
     const unsigned char *pdata = pe_section(image, ".pdata");
@@ -662,6 +665,7 @@ void resolves_a_relative_reference_to_another_object(void)
     unsigned main_at = read_word(functions + 12, 4) - read_word(text + 12, 4);
     assert(code_bytes[main_at] == 0xe8 && read_word(code_bytes + main_at + 1, 4) == 11);
     assert(code_bytes[main_at + 16] == 0xc3);
+    assert(offsets[0] == main_at && offsets[1] == main_at + 16 && offsets[2] == 91);
     abi::host_resize(objects[0].bytes, 0);
     abi::host_resize(objects[1].bytes, 0);
     abi::host_resize(image, 0);

@@ -515,7 +515,7 @@ static void data_relocations(MachLink *link, const InputSection *section, types:
     }
 }
 
-static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage, types::LinkedText *text)
+static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage, types::size_t *text_offset)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -555,8 +555,8 @@ static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int
 
     for (i = 0; i < MACH_SECTION_COUNT; ++i)
         input_section(link, input, segment + SEGMENT_COMMAND + i * SECTION_RECORD, loc, i, &sections[i]);
-    if (text)
-        text->input_offset = sections[MACH_TEXT].merged;
+    if (text_offset)
+        *text_offset = sections[MACH_TEXT].merged;
     ids = abi::host_resize(nullptr, count * sizeof *ids);
     for (i = 0; i < count; ++i) {
         const unsigned char *s = symbols + i * SYMBOL_RECORD;
@@ -866,7 +866,7 @@ static void external_x86_relocations(MachLink *link, const InputSection *section
     }
 }
 
-static void link_object(MachLink *link, const types::ObjectImage *input, int coverage, types::LinkedText *text)
+static void link_object(MachLink *link, const types::ObjectImage *input, int coverage, types::size_t *text_offset)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -890,7 +890,7 @@ static void link_object(MachLink *link, const types::ObjectImage *input, int cov
     strings = object_range(input, string_offset, length, loc);
     if (input->size - (string_offset + length) >= sizeof object_profile_magic &&
         !abi::memcmp(strings + length, object_profile_magic, sizeof object_profile_magic)) {
-        link_ccx_object(link, input, coverage, text);
+        link_ccx_object(link, input, coverage, text_offset);
         return;
     }
 
@@ -1421,7 +1421,7 @@ extern "C" unsigned char *macho_image(const char *path, const types::Target *tar
     link->target = target;
     link->code = code;
     for (i = 0; i < count; ++i)
-        link_object(link, &objects[i], coverage && i + 1 == count, i == 0 ? text : nullptr);
+        link_object(link, &objects[i], coverage && i + 1 == count, text ? &text->input_offsets[i] : nullptr);
     main_id = external_symbol(link, entry, MACH_EXTERNAL);
     if (main_id == MAX_MACH_SYMBOLS || link->symbols[main_id].section != MACH_TEXT)
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);

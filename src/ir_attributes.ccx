@@ -2732,7 +2732,8 @@ extern "C" void ir_meta_map_prepare(types::MetaMap *map, types::Module *m, const
 {
     source::Location loc = {path, 0, 0};
     types::MetaPool *pool = abi::ir_meta_module_pool(m);
-    map->path = bytes(pool, path, (unsigned)abi::strlen(path), loc);
+    if (path)
+        map->path = bytes(pool, path, (unsigned)abi::strlen(path), loc);
     map->key_count = pool->nodes.count;
     if (!map->key_count)
         return;
@@ -2781,9 +2782,11 @@ extern "C" void ir_meta_map_add(types::MetaMap *map, unsigned first, unsigned en
 extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaMap *map, types::uint64_t base,
                                  void *writer, AppendAttribute append)
 {
-    append(writer, "module ");
-    write_bytes(pool, map->path, writer, append, 0, 1);
-    append(writer, "\n");
+    if (map->path) {
+        append(writer, "module ");
+        write_bytes(pool, map->path, writer, append, 0, 1);
+        append(writer, "\n");
+    }
     const types::MetaMapRange *ranges = map->ranges.data;
     for (unsigned i = 0; i < map->ranges.count; ++i) {
         const types::MetaMapRange *range = &ranges[i];

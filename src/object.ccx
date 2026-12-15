@@ -72,24 +72,23 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
     abi::host_resize(image, 0);
 }
 
-/* When requested by direct source compilation, text describes its single CCX object. */
+/* A requested placement has one offset slot per compiler-produced object. */
 extern "C" unsigned char *object_link_image(const char *path, const types::Target *target, types::Module *symbols,
                                     types::Code *code, const types::ObjectImage *images, unsigned count,
                                     const types::ElfOptions *options, types::size_t *size, types::LinkedText *text)
 {
     if (options) {
-        /* The CCX ELF reader copies the first input at the current text end. */
-        types::LinkedText placed = {0, code->size};
-        unsigned char *image = abi::elf_bare_image(target, symbols, code, images, count, options, size, &placed.base);
-        if (text)
-            *text = placed;
-        return image;
+        types::uint64_t base;
+        return abi::elf_bare_image(target, symbols, code, images, count, options, size, text ? &text->base : &base,
+                                   text ? text->input_offsets : nullptr);
     }
     if (target->format == types::OBJECT_COFF)
         return abi::pe_image(path, target, images, count, size, text);
     if (target->format == types::OBJECT_MACHO)
         return abi::macho_image(path, target, code, images, count, 0, size, text);
-    abi::elf_link_images(target, symbols, code, images, count, "main");
+    abi::elf_link_images(target, symbols, code, images, count, "main", text ? text->input_offsets : nullptr);
+    if (text)
+        text->base = abi::elf_executable_text_base();
     return abi::elf_image(target, symbols, code, 1, size);
 }
 
@@ -120,5 +119,76 @@ extern "C" void object_link_files(const char *path, const types::Target *target,
     } else {
         abi::elf_link(target, symbols, code, inputs, count);
         abi::elf_write(path, target, symbols, code, 1);
+    }
+}
+
+enum { OUTPUT_PATH_SIZE = 4096 };
+
+static unsigned output_path_key(const char *path, char key[OUTPUT_PATH_SIZE])
+{
+    unsigned size = abi::host_path_key(path, key, OUTPUT_PATH_SIZE);
+    if (size)
+        return size;
+    const char *slash = abi::strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    char parent[OUTPUT_PATH_SIZE];
+    if (slash) {
+        types::size_t length = (types::size_t)(name - path);
+        if (length >= sizeof parent)
+            return 0;
+        abi::memcpy(parent, path, length);
+        parent[length] = 0;
+    } else {
+        abi::strcpy(parent, ".");
+    }
+    size = abi::host_path_key(parent, key, OUTPUT_PATH_SIZE);
+    types::size_t leaf = abi::strlen(name);
+    if (!size || size + leaf + 1 > OUTPUT_PATH_SIZE)
+        return 0;
+    key[size++] = 0;
+    abi::memcpy(key + size, name, leaf);
+    return size + (unsigned)leaf;
+}
+
+extern "C" int meta_map_alias(const char *map, const char *other, int output_pair)
+{
+    char left[OUTPUT_PATH_SIZE], right[OUTPUT_PATH_SIZE];
+    if (abi::path_alias(map, other))
+        return 1;
+    unsigned left_size = output_path_key(map, left), right_size = output_path_key(other, right);
+    if (output_pair && (!left_size || !right_size))
+        abi::fail((source::Location){0}, "cannot resolve meta map output paths", map);
+    return left_size && left_size == right_size && !abi::memcmp(left, right, left_size);
+}
+
+extern "C" void check_meta_map_input(const char *map, const char *input)
+{
+    if (map && meta_map_alias(map, input, 0))
+        abi::fail((source::Location){0}, "output path matches input", map);
+}
+
+extern "C" void check_meta_map_target(const char *map, const char *path, const types::Target *target)
+{
+    if (!map)
+        return;
+    char *input = abi::host_resize(nullptr, abi::strlen(path) + types::NAME_SIZE + sizeof ".target");
+    if (target->format == types::OBJECT_ELF) {
+        abi::strcpy(input, path);
+        abi::strcat(input, ".reloc");
+        check_meta_map_input(map, input);
+    }
+    if (target->rules.source_target[0]) {
+        const char *slash = abi::strrchr(path, '/');
+        types::size_t directory = slash ? (types::size_t)(slash - path) + 1 : 0;
+        abi::memcpy(input, path, directory);
+        abi::strcpy(input + directory, target->rules.source_target);
+        abi::strcat(input, ".target");
+        check_meta_map_input(map, input);
+    }
+    abi::host_resize(input, 0);
+    char *library = abi::target_import_path(target, path);
+    if (library) {
+        check_meta_map_input(map, library);
+        abi::host_resize(library, 0);
     }
 }

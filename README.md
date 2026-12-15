@@ -45,6 +45,8 @@ macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额�
 
 直接编译单文件模块时，为原生对象、裸码或 ELF、Mach-O、PE 可执行文件加上 `--meta-map=FILE` 可导出机器指令到源码行列的映射。[原生源码地址映射](DESIGN.md#原生源码地址映射)
 
+清单构建的原生可执行文件也支持 `ccx build MANIFEST --meta-map=FILE`。映射和对象一起写入模块缓存，重新链接时按实际放置计算各对象的基址。[清单地址映射](DESIGN.md#原生源码地址映射)
+
 ## 受管堆示例
 
 在 Apple Silicon macOS 上，从仓库根目录编译并运行 [完整示例](examples/managed_heap.ccx)。

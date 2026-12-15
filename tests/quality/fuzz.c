@@ -183,6 +183,15 @@ unsigned char *host_executable_bytes(const char *program, size_t *size)
     return host_read_cache(program, size);
 }
 
+unsigned host_path_key(const char *path, char *key, unsigned capacity)
+{
+    /* Fuzz inputs use an in-memory filesystem and never request sidecars. */
+    (void)path;
+    (void)key;
+    (void)capacity;
+    abort();
+}
+
 void host_cache_directory(const char *path)
 {
     (void)path;

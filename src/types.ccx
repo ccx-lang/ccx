@@ -233,6 +233,12 @@ export typedef struct {
 } MetaMap;
 
 export typedef struct {
+    const unsigned char *bytes;
+    size_t size;
+    int owned;
+} MetaMapBlock;
+
+export typedef struct {
     unsigned first, count, hash;
 } MetaSlice;
 
@@ -616,7 +622,7 @@ export typedef struct {
 
 export typedef struct {
     uint64_t base;
-    size_t input_offset;
+    size_t *input_offsets;
 } LinkedText;
 
 export typedef struct {
@@ -627,7 +633,7 @@ export typedef struct {
 } Digest;
 
 export typedef struct {
-    const char *directory;
+    const char *directory, *meta_map, *output, *statistics;
     unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
     ObjectFormat format;
 } ModuleCache;
@@ -709,6 +715,8 @@ export struct SourceModule {
     unsigned char interface_digest[DIGEST_SIZE], cache_key[DIGEST_SIZE];
     unsigned char *artifact, *interface_data;
     size_t interface_size, object_size;
+    const unsigned char *cached_map;
+    size_t cached_map_size;
     unsigned char inline_digest[DIGEST_SIZE], *inline_data;
     size_t inline_size;
 };
@@ -817,7 +825,7 @@ export typedef struct {
 } TestOptions;
 
 export typedef struct {
-    const char *program, *cache_directory, *statistics, *coverage_map;
+    const char *program, *cache_directory, *statistics, *coverage_map, *meta_map;
     Optimization optimization;
     int check_facts;
 } BuildOptions;
