@@ -199,7 +199,9 @@ node -e 'WebAssembly.instantiate(require("node:fs").readFileSync("build/sum.wasm
 - [语言参考](LANGUAGE.md) 提供可运行的模块示例、语法、类型、方法、目标配置和 C ABI。
 - [语言演进计划](LANGUAGE_PLAN.md) 记录语言的发展方向，以及对齐 C23、收紧编译期检查和引入 `span` 的分阶段安排。
 - [编译器设计](DESIGN.md) 说明 IR、优化策略、目标描述、链接及各平台自举流程。
-- [优化计划](OPTIMIZATION_PLAN.md#审核后的实施顺序) 记录各阶段进度、依赖与验收。[meta 设计](META_DESIGN.md) 说明公共底座和迁移契约。[张量与 GPU/NPU 设计](TENSOR_GPU_DESIGN.md) 是由维护者另行决定定位的领域扩展提案。
+- [优化计划](OPTIMIZATION_PLAN.md#审核后的实施顺序) 记录各阶段进度、依赖与验收。
+- [meta 设计](META_DESIGN.md#当前实现边界) 说明各层的实现范围，以及[跨模块内联出处方案](META_DESIGN.md#43-跨模块内联出处)如何复用现有地址侧车。
+- [张量与 GPU/NPU 设计](TENSOR_GPU_DESIGN.md) 是由维护者另行决定定位的领域扩展提案。
 - [用 QEMU 测试](DESIGN.md#用-qemu-运行-linux-目标测试) 说明如何运行 Linux 目标回归、原生变异测试和完整门禁，以及如何在 macOS 上准备容器。
 - [迭代记录](EVOLUTION.md) 和 [macOS 计划](MACOS_PLAN.md) 记录语言迁移与原生输出的实施过程。
 - [裸机与 WebAssembly 计划](FREESTANDING_WASM_PLAN.md) 记录平台库拆分、裸机启动和 Wasm 后端的实施与验收。
