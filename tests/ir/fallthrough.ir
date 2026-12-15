@@ -66,6 +66,29 @@ take:
   ret 42
 }
 
+func @hinted_terminal(%out: ptr, %a: i64, %b: i64, %flag: i32) -> i64 {
+entry:
+  cbr i32 %flag, take(%b, %a), reject !hint.prob(1:19)
+reject:
+  store volatile i64 %out, %a, align 8
+  ret %b
+take(%first: i64, %second: i64):
+  store volatile i64 %out, %first, align 8
+  ret %second
+}
+
+func @hinted_flags(%out: ptr, %a: i64, %b: i64, %flag: i32) -> i64 {
+entry:
+  %negative = cmp lt.s i32 %flag, 0
+  cbr i32 %negative, take, reject
+reject !hint.cold(true):
+  store volatile i64 %out, %a, align 8
+  ret %b
+take:
+  store volatile i64 %out, %b, align 8
+  ret %a
+}
+
 func @same_next(%out: ptr, %a: i64, %b: i64, %value: i64) -> i64 {
 entry:
   %yes = cmp ne i64 %value, 0

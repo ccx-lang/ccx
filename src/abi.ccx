@@ -110,6 +110,9 @@ export extern "C" void ir_linked_map_write(const char *path, const char *manifes
                                         const types::ObjectImage *objects, const types::MetaMapBlock *maps,
                                         unsigned count, types::LinkedText placement, const void *image, types::size_t size);
 export extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, unsigned owner, const char *kind);
+/* Return 1 or 2 for the preferred CBR edge, or zero when there is no preference. */
+export extern "C" unsigned ir_meta_preferred_edge(const types::MetaPool *pool, unsigned branch,
+                                                  unsigned true_block, unsigned false_block);
 export extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, types::MetaEntity entity,
                                      const char *kind, types::MetaValue value, source::Location loc);
 export extern "C" void ir_meta_clear_fact(types::MetaPool *pool, unsigned owner, const char *kind);
@@ -147,7 +150,7 @@ export extern "C" void ir_meta_merge_value_operations(types::MetaPool *pool, typ
                                                       unsigned definition, unsigned redundant);
 export extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaTextOutput *text,
                                                 void *writer, void (*append)(void *, const char *));
-export extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned owner,
+export extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned owner, int conditional,
                                             void *writer, void (*append)(void *, const char *));
 export extern "C" int ir_function(const types::Module *m, const char *name);
 /* Build a fresh index. Release entries with host_resize. */

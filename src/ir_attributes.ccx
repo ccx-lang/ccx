@@ -557,6 +557,7 @@ static const types::MetaAttachmentKind attachment_kinds[] = {
                (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_NODE, types::META_ORIGIN, 0},
     {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, 1},
     {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, 1},
+    {"hint.cold", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, 1},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
     {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
     {"src.jump.0", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
@@ -1347,7 +1348,7 @@ export void set(types::MetaPool *pool, unsigned id, unsigned kind, types::MetaVa
     invalidate_index(pool);
 }
 
-extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, unsigned id, const char *kind)
+static const types::MetaValue *named_attachment(const types::MetaPool *pool, unsigned id, const char *kind)
 {
     if (entity(pool, id) == types::META_NO_ENTITY)
         return nullptr;
@@ -1357,6 +1358,25 @@ extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, uns
         if (name_matches(pool, rows[at - 1].kind, kind))
             return &rows[at - 1].value;
     return nullptr;
+}
+
+extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, unsigned id, const char *kind)
+{
+    return named_attachment(pool, id, kind);
+}
+
+extern "C" unsigned ir_meta_preferred_edge(const types::MetaPool *pool, unsigned branch,
+                                           unsigned true_block, unsigned false_block)
+{
+    const types::MetaValue *weight = named_attachment(pool, branch, "hint.prob");
+    if (weight && weight->a != weight->b)
+        return weight->a > weight->b ? 1 : 2;
+    const types::MetaValue *yes = named_attachment(pool, true_block, "hint.cold");
+    const types::MetaValue *no = named_attachment(pool, false_block, "hint.cold");
+    int cold_yes = yes && yes->a, cold_no = no && no->a;
+    if (cold_yes == cold_no)
+        return 0;
+    return cold_yes ? 2 : 1;
 }
 
 extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, types::MetaEntity kind,
@@ -3524,7 +3544,7 @@ extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaText
     abi::host_resize(visible, 0);
 }
 
-extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned owner,
+extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned owner, int conditional,
                                      void *writer, AppendAttribute append)
 {
     const types::MetaPool *pool = text->pool;
@@ -3534,7 +3554,9 @@ extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned
     const types::MetaAttachment *rows = pool->attachments.data;
     for (unsigned at = anchors[owner - 1].first; at; at = rows[at - 1].next) {
         const types::MetaAttachment *row = &rows[at - 1];
-        if (!attachment_visible(pool, row, text->level))
+        /* Scalar layout hints have no nodes to mark in visible_nodes. */
+        if (!attachment_visible(pool, row, text->level) && !name_matches(pool, row->kind, "hint.cold") &&
+            !(conditional && name_matches(pool, row->kind, "hint.prob")))
             continue;
         append(writer, " !");
         write_bytes(pool, row->kind, writer, append, 0, 0);
