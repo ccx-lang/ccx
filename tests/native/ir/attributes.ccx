@@ -280,6 +280,53 @@ static void move_independent_operations(types::Module *m, const types::Target *t
 }
 
 #test
+void follows_a_source_reference_through_successive_retirements(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "!1 = distinct src.operation {kind: \"break\", loc: \"fixture.ccx\":9:3, unsigned: false,"
+        " target: @target^entry, fallthrough: @target^entry, condition: none}\n"
+        "func @target() -> i32 {\nentry:\n  br tail\ntail:\n  ret 42\n}\n"
+        "func @observer() -> i32 {\nentry:\n  ret 11 !origin(!1)\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    abi::ir_validate(&module_ir);
+    types::MetaPool *pool = module_ir.attributes;
+    types::Function *target = module_ir.functions[0];
+    unsigned owner = module_ir.functions[1]->op[0].anchor;
+    unsigned first = target->block[0].anchor, node = attributes::origin(pool, owner);
+    assert(first && node && abi::ir_meta_source_operation_at(pool, owner).target == first);
+    unsigned original = attributes::view_node(pool, node)->fields;
+
+    abi::ir_meta_begin_step(&module_ir, target);
+    abi::ir_meta_forward_block(pool, &target->block[0], &target->block[1]);
+    attributes::retire_anchor(pool, first);
+    abi::ir_meta_end_step(&module_ir, target);
+    unsigned second = target->block[1].anchor;
+    types::SourceOperation position = abi::ir_meta_source_operation_at(pool, owner);
+    assert(second && second != first && position.target == second && position.fallthrough == second);
+
+    abi::ir_meta_begin_step(&module_ir, target);
+    attributes::retire_anchor(pool, second);
+    abi::ir_meta_end_step(&module_ir, target);
+    position = abi::ir_meta_source_operation_at(pool, owner);
+    assert(position.kind == types::SOURCE_BREAK && !position.target && !position.fallthrough);
+    assert(attributes::origin(pool, owner) == node);
+
+    abi::ir_meta_begin_step(&module_ir, target);
+    attributes::replace_fields(pool, node, original, here);
+    abi::ir_meta_end_step(&module_ir, target);
+    assert(abi::ir_meta_source_operation_at(pool, owner).target == first);
+    target->block[1].anchor = attributes::anchor(pool, types::META_BLOCK, here);
+    abi::ir_meta_begin_step(&module_ir, target);
+    attributes::retire_anchor(pool, target->block[1].anchor);
+    abi::ir_meta_end_step(&module_ir, target);
+    position = abi::ir_meta_source_operation_at(pool, owner);
+    assert(!position.target && !position.fallthrough);
+    abi::ir_validate(&module_ir);
+    abi::ir_free_module(&module_ir);
+}
+
+#test
 void retains_an_instruction_anchor_when_the_instruction_moves(void)
 {
     types::Parser parser;
@@ -378,6 +425,30 @@ void queries_attachments_and_follows_node_users_after_edits(void)
     abi::ir_process(&module_ir, nullptr, &pass, 1);
     assert(attributes::origin(pool, f->op[0].anchor) == second_node);
     assert(!attributes::find(&module_ir, range_kind, nullptr, nullptr, 0));
+    abi::ir_free_module(&module_ir);
+}
+
+#test
+void invalidates_an_out_of_scope_attachment_with_a_nested_weak_reference(void)
+{
+    types::Parser parser;
+    abi::parser_init(&parser, "attributes.ir", "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @f(%input: i32) -> i32 {\nentry:\n  %result = add.wrap.i32 %input, 1\n  ret %result\n}\n"
+        "func @observer() -> i32 !x.observe({refs: [op(@f%result)]}) {\nentry:\n  ret 7\n}\n");
+    abi::ir_parse(&module_ir, &parser);
+    abi::ir_validate(&module_ir);
+    types::MetaPool *pool = module_ir.attributes;
+    types::Function *f = module_ir.functions[0];
+    unsigned owner = module_ir.functions[1]->anchor;
+    unsigned kind = attributes::bytes(pool, "x.observe", 9, here);
+    unsigned observed = f->op[0].anchor;
+    assert(observed && attributes::get(pool, owner, kind));
+
+    abi::ir_meta_begin_step(&module_ir, f);
+    rewrite_addend(&module_ir, nullptr, nullptr);
+    abi::ir_meta_end_step(&module_ir, f);
+    assert(f->op[0].anchor == observed && !attributes::get(pool, owner, kind));
+    abi::ir_validate(&module_ir);
     abi::ir_free_module(&module_ir);
 }
 
