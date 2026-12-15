@@ -130,7 +130,7 @@ static void link_wasm_files(const char *output, const char *const *inputs, unsig
 }
 
 /* A printed module can contain an origin node for each lowered operation. */
-enum { MAX_TEXT_IR_INPUT = 64 * 1024 * 1024 };
+enum { MAX_TEXT_IR_INPUT = 128 * 1024 * 1024 };
 
 static void write_meta_map(const struct cli::CompileCommand *command, const types::MetaPool *pool,
                            types::MetaMap *map, const char *space, types::LinkedText text,
@@ -141,7 +141,6 @@ static void write_meta_map(const struct cli::CompileCommand *command, const type
     if (abi::meta_map_alias(command->meta_map, command->output, 1))
         abi::fail((source::Location){0}, "meta map path matches primary output", command->meta_map);
     abi::ir_meta_map_write(command->meta_map, target.name, pool, map, space, text, image, size);
-    abi::host_resize(map->keys, 0);
     abi::host_resize(map->ranges.data, 0);
 }
 
@@ -182,6 +181,13 @@ static int run_link_command(const struct cli::CompileCommand *command)
     return 0;
 }
 
+static void check_compile_meta_target(const char *meta_map, int executable, int bare, source::Location loc)
+{
+    if (meta_map && (target.format == types::OBJECT_WASM ||
+                     (executable && target.format == types::OBJECT_ELF && !bare && abi::strcmp(target.os, "linux"))))
+        abi::fail(loc, "--meta-map requires native compilation", target.name);
+}
+
 static int run_compile_command(const struct cli::CompileCommand *command)
 {
     const char *format = command->format, *mode = command->mode;
@@ -208,8 +214,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "coverage map path matches executable output", out);
     if (command->input_map_count && (!object_input || !exe || !meta_map))
         abi::fail(loc, "--input-meta-map requires native object linking with --meta-map and --emit=exe", nullptr);
-    if (meta_map && !object_input && (!module_input || emit_ir || coverage_map))
-        abi::fail(loc, "--meta-map requires native module compilation without coverage", nullptr);
+    if (meta_map && !object_input && (emit_ir || coverage_map))
+        abi::fail(loc, "--meta-map requires native compilation without coverage", nullptr);
     if (meta_map && object_input && !command->input_map_count)
         abi::fail(loc, "object link meta map requires --input-meta-map", nullptr);
     if (meta_map && abi::meta_map_alias(meta_map, out, 1))
@@ -234,9 +240,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&command->link, &target, exe, coverage_map != nullptr, loc);
-        if (meta_map && (target.format == types::OBJECT_WASM ||
-                         (exe && target.format == types::OBJECT_ELF && !bare && abi::strcmp(target.os, "linux"))))
-            abi::fail(loc, "--meta-map requires native module compilation", target.name);
+        check_compile_meta_target(meta_map, exe, bare, loc);
         module_text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
@@ -261,16 +265,19 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::host_resize(source, 0);
         if (command->target_id && abi::strcmp(module.target, command->target_id))
             abi::fail((source::Location){input, 1, 1}, "IR target does not match requested target", command->target_id);
-        choose_target(module.target, command->target_path, out, nullptr, nullptr, command->libraries,
+        choose_target(module.target, command->target_path, out, nullptr, meta_map, command->libraries,
                       command->library_count, exe);
         abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
         bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
+        check_compile_meta_target(meta_map, exe, bare, loc);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);
     }
     module.check_facts = command->check_facts;
     module.emit_facts = emit_ir && command->source_origins && command->ir_meta == types::META_PRINT_ALL;
+    if (module_input && module.track_source_origins)
+        abi::ir_meta_register_source_keys(&module);
     if (meta_map)
         abi::ir_meta_map_prepare(&map, &module, input);
     abi::ir_prepare_source(&module, &target, command->optimization, module_input ? &owners : nullptr);

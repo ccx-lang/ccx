@@ -486,6 +486,15 @@ reject_attribute 'IR loop attachment requires a loop node' '!1 = x.not_loop {}' 
 reject_attribute 'IR attachment kind is not allowed on this entity' \
     '!1 = distinct loop {heap.views: 0, unrolled: 0, versions: 0}' 'func @f() -> void !loop(!1) { entry: ret }'
 reject_attribute 'IR attribute node has the wrong fields' '!1 = distinct src.construct {kind: "function"}'
+for key in '0' '{}' '{ordinal: 0, symbol: "f"}' '{ordinal: -1, symbol: "f"}' \
+           '{ordinal: 4294967296, symbol: "f"}' '{ordinal: 2, symbol: ""}' \
+           '{ordinal: 2, symbol: "f\x00tail"}' '{ordinal: 2, symbol: 4}' \
+           '{ordinal: 2, symbol: "f", extra: true}'; do
+    reject_attribute 'invalid IR stable source key' \
+        "!1 = distinct src.construct {kind: \"function\", loc: \"f.ccx\":1:1, key: $key}"
+done
+reject_attribute 'duplicate IR attribute field' \
+    '!1 = distinct src.construct {kind: "function", loc: "f.ccx":1:1, key: {ordinal: 1, symbol: "f"}, key: {ordinal: 2, symbol: "f"}}'
 reject_attribute 'IR source construct requires a source construct parent' '!1 = x.sample {}' \
     '!2 = distinct src.construct {kind: "if", loc: "f.ccx":1:1, parent: !1}'
 reject_attribute 'cycle between IR source construct parents' \

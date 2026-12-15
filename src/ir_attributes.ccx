@@ -444,6 +444,7 @@ export void release(types::MetaPool *pool)
     abi::host_resize(pool->source_heads.data, 0);
     abi::host_resize(pool->source_links.data, 0);
     abi::host_resize(pool->source_pending.data, 0);
+    abi::host_resize(pool->source_keys.data, 0);
     abi::host_resize(pool->node_slots, 0);
     release_index(pool->index);
     abi::host_resize(pool->index, 0);
@@ -482,6 +483,7 @@ enum { META_NESTING_LIMIT = 128, META_DISTINCT = 1 };
 typedef struct {
     source::Location loc;
     unsigned kind, fields, resolved, flags, pending;
+    types::MetaMapKey key;
 } TextNode;
 
 typedef struct {
@@ -500,7 +502,7 @@ static unsigned read_label(types::MetaPool *pool, types::Parser *p)
     if (id > pool->text_nodes.count) {
         reserve(&pool->text_nodes, 1, sizeof(TextNode), loc);
         TextNode *nodes = pool->text_nodes.data;
-        nodes[pool->text_nodes.count++] = (TextNode){loc, 0, 0, 0, 0, 0};
+        nodes[pool->text_nodes.count++] = (TextNode){loc, 0, 0, 0, 0, 0, {0}};
     }
     return id;
 }
@@ -668,7 +670,45 @@ static unsigned quoted(types::MetaPool *pool, types::Parser *p, int hexadecimal)
 
 static types::MetaValue read_value(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth);
 
-static unsigned read_record(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth)
+static int valid_map_string(const types::MetaPool *pool, unsigned id, unsigned limit)
+{
+    unsigned size;
+    const unsigned char *name = view_bytes(pool, id, &size);
+    return size && size <= limit && !abi::memchr(name, 0, size);
+}
+
+/* The key names a source construct before optimization. Keep it with the
+   node identity without adding it to the interned record used by passes. */
+static void read_source_key(types::MetaPool *pool, types::Parser *p, types::MetaMapKey *key, unsigned depth)
+{
+    source::Location loc = p->loc;
+    if (key->symbol)
+        abi::fail(loc, "duplicate IR attribute field", nullptr);
+    if (!abi::take(p, "{"))
+        abi::fail(loc, "invalid IR stable source key", nullptr);
+    if (!abi::take(p, "}")) {
+        do {
+            unsigned field = read_name(pool, p);
+            abi::expect(p, ":");
+            types::MetaValue value = read_value(pool, p, nullptr, depth + 1);
+            if (!key->symbol && name_matches(pool, field, "symbol") && value.tag == types::META_STRING &&
+                valid_map_string(pool, (unsigned)value.a, types::NAME_SIZE - 1)) {
+                key->symbol = (unsigned)value.a;
+            } else if (!key->ordinal && name_matches(pool, field, "ordinal") && value.tag == types::META_INT &&
+                       value.a && value.a <= 4294967295U) {
+                key->ordinal = (unsigned)value.a;
+            } else {
+                abi::fail(loc, "invalid IR stable source key", nullptr);
+            }
+        } while (abi::take(p, ","));
+        abi::expect(p, "}");
+    }
+    if (!key->symbol || !key->ordinal)
+        abi::fail(loc, "invalid IR stable source key", nullptr);
+}
+
+static unsigned read_record(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth,
+                             types::MetaMapKey *key)
 {
     source::Location loc = p->loc;
     types::MetaBuffer fields = {0};
@@ -677,6 +717,10 @@ static unsigned read_record(types::MetaPool *pool, types::Parser *p, const char 
         do {
             unsigned name = read_name(pool, p);
             abi::expect(p, ":");
+            if (key && name_matches(pool, name, "key")) {
+                read_source_key(pool, p, key, depth);
+                continue;
+            }
             types::MetaValue value = read_value(pool, p, scope, depth);
             reserve(&fields, 1, sizeof(types::MetaField), loc);
             types::MetaField *data = fields.data;
@@ -834,7 +878,7 @@ static types::MetaValue read_value(types::MetaPool *pool, types::Parser *p, cons
     if (abi::take(p, "["))
         return (types::MetaValue){types::META_LIST, 0, read_list(pool, p, scope, depth + 1), 0};
     if (!abi::strcmp(p->text, "{"))
-        return (types::MetaValue){types::META_RECORD, 0, read_record(pool, p, scope, depth + 1), 0};
+        return (types::MetaValue){types::META_RECORD, 0, read_record(pool, p, scope, depth + 1, nullptr), 0};
     if (abi::take(p, "x"))
         return (types::MetaValue){types::META_BYTES, 0, quoted(pool, p, 1), 0};
     if (!abi::strcmp(p->text, "\"")) {
@@ -883,9 +927,10 @@ extern "C" void ir_read_attribute_node(types::Module *m, types::Parser *p)
         abi::fail(kind_loc, "unknown IR attribute node kind", nullptr);
     if (!(flags & META_DISTINCT) && source_node(pool, kind))
         abi::fail(kind_loc, "IR source construct must be distinct", nullptr);
-    unsigned fields = read_record(pool, p, nullptr, 0);
+    types::MetaMapKey key = {0};
+    unsigned fields = read_record(pool, p, nullptr, 0, source_node(pool, kind) ? &key : nullptr);
     nodes = pool->text_nodes.data;
-    nodes[id - 1] = (TextNode){loc, kind, fields, 0, flags, 0};
+    nodes[id - 1] = (TextNode){loc, kind, fields, 0, flags, 0, key};
     reserve(&pool->text_order, 1, sizeof(unsigned), loc);
     unsigned *order = pool->text_order.data;
     order[pool->text_order.count++] = id;
@@ -1127,6 +1172,11 @@ static void resolve_text_nodes(types::Module *m)
         if (entry->flags & META_DISTINCT) {
             unsigned fields = resolve_record(m, entry->fields, entry->loc, 0);
             replace_fields(pool, entry->resolved, fields, entry->loc);
+            if (entry->key.symbol) {
+                extend_zeroed(&pool->source_keys, entry->resolved, sizeof(types::MetaMapKey));
+                types::MetaMapKey *keys = pool->source_keys.data;
+                keys[entry->resolved - 1] = entry->key;
+            }
         }
     }
     unsigned char *seen = abi::host_resize(nullptr, pool->nodes.count);
@@ -2652,7 +2702,8 @@ static void write_value(const types::MetaPool *pool, const types::MetaTextBindin
                         void *writer, AppendAttribute append);
 
 static void write_record(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
-                         unsigned id, unsigned parent, void *writer, AppendAttribute append)
+                         unsigned id, unsigned parent, const types::MetaMapKey *key,
+                         void *writer, AppendAttribute append)
 {
     unsigned count;
     const types::MetaField *fields = view_record(pool, id, &count);
@@ -2667,6 +2718,13 @@ static void write_record(const types::MetaPool *pool, const types::MetaTextBindi
     if (parent) {
         append(writer, count ? ", parent: !" : "parent: !");
         write_unsigned(writer, append, labels[parent - 1]);
+    }
+    if (key && key->symbol) {
+        append(writer, count || parent ? ", key: {ordinal: " : "key: {ordinal: ");
+        write_unsigned(writer, append, key->ordinal);
+        append(writer, ", symbol: ");
+        write_bytes(pool, key->symbol, writer, append, 1, 0);
+        append(writer, "}");
     }
     append(writer, "}");
 }
@@ -2752,7 +2810,7 @@ static void write_value(const types::MetaPool *pool, const types::MetaTextBindin
         write_unsigned(writer, append, labels[value->a - 1]);
         break;
     case types::META_LIST: write_list(pool, symbols, labels, (unsigned)value->a, writer, append); break;
-    case types::META_RECORD: write_record(pool, symbols, labels, (unsigned)value->a, 0, writer, append); break;
+    case types::META_RECORD: write_record(pool, symbols, labels, (unsigned)value->a, 0, nullptr, writer, append); break;
     case types::META_ANCHOR: write_anchor(pool, symbols, (unsigned)value->a, writer, append); break;
     }
 }
@@ -2874,17 +2932,28 @@ static void source_keys(types::MetaMapKey *keys, types::MetaPool *pool, const ty
     abi::host_resize(ordinals, 0);
 }
 
+extern "C" void ir_meta_register_source_keys(types::Module *m)
+{
+    types::MetaPool *pool = m->attributes;
+    if (pool && pool->nodes.count && !pool->source_keys.count) {
+        extend_zeroed(&pool->source_keys, pool->nodes.count, sizeof(types::MetaMapKey));
+        source_keys(pool->source_keys.data, pool, m, 0);
+    }
+}
+
 extern "C" void ir_meta_map_prepare(types::MetaMap *map, types::Module *m, const char *path)
 {
-    source::Location loc = {path, 0, 0};
-    types::MetaPool *pool = abi::ir_meta_module_pool(m);
-    if (path)
+    if (path) {
+        source::Location loc = {path, 0, 0};
+        types::MetaPool *pool = module_pool(m);
         map->path = bytes(pool, path, (unsigned)abi::strlen(path), loc);
-    map->key_count = pool->nodes.count;
-    if (map->key_count) {
-        map->keys = zero_index(map->key_count, sizeof *map->keys);
-        source_keys(map->keys, pool, m, 0);
     }
+}
+
+static const types::MetaMapKey *source_key(const types::MetaPool *pool, unsigned id)
+{
+    const types::MetaMapKey *keys = pool->source_keys.data;
+    return id && id <= pool->source_keys.count ? &keys[id - 1] : nullptr;
 }
 
 static unsigned inline_source_node(types::MetaPool *pool, unsigned symbol, unsigned ordinal,
@@ -3185,10 +3254,21 @@ extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaM
         const types::MetaMapRange *range = &ranges[i];
         unsigned id = range->origin;
         const types::MetaNode *entry = view_node(pool, id);
-        /* Inline wrappers carry the callee's origin and a separate call site. */
+        /* Follow the callee's origin. Experimental text IR nodes can form cycles.
+           Compare against a checkpoint that advances at exponentially spaced steps. */
+        unsigned checkpoint = id, span = 1, steps = 0;
         while (entry && name_matches(pool, entry->kind, "x.inline_origin")) {
             const types::MetaValue *source = source_field(pool, entry, "source");
-            id = source ? (unsigned)source->a : 0;
+            id = source && source->tag == types::META_NODE ? (unsigned)source->a : 0;
+            if (id == checkpoint) {
+                entry = nullptr;
+                break;
+            }
+            if (++steps == span) {
+                checkpoint = id;
+                span *= 2;
+                steps = 0;
+            }
             entry = view_node(pool, id);
         }
         if (!entry)
@@ -3197,16 +3277,20 @@ extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaM
         if (name_matches(pool, entry->kind, "x.inline_source")) {
             const types::MetaValue *symbol = source_field(pool, entry, "symbol");
             const types::MetaValue *ordinal = source_field(pool, entry, "ordinal");
-            if (symbol && symbol->tag == types::META_STRING && ordinal && ordinal->tag == types::META_INT &&
-                ordinal->a <= 4294967295U)
+            if (symbol && symbol->tag == types::META_STRING &&
+                valid_map_string(pool, (unsigned)symbol->a, types::NAME_SIZE - 1) &&
+                ordinal && ordinal->tag == types::META_INT && ordinal->a <= 4294967295U)
                 key = (types::MetaMapKey){(unsigned)symbol->a, (unsigned)ordinal->a};
-        } else if (id <= map->key_count) {
-            key = map->keys[id - 1];
+        } else {
+            const types::MetaMapKey *stored = source_key(pool, id);
+            if (stored)
+                key = *stored;
         }
         if (!key.symbol || !key.ordinal)
             continue;
         const types::MetaValue *loc = source_field(pool, entry, "loc");
-        if (!loc || loc->tag != types::META_LOCATION)
+        if (!loc || loc->tag != types::META_LOCATION ||
+            !valid_map_string(pool, (unsigned)loc->a, 4294967295U))
             continue;
         write_unsigned(writer, append, base + range->first);
         append(writer, " ");
@@ -3432,7 +3516,8 @@ extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaText
         write_bytes(pool, entry->kind, writer, append, 0, 0);
         append(writer, " ");
         unsigned parent = source_node(pool, entry->kind) ? entry->parent : 0;
-        write_record(pool, text->symbols, labels, entry->fields, parent, writer, append);
+        const types::MetaMapKey *key = text->level >= types::META_PRINT_ORIGIN ? source_key(pool, order[i]) : nullptr;
+        write_record(pool, text->symbols, labels, entry->fields, parent, key, writer, append);
         append(writer, "\n");
     }
     abi::host_resize(order, 0);

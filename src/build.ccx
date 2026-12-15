@@ -2182,7 +2182,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     int optimized_mutation = tests && tests->mutate && optimization == types::OPT_BASIC;
     types::Optimization prepare = optimized_mutation ? types::OPT_NONE : optimization;
     if (maps)
-        abi::ir_meta_map_prepare(&source_map, ir, nullptr);
+        abi::ir_meta_register_source_keys(ir);
     if (stats->enabled) {
         const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis, abi::host_monotonic_ns};
         stats->source_analysis = abi::host_monotonic_ns() - begin;
@@ -2228,10 +2228,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     if (stats->enabled)
         stats->generation = abi::host_monotonic_ns() - begin;
     abi::ir_free_module(ir);
-    if (maps) {
-        abi::host_resize(source_map.keys, 0);
+    if (maps)
         abi::host_resize(source_map.ranges.data, 0);
-    }
     for (i = 0; i < m->module_count; ++i) {
         types::SourceModule *test = m->modules[i].test_source;
         if (test) {
