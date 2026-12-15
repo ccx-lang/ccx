@@ -246,6 +246,8 @@ Darwin ARM64 的 `opt.stack.adjust` 为 `-O1` 增加栈指针调整规则。常�
 
 链接已有对象时用 `--input-meta-map=N:FILE` 指定第 `N` 个输入对象的侧车，序号从 1 开始，可按需指定多个对象。链接需要原生 `--emit=exe` 和输出选项 `--meta-map=FILE`。输入侧车须为 V1、`address-space text`、`text-base 0`，上限为 128 MiB。目标名、SHA-256、记录格式及对象文本节范围都在写出主产物前校验。带侧车的 ELF 和 Mach-O 使用 CCX 对象的标准代码节，带侧车的 COFF 使用唯一的 `.text` 代码节。普通对象可以混入链接。
 
+ELF 链接按各个非空输入 `.text` 的节头对齐要求放置代码，同时满足目标的指令对齐。支持不超过 256 字节的二次幂。对齐值为零或一时采用目标的指令对齐。节间空白填零，符号、重定位和 V2 的对象分组使用填充后的起点。输出 ELF 节头记录实际采用的最大对齐，空文本节不增加填充。[对象链接映射回归](tests/object_meta_map.py)
+
 链接侧车沿用 V2 的对象分组，在头部以单独一行 `link` 标记入口。分组基址来自链接器的实际节放置，分组路径保留输入侧车中的模块路径，锚点及记录沿用对象内编号。每条 `object` 行开始独立分组，模块路径可重复。[S7 实施顺序](META_DESIGN.md#4-迁移顺序) · [清单映射回归](tests/build_meta_map.py) · [对象链接映射回归](tests/object_meta_map.py)
 
 侧车写出前比较输入、主产物及父目录的文件身份，检查符号链接、硬链接和挂载别名。自行构建 Linux 编译器时，目标包需提供 `SYS_HOST_STATX` 系统调用编号。macOS 编译器由 libSystem 提供 `getattrlist`。

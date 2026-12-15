@@ -289,7 +289,7 @@ static void exercise(unsigned char kind)
         return;
     }
     /* Only the used byte and fixup prefixes are read. */
-    code.size = code.entry_size = code.fix_count = code.data_fix_count = 0;
+    code.size = code.entry_size = code.fix_count = code.data_fix_count = code.text_alignment = 0;
     memset(code.data, 0, sizeof code.data);
     memset(&module, 0, sizeof module);
     if (kind == 'E') {
