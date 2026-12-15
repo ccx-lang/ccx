@@ -450,6 +450,105 @@ void respects_the_remaining_heap_view_budget_at_each_loop(void)
     }
 }
 
+static unsigned tag_inline_origin(types::uint32_t *anchor, types::MetaEntity kind, unsigned parent,
+                                   const char *path, unsigned line, unsigned column)
+{
+    source::Location loc = {path, line, column};
+    types::MetaPool *pool = abi::ir_meta_module_pool(&module);
+    unsigned origin = abi::ir_meta_source_construct(pool, "expression", parent, loc);
+    *anchor = abi::ir_meta_new_anchor(pool, kind, loc);
+    abi::ir_meta_attach_source(pool, *anchor, origin, loc);
+    return origin;
+}
+
+static unsigned check_inline_origin(unsigned anchor, unsigned call, unsigned ordinal, unsigned line, unsigned column)
+{
+    unsigned node = abi::ir_meta_origin_node(module.attributes, anchor);
+    assert(node);
+    source::Location loc = {"test.ir", 1, 1};
+    types::MetaValue call_site = source_field(node, "call", loc);
+    assert(call_site.tag == types::META_NODE && call_site.a == call);
+    types::MetaValue provider = source_field(node, "source", loc);
+    assert(provider.tag == types::META_NODE && provider.a);
+    types::MetaValue key = source_field((unsigned)provider.a, "ordinal", loc);
+    assert(key.tag == types::META_INT && key.a == ordinal);
+    types::MetaValue position = source_field((unsigned)provider.a, "loc", loc);
+    assert(position.tag == types::META_LOCATION && position.b >> 32 == line && (unsigned)position.b == column);
+    unsigned size;
+    const unsigned char *path = attributes::view_bytes(module.attributes, (unsigned)position.a, &size);
+    assert(size == sizeof "provider.ir" - 1 && !abi::memcmp(path, "provider.ir", size));
+    return (unsigned)provider.a;
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, unary]
+void remaps_imported_operation_and_definition_origins_per_call(void)
+{
+    load_target();
+    parse("ir 1\ntarget riscv64-linux-lp64\n"
+          "func @step(%n: i64) -> i64 {\nentry:\n  %x = xor.i64 %n, 73\n"
+          "  %y = mul.wrap.i64 %x, 5\n  ret %y\n}\n");
+    module.track_source_origins = 1;
+    types::Function *f = function("step");
+    unsigned root = tag_inline_origin(&f->anchor, types::META_FUNCTION, 0, "provider.ir", 1, 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        tag_inline_origin(&f->op[i].anchor, types::META_OPERATION, root, "provider.ir", i + 2, 13);
+        tag_inline_origin(&f->def[f->op[i].result].anchor, types::META_DEFINITION, root, "provider.ir", i + 2, 3);
+    }
+    types::SourceModule provider = {0}, consumer = {0};
+    provider.path = "provider.ir";
+    const types::uint16_t ids[] = {0};
+    abi::inline_export_image(&module, &target, &provider, ids, 1, 0);
+    assert(provider.inline_size && provider.inline_origin_size);
+
+    parse("ir 1\ntarget riscv64-linux-lp64\nextern @step(%n: i64) -> i64;\n"
+          "func @first(%n: i64) -> i64 {\nentry:\n  %x = call i64 @step(%n)\n  ret %x\n}\n"
+          "func @second(%n: i64) -> i64 {\nentry:\n  %x = call i64 @step(%n)\n  ret %x\n}\n");
+    const char *names[] = {"first", "second"};
+    unsigned call[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        f = function(names[i]);
+        call[i] = tag_inline_origin(&f->op[0].anchor, types::META_OPERATION, 0, "test.ir", 2 + i, 7);
+    }
+    types::SourceImport dependency = {0};
+    dependency.module = &provider;
+    consumer.imports = &dependency;
+    consumer.import_count = 1;
+    types::SourceModule *modules[] = {&provider, &consumer};
+    types::ModuleOwnership owners = {0};
+    owners.modules = modules;
+    owners.module_count = 2;
+    owners.functions[1] = owners.functions[2] = 2;
+    abi::ir_prepare_source(&module, &target, types::OPT_BASIC, &owners);
+    abi::host_resize(provider.inline_data, 0);
+    abi::host_resize(provider.inline_origin_data, 0);
+
+    unsigned shared[4], anchors[4];
+    for (unsigned i = 0; i < 2; ++i) {
+        f = function(names[i]);
+        check_tables(f);
+        assert(f->operations == 3 && f->op[0].kind == types::BINARY && f->op[1].kind == types::BINARY);
+        assert(f->op[2].kind == types::RET);
+        for (unsigned op = 0; op < 2; ++op) {
+            unsigned index = op * 2;
+            unsigned operation = f->op[op].anchor, definition = f->def[f->op[op].result].anchor;
+            unsigned op_node = check_inline_origin(operation, call[i], index + 2, op + 2, 13);
+            unsigned def_node = check_inline_origin(definition, call[i], index + 3, op + 2, 3);
+            if (!i) {
+                shared[index] = op_node;
+                shared[index + 1] = def_node;
+                anchors[index] = operation;
+                anchors[index + 1] = definition;
+            } else {
+                assert(shared[index] == op_node && shared[index + 1] == def_node);
+                assert(anchors[index] != operation && anchors[index + 1] != definition);
+            }
+        }
+    }
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+}
+
 static types::uint64_t profile_ticks;
 
 static types::uint64_t test_profile_clock(void)

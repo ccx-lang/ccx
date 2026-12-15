@@ -6733,10 +6733,16 @@ static void digest_inline_image(types::SourceModule *unit)
         abi::digest_init(&digest);
         abi::digest_update(&digest, unit->inline_data, unit->inline_size);
         abi::digest_finish(&digest, unit->inline_digest);
+        if (unit->inline_origin_size) {
+            abi::digest_init(&digest);
+            abi::digest_update(&digest, unit->path, abi::strlen(unit->path) + 1);
+            abi::digest_update(&digest, unit->inline_origin_data, unit->inline_origin_size);
+            abi::digest_finish(&digest, unit->inline_origin_digest);
+        }
     }
 }
 
-static void snapshot_inline_exports(Frontend *c, types::SourceModule *unit)
+static void snapshot_inline_exports(Frontend *c, types::SourceModule *unit, unsigned first)
 {
     types::uint16_t *ids = nullptr;
     unsigned count = 0;
@@ -6747,17 +6753,20 @@ static void snapshot_inline_exports(Frontend *c, types::SourceModule *unit)
             ids[count++] = (types::uint16_t)i;
         }
     if (count) {
-        abi::inline_export_image(c->module, c->target, unit, ids, count);
+        abi::inline_export_image(c->module, c->target, unit, ids, count, first);
         digest_inline_image(unit);
         abi::host_resize(ids, 0);
     }
 }
 
-static void snapshot_interface(Frontend *c, types::SourceModule *unit)
+static void snapshot_interface(Frontend *c, types::SourceModule *unit, int mapped)
 {
     InterfaceWriter writer = {0};
     unsigned i, guards = 0;
     writer.frontend = c;
+    if (mapped)
+        writer.number(unit->inline_size);
+    types::size_t guard_offset = writer.size;
     writer.number(0);
     /* Check the shared C linkage state visible at the start of analysis. */
     for (i = 0; i < c->foreign_count; ++i) {
@@ -6772,7 +6781,7 @@ static void snapshot_interface(Frontend *c, types::SourceModule *unit)
             ++guards;
         }
     }
-    abi::put_le(writer.data, guards, 8);
+    abi::put_le(writer.data + guard_offset, guards, 8);
     for (i = 0; i < c->records.count; ++i)
         if (c->records.items[i]->owner == unit && c->records.items[i]->exported) {
             writer.number(SNAPSHOT_RECORD);
@@ -7054,7 +7063,7 @@ impl InterfaceReader {
     }
 }
 
-static int restore_interface(Frontend *c, types::SourceModule *unit)
+static int restore_interface(Frontend *c, types::SourceModule *unit, int mapped)
 {
     InterfaceReader reader = {0};
     unsigned action, i, guards;
@@ -7062,6 +7071,8 @@ static int restore_interface(Frontend *c, types::SourceModule *unit)
     reader.next = unit->interface_data;
     reader.end = reader.next + unit->interface_size;
     reader.loc = (source::Location){unit->path, 1, 1};
+    if (mapped)
+        reader.number(); /* Inline extent, checked with the cached companion. */
     guards = reader.bounded((types::MAX_FUNCS + types::MAX_GLOBALS) * types::MAX_FUNCS);
     for (i = 0; i < guards; ++i) {
         const char *name = reader.name();
@@ -7252,13 +7263,15 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         if (cache->directory) {
             unsigned j;
             if (abi::module_cache_read(cache, unit, entry)) {
-                if (restore_interface(c, unit))
+                if (restore_interface(c, unit, cache->meta_map != nullptr))
                     continue;
                 abi::host_resize(unit->artifact, 0);
                 unit->artifact = nullptr;
                 unit->interface_data = nullptr;
                 unit->cached_map = nullptr;
                 unit->cached_map_size = 0;
+                unit->inline_origin_data = nullptr;
+                unit->inline_origin_size = 0;
                 abi::host_resize(unit->usage.definitions, 0);
                 abi::host_resize(unit->usage.references, 0);
                 abi::memset(&unit->usage, 0, sizeof unit->usage);
@@ -7266,6 +7279,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
             for (j = 0; j < m->count; ++j)
                 c->functions[j].previous_no_return = (unsigned char)(m->functions[j]->no_return != 0);
         }
+        unsigned source_begin = m->attributes ? m->attributes->nodes.count : 0;
         parse_unit(c, &body, unit->text);
         if (unit->test_source)
             parse_test_source(c, unit->test_source);
@@ -7273,10 +7287,10 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         if (host_c)
             host_method_linkage(c, unit);
         if (owners && owners->module_count)
-            snapshot_inline_exports(c, unit);
+            snapshot_inline_exports(c, unit, source_begin);
         if (cache->directory) {
             module_interface(c, unit);
-            snapshot_interface(c, unit);
+            snapshot_interface(c, unit, cache->meta_map != nullptr);
         }
     }
     function_shapes(c);

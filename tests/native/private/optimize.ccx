@@ -1072,12 +1072,12 @@ void inlines_only_bodies_from_directly_imported_active_modules(void)
                      "func @constant() -> i64 {\nentry:\n  ret 7\n}\n");
     abi::ir_parse(m, &parser);
     const types::uint16_t candidates[] = {0, 1, 2, 3};
-    inline_export_image(m, target, &provider, candidates, 4);
-    inline_export_image(m, target, &other, candidates + 3, 0);
+    inline_export_image(m, target, &provider, candidates, 4, 0);
+    inline_export_image(m, target, &other, candidates + 3, 0, 0);
     assert(provider.inline_size && provider.inline_data[provider.inline_size - 1] == 0);
-    assert(!other.inline_size);
+    assert(!other.inline_size && !provider.inline_origin_size);
     const types::uint16_t constant[] = {4};
-    inline_export_image(m, target, &other, constant, 1);
+    inline_export_image(m, target, &other, constant, 1, 0);
     assert(other.inline_size);
     abi::ir_free_module(m);
 
@@ -1160,7 +1160,7 @@ void enforces_import_body_and_signature_limits(void)
     --block.end;
     ops[1].kind = types::ADDRESS;
     assert(!export_inline_candidate(&body));
-    abi::host_resize(ops, 0);
+    ops[1].kind = types::BINARY;
 
     body.result = declaration.result = types::I64;
     body.argc = declaration.argc = 2;
@@ -1168,7 +1168,14 @@ void enforces_import_body_and_signature_limits(void)
     declaration.def = declaration_arguments;
     body_arguments[0].type = declaration_arguments[0].type = types::PTR;
     body_arguments[1].type = declaration_arguments[1].type = types::I32;
-    assert(inline_signature_matches(&body, &declaration));
+    assert(inline_signature_matches(&body, &declaration) && inline_scalar_signature(&body));
+    body_arguments[1].narrow = types::ARG_I8U;
+    assert(!inline_scalar_signature(&body));
+    body_arguments[1].narrow = types::ARG_DEFAULT;
+    body_arguments[1].byval.size = 8;
+    assert(!inline_scalar_signature(&body));
+    body_arguments[1].byval.size = 0;
+    abi::host_resize(ops, 0);
     declaration.no_return = 1;
     assert(!inline_signature_matches(&body, &declaration));
     declaration.no_return = 0;

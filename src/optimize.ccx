@@ -4471,7 +4471,7 @@ static int export_inline_candidate(const types::Function *f)
 }
 
 extern "C" void inline_export_image(const types::Module *m, const types::Target *target,
-                                     types::SourceModule *unit, const types::uint16_t *ids, unsigned count)
+                                     types::SourceModule *unit, const types::uint16_t *ids, unsigned count, unsigned first)
 {
     types::Module *image = nullptr;
     for (unsigned i = 0; i < count; ++i) {
@@ -4500,6 +4500,8 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target 
     }
     if (!image)
         return;
+    if (m->track_source_origins)
+        abi::ir_inline_origins_project(m, image, first);
     abi::ir_prepare(image, target, types::OPT_BASIC);
     unsigned written = 0;
     for (unsigned i = 0; i < image->count; ++i) {
@@ -4512,8 +4514,11 @@ extern "C" void inline_export_image(const types::Module *m, const types::Target 
         }
     }
     image->count = written;
-    if (written)
+    if (written) {
         unit->inline_data = abi::ir_text_image(image, &unit->inline_size);
+        if (image->attributes)
+            abi::ir_inline_origins_write(image, unit);
+    }
     abi::ir_free_module(image);
     abi::host_resize(image, 0);
 }
@@ -4529,6 +4534,7 @@ static unsigned inline_bucket(const types::Module *m, const types::uint16_t *uni
 
 typedef struct {
     types::Module *bodies;
+    types::InlineOrigins *origins;
     const types::SourceModule *providers[types::MAX_FUNCS];
     types::uint16_t symbols[INLINE_BUCKETS];
 } ImportedInline;
@@ -4590,6 +4596,14 @@ static void load_imported_inline(ImportedInline *imports, const types::Module *m
             abi::fail(parser.loc, "invalid imported inline image", provider->name);
         for (unsigned i = first; i < imports->bodies->count; ++i)
             imports->providers[i] = provider;
+        if (provider->inline_origin_size) {
+            if (!imports->origins) {
+                types::size_t size = sizeof(types::InlineOrigins[types::MAX_FUNCS]);
+                imports->origins = abi::host_resize(nullptr, size);
+                abi::memset(imports->origins, 0, size);
+            }
+            abi::ir_inline_origins_read(imports->origins, imports->bodies, first, provider);
+        }
     }
     if (imports->bodies) {
         abi::ir_validate(imports->bodies);
@@ -4658,7 +4672,8 @@ static void inline_operand(types::Value *value, const types::Function *callee, c
 }
 
 static void write_inline_call(Rewrite *out, const types::Function *f, const types::Function *callee,
-                              unsigned b, unsigned index, unsigned *serial, types::MetaPool *callee_pool)
+                              unsigned b, unsigned index, unsigned *serial, types::InlineOrigins *origins,
+                              types::MetaPool *callee_pool)
 {
     const types::Operation *call = &f->op[index];
     unsigned end = callee->block[0].end - 1, renamed[INLINE_BODY_LIMIT];
@@ -4666,13 +4681,18 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
         types::OperationInputs inputs;
         out->operation(callee, b, i);
         types::Operation *op = &out->operations[out->op_count - 1];
-        op->anchor = abi::ir_meta_clone(callee_pool, op->anchor, call->anchor, op->loc);
+        op->anchor = origins ? abi::ir_inline_origin_anchor(out->attributes, origins, i * 2, call->anchor,
+                                                             types::META_OPERATION, op->loc)
+                             : abi::ir_meta_clone(callee_pool, op->anchor, call->anchor, op->loc);
         abi::ir_operation_inputs(&inputs, f, op);
         for (unsigned a = 0; a < inputs.count; ++a)
             inline_operand(inputs.values[a], callee, call, out, renamed);
         if (defines_value(op)) {
             types::Definition *definition = &out->definitions[op->result];
-            definition->anchor = abi::ir_meta_clone(callee_pool, definition->anchor, call->anchor, definition->loc);
+            definition->anchor = origins ?
+                abi::ir_inline_origin_anchor(out->attributes, origins, i * 2 + 1, call->anchor,
+                                             types::META_DEFINITION, definition->loc) :
+                abi::ir_meta_clone(callee_pool, definition->anchor, call->anchor, definition->loc);
             char *name = definition->name;
             do {
                 numbered_name(name, "ccx.inline.", (*serial)++);
@@ -4695,7 +4715,7 @@ static void write_inline_call(Rewrite *out, const types::Function *f, const type
     }
 }
 
-static void apply_inline_plan(const types::Module *m, const types::Module *imports, types::Function *f,
+static void apply_inline_plan(const types::Module *m, const ImportedInline *imports, types::Function *f,
                               const InlinePlan *plan, int fast_memcpy)
 {
     Rewrite out = {0};
@@ -4715,10 +4735,18 @@ static void apply_inline_plan(const types::Module *m, const types::Module *impor
                 pending.add(&f->op[i], types::META_JUMP_CALL);
             const types::Operation *ret = nullptr;
             if (id > types::MAX_FUNCS) {
-                write_inline_call(&out, f, imports->functions[id - types::MAX_FUNCS - 1], b, i, &serial, nullptr);
+                unsigned body = id - types::MAX_FUNCS - 1;
+                const types::Function *callee = imports->bodies->functions[body];
+                types::InlineOrigins *origins = nullptr;
+                if (imports->origins && imports->origins[body].record) {
+                    origins = &imports->origins[body];
+                    if (!origins->nodes)
+                        abi::ir_inline_origins_import(m->attributes, origins, imports->providers[body]->path, callee);
+                }
+                write_inline_call(&out, f, callee, b, i, &serial, origins, nullptr);
             } else if (id) {
                 const types::Function *callee = m->functions[id - 1];
-                write_inline_call(&out, f, callee, b, i, &serial, m->attributes);
+                write_inline_call(&out, f, callee, b, i, &serial, nullptr, m->attributes);
                 ret = &callee->op[callee->block[0].end - 1];
             } else {
                 out.operation(f, b, i);
@@ -4935,12 +4963,17 @@ static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, 
             plan_inline_calls(&plan, m, owners, table, &imports, i);
             if (plan.calls) {
                 abi::ir_meta_begin_step(m, f);
-                apply_inline_plan(m, imports.bodies, f, &plan, state->fast_memcpy);
+                apply_inline_plan(m, &imports, f, &plan, state->fast_memcpy);
                 abi::ir_meta_end_step(m, f);
                 run_function_passes(i, state, pipeline, timings);
                 ++changed;
             }
         }
+    }
+    if (imports.origins) {
+        for (unsigned i = 0; i < imports.bodies->count; ++i)
+            abi::host_resize(imports.origins[i].nodes, 0);
+        abi::host_resize(imports.origins, 0);
     }
     if (imports.bodies) {
         abi::ir_free_module(imports.bodies);
