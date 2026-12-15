@@ -256,7 +256,10 @@ static void check_compare_branch_encodings(const char *profile)
     assert(checks::parse_edited(&target, profile, 0, 0, 0, 0, 0));
     const types::Rule *compare = abi::target_rule(&target, "compare.flags");
     assert(compare && compare == &target.rules.entries[target.optimization.compare_flags - 1]);
+    const types::Rule *padding = abi::target_rule(&target, "loop.pad");
+    assert(padding && padding == &target.rules.entries[target.optimization.loop_pad - 1]);
     types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
+    assert(abi::target_word(&target, padding, operands, here) == 0xd503201f);
     assert(abi::target_word(&target, compare, operands, here) == 0xeb11019f);
     const char *names[] = {"branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"};
     unsigned conditions[] = {0, 1, 11, 10, 3, 2};

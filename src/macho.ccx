@@ -186,7 +186,8 @@ extern "C" unsigned char *macho_object(const types::Target *target, const types:
     types::size_t data, end = 0, symtab, strtab, strings, cursor = 1;
     unsigned char *image, *out;
     sections[MACH_TEXT].size = code->size;
-    sections[MACH_TEXT].alignment = target->text_align;
+    sections[MACH_TEXT].alignment = code->text_alignment > target->text_align ?
+                                   code->text_alignment : target->text_align;
     for (i = 0; i < types::STORAGE_COUNT; ++i) {
         const types::Data *entry = &code->data[i];
         MachSection *section = &sections[storage_section((types::Storage)i)];
@@ -426,6 +427,8 @@ static void input_section(MachLink *link, const types::ObjectImage *input, const
         abi::memset(code->bytes + code->size, 0, section->merged - code->size);
         abi::memcpy(code->bytes + section->merged, section->bytes, section->size);
         code->size = section->merged + section->size;
+        if (section->size && section->alignment > code->text_alignment)
+            code->text_alignment = section->alignment;
     } else if (section->size) {
         section->merged = abi::code_data(link->code, mach_storage[kind], loc, section->bytes,
                                          section->size, section->alignment);
@@ -1344,7 +1347,9 @@ static unsigned char *executable_image(const MachLink *link, types::size_t entry
     out = image + MACH_HEADER;
     out = segment_command(out, "__PAGEZERO", 0, image_base, 0, 0, 0, 0, 0);
     executable_section(out + SEGMENT_COMMAND, "__text", "__TEXT", layout.addr[MACH_TEXT],
-                       code->size, layout.file[MACH_TEXT], target->text_align, section_instructions);
+                       code->size, layout.file[MACH_TEXT],
+                       code->text_alignment > target->text_align ? code->text_alignment : target->text_align,
+                       section_instructions);
     out = segment_command(out, "__TEXT", image_base, layout.file[MACH_CONST], 0, layout.file[MACH_CONST],
                           VM_READ | VM_EXECUTE, 1, 0);
     executable_section(out + SEGMENT_COMMAND, "__const", "__DATA_CONST", layout.addr[MACH_CONST],

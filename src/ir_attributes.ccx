@@ -557,6 +557,7 @@ static const types::MetaAttachmentKind attachment_kinds[] = {
                (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_NODE, types::META_ORIGIN, 0},
     {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, 1},
     {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, 1},
+    {"hint.align", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, 1},
     {"hint.cold", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, 1},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
     {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
@@ -1363,6 +1364,12 @@ static const types::MetaValue *named_attachment(const types::MetaPool *pool, uns
 extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, unsigned id, const char *kind)
 {
     return named_attachment(pool, id, kind);
+}
+
+extern "C" int ir_meta_align_loop(const types::MetaPool *pool, unsigned block)
+{
+    const types::MetaValue *hint = named_attachment(pool, block, "hint.align");
+    return hint && hint->a;
 }
 
 extern "C" unsigned ir_meta_preferred_edge(const types::MetaPool *pool, unsigned branch,
@@ -3556,7 +3563,7 @@ extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned
         const types::MetaAttachment *row = &rows[at - 1];
         /* Scalar layout hints have no nodes to mark in visible_nodes. */
         if (!attachment_visible(pool, row, text->level) && !name_matches(pool, row->kind, "hint.cold") &&
-            !(conditional && name_matches(pool, row->kind, "hint.prob")))
+            !name_matches(pool, row->kind, "hint.align") && !(conditional && name_matches(pool, row->kind, "hint.prob")))
             continue;
         append(writer, " !");
         write_bytes(pool, row->kind, writer, append, 0, 0);

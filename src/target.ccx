@@ -435,6 +435,19 @@ static void parse_register_allocation(types::Target *t, types::Parser *p, types:
     }
 }
 
+static void parse_loop_padding(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    if (!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
+        abi::fail(loc, "loop alignment requires AArch64 Darwin or AAPCS64", t->name);
+    unsigned first = parse_optimization_rules(t, p);
+    const types::Rule *pad = abi::target_rule(t, "loop.pad");
+    const types::int64_t operands[types::MAX_OPERANDS] = {0};
+    if (t->text_align != 4 || t->rules.count != first + 1 || !single_word_rule(t, pad, first, 0, operands))
+        abi::fail(loc, "invalid loop padding rule", t->name);
+    t->optimization.loop_pad = (types::uint16_t)(pad - t->rules.entries + 1);
+}
+
 static void parse_target_optimizations(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
@@ -458,9 +471,12 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
         parse_stack_pair(t, p);
     if (abi::take(p, "opt.stack.adjust"))
         parse_stack_adjustment(t, p);
+    const char *padding_start = p->token_start;
+    if (abi::take(p, "opt.loop.align"))
+        parse_loop_padding(t, p);
     if (p->token_start != optimization) {
         if (!aarch64_darwin_optimizations(t)) {
-            if (compare_start != optimization || compare_end != p->token_start)
+            if (compare_start != optimization || compare_end != padding_start)
                 abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
             if (!aarch64_elf_aapcs64(t))
                 abi::fail(loc, "compare branches require AArch64 Darwin or AAPCS64", t->name);
