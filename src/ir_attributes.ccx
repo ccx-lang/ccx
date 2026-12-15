@@ -552,15 +552,19 @@ static int experimental(const types::MetaPool *pool, unsigned id)
     return length > 2 && name[0] == 'x' && name[1] == '.';
 }
 
+enum { ATTACH_CONTROL_DEPENDENT = 1, ATTACH_SINGLE_ENTITY = 2 };
+
 static const types::MetaAttachmentKind attachment_kinds[] = {
     {"origin", (1U << types::META_FUNCTION) | (1U << types::META_GLOBAL) | (1U << types::META_BLOCK) |
                (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_NODE, types::META_ORIGIN, 0},
-    {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, 1},
-    {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, 1},
-    {"hint.align", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, 1},
-    {"hint.cold", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, 1},
+    {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, ATTACH_CONTROL_DEPENDENT},
+    {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, ATTACH_CONTROL_DEPENDENT},
+    {"hint.align", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, ATTACH_CONTROL_DEPENDENT},
+    {"hint.cold", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, ATTACH_CONTROL_DEPENDENT},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
     {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
+    {"prof.count", 1U << types::META_BLOCK, types::META_UINT, types::META_HINT,
+                   ATTACH_CONTROL_DEPENDENT | ATTACH_SINGLE_ENTITY},
     {"src.jump.0", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
     {"src.jump.1", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
     {"src.jump.before", 1U << types::META_OPERATION, types::META_LIST, types::META_EDGE_SOURCE, 0},
@@ -1381,9 +1385,13 @@ extern "C" unsigned ir_meta_preferred_edge(const types::MetaPool *pool, unsigned
     const types::MetaValue *yes = named_attachment(pool, true_block, "hint.cold");
     const types::MetaValue *no = named_attachment(pool, false_block, "hint.cold");
     int cold_yes = yes && yes->a, cold_no = no && no->a;
-    if (cold_yes == cold_no)
-        return 0;
-    return cold_yes ? 2 : 1;
+    if (cold_yes != cold_no)
+        return cold_yes ? 2 : 1;
+    yes = named_attachment(pool, true_block, "prof.count");
+    no = named_attachment(pool, false_block, "prof.count");
+    if (yes && no && yes->a && no->a && yes->a != no->a)
+        return yes->a > no->a ? 1 : 2;
+    return 0;
 }
 
 extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, types::MetaEntity kind,
@@ -1812,7 +1820,7 @@ static void filter_attachments(types::MetaPool *pool, unsigned id, int moved)
     while (*link) {
         types::MetaAttachment *row = &rows[*link - 1];
         const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
-        int discard = moved ? kind && kind->control_dependent : !persistent_attachment(kind);
+        int discard = moved ? kind && (kind->flags & ATTACH_CONTROL_DEPENDENT) : !persistent_attachment(kind);
         if (discard)
             remove_attachment(owner, link, row);
         else
@@ -1888,7 +1896,7 @@ extern "C" unsigned ir_meta_clone(types::MetaPool *pool, unsigned from, unsigned
         types::MetaAttachment row = rows[at - 1];
         at = row.next;
         const types::MetaAttachmentKind *kind = attachment_kind(pool, row.kind);
-        if (kind) {
+        if (kind && !(kind->flags & ATTACH_SINGLE_ENTITY)) {
             if (kind->category == types::META_ORIGIN)
                 row.value.a = inline_origin(pool, (unsigned)row.value.a, call, loc);
             set(pool, id, row.kind, row.value, loc);
@@ -1969,7 +1977,7 @@ extern "C" unsigned ir_meta_merge(types::MetaPool *pool, unsigned keep, unsigned
         types::MetaAttachment *row = &rows[*link - 1];
         const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
         const types::MetaValue *other = get(pool, gone, row->kind);
-        if (!kind || (!other && kind->category == types::META_FACT)) {
+        if (!kind || (kind->flags & ATTACH_SINGLE_ENTITY) || (!other && kind->category == types::META_FACT)) {
             remove_attachment(owner, link, row);
             continue;
         }
@@ -1997,8 +2005,9 @@ extern "C" unsigned ir_meta_merge(types::MetaPool *pool, unsigned keep, unsigned
         types::MetaAttachment row = rows[at - 1];
         at = row.next;
         const types::MetaAttachmentKind *kind = attachment_kind(pool, row.kind);
-        if (kind && (kind->category == types::META_HINT || kind->category == types::META_LOOP ||
-                     (kind->category == types::META_ORIGIN && merged_origin)) &&
+        if (kind && !(kind->flags & ATTACH_SINGLE_ENTITY) &&
+            (kind->category == types::META_HINT || kind->category == types::META_LOOP ||
+             (kind->category == types::META_ORIGIN && merged_origin)) &&
             !get(pool, keep, row.kind))
             set(pool, keep, row.kind, row.value, loc);
     }
@@ -2983,6 +2992,127 @@ static const types::MetaMapKey *source_key(const types::MetaPool *pool, unsigned
     return id && id <= pool->source_keys.count ? &keys[id - 1] : nullptr;
 }
 
+typedef struct {
+    unsigned path, symbol, ordinal;
+    unsigned block;
+    int ambiguous;
+    types::uint64_t count;
+} ProfileSample;
+
+static int profile_key_before(const types::MetaPool *pool, const ProfileSample *a, const ProfileSample *b)
+{
+    if (a->path != b->path)
+        return field_before(pool, a->path, b->path);
+    if (a->symbol != b->symbol)
+        return field_before(pool, a->symbol, b->symbol);
+    return a->ordinal < b->ordinal;
+}
+
+static ProfileSample *profile_sample(types::MetaPool *pool, const types::MetaBuffer *samples,
+                                     const ProfileSample *key)
+{
+    ProfileSample *rows = samples->data;
+    unsigned first = 0, last = samples->count;
+    while (first < last) {
+        unsigned middle = first + (last - first) / 2;
+        if (profile_key_before(pool, &rows[middle], key))
+            first = middle + 1;
+        else
+            last = middle;
+    }
+    if (first < samples->count && !profile_key_before(pool, key, &rows[first]))
+        return &rows[first];
+    return nullptr;
+}
+
+static unsigned profile_bytes(types::MetaPool *pool, types::Parser *p)
+{
+    abi::expect(p, "x");
+    return quoted(pool, p, 1);
+}
+
+static void read_profile_samples(types::MetaPool *pool, types::MetaBuffer *samples, const char *path,
+                                 const char *target)
+{
+    types::size_t size;
+    char *contents = (char *)abi::host_read_bounded(path, &size, 16 * 1024 * 1024, 0);
+    if (abi::memchr(contents, 0, size))
+        abi::fail((source::Location){path, 0, 0}, "NUL in profile feedback", nullptr);
+    types::Parser p;
+    abi::parser_init(&p, path, contents);
+    abi::expect(&p, "ccx-profile");
+    abi::expect(&p, "1");
+    abi::expect(&p, "target");
+    if (!abi::take(&p, target))
+        abi::fail(p.loc, "profile feedback target does not match compilation target", target);
+    abi::expect(&p, "sha256");
+    unsigned digest = profile_bytes(pool, &p), width;
+    view_bytes(pool, digest, &width);
+    if (width != types::DIGEST_SIZE)
+        abi::fail(p.loc, "invalid profile feedback SHA-256", nullptr);
+    while (p.text[0]) {
+        source::Location loc = p.loc;
+        ProfileSample row = {0};
+        abi::expect(&p, "sample");
+        row.path = profile_bytes(pool, &p);
+        row.symbol = profile_bytes(pool, &p);
+        row.ordinal = abi::bounded(&p, 4294967295U);
+        row.count = abi::unsigned_number(&p);
+        if (!valid_map_string(pool, row.path, 4294967295U) ||
+            !valid_map_string(pool, row.symbol, types::NAME_SIZE - 1) || !row.ordinal || !row.count)
+            abi::fail(loc, "invalid source key or count in profile feedback", nullptr);
+        reserve(samples, 1, sizeof row, loc);
+        ProfileSample *rows = samples->data;
+        if (samples->count && !profile_key_before(pool, &rows[samples->count - 1], &row))
+            abi::fail(loc, "profile feedback keys must be sorted and unique", nullptr);
+        rows[samples->count++] = row;
+    }
+    abi::host_resize(contents, 0);
+}
+
+static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *samples)
+{
+    types::MetaPool *pool = m->attributes;
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = m->functions[i];
+        for (unsigned j = 0; !f->declared && j < f->blocks; ++j) {
+            const types::Block *block = &f->block[j];
+            clear_attachment(pool, block->anchor, "prof.count");
+            unsigned id = origin(pool, block->anchor);
+            const types::MetaMapKey *key = source_key(pool, id);
+            /* Attribute a bucket only in its defining function. Inlined copies
+               and multiple lowered blocks sharing one source key are ambiguous. */
+            if (!key || !key->ordinal || !name_matches(pool, key->symbol, f->name))
+                continue;
+            const types::MetaNode *node = view_node(pool, id);
+            const types::MetaValue *loc = node ? source_field(pool, node, "loc") : nullptr;
+            if (!loc || loc->tag != types::META_LOCATION)
+                continue;
+            ProfileSample query = {(unsigned)loc->a, key->symbol, key->ordinal, 0, 0, 0};
+            ProfileSample *row = profile_sample(pool, samples, &query);
+            if (row) {
+                row->ambiguous |= row->block != 0;
+                row->block = block->anchor;
+            }
+        }
+    }
+}
+
+extern "C" void ir_meta_read_profile(types::Module *m, const char *path, const char *target)
+{
+    source::Location loc = {path, 0, 0};
+    types::MetaPool *pool = module_pool(m);
+    types::MetaBuffer samples = {0};
+    read_profile_samples(pool, &samples, path, target);
+    bind_profile_blocks(m, &samples);
+    unsigned kind = bytes(pool, "prof.count", sizeof "prof.count" - 1, loc);
+    const ProfileSample *rows = samples.data;
+    for (unsigned i = 0; i < samples.count; ++i)
+        if (rows[i].block && !rows[i].ambiguous)
+            set(pool, rows[i].block, kind, (types::MetaValue){types::META_UINT, 0, rows[i].count, 0}, loc);
+    abi::host_resize(samples.data, 0);
+}
+
 static unsigned inline_source_node(types::MetaPool *pool, unsigned symbol, unsigned ordinal,
                                     types::MetaValue location, unsigned parent, source::Location loc)
 {
@@ -3563,7 +3693,8 @@ extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned
         const types::MetaAttachment *row = &rows[at - 1];
         /* Scalar layout hints have no nodes to mark in visible_nodes. */
         if (!attachment_visible(pool, row, text->level) && !name_matches(pool, row->kind, "hint.cold") &&
-            !name_matches(pool, row->kind, "hint.align") && !(conditional && name_matches(pool, row->kind, "hint.prob")))
+            !name_matches(pool, row->kind, "hint.align") && !name_matches(pool, row->kind, "prof.count") &&
+            !(conditional && name_matches(pool, row->kind, "hint.prob")))
             continue;
         append(writer, " !");
         write_bytes(pool, row->kind, writer, append, 0, 0);
