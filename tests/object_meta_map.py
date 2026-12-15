@@ -5,12 +5,13 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 
 from build_meta_map import main_address
-from meta_map import TARGETS, elf_symbol, main_offset, reject, text_section
+from meta_map import ELF_SECTION, TARGETS, elf_sections, elf_symbol, main_offset, reject, text_section
 
 
 def check_grouped_map(contents, image, target, groups):
@@ -108,6 +109,107 @@ def check_errors(compiler, root, link, provider_object, maps, executable, sideca
     assert provider_object.read_bytes() == original_object and not sidecar.exists()
 
 
+def with_elf_text_alignment(image, alignment):
+    edited = bytearray(image)
+    table, = struct.unpack_from("<Q", image, 40)
+    header = table + ELF_SECTION.size
+    assert ELF_SECTION.unpack_from(image, header) == elf_sections(image)[b".text"]
+    struct.pack_into("<Q", edited, header + 48, alignment)
+    return bytes(edited)
+
+
+def check_elf_text_alignment(compiler, root, target, options, entry, provider, provider_map, external):
+    alignment = 64
+    original, aligned, data = (root / name for name in ("unaligned", "aligned", "data.o"))
+    flagged, plain = root / "aligned.o", root / "nomap-aligned"
+    source_map, linked_map = root / "aligned-source.map", root / "aligned-linked.map"
+    cmd = [compiler, f"--target={target}", "--input=obj", "--emit=exe", *options]
+    # Put a full function with a reference to the provider before its aligned input section.
+    prefix = [entry, external] if external is not None else [entry]
+    subprocess.run([*cmd, *prefix, provider, "-o", original], check=True)
+    old_provider, _ = elf_symbol(original.read_bytes(), b"provider")
+    if old_provider % alignment == 0:
+        padding, padding_object = root / "prefix.ir", root / "prefix.o"
+        padding.write_text(f"ir 1\ntarget {target}\nfunc @sentinel() -> void {{ entry: ret }}\n")
+        subprocess.run([compiler, "--emit=obj", padding, "-o", padding_object], check=True)
+        prefix.append(padding_object)
+        subprocess.run([*cmd, *prefix, provider, "-o", original], check=True)
+        old_provider, _ = elf_symbol(original.read_bytes(), b"provider")
+    assert old_provider % alignment, (target, old_provider)
+    provider_bytes = provider.read_bytes()
+    unaligned_image = original.read_bytes()
+    for legacy in (0, 1):
+        flagged.write_bytes(with_elf_text_alignment(provider_bytes, legacy))
+        subprocess.run([*cmd, *prefix, flagged, "-o", plain], check=True)
+        assert plain.read_bytes() == unaligned_image
+    object_bytes = with_elf_text_alignment(provider_bytes, alignment)
+    flagged.write_bytes(object_bytes)
+    rows = provider_map.read_bytes().splitlines(keepends=True)
+    rows[1] = f"sha256 {hashlib.sha256(object_bytes).hexdigest()}\n".encode()
+    source_map.write_bytes(b"".join(rows))
+    subprocess.run([*cmd, *prefix, flagged, "-o", plain], check=True)
+    subprocess.run([*cmd, *prefix, flagged, f"--input-meta-map={len(prefix) + 1}:{source_map}",
+                    f"--meta-map={linked_map}", "-o", aligned], check=True)
+    image = aligned.read_bytes()
+    assert image == plain.read_bytes()
+    provider_address, _ = elf_symbol(image, b"provider")
+    section = elf_sections(image)[b".text"]
+    assert section[3] % alignment == 0 and section[8] == alignment
+    expected = (old_provider + alignment - 1) & -alignment
+    assert provider_address == expected
+    base, text = text_section(image, "vma")
+    _, object_text = text_section(object_bytes, "text")
+    assert text[old_provider - base:expected - base] == bytes(expected - old_provider)
+    assert text[expected - base:expected - base + len(object_text)] == object_text
+    owner = os.fsdecode(bytes.fromhex(rows[5].split()[1].decode()))
+    check_grouped_map(linked_map.read_bytes(), image, target, [(provider_address, owner, source_map.read_bytes())])
+
+    arch = target.split("-linux-")[0]
+    host = {"aarch64": "aarch64", "x86_64": "x86-64", "riscv64": "riscv64"}
+    if sys.platform == "linux" and "-linux-" in target:
+        runner = () if host.get(platform.machine()) == arch else {
+            "aarch64": (os.getenv("QEMU_AARCH64") or shutil.which("qemu-aarch64"),),
+            "x86-64": (os.getenv("QEMU_X86_64") or shutil.which("qemu-x86_64"),),
+            "riscv64": (os.getenv("QEMU_RISCV64") or shutil.which("qemu-riscv64"),),
+        }[arch]
+        if all(runner):
+            assert subprocess.run([*runner, aligned], check=False).returncode == 42
+
+    empty = root / "empty-section.ccx"
+    empty.write_text("module empty;\n")
+    subprocess.run([compiler, f"--target={target}", "--emit=obj", empty, "-o", data], check=True)
+    empty_bytes = data.read_bytes()
+    subprocess.run([*cmd, *prefix, data, flagged, "-o", original], check=True)
+    data.write_bytes(with_elf_text_alignment(empty_bytes, alignment))
+    subprocess.run([*cmd, *prefix, data, flagged, "-o", plain], check=True)
+    assert original.read_bytes() == plain.read_bytes() == image
+
+    for invalid in (3, 512):
+        data.write_bytes(with_elf_text_alignment(object_bytes, invalid))
+        reject(compiler, "unsupported ELF text alignment", *cmd[1:], entry, data, "-o", root / "rejected")
+        assert not (root / "rejected").exists()
+
+
+def check_elf_alignment_capacity(compiler, clang, root, entry, provider):
+    target = "aarch64-linux-lp64"
+    limit = 8 * 1024 * 1024
+    output, rejected = root / "at-limit", root / "over-limit"
+    source, filler, aligned = root / "fill.s", root / "fill.o", root / "strong-align.o"
+    cmd = [compiler, f"--target={target}", "--input=obj", "--emit=exe", entry]
+    subprocess.run([*cmd, provider, "-o", output], check=True)
+    text_size = elf_sections(output.read_bytes())[b".text"][5]
+    source.write_text(f".text\n.globl filler\n.type filler,%function\nfiller:\n"
+                      f".zero {limit - text_size}\n.size filler, .-filler\n")
+    subprocess.run([clang, "--target=aarch64-linux-gnu", "-c", source, "-o", filler], check=True)
+    subprocess.run([*cmd, filler, provider, "-o", output], check=True)
+    image = output.read_bytes()
+    assert elf_sections(image)[b".text"][5] == limit
+    assert elf_symbol(image, b"provider")[0] % 64
+    aligned.write_bytes(with_elf_text_alignment(provider.read_bytes(), 64))
+    reject(compiler, "object code exceeds size limit", *cmd[1:], filler, aligned, "-o", rejected)
+    assert not rejected.exists()
+
+
 def main(compiler):
     clang = os.environ.get("CCX_TEST_CLANG") or shutil.which("clang")
     with tempfile.TemporaryDirectory(prefix="ccx-object-map-") as tmp:
@@ -159,6 +261,12 @@ def main(compiler):
                     assert subprocess.run([executable], check=False).returncode == 42
                 if target == "aarch64-linux-lp64" and opt == "-O0":
                     check_errors(compiler, root, link, provider_object, maps, executable, sidecar, external)
+                    if clang:
+                        check_elf_alignment_capacity(compiler, clang, root, entry_object, provider_object)
+                if image.startswith(b"\x7fELF"):
+                    options = link[6:]
+                    check_elf_text_alignment(compiler, root, target, options, entry_object, provider_object, maps[0],
+                                             extra_object if external else None)
 
 
 if __name__ == "__main__":
