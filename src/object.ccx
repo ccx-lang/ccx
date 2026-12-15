@@ -77,16 +77,13 @@ extern "C" unsigned char *object_link_image(const char *path, const types::Targe
                                     types::Code *code, const types::ObjectImage *images, unsigned count,
                                     const types::ElfOptions *options, types::size_t *size, types::LinkedText *text)
 {
-    if (options) {
-        types::uint64_t base;
-        return abi::elf_bare_image(target, symbols, code, images, count, options, size, text ? &text->base : &base,
-                                   text ? text->input_offsets : nullptr);
-    }
+    if (options)
+        return abi::elf_bare_image(target, symbols, code, images, count, options, size, text);
     if (target->format == types::OBJECT_COFF)
         return abi::pe_image(path, target, images, count, size, text);
     if (target->format == types::OBJECT_MACHO)
         return abi::macho_image(path, target, code, images, count, 0, size, text);
-    abi::elf_link_images(target, symbols, code, images, count, "main", text ? text->input_offsets : nullptr);
+    abi::elf_link_images(target, symbols, code, images, count, "main", text);
     if (text)
         text->base = abi::elf_executable_text_base();
     return abi::elf_image(target, symbols, code, 1, size);
@@ -191,4 +188,157 @@ extern "C" void check_meta_map_target(const char *map, const char *path, const t
         check_meta_map_input(map, library);
         abi::host_resize(library, 0);
     }
+}
+
+typedef struct {
+    unsigned char *at, *end;
+    source::Location loc;
+} ObjectMapReader;
+
+static void map_expect(ObjectMapReader *reader, const char *text)
+{
+    types::size_t length = abi::strlen(text);
+    if (length > (types::size_t)(reader->end - reader->at) || abi::memcmp(reader->at, text, length))
+        abi::fail(reader->loc, "invalid object meta map header", text);
+    reader->at += length;
+}
+
+static unsigned char *map_field(ObjectMapReader *reader, int delimiter, types::size_t *length)
+{
+    unsigned char *start = reader->at;
+    unsigned char *end = abi::memchr(start, delimiter, (types::size_t)(reader->end - start));
+    if (!end || end == start)
+        abi::fail(reader->loc, "missing object meta map field", nullptr);
+    reader->at = end + 1;
+    *length = (types::size_t)(end - start);
+    return start;
+}
+
+static unsigned map_hex_digit(unsigned char value, source::Location loc)
+{
+    if (value >= '0' && value <= '9')
+        return value - '0';
+    if (value >= 'a' && value <= 'f')
+        return value - 'a' + 10;
+    abi::fail(loc, "invalid hexadecimal field in object meta map", nullptr);
+}
+
+static unsigned char *map_hex_field(ObjectMapReader *reader, int delimiter, types::size_t *length, int decode)
+{
+    types::size_t width;
+    unsigned char *field = map_field(reader, delimiter, &width);
+    if (width % 2)
+        abi::fail(reader->loc, "invalid hexadecimal field in object meta map", nullptr);
+    for (types::size_t i = 0; i < width; i += 2) {
+        unsigned byte = 16 * map_hex_digit(field[i], reader->loc) + map_hex_digit(field[i + 1], reader->loc);
+        if (decode)
+            field[i / 2] = (unsigned char)byte;
+        else if (!byte)
+            abi::fail(reader->loc, "object meta map source name contains NUL", nullptr);
+    }
+    *length = width / 2;
+    return field;
+}
+
+static types::uint64_t map_number(ObjectMapReader *reader, int delimiter, types::uint64_t limit)
+{
+    types::size_t length;
+    const unsigned char *field = map_field(reader, delimiter, &length);
+    types::uint64_t value = 0;
+    for (types::size_t i = 0; i < length; ++i) {
+        unsigned digit = (unsigned)field[i] - '0';
+        if (digit > 9 || value > limit / 10 || (value == limit / 10 && digit > limit % 10))
+            abi::fail(reader->loc, "invalid decimal field in object meta map", nullptr);
+        value = 10 * value + digit;
+    }
+    return value;
+}
+
+static void map_check_rows(ObjectMapReader *reader, types::size_t text_size)
+{
+    unsigned char *occupied = text_size ? abi::host_resize(nullptr, text_size) : nullptr;
+    types::uint64_t previous = 0;
+    if (occupied)
+        abi::memset(occupied, 0, text_size);
+    reader->loc.line = 7;
+    while (reader->at < reader->end) {
+        types::size_t unused;
+        types::uint64_t start = map_number(reader, ' ', text_size);
+        types::uint64_t end = map_number(reader, ' ', text_size);
+        types::uint64_t anchor = map_number(reader, ' ', 0xffffffffU);
+        map_hex_field(reader, ' ', &unused, 0);
+        types::uint64_t ordinal = map_number(reader, ' ', 0xffffffffU);
+        map_hex_field(reader, ' ', &unused, 0);
+        types::uint64_t row = map_number(reader, ' ', 0xffffffffU);
+        types::uint64_t column = map_number(reader, '\n', 0xffffffffU);
+        if (start >= end || abi::memchr(occupied + start, 1, end - start))
+            abi::fail(reader->loc, "invalid or overlapping text range in object meta map", nullptr);
+        if (anchor <= previous || !ordinal || !row || !column)
+            abi::fail(reader->loc, "invalid source coordinates or anchor in object meta map", nullptr);
+        abi::memset(occupied + start, 1, end - start);
+        previous = anchor;
+        ++reader->loc.line;
+    }
+    abi::host_resize(occupied, 0);
+}
+
+static unsigned char *read_object_map(const char *path, const types::Target *target, types::ObjectImage *object,
+                                      types::size_t text_size, types::MetaMapBlock *block)
+{
+    types::size_t size, length;
+    unsigned char hash[types::DIGEST_SIZE];
+    types::Digest digest;
+    if (text_size == (types::size_t)-1)
+        abi::fail((source::Location){path, 0, 0}, "object meta map requires a supported single text section", object->path);
+    unsigned char *bytes = abi::host_read_bounded(path, &size, 128 * 1024 * 1024, 0);
+    ObjectMapReader reader = {bytes, bytes + size, {path, 0, 0}};
+    map_expect(&reader, "ccx-meta-map 1\nsha256 ");
+    const unsigned char *expected = map_hex_field(&reader, '\n', &length, 1);
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, object->bytes, object->size);
+    abi::digest_finish(&digest, hash);
+    if (length != sizeof hash || abi::memcmp(expected, hash, sizeof hash))
+        abi::fail(reader.loc, "object meta map SHA-256 does not match input", object->path);
+    map_expect(&reader, "target ");
+    map_expect(&reader, target->name);
+    map_expect(&reader, "\naddress-space text\ntext-base 0\nmodule ");
+    unsigned char *module = map_hex_field(&reader, '\n', &length, 1);
+    if (abi::memchr(module, 0, length))
+        abi::fail(reader.loc, "object meta map module path contains NUL", nullptr);
+    module[length] = 0;
+    object->path = (char *)module;
+    *block = (types::MetaMapBlock){reader.at, (types::size_t)(reader.end - reader.at), 0};
+    map_check_rows(&reader, text_size);
+    return bytes;
+}
+
+extern "C" void object_link_mapped(const char *path, const char *map, const types::Target *target,
+                                    types::Module *symbols, types::Code *code, const char *const *inputs,
+                                    const char *const *maps, unsigned count, const types::ElfOptions *options)
+{
+    types::ObjectImage objects[types::MAX_INPUTS];
+    types::MetaMapBlock blocks[types::MAX_INPUTS] = {0};
+    unsigned char *storage[types::MAX_INPUTS] = {0};
+    types::size_t size, offsets[types::MAX_INPUTS], lengths[types::MAX_INPUTS];
+    types::LinkedText placement = {0, offsets, lengths};
+    for (unsigned i = 0; i < count; ++i) {
+        objects[i].path = inputs[i];
+        objects[i].bytes = abi::host_read_binary(inputs[i], &objects[i].size);
+        lengths[i] = (types::size_t)-1;
+    }
+    unsigned char *image = object_link_image(path, target, symbols, code, objects, count, options, &size, &placement);
+    for (unsigned i = 0; i < count; ++i) {
+        if (maps[i])
+            storage[i] = read_object_map(maps[i], target, &objects[i], lengths[i], &blocks[i]);
+        else
+            objects[i].path = nullptr;
+        abi::host_resize(objects[i].bytes, 0);
+    }
+    abi::host_write(path, image, size, 1);
+    if (meta_map_alias(map, path, 1))
+        abi::fail((source::Location){0}, "meta map path matches primary output", map);
+    abi::ir_linked_map_write(map, nullptr, target->name, objects, blocks, count, placement, image, size);
+    for (unsigned i = 0; i < count; ++i)
+        abi::host_resize(storage[i], 0);
+    abi::host_resize(image, 0);
 }

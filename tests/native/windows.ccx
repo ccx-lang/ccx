@@ -202,7 +202,7 @@ void writes_pe_headers_entry_and_import_tables(void)
     types::ObjectImage object = imported_object();
     types::size_t size;
     types::size_t text_offset = 0;
-    types::LinkedText placement = {0, &text_offset};
+    types::LinkedText placement = {0, &text_offset, nullptr};
     unsigned char *image = abi::pe_image("native-imports.exe", &target, &object, 1, &size, &placement);
     assert(size == 8704 && object.size == 4708);
     assert(!abi::memcmp(image, "MZ", 2) && read_word(image + 60, 4) == 128);
@@ -625,12 +625,22 @@ void orders_grouped_sections_with_default_alignment(void)
         module.functions[0]->internal = 1;
         module.functions[1]->internal = 1;
     }
-    types::size_t size;
-    unsigned char *image = abi::pe_image("grouped.exe", &target, objects, 2, &size, nullptr);
+    unsigned char *group = (unsigned char *)section(objects[1].bytes, ".text");
+    abi::memcpy(group, ".text$Z", 8);
+    types::size_t size, offsets[2], lengths[2] = {0, 71};
+    types::LinkedText placement = {0, offsets, lengths};
+    unsigned char *image = abi::pe_image("grouped.exe", &target, objects, 2, &size, &placement);
+    assert(lengths[0] == code.size && lengths[1] == 71);
     const unsigned char *readonly = pe_section(image, ".rdata");
     const unsigned char *bytes = image + read_word(readonly + 20, 4);
     assert(read_word(readonly + 8, 4) == 17);
     assert(bytes[0] == 'A' && bytes[1] == 0 && bytes[16] == 'Z');
+    abi::host_resize(image, 0);
+    unsigned char *empty_data = (unsigned char *)section(objects[0].bytes, ".data");
+    abi::memcpy(empty_data, ".text\0\0", 8);
+    lengths[0] = 73;
+    image = abi::pe_image("grouped.exe", &target, objects, 2, &size, &placement);
+    assert(lengths[0] == 73 && lengths[1] == 71);
     abi::host_resize(objects[0].bytes, 0);
     abi::host_resize(objects[1].bytes, 0);
     abi::host_resize(image, 0);
@@ -655,8 +665,8 @@ void resolves_a_relative_reference_to_another_object(void)
     code.fix_count = 0;
     code.bytes[0] = 0xc3;
     objects[1] = make_object();
-    types::size_t offsets[3] = {0, 0, 91};
-    types::LinkedText placement = {0, offsets};
+    types::size_t offsets[3] = {0, 0, 91}, lengths[3] = {0, 0, 93};
+    types::LinkedText placement = {0, offsets, lengths};
     unsigned char *image = abi::pe_image("cross-object.exe", &target, objects, 2, &size, &placement);
     const unsigned char *text = pe_section(image, ".text");
     const unsigned char *code_bytes = image + read_word(text + 20, 4);
@@ -666,6 +676,7 @@ void resolves_a_relative_reference_to_another_object(void)
     assert(code_bytes[main_at] == 0xe8 && read_word(code_bytes + main_at + 1, 4) == 11);
     assert(code_bytes[main_at + 16] == 0xc3);
     assert(offsets[0] == main_at && offsets[1] == main_at + 16 && offsets[2] == 91);
+    assert(lengths[0] == 16 && lengths[1] == 16 && lengths[2] == 93);
     abi::host_resize(objects[0].bytes, 0);
     abi::host_resize(objects[1].bytes, 0);
     abi::host_resize(image, 0);

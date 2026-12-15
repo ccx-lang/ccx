@@ -78,8 +78,14 @@ static void choose_target(const char *id, const char *path, const char *out, con
     if (id && abi::strcmp(id, target.name))
         abi::fail((source::Location){path, 1, 1}, "target description does not match requested target", id);
     abi::check_meta_map_target(meta_map, path, &target);
-    for (unsigned i = 0; meta_map && i < count; ++i)
+    if (meta_map && link) {
+        abi::check_meta_map_input(out, path);
+        abi::check_meta_map_target(out, path, &target);
+    }
+    for (unsigned i = 0; meta_map && i < count; ++i) {
         abi::check_meta_map_input(meta_map, libraries[i]);
+        abi::check_meta_map_input(out, libraries[i]);
+    }
     abi::load_link_imports(&target, path, libraries, count, outputs, 2, link);
 }
 
@@ -139,6 +145,43 @@ static void write_meta_map(const struct cli::CompileCommand *command, const type
     abi::host_resize(map->ranges.data, 0);
 }
 
+static int run_link_command(const struct cli::CompileCommand *command)
+{
+    const char *out = command->output, *meta_map = command->meta_map, *format = command->format;
+    const source::Location loc = {0};
+    if (abi::strcmp(format, "exe"))
+        abi::fail(loc, "object linking requires --emit=exe", nullptr);
+    if (command->optimization != types::OPT_NONE)
+        abi::fail(loc, "optimization requires module or IR input", nullptr);
+    if (command->check_facts)
+        abi::fail(loc, "--check-facts requires module or IR input", nullptr);
+    choose_target(command->target_id, command->target_path, out, nullptr, meta_map, command->libraries,
+                  command->library_count, 1);
+    abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
+    int bare = abi::check_elf_options(&command->link, &target, 1, 0, loc);
+    if (meta_map && command->link.layout)
+        abi::check_meta_map_input(out, command->link.layout);
+    for (unsigned i = 0; meta_map && i < command->input_count; ++i) {
+        abi::check_meta_map_input(out, command->inputs[i]);
+        if (command->input_maps[i]) {
+            abi::check_meta_map_input(meta_map, command->input_maps[i]);
+            abi::check_meta_map_input(out, command->input_maps[i]);
+        }
+    }
+    if (meta_map && target.format == types::OBJECT_WASM)
+        abi::fail(loc, "--input-meta-map requires native object linking", target.name);
+    if (meta_map)
+        abi::object_link_mapped(out, meta_map, &target, &module, &code, command->inputs, command->input_maps,
+                                command->input_count, bare ? &command->link : nullptr);
+    else if (target.format == types::OBJECT_WASM)
+        link_wasm_files(out, command->inputs, command->input_count, command->wasm_exports, command->wasm_export_count);
+    else
+        abi::object_link_files(out, &target, &module, &code, command->inputs, command->input_count, bare ? &command->link : nullptr);
+    abi::ir_free_module(&module);
+    abi::code_reset(&code);
+    return 0;
+}
+
 static int run_compile_command(const struct cli::CompileCommand *command)
 {
     const char *format = command->format, *mode = command->mode;
@@ -151,7 +194,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     types::ModuleOwnership owners = {0};
     char *module_text = nullptr;
     unsigned arg;
-    int exe, emit_ir, bare, module_input = !abi::strcmp(mode, "module");
+    int exe, emit_ir, bare, module_input = !abi::strcmp(mode, "module"), object_input = !abi::strcmp(mode, "obj");
 
     exe = !abi::strcmp(format, "exe");
     if (command->library_count && !exe)
@@ -163,8 +206,12 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "coverage requires module executable output", nullptr);
     if (coverage_map && abi::path_alias(coverage_map, out))
         abi::fail(loc, "coverage map path matches executable output", out);
-    if (meta_map && (!module_input || emit_ir || coverage_map))
+    if (command->input_map_count && (!object_input || !exe || !meta_map))
+        abi::fail(loc, "--input-meta-map requires native object linking with --meta-map and --emit=exe", nullptr);
+    if (meta_map && !object_input && (!module_input || emit_ir || coverage_map))
         abi::fail(loc, "--meta-map requires native module compilation without coverage", nullptr);
+    if (meta_map && object_input && !command->input_map_count)
+        abi::fail(loc, "object link meta map requires --input-meta-map", nullptr);
     if (meta_map && abi::meta_map_alias(meta_map, out, 1))
         abi::fail(loc, "meta map path matches primary output", meta_map);
     if (command->link.layout) {
@@ -176,25 +223,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         check_output(coverage_map, command->inputs[arg]);
         abi::check_meta_map_input(meta_map, command->inputs[arg]);
     }
-    if (!abi::strcmp(mode, "obj")) {
-        if (!exe)
-            abi::fail(loc, "object linking requires --emit=exe", nullptr);
-        if (command->optimization != types::OPT_NONE)
-            abi::fail(loc, "optimization requires module or IR input", nullptr);
-        if (command->check_facts)
-            abi::fail(loc, "--check-facts requires module or IR input", nullptr);
-        choose_target(command->target_id, command->target_path, out, nullptr, nullptr, command->libraries,
-                      command->library_count, 1);
-        abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
-        bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
-        if (target.format == types::OBJECT_WASM)
-            link_wasm_files(out, command->inputs, command->input_count, command->wasm_exports, command->wasm_export_count);
-        else
-            abi::object_link_files(out, &target, &module, &code, command->inputs, command->input_count, bare ? &command->link : nullptr);
-        abi::ir_free_module(&module);
-        abi::code_reset(&code);
-        return 0;
-    }
+    if (object_input)
+        return run_link_command(command);
     if ((abi::strcmp(mode, "ir") && !module_input) || command->input_count != 1)
         abi::fail(loc, "compilation takes exactly one module or IR file", mode);
     if (module_input) {
@@ -267,7 +297,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     } else if (exe && (bare || target.format != types::OBJECT_ELF)) {
         types::ObjectImage object = {input, nullptr, 0};
         types::size_t size, offset = 0;
-        types::LinkedText text = {0, &offset};
+        types::LinkedText text = {0, &offset, nullptr};
         abi::pe_check_main(&target, &module);
         abi::compile_with_meta_map(&code, &module, &target, 0, 1, meta_map ? &map : nullptr);
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
@@ -290,7 +320,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::host_resize(object.bytes, 0);
     } else if (meta_map) {
         int raw = !abi::strcmp(format, "bin");
-        types::LinkedText text = {exe ? abi::elf_executable_text_base() : 0, 0};
+        types::LinkedText text = {exe ? abi::elf_executable_text_base() : 0, nullptr, nullptr};
         abi::compile_with_meta_map(&code, &module, &target, exe, !abi::strcmp(format, "obj"), &map);
         types::size_t size = code.size;
         unsigned char *image = raw ? code.bytes : abi::object_image(&target, &module, &code, exe, &size);

@@ -2350,7 +2350,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     types::MetaMapBlock *maps = nullptr;
     unsigned char *image = nullptr;
     types::size_t image_size, text_offsets[types::MAX_INPUTS];
-    types::LinkedText placed = {0, text_offsets};
+    types::LinkedText placed = {0, text_offsets, nullptr};
     BuildStats stats = {0};
     types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
@@ -2446,7 +2446,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     if (maps) {
         /* New names on case-insensitive volumes become comparable after writing outputs. */
         check_build_map_outputs(options, output);
-        abi::ir_build_map_write(options->meta_map, manifest, t->name, objects, maps, i, placed, image, image_size);
+        abi::ir_linked_map_write(options->meta_map, manifest, t->name, objects, maps, i, placed, image, image_size);
         for (unsigned index = 0; index < i; ++index)
             if (maps[index].owned)
                 abi::host_resize((void *)maps[index].bytes, 0);
