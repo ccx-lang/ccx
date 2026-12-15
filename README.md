@@ -47,6 +47,8 @@ macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额�
 
 清单构建的原生可执行文件也支持 `ccx build MANIFEST --meta-map=FILE`。映射和对象一起写入模块缓存，重新链接时按实际放置计算各对象的基址。[清单地址映射](DESIGN.md#原生源码地址映射)
 
+已有对象链接时，可用 `--input-meta-map=N:FILE` 为第 `N` 个对象附上侧车，并用 `--meta-map=FILE` 导出链接后的地址映射。[对象链接地址映射](DESIGN.md#原生源码地址映射)
+
 ## 受管堆示例
 
 在 Apple Silicon macOS 上，从仓库根目录编译并运行 [完整示例](examples/managed_heap.ccx)。

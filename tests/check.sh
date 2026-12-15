@@ -33,6 +33,7 @@ sh tests/wasm.sh "$ccx" --compile-only
 sh tests/ir_attributes.sh "$ccx"
 python3 tests/meta_map.py "$ccx"
 python3 tests/build_meta_map.py "$ccx"
+python3 tests/object_meta_map.py "$ccx"
 sh tests/ir_facts.sh "$ccx"
 
 # Argument errors must retain their exit status and diagnostics before reading inputs or

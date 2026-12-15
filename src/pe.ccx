@@ -782,6 +782,26 @@ extern "C" void pe_check_main(const types::Target *target, const types::Module *
     }
 }
 
+static void map_pe_text(const PeInput *input, types::size_t *offset, types::size_t *size)
+{
+    const InputPart *text = nullptr;
+    for (unsigned i = 0; i < input->part_count; ++i) {
+        const InputPart *part = &input->parts[i];
+        if (abi::strcmp(part->name, ".text")) {
+            if (part->section == PE_TEXT)
+                return;
+        } else {
+            if (text)
+                return;
+            text = part;
+        }
+    }
+    if (text) {
+        *offset = text->merged;
+        *size = text->size;
+    }
+}
+
 extern "C" unsigned char *pe_image(const char *path, const types::Target *target,
                                    const types::ObjectImage *objects, unsigned count, types::size_t *size,
                                    types::LinkedText *text)
@@ -823,8 +843,11 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
     /* A compiler-produced COFF object's first part is .text. */
     if (text) {
         text->base = image_base + link.sections[PE_TEXT].rva;
-        for (i = 0; i < count; ++i)
+        for (i = 0; i < count; ++i) {
             text->input_offsets[i] = inputs[i].parts[0].merged;
+            if (text->input_sizes)
+                map_pe_text(&inputs[i], &text->input_offsets[i], &text->input_sizes[i]);
+        }
     }
     link.base_relocs = abi::host_resize(nullptr, link.relocation_count * 4);
     write_entry(&link, main);

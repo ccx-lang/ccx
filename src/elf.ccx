@@ -1243,7 +1243,7 @@ static void resolve_external_elf(ElfLink *link, const types::Module *module, typ
 }
 
 static void link_object(const types::Target *target, types::Module *module, types::Code *code,
-                        ElfLink *link, Span file, source::Location loc)
+                        ElfLink *link, Span file, source::Location loc, types::size_t *text_size)
 {
     const unsigned char *header = range(file, 0, ELF_HEADER, loc).bytes;
     const unsigned char *section_meta;
@@ -1274,6 +1274,8 @@ static void link_object(const types::Target *target, types::Module *module, type
     if (section_name_table != SHSTRTAB || (sections != TYPES + 1 && sections != RELARODATA + 1))
         abi::fail(loc, "invalid ccx ELF section table", target->name);
     text = section_contents(file, table, TEXT, 1, loc);
+    if (text_size)
+        *text_size = text.size;
     syms = section_contents(file, table, SYMTAB, 2, loc);
     strings = section_contents(file, table, STRTAB, 3, loc);
     relocs = section_contents(file, table, RELATEXT, 4, loc);
@@ -1372,14 +1374,15 @@ static void finish_link(const types::Target *target, types::Module *symbols, typ
 }
 
 static void link_images(const types::Target *target, types::Module *symbols, types::Code *code,
-                        ElfLink *link, const types::ObjectImage *images, unsigned count, types::size_t *input_offsets)
+                        ElfLink *link, const types::ObjectImage *images, unsigned count, types::LinkedText *text)
 {
     unsigned i;
     for (i = 0; i < count; ++i) {
         const types::ObjectImage *image = &images[i];
-        if (input_offsets)
-            input_offsets[i] = code->size;
-        link_object(target, symbols, code, link, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0});
+        if (text && text->input_offsets)
+            text->input_offsets[i] = code->size;
+        link_object(target, symbols, code, link, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0},
+                    text && text->input_sizes ? &text->input_sizes[i] : nullptr);
     }
 }
 
@@ -1392,18 +1395,18 @@ extern "C" void elf_link(const types::Target *target, types::Module *symbols, ty
     for (i = 0; i < count; ++i) {
         types::size_t size;
         unsigned char *data = abi::host_read_binary(paths[i], &size);
-        link_object(target, symbols, code, &link, (Span){data, size}, (source::Location){paths[i], 0, 0});
+        link_object(target, symbols, code, &link, (Span){data, size}, (source::Location){paths[i], 0, 0}, nullptr);
         abi::host_resize(data, 0);
     }
     finish_link(target, symbols, code, &link, "main");
 }
 
 extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
-                     const types::ObjectImage *images, unsigned count, const char *entry, types::size_t *input_offsets)
+                     const types::ObjectImage *images, unsigned count, const char *entry, types::LinkedText *text)
 {
     ElfLink link = {0};
     abi::code_start(code, target);
-    link_images(target, symbols, code, &link, images, count, input_offsets);
+    link_images(target, symbols, code, &link, images, count, text);
     if (!abi::strcmp(entry, "ccx.coverage.start")) {
         int stub = external_function(symbols, "__ccx_syscall6");
         int hook = external_function(symbols, "ccx.coverage.syscall6");
@@ -1521,7 +1524,7 @@ static void bare_virt_entry(const types::Target *target, types::Module *symbols,
 
 extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
                                  const types::ObjectImage *images, unsigned count, const types::ElfOptions *options,
-                                 types::size_t *size, types::uint64_t *text_base, types::size_t *input_offsets)
+                                 types::size_t *size, types::LinkedText *text)
 {
     ElfLink link = {0};
     ElfPlacement placement = {0};
@@ -1530,7 +1533,7 @@ extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Mod
     unsigned bss_start, bss_end, stack;
     int entry;
     link.text_align = target->text_align;
-    link_images(target, symbols, code, &link, images, count, input_offsets);
+    link_images(target, symbols, code, &link, images, count, text);
     bss_start = bare_symbol(symbols, "__bss_start", loc);
     bss_end = bare_symbol(symbols, "__bss_end", loc);
     stack = bare_symbol(symbols, "__stack_top", loc);
@@ -1552,6 +1555,7 @@ extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Mod
     addresses[LINK_TEXT] = placement.text;
     abi::memcpy(addresses + 1, placement.address, sizeof placement.address);
     resolve_external_elf(&link, symbols, code, addresses);
-    *text_base = placement.text;
+    if (text)
+        text->base = placement.text;
     return elf_image_at(target, symbols, code, 1, &placement, size);
 }
