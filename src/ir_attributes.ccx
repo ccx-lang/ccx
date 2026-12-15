@@ -7,6 +7,13 @@ import ccx.types as types;
 enum { META_MERGED_IN_STEP = 1, META_ORIGIN_CONFLICT = 2, META_SYNTHETIC = 4 };
 
 static void append_pass_id(types::MetaBuffer *buffer, unsigned id);
+static void extend_zeroed(types::MetaBuffer *buffer, unsigned count, types::size_t width);
+static void add_attribute_user(types::MetaBuffer *links, unsigned *heads, unsigned target, unsigned owner);
+static int experimental(const types::MetaPool *pool, unsigned id);
+static int walk_attribute_value(const types::MetaPool *pool, const types::MetaValue *value,
+                                const unsigned char *changed, types::MetaBuffer *links, unsigned *heads, unsigned owner);
+static int walk_attribute_record(const types::MetaPool *pool, unsigned id, const unsigned char *changed,
+                                 types::MetaBuffer *links, unsigned *heads, unsigned owner);
 
 static void reserve(types::MetaBuffer *buffer, unsigned extra, types::size_t width, source::Location loc)
 {
@@ -255,6 +262,48 @@ static unsigned normalize_construct(types::MetaPool *pool, unsigned fields, unsi
     return fields;
 }
 
+export types::MetaEntity entity(const types::MetaPool *pool, unsigned id)
+{
+    if (!pool || !id || id > pool->anchors.count)
+        return types::META_NO_ENTITY;
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    return anchors[id - 1].entity;
+}
+
+/* Source operations are the registered nodes with weak IR references.
+   A reference that is replaced can leave a stale edge in its old bucket.
+   The bucket is visited once, when that anchor retires, and the current
+   record determines which references actually need repair. */
+static void index_source_refs(types::MetaPool *pool, unsigned id, unsigned record_id)
+{
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, record_id, &count);
+    int pending = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const types::MetaValue *value = &fields[i].value;
+        if (value->tag != types::META_ANCHOR)
+            continue;
+        unsigned anchor = (unsigned)value->a;
+        if (entity(pool, anchor) == types::META_NO_ENTITY) {
+            pending = 1;
+        } else {
+            extend_zeroed(&pool->source_heads, anchor, sizeof(unsigned));
+            add_attribute_user(&pool->source_links, pool->source_heads.data, anchor, id);
+        }
+    }
+    if (pending)
+        append_pass_id(&pool->source_pending, id);
+}
+
+static void track_node_dependencies(types::MetaPool *pool, unsigned id, unsigned kind, unsigned fields)
+{
+    if (name_matches(pool, kind, "src.operation")) {
+        index_source_refs(pool, id, fields);
+    } else if (!pool->weak_experimental_refs && experimental(pool, kind)) {
+        pool->weak_experimental_refs = walk_attribute_record(pool, fields, nullptr, nullptr, nullptr, 0);
+    }
+}
+
 export unsigned node(types::MetaPool *pool, unsigned kind, unsigned fields, int distinct, unsigned parent,
                      source::Location loc)
 {
@@ -298,6 +347,7 @@ export unsigned node(types::MetaPool *pool, unsigned kind, unsigned fields, int 
     types::MetaNode *nodes = pool->nodes.data;
     unsigned id = ++pool->nodes.count;
     nodes[id - 1] = (types::MetaNode){kind, fields, parent, distinct, 0};
+    track_node_dependencies(pool, id, kind, fields);
     invalidate_index(pool);
     if (!distinct) {
         if (!pool->node_slots[slot])
@@ -317,7 +367,10 @@ export void replace_fields(types::MetaPool *pool, unsigned id, unsigned fields, 
         unsigned limit = name_matches(pool, node->kind, "src.operation") ? SOURCE_OPERATION_FIELDS : 2;
         fields = normalize_construct(pool, fields, &nodes[id - 1].parent, limit, 0, loc);
     }
-    nodes[id - 1].fields = fields;
+    if (nodes[id - 1].fields != fields) {
+        nodes[id - 1].fields = fields;
+        track_node_dependencies(pool, id, node->kind, fields);
+    }
     invalidate_index(pool);
 }
 
@@ -337,21 +390,13 @@ export unsigned anchor(types::MetaPool *pool, types::MetaEntity entity, source::
     return pool->anchors.count;
 }
 
-export types::MetaEntity entity(const types::MetaPool *pool, unsigned id)
-{
-    if (!pool || !id || id > pool->anchors.count)
-        return types::META_NO_ENTITY;
-    const types::MetaAnchor *anchors = pool->anchors.data;
-    return anchors[id - 1].entity;
-}
-
 export void retire_anchor(types::MetaPool *pool, unsigned id)
 {
     if (entity(pool, id) != types::META_NO_ENTITY) {
         types::MetaAnchor *anchors = pool->anchors.data;
         types::MetaAnchor *old = &anchors[id - 1];
         *old = (types::MetaAnchor){types::META_NO_ENTITY, 0, 0, old->clone_of, 0, old->forwarded};
-        pool->pending_retirement = 1;
+        append_pass_id(&pool->pass_retired_ids, id);
         invalidate_index(pool);
     }
 }
@@ -395,6 +440,10 @@ export void release(types::MetaPool *pool)
     abi::host_resize(pool->pass_used_ids.data, 0);
     abi::host_resize(pool->pass_merged_ids.data, 0);
     abi::host_resize(pool->pass_forwarded_ids.data, 0);
+    abi::host_resize(pool->pass_retired_ids.data, 0);
+    abi::host_resize(pool->source_heads.data, 0);
+    abi::host_resize(pool->source_links.data, 0);
+    abi::host_resize(pool->source_pending.data, 0);
     abi::host_resize(pool->node_slots, 0);
     release_index(pool->index);
     abi::host_resize(pool->index, 0);
@@ -985,8 +1034,6 @@ static void resolve_value(types::Module *m, types::MetaValue *value, source::Loc
     }
 }
 
-static void add_attribute_user(types::MetaBuffer *links, unsigned *heads, unsigned target, unsigned owner);
-
 static void find_shared_dependency(const types::MetaPool *pool, const types::MetaValue *value,
                                    types::MetaBuffer *links, unsigned *heads, unsigned owner);
 
@@ -1245,6 +1292,8 @@ export void set(types::MetaPool *pool, unsigned id, unsigned kind, types::MetaVa
         owner->origin = at;
         owner->flags &= ~META_ORIGIN_CONFLICT;
     }
+    if (!pool->weak_experimental_refs && experimental(pool, kind))
+        pool->weak_experimental_refs = walk_attribute_value(pool, &value, nullptr, nullptr, nullptr, 0);
     invalidate_index(pool);
 }
 
@@ -2194,7 +2243,7 @@ static void clear_pass_shapes(types::MetaPool *pool)
     pool->pass_bytes.count = pool->pass_ids.count = pool->pass_anchor_count = 0;
 }
 
-static void extend_pass_storage(types::MetaBuffer *buffer, unsigned count, types::size_t width)
+static void extend_zeroed(types::MetaBuffer *buffer, unsigned count, types::size_t width)
 {
     if (count > buffer->count) {
         unsigned extra = count - buffer->count;
@@ -2214,7 +2263,7 @@ static void save_shapes(types::Module *m, types::Function *scope)
     pool->pass_anchor_count = pool->anchors.count;
     if (!pool->local_anchors)
         return;
-    extend_pass_storage(&pool->pass_shapes, pool->pass_anchor_count, sizeof(types::MetaSlice));
+    extend_zeroed(&pool->pass_shapes, pool->pass_anchor_count, sizeof(types::MetaSlice));
     observe_local_shapes(m, scope, nullptr);
 }
 
@@ -2232,9 +2281,6 @@ static void add_attribute_user(types::MetaBuffer *links, unsigned *heads, unsign
     data[links->count++] = heads[target - 1];
     heads[target - 1] = link;
 }
-
-static int walk_attribute_value(const types::MetaPool *pool, const types::MetaValue *value,
-                                const unsigned char *changed, types::MetaBuffer *links, unsigned *heads, unsigned owner);
 
 static int walk_attribute_record(const types::MetaPool *pool, unsigned id, const unsigned char *changed,
                                  types::MetaBuffer *links, unsigned *heads, unsigned owner)
@@ -2257,7 +2303,8 @@ static int walk_attribute_value(const types::MetaPool *pool, const types::MetaVa
         if (links)
             add_attribute_user(links, heads, id, owner);
     } else if (value->tag == types::META_ANCHOR) {
-        return value->a > pool->anchors.count || entity(pool, id) == types::META_NO_ENTITY || changed[id - 1];
+        /* Without a rewrite mask, test whether a value can depend on an anchor. */
+        return !changed || value->a > pool->anchors.count || entity(pool, id) == types::META_NO_ENTITY || changed[id - 1];
     } else if (value->tag == types::META_RECORD) {
         return walk_attribute_record(pool, id, changed, links, heads, owner);
     } else if (value->tag == types::META_LIST) {
@@ -2297,8 +2344,10 @@ static unsigned forwarded_source_ref(const types::MetaPool *pool, unsigned id)
 
 /* A forwarded block has a successor. A deleted reference with no successor
    becomes absent. Live references still name the same entity. */
-static void clear_retired_source_references(types::MetaPool *pool, types::MetaNode *node)
+static void clear_retired_source_references(types::MetaPool *pool, unsigned id, int reindex)
 {
+    types::MetaNode *nodes = pool->nodes.data;
+    types::MetaNode *node = &nodes[id - 1];
     unsigned count;
     const types::MetaField *fields = view_record(pool, node->fields, &count);
     if (count != SOURCE_OPERATION_FIELDS)
@@ -2316,6 +2365,34 @@ static void clear_retired_source_references(types::MetaPool *pool, types::MetaNo
     }
     if (changed)
         node->fields = record(pool, updated, count, (source::Location){0});
+    if (changed || reindex)
+        index_source_refs(pool, id, node->fields);
+}
+
+static void repair_source_references(types::MetaPool *pool)
+{
+    /* A distinct node can be given back an older record after its target's
+       bucket was consumed. Repair it on retirement, as with live buckets. */
+    const unsigned *pending = pool->source_pending.data;
+    for (unsigned i = 0; i < pool->source_pending.count; ++i)
+        clear_retired_source_references(pool, pending[i], 1);
+    pool->source_pending.count = 0;
+
+    const unsigned *retired = pool->pass_retired_ids.data;
+    for (unsigned i = 0; i < pool->pass_retired_ids.count; ++i) {
+        unsigned id = retired[i];
+        if (id > pool->source_heads.count)
+            continue;
+        unsigned *heads = pool->source_heads.data;
+        unsigned edge = heads[id - 1];
+        heads[id - 1] = 0;
+        while (edge) {
+            const unsigned *links = pool->source_links.data;
+            unsigned node = links[edge - 1];
+            edge = links[edge];
+            clear_retired_source_references(pool, node, 0);
+        }
+    }
 }
 
 static void discard_stale_nodes(types::MetaPool *pool, const unsigned char *changed)
@@ -2332,8 +2409,6 @@ static void discard_stale_nodes(types::MetaPool *pool, const unsigned char *chan
     for (unsigned i = 0; i < pool->nodes.count; ++i) {
         if (nodes[i].discarded)
             continue;
-        if (pool->pending_retirement && name_matches(pool, nodes[i].kind, "src.operation"))
-            clear_retired_source_references(pool, &nodes[i]);
         unsigned parent = nodes[i].parent;
         int stale = walk_attribute_record(pool, nodes[i].fields, changed, &links, heads, i + 1);
         if (parent && parent <= pool->nodes.count) {
@@ -2354,26 +2429,45 @@ static void discard_stale_nodes(types::MetaPool *pool, const unsigned char *chan
     abi::host_resize(heads, 0);
 }
 
-static void discard_stale_attachments(types::MetaPool *pool, const unsigned char *changed)
+static void discard_stale_attachments(types::MetaPool *pool, const unsigned char *changed, unsigned id)
 {
-    if (!pool->attachments.count)
-        return;
     types::MetaAnchor *anchors = pool->anchors.data;
     types::MetaAttachment *rows = pool->attachments.data;
-    for (unsigned i = 0; i < pool->anchors.count; ++i) {
-        types::MetaAnchor *owner = &anchors[i];
-        unsigned *link = &owner->first;
-        while (*link) {
-            types::MetaAttachment *row = &rows[*link - 1];
-            const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
-            if ((changed[i] && !(owner->flags & META_MERGED_IN_STEP) && !persistent_attachment(kind)) ||
-                !valid_value(pool, &row->value, 0) ||
-                (!kind && walk_attribute_value(pool, &row->value, changed, nullptr, nullptr, 0))) {
-                remove_attachment(owner, link, row);
-            } else {
-                link = &row->next;
-            }
+    types::MetaAnchor *owner = &anchors[id - 1];
+    unsigned *link = &owner->first;
+    while (*link) {
+        types::MetaAttachment *row = &rows[*link - 1];
+        const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
+        if ((changed[id - 1] && !(owner->flags & META_MERGED_IN_STEP) && !persistent_attachment(kind)) ||
+            !valid_value(pool, &row->value, 0) ||
+            (!kind && walk_attribute_value(pool, &row->value, changed, nullptr, nullptr, 0))) {
+            remove_attachment(owner, link, row);
+        } else {
+            link = &row->next;
         }
+    }
+}
+
+static void invalidate_rewrite(types::MetaPool *pool, const unsigned char *changed)
+{
+    int invalidated = pool->pass_retired_ids.count != 0;
+    if (invalidated)
+        repair_source_references(pool);
+    const unsigned *shapes = pool->pass_ids.data;
+    if (pool->weak_experimental_refs) {
+        /* Experimental nodes can carry arbitrary transitive dependencies.
+           Their invalidation can reach beyond the function being rewritten. */
+        for (unsigned i = 0; !invalidated && i < pool->pass_ids.count; ++i)
+            invalidated = changed[shapes[i] - 1];
+        if (invalidated) {
+            discard_stale_nodes(pool, changed);
+            for (unsigned i = 0; i < pool->anchors.count; ++i)
+                discard_stale_attachments(pool, changed, i + 1);
+        }
+    } else {
+        for (unsigned i = 0; i < pool->pass_ids.count; ++i)
+            if (changed[shapes[i] - 1])
+                discard_stale_attachments(pool, changed, shapes[i]);
     }
 }
 
@@ -2400,7 +2494,7 @@ static void clear_forwarded_blocks(types::MetaPool *pool)
 static void finish_local_rewrite(types::Module *m, types::Function *scope)
 {
     types::MetaPool *pool = m->attributes;
-    extend_pass_storage(&pool->pass_uses, pool->anchors.count, 1);
+    extend_zeroed(&pool->pass_uses, pool->anchors.count, 1);
     unsigned char *uses = pool->pass_uses.data;
     observe_locals(m, scope, uses);
     const unsigned *shapes = pool->pass_ids.data;
@@ -2411,7 +2505,7 @@ static void finish_local_rewrite(types::Module *m, types::Function *scope)
     for (unsigned i = scope ? pool->pass_anchor_count : 0; i < pool->anchors.count; ++i)
         if (entity(pool, i + 1) >= types::META_BLOCK && uses[i] != 1)
             retire_anchor(pool, i + 1);
-    if (pool->pending_retirement)
+    if (pool->pass_retired_ids.count)
         observe_locals(m, scope, nullptr);
     const unsigned *used = pool->pass_used_ids.data;
     for (unsigned i = 0; i < pool->pass_used_ids.count; ++i)
@@ -2419,16 +2513,10 @@ static void finish_local_rewrite(types::Module *m, types::Function *scope)
     pool->pass_used_ids.count = 0;
     if (pool->pass_ids.count)
         observe_local_shapes(m, scope, uses);
-    int invalidated = pool->pending_retirement;
-    for (unsigned i = 0; !invalidated && i < pool->pass_ids.count; ++i)
-        invalidated = uses[shapes[i] - 1];
-    if (invalidated) {
-        discard_stale_nodes(pool, uses);
-        discard_stale_attachments(pool, uses);
-    }
+    invalidate_rewrite(pool, uses);
     clear_merge_flags(pool);
     clear_forwarded_blocks(pool);
-    pool->pending_retirement = 0;
+    pool->pass_retired_ids.count = 0;
     for (unsigned i = 0; i < pool->pass_ids.count; ++i)
         uses[shapes[i] - 1] = 0;
     clear_pass_shapes(pool);
@@ -2445,7 +2533,7 @@ extern "C" void ir_meta_end_step(types::Module *m, types::Function *scope)
     if (!pool)
         return;
     invalidate_index(pool);
-    if (pool->local_anchors || pool->pending_retirement)
+    if (pool->local_anchors || pool->pass_retired_ids.count)
         finish_local_rewrite(m, scope);
     else
         clear_merge_flags(pool);
@@ -2488,7 +2576,7 @@ extern "C" void ir_check_attribute_nodes(types::Module *m, const char *pass)
         return;
     if (pass)
         invalidate_index(pool);
-    if (pass && (pool->local_anchors || pool->pending_retirement))
+    if (pass && (pool->local_anchors || pool->pass_retired_ids.count))
         finish_local_rewrite(m, nullptr);
     validate_attachments(pool, pass);
     types::MetaTextBinding *symbols = bound_symbols(m, pass);
