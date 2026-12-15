@@ -2470,6 +2470,17 @@ static unsigned machine_loop_preheader(const types::Function *f, const CompareBr
     return f->blocks;
 }
 
+static unsigned machine_aligned_head(const Emitter *emitter, const types::Module *m,
+                                     unsigned preheader, const unsigned *spans)
+{
+    const types::Function *f = emitter->function;
+    if (!emitter->target->optimization.loop_pad || preheader >= f->blocks ||
+        !abi::ir_meta_align_loop(m->attributes, f->block[preheader + 1].anchor))
+        return 0;
+    /* A header at text offset zero is also eligible. */
+    return machine_instruction(emitter->machine, spans[1])->offset + 1;
+}
+
 static void move_machine_span(MachineFunction *machine, unsigned first, unsigned end,
                               unsigned old_start, unsigned new_start)
 {
@@ -2977,7 +2988,7 @@ impl Emitter {
         self->code->fix_count = next_fix;
     }
 
-    void generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts)
+    unsigned generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts)
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
@@ -3217,6 +3228,7 @@ impl Emitter {
         abi::host_resize(self->objects, 0);
         abi::host_resize(branches, 0);
         abi::host_resize(fusions, 0);
+        return machine_aligned_head(self, m, preheader, layout_spans);
     }
 }
 
@@ -3522,19 +3534,102 @@ extern "C" types::size_t code_data(types::Code *code, types::Storage storage, so
     return offset;
 }
 
-extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const types::Target *target,
-                                      int executable, int relocatable, types::MetaMap *map)
+enum { LOOP_TEXT_ALIGNMENT = 16, LOOP_PAD_WIDTH = 4 };
+
+static unsigned optional_rule_bytes(const types::Target *target, const char *name)
+{
+    const types::Rule *rule = abi::target_rule(target, name);
+    return rule ? abi::target_bytes(target, rule) : 0;
+}
+
+static unsigned loop_alignment_reserve(const types::Target *target)
+{
+    if (target->format == types::OBJECT_MACHO)
+        return target->import_count * optional_rule_bytes(target, "import.stub");
+    unsigned jump = optional_rule_bytes(target, "jump");
+    unsigned long_jump = optional_rule_bytes(target, "jump.long");
+    return optional_rule_bytes(target, "entry.argc") + optional_rule_bytes(target, "entry.argv") +
+           (jump > long_jump ? jump : long_jump) +
+           2 * (optional_rule_bytes(target, "syscall.number") + optional_rule_bytes(target, "syscall.enter") +
+                optional_rule_bytes(target, "return"));
+}
+
+static int loop_alignment_fits(const types::Target *target, types::size_t size, unsigned shift)
+{
+    if (size + shift + loop_alignment_reserve(target) > types::MAX_NATIVE_CODE ||
+        !branch_growth_preserves_relocations(target, LOOP_PAD_WIDTH))
+        return 0;
+    if (target->format == types::OBJECT_MACHO)
+        return 1;
+    /* The Linux argv trampoline may jump back across the whole text. */
+    const types::Rule *jump = abi::target_rule(target, "jump");
+    const types::int64_t args[types::MAX_OPERANDS] = {-types::MAX_NATIVE_CODE};
+    return jump && abi::target_fits(target, jump, args);
+}
+
+static void align_machine_loops(types::Code *code, const types::Module *m, const types::Target *target,
+                                types::MetaMap *map, unsigned *heads)
+{
+    unsigned shift = 0;
+    for (unsigned i = 0; i < m->count; ++i) {
+        if (heads[i])
+            shift += (0U - (heads[i] - 1 + shift)) & (LOOP_TEXT_ALIGNMENT - 1);
+        heads[i] = shift;
+    }
+    if (!loop_alignment_fits(target, code->size, shift))
+        return;
+    /* A negative addend can underflow depending on the final symbol address.
+       Keep the original layout so a hint cannot change that diagnostic. */
+    for (unsigned i = 0; i < m->relocation_count; ++i)
+        if (m->relocations[i].addend < 0)
+            return;
+
+    unsigned char nop[LOOP_PAD_WIDTH];
+    const types::int64_t args[types::MAX_OPERANDS] = {0};
+    abi::target_encode(target, &target->rules.entries[target->optimization.loop_pad - 1], args,
+                       (source::Location){0}, nop);
+    types::MetaMapRange *rows = map ? map->ranges.data : nullptr;
+    unsigned fix = code->fix_count, range = map ? map->ranges.count : 0;
+    /* Move whole functions from the end so their local branches keep their
+       displacements. Fixups and map ranges are grouped in emission order. */
+    for (unsigned i = m->count; i && heads[i - 1]; --i) {
+        types::Function *f = m->functions[i - 1];
+        if (f->declared)
+            continue;
+        unsigned delta = heads[i - 1], previous = i > 1 ? heads[i - 2] : 0;
+        unsigned start = (unsigned)f->offset;
+        for (unsigned end = start + (unsigned)f->size; end > start; --end)
+            code->bytes[end - 1 + delta] = code->bytes[end - 1];
+        for (unsigned at = start + previous; at < start + delta; at += LOOP_PAD_WIDTH)
+            abi::memcpy(code->bytes + at, nop, LOOP_PAD_WIDTH);
+        while (fix && code->fixups[fix - 1].offset >= start)
+            code->fixups[--fix].offset += delta;
+        while (range && rows[range - 1].first >= start) {
+            --range;
+            rows[range].first += delta;
+            rows[range].end += delta;
+        }
+        f->offset += delta;
+    }
+    code->size += shift;
+    code->text_alignment = LOOP_TEXT_ALIGNMENT;
+}
+
+static void compile_native(types::Code *code, types::Module *m, const types::Target *target,
+                           int executable, int relocatable, int linked_macho, types::MetaMap *map)
 {
     Emitter e = {0};
     MachineFunction machine = {0};
     MachineBranch branches[types::MAX_BLOCKS];
     CallLayouts layouts = {0};
+    unsigned *loop_heads = nullptr;
     unsigned i;
     int main_id = -1;
     e.code = code;
     e.target = target;
     e.machine = &machine;
     e.wide_immediates = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
+    int align_loops = linked_macho || (executable && !abi::strcmp(target->os, "linux"));
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
@@ -3549,12 +3644,23 @@ extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const
             continue;
         e.reserve = e.frame = e.save_link = 0;
         machine_reset(&machine);
-        e.generate(m, branches, &layouts);
+        unsigned loop_head = e.generate(m, branches, &layouts);
         machine_select_fusions(&machine, target);
         machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);
         if (map)
             machine_map(&machine, target, map);
+        if (align_loops && loop_head) {
+            if (!loop_heads) {
+                loop_heads = abi::host_resize(nullptr, m->count * sizeof *loop_heads);
+                abi::memset(loop_heads, 0, m->count * sizeof *loop_heads);
+            }
+            loop_heads[i] = loop_head;
+        }
+    }
+    if (loop_heads) {
+        align_machine_loops(code, m, target, map, loop_heads);
+        abi::host_resize(loop_heads, 0);
     }
     machine_release(&machine);
     abi::host_resize(layouts.direct, 0);
@@ -3581,6 +3687,18 @@ extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const
         const types::size_t storage[types::STORAGE_COUNT] = {0};
         abi::code_resolve(code, target, m, 0, 0, storage);
     }
+}
+
+extern "C" void compile_macho_executable(types::Code *code, types::Module *m, const types::Target *target,
+                                          types::MetaMap *map)
+{
+    compile_native(code, m, target, 0, 1, 1, map);
+}
+
+extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const types::Target *target,
+                                      int executable, int relocatable, types::MetaMap *map)
+{
+    compile_native(code, m, target, executable, relocatable, 0, map);
 }
 
 extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)

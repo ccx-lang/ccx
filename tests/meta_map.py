@@ -47,15 +47,19 @@ def mach_commands(image):
         cursor += width
 
 
-def mach_text(image):
+def mach_text_section(image):
     for kind, cursor in mach_commands(image):
         if kind == 0x19:
             count, = struct.unpack_from("<I", image, cursor + 64)
             for i in range(count):
                 section = cursor + 72 + 80 * i
                 if image[section:section + 16].rstrip(b"\0") == b"__text":
-                    return struct.unpack_from("<QQI", image, section + 32)
+                    return section
     raise AssertionError("missing Mach-O text section")
+
+
+def mach_text(image):
+    return struct.unpack_from("<QQI", image, mach_text_section(image) + 32)
 
 
 def pe_sections(image):
@@ -559,6 +563,169 @@ yes:
         assert (plain.read_bytes() == hinted.read_bytes()) == (copies == 320), (hot, copies)
 
 
+def loop_hint_source(target):
+    source = f"""ir 1
+target {target}
+global @counter data 8, 8 = {{0}};
+!1 = distinct src.construct {{kind: "loop", loc: "loop.ccx":10:1, key: {{ordinal: 1, symbol: "walk"}}}}
+!2 = distinct src.construct {{kind: "loop", loc: "loop.ccx":20:1, key: {{ordinal: 1, symbol: "calling"}}}}
+"""
+    for function, origin, body in (
+        ("walk", 1, "  store volatile i64 %out, %left, align 8\n"),
+        ("calling", 2, "  call void @observe(%out, %left)\n"),
+    ):
+        source += f"""func @{function}(%out: ptr, %n: i64) -> i64 {{
+entry:
+  br head(%n)
+head(%left: i64):
+  %again = cmp ne i64 %left, 0 !origin(!{origin})
+  cbr i32 %again, body, exit !origin(!{origin})
+body:
+{body}  %remaining = sub.wrap.i64 %left, 1
+  br head(%remaining)
+exit:
+  %last = load volatile i64 %out, align 8
+  ret %last
+}}
+"""
+    return source + """func @observe(%out: ptr, %n: i64) -> void {
+entry:
+  %next = add.wrap.i64 %n, 5
+  store volatile i64 %out, %next, align 8
+  ret
+}
+
+func @main(%argc: i32, %argv: ptr) -> i32 {
+entry:
+  %out = addr @counter
+  %n = sext i64 %argc
+  %a = call i64 @walk(%out, %n)
+  %b = call i64 @calling(%out, %n)
+  %total = add.wrap.i64 %a, %b
+  %ok = cmp eq i64 %total, 7
+  cbr i32 %ok, yes, no
+yes:
+  ret 0
+no:
+  ret 1
+}
+"""
+
+
+def check_loop_alignment(compiler, root):
+    source, exe, sidecar, plain, printed = (root / name for name in (
+        "alignment.ir", "alignment", "alignment.map", "alignment-plain", "alignment-printed.ir"))
+    nop = bytes.fromhex("1f2003d5")
+    for target in ("aarch64-linux-lp64", "aarch64-macos-lp64", "x86-64-linux-lp64"):
+        original = loop_hint_source(target)
+        hinted = original.replace("head(%left: i64):", "head(%left: i64) !hint.align(true):")
+        command = [compiler, "--input=ir", source]
+        reference = {}
+        for contents in (original, hinted):
+            source.write_text(contents)
+            for mode in ("-O0", "-O1"):
+                for fmt in ("obj", "exe"):
+                    subprocess.run([*command, mode, f"--emit={fmt}", f"--meta-map={sidecar}", "-o", exe],
+                                   check=True)
+                    image = exe.read_bytes()
+                    space = "text" if fmt == "obj" else "vma"
+                    rows = read_map(sidecar.read_text(), image, target, space, "loop.ccx", module=source)
+                    if contents == original:
+                        reference[mode, fmt] = (image, rows)
+                        continue
+                    before, old_rows = reference[mode, fmt]
+                    if mode == "-O0" or fmt == "obj" or not target.startswith("aarch64-"):
+                        assert (image, rows) == (before, old_rows), (target, mode, fmt)
+                        continue
+                    base, text = text_section(image, "vma")
+                    _, old_text = text_section(before, "vma")
+                    original_heads = [min(row[0] for row in old_rows if row[5] == line) for line in (10, 20)]
+                    heads = [min(row[0] for row in rows if row[5] == line) for line in (10, 20)]
+                    assert any(head % 16 for head in original_heads), (target, original_heads)
+                    assert all(head % 16 == 0 for head in heads), (target, heads)
+                    assert len(text) > len(old_text) and text.count(nop) > old_text.count(nop)
+                    if "-linux-" in target:
+                        assert elf_sections(image)[b".text"][8] == 16
+                    else:
+                        power, = struct.unpack_from("<I", image, mach_text_section(image) + 52)
+                        assert power == 4
+                    assert [row[2:] for row in rows] == [row[2:] for row in old_rows]
+                    for row, old in zip(rows, old_rows):
+                        assert row[1] - row[0] == old[1] - old[0]
+                        span = text[row[0] - base:row[1] - base]
+                        assert span == old_text[old[0] - base:old[1] - base]
+                        assert nop not in span
+                    subprocess.run([*command, "-O1", "--emit=exe", "-o", plain], check=True)
+                    assert plain.read_bytes() == image
+                    if platform.machine() in ("arm64", "aarch64") and (
+                        (sys.platform == "darwin" and "-macos-" in target) or
+                        (sys.platform == "linux" and "-linux-" in target)
+                    ):
+                        subprocess.run([exe], check=True)
+                    for level in ("code", "origin", "all", "none"):
+                        subprocess.run([*command, "-O1", "--emit=ir", f"--ir-meta={level}", "-o", printed], check=True)
+                        assert ("!hint.align(true)" in printed.read_text()) == (level != "none")
+                        subprocess.run([compiler, "--input=ir", "-O1", "--emit=exe", printed, "-o", plain], check=True)
+                        assert plain.read_bytes() == (before if level == "none" else image), (target, level)
+
+
+def check_loop_alignment_capacity(compiler, root):
+    source, exe = root / "alignment-capacity.ir", root / "alignment-capacity"
+    call = "  icall void %callback(byval(4096, 8) %data)\n"
+    store = "  store volatile i64 %p, %value, align 8\n"
+    limit = 8 * 1024 * 1024
+    for target in ("aarch64-linux-lp64", "aarch64-macos-lp64"):
+        program = loop_hint_source(target)
+
+        def emit(calls, stores, *, hint=False):
+            ir = program
+            if hint:
+                ir = ir.replace("head(%left: i64):", "head(%left: i64) !hint.align(true):")
+            for i in range(6):
+                ir += (f"func @fill{i}(%callback: ptr, %data: ptr) -> void {{\nentry:\n"
+                       + call * (calls // 6 + (i < calls % 6)) + "  ret\n}\n")
+            ir += "func @tail(%p: ptr, %value: i64) -> void {\nentry:\n" + store * stores + "  ret\n}\n"
+            source.write_text(ir)
+            subprocess.run([compiler, "--input=ir", "-O1", "--emit=exe", source, "-o", exe], check=True)
+            image = exe.read_bytes()
+            return image, len(text_section(image, "vma")[1])
+
+        first_batch = 1800
+        _, base_size = emit(first_batch, 1)
+        _, next_size = emit(first_batch + 6, 1)
+        call_width = (next_size - base_size) // 6
+        calls = first_batch + (limit - base_size) // call_width
+        remaining = limit - base_size - (calls - first_batch) * call_width
+        assert remaining % 4 == 0
+        plain, size = emit(calls, 1 + remaining // 4)
+        assert size == limit, (target, size)
+        hinted, _ = emit(calls, 1 + remaining // 4, hint=True)
+        assert hinted == plain, target
+
+
+def check_loop_alignment_addend(compiler, root):
+    source, exe = root / "alignment-addend.ir", root / "alignment-addend"
+    original = loop_hint_source("aarch64-linux-lp64")
+    cmd = [compiler, "--input=ir", "-O1", "--emit=exe", source, "-o", exe]
+    source.write_text(original)
+    subprocess.run(cmd, check=True)
+    _, _, _, _, text_start, text_size, *_ = elf_sections(exe.read_bytes())[b".text"]
+    # Place the end of read-only bytes at 60 KiB. Even a single NOP moves
+    # writable data to the next file page while eliminating a 64 KiB VMA gap.
+    padding = 60 * 1024 - text_start - text_size
+    original = original.replace("!1 =", f"""global @pad rodata {padding}, 1;
+global @pointer data 8, 8;
+reloc @pointer, 0, @counter, -150000;
+!1 =""", 1)
+    source.write_text(original)
+    subprocess.run(cmd, check=True)
+    plain = exe.read_bytes()
+    assert elf_sections(plain)[b".data"][3] == 0x2f000
+    source.write_text(original.replace("head(%left: i64):", "head(%left: i64) !hint.align(true):"))
+    subprocess.run(cmd, check=True)
+    assert exe.read_bytes() == plain
+
+
 def check_invalid(compiler, root, source):
     binary, sidecar = root / "invalid.o", root / "invalid.map"
     args = [source, "-o", binary]
@@ -662,6 +829,9 @@ int main(int argc, char **argv)
         check_unmappable_origins(compiler, root)
         check_terminal_hints(compiler, root)
         check_hinted_short_branch_limits(compiler, root)
+        check_loop_alignment(compiler, root)
+        check_loop_alignment_capacity(compiler, root)
+        check_loop_alignment_addend(compiler, root)
         check_vector(compiler, root)
         check_invalid(compiler, root, source)
         check_inherited_rules(compiler, root, source)

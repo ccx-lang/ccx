@@ -306,7 +306,10 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         types::size_t size, offset = 0;
         types::LinkedText text = {0, &offset, nullptr};
         abi::pe_check_main(&target, &module);
-        abi::compile_with_meta_map(&code, &module, &target, 0, 1, meta_map ? &map : nullptr);
+        if (target.format == types::OBJECT_MACHO)
+            abi::compile_macho_executable(&code, &module, &target, meta_map ? &map : nullptr);
+        else
+            abi::compile_with_meta_map(&code, &module, &target, 0, 1, meta_map ? &map : nullptr);
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
         abi::code_reset(&code);
         /* Keep the source pool for the sidecar while the linker reuses the module for symbols. */
