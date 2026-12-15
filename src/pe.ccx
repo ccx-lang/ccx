@@ -820,9 +820,12 @@ extern "C" unsigned char *pe_image(const char *path, const types::Target *target
         collect_imports(&link, &inputs[i]);
     plan_imports(&link);
     plan_image(&link);
-    /* The map is for one compiler-produced COFF object. Its first part is .text. */
-    if (text)
-        *text = (types::LinkedText){image_base + link.sections[PE_TEXT].rva, inputs[0].parts[0].merged};
+    /* A compiler-produced COFF object's first part is .text. */
+    if (text) {
+        text->base = image_base + link.sections[PE_TEXT].rva;
+        for (i = 0; i < count; ++i)
+            text->input_offsets[i] = inputs[i].parts[0].merged;
+    }
     link.base_relocs = abi::host_resize(nullptr, link.relocation_count * 4);
     write_entry(&link, main);
     write_imports(&link);

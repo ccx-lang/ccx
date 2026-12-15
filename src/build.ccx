@@ -1441,7 +1441,7 @@ static void coverage_link(const char *output, const char *map_path, const types:
     if (target->format == types::OBJECT_MACHO) {
         abi::macho_link(output, target, code, objects, count + 1, 1);
     } else {
-        abi::elf_link_images(target, module, code, objects, count + 1, "ccx.coverage.start");
+        abi::elf_link_images(target, module, code, objects, count + 1, "ccx.coverage.start", nullptr);
         abi::elf_write(output, target, module, code, 1);
     }
     abi::host_write(map_path, map.data, map.size, 0);
@@ -1505,6 +1505,7 @@ static void open_cache(types::ModuleCache *cache, const types::BuildOptions *opt
     abi::digest_finish(&digest, cache->target);
     abi::host_cache_directory(options->cache_directory);
     cache->directory = options->cache_directory;
+    cache->meta_map = options->meta_map;
     cache->format = target->format;
 }
 
@@ -1529,6 +1530,10 @@ static void module_key(const types::ModuleCache *cache, types::SourceModule *mod
     digest_string(&digest, "ccx-module-5");
     abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
     abi::digest_update(&digest, cache->target, sizeof cache->target);
+    if (cache->meta_map) {
+        digest_string(&digest, "ccx-compiled-map-2");
+        digest_string(&digest, module->path);
+    }
     digest_string(&digest, module->name);
     digest_number(&digest, module == entry);
     digest_string(&digest, module->text);
@@ -1559,7 +1564,7 @@ static char *cache_path(const types::ModuleCache *cache, const unsigned char key
     return path;
 }
 
-enum { CACHE_TRAILER = 16 + 3 * types::DIGEST_SIZE };
+enum { CACHE_TRAILER = 16 + 3 * types::DIGEST_SIZE, MAX_MAPPED_CACHE_ENTRY = 128 * 1024 * 1024 };
 
 static types::uint64_t cache_length(const unsigned char *bytes)
 {
@@ -1634,6 +1639,47 @@ static int matching_cache_format(types::ObjectFormat format, const unsigned char
     return size >= 64 && !abi::memcmp(bytes, "\177ELF", 4);
 }
 
+static int restore_cached_metadata(const types::ModuleCache *cache, types::SourceModule *unit,
+                                   const unsigned char *data, types::size_t size)
+{
+    const unsigned char *map = nullptr;
+    types::size_t map_size = 0;
+    if (cache->meta_map) {
+        if (size < 8)
+            return 0;
+        map_size = cache_length(data);
+        if (map_size > size - 8)
+            return 0;
+        map = data + 8;
+        data = map + map_size;
+        size -= 8 + map_size;
+        /* A cached block contributes rows only. Object headers come from this link. */
+        const unsigned char *row = map;
+        while (row < data) {
+            if (*row < '0' || *row > '9')
+                return 0;
+            const unsigned char *newline = abi::memchr(row, '\n', (types::size_t)(data - row));
+            if (!newline)
+                return 0;
+            row = newline + 1;
+        }
+    }
+    if (!restore_usage(&unit->usage, data, size))
+        return 0;
+    unit->cached_map = map;
+    unit->cached_map_size = map_size;
+    return 1;
+}
+
+static void check_mapped_cache_path(const types::ModuleCache *cache, const char *path)
+{
+    if (cache->meta_map) {
+        abi::check_meta_map_input(cache->meta_map, path);
+        abi::check_meta_map_input(cache->output, path);
+        abi::check_meta_map_input(cache->statistics, path);
+    }
+}
+
 extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceModule *unit,
                                 const types::SourceModule *entry)
 {
@@ -1643,7 +1689,10 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
     char *path;
     module_key(cache, unit, entry);
     path = cache_path(cache, unit->cache_key);
-    if (cache->format == types::OBJECT_WASM)
+    check_mapped_cache_path(cache, path);
+    if (cache->meta_map)
+        bytes = abi::host_read_bounded(path, &size, MAX_MAPPED_CACHE_ENTRY, 1);
+    else if (cache->format == types::OBJECT_WASM)
         bytes = abi::host_read_bounded(path, &size, types::MAX_WASM_OBJECT_SIZE, 1);
     else
         bytes = abi::host_read_cache(path, &size);
@@ -1657,7 +1706,7 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
             !abi::memcmp(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE)) {
             digest_bytes(checksum, bytes, size - types::DIGEST_SIZE);
             if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum) &&
-                restore_usage(&unit->usage, bytes + object + interface, payload - object - interface)) {
+                restore_cached_metadata(cache, unit, bytes + object + interface, payload - object - interface)) {
                 unit->artifact = bytes;
                 unit->object_size = object;
                 unit->interface_data = bytes + object;
@@ -1672,26 +1721,37 @@ extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceM
 }
 
 static void store_cached_module(const types::ModuleCache *cache, const types::SourceModule *unit,
-                                const types::ObjectImage *object)
+                                const types::ObjectImage *object, const types::MetaMapBlock *map)
 {
     types::size_t object_size = object ? object->size : 0;
     const types::SourceUsage *usage = &unit->usage;
     types::size_t definition_size = usage->definition_count * sizeof *usage->definitions;
     types::size_t reference_size = usage->reference_count * sizeof *usage->references;
+    types::size_t map_size = map ? map->size : 0;
     types::size_t payload = object_size + unit->interface_size + 16 + definition_size + reference_size;
+    if (cache->meta_map)
+        payload += 8 + map_size;
     types::size_t length = payload + CACHE_TRAILER;
     unsigned char *bytes, *trailer, *graph;
     char *path;
-    /* Do not publish a Wasm cache entry the reader cannot use. */
-    if (cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE)
+    /* Skip entries larger than their reader's limit. */
+    if ((cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE) ||
+        (cache->meta_map && length > MAX_MAPPED_CACHE_ENTRY))
         return;
     bytes = abi::host_resize(nullptr, length);
     trailer = bytes + payload;
     path = cache_path(cache, unit->cache_key);
+    check_mapped_cache_path(cache, path);
     if (object)
         abi::memcpy(bytes, object->bytes, object_size);
     abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
     graph = bytes + object_size + unit->interface_size;
+    if (cache->meta_map) {
+        abi::put_le(graph, map_size, 8);
+        if (map_size)
+            abi::memcpy(graph + 8, map->bytes, map_size);
+        graph += 8 + map_size;
+    }
     abi::put_le(graph, usage->definition_count, 8);
     abi::put_le(graph + 8, usage->reference_count, 8);
     if (definition_size)
@@ -1704,6 +1764,7 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
     abi::memcpy(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE);
     digest_bytes(bytes + length - types::DIGEST_SIZE, bytes, length - types::DIGEST_SIZE);
     abi::host_publish_cache(path, bytes, length);
+    check_mapped_cache_path(cache, path);
     abi::host_resize(path, 0);
     abi::host_resize(bytes, 0);
 }
@@ -1711,7 +1772,8 @@ static void store_cached_module(const types::ModuleCache *cache, const types::So
 impl ModuleBuild {
     unsigned emit_objects(const types::Module *ir,
                           const types::ModuleOwnership *owners, types::Code *code,
-                                        types::ObjectImage *objects, const types::ModuleCache *cache, BuildStats *stats) const
+                          types::ObjectImage *objects, const types::ModuleCache *cache, BuildStats *stats,
+                          types::MetaMap *source_map, types::MetaMapBlock *maps) const
     {
         types::Module *view = abi::host_resize(nullptr, sizeof *view);
         types::IRSymbolIndex index = {0};
@@ -1726,12 +1788,15 @@ impl ModuleBuild {
             ? abi::host_resize(nullptr, ir->relocation_count * sizeof *view->relocations) : nullptr;
         for (unit = 0; unit < self->count; ++unit) {
             types::ObjectImage *object = &objects[count];
+            types::MetaMapBlock *block = maps ? &maps[count] : nullptr;
             types::SourceModule *module = self->order[unit];
             if (module->artifact) {
                 if (module->object_size) {
                     object->path = module->path;
                     object->bytes = module->artifact;
                     object->size = module->object_size;
+                    if (block)
+                        *block = (types::MetaMapBlock){module->cached_map, module->cached_map_size, 0};
                     ++count;
                     ++stats->reused;
                     stats->record_module(module->name, "reused");
@@ -1747,7 +1812,13 @@ impl ModuleBuild {
                     if (self->target->format == types::OBJECT_WASM) {
                         object->bytes = abi::wasm_object_image(view, &object->size);
                     } else {
-                        abi::compile(code, view, self->target, 0, 1);
+                        if (block) {
+                            source_map->ranges.count = 0;
+                            abi::compile_with_meta_map(code, view, self->target, 0, 1, source_map);
+                            *block = abi::ir_meta_map_block(ir->attributes, source_map);
+                        } else {
+                            abi::compile(code, view, self->target, 0, 1);
+                        }
                         name_object_locals(view);
                         object->bytes = abi::object_image(self->target, view, code, 0, &object->size);
                         abi::code_reset(code);
@@ -1760,7 +1831,7 @@ impl ModuleBuild {
                     stats->record_module(module->name, "declarations");
                 }
                 if (module->interface_data)
-                    store_cached_module(cache, module, object);
+                    store_cached_module(cache, module, object, object ? block : nullptr);
                 abi::host_resize(module->interface_data, 0);
             }
         }
@@ -1988,12 +2059,13 @@ static int check_source_usage(const Manifest *manifest, const types::SourceModul
 static unsigned compile_modules(const Manifest *m, const types::Target *t, types::Module *ir, types::Code *code,
                                 types::ObjectImage *objects, types::BuildFormat format, const char *output,
                                 const types::ModuleCache *cache, BuildStats *stats, types::Coverage *coverage,
-                                types::Optimization optimization, types::TestSuite *tests)
+                                types::Optimization optimization, types::TestSuite *tests, types::MetaMapBlock *maps)
 {
     types::SourceModule *entry = nullptr;
     types::SourceModule *roots[types::MAX_INPUTS];
     ModuleBuild build = {0};
     types::ModuleOwnership owners = {0};
+    types::MetaMap source_map = {0};
     unsigned i, root_count = 0, object_count = 0;
     types::uint64_t begin = stats->enabled ? abi::host_monotonic_ns() : 0;
     build.manifest = m;
@@ -2053,7 +2125,7 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         owners.modules = build.order;
         owners.module_count = build.count;
     }
-    ir->track_source_origins = tests && tests->mutate;
+    ir->track_source_origins = maps || (tests && tests->mutate);
     abi::c_parse_modules(ir, t, build.order, build.count, entry,
                          format == types::BUILD_EXECUTABLE || tests || optimization == types::OPT_BASIC ? &owners : nullptr,
                          cache,
@@ -2073,6 +2145,8 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
     }
     int optimized_mutation = tests && tests->mutate && optimization == types::OPT_BASIC;
     types::Optimization prepare = optimized_mutation ? types::OPT_NONE : optimization;
+    if (maps)
+        abi::ir_meta_map_prepare(&source_map, ir, nullptr);
     if (stats->enabled) {
         const types::IRProfile profile = {record_ir_pass, &stats->passes, record_ir_analysis, abi::host_monotonic_ns};
         stats->source_analysis = abi::host_monotonic_ns() - begin;
@@ -2113,11 +2187,15 @@ static unsigned compile_modules(const Manifest *m, const types::Target *t, types
         }
     } else {
         abi::pe_check_main(t, ir);
-        object_count = build.emit_objects(ir, &owners, code, objects, cache, stats);
+        object_count = build.emit_objects(ir, &owners, code, objects, cache, stats, &source_map, maps);
     }
     if (stats->enabled)
         stats->generation = abi::host_monotonic_ns() - begin;
     abi::ir_free_module(ir);
+    if (maps) {
+        abi::host_resize(source_map.keys, 0);
+        abi::host_resize(source_map.ranges.data, 0);
+    }
     for (i = 0; i < m->module_count; ++i) {
         types::SourceModule *test = m->modules[i].test_source;
         if (test) {
@@ -2201,6 +2279,33 @@ static void check_build_output_path(const Manifest *config, const char *manifest
         abi::fail((source::Location){manifest, 0, 0}, "output path matches input", output);
 }
 
+static void check_build_map_outputs(const types::BuildOptions *options, const char *output)
+{
+    const char *map = options->meta_map;
+    if (options->statistics && abi::meta_map_alias(output, options->statistics, 1))
+        abi::fail((source::Location){0}, "statistics path matches output", output);
+    if (abi::meta_map_alias(map, output, 1) ||
+        (options->statistics && abi::meta_map_alias(map, options->statistics, 1)))
+        abi::fail((source::Location){0}, "meta map path matches another output", map);
+}
+
+static void check_build_map_inputs(const Manifest *config, const char *manifest, const char *target_path,
+                                   const types::Target *target, const char *map)
+{
+    abi::check_meta_map_input(map, manifest);
+    abi::check_meta_map_input(map, target_path);
+    abi::check_meta_map_target(map, target_path, target);
+    if (config->elf.layout)
+        abi::check_meta_map_input(map, config->elf.layout);
+    for (unsigned i = 0; i < config->module_count; ++i) {
+        abi::check_meta_map_input(map, config->modules[i].path);
+        if (config->modules[i].test_path)
+            abi::check_meta_map_input(map, config->modules[i].test_path);
+    }
+    for (unsigned i = 0; i < config->library_count; ++i)
+        abi::check_meta_map_input(map, config->libraries[i]);
+}
+
 static void prepare_build_outputs(const Manifest *config, const char *manifest, const char *target_path,
                                   const char *output, types::BuildFormat format, const types::BuildOptions *options,
                                   types::Target *target)
@@ -2242,6 +2347,10 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     types::ModuleCache cache = {0};
     types::Coverage coverage = {0};
     types::Coverage *profile = options->coverage_map ? &coverage : nullptr;
+    types::MetaMapBlock *maps = nullptr;
+    unsigned char *image = nullptr;
+    types::size_t image_size, text_offsets[types::MAX_INPUTS];
+    types::LinkedText placed = {0, text_offsets};
     BuildStats stats = {0};
     types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
@@ -2277,9 +2386,22 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     abi::target_parse(t, &p);
     check_test_source_target(&config, t, manifest);
     wasm = t->format == types::OBJECT_WASM;
+    if (options->meta_map && (format != types::BUILD_EXECUTABLE || wasm || profile))
+        abi::fail((source::Location){manifest, 0, 0}, "meta map requires native executable build output without coverage", nullptr);
     bare = abi::check_elf_options(&config.elf, t, format == types::BUILD_EXECUTABLE, profile != nullptr,
                                   (source::Location){manifest, 0, 0});
     prepare_build_outputs(&config, manifest, target_path, output, format, options, t);
+    if (options->meta_map) {
+        check_build_map_inputs(&config, manifest, target_path, t, options->meta_map);
+        check_build_map_inputs(&config, manifest, target_path, t, output);
+        if (options->statistics)
+            check_build_map_inputs(&config, manifest, target_path, t, options->statistics);
+        if (options->cache_directory)
+            abi::check_meta_map_input(options->meta_map, options->cache_directory);
+        cache.output = output;
+        cache.statistics = options->statistics;
+        maps = abi::host_resize(nullptr, types::MAX_INPUTS * sizeof *maps);
+    }
     if (wasm && (format == types::BUILD_HOST_C || profile || config.entry || config.test_count))
         abi::fail((source::Location){manifest, 0, 0}, "WebAssembly build does not support hosted build options", t->name);
     if (config.wasm_export_count && !wasm)
@@ -2287,12 +2409,14 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     if (profile)
         abi::coverage_begin(profile, t);
     open_cache(&cache, options, description, t);
+    if (maps)
+        check_build_map_outputs(options, output);
     abi::host_resize(description, 0);
     m->check_facts = options->check_facts;
     if (format != types::BUILD_EXECUTABLE) {
         types::ObjectImage object;
         compile_modules(&config, t, m, code, &object, format, output, &cache, &stats, nullptr, options->optimization,
-                        nullptr);
+                        nullptr, nullptr);
         if (format == types::BUILD_OBJECT) {
             abi::host_write(output, object.bytes, object.size, 0);
             abi::host_resize(object.bytes, 0);
@@ -2301,18 +2425,33 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::host_resize(text, 0);
         return;
     }
-    i = compile_modules(&config, t, m, code, objects, format, output, &cache, &stats, profile, options->optimization, nullptr);
+    i = compile_modules(&config, t, m, code, objects, format, output, &cache, &stats, profile, options->optimization,
+                        nullptr, maps);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     if (profile) {
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
     } else if (wasm) {
         abi::wasm_link(output, t, m, objects, i, config.wasm_exports, config.wasm_export_count);
+    } else if (maps) {
+        image = abi::object_link_image(output, t, m, code, objects, i, bare ? &config.elf : nullptr, &image_size, &placed);
+        abi::host_write(output, image, image_size, 1);
+        check_build_map_outputs(options, output);
     } else {
         abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr);
     }
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;
         stats.write(options->statistics, abi::host_monotonic_ns() - begin);
+    }
+    if (maps) {
+        /* New names on case-insensitive volumes become comparable after writing outputs. */
+        check_build_map_outputs(options, output);
+        abi::ir_build_map_write(options->meta_map, manifest, t->name, objects, maps, i, placed, image, image_size);
+        for (unsigned index = 0; index < i; ++index)
+            if (maps[index].owned)
+                abi::host_resize((void *)maps[index].bytes, 0);
+        abi::host_resize(maps, 0);
+        abi::host_resize(image, 0);
     }
     abi::code_reset(code);
     abi::ir_free_module(m);
@@ -3708,7 +3847,7 @@ extern "C" int build_tests(const char *manifest, types::Target *target, types::M
     }
     module->check_facts = options->check_facts && !options->list;
     compile_modules(&config, target, module, code, options->list ? nullptr : objects, types::BUILD_OBJECT,
-                    nullptr, &cache, &stats, profile, options->optimization, &suite);
+                    nullptr, &cache, &stats, profile, options->optimization, &suite, nullptr);
     if (!suite.count)
         abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", nullptr);
     if (options->list) {

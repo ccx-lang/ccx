@@ -13,9 +13,10 @@ typedef struct Text {
 static void append_attribute_text(void *writer, const char *text);
 
 impl Text {
-    void append(const char *s)
+    void append_bytes(const void *s, types::size_t n)
     {
-        types::size_t n = abi::strlen(s);
+        if (!n)
+            return;
         if (self->limit && n > self->limit - self->size)
             abi::fail((source::Location){0}, "WebAssembly object exceeds size limit", nullptr);
         if (n > self->capacity - self->size) {
@@ -29,6 +30,11 @@ impl Text {
         }
         abi::memcpy(self->data + self->size, s, n);
         self->size += n;
+    }
+
+    void append(const char *s)
+    {
+        self->append_bytes(s, abi::strlen(s));
     }
 
     void decimal(types::int64_t integer)
@@ -314,33 +320,82 @@ static void append_attribute_text(void *writer, const char *text)
     out->append(text);
 }
 
+static void map_number(Text *text, types::uint64_t number)
+{
+    char digits[21], *end = digits + sizeof digits;
+    *--end = 0;
+    do {
+        *--end = (char)('0' + number % 10);
+        number /= 10;
+    } while (number);
+    text->append(end);
+}
+
+static void map_hex(Text *text, const unsigned char *bytes, types::size_t size)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (types::size_t i = 0; i < size; ++i) {
+        char pair[2] = {hex[bytes[i] >> 4], hex[bytes[i] & 15]};
+        text->append_bytes(pair, sizeof pair);
+    }
+}
+
+static void map_header(Text *text, const char *version, const char *target, const char *space,
+                      types::uint64_t base, const void *image, types::size_t size)
+{
+    unsigned char hash[types::DIGEST_SIZE];
+    types::Digest digest;
+    abi::digest_init(&digest);
+    abi::digest_update(&digest, image, size);
+    abi::digest_finish(&digest, hash);
+    text->append(version);
+    text->append("\nsha256 ");
+    map_hex(text, hash, sizeof hash);
+    text->append("\ntarget ");
+    text->append(target);
+    text->append("\naddress-space ");
+    text->append(space);
+    text->append("\ntext-base ");
+    map_number(text, base);
+    text->append("\n");
+}
+
 extern "C" void ir_meta_map_write(const char *path, const char *target, const types::MetaPool *pool,
                                   const types::MetaMap *map, const char *space, types::LinkedText placement,
                                   const void *image, types::size_t size)
 {
-    static const char hex[] = "0123456789abcdef";
-    unsigned char hash[types::DIGEST_SIZE];
-    char digest_text[2 * types::DIGEST_SIZE + 1];
-    types::Digest digest;
     Text text = {0};
-    abi::digest_init(&digest);
-    abi::digest_update(&digest, image, size);
-    abi::digest_finish(&digest, hash);
-    for (unsigned i = 0; i < sizeof hash; ++i) {
-        digest_text[2 * i] = hex[hash[i] >> 4];
-        digest_text[2 * i + 1] = hex[hash[i] & 15];
-    }
-    digest_text[2 * sizeof hash] = 0;
-    text.append("ccx-meta-map 1\nsha256 ");
-    text.append(digest_text);
-    text.append("\ntarget ");
-    text.append(target);
-    text.append("\naddress-space ");
-    text.append(space);
-    text.append("\ntext-base ");
-    text.decimal(placement.base);
+    map_header(&text, "ccx-meta-map 1", target, space, placement.base, image, size);
+    types::size_t offset = placement.input_offsets ? placement.input_offsets[0] : 0;
+    abi::ir_meta_map_rows(pool, map, placement.base + offset, &text, append_attribute_text);
+    abi::host_write(path, text.data, text.size, 0);
+    abi::host_resize(text.data, 0);
+}
+
+extern "C" types::MetaMapBlock ir_meta_map_block(const types::MetaPool *pool, const types::MetaMap *map)
+{
+    Text text = {0};
+    abi::ir_meta_map_rows(pool, map, 0, &text, append_attribute_text);
+    return (types::MetaMapBlock){(const unsigned char *)text.data, text.size, 1};
+}
+
+extern "C" void ir_build_map_write(const char *path, const char *manifest, const char *target,
+                                   const types::ObjectImage *objects, const types::MetaMapBlock *maps,
+                                   unsigned count, types::LinkedText placement, const void *image, types::size_t size)
+{
+    Text text = {0};
+    map_header(&text, "ccx-meta-map 2", target, "vma", placement.base, image, size);
+    text.append("manifest ");
+    map_hex(&text, (const unsigned char *)manifest, abi::strlen(manifest));
     text.append("\n");
-    abi::ir_meta_map_rows(pool, map, placement.base + placement.input_offset, &text, append_attribute_text);
+    for (unsigned i = 0; i < count; ++i) {
+        text.append("object ");
+        map_number(&text, placement.base + placement.input_offsets[i]);
+        text.append(" ");
+        map_hex(&text, (const unsigned char *)objects[i].path, abi::strlen(objects[i].path));
+        text.append("\n");
+        text.append_bytes(maps[i].bytes, maps[i].size);
+    }
     abi::host_write(path, text.data, text.size, 0);
     abi::host_resize(text.data, 0);
 }

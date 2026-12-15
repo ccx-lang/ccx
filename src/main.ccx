@@ -22,51 +22,6 @@ static void check_output(const char *output, const char *input)
         abi::fail((source::Location){0}, "output path matches input", output);
 }
 
-enum { OUTPUT_PATH_SIZE = 4096 };
-
-static unsigned output_path_key(const char *path, char key[OUTPUT_PATH_SIZE])
-{
-    unsigned size = abi::host_path_key(path, key, OUTPUT_PATH_SIZE);
-    if (size)
-        return size;
-    const char *slash = abi::strrchr(path, '/');
-    const char *name = slash ? slash + 1 : path;
-    char parent[OUTPUT_PATH_SIZE];
-    if (slash) {
-        types::size_t length = (types::size_t)(name - path);
-        if (length >= sizeof parent)
-            return 0;
-        abi::memcpy(parent, path, length);
-        parent[length] = 0;
-    } else {
-        abi::strcpy(parent, ".");
-    }
-    size = abi::host_path_key(parent, key, OUTPUT_PATH_SIZE);
-    types::size_t leaf = abi::strlen(name);
-    if (!size || size + leaf + 1 > OUTPUT_PATH_SIZE)
-        return 0;
-    key[size++] = 0;
-    abi::memcpy(key + size, name, leaf);
-    return size + (unsigned)leaf;
-}
-
-static int meta_map_alias(const char *map, const char *other, int output_pair)
-{
-    char left[OUTPUT_PATH_SIZE], right[OUTPUT_PATH_SIZE];
-    if (abi::path_alias(map, other))
-        return 1;
-    unsigned left_size = output_path_key(map, left), right_size = output_path_key(other, right);
-    if (output_pair && (!left_size || !right_size))
-        abi::fail((source::Location){0}, "cannot resolve meta map output paths", map);
-    return left_size && left_size == right_size && !abi::memcmp(left, right, left_size);
-}
-
-static void check_meta_map_input(const char *map, const char *input)
-{
-    if (map && meta_map_alias(map, input, 0))
-        abi::fail((source::Location){0}, "output path matches input", map);
-}
-
 /* Leave PATH as the bin/ directory of a release package or installation: the compiler runs
    as DIR/bin/ccx and DIR holds the BUILDINFO of the package. Any other compiler, such as
    ./ccx in a checkout or a bootstrap stage, ignores whatever lies beside it. */
@@ -86,32 +41,6 @@ static int release_bin_directory(char *path, unsigned capacity)
     abi::host_resize(info, 0);
     name[1] = 0;
     return 1;
-}
-
-static void check_meta_map_target(const char *map, const char *path)
-{
-    if (!map)
-        return;
-    char *input = abi::host_resize(nullptr, abi::strlen(path) + types::NAME_SIZE + sizeof ".target");
-    if (target.format == types::OBJECT_ELF) {
-        abi::strcpy(input, path);
-        abi::strcat(input, ".reloc");
-        check_meta_map_input(map, input);
-    }
-    if (target.rules.source_target[0]) {
-        const char *slash = abi::strrchr(path, '/');
-        types::size_t directory = slash ? (types::size_t)(slash - path) + 1 : 0;
-        abi::memcpy(input, path, directory);
-        abi::strcpy(input + directory, target.rules.source_target);
-        abi::strcat(input, ".target");
-        check_meta_map_input(map, input);
-    }
-    abi::host_resize(input, 0);
-    char *library = abi::target_import_path(&target, path);
-    if (library) {
-        check_meta_map_input(map, library);
-        abi::host_resize(library, 0);
-    }
 }
 
 static void choose_target(const char *id, const char *path, const char *out, const char *map, const char *meta_map,
@@ -140,7 +69,7 @@ static void choose_target(const char *id, const char *path, const char *out, con
     }
     check_output(out, path);
     check_output(map, path);
-    check_meta_map_input(meta_map, path);
+    abi::check_meta_map_input(meta_map, path);
     if (!text)
         text = abi::host_read(path);
     abi::parser_init(&parser, path, text);
@@ -148,9 +77,9 @@ static void choose_target(const char *id, const char *path, const char *out, con
     abi::host_resize(text, 0);
     if (id && abi::strcmp(id, target.name))
         abi::fail((source::Location){path, 1, 1}, "target description does not match requested target", id);
-    check_meta_map_target(meta_map, path);
+    abi::check_meta_map_target(meta_map, path, &target);
     for (unsigned i = 0; meta_map && i < count; ++i)
-        check_meta_map_input(meta_map, libraries[i]);
+        abi::check_meta_map_input(meta_map, libraries[i]);
     abi::load_link_imports(&target, path, libraries, count, outputs, 2, link);
 }
 
@@ -203,7 +132,7 @@ static void write_meta_map(const struct cli::CompileCommand *command, const type
 {
     /* With both names new, a case-insensitive directory can reveal an alias
        only once the primary output exists. Keep that file intact. */
-    if (meta_map_alias(command->meta_map, command->output, 1))
+    if (abi::meta_map_alias(command->meta_map, command->output, 1))
         abi::fail((source::Location){0}, "meta map path matches primary output", command->meta_map);
     abi::ir_meta_map_write(command->meta_map, target.name, pool, map, space, text, image, size);
     abi::host_resize(map->keys, 0);
@@ -236,16 +165,16 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "coverage map path matches executable output", out);
     if (meta_map && (!module_input || emit_ir || coverage_map))
         abi::fail(loc, "--meta-map requires native module compilation without coverage", nullptr);
-    if (meta_map && meta_map_alias(meta_map, out, 1))
+    if (meta_map && abi::meta_map_alias(meta_map, out, 1))
         abi::fail(loc, "meta map path matches primary output", meta_map);
     if (command->link.layout) {
         check_output(out, command->link.layout);
-        check_meta_map_input(meta_map, command->link.layout);
+        abi::check_meta_map_input(meta_map, command->link.layout);
     }
     for (arg = 0; arg < command->input_count; ++arg) {
         check_output(out, command->inputs[arg]);
         check_output(coverage_map, command->inputs[arg]);
-        check_meta_map_input(meta_map, command->inputs[arg]);
+        abi::check_meta_map_input(meta_map, command->inputs[arg]);
     }
     if (!abi::strcmp(mode, "obj")) {
         if (!exe)
@@ -337,8 +266,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         }
     } else if (exe && (bare || target.format != types::OBJECT_ELF)) {
         types::ObjectImage object = {input, nullptr, 0};
-        types::LinkedText text = {0};
-        types::size_t size;
+        types::size_t size, offset = 0;
+        types::LinkedText text = {0, &offset};
         abi::pe_check_main(&target, &module);
         abi::compile_with_meta_map(&code, &module, &target, 0, 1, meta_map ? &map : nullptr);
         object.bytes = abi::object_image(&target, &module, &code, 0, &object.size);
