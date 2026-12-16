@@ -154,6 +154,22 @@ void reads_wasm32_layout(void)
 }
 
 
+#test[exit=1, stderr="duplicate target register class: saved"]
+#mutate[module target_module, arithmetic, comparison, unary]
+void rejects_duplicate_register_class(void)
+{
+    rejects("tests/targets/test-isa.target", "target test-isa 1;", "target test-isa 2;", "insn ret",
+            "regclass scalar (0);\nregclass saved (3);\nregclass saved (7);\ninsn ret");
+}
+
+#test[exit=1, stderr="duplicate register in class"]
+#mutate[module target_module, bitwise, shift]
+void rejects_duplicate_register_class_member(void)
+{
+    rejects("tests/targets/test-isa.target", "target test-isa 1;", "target test-isa 2;", "insn ret",
+            "regclass scalar (63, 63);\ninsn ret");
+}
+
 #test[exit=1, stderr="overlapping scratch register"]
 #mutate[module target_module, bitwise, shift]
 void rejects_scratch_overlapping_indirect_result(void)

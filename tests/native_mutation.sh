@@ -346,7 +346,7 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (571 killed, 24 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (580 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -362,6 +362,11 @@ ccx.target::parse_instruction lt.u -> lt-or-equal
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
 ccx.target::parse_instruction sub.wrap.i32 -> add.wrap.i32
+ccx.target::parse_register_class div.u.i64 -> mul.wrap.i64
+ccx.target::parse_register_class lt.u -> lt-or-equal
+ccx.target::parse_register_class lt.u -> lt-or-equal
+ccx.target::parse_register_class lt.u -> lt-or-equal
+ccx.target::parse_register_class mul.wrap.i64 -> add.wrap.i64
 ccx.target::parse_rule lt.u -> lt-or-equal
 ccx.target::parse_stack_adjustment shl.i64 -> shr.u.i64
 ccx.target::read_elf_relocations add.wrap.i64 -> sub.wrap.i64
@@ -382,8 +387,10 @@ expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or
     ' ccx\.target::aarch64_darwin_optimizations ret -> ret 1 by tests\.encoding::rejects_register_allocation_for_an_unrecognized_abi' \
     ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
     ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
-    ' ccx\.target::parse_implicit_registers shl\.i64 -> shr\.u\.i64 by tests\.encoding::encodes_riscv64' \
-    ' ccx\.target::parse_implicit_registers or\.i64 -> and\.i64 by tests\.encoding::encodes_riscv64' \
+    ' ccx\.target::parse_register_list shl\.i64 -> shr\.u\.i64 by tests\.encoding::encodes_riscv64' \
+    ' ccx\.target::parse_register_list or\.i64 -> and\.i64 by tests\.encoding::encodes_riscv64' \
+    ' ccx\.target::parse_register_class mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::encodes_riscv64' \
+    ' ccx\.target::parse_register_class add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.encoding::rejects_duplicate_register_class' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
 # The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
 reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'
