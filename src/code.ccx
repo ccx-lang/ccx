@@ -137,6 +137,13 @@ typedef struct MachineCopyCoalescing {
     int indexed;
 } MachineCopyCoalescing;
 
+typedef struct MachineRegisterScan {
+    const unsigned *starts;
+    const LiveInterval *intervals;
+    ValueLocation *locations;
+    unsigned points;
+} MachineRegisterScan;
+
 typedef struct {
     unsigned first, false_condition;
 } CompareBranch;
@@ -719,26 +726,49 @@ static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
     return found;
 }
 
-/* Call-spanning values already have their locations. Reuse only registers
-   untouched by that allocation, preserving all previously assigned intervals. */
-static void reuse_preserved_registers(const unsigned *starts, unsigned points, const LiveInterval *intervals,
-                                      ValueLocation *locations, types::uint64_t available,
-                                      const types::uint64_t *selected)
-{
-    unsigned active[64] = {0};
-    for (unsigned point = 0; point < points; ++point)
-        for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
-            unsigned index = id - 1;
-            if (locations[index].reg || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
-                continue;
-            types::uint64_t mask = available >> 1;
-            for (unsigned reg = 1; mask; ++reg, mask >>= 1)
-                if ((mask & 1) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
-                    active[reg] = id;
-                    locations[index].reg = reg;
-                    break;
-                }
-        }
+impl MachineRegisterScan {
+    unsigned assign(unsigned *active, unsigned id, unsigned point, types::uint64_t available)
+    {
+        types::uint64_t mask = available >> 1;
+        for (unsigned reg = 1; mask; ++reg, mask >>= 1)
+            if ((mask & 1) && (!active[reg] || self->intervals[active[reg] - 1].last < point)) {
+                active[reg] = id;
+                self->locations[id - 1].reg = reg;
+                return reg;
+            }
+        return 0;
+    }
+
+    int assign_initial(const types::TargetRegisters *registers, types::uint64_t *unused_preserved)
+    {
+        unsigned active[64] = {0};
+        int has_spills = 0;
+        *unused_preserved = registers->preserved;
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                types::uint64_t mask = self->intervals[id - 1].across_call ? registers->preserved : registers->leaf;
+                /* Each value keeps its assigned location for its entire interval. */
+                unsigned reg = self->assign(active, id, point, mask);
+                if (reg)
+                    *unused_preserved &= ~(1ULL << reg);
+                else
+                    has_spills = 1;
+            }
+        return has_spills;
+    }
+
+    /* Reuse only preserved registers untouched by the initial allocation. */
+    void reuse_preserved(types::uint64_t available, const types::uint64_t *selected)
+    {
+        unsigned active[64] = {0};
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                unsigned index = id - 1;
+                if (self->locations[index].reg || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
+                    continue;
+                self->assign(active, id, point, available);
+            }
+    }
 }
 
 static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
@@ -752,7 +782,7 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
     LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
     unsigned points = 4 * f->operations;
     unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
-    unsigned active[64] = {0}, slots = 0;
+    unsigned slots = 0;
     abi::memset(starts, 0, points * sizeof *starts);
     abi::memset(locations, 0, f->definitions * sizeof *locations);
     int call_results = measure_intervals(f, t, intervals, blocks);
@@ -767,31 +797,16 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         interval->next = starts[interval->first];
         starts[interval->first] = id;
     }
-    types::uint64_t unused_preserved = registers->preserved;
-    int has_spills = 0;
-    for (unsigned point = 0; point < points; ++point) {
-        for (unsigned id = starts[point]; id; id = intervals[id - 1].next) {
-            types::uint64_t mask = intervals[id - 1].across_call ? registers->preserved : registers->leaf;
-            /* A value keeps its assigned location throughout its interval. Under pressure,
-               subsequent values receive their own spill slots. */
-            for (unsigned reg = 1; reg < 64; ++reg) {
-                if ((mask & (1ULL << reg)) && (!active[reg] || intervals[active[reg] - 1].last < point)) {
-                    active[reg] = id;
-                    locations[id - 1].reg = reg;
-                    unused_preserved &= ~(1ULL << reg);
-                    break;
-                }
-            }
-            has_spills |= locations[id - 1].reg == 0;
-        }
-    }
+    MachineRegisterScan scan = {starts, intervals, locations, points};
+    types::uint64_t unused_preserved;
+    int has_spills = scan.assign_initial(registers, &unused_preserved);
     if (has_spills && unused_preserved) {
         if (unused_preserved != registers->preserved) {
-            reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, nullptr);
+            scan.reuse_preserved(unused_preserved, nullptr);
         } else if (leaf_may_repeat(blocks, f->blocks)) {
             types::uint64_t selected[LIVE_WORDS] = {0};
             if (select_loop_spills(f, blocks, intervals, locations, selected))
-                reuse_preserved_registers(starts, points, intervals, locations, unused_preserved, selected);
+                scan.reuse_preserved(unused_preserved, selected);
         }
     }
     if (call_results)
