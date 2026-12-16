@@ -889,3 +889,33 @@ void plans_edge_copies_with_register_and_stack_cycles(void)
         assert(cycle[2].argument == 2 * i + 1 && cycle[2].kind == EDGE_COPY_SAVED);
     }
 }
+
+#test
+void coalesces_copies_against_current_register_occupancy(void)
+{
+    LiveInterval intervals[] = {
+        {10, 20, 0, 0, 0, 0}, {8, 10, 0, 0, 0, 0},
+        {20, 28, 0, 1, 0, 0}, {25, 31, 0, 0, 0, 0},
+        {33, 36, 0, 0, 0, 0}, {40, 44, 0, 0, 0, 0}
+    };
+    ValueLocation locations[] = {{12, 0}, {19, 0}, {13, 0}, {19, 0}, {12, 0}, {0, 1}};
+    MachineCopyCoalescing copies = {intervals, locations, {0}, sizeof locations / sizeof locations[0], 0};
+    types::uint64_t preserved = (1ULL << 12) | (1ULL << 19);
+
+    assert(!copies.can_coalesce(2, 5, preserved));
+    assert(!copies.can_coalesce(0, 4, preserved));
+    assert(!copies.indexed);
+    assert(copies.can_coalesce(0, 1, preserved));
+    assert(copies.can_coalesce(2, 3, preserved));
+    assert(!copies.can_coalesce(2, 4, preserved));
+
+    copies.coalesce(0, 1);
+    assert(locations[0].reg == 19);
+    /* Earlier moves can introduce a conflict at either inclusive endpoint,
+       and free their old register for another interval. */
+    assert(!copies.can_coalesce(2, 3, preserved));
+    assert(!copies.can_coalesce(2, 4, 0));
+    assert(copies.can_coalesce(2, 4, preserved));
+    copies.coalesce(2, 4);
+    assert(locations[2].reg == 12 && locations[4].reg == 12);
+}
