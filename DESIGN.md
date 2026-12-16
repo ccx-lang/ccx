@@ -182,6 +182,8 @@ x86-64 SysV ELF 的自定义目标包可单独用 `abi.call.preserved` 为 `-O1`
 
 x86-64 Darwin Mach-O 的自定义目标包也可用 `abi.call.preserved` 启用同一分配路径，候选取自 RBX 和 R12 至 R15。当前生成的代码沿用调用者的 RBP，保留既有的帧指针链。`-O1` 的模块缓存用候选掩码区分编译档，各档保留相同对象 ABI。随仓库发布的 Mach-O 目标包采用原有默认设置。[Mach-O 对象互链回归](tests/macho.sh)
 
+Win64 COFF 自定义目标可用 `abi.call.preserved` 登记 RBX、RBP、RSI、RDI 及 R12 至 R15 中可用的寄存器。后端按实际保存的寄存器登记序言中各条存储指令的结束位置。COFF 发射按逆序写入 `.xdata` 的寄存器保存与栈分配记录，并为每个函数填写对应的 `.pdata` 引用。Windows 回归调用 `RtlVirtualUnwind`，在嵌套调用处恢复调用者的寄存器、栈指针及返回地址。[Win64 展开规则](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) · [PE 执行夹具](tests/interop/pe/win64_call_unwind.c)
+
 函数可以同时使用聚合 ABI 和 SSA 寄存器分配。聚合参数与返回值沿用 ABI 的寄存器传送和栈上副本，副本的地址参与 SSA 分配。调用以寄存器返回聚合值时，调用方在返回后把值复制到目标地址。该地址若位于 SSA 分配中，需要跨调用存活。间接返回通过 ABI 指定的参数寄存器在调用前传入目标地址，AArch64 Linux 和 Darwin ARM64 均使用 `x8`。[调用回归](tests/call_registers.sh) · [Mach-O ABI 回归](tests/macho.sh)
 
 初次分配和补用空闲被调用者保存寄存器共用机器层的区间扫描。扫描按活跃区间起点遍历值，同一点沿用定义编号顺序，选择编号最小且已经空闲的候选寄存器。区间结束点仍占用该寄存器。初次扫描用 ABI 掩码区分跨调用的值，补分配只使用初次扫描尚未分配过的保留寄存器。[扫描回归](tests/native/private/code.ccx)

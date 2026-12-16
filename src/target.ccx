@@ -491,6 +491,11 @@ static int x86_64_macho_darwin(const types::Target *t)
            !abi::strcmp(t->arch, "x86_64") && !abi::strcmp(t->abi, "darwin");
 }
 
+static int x86_64_coff_win64(const types::Target *t)
+{
+    return t->format == types::OBJECT_COFF && t->machine == 0x8664 && t->win64 && !abi::strcmp(t->abi, "win64");
+}
+
 static void parse_preserved_registers(types::Target *t, types::Parser *p, types::uint64_t regs,
                                       types::uint64_t allowed)
 {
@@ -1148,15 +1153,18 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         parse_register_allocation(t, p, regs);
     else if (abi::take(p, "abi.call.preserved")) {
         source::Location reg_loc = p->loc;
-        int darwin = x86_64_macho_darwin(t);
-        if (!darwin && !x86_64_elf_sysv(t))
-            abi::fail(reg_loc, "preserved-only register allocation requires x86-64 SysV ELF or Darwin Mach-O", t->name);
+        int darwin = x86_64_macho_darwin(t), win64 = x86_64_coff_win64(t);
+        if (!darwin && !win64 && !x86_64_elf_sysv(t))
+            abi::fail(reg_loc, "preserved-only register allocation requires x86-64 SysV ELF, Darwin Mach-O or Win64 COFF",
+                      t->name);
         if (!abi::target_rule(t, "add.wrap.i64.imm"))
             abi::fail(reg_loc, "preserved-only register allocation requires add.wrap.i64.imm", t->name);
         types::uint64_t allowed = (1ULL << 3) | (15ULL << 12);
         /* Keep the caller's frame pointer live throughout Mach-O code without unwind records. */
         if (!darwin)
             allowed |= 1ULL << 5;
+        if (win64)
+            allowed |= (1ULL << 6) | (1ULL << 7);
         parse_preserved_registers(t, p, regs, allowed);
     }
     parse_target_optimizations(t, p);

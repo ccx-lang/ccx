@@ -1624,6 +1624,13 @@ static void transfer_preserved(Emitter *emitter, const types::Rule *pair, source
             }
         }
         transfer_stack_register(emitter, loc, reg, slot, restore);
+        if (!restore && emitter->target->format == types::OBJECT_COFF) {
+            types::Function *f = emitter->function;
+            types::size_t end = emitter->code->size - f->offset;
+            if (end > 255)
+                abi::fail(loc, "Win64 unwind prologue exceeds 255 bytes", f->name);
+            f->preserved_save_end[reg] = (types::uint8_t)end;
+        }
         slot += 8;
     }
 }
@@ -3173,6 +3180,7 @@ impl Emitter {
         if (t->format == types::OBJECT_COFF) {
             f->frame_size = self->frame;
             f->stack_adjust_end = (unsigned)(self->code->size - f->offset);
+            abi::memset(f->preserved_save_end, 0, sizeof f->preserved_save_end);
         }
         transfer_frame_record(self, pair, f->loc, 0);
         if (self->save_link && t->frame_register < 64)
