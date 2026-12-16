@@ -210,6 +210,48 @@ def check_elf_alignment_capacity(compiler, clang, root, entry, provider):
     assert not rejected.exists()
 
 
+def check_following_elf_alignment_capacity(compiler, clang, root, entry, provider):
+    target = "aarch64-linux-lp64"
+    limit, required_alignment = 8 * 1024 * 1024, 256
+    output, rejected = root / "following-at-limit", root / "following-over-limit"
+    prefix, tail, aligned = (root / name for name in ("prefix.o", "tail.o", "aligned-provider.o"))
+    command = [compiler, f"--target={target}", "--input=obj", "--emit=exe", entry]
+
+    def assemble(path, source):
+        assembly = path.with_suffix(".s")
+        assembly.write_text(source)
+        subprocess.run([clang, "--target=aarch64-linux-gnu", "-c", assembly, "-o", path], check=True)
+
+    def link(inputs):
+        subprocess.run([*command, *inputs, "-o", output], check=True)
+        return output.read_bytes()
+
+    image = link([provider])
+    base, _ = text_section(image, "vma")
+    start, end = elf_symbol(image, b"provider")
+    assert (end - start) % 16, "provider must end at the boundary from an unaligned start"
+    prefix_size = (base - end) % required_alignment
+    assemble(prefix, f".text\n.zero {prefix_size}\n")
+    # The provider originally ends at the next section's alignment boundary.
+    # Padding the provider's start forces the following section to skip a whole interval.
+    tail_source = '.text\n.p2align 8\n.globl tail\n.type tail,%function\ntail:\n.zero '
+    assemble(tail, tail_source + "4\n")
+    image = link([prefix, provider, tail])
+    old_tail = elf_symbol(image, b"tail")[0]
+    aligned.write_bytes(with_elf_text_alignment(provider.read_bytes(), 16))
+    moved = link([prefix, aligned, tail])
+    assert elf_symbol(moved, b"tail")[0] == old_tail + required_alignment
+    remaining = limit - elf_sections(image)[b".text"][5]
+    assemble(tail, f"{tail_source}{4 + remaining}\n")
+    image = link([prefix, provider, tail])
+    assert elf_sections(image)[b".text"][5] == limit
+    if sys.platform == "linux" and platform.machine() in ("arm64", "aarch64"):
+        assert subprocess.run([output], check=False).returncode == 42
+    reject(compiler, "external ELF text exceeds size or alignment limit", *command[1:], prefix, aligned, tail,
+           "-o", rejected)
+    assert not rejected.exists()
+
+
 def main(compiler):
     clang = os.environ.get("CCX_TEST_CLANG") or shutil.which("clang")
     with tempfile.TemporaryDirectory(prefix="ccx-object-map-") as tmp:
@@ -263,6 +305,7 @@ def main(compiler):
                     check_errors(compiler, root, link, provider_object, maps, executable, sidecar, external)
                     if clang:
                         check_elf_alignment_capacity(compiler, clang, root, entry_object, provider_object)
+                        check_following_elf_alignment_capacity(compiler, clang, root, entry_object, provider_object)
                 if image.startswith(b"\x7fELF"):
                     options = link[6:]
                     check_elf_text_alignment(compiler, root, target, options, entry_object, provider_object, maps[0],
