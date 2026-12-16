@@ -32,7 +32,7 @@ void binds_direct_machine_operands_before_laying_out_repairs(void)
     target.instructions.entries[store->steps[0].instruction].constraints[1].width = 4;
     target.instructions.entries[load->steps[0].instruction].constraints[0].width = 4;
 
-    ValueLocation locations[5] = {{16, 0}, {17, 0}, {19, 0}, {20, 0}, {21, 0}};
+    ValueLocation locations[5] = {{16 + 1, 0}, {17 + 1, 0}, {19 + 1, 0}, {20 + 1, 0}, {21 + 1, 0}};
     assert(function->definitions == 5 && op[0].result == 3 && op[2].result == 4);
     code->size = 0;
     emitter.code = code;
@@ -860,8 +860,8 @@ void selects_mixed_symbolic_fusions_after_layout(void)
 #test
 void plans_edge_copies_with_register_and_stack_cycles(void)
 {
-    unsigned source[] = {13, 12, 65, 66, 14, COPY_MATERIALIZE, 15, 18, 12};
-    const unsigned destination[] = {12, 13, 66, 65, 14, 16, 17, 15, 19};
+    unsigned source[] = {13, 12, COPY_STACK_BASE, COPY_STACK_BASE + 1, 14, COPY_MATERIALIZE, 15, 18, 12};
+    const unsigned destination[] = {12, 13, COPY_STACK_BASE + 1, COPY_STACK_BASE, 14, 16, 17, 15, 19};
     const MachineEdgeCopy expected[] = {
         {5, EDGE_COPY_VALUE}, {6, EDGE_COPY_VALUE}, {7, EDGE_COPY_VALUE}, {8, EDGE_COPY_VALUE},
         {0, EDGE_COPY_SAVE}, {0, EDGE_COPY_VALUE}, {1, EDGE_COPY_SAVED},
@@ -877,8 +877,8 @@ void plans_edge_copies_with_register_and_stack_cycles(void)
 
     unsigned slots[types::MAX_ARGS], swapped[types::MAX_ARGS];
     for (unsigned i = 0; i < types::MAX_ARGS; ++i) {
-        slots[i] = 64 + i;
-        swapped[i] = 64 + (i ^ 1U);
+        slots[i] = COPY_STACK_BASE + i;
+        swapped[i] = COPY_STACK_BASE + (i ^ 1U);
     }
     plan_machine_edge_copies(&plan, types::MAX_ARGS, swapped, slots);
     assert(plan.count == 3 * (types::MAX_ARGS / 2));
@@ -898,9 +898,9 @@ void coalesces_copies_against_current_register_occupancy(void)
         {20, 28, 0, 1, 0, 0}, {25, 31, 0, 0, 0, 0},
         {33, 36, 0, 0, 0, 0}, {40, 44, 0, 0, 0, 0}
     };
-    ValueLocation locations[] = {{12, 0}, {19, 0}, {13, 0}, {19, 0}, {12, 0}, {0, 1}};
+    ValueLocation locations[] = {{1, 0}, {19 + 1, 0}, {13 + 1, 0}, {19 + 1, 0}, {1, 0}, {0, 1}};
     MachineCopyCoalescing copies = {intervals, locations, {0}, sizeof locations / sizeof locations[0], 0};
-    types::uint64_t preserved = (1ULL << 12) | (1ULL << 19);
+    types::uint64_t preserved = 1ULL | (1ULL << 19);
 
     assert(!copies.can_coalesce(2, 5, preserved));
     assert(!copies.can_coalesce(0, 4, preserved));
@@ -910,14 +910,14 @@ void coalesces_copies_against_current_register_occupancy(void)
     assert(!copies.can_coalesce(2, 4, preserved));
 
     copies.coalesce(0, 1);
-    assert(locations[0].reg == 19);
+    assert(locations[0].reg_index == 19 + 1);
     /* Earlier moves can introduce a conflict at either inclusive endpoint,
        and free their old register for another interval. */
     assert(!copies.can_coalesce(2, 3, preserved));
     assert(!copies.can_coalesce(2, 4, 0));
     assert(copies.can_coalesce(2, 4, preserved));
     copies.coalesce(2, 4);
-    assert(locations[2].reg == 12 && locations[4].reg == 12);
+    assert(locations[2].reg_index == 1 && locations[4].reg_index == 1);
 }
 
 #test
@@ -931,25 +931,81 @@ void scans_registers_in_interval_and_register_order(void)
     };
     ValueLocation locations[7] = {0};
     types::TargetRegisters registers = {0};
-    registers.leaf = (1ULL << 2) | (1ULL << 6);
+    registers.leaf = 1ULL | (1ULL << 6);
     registers.preserved = (1ULL << 60) | (1ULL << 63);
     MachineRegisterScan scan = {starts, intervals, locations, sizeof starts / sizeof starts[0]};
     types::uint64_t unused;
 
     assert(scan.assign_initial(&registers, &unused));
-    assert(locations[0].reg == 2 && locations[1].reg == 6);
-    assert(locations[2].reg == 60 && locations[3].reg == 6);
-    assert(locations[4].reg == 0 && locations[5].reg == 0);
-    assert(locations[6].reg == 2 && unused == (1ULL << 63));
+    assert(locations[0].reg_index == 1 && locations[1].reg_index == 6 + 1);
+    assert(locations[2].reg_index == 60 + 1 && locations[3].reg_index == 6 + 1);
+    assert(locations[4].reg_index == 0 && locations[5].reg_index == 0);
+    assert(locations[6].reg_index == 1 && unused == (1ULL << 63));
 
     const types::uint64_t selected = 1ULL << 5;
     scan.reuse_preserved(unused, &selected);
-    assert(locations[4].reg == 0 && locations[5].reg == 63);
-    assert(locations[2].reg == 60 && locations[3].reg == 6 && locations[6].reg == 2);
+    assert(locations[4].reg_index == 0 && locations[5].reg_index == 63 + 1);
+    assert(locations[2].reg_index == 60 + 1 && locations[3].reg_index == 6 + 1 && locations[6].reg_index == 1);
 
     abi::memset(locations, 0, sizeof locations);
     assert(scan.assign_initial(&registers, &unused));
     scan.reuse_preserved(unused, nullptr);
-    assert(locations[4].reg == 63 && locations[5].reg == 0);
-    assert(locations[2].reg == 60 && locations[3].reg == 6 && locations[6].reg == 2);
+    assert(locations[4].reg_index == 63 + 1 && locations[5].reg_index == 0);
+    assert(locations[2].reg_index == 60 + 1 && locations[3].reg_index == 6 + 1 && locations[6].reg_index == 1);
+}
+
+#test
+void selects_an_edge_copy_through_x86_register_zero(void)
+{
+    const char *path = "targets/x86-64-linux-lp64.target";
+    char *description = abi::host_read(path);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    abi::parser_init(&parser, "copy.ir", "ir 1\ntarget x86-64-linux-lp64\n"
+        "func @copy(%rax: i64, %r9: i64) -> i64 {\nentry:\n"
+        "  br next(%r9, %rax, %rax)\nnext(%a: i64, %b: i64, %slot: i64):\n  ret %b\n}\n");
+    abi::ir_parse(&module, &parser);
+    abi::ir_validate(&module);
+    types::Function *function = module.functions[0];
+    assert(function->definitions == 5);
+    const types::Operation *jump = &function->op[0];
+    ValueLocation locations[] = {{1, 0}, {9 + 1, 0}, {1, 0}, {9 + 1, 0}, {0, 0}};
+    code->size = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.function = function;
+    emitter.machine = &machine;
+    emitter.locations = locations;
+
+    assert(emitter.assigned_register(0, 10) == 0 && emitter.assigned_register(4, 10) == 10);
+    assert(emitter.location_id(0) == 1 && emitter.location_id(4) == COPY_STACK_BASE);
+    assert(emitter.value_register(&jump->payload.edges[0].args[1], 10, OPERAND_ASSIGNED) == 0);
+    emitter.parallel_copy(&jump->payload.edges[0], &function->block[1], jump->loc);
+    emitter.write_location(jump->loc, 0, 12);
+    const types::Rule *copy = abi::target_rule(&target, "add.wrap.i64.imm");
+    const types::Rule *store = abi::target_rule(&target, "store");
+    const unsigned expected[][2] = {{10, 0}, {10, 0}, {11, 0}, {0, 9}, {9, 11}, {0, 12}};
+    assert(machine.count == sizeof expected / sizeof expected[0]);
+    for (unsigned i = 0; i < machine.count; ++i) {
+        const MachineInstruction *entry = machine_instruction(&machine, i);
+        types::int64_t operands[types::MAX_OPERANDS];
+        machine_load_operands(entry, operands);
+        assert(entry->kind == MACHINE_RULE && &target.rules.entries[entry->rule] == (i == 1 ? store : copy));
+        assert(operands[0] == expected[i][0] && operands[1] == expected[i][1]);
+    }
+
+    locations[1].reg_index = 63 + 1;
+    assert(emitter.assigned_register(1, 10) == 63);
+    assert(emitter.location_id(1) != emitter.location_id(4));
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::ir_free_module(&module);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
 }
