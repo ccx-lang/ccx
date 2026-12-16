@@ -479,6 +479,26 @@ static int aarch64_elf_aapcs64(const types::Target *t)
            !abi::strcmp(t->arch, "aarch64") && !abi::strcmp(t->abi, "aapcs64");
 }
 
+static int x86_64_elf_sysv(const types::Target *t)
+{
+    return t->format == types::OBJECT_ELF && t->machine == 62 &&
+           !abi::strcmp(t->arch, "x86_64") && !abi::strcmp(t->abi, "sysv");
+}
+
+static void parse_preserved_registers(types::Target *t, types::Parser *p, types::uint64_t regs,
+                                      types::uint64_t allowed)
+{
+    do {
+        source::Location reg_loc = p->loc;
+        unsigned reg = abi::bounded(p, 63);
+        types::uint64_t bit = 1ULL << reg;
+        if (!(allowed & bit) || (regs & bit))
+            abi::fail(reg_loc, "invalid or overlapping preserved allocation register", t->name);
+        regs |= bit;
+        t->registers.preserved |= bit;
+    } while (!abi::take(p, ";"));
+}
+
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
 {
     if (!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
@@ -494,17 +514,8 @@ static void parse_register_allocation(types::Target *t, types::Parser *p, types:
         regs |= bit;
         t->registers.leaf |= bit;
     } while (!abi::take(p, ";"));
-    if (abi::take(p, "abi.call.preserved")) {
-        do {
-            source::Location reg_loc = p->loc;
-            unsigned reg = abi::bounded(p, 63);
-            types::uint64_t bit = 1ULL << reg;
-            if (reg < 19 || reg > 28 || (regs & bit))
-                abi::fail(reg_loc, "invalid or overlapping preserved allocation register", t->name);
-            regs |= bit;
-            t->registers.preserved |= bit;
-        } while (!abi::take(p, ";"));
-    }
+    if (abi::take(p, "abi.call.preserved"))
+        parse_preserved_registers(t, p, regs, 0x1ff80000ULL);
     if (abi::take(p, "abi.direct.instructions")) {
         do {
             char instruction_name[types::NAME_SIZE];
@@ -1119,6 +1130,15 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     const char *configuration = p->token_start;
     if (abi::take(p, "abi.leaf.registers"))
         parse_register_allocation(t, p, regs);
+    else if (abi::take(p, "abi.call.preserved")) {
+        source::Location reg_loc = p->loc;
+        if (!x86_64_elf_sysv(t))
+            abi::fail(reg_loc, "preserved-only register allocation requires x86-64 SysV ELF", t->name);
+        if (!abi::target_rule(t, "add.wrap.i64.imm"))
+            abi::fail(reg_loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
+        /* SysV preserves RBX, RBP and R12 through R15. The target can reserve some of them. */
+        parse_preserved_registers(t, p, regs, (1ULL << 3) | (1ULL << 5) | (15ULL << 12));
+    }
     parse_target_optimizations(t, p);
     /* Optional allocation and optimization settings share the base object ABI. */
     if (p->token_start != configuration)

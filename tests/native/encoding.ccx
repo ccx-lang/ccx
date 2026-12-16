@@ -111,6 +111,9 @@ static const char *const x86 = "targets/x86-64-linux-lp64.target";
 static const char *const windows = "targets/x86-64-windows-llp64.target";
 static const char *const wasm = "targets/wasm32-none.target";
 static const source::Location here = {"encoding", 1, 1};
+static const char *const x86_final_rule = "rule rem.u.i64.reg { mov (0, $1); xor.d (2, 2); div ($2); mov ($0, 2); }";
+static const char *const x86_preserved_pool =
+    "rule rem.u.i64.reg { mov (0, $1); xor.d (2, 2); div ($2); mov ($0, 2); }\nabi.call.preserved 3 5 13 14;";
 
 static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
 {
@@ -222,6 +225,36 @@ void rejects_register_allocation_for_an_unrecognized_abi(void)
 {
     rejects(arm_linux, "platform linux aarch64 aapcs64;",
             "platform linux aarch64 other;", 0, 0);
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void reads_x86_preserved_only_registers(void)
+{
+    assert(checks::parse_edited(&target, x86, 0, x86_final_rule, x86_preserved_pool, 0, 0));
+    assert(target.registers.leaf == 0 && target.registers.preserved == ((1ULL << 3) | (1ULL << 5) |
+                                                                      (1ULL << 13) | (1ULL << 14)));
+}
+
+#test[exit=1, stderr="invalid or overlapping preserved allocation register"]
+#mutate[module target_module, bitwise, unary]
+void rejects_x86_preserved_register_outside_the_abi(void)
+{
+    rejects(x86, x86_final_rule, x86_preserved_pool, "abi.call.preserved 3 5 13 14;", "abi.call.preserved 16;");
+}
+
+#test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_x86_preserved_pool_for_an_unrecognized_abi(void)
+{
+    rejects(x86, x86_final_rule, x86_preserved_pool, "platform linux x86_64 sysv;", "platform linux x86_64 other;");
+}
+
+#test[exit=1, stderr="leaf register allocation requires add.wrap.i64.imm"]
+#mutate[module target_module, unary]
+void rejects_x86_preserved_pool_without_a_copy_rule(void)
+{
+    rejects(x86, x86_final_rule, x86_preserved_pool, "rule add.wrap.i64.imm", "rule test.add.wrap.i64.imm");
 }
 
 #test[exit=1, stderr="invalid or overlapping preserved allocation register"]
