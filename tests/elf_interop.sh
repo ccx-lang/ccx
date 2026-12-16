@@ -26,6 +26,54 @@ run_elf()
     test "$status" -eq 42
 }
 
+verify_x86_leaf_allocation()
+{
+    cp "targets/$profile.target" "$tmp/leaf.target"
+    cp "targets/$profile.target.reloc" "$tmp/leaf.target.reloc"
+    printf '\nabi.call.preserved 13 14;\n' >> "$tmp/leaf.target"
+    cat > "$tmp/leaf-wrapper.ir" <<'SOURCE'
+ir 1
+target x86-64-linux-lp64
+extern @mix(%value: i64, %shift: i64, %divisor: i64, %extra: i64) -> i64;
+func @wrap(%value: i64, %shift: i64, %divisor: i64, %extra: i64) -> i64 {
+entry:
+  %ret = call i64 @mix(%value, %shift, %divisor, %extra)
+  ret %ret
+}
+SOURCE
+    "$ccx" -O1 --target="$profile" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper-base.o"
+    "$ccx" -O1 --target-file="$tmp/leaf.target" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper.o"
+    cmp "$tmp/wrapper-base.o" "$tmp/wrapper.o"
+    "$clang" --target=x86_64-linux-gnu -c tests/interop/elf/x86_sysv_leaf_probe.s -o "$tmp/leaf-probe.o"
+    for profile_opt in O0 O1; do
+        "$ccx" "-$profile_opt" --target="$profile" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+            -o "$tmp/leaf-base-$profile_opt.o"
+        "$ccx" "-$profile_opt" --target-file="$tmp/leaf.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+            -o "$tmp/leaf-preserved-$profile_opt.o"
+        "$ccx" --target="$profile" --emit=exe "$tmp/leaf-probe.o" "$tmp/wrapper.o" "$tmp/leaf-preserved-$profile_opt.o" \
+            -o "$tmp/leaf-exe"
+        run_elf "$tmp/leaf-exe"
+    done
+    cmp "$tmp/leaf-base-O0.o" "$tmp/leaf-preserved-O0.o"
+    if cmp -s "$tmp/leaf-base-O1.o" "$tmp/leaf-preserved-O1.o"; then exit 1; fi
+
+    sed '/^insn shl\.cl /s/implicit.use(1)/implicit.use(1, 13, 14)/' "$tmp/leaf.target" > "$tmp/leaf-filtered.target"
+    grep -q '^insn shl\.cl .*implicit.use(1, 13, 14)' "$tmp/leaf-filtered.target"
+    sed '/^abi\.call\.preserved /d' "$tmp/leaf-filtered.target" > "$tmp/leaf-filtered-base.target"
+    for leaf_profile in leaf-filtered leaf-filtered-base; do
+        cp "targets/$profile.target.reloc" "$tmp/$leaf_profile.target.reloc"
+        "$ccx" -O1 --target-file="$tmp/$leaf_profile.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+            -o "$tmp/$leaf_profile.o"
+    done
+    cmp "$tmp/leaf-filtered.o" "$tmp/leaf-filtered-base.o"
+
+    for invalid_regs in '13 13' '12' '8'; do
+        sed "s/^abi\.call\.preserved 13 14;/abi.call.preserved $invalid_regs;/" "$tmp/leaf.target" > "$tmp/invalid-leaf.target"
+        if "$ccx" target check "$tmp/invalid-leaf.target" > "$tmp/invalid-leaf.log" 2>&1; then exit 1; fi
+        grep -q 'invalid or overlapping preserved allocation register' "$tmp/invalid-leaf.log"
+    done
+}
+
 for arch in riscv64 aarch64 x86_64; do
     set --
     case "$arch" in
@@ -50,6 +98,7 @@ for arch in riscv64 aarch64 x86_64; do
     runnable=1
     runner=
     if find_linux_runner "$arch"; then runner=$linux_runner; else runnable=0; fi
+    if [ "$arch" = x86_64 ]; then verify_x86_leaf_allocation; fi
     "$ccx" --target="$profile" --emit=obj tests/interop/elf/elf_abi.ccx -o "$tmp/ccx.o"
     for opt in 0 2; do
         "$clang" --target="$arch-linux-gnu" -O"$opt" -g -fno-pic -fno-pie -fno-stack-protector \
