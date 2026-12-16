@@ -103,7 +103,7 @@ verify_x86_call_allocation()
 {
     call_target=$1
     call_fixture=tests/ir/x86_sysv_call_registers.ir
-    "$clang" --target=x86_64-linux-gnu -c tests/interop/elf/x86_sysv_call_probe.s -o "$tmp/call-probe.o"
+    "$clang" --target=x86_64-linux-gnu -c tests/interop/x86_sysv_call_probe.S -o "$tmp/call-probe.o"
     for call_opt in O0 O1; do
         "$ccx" "-$call_opt" --target="$profile" --emit=obj "$call_fixture" -o "$tmp/call-base-$call_opt.o"
         "$ccx" "-$call_opt" --target-file="$call_target" --emit=obj "$call_fixture" -o "$tmp/call-$call_opt.o"
