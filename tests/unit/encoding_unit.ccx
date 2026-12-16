@@ -231,6 +231,44 @@ export extern "C" const char *verify_aarch64_encoding(types::Target *target, typ
     return 0;
 }
 
+/* The Linux, Mach-O and COFF targets share the x86-64 instruction table. */
+static const char *verify_x86_register_effects(const types::Target *target)
+{
+    static const struct {
+        const char *instruction;
+        unsigned role, reads, clobbers;
+    } effects[] = {
+        {"shl.cl.d", types::OPERAND_READ | types::OPERAND_WRITE, 2, 0},
+        {"shr.cl.d", types::OPERAND_READ | types::OPERAND_WRITE, 2, 0},
+        {"sar.cl.d", types::OPERAND_READ | types::OPERAND_WRITE, 2, 0},
+        {"shl.cl", types::OPERAND_READ | types::OPERAND_WRITE, 2, 0},
+        {"shr.cl", types::OPERAND_READ | types::OPERAND_WRITE, 2, 0},
+        {"sar.cl", types::OPERAND_READ | types::OPERAND_WRITE, 2, 0},
+        {"div.d", types::OPERAND_READ, 5, 5}, {"idiv.d", types::OPERAND_READ, 5, 5},
+        {"div", types::OPERAND_READ, 5, 5}, {"idiv", types::OPERAND_READ, 5, 5},
+        {"cdq", 0, 1, 4}, {"cqo", 0, 1, 4}
+    };
+    const types::TargetRegisterClasses *classes = &target->register_classes;
+    if (classes->count != 1 || abi::strcmp(classes->entries[0].name, "gpr") ||
+        classes->entries[0].members != 0xffff)
+        return "x86-64 general-purpose register class";
+    for (unsigned i = 0; i < sizeof effects / sizeof effects[0]; ++i) {
+        unsigned j;
+        for (j = 0; j < target->instructions.count; ++j)
+            if (!abi::strcmp(target->instructions.entries[j].name, effects[i].instruction))
+                break;
+        if (j == target->instructions.count)
+            return "x86-64 instruction with register effects";
+        const types::Instruction *insn = &target->instructions.entries[j];
+        unsigned role = effects[i].role;
+        if (insn->argc != (role != 0) || insn->operand_classes[0] != (role != 0) ||
+            insn->operand_roles[0] != role || insn->implicit_uses != effects[i].reads ||
+            insn->implicit_clobbers != effects[i].clobbers)
+            return effects[i].instruction;
+    }
+    return nullptr;
+}
+
 /* x86-64: signed char, seven-byte instructions and calls relative to their end. */
 export extern "C" const char *verify_x86_64_encoding(types::Target *target, types::Code *code)
 {
@@ -239,6 +277,9 @@ export extern "C" const char *verify_x86_64_encoding(types::Target *target, type
     types::int64_t args[types::MAX_OPERANDS] = {9, -2};
     const types::Rule *rule;
     load(target, "targets/x86-64-linux-lp64.target");
+    const char *register_error = verify_x86_register_effects(target);
+    if (register_error)
+        return register_error;
     if (abi::target_layout(target) != 0x01040808)
         return "x86-64 layout with signed char";
     rule = abi::target_rule(target, "const");
@@ -326,6 +367,11 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             return "Linux targets read ELF relocations and keep no Mach-O profile";
         abi::host_resize(table, 0);
         load(target, targets[i].path);
+        if (i == 1) {
+            const char *register_error = verify_x86_register_effects(target);
+            if (register_error)
+                return register_error;
+        }
         if (target->format != types::OBJECT_MACHO || target->machine != targets[i].machine ||
             target->min_os != 0x0b0000 || abi::target_layout(target) != 0x01040808)
             return "Mach-O target header";
@@ -503,6 +549,9 @@ export extern "C" const char *verify_target_variants(types::Target *target)
         target->long_size != 8 || abi::target_layout(target) != 0x00040808)
         return "explicit eight-byte long retains the LP64 layout ID";
     load(target, "targets/x86-64-windows-llp64.target");
+    const char *register_error = verify_x86_register_effects(target);
+    if (register_error)
+        return register_error;
     if (target->format != types::OBJECT_COFF || !target->win64 || target->machine != 0x8664 ||
         target->call_reloc != 4 || target->addr_hi_reloc != 4 || target->absolute_reloc != 1 ||
         abi::target_layout(target) != 0x03040408 || target->elf_reloc_count || target->import_count ||

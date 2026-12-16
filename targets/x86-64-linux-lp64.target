@@ -1,5 +1,6 @@
 # x86-64 Linux, System V integer and pointer ABI.
-target x86-64-linux-lp64 1;
+# Encoding order starts with RAX, RCX and RDX. ABI pools are target-specific.
+target x86-64-linux-lp64 2;
 endian little;
 platform linux x86_64 sysv;
 elf 62 0;
@@ -55,6 +56,8 @@ syscall SYS_SCHED_GETAFFINITY 204;
 
 
 syscall SYS_HOST_STATX 332;
+regclass gpr (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+
 insn const 0x00000000c0c748 size 7 (u 4 0, s 32 0) { 0 1 0 3; 16 3 0 0; 24 32 1 0; }
 insn mov.d 0xc08940 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn add.d 0xc00140 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
@@ -64,11 +67,11 @@ insn or.d 0xc00940 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0;
 insn xor.d 0xc03140 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn mul.d 0xc0af0f40 size 4 (u 4 0, u 4 0) { 0 1 1 3; 2 1 0 3; 24 3 1 0; 27 3 0 0; }
 insn add.imm.d 0x00000000c08140 size 7 (u 4 0, s 32 0) { 0 1 0 3; 16 3 0 0; 24 32 1 0; }
-insn shl.cl.d 0xe0d340 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn shr.cl.d 0xe8d340 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn sar.cl.d 0xf8d340 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn div.d 0xf0f740 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn idiv.d 0xf8f740 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
+insn shl.cl.d 0xe0d340 size 3 (u 4 0 reg gpr use.def) implicit.use(1) { 0 1 0 3; 16 3 0 0; }
+insn shr.cl.d 0xe8d340 size 3 (u 4 0 reg gpr use.def) implicit.use(1) { 0 1 0 3; 16 3 0 0; }
+insn sar.cl.d 0xf8d340 size 3 (u 4 0 reg gpr use.def) implicit.use(1) { 0 1 0 3; 16 3 0 0; }
+insn div.d 0xf0f740 size 3 (u 4 0 reg gpr use) implicit.use(0, 2) implicit.clobber(0, 2) { 0 1 0 3; 16 3 0 0; }
+insn idiv.d 0xf8f740 size 3 (u 4 0 reg gpr use) implicit.use(0, 2) implicit.clobber(0, 2) { 0 1 0 3; 16 3 0 0; }
 insn mov 0xc08948 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn add 0xc00148 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn sub 0xc02948 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
@@ -77,11 +80,11 @@ insn or 0xc00948 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn xor 0xc03148 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn mul 0xc0af0f48 size 4 (u 4 0, u 4 0) { 0 1 1 3; 2 1 0 3; 24 3 1 0; 27 3 0 0; }
 insn add.imm 0x00000000c08148 size 7 (u 4 0, s 32 0) { 0 1 0 3; 16 3 0 0; 24 32 1 0; }
-insn shl.cl 0xe0d348 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn shr.cl 0xe8d348 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn sar.cl 0xf8d348 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn div 0xf0f748 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn idiv 0xf8f748 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
+insn shl.cl 0xe0d348 size 3 (u 4 0 reg gpr use.def) implicit.use(1) { 0 1 0 3; 16 3 0 0; }
+insn shr.cl 0xe8d348 size 3 (u 4 0 reg gpr use.def) implicit.use(1) { 0 1 0 3; 16 3 0 0; }
+insn sar.cl 0xf8d348 size 3 (u 4 0 reg gpr use.def) implicit.use(1) { 0 1 0 3; 16 3 0 0; }
+insn div 0xf0f748 size 3 (u 4 0 reg gpr use) implicit.use(0, 2) implicit.clobber(0, 2) { 0 1 0 3; 16 3 0 0; }
+insn idiv 0xf8f748 size 3 (u 4 0 reg gpr use) implicit.use(0, 2) implicit.clobber(0, 2) { 0 1 0 3; 16 3 0 0; }
 insn cmp 0xc03948 size 3 (u 4 0, u 4 0) { 0 1 0 3; 2 1 1 3; 16 3 0 0; 19 3 1 0; }
 insn movsxd 0xc06348 size 3 (u 4 0, u 4 0) { 0 1 1 3; 2 1 0 3; 16 3 1 0; 19 3 0 0; }
 insn movsx.b 0xc0be0f48 size 4 (u 4 0, u 4 0) { 0 1 1 3; 2 1 0 3; 24 3 1 0; 27 3 0 0; }
@@ -108,8 +111,8 @@ insn call 0x00000000e8 size 5 (s 32 0) { 8 32 0 0; }
 insn jmp 0x00000000e9 size 5 (s 32 0) { 8 32 0 0; }
 insn jz 0x00000000840f size 6 (s 32 0) { 16 32 0 0; }
 insn call.indirect 0xd0ff40 size 3 (u 4 0) { 0 1 0 3; 16 3 0 0; }
-insn cdq 0x99 size 1 () {  }
-insn cqo 0x9948 size 2 () {  }
+insn cdq 0x99 size 1 () implicit.use(0) implicit.clobber(2) {  }
+insn cqo 0x9948 size 2 () implicit.use(0) implicit.clobber(2) {  }
 insn ret 0xc3 size 1 () {  }
 insn syscall 0x050f size 2 () {  }
 insn trap 0x0b0f size 2 () {  }
