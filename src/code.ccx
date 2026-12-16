@@ -5,7 +5,8 @@ import ccx.types as types;
 import ccx.abi as abi;
 
 typedef struct {
-    unsigned reg, slot;
+    unsigned reg_index; /* One based, with zero for a stack or unassigned location. */
+    unsigned slot;
 } ValueLocation;
 
 typedef struct {
@@ -103,7 +104,12 @@ typedef struct Emitter {
 } Emitter;
 
 enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
-enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
+enum { PHYSICAL_REGISTERS = 64 };
+enum {
+    COPY_MATERIALIZE = 0,
+    COPY_STACK_BASE = PHYSICAL_REGISTERS + 1,
+    COPY_SAVED = COPY_STACK_BASE + types::MAX_VALUES
+};
 enum { EDGE_COPY_VALUE, EDGE_COPY_SAVE, EDGE_COPY_SAVED };
 enum { OPERAND_SCRATCH, OPERAND_ASSIGNED };
 
@@ -132,7 +138,7 @@ typedef struct {
 typedef struct MachineCopyCoalescing {
     LiveInterval *intervals;
     ValueLocation *locations;
-    unsigned assigned[64];
+    unsigned assigned[PHYSICAL_REGISTERS];
     unsigned count;
     int indexed;
 } MachineCopyCoalescing;
@@ -590,24 +596,25 @@ static int parameter_live_after_result(const types::Function *f, const LiveBlock
 impl MachineCopyCoalescing {
     int can_coalesce(unsigned id, unsigned parameter, types::uint64_t preserved)
     {
-        unsigned old = self->locations[id].reg, reg = self->locations[parameter].reg;
+        unsigned old = self->locations[id].reg_index, destination = self->locations[parameter].reg_index;
         const LiveInterval *result = &self->intervals[id];
-        if (!old || !reg || old == reg || (result->across_call && !(preserved & (1ULL << reg))))
+        if (!old || !destination || old == destination ||
+            (result->across_call && !(preserved & (1ULL << (destination - 1)))))
             return 0;
 
         if (!self->indexed) {
             for (unsigned i = 0; i < self->count; ++i) {
-                unsigned assigned_reg = self->locations[i].reg;
-                if (assigned_reg) {
-                    self->intervals[i].next = self->assigned[assigned_reg];
-                    self->assigned[assigned_reg] = i + 1;
+                unsigned index = self->locations[i].reg_index;
+                if (index) {
+                    self->intervals[i].next = self->assigned[index - 1];
+                    self->assigned[index - 1] = i + 1;
                 }
             }
             self->indexed = 1;
         }
 
         /* Only the copy destination may overlap the result's interval. */
-        for (unsigned other = self->assigned[reg]; other; other = self->intervals[other - 1].next) {
+        for (unsigned other = self->assigned[destination - 1]; other; other = self->intervals[other - 1].next) {
             const LiveInterval *occupant = &self->intervals[other - 1];
             if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
                 return 0;
@@ -618,14 +625,14 @@ impl MachineCopyCoalescing {
     void coalesce(unsigned id, unsigned parameter)
     {
         LiveInterval *result = &self->intervals[id];
-        unsigned old = self->locations[id].reg, reg = self->locations[parameter].reg;
-        unsigned *link = &self->assigned[old];
+        unsigned old = self->locations[id].reg_index, destination = self->locations[parameter].reg_index;
+        unsigned *link = &self->assigned[old - 1];
         while (*link != id + 1)
             link = &self->intervals[*link - 1].next;
         *link = result->next;
-        result->next = self->assigned[reg];
-        self->assigned[reg] = id + 1;
-        self->locations[id].reg = reg;
+        result->next = self->assigned[destination - 1];
+        self->assigned[destination - 1] = id + 1;
+        self->locations[id].reg_index = destination;
     }
 }
 
@@ -707,7 +714,7 @@ static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
     unsigned words = (f->definitions + 63) / 64;
     int found = 0;
     for (unsigned id = 0; id < f->definitions; ++id)
-        if (!locations[id].reg && !intervals[id].elided && !stack_object(f, id))
+        if (!locations[id].reg_index && !intervals[id].elided && !stack_object(f, id))
             spilled[id / 64] |= 1ULL << (id % 64);
     for (unsigned b = 0; b < f->blocks; ++b) {
         int repeats = -1;
@@ -729,28 +736,27 @@ static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
 impl MachineRegisterScan {
     unsigned assign(unsigned *active, unsigned id, unsigned point, types::uint64_t available)
     {
-        types::uint64_t mask = available >> 1;
-        for (unsigned reg = 1; mask; ++reg, mask >>= 1)
-            if ((mask & 1) && (!active[reg] || self->intervals[active[reg] - 1].last < point)) {
+        for (unsigned reg = 0; available; ++reg, available >>= 1)
+            if ((available & 1) && (!active[reg] || self->intervals[active[reg] - 1].last < point)) {
                 active[reg] = id;
-                self->locations[id - 1].reg = reg;
-                return reg;
+                self->locations[id - 1].reg_index = reg + 1;
+                return reg + 1;
             }
         return 0;
     }
 
     int assign_initial(const types::TargetRegisters *registers, types::uint64_t *unused_preserved)
     {
-        unsigned active[64] = {0};
+        unsigned active[PHYSICAL_REGISTERS] = {0};
         int has_spills = 0;
         *unused_preserved = registers->preserved;
         for (unsigned point = 0; point < self->points; ++point)
             for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
                 types::uint64_t mask = self->intervals[id - 1].across_call ? registers->preserved : registers->leaf;
                 /* Each value keeps its assigned location for its entire interval. */
-                unsigned reg = self->assign(active, id, point, mask);
-                if (reg)
-                    *unused_preserved &= ~(1ULL << reg);
+                unsigned index = self->assign(active, id, point, mask);
+                if (index)
+                    *unused_preserved &= ~(1ULL << (index - 1));
                 else
                     has_spills = 1;
             }
@@ -760,11 +766,11 @@ impl MachineRegisterScan {
     /* Reuse only preserved registers untouched by the initial allocation. */
     void reuse_preserved(types::uint64_t available, const types::uint64_t *selected)
     {
-        unsigned active[64] = {0};
+        unsigned active[PHYSICAL_REGISTERS] = {0};
         for (unsigned point = 0; point < self->points; ++point)
             for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
                 unsigned index = id - 1;
-                if (self->locations[index].reg || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
+                if (self->locations[index].reg_index || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
                     continue;
                 self->assign(active, id, point, available);
             }
@@ -813,10 +819,11 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
     types::uint64_t free_registers = registers->leaf;
     for (unsigned id = 0; id < f->definitions; ++id) {
-        unsigned reg = locations[id].reg;
-        if (reg) {
-            emitter->preserved |= registers->preserved & (1ULL << reg);
-            free_registers &= ~(1ULL << reg);
+        unsigned index = locations[id].reg_index;
+        if (index) {
+            types::uint64_t bit = 1ULL << (index - 1);
+            emitter->preserved |= registers->preserved & bit;
+            free_registers &= ~bit;
         } else if (!intervals[id].elided)
             locations[id].slot = slots++;
     }
@@ -1444,23 +1451,23 @@ impl Emitter {
 
     void read_location(source::Location loc, unsigned id, unsigned reg)
     {
-        if (self->locations && self->locations[id].reg)
-            self->move_register(loc, reg, self->locations[id].reg);
+        if (self->locations && self->locations[id].reg_index)
+            self->move_register(loc, reg, self->locations[id].reg_index - 1);
         else
             self->stack_load(loc, reg, self->slot(id));
     }
 
     void write_location(source::Location loc, unsigned id, unsigned reg)
     {
-        if (self->locations && self->locations[id].reg)
-            self->move_register(loc, self->locations[id].reg, reg);
+        if (self->locations && self->locations[id].reg_index)
+            self->move_register(loc, self->locations[id].reg_index - 1, reg);
         else
             self->stack_store(loc, reg, self->slot(id), 0);
     }
 
     unsigned assigned_register(unsigned id, unsigned fallback)
     {
-        return self->locations && self->locations[id].reg ? self->locations[id].reg : fallback;
+        return self->locations && self->locations[id].reg_index ? self->locations[id].reg_index - 1 : fallback;
     }
 
     unsigned value_register(const types::Value *v, unsigned reg, int mode)
@@ -1469,8 +1476,8 @@ impl Emitter {
             unsigned index = (unsigned)v->data.definition - 1;
             if (stack_object(self->function, index))
                 self->stack_address(v->loc, reg, self->objects[index]);
-            else if (mode != OPERAND_SCRATCH && self->locations[index].reg)
-                return self->locations[index].reg;
+            else if (mode != OPERAND_SCRATCH && self->locations[index].reg_index)
+                return self->locations[index].reg_index - 1;
             else
                 self->read_location(v->loc, index, reg);
         } else {
@@ -2703,8 +2710,8 @@ impl Emitter {
 
     unsigned location_id(unsigned id) const
     {
-        unsigned reg = self->locations[id].reg;
-        return reg ? reg : 64 + self->locations[id].slot;
+        unsigned index = self->locations[id].reg_index;
+        return index ? index : COPY_STACK_BASE + self->locations[id].slot;
     }
 
     void parallel_copy(const types::Edge *edge, const types::Block *block, source::Location loc)
@@ -2731,12 +2738,12 @@ impl Emitter {
                 self->read_location(loc, id, save);
                 continue;
             }
-            unsigned reg = self->locations[id].reg ? self->locations[id].reg : scratch;
+            unsigned reg = self->assigned_register(id, scratch);
             if (copy->kind == EDGE_COPY_SAVED)
                 self->move_register(loc, reg, save);
             else
                 self->read_value(&edge->args[copy->argument], reg);
-            if (!self->locations[id].reg)
+            if (!self->locations[id].reg_index)
                 self->write_location(loc, id, reg);
         }
     }
