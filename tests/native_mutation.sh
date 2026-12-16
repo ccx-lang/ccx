@@ -346,7 +346,7 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (580 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (593 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -366,7 +366,7 @@ ccx.target::parse_register_class div.u.i64 -> mul.wrap.i64
 ccx.target::parse_register_class lt.u -> lt-or-equal
 ccx.target::parse_register_class lt.u -> lt-or-equal
 ccx.target::parse_register_class lt.u -> lt-or-equal
-ccx.target::parse_register_class mul.wrap.i64 -> add.wrap.i64
+ccx.target::parse_register_operand shr.u.i64 -> shr.s.i64
 ccx.target::parse_rule lt.u -> lt-or-equal
 ccx.target::parse_stack_adjustment shl.i64 -> shr.u.i64
 ccx.target::read_elf_relocations add.wrap.i64 -> sub.wrap.i64
@@ -390,7 +390,9 @@ expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or
     ' ccx\.target::parse_register_list shl\.i64 -> shr\.u\.i64 by tests\.encoding::encodes_riscv64' \
     ' ccx\.target::parse_register_list or\.i64 -> and\.i64 by tests\.encoding::encodes_riscv64' \
     ' ccx\.target::parse_register_class mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::encodes_riscv64' \
-    ' ccx\.target::parse_register_class add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.encoding::rejects_duplicate_register_class' \
+    ' ccx\.target::register_class_id add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.encoding::encodes_riscv64' \
+    ' ccx\.target::parse_register_operand lt\.u -> lt-or-equal by tests\.encoding::encodes_riscv64' \
+    ' ccx\.target::parse_register_operand or\.i32 -> and\.i32 by tests\.encoding::encodes_riscv64' \
     ' target_rule ret -> ret null by ' ' put_le add\.wrap\.i32 1 -> add\.wrap\.i32 2 by '
 # The loop counter of put_le no longer becomes `i + 0`, which only a timeout could kill.
 reject_text 'put_le add.wrap.i32 1 -> add.wrap.i32 0'

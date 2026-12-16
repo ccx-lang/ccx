@@ -528,10 +528,13 @@ export extern "C" const char *verify_target_variants(types::Target *target)
                       "regclass call (3);\nregclass high (63);\nregclass index (4, 5);\n"
                       "regclass frame (0);\nregclass saved (6, 7);\nregclass arg (3, 6);\n"
                       "regclass fixed (12);\nregclass mixed (3, 63);\n"
+                      "insn probe 0x05 size 3 (u 3 0 reg index def, u 3 0 reg saved use, u 3 0 reg frame use.def, u 3 0)"
+                      " { 8 3 0 0; 11 3 1 0; 14 3 2 0; 17 3 3 0; }\n"
+                      "insn probe.full 0x06 size 2 (u 6 0 reg high use) { 8 6 0 0; }\n"
                       "insn ret 0x01 size 1 () implicit.use(0, 3) implicit.clobber(3, 63) {}"))
         return "implicit register fixture";
     const types::Rule *rule = abi::target_rule(target, "return");
-    if (!rule || target->description_version != 2)
+    if (!rule || target->description_version != 2 || rule->steps[0].instruction < 2)
         return "version two target description";
     const types::TargetRegisterClasses *classes = &target->register_classes;
     if (classes->count != 9 || classes->capacity != 16 ||
@@ -541,12 +544,23 @@ export extern "C" const char *verify_target_variants(types::Target *target)
     const types::Instruction *insn = &target->instructions.entries[rule->steps[0].instruction];
     if (insn->implicit_uses != 9 || insn->implicit_clobbers != (8ULL | (1ULL << 63)))
         return "instruction implicit register sets";
+    const types::Instruction *probe = insn - 2;
+    if (abi::strcmp(probe->name, "probe") || probe->argc != 4 ||
+        probe->operand_roles[0] != types::OPERAND_WRITE || probe->operand_classes[0] != 4 ||
+        probe->operand_roles[1] != types::OPERAND_READ || probe->operand_classes[1] != 6 ||
+        probe->operand_roles[2] != (types::OPERAND_READ | types::OPERAND_WRITE) || probe->operand_classes[2] != 5 ||
+        probe->operand_roles[3] || probe->operand_classes[3])
+        return "explicit operand roles and register classes";
+    ++probe;
+    if (abi::strcmp(probe->name, "probe.full") || probe->operand_roles[0] != types::OPERAND_READ ||
+        probe->operand_classes[0] != 3)
+        return "six-bit operand accepts the highest register ID";
     load(target, legacy);
     rule = abi::target_rule(target, "return");
     if (!rule || target->description_version != 1)
         return "legacy target description version";
     insn = &target->instructions.entries[rule->steps[0].instruction];
-    if (insn->implicit_uses || insn->implicit_clobbers ||
+    if (insn->implicit_uses || insn->implicit_clobbers || insn->operand_classes[0] || insn->operand_roles[0] ||
         target->register_classes.count || target->register_classes.entries)
         return "legacy target has no register class or implicit register declarations";
     return 0;
