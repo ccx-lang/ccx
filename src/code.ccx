@@ -1446,8 +1446,17 @@ impl Emitter {
 
     void move_register(source::Location loc, unsigned destination, unsigned source)
     {
-        if (destination != source)
-            self->emit("add.wrap.i64.imm", loc, destination, source);
+        if (destination == source)
+            return;
+        const types::TargetRules *rules = &self->target->rules;
+        if (rules->register_move) {
+            const types::Rule *rule = &rules->entries[rules->register_move - 1];
+            if (self->fits_operands(rule, destination, source, 0)) {
+                self->emit_rule(rule, loc, destination, source, 0, 0);
+                return;
+            }
+        }
+        self->emit("add.wrap.i64.imm", loc, destination, source);
     }
 
     void read_location(source::Location loc, unsigned id, unsigned reg)

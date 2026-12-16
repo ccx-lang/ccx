@@ -346,7 +346,7 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (610 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (613 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -386,6 +386,7 @@ implicit_steps=$(anchor src/target.ccx 'step < rule->count' 'step < rule->count'
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
     "^KILLED [0-9]+ src/target\\.ccx:$implicit_steps ccx\\.target::validate_rules lt\\.u -> lt-or-equal by tests\\.encoding::encodes_riscv64 " \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
+    ' ccx\.target::validate_rules add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.encoding::reads_and_resets_the_register_move_rule' \
     ' ccx\.target::aarch64_darwin_optimizations ret -> ret 1 by tests\.encoding::rejects_register_allocation_for_an_unrecognized_abi' \
     ' ccx\.target::x86_64_elf_sysv ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \
     ' ccx\.target::parse_preserved_registers and\.i64 -> or\.i64 by tests\.encoding::rejects_x86_preserved_register_outside_the_abi' \

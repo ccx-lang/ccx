@@ -664,6 +664,16 @@ static void validate_rules(types::Target *t, source::Location loc)
     if (!t->rip_address && (abi::target_bytes(t, abi::target_rule(t, "addr.high")) != 4 ||
                             abi::target_bytes(t, abi::target_rule(t, "addr.low")) != 4))
         abi::fail(loc, "paired address relocation requires two four-byte instructions", nullptr);
+    const types::Rule *register_move = abi::target_rule(t, "register.move");
+    t->rules.register_move = 0;
+    if (register_move) {
+        if (register_move->count != 1 || rule_inputs(t, register_move) != 3)
+            abi::fail(loc, "register.move requires one instruction with two input bindings", t->name);
+        const types::Instruction *instruction = &t->instructions.entries[register_move->steps[0].instruction];
+        if (instruction->implicit_uses || instruction->implicit_clobbers)
+            abi::fail(loc, "register.move cannot have implicit register effects", t->name);
+        t->rules.register_move = (unsigned)(register_move - t->rules.entries) + 1;
+    }
     types::uint64_t implicit_registers = 0;
     for (i = 0; i < t->rules.count; ++i) {
         const types::Rule *rule = &t->rules.entries[i];
