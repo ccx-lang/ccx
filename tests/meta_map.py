@@ -563,6 +563,60 @@ yes:
         assert (plain.read_bytes() == hinted.read_bytes()) == (copies == 320), (hot, copies)
 
 
+def check_terminal_suffix_hints(compiler, root):
+    source, output, sidecar = (root / name for name in ("suffix.ir", "suffix", "suffix.map"))
+    for target in ("aarch64-linux-lp64", "aarch64-macos-lp64", "x86-64-linux-lp64"):
+        for entry_target, expected_exit in (("bypass", 81), ("no", 75)):
+            contents = f"""ir 1
+target {target}
+!1 = distinct src.construct {{kind: "return", loc: "suffix.ccx":10:1, key: {{ordinal: 2, symbol: "choose"}}}}
+!2 = distinct src.construct {{kind: "return", loc: "suffix.ccx":20:1, key: {{ordinal: 3, symbol: "choose"}}}}
+func @choose(%skip: i32, %value: i32) -> i32 {{
+entry:
+  cbr i32 %skip, {entry_target}, select
+bypass:
+  ret 23
+select:
+  %negative = cmp lt.s i32 %value, 0
+  cbr i32 %negative, yes, no
+no:
+  ret 17 !origin(!1)
+yes:
+  ret 41 !origin(!2)
+}}
+func @main() -> i32 {{
+entry:
+  %a = call i32 @choose(0, -6)
+  %b = call i32 @choose(0, 9)
+  %c = call i32 @choose(1, -7)
+  %sum = add.wrap.i32 %a, %b
+  %result = add.wrap.i32 %sum, %c
+  ret %result
+}}
+"""
+            hinted = contents.replace("yes, no\n", "yes, no !hint.prob(19:1)\n")
+            native = platform.machine() in ("arm64", "aarch64") and (
+                (sys.platform == "darwin" and "-macos-" in target) or
+                (sys.platform == "linux" and target == "aarch64-linux-lp64")
+            )
+            for mode in ("-O0", "-O1"):
+                command = [compiler, "--input=ir", mode, "--emit=exe", source, "-o", output]
+                source.write_text(contents)
+                subprocess.run(command, check=True)
+                baseline = output.read_bytes()
+                source.write_text(hinted)
+                subprocess.run([*command, f"--meta-map={sidecar}"], check=True)
+                image = output.read_bytes()
+                moved = mode == "-O1" and target.startswith("aarch64-") and entry_target == "bypass"
+                assert (image != baseline) == moved, (target, entry_target, mode)
+                rows = read_map(sidecar.read_text(), image, target, "vma", "suffix.ccx", module=source)
+                before, after = (min(row[0] for row in rows if row[5] == line) for line in (10, 20))
+                assert (after < before) == moved, (target, entry_target, mode, before, after)
+                if native:
+                    result = subprocess.run([output], check=False).returncode
+                    assert result == expected_exit, (target, entry_target, mode, result, expected_exit)
+
+
 def loop_hint_source(target):
     source = f"""ir 1
 target {target}
@@ -829,6 +883,7 @@ int main(int argc, char **argv)
         check_unmappable_origins(compiler, root)
         check_terminal_hints(compiler, root)
         check_hinted_short_branch_limits(compiler, root)
+        check_terminal_suffix_hints(compiler, root)
         check_loop_alignment(compiler, root)
         check_loop_alignment_capacity(compiler, root)
         check_loop_alignment_addend(compiler, root)

@@ -2489,29 +2489,47 @@ static int bind_machine_branches(Emitter *emitter, const MachineBranch *branches
 
 enum { TERMINAL_KEEP, TERMINAL_FOLD_TRUE, TERMINAL_SWAP };
 
-static unsigned terminal_layout(const types::Function *f, const CompareBranch *branches, const types::MetaPool *pool)
+static unsigned terminal_layout(const types::Module *m, const types::Function *f, const CompareBranch *branches,
+                                unsigned *layout_first)
 {
-    if (f->blocks != 3)
+    if (m->optimization != types::OPT_BASIC || f->blocks < 3 || *layout_first != f->blocks)
         return TERMINAL_KEEP;
-    const types::Operation *entry = &f->op[f->block[0].end - 1];
+    unsigned head = f->blocks - 3;
+    int flags = branches && branches[head].false_condition;
+    if (head && (!flags || !m->attributes))
+        return TERMINAL_KEEP;
+    const types::Operation *entry = &f->op[f->block[head].end - 1];
     if (entry->kind != types::CBR)
         return TERMINAL_KEEP;
     const types::Edge *yes = &entry->payload.edges[0], *no = &entry->payload.edges[1];
-    if (!((yes->block == 3 && no->block == 2) || (yes->block == 2 && no->block == 3)))
+    unsigned adjacent = head + 2, distant = head + 3;
+    if (!((yes->block == distant && no->block == adjacent) || (yes->block == adjacent && no->block == distant)))
         return TERMINAL_KEEP;
-    for (unsigned i = 1; i < 3; ++i) {
+    for (unsigned i = head + 1; i < f->blocks; ++i) {
         const types::Operation *term = &f->op[f->block[i].end - 1];
         if (term->kind != types::RET && term->kind != types::UNREACHABLE)
             return TERMINAL_KEEP;
     }
-    unsigned preferred = abi::ir_meta_preferred_edge(pool, entry->anchor, f->block[yes->block - 1].anchor,
+    unsigned preferred = abi::ir_meta_preferred_edge(m->attributes, entry->anchor, f->block[yes->block - 1].anchor,
                                                      f->block[no->block - 1].anchor);
-    if (branches && branches[0].false_condition) {
-        if (!yes->argc && !no->argc && ((preferred == 1 && yes->block == 3) || (preferred == 2 && no->block == 3)))
-            return TERMINAL_SWAP;
-        return TERMINAL_KEEP;
+    if (flags) {
+        if (yes->argc || no->argc || !preferred || entry->payload.edges[preferred - 1].block != distant)
+            return TERMINAL_KEEP;
+        if (head) {
+            types::IRGraph graph;
+            abi::ir_graph(&graph, f, 1);
+            /* Earlier edges to either tail would still target the old position. */
+            if (graph.next[graph.incoming[adjacent - 1] - 1] || graph.next[graph.incoming[distant - 1] - 1])
+                return TERMINAL_KEEP;
+        }
+        *layout_first = head;
+        return TERMINAL_SWAP;
     }
-    return yes->block == 3 && !no->argc && preferred != 2 ? TERMINAL_FOLD_TRUE : TERMINAL_KEEP;
+    if (!head && yes->block == distant && !no->argc && preferred != 2) {
+        *layout_first = head;
+        return TERMINAL_FOLD_TRUE;
+    }
+    return TERMINAL_KEEP;
 }
 
 static unsigned machine_loop_preheader(const types::Function *f, const CompareBranch *branches)
@@ -3201,18 +3219,19 @@ impl Emitter {
             self->literal_wide(f->loc, constant.reg, (types::uint64_t)constant.integer);
         }
 
-        unsigned terminal = m->optimization == types::OPT_BASIC ? terminal_layout(f, branches, m->attributes)
-                                                                 : TERMINAL_KEEP;
         unsigned preheader = branches ? machine_loop_preheader(f, branches) : f->blocks;
-        unsigned layout_first = terminal != TERMINAL_KEEP ? 0 : preheader;
+        unsigned layout_first = preheader;
+        unsigned terminal = terminal_layout(m, f, branches, &layout_first);
         unsigned layout_last = layout_first + 3 - (terminal != TERMINAL_KEEP);
-        unsigned terminal_branch = 0, layout_spans[4] = {0}, entry_gap = 0;
+        unsigned terminal_branch = 0, terminal_pending = 0, layout_spans[4] = {0}, entry_gap = 0;
         const MachineBranch *loop_branch = nullptr;
         const types::uint8_t no_bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
         for (b = 0; b < f->blocks; ++b) {
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
             unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
             offsets[b] = self->code->size;
+            if (b == layout_first)
+                terminal_pending = jump_count;
             if (b >= layout_first && b <= layout_last)
                 layout_spans[b - layout_first] = self->machine->count;
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
@@ -3320,7 +3339,7 @@ impl Emitter {
         if (terminal_branch)
             fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);
         if (terminal == TERMINAL_SWAP)
-            swap_flag_terminal_blocks(self, &pending[0], layout_spans[1], layout_spans[2], first_fix);
+            swap_flag_terminal_blocks(self, &pending[terminal_pending], layout_spans[1], layout_spans[2], first_fix);
         if (loop_branch)
             rotate_machine_loop(self, loop_branch, entry_gap, layout_spans, first_fix);
         f->size = self->code->size - f->offset;
