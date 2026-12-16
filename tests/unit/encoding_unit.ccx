@@ -249,6 +249,8 @@ static const char *verify_x86_register_effects(const types::Target *target)
         {"cdq", 0, 1, 4}, {"cqo", 0, 1, 4}
     };
     const types::TargetRegisterClasses *classes = &target->register_classes;
+    if (target->rules.implicit_registers != 7)
+        return "x86-64 fixed registers across the rule set";
     if (classes->count != 1 || abi::strcmp(classes->entries[0].name, "gpr") ||
         classes->entries[0].members != 0xffff)
         return "x86-64 general-purpose register class";
@@ -578,7 +580,7 @@ export extern "C" const char *verify_target_variants(types::Target *target)
                       "regclass frame (0);\nregclass saved (6, 7);\nregclass arg (3, 6);\n"
                       "regclass fixed (12);\nregclass mixed (3, 63);\n"
                       "insn probe 0x05 size 3 (u 3 0 reg index def, u 3 0 reg saved use, u 3 0 reg frame use.def, u 3 0)"
-                      " { 8 3 0 0; 11 3 1 0; 14 3 2 0; 17 3 3 0; }\n"
+                      " implicit.clobber(12) { 8 3 0 0; 11 3 1 0; 14 3 2 0; 17 3 3 0; }\n"
                       "insn probe.full 0x06 size 2 (u 6 0 reg high use) { 8 6 0 0; }\n"
                       "insn ret 0x01 size 1 () implicit.use(0, 3) implicit.clobber(3, 63) {}"))
         return "implicit register fixture";
@@ -593,6 +595,9 @@ export extern "C" const char *verify_target_variants(types::Target *target)
     const types::Instruction *insn = &target->instructions.entries[rule->steps[0].instruction];
     if (insn->implicit_uses != 9 || insn->implicit_clobbers != (8ULL | (1ULL << 63)))
         return "instruction implicit register sets";
+    /* Reading an unused step slot would incorrectly pick up the first instruction's clobber. */
+    if (target->rules.implicit_registers != (9ULL | (1ULL << 63)))
+        return "implicit register sets include only declared rule steps";
     const types::Instruction *probe = insn - 2;
     if (abi::strcmp(probe->name, "probe") || probe->argc != 4 ||
         probe->operand_roles[0] != types::OPERAND_WRITE || probe->operand_classes[0] != 4 ||
@@ -610,7 +615,7 @@ export extern "C" const char *verify_target_variants(types::Target *target)
         return "legacy target description version";
     insn = &target->instructions.entries[rule->steps[0].instruction];
     if (insn->implicit_uses || insn->implicit_clobbers || insn->operand_classes[0] || insn->operand_roles[0] ||
-        target->register_classes.count || target->register_classes.entries)
+        target->register_classes.count || target->register_classes.entries || target->rules.implicit_registers)
         return "legacy target has no register class or implicit register declarations";
     return 0;
 }
