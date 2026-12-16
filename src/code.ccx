@@ -104,7 +104,18 @@ typedef struct Emitter {
 
 enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
 enum { COPY_MATERIALIZE = 0, COPY_SAVED = 64 + types::MAX_VALUES };
+enum { EDGE_COPY_VALUE, EDGE_COPY_SAVE, EDGE_COPY_SAVED };
 enum { OPERAND_SCRATCH, OPERAND_ASSIGNED };
+
+typedef struct {
+    types::uint8_t argument, kind;
+} MachineEdgeCopy;
+
+typedef struct {
+    /* Each argument can produce one move and break at most one cycle. */
+    MachineEdgeCopy actions[2 * types::MAX_ARGS];
+    unsigned count;
+} MachineEdgeCopyPlan;
 
 typedef struct {
     types::uint64_t use[LIVE_WORDS], def[LIVE_WORDS], in[LIVE_WORDS];
@@ -2591,6 +2602,48 @@ static void rotate_machine_loop(Emitter *emitter, const MachineBranch *branch, u
     bind_machine_transfer(emitter, test, condition, &backedge, new_test, new_body, 1, 1);
 }
 
+static void plan_machine_edge_copies(MachineEdgeCopyPlan *plan, unsigned argc,
+                                     unsigned *source, const unsigned *destination)
+{
+    unsigned active = 0;
+    plan->count = 0;
+    for (unsigned i = 0; i < argc; ++i)
+        if (source[i] != destination[i])
+            active |= 1U << i;
+
+    while (active) {
+        unsigned pending = active;
+        for (unsigned i = 0; i < argc; ++i) {
+            if (!(active & (1U << i)))
+                continue;
+            unsigned j;
+            for (j = 0; j < argc; ++j)
+                if ((active & (1U << j)) && destination[i] == source[j])
+                    break;
+            if (j != argc)
+                continue;
+
+            MachineEdgeCopy *copy = &plan->actions[plan->count++];
+            copy->argument = i;
+            copy->kind = source[i] == COPY_SAVED ? EDGE_COPY_SAVED : EDGE_COPY_VALUE;
+            active &= ~(1U << i);
+        }
+        if (active != pending)
+            continue;
+
+        /* Save the old destination of one move to open a cycle. */
+        unsigned i = 0;
+        while (!(active & (1U << i)))
+            ++i;
+        MachineEdgeCopy *copy = &plan->actions[plan->count++];
+        copy->argument = i;
+        copy->kind = EDGE_COPY_SAVE;
+        for (unsigned j = 0; j < argc; ++j)
+            if ((active & (1U << j)) && source[j] == destination[i])
+                source[j] = COPY_SAVED;
+    }
+}
+
 impl Emitter {
     void compare_flags(const types::Operation *op)
     {
@@ -2618,7 +2671,6 @@ impl Emitter {
     void parallel_copy(const types::Edge *edge, const types::Block *block, source::Location loc)
     {
         unsigned source[types::MAX_ARGS], destination[types::MAX_ARGS];
-        unsigned active = 0, scratch = self->target->scratch[0], save = self->target->scratch[1];
         for (unsigned i = 0; i < edge->argc; ++i) {
             const types::Value *value = &edge->args[i];
             source[i] = COPY_MATERIALIZE;
@@ -2628,40 +2680,25 @@ impl Emitter {
                     source[i] = self->location_id(id);
             }
             destination[i] = self->location_id(block->param_base + i);
-            if (source[i] != destination[i])
-                active |= 1U << i;
         }
-        while (active) {
-            unsigned pending = active;
-            for (unsigned i = 0; i < edge->argc; ++i) {
-                if (!(active & (1U << i)))
-                    continue;
-                unsigned j;
-                for (j = 0; j < edge->argc; ++j)
-                    if ((active & (1U << j)) && destination[i] == source[j])
-                        break;
-                if (j != edge->argc)
-                    continue;
-                unsigned id = block->param_base + i;
-                unsigned reg = self->locations[id].reg ? self->locations[id].reg : scratch;
-                if (source[i] == COPY_SAVED)
-                    self->move_register(loc, reg, save);
-                else
-                    self->read_value(&edge->args[i], reg);
-                if (!self->locations[id].reg)
-                    self->write_location(loc, id, reg);
-                active &= ~(1U << i);
-            }
-            if (active != pending)
+        MachineEdgeCopyPlan plan;
+        plan_machine_edge_copies(&plan, edge->argc, source, destination);
+
+        unsigned scratch = self->target->scratch[0], save = self->target->scratch[1];
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const MachineEdgeCopy *copy = &plan.actions[i];
+            unsigned id = block->param_base + copy->argument;
+            if (copy->kind == EDGE_COPY_SAVE) {
+                self->read_location(loc, id, save);
                 continue;
-            /* Save the old destination of one move to open a cycle. */
-            unsigned i = 0;
-            while (!(active & (1U << i)))
-                ++i;
-            self->read_location(loc, block->param_base + i, save);
-            for (unsigned j = 0; j < edge->argc; ++j)
-                if ((active & (1U << j)) && source[j] == destination[i])
-                    source[j] = COPY_SAVED;
+            }
+            unsigned reg = self->locations[id].reg ? self->locations[id].reg : scratch;
+            if (copy->kind == EDGE_COPY_SAVED)
+                self->move_register(loc, reg, save);
+            else
+                self->read_value(&edge->args[copy->argument], reg);
+            if (!self->locations[id].reg)
+                self->write_location(loc, id, reg);
         }
     }
 
