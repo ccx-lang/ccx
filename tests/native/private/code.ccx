@@ -856,3 +856,36 @@ void selects_mixed_symbolic_fusions_after_layout(void)
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }
+
+#test
+void plans_edge_copies_with_register_and_stack_cycles(void)
+{
+    unsigned source[] = {13, 12, 65, 66, 14, COPY_MATERIALIZE, 15, 18, 12};
+    const unsigned destination[] = {12, 13, 66, 65, 14, 16, 17, 15, 19};
+    const MachineEdgeCopy expected[] = {
+        {5, EDGE_COPY_VALUE}, {6, EDGE_COPY_VALUE}, {7, EDGE_COPY_VALUE}, {8, EDGE_COPY_VALUE},
+        {0, EDGE_COPY_SAVE}, {0, EDGE_COPY_VALUE}, {1, EDGE_COPY_SAVED},
+        {2, EDGE_COPY_SAVE}, {2, EDGE_COPY_VALUE}, {3, EDGE_COPY_SAVED}
+    };
+    MachineEdgeCopyPlan plan;
+    plan_machine_edge_copies(&plan, sizeof source / sizeof source[0], source, destination);
+    assert(plan.count == sizeof expected / sizeof expected[0]);
+    for (unsigned i = 0; i < plan.count; ++i) {
+        assert(plan.actions[i].argument == expected[i].argument);
+        assert(plan.actions[i].kind == expected[i].kind);
+    }
+
+    unsigned slots[types::MAX_ARGS], swapped[types::MAX_ARGS];
+    for (unsigned i = 0; i < types::MAX_ARGS; ++i) {
+        slots[i] = 64 + i;
+        swapped[i] = 64 + (i ^ 1U);
+    }
+    plan_machine_edge_copies(&plan, types::MAX_ARGS, swapped, slots);
+    assert(plan.count == 3 * (types::MAX_ARGS / 2));
+    for (unsigned i = 0; i < types::MAX_ARGS / 2; ++i) {
+        const MachineEdgeCopy *cycle = &plan.actions[3 * i];
+        assert(cycle[0].argument == 2 * i && cycle[0].kind == EDGE_COPY_SAVE);
+        assert(cycle[1].argument == 2 * i && cycle[1].kind == EDGE_COPY_VALUE);
+        assert(cycle[2].argument == 2 * i + 1 && cycle[2].kind == EDGE_COPY_SAVED);
+    }
+}
