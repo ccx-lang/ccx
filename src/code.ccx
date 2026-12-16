@@ -123,10 +123,19 @@ typedef struct {
 } LiveBlock;
 
 typedef struct {
-    unsigned first, last, next;
+    unsigned first, last;
+    unsigned next; /* One-based link in the scan buckets, then in the register occupancy lists. */
     unsigned across_call, uses;
     int elided;
 } LiveInterval;
+
+typedef struct MachineCopyCoalescing {
+    LiveInterval *intervals;
+    ValueLocation *locations;
+    unsigned assigned[64];
+    unsigned count;
+    int indexed;
+} MachineCopyCoalescing;
 
 typedef struct {
     unsigned first, false_condition;
@@ -571,12 +580,53 @@ static int parameter_live_after_result(const types::Function *f, const LiveBlock
     return 0;
 }
 
+impl MachineCopyCoalescing {
+    int can_coalesce(unsigned id, unsigned parameter, types::uint64_t preserved)
+    {
+        unsigned old = self->locations[id].reg, reg = self->locations[parameter].reg;
+        const LiveInterval *result = &self->intervals[id];
+        if (!old || !reg || old == reg || (result->across_call && !(preserved & (1ULL << reg))))
+            return 0;
+
+        if (!self->indexed) {
+            for (unsigned i = 0; i < self->count; ++i) {
+                unsigned assigned_reg = self->locations[i].reg;
+                if (assigned_reg) {
+                    self->intervals[i].next = self->assigned[assigned_reg];
+                    self->assigned[assigned_reg] = i + 1;
+                }
+            }
+            self->indexed = 1;
+        }
+
+        /* Only the copy destination may overlap the result's interval. */
+        for (unsigned other = self->assigned[reg]; other; other = self->intervals[other - 1].next) {
+            const LiveInterval *occupant = &self->intervals[other - 1];
+            if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
+                return 0;
+        }
+        return 1;
+    }
+
+    void coalesce(unsigned id, unsigned parameter)
+    {
+        LiveInterval *result = &self->intervals[id];
+        unsigned old = self->locations[id].reg, reg = self->locations[parameter].reg;
+        unsigned *link = &self->assigned[old];
+        while (*link != id + 1)
+            link = &self->intervals[*link - 1].next;
+        *link = result->next;
+        result->next = self->assigned[reg];
+        self->assigned[reg] = id + 1;
+        self->locations[id].reg = reg;
+    }
+}
+
 static void coalesce_call_results(const types::Function *f, const LiveBlock *blocks,
                                   LiveInterval *intervals, ValueLocation *locations,
                                   types::uint64_t preserved)
 {
-    unsigned assigned[64] = {0};
-    int indexed = 0;
+    MachineCopyCoalescing copies = {intervals, locations, {0}, f->definitions, 0};
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned end = f->block[b].end - 1;
         const types::Operation *term = &f->op[end];
@@ -585,45 +635,19 @@ static void coalesce_call_results(const types::Function *f, const LiveBlock *blo
             unsigned base = f->block[blocks[b].successors[e]].param_base;
             for (unsigned a = 0; a < edge->argc; ++a) {
                 unsigned parameter = base + a;
-                unsigned reg = locations[parameter].reg;
-                if (!reg || !edge->args[a].name[0])
+                if (!edge->args[a].name[0])
                     continue;
                 unsigned id = (unsigned)edge->args[a].data.definition - 1;
-                unsigned old = locations[id].reg;
-                LiveInterval *result = &intervals[id];
+                const LiveInterval *result = &intervals[id];
                 const types::Definition *definition = &f->def[id];
-                if (!old || old == reg || result->uses != 1 || definition->order < 0 ||
+                if (result->uses != 1 || definition->order < 0 ||
                     !call_operation(&f->op[definition->order]) ||
                     result->first != 4 * (unsigned)definition->order + 2 ||
-                    result->last != 4 * end + 1 || (result->across_call && !(preserved & (1ULL << reg))))
+                    result->last != 4 * end + 1)
                     continue;
-                if (!indexed) {
-                    for (unsigned i = 0; i < f->definitions; ++i) {
-                        unsigned assigned_reg = locations[i].reg;
-                        if (assigned_reg) {
-                            intervals[i].next = assigned[assigned_reg];
-                            assigned[assigned_reg] = i + 1;
-                        }
-                    }
-                    indexed = 1;
-                }
-                /* Only the copy destination may overlap the result's
-                   interval. Keep checking earlier coalescings for conflicts. */
-                unsigned other = assigned[reg];
-                for (; other; other = intervals[other - 1].next) {
-                    const LiveInterval *occupant = &intervals[other - 1];
-                    if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
-                        break;
-                }
-                if (other || parameter_live_after_result(f, blocks, definition, b, parameter))
-                    continue;
-                unsigned *link = &assigned[old];
-                while (*link != id + 1)
-                    link = &intervals[*link - 1].next;
-                *link = result->next;
-                result->next = assigned[reg];
-                assigned[reg] = id + 1;
-                locations[id].reg = reg;
+                if (copies.can_coalesce(id, parameter, preserved) &&
+                    !parameter_live_after_result(f, blocks, definition, b, parameter))
+                    copies.coalesce(id, parameter);
             }
         }
     }
