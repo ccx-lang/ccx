@@ -647,6 +647,29 @@ IR
 bytes=$(od -An -tx1 -v "$tmp/test_isa_ir.bin" | tr -d '[:space:]')
 test "$bytes" = 1100f0ff15030000140400001124070015040800140308001100100001
 
+# Version 2 adds instruction register effects. Version 1 remains a separate valid input.
+sed -e 's/^target test-isa 1;/target test-isa 2;/' \
+    -e 's/^insn ret 0x01 size 1 () {}/insn ret 0x01 size 1 () implicit.use(0, 3) implicit.clobber(3, 63) {}/' \
+    "$test_isa" > "$tmp/isa-v2.target"
+"$ccx" target check "$tmp/isa-v2.target"
+for opt in -O0 -O1; do
+    "$ccx" "$opt" --target-file="$test_isa" --emit=bin "$tmp/test_isa.ir" -o "$tmp/isa-v1.bin"
+    "$ccx" "$opt" --target-file="$tmp/isa-v2.target" --emit=bin "$tmp/test_isa.ir" -o "$tmp/isa-v2.bin"
+    cmp "$tmp/isa-v1.bin" "$tmp/isa-v2.bin"
+done
+
+reject_target_v2() {
+    sed "$1" "$tmp/isa-v2.target" > "$tmp/isa-invalid.target"
+    if "$ccx" target check "$tmp/isa-invalid.target" 2>"$tmp/error"; then
+        exit 1
+    fi
+    grep -Fq "$2" "$tmp/error"
+}
+reject_target_v2 's/^target test-isa 2;/target test-isa 1;/' 'expected token: {'
+reject_target_v2 's/^target test-isa 2;/target test-isa 3;/' 'expected target description version 1 or 2'
+reject_target_v2 's/implicit.use(0, 3)/implicit.use(0, 0)/' 'duplicate implicit register'
+reject_target_v2 's/implicit.clobber(3, 63)/implicit.clobber(3, 64)/' 'integer outside permitted range'
+
 # Changing only the target package changes the encoding.
 sed 's/rule const addi (/rule const addiw (/' targets/riscv64-linux-lp64.target > "$tmp/changed.target"
 "$ccx" --target-file="$tmp/changed.target" --emit=bin "$tmp/constant.ir" -o "$tmp/changed.bin"

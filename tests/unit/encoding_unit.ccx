@@ -518,10 +518,27 @@ export extern "C" const char *verify_target_variants(types::Target *target)
         target->import_count != 2 || abi::strcmp(target->import_libraries[1], "USER32.dll") ||
         abi::strcmp(target->imports[1], "IsWindow"))
         return "Win64 still reads inline imports in old target descriptions";
-    load(target, "tests/targets/test-isa.target");
+    const char *legacy = "tests/targets/test-isa.target";
+    load(target, legacy);
     if (target->second_result != 64 || target->indirect_result != 64 || target->frame_register != 64 ||
         target->text_align != 1 || target->elf_reloc_count)
         return "optional registers of a target that declares none";
+    if (!parse_edited(target, legacy, nullptr, "target test-isa 1;", "target test-isa 2;", "size 1 () {}",
+                      "size 1 () implicit.use(0, 3) implicit.clobber(3, 63) {}"))
+        return "implicit register fixture";
+    const types::Rule *rule = abi::target_rule(target, "return");
+    if (!rule || target->description_version != 2)
+        return "version two target description";
+    const types::Instruction *insn = &target->instructions.entries[rule->steps[0].instruction];
+    if (insn->implicit_uses != 9 || insn->implicit_clobbers != (8ULL | (1ULL << 63)))
+        return "instruction implicit register sets";
+    load(target, legacy);
+    rule = abi::target_rule(target, "return");
+    if (!rule || target->description_version != 1)
+        return "legacy target description version";
+    insn = &target->instructions.entries[rule->steps[0].instruction];
+    if (insn->implicit_uses || insn->implicit_clobbers)
+        return "legacy instruction has empty implicit register sets";
     return 0;
 }
 

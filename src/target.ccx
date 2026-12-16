@@ -36,6 +36,25 @@ static unsigned instruction_id(const types::Target *t, const char *insn)
     return t->instructions.count;
 }
 
+static const char list_open[] = "(";
+static const char list_close[] = ")";
+static const char list_separator[] = ",";
+
+static types::uint64_t parse_implicit_registers(types::Parser *p)
+{
+    types::uint64_t registers = 0;
+    abi::expect(p, list_open);
+    do {
+        source::Location loc = p->loc;
+        types::uint64_t bit = 1ULL << abi::bounded(p, 63);
+        if (registers & bit)
+            abi::fail(loc, "duplicate implicit register", nullptr);
+        registers |= bit;
+    } while (abi::take(p, list_separator));
+    abi::expect(p, list_close);
+    return registers;
+}
+
 static void parse_instruction(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
@@ -62,8 +81,8 @@ static void parse_instruction(types::Target *t, types::Parser *p)
         abi::fail(loc, "instruction bits exceed its byte size", insn->name);
     if (insn->bytes % t->text_align)
         abi::fail(loc, "instruction size violates target text alignment", insn->name);
-    abi::expect(p, "(");
-    if (!abi::take(p, ")")) {
+    abi::expect(p, list_open);
+    if (!abi::take(p, list_close)) {
         do {
             types::Constraint *c;
             if (insn->argc == types::MAX_OPERANDS)
@@ -77,9 +96,13 @@ static void parse_instruction(types::Target *t, types::Parser *p)
             if (!c->width)
                 abi::fail(p->loc, "operand width must be positive", nullptr);
             c->align = abi::bounded(p, c->width - 1);
-        } while (abi::take(p, ","));
-        abi::expect(p, ")");
+        } while (abi::take(p, list_separator));
+        abi::expect(p, list_close);
     }
+    if (t->description_version == 2 && abi::take(p, "implicit.use"))
+        insn->implicit_uses = parse_implicit_registers(p);
+    if (t->description_version == 2 && abi::take(p, "implicit.clobber"))
+        insn->implicit_clobbers = parse_implicit_registers(p);
     abi::expect(p, "{");
     while (!abi::take(p, "}")) {
         types::Field *f;
@@ -125,10 +148,10 @@ static void parse_rule_step(const types::Target *t, types::Parser *p, types::Rul
     if (step->instruction == t->instructions.count)
         abi::fail(loc, "unknown target instruction", insn_name);
     insn = &t->instructions.entries[step->instruction];
-    abi::expect(p, "(");
+    abi::expect(p, list_open);
     for (i = 0; i < insn->argc; ++i) {
         if (i)
-            abi::expect(p, ",");
+            abi::expect(p, list_separator);
         if (abi::take(p, "$")) {
             step->dynamic |= 1u << i;
             step->bindings[i] = abi::bounded(p, types::MAX_OPERANDS - 1);
@@ -138,7 +161,7 @@ static void parse_rule_step(const types::Target *t, types::Parser *p, types::Rul
                 abi::fail(loc, "constant in rule violates operand constraint", rule->name);
         }
     }
-    abi::expect(p, ")");
+    abi::expect(p, list_close);
     abi::expect(p, ";");
 }
 
@@ -760,7 +783,12 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     source::Location loc = p->loc;
     abi::expect(p, "target");
     abi::name(p, t->name);
-    abi::expect(p, "1");
+    if (abi::take(p, "1"))
+        t->description_version = 1;
+    else if (abi::take(p, "2"))
+        t->description_version = 2;
+    else
+        abi::fail(p->loc, "expected target description version 1 or 2", t->name);
     abi::expect(p, ";");
     abi::expect(p, "endian");
     abi::expect(p, "little");
