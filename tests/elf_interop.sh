@@ -57,6 +57,31 @@ SOURCE
     cmp "$tmp/leaf-base-O0.o" "$tmp/leaf-preserved-O0.o"
     if cmp -s "$tmp/leaf-base-O1.o" "$tmp/leaf-preserved-O1.o"; then exit 1; fi
 
+    awk '/^abi\.call\.preserved / { print "rule register.move mov ($0, $1);" } { print }' \
+        "$tmp/leaf.target" > "$tmp/leaf-move.target"
+    cp "targets/$profile.target.reloc" "$tmp/leaf-move.target.reloc"
+    "$ccx" -O1 --target-file="$tmp/leaf-move.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        -o "$tmp/leaf-move.o"
+    "$ccx" --target="$profile" --emit=exe "$tmp/leaf-probe.o" "$tmp/wrapper.o" "$tmp/leaf-move.o" \
+        -o "$tmp/leaf-exe"
+    run_elf "$tmp/leaf-exe"
+
+    sed '/^abi\.call\.preserved /d' "$tmp/leaf-move.target" > "$tmp/x86-64-linux-lp64.target"
+    sed '/^regclass /,$d' "targets/$profile.target" > "$tmp/leaf-import.target"
+    printf '\nrules.from x86-64-linux-lp64;\nabi.call.preserved 13 14;\n' >> "$tmp/leaf-import.target"
+    cp "targets/$profile.target.reloc" "$tmp/leaf-import.target.reloc"
+    "$ccx" -O1 --target-file="$tmp/leaf-import.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        -o "$tmp/leaf-import.o"
+    cmp "$tmp/leaf-move.o" "$tmp/leaf-import.o"
+
+    awk '/^insn mov / { print "insn mov.low 0xc08948 size 3 (u 3 0, u 3 0) { 16 3 0 0; 19 3 1 0; }" }
+         /^abi\.call\.preserved / { print "rule register.move mov.low ($0, $1);" }
+         { print }' "$tmp/leaf.target" > "$tmp/leaf-move-low.target"
+    cp "targets/$profile.target.reloc" "$tmp/leaf-move-low.target.reloc"
+    "$ccx" -O1 --target-file="$tmp/leaf-move-low.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        -o "$tmp/leaf-move-low.o"
+    cmp "$tmp/leaf-preserved-O1.o" "$tmp/leaf-move-low.o"
+
     sed '/^insn shl\.cl /s/implicit.use(1)/implicit.use(1, 13, 14)/' "$tmp/leaf.target" > "$tmp/leaf-filtered.target"
     grep -q '^insn shl\.cl .*implicit.use(1, 13, 14)' "$tmp/leaf-filtered.target"
     sed '/^abi\.call\.preserved /d' "$tmp/leaf-filtered.target" > "$tmp/leaf-filtered-base.target"

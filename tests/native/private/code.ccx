@@ -1008,3 +1008,39 @@ void selects_an_edge_copy_through_x86_register_zero(void)
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }
+
+#test
+void encodes_a_direct_x86_register_move(void)
+{
+    const char *path = "targets/x86-64-linux-lp64.target";
+    const char *rule = "\nrule register.move mov ($0, $1);\n";
+    char *description = abi::host_read(path);
+    description = abi::host_resize(description, abi::strlen(description) + abi::strlen(rule) + 1);
+    abi::strcat(description, rule);
+    types::Parser parser;
+    types::Target target = {0};
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    Emitter emitter = {0};
+    MachineFunction machine = {0};
+    source::Location loc = {path, 1, 1};
+
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    code->size = 0;
+    emitter.code = code;
+    emitter.target = &target;
+    emitter.machine = &machine;
+    emitter.move_register(loc, 0, 0);
+    emitter.move_register(loc, 0, 9);
+    emitter.move_register(loc, 13, 14);
+
+    const unsigned char expected[] = {0x4c, 0x89, 0xc8, 0x4d, 0x89, 0xf5};
+    assert(machine.count == 2 && code->size == sizeof expected);
+    machine_encode(&machine, &target, code->bytes);
+    assert(!abi::memcmp(code->bytes, expected, sizeof expected));
+
+    machine_release(&machine);
+    abi::host_resize(code, 0);
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
+}

@@ -114,6 +114,9 @@ static const source::Location here = {"encoding", 1, 1};
 static const char *const x86_final_rule = "rule rem.u.i64.reg { mov (0, $1); xor.d (2, 2); div ($2); mov ($0, 2); }";
 static const char *const x86_preserved_pool =
     "rule rem.u.i64.reg { mov (0, $1); xor.d (2, 2); div ($2); mov ($0, 2); }\nabi.call.preserved 3 5 13 14;";
+static const char *const x86_move_rule =
+    "rule rem.u.i64.reg { mov (0, $1); xor.d (2, 2); div ($2); mov ($0, 2); }\nrule register.move mov ($0, $1);";
+static const char *const x86_move_instruction = "insn mov 0xc08948 size 3 (u 4 0, u 4 0) {";
 
 static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
 {
@@ -255,6 +258,49 @@ void rejects_x86_preserved_pool_for_an_unrecognized_abi(void)
 void rejects_x86_preserved_pool_without_a_copy_rule(void)
 {
     rejects(x86, x86_final_rule, x86_preserved_pool, "rule add.wrap.i64.imm", "rule test.add.wrap.i64.imm");
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void reads_and_resets_the_register_move_rule(void)
+{
+    assert(checks::parse_edited(&target, x86, 0, x86_final_rule, x86_move_rule, 0, 0));
+    unsigned index = target.rules.register_move;
+    assert(index && &target.rules.entries[index - 1] == abi::target_rule(&target, "register.move"));
+    assert(checks::parse_edited(&target, x86, 0, 0, 0, 0, 0));
+    assert(!target.rules.register_move);
+}
+
+#test[exit=1, stderr="register.move requires one instruction with two input bindings"]
+#mutate[module target_module, comparison, unary]
+void rejects_register_move_with_multiple_steps(void)
+{
+    rejects(x86, x86_final_rule, x86_move_rule, "rule register.move mov ($0, $1);",
+            "rule register.move { mov ($0, $1); mov ($0, $1); }");
+}
+
+#test[exit=1, stderr="register.move requires one instruction with two input bindings"]
+#mutate[module target_module, comparison, unary]
+void rejects_register_move_without_a_source_binding(void)
+{
+    rejects(x86, x86_final_rule, x86_move_rule, "rule register.move mov ($0, $1);",
+            "rule register.move mov ($0, 0);");
+}
+
+#test[exit=1, stderr="register.move cannot have implicit register effects"]
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary]
+void rejects_register_move_with_implicit_use(void)
+{
+    rejects(x86, x86_final_rule, x86_move_rule, x86_move_instruction,
+            "insn mov 0xc08948 size 3 (u 4 0, u 4 0) implicit.use(0) {");
+}
+
+#test[exit=1, stderr="register.move cannot have implicit register effects"]
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary]
+void rejects_register_move_with_implicit_clobber(void)
+{
+    rejects(x86, x86_final_rule, x86_move_rule, x86_move_instruction,
+            "insn mov 0xc08948 size 3 (u 4 0, u 4 0) implicit.clobber(0) {");
 }
 
 #test[exit=1, stderr="invalid or overlapping preserved allocation register"]

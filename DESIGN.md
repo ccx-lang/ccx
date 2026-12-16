@@ -318,6 +318,8 @@ rule add.wrap.i32.reg addw ($0, $1, $2);
 
 三个 x86-64 目标共用版本 2 的 Linux 机器规则。变量移位登记对 CL 的读取和对目标操作数的读写。`div` 与 `idiv` 都登记对除数的读取。32 位形式登记对 EAX、EDX 的读写，64 位形式登记对 RAX、RDX 的读写。`cdq` 从 EAX 读取符号并写入 EDX，`cqo` 从 RAX 读取符号并写入 RDX。macOS 与 Windows 通过 `rules.from` 导入同一组声明。[x86-64 目标描述](targets/x86-64-linux-lp64.target)
 
+目标包可用 `register.move` 提供单指令的机器寄存器复制。规则的 `$0` 是目标寄存器，`$1` 是源寄存器。指令复制完整的机器字并保留无关寄存器和条件状态。解析器核对单步、两个输入绑定及隐式寄存器约束，并从当前目标实际保留的规则中记录其索引。选指按实际寄存器核对编码约束，缺少适用规则时沿用零立即数加法。自定义 x86-64 目标可写 `rule register.move mov ($0, $1);`。[编码回归](tests/native/private/code.ccx) · [ELF 执行回归](tests/elf_interop.sh)
+
 前端、后端和链接器共用通过校验的 `Target`。现有原语能表达的新编码可通过目标包接入。新增调用或重定位机制时，将机制扩展为通用原语，再由描述选择。回归用 [test-isa.target](tests/targets/test-isa.target) 验证更换寄存器编号和变长编码后，模块与文本 IR 都能生成预期字节。
 
 寄存器类表、指令表和规则表在解析时按需成倍扩容，按声明顺序分配索引。规则步骤引用指令索引，可选优化保存 16 位的一基规则索引，因此一个目标最多包含 65,535 条规则。三张表由 `Target` 持有，重新加载目标或调用 `target_reset` 时释放。`rules.from` 接管基础包的类表、基础指令和规则及其索引，直接选指标志由当前目标重新声明。[目标规则回归](tests/wide_immediates.sh)
