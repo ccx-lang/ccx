@@ -695,6 +695,21 @@ if "$ccx" target check "$tmp/import-isa.target" 2>"$tmp/error"; then
 fi
 grep -Fq 'duplicate target register class: core' "$tmp/error"
 
+# Register roles describe the operands of the same encoded instruction.
+sed -e 's/^target test-isa 1;/target test-isa 2;/' -e '/^insn ret /i\
+regclass core (0, 3, 7);
+' -e '/^insn imm /s/u 3 0/u 3 0 reg core def/' "$test_isa" > "$tmp/isa-roles.target"
+for opt in -O0 -O1; do
+    "$ccx" "$opt" --target-file="$test_isa" --emit=bin "$tmp/test_isa.ir" -o "$tmp/isa-v1.bin"
+    "$ccx" "$opt" --target-file="$tmp/isa-roles.target" --emit=bin "$tmp/test_isa.ir" -o "$tmp/isa-roles.bin"
+    cmp "$tmp/isa-v1.bin" "$tmp/isa-roles.bin"
+done
+sed 's/reg core def/reg core bad.role/' "$tmp/isa-roles.target" > "$tmp/isa-roles-invalid.target"
+if "$ccx" target check "$tmp/isa-roles-invalid.target" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'expected register operand role use, def, or use.def' "$tmp/error"
+
 # Changing only the target package changes the encoding.
 sed 's/rule const addi (/rule const addiw (/' targets/riscv64-linux-lp64.target > "$tmp/changed.target"
 "$ccx" --target-file="$tmp/changed.target" --emit=bin "$tmp/constant.ir" -o "$tmp/changed.bin"

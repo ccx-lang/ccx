@@ -57,6 +57,14 @@ static types::uint64_t parse_register_list(types::Parser *p, const char *duplica
     return registers;
 }
 
+static unsigned register_class_id(const types::TargetRegisterClasses *classes, const char *class_name)
+{
+    for (unsigned i = 0; i < classes->count; ++i)
+        if (!abi::strcmp(classes->entries[i].name, class_name))
+            return i + 1;
+    return 0;
+}
+
 static void parse_register_class(types::Target *t, types::Parser *p)
 {
     types::TargetRegisterClasses *classes = &t->register_classes;
@@ -64,9 +72,8 @@ static void parse_register_class(types::Target *t, types::Parser *p)
     char class_name[types::NAME_SIZE];
     source::Location loc = p->loc;
     abi::name(p, class_name);
-    for (unsigned i = 0; i < classes->count; ++i)
-        if (!abi::strcmp(classes->entries[i].name, class_name))
-            abi::fail(loc, "duplicate target register class", class_name);
+    if (register_class_id(classes, class_name))
+        abi::fail(loc, "duplicate target register class", class_name);
     if (classes->count == classes->capacity) {
         types::size_t capacity = classes->capacity ? (types::size_t)classes->capacity * 2 : 8;
         if (capacity < classes->capacity || capacity > (types::size_t)-1 / sizeof *entry ||
@@ -80,6 +87,32 @@ static void parse_register_class(types::Target *t, types::Parser *p)
     entry->members = parse_register_list(p, "duplicate register in class");
     abi::expect(p, declaration_end);
     ++classes->count;
+}
+
+static void parse_register_operand(const types::Target *t, types::Parser *p,
+                                   types::Instruction *insn, unsigned slot)
+{
+    char class_name[types::NAME_SIZE];
+    source::Location loc = p->loc;
+    abi::name(p, class_name);
+    unsigned id = register_class_id(&t->register_classes, class_name);
+    if (!id)
+        abi::fail(loc, "unknown target register class", class_name);
+    const types::Constraint *constraint = &insn->constraints[slot];
+    types::uint64_t members = t->register_classes.entries[id - 1].members;
+    if (constraint->sign || constraint->align ||
+        (constraint->width < 6 && (members >> (1u << constraint->width))))
+        abi::fail(loc, "register class does not fit operand encoding", class_name);
+
+    if (abi::take(p, "use"))
+        insn->operand_roles[slot] = types::OPERAND_READ;
+    else if (abi::take(p, "def"))
+        insn->operand_roles[slot] = types::OPERAND_WRITE;
+    else if (abi::take(p, "use.def"))
+        insn->operand_roles[slot] = types::OPERAND_READ | types::OPERAND_WRITE;
+    else
+        abi::fail(p->loc, "expected register operand role use, def, or use.def", nullptr);
+    insn->operand_classes[slot] = id;
 }
 
 static void parse_instruction(types::Target *t, types::Parser *p)
@@ -123,6 +156,8 @@ static void parse_instruction(types::Target *t, types::Parser *p)
             if (!c->width)
                 abi::fail(p->loc, "operand width must be positive", nullptr);
             c->align = abi::bounded(p, c->width - 1);
+            if (t->description_version == 2 && abi::take(p, "reg"))
+                parse_register_operand(t, p, insn, insn->argc - 1);
         } while (abi::take(p, list_separator));
         abi::expect(p, list_close);
     }
@@ -817,15 +852,15 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->description_version = 2;
     else
         abi::fail(p->loc, "expected target description version 1 or 2", t->name);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     abi::expect(p, "endian");
     abi::expect(p, "little");
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     if (abi::take(p, "platform")) {
         abi::name(p, t->os);
         abi::name(p, t->arch);
         abi::name(p, t->abi);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "wasm")) {
         parse_wasm_target(t, p, loc);
@@ -838,18 +873,18 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
         t->text_align = abi::bounded(p, 16);
         if (!t->text_align || (t->text_align & (t->text_align - 1)))
             abi::fail(loc, "text alignment must be a power of two", nullptr);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     abi::expect(p, "reloc.call");
     t->call_reloc = abi::bounded(p, 4294967295U);
     if (!t->call_reloc)
         abi::fail(loc, "call relocation type must be nonzero", nullptr);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     if (abi::take(p, "reloc.call.short")) {
         t->short_call_reloc = abi::bounded(p, 4294967295U);
         if (!t->short_call_reloc)
             abi::fail(loc, "short call relocation type must be nonzero", nullptr);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     abi::expect(p, "reloc.addr");
     t->page_address = abi::take(p, "page");
@@ -864,77 +899,77 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
     if (!t->addr_hi_reloc || (t->addr_hi_reloc == t->call_reloc && t->format != types::OBJECT_COFF))
         abi::fail(loc, "invalid address relocation type", nullptr);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     if (abi::take(p, "reloc.absolute")) {
         t->absolute_reloc = abi::bounded(p, 4294967295U);
         t->absolute_reloc_supported = 1;
         if ((!t->absolute_reloc && t->format == types::OBJECT_ELF) || t->absolute_reloc == t->call_reloc ||
             t->absolute_reloc == t->addr_hi_reloc || (!t->rip_address && t->absolute_reloc == t->addr_lo_reloc))
             abi::fail(loc, "invalid absolute address relocation description", nullptr);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "reloc.pc.end")) {
         t->pc_end = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "reloc.fields")) {
         t->call_field = abi::bounded(p, 4);
         t->address_field = abi::bounded(p, 4);
         if (!t->rip_address && t->address_field)
             abi::fail(loc, "paired address relocation starts at its instruction", nullptr);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     abi::expect(p, "stack");
     t->stack = abi::bounded(p, 63);
     t->alignment = abi::bounded(p, 256);
     if (t->alignment < 8 || (t->alignment & (t->alignment - 1)))
         abi::fail(loc, "stack alignment must be a power of two of at least 8", nullptr);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     if (abi::take(p, "stack.return")) {
         t->stack_return = abi::bounded(p, 8);
         if (t->stack_return && t->stack_return != 8)
             abi::fail(loc, "stack return address must be eight bytes", nullptr);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     parse_layout(t, p, loc);
     abi::expect(p, "abi.aggregate");
     t->aggregate_words = abi::bounded(p, 2);
     if (!t->aggregate_words)
         abi::fail(loc, "aggregate word limit must be positive", nullptr);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     if (abi::take(p, "abi.aggregate.full")) {
         t->aggregate_full = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "abi.aggregate.stack")) {
         t->aggregate_stack = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "abi.return.pointer")) {
         t->return_pointer = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "abi.normalize.i32")) {
         t->normalize_i32 = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "abi.packed.stack")) {
         t->packed_arguments = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "abi.win64")) {
         t->win64 = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     t->frame_register = 64;
     if (abi::take(p, "abi.frame")) {
         t->frame_register = abi::bounded(p, 63);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     while (abi::take(p, "abi.reserve")) {
         unsigned reg = abi::bounded(p, 63);
         regs |= 1UL << reg;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     abi::expect(p, "args");
     while (!abi::take(p, ";")) {
@@ -944,32 +979,32 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
     abi::expect(p, "result");
     t->result = abi::bounded(p, 63);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     t->second_result = 64;
     if (abi::take(p, "result.second")) {
         t->second_result = abi::bounded(p, 63);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     t->indirect_result = 64;
     if (abi::take(p, "result.indirect")) {
         t->indirect_result = abi::bounded(p, 63);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     abi::expect(p, "link");
     t->link = abi::bounded(p, 63);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     abi::expect(p, "scratch");
     t->scratch[0] = abi::bounded(p, 63);
     t->scratch[1] = abi::bounded(p, 63);
     t->scratch[2] = abi::bounded(p, 63);
-    abi::expect(p, ";");
+    abi::expect(p, declaration_end);
     if (abi::take(p, "scratch.save.last")) {
         t->save_scratch = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "syscall.stack")) {
         t->syscall_stack = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
 
     if (t->stack == t->link || (regs & ((1UL << t->stack) | (1UL << t->link))))
@@ -1010,11 +1045,11 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
     }
     if (abi::take(p, "branch.flags")) {
         t->branch_flags = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (abi::take(p, "memory.unaligned")) {
         t->unaligned_memory = 1;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     const char *host_syscalls = nullptr;
     for (const char *declaration = p->token_start; abi::take(p, "syscall"); declaration = p->token_start) {
@@ -1034,7 +1069,7 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
             if (!abi::strcmp(t->syscall_names[i], t->syscall_names[index]))
                 abi::fail(p->loc, "duplicate target system call", t->syscall_names[index]);
         t->syscall_numbers[index] = abi::bounded(p, 2147483647);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     if (core) {
         core->host_syscalls = host_syscalls;
@@ -1050,14 +1085,14 @@ static void parse_target(types::Target *t, types::Parser *p, int allow_rule_sour
             if (!abi::strcmp(t->imports[i], t->imports[index]))
                 abi::fail(p->loc, "duplicate libSystem import", t->imports[index]);
         ++t->import_count;
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     read_dll_imports(t, p);
     if (abi::take(p, "imports.from")) {
         if (t->format == types::OBJECT_ELF || t->import_count)
             abi::fail(p->loc, "imports.from requires Mach-O or COFF without inline imports", t->name);
         abi::name(p, t->import_file);
-        abi::expect(p, ";");
+        abi::expect(p, declaration_end);
     }
     imports[1] = p->token_start;
     if (abi::take(p, "rules.from")) {

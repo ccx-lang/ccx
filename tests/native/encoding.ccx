@@ -154,6 +154,38 @@ void reads_wasm32_layout(void)
 }
 
 
+#test[exit=1, stderr="unknown target register class: missing"]
+#mutate[module target_module, comparison, unary]
+void rejects_unknown_operand_register_class(void)
+{
+    rejects("tests/targets/test-isa.target", "target test-isa 1;", "target test-isa 2;", "insn ret",
+            "insn probe 0x05 size 2 (u 3 0 reg missing use) { 8 3 0 0; }\ninsn ret");
+}
+
+#test[exit=1, stderr="register class does not fit operand encoding: high"]
+#mutate[module target_module, arithmetic, comparison, shift, unary]
+void rejects_unencodable_operand_register_class(void)
+{
+    rejects("tests/targets/test-isa.target", "target test-isa 1;", "target test-isa 2;", "insn ret",
+            "regclass high (8);\ninsn probe 0x05 size 2 (u 3 0 reg high use) { 8 3 0 0; }\ninsn ret");
+}
+
+#test[exit=1, stderr="register class does not fit operand encoding: core"]
+#mutate[module target_module, comparison, unary]
+void rejects_signed_register_operands(void)
+{
+    rejects("tests/targets/test-isa.target", "target test-isa 1;", "target test-isa 2;", "insn ret",
+            "regclass core (0, 3);\ninsn probe 0x05 size 2 (s 3 0 reg core use) { 8 3 0 0; }\ninsn ret");
+}
+
+#test[exit=1, stderr="register class does not fit operand encoding: core"]
+#mutate[module target_module, comparison, unary]
+void rejects_scaled_register_operands(void)
+{
+    rejects("tests/targets/test-isa.target", "target test-isa 1;", "target test-isa 2;", "insn ret",
+            "regclass core (0, 3);\ninsn probe 0x05 size 2 (u 3 1 reg core use) { 8 2 0 1; }\ninsn ret");
+}
+
 #test[exit=1, stderr="duplicate target register class: saved"]
 #mutate[module target_module, arithmetic, comparison, unary]
 void rejects_duplicate_register_class(void)
