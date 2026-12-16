@@ -1321,3 +1321,25 @@ AArch64 Linux 和 macOS 的单文件 `-O1 --emit=exe` 接受已确认循环头�
 版本 2 的 `reg CLASS ROLE` 将指令操作数绑定到已声明的寄存器类，并标明该操作数读取、写入或同时读写。解析器核对类成员均适合无符号、无缩放的编码字段。操作数随指令表保留角色以及一基类编号，导入方追加类时沿用基础包的编号。后续 MIR 分配使用这些信息。[目标描述文件](DESIGN.md#目标描述文件)
 
 回归核对三种角色、非法角色、未知类、字段位宽和符号或缩放约束，覆盖 63 号寄存器。宿主 C 用固定种子重新生成。macOS ARM64 完整 `make check` 通过，编码套件通过 97 项并检出 593 个变异。以寄存器类解析的 Stage 3 为种子重建三代，Stage 2 与 Stage 3 逐字节一致。冷整编使用 1620/1664 个类型、1710/2048 个函数和 4037/4096 个全局量。五个自举目标和 Windows COFF 两档共 12 对普通 v1 产物逐字节一致。[目标与编码回归](tests/check.sh)
+
+#### P5 x86-64 共用机器规则迁移至 DSL v2
+
+以 `b651ed3` 的显式角色解析为过渡。只在 x86-64 Linux 基础包声明 `gpr` 和 12 条移位、除法及除法前符号扩展指令的通用寄存器作用。macOS 与 Windows 通过原有 `rules.from` 导入。三个目标的规则绑定、编码及平台 ABI 沿用既有定义。编码单测直接核对三种入口取得的类、操作数角色和隐式掩码。[目标描述文件](DESIGN.md#目标描述文件)
+
+在 `b651ed3` 源码及 v1 目标包上，用该源码的 macOS ARM64 Stage 3 生成过渡种子。
+
+```sh
+"$CCX_V2_ARM64" build bootstrap.ccx --target-file=targets/x86-64-linux-lp64.target -O0 -o seed-x86-linux-O0
+"$CCX_V2_ARM64" build bootstrap.ccx --target-file=targets/x86-64-linux-lp64.target -O1 -o seed-x86-linux-O1
+"$CCX_V2_ARM64" build bootstrap-macos.ccx --target-file=targets/x86-64-macos-lp64.target -O1 -o seed-x86-macos-O1
+```
+
+| 过渡种子 | SHA-256 |
+| --- | --- |
+| Linux x86-64 `-O0` | `78e456104ff85a9b013e3fa67e1a99da4870f752cfd7dcc0a3d33946141d2e68` |
+| Linux x86-64 `-O1` | `317f294a752256f6e396698c6f7defa048cb201732233ada1b49080cf2d22532` |
+| macOS x86-64 `-O1` | `f45c2d247a16a9bb8a034d191b7404a28f7fea0c3aea167049c5ae35288fbd4b` |
+
+在迁移后的源码根用 `python3 tools/bootstrap_macos.py seed-x86-macos-O1 OUTPUT --target x86-64-macos-lp64 -O 1` 经 Rosetta 重建。三代均与种子的字节一致。进程追踪、签名、系统依赖和两代语义用例通过。五个自举目标及 Windows COFF 的 12 对普通产物逐字节一致，变量移位与除法的 ELF、Mach-O 和 PE 可执行文件在两档均逐字节一致。自产 Mach-O 对象仍按现有的目标指纹匹配链接，切换规则包后重建对象。变量移位与除法夹具的 Mach-O 代码节字节一致。
+
+Linux x86-64 在 AArch64 Linux 的 QEMU 用户态下，用 `qemu-x86_64 SEED build bootstrap.ccx --target-file=targets/x86-64-linux-lp64.target -O0 -o STAGE` 从过渡种子冷重建三代，并另用 `-O1` 的过渡种子重做。`strace` 在每一代只记录到启动 QEMU 的一次执行。两档各自的 Stage 2、Stage 3 和宿主交叉编译产物逐字节一致，最终 ELF 无动态解释器或共享库依赖，变量移位与除法的 ELF 夹具均以状态 42 退出。
