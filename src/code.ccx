@@ -745,14 +745,14 @@ impl MachineRegisterScan {
         return 0;
     }
 
-    int assign_initial(const types::TargetRegisters *registers, types::uint64_t *unused_preserved)
+    int assign_initial(types::uint64_t leaf, types::uint64_t preserved, types::uint64_t *unused_preserved)
     {
         unsigned active[PHYSICAL_REGISTERS] = {0};
         int has_spills = 0;
-        *unused_preserved = registers->preserved;
+        *unused_preserved = preserved;
         for (unsigned point = 0; point < self->points; ++point)
             for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
-                types::uint64_t mask = self->intervals[id - 1].across_call ? registers->preserved : registers->leaf;
+                types::uint64_t mask = self->intervals[id - 1].across_call ? preserved : leaf;
                 /* Each value keeps its assigned location for its entire interval. */
                 unsigned index = self->assign(active, id, point, mask);
                 if (index)
@@ -778,12 +778,11 @@ impl MachineRegisterScan {
 }
 
 static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
-                                   BinaryFusion *fusions)
+                                   BinaryFusion *fusions, types::uint64_t leaf, types::uint64_t preserved)
 {
     const types::Function *f = emitter->function;
     const types::Target *t = emitter->target;
     ValueLocation *locations = emitter->locations;
-    const types::TargetRegisters *registers = &t->registers;
     LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
     LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
     unsigned points = 4 * f->operations;
@@ -805,9 +804,9 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
     }
     MachineRegisterScan scan = {starts, intervals, locations, points};
     types::uint64_t unused_preserved;
-    int has_spills = scan.assign_initial(registers, &unused_preserved);
+    int has_spills = scan.assign_initial(leaf, preserved, &unused_preserved);
     if (has_spills && unused_preserved) {
-        if (unused_preserved != registers->preserved) {
+        if (unused_preserved != preserved) {
             scan.reuse_preserved(unused_preserved, nullptr);
         } else if (leaf_may_repeat(blocks, f->blocks)) {
             types::uint64_t selected[LIVE_WORDS] = {0};
@@ -816,13 +815,13 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         }
     }
     if (call_results)
-        coalesce_call_results(f, blocks, intervals, locations, registers->preserved);
-    types::uint64_t free_registers = registers->leaf;
+        coalesce_call_results(f, blocks, intervals, locations, preserved);
+    types::uint64_t free_registers = leaf;
     for (unsigned id = 0; id < f->definitions; ++id) {
         unsigned index = locations[id].reg_index;
         if (index) {
             types::uint64_t bit = 1ULL << (index - 1);
-            emitter->preserved |= registers->preserved & bit;
+            emitter->preserved |= preserved & bit;
             free_registers &= ~bit;
         } else if (!intervals[id].elided)
             locations[id].slot = slots++;
@@ -3091,8 +3090,9 @@ impl Emitter {
                 self->vector_sum(sum, m->attributes);
         }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
-        if (!f->check_count && m->optimization == types::OPT_BASIC && t->registers.leaf &&
-            can_allocate(f, t->registers.preserved != 0)) {
+        types::uint64_t leaf = t->registers.leaf & ~t->rules.implicit_registers;
+        types::uint64_t preserved = t->registers.preserved & ~t->rules.implicit_registers;
+        if (!f->check_count && m->optimization == types::OPT_BASIC && leaf && can_allocate(f, preserved != 0)) {
             self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
             if (t->optimization.compare_flags) {
                 branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);
@@ -3102,7 +3102,7 @@ impl Emitter {
                 fusions = abi::host_resize(nullptr, f->operations * sizeof *fusions);
                 abi::memset(fusions, 0, f->operations * sizeof *fusions);
             }
-            slots = allocate_registers(self, branches, fusions);
+            slots = allocate_registers(self, branches, fusions, leaf, preserved);
         }
 
         for (i = 0; i < f->operations; ++i) {

@@ -930,13 +930,12 @@ void scans_registers_in_interval_and_register_order(void)
         {1, 4, 6, 0, 0, 0}, {1, 4, 0, 0, 0, 0}, {2, 2, 0, 0, 0, 0}
     };
     ValueLocation locations[7] = {0};
-    types::TargetRegisters registers = {0};
-    registers.leaf = 1ULL | (1ULL << 6);
-    registers.preserved = (1ULL << 60) | (1ULL << 63);
+    const types::uint64_t leaf = 1ULL | (1ULL << 6);
+    const types::uint64_t preserved = (1ULL << 60) | (1ULL << 63);
     MachineRegisterScan scan = {starts, intervals, locations, sizeof starts / sizeof starts[0]};
     types::uint64_t unused;
 
-    assert(scan.assign_initial(&registers, &unused));
+    assert(scan.assign_initial(leaf, preserved, &unused));
     assert(locations[0].reg_index == 1 && locations[1].reg_index == 6 + 1);
     assert(locations[2].reg_index == 60 + 1 && locations[3].reg_index == 6 + 1);
     assert(locations[4].reg_index == 0 && locations[5].reg_index == 0);
@@ -948,7 +947,7 @@ void scans_registers_in_interval_and_register_order(void)
     assert(locations[2].reg_index == 60 + 1 && locations[3].reg_index == 6 + 1 && locations[6].reg_index == 1);
 
     abi::memset(locations, 0, sizeof locations);
-    assert(scan.assign_initial(&registers, &unused));
+    assert(scan.assign_initial(leaf, preserved, &unused));
     scan.reuse_preserved(unused, nullptr);
     assert(locations[4].reg_index == 63 + 1 && locations[5].reg_index == 0);
     assert(locations[2].reg_index == 60 + 1 && locations[3].reg_index == 6 + 1 && locations[6].reg_index == 1);

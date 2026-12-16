@@ -159,6 +159,31 @@ if grep -Eq '(ldr|str).*\[sp' "$tmp/allocated.s"; then
     exit 1
 fi
 
+# Give an ordinary arithmetic rule a fixed clobber in its imported machine rules.
+# Excluding that register through the allocator must match an explicit ABI mask.
+mkdir "$tmp/fixed"
+awk '
+    /^target / { sub(/ 1;$/, " 2;") }
+    /^rule / && !declared {
+        print "insn alloc.clobber.x12 0xd280000c () implicit.clobber(12) { }"
+        declared = 1
+    }
+    /^rule add\.wrap\.i64\.reg / {
+        print "rule add.wrap.i64.reg { add ($0, $1, $2); alloc.clobber.x12 (); }"
+        next
+    }
+    { print }
+' targets/aarch64-linux-lp64.target > "$tmp/fixed/aarch64-linux-lp64.target"
+cp "targets/$target.target" targets/libsystem.imports "$tmp/fixed/"
+sed 's/^abi\.leaf\.registers 12 /abi.leaf.registers /' "targets/$target.target" > "$tmp/fixed/explicit.target"
+for opt in O0 O1; do
+    "$ccx" --target-file="$tmp/fixed/$target.target" --emit=obj "-$opt" "$fixture" -o "$tmp/fixed-$opt.o"
+    "$ccx" --target-file="$tmp/fixed/explicit.target" --emit=obj "-$opt" "$fixture" -o "$tmp/explicit-$opt.o"
+    cmp "$tmp/fixed-$opt.o" "$tmp/explicit-$opt.o"
+    ${CC:-cc} -arch arm64 -mmacosx-version-min=11.0 "$tmp/driver.c" "$tmp/probe.s" "$tmp/fixed-$opt.o" -o "$tmp/fixed-test"
+    "$tmp/fixed-test"
+done
+
 cp targets/aarch64-linux-lp64.target targets/libsystem.imports "$tmp/"
 sed 's/abi\.leaf\.registers .*/abi.leaf.registers 12 13;/' "targets/$target.target" > "$tmp/reduced.target"
 "$ccx" --target-file="$tmp/reduced.target" --emit=obj -O1 "$fixture" -o "$tmp/reduced.o"
