@@ -25,4 +25,14 @@ if [ -n "$clang" ]; then
     "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector \
         -c tests/interop/pe/pe_dllimport.c -o "$out/dllimport.obj"
     "$ccx" --target="$target" --emit=exe "$out/dllimport.obj" -o "$out/dllimport.exe"
+    cp "targets/$target.target" "$out/registers.target"
+    cp targets/x86-64-linux-lp64.target targets/kernel32.imports "$out/"
+    printf 'abi.call.preserved 13 14;\n' >> "$out/registers.target"
+    "$ccx" -O1 --target-file="$out/registers.target" --emit=obj tests/ir/x86_win64_call_registers.ir \
+        -o "$out/registers.obj"
+    "$clang" --target=x86_64-pc-windows-msvc -c tests/interop/pe/win64_call_probe.S -o "$out/register-probe.obj"
+    "$clang" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector \
+        -c tests/interop/pe/win64_call_unwind.c -o "$out/register-unwind.obj"
+    "$ccx" --target="$target" --emit=exe --import-library=tests/targets/ntdll_unwind.imports \
+        "$out/registers.obj" "$out/register-probe.obj" "$out/register-unwind.obj" -o "$out/call-registers.exe"
 fi

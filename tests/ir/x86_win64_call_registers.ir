@@ -1,0 +1,20 @@
+ir 1
+target x86-64-windows-llp64
+
+extern @win_probe_eight(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64) -> i64;
+extern @win_probe_unwind() -> i64;
+
+func @win_run_calls(%probe: ptr, %a: i64, %b: i64, %c: i64) -> i64 {
+entry:
+  %held = add.wrap.i64 %a, 41
+  %scaled = mul.wrap.i64 %b, 5
+  %first = call i64 @win_probe_eight(%a, %b, %c, 11, 13, 17, 19, 23)
+  %second = icall i64 %probe(i64 %held, i64 %scaled, i64 %first, i64 %c, i64 7, i64 9, i64 27, i64 31)
+  %unwind = call i64 @win_probe_unwind()
+  %earlier = mul.wrap.i64 %first, 3
+  %mix = add.wrap.i64 %earlier, %second
+  %saved = xor.i64 %held, %scaled
+  %result = xor.i64 %mix, %saved
+  %checked = add.wrap.i64 %result, %unwind
+  ret %checked
+}

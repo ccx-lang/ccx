@@ -465,6 +465,44 @@ void writes_scaled_unwind_at_the_encoding_boundary(void)
     abi::host_resize(object.bytes, 0);
 }
 
+#test
+#mutate[module coff, arithmetic, constant, bitwise, direction, comparison]
+void writes_each_preserved_save_and_relocates_the_next_unwind_record(void)
+{
+    static const unsigned char saves[] = {
+        1, 25, 11, 0,
+        25, 0xe5, 0, 0, 8, 0,
+        17, 0xd4, 0xff, 0xff,
+        9, 0xc5, 8, 0, 8, 0,
+        4, 0x11, 0x28, 0, 8, 0, 0, 0
+    };
+    static const unsigned char next[] = {1, 9, 3, 0, 9, 0xc4, 4, 0, 4, 0x42, 0, 0, 0, 0, 0, 0};
+    prepare();
+    types::Function *late = module.functions[0];
+    late->size = 32;
+    code.size = late->offset + late->size;
+    late->scratch_offset += 8;
+    late->preserved_save_end[13] = 17;
+    late->preserved_save_end[14] = 25;
+
+    types::ObjectImage object = make_object();
+    const unsigned char *header = section(object.bytes, ".xdata");
+    const unsigned char *unwind = object.bytes + read_word(header + 20, 4);
+    assert(read_word(header + 16, 4) == sizeof saves + sizeof next);
+    assert(!abi::memcmp(unwind, saves, sizeof saves));
+    assert(!abi::memcmp(unwind + sizeof saves, next, sizeof next));
+    const unsigned char *pdata = object.bytes + read_word(section(object.bytes, ".pdata") + 20, 4);
+    assert(read_word(pdata + 8, 4) == 0);
+    assert(read_word(pdata + 20, 4) == sizeof saves);
+
+    unsigned char *image = link_image(object);
+    unsigned unwind_rva = read_word(pe_section(image, ".xdata") + 12, 4);
+    const unsigned char *table = image + read_word(pe_section(image, ".pdata") + 20, 4);
+    assert(read_word(table + 20, 4) == unwind_rva + 8 + sizeof saves);
+    assert(read_word(table + 32, 4) == unwind_rva + 8);
+    abi::host_resize(image, 0);
+}
+
 static void global(types::Global *symbol, const char *name, types::Storage storage, unsigned offset)
 {
     abi::strcpy(symbol->name, name);

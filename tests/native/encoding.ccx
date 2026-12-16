@@ -118,6 +118,9 @@ static const char *const x86_preserved_pool =
 static const char *const x86_macos_last_rule = "rule import.address mov.got ($0, $1);";
 static const char *const x86_macos_preserved_pool =
     "rule import.address mov.got ($0, $1);\nabi.call.preserved 3 13 14;";
+static const char *const win64_last_rule = "rule pe.exit.argument mov.d (1, 0);";
+static const char *const win64_preserved_pool =
+    "rule pe.exit.argument mov.d (1, 0);\nabi.call.preserved 3 5 6 7 13 14;";
 static const char *const x86_move_rule =
     "rule rem.u.i64.reg { mov (0, $1); xor.d (2, 2); div ($2); mov ($0, 2); }\nrule register.move mov ($0, $1);";
 static const char *const x86_move_instruction = "insn mov 0xc08948 size 3 (u 4 0, u 4 0) {";
@@ -250,7 +253,7 @@ void rejects_x86_preserved_register_outside_the_abi(void)
     rejects(x86, x86_final_rule, x86_preserved_pool, "abi.call.preserved 3 5 13 14;", "abi.call.preserved 16;");
 }
 
-#test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF or Darwin Mach-O"]
+#test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF, Darwin Mach-O or Win64 COFF"]
 #mutate[module target_module, comparison, unary, return]
 void rejects_x86_preserved_pool_for_an_unrecognized_abi(void)
 {
@@ -273,12 +276,37 @@ void rejects_x86_macos_frame_pointer_allocation(void)
             "abi.call.preserved 3 13 14;", "abi.call.preserved 5;");
 }
 
-#test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF or Darwin Mach-O"]
+#test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF, Darwin Mach-O or Win64 COFF"]
 #mutate[module target_module, comparison, unary, return]
 void rejects_x86_macos_preserved_registers_for_an_unrecognized_abi(void)
 {
     rejects(x86_macos, x86_macos_last_rule, x86_macos_preserved_pool,
             "platform macos x86_64 darwin;", "platform macos x86_64 other;");
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void reads_win64_preserved_registers(void)
+{
+    assert(checks::parse_edited(&target, windows, 0, win64_last_rule, win64_preserved_pool, 0, 0));
+    assert(target.registers.leaf == 0 && target.registers.preserved == ((1ULL << 3) | (1ULL << 5) | (1ULL << 6) |
+                                                                      (1ULL << 7) | (1ULL << 13) | (1ULL << 14)));
+}
+
+#test[exit=1, stderr="invalid or overlapping preserved allocation register"]
+#mutate[module target_module, bitwise, unary]
+void rejects_win64_preserved_scratch_register(void)
+{
+    rejects(windows, win64_last_rule, win64_preserved_pool,
+            "abi.call.preserved 3 5 6 7 13 14;", "abi.call.preserved 12;");
+}
+
+#test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF, Darwin Mach-O or Win64 COFF"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_win64_preserved_registers_for_an_unrecognized_abi(void)
+{
+    rejects(windows, win64_last_rule, win64_preserved_pool,
+            "platform windows x86_64 win64;", "platform windows x86_64 other;");
 }
 
 #test[exit=1, stderr="preserved-only register allocation requires add.wrap.i64.imm"]

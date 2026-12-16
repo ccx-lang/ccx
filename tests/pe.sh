@@ -79,4 +79,12 @@ if [ -n "$clang" ]; then
     "$reader" --file-headers --unwind "$tmp/mixed.exe" > "$tmp/mixed.txt"
     grep -q 'Magic: 0x20B' "$tmp/mixed.txt"
     grep -Eq 'ALLOC_LARGE size=1[2-9][0-9][0-9][0-9]' "$tmp/mixed.txt"
+    "$reader" --unwind "$tmp/registers.obj" > "$tmp/register-unwind.txt"
+    grep -q 'SAVE_NONVOL reg=R13' "$tmp/register-unwind.txt"
+    grep -q 'SAVE_NONVOL reg=R14' "$tmp/register-unwind.txt"
+    grep -q 'SAVE_NONVOL reg=R12' "$tmp/register-unwind.txt"
+    "$reader" --coff-imports --unwind "$tmp/call-registers.exe" > "$tmp/register-image.txt"
+    grep -q 'Symbol: RtlVirtualUnwind' "$tmp/register-image.txt"
+    grep -q 'SAVE_NONVOL reg=R13' "$tmp/register-image.txt"
+    grep -q 'SAVE_NONVOL reg=R14' "$tmp/register-image.txt"
 fi

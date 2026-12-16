@@ -6,7 +6,7 @@ import ccx.types as types;
 
 enum {
     TEXT, WRITABLE, READONLY, ZEROED, UNWIND, RUNTIME_FUNCTIONS, SECTION_COUNT,
-    UNWIND_SIZE = 16, RUNTIME_FUNCTION_SIZE = 12
+    UNWIND_MIN_SIZE = 16, UNWIND_MAX_SIZE = UNWIND_MIN_SIZE + 8 * 6, RUNTIME_FUNCTION_SIZE = 12
 };
 
 typedef struct {
@@ -60,26 +60,38 @@ static void symbol(unsigned char *out, char *strings, types::size_t *cursor, con
     out[16] = internal ? 3 : 2;
 }
 
-/* RtlVirtualUnwind reverses the prologue, so the later register save precedes the
-   stack allocation. Each slot takes two bytes, including continuation slots. */
-static void unwind(unsigned char *out, const types::Function *f, unsigned scratch)
+static unsigned unwind_save(unsigned char *out, unsigned reg, unsigned end, unsigned offset)
 {
-    unsigned slots = 0;
+    out[0] = (unsigned char)end;
+    if (offset / 8 <= 65535) {
+        out[1] = (unsigned char)((reg << 4) | 4); /* UWOP_SAVE_NONVOL */
+        abi::put_le(out + 2, offset / 8, 2);
+        return 2;
+    }
+    out[1] = (unsigned char)((reg << 4) | 5); /* UWOP_SAVE_NONVOL_FAR */
+    abi::put_le(out + 2, offset, 4);
+    return 3;
+}
+
+/* RtlVirtualUnwind reverses the prologue. The allocator's saves are emitted after
+   the scratch save, into consecutive slots immediately below the scratch slot. */
+static unsigned unwind(unsigned char *out, const types::Function *f, unsigned scratch)
+{
+    unsigned char info[UNWIND_MAX_SIZE] = {0};
+    unsigned slots = 0, offset = f->scratch_offset;
     if (f->scratch_save_end > 255 || f->stack_adjust_end > 255)
         abi::fail(f->loc, "Win64 unwind prologue exceeds 255 bytes", f->name);
-    out[0] = 1;
-    out[1] = (unsigned char)f->scratch_save_end;
-    out[4] = (unsigned char)f->scratch_save_end;
-    if (f->scratch_offset / 8 <= 65535) {
-        out[5] = (unsigned char)((scratch << 4) | 4); /* UWOP_SAVE_NONVOL */
-        abi::put_le(out + 6, f->scratch_offset / 8, 2);
-        slots = 2;
-    } else {
-        out[5] = (unsigned char)((scratch << 4) | 5); /* UWOP_SAVE_NONVOL_FAR */
-        abi::put_le(out + 6, f->scratch_offset, 4);
-        slots = 3;
+    info[0] = 1;
+    for (unsigned reg = sizeof f->preserved_save_end; reg-- > 0;) {
+        unsigned end = f->preserved_save_end[reg];
+        if (!end)
+            continue;
+        offset -= 8;
+        slots += unwind_save(info + 4 + slots * 2, reg, end, offset);
     }
-    unsigned char *alloc = out + 4 + slots * 2;
+    slots += unwind_save(info + 4 + slots * 2, scratch, f->scratch_save_end, f->scratch_offset);
+    info[1] = info[4];
+    unsigned char *alloc = info + 4 + slots * 2;
     alloc[0] = (unsigned char)f->stack_adjust_end;
     if (f->frame_size <= 128) {
         alloc[1] = (unsigned char)(((f->frame_size / 8 - 1) << 4) | 2); /* UWOP_ALLOC_SMALL */
@@ -93,7 +105,13 @@ static void unwind(unsigned char *out, const types::Function *f, unsigned scratc
         abi::put_le(alloc + 2, f->frame_size, 4);
         slots += 3;
     }
-    out[2] = (unsigned char)slots;
+    info[2] = (unsigned char)slots;
+    unsigned size = (4 + slots * 2 + 3) & ~3U;
+    if (size < UNWIND_MIN_SIZE)
+        size = UNWIND_MIN_SIZE;
+    if (out)
+        abi::memcpy(out, info, size);
+    return size;
 }
 
 extern "C" unsigned char *coff_object(const types::Target *target, const types::Module *module,
@@ -103,7 +121,7 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
     unsigned entries = module->count + module->global_count;
     unsigned *functions = nullptr, *globals = nullptr;
     types::size_t size_strings = 4, cursor = 4, next = types::COFF_HEADER_SIZE + SECTION_COUNT * types::COFF_SECTION_SIZE;
-    unsigned i, count = 1, defined = 0, record = 0;
+    unsigned i, count = 1, defined = 0, record = 0, unwind_offset = 0;
     if (entries) {
         functions = abi::host_resize(nullptr, entries * sizeof *functions);
         globals = functions + module->count;
@@ -134,8 +152,10 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
     }
     for (i = 0; i < module->count; ++i) {
         const types::Function *f = module->functions[i];
-        if (!f->declared)
+        if (!f->declared) {
             ++defined;
+            sections[UNWIND].size += unwind(nullptr, f, target->scratch[2]);
+        }
         if (!f->declared || functions[i]) {
             functions[i] = ++count;
             if (abi::strlen(f->name) > 8)
@@ -150,7 +170,6 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
                 size_strings += abi::strlen(g->name) + 1;
         }
     }
-    sections[UNWIND].size = defined * UNWIND_SIZE;
     sections[UNWIND].alignment = 4;
     sections[RUNTIME_FUNCTIONS].size = defined * RUNTIME_FUNCTION_SIZE;
     sections[RUNTIME_FUNCTIONS].alignment = 4;
@@ -205,12 +224,13 @@ extern "C" unsigned char *coff_object(const types::Target *target, const types::
             unsigned offset = record * RUNTIME_FUNCTION_SIZE;
             unsigned char *data = image + sections[RUNTIME_FUNCTIONS].raw + offset;
             unsigned char *relocs = image + sections[RUNTIME_FUNCTIONS].relocations + record * 3 * types::COFF_RELOCATION_SIZE;
-            unwind(image + sections[UNWIND].raw + record * UNWIND_SIZE, f, target->scratch[2]);
+            unsigned unwind_size = unwind(image + sections[UNWIND].raw + unwind_offset, f, target->scratch[2]);
             abi::put_le(data + 4, f->size, 4);
-            abi::put_le(data + 8, record * UNWIND_SIZE, 4);
+            abi::put_le(data + 8, unwind_offset, 4);
             relocation(relocs, offset, id, types::COFF_AMD64_ADDR32NB);
             relocation(relocs + types::COFF_RELOCATION_SIZE, offset + 4, id, types::COFF_AMD64_ADDR32NB);
             relocation(relocs + 2 * types::COFF_RELOCATION_SIZE, offset + 8, 0, types::COFF_AMD64_ADDR32NB);
+            unwind_offset += unwind_size;
             ++record;
         }
     }

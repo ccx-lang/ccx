@@ -300,12 +300,13 @@ esac
 # Require coverage of every candidate and pin the observed non-layout survivors separately
 # from the eight reviewed equivalent PE layout mutations.
 result=$(run_tests tests/native/windows.build --mutate --min-mutation-score=81) || fail "Windows object and image mutants"
-expect_rows '^Baseline: 31 passed, 0 failed, 0 errors$' \
+expect_rows '^Baseline: 32 passed, 0 failed, 0 errors$' \
     '^Mutation score: [0-9]+% \([0-9]+ killed, [0-9]+ survived, 0 uncovered, 0 errors\)$' \
     'coff_object lt\.u 8 -> lt\.u 9 by tests\.windows::writes_coff_function_names_at_the_inline_limit' \
     'coff_object lt\.u 8 -> lt\.u 9 by tests\.windows::writes_data_only_coff_symbols_and_relocations' \
     '^KILLED [0-9]+ .* code_byval_indirect and\.i32 -> or\.i32 by tests\.windows::passes_only_scalar_sized_win64_aggregates_directly' \
     '^KILLED [0-9]+ .* ccx\.coff::section_header lt\.u -> lt-or-equal by tests\.windows::links_through_relocation_count_boundary' \
+    'ccx\.coff::unwind add\.wrap\.i32 3 -> add\.wrap\.i32 0 by tests\.windows::writes_each_preserved_save_and_relocates_the_next_unwind_record' \
     '^KILLED [0-9]+ .* ccx\.pe::plan_parts lt\.s -> swap operands by tests\.windows::orders_grouped_sections_with_default_alignment' \
     '^KILLED [0-9]+ .* ccx\.pe::write_base_relocs .* by tests\.windows::groups_unsorted_base_relocations_by_page' \
     '^KILLED [0-9]+ .* ccx\.pe::plan_imports mul\.wrap\.i32 20 -> mul\.wrap\.i32 0 by ' \
@@ -344,9 +345,9 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 # Targets may partition these mutants differently as their emitted sizes differ.
-expect_rows '^Baseline: 114 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
+expect_rows '^Baseline: 117 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (621 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (631 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -391,6 +392,8 @@ expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or
     ' ccx\.target::x86_64_elf_sysv ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \
     ' ccx\.target::x86_64_macho_darwin ret -> ret 0 by tests\.encoding::reads_x86_macos_preserved_registers' \
     ' ccx\.target::x86_64_macho_darwin ret -> ret 1 by tests\.encoding::reads_x86_preserved_only_registers' \
+    ' ccx\.target::x86_64_coff_win64 ret -> ret 0 by tests\.encoding::reads_win64_preserved_registers' \
+    ' ccx\.target::x86_64_coff_win64 ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \
     ' ccx\.target::parse_preserved_registers and\.i64 -> or\.i64 by tests\.encoding::rejects_x86_preserved_register_outside_the_abi' \
     ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
     ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
