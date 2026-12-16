@@ -670,6 +670,31 @@ reject_target_v2 's/^target test-isa 2;/target test-isa 3;/' 'expected target de
 reject_target_v2 's/implicit.use(0, 3)/implicit.use(0, 0)/' 'duplicate implicit register'
 reject_target_v2 's/implicit.clobber(3, 63)/implicit.clobber(3, 64)/' 'integer outside permitted range'
 
+# Version 1 does not declare register classes in its own machine rules.
+sed '/^insn ret /i\
+regclass core (0, 3, 63);
+' "$test_isa" > "$tmp/isa-v1-class.target"
+if "$ccx" target check "$tmp/isa-v1-class.target" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'expected token:' "$tmp/error"
+
+# The importing package and its v2 machine rules share one class namespace.
+sed -e '/^endian little;/a\
+platform none synthetic lp64;
+' -e '/^insn ret /i\
+regclass core (0, 3, 63);
+' "$tmp/isa-v2.target" > "$tmp/test-isa.target"
+sed -e '/^regclass /,$d' -e 's/^target test-isa 2;/target import-isa 2;/' \
+    "$tmp/test-isa.target" > "$tmp/import-isa.target"
+printf '%s\n' 'rules.from test-isa;' 'regclass local (3);' >> "$tmp/import-isa.target"
+"$ccx" target check "$tmp/import-isa.target"
+printf '%s\n' 'regclass core (4);' >> "$tmp/import-isa.target"
+if "$ccx" target check "$tmp/import-isa.target" 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'duplicate target register class: core' "$tmp/error"
+
 # Changing only the target package changes the encoding.
 sed 's/rule const addi (/rule const addiw (/' targets/riscv64-linux-lp64.target > "$tmp/changed.target"
 "$ccx" --target-file="$tmp/changed.target" --emit=bin "$tmp/constant.ir" -o "$tmp/changed.bin"
