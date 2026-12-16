@@ -43,7 +43,7 @@ entry:
 SOURCE
     "$ccx" -O1 --target="$profile" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper-base.o"
     "$ccx" -O1 --target-file="$tmp/leaf.target" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper.o"
-    cmp "$tmp/wrapper-base.o" "$tmp/wrapper.o"
+    if cmp -s "$tmp/wrapper-base.o" "$tmp/wrapper.o"; then exit 1; fi
     "$clang" --target=x86_64-linux-gnu -c tests/interop/elf/x86_sysv_leaf_probe.s -o "$tmp/leaf-probe.o"
     for profile_opt in O0 O1; do
         "$ccx" "-$profile_opt" --target="$profile" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
@@ -99,6 +99,25 @@ SOURCE
     done
 }
 
+verify_x86_call_allocation()
+{
+    call_target=$1
+    call_fixture=tests/ir/x86_sysv_call_registers.ir
+    "$clang" --target=x86_64-linux-gnu -c tests/interop/elf/x86_sysv_call_probe.s -o "$tmp/call-probe.o"
+    for call_opt in O0 O1; do
+        "$ccx" "-$call_opt" --target="$profile" --emit=obj "$call_fixture" -o "$tmp/call-base-$call_opt.o"
+        "$ccx" "-$call_opt" --target-file="$call_target" --emit=obj "$call_fixture" -o "$tmp/call-$call_opt.o"
+        "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/call-$call_opt.o" -o "$tmp/call-exe"
+        run_elf "$tmp/call-exe"
+    done
+    cmp "$tmp/call-base-O0.o" "$tmp/call-O0.o"
+    if cmp -s "$tmp/call-base-O1.o" "$tmp/call-O1.o"; then exit 1; fi
+    for call_profile in leaf-filtered leaf-filtered-base; do
+        "$ccx" -O1 --target-file="$tmp/$call_profile.target" --emit=obj "$call_fixture" -o "$tmp/call-$call_profile.o"
+    done
+    cmp "$tmp/call-leaf-filtered.o" "$tmp/call-leaf-filtered-base.o"
+}
+
 for arch in riscv64 aarch64 x86_64; do
     set --
     case "$arch" in
@@ -123,7 +142,11 @@ for arch in riscv64 aarch64 x86_64; do
     runnable=1
     runner=
     if find_linux_runner "$arch"; then runner=$linux_runner; else runnable=0; fi
-    if [ "$arch" = x86_64 ]; then verify_x86_leaf_allocation; fi
+    if [ "$arch" = x86_64 ]; then
+        verify_x86_leaf_allocation
+        verify_x86_call_allocation "$tmp/leaf-move.target"
+        "$ccx" -O1 --target-file="$tmp/leaf-move.target" --emit=obj tests/interop/elf/elf_abi.ccx -o "$tmp/ccx-allocated.o"
+    fi
     "$ccx" --target="$profile" --emit=obj tests/interop/elf/elf_abi.ccx -o "$tmp/ccx.o"
     for opt in 0 2; do
         "$clang" --target="$arch-linux-gnu" -O"$opt" -g -fno-pic -fno-pie -fno-stack-protector \
@@ -132,6 +155,10 @@ for arch in riscv64 aarch64 x86_64; do
         run_elf "$tmp/mixed"
         "$ccx" --target="$profile" --emit=exe "$tmp/reference.o" "$tmp/ccx.o" -o "$tmp/reversed"
         run_elf "$tmp/reversed"
+        if [ "$arch" = x86_64 ]; then
+            "$ccx" --target="$profile" --emit=exe "$tmp/ccx-allocated.o" "$tmp/reference.o" -o "$tmp/allocated"
+            run_elf "$tmp/allocated"
+        fi
     done
 
     printf 'int main(int argc, char **argv) { return argc == 1 && argv[0] ? 42 : 1; }\n' > "$tmp/main.c"
