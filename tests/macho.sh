@@ -169,6 +169,37 @@ else
     if [ "$arch" = arm64 ]; then
         "$ccx" --target="$profile" --emit=obj -O1 tests/interop/macho/macho_abi.ccx -o "$tmp/abi-O1.o"
         "$ccx" --target="$profile" --emit=exe "$tmp/abi-O1.o" "$tmp/optimized.o" -o "$tmp/abi_both_optimized"
+    else
+        cp "targets/$profile.target" "$tmp/call-allocated.target"
+        printf 'abi.call.preserved 13 14;\n' >> "$tmp/call-allocated.target"
+        sed "s/^target x86-64-linux-lp64\$/target $profile/" tests/ir/x86_sysv_call_registers.ir > "$tmp/call.ir"
+        "$external_clang" -target "$arch"-apple-macos11.0 -c tests/interop/x86_sysv_call_probe.S -o "$tmp/call-probe.o"
+        for opt in O0 O1; do
+            "$ccx" "-$opt" --target="$profile" --emit=obj "$tmp/call.ir" -o "$tmp/call-base-$opt.o"
+            "$ccx" "-$opt" --target-file="$tmp/call-allocated.target" --emit=obj "$tmp/call.ir" -o "$tmp/call-$opt.o"
+            "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/call-$opt.o" -o "$tmp/call-$opt"
+        done
+        cmp "$tmp/call-base-O0.o" "$tmp/call-O0.o"
+        if cmp -s "$tmp/call-base-O1.o" "$tmp/call-O1.o"; then exit 1; fi
+        for configuration in "$profile" call-allocated; do
+            "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$configuration.target" \
+                -o "$tmp/$configuration-cold"
+            "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$configuration.target" \
+                --cache-dir="$tmp/allocation-cache" --stats="$tmp/stats" -o "$tmp/$configuration-first"
+            grep -q '^reused 0$' "$tmp/stats"
+            cmp "$tmp/$configuration-cold" "$tmp/$configuration-first"
+        done
+        if cmp -s "$tmp/$profile-cold" "$tmp/call-allocated-cold"; then exit 1; fi
+        for configuration in "$profile" call-allocated; do
+            "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$configuration.target" \
+                --cache-dir="$tmp/allocation-cache" --stats="$tmp/stats" -o "$tmp/$configuration-warm"
+            grep -q '^reused [1-9]' "$tmp/stats"
+            cmp "$tmp/$configuration-cold" "$tmp/$configuration-warm"
+        done
+        "$ccx" -O1 --target-file="$tmp/call-allocated.target" --emit=obj tests/interop/macho/macho_abi.ccx \
+            -o "$tmp/abi-allocated.o"
+        "$ccx" --target="$profile" --emit=exe "$tmp/abi-allocated.o" "$tmp/reference.o" -o "$tmp/abi-allocated-reference"
+        "$ccx" --target="$profile" --emit=exe "$tmp/abi-allocated.o" "$tmp/optimized.o" -o "$tmp/abi-allocated-optimized"
     fi
     cat > "$tmp/external.c" <<'SOURCE'
 extern int provided(int);
@@ -283,6 +314,14 @@ if find_macos_runner "$arch"; then
         result=0
         /usr/bin/arch -arm64 "$tmp/abi_both_optimized" || result=$?
         test "$result" -eq 42
+    else
+        xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
+            -lSystem -o "$tmp/call-system" "$tmp/call-probe.o" "$tmp/call-O1.o"
+        for fixture in call-O0 call-O1 call-system abi-allocated-reference abi-allocated-optimized; do
+            result=0
+            /usr/bin/arch -x86_64 "$tmp/$fixture" || result=$?
+            test "$result" -eq 42
+        done
     fi
     codesign --verify --strict "$tmp/compile_native"
     codesign --verify --strict "$tmp/imports"
