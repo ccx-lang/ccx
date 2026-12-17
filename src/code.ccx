@@ -2573,11 +2573,37 @@ typedef struct {
 } MachineColdBlock;
 
 typedef struct {
-    unsigned first, entry;
+    unsigned first, entry, exit;
 } MachineLoopBlock;
 
+/* Rotate a contiguous body as one span. Its internal edges must move
+   together, and its only transfer across the span must be the latch. */
+static int machine_loop_body(const types::IRGraph *graph, unsigned head, unsigned exit)
+{
+    for (unsigned block = head + 1; block < exit; ++block) {
+        unsigned edge = graph->incoming[block];
+        if (!edge)
+            return 0;
+        for (; edge; edge = graph->next[edge - 1]) {
+            unsigned source = (edge - 1) / 2;
+            if (source < head || source >= block)
+                return 0;
+        }
+        if (block + 1 == exit)
+            continue;
+        if (!graph->target[2 * block])
+            return 0;
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned target = graph->target[2 * block + i];
+            if (target && (target - 1 <= block || target - 1 >= exit))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static unsigned machine_loop_preheader(const types::Function *f, const CompareBranch *branches,
-                                       MachineLoopBlock *blocks)
+                                       MachineLoopBlock *blocks, unsigned *layout_exit)
 {
     types::IRGraph graph;
     int have_graph = 0;
@@ -2587,30 +2613,45 @@ static unsigned machine_loop_preheader(const types::Function *f, const CompareBr
             continue;
         const types::Operation *entry = &f->op[f->block[h - 1].end - 1];
         const types::Operation *test = &f->op[f->block[h].end - 1];
-        const types::Operation *latch = &f->op[f->block[h + 1].end - 1];
         if (entry->kind != types::BR || entry->payload.edges[0].block != h + 1 ||
-            latch->kind != types::BR || latch->payload.edges[0].block != h + 1 ||
             test->payload.edges[0].argc || test->payload.edges[1].argc)
             continue;
         unsigned yes = test->payload.edges[0].block, no = test->payload.edges[1].block;
-        if (!((yes == h + 2 && no == h + 3) || (no == h + 2 && yes == h + 3)))
+        if (yes != h + 2 && no != h + 2)
+            continue;
+        unsigned exit = (yes == h + 2 ? no : yes) - 1;
+        if (exit <= h + 1)
+            continue;
+        const types::Operation *latch = &f->op[f->block[exit - 1].end - 1];
+        if (latch->kind != types::BR || latch->payload.edges[0].block != h + 1)
             continue;
         if (!have_graph) {
             abi::ir_graph(&graph, f, 1);
             have_graph = 1;
         }
         /* The preheader and latch already supply two incoming edges to the
-           header, and the header supplies one incoming edge to the body. */
+           header. A third edge would still target its original position. */
         unsigned second = graph.next[graph.incoming[h] - 1];
-        if (!graph.next[second - 1] && !graph.next[graph.incoming[h + 1] - 1]) {
-            if (!blocks)
-                return h - 1;
-            blocks[h - 1].entry = 1;
-            if (first == f->blocks)
-                first = h - 1;
+        if (graph.next[second - 1] || !machine_loop_body(&graph, h, exit))
+            continue;
+        if (first == f->blocks) {
+            first = h - 1;
+            *layout_exit = exit;
         }
+        if (!blocks)
+            break;
+        blocks[h - 1].entry = 1;
+        blocks[h].exit = exit;
     }
     return first;
+}
+
+static void record_machine_layout(unsigned *spans, unsigned block, unsigned first, unsigned exit, unsigned at)
+{
+    if (block > first && block <= first + 2)
+        spans[block - first] = at;
+    if (block == exit)
+        spans[3] = at;
 }
 
 static unsigned machine_aligned_head(const Emitter *emitter, const types::Module *m,
@@ -2803,7 +2844,9 @@ static unsigned rotate_machine_loop(Emitter *emitter, const MachineBranch *branc
     MachineBranch backedge = *branch;
     backedge.invert ^= 1;
     const types::Rule *condition = machine_branch_rule(emitter, &backedge);
-    if (!bind_machine_transfer(emitter, nullptr, jump, branch, entry_jump->offset, new_head, 0, 0) ||
+    const types::Rule *original = machine_branch_rule(emitter, branch);
+    if (abi::target_bytes(emitter->target, condition) != abi::target_bytes(emitter->target, original) ||
+        !bind_machine_transfer(emitter, nullptr, jump, branch, entry_jump->offset, new_head, 0, 0) ||
         !bind_machine_transfer(emitter, nullptr, condition, &backedge, new_test, new_body, 1, 0))
         return 0;
 
@@ -2832,7 +2875,7 @@ static void map_machine_loops(const Emitter *emitter, const types::MetaPool *poo
         unsigned entry = machine_instruction(machine, blocks[h - 1].entry - 1)->offset;
         unsigned head = machine_instruction(machine, blocks[h].first)->offset;
         unsigned first = h == rotated_header ? rotated_body : head;
-        unsigned exit = blocks[h + 2].first;
+        unsigned exit = blocks[blocks[h].exit].first;
         unsigned end = exit < machine->count ? machine_instruction(machine, exit)->offset : (unsigned)emitter->code->size;
         abi::ir_meta_map_add_loop(loops, pool, f->name, f->block[h].anchor,
                                  (types::MetaLoopRange){entry - base, first - base, head - base, end - base,
@@ -3402,13 +3445,13 @@ impl Emitter {
             loop_blocks = abi::host_resize(nullptr, f->blocks * sizeof *loop_blocks);
             abi::memset(loop_blocks, 0, f->blocks * sizeof *loop_blocks);
         }
-        unsigned preheader = branches ? machine_loop_preheader(f, branches, loop_blocks) : f->blocks;
+        unsigned layout_exit = f->blocks;
+        unsigned preheader = branches ? machine_loop_preheader(f, branches, loop_blocks, &layout_exit) : f->blocks;
         unsigned layout_first = preheader;
         unsigned terminal = terminal_layout(m, f, branches, &layout_first);
         MachineColdBlock cold = {f->blocks, 0, 0, 0};
         if (layout_first == f->blocks)
             cold.block = cold_diamond_arm(m, f, branches);
-        unsigned layout_last = layout_first + 3 - (terminal != TERMINAL_KEEP);
         unsigned terminal_branch = 0, terminal_pending = 0, layout_spans[4] = {0}, entry_gap = 0;
         const MachineBranch *loop_branch = nullptr;
         const types::uint8_t no_bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
@@ -3424,8 +3467,7 @@ impl Emitter {
                 loop_blocks[b].first = self->machine->count;
             if (b == layout_first)
                 terminal_pending = jump_count;
-            if (b >= layout_first && b <= layout_last)
-                layout_spans[b - layout_first] = self->machine->count;
+            record_machine_layout(layout_spans, b, layout_first, layout_exit, self->machine->count);
             for (i = f->block[b].first; i < f->block[b].end; ++i) {
                 while (next_check < f->check_count && f->checks[next_check].before == i) {
                     machine_source(self->machine, nullptr, 0);

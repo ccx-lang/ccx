@@ -1,0 +1,54 @@
+ir 1
+target aarch64-linux-lp64
+!1 = distinct src.construct {kind: "while", loc: "multiblock_loop.ir":10:1, key: {ordinal: 1, symbol: "walk"}}
+!2 = distinct src.construct {kind: "return", loc: "multiblock_loop.ir":33:1, key: {ordinal: 2, symbol: "walk"}}
+func @walk(%trace: ptr, %direct: i32, %n: i64, %a: i64, %b: i64) -> i64 {
+entry:
+  cbr i32 %direct, bypass, preheader
+bypass:
+  ret 99
+preheader:
+  br head(%n, %a, %b)
+head(%left: i64, %first: i64, %second: i64) !origin(!1):
+  %again = cmp ne i64 %left, 0
+  cbr i32 %again, body, exit
+body:
+  %prior = load volatile i64 %trace, align 8
+  %shift = mul.wrap.i64 %prior, 10
+  %last = cmp eq i64 %left, 1
+  cbr i32 %last, record_last, record_other
+record_other:
+  %one = add.wrap.i64 %shift, %first
+  store volatile i64 %trace, %one, align 8
+  br latch(%left, %second, %first)
+record_last:
+  %two = add.wrap.i64 %shift, %second
+  store volatile i64 %trace, %two, align 8
+  br latch(%left, %second, %first)
+latch(%pending: i64, %next_first: i64, %next_second: i64):
+  %remaining = sub.wrap.i64 %pending, 1
+  br head(%remaining, %next_first, %next_second)
+exit:
+  ret %first !origin(!2)
+}
+
+func @main() -> i32 {
+entry:
+  %trace = alloc 8, 8
+  store volatile i64 %trace, 1, align 8
+  %zero = call i64 @walk(%trace, 0, 0, 2, 7)
+  %zero_trace = load volatile i64 %trace, align 8
+  %bad_zero = cmp ne i64 %zero, 2
+  %bad_zero_trace = cmp ne i64 %zero_trace, 1
+  %skip = call i64 @walk(%trace, 1, 1, 2, 7)
+  %bad_skip = cmp ne i64 %skip, 99
+  %four = call i64 @walk(%trace, 0, 4, 2, 7)
+  %four_trace = load volatile i64 %trace, align 8
+  %bad_four = cmp ne i64 %four, 2
+  %bad_four_trace = cmp ne i64 %four_trace, 12722
+  %bad_count = or.i32 %bad_zero, %bad_four
+  %bad_trace = or.i32 %bad_zero_trace, %bad_four_trace
+  %bad_result = or.i32 %bad_count, %bad_trace
+  %bad = or.i32 %bad_result, %bad_skip
+  ret %bad
+}
