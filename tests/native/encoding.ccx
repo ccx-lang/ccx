@@ -113,9 +113,9 @@ static const char *const windows = "targets/x86-64-windows-llp64.target";
 static const char *const wasm = "targets/wasm32-none.target";
 static const source::Location here = {"encoding", 1, 1};
 static const char *const x86_preserved_pool = "abi.call.preserved 3 5 13 14;";
-static const char *const x86_macos_last_rule = "rule import.address mov.got ($0, $1);";
-static const char *const x86_macos_preserved_pool =
-    "rule import.address mov.got ($0, $1);\nabi.call.preserved 3 13 14;";
+static const char *const x86_macos_stock_configuration =
+    "abi.call.preserved 13 14;\nopt.register.move { rule register.move mov ($0, $1); }";
+static const char *const x86_macos_preserved_pool = "abi.call.preserved 3 13 14;";
 static const char *const win64_last_rule = "rule pe.exit.argument mov.d (1, 0);";
 static const char *const win64_preserved_pool =
     "rule pe.exit.argument mov.d (1, 0);\nabi.call.preserved 3 5 6 7 13 14;";
@@ -301,7 +301,7 @@ void rejects_x86_preserved_pool_for_an_unrecognized_abi(void)
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
 void reads_x86_macos_preserved_registers(void)
 {
-    assert(checks::parse_edited(&target, x86_macos, 0, x86_macos_last_rule, x86_macos_preserved_pool, 0, 0));
+    assert(checks::parse_edited(&target, x86_macos, 0, x86_macos_stock_configuration, x86_macos_preserved_pool, 0, 0));
     assert(target.registers.leaf == 0 && target.registers.preserved == ((1ULL << 3) | (1ULL << 13) | (1ULL << 14)));
 }
 
@@ -309,7 +309,7 @@ void reads_x86_macos_preserved_registers(void)
 #mutate[module target_module, comparison, bitwise, unary, return]
 void rejects_x86_macos_frame_pointer_allocation(void)
 {
-    rejects(x86_macos, x86_macos_last_rule, x86_macos_preserved_pool,
+    rejects(x86_macos, x86_macos_stock_configuration, x86_macos_preserved_pool,
             "abi.call.preserved 3 13 14;", "abi.call.preserved 5;");
 }
 
@@ -317,7 +317,7 @@ void rejects_x86_macos_frame_pointer_allocation(void)
 #mutate[module target_module, comparison, unary, return]
 void rejects_x86_macos_preserved_registers_for_an_unrecognized_abi(void)
 {
-    rejects(x86_macos, x86_macos_last_rule, x86_macos_preserved_pool,
+    rejects(x86_macos, x86_macos_stock_configuration, x86_macos_preserved_pool,
             "platform macos x86_64 darwin;", "platform macos x86_64 other;");
 }
 
