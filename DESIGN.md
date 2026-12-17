@@ -184,6 +184,8 @@ x86-64 SysV ELF 发布目标包用 `abi.call.preserved 13 14` 为 `-O1` 函数�
 
 x86-64 Darwin Mach-O 的自定义目标包也可用 `abi.call.preserved` 启用同一分配路径，候选取自 RBX 和 R12 至 R15。当前生成的代码沿用调用者的 RBP，保留既有的帧指针链。`-O1` 的模块缓存用候选掩码区分编译档，各档保留相同对象 ABI。随仓库发布的 Mach-O 目标包采用原有默认设置。[Mach-O 对象互链回归](tests/macho.sh)
 
+x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 的目标包可在分配配置之后用 `opt.register.move { rule register.move mov ($0, $1); }` 启用目标专用的 `-O1` 寄存器复制。区块使用一个既有指令组成复制规则，沿用共享 `register.move` 的输入与隐式寄存器约束检查。超出规则编码范围时沿用零立即数加法。`rules.from` 只导入共享规则，本目标的 `-O1` 优化摘要包含目标专用复制，各档共享对象 ABI。ELF 构建的两档缓存都散列完整目标描述。发布的 x86-64 Linux 目标包启用此规则。[ELF 互链回归](tests/elf_interop.sh) · [Mach-O 互链回归](tests/macho.sh)
+
 Win64 COFF 自定义目标可用 `abi.call.preserved` 登记 RBX、RBP、RSI、RDI 及 R12 至 R15 中可用的寄存器。后端按实际保存的寄存器登记序言中各条存储指令的结束位置。COFF 发射按逆序写入 `.xdata` 的寄存器保存与栈分配记录，并为每个函数填写对应的 `.pdata` 引用。Windows 回归调用 `RtlVirtualUnwind`，在嵌套调用处恢复调用者的寄存器、栈指针及返回地址。[Win64 展开规则](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) · [PE 执行夹具](tests/interop/pe/win64_call_unwind.c)
 
 函数可以同时使用聚合 ABI 和 SSA 寄存器分配。聚合参数与返回值沿用 ABI 的寄存器传送和栈上副本，副本的地址参与 SSA 分配。调用以寄存器返回聚合值时，调用方在返回后把值复制到目标地址。该地址若位于 SSA 分配中，需要跨调用存活。间接返回通过 ABI 指定的参数寄存器在调用前传入目标地址，AArch64 Linux 和 Darwin ARM64 均使用 `x8`。[调用回归](tests/call_registers.sh) · [Mach-O ABI 回归](tests/macho.sh)
@@ -402,7 +404,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch` 和 `opt.loop.align`。其余 `opt.*` 扩展由 Darwin 目标声明。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch` 和 `opt.loop.align`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 ### 平台库导入清单
 

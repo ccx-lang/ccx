@@ -211,9 +211,11 @@ check_linux() {
         set -- "$tmp/limits.o"
     elif [ "$arch" = x86_64 ]; then
         # A custom short JZ forces one branch to grow. The call displacement
-        # must be a multiple of four, which requires the all-long layout.
+        # must be a multiple of four, which requires the all-long layout
+        # with the original copy encoding.
         sed -e '/^insn call /s/(s 32 0)/(s 32 2)/' \
             -e 's/^insn jz .*$/insn jz 0x74 size 2 (s 8 0) { 8 8 0 0; }/' \
+            -e '/^opt\.register\.move /d' \
             "targets/$target.target" > "$tmp/aligned-call.target"
         "$ccx" --target-file="$tmp/aligned-call.target" --emit=bin -O1 tests/ir/branch_aligned_call.ir \
             -o "$tmp/aligned-call.bin"

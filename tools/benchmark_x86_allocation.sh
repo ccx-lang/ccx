@@ -15,14 +15,14 @@ description=targets/$target.target
 
 mkdir "$output/default" "$output/preserved" "$output/move"
 git show "$commit:$description" > "$output/stock.target"
-sed -e '/^abi\.call\.preserved /d' -e '/^rule register\.move /d' \
+sed -e '/^abi\.call\.preserved /d' -e '/^rule register\.move /d' -e '/^opt\.register\.move /d' \
     "$output/stock.target" > "$output/default/$target.target"
 for profile in preserved move; do
     cp "$output/default/$target.target" "$output/$profile/$target.target"
-    if [ "$profile" = move ]; then
-        printf 'rule register.move mov ($0, $1);\n' >> "$output/$profile/$target.target"
-    fi
     printf 'abi.call.preserved 13 14;\n' >> "$output/$profile/$target.target"
+    if [ "$profile" = move ]; then
+        printf 'opt.register.move { rule register.move mov ($0, $1); }\n' >> "$output/$profile/$target.target"
+    fi
 done
 
 printf '%s\n' "$commit" > "$output/commit"
@@ -55,10 +55,13 @@ for profile in default preserved move; do
     cat "$path/size.txt"
 done
 
+before=default
 for profile in preserved move; do
-    python3 tools/benchmark_pair.py "$output/default/bench" "$output/$profile/bench" "$output/$profile/timing" \
-        --input "$compiler" --input "$output/default/$target.target" --input "$output/$profile/$target.target" \
+    python3 "$output/default/source/tools/benchmark_pair.py" \
+        "$output/$before/bench" "$output/$profile/bench" "$output/$profile/timing" \
+        --input "$compiler" --input "$output/$before/$target.target" --input "$output/$profile/$target.target" \
         --thread-cpu --runs 7 --min-sample-ms 80 \
         --case fib=31 --case sieve=10000000 --case matmul=256 --case collatz=250000 \
         --case sort=100000 --case hashmap=100000 --case mandelbrot=512 --case particles=512 --case vm=1000000
+    before=$profile
 done

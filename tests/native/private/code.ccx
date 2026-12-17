@@ -309,7 +309,7 @@ void replays_argument_copy_with_wide_immediates(void)
     emitter.target = &target;
     emitter.code = code;
     emitter.machine = &machine;
-    emitter.wide_immediates = 1;
+    emitter.optimization = types::OPT_BASIC;
     source::Location first_loc = {"calls.ccx", 3, 1}, replay_loc = {"calls.ccx", 4, 1};
     types::MetaPool *pool = abi::ir_meta_module_pool(&module);
     unsigned first_anchor = abi::ir_meta_new_anchor(pool, types::META_OPERATION, first_loc);
@@ -399,7 +399,7 @@ void binds_cached_loop_constants_to_machine_arithmetic(void)
     emitter.target = &target;
     emitter.function = function;
     emitter.machine = &machine;
-    emitter.wide_immediates = 1;
+    emitter.optimization = types::OPT_BASIC;
     emitter.generate(&module, pending, &layouts, nullptr, 0);
     const MachineLoopConstants *plan = &machine.loop_constants;
     assert(plan->count == 2 && plan->inputs);
@@ -1013,18 +1013,16 @@ void selects_an_edge_copy_through_x86_register_zero(void)
 void encodes_a_direct_x86_register_move(void)
 {
     const char *path = "targets/x86-64-linux-lp64.target";
-    const char *rule = "rule register.move mov ($0, $1);\n";
-    const char *allocation = "abi.call.preserved 13 14;\n";
+    const char *const configurations[] = {
+        "rule register.move mov ($0, $1);\nabi.call.preserved 13 14;\n",
+        "abi.call.preserved 13 14;\nopt.register.move { rule register.move mov ($0, $1); }\n"
+    };
     char *description = abi::host_read(path);
     types::size_t length = abi::strlen(description);
-    types::size_t allocation_length = abi::strlen(allocation);
-    types::size_t rule_length = abi::strlen(rule);
-    assert(length >= allocation_length);
-    types::size_t core_length = length - allocation_length;
-    assert(!abi::strcmp(description + core_length, allocation));
-    description = abi::host_resize(description, length + rule_length + 1);
-    abi::memcpy(description + core_length, rule, rule_length);
-    abi::memcpy(description + core_length + rule_length, allocation, allocation_length + 1);
+    types::size_t stock_length = abi::strlen(configurations[1]);
+    assert(length >= stock_length);
+    types::size_t core_length = length - stock_length;
+    assert(!abi::strcmp(description + core_length, configurations[1]));
     types::Parser parser;
     types::Target target = {0};
     types::Code *code = abi::host_resize(nullptr, sizeof *code);
@@ -1032,20 +1030,41 @@ void encodes_a_direct_x86_register_move(void)
     MachineFunction machine = {0};
     source::Location loc = {path, 1, 1};
 
-    abi::parser_init(&parser, path, description);
-    abi::target_parse(&target, &parser);
-    code->size = 0;
     emitter.code = code;
     emitter.target = &target;
     emitter.machine = &machine;
-    emitter.move_register(loc, 0, 0);
-    emitter.move_register(loc, 0, 9);
-    emitter.move_register(loc, 13, 14);
-
-    const unsigned char expected[] = {0x4c, 0x89, 0xc8, 0x4d, 0x89, 0xf5};
-    assert(machine.count == 2 && code->size == sizeof expected);
-    machine_encode(&machine, &target, code->bytes);
-    assert(!abi::memcmp(code->bytes, expected, sizeof expected));
+    const unsigned char direct[] = {0x4c, 0x89, 0xc8, 0x4d, 0x89, 0xf5};
+    for (unsigned profile = 0; profile < sizeof configurations / sizeof configurations[0]; ++profile) {
+        types::size_t tail_length = abi::strlen(configurations[profile]);
+        description = abi::host_resize(description, core_length + tail_length + 1);
+        abi::memcpy(description + core_length, configurations[profile], tail_length + 1);
+        abi::parser_init(&parser, path, description);
+        abi::target_parse(&target, &parser);
+        for (unsigned opt = types::OPT_NONE; opt <= types::OPT_BASIC; ++opt) {
+            emitter.optimization = (types::Optimization)opt;
+            code->size = 0;
+            machine_reset(&machine);
+            emitter.move_register(loc, 0, 0);
+            emitter.move_register(loc, 0, 9);
+            emitter.move_register(loc, 13, 14);
+            assert(machine.count == 2);
+            machine_encode(&machine, &target, code->bytes);
+            if (!profile || opt == types::OPT_BASIC) {
+                assert(code->size == sizeof direct);
+                assert(!abi::memcmp(code->bytes, direct, sizeof direct));
+            } else {
+                const types::Rule *add = abi::target_rule(&target, "add.wrap.i64.imm");
+                types::size_t bytes = abi::target_bytes(&target, add);
+                unsigned char expected[32];
+                types::int64_t first[types::MAX_OPERANDS] = {0, 9, 0};
+                types::int64_t second[types::MAX_OPERANDS] = {13, 14, 0};
+                assert(bytes * 2 <= sizeof expected && code->size == bytes * 2);
+                abi::target_encode(&target, add, first, loc, expected);
+                abi::target_encode(&target, add, second, loc, expected + bytes);
+                assert(!abi::memcmp(code->bytes, expected, code->size));
+            }
+        }
+    }
 
     machine_release(&machine);
     abi::host_resize(code, 0);

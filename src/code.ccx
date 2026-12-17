@@ -99,7 +99,7 @@ typedef struct Emitter {
     FrameSlots frame_slots;
     unsigned *objects;
     ValueLocation *locations;
-    int wide_immediates;
+    types::Optimization optimization;
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
 
@@ -828,7 +828,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         } else if (!intervals[id].elided)
             locations[id].slot = slots++;
     }
-    if (emitter->wide_immediates && t->optimization.loop_constants && free_registers)
+    if (emitter->optimization == types::OPT_BASIC && t->optimization.move_wide[types::MOVE_WIDE_ZERO] &&
+        t->optimization.loop_constants && free_registers)
         machine_select_loop_constants(emitter, blocks, free_registers, fusions);
     abi::host_resize(starts, 0);
     abi::host_resize(blocks, 0);
@@ -1351,7 +1352,8 @@ impl Emitter {
         types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
         if (abi::target_fits(self->target, initial, operands)) {
             self->emit_rule(initial, loc, reg, integer, 0, 0);
-        } else if (self->wide_immediates) {
+        } else if (self->optimization == types::OPT_BASIC &&
+                   self->target->optimization.move_wide[types::MOVE_WIDE_ZERO]) {
             self->literal_wide(loc, reg, (types::uint64_t)integer);
         } else {
             types::uint64_t bytes = (types::uint64_t)integer;
@@ -1448,9 +1450,13 @@ impl Emitter {
     {
         if (destination == source)
             return;
-        const types::TargetRules *rules = &self->target->rules;
-        if (rules->register_move) {
-            const types::Rule *rule = &rules->entries[rules->register_move - 1];
+        const types::Target *target = self->target;
+        const types::TargetRules *rules = &target->rules;
+        unsigned index = rules->register_move;
+        if (self->optimization == types::OPT_BASIC && target->optimization.register_move)
+            index = target->optimization.register_move;
+        if (index) {
+            const types::Rule *rule = &rules->entries[index - 1];
             if (self->fits_operands(rule, destination, source, 0)) {
                 self->emit_rule(rule, loc, destination, source, 0, 0);
                 return;
@@ -3979,7 +3985,7 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
     e.code = code;
     e.target = target;
     e.machine = &machine;
-    e.wide_immediates = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
+    e.optimization = m->optimization;
     int align_loops = deferred_heads || linked_macho || (executable && !abi::strcmp(target->os, "linux"));
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
