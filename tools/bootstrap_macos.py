@@ -98,7 +98,7 @@ def run_logged(command, log):
     print(f"passed in {time.monotonic() - start:.0f} s", flush=True)
 
 
-def verify(seed, output, profile, optimization):
+def verify(seed, output, profile, optimization, examples_only):
     os.chdir(ROOT)
     target_file = Path("targets") / f"{profile}.target"
     output.mkdir(parents=True)
@@ -150,15 +150,16 @@ def verify(seed, output, profile, optimization):
                 run_logged(command, log)
             example_checks(candidate, output / f"checks-{generation}", profile, target_file, log)
             print(f"Stage {generation} examples passed", flush=True)
-        # The generations are byte-identical, so the regression suites run once, with Stage 3.
-        compiler = output / "ccx-stage3"
-        for command in (["sh", "tests/check.sh", compiler],
-                        ["sh", "tests/macho.sh", compiler, profile],
-                        ["sh", "tests/elf_interop.sh", compiler], ["sh", "tests/coff.sh", compiler],
-                        ["sh", "tests/pe.sh", compiler],
-                        ["sh", "tests/optimize.sh", compiler],
-                        ["sh", "tests/native_test.sh", compiler]):
-            run_logged(command, log)
+        if not examples_only:
+            # The generations are byte-identical, so the regression suites run once, with Stage 3.
+            compiler = output / "ccx-stage3"
+            for command in (["sh", "tests/check.sh", compiler],
+                            ["sh", "tests/macho.sh", compiler, profile],
+                            ["sh", "tests/elf_interop.sh", compiler], ["sh", "tests/coff.sh", compiler],
+                            ["sh", "tests/pe.sh", compiler],
+                            ["sh", "tests/optimize.sh", compiler],
+                            ["sh", "tests/native_test.sh", compiler]):
+                run_logged(command, log)
     print(f"macOS bootstrap passed. Report at {output / 'bootstrap.log'}", flush=True)
 
 
@@ -168,10 +169,12 @@ def main():
     parser.add_argument("output", type=lambda path: Path(path).resolve())
     parser.add_argument("--target", choices=TARGET_CPUS, default="aarch64-macos-lp64")
     parser.add_argument("-O", choices=("0", "1"), help="optimization level for each rebuild")
+    parser.add_argument("--examples-only", action="store_true",
+                        help="verify the rebuild and examples without running the Stage 3 regression suites")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("the bootstrap runner requires macOS")
-    verify(args.seed, args.output, args.target, args.O)
+    verify(args.seed, args.output, args.target, args.O, args.examples_only)
 
 
 if __name__ == "__main__":

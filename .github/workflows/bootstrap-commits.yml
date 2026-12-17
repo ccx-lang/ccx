@@ -17,16 +17,23 @@ on:
         default: main
         type: string
       x86-allocation:
-        description: Compare Linux x86-64 register pools on a native runner
+        description: Compare x86-64 register pools on a native runner
         required: false
         default: false
         type: boolean
+      x86-allocation-platform:
+        description: Operating system for the x86-64 register pool evaluation
+        type: choice
+        default: linux
+        options:
+          - linux
+          - macos
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.x86-allocation && github.ref || inputs.head }}-${{ inputs.x86-allocation }}
+  group: ${{ github.workflow }}-${{ inputs.x86-allocation && github.ref || inputs.head }}-${{ inputs.x86-allocation && inputs.x86-allocation-platform || 'bootstrap' }}
   cancel-in-progress: true
 
 jobs:
@@ -74,8 +81,10 @@ jobs:
   x86-allocation:
     name: Compare native x86-64 register pools
     if: ${{ inputs.x86-allocation }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: ${{ inputs.x86-allocation-platform == 'macos' && 'macos-15-intel' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ inputs.x86-allocation-platform == 'macos' && 45 || 20 }}
+    env:
+      DEVELOPER_DIR: ${{ inputs.x86-allocation-platform == 'macos' && '/Applications/Xcode_26.1.app/Contents/Developer' || '' }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,6 +92,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install native test tools
+        if: ${{ inputs.x86-allocation-platform == 'linux' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang strace
@@ -101,7 +111,9 @@ jobs:
             build/x86-allocation/stock.target
             build/x86-allocation/*/*.target
             build/x86-allocation/*/size.txt
+            build/x86-allocation/*/seed.stats
+            build/x86-allocation/*/validation.log
             build/x86-allocation/*/bootstrap/bootstrap.log
             build/x86-allocation/*/bootstrap/process-*.trace
-            build/x86-allocation/*/timing/report.json
+            build/x86-allocation/*/timing*/report.json
           if-no-files-found: ignore
