@@ -264,6 +264,11 @@ export extern "C" void compile_elf_object_alternative(types::Code *code, types::
                                   const types::Target *target, types::ObjectImage *object,
                                   types::ElfObjectAlternative *alternative, types::MetaMap *map,
                                   types::MetaMap *aligned_map);
+export extern "C" unsigned char *elf_object_with_alignment(types::Code *code, types::Module *module,
+                                   const types::Target *target, types::MetaMap *map, types::size_t *size);
+export extern "C" int elf_read_object_alignment(const types::Target *target, const types::ObjectImage *object,
+                                                types::ElfObjectAlternative *alternative, int plan_only);
+export extern "C" unsigned elf_alignment_delta(const types::ElfObjectAlternative *alternative, unsigned offset);
 export extern "C" int elf_cached_alignment(const types::Target *target, types::ElfObjectAlternative *alternative);
 export extern "C" void elf_emit_aligned_object(types::Code *code, types::Module *module,
                                   const types::Target *target, const char *path,
@@ -276,6 +281,8 @@ export extern "C" void elf_link(const types::Target *target, types::Module *symb
               const char *const *paths, unsigned count);
 export extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
                      const types::ObjectImage *images, unsigned count, const char *entry, types::LinkedText *text);
+export extern "C" void elf_link_alignment_files(const char *output, const types::Target *target, types::Module *symbols,
+                                         types::Code *code, const char *const *paths, unsigned count);
 export extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, types::Module *symbols,
                       types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
                       unsigned count, types::size_t *size, types::LinkedText *text, int *aligned);
@@ -309,7 +316,7 @@ export extern "C" void object_link_files(const char *path, const types::Target *
                        types::Code *code, const char *const *inputs, unsigned count, const types::ElfOptions *options);
 export extern "C" void object_link_mapped(const char *path, const char *map, const types::Target *target,
                                     types::Module *symbols, types::Code *code, const char *const *inputs,
-                                    const char *const *maps, unsigned count, const types::ElfOptions *options);
+                                    const char *const *maps, unsigned count, const types::ElfOptions *options, int align);
 export extern "C" int meta_map_alias(const char *map, const char *other, int output_pair);
 export extern "C" void check_meta_map_input(const char *map, const char *input);
 export extern "C" void check_meta_map_target(const char *map, const char *path, const types::Target *target);

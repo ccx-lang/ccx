@@ -312,33 +312,129 @@ static unsigned char *read_object_map(const char *path, const types::Target *tar
     return bytes;
 }
 
+static unsigned char *write_map_offset(unsigned char *out, unsigned number)
+{
+    unsigned char digits[10];
+    unsigned count = 0;
+    do {
+        digits[count++] = (unsigned char)('0' + number % 10);
+        number /= 10;
+    } while (number);
+    while (count)
+        *out++ = digits[--count];
+    *out++ = ' ';
+    return out;
+}
+
+static int shift_map_block(types::MetaMapBlock *shifted, const types::MetaMapBlock *ordinary,
+                           const types::ElfObjectAlternative *alternative)
+{
+    if (!ordinary->size || !alternative->shift_count)
+        return 1;
+    /* read_object_map already checked record syntax and bounds. The two
+       coordinates can grow by at most 12 digits in a nonempty row. */
+    unsigned char *bytes = abi::host_resize(nullptr, 2 * ordinary->size);
+    unsigned char *out = bytes;
+    ObjectMapReader reader = {(unsigned char *)ordinary->bytes, (unsigned char *)ordinary->bytes + ordinary->size, {0}};
+    while (reader.at < reader.end) {
+        unsigned first = (unsigned)map_number(&reader, ' ', types::MAX_NATIVE_CODE);
+        unsigned end = (unsigned)map_number(&reader, ' ', types::MAX_NATIVE_CODE);
+        unsigned delta = abi::elf_alignment_delta(alternative, first);
+        if (delta != abi::elf_alignment_delta(alternative, end - 1)) {
+            abi::host_resize(bytes, 0);
+            return 0;
+        }
+        out = write_map_offset(out, first + delta);
+        out = write_map_offset(out, end + delta);
+        const unsigned char *line = abi::memchr(reader.at, '\n', (types::size_t)(reader.end - reader.at));
+        types::size_t suffix = (types::size_t)(line + 1 - reader.at);
+        abi::memcpy(out, reader.at, suffix);
+        out += suffix;
+        reader.at += suffix;
+    }
+    *shifted = (types::MetaMapBlock){bytes, (types::size_t)(out - bytes), 1};
+    return 1;
+}
+
+typedef struct {
+    unsigned char *storage;
+    const char *source;
+} ObjectMapInput;
+
 extern "C" void object_link_mapped(const char *path, const char *map, const types::Target *target,
                                     types::Module *symbols, types::Code *code, const char *const *inputs,
-                                    const char *const *maps, unsigned count, const types::ElfOptions *options)
+                                    const char *const *maps, unsigned count, const types::ElfOptions *options, int align)
 {
     types::ObjectImage objects[types::MAX_INPUTS];
     types::MetaMapBlock blocks[types::MAX_INPUTS] = {0};
-    unsigned char *storage[types::MAX_INPUTS] = {0};
+    ObjectMapInput map_inputs[types::MAX_INPUTS] = {0};
     types::size_t size, offsets[types::MAX_INPUTS], lengths[types::MAX_INPUTS];
     types::LinkedText placement = {0, offsets, lengths};
+    types::ElfObjectAlternative *alternatives = nullptr;
+    int usable = align, chosen = 0;
+    if (align) {
+        alternatives = abi::host_resize(nullptr, count * sizeof *alternatives);
+        abi::memset(alternatives, 0, count * sizeof *alternatives);
+    }
     for (unsigned i = 0; i < count; ++i) {
         objects[i].path = inputs[i];
         objects[i].bytes = abi::host_read_binary(inputs[i], &objects[i].size);
         lengths[i] = (types::size_t)-1;
+        if (usable)
+            usable = abi::elf_read_object_alignment(target, &objects[i], &alternatives[i], 0);
     }
-    unsigned char *image = object_link_image(path, target, symbols, code, objects, count, options, &size, &placement);
+    unsigned char *image;
+    if (usable && alternatives)
+        image = abi::elf_link_aligned_image(target, symbols, code, objects, alternatives, count, &size, &placement, &chosen);
+    else
+        image = object_link_image(path, target, symbols, code, objects, count, options, &size, &placement);
+
+    types::MetaMapBlock *shifted = nullptr;
+    if (chosen) {
+        shifted = abi::host_resize(nullptr, count * sizeof *shifted);
+        abi::memset(shifted, 0, count * sizeof *shifted);
+    }
+    int maps_fit = 1;
     for (unsigned i = 0; i < count; ++i) {
-        if (maps[i])
-            storage[i] = read_object_map(maps[i], target, &objects[i], lengths[i], &blocks[i]);
-        else
-            objects[i].path = nullptr;
-        abi::host_resize(objects[i].bytes, 0);
+        if (!maps[i])
+            continue;
+        types::ObjectImage input = objects[i];
+        types::size_t length = lengths[i];
+        if (chosen && alternatives[i].shift_count)
+            length -= alternatives[i].shifts[alternatives[i].shift_count - 1].shift;
+        map_inputs[i].storage = read_object_map(maps[i], target, &input, length, &blocks[i]);
+        map_inputs[i].source = input.path;
+        if (shifted && maps_fit)
+            maps_fit = shift_map_block(&shifted[i], &blocks[i], &alternatives[i]);
     }
+    if (!maps_fit) {
+        abi::host_resize(image, 0);
+        abi::ir_free_module(symbols);
+        abi::code_reset(code);
+        image = object_link_image(path, target, symbols, code, objects, count, options, &size, &placement);
+        chosen = 0;
+    }
+
     abi::host_write(path, image, size, 1);
     if (meta_map_alias(map, path, 1))
         abi::fail((source::Location){0}, "meta map path matches primary output", map);
+    for (unsigned i = 0; i < count; ++i) {
+        objects[i].path = map_inputs[i].source;
+        if (chosen && shifted[i].bytes)
+            blocks[i] = shifted[i];
+    }
     abi::ir_linked_map_write(map, nullptr, target->name, objects, blocks, count, placement, image, size, 0);
-    for (unsigned i = 0; i < count; ++i)
-        abi::host_resize(storage[i], 0);
+    for (unsigned i = 0; i < count; ++i) {
+        abi::host_resize(objects[i].bytes, 0);
+        abi::host_resize(map_inputs[i].storage, 0);
+        if (shifted)
+            abi::host_resize((void *)shifted[i].bytes, 0);
+        if (alternatives) {
+            abi::host_resize(alternatives[i].image.bytes, 0);
+            abi::host_resize(alternatives[i].shifts, 0);
+        }
+    }
+    abi::host_resize(shifted, 0);
+    abi::host_resize(alternatives, 0);
     abi::host_resize(image, 0);
 }
