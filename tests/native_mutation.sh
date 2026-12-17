@@ -255,7 +255,7 @@ survivors() {
 # Object validation already excludes an entry at the end of .text.
 bare_text=$(anchor src/elf.ccx 'if (text)' 'if' 0)
 result=$(run_tests tests/native/bare_elf.build --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
-expect_rows '^Baseline: 12 passed, 0 failed, 0 errors$' \
+expect_rows '^Baseline: 14 passed, 0 failed, 0 errors$' \
     '^Mutation score: 97% \(34 killed, 1 survived, 0 uncovered, 0 errors\)$' \
     "^KILLED [0-9]+ src/elf\\.ccx:$bare_text elf_bare_image cbr -> swap successors by tests\\.bare_elf::uses_function_offset_for_entry" \
     'ccx\.elf::bare_range lt\.u -> lt-or-equal by ccx\.elf::accepts_touching_bare_ranges' \

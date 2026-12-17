@@ -379,7 +379,7 @@ extern "C" types::MetaMapBlock ir_meta_map_block(const types::MetaPool *pool, co
     return (types::MetaMapBlock){(const unsigned char *)text.data, text.size, 1};
 }
 
-extern "C" void ir_linked_map_write(const char *path, const char *manifest, const char *target,
+extern "C" types::MetaMapBlock ir_linked_map_image(const char *manifest, const char *target,
                                    const types::ObjectImage *objects, const types::MetaMapBlock *maps,
                                    unsigned count, types::LinkedText placement, const void *image, types::size_t size)
 {
@@ -402,8 +402,16 @@ extern "C" void ir_linked_map_write(const char *path, const char *manifest, cons
         text.append("\n");
         text.append_bytes(maps[i].bytes, maps[i].size);
     }
-    abi::host_write(path, text.data, text.size, 0);
-    abi::host_resize(text.data, 0);
+    return (types::MetaMapBlock){(const unsigned char *)text.data, text.size, 1};
+}
+
+extern "C" void ir_linked_map_write(const char *path, const char *manifest, const char *target,
+                                   const types::ObjectImage *objects, const types::MetaMapBlock *maps,
+                                   unsigned count, types::LinkedText placement, const void *image, types::size_t size)
+{
+    types::MetaMapBlock block = ir_linked_map_image(manifest, target, objects, maps, count, placement, image, size);
+    abi::host_write(path, block.bytes, block.size, 0);
+    abi::host_resize((void *)block.bytes, 0);
 }
 
 static unsigned char *ir_image(const types::Module *m, types::size_t *size, types::size_t limit,
