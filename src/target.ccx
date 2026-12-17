@@ -512,22 +512,25 @@ static void parse_preserved_registers(types::Target *t, types::Parser *p, types:
 
 static void parse_register_allocation(types::Target *t, types::Parser *p, types::uint64_t regs)
 {
-    if (!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
-        abi::fail(p->loc, "register allocation requires AArch64 Darwin or AAPCS64", t->name);
+    int rv64 = t->format == types::OBJECT_ELF && t->machine == 243 && !abi::strcmp(t->os, "linux") &&
+               !abi::strcmp(t->arch, "riscv64") && !abi::strcmp(t->abi, "lp64");
+    if (!rv64 && !aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
+        abi::fail(p->loc, "leaf register allocation requires AArch64 Darwin or AAPCS64, or Linux RV64 LP64", t->name);
+    types::uint64_t leaf = rv64 ? 15ULL << 28 : 63ULL << 12;
     if (!abi::target_rule(t, "add.wrap.i64.imm"))
         abi::fail(p->loc, "leaf register allocation requires add.wrap.i64.imm", t->name);
     do {
         source::Location reg_loc = p->loc;
         unsigned reg = abi::bounded(p, 63);
         types::uint64_t bit = 1ULL << reg;
-        if (reg < 12 || reg > 17 || (regs & bit))
+        if (!(leaf & bit) || (regs & bit))
             abi::fail(reg_loc, "invalid or overlapping leaf allocation register", t->name);
         regs |= bit;
         t->registers.leaf |= bit;
     } while (!abi::take(p, ";"));
     if (abi::take(p, "abi.call.preserved"))
-        parse_preserved_registers(t, p, regs, 0x1ff80000ULL);
-    if (abi::take(p, "abi.direct.instructions")) {
+        parse_preserved_registers(t, p, regs, rv64 ? ((1ULL << 9) | (1023ULL << 18)) : 0x1ff80000ULL);
+    if (!rv64 && abi::take(p, "abi.direct.instructions")) {
         do {
             char instruction_name[types::NAME_SIZE];
             source::Location instruction_loc = p->loc;

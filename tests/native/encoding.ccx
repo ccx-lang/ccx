@@ -237,6 +237,44 @@ void rejects_register_allocation_for_an_unrecognized_abi(void)
             "platform linux aarch64 other;", 0, 0);
 }
 
+static const char rv64_final_rule[] = "rule shr.s.i64.reg sra ($0, $1, $2);";
+static const char rv64_leaf_pool[] = "rule shr.s.i64.reg sra ($0, $1, $2);\n"
+                                    "abi.leaf.registers 28 29 30 31;\n"
+                                    "abi.call.preserved 9 18 19 20 21 22 23 24 25 26 27;";
+static const char rv64_duplicate_pool[] = "rule shr.s.i64.reg sra ($0, $1, $2);\n"
+                                         "abi.leaf.registers 28 28;";
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void reads_rv64_integer_registers(void)
+{
+    assert(checks::parse_edited(&target, riscv, 0, rv64_final_rule, rv64_leaf_pool, 0, 0));
+    assert(target.registers.leaf == 0xf0000000ULL);
+    assert(target.registers.preserved == 0x0ffc0200ULL);
+}
+
+#test[exit=1, stderr="requires AArch64 Darwin or AAPCS64, or Linux RV64 LP64"]
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void rejects_rv64_register_allocation_for_an_unrecognized_abi(void)
+{
+    rejects(riscv, rv64_final_rule, rv64_leaf_pool, "platform linux riscv64 lp64;", "platform linux riscv64 other;");
+}
+
+#test[exit=1, stderr="invalid or overlapping leaf allocation register"]
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void rejects_duplicate_rv64_integer_register(void)
+{
+    rejects(riscv, rv64_final_rule, rv64_duplicate_pool, 0, 0);
+}
+
+#test[exit=1, stderr="invalid or overlapping leaf allocation register"]
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void rejects_rv64_preserved_register_in_the_leaf_pool(void)
+{
+    const char *replacement = "rule shr.s.i64.reg sra ($0, $1, $2);\nabi.leaf.registers 18;";
+    rejects(riscv, rv64_final_rule, replacement, 0, 0);
+}
+
 #test
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
 void reads_x86_preserved_only_registers(void)
