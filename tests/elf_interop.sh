@@ -76,6 +76,20 @@ SOURCE
         -o "$tmp/leaf-import.o"
     cmp "$tmp/leaf-move.o" "$tmp/leaf-import.o"
 
+    cp "$tmp/leaf.target" "$tmp/leaf-local.target"
+    cp "targets/$profile.target.reloc" "$tmp/leaf-local.target.reloc"
+    printf 'opt.register.move { rule register.move mov ($0, $1); }\n' >> "$tmp/leaf-local.target"
+    for profile_opt in O0 O1; do
+        "$ccx" "-$profile_opt" --target-file="$tmp/leaf-local.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+            -o "$tmp/leaf-local-$profile_opt.o"
+    done
+    cmp "$tmp/leaf-preserved-O0.o" "$tmp/leaf-local-O0.o"
+    cmp "$tmp/leaf-move.o" "$tmp/leaf-local-O1.o"
+    cp "$tmp/leaf-local.target" "$tmp/x86-64-linux-lp64.target"
+    "$ccx" -O1 --target-file="$tmp/leaf-import.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        -o "$tmp/leaf-import-with-local-source.o"
+    cmp "$tmp/leaf-preserved-O1.o" "$tmp/leaf-import-with-local-source.o"
+
     awk '/^insn mov / { print "insn mov.low 0xc08948 size 3 (u 3 0, u 3 0) { 16 3 0 0; 19 3 1 0; }" }
          /^abi\.call\.preserved / { print "rule register.move mov.low ($0, $1);" }
          { print }' "$tmp/leaf.target" > "$tmp/leaf-move-low.target"
@@ -110,15 +124,17 @@ verify_x86_call_allocation()
         "$ccx" "-$call_opt" --target-file="$tmp/leaf-base.target" --emit=obj "$call_fixture" -o "$tmp/call-base-$call_opt.o"
         "$ccx" "-$call_opt" --target="$profile" --emit=obj "$call_fixture" -o "$tmp/call-$call_opt.o"
         "$ccx" "-$call_opt" --target-file="$call_target" --emit=obj "$call_fixture" -o "$tmp/call-move-$call_opt.o"
-        for call_mode in call call-move; do
+        "$ccx" "-$call_opt" --target-file="$tmp/leaf-local.target" --emit=obj "$call_fixture" -o "$tmp/call-local-$call_opt.o"
+        for call_mode in call call-move call-local; do
             "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/$call_mode-$call_opt.o" -o "$tmp/call-exe"
             run_elf "$tmp/call-exe"
         done
     done
-    for call_mode in call call-move; do
+    for call_mode in call call-move call-local; do
         cmp "$tmp/call-base-O0.o" "$tmp/$call_mode-O0.o"
         if cmp -s "$tmp/call-base-O1.o" "$tmp/$call_mode-O1.o"; then exit 1; fi
     done
+    cmp "$tmp/call-move-O1.o" "$tmp/call-local-O1.o"
     for call_profile in leaf-filtered leaf-filtered-base; do
         "$ccx" -O1 --target-file="$tmp/$call_profile.target" --emit=obj "$call_fixture" -o "$tmp/call-$call_profile.o"
     done

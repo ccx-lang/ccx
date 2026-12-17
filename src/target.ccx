@@ -558,6 +558,21 @@ static void parse_loop_padding(types::Target *t, types::Parser *p)
     t->optimization.loop_pad = (types::uint16_t)(pad - t->rules.entries + 1);
 }
 
+static void parse_optimized_register_move(types::Target *t, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    if (!x86_64_elf_sysv(t) && !x86_64_macho_darwin(t) && !x86_64_coff_win64(t))
+        abi::fail(loc, "optional register moves require x86-64 SysV ELF, Darwin Mach-O or Win64 COFF", t->name);
+    unsigned index = t->rules.count;
+    abi::expect(p, "{");
+    abi::expect(p, "rule");
+    parse_rule(t, p);
+    abi::expect(p, "}");
+    if (abi::strcmp(t->rules.entries[index].name, "register.move"))
+        abi::fail(loc, "optional register move requires its own register.move rule", t->name);
+    t->optimization.register_move = (types::uint16_t)(index + 1);
+}
+
 static void parse_target_optimizations(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
@@ -584,13 +599,15 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
     const char *padding_start = p->token_start;
     if (abi::take(p, "opt.loop.align"))
         parse_loop_padding(t, p);
+    if (p->token_start != optimization && !aarch64_darwin_optimizations(t)) {
+        if (compare_start != optimization || compare_end != padding_start)
+            abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
+        if (!aarch64_elf_aapcs64(t))
+            abi::fail(loc, "compare branches require AArch64 Darwin or AAPCS64", t->name);
+    }
+    if (abi::take(p, "opt.register.move"))
+        parse_optimized_register_move(t, p);
     if (p->token_start != optimization) {
-        if (!aarch64_darwin_optimizations(t)) {
-            if (compare_start != optimization || compare_end != padding_start)
-                abi::fail(loc, "optional optimization rules require AArch64 Darwin", t->name);
-            if (!aarch64_elf_aapcs64(t))
-                abi::fail(loc, "compare branches require AArch64 Darwin or AAPCS64", t->name);
-        }
         types::Digest digest;
         abi::digest_init(&digest);
         abi::digest_update(&digest, optimization, (types::size_t)(p->token_start - optimization));
@@ -686,7 +703,9 @@ static void validate_rules(types::Target *t, source::Location loc)
         const types::Instruction *instruction = &t->instructions.entries[register_move->steps[0].instruction];
         if (instruction->implicit_uses || instruction->implicit_clobbers)
             abi::fail(loc, "register.move cannot have implicit register effects", t->name);
-        t->rules.register_move = (unsigned)(register_move - t->rules.entries) + 1;
+        unsigned index = (unsigned)(register_move - t->rules.entries) + 1;
+        if (index != t->optimization.register_move)
+            t->rules.register_move = index;
     }
     types::uint64_t implicit_registers = 0;
     for (i = 0; i < t->rules.count; ++i) {
