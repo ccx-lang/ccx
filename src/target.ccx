@@ -573,6 +573,31 @@ static void parse_optimized_register_move(types::Target *t, types::Parser *p)
     t->optimization.register_move = (types::uint16_t)(index + 1);
 }
 
+static void parse_indexed_memory(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::MEMORY_RULES] = {
+        "mem.index.load.i8s", "mem.index.load.i8u", "mem.index.load.i16s", "mem.index.load.i16u",
+        "mem.index.load.i32", "mem.index.load.i64", "mem.index.store.i8", "mem.index.store.i16",
+        "mem.index.store.i32", "mem.index.store.i64"
+    };
+    source::Location loc = p->loc;
+    if (!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
+        abi::fail(loc, "indexed memory requires AArch64 Darwin or AAPCS64", t->name);
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + types::MEMORY_RULES)
+        abi::fail(loc, "indexed memory requires exactly its own rules", t->name);
+    const types::int64_t upper[types::MAX_OPERANDS] = {31, 31, 31};
+    for (unsigned i = 0; i < types::MEMORY_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 7, upper))
+            abi::fail(loc, "invalid indexed memory rule", names[i]);
+        const types::Instruction *insn = &t->instructions.entries[rule->steps[0].instruction];
+        if (insn->implicit_uses || insn->implicit_clobbers)
+            abi::fail(loc, "indexed memory rule uses implicit registers", names[i]);
+        t->optimization.memory_index[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
 static void parse_target_optimizations(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
@@ -605,6 +630,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
         if (!aarch64_elf_aapcs64(t))
             abi::fail(loc, "compare branches require AArch64 Darwin or AAPCS64", t->name);
     }
+    if (abi::take(p, "opt.memory.index"))
+        parse_indexed_memory(t, p);
     if (abi::take(p, "opt.register.move"))
         parse_optimized_register_move(t, p);
     if (p->token_start != optimization) {

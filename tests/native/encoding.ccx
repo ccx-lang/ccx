@@ -124,6 +124,7 @@ static const char *const x86_move_rule =
 static const char *const x86_stock_configuration =
     "abi.call.preserved 13 14;\nopt.register.move { rule register.move mov ($0, $1); }";
 static const char *const x86_move_instruction = "insn mov 0xc08948 size 3 (u 4 0, u 4 0) {";
+static const char *const indexed_byte_rule = "rule mem.index.load.i8u ldrb.index ($0, $1, $2);";
 
 static void rejects(const char *path, const char *from, const char *to, const char *again, const char *then)
 {
@@ -738,6 +739,36 @@ void rejects_incomplete_shifted_logical_rules(void)
 void rejects_shifted_logical_rule_with_word_range(void)
 {
     rejects(arm_macos, "rule and.shifted.i64 and.shift (", "rule and.shifted.i64 and.shift.w (", 0, 0);
+}
+
+#test[exit=1, stderr="indexed memory requires AArch64 Darwin or AAPCS64"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_indexed_memory_for_x86(void)
+{
+    rejects(x86, "opt.register.move", "opt.memory.index", 0, 0);
+}
+
+#test[exit=1, stderr="indexed memory requires exactly its own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_missing_indexed_memory_rule(void)
+{
+    rejects(arm_linux, indexed_byte_rule, "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid indexed memory rule: mem.index.load.i8u"]
+#mutate[module target_module, arithmetic, comparison, return, unary]
+void rejects_missing_index_register_operand(void)
+{
+    rejects(arm_linux, indexed_byte_rule, "rule mem.index.load.i8u ldrb.index ($0, $1, $1);", 0, 0);
+}
+
+#test[exit=1, stderr="indexed memory rule uses implicit registers: mem.index.load.i8u"]
+#mutate[module target_module, comparison, unary, return]
+void rejects_indexed_memory_with_implicit_clobbers(void)
+{
+    rejects(arm_linux, "target aarch64-linux-lp64 1;", "target aarch64-linux-lp64 2;",
+            "insn ldrb.index 0x38606800 (u 5 0, u 5 0, u 5 0) {",
+            "insn ldrb.index 0x38606800 (u 5 0, u 5 0, u 5 0) implicit.clobber(11) {");
 }
 
 #test[exit=1, stderr="expected token"]

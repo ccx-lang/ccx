@@ -10,6 +10,7 @@ sh tests/leaf_registers.sh "$ccx" aarch64-linux-lp64
 sh tests/call_registers.sh "$ccx" aarch64-linux-lp64
 sh tests/riscv64_registers.sh "$ccx"
 sh tests/compare_branches.sh "$ccx" aarch64-linux-lp64
+python3 tests/indexed_memory.py "$ccx"
 for branch_target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64; do
     sh tests/fallthrough.sh "$ccx" "$branch_target"
     sh tests/span_loop_versioning.sh "$ccx" "$branch_target"
