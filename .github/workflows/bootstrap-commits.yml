@@ -16,17 +16,23 @@ on:
         required: true
         default: main
         type: string
+      x86-allocation:
+        description: Compare Linux x86-64 register pools on a native runner
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.head }}
+  group: ${{ github.workflow }}-${{ inputs.x86-allocation && github.ref || inputs.head }}-${{ inputs.x86-allocation }}
   cancel-in-progress: true
 
 jobs:
   commits:
     name: List commits
+    if: ${{ !inputs.x86-allocation }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -64,3 +70,38 @@ jobs:
     uses: ./.github/workflows/bootstrap.yml
     with:
       ref: ${{ matrix.commit }}
+
+  x86-allocation:
+    name: Compare native x86-64 register pools
+    if: ${{ inputs.x86-allocation }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install native test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang strace
+      - name: Build the host compiler
+        run: make ccx
+      - name: Measure the three profiles
+        run: sh tools/benchmark_x86_allocation.sh ./ccx build/x86-allocation
+      - name: Save native measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: x86-allocation-${{ github.sha }}
+          path: |
+            build/x86-allocation/commit
+            build/x86-allocation/cpu.txt
+            build/x86-allocation/stock.target
+            build/x86-allocation/*/*.target
+            build/x86-allocation/*/size.txt
+            build/x86-allocation/*/bootstrap/bootstrap.log
+            build/x86-allocation/*/bootstrap/process-*.trace
+            build/x86-allocation/*/timing/report.json
+          if-no-files-found: ignore
