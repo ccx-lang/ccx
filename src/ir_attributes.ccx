@@ -554,12 +554,14 @@ static int experimental(const types::MetaPool *pool, unsigned id)
 
 enum { ATTACH_CONTROL_DEPENDENT = 1, ATTACH_SINGLE_ENTITY = 2 };
 
+static const char loop_alignment_hint[] = "hint.align";
+
 static const types::MetaAttachmentKind attachment_kinds[] = {
     {"origin", (1U << types::META_FUNCTION) | (1U << types::META_GLOBAL) | (1U << types::META_BLOCK) |
                (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_NODE, types::META_ORIGIN, 0},
     {"fact.range", (1U << types::META_OPERATION) | (1U << types::META_DEFINITION), types::META_RANGE, types::META_FACT, ATTACH_CONTROL_DEPENDENT},
     {"fact.guard", 1U << types::META_OPERATION, types::META_BOOL, types::META_FACT, ATTACH_CONTROL_DEPENDENT},
-    {"hint.align", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, ATTACH_CONTROL_DEPENDENT},
+    {loop_alignment_hint, 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, ATTACH_CONTROL_DEPENDENT},
     {"hint.cold", 1U << types::META_BLOCK, types::META_BOOL, types::META_HINT, ATTACH_CONTROL_DEPENDENT},
     {"hint.prob", (1U << types::META_BLOCK) | (1U << types::META_OPERATION), types::META_RATIO, types::META_HINT, 0},
     {"loop", 1U << types::META_BLOCK, types::META_NODE, types::META_LOOP, 0},
@@ -1372,7 +1374,7 @@ extern "C" const types::MetaValue *ir_meta_fact(const types::MetaPool *pool, uns
 
 extern "C" int ir_meta_align_loop(const types::MetaPool *pool, unsigned block)
 {
-    const types::MetaValue *hint = named_attachment(pool, block, "hint.align");
+    const types::MetaValue *hint = named_attachment(pool, block, loop_alignment_hint);
     return hint && hint->a;
 }
 
@@ -3040,7 +3042,7 @@ static unsigned profile_bytes(types::MetaPool *pool, types::Parser *p)
 }
 
 static void read_profile_samples(types::MetaPool *pool, types::MetaBuffer *samples, const char *path,
-                                 const char *target)
+                                 const char *target, int align)
 {
     types::size_t size;
     char *contents = (char *)abi::host_read_bounded(path, &size, 16 * 1024 * 1024, 0);
@@ -3048,24 +3050,26 @@ static void read_profile_samples(types::MetaPool *pool, types::MetaBuffer *sampl
         abi::fail((source::Location){path, 0, 0}, "NUL in profile feedback", nullptr);
     types::Parser p;
     abi::parser_init(&p, path, contents);
-    abi::expect(&p, "ccx-profile");
+    abi::expect(&p, align ? "ccx-loop-align" : "ccx-profile");
     abi::expect(&p, "1");
     abi::expect(&p, "target");
     if (!abi::take(&p, target))
         abi::fail(p.loc, "profile feedback target does not match compilation target", target);
-    abi::expect(&p, "sha256");
-    unsigned digest = profile_bytes(pool, &p), width;
-    view_bytes(pool, digest, &width);
-    if (width != types::DIGEST_SIZE)
-        abi::fail(p.loc, "invalid profile feedback SHA-256", nullptr);
+    if (!align) {
+        abi::expect(&p, "sha256");
+        unsigned digest = profile_bytes(pool, &p), width;
+        view_bytes(pool, digest, &width);
+        if (width != types::DIGEST_SIZE)
+            abi::fail(p.loc, "invalid profile feedback SHA-256", nullptr);
+    }
     while (p.text[0]) {
         source::Location loc = p.loc;
         ProfileSample row = {0};
-        abi::expect(&p, "sample");
+        abi::expect(&p, align ? "loop" : "sample");
         row.path = profile_bytes(pool, &p);
         row.symbol = profile_bytes(pool, &p);
         row.ordinal = abi::bounded(&p, 4294967295U);
-        row.count = abi::unsigned_number(&p);
+        row.count = align ? 1 : abi::unsigned_number(&p);
         if (!valid_map_string(pool, row.path, 4294967295U) ||
             !valid_map_string(pool, row.symbol, types::NAME_SIZE - 1) || !row.ordinal || !row.count)
             abi::fail(loc, "invalid source key or count in profile feedback", nullptr);
@@ -3078,14 +3082,19 @@ static void read_profile_samples(types::MetaPool *pool, types::MetaBuffer *sampl
     abi::host_resize(contents, 0);
 }
 
-static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *samples)
+static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *samples, int align)
 {
     types::MetaPool *pool = m->attributes;
     for (unsigned i = 0; i < m->count; ++i) {
         const types::Function *f = m->functions[i];
         for (unsigned j = 0; !f->declared && j < f->blocks; ++j) {
             const types::Block *block = &f->block[j];
-            clear_attachment(pool, block->anchor, "prof.count");
+            if (align) {
+                if (!ir_meta_loop_id(pool, block->anchor))
+                    continue;
+            } else {
+                clear_attachment(pool, block->anchor, "prof.count");
+            }
             unsigned id = origin(pool, block->anchor);
             const types::MetaMapKey *key = source_key(pool, id);
             /* Attribute a bucket only in its defining function. Inlined copies
@@ -3107,28 +3116,30 @@ static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *sampl
 }
 
 extern "C" void ir_meta_load_profile(types::Module *m, types::MetaBuffer *samples,
-                                     const char *path, const char *target)
+                                     const char *path, const char *target, int align)
 {
-    read_profile_samples(module_pool(m), samples, path, target);
+    read_profile_samples(module_pool(m), samples, path, target, align);
 }
 
-extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples)
+extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples, int align)
 {
     source::Location loc = {0};
     types::MetaPool *pool = m->attributes;
-    bind_profile_blocks(m, samples);
-    unsigned kind = bytes(pool, "prof.count", sizeof "prof.count" - 1, loc);
+    bind_profile_blocks(m, samples, align);
+    const char *name = align ? loop_alignment_hint : "prof.count";
+    unsigned kind = bytes(pool, name, (unsigned)abi::strlen(name), loc);
+    types::MetaTag tag = align ? types::META_BOOL : types::META_UINT;
     const ProfileSample *rows = samples->data;
     for (unsigned i = 0; i < samples->count; ++i)
         if (rows[i].block && !rows[i].ambiguous)
-            set(pool, rows[i].block, kind, (types::MetaValue){types::META_UINT, 0, rows[i].count, 0}, loc);
+            set(pool, rows[i].block, kind, (types::MetaValue){tag, 0, rows[i].count, 0}, loc);
 }
 
 extern "C" void ir_meta_read_profile(types::Module *m, const char *path, const char *target)
 {
     types::MetaBuffer samples = {0};
-    ir_meta_load_profile(m, &samples, path, target);
-    ir_meta_use_profile(m, &samples);
+    ir_meta_load_profile(m, &samples, path, target, 0);
+    ir_meta_use_profile(m, &samples, 0);
     abi::host_resize(samples.data, 0);
 }
 
@@ -3140,6 +3151,8 @@ extern "C" int ir_meta_visit_profile(types::MetaPool *pool, const types::MetaBuf
                          0, 0, 0, 0, 0};
     const ProfileSample *rows = samples->data;
     unsigned first = profile_lower_bound(pool, samples, &key), i = first;
+    if (!visit)
+        return first < samples->count && rows[first].path == key.path;
     for (; i < samples->count && rows[i].path == key.path; ++i) {
         unsigned width;
         const unsigned char *symbol = view_bytes(pool, rows[i].symbol, &width);
@@ -3776,7 +3789,7 @@ extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned
         const types::MetaAttachment *row = &rows[at - 1];
         /* Scalar layout hints have no nodes to mark in visible_nodes. */
         if (!attachment_visible(pool, row, text->level) && !name_matches(pool, row->kind, "hint.cold") &&
-            !name_matches(pool, row->kind, "hint.align") && !name_matches(pool, row->kind, "prof.count") &&
+            !name_matches(pool, row->kind, loop_alignment_hint) && !name_matches(pool, row->kind, "prof.count") &&
             !(conditional && name_matches(pool, row->kind, "hint.prob")))
             continue;
         append(writer, " !");

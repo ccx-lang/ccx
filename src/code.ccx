@@ -2574,14 +2574,20 @@ static unsigned machine_loop_preheader(const types::Function *f, const CompareBr
 }
 
 static unsigned machine_aligned_head(const Emitter *emitter, const types::Module *m,
-                                     unsigned preheader, const unsigned *spans)
+                                     unsigned preheader, const unsigned *spans, const MachineLoopBlock *blocks)
 {
     const types::Function *f = emitter->function;
-    if (!emitter->target->optimization.loop_pad || preheader >= f->blocks ||
-        !abi::ir_meta_align_loop(m->attributes, f->block[preheader + 1].anchor))
+    if (!emitter->target->optimization.loop_pad || preheader >= f->blocks)
         return 0;
-    /* A header at text offset zero is also eligible. */
-    return machine_instruction(emitter->machine, spans[1])->offset + 1;
+    /* A header at text offset zero is also eligible. Rotation keeps its
+       original choice. Deferred object alignment can select a later head. */
+    if (!blocks)
+        return abi::ir_meta_align_loop(m->attributes, f->block[preheader + 1].anchor)
+            ? machine_instruction(emitter->machine, spans[1])->offset + 1 : 0;
+    for (unsigned h = preheader + 1; h + 2 < f->blocks; ++h)
+        if (blocks[h - 1].entry && abi::ir_meta_align_loop(m->attributes, f->block[h].anchor))
+            return machine_instruction(emitter->machine, blocks[h].first)->offset + 1;
+    return 0;
 }
 
 static void move_machine_span(MachineFunction *machine, unsigned first, unsigned end,
@@ -2698,7 +2704,7 @@ static unsigned rotate_machine_loop(Emitter *emitter, const MachineBranch *branc
 static void map_machine_loops(const Emitter *emitter, const types::MetaPool *pool, types::MetaBuffer *loops,
                               MachineLoopBlock *blocks, unsigned rotated_header, unsigned rotated_body)
 {
-    if (!blocks)
+    if (!loops || !blocks)
         return;
     const MachineFunction *machine = emitter->machine;
     const types::Function *f = emitter->function;
@@ -2715,7 +2721,6 @@ static void map_machine_loops(const Emitter *emitter, const types::MetaPool *poo
                                  (types::MetaLoopRange){entry - base, first - base, head - base, end - base,
                                                         0, {0}, &f->offset});
     }
-    abi::host_resize(blocks, 0);
 }
 
 static void plan_machine_edge_copies(MachineEdgeCopyPlan *plan, unsigned argc,
@@ -3160,7 +3165,8 @@ impl Emitter {
         self->code->fix_count = next_fix;
     }
 
-    unsigned generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts, types::MetaBuffer *loops)
+    unsigned generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts,
+                      types::MetaBuffer *loops, int deferred_alignment)
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
@@ -3274,7 +3280,7 @@ impl Emitter {
         }
 
         MachineLoopBlock *loop_blocks = nullptr;
-        if (branches && loops) {
+        if (branches && (loops || deferred_alignment)) {
             loop_blocks = abi::host_resize(nullptr, f->blocks * sizeof *loop_blocks);
             abi::memset(loop_blocks, 0, f->blocks * sizeof *loop_blocks);
         }
@@ -3395,7 +3401,9 @@ impl Emitter {
         abi::host_resize(self->objects, 0);
         abi::host_resize(branches, 0);
         abi::host_resize(fusions, 0);
-        return machine_aligned_head(self, m, preheader, layout_spans);
+        unsigned alignment_head = machine_aligned_head(self, m, preheader, layout_spans, deferred_alignment ? loop_blocks : nullptr);
+        abi::host_resize(loop_blocks, 0);
+        return alignment_head;
     }
 }
 
@@ -3818,7 +3826,7 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
             continue;
         e.reserve = e.frame = e.save_link = 0;
         machine_reset(&machine);
-        unsigned loop_head = e.generate(m, branches, &layouts, map ? map->loops : nullptr);
+        unsigned loop_head = e.generate(m, branches, &layouts, map ? map->loops : nullptr, deferred_heads != nullptr);
         machine_select_fusions(&machine, target);
         machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);

@@ -11,7 +11,7 @@ enum {
     OPT_IMPORT_LIBRARY, OPT_WASM_EXPORT, OPT_RUNTIME, OPT_STARTUP, OPT_ENTRY, OPT_LAYOUT,
     OPT_CACHE, OPT_STATS, OPT_LIST, OPT_MUTATE, OPT_BATCH, OPT_SCORE, OPT_FILTER, OPT_RUNNER,
     OPT_START_TIMEOUT, OPT_TIMEOUT, OPT_MULTIPLIER, OPT_JOBS, OPT_IR_META, OPT_META_MAP, OPT_INPUT_META_MAP, OPT_CHECK_FACTS, OPT_PROFILE,
-    OPT_LOOP_MAP, OPTION_COUNT
+    OPT_LOOP_MAP, OPT_LOOP_ALIGN, OPTION_COUNT
 };
 
 static const struct args::Option compile_options[] = {
@@ -41,6 +41,7 @@ static const struct args::Option build_options[] = {
     {"--emit=", OPT_EMIT, args::INLINE_VALUE},
     {"--cache-dir=", OPT_CACHE, args::INLINE_VALUE},
     {"--profile=", OPT_PROFILE, args::INLINE_VALUE},
+    {"--loop-align=", OPT_LOOP_ALIGN, args::INLINE_VALUE},
     {"--stats=", OPT_STATS, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
     {"--meta-map=", OPT_META_MAP, args::INLINE_VALUE},
@@ -185,7 +186,7 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
 
 extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildCommand *build)
 {
-    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--profile=FILE] [--coverage-map=FILE] [--meta-map=FILE|--loop-map=FILE] [--check-facts] [-O0|-O1] [-o OUTPUT]";
+    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--profile=FILE] [--loop-align=FILE] [--coverage-map=FILE] [--meta-map=FILE|--loop-map=FILE] [--check-facts] [-O0|-O1] [-o OUTPUT]";
     const source::Location loc = {0};
     struct args::Parser parser;
     struct args::Argument arg;
@@ -206,6 +207,11 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
         case OPT_OUTPUT: build->output = arg.value; break;
         case OPT_CACHE: build->options.cache_directory = arg.value; break;
         case OPT_PROFILE: build->options.profile = arg.value; break;
+        case OPT_LOOP_ALIGN:
+            if (!*arg.value)
+                abi::fail(loc, "usage", usage);
+            build->options.loop_alignment = arg.value;
+            break;
         case OPT_STATS: build->options.statistics = arg.value; break;
         case OPT_COVERAGE: build->options.coverage_map = arg.value; break;
         case OPT_META_MAP:

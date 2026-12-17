@@ -100,9 +100,9 @@ export extern "C" unsigned ir_inline_origin_anchor(types::MetaPool *pool, const 
 export extern "C" void ir_meta_register_source_keys(types::Module *m);
 export extern "C" void ir_meta_read_profile(types::Module *m, const char *path, const char *target);
 export extern "C" void ir_meta_load_profile(types::Module *m, types::MetaBuffer *samples,
-                                           const char *path, const char *target);
+                                           const char *path, const char *target, int align);
 /* Bind the table once after the final IR rewrite. Sample strings belong to m->attributes. */
-export extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples);
+export extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples, int align);
 export extern "C" int ir_meta_visit_profile(types::MetaPool *pool, const types::MetaBuffer *samples,
                                            const char *path, void *context,
                                            void (*visit)(void *, const unsigned char *, unsigned, unsigned, types::uint64_t));
@@ -258,12 +258,16 @@ export extern "C" void compile_elf_alignment_plan(types::Code *code, types::Modu
                                   const types::Target *target, types::MetaMap *map, unsigned **heads);
 export extern "C" int code_apply_loop_alignment(types::Code *code, const types::Module *module,
                                   const types::Target *target, types::MetaMap *map, unsigned *heads);
-/* Pass an empty aligned_map distinct from map. Both maps refer to module->attributes.
+/* Use distinct map objects for instruction ranges. Both refer to module->attributes.
    code and the module's emitted offsets describe the last generated version. */
 export extern "C" void compile_elf_object_alternative(types::Code *code, types::Module *module,
                                   const types::Target *target, types::ObjectImage *object,
                                   types::ElfObjectAlternative *alternative, types::MetaMap *map,
                                   types::MetaMap *aligned_map);
+export extern "C" int elf_cached_alignment(const types::Target *target, types::ElfObjectAlternative *alternative);
+export extern "C" void elf_emit_aligned_object(types::Code *code, types::Module *module,
+                                  const types::Target *target, const char *path,
+                                  types::ElfObjectAlternative *alternative, types::MetaMap *map, unsigned *heads);
 export extern "C" types::uint64_t elf_executable_text_base(void);
 export extern "C" int elf_loop_alignment_target(const types::Target *target);
 export extern "C" unsigned char *elf_image(const types::Target *target, const types::Module *module, types::Code *code,
@@ -345,7 +349,7 @@ export extern "C" void c_parse_modules(types::Module *m, const types::Target *t,
 export extern "C" void coverage_begin(types::Coverage *coverage, const types::Target *target);
 export extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
                      types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path);
-export extern "C" int module_cache_read(const types::ModuleCache *cache, types::SourceModule *unit,
+export extern "C" int module_cache_read(const types::ModuleCache *cache, const types::Target *target, types::SourceModule *unit,
                     const types::SourceModule *entry);
 export extern "C" void c_parser_init(types::Parser *p, const char *path, const types::CSource *source);
 export extern "C" types::BooleanKeyword boolean_keyword(const char *token);

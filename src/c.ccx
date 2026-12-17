@@ -7262,7 +7262,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
         c->unit_index = i + 1;
         if (cache->directory) {
             unsigned j;
-            if (abi::module_cache_read(cache, unit, entry)) {
+            if (abi::module_cache_read(cache, t, unit, entry)) {
                 if (restore_interface(c, unit, cache->meta_map != nullptr))
                     continue;
                 abi::host_resize(unit->artifact, 0);
@@ -7270,6 +7270,8 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
                 unit->interface_data = nullptr;
                 unit->cached_map = nullptr;
                 unit->cached_map_size = 0;
+                unit->alignment.alternative = (types::ElfObjectAlternative){0};
+                unit->alignment.map = (types::MetaMapBlock){0};
                 unit->inline_origin_data = nullptr;
                 unit->inline_origin_size = 0;
                 abi::host_resize(unit->usage.definitions, 0);

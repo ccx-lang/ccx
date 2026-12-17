@@ -653,7 +653,14 @@ export typedef struct {
     ObjectImage image;
     size_t text_size;
     unsigned text_alignment;
+    int owned;
 } ElfObjectAlternative;
+
+export typedef struct {
+    int requested;
+    ElfObjectAlternative alternative;
+    MetaMapBlock map;
+} CachedAlignment;
 
 export typedef struct {
     uint64_t base;
@@ -671,7 +678,8 @@ export typedef struct {
 export typedef struct {
     const char *directory, *meta_map, *output, *statistics, *profile_input;
     MetaPool *profile_pool; /* Borrowed from the build IR until object emission finishes. */
-    const MetaBuffer *profile_samples;
+    const MetaBuffer *profile_samples, *alignment_requests;
+    const char *alignment_input;
     unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
     ObjectFormat format;
     int loop_map;
@@ -761,6 +769,7 @@ export struct SourceModule {
     size_t interface_size, object_size;
     const unsigned char *cached_map;
     size_t cached_map_size;
+    CachedAlignment alignment;
     unsigned char inline_digest[DIGEST_SIZE], *inline_data;
     size_t inline_size;
     unsigned char inline_origin_digest[DIGEST_SIZE], *inline_origin_data;
@@ -872,6 +881,7 @@ export typedef struct {
 
 export typedef struct {
     const char *program, *cache_directory, *statistics, *coverage_map, *meta_map, *profile;
+    const char *loop_alignment;
     Optimization optimization;
     int check_facts, loop_map;
 } BuildOptions;
