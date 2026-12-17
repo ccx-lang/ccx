@@ -124,8 +124,8 @@ run_object "$tmp/wide-derived.o"
 otool -s __TEXT __text "$tmp/wide-derived.o" | sed '1d' > "$tmp/wide-derived.bytes"
 cmp "$tmp/expected.bytes" "$tmp/wide-derived.bytes"
 
-# Keep wide move in its normal order so the platform check rejects it.
-sed '/^opt\.loop\.align /,/^}$/d' targets/aarch64-linux-lp64.target > "$tmp/unsupported.target"
+# Isolate wide move so the platform check rejects a valid section order.
+sed '/^opt\./,$d' targets/aarch64-linux-lp64.target > "$tmp/unsupported.target"
 cat "$tmp/wide.rules" >> "$tmp/unsupported.target"
 if "$ccx" --target-file="$tmp/unsupported.target" --emit=obj -O1 "$fixture" -o "$tmp/unsupported.o" 2>"$tmp/error"; then
     exit 1
