@@ -745,9 +745,10 @@ sed -e '/^reloc.call.short /d' -e '/^rule call.short /d' -e '/^rule jump.long /d
     -e 's/^reloc.call .*/reloc.call 17;/' -e 's/^rule call .*/rule call jal (1, $0);/' \
     targets/riscv64-linux-lp64.target > "$tmp/short.target"
 sed -e 's/^reloc.call .*/reloc.call 19; reloc.call.short 17;/' \
-    -e 's/^rule call .*/rule call { auipc (1, $0); jalr (1, 1, $1); }/' \
+    -e 's/^rule call .*/rule call { auipc (1, $0); jalr (1, 1, $1); }\
+rule call.short jal (1, $0);\
+rule jump.long { auipc (5, $0); jalr (0, 5, $1); }/' \
     "$tmp/short.target" > "$tmp/paired.target"
-printf 'rule call.short jal (1, $0);\nrule jump.long { auipc (5, $0); jalr (0, 5, $1); }\n' >> "$tmp/paired.target"
 printf 'module t.call_main;\nextern "C" int answer(void);\nint main(void) { return answer(); }\n' > "$tmp/call_main.ccx"
 printf 'module t.call_answer;\nextern "C" int answer(void) { return 42; }\n' > "$tmp/call_answer.ccx"
 "$ccx" --target-file="$tmp/short.target" --emit=obj "$tmp/call_main.ccx" -o "$tmp/short_call.o"
