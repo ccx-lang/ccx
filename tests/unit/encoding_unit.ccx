@@ -279,6 +279,8 @@ export extern "C" const char *verify_x86_64_encoding(types::Target *target, type
     types::int64_t args[types::MAX_OPERANDS] = {9, -2};
     const types::Rule *rule;
     load(target, "targets/x86-64-linux-lp64.target");
+    if (target->registers.leaf || target->registers.preserved != ((1ULL << 13) | (1ULL << 14)))
+        return "x86-64 SysV default preserved registers";
     const char *register_error = verify_x86_register_effects(target);
     if (register_error)
         return register_error;
@@ -344,9 +346,11 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
     for (i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
         char *base = abi::host_read(targets[i].base);
         /* Parse the core separately to count the rules and bytes imported by Mach-O. */
-        const char allocation[] = "\nabi.leaf.registers ";
+        const char leaf[] = "\nabi.leaf.registers ";
+        const char preserved[] = "\nabi.call.preserved ";
         char *core_end = base;
-        while (*core_end && abi::strncmp(core_end, allocation, sizeof allocation - 1))
+        while (*core_end && abi::strncmp(core_end, leaf, sizeof leaf - 1) &&
+               abi::strncmp(core_end, preserved, sizeof preserved - 1))
             ++core_end;
         if (*core_end)
             ++core_end;
