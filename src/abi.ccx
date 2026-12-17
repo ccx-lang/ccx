@@ -114,6 +114,9 @@ export extern "C" void ir_meta_map_write(const char *path, const char *target, c
                                          const types::MetaMap *map, const char *space, types::LinkedText text,
                                          const void *image, types::size_t size);
 export extern "C" types::MetaMapBlock ir_meta_map_block(const types::MetaPool *pool, const types::MetaMap *map);
+export extern "C" types::MetaMapBlock ir_linked_map_image(const char *manifest, const char *target,
+                                        const types::ObjectImage *objects, const types::MetaMapBlock *maps,
+                                        unsigned count, types::LinkedText placement, const void *image, types::size_t size);
 export extern "C" void ir_linked_map_write(const char *path, const char *manifest, const char *target,
                                         const types::ObjectImage *objects, const types::MetaMapBlock *maps,
                                         unsigned count, types::LinkedText placement, const void *image, types::size_t size);
@@ -244,6 +247,18 @@ export extern "C" void compile_with_meta_map(types::Code *code, types::Module *m
                                             int executable, int relocatable, types::MetaMap *map);
 export extern "C" void compile_macho_executable(types::Code *code, types::Module *module, const types::Target *target,
                                                 types::MetaMap *map);
+export extern "C" int code_loop_alignment_preserves_relocations(const types::Target *target);
+export extern "C" int code_address_addend_fits(types::uint64_t address, types::int64_t addend);
+export extern "C" void compile_elf_alignment_plan(types::Code *code, types::Module *module,
+                                  const types::Target *target, types::MetaMap *map, unsigned **heads);
+export extern "C" int code_apply_loop_alignment(types::Code *code, const types::Module *module,
+                                  const types::Target *target, types::MetaMap *map, unsigned *heads);
+/* Pass an empty aligned_map distinct from map. Both maps refer to module->attributes.
+   code and the module's emitted offsets describe the last generated version. */
+export extern "C" void compile_elf_object_alternative(types::Code *code, types::Module *module,
+                                  const types::Target *target, types::ObjectImage *object,
+                                  types::ElfObjectAlternative *alternative, types::MetaMap *map,
+                                  types::MetaMap *aligned_map);
 export extern "C" types::uint64_t elf_executable_text_base(void);
 export extern "C" unsigned char *elf_image(const types::Target *target, const types::Module *module, types::Code *code,
                          int executable, types::size_t *image_length);
@@ -251,6 +266,9 @@ export extern "C" void elf_link(const types::Target *target, types::Module *symb
               const char *const *paths, unsigned count);
 export extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
                      const types::ObjectImage *images, unsigned count, const char *entry, types::LinkedText *text);
+export extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, types::Module *symbols,
+                      types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
+                      unsigned count, types::size_t *size, types::LinkedText *text, int *aligned);
 export extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
                                  const types::ObjectImage *images, unsigned count, const types::ElfOptions *options,
                                  types::size_t *size, types::LinkedText *text);

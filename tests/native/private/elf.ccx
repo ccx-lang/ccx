@@ -89,3 +89,234 @@ void requires_page_alignment_for_bare_segments(void)
     bare_layout(&placement, "tests/targets/bare_elf_unaligned.layout", &target, code);
     abi::host_resize(code, 0);
 }
+
+static types::ObjectImage external_padding(const char *path, unsigned size, unsigned alignment,
+                                          const types::int64_t *addend)
+{
+    const char names[] = "\0.text\0.symtab\0.strtab\0.shstrtab\0.rela.text";
+    const char strings_data[] = "\0walk";
+    unsigned text = align_to(ELF_HEADER, alignment), symbols = align8(text + size);
+    unsigned symbol_bytes = addend ? 2 * SYMBOL : SYMBOL, string_bytes = addend ? sizeof strings_data : 1;
+    unsigned strings = symbols + symbol_bytes, names_offset = strings + string_bytes;
+    unsigned rela = align8(names_offset + sizeof names), headers = rela + (addend ? RELA : 0);
+    unsigned sections = addend ? 6 : 5;
+    types::ObjectImage object = {path, nullptr, headers + sections * SECTION_HEADER};
+    unsigned char *file = abi::host_resize(nullptr, object.size);
+    abi::memset(file, 0, object.size);
+    abi::memcpy(file, "\177ELF\2\1\1", 7);
+    abi::put_le(file + 16, 1, 2);
+    abi::put_le(file + 18, 183, 2);
+    abi::put_le(file + 20, 1, 4);
+    abi::put_le(file + 40, headers, 8);
+    abi::put_le(file + 52, ELF_HEADER, 2);
+    abi::put_le(file + 58, SECTION_HEADER, 2);
+    abi::put_le(file + 60, sections, 2);
+    abi::put_le(file + 62, 4, 2);
+    abi::memcpy(file + names_offset, names, sizeof names);
+    unsigned char *table = file + headers;
+    section(table + SECTION_HEADER, 1, 1, 6, 0, text, size, alignment);
+    section(table + 2 * SECTION_HEADER, 7, 2, 0, 0, symbols, symbol_bytes, 8);
+    abi::put_le(table + 2 * SECTION_HEADER + 40, 3, 4);
+    abi::put_le(table + 2 * SECTION_HEADER + 44, 1, 4);
+    abi::put_le(table + 2 * SECTION_HEADER + 56, SYMBOL, 8);
+    section(table + 3 * SECTION_HEADER, 15, 3, 0, 0, strings, string_bytes, 1);
+    section(table + 4 * SECTION_HEADER, 23, 3, 0, 0, names_offset, sizeof names, 1);
+    if (addend) {
+        const unsigned abs32 = 258;
+        abi::memcpy(file + strings, strings_data, string_bytes);
+        symbol(file + symbols + SYMBOL, 1, 0x12, 0, 0, 0);
+        relocation(file + rela, 0, 1, abs32, *addend);
+        section(table + 5 * SECTION_HEADER, 33, 4, 0, 0, rela, RELA, 8);
+        abi::put_le(table + 5 * SECTION_HEADER + 40, 2, 4);
+        abi::put_le(table + 5 * SECTION_HEADER + 44, 1, 4);
+        abi::put_le(table + 5 * SECTION_HEADER + 56, RELA, 8);
+    }
+    object.bytes = file;
+    return object;
+}
+
+static types::ObjectImage alignment_object(types::Module *module, types::Code *code, const types::Target *target,
+                       const char *source, const char *path, types::ElfObjectAlternative *alt,
+                       types::MetaMap *map, types::MetaMap *aligned_map, types::MetaPool **origins)
+{
+    types::Parser parser;
+    types::ObjectImage object = {path, nullptr, 0};
+    abi::parser_init(&parser, path, source);
+    abi::ir_parse(module, &parser);
+    if (map)
+        abi::ir_meta_map_prepare(map, module, path);
+    abi::ir_prepare(module, target, types::OPT_BASIC);
+    if (alt) {
+        abi::compile_elf_object_alternative(code, module, target, &object, alt, map, aligned_map);
+    } else {
+        abi::compile(code, module, target, 0, 1);
+        object.bytes = abi::elf_image(target, module, code, 0, &object.size);
+    }
+    if (origins) {
+        *origins = module->attributes;
+        module->attributes = nullptr;
+    }
+    abi::ir_free_module(module);
+    abi::code_reset(code);
+    return object;
+}
+
+static void test_alignment_group(int invalid)
+{
+    static types::Target target;
+    static types::Module module;
+    types::Code *code = abi::host_resize(nullptr, sizeof *code);
+    abi::memset(code, 0, sizeof *code);
+    const char *target_path = "targets/aarch64-linux-lp64.target";
+    char *description = abi::host_read(target_path);
+    types::Parser parser;
+    abi::parser_init(&parser, target_path, description);
+    abi::target_parse(&target, &parser);
+    abi::host_resize(description, 0);
+    const char entry[] = "ir 1\ntarget aarch64-linux-lp64\nextern @walk(%input: i32) -> i32;\n"
+        "func @main(%argc: i32, %argv: ptr) -> i32 { entry: %value = call i32 @walk(45)\n  ret %value\n}\n";
+    const char loop[] = "ir 1\ntarget aarch64-linux-lp64\n"
+        "!1 = distinct src.construct {kind: \"loop\", loc: \"walk.ccx\":2:1, key: {ordinal: 2, symbol: \"walk\"}}\n"
+        "global @observed data 4, 4 = {0};\n"
+        "func @walk(%value: i32) -> i32 {\nentry:\n  %address = addr @observed\n  br head(%value)\n"
+        "head(%left: i32) !hint.align(true):\n"
+        "  %more = cmp gt.s i32 %left, 42 !origin(!1)\n  cbr i32 %more, body, done\n"
+        "body:\n  store volatile i32 %address, %left, align 4\n"
+        "  %next = sub.wrap.i32 %left, 1\n  br head(%next)\ndone:\n  ret %left\n}\n";
+    types::MetaMap map = {0}, aligned_map = {0};
+    types::MetaPool *origins = nullptr;
+    types::ObjectImage images[4] = {0};
+    types::ElfObjectAlternative choices[4] = {0};
+    types::size_t offsets[4] = {0}, sizes[4] = {0};
+    types::LinkedText text = {abi::elf_executable_text_base(), offsets, sizes};
+    types::size_t size, ordinary_size = 0;
+    types::int64_t addend = 0;
+    int aligned = 0;
+    images[0] = alignment_object(&module, code, &target, entry, "entry.ir", nullptr, nullptr, nullptr, nullptr);
+    images[1] = alignment_object(&module, code, &target, loop, "walk.ir", &choices[2], &map, &aligned_map, &origins);
+    assert(choices[2].image.bytes && choices[2].text_alignment == 16);
+    abi::elf_link_images(&target, &module, code, images, 2, "main", &text);
+    unsigned prefix_size = (0U - (unsigned)(offsets[1] + sizes[1])) & 255U;
+    abi::ir_free_module(&module);
+    abi::code_reset(code);
+    images[2] = images[1];
+    images[1] = external_padding("prefix.o", prefix_size, 4, nullptr);
+    images[3] = external_padding("tail.o", 4, 256, &addend);
+    abi::elf_link_images(&target, &module, code, images, 4, "main", &text);
+    unsigned ordinary_end = (unsigned)code->size;
+    unsigned startup_tail = ordinary_end - align_to((unsigned)offsets[3], 256) - 4;
+    assert(startup_tail > 0 && startup_tail < 256);
+    const types::MetaMapRange *before = map.ranges.data, *after = aligned_map.ranges.data;
+    assert(map.ranges.count && aligned_map.ranges.count == map.ranges.count);
+    types::uint64_t ordinary_loop_word = abi::get_le(code->bytes + offsets[2] + before[0].first, 4);
+    int function = abi::ir_function(&module, "walk");
+    assert(function >= 0);
+    types::uint64_t ordinary_walk = abi::elf_executable_text_base() + module.functions[function]->offset;
+    abi::ir_free_module(&module);
+    abi::code_reset(code);
+    if (!invalid) {
+        unsigned char *image = abi::elf_link_aligned_image(&target, &module, code, images, choices, 4, &size,
+                                                           &text, &aligned);
+        assert(aligned && code->size == ordinary_end + 256 && sizes[2] == choices[2].text_size);
+        assert((text.base + offsets[2] + after[0].first) % 16 == 0);
+        assert(abi::get_le(code->bytes + offsets[2] + after[0].first, 4) == ordinary_loop_word);
+        for (unsigned i = 0; i < map.ranges.count; ++i) {
+            assert(before[i].anchor == after[i].anchor && before[i].origin == after[i].origin);
+            assert(before[i].end - before[i].first == after[i].end - after[i].first);
+        }
+        int main = abi::ir_function(&module, "main"), walk = abi::ir_function(&module, "walk");
+        assert(main >= 0 && walk >= 0);
+        types::uint64_t aligned_walk = text.base + module.functions[walk]->offset;
+        assert(aligned_walk > ordinary_walk &&
+               abi::get_le(code->bytes + align_to((unsigned)offsets[3], 256), 4) == aligned_walk);
+        types::size_t start = module.functions[main]->offset, end = start + module.functions[main]->size;
+        int linked_call = 0;
+        for (types::size_t at = start; at < end; at += 4) {
+            unsigned word = (unsigned)abi::get_le(code->bytes + at, 4);
+            if ((word & 0xfc000000U) == 0x94000000U) {
+                types::int64_t displacement = ((int)(word << 6) >> 6) * 4;
+                linked_call = (types::int64_t)at + displacement == (types::int64_t)module.functions[walk]->offset;
+            }
+        }
+        assert(linked_call);
+        abi::host_resize(image, 0);
+        abi::ir_free_module(&module);
+        abi::code_reset(code);
+
+        abi::host_resize(images[3].bytes, 0);
+        addend = (types::int64_t)(0xffffffffUL - ordinary_walk);
+        images[3] = external_padding("tail.o", 4, 256, &addend);
+        image = abi::elf_link_aligned_image(&target, &module, code, images, choices, 4, &size, &text, &aligned);
+        assert(!aligned && code->size == ordinary_end);
+        assert(abi::get_le(code->bytes + align_to((unsigned)offsets[3], 256), 4) == 0xffffffffUL);
+        abi::host_resize(image, 0);
+        abi::ir_free_module(&module);
+        abi::code_reset(code);
+    }
+
+    abi::host_resize(images[3].bytes, 0);
+    addend = 0;
+    unsigned exact_tail = types::MAX_NATIVE_CODE - ordinary_end + 4;
+    if (!invalid) {
+        /* The candidate input sections reach the limit before the argument trampoline. */
+        images[3] = external_padding("tail.o", exact_tail - 256 + startup_tail, 256, &addend);
+        unsigned char *image = abi::elf_link_aligned_image(&target, &module, code, images, choices, 4, &size,
+                                                           &text, &aligned);
+        assert(!aligned && code->size == types::MAX_NATIVE_CODE - 256 + startup_tail);
+        abi::host_resize(image, 0);
+        abi::host_resize(images[3].bytes, 0);
+        abi::ir_free_module(&module);
+        abi::code_reset(code);
+    }
+    images[3] = external_padding("tail.o", exact_tail + (invalid ? startup_tail + 4 : 0), 256, &addend);
+    if (!invalid) {
+        abi::elf_link_images(&target, &module, code, images, 4, "main", &text);
+        assert(code->size == types::MAX_NATIVE_CODE);
+    }
+    unsigned char *ordinary = invalid ? nullptr : abi::elf_image(&target, &module, code, 1, &ordinary_size);
+    types::MetaMapBlock maps[4] = {0};
+    maps[2] = abi::ir_meta_map_block(origins, &map);
+    assert(maps[2].size);
+    types::MetaMapBlock ordinary_sidecar = {0};
+    if (!invalid)
+        ordinary_sidecar = abi::ir_linked_map_image(nullptr, target.name, images, maps, 4, text, ordinary, ordinary_size);
+    types::size_t ordinary_offset = offsets[2], ordinary_extent = sizes[2];
+    abi::ir_free_module(&module);
+    abi::code_reset(code);
+    unsigned char *fallback = abi::elf_link_aligned_image(&target, &module, code, images, choices, 4, &size,
+                                                         &text, &aligned);
+    assert(!aligned && size == ordinary_size && !abi::memcmp(ordinary, fallback, size));
+    assert(offsets[2] == ordinary_offset && sizes[2] == ordinary_extent);
+    types::MetaMapBlock fallback_sidecar = abi::ir_linked_map_image(nullptr, target.name, images, maps, 4,
+                                                                  text, fallback, size);
+    assert(ordinary_sidecar.size == fallback_sidecar.size &&
+           !abi::memcmp(ordinary_sidecar.bytes, fallback_sidecar.bytes, ordinary_sidecar.size));
+
+    for (unsigned i = 0; i < 4; ++i)
+        abi::host_resize(images[i].bytes, 0);
+    abi::host_resize(choices[2].image.bytes, 0);
+    abi::host_resize(ordinary, 0);
+    abi::host_resize(fallback, 0);
+    abi::host_resize((void *)maps[2].bytes, 0);
+    abi::host_resize((void *)ordinary_sidecar.bytes, 0);
+    abi::host_resize((void *)fallback_sidecar.bytes, 0);
+    abi::host_resize(map.ranges.data, 0);
+    abi::host_resize(aligned_map.ranges.data, 0);
+    abi::ir_free_attribute_pool(origins);
+    abi::ir_free_module(&module);
+    abi::code_reset(code);
+    abi::host_resize(code, 0);
+    abi::target_reset(&target);
+}
+
+#test
+void selects_or_discards_an_aligned_elf_group(void)
+{
+    test_alignment_group(0);
+}
+
+#test[exit=1, stderr="external ELF text exceeds size or alignment limit: .text"]
+void preserves_an_ordinary_elf_capacity_error(void)
+{
+    test_alignment_group(1);
+}

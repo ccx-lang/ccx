@@ -866,8 +866,15 @@ typedef struct {
 } ElfPatch;
 
 typedef struct {
+    const types::ElfObjectAlternative *object;
+    types::size_t end;
+    int fits, changed;
+} ElfAlignmentPlan;
+
+typedef struct {
     ElfPatch *patch;
     unsigned count, capacity;
+    ElfAlignmentPlan *alignment;
 } ElfLink;
 
 static const char *elf_string(Span strings, types::uint64_t offset, source::Location loc)
@@ -886,6 +893,17 @@ static int plan_linked_text(const types::Target *target, types::size_t previous_
            size % target->text_align == 0;
 }
 
+static void plan_aligned_text(ElfAlignmentPlan *plan, const types::Target *target, types::size_t size,
+                              unsigned alignment)
+{
+    if (!plan || !plan->fits || !size)
+        return;
+    types::size_t start;
+    plan->fits = plan_linked_text(target, plan->end, size, alignment, &start);
+    if (plan->fits)
+        plan->end = start + size;
+}
+
 static void place_linked_text(types::Code *code, types::size_t start, Span bytes, unsigned alignment)
 {
     if (!bytes.size)
@@ -897,7 +915,7 @@ static void place_linked_text(types::Code *code, types::size_t start, Span bytes
         code->text_alignment = alignment;
 }
 
-static ElfInputSection external_section(const types::Target *target, types::Code *code,
+static ElfInputSection external_section(const types::Target *target, types::Code *code, ElfAlignmentPlan *plan,
                                         Span file, const unsigned char *sh, const char *name,
                                         source::Location loc)
 {
@@ -925,6 +943,7 @@ static ElfInputSection external_section(const types::Target *target, types::Code
             abi::fail(loc, "external ELF text exceeds size or alignment limit", name);
         section.position = (ElfPosition){LINK_TEXT, start};
         place_linked_text(code, start, bytes, section.alignment);
+        plan_aligned_text(plan, target, section.size, section.alignment);
     } else {
         types::Storage storage = flags & 1 ? (kind == 8 ? types::BSS : types::DATA) : types::RODATA;
         section.position.section = (unsigned)storage + 1;
@@ -1067,7 +1086,7 @@ static void link_external_object(const types::Target *target, types::Module *mod
                 abi::fail(loc, "invalid external ELF symbol table", name);
             symbol_table = i;
         }
-        sections[i] = external_section(target, code, file, sh, name, loc);
+        sections[i] = external_section(target, code, link->alignment, file, sh, name, loc);
     }
     if (!symbol_table)
         abi::fail(loc, "missing external ELF symbol table", nullptr);
@@ -1124,10 +1143,15 @@ static ElfPosition patch_symbol(const ElfPatch *patch, const types::Module *modu
     return (ElfPosition){0};
 }
 
-static void elf_check_value(const ElfPatch *patch, types::int64_t value, unsigned bits, unsigned alignment)
+static int elf_value_fits(types::int64_t value, unsigned bits, unsigned alignment)
 {
     types::int64_t limit = 1L << (bits - 1);
-    if (value < -limit || value >= limit || value % alignment)
+    return value >= -limit && value < limit && value % alignment == 0;
+}
+
+static void elf_check_value(const ElfPatch *patch, types::int64_t value, unsigned bits, unsigned alignment)
+{
+    if (!elf_value_fits(value, bits, alignment))
         abi::fail(patch->loc, "external ELF relocation falls outside its encoding range or alignment", nullptr);
 }
 
@@ -1165,17 +1189,38 @@ static void patch_riscv(const ElfPatch *patch, unsigned char *p, types::int64_t 
     abi::put_le(p, word, 4);
 }
 
+static const char *external_patch_error(const ElfPatch *patch, types::uint64_t address, types::uint64_t place)
+{
+    if (patch->reloc.kind == types::ELF_ABS64)
+        return nullptr;
+    if (address > 4294967295UL)
+        return "external ELF relocation address exceeds image range";
+    types::int64_t value = (types::int64_t)address, delta = value - (types::int64_t)place;
+    int fits;
+    switch (patch->reloc.kind) {
+    case types::ELF_SIGNED32: fits = elf_value_fits(value, 32, 1); break;
+    case types::ELF_PCREL32: fits = elf_value_fits(delta, 32, 1); break;
+    case types::ELF_ARM_BRANCH26: fits = elf_value_fits(delta, 28, 4); break;
+    case types::ELF_ARM_PAGE21: fits = elf_value_fits((value >> 12) - (types::int64_t)(place >> 12), 21, 1); break;
+    case types::ELF_ARM_LO12:
+        return address & ((1u << patch->reloc.shift) - 1) ? "unaligned external ELF page offset" : nullptr;
+    default: return nullptr;
+    }
+    return fits ? nullptr : "external ELF relocation falls outside its encoding range or alignment";
+}
+
 static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types::uint64_t address,
                                  types::uint64_t place, types::uint64_t anchor)
 {
     types::int64_t value, delta;
     unsigned word;
+    const char *error = external_patch_error(patch, address, place);
+    if (error)
+        abi::fail(patch->loc, error, nullptr);
     if (patch->reloc.kind == types::ELF_ABS64) {
         abi::put_le(p, address, 8);
         return;
     }
-    if (address > 4294967295UL)
-        abi::fail(patch->loc, "external ELF relocation address exceeds image range", nullptr);
     value = (types::int64_t)address;
     delta = value - (types::int64_t)place;
     switch (patch->reloc.kind) {
@@ -1186,23 +1231,18 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
     case types::ELF_PCREL32:
         if (patch->reloc.kind == types::ELF_PCREL32)
             value = delta;
-        elf_check_value(patch, value, 32, 1);
         abi::put_le(p, (types::uint64_t)value, 4);
         break;
     case types::ELF_ARM_BRANCH26:
-        elf_check_value(patch, delta, 28, 4);
         abi::put_le(p, (abi::get_le(p, 4) & 0xfc000000UL) | ((unsigned)(delta >> 2) & 0x3ffffffU), 4);
         break;
     case types::ELF_ARM_PAGE21:
         delta = (value >> 12) - (types::int64_t)(place >> 12);
-        elf_check_value(patch, delta, 21, 1);
         word = ((unsigned)delta & 3U) << 29 | ((unsigned)delta & 0x1ffffcU) << 3;
         abi::put_le(p, (abi::get_le(p, 4) & 0x9f00001fUL) | word, 4);
         break;
     case types::ELF_ARM_LO12:
         word = (unsigned)address & 4095U;
-        if (word & ((1u << patch->reloc.shift) - 1))
-            abi::fail(patch->loc, "unaligned external ELF page offset", nullptr);
         abi::put_le(p, (abi::get_le(p, 4) & 0xffc003ffUL) | ((word >> patch->reloc.shift) << 10), 4);
         break;
     case types::ELF_RV_CALL:
@@ -1218,6 +1258,21 @@ static void apply_external_patch(const ElfPatch *patch, unsigned char *p, types:
         patch_riscv(patch, p, value);
         break;
     }
+}
+
+static int external_patches_fit_aligned_elf(const ElfLink *link, const types::Module *symbols,
+                                          const types::size_t offsets[LINK_TEXT + 1])
+{
+    for (unsigned i = 0; i < link->count; ++i) {
+        const ElfPatch *patch = &link->patch[i];
+        if (patch->reloc.kind > types::ELF_ARM_LO12)
+            return 0;
+        types::uint64_t address = position_address(patch_symbol(patch, symbols), offsets);
+        if (!abi::code_address_addend_fits(address, patch->addend) ||
+            external_patch_error(patch, address + (types::uint64_t)patch->addend, position_address(patch->site, offsets)))
+            return 0;
+    }
+    return 1;
 }
 
 static void resolve_external_elf(ElfLink *link, const types::Module *module, types::Code *code,
@@ -1282,6 +1337,8 @@ static void link_object(const types::Target *target, types::Module *module, type
             break;
     }
     if (i == sections) {
+        if (link->alignment && link->alignment->object->image.bytes)
+            link->alignment->fits = 0;
         if (text_offset)
             *text_offset = start;
         link_external_object(target, module, code, link, file, table, section_names, sections, loc);
@@ -1322,6 +1379,14 @@ static void link_object(const types::Target *target, types::Module *module, type
     if (!plan_linked_text(target, code->size, text.size, text.size ? alignment : 0, &start))
         abi::fail(loc, "object code exceeds size limit or is misaligned", nullptr);
     place_linked_text(code, start, text, alignment);
+    ElfAlignmentPlan *plan = link->alignment;
+    if (plan && plan->object->image.bytes) {
+        const types::ElfObjectAlternative *alt = plan->object;
+        plan->changed = 1;
+        plan_aligned_text(plan, target, alt->text_size, alt->text_alignment);
+    } else {
+        plan_aligned_text(plan, target, text.size, alignment);
+    }
     if (text_offset)
         *text_offset = start;
     if (text_size)
@@ -1361,8 +1426,8 @@ static void link_object(const types::Target *target, types::Module *module, type
     abi::host_resize(ids, 0);
 }
 
-static void finish_link(const types::Target *target, types::Module *symbols, types::Code *code,
-                        ElfLink *link, const char *entry)
+static int finish_link(const types::Target *target, types::Module *symbols, types::Code *code,
+                       ElfLink *link, const char *entry, int try_alignment)
 {
     types::size_t addresses[LINK_TEXT + 1] = {0}, file[types::STORAGE_COUNT];
     int main_id = external_function(symbols, entry);
@@ -1390,8 +1455,13 @@ static void finish_link(const types::Target *target, types::Module *symbols, typ
         layout_data(code, EXE_TEXT, 1, file, addresses + 1);
         for (i = 1; i <= LINK_TEXT; ++i)
             addresses[i] += LOAD_ADDRESS;
+        if (try_alignment && !external_patches_fit_aligned_elf(link, symbols, addresses)) {
+            abi::host_resize(link->patch, 0);
+            return 0;
+        }
         resolve_external_elf(link, symbols, code, addresses);
     }
+    return 1;
 }
 
 static void link_images(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -1403,6 +1473,8 @@ static void link_images(const types::Target *target, types::Module *symbols, typ
         link_object(target, symbols, code, link, (Span){image->bytes, image->size}, (source::Location){image->path, 0, 0},
                     text && text->input_offsets ? &text->input_offsets[i] : nullptr,
                     text && text->input_sizes ? &text->input_sizes[i] : nullptr);
+        if (link->alignment)
+            ++link->alignment->object;
     }
 }
 
@@ -1419,7 +1491,7 @@ extern "C" void elf_link(const types::Target *target, types::Module *symbols, ty
                     nullptr, nullptr);
         abi::host_resize(data, 0);
     }
-    finish_link(target, symbols, code, &link, "main");
+    finish_link(target, symbols, code, &link, "main", 0);
 }
 
 extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -1439,7 +1511,95 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
             register_symbol(symbols, "__ccx_syscall6", function->loc, 0, 0, function->offset, function->size, sig);
         }
     }
-    finish_link(target, symbols, code, &link, entry);
+    finish_link(target, symbols, code, &link, entry, 0);
+}
+
+extern "C" void compile_elf_object_alternative(types::Code *code, types::Module *m,
+                                  const types::Target *target, types::ObjectImage *object,
+                                  types::ElfObjectAlternative *alternative, types::MetaMap *map,
+                                  types::MetaMap *aligned_map)
+{
+    unsigned *heads = nullptr;
+    *alternative = (types::ElfObjectAlternative){0};
+    if (target->optimization.loop_pad && !abi::strcmp(target->os, "linux"))
+        abi::compile_elf_alignment_plan(code, m, target, map, &heads);
+    else
+        abi::compile_with_meta_map(code, m, target, 0, 1, map);
+    object->bytes = abi::elf_image(target, m, code, 0, &object->size);
+    if (!heads)
+        return;
+
+    types::MetaMap candidate_map = {0};
+    if (aligned_map && map) {
+        const types::MetaMapRange *rows = map->ranges.data;
+        candidate_map.path = map->path;
+        for (unsigned i = 0; i < map->ranges.count; ++i)
+            abi::ir_meta_map_add(&candidate_map, rows[i].first, rows[i].end, rows[i].anchor, rows[i].origin);
+    }
+    if (abi::code_apply_loop_alignment(code, m, target, aligned_map ? &candidate_map : nullptr, heads)) {
+        alternative->image.path = object->path;
+        alternative->image.bytes = abi::elf_image(target, m, code, 0, &alternative->image.size);
+        alternative->text_size = code->size;
+        alternative->text_alignment = code->text_alignment;
+        if (aligned_map)
+            *aligned_map = candidate_map;
+    } else {
+        abi::host_resize(candidate_map.ranges.data, 0);
+    }
+    abi::host_resize(heads, 0);
+}
+
+static int aligned_elf_relocations_safe(const types::Module *symbols, const types::Code *code)
+{
+    for (unsigned i = 0; i < symbols->global_count; ++i)
+        if (symbols->globals[i].link_absolute)
+            return 0;
+    for (unsigned i = 0; i < code->data_fix_count; ++i)
+        if (code->data_fixups[i].addend < 0)
+            return 0;
+    return 1;
+}
+
+/* Alternatives come from compile_elf_object_alternative. They carry the
+   same symbols, data and relocation kinds as their ordinary objects. */
+extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, types::Module *symbols,
+                      types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
+                      unsigned count, types::size_t *size, types::LinkedText *text, int *aligned)
+{
+    ElfLink link = {0};
+    abi::code_start(code, target);
+    ElfAlignmentPlan plan = {alternatives, code->size, 1, 0};
+    if (alternatives && target->optimization.loop_pad && !abi::strcmp(target->os, "linux"))
+        link.alignment = &plan;
+    link_images(target, symbols, code, &link, images, count, text);
+    types::size_t ordinary_end = code->size;
+    finish_link(target, symbols, code, &link, "main", 0);
+    unsigned char *ordinary = abi::elf_image(target, symbols, code, 1, size);
+    if (text != nullptr)
+        text->base = abi::elf_executable_text_base();
+    *aligned = 0;
+    if (!plan.fits || !plan.changed || code->size - ordinary_end > types::MAX_NATIVE_CODE - plan.end ||
+        !aligned_elf_relocations_safe(symbols, code) ||
+        !abi::code_loop_alignment_preserves_relocations(target))
+        return ordinary;
+
+    types::ObjectImage *selected = abi::host_resize(nullptr, count * sizeof *selected);
+    for (unsigned i = 0; i < count; ++i)
+        selected[i] = alternatives[i].image.bytes ? alternatives[i].image : images[i];
+    abi::host_resize(ordinary, 0);
+    abi::ir_free_module(symbols);
+    abi::code_reset(code);
+    ElfLink trial = {0};
+    abi::code_start(code, target);
+    link_images(target, symbols, code, &trial, selected, count, text);
+    *aligned = finish_link(target, symbols, code, &trial, "main", 1);
+    abi::host_resize(selected, 0);
+    if (!*aligned) {
+        abi::ir_free_module(symbols);
+        abi::code_reset(code);
+        abi::elf_link_images(target, symbols, code, images, count, "main", text);
+    }
+    return abi::elf_image(target, symbols, code, 1, size);
 }
 
 /* All addresses are physical and virtual RAM addresses. Checking ranges by

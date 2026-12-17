@@ -3537,12 +3537,17 @@ extern "C" void code_check_address(const types::Target *target, source::Location
         abi::fail(loc, "invalid instructions in address relocation pair", nullptr);
 }
 
-extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend)
+extern "C" int code_address_addend_fits(types::uint64_t address, types::int64_t addend)
 {
     types::uint64_t result = address + (types::uint64_t)addend;
-    if ((addend < 0 && result > address) || (addend > 0 && result < address))
+    return addend < 0 ? result <= address : result >= address;
+}
+
+extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend)
+{
+    if (!code_address_addend_fits(address, addend))
         abi::fail(loc, "data relocation address overflows", nullptr);
-    return result;
+    return address + (types::uint64_t)addend;
 }
 
 static types::size_t symbol_address(const types::Module *module, source::Location loc, unsigned target,
@@ -3675,10 +3680,9 @@ static unsigned loop_alignment_reserve(const types::Target *target)
                 optional_rule_bytes(target, "return"));
 }
 
-static int loop_alignment_fits(const types::Target *target, types::size_t size, unsigned shift)
+extern "C" int code_loop_alignment_preserves_relocations(const types::Target *target)
 {
-    if (size + shift + loop_alignment_reserve(target) > types::MAX_NATIVE_CODE ||
-        !branch_growth_preserves_relocations(target, LOOP_PAD_WIDTH))
+    if (!branch_growth_preserves_relocations(target, LOOP_PAD_WIDTH))
         return 0;
     if (target->format == types::OBJECT_MACHO)
         return 1;
@@ -3688,7 +3692,7 @@ static int loop_alignment_fits(const types::Target *target, types::size_t size, 
     return jump && abi::target_fits(target, jump, args);
 }
 
-static void align_machine_loops(types::Code *code, const types::Module *m, const types::Target *target,
+extern "C" int code_apply_loop_alignment(types::Code *code, const types::Module *m, const types::Target *target,
                                 types::MetaMap *map, unsigned *heads)
 {
     unsigned shift = 0;
@@ -3697,13 +3701,14 @@ static void align_machine_loops(types::Code *code, const types::Module *m, const
             shift += (0U - (heads[i] - 1 + shift)) & (LOOP_TEXT_ALIGNMENT - 1);
         heads[i] = shift;
     }
-    if (!loop_alignment_fits(target, code->size, shift))
-        return;
+    if (code->size + shift + loop_alignment_reserve(target) > types::MAX_NATIVE_CODE ||
+        !code_loop_alignment_preserves_relocations(target))
+        return 0;
     /* A negative addend can underflow depending on the final symbol address.
        Keep the original layout so a hint cannot change that diagnostic. */
     for (unsigned i = 0; i < m->relocation_count; ++i)
         if (m->relocations[i].addend < 0)
-            return;
+            return 0;
 
     unsigned char nop[LOOP_PAD_WIDTH];
     const types::int64_t args[types::MAX_OPERANDS] = {0};
@@ -3734,10 +3739,12 @@ static void align_machine_loops(types::Code *code, const types::Module *m, const
     }
     code->size += shift;
     code->text_alignment = LOOP_TEXT_ALIGNMENT;
+    return 1;
 }
 
 static void compile_native(types::Code *code, types::Module *m, const types::Target *target,
-                           int executable, int relocatable, int linked_macho, types::MetaMap *map)
+                           int executable, int relocatable, int linked_macho, types::MetaMap *map,
+                           unsigned **deferred_heads)
 {
     Emitter e = {0};
     MachineFunction machine = {0};
@@ -3750,7 +3757,7 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
     e.target = target;
     e.machine = &machine;
     e.wide_immediates = m->optimization == types::OPT_BASIC && target->optimization.move_wide[types::MOVE_WIDE_ZERO];
-    int align_loops = linked_macho || (executable && !abi::strcmp(target->os, "linux"));
+    int align_loops = deferred_heads || linked_macho || (executable && !abi::strcmp(target->os, "linux"));
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
@@ -3779,8 +3786,10 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
             loop_heads[i] = loop_head;
         }
     }
-    if (loop_heads) {
-        align_machine_loops(code, m, target, map, loop_heads);
+    if (deferred_heads) {
+        *deferred_heads = loop_heads;
+    } else if (loop_heads) {
+        code_apply_loop_alignment(code, m, target, map, loop_heads);
         abi::host_resize(loop_heads, 0);
     }
     machine_release(&machine);
@@ -3810,16 +3819,22 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
     }
 }
 
+extern "C" void compile_elf_alignment_plan(types::Code *code, types::Module *m, const types::Target *target,
+                                     types::MetaMap *map, unsigned **heads)
+{
+    compile_native(code, m, target, 0, 1, 0, map, heads);
+}
+
 extern "C" void compile_macho_executable(types::Code *code, types::Module *m, const types::Target *target,
                                           types::MetaMap *map)
 {
-    compile_native(code, m, target, 0, 1, 1, map);
+    compile_native(code, m, target, 0, 1, 1, map, nullptr);
 }
 
 extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const types::Target *target,
                                       int executable, int relocatable, types::MetaMap *map)
 {
-    compile_native(code, m, target, executable, relocatable, 0, map);
+    compile_native(code, m, target, executable, relocatable, 0, map, nullptr);
 }
 
 extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
