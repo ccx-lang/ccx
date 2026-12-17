@@ -563,6 +563,116 @@ yes:
         assert (plain.read_bytes() == hinted.read_bytes()) == (copies == 320), (hot, copies)
 
 
+def check_cold_diamond(compiler, root):
+    source, output, sidecar = (root / name for name in ("diamond.ir", "diamond", "diamond.map"))
+    origins = "".join(
+        f'!{i} = distinct src.construct {{kind: "statement", loc: "diamond.ccx":{10 * i}:1, '
+        f'key: {{ordinal: {i}, symbol: "choose"}}}}\n' for i in range(1, 7)
+    )
+    for target in ("aarch64-linux-lp64", "aarch64-macos-lp64", "x86-64-linux-lp64"):
+        text = f"""ir 1
+target {target}
+{origins}func @choose(%skip: i32, %flag: i32) -> i32 {{
+entry:
+  %take_bypass = cmp ne i32 %skip, 0
+  cbr i32 %take_bypass, bypass, select !origin(!1)
+select:
+  %negative = cmp lt.s i32 %flag, 0
+  cbr i32 %negative, hot, cold !origin(!2)
+cold:
+  %x = add.wrap.i32 %flag, 17 !origin(!3)
+  br join(%x, %flag) !origin(!3)
+hot:
+  %y = sub.wrap.i32 %flag, 41 !origin(!4)
+  br join(%flag, %y)
+join(%first: i32, %second: i32):
+  %delta = sub.wrap.i32 %first, %second !origin(!5)
+  ret %delta !origin(!5)
+bypass:
+  ret 23 !origin(!6)
+}}
+func @main() -> i32 {{
+entry:
+  %a = call i32 @choose(0, -6)
+  %b = call i32 @choose(0, 9)
+  %c = call i32 @choose(1, -7)
+  %twice_hot = add.wrap.i32 %a, %a
+  %sum = add.wrap.i32 %twice_hot, %b
+  %result = add.wrap.i32 %sum, %c
+  ret %result
+}}
+"""
+        native = platform.machine() in ("arm64", "aarch64") and (
+            (sys.platform == "darwin" and target == "aarch64-macos-lp64")
+            or (sys.platform == "linux" and target == "aarch64-linux-lp64")
+        )
+        cases = (
+            ("probability", text, "hot, cold !hint.prob(19:1) !origin(!2)", True),
+            ("cold block", text, "hot, cold !origin(!2)", True),
+            ("near preferred", text, "hot, cold !hint.prob(1:19) !origin(!2)", False),
+            ("extra predecessor", text.replace("%take_bypass, bypass, select", "%take_bypass, cold, select"),
+             "hot, cold !hint.prob(19:1) !origin(!2)", False),
+            ("symbol relocation",
+             text.replace("func @choose", "extern @observe() -> void;\nfunc @choose").replace(
+                 "bypass:\n", "bypass:\n  call void @observe()\n"),
+             "hot, cold !hint.prob(19:1) !origin(!2)", False),
+        )
+        for name, original, conditional, eligible in cases:
+            hinted = original.replace("hot, cold !origin(!2)", conditional)
+            if name == "cold block":
+                hinted = hinted.replace("cold:\n", "cold !hint.cold(true):\n")
+            for opt in ("-O0", "-O1"):
+                command = [compiler, "--input=ir", "--emit=obj", opt, source, "-o", output]
+                source.write_text(original)
+                subprocess.run(command, check=True)
+                baseline = output.read_bytes()
+                source.write_text(hinted)
+                subprocess.run([*command, f"--meta-map={sidecar}"], check=True)
+                image = output.read_bytes()
+                moved = eligible and opt == "-O1" and target.startswith("aarch64-")
+                assert len(image) == len(baseline)
+                assert (image != baseline) == moved, (target, name, opt)
+                if moved:
+                    rows = read_map(sidecar.read_text(), image, target, "text", "diamond.ccx", module=source)
+                    first = {line: min(row[0] for row in rows if row[5] == line) for line in (20, 30, 40, 50, 60)}
+                    assert first[20] < first[40] < first[50] < first[60] < first[30], (target, name, first)
+                    _, code = text_section(image, "text")
+                    branch, = struct.unpack_from("<I", code, first[20])
+                    assert branch & 0xff000010 == 0x54000000
+                    assert first[20] + ((branch >> 5) & 0x7ffff) * 4 == first[30]
+                    after_branch = first[20] + 4
+                    assert after_branch == first[40]
+                    subprocess.run(command, check=True)
+                    assert output.read_bytes() == image
+                if native and name != "symbol relocation":
+                    subprocess.run([compiler, "--input=ir", "--emit=exe", opt, source, "-o", output], check=True)
+                    expected = 116 if name == "extra predecessor" else 122
+                    assert subprocess.run([output], check=False).returncode == expected, (target, name, opt)
+
+    # The conditional must reach the new cold arm. The cold arm's ordinary
+    # jump must also reach backward to join under a custom short-jump rule.
+    target_file = root / "short-jump.target"
+    rules = Path("targets/aarch64-linux-lp64.target").read_text()
+    short_jump = rules.replace("b 0x14000000 (s 28 2) { 0 26", "b 0x14000000 (s 7 2) { 0 5")
+    assert short_jump != rules
+    target_file.write_text(short_jump)
+    for target, copies, options in (
+        ("aarch64-macos-lp64", 320, []),
+        ("aarch64-linux-lp64", 1, [f"--target-file={target_file}"]),
+    ):
+        original = text.replace("x86-64-linux-lp64", target).replace(
+            "%skip: i32, %flag: i32", "%skip: i32, %flag: i32, %callback: ptr, %data: ptr")
+        original = original.split("func @main", 1)[0].replace(
+            "bypass:\n", "bypass:\n" + "  icall void %callback(byval(4096, 8) %data)\n" * copies)
+        command = [compiler, "--input=ir", "--emit=bin", "-O1", *options, source, "-o", output]
+        source.write_text(original)
+        subprocess.run(command, check=True)
+        baseline = output.read_bytes()
+        source.write_text(original.replace("hot, cold !origin", "hot, cold !hint.prob(19:1) !origin"))
+        subprocess.run(command, check=True)
+        assert output.read_bytes() == baseline, target
+
+
 def check_terminal_suffix_hints(compiler, root):
     source, output, sidecar = (root / name for name in ("suffix.ir", "suffix", "suffix.map"))
     for target in ("aarch64-linux-lp64", "aarch64-macos-lp64", "x86-64-linux-lp64"):
@@ -884,6 +994,7 @@ int main(int argc, char **argv)
         check_terminal_hints(compiler, root)
         check_hinted_short_branch_limits(compiler, root)
         check_terminal_suffix_hints(compiler, root)
+        check_cold_diamond(compiler, root)
         check_loop_alignment(compiler, root)
         check_loop_alignment_capacity(compiler, root)
         check_loop_alignment_addend(compiler, root)

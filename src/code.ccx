@@ -2532,6 +2532,46 @@ static unsigned terminal_layout(const types::Module *m, const types::Function *f
     return TERMINAL_KEEP;
 }
 
+/* The hot arm already falls through to the shared continuation. Moving the
+   cold arm to the end only changes which edge of the head falls through. */
+static unsigned cold_diamond_arm(const types::Module *m, const types::Function *f, const CompareBranch *branches)
+{
+    if (!m->attributes || !branches)
+        return f->blocks;
+    types::IRGraph graph;
+    int have_graph = 0;
+    for (unsigned head = 0; head + 3 < f->blocks; ++head) {
+        if (!branches[head].false_condition)
+            continue;
+        const types::Operation *test = &f->op[f->block[head].end - 1];
+        unsigned cold = head + 1, hot = head + 2;
+        const types::Edge *yes = &test->payload.edges[0], *no = &test->payload.edges[1];
+        if (yes->argc || no->argc ||
+            !((yes->block == hot + 1 && no->block == cold + 1) || (yes->block == cold + 1 && no->block == hot + 1)))
+            continue;
+        const types::Operation *cold_end = &f->op[f->block[cold].end - 1];
+        const types::Operation *hot_end = &f->op[f->block[hot].end - 1];
+        if (cold_end->kind != types::BR || hot_end->kind != types::BR ||
+            cold_end->payload.edges[0].block != hot + 2 || hot_end->payload.edges[0].block != hot + 2)
+            continue;
+        unsigned preferred = abi::ir_meta_preferred_edge(m->attributes, test->anchor, f->block[yes->block - 1].anchor,
+                                                         f->block[no->block - 1].anchor);
+        if (!preferred || test->payload.edges[preferred - 1].block != hot + 1)
+            continue;
+        if (!have_graph) {
+            abi::ir_graph(&graph, f, 1);
+            have_graph = 1;
+        }
+        if (!graph.next[graph.incoming[cold] - 1])
+            return cold;
+    }
+    return f->blocks;
+}
+
+typedef struct {
+    unsigned block, first, next, condition;
+} MachineColdBlock;
+
 typedef struct {
     unsigned first, entry;
 } MachineLoopBlock;
@@ -2597,6 +2637,83 @@ static void move_machine_span(MachineFunction *machine, unsigned first, unsigned
         MachineInstruction *entry = machine_instruction(machine, i);
         entry->offset = new_start + (entry->offset - old_start);
     }
+}
+
+static unsigned cold_layout_offset(unsigned offset, unsigned first, unsigned next, unsigned end)
+{
+    if (offset < first)
+        return offset;
+    return offset < next ? end - (next - offset) : offset - (next - first);
+}
+
+static int cold_layout_transfers(Emitter *emitter, const MachineColdBlock *cold, const MachineBranch *branches,
+                                 unsigned count, const types::size_t *offsets, unsigned first_fix, int bind)
+{
+    const unsigned first = (unsigned)offsets[cold->block], next = (unsigned)offsets[cold->block + 1];
+    const unsigned end = (unsigned)emitter->code->size;
+    for (unsigned i = 0; i < count; ++i) {
+        MachineBranch branch = branches[i];
+        if (!branch.gap)
+            continue; /* Both ends of a local skip move together. */
+        const types::Rule *old_rule = machine_branch_rule(emitter, &branch);
+        if (i == cold->condition) {
+            branch.invert ^= 1;
+            branch.destination = cold->block;
+        }
+        const types::Rule *rule = machine_branch_rule(emitter, &branch);
+        if (abi::target_bytes(emitter->target, rule) != abi::target_bytes(emitter->target, old_rule))
+            return 0;
+        unsigned from = cold_layout_offset(branch.start, first, next, end);
+        unsigned to = branch.destination == cold->block ? end - (next - first)
+            : (unsigned)offsets[branch.destination] - (branch.destination > cold->block ? next - first : 0);
+        MachineInstruction *entry = machine_instruction(emitter->machine, branch.instruction - 1);
+        /* Keep the slot at its original offset until local jump patches have
+           found their instructions and both spans can be moved together. */
+        if (!bind_machine_transfer(emitter, entry, rule, &branch, from, to, 1, bind))
+            return 0;
+        if (bind)
+            entry->offset = branch.start;
+    }
+    for (unsigned i = first_fix; i < emitter->code->fix_count; ++i) {
+        const types::Fixup *fix = &emitter->code->fixups[i];
+        if (fix->kind != types::FIX_BLOCK) {
+            /* Linked displacements are unknown here. Leave all symbol
+               references at their original sites. */
+            if (fix->offset >= first)
+                return 0;
+            continue;
+        }
+        const types::Rule *rule = required(emitter->target, "jump", fix->loc);
+        types::int64_t operands[types::MAX_OPERANDS] = {0};
+        if (!bind) {
+            emitter->relative_operands(rule, fix->offset, offsets[fix->target], 0, 0, operands);
+            if (!abi::target_fits(emitter->target, rule, operands))
+                return 0;
+        }
+        unsigned from = cold_layout_offset((unsigned)fix->offset, first, next, end);
+        unsigned to = fix->target == cold->block ? end - (next - first)
+            : (unsigned)offsets[fix->target] - (fix->target > cold->block ? next - first : 0);
+        emitter->relative_operands(rule, from, to, 0, 0, operands);
+        if (bind)
+            machine_patch(emitter->machine, emitter->target, rule, operands, fix->loc, fix->offset);
+        else if (!abi::target_fits(emitter->target, rule, operands))
+            return 0;
+    }
+    return 1;
+}
+
+static int sink_cold_block(Emitter *emitter, const MachineColdBlock *cold, const MachineBranch *branches,
+                           unsigned count, const types::size_t *offsets, unsigned first_fix)
+{
+    if (!cold || cold->block >= emitter->function->blocks || !count || branches[count - 1].growth ||
+        !cold_layout_transfers(emitter, cold, branches, count, offsets, first_fix, 0))
+        return 0;
+    cold_layout_transfers(emitter, cold, branches, count, offsets, first_fix, 1);
+    unsigned first = (unsigned)offsets[cold->block], next = (unsigned)offsets[cold->block + 1];
+    unsigned end = (unsigned)emitter->code->size;
+    move_machine_span(emitter->machine, cold->first, cold->next, first, end - (next - first));
+    move_machine_span(emitter->machine, cold->next, emitter->machine->count, next, first);
+    return 1;
 }
 
 static int terminal_fixups(const types::Code *code, unsigned first_fix, unsigned offset)
@@ -3149,15 +3266,16 @@ impl Emitter {
     }
 
     void bind_block_offsets(MachineBranch *pending, unsigned jump_count, const types::size_t *offsets,
-                            unsigned first_fix)
+                            unsigned first_fix, const MachineColdBlock *cold)
     {
         self->select_machine_branches(pending, jump_count, offsets, first_fix);
+        int moved = sink_cold_block(self, cold, pending, jump_count, offsets, first_fix);
         unsigned next_fix = first_fix;
         for (unsigned i = first_fix; i < self->code->fix_count; ++i) {
             types::Fixup *fix = &self->code->fixups[i];
             if (fix->kind != types::FIX_BLOCK) {
                 self->code->fixups[next_fix++] = *fix;
-            } else {
+            } else if (!moved) {
                 unsigned destination = relaxed_offset(pending, jump_count, (unsigned)offsets[fix->target]);
                 self->patch("jump", fix->loc, fix->offset, destination, 0, 0);
             }
@@ -3287,6 +3405,9 @@ impl Emitter {
         unsigned preheader = branches ? machine_loop_preheader(f, branches, loop_blocks) : f->blocks;
         unsigned layout_first = preheader;
         unsigned terminal = terminal_layout(m, f, branches, &layout_first);
+        MachineColdBlock cold = {f->blocks, 0, 0, 0};
+        if (layout_first == f->blocks)
+            cold.block = cold_diamond_arm(m, f, branches);
         unsigned layout_last = layout_first + 3 - (terminal != TERMINAL_KEEP);
         unsigned terminal_branch = 0, terminal_pending = 0, layout_spans[4] = {0}, entry_gap = 0;
         const MachineBranch *loop_branch = nullptr;
@@ -3295,6 +3416,10 @@ impl Emitter {
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
             unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
             offsets[b] = self->code->size;
+            if (b == cold.block)
+                cold.first = self->machine->count;
+            if (b == cold.block + 1)
+                cold.next = self->machine->count;
             if (loop_blocks)
                 loop_blocks[b].first = self->machine->count;
             if (b == layout_first)
@@ -3356,6 +3481,8 @@ impl Emitter {
                         entry_gap = reserve_branch_gap(self->machine, (unsigned)self->code->size, 1);
                     break;
                 case types::CBR:
+                    if (b + 1 == cold.block && cold.block < f->blocks)
+                        cold.condition = jump_count;
                     if (b == preheader + 1)
                         loop_branch = &pending[jump_count];
                     jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, &pending[jump_count],
@@ -3387,7 +3514,7 @@ impl Emitter {
                 }
             }
         }
-        self->bind_block_offsets(pending, jump_count, offsets, first_fix);
+        self->bind_block_offsets(pending, jump_count, offsets, first_fix, &cold);
         if (terminal_branch)
             fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);
         if (terminal == TERMINAL_SWAP)
