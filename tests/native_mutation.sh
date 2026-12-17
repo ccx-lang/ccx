@@ -384,11 +384,13 @@ ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
 implicit_steps=$(anchor src/target.ccx 'step < rule->count' 'step < rule->count' 5)
+shared_move_index=$(anchor src/target.ccx 'register_move - t->rules.entries' '+ 1;' 0)
+local_move_index=$(anchor src/target.ccx 't->optimization.register_move = (types::uint16_t)(index + 1);' '+ 1)' 0)
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
     "^KILLED [0-9]+ src/target\\.ccx:$implicit_steps ccx\\.target::validate_rules lt\\.u -> lt-or-equal by tests\\.encoding::encodes_riscv64 " \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
-    ' ccx\.target::validate_rules add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.encoding::reads_and_resets_the_register_move_rule' \
-    ' ccx\.target::parse_optimized_register_move add\.wrap\.i32 -> sub\.wrap\.i32 by tests\.encoding::reads_and_resets_the_register_move_rule' \
+    "^KILLED [0-9]+ src/target\\.ccx:$shared_move_index ccx\\.target::validate_rules add\\.wrap\\.i32 -> sub\\.wrap\\.i32 by tests\\.encoding::encodes_aarch64_and_x86_64" \
+    "^KILLED [0-9]+ src/target\\.ccx:$local_move_index ccx\\.target::parse_optimized_register_move add\\.wrap\\.i32 -> sub\\.wrap\\.i32 by tests\\.encoding::encodes_aarch64_and_x86_64" \
     ' ccx\.target::parse_optimized_register_move logical not -> drop logical not by tests\.encoding::rejects_local_register_move_for_an_unrecognized_abi' \
     ' ccx\.target::aarch64_darwin_optimizations ret -> ret 1 by tests\.encoding::rejects_register_allocation_for_an_unrecognized_abi' \
     ' ccx\.target::x86_64_elf_sysv ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \

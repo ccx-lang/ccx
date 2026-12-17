@@ -28,7 +28,7 @@ run_elf()
 
 verify_x86_leaf_allocation()
 {
-    cp "targets/$profile.target" "$tmp/leaf.target"
+    sed '/^opt\.register\.move /d' "targets/$profile.target" > "$tmp/leaf.target"
     sed '/^abi\.call\.preserved /d' "$tmp/leaf.target" > "$tmp/leaf-base.target"
     for leaf_profile in leaf leaf-base; do
         cp "targets/$profile.target.reloc" "$tmp/$leaf_profile.target.reloc"
@@ -50,7 +50,7 @@ SOURCE
     for profile_opt in O0 O1; do
         "$ccx" "-$profile_opt" --target-file="$tmp/leaf-base.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
             -o "$tmp/leaf-base-$profile_opt.o"
-        "$ccx" "-$profile_opt" --target="$profile" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        "$ccx" "-$profile_opt" --target-file="$tmp/leaf.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
             -o "$tmp/leaf-preserved-$profile_opt.o"
         "$ccx" --target="$profile" --emit=exe "$tmp/leaf-probe.o" "$tmp/wrapper.o" "$tmp/leaf-preserved-$profile_opt.o" \
             -o "$tmp/leaf-exe"
@@ -135,6 +135,7 @@ verify_x86_call_allocation()
         if cmp -s "$tmp/call-base-O1.o" "$tmp/$call_mode-O1.o"; then exit 1; fi
     done
     cmp "$tmp/call-move-O1.o" "$tmp/call-local-O1.o"
+    cmp "$tmp/call-O1.o" "$tmp/call-local-O1.o"
     for call_profile in leaf-filtered leaf-filtered-base; do
         "$ccx" -O1 --target-file="$tmp/$call_profile.target" --emit=obj "$call_fixture" -o "$tmp/call-$call_profile.o"
     done

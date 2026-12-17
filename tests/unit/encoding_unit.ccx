@@ -281,6 +281,8 @@ export extern "C" const char *verify_x86_64_encoding(types::Target *target, type
     load(target, "targets/x86-64-linux-lp64.target");
     if (target->registers.leaf || target->registers.preserved != ((1ULL << 13) | (1ULL << 14)))
         return "x86-64 SysV default preserved registers";
+    if (target->rules.register_move || !target->optimization.register_move)
+        return "x86-64 SysV default local register move";
     const char *register_error = verify_x86_register_effects(target);
     if (register_error)
         return register_error;

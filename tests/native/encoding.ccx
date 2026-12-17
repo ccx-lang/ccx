@@ -112,7 +112,6 @@ static const char *const x86_macos = "targets/x86-64-macos-lp64.target";
 static const char *const windows = "targets/x86-64-windows-llp64.target";
 static const char *const wasm = "targets/wasm32-none.target";
 static const source::Location here = {"encoding", 1, 1};
-static const char *const x86_default_pool = "abi.call.preserved 13 14;";
 static const char *const x86_preserved_pool = "abi.call.preserved 3 5 13 14;";
 static const char *const x86_macos_last_rule = "rule import.address mov.got ($0, $1);";
 static const char *const x86_macos_preserved_pool =
@@ -122,7 +121,7 @@ static const char *const win64_preserved_pool =
     "rule pe.exit.argument mov.d (1, 0);\nabi.call.preserved 3 5 6 7 13 14;";
 static const char *const x86_move_rule =
     "rule register.move mov ($0, $1);\nabi.call.preserved 13 14;";
-static const char *const x86_local_move =
+static const char *const x86_stock_configuration =
     "abi.call.preserved 13 14;\nopt.register.move { rule register.move mov ($0, $1); }";
 static const char *const x86_move_instruction = "insn mov 0xc08948 size 3 (u 4 0, u 4 0) {";
 
@@ -279,7 +278,7 @@ void rejects_rv64_preserved_register_in_the_leaf_pool(void)
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
 void reads_x86_preserved_only_registers(void)
 {
-    assert(checks::parse_edited(&target, x86, 0, x86_default_pool, x86_preserved_pool, 0, 0));
+    assert(checks::parse_edited(&target, x86, 0, x86_stock_configuration, x86_preserved_pool, 0, 0));
     assert(target.registers.leaf == 0 && target.registers.preserved == ((1ULL << 3) | (1ULL << 5) |
                                                                       (1ULL << 13) | (1ULL << 14)));
 }
@@ -288,14 +287,14 @@ void reads_x86_preserved_only_registers(void)
 #mutate[module target_module, bitwise, unary]
 void rejects_x86_preserved_register_outside_the_abi(void)
 {
-    rejects(x86, x86_default_pool, "abi.call.preserved 16;", 0, 0);
+    rejects(x86, x86_stock_configuration, "abi.call.preserved 16;", 0, 0);
 }
 
 #test[exit=1, stderr="preserved-only register allocation requires x86-64 SysV ELF, Darwin Mach-O or Win64 COFF"]
 #mutate[module target_module, comparison, unary, return]
 void rejects_x86_preserved_pool_for_an_unrecognized_abi(void)
 {
-    rejects(x86, x86_default_pool, x86_preserved_pool, "platform linux x86_64 sysv;", "platform linux x86_64 other;");
+    rejects(x86, x86_stock_configuration, x86_preserved_pool, "platform linux x86_64 sysv;", "platform linux x86_64 other;");
 }
 
 #test
@@ -351,22 +350,22 @@ void rejects_win64_preserved_registers_for_an_unrecognized_abi(void)
 #mutate[module target_module, unary]
 void rejects_x86_preserved_pool_without_a_copy_rule(void)
 {
-    rejects(x86, x86_default_pool, x86_preserved_pool, "rule add.wrap.i64.imm", "rule test.add.wrap.i64.imm");
+    rejects(x86, x86_stock_configuration, x86_preserved_pool, "rule add.wrap.i64.imm", "rule test.add.wrap.i64.imm");
 }
 
 #test
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
 void reads_and_resets_the_register_move_rule(void)
 {
-    assert(checks::parse_edited(&target, x86, 0, x86_default_pool, x86_move_rule, 0, 0));
+    assert(checks::parse_edited(&target, x86, 0, x86_stock_configuration, x86_move_rule, 0, 0));
     unsigned index = target.rules.register_move;
     assert(index && &target.rules.entries[index - 1] == abi::target_rule(&target, "register.move"));
     assert(!target.optimization.register_move);
-    assert(checks::parse_edited(&target, x86, 0, x86_default_pool, x86_local_move, 0, 0));
+    assert(checks::parse_edited(&target, x86, 0, 0, 0, 0, 0));
     index = target.optimization.register_move;
     assert(index && &target.rules.entries[index - 1] == abi::target_rule(&target, "register.move"));
     assert(!target.rules.register_move);
-    assert(checks::parse_edited(&target, x86, 0, 0, 0, 0, 0));
+    assert(checks::parse_edited(&target, x86, 0, x86_stock_configuration, "abi.call.preserved 13 14;", 0, 0));
     assert(!target.rules.register_move && !target.optimization.register_move);
 }
 
@@ -374,14 +373,14 @@ void reads_and_resets_the_register_move_rule(void)
 #mutate[module target_module, comparison, unary]
 void rejects_wrong_local_register_move_rule(void)
 {
-    rejects(x86, x86_default_pool, x86_local_move, "rule register.move mov ($0, $1);", "rule register.other mov ($0, $1);");
+    rejects(x86, 0, 0, "rule register.move mov ($0, $1);", "rule register.other mov ($0, $1);");
 }
 
 #test[exit=1, stderr="duplicate target rule: register.move"]
 #mutate[module target_module, comparison, unary]
 void rejects_two_register_move_rules(void)
 {
-    rejects(x86, x86_default_pool, x86_local_move, "abi.call.preserved 13 14;",
+    rejects(x86, 0, 0, "abi.call.preserved 13 14;",
             "rule register.move mov ($0, $1);\nabi.call.preserved 13 14;");
 }
 
@@ -389,7 +388,7 @@ void rejects_two_register_move_rules(void)
 #mutate[module target_module, comparison, unary]
 void rejects_local_register_move_for_an_unrecognized_abi(void)
 {
-    rejects(x86, x86_default_pool, "opt.register.move { rule register.move mov ($0, $1); }",
+    rejects(x86, x86_stock_configuration, "opt.register.move { rule register.move mov ($0, $1); }",
             "platform linux x86_64 sysv;", "platform linux x86_64 other;");
 }
 
@@ -397,7 +396,7 @@ void rejects_local_register_move_for_an_unrecognized_abi(void)
 #mutate[module target_module, comparison, unary]
 void rejects_register_move_with_multiple_steps(void)
 {
-    rejects(x86, x86_default_pool, x86_move_rule, "rule register.move mov ($0, $1);",
+    rejects(x86, x86_stock_configuration, x86_move_rule, "rule register.move mov ($0, $1);",
             "rule register.move { mov ($0, $1); mov ($0, $1); }");
 }
 
@@ -405,7 +404,7 @@ void rejects_register_move_with_multiple_steps(void)
 #mutate[module target_module, comparison, unary]
 void rejects_register_move_without_a_source_binding(void)
 {
-    rejects(x86, x86_default_pool, x86_move_rule, "rule register.move mov ($0, $1);",
+    rejects(x86, x86_stock_configuration, x86_move_rule, "rule register.move mov ($0, $1);",
             "rule register.move mov ($0, 0);");
 }
 
@@ -413,7 +412,7 @@ void rejects_register_move_without_a_source_binding(void)
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary]
 void rejects_register_move_with_implicit_use(void)
 {
-    rejects(x86, x86_default_pool, x86_move_rule, x86_move_instruction,
+    rejects(x86, x86_stock_configuration, x86_move_rule, x86_move_instruction,
             "insn mov 0xc08948 size 3 (u 4 0, u 4 0) implicit.use(0) {");
 }
 
@@ -421,7 +420,7 @@ void rejects_register_move_with_implicit_use(void)
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary]
 void rejects_register_move_with_implicit_clobber(void)
 {
-    rejects(x86, x86_default_pool, x86_move_rule, x86_move_instruction,
+    rejects(x86, x86_stock_configuration, x86_move_rule, x86_move_instruction,
             "insn mov 0xc08948 size 3 (u 4 0, u 4 0) implicit.clobber(0) {");
 }
 

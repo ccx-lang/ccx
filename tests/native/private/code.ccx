@@ -1013,17 +1013,16 @@ void selects_an_edge_copy_through_x86_register_zero(void)
 void encodes_a_direct_x86_register_move(void)
 {
     const char *path = "targets/x86-64-linux-lp64.target";
-    const char *allocation = "abi.call.preserved 13 14;\n";
     const char *const configurations[] = {
         "rule register.move mov ($0, $1);\nabi.call.preserved 13 14;\n",
         "abi.call.preserved 13 14;\nopt.register.move { rule register.move mov ($0, $1); }\n"
     };
     char *description = abi::host_read(path);
     types::size_t length = abi::strlen(description);
-    types::size_t allocation_length = abi::strlen(allocation);
-    assert(length >= allocation_length);
-    types::size_t core_length = length - allocation_length;
-    assert(!abi::strcmp(description + core_length, allocation));
+    types::size_t stock_length = abi::strlen(configurations[1]);
+    assert(length >= stock_length);
+    types::size_t core_length = length - stock_length;
+    assert(!abi::strcmp(description + core_length, configurations[1]));
     types::Parser parser;
     types::Target target = {0};
     types::Code *code = abi::host_resize(nullptr, sizeof *code);

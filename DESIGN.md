@@ -184,7 +184,7 @@ x86-64 SysV ELF 发布目标包用 `abi.call.preserved 13 14` 为 `-O1` 函数�
 
 x86-64 Darwin Mach-O 的自定义目标包也可用 `abi.call.preserved` 启用同一分配路径，候选取自 RBX 和 R12 至 R15。当前生成的代码沿用调用者的 RBP，保留既有的帧指针链。`-O1` 的模块缓存用候选掩码区分编译档，各档保留相同对象 ABI。随仓库发布的 Mach-O 目标包采用原有默认设置。[Mach-O 对象互链回归](tests/macho.sh)
 
-x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 的目标包可在分配配置之后用 `opt.register.move { rule register.move mov ($0, $1); }` 启用目标专用的 `-O1` 寄存器复制。区块使用一个既有指令组成复制规则，沿用共享 `register.move` 的输入与隐式寄存器约束检查。超出规则编码范围时沿用零立即数加法。`rules.from` 只导入共享规则，目标专用复制参与本目标的 `-O1` 缓存键，各档共享对象 ABI。[ELF 互链回归](tests/elf_interop.sh) · [Mach-O 互链回归](tests/macho.sh)
+x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 的目标包可在分配配置之后用 `opt.register.move { rule register.move mov ($0, $1); }` 启用目标专用的 `-O1` 寄存器复制。区块使用一个既有指令组成复制规则，沿用共享 `register.move` 的输入与隐式寄存器约束检查。超出规则编码范围时沿用零立即数加法。`rules.from` 只导入共享规则，目标专用复制参与本目标的 `-O1` 缓存键，各档共享对象 ABI。发布的 x86-64 Linux 目标包启用此规则。[ELF 互链回归](tests/elf_interop.sh) · [Mach-O 互链回归](tests/macho.sh)
 
 Win64 COFF 自定义目标可用 `abi.call.preserved` 登记 RBX、RBP、RSI、RDI 及 R12 至 R15 中可用的寄存器。后端按实际保存的寄存器登记序言中各条存储指令的结束位置。COFF 发射按逆序写入 `.xdata` 的寄存器保存与栈分配记录，并为每个函数填写对应的 `.pdata` 引用。Windows 回归调用 `RtlVirtualUnwind`，在嵌套调用处恢复调用者的寄存器、栈指针及返回地址。[Win64 展开规则](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) · [PE 执行夹具](tests/interop/pe/win64_call_unwind.c)
 
