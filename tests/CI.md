@@ -6,6 +6,8 @@
 
 加上 `-f x86-allocation-platform=macos` 可在 Intel macOS 上执行三档评估。各档运行 SysV 探针并核对 `-O0` 产物，候选档分别和基准档双向互链。三档的 `-O1` 冷自举覆盖进程追踪、签名、依赖、两代正反例及种子对拍。常规 PR CI 继续运行完整的 Stage 3 回归。整数负载在同一 Intel 宿主上完成三组直接配对，无分配档分别与两个候选档对照，两个候选档再彼此对照。[macOS 自举脚本](../tools/bootstrap_macos.py)
 
+加上 `-f x86-allocation-platform=windows` 会用同一份 CCX 交叉生成三档 Win64 COFF 和 PE，并在 Windows x64 上执行。各档核对 `-O0` 对象字节，用 Win64 调用和 `RtlVirtualUnwind` 探针验证保存寄存器、栈指针与返回地址，候选与基准双向互链。九个整数负载先与 `-O0` 校验值对照，再做三组直接配对，记录线程 CPU、进程 CPU、墙钟和峰值工作集。Windows 采样记录宿主 CPU 空闲比例和物理内存用量，剔除内存用量达到 90% 或缺少 CPU 计时的配对。[交叉构建](../tools/build_win64_allocation.sh) · [原生评估](../tools/benchmark_win64_allocation.py)
+
 ## 测试目录
 
 Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输入按被检验的契约放置。
