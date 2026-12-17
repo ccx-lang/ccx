@@ -246,9 +246,25 @@ static void test_alignment_group(int invalid)
         abi::host_resize(images[3].bytes, 0);
         addend = (types::int64_t)(0xffffffffUL - ordinary_walk);
         images[3] = external_padding("tail.o", 4, 256, &addend);
+        abi::elf_link_images(&target, &module, code, images, 4, "main", &text);
+        unsigned char *ordinary = abi::elf_image(&target, &module, code, 1, &ordinary_size);
+        types::MetaMapBlock maps[4] = {0};
+        maps[2] = abi::ir_meta_map_block(origins, &map);
+        assert(maps[2].size);
+        types::MetaMapBlock ordinary_sidecar = abi::ir_linked_map_image(nullptr, target.name, images, maps, 4,
+                                                                       text, ordinary, ordinary_size);
+        abi::ir_free_module(&module);
+        abi::code_reset(code);
         image = abi::elf_link_aligned_image(&target, &module, code, images, choices, 4, &size, &text, &aligned);
-        assert(!aligned && code->size == ordinary_end);
+        assert(!aligned && code->size == ordinary_end && size == ordinary_size && !abi::memcmp(ordinary, image, size));
         assert(abi::get_le(code->bytes + align_to((unsigned)offsets[3], 256), 4) == 0xffffffffUL);
+        types::MetaMapBlock sidecar = abi::ir_linked_map_image(nullptr, target.name, images, maps, 4, text, image, size);
+        assert(ordinary_sidecar.size == sidecar.size &&
+               !abi::memcmp(ordinary_sidecar.bytes, sidecar.bytes, sidecar.size));
+        abi::host_resize((void *)maps[2].bytes, 0);
+        abi::host_resize((void *)ordinary_sidecar.bytes, 0);
+        abi::host_resize((void *)sidecar.bytes, 0);
+        abi::host_resize(ordinary, 0);
         abi::host_resize(image, 0);
         abi::ir_free_module(&module);
         abi::code_reset(code);
@@ -274,12 +290,6 @@ static void test_alignment_group(int invalid)
         assert(code->size == types::MAX_NATIVE_CODE);
     }
     unsigned char *ordinary = invalid ? nullptr : abi::elf_image(&target, &module, code, 1, &ordinary_size);
-    types::MetaMapBlock maps[4] = {0};
-    maps[2] = abi::ir_meta_map_block(origins, &map);
-    assert(maps[2].size);
-    types::MetaMapBlock ordinary_sidecar = {0};
-    if (!invalid)
-        ordinary_sidecar = abi::ir_linked_map_image(nullptr, target.name, images, maps, 4, text, ordinary, ordinary_size);
     types::size_t ordinary_offset = offsets[2], ordinary_extent = sizes[2];
     abi::ir_free_module(&module);
     abi::code_reset(code);
@@ -287,19 +297,12 @@ static void test_alignment_group(int invalid)
                                                          &text, &aligned);
     assert(!aligned && size == ordinary_size && !abi::memcmp(ordinary, fallback, size));
     assert(offsets[2] == ordinary_offset && sizes[2] == ordinary_extent);
-    types::MetaMapBlock fallback_sidecar = abi::ir_linked_map_image(nullptr, target.name, images, maps, 4,
-                                                                  text, fallback, size);
-    assert(ordinary_sidecar.size == fallback_sidecar.size &&
-           !abi::memcmp(ordinary_sidecar.bytes, fallback_sidecar.bytes, ordinary_sidecar.size));
 
     for (unsigned i = 0; i < 4; ++i)
         abi::host_resize(images[i].bytes, 0);
     abi::host_resize(choices[2].image.bytes, 0);
     abi::host_resize(ordinary, 0);
     abi::host_resize(fallback, 0);
-    abi::host_resize((void *)maps[2].bytes, 0);
-    abi::host_resize((void *)ordinary_sidecar.bytes, 0);
-    abi::host_resize((void *)fallback_sidecar.bytes, 0);
     abi::host_resize(map.ranges.data, 0);
     abi::host_resize(aligned_map.ranges.data, 0);
     abi::ir_free_attribute_pool(origins);
