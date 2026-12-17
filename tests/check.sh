@@ -2083,7 +2083,8 @@ for base in 5 13; do
         5) expected='66408b6c2500480fb7ed*6644895c2500' ;;
         13) expected='66458b6c25004d0fb7ed*6645895c2500' ;;
     esac
-    sed "s/^scratch 10 11 12;\$/scratch $base 11 12;/" targets/x86-64-linux-lp64.target > "$tmp/x86_base$base.target"
+    sed -e '/^abi\.call\.preserved /d' -e "s/^scratch 10 11 12;\$/scratch $base 11 12;/" \
+        targets/x86-64-linux-lp64.target > "$tmp/x86_base$base.target"
     "$ccx" --target-file="$tmp/x86_base$base.target" --emit=bin "$tmp/half_base.ir" -o "$tmp/x86_base$base.bin"
     bytes=$(od -An -tx1 -v "$tmp/x86_base$base.bin" | tr -d '[:space:]')
     case $bytes in

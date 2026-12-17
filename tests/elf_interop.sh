@@ -29,8 +29,10 @@ run_elf()
 verify_x86_leaf_allocation()
 {
     cp "targets/$profile.target" "$tmp/leaf.target"
-    cp "targets/$profile.target.reloc" "$tmp/leaf.target.reloc"
-    printf '\nabi.call.preserved 13 14;\n' >> "$tmp/leaf.target"
+    sed '/^abi\.call\.preserved /d' "$tmp/leaf.target" > "$tmp/leaf-base.target"
+    for leaf_profile in leaf leaf-base; do
+        cp "targets/$profile.target.reloc" "$tmp/$leaf_profile.target.reloc"
+    done
     cat > "$tmp/leaf-wrapper.ir" <<'SOURCE'
 ir 1
 target x86-64-linux-lp64
@@ -41,14 +43,14 @@ entry:
   ret %ret
 }
 SOURCE
-    "$ccx" -O1 --target="$profile" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper-base.o"
-    "$ccx" -O1 --target-file="$tmp/leaf.target" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper.o"
+    "$ccx" -O1 --target-file="$tmp/leaf-base.target" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper-base.o"
+    "$ccx" -O1 --target="$profile" --emit=obj "$tmp/leaf-wrapper.ir" -o "$tmp/wrapper.o"
     if cmp -s "$tmp/wrapper-base.o" "$tmp/wrapper.o"; then exit 1; fi
     "$clang" --target=x86_64-linux-gnu -c tests/interop/elf/x86_sysv_leaf_probe.s -o "$tmp/leaf-probe.o"
     for profile_opt in O0 O1; do
-        "$ccx" "-$profile_opt" --target="$profile" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        "$ccx" "-$profile_opt" --target-file="$tmp/leaf-base.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
             -o "$tmp/leaf-base-$profile_opt.o"
-        "$ccx" "-$profile_opt" --target-file="$tmp/leaf.target" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
+        "$ccx" "-$profile_opt" --target="$profile" --emit=obj tests/ir/x86_sysv_leaf_registers.ir \
             -o "$tmp/leaf-preserved-$profile_opt.o"
         "$ccx" --target="$profile" --emit=exe "$tmp/leaf-probe.o" "$tmp/wrapper.o" "$tmp/leaf-preserved-$profile_opt.o" \
             -o "$tmp/leaf-exe"
@@ -105,13 +107,18 @@ verify_x86_call_allocation()
     call_fixture=tests/ir/x86_sysv_call_registers.ir
     "$clang" --target=x86_64-linux-gnu -c tests/interop/x86_sysv_call_probe.S -o "$tmp/call-probe.o"
     for call_opt in O0 O1; do
-        "$ccx" "-$call_opt" --target="$profile" --emit=obj "$call_fixture" -o "$tmp/call-base-$call_opt.o"
-        "$ccx" "-$call_opt" --target-file="$call_target" --emit=obj "$call_fixture" -o "$tmp/call-$call_opt.o"
-        "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/call-$call_opt.o" -o "$tmp/call-exe"
-        run_elf "$tmp/call-exe"
+        "$ccx" "-$call_opt" --target-file="$tmp/leaf-base.target" --emit=obj "$call_fixture" -o "$tmp/call-base-$call_opt.o"
+        "$ccx" "-$call_opt" --target="$profile" --emit=obj "$call_fixture" -o "$tmp/call-$call_opt.o"
+        "$ccx" "-$call_opt" --target-file="$call_target" --emit=obj "$call_fixture" -o "$tmp/call-move-$call_opt.o"
+        for call_mode in call call-move; do
+            "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/$call_mode-$call_opt.o" -o "$tmp/call-exe"
+            run_elf "$tmp/call-exe"
+        done
     done
-    cmp "$tmp/call-base-O0.o" "$tmp/call-O0.o"
-    if cmp -s "$tmp/call-base-O1.o" "$tmp/call-O1.o"; then exit 1; fi
+    for call_mode in call call-move; do
+        cmp "$tmp/call-base-O0.o" "$tmp/$call_mode-O0.o"
+        if cmp -s "$tmp/call-base-O1.o" "$tmp/$call_mode-O1.o"; then exit 1; fi
+    done
     for call_profile in leaf-filtered leaf-filtered-base; do
         "$ccx" -O1 --target-file="$tmp/$call_profile.target" --emit=obj "$call_fixture" -o "$tmp/call-$call_profile.o"
     done
@@ -145,6 +152,7 @@ for arch in riscv64 aarch64 x86_64; do
     if [ "$arch" = x86_64 ]; then
         verify_x86_leaf_allocation
         verify_x86_call_allocation "$tmp/leaf-move.target"
+        "$ccx" -O1 --target="$profile" --emit=obj tests/interop/elf/elf_abi.ccx -o "$tmp/ccx-default-O1.o"
         "$ccx" -O1 --target-file="$tmp/leaf-move.target" --emit=obj tests/interop/elf/elf_abi.ccx -o "$tmp/ccx-allocated.o"
     fi
     "$ccx" --target="$profile" --emit=obj tests/interop/elf/elf_abi.ccx -o "$tmp/ccx.o"
@@ -156,8 +164,10 @@ for arch in riscv64 aarch64 x86_64; do
         "$ccx" --target="$profile" --emit=exe "$tmp/reference.o" "$tmp/ccx.o" -o "$tmp/reversed"
         run_elf "$tmp/reversed"
         if [ "$arch" = x86_64 ]; then
-            "$ccx" --target="$profile" --emit=exe "$tmp/ccx-allocated.o" "$tmp/reference.o" -o "$tmp/allocated"
-            run_elf "$tmp/allocated"
+            for object in ccx-default-O1 ccx-allocated; do
+                "$ccx" --target="$profile" --emit=exe "$tmp/$object.o" "$tmp/reference.o" -o "$tmp/allocated"
+                run_elf "$tmp/allocated"
+            done
         fi
     done
 
