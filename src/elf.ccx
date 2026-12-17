@@ -13,6 +13,8 @@ enum {
     RELADATA, RELARODATA, SHN_ABS = 0xfff1
 };
 
+static const char elf_ident[] = "\177ELF\2\1\1";
+
 static types::size_t align8(types::size_t offset)
 {
     return (offset + 7) & ~(types::size_t)7;
@@ -340,7 +342,7 @@ static unsigned char *elf_image_at(const types::Target *target, const types::Mod
     image = abi::host_resize(nullptr, image_size);
     abi::memset(image, 0, image_size);
 
-    abi::memcpy(image, "\177ELF\2\1\1", 7);
+    abi::memcpy(image, elf_ident, sizeof elf_ident - 1);
     abi::put_le(image + 16, executable ? 2 : 1, 2);
     abi::put_le(image + 18, target->machine, 2);
     abi::put_le(image + 20, 1, 4);
@@ -1310,6 +1312,14 @@ static void resolve_external_elf(ElfLink *link, const types::Module *module, typ
     abi::host_resize(link->patch, 0);
 }
 
+static int elf_object_header(const unsigned char *header, const types::Target *target)
+{
+    return !abi::memcmp(header, elf_ident, sizeof elf_ident - 1) && abi::get_le(header + 16, 2) == 1 &&
+           abi::get_le(header + 18, 2) == target->machine && abi::get_le(header + 20, 4) == 1 &&
+           abi::get_le(header + 48, 4) == target->flags && abi::get_le(header + 52, 2) == ELF_HEADER &&
+           abi::get_le(header + 58, 2) == SECTION_HEADER;
+}
+
 static void link_object(const types::Target *target, types::Module *module, types::Code *code,
                         ElfLink *link, Span file, source::Location loc,
                         types::size_t *text_offset, types::size_t *text_size)
@@ -1324,10 +1334,7 @@ static void link_object(const types::Target *target, types::Module *module, type
     types::size_t first_named = 2, first_global, symbols, start = code->size, i, type_stride;
     types::size_t target_name_size = abi::strlen(target->name) + 1;
 
-    if (abi::memcmp(header, "\177ELF\2\1\1", 7) || abi::get_le(header + 16, 2) != 1 ||
-        abi::get_le(header + 18, 2) != target->machine || abi::get_le(header + 20, 4) != 1 ||
-        abi::get_le(header + 48, 4) != target->flags || abi::get_le(header + 52, 2) != ELF_HEADER ||
-        abi::get_le(header + 58, 2) != SECTION_HEADER || !section_name_table || section_name_table >= sections)
+    if (!elf_object_header(header, target) || !section_name_table || section_name_table >= sections)
         abi::fail(loc, "expected an ELF64 object for target", target->name);
     table = range(file, abi::get_le(header + 40, 8), sections * SECTION_HEADER, loc);
     section_names = section_contents(file, table, section_name_table, 3, loc);
@@ -1519,39 +1526,70 @@ extern "C" int elf_loop_alignment_target(const types::Target *target)
     return target->format == types::OBJECT_ELF && target->optimization.loop_pad && !abi::strcmp(target->os, "linux");
 }
 
+/* Cache records are length-delimited. Derive trial placement from the exact
+   section the ELF linker will read, after checking the current object header. */
+extern "C" int elf_cached_alignment(const types::Target *target, types::ElfObjectAlternative *alternative)
+{
+    const unsigned char *header = alternative->image.bytes;
+    types::size_t size = alternative->image.size;
+    if (size < ELF_HEADER || !elf_object_header(header, target) || abi::get_le(header + 62, 2) != SHSTRTAB)
+        return 0;
+    types::uint64_t table = abi::get_le(header + 40, 8);
+    unsigned sections = (unsigned)abi::get_le(header + 60, 2);
+    if ((sections != TYPES + 1 && sections != RELARODATA + 1) ||
+        table > size || sections * SECTION_HEADER > size - table)
+        return 0;
+    const unsigned char *text = header + table + TEXT * SECTION_HEADER;
+    types::uint64_t first = abi::get_le(text + 24, 8), length = abi::get_le(text + 32, 8);
+    types::uint64_t align = abi::get_le(text + 48, 8);
+    if (abi::get_le(text + 4, 4) != 1 || first > size || length > size - first ||
+        length == 0 || length > types::MAX_NATIVE_CODE || align < 16 || align > EXE_TEXT ||
+        (align & (align - 1)) || first % align)
+        return 0;
+    alternative->text_size = (types::size_t)length;
+    alternative->text_alignment = (unsigned)align;
+    return 1;
+}
+
+extern "C" void elf_emit_aligned_object(types::Code *code, types::Module *m,
+                                  const types::Target *target, const char *path,
+                                  types::ElfObjectAlternative *alternative, types::MetaMap *map, unsigned *heads)
+{
+    *alternative = (types::ElfObjectAlternative){0};
+    if (heads && abi::code_apply_loop_alignment(code, m, target, map, heads)) {
+        alternative->image.path = path;
+        alternative->image.bytes = abi::elf_image(target, m, code, 0, &alternative->image.size);
+        alternative->text_size = code->size;
+        alternative->text_alignment = code->text_alignment > target->text_align ? code->text_alignment : target->text_align;
+        alternative->owned = 1;
+    }
+    abi::host_resize(heads, 0);
+}
+
 extern "C" void compile_elf_object_alternative(types::Code *code, types::Module *m,
                                   const types::Target *target, types::ObjectImage *object,
                                   types::ElfObjectAlternative *alternative, types::MetaMap *map,
                                   types::MetaMap *aligned_map)
 {
     unsigned *heads = nullptr;
-    *alternative = (types::ElfObjectAlternative){0};
     if (elf_loop_alignment_target(target))
         abi::compile_elf_alignment_plan(code, m, target, map, &heads);
     else
         abi::compile_with_meta_map(code, m, target, 0, 1, map);
     object->bytes = abi::elf_image(target, m, code, 0, &object->size);
-    if (!heads)
-        return;
-
     types::MetaMap candidate_map = {0};
-    if (aligned_map && map) {
+    if (heads && aligned_map && map) {
         const types::MetaMapRange *rows = map->ranges.data;
         candidate_map.path = map->path;
         for (unsigned i = 0; i < map->ranges.count; ++i)
             abi::ir_meta_map_add(&candidate_map, rows[i].first, rows[i].end, rows[i].anchor, rows[i].origin);
     }
-    if (abi::code_apply_loop_alignment(code, m, target, aligned_map ? &candidate_map : nullptr, heads)) {
-        alternative->image.path = object->path;
-        alternative->image.bytes = abi::elf_image(target, m, code, 0, &alternative->image.size);
-        alternative->text_size = code->size;
-        alternative->text_alignment = code->text_alignment;
-        if (aligned_map)
-            *aligned_map = candidate_map;
-    } else {
+    elf_emit_aligned_object(code, m, target, object->path, alternative,
+                          aligned_map ? &candidate_map : nullptr, heads);
+    if (aligned_map && alternative->image.bytes)
+        *aligned_map = candidate_map;
+    else
         abi::host_resize(candidate_map.ranges.data, 0);
-    }
-    abi::host_resize(heads, 0);
 }
 
 static int aligned_elf_relocations_safe(const types::Module *symbols, const types::Code *code)

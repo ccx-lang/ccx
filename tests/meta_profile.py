@@ -406,6 +406,127 @@ def check_manifest_loops(compiler, root):
         assert subprocess.run([exe]).returncode == 42
 
 
+
+def check_manifest_alignment(compiler, root):
+    root.mkdir()
+    source, padding, manifest, requests, exe, sidecar, stats, cache = (
+        root / name for name in ("loops.ccx", "pad.ccx", "loops.build", "requests", "program", "sidecar", "stats", "cache"))
+    source.write_text(LOOPS)
+    plain_padding = 'module profile.a_padding; extern "C" int padding(void) { return 7; }\n'
+    padding.write_text(plain_padding)
+    manifest.write_text(f"target targets/{LINUX}.target\nmodule profile.a_padding {padding}\n"
+                        f"module profile.loops {source}\nentry profile.loops\nlink profile.a_padding\n")
+    command = compiler, "build", manifest
+    request_flag = f"--loop-align={requests}"
+    header = f"ccx-loop-align 1\ntarget {LINUX}\n"
+
+    def request(*ordinals):
+        return header + "".join(f'loop x"{os.fsencode(source).hex()}" x"{b"walk".hex()}" {ordinal}\n'
+                                for ordinal in ordinals)
+
+    def build(*, select=True, mapped="loop-map", cached=True, optimization="-O1", reuse=None):
+        flags = (request_flag,) if select else ()
+        if mapped:
+            flags += (f"--{mapped}={sidecar}",)
+        if cached:
+            flags += (f"--cache-dir={cache}",)
+        run(*command, optimization, "-o", exe, f"--stats={stats}", *flags)
+        if reuse is not None:
+            report = stats.read_text().splitlines()
+            assert f"reused {reuse}" in report and f"generated {2 - reuse}" in report, report
+        if sys.platform == "linux" and platform.machine() in ("arm64", "aarch64"):
+            assert subprocess.run([exe]).returncode == 42
+        return exe.read_bytes(), sidecar.read_bytes() if mapped else b""
+
+    ordinary = build(select=False, reuse=0)
+    ordinary_rows = loop_rows(sidecar, ordinary[0], manifest)
+    early, later = (b"walk", 3, str(source)), (b"walk", 8, str(source))
+    assert ordinary_rows[early][2] % 16 and ordinary_rows[later][2] % 16
+    ordinary_entries = set(cache.glob("*.o"))
+
+    requests.write_text(request(8))
+    aligned = build(cached=False)
+    rows = loop_rows(sidecar, aligned[0], manifest)
+    assert rows[later][2] % 16 == 0 and rows[early][2] % 16
+    assert aligned != ordinary
+    shift = rows[later][2] - ordinary_rows[later][2]
+    assert shift > 0
+    assert all(rows[key] == tuple(address + shift for address in ordinary_rows[key]) for key in (early, later))
+    # Choosing the later header only moves the function. In particular it keeps
+    # the first loop's rotated entry jump and the later loop's ordinary code.
+    old_base, old_text = text_section(ordinary[0], "vma")
+    new_base, new_text = text_section(aligned[0], "vma")
+    start, end = ordinary_rows[early][0], ordinary_rows[later][3]
+    assert old_text[start - old_base:end - old_base] == new_text[start + shift - new_base:end + shift - new_base]
+    assert build(reuse=1) == aligned
+    aligned_entry, = set(cache.glob("*.o")) - ordinary_entries
+    assert build(reuse=2) == aligned
+    assert build(mapped=None, reuse=0)[0] == aligned[0]
+    assert build(mapped=None, reuse=2)[0] == aligned[0]
+    mapped = build(mapped="meta-map", cached=False)
+    assert mapped[0] == aligned[0] and mapped[1] != aligned[1]
+    assert build(mapped="meta-map", reuse=0) == mapped
+    assert build(mapped="meta-map", reuse=2) == mapped
+
+    # A malformed paired record with an otherwise valid checksum is a cache miss.
+    record = bytearray(aligned_entry.read_bytes())
+    trailer = len(record) - 16 - 3 * 32
+    pair = int.from_bytes(record[trailer:trailer + 8], "little")
+    pair += int.from_bytes(record[trailer + 8:trailer + 16], "little")
+    assert int.from_bytes(record[pair:pair + 8], "little") > 0
+    def check_bad_pair(damaged):
+        damaged[-32:] = hashlib.sha256(damaged[:-32]).digest()
+        aligned_entry.write_bytes(damaged)
+        assert build(reuse=1) == aligned
+        assert build(reuse=2) == aligned
+
+    bad_size = record.copy()
+    bad_size[pair:pair + 8] = len(record).to_bytes(8, "little")
+    check_bad_pair(bad_size)
+    alternative = pair + 16
+    assert int.from_bytes(record[alternative + 20:alternative + 24], "little") == 1
+    record[alternative + 20:alternative + 24] = bytes(4)
+    check_bad_pair(record)
+
+    # Change a different object to force re-selection on a hit for the paired
+    # loop object. The relocated pointer is used as a value, never dereferenced.
+    padding.write_text('module profile.a_padding; static char bytes[2] = {65, 66};\n'
+                       'static char *volatile anchor = bytes - 1;\n'
+                       'extern "C" int padding(void) { return anchor != nullptr ? 7 : 6; }\n')
+    fallback = build(reuse=1)
+    assert fallback == build(select=False, cached=False) and fallback != aligned
+    assert fallback == build(reuse=2)
+    assert build(mapped="meta-map", cached=False) == build(select=False, mapped="meta-map", cached=False)
+    padding.write_text(plain_padding)
+    assert build(reuse=2) == aligned
+
+    requests.write_text(request(3, 8))
+    first = build(reuse=1)
+    first_rows = loop_rows(sidecar, first[0], manifest)
+    assert first_rows[early][2] % 16 == 0 and first_rows[later][2] % 16
+    requests.write_text(request(999))
+    assert build(reuse=1) == ordinary and build(reuse=2) == ordinary
+    requests.write_text(request(8))
+    assert build(optimization="-O0", reuse=0) == build(select=False, optimization="-O0", reuse=2)
+
+    original = request(8)
+    requests.write_text(original + original.splitlines()[-1] + "\n")
+    reject("keys must be sorted and unique", *command, "-O1", request_flag, "-o", exe)
+    requests.write_text(original.replace(LINUX, MAC))
+    reject("target does not match", *command, "-O1", request_flag, "-o", exe)
+    requests.write_text(original)
+    reject("requires hosted AArch64", *command, "--emit=obj", request_flag, "-o", exe)
+    alias = root / "alias"
+    os.link(requests, alias)
+    reject("output path matches input", *command, request_flag, f"--stats={alias}", "-o", exe)
+    assert requests.read_text() == original
+    aligned_entry.unlink()
+    os.link(requests, aligned_entry)
+    reject("output path matches input", *command, "-O1", request_flag, f"--loop-map={sidecar}",
+           f"--cache-dir={cache}", "-o", exe)
+    assert requests.samefile(aligned_entry) and requests.read_text() == original
+
+
 def main(compiler):
     with tempfile.TemporaryDirectory(prefix="ccx-profile-") as tmp:
         root = Path(tmp)
@@ -416,6 +537,7 @@ def main(compiler):
         check_group_offsets(compiler, root, files[0])
         check_loop_ranges(compiler, root)
         check_manifest_loops(compiler, root)
+        check_manifest_alignment(compiler, root / "alignment")
 
 
 if __name__ == "__main__":

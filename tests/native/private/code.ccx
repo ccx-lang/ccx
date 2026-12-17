@@ -118,7 +118,7 @@ void lowers_source_origins_to_machine_groups(void)
     emitter.target = &target;
     emitter.function = function;
     emitter.machine = &machine;
-    emitter.generate(&module, pending, &layouts, nullptr);
+    emitter.generate(&module, pending, &layouts, nullptr, 0);
     assert(machine.count >= 3);
     assert(machine.origin_count == 4);
     assert(machine.origins[0].source == function->anchor && machine.origins[0].origin == function_origin);
@@ -400,7 +400,7 @@ void binds_cached_loop_constants_to_machine_arithmetic(void)
     emitter.function = function;
     emitter.machine = &machine;
     emitter.wide_immediates = 1;
-    emitter.generate(&module, pending, &layouts, nullptr);
+    emitter.generate(&module, pending, &layouts, nullptr, 0);
     const MachineLoopConstants *plan = &machine.loop_constants;
     assert(plan->count == 2 && plan->inputs);
     const types::uint8_t *multiply_inputs = &plan->inputs[multiply * MACHINE_ARITHMETIC_INPUTS];
@@ -557,7 +557,7 @@ void retains_source_anchors_when_terminal_blocks_move(void)
     emitter.machine = &machine;
     code->size = code->fix_count = 0;
     module.optimization = types::OPT_BASIC;
-    emitter.generate(&module, pending, &layouts, nullptr);
+    emitter.generate(&module, pending, &layouts, nullptr, 0);
     assert(machine.origin_count == 3 && code->fix_count == 0);
     unsigned offsets[3] = {0}, anchors[3] = {0}, removed = 0;
     for (unsigned i = 0, range = 0; i < machine.count; ++i) {
