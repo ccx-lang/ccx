@@ -142,6 +142,8 @@ static void write_meta_map(const struct cli::CompileCommand *command, const type
         abi::fail((source::Location){0}, "meta map path matches primary output", command->meta_map);
     abi::ir_meta_map_write(command->meta_map, target.name, pool, map, space, text, image, size);
     abi::host_resize(map->ranges.data, 0);
+    if (map->loops)
+        abi::host_resize(map->loops->data, 0);
 }
 
 static int run_link_command(const struct cli::CompileCommand *command)
@@ -181,8 +183,10 @@ static int run_link_command(const struct cli::CompileCommand *command)
     return 0;
 }
 
-static void check_compile_meta_target(const char *meta_map, int executable, int bare, source::Location loc)
+static void check_compile_meta_target(const char *meta_map, int loop_map, int executable, int bare, source::Location loc)
 {
+    if (loop_map && (bare || !abi::elf_loop_alignment_target(&target)))
+        abi::fail(loc, "--loop-map requires hosted AArch64 Linux with loop alignment", target.name);
     if (meta_map && (target.format == types::OBJECT_WASM ||
                      (executable && target.format == types::OBJECT_ELF && !bare && abi::strcmp(target.os, "linux"))))
         abi::fail(loc, "--meta-map requires native compilation", target.name);
@@ -216,6 +220,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     types::Parser p;
     types::Coverage coverage = {0};
     types::MetaMap map = {0};
+    types::MetaBuffer loop_ranges = {0};
     types::ModuleOwnership owners = {0};
     char *module_text = nullptr;
     unsigned arg;
@@ -227,6 +232,11 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     emit_ir = !abi::strcmp(format, "ir");
     if (!exe && !emit_ir && abi::strcmp(format, "obj") && abi::strcmp(format, "bin"))
         abi::fail(loc, "unsupported output format", format);
+    if (command->loop_map) {
+        if (!exe || object_input || coverage_map)
+            abi::fail(loc, "--loop-map requires single-file executable compilation without coverage", nullptr);
+        map.loops = &loop_ranges;
+    }
     if (coverage_map && (!exe || !module_input))
         abi::fail(loc, "coverage requires module executable output", nullptr);
     if (coverage_map && abi::path_alias(coverage_map, out))
@@ -260,7 +270,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         if (target.format == types::OBJECT_WASM && coverage_map)
             abi::fail(loc, "coverage requires a hosted executable", target.name);
         bare = abi::check_elf_options(&command->link, &target, exe, coverage_map != nullptr, loc);
-        check_compile_meta_target(meta_map, exe, bare, loc);
+        check_compile_meta_target(meta_map, command->loop_map, exe, bare, loc);
         module_text = abi::host_read(input);
         if (coverage_map)
             abi::coverage_begin(&coverage, &target);
@@ -289,7 +299,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
                       command->library_count, exe);
         abi::wasm_output_check(&target, format, command->wasm_export_count, 0, loc);
         bare = abi::check_elf_options(&command->link, &target, exe, 0, loc);
-        check_compile_meta_target(meta_map, exe, bare, loc);
+        check_compile_meta_target(meta_map, command->loop_map, exe, bare, loc);
         if (module.layout && module.layout != abi::target_layout(&target))
             abi::fail((source::Location){input, 1, 1}, "IR data layout does not match target", module.target);
         module.layout = abi::target_layout(&target);

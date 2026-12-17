@@ -245,8 +245,16 @@ export typedef struct {
 } MetaMapRange;
 
 export typedef struct {
+    unsigned entry, first, head, end, path;
+    MetaMapKey key;
+    /* Function-relative coordinates. Borrow the final offset until serialization. */
+    const size_t *function_offset;
+} MetaLoopRange;
+
+export typedef struct {
     unsigned path;
     MetaBuffer ranges;
+    MetaBuffer *loops;
 } MetaMap;
 
 export typedef struct {
@@ -666,6 +674,7 @@ export typedef struct {
     const MetaBuffer *profile_samples;
     unsigned char compiler[DIGEST_SIZE], target[DIGEST_SIZE];
     ObjectFormat format;
+    int loop_map;
 } ModuleCache;
 
 export enum { COVERAGE_LINE = 1, COVERAGE_BRANCH, COVERAGE_TRUE, COVERAGE_FALSE, COVERAGE_FUNCTION };
@@ -864,7 +873,7 @@ export typedef struct {
 export typedef struct {
     const char *program, *cache_directory, *statistics, *coverage_map, *meta_map, *profile;
     Optimization optimization;
-    int check_facts;
+    int check_facts, loop_map;
 } BuildOptions;
 
 export typedef enum { BUILD_EXECUTABLE, BUILD_OBJECT, BUILD_HOST_C } BuildFormat;

@@ -1514,6 +1514,11 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
     finish_link(target, symbols, code, &link, entry, 0);
 }
 
+extern "C" int elf_loop_alignment_target(const types::Target *target)
+{
+    return target->format == types::OBJECT_ELF && target->optimization.loop_pad && !abi::strcmp(target->os, "linux");
+}
+
 extern "C" void compile_elf_object_alternative(types::Code *code, types::Module *m,
                                   const types::Target *target, types::ObjectImage *object,
                                   types::ElfObjectAlternative *alternative, types::MetaMap *map,
@@ -1521,7 +1526,7 @@ extern "C" void compile_elf_object_alternative(types::Code *code, types::Module 
 {
     unsigned *heads = nullptr;
     *alternative = (types::ElfObjectAlternative){0};
-    if (target->optimization.loop_pad && !abi::strcmp(target->os, "linux"))
+    if (elf_loop_alignment_target(target))
         abi::compile_elf_alignment_plan(code, m, target, map, &heads);
     else
         abi::compile_with_meta_map(code, m, target, 0, 1, map);
@@ -1569,7 +1574,7 @@ extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, ty
     ElfLink link = {0};
     abi::code_start(code, target);
     ElfAlignmentPlan plan = {alternatives, code->size, 1, 0};
-    if (alternatives && target->optimization.loop_pad && !abi::strcmp(target->os, "linux"))
+    if (alternatives && elf_loop_alignment_target(target))
         link.alignment = &plan;
     link_images(target, symbols, code, &link, images, count, text);
     types::size_t ordinary_end = code->size;
