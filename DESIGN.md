@@ -184,9 +184,9 @@ x86-64 SysV ELF 发布目标包用 `abi.call.preserved 13 14` 为 `-O1` 函数�
 
 x86-64 Darwin Mach-O 发布目标包在 `-O1` 用 `abi.call.preserved 13 14` 启用同一分配路径。自定义目标可从 RBX 和 R12 至 R15 选择候选。生成的代码沿用调用者的 RBP，保留既有的帧指针链。`-O1` 的模块缓存用候选掩码区分编译档，各档保留相同对象 ABI。[Mach-O 对象互链回归](tests/macho.sh)
 
-x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 的目标包可在分配配置之后用 `opt.register.move { rule register.move mov ($0, $1); }` 启用目标专用的 `-O1` 寄存器复制。区块使用一个既有指令组成复制规则，沿用共享 `register.move` 的输入与隐式寄存器约束检查。超出规则编码范围时沿用零立即数加法。`rules.from` 只导入共享规则，本目标的 `-O1` 优化摘要包含目标专用复制，各档共享对象 ABI。ELF 构建的两档缓存都散列完整目标描述。发布的 x86-64 Linux 与 macOS 目标包启用此规则。[ELF 互链回归](tests/elf_interop.sh) · [Mach-O 互链回归](tests/macho.sh)
+x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 的目标包可在分配配置之后用 `opt.register.move { rule register.move mov ($0, $1); }` 启用目标专用的 `-O1` 寄存器复制。区块使用一个既有指令组成复制规则，沿用共享 `register.move` 的输入与隐式寄存器约束检查。超出规则编码范围时沿用零立即数加法。`rules.from` 只导入共享规则，本目标的 `-O1` 优化摘要包含目标专用复制，各档共享对象 ABI。ELF 构建的两档缓存都散列完整目标描述。发布的 x86-64 Linux、macOS 和 Win64 目标包启用此规则。[ELF 互链回归](tests/elf_interop.sh) · [Mach-O 互链回归](tests/macho.sh) · [PE 回归](tests/pe.sh)
 
-Win64 COFF 自定义目标可用 `abi.call.preserved` 登记 RBX、RBP、RSI、RDI 及 R12 至 R15 中可用的寄存器。后端按实际保存的寄存器登记序言中各条存储指令的结束位置。COFF 发射按逆序写入 `.xdata` 的寄存器保存与栈分配记录，并为每个函数填写对应的 `.pdata` 引用。Windows 回归调用 `RtlVirtualUnwind`，在嵌套调用处恢复调用者的寄存器、栈指针及返回地址。[Win64 展开规则](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) · [PE 执行夹具](tests/interop/pe/win64_call_unwind.c)
+Win64 COFF 目标在 `-O1` 默认用 R13/R14 保存跨调用的值。自定义目标可用 `abi.call.preserved` 登记 RBX、RBP、RSI、RDI 及 R12 至 R15 中可用的寄存器。后端按实际保存的寄存器登记序言中各条存储指令的结束位置。COFF 发射按逆序写入 `.xdata` 的寄存器保存与栈分配记录，并为每个函数填写对应的 `.pdata` 引用。Windows 回归从发布目标生成探针，再调用 `RtlVirtualUnwind`，在嵌套调用处恢复调用者的寄存器、栈指针及返回地址。[Win64 展开规则](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) · [PE 执行夹具](tests/interop/pe/win64_call_unwind.c)
 
 函数可以同时使用聚合 ABI 和 SSA 寄存器分配。聚合参数与返回值沿用 ABI 的寄存器传送和栈上副本，副本的地址参与 SSA 分配。调用以寄存器返回聚合值时，调用方在返回后把值复制到目标地址。该地址若位于 SSA 分配中，需要跨调用存活。间接返回通过 ABI 指定的参数寄存器在调用前传入目标地址，AArch64 Linux 和 Darwin ARM64 均使用 `x8`。[调用回归](tests/call_registers.sh) · [Mach-O ABI 回归](tests/macho.sh)
 

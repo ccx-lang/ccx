@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -61,24 +62,90 @@ class LinuxLoad:
         return snapshot
 
 
-def run_workload(command, thread_cpu):
+class WindowsMemoryStatus(ctypes.Structure):
+    _fields_ = [("length", wintypes.DWORD), ("memory_load", wintypes.DWORD),
+                ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                ("total_pagefile", ctypes.c_uint64), ("avail_pagefile", ctypes.c_uint64),
+                ("total_virtual", ctypes.c_uint64), ("avail_virtual", ctypes.c_uint64),
+                ("avail_extended_virtual", ctypes.c_uint64)]
+
+
+class WindowsProcessMemory(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("page_fault_count", wintypes.DWORD),
+                ("peak_working_set", ctypes.c_size_t), ("working_set", ctypes.c_size_t),
+                ("peak_paged_pool", ctypes.c_size_t), ("paged_pool", ctypes.c_size_t),
+                ("peak_nonpaged_pool", ctypes.c_size_t), ("nonpaged_pool", ctypes.c_size_t),
+                ("pagefile_use", ctypes.c_size_t), ("peak_pagefile_use", ctypes.c_size_t)]
+
+
+class WindowsLoad:
+    def __init__(self):
+        self.lib = ctypes.WinDLL("kernel32", use_last_error=True)
+        filetime = ctypes.POINTER(wintypes.FILETIME)
+        self.lib.GetSystemTimes.argtypes = (filetime, filetime, filetime)
+        self.lib.GetProcessTimes.argtypes = (wintypes.HANDLE, filetime, filetime, filetime, filetime)
+        self.lib.GlobalMemoryStatusEx.argtypes = (ctypes.POINTER(WindowsMemoryStatus),)
+        self.lib.K32GetProcessMemoryInfo.argtypes = (
+            wintypes.HANDLE, ctypes.POINTER(WindowsProcessMemory), wintypes.DWORD
+        )
+
+    @staticmethod
+    def ticks(value):
+        return (value.dwHighDateTime << 32) | value.dwLowDateTime
+
+    def cpu(self):
+        idle, kernel, user = (wintypes.FILETIME() for _ in range(3))
+        if not self.lib.GetSystemTimes(idle, kernel, user):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return [self.ticks(user), self.ticks(kernel) - self.ticks(idle), self.ticks(idle), 0]
+
+    def memory(self):
+        status = WindowsMemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if not self.lib.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return {"memory_load_percent": status.memory_load, "available_physical_bytes": status.avail_phys}
+
+    def process_usage(self, process):
+        # CPython's Windows Popen retains the process handle after wait().
+        handle = int(process._handle)
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not self.lib.GetProcessTimes(handle, created, exited, kernel, user):
+            raise ctypes.WinError(ctypes.get_last_error())
+        memory = WindowsProcessMemory()
+        memory.size = ctypes.sizeof(memory)
+        if not self.lib.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return (self.ticks(kernel) + self.ticks(user)) * 100, memory.peak_working_set
+
+
+def run_workload(command, machine, thread_cpu):
     start = perf_counter_ns()
     process = subprocess.Popen(command, stdout=subprocess.PIPE)
     with process.stdout as output:
         raw_checksum = output.read()
-    _, status, usage = os.wait4(process.pid, 0)
+    windows = isinstance(machine, WindowsLoad)
+    if windows:
+        process.wait()
+    else:
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
     wall = perf_counter_ns() - start
-    process.returncode = os.waitstatus_to_exitcode(status)
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, process.args, raw_checksum)
+    if windows:
+        cpu, max_rss = machine.process_usage(process)
+    else:
+        cpu = round((usage.ru_utime + usage.ru_stime) * 1e9)
+        max_rss = usage.ru_maxrss
     fields = raw_checksum.split()
     if len(fields) != (2 if thread_cpu else 1):
         raise ValueError(f"unexpected benchmark output from {command}")
     result = {
         "checksum": int(fields[0]),
-        "cpu_ns": round((usage.ru_utime + usage.ru_stime) * 1e9),
+        "cpu_ns": cpu,
         "wall_ns": wall,
-        "max_rss": usage.ru_maxrss,
+        "max_rss": max_rss,
     }
     if thread_cpu:
         result["thread_cpu_ns"] = int(fields[1])
@@ -97,7 +164,7 @@ def measurement(command, machine, args, metrics):
     until = perf_counter_ns() + args.min_sample_ms * 1_000_000
     runs = []
     while len(runs) < args.repetitions or perf_counter_ns() < until:
-        runs.append(run_workload(command, args.thread_cpu))
+        runs.append(run_workload(command, machine, args.thread_cpu))
     cpu_after = machine.cpu()
     return {
         "checksum": runs[0]["checksum"],
@@ -119,9 +186,14 @@ def excluded(samples, first, last, limits):
         reasons.append("too few CPU ticks")
     elif min(idle) < limits["min_idle"] or max(idle) - min(idle) > limits["max_idle_delta"]:
         reasons.append("CPU availability")
-    if (first.get("pressure", 1) != 1 or last.get("pressure", 1) != 1 or
-        any(last.get(key) != first.get(key) for key in ("Pageouts", "Swapouts", "memory_full_us")) or
-        last["Swapins"] - first["Swapins"] > limits["max_swapins"]):
+    if "memory_load_percent" in first:
+        if max(first["memory_load_percent"], last["memory_load_percent"]) >= limits["max_memory_load_percent"]:
+            reasons.append("memory pressure")
+        if any(not sample.get("thread_cpu_ns", sample["cpu_ns"]) for sample in samples.values()):
+            reasons.append("too few benchmark CPU ticks")
+    elif (first.get("pressure", 1) != 1 or last.get("pressure", 1) != 1 or
+          any(last.get(key) != first.get(key) for key in ("Pageouts", "Swapouts", "memory_full_us")) or
+          last["Swapins"] - first["Swapins"] > limits["max_swapins"]):
         reasons.append("memory pressure")
     return reasons
 
@@ -138,13 +210,15 @@ def resolve_runner(name):
 def measure_pairs(paths, args, metadata):
     runner = resolve_runner(args.runner)
     limits = {key: getattr(args, key) for key in ("min_idle", "max_idle_delta", "max_swapins")}
-    darwin = platform.system() == "Darwin"
+    system = platform.system()
+    if system == "Windows":
+        limits["max_memory_load_percent"] = 90
     metrics = ("thread_cpu_ns", "cpu_ns", "wall_ns") if args.thread_cpu else ("cpu_ns", "wall_ns")
     report = metadata | {
         "host": platform.platform(),
         "images": {key: file_info(path) for key, path in paths.items()},
         "runner": file_info(runner) if runner else None,
-        "max_rss_unit": "bytes" if darwin else "KiB",
+        "max_rss_unit": "KiB" if system == "Linux" else "bytes",
         "clock": "thread_cpu" if args.thread_cpu else "process_cpu",
         "limits": limits,
         "runs": args.runs,
@@ -152,7 +226,7 @@ def measure_pairs(paths, args, metadata):
         "min_sample_ms": args.min_sample_ms,
         "cases": [],
     }
-    machine = HostLoad() if darwin else LinuxLoad()
+    machine = {"Darwin": HostLoad, "Linux": LinuxLoad, "Windows": WindowsLoad}[system]()
     report_path = args.output / "report.json"
     prefix = [runner] if runner else []
     timing_option = ["--thread-cpu"] if args.thread_cpu else []
@@ -216,8 +290,8 @@ def main():
     parser.add_argument("--max-idle-delta", type=float, default=.15)
     parser.add_argument("--max-swapins", type=int, default=128)
     args = parser.parse_args()
-    if platform.system() not in {"Darwin", "Linux"}:
-        parser.error("host pressure collection requires macOS or Linux")
+    if platform.system() not in {"Darwin", "Linux", "Windows"}:
+        parser.error("host pressure collection requires macOS, Linux or Windows")
     if not (args.runs > 0 and args.repetitions > 0 and args.min_sample_ms >= 0 and
             0 <= args.min_idle <= 1 and 0 <= args.max_idle_delta <= 1 and args.max_swapins >= 0):
         parser.error("invalid pair count or pressure limit")

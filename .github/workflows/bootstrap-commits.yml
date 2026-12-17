@@ -28,6 +28,7 @@ on:
         options:
           - linux
           - macos
+          - windows
 
 permissions:
   contents: read
@@ -80,7 +81,7 @@ jobs:
 
   x86-allocation:
     name: Compare native x86-64 register pools
-    if: ${{ inputs.x86-allocation }}
+    if: ${{ inputs.x86-allocation && inputs.x86-allocation-platform != 'windows' }}
     runs-on: ${{ inputs.x86-allocation-platform == 'macos' && 'macos-15-intel' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ inputs.x86-allocation-platform == 'macos' && 45 || 20 }}
     env:
@@ -117,3 +118,63 @@ jobs:
             build/x86-allocation/*/bootstrap/process-*.trace
             build/x86-allocation/*/timing*/report.json
           if-no-files-found: ignore
+
+  win64-allocation-build:
+    name: Cross-build Win64 register profiles
+    if: ${{ inputs.x86-allocation && inputs.x86-allocation-platform == 'windows' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Win64 cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang llvm gcc-mingw-w64-x86-64-posix
+      - name: Build the three profiles
+        run: |
+          make ccx
+          sh tools/build_win64_allocation.sh ./ccx build/win64-allocation
+      - name: Save Win64 programs and build evidence
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: win64-allocation-programs-${{ github.sha }}
+          path: build/win64-allocation/
+          if-no-files-found: error
+
+  win64-allocation:
+    name: Compare native Win64 register pools
+    needs: win64-allocation-build
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Win64 register profiles
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: win64-allocation-programs-${{ github.sha }}
+          path: build/win64-allocation
+      - name: Check the ABI and measure the three profiles
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Format-List Name,Architecture,NumberOfCores,NumberOfLogicalProcessors |
+            Out-File build/win64-allocation/cpu.txt -Encoding utf8
+          python -u tools/benchmark_win64_allocation.py build/win64-allocation |
+            Tee-Object -FilePath build/win64-allocation/validation.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save native Win64 measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: win64-allocation-measurements-${{ github.sha }}
+          path: |
+            build/win64-allocation/cpu.txt
+            build/win64-allocation/validation.log
+            build/win64-allocation/timing-*/report.json
+          if-no-files-found: error

@@ -29,7 +29,13 @@ U64 win_verify_unwind(U64 pc, U64 rsp, U64 r13, U64 r14)
     U64 image, frame;
     void *handler;
     const void *entry = RtlLookupFunctionEntry(pc, &image, 0);
-    if (!entry || r13 == 113 || r14 == 217)
+    if (!entry)
+        return 1;
+#ifdef WIN64_UNALLOCATED
+    if (r13 != 113 || r14 != 217)
+#else
+    if (r13 == 113 || r14 == 217)
+#endif
         return 1;
 
     Context context;

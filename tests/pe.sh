@@ -9,6 +9,45 @@ profile=x86-64-windows-llp64
 clang=${CCX_TEST_CLANG:-$(command -v clang || true)}
 
 sh tests/windows-artifacts.sh "$ccx" "$tmp" "$clang"
+
+# Win64's optional register rules share the ABI but participate in the optimized cache key.
+target="targets/$profile.target"
+cp targets/x86-64-linux-lp64.target targets/kernel32.imports "$tmp/"
+sed '/^opt\.register\.move /d' "$target" > "$tmp/preserved.target"
+sed '/^abi\.call\.preserved /d' "$tmp/preserved.target" > "$tmp/legacy.target"
+calls=tests/ir/x86_win64_call_registers.ir
+"$ccx" --target="$profile" -O0 --emit=obj "$calls" -o "$tmp/stock-O0.obj"
+"$ccx" --target-file="$tmp/legacy.target" -O0 --emit=obj "$calls" -o "$tmp/legacy-O0.obj"
+cmp "$tmp/stock-O0.obj" "$tmp/legacy-O0.obj"
+"$ccx" --target="$profile" -O1 --emit=obj "$calls" -o "$tmp/stock-O1.obj"
+"$ccx" --target-file="$tmp/preserved.target" -O1 --emit=obj "$calls" -o "$tmp/preserved-O1.obj"
+if cmp -s "$tmp/stock-O1.obj" "$tmp/preserved-O1.obj"; then
+    echo 'Win64 stock target did not emit direct register copies' >&2
+    exit 1
+fi
+manifest=tests/language/managed_heap_allocator.build
+for opt in 0 1; do
+    for configuration in legacy preserved stock; do
+        description="$tmp/$configuration.target"
+        if [ "$configuration" = stock ]; then description="$target"; fi
+        "$ccx" build "$manifest" --target-file="$description" -O"$opt" -o "$tmp/$configuration-O$opt.exe"
+        "$ccx" build "$manifest" --target-file="$description" -O"$opt" --cache-dir="$tmp/register-cache" \
+            --stats="$tmp/$configuration-O$opt.stats" -o "$tmp/cached.exe"
+        cmp "$tmp/$configuration-O$opt.exe" "$tmp/cached.exe"
+        "$ccx" build "$manifest" --target-file="$description" -O"$opt" --cache-dir="$tmp/register-cache" \
+            --stats="$tmp/warm.stats" -o "$tmp/warm.exe"
+        cmp "$tmp/$configuration-O$opt.exe" "$tmp/warm.exe"
+        grep -Fxq 'module tests.heap_allocator reused' "$tmp/warm.stats"
+    done
+done
+cmp "$tmp/legacy-O0.exe" "$tmp/stock-O0.exe"
+grep -Fxq 'module tests.heap_allocator reused' "$tmp/stock-O0.stats"
+if grep -Fxq 'module tests.heap_allocator reused' "$tmp/preserved-O1.stats" ||
+   grep -Fxq 'module tests.heap_allocator reused' "$tmp/stock-O1.stats"; then
+    echo 'Win64 optimization profiles reused the same cached module' >&2
+    exit 1
+fi
+
 "$ccx" --target="$profile" --emit=ir tests/interop/pe/pe.ccx -o "$tmp/imports.ir"
 "$ccx" --emit=exe --import-library=tests/targets/user32.imports "$tmp/imports.ir" -o "$tmp/roundtrip.exe"
 cmp "$tmp/imports.exe" "$tmp/roundtrip.exe"
