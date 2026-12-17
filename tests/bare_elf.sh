@@ -9,7 +9,8 @@ layout=tests/targets/bare_elf.layout
 
 # A standalone platform-none target can omit the Linux exit and syscall rules.
 sed -e 's/^platform linux /platform none /' -e '/^syscall /d' -e '/^rule exit/d' \
-    -e '/^rule syscall\./d' targets/riscv64-linux-lp64.target > "$tmp/no-runtime.target"
+    -e '/^rule syscall\./d' -e '/^abi\.leaf\.registers /d' -e '/^abi\.call\.preserved /d' \
+    targets/riscv64-linux-lp64.target > "$tmp/no-runtime.target"
 "$ccx" target check "$tmp/no-runtime.target"
 sed 's/^platform none /platform linux /' "$tmp/no-runtime.target" > "$tmp/hosted.target"
 if "$ccx" target check "$tmp/hosted.target" 2>"$tmp/error"; then
