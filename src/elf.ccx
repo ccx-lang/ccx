@@ -13,6 +13,7 @@ enum {
     RELADATA, RELARODATA, SHN_ABS = 0xfff1
 };
 
+static const char elf_main[] = "main";
 static const char elf_ident[] = "\177ELF\2\1\1";
 
 static types::size_t align8(types::size_t offset)
@@ -849,6 +850,7 @@ typedef struct {
 typedef struct {
     ElfPosition position;
     const char *name;
+    types::size_t section_offset, section_size;
 } ElfReference;
 
 typedef struct {
@@ -877,6 +879,7 @@ typedef struct {
     ElfPatch *patch;
     unsigned count, capacity;
     ElfAlignmentPlan *alignment;
+    int addend_crosses_section;
 } ElfLink;
 
 static const char *elf_string(Span strings, types::uint64_t offset, source::Location loc)
@@ -983,6 +986,8 @@ static ElfReference external_symbol(types::Module *module, Span strings, const u
     if (offset > section->size || size > section->size - offset)
         abi::fail(loc, "external ELF symbol falls outside its section", nullptr);
     ref.position = (ElfPosition){section->position.section, section->position.offset + (types::size_t)offset};
+    ref.section_offset = (types::size_t)offset;
+    ref.section_size = section->size;
     if (!binding)
         return ref;
     name = symbol_name(strings, abi::get_le(s, 4), loc);
@@ -1063,6 +1068,11 @@ static void external_relocations(const types::Target *target, ElfLink *link, Spa
         patch->site = (ElfPosition){section->position.section, section->position.offset + (types::size_t)offset};
         patch->symbol = refs[index].position;
         patch->addend = (types::int64_t)abi::get_le(r + 16, 8);
+        const ElfReference *ref = &refs[index];
+        if (link->alignment && patch->addend && ref->position.section &&
+            (patch->addend < -(types::int64_t)ref->section_offset ||
+             patch->addend >= (types::int64_t)(ref->section_size - ref->section_offset)))
+            link->addend_crosses_section = 1;
         patch->name[0] = 0;
         if (refs[index].name)
             abi::strcpy(patch->name, refs[index].name);
@@ -1320,6 +1330,11 @@ static int elf_object_header(const unsigned char *header, const types::Target *t
            abi::get_le(header + 58, 2) == SECTION_HEADER;
 }
 
+static int alignment_candidate(const types::ElfObjectAlternative *object)
+{
+    return object->image.bytes || object->shifts;
+}
+
 static void link_object(const types::Target *target, types::Module *module, types::Code *code,
                         ElfLink *link, Span file, source::Location loc,
                         types::size_t *text_offset, types::size_t *text_size)
@@ -1344,7 +1359,7 @@ static void link_object(const types::Target *target, types::Module *module, type
             break;
     }
     if (i == sections) {
-        if (link->alignment && link->alignment->object->image.bytes)
+        if (link->alignment && alignment_candidate(link->alignment->object))
             link->alignment->fits = 0;
         if (text_offset)
             *text_offset = start;
@@ -1387,7 +1402,7 @@ static void link_object(const types::Target *target, types::Module *module, type
         abi::fail(loc, "object code exceeds size limit or is misaligned", nullptr);
     place_linked_text(code, start, text, alignment);
     ElfAlignmentPlan *plan = link->alignment;
-    if (plan && plan->object->image.bytes) {
+    if (plan && alignment_candidate(plan->object)) {
         const types::ElfObjectAlternative *alt = plan->object;
         plan->changed = 1;
         plan_aligned_text(plan, target, alt->text_size, alt->text_alignment);
@@ -1498,7 +1513,7 @@ extern "C" void elf_link(const types::Target *target, types::Module *symbols, ty
                     nullptr, nullptr);
         abi::host_resize(data, 0);
     }
-    finish_link(target, symbols, code, &link, "main", 0);
+    finish_link(target, symbols, code, &link, elf_main, 0);
 }
 
 extern "C" void elf_link_images(const types::Target *target, types::Module *symbols, types::Code *code,
@@ -1524,6 +1539,310 @@ extern "C" void elf_link_images(const types::Target *target, types::Module *symb
 extern "C" int elf_loop_alignment_target(const types::Target *target)
 {
     return target->format == types::OBJECT_ELF && target->optimization.loop_pad && !abi::strcmp(target->os, "linux");
+}
+
+/* The trailer is outside the ELF section table. Requests are ordered by
+   original function offset and identify a header in that function. */
+enum { ALIGNMENT_RECORD = 8, ALIGNMENT_TRAILER = types::DIGEST_SIZE + 8, ALIGNMENT_MAGIC = 0x31414343,
+       ALIGNMENT_WORD = 4, ALIGNMENT_TEXT = 16, ALIGNMENT_MAX_OBJECT = 16 * 1024 * 1024 };
+
+static void alignment_digest(const unsigned char *bytes, types::size_t size, unsigned char *digest)
+{
+    types::Digest state;
+    abi::digest_init(&state);
+    abi::digest_update(&state, bytes, size);
+    abi::digest_finish(&state, digest);
+}
+
+static int alignment_output_fits(types::size_t ordinary, unsigned count)
+{
+    /* Both hosted binary readers accept files of at most 16 MiB. */
+    return count <= types::MAX_FUNCS && ordinary <= ALIGNMENT_MAX_OBJECT - count * ALIGNMENT_RECORD - ALIGNMENT_TRAILER;
+}
+
+extern "C" unsigned char *elf_object_with_alignment(types::Code *code, types::Module *m,
+                                   const types::Target *target, types::MetaMap *map, types::size_t *size)
+{
+    unsigned *heads = nullptr, count = 0;
+    abi::compile_elf_alignment_plan(code, m, target, map, &heads);
+    unsigned char *image = abi::elf_image(target, m, code, 0, size);
+    if (!heads)
+        return image;
+    for (unsigned i = 0; i < m->count; ++i)
+        count += heads[i] != 0;
+    types::size_t ordinary = *size;
+    unsigned carrier_size = count * ALIGNMENT_RECORD + ALIGNMENT_TRAILER;
+    if (!alignment_output_fits(ordinary, count)) {
+        abi::host_resize(heads, 0);
+        return image;
+    }
+    *size += carrier_size;
+    image = abi::host_resize(image, *size);
+    unsigned char *row = image + ordinary;
+    for (unsigned i = 0; i < m->count; ++i) {
+        if (!heads[i])
+            continue;
+        abi::put_le(row, m->functions[i]->offset, 4);
+        abi::put_le(row + 4, heads[i] - 1, 4);
+        row += ALIGNMENT_RECORD;
+    }
+    alignment_digest(image, ordinary, row);
+    abi::put_le(row + types::DIGEST_SIZE, count, 4);
+    abi::put_le(row + types::DIGEST_SIZE + 4, ALIGNMENT_MAGIC, 4);
+    abi::host_resize(heads, 0);
+    return image;
+}
+
+typedef struct {
+    Span file, table, text, syms, relocs;
+    unsigned text_alignment;
+} AlignmentObject;
+
+static int alignment_section(const AlignmentObject *source, unsigned index, unsigned type, Span *out)
+{
+    const unsigned char *section = section_header(source->table, index);
+    types::uint64_t offset = abi::get_le(section + 24, 8), size = abi::get_le(section + 32, 8);
+    if (abi::get_le(section + 4, 4) != type || offset > source->file.size || size > source->file.size - offset)
+        return 0;
+    *out = (Span){source->file.bytes + offset, size};
+    return 1;
+}
+
+static int read_alignment_object(AlignmentObject *view, const types::Target *target)
+{
+    const unsigned char *header = view->file.bytes;
+    types::size_t size = view->file.size;
+    if (size < ELF_HEADER || !elf_object_header(header, target) || abi::get_le(header + 62, 2) != SHSTRTAB)
+        return 0;
+    types::uint64_t table = abi::get_le(header + 40, 8);
+    unsigned sections = (unsigned)abi::get_le(header + 60, 2);
+    if ((sections != TYPES + 1 && sections != RELARODATA + 1) ||
+        table > size || sections * SECTION_HEADER > size - table)
+        return 0;
+    view->table = (Span){header + table, sections * SECTION_HEADER};
+    for (unsigned i = 1; i < sections; ++i) {
+        const unsigned char *section = section_header(view->table, i);
+        types::uint64_t first = abi::get_le(section + 24, 8), extent = abi::get_le(section + 32, 8);
+        if (abi::get_le(section + 4, 4) != 8 && extent &&
+            (first < ELF_HEADER || first > size || extent > size - first))
+            return 0;
+    }
+    Span profile;
+    types::size_t name = abi::strlen(target->name) + 1;
+    if (!alignment_section(view, PROFILE, 1, &profile) || profile.size != name + 4 ||
+        abi::memcmp(profile.bytes, target->name, name) || abi::get_le(profile.bytes + name, 4) != abi::target_layout(target))
+        return 0;
+    types::uint64_t alignment = abi::get_le(section_header(view->table, TEXT) + 48, 8);
+    if (alignment > EXE_TEXT || (alignment && (alignment & (alignment - 1))))
+        return 0;
+    view->text_alignment = alignment > ALIGNMENT_TEXT ? (unsigned)alignment : ALIGNMENT_TEXT;
+    return alignment_section(view, TEXT, 1, &view->text) && view->text.size &&
+           view->text.size <= types::MAX_NATIVE_CODE && view->text.size % ALIGNMENT_WORD == 0 &&
+           alignment_section(view, SYMTAB, 2, &view->syms) && view->syms.size % SYMBOL == 0 &&
+           view->syms.size / SYMBOL <= types::MAX_FUNCS + types::MAX_GLOBALS + 2 &&
+           alignment_section(view, RELATEXT, 4, &view->relocs) && view->relocs.size % RELA == 0;
+}
+
+/* A local branch keeps its displacement when both endpoints move together.
+   ADR, ADRP and literal loads require a relocation in the public subset. */
+static int local_aarch64_branch(unsigned instruction, unsigned offset, unsigned first, unsigned end)
+{
+    unsigned field, bits;
+    if ((instruction & 0x7c000000U) == 0x14000000U) {
+        field = instruction & 0x03ffffffU;
+        bits = 26;
+    } else if ((instruction & 0xff000000U) == 0x54000000U || (instruction & 0x7e000000U) == 0x34000000U) {
+        field = (instruction >> 5) & 0x7ffffU;
+        bits = 19;
+    } else if ((instruction & 0x7e000000U) == 0x36000000U) {
+        field = (instruction >> 5) & 0x3fffU;
+        bits = 14;
+    } else {
+        return (instruction & 0x1f000000U) != 0x10000000U && (instruction & 0x3b000000U) != 0x18000000U;
+    }
+    unsigned sign = 1U << (bits - 1);
+    types::int64_t destination = offset + ((types::int64_t)(field ^ sign) - sign) * ALIGNMENT_WORD;
+    return destination >= first && destination < end;
+}
+
+static int alignment_function(const types::Target *target, const AlignmentObject *view,
+                              unsigned first, unsigned end, types::size_t *next_reloc)
+{
+    types::size_t pos = *next_reloc;
+    for (unsigned at = first; at < end; at += ALIGNMENT_WORD) {
+        if (pos < view->relocs.size && abi::get_le(view->relocs.bytes + pos, 8) <= at) {
+            const unsigned char *record = view->relocs.bytes + pos;
+            unsigned kind = (unsigned)abi::get_le(record + 8, 4);
+            if (abi::get_le(record, 8) != at)
+                return 0;
+            if (kind == target->addr_hi_reloc) {
+                if (end - at < 8 || view->relocs.size - pos < 2 * RELA ||
+                    abi::get_le(record + RELA, 8) != at + 4 ||
+                    abi::get_le(record + RELA + 8, 4) != target->addr_lo_reloc)
+                    return 0;
+                pos += RELA;
+                at += ALIGNMENT_WORD;
+            } else if (kind != target->call_reloc) {
+                return 0;
+            }
+            pos += RELA;
+        } else if (!local_aarch64_branch((unsigned)abi::get_le(view->text.bytes + at, 4), at, first, end)) {
+            return 0;
+        }
+    }
+    *next_reloc = pos;
+    return 1;
+}
+
+static unsigned alignment_function_sizes(const AlignmentObject *view, unsigned *sizes)
+{
+    unsigned functions = 0;
+    for (types::size_t at = 0; at < view->syms.size; at += SYMBOL) {
+        const unsigned char *symbol = view->syms.bytes + at;
+        if (abi::get_le(symbol + 6, 2) != TEXT)
+            continue;
+        if (at == SYMBOL && symbol[4] == 3 && !abi::get_le(symbol + 8, 8) && !abi::get_le(symbol + 16, 8))
+            continue;
+        types::uint64_t first = abi::get_le(symbol + 8, 8), length = abi::get_le(symbol + 16, 8);
+        if ((symbol[4] & 15) != 2 || !length || (first | length) % ALIGNMENT_WORD ||
+            first >= view->text.size || length > view->text.size - first || sizes[first / ALIGNMENT_WORD])
+            return 0;
+        sizes[first / ALIGNMENT_WORD] = (unsigned)length;
+        ++functions;
+    }
+    return functions;
+}
+
+static int alignment_shifts(const types::Target *target, const AlignmentObject *view, const unsigned char *requests,
+                            unsigned count, types::ElfObjectAlternative *alternative)
+{
+    types::size_t bytes = view->text.size / ALIGNMENT_WORD * sizeof(unsigned);
+    unsigned *sizes = abi::host_resize(nullptr, bytes);
+    abi::memset(sizes, 0, bytes);
+    unsigned functions = alignment_function_sizes(view, sizes), visited = 0, next = 0, shift = 0, first = 0;
+    types::size_t reloc = 0;
+    while (first < view->text.size) {
+        unsigned width = sizes[first / ALIGNMENT_WORD];
+        if (!width || !alignment_function(target, view, first, first + width, &reloc))
+            break;
+        if (next < count && abi::get_le(requests + next * ALIGNMENT_RECORD, 4) == first) {
+            unsigned head = (unsigned)abi::get_le(requests + next * ALIGNMENT_RECORD + 4, 4);
+            if (head < first || head >= first + width || head % ALIGNMENT_WORD)
+                break;
+            unsigned pad = (0U - (head + shift)) & (ALIGNMENT_TEXT - 1);
+            if (pad) {
+                shift += pad;
+                alternative->shifts[alternative->shift_count++] = (types::ElfTextShift){first, shift};
+            }
+            ++next;
+        }
+        ++visited;
+        first += width;
+    }
+    abi::host_resize(sizes, 0);
+    alternative->text_size = view->text.size + shift;
+    return first == view->text.size && visited == functions && next == count && reloc == view->relocs.size &&
+           alternative->text_size <= types::MAX_NATIVE_CODE;
+}
+
+extern "C" unsigned elf_alignment_delta(const types::ElfObjectAlternative *alternative, unsigned offset)
+{
+    unsigned first = 0, last = alternative->shift_count;
+    const types::ElfTextShift *moves = alternative->shifts;
+    while (first < last) {
+        unsigned middle = first + (last - first) / 2;
+        if (moves[middle].offset <= offset)
+            first = middle + 1;
+        else
+            last = middle;
+    }
+    return first ? moves[first - 1].shift : 0;
+}
+
+/* Copy the original object and append the three sections with changed
+   contents. Symbols, addends and other section descriptors keep their identities. */
+static int reconstruct_alignment(const types::Target *target, const AlignmentObject *view,
+                                 types::ElfObjectAlternative *alternative)
+{
+    types::int64_t operands[types::MAX_OPERANDS] = {0};
+    unsigned char nop[ALIGNMENT_WORD];
+    abi::target_encode(target, &target->rules.entries[target->optimization.loop_pad - 1], operands,
+                       (source::Location){0}, nop);
+    if (abi::get_le(nop, ALIGNMENT_WORD) != 0xd503201fU)
+        return 0;
+    types::size_t text = align_to(view->file.size, view->text_alignment);
+    types::size_t syms = align8(text + alternative->text_size);
+    types::size_t relocs = syms + view->syms.size, table = relocs + view->relocs.size;
+    types::size_t size = table + view->table.size;
+    unsigned char *image = abi::host_resize(nullptr, size);
+    abi::memcpy(image, view->file.bytes, view->file.size);
+    abi::memset(image + view->file.size, 0, size - view->file.size);
+    unsigned first = 0, shift = 0;
+    for (unsigned i = 0; i < alternative->shift_count; ++i) {
+        types::ElfTextShift move = alternative->shifts[i];
+        abi::memcpy(image + text + first + shift, view->text.bytes + first, move.offset - first);
+        for (; shift < move.shift; shift += ALIGNMENT_WORD)
+            abi::memcpy(image + text + move.offset + shift, nop, ALIGNMENT_WORD);
+        first = move.offset;
+    }
+    abi::memcpy(image + text + first + shift, view->text.bytes + first, view->text.size - first);
+    abi::memcpy(image + syms, view->syms.bytes, view->syms.size);
+    for (types::size_t at = 0; at < view->syms.size; at += SYMBOL) {
+        unsigned char *symbol = image + syms + at;
+        if ((symbol[4] & 15) == 2 && abi::get_le(symbol + 6, 2) == TEXT) {
+            unsigned value = (unsigned)abi::get_le(symbol + 8, 8);
+            abi::put_le(symbol + 8, value + elf_alignment_delta(alternative, value), 8);
+        }
+    }
+    abi::memcpy(image + relocs, view->relocs.bytes, view->relocs.size);
+    for (types::size_t at = 0; at < view->relocs.size; at += RELA) {
+        unsigned char *r = image + relocs + at;
+        unsigned value = (unsigned)abi::get_le(r, 8);
+        abi::put_le(r, value + elf_alignment_delta(alternative, value), 8);
+    }
+    abi::memcpy(image + table, view->table.bytes, view->table.size);
+    abi::put_le(image + 40, table, 8);
+    abi::put_le(image + table + TEXT * SECTION_HEADER + 24, text, 8);
+    abi::put_le(image + table + TEXT * SECTION_HEADER + 32, alternative->text_size, 8);
+    abi::put_le(image + table + TEXT * SECTION_HEADER + 48, view->text_alignment, 8);
+    abi::put_le(image + table + SYMTAB * SECTION_HEADER + 24, syms, 8);
+    abi::put_le(image + table + RELATEXT * SECTION_HEADER + 24, relocs, 8);
+    alternative->image.bytes = image;
+    alternative->image.size = size;
+    alternative->text_alignment = view->text_alignment;
+    alternative->owned = 1;
+    return 1;
+}
+
+extern "C" int elf_read_object_alignment(const types::Target *target, const types::ObjectImage *object,
+                                         types::ElfObjectAlternative *alternative, int plan_only)
+{
+    const unsigned char *bytes = object->bytes;
+    types::size_t size = object->size;
+    if (size < ALIGNMENT_TRAILER || abi::get_le(bytes + size - 4, 4) != ALIGNMENT_MAGIC)
+        return 1;
+    const types::Rule *call = abi::target_rule(target, "call");
+    if (!call || target->text_align != ALIGNMENT_WORD || !target->page_address || target->rip_address ||
+        target->call_field || abi::target_bytes(target, call) != ALIGNMENT_WORD)
+        return 0;
+    const unsigned char *trailer = bytes + size - ALIGNMENT_TRAILER;
+    unsigned count = (unsigned)abi::get_le(trailer + types::DIGEST_SIZE, 4);
+    if (!count || count > types::MAX_FUNCS || count * ALIGNMENT_RECORD > size - ALIGNMENT_TRAILER ||
+        size > ALIGNMENT_MAX_OBJECT)
+        return 0;
+    const unsigned char *records = trailer - count * ALIGNMENT_RECORD;
+    AlignmentObject view = {0};
+    view.file = (Span){bytes, (types::size_t)(records - bytes)};
+    unsigned char digest[types::DIGEST_SIZE];
+    alignment_digest(bytes, view.file.size, digest);
+    if (abi::memcmp(digest, trailer, sizeof digest) || !read_alignment_object(&view, target))
+        return 0;
+    alternative->shifts = abi::host_resize(nullptr, count * sizeof *alternative->shifts);
+    if (!alignment_shifts(target, &view, records, count, alternative))
+        return 0;
+    alternative->image.path = object->path;
+    alternative->text_alignment = view.text_alignment;
+    return plan_only || reconstruct_alignment(target, &view, alternative);
 }
 
 /* Cache records are length-delimited. Derive trial placement from the exact
@@ -1592,38 +1911,79 @@ extern "C" void compile_elf_object_alternative(types::Code *code, types::Module 
         abi::host_resize(candidate_map.ranges.data, 0);
 }
 
-static int aligned_elf_relocations_safe(const types::Module *symbols, const types::Code *code)
+static int aligned_elf_relocations_safe(const types::Module *symbols, const types::Code *code, int public_alignment)
 {
     for (unsigned i = 0; i < symbols->global_count; ++i)
         if (symbols->globals[i].link_absolute)
             return 0;
-    for (unsigned i = 0; i < code->data_fix_count; ++i)
-        if (code->data_fixups[i].addend < 0)
+    for (unsigned i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        if (fix->addend < 0 ||
+            (public_alignment && fix->addend && (fix->function ||
+             (types::uint64_t)fix->addend >= symbols->globals[fix->target].size)))
             return 0;
+    }
     return 1;
 }
 
-/* Alternatives come from compile_elf_object_alternative. They carry the
-   same symbols, data and relocation kinds as their ordinary objects. */
-extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, types::Module *symbols,
-                      types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
-                      unsigned count, types::size_t *size, types::LinkedText *text, int *aligned)
+/* A symbolic addend may name a byte that moves by a different amount.
+   Only carry a previously linked reference across the trial when the
+   target stays in the same external section or named definition. */
+static int aligned_external_addends_safe(const ElfLink *link, const types::Module *symbols)
 {
-    ElfLink link = {0};
-    abi::code_start(code, target);
-    ElfAlignmentPlan plan = {alternatives, code->size, 1, 0};
-    if (alternatives && elf_loop_alignment_target(target))
-        link.alignment = &plan;
-    link_images(target, symbols, code, &link, images, count, text);
+    if (link->addend_crosses_section)
+        return 0;
+    for (unsigned i = 0; i < link->count; ++i) {
+        const ElfPatch *patch = &link->patch[i];
+        if (!patch->name[0] || !patch->addend)
+            continue;
+        if (patch->addend < 0)
+            return 0;
+        int function = external_function(symbols, patch->name);
+        if (function >= 0) {
+            const types::Function *definition = symbols->functions[function];
+            if (definition->declared || (types::uint64_t)patch->addend >= definition->size)
+                return 0;
+        } else {
+            int global = external_global(symbols, patch->name);
+            if (global < 0 || symbols->globals[global].declared ||
+                (types::uint64_t)patch->addend >= symbols->globals[global].size)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static unsigned char *ordinary_alignment_image(const types::Target *target, types::Module *symbols,
+                      types::Code *code, types::size_t *size, types::LinkedText *text,
+                      ElfLink *link, const ElfAlignmentPlan *plan, int public_alignment, int *attempt)
+{
+    int addends_fit = !public_alignment || !plan->fits || !plan->changed || aligned_external_addends_safe(link, symbols);
     types::size_t ordinary_end = code->size;
-    finish_link(target, symbols, code, &link, "main", 0);
-    unsigned char *ordinary = abi::elf_image(target, symbols, code, 1, size);
+    finish_link(target, symbols, code, link, elf_main, 0);
+    unsigned char *image = abi::elf_image(target, symbols, code, 1, size);
     if (text != nullptr)
         text->base = abi::elf_executable_text_base();
+    *attempt = plan->fits && plan->changed && addends_fit &&
+               code->size - ordinary_end <= types::MAX_NATIVE_CODE - plan->end &&
+               aligned_elf_relocations_safe(symbols, code, public_alignment) &&
+               abi::code_loop_alignment_preserves_relocations(target);
+    return image;
+}
+
+/* Candidate inputs have the same symbols, data and relocation kinds. */
+static unsigned char *finish_aligned_image(const types::Target *target, types::Module *symbols,
+                      types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
+                      unsigned count, types::size_t *size, types::LinkedText *text, int *aligned,
+                      ElfLink *link, const ElfAlignmentPlan *plan)
+{
+    int public_alignment = 0, attempt;
+    for (unsigned i = 0; alternatives && i < count; ++i)
+        public_alignment |= alternatives[i].shifts != nullptr;
+    unsigned char *ordinary = ordinary_alignment_image(target, symbols, code, size, text,
+                                                        link, plan, public_alignment, &attempt);
     *aligned = 0;
-    if (!plan.fits || !plan.changed || code->size - ordinary_end > types::MAX_NATIVE_CODE - plan.end ||
-        !aligned_elf_relocations_safe(symbols, code) ||
-        !abi::code_loop_alignment_preserves_relocations(target))
+    if (!attempt)
         return ordinary;
 
     types::ObjectImage *selected = abi::host_resize(nullptr, count * sizeof *selected);
@@ -1635,14 +1995,98 @@ extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, ty
     ElfLink trial = {0};
     abi::code_start(code, target);
     link_images(target, symbols, code, &trial, selected, count, text);
-    *aligned = finish_link(target, symbols, code, &trial, "main", 1);
+    *aligned = finish_link(target, symbols, code, &trial, elf_main, 1);
     abi::host_resize(selected, 0);
     if (!*aligned) {
         abi::ir_free_module(symbols);
         abi::code_reset(code);
-        abi::elf_link_images(target, symbols, code, images, count, "main", text);
+        abi::elf_link_images(target, symbols, code, images, count, elf_main, text);
     }
     return abi::elf_image(target, symbols, code, 1, size);
+}
+
+extern "C" unsigned char *elf_link_aligned_image(const types::Target *target, types::Module *symbols,
+                      types::Code *code, const types::ObjectImage *images, const types::ElfObjectAlternative *alternatives,
+                      unsigned count, types::size_t *size, types::LinkedText *text, int *aligned)
+{
+    ElfLink link = {0};
+    abi::code_start(code, target);
+    ElfAlignmentPlan plan = {alternatives, code->size, 1, 0};
+    if (alternatives && elf_loop_alignment_target(target))
+        link.alignment = &plan;
+    link_images(target, symbols, code, &link, images, count, text);
+    return finish_aligned_image(target, symbols, code, images, alternatives, count, size, text, aligned, &link, &plan);
+}
+
+/* Reload only when a trial fits. A replaced, unreadable or modified input
+   leaves the executable already produced by the ordinary pass intact. */
+static int try_alignment_files(const types::Target *target, types::Module *symbols, types::Code *code,
+                               const char *const *paths, const unsigned char *digests, unsigned count)
+{
+    abi::ir_free_module(symbols);
+    abi::code_reset(code);
+    abi::code_start(code, target);
+    ElfLink trial = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        types::ObjectImage input = {paths[i], nullptr, 0};
+        types::ElfObjectAlternative candidate = {0};
+        unsigned char digest[types::DIGEST_SIZE];
+        input.bytes = abi::host_read_bounded(input.path, &input.size, ALIGNMENT_MAX_OBJECT, 1);
+        if (input.bytes)
+            alignment_digest(input.bytes, input.size, digest);
+        if (!input.bytes || abi::memcmp(digest, digests + i * types::DIGEST_SIZE, sizeof digest) ||
+            !elf_read_object_alignment(target, &input, &candidate, 0)) {
+            abi::host_resize(candidate.shifts, 0);
+            abi::host_resize(input.bytes, 0);
+            abi::host_resize(trial.patch, 0);
+            return 0;
+        }
+        const types::ObjectImage *selected = candidate.image.bytes ? &candidate.image : &input;
+        link_object(target, symbols, code, &trial, (Span){selected->bytes, selected->size},
+                    (source::Location){input.path, 0, 0}, nullptr, nullptr);
+        abi::host_resize(candidate.image.bytes, 0);
+        abi::host_resize(candidate.shifts, 0);
+        abi::host_resize(input.bytes, 0);
+    }
+    return finish_link(target, symbols, code, &trial, elf_main, 1);
+}
+
+/* Without input maps, retain the ordinary file-by-file validation order
+   and release each raw object before reading the next. */
+extern "C" void elf_link_alignment_files(const char *output, const types::Target *target, types::Module *symbols,
+                                         types::Code *code, const char *const *paths, unsigned count)
+{
+    unsigned char *digests = abi::host_resize(nullptr, count * types::DIGEST_SIZE);
+    abi::code_start(code, target);
+    ElfAlignmentPlan plan = {nullptr, code->size, 1, 0};
+    ElfLink link = {0};
+    link.alignment = &plan;
+    for (unsigned i = 0; i < count; ++i) {
+        types::ObjectImage input = {paths[i], nullptr, 0};
+        types::ElfObjectAlternative candidate = {0};
+        plan.object = &candidate;
+        input.bytes = abi::host_read_binary(input.path, &input.size);
+        if (plan.fits) {
+            alignment_digest(input.bytes, input.size, digests + i * types::DIGEST_SIZE);
+            plan.fits = elf_read_object_alignment(target, &input, &candidate, 1);
+        }
+        link_object(target, symbols, code, &link, (Span){input.bytes, input.size},
+                    (source::Location){input.path, 0, 0}, nullptr, nullptr);
+        abi::host_resize(candidate.shifts, 0);
+        abi::host_resize(input.bytes, 0);
+    }
+    plan.object = nullptr;
+    types::size_t size;
+    int attempt;
+    unsigned char *image = ordinary_alignment_image(target, symbols, code, &size, nullptr,
+                                                     &link, &plan, 1, &attempt);
+    if (attempt && try_alignment_files(target, symbols, code, paths, digests, count)) {
+        abi::host_resize(image, 0);
+        image = abi::elf_image(target, symbols, code, 1, &size);
+    }
+    abi::host_write(output, image, size, 1);
+    abi::host_resize(image, 0);
+    abi::host_resize(digests, 0);
 }
 
 /* All addresses are physical and virtual RAM addresses. Checking ranges by
