@@ -1,0 +1,19 @@
+ir 1
+target riscv64-linux-lp64
+extern @clobber_temporaries(%x: i64) -> i64;
+
+func @rv_saved(%left: i64, %right: i64) -> i64 {
+entry:
+  %first = add.wrap.i64 %left, 5
+  %callback = call i64 @clobber_temporaries(%right)
+  %sum = add.wrap.i64 %callback, %first
+  %answer = add.wrap.i64 %sum, %right
+  ret %answer
+}
+
+func @rv_leaf(%left: i64, %right: i64) -> i64 {
+entry:
+  %product = mul.wrap.i64 %right, 3
+  %answer = add.wrap.i64 %left, %product
+  ret %answer
+}

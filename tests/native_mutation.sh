@@ -345,9 +345,9 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 # Targets may partition these mutants differently as their emitted sizes differ.
-expect_rows '^Baseline: 117 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
+expect_rows '^Baseline: 121 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (631 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (643 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
