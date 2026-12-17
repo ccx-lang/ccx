@@ -185,8 +185,7 @@ static int run_link_command(const struct cli::CompileCommand *command)
 
 static void check_compile_meta_target(const char *meta_map, int loop_map, int executable, int bare, source::Location loc)
 {
-    if (loop_map && (bare || target.format != types::OBJECT_ELF || abi::strcmp(target.os, "linux") ||
-                     !target.optimization.loop_pad))
+    if (loop_map && (bare || !abi::elf_loop_alignment_target(&target)))
         abi::fail(loc, "--loop-map requires hosted AArch64 Linux with loop alignment", target.name);
     if (meta_map && (target.format == types::OBJECT_WASM ||
                      (executable && target.format == types::OBJECT_ELF && !bare && abi::strcmp(target.os, "linux"))))

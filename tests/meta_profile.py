@@ -236,18 +236,29 @@ def check_group_offsets(compiler, root, source):
     assert profile.read_text().splitlines()[3:] == [row.replace(old_path, new_path, 1) for row in expected]
 
 
-def loop_rows(sidecar, image):
+def loop_rows(sidecar, image, manifest=None):
     base, _ = text_section(image, "vma")
     lines = sidecar.read_text().splitlines()
-    assert lines[:5] == ["ccx-loop-map 1", f"sha256 {hashlib.sha256(image).hexdigest()}",
+    version = 2 if manifest else 1
+    assert lines[:5] == [f"ccx-loop-map {version}", f"sha256 {hashlib.sha256(image).hexdigest()}",
                          f"target {LINUX}", "address-space vma", f"text-base {base}"]
+    if manifest:
+        assert lines[5] == f"manifest {os.fsencode(manifest).hex()}"
     rows = {}
-    for line in lines[5:]:
+    object_base = None if manifest else 0
+    object_size = None
+    for line in lines[6 if manifest else 5:]:
+        if manifest and line.startswith("object "):
+            _, origin, size, _ = line.split()
+            object_base, object_size = int(origin), int(size)
+            assert object_base >= base
+            continue
         kind, entry, first, head, end, symbol, ordinal, path = line.split()
-        assert kind == "loop"
+        assert kind == "loop" and object_base is not None
+        assert object_size is None or int(end) <= object_size
         key = bytes.fromhex(symbol), int(ordinal), os.fsdecode(bytes.fromhex(path))
         assert key not in rows
-        rows[key] = tuple(map(int, (entry, first, head, end)))
+        rows[key] = tuple(object_base + int(address) for address in (entry, first, head, end))
     return rows
 
 
@@ -336,6 +347,65 @@ def check_loop_ranges(compiler, root):
         assert subprocess.run([exe]).returncode == subprocess.run([ordinary]).returncode == 42
 
 
+def check_manifest_loops(compiler, root):
+    source, padding, manifest, exe, sidecar, stats, cache, samples, output = (
+        root / name for name in ("loop-source.ccx", "pad.ccx", "loops.build", "manifest.exe", "manifest.map", "stats",
+                                 "loop-cache", "manifest.samples", "manifest.feedback"))
+    source.write_text(LOOPS)
+    padding.write_text('module profile.a_padding; extern "C" int padding(void) { return 7; }\n')
+    manifest.write_text(f"target targets/{LINUX}.target\nmodule profile.a_padding {padding}\n"
+                        f"module profile.loops {source}\nentry profile.loops\nlink profile.a_padding\n")
+    command = compiler, "build", manifest, "-O1", f"--stats={stats}", "-o", exe
+
+    def build(option, cached=True):
+        args = (f"--cache-dir={cache}",) if cached else ()
+        run(*command, f"--{option}={sidecar}", *args)
+        return exe.read_bytes(), sidecar.read_bytes(), stats.read_text().splitlines()
+
+    ordinary_image, ordinary_map, ordinary_stats = build("meta-map")
+    assert "generated 2" in ordinary_stats and "reused 0" in ordinary_stats
+    image, original_map, cold = build("loop-map")
+    assert image == ordinary_image and original_map != ordinary_map
+    assert "generated 2" in cold and "reused 0" in cold
+    rows = loop_rows(sidecar, image, manifest)
+    warm_image, warm_map, warm = build("loop-map")
+    assert (warm_image, warm_map) == (image, original_map)
+    assert "generated 0" in warm and "reused 2" in warm
+    ordinary_warm_image, ordinary_warm_map, ordinary_warm = build("meta-map")
+    assert (ordinary_warm_image, ordinary_warm_map) == (ordinary_image, ordinary_map)
+    assert "generated 0" in ordinary_warm and "reused 2" in ordinary_warm
+
+    padding.write_text('module profile.a_padding; static volatile int sink = 0;\n'
+                       'extern "C" int padding(void) { sink = 7; return sink; }\n')
+    moved_image, moved_map, mixed = build("loop-map")
+    assert "generated 1" in mixed and "reused 1" in mixed
+    moved = loop_rows(sidecar, moved_image, manifest)
+    shift = elf_symbol(moved_image, b"walk")[0] - elf_symbol(image, b"walk")[0]
+    assert shift > 0 and moved == {key: tuple(address + shift for address in span) for key, span in rows.items()}
+    uncached_image, uncached_map, _ = build("loop-map", cached=False)
+    assert (uncached_image, uncached_map) == (moved_image, moved_map)
+
+    entry, _, head, _ = moved[b"walk", 3, str(source)]
+    _, _, later, _ = moved[b"walk", 8, str(source)]
+    loop_samples(samples, moved_image, [(entry, 13), (head, 17), (later, 19)])
+    run(sys.executable, "tools/profile_feedback.py", exe, sidecar, samples, "-o", output)
+    path, symbol = os.fsencode(source).hex(), b"walk".hex()
+    assert output.read_text().splitlines()[3:] == [f'loop x"{path}" x"{symbol}" 3 13 17',
+                                                   f'loop x"{path}" x"{symbol}" 8 0 19']
+    lines = sidecar.read_text().splitlines()
+    last_object = next(line for line in reversed(lines) if line.startswith("object "))
+    _, origin, size, _ = last_object.split()
+    base, text = text_section(moved_image, "vma")
+    assert int(origin) + int(size) + 4 <= base + len(text)
+    last_loop = lines[-1].split()
+    last_loop[4] = str(int(size) + 4)
+    sidecar.write_text("\n".join(lines[:-1] + [" ".join(last_loop)]) + "\n")
+    reject("loop map range exceeds object text", sys.executable, "tools/profile_feedback.py", exe, sidecar, samples,
+           "-o", output)
+    if sys.platform == "linux" and platform.machine() in ("arm64", "aarch64"):
+        assert subprocess.run([exe]).returncode == 42
+
+
 def main(compiler):
     with tempfile.TemporaryDirectory(prefix="ccx-profile-") as tmp:
         root = Path(tmp)
@@ -345,6 +415,7 @@ def main(compiler):
         check_inputs(compiler, root, files)
         check_group_offsets(compiler, root, files[0])
         check_loop_ranges(compiler, root)
+        check_manifest_loops(compiler, root)
 
 
 if __name__ == "__main__":

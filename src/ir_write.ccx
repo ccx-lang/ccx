@@ -378,16 +378,22 @@ extern "C" void ir_meta_map_write(const char *path, const char *target, const ty
 extern "C" types::MetaMapBlock ir_meta_map_block(const types::MetaPool *pool, const types::MetaMap *map)
 {
     Text text = {0};
-    abi::ir_meta_map_rows(pool, map, 0, &text, append_attribute_text);
+    if (map->loops)
+        abi::ir_meta_map_loops(pool, map->loops, 0, &text, append_attribute_text);
+    else
+        abi::ir_meta_map_rows(pool, map, 0, &text, append_attribute_text);
     return (types::MetaMapBlock){(const unsigned char *)text.data, text.size, 1};
 }
 
-extern "C" types::MetaMapBlock ir_linked_map_image(const char *manifest, const char *target,
-                                   const types::ObjectImage *objects, const types::MetaMapBlock *maps,
-                                   unsigned count, types::LinkedText placement, const void *image, types::size_t size)
+static types::MetaMapBlock linked_map_image(const char *manifest, const char *target,
+                                            const types::ObjectImage *objects, const types::MetaMapBlock *maps,
+                                            unsigned count, types::LinkedText placement, const void *image,
+                                            types::size_t size, int loop_map)
 {
     Text text = {0};
-    map_header(&text, "ccx-meta-map 2", target, "vma", placement.base, image, size);
+    const char *separator = " ";
+    const char *version = loop_map ? "ccx-loop-map 2" : "ccx-meta-map 2";
+    map_header(&text, version, target, "vma", placement.base, image, size);
     if (manifest) {
         text.append("manifest ");
         map_hex(&text, (const unsigned char *)manifest, abi::strlen(manifest));
@@ -400,7 +406,11 @@ extern "C" types::MetaMapBlock ir_linked_map_image(const char *manifest, const c
             continue;
         text.append("object ");
         map_number(&text, placement.base + placement.input_offsets[i]);
-        text.append(" ");
+        text.append(separator);
+        if (loop_map) {
+            map_number(&text, placement.input_sizes[i]);
+            text.append(separator);
+        }
         map_hex(&text, (const unsigned char *)objects[i].path, abi::strlen(objects[i].path));
         text.append("\n");
         text.append_bytes(maps[i].bytes, maps[i].size);
@@ -408,11 +418,19 @@ extern "C" types::MetaMapBlock ir_linked_map_image(const char *manifest, const c
     return (types::MetaMapBlock){(const unsigned char *)text.data, text.size, 1};
 }
 
+extern "C" types::MetaMapBlock ir_linked_map_image(const char *manifest, const char *target,
+                                    const types::ObjectImage *objects, const types::MetaMapBlock *maps,
+                                    unsigned count, types::LinkedText placement, const void *image, types::size_t size)
+{
+    return linked_map_image(manifest, target, objects, maps, count, placement, image, size, 0);
+}
+
 extern "C" void ir_linked_map_write(const char *path, const char *manifest, const char *target,
                                    const types::ObjectImage *objects, const types::MetaMapBlock *maps,
-                                   unsigned count, types::LinkedText placement, const void *image, types::size_t size)
+                                   unsigned count, types::LinkedText placement, const void *image, types::size_t size,
+                                   int loop_map)
 {
-    types::MetaMapBlock block = ir_linked_map_image(manifest, target, objects, maps, count, placement, image, size);
+    types::MetaMapBlock block = linked_map_image(manifest, target, objects, maps, count, placement, image, size, loop_map);
     abi::host_write(path, block.bytes, block.size, 0);
     abi::host_resize((void *)block.bytes, 0);
 }

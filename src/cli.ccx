@@ -44,6 +44,7 @@ static const struct args::Option build_options[] = {
     {"--stats=", OPT_STATS, args::INLINE_VALUE},
     {"--coverage-map=", OPT_COVERAGE, args::INLINE_VALUE},
     {"--meta-map=", OPT_META_MAP, args::INLINE_VALUE},
+    {"--loop-map=", OPT_LOOP_MAP, args::INLINE_VALUE},
     {"--check-facts", OPT_CHECK_FACTS, args::FLAG},
     {"-O", OPT_LEVEL, args::INLINE_VALUE},
     {"-o", OPT_OUTPUT, args::NEXT_VALUE},
@@ -184,7 +185,7 @@ extern "C" const char *ccx_cli_read_test(int argc, char **argv, types::TestOptio
 
 extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildCommand *build)
 {
-    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--profile=FILE] [--coverage-map=FILE] [--meta-map=FILE] [--check-facts] [-O0|-O1] [-o OUTPUT]";
+    const char *usage = "ccx build MANIFEST [--target-file=FILE] [--emit=obj|host-c] [--cache-dir=DIR] [--stats=FILE] [--profile=FILE] [--coverage-map=FILE] [--meta-map=FILE|--loop-map=FILE] [--check-facts] [-O0|-O1] [-o OUTPUT]";
     const source::Location loc = {0};
     struct args::Parser parser;
     struct args::Argument arg;
@@ -208,9 +209,13 @@ extern "C" void ccx_cli_read_build(int argc, char **argv, struct cli::BuildComma
         case OPT_STATS: build->options.statistics = arg.value; break;
         case OPT_COVERAGE: build->options.coverage_map = arg.value; break;
         case OPT_META_MAP:
+        case OPT_LOOP_MAP:
             if (!*arg.value)
                 abi::fail(loc, "usage", usage);
+            if (build->options.meta_map)
+                abi::fail(loc, "choose one of --meta-map and --loop-map", arg.text);
             build->options.meta_map = arg.value;
+            build->options.loop_map = arg.id == OPT_LOOP_MAP;
             break;
         case OPT_CHECK_FACTS: build->options.check_facts = 1; break;
         case OPT_LEVEL: build->options.optimization = optimization_level(&arg); break;

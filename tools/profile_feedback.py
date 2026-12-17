@@ -165,13 +165,29 @@ def source_ranges(lines, digest, text_base, text_size):
 
 def loop_ranges(lines, digest, text_base, text_size):
     require(len(lines) >= 5, "truncated loop map")
-    require(field(lines[0], b"ccx-loop-map") == b"1", "unsupported loop map version")
+    version = field(lines[0], b"ccx-loop-map")
+    require(version in (b"1", b"2"), "unsupported loop map version")
     target = map_target(lines, digest, text_base)
+    grouped = version == b"2"
+    if grouped:
+        require(len(lines) >= 6, "truncated manifest loop map")
+        hex_field(field(lines[5], b"manifest"))
     loops = []
-    for line in lines[5:]:
+    object_base = None if grouped else 0
+    object_end = text_base if grouped else text_base + text_size
+    for line in lines[6 if grouped else 5:]:
         fields = line.split(b" ")
-        require(len(fields) == 8 and fields[0] == b"loop", "invalid loop map row")
-        positions = [number(value) for value in fields[1:5]]
+        if grouped and fields[0] == b"object":
+            require(len(fields) == 4, "invalid loop map object header")
+            object_base = number(fields[1])
+            require(object_base >= object_end, "loop map object text ranges overlap or are out of order")
+            object_end = object_base + number(fields[2])
+            require(object_end <= text_base + text_size, "loop map object text is outside the executable")
+            hex_field(fields[3])
+            continue
+        require(len(fields) == 8 and fields[0] == b"loop" and object_base is not None, "invalid loop map row")
+        positions = [object_base + number(value) for value in fields[1:5]]
+        require(not grouped or positions[3] <= object_end, "loop map range exceeds object text")
         entry, first, head, end = (position - text_base for position in positions)
         ordinal = number(fields[6], MAX_U32)
         require(0 <= entry <= first <= head < end <= text_size and all(p % 4 == 0 for p in positions) and ordinal,
