@@ -4,6 +4,8 @@
 
 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH -f x86-allocation=true` 只运行原生 x86-64 Linux 的分配评估，以 `--ref` 对应的提交为固定输入。该入口用同一份源码和宿主编译器对照无分配、R13/R14 分配及附带目标专用直接复制规则的三档。它执行 SysV 互链与各档的 `-O1` 三代自举，分别对相邻的两档配置做整数负载配对计时，并上传代码节大小、原始样本与筛选理由。 [评估脚本](../tools/benchmark_x86_allocation.sh)
 
+加上 `-f x86-allocation-platform=macos` 可在 Intel macOS 上执行三档评估。各档运行 SysV 探针并核对 `-O0` 产物，候选档分别和基准档双向互链。三档的 `-O1` 冷自举覆盖进程追踪、签名、依赖、两代正反例及种子对拍。常规 PR CI 继续运行完整的 Stage 3 回归。整数负载在同一 Intel 宿主上完成三组直接配对，无分配档分别与两个候选档对照，两个候选档再彼此对照。[macOS 自举脚本](../tools/bootstrap_macos.py)
+
 ## 测试目录
 
 Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输入按被检验的契约放置。

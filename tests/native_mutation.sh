@@ -394,7 +394,7 @@ expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or
     ' ccx\.target::parse_optimized_register_move logical not -> drop logical not by tests\.encoding::rejects_local_register_move_for_an_unrecognized_abi' \
     ' ccx\.target::aarch64_darwin_optimizations ret -> ret 1 by tests\.encoding::rejects_register_allocation_for_an_unrecognized_abi' \
     ' ccx\.target::x86_64_elf_sysv ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \
-    ' ccx\.target::x86_64_macho_darwin ret -> ret 0 by tests\.encoding::reads_x86_macos_preserved_registers' \
+    ' ccx\.target::x86_64_macho_darwin ret -> ret 0 by tests\.encoding::encodes_aarch64_and_x86_64' \
     ' ccx\.target::x86_64_macho_darwin ret -> ret 1 by tests\.encoding::reads_x86_preserved_only_registers' \
     ' ccx\.target::x86_64_coff_win64 ret -> ret 0 by tests\.encoding::reads_win64_preserved_registers' \
     ' ccx\.target::x86_64_coff_win64 ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \

@@ -339,7 +339,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         unsigned machine, instructions, rules;
     } targets[] = {
         {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c, 28, 49},
-        {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2, 2}
+        {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2, 3}
     };
     const unsigned char stub[] = {0x30, 0x1a, 0x09, 0xb0, 0x10, 0x0e, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6};
     const unsigned char chunk[] = {0x42, 0x0d, 0xc1, 0xac, 0x00, 0x84, 0xe2, 0x4e, 0x21, 0x84, 0xe3, 0x4e};
@@ -376,6 +376,11 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         abi::host_resize(table, 0);
         load(target, targets[i].path);
         if (i == 1) {
+            unsigned move = target->optimization.register_move;
+            if (target->registers.leaf || target->registers.preserved != ((1ULL << 13) | (1ULL << 14)) ||
+                target->rules.register_move || !move ||
+                &target->rules.entries[move - 1] != abi::target_rule(target, "register.move"))
+                return "x86-64 Darwin default register allocation and local move";
             const char *register_error = verify_x86_register_effects(target);
             if (register_error)
                 return register_error;
@@ -395,7 +400,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             (target->optimization.stack_adjust[types::STACK_SUBTRACT] != 0) != (i == 0) ||
             (target->optimization.stack_pair != 0) != (i == 0) ||
             (target->optimization.loop_pad != 0) != (i == 0) ||
-            zero_digest(target->optimization.digest) != (i != 0))
+            zero_digest(target->optimization.digest))
             return "ARM64 Mach-O optional code generation rules";
         if (target->import_count || target->syscall_count || target->elf_reloc_count)
             return "Mach-O target keeps its library symbols separate from machine rules";

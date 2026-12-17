@@ -170,14 +170,16 @@ else
         "$ccx" --target="$profile" --emit=obj -O1 tests/interop/macho/macho_abi.ccx -o "$tmp/abi-O1.o"
         "$ccx" --target="$profile" --emit=exe "$tmp/abi-O1.o" "$tmp/optimized.o" -o "$tmp/abi_both_optimized"
     else
-        cp "targets/$profile.target" "$tmp/call-allocated.target"
+        sed -e '/^abi\.call\.preserved /d' -e '/^opt\.register\.move /d' \
+            "targets/$profile.target" > "$tmp/call-base.target"
+        cp "$tmp/call-base.target" "$tmp/call-allocated.target"
         printf 'abi.call.preserved 13 14;\n' >> "$tmp/call-allocated.target"
         cp "$tmp/call-allocated.target" "$tmp/call-local.target"
         printf 'opt.register.move { rule register.move mov ($0, $1); }\n' >> "$tmp/call-local.target"
         sed "s/^target x86-64-linux-lp64\$/target $profile/" tests/ir/x86_sysv_call_registers.ir > "$tmp/call.ir"
         "$external_clang" -target "$arch"-apple-macos11.0 -c tests/interop/x86_sysv_call_probe.S -o "$tmp/call-probe.o"
         for opt in O0 O1; do
-            "$ccx" "-$opt" --target="$profile" --emit=obj "$tmp/call.ir" -o "$tmp/call-base-$opt.o"
+            "$ccx" "-$opt" --target-file="$tmp/call-base.target" --emit=obj "$tmp/call.ir" -o "$tmp/call-base-$opt.o"
             "$ccx" "-$opt" --target-file="$tmp/call-allocated.target" --emit=obj "$tmp/call.ir" -o "$tmp/call-$opt.o"
             "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/call-$opt.o" -o "$tmp/call-$opt"
             "$ccx" "-$opt" --target-file="$tmp/call-local.target" --emit=obj "$tmp/call.ir" -o "$tmp/local-$opt.o"
@@ -186,8 +188,13 @@ else
         cmp "$tmp/call-O0.o" "$tmp/local-O0.o"
         if cmp -s "$tmp/call-base-O1.o" "$tmp/call-O1.o"; then exit 1; fi
         if cmp -s "$tmp/call-O1.o" "$tmp/local-O1.o"; then exit 1; fi
+        "$ccx" -O1 --target="$profile" --emit=obj "$tmp/call.ir" -o "$tmp/call-stock-O1.o"
+        cmp "$tmp/local-O1.o" "$tmp/call-stock-O1.o"
         "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/local-O1.o" -o "$tmp/call-local"
-        for configuration in "$profile" call-allocated call-local; do
+        "$ccx" --target="$profile" --emit=exe "$tmp/call-probe.o" "$tmp/call-base-O1.o" -o "$tmp/call-from-old"
+        "$ccx" --target-file="$tmp/call-base.target" --emit=exe "$tmp/call-probe.o" "$tmp/call-stock-O1.o" \
+            -o "$tmp/call-to-old"
+        for configuration in call-base call-allocated call-local; do
             "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$configuration.target" \
                 -o "$tmp/$configuration-cold"
             "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$configuration.target" \
@@ -195,14 +202,18 @@ else
             grep -q '^reused 0$' "$tmp/stats"
             cmp "$tmp/$configuration-cold" "$tmp/$configuration-first"
         done
-        if cmp -s "$tmp/$profile-cold" "$tmp/call-allocated-cold"; then exit 1; fi
+        if cmp -s "$tmp/call-base-cold" "$tmp/call-allocated-cold"; then exit 1; fi
         if cmp -s "$tmp/call-allocated-cold" "$tmp/call-local-cold"; then exit 1; fi
-        for configuration in "$profile" call-allocated call-local; do
+        for configuration in call-base call-allocated call-local; do
             "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$configuration.target" \
                 --cache-dir="$tmp/allocation-cache" --stats="$tmp/stats" -o "$tmp/$configuration-warm"
             grep -q '^reused [1-9]' "$tmp/stats"
             cmp "$tmp/$configuration-cold" "$tmp/$configuration-warm"
         done
+        "$ccx" build tests/modules/build.ccx -O1 --target-file="$tmp/$profile.target" \
+            --cache-dir="$tmp/allocation-cache" --stats="$tmp/stats" -o "$tmp/call-stock-warm"
+        grep -q '^reused [1-9]' "$tmp/stats"
+        cmp "$tmp/call-local-cold" "$tmp/call-stock-warm"
         "$ccx" -O1 --target-file="$tmp/call-allocated.target" --emit=obj tests/interop/macho/macho_abi.ccx \
             -o "$tmp/abi-allocated.o"
         "$ccx" --target="$profile" --emit=exe "$tmp/abi-allocated.o" "$tmp/reference.o" -o "$tmp/abi-allocated-reference"
@@ -324,7 +335,7 @@ if find_macos_runner "$arch"; then
     else
         xcrun ld -arch "$arch" -platform_version macos 11.0 "$sdk_version" -syslibroot "$sdk" \
             -lSystem -o "$tmp/call-system" "$tmp/call-probe.o" "$tmp/call-O1.o"
-        for fixture in call-O0 call-O1 call-local call-system abi-allocated-reference abi-allocated-optimized; do
+        for fixture in call-O0 call-O1 call-local call-from-old call-to-old call-system abi-allocated-reference abi-allocated-optimized; do
             result=0
             /usr/bin/arch -x86_64 "$tmp/$fixture" || result=$?
             test "$result" -eq 42
