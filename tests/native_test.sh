@@ -948,22 +948,29 @@ SCRIPT
         fi
     done
 
-    # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash. The
-    # hang ends after the time limit derived from its baseline run and one confirming run with four
-    # times that limit, long before --timeout-ms.
+    # Hangs, crashes and exits of a mutant kill it with the reason; reach survives the crash.
     expect_run 0 "$work/suite.build" --mutate --timeout-ms=60000 --min-mutation-score=100 \
         --filter='tests.runner::mutant_*'
     expect_text "by tests.runner::mutant_hangs (timeout)"
     expect_text "by tests.runner::mutant_crashes (signal "
     expect_text "by tests.runner::mutant_exits (exit 1)"
     expect_text "Mutation score: 100% (3 killed, 0 survived, 0 uncovered, 0 errors)"
+
+    # Confirm the hang in isolation. The aggregate retry count can also include a slow run of
+    # one of the other mutants. The hang ends well before the requested 60-second ceiling.
+    expect_run 0 "$work/suite.build" --mutate --timeout-ms=60000 --min-mutation-score=100 \
+        --filter=tests.runner::mutant_hangs
+    expect_text "by tests.runner::mutant_hangs (timeout)"
+    expect_text "Mutation score: 100% (1 killed, 0 survived, 0 uncovered, 0 errors)"
     report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
     hang=$(sed -n 's/.* by tests\.runner::mutant_hangs (timeout) \[\([0-9]*\) ms\]$/\1/p' "$report/mutation.log")
     [ -n "$hang" ] && [ "$hang" -lt 10000 ] || fail "the hanging mutant took ${hang:-an unknown number of} ms"
     grep -q '^Mutant timeout: 10 times the baseline run, at least 200 ms, retried with 4 times that$' \
         "$report/mutation.log" || fail "mutation.log lacks the derived time limit"
-    grep -q '^Time: .*; 1 runs retried after the derived timeout, 0 of them finished$' "$report/mutation.log" ||
+    if ! grep -q '^Time: .*; 1 runs retried after the derived timeout, 0 of them finished$' "$report/mutation.log"; then
+        sed -n '/^Time: /p' "$report/mutation.log" >&2
         fail "the hanging mutant was not confirmed once"
+    fi
 
     # A mutant that is only slower than its derived limit finishes in the confirming run and survives.
     expect_run 0 "$work/suite.build" --mutate --timeout-multiplier=1 --filter=tests.runner::slow_mutant_survives
