@@ -365,9 +365,12 @@ extern "C" void ir_meta_map_write(const char *path, const char *target, const ty
                                   const void *image, types::size_t size)
 {
     Text text = {0};
-    map_header(&text, "ccx-meta-map 1", target, space, placement.base, image, size);
+    map_header(&text, map->loops ? "ccx-loop-map 1" : "ccx-meta-map 1", target, space, placement.base, image, size);
     types::size_t offset = placement.input_offsets ? placement.input_offsets[0] : 0;
-    abi::ir_meta_map_rows(pool, map, placement.base + offset, &text, append_attribute_text);
+    if (map->loops)
+        abi::ir_meta_map_loops(pool, map->loops, placement.base + offset, &text, append_attribute_text);
+    else
+        abi::ir_meta_map_rows(pool, map, placement.base + offset, &text, append_attribute_text);
     abi::host_write(path, text.data, text.size, 0);
     abi::host_resize(text.data, 0);
 }

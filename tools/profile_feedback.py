@@ -1,9 +1,9 @@
-"""Translate weighted executable PCs to CCX source keys."""
+"""Translate weighted executable PCs to CCX source keys or machine loop counts."""
 
 import argparse
 from bisect import bisect_right
 from binascii import unhexlify
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
@@ -114,10 +114,7 @@ def executable_text(image):
     return base, size
 
 
-def source_ranges(lines, digest, text_base, text_size):
-    require(len(lines) >= 6, "truncated address map")
-    version = field(lines[0], b"ccx-meta-map")
-    require(version in (b"1", b"2"), "unsupported address map version")
+def map_target(lines, digest, text_base):
     require(hex_field(field(lines[1], b"sha256"), 32) == digest,
             "address map SHA-256 does not match executable")
     target = field(lines[2], b"target")
@@ -125,6 +122,14 @@ def source_ranges(lines, digest, text_base, text_size):
     require(field(lines[3], b"address-space") == b"vma", "feedback requires a linked VMA address map")
     require(number(field(lines[4], b"text-base")) == text_base,
             "address map text base does not match executable")
+    return target
+
+
+def source_ranges(lines, digest, text_base, text_size):
+    require(len(lines) >= 6, "truncated address map")
+    version = field(lines[0], b"ccx-meta-map")
+    require(version in (b"1", b"2"), "unsupported address map version")
+    target = map_target(lines, digest, text_base)
     if version == b"1":
         hex_field(field(lines[5], b"module"))
     elif lines[5] != b"link":
@@ -158,6 +163,34 @@ def source_ranges(lines, digest, text_base, text_size):
     return target, ranges
 
 
+def loop_ranges(lines, digest, text_base, text_size):
+    require(len(lines) >= 5, "truncated loop map")
+    require(field(lines[0], b"ccx-loop-map") == b"1", "unsupported loop map version")
+    target = map_target(lines, digest, text_base)
+    loops = []
+    for line in lines[5:]:
+        fields = line.split(b" ")
+        require(len(fields) == 8 and fields[0] == b"loop", "invalid loop map row")
+        positions = [number(value) for value in fields[1:5]]
+        entry, first, head, end = (position - text_base for position in positions)
+        ordinal = number(fields[6], MAX_U32)
+        require(0 <= entry <= first <= head < end <= text_size and all(p % 4 == 0 for p in positions) and ordinal,
+                "invalid loop map range or coordinates")
+        key = (hex_field(fields[7]), hex_field(fields[5]), ordinal)
+        loops.append((entry, first, end, key))
+    loops.sort()
+    require(all(left[2] <= right[0] for left, right in zip(loops, loops[1:])), "overlapping loop map ranges")
+    key_counts = Counter(loop[3] for loop in loops)
+    ranges = []
+    for entry, first, end, key in loops:
+        if key_counts[key] != 1:
+            continue
+        if entry < first:
+            ranges.append((entry, first, key + (0,)))
+        ranges.append((first, end, key + (1,)))
+    return target, ranges
+
+
 def count_samples(lines, digest, text_size, ranges):
     require(len(lines) >= 3 and lines[0] == b"ccx-pc-samples 1", "invalid PC sample header")
     require(hex_field(field(lines[1], b"sha256"), 32) == digest,
@@ -181,14 +214,25 @@ def count_samples(lines, digest, text_size, ranges):
     return counts
 
 
-def write_feedback(output, target, digest, counts):
+def write_feedback(output, target, digest, counts, loops):
+    if loops:
+        pairs = defaultdict(lambda: [0, 0])
+        for (path, symbol, ordinal, role), weight in counts.items():
+            pairs[path, symbol, ordinal][role] = weight
+        rows = (f'loop x"{path.hex()}" x"{symbol.hex()}" {ordinal} {entry} {body}\n'
+                for (path, symbol, ordinal), (entry, body) in sorted(pairs.items()))
+        version = b"ccx-loop-profile 1"
+    else:
+        rows = (f'sample x"{path.hex()}" x"{symbol.hex()}" {ordinal} {count}\n'
+                for (path, symbol, ordinal), count in sorted(counts.items()))
+        version = b"ccx-profile 1"
     temporary = None
     try:
         with NamedTemporaryFile(dir=output.parent, delete=False) as stream:
             temporary = Path(stream.name)
-            stream.write(b"ccx-profile 1\ntarget " + target + b'\nsha256 x"' + digest.hex().encode() + b'"\n')
-            for (path, symbol, ordinal), count in sorted(counts.items()):
-                stream.write(f'sample x"{path.hex()}" x"{symbol.hex()}" {ordinal} {count}\n'.encode())
+            stream.write(version + b"\ntarget " + target + b'\nsha256 x"' + digest.hex().encode() + b'"\n')
+            for row in rows:
+                stream.write(row.encode())
                 require(stream.tell() <= PROFILE_LIMIT, "profile feedback exceeds size limit")
         temporary.replace(output)
     finally:
@@ -211,9 +255,15 @@ def main():
         with args.image.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as image:
             text_base, text_size = executable_text(image)
             digest = sha256(image).digest()
-        target, ranges = source_ranges(read_lines(args.map), digest, text_base, text_size)
+            lines = read_lines(args.map)
+            loops = bool(lines and lines[0].startswith(b"ccx-loop-map "))
+            if loops:
+                require(image[:4] == b"\x7fELF" and struct.unpack_from("<H", image, 18)[0] == 183,
+                        "loop feedback requires an AArch64 ELF executable")
+        parse_ranges = loop_ranges if loops else source_ranges
+        target, ranges = parse_ranges(lines, digest, text_base, text_size)
         counts = count_samples(read_lines(args.samples), digest, text_size, ranges)
-        write_feedback(args.output, target, digest, counts)
+        write_feedback(args.output, target, digest, counts, loops)
     except (OSError, ValueError, struct.error) as error:
         parser.error(str(error))
 
