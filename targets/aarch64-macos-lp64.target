@@ -137,3 +137,27 @@ opt.loop.align {
   insn loop.nop 0xd503201f () { }
   rule loop.pad loop.nop ();
 }
+
+# Scalar register offsets, scaled by the access width.
+opt.memory.index {
+  insn ldrsb.index 0x38a06800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn ldrb.index 0x38606800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn ldrsh.index 0x78a07800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn ldrh.index 0x78607800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn ldrsw.index 0xb8a07800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn ldr.index 0xf8607800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn strb.index 0x38206800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn strh.index 0x78207800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn str.w.index 0xb8207800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  insn str.index 0xf8207800 (u 5 0, u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; 16 5 2 0; }
+  rule mem.index.load.i8s ldrsb.index ($0, $1, $2);
+  rule mem.index.load.i8u ldrb.index ($0, $1, $2);
+  rule mem.index.load.i16s ldrsh.index ($0, $1, $2);
+  rule mem.index.load.i16u ldrh.index ($0, $1, $2);
+  rule mem.index.load.i32 ldrsw.index ($0, $1, $2);
+  rule mem.index.load.i64 ldr.index ($0, $1, $2);
+  rule mem.index.store.i8 strb.index ($0, $1, $2);
+  rule mem.index.store.i16 strh.index ($0, $1, $2);
+  rule mem.index.store.i32 str.w.index ($0, $1, $2);
+  rule mem.index.store.i64 str.index ($0, $1, $2);
+}

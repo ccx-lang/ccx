@@ -159,6 +159,17 @@ typedef struct {
 } BinaryFusion;
 
 typedef struct {
+    types::uint16_t rule;
+    types::uint8_t distance, index_operand; /* Distance to the access from the start of the selection. */
+} IndexedMemory;
+
+typedef struct {
+    CompareBranch *branches;
+    BinaryFusion *fusions;
+    IndexedMemory *indexed;
+} RegisterSelections;
+
+typedef struct {
     const source::Location *loc;
     /* A nonzero gap identifies a direct branch with a block target.
        Local destinations and insertion points are original byte offsets. */
@@ -570,6 +581,71 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
     }
 }
 
+static unsigned memory_width(const types::Operation *op)
+{
+    if (!abi::strncmp(op->name, "i16", 3))
+        return 2;
+    if (op->name[0])
+        return 1;
+    return op->type == types::I32 ? 4 : 8;
+}
+
+static unsigned memory_kind(const types::Operation *op, unsigned width)
+{
+    if (op->kind == types::STORE)
+        return width == 2 ? types::MEM_STORE_I16 : width == 1 ? types::MEM_STORE_I8
+             : width == 4 ? types::MEM_STORE_I32 : types::MEM_STORE_I64;
+    if (width == 2)
+        return op->name[3] == 's' ? types::MEM_LOAD_I16S : types::MEM_LOAD_I16U;
+    if (width == 1)
+        return op->name[2] == 's' ? types::MEM_LOAD_I8S : types::MEM_LOAD_I8U;
+    return width == 4 ? types::MEM_LOAD_I32 : types::MEM_LOAD_I64;
+}
+
+/* The register allocator only runs in functions without lowered fact checks.
+   Use the verified operation order and keep the access at the same point. */
+static void plan_indexed_memory(const types::Function *f, const types::Target *target,
+                                LiveInterval *intervals, IndexedMemory *indexed)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned i = block->first + 1; i < block->end; ++i) {
+            const types::Operation *op = &f->op[i], *address = op - 1;
+            if ((op->kind != types::LOAD && op->kind != types::STORE) || op->volatile_access ||
+                address->kind != types::PTRADD || intervals[address->result].uses != 1 ||
+                !is_definition(&op->args[0], address->result) || !address->args[1].name[0])
+                continue;
+            unsigned width = memory_width(op);
+            if (op->alignment && op->alignment < width && !target->unaligned_memory)
+                continue;
+            unsigned distance = 1, index_operand = 1;
+            const types::Value *index = &address->args[1];
+            if (width != 1) {
+                if (i - 1 == block->first)
+                    continue;
+                const types::Operation *scale = address - 1;
+                if (scale->kind != types::BINARY || abi::strcmp(scale->name, "mul.wrap.i64") ||
+                    intervals[scale->result].uses != 1 || !is_definition(index, scale->result))
+                    continue;
+                index_operand = (unsigned)constant_value(&scale->args[0], width);
+                if (!constant_value(&scale->args[1 - index_operand], width))
+                    continue;
+                index = &scale->args[index_operand];
+                if (!index->name[0])
+                    continue;
+                intervals[scale->result].elided = 1;
+                distance = 2;
+            }
+            intervals[address->result].elided = 1;
+            if (address->args[0].name[0])
+                extend_interval(&intervals[address->args[0].data.definition - 1], 4 * i + 1);
+            extend_interval(&intervals[index->data.definition - 1], 4 * i + 1);
+            indexed[i - distance] = (IndexedMemory){target->optimization.memory_index[memory_kind(op, width)],
+                                                    (types::uint8_t)distance, (types::uint8_t)index_operand};
+        }
+    }
+}
+
 /* A contiguous interval can include blocks where a parameter's old value is
    dead. Check the defining block's remaining instructions and the live-in sets to
    distinguish that from a value needed along a different successor. */
@@ -778,8 +854,8 @@ impl MachineRegisterScan {
     }
 }
 
-static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
-                                   BinaryFusion *fusions, types::uint64_t leaf, types::uint64_t preserved)
+static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, BinaryFusion *fusions,
+                                   IndexedMemory *indexed, types::uint64_t leaf, types::uint64_t preserved)
 {
     const types::Function *f = emitter->function;
     const types::Target *t = emitter->target;
@@ -796,6 +872,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
         plan_compare_branches(f, intervals, branches);
     if (fusions)
         plan_binary_fusions(f, t, intervals, fusions);
+    if (indexed)
+        plan_indexed_memory(f, t, intervals, indexed);
     for (unsigned id = f->definitions; id; --id) {
         LiveInterval *interval = &intervals[id - 1];
         if (interval->elided || stack_object(f, id - 1))
@@ -835,6 +913,30 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches,
     abi::host_resize(blocks, 0);
     abi::host_resize(intervals, 0);
     return slots;
+}
+
+static unsigned select_register_locations(Emitter *emitter, RegisterSelections *selections)
+{
+    const types::Function *f = emitter->function;
+    const types::Target *t = emitter->target;
+    types::uint64_t leaf = t->registers.leaf & ~t->rules.implicit_registers;
+    types::uint64_t preserved = t->registers.preserved & ~t->rules.implicit_registers;
+    if (f->check_count || emitter->optimization != types::OPT_BASIC || !can_allocate(f, t, leaf, preserved))
+        return f->definitions;
+    emitter->locations = abi::host_resize(nullptr, f->definitions * sizeof *emitter->locations);
+    if (t->optimization.compare_flags) {
+        selections->branches = abi::host_resize(nullptr, f->blocks * sizeof *selections->branches);
+        abi::memset(selections->branches, 0, f->blocks * sizeof *selections->branches);
+    }
+    if (t->optimization.multiply_add_i32 || t->optimization.shifted_logical[0]) {
+        selections->fusions = abi::host_resize(nullptr, f->operations * sizeof *selections->fusions);
+        abi::memset(selections->fusions, 0, f->operations * sizeof *selections->fusions);
+    }
+    if (t->optimization.memory_index[0]) {
+        selections->indexed = abi::host_resize(nullptr, f->operations * sizeof *selections->indexed);
+        abi::memset(selections->indexed, 0, f->operations * sizeof *selections->indexed);
+    }
+    return allocate_registers(emitter, selections->branches, selections->fusions, selections->indexed, leaf, preserved);
 }
 
 extern "C" void put_le(unsigned char *dst, types::uint64_t value, unsigned width)
@@ -2155,13 +2257,19 @@ impl Emitter {
     }
 }
 
-static unsigned memory_width(const types::Operation *op)
+static void emit_indexed_memory(Emitter *emitter, const types::Operation *op, const IndexedMemory *selection)
 {
-    if (!abi::strncmp(op->name, "i16", 3))
-        return 2;
-    if (op->name[0])
-        return 1;
-    return op->type == types::I32 ? 4 : 8;
+    const types::Target *t = emitter->target;
+    const types::Operation *first = op - selection->distance;
+    const types::Operation *address = op - 1;
+    unsigned base = emitter->value_register(&address->args[0], t->scratch[0], OPERAND_ASSIGNED);
+    unsigned index = emitter->value_register(&first->args[selection->index_operand], t->scratch[1], OPERAND_ASSIGNED);
+    int store = op->kind == types::STORE;
+    unsigned value = store ? emitter->value_register(&op->args[1], t->scratch[2], OPERAND_ASSIGNED)
+                           : emitter->assigned_register(op->result, t->scratch[0]);
+    emitter->emit_rule(&t->rules.entries[selection->rule - 1], op->loc, value, base, index, 0);
+    if (!store)
+        emitter->write_location(op->loc, op->result, value);
 }
 
 impl Emitter {
@@ -2200,6 +2308,10 @@ impl Emitter {
 
     void memory(const types::Operation *op)
     {
+        static const char *const names[types::MEMORY_RULES] = {
+            "mem.load.i8s", "mem.load.i8u", "mem.load.i16s", "mem.load.i16u", "mem.load.i32",
+            "mem.load.i64", "mem.store.i8", "mem.store.i16", "mem.store.i32", "mem.store.i64"
+        };
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
         unsigned width = memory_width(op);
         if (op->alignment && op->alignment < width && !self->target->unaligned_memory) {
@@ -2209,18 +2321,7 @@ impl Emitter {
         }
 
         int store = op->kind == types::STORE;
-        const char *name;
-        if (store)
-            name = width == 2 ? "mem.store.i16" : width == 1 ? "mem.store.i8"
-                 : width == 4 ? "mem.store.i32" : "mem.store.i64";
-        else if (width == 2)
-            name = op->name[3] == 's' ? "mem.load.i16s" : "mem.load.i16u";
-        else if (width == 1)
-            name = op->name[2] == 's' ? "mem.load.i8s" : "mem.load.i8u";
-        else
-            name = width == 4 ? "mem.load.i32" : "mem.load.i64";
-
-        const types::Rule *rule = required(self->target, name, op->loc);
+        const types::Rule *rule = required(self->target, names[memory_kind(op, width)], op->loc);
         int direct = machine_direct_operands(self, rule, 2);
         unsigned address = self->value_register(&op->args[0], a, direct);
         unsigned value = store ? self->value_register(&op->args[1], b, direct)
@@ -3340,10 +3441,9 @@ impl Emitter {
         const types::Rule *pair = pair_index ? &t->rules.entries[pair_index - 1] : nullptr;
         types::Function *f = self->function;
         types::size_t offsets[types::MAX_BLOCKS];
-        unsigned i, b, a, first_fix = self->code->fix_count, slots = f->definitions;
+        unsigned i, b, a, first_fix = self->code->fix_count;
         unsigned jump_count = 0, next_check = 0;
-        CompareBranch *branches = nullptr;
-        BinaryFusion *fusions = nullptr;
+        RegisterSelections selections = {0};
         CallLayout indirect;
         f->offset = self->code->size;
         machine_source(self->machine, m->attributes, f->anchor);
@@ -3353,20 +3453,10 @@ impl Emitter {
                 self->vector_sum(sum, m->attributes);
         }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
-        types::uint64_t leaf = t->registers.leaf & ~t->rules.implicit_registers;
-        types::uint64_t preserved = t->registers.preserved & ~t->rules.implicit_registers;
-        if (!f->check_count && m->optimization == types::OPT_BASIC && can_allocate(f, t, leaf, preserved)) {
-            self->locations = abi::host_resize(nullptr, f->definitions * sizeof *self->locations);
-            if (t->optimization.compare_flags) {
-                branches = abi::host_resize(nullptr, f->blocks * sizeof *branches);
-                abi::memset(branches, 0, f->blocks * sizeof *branches);
-            }
-            if (t->optimization.multiply_add_i32 || t->optimization.shifted_logical[0]) {
-                fusions = abi::host_resize(nullptr, f->operations * sizeof *fusions);
-                abi::memset(fusions, 0, f->operations * sizeof *fusions);
-            }
-            slots = allocate_registers(self, branches, fusions, leaf, preserved);
-        }
+        unsigned slots = select_register_locations(self, &selections);
+        CompareBranch *branches = selections.branches;
+        BinaryFusion *fusions = selections.fusions;
+        IndexedMemory *indexed = selections.indexed;
 
         for (i = 0; i < f->operations; ++i) {
             const types::Operation *op = &f->op[i];
@@ -3480,6 +3570,14 @@ impl Emitter {
                     emit_check(self, &f->checks[next_check++]);
                 }
                 const types::Operation *op = &f->op[i];
+                if (indexed && indexed[i].rule) {
+                    const IndexedMemory *selection = &indexed[i];
+                    i += selection->distance;
+                    op = &f->op[i];
+                    machine_source(self->machine, m->attributes, op->anchor);
+                    emit_indexed_memory(self, op, selection);
+                    continue;
+                }
                 machine_source(self->machine, m->attributes, op->anchor);
                 if (branch && branch->false_condition && i == branch->first) {
                     self->compare_flags(op);
@@ -3576,6 +3674,7 @@ impl Emitter {
         abi::host_resize(self->objects, 0);
         abi::host_resize(branches, 0);
         abi::host_resize(fusions, 0);
+        abi::host_resize(indexed, 0);
         unsigned alignment_head = machine_aligned_head(self, m, preheader, layout_spans, deferred_alignment ? loop_blocks : nullptr);
         abi::host_resize(loop_blocks, 0);
         return alignment_head;

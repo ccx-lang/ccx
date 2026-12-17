@@ -1,0 +1,110 @@
+module tests.indexed_memory;
+
+export extern "C" int get_i8s(const signed char *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" int get_i8u(const unsigned char *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" int get_i16s(const short *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" int get_i16u(const unsigned short *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" int get_i32(const int *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" long get_i64(const long *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" void put_i8(unsigned char *base, long index)
+{
+    base[index] = 251;
+}
+
+export extern "C" void put_i16(unsigned short *base, long index)
+{
+    base[index] = 51279;
+}
+
+export extern "C" void put_i32(int *base, long index, int value)
+{
+    base[index] = value;
+}
+
+export extern "C" void put_i64(long *base, long index, long value)
+{
+    base[index] = value;
+}
+
+export extern "C" int shared_address(int *base, long index, int value)
+{
+    int *address = base + index;
+    int previous = *address;
+    *address = value;
+    return previous;
+}
+
+export extern "C" int volatile_word(const volatile int *base, long index)
+{
+    return base[index];
+}
+
+export extern "C" int byte_offset_word(const int *base, long halfwords)
+{
+    const unsigned char *bytes = (const unsigned char *)base;
+    return *(const int *)(bytes + halfwords * 2);
+}
+
+export extern "C" void separated_store(unsigned char *base, long index, unsigned char value)
+{
+    base[index] = value;
+}
+
+export extern "C" long next_index(long *count)
+{
+    *count = *count + 1;
+    return *count;
+}
+
+export extern "C" long read_after_call(const long *base, long *count)
+{
+    return base[next_index(count)];
+}
+
+int main(void)
+{
+    signed char signed_byte[] = {1, -123, 7};
+    short signed_half[] = {2, -25021, 5};
+    unsigned char byte[] = {3, 4, 5};
+    unsigned short half[] = {4, 5, 6};
+    int word[] = {5, 6, 7};
+    long wide[] = {6, 7, 8};
+    long calls = 0;
+    put_i8(byte + 2, -1);
+    put_i16(half + 2, -1);
+    put_i32(word + 2, -1, -70001);
+    put_i64(wide + 2, -1, 0x100000007L);
+    if (get_i8s(signed_byte + 2, -1) != -123 || get_i8u(byte, 1) != 251 ||
+        get_i16s(signed_half, 1) != -25021 || get_i16u(half + 2, -1) != 51279 ||
+        get_i32(word + 2, -1) != -70001 || get_i64(wide, 1) != 0x100000007L ||
+        shared_address(word, 1, -501) != -70001 || volatile_word(word + 2, -1) != -501 ||
+        byte_offset_word(word + 2, -2) != -501 || read_after_call(wide, &calls) != 0x100000007L || calls != 1)
+        return 1;
+    separated_store(byte, 1, 239);
+    return byte[0] == 3 && byte[2] == 5 && half[0] == 4 && half[2] == 6 &&
+           word[0] == 5 && word[2] == 7 && wide[0] == 6 && wide[2] == 8 && byte[1] == 239 ? 42 : 2;
+}
