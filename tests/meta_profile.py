@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from meta_map import elf_symbol, text_section
+from meta_map import elf_symbol, read_map, text_section
 
 
 MAC = "aarch64-macos-lp64"
@@ -347,6 +347,81 @@ def check_loop_ranges(compiler, root):
         assert subprocess.run([exe]).returncode == subprocess.run([ordinary]).returncode == 42
 
 
+def check_multiblock_loop(compiler, root):
+    source, exe, ordinary, meta, sidecar = (
+        root / name for name in ("multiblock.ir", "multiblock", "plain-loop", "multiblock.map", "multiblock.loops")
+    )
+    fixture = Path("tests/ir/multiblock_loop.ir").read_text()
+    observer = """global @observed bss 8, 8;
+func @observe(%value: i64) -> void {
+entry:
+  %symbol = addr @observed
+  store volatile i64 %symbol, %value, align 8
+  ret
+}
+"""
+    large = fixture.replace("func @walk", """global @padding bss 4096, 8;
+func @consume(%value: byval(4096, 8)) -> void {
+entry:
+  ret
+}
+func @walk""").replace("%b: i64) -> i64", "%b: i64, %callback: ptr, %data: ptr) -> i64").replace(
+        "  %trace = alloc", "  %callback = addr @consume\n  %data = addr @padding\n  %trace = alloc").replace(
+        ", 2, 7)", ", 2, 7, %callback, %data)")
+    copy = "  icall void %callback(byval(4096, 8) %data)\n"
+    # The ordinary condition reaches forward across the small body. After
+    # rotation its backward displacement also spans the head.
+    cases = (
+        ("rotate", fixture, True),
+        ("early exit", fixture.replace("store volatile i64 %trace, %two, align 8\n  br latch(%left, %second, %first)",
+                                       "store volatile i64 %trace, %two, align 8\n  br exit").replace(
+                                           "%bad_four = cmp ne i64 %four, 2", "%bad_four = cmp ne i64 %four, 7"), None),
+        ("body side entry", fixture.replace("ret 99", "br latch(%n, %a, %b)").replace(
+            "%bad_skip = cmp ne i64 %skip, 99", "%bad_skip = cmp ne i64 %skip, 2"), None),
+        ("symbol relocation", fixture.replace("func @walk", observer + "func @walk").replace(
+            "  %prior = load", "  call void @observe(%left)\n  %prior = load"), False),
+        ("within range", large.replace("  %again = cmp", copy * 72 + "  %again = cmp"), True),
+        ("past range", large.replace("  %again = cmp", copy * 320 + "  %again = cmp"), False),
+    )
+    for name, contents, moved in cases:
+        source.write_text(contents)
+        command = [compiler, "--input=ir", "--emit=exe", source]
+        run(*command, "-O1", f"--meta-map={meta}", "-o", ordinary)
+        run(*command, "-O1", f"--loop-map={sidecar}", "-o", exe)
+        image = exe.read_bytes()
+        assert image == ordinary.read_bytes(), name
+        rows = loop_rows(sidecar, image)
+        key = b"walk", 1, "multiblock_loop.ir"
+        if moved is None:
+            assert not rows, name
+        else:
+            assert list(rows) == [key], name
+            entry, first, head, end = rows[key]
+            base, code = text_section(image, "vma")
+            origins = read_map(meta.read_text(), image, LINUX, "vma", "multiblock_loop.ir", module=source)
+            assert end == min(row[0] for row in origins if row[5] == 33), name
+            if moved:
+                assert entry <= first - 4 < first < head < end, name
+                jump = int.from_bytes(code[first - base - 4:first - base], "little")
+                assert jump & 0xfc000000 == 0x14000000 and first - 4 + 4 * (jump & 0x03ffffff) == head
+                backedge = int.from_bytes(code[end - base - 4:end - base], "little")
+                assert backedge & 0xff000010 == 0x54000000
+                displacement = ((backedge >> 5) & 0x7ffff) - 0x80000
+                assert end - 4 + 4 * displacement == first, name
+            else:
+                assert entry <= first == head < end, name
+
+        if sys.platform == "linux" and platform.machine() == "aarch64":
+            run(exe)
+            run(*command, "-O0", "-o", ordinary)
+            run(ordinary)
+        if sys.platform == "darwin" and platform.machine() == "arm64":
+            source.write_text(contents.replace(LINUX, MAC, 1))
+            for opt in ("-O0", "-O1"):
+                run(*command, opt, "-o", exe)
+                run(exe)
+
+
 def check_manifest_loops(compiler, root):
     source, padding, manifest, exe, sidecar, stats, cache, samples, output = (
         root / name for name in ("loop-source.ccx", "pad.ccx", "loops.build", "manifest.exe", "manifest.map", "stats",
@@ -536,6 +611,7 @@ def main(compiler):
         check_inputs(compiler, root, files)
         check_group_offsets(compiler, root, files[0])
         check_loop_ranges(compiler, root)
+        check_multiblock_loop(compiler, root)
         check_manifest_loops(compiler, root)
         check_manifest_alignment(compiler, root / "alignment")
 
