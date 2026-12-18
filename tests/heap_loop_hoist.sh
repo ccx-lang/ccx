@@ -124,7 +124,7 @@ case "$target" in
 esac
 
 "$ccx" --target="$target" --emit=ir --ir-meta=code -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
-for name in adjacent_headers after_loop_exit; do
+for name in adjacent_headers after_loop_exit three_loops while_then; do
     sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"
     test -s "$tmp/function.ir"
     if grep -q ' = heap.at ' "$tmp/function.ir"; then
