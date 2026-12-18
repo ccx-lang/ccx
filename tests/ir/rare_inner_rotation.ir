@@ -1,0 +1,73 @@
+ir 1
+target aarch64-macos-lp64
+
+global @counter bss 8, 8;
+
+func @record(%x: i64, %y: i64) -> void {
+entry:
+  %addr = addr @counter
+  %old = load volatile i64 %addr, align 8
+  %triple = mul.wrap.i64 %y, 3
+  %added = add.wrap.i64 %x, %triple
+  %next = add.wrap.i64 %old, %added
+  store volatile i64 %addr, %next, align 8
+  ret
+}
+
+func @subject(%callback: ptr, %n: i64) -> i64 {
+entry:
+  br outer(0, 1, 4, 7, 10)
+outer(%k: i64, %s0: i64, %s1: i64, %s2: i64, %s3: i64):
+  %more = cmp lt.u i64 %k, %n
+  cbr i32 %more, hot, done
+hot:
+  icall void %callback(i64 0, i64 0)
+  %p0 = add.wrap.i64 %s0, %k
+  %p1 = add.wrap.i64 %s1, %k
+  %p2 = add.wrap.i64 %s2, %k
+  %p3 = add.wrap.i64 %s3, %k
+  %masked = and.i64 %k, 15
+  %rare = cmp eq i64 %masked, 0
+  cbr i32 %rare, cold, join
+cold:
+  %q0 = xor.i64 %k, 5
+  %q1 = xor.i64 %k, 7
+  %q2 = xor.i64 %k, 9
+  icall void %callback(i64 %q0, i64 %q1)
+  icall void %callback(i64 %q1, i64 %q2)
+  br inner(0)
+inner(%j: i64):
+  %repeat = cmp lt.u i64 %j, 8
+  cbr i32 %repeat, body, join
+body:
+  %b0 = add.wrap.i64 %j, %q0
+  %b1 = add.wrap.i64 %j, %q1
+  %b2 = add.wrap.i64 %j, %q2
+  icall void %callback(i64 %b0, i64 %q1)
+  icall void %callback(i64 %b1, i64 %q2)
+  icall void %callback(i64 %b2, i64 %q0)
+  %next_j = add.wrap.i64 %j, 1
+  br inner(%next_j)
+join:
+  %next_k = add.wrap.i64 %k, 1
+  br outer(%next_k, %p0, %p1, %p2, %p3)
+done:
+  %result0 = xor.i64 %s0, 1
+  %result1 = add.wrap.i64 %result0, %s1
+  %result2 = add.wrap.i64 %result1, %s2
+  %result3 = add.wrap.i64 %result2, %s3
+  ret %result3
+}
+
+func @main() -> i32 {
+entry:
+  %callback = addr @record
+  %hot_result = call i64 @subject(%callback, 25)
+  %addr = addr @counter
+  %cold_result = load volatile i64 %addr, align 8
+  %sum = add.wrap.i64 %hot_result, %cold_result
+  %ok = cmp eq i64 %sum, 4517
+  cbr i32 %ok, exit(42), exit(1)
+exit(%status: i32):
+  ret %status
+}

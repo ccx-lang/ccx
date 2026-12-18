@@ -121,13 +121,25 @@ case "$target" in
         fi
         python3 tests/rare_inner_spills.py "$ccx" "$target" "$tmp"
         if [ "$runnable" = 1 ]; then
+            expect_42 "$tmp/rare-target-limits"
             sed -e 's/tests\.heap_loop_hoist/tests.rare_inner_spills/g' \
                 -e 's|tests/language/heap_loop_hoist.ccx|tests/language/rare_inner_spills.ccx|' \
                 "$loop_manifest" > "$tmp/rare-inner.build"
             printf '%s\n' 'module runtime.heap_hosted runtime/heap_hosted.ccx' 'link runtime.heap_hosted' \
                 >> "$tmp/rare-inner.build"
+            sed "s|tests/language/rare_inner_spills.ccx|$tmp/rare-inner-short.ccx|" \
+                "$tmp/rare-inner.build" > "$tmp/rare-inner-short.build"
+            for opt in -O0 -O1; do
+                "$ccx" build "$tmp/rare-inner.build" "$opt" -o "$tmp/rare-inner"
+                expect_42 "$tmp/rare-inner"
+                "$ccx" build "$tmp/rare-inner-short.build" "$opt" -o "$tmp/rare-short$opt"
+            done
+            python3 tests/rare_inner_spills.py --execute-trap "$tmp/rare-short-O0" "$tmp/rare-short-O1" ${runner:+"$runner"}
             "$ccx" build "$tmp/rare-inner.build" -O1 --profile="$tmp/rare-inner.profile" -o "$tmp/rare-inner"
             expect_42 "$tmp/rare-inner"
+            sed "s/^target aarch64-macos-lp64$/target $target/" tests/ir/rare_inner_rotation.ir > "$tmp/rare-rotation.ir"
+            "$ccx" --input=ir -O1 --emit=exe "$tmp/rare-rotation.ir" -o "$tmp/rare-rotation"
+            expect_42 "$tmp/rare-rotation"
         fi
         ;;
 esac

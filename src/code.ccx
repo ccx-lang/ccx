@@ -9,8 +9,17 @@ typedef struct {
     unsigned slot;
 } ValueLocation;
 
+enum {
+    SPILL_PLAN, SPILL_TRIAL, SPILL_SKIP,
+    PHYSICAL_REGISTERS = 64,
+    SPILL_TRIAL_TEXT_LIMIT = 2 * types::MAX_NATIVE_CODE
+};
+
 typedef struct {
     unsigned result, scratch, link, record;
+    const types::Edge *split_enter, *split_leave;
+    unsigned split_values[PHYSICAL_REGISTERS], split_registers[PHYSICAL_REGISTERS];
+    unsigned split_count, split_mode;
 } FrameSlots;
 
 /* AArch64 offers x12–x17 for caller-saved allocation. */
@@ -103,8 +112,15 @@ typedef struct Emitter {
     unsigned parameters[types::MAX_ARGS];
 } Emitter;
 
+static int edge_has_copies(const Emitter *emitter, const types::Edge *edge)
+{
+    return edge->argc || edge == emitter->frame_slots.split_enter || edge == emitter->frame_slots.split_leave;
+}
+
+static const char slot_load_rule[] = "load";
+static const char slot_store_rule[] = "store";
+
 enum { LIVE_WORDS = (types::MAX_VALUES + 63) / 64 };
-enum { PHYSICAL_REGISTERS = 64 };
 enum {
     COPY_MATERIALIZE = 0,
     COPY_STACK_BASE = PHYSICAL_REGISTERS + 1,
@@ -1266,30 +1282,122 @@ impl MachineRegisterScan {
 
 static void reduce_nested_spills(const types::Function *f, const MachineRegisterScan *scan,
                                  types::uint64_t leaf, types::uint64_t preserved, const BlockFrequency *flow,
-                                 int use_frequency)
+                                 const types::uint64_t *cost)
 {
-    types::uint64_t *cost = abi::host_resize(nullptr, f->definitions * sizeof *cost);
-    if (weighted_spill_costs(f, scan->intervals, scan->locations, flow, use_frequency, cost)) {
-        MachineRegisterScan candidate = *scan;
-        types::size_t bytes = f->definitions * sizeof *candidate.locations;
-        candidate.locations = abi::host_resize(nullptr, bytes);
-        abi::memcpy(candidate.locations, scan->locations, bytes);
-        candidate.assign_weighted(leaf, preserved, cost);
+    MachineRegisterScan candidate = *scan;
+    types::size_t bytes = f->definitions * sizeof *candidate.locations;
+    candidate.locations = abi::host_resize(nullptr, bytes);
+    abi::memcpy(candidate.locations, scan->locations, bytes);
+    candidate.assign_weighted(leaf, preserved, cost);
 
-        types::uint64_t previous = 0, proposed = 0;
-        for (unsigned id = 0; id < f->definitions; ++id) {
-            if (!scan->locations[id].reg_index)
-                previous += cost[id];
-            if (!candidate.locations[id].reg_index)
-                proposed += cost[id];
-        }
-        if (proposed < previous)
-            abi::memcpy(scan->locations, candidate.locations, bytes);
-        abi::host_resize(candidate.locations, 0);
-        if (preserved && (leaf & ~preserved))
-            scan->fill_gaps(f, flow, preserved);
+    types::uint64_t previous = 0, proposed = 0;
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        if (!scan->locations[id].reg_index)
+            previous += cost[id];
+        if (!candidate.locations[id].reg_index)
+            proposed += cost[id];
     }
-    abi::host_resize(cost, 0);
+    if (proposed < previous)
+        abi::memcpy(scan->locations, candidate.locations, bytes);
+    abi::host_resize(candidate.locations, 0);
+    if (preserved && (leaf & ~preserved))
+        scan->fill_gaps(f, flow, preserved);
+}
+
+/* A cold excursion enters through its preheader and returns to the same
+   continuation that the other arm of the guard reaches directly. */
+static int split_loop_edges(const types::Function *f, const LiveBlock *blocks, unsigned first, unsigned end,
+                           unsigned *enter, unsigned *leave)
+{
+    unsigned absent = 2 * f->blocks;
+    *enter = *leave = absent;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int inside = first <= b && b < end;
+        for (unsigned e = 0; e < blocks[b].count; ++e) {
+            unsigned dest = blocks[b].successors[e];
+            if (inside == (first <= dest && dest < end))
+                continue;
+            if (!inside) {
+                if (dest != first || *enter != absent)
+                    return 0;
+                *enter = 2 * b + e;
+            } else {
+                const types::Block *block = &f->block[dest];
+                if (block->end == block->first + 1 && f->op[block->first].kind == types::UNREACHABLE)
+                    continue;
+                if (*leave != absent)
+                    return 0;
+                *leave = 2 * b + e;
+            }
+        }
+    }
+    return *enter != absent && *leave != absent && blocks[*enter / 2].count == 2 &&
+           blocks[*enter / 2].successors[1 - (*enter % 2)] == blocks[*leave / 2].successors[*leave % 2];
+}
+
+static void split_cold_spills(Emitter *emitter, const LiveBlock *blocks, const LiveInterval *intervals,
+                             const CompareBranch *branches, const BlockFrequency *flow, const types::uint64_t *cost)
+{
+    const types::Function *f = emitter->function;
+    unsigned words = (f->definitions + 63) / 64;
+    for (unsigned first = 1; first + 1 < f->blocks; ++first) {
+        unsigned head = first + 1, end = flow->loop_end[head];
+        if (!end || flow->depth[head] < 2 || blocks[first].count != 1 || blocks[first].successors[0] != head)
+            continue;
+        unsigned enter, leave;
+        if (!split_loop_edges(f, blocks, first, end, &enter, &leave))
+            continue;
+        /* Selected flag branches can skip the copies. A custom target may
+           give its general condition branch a much smaller displacement. */
+        if (!branches[enter / 2].false_condition ||
+            (blocks[leave / 2].count == 2 && !branches[leave / 2].false_condition))
+            continue;
+        unsigned share = edge_share(flow, enter), count = flow->executions[enter / 2];
+        if (!count || share >= FLOW_ONE / 2)
+            continue;
+        /* A normal departure executes at most once per entry. */
+        types::uint64_t transfers = 2 * (((types::uint64_t)count * share + FLOW_ONE - 1) / FLOW_ONE + 1);
+        unsigned join = blocks[leave / 2].successors[leave % 2];
+        types::uint64_t through[LIVE_WORDS];
+        for (unsigned w = 0; w < words; ++w) {
+            through[w] = blocks[first].in[w] & blocks[join].in[w];
+            for (unsigned b = first; b < end; ++b)
+                through[w] &= ~(blocks[b].def[w] | blocks[b].use[w]);
+        }
+        unsigned begin = 4 * f->block[first].first, limit = 4 * f->block[end - 1].end;
+        types::uint64_t remaining = emitter->preserved;
+        for (unsigned id = 0; remaining && id < f->definitions; ++id) {
+            if (emitter->locations[id].reg_index || cost[id] <= transfers ||
+                !(through[id / 64] & (1ULL << (id % 64))))
+                continue;
+            types::uint64_t available = remaining;
+            /* A register may overlap only while its whole competing interval
+               fits in the region where this value stays in its old spill slot. */
+            for (unsigned other = 0; available && other < f->definitions; ++other) {
+                unsigned index = emitter->locations[other].reg_index;
+                const LiveInterval *occupant = &intervals[other];
+                if (index && occupant->first <= intervals[id].last && occupant->last >= intervals[id].first &&
+                    (occupant->first < begin || occupant->last >= limit))
+                    available &= ~(1ULL << (index - 1));
+            }
+            if (!available)
+                continue;
+            unsigned reg = 0;
+            while (!(available & (1ULL << reg)))
+                ++reg;
+            unsigned at = emitter->frame_slots.split_count++;
+            emitter->frame_slots.split_values[at] = id;
+            emitter->frame_slots.split_registers[at] = reg;
+            remaining &= ~(1ULL << reg);
+        }
+        if (emitter->frame_slots.split_count) {
+            if (emitter->frame_slots.split_mode == SPILL_TRIAL) {
+                emitter->frame_slots.split_enter = &f->op[f->block[enter / 2].end - 1].payload.edges[enter % 2];
+                emitter->frame_slots.split_leave = &f->op[f->block[leave / 2].end - 1].payload.edges[leave % 2];
+            }
+            return;
+        }
+    }
 }
 
 static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, BinaryFusion *fusions,
@@ -1333,10 +1441,16 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, Bi
                 scan.reuse_preserved(unused_preserved, selected);
         }
     }
+    types::uint64_t *cost = nullptr;
+    int hot_spills = 0;
     if (has_spills) {
         block_frequency(flow, f, attributes, FLOW_SPILL_COSTS);
-        if (flow->nested)
-            reduce_nested_spills(f, &scan, initial, preserved, flow, leaf || flow->guided);
+        if (flow->nested) {
+            cost = abi::host_resize(nullptr, f->definitions * sizeof *cost);
+            hot_spills = weighted_spill_costs(f, intervals, locations, flow, leaf || flow->guided, cost);
+            if (hot_spills)
+                reduce_nested_spills(f, &scan, initial, preserved, flow, cost);
+        }
     }
     if (call_results)
         coalesce_call_results(f, blocks, intervals, locations, preserved);
@@ -1350,12 +1464,16 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, Bi
         } else if (!intervals[id].elided)
             locations[id].slot = slots++;
     }
+    if (hot_spills && leaf && emitter->preserved && branches && !flow->guided &&
+        emitter->frame_slots.split_mode != SPILL_SKIP)
+        split_cold_spills(emitter, blocks, intervals, branches, flow, cost);
     if (emitter->optimization == types::OPT_BASIC && t->optimization.move_wide[types::MOVE_WIDE_ZERO] &&
         t->optimization.loop_constants && free_registers)
         machine_select_loop_constants(emitter, blocks, free_registers, fusions);
     abi::host_resize(starts, 0);
     abi::host_resize(blocks, 0);
     abi::host_resize(intervals, 0);
+    abi::host_resize(cost, 0);
     return slots;
 }
 
@@ -1602,6 +1720,14 @@ static unsigned machine_fusion_rule(const types::Target *target, unsigned kind, 
     return multiply_add_rule(target, kind == MACHINE_MADD_I32);
 }
 
+/* A trial writes only machine selections. Encoding still requires that the
+   selected layout fit the original text buffer. */
+static int spill_trial_space(const Emitter *emitter, unsigned bytes)
+{
+    return emitter->machine && emitter->frame_slots.split_mode == SPILL_TRIAL &&
+        emitter->code->size <= SPILL_TRIAL_TEXT_LIMIT - bytes;
+}
+
 static void emit_machine_fusion(Emitter *emitter, source::Location loc, unsigned kind, unsigned logical,
                                  unsigned result, unsigned left, unsigned right, unsigned extra)
 {
@@ -1610,7 +1736,7 @@ static void emit_machine_fusion(Emitter *emitter, source::Location loc, unsigned
     const types::Rule *rule = &target->rules.entries[machine_fusion_rule(target, kind, logical) - 1];
     types::int64_t operands[types::MAX_OPERANDS] = {result, left, right, extra};
     unsigned size = abi::target_bytes(target, rule);
-    if (emitter->code->size > types::MAX_NATIVE_CODE - size)
+    if (emitter->code->size > types::MAX_NATIVE_CODE - size && !spill_trial_space(emitter, size))
         abi::fail(loc, "machine code exceeds size limit", nullptr);
     if (!abi::target_fits(target, rule, operands))
         abi::fail(loc, "operands outside target encoding range", rule->name);
@@ -1786,7 +1912,7 @@ impl Emitter {
     {
         types::int64_t operands[types::MAX_OPERANDS] = {a, b, c, d};
         unsigned size = abi::target_bytes(self->target, rule);
-        if (self->code->size > types::MAX_NATIVE_CODE - size)
+        if (self->code->size > types::MAX_NATIVE_CODE - size && !spill_trial_space(self, size))
             abi::fail(loc, "machine code exceeds size limit", nullptr);
         if (self->machine) {
             if (!abi::target_fits(self->target, rule, operands))
@@ -1879,7 +2005,7 @@ impl Emitter {
             const types::Rule *rule = &t->rules.entries[t->optimization.move_wide[move->operation] - 1];
             unsigned size = abi::target_bytes(t, rule);
             types::int64_t operands[types::MAX_OPERANDS] = {reg, move->chunk, move->lane, 0};
-            if (self->code->size > types::MAX_NATIVE_CODE - size)
+            if (self->code->size > types::MAX_NATIVE_CODE - size && !spill_trial_space(self, size))
                 abi::fail(loc, "machine code exceeds size limit", nullptr);
             if (!abi::target_fits(t, rule, operands))
                 abi::fail(loc, "operands outside target encoding range", rule->name);
@@ -1949,8 +2075,8 @@ impl Emitter {
 
     void stack_load(source::Location loc, unsigned reg, unsigned offset)
     {
-        if (self->encodes("load", loc, reg, offset, 0)) {
-            self->emit("load", loc, reg, offset);
+        if (self->encodes(slot_load_rule, loc, reg, offset, 0)) {
+            self->emit(slot_load_rule, loc, reg, offset);
         } else {
             self->stack_address(loc, reg, offset);
             self->emit("mem.load.i64", loc, reg, reg);
@@ -1959,7 +2085,7 @@ impl Emitter {
 
     void stack_store(source::Location loc, unsigned reg, unsigned offset, int byte)
     {
-        const char *rule = byte ? "stack.store.i8" : "store";
+        const char *rule = byte ? "stack.store.i8" : slot_store_rule;
         if (self->encodes(rule, loc, reg, offset, 0)) {
             self->emit(rule, loc, reg, offset);
         } else {
@@ -2548,7 +2674,7 @@ impl Emitter {
         }
         MachineCopyTemplate *copy = machine ? machine_copy_template(machine, &b, dest) : nullptr;
         if (copy && copy->bytes) {
-            if (self->code->size > types::MAX_NATIVE_CODE - copy->bytes)
+            if (self->code->size > types::MAX_NATIVE_CODE - copy->bytes && !spill_trial_space(self, copy->bytes))
                 abi::fail(loc, "machine code exceeds size limit", nullptr);
             MachineInstruction *entry = machine_add(machine, (unsigned)self->code->size, copy->anchors);
             entry->kind = MACHINE_COPY;
@@ -2952,7 +3078,7 @@ static unsigned emit_flag_branch(Emitter *emitter, source::Location loc)
 {
     /* The target parser requires every flag branch to occupy one 4-byte word. */
     unsigned width = 4;
-    if (emitter->code->size > types::MAX_NATIVE_CODE - width)
+    if (emitter->code->size > types::MAX_NATIVE_CODE - width && !spill_trial_space(emitter, width))
         abi::fail(loc, "machine code exceeds size limit", nullptr);
     MachineInstruction *entry = machine_add(emitter->machine, (unsigned)emitter->code->size, 1);
     entry->kind = MACHINE_FLAG_BRANCH;
@@ -3126,9 +3252,10 @@ static unsigned preferred_edge(const types::Module *m, const types::Function *f,
     return flow->preference[block];
 }
 
-static unsigned terminal_layout(const types::Module *m, const types::Function *f, const CompareBranch *branches,
+static unsigned terminal_layout(const types::Module *m, const Emitter *emitter, const CompareBranch *branches,
                                 BlockFrequency *flow, unsigned *layout_first)
 {
+    const types::Function *f = emitter->function;
     if (m->optimization != types::OPT_BASIC || f->blocks < 3 || *layout_first != f->blocks)
         return TERMINAL_KEEP;
     unsigned head = f->blocks - 3;
@@ -3149,7 +3276,8 @@ static unsigned terminal_layout(const types::Module *m, const types::Function *f
     }
     unsigned preferred = preferred_edge(m, f, flow, head);
     if (flags) {
-        if (yes->argc || no->argc || !preferred || entry->payload.edges[preferred - 1].block != distant)
+        if (edge_has_copies(emitter, yes) || edge_has_copies(emitter, no) ||
+            !preferred || entry->payload.edges[preferred - 1].block != distant)
             return TERMINAL_KEEP;
         if (head) {
             types::IRGraph graph;
@@ -3161,7 +3289,7 @@ static unsigned terminal_layout(const types::Module *m, const types::Function *f
         *layout_first = head;
         return TERMINAL_SWAP;
     }
-    if (!head && yes->block == distant && !no->argc && preferred != 2) {
+    if (!head && yes->block == distant && !edge_has_copies(emitter, no) && preferred != 2) {
         *layout_first = head;
         return TERMINAL_FOLD_TRUE;
     }
@@ -3170,9 +3298,10 @@ static unsigned terminal_layout(const types::Module *m, const types::Function *f
 
 /* The hot arm already falls through to the shared continuation. Moving the
    cold arm to the end only changes which edge of the head falls through. */
-static unsigned cold_diamond_arm(const types::Module *m, const types::Function *f, const CompareBranch *branches,
+static unsigned cold_diamond_arm(const types::Module *m, const Emitter *emitter, const CompareBranch *branches,
                                  BlockFrequency *flow)
 {
+    const types::Function *f = emitter->function;
     if (!branches)
         return f->blocks;
     types::IRGraph graph;
@@ -3183,7 +3312,7 @@ static unsigned cold_diamond_arm(const types::Module *m, const types::Function *
         const types::Operation *test = &f->op[f->block[head].end - 1];
         unsigned cold = head + 1, hot = head + 2;
         const types::Edge *yes = &test->payload.edges[0], *no = &test->payload.edges[1];
-        if (yes->argc || no->argc ||
+        if (edge_has_copies(emitter, yes) || edge_has_copies(emitter, no) ||
             !((yes->block == hot + 1 && no->block == cold + 1) || (yes->block == cold + 1 && no->block == hot + 1)))
             continue;
         const types::Operation *cold_end = &f->op[f->block[cold].end - 1];
@@ -3206,9 +3335,10 @@ static unsigned cold_diamond_arm(const types::Module *m, const types::Function *
 
 /* A guard followed by its latch, trap, and continuing arm can put the
    continuing arm first. Schedule it before emitting any relocations. */
-static unsigned cold_loop_exit(const types::Module *m, const types::Function *f, const CompareBranch *branches,
+static unsigned cold_loop_exit(const types::Module *m, const Emitter *emitter, const CompareBranch *branches,
                                BlockFrequency *flow)
 {
+    const types::Function *f = emitter->function;
     if (!branches)
         return f->blocks;
     for (unsigned head = 1; head + 3 < f->blocks; ++head) {
@@ -3217,7 +3347,7 @@ static unsigned cold_loop_exit(const types::Module *m, const types::Function *f,
         unsigned latch = head + 1, cold = head + 2, hot = head + 3;
         const types::Operation *test = &f->op[f->block[head].end - 1];
         const types::Edge *yes = &test->payload.edges[0], *no = &test->payload.edges[1];
-        if (yes->argc || no->argc ||
+        if (edge_has_copies(emitter, yes) || edge_has_copies(emitter, no) ||
             !((yes->block == hot + 1 && no->block == cold + 1) || (yes->block == cold + 1 && no->block == hot + 1)))
             continue;
         const types::Operation *back = &f->op[f->block[latch].end - 1];
@@ -3243,13 +3373,45 @@ static unsigned scheduled_block(unsigned slot, unsigned moved, unsigned guarded_
     return slot;
 }
 
-static int cold_loop_layout_supported(const types::Target *target)
+static int machine_layout_supported(const types::Target *target, unsigned span)
 {
     const types::Rule *jump = abi::target_rule(target, "jump");
-    const types::int64_t forward[types::MAX_OPERANDS] = {types::MAX_NATIVE_CODE};
-    const types::int64_t backward[types::MAX_OPERANDS] = {-types::MAX_NATIVE_CODE};
+    const types::int64_t forward[types::MAX_OPERANDS] = {span};
+    const types::int64_t backward[types::MAX_OPERANDS] = {-(types::int64_t)span};
     return jump && abi::target_fits(target, jump, forward) && abi::target_fits(target, jump, backward) &&
         branch_growth_preserves_relocations(target, target->text_align);
+}
+
+static int cold_loop_layout_supported(const types::Target *target)
+{
+    return machine_layout_supported(target, types::MAX_NATIVE_CODE);
+}
+
+static int split_transfers_fit(const types::Target *target)
+{
+    const types::Rule *zero = abi::target_rule(target, "branch.zero");
+    if (!zero || !abi::target_rule(target, slot_load_rule) || !abi::target_rule(target, slot_store_rule))
+        return 0;
+    /* A 64-bit literal may need fifteen rules. Add an address and a
+       transfer for each side of a copy. The copy planner emits at most
+       two actions per argument, plus the split transfers and the jump. */
+    unsigned rules = 2 * types::MAX_ARGS * (2 * 17) + PHYSICAL_REGISTERS + 2;
+    unsigned width = target->text_align;
+    for (unsigned i = 0; i < target->instructions.count; ++i)
+        if (target->instructions.entries[i].bytes > width)
+            width = target->instructions.entries[i].bytes;
+    unsigned skip = rules * types::MAX_RULE_STEPS * width;
+    types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], skip};
+    unsigned displacement = 1;
+    if (target->branch_flags) {
+        displacement = 0;
+        operands[0] = skip;
+        operands[1] = 0;
+    }
+    if (!abi::target_fits(target, zero, operands))
+        return 0;
+    operands[displacement] -= target->text_align;
+    return abi::target_fits(target, zero, operands);
 }
 
 static int only_machine_predecessor(const types::IRGraph *graph, unsigned block, unsigned source)
@@ -3261,10 +3423,10 @@ static int only_machine_predecessor(const types::IRGraph *graph, unsigned block,
 /* Keep a linear loop hot path together, followed by its return and private
    traps. Match successors in the verified CFG because the latch and guard
    arms can be separated in IR order. */
-static void guarded_loop_order(const types::Module *m, const types::Function *f, const types::Target *target,
-                               const CompareBranch *branches, BlockFrequency *flow, unsigned *guarded_first,
-                               types::uint16_t *order)
+static void guarded_loop_order(const types::Module *m, const Emitter *emitter, const CompareBranch *branches,
+                               BlockFrequency *flow, unsigned *guarded_first, types::uint16_t *order)
 {
+    const types::Function *f = emitter->function;
     if (!branches || f->check_count || f->blocks < 6)
         return;
     types::IRGraph graph;
@@ -3278,13 +3440,13 @@ static void guarded_loop_order(const types::Module *m, const types::Function *f,
         const types::Operation *test = &f->op[f->block[head].end - 1];
         const types::Edge *yes = &test->payload.edges[0], *no = &test->payload.edges[1];
         unsigned first = head + 2;
-        if (yes->argc || no->argc || (yes->block == first) == (no->block == first))
+        if (edge_has_copies(emitter, yes) || edge_has_copies(emitter, no) || (yes->block == first) == (no->block == first))
             continue;
         unsigned exit = (yes->block == first ? no->block : yes->block) - 1;
         if (exit <= head + 1 || f->op[f->block[exit].end - 1].kind != types::RET)
             continue;
         if (!have_graph) {
-            if (!cold_loop_layout_supported(target))
+            if (!cold_loop_layout_supported(emitter->target))
                 return;
             abi::ir_graph(&graph, f, 1);
             have_graph = 1;
@@ -3306,7 +3468,7 @@ static void guarded_loop_order(const types::Module *m, const types::Function *f,
                 unsigned next = term->payload.edges[0].block - 1;
                 if (next == head)
                     break;
-                if (term->payload.edges[0].argc)
+                if (edge_has_copies(emitter, &term->payload.edges[0]))
                     break;
                 jump_budget += next != block + 1;
                 block = next;
@@ -3315,7 +3477,8 @@ static void guarded_loop_order(const types::Module *m, const types::Function *f,
             if (!branches[block].false_condition)
                 break;
             unsigned preferred = preferred_edge(m, f, flow, block);
-            if (!preferred || term->payload.edges[0].argc || term->payload.edges[1].argc)
+            if (!preferred || edge_has_copies(emitter, &term->payload.edges[0]) ||
+                edge_has_copies(emitter, &term->payload.edges[1]))
                 break;
             unsigned cold = term->payload.edges[2 - preferred].block - 1;
             if (cold <= head || !only_machine_predecessor(&graph, cold, block) ||
@@ -3344,18 +3507,19 @@ static void guarded_loop_order(const types::Module *m, const types::Function *f,
     }
 }
 
-static unsigned cold_block_order(const types::Module *m, const types::Function *f, const types::Target *target,
+static unsigned cold_block_order(const types::Module *m, const Emitter *emitter,
                                  const CompareBranch *branches, BlockFrequency *flow, unsigned layout_first,
                                  unsigned *cold, unsigned *guarded_first, types::uint16_t *order)
 {
+    const types::Function *f = emitter->function;
     *guarded_first = f->blocks;
     if (layout_first == f->blocks) {
-        *cold = cold_diamond_arm(m, f, branches, flow);
+        *cold = cold_diamond_arm(m, emitter, branches, flow);
         if (*cold == f->blocks && !f->check_count) {
-            unsigned latch = cold_loop_exit(m, f, branches, flow);
-            if (latch != f->blocks && cold_loop_layout_supported(target))
+            unsigned latch = cold_loop_exit(m, emitter, branches, flow);
+            if (latch != f->blocks && cold_loop_layout_supported(emitter->target))
                 return latch;
-            guarded_loop_order(m, f, target, branches, flow, guarded_first, order);
+            guarded_loop_order(m, emitter, branches, flow, guarded_first, order);
         }
     }
     return f->blocks;
@@ -3635,7 +3799,7 @@ static void swap_flag_terminal_blocks(Emitter *emitter, const MachineBranch *bra
 static unsigned rotate_machine_loop(Emitter *emitter, const MachineBranch *branch, unsigned entry_gap,
                                     const unsigned *spans, unsigned first_fix)
 {
-    if (branch->expanded)
+    if (!branch->gap || branch->expanded)
         return 0;
     MachineFunction *machine = emitter->machine;
     unsigned old_head = machine_instruction(machine, spans[1])->offset;
@@ -3779,6 +3943,27 @@ static void cast_value(Emitter *emitter, const types::Operation *op)
     emitter->write_location(op->loc, op->result, reg);
 }
 
+static void select_split_locations(Emitter *emitter)
+{
+    const types::Function *f = emitter->function;
+    /* The call area is now known. Use only directly encodable transfers
+       in the original spill slots, including on custom targets. */
+    unsigned kept = 0;
+    for (unsigned i = 0; i < emitter->frame_slots.split_count; ++i) {
+        unsigned value = emitter->frame_slots.split_values[i], reg = emitter->frame_slots.split_registers[i];
+        unsigned slot = emitter->slot(value);
+        if (!emitter->encodes(slot_load_rule, f->loc, reg, slot, 0) ||
+            !emitter->encodes(slot_store_rule, f->loc, reg, slot, 0))
+            continue;
+        if (emitter->frame_slots.split_mode == SPILL_TRIAL)
+            emitter->locations[value].reg_index = reg + 1;
+        emitter->frame_slots.split_values[kept++] = value;
+    }
+    emitter->frame_slots.split_count = kept;
+    if (!kept)
+        emitter->frame_slots.split_enter = emitter->frame_slots.split_leave = nullptr;
+}
+
 impl Emitter {
     void compare_flags(const types::Operation *op)
     {
@@ -3856,6 +4041,11 @@ impl Emitter {
         unsigned id = edge->block - 1;
         const types::Block *block = &self->function->block[id];
         unsigned i, reg = self->target->scratch[0];
+        if (edge == self->frame_slots.split_enter)
+            for (i = 0; i < self->frame_slots.split_count; ++i) {
+                unsigned value = self->frame_slots.split_values[i];
+                self->stack_store(loc, self->locations[value].reg_index - 1, self->slot(value), 0);
+            }
         if (self->locations) {
             self->parallel_copy(edge, block, loc);
         } else {
@@ -3868,6 +4058,11 @@ impl Emitter {
                 self->stack_store(loc, reg, self->slot(block->param_base + i), 0);
             }
         }
+        if (edge == self->frame_slots.split_leave)
+            for (i = 0; i < self->frame_slots.split_count; ++i) {
+                unsigned value = self->frame_slots.split_values[i];
+                self->stack_load(loc, self->locations[value].reg_index - 1, self->slot(value));
+            }
         if (id != fallthrough)
             self->forward(loc, id, types::FIX_BLOCK);
     }
@@ -3897,8 +4092,9 @@ impl Emitter {
             }
             skip_rule = required(t, "branch.zero", op->loc);
         }
-        if (adjacent < 2 && (condition || adjacent == 0) && !op->payload.edges[1 - adjacent].argc) {
-            unsigned target = op->payload.edges[1 - adjacent].block - 1;
+        const types::Edge *direct = adjacent < 2 ? &op->payload.edges[1 - adjacent] : nullptr;
+        if (direct && (condition || adjacent == 0) && !edge_has_copies(self, direct)) {
+            unsigned target = direct->block - 1;
             unsigned start = (unsigned)self->code->size;
             if (condition)
                 emit_flag_branch(self, op->loc);
@@ -3984,7 +4180,8 @@ impl Emitter {
                 growth = branch_layout_growth(branches, count, jump_size);
             }
             for (unsigned i = 0; i < count; ++i)
-                if (branches[i].growth > types::MAX_NATIVE_CODE - self->code->size)
+                if (self->code->size > types::MAX_NATIVE_CODE - branches[i].growth &&
+                    !spill_trial_space(self, branches[i].growth))
                     abi::fail(*branches[i].loc, "machine code exceeds size limit", nullptr);
 
             unsigned next = 0, delta = 0;
@@ -4196,6 +4393,8 @@ impl Emitter {
                 self->vector_sum(sum, m->attributes);
         }
         self->objects = abi::host_resize(nullptr, f->definitions * sizeof *self->objects);
+        self->frame_slots.split_enter = self->frame_slots.split_leave = nullptr;
+        self->frame_slots.split_count = 0;
         unsigned slots = select_register_locations(self, &selections, &frequencies, m->attributes);
         CompareBranch *branches = selections.branches;
         BinaryFusion *fusions = selections.fusions;
@@ -4215,6 +4414,7 @@ impl Emitter {
             if (size > self->reserve)
                 self->reserve = size;
         }
+        select_split_locations(self);
         self->frame_slots.link = self->reserve + 8 * slots;
         self->frame = self->frame_slots.link + 8 * self->save_link;
         if (self->save_link && t->frame_register < 64) {
@@ -4287,11 +4487,11 @@ impl Emitter {
         unsigned layout_exit = f->blocks;
         unsigned preheader = branches ? machine_loop_preheader(f, branches, loop_blocks, &layout_exit) : f->blocks;
         unsigned layout_first = preheader;
-        unsigned terminal = terminal_layout(m, f, branches, &frequencies, &layout_first);
+        unsigned terminal = terminal_layout(m, self, branches, &frequencies, &layout_first);
         MachineColdBlock cold = {f->blocks, 0, 0, 0};
         unsigned guarded_first;
         types::uint16_t order[types::MAX_BLOCKS];
-        unsigned moved = cold_block_order(m, f, t, branches, &frequencies, layout_first,
+        unsigned moved = cold_block_order(m, self, branches, &frequencies, layout_first,
                                           &cold.block, &guarded_first, order);
         unsigned terminal_branch = 0, terminal_pending = 0, layout_spans[4] = {0}, entry_gap = 0;
         const MachineBranch *loop_branch = nullptr;
@@ -4878,6 +5078,8 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
     int hot_loop_alignment = linked_macho == 2 && m->optimization == types::OPT_BASIC &&
         target->text_align == 4 && !target->rip_address && target->optimization.loop_pad &&
         code_loop_alignment_preserves_relocations(target);
+    int try_spill_splits = m->optimization == types::OPT_BASIC && !abi::strcmp(target->arch, "aarch64") &&
+        target->text_align == 4 && machine_layout_supported(target, SPILL_TRIAL_TEXT_LIMIT) && split_transfers_fit(target);
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
@@ -4890,11 +5092,37 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
         e.function = m->functions[i];
         if (e.function->declared)
             continue;
+        types::size_t start = code->size;
+        unsigned first_fix = code->fix_count;
+        unsigned first_anchor = machine.next_anchor;
+        types::MetaBuffer *loops = map ? map->loops : nullptr;
+        unsigned loop_start = loops ? loops->count : 0;
         e.reserve = e.frame = e.save_link = 0;
+        e.frame_slots.split_mode = try_spill_splits ? SPILL_PLAN : SPILL_SKIP;
         machine_reset(&machine);
         types::HotLoop hot_loop = {0};
-        unsigned loop_head = e.generate(m, branches, &layouts, map ? map->loops : nullptr,
+        unsigned loop_head = e.generate(m, branches, &layouts, loops,
                                         deferred_heads != nullptr, hot_loop_alignment ? &hot_loop : nullptr);
+        /* The only extra fixups are local transfers. Measure the trial before
+           encoding so the optimization cannot grow the function's text. */
+        if (e.frame_slots.split_count && code->fix_count <= types::MAX_FIXUPS - 2 * e.function->blocks) {
+            types::size_t ordinary_end = code->size;
+            for (unsigned mode = SPILL_TRIAL; mode <= SPILL_SKIP; ++mode) {
+                code->size = start;
+                code->fix_count = first_fix;
+                if (loops)
+                    loops->count = loop_start;
+                e.reserve = e.frame = e.save_link = 0;
+                e.frame_slots.split_mode = mode;
+                machine_reset(&machine);
+                machine.next_anchor = first_anchor;
+                hot_loop = (types::HotLoop){0};
+                loop_head = e.generate(m, branches, &layouts, loops,
+                                       deferred_heads != nullptr, hot_loop_alignment ? &hot_loop : nullptr);
+                if (code->size <= ordinary_end)
+                    break;
+            }
+        }
         if (hot_loop.size) {
             if (!code->hot_loops)
                 code->hot_loops = abi::host_resize(nullptr, m->count * sizeof *code->hot_loops);

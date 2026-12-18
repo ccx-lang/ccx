@@ -11,6 +11,8 @@ import sys
 from meta_map import read_map, text_section
 from rare_inner_spills import branch_target
 
+NATIVE_TEXT_LIMIT = 8 * 1024 * 1024
+
 
 def mapped_code(compiler, target, root, fixture):
     source = Path("tests/language") / f"{fixture}.ccx"
@@ -129,11 +131,29 @@ def check_aligned_prefix(compiler, root):
     assert guard + 4 == hot and branch_target(word, guard, 19) == cold
 
 
+def native_text_filler(calls, stores):
+    call = "  icall void %callback(byval(4096, 8) %data)\n"
+    store = "  store volatile i64 %p, %value, align 8\n"
+    functions = ""
+    for i in range(6):
+        functions += (f"func @fill{i}(%callback: ptr, %data: ptr) -> void {{\nentry:\n"
+                      + call * (calls // 6 + (i < calls % 6)) + "  ret\n}\n")
+    return functions + "func @tail(%p: ptr, %value: i64) -> void {\nentry:\n" + store * stores + "  ret\n}\n"
+
+
+def capacity_shape(emit, first_batch):
+    base_size = emit(first_batch, 1)
+    next_size = emit(first_batch + 6, 1)
+    call_width = (next_size - base_size) // 6
+    calls = first_batch + (NATIVE_TEXT_LIMIT - base_size) // call_width
+    remaining = NATIVE_TEXT_LIMIT - base_size - (calls - first_batch) * call_width
+    assert remaining % 4 == 0
+    return calls, 1 + remaining // 4
+
+
 def check_single_capacity(compiler, target, root):
     source, image = (root / f"trap-capacity.{suffix}" for suffix in ("ir", "bin"))
     call = "  icall void %callback(byval(4096, 8) %data)\n"
-    store = "  store volatile i64 %p, %value, align 8\n"
-    limit = 8 * 1024 * 1024
     program = f"""ir 1
 target {target}
 
@@ -160,26 +180,36 @@ exit:
     def emit(calls, stores, ordinary):
         # Prefer the adjacent trap to calibrate the ordinary branch layout.
         ir = program.replace("trap, work", "trap, work !hint.prob(9:1)") if ordinary else program
-        for i in range(6):
-            ir += (f"func @fill{i}(%callback: ptr, %data: ptr) -> void {{\nentry:\n"
-                   + call * (calls // 6 + (i < calls % 6)) + "  ret\n}\n")
-        ir += "func @tail(%p: ptr, %value: i64) -> void {\nentry:\n" + store * stores + "  ret\n}\n"
-        source.write_text(ir)
+        source.write_text(ir + native_text_filler(calls, stores))
         subprocess.run([compiler, "--input=ir", "-O1", "--emit=bin", source, "-o", image], check=True)
         return image.stat().st_size
 
-    first_batch = 1500
-    base_size = emit(first_batch, 1, ordinary=True)
-    next_size = emit(first_batch + 6, 1, ordinary=True)
-    call_width = (next_size - base_size) // 6
-    calls = first_batch + (limit - base_size) // call_width
-    remaining = limit - base_size - (calls - first_batch) * call_width
-    assert remaining % 4 == 0
-    stores = 1 + remaining // 4
-    assert emit(calls, stores, ordinary=True) == limit
+    calls, stores = capacity_shape(lambda calls, stores: emit(calls, stores, ordinary=True), 1500)
+    assert emit(calls, stores, ordinary=True) == NATIVE_TEXT_LIMIT
     ordinary = image.read_bytes()
-    assert emit(calls, stores, ordinary=False) == limit
+    assert emit(calls, stores, ordinary=False) == NATIVE_TEXT_LIMIT
     assert image.read_bytes() == ordinary
+
+
+def check_split_capacity(compiler, root):
+    source, image = (root / f"split-capacity.{suffix}" for suffix in ("ir", "o"))
+    program = Path("tests/ir/rare_inner_rotation.ir").read_text()
+    header, delimiter, body = program.partition("\nfunc ")
+    record, subject_marker, rest = body.partition("\nfunc @subject(")
+    subject, main_marker, main = rest.partition("\nfunc @main(")
+    assert delimiter and subject_marker and main_marker
+
+    def emit(calls, stores):
+        filler = native_text_filler(calls, stores) if calls else ""
+        # Place the candidate last so the trial itself crosses the buffer bound.
+        source.write_text(header + "\n" + filler + delimiter + record + main_marker + main + subject_marker + subject)
+        subprocess.run([compiler, "--input=ir", "-O1", "--emit=obj", source, "-o", image], check=True)
+        return len(text_section(image.read_bytes(), "text")[1])
+
+    size = emit(0, 0)
+    assert size <= 524, f"split rotation fixture has {size} text bytes, expected at most 524"
+    calls, stores = capacity_shape(emit, 1820)
+    assert emit(calls, stores) == NATIVE_TEXT_LIMIT
 
 
 def check_execution(optimised, unoptimised, runner):
@@ -253,3 +283,4 @@ if __name__ == "__main__":
         check_single_capacity(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
         if sys.argv[2] == "aarch64-macos-lp64":
             check_aligned_prefix(sys.argv[1], Path(sys.argv[3]))
+            check_split_capacity(sys.argv[1], Path(sys.argv[3]))
