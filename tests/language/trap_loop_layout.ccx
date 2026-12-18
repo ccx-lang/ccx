@@ -1,0 +1,70 @@
+module tests.trap_loop_layout;
+
+typedef unsigned U32;
+typedef unsigned long long U64;
+
+extern "C" long write(int fd, const void *data, unsigned long size);
+static volatile U64 sink;
+
+static U64 logged(U64 reps, U64 limit)
+{
+    U64 n = 4096;
+    heap U32 a[n];
+    heap U32 b[n];
+    if (!a || !b)
+        return 0;
+    for (U64 i = 0; i < n; ++i) {
+        a[i] = (U32)((i * 31) & 1023);
+        b[i] = (U32)((i * 11 + 3) & 1023);
+    }
+    U64 s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+    for (U64 r = 0; r < reps; ++r)
+        for (U64 k = 0; k < n; ++k) {
+            U64 x = a[k] + r;
+            U64 y = b[k] ^ r;
+            if (x > limit) {
+                write(1, "bad\n", 4);
+                unreachable();
+            }
+            s0 += x * y;
+            s1 += x ^ s0;
+            s2 += y + s1;
+            s3 += s2 * x;
+            s4 += s3 ^ y;
+            s5 += s4 + s0;
+        }
+    return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5;
+}
+
+static U64 stored(U64 reps, U64 limit)
+{
+    U64 n = 4096;
+    heap U32 a[n];
+    if (!a)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        a[i] = (U32)((i * 31) & 1023);
+    U64 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (U64 r = 0; r < reps; ++r)
+        for (U64 k = 0; k < n; ++k) {
+            U64 x = a[k] + r;
+            if (x > limit) {
+                sink = x;
+                unreachable();
+            }
+            s0 += x * 3;
+            s1 += x ^ s0;
+            s2 += s1 * x;
+            s3 += s2 ^ s0;
+        }
+    return s0 ^ s1 ^ s2 ^ s3;
+}
+
+export int main(int argc, char **argv)
+{
+    U64 reps = argc > 1 ? 1 : 0;
+    U64 limit = argc > 2 ? 0 : 2048;
+    if (argc > 1 && argv[1][0] == 'l')
+        return (int)(logged(reps, limit) & 63);
+    return (int)(stored(reps, limit) & 63);
+}

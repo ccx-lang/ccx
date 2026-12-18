@@ -99,6 +99,17 @@ case "$target" in
                  checked && /__ccx_heap_at/ { print; has_call = 1 }
                  END { exit (found != 2 || has_call) }' "$tmp/heap.dis"
         fi
+        python3 tests/trap_loop_layout.py "$ccx" "$target" "$tmp"
+        if [ "$runnable" = 1 ]; then
+            sed -e 's/tests\.heap_loop_hoist/tests.trap_loop_layout/g' \
+                -e 's|tests/language/heap_loop_hoist.ccx|tests/language/trap_loop_layout.ccx|' \
+                "$loop_manifest" > "$tmp/trap-loop.build"
+            printf '%s\n' 'module runtime.heap_hosted runtime/heap_hosted.ccx' 'link runtime.heap_hosted' \
+                >> "$tmp/trap-loop.build"
+            "$ccx" build "$tmp/trap-loop.build" -O0 -o "$tmp/trap-loop-O0"
+            "$ccx" build "$tmp/trap-loop.build" -O1 -o "$tmp/trap-loop-O1"
+            python3 tests/trap_loop_layout.py --execute "$tmp/trap-loop-O1" "$tmp/trap-loop-O0" ${runner:+"$runner"}
+        fi
         python3 tests/rare_inner_spills.py "$ccx" "$target" "$tmp"
         if [ "$runnable" = 1 ]; then
             sed -e 's/tests\.heap_loop_hoist/tests.rare_inner_spills/g' \

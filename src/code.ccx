@@ -811,10 +811,13 @@ static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
 }
 
 enum { FLOW_ONE = 1024, FLOW_ENTRY = 256, FLOW_LIMIT = 1 << 22, FLOW_ROUNDS = 80 };
+enum { FLOW_PREFERENCES, FLOW_SPILL_COSTS, FLOW_HOT_LOOPS };
 
 typedef struct {
     unsigned share[types::MAX_BLOCKS], executions[types::MAX_BLOCKS];
+    types::uint16_t loop_end[types::MAX_BLOCKS];
     unsigned char depth[types::MAX_BLOCKS], preference[types::MAX_BLOCKS];
+    unsigned char trapped[types::MAX_BLOCKS];
     int ready, nested, guided;
 } BlockFrequency;
 
@@ -829,9 +832,18 @@ static void loop_edge_weights(BlockFrequency *flow, const types::IRGraph *graph,
                 continue;
             unsigned char member[types::MAX_BLOCKS] = {0};
             abi::ir_loop_members(graph, header, dominance, member);
-            unsigned size = 0;
-            for (unsigned b = 0; b < graph->blocks; ++b)
-                size += member[b] && dominance->first[b];
+            unsigned size = 0, first = header, end = header + 1;
+            for (unsigned b = 0; b < graph->blocks; ++b) {
+                if (!member[b] || !dominance->first[b])
+                    continue;
+                ++size;
+                if (b < first)
+                    first = b;
+                if (b >= end)
+                    end = b + 1;
+            }
+            if (first == header && size == end - first)
+                flow->loop_end[header] = (types::uint16_t)end;
             for (unsigned b = 0; b < graph->blocks; ++b) {
                 if (!member[b] || !dominance->first[b])
                     continue;
@@ -872,16 +884,39 @@ static const types::Operation *condition_compare(const types::Function *f, const
     return order >= 0 && f->op[order].kind == types::COMPARE ? &f->op[order] : nullptr;
 }
 
-static unsigned static_share(const types::Function *f, const types::Operation *term,
-                             unsigned yes, unsigned no, unsigned loop)
+/* Work back from explicit traps. An exit to a return or a cycle that can
+   continue indefinitely must not be treated as a guaranteed trap. */
+static void trap_paths(BlockFrequency *flow, const types::Function *f, const types::IRGraph *graph)
 {
-    const types::Block *yes_block = &f->block[yes], *no_block = &f->block[no];
-    int yes_trap = f->op[yes_block->first].kind == types::UNREACHABLE;
-    int no_trap = f->op[no_block->first].kind == types::UNREACHABLE;
+    types::uint16_t queue[types::MAX_BLOCKS];
+    unsigned char remaining[types::MAX_BLOCKS];
+    unsigned count = 0;
+    for (unsigned b = 0; b < graph->blocks; ++b) {
+        remaining[b] = (graph->target[2 * b] != 0) + (graph->target[2 * b + 1] != 0);
+        if (f->op[f->block[b].end - 1].kind == types::UNREACHABLE) {
+            flow->trapped[b] = 1;
+            queue[count++] = (types::uint16_t)b;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned e = graph->incoming[queue[i]]; e; e = graph->next[e - 1]) {
+            unsigned b = (e - 1) / 2;
+            if (!--remaining[b]) {
+                flow->trapped[b] = 1;
+                queue[count++] = (types::uint16_t)b;
+            }
+        }
+    }
+}
+
+static unsigned static_share(const types::Function *f, const types::Operation *term,
+                             const BlockFrequency *flow, unsigned block, unsigned yes, unsigned no)
+{
+    int yes_trap = flow->trapped[yes], no_trap = flow->trapped[no];
     if (yes_trap != no_trap)
         return yes_trap ? 1 : FLOW_ONE - 1;
-    if (loop)
-        return loop;
+    if (flow->share[block])
+        return flow->share[block];
     const types::Operation *compare = condition_compare(f, &term->args[0]);
     unsigned inverted = 0, share = FLOW_ONE / 2;
     while (compare) {
@@ -984,15 +1019,16 @@ static int unique_region_entry(const types::IRGraph *graph, const types::IRDomin
 }
 
 static void block_frequency(BlockFrequency *flow, const types::Function *f, const types::MetaPool *attributes,
-                            int for_allocation)
+                            int use)
 {
     if (flow->ready)
         return;
     types::IRGraph graph;
     abi::ir_graph(&graph, f, 1);
-    if (for_allocation && !graph.may_loop)
+    if (use != FLOW_PREFERENCES && !graph.may_loop)
         return;
     flow->ready = 1;
+    trap_paths(flow, f, &graph);
     types::IRDominance dominance;
     if (graph.may_loop) {
         abi::ir_analyze_dominance(&dominance, &graph);
@@ -1016,14 +1052,15 @@ static void block_frequency(BlockFrequency *flow, const types::Function *f, cons
         if (hint) {
             unsigned cold_edge = weights[0] > weights[1];
             unsigned cold = cold_edge ? no : yes;
-            if (flow->nested && unique_region_entry(&graph, &dominance, cold, 2 * b + cold_edge))
+            if ((flow->nested || use == FLOW_HOT_LOOPS) &&
+                unique_region_entry(&graph, &dominance, cold, 2 * b + cold_edge))
                 explicit_cold[cold] = 1;
         } else if (counts[yes] && counts[no] && yes != no &&
                    !graph.next[graph.incoming[yes] - 1] && !graph.next[graph.incoming[no] - 1]) {
             weights[0] = counts[yes];
             weights[1] = counts[no];
         } else {
-            unsigned share = static_share(f, term, yes, no, flow->share[b]);
+            unsigned share = static_share(f, term, flow, b, yes, no);
             flow->share[b] = share;
             /* Use moderate static bias for spill costs. Moving a branch
                arm requires a loop or trap estimate, or direct guidance. */
@@ -1036,13 +1073,13 @@ static void block_frequency(BlockFrequency *flow, const types::Function *f, cons
         unsigned share = scaled_share(weights[0], weights[1]);
         /* A hint that yields the same flow as the static estimator adds no
            guidance for a preserved-only pool. Keep its layout preference. */
-        if (hint && yes != no && share != static_share(f, term, yes, no, flow->share[b]))
+        if (hint && yes != no && share != static_share(f, term, flow, b, yes, no))
             flow->guided = 1;
         flow->share[b] = share;
         if (weights[0] != weights[1])
             flow->preference[b] = weights[0] > weights[1] ? 1 : 2;
     }
-    if (for_allocation && flow->nested) {
+    if (use == FLOW_HOT_LOOPS || (use == FLOW_SPILL_COSTS && flow->nested)) {
         /* A sample in an arm with an explicitly disfavored unique edge
            must not override that edge by injecting flow below it. */
         for (unsigned b = 0; b < graph.blocks; ++b) {
@@ -1056,6 +1093,16 @@ static void block_frequency(BlockFrequency *flow, const types::Function *f, cons
         unsigned length = abi::ir_graph_postorder(&graph, order, rank);
         solve_block_frequency(flow, &graph, order, length, nullptr);
         apply_block_counts(&graph, flow, counts, order, length);
+    }
+}
+
+/* Allocation and placement share edge weights. A single loop does not need
+   frequency-weighted spill costs but placement still needs its counts. */
+static void hot_loop_frequencies(BlockFrequency *flow, const types::Function *f, const types::MetaPool *attributes)
+{
+    if (!flow->executions[0]) {
+        abi::memset(flow, 0, sizeof *flow);
+        block_frequency(flow, f, attributes, FLOW_HOT_LOOPS);
     }
 }
 
@@ -1238,7 +1285,7 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, Bi
         }
     }
     if (has_spills) {
-        block_frequency(flow, f, attributes, 1);
+        block_frequency(flow, f, attributes, FLOW_SPILL_COSTS);
         if (flow->nested)
             reduce_nested_spills(f, &scan, initial, preserved, flow, leaf || flow->guided);
     }
@@ -3026,7 +3073,7 @@ enum { TERMINAL_KEEP, TERMINAL_FOLD_TRUE, TERMINAL_SWAP };
 
 static unsigned preferred_edge(const types::Module *m, const types::Function *f, BlockFrequency *flow, unsigned block)
 {
-    block_frequency(flow, f, m->attributes, 0);
+    block_frequency(flow, f, m->attributes, FLOW_PREFERENCES);
     return flow->preference[block];
 }
 
@@ -3104,6 +3151,66 @@ static unsigned cold_diamond_arm(const types::Module *m, const types::Function *
         }
         if (!graph.next[graph.incoming[cold] - 1])
             return cold;
+    }
+    return f->blocks;
+}
+
+/* A guard followed by its latch, trap, and continuing arm can put the
+   continuing arm first. Schedule it before emitting any relocations. */
+static unsigned cold_loop_exit(const types::Module *m, const types::Function *f, const CompareBranch *branches,
+                               BlockFrequency *flow)
+{
+    if (!branches)
+        return f->blocks;
+    for (unsigned head = 1; head + 3 < f->blocks; ++head) {
+        if (!branches[head].false_condition)
+            continue;
+        unsigned latch = head + 1, cold = head + 2, hot = head + 3;
+        const types::Operation *test = &f->op[f->block[head].end - 1];
+        const types::Edge *yes = &test->payload.edges[0], *no = &test->payload.edges[1];
+        if (yes->argc || no->argc ||
+            !((yes->block == hot + 1 && no->block == cold + 1) || (yes->block == cold + 1 && no->block == hot + 1)))
+            continue;
+        const types::Operation *back = &f->op[f->block[latch].end - 1];
+        const types::Operation *next = &f->op[f->block[hot].end - 1];
+        if (back->kind != types::BR || back->payload.edges[0].block > head ||
+            next->kind != types::BR || next->payload.edges[0].block != latch + 1)
+            continue;
+        unsigned preferred = preferred_edge(m, f, flow, head);
+        if (flow->trapped[cold] && !flow->trapped[hot] && preferred && test->payload.edges[preferred - 1].block == hot + 1)
+            return latch;
+    }
+    return f->blocks;
+}
+
+static unsigned scheduled_block(unsigned slot, unsigned moved)
+{
+    if (slot == moved)
+        return moved + 2;
+    if (slot > moved && slot <= moved + 2)
+        return slot - 1;
+    return slot;
+}
+
+static int cold_loop_layout_supported(const types::Target *target)
+{
+    const types::Rule *jump = abi::target_rule(target, "jump");
+    const types::int64_t forward[types::MAX_OPERANDS] = {types::MAX_NATIVE_CODE};
+    const types::int64_t backward[types::MAX_OPERANDS] = {-types::MAX_NATIVE_CODE};
+    return jump && abi::target_fits(target, jump, forward) && abi::target_fits(target, jump, backward) &&
+        branch_growth_preserves_relocations(target, target->text_align);
+}
+
+static unsigned cold_block_order(const types::Module *m, const types::Function *f, const types::Target *target,
+                                 const CompareBranch *branches, BlockFrequency *flow, unsigned layout_first, unsigned *cold)
+{
+    if (layout_first == f->blocks) {
+        *cold = cold_diamond_arm(m, f, branches, flow);
+        if (*cold == f->blocks && !f->check_count) {
+            unsigned latch = cold_loop_exit(m, f, branches, flow);
+            if (latch != f->blocks && cold_loop_layout_supported(target))
+                return latch;
+        }
     }
     return f->blocks;
 }
@@ -3209,6 +3316,26 @@ static unsigned machine_aligned_head(const Emitter *emitter, const types::Module
         if (blocks[h - 1].entry && abi::ir_meta_align_loop(m->attributes, f->block[h].anchor))
             return machine_instruction(emitter->machine, blocks[h].first)->offset + 1;
     return 0;
+}
+
+static void record_hot_loop(types::Code *code, const types::Function *f, const BlockFrequency *flow,
+                            const types::size_t *offsets, const MachineBranch *pending, unsigned jumps,
+                            unsigned layout_first, unsigned layout_end)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        unsigned end = flow->loop_end[b], frequency = flow->executions[b];
+        if (!end || frequency < 8 * FLOW_ENTRY || frequency <= code->hot_loop_frequency ||
+            (b < layout_end && end > layout_first))
+            continue;
+        unsigned first_byte = relaxed_offset(pending, jumps, (unsigned)offsets[b]);
+        unsigned end_byte = end == f->blocks ? (unsigned)code->size : relaxed_offset(pending, jumps, (unsigned)offsets[end]);
+        unsigned width = end_byte - first_byte;
+        if (width > 4 && width <= 128) {
+            code->hot_loop_first = first_byte;
+            code->hot_loop_size = width;
+            code->hot_loop_frequency = frequency;
+        }
+    }
 }
 
 static void move_machine_span(MachineFunction *machine, unsigned first, unsigned end,
@@ -3902,7 +4029,7 @@ impl Emitter {
     }
 
     unsigned generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts,
-                      types::MetaBuffer *loops, int deferred_alignment)
+                      types::MetaBuffer *loops, int deferred_alignment, int hot_loop_alignment)
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
@@ -4015,14 +4142,15 @@ impl Emitter {
         unsigned layout_first = preheader;
         unsigned terminal = terminal_layout(m, f, branches, &frequencies, &layout_first);
         MachineColdBlock cold = {f->blocks, 0, 0, 0};
-        if (layout_first == f->blocks)
-            cold.block = cold_diamond_arm(m, f, branches, &frequencies);
+        unsigned moved = cold_block_order(m, f, t, branches, &frequencies, layout_first, &cold.block);
         unsigned terminal_branch = 0, terminal_pending = 0, layout_spans[4] = {0}, entry_gap = 0;
         const MachineBranch *loop_branch = nullptr;
         const types::uint8_t no_bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
-        for (b = 0; b < f->blocks; ++b) {
+        for (unsigned slot = 0; slot < f->blocks; ++slot) {
+            b = scheduled_block(slot, moved);
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
-            unsigned fallthrough = m->optimization == types::OPT_BASIC ? b + 1 : f->blocks;
+            unsigned fallthrough = m->optimization == types::OPT_BASIC && slot + 1 < f->blocks
+                ? scheduled_block(slot + 1, moved) : f->blocks;
             offsets[b] = self->code->size;
             if (b == cold.block)
                 cold.first = self->machine->count;
@@ -4130,6 +4258,10 @@ impl Emitter {
             }
         }
         self->bind_block_offsets(pending, jump_count, offsets, first_fix, &cold);
+        if (hot_loop_alignment && moved == f->blocks && cold.block == f->blocks && terminal == TERMINAL_KEEP) {
+            hot_loop_frequencies(&frequencies, f, m->attributes);
+            record_hot_loop(self->code, f, &frequencies, offsets, pending, jump_count, preheader + 1, layout_exit);
+        }
         if (terminal_branch)
             fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);
         if (terminal == TERMINAL_SWAP)
@@ -4161,6 +4293,7 @@ extern "C" void code_reset(types::Code *code)
     code->fix_count = 0;
     code->data_fix_count = 0;
     code->text_alignment = 0;
+    code->hot_loop_first = code->hot_loop_size = code->hot_loop_frequency = 0;
 }
 
 extern "C" void code_start(types::Code *code, const types::Target *target)
@@ -4554,7 +4687,9 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
     e.target = target;
     e.machine = &machine;
     e.optimization = m->optimization;
-    int align_loops = deferred_heads || linked_macho || (executable && !abi::strcmp(target->os, "linux"));
+    int align_loops = deferred_heads || linked_macho == 1 || (executable && !abi::strcmp(target->os, "linux"));
+    int hot_loop_alignment = linked_macho == 2 && m->optimization == types::OPT_BASIC &&
+        target->text_align == 4 && !target->rip_address && code_loop_alignment_preserves_relocations(target);
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
@@ -4569,7 +4704,8 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
             continue;
         e.reserve = e.frame = e.save_link = 0;
         machine_reset(&machine);
-        unsigned loop_head = e.generate(m, branches, &layouts, map ? map->loops : nullptr, deferred_heads != nullptr);
+        unsigned loop_head = e.generate(m, branches, &layouts, map ? map->loops : nullptr,
+                                        deferred_heads != nullptr, hot_loop_alignment);
         machine_select_fusions(&machine, target);
         machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);
@@ -4626,6 +4762,12 @@ extern "C" void compile_macho_executable(types::Code *code, types::Module *m, co
                                           types::MetaMap *map)
 {
     compile_native(code, m, target, 0, 1, 1, map, nullptr);
+}
+
+extern "C" void compile_macho_build_object(types::Code *code, types::Module *m, const types::Target *target,
+                                             types::MetaMap *map)
+{
+    compile_native(code, m, target, 0, 1, 2, map, nullptr);
 }
 
 extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const types::Target *target,
