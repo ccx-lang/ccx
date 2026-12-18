@@ -118,7 +118,7 @@ void lowers_source_origins_to_machine_groups(void)
     emitter.target = &target;
     emitter.function = function;
     emitter.machine = &machine;
-    emitter.generate(&module, pending, &layouts, nullptr, 0);
+    emitter.generate(&module, pending, &layouts, nullptr, 0, 0);
     assert(machine.count >= 3);
     assert(machine.origin_count == 4);
     assert(machine.origins[0].source == function->anchor && machine.origins[0].origin == function_origin);
@@ -400,7 +400,7 @@ void binds_cached_loop_constants_to_machine_arithmetic(void)
     emitter.function = function;
     emitter.machine = &machine;
     emitter.optimization = types::OPT_BASIC;
-    emitter.generate(&module, pending, &layouts, nullptr, 0);
+    emitter.generate(&module, pending, &layouts, nullptr, 0, 0);
     const MachineLoopConstants *plan = &machine.loop_constants;
     assert(plan->count == 2 && plan->inputs);
     const types::uint8_t *multiply_inputs = &plan->inputs[multiply * MACHINE_ARITHMETIC_INPUTS];
@@ -557,7 +557,7 @@ void retains_source_anchors_when_terminal_blocks_move(void)
     emitter.machine = &machine;
     code->size = code->fix_count = 0;
     module.optimization = types::OPT_BASIC;
-    emitter.generate(&module, pending, &layouts, nullptr, 0);
+    emitter.generate(&module, pending, &layouts, nullptr, 0, 0);
     assert(machine.origin_count == 3 && code->fix_count == 0);
     unsigned offsets[3] = {0}, anchors[3] = {0}, removed = 0;
     for (unsigned i = 0, range = 0; i < machine.count; ++i) {
@@ -1098,4 +1098,48 @@ void encodes_all_aarch64_logical_masks(void)
         assert(logical_mask_encoding(0x1010101050505050ULL, bits) == -1);
     }
     assert(logical_mask_encoding(0xffffffff80000001ULL, 32) == logical_mask_encoding(0x80000001ULL, 32));
+}
+
+#test
+void verifies_trap_closure_with_parallel_edges_and_a_live_cycle(void)
+{
+    types::Parser parser;
+    BlockFrequency flow = {0};
+    abi::parser_init(&parser, "cold-paths.ir", "ir 1\ntarget aarch64-macos-lp64\n"
+        "func @paths(%flag: i32, %out: ptr) -> i32 {\n"
+        "entry:\n  cbr i32 %flag, cold, live\n"
+        "cold:\n  cbr i32 %flag, logs, duplicate\n"
+        "logs:\n  call void @observe(%out)\n  unreachable\n"
+        "duplicate:\n  cbr i32 %flag, stores, stores\n"
+        "stores:\n  store volatile i32 %out, 42, align 4\n  unreachable\n"
+        "live:\n  cbr i32 %flag, returns, cycle\n"
+        "cycle:\n  cbr i32 %flag, cycle, stores\n"
+        "returns:\n  ret 0\n}\n"
+        "func @observe(%out: ptr) -> void {\nentry:\n  ret\n}\n");
+    abi::ir_parse(&module, &parser);
+    abi::ir_validate(&module);
+    block_frequency(&flow, module.functions[0], module.attributes, FLOW_PREFERENCES);
+    assert(flow.preference[0] == 2 && flow.share[0] == 1);
+    assert(flow.trapped[1] && flow.trapped[2] && flow.trapped[3] && flow.trapped[4]);
+    assert(!flow.trapped[0] && !flow.trapped[5] && !flow.trapped[6] && !flow.trapped[7]);
+    abi::ir_free_module(&module);
+
+    const char *path = "targets/aarch64-macos-lp64.target";
+    char *description = abi::host_read(path);
+    types::Target target = {0};
+    abi::parser_init(&parser, path, description);
+    abi::target_parse(&target, &parser);
+    assert(cold_loop_layout_supported(&target));
+    const types::Rule *jump = abi::target_rule(&target, "jump");
+    types::Instruction *encoding = &target.instructions.entries[jump->steps[0].instruction];
+    types::Constraint *displacement = &encoding->constraints[0];
+    unsigned width = displacement->width;
+    displacement->width = 12;
+    assert(!cold_loop_layout_supported(&target));
+    displacement->width = width;
+    displacement->align = 3;
+    encoding->bytes = 8;
+    assert(!cold_loop_layout_supported(&target));
+    abi::target_reset(&target);
+    abi::host_resize(description, 0);
 }

@@ -89,6 +89,27 @@ case "$target" in
         source=tests/language/heap_loop_hoist.ccx
         "$ccx" --target="$target" -O1 --emit=obj --meta-map="$tmp/heap.map" "$source" -o "$tmp/heap.o"
         python3 tests/heap_loop_stack.py "$tmp/heap.o" "$tmp/heap.map" "$target" "$source"
+        objdump=${CCX_LLVM_OBJDUMP:-$(command -v llvm-objdump || true)}
+        if [ -n "$objdump" ]; then
+            "$objdump" -dr "$tmp/heap.o" > "$tmp/heap.dis"
+            awk '/^[[:xdigit:]]+[[:space:]]+</ {
+                     checked = /\.(adjacent_headers|after_loop_exit)>:$/
+                     found += checked
+                 }
+                 checked && /__ccx_heap_at/ { print; has_call = 1 }
+                 END { exit (found != 2 || has_call) }' "$tmp/heap.dis"
+        fi
+        python3 tests/trap_loop_layout.py "$ccx" "$target" "$tmp"
+        if [ "$runnable" = 1 ]; then
+            sed -e 's/tests\.heap_loop_hoist/tests.trap_loop_layout/g' \
+                -e 's|tests/language/heap_loop_hoist.ccx|tests/language/trap_loop_layout.ccx|' \
+                "$loop_manifest" > "$tmp/trap-loop.build"
+            printf '%s\n' 'module runtime.heap_hosted runtime/heap_hosted.ccx' 'link runtime.heap_hosted' \
+                >> "$tmp/trap-loop.build"
+            "$ccx" build "$tmp/trap-loop.build" -O0 -o "$tmp/trap-loop-O0"
+            "$ccx" build "$tmp/trap-loop.build" -O1 -o "$tmp/trap-loop-O1"
+            python3 tests/trap_loop_layout.py --execute "$tmp/trap-loop-O1" "$tmp/trap-loop-O0" ${runner:+"$runner"}
+        fi
         python3 tests/rare_inner_spills.py "$ccx" "$target" "$tmp"
         if [ "$runnable" = 1 ]; then
             sed -e 's/tests\.heap_loop_hoist/tests.rare_inner_spills/g' \
@@ -103,6 +124,14 @@ case "$target" in
 esac
 
 "$ccx" --target="$target" --emit=ir --ir-meta=code -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
+for name in adjacent_headers after_loop_exit; do
+    sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"
+    test -s "$tmp/function.ir"
+    if grep -q ' = heap.at ' "$tmp/function.ir"; then
+        printf 'unexpected per-access heap query in %s\n' "$name" >&2
+        exit 1
+    fi
+done
 for name in stable_after_call maybe_access later_preheader trap_at_access; do
     sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"
     test "$(grep -c ' = heap.length ' "$tmp/function.ir")" -eq 1

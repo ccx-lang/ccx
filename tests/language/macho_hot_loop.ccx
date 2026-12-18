@@ -1,0 +1,27 @@
+module tests.macho_hot_loop;
+
+typedef unsigned U32;
+typedef unsigned long long U64;
+
+export extern "C" U64 hot_matrix(U64 reps)
+{
+    U32 a[48 * 48];
+    U32 b[48 * 48];
+    U32 c[48 * 48];
+    for (U64 i = 0; i < 48 * 48; ++i) {
+        a[i] = (U32)(i * 7 & 255);
+        b[i] = (U32)(i * 13 & 255);
+        c[i] = 0;
+    }
+    for (U64 r = 0; r < reps; ++r)
+        for (U64 i = 0; i < 48; ++i)
+            for (U64 k = 0; k < 48; ++k) {
+                U32 aik = a[i * 48 + k] + (U32)r;
+                for (U64 j = 0; j < 48; ++j)
+                    c[i * 48 + j] += aik * b[k * 48 + j];
+            }
+    U64 h = 0;
+    for (U64 i = 0; i < 48 * 48; ++i)
+        h = h * 31 + c[i];
+    return h;
+}

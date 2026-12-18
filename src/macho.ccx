@@ -9,6 +9,7 @@ enum {
     MACH_HEADER = 32, SEGMENT_COMMAND = 72, SECTION_RECORD = 80,
     BUILD_VERSION_COMMAND = 24, SYMTAB_COMMAND = 24, DYSYMTAB_COMMAND = 80,
     SYMBOL_RECORD = 16, RELOCATION_RECORD = 8,
+    HOT_LOOP_TAG = 0x314c4843, HOT_LOOP_RECORD = 12, HOT_LOOP_LINE = 64,
     MH_OBJECT = 1, LC_SEGMENT_64 = 0x19, LC_BUILD_VERSION = 0x32, LC_SYMTAB = 2, LC_DYSYMTAB = 0xb,
     N_SECT = 0xe, N_EXT = 1, S_ZEROFILL = 1
 };
@@ -215,7 +216,8 @@ extern "C" unsigned char *macho_object(const types::Target *target, const types:
     plan_symbols(&symbols, module, code);
     strtab = symtab + symbols.count * SYMBOL_RECORD;
     strings = align_to(symbols.strings, 4);
-    *size = strtab + strings + sizeof object_profile_magic + types::DIGEST_SIZE;
+    types::size_t profile_end = strtab + strings + sizeof object_profile_magic + types::DIGEST_SIZE;
+    *size = profile_end + (code->hot_loop_size ? HOT_LOOP_RECORD : 0);
     image = abi::host_resize(nullptr, *size);
     abi::memset(image, 0, *size);
 
@@ -282,6 +284,11 @@ extern "C" unsigned char *macho_object(const types::Target *target, const types:
     abi::host_resize(symbols.functions, 0);
     abi::memcpy(image + strtab + strings, object_profile_magic, sizeof object_profile_magic);
     abi::memcpy(image + strtab + strings + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_COMPILE], types::DIGEST_SIZE);
+    if (code->hot_loop_size) {
+        abi::put_le(image + profile_end, HOT_LOOP_TAG, 4);
+        abi::put_le(image + profile_end + 4, code->hot_loop_first, 4);
+        abi::put_le(image + profile_end + 8, code->hot_loop_size, 4);
+    }
     return image;
 }
 
@@ -396,7 +403,7 @@ static const char *read_symbol_name(const unsigned char *strings, types::size_t 
 }
 
 static void input_section(MachLink *link, const types::ObjectImage *input, const unsigned char *record,
-                          source::Location loc, unsigned kind, InputSection *section)
+                          source::Location loc, unsigned kind, InputSection *section, unsigned padding)
 {
     types::uint64_t size;
     unsigned power;
@@ -420,7 +427,7 @@ static void input_section(MachLink *link, const types::ObjectImage *input, const
         section->bytes = object_range(input, abi::get_le(record + 48, 4), size, loc);
     if (kind == MACH_TEXT) {
         types::Code *code = link->code;
-        section->merged = align_to(code->size, section->alignment);
+        section->merged = align_to(code->size, section->alignment) + padding;
         if (section->merged > types::MAX_NATIVE_CODE || size > types::MAX_NATIVE_CODE - section->merged ||
             (section->merged | size) % link->target->text_align)
             abi::fail(loc, "linked Mach-O code exceeds limit or is misaligned", nullptr);
@@ -518,14 +525,33 @@ static void data_relocations(MachLink *link, const InputSection *section, types:
     }
 }
 
-static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage, types::size_t *text_offset, types::size_t *text_size)
+static int ccx_object_commands(const types::Target *target, const unsigned char *segment)
+{
+    unsigned segment_size = SEGMENT_COMMAND + MACH_SECTION_COUNT * SECTION_RECORD;
+    const unsigned char *version = segment + segment_size, *symtab = version + BUILD_VERSION_COMMAND;
+    return abi::get_le(segment, 4) == LC_SEGMENT_64 && abi::get_le(segment + 4, 4) == segment_size &&
+        abi::get_le(segment + 64, 4) == MACH_SECTION_COUNT && abi::get_le(version, 4) == LC_BUILD_VERSION &&
+        abi::get_le(version + 4, 4) == BUILD_VERSION_COMMAND && abi::get_le(version + 8, 4) == 1 &&
+        abi::get_le(version + 12, 4) == target->min_os && abi::get_le(symtab, 4) == LC_SYMTAB &&
+        abi::get_le(symtab + 4, 4) == SYMTAB_COMMAND;
+}
+
+static int ccx_object_profile(const types::Target *target, const unsigned char *profile)
+{
+    return !abi::memcmp(profile, object_profile_magic, sizeof object_profile_magic) &&
+        (!abi::memcmp(profile + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_COMPILE], types::DIGEST_SIZE) ||
+         !abi::memcmp(profile + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_LEGACY], types::DIGEST_SIZE));
+}
+
+static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int coverage,
+                            types::size_t *text_offset, types::size_t *text_size, unsigned padding)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
     const unsigned segment_size = SEGMENT_COMMAND + MACH_SECTION_COUNT * SECTION_RECORD;
     const unsigned commands = segment_size + BUILD_VERSION_COMMAND + SYMTAB_COMMAND + DYSYMTAB_COMMAND;
     const unsigned char *header = object_range(input, 0, MACH_HEADER, loc);
-    const unsigned char *segment, *version, *symtab, *symbols, *strings, *profile;
+    const unsigned char *segment, *symtab, *symbols, *strings, *profile;
     unsigned count, length, i;
     types::uint64_t string_offset;
     unsigned *ids;
@@ -535,13 +561,8 @@ static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int
         abi::get_le(header + 16, 4) != 4 || abi::get_le(header + 20, 4) != commands)
         abi::fail(loc, "expected a CCX Mach-O object for target", target->name);
     segment = object_range(input, MACH_HEADER, commands, loc);
-    version = segment + segment_size;
-    symtab = version + BUILD_VERSION_COMMAND;
-    if (abi::get_le(segment, 4) != LC_SEGMENT_64 || abi::get_le(segment + 4, 4) != segment_size ||
-        abi::get_le(segment + 64, 4) != MACH_SECTION_COUNT || abi::get_le(version, 4) != LC_BUILD_VERSION ||
-        abi::get_le(version + 4, 4) != BUILD_VERSION_COMMAND || abi::get_le(version + 8, 4) != 1 ||
-        abi::get_le(version + 12, 4) != target->min_os || abi::get_le(symtab, 4) != LC_SYMTAB ||
-        abi::get_le(symtab + 4, 4) != SYMTAB_COMMAND)
+    symtab = segment + segment_size + BUILD_VERSION_COMMAND;
+    if (!ccx_object_commands(target, segment))
         abi::fail(loc, "invalid CCX Mach-O object layout", target->name);
     count = (unsigned)abi::get_le(symtab + 12, 4);
     length = (unsigned)abi::get_le(symtab + 20, 4);
@@ -551,13 +572,11 @@ static void link_ccx_object(MachLink *link, const types::ObjectImage *input, int
     string_offset = abi::get_le(symtab + 16, 4);
     strings = object_range(input, string_offset, length, loc);
     profile = object_range(input, string_offset + length, sizeof object_profile_magic + types::DIGEST_SIZE, loc);
-    if (abi::memcmp(profile, object_profile_magic, sizeof object_profile_magic) ||
-        (abi::memcmp(profile + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_COMPILE], types::DIGEST_SIZE) &&
-         abi::memcmp(profile + sizeof object_profile_magic, target->object_profiles[types::TARGET_PROFILE_LEGACY], types::DIGEST_SIZE)))
+    if (!ccx_object_profile(target, profile))
         abi::fail(loc, "Mach-O object target profile does not match", target->name);
 
     for (i = 0; i < MACH_SECTION_COUNT; ++i)
-        input_section(link, input, segment + SEGMENT_COMMAND + i * SECTION_RECORD, loc, i, &sections[i]);
+        input_section(link, input, segment + SEGMENT_COMMAND + i * SECTION_RECORD, loc, i, &sections[i], padding);
     if (text_offset)
         *text_offset = sections[MACH_TEXT].merged;
     if (text_size)
@@ -871,7 +890,8 @@ static void external_x86_relocations(MachLink *link, const InputSection *section
     }
 }
 
-static void link_object(MachLink *link, const types::ObjectImage *input, int coverage, types::size_t *text_offset, types::size_t *text_size)
+static void link_object(MachLink *link, const types::ObjectImage *input, int coverage,
+                        types::size_t *text_offset, types::size_t *text_size, unsigned padding)
 {
     source::Location loc = {input->path, 0, 0};
     const types::Target *target = link->target;
@@ -895,14 +915,14 @@ static void link_object(MachLink *link, const types::ObjectImage *input, int cov
     strings = object_range(input, string_offset, length, loc);
     if (input->size - (string_offset + length) >= sizeof object_profile_magic &&
         !abi::memcmp(strings + length, object_profile_magic, sizeof object_profile_magic)) {
-        link_ccx_object(link, input, coverage, text_offset, text_size);
+        link_ccx_object(link, input, coverage, text_offset, text_size, padding);
         return;
     }
 
     symbols = object_range(input, abi::get_le(object.symtab + 8, 4), (types::size_t)count * SYMBOL_RECORD, loc);
     for (i = 0; i < object.section_count; ++i) {
         const unsigned char *record = object.sections + i * SECTION_RECORD;
-        input_section(link, input, record, loc, external_section_kind(record, loc), &sections[i]);
+        input_section(link, input, record, loc, external_section_kind(record, loc), &sections[i], 0);
     }
     ids = abi::host_resize(nullptr, count * sizeof *ids);
     for (i = 0; i < count; ++i)
@@ -1306,6 +1326,87 @@ static void sign_executable(unsigned char *image, types::size_t end, types::size
     }
 }
 
+static unsigned executable_commands(unsigned dyld_size, unsigned dylib_size)
+{
+    return 5 * SEGMENT_COMMAND + 4 * SECTION_RECORD + DYLD_INFO_COMMAND + dyld_size + dylib_size +
+        UUID_COMMAND + BUILD_VERSION_COMMAND + MAIN_COMMAND + SIGNATURE_COMMAND;
+}
+
+/* Failures in optional placement leave all inputs on the ordinary linker
+   path. Read only bounded fields of the fixed CCX object layout here. */
+static int padding_safe_data(const types::ObjectImage *input, const unsigned char *section)
+{
+    types::uint64_t first = abi::get_le(section + 48, 4), size = abi::get_le(section + 40, 8);
+    types::uint64_t reloc = abi::get_le(section + 56, 4), count = abi::get_le(section + 60, 4);
+    if (!count)
+        return 1;
+    if (first > input->size || size > input->size - first || reloc > input->size ||
+        count > (input->size - reloc) / RELOCATION_RECORD)
+        return 0;
+    for (unsigned i = 0; i < count; ++i) {
+        types::uint64_t offset = abi::get_le(input->bytes + reloc + i * RELOCATION_RECORD, 4);
+        if (offset > size || size - offset < 8 || (input->bytes[first + offset + 7] & 128))
+            return 0;
+    }
+    return 1;
+}
+
+static unsigned hot_loop_padding(types::size_t address, unsigned width, unsigned alignment)
+{
+    unsigned minimum = 1 + (width - 1) / HOT_LOOP_LINE;
+    for (unsigned pad = 0; pad < HOT_LOOP_LINE; pad += alignment)
+        if (1 + (((address + pad) % HOT_LOOP_LINE) + width - 1) / HOT_LOOP_LINE == minimum)
+            return pad;
+    return 0;
+}
+
+static int plan_hot_loop_padding(const MachLink *link, const types::ObjectImage *objects,
+                                 unsigned count, unsigned *padding)
+{
+    const types::Target *target = link->target;
+    const unsigned segment_size = SEGMENT_COMMAND + MACH_SECTION_COUNT * SECTION_RECORD;
+    const unsigned commands = segment_size + BUILD_VERSION_COMMAND + SYMTAB_COMMAND + DYSYMTAB_COMMAND;
+    types::size_t text_base = image_base + align_to(MACH_HEADER + executable_commands(
+        (unsigned)align_to(DYLINKER_COMMAND + sizeof dyld_path, 8),
+        (unsigned)align_to(DYLIB_COMMAND + abi::strlen(target->macho_library) + 1, 8)), 16);
+    types::size_t cursor = link->code->size;
+    for (unsigned i = 0; i < count; ++i) {
+        const types::ObjectImage *input = &objects[i];
+        const unsigned char *bytes = input->bytes;
+        if (input->size < MACH_HEADER + commands || abi::get_le(bytes + 16, 4) != 4 ||
+            abi::get_le(bytes + 20, 4) != commands || !ccx_object_commands(target, bytes + MACH_HEADER))
+            return 0;
+        const unsigned char *section = bytes + MACH_HEADER + SEGMENT_COMMAND;
+        const unsigned char *symtab = bytes + MACH_HEADER + segment_size + BUILD_VERSION_COMMAND;
+        types::uint64_t profile = abi::get_le(symtab + 16, 4) + abi::get_le(symtab + 20, 4);
+        unsigned trailer = sizeof object_profile_magic + types::DIGEST_SIZE;
+        if (profile > input->size || input->size - profile < trailer ||
+            !ccx_object_profile(target, bytes + profile) ||
+            !padding_safe_data(input, section + MACH_CONST * SECTION_RECORD) ||
+            !padding_safe_data(input, section + MACH_DATA * SECTION_RECORD))
+            return 0;
+        types::uint64_t size = abi::get_le(section + 40, 8);
+        unsigned power = (unsigned)abi::get_le(section + 52, 4);
+        if (size > types::MAX_NATIVE_CODE || power > 4)
+            return 0;
+        unsigned alignment = 1u << power;
+        cursor = align_to(cursor, alignment);
+        padding[i] = 0;
+        profile += trailer;
+        if (input->size - profile == HOT_LOOP_RECORD && abi::get_le(bytes + profile, 4) == HOT_LOOP_TAG) {
+            unsigned first = (unsigned)abi::get_le(bytes + profile + 4, 4);
+            unsigned width = (unsigned)abi::get_le(bytes + profile + 8, 4);
+            if (width && width <= 128 && first <= size && width <= size - first && !((first | width) & 3))
+                padding[i] = hot_loop_padding(text_base + cursor + first, width, alignment < 4 ? 4 : alignment);
+        }
+        cursor += padding[i] + size;
+        if (cursor > types::MAX_NATIVE_CODE)
+            return 0;
+    }
+    const types::Rule *stub = abi::target_rule(target, "import.stub");
+    return !stub || target->import_count * abi::target_bytes(target, stub) <= types::MAX_NATIVE_CODE - cursor;
+}
+
 static unsigned char *executable_image(const MachLink *link, types::size_t entry, types::size_t *size,
                                        types::LinkedText *text)
 {
@@ -1315,8 +1416,7 @@ static unsigned char *executable_image(const MachLink *link, types::size_t entry
     const unsigned dyld_size = (unsigned)align_to(DYLINKER_COMMAND + sizeof dyld_path, 8);
     const types::size_t library_size = abi::strlen(target->macho_library) + 1;
     const unsigned dylib_size = (unsigned)align_to(DYLIB_COMMAND + library_size, 8);
-    const unsigned commands = 5 * SEGMENT_COMMAND + 4 * SECTION_RECORD + DYLD_INFO_COMMAND +
-        dyld_size + dylib_size + UUID_COMMAND + BUILD_VERSION_COMMAND + MAIN_COMMAND + SIGNATURE_COMMAND;
+    const unsigned commands = executable_commands(dyld_size, dylib_size);
     types::size_t bind_offset, signature_offset, total, linkedit_size;
     unsigned pages, directory_size, signature_size;
     unsigned char *image, *out, *uuid;
@@ -1427,10 +1527,19 @@ extern "C" unsigned char *macho_image(const char *path, const types::Target *tar
     abi::memset(link, 0, sizeof *link);
     link->target = target;
     link->code = code;
+    unsigned *padding = nullptr;
+    if (!coverage && target->text_align == 4 && !target->rip_address && abi::code_loop_alignment_preserves_relocations(target)) {
+        padding = abi::host_resize(nullptr, count * sizeof *padding);
+        if (!plan_hot_loop_padding(link, objects, count, padding)) {
+            abi::host_resize(padding, 0);
+            padding = nullptr;
+        }
+    }
     for (i = 0; i < count; ++i)
         link_object(link, &objects[i], coverage && i + 1 == count,
                     text && text->input_offsets ? &text->input_offsets[i] : nullptr,
-                    text && text->input_sizes ? &text->input_sizes[i] : nullptr);
+                    text && text->input_sizes ? &text->input_sizes[i] : nullptr, padding ? padding[i] : 0);
+    abi::host_resize(padding, 0);
     main_id = external_symbol(link, entry, MACH_EXTERNAL);
     if (main_id == MAX_MACH_SYMBOLS || link->symbols[main_id].section != MACH_TEXT)
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);

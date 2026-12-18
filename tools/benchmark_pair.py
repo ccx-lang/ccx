@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Run two native benchmark programs with alternating order and matched inputs."""
+"""Compare native benchmark programs with interleaved timing and matched inputs."""
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes
 import hashlib
 import json
+from math import comb, isfinite
 import os
 from pathlib import Path
 import platform
@@ -13,7 +15,8 @@ import re
 import shutil
 from statistics import median
 import subprocess
-from time import perf_counter_ns
+from tempfile import TemporaryFile
+from time import monotonic, perf_counter_ns, sleep
 
 
 MEMORY_KEYS = ("Pageouts", "Swapins", "Swapouts")
@@ -119,25 +122,44 @@ class WindowsLoad:
         return (self.ticks(kernel) + self.ticks(user)) * 100, memory.peak_working_set
 
 
-def run_workload(command, machine, thread_cpu):
-    start = perf_counter_ns()
-    process = subprocess.Popen(command, stdout=subprocess.PIPE)
-    with process.stdout as output:
-        raw_checksum = output.read()
-    windows = isinstance(machine, WindowsLoad)
-    if windows:
-        process.wait()
-    else:
+def wait_workload(process, machine, timeout):
+    if isinstance(machine, WindowsLoad):
+        process.wait(timeout=timeout)
+        return machine.process_usage(process)
+    if timeout is None:
         _, status, usage = os.wait4(process.pid, 0)
-        process.returncode = os.waitstatus_to_exitcode(status)
-    wall = perf_counter_ns() - start
-    if process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, process.args, raw_checksum)
-    if windows:
-        cpu, max_rss = machine.process_usage(process)
     else:
-        cpu = round((usage.ru_utime + usage.ru_stime) * 1e9)
-        max_rss = usage.ru_maxrss
+        deadline = monotonic() + timeout
+        while True:
+            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+            if pid:
+                break
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            sleep(min(remaining, .001))
+    process.returncode = os.waitstatus_to_exitcode(status)
+    return round((usage.ru_utime + usage.ru_stime) * 1e9), usage.ru_maxrss
+
+
+def run_workload(command, machine, thread_cpu, timeout=None):
+    start = perf_counter_ns()
+    # With a deadline, collect stdout without blocking before the child is reaped.
+    with (TemporaryFile() if timeout is not None else nullcontext()) as capture:
+        with subprocess.Popen(command, stdout=capture if capture is not None else subprocess.PIPE) as process:
+            if capture is None:
+                raw_checksum = process.stdout.read()
+            try:
+                cpu, max_rss = wait_workload(process, machine, timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            wall = perf_counter_ns() - start
+            if capture is not None:
+                capture.seek(0)
+                raw_checksum = capture.read()
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, process.args, raw_checksum)
     fields = raw_checksum.split()
     if len(fields) != (2 if thread_cpu else 1):
         raise ValueError(f"unexpected benchmark output from {command}")
@@ -164,7 +186,7 @@ def measurement(command, machine, args, metrics):
     until = perf_counter_ns() + args.min_sample_ms * 1_000_000
     runs = []
     while len(runs) < args.repetitions or perf_counter_ns() < until:
-        runs.append(run_workload(command, machine, args.thread_cpu))
+        runs.append(run_workload(command, machine, args.thread_cpu, getattr(args, "timeout", None)))
     cpu_after = machine.cpu()
     return {
         "checksum": runs[0]["checksum"],
@@ -207,6 +229,61 @@ def resolve_runner(name):
     return Path(executable).resolve(strict=True)
 
 
+def add_regression_options(parser):
+    parser.add_argument("--max-slowdown-percent", type=float, metavar="PERCENT",
+                        help="enable the per-case regression gate using this slowdown budget")
+    parser.add_argument("--min-pairs", type=int, default=7, help="minimum valid CPU-time pairs for the gate")
+    parser.add_argument("--timeout", type=float, metavar="SECONDS",
+                        help="limit each workload execution (60 seconds for the gate by default)")
+
+
+def validate_regression_options(args, parser):
+    budget = args.max_slowdown_percent
+    if budget is not None and (not isfinite(budget) or budget < 0 or not 5 <= args.min_pairs <= args.runs):
+        parser.error("the gate requires a finite nonnegative budget and 5 <= --min-pairs <= --runs")
+    if args.timeout is not None and (not isfinite(args.timeout) or args.timeout <= 0):
+        parser.error("--timeout must be finite and positive")
+    if args.timeout is None and budget is not None:
+        args.timeout = 60
+
+
+def sign_probability(count, total):
+    """One-sided exact binomial probability for consistent timed differences."""
+    return sum(comb(total, i) for i in range(count, total + 1)) / (1 << total)
+
+
+def assess_regression(samples, metric, budget, min_pairs):
+    ratios = [row["after"][metric] / row["before"][metric] for row in samples
+              if all(sample[metric] > 0 for sample in row.values())]
+    limit = 1 + budget / 100
+    slower = sum(ratio > limit for ratio in ratios)
+    faster = sum(ratio < limit for ratio in ratios)
+    result = {"status": "inconclusive", "valid_pairs": len(ratios), "budget_percent": budget,
+              "above_budget": slower, "below_budget": faster,
+              "median_change_percent": (median(ratios) - 1) * 100 if ratios else None}
+    if len(ratios) >= min_pairs:
+        if sign_probability(slower, len(ratios)) <= .05:
+            result["status"] = "regression"
+        elif sign_probability(faster, len(ratios)) <= .05:
+            result["status"] = "within_budget"
+    return result
+
+
+def gate_exit(cases):
+    outcomes = {case["gate"]["status"] for case in cases}
+    if "regression" in outcomes:
+        return 1
+    return 2 if "inconclusive" in outcomes else 0
+
+
+def sample_order(labels, number):
+    if len(labels) == 2:
+        return labels if number % 2 == 0 else labels[::-1]
+    group, offset = divmod(number, len(labels))
+    order = labels if group % 2 == 0 else labels[::-1]
+    return order[offset:] + order[:offset]
+
+
 def measure_pairs(paths, args, metadata):
     runner = resolve_runner(args.runner)
     limits = {key: getattr(args, key) for key in ("min_idle", "max_idle_delta", "max_swapins")}
@@ -214,6 +291,9 @@ def measure_pairs(paths, args, metadata):
     if system == "Windows":
         limits["max_memory_load_percent"] = 90
     metrics = ("thread_cpu_ns", "cpu_ns", "wall_ns") if args.thread_cpu else ("cpu_ns", "wall_ns")
+    gate_metric = metrics[0]
+    budget = getattr(args, "max_slowdown_percent", None)
+    timeout = getattr(args, "timeout", None)
     report = metadata | {
         "host": platform.platform(),
         "images": {key: file_info(path) for key, path in paths.items()},
@@ -226,6 +306,10 @@ def measure_pairs(paths, args, metadata):
         "min_sample_ms": args.min_sample_ms,
         "cases": [],
     }
+    if budget is not None:
+        report["gate"] = {"metric": gate_metric, "budget_percent": budget, "min_pairs": args.min_pairs}
+    if timeout is not None:
+        report["timeout_seconds"] = timeout
     machine = {"Darwin": HostLoad, "Linux": LinuxLoad, "Windows": WindowsLoad}[system]()
     report_path = args.output / "report.json"
     prefix = [runner] if runner else []
@@ -235,22 +319,34 @@ def measure_pairs(paths, args, metadata):
         result = {"name": name, "size": size, "checksum": None, "pairs": []}
         report["cases"].append(result)
         for number in range(args.runs + 1):
-            order = labels if number % 2 == 0 else labels[::-1]
+            order = sample_order(labels, number)
             first = machine.memory()
-            samples = {key: measurement([*prefix, paths[key], name, size, *timing_option], machine, args, metrics)
-                       for key in order}
+            samples = {}
+            pair = {"order": order, "samples": samples, "memory_before": first}
+            result["pairs"].append(pair)
+            for key in order:
+                try:
+                    samples[key] = measurement([*prefix, paths[key], name, size, *timing_option], machine, args, metrics)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    pair["failure"] = {"variant": key, "message": str(error)}
+                    pair["excluded"] = ["workload execution failed"]
+                    if budget is not None:
+                        report["gate"]["exit_code"] = 1
+                    report_path.write_text(json.dumps(report, indent=2) + "\n")
+                    raise
             last = machine.memory()
             reasons = excluded(samples, first, last, limits)
+            if budget is not None and any(sample[gate_metric] <= 0 for sample in samples.values()):
+                reasons.append("nonpositive benchmark CPU time")
             if number == 0:
                 reasons.append("warmup")
                 result["checksum"] = samples["before"]["checksum"]
             expected = result["checksum"]
             if any(run["checksum"] != expected for sample in samples.values() for run in sample["runs"]):
                 reasons.append("checksum mismatch")
-            result["pairs"].append({
-                "order": order, "samples": samples, "excluded": reasons,
-                "memory_before": first, "memory_after": last,
-            })
+            pair.update(excluded=reasons, memory_after=last)
+            if "checksum mismatch" in reasons and budget is not None:
+                report["gate"]["exit_code"] = 1
             report_path.write_text(json.dumps(report, indent=2) + "\n")
             if "checksum mismatch" in reasons:
                 raise ValueError(f"{name} {size}: inconsistent checksum, see {report_path}")
@@ -260,11 +356,31 @@ def measure_pairs(paths, args, metadata):
         print(f"{name} {size}: {len(accepted)}/{args.runs} pairs, checksum {expected}", flush=True)
         if accepted:
             for key in metrics:
-                first, last = (median(row[label][key] for row in accepted) for label in labels)
+                first, last = (median(row[label][key] for row in accepted) for label in ("before", "after"))
                 delta = median(row["after"][key] - row["before"][key] for row in accepted)
-                result["summary"][key] = {"before": first, "after": last, "paired_delta": delta}
+                summary = {"before": first, "after": last, "paired_delta": delta}
+                result["summary"][key] = summary
                 print(f"  median {key}: {first:g} -> {last:g} (paired delta {delta:+g})", flush=True)
+                if "reference" in paths:
+                    summary["reference"] = median(row["reference"][key] for row in accepted)
+                    c_pairs = [row for row in accepted if row["reference"][key] > 0]
+                    if c_pairs:
+                        summary["before_over_c"] = median(row["before"][key] / row["reference"][key] for row in c_pairs)
+                        summary["after_over_c"] = median(row["after"][key] / row["reference"][key] for row in c_pairs)
+                        print(f"  {key} relative to C: {summary['before_over_c']:.3f}x -> "
+                              f"{summary['after_over_c']:.3f}x", flush=True)
+        if budget is not None:
+            result["gate"] = decision = assess_regression(accepted, gate_metric, budget, args.min_pairs)
+            delta = decision["median_change_percent"]
+            change = "unavailable" if delta is None else f"{delta:+.2f}%"
+            print(f"  {decision['status']}: {gate_metric} {change}, {decision['valid_pairs']} valid pairs", flush=True)
         report_path.write_text(json.dumps(report, indent=2) + "\n")
+    if budget is not None:
+        result = gate_exit(report["cases"])
+        report["gate"]["exit_code"] = result
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        return result
+    return 0
 
 
 def case_arg(arg):
@@ -279,6 +395,7 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("output", type=Path, help="new directory for the JSON report")
+    parser.add_argument("--reference", type=Path, help="optional C executable that accepts the same inputs")
     parser.add_argument("--case", action="append", type=case_arg, required=True, metavar="NAME=SIZE")
     parser.add_argument("--input", action="append", type=Path, default=[], help="hash a build input or compiler")
     parser.add_argument("--runner", help="executable to run the benchmark image, for example qemu-riscv64")
@@ -289,7 +406,9 @@ def main():
     parser.add_argument("--min-idle", type=float, default=.30)
     parser.add_argument("--max-idle-delta", type=float, default=.15)
     parser.add_argument("--max-swapins", type=int, default=128)
+    add_regression_options(parser)
     args = parser.parse_args()
+    validate_regression_options(args, parser)
     if platform.system() not in {"Darwin", "Linux", "Windows"}:
         parser.error("host pressure collection requires macOS, Linux or Windows")
     if not (args.runs > 0 and args.repetitions > 0 and args.min_sample_ms >= 0 and
@@ -297,12 +416,14 @@ def main():
         parser.error("invalid pair count or pressure limit")
     try:
         paths = {key: getattr(args, key).resolve(strict=True) for key in ("before", "after")}
+        if args.reference:
+            paths["reference"] = args.reference.resolve(strict=True)
         metadata = {"inputs": [file_info(path.resolve(strict=True)) for path in args.input]}
         args.output.mkdir(parents=True)
-        measure_pairs(paths, args, metadata)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        return measure_pairs(paths, args, metadata)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
