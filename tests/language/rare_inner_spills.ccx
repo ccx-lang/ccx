@@ -1,0 +1,49 @@
+module tests.rare_inner_spills;
+
+typedef unsigned U32;
+typedef unsigned long long U64;
+
+// The middle loop is hot even though there is a deeper loop.
+static U64 rare_inner(U64 reps)
+{
+    U64 n = 4096;
+    U64 m = 8;
+    heap U32 a[n];
+    heap U32 e[n];
+    heap U32 b[n * m];
+    heap U32 d[n * m];
+    heap U32 c[n * m];
+    if (!a || !b || !c || !d || !e)
+        return 0;
+    for (U64 i = 0; i < n; ++i) {
+        a[i] = (U32)((i * 31) & 1023);
+        e[i] = (U32)((i * 11 + 3) & 1023);
+    }
+    for (U64 i = 0; i < n * m; ++i) {
+        b[i] = (U32)((i * 13 + 7) & 1023);
+        d[i] = (U32)((i * 3 + 1) & 1023);
+    }
+    U64 s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+    for (U64 i = 0; i < reps; ++i)
+        for (U64 k = 0; k < n; ++k) {
+            U64 aik = a[k] + i;
+            U64 eik = e[k] ^ i;
+            s0 += aik * eik;
+            s1 += aik ^ s0;
+            s2 += eik + s1;
+            s3 += s2 * aik;
+            s4 += s3 ^ eik;
+            s5 += s4 + s0;
+            if ((k & 63) == 0)
+                for (U64 j = 0; j < m; ++j)
+                    c[k * m + j] += (U32)aik * b[k * m + j] + (U32)eik * d[k * m + j];
+        }
+    U64 h = s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5;
+    foreach (value in c)
+        h = h * 31 + value;
+    return h;
+}
+int main(void)
+{
+    return rare_inner(3) == 15749824442449376512ULL ? 42 : 1;
+}
