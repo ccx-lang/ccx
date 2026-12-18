@@ -259,6 +259,8 @@ AArch64 目标可用 `opt.memory.zero 31;` 声明标量存储的值操作数支�
 
 AArch64 Darwin 和 ELF AAPCS64 的 `opt.integer.extend` 在 `-O1` 中为已验证的 8 位和 16 位整数窄化，以及 32 位到 64 位的零扩展提供单条规则。正负值和零扩展值均写入完整的规范化寄存器。选指使用已分配的源和结果，溢出或分配位置超出规则编码范围时使用临时寄存器，沿用转换指令的源码锚点。缺少规则包和 `-O0` 沿用原有序列。该可选区块参与 `-O1` 缓存键。[整数扩展回归](tests/integer_extensions.py)
 
+AArch64 的 `opt.logical.immediate` 在 `-O1` 为标量 AND、OR 和 XOR 选择可编码的立即掩码。选指从已验证的整数字面量找出重复的位段，按最短位段的宽度、旋转量和连续置位数编码。i32 立即掩码按低 32 位选择，仅在目标启用 `abi.normalize.i32` 时使用，并沿用既有的结果符号扩展。可用寄存器超出规则范围时可经临时寄存器降低。目标的首个临时寄存器等同于栈指针编码、操作数不符合掩码形式或没有启用该规则组时，沿用原降低。机器指令沿用原运算的源码锚点。该区块参与 `-O1` 缓存键。[逻辑立即数回归](tests/logical_immediates.py) · [Arm A64 AND（立即数）](https://support.arm.com/documentation/ddi0602/2023-09/Base-Instructions/AND--immediate---Bitwise-AND--immediate--)
+
 宽立即数在 MIR 中保留完整位型和目标寄存器。布局用同一份展开算法按指令顺序校验容量和操作数，并为每条指令预留偏移与锚点。布局成功后，MIR pass 只访问待展开的宽立即数，用目标规则填充预留条目。聚合参数复制在编码时可重放含宽立即数的条目序列。[宽立即数 MIR 回归](tests/native/private/code.ccx)
 
 局部条件分支跳过第一条边的复制和普通跳转，再执行第二条边的复制。假边相邻时可顺序进入后继块。若真边相邻且融合比较提供互补条件码，则交换两条边的发射顺序，使真边落入后继块。两条边即使指向同一目标，也分别传递各自的实参。回归包含并行复制和栈槽复制、非相邻跳转、多个零字节入口块共用机器码地址时的回边，以及分支增长后的调用重定位。三个 Linux 目标核对顺序执行和条件跳转，RV64 另检查 +4092 与 -4096 字节的可编码边界及相邻的超界位移。[块间顺序执行回归](tests/fallthrough.sh)
@@ -417,7 +419,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch`、`opt.loop.align`、`opt.memory.index`、`opt.memory.zero` 和 `opt.integer.extend`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch`、`opt.loop.align`、`opt.memory.index`、`opt.memory.zero`、`opt.integer.extend` 和 `opt.logical.immediate`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 ### 平台库导入清单
 

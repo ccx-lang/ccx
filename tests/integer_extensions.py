@@ -134,7 +134,7 @@ def check_target(compiler, folder, target):
     check_execution(folder, target, *profiles)
 
 
-def check_execution(directory, target, *profiles):
+def check_execution(directory, target, *profiles, check_name="integer-extensions"):
     command = """
         . tests/runner.sh
         directory=$1
@@ -167,7 +167,7 @@ def check_execution(directory, target, *profiles):
             test "$actual" -eq 42
         fi
     """
-    subprocess.run(["sh", "-eu", "-c", command, "integer-extensions", directory, target, *profiles], check=True, timeout=60)
+    subprocess.run(["sh", "-eu", "-c", command, check_name, directory, target, *profiles], check=True, timeout=60)
 
 
 if __name__ == "__main__":

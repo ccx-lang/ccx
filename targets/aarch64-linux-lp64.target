@@ -241,3 +241,19 @@ opt.integer.extend {
   rule extend.i16u ubfm ($0, $1, 0, 15);
   rule extend.i32u ubfm ($0, $1, 0, 31);
 }
+
+# Rotated replicated bitmasks for the three scalar logical operations.
+opt.logical.immediate {
+  insn and.mask32 0x12000000 (u 5 0, u 5 0, u 12 0) { 0 5 0 0; 5 5 1 0; 10 12 2 0; }
+  insn and.mask64 0x92000000 (u 5 0, u 5 0, u 13 0) { 0 5 0 0; 5 5 1 0; 10 13 2 0; }
+  insn or.mask32 0x32000000 (u 5 0, u 5 0, u 12 0) { 0 5 0 0; 5 5 1 0; 10 12 2 0; }
+  insn or.mask64 0xb2000000 (u 5 0, u 5 0, u 13 0) { 0 5 0 0; 5 5 1 0; 10 13 2 0; }
+  insn xor.mask32 0x52000000 (u 5 0, u 5 0, u 12 0) { 0 5 0 0; 5 5 1 0; 10 12 2 0; }
+  insn xor.mask64 0xd2000000 (u 5 0, u 5 0, u 13 0) { 0 5 0 0; 5 5 1 0; 10 13 2 0; }
+  rule and.i32.mask and.mask32 ($0, $1, $2);
+  rule and.i64.mask and.mask64 ($0, $1, $2);
+  rule or.i32.mask or.mask32 ($0, $1, $2);
+  rule or.i64.mask or.mask64 ($0, $1, $2);
+  rule xor.i32.mask xor.mask32 ($0, $1, $2);
+  rule xor.i64.mask xor.mask64 ($0, $1, $2);
+}

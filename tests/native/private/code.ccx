@@ -1071,3 +1071,31 @@ void encodes_a_direct_x86_register_move(void)
     abi::target_reset(&target);
     abi::host_resize(description, 0);
 }
+
+#test
+void encodes_all_aarch64_logical_masks(void)
+{
+    const unsigned imms_size[] = {60, 56, 48, 32, 0, 0};
+    for (unsigned bits = 32; bits <= 64; bits *= 2) {
+        unsigned element = 2;
+        for (unsigned size = 0; element <= bits; ++size, element *= 2) {
+            types::uint64_t mask = ~0ULL >> (64 - element);
+            unsigned n = element == 64 ? 4096 : 0;
+            for (unsigned count = 1; count < element; ++count) {
+                types::uint64_t run = (1ULL << count) - 1;
+                for (unsigned rotation = 0; rotation < element; ++rotation) {
+                    types::uint64_t unit = rotation ? (run >> rotation) | ((run << (element - rotation)) & mask) : run;
+                    types::uint64_t value = 0;
+                    for (unsigned bit = 0; bit < bits; bit += element)
+                        value |= unit << bit;
+                    assert(logical_mask_encoding(value, bits) == (int)(n | (rotation << 6) | (imms_size[size] + count - 1)));
+                }
+            }
+        }
+        assert(logical_mask_encoding(0, bits) == -1);
+        assert(logical_mask_encoding(~0ULL, bits) == -1);
+        assert(logical_mask_encoding(0x80000005ULL, bits) == -1);
+        assert(logical_mask_encoding(0x1010101050505050ULL, bits) == -1);
+    }
+    assert(logical_mask_encoding(0xffffffff80000001ULL, 32) == logical_mask_encoding(0x80000001ULL, 32));
+}
