@@ -154,7 +154,7 @@ def check_output_paths(compiler, manifest, root):
     if probe.with_name("CASE-CHECK").exists():
         reject(compiler, "statistics path matches output", "build", manifest,
                f"--stats={cache / 'ABSENT'}", f"--meta-map={sidecar}", "-o", absent)
-        assert absent.read_bytes().startswith(b"\x7fELF")
+        assert absent.read_bytes().startswith(image.read_bytes()[:4])
 
 
 def check_imported_rows(image, sidecar, target, manifest, sources, optimized, left_line):
@@ -381,6 +381,10 @@ def main(compiler):
         reject(compiler, "meta map requires native executable", "build", manifest, "--emit=obj",
                f"--meta-map={root / 'unused.map'}", "-o", rejected)
         check_output_paths(compiler, manifest, root)
+        macho_paths = root / "macho-paths"
+        macho_paths.mkdir()
+        write_manifest(manifest, "aarch64-macos-lp64", sources, layout)
+        check_output_paths(compiler, manifest, macho_paths)
         check_imported_inline(compiler, root / "imported")
 
 

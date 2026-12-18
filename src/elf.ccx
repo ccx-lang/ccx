@@ -1643,28 +1643,6 @@ static int read_alignment_object(AlignmentObject *view, const types::Target *tar
            alignment_section(view, RELATEXT, 4, &view->relocs) && view->relocs.size % RELA == 0;
 }
 
-/* A local branch keeps its displacement when both endpoints move together.
-   ADR, ADRP and literal loads require a relocation in the public subset. */
-static int local_aarch64_branch(unsigned instruction, unsigned offset, unsigned first, unsigned end)
-{
-    unsigned field, bits;
-    if ((instruction & 0x7c000000U) == 0x14000000U) {
-        field = instruction & 0x03ffffffU;
-        bits = 26;
-    } else if ((instruction & 0xff000000U) == 0x54000000U || (instruction & 0x7e000000U) == 0x34000000U) {
-        field = (instruction >> 5) & 0x7ffffU;
-        bits = 19;
-    } else if ((instruction & 0x7e000000U) == 0x36000000U) {
-        field = (instruction >> 5) & 0x3fffU;
-        bits = 14;
-    } else {
-        return (instruction & 0x1f000000U) != 0x10000000U && (instruction & 0x3b000000U) != 0x18000000U;
-    }
-    unsigned sign = 1U << (bits - 1);
-    types::int64_t destination = offset + ((types::int64_t)(field ^ sign) - sign) * ALIGNMENT_WORD;
-    return destination >= first && destination < end;
-}
-
 static int alignment_function(const types::Target *target, const AlignmentObject *view,
                               unsigned first, unsigned end, types::size_t *next_reloc)
 {
@@ -1686,7 +1664,7 @@ static int alignment_function(const types::Target *target, const AlignmentObject
                 return 0;
             }
             pos += RELA;
-        } else if (!local_aarch64_branch((unsigned)abi::get_le(view->text.bytes + at, 4), at, first, end)) {
+        } else if (!abi::code_local_aarch64_branch((unsigned)abi::get_le(view->text.bytes + at, 4), at, first, end)) {
             return 0;
         }
     }
@@ -1732,7 +1710,7 @@ static int alignment_shifts(const types::Target *target, const AlignmentObject *
             unsigned pad = (0U - (head + shift)) & (ALIGNMENT_TEXT - 1);
             if (pad) {
                 shift += pad;
-                alternative->shifts[alternative->shift_count++] = (types::ElfTextShift){first, shift};
+                alternative->shifts[alternative->shift_count++] = (types::TextShift){first, shift};
             }
             ++next;
         }
@@ -1743,20 +1721,6 @@ static int alignment_shifts(const types::Target *target, const AlignmentObject *
     alternative->text_size = view->text.size + shift;
     return first == view->text.size && visited == functions && next == count && reloc == view->relocs.size &&
            alternative->text_size <= types::MAX_NATIVE_CODE;
-}
-
-extern "C" unsigned elf_alignment_delta(const types::ElfObjectAlternative *alternative, unsigned offset)
-{
-    unsigned first = 0, last = alternative->shift_count;
-    const types::ElfTextShift *moves = alternative->shifts;
-    while (first < last) {
-        unsigned middle = first + (last - first) / 2;
-        if (moves[middle].offset <= offset)
-            first = middle + 1;
-        else
-            last = middle;
-    }
-    return first ? moves[first - 1].shift : 0;
 }
 
 /* Copy the original object and append the three sections with changed
@@ -1779,7 +1743,7 @@ static int reconstruct_alignment(const types::Target *target, const AlignmentObj
     abi::memset(image + view->file.size, 0, size - view->file.size);
     unsigned first = 0, shift = 0;
     for (unsigned i = 0; i < alternative->shift_count; ++i) {
-        types::ElfTextShift move = alternative->shifts[i];
+        types::TextShift move = alternative->shifts[i];
         abi::memcpy(image + text + first + shift, view->text.bytes + first, move.offset - first);
         for (; shift < move.shift; shift += ALIGNMENT_WORD)
             abi::memcpy(image + text + move.offset + shift, nop, ALIGNMENT_WORD);
@@ -1791,14 +1755,14 @@ static int reconstruct_alignment(const types::Target *target, const AlignmentObj
         unsigned char *symbol = image + syms + at;
         if ((symbol[4] & 15) == 2 && abi::get_le(symbol + 6, 2) == TEXT) {
             unsigned value = (unsigned)abi::get_le(symbol + 8, 8);
-            abi::put_le(symbol + 8, value + elf_alignment_delta(alternative, value), 8);
+            abi::put_le(symbol + 8, value + abi::code_text_delta(alternative->shifts, alternative->shift_count, value), 8);
         }
     }
     abi::memcpy(image + relocs, view->relocs.bytes, view->relocs.size);
     for (types::size_t at = 0; at < view->relocs.size; at += RELA) {
         unsigned char *r = image + relocs + at;
         unsigned value = (unsigned)abi::get_le(r, 8);
-        abi::put_le(r, value + elf_alignment_delta(alternative, value), 8);
+        abi::put_le(r, value + abi::code_text_delta(alternative->shifts, alternative->shift_count, value), 8);
     }
     abi::memcpy(image + table, view->table.bytes, view->table.size);
     abi::put_le(image + 40, table, 8);

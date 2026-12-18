@@ -2558,7 +2558,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     int aligned = 0;
     unsigned char *image = nullptr;
     types::size_t image_size, text_offsets[types::MAX_INPUTS];
-    types::LinkedText placed = {0, text_offsets, nullptr};
+    types::LinkedText placed = {0, text_offsets, nullptr, nullptr};
     BuildStats stats = {0};
     types::uint64_t begin = options->statistics ? abi::host_monotonic_ns() : 0, link_start;
     char *text = abi::host_read(manifest), *description;
@@ -2636,8 +2636,14 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         }
     }
     open_cache(&cache, options, description, t);
-    if (images.maps)
+    if (images.maps) {
         check_build_map_outputs(options, output);
+        if (t->format == types::OBJECT_MACHO) {
+            types::size_t size = types::MAX_INPUTS * sizeof *placed.input_shifts;
+            placed.input_shifts = abi::host_resize(nullptr, size);
+            abi::memset(placed.input_shifts, 0, size);
+        }
+    }
     abi::host_resize(description, 0);
     m->check_facts = options->check_facts;
     if (format != types::BUILD_EXECUTABLE) {
@@ -2664,6 +2670,10 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
     } else if (wasm) {
         abi::wasm_link(output, t, m, objects, i, config.wasm_exports, config.wasm_export_count);
+    } else if (t->format == types::OBJECT_MACHO) {
+        image = abi::macho_image(output, t, code, objects, i, types::MACH_LINK_BUILD, &image_size,
+                                images.maps ? &placed : nullptr);
+        abi::host_write(output, image, image_size, 1);
     } else if (images.alternatives || images.maps) {
         if (images.alternatives) {
             image = abi::elf_link_aligned_image(t, m, code, objects, images.alternatives, i, &image_size,
@@ -2672,11 +2682,11 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
             image = abi::object_link_image(output, t, m, code, objects, i, bare ? &config.elf : nullptr, &image_size, &placed);
         }
         abi::host_write(output, image, image_size, 1);
-        if (images.maps)
-            check_build_map_outputs(options, output);
     } else {
         abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr);
     }
+    if (images.maps)
+        check_build_map_outputs(options, output);
     if (stats.enabled) {
         stats.linking = abi::host_monotonic_ns() - link_start;
         stats.write(options->statistics, abi::host_monotonic_ns() - begin);
@@ -2691,9 +2701,22 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
                     images.maps[index] = images.aligned_maps[index];
                     images.aligned_maps[index] = ordinary;
                 }
+        for (unsigned index = 0; placed.input_shifts && index < i; ++index) {
+            const types::TextShifts *moves = &placed.input_shifts[index];
+            types::MetaMapBlock *map = &images.maps[index], shifted = {0};
+            if (!abi::object_shift_map_block(&shifted, map, moves->entries, moves->count))
+                abi::fail((source::Location){objects[index].path, 0, 0}, "meta range crosses a function padding boundary", nullptr);
+            if (shifted.bytes) {
+                if (map->owned)
+                    abi::host_resize((void *)map->bytes, 0);
+                *map = shifted;
+            }
+        }
         abi::ir_linked_map_write(options->meta_map, manifest, t->name, objects, images.maps, i, placed, image, image_size,
                                  options->loop_map);
         for (unsigned index = 0; index < i; ++index) {
+            if (placed.input_shifts)
+                abi::host_resize(placed.input_shifts[index].entries, 0);
             if (images.maps[index].owned)
                 abi::host_resize((void *)images.maps[index].bytes, 0);
             if (images.aligned_maps && images.aligned_maps[index].owned)
@@ -2702,6 +2725,7 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
         abi::host_resize(images.maps, 0);
         abi::host_resize(images.aligned_maps, 0);
         abi::host_resize(placed.input_sizes, 0);
+        abi::host_resize(placed.input_shifts, 0);
     }
     if (images.alternatives) {
         for (unsigned index = 0; index < i; ++index)

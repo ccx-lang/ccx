@@ -638,10 +638,15 @@ export typedef struct {
 } DataFixup;
 
 export typedef struct {
+    unsigned function, head, size;
+} HotLoop;
+
+export typedef struct {
     size_t size, entry_size;
     unsigned fix_count, data_fix_count;
     unsigned text_alignment; /* Additional section alignment, zero for the target default. */
-    unsigned hot_loop_first, hot_loop_size, hot_loop_frequency; /* Optional Mach-O placement request. */
+    HotLoop *hot_loops;
+    unsigned hot_loop_count;
     unsigned char bytes[MAX_NATIVE_CODE];
     Fixup fixups[MAX_FIXUPS];
     DataFixup data_fixups[MAX_DATA_RELOCS];
@@ -658,7 +663,12 @@ export typedef struct {
 
 export typedef struct {
     unsigned offset, shift;
-} ElfTextShift;
+} TextShift;
+
+export typedef struct {
+    TextShift *entries;
+    unsigned count;
+} TextShifts;
 
 /* A replacement for the same object, with its emitted text extent. */
 export typedef struct {
@@ -666,7 +676,7 @@ export typedef struct {
     size_t text_size;
     unsigned text_alignment;
     int owned;
-    ElfTextShift *shifts;
+    TextShift *shifts;
     unsigned shift_count;
 } ElfObjectAlternative;
 
@@ -680,7 +690,11 @@ export typedef struct {
     uint64_t base;
     /* Optional input_sizes slots retain the caller's sentinel for unsupported code layouts. */
     size_t *input_offsets, *input_sizes;
+    /* Optional intra-object shifts are owned by the caller producing a sidecar. */
+    TextShifts *input_shifts;
 } LinkedText;
+
+export typedef enum { MACH_LINK_OBJECTS, MACH_LINK_BUILD, MACH_LINK_COVERAGE } MachLinkMode;
 
 export typedef struct {
     uint32_t state[8];

@@ -356,7 +356,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     } else if (exe && (bare || target.format != types::OBJECT_ELF)) {
         types::ObjectImage object = {input, nullptr, 0};
         types::size_t size, offset = 0;
-        types::LinkedText text = {0, &offset, nullptr};
+        types::LinkedText text = {0, &offset, nullptr, nullptr};
         abi::pe_check_main(&target, &module);
         if (target.format == types::OBJECT_MACHO)
             abi::compile_macho_executable(&code, &module, &target, meta_map ? &map : nullptr);
@@ -389,7 +389,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         abi::host_resize(image, 0);
     } else if (meta_map) {
         int raw = !abi::strcmp(format, "bin");
-        types::LinkedText text = {exe ? abi::elf_executable_text_base() : 0, nullptr, nullptr};
+        types::LinkedText text = {exe ? abi::elf_executable_text_base() : 0, nullptr, nullptr, nullptr};
         abi::compile_with_meta_map(&code, &module, &target, exe, !abi::strcmp(format, object_output_format), &map);
         types::size_t size = code.size;
         unsigned char *image = raw ? code.bytes : abi::object_image(&target, &module, &code, exe, &size);
