@@ -35,3 +35,11 @@ int benchmark_thread_clock(void *value)
     clock->nanos = (long)(elapsed % 10000000) * 100;
     return 0;
 }
+
+int benchmark_extra_integer(const char *name, unsigned long long size, unsigned long long *result)
+{
+    (void)name;
+    (void)size;
+    (void)result;
+    return 0;
+}

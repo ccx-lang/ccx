@@ -954,7 +954,40 @@ void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
 }
 
 #test
+#mutate[has_indexed_address, comparison]
+#mutate[scan_heap_loop_effects, arithmetic, comparison, bitwise, return, unary]
+void counts_managed_accesses_and_calls_inside_the_loop_extent(void)
+{
+    types::Operation operations[6] = {0};
+    types::Block blocks[3] = {0};
+    types::Function f = {0};
+    unsigned char member[] = {1, 0, 1};
+    f.op = operations;
+    f.block = blocks;
+    f.blocks = 2;
+    f.operations = 5;
+    operations[0].kind = types::CALL;
+    operations[1].kind = types::HEAP_AT;
+    operations[2].kind = types::HEAP_LENGTH;
+    operations[3].kind = types::ICALL;
+    operations[4].kind = types::CALL;
+    operations[5].kind = types::PTRADD;
+    abi::strcpy(operations[5].args[1].name, "index");
+    blocks[0].end = blocks[1].first = 3;
+    blocks[1].end = blocks[2].first = 4;
+    blocks[2].end = 5;
+    HeapLoop effects = {0};
+    scan_heap_loop_effects(&effects, &f, member);
+    assert(effects.invalidating_calls == 1 && effects.accesses_in_loop == 1 && effects.check_alive);
+    /* A stale indexed address past the logical end is not a candidate. */
+    assert(!has_indexed_address(&f));
+    f.operations = 6;
+    assert(has_indexed_address(&f));
+}
+
+#test
 #mutate[has_heap_access, comparison]
+#mutate[restore_preheaders, arithmetic, comparison, bitwise, return, unary]
 #mutate[hoist_heap_view, arithmetic, comparison, bitwise, return, unary]
 #mutate[plan_heap_loop, arithmetic, comparison, bitwise, return, unary]
 void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
@@ -995,12 +1028,12 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     types::Operation *access = &f->op[f->def[abi::ir_value(f, "p")].order];
     access->kind = types::HEAP_AT;
     assert(!hoist_heap_view(f, &state, &graph, &loops, 0));
-    int changed = 0;
-    assert(optimize_loops(f, &state, &changed));
+    assert(restore_preheaders(f, &state, &graph, &loops));
     abi::ir_graph(&graph, f, 0);
     assert(graph.may_loop);
     loops = (LoopOrder){0};
     loop_order(&graph, &loops);
+    assert(!restore_preheaders(f, &state, &graph, &loops));
     state.heap_views = 0;
     assert(!hoist_heap_view(f, &state, &graph, &loops, 0));
     state.heap_views = 1;

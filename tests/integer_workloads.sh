@@ -43,6 +43,13 @@ mandelbrot 37 77334
 particles 11 13334401982205286859
 vm 966 10970086448919658459
 vm 0 0
+sieve_heap 1000 1344
+matmul_heap 16 1957861163699437568
+preheader_const 2 519970816
+preheader_var 2 519970816
+preheader_flat 2 553517056
+rare_inner 2 17319502709513597952
+local_mm 2 16588733333040668672
 CASES
     "$@" "$tmp/bench" fib 25 --thread-cpu > "$tmp/timed"
     awk 'NR == 1 { valid = ($0 == "75025") }

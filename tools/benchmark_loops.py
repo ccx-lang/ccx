@@ -30,6 +30,11 @@ INTEGER_TARGETS = {
 INTEGER_CASES = (
     ("fib", "34"), ("sieve", "1000000"), ("matmul", "192"), ("collatz", "250000"),
     ("sort", "200000"), ("hashmap", "80000"), ("mandelbrot", "320"), ("particles", "500"), ("vm", "2000000"),
+    ("sieve_heap", "1000000"), ("matmul_heap", "1024"),
+)
+EXTENDED_CASES = (
+    ("preheader_const", "20000"), ("preheader_var", "20000"), ("preheader_flat", "20000"),
+    ("rare_inner", "10000"), ("local_mm", "6000"),
 )
 
 
@@ -175,6 +180,11 @@ def measure_comparison(args, compiler, output, report):
             print(f"  {case}: {first:g} -> {last:g} ns, paired delta {delta:+g}, checksum {expected[case]}")
 
 
+def manifest_sources(manifest):
+    return [Path(fields[2]) for line in (ROOT / manifest).read_text().splitlines()
+            if (fields := line.split()) and fields[0] == "module"]
+
+
 def benchmark_integer(args, parser):
     system, machine, emulator = INTEGER_TARGETS[args.integer_target]
     if platform.system() != system:
@@ -183,8 +193,9 @@ def benchmark_integer(args, parser):
         parser.error(f"{args.integer_target} requires a native {machine} Mac")
     if args.rustc or (args.compare_compiler is None and args.compare_level is None):
         parser.error("integer comparison requires --compare-compiler or --compare-level")
-    args.case = args.case or INTEGER_CASES
-    if any(case not in dict(INTEGER_CASES) for case, _ in args.case):
+    workload_cases = INTEGER_CASES + EXTENDED_CASES
+    args.case = args.case or (workload_cases if args.performance_gate else INTEGER_CASES)
+    if any(case not in dict(workload_cases) for case, _ in args.case):
         parser.error("unknown integer workload")
     args.runner = args.runner or (emulator if machine != platform.machine() else None)
     resolve_runner(args.runner)
@@ -198,10 +209,7 @@ def benchmark_integer(args, parser):
     os_name = "linux" if system == "Linux" else "macos"
     manifest = Path("benchmarks") / f"integer_{os_name}.build"
     target_file = Path("targets") / f"{args.integer_target}.target"
-    inputs = [manifest, Path("benchmarks/integer.ccx"), manifest.with_suffix(".ccx"),
-              Path("tools/benchmark_loops.py"), Path("tools/benchmark_pair.py")]
-    if system == "Linux":
-        inputs += [Path("src/location.ccx"), *(Path(f"runtime/{name}.ccx") for name in ("linux", "string", "bytes"))]
+    inputs = [manifest, *manifest_sources(manifest), Path("tools/benchmark_loops.py"), Path("tools/benchmark_pair.py")]
     inputs += sorted((ROOT / "targets").glob("*"))
     metadata = {"target": args.integer_target, "inputs": [file_info(ROOT / path) for path in inputs if (ROOT / path).is_file()],
                 "compilers": {}}
@@ -222,23 +230,34 @@ def benchmark_integer(args, parser):
         inputs = metadata["inputs"]
         reference_manifest = args.output / "integer-c.build"
         reference_source = args.output / "integer-c.c"
+        managed_manifest = Path("benchmarks/integer_managed_host.build")
+        managed_source = args.output / "integer-managed-c.c"
         reference_runtime = ROOT / "benchmarks/integer_posix.c"
         reference_manifest.write_text(f"target {target_file}\nmodule benchmarks.integer benchmarks/integer.ccx\n"
                                       "entry benchmarks.integer\n")
         project = [str(args.compiler.resolve(strict=True)), "build", str(reference_manifest), "--emit=host-c",
                    "-o", str(reference_source)]
         subprocess.run(project, cwd=ROOT, check=True)
+        project_managed = [project[0], "build", str(managed_manifest), f"--target-file={target_file}",
+                           "--emit=host-c", "-o", str(managed_source)]
+        subprocess.run(project_managed, cwd=ROOT, check=True)
         clang = shutil.which(args.clang)
         if not clang:
             raise ValueError(f"C compiler not found: {args.clang}")
         clang = Path(clang).resolve(strict=True)
         paths["reference"] = args.output / "reference-c"
-        command = [str(clang), "-std=c11", "-O2", str(reference_source), str(reference_runtime),
+        command = [str(clang), "-std=c11", "-O2", str(reference_source), str(managed_source), str(reference_runtime),
                    "-o", str(paths["reference"])]
         subprocess.run(command, cwd=ROOT, check=True)
-        inputs.extend(file_info(path) for path in (reference_manifest, reference_source, reference_runtime))
+        inputs.extend(file_info(path) for path in (reference_manifest, reference_source, managed_source, reference_runtime))
+        recorded = {entry["path"] for entry in inputs}
+        for path in (managed_manifest, *manifest_sources(managed_manifest)):
+            path = ROOT / path
+            if str(path) not in recorded:
+                inputs.append(file_info(path))
         metadata["compilers"]["reference"] = file_info(clang) | {
-            "projection": project, "build": command, "version": capture(clang, "--version"),
+            "projection": project, "managed_projection": project_managed,
+            "build": command, "version": capture(clang, "--version"),
         }
     return measure_pairs(paths, args, metadata)
 
@@ -252,7 +271,7 @@ def main():
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-compiler", type=Path, help="pair each CCX level with this compiler")
     comparison.add_argument("--rustc", help="include a Rust comparison using this rustc executable")
-    parser.add_argument("--integer-target", choices=INTEGER_TARGETS, help="pair the nine standalone integer workloads")
+    parser.add_argument("--integer-target", choices=INTEGER_TARGETS, help="pair native integer workloads")
     parser.add_argument("--level", choices=("O0", "O1"), help="optimization level for the baseline integer build")
     parser.add_argument("--compare-level", choices=("O0", "O1"), help="optimization level for the second integer build")
     parser.add_argument("--case", action="append", type=case_arg, metavar="NAME=SIZE", help="select an integer workload and size")

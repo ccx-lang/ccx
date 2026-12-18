@@ -12,6 +12,7 @@ extern "C" void *benchmark_realloc(void *memory, U64 size);
 extern "C" void free(void *memory);
 extern "C" long write(int fd, const void *data, unsigned long size);
 extern "C" int benchmark_thread_clock(void *value);
+extern "C" int benchmark_extra_integer(const char *name, U64 size, U64 *result);
 
 struct Rng {
     U64 state;
@@ -430,7 +431,7 @@ int main(int argc, char **argv)
         result = particles(n);
     else if (same(name, "vm"))
         result = vm(n);
-    else
+    else if (!benchmark_extra_integer(name, n, &result))
         return 2;
     if (elapsed && (!thread_cpu_ns(&end) || end < begin))
         return 1;
