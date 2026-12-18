@@ -13,11 +13,11 @@ import tempfile
 COUNTS = {
     "aarch64-linux-lp64": {
         "fib": (41, 6), "sieve": (5, 0), "matmul": (13, 0), "collatz": (26, 0), "sort": (6, 0),
-        "hashmap": (10, 0), "mandelbrot": (27, 0), "particles": (15, 0), "vm": (251, 5),
+        "hashmap": (10, 0), "mandelbrot": (27, 0), "particles": (15, 0), "vm": (191, 5),
     },
     "aarch64-macos-lp64": {
         "fib": (25, 4), "sieve": (5, 0), "matmul": (13, 0), "collatz": (26, 0), "sort": (6, 0),
-        "hashmap": (10, 0), "mandelbrot": (24, 0), "particles": (11, 0), "vm": (237, 3),
+        "hashmap": (10, 0), "mandelbrot": (24, 0), "particles": (11, 0), "vm": (177, 3),
     },
     "riscv64-linux-lp64": {
         "fib": (40, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (53, 9), "sort": (24, 18),

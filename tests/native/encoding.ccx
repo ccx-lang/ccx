@@ -543,6 +543,49 @@ static void check_compare_branch_encodings(const char *profile)
     }
 }
 
+static void check_integer_extension_encodings(const char *profile)
+{
+    const char *names[] = {"extend.i8s", "extend.i8u", "extend.i16s", "extend.i16u", "extend.i32u"};
+    const unsigned words[] = {0x93401e2c, 0xd3401e2c, 0x93403e2c, 0xd3403e2c, 0xd3407e2c};
+    types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
+    assert(checks::parse_edited(&target, profile, 0, 0, 0, 0, 0));
+    for (unsigned i = 0; i < types::EXTEND_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules.entries[target.optimization.integer_extend[i] - 1]);
+        assert(abi::target_word(&target, rule, operands, here) == words[i]);
+    }
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_normalized_integer_extensions(void)
+{
+    check_integer_extension_encodings(arm_macos);
+    check_integer_extension_encodings(arm_linux);
+}
+
+#test[exit=1, stderr="integer extensions require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_missing_integer_extension(void)
+{
+    rejects(arm_macos, "rule extend.i8u ubfm ($0, $1, 0, 7);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid integer extension rule: extend.i8s"]
+#mutate[module target_module, comparison, unary]
+void rejects_integer_extension_without_a_source(void)
+{
+    rejects(arm_linux, "rule extend.i8s sbfm ($0, $1, 0, 7);",
+            "rule extend.i8s sbfm ($0, $0, 0, 7);", 0, 0);
+}
+
+#test[exit=1, stderr="integer extensions require AArch64 Darwin or AAPCS64 with four-byte instructions"]
+#mutate[module target_module, comparison, unary]
+void rejects_integer_extension_on_x86(void)
+{
+    rejects(x86, "opt.register.move", "opt.integer.extend", 0, 0);
+}
+
 #test
 #mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
 void encodes_compare_branch_conditions_and_displacements(void)

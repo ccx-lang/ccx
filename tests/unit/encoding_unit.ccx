@@ -357,7 +357,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
         unsigned machine, instructions, rules;
     } targets[] = {
         {"targets/aarch64-macos-lp64.target", "targets/aarch64-linux-lp64.target", 0x0100000c,
-         29 + types::MEMORY_RULES, 51 + types::MEMORY_RULES},
+         29 + types::MEMORY_RULES, 51 + types::MEMORY_RULES + types::EXTEND_RULES},
         {"targets/x86-64-macos-lp64.target", "targets/x86-64-linux-lp64.target", 0x01000007, 2, 3}
     };
     const unsigned char stub[] = {0x30, 0x1a, 0x09, 0xb0, 0x10, 0x0e, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6};
@@ -419,6 +419,7 @@ export extern "C" const char *verify_macos_targets(types::Target *target, types:
             (target->optimization.stack_adjust[types::STACK_SUBTRACT] != 0) != (i == 0) ||
             (target->optimization.stack_pair != 0) != (i == 0) ||
             (target->optimization.loop_pad != 0) != (i == 0) ||
+            (target->optimization.integer_extend[types::EXTEND_I8S] != 0) != (i == 0) ||
             zero_digest(target->optimization.digest))
             return "ARM64 Mach-O optional code generation rules";
         if (target->import_count || target->syscall_count || target->elf_reloc_count)
