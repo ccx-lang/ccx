@@ -77,8 +77,11 @@ opt.sum.i64 align 32 interleave {
 # Both widths use CMP on normalized integer registers. B.cond consumes NZCV.
 opt.compare.branch {
   insn b.cond 0x54000000 (u 4 0, s 21 2) { 0 4 0 0; 5 19 1 2; }
+  insn cmpi.shifted 0xf140001f (u 5 0, u 24 12) { 5 5 0 0; 10 12 1 12; }
   rule compare.flags cmp ($0, $1);
   rule branch.eq b.cond (0, $0);
+  rule compare.flags.immediate cmpi ($0, $1);
+  rule compare.flags.immediate.shifted cmpi.shifted ($0, $1);
   rule branch.ne b.cond (1, $0);
   rule branch.lt.s b.cond (11, $0);
   rule branch.ge.s b.cond (10, $0);

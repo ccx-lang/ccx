@@ -3082,7 +3082,21 @@ impl Emitter {
         unsigned a = t->scratch[0], b = t->scratch[1];
         unsigned reverse = op->name[0] == 'g';
         unsigned left = self->value_register(&op->args[reverse], a, OPERAND_ASSIGNED);
-        unsigned right = self->value_register(&op->args[1 - reverse], b, OPERAND_ASSIGNED);
+        const types::Value *right_value = &op->args[1 - reverse];
+        /* AArch64 gives register 31 different meanings in the two CMP forms. */
+        if (t->optimization.compare_immediate[0] && left < 31 && op->type != types::PTR &&
+            !right_value->name[0] && right_value->data.integer >= 0) {
+            types::int64_t operands[types::MAX_OPERANDS] = {left, right_value->data.integer};
+            unsigned count = sizeof t->optimization.compare_immediate / sizeof t->optimization.compare_immediate[0];
+            for (unsigned i = 0; i < count; ++i) {
+                const types::Rule *candidate = &t->rules.entries[t->optimization.compare_immediate[i] - 1];
+                if (abi::target_fits(t, candidate, operands)) {
+                    self->emit_rule(candidate, op->loc, operands[0], operands[1], 0, 0);
+                    return;
+                }
+            }
+        }
+        unsigned right = self->value_register(right_value, b, OPERAND_ASSIGNED);
         if (!self->fits_operands(rule, left, right, 0)) {
             self->move_register(op->loc, a, left);
             self->move_register(op->loc, b, right);

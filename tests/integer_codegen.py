@@ -12,12 +12,12 @@ import tempfile
 # The inclusive loop region begins at the backward branch's destination.
 COUNTS = {
     "aarch64-linux-lp64": {
-        "fib": (42, 6), "sieve": (5, 0), "matmul": (13, 0), "collatz": (27, 0), "sort": (6, 0),
-        "hashmap": (11, 0), "mandelbrot": (28, 0), "particles": (16, 0), "vm": (259, 5),
+        "fib": (41, 6), "sieve": (5, 0), "matmul": (13, 0), "collatz": (26, 0), "sort": (6, 0),
+        "hashmap": (10, 0), "mandelbrot": (27, 0), "particles": (15, 0), "vm": (251, 5),
     },
     "aarch64-macos-lp64": {
-        "fib": (26, 4), "sieve": (5, 0), "matmul": (13, 0), "collatz": (27, 0), "sort": (6, 0),
-        "hashmap": (11, 0), "mandelbrot": (25, 0), "particles": (12, 0), "vm": (245, 3),
+        "fib": (25, 4), "sieve": (5, 0), "matmul": (13, 0), "collatz": (26, 0), "sort": (6, 0),
+        "hashmap": (10, 0), "mandelbrot": (24, 0), "particles": (11, 0), "vm": (237, 3),
     },
     "riscv64-linux-lp64": {
         "fib": (40, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (59, 33), "sort": (24, 18),

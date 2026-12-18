@@ -202,6 +202,8 @@ AArch64 目标包在寄存器分配配置中用 `abi.direct.instructions` 列出
 
 在启用寄存器分配的 `-O1` 中，AArch64 Linux 和 Darwin 的 `opt.compare.branch` 可以把块末尾仅供跳转使用的比较降为相邻的 `CMP` 和 `B.cond`。分析在活跃性遍历中统计用途，包括两条边的实参以及其他块中的读取。连续的单用途布尔零值判断按极性合并，比较结果省去通用寄存器或栈槽。规范化的 i32 比较与 i64 比较共用 `compare.flags`，该规则比较完整的 64 位操作数且只写 NZCV。分支规则根据各自的有符号或无符号谓词读取 NZCV。目标在加载时校验规则绑定和短跳范围。远边超出短跳范围时，反向的短条件跳转越过无条件跳转。区块摘要进入优化缓存键，ELF 与 Mach-O 对象可分别与对应的基础目标包互链。[条件跳转回归](tests/compare_branches.sh) · [Arm A64 条件跳转](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Armv8-A%20Instruction%20Set%20Architecture.pdf#page=27)
 
+`opt.compare.branch` 可附加 `compare.flags.immediate` 和 `compare.flags.immediate.shifted` 两条规则。融合条件分支的比较按已有的操作数顺序选指，在规范化整数的右操作数是非负字面量时尝试普通 12 位和左移 12 位的编码。选中的指令继续写同一条件码，并继承原比较的源码锚点。没有规则、编码失败、指针比较或仍需保存布尔值时，沿用原降低。旧版区块可直接加载，规则随原区块参与 `-O1` 对象缓存键。[比较立即数回归](tests/compare_immediate.py)
+
 Darwin 的 `opt.move.wide` 在 `-O1` 下补充宽立即数规则。已有的单指令常量规则优先。对其余 64 位位型，宽立即数计划统计全零和全一的 16 位半字，选择 `MOVZ` 或 `MOVN` 初始化整个 X 寄存器，再用 `MOVK` 替换其余与填充值不同的半字。三条规则均保留 NZCV。加载目标包时检查每条规则是四字节指令，接受完整的寄存器编号、16 位立即数和半字位置。优化区块进入 `-O1` 缓存键，生成的 Mach-O 对象可与缺少该区块的目标包互链。`-O0` 和缺少该区块的目标包使用逐字节规则。[宽立即数回归](tests/wide_immediates.sh)
 
 Darwin 的 `opt.multiply.add` 在启用寄存器分配的 `-O1` 中合并同一基本块内相邻的同宽环绕乘法和加法。乘积仅供该加法使用时，分配器将两个乘数延长到加法取值点，发射时让 `MADD` 读两个乘数与另一个加数，并将结果写至加法的分配位置。溢出值按需装入临时寄存器。32 位合并要求目标声明统一的 i32 规范化，合并后沿用该规范化。目标规则提供单条四字节指令并接受四个完整寄存器编号，按对应位宽读取三个源寄存器，只写结果并保留 NZCV。`-O1` 缓存区分该区块，Mach-O 对象可与原目标包互链。[整数乘加回归](tests/multiply_add.sh)

@@ -510,6 +510,19 @@ static void check_compare_branch_encodings(const char *profile)
     types::int64_t operands[types::MAX_OPERANDS] = {12, 17};
     assert(abi::target_word(&target, padding, operands, here) == 0xd503201f);
     assert(abi::target_word(&target, compare, operands, here) == 0xeb11019f);
+    const types::Rule *plain = abi::target_rule(&target, "compare.flags.immediate");
+    const types::Rule *shifted = abi::target_rule(&target, "compare.flags.immediate.shifted");
+    assert(plain && plain == &target.rules.entries[target.optimization.compare_immediate[0] - 1]);
+    assert(shifted && shifted == &target.rules.entries[target.optimization.compare_immediate[1] - 1]);
+    assert((target.optimization.move_wide[types::MOVE_WIDE_ZERO] != 0) == !abi::strcmp(profile, arm_macos));
+    operands[1] = 4095;
+    assert(abi::target_word(&target, plain, operands, here) == 0xf13ffd9f);
+    assert(!abi::target_fits(&target, shifted, operands));
+    operands[1] = 4096;
+    assert(!abi::target_fits(&target, plain, operands));
+    assert(abi::target_word(&target, shifted, operands, here) == 0xf140059f);
+    operands[1] = 4097;
+    assert(!abi::target_fits(&target, shifted, operands));
     const char *names[] = {"branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"};
     unsigned conditions[] = {0, 1, 11, 10, 3, 2};
     for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
