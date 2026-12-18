@@ -3183,8 +3183,10 @@ static unsigned cold_loop_exit(const types::Module *m, const types::Function *f,
     return f->blocks;
 }
 
-static unsigned scheduled_block(unsigned slot, unsigned moved)
+static unsigned scheduled_block(unsigned slot, unsigned moved, unsigned guarded_first, const types::uint16_t *order)
 {
+    if (slot >= guarded_first)
+        return order[slot];
     if (slot == moved)
         return moved + 2;
     if (slot > moved && slot <= moved + 2)
@@ -3201,15 +3203,110 @@ static int cold_loop_layout_supported(const types::Target *target)
         branch_growth_preserves_relocations(target, target->text_align);
 }
 
-static unsigned cold_block_order(const types::Module *m, const types::Function *f, const types::Target *target,
-                                 const CompareBranch *branches, BlockFrequency *flow, unsigned layout_first, unsigned *cold)
+static int only_machine_predecessor(const types::IRGraph *graph, unsigned block, unsigned source)
 {
+    unsigned edge = graph->incoming[block];
+    return edge && (edge - 1) / 2 == source && !graph->next[edge - 1];
+}
+
+/* Keep a linear loop hot path together, followed by its return and private
+   traps. Match successors in the verified CFG because the latch and guard
+   arms can be separated in IR order. */
+static void guarded_loop_order(const types::Module *m, const types::Function *f, const types::Target *target,
+                               const CompareBranch *branches, BlockFrequency *flow, unsigned *guarded_first,
+                               types::uint16_t *order)
+{
+    if (!branches || f->check_count || f->blocks < 6)
+        return;
+    types::IRGraph graph;
+    int have_graph = 0;
+    for (unsigned head = 1; head + 4 < f->blocks; ++head) {
+        if (!branches[head].false_condition)
+            continue;
+        const types::Operation *entry = &f->op[f->block[head - 1].end - 1];
+        if (entry->kind != types::BR || entry->payload.edges[0].block != head + 1)
+            continue;
+        const types::Operation *test = &f->op[f->block[head].end - 1];
+        const types::Edge *yes = &test->payload.edges[0], *no = &test->payload.edges[1];
+        unsigned first = head + 2;
+        if (yes->argc || no->argc || (yes->block == first) == (no->block == first))
+            continue;
+        unsigned exit = (yes->block == first ? no->block : yes->block) - 1;
+        if (exit <= head + 1 || f->op[f->block[exit].end - 1].kind != types::RET)
+            continue;
+        if (!have_graph) {
+            if (!cold_loop_layout_supported(target))
+                return;
+            abi::ir_graph(&graph, f, 1);
+            have_graph = 1;
+        }
+        if (!only_machine_predecessor(&graph, exit, head))
+            continue;
+        unsigned char visited[types::MAX_BLOCKS] = {0}, traps[types::MAX_BLOCKS] = {0};
+        unsigned slot = head + 1, cold_count = 0, previous = head, block = first - 1;
+        /* Reserve one jump per retargeted conditional in case it needs
+           relaxation. The original header already had a fallthrough. */
+        int jump_budget = -1;
+        while (block > head && block != exit && !visited[block] &&
+               only_machine_predecessor(&graph, block, previous)) {
+            visited[block] = 1;
+            order[slot++] = (types::uint16_t)block;
+            const types::Operation *term = &f->op[f->block[block].end - 1];
+            previous = block;
+            if (term->kind == types::BR) {
+                unsigned next = term->payload.edges[0].block - 1;
+                if (next == head)
+                    break;
+                if (term->payload.edges[0].argc)
+                    break;
+                jump_budget += next != block + 1;
+                block = next;
+                continue;
+            }
+            if (!branches[block].false_condition)
+                break;
+            unsigned preferred = preferred_edge(m, f, flow, block);
+            if (!preferred || term->payload.edges[0].argc || term->payload.edges[1].argc)
+                break;
+            unsigned cold = term->payload.edges[2 - preferred].block - 1;
+            if (cold <= head || !only_machine_predecessor(&graph, cold, block) ||
+                f->op[f->block[cold].end - 1].kind != types::UNREACHABLE)
+                break;
+            unsigned hot = term->payload.edges[preferred - 1].block - 1;
+            /* Without an adjacent successor, the ordinary guard needs
+               two forced jumps. The new guard needs at most one. */
+            jump_budget += (cold == block + 1 || hot == block + 1) ? -1 : 1;
+            traps[cold] = 1;
+            ++cold_count;
+            block = hot;
+        }
+        const types::Operation *latch = &f->op[f->block[previous].end - 1];
+        unsigned edge = graph.incoming[head], back = graph.next[edge - 1];
+        if (jump_budget < 0 || !cold_count || slot + 1 + cold_count != f->blocks ||
+            latch->kind != types::BR || latch->payload.edges[0].block != head + 1 ||
+            !back || graph.next[back - 1])
+            continue;
+        *guarded_first = head + 1;
+        order[slot++] = (types::uint16_t)exit;
+        for (unsigned b = head + 1; b < f->blocks; ++b)
+            if (traps[b])
+                order[slot++] = (types::uint16_t)b;
+        return;
+    }
+}
+
+static unsigned cold_block_order(const types::Module *m, const types::Function *f, const types::Target *target,
+                                 const CompareBranch *branches, BlockFrequency *flow, unsigned layout_first,
+                                 unsigned *cold, unsigned *guarded_first, types::uint16_t *order)
+{
+    *guarded_first = f->blocks;
     if (layout_first == f->blocks) {
         *cold = cold_diamond_arm(m, f, branches, flow);
         if (*cold == f->blocks && !f->check_count) {
             unsigned latch = cold_loop_exit(m, f, branches, flow);
             if (latch != f->blocks && cold_loop_layout_supported(target))
                 return latch;
+            guarded_loop_order(m, f, target, branches, flow, guarded_first, order);
         }
     }
     return f->blocks;
@@ -3321,12 +3418,12 @@ static unsigned machine_aligned_head(const Emitter *emitter, const types::Module
 static void record_hot_loop(types::HotLoop *loop, const types::Code *code,
                             const types::Function *f, const BlockFrequency *flow,
                             const types::size_t *offsets, const MachineBranch *pending, unsigned jumps,
-                            unsigned layout_first, unsigned layout_end)
+                            unsigned layout_first, unsigned layout_end, unsigned guarded_suffix)
 {
     unsigned highest = 0;
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned end = flow->loop_end[b], frequency = flow->executions[b];
-        if (!end || frequency < 8 * FLOW_ENTRY || frequency <= highest ||
+        if (!end || end > guarded_suffix || frequency < 8 * FLOW_ENTRY || frequency <= highest ||
             (b < layout_end && end > layout_first))
             continue;
         unsigned first_byte = relaxed_offset(pending, jumps, (unsigned)offsets[b]);
@@ -4143,15 +4240,18 @@ impl Emitter {
         unsigned layout_first = preheader;
         unsigned terminal = terminal_layout(m, f, branches, &frequencies, &layout_first);
         MachineColdBlock cold = {f->blocks, 0, 0, 0};
-        unsigned moved = cold_block_order(m, f, t, branches, &frequencies, layout_first, &cold.block);
+        unsigned guarded_first;
+        types::uint16_t order[types::MAX_BLOCKS];
+        unsigned moved = cold_block_order(m, f, t, branches, &frequencies, layout_first,
+                                          &cold.block, &guarded_first, order);
         unsigned terminal_branch = 0, terminal_pending = 0, layout_spans[4] = {0}, entry_gap = 0;
         const MachineBranch *loop_branch = nullptr;
         const types::uint8_t no_bindings[MACHINE_ARITHMETIC_INPUTS] = {0};
         for (unsigned slot = 0; slot < f->blocks; ++slot) {
-            b = scheduled_block(slot, moved);
+            b = scheduled_block(slot, moved, guarded_first, order);
             const CompareBranch *branch = branches ? &branches[b] : nullptr;
             unsigned fallthrough = m->optimization == types::OPT_BASIC && slot + 1 < f->blocks
-                ? scheduled_block(slot + 1, moved) : f->blocks;
+                ? scheduled_block(slot + 1, moved, guarded_first, order) : f->blocks;
             offsets[b] = self->code->size;
             if (b == cold.block)
                 cold.first = self->machine->count;
@@ -4261,7 +4361,7 @@ impl Emitter {
         self->bind_block_offsets(pending, jump_count, offsets, first_fix, &cold);
         if (hot_loop && moved == f->blocks && cold.block == f->blocks && terminal == TERMINAL_KEEP) {
             hot_loop_frequencies(&frequencies, f, m->attributes);
-            record_hot_loop(hot_loop, self->code, f, &frequencies, offsets, pending, jump_count, preheader + 1, layout_exit);
+            record_hot_loop(hot_loop, self->code, f, &frequencies, offsets, pending, jump_count, preheader + 1, layout_exit, guarded_first);
         }
         if (terminal_branch)
             fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);

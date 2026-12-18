@@ -114,6 +114,10 @@ case "$target" in
             "$ccx" build "$tmp/trap-loop.build" -O0 -o "$tmp/trap-loop-O0"
             "$ccx" build "$tmp/trap-loop.build" -O1 -o "$tmp/trap-loop-O1"
             python3 tests/trap_loop_layout.py --execute "$tmp/trap-loop-O1" "$tmp/trap-loop-O0" ${runner:+"$runner"}
+            sed 's/trap_loop_layout/single_loop_trap_layout/g' "$tmp/trap-loop.build" > "$tmp/single-trap.build"
+            "$ccx" build "$tmp/single-trap.build" -O0 -o "$tmp/single-trap-O0"
+            "$ccx" build "$tmp/single-trap.build" -O1 -o "$tmp/single-trap-O1"
+            python3 tests/trap_loop_layout.py --execute-single "$tmp/single-trap-O1" "$tmp/single-trap-O0" ${runner:+"$runner"}
         fi
         python3 tests/rare_inner_spills.py "$ccx" "$target" "$tmp"
         if [ "$runnable" = 1 ]; then
