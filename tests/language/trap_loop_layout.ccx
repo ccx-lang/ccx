@@ -62,9 +62,13 @@ static U64 stored(U64 reps, U64 limit)
 
 export int main(int argc, char **argv)
 {
-    U64 reps = argc > 1 ? 1 : 0;
-    U64 limit = argc > 2 ? 0 : 2048;
+    bool repeat = argc > 2 && argv[2][0] == 'r';
+    U64 reps = repeat ? 3 : (argc > 1 ? 1 : 0);
+    U64 limit = argc > 2 && !repeat ? 0 : 2048;
+    U64 sum;
     if (argc > 1 && argv[1][0] == 'l')
-        return (int)(logged(reps, limit) & 63);
-    return (int)(stored(reps, limit) & 63);
+        sum = logged(reps, limit);
+    else
+        sum = stored(reps, limit);
+    return write(1, &sum, sizeof sum) == sizeof sum ? 0 : 2;
 }
