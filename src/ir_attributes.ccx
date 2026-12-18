@@ -1411,6 +1411,12 @@ extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, 
     set(pool, *owner, bytes(pool, spelling, (unsigned)abi::strlen(spelling), loc), value, loc);
 }
 
+extern "C" void ir_meta_mark_cold_block(types::Module *module, types::Block *block)
+{
+    ir_meta_set_fact(module_pool(module), &block->anchor, types::META_BLOCK, "hint.cold",
+                     (types::MetaValue){types::META_BOOL, 0, 1, 0}, block->loc);
+}
+
 extern "C" unsigned ir_meta_loop_id(const types::MetaPool *pool, unsigned id)
 {
     if (entity(pool, id) != types::META_BLOCK)

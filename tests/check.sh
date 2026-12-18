@@ -2200,8 +2200,10 @@ run_source_trap()
     trap_profile=$1
     trap_signal=$2
     shift 2
-    "$ccx" --target="$trap_profile" -O1 --emit=exe tests/language/unreachable.ccx -o "$tmp/unreachable-$trap_profile"
-    expect_trap "$trap_signal" "$@" "$tmp/unreachable-$trap_profile"
+    for optimization in -O0 -O1; do
+        "$ccx" --target="$trap_profile" "$optimization" --emit=exe tests/language/unreachable.ccx -o "$tmp/unreachable-$trap_profile"
+        expect_trap "$trap_signal" "$@" "$tmp/unreachable-$trap_profile"
+    done
 }
 
 if find_linux_runner riscv64; then

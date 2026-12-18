@@ -1012,8 +1012,8 @@ static void block_frequency(BlockFrequency *flow, const types::Function *f, cons
         --no;
         const types::Operation *term = &f->op[f->block[b].end - 1];
         types::uint64_t weights[2];
-        if (abi::ir_meta_branch_hint(attributes, term->anchor, f->block[yes].anchor, f->block[no].anchor, weights)) {
-            flow->guided = 1;
+        int hint = abi::ir_meta_branch_hint(attributes, term->anchor, f->block[yes].anchor, f->block[no].anchor, weights);
+        if (hint) {
             unsigned cold_edge = weights[0] > weights[1];
             unsigned cold = cold_edge ? no : yes;
             if (flow->nested && unique_region_entry(&graph, &dominance, cold, 2 * b + cold_edge))
@@ -1033,7 +1033,12 @@ static void block_frequency(BlockFrequency *flow, const types::Function *f, cons
                 flow->preference[b] = 2;
             continue;
         }
-        flow->share[b] = scaled_share(weights[0], weights[1]);
+        unsigned share = scaled_share(weights[0], weights[1]);
+        /* A hint that yields the same flow as the static estimator adds no
+           guidance for a preserved-only pool. Keep its layout preference. */
+        if (hint && yes != no && share != static_share(f, term, yes, no, flow->share[b]))
+            flow->guided = 1;
+        flow->share[b] = share;
         if (weights[0] != weights[1])
             flow->preference[b] = weights[0] > weights[1] ? 1 : 2;
     }

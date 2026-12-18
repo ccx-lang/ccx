@@ -108,6 +108,8 @@ for name in stable_after_call maybe_access later_preheader trap_at_access; do
     test "$(grep -c ' = heap.length ' "$tmp/function.ir")" -eq 1
     test "$(grep -c 'call .* @__ccx_heap_data(' "$tmp/function.ir")" -eq 1
     test "$(grep -c '^  unreachable$' "$tmp/function.ir")" -eq 1
+    awk '/^ccx\.heap\.checked\.[0-9]+ !hint\.cold\(true\):$/ && getline { found += $0 == "  unreachable" }
+         END { exit found != 1 }' "$tmp/function.ir"
     if grep -q ' = heap.at ' "$tmp/function.ir"; then exit 1; fi
     if [ "$name" = stable_after_call ]; then
         # An allocation of Cell gives the snapshot its constant 12-byte stride.
@@ -129,7 +131,8 @@ test "$(grep -c ' = heap.at ' "$tmp/function.ir")" -eq 2
 sed -n '/^local func @ccx\.module\.tests\.heap_loop_hoist\.returned_owner_after_call(/,/^}/p' "$tmp/heap_loop.ir" > "$tmp/function.ir"
 test "$(grep -c ' = heap.at ' "$tmp/function.ir")" -eq 1
 "$ccx" --target="$target" --emit=ir --ir-meta=none -O0 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_unoptimized.ir"
-"$ccx" --emit=ir --ir-meta=code -O1 "$tmp/heap_unoptimized.ir" -o "$tmp/heap_text.ir"
+"$ccx" --target="$target" --emit=ir --ir-meta=code -O0 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_unoptimized_code.ir"
+"$ccx" --emit=ir --ir-meta=code -O1 "$tmp/heap_unoptimized_code.ir" -o "$tmp/heap_text.ir"
 cmp "$tmp/heap_loop.ir" "$tmp/heap_text.ir"
 "$ccx" --target="$target" --emit=ir --ir-meta=origin -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_origin.ir"
 "$ccx" --emit=ir --ir-meta=code -O0 "$tmp/heap_origin.ir" -o "$tmp/heap_code.ir"
@@ -137,6 +140,18 @@ cmp "$tmp/heap_text.ir" "$tmp/heap_code.ir"
 "$ccx" --emit=ir --ir-meta=none -O0 "$tmp/heap_text.ir" -o "$tmp/heap_core.ir"
 "$ccx" --emit=ir --ir-meta=none -O0 "$tmp/heap_origin.ir" -o "$tmp/heap_stripped.ir"
 cmp "$tmp/heap_core.ir" "$tmp/heap_stripped.ir"
+"$ccx" --emit=ir --ir-meta=none -O1 "$tmp/heap_unoptimized.ir" -o "$tmp/heap_unoptimized_core.ir"
+cmp "$tmp/heap_core.ir" "$tmp/heap_unoptimized_core.ir"
+case "$target" in
+    x86-64-*)
+        # Marking a bare trap agrees with the static estimate. It should not
+        # switch a preserved-only register pool away from its static allocator.
+        sed 's/ !hint.cold(true)//g' "$tmp/heap_text.ir" > "$tmp/heap_no_cold.ir"
+        "$ccx" --emit=obj -O1 "$tmp/heap_text.ir" -o "$tmp/heap_with_cold.o"
+        "$ccx" --emit=obj -O1 "$tmp/heap_no_cold.ir" -o "$tmp/heap_no_cold.o"
+        cmp "$tmp/heap_with_cold.o" "$tmp/heap_no_cold.o"
+        ;;
+esac
 "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/heap_text.ir" -o "$tmp/heap_reoptimized.ir"
 if grep -q '^ccx\.bound\.fast\.' "$tmp/heap_reoptimized.ir"; then exit 1; fi
 
