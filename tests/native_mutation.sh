@@ -347,7 +347,7 @@ result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95)
 # Targets may partition these mutants differently as their emitted sizes differ.
 expect_rows '^Baseline: 128 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (660 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 95% (668 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'

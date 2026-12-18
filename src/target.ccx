@@ -329,40 +329,6 @@ static void parse_vector_sum(types::Target *t, types::Parser *p)
     t->optimization.vector_sum_interleave = (unsigned)interleave;
 }
 
-static void parse_compare_branch(types::Target *t, types::Parser *p)
-{
-    static const char *const names[types::BRANCH_CONDITIONS] = {
-        "branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"
-    };
-    source::Location loc = p->loc;
-    unsigned first = t->rules.count;
-    if (!t->normalize_i32 || t->text_align != 4)
-        abi::fail(loc, "compare branches require normalized i32 and four-byte alignment", t->name);
-    abi::expect(p, "{");
-    while (abi::take(p, "insn"))
-        parse_instruction(t, p);
-    while (abi::take(p, "rule"))
-        parse_rule(t, p);
-    abi::expect(p, "}");
-    if (t->rules.count != first + 1 + types::BRANCH_CONDITIONS)
-        abi::fail(loc, "compare branches require exactly their own rules", t->name);
-    const types::Rule *compare = abi::target_rule(t, "compare.flags");
-    types::int64_t operands[types::MAX_OPERANDS] = {t->scratch[0], t->scratch[1]};
-    if (!compare || compare < &t->rules.entries[first] || compare->count != 1 || rule_inputs(t, compare) != 3 ||
-        abi::target_bytes(t, compare) != 4 || !abi::target_fits(t, compare, operands))
-        abi::fail(loc, "invalid flag-setting compare rule", t->name);
-    t->optimization.compare_flags = (types::uint16_t)(compare - t->rules.entries + 1);
-    for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
-        const types::Rule *branch = abi::target_rule(t, names[i]);
-        types::int64_t backward[types::MAX_OPERANDS] = {-1048576}, forward[types::MAX_OPERANDS] = {1048572};
-        if (!branch || branch < &t->rules.entries[first] || branch->count != 1 || rule_inputs(t, branch) != 1 ||
-            abi::target_bytes(t, branch) != 4 || !abi::target_fits(t, branch, backward) ||
-            !abi::target_fits(t, branch, forward))
-            abi::fail(loc, "invalid flag-based conditional branch rule", names[i]);
-        t->optimization.compare_branch[i] = (types::uint16_t)(branch - t->rules.entries + 1);
-    }
-}
-
 static unsigned parse_optimization_rules(types::Target *t, types::Parser *p)
 {
     unsigned first = t->rules.count;
@@ -380,6 +346,49 @@ static int single_word_rule(const types::Target *t, const types::Rule *rule, uns
 {
     return rule && rule >= &t->rules.entries[first] && rule->count == 1 && rule_inputs(t, rule) == inputs &&
            abi::target_bytes(t, rule) == 4 && abi::target_fits(t, rule, upper);
+}
+
+static void parse_compare_branch(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::BRANCH_CONDITIONS] = {
+        "branch.eq", "branch.ne", "branch.lt.s", "branch.ge.s", "branch.lt.u", "branch.ge.u"
+    };
+    source::Location loc = p->loc;
+    if (!t->normalize_i32 || t->text_align != 4)
+        abi::fail(loc, "compare branches require normalized i32 and four-byte alignment", t->name);
+    unsigned first = parse_optimization_rules(t, p);
+    unsigned base = first + 1 + types::BRANCH_CONDITIONS;
+    unsigned immediate_count = sizeof t->optimization.compare_immediate / sizeof t->optimization.compare_immediate[0];
+    if (t->rules.count != base && t->rules.count != base + immediate_count)
+        abi::fail(loc, "compare branches require exactly their own rules", t->name);
+    const types::Rule *compare = abi::target_rule(t, "compare.flags");
+    types::int64_t operands[types::MAX_OPERANDS] = {t->scratch[0], t->scratch[1]};
+    if (!compare || compare < &t->rules.entries[first] || compare->count != 1 || rule_inputs(t, compare) != 3 ||
+        abi::target_bytes(t, compare) != 4 || !abi::target_fits(t, compare, operands))
+        abi::fail(loc, "invalid flag-setting compare rule", t->name);
+    t->optimization.compare_flags = (types::uint16_t)(compare - t->rules.entries + 1);
+    for (unsigned i = 0; i < types::BRANCH_CONDITIONS; ++i) {
+        const types::Rule *branch = abi::target_rule(t, names[i]);
+        types::int64_t backward[types::MAX_OPERANDS] = {-1048576}, forward[types::MAX_OPERANDS] = {1048572};
+        if (!branch || branch < &t->rules.entries[first] || branch->count != 1 || rule_inputs(t, branch) != 1 ||
+            abi::target_bytes(t, branch) != 4 || !abi::target_fits(t, branch, backward) ||
+            !abi::target_fits(t, branch, forward))
+            abi::fail(loc, "invalid flag-based conditional branch rule", names[i]);
+        t->optimization.compare_branch[i] = (types::uint16_t)(branch - t->rules.entries + 1);
+    }
+    if (t->rules.count == base)
+        return;
+    for (unsigned i = 0; i < immediate_count; ++i) {
+        const char *name = i ? "compare.flags.immediate.shifted" : "compare.flags.immediate";
+        const types::Rule *rule = abi::target_rule(t, name);
+        operands[1] = i ? 0xfff000 : 0xfff;
+        if (!single_word_rule(t, rule, first, 3, operands))
+            abi::fail(loc, "invalid flag-setting immediate compare rule", name);
+        const types::Instruction *insn = &t->instructions.entries[rule->steps[0].instruction];
+        if (insn->implicit_uses || insn->implicit_clobbers)
+            abi::fail(loc, "immediate compare rule uses implicit registers", name);
+        t->optimization.compare_immediate[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
 }
 
 static void parse_move_wide(types::Target *t, types::Parser *p)
