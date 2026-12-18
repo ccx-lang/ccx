@@ -3173,7 +3173,28 @@ static void plan_machine_edge_copies(MachineEdgeCopyPlan *plan, unsigned argc,
 
 static void cast_value(Emitter *emitter, const types::Operation *op)
 {
-    unsigned reg = emitter->target->scratch[0];
+    const types::Target *t = emitter->target;
+    unsigned reg = t->scratch[0];
+    if (emitter->optimization == types::OPT_BASIC && t->optimization.integer_extend[types::EXTEND_I8S]) {
+        static const char *const names[types::EXTEND_RULES] = {
+            "narrow.i8s", "narrow.i8u", "narrow.i16s", "narrow.i16u", "zext"
+        };
+        for (unsigned i = 0; i < types::EXTEND_RULES; ++i) {
+            if (abi::strcmp(op->name, names[i]))
+                continue;
+            const types::Rule *rule = &t->rules.entries[t->optimization.integer_extend[i] - 1];
+            unsigned source = emitter->value_register(&op->args[0], reg,
+                emitter->locations ? OPERAND_ASSIGNED : OPERAND_SCRATCH);
+            unsigned result = emitter->assigned_register(op->result, reg);
+            if (!emitter->fits_operands(rule, result, source, 0)) {
+                emitter->move_register(op->args[0].loc, reg, source);
+                result = source = reg;
+            }
+            emitter->emit_rule(rule, op->loc, result, source, 0, 0);
+            emitter->write_location(op->loc, op->result, result);
+            return;
+        }
+    }
     emitter->read_value(&op->args[0], reg);
     if (!abi::strcmp(op->name, "zext")) {
         emitter->emit("zext.i64.high", op->loc, reg, 0);

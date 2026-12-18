@@ -607,6 +607,29 @@ static void parse_indexed_memory(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_integer_extensions(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::EXTEND_RULES] = {
+        "extend.i8s", "extend.i8u", "extend.i16s", "extend.i16u", "extend.i32u"
+    };
+    source::Location loc = p->loc;
+    if ((!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t)) || t->text_align != 4)
+        abi::fail(loc, "integer extensions require AArch64 Darwin or AAPCS64 with four-byte instructions", t->name);
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + types::EXTEND_RULES)
+        abi::fail(loc, "integer extensions require exactly their own rules", t->name);
+    const types::int64_t scratch[types::MAX_OPERANDS] = {t->scratch[0], t->scratch[0]};
+    for (unsigned i = 0; i < types::EXTEND_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first, 3, scratch))
+            abi::fail(loc, "invalid integer extension rule", names[i]);
+        const types::Instruction *insn = &t->instructions.entries[rule->steps[0].instruction];
+        if (insn->implicit_uses || insn->implicit_clobbers)
+            abi::fail(loc, "integer extension rule uses implicit registers", names[i]);
+        t->optimization.integer_extend[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
 static void parse_target_optimizations(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
@@ -652,6 +675,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
     }
     if (abi::take(p, "opt.register.move"))
         parse_optimized_register_move(t, p);
+    if (abi::take(p, "opt.integer.extend"))
+        parse_integer_extensions(t, p);
     if (p->token_start != optimization) {
         types::Digest digest;
         abi::digest_init(&digest);
