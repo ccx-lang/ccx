@@ -1378,22 +1378,29 @@ extern "C" int ir_meta_align_loop(const types::MetaPool *pool, unsigned block)
     return hint && hint->a;
 }
 
-extern "C" unsigned ir_meta_preferred_edge(const types::MetaPool *pool, unsigned branch,
-                                           unsigned true_block, unsigned false_block)
+extern "C" int ir_meta_branch_hint(const types::MetaPool *pool, unsigned branch,
+                                  unsigned true_block, unsigned false_block, types::uint64_t *weights)
 {
     const types::MetaValue *weight = named_attachment(pool, branch, "hint.prob");
-    if (weight && weight->a != weight->b)
-        return weight->a > weight->b ? 1 : 2;
+    if (weight && weight->a != weight->b) {
+        weights[0] = weight->a;
+        weights[1] = weight->b;
+        return 1;
+    }
     const types::MetaValue *yes = named_attachment(pool, true_block, "hint.cold");
     const types::MetaValue *no = named_attachment(pool, false_block, "hint.cold");
     int cold_yes = yes && yes->a, cold_no = no && no->a;
-    if (cold_yes != cold_no)
-        return cold_yes ? 2 : 1;
-    yes = named_attachment(pool, true_block, "prof.count");
-    no = named_attachment(pool, false_block, "prof.count");
-    if (yes && no && yes->a && no->a && yes->a != no->a)
-        return yes->a > no->a ? 1 : 2;
-    return 0;
+    if (cold_yes == cold_no)
+        return 0;
+    weights[0] = cold_yes ? 1 : 1023;
+    weights[1] = cold_no ? 1 : 1023;
+    return 1;
+}
+
+extern "C" types::uint64_t ir_meta_block_count(const types::MetaPool *pool, unsigned block)
+{
+    const types::MetaValue *count = named_attachment(pool, block, "prof.count");
+    return count ? count->a : 0;
 }
 
 extern "C" void ir_meta_set_fact(types::MetaPool *pool, types::uint32_t *owner, types::MetaEntity kind,

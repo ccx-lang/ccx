@@ -144,6 +144,14 @@ def check_source(compiler, root, target):
         ir.write_text(original_ir.replace("b1, b2", "b1, b2 !hint.prob(7:1)", 1))
         run(compiler, "--input=ir", "-O1", "--emit=exe", option, ir, "-o", roundtrip)
         assert roundtrip.read_bytes() == exe.read_bytes()
+        ir.write_text(original_ir.replace("b1, b2", "b1, b2 !hint.prob(1:1)", 1))
+        run(compiler, "--input=ir", "-O1", "--emit=exe", option, ir, "-o", roundtrip)
+        assert roundtrip.read_bytes() == binary.read_bytes()
+        ir.write_text(original_ir.replace(
+            "b1, b2", "b1, b2 !hint.prob(18446744073709551615:18446744073709551614)", 1
+        ))
+        run(compiler, "--input=ir", "-O1", "--emit=exe", option, ir, "-o", roundtrip)
+        assert roundtrip.read_bytes() == exe.read_bytes()
 
         for weights in (((5, 1),), ((5, 3), (7, 3))):
             write_samples(samples, meta, weights)

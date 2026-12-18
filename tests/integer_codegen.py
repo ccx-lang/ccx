@@ -21,7 +21,7 @@ COUNTS = {
     },
     "riscv64-linux-lp64": {
         "fib": (40, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (53, 9), "sort": (24, 18),
-        "hashmap": (36, 22), "mandelbrot": (67, 13), "particles": (31, 16), "vm": (476, 261),
+        "hashmap": (36, 22), "mandelbrot": (66, 13), "particles": (31, 16), "vm": (476, 261),
     },
     "x86-64-linux-lp64": {
         "fib": (40, 6), "sieve": (31, 3), "matmul": (45, 17), "collatz": (66, 20), "sort": (22, 7),

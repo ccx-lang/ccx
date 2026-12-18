@@ -89,6 +89,16 @@ case "$target" in
         source=tests/language/heap_loop_hoist.ccx
         "$ccx" --target="$target" -O1 --emit=obj --meta-map="$tmp/heap.map" "$source" -o "$tmp/heap.o"
         python3 tests/heap_loop_stack.py "$tmp/heap.o" "$tmp/heap.map" "$target" "$source"
+        python3 tests/rare_inner_spills.py "$ccx" "$target" "$tmp"
+        if [ "$runnable" = 1 ]; then
+            sed -e 's/tests\.heap_loop_hoist/tests.rare_inner_spills/g' \
+                -e 's|tests/language/heap_loop_hoist.ccx|tests/language/rare_inner_spills.ccx|' \
+                "$loop_manifest" > "$tmp/rare-inner.build"
+            printf '%s\n' 'module runtime.heap_hosted runtime/heap_hosted.ccx' 'link runtime.heap_hosted' \
+                >> "$tmp/rare-inner.build"
+            "$ccx" build "$tmp/rare-inner.build" -O1 --profile="$tmp/rare-inner.profile" -o "$tmp/rare-inner"
+            expect_42 "$tmp/rare-inner"
+        fi
         ;;
 esac
 
