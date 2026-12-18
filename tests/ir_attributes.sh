@@ -5,6 +5,61 @@ ccx=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
+cat > "$tmp/cold-source.ccx" <<'SOURCE'
+module tests.cold_frontend;
+extern "C" void observe(void);
+#attr[noreturn] extern "C" void stop(void);
+
+extern "C" int explicit_trap(int flag)
+{
+    if (flag) {
+        observe();
+        unreachable();
+    }
+    return 42;
+}
+
+export int view_check(span int view, unsigned index)
+{
+    return view[index];
+}
+
+extern "C" unsigned unevaluated(int flag)
+{
+    unsigned width = sizeof((unreachable(), 42));
+    if (flag)
+        stop();
+    return width;
+}
+
+struct Holder { heap int value; };
+static unsigned width = sizeof((unreachable(), 42));
+export unsigned observed_width(void) { return width; }
+
+export int assign_with_probe(span int values, unsigned index)
+{
+    heap struct Holder records[16];
+    heap int replacement[1];
+    records[values[index] + sizeof((unreachable(), 42)) - 4].value = replacement;
+    return 42;
+}
+SOURCE
+for level in 0 1; do
+    "$ccx" --target=aarch64-linux-lp64 "-O$level" --emit=ir --ir-meta=code "$tmp/cold-source.ccx" -o "$tmp/cold-code.ir"
+    test "$(grep -Fc '!hint.cold(true)' "$tmp/cold-code.ir")" -eq 3
+    grep -Fxq 'local global @ccx.module.tests.cold_frontend.width data 4, 4 = {4};' "$tmp/cold-code.ir"
+    awk '/^func @explicit_trap\(/ { kind = 1 }
+         /^func @ccx\.module\.tests\.cold_frontend\.view_check\(/ { kind = 2 }
+         /^func @ccx\.module\.tests\.cold_frontend\.assign_with_probe\(/ { kind = 3 }
+         /^}/ { kind = 0 }
+         /^[^ ]/ { cold = / !hint\.cold\(true\):$/ }
+         /^  unreachable$/ && cold { seen[kind]++ }
+         END { exit !(seen[1] == 1 && seen[2] == 1 && seen[3] == 1) }' "$tmp/cold-code.ir"
+    "$ccx" --target=aarch64-linux-lp64 "-O$level" --emit=ir --ir-meta=origin "$tmp/cold-source.ccx" -o "$tmp/cold-origin.ir"
+    "$ccx" -O0 --emit=ir --ir-meta=code "$tmp/cold-origin.ir" -o "$tmp/cold-roundtrip.ir"
+    cmp "$tmp/cold-code.ir" "$tmp/cold-roundtrip.ir"
+done
+
 cat > "$tmp/nodes" <<'IR'
 !90 = x.references {all: [!8, !9, !7], global: @table, primary: @main}
 !8 = distinct x.identity {friend: !7}

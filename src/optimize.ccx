@@ -3461,9 +3461,10 @@ static void heap_block_name(const types::Function *f, char *label, unsigned *ser
     } while (abi::ir_block(f, label) >= 0);
 }
 
-static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, types::MetaPool *attributes, int fast_memcpy)
+static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, types::Module *module, int fast_memcpy)
 {
     Rewrite out = {0};
+    types::MetaPool *attributes = module->attributes;
     unsigned next = 0, serial = 0;
     types::Block *blocks = abi::host_resize(nullptr, plan->blocks * sizeof *blocks);
     types::Block trap = {0};
@@ -3550,6 +3551,7 @@ static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, types::M
     types::Operation *failure = append_operation(&out, types::UNREACHABLE, types::VOID, trap.loc);
     synthesize_operation(attributes, failure, 0);
     trap.end = out.op_count;
+    abi::ir_meta_mark_cold_block(module, &trap);
     blocks[next++] = trap;
     abi::host_resize(f->block, 0);
     f->block = blocks;
@@ -3582,7 +3584,8 @@ static int hoist_heap_view(types::Function *f, PassState *state, const types::IR
             if (!declare_heap_view(state->module, f->loc, !plan.stride, plan.check_alive))
                 return 0;
             abi::ir_meta_count_loop_transform(state->attributes, header, types::LOOP_TRANSFORM_HEAP_VIEW);
-            rewrite_heap_loop(f, &plan, state->attributes, state->fast_memcpy);
+            rewrite_heap_loop(f, &plan, state->module, state->fast_memcpy);
+            state->attributes = state->module->attributes;
             preserve_analyses(&state->flow, 0);
             return 1;
         }

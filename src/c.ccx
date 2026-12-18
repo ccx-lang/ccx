@@ -186,6 +186,9 @@ typedef struct {
     PendingSource *operations;
     unsigned capacity;
     PendingSource ignored;
+    types::Function *cold_function;
+    types::uint64_t cold_traps[(types::MAX_IR_OPS + 63) / 64];
+    int has_cold_trap;
 } SourceTrace;
 
 typedef struct Frontend {
@@ -1477,6 +1480,8 @@ impl Frontend {
             abi::fail(loc, "statement is unreachable in this frontend", nullptr);
         unsigned index = self->fn->operations;
         types::Operation *op = abi::ir_append(self->fn, loc, k);
+        if (self->trace.has_cold_trap && self->fn == self->trace.cold_function)
+            self->trace.cold_traps[index / 64] &= ~(1ULL << (index % 64));
         if (self->trace.function == self->fn) {
             if (index == self->trace.capacity) {
                 self->trace.capacity = self->fn->op_capacity;
@@ -1867,6 +1872,19 @@ impl Frontend {
     {
         self->fn->block[self->block].end = self->fn->operations;
         self->block = -1;
+    }
+
+    void cold_trap(source::Location loc)
+    {
+        unsigned index = self->fn->operations;
+        self->append(loc, types::UNREACHABLE);
+        if (self->fn == self->trace.cold_function) {
+            if (!self->trace.has_cold_trap)
+                abi::memset(self->trace.cold_traps, 0, sizeof self->trace.cold_traps);
+            self->trace.has_cold_trap = 1;
+            self->trace.cold_traps[index / 64] |= 1ULL << (index % 64);
+        }
+        self->end_block();
     }
 
     types::Operation *jump(unsigned id, source::Location loc)
@@ -2964,8 +2982,7 @@ static Expr primary(Frontend *c)
         abi::expect(p, "(");
         if (!abi::take(p, ")"))
             abi::fail(p->loc, "unreachable() takes no arguments", nullptr);
-        c->append(loc, types::UNREACHABLE);
-        c->end_block();
+        c->cold_trap(loc);
         return coverage_form(rvalue(scalar(c, C_VOID), integer(loc, 0)), COVERAGE_EFFECT);
     }
     if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE)
@@ -3230,8 +3247,7 @@ static void trap_if(Frontend *c, Expr condition, source::Location loc)
     unsigned trap = c->new_block(loc), valid = c->new_block(loc);
     c->branch(condition, trap, valid, loc, 0, (source::Location){0}, (source::Location){0});
     c->enter_block(trap);
-    c->append(loc, types::UNREACHABLE);
-    c->end_block();
+    c->cold_trap(loc);
     c->enter_block(valid);
 }
 
@@ -5407,6 +5423,8 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
         abi::fail(loc, "duplicate C function definition", f->name);
     c->reference_origin = origin;
     c->fn = f;
+    c->trace.cold_function = f;
+    c->trace.has_cold_trap = 0;
     c->function_result = c->functions[id].prototype.result;
     c->label_count = 0;
     f->declared = 0;
@@ -5461,6 +5479,18 @@ static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigne
     }
     if (c->trace.function)
         bind_source_origins(c, f);
+    /* Only bind hints to surviving terminators. An operation appended after
+       a speculative parse rewinds clears the mark at that position. */
+    if (c->trace.has_cold_trap)
+        for (unsigned b = 0; b < f->blocks; ++b) {
+            types::Block *block = &f->block[b];
+            unsigned term = block->end - 1;
+            if (block->end > block->first && f->op[term].kind == types::UNREACHABLE &&
+                (c->trace.cold_traps[term / 64] & (1ULL << (term % 64))))
+                abi::ir_meta_mark_cold_block(c->module, block);
+        }
+    c->trace.cold_function = nullptr;
+    c->trace.has_cold_trap = 0;
     c->reference_origin = previous_origin;
 }
 

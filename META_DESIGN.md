@@ -272,7 +272,7 @@ S5 实现 `fact.range(LOW..HIGH)` 和 `fact.guard(true|false)` 的核查。值�
 | `managed.*` | 事实、提示 | 前端、受管操作降低 | 去除冗余检查、诊断、块布局 | 句柄和 span 的已证实长度、边界检查的失败路径（冷） |
 | `fact.*` | 事实 | IR 分析 | 去除冗余检查、诊断 | `range`、`known`（已知为 0 和为 1 的位）、`nonnull` 等用于证明运行时检查冗余的性质 |
 | `loop` | 身份节点，挂在循环头块上 | 循环规整 | 循环 pass、MIR | 来源构造、次数上界或精确次数、已展开次数、是否已版本化、已外提的堆视图数、是否已向量化 |
-| `hint.*` | 提示 | 前端、IR、外部输入 | IR、MIR | `prob`、`cold`、`align`、`no.unroll`、`inline`（always 或 never） |
+| `hint.*` | 提示 | 前端、IR、外部输入 | IR、MIR | `prob`、`cold`、`align`、`no.unroll`、`inline`（always 或 never）。前端给显式 `unreachable()` 与受管范围检查的陷阱块挂载 `hint.cold`，堆视图外提给创建的失败块挂载相同提示 |
 | `opt.*` | 出处 | 各 pass | 调试、变异过滤 | `created.by` 记录由哪个 pass 生成，与锚点的 SYNTHETIC 标志配合使用 |
 | `prof.count` | 提示，块 | 按稳定键读回的源码构造采样权重 | 原生块频率及冷热布局 | 定义函数内的唯一匹配块继承权重，复制、移动、改写和合并触发失效 |
 | `mir.*` | 视种类而定 | 选指、分配 | 后续 MIR pass、产物报告 | 块频率、可重算、循环头对齐的决定 |
