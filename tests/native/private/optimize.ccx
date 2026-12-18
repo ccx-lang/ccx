@@ -954,10 +954,21 @@ void checks_heap_query_abi_and_capacity_before_installing_declarations(void)
 }
 
 #test
+#mutate[has_heap_access, comparison]
 #mutate[hoist_heap_view, arithmetic, comparison, bitwise, return, unary]
 #mutate[plan_heap_loop, arithmetic, comparison, bitwise, return, unary]
 void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
 {
+    types::Operation operations[2] = {0};
+    types::Function extent = {0};
+    operations[0].kind = types::RET;
+    operations[1].kind = types::HEAP_AT;
+    extent.op = operations;
+    extent.operations = 1;
+    assert(!has_heap_access(&extent));
+    extent.operations = 2;
+    assert(has_heap_access(&extent));
+
     types::Module *m = &inline_module;
     types::Parser parser;
     abi::parser_init(&parser, "heap-entry.ir",
@@ -979,11 +990,11 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     abi::ir_graph(&graph, f, 0);
     assert(graph.may_loop);
     loop_order(&graph, &loops);
-    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    assert(!hoist_heap_view(f, &state, &graph, &loops, 0));
     f->op[f->def[abi::ir_value(f, "h")].order].kind = types::HEAP_LOAD;
     types::Operation *access = &f->op[f->def[abi::ir_value(f, "p")].order];
     access->kind = types::HEAP_AT;
-    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    assert(!hoist_heap_view(f, &state, &graph, &loops, 0));
     int changed = 0;
     assert(optimize_loops(f, &state, &changed));
     abi::ir_graph(&graph, f, 0);
@@ -991,13 +1002,13 @@ void requires_an_unconditional_heap_loop_entry_and_reports_changes(void)
     loops = (LoopOrder){0};
     loop_order(&graph, &loops);
     state.heap_views = 0;
-    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    assert(!hoist_heap_view(f, &state, &graph, &loops, 0));
     state.heap_views = 1;
     m->global_count = 1;
     abi::strcpy(m->globals[0].name, "__ccx_heap_length");
-    assert(!hoist_heap_view(f, &state, &graph, &loops));
+    assert(!hoist_heap_view(f, &state, &graph, &loops, 0));
     m->global_count = 0;
-    assert(hoist_heap_view(f, &state, &graph, &loops));
+    assert(hoist_heap_view(f, &state, &graph, &loops, 0));
     abi::ir_validate(m);
     abi::ir_free_module(m);
 }

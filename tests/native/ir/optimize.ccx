@@ -286,6 +286,36 @@ static void seed_loop_count(types::Function *f, const char *label, types::LoopTr
 }
 
 #test
+#mutate[module optimizer, unary]
+void restores_entries_for_heap_loops_after_other_heap_loops(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @__ccx_heap_allocate(%count: i64, %stride: i64) -> i64;\n"
+        "extern @__ccx_heap_at(%handle: i64, %i: i64) -> ptr;\n"
+        "extern @observe() -> void;\n"
+        "func @access(%n: i64, %out: ptr) -> void {\nentry:\n"
+        "  %slot = alloc 8, 8\n  %handle = heap.allocate %n, 4\n"
+        "  store i64 %slot, %handle, align 8\n  br first(0)\n"
+        "first(%i: i64):\n  %a = heap.load %slot, align 8\n  %first_at = heap.at %a, %i\n"
+        "  store i32 %first_at, 42, align 4\n"
+        "  %address_scale = mul.wrap.i64 %i, 8\n  %address = ptradd %out, %address_scale\n"
+        "  store volatile i32 %address, 42, align 4\n  %next = add.wrap.i64 %i, 1\n"
+        "  %more = cmp lt.u i64 %next, %n\n  cbr i32 %more, first(%next), second(0)\n"
+        "second(%j: i64):\n  %b = heap.load %slot, align 8\n  %second_at = heap.at %b, %j\n"
+        "  store i32 %second_at, 43, align 4\n  %advance = add.wrap.i64 %j, 1\n"
+        "  %continue = cmp lt.u i64 %advance, %n\n  cbr i32 %continue, second(%advance), third(0)\n"
+        "third(%k: i64):\n  call void @observe()\n  %c = heap.load %slot, align 8\n"
+        "  %third_at = heap.at %c, %k\n  store i32 %third_at, 44, align 4\n"
+        "  %step = add.wrap.i64 %k, 1\n  %repeat = cmp lt.u i64 %step, %n\n"
+        "  cbr i32 %repeat, third(%step), exit\nexit:\n  ret\n}\n");
+    const types::Function *f = function("access");
+    assert(count(f, types::HEAP_LENGTH) == 2);
+    assert(count(f, types::HEAP_AT) == 1 && defining(f, "third_at")->kind == types::HEAP_AT);
+    assert(abi::ir_function(&module, "__ccx_heap_alive") < 0);
+    assert(!defined(f, "address_scale"));
+}
+
+#test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
 {

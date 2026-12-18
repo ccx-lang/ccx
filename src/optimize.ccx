@@ -3559,15 +3559,18 @@ static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, types::M
     out.replace(f);
 }
 
-static int hoist_heap_view(types::Function *f, PassState *state, const types::IRGraph *g, const LoopOrder *loops)
+static int has_heap_access(const types::Function *f)
 {
-    unsigned i;
-    if (!state->heap_views)
-        return 0;
-    for (i = 0; i < f->operations; ++i)
+    for (unsigned i = 0; i < f->operations; ++i)
         if (f->op[i].kind == types::HEAP_AT)
-            break;
-    if (i == f->operations)
+            return 1;
+    return 0;
+}
+
+static int hoist_heap_view(types::Function *f, PassState *state, const types::IRGraph *g,
+                           const LoopOrder *loops, int restored)
+{
+    if (!state->heap_views || !has_heap_access(f))
         return 0;
     const types::IRDominance *dom = nullptr;
     for (unsigned b = 1; b < f->blocks; ++b) {
@@ -3579,6 +3582,10 @@ static int hoist_heap_view(types::Function *f, PassState *state, const types::IR
             dom = analyze_dominance(&state->flow, g);
         HeapLoop plan = {0};
         if (plan_heap_loop(&plan, f, g, b, dom)) {
+            /* A rebuilt entry should remove a call on the access path. An
+               invalidating call in the loop would still require a check call. */
+            if (restored && plan.check_alive)
+                continue;
             if (plan.check_alive && state->target && !abi::target_rule(state->target, "and.i32.reg"))
                 continue;
             if (!declare_heap_view(state->module, f->loc, !plan.stride, plan.check_alive))
@@ -3962,8 +3969,28 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
         loops = analyze_loop_order(analysis, graph);
     }
     profile_loop_phase(state->loop_profile, LOOP_HEAP_VIEWS);
-    while (hoist_heap_view(f, state, graph, loops)) {
-        changed = 1;
+    int hoisted = 0, restored = 0;
+    for (;;) {
+        if (hoist_heap_view(f, state, graph, loops, restored)) {
+            changed = hoisted = 1;
+            abi::memset(state->removed, 0, sizeof state->removed);
+            preserve_analyses(analysis, clean_control_flow(f, state, restored ? CLEAN_PARAMETERS : CLEAN_FORWARDERS));
+        } else {
+            if (!hoisted || restored || !has_heap_access(f))
+                break;
+            /* Cleaning an earlier view can thread empty preheaders. Use
+               existing placements first, then rebuild entries for leftovers. */
+            restored = 1;
+            if (!optimize_loops(f, state, &changed))
+                goto finished;
+        }
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    if (restored) {
+        /* Only entries that acquired work should survive the retry. */
         abi::memset(state->removed, 0, sizeof state->removed);
         preserve_analyses(analysis, simplify_control_flow(f, state));
         graph = analyze_loop_graph(analysis, f);
