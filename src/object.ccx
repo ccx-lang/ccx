@@ -82,7 +82,7 @@ extern "C" unsigned char *object_link_image(const char *path, const types::Targe
     if (target->format == types::OBJECT_COFF)
         return abi::pe_image(path, target, images, count, size, text);
     if (target->format == types::OBJECT_MACHO)
-        return abi::macho_image(path, target, code, images, count, 0, size, text);
+        return abi::macho_image(path, target, code, images, count, types::MACH_LINK_OBJECTS, size, text);
     abi::elf_link_images(target, symbols, code, images, count, "main", text);
     if (text)
         text->base = abi::elf_executable_text_base();
@@ -326,21 +326,21 @@ static unsigned char *write_map_offset(unsigned char *out, unsigned number)
     return out;
 }
 
-static int shift_map_block(types::MetaMapBlock *shifted, const types::MetaMapBlock *ordinary,
-                           const types::ElfObjectAlternative *alternative)
+extern "C" int object_shift_map_block(types::MetaMapBlock *shifted, const types::MetaMapBlock *ordinary,
+                                           const types::TextShift *moves, unsigned count)
 {
-    if (!ordinary->size || !alternative->shift_count)
+    if (!ordinary->size || !count)
         return 1;
-    /* read_object_map already checked record syntax and bounds. The two
-       coordinates can grow by at most 12 digits in a nonempty row. */
+    /* The two coordinates can grow by at most 12 digits in a nonempty
+       range row. Both endpoints must belong to the same code span. */
     unsigned char *bytes = abi::host_resize(nullptr, 2 * ordinary->size);
     unsigned char *out = bytes;
     ObjectMapReader reader = {(unsigned char *)ordinary->bytes, (unsigned char *)ordinary->bytes + ordinary->size, {0}};
     while (reader.at < reader.end) {
         unsigned first = (unsigned)map_number(&reader, ' ', types::MAX_NATIVE_CODE);
         unsigned end = (unsigned)map_number(&reader, ' ', types::MAX_NATIVE_CODE);
-        unsigned delta = abi::elf_alignment_delta(alternative, first);
-        if (delta != abi::elf_alignment_delta(alternative, end - 1)) {
+        unsigned delta = abi::code_text_delta(moves, count, first);
+        if (end <= first || delta != abi::code_text_delta(moves, count, end - 1)) {
             abi::host_resize(bytes, 0);
             return 0;
         }
@@ -369,7 +369,7 @@ extern "C" void object_link_mapped(const char *path, const char *map, const type
     types::MetaMapBlock blocks[types::MAX_INPUTS] = {0};
     ObjectMapInput map_inputs[types::MAX_INPUTS] = {0};
     types::size_t size, offsets[types::MAX_INPUTS], lengths[types::MAX_INPUTS];
-    types::LinkedText placement = {0, offsets, lengths};
+    types::LinkedText placement = {0, offsets, lengths, nullptr};
     types::ElfObjectAlternative *alternatives = nullptr;
     int usable = align, chosen = 0;
     if (align) {
@@ -405,7 +405,8 @@ extern "C" void object_link_mapped(const char *path, const char *map, const type
         map_inputs[i].storage = read_object_map(maps[i], target, &input, length, &blocks[i]);
         map_inputs[i].source = input.path;
         if (shifted && maps_fit)
-            maps_fit = shift_map_block(&shifted[i], &blocks[i], &alternatives[i]);
+            maps_fit = object_shift_map_block(&shifted[i], &blocks[i],
+                                              alternatives[i].shifts, alternatives[i].shift_count);
     }
     if (!maps_fit) {
         abi::host_resize(image, 0);

@@ -3318,22 +3318,23 @@ static unsigned machine_aligned_head(const Emitter *emitter, const types::Module
     return 0;
 }
 
-static void record_hot_loop(types::Code *code, const types::Function *f, const BlockFrequency *flow,
+static void record_hot_loop(types::HotLoop *loop, const types::Code *code,
+                            const types::Function *f, const BlockFrequency *flow,
                             const types::size_t *offsets, const MachineBranch *pending, unsigned jumps,
                             unsigned layout_first, unsigned layout_end)
 {
+    unsigned highest = 0;
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned end = flow->loop_end[b], frequency = flow->executions[b];
-        if (!end || frequency < 8 * FLOW_ENTRY || frequency <= code->hot_loop_frequency ||
+        if (!end || frequency < 8 * FLOW_ENTRY || frequency <= highest ||
             (b < layout_end && end > layout_first))
             continue;
         unsigned first_byte = relaxed_offset(pending, jumps, (unsigned)offsets[b]);
         unsigned end_byte = end == f->blocks ? (unsigned)code->size : relaxed_offset(pending, jumps, (unsigned)offsets[end]);
         unsigned width = end_byte - first_byte;
         if (width > 4 && width <= 128) {
-            code->hot_loop_first = first_byte;
-            code->hot_loop_size = width;
-            code->hot_loop_frequency = frequency;
+            *loop = (types::HotLoop){(unsigned)f->offset, first_byte, width};
+            highest = frequency;
         }
     }
 }
@@ -4029,7 +4030,7 @@ impl Emitter {
     }
 
     unsigned generate(const types::Module *m, MachineBranch *pending, CallLayouts *layouts,
-                      types::MetaBuffer *loops, int deferred_alignment, int hot_loop_alignment)
+                      types::MetaBuffer *loops, int deferred_alignment, types::HotLoop *hot_loop)
     {
         const types::Target *t = self->target;
         unsigned pair_index = m->optimization == types::OPT_BASIC ? t->optimization.stack_pair : 0;
@@ -4258,9 +4259,9 @@ impl Emitter {
             }
         }
         self->bind_block_offsets(pending, jump_count, offsets, first_fix, &cold);
-        if (hot_loop_alignment && moved == f->blocks && cold.block == f->blocks && terminal == TERMINAL_KEEP) {
+        if (hot_loop && moved == f->blocks && cold.block == f->blocks && terminal == TERMINAL_KEEP) {
             hot_loop_frequencies(&frequencies, f, m->attributes);
-            record_hot_loop(self->code, f, &frequencies, offsets, pending, jump_count, preheader + 1, layout_exit);
+            record_hot_loop(hot_loop, self->code, f, &frequencies, offsets, pending, jump_count, preheader + 1, layout_exit);
         }
         if (terminal_branch)
             fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);
@@ -4293,7 +4294,9 @@ extern "C" void code_reset(types::Code *code)
     code->fix_count = 0;
     code->data_fix_count = 0;
     code->text_alignment = 0;
-    code->hot_loop_first = code->hot_loop_size = code->hot_loop_frequency = 0;
+    abi::host_resize(code->hot_loops, 0);
+    code->hot_loops = nullptr;
+    code->hot_loop_count = 0;
 }
 
 extern "C" void code_start(types::Code *code, const types::Target *target)
@@ -4610,6 +4613,41 @@ static unsigned loop_alignment_reserve(const types::Target *target)
                 optional_rule_bytes(target, "return"));
 }
 
+/* A local branch keeps its displacement when both endpoints move together.
+   ADR, ADRP and literal loads require a relocation in the public subset. */
+extern "C" int code_local_aarch64_branch(unsigned instruction, unsigned offset, unsigned first, unsigned end)
+{
+    unsigned field, bits;
+    if ((instruction & 0x7c000000U) == 0x14000000U) {
+        field = instruction & 0x03ffffffU;
+        bits = 26;
+    } else if ((instruction & 0xff000000U) == 0x54000000U || (instruction & 0x7e000000U) == 0x34000000U) {
+        field = (instruction >> 5) & 0x7ffffU;
+        bits = 19;
+    } else if ((instruction & 0x7e000000U) == 0x36000000U) {
+        field = (instruction >> 5) & 0x3fffU;
+        bits = 14;
+    } else {
+        return (instruction & 0x1f000000U) != 0x10000000U && (instruction & 0x3b000000U) != 0x18000000U;
+    }
+    unsigned sign = 1U << (bits - 1);
+    types::int64_t destination = offset + ((types::int64_t)(field ^ sign) - sign) * 4;
+    return destination >= first && destination < end;
+}
+
+extern "C" unsigned code_text_delta(const types::TextShift *moves, unsigned count, unsigned offset)
+{
+    unsigned first = 0, last = count;
+    while (first < last) {
+        unsigned middle = first + (last - first) / 2;
+        if (moves[middle].offset <= offset)
+            first = middle + 1;
+        else
+            last = middle;
+    }
+    return first ? moves[first - 1].shift : 0;
+}
+
 extern "C" int code_loop_alignment_preserves_relocations(const types::Target *target)
 {
     if (!branch_growth_preserves_relocations(target, LOOP_PAD_WIDTH))
@@ -4689,7 +4727,8 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
     e.optimization = m->optimization;
     int align_loops = deferred_heads || linked_macho == 1 || (executable && !abi::strcmp(target->os, "linux"));
     int hot_loop_alignment = linked_macho == 2 && m->optimization == types::OPT_BASIC &&
-        target->text_align == 4 && !target->rip_address && code_loop_alignment_preserves_relocations(target);
+        target->text_align == 4 && !target->rip_address && target->optimization.loop_pad &&
+        code_loop_alignment_preserves_relocations(target);
     if (!executable && !relocatable && m->global_count)
         abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
     if (executable) {
@@ -4704,8 +4743,14 @@ static void compile_native(types::Code *code, types::Module *m, const types::Tar
             continue;
         e.reserve = e.frame = e.save_link = 0;
         machine_reset(&machine);
+        types::HotLoop hot_loop = {0};
         unsigned loop_head = e.generate(m, branches, &layouts, map ? map->loops : nullptr,
-                                        deferred_heads != nullptr, hot_loop_alignment);
+                                        deferred_heads != nullptr, hot_loop_alignment ? &hot_loop : nullptr);
+        if (hot_loop.size) {
+            if (!code->hot_loops)
+                code->hot_loops = abi::host_resize(nullptr, m->count * sizeof *code->hot_loops);
+            code->hot_loops[code->hot_loop_count++] = hot_loop;
+        }
         machine_select_fusions(&machine, target);
         machine_select_wide_immediates(&machine, target);
         machine_encode(&machine, target, code->bytes);

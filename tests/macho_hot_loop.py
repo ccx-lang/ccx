@@ -8,30 +8,33 @@ import subprocess
 import sys
 import tempfile
 
-from meta_map import read_map, text_section
+from meta_map import mach_commands, read_map, text_section
 from rare_inner_spills import branch_target
 
 
 TARGET = "aarch64-macos-lp64"
 SOURCE = Path("tests/language/macho_hot_loop.ccx").resolve()
+MATRICES = (b"hot_matrix", b"hot_matrix_second")
 
 
-def loop_span(text, base, rows):
-    line, = (i for i, source in enumerate(SOURCE.read_text().splitlines(), 1) if "j < 48" in source)
-    branches = []
+def loop_spans(text, base, rows, source):
+    lines = {i for i, line in enumerate(source.read_text().splitlines(), 1) if "j < 48" in line}
+    branches = {}
     for first, end, symbol, source_line in rows:
-        if symbol != b"hot_matrix" or source_line != line:
+        if symbol not in MATRICES or source_line not in lines:
             continue
         for address in range(first, end, 4):
             word, = struct.unpack_from("<I", text, address - base)
             if word & 0xFC000000 == 0x14000000:
                 head = branch_target(word, address, 26)
                 if head < address:
-                    branches.append((head, address + 4))
-    return branches
+                    assert symbol not in branches
+                    branches[symbol] = (head, address + 4)
+    assert set(branches) == set(MATRICES), branches
+    return {symbol: (start, end, text[start - base:end - base]) for symbol, (start, end) in branches.items()}
 
 
-def loop_placement(image, sidecar):
+def loop_placement(image, sidecar, source):
     base, text = text_section(image, "vma")
     rows = []
     lines = sidecar.read_text().splitlines()
@@ -42,29 +45,43 @@ def loop_placement(image, sidecar):
         fields = row.split()
         if fields[0] == "object":
             offset = int(fields[1])
-            in_hot_object = Path(bytes.fromhex(fields[2]).decode()).resolve() == SOURCE
+            in_hot_object = Path(bytes.fromhex(fields[2]).decode()).resolve() == source
         elif in_hot_object:
             first, end, _, name, _, _, line, _ = fields
             rows.append((offset + int(first), offset + int(end), bytes.fromhex(name), int(line)))
-    (head, end), = loop_span(text, base, rows)
-    return head, end, text[head - base:end - base]
+    return loop_spans(text, base, rows, source)
 
 
 def run(compiler, root):
-    provider, entry, manifest = (root / name for name in ("provider.ccx", "entry.ccx", "image.build"))
+    provider, source, entry, manifest = (root / name for name in ("provider.ccx", "matrices.ccx", "entry.ccx", "image.build"))
+    source = source.resolve()
+    fixture = SOURCE.read_text()
+    matrix = fixture[fixture.index('export extern "C" U64 hot_matrix'):]
+    second = matrix.replace("hot_matrix(", "hot_matrix_second(").replace("i * 7 &", "i * 11 &")
+    source.write_text(fixture + "\n" + second + """
+static U64 (*volatile selected)(U64) = hot_matrix_second;
+export extern "C" U64 hot_matrix_indirect(U64 reps)
+{
+    return selected(reps);
+}
+""")
     entry.write_text("""module tests.hot_entry;
 extern "C" unsigned long long hot_matrix(unsigned long long reps);
+extern "C" unsigned long long hot_matrix_second(unsigned long long reps);
+extern "C" unsigned long long hot_matrix_indirect(unsigned long long reps);
 extern "C" int leading(int n);
-static volatile int scale = 1;
 export int main(int argc, char **argv)
 {
     unsigned long long reps = (unsigned long long)(argc - 1);
-    return (int)((hot_matrix(reps) + (unsigned)(leading(argc) * scale)) & 63);
+    unsigned long long direct = hot_matrix_second(reps);
+    if (hot_matrix_indirect(reps) != direct)
+        return 73;
+    return (int)((hot_matrix(reps) + direct + (unsigned)leading(argc)) & 63);
 }
 """)
     manifest.write_text(f"""target targets/{TARGET}.target
 module tests.a_provider {provider}
-module tests.macho_hot_loop {SOURCE}
+module tests.macho_hot_loop {source}
 module tests.hot_entry {entry}
 link tests.a_provider
 link tests.macho_hot_loop
@@ -72,15 +89,15 @@ entry tests.hot_entry
 """)
     raw, raw_map, image, sidecar, stats = (root / name for name in ("hot.o", "hot.map", "exe", "image.map", "stats"))
     subprocess.run([compiler, f"--target={TARGET}", "-O1", "--emit=obj",
-                    f"--meta-map={raw_map}", SOURCE, "-o", raw], check=True)
+                    f"--meta-map={raw_map}", source, "-o", raw], check=True)
     original = raw.read_bytes()
     _, text = text_section(original, "text")
-    rows = read_map(raw_map.read_text(), original, TARGET, "text", SOURCE)
-    (head, end), = loop_span(text, 0, [(first, end, name, line) for first, end, _, name, _, line, _ in rows])
-    width, loop = end - head, text[head:end]
-    assert 64 < width <= 128
-    assert any(word & 0xFF000010 == 0x54000000 and branch_target(word, head + offset, 19) < head
-               for offset, (word,) in zip(range(0, width, 4), struct.iter_unpack("<I", loop)))
+    rows = read_map(raw_map.read_text(), original, TARGET, "text", source)
+    original_loops = loop_spans(text, 0, [(first, end, name, line) for first, end, _, name, _, line, _ in rows], source)
+    for head, end, loop in original_loops.values():
+        assert end - head == 80
+        assert any(word & 0xFF000010 == 0x54000000 and branch_target(word, head + offset, 19) < head
+                   for offset, (word,) in zip(range(0, 80, 4), struct.iter_unpack("<I", loop)))
 
     def build(opt, cache=False, mapped=True):
         args = [f"--cache-dir={root / 'cache'}"] if cache else []
@@ -98,11 +115,11 @@ entry tests.hot_entry
         candidate = build("-O1", cache=True)
         if stores:
             assert "module tests.macho_hot_loop reused" in stats.read_text()
-        start, end, words = loop_placement(candidate, sidecar)
-        assert words == loop
-        assert (end - 1) // 64 - start // 64 + 1 == (width + 63) // 64, (
-            f"{stores} preceding stores, {width}-byte loop at cache-line offset {start % 64}"
-        )
+        for symbol, (start, end, words) in loop_placement(candidate, sidecar, source).items():
+            assert words == original_loops[symbol][2]
+            assert (end - 1) // 64 - start // 64 + 1 == 2, (
+                symbol, f"{stores + 1} preceding stores, 80-byte loop at cache-line offset {start % 64}"
+            )
         saved_map = sidecar.read_bytes()
         if stores in (0, 10, 15):
             assert build("-O1") == candidate and sidecar.read_bytes() == saved_map
@@ -112,8 +129,52 @@ entry tests.hot_entry
                 build("-O0")
                 assert candidate_statuses == [subprocess.run([image] + ["x"] * reps).returncode for reps in (0, 1, 3)]
                 assert candidate_statuses[0] == 1 and candidate_statuses[1] != candidate_statuses[2]
+                assert 73 not in candidate_statuses
+
+
+def check_standalone_link(compiler, root):
+    source, obj, image, input_map, output_map = (
+        root / name for name in ("standalone.ccx", "standalone.o", "standalone", "input.map", "standalone.map"))
+    source.write_text("""module tests.macho_standalone;
+static volatile int result;
+export extern "C" int first(int n) { return n + result; }
+export int main(void)
+{
+    for (int i = 0; i < 20; ++i)
+        result = first(i);
+    return result & 63;
+}
+""")
+    subprocess.run([compiler, f"--target={TARGET}", "-O0", "--emit=obj", source, "-o", obj], check=True)
+    original = obj.read_bytes()
+    # An explicit object map may legitimately span multiple functions.
+    command, = (start for kind, start in mach_commands(original) if kind == 0x2)
+    symtab, symbols, strings = struct.unpack_from("<3I", original, command + 8)
+    for index in range(symbols):
+        name, _, section, _, offset = struct.unpack_from("<IBBHQ", original, symtab + 16 * index)
+        if section == 1 and original[strings + name:].startswith(b"_main\0"):
+            main = offset
+            break
+    else:
+        raise AssertionError("missing main symbol")
+
+    link = [compiler, f"--target={TARGET}", "--input=obj", "--emit=exe", obj, "-o", image]
+    subprocess.run(link, check=True)
+    ordinary = image.read_bytes()
+    base, _ = text_section(ordinary, "vma")
+    head = main + (4 if (base + main) % 64 == 0 else 0)
+    requested = original + struct.pack("<4I", 0x324C4843, main, head, 64)
+    obj.write_bytes(requested)
+    path = bytes(source).hex()
+    row = f"0 {main + 4} 1 6d61696e 1 {path} 1 1"
+    input_map.write_text(f"ccx-meta-map 1\nsha256 {hashlib.sha256(requested).hexdigest()}\ntarget {TARGET}\n"
+                         f"address-space text\ntext-base 0\nmodule {path}\n{row}\n")
+    subprocess.run([*link, f"--input-meta-map=1:{input_map}", f"--meta-map={output_map}"], check=True)
+    assert image.read_bytes() == ordinary
+    assert output_map.read_text().splitlines()[7:] == [row]
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         run(sys.argv[1], Path(directory))
+        check_standalone_link(sys.argv[1], Path(directory))
