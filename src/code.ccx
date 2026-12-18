@@ -2257,6 +2257,24 @@ impl Emitter {
     }
 }
 
+/* A target can opt in for single-instruction scalar stores whose data input
+   accepts the architectural zero register. Never bind it to the address. */
+static int emit_zero_store(Emitter *emitter, const types::Operation *op, const types::Rule *rule,
+                           unsigned base, unsigned index)
+{
+    const types::Target *target = emitter->target;
+    unsigned zero = target->optimization.memory_zero;
+    if (!zero || emitter->optimization != types::OPT_BASIC || op->volatile_access ||
+        !constant_value(&op->args[1], 0) || rule->count != 1)
+        return 0;
+    const types::Instruction *instruction = &target->instructions.entries[rule->steps[0].instruction];
+    if (instruction->bytes != 4 || instruction->implicit_uses || instruction->implicit_clobbers ||
+        !emitter->fits_operands(rule, zero, base, index))
+        return 0;
+    emitter->emit_rule(rule, op->loc, zero, base, index, 0);
+    return 1;
+}
+
 static void emit_indexed_memory(Emitter *emitter, const types::Operation *op, const IndexedMemory *selection)
 {
     const types::Target *t = emitter->target;
@@ -2264,10 +2282,13 @@ static void emit_indexed_memory(Emitter *emitter, const types::Operation *op, co
     const types::Operation *address = op - 1;
     unsigned base = emitter->value_register(&address->args[0], t->scratch[0], OPERAND_ASSIGNED);
     unsigned index = emitter->value_register(&first->args[selection->index_operand], t->scratch[1], OPERAND_ASSIGNED);
+    const types::Rule *rule = &t->rules.entries[selection->rule - 1];
     int store = op->kind == types::STORE;
+    if (store && emit_zero_store(emitter, op, rule, base, index))
+        return;
     unsigned value = store ? emitter->value_register(&op->args[1], t->scratch[2], OPERAND_ASSIGNED)
                            : emitter->assigned_register(op->result, t->scratch[0]);
-    emitter->emit_rule(&t->rules.entries[selection->rule - 1], op->loc, value, base, index, 0);
+    emitter->emit_rule(rule, op->loc, value, base, index, 0);
     if (!store)
         emitter->write_location(op->loc, op->result, value);
 }
@@ -2324,6 +2345,8 @@ impl Emitter {
         const types::Rule *rule = required(self->target, names[memory_kind(op, width)], op->loc);
         int direct = machine_direct_operands(self, rule, 2);
         unsigned address = self->value_register(&op->args[0], a, direct);
+        if (store && emit_zero_store(self, op, rule, address, 0))
+            return;
         unsigned value = store ? self->value_register(&op->args[1], b, direct)
                        : direct ? self->assigned_register(op->result, a) : a;
         if (direct) {

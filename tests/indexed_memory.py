@@ -117,9 +117,9 @@ def check_execution(target, directory):
     subprocess.run(["sh", "-eu", "-c", command, "indexed-memory", directory, machine], check=True, timeout=60)
 
 
-def check_cache(compiler, directory, description, legacy):
+def check_cache(compiler, directory, description, legacy, source, module):
     manifest = directory / "cache.build"
-    manifest.write_text(f"target {description}\nmodule tests.indexed_memory {SOURCE}\nentry tests.indexed_memory\n")
+    manifest.write_text(f"target {description}\nmodule {module} {source}\nentry {module}\n")
     binary, stats = directory / "cached", directory / "cache.stats"
 
     def build(profile, optimization, *options):
@@ -175,7 +175,7 @@ def check_target(compiler, parent, target):
     for mode, profile, opt in (("O0", description, "-O0"), ("O1", description, "-O1"), ("spill", spill, "-O1")):
         compile_with(profile, opt, SOURCE, directory / f"probe-{mode}", "--emit=exe")
     if target.endswith("-macos-lp64"):
-        check_cache(compiler, directory, description, original)
+        check_cache(compiler, directory, description, original, SOURCE, "tests.indexed_memory")
 
     fact = directory / "check.ir"
     fact_text = f"ir 1\ntarget {target}\n\n" + FACT_PROBE
