@@ -138,6 +138,30 @@ static int trap_at_access(int start)
     return sum;
 }
 
+static U64 matmul_heap(U64 n)
+{
+    heap unsigned a[n * n];
+    heap unsigned b[n * n];
+    heap unsigned c[n * n];
+    if (!a || !b || !c)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j) {
+            a[i * n + j] = (unsigned)(i * 3 + j * 2 + 1);
+            b[i * n + j] = (unsigned)(i * 5 + j * 3 + 2);
+        }
+    for (U64 i = 0; i < n; ++i)
+        for (U64 k = 0; k < n; ++k) {
+            unsigned factor = a[i * n + k];
+            for (U64 j = 0; j < n; ++j)
+                c[i * n + j] += factor * b[k * n + j];
+        }
+    U64 checksum = 0;
+    foreach (value in c)
+        checksum = checksum * 31 + value;
+    return checksum;
+}
+
 export int main(int argc, char **argv)
 {
     if (argc > 1)
@@ -146,6 +170,8 @@ export int main(int argc, char **argv)
         returned_owner_after_call(2) != 84 ||
         maybe_access(0, 0, 1) != 0 || maybe_access(0, 3, 0) != 3 || maybe_access(2, 2, 1) != 2)
         return 1;
+    if (matmul_heap(1) != 2 || matmul_heap(3) != 73942304001480ULL)
+        return 3;
     reject_payload = 1;
     return maybe_access(1, 3, 0) == 3 ? 42 : 2;
 }

@@ -1185,6 +1185,26 @@ extern "C" int ir_dominates(const types::IRDominance *dom, unsigned ancestor, un
     return first && first <= dom->first[block] && dom->first[block] < dom->end[ancestor];
 }
 
+extern "C" void ir_loop_members(const types::IRGraph *g, unsigned header, const types::IRDominance *dom,
+                         unsigned char *member)
+{
+    types::uint16_t queue[types::MAX_BLOCKS];
+    unsigned i, count = 1;
+    queue[0] = (types::uint16_t)header;
+    member[header] = 1;
+    /* Include dominated predecessors and unreachable predecessors. */
+    for (i = 0; i < count; ++i) {
+        unsigned e;
+        for (e = g->incoming[queue[i]]; e; e = g->next[e - 1]) {
+            unsigned pred = (e - 1) / 2;
+            if (!member[pred] && (!dom->first[pred] || ir_dominates(dom, header, pred))) {
+                member[pred] = 1;
+                queue[count++] = (types::uint16_t)pred;
+            }
+        }
+    }
+}
+
 typedef struct {
     types::IRDominance tree;
     int ready;

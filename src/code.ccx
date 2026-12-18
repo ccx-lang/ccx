@@ -810,6 +810,68 @@ static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
     return found;
 }
 
+/* Weight stores and operand reads by loop nesting, rather than by the
+   time that a value is live through a loop. */
+static int nested_spill_costs(const types::Function *f, const LiveInterval *intervals,
+                              const ValueLocation *locations, unsigned *cost)
+{
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 1);
+    if (!graph.may_loop)
+        return 0;
+    types::IRDominance dominance;
+    abi::ir_analyze_dominance(&dominance, &graph);
+    unsigned char depth[types::MAX_BLOCKS] = {0};
+    for (unsigned header = 0; header < f->blocks; ++header) {
+        for (unsigned e = graph.incoming[header]; e; e = graph.next[e - 1]) {
+            if (!abi::ir_dominates(&dominance, header, (e - 1) / 2))
+                continue;
+            unsigned char member[types::MAX_BLOCKS] = {0};
+            abi::ir_loop_members(&graph, header, &dominance, member);
+            for (unsigned b = 0; b < f->blocks; ++b)
+                if (dominance.first[b] && depth[b] < 4)
+                    depth[b] += member[b];
+            break;
+        }
+    }
+
+    unsigned weights[types::MAX_BLOCKS];
+    int has_nested_loop = 0;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        /* A loop multiplies memory traffic by eight in the cost model.
+           Capping the depth bounds the heuristic on deeply nested input. */
+        weights[b] = 1U << (3 * depth[b]);
+        has_nested_loop |= depth[b] > 1;
+    }
+    if (!has_nested_loop)
+        return 0;
+
+    int hot_spill = 0;
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        cost[id] = 0;
+        if (intervals[id].elided || stack_object(f, id))
+            continue;
+        int b = f->def[id].block;
+        cost[id] = b < 0 ? 1 : weights[b];
+        hot_spill |= b >= 0 && depth[b] > 1 && !locations[id].reg_index;
+    }
+    for (unsigned b = 0; b < f->blocks; ++b)
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (!inputs.values[a]->name[0])
+                    continue;
+                unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+                if (cost[id]) {
+                    cost[id] += weights[b];
+                    hot_spill |= depth[b] > 1 && !locations[id].reg_index;
+                }
+            }
+        }
+    return hot_spill;
+}
+
 impl MachineRegisterScan {
     unsigned assign(unsigned *active, unsigned id, unsigned point, types::uint64_t available)
     {
@@ -820,6 +882,33 @@ impl MachineRegisterScan {
                 return reg + 1;
             }
         return 0;
+    }
+
+    void assign_weighted(types::uint64_t leaf, types::uint64_t preserved,
+                         const unsigned *cost)
+    {
+        unsigned active[PHYSICAL_REGISTERS] = {0};
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                types::uint64_t mask = self->intervals[id - 1].across_call ? preserved : leaf;
+                self->locations[id - 1].reg_index = 0;
+                if (self->assign(active, id, point, mask))
+                    continue;
+
+                unsigned best = PHYSICAL_REGISTERS, minimum = cost[id - 1];
+                for (unsigned reg = 0; mask; ++reg, mask >>= 1)
+                    if ((mask & 1) && cost[active[reg] - 1] < minimum) {
+                        best = reg;
+                        minimum = cost[active[reg] - 1];
+                    }
+                if (best != PHYSICAL_REGISTERS) {
+                    /* Both locations still describe the entire interval. No
+                       instructions have been emitted for the evicted value. */
+                    self->locations[active[best] - 1].reg_index = 0;
+                    active[best] = id;
+                    self->locations[id - 1].reg_index = best + 1;
+                }
+            }
     }
 
     int assign_initial(types::uint64_t leaf, types::uint64_t preserved, types::uint64_t *unused_preserved)
@@ -852,6 +941,31 @@ impl MachineRegisterScan {
                 self->assign(active, id, point, available);
             }
     }
+}
+
+static void reduce_nested_spills(const types::Function *f, const MachineRegisterScan *scan,
+                                 types::uint64_t leaf, types::uint64_t preserved)
+{
+    unsigned *cost = abi::host_resize(nullptr, f->definitions * sizeof *cost);
+    if (nested_spill_costs(f, scan->intervals, scan->locations, cost)) {
+        MachineRegisterScan candidate = *scan;
+        types::size_t bytes = f->definitions * sizeof *candidate.locations;
+        candidate.locations = abi::host_resize(nullptr, bytes);
+        abi::memcpy(candidate.locations, scan->locations, bytes);
+        candidate.assign_weighted(leaf, preserved, cost);
+
+        types::uint64_t previous = 0, proposed = 0;
+        for (unsigned id = 0; id < f->definitions; ++id) {
+            if (!scan->locations[id].reg_index)
+                previous += cost[id];
+            if (!candidate.locations[id].reg_index)
+                proposed += cost[id];
+        }
+        if (proposed < previous)
+            abi::memcpy(scan->locations, candidate.locations, bytes);
+        abi::host_resize(candidate.locations, 0);
+    }
+    abi::host_resize(cost, 0);
 }
 
 static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, BinaryFusion *fusions,
@@ -894,6 +1008,8 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, Bi
                 scan.reuse_preserved(unused_preserved, selected);
         }
     }
+    if (has_spills)
+        reduce_nested_spills(f, &scan, initial, preserved);
     if (call_results)
         coalesce_call_results(f, blocks, intervals, locations, preserved);
     types::uint64_t free_registers = leaf;

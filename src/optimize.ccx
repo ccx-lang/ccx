@@ -1983,26 +1983,6 @@ static int plan_preheader(Preheaders *p, const types::IRGraph *g, const types::F
     return (int)header;
 }
 
-static void loop_members(const types::IRGraph *g, unsigned header, const types::IRDominance *dom,
-                         unsigned char *member)
-{
-    types::uint16_t queue[types::MAX_BLOCKS];
-    unsigned i, count = 1;
-    queue[0] = (types::uint16_t)header;
-    member[header] = 1;
-    /* Walk backwards from the backedges through blocks dominated by the header. */
-    for (i = 0; i < count; ++i) {
-        unsigned e;
-        for (e = g->incoming[queue[i]]; e; e = g->next[e - 1]) {
-            unsigned pred = (e - 1) / 2;
-            if (!member[pred] && !entry_bypasses(dom, header, pred)) {
-                member[pred] = 1;
-                queue[count++] = (types::uint16_t)pred;
-            }
-        }
-    }
-}
-
 static int speculatable(const types::Operation *op)
 {
     Binary binary = binary_operation(op);
@@ -2042,7 +2022,7 @@ static void plan_hoists(LoopMotion *motion, types::Function *f, const types::IRG
 {
     unsigned char member[types::MAX_BLOCKS] = {0};
     unsigned i, j;
-    loop_members(g, header, dom, member);
+    abi::ir_loop_members(g, header, dom, member);
     for (i = 0; i < f->blocks; ++i) {
         unsigned b = loops->order[i];
         if (!member[b])
@@ -2452,7 +2432,7 @@ static void plan_address_loop(LoopAddresses *p, const types::Function *f, const 
         return;
     p->entry[header] = (types::uint16_t)preheader;
     p->first[header] = p->count;
-    loop_members(g, header, dom, member);
+    abi::ir_loop_members(g, header, dom, member);
     for (unsigned b = 0; b < f->blocks && p->count < limit; ++b) {
         if (!member[b])
             continue;
@@ -3053,7 +3033,7 @@ static int plan_heap_loop(HeapLoop *plan, types::Function *f, const types::IRGra
     int entry = existing_preheader(g, header, dom);
     if (entry < 0)
         return 0;
-    loop_members(g, header, dom, member);
+    abi::ir_loop_members(g, header, dom, member);
     plan->check_alive = loop_can_invalidate_handle(f, member);
     for (unsigned b = 0; b < f->blocks; ++b) {
         if (!member[b])

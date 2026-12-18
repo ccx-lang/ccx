@@ -20,12 +20,12 @@ COUNTS = {
         "hashmap": (10, 0), "mandelbrot": (24, 0), "particles": (11, 0), "vm": (237, 3),
     },
     "riscv64-linux-lp64": {
-        "fib": (40, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (59, 33), "sort": (24, 18),
-        "hashmap": (36, 22), "mandelbrot": (70, 43), "particles": (31, 16), "vm": (476, 261),
+        "fib": (40, 26), "sieve": (27, 17), "matmul": (45, 34), "collatz": (53, 9), "sort": (24, 18),
+        "hashmap": (36, 22), "mandelbrot": (67, 13), "particles": (31, 16), "vm": (476, 261),
     },
     "x86-64-linux-lp64": {
-        "fib": (40, 6), "sieve": (32, 13), "matmul": (49, 27), "collatz": (73, 36), "sort": (25, 14),
-        "hashmap": (39, 18), "mandelbrot": (88, 44), "particles": (26, 12), "vm": (547, 205),
+        "fib": (40, 6), "sieve": (31, 3), "matmul": (45, 17), "collatz": (66, 20), "sort": (22, 7),
+        "hashmap": (38, 14), "mandelbrot": (84, 26), "particles": (22, 2), "vm": (547, 205),
     },
 }
 
