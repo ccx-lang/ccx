@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Check the performance gate with fixed timing samples."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from benchmark_pair import assess_regression, measure_pairs, run_workload, sample_order
+
+
+class BenchmarkPairTest(unittest.TestCase):
+    def test_uncertain_or_unavailable_timing_does_not_pass(self):
+        for values in ([115] * 6, [104] * 4 + [106] * 5, [105] * 9, [95] * 5 + [0] * 4):
+            with self.subTest(values=values):
+                rows = [{"before": {"cpu_ns": 100}, "after": {"cpu_ns": value}} for value in values]
+                self.assertEqual(assess_regression(rows, "cpu_ns", 5, 7)["status"], "inconclusive")
+
+    def test_three_images_take_each_position(self):
+        labels = ("before", "after", "reference")
+        orders = [sample_order(labels, index) for index in range(1, 7)]
+        self.assertEqual(len(set(orders)), 6)
+
+    def measure(self, reference_checksum, reference_time=80, timeout_candidate=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = {label: root / label for label in ("before", "after", "reference")}
+            for image in paths.values():
+                image.write_bytes(b"benchmark fixture")
+            args = SimpleNamespace(runner=None, min_idle=.3, max_idle_delta=.15, max_swapins=128,
+                                   min_sample_ms=0, repetitions=1, runs=7, thread_cpu=True, output=root,
+                                   case=[("faster", "10"), ("slower", "10")], max_slowdown_percent=5, min_pairs=7)
+            machine = SimpleNamespace(memory=lambda: {"Swapins": 0, "Swapouts": 0})
+
+            def time_case(command, *unused):
+                variant, case = command[0].name, command[1]
+                if timeout_candidate and variant == "after":
+                    raise subprocess.TimeoutExpired(command, 1)
+                cpu = {"before": 100, "after": 60 if case == "faster" else 120, "reference": reference_time}[variant]
+                sample = {"checksum": reference_checksum if variant == "reference" else 42,
+                          "thread_cpu_ns": cpu, "cpu_ns": cpu + 10, "wall_ns": cpu + 20}
+                return sample | {"runs": [sample], "idle": .8}
+
+            with patch("benchmark_pair.platform.system", return_value="Linux"), \
+                 patch("benchmark_pair.LinuxLoad", return_value=machine), \
+                 patch("benchmark_pair.measurement", side_effect=time_case), redirect_stdout(StringIO()):
+                if timeout_candidate:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        measure_pairs(paths, args, {})
+                    return json.loads((root / "report.json").read_text())
+                if reference_checksum != 42:
+                    with self.assertRaisesRegex(ValueError, "inconsistent checksum"):
+                        measure_pairs(paths, args, {})
+                    report = json.loads((root / "report.json").read_text())
+                    self.assertIn("checksum mismatch", report["cases"][0]["pairs"][0]["excluded"])
+                    return
+                exit_code = measure_pairs(paths, args, {})
+            return exit_code, json.loads((root / "report.json").read_text())
+
+    def test_large_gain_does_not_hide_a_regression(self):
+        exit_code, report = self.measure(42)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(report["gate"]["exit_code"], 1)
+        fast, slow = report["cases"]
+        self.assertEqual(fast["gate"]["status"], "within_budget")
+        self.assertEqual(slow["gate"]["status"], "regression")
+        self.assertEqual(slow["summary"]["thread_cpu_ns"]["after_over_c"], 1.5)
+
+    def test_reference_c_has_to_produce_the_same_checksum(self):
+        self.measure(43)
+
+    def test_reference_c_needs_positive_cpu_time(self):
+        exit_code, report = self.measure(42, reference_time=0)
+        self.assertEqual(exit_code, 2)
+        case = report["cases"][0]
+        self.assertEqual(case["gate"]["valid_pairs"], 0)
+        self.assertIn("nonpositive benchmark CPU time", case["pairs"][1]["excluded"])
+
+    def test_timeout_identifies_the_workload_and_variant(self):
+        report = self.measure(42, timeout_candidate=True)
+        case = report["cases"][0]
+        self.assertEqual(case["name"], "faster")
+        self.assertEqual(case["pairs"][0]["failure"]["variant"], "after")
+        self.assertIn("timed out", case["pairs"][0]["failure"]["message"])
+
+    @unittest.skipUnless(hasattr(os, "wait4"), "requires POSIX child CPU timing")
+    def test_hung_workload_hits_the_deadline(self):
+        command = [sys.executable, "-c", "import time; time.sleep(10)"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_workload(command, object(), False, timeout=.05)
+
+
+if __name__ == "__main__":
+    unittest.main()

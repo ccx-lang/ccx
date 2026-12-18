@@ -8,6 +8,26 @@
 
 加上 `-f x86-allocation-platform=windows` 会用同一份 CCX 交叉生成三档 Win64 COFF 和 PE，并在 Windows x64 上执行。各档核对 `-O0` 对象字节，用 Win64 调用和 `RtlVirtualUnwind` 探针验证保存寄存器、栈指针与返回地址，候选与基准双向互链。九个整数负载先与 `-O0` 校验值对照，再做三组直接配对，记录线程 CPU、进程 CPU、墙钟和峰值工作集。Windows 采样记录宿主 CPU 空闲比例和物理内存用量，剔除内存用量达到 90% 或缺少 CPU 计时的配对。[交叉构建](../tools/build_win64_allocation.sh) · [原生评估](../tools/benchmark_win64_allocation.py)
 
+## 本机性能门禁
+
+使用同一原生宿主和同一份仓库源码运行九个整数负载。旧版与候选 CCX 都以 `-O1` 编译。固定用基线编译器投影同一套内核为 C，再用宿主 Clang `-O2` 构建参考产物。三份程序每轮交错执行并核对校验值。Linux 的 C 参考通过宿主 libc 分配内存，CCX 产物使用其静态运行时。报告保留两版相对 C 的比例和逐轮 CPU 时间、墙钟时间、机器负载、筛选理由及产物摘要。
+
+```sh
+make performance BASELINE_CCX=/path/to/baseline/ccx CANDIDATE_CCX=/path/to/candidate/ccx \
+    PERF_OUTPUT=build/performance/changeset
+```
+
+默认每个用例采集 12 轮，预热轮单列，至少保留 7 对有效 CPU 时间样本。以每对候选时间除以旧版时间，用单侧符号检验在逐用例 5% 显著性水平上判定是否一致落在退化预算的一侧。默认预算为 5%，单项确认超出即失败。样本不足或无法分辨预算的一侧时返回无法判定，复测后再作判断。单次运行默认限时 60 秒，超时报告保留用例和程序，可用 `--timeout` 调节。底层工具返回 0、1、2 分别表示通过、退化或执行失败、无法判定，`make` 将任何非零结果视为失败。结果保存在新输出目录的 `report.json`。用 `PERF_ARGS='--case matmul=768'` 可先测指定规模。稳定场地可通过 `--max-slowdown-percent` 使用更紧的预算。
+
+扩展用例可用已有的两份原生基准程序复查。若有同负载的 C 实现，将它的可执行文件通过 `--reference` 加入同轮对照。
+
+```sh
+python3 tools/benchmark_pair.py /path/to/before /path/to/after build/performance/local-mm \
+    --case local_mm=6000 --runs 12 --min-sample-ms 1200 --max-slowdown-percent 5
+```
+
+原生计时由开发者在安静宿主上运行，`make check` 与 `make quality` 用固定样本检验逐项判定、C 校验值及样本不足的路径。机器码回归继续覆盖关键热环的指令和栈访存。[提交验收](../AGENTS.md#契约与回归防护)
+
 ## 测试目录
 
 Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输入按被检验的契约放置。
