@@ -12,6 +12,7 @@ sh tests/riscv64_registers.sh "$ccx"
 sh tests/compare_branches.sh "$ccx" aarch64-linux-lp64
 python3 tests/compare_immediate.py "$ccx"
 python3 tests/integer_extensions.py "$ccx"
+python3 tests/logical_immediates.py "$ccx"
 python3 tests/indexed_memory.py "$ccx"
 python3 tests/zero_store.py "$ccx"
 for branch_target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64; do

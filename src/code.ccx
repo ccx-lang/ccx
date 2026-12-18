@@ -515,7 +515,7 @@ static unsigned shifted_operand(const types::Operation *op, int word)
     return 0;
 }
 
-static unsigned shifted_logical_index(const types::Operation *op, int word)
+static unsigned logical_binary_index(const types::Operation *op, int word)
 {
     unsigned index;
     if (!abi::strcmp(op->name, word ? "and.i32" : "and.i64"))
@@ -557,7 +557,7 @@ static void plan_binary_fusions(const types::Function *f, const types::Target *t
             } else if (first->name[0] == 's' && target->optimization.shifted_logical[0]) {
                 shift = shifted_operand(first, word);
                 if (shift)
-                    logical = shifted_logical_index(second, word);
+                    logical = logical_binary_index(second, word);
                 if (logical && target->optimization.shifted_logical[logical - 1])
                     kind = MACHINE_SHIFTED_LOGICAL;
             }
@@ -1153,7 +1153,8 @@ static unsigned wide_move_plan(types::uint64_t bits, WideMove moves[4])
     return next;
 }
 
-static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate);
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate,
+                                     types::int64_t *encoded);
 
 static const types::Rule *stack_adjustment_rule(const types::Target *t, unsigned index,
                                                 const types::int64_t operands[types::MAX_OPERANDS])
@@ -1740,7 +1741,8 @@ impl Emitter {
     void binary(const types::Operation *op, const types::uint8_t *bindings)
     {
         int immediate;
-        const types::Rule *rule = binary_rule(self, op, &immediate);
+        types::int64_t encoded;
+        const types::Rule *rule = binary_rule(self, op, &immediate, &encoded);
         unsigned a = self->target->scratch[0], b = self->target->scratch[1];
         int direct = machine_direct_operands(self, rule, 3);
         unsigned result = direct ? self->assigned_register(op->result, a) : a;
@@ -1750,7 +1752,7 @@ impl Emitter {
         unsigned left = direct && bindings[0] ? bindings[0] : self->value_register(&op->args[0], a, direct);
         types::int64_t right;
         if (immediate)
-            right = op->args[1].data.integer;
+            right = encoded;
         else if (direct && bindings[1])
             right = bindings[1];
         else
@@ -1859,19 +1861,71 @@ static void transfer_preserved(Emitter *emitter, const types::Rule *pair, source
     }
 }
 
-static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate)
+/* An AArch64 logical immediate repeats one rotated run of ones. */
+static int logical_mask_encoding(types::uint64_t value, unsigned width)
 {
+    types::uint64_t mask = width == 64 ? ~0ULL : 0xffffffffULL;
+    value &= mask;
+    if (!value || value == mask)
+        return -1;
+
+    /* Find the smallest power-of-two element that repeats. */
+    while (width > 2) {
+        unsigned half = width / 2;
+        types::uint64_t low = (1ULL << half) - 1;
+        if ((value & low) != (value >> half))
+            break;
+        value &= low;
+        mask = low;
+        width = half;
+    }
+
+    /* One transition from zero to one in a ring means exactly one run. */
+    types::uint64_t rotated = ((value << 1) & mask) | (value >> (width - 1));
+    types::uint64_t start = value & ~rotated;
+    if (!start || (start & (start - 1)))
+        return -1;
+    unsigned rotation = 0, ones = 0;
+    for (; !(start & 1); start >>= 1)
+        --rotation;
+    for (; value; value &= value - 1)
+        ++ones;
+    unsigned length = ((0U - 2 * width) & 63) | (ones - 1);
+    return ((width == 64) << 12) | ((rotation & (width - 1)) << 6) | length;
+}
+
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate,
+                                     types::int64_t *encoded)
+{
+    const types::Target *target = self->target;
+    unsigned scratch = target->scratch[0];
+    int literal = !op->args[1].name[0];
+    *encoded = literal ? op->args[1].data.integer : 0;
+    /* Register 31 as the result of a logical immediate names the stack pointer. */
+    if (self->optimization == types::OPT_BASIC && literal && scratch < 31 &&
+        target->optimization.logical_immediate[0]) {
+        int word = op->type == types::I32;
+        unsigned index = logical_binary_index(op, word);
+        if (index && (!word || target->normalize_i32)) {
+            int mask = logical_mask_encoding((types::uint64_t)*encoded, word ? 32 : 64);
+            const types::Rule *rule = &target->rules.entries[target->optimization.logical_immediate[index - 1] - 1];
+            if (mask >= 0 && self->fits_operands(rule, scratch, scratch, mask)) {
+                *encoded = mask;
+                *immediate = 1;
+                return rule;
+            }
+        }
+    }
+
     char name[types::NAME_SIZE + 4];
     types::size_t length = abi::strlen(op->name);
-    unsigned scratch = self->target->scratch[0];
     abi::memcpy(name, op->name, length);
     abi::strcpy(name + length, ".imm");
-    const types::Rule *rule = abi::target_rule(self->target, name);
-    *immediate = !op->args[1].name[0] && rule &&
-                 self->fits_operands(rule, scratch, scratch, op->args[1].data.integer);
+    const types::Rule *rule = abi::target_rule(target, name);
+    *immediate = literal && rule && self->fits_operands(rule, scratch, scratch, *encoded);
     if (!*immediate) {
         abi::strcpy(name + length, ".reg");
-        rule = required(self->target, name, op->loc);
+        rule = required(target, name, op->loc);
     }
     return rule;
 }
@@ -1959,9 +2013,10 @@ static void machine_select_loop_constants(Emitter *emitter, const LiveBlock *blo
                 continue;
             if (!fusion) {
                 int immediate;
-                const types::Rule *rule = binary_rule(emitter, op, &immediate);
+                types::int64_t encoded;
+                const types::Rule *rule = binary_rule(emitter, op, &immediate, &encoded);
                 if (!machine_direct_operands(emitter, rule, 3) ||
-                    !emitter->fits_operands(rule, 31, 31, immediate ? op->args[1].data.integer : 31))
+                    !emitter->fits_operands(rule, 31, 31, immediate ? encoded : 31))
                     continue;
                 if (immediate)
                     moves[1] = 0;
