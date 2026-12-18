@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -65,6 +66,22 @@ def check_path(image_path, sidecar, target, source):
     assert stack == 0, f"{target} rare_inner middle-loop path has {stack} direct stack accesses, expected zero"
 
 
+def check_without_feedback(compiler, target, root):
+    source = Path("tests/language/rare_inner_spills.ccx")
+    short = root / "rare-inner-short.ccx"
+    allocation = "heap U32 c[n * m];"
+    text = source.read_text()
+    assert text.count(allocation) == 1
+    # The zero-iteration call still returns normally. On the first cold
+    # excursion the inner loop traps on element 1 of the shortened array.
+    short.write_text(text.replace(allocation, "heap U32 c[1];"))
+    image, sidecar = root / "rare-no-profile.o", root / "rare-no-profile.map"
+    for fixture in (source, short):
+        subprocess.run([compiler, f"--target={target}", "-O1", "--emit=obj", f"--meta-map={sidecar}",
+                        fixture, "-o", image], check=True)
+        check_path(image, sidecar, target, fixture)
+
+
 def check_feedback(compiler, target, root):
     source = Path("tests/language/rare_inner_spills.ccx")
     profile = root / "rare-inner.profile"
@@ -113,6 +130,49 @@ def check_feedback(compiler, target, root):
     assert results[0] == results[1], "feedback overrode an explicit cold loop entry"
 
 
+def check_target_limits(compiler, target, root):
+    program = Path("tests/ir/rare_inner_rotation.ir").read_text()
+    rules = Path("targets/aarch64-linux-lp64.target").read_text()
+
+    def replace(text, old, new):
+        assert text.count(old) == 1, old
+        return text.replace(old, new)
+
+    if target == "aarch64-linux-lp64":
+        # Give the general condition branch a 12-byte forward range. An
+        # unfused exit still works with its original empty edge.
+        rules = replace(rules, "insn cbz 0xb4000000 (u 5 0, s 21 2) { 0 5 0 0; 5 19 1 2; }",
+                        "insn cbz 0xb4000000 (u 5 0, u 4 2) { 0 5 0 0; 5 2 1 2; }")
+        program = replace(program, "target aarch64-macos-lp64", "target aarch64-linux-lp64")
+        program = replace(program, "  %repeat = cmp lt.u i64 %j, 8\n  cbr i32 %repeat, body, join",
+                          "  %last = and.i64 %j, 8\n  %stop = trunc i32 %last\n  cbr i32 %stop, join, body")
+    else:
+        # Pair saves can still preserve high registers. The scalar rules
+        # only accept low registers and cannot lower the proposed spills.
+        store = "insn str 0xf9000000 (u 5 0, u 5 0, u 15 3) { 0 5 0 0; 5 5 1 0; 10 12 2 3; }"
+        limited = "insn limited.str 0xf9000000 (u 4 0, u 5 0, u 15 3) { 0 4 0 0; 5 5 1 0; 10 12 2 3; }"
+        rules = replace(rules, store, store + "\n" + limited)
+        for name in ("store", "mem.store.i64"):
+            rules = replace(rules, f"rule {name} str (", f"rule {name} limited.str (")
+        for name in ("aarch64-macos-lp64.target", "libsystem.imports"):
+            (root / name).write_bytes((Path("targets") / name).read_bytes())
+
+    (root / "aarch64-linux-lp64.target").write_text(rules)
+    source = root / "rare-target-limits.ir"
+    source.write_text(program)
+    subprocess.run([compiler, f"--target-file={root / (target + '.target')}", "--input=ir", "-O1", "--emit=exe",
+                    source, "-o", root / "rare-target-limits"], check=True)
+
+
 if __name__ == "__main__":
-    compiler, target, root = sys.argv[1:]
-    check_feedback(compiler, target, Path(root))
+    if sys.argv[1] == "--execute-trap":
+        for image in sys.argv[2:4]:
+            run = subprocess.run([*sys.argv[4:], image], capture_output=True, timeout=15)
+            assert run.returncode in (-signal.SIGTRAP, 128 + signal.SIGTRAP) and not run.stdout, (
+                image, run.returncode, run.stdout, run.stderr
+            )
+    else:
+        compiler, target, root = sys.argv[1:]
+        check_without_feedback(compiler, target, Path(root))
+        check_feedback(compiler, target, Path(root))
+        check_target_limits(compiler, target, Path(root))
