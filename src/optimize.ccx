@@ -2097,7 +2097,8 @@ static void write_preheader(Rewrite *out, types::Block *block, unsigned index,
     const types::Block *header = &f->block[b];
     numbered_name(block->name, "ccx.preheader.", label);
     forwarding_parameters(out, f, header, block, index, "ccx.loop.arg.", serial);
-    write_hoists(out, f, motion, index, b);
+    if (motion)
+        write_hoists(out, f, motion, index, b);
     forwarding_branch(out, block, header);
 }
 
@@ -2122,9 +2123,9 @@ static int rewrite_loops(types::Function *f, const types::IRGraph *g, const Preh
         start = out.op_count;
         out.parameters(f, &block, next);
         for (i = block.first; i + 1 < block.end; ++i)
-            if (!motion->moved[i])
+            if (!motion || !motion->moved[i])
                 out.operation(f, next, i);
-        if (motion->before_branch[b])
+        if (motion && motion->before_branch[b])
             write_hoists(&out, f, motion, next, motion->before_branch[b] - 1);
         if (out.op_count == start && i != block.first && f->op[i].kind == types::BR)
             emptied = 1;
@@ -2144,6 +2145,26 @@ static int rewrite_loops(types::Function *f, const types::IRGraph *g, const Preh
     f->blocks = f->block_capacity = next;
     out.replace(f);
     return emptied;
+}
+
+/* Repair entries after a consumer has removed empty forwarding blocks. */
+static int restore_preheaders(types::Function *f, PassState *state, const types::IRGraph *graph,
+                               const LoopOrder *loops)
+{
+    const types::IRDominance *dom = analyze_dominance(&state->flow, graph);
+    Preheaders plan = {0};
+    for (unsigned i = 0; i < f->blocks; ++i) {
+        unsigned head = loops->order[i];
+        if (loops->header[head])
+            plan_preheader(&plan, graph, f, head, dom);
+    }
+    if (!plan.blocks)
+        return 0;
+    rewrite_loops(f, graph, &plan, nullptr, state);
+    preserve_analyses(&state->flow, 0);
+    abi::memset(state->removed, 0, sizeof state->removed);
+    preserve_analyses(&state->flow, clean_control_flow(f, state, CLEAN_PARAMETERS));
+    return 1;
 }
 
 static int prepare_loops(types::Function *f, PassState *state, int *has_backedge, int *changed)
@@ -2555,16 +2576,21 @@ static int rewrite_addresses(types::Function *f, const types::IRGraph *g, const 
 
 enum { ADDRESS_REWRITTEN = 1, ADDRESS_EMPTIED };
 
+static int has_indexed_address(const types::Function *f)
+{
+    for (unsigned i = 0; i < f->operations; ++i)
+        if (f->op[i].kind == types::PTRADD && f->op[i].args[1].name[0])
+            return 1;
+    return 0;
+}
+
 static unsigned reduce_loop_addresses(types::Function *f, PassState *state, const types::IRGraph *graph, const LoopOrder *loops)
 {
     const types::Rule *immediate;
     LoopAddresses *plan;
     unsigned i;
     unsigned change = 0;
-    for (i = 0; i < f->operations; ++i)
-        if (f->op[i].kind == types::PTRADD && f->op[i].args[1].name[0])
-            break;
-    if (i == f->operations)
+    if (!has_indexed_address(f))
         return 0;
     plan = abi::host_resize(nullptr, sizeof *plan);
     abi::memset(plan, 0, sizeof *plan);
@@ -2911,6 +2937,7 @@ typedef struct {
     types::Value slot;
     unsigned preheader, alignment, accesses, stride;
     unsigned blocks, operations, definitions;
+    unsigned accesses_in_loop, invalidating_calls;
     int check_alive;
     unsigned char checked[types::MAX_IR_OPS];
 } HeapLoop;
@@ -3009,7 +3036,7 @@ static int reserve_heap_loop(HeapLoop *plan, const types::Function *f)
            plan->definitions <= types::MAX_VALUES;
 }
 
-static int loop_can_invalidate_handle(const types::Function *f, const unsigned char *member)
+static void scan_heap_loop_effects(HeapLoop *plan, const types::Function *f, const unsigned char *member)
 {
     for (unsigned b = 0; b < f->blocks; ++b) {
         if (!member[b])
@@ -3019,10 +3046,11 @@ static int loop_can_invalidate_handle(const types::Function *f, const unsigned c
             types::Kind machine = abi::ir_machine_kind(kind);
             if ((machine == types::CALL || machine == types::ICALL) &&
                 kind != types::HEAP_AT && kind != types::HEAP_LENGTH)
-                return 1;
+                ++plan->invalidating_calls;
+            plan->accesses_in_loop += kind == types::HEAP_AT;
         }
     }
-    return 0;
+    plan->check_alive = plan->invalidating_calls != 0;
 }
 
 static int plan_heap_loop(HeapLoop *plan, types::Function *f, const types::IRGraph *g, unsigned header,
@@ -3034,7 +3062,7 @@ static int plan_heap_loop(HeapLoop *plan, types::Function *f, const types::IRGra
     if (entry < 0)
         return 0;
     abi::ir_loop_members(g, header, dom, member);
-    plan->check_alive = loop_can_invalidate_handle(f, member);
+    scan_heap_loop_effects(plan, f, member);
     for (unsigned b = 0; b < f->blocks; ++b) {
         if (!member[b])
             continue;
@@ -3582,9 +3610,10 @@ static int hoist_heap_view(types::Function *f, PassState *state, const types::IR
             dom = analyze_dominance(&state->flow, g);
         HeapLoop plan = {0};
         if (plan_heap_loop(&plan, f, g, b, dom)) {
-            /* A rebuilt entry should remove a call on the access path. An
-               invalidating call in the loop would still require a check call. */
-            if (restored && plan.check_alive)
+            /* The retry must eliminate a runtime call from the access path.
+               With one access and one invalidating call, neither placement
+               earns a snapshot that only exchanges one runtime call for another. */
+            if (plan.check_alive && (restored || (plan.accesses_in_loop == 1 && plan.invalidating_calls == 1)))
                 continue;
             if (plan.check_alive && state->target && !abi::target_rule(state->target, "and.i32.reg"))
                 continue;
@@ -3980,30 +4009,27 @@ static unsigned optimize_loop_regions(types::Function *f, PassState *state)
                 break;
             /* Cleaning an earlier view can thread empty preheaders. Use
                existing placements first, then rebuild entries for leftovers. */
-            restored = 1;
-            if (!optimize_loops(f, state, &changed))
-                goto finished;
+            restored = restore_preheaders(f, state, graph, loops);
+            if (!restored)
+                break;
         }
         graph = analyze_loop_graph(analysis, f);
         if (!graph->may_loop)
             goto finished;
         loops = analyze_loop_order(analysis, graph);
     }
-    if (restored) {
-        /* Only entries that acquired work should survive the retry. */
-        abi::memset(state->removed, 0, sizeof state->removed);
-        preserve_analyses(analysis, simplify_control_flow(f, state));
+    profile_loop_phase(state->loop_profile, LOOP_ADDRESSES);
+    if (hoisted && !restored && has_indexed_address(f) && restore_preheaders(f, state, graph, loops)) {
+        restored = 1;
         graph = analyze_loop_graph(analysis, f);
-        if (!graph->may_loop)
-            goto finished;
         loops = analyze_loop_order(analysis, graph);
     }
-    profile_loop_phase(state->loop_profile, LOOP_ADDRESSES);
     unsigned addresses = reduce_loop_addresses(f, state, graph, loops);
-    if (addresses) {
+    if (addresses)
         changed = 1;
+    if (restored || addresses) {
         abi::memset(state->removed, 0, sizeof state->removed);
-        unsigned cleanup = addresses == ADDRESS_EMPTIED ? CLEAN_FORWARDERS : CLEAN_PARAMETERS;
+        unsigned cleanup = (restored || addresses == ADDRESS_EMPTIED) ? CLEAN_FORWARDERS : CLEAN_PARAMETERS;
         preserve_analyses(analysis, clean_control_flow(f, state, cleanup));
         if (addresses == ADDRESS_EMPTIED && !optimize_loops(f, state, &changed))
             goto finished;

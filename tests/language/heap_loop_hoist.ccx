@@ -6,6 +6,7 @@ extern "C" void *realloc(void *address, unsigned long bytes);
 extern "C" void free(void *address);
 extern "C" void *memcpy(void *dest, const void *source, unsigned long bytes);
 extern "C" long write(int descriptor, const void *data, unsigned long bytes);
+extern "C" int getpid(void);
 
 static int reject_payload;
 static unsigned relocations;
@@ -214,6 +215,63 @@ static U64 while_then(U64 count, U64 limit)
     return s;
 }
 
+static U64 raw_alone(U64 rounds, U64 count, const unsigned *p)
+{
+    U64 s = 3;
+    for (U64 r = 0; r < rounds; ++r)
+        for (U64 i = 0; i < count; ++i)
+            s += p[i] + r;
+    return s;
+}
+
+static U64 raw_after_heap(U64 rounds, U64 count, const unsigned *p)
+{
+    heap unsigned a[16];
+    for (U64 i = 0; i < 16; ++i)
+        a[i] = (unsigned)i;
+    U64 s = a[3];
+    for (U64 r = 0; r < rounds; ++r)
+        for (U64 i = 0; i < count; ++i)
+            s += p[i] + r;
+    return s;
+}
+
+static U64 raw_after_heap_no_read(U64 rounds, U64 count, const unsigned *p)
+{
+    heap unsigned a[16];
+    for (U64 i = 0; i < 16; ++i)
+        a[i] = (unsigned)i;
+    U64 s = 3;
+    for (U64 r = 0; r < rounds; ++r)
+        for (U64 i = 0; i < count; ++i)
+            s += p[i] + r;
+    return s;
+}
+
+static U64 call_first(U64 count)
+{
+    heap unsigned a[count];
+    U64 s = 0;
+    for (U64 i = 0; i < count; ++i) {
+        getpid();
+        s += a[i];
+    }
+    return s;
+}
+
+static U64 call_after(U64 count)
+{
+    heap unsigned a[count];
+    for (U64 i = 0; i < count; ++i)
+        a[i] = (unsigned)i;
+    U64 s = 0;
+    for (U64 i = 0; i < count; ++i) {
+        getpid();
+        s += a[i];
+    }
+    return s;
+}
+
 export int main(int argc, char **argv)
 {
     if (argc > 1)
@@ -230,6 +288,11 @@ export int main(int argc, char **argv)
     if (three_loops(8) != 48 || three_loops(0) ||
         while_then(12, 8) != 73 || while_then(1, 5) != 5 || while_then(0, 0))
         return 5;
+    unsigned values[4] = {1, 2, 3, 4};
+    if (raw_alone(3, 4, values) != 45 || raw_after_heap(3, 4, values) != 45 ||
+        raw_after_heap_no_read(3, 4, values) != 45 || raw_after_heap(0, 4, values) != 3 ||
+        raw_after_heap_no_read(2, 0, values) != 3 || call_first(9) || call_after(9) != 36)
+        return 6;
     reject_payload = 1;
     return maybe_access(1, 3, 0) == 3 ? 42 : 2;
 }

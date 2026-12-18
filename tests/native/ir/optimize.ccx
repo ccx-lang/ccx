@@ -316,6 +316,61 @@ void restores_entries_for_heap_loops_after_other_heap_loops(void)
 }
 
 #test
+#mutate[module optimizer, unary]
+void restores_raw_loop_entry_after_all_heap_accesses_are_hoisted(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @__ccx_heap_allocate(%count: i64, %stride: i64) -> i64;\n"
+        "extern @__ccx_heap_at(%handle: i64, %i: i64) -> ptr;\n"
+        "extern @__ccx_heap_release(%slot: ptr) -> void;\n"
+        "func @fill_and_read(%n: i64, %source: ptr) -> i64 {\nentry:\n"
+        "  %slot = alloc 8, 8\n  %handle = heap.allocate 16, 4\n"
+        "  store i64 %slot, %handle, align 8\n  br fill(0)\n"
+        "fill(%i: i64):\n  %a = heap.load %slot, align 8\n  %cell = heap.at %a, %i\n"
+        "  store i32 %cell, 42, align 4\n  %next = add.wrap.i64 %i, 1\n"
+        "  %more = cmp lt.u i64 %next, 16\n  cbr i32 %more, fill(%next), outer(0, 3)\n"
+        "outer(%round: i64, %sum: i64):\n  %again = cmp lt.u i64 %round, %n\n"
+        "  cbr i32 %again, inner(0, %sum), exit\n"
+        "inner(%j: i64, %partial: i64):\n  %has_cell = cmp lt.u i64 %j, %n\n"
+        "  cbr i32 %has_cell, read, done\n"
+        "read:\n  %scaled = mul.wrap.i64 %j, 4\n  %address = ptradd %source, %scaled\n"
+        "  %word = load i32 %address, align 4\n  %value = zext i64 %word\n"
+        "  %total = add.wrap.i64 %partial, %value\n  %advance = add.wrap.i64 %j, 1\n"
+        "  br inner(%advance, %total)\n"
+        "done:\n  %round_next = add.wrap.i64 %round, 1\n  br outer(%round_next, %partial)\n"
+        "exit:\n  heap.release %slot\n  ret %sum\n}\n");
+    const types::Function *f = function("fill_and_read");
+    assert(count(f, types::HEAP_LENGTH) == 1 && !count(f, types::HEAP_AT));
+    assert(!defined(f, "scaled"));
+    const types::Operation *read = defining(f, "word");
+    int pointer = abi::ir_value(f, read->args[0].name);
+    assert(pointer >= 0 && f->def[pointer].order < 0 && f->def[pointer].type == types::PTR);
+    assert(f->def[pointer].block == abi::ir_block(f, "inner"));
+}
+
+#test
+#mutate[module optimizer, comparison]
+void keeps_a_single_heap_access_around_a_single_invalidating_call(void)
+{
+    optimize("ir 1\ntarget riscv64-linux-lp64\n"
+        "extern @__ccx_heap_allocate(%count: i64, %stride: i64) -> i64;\n"
+        "extern @__ccx_heap_at(%handle: i64, %i: i64) -> ptr;\n"
+        "extern @__ccx_heap_release(%slot: ptr) -> void;\n"
+        "extern @observe() -> void;\n"
+        "func @write_loop(%n: i64) -> void {\nentry:\n"
+        "  %slot = alloc 8, 8\n  %handle = heap.allocate %n, 4\n"
+        "  store i64 %slot, %handle, align 8\n  br head(0)\n"
+        "head(%i: i64):\n  %more = cmp lt.u i64 %i, %n\n  cbr i32 %more, body, exit\n"
+        "body:\n  call void @observe()\n  %h = heap.load %slot, align 8\n"
+        "  %cell = heap.at %h, %i\n  store i32 %cell, 42, align 4\n"
+        "  %next = add.wrap.i64 %i, 1\n  br head(%next)\n"
+        "exit:\n  heap.release %slot\n  ret\n}\n");
+    const types::Function *f = function("write_loop");
+    assert(count(f, types::HEAP_AT) == 1 && count(f, types::HEAP_LENGTH) == 0);
+    assert(abi::ir_function(&module, "__ccx_heap_alive") < 0);
+}
+
+#test
 #mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
 void snapshots_a_stable_heap_owner_and_keeps_separate_checks(void)
 {
