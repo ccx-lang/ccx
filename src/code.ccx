@@ -1215,6 +1215,53 @@ impl MachineRegisterScan {
                 self->assign(active, id, point, available);
             }
     }
+
+    void fill_gaps(const types::Function *f, const BlockFrequency *flow, types::uint64_t preserved) const
+    {
+        /* Index the existing assignments in scan order. A new assignment
+           must fit before the next occupant as well as after the last one. */
+        unsigned future[PHYSICAL_REGISTERS] = {0}, used_until[PHYSICAL_REGISTERS] = {0};
+        unsigned *following = abi::host_resize(nullptr, f->definitions * sizeof *following);
+        types::uint64_t saved = 0;
+        for (unsigned end = self->points; end; --end)
+            for (unsigned id = self->starts[end - 1]; id; id = self->intervals[id - 1].next) {
+                unsigned index = self->locations[id - 1].reg_index;
+                if (index && (preserved & (1ULL << (index - 1)))) {
+                    unsigned reg = index - 1;
+                    following[id - 1] = future[reg];
+                    future[reg] = id;
+                    saved |= 1ULL << reg;
+                }
+            }
+
+        /* Keep every existing location and use a gap in the preceding
+           assignment for the whole spilled interval. */
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                unsigned value = id - 1;
+                int block = f->def[value].block;
+                if (self->locations[value].reg_index || block < 0 || flow->depth[block] < 2)
+                    continue;
+                unsigned last = self->intervals[value].last;
+                types::uint64_t available = saved;
+                for (unsigned reg = 0; available; ++reg, available >>= 1) {
+                    if (!(available & 1))
+                        continue;
+                    unsigned next = future[reg];
+                    while (next && self->intervals[next - 1].first <= point) {
+                        used_until[reg] = self->intervals[next - 1].last + 1;
+                        next = following[next - 1];
+                    }
+                    future[reg] = next;
+                    if (used_until[reg] > point || (next && self->intervals[next - 1].first <= last))
+                        continue;
+                    self->locations[value].reg_index = reg + 1;
+                    used_until[reg] = last + 1;
+                    break;
+                }
+            }
+        abi::host_resize(following, 0);
+    }
 }
 
 static void reduce_nested_spills(const types::Function *f, const MachineRegisterScan *scan,
@@ -1239,6 +1286,8 @@ static void reduce_nested_spills(const types::Function *f, const MachineRegister
         if (proposed < previous)
             abi::memcpy(scan->locations, candidate.locations, bytes);
         abi::host_resize(candidate.locations, 0);
+        if (preserved && (leaf & ~preserved))
+            scan->fill_gaps(f, flow, preserved);
     }
     abi::host_resize(cost, 0);
 }

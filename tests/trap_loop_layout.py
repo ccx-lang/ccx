@@ -47,6 +47,20 @@ def check_layout(compiler, target, root):
         assert any(word == 0xD4200000 for _, word in instructions(name, "unreachable"))
 
         if name == "stored":
+            head = branch_target(back, latch, 26)
+            hot_loop = [word for (word,) in struct.iter_unpack("<I", text[head:latch])]
+            for address, word in zip(range(head, latch, 4), hot_loop):
+                assert word & 0xFC000000 != 0x14000000, (target, hex(address))
+                if word & 0xFF000010 == 0x54000000:
+                    assert not head <= branch_target(word, address, 19) <= latch, (target, hex(address))
+            stack = sum(word & 0x0A000000 == 0x08000000 and ((word >> 5) & 31) in (29, 31)
+                        for word in hot_loop)
+            redundant = sum(store & 0xFFC003E0 == 0xF90003E0 and store ^ load == 0x00400000
+                            for store, load in zip(hot_loop, hot_loop[1:]))
+            assert redundant == 0, f"{target} stored reloads {redundant} values immediately after spilling them"
+            budget = 4 if target == "aarch64-macos-lp64" else 6
+            assert stack <= budget, f"{target} stored hot loop has {stack} stack accesses, expected at most {budget}"
+
             # Both instructions in the store address pair belong to the cold arm.
             assert cold_word & 0x9F000000 == 0x90000000
             assert struct.unpack_from("<I", text, cold + 4)[0] & 0xFF000000 == 0x91000000
@@ -169,20 +183,39 @@ exit:
 
 
 def check_execution(optimised, unoptimised, runner):
-    for args in ([], ["log"], ["store"], ["log", "trap"], ["store", "trap"]):
-        references = []
-        for image in (unoptimised, optimised):
+    def checksum(reps, logged):
+        s0 = s1 = s2 = s3 = s4 = s5 = 0
+        for r in range(reps):
+            for k in range(4096):
+                x = ((k * 31) & 1023) + r
+                if logged:
+                    y = ((k * 11 + 3) & 1023) ^ r
+                    s0 += x * y
+                    s1 += x ^ s0
+                    s2 += y + s1
+                    s3 += s2 * x
+                    s4 += s3 ^ y
+                    s5 += s4 + s0
+                else:
+                    s0 += x * 3
+                    s1 += x ^ s0
+                    s2 += s1 * x
+                    s3 += s2 ^ s0
+        value = (s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5) & ((1 << 64) - 1)
+        return value.to_bytes(8, "little")
+
+    trap = (-signal.SIGTRAP, 128 + signal.SIGTRAP)
+    cases = [([], (0,), bytes(8))]
+    for name in ("log", "store"):
+        cases += [([name], (0,), checksum(1, name == "log")),
+                  ([name, "repeat"], (0,), checksum(3, name == "log")),
+                  ([name, "trap"], trap, b"bad\n" if name == "log" else b"")]
+    for image in (unoptimised, optimised):
+        for args, expected, diagnostic in cases:
             run = subprocess.run([*runner, image, *args], capture_output=True, timeout=15)
-            references.append((run.returncode, run.stdout))
-        assert references[0] == references[1], (args, references)
-        status, stdout = references[1]
-        if len(args) == 2:
-            assert status in (-signal.SIGTRAP, 128 + signal.SIGTRAP), (args, status)
-            assert stdout == (b"bad\n" if args[0] == "log" else b"")
-        else:
-            assert 0 <= status < 64 and not stdout
-            if not args:
-                assert status == 0
+            assert run.returncode in expected and run.stdout == diagnostic, (
+                image, args, run.returncode, run.stdout, run.stderr
+            )
 
 
 def check_single_execution(optimised, unoptimised, runner):
