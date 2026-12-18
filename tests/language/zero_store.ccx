@@ -1,0 +1,75 @@
+module tests.zero_store;
+
+export extern "C" void clear_i8(unsigned char *address)
+{
+    *address = 0;
+}
+
+export extern "C" void clear_i16(unsigned short *address)
+{
+    *address = 0;
+}
+
+export extern "C" void clear_i32(unsigned int *address)
+{
+    *address = 0;
+}
+
+export extern "C" void clear_i64(unsigned long *address)
+{
+    *address = 0;
+}
+
+export extern "C" void clear_at_i8(unsigned char *base, long index)
+{
+    base[index] = 0;
+}
+
+export extern "C" void clear_at_i16(unsigned short *base, long index)
+{
+    base[index] = 0;
+}
+
+export extern "C" void clear_at_i32(unsigned int *base, long index)
+{
+    base[index] = 0;
+}
+
+export extern "C" void clear_at_i64(unsigned long *base, long index)
+{
+    base[index] = 0;
+}
+
+export extern "C" void clear_volatile(volatile unsigned int *address)
+{
+    *address = 0;
+}
+
+export extern "C" void put_value(unsigned long *address, unsigned long value)
+{
+    *address = value;
+}
+
+int main(void)
+{
+    unsigned char byte[] = {11, 0xff, 0xff, 23};
+    unsigned short half[] = {12, 0xffff, 0xffff, 24};
+    unsigned int word[] = {13, 0xffffffffu, 0xffffffffu, 25};
+    unsigned long wide[] = {14, 0xffffffffffffffffUL, 0xffffffffffffffffUL, 26};
+    clear_i8(byte + 1);
+    clear_i16(half + 1);
+    clear_i32(word + 1);
+    clear_i64(wide + 1);
+    clear_at_i8(byte + 3, -1);
+    clear_at_i16(half + 3, -1);
+    clear_at_i32(word + 3, -1);
+    clear_at_i64(wide + 3, -1);
+    if (byte[0] != 11 || byte[1] || byte[2] || byte[3] != 23 ||
+        half[0] != 12 || half[1] || half[2] || half[3] != 24 ||
+        word[0] != 13 || word[1] || word[2] || word[3] != 25 ||
+        wide[0] != 14 || wide[1] || wide[2] || wide[3] != 26)
+        return 1;
+    clear_volatile(word + 3);
+    put_value(wide + 3, 0x103040506070809UL);
+    return word[2] == 0 && word[3] == 0 && wide[2] == 0 && wide[3] == 0x103040506070809UL ? 42 : 2;
+}

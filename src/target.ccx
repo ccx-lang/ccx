@@ -632,6 +632,15 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
     }
     if (abi::take(p, "opt.memory.index"))
         parse_indexed_memory(t, p);
+    if (abi::take(p, "opt.memory.zero")) {
+        if (!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t))
+            abi::fail(loc, "zero stores require AArch64 Darwin or AAPCS64", t->name);
+        unsigned reg = abi::bounded(p, 31);
+        if (reg != 31)
+            abi::fail(loc, "AArch64 zero stores require register 31", t->name);
+        abi::expect(p, ";");
+        t->optimization.memory_zero = (types::uint16_t)reg;
+    }
     if (abi::take(p, "opt.register.move"))
         parse_optimized_register_move(t, p);
     if (p->token_start != optimization) {
