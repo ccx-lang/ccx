@@ -276,3 +276,33 @@ void revisits_dominators_after_a_later_cyclic_predecessor(void)
     abi::ir_free_module(m);
     abi::host_resize(m, 0);
 }
+
+#test
+#mutate[ir_loop_members, arithmetic, comparison, bitwise, return, unary]
+void finds_loop_members_through_both_latches(void)
+{
+    types::Module *m = abi::host_resize(nullptr, sizeof *m);
+    abi::memset(m, 0, sizeof *m);
+    types::Parser parser;
+    abi::parser_init(&parser, "loop-members.ir",
+        "ir 1\ntarget riscv64-linux-lp64\nfunc @loop(%flag: i32) -> i32 {\nentry:\n"
+        "  br header\nheader:\n  cbr i32 %flag, body, done\n"
+        "body:\n  cbr i32 %flag, left, right\nleft:\n  br header\nright:\n  br header\n"
+        "dead:\n  br left\ndone:\n  ret 42\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+
+    types::IRGraph graph;
+    types::IRDominance dom;
+    unsigned char member[types::MAX_BLOCKS] = {0};
+    ir_graph(&graph, m->functions[0], 1);
+    ir_analyze_dominance(&dom, &graph);
+    ir_loop_members(&graph, 1, &dom, member);
+
+    /* Include the header, both latches and their predecessors, including the
+       dead predecessor. The reachable entry and loop exit stay outside. */
+    assert(!member[0] && member[1] && member[2] && member[3] && member[4] && member[5] && !member[6]);
+    assert(!dom.first[5]);
+    abi::ir_free_module(m);
+    abi::host_resize(m, 0);
+}

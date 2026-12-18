@@ -84,6 +84,14 @@ expect_42()
     fi
 }
 
+case "$target" in
+    aarch64-*)
+        source=tests/language/heap_loop_hoist.ccx
+        "$ccx" --target="$target" -O1 --emit=obj --meta-map="$tmp/heap.map" "$source" -o "$tmp/heap.o"
+        python3 tests/heap_loop_stack.py "$tmp/heap.o" "$tmp/heap.map" "$target" "$source"
+        ;;
+esac
+
 "$ccx" --target="$target" --emit=ir --ir-meta=code -O1 tests/language/heap_loop_hoist.ccx -o "$tmp/heap_loop.ir"
 for name in stable_after_call maybe_access later_preheader trap_at_access; do
     sed -n "/^local func @ccx\.module\.tests\.heap_loop_hoist\.$name(/,/^}/p" "$tmp/heap_loop.ir" > "$tmp/function.ir"

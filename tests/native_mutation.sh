@@ -505,6 +505,7 @@ if [ -n "$runner" ]; then
     expect_run 0 tests/native/ir/optimize.build
 else
     expect_run 0 tests/native/ir/ir.build --mutate --min-mutation-score=91
+    expect_rows '^KILLED .* ir_loop_members logical not -> drop logical not by ccx\.ir::finds_loop_members_through_both_latches '
     printf '%s\n' "$result" | grep '^Mutation score:'
     expect_run 0 tests/native/ir/optimize.build --mutate --min-mutation-score=90
     printf '%s\n' "$result" | grep '^Mutation score:'
