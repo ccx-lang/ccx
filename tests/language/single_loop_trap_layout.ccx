@@ -1,0 +1,146 @@
+module tests.single_loop_trap_layout;
+
+typedef unsigned U32;
+typedef unsigned long long U64;
+
+static volatile U64 sink;
+extern "C" long write(int fd, const void *p, unsigned long n);
+
+// Cold arm in the then branch
+static U64 stored(U64 reps, const U32 *a, U64 n)
+{
+    U64 s0 = 0, s1 = 0;
+    for (U64 k = 0; k < n; ++k) {
+        U64 x = a[k] + reps;
+        if (x > reps + 2048) {
+            sink = x;
+            unreachable();
+        }
+        s0 += x * 3;
+        s1 += x ^ s0;
+    }
+    return s0 ^ s1;
+}
+
+// hot arm written as the then-branch
+static U64 then_hot(U64 reps, const U32 *a, U64 n)
+{
+    U64 s0 = 0, s1 = 0;
+    for (U64 k = 0; k < n; ++k) {
+        U64 x = a[k] + reps;
+        if (x <= reps + 2048) {
+            s0 += x * 3;
+            s1 += x ^ s0;
+        } else {
+            sink = x;
+            unreachable();
+        }
+    }
+    return s0 ^ s1;
+}
+
+// two guards
+static U64 two_guards(U64 reps, const U32 *a, U64 n)
+{
+    U64 s0 = 0, s1 = 0;
+    for (U64 k = 0; k < n; ++k) {
+        U64 x = a[k] + reps;
+        if (x > reps + 2048) {
+            sink = x;
+            unreachable();
+        }
+        s0 += x * 3;
+        if (s0 == 12345) {
+            sink = s0;
+            unreachable();
+        }
+        s1 += x ^ s0;
+    }
+    return s0 ^ s1;
+}
+
+// guard then work in a nested loop
+static U64 nested_guard(U64 reps, const U32 *a, U64 n)
+{
+    U64 s0 = 0, s1 = 0;
+    for (U64 r = 0; r < reps; ++r)
+        for (U64 k = 0; k < n; ++k) {
+            U64 x = a[k] + r;
+            if (x > reps + 2048) {
+                sink = x;
+                unreachable();
+            }
+            s0 += x * 3;
+            s1 += x ^ s0;
+        }
+    return s0 ^ s1;
+}
+
+// guard with a reporting call
+static U64 logged(U64 reps, const U32 *a, U64 n)
+{
+    U64 s0 = 0, s1 = 0;
+    for (U64 k = 0; k < n; ++k) {
+        U64 x = a[k] + reps;
+        if (x > reps + 2048) {
+            write(1, "bad\n", 4);
+            unreachable();
+        }
+        s0 += x * 3;
+        s1 += x ^ s0;
+    }
+    return s0 ^ s1;
+}
+
+// The trap also has a predecessor outside the loop.
+static U64 shared_guard(U64 reps, const U32 *a, U64 n)
+{
+    U64 s0 = 0, s1 = 0;
+    if (!reps)
+        goto fail;
+    for (U64 k = 0; k < n; ++k) {
+        U64 x = a[k] + reps;
+        if (x > reps + 2048)
+            goto fail;
+        s0 += x * 3;
+        s1 += x ^ s0;
+    }
+    return s0 ^ s1;
+
+fail:
+    sink = reps;
+    unreachable();
+}
+
+export int main(int argc, char **argv)
+{
+    U32 d[4] = {1, 2, 3, 4};
+    U64 n = 4, reps = 1;
+    if (argc > 2) {
+        switch (argv[2][0]) {
+        case 'z':
+            n = 0;
+            break;
+        case 't':
+            d[0] = 3000;
+            break;
+        case 'e':
+            reps = 0;
+            break;
+        case 'w':
+            d[0] = d[1] = 1371;
+            d[2] = 1370;
+            break;
+        }
+    }
+    U64 result;
+    switch (argc > 1 ? argv[1][0] : 's') {
+    case 'h': result = then_hot(reps, d, n); break;
+    case 'g': result = two_guards(reps, d, n); break;
+    case 'l': result = logged(reps, d, n); break;
+    case 'n': result = nested_guard(reps, d, n); break;
+    case 'p': result = shared_guard(reps, d, n); break;
+    default: result = stored(reps, d, n); break;
+    }
+    return (int)(result & 63);
+}

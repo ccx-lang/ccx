@@ -1,0 +1,31 @@
+module tests.trap_prefix_alignment;
+typedef unsigned long long U64;
+static volatile U64 sink;
+export extern "C" U64 prefix(U64 reps, U64 n, U64 limit)
+{
+    U64 h = 0, k = 0;
+    int go;
+    while (go = k < reps, sink = (U64)go, go) {
+        U64 inner = 0;
+        int more;
+        while (more = inner < n, sink = (U64)more, more) {
+            h = h * 3 + inner;
+            ++inner;
+        }
+        ++k;
+    }
+    for (U64 j = 0; j < n; ++j) {
+        U64 x = (j ^ h) + 1;
+        if (x > limit) {
+            sink = x;
+            unreachable();
+        }
+        h = h * 3 + x;
+    }
+    return h;
+}
+
+export int main(int argc, char **argv)
+{
+    return (int)(prefix((U64)argc + 50, 3, (U64)-1) & 63);
+}
