@@ -14,11 +14,12 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import GATE_CASES, main, measure_units, plan_round
+from performance_gate import GATE_CASES, Workspace, main, measure_units, plan_round
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
 
@@ -159,6 +160,32 @@ class Timing:
                 "idle": .9, "cpu_ticks": [0, 0, 90, 10], "runs": [run]}
 
 
+class WorkspaceTest(unittest.TestCase):
+    """Build failures name the revision that failed, not only its measured tree or compiler path."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.workspace = Workspace()
+        self.workspace.cache = self.folder / "cache"
+
+    def test_compiler_build_failure_names_the_revision(self):
+        with mock.patch("performance_build.export_tree", return_value=self.folder), \
+                mock.patch("performance_build.run_logged", side_effect=BuildError("failed")) as run:
+            with self.assertRaises(BuildError):
+                self.workspace.compiler("HEAD")
+        self.assertTrue(run.call_args.args[4].startswith("HEAD "))
+
+    def test_layout_build_failure_names_the_revision(self):
+        compiler = self.folder / "compilers" / "tree" / "ccx-self"
+        self.workspace.names[compiler] = "HEAD (0123456789ab)"
+        with mock.patch("performance_build.build_layouts", side_effect=BuildError("layout 3 failed")):
+            with self.assertRaises(BuildError) as raised:
+                self.workspace.layouts(compiler, self.folder, 1, self.folder / "layouts")
+        self.assertEqual(str(raised.exception), "HEAD (0123456789ab): layout 3 failed")
+
+
 class WindowTest(unittest.TestCase):
     """Host load is checked over windows of units; each sample is checked for time off the CPU."""
 
@@ -260,6 +287,33 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertTrue(report["interrupted"])
         self.assertEqual(self.records(), [])
+        # The 21st sample is interrupted, so the report keeps the ten complete warmup pairs.
+        self.assertEqual(len(report["samples"]["warmup"]), 10)
+
+    def test_report_keeps_every_sample(self):
+        code, report = self.run_gate(Timing(stalled={("candidate", "sort")}), "--case", "vm", "--case", "sort")
+        self.assertEqual(code, 2)
+        main_pairs = report["samples"]["main"]
+        self.assertEqual(len(main_pairs), ROUNDS * 3 * LAYOUTS)
+        sort = [pair for pair in main_pairs if pair["unit"][1] == "sort"]
+        self.assertEqual(len(sort), ROUNDS * LAYOUTS)
+        self.assertTrue(all("time off the CPU" in pair["excluded"] for pair in sort))
+        self.assertLessEqual({"base", "candidate"}, set(sort[0]["samples"]))
+        self.assertIn("window_idle", sort[0])
+        self.assertEqual(len(report["samples"]["warmup"]), 2)
+        self.assertNotIn("samples", json.loads(self.records()[0].read_text()) if self.records() else {})
+
+    def test_earlier_attempts_are_listed_in_the_record(self):
+        # A run of another change is not an attempt of this one.
+        self.workspace.text["other"], self.workspace.compile["other"] = 1_000_000, 100_000_000
+        self.assertEqual(self.run_gate(Timing(), "--base", "other", "--case", "vm")[0], 3)
+        _, first = self.run_gate(Timing(slower={("candidate", "vm"): .03}))
+        code, report = self.run_gate(Timing())
+        self.assertEqual(code, 3)
+        [attempt] = report["attempts"]
+        self.assertEqual((attempt["verdict"], attempt["record"]), ("slower", first["record"]))
+        record = json.loads((self.workspace.root / report["record"]).read_text())
+        self.assertEqual(record["attempts"], report["attempts"])
 
     def test_explicit_candidate_writes_no_record(self):
         code, report = self.run_gate(Timing(), "--base", "HEAD", "--candidate", "content")

@@ -28,6 +28,7 @@ def sample_record(**changes):
                    "confirmation": None}],
         "control": {"status": "neutral"}, "history": {"skipped": False, "comparisons": []},
         "compile": [], "size": {"base_bytes": 10, "candidate_bytes": 10}, "digests": {}, "layouts": {},
+        "attempts": [],
     }
     record.update(changes)
     return record
@@ -90,6 +91,9 @@ class RecordTest(unittest.TestCase):
         record = sample_record()
         del record["history"]
         self.assertTrue(any("history" in e for e in validate_record(record)))
+        self.assertIn("attempts is not a list", validate_record(sample_record(attempts={})))
+        outside = sample_record(attempts=[{"run": "run-1", "verdict": "slower", "record": "../x.json"}])
+        self.assertIn("attempts[0].record is not under performance/records/", validate_record(outside))
 
     def test_record_name_and_writing(self):
         from datetime import datetime, timezone

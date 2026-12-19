@@ -50,15 +50,16 @@ class PrePushTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def record(self, verdict, history, base_tree, candidate_tree):
+    def record(self, verdict, history, base_tree, candidate_tree, attempts=()):
         self.time += 1
         record = sample_record(verdict=verdict, exit_code={"faster": 0, "neutral": 3, "slower": 1}[verdict],
-                               time=f"2026-12-19T00:00:{self.time:02d}Z")
+                               time=f"2026-12-19T00:00:{self.time:02d}Z", attempts=list(attempts))
         record["base"]["tree"] = base_tree
         record["candidate"]["tree"] = candidate_tree
         record["history"]["skipped"] = not history
-        self.write(f"performance/records/20261219T0000{self.time:02d}Z-{candidate_tree[:12]}.json",
-                   json.dumps(record))
+        name = f"performance/records/20261219T0000{self.time:02d}Z-{candidate_tree[:12]}.json"
+        self.write(name, json.dumps(record))
+        return name
 
     def code_commit(self, record=None, history=True, candidate_tree=None, extra=None):
         """Commit a change to src/ with a record of VERDICT measured against HEAD, and return its sha."""
@@ -123,6 +124,25 @@ class PrePushTest(unittest.TestCase):
         result = self.push("perf/x")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("append-only", result.stderr)
+
+    def test_records_of_earlier_attempts_are_committed(self):
+        self.changes += 1
+        self.write("src/a.ccx", f"{self.changes}\n")
+        self.git("add", "-A")
+        base, tree = measured_tree("HEAD", repo=self.repo), measured_tree(self.git("write-tree"), repo=self.repo)
+        earlier = "performance/records/20261219T000099Z-earlier.json"
+        self.record("neutral", True, base, tree, attempts=[{"run": "run-1", "verdict": "slower", "record": earlier}])
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change without its earlier attempt")
+        result = self.push("feat/x")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(earlier, result.stderr)
+        self.assertIn("slower", result.stderr)
+        self.write(earlier, json.dumps(sample_record(verdict="slower", exit_code=1, time="2026-12-19T00:00:00Z")))
+        self.git("add", "-A")
+        self.git("commit", "-q", "--amend", "--no-edit")
+        result = self.push("feat/x")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_head_record_needs_the_history_comparison(self):
         self.code_commit(record="faster", history=False)

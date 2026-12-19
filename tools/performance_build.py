@@ -92,9 +92,11 @@ def host_view_revisions(makefile):
     return match.group(1).replace("\\\n", " ").split() if match else []
 
 
-def build_compiler(treeish, cache, target):
-    """Build the compiler of TREEISH for TARGET, reusing cache/compilers/<tree>/ccx-self."""
+def build_compiler(treeish, cache, target, label=None):
+    """Build the compiler of TREEISH for TARGET, reusing cache/compilers/<tree>/ccx-self. Errors name
+    LABEL, by default TREEISH."""
     cache = Path(cache)
+    label = label or treeish
     tree = git("rev-parse", f"{treeish}^{{tree}}")
     directory = cache / "compilers" / tree
     compiler = directory / "ccx-self"
@@ -112,14 +114,14 @@ def build_compiler(treeish, cache, target):
         key = hashlib.sha256(" ".join(revisions).encode()).hexdigest()[:16]
         seed = cache / "seeds" / key / "host-view-seed"
         if not seed.is_file():
-            run_logged([*make, "build/host-view-seed"], source, log, "host view seed", treeish, env)
+            run_logged([*make, "build/host-view-seed"], source, log, "host view seed", label, env)
             seed.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / "build" / "host-view-seed", seed)
         make.append(f"HOST_VIEW_CCX={seed}")
-    run_logged([*make, "ccx"], source, log, "make ccx", treeish, env)
+    run_logged([*make, "ccx"], source, log, "make ccx", label, env)
     staged = directory / "ccx-self.partial"
     run_logged(["./ccx", "build", TARGETS[target]["bootstrap"], f"--target-file=targets/{target}.target", "-O1",
-                "-o", staged], source, log, "self build", treeish)
+                "-o", staged], source, log, "self build", label)
     staged.rename(compiler)
     return compiler
 

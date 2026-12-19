@@ -24,7 +24,7 @@ SCHEMA = 1
 CODE_PATHS = ("src/", "targets/", "runtime/")
 GATE_PATHS = ("benchmarks/", "tools/performance_")
 REQUIRED = ("schema", "verdict", "exit_code", "branch", "time", "base", "candidate", "frozen", "host", "tool",
-            "settings", "cases", "control", "history", "compile", "size", "digests", "layouts")
+            "settings", "cases", "control", "history", "compile", "size", "digests", "layouts", "attempts")
 OBJECT_ID = re.compile(r"[0-9a-f]{40}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -89,6 +89,14 @@ def validate_record(record):
         errors.append("history.skipped is not a boolean")
     if not isinstance(record["cases"], list):
         errors.append("cases is not a list")
+    if not isinstance(record["attempts"], list):
+        errors.append("attempts is not a list")
+    else:
+        for index, attempt in enumerate(record["attempts"]):
+            path = attempt.get("record") if isinstance(attempt, dict) else None
+            if path is not None and (not isinstance(path, str) or not path.startswith(RECORD_DIR + "/") or
+                                     ".." in path.split("/")):
+                errors.append(f"attempts[{index}].record is not under {RECORD_DIR}/")
     errors += [f"absolute path at {path}" for path in absolute_paths(record)]
     return errors
 
@@ -121,6 +129,14 @@ def history_best(main, cases, repo=None):
                 if case.get("status") == "faster" and case.get("name") in cases:
                     best.setdefault(case["name"], commit)
     return {case: best.get(case, FROZEN_REVISION) for case in cases}
+
+
+def exists(treeish, path, repo=None):
+    try:
+        git("cat-file", "-e", f"{treeish}:{path}", repo=repo)
+        return True
+    except subprocess.CalledProcessError:
+        return False
 
 
 def changes(parent, new, repo=None):
@@ -168,6 +184,11 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None):
                       f"record with it")
         return errors
     record = max(matching, key=lambda item: item["time"])
+    for attempt in record["attempts"]:
+        path = attempt.get("record") if isinstance(attempt, dict) else None
+        if path and not exists(new, path, repo):
+            errors.append(f"{label}: the record of an earlier attempt ({attempt.get('verdict')}) is missing: {path}; "
+                          f"commit the records of every attempt")
     if record["verdict"] not in allowed:
         where = branch or "a detached HEAD"
         errors.append(f"{label}: verdict {record['verdict']} may not be committed on {where}; "

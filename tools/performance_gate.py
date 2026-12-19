@@ -75,6 +75,8 @@ class Workspace:
         self.min_sample_ms = 200
         self.short_sample_ms = 1200
         self.load_window_ms = 1200 if platform.system() == "Darwin" else 250
+        # The revision and measured tree that built each compiler, for build errors.
+        self.names = {}
 
     def machine(self):
         return HostLoad() if platform.system() == "Darwin" else LinuxLoad()
@@ -97,16 +99,29 @@ class Workspace:
     def compiler(self, rev):
         # Key the build by the measured tree, so revisions that differ only in records share it.
         tree = self.measured(rev)
-        return build.build_compiler(tree, self.cache, self.target), build.export_tree(tree, self.cache)
+        name = f"{rev} ({tree[:12]})"
+        compiler = build.build_compiler(tree, self.cache, self.target, name)
+        self.names[compiler] = name
+        return compiler, build.export_tree(tree, self.cache)
+
+    def named(self, compiler, action, *args):
+        """Run ACTION, prefixing a build error with the revision of COMPILER."""
+        try:
+            return action(*args)
+        except BuildError as error:
+            raise BuildError(f"{self.names.get(compiler, compiler)}: {error}") from error
 
     def layouts(self, compiler, compiler_root, seed, directory):
-        return build.build_layouts(compiler, compiler_root, self.root, self.target, seed, LAYOUTS, directory)
+        return self.named(compiler, build.build_layouts, compiler, compiler_root, self.root, self.target, seed,
+                          LAYOUTS, directory)
 
     def text_bytes(self, compiler, compiler_root, source_root, directory):
-        return build.program_text_bytes(compiler, compiler_root, source_root, self.target, directory)
+        return self.named(compiler, build.program_text_bytes, compiler, compiler_root, source_root, self.target,
+                          directory)
 
     def reference(self, compiler, compiler_root, directory):
-        return build_reference(compiler, self.root, compiler_root, self.target, directory)["image"]
+        return self.named(compiler, build_reference, compiler, self.root, compiler_root, self.target,
+                          directory)["image"]
 
     def compile_ns(self, compiler, compiler_root, source_root, level, directory):
         """Process CPU time of one cold build of SOURCE_ROOT's compiler at LEVEL."""
@@ -123,7 +138,8 @@ class Workspace:
             _, status, usage = os.wait4(process.pid, 0)
             process.returncode = os.waitstatus_to_exitcode(status)
         if process.returncode:
-            raise BuildError(f"{compiler}: -{level} build of the frozen compiler failed, see {directory / 'compile.log'}")
+            raise BuildError(f"{self.names.get(compiler, compiler)}: -{level} build of the frozen compiler failed, "
+                             f"see {directory / 'compile.log'}")
         return round((usage.ru_utime + usage.ru_stime) * 1e9)
 
     def history(self, cases):
@@ -141,11 +157,12 @@ def plan_round(units, rng):
     return planned
 
 
-def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None):
+def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None, kept=None):
     """Measure UNITS for ROUNDS rounds; IMAGES maps a label to its image of each layout.
 
     Returns the pairs of every unit key. CHECKSUMS maps a case to its expected checksum and takes
-    the first checksum of a case that it does not hold yet."""
+    the first checksum of a case that it does not hold yet. Each pair is also appended to KEPT as
+    soon as it is measured, so the report of an interrupted run keeps it."""
     checksums = {} if checksums is None else checksums
     sample_ms = sample_ms or {}
     results = defaultdict(list)
@@ -186,8 +203,11 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
             if any(sample["wall_ns"] - sample["cpu_ns"] > max(OFF_CPU_FRACTION * sample["cpu_ns"], OFF_CPU_SLACK_NS)
                    for sample in samples.values()):
                 reasons.append("time off the CPU")
-            pair = {"round": number, "order": list(order), "samples": samples, "excluded": reasons}
+            pair = {"unit": list(key), "round": number, "order": list(order), "samples": samples,
+                    "excluded": reasons}
             results[key].append(pair)
+            if kept is not None:
+                kept.append(pair)
             window["pairs"].append(pair)
             if time.perf_counter_ns() - window["start"] >= args.load_window_ms * 1_000_000:
                 close_window()
@@ -271,6 +291,25 @@ def new_run(cache):
         except FileExistsError:
             continue
     raise OSError(f"no free run directory in {cache}")
+
+
+def earlier_attempts(cache, run, base_tree, candidate_tree):
+    """Earlier runs in CACHE that measured the same base and candidate trees as RUN, oldest first."""
+    attempts = []
+    for path in sorted(Path(cache).glob("run-*/report.json")):
+        if path.parent == run:
+            continue
+        try:
+            report = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(report, dict) or (report.get("base") or {}).get("tree") != base_tree or \
+                (report.get("candidate") or {}).get("tree") != candidate_tree:
+            continue
+        attempts.append({"run": path.parent.name, "arguments": report.get("arguments"),
+                         "verdict": report.get("verdict"), "interrupted": report.get("interrupted", False),
+                         "record": report.get("record")})
+    return attempts
 
 
 def build_images(workspace, sides, seed, directory, log):
@@ -362,6 +401,8 @@ def gate(args, workspace, measure, run, report, log):
         frozen={"commit": FROZEN_REVISION, "tree": frozen_tree},
         history={"skipped": skip_history, "comparisons": []},
     )
+    report["attempts"] = earlier_attempts(workspace.cache, run, base_tree, candidate_tree)
+    kept = report["samples"] = {"warmup": [], "main": [], "confirm": []}
 
     history_groups = defaultdict(list)
     if not skip_history:
@@ -422,7 +463,7 @@ def gate(args, workspace, measure, run, report, log):
     if timed:
         log("warming up")
         warmup = measure_units([(("warmup", name, 0), warm(name)) for name in timed], images, 1, rng, measure,
-                               machine, measure_args, checksums)
+                               machine, measure_args, checksums, kept=kept["warmup"])
         for name in timed:
             kernel = warmup[("warmup", name, 0)][0]["samples"][main_labels[0]]["thread_cpu_ns"]
             sample_ms[name] = workspace.short_sample_ms if kernel < SHORT_KERNEL_NS else workspace.min_sample_ms
@@ -446,7 +487,7 @@ def gate(args, workspace, measure, run, report, log):
     if timed:
         log(f"measuring {len(timed)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
         results = measure_units(units_for(timed, set(history_of), True, True), images, ROUNDS, rng, measure, machine,
-                                measure_args, checksums, sample_ms)
+                                measure_args, checksums, sample_ms, kept["main"])
 
     def verdicts(results, shifts, history_names):
         case_verdicts, history_verdicts = {}, {}
@@ -493,7 +534,7 @@ def gate(args, workspace, measure, run, report, log):
         second_shifts = [entry["shift"] for entry in second_info["base"]]
         selected = [name for name in names if name in retest | retest_history]
         second = measure_units(units_for(selected, retest_history, False, False), second_images, ROUNDS,
-                               rng, measure, machine, measure_args, checksums, sample_ms)
+                               rng, measure, machine, measure_args, checksums, sample_ms, kept["confirm"])
         second_cases, second_history, _ = verdicts(second, second_shifts, retest_history)
         for name in retest:
             case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
@@ -539,7 +580,8 @@ def main(argv=None, measure=measurement, workspace=None):
               "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "time": None,
               "host": host_info(), "tool": tool_info(), "settings": {}, "cases": [], "control": {},
               "history": {"skipped": True, "comparisons": []}, "compile": [], "size": {}, "digests": {},
-              "layouts": {}, "interrupted": False, "error": None, "record": None}
+              "layouts": {}, "attempts": [], "arguments": list(argv if argv is not None else sys.argv[1:]),
+              "samples": {}, "interrupted": False, "error": None, "record": None}
     report_path = run / "report.json"
     log(f"report: {report_path}")
     try:
