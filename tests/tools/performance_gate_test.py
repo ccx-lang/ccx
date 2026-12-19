@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
 from performance_gate import GATE_CASES, main, measure_units, plan_round
 from performance_records import validate_record
-from performance_verdict import LAYOUTS, ROUNDS
+from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
 
 
 def object_id(text):
@@ -62,6 +62,7 @@ class FakeWorkspace:
         self.best = {}
         self.broken = None
         self.seed = 0
+        self.compile_spike = 0
 
     def new_seed(self):
         self.seed += 1
@@ -116,7 +117,13 @@ class FakeWorkspace:
         return image
 
     def compile_ns(self, compiler, compiler_root, source_root, level, directory):
-        return self.compile[compiler.parent.name] * (1 + random.uniform(-.001, .001))
+        side = compiler.parent.name
+        spike = 0
+        if side == "candidate" and self.compile_spike:
+            self.compile_spike -= 1
+            spike = .03
+        # Without jitter a compile verdict depends only on the configured times, never on the seed.
+        return self.compile[side] * (1 + spike)
 
     def history(self, cases):
         return {case: self.best.get(case, "HEAD") for case in cases}
@@ -125,7 +132,8 @@ class FakeWorkspace:
 class Timing:
     """Fake measurement: SLOWER maps (side, case) to a relative change of the thread CPU time."""
 
-    def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=()):
+    def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=(), noise=.0005):
+        self.noise = noise
         self.stalled = set(stalled)
         self.slower = slower or {}
         self.checksum = checksum or {}
@@ -141,7 +149,7 @@ class Timing:
         self.sample_ms.append((case, args.min_sample_ms))
         if self.interrupt_after is not None and len(self.calls) > self.interrupt_after:
             raise KeyboardInterrupt
-        jitter = random.uniform(-.0005, .0005)
+        jitter = random.uniform(-self.noise, self.noise)
         kernel = self.kernel.get(case, 10_000_000) if isinstance(self.kernel, dict) else self.kernel
         ns = round(kernel * (1 + self.slower.get((side, case), 0) + jitter))
         checksum = self.checksum.get((side, case), 42)
@@ -221,6 +229,20 @@ class GateTest(unittest.TestCase):
         vm = next(case for case in report["cases"] if case["name"] == "vm")
         self.assertEqual(vm["status"], "slower")
         self.assertEqual(vm["first"]["status"], "slower")
+
+    def test_flagged_control_voids_the_run(self):
+        timing = Timing(slower={("control", "fib"): .03})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(report["control"]["status"], "slower")
+        self.assertEqual(Counter(side for side, _ in timing.calls)["control"], ROUNDS * LAYOUTS)
+
+    def test_noisy_host_is_unreliable(self):
+        # 4% noise hides a 2% slowdown of vm; the gate must not call that run neutral.
+        timing = Timing(slower={("candidate", "vm"): .02}, noise=.04)
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(report["control"]["reason"], "too noisy")
 
     def test_checksum_mismatch_fails_without_a_record(self):
         code, report = self.run_gate(Timing(checksum={("candidate", "vm"): 43}))
@@ -350,6 +372,13 @@ class GateTest(unittest.TestCase):
         self.workspace.compile["candidate"] = 103_000_000
         code, report = self.run_gate(Timing(), "--case", "vm")
         self.assertEqual((code, report["verdict"]), (4, "compile_slower"))
+
+    def test_unconfirmed_compile_slowdown_passes(self):
+        self.workspace.compile_spike = 2 * COMPILE_ROUNDS
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual([level["first"]["status"] for level in report["compile"]], ["slower", "slower"])
+        self.assertEqual({level["reason"] for level in report["compile"]}, {"not confirmed"})
 
     def test_size_reduction_without_speed_change(self):
         self.workspace.text["candidate"] = 995_000

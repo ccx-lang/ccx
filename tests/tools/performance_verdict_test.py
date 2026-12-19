@@ -9,8 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from performance_verdict import (allowed_verdicts, confirm, interval, judge_case, judge_compile, overall,
-                                 size_status, trimmed_mean)
+from performance_verdict import (allowed_verdicts, confirm, confirm_compile, interval, judge_case, judge_compile,
+                                 overall, size_status, trimmed_mean)
 
 L = math.log
 
@@ -62,6 +62,19 @@ class CaseTest(unittest.TestCase):
         self.assertTrue(v["layout_sensitive"])
         self.assertEqual(len(v["layout_percent"]), 8)
 
+    def test_noisy_rounds_are_unreliable(self):
+        # Rounds 3% apart inside each layout cannot tell a 1% slowdown from no change.
+        v = judge_case(layouts([.02, -.01, .03, -.02, .01, 0, .025, -.015], spread=(-.03, 0, .03)))
+        self.assertEqual((v["status"], v["reason"]), ("unreliable", "too noisy"))
+        self.assertGreater(v["noise_percent"], 1)
+
+    def test_layout_spread_with_steady_rounds_stays_neutral(self):
+        # The layouts disagree by position, not by noise, so the case is judged on their mean.
+        v = judge_case(layouts([-.015, .015, -.012, .012, -.015, .013, -.01, .012]))
+        self.assertEqual(v["status"], "neutral")
+        self.assertGreater(v["high_percent"] - v["low_percent"], 2)
+        self.assertLess(v["noise_percent"], .2)
+
     def test_too_few_layouts_is_unreliable(self):
         v = judge_case(layouts([.0] * 5) + [[0.0]] * 3)
         self.assertEqual((v["status"], v["valid_layouts"]), ("unreliable", 5))
@@ -83,6 +96,15 @@ class ConfirmTest(unittest.TestCase):
         first = {"status": "neutral"}
         self.assertIs(confirm(first, {"status": "slower"}), first)
 
+    def test_compile_slowdown_needs_confirmation(self):
+        first = {"status": "slower", "ok": False}
+        self.assertEqual(confirm_compile(first, {"status": "slower", "ok": False})["status"], "slower")
+        unconfirmed = confirm_compile(first, {"status": "ok", "ok": True})
+        self.assertEqual((unconfirmed["ok"], unconfirmed["reason"], unconfirmed["first"]), (True, "not confirmed", first))
+        self.assertEqual(confirm_compile(first, {"status": "unreliable", "ok": False})["status"], "unreliable")
+        passed = {"status": "ok", "ok": True}
+        self.assertIs(confirm_compile(passed, {"status": "slower", "ok": False}), passed)
+
 
 class SizeTest(unittest.TestCase):
     def test_size_thresholds(self):
@@ -100,11 +122,18 @@ class CompileTest(unittest.TestCase):
         return [L(1 + change) + delta for delta in (-.001, .001) * 6]
 
     def test_strict_levels_allow_no_slowdown(self):
+        self.assertEqual(judge_compile("O1", True, self.pairs(.005), self.pairs(.005))["status"], "slower")
+        self.assertEqual(judge_compile("O1", True, self.pairs(0), self.pairs(0))["status"], "ok")
         self.assertFalse(judge_compile("O1", True, self.pairs(.005), self.pairs(.005))["ok"])
         self.assertFalse(judge_compile("O0", False, self.pairs(.005), self.pairs(.005))["ok"])
         self.assertFalse(judge_compile("O1", False, self.pairs(0), self.pairs(.005))["ok"])
         self.assertTrue(judge_compile("O1", False, self.pairs(-.01), self.pairs(0))["ok"])
         self.assertEqual(judge_compile("O1", True, self.pairs(0), self.pairs(0))["rule"], "strict")
+
+    def test_noisy_compile_time_is_unreliable(self):
+        noisy = [L(1.0) + delta for delta in (-.05, .05) * 6]
+        verdict = judge_compile("O1", False, noisy, noisy)
+        self.assertEqual((verdict["status"], verdict["ok"]), ("unreliable", False))
 
     def test_o2_allows_a_bounded_slowdown_for_a_gain(self):
         relaxed = judge_compile("O2", True, self.pairs(.015), self.pairs(.03))
@@ -118,7 +147,13 @@ class CompileTest(unittest.TestCase):
 class OverallTest(unittest.TestCase):
     def test_order(self):
         c = lambda status: {"status": status}
-        ok, bad = [{"ok": True}], [{"ok": False}]
+        ok, bad = [{"ok": True, "status": "ok"}], [{"ok": False, "status": "slower"}]
+        noisy = [{"ok": False, "status": "unreliable"}]
+        # A flagged environment control voids the whole run, whatever the cases say.
+        self.assertEqual(overall([c("slower")], [], c("faster"), ok, None), "unreliable")
+        self.assertEqual(overall([c("neutral")], [], c("unreliable"), ok, None), "unreliable")
+        self.assertEqual(overall([c("neutral")], [], c("neutral"), noisy, None), "unreliable")
+        self.assertEqual(overall([c("slower")], [], c("neutral"), noisy, None), "slower")
         self.assertEqual(overall([c("slower"), c("faster")], [], c("neutral"), bad, None), "slower")
         self.assertEqual(overall([c("neutral")], [c("slower")], c("neutral"), ok, None), "slower")
         self.assertEqual(overall([c("faster")], [], c("neutral"), bad, None), "compile_slower")

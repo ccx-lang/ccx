@@ -14,6 +14,10 @@ ROUNDS = 3
 MIN_LAYOUTS = 6
 MIN_LAYOUT_PAIRS = 2
 MIN_IMPROVEMENT = 0.01
+# Above these half-widths a run cannot rule out a slowdown, so it is unreliable rather than neutral.
+# Quiet runs on an M1 Max stay below 0.8% for cases and 1.3% for compile time.
+MAX_NOISE = 0.01
+MAX_COMPILE_NOISE = 0.02
 LAYOUT_SENSITIVE = 0.01
 SIZE_O1_REDUCTION = 0.01
 O2_COMPILE_SINGLE = 0.02
@@ -55,12 +59,28 @@ def percent(value):
     return round((math.exp(value) - 1) * 100, 3)
 
 
+def noise_half_width(groups):
+    """Half-width of the 95% interval that the spread between rounds inside each layout alone gives.
+
+    Position moves whole layouts and noise moves single rounds, so this measures the host and the
+    benchmark without counting the layouts' disagreement."""
+    groups = [group for group in groups if len(group) >= 2]
+    freedom = sum(len(group) - 1 for group in groups)
+    if len(groups) < 2 or freedom < 1:
+        return None
+    squares = sum((value - mean(group)) ** 2 for group in groups for value in group)
+    return T_975[len(groups) - 2] * math.sqrt(squares / freedom) / math.sqrt(sum(map(len, groups)))
+
+
 def judge_case(layouts):
     """Judge one case from the valid log ratios of each layout."""
-    means = [trimmed_mean(ratios) for ratios in layouts if len(ratios) >= MIN_LAYOUT_PAIRS]
+    valid = [ratios for ratios in layouts if len(ratios) >= MIN_LAYOUT_PAIRS]
+    means = [trimmed_mean(ratios) for ratios in valid]
+    noise = noise_half_width(valid)
     result = {"valid_layouts": len(means), "layout_percent": [percent(value) for value in means],
               "layout_sensitive": (any(value < math.log(1 - LAYOUT_SENSITIVE) for value in means) and
                                    any(value > math.log(1 + LAYOUT_SENSITIVE) for value in means)),
+              "noise_percent": None if noise is None else percent(noise),
               "effect_percent": None, "low_percent": None, "high_percent": None, "reason": None}
     if len(means) < MIN_LAYOUTS:
         return result | {"status": "unreliable", "reason": "too few layouts"}
@@ -69,6 +89,8 @@ def judge_case(layouts):
         status = "slower"
     elif high < 0 and center <= math.log(1 - MIN_IMPROVEMENT):
         status = "faster"
+    elif noise > math.log(1 + MAX_NOISE):
+        status, result["reason"] = "unreliable", "too noisy"
     else:
         status = "neutral"
     return result | {"status": status, "effect_percent": percent(center), "low_percent": percent(low),
@@ -86,6 +108,13 @@ def confirm(first, second):
     return second | {"status": "neutral", "first": first, "reason": "not confirmed"}
 
 
+def confirm_compile(first, second):
+    """Combine a compile level's first verdict with the verdict of its retest."""
+    if first["status"] != "slower":
+        return first
+    return second | {"first": first} | ({"reason": "not confirmed"} if second["status"] == "ok" else {})
+
+
 def judge_compile(level, product_faster, single, cumulative):
     """Judge compile time at one level from paired log ratios against the base and the frozen compiler."""
     single_interval, cumulative_interval = interval(single), interval(cumulative)
@@ -96,10 +125,13 @@ def judge_compile(level, product_faster, single, cumulative):
         rule = "relaxed"
         ok = (single_interval[2] <= math.log(1 + O2_COMPILE_SINGLE) and
               cumulative_interval[2] <= math.log(1 + O2_COMPILE_CUMULATIVE))
+    noisy = rule == "strict" and any((high - low) / 2 > math.log(1 + MAX_COMPILE_NOISE)
+                                     for _, low, high in (single_interval, cumulative_interval))
+    status = "slower" if not ok else "unreliable" if noisy else "ok"
     summary = lambda bounds: {"effect_percent": percent(bounds[0]), "low_percent": percent(bounds[1]),
                               "high_percent": percent(bounds[2])}
-    return {"level": level, "ok": ok, "rule": rule, "single": summary(single_interval),
-            "cumulative": summary(cumulative_interval)}
+    return {"level": level, "ok": status == "ok", "status": status, "rule": rule,
+            "single": summary(single_interval), "cumulative": summary(cumulative_interval)}
 
 
 def size_status(base_bytes, candidate_bytes, compile_strict_ok):
@@ -115,12 +147,15 @@ def overall(cases, history, control, compile, size, failed=False):
     """Combine the case, historical, control, compile time and size results into the gate verdict."""
     if failed:
         return "failed"
+    # A flagged or noisy environment control voids the whole run.
+    if control["status"] != "neutral":
+        return "unreliable"
     measured = [*cases, *history]
     if any(item["status"] == "slower" for item in measured):
         return "slower"
-    if not all(level["ok"] for level in compile):
+    if any(level["status"] == "slower" for level in compile):
         return "compile_slower"
-    if control["status"] != "neutral" or any(item["status"] == "unreliable" for item in measured):
+    if any(item["status"] == "unreliable" for item in [*measured, *compile]):
         return "unreliable"
     if any(item["status"] == "faster" for item in cases):
         return "faster"

@@ -30,8 +30,8 @@ from benchmark_pair import HostLoad, LinuxLoad, cpu_availability, measurement, m
 import performance_build as build
 from performance_build import FROZEN_REVISION, BuildError
 import performance_records as records
-from performance_verdict import (COMPILE_ROUNDS, EXIT_CODES, LAYOUTS, ROUNDS, confirm, judge_case, judge_compile,
-                                 overall, percent, size_status, trimmed_mean)
+from performance_verdict import (COMPILE_ROUNDS, EXIT_CODES, LAYOUTS, ROUNDS, confirm, confirm_compile, judge_case,
+                                 judge_compile, overall, percent, size_status, trimmed_mean)
 
 ROOT = Path(__file__).resolve().parent.parent
 VARIANT_CASES = (
@@ -294,10 +294,10 @@ def control_images(base, directory):
     return copies
 
 
-def measure_compile(workspace, compilers, frozen_root, directory, rng, log):
+def measure_compile(workspace, compilers, frozen_root, directory, rng, log, levels=LEVELS):
     """Interleaved cold builds of the frozen compiler source: process CPU of each compiler and level."""
-    times = {level: defaultdict(list) for level in LEVELS}
-    for level in LEVELS:
+    times = {level: defaultdict(list) for level in levels}
+    for level in levels:
         log(f"timing -{level} builds of the frozen compiler")
         for _ in range(COMPILE_ROUNDS):
             for tree in rng.sample(sorted(compilers), len(compilers)):
@@ -309,7 +309,7 @@ def measure_compile(workspace, compilers, frozen_root, directory, rng, log):
 
 def compile_verdicts(times, base_tree, candidate_tree, frozen_tree, product_faster):
     verdicts = []
-    for level in LEVELS:
+    for level in times:
         candidate = times[level][candidate_tree]
         single = [math.log(c / b) for c, b in zip(candidate, times[level][base_tree])]
         cumulative = [math.log(c / f) for c, f in zip(candidate, times[level][frozen_tree])]
@@ -480,8 +480,7 @@ def gate(args, workspace, measure, run, report, log):
     flagged = lambda verdict: verdict["status"] in ("slower", "faster")
     retest = {name for name, verdict in case_verdicts.items() if flagged(verdict)}
     retest_history = {name for name, verdict in history_verdicts.items() if flagged(verdict)}
-    retest_control = flagged(control)
-    if retest or retest_history or retest_control:
+    if retest or retest_history:
         second_seed = workspace.new_seed()
         report["settings"]["confirmation_seed"] = second_seed
         log(f"retesting {len(retest | retest_history)} cases on new layouts")
@@ -493,16 +492,14 @@ def gate(args, workspace, measure, run, report, log):
             second_images["base"] = second_images["candidate"]
         second_shifts = [entry["shift"] for entry in second_info["base"]]
         selected = [name for name in names if name in retest | retest_history]
-        second = measure_units(units_for(selected, retest_history, False, retest_control), second_images, ROUNDS,
+        second = measure_units(units_for(selected, retest_history, False, False), second_images, ROUNDS,
                                rng, measure, machine, measure_args, checksums, sample_ms)
-        second_cases, second_history, second_control = verdicts(second, second_shifts, retest_history)
+        second_cases, second_history, _ = verdicts(second, second_shifts, retest_history)
         for name in retest:
             case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
                 "reference_percent": case_verdicts[name]["reference_percent"]}
         for name in retest_history:
             history_verdicts[name] = confirm(history_verdicts[name], second_history[name])
-        if retest_control:
-            control = confirm(control, second_control)
 
     report["cases"] = [{"name": name, "size": size, **case_verdicts[name]} for name, size in cases]
     report["control"] = control
@@ -512,6 +509,14 @@ def gate(args, workspace, measure, run, report, log):
         for rev, group in history_groups.items()]
     product_faster = any(case["status"] == "faster" for case in report["cases"])
     report["compile"] = compile_verdicts(times, base_tree, candidate_tree, frozen_tree, product_faster)
+    slower = [level["level"] for level in report["compile"] if level["status"] == "slower"]
+    if slower:
+        log(f"retesting the compile time of {', '.join('-' + level for level in slower)}")
+        second = compile_verdicts(measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, slower),
+                                  base_tree, candidate_tree, frozen_tree, product_faster)
+        retested = {level["level"]: level for level in second}
+        report["compile"] = [confirm_compile(level, retested[level["level"]]) if level["level"] in retested else level
+                             for level in report["compile"]]
     report["size"]["status"] = size_status(base_bytes, candidate_bytes, all(level["ok"] for level in report["compile"]))
     history_items = [case for comparison in report["history"]["comparisons"] for case in comparison["cases"]]
     return overall(report["cases"], history_items, control, report["compile"], report["size"]["status"])
