@@ -607,6 +607,33 @@ static void parse_indexed_memory(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_memory_offsets(types::Target *t, types::Parser *p)
+{
+    static const char *const names[types::MEMORY_RULES] = {
+        "mem.offset.load.i8s", "mem.offset.load.i8u", "mem.offset.load.i16s", "mem.offset.load.i16u",
+        "mem.offset.load.i32", "mem.offset.load.i64", "mem.offset.store.i8", "mem.offset.store.i16",
+        "mem.offset.store.i32", "mem.offset.store.i64"
+    };
+    source::Location loc = p->loc;
+    if ((!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t)) || t->text_align != 4)
+        abi::fail(loc, "constant memory offsets require AArch64 Darwin or AAPCS64", t->name);
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + types::MEMORY_RULES)
+        abi::fail(loc, "constant memory offsets require exactly their own rules", t->name);
+    for (unsigned i = 0; i < types::MEMORY_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        const types::int64_t operands[types::MAX_OPERANDS] = {
+            t->scratch[i >= types::MEM_STORE_I8 ? 2 : 0], t->scratch[0], 0
+        };
+        if (!single_word_rule(t, rule, first, 7, operands))
+            abi::fail(loc, "invalid constant memory offset rule", names[i]);
+        const types::Instruction *insn = &t->instructions.entries[rule->steps[0].instruction];
+        if (insn->implicit_uses || insn->implicit_clobbers)
+            abi::fail(loc, "constant memory offset rule uses implicit registers", names[i]);
+        t->optimization.memory_offset[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
 static void parse_integer_extensions(types::Target *t, types::Parser *p)
 {
     static const char *const names[types::EXTEND_RULES] = {
@@ -731,6 +758,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
         parse_logical_immediates(t, p);
     if (abi::take(p, "opt.arithmetic.immediate"))
         parse_arithmetic_immediates(t, p);
+    if (abi::take(p, "opt.memory.offset"))
+        parse_memory_offsets(t, p);
     if (p->token_start != optimization) {
         types::Digest digest;
         abi::digest_init(&digest);

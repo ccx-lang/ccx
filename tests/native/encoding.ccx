@@ -621,6 +621,83 @@ void encodes_scalar_arithmetic_immediates(void)
     check_arithmetic_immediate_encodings(arm_macos);
 }
 
+static void check_memory_offset_encodings(const char *profile)
+{
+    const char *names[] = {
+        "mem.offset.load.i8s", "mem.offset.load.i8u", "mem.offset.load.i16s", "mem.offset.load.i16u",
+        "mem.offset.load.i32", "mem.offset.load.i64", "mem.offset.store.i8", "mem.offset.store.i16",
+        "mem.offset.store.i32", "mem.offset.store.i64"
+    };
+    const unsigned widths[] = {1, 1, 2, 2, 4, 8, 1, 2, 4, 8};
+    const unsigned words[] = {
+        0x39bffe2c, 0x397ffe2c, 0x79bffe2c, 0x797ffe2c, 0xb9bffe2c,
+        0xf97ffe2c, 0x393ffe2c, 0x793ffe2c, 0xb93ffe2c, 0xf93ffe2c
+    };
+    assert(checks::parse_edited(&target, profile, 0, 0, 0, 0, 0));
+    for (unsigned i = 0; i < types::MEMORY_RULES; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules.entries[target.optimization.memory_offset[i] - 1]);
+        types::int64_t operands[types::MAX_OPERANDS] = {12, 17, 4095 * widths[i]};
+        assert(abi::target_word(&target, rule, operands, here) == words[i]);
+        operands[2] = 4096 * widths[i];
+        assert(!abi::target_fits(&target, rule, operands));
+        operands[2] = -(types::int64_t)widths[i];
+        assert(!abi::target_fits(&target, rule, operands));
+        if (widths[i] > 1) {
+            operands[2] = 1;
+            assert(!abi::target_fits(&target, rule, operands));
+        }
+    }
+}
+
+#test
+#mutate[module target_module, arithmetic, comparison, bitwise, shift, unary, return, pointer]
+void encodes_scalar_constant_memory_offsets(void)
+{
+    check_memory_offset_encodings(arm_linux);
+    check_memory_offset_encodings(arm_macos);
+}
+
+#test[exit=1, stderr="constant memory offsets require exactly their own rules"]
+#mutate[module target_module, arithmetic, comparison]
+void rejects_missing_memory_offset_rule(void)
+{
+    rejects(arm_linux, "rule mem.offset.load.i8u ldrb ($0, $1, $2);", "", 0, 0);
+}
+
+#test[exit=1, stderr="invalid constant memory offset rule: mem.offset.load.i8s"]
+#mutate[module target_module, comparison, unary]
+void rejects_memory_offset_rule_without_offset(void)
+{
+    rejects(arm_macos, "rule mem.offset.load.i8s ldrsb ($0, $1, $2);",
+            "rule mem.offset.load.i8s ldrsb ($0, $1, 0);", 0, 0);
+}
+
+#test[exit=1, stderr="invalid constant memory offset rule: mem.offset.store.i8"]
+#mutate[module target_module, comparison]
+void rejects_memory_offset_store_without_data_scratch(void)
+{
+    rejects(arm_linux, "scratch 9 10 11;", "scratch 9 10 18;",
+            "insn strb 0x39000000 (u 5 0, u 5 0, u 12 0) { 0 5 0 0;",
+            "insn strb 0x39000000 (u 4 0, u 5 0, u 12 0) { 0 4 0 0;");
+}
+
+#test[exit=1, stderr="constant memory offset rule uses implicit registers: mem.offset.load.i8s"]
+#mutate[module target_module, comparison, unary]
+void rejects_memory_offset_rule_with_implicit_clobber(void)
+{
+    rejects(arm_linux, "target aarch64-linux-lp64 1;", "target aarch64-linux-lp64 2;",
+            "insn ldrsb 0x39800000 (u 5 0, u 5 0, u 12 0) {",
+            "insn ldrsb 0x39800000 (u 5 0, u 5 0, u 12 0) implicit.clobber(8) {");
+}
+
+#test[exit=1, stderr="constant memory offsets require AArch64 Darwin or AAPCS64"]
+#mutate[module target_module, comparison, unary]
+void rejects_memory_offsets_on_x86(void)
+{
+    rejects(x86, "opt.register.move", "opt.memory.offset", 0, 0);
+}
+
 static void check_integer_extension_encodings(const char *profile)
 {
     const char *names[] = {"extend.i8s", "extend.i8u", "extend.i16s", "extend.i16u", "extend.i32u"};

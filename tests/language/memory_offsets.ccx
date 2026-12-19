@@ -1,0 +1,120 @@
+module tests.memory_offsets;
+
+typedef long long I64;
+
+export extern "C" int load_i8s(const signed char *base)
+{
+    return base[3];
+}
+
+export extern "C" int load_i8u(const unsigned char *base)
+{
+    return base[5];
+}
+
+export extern "C" int load_i16s(const short *base)
+{
+    return base[4];
+}
+
+export extern "C" int load_i16u(const unsigned short *base)
+{
+    return base[3];
+}
+
+export extern "C" int load_i32(const int *base)
+{
+    return base[3];
+}
+
+export extern "C" I64 load_i64(const I64 *base)
+{
+    return base[2];
+}
+
+export extern "C" void store_i8(unsigned char *base)
+{
+    base[5] = 0;
+}
+
+export extern "C" void store_i16(unsigned short *base)
+{
+    base[2] = 61001;
+}
+
+export extern "C" void separated_store_i16(unsigned short *base, unsigned short value)
+{
+    base[2] = value;
+}
+
+export extern "C" void store_i32(int *base, int value)
+{
+    base[1] = value;
+}
+
+export extern "C" void store_i64(I64 *base, I64 value)
+{
+    base[3] = value;
+}
+
+export extern "C" I64 maximum_offset(const I64 *base)
+{
+    return base[4095];
+}
+
+export extern "C" I64 beyond_offset(const I64 *base)
+{
+    return base[4096];
+}
+
+export extern "C" I64 negative_offset(const I64 *base)
+{
+    return base[-1];
+}
+
+export extern "C" int shared_offset(int *base)
+{
+    int *address = base + 3;
+    int previous = *address;
+    *address = previous + 1;
+    return previous;
+}
+
+export extern "C" int volatile_offset(const volatile int *base)
+{
+    return base[2];
+}
+
+static I64 large[4097];
+
+int main(void)
+{
+    signed char signed_bytes[] = {1, 2, 3, -123};
+    unsigned char bytes[] = {10, 11, 12, 13, 14, 244};
+    short signed_halves[] = {20, 21, 22, 23, -25001};
+    unsigned short halves[] = {30, 31, 32, 51001};
+    int words[] = {40, 41, 42, -2000000001};
+    I64 wide[] = {50, 51, -0x123456789abcdefLL, 53};
+    if (load_i8s(signed_bytes) != -123 || load_i8u(bytes) != 244 ||
+        load_i16s(signed_halves) != -25001 || load_i16u(halves) != 51001 ||
+        load_i32(words) != -2000000001 || load_i64(wide) != -0x123456789abcdefLL)
+        return 1;
+    store_i8(bytes);
+    store_i16(halves);
+    store_i32(words, -12345);
+    store_i64(wide, 0x2468ace13579bdfLL);
+    if (bytes[4] != 14 || bytes[5] || halves[1] != 31 || halves[2] != 61001 ||
+        words[0] != 40 || words[1] != -12345 || wide[2] != -0x123456789abcdefLL ||
+        wide[3] != 0x2468ace13579bdfLL)
+        return 2;
+    large[4095] = -23;
+    large[4096] = 79;
+    if (maximum_offset(large) != -23 || beyond_offset(large) != 79 ||
+        negative_offset(wide + 2) != 51 || shared_offset(words) != -2000000001 ||
+        words[3] != -2000000000 || volatile_offset(words) != 42)
+        return 3;
+    separated_store_i16(halves, 40101);
+    if (halves[2] != 40101)
+        return 4;
+    return 42;
+}

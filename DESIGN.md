@@ -268,6 +268,8 @@ AArch64 单文件 `-O1 --emit=exe` 在首个符合上述形状的循环头有 `!
 
 AArch64 Darwin 和 ELF AAPCS64 的 `opt.memory.index` 为普通标量访问提供寄存器偏移规则。分配前只识别同一块内相邻的地址与访问，地址只供该访问使用。字节访问采用未缩放下标。2、4、8 字节访问还要求前一条包装乘法按访问宽度缩放，而且缩放结果只供这一地址使用。原基址与下标在访问位置之前保持活跃。MIR 选指使用载入或存储的宽度与扩展规则绑定寄存器，并从访问本身降低机器组的源码锚点。共享地址、其他比例、`volatile` 及目标要求逐字节展开的访存沿用原有选指。在已有独立核查块的情况下，检查仍在原控制流位置执行。[寄存器偏移回归](tests/indexed_memory.py)
 
+AArch64 Darwin 和 ELF AAPCS64 的 `opt.memory.offset` 为相邻单用途 `ptradd` 和普通标量访存提供常量偏移规则。目标直接接收字节偏移，标准包使用按访问宽度缩放的 12 位无符号字段。分配前检查完整字面量，并要求目标指令支持按位次直接绑定完整的寄存器字段，避免为受限指令增加复制。偏移超界、缩放不整除、共享地址、访问与地址不相邻、`volatile` 以及逐字节访存均沿用常规降低。指令继承原访存出处，零值存储沿用目标的零寄存器规则。带此区块的 Mach-O 配置沿用对象 ABI，共用 `-O0` 对象缓存，`-O1` 按区块区分，不依赖其他优化。ELF 对象缓存沿用完整目标描述摘要。[常量偏移回归](tests/memory_offsets.py)
+
 AArch64 目标可用 `opt.memory.zero 31;` 声明标量存储的值操作数支持 WZR 或 XZR。
 `-O1` 的普通与寄存器偏移选指直接绑定 IR 字面零，沿用原存储规则、地址与源码锚点。
 目标仅为单条且没有隐式寄存器效果的存储规则启用此选择，并按实际操作数核对编码。
@@ -439,7 +441,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch`、`opt.loop.align`、`opt.memory.index`、`opt.memory.zero`、`opt.integer.extend`、`opt.logical.immediate` 和 `opt.arithmetic.immediate`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch`、`opt.loop.align`、`opt.memory.index`、`opt.memory.zero`、`opt.integer.extend`、`opt.logical.immediate`、`opt.arithmetic.immediate` 和 `opt.memory.offset`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 ### 平台库导入清单
 
