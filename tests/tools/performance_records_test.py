@@ -27,7 +27,7 @@ def sample_record(**changes):
                    "default_layout_percent": -1.4, "layouts": [{"shift": 0, "pairs": [[100, 98]]}],
                    "confirmation": None}],
         "control": {"status": "neutral"}, "history": {"skipped": False, "comparisons": []},
-        "compile": [], "size": {"base_bytes": 10, "candidate_bytes": 10}, "digests": {},
+        "compile": [], "size": {"base_bytes": 10, "candidate_bytes": 10}, "digests": {}, "layouts": {},
     }
     record.update(changes)
     return record

@@ -24,7 +24,7 @@ SCHEMA = 1
 CODE_PATHS = ("src/", "targets/", "runtime/")
 GATE_PATHS = ("benchmarks/", "tools/performance_")
 REQUIRED = ("schema", "verdict", "exit_code", "branch", "time", "base", "candidate", "frozen", "host", "tool",
-            "settings", "cases", "control", "history", "compile", "size", "digests")
+            "settings", "cases", "control", "history", "compile", "size", "digests", "layouts")
 OBJECT_ID = re.compile(r"[0-9a-f]{40}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

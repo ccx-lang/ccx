@@ -234,6 +234,10 @@ class GateTest(unittest.TestCase):
         self.assertTrue(path.name.endswith(self.workspace.measured("content")[:12] + ".json"))
         self.assertRegex(record["tool"]["workloads"], "^[0-9a-f]{64}$")
         self.assertIn("model", record["host"])
+        layouts = record["layouts"]
+        self.assertLessEqual({"base", "candidate"}, set(layouts))
+        self.assertEqual([entry["shift"] for entry in layouts["base"]], [4 * layout for layout in range(LAYOUTS)])
+        self.assertNotIn("image", layouts["base"][0])
 
     def test_skipped_history_is_recorded(self):
         code, report = self.run_gate(Timing(), "--skip-history")

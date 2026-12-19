@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parent.parent
 FROZEN_REVISION = "9f8c9803877533fd013aabd77eb343c3cbdf3a70"
 # The linker places functions by module name, so this module comes before every benchmark.
 PAD_MODULE = "aaa.layout_pad"
+# Functions link in name order within an object; uppercase sorts before __ccx_m_ and ccx.module names.
+MODULE_PAD = "AAA_pad_"
+PAD_ATTEMPTS = 16
 WORKLOAD_PREFIXES = ("benchmarks/", "tests/")
 TARGETS = {
     "aarch64-macos-lp64": {"system": "Darwin", "machine": "arm64", "bootstrap": "bootstrap-macos.ccx",
@@ -121,12 +124,13 @@ def build_compiler(treeish, cache, target):
     return compiler
 
 
-def pad_constants(seed, layout):
-    """Constants of the padding function for LAYOUT; layout 0 has no padding."""
+def pad_constants(seed, layout, attempt=0, limit=512):
+    """Constants of a padding function for LAYOUT; layout 0 has no padding. ATTEMPT draws another
+    pad for a layout whose first one landed where an earlier layout did."""
     if layout == 0:
         return []
-    generator = random.Random(f"{seed}:{layout}")
-    count = generator.randint(1, 512)
+    generator = random.Random(f"{seed}:{layout}" + (f":{attempt}" if attempt else ""))
+    count = generator.randint(1, limit)
     # Small constants take one move instruction and large ones two, so the length varies by single
     # instructions.
     return [generator.choice((generator.randrange(1, 1 << 16), generator.randrange(1 << 16, 1 << 31)))
@@ -137,6 +141,70 @@ def pad_source(constants):
     body = "".join(f"    layout_pad_sink = {constant}u;\n" for constant in constants)
     return (f"module {PAD_MODULE};\n\nstatic volatile unsigned int layout_pad_sink;\n\n"
             f"export extern \"C\" void benchmark_layout_pad(void)\n{{\n{body}}}\n")
+
+
+def module_pad_source(constants, index):
+    """A padding function to lead a workload module, named to link before the module's own functions."""
+    body = "".join(f"    ccx_layout_pad_sink = {constant}u;\n" for constant in constants)
+    return (f"static volatile unsigned int ccx_layout_pad_sink;\n\n"
+            f"export extern \"C\" void {MODULE_PAD}{index}(void)\n{{\n{body}}}\n\n")
+
+
+def pad_workload(text, block):
+    """Insert BLOCK after the module line and the imports that follow it."""
+    lines = text.splitlines(keepends=True)
+    if not lines or not lines[0].startswith("module "):
+        raise BuildError("a workload module does not start with its module line")
+    at = 1
+    while at < len(lines) and (lines[at].startswith("import ") or not lines[at].strip()):
+        at += 1
+    return "".join(lines[:at]) + "\n" + block + "".join(lines[at:])
+
+
+def workload_tree(source, tool_root, directory, constants):
+    """Copy the workload modules of manifest SOURCE from TOOL_ROOT into DIRECTORY, each led by a
+    padding function with CONSTANTS. Returns their paths relative to the tree."""
+    paths = []
+    for line in Path(source).read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == "module" and fields[2].startswith(WORKLOAD_PREFIXES):
+            copy = Path(directory) / fields[2]
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_text(pad_workload((Path(tool_root) / fields[2]).read_text(),
+                                         module_pad_source(constants, len(paths))))
+            paths.append(fields[2])
+    return paths
+
+
+def mapped_functions(sidecar, image):
+    """The functions of each object in the meta map of IMAGE: path -> (object start, [(start, name)])."""
+    lines = Path(sidecar).read_text().splitlines()
+    if len(lines) < 6 or not lines[0].startswith("ccx-meta-map ") or \
+            lines[1] != f"sha256 {hashlib.sha256(image).hexdigest()}":
+        raise BuildError(f"{sidecar} does not describe the image it was built with")
+    objects, functions = {}, None
+    for row in lines[6:]:
+        fields = row.split()
+        if fields[0] == "object":
+            start, functions = int(fields[1]), {}
+            objects[bytes.fromhex(fields[2]).decode()] = (start, functions)
+            continue
+        name, address = bytes.fromhex(fields[3]).decode(), start + int(fields[0])
+        functions[name] = min(functions.get(name, address), address)
+    return {path: (start, sorted((address, name) for name, address in found.items()))
+            for path, (start, found) in objects.items()}
+
+
+def module_shifts(sidecar, image, workloads, paths):
+    """How far each padded workload module's own code starts past its object start."""
+    objects = mapped_functions(sidecar, image)
+    shifts = {}
+    for path in paths:
+        start, functions = objects.get(str(Path(workloads) / path), (0, []))
+        if len(functions) < 2 or not re.search(rf"{MODULE_PAD}\d+$", functions[0][1]):
+            raise BuildError(f"layout padding did not precede the functions of {path}")
+        shifts[path] = functions[1][0] - start
+    return shifts
 
 
 def rewrite_manifest(source, target_file, root_for):
@@ -192,29 +260,45 @@ def entry_offset(image):
 
 
 def build_layouts(compiler, compiler_root, tool_root, target, seed, count, directory):
-    """Build COUNT layouts of the integer benchmark; layout 0 has no padding."""
+    """Build COUNT layouts of the integer benchmark; layout 0 has no padding.
+
+    Objects with aligned loops keep their offset within a cache line, so a pad module ahead of the
+    program moves the rest in whole lines. Each workload module is also led by its own pad, which moves the functions
+    up to its first aligned one by single instructions. A layout whose entry lands where an earlier
+    one did is rebuilt with another program pad."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     log = directory / "build.log"
     source = Path(tool_root) / TARGETS[target]["bench"]
-    images = []
+    images, entries = [], set()
     for layout in range(count):
-        pad = None
+        workloads, paths = Path(tool_root), []
         if layout:
-            pad = directory / f"pad-{layout}.ccx"
-            pad.write_text(pad_source(pad_constants(seed, layout)))
-        manifest = directory / f"layout-{layout}.build"
-        manifest.write_text(bench_manifest(source, tool_root, compiler_root, target, pad))
-        image = directory / f"layout-{layout}"
-        run_logged([compiler, "build", manifest, "-O1", "-o", image], compiler_root, log, f"layout {layout} build",
-                   str(compiler))
-        data = image.read_bytes()
-        images.append({"layout": layout, "image": image, "entry": entry_offset(data),
-                       "sha256": hashlib.sha256(data).hexdigest()})
-    if len({image["entry"] for image in images}) != len(images):
-        raise BuildError("layout padding did not move the program")
+            workloads = directory / f"workloads-{layout}"
+            paths = workload_tree(source, tool_root, workloads, pad_constants(f"{seed}:module", layout, limit=16))
+        for attempt in range(PAD_ATTEMPTS if layout else 1):
+            pad = None
+            if layout:
+                pad = directory / f"pad-{layout}.ccx"
+                pad.write_text(pad_source(pad_constants(seed, layout, attempt)))
+            manifest = directory / f"layout-{layout}.build"
+            manifest.write_text(bench_manifest(source, workloads, compiler_root, target, pad))
+            image, sidecar = directory / f"layout-{layout}", directory / f"layout-{layout}.map"
+            run_logged([compiler, "build", manifest, "-O1", f"--meta-map={sidecar}", "-o", image], compiler_root,
+                       log, f"layout {layout} build", str(compiler))
+            data = image.read_bytes()
+            entry = entry_offset(data)
+            if entry not in entries:
+                break
+        else:
+            raise BuildError("layout padding did not move the program")
+        entries.add(entry)
+        shifts = module_shifts(sidecar, data, workloads, paths)
+        images.append({"layout": layout, "image": image, "entry": entry, "attempt": attempt,
+                       "module_shift": shifts, "sha256": hashlib.sha256(data).hexdigest()})
     for image in images:
         image["shift"] = image["entry"] - images[0]["entry"]
+        image["module_shift"] = image["module_shift"] or dict.fromkeys(images[-1]["module_shift"], 0)
     return images
 
 

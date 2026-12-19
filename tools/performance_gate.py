@@ -364,6 +364,8 @@ def gate(args, workspace, measure, run, report, log):
     images["reference"] = [workspace.reference(*sides["base"], run / "reference")]
     shifts = [entry["shift"] for entry in info["base"]]
     report["digests"]["images"] = {label: [entry["sha256"] for entry in built] for label, built in info.items()}
+    report["layouts"] = {label: [{key: value for key, value in entry.items() if key != "image"} for entry in built]
+                         for label, built in info.items()}
 
     machine = workspace.machine()
     measure_args = SimpleNamespace(min_sample_ms=workspace.min_sample_ms, repetitions=1, thread_cpu=True,
@@ -467,7 +469,7 @@ def main(argv=None, measure=measurement, workspace=None):
               "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "time": None,
               "host": host_info(), "tool": tool_info(), "settings": {}, "cases": [], "control": {},
               "history": {"skipped": True, "comparisons": []}, "compile": [], "size": {}, "digests": {},
-              "interrupted": False, "error": None, "record": None}
+              "layouts": {}, "interrupted": False, "error": None, "record": None}
     report_path = run / "report.json"
     log(f"report: {report_path}")
     try:
