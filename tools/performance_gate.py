@@ -21,11 +21,12 @@ import shutil
 from statistics import median
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from benchmark_loops import EXTENDED_CASES, INTEGER_CASES, build_reference
-from benchmark_pair import HostLoad, LinuxLoad, excluded, measurement
+from benchmark_pair import HostLoad, LinuxLoad, cpu_availability, measurement, memory_reasons
 import performance_build as build
 from performance_build import FROZEN_REVISION, BuildError
 import performance_records as records
@@ -46,6 +47,11 @@ MIN_KERNEL_NS = 1_000_000
 LEVELS = ("O0", "O1")
 METRICS = ("thread_cpu_ns", "cpu_ns", "wall_ns")
 LIMITS = {"min_idle": .30, "max_idle_delta": .15, "max_swapins": 128}
+# A sample whose runs spent this long off the CPU, beyond process startup, ran on a contended host.
+# Runs of a kernel shorter than this vary more, so its samples gather runs for longer.
+SHORT_KERNEL_NS = 10_000_000
+OFF_CPU_FRACTION = .05
+OFF_CPU_SLACK_NS = 5_000_000
 TIMEOUT_SECONDS = 60
 RECORD_KEYS = records.REQUIRED
 TOOL_FILES = ("tools/performance_gate.py", "tools/performance_build.py", "tools/performance_verdict.py",
@@ -64,7 +70,11 @@ class Workspace:
         self.cache = ROOT / "build" / "performance"
         self.target = build.native_target()
         # Darwin may return the same host CPU snapshot throughout a shorter sample.
-        self.min_sample_ms = 1200 if platform.system() == "Darwin" else 250
+        # Darwin updates host CPU ticks once a second, so host load is read over windows of units
+        # rather than per sample.
+        self.min_sample_ms = 200
+        self.short_sample_ms = 1200
+        self.load_window_ms = 1200 if platform.system() == "Darwin" else 250
 
     def machine(self):
         return HostLoad() if platform.system() == "Darwin" else LinuxLoad()
@@ -131,22 +141,37 @@ def plan_round(units, rng):
     return planned
 
 
-def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None):
+def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None):
     """Measure UNITS for ROUNDS rounds; IMAGES maps a label to its image of each layout.
 
     Returns the pairs of every unit key. CHECKSUMS maps a case to its expected checksum and takes
     the first checksum of a case that it does not hold yet."""
     checksums = {} if checksums is None else checksums
+    sample_ms = sample_ms or {}
     results = defaultdict(list)
+    window = {"ticks": machine.cpu(), "start": time.perf_counter_ns(), "pairs": []}
+
+    def close_window():
+        ticks = machine.cpu()
+        idle = cpu_availability(window["ticks"], ticks)["idle"]
+        reason = ("too few CPU ticks" if idle is None else
+                  "CPU availability" if idle < LIMITS["min_idle"] else None)
+        for pair in window["pairs"]:
+            pair["window_idle"] = idle
+            if reason:
+                pair["excluded"].append(reason)
+        window.update(ticks=ticks, start=time.perf_counter_ns(), pairs=[])
+
     for number in range(rounds):
         for key, order in plan_round(units, rng):
             _, case, layout = key
+            case_args = SimpleNamespace(**{**vars(args), "min_sample_ms": sample_ms.get(case, args.min_sample_ms)})
             first = machine.memory()
             samples = {}
             for label in order:
                 image = images[label][layout]
                 try:
-                    sample = measure([str(image), case, SIZES[case], "--thread-cpu"], machine, args, METRICS)
+                    sample = measure([str(image), case, SIZES[case], "--thread-cpu"], machine, case_args, METRICS)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     raise GateFailure(f"{case} on {label} layout {layout} failed: {error}") from error
                 expected = checksums.setdefault(case, sample["checksum"])
@@ -155,10 +180,19 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
                                       f"{sample['checksum']} instead of {expected}")
                 samples[label] = {key: sample[key] for key in (*METRICS, "idle")}
             last = machine.memory()
-            reasons = excluded(samples, first, last, LIMITS)
+            reasons = memory_reasons(samples, first, last, LIMITS)
             if any(sample["thread_cpu_ns"] <= 0 for sample in samples.values()):
                 reasons.append("nonpositive benchmark CPU time")
-            results[key].append({"round": number, "order": list(order), "samples": samples, "excluded": reasons})
+            if any(sample["wall_ns"] - sample["cpu_ns"] > max(OFF_CPU_FRACTION * sample["cpu_ns"], OFF_CPU_SLACK_NS)
+                   for sample in samples.values()):
+                reasons.append("time off the CPU")
+            pair = {"round": number, "order": list(order), "samples": samples, "excluded": reasons}
+            results[key].append(pair)
+            window["pairs"].append(pair)
+            if time.perf_counter_ns() - window["start"] >= args.load_window_ms * 1_000_000:
+                close_window()
+    if window["pairs"]:
+        close_window()
     return results
 
 
@@ -181,8 +215,8 @@ def judge(results, kind, case, numerator, denominator, shifts):
     return verdict
 
 
-def base_kernel_ns(results, case):
-    times = [pair["samples"]["base"]["thread_cpu_ns"] for layout in range(LAYOUTS)
+def base_kernel_ns(results, case, label="base"):
+    times = [pair["samples"][label]["thread_cpu_ns"] for layout in range(LAYOUTS)
              for pair in results.get(("main", case, layout), []) if not pair["excluded"]]
     return median(times) if times else None
 
@@ -357,6 +391,7 @@ def gate(args, workspace, measure, run, report, log):
     seed = workspace.new_seed()
     report["settings"] = {"layouts": LAYOUTS, "rounds": ROUNDS, "seed": seed, "compile_rounds": COMPILE_ROUNDS,
                           "target": workspace.target, "min_sample_ms": workspace.min_sample_ms,
+                          "load_window_ms": workspace.load_window_ms,
                           "min_kernel_ns": MIN_KERNEL_NS, "timeout_seconds": TIMEOUT_SECONDS}
     labels = {f"history {rev}": history_sides[rev] for rev in history_groups}
     images, info = build_images(workspace, {**sides, **labels}, seed, run / "layouts", log)
@@ -367,20 +402,38 @@ def gate(args, workspace, measure, run, report, log):
     report["layouts"] = {label: [{key: value for key, value in entry.items() if key != "image"} for entry in built]
                          for label, built in info.items()}
 
+    # Identical bytes can only differ by noise, so only the historical comparisons are timed. The
+    # candidate's images stand in for the base's in the environment control.
+    identical = not args.measure_identical and \
+        [entry["sha256"] for entry in info["base"]] == [entry["sha256"] for entry in info["candidate"]]
+    report["settings"]["identical_images"] = identical
+    main_labels = ("candidate",) if identical else ("base", "candidate")
+    timed = [name for name in names if not identical or name in history_of]
+    if identical:
+        images["base"] = images["candidate"]
+        log("base and candidate images are identical; timing only the historical comparisons")
+
     machine = workspace.machine()
-    measure_args = SimpleNamespace(min_sample_ms=workspace.min_sample_ms, repetitions=1, thread_cpu=True,
-                                   timeout=TIMEOUT_SECONDS)
+    measure_args = SimpleNamespace(min_sample_ms=workspace.min_sample_ms, load_window_ms=workspace.load_window_ms,
+                                   repetitions=1, thread_cpu=True, timeout=TIMEOUT_SECONDS)
     checksums = {}
-    log("warming up")
-    measure_units([(("warmup", name, 0), ("base", "candidate")) for name, _ in cases], images, 1, rng, measure,
-                  machine, measure_args, checksums)
+    warm = lambda name: ("candidate", f"history {history_of[name]}") if identical else ("base", "candidate")
+    sample_ms = {}
+    if timed:
+        log("warming up")
+        warmup = measure_units([(("warmup", name, 0), warm(name)) for name in timed], images, 1, rng, measure,
+                               machine, measure_args, checksums)
+        for name in timed:
+            kernel = warmup[("warmup", name, 0)][0]["samples"][main_labels[0]]["thread_cpu_ns"]
+            sample_ms[name] = workspace.short_sample_ms if kernel < SHORT_KERNEL_NS else workspace.min_sample_ms
+    report["settings"]["sample_ms"] = sample_ms
 
     def units_for(selected, history_selected, with_reference, with_control):
         units = []
         for name in selected:
             for layout in range(LAYOUTS):
-                labels = ["base", "candidate"]
-                if with_reference and layout == 0:
+                labels = list(main_labels)
+                if with_reference and layout == 0 and not identical:
                     labels.append("reference")
                 if name in history_selected:
                     labels.append(f"history {history_of[name]}")
@@ -389,15 +442,22 @@ def gate(args, workspace, measure, run, report, log):
             units += [(("control", CONTROL_CASE[0], layout), ("base", "control")) for layout in range(LAYOUTS)]
         return units
 
-    log(f"measuring {len(cases)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
-    results = measure_units(units_for(names, set(history_of), True, True), images, ROUNDS, rng, measure, machine,
-                            measure_args, checksums)
+    results = {}
+    if timed:
+        log(f"measuring {len(timed)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
+        results = measure_units(units_for(timed, set(history_of), True, True), images, ROUNDS, rng, measure, machine,
+                                measure_args, checksums, sample_ms)
 
     def verdicts(results, shifts, history_names):
         case_verdicts, history_verdicts = {}, {}
         for name in names:
-            verdict = judge(results, "main", name, "candidate", "base", shifts)
-            kernel = base_kernel_ns(results, name)
+            if identical:
+                verdict = {"status": "neutral", "reason": "identical images", "effect_percent": None,
+                           "low_percent": None, "high_percent": None, "valid_layouts": 0, "layouts": [],
+                           "layout_sensitive": False}
+            else:
+                verdict = judge(results, "main", name, "candidate", "base", shifts)
+            kernel = base_kernel_ns(results, name, main_labels[0])
             verdict["base_kernel_ns"] = kernel
             short = kernel is not None and kernel < MIN_KERNEL_NS
             if short:
@@ -408,12 +468,13 @@ def gate(args, workspace, measure, run, report, log):
                 if short:
                     history |= {"status": "unreliable", "reason": "kernel below 1 ms"}
                 history_verdicts[name] = history
-        control = judge(results, "control", CONTROL_CASE[0], "control", "base", shifts)
+        control = (judge(results, "control", CONTROL_CASE[0], "control", "base", shifts) if results else
+                   {"status": "neutral", "reason": "nothing timed"})
         return case_verdicts, history_verdicts, control
 
     case_verdicts, history_verdicts, control = verdicts(results, shifts, set(history_of))
     for name, verdict in case_verdicts.items():
-        reference = ratios(results.get(("main", name, 0), []), "candidate", "reference")
+        reference = [] if identical else ratios(results.get(("main", name, 0), []), "candidate", "reference")
         verdict["reference_percent"] = percent(trimmed_mean(reference)) if reference else None
 
     flagged = lambda verdict: verdict["status"] in ("slower", "faster")
@@ -428,10 +489,12 @@ def gate(args, workspace, measure, run, report, log):
         second_images, second_info = build_images(workspace, {**sides, **second_labels}, second_seed,
                                                   run / "confirm", log)
         second_images["control"] = control_images(second_images["base"], run / "confirm" / "control")
+        if identical:
+            second_images["base"] = second_images["candidate"]
         second_shifts = [entry["shift"] for entry in second_info["base"]]
         selected = [name for name in names if name in retest | retest_history]
         second = measure_units(units_for(selected, retest_history, False, retest_control), second_images, ROUNDS,
-                               rng, measure, machine, measure_args, checksums)
+                               rng, measure, machine, measure_args, checksums, sample_ms)
         second_cases, second_history, second_control = verdicts(second, second_shifts, retest_history)
         for name in retest:
             case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
@@ -459,6 +522,8 @@ def main(argv=None, measure=measurement, workspace=None):
     parser.add_argument("--base", help="base revision (HEAD, or HEAD^ when the working tree matches HEAD)")
     parser.add_argument("--candidate", help="candidate revision (the working tree by default)")
     parser.add_argument("--case", action="append", choices=list(SIZES), help="measure only this case")
+    parser.add_argument("--measure-identical", action="store_true",
+                        help="time the cases even when the base and candidate images are identical")
     parser.add_argument("--skip-history", action="store_true",
                         help="skip the comparison with the latest recorded gain of each case on origin/main")
     args = parser.parse_args(argv)

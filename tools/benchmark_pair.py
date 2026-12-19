@@ -208,6 +208,12 @@ def excluded(samples, first, last, limits):
         reasons.append("too few CPU ticks")
     elif min(idle) < limits["min_idle"] or max(idle) - min(idle) > limits["max_idle_delta"]:
         reasons.append("CPU availability")
+    return reasons + memory_reasons(samples, first, last, limits)
+
+
+def memory_reasons(samples, first, last, limits):
+    """Why memory state between FIRST and LAST, or a sample without CPU time, rules out SAMPLES."""
+    reasons = []
     if "memory_load_percent" in first:
         if max(first["memory_load_percent"], last["memory_load_percent"]) >= limits["max_memory_load_percent"]:
             reasons.append("memory pressure")

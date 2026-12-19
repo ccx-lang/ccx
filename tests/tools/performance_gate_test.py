@@ -12,12 +12,13 @@ from pathlib import Path
 import random
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import GATE_CASES, main, plan_round
+from performance_gate import GATE_CASES, main, measure_units, plan_round
 from performance_records import validate_record
 from performance_verdict import LAYOUTS, ROUNDS
 
@@ -27,8 +28,18 @@ def object_id(text):
 
 
 class FakeMachine:
+    """CPU ticks that advance by IDLE percent idle on each read; BUSY lists the reads that see a busy host."""
+
+    def __init__(self, busy=()):
+        self.ticks = [0, 0, 0, 0]
+        self.reads = 0
+        self.busy = set(busy)
+
     def cpu(self):
-        return [0, 0, 100, 0]
+        self.reads += 1
+        idle = 5 if self.reads in self.busy else 90
+        self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
+        return list(self.ticks)
 
     def memory(self):
         return {"Swapins": 0, "Swapouts": 0, "Pageouts": 0}
@@ -42,6 +53,9 @@ class FakeWorkspace:
         self.cache = directory / "cache"
         self.target = "aarch64-macos-lp64"
         self.min_sample_ms = 0
+        self.short_sample_ms = 7
+        self.load_window_ms = 0
+        self.same = False
         self.seeds = Counter()
         self.text = {"base": 1_000_000, "candidate": 1_000_000}
         self.compile = {"base": 100_000_000, "candidate": 100_000_000, "frozen": 100_000_000}
@@ -84,9 +98,10 @@ class FakeWorkspace:
         images = []
         for layout in range(LAYOUTS):
             image = directory / f"{side}-layout-{layout}"
-            image.write_text(side)
+            content = f"{'same' if self.same and side in ('base', 'candidate') else side} {seed} {layout}"
+            image.write_text(content)
             images.append({"layout": layout, "image": image, "entry": 0x4000 + 4 * layout, "shift": 4 * layout,
-                           "sha256": object_id(str(image))})
+                           "sha256": hashlib.sha256(content.encode()).hexdigest()})
         return images
 
     def text_bytes(self, compiler, compiler_root, source_root, directory):
@@ -110,25 +125,52 @@ class FakeWorkspace:
 class Timing:
     """Fake measurement: SLOWER maps (side, case) to a relative change of the thread CPU time."""
 
-    def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None):
+    def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=()):
+        self.stalled = set(stalled)
         self.slower = slower or {}
         self.checksum = checksum or {}
         self.kernel = kernel
         self.interrupt_after = interrupt_after
         self.calls = []
+        self.sample_ms = []
 
     def __call__(self, command, machine, args, metrics):
         image, case = Path(command[0]), command[1]
         side = "reference" if image.name == "reference-c" else image.name.split("-layout-")[0]
         self.calls.append((side, case))
+        self.sample_ms.append((case, args.min_sample_ms))
         if self.interrupt_after is not None and len(self.calls) > self.interrupt_after:
             raise KeyboardInterrupt
         jitter = random.uniform(-.0005, .0005)
-        ns = round(self.kernel * (1 + self.slower.get((side, case), 0) + jitter))
+        kernel = self.kernel.get(case, 10_000_000) if isinstance(self.kernel, dict) else self.kernel
+        ns = round(kernel * (1 + self.slower.get((side, case), 0) + jitter))
         checksum = self.checksum.get((side, case), 42)
-        run = {"checksum": checksum, "thread_cpu_ns": ns, "cpu_ns": ns + 1000, "wall_ns": ns + 2000, "max_rss": 1}
-        return {"checksum": checksum, "thread_cpu_ns": ns, "cpu_ns": ns + 1000, "wall_ns": ns + 2000, "max_rss": 1,
+        wall = 2 * ns if (side, case) in self.stalled else ns + 2000
+        run = {"checksum": checksum, "thread_cpu_ns": ns, "cpu_ns": ns + 1000, "wall_ns": wall, "max_rss": 1}
+        return {"checksum": checksum, "thread_cpu_ns": ns, "cpu_ns": ns + 1000, "wall_ns": wall, "max_rss": 1,
                 "idle": .9, "cpu_ticks": [0, 0, 90, 10], "runs": [run]}
+
+
+class WindowTest(unittest.TestCase):
+    """Host load is checked over windows of units; each sample is checked for time off the CPU."""
+
+    def run_units(self, machine, timing, rounds=4):
+        with tempfile.TemporaryDirectory() as folder:
+            images = {label: [Path(folder) / f"{label}-layout-0"] for label in ("base", "candidate")}
+            args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=True, timeout=None, load_window_ms=0)
+            results = measure_units([(("main", "vm", 0), ("base", "candidate"))], images, rounds, random.Random(1),
+                                    timing, machine, args)
+        return results[("main", "vm", 0)]
+
+    def test_busy_window_excludes_only_its_pairs(self):
+        # Read 1 opens the first window; read N + 1 closes window N, so read 3 closes the second.
+        pairs = self.run_units(FakeMachine(busy={3}), Timing())
+        self.assertEqual([bool(pair["excluded"]) for pair in pairs], [False, True, False, False])
+        self.assertIn("CPU availability", pairs[1]["excluded"])
+
+    def test_sample_off_the_cpu_is_excluded(self):
+        pairs = self.run_units(FakeMachine(), Timing(stalled={("candidate", "vm")}))
+        self.assertTrue(all("time off the CPU" in pair["excluded"] for pair in pairs))
 
 
 class GateTest(unittest.TestCase):
@@ -265,6 +307,44 @@ class GateTest(unittest.TestCase):
         self.assertEqual(comparison["cases"][0]["status"], "neutral")
         self.assertNotIn("first", comparison["cases"][0])
         self.assertEqual(Counter(case for side, case in timing.calls if side == "best")["vm"], ROUNDS * LAYOUTS)
+
+    def test_short_kernels_take_longer_samples(self):
+        timing = Timing(kernel={"hashmap": 9_000_000, "vm": 11_000_000})
+        code, report = self.run_gate(timing, "--case", "hashmap", "--case", "vm")
+        self.assertEqual(code, 3)
+        warmup, timed = timing.sample_ms[:4], [(case, ms) for case, ms in timing.sample_ms[4:] if case != "fib"]
+        self.assertEqual(sorted(warmup), [("hashmap", 0), ("hashmap", 0), ("vm", 0), ("vm", 0)])
+        self.assertEqual({ms for case, ms in timed if case == "hashmap"}, {7})
+        self.assertEqual({ms for case, ms in timed if case == "vm"}, {0})
+        self.assertEqual(report["settings"]["sample_ms"], {"hashmap": 7, "vm": 0})
+
+    def test_identical_images_skip_the_cases(self):
+        self.workspace.same = True
+        timing = Timing()
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(timing.calls, [])
+        self.assertEqual({case["reason"] for case in report["cases"]}, {"identical images"})
+        self.assertTrue(report["settings"]["identical_images"])
+        self.assertEqual([level["level"] for level in report["compile"]], ["O0", "O1"])
+
+    def test_measure_identical_measures_anyway(self):
+        self.workspace.same = True
+        timing = Timing()
+        code, report = self.run_gate(timing, "--case", "vm", "--measure-identical")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(Counter(side for side, _ in timing.calls)["candidate"], 1 + ROUNDS * LAYOUTS)
+
+    def test_identical_images_still_compare_history(self):
+        self.workspace.same = True
+        self.workspace.best = {"vm": "best"}
+        timing = Timing(slower={("best", "vm"): -.03})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        sides = Counter(side for side, _ in timing.calls)
+        self.assertEqual(sides["base"], 0)
+        self.assertEqual(sides["best"], 1 + 2 * ROUNDS * LAYOUTS)
+        self.assertEqual(report["cases"][0]["reason"], "identical images")
 
     def test_compile_slowdown_fails(self):
         self.workspace.compile["candidate"] = 103_000_000
