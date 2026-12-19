@@ -309,20 +309,27 @@ int main(void) {
                     "saved_walk: .quad walk\n.size saved_walk, .-saved_walk\n")
     tail = assemble("tail", ".text\n.p2align 8\n.globl tail\n.type tail,%function\n"
                     "tail: ret\n.size tail, .-tail\n")
+    prefix = None
 
     def link(name, *, aligned=False, extra=(), entry=carrier, mapping=object_map, with_tail=True):
         output = root / name
         flags = ["--elf-align"] if aligned else []
         sidecar = output.with_suffix(".map")
         if mapping is not None:
-            flags += [f"--input-meta-map=1:{mapping}", f"--meta-map={sidecar}"]
+            flags += [f"--input-meta-map={2 if prefix else 1}:{mapping}", f"--meta-map={sidecar}"]
         objects = (entry, bias, data, tail) if with_tail else (entry, bias, data)
+        if prefix:
+            objects = (prefix, *objects)
         subprocess.run([*command, "--emit=exe", *flags, *objects, *extra, "-o", output], check=True)
         if sys.platform == "linux" and platform.machine() in ("arm64", "aarch64"):
             assert subprocess.run([output], check=False).returncode == 42
         return output.read_bytes(), sidecar.read_bytes() if mapping is not None else b""
 
     baseline, baseline_map = link("normal")
+    if (elf_symbol(baseline, b"walk")[0] + head - function) % 16 == 0:
+        # Ensure the ordinary loop needs padding even if instruction selection changed its offset.
+        prefix = assemble("prefix", ".text\nnop\n")
+        baseline, baseline_map = link("normal")
     assert link("standard-object", entry=ordinary, mapping=None)[0] == baseline
     assert link("standard-enabled", aligned=True, entry=ordinary, mapping=None)[0] == baseline
     aligned, aligned_map = link("chosen", aligned=True)

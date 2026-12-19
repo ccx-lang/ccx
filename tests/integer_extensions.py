@@ -102,7 +102,7 @@ def check_target(compiler, folder, target):
             shutil.copyfile(Path(f"{description}.reloc"), Path(f"{path}.reloc"))
         return path
     plain, _ = re.split(r"^opt\.", text, maxsplit=1, flags=re.M)
-    section = "opt.integer.extend" + text.rsplit("opt.integer.extend", 1)[1]
+    section = re.search(r"^opt\.integer\.extend \{\n.*?^\}\n", text, flags=re.M | re.S)[0]
     word_rules = plain.replace("abi.normalize.i32;\n", "") + section
     profiles = {
         "original": description,

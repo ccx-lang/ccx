@@ -154,7 +154,7 @@ def check_target(compiler, root, target):
     if target.endswith("-macos-lp64"):
         # Compare the cache with this rule group isolated from the other optimizations.
         plain, _ = re.split(r"^opt\.", text, maxsplit=1, flags=re.M)
-        section = "opt.logical.immediate" + text.rsplit("opt.logical.immediate", 1)[1]
+        section = re.search(r"^opt\.logical\.immediate \{\n.*?^\}\n", text, flags=re.M | re.S)[0]
         check_cache(compiler, folder, profile("plain", plain + section), profile("plain-legacy", plain), SOURCE, MODULE)
     check_execution(folder, target, *profiles, check_name="logical-immediates")
 

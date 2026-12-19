@@ -345,9 +345,9 @@ actual=$(printf '%s\n' "$windows_rows" | sed -n 's/^ALLOCATOR_DEPENDENT [0-9]* /
 
 result=$(run_tests tests/native/encoding.build --mutate --min-mutation-score=95) || fail "encoding mutants"
 # Targets may partition these mutants differently as their emitted sizes differ.
-expect_rows '^Baseline: 139 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
+expect_rows '^Baseline: 140 passed, 0 failed, 0 errors$' '^Mutation binaries: ([2-9]|[1-9][0-9]+)$'
 case "$result" in
-    *"Mutation score: 95% (690 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
+    *"Mutation score: 96% (700 killed, 29 survived, 0 uncovered, 0 errors)"*) ;;
     *) fail "encoding mutation score" ;;
 esac
 expected=$(sort <<'ROWS'
@@ -391,6 +391,7 @@ win64_profile=$(anchor src/target.ccx 'return t->format == types::OBJECT_COFF &&
 indexed_binding=$(anchor src/target.ccx 't->optimization.memory_index[i] = ' '+ 1)' 0)
 extension_binding=$(anchor src/target.ccx 't->optimization.integer_extend[i] = ' '+ 1)' 0)
 logical_binding=$(anchor src/target.ccx 't->optimization.logical_immediate[i] = ' '+ 1)' 0)
+arithmetic_binding=$(anchor src/target.ccx 't->optimization.arithmetic_immediate[i] = ' '+ 1)' 0)
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
     "^KILLED [0-9]+ src/target\\.ccx:$implicit_steps ccx\\.target::validate_rules lt\\.u -> lt-or-equal by tests\\.encoding::encodes_riscv64 " \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
@@ -406,6 +407,7 @@ expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or
     "^KILLED [0-9]+ src/target\\.ccx:$indexed_binding ccx\\.target::parse_indexed_memory add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_aarch64_and_x86_64 " \
     "^KILLED [0-9]+ src/target\\.ccx:$extension_binding ccx\\.target::parse_integer_extensions add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_normalized_integer_extensions " \
     "^KILLED [0-9]+ src/target\\.ccx:$logical_binding ccx\\.target::parse_logical_immediates add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_logical_immediates " \
+    "^KILLED [0-9]+ src/target\\.ccx:$arithmetic_binding ccx\\.target::parse_arithmetic_immediates add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_arithmetic_immediates " \
     ' ccx\.target::parse_preserved_registers and\.i64 -> or\.i64 by tests\.encoding::rejects_x86_preserved_register_outside_the_abi' \
     ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
     ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
