@@ -117,7 +117,7 @@ def check_execution(target, directory):
     subprocess.run(["sh", "-eu", "-c", command, "indexed-memory", directory, machine], check=True, timeout=60)
 
 
-def check_cache(compiler, directory, description, legacy, source, module):
+def check_cache(compiler, directory, description, legacy, source, module, *, reuse_unoptimized=True):
     manifest = directory / "cache.build"
     manifest.write_text(f"target {description}\nmodule {module} {source}\nentry {module}\n")
     binary, stats = directory / "cached", directory / "cache.stats"
@@ -133,7 +133,8 @@ def check_cache(compiler, directory, description, legacy, source, module):
         cold = build(description, optimization)
         assert (reference == cold) == (optimization == "-O0"), optimization
         assert build(description, optimization, *cache) == cold, optimization
-        assert ("reused 1" in stats.read_text().splitlines()) == (optimization == "-O0"), optimization
+        reused = "reused 1" in stats.read_text().splitlines()
+        assert reused == (optimization == "-O0" and reuse_unoptimized), optimization
         assert build(description, optimization, *cache) == cold, optimization
         assert "reused 1" in stats.read_text().splitlines(), optimization
 

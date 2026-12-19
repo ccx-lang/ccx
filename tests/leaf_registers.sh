@@ -221,7 +221,9 @@ sed -e 's/abi\.leaf\.registers .*/abi.leaf.registers 16 17;/' \
 sed -E \
     -e '/^insn (add|addi\.w|sbfm) /s/u 5 0/u 4 0/g' \
     -e '/^insn (add|addi\.w|sbfm) /s/ 5 ([012] 0;)/ 4 \1/g' \
-    -e 's/^insn str\.w .*/insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }/' \
+    -e '/^insn str\.w /a\
+insn str.w.post 0xb8004400 (u 5 0, u 5 0) { 0 5 0 0; 5 5 1 0; }\
+' \
     -e 's/^rule mem\.store\.i32 .*/rule mem.store.i32 str.w.post ($0, $1);/' \
     -e '/^abi\.leaf\.registers /,$d' \
     targets/aarch64-linux-lp64.target > "$tmp/limited/aarch64-linux-lp64.target"
