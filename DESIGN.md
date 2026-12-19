@@ -264,6 +264,8 @@ AArch64 单文件 `-O1 --emit=exe` 在首个符合上述形状的循环头有 `!
 
 比较链是否能消去布尔中间值，在分配寄存器之前判断。选指输出比较和使用条件标志的符号分支，符号分支保留谓词、边是否互换和待定目标。MIR 分支 pass 在块布局完成后选定目标规则和位移，然后才修补普通块跳转。直接分支使用目标块的地址，局部分支使用第一条边完成参数复制及普通跳转后的字节位置。解析前后沿用分支原有的机器组锚点和源码出处。[条件分支回归](tests/compare_branches.sh)
 
+AArch64 Darwin 和 ELF AAPCS64 的 `opt.compare.zero` 在已有比较分支融合中提供 `CBZ` 和 `CBNZ`。与零作相等或不等比较、结果仅供同块分支使用时，保留被测试值的寄存器，分支直接检查已规范化的整数或指针。共享布尔值仍按原规则生成。两种极性沿用条件分支松弛和布局，远跳转反转极性以跨过一条普通跳转。机器分支继承原跳转的源码锚点，准备溢出操作数的指令保留原比较出处。区块参与 `-O1` 缓存键。[零值比较回归](tests/zero_branches.py)
+
 乘加和移位逻辑的融合资格均在寄存器分配前判定。只供消费操作使用的乘积或移位结果可省去寄存器位置，原输入保持活跃到消费位置。选指准备物理寄存器，并在创建 MIR 条目前校验容量和操作数范围。乘加条目保留结果宽度和四个寄存器，移位逻辑条目保留 AND、OR 或 XOR 及其位宽、三个寄存器和编码后的移位。布局成功后，同一个 MIR pass 只遍历待选择的条目并绑定目标规则。选定规则时沿用当前条目的偏移和源码出处。[乘加回归](tests/multiply_add.sh) · [移位逻辑回归](tests/shifted_logical.sh)
 
 AArch64 Darwin 和 ELF AAPCS64 的 `opt.memory.index` 为普通标量访问提供寄存器偏移规则。分配前只识别同一块内相邻的地址与访问，地址只供该访问使用。字节访问采用未缩放下标。2、4、8 字节访问还要求前一条包装乘法按访问宽度缩放，而且缩放结果只供这一地址使用。原基址与下标在访问位置之前保持活跃。MIR 选指使用载入或存储的宽度与扩展规则绑定寄存器，并从访问本身降低机器组的源码锚点。共享地址、其他比例、`volatile` 及目标要求逐字节展开的访存沿用原有选指。在已有独立核查块的情况下，检查仍在原控制流位置执行。[寄存器偏移回归](tests/indexed_memory.py)
@@ -441,7 +443,7 @@ RV64 目标包用 `auipc` 和 `jalr` 编码直接调用，链接器按规则拆�
 
 Darwin ARM64 ABI、Mach-O 输出、运行时与自举的第一阶段实施顺序见 [macOS 原生输出与自举计划](MACOS_PLAN.md)。
 
-`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch`、`opt.loop.align`、`opt.memory.index`、`opt.memory.zero`、`opt.integer.extend`、`opt.logical.immediate`、`opt.arithmetic.immediate` 和 `opt.memory.offset`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
+`macho` 记录 CPU 类型、子类型和部署版本。`coff` 记录 COFF 机器类型。`rules.from 目标ID;` 从目标描述所在目录读取同架构目标的基础指令与选指规则，被引用描述的可选优化区不会继承。当前描述继续提供自己的 ABI、平台和重定位。构建缓存纳入被引用描述的摘要。AArch64 Darwin 与 ELF AAPCS64 目标可声明寄存器分配、`opt.compare.branch`、`opt.compare.zero`、`opt.loop.align`、`opt.memory.index`、`opt.memory.zero`、`opt.integer.extend`、`opt.logical.immediate`、`opt.arithmetic.immediate` 和 `opt.memory.offset`。AArch64 的其余 `opt.*` 扩展由 Darwin 目标声明。x86-64 SysV ELF、Darwin Mach-O 和 Win64 COFF 可声明 `opt.register.move`。区块的规则按各自的能力检查。宽立即数和向量归约可独立于分配器启用。寄存器分配、直接选指与优化区各自参与 `-O1` 对象缓存键，Mach-O 对象保持原有目标指纹。需要过渡时，用旧种子和此前的 `--target-file` 描述构建过渡编译器，再用过渡编译器读取更新后的目标包。[macOS 目标包](targets/aarch64-macos-lp64.target)
 
 ### 平台库导入清单
 
@@ -612,7 +614,7 @@ mkdir -p build
 - 用 `extern @name(%arg: i32) -> i32;` 声明跨对象函数。间接调用 `%r = icall i32 %callback(i32 41)` 显式记录参数类型。聚合用 `byval(大小, 对齐)` 记录跨调用布局。聚合返回通过 `call byval(大小, 对齐) %dest, @f(...)` 指定结果存储。
 - RV64 小聚合使用寄存器、栈或两者，大聚合通过指向调用方副本的地址传递。AArch64 的大聚合返回地址使用 `x8`，放不进剩余参数寄存器的小聚合完整进入栈。x86-64 的大聚合参数按值落栈，返回使用隐藏指针。[RISC-V 整数调用约定](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#integer-calling-convention) · [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) · [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI)
 
-当前 IR 模块可容纳 2048 个函数和 4192 个全局对象。函数表按需增长，每个函数记录留在创建时的页中，解析和优化时持有的函数地址在增长后仍有效。前端按当前容量分配函数签名、导出来源和接口恢复状态。解析调用前保存签名，实参求值可继续添加运行时函数。命令行输入和构建清单模块数的上限为 1408。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，原生机器码区上限为 8 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx) · [前端函数状态](src/c.ccx)
+当前 IR 模块可容纳 2048 个函数和 4224 个全局对象。函数表按需增长，每个函数记录留在创建时的页中，解析和优化时持有的函数地址在增长后仍有效。前端按当前容量分配函数签名、导出来源和接口恢复状态。解析调用前保存签名，实参求值可继续添加运行时函数。命令行输入和构建清单模块数的上限为 1408。每个函数可容纳 4096 个 SSA 值、256 个基本块和 4096 条操作。自动对象上限为 64 KiB，原生机器码区上限为 8 MiB，重定位修补项表可容纳 524288 项。[容量定义](src/types.ccx) · [前端函数状态](src/c.ccx)
 
 原生发射、ELF 文本合并以及 Mach-O 文本合并和导入跳板共用 `MAX_NATIVE_CODE`。对象互操作用例验证链接超过 4 MiB 的文本节仍可执行，超过 8 MiB 时报告容量错误。[ELF 回归](tests/elf_interop.sh) · [Mach-O 回归](tests/macho.sh)
 

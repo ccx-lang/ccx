@@ -17,6 +17,14 @@ def branch_target(word, address, bits):
     return address + 4 * ((immediate ^ sign) - sign)
 
 
+def is_register_zero_branch(word):
+    return word & 0x7E000000 == 0x34000000
+
+
+def is_conditional_branch(word):
+    return word & 0xFF000010 == 0x54000000 or is_register_zero_branch(word)
+
+
 def check_path(image_path, sidecar, target, source):
     image = image_path.read_bytes()
     _, text = text_section(image, "text")
@@ -32,15 +40,16 @@ def check_path(image_path, sidecar, target, source):
                 (addr, struct.unpack_from("<I", text, addr)[0]) for addr in range(first, end, 4)
             )
     (gate, condition), = ((addr, word) for addr, word in words_by_line[gate_line]
-                          if word & 0xFF00001E == 0x54000000)
+                          if word & 0xFF00001E == 0x54000000 or is_register_zero_branch(word))
     latch, head = min(
         (addr, branch_target(word, addr, 26))
         for addr, word in words_by_line[middle_line]
         if word & 0xFC000000 == 0x14000000 and branch_target(word, addr, 26) < gate < addr
     )
-    # The common path has a false source condition. B.NE branches to it and
-    # B.EQ falls through to it. B.HS at the loop head exits once k reaches n.
-    common = branch_target(condition, gate, 19) if condition & 1 else gate + 4
+    # The usual path is nonzero. B.NE and CBNZ branch to it, while B.EQ and
+    # CBZ fall through to it. B.HS exits once k reaches n.
+    nonzero = condition & (1 << 24) if is_register_zero_branch(condition) else condition & 1
+    common = branch_target(condition, gate, 19) if nonzero else gate + 4
     (exit_test, exit_word), = ((addr, word) for addr, word in words_by_line[middle_line]
                                if head <= addr < gate and word & 0xFF00001F == 0x54000002)
     exit_target = branch_target(exit_word, exit_test, 19)
@@ -59,7 +68,7 @@ def check_path(image_path, sidecar, target, source):
         elif word & 0xFC000000 == 0x14000000:
             address = branch_target(word, address, 26)
         else:
-            if word & 0xFF000010 == 0x54000000:
+            if is_conditional_branch(word):
                 assert address == exit_test, hex(address)
             address += 4
     assert gate in visited and exit_test in visited and exit_target not in visited

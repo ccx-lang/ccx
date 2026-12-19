@@ -478,13 +478,13 @@ void selects_symbolic_flag_branches_after_layout(void)
     emitter.emit_rule(compare, compare_loc, target.scratch[0], target.scratch[1], 0, 0);
 
     machine_source(&machine, pool, branch_anchor);
-    unsigned negative = emit_flag_branch(&emitter, branch_loc);
+    unsigned negative = emit_compare_branch(&emitter, branch_loc);
     unsigned negative_end = (unsigned)code->size;
     unsigned negative_gap = reserve_branch_gap(&machine, negative_end, 1);
-    unsigned positive = emit_flag_branch(&emitter, branch_loc);
+    unsigned positive = emit_compare_branch(&emitter, branch_loc);
     unsigned positive_end = (unsigned)code->size;
     unsigned positive_gap = reserve_branch_gap(&machine, positive_end, 1);
-    unsigned local = emit_flag_branch(&emitter, branch_loc);
+    unsigned local = emit_compare_branch(&emitter, branch_loc);
     const MachineInstruction *entry = machine_instruction(&machine, negative - 1);
     assert(entry->kind == MACHINE_FLAG_BRANCH && entry->anchor == 12 && negative == 2);
     assert(machine.origin_count == 2);
@@ -625,7 +625,7 @@ void rotates_machine_loop_at_the_short_branch_boundary(void)
         machine_source(&machine, pool, header);
         for (unsigned word = 0; word < 4; ++word)
             emitter.emit_rule(cmp, loc, 9, 10, 0, 0);
-        unsigned condition = emit_flag_branch(&emitter, loc);
+        unsigned condition = emit_compare_branch(&emitter, loc);
         unsigned gap = reserve_branch_gap(&machine, 20, 1);
         spans[2] = machine.count;
         if (i == 3)
@@ -712,7 +712,7 @@ void relaxes_only_overflowing_branches_as_layout_grows(void)
     MachineBranch branches[3];
     for (unsigned i = 0; i < 3; ++i) {
         unsigned start = (unsigned)code->size;
-        unsigned head = emit_flag_branch(&emitter, loc);
+        unsigned head = emit_compare_branch(&emitter, loc);
         unsigned end = (unsigned)code->size;
         unsigned gap = reserve_branch_gap(&machine, end, 1);
         branches[i] = (MachineBranch){&loc, head, i, 1 + types::BRANCH_EQ, 0, start, gap, end, 0, 0, 0, 0};
@@ -770,7 +770,7 @@ void reports_a_relaxed_branch_crossing_the_text_limit(void)
     emitter.code = code;
     emitter.target = &target;
     emitter.machine = &machine;
-    unsigned head = emit_flag_branch(&emitter, loc);
+    unsigned head = emit_compare_branch(&emitter, loc);
     unsigned end = (unsigned)code->size;
     unsigned gap = reserve_branch_gap(&machine, end, 1);
     const types::size_t offsets[] = {0};

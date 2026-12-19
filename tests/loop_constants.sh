@@ -116,8 +116,9 @@ def functions(path):
 
 
 def around_backedge(body):
-    back_targets = [int(args, 16) for address, op, args in body
-                    if (op == 'b' or op.startswith('b.')) and int(args, 16) < address]
+    transfers = [(address, int(args.rsplit(',', 1)[-1], 16)) for address, op, args in body
+                 if op in ('b', 'cbz', 'cbnz') or op.startswith('b.')]
+    back_targets = [target for address, target in transfers if target < address]
     start = min(back_targets)
     return [op for address, op, _ in body if address < start], [op for address, op, _ in body if address >= start]
 
@@ -145,7 +146,8 @@ assert sum(op == 'b' for _, op, _ in normal) == 1
 # The out-of-range CBZ needs two jumps. The rotated loop keeps its direct conditional backedge.
 assert sum(op == 'b' for _, op, _ in retry) == 3
 for body in normal, retry:
-    (address, target), = [(address, int(args, 16)) for address, op, args in body if op == 'b.ne']
+    (address, target), = [(address, int(args.rsplit(',', 1)[-1], 16))
+                          for address, op, args in body if op == 'cbnz']
     assert target < address
 assert 'movk' not in around_backedge(retry)[1]
 PY
