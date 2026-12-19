@@ -192,7 +192,16 @@ for target in riscv64-linux-lp64 aarch64-linux-lp64 x86-64-linux-lp64 aarch64-ma
     "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/addresses.ir" -o "$tmp/addresses_again.ir"
     cmp "$tmp/addresses.ir" "$tmp/addresses_again.ir"
     "$ccx" --target="$target" --emit=ir -O1 tests/language/address_recurrence.ccx -o "$tmp/source_addresses.ir"
-    grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %v[0-9]+, 8$' "$tmp/source_addresses.ir"
+    case "$target" in
+        aarch64-*)
+            grep -Eq '^  %v[0-9]+ = mul.wrap.i64 %ccx\.ssa\.[0-9]+, 8$' "$tmp/source_addresses.ir"
+            grep -Eq '^  %v[0-9]+ = ptradd %a0, %v[0-9]+$' "$tmp/source_addresses.ir"
+            if grep -Fq '%ccx.stride.' "$tmp/source_addresses.ir"; then exit 1; fi
+            ;;
+        *)
+            grep -Eq '^  %ccx\.stride\.[0-9]+ = ptradd %v[0-9]+, 8$' "$tmp/source_addresses.ir"
+            ;;
+    esac
 
     sed "s/^target .*/target $target/" tests/ir/biased_address_recurrence.ir > "$tmp/input.ir"
     "$ccx" --emit=ir --ir-meta=none -O1 "$tmp/input.ir" -o "$tmp/biased_addresses.ir"

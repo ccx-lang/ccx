@@ -5,6 +5,7 @@ ccx=$1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 target=${2:-aarch64-macos-lp64}
+# leaf_sum carries its pointer explicitly to exercise the register budget.
 fixture=tests/ir/leaf_registers.ir
 
 cat > "$tmp/probe.s" <<'SOURCE'

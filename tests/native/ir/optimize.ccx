@@ -28,14 +28,18 @@ import runtime.host_darwin as darwin;
 static types::Module module;
 static types::Target target;
 
-static void load_target(void)
+static void load_target_file(const char *path)
 {
-    const char *path = "targets/riscv64-linux-lp64.target";
     types::Parser p;
     char *description = abi::host_read(path);
     abi::parser_init(&p, path, description);
     abi::target_parse(&target, &p);
     abi::host_resize(description, 0);
+}
+
+static void load_target(void)
+{
+    load_target_file("targets/riscv64-linux-lp64.target");
 }
 
 static void parse(const char *text)
@@ -3300,6 +3304,52 @@ void preserves_shared_products_bypassed_addresses_and_variable_recurrences(void)
     position(function("non_affine"), "p", "head");
     position(function("frame"), "p", "head");
     position(function("changing_base"), "p", "head");
+}
+
+#test
+#mutate[module optimizer, arithmetic, comparison, bitwise, return, unary, shift, remainder]
+void keeps_direct_indexing_only_for_selectable_accesses(void)
+{
+    static const char text[] =
+        "ir 1\ntarget aarch64-linux-lp64\n"
+        "extern @observe(%address: ptr) -> void;\n"
+        "func @direct(%base: ptr, %again: i32) -> i64 {\n"
+        "entry:\n  br head(0)\n"
+        "head(%i: i64):\n  %scale = mul.wrap.i64 %i, 8\n  %address = ptradd %base, %scale\n"
+        "  %value = load i64 %address, align 8\n  %next = add.wrap.i64 %i, 1\n"
+        "  cbr i32 %again, head(%next), done\ndone:\n  ret %value\n}\n"
+        "func @biased(%base: ptr, %bias: i64, %again: i32) -> i64 {\n"
+        "entry:\n  br head(0)\n"
+        "head(%i: i64):\n  %shifted = add.wrap.i64 %i, %bias\n"
+        "  %scale = mul.wrap.i64 %shifted, 8\n  %address = ptradd %base, %scale\n"
+        "  %value = load i64 %address, align 8\n  %next = add.wrap.i64 %i, 1\n"
+        "  cbr i32 %again, head(%next), done\ndone:\n  ret %value\n}\n"
+        "func @mismatched_width(%base: ptr, %again: i32) -> i32 {\n"
+        "entry:\n  br head(0)\n"
+        "head(%i: i64):\n  %scale = mul.wrap.i64 %i, 8\n  %address = ptradd %base, %scale\n"
+        "  %value = load i32 %address, align 4\n  %next = add.wrap.i64 %i, 1\n"
+        "  cbr i32 %again, head(%next), done\ndone:\n  ret %value\n}\n"
+        "func @shared_address(%base: ptr, %again: i32) -> i64 {\n"
+        "entry:\n  br head(0)\n"
+        "head(%i: i64):\n  %scale = mul.wrap.i64 %i, 8\n  %address = ptradd %base, %scale\n"
+        "  %value = load i64 %address, align 8\n  call void @observe(%address)\n"
+        "  %next = add.wrap.i64 %i, 1\n"
+        "  cbr i32 %again, head(%next), done\ndone:\n  ret %value\n}\n";
+    load_target_file("targets/aarch64-linux-lp64.target");
+    parse(text);
+    run_passes();
+    const types::Function *direct = function("direct");
+    assert(block(direct, "head")->argc == 1);
+    named(&defining(direct, "address")->args[1], "scale");
+    named(&defining(direct, "value")->args[0], "address");
+    assert(!defined(function("biased"), "scale"));
+    assert(!defined(function("mismatched_width"), "scale"));
+    assert(!defined(function("shared_address"), "scale"));
+
+    parse(text);
+    module.check_facts = 1;
+    run_passes();
+    assert(!defined(function("direct"), "scale"));
 }
 
 #test

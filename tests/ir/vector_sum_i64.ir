@@ -3,16 +3,17 @@ target aarch64-macos-lp64
 
 func @seeded_sum(%seed: i64, %count: i64, %input: ptr) -> i64 {
 entry:
-  br head(%input, %seed, 0)
-head(%data: ptr, %total: i64, %index: i64):
+  br head(%seed, 0)
+head(%total: i64, %index: i64):
   %more = cmp lt.u i64 %index, %count
   cbr i32 %more, body, done
 body:
+  %offset = mul.wrap.i64 %index, 8
+  %data = ptradd %input, %offset
   %value = load i64 %data, align 1
   %combined = add.wrap.i64 %value, %total
-  %next_data = ptradd %data, 8
   %next_index = add.wrap.i64 1, %index
-  br head(%next_data, %combined, %next_index)
+  br head(%combined, %next_index)
 done:
   ret %total
 }

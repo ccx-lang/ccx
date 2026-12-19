@@ -107,7 +107,7 @@ if grep -q 'ccx\.bound\.fast\.' "$tmp/shifted.ir"; then exit 1; fi
 test "$(grep -c '^ccx\.bound\.fast\.' "$tmp/first.ir")" -eq "$(grep -c '^ccx\.bound\.fast\.' "$tmp/second.ir")"
 
 "$ccx" --target="$target" -O1 --emit=ir benchmarks/loop_managed.ccx -o "$tmp/managed.ir"
-python3 - "$tmp/managed.ir" <<'PY'
+python3 - "$tmp/managed.ir" "$target" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -117,7 +117,20 @@ fast_blocks = re.findall(r"^(ccx\.bound\.fast\.\d+).*:\n((?:  .*\n)+)", text, re
 assert fast_blocks
 fast = "".join(body for _, body in fast_blocks)
 assert fast.count("  cbr ") == 1, fast
-increments = re.findall(r"^  (%[^ ]+) = ptradd %[^,]+, 8$", fast, re.M)
-assert len(increments) == 1 and re.search(r"  br ccx\.bound\.fast\.\d+\([^\n]*" +
-                                          re.escape(increments[0]) + r"[,)]", fast), fast
+if sys.argv[2].startswith("aarch64-"):
+    # The fast loop keeps the element index for scaled register addressing.
+    indexed_load = re.compile(
+        r"^  (?P<scale>%\S+) = mul\.wrap\.i64 (?P<index>%\S+), 8\n"
+        r"  (?P<address>%\S+) = ptradd %[^,]+, (?P=scale)\n"
+        r"  %\S+ = load i64 (?P=address), align 8$",
+        re.M,
+    )
+    loads = list(indexed_load.finditer(fast))
+    assert len(loads) == 1, fast
+    index = re.escape(loads[0]["index"])
+    increments = re.findall(rf"^  (%\S+) = add\.wrap\.i64 {index}, 1$", fast, re.M)
+else:
+    increments = re.findall(r"^  (%\S+) = ptradd %[^,]+, 8$", fast, re.M)
+assert len(increments) == 1, fast
+assert re.search(r"  br ccx\.bound\.fast\.\d+\([^\n]*" + re.escape(increments[0]) + r"\)", fast), fast
 PY
