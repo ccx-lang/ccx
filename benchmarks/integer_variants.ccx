@@ -1,0 +1,369 @@
+module benchmarks.integer_variants;
+
+// Variants of the managed matrix and loop kernels, kept with the integer workloads so that the
+// performance gate measures them with the thread CPU clock. The kernels come unchanged from the
+// external variant and preheader suites; cases whose bodies already live in integer_managed.ccx
+// (local_mm, rare_inner and the three preheader shapes) stay there.
+
+typedef unsigned U32;
+typedef unsigned long long U64;
+
+static volatile U64 vsink;
+
+// 0. The benchmark kernel itself, as a baseline.
+static U64 mm_ikj(U64 n)
+{
+    heap U32 a[n * n];
+    heap U32 b[n * n];
+    heap U32 c[n * n];
+    if (!a || !b || !c)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j) {
+            a[i * n + j] = (U32)((i * 31 + j * 17) & 1023);
+            b[i * n + j] = (U32)((i * 13 + j * 29 + 7) & 1023);
+        }
+    for (U64 i = 0; i < n; ++i)
+        for (U64 k = 0; k < n; ++k) {
+            U32 aik = a[i * n + k];
+            for (U64 j = 0; j < n; ++j)
+                c[i * n + j] += aik * b[k * n + j];
+        }
+    U64 h = 0;
+    foreach (value in c)
+        h = h * 31 + value;
+    return h;
+}
+
+// 1. Same loop order, 64-bit elements and different names.
+static U64 mm64_ikj(U64 n)
+{
+    heap U64 x[n * n];
+    heap U64 y[n * n];
+    heap U64 z[n * n];
+    if (!x || !y || !z)
+        return 0;
+    for (U64 r = 0; r < n; ++r)
+        for (U64 s = 0; s < n; ++s) {
+            x[r * n + s] = (r * 7 + s * 3) & 255;
+            y[r * n + s] = (r * 5 + s * 11 + 1) & 255;
+        }
+    for (U64 r = 0; r < n; ++r)
+        for (U64 t = 0; t < n; ++t) {
+            U64 f = x[r * n + t];
+            for (U64 s = 0; s < n; ++s)
+                z[r * n + s] += f * y[t * n + s];
+        }
+    U64 h = 0;
+    foreach (value in z)
+        h = h * 31 + value;
+    return h;
+}
+
+// 2. i-j-k order: a dot product with an accumulator in the inner loop.
+static U64 mm_ijk(U64 n)
+{
+    heap U32 a[n * n];
+    heap U32 b[n * n];
+    heap U32 c[n * n];
+    if (!a || !b || !c)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j) {
+            a[i * n + j] = (U32)((i * 31 + j * 17) & 1023);
+            b[i * n + j] = (U32)((i * 13 + j * 29 + 7) & 1023);
+        }
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j) {
+            U32 sum = 0;
+            for (U64 k = 0; k < n; ++k)
+                sum += a[i * n + k] * b[k * n + j];
+            c[i * n + j] = sum;
+        }
+    U64 h = 0;
+    foreach (value in c)
+        h = h * 31 + value;
+    return h;
+}
+
+// 3. Floyd-Warshall: one array, a compare and a conditional store.
+static U64 floyd(U64 n)
+{
+    heap U32 d[n * n];
+    if (!d)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j)
+            d[i * n + j] = i == j ? 0 : (U32)((i * 37 + j * 91) % 1000 + 1);
+    for (U64 k = 0; k < n; ++k)
+        for (U64 i = 0; i < n; ++i) {
+            U32 dik = d[i * n + k];
+            for (U64 j = 0; j < n; ++j) {
+                U32 via = dik + d[k * n + j];
+                if (via < d[i * n + j])
+                    d[i * n + j] = via;
+            }
+        }
+    U64 h = 0;
+    foreach (value in d)
+        h = h * 31 + value;
+    return h;
+}
+
+// 4. 2D convolution: four nested loops, a 5x5 kernel.
+static U64 conv2d(U64 n)
+{
+    U64 m = 5;
+    heap U32 img[n * n];
+    heap U32 ker[m * m];
+    heap U32 out[n * n];
+    if (!img || !ker || !out)
+        return 0;
+    for (U64 i = 0; i < n * n; ++i)
+        img[i] = (U32)((i * 2654435761ULL >> 7) & 255);
+    for (U64 i = 0; i < m * m; ++i)
+        ker[i] = (U32)(i * 3 + 1);
+    for (U64 y = 0; y + m <= n; ++y)
+        for (U64 x = 0; x + m <= n; ++x) {
+            U32 acc = 0;
+            for (U64 ky = 0; ky < m; ++ky)
+                for (U64 kx = 0; kx < m; ++kx)
+                    acc += img[(y + ky) * n + x + kx] * ker[ky * m + kx];
+            out[y * n + x] = acc;
+        }
+    U64 h = 0;
+    foreach (value in out)
+        h = h * 31 + value;
+    return h;
+}
+
+// 5. More pressure: three managed arrays and two scalars in the inner loop.
+static U64 mm_five(U64 n)
+{
+    heap U32 a[n * n];
+    heap U32 b[n * n];
+    heap U32 c[n * n];
+    heap U32 d[n * n];
+    heap U32 e[n * n];
+    if (!a || !b || !c || !d || !e)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        for (U64 j = 0; j < n; ++j) {
+            a[i * n + j] = (U32)((i * 31 + j * 17) & 1023);
+            b[i * n + j] = (U32)((i * 13 + j * 29 + 7) & 1023);
+            d[i * n + j] = (U32)((i * 3 + j * 5 + 1) & 1023);
+            e[i * n + j] = (U32)((i * 11 + j * 7 + 3) & 1023);
+        }
+    for (U64 i = 0; i < n; ++i)
+        for (U64 k = 0; k < n; ++k) {
+            U32 aik = a[i * n + k];
+            U32 eik = e[i * n + k];
+            for (U64 j = 0; j < n; ++j)
+                c[i * n + j] += aik * b[k * n + j] + eik * d[k * n + j];
+        }
+    U64 h = 0;
+    foreach (value in c)
+        h = h * 31 + value;
+    return h;
+}
+
+// 6. 3D seven-point stencil inside a repeat loop: four levels.
+static U64 stencil3d(U64 n)
+{
+    heap U32 g[n * n * n];
+    heap U32 o[n * n * n];
+    if (!g || !o)
+        return 0;
+    for (U64 i = 0; i < n * n * n; ++i)
+        g[i] = (U32)((i * 40503) & 1023);
+    U64 nn = n * n;
+    for (U64 rep = 0; rep < 8; ++rep)
+        for (U64 z = 1; z + 1 < n; ++z)
+            for (U64 y = 1; y + 1 < n; ++y)
+                for (U64 x = 1; x + 1 < n; ++x) {
+                    U64 p = z * nn + y * n + x;
+                    o[p] += g[p] * 2 + g[p - 1] + g[p + 1] + g[p - n] + g[p + n] + g[p - nn] + g[p + nn];
+                }
+    U64 h = 0;
+    foreach (value in o)
+        h = h * 31 + value;
+    return h;
+}
+
+// 8. A single loop with many live values; no nesting.
+static U64 multi_acc(U64 n)
+{
+    U64 len = 1 << 14;
+    U64 mask = len - 1;
+    heap U32 a[len];
+    heap U32 b[len];
+    heap U32 c[len];
+    heap U32 d[len];
+    if (!a || !b || !c || !d)
+        return 0;
+    for (U64 i = 0; i < len; ++i) {
+        a[i] = (U32)(i * 3 + 1);
+        b[i] = (U32)(i * 5 + 2);
+        c[i] = (U32)(i * 7 + 3);
+        d[i] = (U32)(i * 11 + 4);
+    }
+    U64 s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+    U64 i = 0;
+    while (i < n) {
+        U64 q = i & mask;
+        U64 av = a[q], bv = b[q], cv = c[q], dv = d[q];
+        s0 += av * bv;
+        s1 += av ^ cv;
+        s2 += bv + dv;
+        s3 += cv * dv;
+        s4 += av & dv;
+        s5 += bv | cv;
+        s6 += s0 ^ s3;
+        s7 += s1 + s5;
+        ++i;
+    }
+    return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7;
+}
+
+// 9. Adversarial: a busy outer loop around an inner loop of two iterations.
+static U64 short_inner(U64 n)
+{
+    heap U32 a[1024];
+    heap U32 b[1024];
+    heap U32 c[1024];
+    heap U32 d[1024];
+    if (!a || !b || !c || !d)
+        return 0;
+    for (U64 i = 0; i < 1024; ++i) {
+        a[i] = (U32)(i * 3 + 1);
+        b[i] = (U32)(i * 5 + 2);
+        c[i] = (U32)(i * 7 + 3);
+        d[i] = (U32)(i * 11 + 4);
+    }
+    U64 s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+    for (U64 i = 0; i < n; ++i) {
+        U64 q = i & 1023;
+        U64 av = a[q], bv = b[q];
+        s0 += av * bv;
+        s1 += av ^ s0;
+        s2 += bv + s1;
+        s3 += s2 * av;
+        s4 += s3 ^ bv;
+        s5 += s4 + s0;
+        s6 += s5 ^ s2;
+        s7 += s6 + s3;
+        for (U64 j = 0; j < 2; ++j)
+            s0 += c[(q + j) & 1023] * d[(q + j * 3) & 1023];
+    }
+    return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7;
+}
+
+// 10. Adversarial: mm_five with an inner loop of only M iterations.
+static U64 thin_five(U64 reps, U64 m)
+{
+    U64 n = 4096;
+    heap U32 a[n];
+    heap U32 e[n];
+    heap U32 b[n * m];
+    heap U32 d[n * m];
+    heap U32 c[n * m];
+    if (!a || !b || !c || !d || !e)
+        return 0;
+    for (U64 i = 0; i < n; ++i) {
+        a[i] = (U32)((i * 31) & 1023);
+        e[i] = (U32)((i * 11 + 3) & 1023);
+    }
+    for (U64 i = 0; i < n * m; ++i) {
+        b[i] = (U32)((i * 13 + 7) & 1023);
+        d[i] = (U32)((i * 3 + 1) & 1023);
+    }
+    for (U64 i = 0; i < reps; ++i)
+        for (U64 k = 0; k < n; ++k) {
+            U32 aik = a[k] + (U32)i;
+            U32 eik = e[k] ^ (U32)i;
+            for (U64 j = 0; j < m; ++j)
+                c[k * m + j] += aik * b[k * m + j] + eik * d[k * m + j];
+        }
+    U64 h = 0;
+    foreach (value in c)
+        h = h * 31 + value;
+    return h;
+}
+
+// Constant length, loop bound read from the handle.
+static U64 sum_foreach(U64 reps)
+{
+    heap U32 a[4096];
+    if (!a)
+        return 0;
+    for (U64 i = 0; i < 4096; ++i)
+        a[i] = (U32)(i * 31);
+    U64 s = 0;
+    for (U64 r = 0; r < reps; ++r)
+        foreach (v in a)
+            s += v + r;
+    return s;
+}
+
+// sum_const with one statement between the two loop headers.
+static U64 sum_const_pre(U64 reps)
+{
+    U64 n = 4096;
+    heap U32 a[n];
+    if (!a)
+        return 0;
+    for (U64 i = 0; i < n; ++i)
+        a[i] = (U32)(i * 31);
+    U64 s = 0;
+    vsink = 0;
+    for (U64 r = 0; r < reps; ++r) {
+        vsink = r;
+        for (U64 k = 0; k < n; ++k)
+            s += a[k] + r;
+    }
+    return s;
+}
+
+static bool same(const char *left, const char *right)
+{
+    while (*left && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+export int variant_integer(const char *name, U64 n, U64 *result)
+{
+    if (same(name, "mm_ikj"))
+        *result = mm_ikj(n);
+    else if (same(name, "mm64_ikj"))
+        *result = mm64_ikj(n);
+    else if (same(name, "mm_ijk"))
+        *result = mm_ijk(n);
+    else if (same(name, "floyd"))
+        *result = floyd(n);
+    else if (same(name, "conv2d"))
+        *result = conv2d(n);
+    else if (same(name, "mm_five"))
+        *result = mm_five(n);
+    else if (same(name, "stencil3d"))
+        *result = stencil3d(n);
+    else if (same(name, "multi_acc"))
+        *result = multi_acc(n);
+    else if (same(name, "short_inner"))
+        *result = short_inner(n);
+    else if (same(name, "thin1"))
+        *result = thin_five(n, 1);
+    else if (same(name, "thin2"))
+        *result = thin_five(n, 2);
+    else if (same(name, "thin4"))
+        *result = thin_five(n, 4);
+    else if (same(name, "preheader_foreach"))
+        *result = sum_foreach(n);
+    else if (same(name, "preheader_pre"))
+        *result = sum_const_pre(n);
+    else
+        return 0;
+    return 1;
+}
