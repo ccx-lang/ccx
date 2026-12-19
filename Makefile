@@ -82,6 +82,7 @@ check: ccx build/unit
 	./build/unit
 	$(PYTHON) tests/tools/benchmark_pair_test.py
 	$(PYTHON) tests/tools/performance_verdict_test.py
+	$(PYTHON) tests/tools/performance_build_test.py
 	sh tests/check.sh ./ccx
 	sh tests/installed_targets.sh ./ccx
 	sh tests/macho.sh ./ccx

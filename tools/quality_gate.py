@@ -1060,7 +1060,8 @@ def run(args, report):
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
                  "tests/tools/pre_commit_test.py", "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
                  "tests/tools/c_view_test.py", "tests/tools/benchmark_pair_test.py",
-                 "tests/tools/performance_verdict_test.py"):
+                 "tests/tools/performance_verdict_test.py",
+                 "tests/tools/performance_build_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
     command([sys.executable, "tests/tools/install_test.py"], report / "install.log", env)
