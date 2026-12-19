@@ -391,6 +391,28 @@ static void parse_compare_branch(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_compare_zero(types::Target *t, types::Parser *p)
+{
+    static const char *const names[] = {"branch.zero.eq", "branch.zero.ne"};
+    source::Location loc = p->loc;
+    if (!t->optimization.compare_flags || t->branch_flags)
+        abi::fail(loc, "zero comparisons require register-based compare branches", t->name);
+    unsigned first = parse_optimization_rules(t, p);
+    if (t->rules.count != first + 2)
+        abi::fail(loc, "zero comparisons require both branch rules", t->name);
+    for (unsigned i = 0; i < 2; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        const types::int64_t backward[types::MAX_OPERANDS] = {31, -1048576};
+        const types::int64_t forward[types::MAX_OPERANDS] = {31, 1048572};
+        if (!single_word_rule(t, rule, first, 3, backward) || !abi::target_fits(t, rule, forward))
+            abi::fail(loc, "invalid zero comparison branch rule", names[i]);
+        const types::Instruction *insn = &t->instructions.entries[rule->steps[0].instruction];
+        if (insn->implicit_uses || insn->implicit_clobbers)
+            abi::fail(loc, "zero comparison branch rule uses implicit registers", names[i]);
+        t->optimization.compare_zero[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
 static void parse_move_wide(types::Target *t, types::Parser *p)
 {
     static const char *const names[types::MOVE_WIDE_RULES] = {
@@ -716,6 +738,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
     const char *compare_start = p->token_start;
     if (abi::take(p, "opt.compare.branch"))
         parse_compare_branch(t, p);
+    if (abi::take(p, "opt.compare.zero"))
+        parse_compare_zero(t, p);
     const char *compare_end = p->token_start;
     if (abi::take(p, "opt.move.wide"))
         parse_move_wide(t, p);

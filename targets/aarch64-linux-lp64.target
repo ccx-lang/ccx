@@ -200,6 +200,13 @@ opt.compare.branch {
   rule branch.ge.u b.cond (2, $0);
 }
 
+opt.compare.zero {
+  insn cbz.compare 0xb4000000 (u 5 0, s 21 2) { 0 5 0 0; 5 19 1 2; }
+  insn cbnz.compare 0xb5000000 (u 5 0, s 21 2) { 0 5 0 0; 5 19 1 2; }
+  rule branch.zero.eq cbz.compare ($0, $1);
+  rule branch.zero.ne cbnz.compare ($0, $1);
+}
+
 # Fixed-width NOP for padding between complete functions.
 opt.loop.align {
   insn loop.nop 0xd503201f () { }

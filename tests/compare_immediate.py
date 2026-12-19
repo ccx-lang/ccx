@@ -107,8 +107,8 @@ def check_words(image, sidecar, target, source, expected, immediate):
 
 def check_target(compiler, directory, target):
     directory.mkdir()
-    description = Path("targets") / f"{target}.target"
-    text = description.read_text()
+    stock = Path("targets") / f"{target}.target"
+    text = re.sub(r"^opt\.compare\.zero \{\n.*?^\}\n", "", stock.read_text(), flags=re.M | re.S)
     source, sidecar = directory / "compare.ir", directory / "compare.map"
     expected = fixture(source, target)
     legacy, count = re.subn(r"^  (?:insn cmpi\.shifted|rule compare\.flags\.immediate).*\n", "", text, flags=re.M)
@@ -120,7 +120,7 @@ def check_target(compiler, directory, target):
         path = directory / f"{name}.target"
         path.write_text(content)
         if target.endswith("-linux-lp64"):
-            shutil.copyfile(Path(f"{description}.reloc"), Path(f"{path}.reloc"))
+            shutil.copyfile(Path(f"{stock}.reloc"), Path(f"{path}.reloc"))
         return path
 
     def build(rules, optimization, image, *options):
@@ -128,6 +128,7 @@ def check_target(compiler, directory, target):
         subprocess.run([*command, *options], check=True)
         return image.read_bytes()
 
+    description = profile("immediate", text)
     old = profile("legacy", legacy)
     obj = directory / "compare.o"
     assert build(description, "-O0", obj, "--emit=obj") == build(old, "-O0", obj, "--emit=obj"), target

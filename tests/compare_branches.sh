@@ -142,14 +142,14 @@ for line in open(sys.argv[1]):
         continue
     if symbol not in loops:
         continue
-    transfer = re.match(r"\s*([0-9a-f]+):?\s+(b(?:\.[a-z]+)?)\s+0x([0-9a-f]+)\b", line)
+    transfer = re.match(r"\s*([0-9a-f]+):?\s+(b(?:\.[a-z]+)?|cbn?z)\s+(?:[xw]\d+,\s*)?0x([0-9a-f]+)\b", line)
     if transfer:
         address, mnemonic, destination = transfer.groups()
         loops[symbol].append((int(address, 16), mnemonic, int(destination, 16)))
 
 for name in ("loop_true", "loop_false"):
     branches = loops[name]
-    conditions = [branch for branch in branches if branch[1] == "b.ne"]
+    conditions = [branch for branch in branches if branch[1] in ("b.ne", "cbnz") and branch[2] < branch[0]]
     assert len(conditions) == 1, (name, branches)
     condition, _, body = conditions[0]
     assert body < condition, (name, branches)
@@ -160,7 +160,8 @@ for name in ("loop_true", "loop_false"):
 
 for name in ("loop_side_entry", "loop_with_call"):
     branches = loops[name]
-    conditions = [branch for branch in branches if branch[1] == "b.eq"]
+    conditions = [branch for branch in branches if branch[1] in ("b.eq", "cbz") and
+                  any(head <= branch[0] < address for address, mnemonic, head in branches if mnemonic == "b")]
     assert len(conditions) == 1, (name, branches)
     condition, _, exit_block = conditions[0]
     assert condition < exit_block, (name, branches)
@@ -168,7 +169,7 @@ for name in ("loop_side_entry", "loop_with_call"):
                for address, mnemonic, head in branches if mnemonic == "b"), (name, branches)
 PYTHON
 
-sed '/^opt\.compare\.branch /,/^}$/d' "targets/$target.target" > "$tmp/legacy.target"
+sed -E '/^opt\.compare\.(branch|zero) /,/^}$/d' "targets/$target.target" > "$tmp/legacy.target"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O0 "$fixture" -o "$tmp/legacy-O0.o"
 cmp "$tmp/O0.o" "$tmp/legacy-O0.o"
 "$ccx" --target-file="$tmp/legacy.target" --emit=obj -O1 "$fixture" -o "$tmp/legacy-O1.o"
@@ -206,8 +207,11 @@ run_program "$tmp/legacy" argument
 run_program "$tmp/legacy-link" argument
 
 if [ "$target" = aarch64-linux-lp64 ]; then
-    # Stack arguments and large literals put the far edge outside B.cond's range.
-    python3 - <<'PYTHON' > "$tmp/far.ir"
+    # Stack arguments and large literals put the far edge out of either short branch's range.
+    for comparison in lt.s eq; do
+        python3 - "$comparison" <<'PYTHON' > "$tmp/far.ir"
+import sys
+
 parameters = ", ".join(f"%a{i}: i64" for i in range(32))
 arguments = ", ".join(["81985529216486895"] * 31 + ["1"])
 print(f"""ir 1
@@ -216,7 +220,7 @@ global @far_calls bss 8, 8;
 
 func @far_branch(%value: i64) -> i32 {{
 entry:
-  %test = cmp lt.s i64 %value, 0
+  %test = cmp {sys.argv[1]} i64 %value, 0
   cbr i32 %test, near, far
 near:""")
 for _ in range(2200):
@@ -235,7 +239,7 @@ entry:
   ret
 }}""")
 PYTHON
-    cat > "$tmp/far.c" <<'SOURCE'
+        cat > "$tmp/far.c" <<'SOURCE'
 #include <stdint.h>
 extern int far_branch(int64_t value);
 extern uint64_t far_calls;
@@ -243,28 +247,32 @@ int main(void)
 {
     if (far_branch(1) != -7 || far_calls != 0)
         return 1;
-    if (far_branch(-1) != 42 || far_calls != 2200)
+    if (far_branch(NEAR_VALUE) != 42 || far_calls != 2200)
         return 2;
     return 0;
 }
 SOURCE
-    "$ccx" --emit=obj -O1 "$tmp/far.ir" -o "$tmp/far.o"
-    "$objdump" -d --no-show-raw-insn --stop-address=128 "$tmp/far.o" > "$tmp/far.s"
-    python3 - "$tmp/far.s" <<'PYTHON'
+        "$ccx" --emit=obj -O1 "$tmp/far.ir" -o "$tmp/far.o"
+        "$objdump" -d --no-show-raw-insn --stop-address=128 "$tmp/far.o" > "$tmp/far.s"
+        python3 - "$tmp/far.s" "$comparison" <<'PYTHON'
 import re
 import sys
 from pathlib import Path
 
 assembly = Path(sys.argv[1]).read_text()
-pair = re.search(r"^\s*([0-9a-f]+):\s+b\.lt\s+0x([0-9a-f]+)[^\n]*\n"
+condition = r"b\.lt\s+" if sys.argv[2] == "lt.s" else r"cbz\s+x\d+,\s*"
+pair = re.search(r"^\s*([0-9a-f]+):\s+" + condition + r"0x([0-9a-f]+)[^\n]*\n"
                  r"\s*([0-9a-f]+):\s+b\s+0x([0-9a-f]+)", assembly, re.M)
 assert pair, assembly
 conditional, near, jump, far = (int(value, 16) for value in pair.groups())
 assert jump == conditional + 4 and near == jump + 4, assembly
 assert far - conditional > 1048572, assembly
 PYTHON
-    "$clang" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-pic -fno-stack-protector \
-        -c "$tmp/far.c" -o "$tmp/far-driver.o"
-    "$ccx" --target="$target" --emit=exe "$tmp/far-driver.o" "$tmp/far.o" -o "$tmp/far"
-    run_program "$tmp/far"
+        near_value=-1
+        if [ "$comparison" = eq ]; then near_value=0; fi
+        "$clang" --target=aarch64-linux-gnu -O2 -ffreestanding -fno-pic -fno-stack-protector \
+            -DNEAR_VALUE="$near_value" -c "$tmp/far.c" -o "$tmp/far-driver.o"
+        "$ccx" --target="$target" --emit=exe "$tmp/far-driver.o" "$tmp/far.o" -o "$tmp/far"
+        run_program "$tmp/far"
+    done
 fi

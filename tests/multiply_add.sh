@@ -98,7 +98,7 @@ function_body "$tmp/spill.s" multiply_add_spilled | grep -Eq 'madd[[:space:]]+x9
 # Targets can supply sign extension inside ordinary word arithmetic rules.
 mkdir "$tmp/word"
 cp targets/libsystem.imports "$tmp/word/"
-sed '/^abi\.normalize\.i32;/d; /^opt\.compare\.branch /,/^}$/d' "targets/$target.target" > "$tmp/word/$target.target"
+sed -E '/^abi\.normalize\.i32;/d; /^opt\.compare\.(branch|zero) /,/^}$/d' "targets/$target.target" > "$tmp/word/$target.target"
 sed 's/^rule add\.wrap\.i32\.reg .*/rule add.wrap.i32.reg { add.w ($0, $1, $2); sbfm ($0, $0, 0, 31); }/' \
     targets/aarch64-linux-lp64.target > "$tmp/word/aarch64-linux-lp64.target"
 "$ccx" --target-file="$tmp/word/$target.target" --emit=obj -O1 "$fixture" -o "$tmp/word.o"

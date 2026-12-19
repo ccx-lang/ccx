@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from meta_map import elf_symbol, read_map, text_section
+from rare_inner_spills import is_register_zero_branch
 
 
 MAC = "aarch64-macos-lp64"
@@ -413,7 +414,7 @@ func @walk""").replace("%b: i64) -> i64", "%b: i64, %callback: ptr, %data: ptr) 
                 jump = int.from_bytes(code[first - base - 4:first - base], "little")
                 assert jump & 0xfc000000 == 0x14000000 and first - 4 + 4 * (jump & 0x03ffffff) == head
                 backedge = int.from_bytes(code[end - base - 4:end - base], "little")
-                assert backedge & 0xff000010 == 0x54000000
+                assert backedge & 0xff000010 == 0x54000000 or is_register_zero_branch(backedge)
                 displacement = ((backedge >> 5) & 0x7ffff) - 0x80000
                 assert end - 4 + 4 * displacement == first, name
             else:

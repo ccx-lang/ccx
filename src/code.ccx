@@ -240,7 +240,7 @@ static int single_compare_use(const LiveInterval *intervals,
 
 static const types::Value *comparison_to_zero(const types::Operation *op)
 {
-    if (op->type != types::I32 || (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne")))
+    if (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne"))
         return nullptr;
     if (constant_value(&op->args[1], 0))
         return &op->args[0];
@@ -258,7 +258,8 @@ static unsigned compare_condition(const types::Operation *op, int invert)
     return invert ? types::BRANCH_GE_U : types::BRANCH_LT_U;
 }
 
-static void plan_compare_branches(const types::Function *f, LiveInterval *intervals, CompareBranch *branches)
+static void plan_compare_branches(const types::Function *f, const types::Target *target,
+                                  LiveInterval *intervals, CompareBranch *branches)
 {
     for (unsigned b = 0; b < f->blocks; ++b) {
         const types::Block *block = &f->block[b];
@@ -273,14 +274,20 @@ static void plan_compare_branches(const types::Function *f, LiveInterval *interv
         int invert = 1;
         while (first > block->first) {
             const types::Operation *op = &f->op[first];
-            const types::Value *tested = comparison_to_zero(op);
+            const types::Value *tested = op->type == types::I32 ? comparison_to_zero(op) : nullptr;
             if (!tested || !single_compare_use(intervals, &f->op[first - 1], tested))
                 break;
             invert ^= op->name[0] == 'e';
             --first;
         }
+        unsigned condition = compare_condition(&f->op[first], invert);
+        if (target->optimization.compare_zero[0] && condition <= types::BRANCH_NE) {
+            const types::Value *tested = comparison_to_zero(&f->op[first]);
+            if (tested && tested->name[0])
+                condition += types::BRANCH_CONDITIONS;
+        }
         branches[b].first = first;
-        branches[b].false_condition = 1 + compare_condition(&f->op[first], invert);
+        branches[b].false_condition = 1 + condition;
         for (unsigned i = first; i < end; ++i)
             intervals[f->op[i].result].elided = 1;
     }
@@ -1490,7 +1497,7 @@ static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, Bi
     abi::memset(locations, 0, f->definitions * sizeof *locations);
     int call_results = measure_intervals(f, t, intervals, blocks);
     if (branches)
-        plan_compare_branches(f, intervals, branches);
+        plan_compare_branches(f, t, intervals, branches);
     if (fusions)
         plan_binary_fusions(f, t, intervals, fusions);
     if (addresses)
@@ -3190,9 +3197,9 @@ static void emit_check(Emitter *emitter, const types::IRCheck *check)
     }
 }
 
-static unsigned emit_flag_branch(Emitter *emitter, source::Location loc)
+static unsigned emit_compare_branch(Emitter *emitter, source::Location loc)
 {
-    /* The target parser requires every flag branch to occupy one 4-byte word. */
+    /* The target parser requires every fused branch to occupy one 4-byte word. */
     unsigned width = 4;
     if (emitter->code->size > types::MAX_NATIVE_CODE - width && !spill_trial_space(emitter, width))
         abi::fail(loc, "machine code exceeds size limit", nullptr);
@@ -3301,7 +3308,8 @@ static const types::Rule *machine_branch_rule(Emitter *emitter, const MachineBra
     unsigned index;
     if (branch->predicate) {
         unsigned condition = (branch->predicate - 1) ^ branch->invert ^ branch->expanded;
-        index = target->optimization.compare_branch[condition] - 1;
+        index = (condition < types::BRANCH_CONDITIONS ? target->optimization.compare_branch[condition]
+                 : target->optimization.compare_zero[condition - types::BRANCH_CONDITIONS]) - 1;
     } else {
         index = machine_instruction(emitter->machine, branch->instruction - 1)->rule;
     }
@@ -3900,8 +3908,8 @@ static void fold_terminal_branch(Emitter *emitter, unsigned branch_id, unsigned 
     emitter->code->size -= jump_size;
 }
 
-static void swap_flag_terminal_blocks(Emitter *emitter, const MachineBranch *branch, unsigned adjacent,
-                                      unsigned distant, unsigned first_fix)
+static void swap_compare_terminal_blocks(Emitter *emitter, const MachineBranch *branch, unsigned adjacent,
+                                         unsigned distant, unsigned first_fix)
 {
     if (branch->expanded)
         return;
@@ -4091,11 +4099,14 @@ static void select_split_locations(Emitter *emitter)
 }
 
 impl Emitter {
-    void compare_flags(const types::Operation *op)
+    unsigned prepare_compare_branch(const types::Operation *op, unsigned condition)
     {
         const types::Target *t = self->target;
-        const types::Rule *rule = &t->rules.entries[t->optimization.compare_flags - 1];
         unsigned a = t->scratch[0], b = t->scratch[1];
+        if (condition > types::BRANCH_CONDITIONS)
+            return self->value_register(comparison_to_zero(op), a, OPERAND_ASSIGNED);
+
+        const types::Rule *rule = &t->rules.entries[t->optimization.compare_flags - 1];
         unsigned reverse = op->name[0] == 'g';
         unsigned left = self->value_register(&op->args[reverse], a, OPERAND_ASSIGNED);
         const types::Value *right_value = &op->args[1 - reverse];
@@ -4108,7 +4119,7 @@ impl Emitter {
                 const types::Rule *candidate = &t->rules.entries[t->optimization.compare_immediate[i] - 1];
                 if (abi::target_fits(t, candidate, operands)) {
                     self->emit_rule(candidate, op->loc, operands[0], operands[1], 0, 0);
-                    return;
+                    return 0;
                 }
             }
         }
@@ -4120,6 +4131,7 @@ impl Emitter {
             right = b;
         }
         self->emit_rule(rule, op->loc, left, right, 0, 0);
+        return 0;
     }
 
     unsigned location_id(unsigned id) const
@@ -4193,15 +4205,15 @@ impl Emitter {
             self->forward(loc, id, types::FIX_BLOCK);
     }
 
-    int conditional_edges(const types::Operation *op, const CompareBranch *branch,
+    int conditional_edges(const types::Operation *op, const CompareBranch *branch, unsigned reg,
                           unsigned fallthrough, MachineBranch *pending, unsigned *terminal_branch)
     {
         const types::Target *t = self->target;
         const types::Function *f = self->function;
         const types::Rule *skip_rule = nullptr;
-        unsigned adjacent = 2, first = 0, reg = 0;
-        int register_input = 0;
+        unsigned adjacent = 2, first = 0;
         unsigned condition = branch ? branch->false_condition : 0;
+        int register_input = condition > types::BRANCH_CONDITIONS;
         if (fallthrough < f->blocks) {
             if (op->payload.edges[1].block == fallthrough + 1)
                 adjacent = 1;
@@ -4223,7 +4235,7 @@ impl Emitter {
             unsigned target = direct->block - 1;
             unsigned start = (unsigned)self->code->size;
             if (condition)
-                emit_flag_branch(self, op->loc);
+                emit_compare_branch(self, op->loc);
             else
                 self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
             unsigned instruction = self->machine->count, insertion = (unsigned)self->code->size, gap = 0;
@@ -4242,10 +4254,11 @@ impl Emitter {
             /* Skip the first edge's copies and forced jump before entering the second edge. */
             first = adjacent == 0;
             unsigned start = (unsigned)self->code->size;
-            unsigned instruction = emit_flag_branch(self, op->loc);
+            unsigned instruction = emit_compare_branch(self, op->loc);
             self->edge(&op->payload.edges[first], op->loc, f->blocks);
             unsigned end = (unsigned)self->code->size;
-            *pending = (MachineBranch){&op->loc, instruction, end, condition, 0, start, 0, end, 0, 0, first != 0, 0};
+            *pending = (MachineBranch){&op->loc, instruction, end, condition, reg, start, 0, end, 0,
+                                       register_input, first != 0, 0};
         } else {
             types::size_t skip = self->code->size;
             self->emit_rule(skip_rule, op->loc, reg, 0, 0, 0);
@@ -4652,8 +4665,9 @@ impl Emitter {
                     continue;
                 }
                 machine_source(self->machine, m->attributes, op->anchor);
+                unsigned compared_register = 0;
                 if (branch && branch->false_condition && i == branch->first) {
-                    self->compare_flags(op);
+                    compared_register = self->prepare_compare_branch(op, branch->false_condition);
                     i = f->block[b].end - 1;
                     op = &f->op[i];
                     machine_source(self->machine, m->attributes, op->anchor);
@@ -4704,7 +4718,8 @@ impl Emitter {
                         cold.condition = jump_count;
                     if (b == preheader + 1)
                         loop_branch = &pending[jump_count];
-                    jump_count += (unsigned)self->conditional_edges(op, branch, fallthrough, &pending[jump_count],
+                    jump_count += (unsigned)self->conditional_edges(op, branch, compared_register, fallthrough,
+                                                                    &pending[jump_count],
                                                                     terminal == TERMINAL_FOLD_TRUE ? &terminal_branch : nullptr);
                     break;
                 case types::ALLOC:
@@ -4741,7 +4756,7 @@ impl Emitter {
         if (terminal_branch)
             fold_terminal_branch(self, terminal_branch, layout_spans[1], layout_spans[2], first_fix);
         if (terminal == TERMINAL_SWAP)
-            swap_flag_terminal_blocks(self, &pending[terminal_pending], layout_spans[1], layout_spans[2], first_fix);
+            swap_compare_terminal_blocks(self, &pending[terminal_pending], layout_spans[1], layout_spans[2], first_fix);
         unsigned rotated_body = loop_branch ? rotate_machine_loop(self, loop_branch, entry_gap, layout_spans, first_fix) : 0;
         map_machine_loops(self, m->attributes, loops, loop_blocks, rotated_body ? preheader + 1 : 0, rotated_body);
         f->size = self->code->size - f->offset;

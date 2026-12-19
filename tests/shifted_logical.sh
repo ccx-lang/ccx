@@ -125,7 +125,7 @@ function_body "$tmp/spill.s" xor_lsr_long_spill | grep -Eq 'eor[[:space:]]+x9, x
 mkdir "$tmp/word" "$tmp/short"
 cp targets/libsystem.imports "$tmp/word/"
 cp "targets/$target.target" targets/libsystem.imports "$tmp/short/"
-sed '/^abi\.normalize\.i32;/d; /^opt\.compare\.branch /,/^}$/d' "targets/$target.target" > "$tmp/word/$target.target"
+sed -E '/^abi\.normalize\.i32;/d; /^opt\.compare\.(branch|zero) /,/^}$/d' "targets/$target.target" > "$tmp/word/$target.target"
 sed 's/^rule xor\.i32\.reg .*/rule xor.i32.reg { eor.w ($0, $1, $2); sbfm ($0, $0, 0, 31); }/' \
     targets/aarch64-linux-lp64.target > "$tmp/word/aarch64-linux-lp64.target"
 sed '/^insn cbz /s/(u 5 0, s 21 2) { 0 5 0 0; 5 19 1 2; }/(u 5 0, s 7 2) { 0 5 0 0; 5 5 1 2; }/' \

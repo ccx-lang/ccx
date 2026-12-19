@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from meta_map import mach_commands, read_map, text_section
-from rare_inner_spills import branch_target
+from rare_inner_spills import branch_target, is_conditional_branch
 
 
 TARGET = "aarch64-macos-lp64"
@@ -96,7 +96,7 @@ entry tests.hot_entry
     original_loops = loop_spans(text, 0, [(first, end, name, line) for first, end, _, name, _, line, _ in rows], source)
     for head, end, loop in original_loops.values():
         assert end - head == 80
-        assert any(word & 0xFF000010 == 0x54000000 and branch_target(word, head + offset, 19) < head
+        assert any(is_conditional_branch(word) and branch_target(word, head + offset, 19) < head
                    for offset, (word,) in zip(range(0, 80, 4), struct.iter_unpack("<I", loop)))
 
     def build(opt, cache=False, mapped=True):
@@ -161,7 +161,7 @@ def check_loop_dispatch(compiler, root):
         vm = [(first, end, line) for first, end, name, line in rows if name == b"ccx.module.benchmarks.integer.vm"]
         head = min(first for first, _, line in vm if line == dispatch_line)
         end = next(address + 4 for address in range(head, max(end for _, end, _ in vm), 4)
-                   if struct.unpack_from("<I", text, address - base)[0] & 0xFF000010 == 0x54000000)
+                   if is_conditional_branch(struct.unpack_from("<I", text, address - base)[0]))
         span = text[head - base:end - base]
         assert 32 <= len(span) <= 64 and head // 64 == (end - 1) // 64, (stores, head % 64, len(span))
         if expected is None:
