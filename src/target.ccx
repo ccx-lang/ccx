@@ -657,6 +657,29 @@ static void parse_logical_immediates(types::Target *t, types::Parser *p)
     }
 }
 
+static void parse_arithmetic_immediates(types::Target *t, types::Parser *p)
+{
+    static const char *const names[2] = {"addsub.i32.imm", "addsub.i64.imm"};
+    source::Location loc = p->loc;
+    if ((!aarch64_darwin_optimizations(t) && !aarch64_elf_aapcs64(t)) || t->text_align != 4)
+        abi::fail(loc, "arithmetic immediates require AArch64 Darwin or AAPCS64 with four-byte instructions", t->name);
+    unsigned first_instruction = t->instructions.count;
+    unsigned first_rule = parse_optimization_rules(t, p);
+    if (t->rules.count != first_rule + 2)
+        abi::fail(loc, "arithmetic immediates require exactly their own rules", t->name);
+    const types::int64_t operands[types::MAX_OPERANDS] = {t->scratch[0], t->scratch[0], 16383};
+    for (unsigned i = 0; i < 2; ++i) {
+        const types::Rule *rule = abi::target_rule(t, names[i]);
+        if (!single_word_rule(t, rule, first_rule, 7, operands) || rule->steps[0].instruction < first_instruction)
+            abi::fail(loc, "invalid arithmetic immediate rule", names[i]);
+        types::Instruction *insn = &t->instructions.entries[rule->steps[0].instruction];
+        if (insn->implicit_uses || insn->implicit_clobbers)
+            abi::fail(loc, "arithmetic immediate rule uses implicit registers", names[i]);
+        insn->direct = 1;
+        t->optimization.arithmetic_immediate[i] = (types::uint16_t)(rule - t->rules.entries + 1);
+    }
+}
+
 static void parse_target_optimizations(types::Target *t, types::Parser *p)
 {
     source::Location loc = p->loc;
@@ -706,6 +729,8 @@ static void parse_target_optimizations(types::Target *t, types::Parser *p)
         parse_integer_extensions(t, p);
     if (abi::take(p, "opt.logical.immediate"))
         parse_logical_immediates(t, p);
+    if (abi::take(p, "opt.arithmetic.immediate"))
+        parse_arithmetic_immediates(t, p);
     if (p->token_start != optimization) {
         types::Digest digest;
         abi::digest_init(&digest);

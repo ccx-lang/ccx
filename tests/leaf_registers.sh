@@ -71,7 +71,7 @@ int main(void)
     assert(leaf_stack(start, 1, 2, 3, 4, 5, 6, 7, offset) == start + offset);
     int slot[2] = {0x7fffef02, 211};
     unsigned first = (unsigned)slot[0] + 97;
-    int remainder = (int)(first + 4095 + 4096) % 97;
+    int remainder = (int)(first + 4095 + 4097) % 97;
     assert((unsigned)leaf_operands(slot, 97) == first + (unsigned)remainder + 1);
     assert(slot[0] == remainder && slot[1] == 211);
     const unsigned char narrow[3] = {0x80, 0x00, 0x81};
@@ -231,7 +231,7 @@ otool -tvV "$tmp/limited.o" | sed -n '/^_leaf_sum:/,/^_leaf_swap:/p' > "$tmp/lim
 grep -Eq 'add[[:space:]]+x9, x9, x10' "$tmp/limited.s"
 otool -tvV "$tmp/limited.o" | sed -n '/^_leaf_operands:/,/^_leaf_narrow:/p' > "$tmp/limited-operands.s"
 grep -Eq 'add[[:space:]]+w9, w9, #0xfff' "$tmp/limited-operands.s"
-grep -Eq 'mov[[:space:]]+x10, #0x1000' "$tmp/limited-operands.s"
+grep -Eq 'mov[[:space:]]+x10, #0x1001' "$tmp/limited-operands.s"
 grep -Eq 'add[[:space:]]+w9, w9, w10' "$tmp/limited-operands.s"
 
 sed 's/^abi\.direct\.instructions .*/abi.direct.instructions nonexistent;/' \

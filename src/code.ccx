@@ -2350,6 +2350,37 @@ static int logical_mask_encoding(types::uint64_t value, unsigned width)
     return ((width == 64) << 12) | ((rotation & (width - 1)) << 6) | length;
 }
 
+static const types::Rule *arithmetic_immediate(Emitter *self, const types::Operation *op, types::int64_t *encoded)
+{
+    int word = op->type == types::I32;
+    int subtract = !abi::strcmp(op->name, word ? "sub.wrap.i32" : "sub.wrap.i64");
+    if (!subtract && abi::strcmp(op->name, word ? "add.wrap.i32" : "add.wrap.i64"))
+        return nullptr;
+    types::uint64_t mask = word ? 0xffffffffULL : ~0ULL;
+    types::uint64_t value = (types::uint64_t)*encoded & mask;
+    /* Taking the magnitude in unsigned arithmetic also handles the signed minimum. */
+    if (value > (mask >> 1)) {
+        value = (0ULL - value) & mask;
+        subtract = !subtract;
+    }
+    unsigned shift = value > 4095;
+    if (shift && ((value & 4095) || (value >> 12) > 4095))
+        return nullptr;
+    /* Pass the operation and shift bits together with imm12 to the target rule. */
+    unsigned fields = (subtract << 13) | (shift << 12) | (unsigned)(value >> (12 * shift));
+    const types::Target *target = self->target;
+    unsigned scratch = target->scratch[0], id = target->optimization.arithmetic_immediate[!word];
+    const types::Rule *rule = &target->rules.entries[id - 1];
+    unsigned result = self->assigned_register(op->result, scratch);
+    unsigned left = self->assigned_register((unsigned)op->args[0].data.definition - 1, scratch);
+    /* Keep the register form when a constrained rule would add register copies. */
+    if ((self->locations && !machine_direct_operands(self, rule, 3)) ||
+        !self->fits_operands(rule, result, left, fields))
+        return nullptr;
+    *encoded = fields;
+    return rule;
+}
+
 static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate,
                                      types::int64_t *encoded)
 {
@@ -2379,6 +2410,15 @@ static const types::Rule *binary_rule(Emitter *self, const types::Operation *op,
     abi::strcpy(name + length, ".imm");
     const types::Rule *rule = abi::target_rule(target, name);
     *immediate = literal && rule && self->fits_operands(rule, scratch, scratch, *encoded);
+    /* Both register fields of AArch64 arithmetic immediates use SP for register 31. */
+    if (!*immediate && self->optimization == types::OPT_BASIC && literal && op->args[0].name[0] && scratch < 31 &&
+        target->optimization.arithmetic_immediate[0]) {
+        const types::Rule *arithmetic = arithmetic_immediate(self, op, encoded);
+        if (arithmetic) {
+            *immediate = 1;
+            return arithmetic;
+        }
+    }
     if (!*immediate) {
         abi::strcpy(name + length, ".reg");
         rule = required(target, name, op->loc);

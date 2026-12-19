@@ -597,6 +597,30 @@ void rejects_logical_immediates_on_x86(void)
     rejects(x86, "opt.register.move", "opt.logical.immediate", 0, 0);
 }
 
+static void check_arithmetic_immediate_encodings(const char *profile)
+{
+    const char *names[] = {"addsub.i32.imm", "addsub.i64.imm"};
+    const unsigned words[] = {0x517ffe2c, 0xd17ffe2c};
+    assert(checks::parse_edited(&target, profile, 0, 0, 0, 0, 0));
+    for (unsigned i = 0; i < 2; ++i) {
+        const types::Rule *rule = abi::target_rule(&target, names[i]);
+        assert(rule && rule == &target.rules.entries[target.optimization.arithmetic_immediate[i] - 1]);
+        assert(target.instructions.entries[rule->steps[0].instruction].direct);
+        types::int64_t operands[types::MAX_OPERANDS] = {12, 17, 16383};
+        assert(abi::target_word(&target, rule, operands, here) == words[i]);
+        operands[2] = 16384;
+        assert(!abi::target_fits(&target, rule, operands));
+    }
+}
+
+#test
+#mutate[module target_module, arithmetic]
+void encodes_scalar_arithmetic_immediates(void)
+{
+    check_arithmetic_immediate_encodings(arm_linux);
+    check_arithmetic_immediate_encodings(arm_macos);
+}
+
 static void check_integer_extension_encodings(const char *profile)
 {
     const char *names[] = {"extend.i8s", "extend.i8u", "extend.i16s", "extend.i16u", "extend.i32u"};
