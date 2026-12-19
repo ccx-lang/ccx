@@ -180,7 +180,7 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](RELEASE.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
-推送钩子 `tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交：改动代码的提交须带有相符的性能记录，结论符合分支类型，分支头提交的记录包含历史对比。钩子拒绝推送 `size-opt-` 分支、合并提交，以及同时改动代码和负载或门禁工具（`benchmarks/`、`tools/performance_*`）的分支。CI 的 Change record 任务对 PR 运行同样的检查，`--no-verify` 只能跳过本地钩子。
+推送钩子 `tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交：改动代码的提交须带有相符的性能记录，结论符合分支类型，分支头提交的记录包含历史对比。钩子拒绝推送 `size-opt-` 分支、合并提交，以及同时改动代码和负载或门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的分支。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，`--no-verify` 只能跳过本地钩子。
 
 PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范围。Squash 合并时采用 PR 标题并保留 GitHub 追加的 `(#N)`。PR 正文使用英文，说明改动内容、原因和实际验证结果。`changes/` 下的变更片段仍按[发布规则](RELEASE.md#变更记录)用中文书写。
 

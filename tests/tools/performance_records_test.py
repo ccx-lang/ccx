@@ -2,6 +2,8 @@
 """Check committed performance records: the measured tree, record validation and the latest
 confirmed gain of each case on main."""
 
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -119,6 +121,19 @@ class HistoryTest(Repository):
         self.record_commit(["fib"], "slower", "3")
         best = history_best("main", ["vm", "sort", "fib"], repo=self.repo)
         self.assertEqual(best, {"vm": first, "sort": second, "fib": FROZEN_REVISION})
+
+    def test_history_skips_unreadable_records(self):
+        # One bad record that reached main must not stop every later gate run.
+        self.commit({"src/a.ccx": "a"})
+        gain = self.record_commit(["vm"], "faster", "1")
+        self.commit({"performance/records/2.json": "not json"})
+        self.commit({"performance/records/3.json": "[]"})
+        self.commit({"performance/records/4.json": json.dumps(sample_record(cases=["vm"]))})
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            best = history_best("main", ["vm"], repo=self.repo)
+        self.assertEqual(best, {"vm": gain})
+        self.assertEqual(errors.getvalue().count("skipping"), 3)
 
     def test_history_credits_the_main_commit_that_merged_the_record(self):
         self.commit({"src/a.ccx": "a"})

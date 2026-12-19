@@ -22,13 +22,17 @@ from performance_verdict import EXIT_CODES, PASSING, allowed_verdicts
 RECORD_DIR = "performance/records"
 SCHEMA = 1
 CODE_PATHS = ("src/", "targets/", "runtime/")
-GATE_PATHS = ("benchmarks/", "tools/performance_")
+# The workloads and the tools that measure, judge and enforce them. The test modules that the
+# benchmark manifests name are workloads too (workload_modules).
+GATE_PATHS = ("benchmarks/", "tools/performance_", "tools/benchmark_pair.py", "tools/benchmark_loops.py",
+              "tools/benchmark_bootstrap.py", "tools/hooks/")
 REQUIRED = ("schema", "verdict", "exit_code", "branch", "time", "base", "candidate", "frozen", "host", "tool",
             "settings", "cases", "control", "history", "compile", "size", "digests", "layouts", "attempts")
 OBJECT_ID = re.compile(r"[0-9a-f]{40}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SEPARATE = "workload or gate changes need a separate branch from code changes"
+UNRELATED = "shares no history with origin/main; run git fetch --unshallow origin, or git fetch origin main"
 
 
 def git(*args, repo=None, env=None, input=None):
@@ -111,8 +115,30 @@ def write_record(record, root):
     return path
 
 
+def workload_modules(treeish, repo=None):
+    """The test modules that the benchmark manifests of TREEISH name."""
+    names = git("ls-tree", "-r", "--name-only", treeish, "--", "benchmarks/", repo=repo).splitlines()
+    modules = set()
+    for name in names:
+        if name.endswith(".build"):
+            for line in git("show", f"{treeish}:{name}", repo=repo).splitlines():
+                fields = line.split()
+                if len(fields) == 3 and fields[0] == "module" and fields[2].startswith("tests/"):
+                    modules.add(fields[2])
+    return modules
+
+
+def gate_paths(paths, treeishes, repo=None):
+    """Whether any of PATHS is a workload or gate path in one of TREEISHES (None: the empty tree)."""
+    modules = set().union(*(workload_modules(treeish, repo) for treeish in treeishes if treeish))
+    return any(path.startswith(GATE_PATHS) or path in modules for path in paths)
+
+
 def history_best(main, cases, repo=None):
-    """For each case, the newest commit on MAIN's first-parent history that recorded a confirmed gain."""
+    """For each case, the newest commit on MAIN's first-parent history that recorded a confirmed gain.
+
+    A record that cannot be read is skipped with a warning, so one bad record that reached MAIN does
+    not stop every later run."""
     log = git("log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=A", "--format=%x00%H",
               "--name-only", main, "--", RECORD_DIR + "/", repo=repo)
     best = {}
@@ -122,7 +148,14 @@ def history_best(main, cases, repo=None):
             continue
         commit, names = lines[0], lines[1:]
         for name in names:
-            record = json.loads(git("show", f"{commit}:{name}", repo=repo))
+            try:
+                record = json.loads(git("show", f"{commit}:{name}", repo=repo))
+            except ValueError:
+                record = None
+            if not isinstance(record, dict) or not isinstance(record.get("cases", []), list) or \
+                    not all(isinstance(case, dict) for case in record.get("cases", [])):
+                print(f"performance records: skipping {name} of {commit[:12]}: not a record", file=sys.stderr)
+                continue
             if record.get("verdict") != "faster":
                 continue
             for case in record.get("cases", []):
@@ -145,8 +178,11 @@ def changes(parent, new, repo=None):
     return [tuple(line.split("\t", 1)) for line in output.splitlines() if line]
 
 
-def check_change(parent, new, branch, *, staged, require_history, repo=None):
-    """Problems of the change from PARENT to NEW (a commit, or the staged tree when STAGED)."""
+def check_change(parent, new, branch, *, staged, require_history, repo=None, amended=None):
+    """Problems of the change from PARENT to NEW (a commit, or the staged tree when STAGED).
+
+    AMENDED is PARENT's own parent: a staged change may be an amend of PARENT, so a record measured
+    against AMENDED is accepted as well. The pushed commit is checked against its real parent."""
     label = "staged change" if staged else new[:12]
     status = changes(parent, new, repo)
     paths = [path for _, path in status]
@@ -167,7 +203,7 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None):
         if not problems:
             added.append(record)
     code = any(path.startswith(CODE_PATHS) for path in paths)
-    if code and any(path.startswith(GATE_PATHS) for path in paths):
+    if code and gate_paths(paths, (parent, new), repo):
         errors.append(f"{label}: {SEPARATE}")
     allowed = allowed_verdicts(branch)
     if staged and branch.startswith("size-opt-"):
@@ -175,10 +211,12 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None):
         allowed = PASSING
     if not code or allowed is None:
         return errors
-    base_tree = measured_tree(parent, repo=repo) if parent else EMPTY_TREE
+    base_trees = {measured_tree(parent, repo=repo) if parent else EMPTY_TREE}
+    if amended:
+        base_trees.add(measured_tree(amended, repo=repo))
     candidate_tree = measured_tree(new, repo=repo)
     matching = [record for record in added
-                if record["candidate"]["tree"] == candidate_tree and record["base"]["tree"] == base_tree]
+                if record["candidate"]["tree"] == candidate_tree and record["base"]["tree"] in base_trees]
     if not matching:
         errors.append(f"{label}: no performance record for this change; run make performance and commit the "
                       f"record with it")
@@ -218,9 +256,12 @@ def check_range(base, head, branch, repo=None):
         parents = git("rev-list", "--parents", "-n", "1", commit, repo=repo).split()[1:]
         errors += check_change(parents[0] if parents else None, commit, branch, staged=False,
                                require_history=commit == commits[-1], repo=repo)
-    fork = git("merge-base", base, head, repo=repo)
+    try:
+        fork = git("merge-base", base, head, repo=repo)
+    except subprocess.CalledProcessError:
+        return errors + [f"{branch}: {base[:12]} {UNRELATED}"]
     paths = [path for _, path in changes(fork, head, repo)]
-    if (any(path.startswith(CODE_PATHS) for path in paths) and any(path.startswith(GATE_PATHS) for path in paths)
+    if (any(path.startswith(CODE_PATHS) for path in paths) and gate_paths(paths, (fork, head), repo)
             and not any(error.endswith(SEPARATE) for error in errors)):
         errors.append(f"{branch}: {SEPARATE}")
     return errors
@@ -245,7 +286,12 @@ def check_push(lines, repo=None):
         except subprocess.CalledProcessError:
             errors.append("origin/main is missing; run git fetch origin main")
             continue
-        errors += check_range(git("merge-base", local_sha, main, repo=repo), local_sha, branch, repo=repo)
+        try:
+            fork = git("merge-base", local_sha, main, repo=repo)
+        except subprocess.CalledProcessError:
+            errors.append(f"{branch} {UNRELATED}")
+            continue
+        errors += check_range(fork, local_sha, branch, repo=repo)
     return errors
 
 
@@ -272,10 +318,14 @@ def main(argv=None):
         except subprocess.CalledProcessError:
             parent = None
         try:
+            amended = git("rev-parse", "--verify", "-q", "HEAD^^{commit}") if parent else None
+        except subprocess.CalledProcessError:
+            amended = None
+        try:
             branch = git("symbolic-ref", "-q", "--short", "HEAD")
         except subprocess.CalledProcessError:
             branch = ""
-        errors = check_change(parent, git("write-tree"), branch, staged=True, require_history=False)
+        errors = check_change(parent, git("write-tree"), branch, staged=True, require_history=False, amended=amended)
     elif args.command == "check-push":
         errors = check_push(sys.stdin.read().splitlines())
     else:

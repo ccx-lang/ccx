@@ -63,10 +63,10 @@ class HookRepository(unittest.TestCase):
         records.mkdir(exist_ok=True)
         (records / measured_tree(self.git("write-tree").strip(), repo=self.repo)).write_text("report test\n")
 
-    def stage_record(self, verdict="neutral", candidate_tree=None):
-        """Stage a performance record of the staged code change against HEAD."""
+    def stage_record(self, verdict="neutral", candidate_tree=None, base="HEAD"):
+        """Stage a performance record of the staged code change against BASE."""
         record = sample_record(verdict=verdict, exit_code={"neutral": 3, "slower": 1}[verdict])
-        record["base"]["tree"] = measured_tree("HEAD", repo=self.repo)
+        record["base"]["tree"] = measured_tree(base, repo=self.repo)
         record["candidate"]["tree"] = candidate_tree or measured_tree(self.git("write-tree").strip(), repo=self.repo)
         self.write("performance/records/20261219T000000Z-x.json", json.dumps(record))
         self.git("add", "-A")
@@ -124,6 +124,18 @@ class PreCommitTest(HookRepository):
         self.assertNotEqual(self.git("write-tree").strip(), measured_tree(self.git("write-tree").strip(),
                                                                             repo=self.repo))
         self.assertEqual(self.staged_hook().returncode, 0)
+
+    def test_amend_accepts_a_record_against_the_parent(self):
+        # Amending replaces HEAD, so the record measures the change against HEAD^.
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 2; }\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.stage_record(base="HEAD^")
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_refuses_a_record_of_another_change(self):
         self.commit()

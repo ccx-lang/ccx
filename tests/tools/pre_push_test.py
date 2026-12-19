@@ -168,6 +168,28 @@ class PrePushTest(unittest.TestCase):
         self.code_commit(record="faster")
         self.assertIn("separate", self.push("perf/x").stderr)
 
+    def test_benchmark_tools_and_hooks_are_gate_paths(self):
+        for path in ("tools/benchmark_pair.py", "tools/benchmark_loops.py", "tools/benchmark_bootstrap.py",
+                     "tools/hooks/pre-push"):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "-B", "topic", "main")
+                source = ROOT / path
+                self.code_commit(record="faster", extra={path: source.read_text() + "\n# changed\n"})
+                self.assertIn("separate", self.push("perf/x").stderr)
+
+    def test_test_modules_of_the_benchmark_manifests_are_gate_paths(self):
+        self.git("checkout", "-q", "main")
+        self.write("benchmarks/integer_macos.build", "module tests.hot tests/language/hot.ccx\n")
+        self.write("tests/language/hot.ccx", "0\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "manifest")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-q", "-B", "topic")
+        self.code_commit(record="faster", extra={"tests/language/other.ccx": "1\n"})
+        self.assertEqual(self.push("perf/x").returncode, 0)
+        self.code_commit(record="faster", extra={"tests/language/hot.ccx": "1\n"})
+        self.assertIn("separate", self.push("perf/x").stderr)
+
     def test_gate_change_needs_no_record(self):
         self.write("benchmarks/x.ccx", "x\n")
         self.git("add", "-A")
@@ -208,6 +230,18 @@ class PrePushTest(unittest.TestCase):
         result = self.push("fix/x")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("git fetch origin main", result.stderr)
+
+    def test_unrelated_origin_main_names_the_unshallow(self):
+        # A shallow clone that fetched main after branching shares no history with it.
+        self.code_commit(record="faster")
+        self.git("checkout", "-q", "--orphan", "unrelated")
+        self.git("commit", "-q", "-m", "unrelated")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-q", "topic")
+        result = self.push("fix/x")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("git fetch --unshallow", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_release_branch_is_exempt(self):
         self.code_commit(record=None)

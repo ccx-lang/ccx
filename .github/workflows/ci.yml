@@ -53,7 +53,17 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           HEAD_BRANCH: ${{ github.head_ref }}
-        run: python3 tools/performance_records.py check-range --base "$BASE" --head "$HEAD" --branch "$HEAD_BRANCH"
+        # The base revision's checker judges the pull request, so a branch cannot relax the check
+        # that judges it. A base older than the checker falls back to the branch's own.
+        run: |
+          tools=tools
+          if git cat-file -e "$BASE:tools/performance_records.py" 2>/dev/null; then
+            tools=$RUNNER_TEMP/base-checker
+            mkdir -p "$tools"
+            git archive "$BASE" tools | tar -x -C "$tools"
+            tools=$tools/tools
+          fi
+          python3 "$tools/performance_records.py" check-range --base "$BASE" --head "$HEAD" --branch "$HEAD_BRANCH"
 
   linux:
     name: Linux quality
