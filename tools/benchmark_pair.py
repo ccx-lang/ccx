@@ -7,7 +7,7 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import json
-from math import comb, isfinite
+from math import isfinite
 import os
 from pathlib import Path
 import platform
@@ -229,51 +229,13 @@ def resolve_runner(name):
     return Path(executable).resolve(strict=True)
 
 
-def add_regression_options(parser):
-    parser.add_argument("--max-slowdown-percent", type=float, metavar="PERCENT",
-                        help="enable the per-case regression gate using this slowdown budget")
-    parser.add_argument("--min-pairs", type=int, default=7, help="minimum valid CPU-time pairs for the gate")
-    parser.add_argument("--timeout", type=float, metavar="SECONDS",
-                        help="limit each workload execution (60 seconds for the gate by default)")
+def add_timeout_option(parser):
+    parser.add_argument("--timeout", type=float, metavar="SECONDS", help="limit each workload execution")
 
 
-def validate_regression_options(args, parser):
-    budget = args.max_slowdown_percent
-    if budget is not None and (not isfinite(budget) or budget < 0 or not 5 <= args.min_pairs <= args.runs):
-        parser.error("the gate requires a finite nonnegative budget and 5 <= --min-pairs <= --runs")
+def validate_timeout_option(args, parser):
     if args.timeout is not None and (not isfinite(args.timeout) or args.timeout <= 0):
         parser.error("--timeout must be finite and positive")
-    if args.timeout is None and budget is not None:
-        args.timeout = 60
-
-
-def sign_probability(count, total):
-    """One-sided exact binomial probability for consistent timed differences."""
-    return sum(comb(total, i) for i in range(count, total + 1)) / (1 << total)
-
-
-def assess_regression(samples, metric, budget, min_pairs):
-    ratios = [row["after"][metric] / row["before"][metric] for row in samples
-              if all(sample[metric] > 0 for sample in row.values())]
-    limit = 1 + budget / 100
-    slower = sum(ratio > limit for ratio in ratios)
-    faster = sum(ratio < limit for ratio in ratios)
-    result = {"status": "inconclusive", "valid_pairs": len(ratios), "budget_percent": budget,
-              "above_budget": slower, "below_budget": faster,
-              "median_change_percent": (median(ratios) - 1) * 100 if ratios else None}
-    if len(ratios) >= min_pairs:
-        if sign_probability(slower, len(ratios)) <= .05:
-            result["status"] = "regression"
-        elif sign_probability(faster, len(ratios)) <= .05:
-            result["status"] = "within_budget"
-    return result
-
-
-def gate_exit(cases):
-    outcomes = {case["gate"]["status"] for case in cases}
-    if "regression" in outcomes:
-        return 1
-    return 2 if "inconclusive" in outcomes else 0
 
 
 def sample_order(labels, number):
@@ -291,8 +253,6 @@ def measure_pairs(paths, args, metadata):
     if system == "Windows":
         limits["max_memory_load_percent"] = 90
     metrics = ("thread_cpu_ns", "cpu_ns", "wall_ns") if args.thread_cpu else ("cpu_ns", "wall_ns")
-    gate_metric = metrics[0]
-    budget = getattr(args, "max_slowdown_percent", None)
     timeout = getattr(args, "timeout", None)
     report = metadata | {
         "host": platform.platform(),
@@ -306,8 +266,6 @@ def measure_pairs(paths, args, metadata):
         "min_sample_ms": args.min_sample_ms,
         "cases": [],
     }
-    if budget is not None:
-        report["gate"] = {"metric": gate_metric, "budget_percent": budget, "min_pairs": args.min_pairs}
     if timeout is not None:
         report["timeout_seconds"] = timeout
     machine = {"Darwin": HostLoad, "Linux": LinuxLoad, "Windows": WindowsLoad}[system]()
@@ -330,14 +288,10 @@ def measure_pairs(paths, args, metadata):
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     pair["failure"] = {"variant": key, "message": str(error)}
                     pair["excluded"] = ["workload execution failed"]
-                    if budget is not None:
-                        report["gate"]["exit_code"] = 1
                     report_path.write_text(json.dumps(report, indent=2) + "\n")
                     raise
             last = machine.memory()
             reasons = excluded(samples, first, last, limits)
-            if budget is not None and any(sample[gate_metric] <= 0 for sample in samples.values()):
-                reasons.append("nonpositive benchmark CPU time")
             if number == 0:
                 reasons.append("warmup")
                 result["checksum"] = samples["before"]["checksum"]
@@ -345,8 +299,6 @@ def measure_pairs(paths, args, metadata):
             if any(run["checksum"] != expected for sample in samples.values() for run in sample["runs"]):
                 reasons.append("checksum mismatch")
             pair.update(excluded=reasons, memory_after=last)
-            if "checksum mismatch" in reasons and budget is not None:
-                report["gate"]["exit_code"] = 1
             report_path.write_text(json.dumps(report, indent=2) + "\n")
             if "checksum mismatch" in reasons:
                 raise ValueError(f"{name} {size}: inconsistent checksum, see {report_path}")
@@ -369,17 +321,7 @@ def measure_pairs(paths, args, metadata):
                         summary["after_over_c"] = median(row["after"][key] / row["reference"][key] for row in c_pairs)
                         print(f"  {key} relative to C: {summary['before_over_c']:.3f}x -> "
                               f"{summary['after_over_c']:.3f}x", flush=True)
-        if budget is not None:
-            result["gate"] = decision = assess_regression(accepted, gate_metric, budget, args.min_pairs)
-            delta = decision["median_change_percent"]
-            change = "unavailable" if delta is None else f"{delta:+.2f}%"
-            print(f"  {decision['status']}: {gate_metric} {change}, {decision['valid_pairs']} valid pairs", flush=True)
         report_path.write_text(json.dumps(report, indent=2) + "\n")
-    if budget is not None:
-        result = gate_exit(report["cases"])
-        report["gate"]["exit_code"] = result
-        report_path.write_text(json.dumps(report, indent=2) + "\n")
-        return result
     return 0
 
 
@@ -406,9 +348,9 @@ def main():
     parser.add_argument("--min-idle", type=float, default=.30)
     parser.add_argument("--max-idle-delta", type=float, default=.15)
     parser.add_argument("--max-swapins", type=int, default=128)
-    add_regression_options(parser)
+    add_timeout_option(parser)
     args = parser.parse_args()
-    validate_regression_options(args, parser)
+    validate_timeout_option(args, parser)
     if platform.system() not in {"Darwin", "Linux", "Windows"}:
         parser.error("host pressure collection requires macOS, Linux or Windows")
     if not (args.runs > 0 and args.repetitions > 0 and args.min_sample_ms >= 0 and

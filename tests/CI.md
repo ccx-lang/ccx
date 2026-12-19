@@ -10,23 +10,55 @@
 
 ## 本机性能门禁
 
-使用同一原生宿主和同一份仓库源码运行 11 个默认整数负载和 7 个固定扩展用例。默认负载包含 `sieve_heap` 和 `matmul_heap`。扩展用例覆盖连续循环的常量长度、运行时长度与单层形状，以及 `rare_inner`、单独编译的 `local_mm`、冷臂含调用的 `logged` 和冷臂含 volatile 写入的 `stored`。旧版与候选 CCX 都以 `-O1` 编译。固定用基线编译器投影同一套内核为 C，再用宿主 Clang `-O2` 构建参考产物。三份程序每轮交错执行并核对校验值。Linux 的 C 参考通过宿主 libc 分配内存，CCX 产物使用其静态运行时。受管用例由同一源码生成宿主 C，保留堆初始化和访问检查。报告保留两版相对 C 的比例和逐轮 CPU 时间、墙钟时间、机器负载、筛选理由及产物摘要。
+`make performance` 从 git 修订号构建编译器，逐个用例判定候选相对基线的速度，并测量编译时间和编译器自身的代码体积。候选默认取工作区内容（按 `git add -A` 的结果），基线默认取 `HEAD`；工作区与 `HEAD` 相同时基线取 `HEAD^`。每份记录衡量一个提交相对其父提交的变化。
 
 ```sh
-make performance BASELINE_CCX=/path/to/baseline/ccx CANDIDATE_CCX=/path/to/candidate/ccx \
-    PERF_OUTPUT=build/performance/changeset
+make performance
+make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 ```
 
-默认每个用例采集 12 轮，预热轮单列，至少保留 7 对有效 CPU 时间样本。以每对候选时间除以旧版时间，用单侧符号检验在逐用例 5% 显著性水平上判定是否一致落在退化预算的一侧。默认预算为 5%，单项确认超出即失败。有 12 对有效样本时，至少 10 对严格超过预算才判退化，至少 10 对严格低于预算才判通过。实际退步接近阈值时，约 5%–7% 的变化在有波动的样本中往往判为无法判定。多次低于预算的小幅变化仍需用较快的历史基线复查。样本不足或无法分辨预算的一侧时返回无法判定，复测后再作判断。单次运行默认限时 60 秒，超时报告保留用例和程序，可用 `--timeout` 调节。底层工具返回 0、1、2 分别表示通过、退化或执行失败、无法判定，`make` 将任何非零结果视为失败。结果保存在新输出目录的 `report.json`。用 `PERF_ARGS='--case matmul=768'` 可先测指定规模。稳定场地可通过 `--max-slowdown-percent` 使用更紧的预算。
+工具用 `git archive` 导出各修订号的被测 tree，以 `make ccx` 构建宿主编译器，再用它以 `-O1` 编译该树的自举清单，之后的构建和计时都使用得到的编译器。基准清单中 `benchmarks/` 和 `tests/` 下的负载取自运行门禁的树，运行时模块和目标包取自各编译器自己的树，因此两边测量同一份负载。冻结基准 `9f8c980` 是 [performance_build.py](../tools/performance_build.py) 中的常量，修改它需要单独的 PR。导出的树、编译器和每次运行的报告保存在 `build/performance/`。
 
-扩展用例可用已有的两份原生基准程序复查。若有同负载的 C 实现，将它的可执行文件通过 `--reference` 加入同轮对照。
+用例共 32 个：11 个默认整数负载、7 个扩展用例，以及 [integer_variants.ccx](../benchmarks/integer_variants.ccx) 中的 14 个矩阵、模板计算、细循环和前置块内核，规模写在 [performance_gate.py](../tools/performance_gate.py) 中。所有用例用线程 CPU 计时，进程启动不计入。基线单次内核计算不足 1 ms 的用例判为无法判定。用例、规模、布局数和轮数只能在单独的 PR 中调整。
 
-```sh
-python3 tools/benchmark_pair.py /path/to/before /path/to/after build/performance/local-mm \
-    --case local_mm=6000 --runs 12 --min-sample-ms 1200 --max-slowdown-percent 5
-```
+判定按以下步骤进行：
 
-原生计时由开发者在安静宿主上运行，`make check` 与 `make quality` 用固定样本检验逐项判定、C 校验值及样本不足的路径。机器码回归继续覆盖关键热环的指令和栈访存。[提交验收](../AGENTS.md#契约与回归防护)
+1. **布局。** 清单最前面加入模块 `aaa.layout_pad`。链接器按模块名排列函数，这个模块的长度按种子变化，使全部基准函数一起移动；布局 0 不加填充。每个修订号用同一种子构建 8 种布局，工具核对各布局的入口偏移互不相同。
+2. **交错运行。** 每轮把每个用例的每种布局各运行一次，单元之间以及单元内基线与候选的先后都随机排列，共 3 轮。负载、CPU 空闲率和换页筛选沿用 [benchmark_pair.py](../tools/benchmark_pair.py)，Darwin 上每个样本至少运行 1.2 秒。布局 0 的单元另外运行 C 参考：由基线编译器把同一套内核投影为 C，再以宿主 Clang `-O2` 构建。所有产物的校验值必须一致。
+3. **逐用例判定。** 以候选耗时除以基线耗时的对数为配对比值，每种布局取截尾平均，再按 t 分布求各布局平均值的 95% 置信区间。区间下界大于 0 为变慢；区间上界小于 0 且效果至少提速 1% 为变快；其余为无变化。有效布局少于 6 种（每种至少 2 对有效样本）时无法判定。
+4. **复测。** 判为变慢或变快的用例，由工具换新种子重建布局再测 3 轮，只用新数据重新判定。两次结论一致才成立，否则判为无变化。各布局既有低于 −1% 又有高于 +1% 的用例标为位置敏感，这只是提示。
+5. **环境对照。** 每轮把基线各布局的产物与逐字节相同的副本配对运行 `fib`。对照判为变慢或变快时，整次运行无法判定。
+6. **历史最快版本。** 每个用例沿 `origin/main` 的主线找出最后一份记录该用例确认提速、且总结论为 `faster` 的提交，没有时取冻结基准，与基线相同时不重复测。该版本的产物与候选在同一单元内配对，判定和复测方法同上。候选比任一用例的历史最快版本确认变慢时，总结论为变慢。
+7. **编译时间。** 冻结基准、基线和候选编译器各以 `-O0` 和 `-O1` 冷编译冻结基准的编译器源码，每档交错 12 轮，取进程 CPU 时间。单次变化为候选对基线，累计变化为候选对冻结基准。`-O0` 和 `-O1` 的两项变化都不得确认变慢。拆分出 `-O2` 后，只有确认提速的 `-O2` 产物才可放宽其编译时间：单次的区间上界不超过 +2%，累计的不超过 +5%。
+8. **体积。** 基线和候选编译器各以 `-O1` 构建基线树的编译器，比较代码节字节数。减少至少 1% 且编译时间未变慢为 `size_o1`，有所减少但不满足条件为 `size_local`。
+
+总结论按表中顺序取第一项满足的结论。
+
+| 退出码 | 结论 | 条件 |
+| --- | --- | --- |
+| 1 | `failed` | 负载崩溃、超时或校验值不一致，不写记录 |
+| 1 | `slower` | 任一用例相对基线或历史最快版本确认变慢 |
+| 4 | `compile_slower` | 任一档位的编译时间超出允许范围 |
+| 2 | `unreliable` | 环境对照未通过、有效布局不足、内核不足 1 ms、修订号无法构建，或缺少 `origin/main` |
+| 0 | `faster` | 至少一个用例确认提速 |
+| 10 | `size_o1` | 速度没有变化，编译器代码节减少至少 1% |
+| 11 | `size_local` | 速度没有变化，编译器代码节有所减少 |
+| 3 | `neutral` | 速度和体积都没有变化 |
+
+| 分支 | 可以提交和推送的结论 |
+| --- | --- |
+| `perf/` | `faster`、`size_o1` |
+| `size-opt-` | 只在本地提交，从不推送 |
+| `release/` | 不检查 |
+| 其他分支 | `faster`、`size_o1`、`size_local`、`neutral` |
+
+默认运行（候选取工作区且未指定 `--case`）正常结束后，工具把记录写入 `performance/records/<UTC 时间>-<被测 tree 前 12 位>.json`。被测 tree 是提交 tree 去掉顶层 `performance/` 目录后的 tree，工具、钩子和 CI 都按它比较，因此记录与改动放在同一个提交里不会改变被测内容，`make quality` 的通过记录也按被测 tree 登记。记录包含结论、分支、基线提交与被测 tree、候选被测 tree、宿主、种子、每个用例每种布局的偏移与逐对耗时、复测、对照、历史对比、编译时间、体积和各编译器的摘要，不含绝对路径。逐次样本留在本机的 `build/performance/run-*/report.json`。中断运行以 130 退出，不写记录。
+
+改动 `src/`、`targets/` 或 `runtime/` 的每个提交都要带上以父提交为基线、以自己为候选的记录，有多份时以最新的一份为准。记录只增不改，未通过的尝试也随后续提交入库。分支头提交的记录必须包含历史对比，中间提交可以用 `PERF_ARGS=--skip-history` 节省时间。负载和门禁工具（`benchmarks/`、`tools/performance_*`）的改动不能与代码改动放在同一分支。rebase 后各提交的被测 tree 改变，需要重新运行。
+
+`tools/hooks/pre-commit` 检查暂存的改动，`tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交，并拒绝合并提交和 `size-opt-` 分支。CI 的 Change record 任务对 PR 运行同样的检查，见 [performance_records.py](../tools/performance_records.py)。
+
+一次默认运行在 Darwin 上约 35–70 分钟，复测和历史对比越多耗时越长，应在安静宿主上运行。`make check` 与 `make quality` 用固定样本和临时仓库检验判定、编排、记录和钩子。[benchmark_pair.py](../tools/benchmark_pair.py) 仍可配对运行两份现有程序并报告耗时，但不给出结论。
 
 ## 测试目录
 
@@ -51,6 +83,7 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | --- | --- | --- | --- | --- |
 | 测试质量 | 源码与测试 | LLVM 行与分支覆盖率（排除测试源码及其 C 视图）、libFuzzer 与 ASan/UBSan、Clang 结构体布局对拍、预定义源码变异、自举与门禁工具的单元测试 | Linux quality | 运行 |
 | 变更记录 | 源码与 PR 基线 | 变更片段的格式、保留已有片段及分支新增要求。汇总工具的测试使用临时 Git 仓库 | Change record 校验 PR，Linux quality 运行汇总、打包和安装工具测试 | 校验片段格式并运行工具测试。只改 Markdown 的提交由提交钩子校验暂存的片段 |
+| 性能记录 | 源码与 PR 基线 | 改动代码的提交是否带有相符的性能记录、结论是否符合分支类型、记录只增不改，以及代码与门禁改动分开 | Change record 校验 PR 的每个提交 | 提交钩子检查暂存的改动，推送钩子检查推送的分支。性能门禁本身在本机运行，不在 CI 中运行 |
 | 编译器回归 | 被测编译器二进制 | `make check` 的回归脚本，以及 RV64 `virt` 和 Wasm 回归。脚本为全部目标生成产物，核对黄金字节、诊断和运行结果，并在仓库外验证已安装编译器的目标查找 | 每种宿主版各一次：Linux quality 用 Linux 宿主版，macOS check 用 macOS 宿主版。每个 macOS 自举任务用各自的 Stage 3 运行 `make check` 中除 `build/unit` 外的脚本。x86-64 的 Intel 与 Rosetta 任务生成相同的 Stage 3，分别在原生和转译环境中运行这些脚本 | 本机宿主版 |
 | 宿主系统行为 | 宿主操作系统 | 运行时模块的文件、内存和进程接口，`ccx test` 的进程隔离、超时、信号、并发和进程组清理 | Linux quality 覆盖 Linux，macOS check 覆盖 macOS。Stage 3 驱动原生单测时，同时覆盖由 CCX 编译的测试驱动 | 本机系统 |
 | 目标执行 | 目标平台 | 生成的程序在目标平台或其模拟器上运行。完整原生单测含变异测试，每个目标运行一次 | 完整原生单测：aarch64 Linux 在 Linux quality，x86-64 Linux 在 x86-64 自举任务，RV64 Linux 在 RV64 原生单测任务（AArch64 Linux 经 QEMU），arm64 Mach-O 在 macOS check，x86-64 Mach-O 在 macOS x86-64 Intel 自举任务（原生运行）。经 Rosetta 运行的 x86-64 Mach-O 在 macOS check 中执行回归程序，并在 macOS x86-64 Rosetta 自举任务中运行原生单测的基线、测试框架行为和变异冒烟。程序执行：x64 PE 在 Windows 任务，RV64 `virt` 和 Wasm 在 Linux quality。其余编译器二进制驱动原生单测时，只运行基线、测试框架行为和变异冒烟 | 本机可用的运行器 |
@@ -85,7 +118,7 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 
 | 检查 | 工作流 | Runner | 平台与执行方式 | 内容 | 超时 | 上传产物 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
+| Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。PR 中改动代码的提交须带有相符的性能记录。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、九个整数基准的校验值、线程计时和机器码回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序 |
 | macOS check | CI | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`nullptr`、`empty_initializers`、`static_assertions`、`managed-heap` 和 `call-registers`，退出状态须为 42。`call-registers` 覆盖跨调用寄存器与 Windows 展开。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |

@@ -12,8 +12,8 @@ import subprocess
 from time import perf_counter_ns
 
 from benchmark_bootstrap import text_size
-from benchmark_pair import (HostLoad, add_regression_options, case_arg, cpu_availability, excluded, file_info,
-                            measure_pairs, resolve_runner, validate_regression_options)
+from benchmark_pair import (HostLoad, add_timeout_option, case_arg, cpu_availability, excluded, file_info,
+                            measure_pairs, resolve_runner, validate_timeout_option)
 from performance_build import bench_manifest
 
 
@@ -232,7 +232,7 @@ def benchmark_integer(args, parser):
     if args.rustc or (args.compare_compiler is None and args.compare_level is None):
         parser.error("integer comparison requires --compare-compiler or --compare-level")
     workload_cases = INTEGER_CASES + EXTENDED_CASES
-    args.case = args.case or (workload_cases if args.performance_gate else INTEGER_CASES)
+    args.case = args.case or INTEGER_CASES
     if any(case not in dict(workload_cases) for case, _ in args.case):
         parser.error("unknown integer workload")
     args.runner = args.runner or (emulator if machine != platform.machine() else None)
@@ -264,14 +264,6 @@ def benchmark_integer(args, parser):
         metadata["compilers"][label] = file_info(compiler) | {
             "build": command, "opt": opt, "elapsed_ns": perf_counter_ns() - begin,
         }
-    if args.performance_gate:
-        reference = build_reference(args.compiler.resolve(strict=True), ROOT, ROOT, args.integer_target,
-                                    args.output, args.clang)
-        paths["reference"] = reference["image"]
-        inputs = metadata["inputs"]
-        recorded = {entry["path"] for entry in inputs}
-        inputs.extend(entry for entry in reference["inputs"] if entry["path"] not in recorded)
-        metadata["compilers"]["reference"] = reference["compiler"]
     return measure_pairs(paths, args, metadata)
 
 
@@ -280,7 +272,7 @@ def main():
     parser.add_argument("compiler", type=Path)
     parser.add_argument("output", type=Path, help="new directory for binaries, disassembly, and report.json")
     parser.add_argument("--elements", type=int, default=1_000_000)
-    parser.add_argument("--runs", type=int, help="timed rounds per case (9 by default, 12 for the performance gate)")
+    parser.add_argument("--runs", type=int, default=9, help="timed rounds per case")
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-compiler", type=Path, help="pair each CCX level with this compiler")
     comparison.add_argument("--rustc", help="include a Rust comparison using this rustc executable")
@@ -295,21 +287,9 @@ def main():
     parser.add_argument("--max-idle-delta", type=float, default=.15, help="maximum difference in idle fractions")
     parser.add_argument("--max-swapins", type=int, default=128, help="maximum swap-ins per pair")
     parser.add_argument("--clang", default="clang")
-    parser.add_argument("--performance-gate", action="store_true",
-                        help="compare both CCX builds against C and enforce a budget on the native target")
-    add_regression_options(parser)
+    add_timeout_option(parser)
     args = parser.parse_args()
-    if args.runs is None:
-        args.runs = 12 if args.performance_gate else 9
-    if args.performance_gate:
-        native = next((target for target, config in INTEGER_TARGETS.items() if config[:2] == (
-            platform.system(), platform.machine())), None)
-        if not native or args.runner or (args.integer_target and args.integer_target != native):
-            parser.error("the performance gate requires native execution on a supported integer target")
-        args.integer_target = native
-        if args.max_slowdown_percent is None:
-            args.max_slowdown_percent = 5
-    validate_regression_options(args, parser)
+    validate_timeout_option(args, parser)
     if not 0 <= args.elements <= (2**64 - 1) // 8:
         parser.error("--elements must fit a 64-bit byte size at eight bytes per element")
     if args.runs < 1 or args.repetitions < 1 or (args.min_sample_ms is not None and args.min_sample_ms < 0):
@@ -322,8 +302,8 @@ def main():
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             parser.exit(1, f"{parser.prog}: {error}\n")
     if (any((args.level, args.compare_level, args.case, args.runner)) or args.min_sample_ms is not None
-            or args.max_slowdown_percent is not None or args.timeout is not None):
-        parser.error("integer benchmark options require --integer-target or --performance-gate")
+            or args.timeout is not None):
+        parser.error("integer benchmark options require --integer-target")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("the loop benchmark requires macOS ARM64")
 
