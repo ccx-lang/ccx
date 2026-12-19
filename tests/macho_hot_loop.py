@@ -34,7 +34,7 @@ def loop_spans(text, base, rows, source):
     return {symbol: (start, end, text[start - base:end - base]) for symbol, (start, end) in branches.items()}
 
 
-def loop_placement(image, sidecar, source):
+def mapped_object(image, sidecar, source):
     base, text = text_section(image, "vma")
     rows = []
     lines = sidecar.read_text().splitlines()
@@ -49,7 +49,7 @@ def loop_placement(image, sidecar, source):
         elif in_hot_object:
             first, end, _, name, _, _, line, _ = fields
             rows.append((offset + int(first), offset + int(end), bytes.fromhex(name), int(line)))
-    return loop_spans(text, base, rows, source)
+    return text, base, rows
 
 
 def run(compiler, root):
@@ -115,7 +115,8 @@ entry tests.hot_entry
         candidate = build("-O1", cache=True)
         if stores:
             assert "module tests.macho_hot_loop reused" in stats.read_text()
-        for symbol, (start, end, words) in loop_placement(candidate, sidecar, source).items():
+        linked_loops = loop_spans(*mapped_object(candidate, sidecar, source), source)
+        for symbol, (start, end, words) in linked_loops.items():
             assert words == original_loops[symbol][2]
             assert (end - 1) // 64 - start // 64 + 1 == 2, (
                 symbol, f"{stores + 1} preceding stores, 80-byte loop at cache-line offset {start % 64}"
@@ -130,6 +131,46 @@ entry tests.hot_entry
                 assert candidate_statuses == [subprocess.run([image] + ["x"] * reps).returncode for reps in (0, 1, 3)]
                 assert candidate_statuses[0] == 1 and candidate_statuses[1] != candidate_statuses[2]
                 assert 73 not in candidate_statuses
+
+
+def check_loop_dispatch(compiler, root):
+    source = Path("benchmarks/integer.ccx").resolve()
+    manifest = Path("benchmarks/integer_macos.build")
+    source_text = source.read_text()
+    variant, padded, image, sidecar = (root / name for name in ("integer.ccx", "dispatch.build", "dispatch", "dispatch.map"))
+    padded.write_text(manifest.read_text().replace("module benchmarks.integer benchmarks/integer.ccx",
+                                                  f"module benchmarks.integer {variant}"))
+    particles = "static U64 particles(U64 steps)"
+    tail = "    free(items);\n    return h;"
+    assert source_text.count(particles) == source_text.count(tail) == 1
+    expected = None
+    for stores in (0, 5, 9, 16):
+        current = padded if stores else manifest
+        current_source = variant.resolve() if stores else source
+        current_text = source_text
+        if stores:
+            # Change code near the VM in the same object. An earlier object's
+            # layout can be absorbed by intervening function alignment.
+            current_text = source_text.replace(particles, f"static volatile U64 dispatch_pad_sink;\n\n{particles}")
+            current_text = current_text.replace(tail, "    free(items);\n" + "    dispatch_pad_sink = h;\n" * stores +
+                                                "    return h;")
+            variant.write_text(current_text)
+        dispatch_line, = (i for i, line in enumerate(current_text.splitlines(), 1) if "code[pc++]" in line)
+        subprocess.run([compiler, "build", current, "-O1", f"--meta-map={sidecar}", "-o", image], check=True)
+        text, base, rows = mapped_object(image.read_bytes(), sidecar, current_source)
+        vm = [(first, end, line) for first, end, name, line in rows if name == b"ccx.module.benchmarks.integer.vm"]
+        head = min(first for first, _, line in vm if line == dispatch_line)
+        end = next(address + 4 for address in range(head, max(end for _, end, _ in vm), 4)
+                   if struct.unpack_from("<I", text, address - base)[0] & 0xFF000010 == 0x54000000)
+        span = text[head - base:end - base]
+        assert 32 <= len(span) <= 64 and head // 64 == (end - 1) // 64, (stores, head % 64, len(span))
+        if expected is None:
+            expected = span
+        assert span == expected
+        if not stores and platform.system() == "Darwin" and platform.machine() == "arm64":
+            actual = subprocess.check_output([image, "vm", "16"])
+            subprocess.run([compiler, "build", current, "-O0", "-o", image], check=True)
+            assert subprocess.check_output([image, "vm", "16"]) == actual
 
 
 def check_standalone_link(compiler, root):
@@ -178,3 +219,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         run(sys.argv[1], Path(directory))
         check_standalone_link(sys.argv[1], Path(directory))
+        check_loop_dispatch(sys.argv[1], Path(directory))

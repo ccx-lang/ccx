@@ -832,6 +832,7 @@ enum { FLOW_PREFERENCES, FLOW_SPILL_COSTS, FLOW_HOT_LOOPS };
 typedef struct {
     unsigned share[types::MAX_BLOCKS], executions[types::MAX_BLOCKS];
     types::uint16_t loop_end[types::MAX_BLOCKS];
+    types::uint16_t dispatch_end[types::MAX_BLOCKS];
     unsigned char depth[types::MAX_BLOCKS], preference[types::MAX_BLOCKS];
     unsigned char trapped[types::MAX_BLOCKS];
     int ready, nested, guided;
@@ -858,8 +859,17 @@ static void loop_edge_weights(BlockFrequency *flow, const types::IRGraph *graph,
                 if (b >= end)
                     end = b + 1;
             }
-            if (first == header && size == end - first)
-                flow->loop_end[header] = (types::uint16_t)end;
+            if (first == header) {
+                if (size == end - first)
+                    flow->loop_end[header] = (types::uint16_t)end;
+                unsigned dispatch = header;
+                while (dispatch + 1 < end && member[dispatch + 1] &&
+                       graph->target[2 * dispatch] == dispatch + 2 && !graph->target[2 * dispatch + 1])
+                    ++dispatch;
+                unsigned yes = graph->target[2 * dispatch], no = graph->target[2 * dispatch + 1];
+                if (no && member[yes - 1] && member[no - 1])
+                    flow->dispatch_end[header] = (types::uint16_t)(dispatch + 1);
+            }
             for (unsigned b = 0; b < graph->blocks; ++b) {
                 if (!member[b] || !dominance->first[b])
                     continue;
@@ -3676,12 +3686,22 @@ static void record_hot_loop(types::HotLoop *loop, const types::Code *code,
     unsigned highest = 0;
     for (unsigned b = 0; b < f->blocks; ++b) {
         unsigned end = flow->loop_end[b], frequency = flow->executions[b];
-        if (!end || end > guarded_suffix || frequency < 8 * FLOW_ENTRY || frequency <= highest ||
-            (b < layout_end && end > layout_first))
+        unsigned dispatch = flow->dispatch_end[b];
+        unsigned limit = end ? end : dispatch;
+        if (!limit || limit > guarded_suffix || frequency < 8 * FLOW_ENTRY || frequency <= highest ||
+            (b < layout_end && limit > layout_first))
             continue;
         unsigned first_byte = relaxed_offset(pending, jumps, (unsigned)offsets[b]);
-        unsigned end_byte = end == f->blocks ? (unsigned)code->size : relaxed_offset(pending, jumps, (unsigned)offsets[end]);
+        unsigned end_byte = end == f->blocks ? (unsigned)code->size :
+            end ? relaxed_offset(pending, jumps, (unsigned)offsets[end]) : first_byte;
         unsigned width = end_byte - first_byte;
+        /* When the whole loop cannot use the short-loop placement, cover
+           the straight-line dispatch through its first in-loop branch. */
+        if ((!width || width > 128) && dispatch && dispatch < guarded_suffix) {
+            unsigned prefix = relaxed_offset(pending, jumps, (unsigned)offsets[dispatch]) - first_byte;
+            if (prefix >= 32 && prefix <= 64)
+                width = prefix;
+        }
         if (width > 4 && width <= 128) {
             *loop = (types::HotLoop){(unsigned)f->offset, first_byte, width};
             highest = frequency;
