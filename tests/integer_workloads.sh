@@ -50,6 +50,8 @@ preheader_var 2 519970816
 preheader_flat 2 553517056
 rare_inner 2 17319502709513597952
 local_mm 2 16588733333040668672
+logged 2 17393552725933266944
+stored 2 18347989248767711232
 CASES
     "$@" "$tmp/bench" fib 25 --thread-cpu > "$tmp/timed"
     awk 'NR == 1 { valid = ($0 == "75025") }

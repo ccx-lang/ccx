@@ -35,6 +35,7 @@ INTEGER_CASES = (
 EXTENDED_CASES = (
     ("preheader_const", "20000"), ("preheader_var", "20000"), ("preheader_flat", "20000"),
     ("rare_inner", "10000"), ("local_mm", "6000"),
+    ("logged", "20000"), ("stored", "20000"),
 )
 
 
