@@ -5,17 +5,16 @@ global @counter data 8, 8 = {0};
 
 func @leaf_sum(%data: ptr, %count: i64) -> i64 {
 entry:
-  br head(0, 0)
-head(%i: i64, %sum: i64):
+  br head(0, 0, %data)
+head(%i: i64, %sum: i64, %address: ptr):
   %more = cmp lt.u i64 %i, %count
   cbr i32 %more, body, done
 body:
-  %offset = mul.wrap.i64 %i, 8
-  %address = ptradd %data, %offset
   %item = load i64 %address, align 8
   %total = add.wrap.i64 %sum, %item
   %next = add.wrap.i64 %i, 1
-  br head(%next, %total)
+  %next_address = ptradd %address, 8
+  br head(%next, %total, %next_address)
 done:
   ret %sum
 }

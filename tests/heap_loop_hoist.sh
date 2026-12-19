@@ -94,6 +94,16 @@ case "$target" in
         source=tests/language/heap_loop_hoist.ccx
         "$ccx" --target="$target" -O1 --emit=obj --meta-map="$tmp/heap.map" "$source" -o "$tmp/heap.o"
         python3 tests/heap_loop_stack.py "$tmp/heap.o" "$tmp/heap.map" "$target" "$source"
+        python3 tests/heap_address_recurrence.py --indexed "$tmp/heap.o" "$tmp/heap.map" "$target" "$source"
+        mkdir "$tmp/without-indexed"
+        cp targets/aarch64-linux-lp64.target targets/aarch64-linux-lp64.target.reloc targets/libsystem.imports "$tmp/without-indexed/"
+        sed '/^opt\.memory\.index {/,/^}/d' "targets/$target.target" > "$tmp/without-indexed/$target.target"
+        "$ccx" --target-file="$tmp/without-indexed/$target.target" -O1 --emit=ir --ir-meta=code \
+            "$source" -o "$tmp/without-indexed.ir"
+        python3 tests/heap_address_recurrence.py "$tmp/without-indexed.ir" --without-indexed
+        trap_source=benchmarks/trap_paths.ccx
+        "$ccx" --target="$target" -O1 --emit=obj --meta-map="$tmp/trap-accesses.map" "$trap_source" -o "$tmp/trap-accesses.o"
+        python3 tests/heap_address_recurrence.py --trap-accesses "$tmp/trap-accesses.o" "$tmp/trap-accesses.map" "$target" "$trap_source"
         objdump=${CCX_LLVM_OBJDUMP:-$(command -v llvm-objdump || true)}
         if [ -n "$objdump" ]; then
             "$objdump" -dr "$tmp/heap.o" > "$tmp/heap.dis"

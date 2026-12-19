@@ -1,5 +1,7 @@
 module benchmarks.integer_managed;
 
+import benchmarks.trap_paths as traps;
+
 typedef unsigned char U8;
 typedef unsigned U32;
 typedef unsigned long long U64;
@@ -161,6 +163,10 @@ export extern "C" int benchmark_extra_integer(const char *name, U64 n, U64 *resu
         *result = preheader_flat(n * 4096);
     else if (same(name, "rare_inner"))
         *result = rare_inner(n);
+    else if (same(name, "logged"))
+        *result = traps::logged(n);
+    else if (same(name, "stored"))
+        *result = traps::stored(n);
     else if (same(name, "local_mm")) {
         /* The preceding object's size puts the old ARM64 Mach-O loop at
            cache-line offset 56. Keep the loop itself in its own module. */

@@ -2245,6 +2245,7 @@ typedef struct {
     unsigned first[types::MAX_BLOCKS], end[types::MAX_BLOCKS], count;
     unsigned char uses[types::MAX_VALUES], replaced[types::MAX_IR_OPS];
     unsigned operations, definitions;
+    int indexed_memory;
 } LoopAddresses;
 
 static const types::Definition *address_definition(const LoopAddresses *p, const types::Function *f,
@@ -2418,6 +2419,15 @@ static void plan_address(LoopAddresses *p, const types::Function *f, const types
     if (!address_index(f, index, header, &recurrence) &&
         !biased_address_index(p, f, member, index, header, &recurrence))
         return;
+    /* A directly indexed access already consumes the scale and address in its load/store.
+       Keep the existing induction variable and avoid an additional loop-carried address. */
+    if (p->indexed_memory && !recurrence.bias && p->uses[op->result] == 1 &&
+        product->order + 1 == (int)address && address + 1 < f->block[block].end) {
+        const types::Operation *access = op + 1;
+        if (abi::code_indexed_memory_width(access, target) == recurrence.scale &&
+            access->args[0].name[0] && address_definition(p, f, &access->args[0]) == &f->def[op->result])
+            return;
+    }
     if (op->args[0].name[0]) {
         const types::Definition *base = address_definition(p, f, &op->args[0]);
         if ((base->block >= 0 && member[base->block]) ||
@@ -2597,6 +2607,8 @@ static unsigned reduce_loop_addresses(types::Function *f, PassState *state, cons
     plan->items = abi::host_resize(nullptr, (f->operations / 2) * sizeof *plan->items);
     plan->operations = f->operations;
     plan->definitions = f->definitions;
+    plan->indexed_memory = (!state->module || !state->module->check_facts) &&
+        abi::code_can_select_indexed_memory(f, state->target);
     immediate = abi::target_rule(state->target, "add.wrap.i64.imm");
     for (i = 0; i < f->definitions; ++i)
         plan->names[definition_bucket(plan->names, f, f->def[i].name)] = (types::uint16_t)(i + 1);
