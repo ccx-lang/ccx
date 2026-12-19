@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Check committed performance records: the measured tree, record validation and the latest
+confirmed gain of each case on main."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from performance_build import FROZEN_REVISION
+from performance_records import history_best, measured_tree, record_name, validate_record, write_record
+
+
+def sample_record(**changes):
+    record = {
+        "schema": 1, "verdict": "faster", "exit_code": 0, "branch": "perf/x", "time": "2026-12-19T00:00:00Z",
+        "base": {"commit": "a" * 40, "tree": "b" * 40}, "candidate": {"tree": "c" * 40},
+        "frozen": {"commit": FROZEN_REVISION}, "host": {"platform": "macOS-15-arm64", "machine": "arm64"},
+        "tool": {"sha256": "d" * 64}, "settings": {"layouts": 8, "rounds": 3, "seed": 1},
+        "cases": [{"name": "vm", "size": "2000000", "status": "faster", "effect_percent": -1.5,
+                   "low_percent": -2.0, "high_percent": -1.0, "layout_sensitive": False,
+                   "default_layout_percent": -1.4, "layouts": [{"shift": 0, "pairs": [[100, 98]]}],
+                   "confirmation": None}],
+        "control": {"status": "neutral"}, "history": {"skipped": False, "comparisons": []},
+        "compile": [], "size": {"base_bytes": 10, "candidate_bytes": 10}, "digests": {},
+    }
+    record.update(changes)
+    return record
+
+
+class Repository(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.repo = Path(folder.name)
+        self.env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        self.env.update(HOME=str(self.repo), GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *arguments],
+                              cwd=self.repo, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "change")
+        return self.git("rev-parse", "HEAD")
+
+
+class MeasuredTreeTest(Repository):
+    def test_measured_tree_ignores_records(self):
+        plain = self.commit({"src/a.ccx": "a"})
+        with_record = self.commit({"performance/records/x.json": "{}"})
+        changed = self.commit({"src/a.ccx": "b"})
+        self.assertEqual(measured_tree(plain, repo=self.repo), measured_tree(with_record, repo=self.repo))
+        self.assertNotEqual(measured_tree(plain, repo=self.repo), measured_tree(changed, repo=self.repo))
+        self.assertEqual(measured_tree(plain, repo=self.repo), self.git("rev-parse", f"{plain}^{{tree}}"))
+
+    def test_measured_tree_keeps_a_nested_performance_directory(self):
+        plain = self.commit({"src/a.ccx": "a"})
+        nested = self.commit({"docs/performance/x.md": "x"})
+        self.assertNotEqual(measured_tree(plain, repo=self.repo), measured_tree(nested, repo=self.repo))
+
+
+class RecordTest(unittest.TestCase):
+    def test_sample_record_is_valid(self):
+        self.assertEqual(validate_record(sample_record()), [])
+
+    def test_records_must_not_hold_absolute_paths(self):
+        for path in ("/Users/someone/x", "/home/someone/x", "/private/tmp/x", "C:\\Users\\x", "see /Users/x"):
+            with self.subTest(path=path):
+                record = sample_record()
+                record["host"]["note"] = path
+                self.assertTrue(any("absolute path at host.note" in e for e in validate_record(record)))
+
+    def test_records_need_known_verdicts_and_trees(self):
+        self.assertTrue(validate_record(sample_record(verdict="within_budget")))
+        self.assertTrue(validate_record(sample_record(exit_code=3)))
+        self.assertTrue(validate_record(sample_record(schema=2)))
+        self.assertTrue(validate_record(sample_record(candidate={"tree": "xyz"})))
+        record = sample_record()
+        del record["history"]
+        self.assertTrue(any("history" in e for e in validate_record(record)))
+
+    def test_record_name_and_writing(self):
+        from datetime import datetime, timezone
+        name = record_name(datetime(2026, 12, 19, 1, 2, 3, tzinfo=timezone.utc), "c" * 40)
+        self.assertEqual(name, "20261219T010203Z-cccccccccccc.json")
+        with tempfile.TemporaryDirectory() as folder:
+            path = write_record(sample_record(), Path(folder))
+            self.assertEqual(path.parent, Path(folder) / "performance" / "records")
+            self.assertEqual(path.name, "20261219T000000Z-cccccccccccc.json")
+            self.assertEqual(json.loads(path.read_text()), sample_record())
+
+
+class HistoryTest(Repository):
+    def record_commit(self, faster, verdict, name):
+        record = sample_record(verdict=verdict, exit_code={"faster": 0, "slower": 1}[verdict])
+        record["cases"] = [dict(record["cases"][0], name=case, status="faster") for case in faster]
+        return self.commit({f"performance/records/{name}.json": json.dumps(record)})
+
+    def test_history_takes_the_latest_confirmed_gain_per_case(self):
+        self.commit({"src/a.ccx": "a"})
+        first = self.record_commit(["vm", "sort"], "faster", "1")
+        second = self.record_commit(["sort"], "faster", "2")
+        self.record_commit(["fib"], "slower", "3")
+        best = history_best("main", ["vm", "sort", "fib"], repo=self.repo)
+        self.assertEqual(best, {"vm": first, "sort": second, "fib": FROZEN_REVISION})
+
+    def test_history_credits_the_main_commit_that_merged_the_record(self):
+        self.commit({"src/a.ccx": "a"})
+        self.git("checkout", "-q", "-b", "side")
+        self.record_commit(["vm"], "faster", "side")
+        self.git("checkout", "-q", "main")
+        self.commit({"src/b.ccx": "b"})
+        self.git("merge", "-q", "--no-ff", "--no-edit", "side")
+        merge = self.git("rev-parse", "HEAD")
+        self.assertEqual(history_best("main", ["vm"], repo=self.repo), {"vm": merge})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Performance gate: judge every workload case of a candidate against its base and the historical best.
+
+Each side is built from a git revision in several code layouts. Every round runs each (case, layout)
+unit once with its images in a random order, so both sides meet the same host conditions. The
+verdict of each case comes from the spread of its per-layout means; slower and faster verdicts are
+retested with new layouts. Compile time and the compiler's own text size are judged as well. See
+tests/CI.md#本机性能门禁.
+"""
+
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import shutil
+from statistics import median
+import subprocess
+import sys
+from types import SimpleNamespace
+from datetime import datetime, timezone
+
+from benchmark_loops import EXTENDED_CASES, INTEGER_CASES, build_reference
+from benchmark_pair import HostLoad, LinuxLoad, excluded, measurement
+import performance_build as build
+from performance_build import FROZEN_REVISION, BuildError
+import performance_records as records
+from performance_verdict import (COMPILE_ROUNDS, EXIT_CODES, LAYOUTS, ROUNDS, confirm, judge_case, judge_compile,
+                                 overall, percent, size_status, trimmed_mean)
+
+ROOT = Path(__file__).resolve().parent.parent
+VARIANT_CASES = (
+    ("mm_ikj", "512"), ("mm64_ikj", "512"), ("mm_ijk", "512"), ("floyd", "512"), ("conv2d", "1024"),
+    ("mm_five", "384"), ("stencil3d", "128"), ("multi_acc", "2000000"), ("short_inner", "1000000"),
+    ("thin1", "10000"), ("thin2", "10000"), ("thin4", "10000"), ("preheader_foreach", "20000"),
+    ("preheader_pre", "20000"),
+)
+GATE_CASES = INTEGER_CASES + EXTENDED_CASES + VARIANT_CASES
+SIZES = dict(GATE_CASES)
+CONTROL_CASE = ("fib", "34")
+MIN_KERNEL_NS = 1_000_000
+LEVELS = ("O0", "O1")
+METRICS = ("thread_cpu_ns", "cpu_ns", "wall_ns")
+LIMITS = {"min_idle": .30, "max_idle_delta": .15, "max_swapins": 128}
+TIMEOUT_SECONDS = 60
+RECORD_KEYS = records.REQUIRED
+TOOL_FILES = ("tools/performance_gate.py", "tools/performance_build.py", "tools/performance_verdict.py",
+              "tools/performance_records.py", "tools/benchmark_pair.py", "tools/benchmark_loops.py")
+
+
+class GateFailure(Exception):
+    pass
+
+
+class Workspace:
+    """The repository, its build cache and the native host."""
+
+    def __init__(self):
+        self.root = ROOT
+        self.cache = ROOT / "build" / "performance"
+        self.target = build.native_target()
+        # Darwin may return the same host CPU snapshot throughout a shorter sample.
+        self.min_sample_ms = 1200 if platform.system() == "Darwin" else 250
+
+    def machine(self):
+        return HostLoad() if platform.system() == "Darwin" else LinuxLoad()
+
+    def new_seed(self):
+        return int.from_bytes(os.urandom(4), "big")
+
+    def revision(self, rev):
+        return records.git("rev-parse", "--verify", f"{rev}^{{commit}}", repo=self.root)
+
+    def measured(self, rev):
+        return records.measured_tree(rev, repo=self.root)
+
+    def content(self):
+        return records.content_tree(repo=self.root)
+
+    def branch(self):
+        return records.git("branch", "--show-current", repo=self.root)
+
+    def compiler(self, rev):
+        # Key the build by the measured tree, so revisions that differ only in records share it.
+        tree = self.measured(rev)
+        return build.build_compiler(tree, self.cache, self.target), build.export_tree(tree, self.cache)
+
+    def layouts(self, compiler, compiler_root, seed, directory):
+        return build.build_layouts(compiler, compiler_root, self.root, self.target, seed, LAYOUTS, directory)
+
+    def text_bytes(self, compiler, compiler_root, source_root, directory):
+        return build.program_text_bytes(compiler, compiler_root, source_root, self.target, directory)
+
+    def reference(self, compiler, compiler_root, directory):
+        return build_reference(compiler, self.root, compiler_root, self.target, directory)["image"]
+
+    def compile_ns(self, compiler, compiler_root, source_root, level, directory):
+        """Process CPU time of one cold build of SOURCE_ROOT's compiler at LEVEL."""
+        directory.mkdir(parents=True, exist_ok=True)
+        manifest = directory / "program.build"
+        if not manifest.is_file():
+            bootstrap = Path(source_root) / build.TARGETS[self.target]["bootstrap"]
+            manifest.write_text(build.program_manifest(bootstrap, source_root, compiler_root, self.target))
+        output = directory / f"program-{level}"
+        output.unlink(missing_ok=True)
+        with open(directory / "compile.log", "a") as log:
+            process = subprocess.Popen([str(compiler), "build", str(manifest), f"-{level}", "-o", str(output)],
+                                       cwd=compiler_root, stdout=log, stderr=subprocess.STDOUT)
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+        if process.returncode:
+            raise BuildError(f"{compiler}: -{level} build of the frozen compiler failed, see {directory / 'compile.log'}")
+        return round((usage.ru_utime + usage.ru_stime) * 1e9)
+
+    def history(self, cases):
+        try:
+            records.git("rev-parse", "--verify", "origin/main^{commit}", repo=self.root)
+        except subprocess.CalledProcessError:
+            raise BuildError("origin/main is missing; run git fetch origin main") from None
+        return records.history_best("origin/main", cases, repo=self.root)
+
+
+def plan_round(units, rng):
+    """One round: every (key, labels) unit once, in random unit order and random image order."""
+    planned = [(key, tuple(rng.sample(labels, len(labels)))) for key, labels in units]
+    rng.shuffle(planned)
+    return planned
+
+
+def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None):
+    """Measure UNITS for ROUNDS rounds; IMAGES maps a label to its image of each layout.
+
+    Returns the pairs of every unit key. CHECKSUMS maps a case to its expected checksum and takes
+    the first checksum of a case that it does not hold yet."""
+    checksums = {} if checksums is None else checksums
+    results = defaultdict(list)
+    for number in range(rounds):
+        for key, order in plan_round(units, rng):
+            _, case, layout = key
+            first = machine.memory()
+            samples = {}
+            for label in order:
+                image = images[label][layout]
+                try:
+                    sample = measure([str(image), case, SIZES[case], "--thread-cpu"], machine, args, METRICS)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    raise GateFailure(f"{case} on {label} layout {layout} failed: {error}") from error
+                expected = checksums.setdefault(case, sample["checksum"])
+                if any(run["checksum"] != expected for run in sample["runs"]):
+                    raise GateFailure(f"checksum mismatch in {case} on {label} layout {layout}: "
+                                      f"{sample['checksum']} instead of {expected}")
+                samples[label] = {key: sample[key] for key in (*METRICS, "idle")}
+            last = machine.memory()
+            reasons = excluded(samples, first, last, LIMITS)
+            if any(sample["thread_cpu_ns"] <= 0 for sample in samples.values()):
+                reasons.append("nonpositive benchmark CPU time")
+            results[key].append({"round": number, "order": list(order), "samples": samples, "excluded": reasons})
+    return results
+
+
+def ratios(pairs, numerator, denominator):
+    return [math.log(pair["samples"][numerator]["thread_cpu_ns"] / pair["samples"][denominator]["thread_cpu_ns"])
+            for pair in pairs if not pair["excluded"]]
+
+
+def judge(results, kind, case, numerator, denominator, shifts):
+    """Judge NUMERATOR against DENOMINATOR in one case, with the per-layout data for the record."""
+    pairs = [results.get((kind, case, layout), []) for layout in range(LAYOUTS)]
+    verdict = judge_case([ratios(layout, numerator, denominator) for layout in pairs])
+    default = ratios(pairs[0], numerator, denominator)
+    verdict["default_layout_percent"] = percent(trimmed_mean(default)) if default else None
+    verdict["layouts"] = [{"shift": shift, "excluded": sum(bool(pair["excluded"]) for pair in layout),
+                           "pairs": [[pair["samples"][denominator]["thread_cpu_ns"],
+                                      pair["samples"][numerator]["thread_cpu_ns"]]
+                                     for pair in layout if not pair["excluded"]]}
+                          for shift, layout in zip(shifts, pairs)]
+    return verdict
+
+
+def base_kernel_ns(results, case):
+    times = [pair["samples"]["base"]["thread_cpu_ns"] for layout in range(LAYOUTS)
+             for pair in results.get(("main", case, layout), []) if not pair["excluded"]]
+    return median(times) if times else None
+
+
+def file_sha256(path):
+    path = Path(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def files_digest(paths):
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(str(path.relative_to(ROOT)).encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+def tool_info():
+    """Digests of the gate tools and of the workload sources the benchmarks take from this tree."""
+    workloads = {path for path in (ROOT / "benchmarks").rglob("*") if path.is_file()}
+    for manifest in (ROOT / "benchmarks").glob("*.build"):
+        for line in manifest.read_text().splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[0] == "module" and fields[2].startswith("tests/"):
+                workloads.add(ROOT / fields[2])
+    workloads = sorted(workloads)
+    return {"sha256": files_digest([ROOT / name for name in TOOL_FILES]), "workloads": files_digest(workloads)}
+
+
+def host_info():
+    model = None
+    try:
+        if platform.system() == "Darwin":
+            model = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.model"], text=True).strip()
+        else:
+            cpus = Path("/proc/cpuinfo").read_text()
+            found = next((line.split(":", 1)[1].strip() for line in cpus.splitlines()
+                          if line.startswith(("model name", "Model", "uarch"))), None)
+            model = found
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return {"platform": platform.platform(), "machine": platform.machine(), "model": model}
+
+
+def new_run(cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for number in range(1000):
+        run = cache / f"run-{stamp}-{number:03d}"
+        try:
+            run.mkdir()
+            return run
+        except FileExistsError:
+            continue
+    raise OSError(f"no free run directory in {cache}")
+
+
+def build_images(workspace, sides, seed, directory, log):
+    """Build the layouts of each side (label -> (compiler, root)) with SEED."""
+    images, info = {}, {}
+    for label, (compiler, root) in sides.items():
+        log(f"building {LAYOUTS} layouts of {label}")
+        built = workspace.layouts(compiler, root, seed, directory / label.replace(" ", "-"))
+        images[label] = [entry["image"] for entry in built]
+        info[label] = built
+    return images, info
+
+
+def control_images(base, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    copies = []
+    for layout, image in enumerate(base):
+        copy = directory / f"control-layout-{layout}"
+        shutil.copy2(image, copy)
+        copies.append(copy)
+    return copies
+
+
+def measure_compile(workspace, compilers, frozen_root, directory, rng, log):
+    """Interleaved cold builds of the frozen compiler source: process CPU of each compiler and level."""
+    times = {level: defaultdict(list) for level in LEVELS}
+    for level in LEVELS:
+        log(f"timing -{level} builds of the frozen compiler")
+        for _ in range(COMPILE_ROUNDS):
+            for tree in rng.sample(sorted(compilers), len(compilers)):
+                compiler, root = compilers[tree]
+                times[level][tree].append(workspace.compile_ns(compiler, root, frozen_root, level,
+                                                               directory / f"{tree[:12]}"))
+    return times
+
+
+def compile_verdicts(times, base_tree, candidate_tree, frozen_tree, product_faster):
+    verdicts = []
+    for level in LEVELS:
+        candidate = times[level][candidate_tree]
+        single = [math.log(c / b) for c, b in zip(candidate, times[level][base_tree])]
+        cumulative = [math.log(c / f) for c, f in zip(candidate, times[level][frozen_tree])]
+        verdict = judge_compile(level, product_faster, single, cumulative)
+        verdict["cpu_ns"] = {"base": times[level][base_tree], "candidate": candidate,
+                             "frozen": times[level][frozen_tree]}
+        verdicts.append(verdict)
+    return verdicts
+
+
+def summary(report):
+    lines = [f"{'case':<20} {'status':<11} {'effect':>8} {'interval':>19}"]
+    for case in report["cases"]:
+        effect = "" if case["effect_percent"] is None else f"{case['effect_percent']:+.2f}%"
+        bounds = "" if case["low_percent"] is None else f"[{case['low_percent']:+.2f}%, {case['high_percent']:+.2f}%]"
+        lines.append(f"{case['name']:<20} {case['status']:<11} {effect:>8} {bounds:>19}")
+    for comparison in report["history"]["comparisons"]:
+        for case in comparison["cases"]:
+            if case["status"] != "neutral":
+                lines.append(f"history {comparison['revision'][:12]} {case['name']}: {case['status']}")
+    for level in report["compile"]:
+        lines.append(f"compile -{level['level']}: {'ok' if level['ok'] else 'slower'} "
+                     f"(single {level['single']['effect_percent']:+.2f}%, "
+                     f"cumulative {level['cumulative']['effect_percent']:+.2f}%)")
+    size = report["size"]
+    if size:
+        lines.append(f"compiler text: {size['base_bytes']} -> {size['candidate_bytes']} bytes")
+    lines.append(f"control: {report['control']['status']}")
+    lines.append(f"verdict: {report['verdict']} (exit {report['exit_code']})")
+    return "\n".join(lines)
+
+
+def gate(args, workspace, measure, run, report, log):
+    names = args.case or [name for name, _ in GATE_CASES]
+    cases = [(name, SIZES[name]) for name in names]
+    candidate = args.candidate or workspace.content()
+    candidate_tree = workspace.measured(candidate)
+    base = args.base
+    if base is None:
+        base = "HEAD"
+        if workspace.measured("HEAD") == candidate_tree:
+            base = "HEAD^"
+    base_tree = workspace.measured(base)
+    frozen_tree = workspace.measured(FROZEN_REVISION)
+    skip_history = args.skip_history or args.candidate is not None
+    report.update(
+        branch=workspace.branch(),
+        base={"revision": base, "commit": workspace.revision(base), "tree": base_tree},
+        candidate={"revision": args.candidate or "working tree", "tree": candidate_tree},
+        frozen={"commit": FROZEN_REVISION, "tree": frozen_tree},
+        history={"skipped": skip_history, "comparisons": []},
+    )
+
+    history_groups = defaultdict(list)
+    if not skip_history:
+        for name, rev in workspace.history(names).items():
+            if workspace.measured(rev) != base_tree:
+                history_groups[rev].append(name)
+    history_of = {name: rev for rev, group in history_groups.items() for name in group}
+
+    log("building compilers")
+    sides = {"base": workspace.compiler(base), "candidate": workspace.compiler(candidate)}
+    frozen = workspace.compiler(FROZEN_REVISION)
+    history_sides = {rev: workspace.compiler(rev) for rev in history_groups}
+    report["digests"] = {"compilers": {label: file_sha256(compiler) for label, (compiler, _) in
+                                       {**sides, "frozen": frozen}.items()}}
+
+    log("measuring the compiler's own text")
+    size_directory = run / "size"
+    base_root = sides["base"][1]
+    base_bytes = workspace.text_bytes(*sides["base"], base_root, size_directory / "base")
+    candidate_bytes = workspace.text_bytes(*sides["candidate"], base_root, size_directory / "candidate")
+    report["size"] = {"base_bytes": base_bytes, "candidate_bytes": candidate_bytes, "status": None}
+
+    rng = random.Random(workspace.new_seed())
+    compilers = {base_tree: sides["base"], candidate_tree: sides["candidate"], frozen_tree: frozen}
+    times = measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log)
+
+    seed = workspace.new_seed()
+    report["settings"] = {"layouts": LAYOUTS, "rounds": ROUNDS, "seed": seed, "compile_rounds": COMPILE_ROUNDS,
+                          "target": workspace.target, "min_sample_ms": workspace.min_sample_ms,
+                          "min_kernel_ns": MIN_KERNEL_NS, "timeout_seconds": TIMEOUT_SECONDS}
+    labels = {f"history {rev}": history_sides[rev] for rev in history_groups}
+    images, info = build_images(workspace, {**sides, **labels}, seed, run / "layouts", log)
+    images["control"] = control_images(images["base"], run / "layouts" / "control")
+    images["reference"] = [workspace.reference(*sides["base"], run / "reference")]
+    shifts = [entry["shift"] for entry in info["base"]]
+    report["digests"]["images"] = {label: [entry["sha256"] for entry in built] for label, built in info.items()}
+
+    machine = workspace.machine()
+    measure_args = SimpleNamespace(min_sample_ms=workspace.min_sample_ms, repetitions=1, thread_cpu=True,
+                                   timeout=TIMEOUT_SECONDS)
+    checksums = {}
+    log("warming up")
+    measure_units([(("warmup", name, 0), ("base", "candidate")) for name, _ in cases], images, 1, rng, measure,
+                  machine, measure_args, checksums)
+
+    def units_for(selected, history_selected, with_reference, with_control):
+        units = []
+        for name in selected:
+            for layout in range(LAYOUTS):
+                labels = ["base", "candidate"]
+                if with_reference and layout == 0:
+                    labels.append("reference")
+                if name in history_selected:
+                    labels.append(f"history {history_of[name]}")
+                units.append((("main", name, layout), tuple(labels)))
+        if with_control:
+            units += [(("control", CONTROL_CASE[0], layout), ("base", "control")) for layout in range(LAYOUTS)]
+        return units
+
+    log(f"measuring {len(cases)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
+    results = measure_units(units_for(names, set(history_of), True, True), images, ROUNDS, rng, measure, machine,
+                            measure_args, checksums)
+
+    def verdicts(results, shifts, history_names):
+        case_verdicts, history_verdicts = {}, {}
+        for name in names:
+            verdict = judge(results, "main", name, "candidate", "base", shifts)
+            kernel = base_kernel_ns(results, name)
+            verdict["base_kernel_ns"] = kernel
+            short = kernel is not None and kernel < MIN_KERNEL_NS
+            if short:
+                verdict |= {"status": "unreliable", "reason": "kernel below 1 ms"}
+            case_verdicts[name] = verdict
+            if name in history_names:
+                history = judge(results, "main", name, "candidate", f"history {history_of[name]}", shifts)
+                if short:
+                    history |= {"status": "unreliable", "reason": "kernel below 1 ms"}
+                history_verdicts[name] = history
+        control = judge(results, "control", CONTROL_CASE[0], "control", "base", shifts)
+        return case_verdicts, history_verdicts, control
+
+    case_verdicts, history_verdicts, control = verdicts(results, shifts, set(history_of))
+    for name, verdict in case_verdicts.items():
+        reference = ratios(results.get(("main", name, 0), []), "candidate", "reference")
+        verdict["reference_percent"] = percent(trimmed_mean(reference)) if reference else None
+
+    flagged = lambda verdict: verdict["status"] in ("slower", "faster")
+    retest = {name for name, verdict in case_verdicts.items() if flagged(verdict)}
+    retest_history = {name for name, verdict in history_verdicts.items() if flagged(verdict)}
+    retest_control = flagged(control)
+    if retest or retest_history or retest_control:
+        second_seed = workspace.new_seed()
+        report["settings"]["confirmation_seed"] = second_seed
+        log(f"retesting {len(retest | retest_history)} cases on new layouts")
+        second_labels = {f"history {history_of[name]}": history_sides[history_of[name]] for name in retest_history}
+        second_images, second_info = build_images(workspace, {**sides, **second_labels}, second_seed,
+                                                  run / "confirm", log)
+        second_images["control"] = control_images(second_images["base"], run / "confirm" / "control")
+        second_shifts = [entry["shift"] for entry in second_info["base"]]
+        selected = [name for name in names if name in retest | retest_history]
+        second = measure_units(units_for(selected, retest_history, False, retest_control), second_images, ROUNDS,
+                               rng, measure, machine, measure_args, checksums)
+        second_cases, second_history, second_control = verdicts(second, second_shifts, retest_history)
+        for name in retest:
+            case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
+                "reference_percent": case_verdicts[name]["reference_percent"]}
+        for name in retest_history:
+            history_verdicts[name] = confirm(history_verdicts[name], second_history[name])
+        if retest_control:
+            control = confirm(control, second_control)
+
+    report["cases"] = [{"name": name, "size": size, **case_verdicts[name]} for name, size in cases]
+    report["control"] = control
+    report["history"]["comparisons"] = [
+        {"revision": workspace.revision(rev), "tree": workspace.measured(rev),
+         "cases": [{"name": name, **history_verdicts[name]} for name in group]}
+        for rev, group in history_groups.items()]
+    product_faster = any(case["status"] == "faster" for case in report["cases"])
+    report["compile"] = compile_verdicts(times, base_tree, candidate_tree, frozen_tree, product_faster)
+    report["size"]["status"] = size_status(base_bytes, candidate_bytes, all(level["ok"] for level in report["compile"]))
+    history_items = [case for comparison in report["history"]["comparisons"] for case in comparison["cases"]]
+    return overall(report["cases"], history_items, control, report["compile"], report["size"]["status"])
+
+
+def main(argv=None, measure=measurement, workspace=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", help="base revision (HEAD, or HEAD^ when the working tree matches HEAD)")
+    parser.add_argument("--candidate", help="candidate revision (the working tree by default)")
+    parser.add_argument("--case", action="append", choices=list(SIZES), help="measure only this case")
+    parser.add_argument("--skip-history", action="store_true",
+                        help="skip the comparison with the latest recorded gain of each case on origin/main")
+    args = parser.parse_args(argv)
+    workspace = workspace or Workspace()
+    run = new_run(workspace.cache)
+    log = lambda message: print(f"performance: {message}", file=sys.stderr, flush=True)
+    report = {"schema": records.SCHEMA, "verdict": None, "exit_code": None, "branch": None,
+              "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "time": None,
+              "host": host_info(), "tool": tool_info(), "settings": {}, "cases": [], "control": {},
+              "history": {"skipped": True, "comparisons": []}, "compile": [], "size": {}, "digests": {},
+              "interrupted": False, "error": None, "record": None}
+    report_path = run / "report.json"
+    log(f"report: {report_path}")
+    try:
+        verdict = gate(args, workspace, measure, run, report, log)
+    except KeyboardInterrupt:
+        report["interrupted"] = True
+        report_path.write_text(json.dumps(report, indent=1) + "\n")
+        log("interrupted; no record was written")
+        return 130
+    except (BuildError, GateFailure, subprocess.CalledProcessError, OSError, ValueError) as error:
+        verdict = "failed" if isinstance(error, GateFailure) else "unreliable"
+        report |= {"verdict": verdict, "exit_code": EXIT_CODES[verdict], "error": str(error)}
+        report_path.write_text(json.dumps(report, indent=1) + "\n")
+        log(f"{verdict}: {error}")
+        return EXIT_CODES[verdict]
+    report |= {"verdict": verdict, "exit_code": EXIT_CODES[verdict],
+               "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if args.candidate is None and not args.case:
+        record = {key: report[key] for key in RECORD_KEYS}
+        problems = records.validate_record(record)
+        if problems:
+            report["error"] = "record not written: " + "; ".join(problems)
+        else:
+            path = records.write_record(record, workspace.root)
+            report["record"] = str(path.relative_to(workspace.root))
+    report_path.write_text(json.dumps(report, indent=1) + "\n")
+    print(summary(report))
+    if report["record"]:
+        print(f"record: {report['record']}")
+    elif report["error"]:
+        print(report["error"])
+    return report["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

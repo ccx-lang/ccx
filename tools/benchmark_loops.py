@@ -14,6 +14,7 @@ from time import perf_counter_ns
 from benchmark_bootstrap import text_size
 from benchmark_pair import (HostLoad, add_regression_options, case_arg, cpu_availability, excluded, file_info,
                             measure_pairs, resolve_runner, validate_regression_options)
+from performance_build import bench_manifest
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -186,6 +187,42 @@ def manifest_sources(manifest):
             if (fields := line.split()) and fields[0] == "module"]
 
 
+def build_reference(compiler, tool_root, compiler_root, target, output, clang="clang"):
+    """Build the C reference of the integer workloads: COMPILER projects the workloads of TOOL_ROOT to
+    host C with the runtime and target package of COMPILER_ROOT, and Clang compiles them at -O2."""
+    tool_root, output = Path(tool_root), Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    target_file = Path(compiler_root) / "targets" / f"{target}.target"
+    reference_manifest = output / "integer-c.build"
+    reference_source = output / "integer-c.c"
+    managed_manifest = output / "integer-managed-host.build"
+    managed_source = output / "integer-managed-c.c"
+    reference_runtime = tool_root / "benchmarks/integer_posix.c"
+    reference_manifest.write_text(f"target {target_file}\nmodule benchmarks.integer {tool_root}/benchmarks/integer.ccx\n"
+                                  "entry benchmarks.integer\n")
+    managed_manifest.write_text(bench_manifest(tool_root / "benchmarks/integer_managed_host.build", tool_root,
+                                               compiler_root, target, None))
+    project = [str(compiler), "build", str(reference_manifest), "--emit=host-c", "-o", str(reference_source)]
+    subprocess.run(project, cwd=compiler_root, check=True)
+    project_managed = [str(compiler), "build", str(managed_manifest), "--emit=host-c", "-o", str(managed_source)]
+    subprocess.run(project_managed, cwd=compiler_root, check=True)
+    found = shutil.which(clang)
+    if not found:
+        raise ValueError(f"C compiler not found: {clang}")
+    found = Path(found).resolve(strict=True)
+    image = output / "reference-c"
+    command = [str(found), "-std=c11", "-O2", str(reference_source), str(managed_source), str(reference_runtime),
+               "-o", str(image)]
+    subprocess.run(command, cwd=compiler_root, check=True)
+    inputs = [file_info(path) for path in (reference_manifest, reference_source, managed_manifest, managed_source,
+                                           reference_runtime)]
+    sources = [line.split()[2] for line in managed_manifest.read_text().splitlines() if line.startswith("module ")]
+    inputs.extend(file_info(Path(path)) for path in sources)
+    compiler_info = file_info(found) | {"projection": project, "managed_projection": project_managed, "build": command,
+                                         "version": capture(found, "--version")}
+    return {"image": image, "inputs": inputs, "compiler": compiler_info}
+
+
 def benchmark_integer(args, parser):
     system, machine, emulator = INTEGER_TARGETS[args.integer_target]
     if platform.system() != system:
@@ -228,38 +265,13 @@ def benchmark_integer(args, parser):
             "build": command, "opt": opt, "elapsed_ns": perf_counter_ns() - begin,
         }
     if args.performance_gate:
+        reference = build_reference(args.compiler.resolve(strict=True), ROOT, ROOT, args.integer_target,
+                                    args.output, args.clang)
+        paths["reference"] = reference["image"]
         inputs = metadata["inputs"]
-        reference_manifest = args.output / "integer-c.build"
-        reference_source = args.output / "integer-c.c"
-        managed_manifest = Path("benchmarks/integer_managed_host.build")
-        managed_source = args.output / "integer-managed-c.c"
-        reference_runtime = ROOT / "benchmarks/integer_posix.c"
-        reference_manifest.write_text(f"target {target_file}\nmodule benchmarks.integer benchmarks/integer.ccx\n"
-                                      "entry benchmarks.integer\n")
-        project = [str(args.compiler.resolve(strict=True)), "build", str(reference_manifest), "--emit=host-c",
-                   "-o", str(reference_source)]
-        subprocess.run(project, cwd=ROOT, check=True)
-        project_managed = [project[0], "build", str(managed_manifest), f"--target-file={target_file}",
-                           "--emit=host-c", "-o", str(managed_source)]
-        subprocess.run(project_managed, cwd=ROOT, check=True)
-        clang = shutil.which(args.clang)
-        if not clang:
-            raise ValueError(f"C compiler not found: {args.clang}")
-        clang = Path(clang).resolve(strict=True)
-        paths["reference"] = args.output / "reference-c"
-        command = [str(clang), "-std=c11", "-O2", str(reference_source), str(managed_source), str(reference_runtime),
-                   "-o", str(paths["reference"])]
-        subprocess.run(command, cwd=ROOT, check=True)
-        inputs.extend(file_info(path) for path in (reference_manifest, reference_source, managed_source, reference_runtime))
         recorded = {entry["path"] for entry in inputs}
-        for path in (managed_manifest, *manifest_sources(managed_manifest)):
-            path = ROOT / path
-            if str(path) not in recorded:
-                inputs.append(file_info(path))
-        metadata["compilers"]["reference"] = file_info(clang) | {
-            "projection": project, "managed_projection": project_managed,
-            "build": command, "version": capture(clang, "--version"),
-        }
+        inputs.extend(entry for entry in reference["inputs"] if entry["path"] not in recorded)
+        metadata["compilers"]["reference"] = reference["compiler"]
     return measure_pairs(paths, args, metadata)
 
 
