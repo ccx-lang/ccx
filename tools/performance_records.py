@@ -3,18 +3,21 @@
 
 Each commit that changes src/, targets/ or runtime/ adds one record under performance/records/,
 measured against its parent. The measured tree of a commit is its tree without the top-level
-performance/ directory, so adding the record does not change what was measured.
+performance/ directory, so adding the record does not change what was measured. The commands check
+staged changes (pre-commit), pushed branches (pre-push) and pull requests (CI).
 """
 
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 from performance_build import FROZEN_REVISION
-from performance_verdict import EXIT_CODES
+from performance_verdict import EXIT_CODES, PASSING, allowed_verdicts
 
 RECORD_DIR = "performance/records"
 SCHEMA = 1
@@ -24,6 +27,8 @@ REQUIRED = ("schema", "verdict", "exit_code", "branch", "time", "base", "candida
             "settings", "cases", "control", "history", "compile", "size", "digests")
 OBJECT_ID = re.compile(r"[0-9a-f]{40}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+SEPARATE = "workload or gate changes need a separate branch from code changes"
 
 
 def git(*args, repo=None, env=None, input=None):
@@ -117,3 +122,147 @@ def history_best(main, cases, repo=None):
                     best.setdefault(case["name"], commit)
     return {case: best.get(case, FROZEN_REVISION) for case in cases}
 
+
+def changes(parent, new, repo=None):
+    """(status, path) of every file that differs between PARENT (None: the empty tree) and NEW."""
+    output = git("diff", "--name-status", "--no-renames", parent or EMPTY_TREE, new, repo=repo)
+    return [tuple(line.split("\t", 1)) for line in output.splitlines() if line]
+
+
+def check_change(parent, new, branch, *, staged, require_history, repo=None):
+    """Problems of the change from PARENT to NEW (a commit, or the staged tree when STAGED)."""
+    label = "staged change" if staged else new[:12]
+    status = changes(parent, new, repo)
+    paths = [path for _, path in status]
+    errors, added = [], []
+    for kind, path in status:
+        if not path.startswith(RECORD_DIR + "/"):
+            continue
+        if kind != "A":
+            errors.append(f"{label}: records are append-only; {path} was changed or removed")
+            continue
+        try:
+            record = json.loads(git("show", f"{new}:{path}", repo=repo))
+        except ValueError:
+            errors.append(f"{label}: {path} is not JSON")
+            continue
+        problems = validate_record(record)
+        errors += [f"{label}: {path}: {problem}" for problem in problems]
+        if not problems:
+            added.append(record)
+    code = any(path.startswith(CODE_PATHS) for path in paths)
+    if code and any(path.startswith(GATE_PATHS) for path in paths):
+        errors.append(f"{label}: {SEPARATE}")
+    allowed = allowed_verdicts(branch)
+    if staged and branch.startswith("size-opt-"):
+        # A size-opt- branch keeps local backups, so its commits pass with any passing verdict.
+        allowed = PASSING
+    if not code or allowed is None:
+        return errors
+    base_tree = measured_tree(parent, repo=repo) if parent else EMPTY_TREE
+    candidate_tree = measured_tree(new, repo=repo)
+    matching = [record for record in added
+                if record["candidate"]["tree"] == candidate_tree and record["base"]["tree"] == base_tree]
+    if not matching:
+        errors.append(f"{label}: no performance record for this change; run make performance and commit the "
+                      f"record with it")
+        return errors
+    record = max(matching, key=lambda item: item["time"])
+    if record["verdict"] not in allowed:
+        where = branch or "a detached HEAD"
+        errors.append(f"{label}: verdict {record['verdict']} may not be committed on {where}; "
+                      f"allowed: {', '.join(sorted(allowed)) or 'none'}")
+    if require_history and record["history"]["skipped"]:
+        errors.append(f"{label}: head record lacks the historical comparison; run make performance without "
+                      f"--skip-history")
+    return errors
+
+
+def check_range(base, head, branch, repo=None):
+    """Problems of the commits of BRANCH from BASE to HEAD."""
+    if branch.startswith("size-opt-"):
+        return [f"{branch}: size-opt- branches are local backups and are never pushed"]
+    if allowed_verdicts(branch) is None:
+        return []
+    try:
+        base = git("rev-parse", "--verify", f"{base}^{{commit}}", repo=repo)
+        head = git("rev-parse", "--verify", f"{head}^{{commit}}", repo=repo)
+    except subprocess.CalledProcessError:
+        return [f"cannot resolve {base} or {head}; run git fetch origin main"]
+    if git("rev-list", "--merges", f"{base}..{head}", repo=repo):
+        return [f"{branch}: the branch has merge commits; rebase onto origin/main"]
+    commits = git("rev-list", "--reverse", f"{base}..{head}", repo=repo).split()
+    errors = []
+    for commit in commits:
+        parents = git("rev-list", "--parents", "-n", "1", commit, repo=repo).split()[1:]
+        errors += check_change(parents[0] if parents else None, commit, branch, staged=False,
+                               require_history=commit == commits[-1], repo=repo)
+    fork = git("merge-base", base, head, repo=repo)
+    paths = [path for _, path in changes(fork, head, repo)]
+    if (any(path.startswith(CODE_PATHS) for path in paths) and any(path.startswith(GATE_PATHS) for path in paths)
+            and not any(error.endswith(SEPARATE) for error in errors)):
+        errors.append(f"{branch}: {SEPARATE}")
+    return errors
+
+
+def check_push(lines, repo=None):
+    """Problems of the branches in pre-push input LINES (local_ref local_sha remote_ref remote_sha)."""
+    errors = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 4:
+            continue
+        _, local_sha, remote_ref, _ = fields
+        if not remote_ref.startswith("refs/heads/") or set(local_sha) == {"0"}:
+            continue
+        branch = remote_ref[len("refs/heads/"):]
+        if branch.startswith("size-opt-") or allowed_verdicts(branch) is None:
+            errors += check_range(local_sha, local_sha, branch, repo=repo)
+            continue
+        try:
+            main = git("rev-parse", "--verify", "origin/main^{commit}", repo=repo)
+        except subprocess.CalledProcessError:
+            errors.append("origin/main is missing; run git fetch origin main")
+            continue
+        errors += check_range(git("merge-base", local_sha, main, repo=repo), local_sha, branch, repo=repo)
+    return errors
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    tree = commands.add_parser("measured-tree", help="print the measured tree of TREEISH")
+    tree.add_argument("treeish")
+    commands.add_parser("check-staged", help="check the staged change (pre-commit)")
+    push = commands.add_parser("check-push", help="check the pushed branches read from standard input (pre-push)")
+    push.add_argument("remote")
+    push.add_argument("url")
+    span = commands.add_parser("check-range", help="check the commits of a pull request")
+    span.add_argument("--base", required=True)
+    span.add_argument("--head", required=True)
+    span.add_argument("--branch", required=True)
+    args = parser.parse_args(argv)
+    if args.command == "measured-tree":
+        print(measured_tree(args.treeish))
+        return 0
+    if args.command == "check-staged":
+        try:
+            parent = git("rev-parse", "--verify", "-q", "HEAD^{commit}")
+        except subprocess.CalledProcessError:
+            parent = None
+        try:
+            branch = git("symbolic-ref", "-q", "--short", "HEAD")
+        except subprocess.CalledProcessError:
+            branch = ""
+        errors = check_change(parent, git("write-tree"), branch, staged=True, require_history=False)
+    elif args.command == "check-push":
+        errors = check_push(sys.stdin.read().splitlines())
+    else:
+        errors = check_range(args.base, args.head, args.branch)
+    for error in errors:
+        print(f"performance records: {error}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

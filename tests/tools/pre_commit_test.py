@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Checks that tools/hooks/pre-commit accepts a recorded tree or a change to Markdown files only, whose
-staged change fragments it checks."""
+staged change fragments it checks, and that a staged code change carries its performance record."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "tools" / "hooks" / "pre-commit"
+TOOLS = ("performance_records.py", "performance_build.py", "performance_verdict.py", "benchmark_bootstrap.py")
+sys.path.insert(0, str(ROOT / "tools"))
+from performance_records import measured_tree
+sys.path.insert(0, str(ROOT / "tests" / "tools"))
+from performance_records_test import sample_record
 
 
-class PreCommitTest(unittest.TestCase):
+class HookRepository(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -23,6 +31,9 @@ class PreCommitTest(unittest.TestCase):
         self.git("init", "-q")
         self.write("README.md", "readme\n")
         self.write("src/main.c", "int main(void) { return 0; }\n")
+        # The hook runs the record tool of the working tree.
+        for name in TOOLS:
+            self.write(f"tools/{name}", (ROOT / "tools" / name).read_text())
 
     def git(self, *arguments):
         return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *arguments],
@@ -45,6 +56,26 @@ class PreCommitTest(unittest.TestCase):
             self.assertIn("has not passed make quality", result.stderr)
         return result.returncode
 
+
+    def record_quality(self):
+        """Record that the measured tree of the staged tree passed the gate."""
+        records = self.repo / ".git" / "ccx-quality"
+        records.mkdir(exist_ok=True)
+        (records / measured_tree(self.git("write-tree").strip(), repo=self.repo)).write_text("report test\n")
+
+    def stage_record(self, verdict="neutral", candidate_tree=None):
+        """Stage a performance record of the staged code change against HEAD."""
+        record = sample_record(verdict=verdict, exit_code={"neutral": 3, "slower": 1}[verdict])
+        record["base"]["tree"] = measured_tree("HEAD", repo=self.repo)
+        record["candidate"]["tree"] = candidate_tree or measured_tree(self.git("write-tree").strip(), repo=self.repo)
+        self.write("performance/records/20261219T000000Z-x.json", json.dumps(record))
+        self.git("add", "-A")
+
+    def staged_hook(self):
+        return subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
+
+
+class PreCommitTest(HookRepository):
     def test_accepts_changes_to_markdown_files_only(self):
         self.commit()
         self.write("README.md", "changed\n")
@@ -59,12 +90,56 @@ class PreCommitTest(unittest.TestCase):
 
     def test_accepts_a_recorded_tree(self):
         self.commit()
+        self.write("tests/check.sh", "exit 0\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.assertEqual(self.hook(), 0)
+
+    def test_refuses_a_code_change_without_a_performance_record(self):
+        self.commit()
         self.write("src/main.c", "int main(void) { return 1; }\n")
         self.git("add", "-A")
-        records = self.repo / ".git" / "ccx-quality"
-        records.mkdir()
-        (records / self.git("write-tree").strip()).write_text("report test\n")
-        self.assertEqual(self.hook(), 0)
+        self.record_quality()
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no performance record", result.stderr)
+
+    def test_accepts_a_code_change_with_its_record(self):
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.stage_record()
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_quality_record_is_keyed_by_the_measured_tree(self):
+        # The gate ran before make performance added the record, so the staged tree differs from
+        # the tree the gate saw only by performance/.
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.stage_record()
+        self.assertNotEqual(self.git("write-tree").strip(), measured_tree(self.git("write-tree").strip(),
+                                                                            repo=self.repo))
+        self.assertEqual(self.staged_hook().returncode, 0)
+
+    def test_refuses_a_record_of_another_change(self):
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.stage_record(candidate_tree="0" * 40)
+        self.assertIn("no performance record", self.staged_hook().stderr)
+
+    def test_refuses_a_slower_record(self):
+        self.commit()
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.stage_record(verdict="slower")
+        self.assertIn("slower", self.staged_hook().stderr)
 
     def test_refuses_a_source_renamed_to_markdown(self):
         self.commit()
@@ -87,6 +162,30 @@ class PreCommitTest(unittest.TestCase):
         self.write("changes/feature.md", "- 文档 | 新增 | 内容。\n")
         result = subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.hook(), 0)
+
+
+class QualityRecordTest(HookRepository):
+    """The gate records the tree that the hook looks up."""
+
+    def record_pass(self):
+        import quality_gate
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        with mock.patch.object(quality_gate, "ROOT", self.repo), mock.patch.dict(os.environ, environment, clear=True):
+            tree = quality_gate.content_tree()
+            # make performance writes its record while or after the gate runs.
+            self.write("performance/records/20261219T000000Z-x.json", json.dumps(sample_record()))
+            quality_gate.record_pass(tree, "report")
+        return tree
+
+    def test_gate_records_the_measured_tree(self):
+        self.commit()
+        self.write("tests/check.sh", "exit 1\n")
+        self.write("performance/records/20261218T000000Z-y.json", json.dumps(sample_record()))
+        tree = self.record_pass()
+        records = self.repo / ".git" / "ccx-quality"
+        self.assertEqual([path.name for path in records.iterdir()], [measured_tree(tree, repo=self.repo)])
+        self.assertNotEqual(measured_tree(tree, repo=self.repo), tree)
         self.assertEqual(self.hook(), 0)
 
 
