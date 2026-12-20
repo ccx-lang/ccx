@@ -342,6 +342,15 @@ class ParallelTest(unittest.TestCase):
         self.assertIn(0, started)
         self.assertEqual(sorted(finished), sorted(started))
 
+    def test_no_work_begins_until_every_worker_has_started(self):
+        # A workload can die, and Ctrl-C can arrive, as soon as work begins. An interrupt inside
+        # Thread.start can leave its startup lock held: the run then hung, or raised RuntimeError
+        # instead of ending as interrupted. Work waits until the gate has started every worker.
+        before = threading.active_count()
+        alive = []
+        run_jobs(range(32), 32, lambda item: alive.append(threading.active_count() - before))
+        self.assertEqual(alive[0], 32)
+
     def test_default_jobs_use_half_the_performance_cores_up_to_four(self):
         self.assertEqual([default_jobs(cores) for cores in (0, 1, 2, 4, 6, 8, 10, 16)], [1, 1, 1, 2, 3, 4, 4, 4])
 
