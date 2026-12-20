@@ -204,12 +204,16 @@ def performance_cores():
 
 def run_jobs(items, jobs, work):
     """Call WORK on each of ITEMS from JOBS threads. The first error stops further items and is raised
-    once the running items end; an interrupt takes precedence over the errors it causes in workers."""
+    once the running items end; an interrupt takes precedence over the errors it causes in workers.
+    No item starts before every thread has: an interrupt inside Thread.start can leave its startup
+    lock held, and the run would then hang instead of ending as interrupted."""
     items = iter(items)
     lock = threading.Lock()
     errors = []
+    go = threading.Event()
 
     def worker():
+        go.wait()
         while not errors:
             with lock:
                 item = next(items, None)
@@ -224,10 +228,12 @@ def run_jobs(items, jobs, work):
     try:
         for thread in threads:
             thread.start()
+        go.set()
         for thread in threads:
             thread.join()
     except KeyboardInterrupt:
         errors.append(KeyboardInterrupt())
+        go.set()
         for thread in threads:
             if thread.ident is not None:
                 thread.join()
