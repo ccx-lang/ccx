@@ -19,7 +19,6 @@ PYTHON ?= python3
 QUALITY_ARGS ?=
 COVERAGE_SEED ?=
 COVERAGE_TARGET ?= riscv64-linux-lp64
-PERF_OUTPUT ?= build/performance
 PERF_ARGS ?=
 # make check runs the native unit tests and the test framework's own tests. The mutation scores
 # run in make quality, or here with CCX_NATIVE_SCOPE=full.
@@ -81,6 +80,10 @@ build/unit: $(UNIT_VIEWS) $(CORE_SOURCES) $(addsuffix .deps.h,$(UNIT_VIEWS) $(CO
 check: ccx build/unit
 	./build/unit
 	$(PYTHON) tests/tools/benchmark_pair_test.py
+	$(PYTHON) tests/tools/performance_verdict_test.py
+	$(PYTHON) tests/tools/performance_build_test.py
+	$(PYTHON) tests/tools/performance_records_test.py
+	$(PYTHON) tests/tools/performance_gate_test.py
 	sh tests/check.sh ./ccx
 	sh tests/installed_targets.sh ./ccx
 	sh tests/macho.sh ./ccx
@@ -101,10 +104,7 @@ quality:
 	$(PYTHON) tools/quality_gate.py $(QUALITY_ARGS)
 
 performance:
-	@test -n "$(BASELINE_CCX)" && test -n "$(CANDIDATE_CCX)" || \
-		{ echo "Set BASELINE_CCX and CANDIDATE_CCX to the two compiler binaries." >&2; exit 2; }
-	$(PYTHON) tools/benchmark_loops.py "$(BASELINE_CCX)" "$(PERF_OUTPUT)" \
-		--compare-compiler "$(CANDIDATE_CCX)" --performance-gate $(PERF_ARGS)
+	$(PYTHON) tools/performance_gate.py $(if $(BASE),--base "$(BASE)") $(if $(CANDIDATE),--candidate "$(CANDIDATE)") $(PERF_ARGS)
 
 coverage-native:
 	sh tools/coverage_check.sh "$(COVERAGE_SEED)" "$(COVERAGE_TARGET)" "$(PYTHON)"

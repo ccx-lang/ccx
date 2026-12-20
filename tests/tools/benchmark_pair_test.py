@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the performance gate with fixed timing samples."""
+"""Check paired benchmark measurement with fixed timing samples, and that the slowdown budget gate is gone."""
 
 from contextlib import redirect_stdout
 from io import StringIO
@@ -15,15 +15,20 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from benchmark_pair import assess_regression, measure_pairs, run_workload, sample_order
+from benchmark_pair import measure_pairs, run_workload, sample_order
 
 
 class BenchmarkPairTest(unittest.TestCase):
-    def test_uncertain_or_unavailable_timing_does_not_pass(self):
-        for values in ([115] * 6, [104] * 4 + [106] * 5, [105] * 9, [95] * 5 + [0] * 4):
-            with self.subTest(values=values):
-                rows = [{"before": {"cpu_ns": 100}, "after": {"cpu_ns": value}} for value in values]
-                self.assertEqual(assess_regression(rows, "cpu_ns", 5, 7)["status"], "inconclusive")
+    def test_budget_option_is_gone(self):
+        # tools/performance_gate.py judges performance; these tools only measure.
+        for tool, arguments in (("benchmark_pair.py", ["a", "b", "out", "--case", "fib=1", "--max-slowdown-percent", "5"]),
+                                ("benchmark_pair.py", ["a", "b", "out", "--case", "fib=1", "--min-pairs", "7"]),
+                                ("benchmark_loops.py", ["ccx", "out", "--performance-gate"])):
+            with self.subTest(tool=tool, arguments=arguments):
+                result = subprocess.run([sys.executable, str(ROOT / "tools" / tool), *arguments], cwd=ROOT,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("unrecognized arguments", result.stderr)
 
     def test_three_images_take_each_position(self):
         labels = ("before", "after", "reference")
@@ -38,7 +43,7 @@ class BenchmarkPairTest(unittest.TestCase):
                 image.write_bytes(b"benchmark fixture")
             args = SimpleNamespace(runner=None, min_idle=.3, max_idle_delta=.15, max_swapins=128,
                                    min_sample_ms=0, repetitions=1, runs=7, thread_cpu=True, output=root,
-                                   case=[("faster", "10"), ("slower", "10")], max_slowdown_percent=5, min_pairs=7)
+                                   case=[("faster", "10"), ("slower", "10")])
             machine = SimpleNamespace(memory=lambda: {"Swapins": 0, "Swapouts": 0})
 
             def time_case(command, *unused):
@@ -66,13 +71,14 @@ class BenchmarkPairTest(unittest.TestCase):
                 exit_code = measure_pairs(paths, args, {})
             return exit_code, json.loads((root / "report.json").read_text())
 
-    def test_large_gain_does_not_hide_a_regression(self):
+    def test_measure_pairs_only_reports(self):
         exit_code, report = self.measure(42)
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(report["gate"]["exit_code"], 1)
+        self.assertEqual(exit_code, 0)
+        self.assertNotIn("gate", report)
         fast, slow = report["cases"]
-        self.assertEqual(fast["gate"]["status"], "within_budget")
-        self.assertEqual(slow["gate"]["status"], "regression")
+        self.assertNotIn("gate", fast)
+        self.assertNotIn("gate", slow)
+        self.assertEqual(fast["summary"]["thread_cpu_ns"]["after"], 60)
         self.assertEqual(slow["summary"]["thread_cpu_ns"]["after_over_c"], 1.5)
 
     def test_reference_c_has_to_produce_the_same_checksum(self):
@@ -80,10 +86,10 @@ class BenchmarkPairTest(unittest.TestCase):
 
     def test_reference_c_needs_positive_cpu_time(self):
         exit_code, report = self.measure(42, reference_time=0)
-        self.assertEqual(exit_code, 2)
-        case = report["cases"][0]
-        self.assertEqual(case["gate"]["valid_pairs"], 0)
-        self.assertIn("nonpositive benchmark CPU time", case["pairs"][1]["excluded"])
+        self.assertEqual(exit_code, 0)
+        summary = report["cases"][0]["summary"]["thread_cpu_ns"]
+        self.assertEqual(summary["reference"], 0)
+        self.assertNotIn("after_over_c", summary)
 
     def test_timeout_identifies_the_workload_and_variant(self):
         report = self.measure(42, timeout_candidate=True)

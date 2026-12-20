@@ -1058,8 +1058,13 @@ def run(args, report):
     env = native_environment(env)
     command([unit], report / "unit.log", env)
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
-                 "tests/tools/pre_commit_test.py", "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
-                 "tests/tools/c_view_test.py", "tests/tools/benchmark_pair_test.py"):
+                 "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
+                 "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
+                 "tests/tools/c_view_test.py", "tests/tools/benchmark_pair_test.py",
+                 "tests/tools/performance_verdict_test.py",
+                 "tests/tools/performance_build_test.py",
+                 "tests/tools/performance_records_test.py",
+                 "tests/tools/performance_gate_test.py"):
         command([sys.executable, test], report / "bootstrap-tools.log", env)
     command([sys.executable, "tools/changelog.py", "check"], report / "bootstrap-tools.log", env)
     command([sys.executable, "tests/tools/install_test.py"], report / "install.log", env)
@@ -1175,18 +1180,24 @@ def content_tree():
 
 
 def record_pass(tree, report):
-    """Record that TREE passed, for tools/hooks/pre-commit in any worktree of this repository."""
+    """Record that TREE passed, for tools/hooks/pre-commit in any worktree of this repository.
+
+    The record names the measured tree, TREE without the top-level performance/ directory, so a
+    performance record that `make performance` adds later keeps the pass."""
+    from performance_records import measured_tree
     common = git_output("rev-parse", "--git-common-dir")
     if not tree or not common:
         print("No commit record: the sources are not in a git repository", flush=True)
         return
-    if content_tree() != tree:
+    measured = measured_tree(tree, repo=ROOT)
+    content = content_tree()
+    if not content or measured_tree(content, repo=ROOT) != measured:
         print("No commit record: the working tree changed while the gate ran", flush=True)
         return
     records = (ROOT / common).resolve() / "ccx-quality"
     records.mkdir(exist_ok=True)
-    (records / tree).write_text(f"report {report}\nhead {git_output('rev-parse', 'HEAD')}\n")
-    print(f"Recorded passing tree {tree}", flush=True)
+    (records / measured).write_text(f"report {report}\nhead {git_output('rev-parse', 'HEAD')}\n")
+    print(f"Recorded passing tree {measured}", flush=True)
 
 
 def main():

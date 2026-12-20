@@ -12,8 +12,9 @@ import subprocess
 from time import perf_counter_ns
 
 from benchmark_bootstrap import text_size
-from benchmark_pair import (HostLoad, add_regression_options, case_arg, cpu_availability, excluded, file_info,
-                            measure_pairs, resolve_runner, validate_regression_options)
+from benchmark_pair import (HostLoad, add_timeout_option, case_arg, cpu_availability, excluded, file_info,
+                            measure_pairs, resolve_runner, validate_timeout_option)
+from performance_build import bench_manifest
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -186,6 +187,42 @@ def manifest_sources(manifest):
             if (fields := line.split()) and fields[0] == "module"]
 
 
+def build_reference(compiler, tool_root, compiler_root, target, output, clang="clang"):
+    """Build the C reference of the integer workloads: COMPILER projects the workloads of TOOL_ROOT to
+    host C with the runtime and target package of COMPILER_ROOT, and Clang compiles them at -O2."""
+    tool_root, output = Path(tool_root), Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    target_file = Path(compiler_root) / "targets" / f"{target}.target"
+    reference_manifest = output / "integer-c.build"
+    reference_source = output / "integer-c.c"
+    managed_manifest = output / "integer-managed-host.build"
+    managed_source = output / "integer-managed-c.c"
+    reference_runtime = tool_root / "benchmarks/integer_posix.c"
+    reference_manifest.write_text(f"target {target_file}\nmodule benchmarks.integer {tool_root}/benchmarks/integer.ccx\n"
+                                  "entry benchmarks.integer\n")
+    managed_manifest.write_text(bench_manifest(tool_root / "benchmarks/integer_managed_host.build", tool_root,
+                                               compiler_root, target, None))
+    project = [str(compiler), "build", str(reference_manifest), "--emit=host-c", "-o", str(reference_source)]
+    subprocess.run(project, cwd=compiler_root, check=True)
+    project_managed = [str(compiler), "build", str(managed_manifest), "--emit=host-c", "-o", str(managed_source)]
+    subprocess.run(project_managed, cwd=compiler_root, check=True)
+    found = shutil.which(clang)
+    if not found:
+        raise ValueError(f"C compiler not found: {clang}")
+    found = Path(found).resolve(strict=True)
+    image = output / "reference-c"
+    command = [str(found), "-std=c11", "-O2", str(reference_source), str(managed_source), str(reference_runtime),
+               "-o", str(image)]
+    subprocess.run(command, cwd=compiler_root, check=True)
+    inputs = [file_info(path) for path in (reference_manifest, reference_source, managed_manifest, managed_source,
+                                           reference_runtime)]
+    sources = [line.split()[2] for line in managed_manifest.read_text().splitlines() if line.startswith("module ")]
+    inputs.extend(file_info(Path(path)) for path in sources)
+    compiler_info = file_info(found) | {"projection": project, "managed_projection": project_managed, "build": command,
+                                         "version": capture(found, "--version")}
+    return {"image": image, "inputs": inputs, "compiler": compiler_info}
+
+
 def benchmark_integer(args, parser):
     system, machine, emulator = INTEGER_TARGETS[args.integer_target]
     if platform.system() != system:
@@ -195,7 +232,7 @@ def benchmark_integer(args, parser):
     if args.rustc or (args.compare_compiler is None and args.compare_level is None):
         parser.error("integer comparison requires --compare-compiler or --compare-level")
     workload_cases = INTEGER_CASES + EXTENDED_CASES
-    args.case = args.case or (workload_cases if args.performance_gate else INTEGER_CASES)
+    args.case = args.case or INTEGER_CASES
     if any(case not in dict(workload_cases) for case, _ in args.case):
         parser.error("unknown integer workload")
     args.runner = args.runner or (emulator if machine != platform.machine() else None)
@@ -227,39 +264,6 @@ def benchmark_integer(args, parser):
         metadata["compilers"][label] = file_info(compiler) | {
             "build": command, "opt": opt, "elapsed_ns": perf_counter_ns() - begin,
         }
-    if args.performance_gate:
-        inputs = metadata["inputs"]
-        reference_manifest = args.output / "integer-c.build"
-        reference_source = args.output / "integer-c.c"
-        managed_manifest = Path("benchmarks/integer_managed_host.build")
-        managed_source = args.output / "integer-managed-c.c"
-        reference_runtime = ROOT / "benchmarks/integer_posix.c"
-        reference_manifest.write_text(f"target {target_file}\nmodule benchmarks.integer benchmarks/integer.ccx\n"
-                                      "entry benchmarks.integer\n")
-        project = [str(args.compiler.resolve(strict=True)), "build", str(reference_manifest), "--emit=host-c",
-                   "-o", str(reference_source)]
-        subprocess.run(project, cwd=ROOT, check=True)
-        project_managed = [project[0], "build", str(managed_manifest), f"--target-file={target_file}",
-                           "--emit=host-c", "-o", str(managed_source)]
-        subprocess.run(project_managed, cwd=ROOT, check=True)
-        clang = shutil.which(args.clang)
-        if not clang:
-            raise ValueError(f"C compiler not found: {args.clang}")
-        clang = Path(clang).resolve(strict=True)
-        paths["reference"] = args.output / "reference-c"
-        command = [str(clang), "-std=c11", "-O2", str(reference_source), str(managed_source), str(reference_runtime),
-                   "-o", str(paths["reference"])]
-        subprocess.run(command, cwd=ROOT, check=True)
-        inputs.extend(file_info(path) for path in (reference_manifest, reference_source, managed_source, reference_runtime))
-        recorded = {entry["path"] for entry in inputs}
-        for path in (managed_manifest, *manifest_sources(managed_manifest)):
-            path = ROOT / path
-            if str(path) not in recorded:
-                inputs.append(file_info(path))
-        metadata["compilers"]["reference"] = file_info(clang) | {
-            "projection": project, "managed_projection": project_managed,
-            "build": command, "version": capture(clang, "--version"),
-        }
     return measure_pairs(paths, args, metadata)
 
 
@@ -268,7 +272,7 @@ def main():
     parser.add_argument("compiler", type=Path)
     parser.add_argument("output", type=Path, help="new directory for binaries, disassembly, and report.json")
     parser.add_argument("--elements", type=int, default=1_000_000)
-    parser.add_argument("--runs", type=int, help="timed rounds per case (9 by default, 12 for the performance gate)")
+    parser.add_argument("--runs", type=int, default=9, help="timed rounds per case")
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-compiler", type=Path, help="pair each CCX level with this compiler")
     comparison.add_argument("--rustc", help="include a Rust comparison using this rustc executable")
@@ -283,21 +287,9 @@ def main():
     parser.add_argument("--max-idle-delta", type=float, default=.15, help="maximum difference in idle fractions")
     parser.add_argument("--max-swapins", type=int, default=128, help="maximum swap-ins per pair")
     parser.add_argument("--clang", default="clang")
-    parser.add_argument("--performance-gate", action="store_true",
-                        help="compare both CCX builds against C and enforce a budget on the native target")
-    add_regression_options(parser)
+    add_timeout_option(parser)
     args = parser.parse_args()
-    if args.runs is None:
-        args.runs = 12 if args.performance_gate else 9
-    if args.performance_gate:
-        native = next((target for target, config in INTEGER_TARGETS.items() if config[:2] == (
-            platform.system(), platform.machine())), None)
-        if not native or args.runner or (args.integer_target and args.integer_target != native):
-            parser.error("the performance gate requires native execution on a supported integer target")
-        args.integer_target = native
-        if args.max_slowdown_percent is None:
-            args.max_slowdown_percent = 5
-    validate_regression_options(args, parser)
+    validate_timeout_option(args, parser)
     if not 0 <= args.elements <= (2**64 - 1) // 8:
         parser.error("--elements must fit a 64-bit byte size at eight bytes per element")
     if args.runs < 1 or args.repetitions < 1 or (args.min_sample_ms is not None and args.min_sample_ms < 0):
@@ -310,8 +302,8 @@ def main():
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             parser.exit(1, f"{parser.prog}: {error}\n")
     if (any((args.level, args.compare_level, args.case, args.runner)) or args.min_sample_ms is not None
-            or args.max_slowdown_percent is not None or args.timeout is not None):
-        parser.error("integer benchmark options require --integer-target or --performance-gate")
+            or args.timeout is not None):
+        parser.error("integer benchmark options require --integer-target")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("the loop benchmark requires macOS ARM64")
 
