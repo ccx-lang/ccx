@@ -505,11 +505,12 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("samples", json.loads(self.records()[0].read_text()) if self.records() else {})
 
     def test_earlier_attempts_are_listed_in_the_record(self):
-        # A run of another change is not an attempt of this one.
+        # A run of another change is not an attempt of this one. Without noise, the 2.5% chance that the
+        # environment control flags a run cannot void one of the three.
         self.workspace.text["other"], self.workspace.compile["other"] = 1_000_000, 100_000_000
-        self.assertEqual(self.run_gate(Timing(), "--base", "other", "--case", "vm")[0], 3)
-        _, first = self.run_gate(Timing(slower={("candidate", "vm"): .03}))
-        code, report = self.run_gate(Timing())
+        self.assertEqual(self.run_gate(Timing(noise=0), "--base", "other", "--case", "vm")[0], 3)
+        _, first = self.run_gate(Timing(slower={("candidate", "vm"): .03}, noise=0))
+        code, report = self.run_gate(Timing(noise=0))
         self.assertEqual(code, 3)
         [attempt] = report["attempts"]
         self.assertEqual((attempt["verdict"], attempt["record"]), ("slower", first["record"]))

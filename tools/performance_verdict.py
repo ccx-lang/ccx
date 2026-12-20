@@ -3,7 +3,8 @@
 
 Each ratio is log(candidate time / baseline time) for one interleaved pair. A case is measured in
 several code layouts, and the verdict uses the spread of the per-layout means, so that a layout that
-happens to suit one side cannot decide it. See tests/CI.md#本机性能门禁 for the rules.
+happens to suit one side cannot decide it. The most extreme layouts are trimmed from that spread, so
+that one layout far from the others cannot widen the interval enough to hide a steady change. See tests/CI.md#本机性能门禁 for the rules.
 """
 
 import math
@@ -19,6 +20,8 @@ MIN_IMPROVEMENT = 0.01
 MAX_NOISE = 0.01
 MAX_COMPILE_NOISE = 0.02
 LAYOUT_SENSITIVE = 0.01
+# Share of the layouts dropped from each end before the interval across layouts.
+LAYOUT_TRIM = 0.2
 SIZE_O1_REDUCTION = 0.01
 O2_COMPILE_SINGLE = 0.02
 O2_COMPILE_CUMULATIVE = 0.05
@@ -55,6 +58,23 @@ def interval(values):
     return center, center - half, center + half
 
 
+def trimmed_interval(values, trim=LAYOUT_TRIM):
+    """Return (trimmed mean, low, high) of Yuen's 95% interval: drop floor(TRIM * n) values from each
+    end, and take the spread from the values with those ends pulled in to the nearest kept value."""
+    ordered = sorted(values)
+    count = len(ordered)
+    cut = int(trim * count)
+    if cut == 0:
+        return interval(ordered)
+    kept = ordered[cut:count - cut]
+    if len(kept) < 2:
+        raise ValueError("a trimmed interval needs at least two kept values")
+    winsorized = [kept[0]] * cut + kept + [kept[-1]] * cut
+    center = mean(kept)
+    half = T_975[len(kept) - 2] * stdev(winsorized) / (len(kept) / count * math.sqrt(count))
+    return center, center - half, center + half
+
+
 def percent(value):
     return round((math.exp(value) - 1) * 100, 3)
 
@@ -84,7 +104,7 @@ def judge_case(layouts):
               "effect_percent": None, "low_percent": None, "high_percent": None, "reason": None}
     if len(means) < MIN_LAYOUTS:
         return result | {"status": "unreliable", "reason": "too few layouts"}
-    center, low, high = interval(means)
+    center, low, high = trimmed_interval(means)
     if low > 0:
         status = "slower"
     elif high < 0 and center <= math.log(1 - MIN_IMPROVEMENT):

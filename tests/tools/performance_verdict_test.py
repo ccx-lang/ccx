@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_verdict import (allowed_verdicts, confirm, confirm_compile, interval, judge_case, judge_compile,
-                                 overall, size_status, trimmed_mean)
+                                 overall, size_status, trimmed_interval, trimmed_mean)
 
 L = math.log
 
@@ -35,6 +35,15 @@ class StatisticsTest(unittest.TestCase):
         self.assertAlmostEqual(mean - low, high - mean)
 
 
+    def test_trimmed_interval_is_yuens(self):
+        # Eight values trim one from each end; the spread is the winsorized one, over n - 2g - 1 = 5 degrees.
+        center, low, high = trimmed_interval([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 100.0])
+        self.assertAlmostEqual(center, 3.5)
+        half = 2.571 * math.sqrt(30 / 7) / (.75 * math.sqrt(8))
+        self.assertAlmostEqual(high - center, half, places=3)
+        self.assertAlmostEqual(center - low, half, places=3)
+
+
 class CaseTest(unittest.TestCase):
     def test_uniform_small_slowdown_is_slower(self):
         # PR #126 vm: every pair about 1.3% slower, which the 5% budget passed.
@@ -54,6 +63,16 @@ class CaseTest(unittest.TestCase):
         v = judge_case(layouts([-.015 + j for j in (-.002, 0, .002, 0, -.001, .001, 0, 0)]))
         self.assertEqual(v["status"], "faster")
         self.assertAlmostEqual(v["effect_percent"], -1.5, delta=.05)
+
+    def test_one_extreme_layout_cannot_hide_a_steady_slowdown(self):
+        # A stress run of PR #126 vm: seven layouts about 1% slower, one 10% slower by its position.
+        v = judge_case(layouts([.0095, .0117, .0097, .0104, .0095, .0109, .1057, .0095]))
+        self.assertEqual(v["status"], "slower")
+        self.assertAlmostEqual(v["effect_percent"], 1.0, delta=.1)
+
+    def test_one_extreme_layout_cannot_hide_a_steady_gain(self):
+        v = judge_case(layouts([-.015, -.016, -.014, -.015, -.017, -.013, .09, -.015]))
+        self.assertEqual(v["status"], "faster")
 
     def test_one_lucky_layout_is_not_a_gain(self):
         # PR #126 rare_inner: one layout 3.4% faster, the others on both sides of zero.
