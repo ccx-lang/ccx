@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Check the performance gate's orchestration with a fake workspace and fake timings: the round
-plan, the C reference, confirmation, checksums, short kernels, interrupts, records and the
-historical, compile time and size verdicts."""
+plan, the C reference, confirmation, checksums, short kernels, busy hosts, interrupts, records and
+the historical, compile time and size verdicts."""
 
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import random
 import signal
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
 from performance_gate import (GATE_CASES, GateFailure, Workspace, default_jobs, main, measure_compile, measure_units,
-                              plan_round, run_jobs)
+                              plan_round, run_jobs, summary)
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
 
@@ -33,17 +34,20 @@ def object_id(text):
 
 
 class FakeMachine:
-    """CPU ticks that advance by IDLE percent idle on each read; BUSY lists the reads that see a busy host."""
+    """CPU ticks that advance by 100 on each read, 90 of them idle; BUSY holds the reads that see a busy
+    host, and FROZEN the reads that see no new ticks."""
 
-    def __init__(self, busy=()):
+    def __init__(self, busy=(), frozen=()):
         self.ticks = [0, 0, 0, 0]
         self.reads = 0
-        self.busy = set(busy)
+        self.busy = busy
+        self.frozen = frozen
 
     def cpu(self):
         self.reads += 1
-        idle = 5 if self.reads in self.busy else 90
-        self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
+        if self.reads not in self.frozen:
+            idle = 5 if self.reads in self.busy else 90
+            self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
         return list(self.ticks)
 
     def memory(self):
@@ -69,13 +73,18 @@ class FakeWorkspace:
         self.seed = 0
         self.compile_spike = 0
         self.jobs = 1
+        self.busy = self.frozen = ()
+        self.processes = [("hog", 97.0)]
 
     def new_seed(self):
         self.seed += 1
         return self.seed
 
     def machine(self):
-        return FakeMachine()
+        return FakeMachine(self.busy, self.frozen)
+
+    def busy_processes(self):
+        return self.processes
 
     def revision(self, rev):
         return object_id("commit " + rev)
@@ -189,6 +198,20 @@ class WorkspaceTest(unittest.TestCase):
             with self.assertRaises(BuildError) as raised:
                 self.workspace.layouts(compiler, self.folder, 1, self.folder / "layouts")
         self.assertEqual(str(raised.exception), "HEAD (0123456789ab): layout 3 failed")
+
+    def test_busiest_processes_leave_out_the_gate_and_idle_ones(self):
+        listing = (f" 97.0 {os.getpid()} /usr/bin/python3\n"
+                   " 18.0   999 /System/Library/ExtensionKit/Extensions/Drift.appex/Contents/MacOS/Drift Screensaver\n"
+                   "  3.0   400 /bin/zsh\n"
+                   " 90.5   311 /usr/libexec/syspolicyd\n"
+                   " 50.2   120 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n")
+        with mock.patch("performance_gate.subprocess.run", return_value=SimpleNamespace(stdout=listing)):
+            self.assertEqual(self.workspace.busy_processes(),
+                             [("syspolicyd", 90.5), ("WindowServer", 50.2), ("Drift Screensaver", 18.0)])
+
+    def test_busiest_processes_are_empty_without_ps(self):
+        with mock.patch("performance_gate.subprocess.run", side_effect=OSError("no ps")):
+            self.assertEqual(self.workspace.busy_processes(), [])
 
 
 class WindowTest(unittest.TestCase):
@@ -395,8 +418,10 @@ class GateTest(unittest.TestCase):
         random.seed(1)
 
     def run_gate(self, timing, *argv):
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(io.StringIO()):
             code = main(list(argv), measure=timing, workspace=self.workspace)
+        self.output = output.getvalue()
         reports = sorted(self.workspace.cache.glob("run-*/report.json"))
         report = json.loads(reports[-1].read_text()) if reports else None
         return code, report
@@ -471,6 +496,89 @@ class GateTest(unittest.TestCase):
         code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
         self.assertEqual(report["control"]["reason"], "too noisy")
+
+    def test_busy_warmups_stop_the_run(self):
+        # Every read sees a busy host, so both warm-ups exclude every pair and nothing more is timed.
+        self.workspace.busy = range(1, 1_000_000)
+        self.workspace.jobs = 4
+        timing = Timing()
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(len(timing.calls), 2 * 2 * 2)
+        self.assertEqual(len(report["samples"]["warmup"]), 4)
+        self.assertEqual(report["samples"]["main"], [])
+        self.assertTrue(report["error"].startswith(
+            "host busy: warm-up pairs excluded 2 of 2 (CPU availability 2), then 2 of 2 (CPU availability 2). "
+            "Busiest other processes: hog 97%. The gate leaves other programs running; rerun once the host is "
+            "quiet, or with --jobs 2"), report["error"])
+        self.assertEqual(self.records(), [])
+
+    def test_busy_host_advice_with_one_job_only_says_to_wait(self):
+        self.workspace.busy = range(1, 1_000_000)
+        self.workspace.processes = []
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual(code, 2)
+        self.assertIn("No other process uses 10% of the CPU now. The gate leaves other programs running; "
+                      "rerun once the host is quiet.", report["error"])
+        self.assertNotIn("--jobs", report["error"])
+
+    def test_one_busy_warmup_warms_up_again(self):
+        # Read 1 opens the first warm-up's window and reads 2 to 4 close three of its four pairs.
+        self.workspace.busy = {2, 3, 4}
+        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort", "--case", "fib", "--case", "sieve")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        warmup = report["samples"]["warmup"]
+        self.assertEqual([bool(pair["excluded"]) for pair in warmup], [True] * 3 + [False] * 5)
+
+    def test_half_busy_warmup_is_not_repeated(self):
+        # Only more than half of the pairs counts as busy.
+        self.workspace.busy = {2}
+        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(len(report["samples"]["warmup"]), 2)
+
+    def test_warmup_without_new_cpu_ticks_is_not_busy(self):
+        # Darwin updates CPU ticks once a second, so a short warm-up may see none.
+        self.workspace.frozen = {2, 3}
+        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual([pair["excluded"] for pair in report["samples"]["warmup"]], [["too few CPU ticks"]] * 2)
+
+    def test_unreliable_cases_name_their_cause(self):
+        # The warm-up (reads 1 to 3) sees a quiet host; every window of the timed run sees a busy one.
+        self.workspace.busy = range(4, 1_000_000)
+        self.workspace.jobs = 4
+        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertRegex(self.output, r"\nvm +unreliable +too few layouts\n")
+        pairs = ROUNDS * 3 * LAYOUTS
+        self.assertIn(f"\nexcluded pairs: {pairs} of {pairs} (CPU availability {pairs})\n", self.output)
+        self.assertIn("\nBusiest other processes: hog 97%. The gate leaves other programs running; rerun once the "
+                      "host is quiet, or with --jobs 2", self.output)
+
+    def test_host_advice_stays_out_of_the_record(self):
+        # The advice names programs on this host; only the local report keeps it.
+        code, report = self.run_gate(Timing(slower={("control", "fib"): .03}))
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertIn("hog 97%", report["advice"])
+        [path] = self.records()
+        self.assertNotIn("hog", path.read_text())
+
+    def test_quiet_run_gives_no_host_advice(self):
+        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
+        self.assertEqual(code, 3)
+        self.assertIn(f"\nexcluded pairs: 0 of {ROUNDS * 3 * LAYOUTS}\n", self.output)
+        self.assertNotIn("Busiest", self.output)
+
+    def test_unreliable_compile_level_is_shown_as_unreliable(self):
+        level = lambda status: {"level": "O0", "ok": status == "ok", "status": status,
+                                "single": {"effect_percent": .1}, "cumulative": {"effect_percent": .2}}
+        report = {"cases": [], "history": {"comparisons": []}, "compile": [level("unreliable"), level("slower")],
+                  "size": {}, "control": {"status": "neutral"}, "verdict": "unreliable", "exit_code": 2,
+                  "samples": {}}
+        lines = summary(report).splitlines()
+        self.assertIn("compile -O0: unreliable (single +0.10%, cumulative +0.20%)", lines)
+        self.assertIn("compile -O0: slower (single +0.10%, cumulative +0.20%)", lines)
 
     def test_checksum_mismatch_fails_without_a_record(self):
         code, report = self.run_gate(Timing(checksum={("candidate", "vm"): 43}))

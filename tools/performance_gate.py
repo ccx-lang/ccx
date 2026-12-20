@@ -5,12 +5,13 @@ Each side is built from a git revision in several code layouts. Every round runs
 unit once with its images back to back in a random order, so both sides meet the same host conditions;
 several units run at once. The
 verdict of each case comes from the spread of its per-layout means; slower and faster verdicts are
-retested with new layouts. Compile time and the compiler's own text size are judged as well. See
-tests/CI.md#本机性能门禁.
+retested with new layouts. Compile time and the compiler's own text size are judged as well. A run whose
+warm-up finds the host busy twice stops early and names the busiest other processes; it never stops
+them. See tests/CI.md#本机性能门禁.
 """
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import math
@@ -57,6 +58,15 @@ OFF_CPU_FRACTION = .05
 OFF_CPU_SLACK_NS = 5_000_000
 TIMEOUT_SECONDS = 60
 RECORD_KEYS = records.REQUIRED
+# A warm-up that excludes more than this share of its pairs for host load found the host busy. A timed run
+# that loses that many pairs cannot keep six valid layouts in every case, so after two such warm-ups in a
+# row the gate stops.
+BUSY_WARMUP = .5
+# Exclusions that say nothing about other programs on the host.
+NOT_LOAD = frozenset({"too few CPU ticks", "nonpositive benchmark CPU time"})
+# Unreliable reasons that a quieter host may cure.
+HOST_REASONS = frozenset({"too few layouts", "too noisy"})
+BUSY_PROCESS_PERCENT = 10
 # Units measured at once by default; the host load check counts the gate's own workers as busy.
 MAX_JOBS = 4
 TOOL_FILES = ("tools/performance_gate.py", "tools/performance_build.py", "tools/performance_verdict.py",
@@ -64,6 +74,10 @@ TOOL_FILES = ("tools/performance_gate.py", "tools/performance_build.py", "tools/
 
 
 class GateFailure(Exception):
+    pass
+
+
+class HostBusy(Exception):
     pass
 
 
@@ -147,6 +161,24 @@ class Workspace:
             raise BuildError(f"{self.names.get(compiler, compiler)}: -{level} build of the frozen compiler failed, "
                              f"see {directory / 'compile.log'}")
         return round((usage.ru_utime + usage.ru_stime) * 1e9)
+
+    def busy_processes(self, limit=5):
+        """The other processes using the most CPU now, as (name, percent); the gate never stops them."""
+        try:
+            listing = subprocess.run(["ps", "-A", "-o", "pcpu=,pid=,comm="], capture_output=True, text=True,
+                                     timeout=10, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        processes = []
+        for line in listing.splitlines():
+            fields = line.split(None, 2)
+            try:
+                share, pid = float(fields[0]), int(fields[1])
+            except (IndexError, ValueError):
+                continue
+            if len(fields) == 3 and pid != os.getpid() and share >= BUSY_PROCESS_PERCENT:
+                processes.append((os.path.basename(fields[2]), share))
+        return sorted(processes, key=lambda process: -process[1])[:limit]
 
     def history(self, cases):
         try:
@@ -433,24 +465,49 @@ def compile_verdicts(times, base_tree, candidate_tree, frozen_tree, product_fast
     return verdicts
 
 
+def exclusions(pairs):
+    """How many of PAIRS were excluded, with the number of pairs each reason excluded."""
+    reasons = Counter(reason for pair in pairs for reason in dict.fromkeys(pair["excluded"]))
+    detail = ", ".join(f"{reason} {count}" for reason, count in reasons.most_common())
+    return f"{sum(bool(pair['excluded']) for pair in pairs)} of {len(pairs)}" + (f" ({detail})" if detail else "")
+
+
+def busy_advice(processes, jobs):
+    """What to do on a busy host, naming PROCESSES, the busiest other ones; the gate stops none of them."""
+    busiest = ", ".join(f"{name} {share:.0f}%" for name, share in processes)
+    fewer = jobs // 2
+    return ((f"Busiest other processes: {busiest}." if busiest else
+             f"No other process uses {BUSY_PROCESS_PERCENT}% of the CPU now.") +
+            " The gate leaves other programs running; rerun once the host is quiet" +
+            (f", or with --jobs {fewer} (make performance PERF_ARGS='--jobs {fewer}')." if fewer else "."))
+
+
 def summary(report):
-    lines = [f"{'case':<20} {'status':<11} {'effect':>8} {'interval':>19}"]
+    lines = [f"{'case':<20} {'status':<11} {'effect':>8} {'interval':>19}  reason"]
     for case in report["cases"]:
         effect = "" if case["effect_percent"] is None else f"{case['effect_percent']:+.2f}%"
         bounds = "" if case["low_percent"] is None else f"[{case['low_percent']:+.2f}%, {case['high_percent']:+.2f}%]"
-        lines.append(f"{case['name']:<20} {case['status']:<11} {effect:>8} {bounds:>19}")
+        lines.append(f"{case['name']:<20} {case['status']:<11} {effect:>8} {bounds:>19}  "
+                     f"{case.get('reason') or ''}".rstrip())
     for comparison in report["history"]["comparisons"]:
         for case in comparison["cases"]:
             if case["status"] != "neutral":
-                lines.append(f"history {comparison['revision'][:12]} {case['name']}: {case['status']}")
+                reason = f" ({case['reason']})" if case.get("reason") else ""
+                lines.append(f"history {comparison['revision'][:12]} {case['name']}: {case['status']}{reason}")
     for level in report["compile"]:
-        lines.append(f"compile -{level['level']}: {'ok' if level['ok'] else 'slower'} "
+        lines.append(f"compile -{level['level']}: {level['status']} "
                      f"(single {level['single']['effect_percent']:+.2f}%, "
                      f"cumulative {level['cumulative']['effect_percent']:+.2f}%)")
     size = report["size"]
     if size:
         lines.append(f"compiler text: {size['base_bytes']} -> {size['candidate_bytes']} bytes")
-    lines.append(f"control: {report['control']['status']}")
+    timed = [*report["samples"].get("main", []), *report["samples"].get("confirm", [])]
+    if timed:
+        lines.append(f"excluded pairs: {exclusions(timed)}")
+    control = report["control"]
+    lines.append(f"control: {control['status']}" + (f" ({control['reason']})" if control.get("reason") else ""))
+    if report.get("advice"):
+        lines.append(report["advice"])
     lines.append(f"verdict: {report['verdict']} (exit {report['exit_code']})")
     return "\n".join(lines)
 
@@ -537,9 +594,20 @@ def gate(args, workspace, measure, run, report, log):
     warm = lambda name: ("candidate", f"history {history_of[name]}") if identical else ("base", "candidate")
     sample_ms = {}
     if timed:
+        warm_units = [(("warmup", name, 0), warm(name)) for name in timed]
+        warm_up = lambda: measure_units(warm_units, images, 1, rng, measure, machine, measure_args, checksums,
+                                        kept=kept["warmup"], jobs=jobs)
+        pairs_of = lambda results: [pair for unit in results.values() for pair in unit]
+        busy = lambda pairs: sum(bool(set(pair["excluded"]) - NOT_LOAD) for pair in pairs) > BUSY_WARMUP * len(pairs)
         log("warming up")
-        warmup = measure_units([(("warmup", name, 0), warm(name)) for name in timed], images, 1, rng, measure,
-                               machine, measure_args, checksums, kept=kept["warmup"], jobs=jobs)
+        warmup = warm_up()
+        if busy(pairs_of(warmup)):
+            first = exclusions(pairs_of(warmup))
+            log("the host looks busy; warming up again")
+            warmup = warm_up()
+            if busy(pairs_of(warmup)):
+                raise HostBusy(f"host busy: warm-up pairs excluded {first}, then {exclusions(pairs_of(warmup))}. "
+                               f"{busy_advice(workspace.busy_processes(), jobs)}")
         for name in timed:
             kernel = warmup[("warmup", name, 0)][0]["samples"][main_labels[0]]["thread_cpu_ns"]
             sample_ms[name] = workspace.short_sample_ms if kernel < SHORT_KERNEL_NS else workspace.min_sample_ms
@@ -636,6 +704,9 @@ def gate(args, workspace, measure, run, report, log):
                              for level in report["compile"]]
     report["size"]["status"] = size_status(base_bytes, candidate_bytes, all(level["ok"] for level in report["compile"]))
     history_items = [case for comparison in report["history"]["comparisons"] for case in comparison["cases"]]
+    if (control["status"] != "neutral" or any(level["status"] == "unreliable" for level in report["compile"]) or
+            any(item.get("reason") in HOST_REASONS for item in [*report["cases"], *history_items])):
+        report["advice"] = busy_advice(workspace.busy_processes(), jobs)
     return overall(report["cases"], history_items, control, report["compile"], report["size"]["status"])
 
 
@@ -669,7 +740,7 @@ def main(argv=None, measure=measurement, workspace=None):
               "host": host_info(), "tool": tool_info(), "settings": {}, "cases": [], "control": {},
               "history": {"skipped": True, "comparisons": []}, "compile": [], "size": {}, "digests": {},
               "layouts": {}, "attempts": [], "arguments": list(argv if argv is not None else sys.argv[1:]),
-              "samples": {}, "interrupted": False, "error": None, "record": None}
+              "samples": {}, "interrupted": False, "error": None, "advice": None, "record": None}
     report_path = run / "report.json"
     log(f"report: {report_path}")
     try:
@@ -679,7 +750,7 @@ def main(argv=None, measure=measurement, workspace=None):
         report_path.write_text(json.dumps(report, indent=1) + "\n")
         log("interrupted; no record was written")
         return 130
-    except (BuildError, GateFailure, subprocess.CalledProcessError, OSError, ValueError) as error:
+    except (BuildError, GateFailure, HostBusy, subprocess.CalledProcessError, OSError, ValueError) as error:
         verdict = "failed" if isinstance(error, GateFailure) else "unreliable"
         report |= {"verdict": verdict, "exit_code": EXIT_CODES[verdict], "error": str(error)}
         report_path.write_text(json.dumps(report, indent=1) + "\n")
