@@ -959,6 +959,28 @@ static void numbered_parameters(void)
     }
 }
 
+// Growing an edge clears only its new arguments. Free pool space after them keeps its bytes, so a
+// clear that runs past the arguments fails here even when it stays inside the chunk.
+static void check_edge_growth_inside_its_chunk(void)
+{
+    types::Function owner = {0};
+    types::OperandPool *pool = &owner.operand_pool;
+    types::Edge grown = {0}, filler = {0};
+    abi::ir_resize_edge(pool, &grown, 1);
+    grown.args[0].data.integer = 42;
+    types::OperandPool mark = *pool;
+    abi::ir_resize_edge(pool, &filler, 7);
+    for (unsigned a = 0; a < 7; ++a)
+        filler.args[a].data.integer = 100 + a;
+    abi::ir_rewind_operands(pool, mark);
+    abi::ir_resize_edge(pool, &grown, 3);
+    assert(grown.args == filler.args && pool->chunk == mark.chunk);
+    assert(grown.args[0].data.integer == 42 && !grown.args[1].data.integer && !grown.args[2].data.integer);
+    for (unsigned a = 3; a < 7; ++a)
+        assert(filler.args[a].data.integer == 100 + a);
+    abi::ir_free_function(&owner);
+}
+
 static void check_edge_operand_pool(void)
 {
     types::Function temporary = {0};
@@ -995,6 +1017,7 @@ static void check_edge_operand_pool(void)
     abi::ir_resize_edge(pool, &copy, 9);
     assert(pool->chunk->capacity == 2 * first_capacity);
     abi::ir_free_function(&temporary);
+    check_edge_growth_inside_its_chunk();
 }
 
 static void check_copied_operands(const types::Function *f)

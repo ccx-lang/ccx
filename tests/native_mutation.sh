@@ -515,7 +515,10 @@ if [ -n "$runner" ]; then
     expect_run 0 tests/native/ir/optimize.build
 else
     expect_run 0 tests/native/ir/ir.build --mutate --min-mutation-score=91
-    expect_rows '^KILLED .* ir_loop_members logical not -> drop logical not by ccx\.ir::finds_loop_members_through_both_latches '
+    # A clear past the new arguments of a grown edge must fail an assertion rather than wait for
+    # the allocator to notice the overflow, which made the score depend on the heap layout.
+    expect_rows '^KILLED .* ir_loop_members logical not -> drop logical not by ccx\.ir::finds_loop_members_through_both_latches ' \
+        '^KILLED .* ir_resize_edge sub\.wrap\.i32 -> add\.wrap\.i32 by tests\.ir::preserves_wide_call_and_branch_operands_in_compact_storage \(assertion '
     printf '%s\n' "$result" | grep '^Mutation score:'
     expect_run 0 tests/native/ir/optimize.build --mutate --min-mutation-score=90
     printf '%s\n' "$result" | grep '^Mutation score:'
