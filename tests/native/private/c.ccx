@@ -222,3 +222,22 @@ void finds_appended_symbols_after_reusing_a_global_slot(void)
     abi::ir_free_module(module);
     abi::host_resize(module, 0);
 }
+
+/* A definition records the module file that holds it, matched by the parser's path pointer. */
+#test
+#mutate[source_file, comparison, branch]
+void numbers_the_files_of_a_module(void)
+{
+    static const char module_path[] = "m.ccx", first_path[] = "p1.ccx", second_path[] = "p2.ccx";
+    static const char other_path[] = "p1.ccx";
+    types::SourceModule unit = {0}, first = {0}, second = {0};
+    unit.path = module_path;
+    first.path = first_path;
+    second.path = second_path;
+    unit.next_part = &first;
+    first.next_part = &second;
+    assert(source_file(&unit, module_path) == 0);
+    assert(source_file(&unit, first_path) == 1);
+    assert(source_file(&unit, second_path) == 2);
+    assert(source_file(&unit, other_path) == 0);
+}

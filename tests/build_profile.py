@@ -10,18 +10,28 @@ import platform
 from meta_profile import LINUX, MAC, PROGRAM, mapped_arms, reject, run, write_samples
 
 
-def check_feedback(compiler, root, target, mapped):
+def check_feedback(compiler, root, target, mapped, parted=False):
     root.mkdir()
     source, extra, manifest, meta, baseline, exe, samples, profile, stats = (
         root / name for name in ("source.ccx", "extra.ccx", "profile.build", "native.map",
                                  "baseline", "program", "samples", "feedback", "stats"))
-    source.write_text(PROGRAM.replace("module profile.fixture;", "module profile.fixture;\nimport profile.extra as other;")
-                      + """int main(int argc, char **argv) {
+    entry = """int main(int argc, char **argv) {
     return choose(&score, argc - 1 + (argv == nullptr)) + other::bias(0) - 7;
 }
-""")
+"""
+    head = "module profile.fixture;\nimport profile.extra as other;\n"
+    parts = ""
+    if parted:
+        # The profiled function lives in a module part, whose path keys its samples.
+        chosen, main = root / "chosen.ccx", root / "main.ccx"
+        source.write_text(head)
+        chosen.write_text(PROGRAM)
+        main.write_text("module profile.fixture;\n" + entry)
+        parts = f"module-part profile.fixture {chosen}\nmodule-part profile.fixture {main}\n"
+    else:
+        source.write_text(PROGRAM.replace("module profile.fixture;\n", head) + entry)
     extra.write_text("module profile.extra; export int bias(int n) { return n + 7; }\n")
-    manifest.write_text(f"target targets/{target}.target\nmodule profile.fixture {source}\n"
+    manifest.write_text(f"target targets/{target}.target\nmodule profile.fixture {source}\n{parts}"
                         f"module profile.extra {extra}\nentry profile.fixture\nlink profile.extra\n")
     command = (compiler, "build", manifest, "-O1")
     tools = (sys.executable, "tools/profile_feedback.py", baseline, meta, samples, "-o", profile)
@@ -105,6 +115,8 @@ def main(compiler):
         for target in (MAC, LINUX):
             check_feedback(compiler, root / f"{target}-mapped", target, True)
             check_feedback(compiler, root / f"{target}-unmapped", target, False)
+        check_feedback(compiler, root / "parted-mapped", MAC, True, parted=True)
+        check_feedback(compiler, root / "parted-unmapped", MAC, False, parted=True)
 
 
 if __name__ == "__main__":

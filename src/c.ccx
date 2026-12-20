@@ -1021,6 +1021,20 @@ static unsigned usage_mark(Frontend *c)
     return c->unit->usage.reference_count;
 }
 
+/* Zero for the module file, otherwise the one-based manifest part that holds PATH. */
+static unsigned source_file(const types::SourceModule *unit, const char *path)
+{
+    const types::SourceModule *part = unit->next_part;
+    unsigned file = 1;
+    while (part) {
+        if (part->path == path)
+            return file;
+        part = part->next_part;
+        ++file;
+    }
+    return 0;
+}
+
 /* Bind the references collected while parsing this declarator before lowering the definition. */
 static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, unsigned first_reference,
                                  source::Location loc)
@@ -1043,6 +1057,7 @@ static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, 
         abi::strcpy(definition->name, name);
         definition->line = loc.line;
         definition->column = loc.column;
+        definition->file = source_file(c->unit, loc.path);
         definition->flags = flags | (test_syntax(c) ? types::DEF_TEST : 0);
     }
     for (; first_reference < usage->reference_count; ++first_reference)
@@ -7172,8 +7187,6 @@ static void parse_unit(Frontend *c, types::Parser *p, const char *text)
 {
     c->p = p;
     p->track_ranges = c->coverage != nullptr;
-    if (!c->test.source)
-        c->local_count = 0;
     if (c->coverage) {
         abi::digest_update(&c->coverage->sources, p->path, abi::strlen(p->path) + 1);
         abi::digest_update(&c->coverage->sources, text, abi::strlen(text) + 1);
@@ -7286,7 +7299,7 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
     add_target_modules(c, order, count);
     for (i = 0; i < count; ++i) {
         types::SourceModule *unit = order[i];
-        types::Parser body = unit->body;
+        types::Parser body = unit->body, part_body;
         c->unit = unit;
         c->p = &body;
         c->unit_index = i + 1;
@@ -7312,7 +7325,13 @@ extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types:
                 c->functions[j].previous_no_return = (unsigned char)(m->functions[j]->no_return != 0);
         }
         unsigned source_begin = m->attributes ? m->attributes->nodes.count : 0;
+        /* File-scope names live with block locals; parts extend the module's scope. */
+        c->local_count = 0;
         parse_unit(c, &body, unit->text);
+        for (const types::SourceModule *part = unit->next_part; part; part = part->next_part) {
+            part_body = part->body;
+            parse_unit(c, &part_body, part->text);
+        }
         if (unit->test_source)
             parse_test_source(c, unit->test_source);
         usage_roots(c, unit);

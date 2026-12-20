@@ -490,15 +490,21 @@ def check_manifest_loops(compiler, root):
 
 
 
-def check_manifest_alignment(compiler, root):
+def check_manifest_alignment(compiler, root, parted=False):
     root.mkdir()
     source, padding, manifest, requests, exe, sidecar, stats, cache = (
         root / name for name in ("loops.ccx", "pad.ccx", "loops.build", "requests", "program", "sidecar", "stats", "cache"))
     source.write_text(LOOPS)
     plain_padding = 'module profile.a_padding; extern "C" int padding(void) { return 7; }\n'
     padding.write_text(plain_padding)
+    loops = f"module profile.loops {source}\n"
+    if parted:
+        # The loops live in a module part, whose path keys the requests.
+        head = root / "head.ccx"
+        head.write_text("module profile.loops;\n")
+        loops = f"module profile.loops {head}\nmodule-part profile.loops {source}\n"
     manifest.write_text(f"target targets/{LINUX}.target\nmodule profile.a_padding {padding}\n"
-                        f"module profile.loops {source}\nentry profile.loops\nlink profile.a_padding\n")
+                        f"{loops}entry profile.loops\nlink profile.a_padding\n")
     command = compiler, "build", manifest
     request_flag = f"--loop-align={requests}"
     header = f"ccx-loop-align 1\ntarget {LINUX}\n"
@@ -622,6 +628,7 @@ def main(compiler):
         check_multiblock_loop(compiler, root)
         check_manifest_loops(compiler, root)
         check_manifest_alignment(compiler, root / "alignment")
+        check_manifest_alignment(compiler, root / "parted-alignment", parted=True)
 
 
 if __name__ == "__main__":
