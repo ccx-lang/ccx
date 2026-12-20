@@ -2,7 +2,8 @@
 """Performance gate: judge every workload case of a candidate against its base and the historical best.
 
 Each side is built from a git revision in several code layouts. Every round runs each (case, layout)
-unit once with its images in a random order, so both sides meet the same host conditions. The
+unit once with its images back to back in a random order, so both sides meet the same host conditions;
+several units run at once. The
 verdict of each case comes from the spread of its per-layout means; slower and faster verdicts are
 retested with new layouts. Compile time and the compiler's own text size are judged as well. See
 tests/CI.md#本机性能门禁.
@@ -21,6 +22,7 @@ import shutil
 from statistics import median
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -54,6 +56,8 @@ OFF_CPU_FRACTION = .05
 OFF_CPU_SLACK_NS = 5_000_000
 TIMEOUT_SECONDS = 60
 RECORD_KEYS = records.REQUIRED
+# Units measured at once by default; the host load check counts the gate's own workers as busy.
+MAX_JOBS = 4
 TOOL_FILES = ("tools/performance_gate.py", "tools/performance_build.py", "tools/performance_verdict.py",
               "tools/performance_records.py", "tools/benchmark_pair.py", "tools/benchmark_loops.py")
 
@@ -75,6 +79,7 @@ class Workspace:
         self.min_sample_ms = 200
         self.short_sample_ms = 1200
         self.load_window_ms = 1200 if platform.system() == "Darwin" else 250
+        self.jobs = default_jobs(performance_cores())
         # The revision and measured tree that built each compiler, for build errors.
         self.names = {}
 
@@ -150,6 +155,54 @@ class Workspace:
         return records.history_best("origin/main", cases, repo=self.root)
 
 
+def default_jobs(performance_cores):
+    """Units measured at once: half the performance cores, so the host keeps cores for everything else."""
+    return max(1, min(MAX_JOBS, performance_cores // 2))
+
+
+def performance_cores():
+    if platform.system() == "Darwin":
+        try:
+            return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"], text=True))
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            pass
+    return os.cpu_count() or 1
+
+
+def run_jobs(items, jobs, work):
+    """Call WORK on each of ITEMS from JOBS threads. The first error stops further items and is raised
+    once the running items end; an interrupt takes precedence over the errors it causes in workers."""
+    items = iter(items)
+    lock = threading.Lock()
+    errors = []
+
+    def worker():
+        while not errors:
+            with lock:
+                item = next(items, None)
+            if item is None:
+                return
+            try:
+                work(item)
+            except BaseException as error:
+                errors.append(error)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(jobs)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    except KeyboardInterrupt:
+        errors.append(KeyboardInterrupt())
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join()
+        raise
+    if errors:
+        raise next((error for error in errors if isinstance(error, KeyboardInterrupt)), errors[0])
+
+
 def plan_round(units, rng):
     """One round: every (key, labels) unit once, in random unit order and random image order."""
     planned = [(key, tuple(rng.sample(labels, len(labels)))) for key, labels in units]
@@ -157,15 +210,18 @@ def plan_round(units, rng):
     return planned
 
 
-def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None, kept=None):
+def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None, kept=None,
+                  jobs=1):
     """Measure UNITS for ROUNDS rounds; IMAGES maps a label to its image of each layout.
 
-    Returns the pairs of every unit key. CHECKSUMS maps a case to its expected checksum and takes
-    the first checksum of a case that it does not hold yet. Each pair is also appended to KEPT as
-    soon as it is measured, so the report of an interrupted run keeps it."""
+    JOBS units run at once, each in one worker that measures its images back to back, and a round
+    ends before the next begins. Returns the pairs of every unit key. CHECKSUMS maps a case to its
+    expected checksum and takes the first checksum of a case that it does not hold yet. Each pair is
+    also appended to KEPT as soon as it is measured, so the report of an interrupted run keeps it."""
     checksums = {} if checksums is None else checksums
     sample_ms = sample_ms or {}
     results = defaultdict(list)
+    lock = threading.Lock()
     window = {"ticks": machine.cpu(), "start": time.perf_counter_ns(), "pairs": []}
 
     def close_window():
@@ -179,38 +235,41 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
                 pair["excluded"].append(reason)
         window.update(ticks=ticks, start=time.perf_counter_ns(), pairs=[])
 
-    for number in range(rounds):
-        for key, order in plan_round(units, rng):
-            _, case, layout = key
-            case_args = SimpleNamespace(**{**vars(args), "min_sample_ms": sample_ms.get(case, args.min_sample_ms)})
-            first = machine.memory()
-            samples = {}
-            for label in order:
-                image = images[label][layout]
-                try:
-                    sample = measure([str(image), case, SIZES[case], "--thread-cpu"], machine, case_args, METRICS)
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    raise GateFailure(f"{case} on {label} layout {layout} failed: {error}") from error
+    def measure_unit(number, key, order):
+        _, case, layout = key
+        case_args = SimpleNamespace(**{**vars(args), "min_sample_ms": sample_ms.get(case, args.min_sample_ms)})
+        first = machine.memory()
+        samples = {}
+        for label in order:
+            image = images[label][layout]
+            try:
+                sample = measure([str(image), case, SIZES[case], "--thread-cpu"], machine, case_args, METRICS)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise GateFailure(f"{case} on {label} layout {layout} failed: {error}") from error
+            with lock:
                 expected = checksums.setdefault(case, sample["checksum"])
-                if any(run["checksum"] != expected for run in sample["runs"]):
-                    raise GateFailure(f"checksum mismatch in {case} on {label} layout {layout}: "
-                                      f"{sample['checksum']} instead of {expected}")
-                samples[label] = {key: sample[key] for key in (*METRICS, "idle")}
-            last = machine.memory()
-            reasons = memory_reasons(samples, first, last, LIMITS)
-            if any(sample["thread_cpu_ns"] <= 0 for sample in samples.values()):
-                reasons.append("nonpositive benchmark CPU time")
-            if any(sample["wall_ns"] - sample["cpu_ns"] > max(OFF_CPU_FRACTION * sample["cpu_ns"], OFF_CPU_SLACK_NS)
-                   for sample in samples.values()):
-                reasons.append("time off the CPU")
-            pair = {"unit": list(key), "round": number, "order": list(order), "samples": samples,
-                    "excluded": reasons}
+            if any(run["checksum"] != expected for run in sample["runs"]):
+                raise GateFailure(f"checksum mismatch in {case} on {label} layout {layout}: "
+                                  f"{sample['checksum']} instead of {expected}")
+            samples[label] = {key: sample[key] for key in (*METRICS, "idle")}
+        last = machine.memory()
+        reasons = memory_reasons(samples, first, last, LIMITS)
+        if any(sample["thread_cpu_ns"] <= 0 for sample in samples.values()):
+            reasons.append("nonpositive benchmark CPU time")
+        if any(sample["wall_ns"] - sample["cpu_ns"] > max(OFF_CPU_FRACTION * sample["cpu_ns"], OFF_CPU_SLACK_NS)
+               for sample in samples.values()):
+            reasons.append("time off the CPU")
+        pair = {"unit": list(key), "round": number, "order": list(order), "samples": samples, "excluded": reasons}
+        with lock:
             results[key].append(pair)
             if kept is not None:
                 kept.append(pair)
             window["pairs"].append(pair)
             if time.perf_counter_ns() - window["start"] >= args.load_window_ms * 1_000_000:
                 close_window()
+
+    for number in range(rounds):
+        run_jobs(plan_round(units, rng), jobs, lambda item: measure_unit(number, *item))
     if window["pairs"]:
         close_window()
     return results
@@ -430,7 +489,9 @@ def gate(args, workspace, measure, run, report, log):
     times = measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log)
 
     seed = workspace.new_seed()
+    jobs = args.jobs or workspace.jobs
     report["settings"] = {"layouts": LAYOUTS, "rounds": ROUNDS, "seed": seed, "compile_rounds": COMPILE_ROUNDS,
+                          "jobs": jobs,
                           "target": workspace.target, "min_sample_ms": workspace.min_sample_ms,
                           "load_window_ms": workspace.load_window_ms,
                           "min_kernel_ns": MIN_KERNEL_NS, "timeout_seconds": TIMEOUT_SECONDS}
@@ -463,7 +524,7 @@ def gate(args, workspace, measure, run, report, log):
     if timed:
         log("warming up")
         warmup = measure_units([(("warmup", name, 0), warm(name)) for name in timed], images, 1, rng, measure,
-                               machine, measure_args, checksums, kept=kept["warmup"])
+                               machine, measure_args, checksums, kept=kept["warmup"], jobs=jobs)
         for name in timed:
             kernel = warmup[("warmup", name, 0)][0]["samples"][main_labels[0]]["thread_cpu_ns"]
             sample_ms[name] = workspace.short_sample_ms if kernel < SHORT_KERNEL_NS else workspace.min_sample_ms
@@ -487,7 +548,7 @@ def gate(args, workspace, measure, run, report, log):
     if timed:
         log(f"measuring {len(timed)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
         results = measure_units(units_for(timed, set(history_of), True, True), images, ROUNDS, rng, measure, machine,
-                                measure_args, checksums, sample_ms, kept["main"])
+                                measure_args, checksums, sample_ms, kept["main"], jobs)
 
     def verdicts(results, shifts, history_names):
         case_verdicts, history_verdicts = {}, {}
@@ -534,7 +595,7 @@ def gate(args, workspace, measure, run, report, log):
         second_shifts = [entry["shift"] for entry in second_info["base"]]
         selected = [name for name in names if name in retest | retest_history]
         second = measure_units(units_for(selected, retest_history, False, False), second_images, ROUNDS,
-                               rng, measure, machine, measure_args, checksums, sample_ms, kept["confirm"])
+                               rng, measure, machine, measure_args, checksums, sample_ms, kept["confirm"], jobs)
         second_cases, second_history, _ = verdicts(second, second_shifts, retest_history)
         for name in retest:
             case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
@@ -563,6 +624,16 @@ def gate(args, workspace, measure, run, report, log):
     return overall(report["cases"], history_items, control, report["compile"], report["size"]["status"])
 
 
+def positive_integer(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
 def main(argv=None, measure=measurement, workspace=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", help="base revision (HEAD, or HEAD^ when the working tree matches HEAD)")
@@ -570,6 +641,8 @@ def main(argv=None, measure=measurement, workspace=None):
     parser.add_argument("--case", action="append", choices=list(SIZES), help="measure only this case")
     parser.add_argument("--measure-identical", action="store_true",
                         help="time the cases even when the base and candidate images are identical")
+    parser.add_argument("--jobs", type=positive_integer,
+                        help="units measured at once (half the performance cores, at most 4, by default)")
     parser.add_argument("--skip-history", action="store_true",
                         help="skip the comparison with the latest recorded gain of each case on origin/main")
     args = parser.parse_args(argv)

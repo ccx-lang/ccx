@@ -10,8 +10,11 @@ import io
 import json
 from pathlib import Path
 import random
+import signal
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -19,7 +22,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import GATE_CASES, Workspace, main, measure_units, plan_round
+from performance_gate import (GATE_CASES, GateFailure, Workspace, default_jobs, main, measure_units, plan_round,
+                              run_jobs)
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
 
@@ -64,6 +68,7 @@ class FakeWorkspace:
         self.broken = None
         self.seed = 0
         self.compile_spike = 0
+        self.jobs = 1
 
     def new_seed(self):
         self.seed += 1
@@ -208,6 +213,116 @@ class WindowTest(unittest.TestCase):
         self.assertTrue(all("time off the CPU" in pair["excluded"] for pair in pairs))
 
 
+class ConcurrentTiming(Timing):
+    """Timing whose samples take DELAY seconds, by layout, and record which thread ran them and when."""
+
+    def __init__(self, delay=None, fail_at=None, **kwargs):
+        super().__init__(**kwargs)
+        self.delay = delay or {}
+        self.fail_at = fail_at
+        self.lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+        self.by_thread = {}
+
+    def __call__(self, command, machine, args, metrics):
+        name = Path(command[0]).name
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.by_thread.setdefault(threading.get_ident(), []).append(name)
+        try:
+            time.sleep(self.delay.get(int(name.rsplit("-", 1)[1]), .005))
+            with self.lock:
+                if self.fail_at is not None and len(self.calls) + 1 == self.fail_at:
+                    self.calls.append(("failed", command[1]))
+                    raise OSError("workload crashed")
+                return super().__call__(command, machine, args, metrics)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+class ParallelTest(unittest.TestCase):
+    """With several jobs, units overlap, but each unit's samples still run back to back in one worker."""
+
+    def run_units(self, timing, jobs, rounds=2, kept=None, cases=("vm",)):
+        with tempfile.TemporaryDirectory() as folder:
+            images = {label: [Path(folder) / f"{label}-layout-{layout}" for layout in range(LAYOUTS)]
+                      for label in ("base", "candidate")}
+            args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=True, timeout=None, load_window_ms=0)
+            units = [(("main", case, layout), ("base", "candidate")) for case in cases for layout in range(LAYOUTS)]
+            return measure_units(units, images, rounds, random.Random(1), timing, FakeMachine(), args, kept=kept,
+                                 jobs=jobs)
+
+    def test_units_overlap_up_to_the_jobs(self):
+        timing = ConcurrentTiming()
+        results = self.run_units(timing, jobs=4)
+        self.assertEqual(timing.peak, 4)
+        self.assertEqual(len(results), LAYOUTS)
+        self.assertEqual({len(pairs) for pairs in results.values()}, {2})
+
+    def test_one_job_runs_one_sample_at_a_time(self):
+        timing = ConcurrentTiming()
+        self.run_units(timing, jobs=1)
+        self.assertEqual(timing.peak, 1)
+
+    def test_unit_samples_run_back_to_back_in_one_worker(self):
+        timing = ConcurrentTiming()
+        self.run_units(timing, jobs=4)
+        self.assertGreater(len(timing.by_thread), 1)
+        for names in timing.by_thread.values():
+            self.assertEqual(len(names) % 2, 0)
+            for first, second in zip(names[::2], names[1::2]):
+                self.assertEqual(first.rsplit("-", 1)[1], second.rsplit("-", 1)[1])
+                self.assertNotEqual(first.split("-")[0], second.split("-")[0])
+
+    def test_rounds_do_not_overlap(self):
+        # Layout 0 is slow; without a barrier the other workers would finish round 1 units before it.
+        kept = []
+        self.run_units(ConcurrentTiming(delay={0: .1}), jobs=4, kept=kept)
+        self.assertEqual([pair["round"] for pair in kept], sorted(pair["round"] for pair in kept))
+
+    def test_worker_failure_stops_the_run(self):
+        # The first sample fails; the other three workers finish their units and start no more of the 32.
+        timing = ConcurrentTiming(fail_at=1)
+        with self.assertRaises(GateFailure):
+            self.run_units(timing, jobs=4, rounds=1, cases=("vm", "sort", "fib", "sieve"))
+        self.assertLessEqual(len(timing.calls), 1 + 2 * 3)
+
+    def test_interrupt_keeps_only_finished_pairs(self):
+        kept = []
+        timing = ConcurrentTiming(interrupt_after=9)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_units(timing, jobs=4, kept=kept)
+        self.assertLessEqual(len(kept), 4)
+        self.assertTrue(all(len(pair["samples"]) == 2 for pair in kept))
+        self.assertLessEqual(len(timing.calls), 9 + 4)
+
+    def test_ctrl_c_is_an_interrupt_not_a_failure(self):
+        # Ctrl-C reaches the gate and its workloads together: the main thread sees the interrupt, the
+        # workers see their workloads die. The run must end as interrupted, after the workers stop.
+        started, finished = [], []
+
+        def work(item):
+            started.append(item)
+            if item == 0:
+                signal.raise_signal(signal.SIGINT)
+            time.sleep(.05)
+            finished.append(item)
+            raise GateFailure(f"workload {item} killed")
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        with self.assertRaises(KeyboardInterrupt):
+            run_jobs(range(8), 4, work)
+        self.assertIn(0, started)
+        self.assertEqual(sorted(finished), sorted(started))
+
+    def test_default_jobs_use_half_the_performance_cores_up_to_four(self):
+        self.assertEqual([default_jobs(cores) for cores in (0, 1, 2, 4, 6, 8, 10, 16)], [1, 1, 1, 2, 3, 4, 4, 4])
+
+
 class GateTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -237,6 +352,28 @@ class GateTest(unittest.TestCase):
         for seed in range(20):
             orders.update(order for _, order in plan_round(units, random.Random(seed)))
         self.assertEqual(orders, {("base", "candidate"), ("candidate", "base")})
+
+    def test_parallel_run_finds_the_slowdown(self):
+        self.workspace.jobs = 4
+        timing = Timing(slower={("candidate", "vm"): .03})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        self.assertEqual(report["settings"]["jobs"], 4)
+        self.assertEqual(Counter(case for side, case in timing.calls if side == "candidate")["vm"],
+                         1 + 2 * ROUNDS * LAYOUTS)
+
+    def test_jobs_option_overrides_the_default(self):
+        self.workspace.jobs = 4
+        code, report = self.run_gate(Timing(), "--case", "vm", "--jobs", "2")
+        self.assertEqual(code, 3)
+        self.assertEqual(report["settings"]["jobs"], 2)
+
+    def test_jobs_must_be_positive(self):
+        errors = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(errors):
+            main(["--jobs", "0"], measure=Timing(), workspace=self.workspace)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--jobs: must be a positive integer", errors.getvalue())
 
     def test_reference_runs_only_in_the_default_layout(self):
         timing = Timing()
