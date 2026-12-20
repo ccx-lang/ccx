@@ -22,8 +22,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import (GATE_CASES, GateFailure, Workspace, default_jobs, main, measure_units, plan_round,
-                              run_jobs)
+from performance_gate import (GATE_CASES, GateFailure, Workspace, default_jobs, main, measure_compile, measure_units,
+                              plan_round, run_jobs)
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
 
@@ -323,6 +323,70 @@ class ParallelTest(unittest.TestCase):
         self.assertEqual([default_jobs(cores) for cores in (0, 1, 2, 4, 6, 8, 10, 16)], [1, 1, 1, 2, 3, 4, 4, 4])
 
 
+class ConcurrentCompiles:
+    """compile_ns that takes 5 ms, returns a distinct time per build and records who built what, where."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = set()
+        self.peak = 0
+        self.shared = []
+        self.builds = {}
+        self.sequence = Counter()
+
+    def compile_ns(self, compiler, compiler_root, source_root, level, directory):
+        thread = threading.get_ident()
+        with self.lock:
+            if directory in self.active:
+                self.shared.append(directory)
+            self.active.add(directory)
+            self.peak = max(self.peak, len(self.active))
+        time.sleep(.005)
+        with self.lock:
+            self.active.discard(directory)
+            self.sequence[thread] += 1
+            ns = 100_000_000 + len(self.builds)
+            self.builds[ns] = (thread, self.sequence[thread], compiler.parent.name)
+        return ns
+
+
+class CompileTimingTest(unittest.TestCase):
+    """Compile rounds run like units: one round's compilers back to back in one worker, rounds at once."""
+
+    def measure(self, workspace, jobs):
+        compilers = {tree: (Path(f"/compilers/{tree}/ccx"), Path(f"/trees/{tree}"))
+                     for tree in ("frozen", "base", "candidate")}
+        with tempfile.TemporaryDirectory() as folder:
+            return measure_compile(workspace, compilers, Path("/trees/frozen"), Path(folder), random.Random(1),
+                                   lambda message: None, jobs=jobs)
+
+    def test_compile_rounds_overlap_up_to_the_jobs(self):
+        workspace = ConcurrentCompiles()
+        times = self.measure(workspace, jobs=4)
+        self.assertEqual(workspace.peak, 4)
+        self.assertEqual({len(series) for level in times.values() for series in level.values()}, {COMPILE_ROUNDS})
+        one = ConcurrentCompiles()
+        self.measure(one, jobs=1)
+        self.assertEqual(one.peak, 1)
+
+    def test_each_round_pairs_builds_of_one_worker(self):
+        # The verdict pairs the i-th time of each compiler, so those three must be one round's builds.
+        workspace = ConcurrentCompiles()
+        times = self.measure(workspace, jobs=4)
+        for level in times.values():
+            for number in range(COMPILE_ROUNDS):
+                builds = sorted(workspace.builds[level[tree][number]] for tree in level)
+                self.assertEqual({thread for thread, _, _ in builds}, {builds[0][0]})
+                self.assertEqual([sequence for _, sequence, _ in builds],
+                                 list(range(builds[0][1], builds[0][1] + 3)))
+                self.assertEqual(sorted(tree for _, _, tree in builds), ["base", "candidate", "frozen"])
+
+    def test_concurrent_builds_never_share_a_directory(self):
+        workspace = ConcurrentCompiles()
+        self.measure(workspace, jobs=4)
+        self.assertEqual(workspace.shared, [])
+
+
 class GateTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -563,6 +627,13 @@ class GateTest(unittest.TestCase):
         self.workspace.compile["candidate"] = 103_000_000
         code, report = self.run_gate(Timing(), "--case", "vm")
         self.assertEqual((code, report["verdict"]), (4, "compile_slower"))
+
+    def test_parallel_compile_slowdown_fails(self):
+        self.workspace.jobs = 4
+        self.workspace.compile["candidate"] = 103_000_000
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (4, "compile_slower"))
+        self.assertEqual([len(level["cpu_ns"]["candidate"]) for level in report["compile"]], [COMPILE_ROUNDS] * 2)
 
     def test_unconfirmed_compile_slowdown_passes(self):
         self.workspace.compile_spike = 2 * COMPILE_ROUNDS

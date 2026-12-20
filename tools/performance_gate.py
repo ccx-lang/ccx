@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import queue
 import random
 import shutil
 from statistics import median
@@ -392,16 +393,30 @@ def control_images(base, directory):
     return copies
 
 
-def measure_compile(workspace, compilers, frozen_root, directory, rng, log, levels=LEVELS):
-    """Interleaved cold builds of the frozen compiler source: process CPU of each compiler and level."""
-    times = {level: defaultdict(list) for level in levels}
+def measure_compile(workspace, compilers, frozen_root, directory, rng, log, levels=LEVELS, jobs=1):
+    """Interleaved cold builds of the frozen compiler source: process CPU of each compiler and level.
+
+    Each round builds every compiler back to back in one worker, in a random order, and its times share
+    one index. JOBS rounds run at once, each worker building in directories of its own."""
+    times = {level: {tree: [None] * COMPILE_ROUNDS for tree in compilers} for level in levels}
+    slots = queue.SimpleQueue()
+    for slot in range(jobs):
+        slots.put(slot)
+
+    def build_round(level, number, order):
+        slot = slots.get()
+        try:
+            for tree in order:
+                compiler, root = compilers[tree]
+                times[level][tree][number] = workspace.compile_ns(compiler, root, frozen_root, level,
+                                                                  directory / f"job-{slot}" / tree[:12])
+        finally:
+            slots.put(slot)
+
     for level in levels:
         log(f"timing -{level} builds of the frozen compiler")
-        for _ in range(COMPILE_ROUNDS):
-            for tree in rng.sample(sorted(compilers), len(compilers)):
-                compiler, root = compilers[tree]
-                times[level][tree].append(workspace.compile_ns(compiler, root, frozen_root, level,
-                                                               directory / f"{tree[:12]}"))
+        plan = [(number, rng.sample(sorted(compilers), len(compilers))) for number in range(COMPILE_ROUNDS)]
+        run_jobs(plan, jobs, lambda item: build_round(level, *item))
     return times
 
 
@@ -486,10 +501,10 @@ def gate(args, workspace, measure, run, report, log):
 
     rng = random.Random(workspace.new_seed())
     compilers = {base_tree: sides["base"], candidate_tree: sides["candidate"], frozen_tree: frozen}
-    times = measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log)
+    jobs = args.jobs or workspace.jobs
+    times = measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, jobs=jobs)
 
     seed = workspace.new_seed()
-    jobs = args.jobs or workspace.jobs
     report["settings"] = {"layouts": LAYOUTS, "rounds": ROUNDS, "seed": seed, "compile_rounds": COMPILE_ROUNDS,
                           "jobs": jobs,
                           "target": workspace.target, "min_sample_ms": workspace.min_sample_ms,
@@ -614,8 +629,8 @@ def gate(args, workspace, measure, run, report, log):
     slower = [level["level"] for level in report["compile"] if level["status"] == "slower"]
     if slower:
         log(f"retesting the compile time of {', '.join('-' + level for level in slower)}")
-        second = compile_verdicts(measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, slower),
-                                  base_tree, candidate_tree, frozen_tree, product_faster)
+        second = compile_verdicts(measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, slower,
+                                                  jobs), base_tree, candidate_tree, frozen_tree, product_faster)
         retested = {level["level"]: level for level in second}
         report["compile"] = [confirm_compile(level, retested[level["level"]]) if level["level"] in retested else level
                              for level in report["compile"]]
