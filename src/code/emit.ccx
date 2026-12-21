@@ -1,0 +1,1211 @@
+module ccx.code;
+
+impl Emitter {
+    void emit_rule(const types::Rule *rule, source::Location loc,
+                   types::int64_t a, types::int64_t b, types::int64_t c, types::int64_t d)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {a, b, c, d};
+        unsigned size = abi::target_bytes(self->target, rule);
+        if (self->code->size > types::MAX_NATIVE_CODE - size && !spill_trial_space(self, size))
+            abi::fail(loc, "machine code exceeds size limit", nullptr);
+        if (self->machine) {
+            if (!abi::target_fits(self->target, rule, operands))
+                abi::fail(loc, "operands outside target encoding range", rule->name);
+            unsigned index = (unsigned)(rule - self->target->rules.entries);
+            machine_append(self->machine, index, operands, (unsigned)self->code->size);
+        } else {
+            abi::target_encode(self->target, rule, operands, loc, self->code->bytes + self->code->size);
+        }
+        self->code->size += size;
+    }
+
+    void emit(const char *name, source::Location loc, types::int64_t a, types::int64_t b)
+    {
+        self->emit_rule(required(self->target, name, loc), loc, a, b, 0, 0);
+    }
+
+    void relative_operands(const types::Rule *rule, types::size_t from, types::size_t to,
+                           types::int64_t first, int register_input, types::int64_t *operands)
+    {
+        types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
+        if (self->target->pc_end)
+            distance -= abi::target_bytes(self->target, rule);
+        operands[0] = register_input ? first : distance;
+        operands[1] = register_input ? distance : 0;
+    }
+
+    void patch_rule(const types::Rule *rule, source::Location loc, types::size_t from, types::size_t to,
+                    types::int64_t first, int register_input)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {0};
+        self->relative_operands(rule, from, to, first, register_input, operands);
+        if (self->machine) {
+            if (!abi::target_fits(self->target, rule, operands))
+                abi::fail(loc, "operands outside target encoding range", rule->name);
+            machine_patch(self->machine, self->target, rule, operands, loc, from);
+        } else {
+            abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
+        }
+    }
+
+    void patch(const char *name, source::Location loc, types::size_t from, types::size_t to,
+               types::int64_t first, int register_input)
+    {
+        self->patch_rule(required(self->target, name, loc), loc, from, to, first, register_input);
+    }
+
+    void patch_split(const types::Rule *rule, source::Location loc,
+                     types::size_t from, types::size_t to)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {0};
+        types::int64_t distance = (types::int64_t)to - (types::int64_t)from;
+        if (distance % self->target->text_align)
+            abi::fail(loc, "unaligned split transfer target", rule->name);
+        split_offset(distance, 1L << self->target->addr_low_bits, &operands[0], &operands[1]);
+        abi::target_encode(self->target, rule, operands, loc, self->code->bytes + from);
+    }
+
+    void forward(source::Location loc, unsigned destination, types::FixKind kind)
+    {
+        types::Fixup *fix;
+        if (self->code->fix_count == types::MAX_FIXUPS)
+            abi::fail(loc, "too many unresolved code references", nullptr);
+        fix = &self->code->fixups[self->code->fix_count++];
+        fix->loc = loc;
+        fix->offset = self->code->size;
+        fix->target = destination;
+        fix->kind = kind;
+        if (kind == types::FIX_BLOCK || kind == types::FIX_CALL) {
+            self->emit(kind == types::FIX_BLOCK ? "jump" : "call", loc, 0, 0);
+        } else {
+            unsigned reg = self->target->scratch[0];
+            self->emit("addr.high", loc, reg, 0);
+            if (!self->target->rip_address)
+                self->emit("addr.low", loc, reg, 0);
+        }
+    }
+
+    void literal_wide(source::Location loc, unsigned reg, types::uint64_t bits)
+    {
+        const types::Target *t = self->target;
+        WideMove moves[4];
+        unsigned count = wide_move_plan(bits, moves);
+        MachineFunction *machine = self->machine;
+        unsigned first = machine->count;
+        /* Reserve and validate each word in emission order. Branch offsets,
+           source anchors and copy ranges survive selection unchanged. */
+        for (unsigned i = 0; i < count; ++i) {
+            const WideMove *move = &moves[i];
+            const types::Rule *rule = &t->rules.entries[t->optimization.move_wide[move->operation] - 1];
+            unsigned size = abi::target_bytes(t, rule);
+            types::int64_t operands[types::MAX_OPERANDS] = {reg, move->chunk, move->lane, 0};
+            if (self->code->size > types::MAX_NATIVE_CODE - size && !spill_trial_space(self, size))
+                abi::fail(loc, "machine code exceeds size limit", nullptr);
+            if (!abi::target_fits(t, rule, operands))
+                abi::fail(loc, "operands outside target encoding range", rule->name);
+            MachineInstruction *entry = machine_add(machine, (unsigned)self->code->size, 1);
+            entry->kind = MACHINE_WIDE_PART;
+            self->code->size += size;
+        }
+        MachineInstruction *entry = machine_instruction(machine, first);
+        entry->kind = MACHINE_WIDE_IMMEDIATE;
+        entry->selection.wide = (MachineWideImmediate){(types::uint32_t)bits, (types::uint32_t)(bits >> 32),
+                                                        machine->last_wide, (types::uint8_t)reg};
+        machine->last_wide = first + 1;
+    }
+
+    void literal_using(source::Location loc, unsigned reg, types::int64_t integer,
+                       const char *seed, const char *shift_byte, const char *append_byte)
+    {
+        const types::Rule *initial = required(self->target, seed, loc);
+        types::int64_t operands[types::MAX_OPERANDS] = {reg, integer};
+        if (abi::target_fits(self->target, initial, operands)) {
+            self->emit_rule(initial, loc, reg, integer, 0, 0);
+        } else if (self->optimization == types::OPT_BASIC &&
+                   self->target->optimization.move_wide[types::MOVE_WIDE_ZERO]) {
+            self->literal_wide(loc, reg, (types::uint64_t)integer);
+        } else {
+            types::uint64_t bytes = (types::uint64_t)integer;
+            unsigned shift = 56;
+            while (shift && !(bytes >> shift))
+                shift -= 8;
+            self->emit_rule(initial, loc, reg, (types::int64_t)(bytes >> shift), 0, 0);
+            while (shift) {
+                unsigned byte;
+                shift -= 8;
+                byte = (unsigned)((bytes >> shift) & 255);
+                self->emit(shift_byte, loc, reg, 0);
+                if (byte)
+                    self->emit(append_byte, loc, reg, byte);
+            }
+        }
+    }
+
+    void literal(source::Location loc, unsigned reg, types::int64_t integer)
+    {
+        self->literal_using(loc, reg, integer, "const", "shift8", "const.more");
+    }
+
+    unsigned slot(unsigned index) const
+    {
+        return self->reserve + 8 * (self->locations ? self->locations[index].slot : index);
+    }
+
+    int encodes(const char *name, source::Location loc, types::int64_t a, types::int64_t b, types::int64_t c)
+    {
+        types::int64_t args[types::MAX_OPERANDS] = {a, b, c};
+        return abi::target_fits(self->target, required(self->target, name, loc), args);
+    }
+
+    void stack_address(source::Location loc, unsigned reg, unsigned offset)
+    {
+        if (self->encodes("stack.addr", loc, reg, offset, 0)) {
+            self->emit("stack.addr", loc, reg, offset);
+        } else {
+            self->literal(loc, reg, offset);
+            self->emit("stack.addr.dynamic", loc, reg, 0);
+        }
+    }
+
+    void stack_load(source::Location loc, unsigned reg, unsigned offset)
+    {
+        if (self->encodes(slot_load_rule, loc, reg, offset, 0)) {
+            self->emit(slot_load_rule, loc, reg, offset);
+        } else {
+            self->stack_address(loc, reg, offset);
+            self->emit("mem.load.i64", loc, reg, reg);
+        }
+    }
+
+    void stack_store(source::Location loc, unsigned reg, unsigned offset, int byte)
+    {
+        const char *rule = byte ? "stack.store.i8" : slot_store_rule;
+        if (self->encodes(rule, loc, reg, offset, 0)) {
+            self->emit(rule, loc, reg, offset);
+        } else {
+            unsigned address = self->target->scratch[2];
+            if (address == reg)
+                abi::fail(loc, "stack address register cannot be spilled", nullptr);
+            self->stack_address(loc, address, offset);
+            self->emit(byte ? "mem.store.i8" : "mem.store.i64", loc, reg, address);
+        }
+    }
+
+    void adjust_stack(source::Location loc, types::int64_t offset, types::Optimization optimization)
+    {
+        const types::Target *t = self->target;
+        if (self->encodes("adjust", loc, offset, 0, 0)) {
+            self->emit("adjust", loc, offset, 0);
+            return;
+        }
+        if (optimization == types::OPT_BASIC && t->optimization.stack_adjust[types::STACK_SUBTRACT]) {
+            int subtract = offset < 0;
+            types::int64_t operands[types::MAX_OPERANDS] = {subtract ? -offset : offset};
+            unsigned shifted = subtract ? types::STACK_SUBTRACT_SHIFTED : types::STACK_ADD_SHIFTED;
+            const types::Rule *rule = subtract ? stack_adjustment_rule(t, types::STACK_SUBTRACT, operands) : nullptr;
+            if (!rule)
+                rule = stack_adjustment_rule(t, shifted, operands);
+            if (rule) {
+                self->emit_rule(rule, loc, operands[0], 0, 0, 0);
+                return;
+            }
+        }
+        unsigned reg = t->scratch[2];
+        self->literal(loc, reg, offset);
+        self->emit("adjust.dynamic", loc, reg, 0);
+    }
+
+    void move_register(source::Location loc, unsigned destination, unsigned source)
+    {
+        if (destination == source)
+            return;
+        const types::Target *target = self->target;
+        const types::TargetRules *rules = &target->rules;
+        unsigned index = rules->register_move;
+        if (self->optimization == types::OPT_BASIC && target->optimization.register_move)
+            index = target->optimization.register_move;
+        if (index) {
+            const types::Rule *rule = &rules->entries[index - 1];
+            if (self->fits_operands(rule, destination, source, 0)) {
+                self->emit_rule(rule, loc, destination, source, 0, 0);
+                return;
+            }
+        }
+        self->emit("add.wrap.i64.imm", loc, destination, source);
+    }
+
+    void read_location(source::Location loc, unsigned id, unsigned reg)
+    {
+        if (self->locations && self->locations[id].reg_index)
+            self->move_register(loc, reg, self->locations[id].reg_index - 1);
+        else
+            self->stack_load(loc, reg, self->slot(id));
+    }
+
+    void write_location(source::Location loc, unsigned id, unsigned reg)
+    {
+        if (self->locations && self->locations[id].reg_index)
+            self->move_register(loc, self->locations[id].reg_index - 1, reg);
+        else
+            self->stack_store(loc, reg, self->slot(id), 0);
+    }
+
+    unsigned assigned_register(unsigned id, unsigned fallback)
+    {
+        return self->locations && self->locations[id].reg_index ? self->locations[id].reg_index - 1 : fallback;
+    }
+
+    unsigned value_register(const types::Value *v, unsigned reg, int mode)
+    {
+        if (v->name[0]) {
+            unsigned index = (unsigned)v->data.definition - 1;
+            if (stack_object(self->function, index))
+                self->stack_address(v->loc, reg, self->objects[index]);
+            else if (mode != OPERAND_SCRATCH && self->locations[index].reg_index)
+                return self->locations[index].reg_index - 1;
+            else
+                self->read_location(v->loc, index, reg);
+        } else {
+            self->literal(v->loc, reg, v->data.integer);
+        }
+        return reg;
+    }
+
+    void read_value(const types::Value *v, unsigned reg)
+    {
+        self->value_register(v, reg, OPERAND_SCRATCH);
+    }
+
+    int fits_operands(const types::Rule *rule, unsigned first, unsigned second, types::int64_t third)
+    {
+        types::int64_t operands[types::MAX_OPERANDS] = {first, second, third};
+        return abi::target_fits(self->target, rule, operands);
+    }
+
+    void canonical_i32(source::Location loc, unsigned reg, types::Type type)
+    {
+        if (type == types::I32 && self->target->normalize_i32)
+            self->emit("trunc.i32", loc, reg, 0);
+    }
+
+    void binary(const types::Operation *op, const types::uint8_t *bindings)
+    {
+        int immediate;
+        types::int64_t encoded;
+        const types::Rule *rule = binary_rule(self, op, &immediate, &encoded);
+        unsigned a = self->target->scratch[0], b = self->target->scratch[1];
+        int direct = machine_direct_operands(self, rule, 3);
+        unsigned result = direct ? self->assigned_register(op->result, a) : a;
+        if (result != a && op->type == types::I32 && self->target->normalize_i32 &&
+            !self->encodes("trunc.i32", op->loc, result, 0, 0))
+            result = a;
+        unsigned left = direct && bindings[0] ? bindings[0] : self->value_register(&op->args[0], a, direct);
+        types::int64_t right;
+        if (immediate)
+            right = encoded;
+        else if (direct && bindings[1])
+            right = bindings[1];
+        else
+            right = self->value_register(&op->args[1], b, direct);
+        if (direct) {
+            types::int64_t operands[types::MAX_OPERANDS] = {result, left, right, 0};
+            types::int64_t scratch[types::MAX_OPERANDS] = {a, a, immediate ? right : b, 0};
+            unsigned changed = machine_bind_direct_operands(self->target, rule, operands, scratch);
+            if (changed & (1U << 1))
+                self->read_value(&op->args[0], a);
+            if (!immediate && (changed & (1U << 2)))
+                self->read_value(&op->args[1], b);
+            result = (unsigned)operands[0];
+            left = (unsigned)operands[1];
+            right = operands[2];
+        }
+        self->emit_rule(rule, op->loc, result, left, right, 0);
+        self->canonical_i32(op->loc, result, op->type);
+        self->write_location(op->loc, op->result, result);
+    }
+
+    void fused_binary(const types::Operation *first, const types::Operation *second, const BinaryFusion *fusion,
+                      const types::uint8_t *bindings)
+    {
+        const types::Target *t = self->target;
+        unsigned scratch = t->scratch[0];
+        unsigned result = self->assigned_register(second->result, scratch);
+        if (result != scratch && second->type == types::I32 && !self->encodes("trunc.i32", second->loc, result, 0, 0))
+            result = scratch;
+        const types::Value *inputs[3];
+        machine_arithmetic_inputs(first, fusion, inputs);
+        unsigned operands[3];
+        for (unsigned i = 0; i < 3 && inputs[i]; ++i)
+            operands[i] = bindings[i] ? bindings[i]
+                        : self->value_register(inputs[i], t->scratch[i], OPERAND_ASSIGNED);
+        unsigned extra = inputs[2] ? operands[2] : fusion->shift - 1;
+        emit_machine_fusion(self, second->loc, fusion->kind, fusion->logical, result, operands[0], operands[1], extra);
+        self->canonical_i32(second->loc, result, second->type);
+        self->write_location(second->loc, second->result, result);
+    }
+
+}
+
+static void transfer_stack_register(Emitter *emitter, source::Location loc, unsigned reg, unsigned slot, int restore)
+{
+    if (restore)
+        emitter->stack_load(loc, reg, slot);
+    else
+        emitter->stack_store(loc, reg, slot, 0);
+}
+
+static int transfer_stack_pair(Emitter *emitter, const types::Rule *rule, source::Location loc,
+                               unsigned first, unsigned second, unsigned slot, int restore)
+{
+    types::int64_t operands[types::MAX_OPERANDS] = {first, second, slot, restore};
+    if (!rule || !abi::target_fits(emitter->target, rule, operands))
+        return 0;
+    emitter->emit_rule(rule, loc, first, second, slot, restore);
+    return 1;
+}
+
+static void transfer_frame_record(Emitter *emitter, const types::Rule *pair, source::Location loc, int restore)
+{
+    const types::Target *t = emitter->target;
+    if (!emitter->save_link)
+        return;
+    int has_frame = t->frame_register < 64;
+    if (has_frame && transfer_stack_pair(emitter, pair, loc, t->frame_register, t->link,
+                                         emitter->frame_slots.record, restore))
+        return;
+    transfer_stack_register(emitter, loc, t->link, emitter->frame_slots.link, restore);
+    if (has_frame)
+        transfer_stack_register(emitter, loc, t->frame_register, emitter->frame_slots.record, restore);
+}
+
+static void transfer_preserved(Emitter *emitter, const types::Rule *pair, source::Location loc, int restore)
+{
+    unsigned slot = emitter->preserved_slot;
+    types::uint64_t registers = emitter->preserved;
+    for (unsigned reg = 0; registers; ++reg, registers >>= 1) {
+        if (!(registers & 1))
+            continue;
+        types::uint64_t remaining = registers >> 1;
+        if (pair && remaining) {
+            unsigned second = reg + 1;
+            while (!(remaining & 1)) {
+                remaining >>= 1;
+                ++second;
+            }
+            if (transfer_stack_pair(emitter, pair, loc, reg, second, slot, restore)) {
+                slot += 16;
+                reg = second;
+                registers = remaining;
+                continue;
+            }
+        }
+        transfer_stack_register(emitter, loc, reg, slot, restore);
+        if (!restore && emitter->target->format == types::OBJECT_COFF) {
+            types::Function *f = emitter->function;
+            types::size_t end = emitter->code->size - f->offset;
+            if (end > 255)
+                abi::fail(loc, "Win64 unwind prologue exceeds 255 bytes", f->name);
+            f->preserved_save_end[reg] = (types::uint8_t)end;
+        }
+        slot += 8;
+    }
+}
+
+/* An AArch64 logical immediate repeats one rotated run of ones. */
+static int logical_mask_encoding(types::uint64_t value, unsigned width)
+{
+    types::uint64_t mask = width == 64 ? ~0ULL : 0xffffffffULL;
+    value &= mask;
+    if (!value || value == mask)
+        return -1;
+
+    /* Find the smallest power-of-two element that repeats. */
+    while (width > 2) {
+        unsigned half = width / 2;
+        types::uint64_t low = (1ULL << half) - 1;
+        if ((value & low) != (value >> half))
+            break;
+        value &= low;
+        mask = low;
+        width = half;
+    }
+
+    /* One transition from zero to one in a ring means exactly one run. */
+    types::uint64_t rotated = ((value << 1) & mask) | (value >> (width - 1));
+    types::uint64_t start = value & ~rotated;
+    if (!start || (start & (start - 1)))
+        return -1;
+    unsigned rotation = 0, ones = 0;
+    for (; !(start & 1); start >>= 1)
+        --rotation;
+    for (; value; value &= value - 1)
+        ++ones;
+    unsigned length = ((0U - 2 * width) & 63) | (ones - 1);
+    return ((width == 64) << 12) | ((rotation & (width - 1)) << 6) | length;
+}
+
+static const types::Rule *arithmetic_immediate(Emitter *self, const types::Operation *op, types::int64_t *encoded)
+{
+    int word = op->type == types::I32;
+    int subtract = !abi::strcmp(op->name, word ? "sub.wrap.i32" : "sub.wrap.i64");
+    if (!subtract && abi::strcmp(op->name, word ? "add.wrap.i32" : "add.wrap.i64"))
+        return nullptr;
+    types::uint64_t mask = word ? 0xffffffffULL : ~0ULL;
+    types::uint64_t value = (types::uint64_t)*encoded & mask;
+    /* Taking the magnitude in unsigned arithmetic also handles the signed minimum. */
+    if (value > (mask >> 1)) {
+        value = (0ULL - value) & mask;
+        subtract = !subtract;
+    }
+    unsigned shift = value > 4095;
+    if (shift && ((value & 4095) || (value >> 12) > 4095))
+        return nullptr;
+    /* Pass the operation and shift bits together with imm12 to the target rule. */
+    unsigned fields = (subtract << 13) | (shift << 12) | (unsigned)(value >> (12 * shift));
+    const types::Target *target = self->target;
+    unsigned scratch = target->scratch[0], id = target->optimization.arithmetic_immediate[!word];
+    const types::Rule *rule = &target->rules.entries[id - 1];
+    unsigned result = self->assigned_register(op->result, scratch);
+    unsigned left = self->assigned_register((unsigned)op->args[0].data.definition - 1, scratch);
+    /* Keep the register form when a constrained rule would add register copies. */
+    if ((self->locations && !machine_direct_operands(self, rule, 3)) ||
+        !self->fits_operands(rule, result, left, fields))
+        return nullptr;
+    *encoded = fields;
+    return rule;
+}
+
+static const types::Rule *binary_rule(Emitter *self, const types::Operation *op, int *immediate,
+                                     types::int64_t *encoded)
+{
+    const types::Target *target = self->target;
+    unsigned scratch = target->scratch[0];
+    int literal = !op->args[1].name[0];
+    *encoded = literal ? op->args[1].data.integer : 0;
+    /* Register 31 as the result of a logical immediate names the stack pointer. */
+    if (self->optimization == types::OPT_BASIC && literal && scratch < 31 &&
+        target->optimization.logical_immediate[0]) {
+        int word = op->type == types::I32;
+        unsigned index = logical_binary_index(op, word);
+        if (index && (!word || target->normalize_i32)) {
+            int mask = logical_mask_encoding((types::uint64_t)*encoded, word ? 32 : 64);
+            const types::Rule *rule = &target->rules.entries[target->optimization.logical_immediate[index - 1] - 1];
+            if (mask >= 0 && self->fits_operands(rule, scratch, scratch, mask)) {
+                *encoded = mask;
+                *immediate = 1;
+                return rule;
+            }
+        }
+    }
+
+    char name[types::NAME_SIZE + 4];
+    types::size_t length = abi::strlen(op->name);
+    abi::memcpy(name, op->name, length);
+    abi::strcpy(name + length, ".imm");
+    const types::Rule *rule = abi::target_rule(target, name);
+    *immediate = literal && rule && self->fits_operands(rule, scratch, scratch, *encoded);
+    /* Both register fields of AArch64 arithmetic immediates use SP for register 31. */
+    if (!*immediate && self->optimization == types::OPT_BASIC && literal && op->args[0].name[0] && scratch < 31 &&
+        target->optimization.arithmetic_immediate[0]) {
+        const types::Rule *arithmetic = arithmetic_immediate(self, op, encoded);
+        if (arithmetic) {
+            *immediate = 1;
+            return arithmetic;
+        }
+    }
+    if (!*immediate) {
+        abi::strcpy(name + length, ".reg");
+        rule = required(target, name, op->loc);
+    }
+    return rule;
+}
+
+static unsigned loop_constant_cost(Emitter *emitter, const types::Rule *seed, const types::Value *value,
+                                   unsigned operand)
+{
+    if (value->name[0])
+        return 0;
+    int invert;
+    unsigned moves = wide_move_count((types::uint64_t)value->data.integer, &invert);
+    unsigned scratch = emitter->target->scratch[operand];
+    return moves > 1 && !emitter->fits_operands(seed, scratch, value->data.integer, 0) ? moves : 0;
+}
+
+static void remember_loop_constant(MachineLoopConstants *plan, unsigned limit, types::int64_t integer, unsigned moves)
+{
+    unsigned cheapest = 0;
+    unsigned count = plan->count;
+    for (unsigned i = 0; i < count; ++i) {
+        if (plan->initializers[i].integer == integer)
+            return;
+        if (plan->initializers[i].moves < plan->initializers[cheapest].moves)
+            cheapest = i;
+    }
+    if (count < limit)
+        cheapest = plan->count++;
+    else if (moves <= plan->initializers[cheapest].moves)
+        return;
+    plan->initializers[cheapest] = (MachineLoopConstant){integer, 0, moves};
+}
+
+static void machine_bind_loop_inputs(MachineLoopConstants *plan, const types::Function *f, const BinaryFusion *fusions)
+{
+    unsigned size = f->operations * MACHINE_ARITHMETIC_INPUTS;
+    plan->inputs = abi::host_resize(nullptr, size);
+    abi::memset(plan->inputs, 0, size);
+    /* Once initialized, a cached literal can supply arithmetic anywhere in the function. */
+    for (unsigned i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        if (op->kind != types::BINARY && op->kind != types::PTRADD && op->kind != types::PTRDIFF)
+            continue;
+        const BinaryFusion *fusion = fusions && fusions[i].kind ? &fusions[i] : nullptr;
+        const types::Value *inputs[3];
+        machine_arithmetic_inputs(op, fusion, inputs);
+        for (unsigned a = 0; a < 3 && inputs[a]; ++a)
+            if (!inputs[a]->name[0])
+                for (unsigned j = 0; j < plan->count; ++j)
+                    if (plan->initializers[j].integer == inputs[a]->data.integer)
+                        plan->inputs[i * MACHINE_ARITHMETIC_INPUTS + a] = (types::uint8_t)plan->initializers[j].reg;
+        i += fusion != nullptr;
+    }
+}
+
+static void machine_select_loop_constants(Emitter *emitter, const LiveBlock *blocks,
+                                          types::uint64_t free_registers, const BinaryFusion *fusions)
+{
+    const types::Function *f = emitter->function;
+    if (!leaf_may_repeat(blocks, f->blocks))
+        return;
+    const types::Rule *seed = abi::target_rule(emitter->target, "const");
+    if (!seed)
+        return;
+    MachineLoopConstants *plan = &emitter->machine->loop_constants;
+    unsigned available[LOOP_CONSTANT_REGISTERS], limit = 0;
+    for (unsigned reg = 0; free_registers && limit < LOOP_CONSTANT_REGISTERS; ++reg, free_registers >>= 1)
+        if (free_registers & 1)
+            available[limit++] = reg;
+
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int repeats = -1;
+        for (unsigned i = f->block[b].first; i < f->block[b].end && repeats; ++i) {
+            const types::Operation *op = &f->op[i];
+            if (op->kind != types::BINARY)
+                continue;
+            const BinaryFusion *fusion = fusions && fusions[i].kind ? &fusions[i] : nullptr;
+            const types::Value *inputs[3];
+            machine_arithmetic_inputs(op, fusion, inputs);
+            if (fusion)
+                ++i;
+            unsigned moves[3];
+            for (unsigned a = 0; a < 3; ++a)
+                moves[a] = inputs[a] ? loop_constant_cost(emitter, seed, inputs[a], a) : 0;
+            if (!(moves[0] || moves[1] || moves[2]))
+                continue;
+            if (!fusion) {
+                int immediate;
+                types::int64_t encoded;
+                const types::Rule *rule = binary_rule(emitter, op, &immediate, &encoded);
+                if (!machine_direct_operands(emitter, rule, 3) ||
+                    !emitter->fits_operands(rule, 31, 31, immediate ? encoded : 31))
+                    continue;
+                if (immediate)
+                    moves[1] = 0;
+            }
+            if (repeats < 0)
+                repeats = block_repeats(blocks, b);
+            if (repeats)
+                for (unsigned a = 0; a < 3; ++a)
+                    if (moves[a])
+                        remember_loop_constant(plan, limit, inputs[a]->data.integer, moves[a]);
+        }
+    }
+    for (unsigned i = 0; i < plan->count; ++i)
+        plan->initializers[i].reg = available[i];
+    if (plan->count)
+        machine_bind_loop_inputs(plan, f, fusions);
+}
+
+extern "C" int code_byval_indirect(const types::Target *t, types::Byval b)
+{
+    /* Win64 assigns one argument slot to an aggregate. Only exact scalar-sized
+       aggregates fit by value. The caller supplies a copy for the other sizes. */
+    if (t->win64)
+        return b.size > 8 || (b.size && (b.size & (b.size - 1)));
+    return b.size > 8 * t->aggregate_words;
+}
+
+typedef struct {
+    unsigned reg, registers, stack, words;
+    int indirect, stack_copy;
+} ArgumentPlacement;
+
+enum { WIN64_SHADOW_SIZE = 32 };
+
+static unsigned packed_scalar_size(types::Type type, types::ArgumentType narrow)
+{
+    if (narrow == types::ARG_I8S || narrow == types::ARG_I8U)
+        return 1;
+    if (narrow == types::ARG_I16S || narrow == types::ARG_I16U)
+        return 2;
+    return type == types::I32 ? 4 : 8;
+}
+
+static ArgumentPlacement argument_place(const types::Target *t, types::Byval b, types::Type type,
+                                        types::ArgumentType narrow, unsigned *reg, unsigned *stack)
+{
+    ArgumentPlacement place;
+    int large = code_byval_indirect(t, b);
+    unsigned available = t->registers.argc - *reg;
+    place.indirect = large && !t->aggregate_stack;
+    place.words = !b.size || place.indirect ? 1 : align_up(b.size, 8) / 8;
+    place.registers = place.words < available ? place.words : available;
+    if (t->aggregate_stack && b.size && (large || place.registers < place.words)) {
+        place.registers = 0;
+    } else if (t->aggregate_full && place.registers < place.words) {
+        *reg = t->registers.argc;
+        place.registers = 0;
+    }
+    place.reg = *reg;
+    place.stack_copy = b.size && !place.registers && !place.indirect &&
+                       (t->aggregate_stack || t->packed_arguments);
+    *reg += place.registers;
+    if (t->packed_arguments && !place.registers) {
+        /* Darwin packs scalars at their natural size, but a small aggregate keeps
+           whole 8-byte stack words, aligned to at least 8 bytes. */
+        unsigned alignment = !place.stack_copy ? packed_scalar_size(type, narrow)
+                           : b.alignment > 8 ? b.alignment : 8;
+        unsigned size = place.stack_copy ? align_up(b.size, alignment) : alignment;
+        *stack = align_up(*stack, alignment);
+        place.stack = *stack;
+        *stack += size;
+    } else {
+        place.stack = *stack;
+        *stack += (place.words - place.registers) * 8;
+    }
+    return place;
+}
+
+static unsigned indirect_result_register(const types::Target *target, source::Location loc, unsigned *reg)
+{
+    if (target->indirect_result < 64)
+        return target->indirect_result;
+    if (!target->registers.argc)
+        abi::fail(loc, "target lacks an aggregate return pointer register", target->name);
+    return target->registers.args[(*reg)++];
+}
+
+typedef struct {
+    types::Byval byval[types::MAX_ARGS];
+    types::Type type[types::MAX_ARGS];
+    types::ArgumentType narrow[types::MAX_ARGS];
+    ArgumentPlacement arg[types::MAX_ARGS];
+    unsigned copies[types::MAX_ARGS];
+    unsigned space, return_copy, callee;
+} CallLayout;
+
+typedef struct {
+    CallLayout *direct;
+    unsigned char ready[types::MAX_FUNCS];
+} CallLayouts;
+
+static MachineCopyTemplate *copy_slot(MachineCopyTemplate *copies, unsigned capacity,
+                                      unsigned to, unsigned size, unsigned alignment)
+{
+    unsigned hash = to * 2654435761U ^ size * 2246822519U ^ alignment;
+    unsigned slot = (hash ^ (hash >> 16)) & (capacity - 1);
+    while (copies[slot].bytes) {
+        MachineCopyTemplate *copy = &copies[slot];
+        if (copy->to == to && copy->size == size && copy->alignment == alignment)
+            return copy;
+        slot = (slot + 1) & (capacity - 1);
+    }
+    return &copies[slot];
+}
+
+static MachineCopyTemplate *machine_copy_template(MachineFunction *machine, const types::Byval *object, unsigned to)
+{
+    if (machine->copy_count * 2 >= machine->copy_capacity) {
+        unsigned old_capacity = machine->copy_capacity;
+        MachineCopyTemplate *old = machine->copies;
+        machine->copy_capacity = old_capacity ? old_capacity * 2 : 16;
+        types::size_t bytes = machine->copy_capacity * sizeof *machine->copies;
+        machine->copies = abi::host_resize(nullptr, bytes);
+        abi::memset(machine->copies, 0, bytes);
+        for (unsigned i = 0; i < old_capacity; ++i) {
+            if (old[i].bytes)
+                *copy_slot(machine->copies, machine->copy_capacity, old[i].to, old[i].size, old[i].alignment) = old[i];
+        }
+        abi::host_resize(old, 0);
+    }
+    return copy_slot(machine->copies, machine->copy_capacity, to, object->size, object->alignment);
+}
+
+impl Emitter {
+    void place_call(CallLayout *layout, const types::Operation *op, const types::Function *f)
+    {
+        unsigned a, reg = code_byval_indirect(self->target, op->return_layout) && self->target->indirect_result == 64;
+        if (reg && !self->target->registers.argc)
+            abi::fail(op->loc, "target lacks an aggregate return pointer register", self->target->name);
+        layout->space = self->target->win64 ? WIN64_SHADOW_SIZE : 0;
+        for (a = 0; a < op->argc; ++a) {
+            layout->byval[a] = f ? f->def[a].byval : op->payload.call.arg_layout[a].byval;
+            layout->type[a] = f ? f->def[a].type : op->payload.call.arg_layout[a].type;
+            layout->narrow[a] = f ? f->def[a].narrow : op->payload.call.arg_layout[a].narrow;
+            layout->arg[a] = argument_place(self->target, layout->byval[a], layout->type[a], layout->narrow[a],
+                                            &reg, &layout->space);
+        }
+        layout->space = align_up(layout->space, 8);
+        for (a = 0; a < op->argc; ++a) {
+            types::Byval b = layout->byval[a];
+            if (!b.size)
+                continue;
+            if (layout->arg[a].stack_copy) {
+                layout->copies[a] = layout->arg[a].stack;
+            } else {
+                if (self->target->win64 && layout->arg[a].indirect)
+                    layout->space = align_up(layout->space, 16);
+                layout->copies[a] = layout->space;
+                layout->space += align_up(b.size, 8);
+            }
+        }
+        if (op->return_layout.size && !code_byval_indirect(self->target, op->return_layout)) {
+            layout->return_copy = layout->space;
+            layout->space += align_up(op->return_layout.size, 8);
+        }
+    }
+
+    const CallLayout *call_layout(CallLayouts *layouts, const types::Operation *op,
+                                   const types::Module *m, CallLayout *indirect)
+    {
+        if (op->kind == types::ICALL) {
+            self->place_call(indirect, op, nullptr);
+            return indirect;
+        }
+        unsigned id = (unsigned)abi::ir_function(m, op->name);
+        if (!layouts->direct)
+            layouts->direct = abi::host_resize(nullptr, m->count * sizeof *layouts->direct);
+        CallLayout *layout = &layouts->direct[id];
+        /* Validation matches each direct call to this signature. */
+        if (!layouts->ready[id]) {
+            self->place_call(layout, op, m->functions[id]);
+            layout->callee = id;
+            layouts->ready[id] = 1;
+        }
+        return layout;
+    }
+
+    void copy_argument(const types::Value *arg, types::Byval b, unsigned dest)
+    {
+        source::Location loc = arg->loc;
+        unsigned src = self->target->scratch[0], val = self->target->scratch[1];
+        unsigned address = self->target->scratch[2];
+        MachineFunction *machine = self->machine;
+        unsigned i;
+        self->read_value(arg, src);
+        if (!code_byval_indirect(self->target, b) && b.size % 8) {
+            self->literal(loc, val, 0);
+            self->stack_store(loc, val, dest + b.size / 8 * 8, 0);
+        }
+        MachineCopyTemplate *copy = machine ? machine_copy_template(machine, &b, dest) : nullptr;
+        if (copy && copy->bytes) {
+            if (self->code->size > types::MAX_NATIVE_CODE - copy->bytes && !spill_trial_space(self, copy->bytes))
+                abi::fail(loc, "machine code exceeds size limit", nullptr);
+            MachineInstruction *entry = machine_add(machine, (unsigned)self->code->size, copy->anchors);
+            entry->kind = MACHINE_COPY;
+            entry->selection.copy = copy->groups;
+            self->code->size += copy->bytes;
+            return;
+        }
+        unsigned first = machine ? machine->count : 0;
+        unsigned prior_anchor = machine ? machine->next_anchor : 0;
+        types::size_t start = self->code->size;
+        for (i = 0; i < b.size;) {
+            int byte = b.alignment < 8 || b.size - i < 8;
+            const char *rule = byte ? "mem.load.off.i8u" : "mem.load.off.i64";
+            if (self->encodes(rule, loc, val, src, i)) {
+                self->emit_rule(required(self->target, rule, loc), loc, val, src, i, 0);
+            } else {
+                self->literal(loc, address, i);
+                self->emit("mem.addr.dynamic", loc, address, src);
+                self->emit(byte ? "mem.load.i8u" : "mem.load.i64", loc, val, address);
+            }
+            self->stack_store(loc, val, dest + i, byte);
+            i += byte ? 1 : 8;
+        }
+        if (copy && machine->count > first) {
+            *copy = (MachineCopyTemplate){{first, machine->count}, dest, b.size, b.alignment,
+                                         (unsigned)(self->code->size - start), machine->next_anchor - prior_anchor};
+            ++machine->copy_count;
+        }
+    }
+
+    void copy_memory(source::Location loc, types::Byval object)
+    {
+        unsigned src = self->target->scratch[0], dest = self->target->scratch[1], val = self->target->scratch[2];
+        unsigned i = 0;
+        while (i < object.size) {
+            int byte = object.alignment < 8 || object.size - i < 8;
+            unsigned step = byte ? 1 : 8;
+            self->emit(byte ? "mem.load.i8u" : "mem.load.i64", loc, val, src);
+            self->emit(byte ? "mem.store.i8" : "mem.store.i64", loc, val, dest);
+            i += step;
+            if (i < object.size) {
+                self->emit("const.more", loc, src, step);
+                self->emit("const.more", loc, dest, step);
+            }
+        }
+    }
+}
+
+static unsigned result_register(const types::Target *t, source::Location loc, unsigned word)
+{
+    if (!word)
+        return t->result;
+    if (t->second_result == 64)
+        abi::fail(loc, "target lacks a second aggregate return register", t->name);
+    return t->second_result;
+}
+
+/* The frontend leaves validated calls as coverage markers until machine-code lowering. */
+static int coverage_marker(const types::Module *module, const types::Operation *op)
+{
+    return module->coverage_storage && op->kind == types::CALL &&
+           (!abi::strcmp(op->name, "ccx.coverage.hit") || !abi::strcmp(op->name, "ccx.coverage.branch"));
+}
+
+impl Emitter {
+    void narrow_argument(source::Location loc, unsigned reg, types::ArgumentType narrow)
+    {
+        static const char *const sign_rule[] = {"", "narrow.i8s.low", "narrow.i8u.low",
+                                               "narrow.i16s.low", "narrow.i16u.low"};
+        if (narrow == types::ARG_DEFAULT)
+            return;
+        self->emit(narrow <= types::ARG_I8U ? "narrow.i8.high" : "narrow.i16.high", loc, reg, 0);
+        self->emit(sign_rule[narrow], loc, reg, 0);
+    }
+
+    void spill_argument(source::Location loc, unsigned reg, unsigned offset, types::Type type,
+                        types::ArgumentType narrow)
+    {
+        unsigned size = self->target->packed_arguments ? packed_scalar_size(type, narrow) : 8;
+        if (size == 8) {
+            self->stack_store(loc, reg, offset, 0);
+        } else {
+            unsigned address = self->target->scratch[2];
+            self->stack_address(loc, address, offset);
+            self->emit(size == 4 ? "mem.store.i32" : size == 2 ? "mem.store.i16" : "mem.store.i8",
+                       loc, reg, address);
+        }
+    }
+
+    void load_argument(source::Location loc, unsigned reg, unsigned offset, types::Type type,
+                       types::ArgumentType narrow)
+    {
+        static const char *const rule[] = {"mem.load.i32", "mem.load.i8s", "mem.load.i8u",
+                                           "mem.load.i16s", "mem.load.i16u"};
+        if (!self->target->packed_arguments || (type != types::I32 && narrow == types::ARG_DEFAULT)) {
+            self->stack_load(loc, reg, offset);
+        } else {
+            self->stack_address(loc, reg, offset);
+            self->emit(rule[narrow], loc, reg, reg);
+        }
+    }
+
+    void count_coverage(const types::Operation *op, unsigned storage)
+    {
+        const types::Target *target = self->target;
+        const types::Rule *add_immediate = abi::target_rule(target, "add.wrap.i64.imm");
+        unsigned address = target->scratch[0], value = target->scratch[1], condition = target->scratch[2];
+        unsigned offset = 8 * (unsigned)op->args[0].data.integer;
+        self->forward(op->loc, storage, types::FIX_OBJECT);
+        self->emit("mem.load.i64", op->loc, address, address);
+        types::int64_t args[types::MAX_OPERANDS] = {address, address, offset};
+        if (offset && add_immediate && abi::target_fits(target, add_immediate, args)) {
+            self->emit_rule(add_immediate, op->loc, address, address, offset, 0);
+        } else if (offset) {
+            self->literal(op->loc, value, offset);
+            self->emit_rule(required(target, "add.wrap.i64.reg", op->loc), op->loc, address, address, value, 0);
+        }
+        self->emit("mem.load.i64", op->loc, value, address);
+        self->emit("const.more", op->loc, value, 1);
+        self->emit("mem.store.i64", op->loc, value, address);
+        if (op->argc == 2) {
+            self->read_value(&op->args[1], condition);
+            if (target->branch_flags)
+                self->emit("branch.test", op->loc, condition, 0);
+            types::size_t skip = self->code->size;
+            self->emit("branch.zero", op->loc, target->branch_flags ? 0 : condition, 0);
+            self->emit("const.more", op->loc, address, 8);
+            self->emit("mem.load.i64", op->loc, value, address);
+            self->emit("const.more", op->loc, value, 1);
+            self->emit("mem.store.i64", op->loc, value, address);
+            self->patch("branch.zero", op->loc, skip, self->code->size, condition, !target->branch_flags);
+        }
+    }
+
+    void call(const types::Operation *op, const CallLayout *layout)
+    {
+        const types::Target *target = self->target;
+        int indirect = code_byval_indirect(target, op->return_layout);
+        unsigned a, first_reg = 0;
+        if (indirect)
+            self->read_value(&op->payload.call.destination, indirect_result_register(target, op->loc, &first_reg));
+        for (a = 0; a < op->argc; ++a) {
+            types::Byval b = layout->byval[a];
+            ArgumentPlacement place = layout->arg[a];
+            unsigned i;
+            if (b.size) {
+                self->copy_argument(abi::ir_argument(op, a), b, layout->copies[a]);
+                if (place.stack_copy)
+                    continue;
+            }
+            for (i = 0; i < place.words; ++i) {
+                unsigned reg = i < place.registers ? target->registers.args[place.reg + i] : target->scratch[0];
+                if (!b.size) {
+                    self->read_value(abi::ir_argument(op, a), reg);
+                    if (target->packed_arguments && i < place.registers)
+                        self->narrow_argument(op->loc, reg, layout->narrow[a]);
+                } else if (place.indirect)
+                    self->stack_address(op->loc, reg, layout->copies[a]);
+                else
+                    self->stack_load(op->loc, reg, layout->copies[a] + i * 8);
+                if (i >= place.registers)
+                    self->spill_argument(op->loc, reg, place.stack + (i - place.registers) * 8,
+                                         layout->type[a], layout->narrow[a]);
+            }
+        }
+        if (op->kind == types::ICALL) {
+            self->read_value(&op->payload.call.callee, target->scratch[0]);
+            self->emit("call.indirect", op->loc, target->scratch[0], 0);
+        } else {
+            self->forward(op->loc, layout->callee, types::FIX_CALL);
+        }
+        if (op->return_layout.size) {
+            if (!indirect) {
+                unsigned i;
+                for (i = 0; i < align_up(op->return_layout.size, 8) / 8; ++i)
+                    self->stack_store(op->loc, result_register(target, op->loc, i), layout->return_copy + i * 8, 0);
+                self->stack_address(op->loc, target->scratch[0], layout->return_copy);
+                self->read_value(&op->payload.call.destination, target->scratch[1]);
+                self->copy_memory(op->loc, op->return_layout);
+            }
+        } else if (op->type != types::VOID) {
+            self->canonical_i32(op->loc, target->result, op->type);
+            self->write_location(op->loc, op->result, target->result);
+        }
+    }
+
+    void return_value(const types::Operation *op)
+    {
+        const types::Target *t = self->target;
+        const types::Function *f = self->function;
+        types::Byval layout = f->return_layout;
+        if (!layout.size) {
+            if (f->result != types::VOID)
+                self->read_value(&op->args[0], t->result);
+        } else if (code_byval_indirect(t, layout)) {
+            self->read_value(&op->args[0], t->scratch[0]);
+            self->stack_load(op->loc, t->scratch[1], self->frame_slots.result);
+            self->copy_memory(op->loc, layout);
+            if (t->return_pointer)
+                self->stack_load(op->loc, t->result, self->frame_slots.result);
+        } else {
+            unsigned i;
+            self->copy_argument(&op->args[0], layout, self->frame_slots.result);
+            for (i = 0; i < align_up(layout.size, 8) / 8; ++i)
+                self->stack_load(op->loc, result_register(t, op->loc, i), self->frame_slots.result + i * 8);
+        }
+    }
+}
+
+/* A target can opt in for single-instruction scalar stores whose data input
+   accepts the architectural zero register. Never bind it to the address. */
+static int emit_zero_store(Emitter *emitter, const types::Operation *op, const types::Rule *rule,
+                           unsigned base, types::int64_t index)
+{
+    const types::Target *target = emitter->target;
+    unsigned zero = target->optimization.memory_zero;
+    if (!zero || emitter->optimization != types::OPT_BASIC || op->volatile_access ||
+        !constant_value(&op->args[1], 0) || rule->count != 1)
+        return 0;
+    const types::Instruction *instruction = &target->instructions.entries[rule->steps[0].instruction];
+    if (instruction->bytes != 4 || instruction->implicit_uses || instruction->implicit_clobbers ||
+        !emitter->fits_operands(rule, zero, base, index))
+        return 0;
+    emitter->emit_rule(rule, op->loc, zero, base, index, 0);
+    return 1;
+}
+
+static void emit_addressed_memory(Emitter *emitter, const types::Operation *op, const MemoryAddress *selection)
+{
+    const types::Target *t = emitter->target;
+    const types::Operation *first = op - selection->distance;
+    const types::Operation *address = op - 1;
+    const types::Value *index = &first->args[selection->index_operand];
+    const types::Rule *rule = &t->rules.entries[selection->rule - 1];
+    int store = op->kind == types::STORE;
+    unsigned base = emitter->value_register(&address->args[0], t->scratch[0], OPERAND_ASSIGNED);
+    types::int64_t offset = index->name[0] ? (types::int64_t)emitter->value_register(index, t->scratch[1], OPERAND_ASSIGNED)
+                                          : index->data.integer;
+    if (store && emit_zero_store(emitter, op, rule, base, offset))
+        return;
+    unsigned value = store ? emitter->value_register(&op->args[1], t->scratch[2], OPERAND_ASSIGNED)
+                           : emitter->assigned_register(op->result, t->scratch[0]);
+    emitter->emit_rule(rule, op->loc, value, base, offset, 0);
+    if (!store)
+        emitter->write_location(op->loc, op->result, value);
+}
+
+impl Emitter {
+    void bytewise_memory(const types::Operation *op, unsigned width)
+    {
+        const types::Target *t = self->target;
+        unsigned address = t->scratch[0], value = t->scratch[1], byte = t->scratch[2];
+        source::Location loc = op->loc;
+        unsigned i;
+        if (op->volatile_access)
+            abi::fail(loc, "target cannot encode an unaligned volatile access", t->name);
+        if (op->kind == types::STORE) {
+            self->read_value(&op->args[1], value);
+            self->emit("mem.store.i8", loc, value, address);
+            for (i = 1; i < width; ++i) {
+                self->emit("const.more", loc, address, 1);
+                self->emit("shift.right.8", loc, value, 0);
+                self->emit("mem.store.i8", loc, value, address);
+            }
+            return;
+        }
+        self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, value, address, width - 1, 0);
+        for (i = width - 1; i != 0; --i) {
+            self->emit("shift8", loc, value, 0);
+            self->emit_rule(required(t, "mem.load.off.i8u", loc), loc, byte, address, i - 1, 0);
+            self->emit_rule(required(t, "or.i64.reg", loc), loc, value, value, byte, 0);
+        }
+        if (width == 4) {
+            self->emit("trunc.i32", loc, value, 0);
+        } else if (width == 2 && op->name[3] == 's') {
+            self->emit("narrow.i16.high", loc, value, 0);
+            self->emit("narrow.i16s.low", loc, value, 0);
+        }
+        self->write_location(loc, op->result, value);
+    }
+
+    void memory(const types::Operation *op)
+    {
+        static const char *const names[types::MEMORY_RULES] = {
+            "mem.load.i8s", "mem.load.i8u", "mem.load.i16s", "mem.load.i16u", "mem.load.i32",
+            "mem.load.i64", "mem.store.i8", "mem.store.i16", "mem.store.i32", "mem.store.i64"
+        };
+        unsigned a = self->target->scratch[0], b = self->target->scratch[1];
+        unsigned width = memory_width(op);
+        if (op->alignment && op->alignment < width && !self->target->unaligned_memory) {
+            self->read_value(&op->args[0], a);
+            self->bytewise_memory(op, width);
+            return;
+        }
+
+        int store = op->kind == types::STORE;
+        const types::Rule *rule = required(self->target, names[memory_kind(op, width)], op->loc);
+        int direct = machine_direct_operands(self, rule, 2);
+        unsigned address = self->value_register(&op->args[0], a, direct);
+        if (store && emit_zero_store(self, op, rule, address, 0))
+            return;
+        unsigned value = store ? self->value_register(&op->args[1], b, direct)
+                       : direct ? self->assigned_register(op->result, a) : a;
+        if (direct) {
+            types::int64_t operands[types::MAX_OPERANDS] = {value, address, 0, 0};
+            types::int64_t scratch[types::MAX_OPERANDS] = {store ? b : a, a, 0, 0};
+            unsigned changed = machine_bind_direct_operands(self->target, rule, operands, scratch);
+            if (changed & (1U << 1))
+                self->move_register(op->loc, a, address);
+            if (store && (changed & (1U << 0)))
+                self->move_register(op->loc, b, value);
+            value = (unsigned)operands[0];
+            address = (unsigned)operands[1];
+        }
+        self->emit_rule(rule, op->loc, value, address, 0, 0);
+        if (!store)
+            self->write_location(op->loc, op->result, value);
+    }
+
+    void compare(const types::Operation *op)
+    {
+        unsigned a = self->target->scratch[0], b = self->target->scratch[1];
+        unsigned reverse = op->name[0] == 'g';
+        self->read_value(&op->args[reverse], a);
+        self->read_value(&op->args[1 - reverse], b);
+        if (op->name[2] == '.') {
+            self->emit(op->name[3] == 's' ? "cmp.lt.s" : "cmp.lt.u", op->loc, a, b);
+        } else {
+            self->emit("cmp.diff", op->loc, a, b);
+            self->emit(!abi::strcmp(op->name, "eq") ? "cmp.eqz" : "cmp.nz", op->loc, a, 0);
+        }
+        self->write_location(op->loc, op->result, a);
+    }
+
+}
+
+static void compare_check_bound(Emitter *emitter, const types::IRCheck *check, unsigned upper)
+{
+    const types::Target *t = emitter->target;
+    unsigned a = t->scratch[0], b = t->scratch[1];
+    types::int64_t bound = upper ? check->upper : check->lower;
+    if (check->type == types::I32)
+        bound = (int)bound;
+    emitter->read_value(&check->value, upper ? b : a);
+    emitter->literal(check->value.loc, upper ? a : b, bound);
+    int uns = (check->mode & types::CHECK_UNSIGNED) || (upper && (check->mode & types::CHECK_WRAP));
+    emitter->emit(uns ? "cmp.lt.u" : "cmp.lt.s", check->value.loc, a, b);
+}
+
+static types::size_t skip_check_failure(Emitter *emitter, source::Location loc)
+{
+    const types::Target *t = emitter->target;
+    if (t->branch_flags)
+        emitter->emit("branch.test", loc, t->scratch[0], 0);
+    types::size_t skip = emitter->code->size;
+    emitter->emit("branch.zero", loc, t->branch_flags ? 0 : t->scratch[0], 0);
+    return skip;
+}
+
+static void finish_check_branch(Emitter *emitter, source::Location loc, types::size_t skip)
+{
+    const types::Target *t = emitter->target;
+    emitter->patch("branch.zero", loc, skip, emitter->code->size, t->scratch[0], !t->branch_flags);
+}
+
+static void trap_if_nonzero(Emitter *emitter, source::Location loc)
+{
+    types::size_t skip = skip_check_failure(emitter, loc);
+    emitter->emit("trap", loc, 0, 0);
+    finish_check_branch(emitter, loc, skip);
+}
+
+static void emit_check(Emitter *emitter, const types::IRCheck *check)
+{
+    source::Location loc = check->value.loc;
+    if (check->kind != types::CHECK_RANGE) {
+        unsigned reg = emitter->target->scratch[0];
+        emitter->read_value(&check->value, reg);
+        if (check->kind == types::CHECK_TRUE)
+            emitter->emit("cmp.eqz", loc, reg, 0);
+        trap_if_nonzero(emitter, loc);
+        return;
+    }
+    if (check->mode & types::CHECK_WRAP) {
+        compare_check_bound(emitter, check, 0);
+        types::size_t pass = skip_check_failure(emitter, loc);
+        compare_check_bound(emitter, check, 1);
+        trap_if_nonzero(emitter, loc);
+        finish_check_branch(emitter, loc, pass);
+        return;
+    }
+    if (check->mode & types::CHECK_LOWER) {
+        compare_check_bound(emitter, check, 0);
+        trap_if_nonzero(emitter, loc);
+    }
+    if (check->mode & types::CHECK_UPPER) {
+        compare_check_bound(emitter, check, 1);
+        trap_if_nonzero(emitter, loc);
+    }
+}
