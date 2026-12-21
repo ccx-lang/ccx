@@ -153,6 +153,16 @@ class PreCommitTest(HookRepository):
         self.stage_record(verdict="slower")
         self.assertIn("slower", self.staged_hook().stderr)
 
+    def test_a_size_opt_branch_commits_its_local_backups(self):
+        self.commit()
+        self.git("checkout", "-q", "-b", "size-opt/cbz")
+        self.write("src/main.c", "int main(void) { return 1; }\n")
+        self.git("add", "-A")
+        self.record_quality()
+        self.stage_record()
+        result = self.staged_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_refuses_a_source_renamed_to_markdown(self):
         self.commit()
         self.git("mv", "src/main.c", "main.md")

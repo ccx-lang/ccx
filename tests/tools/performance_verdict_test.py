@@ -191,7 +191,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(allowed_verdicts("perf/x"), {"faster", "size_o1"})
         self.assertEqual(allowed_verdicts("fix/x"), {"faster", "size_o1", "size_local", "neutral"})
         self.assertEqual(allowed_verdicts("feat/x"), {"faster", "size_o1", "size_local", "neutral"})
-        self.assertEqual(allowed_verdicts("size-opt-cbz"), frozenset())
+        self.assertEqual(allowed_verdicts("size-opt/cbz"), frozenset())
         self.assertIsNone(allowed_verdicts("release/v0.1.0"))
 
 
