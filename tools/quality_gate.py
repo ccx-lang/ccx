@@ -54,17 +54,17 @@ MUTATIONS = (
      "int test_reference = origin == types::TEST_DECLARATION_ORIGIN ||\n"
      "                             (origin && (usage->definitions[origin - 1].flags & types::DEF_TEST));",
      "int test_reference = origin == types::TEST_DECLARATION_ORIGIN;", "source_usage.sh"),
-    ("production-test-directive", "c.ccx", "if (!test_syntax(c))\n                    abi::fail(loc, \"test syntax",
+    ("production-test-directive", "c/definitions.ccx", "if (!test_syntax(c))\n                    abi::fail(loc, \"test syntax",
      "if (test && !test_syntax(c))\n                    abi::fail(loc, \"test syntax", "test_source.sh"),
     ("cache-reference-target", "build.ccx", "usage->references[i].target[types::NAME_SIZE - 1]",
      "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
-    ("declarator-reference-origin", "c.ccx", "usage->references[first_reference].origin = i + 1;",
+    ("declarator-reference-origin", "c/types.ccx", "usage->references[first_reference].origin = i + 1;",
      "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
-    ("aggregate-copy-order", "c.ccx",
+    ("aggregate-copy-order", "c/expressions.ccx",
      "Expr to = field_object(c, dest, m, loc);\n                    Expr from = field_object(c, source, m, loc);",
      "Expr from = field_object(c, source, m, loc);\n                    Expr to = field_object(c, dest, m, loc);",
      "copy_order.sh"),
-    ("array-copy-order", "c.ccx",
+    ("array-copy-order", "c/expressions.ccx",
      "Expr to = array_object(c, dest, i, loc);\n                Expr from = array_object(c, source, i, loc);",
      "Expr from = array_object(c, source, i, loc);\n                Expr to = array_object(c, dest, i, loc);",
      "copy_order.sh"),
@@ -850,16 +850,17 @@ def mutations(clang, cli, seed, host_views, report):
         cli_case = case.endswith(".sh")
         sources = list(HOST_MODULES if cli_case else UNIT_SOURCES)
         original = ROOT / "src" / filename
+        module = module_file(original)
         text = original.read_text()
         if text.count(old) != 1:
             raise GateError(f"mutation {label} has a stale source anchor")
-        changed = directory / filename
+        changed = directory / original.name
         changed.write_text(text.replace(old, new, 1))
-        sources[sources.index(original)] = changed
+        sources[sources.index(module)] = changed
         binary = directory / ("ccx" if cli_case else "unit")
         log = directory / "build.log"
         views = dict(host_views)
-        views[original] = project_module(seed, directory, log, original, changed)
+        views[module] = project_module(seed, directory, log, original, changed)
         build(clang, sources, binary, [*view_flags(views), "-O1"], log)
         if cli_case:
             command(["sh", ROOT / "tests" / case, binary], directory / "test.log", expected=1)
@@ -918,8 +919,9 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
     ])
     for label, old, new in cases:
         branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
-        original = ROOT / "src" / ("code.ccx" if label == "coverage-inline-true" else
-                                   "c.ccx" if branch_mutant or label == "coverage-source-end" else "build.ccx")
+        original = ROOT / "src" / {"coverage-inline-true": "code.ccx", "coverage-logical-right": "c/expressions.ccx",
+                                   "coverage-constant-edge": "c/lowering.ccx",
+                                   "coverage-source-end": "c/lowering.ccx"}.get(label, "build.ccx")
         text = original.read_text()
         directory = report / "mutations" / label
         directory.mkdir(parents=True)
@@ -929,8 +931,9 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
         changed.write_text(text.replace(old, new, 1))
         views = dict(host_views)
         compiler, log = directory / "ccx", directory / "build.log"
-        views[original] = project_module(seed, directory, log, original, changed)
-        sources = [changed if source == original else source for source in HOST_MODULES]
+        module = module_file(original)
+        views[module] = project_module(seed, directory, log, original, changed)
+        sources = [changed if source == module else source for source in HOST_MODULES]
         build(clang, sources, compiler, [*view_flags(views), "-O1"], log)
         log = directory / "test.log"
         if branch_mutant:
@@ -997,8 +1000,15 @@ def module_overlay(directory, source, host_source):
     return ["-x", "c", "-ivfsoverlay", overlay, "-iquote", directory]
 
 
+def module_file(source):
+    """The module file that SOURCE belongs to: SOURCE itself, or for a module part the file named after
+    the part's directory (src/c/types.ccx belongs to src/c.ccx)."""
+    owner = source.parent.with_suffix(".ccx")
+    return owner if owner.is_file() else source
+
+
 def project_module(seed, directory, log, original, changed=None):
-    manifest = ROOT / "tools" / f"{original.stem}.ccx"
+    manifest = ROOT / "tools" / f"{module_file(original).stem}.ccx"
     if changed:
         contents = manifest.read_text().replace(str(original.relative_to(ROOT)), str(changed))
         manifest = directory / f"{original.stem}-mutated-build.ccx"
@@ -1060,7 +1070,7 @@ def run(args, report):
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
                  "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
                  "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
-                 "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py",
+                 "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py", "tests/tools/quality_gate_test.py",
                  "tests/tools/benchmark_pair_test.py",
                  "tests/tools/performance_verdict_test.py",
                  "tests/tools/performance_build_test.py",

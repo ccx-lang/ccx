@@ -1,0 +1,617 @@
+module ccx.c;
+
+static void clear_bytes(Frontend *c, Expr dest, types::uint64_t size, source::Location loc)
+{
+    CType byte = qualification(c, scalar(c, C_UCHAR), volatile_object(c, dest.type) ? QUAL_VOLATILE : 0);
+    CType address = pointer(c, byte);
+    types::Value limit = pointer_add(c, dest.value, integer(loc, signed_bits(size)), loc), next_byte;
+    unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
+    Expr cursor, test;
+    jump_value(c, loop, dest.value, loc);
+    cursor = merge(c, loop, address, loc);
+    store(c, (Expr){byte, cursor.value, 1, 0, 0, 0}, integer(loc, 0), loc);
+    next_byte = pointer_add(c, cursor.value, integer(loc, 1), loc);
+    test = compute(c, types::COMPARE, "eq", address, next_byte, limit, loc);
+    c->branch(test, end, step, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(step);
+    jump_value(c, loop, next_byte, loc);
+    c->enter_block(end);
+}
+
+static void initialize_zero(Frontend *c, Expr dest, source::Location loc)
+{
+    CKind k = kind(c, dest.type);
+    if (k == C_ARRAY || k == C_RECORD) {
+        unsigned alignment, size = layout(c, dest.type, &alignment, loc);
+        if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
+            clear_bytes(c, dest, size, loc);
+            return;
+        }
+    }
+    if (k == C_ARRAY) {
+        unsigned i;
+        for (i = 0; i < c->types[dest.type].extent; ++i)
+            initialize_zero(c, array_object(c, dest, i, loc), loc);
+    } else if (k == C_RECORD) {
+        Record *r = c->records.items[c->types[dest.type].ref];
+        unsigned i;
+        for (i = 0; i < r->count; ++i)
+            if (r->members[i].method < 0)
+                initialize_zero(c, field_object(c, dest, &r->members[i], loc), loc);
+    } else {
+        store(c, dest, integer(loc, 0), loc);
+    }
+}
+
+/* The widest store at OFFSET that keeps the object's alignment and stays inside SIZE bytes. */
+static unsigned zero_store_width(types::uint64_t offset, types::uint64_t size, unsigned alignment)
+{
+    unsigned width = 8;
+    while (width > 1 && (width > alignment || offset % width != 0 || offset + width > size))
+        width /= 2;
+    return width;
+}
+
+/* Clear every byte of an object, padding included. Small objects use aligned stores. */
+static void clear_object(Frontend *c, Expr dest, types::uint64_t size, unsigned alignment, source::Location loc)
+{
+    int qualifiers = volatile_object(c, dest.type) ? QUAL_VOLATILE : 0;
+    types::uint64_t offset = 0;
+    if (size >= 64) {
+        clear_bytes(c, dest, size, loc);
+        return;
+    }
+    while (offset < size) {
+        unsigned width = zero_store_width(offset, size, alignment);
+        CKind word = width == 8 ? C_ULLONG : width == 4 ? C_UINT : width == 2 ? C_USHORT : C_UCHAR;
+        types::Value at = offset ? pointer_add(c, dest.value, integer(loc, signed_bits(offset)), loc) : dest.value;
+        store(c, (Expr){qualification(c, scalar(c, word), qualifiers), at, 1, 0, 0, 0}, integer(loc, 0), loc);
+        offset += width;
+    }
+}
+
+/* C23 empty braces clear the whole object. The C11 host view spells them {0}, which leaves the
+   padding of a nested member unspecified once other members run code, so a module that clears a
+   nested member of an automatic object writes its host C from the IR. */
+static int empty_braces(Frontend *c, int nested)
+{
+    const char *close = c->p->token_start;
+    if (!abi::take(c->p, "}"))
+        return 0;
+    if (c->host_c) {
+        abi::strcpy(host_edit(c, close, close)->text, "0");
+        if (nested)
+            c->module->managed_host_view = 1;
+    }
+    return 1;
+}
+
+static int zero_list(types::Parser *p)
+{
+    types::Parser after;
+    if (abi::strcmp(p->text, "0"))
+        return 0;
+    after = *p;
+    abi::next(&after);
+    abi::take(&after, ",");
+    if (!abi::take(&after, "}"))
+        return 0;
+    *p = after;
+    return 1;
+}
+
+static unsigned char *array_string(Frontend *c, types::Parser *p, CType element,
+                                   types::uint64_t bound, unsigned *length)
+{
+    types::Parser look = *p;
+    int braced = abi::take(&look, "{");
+    unsigned char *data;
+    if (!character_type(c, element) || abi::strcmp(look.text, "\""))
+        return nullptr;
+    data = string_bytes(&look, length);
+    if (bound && *length - 1 > bound)
+        abi::fail(p->loc, "string initializer exceeds array bound", nullptr);
+    if (braced) {
+        abi::take(&look, ",");
+        abi::expect(&look, "}");
+    }
+    *p = look;
+    return data;
+}
+
+static unsigned initializer_elements(types::Parser *p, source::Location loc)
+{
+    unsigned depth = 0, count = 0;
+    int element = 0;
+    abi::expect(p, "{");
+    while (p->text[0]) {
+        if (!depth && abi::take(p, "}")) {
+            count += element;
+            if (!count)
+                abi::fail(loc, "empty initializer cannot determine array size", nullptr);
+            return count;
+        }
+        if (!depth && abi::take(p, ",")) {
+            if (!element)
+                abi::fail(p->loc, "missing array initializer element", nullptr);
+            count++;
+            element = 0;
+            continue;
+        }
+        if (!abi::strcmp(p->text, "{") || !abi::strcmp(p->text, "(") || !abi::strcmp(p->text, "["))
+            depth++;
+        else if (!abi::strcmp(p->text, "}") || !abi::strcmp(p->text, ")") || !abi::strcmp(p->text, "]")) {
+            if (!depth)
+                abi::fail(p->loc, "invalid array initializer", nullptr);
+            depth--;
+        }
+        element = 1;
+        abi::next(p);
+    }
+    abi::fail(loc, "unterminated array initializer", nullptr);
+}
+
+static CType complete_array(Frontend *c, CType type, source::Location loc)
+{
+    CTypeInfo info = c->types[type];
+    types::Parser look;
+    unsigned count;
+    unsigned char *data;
+    if (info.kind != C_ARRAY || info.extent)
+        return type;
+    look = *c->p;
+    data = array_string(c, &look, array_element(c, type), 0, &count);
+    if (data)
+        abi::host_resize(data, 0);
+    else
+        count = initializer_elements(&look, loc);
+    return intern_extent(c, C_ARRAY, info.ref, count, info.qualified);
+}
+
+/* Explicit elements and the zero tail use the same layout for stack and heap storage. */
+static void initialize_array(Frontend *c, Expr first, types::uint64_t count, int nested, source::Location loc)
+{
+    types::Parser *p = c->p;
+    unsigned i = 0, size;
+    unsigned char *data = array_string(c, p, first.type, count, &size);
+    if (data) {
+        unsigned stored = size < count ? size : (unsigned)count;
+        if (stored >= 64) {
+            Expr source = global_expr(c, string_global(c, data, stored, loc), loc);
+            copy_bytes(c, first, source, stored, loc);
+            i = stored;
+        } else {
+            for (; i < stored; ++i)
+                store(c, indexed_object(c, first, i, loc), integer(loc, data[i]), loc);
+            abi::host_resize(data, 0);
+        }
+    } else {
+        if (!abi::take(p, "{"))
+            abi::fail(loc, "array initializer requires braces", nullptr);
+        if (empty_braces(c, nested)) {
+            unsigned alignment, stride = layout(c, first.type, &alignment, loc);
+            clear_object(c, first, count * stride, alignment, loc);
+            return;
+        }
+        if (!zero_list(p)) {
+            for (;;) {
+                if (i == count)
+                    abi::fail(p->loc, "too many array initializers", nullptr);
+                initialize(c, indexed_object(c, first, i++, loc), 1, loc);
+                if (!abi::take(p, ",") || is(c, "}"))
+                    break;
+            }
+            abi::expect(p, "}");
+        }
+    }
+    if (i < count) {
+        unsigned alignment, stride = layout(c, first.type, &alignment, loc);
+        types::uint64_t remaining = (count - i) * stride;
+        if (remaining >= 64)
+            clear_bytes(c, indexed_object(c, first, i, loc), remaining, loc);
+        else
+            while (i < count)
+                initialize_zero(c, indexed_object(c, first, i++, loc), loc);
+    }
+}
+
+static void initialize_object(Frontend *c, Expr dest, int nested, source::Location loc)
+{
+    types::Parser *p = c->p;
+    if (kind(c, dest.type) == C_ARRAY) {
+        initialize_array(c, array_object(c, dest, 0, loc), c->types[dest.type].extent, nested, loc);
+        return;
+    }
+    if (!abi::take(p, "{")) {
+        Expr source = assignment(c);
+        if (heap_kind(kind(c, dest.type)))
+            store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
+        else if (managed_record(c, dest.type))
+            receive_record(c, dest, source, loc);
+        else
+            copy_object(c, dest, source, loc);
+    } else if (empty_braces(c, nested)) {
+        if (kind(c, dest.type) == C_RECORD) {
+            unsigned alignment, size = layout(c, dest.type, &alignment, loc);
+            clear_object(c, dest, size, alignment, loc);
+        } else {
+            initialize_zero(c, dest, loc);
+        }
+    } else if (kind(c, dest.type) != C_RECORD) {
+        Expr source = assignment(c);
+        if (heap_kind(kind(c, dest.type)))
+            store(c, dest, heap_acquire(c, source, dest.type, loc), loc);
+        else
+            copy_object(c, dest, source, loc);
+        abi::take(p, ",");
+        abi::expect(p, "}");
+    } else {
+        Record *r = c->records.items[c->types[dest.type].ref];
+        unsigned i = 0;
+        int done = 0;
+        if (zero_list(p)) {
+            initialize_zero(c, dest, loc);
+            return;
+        }
+        if (r->is_union) {
+            initialize(c, field_object(c, dest, &r->members[0], loc), 1, loc);
+            abi::take(p, ",");
+            abi::expect(p, "}");
+            return;
+        }
+        for (; i < r->count; ++i) {
+            Expr field;
+            if (r->members[i].method >= 0)
+                continue;
+            field = field_object(c, dest, &r->members[i], loc);
+            if (!done && abi::take(p, "}"))
+                done = 1;
+            if (done) {
+                initialize_zero(c, field, loc);
+            } else {
+                initialize(c, field, 1, loc);
+                if (!abi::take(p, ",")) {
+                    abi::expect(p, "}");
+                    done = 1;
+                }
+            }
+        }
+        if (!done)
+            abi::expect(p, "}");
+    }
+}
+
+/* NESTED marks a member or element inside an initializer list. */
+static void initialize(Frontend *c, Expr dest, int nested, source::Location loc)
+{
+    enter_expression(c);
+    initialize_object(c, dest, nested, loc);
+    --c->expression_depth;
+}
+
+static int starts_type(Frontend *c)
+{
+    return is(c, "typedef") || is(c, "static") || managed_prefix(c) != C_VOID || type_token(c, c->p);
+}
+
+static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
+                    source::Location loc)
+{
+    unsigned i;
+    Local *l;
+    for (i = scope; i < c->local_count; ++i) {
+        if (!abi::strcmp(c->locals[i].name, name)) {
+            if (alias && c->locals[i].alias && c->locals[i].object.type == object.type)
+                return &c->locals[i];
+            abi::fail(loc, "duplicate local declaration", name);
+        }
+    }
+    if (c->local_count == C_LOCALS)
+        abi::fail(loc, "too many C locals", nullptr);
+    l = &c->locals[c->local_count++];
+    abi::strcpy(l->name, name);
+    l->object = object;
+    l->alias = alias;
+    l->global_index = -1;
+    l->initializing = 0;
+    return l;
+}
+
+static void typedef_names(Frontend *c, CType base, unsigned scope, int file_scope)
+{
+    do {
+        source::Location loc = c->p->loc;
+        char id[types::NAME_SIZE];
+        CType type = declarator(c, base, id, 1);
+        if (is(c, "(")) {
+            Declarator decl;
+            parameter_list(c, &decl, type);
+            type = function_type(c, &decl.type);
+        }
+        Local *entry;
+        if (file_scope) {
+            char symbol[types::NAME_SIZE];
+            check_test_declaration(c, id, loc);
+            scoped_symbol(symbol, c->unit, id, loc);
+            if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
+                abi::fail(loc, "typedef conflicts with an ordinary identifier", id);
+        }
+        entry = local(c, id, rvalue(type, integer(loc, 0)), 1, scope, loc);
+        if (file_scope) {
+            CType exposed = type;
+            export_name(c, entry);
+            while (kind(c, exposed) == C_ARRAY)
+                exposed = array_element(c, exposed);
+            if (c->exporting && kind(c, exposed) == C_RECORD) {
+                Record *r = c->records.items[c->types[exposed].ref];
+                if (r->complete && r->owner == c->unit)
+                    publish_layout(c, r);
+            }
+        }
+    } while (abi::take(c->p, ","));
+    abi::expect(c->p, ";");
+}
+
+static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
+                               unsigned first_reference, source::Location loc);
+
+/* Emit owning handle offsets in the same order as local structure cleanup. */
+static void heap_field_offsets(Frontend *c, CType type, unsigned base, unsigned char *data,
+                               unsigned *size, source::Location loc)
+{
+    if (kind(c, type) == C_HEAP) {
+        if (*size == types::MAX_INITIALIZED_DATA - 4)
+            abi::fail(loc, "heap field descriptor exceeds size limit", nullptr);
+        if (data)
+            abi::put_le(data + *size, base, 4);
+        *size += 4;
+    } else if (managed_record(c, type)) {
+        const Record *record = c->records.items[c->types[type].ref];
+        unsigned i = record->count;
+        while (i--) {
+            const Member *member = &record->members[i];
+            if (member->method < 0)
+                heap_field_offsets(c, member->type, base + member->offset, data, size, loc);
+        }
+    }
+}
+
+/* Each module owns the descriptors it uses, including those for imported layouts. */
+static Expr heap_field_descriptor(Frontend *c, CType element, unsigned stride, source::Location loc)
+{
+    char name[types::NAME_SIZE] = "ccx.heap.fields.";
+    char *suffix = name + sizeof "ccx.heap.fields." - 1;
+    CType descriptor = pointer(c, qualification(c, scalar(c, C_UINT), QUAL_CONST));
+    decimal(suffix, c->unit_index);
+    suffix += abi::strlen(suffix);
+    *suffix++ = '.';
+    decimal(suffix, c->types[element].ref);
+
+    if (find_global(c, name) < 0) {
+        unsigned size = 4;
+        heap_field_offsets(c, element, 0, nullptr, &size, loc);
+        if (size == 4)
+            return rvalue(descriptor, integer(loc, 0));
+        if (c->module->global_count == types::MAX_GLOBALS)
+            abi::fail(loc, "too many global objects for heap field descriptor", nullptr);
+        unsigned index = c->module->global_count++;
+        types::Global *g = &c->module->globals[index];
+        abi::memset(g, 0, sizeof *g);
+        if (c->owners)
+            c->owners->globals[index] = c->unit_index;
+        abi::strcpy(g->name, name);
+        g->loc = loc;
+        g->size = size + 4;
+        g->alignment = 4;
+        g->storage = types::RODATA;
+        g->internal = 1;
+        g->initial = abi::host_resize(nullptr, g->size);
+        abi::put_le(g->initial, stride, 4);
+        size = 4;
+        heap_field_offsets(c, element, 0, g->initial, &size, loc);
+        abi::put_le(g->initial + size, ~0u, 4);
+    }
+    types::Operation *address = c->append(loc, types::ADDRESS);
+    address->type = types::PTR;
+    abi::strcpy(address->name, name);
+    return rvalue(descriptor, c->result(address, types::PTR));
+}
+
+static types::Value heap_allocate(Frontend *c, CType type, Expr count, int initialized,
+                                  source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    unsigned alignment, stride = layout(c, c->types[type].ref, &alignment, loc);
+    unsigned budget = NESTING_LIMIT;
+    types::int64_t literal;
+    if (!integer_type(c, count.type))
+        abi::fail(loc, "heap allocation requires an integer size", nullptr);
+    Expr length = rvalue(wide, convert(c, count, wide, loc));
+    if (coverage_constant(c->fn, &length.value, &literal, &budget)) {
+        types::uint64_t limit = abi::target_pointer_size(c->target) == 4 ? 4294967295UL : ~(types::uint64_t)0;
+        if ((!unsigned_type(c, count.type) && literal < 0) ||
+            (types::uint64_t)literal > limit / stride)
+            abi::fail(loc, "heap allocation size is out of range", nullptr);
+    } else if (!unsigned_type(c, count.type)) {
+        Expr negative = compute(c, types::COMPARE, "lt.s", wide, length.value, integer(loc, 0), loc);
+        trap_if(c, negative, loc);
+    }
+    CType element = c->types[type].ref;
+    Expr arguments[4] = {length, rvalue(wide, integer(loc, stride))};
+    int record = managed_record(c, element);
+    if (initialized || record) {
+        arguments[1] = rvalue(scalar(c, C_UINT), integer(loc, stride));
+        arguments[2] = record ? heap_field_descriptor(c, element, stride, loc)
+                              : rvalue(pointer(c, qualification(c, scalar(c, C_UINT), QUAL_CONST)), integer(loc, 0));
+        arguments[3] = rvalue(scalar(c, C_INT), integer(loc, !initialized));
+        Expr handle = heap_runtime_call(c, "__ccx_heap_allocate_fields", wide, 4, arguments, loc);
+        c->fn->op[c->fn->operations - 1].kind = types::HEAP_ALLOC_FIELDS;
+        return handle.value;
+    }
+    Expr handle = heap_runtime_call(c, "__ccx_heap_allocate", wide, 2, arguments, loc);
+    c->fn->op[c->fn->operations - 1].kind = types::HEAP_ALLOC;
+    return handle.value;
+}
+
+/* Select the constant-expression grammar only when the bound has an initializer. */
+static int heap_initializer_ahead(const types::Parser *p)
+{
+    types::Parser look = *p;
+    unsigned depth = 1;
+    while (look.text[0]) {
+        if (abi::take(&look, "["))
+            ++depth;
+        else if (abi::take(&look, "]")) {
+            if (!--depth)
+                return abi::take(&look, "=");
+        } else {
+            abi::next(&look);
+        }
+    }
+    return 0;
+}
+
+static void heap_initialize(Frontend *c, CType element, types::Value handle,
+                            types::uint64_t count, source::Location loc)
+{
+    Expr allocation = rvalue(scalar(c, C_ULLONG), handle);
+    unsigned initialize_block = c->new_block(loc), done = c->new_block(loc);
+    c->branch(allocation, initialize_block, done, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(initialize_block);
+    Expr data = heap_unary_call(c, "__ccx_heap_data", pointer(c, scalar(c, C_VOID)), allocation, loc);
+    Expr first = {element, data.value, HEAP_ELEMENT, 0, 0, 0};
+    unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
+    enter_expression(c);
+    initialize_array(c, first, count, 0, loc);
+    --c->expression_depth;
+    c->coverage_end(region, c->p->previous_end);
+    c->jump(done, loc);
+    c->enter_block(done);
+}
+
+static void register_managed_local(Frontend *c, Expr owner)
+{
+    ControlFlow *flow = &c->control;
+    if (flow->heap_count == flow->heap_capacity) {
+        flow->heap_capacity = flow->heap_capacity ? flow->heap_capacity * 2 : 16;
+        flow->heap_scopes = abi::host_resize(flow->heap_scopes, flow->heap_capacity * sizeof *flow->heap_scopes);
+    }
+    flow->heap_scopes[flow->heap_count++] = (HeapScope){owner, flow->heap_scope};
+    flow->heap_scope = flow->heap_count;
+}
+
+static void managed_local(Frontend *c, const char *name, Expr owner, unsigned scope, source::Location loc)
+{
+    local(c, name, owner, 0, scope, loc);
+    register_managed_local(c, owner);
+}
+
+static void managed_declaration(Frontend *c, CType type, unsigned scope)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    char name[types::NAME_SIZE];
+    types::Value value = integer(loc, 0);
+    abi::module_identifier(p, name);
+    if (kind(c, type) == C_SPAN) {
+        abi::expect(p, "=");
+        Expr source = assignment(c);
+        abi::expect(p, ";");
+        managed_local(c, name, span_bind(c, type, source, loc), scope, loc);
+        return;
+    }
+    if (abi::take(p, "[")) {
+        if (kind(c, type) == C_WEAK_HEAP)
+            abi::fail(loc, "weak heap cannot allocate storage", nullptr);
+        int initialized = heap_initializer_ahead(p);
+        Expr count = initialized ? constant_expression(c) : assignment(c);
+        abi::expect(p, "]");
+        value = heap_allocate(c, type, count, initialized, loc);
+        if (initialized) {
+            abi::expect(p, "=");
+            if (!is(c, "{"))
+                abi::fail(p->loc, "heap allocation initializer requires braces", nullptr);
+            types::uint64_t extent = constant_bits(c, count);
+            if (!extent)
+                abi::fail(loc, "heap allocation initializer requires a positive bound", nullptr);
+            heap_initialize(c, c->types[type].ref, value, extent, p->loc);
+        }
+    } else if (abi::take(p, "=")) {
+        Expr source = assignment(c);
+        value = heap_acquire(c, source, type, loc);
+    }
+    abi::expect(p, ";");
+    Expr owner = object(c, type, loc);
+    store(c, owner, value, loc);
+    managed_local(c, name, owner, scope, loc);
+}
+
+static void heap_cleanup(Frontend *c, unsigned scope, source::Location loc)
+{
+    unsigned i = c->local_count;
+    while (i > scope) {
+        const Local *entry = &c->locals[--i];
+        if (entry->object.lvalue != HEAP_ELEMENT && managed_object(c, entry->object.type))
+            managed_fields(c, entry->object, 1, loc);
+    }
+}
+
+static void declaration(Frontend *c, unsigned scope)
+{
+    int alias = abi::take(c->p, "typedef");
+    int static_storage = !alias && abi::take(c->p, "static");
+    CType base = base_type(c, 0);
+    if (managed_kind(kind(c, base))) {
+        if (alias || static_storage)
+            abi::fail(c->p->loc, "managed object must be an automatic local", nullptr);
+        managed_declaration(c, base, scope);
+        return;
+    }
+    if (alias) {
+        typedef_names(c, base, scope, 0);
+        return;
+    }
+    do {
+        source::Location loc = c->p->loc;
+        char name_text[types::NAME_SIZE];
+        unsigned first_reference = usage_mark(c);
+        CType type = declarator(c, base, name_text, 1);
+        if (static_storage) {
+            unsigned index = c->module->global_count;
+            char symbol[types::NAME_SIZE];
+            Local *entry = local(c, name_text, (Expr){type, integer(loc, 0), 1, 0, 0, 0}, 0, scope, loc);
+            abi::strcpy(symbol, "ccx.static.");
+            decimal(symbol + abi::strlen(symbol), index);
+            entry->global_index = (int)index;
+            global_declaration(c, symbol, name_text, type, 0, 1, first_reference, loc);
+        } else {
+            int initialized = abi::take(c->p, "=");
+            CType allocation = initialized ? complete_array(c, type, loc) : type;
+            Expr dest = object(c, allocation, loc);
+            int managed = managed_record(c, allocation);
+            Local *entry = local(c, name_text, dest, 0, scope, loc);
+            entry->object.type = type;
+            if (initialized) {
+                unsigned region = c->coverage_region(loc, types::COVERAGE_LINE);
+                entry->initializing = managed;
+                initialize(c, dest, 0, loc);
+                entry->initializing = 0;
+                if (c->coverage && c->types[allocation].qualified == QUAL_CONST && integer_type(c, allocation)) {
+                    const types::Operation *init = &c->fn->op[c->fn->operations - 1];
+                    types::int64_t literal;
+                    unsigned budget = NESTING_LIMIT;
+                    if (init->kind == types::STORE && coverage_constant(c->fn, &init->args[1], &literal, &budget))
+                        entry->object.coverage_form = literal ? COVERAGE_NONZERO : COVERAGE_ZERO;
+                }
+                c->coverage_end(region, c->p->previous_end);
+            }
+            entry->object.type = allocation;
+            if (managed) {
+                if (!initialized)
+                    managed_fields(c, dest, 0, loc);
+                register_managed_local(c, dest);
+            }
+        }
+    } while (abi::take(c->p, ","));
+    abi::expect(c->p, ";");
+}

@@ -1,0 +1,691 @@
+module ccx.c;
+
+static void statement(Frontend *c);
+
+static int label_ahead(const types::Parser *p)
+{
+    types::Parser look = *p;
+    if (!identifier(look.text))
+        return 0;
+    abi::next(&look);
+    return abi::take(&look, ":");
+}
+
+static Label *label(Frontend *c, source::Location loc, const char *id)
+{
+    unsigned i;
+    Label *entry;
+    for (i = 0; i < c->label_count; ++i)
+        if (!abi::strcmp(c->labels[i].name, id))
+            return &c->labels[i];
+    if (c->label_count == types::MAX_BLOCKS)
+        abi::fail(loc, "too many C labels", id);
+    entry = &c->labels[c->label_count++];
+    entry->loc = loc;
+    entry->block = c->new_block(loc);
+    entry->defined = 0;
+    abi::strcpy(entry->name, id);
+    return entry;
+}
+
+static void compound(Frontend *c, unsigned scope)
+{
+    unsigned heap_scope = c->control.heap_scope;
+    unsigned parent = begin_source_construct(c, "block", c->p->loc);
+    abi::expect(c->p, "{");
+    while (!abi::take(c->p, "}")) {
+        if (c->block < 0 && !is(c, "case") && !is(c, "default") && !label_ahead(c->p))
+            c->enter_block(c->new_block(c->p->loc));
+        if (abi::static_assert_keyword(c->p->text))
+            static_assertion(c);
+        else if (starts_type(c)) {
+            unsigned enclosing = begin_source_construct(c, "declaration", c->p->loc);
+            declaration(c, scope);
+            c->trace.parent = enclosing;
+        } else
+            statement(c);
+    }
+    if (c->block >= 0 && c->control.heap_scope != heap_scope)
+        heap_cleanup(c, scope, c->p->loc);
+    c->control.heap_scope = heap_scope;
+    c->local_count = scope;
+    c->trace.parent = parent;
+}
+
+static void conditional_loop(Frontend *c, Expr test, unsigned body, Loop *loop,
+                             source::Location loc, source::Location condition_start, source::Location condition_end)
+{
+    if (!test.lvalue && !test.value.name[0] && test.value.data.integer) {
+        c->coverage_condition(test, test.value, condition_start, condition_end);
+        c->jump(body, loc);
+    } else {
+        if (loop->done < 0)
+            loop->done = (int)c->new_block(loc);
+        c->branch(test, body, (unsigned)loop->done, loc, types::SOURCE_LOOP, condition_start, condition_end);
+    }
+}
+
+static void loop_body(Frontend *c, Loop *loop, source::Location loc)
+{
+    Loop *previous = c->control.loop;
+    int *previous_break = c->control.break_target;
+    unsigned previous_break_scope = c->control.break_scope;
+    c->control.loop = loop;
+    c->control.break_target = &loop->done;
+    c->control.break_scope = loop->scope = c->local_count;
+    statement(c);
+    if (c->block >= 0)
+        c->jump(loop->repeat, loc);
+    c->control.loop = previous;
+    c->control.break_target = previous_break;
+    c->control.break_scope = previous_break_scope;
+}
+
+static void finish_loop(Frontend *c, const Loop *loop)
+{
+    unsigned site = loop->continue_site;
+    /* Pending continues link to each other by one-based operation index until the loop exit
+       is known. A continue can precede the first break or, in a do loop, the exit condition. */
+    while (site) {
+        PendingSource *origin = c->source_at(site - 1);
+        site = origin->next_continue;
+        origin->target = (unsigned)(loop->done + 1);
+    }
+    if (loop->done >= 0)
+        c->enter_block((unsigned)loop->done);
+}
+
+static void for_statement(Frontend *c, source::Location loc)
+{
+    types::Parser *p = c->p;
+    unsigned scope = c->local_count;
+    unsigned heap_scope = c->control.heap_scope;
+    unsigned head, body;
+    Loop loop;
+    abi::expect(p, "(");
+    if (is(c, "static"))
+        abi::fail(p->loc, "static storage is invalid in a for initializer", nullptr);
+    if (starts_type(c)) {
+        declaration(c, scope);
+    } else if (!abi::take(p, ";")) {
+        Expr value = expression(c);
+        discard(c, value, loc);
+        abi::expect(p, ";");
+    }
+    head = c->new_block(loc);
+    body = c->new_block(loc);
+    loop = (Loop){c->new_block(loc), -1, 0, 0};
+    c->jump(head, loc);
+    c->enter_block(head);
+    if (abi::take(p, ";")) {
+        c->jump(body, loc);
+    } else {
+        source::Location condition_start = p->loc;
+        Expr test = expression(c);
+        source::Location condition_end = p->previous_end;
+        abi::expect(p, ";");
+        conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
+    }
+    c->enter_block(loop.repeat);
+    if (!abi::take(p, ")")) {
+        Expr value = expression(c);
+        discard(c, value, loc);
+        abi::expect(p, ")");
+    }
+    c->jump(head, loc);
+    c->enter_block(body);
+    loop_body(c, &loop, loc);
+    finish_loop(c, &loop);
+    if (c->block >= 0 && c->control.heap_scope != heap_scope)
+        heap_cleanup(c, scope, loc);
+    c->control.heap_scope = heap_scope;
+    c->local_count = scope;
+}
+
+static void foreach_statement(Frontend *c, source::Location loc)
+{
+    types::Parser *p = c->p;
+    char first[types::NAME_SIZE], second[types::NAME_SIZE];
+    unsigned scope = c->local_count, heap_scope = c->control.heap_scope;
+    abi::expect(p, "(");
+    source::Location first_loc = p->loc;
+    abi::module_identifier(p, first);
+    int indexed = abi::take(p, ",");
+    source::Location item_loc = indexed ? p->loc : first_loc;
+    if (indexed)
+        abi::module_identifier(p, second);
+    abi::expect(p, "in");
+    source::Location range_start = p->loc;
+    Expr source = expression(c);
+    source::Location range_end = p->previous_end;
+    abi::expect(p, ")");
+    CKind tag = kind(c, source.type);
+    if (tag != C_SPAN && tag != C_HEAP)
+        abi::fail(range_start, "foreach requires a span or a strong heap owner", nullptr);
+
+    c->module->managed_host_view = 1;
+    CType element_type = c->types[source.type].ref;
+    Expr view = span_bind(c, intern(c, C_SPAN, element_type, 0), source, range_start);
+    /* Keep the borrow live and prevent control transfers from skipping its initialization. */
+    managed_local(c, "", view, scope, loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    types::Value count = load(c, span_field(c, view, 1, loc), loc);
+    unsigned head = c->new_block(loc), body = c->new_block(loc);
+    Loop loop = {c->new_block(loc), -1, 0, 0};
+    CType wide = scalar(c, C_ULLONG);
+
+    jump_value(c, head, integer(loc, 0), loc);
+    Expr index = merge(c, head, wide, loc);
+    Expr in_range = compute(c, types::COMPARE, "lt.u", wide, index.value, count, loc);
+    conditional_loop(c, in_range, body, &loop, loc, range_start, range_end);
+    c->enter_block(loop.repeat);
+    Expr next = compute(c, types::BINARY, "add.wrap.i64", wide, index.value, integer(loc, 1), loc);
+    jump_value(c, head, next.value, loc);
+
+    c->enter_block(body);
+    Expr element = view_element(c, element_type, base, index.value, view.borrow_root, item_loc);
+    Foreach iteration = {c->control.iteration, source, index, element};
+    if (indexed) {
+        local(c, first, index, 0, scope, first_loc);
+        c->control.iteration = &iteration;
+    }
+    local(c, indexed ? second : first, element, 0, scope, item_loc);
+    loop_body(c, &loop, loc);
+    c->control.iteration = iteration.outer;
+    finish_loop(c, &loop);
+    c->control.heap_scope = heap_scope;
+    c->local_count = scope;
+}
+
+static void switch_label(Frontend *c, source::Location loc)
+{
+    Switch *selection = c->control.selection;
+    unsigned block, i;
+    if (!selection)
+        abi::fail(loc, "case or default label outside a switch", nullptr);
+    for (i = selection->scope; i < c->local_count; ++i)
+        if (managed_object(c, c->locals[i].object.type))
+            abi::fail(loc, "switch label skips managed initialization", nullptr);
+    block = c->new_block(loc);
+    if (abi::take(c->p, "case")) {
+        Expr label = constant_expression(c);
+        types::int64_t value = constant_result(c, selection->type, constant_bits(c, label), loc).value.data.integer;
+        for (i = 0; i < selection->count; ++i)
+            if (selection->labels[i].value == value)
+                abi::fail(loc, "duplicate case value", nullptr);
+        selection->labels[selection->count++] = (Case){value, block, c->p->previous_end};
+    } else {
+        abi::expect(c->p, "default");
+        if (selection->fallback >= 0)
+            abi::fail(loc, "duplicate default label", nullptr);
+        selection->fallback = (int)block;
+        selection->fallback_end = c->p->previous_end;
+    }
+    abi::expect(c->p, ":");
+    if (c->block >= 0)
+        c->jump(block, loc);
+    c->enter_block(block);
+    statement(c);
+}
+
+/* Count selection at the dispatch, once per label, regardless of which labels the
+   emitted comparison chain skips or which case bodies execute by falling through. */
+static void coverage_switch(Frontend *c, const Switch *selection, Expr control,
+                            types::Value value, source::Location condition, source::Location condition_end)
+{
+    if (!c->coverage)
+        return;
+    CType boolean_type = scalar(c, C_INT);
+    types::Value any = integer(condition, 0);
+    for (unsigned i = 0; i < selection->count; ++i) {
+        const Case *label = &selection->labels[i];
+        source::Location loc = c->fn->block[label->block].loc;
+        const Expr matches = compute(c, types::COMPARE, "eq", selection->type, value, integer(loc, label->value), loc);
+        c->coverage_end(c->coverage_call(loc, &matches.value, types::COVERAGE_BRANCH), label->end);
+        any = compute(c, types::BINARY, "or.i32", boolean_type, any, matches.value, loc).value;
+    }
+    if (selection->fallback >= 0) {
+        source::Location loc = c->fn->block[selection->fallback].loc;
+        const Expr fallback = compute(c, types::COMPARE, "eq", boolean_type, any, integer(loc, 0), loc);
+        c->coverage_end(c->coverage_call(loc, &fallback.value, types::COVERAGE_BRANCH), selection->fallback_end);
+    } else if (selection->count) {
+        /* LLVM places the implicit default branch on the controlling expression,
+           with the true count denoting that some case was selected. */
+        Expr selected = coverage_form(rvalue(boolean_type, any), coverage_effect(c, control));
+        c->coverage_condition(selected, any, condition, condition_end);
+    } else
+        c->coverage_end(c->coverage_call(condition, nullptr, types::COVERAGE_FALSE), condition_end);
+}
+
+static void switch_statement(Frontend *c, source::Location loc)
+{
+    Switch selection, *previous = c->control.selection;
+    int *previous_break = c->control.break_target;
+    unsigned previous_break_scope = c->control.break_scope;
+    int done;
+    unsigned dispatch, i;
+    Expr control;
+    types::Value value;
+    abi::expect(c->p, "(");
+    source::Location condition = c->p->loc;
+    control = expression(c);
+    source::Location condition_end = c->p->previous_end;
+    abi::expect(c->p, ")");
+    if (!integer_type(c, control.type))
+        abi::fail(loc, "switch requires an integer expression", nullptr);
+    selection.type = promoted(c, control.type, scalar(c, C_INT));
+    selection.count = 0;
+    selection.fallback = -1;
+    value = convert(c, control, selection.type, loc);
+
+    dispatch = c->new_block(loc);
+    done = (int)c->new_block(loc);
+    c->jump(dispatch, loc);
+
+    c->control.selection = &selection;
+    c->control.break_target = &done;
+    c->control.break_scope = selection.scope = c->local_count;
+    if (!is(c, "{") && !is(c, "case") && !is(c, "default"))
+        c->enter_block(c->new_block(loc));
+    statement(c);
+    if (c->block >= 0)
+        c->jump((unsigned)done, loc);
+    c->control.selection = previous;
+    c->control.break_target = previous_break;
+    c->control.break_scope = previous_break_scope;
+
+    c->enter_block(dispatch);
+    coverage_switch(c, &selection, control, value, condition, condition_end);
+    for (i = 0; i < selection.count; ++i) {
+        const Case *label = &selection.labels[i];
+        unsigned next = c->new_block(loc);
+        Expr matches = compute(c, types::COMPARE, "eq", selection.type, value, integer(loc, label->value), loc);
+        c->branch(matches, label->block, next, c->fn->block[label->block].loc, types::SOURCE_CASE,
+                  (source::Location){0}, (source::Location){0});
+        c->enter_block(next);
+    }
+    c->jump((unsigned)(selection.fallback >= 0 ? selection.fallback : done), loc);
+    c->enter_block((unsigned)done);
+}
+
+/* On failure the test runtime records the assertion and exits the current test process. */
+static void test_assertion(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    types::TestSuite *suite = c->tests;
+    unsigned success, failure;
+    const char *begin;
+    types::size_t length;
+    Expr condition;
+    unsigned id = suite->assertion_count++;
+    types::TestAssertion *site;
+    types::Operation *op;
+    Prototype signature = {0};
+    abi::expect(p, "assert");
+    abi::expect(p, "(");
+    begin = p->token_start;
+    condition = expression(c);
+    length = (types::size_t)(p->token_start - begin);
+    abi::expect(p, ")");
+    abi::expect(p, ";");
+    success = c->new_block(loc);
+    failure = c->new_block(loc);
+    c->branch(condition, success, failure, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(failure);
+    if (id == suite->assertion_capacity) {
+        suite->assertion_capacity = id ? 2 * id : 16;
+        suite->assertions = abi::host_resize(suite->assertions,
+                            suite->assertion_capacity * sizeof *suite->assertions);
+    }
+    site = &suite->assertions[id];
+    site->loc = loc;
+    site->expression = abi::host_resize(nullptr, length + 1);
+    abi::memcpy(site->expression, begin, length);
+    site->expression[length] = 0;
+    signature.result = scalar(c, C_VOID);
+    signature.argc = 1;
+    signature.args[0] = scalar(c, C_INT);
+    add_function(c, loc, "__ccx_test_failure", &signature);
+    op = c->append(loc, types::CALL);
+    abi::strcpy(op->name, "__ccx_test_failure");
+    op->type = types::VOID;
+    op->argc = 1;
+    op->args[0] = integer(loc, id + 1);
+    c->append(loc, types::UNREACHABLE);
+    c->end_block();
+    c->enter_block(success);
+}
+
+static void heap_goto(Frontend *c, Label *label, source::Location loc)
+{
+    ControlFlow *flow = &c->control;
+    c->jump(label->block, loc);
+    if (flow->goto_count == flow->goto_capacity) {
+        flow->goto_capacity = flow->goto_capacity ? flow->goto_capacity * 2 : 8;
+        flow->gotos = abi::host_resize(flow->gotos, flow->goto_capacity * sizeof *flow->gotos);
+    }
+    flow->gotos[flow->goto_count++] = (Goto){c->fn->operations - 1,
+                                            (unsigned)(label - c->labels), flow->heap_scope};
+}
+
+static void finish_heap_gotos(Frontend *c)
+{
+    ControlFlow *flow = &c->control;
+    if (flow->heap_count) {
+        for (unsigned i = 0; i < flow->goto_count; ++i) {
+            const Goto *site = &flow->gotos[i];
+            const Label *label = &c->labels[site->label];
+            unsigned scope = site->scope;
+            source::Location loc = c->fn->op[site->branch].loc;
+            if (scope == label->heap_scope)
+                continue;
+            while (scope && scope != label->heap_scope)
+                scope = flow->heap_scopes[scope - 1].parent;
+            if (scope != label->heap_scope)
+                abi::fail(loc, "goto skips managed initialization", label->name);
+            unsigned cleanup = c->new_block(loc);
+            abi::ir_set_edge(c->fn, &c->fn->op[site->branch].payload.edges[0], cleanup);
+            c->enter_block(cleanup);
+            for (scope = site->scope; scope != label->heap_scope; scope = flow->heap_scopes[scope - 1].parent)
+                managed_fields(c, flow->heap_scopes[scope - 1].owner, 1, loc);
+            c->jump(label->block, loc);
+        }
+    }
+    abi::host_resize(flow->heap_scopes, 0);
+    abi::host_resize(flow->gotos, 0);
+    *flow = (ControlFlow){0};
+}
+
+static int managed_assignment_ahead(Frontend *c)
+{
+    types::Parser look = *c->p;
+    const Local *root;
+    unsigned nested = 0;
+    while (abi::take(&look, "("))
+        ++nested;
+    root = ordinary(c, look.text);
+    if (!root || root->alias || !managed_object(c, root->object.type))
+        return 0;
+    while (look.text[0]) {
+        if (!nested) {
+            if (!abi::strcmp(look.text, "="))
+                return 1;
+            if (!abi::strcmp(look.text, ";") || !abi::strcmp(look.text, ",") ||
+                !abi::strcmp(look.text, "?") || !abi::strcmp(look.text, "}"))
+                return 0;
+        }
+        if (!abi::strcmp(look.text, "(") || !abi::strcmp(look.text, "["))
+            ++nested;
+        else if (!abi::strcmp(look.text, ")") || !abi::strcmp(look.text, "]")) {
+            if (!nested)
+                return 0;
+            --nested;
+        }
+        abi::next(&look);
+    }
+    return 0;
+}
+
+/* The probe discovers the type without retaining any evaluation of the target expression. */
+static Expr probe_assignment_target(Frontend *c)
+{
+    types::Function *f = c->fn;
+    unsigned operations = f->operations, definitions = f->definitions, blocks = f->blocks;
+    types::OperandPool operand_mark = f->operand_pool;
+    unsigned references = c->unit->usage.reference_count, globals = c->module->global_count;
+    int active = c->block;
+    types::Block block = f->block[active];
+    types::Coverage *coverage = c->coverage;
+    Expr target;
+    c->coverage = nullptr;
+    enter_expression(c);
+    target = conditional(c);
+    --c->expression_depth;
+    c->coverage = coverage;
+    c->unit->usage.reference_count = references;
+    discard_temporary_globals(c, globals);
+    abi::ir_rewind_operands(&f->operand_pool, operand_mark);
+    f->operations = operations;
+    f->definitions = definitions;
+    f->blocks = blocks;
+    f->block[active] = block;
+    c->block = active;
+    return target;
+}
+
+static int managed_assignment(Frontend *c)
+{
+    types::Parser *p = c->p;
+    if (!managed_assignment_ahead(c))
+        return 0;
+    types::Parser start = *p;
+    Expr target = probe_assignment_target(c);
+    if (!managed_object(c, target.type)) {
+        *p = start;
+        return 0;
+    }
+    source::Location loc = p->loc;
+    if (kind(c, target.type) == C_SPAN)
+        abi::fail(loc, "span binding cannot be reassigned", nullptr);
+    if ((target.lvalue != LVALUE && target.lvalue != HEAP_ELEMENT) || !modifiable(c, target.type))
+        abi::fail(loc, "assignment requires a modifiable lvalue", nullptr);
+    abi::expect(p, "=");
+    enter_expression(c);
+    Expr source = assignment(c);
+    --c->expression_depth;
+    abi::expect(p, ";");
+    types::Parser end = *p;
+    types::Value acquired = {0};
+    if (heap_kind(kind(c, target.type)))
+        acquired = heap_acquire(c, source, target.type, loc);
+    *p = start;
+    enter_expression(c);
+    target = conditional(c);
+    --c->expression_depth;
+    *p = end;
+    check_heap_borrow(c, target, loc);
+    managed_fields(c, target, 1, loc);
+    if (managed_record(c, target.type))
+        receive_record(c, target, source, loc);
+    else
+        store(c, target, acquired, loc);
+    return 1;
+}
+
+static void statement_body(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    if (test_syntax(c) && is(c, "assert")) {
+        test_assertion(c);
+    } else if (is(c, "{")) {
+        compound(c, c->local_count);
+    } else if (abi::take(p, "goto")) {
+        char id[types::NAME_SIZE];
+        Label *dest;
+        abi::module_identifier(p, id);
+        abi::expect(p, ";");
+        dest = label(c, loc, id);
+        heap_goto(c, dest, loc);
+    } else if (label_ahead(p) && !is(c, "case") && !is(c, "default")) {
+        char id[types::NAME_SIZE];
+        Label *dest;
+        abi::module_identifier(p, id);
+        abi::expect(p, ":");
+        dest = label(c, loc, id);
+        if (dest->defined)
+            abi::fail(loc, "duplicate C label", id);
+        dest->defined = 1;
+        dest->heap_scope = c->control.heap_scope;
+        if (c->block >= 0)
+            c->jump(dest->block, loc);
+        c->enter_block(dest->block);
+        statement(c);
+    } else if (abi::take(p, "return")) {
+        types::Value v = integer(loc, 0);
+        types::Operation *op;
+        CType type = c->function_result;
+        if (kind(c, type) != C_VOID) {
+            Expr result = expression(c);
+            if (heap_kind(kind(c, type)))
+                v = heap_return(c, result, type, loc);
+            else if (managed_record(c, type))
+                v = managed_record_return(c, result, type, loc);
+            else
+                v = call_argument(c, result, type, loc);
+        }
+        abi::expect(p, ";");
+        if (c->block < 0)
+            return;
+        if (c->fn->no_return)
+            abi::fail(loc, "noreturn function cannot return", c->fn->name);
+        if (c->control.heap_scope)
+            heap_cleanup(c, 0, loc);
+        op = c->append(loc, types::RET);
+        c->mark_source(types::SOURCE_EXPLICIT);
+        op->args[0] = v;
+        c->end_block();
+    } else if (abi::take(p, "switch")) {
+        switch_statement(c, loc);
+    } else if (is(c, "case") || is(c, "default")) {
+        switch_label(c, loc);
+    } else if (abi::take(p, "if")) {
+        Expr test;
+        unsigned yes, no, join, condition;
+        int live;
+        abi::expect(p, "(");
+        source::Location condition_start = p->loc;
+        test = expression(c);
+        source::Location condition_end = p->previous_end;
+        abi::expect(p, ")");
+        yes = c->new_block(loc);
+        no = c->new_block(loc);
+        c->branch(test, yes, no, loc, types::SOURCE_IF, condition_start, condition_end);
+        condition = c->fn->operations;
+        c->enter_block(yes);
+        statement(c);
+        if (abi::take(p, "else")) {
+            live = c->block >= 0;
+            join = live ? c->new_block(loc) : 0;
+            if (live)
+                c->jump(join, loc);
+            c->enter_block(no);
+            statement(c);
+            if (live) {
+                if (c->block >= 0)
+                    c->jump(join, loc);
+                c->enter_block(join);
+            }
+        } else {
+            const types::Block *arm = &c->fn->block[yes];
+            if (c->block >= 0) {
+                c->jump(no, loc);
+            } else if (c->trace.function && arm->end > arm->first) {
+                PendingSource *last = c->source_at(arm->end - 1);
+                if (last->kind == types::SOURCE_BREAK || last->kind == types::SOURCE_CONTINUE) {
+                    last->fallthrough = no + 1;
+                    if (arm->end == arm->first + 1)
+                        last->condition = condition;
+                }
+            }
+            c->enter_block(no);
+        }
+    } else if (abi::take(p, "for")) {
+        for_statement(c, loc);
+    } else if (abi::take(p, "foreach")) {
+        foreach_statement(c, loc);
+    } else if (abi::take(p, "while")) {
+        Expr test;
+        Loop loop = {c->new_block(loc), -1, 0, 0};
+        unsigned body = c->new_block(loc);
+        c->jump(loop.repeat, loc);
+        c->enter_block(loop.repeat);
+        abi::expect(p, "(");
+        source::Location condition_start = p->loc;
+        test = expression(c);
+        source::Location condition_end = p->previous_end;
+        abi::expect(p, ")");
+        conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
+        c->enter_block(body);
+        loop_body(c, &loop, loc);
+        finish_loop(c, &loop);
+    } else if (abi::take(p, "do")) {
+        Loop loop = {c->new_block(loc), -1, 0, 0};
+        unsigned body = c->new_block(loc);
+        Expr test;
+        c->jump(body, loc);
+        c->enter_block(body);
+        loop_body(c, &loop, loc);
+        c->enter_block(loop.repeat);
+        abi::expect(p, "while");
+        abi::expect(p, "(");
+        source::Location condition_start = p->loc;
+        test = expression(c);
+        source::Location condition_end = p->previous_end;
+        abi::expect(p, ")");
+        abi::expect(p, ";");
+        conditional_loop(c, test, body, &loop, loc, condition_start, condition_end);
+        finish_loop(c, &loop);
+    } else if (abi::take(p, "break")) {
+        abi::expect(p, ";");
+        if (!c->control.break_target)
+            abi::fail(loc, "break outside a loop or switch", nullptr);
+        if (*c->control.break_target < 0)
+            *c->control.break_target = (int)c->new_block(loc);
+        if (c->control.heap_scope)
+            heap_cleanup(c, c->control.break_scope, loc);
+        c->jump((unsigned)*c->control.break_target, loc);
+        if (c->trace.function && c->control.loop && c->control.break_target == &c->control.loop->done) {
+            PendingSource *origin = c->source_at(c->fn->operations - 1);
+            origin->kind = types::SOURCE_BREAK;
+            origin->target = c->control.loop->repeat + 1;
+        }
+    } else if (abi::take(p, "continue")) {
+        abi::expect(p, ";");
+        if (!c->control.loop)
+            abi::fail(loc, "continue outside a loop", nullptr);
+        if (c->control.heap_scope)
+            heap_cleanup(c, c->control.loop->scope, loc);
+        c->jump(c->control.loop->repeat, loc);
+        if (c->trace.function) {
+            PendingSource *origin = c->source_at(c->fn->operations - 1);
+            origin->kind = types::SOURCE_CONTINUE;
+            if (c->control.break_target == &c->control.loop->done) {
+                origin->next_continue = c->control.loop->continue_site;
+                c->control.loop->continue_site = c->fn->operations;
+            } else {
+                /* A break here would leave the innermost switch. */
+                origin->target = (unsigned)*c->control.break_target + 1;
+            }
+        }
+    } else if (!abi::take(p, ";")) {
+        if (!managed_assignment(c)) {
+            Expr value = expression(c);
+            discard(c, value, loc);
+            abi::expect(p, ";");
+        }
+    }
+}
+
+static void statement(Frontend *c)
+{
+    types::Parser *p = c->p;
+    unsigned region = 0;
+    enter_nesting(&c->statement_depth, "statement nesting limit reached", p->loc);
+    if (c->coverage && !is(c, "{") && !is(c, ";") && !is(c, "case") && !is(c, "default") && !label_ahead(p))
+        region = c->coverage_region(p->loc, types::COVERAGE_LINE);
+    unsigned parent = c->trace.parent;
+    if (parent && !is(c, "{") && !is(c, ";")) {
+        const char *kind = "statement";
+        if (is(c, "if") || is(c, "for") || is(c, "foreach") || is(c, "while") || is(c, "do") ||
+            is(c, "switch") || is(c, "case") || is(c, "default") || is(c, "return") || is(c, "goto") ||
+            is(c, "break") || is(c, "continue"))
+            kind = p->text;
+        parent = begin_source_construct(c, kind, p->loc);
+    }
+    statement_body(c);
+    c->trace.parent = parent;
+    c->coverage_end(region, p->previous_end);
+    --c->statement_depth;
+}

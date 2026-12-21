@@ -1,0 +1,900 @@
+module ccx.c;
+
+static void definition(Frontend *c, unsigned id, const Declarator *decl, unsigned origin, source::Location loc)
+{
+    unsigned i, scope = c->local_count, previous_origin = c->reference_origin;
+    types::Function *f = c->module->functions[id];
+    if (!f->declared || c->functions[id].cached_definition)
+        abi::fail(loc, "duplicate C function definition", f->name);
+    c->reference_origin = origin;
+    c->fn = f;
+    c->trace.cold_function = f;
+    c->trace.has_cold_trap = 0;
+    c->function_result = c->functions[id].prototype.result;
+    c->label_count = 0;
+    f->declared = 0;
+    if (c->owners)
+        c->owners->functions[id] = c->unit_index;
+    f->loc = loc;
+    if (c->module->track_source_origins) {
+        types::MetaPool *pool = abi::ir_meta_module_pool(c->module);
+        c->trace.function = f;
+        c->trace.parent = abi::ir_meta_source_construct(pool, "function", 0, loc);
+    }
+    c->enter_block(c->new_block(loc));
+    for (i = 0; i < decl->type.argc; ++i) {
+        CType t = decl->params[i].type;
+        types::Value incoming = named_value(loc, f->def[i].name);
+        Expr dest;
+        if (!decl->params[i].name[0])
+            abi::fail(loc, "parameter name required in definition", f->name);
+        if (f->def[i].byval.size) {
+            dest = (Expr){t, incoming, 1, 0, 0, 0};
+        } else {
+            dest = object(c, t, loc);
+            /* The spill of each parameter is a mutation site at the parameter. A method receiver
+               is not a value that the caller chooses. */
+            store(c, dest, incoming, decl->params[i].loc.path ? decl->params[i].loc : loc);
+            if (i || abi::strcmp(decl->params[i].name, "self"))
+                c->mark_source(types::SOURCE_PARAMETER);
+        }
+        local(c, decl->params[i].name, dest, 0, scope, loc);
+    }
+    unsigned region = c->coverage_region(loc, types::COVERAGE_FUNCTION);
+    compound(c, scope);
+    c->coverage_end(region, c->p->previous_end);
+    for (i = 0; i < c->label_count; ++i)
+        if (!c->labels[i].defined)
+            abi::fail(c->labels[i].loc, "undefined C label", c->labels[i].name);
+    int tail = c->block;
+    unsigned ending = f->operations;
+    if (tail >= 0) {
+        c->append(loc, types::UNREACHABLE);
+        c->end_block();
+    }
+    finish_heap_gotos(c);
+    if (tail >= 0 && abi::ir_block_reachable(f, (unsigned)tail)) {
+        types::Operation *op = &f->op[ending];
+        if (f->no_return)
+            abi::fail(loc, "control reaches end of noreturn function", f->name);
+        if (f->result != types::VOID && abi::strcmp(f->name, "main"))
+            abi::fail(loc, "control reaches end of non-void function", f->name);
+        op->kind = types::RET;
+        op->args[0] = integer(loc, 0);
+    }
+    if (c->trace.function)
+        bind_source_origins(c, f);
+    /* Only bind hints to surviving terminators. An operation appended after
+       a speculative parse rewinds clears the mark at that position. */
+    if (c->trace.has_cold_trap)
+        for (unsigned b = 0; b < f->blocks; ++b) {
+            types::Block *block = &f->block[b];
+            unsigned term = block->end - 1;
+            if (block->end > block->first && f->op[term].kind == types::UNREACHABLE &&
+                (c->trace.cold_traps[term / 64] & (1ULL << (term % 64))))
+                abi::ir_meta_mark_cold_block(c->module, block);
+        }
+    c->trace.cold_function = nullptr;
+    c->trace.has_cold_trap = 0;
+    c->reference_origin = previous_origin;
+}
+
+static types::int64_t pointer_constant_offset(Frontend *c, Expr index, CType element, source::Location loc)
+{
+    types::uint64_t value = constant_bits(c, index);
+    unsigned alignment;
+    if (!integer_type(c, index.type) || (unsigned_type(c, index.type) && value > 9223372036854775807UL))
+        abi::fail(loc, "static pointer offset requires an integer in range", nullptr);
+    return constant_signed_op(c, '*', signed_bits(value), layout(c, element, &alignment, loc), 1, loc);
+}
+
+static int static_address(Frontend *c, CType type, const types::Global *object,
+                          unsigned char *bytes, source::Location loc)
+{
+    types::Parser *p = c->p;
+    const char *symbol;
+    CType from;
+    types::int64_t addend = 0;
+    int addressed;
+
+    if (abi::boolean_keyword(p->text) != types::BOOL_KEYWORD_NONE || abi::nullptr_keyword(p->text) ||
+        abi::alignof_keyword(p->text) || abi::offsetof_keyword(p->text) || abi::unreachable_keyword(p->text))
+        return 0;
+    addressed = abi::take(p, "&");
+    if (!addressed && is(c, "\"")) {
+        unsigned id = string_object(c);
+        symbol = c->module->globals[id].name;
+        from = pointer(c, array_element(c, c->global_types[id]));
+    } else if (identifier(p->text)) {
+        types::Parser look = *p;
+        char id[types::NAME_SIZE], qualified[types::NAME_SIZE];
+        const types::SourceModule *imported = read_name(c, &look, id);
+        const types::SourceModule *unit = imported ? imported : c->unit;
+        const Local *entry = file_name(c, imported, id);
+        int global, function;
+        object_symbol(c, qualified, unit, id, loc);
+        global = entry ? entry->global_index : find_global(c, qualified);
+        function_symbol(c, qualified, unit, id, loc);
+        function = entry ? -1 : find_function(c, qualified);
+        if (global >= 0 && !accessible_symbol(c, imported, id, c->global_exports[global] != nullptr))
+            global = -1;
+        if (function >= 0 && !accessible_symbol(c, imported, id, c->functions[function].exporter != nullptr))
+            function = -1;
+        if (global >= 0 && (addressed || kind(c, c->global_types[global]) == C_ARRAY)) {
+            CType source = c->global_types[global];
+            symbol = c->module->globals[global].name;
+            from = pointer(c, addressed ? source : array_element(c, source));
+        } else if (function >= 0) {
+            symbol = c->module->functions[function]->name;
+            from = pointer(c, function_type(c, &c->functions[function].prototype));
+        } else if (addressed) {
+            abi::fail(loc, "static pointer initializer requires a symbol with static storage", p->text);
+        } else {
+            return 0;
+        }
+        *p = look;
+    } else if (addressed) {
+        abi::fail(loc, "expected a symbol in static pointer initializer", nullptr);
+    } else {
+        return 0;
+    }
+    if (addressed && kind(c, pointed(c, from, loc)) == C_ARRAY && abi::take(p, "[")) {
+        CType element = array_element(c, pointed(c, from, loc));
+        from = pointer(c, element);
+        addend = pointer_constant_offset(c, constant_expression(c), element, loc);
+        abi::expect(p, "]");
+    }
+    /* Each additive operand binds tighter than + and -, so the offsets apply from left to right. */
+    while (is(c, "+") || is(c, "-")) {
+        char op = p->text[0];
+        CType element = pointed(c, from, loc);
+        types::int64_t offset;
+        abi::next(p);
+        if (kind(c, element) == C_FUNCTION || kind(c, element) == C_VOID)
+            abi::fail(loc, "static pointer offset requires a complete object type", symbol);
+        offset = pointer_constant_offset(c, constant_binary(c, PREC_MULTIPLICATIVE), element, loc);
+        addend = constant_signed_op(c, op, addend, offset, 1, loc);
+    }
+    if (!pointer_assignable(c, type, from, loc))
+        abi::fail(loc, "incompatible static pointer initializer", symbol);
+    usage_reference(c, symbol);
+    abi::ir_data_relocation(c->module, loc, object->name, (unsigned)(bytes - object->initial), symbol, addend);
+    return 1;
+}
+
+static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc);
+
+static void global_value(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
+{
+    types::Parser *p = c->p;
+    int braced;
+    if (kind(c, type) == C_ARRAY) {
+        unsigned size;
+        unsigned char *data = array_string(c, p, array_element(c, type), c->types[type].extent, &size);
+        if (data) {
+            unsigned bound = c->types[type].extent;
+            abi::memcpy(bytes, data, size <= bound ? size : bound);
+            abi::host_resize(data, 0);
+            return;
+        }
+    }
+    braced = abi::take(p, "{");
+    /* Static storage starts out zero. */
+    if (braced && empty_braces(c, 0))
+        return;
+    if (kind(c, type) == C_ARRAY) {
+        CType elem = array_element(c, type);
+        unsigned alignment, step = layout(c, elem, &alignment, loc);
+        unsigned i = 0, count = c->types[type].extent;
+        if (!braced)
+            abi::fail(loc, "global array initializer requires braces", nullptr);
+        if (zero_list(p))
+            return;
+        for (;;) {
+            if (i == count)
+                abi::fail(p->loc, "too many array initializers", nullptr);
+            global_init(c, elem, object, bytes + i++ * step, p->loc);
+            if (!abi::take(p, ",") || is(c, "}"))
+                break;
+        }
+        abi::expect(p, "}");
+    } else if (kind(c, type) == C_RECORD) {
+        Record *r = c->records.items[c->types[type].ref];
+        unsigned i;
+        if (!braced)
+            abi::fail(loc, "global structure initializer requires braces", r->name);
+        if (zero_list(p))
+            return;
+        for (i = 0; i < r->count; ++i) {
+            const Member *m = &r->members[i];
+            if (m->method >= 0)
+                continue;
+            global_init(c, m->type, object, bytes + m->offset, p->loc);
+            if (!abi::take(p, ",") || r->is_union)
+                break;
+            if (is(c, "}"))
+                break;
+        }
+        abi::expect(p, "}");
+    } else {
+        if (kind(c, type) != C_POINTER || !static_address(c, type, object, bytes, loc)) {
+            unsigned align, size = layout(c, type, &align, loc);
+            CKind dest = kind(c, type);
+            Expr initializer = evaluate_constant(c, 1);
+            types::uint64_t value = constant_bits(c, initializer);
+            if (dest == C_POINTER) {
+                if (!null_constant(c, initializer) &&
+                    (kind(c, initializer.type) != C_POINTER || !pointer_assignable(c, type, initializer.type, loc)))
+                    abi::fail(loc, "static pointer initializer requires a null constant or symbol address", nullptr);
+            } else if (dest == C_BOOL) {
+                reject_nullptr_truth(c, initializer.type, loc);
+            } else if (!integer_type(c, initializer.type)) {
+                abi::fail(loc, "static integer initializer requires an integer", nullptr);
+            }
+            abi::put_le(bytes, dest == C_BOOL ? value != 0 : value, size);
+        }
+        if (braced) {
+            abi::take(p, ",");
+            abi::expect(p, "}");
+        }
+    }
+}
+
+static void global_init(Frontend *c, CType type, types::Global *object, unsigned char *bytes, source::Location loc)
+{
+    enter_expression(c);
+    global_value(c, type, object, bytes, loc);
+    --c->expression_depth;
+}
+
+static int readonly_object(Frontend *c, CType t)
+{
+    while (kind(c, t) == C_ARRAY)
+        t = array_element(c, t);
+    return (c->types[t].qualified & QUAL_CONST) != 0;
+}
+
+static void global_declaration(Frontend *c, const char *id, const char *local_name, CType type, int external, int internal,
+                               unsigned first_reference, source::Location loc)
+{
+    if (managed_object(c, type))
+        abi::fail(loc, "managed object must be an automatic local", id);
+    types::Module *m = c->module;
+    unsigned alignment, size;
+    CType declared_type = type;
+    int index = find_global(c, id);
+    int initialized = abi::take(c->p, "=");
+    unsigned origin = c->reference_origin;
+    types::Global *g;
+    if (initialized || !external)
+        c->reference_origin = usage_definition(c, id, 0, first_reference, loc);
+    if (local_name && c->reference_origin)
+        abi::strcpy(c->unit->usage.definitions[c->reference_origin - 1].local_name, local_name);
+    if (initialized)
+        type = complete_array(c, type, loc);
+    size = layout(c, type, &alignment, loc);
+    if (!abi::strcmp(id, "_start"))
+        abi::fail(loc, "symbol reserved by executable startup", id);
+    if (find_function(c, id) >= 0)
+        abi::fail(loc, "symbol is both a function and a global object", id);
+    if (index < 0) {
+        if (m->global_count == types::MAX_GLOBALS)
+            abi::fail(loc, "too many global objects", nullptr);
+        index = (int)m->global_count++;
+        g = &m->globals[index];
+        abi::strcpy(g->name, id);
+        g->loc = loc;
+        g->size = size;
+        g->alignment = alignment;
+        g->declared = 1;
+        g->internal = internal;
+        g->storage = readonly_object(c, type) ? types::RODATA : types::BSS;
+        c->global_types[index] = declared_type;
+    } else {
+        g = &m->globals[index];
+        if (c->global_types[index] != type)
+            abi::fail(loc, "incompatible C global declaration", id);
+        if ((!external || internal) && internal != g->internal)
+            abi::fail(loc, "conflicting global object linkage", id);
+    }
+    if (initialized) {
+        if (g->initial || c->cached_global[index])
+            abi::fail(loc, "duplicate C global initializer", id);
+        if (size > types::MAX_INITIALIZED_DATA)
+            abi::fail(loc, "global initializer exceeds size limit", id);
+        g->initial = abi::host_resize(nullptr, size);
+        abi::memset(g->initial, 0, size);
+        global_init(c, type, g, g->initial, loc);
+        if (g->storage != types::RODATA)
+            g->storage = types::DATA;
+    }
+    if (initialized || !external) {
+        if (c->owners && (initialized || g->declared))
+            c->owners->globals[index] = c->unit_index;
+        g->declared = 0;
+    }
+    c->global_types[index] = type;
+    c->reference_origin = origin;
+}
+
+static void file_object(Frontend *c, const char *id, CType type, int external, int internal,
+                        int c_abi, unsigned first_reference, source::Location loc)
+{
+    char symbol[types::NAME_SIZE];
+    int previous;
+    check_test_declaration(c, id, loc);
+    if (c_abi)
+        add_foreign_name(c, id, loc);
+    else if (foreign_name(c, c->unit, id))
+        abi::fail(loc, "C ABI declaration must spell extern \"C\"", id);
+    object_symbol(c, symbol, c->unit, id, loc);
+    previous = find_global(c, symbol);
+    if (c->exporting && previous >= 0)
+        c->module->globals[previous].internal = 0;
+    if (!c_abi)
+        internal = !c->exporting && (previous < 0 || !c->global_exports[previous]);
+    if (!external || is(c, "="))
+        c->unit->defines_symbols = 1;
+    global_declaration(c, symbol, nullptr, type, external, internal, first_reference, loc);
+    if (c->exporting && !c_abi)
+        c->global_exports[find_global(c, symbol)] = c->unit;
+}
+
+typedef struct {
+    types::Parser body;
+    Declarator decl;
+    unsigned id, origin;
+} ImplMethod;
+
+typedef struct {
+    types::Parser signature, parameters;
+    const char *name, *name_end, *qualifiers;
+} MethodSource;
+
+static void host_impl_signature(Frontend *c, const ImplMethod *method, const MethodSource *source,
+                                const char *tag)
+{
+    const types::Function *f = c->module->functions[method->id];
+    const char *body = method->body.token_start;
+    types::Parser scan = source->signature, parameters = source->parameters;
+    types::HostEdit *edit;
+    int readonly = source->qualifiers != body;
+    while (scan.token_start < body) {
+        if (!abi::strcmp(scan.text, "{")) {
+            host_view_error(c, scan.loc, "host C method signatures require types defined outside the signature");
+            return;
+        }
+        if (scan.token_start == source->name) {
+            abi::next(&scan);
+            if (scan.token_start != parameters.token_start) {
+                host_view_error(c, scan.loc, "host C method signature requires a C function declarator");
+                return;
+            }
+        } else {
+            abi::next(&scan);
+        }
+    }
+    if (f->internal) {
+        edit = host_edit(c, source->signature.token_start, source->signature.token_start);
+        abi::strcpy(edit->text, "static ");
+        /* A later export of the structure layout can still publish the method. */
+        c->functions[method->id].host_static_edit = c->unit->host_edit_count;
+    }
+    edit = host_edit(c, source->name, source->name_end);
+    host_method_name(edit->text, f->name);
+    if (method->decl.type.argc == 1) {
+        abi::next(&parameters);
+        abi::take(&parameters, "void");
+    }
+    edit = host_edit(c, source->parameters.token_start + 1,
+                     method->decl.type.argc == 1 ? parameters.token_start : source->parameters.token_start + 1);
+    abi::strcpy(edit->text, readonly ? "const struct " : "struct ");
+    abi::strcat(edit->text, tag);
+    abi::strcat(edit->text, method->decl.type.argc == 1 ? " *self" : " *self, ");
+    if (readonly)
+        host_edit(c, source->qualifiers, source->qualifiers + sizeof "const" - 1);
+}
+
+static int impl_header(Frontend *c)
+{
+    types::Parser look;
+    if (!is(c, "impl"))
+        return 0;
+    look = *c->p;
+    abi::next(&look);
+    if (!identifier(look.text))
+        return 0;
+    abi::next(&look);
+    if (abi::take(&look, "::")) {
+        if (!identifier(look.text))
+            return 0;
+        abi::next(&look);
+    }
+    return !abi::strcmp(look.text, "{");
+}
+
+static void skip_method_body(Frontend *c, const char *name)
+{
+    types::Parser *p = c->p;
+    unsigned depth = 1;
+    source::Location loc = p->loc;
+    abi::expect(p, "{");
+    while (depth) {
+        if (!p->text[0])
+            abi::fail(loc, "unterminated method body", name);
+        if (is(c, "{"))
+            ++depth;
+        else if (is(c, "}"))
+            --depth;
+        abi::next(p);
+    }
+}
+
+static void impl_block(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    const char *start = p->token_start, *header_end;
+    char id_text[types::NAME_SIZE], tag[types::NAME_SIZE], local_tag[types::NAME_SIZE];
+    int index;
+    Record *r;
+    ImplMethod *methods = nullptr;
+    unsigned count = 0, i;
+    abi::expect(p, "impl");
+    abi::module_identifier(p, local_tag);
+    if (is(c, "::"))
+        abi::fail(loc, "impl requires a structure owned by this module", local_tag);
+    scoped_symbol(tag, c->unit, local_tag, loc);
+    index = tag_id(c, tag);
+    if (index < 0 || !c->records.items[index]->complete || c->records.items[index]->is_union)
+        abi::fail(loc, "impl requires a defined structure tag", local_tag);
+    if (c->test.source && (unsigned)index < c->test.records)
+        abi::fail(loc, "test file cannot add methods to a production structure", local_tag);
+    r = c->records.items[index];
+    header_end = p->token_start + 1;
+    abi::expect(p, "{");
+    /* Register all signatures before lowering any method body. */
+    while (!is(c, "}")) {
+        Member *m;
+        ImplMethod *method;
+        MethodSource source;
+        CType base, type;
+        unsigned first_reference = usage_mark(c);
+        loc = p->loc;
+        if (!p->text[0])
+            abi::fail(loc, "unterminated impl block", tag);
+        if (c->host_c)
+            source.signature = *p;
+        base = base_type(c, 0);
+        type = named_declarator(c, base, id_text, 1, c->host_c ? &source.name : nullptr);
+        if (c->host_c) {
+            source.name_end = source.name + abi::strlen(id_text);
+            source.parameters = *p;
+        }
+        if (!methods)
+            methods = abi::host_resize(nullptr, (C_MEMBERS - r->count) * sizeof *methods);
+        m = r->add_member(id_text, type, loc);
+        method = &methods[count++];
+        parameter_list(c, &method->decl, type);
+        source.qualifiers = p->token_start;
+        method_receiver(c, &method->decl, (unsigned)index, 1, loc);
+        declare_method(c, r, m, &method->decl, loc);
+        method->id = (unsigned)m->method;
+        method->origin = usage_definition(c, c->module->functions[method->id]->name,
+                                          types::DEF_FUNCTION, first_reference, loc);
+        method->body = *p;
+        if (c->host_c) {
+            types::HostEdit *prototype = host_edit(c, start, start);
+            prototype->signature = source.signature.token_start;
+            prototype->body = p->token_start;
+            host_impl_signature(c, method, &source, local_tag);
+        }
+        skip_method_body(c, id_text);
+    }
+    if (c->host_c) {
+        c->unit->host_method_edits = 1;
+        host_edit(c, start, header_end);
+        host_edit(c, p->token_start, p->token_start + 1);
+    }
+    abi::next(p);
+    for (i = 0; i < count; ++i) {
+        ImplMethod *method = &methods[i];
+        c->p = &method->body;
+        definition(c, method->id, &method->decl, method->origin, c->module->functions[method->id]->loc);
+    }
+    c->p = p;
+    if (count)
+        c->unit->defines_symbols = 1;
+    abi::host_resize(methods, 0);
+}
+
+static unsigned mutation_group(const char *group, source::Location loc)
+{
+    if (!abi::strcmp(group, "arithmetic")) return types::MUT_ARITHMETIC;
+    if (!abi::strcmp(group, "comparison")) return types::MUT_COMPARISON;
+    if (!abi::strcmp(group, "bitwise")) return types::MUT_BITWISE;
+    if (!abi::strcmp(group, "branch")) return types::MUT_BRANCH;
+    if (!abi::strcmp(group, "return")) return types::MUT_RETURN;
+    if (!abi::strcmp(group, "shift")) return types::MUT_SHIFT;
+    if (!abi::strcmp(group, "remainder")) return types::MUT_REMAINDER;
+    if (!abi::strcmp(group, "unary")) return types::MUT_UNARY;
+    if (!abi::strcmp(group, "constant")) return types::MUT_CONSTANT;
+    if (!abi::strcmp(group, "delete")) return types::MUT_DELETE;
+    if (!abi::strcmp(group, "pointer")) return types::MUT_POINTER;
+    if (!abi::strcmp(group, "function")) return types::MUT_FUNCTION;
+    if (!abi::strcmp(group, "condition")) return types::MUT_CONDITION;
+    if (!abi::strcmp(group, "case")) return types::MUT_CASE;
+    if (!abi::strcmp(group, "call")) return types::MUT_CALL;
+    if (!abi::strcmp(group, "call_result")) return types::MUT_CALL_RESULT;
+    if (!abi::strcmp(group, "assignment")) return types::MUT_ASSIGNMENT;
+    if (!abi::strcmp(group, "parameter")) return types::MUT_PARAMETER;
+    if (!abi::strcmp(group, "constant_one")) return types::MUT_CONSTANT_ONE;
+    if (!abi::strcmp(group, "direction")) return types::MUT_DIRECTION;
+    if (!abi::strcmp(group, "arithmetic_extra")) return types::MUT_ARITHMETIC_EXTRA;
+    if (!abi::strcmp(group, "bitwise_extra")) return types::MUT_BITWISE_EXTRA;
+    if (!abi::strcmp(group, "negate")) return types::MUT_NEGATE;
+    if (!abi::strcmp(group, "boundary")) return types::MUT_BOUNDARY;
+    if (!abi::strcmp(group, "logical")) return types::MUT_LOGICAL;
+    if (!abi::strcmp(group, "loop_jump")) return types::MUT_LOOP_JUMP;
+    if (!abi::strcmp(group, "string")) return types::MUT_STRING;
+    abi::fail(loc, "unknown mutation operator group", group);
+}
+
+static void test_mutation(Frontend *c)
+{
+    types::Parser *p = c->p;
+    types::MutationSelection selection = {0};
+    types::TestSuite *suite = c->tests;
+    char id[types::NAME_SIZE];
+    selection.loc = p->loc;
+    abi::expect(p, "#");
+    abi::expect(p, "mutate");
+    abi::expect(p, "[");
+    if (abi::take(p, "module")) {
+        abi::module_identifier(p, id);
+        selection.owner = visible_import(c, id);
+        if (!selection.owner || selection.owner->kind != types::MODULE_SOURCE)
+            abi::fail(selection.loc, "mutation target must be an imported source module", id);
+    } else {
+        const types::SourceModule *owner = read_name(c, p, id);
+        const types::SourceModule *unit = owner ? owner : c->unit;
+        selection.owner = foreign_name(c, unit, id) ? nullptr : unit;
+        function_symbol(c, selection.symbol, unit, id, selection.loc);
+        if (owner) {
+            int function = find_function(c, selection.symbol);
+            if (function < 0 || !accessible_symbol(c, owner, id, c->functions[function].exporter == owner))
+                abi::fail(selection.loc, "mutation target must be an exported function", id);
+        }
+    }
+    while (abi::take(p, ",")) {
+        abi::module_identifier(p, id);
+        selection.groups |= mutation_group(id, selection.loc);
+    }
+    if (p->loc.line != selection.loc.line)
+        abi::fail(selection.loc, "#mutate must occupy its own line", nullptr);
+    abi::expect(p, "]");
+    if (p->loc.line == selection.loc.line)
+        abi::fail(selection.loc, "#mutate must occupy its own line", nullptr);
+    if (!selection.groups)
+        selection.groups = types::MUT_ARITHMETIC | types::MUT_COMPARISON | types::MUT_BITWISE;
+    /* Both test modes keep the scopes, so plain runs check them the same way as --mutate. */
+    selection.test = suite->count;
+    suite->selections = abi::host_resize(suite->selections,
+                        (suite->selection_count + 1) * sizeof *suite->selections);
+    suite->selections[suite->selection_count++] = selection;
+}
+
+static void test_definition(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    char test_name[types::NAME_SIZE], suffix[types::NAME_SIZE], full[2 * types::NAME_SIZE + 3];
+    types::TestSuite *suite = c->tests;
+    Declarator decl;
+    types::TestCase *test;
+    unsigned i, id, first_reference = usage_mark(c);
+    int expect_exit = 0, exit_status = 0;
+    char *expected_stderr = nullptr;
+    const char *start = p->token_start;
+    const char *line = start - (loc.column - 1);
+    for (; line != start; ++line)
+        if (*line != ' ' && *line != '\t')
+            abi::fail(loc, "#test must begin a line", nullptr);
+    abi::expect(p, "#");
+    if (p->loc.line != loc.line)
+        abi::fail(loc, "#test must occupy its own line", nullptr);
+    abi::expect(p, "test");
+    if (p->loc.line == loc.line && abi::take(p, "[")) {
+        /* #test[exit=N]: the test passes when its process exits with status N before returning. */
+        char option[types::NAME_SIZE];
+        source::Location at = p->loc;
+        types::int64_t status;
+        abi::module_identifier(p, option);
+        if (abi::strcmp(option, "exit"))
+            abi::fail(at, "unknown test option", option);
+        abi::expect(p, "=");
+        status = constant_expression(c).value.data.integer;
+        if (status < 0 || status > 255)
+            abi::fail(at, "test exit status must be from 0 to 255", nullptr);
+        expect_exit = 1;
+        exit_status = (int)status;
+        if (abi::take(p, ",")) {
+            unsigned size;
+            at = p->loc;
+            abi::module_identifier(p, option);
+            if (abi::strcmp(option, "stderr"))
+                abi::fail(at, "unknown test option", option);
+            abi::expect(p, "=");
+            if (abi::strcmp(p->text, "\""))
+                abi::fail(p->loc, "expected a stderr string literal", nullptr);
+            expected_stderr = (char *)string_bytes(p, &size);
+            if (size <= 1 || abi::strlen(expected_stderr) != size - 1)
+                abi::fail(at, "expected stderr must be nonempty and contain no NUL bytes", nullptr);
+        }
+        if (p->loc.line != loc.line)
+            abi::fail(loc, "#test must occupy its own line", nullptr);
+        abi::expect(p, "]");
+    }
+    if (p->loc.line == loc.line)
+        abi::fail(loc, "#test must occupy its own line", nullptr);
+    while (is(c, "#"))
+        test_mutation(c);
+    abi::expect(p, "void");
+    abi::module_identifier(p, test_name);
+    check_test_declaration(c, test_name, loc);
+    abi::expect(p, "(");
+    abi::expect(p, "void");
+    abi::expect(p, ")");
+    abi::strcpy(full, c->unit->name);
+    abi::strcat(full, "::");
+    abi::strcat(full, test_name);
+    for (i = 0; i < suite->count; ++i)
+        if (!abi::strcmp(full, suite->cases[i].name))
+            abi::fail(loc, "duplicate test name", full);
+    numbered(suffix, 't', suite->count + 1);
+    suite->cases = abi::host_resize(suite->cases, (suite->count + 1) * sizeof *suite->cases);
+    test = &suite->cases[suite->count++];
+    test->loc = loc;
+    abi::strcpy(test->name, full);
+    abi::strcpy(test->symbol, "__ccx_test_");
+    abi::strcat(test->symbol, suffix);
+    test->expect_exit = expect_exit;
+    test->exit_status = exit_status;
+    test->expected_stderr = expected_stderr;
+    abi::memset(&decl, 0, sizeof decl);
+    decl.type.result = scalar(c, C_VOID);
+    id = (unsigned)add_function(c, loc, test->symbol, &decl.type);
+    c->unit->defines_symbols = 1;
+    definition(c, id, &decl, usage_definition(c, test->symbol, types::DEF_FUNCTION, first_reference, loc), loc);
+}
+
+typedef enum {
+    FUNCTION_ATTRIBUTES_NONE, FUNCTION_ATTRIBUTES_EMPTY, FUNCTION_ATTRIBUTES_NORETURN
+} FunctionAttributes;
+
+/* Leave comments and line breaks between the discarded tokens in the host view. */
+static void attribute_token(Frontend *c, const char *token)
+{
+    types::Parser *p = c->p;
+    const char *start = p->token_start;
+    const char *end = start + p->token_size;
+    abi::expect(p, token);
+    if (c->host_c)
+        host_edit(c, start, end);
+}
+
+static FunctionAttributes function_attributes(Frontend *c)
+{
+    types::Parser look = *c->p;
+    FunctionAttributes attributes = FUNCTION_ATTRIBUTES_EMPTY;
+    if (!abi::take(&look, "#") || abi::strcmp(look.text, "attr"))
+        return FUNCTION_ATTRIBUTES_NONE;
+    attribute_token(c, "#");
+    attribute_token(c, "attr");
+    attribute_token(c, "[");
+    while (!is(c, "]")) {
+        if (!is(c, "noreturn"))
+            abi::fail(c->p->loc, "unknown function attribute", c->p->text);
+        if (attributes == FUNCTION_ATTRIBUTES_NORETURN)
+            abi::fail(c->p->loc, "duplicate function attribute", c->p->text);
+        attribute_token(c, "noreturn");
+        if (is(c, "("))
+            abi::fail(c->p->loc, "noreturn attribute takes no arguments", nullptr);
+        attributes = FUNCTION_ATTRIBUTES_NORETURN;
+        if (is(c, "]"))
+            break;
+        attribute_token(c, ",");
+    }
+    attribute_token(c, "]");
+    return attributes;
+}
+
+static void external(Frontend *c)
+{
+    Declarator decl;
+    char id_text[types::NAME_SIZE], symbol[types::NAME_SIZE];
+    source::Location loc = c->p->loc;
+    int id, declared = 0, internal = 0, alias = 0, method_record = -1, c_abi = 0;
+    CType base, type;
+    unsigned first_reference;
+    FunctionAttributes attributes = function_attributes(c);
+    const char *declaration_start;
+    c->exporting = abi::take(c->p, "export");
+    declaration_start = c->p->token_start;
+    if (attributes != FUNCTION_ATTRIBUTES_NONE &&
+        (!c->p->text[0] || is(c, "#") || is(c, "import") ||
+         abi::static_assert_keyword(c->p->text) || impl_header(c)))
+        abi::fail(loc, "#attr requires a function declaration", nullptr);
+    if (c->test.source && c->exporting)
+        abi::fail(loc, "test source cannot export declarations", nullptr);
+    if (impl_header(c)) {
+        if (c->exporting)
+            abi::fail(loc, "member method linkage follows its structure", nullptr);
+        impl_block(c);
+        return;
+    }
+    if (is(c, "#")) {
+        types::Parser look = *c->p;
+        abi::next(&look);
+        if (!abi::strcmp(look.text, "attr"))
+            abi::fail(c->p->loc, "#attr must precede export", nullptr);
+        if (!c->exporting) {
+            int test = !abi::strcmp(look.text, "test");
+            if (test || !abi::strcmp(look.text, "mutate")) {
+                if (c->tests && c->unit->test_path && !c->test.source)
+                    abi::fail(loc, "put #test in the registered test-source file", c->unit->test_path);
+                if (!test_syntax(c))
+                    abi::fail(loc, "test syntax requires a test root; use test-source or a separate test module",
+                              nullptr);
+                if (!test)
+                    abi::fail(loc, "#mutate must follow #test", nullptr);
+                test_definition(c);
+                return;
+            }
+        }
+        abi::fail(loc, "module directives belong before the declarations in the import list", nullptr);
+    }
+    if (abi::static_assert_keyword(c->p->text)) {
+        if (c->exporting)
+            abi::fail(loc, "static assertion cannot be exported", nullptr);
+        static_assertion(c);
+        return;
+    }
+    while (is(c, "static") || is(c, "extern") || is(c, "typedef")) {
+        if (abi::take(c->p, "static"))
+            internal++;
+        else if (abi::take(c->p, "extern")) {
+            declared++;
+            if (is(c, "\"")) {
+                if (c->p->token_size != 3 || c->p->token_start[1] != 'C')
+                    abi::fail(c->p->loc, "unsupported module linkage language", nullptr);
+                if (c->test.source)
+                    abi::fail(loc, "test source cannot declare extern \"C\" symbols", nullptr);
+                abi::next(c->p);
+                c_abi = 1;
+            }
+        } else if (abi::take(c->p, "typedef"))
+            alias++;
+    }
+    if (internal + declared + alias > 1 || (c->exporting && internal))
+        abi::fail(loc, "conflicting storage classes", nullptr);
+    base = base_type(c, 1);
+    if (kind(c, base) == C_SPAN)
+        abi::fail(loc, "span can only be a local or a parameter", nullptr);
+    if (heap_kind(kind(c, base)) && (alias || c_abi))
+        abi::fail(loc, "heap return requires an ordinary CCX function", nullptr);
+    if (c_abi && managed_record(c, base))
+        abi::fail(loc, "managed return is not part of the C ABI", nullptr);
+    if (alias) {
+        if (attributes != FUNCTION_ATTRIBUTES_NONE)
+            abi::fail(loc, "#attr requires a function declaration", nullptr);
+        typedef_names(c, base, 0, 1);
+        return;
+    }
+    if ((kind(c, base) == C_RECORD || kind(c, base) == C_ENUM) && abi::take(c->p, ";")) {
+        if (c->exporting && kind(c, base) == C_RECORD) {
+            Record *r = c->records.items[c->types[base].ref];
+            if (r->owner != c->unit || !r->name[0])
+                abi::fail(loc, "expected a named structure owned by the exporting module", r->name);
+            r->exported = 1;
+        }
+        if (attributes != FUNCTION_ATTRIBUTES_NONE)
+            abi::fail(loc, "#attr requires a function declaration", nullptr);
+        return;
+    }
+    first_reference = usage_mark(c);
+    type = declarator(c, base, id_text, 1);
+    if (abi::take(c->p, "::")) {
+        int index;
+        char tag[types::NAME_SIZE], member[types::NAME_SIZE];
+        Record *r;
+        Member *m;
+        scoped_symbol(tag, c->unit, id_text, loc);
+        index = tag_id(c, tag);
+        method_record = index;
+        if (internal || c->exporting || c_abi)
+            abi::fail(loc, "member method linkage follows its structure", id_text);
+        if (index < 0 || !c->records.items[index]->complete)
+            abi::fail(loc, "unknown method structure tag", id_text);
+        abi::module_identifier(c->p, member);
+        if (c->test.source && (unsigned)index < c->test.records) {
+            char qualified[2 * types::NAME_SIZE + 1];
+            abi::strcpy(qualified, id_text);
+            abi::strcat(qualified, "::");
+            abi::strcat(qualified, member);
+            abi::fail(loc, "test file cannot define a production method", qualified);
+        }
+        r = c->records.items[index];
+        m = r->find_member(member);
+        if (!m || m->method < 0)
+            abi::fail(loc, "method definition has no matching declaration", member);
+        abi::strcpy(symbol, c->module->functions[m->method]->name);
+    } else {
+        if (ordinary(c, id_text))
+            abi::fail(loc, "declaration conflicts with a typedef name", id_text);
+        if (!abi::strncmp(id_text, "__ccx_m_", 8))
+            abi::fail(loc, "reserved method symbol prefix", id_text);
+        if (!is(c, "(")) {
+            if (heap_kind(kind(c, type)))
+                abi::fail(loc, "heap owner must be an automatic local", nullptr);
+            if (attributes != FUNCTION_ATTRIBUTES_NONE)
+                abi::fail(loc, "#attr requires a function declaration", id_text);
+            file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
+            while (abi::take(c->p, ",")) {
+                first_reference = usage_mark(c);
+                type = declarator(c, base, id_text, 1);
+                if (ordinary(c, id_text))
+                    abi::fail(loc, "declaration conflicts with a typedef name", id_text);
+                file_object(c, id_text, type, declared, internal, c_abi, first_reference, loc);
+            }
+            abi::expect(c->p, ";");
+            return;
+        }
+        check_test_declaration(c, id_text, loc);
+        if (c_abi) {
+            if (!abi::strcmp(id_text, "main"))
+                abi::fail(loc, "module entry must be selected by the build manifest", id_text);
+            add_foreign_name(c, id_text, loc);
+        } else if (foreign_name(c, c->unit, id_text)) {
+            abi::fail(loc, "C ABI declaration must spell extern \"C\"", id_text);
+        }
+        function_symbol(c, symbol, c->unit, id_text, loc);
+        if (!c_abi && !c->exporting && abi::strcmp(symbol, "main"))
+            internal = 1;
+    }
+    if (find_global(c, symbol) >= 0)
+        abi::fail(loc, "symbol is both a function and a global object", symbol);
+    parameter_list(c, &decl, type);
+    if (c_abi)
+        for (unsigned arg = 0; arg < decl.type.argc; ++arg)
+            if (kind(c, decl.type.args[arg]) == C_SPAN)
+                abi::fail(loc, "span parameter is not part of the C ABI", nullptr);
+    if (method_record >= 0)
+        method_receiver(c, &decl, (unsigned)method_record, 0, loc);
+    id = find_function(c, symbol);
+    if (id >= 0) {
+        internal = c->exporting ? 0 : c->module->functions[id]->internal;
+    }
+    id = add_function(c, loc, symbol, &decl.type);
+    c->module->functions[id]->internal = internal;
+    if (c->exporting && !c_abi)
+        c->functions[id].exporter = c->unit;
+    if (attributes == FUNCTION_ATTRIBUTES_NORETURN) {
+        types::Function *f = c->module->functions[id];
+        unsigned i;
+        if (c->host_c)
+            abi::strcpy(host_edit(c, declaration_start, declaration_start)->text, "_Noreturn ");
+        if (c->functions[id].cached_returns)
+            abi::fail(loc, "noreturn function cannot return", f->name);
+        for (i = 0; i < f->operations; ++i)
+            if (f->op[i].kind == types::RET)
+                abi::fail(loc, "noreturn function cannot return", f->name);
+        if (c_abi)
+            foreign_name(c, c->unit, id_text)->explicit_no_return = 1;
+        f->no_return = 1;
+    }
+    if (!abi::take(c->p, ";")) {
+        c->unit->defines_symbols = 1;
+        definition(c, (unsigned)id, &decl, usage_definition(c, symbol, types::DEF_FUNCTION, first_reference, loc), loc);
+    }
+}
