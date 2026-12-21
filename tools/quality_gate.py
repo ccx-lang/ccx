@@ -50,13 +50,13 @@ MUTATIONS = (
      "data->size", "data"),
     ("bare-entry-option", "object.ccx", "slot = &options->entry;", "slot = &options->layout;", "bare-options"),
     ("bare-target-option", "object.ccx", "if (!bare)\n        return 0;", "if (bare)\n        return 0;", "bare-options"),
-    ("test-source-usage", "build.ccx",
+    ("test-source-usage", "build/compile.ccx",
      "int test_reference = origin == types::TEST_DECLARATION_ORIGIN ||\n"
      "                             (origin && (usage->definitions[origin - 1].flags & types::DEF_TEST));",
      "int test_reference = origin == types::TEST_DECLARATION_ORIGIN;", "source_usage.sh"),
     ("production-test-directive", "c/definitions.ccx", "if (!test_syntax(c))\n                    abi::fail(loc, \"test syntax",
      "if (test && !test_syntax(c))\n                    abi::fail(loc, \"test syntax", "test_source.sh"),
-    ("cache-reference-target", "build.ccx", "usage->references[i].target[types::NAME_SIZE - 1]",
+    ("cache-reference-target", "build/cache.ccx", "usage->references[i].target[types::NAME_SIZE - 1]",
      "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
     ("declarator-reference-origin", "c/types.ccx", "usage->references[first_reference].origin = i + 1;",
      "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
@@ -921,7 +921,8 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
         branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
         original = ROOT / "src" / {"coverage-inline-true": "code/emit.ccx", "coverage-logical-right": "c/expressions.ccx",
                                    "coverage-constant-edge": "c/lowering.ccx",
-                                   "coverage-source-end": "c/lowering.ccx"}.get(label, "build.ccx")
+                                   "coverage-source-end": "c/lowering.ccx",
+                                   "coverage-test-worker-path": "build/mutants.ccx"}.get(label, "build/coverage.ccx")
         text = original.read_text()
         directory = report / "mutations" / label
         directory.mkdir(parents=True)

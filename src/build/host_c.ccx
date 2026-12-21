@@ -1,0 +1,507 @@
+module ccx.build;
+
+typedef struct HostText {
+    char *data;
+    types::size_t size, capacity;
+} HostText;
+
+impl HostText {
+    void append(const char *bytes, types::size_t size)
+    {
+        if (!size)
+            return;
+        if (size > 18446744073709551615UL - self->size)
+            abi::fail((source::Location){0}, "host C output exceeds size limit", nullptr);
+        if (self->size + size > self->capacity) {
+            types::size_t capacity = self->capacity <= 18446744073709551615UL / 2
+                                     ? 2 * self->capacity : self->capacity;
+            if (capacity < self->size + size)
+                capacity = self->size + size;
+            self->data = abi::host_resize(self->data, capacity);
+            self->capacity = capacity;
+        }
+        abi::memcpy(self->data + self->size, bytes, size);
+        self->size += size;
+    }
+
+    void decimal(types::uint64_t value)
+    {
+        char digits[20];
+        unsigned size = 0;
+        do {
+            digits[size++] = (char)('0' + value % 10);
+            value /= 10;
+        } while (value);
+        while (size)
+            self->append(digits + --size, 1);
+    }
+
+    void quoted(const char *path, source::Location loc)
+    {
+        self->append("\"", 1);
+        for (; *path; ++path) {
+            if (*path == '\n' || *path == '\r')
+                abi::fail(loc, "invalid path for host C output", nullptr);
+            if (*path == '\\' || *path == '"')
+                self->append("\\", 1);
+            self->append(path, 1);
+        }
+        self->append("\"\n", 2);
+    }
+}
+
+static const char *host_reference(HostText *text, const types::Target *target, const types::SourceModule *unit,
+                                  const types::Parser *first, const char *start)
+{
+    types::Parser look = *first;
+    const char *name, *end, *cursor;
+    types::ModuleKind kind;
+    unsigned i, index = 0;
+    int value;
+    for (i = 0; i < unit->import_count && abi::strcmp(unit->imports[i].alias, first->text); ++i)
+        continue;
+    if (i == unit->import_count)
+        return start;
+    abi::next(&look);
+    if (!abi::take(&look, "::"))
+        return start;
+    end = look.token_start + look.token_size;
+    kind = unit->imports[i].module->kind;
+    text->append(start, (types::size_t)(first->token_start - start));
+    if (kind == types::MODULE_SOURCE) {
+        for (cursor = first->token_start; cursor < look.token_start; ++cursor)
+            text->append(*cursor == '\n' ? "\n" : " ", 1);
+        text->append(look.token_start, look.token_size);
+        return end;
+    }
+    while ((name = abi::target_module_constant(target, kind, index++, &value))) {
+        if (!abi::strcmp(name, look.text)) {
+            text->append(value < 0 ? "(-" : "(", value < 0 ? 2 : 1);
+            text->decimal(value < 0 ? (unsigned)(-(types::int64_t)value) : (unsigned)value);
+            text->append(")", 1);
+            for (cursor = first->token_start; cursor < end; ++cursor)
+                if (*cursor == '\n')
+                    text->append("\n", 1);
+            return end;
+        }
+    }
+    abi::fail(first->loc, "expected imported target constant in host C", look.text);
+}
+
+static void host_line(HostText *text, const char *path, unsigned line, source::Location loc)
+{
+    text->append("#line ", sizeof "#line " - 1);
+    text->decimal(line);
+    text->append(" ", 1);
+    text->quoted(path, loc);
+}
+
+static void host_sort_edits(types::HostEdit *edits, types::HostEdit *scratch, unsigned count)
+{
+    unsigned middle = count / 2, left = 0, right = middle, i;
+    if (count < 2)
+        return;
+    host_sort_edits(edits, scratch, middle);
+    host_sort_edits(edits + middle, scratch, count - middle);
+    for (i = 0; i < count; ++i) {
+        if (right == count || (left < middle && (edits[left].start < edits[right].start ||
+            (edits[left].start == edits[right].start && edits[left].order < edits[right].order))))
+            scratch[i] = edits[left++];
+        else
+            scratch[i] = edits[right++];
+    }
+    abi::memcpy(edits, scratch, count * sizeof *edits);
+}
+
+static unsigned host_edit_at(const types::SourceModule *unit, const char *position)
+{
+    unsigned low = 0, high = unit->host_edit_count;
+    while (low < high) {
+        unsigned middle = low + (high - low) / 2;
+        if (unit->host_edits[middle].start < position)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+/* ORIGIN is the parser at the start of the module file or part that holds the range. */
+static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                       const types::Parser *origin, types::Parser *first, const char *end);
+
+static void host_prototype(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                           const types::Parser *origin, const types::HostEdit *edit)
+{
+    HostText declaration = {0};
+    types::CSource projected = {0};
+    types::Parser signature = *origin, tokens;
+    signature.cursor = edit->signature;
+    abi::next(&signature);
+    host_range(&declaration, unit, target, origin, &signature, edit->body);
+    declaration.append("", 1);
+    projected.text = declaration.data;
+    abi::c_parser_init(&tokens, origin->path, &projected);
+    /* Clang coverage uses physical source lines, even after a #line directive. */
+    while (tokens.text[0]) {
+        text->append(tokens.token_start, tokens.token_size);
+        text->append(" ", 1);
+        abi::next(&tokens);
+    }
+    text->append("; ", 2);
+    abi::host_resize(declaration.data, 0);
+}
+
+static const char *host_token_spelling(const char *token)
+{
+    if (!abi::strcmp(token, "static_assert"))
+        return "_Static_assert";
+    if (abi::alignof_keyword(token))
+        return "_Alignof";
+    if (abi::nullptr_keyword(token))
+        return "((void *)0)";
+    if (abi::offsetof_keyword(token))
+        return "__builtin_offsetof";
+    if (abi::unreachable_keyword(token))
+        return "__builtin_trap";
+    switch (abi::boolean_keyword(token)) {
+    case types::BOOL_KEYWORD_TYPE: return "_Bool";
+    case types::BOOL_KEYWORD_TRUE: return "((_Bool)1)";
+    case types::BOOL_KEYWORD_FALSE: return "((_Bool)0)";
+    default: return nullptr;
+    }
+}
+
+static void host_range(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                       const types::Parser *origin, types::Parser *first, const char *end)
+{
+    const char *start = first->token_start;
+    unsigned at = host_edit_at(unit, start), braces = 0;
+    for (;;) {
+        const char *replacement;
+        if (at < unit->host_edit_count) {
+            const types::HostEdit *edit = &unit->host_edits[at];
+            if (edit->start < end && edit->start <= first->token_start) {
+                const char *cursor;
+                text->append(start, (types::size_t)(edit->start - start));
+                start = edit->end;
+                if (edit->signature) {
+                    host_prototype(text, unit, target, origin, edit);
+                } else {
+                    text->append(edit->text, abi::strlen(edit->text));
+                    for (cursor = edit->start; cursor < edit->end; ++cursor)
+                        if (*cursor == '\n')
+                            text->append("\n", 1);
+                }
+                ++at;
+                continue;
+            }
+        }
+        if (first->token_start >= end)
+            break;
+        if (first->token_start < start) {
+            abi::next(first);
+            continue;
+        }
+        if (!abi::strcmp(first->text, "::"))
+            abi::fail(first->loc, "host C output requires C linkage declarations in the module", nullptr);
+        if (unit->host_method_edits && !abi::strncmp(first->text, "__ccx_m_", 8))
+            abi::fail(first->loc, "reserved method symbol prefix", first->text);
+        if (!braces && !abi::strcmp(first->text, "export")) {
+            text->append(start, (types::size_t)(first->token_start - start));
+            text->append("      ", 6);
+            start = first->token_start + first->token_size;
+        } else if (!abi::strcmp(first->text, "extern")) {
+            types::Parser linkage = *first;
+            abi::next(&linkage);
+            if (linkage.token_size == 3 && linkage.token_start[0] == '"' && linkage.token_start[1] == 'C') {
+                text->append(start, (types::size_t)(linkage.token_start - start));
+                text->append("   ", 3);
+                start = linkage.token_start + linkage.token_size;
+            }
+        } else if ((replacement = host_token_spelling(first->text)) != nullptr) {
+            text->append(start, (types::size_t)(first->token_start - start));
+            text->append(replacement, abi::strlen(replacement));
+            start = first->token_start + first->token_size;
+        } else {
+            if (!abi::strcmp(first->text, "{"))
+                ++braces;
+            else if (!abi::strcmp(first->text, "}"))
+                --braces;
+            start = host_reference(text, target, unit, first, start);
+        }
+        abi::next(first);
+    }
+    text->append(start, (types::size_t)(end - start));
+}
+
+static void host_view(HostText *text, const types::SourceModule *unit, const types::Target *target,
+                      const char *include)
+{
+    types::Parser first = unit->body;
+    unsigned line = first.loc.line, padding;
+    if (unit->host_error)
+        abi::fail(unit->host_error_loc, unit->host_error, nullptr);
+    if (unit->host_edit_count) {
+        types::HostEdit *scratch = abi::host_resize(nullptr, unit->host_edit_count * sizeof *scratch);
+        host_sort_edits(unit->host_edits, scratch, unit->host_edit_count);
+        abi::host_resize(scratch, 0);
+    }
+    if (include) {
+        text->append("#include ", sizeof "#include " - 1);
+        text->quoted(include, first.loc);
+    }
+    for (padding = include ? 3 : 2; padding < line; ++padding)
+        text->append("\n", 1);
+    host_line(text, unit->path, line, first.loc);
+    host_range(text, unit, target, &unit->body, &first, unit->text + abi::strlen(unit->text));
+    for (const types::SourceModule *part = unit->next_part; part; part = part->next_part) {
+        types::Parser rest = part->body;
+        text->append("\n", 1);
+        host_line(text, part->path, rest.loc.line, rest.loc);
+        host_range(text, unit, target, &part->body, &rest, part->text + abi::strlen(part->text));
+    }
+    text->append("\n", 1);
+}
+
+impl ModuleBuild {
+    void write_host_views(const types::SourceModule *entry, const char *output) const
+    {
+        HostText text = {0};
+        char *header = nullptr;
+        const char *include = nullptr;
+        unsigned i;
+        if (self->count > 1) {
+            HostText declarations = {0};
+            const char suffix[] = ".deps.h";
+            const char *slash;
+            if (!entry)
+                abi::fail((source::Location){0}, "host C output requires an entry module for imported interfaces",
+                          nullptr);
+            for (i = 0; i < self->count; ++i) {
+                const types::SourceModule *unit = self->order[i];
+                if (unit == entry)
+                    continue;
+                if (unit->defines_symbols)
+                    abi::fail(unit->body.loc, "host C imports require declaration interfaces", unit->name);
+                host_view(&declarations, unit, self->target, nullptr);
+            }
+            header = abi::host_resize(nullptr, abi::strlen(output) + sizeof suffix);
+            abi::strcpy(header, output);
+            abi::strcat(header, suffix);
+            abi::host_write(header, declarations.data, declarations.size, 0);
+            abi::host_resize(declarations.data, 0);
+            slash = abi::strrchr(header, '/');
+            include = slash ? slash + 1 : header;
+        }
+        host_view(&text, entry ? entry : self->order[0], self->target, include);
+        abi::host_write(output, text.data, text.size, 0);
+        abi::host_resize(text.data, 0);
+        abi::host_resize(header, 0);
+    }
+}
+
+typedef struct {
+    unsigned char functions[types::MAX_FUNCS], globals[types::MAX_GLOBALS];
+} ObjectSymbols;
+
+static void include_symbol(ObjectSymbols *symbols, const types::IRSymbolIndex *index, const char *name)
+{
+    const types::IRSymbol *symbol = abi::ir_find_symbol(index, name);
+    if (symbol->object)
+        symbols->globals[symbol->object - 1] = 1;
+    else
+        symbols->functions[symbol->function - 1] = 1;
+}
+
+static int generated_global(const types::Global *global)
+{
+    return global->internal && (!abi::strncmp(global->name, "ccx.string.", 11) ||
+                                !abi::strncmp(global->name, "ccx.static.", 11));
+}
+
+static void insert_function(types::Module *view, const types::Function *function, int declared)
+{
+    unsigned at = view->count;
+    types::Function *copy = abi::ir_append_function(view, function->loc);
+    *copy = *function;
+    copy->declared = declared;
+    while (at && abi::strcmp(function->name, view->functions[at - 1]->name) < 0) {
+        view->functions[at] = view->functions[at - 1];
+        --at;
+    }
+    view->functions[at] = copy;
+}
+
+static void insert_global(types::Module *view, const types::Global *global, int declared)
+{
+    unsigned at = view->global_count++;
+    while (at && abi::strcmp(global->name, view->globals[at - 1].name) < 0) {
+        view->globals[at] = view->globals[at - 1];
+        --at;
+    }
+    view->globals[at] = *global;
+    view->globals[at].declared = declared;
+}
+
+static int object_view(types::Module *view, const types::IRSymbolIndex *index,
+                       const types::ModuleOwnership *owners, unsigned unit)
+{
+    const types::Module *ir = index->module;
+    ObjectSymbols symbols = {0};
+    unsigned i;
+    int has_definitions = 0;
+    view->count = view->global_count = view->relocation_count = view->coverage_storage = 0;
+    /* The shallow function copies still refer to anchors in the source module. */
+    view->attributes = ir->attributes;
+    for (i = 0; i < ir->count; ++i) {
+        const types::Function *function = ir->functions[i];
+        unsigned j;
+        if (owners->functions[i] != unit)
+            continue;
+        symbols.functions[i] = has_definitions = 1;
+        for (j = 0; j < function->operations; ++j) {
+            const types::Operation *op = &function->op[j];
+            if (op->kind == types::ADDRESS || op->kind == types::CALL)
+                include_symbol(&symbols, index, op->name);
+        }
+    }
+    for (i = 0; i < ir->global_count; ++i)
+        if (owners->globals[i] == unit)
+            symbols.globals[i] = has_definitions = 1;
+    if (!has_definitions)
+        return 0;
+    if (ir->coverage_storage)
+        symbols.globals[ir->coverage_storage - 1] = 1;
+    for (i = 0; i < ir->relocation_count; ++i) {
+        const types::DataRelocation *relocation = &ir->relocations[i];
+        unsigned id = abi::ir_find_symbol(index, relocation->object)->object - 1;
+        if (owners->globals[id] == unit) {
+            include_symbol(&symbols, index, relocation->symbol);
+            view->relocations[view->relocation_count++] = *relocation;
+        }
+    }
+    for (i = 0; i < ir->count; ++i)
+        if (symbols.functions[i])
+            insert_function(view, ir->functions[i], owners->functions[i] != unit);
+    for (i = 0; i < ir->global_count; ++i)
+        if (symbols.globals[i] && !generated_global(&ir->globals[i]))
+            insert_global(view, &ir->globals[i], owners->globals[i] != unit);
+    /* Keep synthesized globals in the order they were created in this module. */
+    for (i = 0; i < ir->global_count; ++i)
+        if (symbols.globals[i] && generated_global(&ir->globals[i]))
+            view->globals[view->global_count++] = ir->globals[i];
+    if (ir->coverage_storage)
+        view->coverage_storage = 1 + (unsigned)abi::ir_global(view, ir->globals[ir->coverage_storage - 1].name);
+    return 1;
+}
+
+static void name_object_locals(types::Module *view)
+{
+    unsigned i, count = 0;
+    for (i = 0; i < view->global_count; ++i) {
+        types::Global *global = &view->globals[i];
+        if (generated_global(global)) {
+            char name[sizeof "ccx.local.0000"] = "ccx.local.0000";
+            unsigned at = sizeof name - 1, n = count++;
+            do {
+                name[--at] = (char)('0' + n % 10);
+                n /= 10;
+            } while (n);
+            abi::strcpy(global->name, name);
+        }
+    }
+}
+
+typedef struct BuildStats {
+    int enabled;
+    unsigned scanned, analyzed, generated, reused;
+    types::uint64_t scanning, analysis, source_analysis, generation, linking;
+    types::FrontendUsage frontend;
+    HostText modules, passes;
+} BuildStats;
+
+static void stat_number(HostText *text, const char *name, types::uint64_t n)
+{
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(n);
+    text->append("\n", 1);
+}
+
+static void stat_capacity(HostText *text, const char *name, types::CapacityUsage usage)
+{
+    text->append("capacity ", 9);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(usage.used);
+    text->append(" ", 1);
+    text->decimal(usage.limit);
+    text->append("\n", 1);
+}
+
+static void record_ir_pass(void *context, const char *scope, const char *name, unsigned runs, types::uint64_t elapsed)
+{
+    HostText *text = (HostText *)context;
+    text->append("pass ", 5);
+    text->append(scope, abi::strlen(scope));
+    text->append(" ", 1);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(runs);
+    text->append(" ", 1);
+    text->decimal(elapsed);
+    text->append("\n", 1);
+}
+
+static void record_ir_analysis(void *context, const char *name, unsigned hits, unsigned rebuilds)
+{
+    HostText *text = (HostText *)context;
+    text->append("analysis ", 9);
+    text->append(name, abi::strlen(name));
+    text->append(" ", 1);
+    text->decimal(hits);
+    text->append(" ", 1);
+    text->decimal(rebuilds);
+    text->append("\n", 1);
+}
+
+impl BuildStats {
+    void record_module(const char *name, const char *result)
+    {
+        if (!self->enabled)
+            return;
+        self->modules.append("module ", 7);
+        self->modules.append(name, abi::strlen(name));
+        self->modules.append(" ", 1);
+        self->modules.append(result, abi::strlen(result));
+        self->modules.append("\n", 1);
+    }
+
+    void write(const char *path, types::uint64_t elapsed)
+    {
+        HostText report = {0};
+        stat_number(&report, "scanned", self->scanned);
+        stat_number(&report, "analyzed", self->analyzed);
+        stat_number(&report, "generated", self->generated);
+        stat_number(&report, "reused", self->reused);
+        stat_number(&report, "scan_ns", self->scanning);
+        stat_number(&report, "analyze_ns", self->analysis);
+        stat_number(&report, "source_analysis_ns", self->source_analysis);
+        stat_number(&report, "objects_ns", self->generation);
+        stat_number(&report, "link_ns", self->linking);
+        stat_number(&report, "total_ns", elapsed);
+        stat_capacity(&report, "records", self->frontend.records);
+        stat_capacity(&report, "enums", self->frontend.enums);
+        stat_capacity(&report, "types", self->frontend.types);
+        stat_capacity(&report, "prototypes", self->frontend.prototypes);
+        stat_capacity(&report, "functions", self->frontend.functions);
+        stat_capacity(&report, "globals", self->frontend.globals);
+        report.append(self->passes.data, self->passes.size);
+        report.append(self->modules.data, self->modules.size);
+        abi::host_write(path, report.data, report.size, 0);
+        abi::host_resize(report.data, 0);
+        abi::host_resize(self->passes.data, 0);
+        abi::host_resize(self->modules.data, 0);
+    }
+}
