@@ -850,16 +850,17 @@ def mutations(clang, cli, seed, host_views, report):
         cli_case = case.endswith(".sh")
         sources = list(HOST_MODULES if cli_case else UNIT_SOURCES)
         original = ROOT / "src" / filename
+        module = module_file(original)
         text = original.read_text()
         if text.count(old) != 1:
             raise GateError(f"mutation {label} has a stale source anchor")
-        changed = directory / filename
+        changed = directory / original.name
         changed.write_text(text.replace(old, new, 1))
-        sources[sources.index(original)] = changed
+        sources[sources.index(module)] = changed
         binary = directory / ("ccx" if cli_case else "unit")
         log = directory / "build.log"
         views = dict(host_views)
-        views[original] = project_module(seed, directory, log, original, changed)
+        views[module] = project_module(seed, directory, log, original, changed)
         build(clang, sources, binary, [*view_flags(views), "-O1"], log)
         if cli_case:
             command(["sh", ROOT / "tests" / case, binary], directory / "test.log", expected=1)
@@ -929,8 +930,9 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
         changed.write_text(text.replace(old, new, 1))
         views = dict(host_views)
         compiler, log = directory / "ccx", directory / "build.log"
-        views[original] = project_module(seed, directory, log, original, changed)
-        sources = [changed if source == original else source for source in HOST_MODULES]
+        module = module_file(original)
+        views[module] = project_module(seed, directory, log, original, changed)
+        sources = [changed if source == module else source for source in HOST_MODULES]
         build(clang, sources, compiler, [*view_flags(views), "-O1"], log)
         log = directory / "test.log"
         if branch_mutant:
@@ -997,8 +999,15 @@ def module_overlay(directory, source, host_source):
     return ["-x", "c", "-ivfsoverlay", overlay, "-iquote", directory]
 
 
+def module_file(source):
+    """The module file that SOURCE belongs to: SOURCE itself, or for a module part the file named after
+    the part's directory (src/c/types.ccx belongs to src/c.ccx)."""
+    owner = source.parent.with_suffix(".ccx")
+    return owner if owner.is_file() else source
+
+
 def project_module(seed, directory, log, original, changed=None):
-    manifest = ROOT / "tools" / f"{original.stem}.ccx"
+    manifest = ROOT / "tools" / f"{module_file(original).stem}.ccx"
     if changed:
         contents = manifest.read_text().replace(str(original.relative_to(ROOT)), str(changed))
         manifest = directory / f"{original.stem}-mutated-build.ccx"
@@ -1060,7 +1069,7 @@ def run(args, report):
     for test in ("tests/tools/bootstrap_linux_test.py", "tests/tools/output_corpus_test.py", "tests/tools/native_scope_test.py",
                  "tests/tools/pre_commit_test.py", "tests/tools/pre_push_test.py",
                  "tests/tools/changelog_test.py", "tests/tools/package_release_test.py",
-                 "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py",
+                 "tests/tools/c_view_test.py", "tests/tools/host_view_parts_test.py", "tests/tools/quality_gate_test.py",
                  "tests/tools/benchmark_pair_test.py",
                  "tests/tools/performance_verdict_test.py",
                  "tests/tools/performance_build_test.py",
