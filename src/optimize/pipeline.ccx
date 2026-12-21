@@ -1,0 +1,350 @@
+module ccx.optimize;
+
+static int fits_binary_constant(const types::Target *target, const char *name, types::int64_t value)
+{
+    if (target->format == types::OBJECT_WASM)
+        return 1;
+    const types::Rule *rule = abi::target_rule(target, name);
+    types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], value};
+    return rule && abi::target_fits(target, rule, operands);
+}
+
+static int combine_constant_scaling(const types::Function *f, types::Operation *op, Binary binary,
+                                    const types::Target *target)
+{
+    if ((binary != BIN_MUL && binary != BIN_SHL) || !op->args[0].name[0] || op->args[1].name[0])
+        return 0;
+    int order = f->def[abi::ir_value(f, op->args[0].name)].order;
+    if (order < 0)
+        return 0;
+    const types::Operation *inner = &f->op[order];
+    if (inner->type != op->type || binary_operation(inner) != binary || inner->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t a = (types::uint64_t)inner->args[1].data.integer;
+    types::uint64_t b = (types::uint64_t)op->args[1].data.integer;
+    types::Value source = inner->args[0];
+    types::int64_t literal;
+    if (binary == BIN_MUL) {
+        literal = signed_value(a * b, width);
+    } else {
+        if (a >= width || b >= width)
+            return 0;
+        literal = (types::int64_t)(a + b);
+        if (literal >= (types::int64_t)width) {
+            /* Each original shift is in range, but their composition is zero. */
+            source = (types::Value){source.loc, "", {0}};
+            literal = 0;
+        }
+    }
+    if (target->format != types::OBJECT_WASM) {
+        char rule_name[types::NAME_SIZE + 4];
+        abi::strcpy(rule_name, op->name);
+        abi::strcat(rule_name, ".reg");
+        if (!abi::target_rule(target, rule_name)) {
+            abi::strcpy(rule_name + abi::strlen(op->name), ".imm");
+            if (!fits_binary_constant(target, rule_name, literal))
+                return 0;
+        }
+    }
+    op->args[0] = source;
+    op->args[1].data.integer = literal;
+    return 1;
+}
+
+static int reduce_power_of_two_multiply(types::Operation *op, const types::Target *target)
+{
+    if (!op->args[0].name[0] || op->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t factor = (types::uint64_t)op->args[1].data.integer & bit_mask(width);
+    if (factor < 2 || (factor & (factor - 1)))
+        return 0;
+    unsigned shift = 0;
+    while (factor > 1) {
+        ++shift;
+        factor >>= 1;
+    }
+    const char *rule = op->type == types::I32 ? "shl.i32.imm" : "shl.i64.imm";
+    if (!fits_binary_constant(target, rule, (types::int64_t)shift))
+        return 0;
+    abi::strcpy(op->name, op->type == types::I32 ? "shl.i32" : "shl.i64");
+    op->args[1].data.integer = shift;
+    return 1;
+}
+
+static unsigned normalize_integer_constants(types::Function *f, PassState *state)
+{
+    int changed = 0;
+    const Reachability *reachable = analyze_reachability(&state->flow, f);
+    /* Visit dominating definitions first, even if their blocks are printed later. */
+    for (unsigned order = 0; order < reachable->count; ++order) {
+        const types::Block *block = &f->block[reachable->sequence[order]];
+        for (unsigned i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            if (op->kind != types::BINARY && op->kind != types::COMPARE)
+                continue;
+            Binary binary = binary_operation(op);
+            int ordered = op->kind == types::COMPARE && op->name[2] == '.';
+            if (!op->args[0].name[0] && op->args[1].name[0] && (ordered || commutative_expression(op, binary))) {
+                types::Value first = op->args[0];
+                op->args[0] = op->args[1];
+                op->args[1] = first;
+                if (ordered)
+                    op->name[0] = op->name[0] == 'l' ? 'g' : 'l';
+                changed = 1;
+            } else if (binary == BIN_SUB && op->args[0].name[0] && !op->args[1].name[0]) {
+                unsigned width = op->type == types::I32 ? 32 : 64;
+                types::int64_t negative = signed_value(0 - (types::uint64_t)op->args[1].data.integer, width);
+                const char *add_immediate = op->type == types::I32 ? "add.wrap.i32.imm" : "add.wrap.i64.imm";
+                if (fits_binary_constant(state->target, add_immediate, negative)) {
+                    abi::strcpy(op->name, op->type == types::I32 ? "add.wrap.i32" : "add.wrap.i64");
+                    op->args[1].data.integer = negative;
+                    changed = 1;
+                }
+            }
+            changed |= combine_constant_scaling(f, op, binary, state->target);
+            if (binary == BIN_MUL && reduce_power_of_two_multiply(op, state->target)) {
+                changed = 1;
+                combine_constant_scaling(f, op, BIN_SHL, state->target);
+            }
+        }
+    }
+    return changed ? clean_changed_values(f, state, CLEAN_FORWARDERS) : PRESERVE_CONTROL_FLOW;
+}
+
+/* Return the analyses still valid at exit. Changes followed by another
+   analysis query must invalidate the affected results within the pass. */
+typedef unsigned (*FunctionPassRun)(types::Function *, PassState *);
+
+typedef struct {
+    const char *name;
+    FunctionPassRun run;
+} FunctionPass;
+
+static const FunctionPass basic_passes[] = {
+    {"promote_locals", promote_locals},
+    {"propagate_values", propagate_values},
+    {"simplify_branches", simplify_branches},
+    {"simplify_control_flow", simplify_control_flow},
+    {"fold_guarded_branches", fold_guarded_branches},
+    {"optimize_loop_regions", optimize_loop_regions},
+    {"merge_linear_blocks", merge_linear_blocks},
+    {"normalize_integer_constants", normalize_integer_constants}
+};
+
+static const FunctionPass wasm_local_passes[] = {
+    {"promote_locals", promote_locals},
+    {"eliminate_dead_code", eliminate_dead_code}
+};
+
+typedef struct {
+    const char *name;
+    const FunctionPass *passes;
+    unsigned count;
+    const char *inline_pass;
+} PassSchedule;
+
+static const PassSchedule validation_schedule = {0};
+static const PassSchedule wasm_local_schedule = {
+    "wasm locals", wasm_local_passes, sizeof wasm_local_passes / sizeof wasm_local_passes[0], nullptr
+};
+static const PassSchedule basic_schedule = {
+    "optimize", basic_passes, sizeof basic_passes / sizeof basic_passes[0], "inline_module_calls"
+};
+
+typedef struct {
+    const PassSchedule *schedule;
+    const types::ModuleOwnership *owners;
+    const types::IRProfile *profile;
+} Pipeline;
+
+static void run_function_passes(unsigned index, PassState *state, const Pipeline *pipeline,
+                                types::uint64_t *timings)
+{
+    types::Function *f = state->module->functions[index];
+    const PassSchedule *schedule = pipeline->schedule;
+    preserve_analyses(&state->flow, 0);
+    abi::memset(state->removed, 0, sizeof state->removed);
+    for (unsigned i = 0; i < schedule->count; ++i) {
+        types::uint64_t begin = timings ? pipeline->profile->clock() : 0;
+        abi::ir_meta_begin_step(state->module, f);
+        preserve_analyses(&state->flow, schedule->passes[i].run(f, state));
+        abi::ir_meta_end_step(state->module, f);
+        if (timings)
+            timings[i] += pipeline->profile->clock() - begin;
+    }
+}
+
+static unsigned inline_module_calls(PassState *state, const Pipeline *pipeline, types::uint64_t *timings)
+{
+    types::Module *m = state->module;
+    const types::ModuleOwnership *owners = pipeline->owners;
+    types::uint16_t table[INLINE_BUCKETS] = {0};
+    unsigned char available[types::MAX_INPUTS + 1] = {0};
+    unsigned changed = 0;
+    ImportedInline imports = {0};
+    if (owners->module_count > 1)
+        load_imported_inline(&imports, m, owners, available);
+    /* Eligibility is fixed for this pass, so expanding a caller cannot make it
+       a new source of inline bodies. Eligible bodies contain no calls. */
+    for (unsigned i = 0; i < m->count; ++i) {
+        unsigned unit = owners->functions[i];
+        const types::Function *f = m->functions[i];
+        if (unit && f->internal && inline_candidate(f)) {
+            table[inline_bucket(m, owners->functions, table, unit, f->name)] = (types::uint16_t)(i + 1);
+            available[unit] = 1;
+        }
+    }
+    for (unsigned i = 0; i < m->count; ++i) {
+        types::Function *f = m->functions[i];
+        if (!f->declared && !f->check_count && available[owners->functions[i]]) {
+            InlinePlan plan = {0};
+            plan_inline_calls(&plan, m, owners, table, &imports, i);
+            if (plan.calls) {
+                abi::ir_meta_begin_step(m, f);
+                apply_inline_plan(m, &imports, f, &plan, state->fast_memcpy);
+                abi::ir_meta_end_step(m, f);
+                run_function_passes(i, state, pipeline, timings);
+                ++changed;
+            }
+        }
+    }
+    if (imports.origins) {
+        for (unsigned i = 0; i < imports.bodies->count; ++i)
+            abi::host_resize(imports.origins[i].nodes, 0);
+        abi::host_resize(imports.origins, 0);
+    }
+    if (imports.bodies) {
+        abi::ir_free_module(imports.bodies);
+        abi::host_resize(imports.bodies, 0);
+    }
+    return changed;
+}
+
+static void record_function_passes(const Pipeline *pipeline, const types::uint64_t *timings,
+                                   const char *scope, unsigned runs)
+{
+    const types::IRProfile *profile = pipeline->profile;
+    const PassSchedule *schedule = pipeline->schedule;
+    if (runs)
+        for (unsigned i = 0; i < schedule->count; ++i)
+            profile->record(profile->state, scope, schedule->passes[i].name, runs, timings[i]);
+}
+
+static void record_loop_phases(const types::IRProfile *profile, const LoopProfile *loops, const char *scope)
+{
+    static const char *const names[LOOP_PHASES] = {
+        "normalize", "unroll", "hoist_heap_views", "reduce_addresses", "version_bounds", "cleanup"
+    };
+    for (unsigned i = 0; i < LOOP_PHASES; ++i)
+        if (loops->samples[i].runs)
+            profile->record(profile->state, scope, names[i], loops->samples[i].runs, loops->samples[i].elapsed);
+}
+
+static void run_passes(types::Module *module, const types::Target *target, void *context)
+{
+    const Pipeline *pipeline = (const Pipeline *)context;
+    const PassSchedule *schedule = pipeline->schedule;
+    const types::IRProfile *profile = pipeline->profile;
+    types::uint64_t samples[sizeof basic_passes / sizeof basic_passes[0]];
+    types::uint64_t *timings = profile ? samples : nullptr;
+    PassState state;
+    LoopProfile loops = {0};
+    unsigned functions = 0;
+    static_assert(sizeof wasm_local_passes <= sizeof basic_passes);
+    if (timings) {
+        abi::memset(timings, 0, sizeof samples);
+        loops.clock = profile->clock;
+    }
+    state.fast_memcpy = abi::host_has_fast_memcpy();
+    state.split_aggregates = module->optimization == types::OPT_BASIC;
+    state.pointer_width = abi::target_pointer_size(target);
+    /* Runtime probes are observable in coverage builds. Custom targets may
+       also omit a rule needed to express the inlined checked address. */
+    state.heap_views = state.pointer_width == 8 && !module->coverage_storage &&
+                       abi::target_rule(target, "cmp.lt.u") && abi::target_rule(target, "trap") &&
+                       abi::target_rule(target, "mul.wrap.i64.reg") && abi::target_rule(target, "add.wrap.i64.reg");
+    state.target = target;
+    state.module = module;
+    state.attributes = module->attributes;
+    state.loop_profile = profile ? &loops : nullptr;
+    loops.phase = LOOP_PHASES;
+    state.flow.generation = 0;
+    abi::memset(state.flow.versions, 0, sizeof state.flow.versions);
+    abi::memset(state.flow.counts, 0, sizeof state.flow.counts);
+    for (unsigned f = 0; f < module->count; ++f) {
+        types::Function *function = module->functions[f];
+        if (function->declared)
+            continue;
+        if (target->format != types::OBJECT_WASM)
+            check_target_operations(target, function);
+        if (function->check_count)
+            continue;
+        run_function_passes(f, &state, pipeline, timings);
+        ++functions;
+    }
+    if (timings) {
+        record_function_passes(pipeline, timings, "function", functions);
+        record_loop_phases(profile, &loops, "loop");
+    }
+    if (pipeline->owners) {
+        types::uint64_t begin = 0;
+        if (timings) {
+            abi::memset(timings, 0, sizeof samples);
+            abi::memset(loops.samples, 0, sizeof loops.samples);
+            begin = profile->clock();
+        }
+        unsigned changed = inline_module_calls(&state, pipeline, timings);
+        if (timings) {
+            types::uint64_t elapsed = profile->clock() - begin;
+            for (unsigned i = 0; i < schedule->count; ++i)
+                elapsed -= timings[i];
+            profile->record(profile->state, "module", schedule->inline_pass, 1, elapsed);
+            record_function_passes(pipeline, timings, "after-inline", changed);
+            record_loop_phases(profile, &loops, "after-inline-loop");
+        }
+    }
+    if (module->optimization == types::OPT_BASIC || module->emit_facts)
+        finish_facts(module, target, nullptr);
+    if (profile && profile->analysis) {
+        static const char *const names[ANALYSIS_COUNT] = {"reachability", "loop_graph", "loop_order", "dominance"};
+        for (unsigned i = 0; i < ANALYSIS_COUNT; ++i) {
+            const AnalysisCounts *count = &state.flow.counts[i];
+            if (count->hits || count->rebuilds)
+                profile->analysis(profile->state, names[i], count->hits, count->rebuilds);
+        }
+    }
+}
+
+extern "C" void ir_prepare_source_profiled(types::Module *module, const types::Target *target,
+                 types::Optimization strategy, const types::ModuleOwnership *owners, const types::IRProfile *profile)
+{
+    const PassSchedule *schedule = &validation_schedule;
+    if (strategy == types::OPT_BASIC)
+        schedule = &basic_schedule;
+    else if (strategy == types::OPT_NONE && target->format == types::OBJECT_WASM)
+        schedule = &wasm_local_schedule;
+    Pipeline pipeline = {schedule, schedule->inline_pass ? owners : nullptr, profile};
+    types::IRPass passes[2];
+    unsigned count = 0;
+    if (module->check_facts)
+        passes[count++] = (types::IRPass){"check input facts", audit_facts, nullptr};
+    if (schedule->name)
+        passes[count++] = (types::IRPass){schedule->name, run_passes, &pipeline};
+    else if (module->emit_facts)
+        passes[count++] = (types::IRPass){"derive facts", finish_facts, nullptr};
+    module->optimization = strategy;
+    abi::ir_process_profiled(module, target, passes, count, profile);
+}
+
+extern "C" void ir_prepare_source(types::Module *module, const types::Target *target, types::Optimization strategy,
+                                    const types::ModuleOwnership *owners)
+{
+    ir_prepare_source_profiled(module, target, strategy, owners, nullptr);
+}
+
+extern "C" void ir_prepare(types::Module *module, const types::Target *target, types::Optimization strategy)
+{
+    ir_prepare_source(module, target, strategy, nullptr);
+}

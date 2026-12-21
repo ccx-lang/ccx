@@ -1,0 +1,499 @@
+module ccx.optimize;
+
+static types::uint64_t bit_mask(unsigned width)
+{
+    return 18446744073709551615UL >> (64 - width);
+}
+
+static types::int64_t signed_value(types::uint64_t bits, unsigned width)
+{
+    types::uint64_t mask = bit_mask(width);
+    bits &= mask;
+    if (bits >> (width - 1))
+        return -(types::int64_t)(mask - bits) - 1;
+    return (types::int64_t)bits;
+}
+
+typedef enum {
+    BIN_OTHER, BIN_ADD, BIN_SUB, BIN_MUL, BIN_AND, BIN_OR, BIN_XOR,
+    BIN_SHL, BIN_SHR_SIGNED, BIN_SHR_UNSIGNED
+} Binary;
+
+static Binary binary_kind(const char *name)
+{
+    static const char *const names[] = {
+        "add.wrap.", "sub.wrap.", "mul.wrap.", "and.", "or.", "xor.", "shl.", "shr.s.", "shr.u."
+    };
+    unsigned i;
+    types::size_t length = abi::strlen(name);
+    for (i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        types::size_t prefix = abi::strlen(names[i]);
+        if (length == prefix + 3 && !abi::strncmp(name, names[i], prefix))
+            return (Binary)(i + 1);
+    }
+    return BIN_OTHER;
+}
+
+static Binary binary_operation(const types::Operation *op)
+{
+    return op->kind == types::BINARY ? binary_kind(op->name) : BIN_OTHER;
+}
+
+static int pure_expression(const types::Operation *op, Binary binary)
+{
+    switch (op->kind) {
+    case types::BINARY:
+        return binary != BIN_OTHER;
+    case types::PTRADD:
+    case types::PTRDIFF:
+    case types::COMPARE:
+    case types::CAST:
+    case types::ADDRESS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int fold_binary(const types::Operation *op, types::int64_t *answer)
+{
+    if (op->args[1].name[0])
+        return 0;
+    unsigned width = op->type == types::I32 ? 32 : 64;
+    types::uint64_t mask = bit_mask(width), result;
+    types::uint64_t a = (types::uint64_t)op->args[0].data.integer & mask;
+    types::uint64_t b = (types::uint64_t)op->args[1].data.integer & mask;
+    Binary kind = binary_kind(op->name);
+    switch (kind) {
+    case BIN_ADD: result = a + b; break;
+    case BIN_SUB: result = a - b; break;
+    case BIN_MUL: result = a * b; break;
+    case BIN_AND: result = a & b; break;
+    case BIN_OR: result = a | b; break;
+    case BIN_XOR: result = a ^ b; break;
+    case BIN_SHL:
+    case BIN_SHR_SIGNED:
+    case BIN_SHR_UNSIGNED:
+        if (b >= width)
+            return 0;
+        result = kind == BIN_SHL ? a << b : a >> b;
+        if (kind == BIN_SHR_SIGNED && a >> (width - 1))
+            result |= mask ^ (mask >> b);
+        break;
+    default:
+        return 0;
+    }
+    *answer = signed_value(result, width);
+    return 1;
+}
+
+static int fold_compare(const types::Operation *op, types::int64_t *answer)
+{
+    if (op->args[1].name[0])
+        return 0;
+    unsigned reverse = op->name[0] == 'g';
+    types::int64_t a = op->args[reverse].data.integer, b = op->args[1 - reverse].data.integer;
+    if (!abi::strcmp(op->name, "eq"))
+        *answer = a == b;
+    else if (!abi::strcmp(op->name, "ne"))
+        *answer = a != b;
+    else if (op->name[3] == 's')
+        *answer = a < b;
+    else
+        *answer = (types::uint64_t)a < (types::uint64_t)b;
+    return 1;
+}
+
+static int fold_cast(const types::Operation *op, types::int64_t *answer)
+{
+    types::int64_t value = op->args[0].data.integer;
+    if (!abi::strcmp(op->name, "trunc"))
+        *answer = signed_value((types::uint64_t)value, 32);
+    else if (!abi::strcmp(op->name, "sext"))
+        *answer = value;
+    else if (!abi::strcmp(op->name, "zext"))
+        *answer = (types::uint32_t)value;
+    else if (!abi::strcmp(op->name, "narrow.i8s"))
+        *answer = signed_value((types::uint64_t)value, 8);
+    else if (!abi::strcmp(op->name, "narrow.i8u"))
+        *answer = (types::uint8_t)value;
+    else if (!abi::strcmp(op->name, "narrow.i16s"))
+        *answer = signed_value((types::uint64_t)value, 16);
+    else if (!abi::strcmp(op->name, "narrow.i16u"))
+        *answer = (types::uint16_t)value;
+    else
+        return 0;
+    return 1;
+}
+
+extern "C" int ir_fold_operation(const types::Operation *op, types::int64_t *answer)
+{
+    if (op->args[0].name[0])
+        return 0;
+    if (op->kind == types::BINARY)
+        return fold_binary(op, answer);
+    if (op->kind == types::COMPARE)
+        return fold_compare(op, answer);
+    if (op->kind == types::CAST)
+        return fold_cast(op, answer);
+    return 0;
+}
+
+typedef struct {
+    types::int64_t lower, upper;
+} IntegerRange;
+
+typedef struct {
+    unsigned known, definition;
+    IntegerRange range;
+} ValueFact;
+
+typedef struct {
+    const types::Function *function;
+    ValueFact *facts;
+    types::uint16_t names[SSA_BUCKETS];
+} ValuePropagation;
+
+static unsigned value_definition(const ValuePropagation *p, const char *name)
+{
+    return p->names[definition_bucket(p->names, p->function, name)];
+}
+
+static void full_integer_range(IntegerRange *range, unsigned width)
+{
+    range->upper = (types::int64_t)bit_mask(width - 1);
+    range->lower = -range->upper - 1;
+}
+
+/* The name of a forwarded operand already denotes its canonical definition. */
+static void operand_range(const ValuePropagation *p, const types::Value *value, unsigned width,
+                          IntegerRange *range)
+{
+    if (!value->name[0]) {
+        *range = (IntegerRange){value->data.integer, value->data.integer};
+    } else {
+        const ValueFact *fact = &p->facts[value_definition(p, value->name) - 1];
+        if (fact->known)
+            *range = fact->range;
+        else
+            full_integer_range(range, width);
+    }
+}
+
+/* Bias the unsigned ordering into the signed domain used for comparisons. */
+static void unsigned_order(IntegerRange *range, unsigned width)
+{
+    if ((range->lower ^ range->upper) < 0) {
+        full_integer_range(range, width);
+    } else {
+        types::uint64_t sign = 1UL << (width - 1);
+        range->lower = signed_value((types::uint64_t)range->lower ^ sign, width);
+        range->upper = signed_value((types::uint64_t)range->upper ^ sign, width);
+    }
+}
+
+static int fold_range_comparison(const ValuePropagation *p, const types::Operation *op,
+                                 types::int64_t *answer)
+{
+    IntegerRange a, b;
+    unsigned width;
+    if (op->type == types::PTR)
+        return 0;
+    width = op->type == types::I32 ? 32 : 64;
+    unsigned reverse = op->name[0] == 'g';
+    operand_range(p, &op->args[reverse], width, &a);
+    operand_range(p, &op->args[1 - reverse], width, &b);
+    if (op->name[2] == '.' && op->name[3] == 'u') {
+        unsigned_order(&a, width);
+        unsigned_order(&b, width);
+    } else if (op->name[2] != '.') {
+        if (a.upper >= b.lower && b.upper >= a.lower)
+            return 0;
+        *answer = !abi::strcmp(op->name, "ne");
+        return 1;
+    }
+    if (a.upper < b.lower) {
+        *answer = 1;
+    } else if (a.lower >= b.upper) {
+        *answer = 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int cast_range(const ValuePropagation *p, const types::Operation *op, IntegerRange *range)
+{
+    IntegerRange input;
+    if (op->type == types::I64 && !abi::strcmp(op->name, "sext")) {
+        operand_range(p, &op->args[0], 32, range);
+    } else if (op->type == types::I64 && !abi::strcmp(op->name, "zext")) {
+        operand_range(p, &op->args[0], 32, &input);
+        if ((input.lower ^ input.upper) < 0)
+            *range = (IntegerRange){0, 4294967295L};
+        else
+            *range = (IntegerRange){(types::uint32_t)input.lower, (types::uint32_t)input.upper};
+    } else if (op->type != types::I32) {
+        return 0;
+    } else if (!abi::strcmp(op->name, "narrow.i8s")) {
+        *range = (IntegerRange){-128, 127};
+    } else if (!abi::strcmp(op->name, "narrow.i8u")) {
+        *range = (IntegerRange){0, 255};
+    } else if (!abi::strcmp(op->name, "narrow.i16s")) {
+        *range = (IntegerRange){-32768, 32767};
+    } else if (!abi::strcmp(op->name, "narrow.i16u")) {
+        *range = (IntegerRange){0, 65535};
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int operation_range(const ValuePropagation *p, const types::Operation *op, Binary binary,
+                           IntegerRange *range)
+{
+    const types::Value *a = &op->args[0], *b = &op->args[1];
+    if (op->kind == types::COMPARE) {
+        *range = (IntegerRange){0, 1};
+    } else if (op->kind == types::CAST) {
+        return cast_range(p, op, range);
+    } else if (binary == BIN_AND || binary == BIN_OR) {
+        const types::Value *mask = a->name[0] ? b : a;
+        if (mask->name[0])
+            return 0;
+        if (binary == BIN_AND && mask->data.integer >= 0)
+            *range = (IntegerRange){0, mask->data.integer};
+        else if (binary == BIN_OR && mask->data.integer < 0)
+            *range = (IntegerRange){mask->data.integer, -1};
+        else
+            return 0;
+    } else if (binary == BIN_SHR_UNSIGNED) {
+        unsigned width = op->type == types::I32 ? 32 : 64;
+        if (b->name[0] || b->data.integer <= 0 || b->data.integer >= width)
+            return 0;
+        *range = (IntegerRange){0, (types::int64_t)bit_mask(width - (unsigned)b->data.integer)};
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int value_is(const types::Value *value, types::int64_t literal)
+{
+    return !value->name[0] && value->data.integer == literal;
+}
+
+static int simplify_scalar(const types::Operation *op, Binary kind, types::Value *result)
+{
+    const types::Value *a = &op->args[0], *b = &op->args[1];
+    types::int64_t identity;
+    int commutative = 0;
+    if (op->kind == types::PTRADD && value_is(b, 0)) {
+        *result = *a;
+        return 1;
+    }
+    if (op->kind == types::COMPARE && same_value(a, b)) {
+        result->name[0] = 0;
+        result->data.integer = !abi::strcmp(op->name, "eq");
+        return 1;
+    }
+    switch (kind) {
+    case BIN_ADD:
+    case BIN_OR:
+    case BIN_XOR:
+        identity = 0;
+        commutative = 1;
+        break;
+    case BIN_MUL:
+        identity = 1;
+        commutative = 1;
+        break;
+    case BIN_AND:
+        identity = -1;
+        commutative = 1;
+        break;
+    case BIN_SUB:
+    case BIN_SHL:
+    case BIN_SHR_SIGNED:
+    case BIN_SHR_UNSIGNED:
+        identity = 0;
+        break;
+    default:
+        return 0;
+    }
+    if (value_is(b, identity) || ((kind == BIN_OR || kind == BIN_AND) && same_value(a, b))) {
+        *result = *a;
+    } else if (commutative && value_is(a, identity)) {
+        *result = *b;
+    } else if (((kind == BIN_SUB || kind == BIN_XOR) && same_value(a, b)) ||
+               ((kind == BIN_MUL || kind == BIN_AND) && (value_is(a, 0) || value_is(b, 0)))) {
+        result->name[0] = 0;
+        result->data.integer = 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    /* The one-based block number makes entries from previous blocks empty. */
+    types::uint16_t block, operation;
+} ExpressionEntry;
+
+static int commutative_expression(const types::Operation *op, Binary binary)
+{
+    return binary == BIN_ADD || binary == BIN_MUL || binary == BIN_AND ||
+           binary == BIN_OR || binary == BIN_XOR ||
+           (op->kind == types::COMPARE && (!abi::strcmp(op->name, "eq") || !abi::strcmp(op->name, "ne")));
+}
+
+static int same_expression(const types::Operation *left, const types::Operation *right,
+                           unsigned arity, Binary binary)
+{
+    if (left->kind != right->kind || left->type != right->type || abi::strcmp(left->name, right->name))
+        return 0;
+    if (arity == 0)
+        return 1;
+    if (same_value(&left->args[0], &right->args[0]) &&
+        (arity == 1 || same_value(&left->args[1], &right->args[1])))
+        return 1;
+    return commutative_expression(left, binary) && same_value(&left->args[0], &right->args[1]) &&
+           same_value(&left->args[1], &right->args[0]);
+}
+
+static unsigned local_expression(const types::Function *f, unsigned i, unsigned block,
+                                 ExpressionEntry *table, unsigned buckets, unsigned arity, Binary binary)
+{
+    const types::Operation *op = &f->op[i];
+    unsigned arg, hash = hash_name((unsigned)op->kind, op->name), at, probes = 0;
+    /* Swapping operands preserves the bucket. Equality checks order when it matters. */
+    for (arg = 0; arg < arity; ++arg) {
+        const types::Value *value = &op->args[arg];
+        hash += value->name[0] ? hash_name(2166136261U, value->name) : (unsigned)value->data.integer;
+    }
+    at = hash & (buckets - 1);
+    while (table[at].block == block) {
+        const types::Operation *previous = &f->op[table[at].operation];
+        if (same_expression(op, previous, arity, binary))
+            return previous->result + 1;
+        /* A dense collision chain may lose a cached expression. Bound the search cost. */
+        if (++probes == EXPRESSION_PROBES)
+            break;
+        if (++at == buckets)
+            at = 0;
+    }
+    table[at] = (ExpressionEntry){(types::uint16_t)block, (types::uint16_t)i};
+    return 0;
+}
+
+static unsigned propagate_values(types::Function *f, PassState *state)
+{
+    ValuePropagation p = {0};
+    types::size_t fact_bytes = f->definitions * sizeof *p.facts, expression_bytes;
+    ExpressionEntry *expressions;
+    const Reachability *r = analyze_reachability(&state->flow, f);
+    unsigned b, i, j, buckets = 1;
+    p.function = f;
+    p.facts = abi::host_resize(nullptr, fact_bytes);
+    while (buckets < 2 * f->operations)
+        buckets *= 2;
+    expression_bytes = buckets * sizeof *expressions;
+    expressions = abi::host_resize(nullptr, expression_bytes);
+    abi::memset(expressions, 0, expression_bytes);
+    if (fact_bytes)
+        abi::memset(p.facts, 0, fact_bytes);
+    /* Promotion can leave earlier copies of block parameters until compaction. */
+    for (i = f->definitions; i; --i)
+        p.names[definition_bucket(p.names, f, f->def[i - 1].name)] = (types::uint16_t)i;
+    for (b = 0; b < r->count; ++b) {
+        const types::Block *block = &f->block[r->sequence[b]];
+        for (i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            types::OperationInputs inputs;
+            types::int64_t literal;
+            types::Value replacement;
+            IntegerRange range;
+            Binary binary;
+            unsigned definition;
+            if (state->removed[i])
+                continue;
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (j = 0; j < inputs.count; ++j) {
+                types::Value *v = inputs.values[j];
+                if (v->name[0]) {
+                    const ValueFact *fact = &p.facts[value_definition(&p, v->name) - 1];
+                    if (!fact->known)
+                        continue;
+                    if (fact->definition)
+                        abi::strcpy(v->name, f->def[fact->definition - 1].name);
+                    else if (fact->range.lower == fact->range.upper) {
+                        v->name[0] = 0;
+                        v->data.integer = fact->range.lower;
+                    }
+                }
+            }
+            if (ir_fold_operation(op, &literal)) {
+                p.facts[op->result] = (ValueFact){1, 0, {literal, literal}};
+                continue;
+            }
+            binary = binary_operation(op);
+            if (simplify_scalar(op, binary, &replacement)) {
+                definition = replacement.name[0] ? value_definition(&p, replacement.name) : 0;
+                literal = definition ? 0 : replacement.data.integer;
+                p.facts[op->result] = (ValueFact){1, definition, {literal, literal}};
+            } else if (op->kind == types::COMPARE && fold_range_comparison(&p, op, &literal)) {
+                p.facts[op->result] = (ValueFact){1, 0, {literal, literal}};
+            } else if (pure_expression(op, binary)) {
+                definition = local_expression(f, i, b + 1, expressions, buckets, inputs.count, binary);
+                if (definition) {
+                    abi::ir_meta_merge_value_operations(state->attributes, f, definition, i);
+                    p.facts[op->result] = (ValueFact){1, definition, {0, 0}};
+                } else if (operation_range(&p, op, binary, &range))
+                    p.facts[op->result] = (ValueFact){1, 0, range};
+            }
+        }
+    }
+    abi::host_resize(expressions, 0);
+    abi::host_resize(p.facts, 0);
+    return PRESERVE_CONTROL_FLOW;
+}
+
+static int identical_edges(const types::Edge *left, const types::Edge *right)
+{
+    unsigned remaining = left->argc;
+    if (remaining != right->argc || abi::strcmp(left->label, right->label))
+        return 0;
+    while (remaining) {
+        --remaining;
+        const types::Value *a = &left->args[remaining], *b = &right->args[remaining];
+        if (!same_value(a, b))
+            return 0;
+    }
+    return 1;
+}
+
+static int fold_branch(types::Operation *op, types::MetaPool *attributes)
+{
+    if (op->kind != types::CBR)
+        return 0;
+    if (op->args[0].name[0]) {
+        if (!identical_edges(&op->payload.edges[0], &op->payload.edges[1]))
+            return 0;
+        abi::ir_meta_fold_edges(attributes, op, 3);
+    } else if (!op->args[0].data.integer) {
+        abi::ir_meta_fold_edges(attributes, op, 2);
+        op->payload.edges[0] = op->payload.edges[1];
+    } else {
+        abi::ir_meta_fold_edges(attributes, op, 1);
+    }
+    op->kind = types::BR;
+    return 1;
+}
+
+static unsigned simplify_branches(types::Function *f, PassState *state)
+{
+    int folded = 0;
+    for (unsigned b = 0; b < f->blocks; ++b)
+        folded |= fold_branch(&f->op[f->block[b].end - 1], state->attributes);
+    return folded ? 0 : PRESERVE_CONTROL_FLOW;
+}

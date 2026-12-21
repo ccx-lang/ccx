@@ -1,0 +1,1127 @@
+module ccx.optimize;
+
+enum { HEAP_VIEW_LIMIT = 8 };
+
+typedef struct {
+    types::Value slot;
+    unsigned preheader, alignment, accesses, stride;
+    unsigned blocks, operations, definitions;
+    unsigned accesses_in_loop, invalidating_calls;
+    int check_alive;
+    unsigned char checked[types::MAX_IR_OPS];
+} HeapLoop;
+
+static const types::Operation *heap_subscript_load(const types::Function *f, const types::Operation *access,
+                                                   const unsigned char *member)
+{
+    if (access->kind != types::HEAP_AT || !access->args[0].name[0])
+        return nullptr;
+    const types::Definition *handle = &f->def[abi::ir_value(f, access->args[0].name)];
+    if (handle->order < 0 || !member[handle->block])
+        return nullptr;
+    const types::Operation *load = &f->op[handle->order];
+    return load->kind == types::HEAP_LOAD && load->args[0].name[0] ? load : nullptr;
+}
+
+static const types::Operation *heap_allocation(const types::Function *f, const types::Value *handle)
+{
+    if (!handle->name[0])
+        return nullptr;
+    int producer = f->def[abi::ir_value(f, handle->name)].order;
+    if (producer < 0)
+        return nullptr;
+    const types::Operation *allocation = &f->op[producer];
+    return allocation->kind == types::HEAP_ALLOC || allocation->kind == types::HEAP_ALLOC_FIELDS ? allocation : nullptr;
+}
+
+static unsigned allocation_stride(const types::Operation *allocation)
+{
+    if (!allocation)
+        return 0;
+    const types::Value *stride = &allocation->args[1];
+    if (stride->name[0] || stride->data.integer <= 0 || stride->data.integer > 4294967295LL)
+        return 0;
+    return (unsigned)stride->data.integer;
+}
+
+/* A direct store must initialize the private frame slot on every entry. While
+   the loop runs, the slot can be read but cannot be rebound, released or aliased.
+   Every nonempty assignment must have the same known allocation stride to
+   use it instead of querying the runtime. */
+static int stable_heap_owner(types::Function *f, const types::IRDominance *dom, const unsigned char *member,
+                             const char *slot, unsigned preheader, HeapLoop *plan)
+{
+    int initialized = 0, uniform = 1;
+    unsigned stride = 0;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::Operation *op = &f->op[i];
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (abi::strcmp(inputs.values[a]->name, slot))
+                    continue;
+                if (inputs.values[a] != &op->args[0] || op->volatile_access)
+                    return 0;
+                if ((op->kind == types::LOAD || op->kind == types::HEAP_LOAD) && op->type == types::I64)
+                    continue;
+                if (member[b])
+                    return 0;
+                if (op->kind == types::HEAP_RELEASE)
+                    continue;
+                if (op->kind != types::STORE || op->type != types::I64)
+                    return 0;
+                if (!initialized)
+                    initialized = !entry_bypasses(dom, b, preheader);
+                if (op->args[1].name[0] || op->args[1].data.integer) {
+                    const types::Operation *allocation = heap_allocation(f, &op->args[1]);
+                    /* An allocation result is either null or a generation
+                       that already exists. It cannot first become live after
+                       a later call in the loop. */
+                    if (plan->check_alive && !allocation)
+                        return 0;
+                    if (uniform) {
+                        unsigned assigned = allocation_stride(allocation);
+                        uniform = assigned && (!stride || stride == assigned);
+                        stride = assigned;
+                    }
+                }
+            }
+        }
+    }
+    plan->stride = uniform ? stride : 0;
+    return initialized;
+}
+
+static int reserve_heap_loop(HeapLoop *plan, const types::Function *f)
+{
+    if (!plan->accesses)
+        return 0;
+    plan->blocks = f->blocks + 1 + plan->accesses;
+    unsigned checks = plan->check_alive ? 2 : 0;
+    plan->operations = f->operations + 4 + !plan->stride + (3 + checks) * plan->accesses;
+    plan->definitions = f->definitions + 3 + !plan->stride + (2 + checks) * plan->accesses;
+    return plan->blocks <= types::MAX_BLOCKS && plan->operations <= types::MAX_IR_OPS &&
+           plan->definitions <= types::MAX_VALUES;
+}
+
+static void scan_heap_loop_effects(HeapLoop *plan, const types::Function *f, const unsigned char *member)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        if (!member[b])
+            continue;
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::Kind kind = f->op[i].kind;
+            types::Kind machine = abi::ir_machine_kind(kind);
+            if ((machine == types::CALL || machine == types::ICALL) &&
+                kind != types::HEAP_AT && kind != types::HEAP_LENGTH)
+                ++plan->invalidating_calls;
+            plan->accesses_in_loop += kind == types::HEAP_AT;
+        }
+    }
+    plan->check_alive = plan->invalidating_calls != 0;
+}
+
+static int plan_heap_loop(HeapLoop *plan, types::Function *f, const types::IRGraph *g, unsigned header,
+                         const types::IRDominance *dom)
+{
+    unsigned char member[types::MAX_BLOCKS] = {0};
+    unsigned char tried[types::MAX_VALUES] = {0};
+    int entry = existing_preheader(g, header, dom);
+    if (entry < 0)
+        return 0;
+    abi::ir_loop_members(g, header, dom, member);
+    scan_heap_loop_effects(plan, f, member);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        if (!member[b])
+            continue;
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            const types::Operation *op = &f->op[i];
+            const types::Operation *load = heap_subscript_load(f, op, member);
+            if (!load)
+                continue;
+            unsigned id = (unsigned)abi::ir_value(f, load->args[0].name);
+            if (!plan->accesses) {
+                const types::Definition *slot = &f->def[id];
+                if (tried[id] || slot->order < 0 || f->op[slot->order].kind != types::ALLOC ||
+                    f->op[slot->order].size != 8)
+                    continue;
+                tried[id] = 1;
+                if (!stable_heap_owner(f, dom, member, slot->name, (unsigned)entry, plan))
+                    continue;
+                plan->slot = load->args[0];
+                plan->preheader = (unsigned)entry;
+                plan->alignment = f->op[slot->order].alignment;
+            }
+            if (!abi::strcmp(load->args[0].name, plan->slot.name)) {
+                plan->checked[i] = 1;
+                ++plan->accesses;
+            }
+        }
+    }
+    return reserve_heap_loop(plan, f);
+}
+
+enum { HEAP_VIEW_LENGTH, HEAP_VIEW_DATA, HEAP_VIEW_STRIDE, HEAP_VIEW_ALIVE, HEAP_VIEW_QUERY_COUNT };
+static const char *const heap_view_symbols[] = {
+    "__ccx_heap_length", "__ccx_heap_data", "__ccx_heap_stride", "__ccx_heap_alive",
+};
+static const types::Type heap_view_results[] = {types::I64, types::PTR, types::I64, types::I32};
+
+static int declare_heap_view(types::Module *m, source::Location loc, int dynamic_stride, int check_alive)
+{
+    unsigned char missing[HEAP_VIEW_QUERY_COUNT] = {0};
+    unsigned declarations = 0;
+    for (unsigned i = 0; i < HEAP_VIEW_QUERY_COUNT; ++i) {
+        if ((i == HEAP_VIEW_STRIDE && !dynamic_stride) || (i == HEAP_VIEW_ALIVE && !check_alive))
+            continue;
+        const char *symbol = heap_view_symbols[i];
+        int id = abi::ir_function(m, symbol);
+        if (id >= 0) {
+            const types::Function *f = m->functions[id];
+            if (f->internal || f->no_return || f->argc != 1 ||
+                f->result != heap_view_results[i] ||
+                f->def[0].type != types::I64 || f->def[0].byval.size || f->return_layout.size ||
+                f->def[0].narrow != types::ARG_DEFAULT)
+                return 0;
+        } else if (abi::ir_global(m, symbol) >= 0) {
+            return 0;
+        } else {
+            missing[i] = 1;
+            ++declarations;
+        }
+    }
+    if (m->count + declarations > types::MAX_FUNCS)
+        return 0;
+    for (unsigned i = 0; i < HEAP_VIEW_QUERY_COUNT; ++i) {
+        if (missing[i]) {
+            types::Function *f = abi::ir_append_function(m, loc);
+            f->declared = 1;
+            f->argc = 1;
+            f->result = heap_view_results[i];
+            abi::strcpy(f->name, heap_view_symbols[i]);
+            abi::ir_define_fresh(f, loc, "a0", types::I64, -1, -1);
+        }
+    }
+    return 1;
+}
+
+static types::Operation *append_operation(Rewrite *out, types::Kind kind, types::Type type, source::Location loc)
+{
+    types::Operation *op = &out->operations[out->op_count++];
+    abi::memset(op, 0, sizeof *op);
+    op->kind = kind;
+    op->type = type;
+    op->loc = loc;
+    return op;
+}
+
+static types::Value heap_value(const types::Function *f, unsigned *serial, source::Location loc)
+{
+    types::Value value = {loc, "", {0}};
+    do {
+        numbered_name(value.name, "ccx.heap.value.", (*serial)++);
+    } while (abi::ir_value(f, value.name) >= 0);
+    return value;
+}
+
+static void define_result(Rewrite *out, unsigned block, types::Type type, const char *name)
+{
+    types::Operation *op = &out->operations[out->op_count - 1];
+    types::Definition *def = &out->definitions[out->def_count];
+    abi::memset(def, 0, sizeof *def);
+    def->loc = op->loc;
+    def->type = type;
+    def->block = (int)block;
+    def->order = (int)out->op_count - 1;
+    abi::strcpy(def->name, name);
+    op->result = out->def_count++;
+}
+
+static void synthesize_operation(types::MetaPool *attributes, types::Operation *op, unsigned from)
+{
+    if (!attributes)
+        return;
+    op->anchor = abi::ir_meta_new_anchor(attributes, types::META_OPERATION, op->loc);
+    unsigned node = abi::ir_meta_origin_node(attributes, from);
+    if (node)
+        abi::ir_meta_attach_source(attributes, op->anchor, node, op->loc);
+    abi::ir_meta_synthesize(attributes, op->anchor);
+}
+
+enum {
+    FACT_LOWER = types::CHECK_LOWER, FACT_UPPER = types::CHECK_UPPER,
+    FACT_UNSIGNED = types::CHECK_UNSIGNED, FACT_BOTH = types::CHECK_WRAP, FACT_GUARD = 16
+};
+
+typedef struct {
+    types::MetaValue claim;
+    const types::Definition *definition;
+    const types::Operation *branch;
+    unsigned before, owner, mode;
+} FactCheck;
+
+typedef struct {
+    FactCheck *checks;
+    unsigned count, blocks, values;
+} FactAudit;
+
+static void record_fact_check(FactAudit *plan, const types::Function *f, const FactCheck *check)
+{
+    if (!plan->checks)
+        plan->checks = abi::host_resize(nullptr, (f->definitions + f->operations) * sizeof *plan->checks);
+    plan->checks[plan->count++] = *check;
+    unsigned bounds = !!(check->mode & FACT_LOWER) + !!(check->mode & FACT_UPPER);
+    plan->blocks += bounds ? bounds : 1;
+    plan->values += bounds;
+}
+
+static void plan_range_check(FactAudit *plan, const types::Function *f, const types::MetaPool *pool,
+                             const types::Definition *def, unsigned owner, unsigned before)
+{
+    const types::MetaValue *claim = abi::ir_meta_fact(pool, owner, "fact.range");
+    if (!claim)
+        return;
+    unsigned mode = abi::ir_check_range_mode(def->type, (types::int64_t)claim->a, (types::int64_t)claim->b);
+    if (mode) {
+        FactCheck check = {*claim, def, nullptr, before, owner, mode};
+        record_fact_check(plan, f, &check);
+    }
+}
+
+static void plan_fact_checks(FactAudit *plan, const types::Function *f, const types::MetaPool *pool)
+{
+    for (unsigned a = 0; a < f->argc; ++a)
+        plan_range_check(plan, f, pool, &f->def[a], f->def[a].anchor, f->block[0].first);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned a = 0; a < block->argc; ++a) {
+            const types::Definition *def = &f->def[block->param_base + a];
+            plan_range_check(plan, f, pool, def, def->anchor, block->first);
+        }
+        for (unsigned i = block->first; i < block->end; ++i) {
+            const types::Operation *op = &f->op[i];
+            if (defines_value(op)) {
+                const types::Definition *def = &f->def[op->result];
+                plan_range_check(plan, f, pool, def, def->anchor, i + 1);
+                plan_range_check(plan, f, pool, def, op->anchor, i + 1);
+            } else if (op->kind == types::CBR) {
+                const types::MetaValue *claim = abi::ir_meta_fact(pool, op->anchor, "fact.guard");
+                if (claim) {
+                    FactCheck check = {*claim, nullptr, op, i, op->anchor, FACT_GUARD};
+                    record_fact_check(plan, f, &check);
+                }
+            }
+        }
+    }
+}
+
+static void fact_block_name(const types::Function *f, char *name, unsigned *serial)
+{
+    do {
+        numbered_name(name, "ccx.fact.block.", (*serial)++);
+    } while (abi::ir_block(f, name) >= 0);
+}
+
+static types::Value fact_value(const types::Function *f, unsigned *serial, source::Location loc)
+{
+    types::Value value = {loc, "", {0}};
+    do {
+        numbered_name(value.name, "ccx.fact.value.", (*serial)++);
+    } while (abi::ir_value(f, value.name) >= 0);
+    return value;
+}
+
+static types::Value compare_fact_bound(Rewrite *out, const types::Function *f, const FactCheck *check,
+                                      unsigned block, unsigned *serial, const types::Value *value, unsigned upper)
+{
+    const types::Definition *def = check->definition;
+    unsigned uns = (check->mode & FACT_UNSIGNED) || (upper && (check->mode & FACT_BOTH));
+    types::Operation *cmp = append_operation(out, types::COMPARE, def->type, def->loc);
+    abi::strcpy(cmp->name, uns ? "lt.u" : "lt.s");
+    cmp->args[upper] = *value;
+    cmp->args[!upper] = (types::Value){def->loc, "", {signed_value(upper ? check->claim.b : check->claim.a,
+                                                                        def->type == types::I32 ? 32 : 64)}};
+    synthesize_operation(out->attributes, cmp, check->owner);
+    types::Value result = fact_value(f, serial, def->loc);
+    define_result(out, block, types::I32, result.name);
+    return result;
+}
+
+static void fact_branch(Rewrite *out, const FactCheck *check, types::Block *current,
+                        const types::Value *condition, types::Type type, const char *yes, const char *no)
+{
+    types::Operation *branch = append_operation(out, types::CBR, type, condition->loc);
+    branch->args[0] = *condition;
+    abi::strcpy(branch->payload.edges[0].label, yes);
+    abi::strcpy(branch->payload.edges[1].label, no);
+    synthesize_operation(out->attributes, branch, check->owner);
+    current->end = out->op_count;
+}
+
+static void open_fact_block(const Rewrite *out, types::Block *block, const char *label, source::Location loc)
+{
+    *block = (types::Block){0};
+    block->loc = loc;
+    abi::strcpy(block->name, label);
+    block->first = out->op_count;
+}
+
+static unsigned write_fact_check(Rewrite *out, const types::Function *f, const FactCheck *check, types::Block *result,
+                                 const char *trap, unsigned block, unsigned *serial, const types::Value *scratch)
+{
+    int guard = check->mode == FACT_GUARD;
+    source::Location loc = guard ? check->branch->loc : check->definition->loc;
+    types::Type type = guard ? check->branch->type : check->definition->type;
+    types::Value value = {loc, "", {0}};
+    if (guard)
+        value = check->branch->args[0];
+    else
+        abi::strcpy(value.name, check->definition->name);
+    /* The analysis that inferred an input claim must not fold its own audit.
+       Reload from a private object at full width, including for narrow values. */
+    if (scratch) {
+        types::Operation *store = append_operation(out, types::STORE, type, loc);
+        store->args[0] = *scratch;
+        store->args[1] = value;
+        store->volatile_access = 1;
+        synthesize_operation(out->attributes, store, check->owner);
+        types::Operation *load = append_operation(out, types::LOAD, type, loc);
+        load->args[0] = *scratch;
+        load->volatile_access = 1;
+        synthesize_operation(out->attributes, load, check->owner);
+        value = fact_value(f, serial, loc);
+        define_result(out, block, type, value.name);
+    }
+    char success[types::NAME_SIZE];
+    fact_block_name(f, success, serial);
+    if (guard) {
+        int wanted = check->claim.a != 0;
+        fact_branch(out, check, &result[block++], &value, type, wanted ? success : trap, wanted ? trap : success);
+    } else {
+        unsigned bounds = check->mode & (FACT_LOWER | FACT_UPPER);
+        if (bounds == (FACT_LOWER | FACT_UPPER)) {
+            int wrap = (check->mode & FACT_BOTH) != 0;
+            char upper[types::NAME_SIZE];
+            fact_block_name(f, upper, serial);
+            types::Value invalid = compare_fact_bound(out, f, check, block, serial, &value, 0);
+            fact_branch(out, check, &result[block++], &invalid, types::I32, wrap ? upper : trap, wrap ? success : upper);
+            open_fact_block(out, &result[block], upper, loc);
+            bounds = FACT_UPPER;
+        }
+        types::Value invalid = compare_fact_bound(out, f, check, block, serial, &value, bounds == FACT_UPPER);
+        fact_branch(out, check, &result[block++], &invalid, types::I32, trap, success);
+    }
+    open_fact_block(out, &result[block], success, loc);
+    return block;
+}
+
+static void consume_audited_facts(types::Module *m, const FactAudit *plan)
+{
+    for (unsigned i = 0; i < plan->count; ++i) {
+        const FactCheck *check = &plan->checks[i];
+        abi::ir_meta_clear_fact(m->attributes, check->owner, check->mode == FACT_GUARD ? "fact.guard" : "fact.range");
+    }
+}
+
+static int audit_function_facts(types::Module *m, types::Function *f, const FactAudit *plan, int protect)
+{
+    unsigned blocks = f->blocks + plan->blocks + 1, operations = f->operations + plan->blocks + plan->values + 1;
+    unsigned definitions = f->definitions + plan->values;
+    if (protect) {
+        operations += 2 * plan->count + 1;
+        definitions += plan->count + 1;
+    }
+    if (blocks > types::MAX_BLOCKS || operations > types::MAX_IR_OPS || definitions > types::MAX_VALUES)
+        return 0;
+    Rewrite out = {0};
+    out.attributes = m->attributes;
+    out.reserve(f, operations, definitions, abi::host_has_fast_memcpy());
+    types::Block *result = abi::host_resize(nullptr, blocks * sizeof *result);
+    unsigned next = 0, point = 0, serial = 0;
+    types::Value scratch = {0};
+    char trap[types::NAME_SIZE];
+    fact_block_name(f, trap, &serial);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *current = &result[next];
+        *current = f->block[b];
+        current->first = out.op_count;
+        out.parameters(f, current, next);
+        if (protect && !b) {
+            types::Operation *allocation = append_operation(&out, types::ALLOC, types::PTR, f->loc);
+            allocation->size = 8;
+            allocation->alignment = 8;
+            synthesize_operation(out.attributes, allocation, 0);
+            scratch = fact_value(f, &serial, f->loc);
+            define_result(&out, next, types::PTR, scratch.name);
+        }
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            while (point < plan->count && plan->checks[point].before == i)
+                next = write_fact_check(&out, f, &plan->checks[point++], result, trap, next, &serial,
+                                        protect ? &scratch : nullptr);
+            out.operation(f, next, i);
+        }
+        result[next++].end = out.op_count;
+    }
+    result[next] = (types::Block){0};
+    result[next].loc = f->loc;
+    abi::strcpy(result[next].name, trap);
+    result[next].first = out.op_count;
+    types::Operation *failure = append_operation(&out, types::UNREACHABLE, types::VOID, f->loc);
+    synthesize_operation(out.attributes, failure, 0);
+    result[next].end = out.op_count;
+    abi::host_resize(f->block, 0);
+    f->block = result;
+    f->blocks = f->block_capacity = blocks;
+    out.replace(f);
+    consume_audited_facts(m, plan);
+    return 1;
+}
+
+/* Compact checks preserve the original operation positions at the IR limits.
+   A function that already contains semantic checks must retain those positions. */
+static void retain_audit_checks(types::Module *m, types::Function *f, const FactAudit *plan)
+{
+    types::IRCheck *prior = f->checks;
+    unsigned count = f->check_count, next = 0;
+    f->checks = nullptr;
+    f->check_count = f->check_capacity = 0;
+    for (unsigned i = 0; i < plan->count; ++i) {
+        const FactCheck *input = &plan->checks[i];
+        while (next < count && prior[next].before <= input->before)
+            *abi::ir_append_check(f) = prior[next++];
+        types::IRCheck *check = abi::ir_append_check(f);
+        check->before = input->before;
+        if (input->mode == FACT_GUARD) {
+            check->kind = input->claim.a ? types::CHECK_TRUE : types::CHECK_FALSE;
+            check->type = input->branch->type;
+            check->value = input->branch->args[0];
+        } else {
+            check->kind = types::CHECK_RANGE;
+            check->type = input->definition->type;
+            check->value.loc = input->definition->loc;
+            abi::strcpy(check->value.name, input->definition->name);
+            check->lower = (types::int64_t)input->claim.a;
+            check->upper = (types::int64_t)input->claim.b;
+        }
+    }
+    while (next < count)
+        *abi::ir_append_check(f) = prior[next++];
+    abi::host_resize(prior, 0);
+    consume_audited_facts(m, plan);
+}
+
+static void audit_facts(types::Module *m, const types::Target *target, void *context)
+{
+    (void)target;
+    (void)context;
+    if (!m->attributes)
+        return;
+    for (unsigned i = 0; i < m->count; ++i) {
+        types::Function *f = m->functions[i];
+        if (f->declared)
+            continue;
+        FactAudit plan = {0};
+        plan_fact_checks(&plan, f, m->attributes);
+        if (plan.count && (f->check_count || !audit_function_facts(m, f, &plan, 1)))
+            retain_audit_checks(m, f, &plan);
+        abi::host_resize(plan.checks, 0);
+    }
+}
+
+static void heap_view_snapshot(Rewrite *out, const HeapLoop *plan, unsigned block, const types::Value *view,
+                               const types::Value *handle, types::MetaPool *attributes, source::Location loc)
+{
+    types::Operation *load = append_operation(out, types::HEAP_LOAD, types::I64, loc);
+    load->args[0] = plan->slot;
+    load->alignment = plan->alignment;
+    synthesize_operation(attributes, load, 0);
+    define_result(out, block, types::I64, handle->name);
+    /* Snapshot queries do not trap on an empty owner. A call in the loop can
+       move the handle table while the owner and its payload remain live. */
+    unsigned fields = plan->stride ? HEAP_VIEW_STRIDE : HEAP_VIEW_ALIVE;
+    for (unsigned i = 0; i < fields; ++i) {
+        types::Operation *call = append_operation(out, i == HEAP_VIEW_LENGTH ? types::HEAP_LENGTH : types::CALL,
+                                                  heap_view_results[i], loc);
+        abi::strcpy(call->name, heap_view_symbols[i]);
+        call->argc = 1;
+        call->args[0] = *handle;
+        synthesize_operation(attributes, call, 0);
+        define_result(out, block, call->type, view[i].name);
+    }
+}
+
+static void heap_block_name(const types::Function *f, char *label, unsigned *serial)
+{
+    do {
+        numbered_name(label, "ccx.heap.checked.", (*serial)++);
+    } while (abi::ir_block(f, label) >= 0);
+}
+
+static void rewrite_heap_loop(types::Function *f, const HeapLoop *plan, types::Module *module, int fast_memcpy)
+{
+    Rewrite out = {0};
+    types::MetaPool *attributes = module->attributes;
+    unsigned next = 0, serial = 0;
+    types::Block *blocks = abi::host_resize(nullptr, plan->blocks * sizeof *blocks);
+    types::Block trap = {0};
+    types::Value view[HEAP_VIEW_ALIVE];
+    trap.loc = f->block[plan->preheader].loc;
+    /* A predecessor need not be stored before its successors in the IR. */
+    for (unsigned i = 0; i < HEAP_VIEW_ALIVE; ++i)
+        view[i] = heap_value(f, &serial, trap.loc);
+    if (plan->stride)
+        view[HEAP_VIEW_STRIDE] = (types::Value){trap.loc, "", {plan->stride}};
+    out.reserve(f, plan->operations, plan->definitions, fast_memcpy);
+    heap_block_name(f, trap.name, &serial);
+    types::Value handle = heap_value(f, &serial, trap.loc);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        block.first = out.op_count;
+        out.parameters(f, &block, next);
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            const types::Operation *access = &f->op[i];
+            source::Location loc = access->loc;
+            if (b == plan->preheader && i + 1 == f->block[b].end)
+                heap_view_snapshot(&out, plan, next, view, &handle, attributes, loc);
+            if (!plan->checked[i]) {
+                out.operation(f, next, i);
+                continue;
+            }
+
+            types::Operation *cmp = append_operation(&out, types::COMPARE, types::I64, loc);
+            abi::strcpy(cmp->name, "lt.u");
+            cmp->args[0] = access->args[1];
+            cmp->args[1] = view[HEAP_VIEW_LENGTH];
+            synthesize_operation(attributes, cmp, access->anchor);
+            types::Value in_range = heap_value(f, &serial, loc);
+            define_result(&out, next, types::I32, in_range.name);
+            if (plan->check_alive) {
+                /* A call can retire the handle without writing its frame
+                   slot. A live generation still has the snapshotted payload
+                   and stride. Test it at the original access. */
+                types::Operation *check = append_operation(&out, types::CALL, types::I32, loc);
+                abi::strcpy(check->name, heap_view_symbols[HEAP_VIEW_ALIVE]);
+                check->argc = 1;
+                check->args[0] = handle;
+                synthesize_operation(attributes, check, access->anchor);
+                types::Value alive = heap_value(f, &serial, loc);
+                define_result(&out, next, types::I32, alive.name);
+                types::Operation *both = append_operation(&out, types::BINARY, types::I32, loc);
+                abi::strcpy(both->name, "and.i32");
+                both->args[0] = in_range;
+                both->args[1] = alive;
+                synthesize_operation(attributes, both, access->anchor);
+                in_range = heap_value(f, &serial, loc);
+                define_result(&out, next, types::I32, in_range.name);
+            }
+            types::Operation *branch = append_operation(&out, types::CBR, types::I32, loc);
+            branch->args[0] = in_range;
+            synthesize_operation(attributes, branch, access->anchor);
+            heap_block_name(f, branch->payload.edges[0].label, &serial);
+            abi::strcpy(branch->payload.edges[1].label, trap.name);
+            block.end = out.op_count;
+            blocks[next++] = block;
+            block = (types::Block){0};
+            block.loc = loc;
+            block.first = out.op_count;
+            abi::strcpy(block.name, branch->payload.edges[0].label);
+
+            types::Operation *scale = append_operation(&out, types::BINARY, types::I64, loc);
+            abi::strcpy(scale->name, "mul.wrap.i64");
+            scale->args[0] = access->args[1];
+            scale->args[1] = view[HEAP_VIEW_STRIDE];
+            synthesize_operation(attributes, scale, access->anchor);
+            types::Value offset = heap_value(f, &serial, loc);
+            define_result(&out, next, types::I64, offset.name);
+            types::Operation *address = append_operation(&out, types::PTRADD, types::PTR, loc);
+            abi::strcpy(address->name, "add.wrap.i64");
+            address->args[0] = view[HEAP_VIEW_DATA];
+            address->args[1] = offset;
+            synthesize_operation(attributes, address, access->anchor);
+            define_result(&out, next, types::PTR, f->def[access->result].name);
+        }
+        block.end = out.op_count;
+        blocks[next++] = block;
+    }
+    trap.first = out.op_count;
+    types::Operation *failure = append_operation(&out, types::UNREACHABLE, types::VOID, trap.loc);
+    synthesize_operation(attributes, failure, 0);
+    trap.end = out.op_count;
+    abi::ir_meta_mark_cold_block(module, &trap);
+    blocks[next++] = trap;
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->blocks = f->block_capacity = next;
+    out.replace(f);
+}
+
+static int has_heap_access(const types::Function *f)
+{
+    for (unsigned i = 0; i < f->operations; ++i)
+        if (f->op[i].kind == types::HEAP_AT)
+            return 1;
+    return 0;
+}
+
+static int hoist_heap_view(types::Function *f, PassState *state, const types::IRGraph *g,
+                           const LoopOrder *loops, int restored)
+{
+    if (!state->heap_views || !has_heap_access(f))
+        return 0;
+    const types::IRDominance *dom = nullptr;
+    for (unsigned b = 1; b < f->blocks; ++b) {
+        types::Block *header = &f->block[b];
+        if (!loops->header[b] ||
+            abi::ir_meta_loop_count(state->attributes, header->anchor, types::LOOP_TRANSFORM_HEAP_VIEW) >= HEAP_VIEW_LIMIT)
+            continue;
+        if (!dom)
+            dom = analyze_dominance(&state->flow, g);
+        HeapLoop plan = {0};
+        if (plan_heap_loop(&plan, f, g, b, dom)) {
+            /* The retry must eliminate a runtime call from the access path.
+               With one access and one invalidating call, neither placement
+               earns a snapshot that only exchanges one runtime call for another. */
+            if (plan.check_alive && (restored || (plan.accesses_in_loop == 1 && plan.invalidating_calls == 1)))
+                continue;
+            if (plan.check_alive && state->target && !abi::target_rule(state->target, "and.i32.reg"))
+                continue;
+            if (!declare_heap_view(state->module, f->loc, !plan.stride, plan.check_alive))
+                return 0;
+            abi::ir_meta_count_loop_transform(state->attributes, header, types::LOOP_TRANSFORM_HEAP_VIEW);
+            rewrite_heap_loop(f, &plan, state->module, state->fast_memcpy);
+            state->attributes = state->module->attributes;
+            preserve_analyses(&state->flow, 0);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+enum { BOUND_VERSIONS = 3, BOUND_BLOCKS = 8, BOUND_GROWTH = 48 };
+
+typedef struct {
+    unsigned head, preheader, exit, exit_edge, check, valid_edge;
+    unsigned blocks, operations, definitions, live_count;
+    const types::Value *limit, *length;
+    types::uint16_t order[BOUND_BLOCKS];
+    unsigned char member[types::MAX_BLOCKS];
+    types::uint16_t live[types::MAX_ARGS];
+} BoundLoop;
+
+static const types::Operation *unsigned_bound(const types::Function *f, const types::Operation *term,
+                                               unsigned char *inverted)
+{
+    if (term->kind != types::CBR || !term->args[0].name[0])
+        return nullptr;
+    const types::Operation *cmp = branch_predicate(f, &term->args[0], inverted);
+    return cmp && cmp->type == types::I64 && !abi::strcmp(cmp->name, "lt.u") ? cmp : nullptr;
+}
+
+static int bare_trap(const types::Function *f, const types::Block *block)
+{
+    return block->end - block->first == 1 && f->op[block->first].kind == types::UNREACHABLE;
+}
+
+static int heap_view_length(const types::Function *f, const types::Value *length)
+{
+    if (!length->name[0])
+        return 0;
+    int order = f->def[abi::ir_value(f, length->name)].order;
+    return order >= 0 && f->op[order].kind == types::HEAP_LENGTH;
+}
+
+/* Follow a single-entry chain, allowing a single bounds branch whose other
+   successor immediately traps. The checked copy retains every operation. */
+static int bound_loop_shape(BoundLoop *plan, const types::Function *f, const types::IRGraph *g,
+                             const types::Operation *test, unsigned body_edge)
+{
+    unsigned slot = 2 * plan->head + body_edge;
+    unsigned current = g->target[slot] - 1;
+    plan->order[0] = (types::uint16_t)plan->head;
+    plan->member[plan->head] = 1;
+    plan->blocks = 1;
+    while (current != plan->head) {
+        const types::Block *block = &f->block[current];
+        const types::Operation *term = &f->op[block->end - 1];
+        unsigned edge = 0;
+        if (!current || plan->blocks == BOUND_BLOCKS || g->incoming[current] != slot + 1 || g->next[slot])
+            return 0;
+        if (term->kind != types::BR) {
+            unsigned char inverted = 0;
+            const types::Operation *cmp = unsigned_bound(f, term, &inverted);
+            if (!cmp || heap_view_length(f, &cmp->args[1]) || plan->length ||
+                !same_value(&test->args[0], &cmp->args[0]) ||
+                same_value(&test->args[1], &cmp->args[1]))
+                return 0;
+            const types::Block *trap = &f->block[g->target[2 * current + (inverted ^ 1)] - 1];
+            if (!bare_trap(f, trap))
+                return 0;
+            plan->check = current;
+            plan->valid_edge = edge = inverted;
+            plan->length = &cmp->args[1];
+        }
+        plan->order[plan->blocks++] = (types::uint16_t)current;
+        plan->member[current] = 1;
+        slot = 2 * current + edge;
+        current = g->target[slot] - 1;
+    }
+    unsigned first = g->incoming[plan->head], second = g->next[first - 1];
+    if (!plan->length || !second || g->next[second - 1])
+        return 0;
+    /* The traversed backedge is one of the two predecessors. Other edges
+       from the chain lead only to the normal exit or the trap. */
+    plan->preheader = ((first == slot + 1 ? second : first) - 1) / 2;
+    return !g->target[2 * plan->preheader + 1];
+}
+
+/* A dedicated preheader introduced on a later -O1 pass can still have the
+   original version dispatch as its only predecessor. */
+static int is_bounds_fallback(const BoundLoop *plan, const types::Function *f, const types::IRGraph *g)
+{
+    unsigned incoming = g->incoming[plan->preheader];
+    unsigned char inverted = 0;
+    if (!incoming)
+        return 0;
+    unsigned slot = incoming - 1;
+    if (g->next[slot])
+        return 0;
+    const types::Block *pred = &f->block[slot / 2];
+    const types::Operation *cmp = unsigned_bound(f, &f->op[pred->end - 1], &inverted);
+    return cmp && slot % 2 == inverted &&
+           same_value(&cmp->args[0], plan->length) && same_value(&cmp->args[1], plan->limit);
+}
+
+static int reserve_bound_copy(BoundLoop *plan, const types::Function *f, unsigned operations, unsigned definitions)
+{
+    plan->operations = f->operations + operations + 1;
+    plan->definitions = f->definitions + definitions + plan->live_count;
+    return operations <= BOUND_GROWTH && f->blocks + plan->blocks <= types::MAX_BLOCKS &&
+           plan->operations <= types::MAX_IR_OPS && plan->definitions <= types::MAX_VALUES;
+}
+
+static int plan_bound_loop(BoundLoop *plan, const types::Function *f, const types::IRGraph *g, unsigned head)
+{
+    const types::Block *header = &f->block[head];
+    unsigned char inverted = 0;
+    const types::Operation *test = unsigned_bound(f, &f->op[header->end - 1], &inverted);
+    if (!test || !test->args[0].name[0])
+        return 0;
+    const types::Definition *index = &f->def[abi::ir_value(f, test->args[0].name)];
+    if (index->block != (int)head || index->order != -1)
+        return 0;
+    plan->head = head;
+    plan->exit_edge = inverted ^ 1;
+    unsigned exit_slot = 2 * head + plan->exit_edge;
+    plan->exit = g->target[exit_slot] - 1;
+    if (!plan->exit || g->incoming[plan->exit] != exit_slot + 1 || g->next[exit_slot])
+        return 0;
+    plan->limit = &test->args[1];
+    if (!bound_loop_shape(plan, f, g, test, inverted) || is_bounds_fallback(plan, f, g))
+        return 0;
+    /* The single-entry chain from the preheader to the check has no intervening
+       external block. Verified operands defined outside the chain are available
+       at the incoming branch. */
+    const types::Value *bounds[] = {plan->limit, plan->length};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (bounds[i]->name[0]) {
+            int owner = f->def[abi::ir_value(f, bounds[i]->name)].block;
+            if (owner >= 0 && plan->member[owner])
+                return 0;
+        }
+    }
+
+    unsigned copied = 0, defs = 1, max_live = types::MAX_ARGS - f->block[plan->exit].argc;
+    unsigned char escaping[types::MAX_VALUES] = {0};
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        if (plan->member[b]) {
+            copied += block->end - block->first;
+            defs += block->argc;
+            for (unsigned i = block->first; i < block->end; ++i) {
+                if (f->op[i].kind == types::ALLOC)
+                    return 0;
+                defs += defines_value(&f->op[i]);
+            }
+        } else {
+            /* In the cleaned CFG, escaping values must be available even on
+               the zero-trip exit from the header. Pass them through that exit. */
+            for (unsigned i = block->first; i < block->end; ++i) {
+                types::OperationInputs inputs;
+                abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+                for (unsigned j = 0; j < inputs.count; ++j) {
+                    const types::Value *value = inputs.values[j];
+                    if (!value->name[0])
+                        continue;
+                    unsigned id = (unsigned)abi::ir_value(f, value->name);
+                    if (id < f->argc || !plan->member[f->def[id].block] || escaping[id])
+                        continue;
+                    if (plan->live_count == max_live)
+                        return 0;
+                    escaping[id] = 1;
+                    plan->live[plan->live_count++] = (types::uint16_t)id;
+                }
+            }
+        }
+    }
+    return reserve_bound_copy(plan, f, copied, defs);
+}
+
+typedef struct {
+    unsigned labels[types::MAX_BLOCKS], fast[types::MAX_VALUES], checked[types::MAX_VALUES], condition;
+} BoundNames;
+
+static unsigned next_bound_name(const types::Function *f, unsigned *serial)
+{
+    char name[types::NAME_SIZE];
+    do {
+        numbered_name(name, "ccx.bound.value.", ++*serial);
+    } while (abi::ir_value(f, name) >= 0);
+    return *serial;
+}
+
+static void bound_name(char *name, const BoundNames *names, unsigned id, int clone)
+{
+    unsigned serial = clone ? names->fast[id] : names->checked[id];
+    if (serial)
+        numbered_name(name, "ccx.bound.value.", serial);
+}
+
+static void write_bound_block(Rewrite *out, types::Block *block, const types::Function *f,
+                               const types::IRGraph *g, const BoundLoop *plan, const BoundNames *names,
+                               unsigned b, unsigned next, int clone)
+{
+    *block = f->block[b];
+    if (clone) {
+        numbered_name(block->name, "ccx.bound.fast.", names->labels[b]);
+        block->anchor = abi::ir_meta_clone(out->attributes, block->anchor, 0, block->loc);
+    }
+    block->first = out->op_count;
+    out->parameters(f, block, next);
+    if (plan->member[b])
+        for (unsigned a = 0; a < block->argc; ++a) {
+            types::Definition *parameter = &out->definitions[block->param_base + a];
+            parameter->anchor = abi::ir_meta_copy_anchor(out->attributes, parameter->anchor, clone, parameter->loc);
+            bound_name(parameter->name, names, f->block[b].param_base + a, clone);
+        }
+    if (b == plan->exit) {
+        /* Keep the original SSA names for uses beyond the merged exit. */
+        for (unsigned a = 0; a < plan->live_count; ++a) {
+            types::Definition *value = &out->definitions[out->def_count++];
+            *value = f->def[plan->live[a]];
+            value->block = (int)next;
+            value->order = -1;
+            value->anchor = abi::ir_meta_clone(out->attributes, value->anchor, 0, value->loc);
+        }
+        block->argc += plan->live_count;
+    }
+
+    unsigned end = f->block[b].end;
+    for (unsigned i = f->block[b].first; i < end; ++i) {
+        if (b == plan->preheader && i + 1 == end) {
+            types::Operation *cmp = append_operation(out, types::COMPARE, types::I64, f->op[i].loc);
+            char name[types::NAME_SIZE];
+            numbered_name(name, "ccx.bound.value.", names->condition);
+            abi::strcpy(cmp->name, "lt.u");
+            cmp->args[0] = *plan->length;
+            cmp->args[1] = *plan->limit;
+            define_result(out, next, types::I32, name);
+        }
+        out->operation(f, next, i);
+        types::Operation *op = &out->operations[out->op_count - 1];
+        if (plan->member[b]) {
+            op->anchor = abi::ir_meta_copy_anchor(out->attributes, op->anchor, clone, op->loc);
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (unsigned j = 0; j < inputs.count; ++j) {
+                types::Value *value = inputs.values[j];
+                if (value->name[0])
+                    bound_name(value->name, names, (unsigned)abi::ir_value(f, value->name), clone);
+            }
+            if (defines_value(op)) {
+                types::Definition *definition = &out->definitions[op->result];
+                definition->anchor = abi::ir_meta_copy_anchor(out->attributes, definition->anchor, clone, definition->loc);
+                bound_name(definition->name, names, f->op[i].result, clone);
+            }
+        }
+    }
+
+    types::Operation *term = &out->operations[out->op_count - 1];
+    if (clone) {
+        for (unsigned e = 0; e < edge_count(term); ++e) {
+            unsigned dest = g->target[2 * b + e] - 1;
+            if (plan->member[dest])
+                numbered_name(term->payload.edges[e].label, "ccx.bound.fast.", names->labels[dest]);
+        }
+        if (b == plan->check) {
+            abi::ir_meta_rewrite(out->attributes, term->anchor);
+            abi::ir_meta_fold_edges(out->attributes, term, 1U << plan->valid_edge);
+            term->payload.edges[0] = term->payload.edges[plan->valid_edge];
+            term->kind = types::BR;
+        }
+    } else if (b == plan->preheader) {
+        abi::ir_meta_split_edge(out->attributes, term);
+        term->kind = types::CBR;
+        term->type = types::I32;
+        numbered_name(term->args[0].name, "ccx.bound.value.", names->condition);
+        abi::ir_copy_edge(&out->operand_pool, &term->payload.edges[1], &term->payload.edges[0]);
+        numbered_name(term->payload.edges[1].label, "ccx.bound.fast.", names->labels[plan->head]);
+    }
+    if (b == plan->head) {
+        types::Edge *edge = &term->payload.edges[plan->exit_edge];
+        unsigned next = edge->argc;
+        abi::ir_resize_edge(&out->operand_pool, edge, next + plan->live_count);
+        for (unsigned a = 0; a < plan->live_count; ++a) {
+            unsigned id = plan->live[a];
+            types::Value *value = &edge->args[next + a];
+            *value = (types::Value){f->def[id].loc, "", {0}};
+            bound_name(value->name, names, id, clone);
+        }
+    }
+    block->end = out->op_count;
+}
+
+static void apply_bound_loop(types::Function *f, const types::IRGraph *g, const BoundLoop *plan, PassState *state)
+{
+    BoundNames names = {0};
+    char label[types::NAME_SIZE];
+    unsigned blocks = f->blocks + plan->blocks, serial = 0, label_serial = 0, next = 0;
+    for (unsigned i = 0; i < plan->blocks; ++i) {
+        do {
+            numbered_name(label, "ccx.bound.fast.", ++label_serial);
+        } while (abi::ir_block(f, label) >= 0);
+        names.labels[plan->order[i]] = label_serial;
+    }
+    for (unsigned id = f->argc; id < f->definitions; ++id)
+        if (plan->member[f->def[id].block])
+            names.fast[id] = next_bound_name(f, &serial);
+    for (unsigned a = 0; a < plan->live_count; ++a)
+        names.checked[plan->live[a]] = next_bound_name(f, &serial);
+    names.condition = next_bound_name(f, &serial);
+
+    Rewrite out = {0};
+    types::Block *result = abi::host_resize(nullptr, blocks * sizeof *result);
+    out.attributes = state->attributes;
+    out.reserve(f, plan->operations, plan->definitions, state->fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        write_bound_block(&out, &result[next], f, g, plan, &names, b, next, 0);
+        ++next;
+        if (b != plan->preheader)
+            continue;
+        /* Lay out the fast loop in execution order immediately after dispatch. */
+        for (unsigned i = 0; i < plan->blocks; ++i) {
+            write_bound_block(&out, &result[next], f, g, plan, &names, plan->order[i], next, 1);
+            ++next;
+        }
+    }
+    abi::host_resize(f->block, 0);
+    f->block = result;
+    f->blocks = f->block_capacity = next;
+    out.replace(f);
+}
+
+static int version_bound_loop(types::Function *f, PassState *state, const types::IRGraph *g, const LoopOrder *loops)
+{
+    unsigned b;
+    for (b = 0; b < f->blocks; ++b)
+        if (bare_trap(f, &f->block[b]))
+            break;
+    if (b == f->blocks)
+        return 0;
+    for (unsigned i = 0; i < f->blocks; ++i) {
+        unsigned head = loops->order[i];
+        types::Block *header = &f->block[head];
+        if (!head || !loops->header[head] ||
+            abi::ir_meta_loop_count(state->attributes, header->anchor, types::LOOP_TRANSFORM_VERSION) >= BOUND_VERSIONS)
+            continue;
+        BoundLoop plan = {0};
+        if (plan_bound_loop(&plan, f, g, head)) {
+            abi::ir_meta_count_loop_transform(state->attributes, header, types::LOOP_TRANSFORM_VERSION);
+            apply_bound_loop(f, g, &plan, state);
+            preserve_analyses(&state->flow, 0);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned optimize_loop_regions(types::Function *f, PassState *state)
+{
+    ControlFlowAnalysis *analysis = &state->flow;
+    int changed = 0;
+    profile_loop_phase(state->loop_profile, LOOP_NORMALIZE);
+    if (!optimize_loops(f, state, &changed))
+        goto finished;
+    const types::IRGraph *graph = analyze_loop_graph(analysis, f);
+    if (!graph->may_loop)
+        goto finished;
+    const LoopOrder *loops = analyze_loop_order(analysis, graph);
+    profile_loop_phase(state->loop_profile, LOOP_UNROLL);
+    while (unroll_fixed_loop(f, state, graph, loops)) {
+        changed = 1;
+        if (!optimize_loops(f, state, &changed))
+            goto finished;
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    profile_loop_phase(state->loop_profile, LOOP_HEAP_VIEWS);
+    int hoisted = 0, restored = 0;
+    for (;;) {
+        if (hoist_heap_view(f, state, graph, loops, restored)) {
+            changed = hoisted = 1;
+            abi::memset(state->removed, 0, sizeof state->removed);
+            preserve_analyses(analysis, clean_control_flow(f, state, restored ? CLEAN_PARAMETERS : CLEAN_FORWARDERS));
+        } else {
+            if (!hoisted || restored || !has_heap_access(f))
+                break;
+            /* Cleaning an earlier view can thread empty preheaders. Use
+               existing placements first, then rebuild entries for leftovers. */
+            restored = restore_preheaders(f, state, graph, loops);
+            if (!restored)
+                break;
+        }
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    profile_loop_phase(state->loop_profile, LOOP_ADDRESSES);
+    if (hoisted && !restored && has_indexed_address(f) && restore_preheaders(f, state, graph, loops)) {
+        restored = 1;
+        graph = analyze_loop_graph(analysis, f);
+        loops = analyze_loop_order(analysis, graph);
+    }
+    unsigned addresses = reduce_loop_addresses(f, state, graph, loops);
+    if (addresses)
+        changed = 1;
+    if (restored || addresses) {
+        abi::memset(state->removed, 0, sizeof state->removed);
+        unsigned cleanup = (restored || addresses == ADDRESS_EMPTIED) ? CLEAN_FORWARDERS : CLEAN_PARAMETERS;
+        preserve_analyses(analysis, clean_control_flow(f, state, cleanup));
+        if (addresses == ADDRESS_EMPTIED && !optimize_loops(f, state, &changed))
+            goto finished;
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+    profile_loop_phase(state->loop_profile, LOOP_BOUNDS);
+    while (version_bound_loop(f, state, graph, loops)) {
+        changed = 1;
+        abi::memset(state->removed, 0, sizeof state->removed);
+        preserve_analyses(analysis, simplify_control_flow(f, state));
+        graph = analyze_loop_graph(analysis, f);
+        if (!graph->may_loop)
+            goto finished;
+        loops = analyze_loop_order(analysis, graph);
+    }
+finished:
+    if (changed) {
+        profile_loop_phase(state->loop_profile, LOOP_CLEANUP);
+        preserve_analyses(analysis, clean_changed_values(f, state, CLEAN_PARAMETERS));
+    }
+    profile_loop_phase(state->loop_profile, LOOP_PHASES);
+    return PRESERVE_CONTROL_FLOW;
+}
