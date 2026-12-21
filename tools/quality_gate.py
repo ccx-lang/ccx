@@ -46,7 +46,7 @@ MIN_BRANCHES = 70
 # native mutants that replaced min-integer (parse.ccx) and immediate-upper-bound (target.ccx) to
 # be killed.
 MUTATIONS = (
-    ("object-alignment", "code.ccx", "(data->size + alignment - 1) & ~((types::size_t)alignment - 1)",
+    ("object-alignment", "code/finish.ccx", "(data->size + alignment - 1) & ~((types::size_t)alignment - 1)",
      "data->size", "data"),
     ("bare-entry-option", "object.ccx", "slot = &options->entry;", "slot = &options->layout;", "bare-options"),
     ("bare-target-option", "object.ccx", "if (!bare)\n        return 0;", "if (bare)\n        return 0;", "bare-options"),
@@ -919,7 +919,7 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
     ])
     for label, old, new in cases:
         branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
-        original = ROOT / "src" / {"coverage-inline-true": "code.ccx", "coverage-logical-right": "c/expressions.ccx",
+        original = ROOT / "src" / {"coverage-inline-true": "code/emit.ccx", "coverage-logical-right": "c/expressions.ccx",
                                    "coverage-constant-edge": "c/lowering.ccx",
                                    "coverage-source-end": "c/lowering.ccx"}.get(label, "build.ccx")
         text = original.read_text()

@@ -1,0 +1,572 @@
+module ccx.code;
+
+extern "C" void code_reset(types::Code *code)
+{
+    unsigned i;
+    for (i = 0; i < types::STORAGE_COUNT; ++i)
+        abi::host_resize(code->data[i].bytes, 0);
+    abi::memset(code->data, 0, sizeof code->data);
+    code->size = 0;
+    code->entry_size = 0;
+    code->fix_count = 0;
+    code->data_fix_count = 0;
+    code->text_alignment = 0;
+    abi::host_resize(code->hot_loops, 0);
+    code->hot_loops = nullptr;
+    code->hot_loop_count = 0;
+}
+
+extern "C" void code_start(types::Code *code, const types::Target *target)
+{
+    source::Location loc = {0};
+    Emitter e = {0};
+    e.code = code;
+    e.target = target;
+    e.emit("call", loc, 0, 0);
+    e.emit("exit.code", loc, 0, 0);
+    e.emit("exit", loc, 0, 0);
+    code->entry_size = code->size;
+}
+
+extern "C" void code_rv64_virt_start(types::Code *code, const types::Target *target, source::Location loc,
+                             unsigned stack, unsigned bss_start, unsigned bss_end, unsigned boot)
+{
+    Emitter e = {0};
+    const types::Rule *add = required(target, "add.wrap.i64.imm", loc);
+    const types::Rule *sub = required(target, "sub.wrap.i64.reg", loc);
+    unsigned address = target->scratch[0], cursor = target->scratch[1], remaining = target->scratch[2];
+    types::size_t loop, done;
+    e.code = code;
+    e.target = target;
+    /* FIX_OBJECT in forward() emits addr.high/addr.low into scratch[0]. */
+    e.forward(loc, stack, types::FIX_OBJECT);
+    e.emit_rule(add, loc, target->stack, address, 0, 0);
+    e.forward(loc, bss_start, types::FIX_OBJECT);
+    e.emit_rule(add, loc, cursor, address, 0, 0);
+    e.forward(loc, bss_end, types::FIX_OBJECT);
+
+    /* Test before storing so an empty BSS writes nothing. Byte stores handle
+       a BSS whose size is not a multiple of an RV64 word. */
+    loop = code->size;
+    e.emit_rule(sub, loc, remaining, address, cursor, 0);
+    done = code->size;
+    e.emit("branch.zero", loc, remaining, 0);
+    e.emit("mem.store.i8", loc, 0, cursor);
+    e.emit_rule(add, loc, cursor, cursor, 1, 0);
+    e.emit("jump", loc, (types::int64_t)loop - (types::int64_t)code->size, 0);
+    e.patch("branch.zero", loc, done, code->size, remaining, 1);
+    e.forward(loc, boot, types::FIX_CALL);
+
+    /* The board application owns shutdown. An entry that returns stays here. */
+    e.emit("jump", loc, 0, 0);
+}
+
+extern "C" void code_patch_call(types::Code *code, const types::Target *target, source::Location loc, types::size_t from, types::size_t to)
+{
+    Emitter e = {0};
+    const types::Rule *rule = required(target, "call", loc);
+    e.code = code;
+    e.target = target;
+    if (rule->count == 2)
+        e.patch_split(rule, loc, from, to);
+    else
+        e.patch("call", loc, from, to, 0, 0);
+}
+
+extern "C" void code_bind_main(types::Code *code, const types::Target *target, const types::Function *main)
+{
+    types::size_t entry = main->offset;
+    source::Location loc = main->loc;
+    if (main->result != types::I32 || (main->argc &&
+        (main->argc != 2 || main->def[0].type != types::I32 || main->def[1].type != types::PTR ||
+         main->def[1].byval.size)))
+        abi::fail(loc, "executable entry requires main() or main(i32, ptr) returning i32", nullptr);
+    if (main->argc) {
+        Emitter e = {0};
+        if (target->registers.argc < 2)
+            abi::fail(loc, "executable entry requires two argument registers", target->name);
+        /* Keep the return address set by _start's call to this trampoline. */
+        e.code = code;
+        e.target = target;
+        entry = code->size;
+        e.emit("entry.argc", loc, target->registers.args[0], target->stack);
+        e.emit("entry.argv", loc, target->registers.args[1], target->stack);
+        {
+            types::size_t jump = code->size;
+            const types::Rule *long_jump = abi::target_rule(target, "jump.long");
+            if (long_jump && !e.encodes("jump", loc, (types::int64_t)main->offset - (types::int64_t)jump, 0, 0)) {
+                e.emit_rule(long_jump, loc, 0, 0, 0, 0);
+                e.patch_split(long_jump, loc, jump, main->offset);
+            } else {
+                e.emit("jump", loc, 0, 0);
+                e.patch("jump", loc, jump, main->offset, 0, 0);
+            }
+        }
+    }
+    abi::code_patch_call(code, target, loc, 0, entry);
+}
+
+static void bind_syscall(types::Code *code, const types::Target *target, types::Function *f, source::Location loc)
+{
+    Emitter e = {0};
+    unsigned arg;
+    if (!f->declared || (abi::strcmp(f->name, "__ccx_syscall6") &&
+                         abi::strcmp(f->name, "__ccx_syscall6_raw")))
+        return;
+    if (f->result != types::I64 || f->argc != 7)
+        abi::fail(loc, "invalid runtime syscall signature", f->name);
+    for (arg = 0; arg < f->argc; ++arg)
+        if (f->def[arg].type != types::I64)
+            abi::fail(loc, "invalid runtime syscall signature", f->name);
+    if (target->registers.argc < f->argc && !(target->syscall_stack && target->registers.argc == 6))
+        abi::fail(loc, "target cannot pass runtime syscall arguments", target->name);
+    e.code = code;
+    e.target = target;
+    f->offset = code->size;
+    e.emit("syscall.number", loc, target->syscall_stack ? 0 : target->registers.args[6], 0);
+    e.emit("syscall.enter", loc, 0, 0);
+    e.emit("return", loc, 0, 0);
+    f->size = code->size - f->offset;
+    f->declared = 0;
+}
+
+extern "C" void code_bind_runtime(types::Code *code, const types::Target *target, types::Module *m)
+{
+    unsigned i;
+    for (i = 0; i < code->fix_count; ++i) {
+        const types::Fixup *fix = &code->fixups[i];
+        if (fix->kind == types::FIX_CALL || fix->kind == types::FIX_SHORT_CALL ||
+            fix->kind == types::FIX_FUNCTION_ADDRESS)
+            bind_syscall(code, target, m->functions[fix->target], fix->loc);
+    }
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        if (fix->function)
+            bind_syscall(code, target, m->functions[fix->target], fix->loc);
+    }
+}
+
+static void address_words(const types::Target *target, source::Location loc, unsigned char out[8],
+                          types::int64_t destination, types::int64_t place)
+{
+    types::int64_t unit = 1L << target->addr_low_bits;
+    types::int64_t high, low;
+    types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0]};
+    if (target->page_address) {
+        high = destination / unit - place / unit;
+        low = destination % unit;
+    } else {
+        split_offset(destination - place, unit, &high, &low);
+    }
+    operands[1] = high;
+    abi::put_le(out, abi::target_word(target, required(target, "addr.high", loc), operands, loc), 4);
+    operands[1] = low;
+    abi::put_le(out + 4, abi::target_word(target, required(target, "addr.low", loc), operands, loc), 4);
+}
+
+extern "C" void code_patch_address(const types::Target *target, source::Location loc, unsigned char *bytes,
+                                    types::int64_t destination, types::int64_t place)
+{
+    if (target->rip_address) {
+        const types::Rule *rule = required(target, "addr.high", loc);
+        types::int64_t operands[types::MAX_OPERANDS] = {target->scratch[0], destination - place};
+        if (target->pc_end)
+            operands[1] -= abi::target_bytes(target, rule);
+        abi::target_encode(target, rule, operands, loc, bytes);
+    } else {
+        address_words(target, loc, bytes, destination, place);
+    }
+}
+
+extern "C" void code_check_address(const types::Target *target, source::Location loc, const unsigned char *bytes)
+{
+    unsigned char expected[8];
+    unsigned width = target->rip_address ? abi::target_bytes(target, required(target, "addr.high", loc)) : 8;
+    code_patch_address(target, loc, expected, target->rip_address && target->pc_end ? width : 0, 0);
+    if (abi::memcmp(expected, bytes, width))
+        abi::fail(loc, "invalid instructions in address relocation pair", nullptr);
+}
+
+extern "C" int code_address_addend_fits(types::uint64_t address, types::int64_t addend)
+{
+    types::uint64_t result = address + (types::uint64_t)addend;
+    return addend < 0 ? result <= address : result >= address;
+}
+
+extern "C" types::uint64_t code_address_addend(source::Location loc, types::uint64_t address, types::int64_t addend)
+{
+    if (!code_address_addend_fits(address, addend))
+        abi::fail(loc, "data relocation address overflows", nullptr);
+    return address + (types::uint64_t)addend;
+}
+
+static types::size_t symbol_address(const types::Module *module, source::Location loc, unsigned target,
+                             int function, types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
+{
+    if (function) {
+        const types::Function *f = module->functions[target];
+        if (f->declared)
+            abi::fail(loc, "undefined linked symbol", f->name);
+        return text + f->offset;
+    } else {
+        const types::Global *g = &module->globals[target];
+        if (g->declared)
+            abi::fail(loc, "undefined linked symbol", g->name);
+        if (g->link_absolute)
+            return g->offset;
+        return storage[g->storage] + g->offset;
+    }
+}
+
+extern "C" void code_resolve(types::Code *code, const types::Target *target, const types::Module *module,
+                  types::size_t base, types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
+{
+    unsigned i;
+    for (i = 0; i < code->fix_count; ++i) {
+        const types::Fixup *fix = &code->fixups[i];
+        types::size_t destination = symbol_address(module, fix->loc, fix->target, fix->kind != types::FIX_OBJECT,
+                                            text, storage);
+        if (fix->kind == types::FIX_CALL) {
+            abi::code_patch_call(code, target, fix->loc, fix->offset, destination - text);
+        } else if (fix->kind == types::FIX_SHORT_CALL) {
+            Emitter e = {0};
+            e.code = code;
+            e.target = target;
+            e.patch("call.short", fix->loc, fix->offset, destination - text, 0, 0);
+        } else if (target->rip_address) {
+            Emitter e = {0};
+            e.code = code;
+            e.target = target;
+            e.patch("addr.high", fix->loc, fix->offset, destination - text, target->scratch[0], 1);
+        } else {
+            address_words(target, fix->loc, code->bytes + fix->offset, (types::int64_t)(base + destination),
+                          (types::int64_t)(base + text + fix->offset));
+        }
+    }
+}
+
+extern "C" void code_add_data_fixup(types::Code *code, const types::Target *target, types::DataFixup fix)
+{
+    const unsigned char zero[8] = {0};
+    types::Data *data = &code->data[fix.storage];
+    unsigned i;
+    if (!target->absolute_reloc_supported)
+        abi::fail(fix.loc, "target lacks an absolute data relocation", target->name);
+    if (fix.function && fix.addend)
+        abi::fail(fix.loc, "function pointer relocation cannot have an addend", nullptr);
+    if (fix.storage == types::BSS || fix.offset > data->size || data->size - fix.offset < sizeof zero)
+        abi::fail(fix.loc, "absolute data relocation exceeds section size", nullptr);
+    if (abi::memcmp(data->bytes + fix.offset, zero, sizeof zero))
+        abi::fail(fix.loc, "data relocation requires zero initial bytes", nullptr);
+    if (code->data_fix_count == types::MAX_DATA_RELOCS)
+        abi::fail(fix.loc, "too many linked data relocations", nullptr);
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *other = &code->data_fixups[i];
+        if (other->storage == fix.storage && other->offset < fix.offset + sizeof zero &&
+            fix.offset < other->offset + sizeof zero)
+            abi::fail(fix.loc, "overlapping absolute data relocations", nullptr);
+    }
+    code->data_fixups[code->data_fix_count++] = fix;
+}
+
+extern "C" void code_resolve_data(types::Code *code, const types::Module *module, types::uint64_t base,
+                       types::size_t text, const types::size_t storage[types::STORAGE_COUNT])
+{
+    unsigned i;
+    for (i = 0; i < code->data_fix_count; ++i) {
+        const types::DataFixup *fix = &code->data_fixups[i];
+        types::size_t address = symbol_address(module, fix->loc, fix->target, fix->function,
+                                        text, storage);
+        abi::put_le(code->data[fix->storage].bytes + fix->offset,
+                    code_address_addend(fix->loc, base + address, fix->addend), 8);
+    }
+}
+
+extern "C" types::size_t code_data(types::Code *code, types::Storage storage, source::Location loc, const unsigned char *bytes,
+                 types::size_t size, unsigned alignment)
+{
+    types::Data *data = &code->data[storage];
+    types::size_t offset = (data->size + alignment - 1) & ~((types::size_t)alignment - 1);
+    types::size_t limit = storage == types::BSS ? types::MAX_GLOBAL_SIZE : types::MAX_INITIALIZED_DATA;
+    if (offset > limit || size > limit - offset)
+        abi::fail(loc, "global storage exceeds section size limit", abi::ir_storage_name(storage));
+    if (alignment > data->alignment)
+        data->alignment = alignment;
+    if (storage != types::BSS && size) {
+        if (offset + size > data->capacity) {
+            types::size_t next = data->capacity ? data->capacity * 2 : 256;
+            if (next < offset + size)
+                next = offset + size;
+            data->bytes = abi::host_resize(data->bytes, next);
+            data->capacity = next;
+        }
+        abi::memset(data->bytes + data->size, 0, offset - data->size);
+        if (bytes)
+            abi::memcpy(data->bytes + offset, bytes, size);
+        else
+            abi::memset(data->bytes + offset, 0, size);
+    }
+    data->size = offset + size;
+    return offset;
+}
+
+enum { LOOP_TEXT_ALIGNMENT = 16, LOOP_PAD_WIDTH = 4 };
+
+static unsigned optional_rule_bytes(const types::Target *target, const char *name)
+{
+    const types::Rule *rule = abi::target_rule(target, name);
+    return rule ? abi::target_bytes(target, rule) : 0;
+}
+
+static unsigned loop_alignment_reserve(const types::Target *target)
+{
+    if (target->format == types::OBJECT_MACHO)
+        return target->import_count * optional_rule_bytes(target, "import.stub");
+    unsigned jump = optional_rule_bytes(target, "jump");
+    unsigned long_jump = optional_rule_bytes(target, "jump.long");
+    return optional_rule_bytes(target, "entry.argc") + optional_rule_bytes(target, "entry.argv") +
+           (jump > long_jump ? jump : long_jump) +
+           2 * (optional_rule_bytes(target, "syscall.number") + optional_rule_bytes(target, "syscall.enter") +
+                optional_rule_bytes(target, "return"));
+}
+
+/* A local branch keeps its displacement when both endpoints move together.
+   ADR, ADRP and literal loads require a relocation in the public subset. */
+extern "C" int code_local_aarch64_branch(unsigned instruction, unsigned offset, unsigned first, unsigned end)
+{
+    unsigned field, bits;
+    if ((instruction & 0x7c000000U) == 0x14000000U) {
+        field = instruction & 0x03ffffffU;
+        bits = 26;
+    } else if ((instruction & 0xff000000U) == 0x54000000U || (instruction & 0x7e000000U) == 0x34000000U) {
+        field = (instruction >> 5) & 0x7ffffU;
+        bits = 19;
+    } else if ((instruction & 0x7e000000U) == 0x36000000U) {
+        field = (instruction >> 5) & 0x3fffU;
+        bits = 14;
+    } else {
+        return (instruction & 0x1f000000U) != 0x10000000U && (instruction & 0x3b000000U) != 0x18000000U;
+    }
+    unsigned sign = 1U << (bits - 1);
+    types::int64_t destination = offset + ((types::int64_t)(field ^ sign) - sign) * 4;
+    return destination >= first && destination < end;
+}
+
+extern "C" unsigned code_text_delta(const types::TextShift *moves, unsigned count, unsigned offset)
+{
+    unsigned first = 0, last = count;
+    while (first < last) {
+        unsigned middle = first + (last - first) / 2;
+        if (moves[middle].offset <= offset)
+            first = middle + 1;
+        else
+            last = middle;
+    }
+    return first ? moves[first - 1].shift : 0;
+}
+
+extern "C" int code_loop_alignment_preserves_relocations(const types::Target *target)
+{
+    if (!branch_growth_preserves_relocations(target, LOOP_PAD_WIDTH))
+        return 0;
+    if (target->format == types::OBJECT_MACHO)
+        return 1;
+    /* The Linux argv trampoline may jump back across the whole text. */
+    const types::Rule *jump = abi::target_rule(target, "jump");
+    const types::int64_t args[types::MAX_OPERANDS] = {-types::MAX_NATIVE_CODE};
+    return jump && abi::target_fits(target, jump, args);
+}
+
+extern "C" int code_apply_loop_alignment(types::Code *code, const types::Module *m, const types::Target *target,
+                                types::MetaMap *map, unsigned *heads)
+{
+    unsigned shift = 0;
+    for (unsigned i = 0; i < m->count; ++i) {
+        if (heads[i])
+            shift += (0U - (heads[i] - 1 + shift)) & (LOOP_TEXT_ALIGNMENT - 1);
+        heads[i] = shift;
+    }
+    if (code->size + shift + loop_alignment_reserve(target) > types::MAX_NATIVE_CODE ||
+        !code_loop_alignment_preserves_relocations(target))
+        return 0;
+    /* A negative addend can underflow depending on the final symbol address.
+       Keep the original layout so a hint cannot change that diagnostic. */
+    for (unsigned i = 0; i < m->relocation_count; ++i)
+        if (m->relocations[i].addend < 0)
+            return 0;
+
+    unsigned char nop[LOOP_PAD_WIDTH];
+    const types::int64_t args[types::MAX_OPERANDS] = {0};
+    abi::target_encode(target, &target->rules.entries[target->optimization.loop_pad - 1], args,
+                       (source::Location){0}, nop);
+    types::MetaMapRange *rows = map ? map->ranges.data : nullptr;
+    unsigned fix = code->fix_count, range = map ? map->ranges.count : 0;
+    /* Move whole functions from the end so their local branches keep their
+       displacements. Fixups and map ranges are grouped in emission order. */
+    for (unsigned i = m->count; i && heads[i - 1]; --i) {
+        types::Function *f = m->functions[i - 1];
+        if (f->declared)
+            continue;
+        unsigned delta = heads[i - 1], previous = i > 1 ? heads[i - 2] : 0;
+        unsigned start = (unsigned)f->offset;
+        for (unsigned end = start + (unsigned)f->size; end > start; --end)
+            code->bytes[end - 1 + delta] = code->bytes[end - 1];
+        for (unsigned at = start + previous; at < start + delta; at += LOOP_PAD_WIDTH)
+            abi::memcpy(code->bytes + at, nop, LOOP_PAD_WIDTH);
+        while (fix && code->fixups[fix - 1].offset >= start)
+            code->fixups[--fix].offset += delta;
+        while (range && rows[range - 1].first >= start) {
+            --range;
+            rows[range].first += delta;
+            rows[range].end += delta;
+        }
+        f->offset += delta;
+    }
+    code->size += shift;
+    code->text_alignment = LOOP_TEXT_ALIGNMENT;
+    return 1;
+}
+
+static void compile_native(types::Code *code, types::Module *m, const types::Target *target,
+                           int executable, int relocatable, int linked_macho, types::MetaMap *map,
+                           unsigned **deferred_heads)
+{
+    Emitter e = {0};
+    MachineFunction machine = {0};
+    MachineBranch branches[types::MAX_BLOCKS];
+    CallLayouts layouts = {0};
+    unsigned *loop_heads = nullptr;
+    unsigned i;
+    int main_id = -1;
+    e.code = code;
+    e.target = target;
+    e.machine = &machine;
+    e.optimization = m->optimization;
+    int align_loops = deferred_heads || linked_macho == 1 || (executable && !abi::strcmp(target->os, "linux"));
+    int hot_loop_alignment = linked_macho == 2 && m->optimization == types::OPT_BASIC &&
+        target->text_align == 4 && !target->rip_address && target->optimization.loop_pad &&
+        code_loop_alignment_preserves_relocations(target);
+    int try_spill_splits = m->optimization == types::OPT_BASIC && !abi::strcmp(target->arch, "aarch64") &&
+        target->text_align == 4 && machine_layout_supported(target, SPILL_TRIAL_TEXT_LIMIT) && split_transfers_fit(target);
+    if (!executable && !relocatable && m->global_count)
+        abi::fail((source::Location){0}, "raw code output does not include global storage; use ELF output", nullptr);
+    if (executable) {
+        main_id = abi::ir_function(m, "main");
+        if (main_id < 0 || m->functions[main_id]->declared || m->functions[main_id]->internal)
+            abi::fail((source::Location){0}, "missing main definition", nullptr);
+        abi::code_start(code, target);
+    }
+    for (i = 0; i < m->count; ++i) {
+        e.function = m->functions[i];
+        if (e.function->declared)
+            continue;
+        types::size_t start = code->size;
+        unsigned first_fix = code->fix_count;
+        unsigned first_anchor = machine.next_anchor;
+        types::MetaBuffer *loops = map ? map->loops : nullptr;
+        unsigned loop_start = loops ? loops->count : 0;
+        e.reserve = e.frame = e.save_link = 0;
+        e.frame_slots.split_mode = try_spill_splits ? SPILL_PLAN : SPILL_SKIP;
+        machine_reset(&machine);
+        types::HotLoop hot_loop = {0};
+        unsigned loop_head = e.generate(m, branches, &layouts, loops,
+                                        deferred_heads != nullptr, hot_loop_alignment ? &hot_loop : nullptr);
+        /* The only extra fixups are local transfers. Measure the trial before
+           encoding so the optimization cannot grow the function's text. */
+        if (e.frame_slots.split_count && code->fix_count <= types::MAX_FIXUPS - 2 * e.function->blocks) {
+            types::size_t ordinary_end = code->size;
+            for (unsigned mode = SPILL_TRIAL; mode <= SPILL_SKIP; ++mode) {
+                code->size = start;
+                code->fix_count = first_fix;
+                if (loops)
+                    loops->count = loop_start;
+                e.reserve = e.frame = e.save_link = 0;
+                e.frame_slots.split_mode = mode;
+                machine_reset(&machine);
+                machine.next_anchor = first_anchor;
+                hot_loop = (types::HotLoop){0};
+                loop_head = e.generate(m, branches, &layouts, loops,
+                                       deferred_heads != nullptr, hot_loop_alignment ? &hot_loop : nullptr);
+                if (code->size <= ordinary_end)
+                    break;
+            }
+        }
+        if (hot_loop.size) {
+            if (!code->hot_loops)
+                code->hot_loops = abi::host_resize(nullptr, m->count * sizeof *code->hot_loops);
+            code->hot_loops[code->hot_loop_count++] = hot_loop;
+        }
+        machine_select_fusions(&machine, target);
+        machine_select_wide_immediates(&machine, target);
+        machine_encode(&machine, target, code->bytes);
+        if (map && !map->loops)
+            machine_map(&machine, target, map);
+        if (align_loops && loop_head) {
+            if (!loop_heads) {
+                loop_heads = abi::host_resize(nullptr, m->count * sizeof *loop_heads);
+                abi::memset(loop_heads, 0, m->count * sizeof *loop_heads);
+            }
+            loop_heads[i] = loop_head;
+        }
+    }
+    if (deferred_heads) {
+        *deferred_heads = loop_heads;
+    } else if (loop_heads) {
+        code_apply_loop_alignment(code, m, target, map, loop_heads);
+        abi::host_resize(loop_heads, 0);
+    }
+    machine_release(&machine);
+    abi::host_resize(layouts.direct, 0);
+    if (executable)
+        abi::code_bind_main(code, target, m->functions[main_id]);
+    for (i = 0; i < m->global_count; ++i) {
+        types::Global *g = &m->globals[i];
+        if (!g->declared)
+            g->offset = abi::code_data(code, g->storage, g->loc, g->initial, g->size, g->alignment);
+    }
+    for (i = 0; i < m->relocation_count; ++i) {
+        const types::DataRelocation *reloc = &m->relocations[i];
+        const types::Global *g = &m->globals[abi::ir_global(m, reloc->object)];
+        int id = abi::ir_global(m, reloc->symbol);
+        int function = id < 0;
+        if (function)
+            id = abi::ir_function(m, reloc->symbol);
+        abi::code_add_data_fixup(code, target, (types::DataFixup){reloc->loc, g->offset + reloc->offset,
+                            g->storage, (unsigned)id, function, reloc->addend});
+    }
+    if (executable)
+        abi::code_bind_runtime(code, target, m);
+    if (!executable && !relocatable) {
+        const types::size_t storage[types::STORAGE_COUNT] = {0};
+        abi::code_resolve(code, target, m, 0, 0, storage);
+    }
+}
+
+extern "C" void compile_elf_alignment_plan(types::Code *code, types::Module *m, const types::Target *target,
+                                     types::MetaMap *map, unsigned **heads)
+{
+    compile_native(code, m, target, 0, 1, 0, map, heads);
+}
+
+extern "C" void compile_macho_executable(types::Code *code, types::Module *m, const types::Target *target,
+                                          types::MetaMap *map)
+{
+    compile_native(code, m, target, 0, 1, 1, map, nullptr);
+}
+
+extern "C" void compile_macho_build_object(types::Code *code, types::Module *m, const types::Target *target,
+                                             types::MetaMap *map)
+{
+    compile_native(code, m, target, 0, 1, 2, map, nullptr);
+}
+
+extern "C" void compile_with_meta_map(types::Code *code, types::Module *m, const types::Target *target,
+                                      int executable, int relocatable, types::MetaMap *map)
+{
+    compile_native(code, m, target, executable, relocatable, 0, map, nullptr);
+}
+
+extern "C" void compile(types::Code *code, types::Module *m, const types::Target *target, int executable, int relocatable)
+{
+    compile_with_meta_map(code, m, target, executable, relocatable, nullptr);
+}

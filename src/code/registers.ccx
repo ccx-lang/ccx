@@ -1,0 +1,852 @@
+module ccx.code;
+
+/* A contiguous interval can include blocks where a parameter's old value is
+   dead. Check the defining block's remaining instructions and the live-in sets to
+   distinguish that from a value needed along a different successor. */
+static int parameter_live_after_result(const types::Function *f, const LiveBlock *blocks,
+                                       const types::Definition *definition, unsigned last_block, unsigned parameter)
+{
+    unsigned first = (unsigned)definition->block;
+    unsigned word = parameter / 64;
+    types::uint64_t bit = 1ULL << (parameter % 64);
+    if (live_out(blocks, &blocks[first], word) & bit)
+        return 1;
+    for (unsigned b = first + 1; b <= last_block; ++b)
+        if ((blocks[b].in[word] | blocks[b].def[word]) & bit)
+            return 1;
+    for (unsigned i = (unsigned)definition->order + 1; i < f->block[first].end; ++i) {
+        types::OperationInputs inputs;
+        abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+        for (unsigned a = 0; a < inputs.count; ++a)
+            if (is_definition(inputs.values[a], parameter))
+                return 1;
+    }
+    return 0;
+}
+
+impl MachineCopyCoalescing {
+    int can_coalesce(unsigned id, unsigned parameter, types::uint64_t preserved)
+    {
+        unsigned old = self->locations[id].reg_index, destination = self->locations[parameter].reg_index;
+        const LiveInterval *result = &self->intervals[id];
+        if (!old || !destination || old == destination ||
+            (result->across_call && !(preserved & (1ULL << (destination - 1)))))
+            return 0;
+
+        if (!self->indexed) {
+            for (unsigned i = 0; i < self->count; ++i) {
+                unsigned index = self->locations[i].reg_index;
+                if (index) {
+                    self->intervals[i].next = self->assigned[index - 1];
+                    self->assigned[index - 1] = i + 1;
+                }
+            }
+            self->indexed = 1;
+        }
+
+        /* Only the copy destination may overlap the result's interval. */
+        for (unsigned other = self->assigned[destination - 1]; other; other = self->intervals[other - 1].next) {
+            const LiveInterval *occupant = &self->intervals[other - 1];
+            if (other != parameter + 1 && occupant->last >= result->first && occupant->first <= result->last)
+                return 0;
+        }
+        return 1;
+    }
+
+    void coalesce(unsigned id, unsigned parameter)
+    {
+        LiveInterval *result = &self->intervals[id];
+        unsigned old = self->locations[id].reg_index, destination = self->locations[parameter].reg_index;
+        unsigned *link = &self->assigned[old - 1];
+        while (*link != id + 1)
+            link = &self->intervals[*link - 1].next;
+        *link = result->next;
+        result->next = self->assigned[destination - 1];
+        self->assigned[destination - 1] = id + 1;
+        self->locations[id].reg_index = destination;
+    }
+}
+
+static void coalesce_call_results(const types::Function *f, const LiveBlock *blocks,
+                                  LiveInterval *intervals, ValueLocation *locations,
+                                  types::uint64_t preserved)
+{
+    MachineCopyCoalescing copies = {intervals, locations, {0}, f->definitions, 0};
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        unsigned end = f->block[b].end - 1;
+        const types::Operation *term = &f->op[end];
+        for (unsigned e = 0; e < blocks[b].count; ++e) {
+            const types::Edge *edge = &term->payload.edges[e];
+            unsigned base = f->block[blocks[b].successors[e]].param_base;
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                unsigned parameter = base + a;
+                if (!edge->args[a].name[0])
+                    continue;
+                unsigned id = (unsigned)edge->args[a].data.definition - 1;
+                const LiveInterval *result = &intervals[id];
+                const types::Definition *definition = &f->def[id];
+                if (result->uses != 1 || definition->order < 0 ||
+                    !call_operation(&f->op[definition->order]) ||
+                    result->first != 4 * (unsigned)definition->order + 2 ||
+                    result->last != 4 * end + 1)
+                    continue;
+                if (copies.can_coalesce(id, parameter, preserved) &&
+                    !parameter_live_after_result(f, blocks, definition, b, parameter))
+                    copies.coalesce(id, parameter);
+            }
+        }
+    }
+}
+
+static void machine_select_loop_constants(Emitter *emitter, const LiveBlock *blocks,
+                                          types::uint64_t free_registers, const BinaryFusion *fusions);
+
+static int leaf_may_repeat(const LiveBlock *blocks, unsigned count)
+{
+    int may_loop = 0;
+    for (unsigned b = 0; b < count; ++b) {
+        if (blocks[b].last_call)
+            return 0;
+        for (unsigned e = 0; e < blocks[b].count; ++e)
+            may_loop |= blocks[b].successors[e] <= b;
+    }
+    return may_loop;
+}
+
+static int block_repeats(const LiveBlock *blocks, unsigned start)
+{
+    unsigned char visited[types::MAX_BLOCKS] = {0};
+    types::uint16_t pending[types::MAX_BLOCKS];
+    unsigned count = 1;
+    pending[0] = (types::uint16_t)start;
+    for (unsigned i = 0; i < count; ++i) {
+        const LiveBlock *block = &blocks[pending[i]];
+        for (unsigned e = 0; e < block->count; ++e) {
+            unsigned next = block->successors[e];
+            if (next == start)
+                return 1;
+            if (!visited[next]) {
+                visited[next] = 1;
+                pending[count++] = (types::uint16_t)next;
+            }
+        }
+    }
+    return 0;
+}
+
+/* A store for a definition or a reload for an external operand repeats
+   when its block can reach itself. Live-through values alone do not spill
+   inside that block. */
+static int select_loop_spills(const types::Function *f, const LiveBlock *blocks,
+                              const LiveInterval *intervals, const ValueLocation *locations,
+                              types::uint64_t *selected)
+{
+    types::uint64_t spilled[LIVE_WORDS] = {0};
+    unsigned words = (f->definitions + 63) / 64;
+    int found = 0;
+    for (unsigned id = 0; id < f->definitions; ++id)
+        if (!locations[id].reg_index && !intervals[id].elided && !stack_object(f, id))
+            spilled[id / 64] |= 1ULL << (id % 64);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int repeats = -1;
+        for (unsigned w = 0; w < words; ++w) {
+            types::uint64_t candidates = (blocks[b].def[w] | blocks[b].use[w]) & spilled[w];
+            if (!candidates)
+                continue;
+            if (repeats < 0)
+                repeats = block_repeats(blocks, b);
+            if (!repeats)
+                break;
+            selected[w] |= candidates;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+enum { FLOW_ONE = 1024, FLOW_ENTRY = 256, FLOW_LIMIT = 1 << 22, FLOW_ROUNDS = 80 };
+enum { FLOW_PREFERENCES, FLOW_SPILL_COSTS, FLOW_HOT_LOOPS };
+
+typedef struct {
+    unsigned share[types::MAX_BLOCKS], executions[types::MAX_BLOCKS];
+    types::uint16_t loop_end[types::MAX_BLOCKS];
+    types::uint16_t dispatch_end[types::MAX_BLOCKS];
+    unsigned char depth[types::MAX_BLOCKS], preference[types::MAX_BLOCKS];
+    unsigned char trapped[types::MAX_BLOCKS];
+    int ready, nested, guided;
+} BlockFrequency;
+
+/* The outgoing edge remaining in the innermost natural loop takes priority
+   over an exit. Record depth separately to keep the nested allocation trigger. */
+static void loop_edge_weights(BlockFrequency *flow, const types::IRGraph *graph, const types::IRDominance *dominance)
+{
+    unsigned innermost[types::MAX_BLOCKS] = {0};
+    for (unsigned header = 0; header < graph->blocks; ++header) {
+        for (unsigned e = graph->incoming[header]; e; e = graph->next[e - 1]) {
+            if (!abi::ir_dominates(dominance, header, (e - 1) / 2))
+                continue;
+            unsigned char member[types::MAX_BLOCKS] = {0};
+            abi::ir_loop_members(graph, header, dominance, member);
+            unsigned size = 0, first = header, end = header + 1;
+            for (unsigned b = 0; b < graph->blocks; ++b) {
+                if (!member[b] || !dominance->first[b])
+                    continue;
+                ++size;
+                if (b < first)
+                    first = b;
+                if (b >= end)
+                    end = b + 1;
+            }
+            if (first == header) {
+                if (size == end - first)
+                    flow->loop_end[header] = (types::uint16_t)end;
+                unsigned dispatch = header;
+                while (dispatch + 1 < end && member[dispatch + 1] &&
+                       graph->target[2 * dispatch] == dispatch + 2 && !graph->target[2 * dispatch + 1])
+                    ++dispatch;
+                unsigned yes = graph->target[2 * dispatch], no = graph->target[2 * dispatch + 1];
+                if (no && member[yes - 1] && member[no - 1])
+                    flow->dispatch_end[header] = (types::uint16_t)(dispatch + 1);
+            }
+            for (unsigned b = 0; b < graph->blocks; ++b) {
+                if (!member[b] || !dominance->first[b])
+                    continue;
+                if (flow->depth[b] < 4)
+                    ++flow->depth[b];
+                flow->nested |= flow->depth[b] > 1;
+                unsigned yes = graph->target[2 * b], no = graph->target[2 * b + 1];
+                if (!no || member[yes - 1] == member[no - 1] ||
+                    (innermost[b] && innermost[b] <= size))
+                    continue;
+                innermost[b] = size;
+                flow->share[b] = member[yes - 1] ? 7 * FLOW_ONE / 8 : FLOW_ONE / 8;
+            }
+            break;
+        }
+    }
+}
+
+static unsigned scaled_share(types::uint64_t first, types::uint64_t second)
+{
+    /* Ratios from text IR and feedback can use the full unsigned width. */
+    while ((first | second) >> 32) {
+        first = (first >> 1) + (first & 1);
+        second = (second >> 1) + (second & 1);
+    }
+    types::uint64_t total = first + second;
+    unsigned share = (unsigned)((first * FLOW_ONE + total / 2) / total);
+    if (!share && first)
+        return 1;
+    return share == FLOW_ONE && second ? FLOW_ONE - 1 : share;
+}
+
+static const types::Operation *condition_compare(const types::Function *f, const types::Value *value)
+{
+    if (!value->name[0])
+        return nullptr;
+    int order = f->def[value->data.definition - 1].order;
+    return order >= 0 && f->op[order].kind == types::COMPARE ? &f->op[order] : nullptr;
+}
+
+/* Work back from explicit traps. An exit to a return or a cycle that can
+   continue indefinitely must not be treated as a guaranteed trap. */
+static void trap_paths(BlockFrequency *flow, const types::Function *f, const types::IRGraph *graph)
+{
+    types::uint16_t queue[types::MAX_BLOCKS];
+    unsigned char remaining[types::MAX_BLOCKS];
+    unsigned count = 0;
+    for (unsigned b = 0; b < graph->blocks; ++b) {
+        remaining[b] = (graph->target[2 * b] != 0) + (graph->target[2 * b + 1] != 0);
+        if (f->op[f->block[b].end - 1].kind == types::UNREACHABLE) {
+            flow->trapped[b] = 1;
+            queue[count++] = (types::uint16_t)b;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned e = graph->incoming[queue[i]]; e; e = graph->next[e - 1]) {
+            unsigned b = (e - 1) / 2;
+            if (!--remaining[b]) {
+                flow->trapped[b] = 1;
+                queue[count++] = (types::uint16_t)b;
+            }
+        }
+    }
+}
+
+static unsigned static_share(const types::Function *f, const types::Operation *term,
+                             const BlockFrequency *flow, unsigned block, unsigned yes, unsigned no)
+{
+    int yes_trap = flow->trapped[yes], no_trap = flow->trapped[no];
+    if (yes_trap != no_trap)
+        return yes_trap ? 1 : FLOW_ONE - 1;
+    if (flow->share[block])
+        return flow->share[block];
+    const types::Operation *compare = condition_compare(f, &term->args[0]);
+    unsigned inverted = 0, share = FLOW_ONE / 2;
+    while (compare) {
+        const types::Value *test = comparison_to_zero(compare);
+        const types::Operation *input = test ? condition_compare(f, test) : nullptr;
+        if (!input) {
+            if (!abi::strcmp(compare->name, "eq"))
+                share = 3 * FLOW_ONE / 8;
+            else if (!abi::strcmp(compare->name, "ne"))
+                share = 5 * FLOW_ONE / 8;
+            break;
+        }
+        inverted ^= compare->name[0] == 'e';
+        compare = input;
+    }
+    return inverted ? FLOW_ONE - share : share;
+}
+
+static unsigned edge_share(const BlockFrequency *flow, unsigned slot)
+{
+    unsigned share = flow->share[slot / 2];
+    return slot & 1 ? FLOW_ONE - share : share;
+}
+
+/* Forward paths settle in one reverse-postorder sweep. Cyclic flows are
+   bounded so arbitrary hints, closed loops, and irreducible regions stay cheap. */
+static void solve_block_frequency(BlockFrequency *flow, const types::IRGraph *graph,
+                                 const types::uint16_t *order, unsigned length, const unsigned *measured)
+{
+    unsigned rounds = graph->may_loop ? FLOW_ROUNDS : 1;
+    abi::memset(flow->executions, 0, graph->blocks * sizeof *flow->executions);
+    for (unsigned round = 0; round < rounds; ++round) {
+        int changed = 0;
+        for (unsigned i = length; i; --i) {
+            unsigned b = order[i - 1], count = measured ? measured[b] : 0;
+            if (!count) {
+                types::uint64_t incoming = b ? 0 : FLOW_ENTRY * FLOW_ONE;
+                for (unsigned e = graph->incoming[b]; e; e = graph->next[e - 1])
+                    incoming += flow->executions[(e - 1) / 2] * (types::uint64_t)edge_share(flow, e - 1);
+                count = (unsigned)(incoming / FLOW_ONE);
+                if (count > FLOW_LIMIT)
+                    count = FLOW_LIMIT;
+            }
+            changed |= count != flow->executions[b];
+            flow->executions[b] = count;
+        }
+        if (!changed)
+            break;
+    }
+}
+
+/* A single observation has no relative scale. Match the largest sampled count
+   to the hottest static estimate among observed blocks, then preserve ratios. */
+static void apply_block_counts(const types::IRGraph *graph, BlockFrequency *flow, const types::uint64_t *counts,
+                              const types::uint16_t *order, unsigned length)
+{
+    unsigned matches = 0, scale = FLOW_ENTRY;
+    types::uint64_t maximum = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        unsigned b = order[i];
+        if (!counts[b])
+            continue;
+        ++matches;
+        if (flow->executions[b] > scale)
+            scale = flow->executions[b];
+        if (counts[b] > maximum)
+            maximum = counts[b];
+    }
+    if (matches < 2)
+        return;
+    flow->guided = 1;
+    unsigned shift = 0, measured[types::MAX_BLOCKS] = {0};
+    while (maximum >> 32) {
+        maximum >>= 1;
+        ++shift;
+    }
+    for (unsigned i = 0; i < length; ++i) {
+        unsigned b = order[i];
+        if (counts[b]) {
+            unsigned value = (unsigned)((counts[b] >> shift) * scale / maximum);
+            measured[b] = value ? value : 1;
+        }
+    }
+    solve_block_frequency(flow, graph, order, length, measured);
+}
+
+/* A loop head may have multiple incoming edges but only one entry. */
+static int unique_region_entry(const types::IRGraph *graph, const types::IRDominance *dominance,
+                               unsigned block, unsigned entry)
+{
+    unsigned source = entry / 2;
+    if (!dominance->first[source] || abi::ir_dominates(dominance, block, source))
+        return 0;
+    for (unsigned e = graph->incoming[block]; e; e = graph->next[e - 1]) {
+        unsigned predecessor = (e - 1) / 2;
+        if (e != entry + 1 && dominance->first[predecessor] && !abi::ir_dominates(dominance, block, predecessor))
+            return 0;
+    }
+    return 1;
+}
+
+static void block_frequency(BlockFrequency *flow, const types::Function *f, const types::MetaPool *attributes,
+                            int use)
+{
+    if (flow->ready)
+        return;
+    types::IRGraph graph;
+    abi::ir_graph(&graph, f, 1);
+    if (use != FLOW_PREFERENCES && !graph.may_loop)
+        return;
+    flow->ready = 1;
+    trap_paths(flow, f, &graph);
+    types::IRDominance dominance;
+    if (graph.may_loop) {
+        abi::ir_analyze_dominance(&dominance, &graph);
+        loop_edge_weights(flow, &graph, &dominance);
+    }
+    types::uint64_t counts[types::MAX_BLOCKS];
+    unsigned char explicit_cold[types::MAX_BLOCKS] = {0};
+    for (unsigned b = 0; b < graph.blocks; ++b)
+        counts[b] = abi::ir_meta_block_count(attributes, f->block[b].anchor);
+    for (unsigned b = 0; b < graph.blocks; ++b) {
+        unsigned yes = graph.target[2 * b], no = graph.target[2 * b + 1];
+        if (!no) {
+            flow->share[b] = FLOW_ONE;
+            continue;
+        }
+        --yes;
+        --no;
+        const types::Operation *term = &f->op[f->block[b].end - 1];
+        types::uint64_t weights[2];
+        int hint = abi::ir_meta_branch_hint(attributes, term->anchor, f->block[yes].anchor, f->block[no].anchor, weights);
+        if (hint) {
+            unsigned cold_edge = weights[0] > weights[1];
+            unsigned cold = cold_edge ? no : yes;
+            if ((flow->nested || use == FLOW_HOT_LOOPS) &&
+                unique_region_entry(&graph, &dominance, cold, 2 * b + cold_edge))
+                explicit_cold[cold] = 1;
+        } else if (counts[yes] && counts[no] && yes != no &&
+                   !graph.next[graph.incoming[yes] - 1] && !graph.next[graph.incoming[no] - 1]) {
+            weights[0] = counts[yes];
+            weights[1] = counts[no];
+        } else {
+            unsigned share = static_share(f, term, flow, b, yes, no);
+            flow->share[b] = share;
+            /* Use moderate static bias for spill costs. Moving a branch
+               arm requires a loop or trap estimate, or direct guidance. */
+            if (share >= 7 * FLOW_ONE / 8)
+                flow->preference[b] = 1;
+            else if (share <= FLOW_ONE / 8)
+                flow->preference[b] = 2;
+            continue;
+        }
+        unsigned share = scaled_share(weights[0], weights[1]);
+        /* A hint that yields the same flow as the static estimator adds no
+           guidance for a preserved-only pool. Keep its layout preference. */
+        if (hint && yes != no && share != static_share(f, term, flow, b, yes, no))
+            flow->guided = 1;
+        flow->share[b] = share;
+        if (weights[0] != weights[1])
+            flow->preference[b] = weights[0] > weights[1] ? 1 : 2;
+    }
+    if (use == FLOW_HOT_LOOPS || (use == FLOW_SPILL_COSTS && flow->nested)) {
+        /* A sample in an arm with an explicitly disfavored unique edge
+           must not override that edge by injecting flow below it. */
+        for (unsigned b = 0; b < graph.blocks; ++b) {
+            if (!explicit_cold[b])
+                continue;
+            for (unsigned dest = 0; dest < graph.blocks; ++dest)
+                if (counts[dest] && abi::ir_dominates(&dominance, b, dest))
+                    counts[dest] = 0;
+        }
+        types::uint16_t order[types::MAX_BLOCKS], rank[types::MAX_BLOCKS];
+        unsigned length = abi::ir_graph_postorder(&graph, order, rank);
+        solve_block_frequency(flow, &graph, order, length, nullptr);
+        apply_block_counts(&graph, flow, counts, order, length);
+    }
+}
+
+/* Allocation and placement share edge weights. A single loop does not need
+   frequency-weighted spill costs but placement still needs its counts. */
+static void hot_loop_frequencies(BlockFrequency *flow, const types::Function *f, const types::MetaPool *attributes)
+{
+    if (!flow->executions[0]) {
+        abi::memset(flow, 0, sizeof *flow);
+        block_frequency(flow, f, attributes, FLOW_HOT_LOOPS);
+    }
+}
+
+/* Price a write at its definition and each read in the block that uses it. */
+static int weighted_spill_costs(const types::Function *f, const LiveInterval *intervals,
+                                const ValueLocation *locations, const BlockFrequency *flow, int use_frequency,
+                                types::uint64_t *cost)
+{
+    /* With only a preserved pool, keep the established static allocation
+       until that pool has been tuned. Directional hints or multiple valid
+       measurements can still guide the shared frequency model. */
+    unsigned weights[types::MAX_BLOCKS];
+    for (unsigned b = 0; b < f->blocks; ++b)
+        weights[b] = use_frequency ? flow->executions[b] + 1 : 1U << (3 * flow->depth[b]);
+    int hot_spill = 0;
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        cost[id] = 0;
+        if (intervals[id].elided || stack_object(f, id))
+            continue;
+        int b = f->def[id].block;
+        cost[id] = b < 0 ? (use_frequency ? FLOW_ENTRY + 1 : 1) : weights[b];
+        hot_spill |= b >= 0 && flow->depth[b] > 1 && !locations[id].reg_index;
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        unsigned weight = weights[b];
+        for (unsigned i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (inputs.values[a]->name[0]) {
+                    unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+                    if (!cost[id])
+                        continue;
+                    cost[id] += weight;
+                    hot_spill |= flow->depth[b] > 1 && !locations[id].reg_index;
+                }
+            }
+        }
+    }
+    return hot_spill;
+}
+
+impl MachineRegisterScan {
+    unsigned assign(unsigned *active, unsigned id, unsigned point, types::uint64_t available)
+    {
+        for (unsigned reg = 0; available; ++reg, available >>= 1)
+            if ((available & 1) && (!active[reg] || self->intervals[active[reg] - 1].last < point)) {
+                active[reg] = id;
+                self->locations[id - 1].reg_index = reg + 1;
+                return reg + 1;
+            }
+        return 0;
+    }
+
+    void assign_weighted(types::uint64_t leaf, types::uint64_t preserved,
+                         const types::uint64_t *cost)
+    {
+        unsigned active[PHYSICAL_REGISTERS] = {0};
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                types::uint64_t mask = self->intervals[id - 1].across_call ? preserved : leaf;
+                self->locations[id - 1].reg_index = 0;
+                if (self->assign(active, id, point, mask))
+                    continue;
+
+                unsigned best = PHYSICAL_REGISTERS;
+                types::uint64_t minimum = cost[id - 1];
+                for (unsigned reg = 0; mask; ++reg, mask >>= 1)
+                    if ((mask & 1) && cost[active[reg] - 1] < minimum) {
+                        best = reg;
+                        minimum = cost[active[reg] - 1];
+                    }
+                if (best != PHYSICAL_REGISTERS) {
+                    /* Both locations still describe the entire interval. No
+                       instructions have been emitted for the evicted value. */
+                    self->locations[active[best] - 1].reg_index = 0;
+                    active[best] = id;
+                    self->locations[id - 1].reg_index = best + 1;
+                }
+            }
+    }
+
+    int assign_initial(types::uint64_t leaf, types::uint64_t preserved, types::uint64_t *unused_preserved)
+    {
+        unsigned active[PHYSICAL_REGISTERS] = {0};
+        int has_spills = 0;
+        *unused_preserved = preserved;
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                types::uint64_t mask = self->intervals[id - 1].across_call ? preserved : leaf;
+                /* Each value keeps its assigned location for its entire interval. */
+                unsigned index = self->assign(active, id, point, mask);
+                if (index)
+                    *unused_preserved &= ~(1ULL << (index - 1));
+                else
+                    has_spills = 1;
+            }
+        return has_spills;
+    }
+
+    /* Reuse only preserved registers untouched by the initial allocation. */
+    void reuse_preserved(types::uint64_t available, const types::uint64_t *selected)
+    {
+        unsigned active[PHYSICAL_REGISTERS] = {0};
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                unsigned index = id - 1;
+                if (self->locations[index].reg_index || (selected && !(selected[index / 64] & (1ULL << (index % 64)))))
+                    continue;
+                self->assign(active, id, point, available);
+            }
+    }
+
+    void fill_gaps(const types::Function *f, const BlockFrequency *flow, types::uint64_t preserved) const
+    {
+        /* Index the existing assignments in scan order. A new assignment
+           must fit before the next occupant as well as after the last one. */
+        unsigned future[PHYSICAL_REGISTERS] = {0}, used_until[PHYSICAL_REGISTERS] = {0};
+        unsigned *following = abi::host_resize(nullptr, f->definitions * sizeof *following);
+        types::uint64_t saved = 0;
+        for (unsigned end = self->points; end; --end)
+            for (unsigned id = self->starts[end - 1]; id; id = self->intervals[id - 1].next) {
+                unsigned index = self->locations[id - 1].reg_index;
+                if (index && (preserved & (1ULL << (index - 1)))) {
+                    unsigned reg = index - 1;
+                    following[id - 1] = future[reg];
+                    future[reg] = id;
+                    saved |= 1ULL << reg;
+                }
+            }
+
+        /* Keep every existing location and use a gap in the preceding
+           assignment for the whole spilled interval. */
+        for (unsigned point = 0; point < self->points; ++point)
+            for (unsigned id = self->starts[point]; id; id = self->intervals[id - 1].next) {
+                unsigned value = id - 1;
+                int block = f->def[value].block;
+                if (self->locations[value].reg_index || block < 0 || flow->depth[block] < 2)
+                    continue;
+                unsigned last = self->intervals[value].last;
+                types::uint64_t available = saved;
+                for (unsigned reg = 0; available; ++reg, available >>= 1) {
+                    if (!(available & 1))
+                        continue;
+                    unsigned next = future[reg];
+                    while (next && self->intervals[next - 1].first <= point) {
+                        used_until[reg] = self->intervals[next - 1].last + 1;
+                        next = following[next - 1];
+                    }
+                    future[reg] = next;
+                    if (used_until[reg] > point || (next && self->intervals[next - 1].first <= last))
+                        continue;
+                    self->locations[value].reg_index = reg + 1;
+                    used_until[reg] = last + 1;
+                    break;
+                }
+            }
+        abi::host_resize(following, 0);
+    }
+}
+
+static void reduce_nested_spills(const types::Function *f, const MachineRegisterScan *scan,
+                                 types::uint64_t leaf, types::uint64_t preserved, const BlockFrequency *flow,
+                                 const types::uint64_t *cost)
+{
+    MachineRegisterScan candidate = *scan;
+    types::size_t bytes = f->definitions * sizeof *candidate.locations;
+    candidate.locations = abi::host_resize(nullptr, bytes);
+    abi::memcpy(candidate.locations, scan->locations, bytes);
+    candidate.assign_weighted(leaf, preserved, cost);
+
+    types::uint64_t previous = 0, proposed = 0;
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        if (!scan->locations[id].reg_index)
+            previous += cost[id];
+        if (!candidate.locations[id].reg_index)
+            proposed += cost[id];
+    }
+    if (proposed < previous)
+        abi::memcpy(scan->locations, candidate.locations, bytes);
+    abi::host_resize(candidate.locations, 0);
+    if (preserved && (leaf & ~preserved))
+        scan->fill_gaps(f, flow, preserved);
+}
+
+/* A cold excursion enters through its preheader and returns to the same
+   continuation that the other arm of the guard reaches directly. */
+static int split_loop_edges(const types::Function *f, const LiveBlock *blocks, unsigned first, unsigned end,
+                           unsigned *enter, unsigned *leave)
+{
+    unsigned absent = 2 * f->blocks;
+    *enter = *leave = absent;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        int inside = first <= b && b < end;
+        for (unsigned e = 0; e < blocks[b].count; ++e) {
+            unsigned dest = blocks[b].successors[e];
+            if (inside == (first <= dest && dest < end))
+                continue;
+            if (!inside) {
+                if (dest != first || *enter != absent)
+                    return 0;
+                *enter = 2 * b + e;
+            } else {
+                const types::Block *block = &f->block[dest];
+                if (block->end == block->first + 1 && f->op[block->first].kind == types::UNREACHABLE)
+                    continue;
+                if (*leave != absent)
+                    return 0;
+                *leave = 2 * b + e;
+            }
+        }
+    }
+    return *enter != absent && *leave != absent && blocks[*enter / 2].count == 2 &&
+           blocks[*enter / 2].successors[1 - (*enter % 2)] == blocks[*leave / 2].successors[*leave % 2];
+}
+
+static void split_cold_spills(Emitter *emitter, const LiveBlock *blocks, const LiveInterval *intervals,
+                             const CompareBranch *branches, const BlockFrequency *flow, const types::uint64_t *cost)
+{
+    const types::Function *f = emitter->function;
+    unsigned words = (f->definitions + 63) / 64;
+    for (unsigned first = 1; first + 1 < f->blocks; ++first) {
+        unsigned head = first + 1, end = flow->loop_end[head];
+        if (!end || flow->depth[head] < 2 || blocks[first].count != 1 || blocks[first].successors[0] != head)
+            continue;
+        unsigned enter, leave;
+        if (!split_loop_edges(f, blocks, first, end, &enter, &leave))
+            continue;
+        /* Selected flag branches can skip the copies. A custom target may
+           give its general condition branch a much smaller displacement. */
+        if (!branches[enter / 2].false_condition ||
+            (blocks[leave / 2].count == 2 && !branches[leave / 2].false_condition))
+            continue;
+        unsigned share = edge_share(flow, enter), count = flow->executions[enter / 2];
+        if (!count || share >= FLOW_ONE / 2)
+            continue;
+        /* A normal departure executes at most once per entry. */
+        types::uint64_t transfers = 2 * (((types::uint64_t)count * share + FLOW_ONE - 1) / FLOW_ONE + 1);
+        unsigned join = blocks[leave / 2].successors[leave % 2];
+        types::uint64_t through[LIVE_WORDS];
+        for (unsigned w = 0; w < words; ++w) {
+            through[w] = blocks[first].in[w] & blocks[join].in[w];
+            for (unsigned b = first; b < end; ++b)
+                through[w] &= ~(blocks[b].def[w] | blocks[b].use[w]);
+        }
+        unsigned begin = 4 * f->block[first].first, limit = 4 * f->block[end - 1].end;
+        types::uint64_t remaining = emitter->preserved;
+        for (unsigned id = 0; remaining && id < f->definitions; ++id) {
+            if (emitter->locations[id].reg_index || cost[id] <= transfers ||
+                !(through[id / 64] & (1ULL << (id % 64))))
+                continue;
+            types::uint64_t available = remaining;
+            /* A register may overlap only while its whole competing interval
+               fits in the region where this value stays in its old spill slot. */
+            for (unsigned other = 0; available && other < f->definitions; ++other) {
+                unsigned index = emitter->locations[other].reg_index;
+                const LiveInterval *occupant = &intervals[other];
+                if (index && occupant->first <= intervals[id].last && occupant->last >= intervals[id].first &&
+                    (occupant->first < begin || occupant->last >= limit))
+                    available &= ~(1ULL << (index - 1));
+            }
+            if (!available)
+                continue;
+            unsigned reg = 0;
+            while (!(available & (1ULL << reg)))
+                ++reg;
+            unsigned at = emitter->frame_slots.split_count++;
+            emitter->frame_slots.split_values[at] = id;
+            emitter->frame_slots.split_registers[at] = reg;
+            remaining &= ~(1ULL << reg);
+        }
+        if (emitter->frame_slots.split_count) {
+            if (emitter->frame_slots.split_mode == SPILL_TRIAL) {
+                emitter->frame_slots.split_enter = &f->op[f->block[enter / 2].end - 1].payload.edges[enter % 2];
+                emitter->frame_slots.split_leave = &f->op[f->block[leave / 2].end - 1].payload.edges[leave % 2];
+            }
+            return;
+        }
+    }
+}
+
+static unsigned allocate_registers(Emitter *emitter, CompareBranch *branches, BinaryFusion *fusions,
+                                   MemoryAddress *addresses, types::uint64_t leaf, types::uint64_t preserved,
+                                   BlockFrequency *flow, const types::MetaPool *attributes)
+{
+    const types::Function *f = emitter->function;
+    const types::Target *t = emitter->target;
+    ValueLocation *locations = emitter->locations;
+    LiveInterval *intervals = abi::host_resize(nullptr, f->definitions * sizeof *intervals);
+    LiveBlock *blocks = abi::host_resize(nullptr, f->blocks * sizeof *blocks);
+    unsigned points = 4 * f->operations;
+    unsigned *starts = abi::host_resize(nullptr, points * sizeof *starts);
+    unsigned slots = 0;
+    abi::memset(starts, 0, points * sizeof *starts);
+    abi::memset(locations, 0, f->definitions * sizeof *locations);
+    int call_results = measure_intervals(f, t, intervals, blocks);
+    if (branches)
+        plan_compare_branches(f, intervals, branches);
+    if (fusions)
+        plan_binary_fusions(f, t, intervals, fusions);
+    if (addresses)
+        plan_memory_addresses(emitter, intervals, addresses);
+    for (unsigned id = f->definitions; id; --id) {
+        LiveInterval *interval = &intervals[id - 1];
+        if (interval->elided || stack_object(f, id - 1))
+            continue;
+        interval->next = starts[interval->first];
+        starts[interval->first] = id;
+    }
+    MachineRegisterScan scan = {starts, intervals, locations, points};
+    types::uint64_t unused_preserved;
+    types::uint64_t initial = t->registers.leaf ? leaf : preserved;
+    int has_spills = scan.assign_initial(initial, preserved, &unused_preserved);
+    if (has_spills && unused_preserved) {
+        if (unused_preserved != preserved) {
+            scan.reuse_preserved(unused_preserved, nullptr);
+        } else if (leaf_may_repeat(blocks, f->blocks)) {
+            types::uint64_t selected[LIVE_WORDS] = {0};
+            if (select_loop_spills(f, blocks, intervals, locations, selected))
+                scan.reuse_preserved(unused_preserved, selected);
+        }
+    }
+    types::uint64_t *cost = nullptr;
+    int hot_spills = 0;
+    if (has_spills) {
+        block_frequency(flow, f, attributes, FLOW_SPILL_COSTS);
+        if (flow->nested) {
+            cost = abi::host_resize(nullptr, f->definitions * sizeof *cost);
+            hot_spills = weighted_spill_costs(f, intervals, locations, flow, leaf || flow->guided, cost);
+            if (hot_spills)
+                reduce_nested_spills(f, &scan, initial, preserved, flow, cost);
+        }
+    }
+    if (call_results)
+        coalesce_call_results(f, blocks, intervals, locations, preserved);
+    types::uint64_t free_registers = leaf;
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        unsigned index = locations[id].reg_index;
+        if (index) {
+            types::uint64_t bit = 1ULL << (index - 1);
+            emitter->preserved |= preserved & bit;
+            free_registers &= ~bit;
+        } else if (!intervals[id].elided)
+            locations[id].slot = slots++;
+    }
+    if (hot_spills && leaf && emitter->preserved && branches && !flow->guided &&
+        emitter->frame_slots.split_mode != SPILL_SKIP)
+        split_cold_spills(emitter, blocks, intervals, branches, flow, cost);
+    if (emitter->optimization == types::OPT_BASIC && t->optimization.move_wide[types::MOVE_WIDE_ZERO] &&
+        t->optimization.loop_constants && free_registers)
+        machine_select_loop_constants(emitter, blocks, free_registers, fusions);
+    abi::host_resize(starts, 0);
+    abi::host_resize(blocks, 0);
+    abi::host_resize(intervals, 0);
+    abi::host_resize(cost, 0);
+    return slots;
+}
+
+static unsigned select_register_locations(Emitter *emitter, RegisterSelections *selections,
+                                          BlockFrequency *flow, const types::MetaPool *attributes)
+{
+    const types::Function *f = emitter->function;
+    const types::Target *t = emitter->target;
+    types::uint64_t leaf = t->registers.leaf & ~t->rules.implicit_registers;
+    types::uint64_t preserved = t->registers.preserved & ~t->rules.implicit_registers;
+    if (f->check_count || emitter->optimization != types::OPT_BASIC || !can_allocate(f, t, leaf, preserved, 1))
+        return f->definitions;
+    emitter->locations = abi::host_resize(nullptr, f->definitions * sizeof *emitter->locations);
+    if (t->optimization.compare_flags) {
+        selections->branches = abi::host_resize(nullptr, f->blocks * sizeof *selections->branches);
+        abi::memset(selections->branches, 0, f->blocks * sizeof *selections->branches);
+    }
+    if (t->optimization.multiply_add_i32 || t->optimization.shifted_logical[0]) {
+        selections->fusions = abi::host_resize(nullptr, f->operations * sizeof *selections->fusions);
+        abi::memset(selections->fusions, 0, f->operations * sizeof *selections->fusions);
+    }
+    if (t->optimization.memory_index[0] || t->optimization.memory_offset[0]) {
+        selections->addresses = abi::host_resize(nullptr, f->operations * sizeof *selections->addresses);
+        abi::memset(selections->addresses, 0, f->operations * sizeof *selections->addresses);
+    }
+    return allocate_registers(emitter, selections->branches, selections->fusions, selections->addresses,
+                              leaf, preserved, flow, attributes);
+}

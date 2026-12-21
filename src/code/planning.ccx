@@ -1,0 +1,497 @@
+module ccx.code;
+
+/* The terminator may forward its condition as an edge argument. Count those
+   uses along with the explicit condition before eliminating any definition. */
+static int single_compare_use(const LiveInterval *intervals,
+                              const types::Operation *op, const types::Value *value)
+{
+    return op->kind == types::COMPARE && intervals[op->result].uses == 1 && is_definition(value, op->result);
+}
+
+static const types::Value *comparison_to_zero(const types::Operation *op)
+{
+    if (op->type != types::I32 || (abi::strcmp(op->name, "eq") && abi::strcmp(op->name, "ne")))
+        return nullptr;
+    if (constant_value(&op->args[1], 0))
+        return &op->args[0];
+    return constant_value(&op->args[0], 0) ? &op->args[1] : nullptr;
+}
+
+static unsigned compare_condition(const types::Operation *op, int invert)
+{
+    if (!abi::strcmp(op->name, "eq"))
+        return invert ? types::BRANCH_NE : types::BRANCH_EQ;
+    if (!abi::strcmp(op->name, "ne"))
+        return invert ? types::BRANCH_EQ : types::BRANCH_NE;
+    if (op->name[3] == 's')
+        return invert ? types::BRANCH_GE_S : types::BRANCH_LT_S;
+    return invert ? types::BRANCH_GE_U : types::BRANCH_LT_U;
+}
+
+static void plan_compare_branches(const types::Function *f, LiveInterval *intervals, CompareBranch *branches)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        unsigned end = block->end - 1;
+        const types::Operation *term = &f->op[end];
+        if (term->kind != types::CBR || end == block->first ||
+            !single_compare_use(intervals, &f->op[end - 1], &term->args[0]))
+            continue;
+
+        /* Skip the true edge when the full comparison chain is false. */
+        unsigned first = end - 1;
+        int invert = 1;
+        while (first > block->first) {
+            const types::Operation *op = &f->op[first];
+            const types::Value *tested = comparison_to_zero(op);
+            if (!tested || !single_compare_use(intervals, &f->op[first - 1], tested))
+                break;
+            invert ^= op->name[0] == 'e';
+            --first;
+        }
+        branches[b].first = first;
+        branches[b].false_condition = 1 + compare_condition(&f->op[first], invert);
+        for (unsigned i = first; i < end; ++i)
+            intervals[f->op[i].result].elided = 1;
+    }
+}
+
+static int block_parameter(const types::Block *block, const types::Value *value)
+{
+    for (unsigned i = 0; i < block->argc; ++i)
+        if (is_definition(value, block->param_base + i))
+            return (int)i;
+    return -1;
+}
+
+static const types::Operation *defining_operation(const types::Function *f, const types::Value *value)
+{
+    int id = value->name[0] ? (int)value->data.definition - 1 : -1;
+    return id >= 0 && f->def[id].order >= 0 ? &f->op[f->def[id].order] : nullptr;
+}
+
+static const types::Value *other_sum_input(const types::Operation *op, unsigned id)
+{
+    if (!op || op->kind != types::BINARY || abi::strcmp(op->name, "add.wrap.i64"))
+        return nullptr;
+    if (is_definition(&op->args[0], id))
+        return &op->args[1];
+    return is_definition(&op->args[1], id) ? &op->args[0] : nullptr;
+}
+
+/* Work from validated SSA. The fast path implements the entire leaf reduction,
+   so its loop must account for every operation aside from the count test and
+   return. In particular, an extra store, call or volatile access is observable. */
+static int find_vector_sum(VectorSum *sum, const types::Function *f, const types::Target *t)
+{
+    if (f->blocks < 4 || f->result != types::I64 || f->return_layout.size || f->argc > t->registers.argc)
+        return 0;
+    for (unsigned a = 0; a < f->argc; ++a)
+        if (f->def[a].byval.size)
+            return 0;
+
+    const types::Block *entry = &f->block[0];
+    const types::Operation *start = &f->op[entry->first];
+    if (entry->end - entry->first != 1 || start->kind != types::BR)
+        return 0;
+    const types::Edge *initial = &start->payload.edges[0];
+    if (initial->argc != 2 && initial->argc != 3)
+        return 0;
+    unsigned head_id = initial->block - 1;
+    if (!head_id)
+        return 0;
+    const types::Block *head = &f->block[head_id];
+    if (head->argc != initial->argc || head->end - head->first != 2)
+        return 0;
+    const types::Operation *compare = &f->op[head->first], *branch = compare + 1;
+    if (compare->kind != types::COMPARE || compare->type != types::I64 || abi::strcmp(compare->name, "lt.u") ||
+        branch->kind != types::CBR || branch->payload.edges[0].argc || branch->payload.edges[1].argc ||
+        !is_definition(&branch->args[0], compare->result))
+        return 0;
+    int index = block_parameter(head, &compare->args[0]);
+    int count = compare->args[1].name[0] ? (int)compare->args[1].data.definition - 1 : -1;
+    if (index < 0 || count < 0 || (unsigned)count >= f->argc || !constant_value(&initial->args[index], 0))
+        return 0;
+
+    unsigned exit_id = branch->payload.edges[1].block - 1;
+    const types::Block *exit_block = &f->block[exit_id];
+    const types::Operation *finish = &f->op[exit_block->first];
+    if (exit_block->end - exit_block->first != 1 || finish->kind != types::RET)
+        return 0;
+    int accumulator = block_parameter(head, &finish->args[0]);
+    if (accumulator < 0 || accumulator == index)
+        return 0;
+    sum->initial = &initial->args[accumulator];
+    if (sum->initial->name[0]) {
+        int initial = (int)sum->initial->data.definition - 1;
+        if (initial < 0 || (unsigned)initial >= f->argc)
+            return 0;
+    }
+
+    const types::Edge *edge = &branch->payload.edges[0];
+    unsigned blocks = 3, operations = 0;
+    for (unsigned id = edge->block - 1; id != head_id; id = edge->block - 1) {
+        const types::Block *body = &f->block[id];
+        const types::Operation *jump = &f->op[body->end - 1];
+        if (!id || id == exit_id || blocks == f->blocks || body->argc || jump->kind != types::BR)
+            return 0;
+        ++blocks;
+        operations += body->end - body->first - 1;
+        edge = &jump->payload.edges[0];
+    }
+    int pointer_recurrence = head->argc == 3;
+    if (blocks != f->blocks || operations != (pointer_recurrence ? 4u : 5u))
+        return 0;
+
+    unsigned index_id = head->param_base + (unsigned)index;
+    const types::Operation *increment = defining_operation(f, &edge->args[index]);
+    const types::Value *step = other_sum_input(increment, index_id);
+    if (!step || !constant_value(step, 1))
+        return 0;
+
+    const types::Operation *add = defining_operation(f, &edge->args[accumulator]);
+    const types::Value *element = other_sum_input(add, head->param_base + (unsigned)accumulator);
+    const types::Operation *load = element ? defining_operation(f, element) : nullptr;
+    if (!load || load->kind != types::LOAD || load->type != types::I64 || load->name[0] || load->volatile_access)
+        return 0;
+
+    const types::Value *base_value;
+    if (pointer_recurrence) {
+        /* The third parameter is the address updated on the backedge. */
+        unsigned cursor = 3 - (unsigned)index - (unsigned)accumulator;
+        const types::Operation *address = defining_operation(f, &edge->args[cursor]);
+        if (!address || address->kind != types::PTRADD ||
+            !is_definition(&address->args[0], head->param_base + cursor) ||
+            !constant_value(&address->args[1], 8) || !is_definition(&load->args[0], head->param_base + cursor))
+            return 0;
+        base_value = &initial->args[cursor];
+    } else {
+        const types::Operation *address = defining_operation(f, &load->args[0]);
+        if (!address || address->kind != types::PTRADD)
+            return 0;
+        const types::Operation *scale = defining_operation(f, &address->args[1]);
+        if (!scale || scale->kind != types::BINARY || abi::strcmp(scale->name, "mul.wrap.i64"))
+            return 0;
+        unsigned index_operand = !scale->args[0].name[0];
+        if (!is_definition(&scale->args[index_operand], index_id) ||
+            !constant_value(&scale->args[index_operand ^ 1], 8))
+            return 0;
+        base_value = &address->args[0];
+    }
+    int base = base_value->name[0] ? (int)base_value->data.definition - 1 : -1;
+    if (base < 0 || (unsigned)base >= f->argc || f->def[base].type != types::PTR)
+        return 0;
+
+    sum->base = t->registers.args[base];
+    sum->count = t->registers.args[count];
+    sum->load = load->anchor;
+    sum->accumulate = add->anchor;
+    return 1;
+}
+
+static int stack_object(const types::Function *f, unsigned id)
+{
+    int order = f->def[id].order;
+    return order >= 0 && f->op[order].kind == types::ALLOC;
+}
+
+static void extend_interval(LiveInterval *interval, unsigned point)
+{
+    if (point < interval->first)
+        interval->first = point;
+    if (point > interval->last)
+        interval->last = point;
+}
+
+static types::uint64_t live_out(const LiveBlock *blocks, const LiveBlock *block, unsigned word)
+{
+    types::uint64_t values = 0;
+    for (unsigned edge = 0; edge < block->count; ++edge)
+        values |= blocks[block->successors[edge]].in[word];
+    return values;
+}
+
+/* Calls are recorded as one-based instruction indices. A result defined by
+   that call is available only after the caller-saved registers are clobbered. */
+static int defined_before_call(const types::Definition *def, unsigned block, unsigned call)
+{
+    return def->block != (int)block || def->order + 1 < (int)call;
+}
+
+static int measure_intervals(const types::Function *f, const types::Target *target,
+                             LiveInterval *intervals, LiveBlock *blocks)
+{
+    unsigned words = (f->definitions + 63) / 64;
+    int changed, call_results = 0;
+    abi::memset(blocks, 0, f->blocks * sizeof *blocks);
+
+    /* A block entry, instruction use, and instruction definition occupy distinct positions. */
+    for (unsigned id = 0; id < f->definitions; ++id) {
+        const types::Definition *def = &f->def[id];
+        unsigned block = def->block < 0 ? 0 : (unsigned)def->block;
+        unsigned point = def->order < 0 ? 4 * f->block[block].first : 4 * (unsigned)def->order + 2;
+        intervals[id].first = intervals[id].last = point;
+        intervals[id].across_call = 0;
+        intervals[id].uses = 0;
+        intervals[id].elided = 0;
+        /* Function arguments are set in the prologue, which a jump to entry skips. */
+        if (def->block >= 0)
+            blocks[block].def[id / 64] |= 1ULL << (id % 64);
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        LiveBlock *live = &blocks[b];
+        const types::Operation *term = &f->op[block->end - 1];
+        live->count = term->kind == types::CBR ? 2 : (unsigned)(term->kind == types::BR);
+        for (unsigned e = 0; e < live->count; ++e)
+            live->successors[e] = term->payload.edges[e].block - 1;
+        for (unsigned i = block->first; i < block->end; ++i) {
+            types::Operation *op = &f->op[i];
+            types::OperationInputs inputs;
+            int copy_result = op->return_layout.size && !abi::code_byval_indirect(target, op->return_layout);
+            abi::ir_operation_inputs(&inputs, f, op);
+            for (unsigned a = 0; a < inputs.count; ++a) {
+                if (!inputs.values[a]->name[0])
+                    continue;
+                unsigned id = (unsigned)inputs.values[a]->data.definition - 1;
+                if (stack_object(f, id))
+                    continue;
+                /* The caller copies a register return through this address after the call. */
+                int after_call = copy_result && inputs.values[a] == &op->payload.call.destination;
+                ++intervals[id].uses;
+                extend_interval(&intervals[id], 4 * i + (after_call ? 3 : 1));
+                if (after_call || (live->last_call && defined_before_call(&f->def[id], b, live->last_call)))
+                    intervals[id].across_call = 1;
+                types::uint64_t bit = 1ULL << (id % 64);
+                if (!(live->def[id / 64] & bit))
+                    live->use[id / 64] |= bit;
+            }
+            if (call_operation(op)) {
+                live->last_call = i + 1;
+                if (op->type != types::VOID && !op->return_layout.size)
+                    call_results = 1;
+            }
+        }
+    }
+
+    /* Edge arguments are uses in the predecessor. Target parameters are definitions on entry. */
+    do {
+        changed = 0;
+        for (unsigned b = f->blocks; b; --b) {
+            LiveBlock *live = &blocks[b - 1];
+            for (unsigned word = 0; word < words; ++word) {
+                types::uint64_t in = live->use[word] | (live_out(blocks, live, word) & ~live->def[word]);
+                if (in != live->in[word]) {
+                    live->in[word] = in;
+                    changed = 1;
+                }
+            }
+        }
+    } while (changed);
+
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        const LiveBlock *live = &blocks[b];
+        for (unsigned word = 0; word < words; ++word) {
+            types::uint64_t in = live->in[word], out = live_out(blocks, live, word);
+            for (unsigned bit = 0; in || out; ++bit, in >>= 1, out >>= 1) {
+                unsigned id = 64 * word + bit;
+                LiveInterval *interval = &intervals[id];
+                if (in & 1)
+                    extend_interval(interval, 4 * block->first);
+                if (out & 1) {
+                    extend_interval(interval, 4 * (block->end - 1) + 1);
+                    if (live->last_call && defined_before_call(&f->def[id], b, live->last_call))
+                        interval->across_call = 1;
+                }
+            }
+        }
+    }
+    return call_results;
+}
+
+static unsigned shifted_operand(const types::Operation *op, int word)
+{
+    if (op->args[1].name[0])
+        return 0;
+    unsigned width = word ? 32 : 64;
+    types::uint64_t amount = (types::uint64_t)op->args[1].data.integer;
+    if (amount >= width)
+        return 0;
+    if (!abi::strcmp(op->name, word ? "shl.i32" : "shl.i64"))
+        return (unsigned)amount + 1;
+    if (!abi::strcmp(op->name, word ? "shr.u.i32" : "shr.u.i64"))
+        return width + (unsigned)amount + 1;
+    if (!abi::strcmp(op->name, word ? "shr.s.i32" : "shr.s.i64"))
+        return 2 * width + (unsigned)amount + 1;
+    return 0;
+}
+
+static unsigned logical_binary_index(const types::Operation *op, int word)
+{
+    unsigned index;
+    if (!abi::strcmp(op->name, word ? "and.i32" : "and.i64"))
+        index = types::SHIFT_LOGICAL_AND;
+    else if (!abi::strcmp(op->name, word ? "or.i32" : "or.i64"))
+        index = types::SHIFT_LOGICAL_OR;
+    else if (!abi::strcmp(op->name, word ? "xor.i32" : "xor.i64"))
+        index = types::SHIFT_LOGICAL_XOR;
+    else
+        return 0;
+    return 1 + index + (word ? 0 : types::SHIFT_LOGICAL_OPS);
+}
+
+static unsigned multiply_add_rule(const types::Target *target, int word)
+{
+    return word ? target->optimization.multiply_add_i32 : target->optimization.multiply_add_i64;
+}
+
+static void plan_binary_fusions(const types::Function *f, const types::Target *target,
+                                LiveInterval *intervals, BinaryFusion *fusions)
+{
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned i = block->first + 1; i < block->end; ++i) {
+            const types::Operation *first = &f->op[i - 1], *second = &f->op[i];
+            if (first->kind != types::BINARY || (first->name[0] != 'm' && first->name[0] != 's') ||
+                second->kind != types::BINARY || first->type != second->type ||
+                intervals[first->result].uses != 1)
+                continue;
+            int word = first->type == types::I32;
+            if (word && !target->normalize_i32)
+                continue;
+            unsigned kind = 0, logical = 0, shift = 0;
+            if (first->name[0] == 'm' && second->name[0] == 'a' &&
+                !abi::strcmp(first->name, word ? "mul.wrap.i32" : "mul.wrap.i64") &&
+                !abi::strcmp(second->name, word ? "add.wrap.i32" : "add.wrap.i64")) {
+                if (multiply_add_rule(target, word))
+                    kind = word ? MACHINE_MADD_I32 : MACHINE_MADD_I64;
+            } else if (first->name[0] == 's' && target->optimization.shifted_logical[0]) {
+                shift = shifted_operand(first, word);
+                if (shift)
+                    logical = logical_binary_index(second, word);
+                if (logical && target->optimization.shifted_logical[logical - 1])
+                    kind = MACHINE_SHIFTED_LOGICAL;
+            }
+            if (!kind)
+                continue;
+            unsigned other;
+            if (is_definition(&second->args[0], first->result))
+                other = 1;
+            else if (is_definition(&second->args[1], first->result))
+                other = 0;
+            else
+                continue;
+            fusions[i - 1] = (BinaryFusion){(types::uint8_t)kind, (types::uint8_t)other,
+                                          (types::uint8_t)shift, (types::uint8_t)logical};
+            intervals[first->result].elided = 1;
+            /* All inputs are live together at the consuming operation's use position. */
+            for (unsigned a = 0; a < 2; ++a)
+                if (first->args[a].name[0])
+                    extend_interval(&intervals[first->args[a].data.definition - 1], 4 * i + 1);
+        }
+    }
+}
+
+static unsigned memory_width(const types::Operation *op)
+{
+    if (!abi::strncmp(op->name, "i16", 3))
+        return 2;
+    if (op->name[0])
+        return 1;
+    return op->type == types::I32 ? 4 : 8;
+}
+
+static unsigned memory_kind(const types::Operation *op, unsigned width)
+{
+    if (op->kind == types::STORE)
+        return width == 2 ? types::MEM_STORE_I16 : width == 1 ? types::MEM_STORE_I8
+             : width == 4 ? types::MEM_STORE_I32 : types::MEM_STORE_I64;
+    if (width == 2)
+        return op->name[3] == 's' ? types::MEM_LOAD_I16S : types::MEM_LOAD_I16U;
+    if (width == 1)
+        return op->name[2] == 's' ? types::MEM_LOAD_I8S : types::MEM_LOAD_I8U;
+    return width == 4 ? types::MEM_LOAD_I32 : types::MEM_LOAD_I64;
+}
+
+extern "C" int code_can_select_indexed_memory(const types::Function *f, const types::Target *target)
+{
+    if (!target->optimization.memory_index[0] || f->check_count)
+        return 0;
+    types::uint64_t leaf = target->registers.leaf & ~target->rules.implicit_registers;
+    types::uint64_t preserved = target->registers.preserved & ~target->rules.implicit_registers;
+    return can_allocate(f, target, leaf, preserved, 0);
+}
+
+static unsigned memory_access_width(const types::Operation *op, const types::Target *target)
+{
+    if ((op->kind != types::LOAD && op->kind != types::STORE) || op->volatile_access)
+        return 0;
+    unsigned width = memory_width(op);
+    if (op->alignment && op->alignment < width && !target->unaligned_memory)
+        return 0;
+    return width;
+}
+
+extern "C" unsigned code_indexed_memory_width(const types::Operation *op, const types::Target *target)
+{
+    unsigned width = memory_access_width(op, target);
+    return width && target->optimization.memory_index[memory_kind(op, width)] ? width : 0;
+}
+
+static int machine_direct_operands(Emitter *emitter, const types::Rule *rule, unsigned inputs);
+
+/* The register allocator only runs in functions without lowered fact checks.
+   Use the verified operation order and keep the access at the same point. */
+static void plan_memory_addresses(Emitter *emitter, LiveInterval *intervals, MemoryAddress *addresses)
+{
+    const types::Function *f = emitter->function;
+    const types::Target *target = emitter->target;
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        for (unsigned i = block->first + 1; i < block->end; ++i) {
+            const types::Operation *op = &f->op[i], *address = op - 1;
+            if (address->kind != types::PTRADD || intervals[address->result].uses != 1)
+                continue;
+            unsigned width = memory_access_width(op, target);
+            if (!width || !is_definition(&op->args[0], address->result))
+                continue;
+            unsigned distance = 1, index_operand = 1;
+            const types::Value *index = &address->args[1];
+            unsigned kind = memory_kind(op, width);
+            unsigned rule = index->name[0] ? target->optimization.memory_index[kind]
+                                          : target->optimization.memory_offset[kind];
+            if (!rule)
+                continue;
+            if (!index->name[0]) {
+                /* A narrower rule can add two register copies and grow the code. */
+                const types::Rule *offset = &target->rules.entries[rule - 1];
+                const types::int64_t operands[types::MAX_OPERANDS] = {31, 31, index->data.integer};
+                if (!machine_direct_operands(emitter, offset, 3) || !abi::target_fits(target, offset, operands))
+                    continue;
+            } else if (width != 1) {
+                if (i - 1 == block->first)
+                    continue;
+                const types::Operation *scale = address - 1;
+                if (scale->kind != types::BINARY || abi::strcmp(scale->name, "mul.wrap.i64") ||
+                    intervals[scale->result].uses != 1 || !is_definition(index, scale->result))
+                    continue;
+                index_operand = (unsigned)constant_value(&scale->args[0], width);
+                if (!constant_value(&scale->args[1 - index_operand], width))
+                    continue;
+                index = &scale->args[index_operand];
+                if (!index->name[0])
+                    continue;
+                intervals[scale->result].elided = 1;
+                distance = 2;
+            }
+            intervals[address->result].elided = 1;
+            if (address->args[0].name[0])
+                extend_interval(&intervals[address->args[0].data.definition - 1], 4 * i + 1);
+            if (index->name[0])
+                extend_interval(&intervals[index->data.definition - 1], 4 * i + 1);
+            addresses[i - distance] = (MemoryAddress){(types::uint16_t)rule, (types::uint8_t)distance,
+                                                      (types::uint8_t)index_operand};
+        }
+    }
+}

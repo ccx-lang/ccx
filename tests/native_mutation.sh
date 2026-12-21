@@ -240,12 +240,12 @@ result=$(run_tests tests/native/curated.build --mutate || true)
 minimum=$(anchor src/parse.ccx 'return value == max ? min_i64 :' '?' 0)
 upper=$(anchor src/target.ccx '&& value < top &&' 'value < top' 6)
 rounding='(data->size + alignment - 1) & ~((types::size_t)alignment - 1)'
-mask=$(anchor src/code.ccx "$rounding" '~(' 0)
-addend=$(anchor src/code.ccx "$rounding" '+ alignment - 1)' 12)
+mask=$(anchor src/code/finish.ccx "$rounding" '~(' 0)
+addend=$(anchor src/code/finish.ccx "$rounding" '+ alignment - 1)' 12)
 expect_rows "^KILLED [0-9]+ src/parse\\.ccx:$minimum number load @[a-z.]*min_i64 -> -9223372036854775807 by " \
     "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by " \
-    "^KILLED [0-9]+ src/code\\.ccx:$mask code_data complement -> drop complement by " \
-    "^KILLED [0-9]+ src/code\\.ccx:$addend code_data sub\\.wrap\\.i64 1 -> sub\\.wrap\\.i64 0 by "
+    "^KILLED [0-9]+ src/code/finish\\.ccx:$mask code_data complement -> drop complement by " \
+    "^KILLED [0-9]+ src/code/finish\\.ccx:$addend code_data sub\\.wrap\\.i64 1 -> sub\\.wrap\\.i64 0 by "
 
 # Batch 2: target encoding and data layout, with the checks that build/unit also runs. The test
 # sources explain why each surviving mutant is equivalent; the lists below pin them by function.
