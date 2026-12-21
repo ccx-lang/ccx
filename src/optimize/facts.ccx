@@ -1,0 +1,392 @@
+module ccx.optimize;
+
+enum { GUARD_FALSE = 1, GUARD_TRUE = 2, GUARD_UNKNOWN = GUARD_FALSE | GUARD_TRUE,
+       GUARD_BUCKETS = 2 * types::MAX_BLOCKS, GUARD_WRAPPER_LIMIT = 8 };
+
+typedef struct {
+    /* A group is identified by the one-based index of its first branch block. */
+    types::uint16_t group[types::MAX_BLOCKS], repeat_groups[types::MAX_BLOCKS];
+    unsigned char inverted[types::MAX_BLOCKS], repeated[types::MAX_BLOCKS];
+    /* Each selected edge is encoded as twice its source block plus its slot. */
+    types::uint16_t selected[types::MAX_BLOCKS];
+    unsigned repeat_count, selected_count;
+} GuardBranches;
+
+static const types::Operation *comparison_of(const types::Function *f, const types::Value *value)
+{
+    int order = f->def[abi::ir_value(f, value->name)].order;
+    if (order < 0)
+        return nullptr;
+    const types::Operation *op = &f->op[order];
+    return op->kind == types::COMPARE ? op : nullptr;
+}
+
+static const types::Operation *branch_predicate(const types::Function *f, const types::Value *value,
+                                                unsigned char *inverted)
+{
+    const types::Operation *compare = comparison_of(f, value);
+    unsigned depth = 0;
+    while (depth < GUARD_WRAPPER_LIMIT && compare && compare->type == types::I32) {
+        unsigned eq = !abi::strcmp(compare->name, "eq");
+        types::uint64_t bit;
+        const types::Value *named;
+        const types::Operation *inner;
+        if (!eq && abi::strcmp(compare->name, "ne"))
+            break;
+        named = constant_operand(compare, &bit, 1);
+        if (!named || bit > 1)
+            break;
+        inner = comparison_of(f, named);
+        if (!inner)
+            break;
+        /* The comparison result is a boolean. Testing it for 0 or 1
+           only changes which edge carries the inner predicate's truth. */
+        *inverted ^= bit != eq;
+        compare = inner;
+        ++depth;
+    }
+    return compare;
+}
+
+static void group_guard_branches(const types::Function *f, GuardBranches *guards)
+{
+    ExpressionEntry expressions[GUARD_BUCKETS] = {0};
+    types::uint16_t leader[types::MAX_VALUES];
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        const types::Operation *term = &f->op[f->block[b].end - 1], *compare;
+        unsigned previous, group;
+        if (term->kind != types::CBR || !term->args[0].name[0])
+            continue;
+        compare = branch_predicate(f, &term->args[0], &guards->inverted[b]);
+        if (!compare)
+            continue;
+        previous = local_expression(f, (unsigned)(compare - f->op), 1, expressions, GUARD_BUCKETS, 2, BIN_OTHER);
+        if (previous) {
+            group = leader[previous - 1];
+            if (!guards->repeated[group - 1]) {
+                guards->repeated[group - 1] = 1;
+                guards->repeat_groups[guards->repeat_count++] = (types::uint16_t)group;
+            }
+        } else {
+            group = b + 1;
+        }
+        leader[compare->result] = guards->group[b] = (types::uint16_t)group;
+    }
+}
+
+static void guard_outcomes(const types::Function *f, const types::IRGraph *graph, GuardBranches *guards, unsigned group)
+{
+    /* Any first path to an operand's defining block precedes the group's
+       tests, which all need that definition. Its state is therefore unknown,
+       including on paths that later reexecute the definition at a loop head. */
+    /* Each block can gain each truth value at most once. */
+    unsigned char possible[types::MAX_BLOCKS] = {GUARD_UNKNOWN};
+    types::uint16_t pending[2 * types::MAX_BLOCKS] = {0};
+    unsigned i, count = 1;
+    for (i = 0; i < count; ++i) {
+        unsigned b = pending[i];
+        for (unsigned e = 0; e < 2; ++e) {
+            unsigned edge = graph->target[2 * b + e], dest, next = possible[b];
+            if (!edge)
+                continue;
+            dest = edge - 1;
+            if (guards->group[b] == group)
+                next &= e == guards->inverted[b] ? GUARD_TRUE : GUARD_FALSE;
+            next |= possible[dest];
+            if (next != possible[dest]) {
+                possible[dest] = (unsigned char)next;
+                pending[count++] = (types::uint16_t)dest;
+            }
+        }
+    }
+    for (i = 0; i < f->blocks; ++i) {
+        if (guards->group[i] != group)
+            continue;
+        if (possible[i] == GUARD_TRUE || possible[i] == GUARD_FALSE) {
+            unsigned edge = (possible[i] == GUARD_FALSE) ^ guards->inverted[i];
+            guards->selected[guards->selected_count++] = (types::uint16_t)(2 * i + edge);
+        }
+    }
+}
+
+static unsigned fold_guarded_branches(types::Function *f, PassState *state)
+{
+    unsigned branches = 0, b, i;
+    for (b = 0; b < f->blocks && branches < 2; ++b)
+        branches += f->op[f->block[b].end - 1].kind == types::CBR;
+    if (branches < 2)
+        goto preserved;
+    GuardBranches guards = {0};
+    group_guard_branches(f, &guards);
+    if (!guards.repeat_count)
+        goto preserved;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    for (i = 0; i < guards.repeat_count; ++i)
+        guard_outcomes(f, graph, &guards, guards.repeat_groups[i]);
+    /* Apply results only after all proofs have used the original graph. */
+    for (i = 0; i < guards.selected_count; ++i) {
+        unsigned slot = guards.selected[i];
+        types::Operation *term = &f->op[f->block[slot / 2].end - 1];
+        term->args[0].name[0] = 0;
+        term->args[0].data.integer = slot % 2 == 0;
+        fold_branch(term, state->attributes);
+    }
+    if (guards.selected_count) {
+        preserve_analyses(&state->flow, 0);
+        abi::memset(state->removed, 0, sizeof state->removed);
+        return simplify_control_flow(f, state);
+    }
+preserved:
+    return PRESERVE_CONTROL_FLOW;
+}
+
+static int narrow_load_range(const types::Operation *op, IntegerRange *range)
+{
+    if (op->kind != types::LOAD || !op->name[0])
+        return 0;
+    if (!abi::strcmp(op->name, "i8s"))
+        *range = (IntegerRange){-128, 127};
+    else if (!abi::strcmp(op->name, "i8u"))
+        *range = (IntegerRange){0, 255};
+    else if (!abi::strcmp(op->name, "i16s"))
+        *range = (IntegerRange){-32768, 32767};
+    else if (!abi::strcmp(op->name, "i16u"))
+        *range = (IntegerRange){0, 65535};
+    else
+        return 0;
+    return 1;
+}
+
+/* These proofs read only verified instructions. Textual declarations with
+   identical spellings have no authority over a runtime check. */
+static void collect_value_ranges(ValuePropagation *proof, const types::Function *f, const Reachability *r)
+{
+    proof->function = f;
+    proof->facts = abi::host_resize(nullptr, f->definitions * sizeof *proof->facts);
+    if (!f->definitions)
+        return;
+    abi::memset(proof->facts, 0, f->definitions * sizeof *proof->facts);
+    for (unsigned i = 0; i < f->definitions; ++i)
+        proof->names[definition_bucket(proof->names, f, f->def[i].name)] = (types::uint16_t)(i + 1);
+    for (unsigned b = 0; b < r->count; ++b) {
+        const types::Block *block = &f->block[r->sequence[b]];
+        for (unsigned i = block->first; i < block->end; ++i) {
+            const types::Operation *op = &f->op[i];
+            if (!defines_value(op))
+                continue;
+            types::Type type = f->def[op->result].type;
+            if (type != types::I32 && type != types::I64)
+                continue;
+            types::int64_t literal;
+            IntegerRange range;
+            if (ir_fold_operation(op, &literal))
+                range = (IntegerRange){literal, literal};
+            else if (!narrow_load_range(op, &range) && !operation_range(proof, op, binary_operation(op), &range))
+                continue;
+            proof->facts[op->result] = (ValueFact){1, 0, range};
+        }
+    }
+}
+
+static unsigned runtime_check_edges(const types::Function *f, const types::IRGraph *graph, unsigned b)
+{
+    const types::Operation *term = &f->op[f->block[b].end - 1];
+    if (term->kind != types::CBR || !term->args[0].name[0])
+        return 0;
+    int traps[2];
+    for (unsigned edge = 0; edge < 2; ++edge)
+        traps[edge] = bare_trap(f, &f->block[graph->target[2 * b + edge] - 1]);
+    if (traps[0] == traps[1])
+        return 0;
+    return traps[0] ? 2 : 1;
+}
+
+typedef struct {
+    const types::Operation *predicate;
+    unsigned char inverted;
+} RuntimeGuard;
+
+/* A dominating successor with a unique incoming edge carries the guard's
+   outcome. Compare only the same SSA value under the same integer ordering. */
+static int stronger_bound(const RuntimeGuard *guards, const types::IRGraph *graph, const types::IRDominance *dom,
+                          const Reachability *r, unsigned checked, const types::Operation *need, int wanted)
+{
+    int uns = !abi::strcmp(need->name, "lt.u");
+    if ((!uns && abi::strcmp(need->name, "lt.s")) || !need->args[0].name[0] || need->args[1].name[0])
+        return 0;
+    /* Verified i32 literals are sign-extended in the IR. Converting them
+       to uint64_t preserves their ordering under an unsigned comparison. */
+    types::int64_t limit = need->args[1].data.integer;
+    for (unsigned i = 0; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        const types::Operation *prove = guards[b].predicate;
+        if (b == checked || !prove || prove->type != need->type || abi::strcmp(prove->name, need->name) ||
+            abi::strcmp(prove->args[0].name, need->args[0].name) || prove->args[1].name[0])
+            continue;
+        unsigned slot = 2 * b + (guards[b].inverted ^ !wanted);
+        unsigned successor = graph->target[slot] - 1;
+        if (successor == 0 || graph->incoming[successor] != slot + 1 || graph->next[slot] ||
+            !abi::ir_dominates(dom, successor, checked))
+            continue;
+        types::int64_t bound = prove->args[1].data.integer;
+        if (uns) {
+            types::uint64_t unsigned_bound = (types::uint64_t)bound;
+            types::uint64_t unsigned_limit = (types::uint64_t)limit;
+            if (wanted ? unsigned_bound <= unsigned_limit : unsigned_bound >= unsigned_limit)
+                return 1;
+        } else if (wanted ? bound <= limit : bound >= limit) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void publish_range(types::Module *m, types::Definition *def, const ValueFact *proof)
+{
+    if (!proof->known || abi::ir_meta_fact(m->attributes, def->anchor, "fact.range"))
+        return;
+    abi::ir_meta_set_fact(abi::ir_meta_module_pool(m), &def->anchor, types::META_DEFINITION, "fact.range",
+                         (types::MetaValue){types::META_RANGE, 0, (types::uint64_t)proof->range.lower,
+                                                                      (types::uint64_t)proof->range.upper}, def->loc);
+}
+
+static int prove_runtime_checks(types::Module *m, types::Function *f, const Reachability *r)
+{
+    unsigned i;
+    types::IRGraph graph;
+    types::IRDominance dom;
+    int changed = 0, analyzed = 0;
+    ValuePropagation proof = {0};
+    RuntimeGuard guards[types::MAX_BLOCKS] = {0};
+    unsigned char selected[types::MAX_BLOCKS] = {0};
+    abi::ir_graph(&graph, f, 0);
+    for (i = 0; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        const types::Operation *term = &f->op[f->block[b].end - 1];
+        if (term->kind == types::CBR && term->args[0].name[0])
+            guards[b].predicate = branch_predicate(f, &term->args[0], &guards[b].inverted);
+    }
+    for (i = 0; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        unsigned safe = runtime_check_edges(f, &graph, b);
+        if (!safe)
+            continue;
+        types::Operation *term = &f->op[f->block[b].end - 1];
+        const types::Operation *predicate = guards[b].predicate;
+        if (!predicate || predicate->type == types::PTR)
+            continue;
+        if (!analyzed) {
+            collect_value_ranges(&proof, f, r);
+            abi::ir_analyze_dominance(&dom, &graph);
+            analyzed = 1;
+        }
+        int wanted = (safe == 1) ^ guards[b].inverted;
+        types::int64_t outcome;
+        if (fold_range_comparison(&proof, predicate, &outcome)) {
+            if (outcome != wanted)
+                continue;
+            if (m->check_facts)
+                for (unsigned a = 0; a < 2; ++a)
+                    if (predicate->args[a].name[0]) {
+                        unsigned id = value_definition(&proof, predicate->args[a].name) - 1;
+                        publish_range(m, &f->def[id], &proof.facts[id]);
+                    }
+        } else if (!stronger_bound(guards, &graph, &dom, r, b, predicate, wanted)) {
+            continue;
+        }
+        if (m->check_facts)
+            abi::ir_meta_set_fact(abi::ir_meta_module_pool(m), &term->anchor, types::META_OPERATION, "fact.guard",
+                                 (types::MetaValue){types::META_BOOL, 0, safe == 1, 0}, term->loc);
+        else
+            selected[b] = (unsigned char)safe;
+    }
+    for (i = 0; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        if (selected[b]) {
+            types::Operation *term = &f->op[f->block[b].end - 1];
+            term->args[0].name[0] = 0;
+            term->args[0].data.integer = selected[b] == 1;
+            fold_branch(term, m->attributes);
+            changed = 1;
+        }
+    }
+    abi::host_resize(proof.facts, 0);
+    return changed;
+}
+
+static void finish_facts(types::Module *m, const types::Target *target, void *context)
+{
+    (void)target;
+    (void)context;
+    PassState state = {0};
+    state.module = m;
+    state.fast_memcpy = abi::host_has_fast_memcpy();
+    for (unsigned i = 0; i < m->count; ++i) {
+        types::Function *f = m->functions[i];
+        if (f->declared || f->check_count)
+            continue;
+        unsigned b = f->blocks;
+        if (m->optimization == types::OPT_BASIC) {
+            b = 0;
+            while (b < f->blocks && !bare_trap(f, &f->block[b]))
+                ++b;
+        }
+        int may_prove = b != f->blocks;
+        if (!may_prove && !m->check_facts && !m->emit_facts)
+            continue;
+        Reachability r;
+        reachable(&r, f);
+        abi::ir_meta_begin_step(m, f);
+        if (may_prove && prove_runtime_checks(m, f, &r)) {
+            preserve_analyses(&state.flow, 0);
+            state.attributes = m->attributes;
+            simplify_control_flow(f, &state);
+            reachable(&r, f);
+        }
+        if (m->emit_facts) {
+            ValuePropagation proof = {0};
+            collect_value_ranges(&proof, f, &r);
+            for (unsigned d = 0; d < f->definitions; ++d)
+                publish_range(m, &f->def[d], &proof.facts[d]);
+            abi::host_resize(proof.facts, 0);
+        }
+        if (m->check_facts && m->attributes) {
+            FactAudit plan = {0};
+            plan_fact_checks(&plan, f, m->attributes);
+            /* The original checks are still present in audit mode. If the
+               function is full, keep those checks without duplicating them. */
+            if (plan.count)
+                audit_function_facts(m, f, &plan, 0);
+            abi::host_resize(plan.checks, 0);
+        }
+        abi::ir_meta_end_step(m, f);
+    }
+}
+
+static void check_target_operations(const types::Target *target, const types::Function *f)
+{
+    unsigned i;
+    for (i = 0; i < f->operations; ++i) {
+        const types::Operation *op = &f->op[i];
+        char name[types::NAME_SIZE + 4];
+        char *suffix;
+        const types::Rule *rule;
+        if (op->kind == types::ALLOC && op->alignment > target->alignment)
+            abi::fail(op->loc, "stack object alignment exceeds target frame alignment", nullptr);
+        if (op->kind != types::BINARY)
+            continue;
+        abi::strcpy(name, op->name);
+        suffix = name + abi::strlen(name);
+        abi::strcpy(suffix, ".reg");
+        if (abi::target_rule(target, name))
+            continue;
+        abi::strcpy(suffix, ".imm");
+        rule = abi::target_rule(target, name);
+        if (rule && !op->args[1].name[0]) {
+            types::int64_t args[types::MAX_OPERANDS] = {target->scratch[0], target->scratch[0], op->args[1].data.integer};
+            if (abi::target_fits(target, rule, args))
+                continue;
+        }
+        abi::fail(op->loc, "target lacks arithmetic rule", op->name);
+    }
+}

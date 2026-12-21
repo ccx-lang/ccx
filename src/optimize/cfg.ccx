@@ -1,0 +1,673 @@
+module ccx.optimize;
+
+static int discardable(const types::Operation *op)
+{
+    return op->kind == types::ALLOC || op->kind == types::HEAP_LOAD || pure_expression(op, binary_operation(op));
+}
+
+typedef struct Liveness {
+    unsigned char live[types::MAX_IR_OPS], parameters[types::MAX_VALUES];
+    unsigned work[types::MAX_IR_OPS + types::MAX_VALUES], count, queued;
+} Liveness;
+
+impl Liveness {
+    void mark(unsigned index)
+    {
+        if (!self->live[index]) {
+            self->live[index] = 1;
+            self->work[self->queued++] = index;
+            ++self->count;
+        }
+    }
+
+    void mark_parameter(unsigned id)
+    {
+        if (!self->parameters[id]) {
+            self->parameters[id] = 1;
+            self->work[self->queued++] = types::MAX_IR_OPS + id;
+        }
+    }
+
+    void mark_value(const types::Function *f, const types::Value *value)
+    {
+        if (!value->name[0])
+            return;
+        unsigned id = (unsigned)abi::ir_value(f, value->name);
+        const types::Definition *def = &f->def[id];
+        if (def->order >= 0) {
+            self->mark((unsigned)def->order);
+        } else if (def->block >= 0) {
+            const types::Block *block = &f->block[def->block];
+            /* Promotion may have moved the active copy to a new parameter range. */
+            if (id < block->param_base || id - block->param_base >= block->argc) {
+                unsigned end = block->param_base + block->argc;
+                id = block->param_base;
+                while (id < end && abi::strcmp(f->def[id].name, value->name))
+                    ++id;
+                if (id == end)
+                    abi::fail(value->loc, "missing active block parameter", value->name);
+            }
+            self->mark_parameter(id);
+        }
+    }
+}
+
+typedef struct Rewrite {
+    types::Operation *operations;
+    types::Definition *definitions;
+    types::OperandPool operand_pool;
+    types::MetaPool *attributes;
+    unsigned op_count, def_count;
+    int fast_memcpy;
+} Rewrite;
+
+impl Rewrite {
+    void reserve(const types::Function *f, unsigned operations, unsigned definitions, int fast_memcpy)
+    {
+        self->fast_memcpy = fast_memcpy;
+        self->operations = abi::host_resize(nullptr, operations * sizeof *f->op);
+        self->definitions = abi::host_resize(nullptr, definitions * sizeof *f->def);
+        self->def_count = f->argc;
+        if (f->argc)
+            abi::memcpy(self->definitions, f->def, f->argc * sizeof *f->def);
+    }
+
+    void replace(types::Function *f)
+    {
+        abi::host_resize(f->op, 0);
+        abi::host_resize(f->def, 0);
+        abi::ir_rewind_operands(&f->operand_pool, (types::OperandPool){0});
+        f->op = self->operations;
+        f->op_capacity = f->operations = self->op_count;
+        f->def = self->definitions;
+        f->def_capacity = f->definitions = self->def_count;
+        f->operand_pool = self->operand_pool;
+    }
+
+    void parameters(const types::Function *f, types::Block *block, unsigned index)
+    {
+        unsigned base = self->def_count;
+        for (unsigned i = 0; i < block->argc; ++i) {
+            types::Definition *def = &self->definitions[self->def_count++];
+            *def = f->def[block->param_base + i];
+            def->block = (int)index;
+        }
+        block->param_base = base;
+    }
+
+    void operation(const types::Function *f, unsigned block, unsigned index)
+    {
+        types::Operation *op = &self->operations[self->op_count];
+        if (self->fast_memcpy)
+            abi::memcpy(op, &f->op[index], sizeof *op);
+        else
+            *op = f->op[index];
+        abi::ir_copy_operands(&self->operand_pool, op);
+        if (defines_value(op)) {
+            types::Definition *def = &self->definitions[self->def_count];
+            *def = f->def[op->result];
+            def->block = (int)block;
+            def->order = (int)self->op_count;
+            op->result = self->def_count++;
+        }
+        ++self->op_count;
+    }
+}
+
+static void compact(types::Function *f, const Reachability *r, const Liveness *l, int fast_memcpy)
+{
+    Rewrite output = {0};
+    unsigned b, i, blocks = 0;
+    output.reserve(f, l->count, f->definitions, fast_memcpy);
+
+    /* An alloc denotes a frame slot even if its original block cannot execute. */
+    for (b = 1; b < f->blocks; ++b)
+        if (!r->seen[b])
+            for (i = f->block[b].first; i < f->block[b].end; ++i)
+                if (l->live[i])
+                    output.operation(f, 0, i);
+
+    for (b = 0; b < f->blocks; ++b) {
+        types::Block block = f->block[b];
+        unsigned start = blocks ? output.op_count : 0;
+        if (!r->seen[b])
+            continue;
+        output.parameters(f, &block, blocks);
+        for (i = block.first; i < block.end; ++i)
+            if (l->live[i])
+                output.operation(f, blocks, i);
+        block.first = start;
+        block.end = output.op_count;
+        f->block[blocks++] = block;
+    }
+    output.replace(f);
+    f->blocks = blocks;
+}
+
+static void mark_live_code(types::Function *f, PassState *state, const Reachability *r, Liveness *l)
+{
+    const types::IRGraph *graph = nullptr;
+    abi::memset(l->live, 0, f->operations);
+    abi::memset(l->parameters, 0, f->definitions);
+    l->queued = l->count = 0;
+    for (unsigned b = 0; b < r->count; ++b) {
+        const types::Block *block = &f->block[r->sequence[b]];
+        for (unsigned i = block->first; i < block->end; ++i)
+            if (!state->removed[i] && !discardable(&f->op[i]))
+                l->mark(i);
+    }
+    for (unsigned i = 0; i < l->queued; ++i) {
+        unsigned item = l->work[i];
+        if (item < types::MAX_IR_OPS) {
+            types::Operation *op = &f->op[item];
+            if (op->kind == types::CBR) {
+                l->mark_value(f, &op->args[0]);
+            } else if (op->kind != types::BR) {
+                types::OperationInputs inputs;
+                abi::ir_operation_inputs(&inputs, f, op);
+                for (unsigned j = 0; j < inputs.count; ++j)
+                    l->mark_value(f, inputs.values[j]);
+            }
+        } else {
+            /* Incoming operands are read only for a live destination slot. A
+               cycle of parameters that feeds no live operation stays dead. */
+            unsigned id = item - types::MAX_IR_OPS;
+            unsigned b = (unsigned)f->def[id].block;
+            unsigned a = id - f->block[b].param_base;
+            if (!graph)
+                graph = analyze_loop_graph(&state->flow, f);
+            for (unsigned e = graph->incoming[b]; e; e = graph->next[e - 1]) {
+                unsigned predecessor = (e - 1) / 2;
+                if (r->seen[predecessor]) {
+                    const types::Operation *term = &f->op[f->block[predecessor].end - 1];
+                    l->mark_value(f, &term->payload.edges[(e - 1) % 2].args[a]);
+                }
+            }
+        }
+    }
+}
+
+static int find_forwarders(types::Function *f, const Reachability *r, const Liveness *l,
+                          const types::Edge *forward[types::MAX_BLOCKS])
+{
+    types::uint16_t names[SSA_BUCKETS];
+    unsigned b, i, a, candidates = 0;
+    int has_parameters = 0;
+    /* Also thread explicit edges through an empty entry. The implicit entry
+       from the caller continues to use the first block. */
+    for (b = r->entry_targeted ? 0 : 1; b < f->blocks; ++b) {
+        const types::Block *block = &f->block[b];
+        const types::Operation *op = &f->op[block->end - 1];
+        if (!r->seen[b] || op->kind != types::BR)
+            continue;
+        for (i = block->first; i + 1 < block->end && !l->live[i]; ++i) {
+        }
+        if (i + 1 != block->end)
+            continue;
+        forward[b] = &op->payload.edges[0];
+        ++candidates;
+        if (!block->argc)
+            continue;
+        if (!has_parameters) {
+            abi::memset(names, 0, sizeof names);
+            has_parameters = 1;
+        }
+        for (a = 0; a < block->argc; ++a) {
+            unsigned id = block->param_base + a;
+            names[definition_bucket(names, f, f->def[id].name)] = (types::uint16_t)(id + 1);
+        }
+    }
+    if (!has_parameters)
+        return candidates != 0;
+    /* A forwarded block's parameters may only be used by its outgoing edge. */
+    for (b = 0; b < f->blocks; ++b)
+        for (i = f->block[b].first; i < f->block[b].end; ++i) {
+            types::OperationInputs inputs;
+            if (!l->live[i])
+                continue;
+            abi::ir_operation_inputs(&inputs, f, &f->op[i]);
+            for (a = 0; a < inputs.count; ++a) {
+                const types::Value *value = inputs.values[a];
+                unsigned id;
+                if (!value->name[0])
+                    continue;
+                id = names[definition_bucket(names, f, value->name)];
+                if (id && (unsigned)f->def[id - 1].block != b)
+                    forward[f->def[id - 1].block] = nullptr;
+            }
+        }
+    return 1;
+}
+
+static int thread_edge(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
+                       types::Operation *branch, unsigned successor, const unsigned *loop_ids, types::MetaPool *attributes)
+{
+    types::Edge *edge = &branch->payload.edges[successor];
+    unsigned first = (unsigned)abi::ir_edge_block(f, edge), b = first, remaining = f->blocks;
+    const types::Value *incoming = edge->args;
+    const types::Edge *outgoing;
+    types::Value buffer[2][types::MAX_ARGS];
+    unsigned slot = 0, a, loop = 0;
+    if (!forward[b])
+        return 0;
+    do {
+        const types::Block *block = &f->block[b];
+        /* A cycle consisting entirely of forwarding blocks must keep its control flow. */
+        if (!remaining--)
+            return 0;
+        if (loop_ids[b]) {
+            if (loop && loop != loop_ids[b])
+                return 0;
+            loop = loop_ids[b];
+        }
+        outgoing = forward[b];
+        for (a = 0; a < outgoing->argc; ++a) {
+            const types::Value *value = &outgoing->args[a];
+            if (value->name[0])
+                for (unsigned p = 0; p < block->argc; ++p)
+                    if (!abi::strcmp(value->name, f->def[block->param_base + p].name)) {
+                        value = &incoming[p];
+                        break;
+                    }
+            buffer[slot][a] = *value;
+        }
+        incoming = buffer[slot];
+        slot ^= 1;
+        b = (unsigned)abi::ir_edge_block(f, outgoing);
+    } while (forward[b]);
+    if (loop && !abi::ir_meta_bind_loop(attributes, &f->block[b], loop))
+        return 0;
+    if (attributes)
+        for (unsigned hop = first; hop != b; hop = (unsigned)abi::ir_edge_block(f, forward[hop])) {
+            abi::ir_meta_thread_jump(attributes, branch, successor, &f->op[f->block[hop].end - 1]);
+            abi::ir_meta_forward_block(attributes, &f->block[hop], &f->block[b]);
+        }
+    abi::ir_set_edge(f, edge, b);
+    abi::ir_resize_edge(&f->operand_pool, edge, outgoing->argc);
+    for (a = 0; a < edge->argc; ++a)
+        edge->args[a] = incoming[a];
+    return 1;
+}
+
+enum { THREADED_EDGE = 1, FOLDED_BRANCH = 2 };
+
+static unsigned thread_successors(types::Function *f, const types::Edge *const forward[types::MAX_BLOCKS],
+                                  unsigned block, const unsigned *loop_ids, types::MetaPool *attributes)
+{
+    types::Operation *op = &f->op[f->block[block].end - 1];
+    unsigned changes = 0;
+    for (unsigned e = 0; e < edge_count(op); ++e)
+        changes |= (unsigned)thread_edge(f, forward, op, e, loop_ids, attributes);
+    return changes | (fold_branch(op, attributes) ? FOLDED_BRANCH : 0);
+}
+
+static const types::IRDominance *analyze_dominance(ControlFlowAnalysis *analysis, const types::IRGraph *graph);
+
+/* A removed backedge can turn an old loop header into a plain forwarder.
+   Only headers with a current natural backedge carry a budget to a successor. */
+static void forwarding_loop_ids(types::Function *f, PassState *state, const Reachability *r,
+                                const types::Edge *const forward[types::MAX_BLOCKS], unsigned *loop_ids)
+{
+    unsigned b;
+    for (b = 0; b < f->blocks; ++b)
+        if (forward[b] && f->block[b].anchor && abi::ir_meta_loop_id(state->attributes, f->block[b].anchor))
+            break;
+    if (b == f->blocks)
+        return;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    const types::IRDominance *dom = analyze_dominance(&state->flow, graph);
+    for (b = 0; b < f->blocks; ++b) {
+        unsigned anchor = f->block[b].anchor;
+        unsigned id = abi::ir_meta_loop_id(state->attributes, anchor);
+        if (!id || !r->seen[b])
+            continue;
+        for (unsigned edge = graph->incoming[b]; edge; edge = graph->next[edge - 1]) {
+            unsigned pred = (edge - 1) / 2;
+            if (r->seen[pred] && abi::ir_dominates(dom, b, pred)) {
+                loop_ids[b] = id;
+                break;
+            }
+        }
+        if (!loop_ids[b])
+            abi::ir_meta_detach_loop(state->attributes, anchor);
+    }
+}
+
+static unsigned thread_forwarders(types::Function *f, PassState *state, const Reachability *r, const Liveness *l)
+{
+    const types::Edge *forward[types::MAX_BLOCKS] = {0};
+    unsigned loop_ids[types::MAX_BLOCKS] = {0};
+    const types::Edge *entry;
+    unsigned changed;
+    if (!find_forwarders(f, r, l, forward))
+        return 0;
+    if (state->attributes)
+        forwarding_loop_ids(f, state, r, forward, loop_ids);
+    /* Thread the entry's own edges first so a forwarding cycle through it can
+       still reduce to a self-edge. Then thread other blocks through the entry. */
+    entry = forward[0];
+    forward[0] = nullptr;
+    changed = thread_successors(f, forward, 0, loop_ids, state->attributes);
+    forward[0] = entry;
+    for (unsigned i = 1; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        if (!forward[b])
+            changed |= thread_successors(f, forward, b, loop_ids, state->attributes);
+    }
+    return changed;
+}
+
+static const types::IRDominance *analyze_dominance(ControlFlowAnalysis *analysis, const types::IRGraph *graph)
+{
+    if (rebuild_analysis(analysis, ANALYSIS_DOMINANCE)) {
+        abi::ir_analyze_dominance(&analysis->dominance, graph);
+        ++analysis->counts[ANALYSIS_DOMINANCE].rebuilds;
+    }
+    return &analysis->dominance;
+}
+
+static ScalarValue parameter_alias(const ScalarValue *aliases, unsigned id)
+{
+    while (aliases[id - 1].definition && aliases[id - 1].definition != id)
+        id = aliases[id - 1].definition;
+    return aliases[id - 1];
+}
+
+static int resolve_block_parameter(const types::Function *f, const Reachability *r, const types::IRGraph *g,
+                                   const types::uint16_t *names, ScalarValue *aliases, unsigned b, unsigned a)
+{
+    unsigned id = f->block[b].param_base + a + 1;
+    ScalarValue incoming = {0};
+    int self = 0, initial = 0, merge = 0;
+    for (unsigned e = g->incoming[b]; e; e = g->next[e - 1]) {
+        unsigned slot = e - 1, predecessor = slot / 2;
+        if (!r->seen[predecessor])
+            continue;
+        const types::Operation *term = &f->op[f->block[predecessor].end - 1];
+        const types::Value *arg = &term->payload.edges[slot % 2].args[a];
+        ScalarValue value = arg->name[0]
+            ? parameter_alias(aliases, names[definition_bucket(names, f, arg->name)])
+            : (ScalarValue){0, arg->data.integer};
+        if (value.definition == id) {
+            self = 1;
+            continue;
+        }
+        if (initial && (value.definition != incoming.definition ||
+                        (!value.definition && value.literal != incoming.literal)))
+            return 0;
+        merge |= initial;
+        incoming = value;
+        initial = 1;
+    }
+    /* The first arrival cannot read the current parameter. A common value
+       on all other incoming edges therefore dominates the use. */
+    if (!initial || (!self && !merge))
+        return 0;
+    aliases[id - 1] = incoming;
+    return 1;
+}
+
+static void replace_parameter_uses(types::Function *f, const Reachability *r,
+                                   const types::uint16_t *names, const ScalarValue *aliases, const Liveness *l)
+{
+    for (unsigned i = 0; i < r->count; ++i) {
+        const types::Block *block = &f->block[r->sequence[i]];
+        for (unsigned j = block->first; j < block->end; ++j) {
+            if (l && !l->live[j])
+                continue;
+            types::OperationInputs inputs;
+            abi::ir_operation_inputs(&inputs, f, &f->op[j]);
+            for (unsigned k = 0; k < inputs.count; ++k) {
+                types::Value *value = inputs.values[k];
+                if (value->name[0]) {
+                    unsigned id = names[definition_bucket(names, f, value->name)];
+                    if (aliases[id - 1].definition != id) {
+                        ScalarValue replacement = parameter_alias(aliases, id);
+                        write_scalar_value(value, f, &replacement);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static int filter_block_parameters(types::Function *f, const types::IRGraph *g, const unsigned char *keep,
+                                   types::MetaPool *attributes)
+{
+    int folded = 0;
+    /* Filter arguments against the original parameter positions before
+       compacting the definitions in each block. */
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Operation *term = &f->op[f->block[b].end - 1];
+        for (unsigned e = 0; e < edge_count(term); ++e) {
+            types::Edge *edge = &term->payload.edges[e];
+            const types::Block *dest = &f->block[g->target[2 * b + e] - 1];
+            unsigned kept = 0;
+            for (unsigned a = 0; a < edge->argc; ++a) {
+                unsigned id = dest->param_base + a;
+                if (keep[id]) {
+                    if (kept != a)
+                        edge->args[kept] = edge->args[a];
+                    ++kept;
+                }
+            }
+            edge->argc = kept;
+        }
+        folded |= fold_branch(term, attributes);
+    }
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        types::Block *block = &f->block[b];
+        unsigned kept = 0;
+        for (unsigned a = 0; a < block->argc; ++a) {
+            unsigned id = block->param_base + a;
+            if (keep[id]) {
+                if (kept != a)
+                    f->def[block->param_base + kept] = f->def[id];
+                ++kept;
+            }
+        }
+        block->argc = kept;
+    }
+    return folded;
+}
+
+static int simplify_block_parameters(types::Function *f, PassState *state, const Reachability *r,
+                                     const Liveness *l)
+{
+    unsigned i = 1;
+    while (i < r->count && !f->block[r->sequence[i]].argc)
+        ++i;
+    if (i == r->count)
+        return 0;
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    types::uint16_t names[SSA_BUCKETS] = {0};
+    ScalarValue *aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
+    int changed = 0;
+    for (unsigned d = 0; d < f->definitions; ++d) {
+        const types::Definition *def = &f->def[d];
+        aliases[d] = (ScalarValue){d + 1, 0};
+        /* Promotion and parameter filtering can leave inactive copies. */
+        if (def->block >= 0 && def->order < 0) {
+            const types::Block *block = &f->block[def->block];
+            if (d < block->param_base || d - block->param_base >= block->argc)
+                continue;
+        }
+        names[definition_bucket(names, f, def->name)] = (types::uint16_t)(d + 1);
+    }
+    for (; i < r->count; ++i) {
+        unsigned b = r->sequence[i];
+        for (unsigned a = 0; a < f->block[b].argc; ++a) {
+            /* Leave pointer parameters in the shapes expected by checked
+               loop versioning and address recurrence. */
+            if (f->def[f->block[b].param_base + a].type != types::PTR)
+                changed |= resolve_block_parameter(f, r, graph, names, aliases, b, a);
+        }
+    }
+    if (changed) {
+        unsigned char keep[types::MAX_VALUES];
+        for (unsigned d = 0; d < f->definitions; ++d)
+            keep[d] = aliases[d].definition == d + 1;
+        replace_parameter_uses(f, r, names, aliases, l);
+        if (filter_block_parameters(f, graph, keep, state->attributes))
+            preserve_analyses(&state->flow, 0);
+    }
+    abi::host_resize(aliases, 0);
+    return changed;
+}
+
+static int has_dead_block_parameters(const types::Function *f, const Reachability *r, const Liveness *l)
+{
+    for (unsigned i = 1; i < r->count; ++i) {
+        const types::Block *block = &f->block[r->sequence[i]];
+        for (unsigned a = 0; a < block->argc; ++a)
+            if (!l->parameters[block->param_base + a])
+                return 1;
+    }
+    return 0;
+}
+
+enum { CLEAN_LIVENESS, CLEAN_PARAMETERS, CLEAN_FORWARDERS };
+
+static unsigned clean_control_flow(types::Function *f, PassState *state, unsigned mode)
+{
+    const Reachability *r;
+    Liveness *l = abi::host_resize(nullptr, sizeof *l);
+    int parameters_removed = 0;
+    for (;;) {
+        r = analyze_reachability(&state->flow, f);
+        mark_live_code(f, state, r, l);
+        if (has_dead_block_parameters(f, r, l)) {
+            parameters_removed = 1;
+            const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+            if (filter_block_parameters(f, graph, l->parameters, state->attributes)) {
+                preserve_analyses(&state->flow, 0);
+                continue;
+            }
+        }
+        if (mode == CLEAN_FORWARDERS) {
+            unsigned changes = thread_forwarders(f, state, r, l);
+            if (changes)
+                preserve_analyses(&state->flow, 0);
+            if (changes & THREADED_EDGE)
+                continue;
+        }
+        if (mode == CLEAN_LIVENESS || !simplify_block_parameters(f, state, r, l))
+            break;
+        parameters_removed = 1;
+    }
+    int drops_blocks = r->count != f->blocks;
+    if (parameters_removed || l->count != f->operations || drops_blocks)
+        compact(f, r, l, state->fast_memcpy);
+    abi::host_resize(l, 0);
+    return drops_blocks ? 0 : PRESERVE_CONTROL_FLOW;
+}
+
+static unsigned eliminate_dead_code(types::Function *f, PassState *state)
+{
+    return clean_control_flow(f, state, CLEAN_LIVENESS);
+}
+
+static unsigned simplify_control_flow(types::Function *f, PassState *state)
+{
+    return clean_control_flow(f, state, CLEAN_FORWARDERS);
+}
+
+static unsigned clean_changed_values(types::Function *f, PassState *state, unsigned mode)
+{
+    abi::memset(state->removed, 0, sizeof state->removed);
+    preserve_analyses(&state->flow, propagate_values(f, state));
+    preserve_analyses(&state->flow, simplify_branches(f, state));
+    return clean_control_flow(f, state, mode);
+}
+
+static unsigned merge_linear_blocks(types::Function *f, PassState *state)
+{
+    if (f->blocks < 2)
+        return PRESERVE_CONTROL_FLOW;
+    const Reachability *r = analyze_reachability(&state->flow, f);
+    const types::IRGraph *graph = analyze_loop_graph(&state->flow, f);
+    types::uint16_t next[types::MAX_BLOCKS] = {0};
+    unsigned char merged[types::MAX_BLOCKS] = {0};
+    unsigned count = 0;
+    for (unsigned b = 1; b < f->blocks; ++b) {
+        unsigned incoming = graph->incoming[b];
+        if (!r->seen[b] || !incoming || graph->next[incoming - 1])
+            continue;
+        unsigned predecessor = (incoming - 1) / 2;
+        const types::Block *source = &f->block[predecessor], *target = &f->block[b];
+        /* Moving an earlier destination after its predecessor can extend
+           live intervals through an intervening loop. */
+        if (!r->seen[predecessor] || predecessor >= b || source->first + 1 == source->end ||
+            target->first + 1 == target->end ||
+            f->op[source->end - 1].kind != types::BR || f->op[target->end - 1].kind != types::BR)
+            continue;
+        /* A reachable non-entry block with one incoming edge cannot have a
+           natural backedge. An old node on it does not belong to the chain. */
+        if (target->anchor)
+            abi::ir_meta_detach_loop(state->attributes, target->anchor);
+        next[predecessor] = (types::uint16_t)(b + 1);
+        merged[b] = 1;
+        ++count;
+    }
+    if (!count)
+        return PRESERVE_CONTROL_FLOW;
+
+    types::uint16_t names[SSA_BUCKETS] = {0};
+    ScalarValue *aliases = abi::host_resize(nullptr, f->definitions * sizeof *aliases);
+    for (unsigned d = 0; d < f->definitions; ++d) {
+        names[definition_bucket(names, f, f->def[d].name)] = (types::uint16_t)(d + 1);
+        aliases[d] = (ScalarValue){d + 1, 0};
+    }
+    for (unsigned source = 0; source < f->blocks; ++source) {
+        if (!next[source])
+            continue;
+        const types::Block *target = &f->block[next[source] - 1];
+        const types::Edge *edge = &f->op[f->block[source].end - 1].payload.edges[0];
+        for (unsigned a = 0; a < target->argc; ++a) {
+            const types::Value *operand = &edge->args[a];
+            aliases[target->param_base + a] = operand->name[0]
+                ? (ScalarValue){names[definition_bucket(names, f, operand->name)], 0}
+                : (ScalarValue){0, operand->data.integer};
+        }
+    }
+    replace_parameter_uses(f, r, names, aliases, nullptr);
+    abi::host_resize(aliases, 0);
+
+    unsigned capacity = f->blocks - count, written = 0;
+    types::Block *blocks = abi::host_resize(nullptr, capacity * sizeof *blocks);
+    Rewrite output = {0};
+    output.reserve(f, f->operations - count, f->definitions, state->fast_memcpy);
+    for (unsigned b = 0; b < f->blocks; ++b) {
+        if (merged[b])
+            continue;
+        types::Block block = f->block[b];
+        block.first = output.op_count;
+        output.parameters(f, &block, written);
+        unsigned member = b;
+        for (;;) {
+            const types::Block *current = &f->block[member];
+            unsigned end = current->end - (next[member] != 0);
+            for (unsigned i = current->first; i < end; ++i) {
+                abi::ir_meta_move_between_blocks(state->attributes, f, i, member, b);
+                output.operation(f, written, i);
+            }
+            if (!next[member])
+                break;
+            member = next[member] - 1;
+            const types::Block *entry = &f->block[member];
+            unsigned first = entry->first;
+            while (discardable(&f->op[first]))
+                ++first;
+            abi::ir_meta_absorb_jump(state->attributes, entry, &f->op[first], &f->op[end]);
+            block.anchor = abi::ir_meta_merge(state->attributes, block.anchor, entry->anchor, block.loc);
+        }
+        block.end = output.op_count;
+        blocks[written++] = block;
+    }
+    abi::host_resize(f->block, 0);
+    f->block = blocks;
+    f->blocks = f->block_capacity = written;
+    output.replace(f);
+    preserve_analyses(&state->flow, 0);
+    return clean_changed_values(f, state, CLEAN_PARAMETERS);
+}
