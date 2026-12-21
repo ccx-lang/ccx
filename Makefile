@@ -28,7 +28,8 @@ HOST_VIEW_REVISIONS = 747b8f0a460fcbb402876a39cccc1bb824595e5f \
 	66b1c30876fd9e684329c3b9d1e74aa09d397d19 3830f4473b61af380304d8a25bfbb42f3f9f3ed6 \
 	04c7481dcb914028ac95e086691cb28d3a671728 132873d9c474ceb7c8096805977f7db380d9252c \
 	6c8eac769aac89308a195814a7deaced2116079b \
-	28b34e9ba2a41cc94f9c77eb1df380dce12c1ca4
+	28b34e9ba2a41cc94f9c77eb1df380dce12c1ca4 \
+	64d1055d8ad5b756deecdcbbdc14d55b62040525
 HOST_MODULE_INTERFACES = src/location.ccx src/types.ccx src/abi.ccx targets/riscv64-linux-lp64.target
 
 .PHONY: all check check-rv64-virt check-wasm quality performance coverage-native clean clean-reports
@@ -56,6 +57,12 @@ $(addsuffix .deps.h,build/args.c $(HOST_RUNTIME)): build/%.c.deps.h: runtime/%.c
 $(addsuffix .deps.h,$(UNIT_VIEWS)): build/%.c.deps.h: tests/unit/%.ccx
 build/main.c.deps.h build/cli.c.deps.h: src/cli_api.ccx
 build/cli.c.deps.h build/args.c.deps.h: runtime/args_api.ccx
+# A module's parts compile with it, so each host view also depends on every part its manifest lists.
+build/host-view-parts.mk: $(wildcard tools/*.ccx)
+	@mkdir -p build
+	@awk '$$1 == "module-part" { view = FILENAME; sub(/^tools\//, "build/", view); \
+		sub(/\.ccx$$/, ".c.deps.h", view); print view ": " $$3 }' $^ > $@.tmp && mv -f $@.tmp $@
+-include build/host-view-parts.mk
 
 # The host view tool writes the header before the C file. Remove both when generation fails or
 # is interrupted, so that a fresh header never stands in for a stale or truncated C file.
@@ -110,7 +117,7 @@ coverage-native:
 	sh tools/coverage_check.sh "$(COVERAGE_SEED)" "$(COVERAGE_TARGET)" "$(PYTHON)"
 
 clean:
-	rm -f ccx build/unit $(HOST_VIEWS) $(addsuffix .deps.h,$(HOST_VIEWS)) build/host-view-seed
+	rm -f ccx build/unit $(HOST_VIEWS) $(addsuffix .deps.h,$(HOST_VIEWS)) build/host-view-seed build/host-view-parts.mk
 
 # Remove gate, native test and native coverage reports. Each run keeps only recent ones already.
 clean-reports:
