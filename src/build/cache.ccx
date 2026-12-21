@@ -1,0 +1,461 @@
+module ccx.build;
+
+static void open_cache(types::ModuleCache *cache, const types::BuildOptions *options, const char *description,
+                       const types::Target *target)
+{
+    types::size_t size;
+    types::Digest digest;
+    unsigned char strategy[4];
+    unsigned char *program;
+    if (!options->cache_directory)
+        return;
+    program = abi::host_executable_bytes(options->program, &size);
+    if (!program)
+        return;
+    digest_bytes(cache->compiler, program, size);
+    abi::host_resize(program, 0);
+    abi::digest_init(&digest);
+    if (target->format == types::OBJECT_ELF) {
+        abi::digest_update(&digest, description, abi::strlen(description));
+        abi::digest_update(&digest, target->rule_source, sizeof target->rule_source);
+    } else {
+        abi::digest_update(&digest, target->object_profiles[types::TARGET_PROFILE_COMPILE], sizeof target->object_profiles[types::TARGET_PROFILE_COMPILE]);
+    }
+    abi::put_le(strategy, options->optimization, sizeof strategy);
+    abi::digest_update(&digest, strategy, sizeof strategy);
+    if (options->check_facts)
+        abi::digest_update(&digest, "check-facts", sizeof "check-facts" - 1);
+    if (options->optimization == types::OPT_BASIC && (target->registers.leaf || target->registers.preserved)) {
+        unsigned char registers[16];
+        abi::put_le(registers, target->registers.leaf, 8);
+        abi::put_le(registers + 8, target->registers.preserved, 8);
+        abi::digest_update(&digest, registers, sizeof registers);
+        for (unsigned i = 0; i < target->instructions.count; ++i)
+            abi::digest_update(&digest, &target->instructions.entries[i].direct, 1);
+    }
+    if (options->optimization == types::OPT_BASIC &&
+        (target->optimization.vector_sum_alignment || target->optimization.compare_flags ||
+         target->optimization.move_wide[types::MOVE_WIDE_ZERO] || target->optimization.multiply_add_i32 ||
+         target->optimization.loop_constants || target->optimization.shifted_logical[0] ||
+         target->optimization.stack_adjust[types::STACK_SUBTRACT] || target->optimization.stack_pair ||
+         target->optimization.loop_pad || target->optimization.register_move || target->optimization.memory_index[0] ||
+         target->optimization.memory_offset[0] || target->optimization.memory_zero ||
+         target->optimization.integer_extend[types::EXTEND_I8S] ||
+         target->optimization.logical_immediate[0]))
+        abi::digest_update(&digest, target->optimization.digest, sizeof target->optimization.digest);
+    abi::digest_finish(&digest, cache->target);
+    abi::host_cache_directory(options->cache_directory);
+    cache->directory = options->cache_directory;
+    cache->meta_map = options->meta_map;
+    cache->format = target->format;
+}
+
+static void digest_number(types::Digest *digest, types::uint64_t number)
+{
+    unsigned char bytes[8];
+    abi::put_le(bytes, number, sizeof bytes);
+    abi::digest_update(digest, bytes, sizeof bytes);
+}
+
+static void digest_string(types::Digest *digest, const char *value)
+{
+    abi::digest_update(digest, value, abi::strlen(value) + 1);
+}
+
+static void digest_sample(void *context, const unsigned char *symbol, unsigned width,
+                          unsigned ordinal, types::uint64_t count)
+{
+    types::Digest *digest = context;
+    digest_number(digest, width);
+    abi::digest_update(digest, symbol, width);
+    digest_number(digest, ordinal);
+    digest_number(digest, count);
+}
+
+static int digest_module_feedback(types::Digest *digest, types::MetaPool *pool, const types::MetaBuffer *samples,
+                                  const char *path, const char *format)
+{
+    types::Digest feedback;
+    unsigned char hash[types::DIGEST_SIZE];
+    abi::digest_init(&feedback);
+    digest_string(&feedback, path);
+    /* Only requests or samples for this source path affect its object. */
+    if (!abi::ir_meta_visit_profile(pool, samples, path, &feedback, digest_sample))
+        return 0;
+    abi::digest_finish(&feedback, hash);
+    digest_string(digest, format);
+    abi::digest_update(digest, hash, sizeof hash);
+    return 1;
+}
+
+/* Feedback names the source file of each function, so every file of a module counts. */
+static int module_feedback(types::Digest *digest, const types::ModuleCache *cache, const types::MetaBuffer *samples,
+                           const types::SourceModule *module, const char *format)
+{
+    int found = digest_module_feedback(digest, cache->profile_pool, samples, module->path, format);
+    for (const types::SourceModule *part = module->next_part; part; part = part->next_part)
+        found |= digest_module_feedback(digest, cache->profile_pool, samples, part->path, format);
+    return found;
+}
+
+static int module_alignment_requested(const types::ModuleCache *cache, const types::SourceModule *module)
+{
+    int requested = abi::ir_meta_visit_profile(cache->profile_pool, cache->alignment_requests, module->path,
+                                               nullptr, nullptr);
+    for (const types::SourceModule *part = module->next_part; !requested && part; part = part->next_part)
+        requested = abi::ir_meta_visit_profile(cache->profile_pool, cache->alignment_requests, part->path,
+                                               nullptr, nullptr);
+    return requested;
+}
+
+static void module_key(const types::ModuleCache *cache, types::SourceModule *module,
+                       const types::SourceModule *entry)
+{
+    types::Digest digest;
+    unsigned i;
+    abi::digest_init(&digest);
+    digest_string(&digest, "ccx-module-5");
+    abi::digest_update(&digest, cache->compiler, sizeof cache->compiler);
+    abi::digest_update(&digest, cache->target, sizeof cache->target);
+    if (cache->meta_map) {
+        digest_string(&digest, cache->loop_map ? "ccx-compiled-loop-map-1" : "ccx-compiled-map-3");
+        digest_string(&digest, module->path);
+    }
+    if (cache->profile_samples)
+        module_feedback(&digest, cache, cache->profile_samples, module, "ccx-profile-1");
+    if (cache->alignment_requests)
+        module->alignment.requested = module_feedback(&digest, cache, cache->alignment_requests, module,
+                                                      "ccx-loop-align-1");
+    digest_string(&digest, module->name);
+    digest_number(&digest, module == entry);
+    digest_string(&digest, module->text);
+    for (const types::SourceModule *part = module->next_part; part; part = part->next_part) {
+        digest_string(&digest, "ccx-module-part-1");
+        if (cache->meta_map)
+            digest_string(&digest, part->path);
+        digest_string(&digest, part->text);
+    }
+    digest_number(&digest, module->import_count);
+    for (i = 0; i < module->import_count; ++i) {
+        const types::SourceImport *import = &module->imports[i];
+        digest_string(&digest, import->alias);
+        digest_string(&digest, import->module->name);
+        abi::digest_update(&digest, import->module->interface_digest, types::DIGEST_SIZE);
+        abi::digest_update(&digest, import->module->inline_digest, types::DIGEST_SIZE);
+        if (cache->meta_map)
+            abi::digest_update(&digest, import->module->inline_origin_digest, types::DIGEST_SIZE);
+    }
+    abi::digest_finish(&digest, module->cache_key);
+}
+
+static char *cache_path(const types::ModuleCache *cache, const unsigned char key[types::DIGEST_SIZE])
+{
+    const char *hex = "0123456789abcdef";
+    types::size_t length = abi::strlen(cache->directory);
+    char *path = abi::host_resize(nullptr, length + 2 * types::DIGEST_SIZE + sizeof "/.o");
+    unsigned i;
+    abi::memcpy(path, cache->directory, length);
+    path[length++] = '/';
+    for (i = 0; i < types::DIGEST_SIZE; ++i) {
+        path[length++] = hex[key[i] >> 4];
+        path[length++] = hex[key[i] & 15];
+    }
+    abi::strcpy(path + length, ".o");
+    return path;
+}
+
+enum { CACHE_TRAILER = 16 + 3 * types::DIGEST_SIZE, CACHE_ALIGNMENT = 16,
+       MAX_MAPPED_CACHE_ENTRY = 128 * 1024 * 1024 };
+
+static types::uint64_t cache_length(const unsigned char *bytes)
+{
+    types::uint64_t length = 0;
+    unsigned i;
+    for (i = 0; i < 8; ++i)
+        length |= (types::uint64_t)bytes[i] << (i * 8);
+    return length;
+}
+
+/* The usage graph is private cache metadata, independent of the exported interface digest. */
+static int restore_usage(types::SourceUsage *usage, const unsigned char *data, types::size_t size)
+{
+    types::uint64_t definitions, references;
+    types::size_t definition_size, reference_size;
+    unsigned i;
+    if (size < 16)
+        return 0;
+    definitions = cache_length(data);
+    references = cache_length(data + 8);
+    size -= 16;
+    if (definitions > types::MAX_FUNCS + types::MAX_GLOBALS ||
+        definitions > size / sizeof *usage->definitions)
+        return 0;
+    definition_size = definitions * sizeof *usage->definitions;
+    size -= definition_size;
+    if (references > size / sizeof *usage->references || references > 4294967295UL)
+        return 0;
+    reference_size = references * sizeof *usage->references;
+    if (reference_size != size)
+        return 0;
+    if (definition_size) {
+        usage->definitions = abi::host_resize(nullptr, definition_size);
+        abi::memcpy(usage->definitions, data + 16, definition_size);
+    }
+    if (reference_size) {
+        usage->references = abi::host_resize(nullptr, reference_size);
+        abi::memcpy(usage->references, data + 16 + definition_size, reference_size);
+    }
+    for (i = 0; i < definitions; ++i)
+        if (usage->definitions[i].name[types::NAME_SIZE - 1] ||
+            usage->definitions[i].local_name[types::NAME_SIZE - 1])
+            break;
+    if (i == definitions) {
+        /* Cached builds have no test sources and cannot contain test-only origins. */
+        for (i = 0; i < references; ++i)
+            if (usage->references[i].origin > definitions ||
+                usage->references[i].target[types::NAME_SIZE - 1])
+                break;
+        if (i == references) {
+            usage->definition_count = (unsigned)definitions;
+            usage->reference_count = (unsigned)references;
+            return 1;
+        }
+    }
+    abi::host_resize(usage->definitions, 0);
+    abi::host_resize(usage->references, 0);
+    abi::memset(usage, 0, sizeof *usage);
+    return 0;
+}
+
+static int matching_cache_format(types::ObjectFormat format, const unsigned char *bytes, types::uint64_t size)
+{
+    if (!size)
+        return 1;
+    if (format == types::OBJECT_MACHO)
+        return size >= 32 && !abi::memcmp(bytes, "\317\372\355\376", 4);
+    if (format == types::OBJECT_COFF)
+        return size >= 20 && bytes[0] == 0x64 && bytes[1] == 0x86;
+    if (format == types::OBJECT_WASM)
+        return size >= sizeof "ir 1\ntarget " - 1 && !abi::memcmp(bytes, "ir 1\ntarget ", sizeof "ir 1\ntarget " - 1);
+    return size >= 64 && !abi::memcmp(bytes, "\177ELF", 4);
+}
+
+/* A cached block contributes rows only. Object headers come from this link. */
+static int cached_map_rows(const types::ModuleCache *cache, const unsigned char *row, types::size_t size)
+{
+    while (size) {
+        const unsigned char *newline = abi::memchr(row, '\n', size);
+        if (!newline)
+            return 0;
+        const unsigned char *number = row;
+        if (cache->loop_map) {
+            if (newline - row <= 5 || abi::memcmp(row, "loop ", 5))
+                return 0;
+            number += 5;
+        }
+        if (*number < '0' || *number > '9')
+            return 0;
+        size -= (types::size_t)(newline + 1 - row);
+        row = newline + 1;
+    }
+    return 1;
+}
+
+static int restore_cached_metadata(const types::ModuleCache *cache, const types::Target *target,
+                                   types::SourceModule *unit,
+                                   unsigned char *interface, types::size_t interface_size,
+                                   unsigned char *data, types::size_t size, int has_object)
+{
+    const unsigned char *map = nullptr;
+    unsigned char *origins = nullptr;
+    types::size_t map_size = 0, origin_size = 0;
+    types::CachedAlignment alignment = {0};
+    alignment.requested = unit->alignment.requested;
+    if (alignment.requested) {
+        if (size < CACHE_ALIGNMENT)
+            return 0;
+        types::uint64_t object_size = cache_length(data), rows_size = cache_length(data + 8);
+        data += CACHE_ALIGNMENT;
+        size -= CACHE_ALIGNMENT;
+        if (object_size > size || rows_size > size - object_size ||
+            (object_size && !has_object) || (rows_size && (!object_size || !cache->meta_map)))
+            return 0;
+        if (object_size) {
+            alignment.alternative.image = (types::ObjectImage){unit->path, data, object_size};
+            if (!abi::elf_cached_alignment(target, &alignment.alternative) ||
+                !cached_map_rows(cache, data + object_size, rows_size))
+                return 0;
+            alignment.map = (types::MetaMapBlock){data + object_size, rows_size, 0};
+        }
+        data += object_size + rows_size;
+        size -= object_size + rows_size;
+    }
+    if (cache->meta_map) {
+        if (size < 8)
+            return 0;
+        map_size = cache_length(data);
+        if (map_size > size - 8)
+            return 0;
+        map = data + 8;
+        data += 8 + map_size;
+        size -= 8 + map_size;
+        if (!cached_map_rows(cache, map, map_size))
+            return 0;
+        if (size < 8 || interface_size < 32)
+            return 0;
+        types::uint64_t companion_size = cache_length(data), inline_size = cache_length(interface);
+        if (companion_size > size - 8 || inline_size > interface_size - 32 ||
+            (companion_size && companion_size <= types::DIGEST_SIZE))
+            return 0;
+        const unsigned char *body = interface + interface_size - inline_size;
+        if (cache_length(body - 8) != inline_size)
+            return 0;
+        origins = data + 8;
+        if (companion_size) {
+            unsigned char checksum[types::DIGEST_SIZE];
+            digest_bytes(checksum, body, inline_size);
+            if (abi::memcmp(checksum, origins, sizeof checksum))
+                return 0;
+            origins += types::DIGEST_SIZE;
+            origin_size = companion_size - types::DIGEST_SIZE;
+        }
+        if (!abi::ir_inline_origins_valid(origins, origin_size, body, inline_size))
+            return 0;
+        data += 8 + companion_size;
+        size -= 8 + companion_size;
+    }
+    if (!restore_usage(&unit->usage, data, size))
+        return 0;
+    unit->alignment = alignment;
+    unit->cached_map = map;
+    unit->cached_map_size = map_size;
+    unit->inline_origin_data = origin_size ? origins : nullptr;
+    unit->inline_origin_size = origin_size;
+    return 1;
+}
+
+static void check_cache_path(const types::ModuleCache *cache, const char *path)
+{
+    if (cache->profile_input)
+        abi::check_meta_map_input(path, cache->profile_input);
+    if (cache->alignment_input)
+        abi::check_meta_map_input(path, cache->alignment_input);
+    if (cache->meta_map) {
+        abi::check_meta_map_input(cache->meta_map, path);
+        abi::check_meta_map_input(cache->output, path);
+        abi::check_meta_map_input(cache->statistics, path);
+    }
+}
+
+extern "C" int module_cache_read(const types::ModuleCache *cache, const types::Target *target, types::SourceModule *unit,
+                                const types::SourceModule *entry)
+{
+    types::size_t size;
+    unsigned char checksum[types::DIGEST_SIZE];
+    unsigned char *bytes;
+    char *path;
+    module_key(cache, unit, entry);
+    path = cache_path(cache, unit->cache_key);
+    check_cache_path(cache, path);
+    if (cache->meta_map || unit->alignment.requested)
+        bytes = abi::host_read_bounded(path, &size, MAX_MAPPED_CACHE_ENTRY, 1);
+    else if (cache->format == types::OBJECT_WASM)
+        bytes = abi::host_read_bounded(path, &size, types::MAX_WASM_OBJECT_SIZE, 1);
+    else
+        bytes = abi::host_read_cache(path, &size);
+    abi::host_resize(path, 0);
+    if (bytes && size >= CACHE_TRAILER) {
+        types::size_t payload = size - CACHE_TRAILER;
+        const unsigned char *trailer = bytes + payload;
+        types::uint64_t object = cache_length(trailer), interface = cache_length(trailer + 8);
+        if (interface && object <= payload && interface <= payload - object &&
+            matching_cache_format(cache->format, bytes, object) &&
+            !abi::memcmp(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE)) {
+            digest_bytes(checksum, bytes, size - types::DIGEST_SIZE);
+            if (!abi::memcmp(bytes + size - types::DIGEST_SIZE, checksum, sizeof checksum) &&
+                restore_cached_metadata(cache, target, unit, bytes + object, interface,
+                                        bytes + object + interface, payload - object - interface, object != 0)) {
+                unit->artifact = bytes;
+                unit->object_size = object;
+                unit->interface_data = bytes + object;
+                unit->interface_size = interface;
+                abi::memcpy(unit->interface_digest, trailer + 16, types::DIGEST_SIZE);
+                return 1;
+            }
+        }
+    }
+    abi::host_resize(bytes, 0);
+    return 0;
+}
+
+static void store_cached_module(const types::ModuleCache *cache, const types::SourceModule *unit,
+                                const types::ObjectImage *object, const types::MetaMapBlock *map,
+                                const types::ElfObjectAlternative *alternative, const types::MetaMapBlock *aligned_map)
+{
+    types::size_t object_size = object ? object->size : 0;
+    const types::SourceUsage *usage = &unit->usage;
+    types::size_t definition_size = usage->definition_count * sizeof *usage->definitions;
+    types::size_t reference_size = usage->reference_count * sizeof *usage->references;
+    types::size_t map_size = map ? map->size : 0;
+    types::size_t alternative_size = alternative ? alternative->image.size : 0;
+    types::size_t aligned_map_size = aligned_map ? aligned_map->size : 0;
+    types::size_t payload = object_size + unit->interface_size + 16 + definition_size + reference_size;
+    types::size_t companion_size = unit->inline_origin_size ? types::DIGEST_SIZE + unit->inline_origin_size : 0;
+    if (cache->meta_map)
+        payload += 16 + map_size + companion_size;
+    if (unit->alignment.requested)
+        payload += CACHE_ALIGNMENT + alternative_size + aligned_map_size;
+    types::size_t length = payload + CACHE_TRAILER;
+    unsigned char *bytes, *trailer, *graph;
+    char *path;
+    /* Skip entries larger than their reader's limit. */
+    if ((cache->format == types::OBJECT_WASM && length > types::MAX_WASM_OBJECT_SIZE) ||
+        ((cache->meta_map || unit->alignment.requested) && length > MAX_MAPPED_CACHE_ENTRY))
+        return;
+    bytes = abi::host_resize(nullptr, length);
+    trailer = bytes + payload;
+    path = cache_path(cache, unit->cache_key);
+    check_cache_path(cache, path);
+    if (object)
+        abi::memcpy(bytes, object->bytes, object_size);
+    abi::memcpy(bytes + object_size, unit->interface_data, unit->interface_size);
+    graph = bytes + object_size + unit->interface_size;
+    if (unit->alignment.requested) {
+        abi::put_le(graph, alternative_size, 8);
+        abi::put_le(graph + 8, aligned_map_size, 8);
+        graph += CACHE_ALIGNMENT;
+        if (alternative_size)
+            abi::memcpy(graph, alternative->image.bytes, alternative_size);
+        graph += alternative_size;
+        if (aligned_map_size)
+            abi::memcpy(graph, aligned_map->bytes, aligned_map_size);
+        graph += aligned_map_size;
+    }
+    if (cache->meta_map) {
+        abi::put_le(graph, map_size, 8);
+        if (map_size)
+            abi::memcpy(graph + 8, map->bytes, map_size);
+        graph += 8 + map_size;
+        abi::put_le(graph, companion_size, 8);
+        if (companion_size) {
+            abi::memcpy(graph + 8, unit->inline_digest, types::DIGEST_SIZE);
+            abi::memcpy(graph + 8 + types::DIGEST_SIZE, unit->inline_origin_data, unit->inline_origin_size);
+        }
+        graph += 8 + companion_size;
+    }
+    abi::put_le(graph, usage->definition_count, 8);
+    abi::put_le(graph + 8, usage->reference_count, 8);
+    if (definition_size)
+        abi::memcpy(graph + 16, usage->definitions, definition_size);
+    if (reference_size)
+        abi::memcpy(graph + 16 + definition_size, usage->references, reference_size);
+    abi::put_le(trailer, object_size, 8);
+    abi::put_le(trailer + 8, unit->interface_size, 8);
+    abi::memcpy(trailer + 16, unit->interface_digest, types::DIGEST_SIZE);
+    abi::memcpy(trailer + 16 + types::DIGEST_SIZE, unit->cache_key, types::DIGEST_SIZE);
+    digest_bytes(bytes + length - types::DIGEST_SIZE, bytes, length - types::DIGEST_SIZE);
+    abi::host_publish_cache(path, bytes, length);
+    check_cache_path(cache, path);
+    abi::host_resize(path, 0);
+    abi::host_resize(bytes, 0);
+}

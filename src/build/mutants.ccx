@@ -1,0 +1,788 @@
+module ccx.build;
+
+typedef struct {
+    unsigned killed, survived, uncovered, errors;
+    unsigned sites, reached_sites, previous_site;
+    int previous_reached;
+    /* Runs repeated after exceeding a derived time limit, and how many of them then finished. Only
+       runs that a verdict used count. UNUSED runs were started ahead and then not needed. */
+    unsigned retried, finished, unused;
+    types::uint64_t baseline_time, mutant_time;
+    /* Per IR function, 1 + the test that last killed one of its mutants before its time limit, or 0. */
+    unsigned *killers;
+    HostText report;
+} MutationSummary;
+
+static void mutation_message(MutationSummary *summary, const HostText *message)
+{
+    abi::host_test_message(message->data, message->size);
+    summary->report.append(message->data, message->size);
+}
+
+/* Describe a mutant and, when a test decided its result, which test and why. */
+static void mutation_row(MutationSummary *summary, unsigned result, unsigned number, const types::Mutant *mutant,
+                         const char *decider, const char *reason, types::uint64_t elapsed)
+{
+    char name[types::NAME_SIZE + 2];
+    TestNumber id = test_number(number);
+    HostText row = {0}, detail = {0};
+    const char *values[] = {result_names[result], id.text, name, mutant->before, mutant->after, decider, reason};
+    source_name(name, mutant->symbol);
+    test_format(&row, "%s %s ", values);
+    test_location(&row, "%s:%s:%s", mutant->loc, nullptr);
+    test_format(&row, " %s %s -> %s", values + 2);
+    if (decider)
+        test_format(&row, result == RESULT_KILLED ? " by %s (%s)" : " in %s (%s)", values + 5);
+    test_row(&summary->report, &row, elapsed, &detail, 1);
+    abi::host_resize(row.data, 0);
+    abi::host_resize(detail.data, 0);
+}
+
+/* The lower bound of a derived time limit, and how much longer the confirming run may take. */
+enum { MUTANT_TIMEOUT_FLOOR_MS = 200, MUTANT_TIMEOUT_CONFIRMATION = 4 };
+
+/* The time limit of a mutant run of a test whose baseline run took BASELINE nanoseconds: the
+   --timeout-multiplier multiple of it, at least the floor and at most --timeout-ms. */
+static unsigned mutant_time_limit(const types::TestOptions *options, types::uint64_t baseline)
+{
+    types::uint64_t limit = (baseline * options->timeout_multiplier + 999999) / 1000000;
+    if (!options->timeout_multiplier)
+        return options->timeout_ms;
+    if (limit < MUTANT_TIMEOUT_FLOOR_MS)
+        limit = MUTANT_TIMEOUT_FLOOR_MS;
+    return limit < options->timeout_ms ? (unsigned)limit : options->timeout_ms;
+}
+
+/* The outcome of a test run against a mutant, as far as the verdict on the mutant needs it:
+   whether it ended at its time limit, whether it was repeated with a longer limit and then
+   finished, and whether the verdict used it. Only runs that have started have a record. */
+typedef struct MutantRun {
+    struct MutantRun *next;
+    unsigned test;
+    int handle, verdict, timeout, retried, finished, used;
+    char *reason;
+    types::uint64_t elapsed;
+} MutantRun;
+
+/* How far the verdict on a mutant has got. STEP is the next test in its order and NEXT the next
+   mutant of the same IR function in the batch. */
+typedef struct {
+    unsigned next, step;
+    int resolved, selected, run, verdict;
+    const char *decider;
+    char *reason;
+    types::uint64_t elapsed;
+    MutantRun *runs;
+} MutantVerdict;
+
+/* A test process started for a mutant. FIRST keeps the first run while a confirming run
+   repeats it. */
+typedef struct {
+    TestRun run;
+    TestOutcome first;
+    MutantRun *record;
+    unsigned mutant, test, limit;
+    int reached, retry;
+} MutantJob;
+
+/* The mutants of one batch, numbered from the first one of the batch. Those of one IR function
+   form a chain that is judged in ID order, because the test that last killed a mutant of the
+   function runs first. Chains run at the same time, and while each run that a chain waits for
+   is in progress the runs that the chain will probably need next start. Verdicts use only the
+   outcomes of the runs, never the order in which the runs end. Stable run outcomes give the
+   same verdicts for any --jobs value.
+   JOBS is indexed by process handle; CHAINS holds the first mutant of each chain without a
+   verdict. */
+typedef struct {
+    const types::TestSuite *suite;
+    const types::TestOptions *options;
+    const types::MutationBatch *batch;
+    const char *directory;
+    char *program;
+    unsigned char *const *baseline;
+    const types::uint64_t *durations;
+    MutationSummary *summary;
+    MutantVerdict *verdicts;
+    MutantJob *jobs;
+    unsigned *chains;
+    unsigned count, chain_count, shown, active;
+} MutantSchedule;
+
+/* How many mutants ahead of its chain a run may start. */
+enum { MUTANT_LOOKAHEAD = 64 };
+
+static MutantRun *mutant_run(const MutantVerdict *verdict, unsigned test)
+{
+    MutantRun *run = verdict->runs;
+    while (run && run->test != test)
+        run = run->next;
+    return run;
+}
+
+static void finish_mutant(MutantSchedule *s, MutantVerdict *verdict)
+{
+    MutantRun *run = verdict->runs;
+    while (run) {
+        MutantRun *next = run->next;
+        if (run->handle >= 0) {
+            abi::host_cancel_test(run->handle);
+            s->jobs[run->handle].record = nullptr;
+        }
+        s->summary->unused += !run->used;
+        abi::host_resize(run->reason, 0);
+        abi::host_resize(run, 0);
+        run = next;
+    }
+    verdict->runs = nullptr;
+    verdict->resolved = 1;
+}
+
+/* The test that STEP of the order of MUTANT runs when KILLER, 1 + a test or 0, runs first, or -1
+   when the step runs nothing. SELECTED is set when a selected test with baseline data could
+   judge the mutant. The killer runs first, then the others in their order. */
+static int mutant_step(const MutantSchedule *s, const types::Mutant *mutant, unsigned step, unsigned killer,
+                       int *selected)
+{
+    unsigned test = step ? step - 1 : killer - 1;
+    if (step ? test + 1 == killer : !killer)
+        return -1;
+    if (!mutant->tests[test] || !s->baseline[test])
+        return -1;
+    *selected = 1;
+    return s->baseline[test][mutant->site] ? (int)test : -1;
+}
+
+/* Judge the mutants of the chain at *HEAD in ID order with the runs that have ended, and leave
+   *HEAD at the first mutant that still waits for a run. The first test that fails kills the
+   mutant and the first harness error makes it an ERROR. */
+static void resolve_chain(MutantSchedule *s, unsigned *head)
+{
+    const types::TestSuite *suite = s->suite;
+    while (*head < s->count) {
+        MutantVerdict *verdict = &s->verdicts[*head];
+        const types::Mutant *mutant = &suite->mutants[s->batch->first + *head];
+        unsigned *killer = &s->summary->killers[mutant->function];
+        for (; verdict->step <= suite->count && verdict->verdict == VERDICT_PASS; ++verdict->step) {
+            int test = mutant_step(s, mutant, verdict->step, *killer, &verdict->selected);
+            MutantRun *run;
+            if (test < 0)
+                continue;
+            verdict->run = 1;
+            run = mutant_run(verdict, (unsigned)test);
+            if (!run || run->handle >= 0)
+                return;
+            run->used = 1;
+            verdict->elapsed += run->elapsed;
+            verdict->verdict = run->verdict;
+            s->summary->retried += run->retried;
+            s->summary->finished += run->finished;
+            if (run->verdict != VERDICT_PASS) {
+                verdict->decider = suite->cases[test].name;
+                verdict->reason = run->reason;
+                run->reason = nullptr;
+            }
+            /* A test that only ended at its time limit would make a poor first choice. */
+            if (run->verdict == VERDICT_FAIL && !run->timeout)
+                *killer = (unsigned)test + 1;
+        }
+        finish_mutant(s, verdict);
+        *head = verdict->next;
+    }
+}
+
+/* Find the first run of the chain at HEAD that has not started, assuming that each run in
+   progress decides its mutant without changing which test runs first. Returns how many mutants
+   ahead of HEAD the run lies, or -1 when there is none within the lookahead. */
+static int next_mutant_run(const MutantSchedule *s, unsigned head, unsigned *mutant, unsigned *test)
+{
+    const types::TestSuite *suite = s->suite;
+    unsigned current = head, killer = s->summary->killers[suite->mutants[s->batch->first + head].function];
+    int depth;
+    for (depth = 0; current < s->count && depth < MUTANT_LOOKAHEAD; ++depth) {
+        const types::Mutant *candidate = &suite->mutants[s->batch->first + current];
+        unsigned step = current == head ? s->verdicts[head].step : 0;
+        int decided = 0, selected = 0;
+        for (; step <= suite->count && !decided; ++step) {
+            int j = mutant_step(s, candidate, step, killer, &selected);
+            const MutantRun *run;
+            if (j < 0)
+                continue;
+            run = mutant_run(&s->verdicts[current], (unsigned)j);
+            if (!run) {
+                *mutant = current;
+                *test = (unsigned)j;
+                return depth;
+            }
+            decided = run->handle >= 0 || run->verdict != VERDICT_PASS;
+            if (run->handle < 0 && run->verdict == VERDICT_FAIL && !run->timeout)
+                killer = (unsigned)j + 1;
+        }
+        current = s->verdicts[current].next;
+    }
+    return -1;
+}
+
+/* Choose the next run to start: the run of the earliest mutant that its chain waits for, else
+   the run that lies the fewest mutants ahead of its chain. With one job this repeats the order
+   of judging one mutant after the other. */
+static int pick_mutant_run(const MutantSchedule *s, unsigned *mutant, unsigned *test)
+{
+    unsigned i, candidate = 0, j = 0;
+    int best = -1, depth;
+    for (i = 0; i < s->chain_count; ++i) {
+        if (s->chains[i] >= s->count)
+            continue;
+        depth = next_mutant_run(s, s->chains[i], &candidate, &j);
+        if (depth >= 0 && (best < 0 || depth < best || (depth == best && candidate < *mutant))) {
+            best = depth;
+            *mutant = candidate;
+            *test = j;
+        }
+    }
+    return best >= 0;
+}
+
+/* Record the outcome of the run in JOB. A run that exceeds the limit derived from the baseline is
+   first repeated once with a longer limit, so that a slow host does not turn a slow mutant into
+   a timeout. A run that ended before reaching the mutation site behaved like the baseline so
+   far, so its repetition gets the whole --timeout-ms. When the repetition starts and times out as
+   well, the first run decides, since a starved repetition may not have reached the site yet. A
+   repetition that does not start in time says nothing about the mutant and is a harness error. */
+static void end_mutant_run(MutantSchedule *s, MutantJob *job)
+{
+    const types::TestOptions *options = s->options;
+    const types::Mutant *mutant = &s->suite->mutants[s->batch->first + job->mutant];
+    MutantRun *run = job->record;
+    TestOutcome result = job->run.result;
+    HostText reason = {0};
+    if (!job->retry && result.status == TEST_TIMEOUT && job->limit < options->timeout_ms) {
+        int handle;
+        job->first = result;
+        job->reached = result.started && result.reach && result.reach[mutant->site];
+        if (!job->reached || job->limit > options->timeout_ms / MUTANT_TIMEOUT_CONFIRMATION)
+            job->limit = options->timeout_ms;
+        else
+            job->limit *= MUTANT_TIMEOUT_CONFIRMATION;
+        job->retry = 1;
+        handle = start_test(&job->run, s->suite, options, s->directory, s->program, job->test,
+                            s->batch->first + job->mutant + 1, job->limit, ".retry");
+        if (handle >= 0) {
+            run->handle = handle;
+            s->jobs[handle] = *job;
+            s->active++;
+            return;
+        }
+        result = job->run.result;
+    }
+    if (job->retry) {
+        run->retried = 1;
+        run->finished = result.status != TEST_TIMEOUT;
+        if (result.status == TEST_TIMEOUT && result.started && job->reached) {
+            job->first.elapsed += result.elapsed;
+            release_outcome(&result);
+            result = job->first;
+        } else {
+            result.elapsed += job->first.elapsed;
+            release_outcome(&job->first);
+        }
+    }
+    run->verdict = test_verdict(s->suite, &s->suite->cases[job->test], &result, &reason);
+    if (run->verdict != VERDICT_ERROR && !result.reach[mutant->site]) {
+        reason.size = 0;
+        test_literal(&reason, "the mutation site was not reached");
+        run->verdict = VERDICT_ERROR;
+    }
+    run->timeout = result.status == TEST_TIMEOUT;
+    run->elapsed = result.elapsed;
+    run->reason = reason.size ? (char *)test_text(&reason) : nullptr;
+    run->handle = -1;
+    release_outcome(&result);
+}
+
+static void start_mutant_run(MutantSchedule *s, unsigned mutant, unsigned test)
+{
+    MutantJob job;
+    MutantVerdict *verdict = &s->verdicts[mutant];
+    MutantRun *record = abi::host_resize(nullptr, sizeof *record);
+    int handle;
+    abi::memset(&job, 0, sizeof job);
+    abi::memset(record, 0, sizeof *record);
+    record->test = test;
+    record->next = verdict->runs;
+    verdict->runs = record;
+    job.record = record;
+    job.mutant = mutant;
+    job.test = test;
+    job.limit = mutant_time_limit(s->options, s->durations[test]);
+    handle = start_test(&job.run, s->suite, s->options, s->directory, s->program, test,
+                        s->batch->first + mutant + 1, job.limit, nullptr);
+    if (handle < 0) {
+        end_mutant_run(s, &job);
+        return;
+    }
+    record->handle = handle;
+    s->jobs[handle] = job;
+    s->active++;
+}
+
+/* Report the mutants with verdicts in ID order. A mutant that no selected test could judge has
+   no row. */
+static void show_mutants(MutantSchedule *s)
+{
+    MutationSummary *summary = s->summary;
+    while (s->shown < s->count && s->verdicts[s->shown].resolved) {
+        MutantVerdict *verdict = &s->verdicts[s->shown];
+        unsigned i = s->batch->first + s->shown++;
+        const types::Mutant *mutant = &s->suite->mutants[i];
+        int run = verdict->run;
+        if (!verdict->selected)
+            continue;
+        if (!summary->sites || summary->previous_site != mutant->site) {
+            summary->sites++;
+            summary->reached_sites += run;
+            summary->previous_site = mutant->site;
+            summary->previous_reached = run;
+        } else if (run && !summary->previous_reached) {
+            summary->reached_sites++;
+            summary->previous_reached = 1;
+        }
+        if (verdict->verdict == VERDICT_ERROR)
+            summary->errors++;
+        else if (verdict->verdict == VERDICT_FAIL)
+            summary->killed++;
+        else if (run)
+            summary->survived++;
+        else
+            summary->uncovered++;
+        mutation_row(summary, verdict->verdict == VERDICT_ERROR ? VERDICT_ERROR
+                     : verdict->verdict == VERDICT_FAIL ? RESULT_KILLED : run ? RESULT_SURVIVED : RESULT_UNCOVERED,
+                     i + 1, mutant, verdict->decider, verdict->reason, verdict->elapsed);
+        abi::host_resize(verdict->reason, 0);
+    }
+}
+
+/* Judge each mutant of BATCH with the selected tests that reached its site in the baseline, with
+   up to --jobs test processes at a time. */
+static void run_mutants(const types::TestSuite *suite, const types::TestOptions *options,
+                        const char *directory, char *program, unsigned char *const *baseline,
+                        const types::uint64_t *durations, const types::MutationBatch *batch,
+                        MutationSummary *summary)
+{
+    MutantSchedule s;
+    unsigned *latest = abi::host_resize(nullptr, types::MAX_FUNCS * sizeof *latest);
+    unsigned i, mutant = 0, test = 0;
+    abi::memset(&s, 0, sizeof s);
+    s.suite = suite;
+    s.options = options;
+    s.batch = batch;
+    s.directory = directory;
+    s.program = program;
+    s.baseline = baseline;
+    s.durations = durations;
+    s.summary = summary;
+    s.count = batch->end - batch->first;
+    s.verdicts = abi::host_resize(nullptr, s.count * sizeof *s.verdicts + 1);
+    abi::memset(s.verdicts, 0, s.count * sizeof *s.verdicts);
+    s.chains = abi::host_resize(nullptr, s.count * sizeof *s.chains + 1);
+    s.jobs = abi::host_resize(nullptr, types::MAX_TEST_JOBS * sizeof *s.jobs);
+    /* Link the mutants of each function in ID order; the first one starts the chain. */
+    for (i = 0; i < s.count; ++i)
+        latest[suite->mutants[batch->first + i].function] = s.count;
+    for (i = s.count; i; --i) {
+        unsigned function = suite->mutants[batch->first + i - 1].function;
+        s.verdicts[i - 1].next = latest[function];
+        latest[function] = i - 1;
+    }
+    for (i = 0; i < s.count; ++i)
+        if (latest[suite->mutants[batch->first + i].function] == i)
+            s.chains[s.chain_count++] = i;
+    for (;;) {
+        int status, handle, picked = 0;
+        types::uint64_t started;
+        MutantJob job;
+        for (i = 0; i < s.chain_count; ++i)
+            resolve_chain(&s, &s.chains[i]);
+        show_mutants(&s);
+        while (s.active < test_jobs(options) && pick_mutant_run(&s, &mutant, &test)) {
+            start_mutant_run(&s, mutant, test);
+            picked = 1;
+        }
+        if (!s.active && !picked)
+            break;
+        if (!s.active)
+            continue;
+        handle = wait_test(&status, &started);
+        job = s.jobs[handle];
+        s.active--;
+        if (job.record) {
+            finish_test(&job.run, suite, status, started);
+            end_mutant_run(&s, &job);
+        } else {
+            /* A verdict cancelled this run. Its files may contain an incomplete outcome. */
+            abi::host_resize(job.run.output, 0);
+            abi::host_resize(job.run.errors, 0);
+            release_outcome(&job.run.result);
+            if (job.retry)
+                release_outcome(&job.first);
+        }
+    }
+    if (s.shown != s.count)
+        abi::fail((source::Location){0}, "mutation runs stopped before every mutant had a verdict", nullptr);
+    abi::host_resize(s.verdicts, 0);
+    abi::host_resize(s.chains, 0);
+    abi::host_resize(s.jobs, 0);
+    abi::host_resize(latest, 0);
+}
+
+/* Killed / (killed + survived + uncovered). Errors are left out of the score and fail the
+   command with 2; a score below MINIMUM fails it with 1. */
+static int mutation_score(MutationSummary *result, unsigned minimum)
+{
+    unsigned count = result->killed + result->survived + result->uncovered;
+    unsigned score, i;
+    HostText summary = {0};
+    TestNumber numbers[7];
+    const char *values[7];
+    if (!count && !result->errors)
+        abi::fail((source::Location){0}, "the selected tests have no mutation candidates", nullptr);
+    score = count ? (100 * result->killed) / count : 0;
+    numbers[0] = test_number(score);
+    numbers[1] = test_number(result->killed);
+    numbers[2] = test_number(result->survived);
+    numbers[3] = test_number(result->uncovered);
+    numbers[4] = test_number(result->errors);
+    numbers[5] = test_number(result->reached_sites);
+    numbers[6] = test_number(result->sites);
+    for (i = 0; i < 7; ++i)
+        values[i] = numbers[i].text;
+    test_format(&summary, "Mutation score: %s% (%s killed, %s survived, %s uncovered, %s errors)\n"
+                          "Mutation sites reached: %s/%s\n", values);
+    mutation_message(result, &summary);
+    abi::host_resize(summary.data, 0);
+    return result->errors ? 2 : score < minimum ? 1 : 0;
+}
+
+/* Begin mutation.log with what was run: the inputs, the options and each selected test with
+   the #mutate scopes and operator groups that it contributes. */
+static void describe_mutation_run(HostText *log, const char *manifest, const types::Target *target,
+                                  const char *target_path, const types::TestSuite *suite,
+                                  const types::TestOptions *options)
+{
+    /* One name per bit of types::MUT_*, in bit order. */
+    static const char groups[] = "arithmetic comparison bitwise branch return shift remainder unary constant delete pointer "
+                                 "function condition case call call_result assignment parameter constant_one "
+                                 "direction arithmetic_extra bitwise_extra negate boundary logical loop_jump string";
+    unsigned i, j, g, selected = 0;
+    TestNumber timeout = test_number(options->timeout_ms), batch = test_number(options->batch_size);
+    TestNumber minimum = test_number(options->min_score), chosen, count = test_number(suite->count);
+    TestNumber mutants = test_number(suite->mutant_count), sites = test_number(suite->site_count);
+    TestNumber multiplier = test_number(options->timeout_multiplier), lower = test_number(MUTANT_TIMEOUT_FLOOR_MS);
+    TestNumber confirmation = test_number(MUTANT_TIMEOUT_CONFIRMATION);
+    const char *none = "none";
+    const char *values[] = {manifest, target->name, target_path, options->runner ? options->runner : none,
+                            options->filter ? options->filter : none, timeout.text,
+                            options->batch_size ? batch.text : "automatic", minimum.text, nullptr, count.text};
+    const char *limits[] = {multiplier.text, lower.text, confirmation.text};
+    for (i = 0; i < suite->count; ++i)
+        selected += suite->cases[i].selected != 0;
+    chosen = test_number(selected);
+    values[8] = chosen.text;
+    test_format(log, "CCX mutation report\nManifest: %s\nTarget: %s (%s)\nRunner: %s\nFilter: %s\n"
+                     "Timeout: %s ms per test\n", values);
+    if (options->timeout_multiplier)
+        test_format(log, "Mutant timeout: %s times the baseline run, at least %s ms, retried with %s times "
+                         "that\n", limits);
+    test_format(log, "Batch size: %s\nMinimum score: %s%\nSelected tests: %s of %s\n", values + 6);
+    for (i = 0; i < suite->count; ++i) {
+        const types::TestCase *test = &suite->cases[i];
+        TestNumber status = test_number((unsigned)test->exit_status);
+        if (!test->selected)
+            continue;
+        values[0] = test->name;
+        values[1] = status.text;
+        test_format(log, test->expect_exit ? "  %s [exit=%s]\n" : "  %s\n", values);
+        for (j = 0; j < suite->selection_count; ++j) {
+            const types::MutationSelection *selection = &suite->selections[j];
+            const char *group = groups;
+            char name[types::NAME_SIZE + 2];
+            if (selection->test != i)
+                continue;
+            values[0] = name;
+            if (selection->symbol[0]) {
+                source_name(name, selection->symbol);
+                test_format(log, "    #mutate[%s", values);
+            } else {
+                values[0] = selection->owner->name;
+                test_format(log, "    #mutate[module %s", values);
+            }
+            for (g = 0; *group; ++g) {
+                types::size_t length = 0;
+                while (group[length] && group[length] != ' ')
+                    ++length;
+                if (selection->groups & (1u << g)) {
+                    log->append(", ", 2);
+                    log->append(group, length);
+                }
+                group += length + (group[length] == ' ');
+            }
+            test_location(log, "] at %s:%s:%s\n", selection->loc, nullptr);
+        }
+    }
+    values[0] = mutants.text;
+    values[1] = sites.text;
+    test_format(log, "Mutants: %s at %s sites\n", values);
+}
+
+static void link_test_program(char *program, const types::Target *target, types::Module *module,
+                              types::Code *code, types::ObjectImage objects[2])
+{
+    abi::object_link_images(program, target, module, code, objects, 2, nullptr);
+    abi::code_reset(code);
+    abi::ir_free_module(module);
+}
+
+/* The folder and program of a mutation batch. */
+typedef struct {
+    HostText folder, program;
+} BatchProgram;
+
+/* Link the program of mutation batch INDEX into its folder, a subdirectory when there are several
+   batches. */
+static void prepare_batch(BatchProgram *batch, unsigned index, const char *directory, const types::TestSuite *suite,
+                          const types::Target *target, types::Module *module, types::Code *code,
+                          types::ObjectImage objects[2])
+{
+    TestNumber number = test_number(index + 1);
+    const char *values[] = {directory, number.text};
+    abi::memset(batch, 0, sizeof *batch);
+    test_format(&batch->folder, suite->batch_count > 1 ? "%s/batch-%s" : "%s", values);
+    if (suite->batch_count > 1)
+        abi::host_cache_directory(test_text(&batch->folder));
+    values[0] = test_text(&batch->folder);
+    test_format(&batch->program, "%s/suite", values);
+    objects[0] = suite->batches[index].object;
+    link_test_program((char *)test_text(&batch->program), target, module, code, objects);
+}
+
+static void release_batch(BatchProgram *batch)
+{
+    abi::host_resize(batch->folder.data, 0);
+    abi::host_resize(batch->program.data, 0);
+    abi::memset(batch, 0, sizeof *batch);
+}
+
+static int run_mutation_batches(const char *directory, const char *manifest, const char *target_path,
+                                const types::Target *target, types::Module *module, types::Code *code,
+                                const types::TestSuite *suite, const types::TestOptions *options,
+                                types::ObjectImage objects[2])
+{
+    unsigned char **baseline = abi::host_resize(nullptr, suite->count * sizeof *baseline);
+    types::uint64_t *durations = abi::host_resize(nullptr, suite->count * sizeof *durations);
+    MutationSummary summary = {0};
+    BatchProgram current;
+    unsigned i, j, built = 0;
+    int status = 0, stopped = 0, first = 1;
+    TestNumber batches = test_number(suite->batch_count), built_count, baseline_time, mutant_time, retried, finished;
+    TestNumber jobs = test_number(test_jobs(options)), unused;
+    const char *values[] = {batches.text, nullptr, nullptr, nullptr, nullptr, nullptr};
+    HostText count = {0}, report = {0};
+    abi::memset(&current, 0, sizeof current);
+    summary.killers = abi::host_resize(nullptr, types::MAX_FUNCS * sizeof *summary.killers);
+    abi::memset(summary.killers, 0, types::MAX_FUNCS * sizeof *summary.killers);
+    describe_mutation_run(&summary.report, manifest, target, target_path, suite, options);
+    for (i = 0; i < suite->batch_count; ++i)
+        built += suite->batches[i].object.bytes != nullptr;
+    built_count = test_number(built);
+    values[0] = built_count.text;
+    test_format(&count, "Mutation binaries: %s\n", values);
+    mutation_message(&summary, &count);
+    abi::host_resize(count.data, 0);
+    values[0] = directory;
+    test_format(&report, "%s/mutation.log", values);
+    for (i = 0; i < suite->batch_count && !stopped; ++i) {
+        const types::MutationBatch *batch = &suite->batches[i];
+        HostText header = {0};
+        const char *name;
+        types::uint64_t begin;
+        int baseline_status;
+        if (!batch->object.bytes)
+            continue;
+        test_literal(&header, "Mutation batch ");
+        header.decimal(i + 1);
+        test_literal(&header, ": IDs ");
+        header.decimal(batch->first + 1);
+        test_literal(&header, "-");
+        header.decimal(batch->end);
+        test_literal(&header, suite->batch_count > 1 ? " (batch-" : " (suite)\n");
+        if (suite->batch_count > 1) {
+            header.decimal(i + 1);
+            test_literal(&header, "/suite)\n");
+        }
+        mutation_message(&summary, &header);
+        abi::host_resize(header.data, 0);
+        prepare_batch(&current, i, directory, suite, target, module, code, objects);
+        name = test_text(&current.program) + abi::strlen(directory) + 1;
+        abi::memset(baseline, 0, suite->count * sizeof *baseline);
+        abi::memset(durations, 0, suite->count * sizeof *durations);
+        begin = abi::host_monotonic_ns();
+        baseline_status = run_tests(suite, options, current.folder.data, current.program.data, baseline, durations,
+                                    first ? "Baseline" : nullptr, &summary.report);
+        summary.baseline_time += abi::host_monotonic_ns() - begin;
+        if (baseline_status && first) {
+            HostText message = {0};
+            test_literal(&message, "Mutation testing stopped: the baseline run did not pass\n");
+            mutation_message(&summary, &message);
+            abi::host_resize(message.data, 0);
+            status = baseline_status;
+            stopped = 1;
+        } else if (baseline_status) {
+            /* The first batch passed, so the instrumented program of this one differs. */
+            for (j = batch->first; j < batch->end; ++j) {
+                mutation_row(&summary, VERDICT_ERROR, j + 1, &suite->mutants[j], name,
+                             "the baseline did not pass", 0);
+                summary.errors++;
+            }
+        } else {
+            begin = abi::host_monotonic_ns();
+            run_mutants(suite, options, current.folder.data, current.program.data, baseline, durations, batch,
+                        &summary);
+            summary.mutant_time += abi::host_monotonic_ns() - begin;
+        }
+        for (j = 0; j < suite->count; ++j)
+            abi::host_resize(baseline[j], 0);
+        release_batch(&current);
+        first = 0;
+        /* Preserve completed rows before the next batch can fail to link. */
+        if (!stopped && i + 1 < suite->batch_count)
+            abi::host_write(test_text(&report), summary.report.data, summary.report.size, 0);
+    }
+    abi::host_resize(baseline, 0);
+    abi::host_resize(durations, 0);
+    abi::host_resize(summary.killers, 0);
+    if (!stopped)
+        status = mutation_score(&summary, options->min_score);
+    baseline_time = test_number(summary.baseline_time / 1000000);
+    mutant_time = test_number(summary.mutant_time / 1000000);
+    retried = test_number(summary.retried);
+    finished = test_number(summary.finished);
+    unused = test_number(summary.unused);
+    values[0] = baseline_time.text;
+    values[1] = mutant_time.text;
+    values[2] = jobs.text;
+    values[3] = unused.text;
+    values[4] = retried.text;
+    values[5] = finished.text;
+    /* Whether a run needed a second chance depends on the host, and how many runs started ahead
+       were not needed depends on --jobs, so both are reported with the times. */
+    test_format(&summary.report, "Time: baseline %s ms, mutants %s ms with %s jobs, %s runs started ahead "
+                                 "and not needed; %s runs retried after the derived timeout, %s of them "
+                                 "finished\n", values);
+    abi::host_write(test_text(&report), summary.report.data, summary.report.size, 0);
+    abi::host_resize(report.data, 0);
+    abi::host_resize(summary.report.data, 0);
+    return status;
+}
+
+extern "C" int build_tests(const char *manifest, types::Target *target, types::Module *module,
+                           types::Code *code, const types::TestOptions *options)
+{
+    Manifest config = {0};
+    types::ModuleCache cache = {0};
+    BuildStats stats = {0};
+    types::TestSuite suite = {0};
+    types::Coverage coverage = {0};
+    types::Coverage *profile = options->coverage_map ? &coverage : nullptr;
+    types::ObjectImage objects[3];
+    types::Parser parser;
+    char directory[] = "build/test/run-XXXXXX", program[sizeof directory + sizeof "/suite"];
+    char *text = abi::host_read(manifest), *description;
+    const char *target_path;
+    unsigned i;
+    int status;
+    suite.mutate = options->mutate && !options->list;
+    suite.batch_size = options->batch_size;
+    suite.filter = options->filter;
+    config.read(text, manifest);
+    if (config.wasm_export_count)
+        abi::fail((source::Location){manifest, 0, 0}, "wasm-export requires executable build output", nullptr);
+    if (!config.test_count && !config.test_source_count)
+        abi::fail((source::Location){manifest, 0, 0}, "native test build requires a test root and module inputs",
+                  nullptr);
+    target_path = options->target_path ? options->target_path : config.target;
+    if (!target_path)
+        abi::fail((source::Location){manifest, 0, 0}, "manifest requires a target description", nullptr);
+    if (profile) {
+        check_build_output_path(&config, manifest, target_path, options->coverage_map);
+        for (i = 0; i < config.module_count; ++i)
+            if (config.modules[i].test_path && path_alias(options->coverage_map, config.modules[i].test_path))
+                abi::fail((source::Location){manifest, 0, 0}, build_output_matches_input, options->coverage_map);
+    }
+    description = abi::host_read(target_path);
+    abi::parser_init(&parser, target_path, description);
+    abi::target_parse(target, &parser);
+    check_test_source_target(&config, target, manifest);
+    abi::check_elf_options(&config.elf, target, 0, 0, parser.loc);
+    if (!abi::strcmp(target->os, "none") && !options->list)
+        abi::fail(parser.loc, "native test execution requires a hosted target", target->name);
+    if (target->format == types::OBJECT_COFF && !options->list)
+        abi::fail(parser.loc, "Windows native test runtime is unavailable", target->name);
+    abi::load_link_imports(target, target_path, config.libraries, config.library_count, &options->coverage_map, 1,
+                           !options->list);
+    if (profile) {
+        abi::coverage_begin(profile, target);
+        coverage.test_profiles = 1;
+    }
+    module->check_facts = options->check_facts && !options->list;
+    BuildImages images = {options->list ? nullptr : objects, nullptr, nullptr, nullptr};
+    compile_modules(&config, target, module, code, &images, types::BUILD_OBJECT,
+                    nullptr, &cache, &stats, profile, options->optimization, &suite);
+    if (!suite.count)
+        abi::fail((source::Location){manifest, 0, 0}, "test roots contain no tests", nullptr);
+    if (options->list) {
+        status = run_tests(&suite, options, directory, program, nullptr, nullptr, nullptr, nullptr);
+    } else {
+        abi::host_cache_directory("build");
+        abi::host_cache_directory("build/test");
+        abi::host_test_directory(directory);
+        test_message("Tests: ");
+        test_message(directory);
+        test_message("\n");
+        objects[1] = test_runtime(target, module, code, &suite);
+        if (suite.mutate) {
+            status = run_mutation_batches(directory, manifest, target_path, target, module, code, &suite,
+                                          options, objects);
+        } else {
+            abi::strcpy(program, directory);
+            abi::strcat(program, "/suite");
+            if (profile) {
+                /* The generated, uninstrumented test harness defines main(int, char **). */
+                coverage.entry_args = 2;
+                coverage_link(program, options->coverage_map, target, module, code, objects, 2, profile);
+                abi::code_reset(code);
+                abi::ir_free_module(module);
+            } else {
+                link_test_program(program, target, module, code, objects);
+            }
+            status = run_tests(&suite, options, directory, program, nullptr, nullptr, "Result", nullptr);
+            abi::host_resize(objects[0].bytes, 0);
+        }
+        abi::host_resize(objects[1].bytes, 0);
+    }
+    for (i = 0; i < suite.batch_count; ++i)
+        abi::host_resize(suite.batches[i].object.bytes, 0);
+    for (i = 0; i < suite.mutant_count; ++i)
+        abi::host_resize(suite.mutants[i].tests, 0);
+    abi::host_resize(suite.batches, 0);
+    abi::host_resize(suite.mutants, 0);
+    abi::host_resize(suite.selections, 0);
+    for (i = 0; i < suite.assertion_count; ++i)
+        abi::host_resize(suite.assertions[i].expression, 0);
+    abi::host_resize(suite.assertions, 0);
+    for (i = 0; i < suite.count; ++i)
+        abi::host_resize(suite.cases[i].expected_stderr, 0);
+    abi::host_resize(suite.cases, 0);
+    abi::host_resize(config.modules, 0);
+    abi::host_resize(description, 0);
+    abi::host_resize(text, 0);
+    return status;
+}

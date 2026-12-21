@@ -1,0 +1,653 @@
+module ccx.build;
+
+static int test_syscall(const types::Target *target, const char *want)
+{
+    return linux_syscall_number(target, want, "target lacks syscall for test runner");
+}
+
+static void test_literal(HostText *text, const char *value)
+{
+    text->append(value, abi::strlen(value));
+}
+
+/* Generates the test runtime and parses it into module, with the mutation switch under its C name.
+   text keeps the source until the caller has compiled the module. */
+static void test_runtime_module(const types::Target *target, types::Module *module,
+                                const types::TestSuite *suite, HostText *text)
+{
+    static const char path[] = "<test runtime>";
+    unsigned i;
+
+    /* The test writes its outcome while it runs: a start record, the first hit of each mutation
+       site, a failed assertion and the return of the test function. Each record is one
+       little-endian word, so the driver keeps every record written before the process exits,
+       crashes or is killed. A failed assertion ends the process, also inside a helper function. */
+    test_literal(text, "module ccx.test_runtime;\n");
+    test_literal(text, "enum { record_start = 0x10000000, record_hit = 0x20000000, "
+                       "record_failure = 0x30000000, record_returned = 0x40000000 };\n"
+                       "typedef void (*TestFunction)(void);\n");
+    for (i = 0; i < suite->count; ++i) {
+        test_literal(text, "extern \"C\" void ");
+        test_literal(text, suite->cases[i].symbol);
+        test_literal(text, "(void);\n");
+    }
+    test_literal(text, "static TestFunction cases[] = {");
+    for (i = 0; i < suite->count; ++i) {
+        test_literal(text, suite->cases[i].symbol);
+        test_literal(text, ",");
+    }
+    test_literal(text, "};\n");
+    if (target->format == types::OBJECT_MACHO) {
+        /* mutation_rodata in mutate.ccx accounts for the mode literal in this object. */
+        test_literal(text, "typedef struct TestStream TestStream;\n"
+                           "extern \"C\" TestStream *fopen(const char *, const char *);\n"
+                           "extern \"C\" unsigned long fwrite(const void *, unsigned long, unsigned long, TestStream *);\n"
+                           "extern \"C\" int fflush(TestStream *);\n"
+                           "#attr[noreturn]\nextern \"C\" void exit(int);\n"
+                           "static TestStream *channel;\n"
+                           "static int open_channel(const char *path) {\n"
+                           "  channel = fopen(path, \"wb\");\n"
+                           "  return channel != nullptr;\n"
+                           "}\n"
+                           "static int put(const unsigned char *bytes) {\n"
+                           "  return fwrite(bytes, 1, 4, channel) == 4 && !fflush(channel);\n"
+                           "}\n"
+                           "#attr[noreturn]\nstatic void finish(int status) {\n"
+                           "  exit(status);\n"
+                           "}\n");
+    } else {
+        test_literal(text, "extern \"C\" long __ccx_syscall6(long,long,long,long,long,long,long);\n"
+                           "enum { nr_open = ");
+        text->decimal((unsigned)test_syscall(target, "SYS_OPENAT"));
+        test_literal(text, ", nr_write = ");
+        text->decimal((unsigned)test_syscall(target, "SYS_WRITE"));
+        test_literal(text, ", nr_exit = ");
+        text->decimal((unsigned)test_syscall(target, "SYS_EXIT"));
+        test_literal(text, " };\n"
+                           "static long channel;\n"
+                           "static int open_channel(const char *path) {\n"
+                           "  channel = __ccx_syscall6(-100,(long)path,193,0600,0,0,nr_open);\n"
+                           "  return channel >= 0;\n"
+                           "}\n"
+                           "static int put(const unsigned char *bytes) {\n"
+                           "  long count;\n"
+                           "  do {\n"
+                           "    count = __ccx_syscall6(channel,(long)bytes,4,0,0,0,nr_write);\n"
+                           "  } while (count == -4);\n"
+                           "  return count == 4;\n"
+                           "}\n"
+                           "#attr[noreturn]\nstatic void finish(int status) {\n"
+                           "  for (;;)\n"
+                           "    __ccx_syscall6(status,0,0,0,0,0,nr_exit);\n"
+                           "}\n");
+    }
+    test_literal(text, "static void record(unsigned word) {\n"
+                       "  unsigned char bytes[4];\n"
+                       "  bytes[0] = (unsigned char)word;\n"
+                       "  bytes[1] = (unsigned char)(word >> 8);\n"
+                       "  bytes[2] = (unsigned char)(word >> 16);\n"
+                       "  bytes[3] = (unsigned char)(word >> 24);\n"
+                       "  if (!put(bytes))\n"
+                       "    finish(125);\n"
+                       "}\n"
+                       "extern \"C\" void __ccx_test_failure(int id) {\n"
+                       "  record(record_failure | (unsigned)id);\n"
+                       "  finish(1);\n"
+                       "}\n");
+    if (suite->mutate) {
+        test_literal(text, "static unsigned __ccx_test_active;\n"
+                           "extern \"C\" const unsigned __ccx_test_first;\n"
+                           "extern \"C\" const unsigned __ccx_test_last;\n"
+                           "static unsigned char reached[");
+        text->decimal(suite->site_count + 1);
+        test_literal(text, "];\n"
+                           "extern \"C\" void __ccx_test_hit(int site) {\n"
+                           "  if (!reached[site]) {\n"
+                           "    reached[site] = 1;\n"
+                           "    record(record_hit | (unsigned)site);\n"
+                           "  }\n"
+                           "}\n");
+    }
+    test_literal(text, "static unsigned read_id(const char *text, unsigned max) {\n"
+                       "  unsigned id = 0;\n"
+                       "  if (!*text) return max + 1;\n"
+                       "  for (; *text >= '0' && *text <= '9' && id <= max; ++text)\n"
+                       "    id = id * 10 + (unsigned)(*text - '0');\n"
+                       "  return *text || id > max ? max + 1 : id;\n"
+                       "}\n"
+                       "int main(int argc, char **argv) {\n"
+                       "  unsigned count = sizeof cases / sizeof cases[0];\n");
+    test_literal(text, suite->mutate ? "  if (argc != 4) return 125;\n" : "  if (argc != 3) return 125;\n");
+    test_literal(text, "  unsigned id = read_id(argv[1], count);\n"
+                       "  if (!id || id > count) return 125;\n");
+    if (suite->mutate) {
+        test_literal(text, "  unsigned limit = ");
+        text->decimal(suite->mutant_count);
+        test_literal(text, ";\n"
+                           "  __ccx_test_active = read_id(argv[2], limit);\n"
+                           "  if (__ccx_test_active > limit) return 125;\n"
+                           "  if (__ccx_test_active && (__ccx_test_active < __ccx_test_first ||\n"
+                           "                            __ccx_test_active > __ccx_test_last)) return 125;\n");
+    }
+    test_literal(text, "  if (!open_channel(argv[argc - 1])) return 125;\n"
+                       "  record(record_start | id);\n"
+                       "  cases[id - 1]();\n"
+                       "  record(record_returned);\n"
+                       "  return 0;\n"
+                       "}\n");
+    text->append("", 1);
+    abi::module_parse_single(path, text->data, target, module, nullptr, nullptr, 0, nullptr);
+    /* Mutated objects read the mutation switch under its C name. */
+    if (suite->mutate)
+        runtime_link_name(module, "ccx.module.ccx.test_runtime.__ccx_test_active", "__ccx_test_active");
+}
+
+static types::ObjectImage test_runtime(const types::Target *target, types::Module *module,
+                                      types::Code *code, const types::TestSuite *suite)
+{
+    types::ObjectImage image = {"<test runtime>", nullptr, 0};
+    HostText text = {0};
+    test_runtime_module(target, module, suite, &text);
+    abi::ir_validate(module);
+    abi::compile(code, module, target, 0, 1);
+    image.bytes = abi::object_image(target, module, code, 0, &image.size);
+    abi::code_reset(code);
+    abi::ir_free_module(module);
+    abi::host_resize(text.data, 0);
+    return image;
+}
+
+static void test_message(const char *text)
+{
+    abi::host_test_message(text, abi::strlen(text));
+}
+
+/* Reports are assembled from templates, so each message costs one string object. */
+typedef struct {
+    char text[24];
+} TestNumber;
+
+static TestNumber test_number(types::uint64_t value)
+{
+    TestNumber number;
+    char digits[24];
+    unsigned size = 0, i = 0;
+    do {
+        digits[size++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (size)
+        number.text[i++] = digits[--size];
+    number.text[i] = 0;
+    return number;
+}
+
+/* Append FORMAT with each %s replaced by the next string of VALUES; a null value adds nothing. */
+static void test_format(HostText *text, const char *format, const char **values)
+{
+    const char *start = format;
+    for (; *format; ++format)
+        if (format[0] == '%' && format[1] == 's') {
+            text->append(start, (types::size_t)(format - start));
+            if (*values)
+                test_literal(text, *values);
+            ++values;
+            start = ++format + 1;
+        }
+    text->append(start, (types::size_t)(format - start));
+}
+
+/* Terminate TEXT as a C string without changing its size. */
+static const char *test_text(HostText *text)
+{
+    char end = 0;
+    text->append(&end, 1);
+    text->size--;
+    return text->data;
+}
+
+static void test_location(HostText *text, const char *format, source::Location loc, const char *extra)
+{
+    TestNumber line = test_number(loc.line), column = test_number(loc.column);
+    const char *values[] = {loc.path, line.text, column.text, extra};
+    test_format(text, format, values);
+}
+
+enum { RECORD_START = 1, RECORD_HIT = 2, RECORD_FAILURE = 3, RECORD_RETURNED = 4 };
+enum { TEST_NOT_STARTED = -1, TEST_TIMEOUT = -2 };
+/* A failing test fails the command with 1. ERROR is a harness fault and fails it with 2. */
+enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_ERROR, RESULT_KILLED, RESULT_SURVIVED, RESULT_UNCOVERED };
+
+static const char *const result_names[] = {"PASS", "FAIL", "ERROR", "KILLED", "SURVIVED", "UNCOVERED"};
+
+typedef struct {
+    int status, started, returned;
+    unsigned failure;
+    unsigned char *reach;
+    const char *fault;
+    char *path;
+    types::uint64_t elapsed;
+} TestOutcome;
+
+static unsigned test_word(const unsigned char *data)
+{
+    return data[0] | ((unsigned)data[1] << 8) | ((unsigned)data[2] << 16) | ((unsigned)data[3] << 24);
+}
+
+/* Match the full test name module::test. `*` matches any run of characters and `?` matches one
+   character; a pattern without them must equal the name. */
+static int test_matches(const char *name, const char *pattern)
+{
+    const char *star = nullptr, *resume = nullptr;
+    if (!pattern)
+        return 1;
+    while (*name) {
+        if (*pattern == '*') {
+            star = ++pattern;
+            resume = name;
+        } else if (*pattern == '?' || *pattern == *name) {
+            ++pattern;
+            ++name;
+        } else if (star) {
+            pattern = star;
+            name = ++resume;
+        } else {
+            return 0;
+        }
+    }
+    while (*pattern == '*')
+        ++pattern;
+    return !*pattern;
+}
+
+static void scope_name(char *out, const char *scope, types::size_t length, const char *name)
+{
+    abi::memcpy(out, scope, length);
+    out[length] = ':';
+    out[length + 1] = ':';
+    abi::strcpy(out + length + 2, name);
+}
+
+/* Spell an IR function symbol as in the source: module::name for module functions and
+   Tag::name for methods. C ABI names are already source names. */
+static void source_name(char out[types::NAME_SIZE + 2], const char *symbol)
+{
+    const char module_prefix[] = "ccx.module.", method_prefix[] = "__ccx_m_";
+    const char *cursor = symbol + sizeof method_prefix - 1, *tag;
+    unsigned tag_size = 0, name_size = 0;
+    if (!abi::strncmp(symbol, module_prefix, sizeof module_prefix - 1)) {
+        const char *module = symbol + sizeof module_prefix - 1, *dot = abi::strrchr(module, '.');
+        if (dot && dot != module) {
+            scope_name(out, module, (types::size_t)(dot - module), dot + 1);
+            return;
+        }
+    }
+    if (!abi::strncmp(symbol, method_prefix, sizeof method_prefix - 1)) {
+        while (*cursor >= '0' && *cursor <= '9' && tag_size < types::NAME_SIZE)
+            tag_size = tag_size * 10 + (unsigned)(*cursor++ - '0');
+        if (*cursor == '_' && tag_size && abi::strlen(cursor + 1) > tag_size + 1 && cursor[1 + tag_size] == '_') {
+            tag = cursor + 1;
+            cursor = tag + tag_size + 1;
+            while (*cursor >= '0' && *cursor <= '9' && name_size < types::NAME_SIZE)
+                name_size = name_size * 10 + (unsigned)(*cursor++ - '0');
+            if (*cursor == '_' && name_size && abi::strlen(cursor + 1) == name_size) {
+                scope_name(out, tag, tag_size, cursor + 1);
+                return;
+            }
+        }
+    }
+    abi::strcpy(out, symbol);
+}
+
+/* Check every #mutate scope of the test roots, so plain and --mutate runs accept the same tests. */
+static void check_mutation_scopes(const types::Module *ir, const types::ModuleOwnership *owners,
+                                  types::SourceModule *const *modules, const types::TestSuite *suite)
+{
+    unsigned i;
+    for (i = 0; i < suite->selection_count; ++i) {
+        const types::MutationSelection *selection = &suite->selections[i];
+        char name[types::NAME_SIZE + 2];
+        int which;
+        if (!selection->symbol[0])
+            continue;
+        which = abi::ir_function(ir, selection->symbol);
+        if (which >= 0 && !ir->functions[which]->declared && owners->functions[which] &&
+            (!selection->owner || modules[owners->functions[which] - 1] == selection->owner))
+            continue;
+        source_name(name, selection->symbol);
+        abi::fail(selection->loc, "mutation target has no CCX definition in the selected scope", name);
+    }
+}
+
+static const char *test_output_suffix(int errors)
+{
+    return errors ? ".stderr" : ".stdout";
+}
+
+/* DIRECTORY/result-TEST-MUTANT holds the outcome records of one run, and a repeated run of the
+   same mutant names them with RETRY. SUFFIX names its captured standard output or error. */
+static char *test_path(const char *directory, unsigned test, unsigned mutant, const char *retry,
+                       const char *suffix)
+{
+    HostText path = {0};
+    TestNumber id = test_number(test + 1), variant = test_number(mutant);
+    const char *values[] = {directory, id.text, variant.text, retry, suffix};
+    test_format(&path, "%s/result-%s-%s%s%s", values);
+    return (char *)test_text(&path);
+}
+
+/* Read the records of one run. Malformed data makes the run a harness error. */
+static void read_outcome(const types::TestSuite *suite, TestOutcome *result, unsigned test)
+{
+    types::size_t size = 0, offset;
+    unsigned char *data = abi::host_read_cache(result->path, &size);
+    if (!data)
+        return;
+    if (suite->mutate) {
+        result->reach = abi::host_resize(nullptr, suite->site_count + 1);
+        abi::memset(result->reach, 0, suite->site_count + 1);
+    }
+    for (offset = 0; offset < size && !result->fault; offset += 4) {
+        unsigned word = offset + 4 <= size ? test_word(data + offset) : 0;
+        unsigned kind = word >> 28, value = word & 0x0fffffff;
+        if (!offset) {
+            result->started = kind == RECORD_START && value == test + 1;
+            if (!result->started)
+                result->fault = "the outcome data does not start with this test";
+        } else if (result->returned || result->failure) {
+            result->fault = "the outcome data continues after the test finished";
+        } else if (kind == RECORD_HIT && suite->mutate && value < suite->site_count) {
+            result->reach[value] = 1;
+        } else if (kind == RECORD_FAILURE && value && value <= suite->assertion_count) {
+            result->failure = value;
+        } else if (kind == RECORD_RETURNED && !value) {
+            result->returned = 1;
+        } else {
+            result->fault = "the outcome data has a malformed record";
+        }
+    }
+    abi::host_resize(data, 0);
+}
+
+/* A test process and the files that it writes, and once it has ended its outcome. */
+typedef struct {
+    TestOutcome result;
+    char *output, *errors;
+    unsigned test;
+} TestRun;
+
+/* The number of test processes that run at the same time. */
+static unsigned test_jobs(const types::TestOptions *options)
+{
+    if (!options->jobs)
+        return 1;
+    return options->jobs < types::MAX_TEST_JOBS ? options->jobs : types::MAX_TEST_JOBS;
+}
+
+/* Record that the process of RUN ended with STATUS and read its outcome data. The run took the
+   time since STARTED, when the program was seen to start the test, and none when it never was. A
+   program stopped before it was seen to start did not start in time, even when its start record
+   appeared after the start limit. */
+static void finish_test(TestRun *run, const types::TestSuite *suite, int status, types::uint64_t started)
+{
+    run->result.elapsed = started ? abi::host_monotonic_ns() - started : 0;
+    run->result.status = status;
+    if (status != TEST_NOT_STARTED)
+        read_outcome(suite, &run->result, run->test);
+    if (status == TEST_TIMEOUT && !started)
+        run->result.started = 0;
+    abi::host_resize(run->output, 0);
+    abi::host_resize(run->errors, 0);
+    run->output = nullptr;
+    run->errors = nullptr;
+}
+
+/* Start TEST against MUTANT, 0 for the original logic. The test program creates its outcome file
+   exclusively on Linux, so a repeated run needs new file names; RETRY is 0 for the first run.
+   Returns the handle of the process, or -1 when it could not be created and RUN already holds
+   the result. */
+static int start_test(TestRun *run, const types::TestSuite *suite, const types::TestOptions *options,
+                      const char *directory, char *program, unsigned test, unsigned mutant,
+                      unsigned timeout_ms, const char *retry)
+{
+    TestNumber id = test_number(test + 1), variant = test_number(mutant);
+    char *argv[6], **arguments = argv;
+    int handle;
+    abi::memset(run, 0, sizeof *run);
+    run->test = test;
+    run->output = test_path(directory, test, mutant, retry, test_output_suffix(0));
+    run->errors = test_path(directory, test, mutant, retry, test_output_suffix(1));
+    run->result.path = test_path(directory, test, mutant, retry, nullptr);
+    if (options->runner)
+        *arguments++ = (char *)options->runner;
+    *arguments++ = program;
+    *arguments++ = id.text;
+    if (suite->mutate)
+        *arguments++ = variant.text;
+    *arguments++ = run->result.path;
+    *arguments = nullptr;
+    handle = abi::host_start_test(argv, options->environment, options->start_timeout_ms, timeout_ms,
+                                  run->result.path, run->output, run->errors);
+    if (handle < 0)
+        finish_test(run, suite, TEST_NOT_STARTED, 0);
+    return handle;
+}
+
+static int wait_test(int *status, types::uint64_t *started)
+{
+    int handle = abi::host_wait_test(status, started);
+    if (handle < 0 || handle >= types::MAX_TEST_JOBS)
+        abi::fail((source::Location){0}, "no test process to wait for", nullptr);
+    return handle;
+}
+
+static void release_outcome(TestOutcome *result)
+{
+    abi::host_resize(result->reach, 0);
+    abi::host_resize(result->path, 0);
+}
+
+static void process_status(HostText *text, int status)
+{
+    unsigned value = (unsigned)status;
+    TestNumber number = test_number(value & 127 ? value & 127 : (value >> 8) & 255);
+    const char *values[] = {number.text};
+    if (status == TEST_TIMEOUT)
+        test_literal(text, "timeout");
+    else
+        test_format(text, value & 127 ? "signal %s" : "exit %s", values);
+}
+
+/* Match against the bytes captured for this run, including retries in mutation batches. */
+static int test_stderr_matches(const char *path, const char *expected)
+{
+    HostText file = {0};
+    const char *values[] = {path, test_output_suffix(1)};
+    types::size_t size = 0, length = abi::strlen(expected), i;
+    int found = 0;
+    test_format(&file, "%s%s", values);
+    unsigned char *data = abi::host_read_cache(test_text(&file), &size);
+    if (data && length <= size) {
+        for (i = 0; i <= size - length; ++i) {
+            if (!abi::memcmp(data + i, expected, length)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    abi::host_resize(data, 0);
+    abi::host_resize(file.data, 0);
+    return found;
+}
+
+/* Classify one run of TEST and replace REASON with why it did not pass. A failed assertion, a
+   signal, a timeout and an unexpected exit all fail the test. A harness error means that the test
+   program never started or left outcome data that cannot be trusted. */
+static int test_verdict(const types::TestSuite *suite, const types::TestCase *test,
+                        const TestOutcome *result, HostText *reason)
+{
+    unsigned value = (unsigned)result->status, code = (value >> 8) & 255;
+    TestNumber expected = test_number((unsigned)test->exit_status);
+    const char *values[] = {expected.text};
+    reason->size = 0;
+    if (result->status == TEST_NOT_STARTED || result->fault) {
+        test_literal(reason, result->fault ? result->fault : "the test process could not be created");
+        return VERDICT_ERROR;
+    }
+    if (!result->started) {
+        test_literal(reason, "the test program did not start: ");
+        process_status(reason, result->status);
+        return VERDICT_ERROR;
+    }
+    if (result->failure) {
+        test_location(reason, "assertion at %s:%s:%s", suite->assertions[result->failure - 1].loc, nullptr);
+    } else if (result->status == TEST_TIMEOUT || (value & 127)) {
+        process_status(reason, result->status);
+    } else if (test->expect_exit && result->returned) {
+        test_format(reason, "returned instead of exiting with status %s", values);
+    } else if (test->expect_exit ? code != (unsigned)test->exit_status : code != 0) {
+        process_status(reason, result->status);
+        if (test->expect_exit)
+            test_format(reason, ", expected %s", values);
+    } else if (!test->expect_exit && !result->returned) {
+        test_literal(reason, "exited before the test returned");
+    } else if (test->expected_stderr && !test_stderr_matches(result->path, test->expected_stderr)) {
+        const char *diagnostic[] = {test->expected_stderr};
+        test_format(reason, "stderr did not contain %s", diagnostic);
+    }
+    return reason->size ? VERDICT_FAIL : VERDICT_PASS;
+}
+
+/* Name the captured output files that the test wrote to. */
+static void mention_output(HostText *message, const char *path)
+{
+    int errors;
+    for (errors = 0; errors < 2; ++errors) {
+        types::size_t size;
+        HostText file = {0};
+        const char *values[] = {path, test_output_suffix(errors)};
+        unsigned char *data;
+        test_format(&file, "%s%s", values);
+        data = abi::host_read_cache(test_text(&file), &size);
+        if (data) {
+            values[0] = file.data;
+            test_format(message, "  output: %s\n", values);
+            abi::host_resize(data, 0);
+        }
+        abi::host_resize(file.data, 0);
+    }
+}
+
+/* Print ROW and DETAIL when PRINT is set. LOG also records the time that the row took. */
+static void test_row(HostText *log, HostText *row, types::uint64_t elapsed, HostText *detail, int print)
+{
+    TestNumber milliseconds = test_number(elapsed / 1000000);
+    const char *values[] = {test_text(row), milliseconds.text, test_text(detail)};
+    if (print) {
+        HostText text = {0};
+        const char *shown[] = {values[0], values[2]};
+        test_format(&text, "%s\n%s", shown);
+        abi::host_test_message(text.data, text.size);
+        abi::host_resize(text.data, 0);
+    }
+    if (log)
+        test_format(log, "%s [%s ms]\n%s", values);
+}
+
+/* Report the run of test I, print its row as run_tests describes and release RESULT. Returns
+   the verdict. */
+static int report_test(const types::TestSuite *suite, unsigned i, TestOutcome *result, HostText *reason,
+                       unsigned char **baseline, types::uint64_t *durations, const char *label, HostText *log)
+{
+    const types::TestCase *test = &suite->cases[i];
+    HostText row = {0}, detail = {0};
+    const char *values[] = {nullptr, test->name, nullptr};
+    int verdict = test_verdict(suite, test, result, reason);
+    values[0] = result_names[verdict];
+    values[2] = test_text(reason);
+    test_format(&row, verdict == VERDICT_PASS || result->failure ? "%s %s" : "%s %s (%s)", values);
+    if (verdict == VERDICT_FAIL && result->failure) {
+        const types::TestAssertion *assertion = &suite->assertions[result->failure - 1];
+        test_location(&detail, "%s:%s:%s: assertion failed: %s\n", assertion->loc, assertion->expression);
+    }
+    if (verdict != VERDICT_PASS)
+        mention_output(&detail, result->path);
+    test_row(log, &row, result->elapsed, &detail, label || verdict != VERDICT_PASS);
+    if (baseline && verdict == VERDICT_PASS) {
+        baseline[i] = result->reach;
+        durations[i] = result->elapsed;
+        result->reach = nullptr;
+    }
+    release_outcome(result);
+    abi::host_resize(row.data, 0);
+    abi::host_resize(detail.data, 0);
+    return verdict;
+}
+
+/* Run the selected tests once, --jobs of them at a time, and report them in their order.
+   Returns 0 when all pass, 1 after a failure and 2 after a harness error. LABEL names the summary
+   line; without it only problems are printed. LOG receives every row with its time, and BASELINE
+   keeps the sites that each passing test reached and DURATIONS how long it took. */
+static int run_tests(const types::TestSuite *suite, const types::TestOptions *options, const char *directory,
+                     char *program, unsigned char **baseline, types::uint64_t *durations, const char *label,
+                     HostText *log)
+{
+    unsigned i, ran = 0, next = 0, shown = 0, active = 0, counts[3] = {0};
+    TestRun *runs, *running[types::MAX_TEST_JOBS];
+    unsigned char *ended;
+    HostText reason = {0};
+    for (i = 0; i < suite->count; ++i)
+        if (suite->cases[i].selected) {
+            ++ran;
+            if (options->list) {
+                test_message(suite->cases[i].name);
+                test_message("\n");
+            }
+        }
+    if (!ran)
+        abi::fail((source::Location){0}, "no tests match the filter", options->filter);
+    if (options->list)
+        return 0;
+    runs = abi::host_resize(nullptr, suite->count * sizeof *runs);
+    ended = abi::host_resize(nullptr, suite->count);
+    abi::memset(ended, 0, suite->count);
+    for (;;) {
+        int status, handle;
+        types::uint64_t started;
+        for (; active < test_jobs(options) && next < suite->count; ++next) {
+            if (!suite->cases[next].selected)
+                continue;
+            handle = start_test(&runs[next], suite, options, directory, program, next, 0, options->timeout_ms, nullptr);
+            if (handle < 0) {
+                ended[next] = 1;
+            } else {
+                running[handle] = &runs[next];
+                ++active;
+            }
+        }
+        for (; shown < next && (!suite->cases[shown].selected || ended[shown]); ++shown)
+            if (suite->cases[shown].selected)
+                counts[report_test(suite, shown, &runs[shown].result, &reason, baseline, durations, label, log)]++;
+        if (!active)
+            break;
+        handle = wait_test(&status, &started);
+        finish_test(running[handle], suite, status, started);
+        ended[running[handle]->test] = 1;
+        --active;
+    }
+    abi::host_resize(runs, 0);
+    abi::host_resize(ended, 0);
+    abi::host_resize(reason.data, 0);
+    if (label) {
+        HostText summary = {0};
+        TestNumber passed = test_number(counts[VERDICT_PASS]), failed = test_number(counts[VERDICT_FAIL]);
+        TestNumber errors = test_number(counts[VERDICT_ERROR]);
+        const char *values[] = {label, passed.text, failed.text, errors.text};
+        test_format(&summary, "%s: %s passed, %s failed, %s errors\n", values);
+        abi::host_test_message(summary.data, summary.size);
+        if (log)
+            log->append(summary.data, summary.size);
+        abi::host_resize(summary.data, 0);
+    }
+    return counts[VERDICT_ERROR] ? 2 : counts[VERDICT_FAIL] ? 1 : 0;
+}
