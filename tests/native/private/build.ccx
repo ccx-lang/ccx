@@ -7,6 +7,8 @@ module ccx.build;
  * - a single module is the program entry on native targets, while on WebAssembly main keeps its
  *   module name and, like any private function, needs a reference;
  * - an import names its actual problem;
+ * - module-part lines chain to their module in manifest order, a file joins one module once, and a
+ *   part names its module without imports;
  * - an initializer decides the section of a user object, and a zero initializer keeps it in
  *   initialized data;
  * - each runtime keeps the object that other objects share in BSS under its link name;
@@ -528,4 +530,106 @@ void rejects_raw_binaries_for_webassembly(void)
 {
     unit_load("wasm32-none");
     wasm_output_check(&unit_target, "bin", 0, 0, unit_here);
+}
+
+/* module-part lines chain to their module in manifest order, and a file joins one module once. */
+static void unit_manifest(Manifest *manifest, const char *lines)
+{
+    static char text[512];
+    abi::strcpy(text, lines);
+    manifest->read(text, "unit.build");
+}
+
+#test
+#mutate[attach_parts, comparison, branch]
+void chains_module_parts_in_manifest_order(void)
+{
+    Manifest manifest = {0};
+    unit_manifest(&manifest, "module unit.a a.ccx\nmodule unit.b b.ccx\nmodule-part unit.a a1.ccx\n"
+                             "module-part unit.b b1.ccx\nmodule-part unit.a a2.ccx\n");
+    const types::SourceModule *a = manifest.find_module("unit.a"), *b = manifest.find_module("unit.b");
+    assert(!abi::strcmp(a->next_part->path, "a1.ccx") && !abi::strcmp(a->next_part->name, "unit.a"));
+    assert(!abi::strcmp(a->next_part->next_part->path, "a2.ccx") && !a->next_part->next_part->next_part);
+    assert(!abi::strcmp(b->next_part->path, "b1.ccx") && !b->next_part->next_part);
+}
+
+#test[exit=1, stderr="unit.build:3:1: duplicate module source: ./a1.ccx"]
+#mutate[attach_parts, comparison, branch]
+void rejects_a_part_listed_twice(void)
+{
+    Manifest manifest = {0};
+    unit_manifest(&manifest, "module unit.a a.ccx\nmodule-part unit.a a1.ccx\nmodule-part unit.a ./a1.ccx\n");
+}
+
+#test[exit=1, stderr="unit.build:3:1: duplicate module source: b.ccx"]
+#mutate[attach_parts, comparison, branch]
+void rejects_a_part_that_is_a_module_source(void)
+{
+    Manifest manifest = {0};
+    unit_manifest(&manifest, "module unit.a a.ccx\nmodule unit.b b.ccx\nmodule-part unit.a b.ccx\n");
+}
+
+#test[exit=1, stderr="unit.build:2:1: module-part requires a declared module: unit.z"]
+#mutate[attach_parts, comparison, branch]
+void rejects_a_part_of_an_undeclared_module(void)
+{
+    Manifest manifest = {0};
+    unit_manifest(&manifest, "module unit.a a.ccx\nmodule-part unit.z z.ccx\n");
+}
+
+/* A part names its module and leaves imports to the module file; declaration prefixes may begin it. */
+static void unit_part(const char *text)
+{
+    static char source[256];
+    types::SourceModule unit = {0}, part = {0};
+    abi::strcpy(unit.name, "unit.a");
+    abi::strcpy(source, text);
+    part.path = "part.ccx";
+    part.text = source;
+    read_part(&part, &unit);
+}
+
+#test
+#mutate[read_part, comparison, branch]
+void begins_a_part_with_a_declaration_prefix(void)
+{
+    unit_part("module unit.a;\n#test\nvoid checks(void) {}\n");
+    unit_part("module unit.a;\nint value;\n");
+}
+
+#test[exit=1, stderr="part.ccx:2:1: module part cannot declare imports: unit.a"]
+#mutate[read_part, comparison, branch]
+void rejects_an_import_in_a_part(void)
+{
+    unit_part("module unit.a;\nimport target.layout as layout;\n");
+}
+
+#test[exit=1, stderr="part.ccx:2:1: module part cannot declare imports: unit.a"]
+#mutate[read_part, comparison, branch]
+void rejects_a_configured_import_in_a_part(void)
+{
+    unit_part("module unit.a;\n#config[target.os == \"linux\"]\nimport target.linux as linux;\n");
+}
+
+#test[exit=1, stderr="part.ccx:1:14: module declaration does not match manifest: unit.b"]
+#mutate[read_part, comparison, branch]
+void rejects_a_part_of_another_module(void)
+{
+    unit_part("module unit.b;\n");
+}
+
+#test
+#mutate[source_file_path, comparison, branch]
+void names_the_file_that_holds_a_definition(void)
+{
+    types::SourceModule unit = {0}, first = {0}, second = {0};
+    unit.path = "m.ccx";
+    first.path = "p1.ccx";
+    second.path = "p2.ccx";
+    unit.next_part = &first;
+    first.next_part = &second;
+    assert(!abi::strcmp(source_file_path(&unit, 0), "m.ccx"));
+    assert(!abi::strcmp(source_file_path(&unit, 1), "p1.ccx"));
+    assert(!abi::strcmp(source_file_path(&unit, 2), "p2.ccx"));
+    assert(!abi::strcmp(source_file_path(&unit, 3), "p2.ccx"));
 }

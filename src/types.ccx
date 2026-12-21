@@ -30,7 +30,7 @@ export enum {
     MAX_BYVAL = 4096,
     MAX_INPUTS = 1408,
     MAX_FUNCS = 2048,
-    MAX_GLOBALS = 4192,
+    MAX_GLOBALS = 4224,
     MAX_GLOBAL_SIZE = (32 * 1024 * 1024),
     MAX_INITIALIZED_DATA = (2 * 1024 * 1024),
     MAX_BLOCKS = 256,
@@ -749,10 +749,11 @@ export enum DefinitionFlag {
     DEF_FUNCTION = 1, DEF_ROOT = 2, DEF_TEST = 4
 };
 
+/* FILE is zero for the module file and one-based for its manifest parts. */
 export typedef struct {
     char name[NAME_SIZE];
     char local_name[NAME_SIZE];
-    unsigned line, column, flags;
+    unsigned line, column, flags, file;
 } SourceDefinition;
 
 /* Zero denotes a production declaration. Definition origins are one-based. */
@@ -780,6 +781,8 @@ export struct SourceModule {
     const char *path;
     const char *test_path;
     SourceModule *test_source;
+    /* Manifest module parts continue this source in order, as if appended to it. */
+    SourceModule *next_part;
     SourceUsage usage;
     char *text;
     Parser body;
