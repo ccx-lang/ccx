@@ -54,17 +54,17 @@ MUTATIONS = (
      "int test_reference = origin == types::TEST_DECLARATION_ORIGIN ||\n"
      "                             (origin && (usage->definitions[origin - 1].flags & types::DEF_TEST));",
      "int test_reference = origin == types::TEST_DECLARATION_ORIGIN;", "source_usage.sh"),
-    ("production-test-directive", "c.ccx", "if (!test_syntax(c))\n                    abi::fail(loc, \"test syntax",
+    ("production-test-directive", "c/definitions.ccx", "if (!test_syntax(c))\n                    abi::fail(loc, \"test syntax",
      "if (test && !test_syntax(c))\n                    abi::fail(loc, \"test syntax", "test_source.sh"),
     ("cache-reference-target", "build.ccx", "usage->references[i].target[types::NAME_SIZE - 1]",
      "usage->references[i].target[types::NAME_SIZE - 2]", "source_usage.sh"),
-    ("declarator-reference-origin", "c.ccx", "usage->references[first_reference].origin = i + 1;",
+    ("declarator-reference-origin", "c/types.ccx", "usage->references[first_reference].origin = i + 1;",
      "usage->references[first_reference].origin = c->reference_origin;", "source_usage.sh"),
-    ("aggregate-copy-order", "c.ccx",
+    ("aggregate-copy-order", "c/expressions.ccx",
      "Expr to = field_object(c, dest, m, loc);\n                    Expr from = field_object(c, source, m, loc);",
      "Expr from = field_object(c, source, m, loc);\n                    Expr to = field_object(c, dest, m, loc);",
      "copy_order.sh"),
-    ("array-copy-order", "c.ccx",
+    ("array-copy-order", "c/expressions.ccx",
      "Expr to = array_object(c, dest, i, loc);\n                Expr from = array_object(c, source, i, loc);",
      "Expr from = array_object(c, source, i, loc);\n                Expr to = array_object(c, dest, i, loc);",
      "copy_order.sh"),
@@ -919,8 +919,9 @@ def coverage_output_mutations(clang, seed, host_views, report, runner, env, nati
     ])
     for label, old, new in cases:
         branch_mutant = label in ("coverage-logical-right", "coverage-constant-edge", "coverage-inline-true")
-        original = ROOT / "src" / ("code.ccx" if label == "coverage-inline-true" else
-                                   "c.ccx" if branch_mutant or label == "coverage-source-end" else "build.ccx")
+        original = ROOT / "src" / {"coverage-inline-true": "code.ccx", "coverage-logical-right": "c/expressions.ccx",
+                                   "coverage-constant-edge": "c/lowering.ccx",
+                                   "coverage-source-end": "c/lowering.ccx"}.get(label, "build.ccx")
         text = original.read_text()
         directory = report / "mutations" / label
         directory.mkdir(parents=True)

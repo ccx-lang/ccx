@@ -1,0 +1,1000 @@
+module ccx.c;
+
+static int integer_specifier(const char *token)
+{
+    return !abi::strcmp(token, "int") || !abi::strcmp(token, "short") || !abi::strcmp(token, "long") ||
+           !abi::strcmp(token, "char") || !abi::strcmp(token, "signed") || !abi::strcmp(token, "unsigned");
+}
+
+static int qualifier(const char *token)
+{
+    if (!abi::strcmp(token, "const"))
+        return QUAL_CONST;
+    if (!abi::strcmp(token, "volatile"))
+        return QUAL_VOLATILE;
+    return 0;
+}
+
+static int take_qualifiers(types::Parser *p)
+{
+    int flags = 0, next_flag;
+    while ((next_flag = qualifier(p->text)) != 0) {
+        flags |= next_flag;
+        abi::next(p);
+    }
+    return flags;
+}
+
+static int identifier(const char *s);
+
+static int type_token(Frontend *c, const types::Parser *p)
+{
+    const char *token = p->text;
+    types::BooleanKeyword boolean = abi::boolean_keyword(token);
+    if (boolean == types::BOOL_KEYWORD_TYPE || integer_specifier(token) || !abi::strcmp(token, "void") ||
+        qualifier(token) || !abi::strcmp(token, "struct") || !abi::strcmp(token, "union") || !abi::strcmp(token, "enum"))
+        return 1;
+    if (boolean == types::BOOL_KEYWORD_NONE && !abi::nullptr_keyword(token) &&
+        !abi::alignof_keyword(token) && !abi::offsetof_keyword(token) &&
+        !abi::unreachable_keyword(token) && abi::strcmp(token, "foreach") && identifier(token)) {
+        types::Parser look = *p;
+        char id[types::NAME_SIZE];
+        const types::SourceModule *module = read_name(c, &look, id);
+        const Local *entry = file_name(c, module, id);
+        return entry && entry->alias;
+    }
+    return 0;
+}
+
+static CKind managed_prefix(Frontend *c)
+{
+    types::Parser look = *c->p;
+    const Local *entry;
+    CKind prefix;
+
+    if (!abi::strcmp(look.text, "heap"))
+        prefix = C_HEAP;
+    else if (!abi::strcmp(look.text, "weak"))
+        prefix = C_WEAK_HEAP;
+    else if (!abi::strcmp(look.text, "span"))
+        prefix = C_SPAN;
+    else
+        return C_VOID;
+    entry = ordinary(c, look.text);
+    if (entry && entry->alias)
+        return C_VOID;
+    abi::next(&look);
+    if (prefix == C_WEAK_HEAP && !abi::take(&look, "heap"))
+        return C_VOID;
+    return type_token(c, &look) ? prefix : C_VOID;
+}
+
+static int heap_kind(CKind kind)
+{
+    return kind == C_HEAP || kind == C_WEAK_HEAP;
+}
+
+static int managed_kind(CKind kind)
+{
+    return heap_kind(kind) || kind == C_SPAN;
+}
+
+static CType intern_extent(Frontend *c, CKind kind, unsigned ref, unsigned extent, int qualified)
+{
+    unsigned hash = ((unsigned)kind ^ ((unsigned)qualified << 8)) * 16777619U;
+    hash = (hash ^ ref) * 16777619U;
+    hash = (hash ^ extent) * 16777619U;
+    unsigned bucket = (hash ^ (hash >> 16)) & (C_TYPE_BUCKETS - 1);
+    unsigned index;
+    /* Zero marks an empty bucket. The type ID is its original insertion order. */
+    while ((index = c->type_index[bucket])) {
+        const CTypeInfo *t = &c->types[index - 1];
+        if (t->kind == kind && t->ref == ref && t->extent == extent && t->qualified == qualified)
+            return index - 1;
+        bucket = (bucket + 1) & (C_TYPE_BUCKETS - 1);
+    }
+    index = c->type_count;
+    if (index == C_TYPES)
+        abi::fail(c->p->loc, "too many C types", nullptr);
+    if (index == c->type_capacity) {
+        unsigned capacity = c->type_capacity ? 2 * c->type_capacity : 64;
+        if (capacity > C_TYPES)
+            capacity = C_TYPES;
+        c->types = abi::host_resize(c->types, capacity * sizeof *c->types);
+        c->type_capacity = capacity;
+    }
+    c->types[index] = (CTypeInfo){kind, ref, extent, qualified};
+    c->type_index[bucket] = (types::uint16_t)++c->type_count;
+    return index;
+}
+
+static CType intern(Frontend *c, CKind kind, unsigned ref, int qualified)
+{
+    return intern_extent(c, kind, ref, 0, qualified);
+}
+
+static CType scalar(Frontend *c, CKind kind)
+{
+    return intern(c, kind, 0, 0);
+}
+
+static CType pointer_integer(Frontend *c, int is_unsigned)
+{
+    if (c->target->long_size == 4)
+        return scalar(c, is_unsigned ? C_ULLONG : C_LLONG);
+    return scalar(c, is_unsigned ? C_ULONG : C_LONG);
+}
+
+static CType size_type(Frontend *c, int is_unsigned)
+{
+    if (c->target->format == types::OBJECT_WASM)
+        return scalar(c, is_unsigned ? C_ULONG : C_LONG);
+    return pointer_integer(c, is_unsigned);
+}
+
+static CKind kind(Frontend *c, CType type)
+{
+    return c->types[type].kind;
+}
+
+static int managed_record(Frontend *c, CType type)
+{
+    const CTypeInfo *info = &c->types[type];
+    return info->kind == C_RECORD && c->records.items[info->ref]->managed;
+}
+
+static int managed_object(Frontend *c, CType type)
+{
+    return managed_kind(kind(c, type)) || managed_record(c, type);
+}
+
+static int character_type(Frontend *c, CType t)
+{
+    CKind k = kind(c, t);
+    return k == C_CHAR || k == C_SCHAR || k == C_UCHAR;
+}
+
+static int character_signed(Frontend *c, CType t)
+{
+    CKind k = kind(c, t);
+    return k == C_SCHAR || (k == C_CHAR && c->target->char_signed);
+}
+
+static CType qualification(Frontend *c, CType type, int qualified)
+{
+    CTypeInfo t = c->types[type];
+    return intern_extent(c, t.kind, t.ref, t.extent, qualified);
+}
+
+static CType pointer(Frontend *c, CType type)
+{
+    return intern(c, C_POINTER, type, 0);
+}
+
+static CType pointed(Frontend *c, CType type, source::Location loc)
+{
+    if (kind(c, type) != C_POINTER)
+        abi::fail(loc, "expected pointer operand", nullptr);
+    return c->types[type].ref;
+}
+
+static CType array_element(Frontend *c, CType type)
+{
+    CTypeInfo t = c->types[type];
+    return t.qualified ? qualification(c, t.ref, t.qualified | c->types[t.ref].qualified) : t.ref;
+}
+
+static types::Type lower_type(Frontend *c, CType type, source::Location loc)
+{
+    switch (kind(c, type)) {
+    case C_INT: case C_UINT: case C_CHAR: case C_SCHAR: case C_UCHAR: case C_ENUM: case C_BOOL:
+    case C_SHORT: case C_USHORT: return types::I32;
+    case C_LONG: case C_ULONG: return c->target->long_size == 4 ? types::I32 : types::I64;
+    case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP: return types::I64;
+    case C_POINTER: case C_FUNCTION: case C_NULLPTR: return types::PTR;
+    case C_VOID: return types::VOID;
+    case C_RECORD: case C_ARRAY: abi::fail(loc, "aggregate parameter or return is not supported", nullptr);
+    case C_SPAN: abi::fail(loc, "span has no scalar value", nullptr);
+    }
+    abi::fail(loc, "unrecognized C type", nullptr);
+}
+
+static unsigned rounded(unsigned size, unsigned alignment)
+{
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+
+static unsigned span_alignment(const types::Target *target)
+{
+    unsigned wide = target->long_size == 4 ? 8 : target->long_align;
+    return target->ptr_align > wide ? target->ptr_align : wide;
+}
+
+static unsigned span_length_offset(const types::Target *target)
+{
+    unsigned wide = target->long_size == 4 ? 8 : target->long_align;
+    return rounded(abi::target_pointer_size(target), wide);
+}
+
+static int complete_record(Frontend *c, const Record *record)
+{
+    return record->complete && (!record->owner || record->owner == c->unit || record->public_layout);
+}
+
+static unsigned layout(Frontend *c, CType type, unsigned *alignment, source::Location loc)
+{
+    const types::Target *target = c->target;
+    Record *r;
+    switch (kind(c, type)) {
+    case C_CHAR: case C_SCHAR: case C_UCHAR: case C_BOOL: *alignment = 1; return 1;
+    case C_SHORT: case C_USHORT: *alignment = 2; return 2;
+    case C_INT: case C_UINT: case C_ENUM: *alignment = target->int_align; return 4;
+    case C_LONG: case C_ULONG: *alignment = target->long_align; return target->long_size;
+    case C_LLONG: case C_ULLONG: case C_HEAP: case C_WEAK_HEAP:
+        *alignment = target->long_size == 4 ? 8 : target->long_align; return 8;
+    case C_POINTER: case C_NULLPTR: *alignment = target->ptr_align; return abi::target_pointer_size(target);
+    case C_SPAN:
+        *alignment = span_alignment(target);
+        return rounded(span_length_offset(target) + 8, *alignment);
+    case C_ARRAY: {
+        unsigned extent = c->types[type].extent;
+        unsigned size = layout(c, array_element(c, type), alignment, loc);
+        if (!extent || extent > types::MAX_GLOBAL_SIZE / size)
+            abi::fail(loc, "incomplete array or object size exceeds limit", nullptr);
+        return extent * size;
+    }
+    case C_RECORD:
+        r = c->records.items[c->types[type].ref];
+        if (!complete_record(c, r))
+            abi::fail(loc, "incomplete structure type", r->name);
+        *alignment = r->alignment;
+        return r->size;
+    case C_VOID: case C_FUNCTION:
+        abi::fail(loc, "type has no object layout", nullptr);
+    }
+    abi::fail(loc, "unrecognized object type", nullptr);
+}
+
+static int tag_id(Frontend *c, const char *tag)
+{
+    unsigned i;
+    for (i = 0; i < c->records.count; ++i)
+        if (!abi::strcmp(c->records.items[i]->name, tag))
+            return (int)i;
+    return -1;
+}
+
+impl Record {
+    Member *find_member(const char *name)
+    {
+        unsigned i;
+        for (i = 0; i < self->count; ++i)
+            if (!abi::strcmp(self->members[i].name, name))
+                return &self->members[i];
+        return nullptr;
+    }
+
+    Member *add_member(const char *name, CType type, source::Location loc)
+    {
+        Member *m;
+        if (self->find_member(name))
+            abi::fail(loc, "duplicate structure member", name);
+        if (self->count == C_MEMBERS)
+            abi::fail(loc, "too many structure members", self->name);
+        m = &self->members[self->count++];
+        abi::strcpy(m->name, name);
+        m->type = type;
+        m->method = -1;
+        return m;
+    }
+}
+
+static void decimal(char *out, unsigned value)
+{
+    char digits[16];
+    unsigned n = 0;
+    do {
+        digits[n++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (n)
+        *out++ = digits[--n];
+    *out = 0;
+}
+
+static void numbered(char out[types::NAME_SIZE], char prefix, unsigned n)
+{
+    out[0] = prefix;
+    decimal(out + 1, n);
+}
+
+static unsigned define_numbered_value(types::Function *f, source::Location loc, char name[types::NAME_SIZE],
+                                      types::Type type, int block, int order)
+{
+    /* Source lowering names every definition by its position. Speculation can
+       rewind the count, so each reused position is fresh in the live prefix. */
+    numbered(name, block < 0 ? 'a' : 'v', f->definitions);
+    return abi::ir_define_fresh(f, loc, name, type, block, order);
+}
+
+static void method_name(char out[types::NAME_SIZE], const char *tag, const char *name, source::Location loc)
+{
+    char tag_size[16], name_size[16];
+    decimal(tag_size, (unsigned)abi::strlen(tag));
+    decimal(name_size, (unsigned)abi::strlen(name));
+    if (sizeof "__ccx_m_" + 3 + abi::strlen(tag_size) + abi::strlen(tag) +
+        abi::strlen(name_size) + abi::strlen(name) > types::NAME_SIZE)
+        abi::fail(loc, "method symbol is too long", name);
+    abi::strcpy(out, "__ccx_m_");
+    abi::strcat(out, tag_size);
+    abi::strcat(out, "_");
+    abi::strcat(out, tag);
+    abi::strcat(out, "_");
+    abi::strcat(out, name_size);
+    abi::strcat(out, "_");
+    abi::strcat(out, name);
+}
+
+static types::HostEdit *host_edit(Frontend *c, const char *start, const char *end)
+{
+    types::SourceModule *unit = c->unit;
+    types::HostEdit *edit;
+    if (unit->host_edit_count == unit->host_edit_capacity) {
+        unit->host_edit_capacity = unit->host_edit_capacity ? 2 * unit->host_edit_capacity : 32;
+        unit->host_edits = abi::host_resize(unit->host_edits, unit->host_edit_capacity * sizeof *edit);
+    }
+    edit = &unit->host_edits[unit->host_edit_count++];
+    abi::memset(edit, 0, sizeof *edit);
+    edit->start = start;
+    edit->end = end;
+    edit->order = (int)unit->host_edit_count;
+    return edit;
+}
+
+static void host_view_error(Frontend *c, source::Location loc, const char *message)
+{
+    if (!c->unit->host_error) {
+        c->unit->host_error = message;
+        c->unit->host_error_loc = loc;
+    }
+}
+
+static void host_method_name(char *out, const char *symbol)
+{
+    const char prefix[] = "__ccx_m_";
+    abi::strcpy(out, prefix);
+    out += sizeof prefix - 1;
+    symbol += sizeof prefix - 1;
+    for (; *symbol; ++symbol) {
+        if (*symbol == '.' || *symbol == '_') {
+            *out++ = '_';
+            *out++ = *symbol == '.' ? 'd' : 'u';
+        } else {
+            *out++ = *symbol;
+        }
+    }
+    *out = 0;
+}
+
+static types::Type abi_type(Frontend *c, CType t, types::Byval *byval, source::Location loc)
+{
+    if (kind(c, t) == C_RECORD || kind(c, t) == C_SPAN) {
+        byval->size = layout(c, t, &byval->alignment, loc);
+        if (!abi::valid_byval(*byval))
+            abi::fail(loc, "aggregate exceeds the supported ABI size or alignment", nullptr);
+        return types::PTR;
+    }
+    return lower_type(c, t, loc);
+}
+
+static types::ArgumentType argument_type(Frontend *c, CType t)
+{
+    if (!c->target->packed_arguments)
+        return types::ARG_DEFAULT;
+    if (character_type(c, t) || kind(c, t) == C_BOOL)
+        return character_signed(c, t) ? types::ARG_I8S : types::ARG_I8U;
+    if (kind(c, t) == C_SHORT)
+        return types::ARG_I16S;
+    if (kind(c, t) == C_USHORT)
+        return types::ARG_I16U;
+    return types::ARG_DEFAULT;
+}
+
+static void reserve_function_state(Frontend *c)
+{
+    unsigned capacity = c->module->function_capacity;
+    if (capacity > c->function_capacity) {
+        c->functions = abi::host_resize(c->functions, capacity * sizeof *c->functions);
+        abi::memset(c->functions + c->function_capacity, 0,
+                    (capacity - c->function_capacity) * sizeof *c->functions);
+        c->function_capacity = capacity;
+    }
+}
+
+static int add_function(Frontend *c, source::Location loc, const char *symbol, const Prototype *sig)
+{
+    types::Function *f;
+    unsigned a;
+    int id = find_function(c, symbol);
+    if (id >= 0) {
+        const Prototype *previous = &c->functions[id].prototype;
+        if (previous->result != sig->result || previous->argc != sig->argc)
+            abi::fail(loc, "incompatible function declaration", symbol);
+        for (a = 0; a < sig->argc; ++a)
+            if (previous->args[a] != sig->args[a])
+                abi::fail(loc, "incompatible function parameter type", symbol);
+        return id;
+    }
+    id = (int)c->module->count;
+    f = abi::ir_append_function(c->module, loc);
+    reserve_function_state(c);
+    c->functions[id].prototype = *sig;
+    f->declared = 1;
+    f->argc = sig->argc;
+    f->result = abi_type(c, sig->result, &f->return_layout, loc);
+    abi::strcpy(f->name, symbol);
+    for (a = 0; a < sig->argc; ++a) {
+        char id_name[types::NAME_SIZE];
+        types::Byval b = {0};
+        types::Type t = abi_type(c, sig->args[a], &b, loc);
+        unsigned index = define_numbered_value(f, loc, id_name, t, -1, -1);
+        f->def[index].byval = b;
+        f->def[index].narrow = argument_type(c, sig->args[a]);
+    }
+    return id;
+}
+
+static CType base_type(Frontend *c, int file_scope);
+static Expr constant_expression(Frontend *c);
+static void static_assertion(Frontend *c);
+static int unsigned_type(Frontend *c, CType t);
+static CType promoted(Frontend *c, CType a, CType b);
+static Expr rvalue(CType type, types::Value value);
+static types::Value integer(source::Location loc, types::int64_t n);
+static Local *local(Frontend *c, const char *name, Expr object, int alias, unsigned scope,
+                    source::Location loc);
+
+static CType declarator_type(Frontend *c, CType type)
+{
+    while (abi::take(c->p, "*")) {
+        if (managed_kind(kind(c, type)))
+            abi::fail(c->p->loc, "managed declarations require a simple name", nullptr);
+        if (managed_record(c, type))
+            abi::fail(c->p->loc, "raw pointer to a managed structure is not allowed", nullptr);
+        type = intern(c, C_POINTER, type, take_qualifiers(c->p));
+    }
+    return type;
+}
+
+static int identifier(const char *s)
+{
+    char ch = *s;
+    return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required);
+
+static void parameter_list(Frontend *c, Declarator *d, CType result)
+{
+    types::Parser *p = c->p;
+    abi::memset(d, 0, sizeof *d);
+    d->type.result = qualification(c, result, 0);
+    abi::expect(p, "(");
+    if (abi::take(p, ")"))
+        return;
+    do {
+        CType t;
+        unsigned a = d->type.argc;
+        if (a == types::MAX_ARGS)
+            abi::fail(p->loc, "too many C parameters", nullptr);
+        d->params[a].loc = p->loc;
+        t = declarator(c, base_type(c, 0), d->params[a].name, 0);
+        if (heap_kind(kind(c, t)) || managed_record(c, t))
+            abi::fail(d->params[a].loc, "managed owners cannot be parameters", nullptr);
+        if (kind(c, t) == C_VOID) {
+            if (a == 0 && !d->params[a].name[0] && abi::take(p, ")"))
+                return;
+            abi::fail(p->loc, "void must be the only parameter", nullptr);
+        }
+        if (kind(c, t) == C_ARRAY)
+            t = pointer(c, array_element(c, t));
+        d->params[a].type = t;
+        d->type.args[a] = qualification(c, t, 0);
+        d->type.argc++;
+    } while (abi::take(p, ","));
+    abi::expect(p, ")");
+}
+
+static CType function_type(Frontend *c, const Prototype *sig)
+{
+    unsigned i;
+    if (heap_kind(kind(c, sig->result)) || managed_record(c, sig->result))
+        abi::fail(c->p->loc, "managed return requires a direct function", nullptr);
+    for (i = 0; i < sig->argc; ++i)
+        if (kind(c, sig->args[i]) == C_SPAN)
+            abi::fail(c->p->loc, "span parameter requires a direct function", nullptr);
+    for (i = 0; i < c->function_type_count; ++i) {
+        const Prototype *existing = &c->function_types[i];
+        if (existing->result == sig->result && existing->argc == sig->argc &&
+            !abi::memcmp(existing->args, sig->args, sig->argc * sizeof *sig->args))
+            return intern(c, C_FUNCTION, i, 0);
+    }
+    if (i == C_TYPES)
+        abi::fail(c->p->loc, "too many function prototypes", nullptr);
+    if (i == c->function_type_capacity) {
+        unsigned capacity = c->function_type_capacity ? 2 * c->function_type_capacity : 16;
+        if (capacity > C_TYPES)
+            capacity = C_TYPES;
+        c->function_types = abi::host_resize(c->function_types, capacity * sizeof *c->function_types);
+        c->function_type_capacity = capacity;
+    }
+    c->function_types[c->function_type_count++] = *sig;
+    return intern(c, C_FUNCTION, i, 0);
+}
+
+static CType array_suffix(Frontend *c, CType base)
+{
+    unsigned dimensions[32], count = 0;
+    types::Parser *p = c->p;
+    if (managed_kind(kind(c, base)) && is(c, "["))
+        abi::fail(p->loc, "heap allocation is only allowed in a local declaration", nullptr);
+    if (managed_record(c, base) && is(c, "["))
+        abi::fail(p->loc, "arrays of managed structures require heap storage", nullptr);
+    while (abi::take(p, "[")) {
+        source::Location loc = p->loc;
+        types::int64_t length = 0;
+        if (count == sizeof dimensions / sizeof dimensions[0])
+            abi::fail(loc, "too many array dimensions", nullptr);
+        if (!abi::take(p, "]")) {
+            length = constant_expression(c).value.data.integer;
+            if (length <= 0 || length > types::MAX_GLOBAL_SIZE)
+                abi::fail(loc, "invalid array bound", nullptr);
+            abi::expect(p, "]");
+        } else if (count) {
+            abi::fail(loc, "inner array dimension must be complete", nullptr);
+        }
+        dimensions[count++] = (unsigned)length;
+    }
+    while (count)
+        base = intern_extent(c, C_ARRAY, base, dimensions[--count], 0);
+    return base;
+}
+
+/* Every function of a test-root module accepts the assert statement, so its modules cannot also
+   declare assert as a name. */
+static int test_syntax(Frontend *c)
+{
+    return c->tests && c->unit->test_root && (!c->unit->test_path || c->test.source);
+}
+
+static unsigned usage_mark(Frontend *c)
+{
+    return c->unit->usage.reference_count;
+}
+
+/* Zero for the module file, otherwise the one-based manifest part that holds PATH. */
+static unsigned source_file(const types::SourceModule *unit, const char *path)
+{
+    const types::SourceModule *part = unit->next_part;
+    unsigned file = 1;
+    while (part) {
+        if (part->path == path)
+            return file;
+        part = part->next_part;
+        ++file;
+    }
+    return 0;
+}
+
+/* Bind the references collected while parsing this declarator before lowering the definition. */
+static unsigned usage_definition(Frontend *c, const char *name, unsigned flags, unsigned first_reference,
+                                 source::Location loc)
+{
+    types::SourceUsage *usage;
+    types::SourceDefinition *definition;
+    unsigned i;
+    usage = &c->unit->usage;
+    for (i = 0; i < usage->definition_count; ++i)
+        if (!abi::strcmp(usage->definitions[i].name, name))
+            break;
+    if (i == usage->definition_count) {
+        if (i == usage->definition_capacity) {
+            usage->definition_capacity = i ? i * 2 : 16;
+            usage->definitions = abi::host_resize(usage->definitions,
+                                 usage->definition_capacity * sizeof *usage->definitions);
+        }
+        definition = &usage->definitions[usage->definition_count++];
+        abi::memset(definition, 0, sizeof *definition);
+        abi::strcpy(definition->name, name);
+        definition->line = loc.line;
+        definition->column = loc.column;
+        definition->file = source_file(c->unit, loc.path);
+        definition->flags = flags | (test_syntax(c) ? types::DEF_TEST : 0);
+    }
+    for (; first_reference < usage->reference_count; ++first_reference)
+        usage->references[first_reference].origin = i + 1;
+    return i + 1;
+}
+
+static void usage_reference(Frontend *c, const char *name)
+{
+    types::SourceUsage *usage;
+    types::SourceReference *reference;
+    unsigned i;
+    usage = &c->unit->usage;
+    i = usage->reference_count;
+    if (i == usage->reference_capacity) {
+        usage->reference_capacity = i ? i * 2 : 32;
+        usage->references = abi::host_resize(usage->references,
+                            usage->reference_capacity * sizeof *usage->references);
+    }
+    reference = &usage->references[usage->reference_count++];
+    abi::memset(reference, 0, sizeof *reference);
+    reference->origin = c->reference_origin;
+    abi::strcpy(reference->target, name);
+}
+
+static void check_test_name(Frontend *c, const char *id, source::Location loc)
+{
+    if (test_syntax(c) && !abi::strcmp(id, "assert"))
+        abi::fail(loc, "assert is reserved in a native test root module", id);
+}
+
+static CType named_declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required,
+                              const char **name_start)
+{
+    types::Parser *p = c->p;
+    CType t = declarator_type(c, base);
+    if (abi::take(p, "(")) {
+        Declarator d;
+        int qualified;
+        abi::expect(p, "*");
+        qualified = take_qualifiers(p);
+        if (required || identifier(p->text)) {
+            if (name_start)
+                *name_start = p->token_start;
+            check_test_name(c, p->text, p->loc);
+            abi::module_identifier(p, id);
+        }
+        abi::expect(p, ")");
+        if (is(c, "["))
+            return qualification(c, pointer(c, array_suffix(c, t)), qualified);
+        parameter_list(c, &d, t);
+        return qualification(c, pointer(c, function_type(c, &d.type)), qualified);
+    }
+    if (required || identifier(p->text)) {
+        if (name_start)
+            *name_start = p->token_start;
+        check_test_name(c, p->text, p->loc);
+        abi::module_identifier(p, id);
+    }
+    return array_suffix(c, t);
+}
+
+static CType declarator(Frontend *c, CType base, char id[types::NAME_SIZE], int required)
+{
+    return named_declarator(c, base, id, required, nullptr);
+}
+
+static void method_receiver(Frontend *c, Declarator *decl, unsigned record, int implicit,
+                            source::Location loc)
+{
+    CType receiver;
+    unsigned i;
+    if (c->records.items[record]->managed)
+        abi::fail(loc, "methods on managed structures are not supported yet", c->records.items[record]->name);
+    if (implicit || !decl->type.argc || abi::strcmp(decl->params[0].name, "self")) {
+        int readonly = abi::take(c->p, "const");
+        if (decl->type.argc == types::MAX_ARGS)
+            abi::fail(loc, "too many C parameters including self", nullptr);
+        receiver = intern(c, C_RECORD, record, readonly ? QUAL_CONST : 0);
+        for (i = decl->type.argc; i; --i) {
+            decl->type.args[i] = decl->type.args[i - 1];
+            decl->params[i] = decl->params[i - 1];
+        }
+        decl->type.args[0] = pointer(c, receiver);
+        decl->params[0].type = decl->type.args[0];
+        decl->params[0].loc = loc;
+        abi::strcpy(decl->params[0].name, "self");
+        decl->type.argc++;
+    } else {
+        receiver = pointed(c, decl->type.args[0], loc);
+        if (kind(c, receiver) != C_RECORD || c->types[receiver].ref != record)
+            abi::fail(loc, "method receiver must point to its structure", nullptr);
+    }
+    for (i = 1; i < decl->type.argc; ++i)
+        if (!abi::strcmp(decl->params[i].name, "self"))
+            abi::fail(loc, "method parameter conflicts with self", nullptr);
+}
+
+static void declare_method(Frontend *c, const Record *r, Member *m, const Declarator *decl,
+                           source::Location loc)
+{
+    char symbol[types::NAME_SIZE];
+    method_name(symbol, r->name, m->name, loc);
+    m->method = add_function(c, loc, symbol, &decl->type);
+    c->module->functions[m->method]->internal = !r->public_layout;
+}
+
+/*
+ * Publishing a layout also publishes every record it contains by value, so importers can
+ * reach, copy and clear nested fields. Methods follow the layout whenever it is published.
+ */
+static void publish_layout(Frontend *c, Record *r)
+{
+    unsigned i;
+    if (r->public_layout)
+        return;
+    r->public_layout = 1;
+    for (i = 0; i < r->count; ++i) {
+        const Member *m = &r->members[i];
+        CType field = m->type;
+        if (m->method >= 0) {
+            c->module->functions[m->method]->internal = 0;
+            continue;
+        }
+        while (kind(c, field) == C_ARRAY)
+            field = array_element(c, field);
+        if (kind(c, field) == C_RECORD)
+            publish_layout(c, c->records.items[c->types[field].ref]);
+    }
+}
+
+static void record_body(Frontend *c, Record *r, unsigned index)
+{
+    types::Parser *p = c->p;
+    unsigned size = 0, align = 1, data_members = 0;
+    if (r->complete || r->count)
+        abi::fail(p->loc, "duplicate structure definition", r->name);
+    while (!abi::take(p, "}")) {
+        source::Location loc = p->loc;
+        CType base;
+        if (abi::static_assert_keyword(p->text)) {
+            static_assertion(c);
+            continue;
+        }
+        base = base_type(c, 0);
+        if (kind(c, base) == C_SPAN)
+            abi::fail(loc, "span cannot be a structure field", nullptr);
+        do {
+            char id[types::NAME_SIZE];
+            CType type = declarator(c, base, id, 1);
+            Member *m = r->add_member(id, type, loc);
+            if (is(c, "(")) {
+                Declarator decl;
+                if (!r->name[0] || r->is_union)
+                    abi::fail(loc, "member methods require a named structure", id);
+                if (c->host_c)
+                    host_view_error(c, loc, "host C output requires impl method definitions");
+                parameter_list(c, &decl, type);
+                method_receiver(c, &decl, index, 0, loc);
+                declare_method(c, r, m, &decl, loc);
+            } else {
+                unsigned field_align, field_size = layout(c, type, &field_align, loc);
+                if (managed_object(c, type)) {
+                    if (r->is_union)
+                        abi::fail(loc, "union cannot contain a managed field", id);
+                    r->managed = 1;
+                }
+                if (r->is_union) {
+                    m->offset = 0;
+                    if (field_size > size)
+                        size = field_size;
+                } else {
+                    m->offset = rounded(size, field_align);
+                    size = m->offset + field_size;
+                }
+                if (field_align > align)
+                    align = field_align;
+                data_members++;
+                if (size > types::MAX_GLOBAL_SIZE)
+                    abi::fail(loc, "structure exceeds object size limit", r->name);
+            }
+        } while (abi::take(p, ","));
+        abi::expect(p, ";");
+    }
+    if (!data_members)
+        abi::fail(p->loc, "structure requires at least one data member", r->name);
+    if (r->managed) {
+        for (unsigned i = 0; i < c->type_count; ++i) {
+            CTypeInfo type = c->types[i];
+            if (type.kind == C_POINTER && kind(c, type.ref) == C_RECORD && c->types[type.ref].ref == index)
+                abi::fail(p->loc, "raw pointer to a managed structure is not allowed", r->name);
+        }
+    }
+    r->size = rounded(size, align);
+    r->alignment = align;
+    r->complete = 1;
+}
+
+static Enumeration *append_enum(Frontend *c, const char *name)
+{
+    if (c->enum_count == c->enum_capacity) {
+        unsigned capacity = c->enum_capacity ? 2 * c->enum_capacity : 16;
+        if (capacity > C_ENUMS)
+            capacity = C_ENUMS;
+        c->enums = abi::host_resize(c->enums, capacity * sizeof *c->enums);
+        c->enum_capacity = capacity;
+    }
+    Enumeration *entry = &c->enums[c->enum_count++];
+    abi::strcpy(entry->name, name);
+    entry->owner = c->unit;
+    entry->exporter = nullptr;
+    entry->interface_id = 0;
+    return entry;
+}
+
+static CType enum_type(Frontend *c, int file_scope)
+{
+    types::Parser *p = c->p;
+    char tag[types::NAME_SIZE] = {0}, id[types::NAME_SIZE];
+    const types::SourceModule *imported = nullptr;
+    unsigned i = c->enum_count;
+    source::Location loc = p->loc;
+    if (!is(c, "{")) {
+        imported = read_name(c, p, id);
+        scoped_symbol(tag, imported ? imported : c->unit, id, loc);
+        for (i = 0; i < c->enum_count && abi::strcmp(tag, c->enums[i].name); ++i)
+            continue;
+    }
+    if (c->test.source && !imported && i < c->test.enums && (is(c, "{") || is(c, ";")))
+        abi::fail(loc, "test declaration shadows production enum", id);
+    if (abi::take(p, "{")) {
+        types::int64_t n = 0;
+        if (!file_scope || imported)
+            abi::fail(loc, "enum definitions must be at file scope in their owning module", tag);
+        if (i < c->enum_count || i == C_ENUMS)
+            abi::fail(loc, "duplicate enum or too many enum types", tag);
+        Enumeration *entry = append_enum(c, tag);
+        if (c->exporting)
+            entry->exporter = c->unit;
+        for (;;) {
+            char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
+            Local *enumerator;
+            loc = p->loc;
+            check_test_name(c, p->text, loc);
+            abi::module_identifier(p, id);
+            check_test_declaration(c, id, loc);
+            scoped_symbol(symbol, c->unit, id, loc);
+            if (find_global(c, symbol) >= 0 || find_function(c, symbol) >= 0)
+                abi::fail(loc, "enumerator conflicts with an ordinary identifier", id);
+            if (abi::take(p, "=")) {
+                Expr e = constant_expression(c);
+                n = e.value.data.integer;
+                if (n < 0 && unsigned_type(c, e.type))
+                    abi::fail(loc, "enumerator is outside the range of int", id);
+            }
+            if (n < (-2147483647 - 1) || n > 2147483647)
+                abi::fail(loc, "enumerator is outside the range of int", id);
+            enumerator = local(c, id, rvalue(scalar(c, C_INT), integer(loc, n++)), 0, 0, loc);
+            export_name(c, enumerator);
+            if (!abi::take(p, ",") || is(c, "}"))
+                break;
+        }
+        abi::expect(p, "}");
+    } else if (i == c->enum_count || (imported && !c->enums[i].exporter)) {
+        abi::fail(loc, "unknown enum tag", tag);
+    }
+    return intern(c, C_ENUM, i, 0);
+}
+
+static CKind integer_base(Frontend *c, int *qualified)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    unsigned longs = 0, shorts = 0, ints = 0, chars = 0, signs = 0, uns = 0;
+    while (integer_specifier(p->text) || qualifier(p->text)) {
+        if (abi::take(p, "long"))
+            ++longs;
+        else if (abi::take(p, "short"))
+            ++shorts;
+        else if (abi::take(p, "int"))
+            ++ints;
+        else if (abi::take(p, "char"))
+            ++chars;
+        else if (abi::take(p, "signed"))
+            ++signs;
+        else if (abi::take(p, "unsigned"))
+            ++uns;
+        else
+            *qualified |= take_qualifiers(p);
+    }
+    if (longs > 2 || shorts > 1 || ints > 1 || chars > 1 || signs + uns > 1 ||
+        (longs && shorts) || (chars && (longs || shorts || ints)))
+        abi::fail(loc, "invalid combination of C type specifiers", nullptr);
+    if (chars)
+        return uns ? C_UCHAR : signs ? C_SCHAR : C_CHAR;
+    if (shorts)
+        return uns ? C_USHORT : C_SHORT;
+    if (longs == 2)
+        return uns ? C_ULLONG : C_LLONG;
+    if (longs)
+        return uns ? C_ULONG : C_LONG;
+    return uns ? C_UINT : C_INT;
+}
+
+static CType base_type(Frontend *c, int file_scope)
+{
+    types::Parser *p = c->p;
+    int qualified = take_qualifiers(p);
+    CKind base;
+    unsigned ref = 0, extent = 0;
+    CKind managed = managed_prefix(c);
+    if (managed != C_VOID) {
+        source::Location loc = p->loc;
+        CType element;
+        if (qualified)
+            abi::fail(loc, "place qualifiers before the element type", nullptr);
+        if (c->host_c)
+            c->module->managed_host_view = 1;
+        abi::next(p);
+        if (managed == C_WEAK_HEAP)
+            abi::expect(p, "heap");
+        element = base_type(c, 0);
+        if (kind(c, element) == C_VOID || kind(c, element) == C_ARRAY ||
+            kind(c, element) == C_FUNCTION || managed_kind(kind(c, element)))
+            abi::fail(loc, "managed type requires a complete element object type", nullptr);
+        return intern(c, managed, element, 0);
+    } else if (integer_specifier(p->text)) {
+        base = integer_base(c, &qualified);
+    } else if (abi::take(p, "bool")) {
+        base = C_BOOL;
+    } else if (abi::take(p, "void")) {
+        base = C_VOID;
+    } else if (abi::take(p, "enum")) {
+        CType enumeration = enum_type(c, file_scope);
+        CTypeInfo e = c->types[enumeration];
+        base = e.kind;
+        ref = e.ref;
+    } else if (is(c, "struct") || is(c, "union")) {
+        char tag[types::NAME_SIZE] = {0}, id[types::NAME_SIZE];
+        const types::SourceModule *imported = nullptr;
+        source::Location loc = p->loc;
+        int is_union = abi::take(p, "union");
+        int index;
+        if (!is_union)
+            abi::expect(p, "struct");
+        if (!is(c, "{")) {
+            imported = read_name(c, p, id);
+            scoped_symbol(tag, imported ? imported : c->unit, id, loc);
+        }
+        index = tag[0] ? tag_id(c, tag) : -1;
+        if (imported && (index < 0 || !c->records.items[index]->exported))
+            abi::fail(loc, "module does not export structure tag", tag);
+        if (c->test.source && !imported && index >= 0 && (unsigned)index < c->test.records &&
+            (is(c, "{") || is(c, ";")))
+            abi::fail(loc, "test declaration shadows production structure", id);
+        if (index < 0) {
+            index = (int)append_record(c, p->loc, tag);
+            c->records.items[index]->is_union = is_union;
+        } else if (c->records.items[index]->is_union != is_union) {
+            abi::fail(p->loc, "tag already names a different record kind", tag);
+        }
+        if (abi::take(p, "{")) {
+            if (imported)
+                abi::fail(loc, "cannot define an imported structure", tag);
+            if (!file_scope && tag[0])
+                abi::fail(p->loc, "named structure definitions must be at file scope in this frontend", tag);
+            record_body(c, c->records.items[index], (unsigned)index);
+            if (file_scope && c->exporting)
+                publish_layout(c, c->records.items[index]);
+        }
+        base = C_RECORD;
+        ref = (unsigned)index;
+    } else {
+        char id[types::NAME_SIZE];
+        source::Location loc = p->loc;
+        const types::SourceModule *imported = read_name(c, p, id);
+        const Local *alias = file_name(c, imported, id);
+        CTypeInfo t;
+        if (!alias || !alias->alias)
+            abi::fail(loc, "expected C type", id);
+        t = c->types[alias->object.type];
+        base = t.kind;
+        ref = t.ref;
+        extent = t.extent;
+        qualified |= t.qualified;
+    }
+    qualified |= take_qualifiers(p);
+    return intern_extent(c, base, ref, extent, qualified);
+}

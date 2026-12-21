@@ -1,0 +1,1145 @@
+module ccx.c;
+
+static Expr primary(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    types::BooleanKeyword boolean = abi::boolean_keyword(p->text);
+    if (abi::take(p, "(")) {
+        Expr e = expression(c);
+        abi::expect(p, ")");
+        return e;
+    }
+    if (abi::offsetof_keyword(p->text))
+        return offset_of(c, loc);
+    if (abi::unreachable_keyword(p->text)) {
+        abi::next(p);
+        abi::expect(p, "(");
+        if (!abi::take(p, ")"))
+            abi::fail(p->loc, "unreachable() takes no arguments", nullptr);
+        c->cold_trap(loc);
+        return coverage_form(rvalue(scalar(c, C_VOID), integer(loc, 0)), COVERAGE_EFFECT);
+    }
+    if (boolean == types::BOOL_KEYWORD_TRUE || boolean == types::BOOL_KEYWORD_FALSE)
+        return boolean_literal(c, boolean);
+    if (abi::nullptr_keyword(p->text))
+        return nullptr_literal(c);
+    if (identifier(p->text)) {
+        char id[types::NAME_SIZE], symbol[types::NAME_SIZE];
+        const types::SourceModule *imported = read_name(c, p, id);
+        const types::SourceModule *unit = imported ? imported : c->unit;
+        const Local *entry = file_name(c, imported, id);
+        int f;
+        if (entry) {
+            Expr object = entry->object;
+            if (entry->initializing)
+                abi::fail(loc, "managed structure cannot refer to itself in its initializer", id);
+            if (entry->alias)
+                abi::fail(loc, "typedef name is not an expression", id);
+            if (entry->global_index >= 0)
+                return global_expr(c, (unsigned)entry->global_index, loc);
+            if (!imported && kind(c, object.type) == C_RECORD && object.lvalue != HEAP_ELEMENT)
+                object.borrow_root = (unsigned)(entry - c->locals) + 1;
+            return object;
+        }
+        object_symbol(c, symbol, unit, id, loc);
+        f = find_global(c, symbol);
+        if (f >= 0 && accessible_symbol(c, imported, id, c->global_exports[f] != nullptr))
+            return global_expr(c, (unsigned)f, loc);
+        function_symbol(c, symbol, unit, id, loc);
+        f = find_function(c, symbol);
+        if (f >= 0 && accessible_symbol(c, imported, id, c->functions[f].exporter != nullptr)) {
+            types::Operation *op;
+            if (is(c, "("))
+                return call_fn(c, (unsigned)f, nullptr, loc);
+            usage_reference(c, symbol);
+            op = c->append(loc, types::ADDRESS);
+            op->type = types::PTR;
+            abi::strcpy(op->name, symbol);
+            return rvalue(function_type(c, &c->functions[f].prototype), c->result(op, types::PTR));
+        }
+        if (!imported && !abi::strcmp(id, "span_size") && abi::take(p, "(")) {
+            CType wide = scalar(c, C_ULLONG);
+            Expr owner = assignment(c);
+            Expr length;
+            abi::expect(p, ")");
+            if (kind(c, owner.type) == C_SPAN) {
+                length = rvalue(wide, load(c, span_field(c, owner, 1, loc), loc));
+            } else {
+                if (!heap_kind(kind(c, owner.type)) || kind(c, owner.type) == C_WEAK_HEAP || !owner.lvalue)
+                    abi::fail(loc, "span_size requires a span or named heap owner", nullptr);
+                Expr handle = rvalue(wide, load(c, owner, loc));
+                length = heap_unary_call(c, "__ccx_heap_length", wide, handle, loc);
+            }
+            CType size = size_type(c, 1);
+            return rvalue(size, convert(c, length, size, loc));
+        }
+        if (!imported && !abi::strcmp(id, "span_sub") && abi::take(p, "(")) {
+            Expr source = assignment(c);
+            CType element = span_element_type(c, source, loc);
+            Expr view = span_bind(c, intern(c, C_SPAN, element, 0), source, loc);
+            protect_borrow(c, view);
+            abi::expect(p, ",");
+            Expr start = assignment(c);
+            abi::expect(p, ",");
+            Expr count = assignment(c);
+            abi::expect(p, ")");
+            unprotect_borrow(c, view);
+            return span_subrange(c, view, start, count, loc);
+        }
+        abi::fail(loc, imported ? "module does not export identifier" : "unknown C identifier", id);
+    }
+    if (p->text[0] >= '0' && p->text[0] <= '9')
+        return integer_literal(c);
+    if (p->text[0] == '\'')
+        return rvalue(scalar(c, C_INT), integer(loc, abi::c_character_constant(p, (int)c->target->char_signed)));
+    if (is(c, "\""))
+        return string_literal(c);
+    abi::fail(loc, "expected C expression", p->text);
+}
+
+static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, int subscript,
+                               source::Location loc);
+static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc);
+static int modifiable(Frontend *c, CType type);
+static Expr compute(Frontend *c, types::Kind k, const char *name, CType t,
+                    types::Value a, types::Value b, source::Location loc);
+
+static Expr increment(Frontend *c, Expr dest, int subtract, int postfix, source::Location loc)
+{
+    Expr old, one, new_value;
+    types::Value updated;
+    if ((dest.lvalue != LVALUE && dest.lvalue != HEAP_ELEMENT) || !modifiable(c, dest.type) ||
+        (!integer_type(c, dest.type) && kind(c, dest.type) != C_POINTER))
+        abi::fail(loc, "increment requires a modifiable integer or pointer object", nullptr);
+    old = rvalue(dest.type, load(c, dest, loc));
+    one = rvalue(scalar(c, C_INT), integer(loc, 1));
+    new_value = arithmetic(c, old, one, subtract ? "-" : "+", loc);
+    updated = convert(c, new_value, dest.type, loc);
+    store(c, dest, updated, loc);
+    c->mark_source(types::SOURCE_EXPLICIT);
+    return coverage_form(postfix ? old : rvalue(dest.type, updated), COVERAGE_EFFECT);
+}
+
+static void host_method_call(Frontend *c, const Record *r, unsigned id, const char *start,
+                             const char *access, int arrow, int temporary)
+{
+    types::HostEdit *edit = host_edit(c, start, start);
+    int has_arguments = c->functions[id].prototype.argc > 1;
+    c->unit->host_method_edits = 1;
+    /* A call wrapping an earlier call at the same position must open first. */
+    edit->order = -edit->order;
+    host_method_name(edit->text, c->module->functions[id]->name);
+    if (temporary) {
+        abi::strcat(edit->text, "((struct ");
+        abi::strcat(edit->text, abi::strrchr(r->name, '.') + 1);
+        abi::strcat(edit->text, "[1]){");
+    } else {
+        abi::strcat(edit->text, arrow ? "((" : "(&(");
+    }
+    edit = host_edit(c, access, c->p->token_start + 1);
+    abi::strcpy(edit->text, temporary ? "}" : ")");
+    if (has_arguments)
+        abi::strcat(edit->text, ", ");
+}
+
+/* Copy a structure view before its members or methods can reach the viewed object. */
+static Expr aggregate_temporary(Frontend *c, Expr view, source::Location loc)
+{
+    Expr temporary = object(c, qualification(c, view.type, 0), loc);
+    copy_object(c, temporary, view, loc);
+    temporary.lvalue = AGGREGATE_TEMPORARY;
+    return temporary;
+}
+
+/* Infer an extent only from a store that precedes the use in the same basic block. */
+static const types::Operation *local_store(Frontend *c, const types::Value *object,
+                                           unsigned offset, unsigned before)
+{
+    unsigned i = before, first = c->fn->block[c->block].first;
+    while (i > first) {
+        const types::Operation *op = &c->fn->op[--i];
+        if (abi::ir_machine_kind(op->kind) == types::CALL) {
+            for (unsigned arg = 0; arg < op->argc; ++arg)
+                if (!abi::strcmp(abi::ir_argument(op, arg)->name, object->name))
+                    return nullptr;
+        } else if (op->kind == types::STORE && op->args[0].name[0]) {
+            if (!offset && !abi::strcmp(op->args[0].name, object->name))
+                return op;
+            if (offset) {
+                int id = abi::ir_value(c->fn, op->args[0].name);
+                if (id >= 0 && c->fn->def[id].order >= 0) {
+                    const types::Operation *address = &c->fn->op[c->fn->def[id].order];
+                    if (address->kind == types::PTRADD && !abi::strcmp(address->args[0].name, object->name) &&
+                        !address->args[1].name[0] && address->args[1].data.integer == offset)
+                        return op;
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void check_constant_bound(Frontend *c, const types::Value *index, const types::Value *extent,
+                                 const char *message, source::Location loc)
+{
+    types::int64_t position, count;
+    unsigned budget = NESTING_LIMIT;
+    if (coverage_constant(c->fn, index, &position, &budget) &&
+        coverage_constant(c->fn, extent, &count, &budget) &&
+        (types::uint64_t)position >= (types::uint64_t)count)
+        abi::fail(loc, message, nullptr);
+}
+
+static const types::Operation *heap_slot_store(Frontend *c, const types::Value *slot, unsigned before)
+{
+    int id = abi::ir_value(c->fn, slot->name);
+    if (id < 0 || c->fn->def[id].order < 0 || (unsigned)c->fn->def[id].order >= before ||
+        c->fn->op[c->fn->def[id].order].kind != types::ALLOC)
+        return nullptr;
+    return local_store(c, slot, 0, before);
+}
+
+/* Retaining a handle preserves its extent. */
+static const types::Value *heap_extent(Frontend *c, const types::Operation *stored)
+{
+    unsigned first = c->fn->block[c->block].first, budget = NESTING_LIMIT;
+    unsigned before = (unsigned)(stored - c->fn->op);
+    const types::Value *value = &stored->args[1];
+    while (budget--) {
+        if (!value->name[0])
+            return value->data.integer ? nullptr : value;
+        int id = abi::ir_value(c->fn, value->name);
+        if (id < 0 || c->fn->def[id].order < 0 || (unsigned)c->fn->def[id].order >= before)
+            return nullptr;
+        before = (unsigned)c->fn->def[id].order;
+        const types::Operation *op = &c->fn->op[before];
+        if (op->kind == types::HEAP_ALLOC || op->kind == types::HEAP_ALLOC_FIELDS)
+            return &op->args[0];
+        /* Allocation results are SSA values. Only slot contents require a same-block search. */
+        if (before < first)
+            return nullptr;
+        if (op->kind == types::CALL && !abi::strcmp(op->name, "__ccx_heap_retain")) {
+            value = &op->args[0];
+            continue;
+        }
+        if (op->kind != types::LOAD && op->kind != types::HEAP_LOAD)
+            return nullptr;
+        stored = heap_slot_store(c, &op->args[0], before);
+        if (!stored)
+            return nullptr;
+        before = (unsigned)(stored - c->fn->op);
+        value = &stored->args[1];
+    }
+    return nullptr;
+}
+
+static void check_heap_bound(Frontend *c, Expr base, const types::Value *index, source::Location loc)
+{
+    if (!local_object(c, base))
+        return;
+    const types::Operation *stored = heap_slot_store(c, &base.value, c->fn->operations);
+    const types::Value *extent = stored ? heap_extent(c, stored) : nullptr;
+    if (extent)
+        check_constant_bound(c, index, extent, "heap subscript is out of bounds", loc);
+}
+
+static Expr heap_element(Frontend *c, Expr base, Expr index, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    types::int64_t literal;
+    unsigned budget = NESTING_LIMIT;
+    if (!base.lvalue)
+        abi::fail(loc, "store a heap return before indexing it", nullptr);
+    if (!integer_type(c, index.type))
+        abi::fail(loc, "heap subscript requires an integer", nullptr);
+    if (!index.lvalue && !unsigned_type(c, index.type) &&
+        coverage_constant(c->fn, &index.value, &literal, &budget) && literal < 0)
+        abi::fail(loc, "negative heap subscript", nullptr);
+    Expr position = rvalue(wide, convert(c, index, wide, loc));
+    check_heap_bound(c, base, &position.value, loc);
+    CType element = c->types[base.type].ref;
+    unsigned local = base.borrow_root ? 0 : local_object(c, base);
+    unsigned handle_load = c->fn->operations;
+    Expr handle = rvalue(wide, load(c, base, loc));
+    Expr arguments[] = {handle, position};
+    Expr address = heap_runtime_call(c, "__ccx_heap_at", pointer(c, scalar(c, C_VOID)), 2,
+                                     arguments, loc);
+    c->fn->op[c->fn->operations - 1].kind = types::HEAP_AT;
+    if (local && base.lvalue == LVALUE &&
+        (kind(c, element) != C_RECORD || complete_record(c, c->records.items[c->types[element].ref]))) {
+        unsigned alignment;
+        (void)layout(c, element, &alignment, loc);
+        if (!c->fn->op[handle_load].volatile_access)
+            c->fn->op[handle_load].kind = types::HEAP_LOAD;
+    }
+    unsigned root = base.borrow_root ? base.borrow_root : local;
+    return (Expr){element, address.value, HEAP_ELEMENT, 0, root, 0};
+}
+
+static void trap_if(Frontend *c, Expr condition, source::Location loc)
+{
+    unsigned trap = c->new_block(loc), valid = c->new_block(loc);
+    c->branch(condition, trap, valid, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(trap);
+    c->cold_trap(loc);
+    c->enter_block(valid);
+}
+
+/* The caller has already established that position is in this view. */
+static Expr view_element(Frontend *c, CType element, types::Value base, types::Value position,
+                         unsigned root, source::Location loc)
+{
+    unsigned alignment, size = layout(c, element, &alignment, loc);
+    Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", scalar(c, C_ULLONG), position, integer(loc, size), loc);
+    return (Expr){element, pointer_add(c, base, bytes.value, loc), HEAP_ELEMENT, 0, root, 0};
+}
+
+static Expr bounded_element(Frontend *c, CType element, types::Value base, types::Value position,
+                            types::Value count, unsigned root, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    Expr in_range = compute(c, types::COMPARE, "lt.u", wide, position, count, loc);
+    trap_if(c, compute(c, types::COMPARE, "eq", scalar(c, C_INT), in_range.value, integer(loc, 0), loc), loc);
+    return view_element(c, element, base, position, root, loc);
+}
+
+static Expr span_element(Frontend *c, Expr view, Expr index, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG), element = c->types[view.type].ref;
+    if (!integer_type(c, index.type))
+        abi::fail(loc, "span subscript requires an integer", nullptr);
+    types::Value position = convert(c, index, wide, loc);
+    const types::Operation *stored = local_store(c, &view.value, span_length_offset(c->target),
+                                                  c->fn->operations);
+    if (stored)
+        check_constant_bound(c, &position, &stored->args[1], "span subscript is out of bounds", loc);
+    types::Value count = load(c, span_field(c, view, 1, loc), loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    return bounded_element(c, element, base, position, count, view.borrow_root, loc);
+}
+
+static Expr span_subrange(Frontend *c, Expr view, Expr start, Expr count, source::Location loc)
+{
+    CType wide = scalar(c, C_ULLONG);
+    unsigned alignment, stride = layout(c, c->types[view.type].ref, &alignment, loc);
+    if (!integer_type(c, start.type) || !integer_type(c, count.type))
+        abi::fail(loc, "span subrange requires integer bounds", nullptr);
+    types::Value offset = convert(c, start, wide, loc);
+    types::Value size = convert(c, count, wide, loc);
+    types::int64_t first_constant = 0, size_constant = 0, length_constant;
+    unsigned budget = NESTING_LIMIT;
+    int first_known = coverage_constant(c->fn, &offset, &first_constant, &budget);
+    budget = NESTING_LIMIT;
+    int size_known = coverage_constant(c->fn, &size, &size_constant, &budget);
+    if ((first_known && first_constant < 0 && !unsigned_type(c, start.type)) ||
+        (size_known && size_constant < 0 && !unsigned_type(c, count.type)))
+        abi::fail(loc, "negative span subrange bound", nullptr);
+    const types::Operation *stored = local_store(c, &view.value, span_length_offset(c->target),
+                                                  c->fn->operations);
+    budget = NESTING_LIMIT;
+    if (stored && coverage_constant(c->fn, &stored->args[1], &length_constant, &budget)) {
+        types::uint64_t first = first_known ? (types::uint64_t)first_constant : 0;
+        types::uint64_t width = size_known ? (types::uint64_t)size_constant : 0;
+        types::uint64_t extent = (types::uint64_t)length_constant;
+        if (first > extent || width > extent - first)
+            abi::fail(loc, "span subrange is out of bounds", nullptr);
+    }
+    types::Value length = load(c, span_field(c, view, 1, loc), loc);
+    trap_if(c, compute(c, types::COMPARE, "lt.u", wide, length, offset, loc), loc);
+    Expr available = compute(c, types::BINARY, "sub.wrap.i64", wide, length, offset, loc);
+    trap_if(c, compute(c, types::COMPARE, "lt.u", wide, available.value, size, loc), loc);
+    types::Value base = load(c, span_field(c, view, 0, loc), loc);
+    Expr result = span_make(c, view.type, base, size, view.borrow_root, loc);
+    unsigned nonempty = c->new_block(loc), done = c->new_block(loc);
+    c->branch(rvalue(wide, size), nonempty, done, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(nonempty);
+    Expr bytes = compute(c, types::BINARY, "mul.wrap.i64", wide, offset, integer(loc, stride), loc);
+    types::Value address = pointer_add(c, base, bytes.value, loc);
+    store(c, span_field(c, result, 0, loc), address, loc);
+    c->jump(done, loc);
+    c->enter_block(done);
+    return result;
+}
+
+static int current_element(Frontend *c, Expr source, Expr index, Expr *element)
+{
+    if (!source.value.name[0] || !index.value.name[0] || index.lvalue)
+        return 0;
+    for (const Foreach *iteration = c->control.iteration; iteration; iteration = iteration->outer) {
+        if (source.type == iteration->source.type && index.type == iteration->index.type &&
+            !abi::strcmp(source.value.name, iteration->source.value.name) &&
+            !abi::strcmp(index.value.name, iteration->index.value.name)) {
+            *element = iteration->element;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static Expr postfix_tail(Frontend *c, Expr base, const char *start)
+{
+    types::Parser *p = c->p;
+    while (is(c, ".") || is(c, "->") || is(c, "(") || is(c, "[") ||
+           is(c, "++") || is(c, "--")) {
+        source::Location loc = p->loc;
+        const char *access = p->token_start;
+        int arrow;
+        char id[types::NAME_SIZE];
+        Member *m;
+        Record *r;
+        if (is(c, "++") || is(c, "--")) {
+            int subtract = p->text[0] == '-';
+            abi::next(p);
+            base = increment(c, base, subtract, 1, loc);
+            continue;
+        }
+        if (is(c, "(")) {
+            base = call_indirect(c, base, loc);
+            continue;
+        }
+        if (abi::take(p, "[")) {
+            protect_borrow(c, base);
+            Expr index = expression(c);
+            unprotect_borrow(c, base);
+            Expr address;
+            abi::expect(p, "]");
+            if (current_element(c, base, index, &base))
+                continue;
+            if (kind(c, base.type) == C_SPAN) {
+                base = span_element(c, base, index, loc);
+            } else if (kind(c, base.type) == C_ARRAY && base.lvalue == HEAP_ELEMENT) {
+                if (!integer_type(c, index.type))
+                    abi::fail(loc, "array subscript requires an integer", nullptr);
+                types::Value position = convert(c, index, scalar(c, C_ULLONG), loc);
+                types::Value count = integer(loc, c->types[base.type].extent);
+                check_constant_bound(c, &position, &count, "array subscript is out of bounds", loc);
+                base = bounded_element(c, array_element(c, base.type), base.value, position, count,
+                                       base.borrow_root, loc);
+            } else if (heap_kind(kind(c, base.type))) {
+                if (kind(c, base.type) == C_WEAK_HEAP)
+                    abi::fail(loc, "weak heap must be promoted before accessing elements", nullptr);
+                base = heap_element(c, base, index, loc);
+            } else {
+                unsigned flags = base.flags & EXPR_THROUGH_POINTER;
+                if (kind(c, base.type) != C_ARRAY)
+                    flags |= EXPR_THROUGH_POINTER;
+                address = pointer_arithmetic(c, base, index, 0, 1, loc);
+                base = (Expr){pointed(c, address.type, loc), address.value, 1, 0, 0, flags};
+            }
+            continue;
+        }
+        arrow = abi::take(p, "->");
+        if (arrow) {
+            base = decay(c, base);
+            CType inner = pointed(c, base.type, loc);
+            base = (Expr){inner, load(c, base, loc), 1, 0, 0, EXPR_THROUGH_POINTER};
+        } else {
+            abi::expect(p, ".");
+            if (base.lvalue == AGGREGATE_TEMPORARY && managed_record(c, base.type))
+                abi::fail(loc, "store the managed return before accessing its fields", nullptr);
+            if (base.lvalue == AGGREGATE_VIEW || base.lvalue == HEAP_VIEW)
+                base = aggregate_temporary(c, base, loc);
+        }
+        if (kind(c, base.type) != C_RECORD || !base.lvalue)
+            abi::fail(loc, "member access requires an addressable structure", nullptr);
+        abi::module_identifier(p, id);
+        r = c->records.items[c->types[base.type].ref];
+        if (!complete_record(c, r))
+            abi::fail(loc, "incomplete structure type", r->name);
+        m = r->find_member(id);
+        if (!m)
+            abi::fail(loc, "unknown structure member", id);
+        if (m->method >= 0) {
+            if (base.lvalue == HEAP_ELEMENT)
+                abi::fail(loc, "method cannot borrow a heap element yet", id);
+            Expr receiver = rvalue(pointer(c, base.type), base.value);
+            if (!is(c, "("))
+                abi::fail(loc, "method must be called", id);
+            if (c->host_c)
+                host_method_call(c, r, (unsigned)m->method, start, access, arrow,
+                                 base.lvalue != LVALUE);
+            base = call_fn(c, (unsigned)m->method, &receiver, loc);
+        } else {
+            base = field_object(c, base, m, loc);
+        }
+    }
+    return base;
+}
+
+static Expr compute(Frontend *c, types::Kind k, const char *name, CType t,
+                    types::Value a, types::Value b, source::Location loc)
+{
+    types::Operation *op = c->append(loc, k);
+    types::Type ir_type = lower_type(c, t, loc), out = k == types::COMPARE ? types::I32 : ir_type;
+    op->type = ir_type;
+    abi::strcpy(op->name, name);
+    op->args[0] = a;
+    op->args[1] = b;
+    return rvalue(k == types::COMPARE ? scalar(c, C_INT) : t, c->result(op, out));
+}
+
+static Expr source_compute(Frontend *c, types::Kind kind, const char *name, CType type,
+                           types::Value a, types::Value b, source::Location loc)
+{
+    Expr result = compute(c, kind, name, type, a, b, loc);
+    c->mark_source(types::SOURCE_EXPLICIT);
+    return result;
+}
+
+/* SUBSCRIPT marks the operation that takes the element index of a[i] as a boundary position. */
+static Expr pointer_arithmetic(Frontend *c, Expr base, Expr offset, int subtract, int subscript,
+                               source::Location loc)
+{
+    CType wide = pointer_integer(c, 0);
+    types::Value address, index;
+    unsigned align, size, operations;
+    base = decay(c, base);
+    offset = decay(c, offset);
+    if (!subtract && integer_type(c, base.type)) {
+        Expr saved = base;
+        base = offset;
+        offset = saved;
+    }
+    if (kind(c, base.type) != C_POINTER || !integer_type(c, offset.type))
+        abi::fail(loc, "pointer arithmetic requires a pointer and an integer", nullptr);
+    size = layout(c, pointed(c, base.type, loc), &align, loc);
+    address = load(c, base, loc);
+    index = convert(c, offset, wide, loc);
+    if (size != 1) {
+        index = compute(c, types::BINARY, "mul.wrap.i64", wide, index, integer(loc, size), loc).value;
+        if (subscript)
+            c->mark_source(types::SOURCE_SUBSCRIPT);
+    }
+    if (subtract)
+        index = compute(c, types::BINARY, "sub.wrap.i64", wide, integer(loc, 0), index, loc).value;
+    operations = c->fn->operations;
+    address = pointer_add(c, address, index, loc);
+    /* A literal zero index adds no operation. */
+    if (subscript && size == 1 && c->fn->operations != operations)
+        c->mark_source(types::SOURCE_SUBSCRIPT);
+    return rvalue(base.type, address);
+}
+
+static void initialize(Frontend *c, Expr dest, int nested, source::Location loc);
+
+static Expr explicit_cast(Frontend *c, CType dest, Expr source, source::Location loc)
+{
+    CKind from, to = kind(c, dest);
+    types::Value v;
+    types::Operation *op;
+    source = decay(c, source);
+    from = kind(c, source.type);
+    if (to == C_VOID) {
+        discard(c, source, loc);
+        return rvalue(dest, integer(loc, 0));
+    }
+    if (from == C_NULLPTR && to == C_BOOL)
+        return expression_flags(rvalue(dest, integer(loc, 0)), EXPR_NOT_INTEGER_CONSTANT);
+    if (from == C_NULLPTR && to == C_POINTER)
+        return rvalue(dest, convert(c, source, dest, loc));
+    if (from == C_POINTER && to == C_POINTER)
+        return rvalue(dest, load(c, source, loc));
+    if (from == C_POINTER && integer_type(c, dest)) {
+        CType wide = pointer_integer(c, 1);
+        v = load(c, source, loc);
+        op = c->append(loc, types::CAST);
+        abi::strcpy(op->name, "ptrtoint");
+        op->type = types::I64;
+        op->args[0] = v;
+        source = rvalue(wide, c->result(op, types::I64));
+    } else if (to == C_POINTER && integer_type(c, source.type)) {
+        if (from == C_BOOL)
+            abi::fail(loc, "cannot cast a boolean value to a pointer", nullptr);
+        v = convert(c, source, pointer_integer(c, 1), loc);
+        op = c->append(loc, types::CAST);
+        abi::strcpy(op->name, "inttoptr");
+        op->type = types::PTR;
+        op->args[0] = v;
+        return rvalue(dest, c->result(op, types::PTR));
+    }
+    if (!integer_type(c, source.type) || !integer_type(c, dest))
+        abi::fail(loc, "unsupported scalar cast", nullptr);
+    return expression_flags(rvalue(dest, convert(c, source, dest, loc)), source.flags & EXPR_NOT_INTEGER_CONSTANT);
+}
+
+static Expr unary_expression(Frontend *c)
+{
+    types::Parser *p = c->p;
+    source::Location loc = p->loc;
+    const char *start = p->token_start;
+    if (abi::take(p, "sizeof"))
+        return size_of(c, loc);
+    if (abi::alignof_keyword(p->text))
+        return alignment_of(c, loc);
+    if (type_parenthesis(c)) {
+        CType t = parenthesized_type(c, loc);
+        if (is(c, "{")) {
+            if (managed_record(c, t))
+                abi::fail(loc, "managed structure initializer requires a named object", nullptr);
+            Expr dest = object(c, t, loc);
+            initialize(c, dest, 0, loc);
+            return postfix_tail(c, dest, start);
+        }
+        Expr operand = unary(c);
+        int effects = coverage_effect(c, operand);
+        if (c->coverage && kind(c, t) == C_VOID && !coverage_truth(c, operand, operand.value))
+            effects = COVERAGE_EFFECT;
+        return coverage_form(explicit_cast(c, t, operand, loc), effects);
+    }
+    if (abi::take(p, "&")) {
+        Expr e = unary(c);
+        if (managed_object(c, e.type) || e.lvalue == HEAP_ELEMENT)
+            abi::fail(loc, "cannot take the address of a managed object or element", nullptr);
+        if (e.lvalue != LVALUE && kind(c, e.type) != C_FUNCTION)
+            abi::fail(loc, "address-of requires an lvalue", nullptr);
+        return rvalue(pointer(c, e.type), e.value);
+    }
+    if (abi::take(p, "*")) {
+        Expr e = decay(c, unary(c));
+        CType t = kind(c, e.type) == C_FUNCTION ? e.type : pointed(c, e.type, loc);
+        return (Expr){t, load(c, e, loc), kind(c, t) != C_FUNCTION, 0, 0, EXPR_THROUGH_POINTER};
+    }
+    if (abi::take(p, "!")) {
+        Expr e = decay(c, unary(c));
+        reject_nullptr_truth(c, e.type, loc);
+        if (heap_kind(kind(c, e.type)))
+            e = rvalue(scalar(c, C_BOOL), heap_condition(c, e, loc));
+        int form = (e.coverage_form & COVERAGE_LOGIC) | coverage_effect(c, e);
+        if (e.coverage_form & COVERAGE_ZERO)
+            form |= COVERAGE_NONZERO;
+        if (e.coverage_form & COVERAGE_NONZERO)
+            form |= COVERAGE_ZERO;
+        e = compute(c, types::COMPARE, "eq", e.type, load(c, e, loc), integer(loc, 0), loc);
+        e.coverage_form = form;
+        c->mark_source(types::SOURCE_UNARY);
+        return e;
+    }
+    if (is(c, "++") || is(c, "--")) {
+        int subtract = p->text[0] == '-';
+        abi::next(p);
+        return increment(c, unary(c), subtract, 0, loc);
+    }
+    if (is(c, "-") || is(c, "+") || is(c, "~")) {
+        char symbol = p->text[0];
+        Expr e;
+        types::Value v;
+        abi::next(p);
+        e = unary(c);
+        if (!integer_type(c, e.type))
+            abi::fail(loc, "unary arithmetic requires an integer", nullptr);
+        int effects = coverage_effect(c, e);
+        v = load(c, e, loc);
+        e.type = promoted(c, e.type, scalar(c, C_INT));
+        if (symbol == '+') {
+            Expr result = expression_flags(rvalue(e.type, v), e.flags & EXPR_NOT_INTEGER_CONSTANT);
+            return coverage_form(result, effects);
+        }
+        if (symbol == '~')
+            e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "xor.i32" : "xor.i64",
+                        e.type, v, integer(loc, -1), loc);
+        else
+            e = compute(c, types::BINARY, lower_type(c, e.type, loc) == types::I32 ? "sub.wrap.i32" : "sub.wrap.i64",
+                        e.type, integer(loc, 0), v, loc);
+        c->mark_source(types::SOURCE_UNARY);
+        return coverage_form(e, effects);
+    }
+    return postfix_tail(c, primary(c), start);
+}
+
+static Expr unary(Frontend *c)
+{
+    Expr e;
+    enter_expression(c);
+    e = unary_expression(c);
+    --c->expression_depth;
+    return e;
+}
+
+static CType promoted(Frontend *c, CType a, CType b)
+{
+    CKind x = kind(c, a), y = kind(c, b);
+    if (x == C_ULLONG || y == C_ULLONG)
+        return scalar(c, C_ULLONG);
+    if (x == C_LLONG || y == C_LLONG)
+        return scalar(c, c->target->long_size != 4 && (x == C_ULONG || y == C_ULONG) ? C_ULLONG : C_LLONG);
+    if (x == C_ULONG || y == C_ULONG)
+        return scalar(c, C_ULONG);
+    if (x == C_LONG || y == C_LONG)
+        return scalar(c, c->target->long_size == 4 && (x == C_UINT || y == C_UINT) ? C_ULONG : C_LONG);
+    return scalar(c, x == C_UINT || y == C_UINT ? C_UINT : C_INT);
+}
+
+static Expr arithmetic(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
+{
+    char oper = *symbol;
+    CType t = promoted(c, left.type, oper == '<' || oper == '>' ? scalar(c, C_INT) : right.type);
+    char opcode[types::NAME_SIZE];
+    types::Value a, b;
+    Expr result;
+    left = decay(c, left);
+    right = decay(c, right);
+    if (*symbol == '-' && kind(c, left.type) == C_POINTER && kind(c, right.type) == C_POINTER) {
+        CType lt = qualification(c, pointed(c, left.type, loc), 0);
+        CType rt = qualification(c, pointed(c, right.type, loc), 0);
+        CType wide = pointer_integer(c, 0);
+        unsigned align, bytes = layout(c, lt, &align, loc);
+        Expr distance;
+        if (lt != rt)
+            abi::fail(loc, "pointer subtraction requires compatible element types", nullptr);
+        a = load(c, left, loc);
+        b = load(c, right, loc);
+        distance = compute(c, types::PTRDIFF, "sub.wrap.i64", wide, a, b, loc);
+        if (bytes != 1)
+            distance = compute(c, types::BINARY, "div.s.i64", wide, distance.value, integer(loc, bytes), loc);
+        if (c->target->format != types::OBJECT_WASM)
+            return distance;
+        return rvalue(size_type(c, 0), convert(c, distance, size_type(c, 0), loc));
+    }
+    if ((*symbol == '+' || *symbol == '-') &&
+        (kind(c, left.type) == C_POINTER || kind(c, right.type) == C_POINTER ||
+         kind(c, left.type) == C_ARRAY || kind(c, right.type) == C_ARRAY))
+        return pointer_arithmetic(c, left, right, *symbol == '-', 0, loc);
+    if (!integer_type(c, left.type) || !integer_type(c, right.type))
+        abi::fail(loc, "arithmetic requires integer operands", symbol);
+    switch (oper) {
+    case '+': abi::strcpy(opcode, "add.wrap."); break;
+    case '-': abi::strcpy(opcode, "sub.wrap."); break;
+    case '*': abi::strcpy(opcode, "mul.wrap."); break;
+    case '/': abi::strcpy(opcode, unsigned_type(c, t) ? "div.u." : "div.s."); break;
+    case '%': abi::strcpy(opcode, unsigned_type(c, t) ? "rem.u." : "rem.s."); break;
+    case '&': abi::strcpy(opcode, "and."); break;
+    case '^': abi::strcpy(opcode, "xor."); break;
+    case '|': abi::strcpy(opcode, "or."); break;
+    case '<': abi::strcpy(opcode, "shl."); break;
+    case '>': abi::strcpy(opcode, unsigned_type(c, t) ? "shr.u." : "shr.s."); break;
+    default: abi::fail(loc, "unsupported arithmetic operator", symbol);
+    }
+    abi::strcat(opcode, abi::ir_type_name(lower_type(c, t, loc)));
+    a = convert(c, left, t, loc);
+    b = convert(c, right, t, loc);
+    result = source_compute(c, types::BINARY, opcode, t, a, b, loc);
+    c->source_at(c->fn->operations - 1)->is_unsigned = unsigned_type(c, t);
+    return result;
+}
+
+static CType comparison_type(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
+{
+    int equality = *symbol == '=' || *symbol == '!';
+    CKind a = kind(c, left.type), b = kind(c, right.type);
+    if (integer_type(c, left.type) && integer_type(c, right.type))
+        return promoted(c, left.type, right.type);
+    if (a == C_POINTER && b == C_POINTER)
+        return common_pointer(c, left.type, right.type, !equality, loc);
+    if (equality && a == C_POINTER && null_constant(c, right))
+        return left.type;
+    if (equality && b == C_POINTER && null_constant(c, left))
+        return right.type;
+    if (equality && null_constant(c, left) && null_constant(c, right))
+        return pointer(c, scalar(c, C_VOID));
+    if (equality && (a == C_POINTER || b == C_POINTER))
+        abi::fail(loc, "incompatible C types", nullptr);
+    abi::fail(loc, "unsupported comparison operand types", symbol);
+}
+
+static Expr comparison(Frontend *c, Expr left, Expr right, const char *symbol, source::Location loc)
+{
+    CType t;
+    types::Value a, b;
+    Expr answer;
+    left = decay(c, left);
+    right = decay(c, right);
+    t = comparison_type(c, left, right, symbol, loc);
+    a = convert(c, left, t, loc);
+    b = convert(c, right, t, loc);
+    if (*symbol == '=' || *symbol == '!')
+        return source_compute(c, types::COMPARE, *symbol == '=' ? "eq" : "ne", t, a, b, loc);
+    if (!abi::strcmp(symbol, ">") || !abi::strcmp(symbol, "<=")) {
+        types::Value saved = a;
+        a = b;
+        b = saved;
+    }
+    answer = source_compute(c, types::COMPARE, kind(c, t) == C_POINTER || unsigned_type(c, t) ? "lt.u" : "lt.s",
+                     t, a, b, loc);
+    if (symbol[1] == '=')
+        answer = compute(c, types::COMPARE, "eq", answer.type, answer.value, integer(loc, 0), loc);
+    return answer;
+}
+
+static Expr merge(Frontend *c, unsigned id, CType type, source::Location loc)
+{
+    char value[types::NAME_SIZE];
+    types::Block *block = &c->fn->block[id];
+    block->argc = 1;
+    int aggregate = kind(c, type) == C_RECORD;
+    block->param_base = define_numbered_value(c->fn, loc, value, aggregate ? types::PTR : lower_type(c, type, loc),
+                                             (int)id, -1);
+    c->enter_block(id);
+    return (Expr){type, named_value(loc, value), aggregate ? AGGREGATE_VIEW : 0, 0, 0, 0};
+}
+
+static void jump_value(Frontend *c, unsigned id, types::Value v, source::Location loc)
+{
+    types::Operation *op = c->jump(id, loc);
+    abi::ir_resize_edge(&c->fn->operand_pool, &op->payload.edges[0], 1);
+    op->payload.edges[0].args[0] = v;
+}
+
+static Expr binary_expr(Frontend *c, int minimum);
+
+/* A right operand of a tighter-binding operator nests one level deeper. */
+static Expr binary_operand(Frontend *c, int minimum)
+{
+    Expr e;
+    enter_expression(c);
+    e = binary_expr(c, minimum);
+    --c->expression_depth;
+    return e;
+}
+
+static Expr binary_expr(Frontend *c, int minimum)
+{
+    types::Parser *p = c->p;
+    source::Location left_start = p->loc;
+    Expr left = unary(c);
+    int power;
+    while ((power = precedence(p->text)) >= minimum) {
+        source::Location loc = p->loc;
+        char symbol[types::NAME_SIZE];
+        Expr right;
+        abi::strcpy(symbol, p->text);
+        source::Location left_end = p->previous_end;
+        abi::next(p);
+        source::Location right_start = p->loc;
+        if (power <= PREC_LOGICAL_AND) {
+            unsigned eval = c->new_block(loc), shortcut = c->new_block(loc), join = c->new_block(loc);
+            int disjunction = *symbol == '|';
+            int left_truth = c->coverage ? coverage_truth(c, left, left.value) : COVERAGE_DYNAMIC;
+            int short_truth = disjunction ? COVERAGE_NONZERO : COVERAGE_ZERO;
+            int effects = coverage_effect(c, left);
+            c->branch(left, disjunction ? shortcut : eval, disjunction ? eval : shortcut, loc,
+                      types::SOURCE_LOGICAL, left_start, left_end);
+            unsigned left_branch = c->fn->operations - 1;
+            c->source_at(left_branch)->target = shortcut + 1;
+            c->enter_block(shortcut);
+            jump_value(c, join, integer(loc, disjunction), loc);
+            /* The value of && or || is the parameter of the join block that this jump targets. */
+            c->mark_source(types::SOURCE_LOGICAL);
+            c->enter_block(eval);
+            right = decay(c, binary_operand(c, power + 1));
+            reject_nullptr_truth(c, right.type, right_start);
+            if (heap_kind(kind(c, right.type))) {
+                CType boolean = scalar(c, C_BOOL);
+                right = rvalue(boolean, convert(c, right, boolean, loc));
+            }
+            types::Value right_value = load(c, right, loc);
+            c->coverage_condition(right, right_value, right_start, p->previous_end);
+            int truth = left_truth == short_truth ? left_truth : COVERAGE_DYNAMIC;
+            if (left_truth != short_truth) {
+                effects |= coverage_effect(c, right);
+                if (left_truth && c->coverage)
+                    truth = coverage_truth(c, right, right_value);
+            }
+            right = compute(c, types::COMPARE, "ne", right.type, right_value, integer(loc, 0), loc);
+            jump_value(c, join, right.value, loc);
+            unsigned right_jump = c->fn->operations - 1;
+            c->mark_source(types::SOURCE_LOGICAL_RIGHT);
+            c->source_at(right_jump)->target = shortcut + 1;
+            c->source_at(right_jump)->condition = left_branch + 1;
+            c->source_at(left_branch)->condition = right_jump + 1;
+            left = merge(c, join, scalar(c, C_INT), loc);
+            left.coverage_form = COVERAGE_LOGIC | truth | effects;
+        } else {
+            protect_borrow(c, left);
+            right = binary_operand(c, power + 1);
+            unprotect_borrow(c, left);
+            int effects = coverage_effect(c, left) | coverage_effect(c, right);
+            left = power == PREC_EQUALITY || power == PREC_RELATIONAL
+                 ? comparison(c, left, right, symbol, loc) : arithmetic(c, left, right, symbol, loc);
+            left.coverage_form = effects;
+        }
+    }
+    return left;
+}
+
+static CType conditional_type(Frontend *c, Expr yes, Expr no, source::Location loc)
+{
+    CKind a = kind(c, yes.type), b = kind(c, no.type);
+    if (managed_object(c, yes.type) || managed_object(c, no.type))
+        abi::fail(loc, "conditional cannot select a managed object", nullptr);
+    if (integer_type(c, yes.type) && integer_type(c, no.type))
+        return promoted(c, yes.type, no.type);
+    if (a == C_VOID && b == C_VOID)
+        return scalar(c, C_VOID);
+    if (a == C_NULLPTR)
+        reject_nullptr_result(c, no.type, loc);
+    if (a == C_RECORD && qualification(c, yes.type, 0) == qualification(c, no.type, 0))
+        return qualification(c, yes.type, 0);
+    if (a == C_POINTER && b == C_POINTER)
+        return common_pointer(c, yes.type, no.type, 0, loc);
+    if (a == C_POINTER && null_constant(c, no))
+        return qualification(c, yes.type, 0);
+    if (b == C_POINTER && null_constant(c, yes))
+        return qualification(c, no.type, 0);
+    abi::fail(loc, "unsupported conditional operands", nullptr);
+}
+
+static void conditional_result(Frontend *c, Expr value, CType type, unsigned join, source::Location loc)
+{
+    if (kind(c, type) == C_VOID)
+        c->jump(join, loc);
+    else
+        jump_value(c, join, call_argument(c, value, type, loc), loc);
+}
+
+static Expr conditional(Frontend *c)
+{
+    source::Location condition_start = c->p->loc;
+    Expr test = binary_expr(c, 1);
+    source::Location loc = c->p->loc, condition_end = c->p->previous_end;
+    if (abi::take(c->p, "?")) {
+        unsigned yes = c->new_block(loc), no = c->new_block(loc), join;
+        int convert_yes = -1;
+        int known = c->coverage ? coverage_truth(c, test, test.value) : COVERAGE_DYNAMIC;
+        Expr first, second;
+        CType t;
+        c->branch(test, yes, no, loc, types::SOURCE_CONDITIONAL, condition_start, condition_end);
+        c->enter_block(yes);
+        first = decay(c, expression(c));
+        abi::expect(c->p, ":");
+        if (c->block >= 0) {
+            convert_yes = (int)c->new_block(loc);
+            c->jump((unsigned)convert_yes, loc);
+        }
+        c->enter_block(no);
+        enter_expression(c);
+        second = decay(c, conditional(c));
+        --c->expression_depth;
+        t = conditional_type(c, first, second, loc);
+        if (c->block < 0 && convert_yes < 0)
+            return rvalue(t, integer(loc, 0));
+        join = c->new_block(loc);
+        if (c->block >= 0)
+            conditional_result(c, second, t, join, loc);
+        if (convert_yes >= 0) {
+            c->enter_block((unsigned)convert_yes);
+            conditional_result(c, first, t, join, loc);
+        }
+        if (kind(c, t) != C_VOID) {
+            Expr result = merge(c, join, t, loc);
+            result.coverage_form = coverage_effect(c, test);
+            if (known && (integer_type(c, t) || kind(c, t) == C_POINTER)) {
+                Expr arm = known == COVERAGE_NONZERO ? first : second;
+                result.coverage_form |= coverage_truth(c, arm, arm.value) | coverage_effect(c, arm);
+            } else {
+                result.coverage_form |= coverage_effect(c, first) | coverage_effect(c, second);
+            }
+            return result;
+        }
+        c->enter_block(join);
+        return rvalue(t, integer(loc, 0));
+    }
+    return test;
+}
+
+static void copy_bytes(Frontend *c, Expr dest, Expr source, unsigned size, source::Location loc)
+{
+    CType byte = scalar(c, C_UCHAR), wide = pointer_integer(c, 1);
+    unsigned loop = c->new_block(loc), step = c->new_block(loc), end = c->new_block(loc);
+    Expr offset, next_offset, test, from, to;
+    jump_value(c, loop, integer(loc, 0), loc);
+    offset = merge(c, loop, wide, loc);
+    from = (Expr){qualification(c, byte, volatile_object(c, source.type) ? QUAL_VOLATILE : 0),
+                  pointer_add(c, source.value, offset.value, loc), LVALUE, 0, 0, 0};
+    to = (Expr){qualification(c, byte, volatile_object(c, dest.type) ? QUAL_VOLATILE : 0),
+                pointer_add(c, dest.value, offset.value, loc), LVALUE, 0, 0, 0};
+    store(c, to, load(c, from, loc), loc);
+    next_offset = compute(c, types::BINARY, "add.wrap.i64", wide, offset.value, integer(loc, 1), loc);
+    test = compute(c, types::COMPARE, "eq", wide, next_offset.value, integer(loc, size), loc);
+    c->branch(test, end, step, loc, 0, (source::Location){0}, (source::Location){0});
+    c->enter_block(step);
+    jump_value(c, loop, next_offset.value, loc);
+    c->enter_block(end);
+}
+
+static void receive_record(Frontend *c, Expr dest, Expr source, source::Location loc)
+{
+    unsigned alignment;
+    if (source.lvalue != AGGREGATE_TEMPORARY ||
+        qualification(c, source.type, 0) != qualification(c, dest.type, 0))
+        abi::fail(loc, "managed structure requires a matching owning return value", nullptr);
+    copy_bytes(c, dest, source, layout(c, dest.type, &alignment, loc), loc);
+}
+
+static types::Value managed_record_return(Frontend *c, Expr source, CType type, source::Location loc)
+{
+    unsigned alignment;
+    if (qualification(c, source.type, 0) != type ||
+        (source.lvalue != LVALUE && source.lvalue != AGGREGATE_TEMPORARY))
+        abi::fail(loc, "managed return requires a local object or owning return value", nullptr);
+    if (source.lvalue == AGGREGATE_TEMPORARY)
+        return source.value;
+    check_heap_borrow(c, source, loc);
+    Expr result = object(c, type, loc);
+    copy_bytes(c, result, source, layout(c, type, &alignment, loc), loc);
+    managed_fields(c, source, 0, loc);
+    return result.value;
+}
+
+static void copy_object(Frontend *c, Expr dest, Expr source, source::Location loc)
+{
+    CKind k = kind(c, dest.type);
+    if (managed_record(c, dest.type))
+        abi::fail(loc, "managed structure cannot be copied", nullptr);
+    if (k == C_RECORD || k == C_ARRAY) {
+        unsigned i, alignment, size;
+        if (qualification(c, dest.type, 0) != qualification(c, source.type, 0) || !source.lvalue)
+            abi::fail(loc, "aggregate copy requires a compatible object", nullptr);
+        size = layout(c, dest.type, &alignment, loc);
+        if (size >= 64 || (k == C_RECORD && c->records.items[c->types[dest.type].ref]->is_union)) {
+            copy_bytes(c, dest, source, size, loc);
+            return;
+        }
+        /* Each element address appends IR. Compute the destination first so the output
+           does not depend on the order in which the host compiler evaluates arguments. */
+        if (k == C_ARRAY) {
+            for (i = 0; i < c->types[dest.type].extent; ++i) {
+                Expr to = array_object(c, dest, i, loc);
+                Expr from = array_object(c, source, i, loc);
+                copy_object(c, to, from, loc);
+            }
+        } else {
+            Record *r = c->records.items[c->types[dest.type].ref];
+            for (i = 0; i < r->count; ++i) {
+                Member *m = &r->members[i];
+                if (m->method < 0) {
+                    Expr to = field_object(c, dest, m, loc);
+                    Expr from = field_object(c, source, m, loc);
+                    copy_object(c, to, from, loc);
+                }
+            }
+        }
+    } else {
+        types::Value v = convert(c, source, dest.type, loc);
+        store(c, dest, v, loc);
+    }
+}
+
+static void discard(Frontend *c, Expr value, source::Location loc)
+{
+    if (heap_kind(kind(c, value.type)) || managed_record(c, value.type))
+        abi::fail(loc, "managed owner cannot be discarded", nullptr);
+    CKind k = kind(c, value.type);
+    if (value.lvalue != LVALUE || k == C_ARRAY || !volatile_object(c, value.type))
+        return;
+    if (k == C_RECORD) {
+        Expr temp = object(c, qualification(c, value.type, 0), loc);
+        copy_object(c, temp, value, loc);
+    } else {
+        load(c, value, loc);
+    }
+}
+
+static int modifiable(Frontend *c, CType type)
+{
+    const CTypeInfo info = c->types[type];
+    unsigned i;
+    if (info.qualified & QUAL_CONST)
+        return 0;
+    if (info.kind == C_ARRAY)
+        return modifiable(c, info.ref);
+    if (info.kind == C_RECORD) {
+        const Record *r = c->records.items[info.ref];
+        if (!r->complete)
+            return 0;
+        for (i = 0; i < r->count; ++i) {
+            const Member *m = &r->members[i];
+            if (m->method < 0 && !modifiable(c, m->type))
+                return 0;
+        }
+    }
+    return info.kind != C_VOID;
+}
+
+static Expr assignment_expression(Frontend *c)
+{
+    Expr lhs = conditional(c), rhs;
+    source::Location loc = c->p->loc;
+    const char *token = c->p->text;
+    types::size_t length = abi::strlen(token);
+    char symbol[3] = {0};
+    types::Value v;
+    if (!abi::take(c->p, "=")) {
+        if (length < 2 || length > 3 || token[length - 1] != '=')
+            return lhs;
+        abi::memcpy(symbol, token, length - 1);
+        if (!precedence(symbol) || !abi::strcmp(symbol, "<") || !abi::strcmp(symbol, ">"))
+            return lhs;
+        abi::next(c->p);
+    }
+    if ((lhs.lvalue != LVALUE && lhs.lvalue != HEAP_ELEMENT) ||
+        kind(c, lhs.type) == C_ARRAY || !modifiable(c, lhs.type))
+        abi::fail(loc, "assignment requires a modifiable lvalue", nullptr);
+    protect_borrow(c, lhs);
+    rhs = assignment(c);
+    unprotect_borrow(c, lhs);
+    if (kind(c, lhs.type) == C_SPAN)
+        abi::fail(loc, "span binding cannot be reassigned", nullptr);
+    if (managed_object(c, lhs.type))
+        abi::fail(loc, "managed assignment must be a standalone statement", nullptr);
+    if (symbol[0])
+        rhs = arithmetic(c, lhs, rhs, symbol, loc);
+    if (kind(c, lhs.type) == C_RECORD) {
+        copy_object(c, lhs, rhs, loc);
+        int view = lhs.lvalue == HEAP_ELEMENT ? HEAP_VIEW : AGGREGATE_VIEW;
+        return (Expr){lhs.type, lhs.value, view, 0, 0, 0};
+    }
+    v = convert(c, rhs, lhs.type, loc);
+    store(c, lhs, v, loc);
+    c->mark_source(types::SOURCE_ASSIGNMENT);
+    Expr result = expression_flags(rvalue(lhs.type, v), EXPR_NOT_INTEGER_CONSTANT);
+    return coverage_form(result, COVERAGE_EFFECT);
+}
+
+/* Each assignment expression, including every argument and subexpression, is one level. */
+static Expr assignment(Frontend *c)
+{
+    Expr e;
+    enter_expression(c);
+    e = assignment_expression(c);
+    --c->expression_depth;
+    return e;
+}
+
+static Expr expression(Frontend *c)
+{
+    Expr e = assignment(c);
+    if (is(c, ",")) {
+        int effects = 0;
+        source::Location last = c->p->loc;
+        do {
+            if (c->coverage && !coverage_truth(c, e, e.value))
+                effects = COVERAGE_EFFECT;
+            source::Location loc = c->p->loc;
+            abi::next(c->p);
+            discard(c, e, loc);
+            last = c->p->loc;
+            e = assignment(c);
+        } while (is(c, ","));
+        reject_nullptr_result(c, e.type, last);
+        if (managed_kind(kind(c, e.type)))
+            abi::fail(c->p->loc, "managed object cannot be used in a comma expression", nullptr);
+        e = decay(c, e);
+        int flags = (e.coverage_form & ~COVERAGE_LOGIC) | effects | coverage_effect(c, e);
+        if (e.lvalue && kind(c, e.type) == C_RECORD) {
+            if (e.lvalue == HEAP_ELEMENT)
+                e.lvalue = HEAP_VIEW;
+            else if (e.lvalue != AGGREGATE_TEMPORARY && e.lvalue != HEAP_VIEW)
+                e.lvalue = AGGREGATE_VIEW;
+        } else if (e.lvalue)
+            e = rvalue(qualification(c, e.type, 0), load(c, e, c->p->loc));
+        e.flags |= EXPR_NOT_INTEGER_CONSTANT;
+        e.coverage_form = flags;
+    }
+    return e;
+}

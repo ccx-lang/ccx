@@ -1,0 +1,1053 @@
+module ccx.c;
+
+static types::uint64_t hash_byte(types::uint64_t hash, unsigned byte)
+{
+    return (hash ^ byte) * 1099511628211UL;
+}
+
+static types::uint64_t hash_size(types::uint64_t hash, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < 4; ++i)
+        hash = hash_byte(hash, (n >> (8 * i)) & 255);
+    return hash;
+}
+
+static types::uint64_t hash_string(types::uint64_t hash, const char *text)
+{
+    while (*text)
+        hash = hash_byte(hash, (unsigned char)*text++);
+    return hash_byte(hash, 0);
+}
+
+static types::uint64_t hash_record(Frontend *c, types::uint64_t hash, const Record *r);
+
+static types::uint64_t hash_type(Frontend *c, types::uint64_t hash, CType type)
+{
+    CTypeInfo t = c->types[type];
+    hash = hash_byte(hash, (unsigned)t.kind);
+    hash = hash_byte(hash, (unsigned)t.qualified);
+    if (t.kind == C_POINTER || managed_kind(t.kind))
+        return hash_type(c, hash, t.ref);
+    if (t.kind == C_ARRAY)
+        return hash_type(c, hash_size(hash, t.extent), array_element(c, type));
+    if (t.kind == C_FUNCTION) {
+        const Prototype *sig = &c->function_types[t.ref];
+        unsigned i;
+        hash = hash_type(c, hash, sig->result);
+        hash = hash_byte(hash, sig->argc);
+        for (i = 0; i < sig->argc; ++i)
+            hash = hash_type(c, hash, sig->args[i]);
+    }
+    if (t.kind == C_RECORD) {
+        const Record *r = c->records.items[t.ref];
+        if (r->is_union)
+            hash = hash_byte(hash, 'u');
+        return r->name[0] ? hash_string(hash, r->name) : hash_record(c, hash, r);
+    }
+    return hash;
+}
+
+static types::uint64_t hash_record(Frontend *c, types::uint64_t hash, const Record *r)
+{
+    unsigned i;
+    hash = hash_string(hash, r->name);
+    hash = hash_size(hash, r->size);
+    hash = hash_size(hash, r->alignment);
+    for (i = 0; i < r->count; ++i) {
+        const Member *m = &r->members[i];
+        if (m->method >= 0)
+            continue;
+        hash = hash_string(hash, m->name);
+        hash = hash_size(hash, m->offset);
+        hash = hash_type(c, hash, m->type);
+        if (kind(c, m->type) == C_RECORD && c->records.items[c->types[m->type].ref]->name[0])
+            hash = hash_record(c, hash, c->records.items[c->types[m->type].ref]);
+    }
+    return hash_byte(hash, 0);
+}
+
+static types::uint64_t hash_prototype(Frontend *c, types::uint64_t hash, const Prototype *decl)
+{
+    unsigned a;
+    hash = hash_type(c, hash, decl->result);
+    if (managed_record(c, decl->result)) {
+        const Record *r = c->records.items[c->types[decl->result].ref];
+        if (r->name[0])
+            hash = hash_record(c, hash, r);
+    }
+    hash = hash_byte(hash, decl->argc);
+    for (a = 0; a < decl->argc; ++a) {
+        hash = hash_type(c, hash, decl->args[a]);
+        CType type = decl->args[a];
+        if (kind(c, type) == C_SPAN)
+            type = c->types[type].ref;
+        if (kind(c, type) == C_RECORD) {
+            const Record *r = c->records.items[c->types[type].ref];
+            if (r->name[0])
+                hash = hash_record(c, hash, r);
+        }
+    }
+    return (hash & (types::uint64_t)9223372036854775807L) | 1;
+}
+
+static void function_shapes(Frontend *c)
+{
+    types::uint64_t basis = 14695981039346656037UL;
+    unsigned i, j;
+    if (c->module->layout & types::LAYOUT_POINTER32)
+        basis = hash_size(basis, c->module->layout);
+    for (i = 0; i < c->module->count; ++i)
+        c->module->functions[i]->abi_shape = hash_prototype(c, basis, &c->functions[i].prototype);
+    for (i = 0; i < c->records.count; ++i) {
+        const Record *r = c->records.items[i];
+        types::uint64_t layout_hash = hash_record(c, basis, r);
+        for (j = 0; j < r->count; ++j) {
+            int id = r->members[j].method;
+            if (id >= 0)
+                c->module->functions[id]->abi_shape =
+                    hash_prototype(c, layout_hash, &c->functions[id].prototype);
+        }
+    }
+}
+
+typedef struct InterfaceDigest {
+    Frontend *frontend;
+    const types::SourceModule *unit;
+    types::Digest digest;
+    unsigned records[C_RECORDS], enums[C_ENUMS];
+    unsigned record_count, enum_count, owned_records, owned_enums;
+} InterfaceDigest;
+
+impl InterfaceDigest {
+    void number(types::uint64_t n)
+    {
+        unsigned char bytes[8];
+        abi::put_le(bytes, n, sizeof bytes);
+        abi::digest_update(&self->digest, bytes, sizeof bytes);
+    }
+
+    void name(const char *name)
+    {
+        abi::digest_update(&self->digest, name, abi::strlen(name) + 1);
+    }
+
+    void prototype(const Prototype *prototype)
+    {
+        unsigned i;
+        self->type(prototype->result);
+        self->number(prototype->argc);
+        for (i = 0; i < prototype->argc; ++i)
+            self->type(prototype->args[i]);
+    }
+
+    void function(unsigned id)
+    {
+        Frontend *c = self->frontend;
+        const types::Function *function = c->module->functions[id];
+        self->name(function->name);
+        self->number(function->no_return);
+        self->prototype(&c->functions[id].prototype);
+    }
+
+    void record(unsigned id)
+    {
+        Frontend *c = self->frontend;
+        Record *record = c->records.items[id];
+        unsigned i;
+        if (self->records[id]) {
+            self->number(self->records[id]);
+            return;
+        }
+        self->records[id] = ++self->record_count;
+        if (record->owner == self->unit)
+            record->interface_id = ++self->owned_records;
+        self->number(0);
+        self->name(record->owner ? record->owner->name : "");
+        self->name(record->name);
+        self->number(record->is_union);
+        self->number(record->public_layout);
+        if (!record->public_layout)
+            return;
+        self->number(record->size);
+        self->number(record->alignment);
+        self->number(record->count);
+        for (i = 0; i < record->count; ++i) {
+            const Member *field = &record->members[i];
+            self->name(field->name);
+            self->number(field->method >= 0);
+            if (field->method >= 0) {
+                self->function((unsigned)field->method);
+            } else {
+                self->number(field->offset);
+                self->type(field->type);
+            }
+        }
+    }
+
+    void enumeration(unsigned id)
+    {
+        if (self->enums[id]) {
+            self->number(self->enums[id]);
+            return;
+        }
+        self->enums[id] = ++self->enum_count;
+        if (self->frontend->enums[id].owner == self->unit)
+            self->frontend->enums[id].interface_id = ++self->owned_enums;
+        self->number(0);
+        self->name(self->frontend->enums[id].name);
+    }
+
+    void type(CType type)
+    {
+        Frontend *c = self->frontend;
+        CTypeInfo info = c->types[type];
+        self->number(info.kind);
+        self->number(info.qualified);
+        if (info.kind == C_POINTER || managed_kind(info.kind)) {
+            self->type(info.ref);
+        } else if (info.kind == C_ARRAY) {
+            self->number(info.extent);
+            self->type(info.ref);
+        } else if (info.kind == C_FUNCTION) {
+            self->prototype(&c->function_types[info.ref]);
+        } else if (info.kind == C_RECORD) {
+            self->record(info.ref);
+        } else if (info.kind == C_ENUM) {
+            self->enumeration(info.ref);
+        }
+    }
+
+    void global(unsigned id)
+    {
+        const types::Global *global = &self->frontend->module->globals[id];
+        self->name(global->name);
+        self->number(global->size);
+        self->number(global->alignment);
+        self->type(self->frontend->global_types[id]);
+    }
+}
+
+static void module_interface(Frontend *c, types::SourceModule *unit)
+{
+    InterfaceDigest interface = {0};
+    unsigned i;
+    interface.frontend = c;
+    interface.unit = unit;
+    abi::digest_init(&interface.digest);
+    for (i = 0; i < c->records.count; ++i)
+        if (c->records.items[i]->owner == unit && c->records.items[i]->exported) {
+            interface.number(1);
+            interface.record(i);
+        }
+    for (i = 0; i < c->enum_count; ++i)
+        if (c->enums[i].exporter == unit) {
+            interface.number(2);
+            interface.enumeration(i);
+        }
+    for (i = 0; i < c->export_count; ++i)
+        if (c->exports[i].module == unit) {
+            const Local *local = &c->exports[i].name;
+            interface.number(local->alias ? 3 : 4);
+            interface.name(local->name);
+            interface.type(local->object.type);
+            if (!local->alias)
+                interface.number((types::uint64_t)local->object.value.data.integer);
+        }
+    for (i = 0; i < c->module->count; ++i)
+        if (c->functions[i].exporter == unit) {
+            interface.number(5);
+            interface.function(i);
+        }
+    for (i = 0; i < c->module->global_count; ++i)
+        if (c->global_exports[i] == unit) {
+            interface.number(6);
+            interface.global(i);
+        }
+    for (i = 0; i < c->foreign_count; ++i)
+        if (c->foreign[i].module == unit && c->foreign[i].exported) {
+            const char *name = c->foreign[i].name;
+            int function = find_function(c, name);
+            interface.number(function >= 0 ? 7 : 8);
+            if (function >= 0)
+                interface.function((unsigned)function);
+            else
+                interface.global((unsigned)find_global(c, name));
+        }
+    abi::digest_finish(&interface.digest, unit->interface_digest);
+}
+
+enum {
+    SNAPSHOT_RECORD = 1, SNAPSHOT_ENUM, SNAPSHOT_TYPEDEF, SNAPSHOT_CONSTANT,
+    SNAPSHOT_FUNCTION, SNAPSHOT_GLOBAL, SNAPSHOT_FOREIGN_FUNCTION, SNAPSHOT_FOREIGN_GLOBAL
+};
+
+enum { SNAPSHOT_DEFINITION = 1, SNAPSHOT_RETURN = 2, SNAPSHOT_NORETURN = 4, SNAPSHOT_INTERNAL = 8 };
+enum { SNAPSHOT_VISIBLE = 1, SNAPSHOT_EXPLICIT_NORETURN = 2, SNAPSHOT_C_BINDING = 4 };
+enum { SNAPSHOT_NEW_TYPE, SNAPSHOT_IMPORTED_TYPE, SNAPSHOT_TYPE_REF };
+
+typedef struct InterfaceWriter {
+    Frontend *frontend;
+    unsigned char *data;
+    types::size_t size, capacity;
+    unsigned records[C_RECORDS], enums[C_ENUMS], record_count, enum_count;
+} InterfaceWriter;
+
+impl InterfaceWriter {
+    unsigned char *space(types::size_t count)
+    {
+        types::size_t offset = self->size;
+        self->size += count;
+        if (self->size > self->capacity) {
+            self->capacity = 2 * self->size;
+            self->data = abi::host_resize(self->data, self->capacity);
+        }
+        return self->data + offset;
+    }
+
+    void number(types::uint64_t value)
+    {
+        abi::put_le(self->space(8), value, 8);
+    }
+
+    void name(const char *value)
+    {
+        types::size_t length = abi::strlen(value) + 1;
+        abi::memcpy(self->space(length), value, length);
+    }
+
+    void prototype(const Prototype *prototype)
+    {
+        unsigned i;
+        self->type(prototype->result);
+        self->number(prototype->argc);
+        for (i = 0; i < prototype->argc; ++i)
+            self->type(prototype->args[i]);
+    }
+
+    void function(unsigned id)
+    {
+        Frontend *c = self->frontend;
+        const types::Function *f = c->module->functions[id];
+        int defined = c->owners->functions[id] == c->unit_index;
+        int returns = 0;
+        unsigned i;
+        if (defined)
+            for (i = 0; i < f->operations; ++i)
+                returns |= f->op[i].kind == types::RET;
+        self->name(f->name);
+        self->number((defined ? SNAPSHOT_DEFINITION : 0) | (returns ? SNAPSHOT_RETURN : 0) |
+                                (f->no_return ? SNAPSHOT_NORETURN : 0) | (f->internal ? SNAPSHOT_INTERNAL : 0));
+        self->prototype(&c->functions[id].prototype);
+    }
+
+    void record(unsigned id)
+    {
+        Frontend *c = self->frontend;
+        const Record *record = c->records.items[id];
+        unsigned i;
+        if (record->owner != c->unit) {
+            self->number(SNAPSHOT_IMPORTED_TYPE);
+            self->name(record->owner->name);
+            self->number(record->interface_id);
+            return;
+        }
+        if (self->records[id]) {
+            self->number(SNAPSHOT_TYPE_REF);
+            self->number(self->records[id]);
+            return;
+        }
+        self->records[id] = ++self->record_count;
+        self->number(SNAPSHOT_NEW_TYPE);
+        self->name(record->name);
+        self->number(record->interface_id);
+        self->number(record->complete | (record->is_union << 1) |
+                                (record->exported << 2) | (record->public_layout << 3));
+        self->number(record->size);
+        self->number(record->alignment);
+        self->number(record->count);
+        for (i = 0; i < record->count; ++i) {
+            const Member *member = &record->members[i];
+            self->name(member->name);
+            self->number(member->method >= 0);
+            if (member->method >= 0) {
+                self->function((unsigned)member->method);
+            } else {
+                self->type(member->type);
+                self->number(member->offset);
+            }
+        }
+    }
+
+    void enumeration(unsigned id)
+    {
+        Frontend *c = self->frontend;
+        if (c->enums[id].owner != c->unit) {
+            self->number(SNAPSHOT_IMPORTED_TYPE);
+            self->name(c->enums[id].owner->name);
+            self->number(c->enums[id].interface_id);
+            return;
+        }
+        if (self->enums[id]) {
+            self->number(SNAPSHOT_TYPE_REF);
+            self->number(self->enums[id]);
+            return;
+        }
+        self->enums[id] = ++self->enum_count;
+        self->number(SNAPSHOT_NEW_TYPE);
+        self->name(c->enums[id].name);
+        self->number(c->enums[id].interface_id);
+        self->number(c->enums[id].exporter != nullptr);
+    }
+
+    void type(CType type)
+    {
+        Frontend *c = self->frontend;
+        const CTypeInfo *info = &c->types[type];
+        self->number(info->kind);
+        self->number(info->qualified);
+        if (info->kind == C_POINTER || managed_kind(info->kind)) {
+            self->type(info->ref);
+        } else if (info->kind == C_ARRAY) {
+            self->number(info->extent);
+            self->type(info->ref);
+        } else if (info->kind == C_FUNCTION) {
+            self->prototype(&c->function_types[info->ref]);
+        } else if (info->kind == C_RECORD) {
+            self->record(info->ref);
+        } else if (info->kind == C_ENUM) {
+            self->enumeration(info->ref);
+        }
+    }
+
+    void global(unsigned id)
+    {
+        Frontend *c = self->frontend;
+        const types::Global *g = &c->module->globals[id];
+        self->name(g->name);
+        self->number(c->owners->globals[id] == c->unit_index);
+        self->number(g->size);
+        self->number(g->alignment);
+        self->number(g->storage == types::RODATA);
+        self->type(c->global_types[id]);
+    }
+}
+
+static int imports_module(const types::SourceModule *unit, const types::SourceModule *dependency)
+{
+    unsigned i;
+    for (i = 0; i < unit->import_count; ++i)
+        if (unit->imports[i].module == dependency)
+            return 1;
+    return 0;
+}
+
+static void digest_inline_image(types::SourceModule *unit)
+{
+    if (unit->inline_size) {
+        types::Digest digest;
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, unit->inline_data, unit->inline_size);
+        abi::digest_finish(&digest, unit->inline_digest);
+        if (unit->inline_origin_size) {
+            abi::digest_init(&digest);
+            abi::digest_update(&digest, unit->path, abi::strlen(unit->path) + 1);
+            abi::digest_update(&digest, unit->inline_origin_data, unit->inline_origin_size);
+            abi::digest_finish(&digest, unit->inline_origin_digest);
+        }
+    }
+}
+
+static void snapshot_inline_exports(Frontend *c, types::SourceModule *unit, unsigned first)
+{
+    types::uint16_t *ids = nullptr;
+    unsigned count = 0;
+    for (unsigned i = 0; i < c->module->count; ++i)
+        if (c->functions[i].exporter == unit && c->owners->functions[i] == c->unit_index) {
+            if (!ids)
+                ids = abi::host_resize(nullptr, c->module->count * sizeof *ids);
+            ids[count++] = (types::uint16_t)i;
+        }
+    if (count) {
+        abi::inline_export_image(c->module, c->target, unit, ids, count, first);
+        digest_inline_image(unit);
+        abi::host_resize(ids, 0);
+    }
+}
+
+static void snapshot_interface(Frontend *c, types::SourceModule *unit, int mapped)
+{
+    InterfaceWriter writer = {0};
+    unsigned i, guards = 0;
+    writer.frontend = c;
+    if (mapped)
+        writer.number(unit->inline_size);
+    types::size_t guard_offset = writer.size;
+    writer.number(0);
+    /* Check the shared C linkage state visible at the start of analysis. */
+    for (i = 0; i < c->foreign_count; ++i) {
+        const ForeignName *binding = &c->foreign[i];
+        int id;
+        if (binding->module != unit && (!binding->exported || !imports_module(unit, binding->module)))
+            continue;
+        id = find_function(c, binding->name);
+        if (id >= 0) {
+            writer.name(binding->name);
+            writer.number(c->functions[id].previous_no_return);
+            ++guards;
+        }
+    }
+    abi::put_le(writer.data + guard_offset, guards, 8);
+    for (i = 0; i < c->records.count; ++i)
+        if (c->records.items[i]->owner == unit && c->records.items[i]->exported) {
+            writer.number(SNAPSHOT_RECORD);
+            writer.record(i);
+        }
+    for (i = 0; i < c->enum_count; ++i)
+        if (c->enums[i].exporter == unit) {
+            writer.number(SNAPSHOT_ENUM);
+            writer.enumeration(i);
+        }
+    for (i = 0; i < c->export_count; ++i)
+        if (c->exports[i].module == unit) {
+            const Local *local = &c->exports[i].name;
+            writer.number(local->alias ? SNAPSHOT_TYPEDEF : SNAPSHOT_CONSTANT);
+            writer.name(local->name);
+            writer.type(local->object.type);
+            if (!local->alias)
+                writer.number((types::uint64_t)local->object.value.data.integer);
+        }
+    for (i = 0; i < c->module->count; ++i)
+        if (c->functions[i].exporter == unit) {
+            writer.number(SNAPSHOT_FUNCTION);
+            writer.function(i);
+        }
+    for (i = 0; i < c->module->global_count; ++i)
+        if (c->global_exports[i] == unit) {
+            writer.number(SNAPSHOT_GLOBAL);
+            writer.global(i);
+        }
+    for (i = 0; i < c->foreign_count; ++i)
+        if (c->foreign[i].module == unit) {
+            const ForeignName *binding = &c->foreign[i];
+            int id = find_function(c, binding->name);
+            writer.number(id >= 0 ? SNAPSHOT_FOREIGN_FUNCTION : SNAPSHOT_FOREIGN_GLOBAL);
+            writer.number((binding->exported ? SNAPSHOT_VISIBLE : 0) |
+                                     (binding->explicit_no_return ? SNAPSHOT_EXPLICIT_NORETURN : 0));
+            if (id >= 0)
+                writer.function((unsigned)id);
+            else
+                writer.global((unsigned)find_global(c, binding->name));
+        }
+    writer.number(0);
+    writer.number(unit->inline_size);
+    if (unit->inline_size)
+        abi::memcpy(writer.space(unit->inline_size), unit->inline_data, unit->inline_size);
+    unit->interface_data = writer.data;
+    unit->interface_size = writer.size;
+}
+
+typedef struct InterfaceReader {
+    Frontend *frontend;
+    const unsigned char *next, *end;
+    source::Location loc;
+    unsigned records[C_RECORDS], enums[C_ENUMS], record_count, enum_count, depth;
+} InterfaceReader;
+
+impl InterfaceReader {
+    types::uint64_t number(void)
+    {
+        types::uint64_t value = 0;
+        unsigned i;
+        if (self->end - self->next < 8)
+            abi::fail(self->loc, "truncated module interface", nullptr);
+        for (i = 0; i < 8; ++i)
+            value |= (types::uint64_t)self->next[i] << (8 * i);
+        self->next += 8;
+        return value;
+    }
+
+    unsigned bounded(unsigned max)
+    {
+        types::uint64_t value = self->number();
+        if (value > max)
+            abi::fail(self->loc, "invalid module interface value", nullptr);
+        return (unsigned)value;
+    }
+
+    const char *name(void)
+    {
+        const unsigned char *start = self->next;
+        const unsigned char *end = abi::memchr(start, 0, (types::size_t)(self->end - start));
+        if (!end || end - start >= types::NAME_SIZE)
+            abi::fail(self->loc, "invalid module interface name", nullptr);
+        self->next = end + 1;
+        return (const char *)start;
+    }
+
+    void prototype(Prototype *prototype)
+    {
+        unsigned i;
+        prototype->result = self->type();
+        prototype->argc = self->bounded(types::MAX_ARGS);
+        for (i = 0; i < prototype->argc; ++i)
+            prototype->args[i] = self->type();
+    }
+
+    void function(const char *name, unsigned flags, unsigned binding, int exported)
+    {
+        Frontend *c = self->frontend;
+        Prototype prototype = {0};
+        unsigned id, i;
+        types::Function *f;
+        self->prototype(&prototype);
+        if (binding) {
+            c->exporting = (binding & SNAPSHOT_VISIBLE) != 0;
+            add_foreign_name(c, name, self->loc);
+            foreign_name(c, c->unit, name)->explicit_no_return = (binding & SNAPSHOT_EXPLICIT_NORETURN) != 0;
+        }
+        id = (unsigned)add_function(c, self->loc, name, &prototype);
+        f = c->module->functions[id];
+        if ((flags & SNAPSHOT_DEFINITION) && (!f->declared || c->functions[id].cached_definition))
+            abi::fail(self->loc, "duplicate C function definition", name);
+        if (flags & SNAPSHOT_NORETURN) {
+            if (c->functions[id].cached_returns)
+                abi::fail(self->loc, "noreturn function cannot return", name);
+            for (i = 0; i < f->operations; ++i)
+                if (f->op[i].kind == types::RET)
+                    abi::fail(self->loc, "noreturn function cannot return", name);
+            f->no_return = 1;
+        }
+        if (flags & SNAPSHOT_DEFINITION) {
+            c->functions[id].cached_definition = 1;
+            c->functions[id].cached_returns = (flags & SNAPSHOT_RETURN) != 0;
+        }
+        f->internal = (flags & SNAPSHOT_INTERNAL) != 0;
+        if (exported)
+            c->functions[id].exporter = c->unit;
+    }
+
+    unsigned record(void)
+    {
+        Frontend *c = self->frontend;
+        unsigned encoding = self->bounded(SNAPSHOT_TYPE_REF), id, flags, i;
+        const char *name;
+        Record *record;
+        if (encoding == SNAPSHOT_IMPORTED_TYPE) {
+            name = self->name();
+            id = self->bounded(C_RECORDS);
+            for (i = 0; id && i < c->records.count; ++i)
+                if (c->records.items[i]->interface_id == id && !abi::strcmp(c->records.items[i]->owner->name, name))
+                    return i;
+            abi::fail(self->loc, "missing record in imported interface", name);
+        }
+        if (encoding == SNAPSHOT_TYPE_REF) {
+            id = self->bounded(self->record_count);
+            if (!id)
+                abi::fail(self->loc, "invalid module record reference", nullptr);
+            return self->records[id - 1];
+        }
+        name = self->name();
+        if (self->record_count == C_RECORDS)
+            abi::fail(self->loc, "too many structure types", name);
+        id = append_record(c, self->loc, name);
+        self->records[self->record_count++] = id;
+        record = c->records.items[id];
+        record->interface_id = self->bounded(C_RECORDS);
+        flags = self->bounded(15);
+        record->complete = (flags & 1) != 0;
+        record->is_union = (flags & 2) != 0;
+        record->exported = (flags & 4) != 0;
+        record->public_layout = (flags & 8) != 0;
+        record->size = self->bounded(types::MAX_GLOBAL_SIZE);
+        record->alignment = self->bounded(types::MAX_GLOBAL_SIZE);
+        record->count = self->bounded(C_MEMBERS);
+        for (i = 0; i < record->count; ++i) {
+            Member *field = &record->members[i];
+            abi::strcpy(field->name, self->name());
+            if (self->bounded(1)) {
+                const char *symbol = self->name();
+                unsigned method_flags = self->bounded(15);
+                self->function(symbol, method_flags, 0, 0);
+                field->method = find_function(c, symbol);
+                field->type = c->functions[field->method].prototype.result;
+            } else {
+                field->method = -1;
+                field->type = self->type();
+                field->offset = self->bounded(record->size);
+                if (managed_object(c, field->type))
+                    record->managed = 1;
+            }
+        }
+        return id;
+    }
+
+    unsigned enumeration(void)
+    {
+        Frontend *c = self->frontend;
+        unsigned encoding = self->bounded(SNAPSHOT_TYPE_REF), id, i;
+        const char *name;
+        if (encoding == SNAPSHOT_IMPORTED_TYPE) {
+            name = self->name();
+            id = self->bounded(C_ENUMS);
+            for (i = 0; id && i < c->enum_count; ++i)
+                if (c->enums[i].interface_id == id && !abi::strcmp(c->enums[i].owner->name, name))
+                    return i;
+            abi::fail(self->loc, "missing enum in imported interface", name);
+        }
+        if (encoding == SNAPSHOT_TYPE_REF) {
+            id = self->bounded(self->enum_count);
+            if (!id)
+                abi::fail(self->loc, "invalid module enum reference", nullptr);
+            return self->enums[id - 1];
+        }
+        name = self->name();
+        if (c->enum_count == C_ENUMS || self->enum_count == C_ENUMS)
+            abi::fail(self->loc, "too many enum types", name);
+        id = c->enum_count;
+        Enumeration *entry = append_enum(c, name);
+        self->enums[self->enum_count++] = id;
+        entry->interface_id = self->bounded(C_ENUMS);
+        if (self->bounded(1))
+            entry->exporter = c->unit;
+        return id;
+    }
+
+    CType type(void)
+    {
+        Frontend *c = self->frontend;
+        CKind kind = (CKind)self->bounded(C_SPAN);
+        unsigned qualification = self->bounded(QUAL_CONST | QUAL_VOLATILE);
+        unsigned ref = 0, extent = 0;
+        if (++self->depth > C_TYPES + C_RECORDS)
+            abi::fail(self->loc, "module interface type nesting limit exceeded", nullptr);
+        if (kind == C_POINTER || managed_kind(kind)) {
+            ref = self->type();
+        } else if (kind == C_ARRAY) {
+            extent = self->bounded(types::MAX_GLOBAL_SIZE);
+            ref = self->type();
+        } else if (kind == C_FUNCTION) {
+            Prototype prototype = {0};
+            self->prototype(&prototype);
+            CType type = function_type(c, &prototype);
+            ref = c->types[type].ref;
+        } else if (kind == C_RECORD) {
+            ref = self->record();
+        } else if (kind == C_ENUM) {
+            ref = self->enumeration();
+        }
+        --self->depth;
+        return intern_extent(c, kind, ref, extent, (int)qualification);
+    }
+
+    void global(const char *name, unsigned binding, int exported)
+    {
+        Frontend *c = self->frontend;
+        unsigned defined = self->bounded(1);
+        unsigned size = self->bounded(types::MAX_GLOBAL_SIZE);
+        unsigned alignment = self->bounded(types::MAX_GLOBAL_SIZE);
+        unsigned readonly = self->bounded(1);
+        CType type = self->type();
+        int id = find_global(c, name);
+        types::Global *global;
+        if (binding) {
+            c->exporting = (binding & SNAPSHOT_VISIBLE) != 0;
+            add_foreign_name(c, name, self->loc);
+        }
+        if (id < 0) {
+            if (c->module->global_count == types::MAX_GLOBALS)
+                abi::fail(self->loc, "too many global objects", name);
+            id = (int)c->module->global_count++;
+            global = &c->module->globals[id];
+            abi::strcpy(global->name, name);
+            global->loc = self->loc;
+            global->size = size;
+            global->alignment = alignment;
+            global->declared = 1;
+            global->storage = readonly ? types::RODATA : types::BSS;
+            c->global_types[id] = type;
+        } else if (c->global_types[id] != type) {
+            abi::fail(self->loc, "incompatible C global declaration", name);
+        }
+        if (defined) {
+            if (c->module->globals[id].initial || c->cached_global[id])
+                abi::fail(self->loc, "duplicate C global initializer", name);
+            c->cached_global[id] = 1;
+        }
+        if (exported)
+            c->global_exports[id] = c->unit;
+    }
+}
+
+static int restore_interface(Frontend *c, types::SourceModule *unit, int mapped)
+{
+    InterfaceReader reader = {0};
+    unsigned action, i, guards;
+    reader.frontend = c;
+    reader.next = unit->interface_data;
+    reader.end = reader.next + unit->interface_size;
+    reader.loc = (source::Location){unit->path, 1, 1};
+    if (mapped)
+        reader.number(); /* Inline extent, checked with the cached companion. */
+    guards = reader.bounded((types::MAX_FUNCS + types::MAX_GLOBALS) * types::MAX_FUNCS);
+    for (i = 0; i < guards; ++i) {
+        const char *name = reader.name();
+        unsigned no_return = reader.bounded(1);
+        int id = find_function(c, name);
+        if (no_return != (unsigned)(id >= 0 && c->module->functions[id]->no_return))
+            return 0;
+    }
+    while ((action = reader.bounded(SNAPSHOT_FOREIGN_GLOBAL)) != 0) {
+        if (action == SNAPSHOT_RECORD) {
+            reader.record();
+        } else if (action == SNAPSHOT_ENUM) {
+            reader.enumeration();
+        } else if (action == SNAPSHOT_TYPEDEF || action == SNAPSHOT_CONSTANT) {
+            Local local = {0};
+            CType type;
+            types::int64_t value = 0;
+            abi::strcpy(local.name, reader.name());
+            type = reader.type();
+            local.alias = action == SNAPSHOT_TYPEDEF;
+            local.global_index = -1;
+            if (!local.alias)
+                value = signed_bits(reader.number());
+            local.object = rvalue(type, integer(reader.loc, value));
+            c->exporting = 1;
+            export_name(c, &local);
+        } else {
+            unsigned binding = 0;
+            const char *name;
+            if (action == SNAPSHOT_FOREIGN_FUNCTION || action == SNAPSHOT_FOREIGN_GLOBAL)
+                binding = SNAPSHOT_C_BINDING | reader.bounded(SNAPSHOT_VISIBLE | SNAPSHOT_EXPLICIT_NORETURN);
+            name = reader.name();
+            if (action == SNAPSHOT_FUNCTION || action == SNAPSHOT_FOREIGN_FUNCTION) {
+                unsigned flags = reader.bounded(15);
+                reader.function(name, flags, binding, action == SNAPSHOT_FUNCTION);
+            } else {
+                reader.global(name, binding, action == SNAPSHOT_GLOBAL);
+            }
+        }
+    }
+    types::uint64_t size = reader.number();
+    if (size != (types::uint64_t)(reader.end - reader.next) ||
+        (size && (reader.next[size - 1] || abi::strlen((const char *)reader.next) != size - 1)))
+        abi::fail(reader.loc, "invalid inline image extent in module interface", nullptr);
+    if (size) {
+        unit->inline_data = (unsigned char *)reader.next;
+        unit->inline_size = (types::size_t)size;
+        digest_inline_image(unit);
+    }
+    return 1;
+}
+
+static Frontend *start_frontend(types::Module *m, const types::Target *t)
+{
+    Frontend *c = abi::host_resize(nullptr, sizeof *c);
+    abi::memset(c, 0, sizeof *c);
+    c->module = m;
+    reserve_function_state(c);
+    c->symbols.module = m;
+    c->target = t;
+    abi::strcpy(m->target, t->name);
+    m->layout = abi::target_layout(t);
+    return c;
+}
+
+static void parse_unit(Frontend *c, types::Parser *p, const char *text)
+{
+    c->p = p;
+    p->track_ranges = c->coverage != nullptr;
+    if (c->coverage) {
+        abi::digest_update(&c->coverage->sources, p->path, abi::strlen(p->path) + 1);
+        abi::digest_update(&c->coverage->sources, text, abi::strlen(text) + 1);
+    }
+    /* Declarations without definitions count in their own production or test scope. */
+    c->reference_origin = test_syntax(c) ? types::TEST_DECLARATION_ORIGIN : 0;
+    while (p->text[0])
+        external(c);
+    c->reference_origin = 0;
+}
+
+/* Drop host C static linkage from methods whose structure layout was exported after the impl. */
+static void host_method_linkage(Frontend *c, types::SourceModule *unit)
+{
+    unsigned i;
+    for (i = 0; i < c->module->count; ++i) {
+        unsigned edit = c->functions[i].host_static_edit;
+        if (edit && !c->module->functions[i]->internal)
+            unit->host_edits[edit - 1].text[0] = 0;
+        c->functions[i].host_static_edit = 0;
+    }
+}
+
+static void target_constant(Frontend *c, const char *name, int value)
+{
+    Local constant = {0};
+    abi::strcpy(constant.name, name);
+    constant.object = rvalue(scalar(c, C_INT), integer((source::Location){0}, value));
+    constant.global_index = -1;
+    export_name(c, &constant);
+}
+
+static void add_target_imports(Frontend *c, const types::SourceModule *unit, unsigned *added)
+{
+    unsigned j;
+    for (j = 0; j < unit->import_count; ++j) {
+        types::SourceModule *module = unit->imports[j].module;
+        unsigned flag = 1u << module->kind, k = 0;
+        const char *name;
+        int value;
+        if (module->kind == types::MODULE_SOURCE || (*added & flag))
+            continue;
+        *added |= flag;
+        c->unit = module;
+        while ((name = abi::target_module_constant(c->target, module->kind, k, &value)) != nullptr) {
+            target_constant(c, name, value);
+            ++k;
+        }
+    }
+}
+
+static void add_target_modules(Frontend *c, types::SourceModule *const *order, unsigned count)
+{
+    unsigned added = 0, i;
+    c->exporting = 1;
+    for (i = 0; i < count; ++i) {
+        add_target_imports(c, order[i], &added);
+        if (order[i]->test_source)
+            add_target_imports(c, order[i]->test_source, &added);
+    }
+    c->unit = nullptr;
+    c->exporting = 0;
+}
+
+static void parse_test_source(Frontend *c, const types::SourceModule *test)
+{
+    types::Parser body = test->body;
+    unsigned i;
+    c->test.source = test;
+    c->test.functions = c->module->count;
+    c->test.globals = c->module->global_count;
+    c->test.locals = c->local_count;
+    c->test.records = c->records.count;
+    c->test.enums = c->enum_count;
+    for (i = 0; i < test->import_count; ++i)
+        check_test_declaration(c, test->imports[i].alias, test->imports[i].loc);
+    parse_unit(c, &body, test->text);
+    c->test.source = nullptr;
+}
+
+static void usage_roots(Frontend *c, types::SourceModule *unit)
+{
+    unsigned i;
+    for (i = 0; i < unit->usage.definition_count; ++i) {
+        types::SourceDefinition *definition = &unit->usage.definitions[i];
+        int public;
+        if (definition->flags & types::DEF_FUNCTION) {
+            int function = find_function(c, definition->name);
+            public = !c->module->functions[function]->internal;
+        } else {
+            int object = find_global(c, definition->name);
+            public = !c->module->globals[object].internal;
+        }
+        if (public)
+            definition->flags |= types::DEF_ROOT;
+    }
+}
+
+extern "C" void c_parse_modules(types::Module *m, const types::Target *t, types::SourceModule *const *order, unsigned count,
+                     const types::SourceModule *entry, types::ModuleOwnership *owners, const types::ModuleCache *cache,
+                     int host_c, types::Coverage *coverage, types::TestSuite *tests, types::FrontendUsage *usage)
+{
+    unsigned i;
+    Frontend *c = start_frontend(m, t);
+    c->entry = entry;
+    c->owners = owners;
+    c->host_c = host_c;
+    c->coverage = coverage;
+    c->tests = tests;
+    add_target_modules(c, order, count);
+    for (i = 0; i < count; ++i) {
+        types::SourceModule *unit = order[i];
+        types::Parser body = unit->body, part_body;
+        c->unit = unit;
+        c->p = &body;
+        c->unit_index = i + 1;
+        if (cache->directory) {
+            unsigned j;
+            if (abi::module_cache_read(cache, t, unit, entry)) {
+                if (restore_interface(c, unit, cache->meta_map != nullptr))
+                    continue;
+                abi::host_resize(unit->artifact, 0);
+                unit->artifact = nullptr;
+                unit->interface_data = nullptr;
+                unit->cached_map = nullptr;
+                unit->cached_map_size = 0;
+                unit->alignment.alternative = (types::ElfObjectAlternative){0};
+                unit->alignment.map = (types::MetaMapBlock){0};
+                unit->inline_origin_data = nullptr;
+                unit->inline_origin_size = 0;
+                abi::host_resize(unit->usage.definitions, 0);
+                abi::host_resize(unit->usage.references, 0);
+                abi::memset(&unit->usage, 0, sizeof unit->usage);
+            }
+            for (j = 0; j < m->count; ++j)
+                c->functions[j].previous_no_return = (unsigned char)(m->functions[j]->no_return != 0);
+        }
+        unsigned source_begin = m->attributes ? m->attributes->nodes.count : 0;
+        /* File-scope names live with block locals; parts extend the module's scope. */
+        c->local_count = 0;
+        parse_unit(c, &body, unit->text);
+        for (const types::SourceModule *part = unit->next_part; part; part = part->next_part) {
+            part_body = part->body;
+            parse_unit(c, &part_body, part->text);
+        }
+        if (unit->test_source)
+            parse_test_source(c, unit->test_source);
+        usage_roots(c, unit);
+        if (host_c)
+            host_method_linkage(c, unit);
+        if (owners && owners->module_count)
+            snapshot_inline_exports(c, unit, source_begin);
+        if (cache->directory) {
+            module_interface(c, unit);
+            snapshot_interface(c, unit, cache->meta_map != nullptr);
+        }
+    }
+    function_shapes(c);
+    if (m->track_source_origins) {
+        for (i = 0; i < m->global_count; ++i) {
+            types::Global *g = &m->globals[i];
+            if (!g->loc.path || !g->loc.line || !g->loc.column)
+                continue;
+            types::MetaPool *pool = abi::ir_meta_module_pool(m);
+            g->anchor = abi::ir_meta_new_anchor(pool, types::META_GLOBAL, g->loc);
+            unsigned node = abi::ir_meta_source_construct(pool, "global", 0, g->loc);
+            abi::ir_meta_attach_source(pool, g->anchor, node, g->loc);
+        }
+    }
+    if (usage) {
+        usage->records = (types::CapacityUsage){c->records.count, C_RECORDS};
+        usage->enums = (types::CapacityUsage){c->enum_count, C_ENUMS};
+        usage->types = (types::CapacityUsage){c->type_count, C_TYPES};
+        usage->prototypes = (types::CapacityUsage){c->function_type_count, C_TYPES};
+        usage->functions = (types::CapacityUsage){m->count, types::MAX_FUNCS};
+        usage->globals = (types::CapacityUsage){m->global_count, types::MAX_GLOBALS};
+    }
+    abi::host_resize(c->symbols.entries, 0);
+    abi::host_resize(c->functions, 0);
+    while (c->records.page) {
+        RecordPage *page = c->records.page;
+        c->records.page = page->previous;
+        abi::host_resize(page, 0);
+    }
+    abi::host_resize(c->records.items, 0);
+    abi::host_resize(c->enums, 0);
+    abi::host_resize(c->types, 0);
+    abi::host_resize(c->function_types, 0);
+    abi::host_resize(c->exports, 0);
+    abi::host_resize(c->foreign, 0);
+    abi::host_resize(c->trace.operations, 0);
+    abi::host_resize(c, 0);
+}
