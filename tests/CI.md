@@ -68,7 +68,7 @@ make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 
 `tools/hooks/pre-commit` 检查暂存的改动，`tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交，并拒绝合并提交和 `size-opt/` 分支。浅克隆与 `origin/main` 没有共同历史时，钩子提示运行 `git fetch --unshallow origin`。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，分支无法放宽评判自己的规则，基线还没有该工具时使用分支自带的版本，见 [performance_records.py](../tools/performance_records.py)。
 
-在 Apple M1 Max 上以 4 个单元同时运行，不含历史对比的一次运行约 3.5 分钟，其中编译计时约 15 秒，每个复测用例约多 5 秒，历史对比约使计时部分增加一半。`--jobs 1` 时约 12 分钟。产物逐字节相同且没有历史对比时，只需构建和编译计时，约 2 分钟。应在安静宿主上运行。`make check` 与 `make quality` 用固定样本和临时仓库检验判定、编排、记录和钩子。[benchmark_pair.py](../tools/benchmark_pair.py) 仍可配对运行两份现有程序并报告耗时，但不给出结论。
+在 Apple M1 Max 上以 4 个单元同时运行，不含历史对比的一次运行约 3.5 分钟，其中编译计时约 15 秒，每个复测用例约多 5 秒，历史对比约使计时部分增加一半。`--jobs 1` 时约 12 分钟。产物逐字节相同且没有历史对比时，只需构建和编译计时，约 2 分钟。宿主有其他负载时也直接运行，不必先等宿主空闲：受影响的配对会被剔除，有效样本不足时工具判为无法判定并停止，这时再等宿主空闲后重跑。`make check` 与 `make quality` 用固定样本和临时仓库检验判定、编排、记录和钩子。[benchmark_pair.py](../tools/benchmark_pair.py) 仍可配对运行两份现有程序并报告耗时，但不给出结论。
 
 ## 测试目录
 
