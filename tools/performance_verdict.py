@@ -30,6 +30,8 @@ STRICT_LEVELS = ("O0", "O1")
 EXIT_CODES = {"faster": 0, "slower": 1, "failed": 1, "unreliable": 2, "neutral": 3, "compile_slower": 4,
               "size_o1": 10, "size_local": 11}
 PASSING = frozenset({"faster", "size_o1", "size_local", "neutral"})
+# Branches under this prefix keep size_local changes as local backups and are never pushed.
+SIZE_BRANCHES = "size-opt/"
 
 # Two-sided 95% quantiles of Student's t distribution for 1 to 30 degrees of freedom.
 T_975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145,
@@ -186,7 +188,7 @@ def allowed_verdicts(branch):
     """Verdicts that let BRANCH push a code change; None when the branch needs no performance record."""
     if branch.startswith("release/"):
         return None
-    if branch.startswith("size-opt-"):
+    if branch.startswith(SIZE_BRANCHES):
         return frozenset()
     if branch.startswith("perf/"):
         return frozenset({"faster", "size_o1"})

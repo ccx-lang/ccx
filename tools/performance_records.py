@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 from performance_build import FROZEN_REVISION
-from performance_verdict import EXIT_CODES, PASSING, allowed_verdicts
+from performance_verdict import EXIT_CODES, PASSING, SIZE_BRANCHES, allowed_verdicts
 
 RECORD_DIR = "performance/records"
 SCHEMA = 1
@@ -206,8 +206,8 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
     if code and gate_paths(paths, (parent, new), repo):
         errors.append(f"{label}: {SEPARATE}")
     allowed = allowed_verdicts(branch)
-    if staged and branch.startswith("size-opt-"):
-        # A size-opt- branch keeps local backups, so its commits pass with any passing verdict.
+    if staged and branch.startswith(SIZE_BRANCHES):
+        # A size-opt/ branch keeps local backups, so its commits pass with any passing verdict.
         allowed = PASSING
     if not code or allowed is None:
         return errors
@@ -239,8 +239,8 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
 
 def check_range(base, head, branch, repo=None):
     """Problems of the commits of BRANCH from BASE to HEAD."""
-    if branch.startswith("size-opt-"):
-        return [f"{branch}: size-opt- branches are local backups and are never pushed"]
+    if branch.startswith(SIZE_BRANCHES):
+        return [f"{branch}: {SIZE_BRANCHES} branches are local backups and are never pushed"]
     if allowed_verdicts(branch) is None:
         return []
     try:
@@ -278,7 +278,7 @@ def check_push(lines, repo=None):
         if not remote_ref.startswith("refs/heads/") or set(local_sha) == {"0"}:
             continue
         branch = remote_ref[len("refs/heads/"):]
-        if branch.startswith("size-opt-") or allowed_verdicts(branch) is None:
+        if branch.startswith(SIZE_BRANCHES) or allowed_verdicts(branch) is None:
             errors += check_range(local_sha, local_sha, branch, repo=repo)
             continue
         try:

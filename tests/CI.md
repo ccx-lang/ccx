@@ -58,7 +58,7 @@ make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 | 分支 | 可以提交和推送的结论 |
 | --- | --- |
 | `perf/` | `faster`、`size_o1` |
-| `size-opt-` | 只在本地提交，从不推送 |
+| `size-opt/` | 只在本地提交，从不推送 |
 | `release/` | 不检查 |
 | 其他分支 | `faster`、`size_o1`、`size_local`、`neutral` |
 
@@ -66,7 +66,7 @@ make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 
 改动 `src/`、`targets/` 或 `runtime/` 的每个提交都要带上以父提交为基线、以自己为候选的记录，有多份时以最新的一份为准。记录只增不改，未通过的尝试也随后续提交入库：同一基线和候选 tree 之前的运行，包括中断、失败和只测部分用例的运行，都列在报告和记录的 `attempts` 中，其中写过记录的尝试，记录要与决定结论的记录一起提交，否则钩子和 CI 拒绝。分支头提交的记录必须包含历史对比，中间提交可以用 `PERF_ARGS=--skip-history` 节省时间。负载和门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的改动不能与代码改动放在同一分支。rebase 后各提交的被测 tree 改变，需要重新运行。修改提交（`git commit --amend`）时，pre-commit 也接受以 `HEAD^` 为基线的记录，推送时则按实际的父提交检查，所以应先 amend，在工作区与 `HEAD` 相同时运行 `make performance`（基线自动取 `HEAD^`），再 amend 加入记录。
 
-`tools/hooks/pre-commit` 检查暂存的改动，`tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交，并拒绝合并提交和 `size-opt-` 分支。浅克隆与 `origin/main` 没有共同历史时，钩子提示运行 `git fetch --unshallow origin`。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，分支无法放宽评判自己的规则，基线还没有该工具时使用分支自带的版本，见 [performance_records.py](../tools/performance_records.py)。
+`tools/hooks/pre-commit` 检查暂存的改动，`tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交，并拒绝合并提交和 `size-opt/` 分支。浅克隆与 `origin/main` 没有共同历史时，钩子提示运行 `git fetch --unshallow origin`。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，分支无法放宽评判自己的规则，基线还没有该工具时使用分支自带的版本，见 [performance_records.py](../tools/performance_records.py)。
 
 在 Apple M1 Max 上以 4 个单元同时运行，不含历史对比的一次运行约 3.5 分钟，其中编译计时约 15 秒，每个复测用例约多 5 秒，历史对比约使计时部分增加一半。`--jobs 1` 时约 12 分钟。产物逐字节相同且没有历史对比时，只需构建和编译计时，约 2 分钟。应在安静宿主上运行。`make check` 与 `make quality` 用固定样本和临时仓库检验判定、编排、记录和钩子。[benchmark_pair.py](../tools/benchmark_pair.py) 仍可配对运行两份现有程序并报告耗时，但不给出结论。
 

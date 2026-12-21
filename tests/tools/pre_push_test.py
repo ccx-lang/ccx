@@ -83,9 +83,9 @@ class PrePushTest(unittest.TestCase):
 
     def test_size_opt_branch_is_never_pushed(self):
         self.code_commit(record="neutral")
-        result = self.push("size-opt-cbz")
+        result = self.push("size-opt/cbz")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("size-opt", result.stderr)
+        self.assertIn("are local backups and are never pushed", result.stderr)
 
     def test_code_commit_needs_its_own_record(self):
         sha = self.code_commit(record=None)
