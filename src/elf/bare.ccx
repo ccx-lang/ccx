@@ -1,0 +1,138 @@
+module ccx.elf;
+
+/* All addresses are physical and virtual RAM addresses. Checking ranges by
+   subtraction keeps the diagnostic valid even for oversized numeric input. */
+static types::size_t bare_range(types::Parser *p, const char *name, types::size_t address, types::size_t size,
+                                types::size_t previous_end, types::size_t ram_end, unsigned alignment)
+{
+    if (address % alignment)
+        abi::fail(p->loc, "misaligned bare ELF range", name);
+    if (address > ram_end || size > ram_end - address)
+        abi::fail(p->loc, "bare ELF range exceeds RAM", name);
+    if (address < previous_end)
+        abi::fail(p->loc, "bare ELF ranges overlap or are out of order", name);
+    return address + size;
+}
+
+static void bare_layout(ElfPlacement *placement, const char *path, const types::Target *target, const types::Code *code)
+{
+    static const char *const names[] = {"rodata", "data", "bss"};
+    types::Parser p;
+    char *source = abi::host_read(path);
+    types::size_t ram, size, ram_end, end, offset;
+    unsigned i;
+    abi::parser_init(&p, path, source);
+    abi::expect(&p, "memory");
+    if (abi::unsigned_number(&p) != 1)
+        abi::fail(p.loc, "unsupported bare ELF layout version", nullptr);
+    abi::expect(&p, ";");
+    abi::expect(&p, "ram");
+    ram = abi::unsigned_number(&p);
+    size = abi::unsigned_number(&p);
+    if (!size || ram > 0xffffffffUL || size > 0xffffffffUL - ram)
+        abi::fail(p.loc, "invalid bare ELF RAM range", nullptr);
+    ram_end = ram + size;
+    abi::expect(&p, ";");
+    abi::expect(&p, "text");
+    placement->text = abi::unsigned_number(&p);
+    end = bare_range(&p, "text", placement->text, code->size, ram, ram_end, PAGE);
+    abi::expect(&p, ";");
+    placement->programs = 1;
+    offset = PAGE + code->size;
+    for (i = 0; i < types::STORAGE_COUNT; ++i) {
+        types::Storage storage = load_order[i];
+        types::size_t bytes = code->data[storage].size, address;
+        unsigned alignment = code->data[storage].alignment;
+        abi::expect(&p, names[i]);
+        address = abi::unsigned_number(&p);
+        end = bare_range(&p, names[i], address, bytes, end, ram_end, alignment > PAGE ? alignment : PAGE);
+        abi::expect(&p, ";");
+        offset = align_to(offset, alignment > PAGE ? alignment : PAGE);
+        placement->address[storage] = address;
+        placement->offset[storage] = offset;
+        if (bytes)
+            placement->programs++;
+        if (storage != types::BSS)
+            offset += bytes;
+    }
+    abi::expect(&p, "stack");
+    placement->stack_top = abi::unsigned_number(&p);
+    size = abi::unsigned_number(&p);
+    if (!size || size % target->alignment)
+        abi::fail(p.loc, "invalid bare ELF stack size", nullptr);
+    placement->stack_top = bare_range(&p, "stack", placement->stack_top, size, end, ram_end, target->alignment);
+    abi::expect(&p, ";");
+    abi::expect(&p, "");
+    abi::host_resize(source, 0);
+}
+
+static unsigned bare_symbol(types::Module *module, const char *name, source::Location loc)
+{
+    int id = abi::ir_global(module, name);
+    types::Global *g;
+    if (abi::ir_function(module, name) >= 0 || (id >= 0 && !module->globals[id].declared))
+        abi::fail(loc, "symbol reserved by bare ELF layout", name);
+    if (id < 0)
+        id = (int)register_global(module, name, loc, 0, 0, types::BSS, 0, 0, 1, 1);
+    g = &module->globals[id];
+    g->declared = 0;
+    g->link_absolute = 1;
+    return (unsigned)id;
+}
+
+static void bare_virt_entry(const types::Target *target, types::Module *symbols, types::Code *code,
+                            const char *entry, unsigned stack, unsigned bss_start, unsigned bss_end, source::Location loc)
+{
+    int boot = external_function(symbols, "ccx_boot");
+    unsigned char sig[FN_TYPES] = {0};
+    types::size_t offset = code->size;
+    const types::Function *function;
+    if (target->machine != 243 || abi::strcmp(target->arch, "riscv64") || abi::strcmp(target->abi, "lp64"))
+        abi::fail(loc, "rv64.virt startup requires an RV64 LP64 target", target->name);
+    if (boot < 0 || symbols->functions[boot]->declared)
+        abi::fail(loc, "rv64.virt startup requires a definition of ccx_boot", nullptr);
+    function = symbols->functions[boot];
+    if (function->link_untyped || function->argc || function->result != types::VOID)
+        abi::fail(function->loc, "rv64.virt startup requires void ccx_boot(void)", nullptr);
+    if (abi::strlen(entry) >= types::NAME_SIZE)
+        abi::fail(loc, "bare ELF startup symbol is too long", entry);
+    abi::code_rv64_virt_start(code, target, loc, stack, bss_start, bss_end, (unsigned)boot);
+    sig[1] = types::VOID;
+    register_symbol(symbols, entry, loc, 0, 0, offset, code->size - offset, sig);
+}
+
+extern "C" unsigned char *elf_bare_image(const types::Target *target, types::Module *symbols, types::Code *code,
+                                 const types::ObjectImage *images, unsigned count, const types::ElfOptions *options,
+                                 types::size_t *size, types::LinkedText *text)
+{
+    ElfLink link = {0};
+    ElfPlacement placement = {0};
+    types::size_t addresses[LINK_TEXT + 1] = {0};
+    source::Location loc = {options->layout, 0, 0};
+    unsigned bss_start, bss_end, stack;
+    int entry;
+    link_images(target, symbols, code, &link, images, count, text);
+    bss_start = bare_symbol(symbols, "__bss_start", loc);
+    bss_end = bare_symbol(symbols, "__bss_end", loc);
+    stack = bare_symbol(symbols, "__stack_top", loc);
+    if (abi::strcmp(options->startup, "none"))
+        bare_virt_entry(target, symbols, code, options->entry, stack, bss_start, bss_end, loc);
+    entry = external_function(symbols, options->entry);
+    if (external_global(symbols, options->entry) >= 0)
+        abi::fail(loc, "bare ELF entry must be a text function", options->entry);
+    if (entry < 0 || symbols->functions[entry]->declared)
+        abi::fail(loc, "missing bare ELF entry definition", options->entry);
+    if (symbols->functions[entry]->offset >= code->size || symbols->functions[entry]->offset % target->text_align)
+        abi::fail(loc, "bare ELF entry must lie in aligned text", options->entry);
+    bare_layout(&placement, options->layout, target, code);
+    placement.entry = placement.text + symbols->functions[entry]->offset;
+    symbols->globals[bss_start].offset = placement.address[types::BSS];
+    symbols->globals[bss_end].offset = placement.address[types::BSS] + code->data[types::BSS].size;
+    symbols->globals[stack].offset = placement.stack_top;
+    addresses[LINK_TEXT] = placement.text;
+    abi::memcpy(addresses + 1, placement.address, sizeof placement.address);
+    resolve_external_elf(&link, symbols, code, addresses);
+    if (text)
+        text->base = placement.text;
+    return elf_image_at(target, symbols, code, 1, &placement, size);
+}

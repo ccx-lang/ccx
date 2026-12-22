@@ -253,11 +253,11 @@ survivors() {
     printf '%s\n' "$1" | sed -n 's/^SURVIVED [0-9]* [^ ]* //p' | sort
 }
 # Object validation already excludes an entry at the end of .text.
-bare_text=$(anchor src/elf.ccx 'if (text)' 'if' 0)
+bare_text=$(anchor src/elf/bare.ccx 'if (text)' 'if' 0)
 result=$(run_tests tests/native/bare_elf.build --mutate --min-mutation-score=90) || fail "bare ELF entry mutants"
 expect_rows '^Baseline: 14 passed, 0 failed, 0 errors$' \
     '^Mutation score: 97% \(34 killed, 1 survived, 0 uncovered, 0 errors\)$' \
-    "^KILLED [0-9]+ src/elf\\.ccx:$bare_text elf_bare_image cbr -> swap successors by tests\\.bare_elf::uses_function_offset_for_entry" \
+    "^KILLED [0-9]+ src/elf/bare\\.ccx:$bare_text elf_bare_image cbr -> swap successors by tests\\.bare_elf::uses_function_offset_for_entry" \
     'ccx\.elf::bare_range lt\.u -> lt-or-equal by ccx\.elf::accepts_touching_bare_ranges' \
     'ccx\.elf::bare_layout .* by ccx\.elf::requires_page_alignment_for_bare_segments' \
     ' code_rv64_virt_start sub\.wrap\.i64 -> add\.wrap\.i64 by tests\.bare_elf::emits_virt_startup'
