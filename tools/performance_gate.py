@@ -2,16 +2,19 @@
 """Performance gate: judge every workload case of a candidate against its base and the historical best.
 
 Each side is built from a git revision in several code layouts. Every round runs each (case, layout)
-unit once with its images back to back in a random order, so both sides meet the same host conditions;
-several units run at once. The
-verdict of each case comes from the spread of its per-layout means; slower and faster verdicts are
-retested with new layouts. Compile time and the compiler's own text size are judged as well. A run whose
-warm-up finds the host busy twice stops early and names the busiest other processes; it never stops
-them. See tests/CI.md#本机性能门禁.
+unit with its images back to back in a random order, so both sides meet the same host conditions;
+several units run at once. A sampler reads the host load throughout: a pair that ran while the host
+was busy is measured again in its round, and while the host has no room for a unit the gate waits for
+a quiet stretch. A run that cannot finish its pairs within an hour of the first excluded pair or wait
+for room stops and names the busiest other processes; it never stops them. The verdict of each case
+comes from the spread of its per-layout means; slower and faster verdicts are retested with new
+layouts. Compile time and the compiler's own text size are judged as well. See
+tests/CI.md#本机性能门禁.
 """
 
 import argparse
-from collections import Counter, defaultdict
+import bisect
+from collections import Counter, defaultdict, deque
 import hashlib
 import json
 import math
@@ -58,12 +61,14 @@ OFF_CPU_FRACTION = .05
 OFF_CPU_SLACK_NS = 5_000_000
 TIMEOUT_SECONDS = 60
 RECORD_KEYS = records.REQUIRED
-# A warm-up that excludes more than this share of its pairs for host load found the host busy. A timed run
-# that loses that many pairs cannot keep six valid layouts in every case, so after two such warm-ups in a
-# row the gate stops.
-BUSY_WARMUP = .5
-# Exclusions that say nothing about other programs on the host.
-NOT_LOAD = frozenset({"too few CPU ticks", "nonpositive benchmark CPU time"})
+# Once a pair is excluded or the gate waits for room, every unit of the run must have its valid pairs
+# within this time.
+REMEASURE_SECONDS = 3600
+# A gate with no room for a unit starts one again once the host load over this stretch without units of
+# the gate leaves room for it.
+QUIET_SECONDS = 10
+# How often a worker waiting for room or for the sampler looks again.
+POLL_SECONDS = .1
 # Unreliable reasons that a quieter host may cure.
 HOST_REASONS = frozenset({"too few layouts", "too noisy"})
 BUSY_PROCESS_PERCENT = 10
@@ -81,6 +86,31 @@ class HostBusy(Exception):
     pass
 
 
+class Pace:
+    """How many units the host has room for at once, carried from one measurement to the next of a gate
+    run, and the deadline by which the run must have every valid pair once a pair was excluded or the
+    gate began to wait for room."""
+
+    def __init__(self, jobs, cpus, seconds, quiet_seconds=QUIET_SECONDS, log=None, clock=time.monotonic):
+        self.jobs = self.allowed = jobs
+        self.cpus = cpus or os.cpu_count() or 1
+        self.seconds = seconds
+        self.quiet_seconds = quiet_seconds
+        self.deadline = None
+        self.log = log or (lambda message: None)
+        self.clock = clock
+
+    def room(self, idle, units):
+        """Units the host had room for over readings that found IDLE of its CPU idle while UNITS of the
+        gate ran on average: a reading must keep LIMITS["min_idle"] of the CPU idle, and each unit takes
+        one CPU."""
+        return max(0, min(self.jobs, math.floor((idle - LIMITS["min_idle"]) * self.cpus + units + 1e-9)))
+
+    def start_deadline(self):
+        if self.deadline is None:
+            self.deadline = self.clock() + self.seconds
+
+
 class Workspace:
     """The repository, its build cache and the native host."""
 
@@ -95,6 +125,9 @@ class Workspace:
         self.short_sample_ms = 1200
         self.load_window_ms = 1200 if platform.system() == "Darwin" else 250
         self.jobs = default_jobs(performance_cores())
+        self.cpus = os.cpu_count() or 1
+        self.remeasure_seconds = REMEASURE_SECONDS
+        self.quiet_seconds = QUIET_SECONDS
         # The revision and measured tree that built each compiler, for build errors.
         self.names = {}
 
@@ -202,12 +235,15 @@ def performance_cores():
     return os.cpu_count() or 1
 
 
-def run_jobs(items, jobs, work):
+def run_jobs(items, jobs, work, stop=None):
     """Call WORK on each of ITEMS from JOBS threads. The first error stops further items and is raised
     once the running items end; an interrupt takes precedence over the errors it causes in workers.
     No item starts before every thread has: an interrupt inside Thread.start can leave its startup
-    lock held, and the run would then hang instead of ending as interrupted."""
+    lock held, and the run would then hang instead of ending as interrupted. STOP, an event, is set on
+    the first error or an interrupt, so that work waiting inside an item can end. The threads are joined
+    with a timeout: a plain join does not let Ctrl-C through until every thread has ended."""
     items = iter(items)
+    stop = stop or threading.Event()
     lock = threading.Lock()
     errors = []
     go = threading.Event()
@@ -223,6 +259,7 @@ def run_jobs(items, jobs, work):
                 work(item)
             except BaseException as error:
                 errors.append(error)
+                stop.set()
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(jobs)]
     try:
@@ -230,9 +267,11 @@ def run_jobs(items, jobs, work):
             thread.start()
         go.set()
         for thread in threads:
-            thread.join()
+            while thread.is_alive():
+                thread.join(POLL_SECONDS)
     except KeyboardInterrupt:
         errors.append(KeyboardInterrupt())
+        stop.set()
         go.set()
         for thread in threads:
             if thread.ident is not None:
@@ -250,29 +289,101 @@ def plan_round(units, rng):
 
 
 def measure_units(units, images, rounds, rng, measure, machine, args, checksums=None, sample_ms=None, kept=None,
-                  jobs=1):
+                  jobs=1, pace=None):
     """Measure UNITS for ROUNDS rounds; IMAGES maps a label to its image of each layout.
 
-    JOBS units run at once, each in one worker that measures its images back to back, and a round
-    ends before the next begins. Returns the pairs of every unit key. CHECKSUMS maps a case to its
-    expected checksum and takes the first checksum of a case that it does not hold yet. Each pair is
-    also appended to KEPT as soon as it is measured, so the report of an interrupted run keeps it."""
+    Up to JOBS units run at once, each in one worker that measures its images back to back, and a round
+    ends before the next begins. A sampler thread reads the host CPU ticks every args.load_window_ms. It
+    judges each pair by the host load from its last reading before the pair began to its first reading
+    begun after the pair ended, and an excluded pair goes back to the end of its round, so that every round
+    ends with one valid pair of each unit. After each reading, PACE (shared by the measurements of a gate
+    run) takes the number of units the host had room for, adding back the units that ran on average
+    since the previous reading; with no room, no unit starts until the readings of a stretch of
+    pace.quiet_seconds without units find some. Returns the pairs of every unit key, excluded ones too. CHECKSUMS maps a case to its expected checksum and takes the first checksum of
+    a case that it does not hold yet. Each pair is also appended to KEPT as soon as it is measured, so the
+    report of an interrupted run keeps it."""
     checksums = {} if checksums is None else checksums
     sample_ms = sample_ms or {}
+    pace = pace or Pace(jobs, None, REMEASURE_SECONDS)
     results = defaultdict(list)
-    lock = threading.Lock()
-    window = {"ticks": machine.cpu(), "start": time.perf_counter_ns(), "pairs": []}
+    cond = threading.Condition()
+    state = {"active": 0, "peak": 0, "unit_time": 0, "changed": 0, "error": None}
+    # Reading N holds when it began and ended, the host CPU ticks it read in between, and the most and the
+    # average number of units of the gate that ran since reading N - 1. Its ticks may be from any moment
+    # between its two times.
+    begun = [pace.clock()]
+    ticks_of = [machine.cpu()]
+    times, peaks, units_of = [pace.clock()], [0], [0]
+    state["changed"] = times[0]
 
-    def close_window():
-        ticks = machine.cpu()
-        idle = cpu_availability(window["ticks"], ticks)["idle"]
-        reason = ("too few CPU ticks" if idle is None else
-                  "CPU availability" if idle < LIMITS["min_idle"] else None)
-        for pair in window["pairs"]:
+    def account(now):
+        """Add the time since the last change of the number of running units, weighted by that number."""
+        state["unit_time"] += state["active"] * (now - state["changed"])
+        state["changed"] = now
+
+    queue, pending = deque(), []
+    sampling = threading.Event()
+
+    def judge(ticks):
+        """Judge the pending pairs that the latest reading, TICKS, ends, and take the room the host has."""
+        last = len(times) - 1
+        waiting = []
+        for pair, start, end in pending:
+            if end > begun[last]:
+                waiting.append((pair, start, end))
+                continue
+            idle = cpu_availability(ticks_of[bisect.bisect_right(times, start) - 1], ticks)["idle"]
             pair["window_idle"] = idle
-            if reason:
-                pair["excluded"].append(reason)
-        window.update(ticks=ticks, start=time.perf_counter_ns(), pairs=[])
+            if idle is None:
+                pair["excluded"].append("too few CPU ticks")
+            elif idle < LIMITS["min_idle"]:
+                pair["excluded"].append("CPU availability")
+            if pair["excluded"]:
+                queue.append((tuple(pair["unit"]), tuple(pair["order"])))
+                pace.start_deadline()
+        pending[:] = waiting
+        if pace.allowed:
+            idle = cpu_availability(ticks_of[last - 1], ticks)["idle"]
+            if idle is not None:
+                pace.allowed = pace.room(idle, units_of[last])
+                if not pace.allowed:
+                    pace.log(f"the host is busy; waiting for {pace.quiet_seconds:g} seconds with room for a unit")
+        else:
+            for first in range(last - 1, -1, -1):
+                if peaks[first + 1]:
+                    break
+                if times[last] - times[first] >= pace.quiet_seconds:
+                    idle = cpu_availability(ticks_of[first], ticks)["idle"]
+                    pace.allowed = 0 if idle is None else pace.room(idle, 0)
+                    if pace.allowed:
+                        pace.log(f"the host has room again; measuring {pace.allowed} "
+                                 f"unit{'s' if pace.allowed > 1 else ''} at once")
+                    break
+        if not pace.allowed:
+            pace.start_deadline()
+
+    def sample():
+        try:
+            while not sampling.wait(max(args.load_window_ms, 1) / 1000):
+                before = pace.clock()
+                ticks = machine.cpu()
+                now = pace.clock()
+                with cond:
+                    account(now)
+                    span = now - times[-1]
+                    begun.append(before)
+                    times.append(now)
+                    ticks_of.append(ticks)
+                    peaks.append(state["peak"])
+                    units_of.append(state["unit_time"] / span if span > 0 else state["peak"])
+                    state["peak"] = state["active"]
+                    state["unit_time"] = 0
+                    judge(ticks)
+                    cond.notify_all()
+        except BaseException as error:
+            with cond:
+                state["error"] = error
+                cond.notify_all()
 
     def measure_unit(number, key, order):
         _, case, layout = key
@@ -285,7 +396,7 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
                 sample = measure([str(image), case, SIZES[case], "--thread-cpu"], machine, case_args, METRICS)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 raise GateFailure(f"{case} on {label} layout {layout} failed: {error}") from error
-            with lock:
+            with cond:
                 expected = checksums.setdefault(case, sample["checksum"])
             if any(run["checksum"] != expected for run in sample["runs"]):
                 raise GateFailure(f"checksum mismatch in {case} on {label} layout {layout}: "
@@ -298,19 +409,66 @@ def measure_units(units, images, rounds, rng, measure, machine, args, checksums=
         if any(sample["wall_ns"] - sample["cpu_ns"] > max(OFF_CPU_FRACTION * sample["cpu_ns"], OFF_CPU_SLACK_NS)
                for sample in samples.values()):
             reasons.append("time off the CPU")
-        pair = {"unit": list(key), "round": number, "order": list(order), "samples": samples, "excluded": reasons}
-        with lock:
-            results[key].append(pair)
-            if kept is not None:
-                kept.append(pair)
-            window["pairs"].append(pair)
-            if time.perf_counter_ns() - window["start"] >= args.load_window_ms * 1_000_000:
-                close_window()
+        return {"unit": list(key), "round": number, "order": list(order), "samples": samples, "excluded": reasons}
 
-    for number in range(rounds):
-        run_jobs(plan_round(units, rng), jobs, lambda item: measure_unit(number, *item))
-    if window["pairs"]:
-        close_window()
+    def take(stop):
+        """The next unit of the round once the host has room for it, or None when the round is over."""
+        while True:
+            if state["error"] is not None:
+                stop.set()
+                raise state["error"]
+            if stop.is_set():
+                return None
+            if pace.deadline is not None and pace.clock() >= pace.deadline:
+                stop.set()
+                pairs = [pair for unit in results.values() for pair in unit]
+                raise HostBusy(f"host busy: the pairs were not all measured within {pace.seconds / 60:g} minutes "
+                               f"of the first excluded pair or wait for room ({exclusions(pairs)} pairs excluded)")
+            if queue and state["active"] < pace.allowed:
+                account(pace.clock())
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                return queue.popleft()
+            if not (queue or state["active"] or pending):
+                return None
+            cond.wait(POLL_SECONDS)
+
+    def work(number, stop):
+        while True:
+            with cond:
+                item = take(stop)
+            if item is None:
+                return
+            start = pace.clock()
+            try:
+                pair = measure_unit(number, *item)
+            except BaseException:
+                with cond:
+                    account(pace.clock())
+                    state["active"] -= 1
+                    stop.set()
+                    cond.notify_all()
+                raise
+            end = pace.clock()
+            with cond:
+                account(end)
+                state["active"] -= 1
+                results[item[0]].append(pair)
+                if kept is not None:
+                    kept.append(pair)
+                pending.append((pair, start, end))
+                cond.notify_all()
+
+    sampler = threading.Thread(target=sample, daemon=True)
+    sampler.start()
+    try:
+        for number in range(rounds):
+            queue.extend(plan_round(units, rng))
+            stop = threading.Event()
+            run_jobs(range(jobs), jobs, lambda _: work(number, stop), stop)
+    finally:
+        sampling.set()
+        sampler.join()
     return results
 
 
@@ -478,14 +636,12 @@ def exclusions(pairs):
     return f"{sum(bool(pair['excluded']) for pair in pairs)} of {len(pairs)}" + (f" ({detail})" if detail else "")
 
 
-def busy_advice(processes, jobs):
+def busy_advice(processes):
     """What to do on a busy host, naming PROCESSES, the busiest other ones; the gate stops none of them."""
     busiest = ", ".join(f"{name} {share:.0f}%" for name, share in processes)
-    fewer = jobs // 2
     return ((f"Busiest other processes: {busiest}." if busiest else
              f"No other process uses {BUSY_PROCESS_PERCENT}% of the CPU now.") +
-            " The gate leaves other programs running; rerun once the host is quiet" +
-            (f", or with --jobs {fewer} (make performance PERF_ARGS='--jobs {fewer}')." if fewer else "."))
+            " The gate leaves other programs running; rerun once the host is quiet.")
 
 
 def summary(report):
@@ -565,11 +721,13 @@ def gate(args, workspace, measure, run, report, log):
     rng = random.Random(workspace.new_seed())
     compilers = {base_tree: sides["base"], candidate_tree: sides["candidate"], frozen_tree: frozen}
     jobs = args.jobs or workspace.jobs
+    pace = Pace(jobs, workspace.cpus, workspace.remeasure_seconds, workspace.quiet_seconds, log)
     times = measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, jobs=jobs)
 
     seed = workspace.new_seed()
     report["settings"] = {"layouts": LAYOUTS, "rounds": ROUNDS, "seed": seed, "compile_rounds": COMPILE_ROUNDS,
-                          "jobs": jobs,
+                          "jobs": jobs, "cpus": pace.cpus, "remeasure_seconds": pace.seconds,
+                          "quiet_seconds": pace.quiet_seconds,
                           "target": workspace.target, "min_sample_ms": workspace.min_sample_ms,
                           "load_window_ms": workspace.load_window_ms,
                           "min_kernel_ns": MIN_KERNEL_NS, "timeout_seconds": TIMEOUT_SECONDS}
@@ -597,25 +755,22 @@ def gate(args, workspace, measure, run, report, log):
     measure_args = SimpleNamespace(min_sample_ms=workspace.min_sample_ms, load_window_ms=workspace.load_window_ms,
                                    repetitions=1, thread_cpu=True, timeout=TIMEOUT_SECONDS)
     checksums = {}
+
+    def timed_units(units, images, rounds, sample_ms, kept):
+        try:
+            return measure_units(units, images, rounds, rng, measure, machine, measure_args, checksums, sample_ms,
+                                 kept, jobs, pace)
+        except HostBusy as error:
+            raise HostBusy(f"{error}. {busy_advice(workspace.busy_processes())}") from error
+
     warm = lambda name: ("candidate", f"history {history_of[name]}") if identical else ("base", "candidate")
     sample_ms = {}
     if timed:
-        warm_units = [(("warmup", name, 0), warm(name)) for name in timed]
-        warm_up = lambda: measure_units(warm_units, images, 1, rng, measure, machine, measure_args, checksums,
-                                        kept=kept["warmup"], jobs=jobs)
-        pairs_of = lambda results: [pair for unit in results.values() for pair in unit]
-        busy = lambda pairs: sum(bool(set(pair["excluded"]) - NOT_LOAD) for pair in pairs) > BUSY_WARMUP * len(pairs)
         log("warming up")
-        warmup = warm_up()
-        if busy(pairs_of(warmup)):
-            first = exclusions(pairs_of(warmup))
-            log("the host looks busy; warming up again")
-            warmup = warm_up()
-            if busy(pairs_of(warmup)):
-                raise HostBusy(f"host busy: warm-up pairs excluded {first}, then {exclusions(pairs_of(warmup))}. "
-                               f"{busy_advice(workspace.busy_processes(), jobs)}")
+        warmup = timed_units([(("warmup", name, 0), warm(name)) for name in timed], images, 1, None, kept["warmup"])
         for name in timed:
-            kernel = warmup[("warmup", name, 0)][0]["samples"][main_labels[0]]["thread_cpu_ns"]
+            valid = next(pair for pair in warmup[("warmup", name, 0)] if not pair["excluded"])
+            kernel = valid["samples"][main_labels[0]]["thread_cpu_ns"]
             sample_ms[name] = workspace.short_sample_ms if kernel < SHORT_KERNEL_NS else workspace.min_sample_ms
     report["settings"]["sample_ms"] = sample_ms
 
@@ -636,8 +791,7 @@ def gate(args, workspace, measure, run, report, log):
     results = {}
     if timed:
         log(f"measuring {len(timed)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
-        results = measure_units(units_for(timed, set(history_of), True, True), images, ROUNDS, rng, measure, machine,
-                                measure_args, checksums, sample_ms, kept["main"], jobs)
+        results = timed_units(units_for(timed, set(history_of), True, True), images, ROUNDS, sample_ms, kept["main"])
 
     def verdicts(results, shifts, history_names):
         case_verdicts, history_verdicts = {}, {}
@@ -683,8 +837,8 @@ def gate(args, workspace, measure, run, report, log):
             second_images["base"] = second_images["candidate"]
         second_shifts = [entry["shift"] for entry in second_info["base"]]
         selected = [name for name in names if name in retest | retest_history]
-        second = measure_units(units_for(selected, retest_history, False, False), second_images, ROUNDS,
-                               rng, measure, machine, measure_args, checksums, sample_ms, kept["confirm"], jobs)
+        second = timed_units(units_for(selected, retest_history, False, False), second_images, ROUNDS, sample_ms,
+                             kept["confirm"])
         second_cases, second_history, _ = verdicts(second, second_shifts, retest_history)
         for name in retest:
             case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
@@ -712,7 +866,7 @@ def gate(args, workspace, measure, run, report, log):
     history_items = [case for comparison in report["history"]["comparisons"] for case in comparison["cases"]]
     if (control["status"] != "neutral" or any(level["status"] == "unreliable" for level in report["compile"]) or
             any(item.get("reason") in HOST_REASONS for item in [*report["cases"], *history_items])):
-        report["advice"] = busy_advice(workspace.busy_processes(), jobs)
+        report["advice"] = busy_advice(workspace.busy_processes())
     return overall(report["cases"], history_items, control, report["compile"], report["size"]["status"])
 
 

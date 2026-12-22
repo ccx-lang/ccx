@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Check the performance gate's orchestration with a fake workspace and fake timings: the round
-plan, the C reference, confirmation, checksums, short kernels, busy hosts, interrupts, records and
-the historical, compile time and size verdicts."""
+plan, the C reference, confirmation, checksums, short kernels, busy hosts and pairs measured again,
+interrupts, records and the historical, compile time and size verdicts."""
 
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -23,8 +24,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import (GATE_CASES, GateFailure, Workspace, default_jobs, main, measure_compile, measure_units,
-                              plan_round, run_jobs, summary)
+from performance_gate import (GATE_CASES, GateFailure, HostBusy, Pace, Workspace, default_jobs, main, measure_compile,
+                              measure_units, plan_round, run_jobs, summary)
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
 
@@ -35,23 +36,82 @@ def object_id(text):
 
 class FakeMachine:
     """CPU ticks that advance by 100 on each read, 90 of them idle; BUSY holds the reads that see a busy
-    host, and FROZEN the reads that see no new ticks."""
+    host, and FROZEN the reads that see no new ticks. busy_next and freeze_next make the next reads so."""
 
     def __init__(self, busy=(), frozen=()):
         self.ticks = [0, 0, 0, 0]
         self.reads = 0
+        self.times = []
         self.busy = busy
         self.frozen = frozen
+        self.busy_left = self.frozen_left = 0
+        self.lock = threading.Lock()
+
+    def busy_next(self, reads):
+        with self.lock:
+            self.busy_left = reads
+
+    def freeze_next(self, reads):
+        with self.lock:
+            self.frozen_left = reads
 
     def cpu(self):
-        self.reads += 1
-        if self.reads not in self.frozen:
-            idle = 5 if self.reads in self.busy else 90
-            self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
-        return list(self.ticks)
+        with self.lock:
+            self.reads += 1
+            self.times.append(time.monotonic())
+            busy = self.reads in self.busy or self.busy_left > 0
+            frozen = self.reads in self.frozen or self.frozen_left > 0
+            self.busy_left, self.frozen_left = max(0, self.busy_left - 1), max(0, self.frozen_left - 1)
+            if not frozen:
+                idle = 5 if busy else 90
+                self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
+            return list(self.ticks)
 
     def memory(self):
         return {"Swapins": 0, "Swapouts": 0, "Pageouts": 0}
+
+
+class TimedMachine(FakeMachine):
+    """CPU ticks that advance with time, 10 a millisecond: 90% of them idle while the host is quiet and
+    none while it is busy, so that a reading covers exactly the time since the previous one. hold_next
+    makes the next read take its ticks at once but return only SECONDS later; the host is busy from that
+    read on for SECONDS + BUSY_FOR."""
+
+    def __init__(self):
+        super().__init__()
+        self.last = time.monotonic()
+        self.changes = [(self.last, False)]
+        self.hold = None
+
+    def set_busy(self, busy):
+        with self.lock:
+            self.changes.append((time.monotonic(), busy))
+
+    def hold_next(self, seconds, busy_for):
+        with self.lock:
+            self.hold = (seconds, busy_for)
+
+    def busy_seconds(self, start, end):
+        changes = sorted(self.changes)
+        bounds = [moment for moment, _ in changes[1:]] + [math.inf]
+        return sum(max(0, min(end, until) - max(start, since))
+                   for (since, busy), until in zip(changes, bounds) if busy)
+
+    def cpu(self):
+        with self.lock:
+            now = time.monotonic()
+            self.reads += 1
+            self.times.append(now)
+            total = max(1, round((now - self.last) * 10_000))
+            idle = round((now - self.last - self.busy_seconds(self.last, now)) * 10_000 * .9)
+            self.last = now
+            self.ticks = [self.ticks[0] + total - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
+            ticks, hold, self.hold = list(self.ticks), self.hold, None
+            if hold:
+                self.changes += [(now, True), (now + sum(hold), False)]
+        if hold:
+            time.sleep(hold[0])
+        return ticks
 
 
 class FakeWorkspace:
@@ -63,7 +123,7 @@ class FakeWorkspace:
         self.target = "aarch64-macos-lp64"
         self.min_sample_ms = 0
         self.short_sample_ms = 7
-        self.load_window_ms = 0
+        self.load_window_ms = 2
         self.same = False
         self.seeds = Counter()
         self.text = {"base": 1_000_000, "candidate": 1_000_000}
@@ -73,6 +133,9 @@ class FakeWorkspace:
         self.seed = 0
         self.compile_spike = 0
         self.jobs = 1
+        self.cpus = 10
+        self.remeasure_seconds = 5
+        self.quiet_seconds = 0
         self.busy = self.frozen = ()
         self.processes = [("hog", 97.0)]
 
@@ -81,7 +144,8 @@ class FakeWorkspace:
         return self.seed
 
     def machine(self):
-        return FakeMachine(self.busy, self.frozen)
+        self.made = FakeMachine(self.busy, self.frozen)
+        return self.made
 
     def busy_processes(self):
         return self.processes
@@ -147,9 +211,16 @@ class FakeWorkspace:
 class Timing:
     """Fake measurement: SLOWER maps (side, case) to a relative change of the thread CPU time."""
 
-    def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=(), noise=.0005):
+    def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=(), noise=.0005,
+                 stalled_calls=None, on_call=None):
         self.noise = noise
+        # Actions to take when the sample of each number, counted from 1, begins.
+        self.on_call = on_call or {}
         self.stalled = set(stalled)
+        # How many samples of the STALLED sides run partly off the CPU; None stalls every one.
+        self.stalled_calls = stalled_calls
+        self.reads = []
+        self.times = []
         self.slower = slower or {}
         self.checksum = checksum or {}
         self.kernel = kernel
@@ -162,13 +233,20 @@ class Timing:
         side = "reference" if image.name == "reference-c" else image.name.split("-layout-")[0]
         self.calls.append((side, case))
         self.sample_ms.append((case, args.min_sample_ms))
+        self.reads.append(getattr(machine, "reads", None))
+        self.times.append(time.monotonic())
+        if len(self.calls) in self.on_call:
+            self.on_call[len(self.calls)]()
         if self.interrupt_after is not None and len(self.calls) > self.interrupt_after:
             raise KeyboardInterrupt
         jitter = random.uniform(-self.noise, self.noise)
         kernel = self.kernel.get(case, 10_000_000) if isinstance(self.kernel, dict) else self.kernel
         ns = round(kernel * (1 + self.slower.get((side, case), 0) + jitter))
         checksum = self.checksum.get((side, case), 42)
-        wall = 2 * ns if (side, case) in self.stalled else ns + 2000
+        stalled = (side, case) in self.stalled and self.stalled_calls != 0
+        if stalled and self.stalled_calls is not None:
+            self.stalled_calls -= 1
+        wall = 2 * ns if stalled else ns + 2000
         run = {"checksum": checksum, "thread_cpu_ns": ns, "cpu_ns": ns + 1000, "wall_ns": wall, "max_rss": 1}
         return {"checksum": checksum, "thread_cpu_ns": ns, "cpu_ns": ns + 1000, "wall_ns": wall, "max_rss": 1,
                 "idle": .9, "cpu_ticks": [0, 0, 90, 10], "runs": [run]}
@@ -214,26 +292,192 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(self.workspace.busy_processes(), [])
 
 
-class WindowTest(unittest.TestCase):
-    """Host load is checked over windows of units; each sample is checked for time off the CPU."""
+class SamplerTest(unittest.TestCase):
+    """A sampler reads the host load while units are measured. It judges each pair by the load over the
+    time it ran, and a round measures a unit again until it has a valid pair. While the host has no
+    room for a unit, none starts until the readings of a quiet stretch without units find room."""
 
-    def run_units(self, machine, timing, rounds=4):
+    def run_units(self, machine, timing, rounds=4, pace=None):
         with tempfile.TemporaryDirectory() as folder:
             images = {label: [Path(folder) / f"{label}-layout-0"] for label in ("base", "candidate")}
-            args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=True, timeout=None, load_window_ms=0)
+            args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=True, timeout=None, load_window_ms=2)
             results = measure_units([(("main", "vm", 0), ("base", "candidate"))], images, rounds, random.Random(1),
-                                    timing, machine, args)
+                                    timing, machine, args, pace=pace or Pace(1, 10, 5, quiet_seconds=0))
         return results[("main", "vm", 0)]
 
-    def test_busy_window_excludes_only_its_pairs(self):
-        # Read 1 opens the first window; read N + 1 closes window N, so read 3 closes the second.
-        pairs = self.run_units(FakeMachine(busy={3}), Timing())
-        self.assertEqual([bool(pair["excluded"]) for pair in pairs], [False, True, False, False])
+    def test_pair_that_ran_on_a_busy_host_is_measured_again_in_its_round(self):
+        # The host turns busy as the third sample begins, so the readings that end that pair are busy.
+        machine = FakeMachine()
+        pairs = self.run_units(machine, Timing(on_call={3: lambda: machine.busy_next(20), 4: lambda: time.sleep(.01)}))
+        self.assertEqual([bool(pair["excluded"]) for pair in pairs], [False, True, False, False, False])
         self.assertIn("CPU availability", pairs[1]["excluded"])
+        self.assertEqual([pair["round"] for pair in pairs], [0, 1, 1, 2, 3])
 
-    def test_sample_off_the_cpu_is_excluded(self):
-        pairs = self.run_units(FakeMachine(), Timing(stalled={("candidate", "vm")}))
-        self.assertTrue(all("time off the CPU" in pair["excluded"] for pair in pairs))
+    def test_pair_is_judged_over_all_the_time_it_ran(self):
+        # The host is busy while the third sample runs for a second and quiet for the 20 ms of the fourth,
+        # so the last readings before the pair ended are quiet, although the pair ran mostly on a busy host.
+        machine = TimedMachine()
+
+        def busy_sample():
+            machine.set_busy(True)
+            time.sleep(1)
+
+        def quiet_sample():
+            machine.set_busy(False)
+            time.sleep(.02)
+
+        pairs = self.run_units(machine, Timing(on_call={3: busy_sample, 4: quiet_sample}))
+        self.assertEqual([bool(pair["excluded"]) for pair in pairs], [False, True, False, False, False])
+
+    def test_reading_begun_before_a_pair_ended_does_not_judge_it(self):
+        # The read that begins during the fourth sample takes its ticks then and returns after the pair
+        # ended. The host is busy from that read on, so the readings that cover the end of the pair are busy.
+        machine = TimedMachine()
+
+        def slow_sample():
+            machine.hold_next(.5, .05)
+            time.sleep(.3)
+
+        pairs = self.run_units(machine, Timing(on_call={4: slow_sample}))
+        self.assertEqual([bool(pair["excluded"]) for pair in pairs], [False, True, False, False, False])
+
+    def test_paused_gate_waits_until_a_unit_would_leave_enough_idle(self):
+        # Other programs leave 35% of the 10 CPUs idle: above the 30% a reading needs, but one unit would
+        # take it to 25%. The first pair, 60 ms long, is excluded, and the gate measures nothing more.
+        timing = ConcurrentTiming(delay={0: .03})
+        with self.assertRaises(HostBusy):
+            self.run_units(LoadedMachine(timing, .35), timing, pace=Pace(1, 10, .3, quiet_seconds=0))
+        self.assertEqual(len(timing.calls), 2)
+
+    def test_pair_off_the_cpu_is_measured_again(self):
+        pairs = self.run_units(FakeMachine(), Timing(stalled={("candidate", "vm")}, stalled_calls=1), rounds=2)
+        self.assertEqual([bool(pair["excluded"]) for pair in pairs], [True, False, False])
+        self.assertIn("time off the CPU", pairs[0]["excluded"])
+
+    def test_pairs_excluded_on_a_host_with_room_stop_at_the_deadline(self):
+        # The host stays quiet, so the gate never pauses, but every pair runs off the CPU and is excluded;
+        # the first exclusion starts the deadline. A thread keeps a regression from hanging.
+        pace = Pace(1, 10, .2, quiet_seconds=0)
+        raised = []
+
+        def run():
+            try:
+                self.run_units(FakeMachine(), Timing(stalled={("candidate", "vm")}), rounds=1, pace=pace)
+            except HostBusy as error:
+                raised.append(error)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(10)
+        self.assertFalse(worker.is_alive(), "the gate never stopped")
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(pace.allowed, 1)
+
+    def test_paused_gate_starts_no_unit_until_a_quiet_stretch(self):
+        machine = FakeMachine()
+        timing = Timing(on_call={3: lambda: machine.busy_next(20), 4: lambda: time.sleep(.01)})
+        log = []
+        pace = Pace(1, 10, 5, quiet_seconds=.1, log=lambda message: log.append((time.monotonic(), message)))
+        self.run_units(machine, timing, pace=pace)
+        [(paused, waiting), (resumed, room)] = log
+        self.assertIn("the host is busy; waiting", waiting)
+        self.assertIn("the host has room again", room)
+        self.assertGreaterEqual(resumed - paused, .1)
+        self.assertFalse([moment for moment in timing.times if paused < moment < resumed])
+
+    def test_quiet_stretch_begins_after_the_last_unit_ended(self):
+        # The host is busy for the first 100 ms of the second sample, which pauses the gate, and quiet for
+        # the 500 ms it still runs; the second round waits for room. The readings while the sample runs say
+        # nothing of the room the host has without the gate, so the quiet stretch begins only after it ended.
+        machine = TimedMachine()
+        ended = []
+
+        def long_sample():
+            machine.set_busy(True)
+            time.sleep(.1)
+            machine.set_busy(False)
+            time.sleep(.5)
+            ended.append(time.monotonic())
+
+        log = []
+        pace = Pace(1, 10, 5, quiet_seconds=.1, log=lambda message: log.append((time.monotonic(), message)))
+        self.run_units(machine, Timing(on_call={2: long_sample}), rounds=2, pace=pace)
+        [(_, waiting), (resumed, room)] = log
+        self.assertIn("the host is busy; waiting", waiting)
+        self.assertIn("the host has room again", room)
+        self.assertGreaterEqual(resumed - ended[0], .1)
+
+    def test_host_that_stays_busy_stops_at_the_deadline(self):
+        with self.assertRaises(HostBusy) as raised:
+            self.run_units(FakeMachine(busy=range(2, 10 ** 9)), Timing(), pace=Pace(1, 10, .2, quiet_seconds=0))
+        self.assertIn("were not all measured within", str(raised.exception))
+
+    def test_gate_paused_before_any_pair_stops_at_the_deadline(self):
+        # The previous measurement ended with no room for a unit and the host stays busy, so no pair is ever
+        # measured, let alone excluded; the wait must still end. A thread keeps a regression from hanging.
+        pace = Pace(1, 10, .2, quiet_seconds=0)
+        pace.allowed = 0
+        raised = []
+
+        def run():
+            try:
+                self.run_units(FakeMachine(busy=range(2, 10 ** 9)), Timing(), pace=pace)
+            except HostBusy as error:
+                raised.append(error)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(10)
+        self.assertFalse(worker.is_alive(), "the paused gate never stopped")
+        self.assertEqual(len(raised), 1)
+
+    def test_failed_host_reading_stops_the_run(self):
+        machine = FakeMachine()
+        machine.cpu = mock.Mock(side_effect=[[0, 0, 0, 0], OSError("host_statistics failed")])
+        with self.assertRaises(OSError):
+            self.run_units(machine, Timing())
+
+    def test_interrupt_while_waiting_for_a_quiet_host_ends_the_run(self):
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        timer = threading.Timer(.2, signal.raise_signal, (signal.SIGINT,))
+        self.addCleanup(timer.cancel)
+        started = time.monotonic()
+        timer.start()
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_units(FakeMachine(busy=range(2, 10 ** 9)), Timing(), pace=Pace(1, 10, 60, quiet_seconds=.05))
+        self.assertLess(time.monotonic() - started, 5)
+
+
+class PaceTest(unittest.TestCase):
+    def test_room_adds_back_the_units_that_ran(self):
+        # On 10 CPUs a reading must keep 30% of them idle, and each unit of the gate takes one CPU; units that
+        # ran for part of the time count for that part.
+        pace = Pace(4, 10, 60)
+        self.assertEqual([pace.room(idle, units) for idle, units in
+                          ((.6, 0), (.6, 2), (.1, 4), (.35, 1), (.05, 1), (.29, 0), (.25, 2.6))], [3, 4, 2, 1, 0, 0, 2])
+
+
+class LoadedMachine(FakeMachine):
+    """A host of 10 CPUs whose other programs leave OTHERS_IDLE of them idle; the samples of TIMING take one
+    CPU each, for as long as they run."""
+
+    def __init__(self, timing, others_idle):
+        super().__init__()
+        self.timing = timing
+        self.others_idle = others_idle
+        self.last = time.monotonic()
+
+    def cpu(self):
+        self.reads += 1
+        with self.timing.lock:
+            now = time.monotonic()
+            self.timing.account(now)
+            running = self.timing.unit_time / (now - self.last) if now > self.last else self.timing.active
+            self.timing.unit_time, self.last = 0, now
+        idle = max(0, round(100 * (self.others_idle - running / 10)))
+        self.ticks = [self.ticks[0] + 100 - idle, self.ticks[1], self.ticks[2] + idle, self.ticks[3]]
+        return list(self.ticks)
 
 
 class ConcurrentTiming(Timing):
@@ -246,13 +490,23 @@ class ConcurrentTiming(Timing):
         self.lock = threading.Lock()
         self.active = 0
         self.peak = 0
+        self.unit_time = 0
+        self.changed = time.monotonic()
+        self.running = []
         self.by_thread = {}
+
+    def account(self, now):
+        """Add the time since the number of running samples last changed, weighted by that number."""
+        self.unit_time += self.active * (now - self.changed)
+        self.changed = now
 
     def __call__(self, command, machine, args, metrics):
         name = Path(command[0]).name
         with self.lock:
+            self.account(time.monotonic())
             self.active += 1
             self.peak = max(self.peak, self.active)
+            self.running.append(self.active)
             self.by_thread.setdefault(threading.get_ident(), []).append(name)
         try:
             time.sleep(self.delay.get(int(name.rsplit("-", 1)[1]), .005))
@@ -263,20 +517,32 @@ class ConcurrentTiming(Timing):
                 return super().__call__(command, machine, args, metrics)
         finally:
             with self.lock:
+                self.account(time.monotonic())
                 self.active -= 1
 
 
 class ParallelTest(unittest.TestCase):
     """With several jobs, units overlap, but each unit's samples still run back to back in one worker."""
 
-    def run_units(self, timing, jobs, rounds=2, kept=None, cases=("vm",)):
+    def run_units(self, timing, jobs, rounds=2, kept=None, cases=("vm",), machine=None, pace=None):
         with tempfile.TemporaryDirectory() as folder:
             images = {label: [Path(folder) / f"{label}-layout-{layout}" for layout in range(LAYOUTS)]
                       for label in ("base", "candidate")}
-            args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=True, timeout=None, load_window_ms=0)
+            args = SimpleNamespace(min_sample_ms=0, repetitions=1, thread_cpu=True, timeout=None, load_window_ms=2)
             units = [(("main", case, layout), ("base", "candidate")) for case in cases for layout in range(LAYOUTS)]
-            return measure_units(units, images, rounds, random.Random(1), timing, FakeMachine(), args, kept=kept,
-                                 jobs=jobs)
+            return measure_units(units, images, rounds, random.Random(1), timing, machine or FakeMachine(), args,
+                                 kept=kept, jobs=jobs, pace=pace or Pace(jobs, 10, 5, quiet_seconds=0))
+
+    def test_partly_busy_host_runs_fewer_units_at_once(self):
+        # Other programs leave 55% of the 10 CPUs idle: two units at once keep a window 35% idle, three
+        # leave 25%. The gate settles on two at once without pausing and gives every unit its valid pairs.
+        timing = ConcurrentTiming()
+        log = []
+        results = self.run_units(timing, jobs=4, cases=("vm", "sort"), machine=LoadedMachine(timing, .55),
+                                 pace=Pace(4, 10, 5, quiet_seconds=0, log=log.append))
+        self.assertEqual(log, [])
+        self.assertEqual({sum(not pair["excluded"] for pair in pairs) for pairs in results.values()}, {2})
+        self.assertLessEqual(max(timing.running[-12:]), 2, timing.running)
 
     def test_units_overlap_up_to_the_jobs(self):
         timing = ConcurrentTiming()
@@ -427,10 +693,11 @@ class GateTest(unittest.TestCase):
         random.seed(1)
 
     def run_gate(self, timing, *argv):
-        output = io.StringIO()
-        with redirect_stdout(output), redirect_stderr(io.StringIO()):
+        output, log = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(log):
             code = main(list(argv), measure=timing, workspace=self.workspace)
         self.output = output.getvalue()
+        self.log = log.getvalue()
         reports = sorted(self.workspace.cache.glob("run-*/report.json"))
         report = json.loads(reports[-1].read_text()) if reports else None
         return code, report
@@ -506,64 +773,60 @@ class GateTest(unittest.TestCase):
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
         self.assertEqual(report["control"]["reason"], "too noisy")
 
-    def test_busy_warmups_stop_the_run(self):
-        # Every read sees a busy host, so both warm-ups exclude every pair and nothing more is timed.
-        self.workspace.busy = range(1, 1_000_000)
+    def test_host_busy_past_the_deadline_stops_the_run(self):
+        # Every read sees a busy host, so no pair is valid and the warm-up waits until the deadline.
+        self.workspace.busy = range(1, 10 ** 9)
+        self.workspace.remeasure_seconds = .2
         self.workspace.jobs = 4
-        timing = Timing()
-        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
-        self.assertEqual(len(timing.calls), 2 * 2 * 2)
-        self.assertEqual(len(report["samples"]["warmup"]), 4)
         self.assertEqual(report["samples"]["main"], [])
-        self.assertTrue(report["error"].startswith(
-            "host busy: warm-up pairs excluded 2 of 2 (CPU availability 2), then 2 of 2 (CPU availability 2). "
-            "Busiest other processes: hog 97%. The gate leaves other programs running; rerun once the host is "
-            "quiet, or with --jobs 2"), report["error"])
+        self.assertTrue(report["error"].startswith("host busy: "), report["error"])
+        self.assertIn("were not all measured within", report["error"])
+        self.assertIn("Busiest other processes: hog 97%. The gate leaves other programs running; rerun once the host "
+                      "is quiet.", report["error"])
+        self.assertNotIn("--jobs", report["error"])
         self.assertEqual(self.records(), [])
 
-    def test_busy_host_advice_with_one_job_only_says_to_wait(self):
-        self.workspace.busy = range(1, 1_000_000)
+    def test_busy_host_advice_without_busy_processes_only_says_to_wait(self):
+        self.workspace.busy = range(1, 10 ** 9)
+        self.workspace.remeasure_seconds = .2
         self.workspace.processes = []
         code, report = self.run_gate(Timing(), "--case", "vm")
         self.assertEqual(code, 2)
         self.assertIn("No other process uses 10% of the CPU now. The gate leaves other programs running; "
                       "rerun once the host is quiet.", report["error"])
-        self.assertNotIn("--jobs", report["error"])
 
-    def test_one_busy_warmup_warms_up_again(self):
-        # Read 1 opens the first warm-up's window and reads 2 to 4 close three of its four pairs.
-        self.workspace.busy = {2, 3, 4}
+    def test_busy_warmup_pairs_are_measured_again(self):
+        # Reads 2 to 29 find the host busy. The gate waits for a quiet host, before or after the first pairs
+        # (depending on whether the first busy reading comes before them), and the pairs that the busy
+        # readings judge are measured again.
+        self.workspace.busy = range(2, 30)
         code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort", "--case", "fib", "--case", "sieve")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         warmup = report["samples"]["warmup"]
-        self.assertEqual([bool(pair["excluded"]) for pair in warmup], [True] * 3 + [False] * 5)
+        self.assertTrue(all(pair["excluded"] == ["CPU availability"] for pair in warmup if pair["excluded"]))
+        self.assertEqual(sorted(pair["unit"][1] for pair in warmup if not pair["excluded"]),
+                         ["fib", "sieve", "sort", "vm"])
+        self.assertIn("the host is busy; waiting", self.log)
+        self.assertIn("the host has room again", self.log)
 
-    def test_half_busy_warmup_is_not_repeated(self):
-        # Only more than half of the pairs counts as busy.
-        self.workspace.busy = {2}
+    def test_warmup_pairs_without_new_cpu_ticks_are_measured_again(self):
+        # Darwin updates CPU ticks once a second; readings without new ticks cannot judge a pair. Reads 2 to
+        # 49 see none.
+        self.workspace.frozen = range(2, 50)
         code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
-        self.assertEqual(len(report["samples"]["warmup"]), 2)
-
-    def test_warmup_without_new_cpu_ticks_is_not_busy(self):
-        # Darwin updates CPU ticks once a second, so a short warm-up may see none.
-        self.workspace.frozen = {2, 3}
-        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
-        self.assertEqual((code, report["verdict"]), (3, "neutral"))
-        self.assertEqual([pair["excluded"] for pair in report["samples"]["warmup"]], [["too few CPU ticks"]] * 2)
+        warmup = report["samples"]["warmup"]
+        self.assertEqual(warmup[0]["excluded"], ["too few CPU ticks"])
+        self.assertEqual(sorted(pair["unit"][1] for pair in warmup if not pair["excluded"]), ["sort", "vm"])
 
     def test_unreliable_cases_name_their_cause(self):
-        # The warm-up (reads 1 to 3) sees a quiet host; every window of the timed run sees a busy one.
-        self.workspace.busy = range(4, 1_000_000)
-        self.workspace.jobs = 4
-        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
+        code, report = self.run_gate(Timing(noise=.04), "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
-        self.assertRegex(self.output, r"\nvm +unreliable +too few layouts\n")
-        pairs = ROUNDS * 3 * LAYOUTS
-        self.assertIn(f"\nexcluded pairs: {pairs} of {pairs} (CPU availability {pairs})\n", self.output)
+        self.assertRegex(self.output, r"\nvm +unreliable .*too noisy\n")
         self.assertIn("\nBusiest other processes: hog 97%. The gate leaves other programs running; rerun once the "
-                      "host is quiet, or with --jobs 2", self.output)
+                      "host is quiet.\n", self.output)
 
     def test_host_advice_stays_out_of_the_record(self):
         # The advice names programs on this host; only the local report keeps it.
@@ -609,16 +872,17 @@ class GateTest(unittest.TestCase):
         self.assertEqual(len(report["samples"]["warmup"]), 10)
 
     def test_report_keeps_every_sample(self):
-        code, report = self.run_gate(Timing(stalled={("candidate", "sort")}), "--case", "vm", "--case", "sort")
-        self.assertEqual(code, 2)
-        main_pairs = report["samples"]["main"]
-        self.assertEqual(len(main_pairs), ROUNDS * 3 * LAYOUTS)
-        sort = [pair for pair in main_pairs if pair["unit"][1] == "sort"]
-        self.assertEqual(len(sort), ROUNDS * LAYOUTS)
-        self.assertTrue(all("time off the CPU" in pair["excluded"] for pair in sort))
-        self.assertLessEqual({"base", "candidate"}, set(sort[0]["samples"]))
-        self.assertIn("window_idle", sort[0])
-        self.assertEqual(len(report["samples"]["warmup"]), 2)
+        # The first three candidate samples of sort run partly off the CPU; their pairs are measured again.
+        timing = Timing(stalled={("candidate", "sort")}, stalled_calls=3)
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual(code, 3)
+        pairs = report["samples"]["warmup"] + report["samples"]["main"]
+        self.assertEqual(len(pairs), 2 + ROUNDS * 3 * LAYOUTS + 3)
+        excluded = [pair for pair in pairs if pair["excluded"]]
+        self.assertEqual(len(excluded), 3)
+        self.assertTrue(all(pair["unit"][1] == "sort" and "time off the CPU" in pair["excluded"] for pair in excluded))
+        self.assertLessEqual({"base", "candidate"}, set(excluded[0]["samples"]))
+        self.assertIn("window_idle", excluded[0])
         self.assertNotIn("samples", json.loads(self.records()[0].read_text()) if self.records() else {})
 
     def test_earlier_attempts_are_listed_in_the_record(self):
@@ -675,6 +939,8 @@ class GateTest(unittest.TestCase):
         self.assertLessEqual({"base", "candidate"}, set(layouts))
         self.assertEqual([entry["shift"] for entry in layouts["base"]], [4 * layout for layout in range(LAYOUTS)])
         self.assertNotIn("image", layouts["base"][0])
+        self.assertEqual({key: record["settings"][key] for key in ("cpus", "remeasure_seconds", "quiet_seconds")},
+                         {"cpus": 10, "remeasure_seconds": 5, "quiet_seconds": 0})
 
     def test_skipped_history_is_recorded(self):
         code, report = self.run_gate(Timing(), "--skip-history")
@@ -712,6 +978,15 @@ class GateTest(unittest.TestCase):
         self.assertEqual({ms for case, ms in timed if case == "hashmap"}, {7})
         self.assertEqual({ms for case, ms in timed if case == "vm"}, {0})
         self.assertEqual(report["settings"]["sample_ms"], {"hashmap": 7, "vm": 0})
+
+    def test_short_kernel_choice_uses_a_valid_warmup_pair(self):
+        # The first warm-up pair runs partly off the CPU and reads a 9 ms kernel. Measured again, it reads
+        # 11 ms, so vm keeps the ordinary sample time.
+        timing = Timing(kernel={"vm": 9_000_000}, stalled={("candidate", "vm")}, stalled_calls=1)
+        timing.on_call = {3: lambda: timing.kernel.update(vm=11_000_000)}
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual(report["samples"]["warmup"][0]["excluded"], ["time off the CPU"])
+        self.assertEqual(report["settings"]["sample_ms"], {"vm": 0})
 
     def test_identical_images_skip_the_cases(self):
         self.workspace.same = True
