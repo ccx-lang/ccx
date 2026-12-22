@@ -193,7 +193,7 @@ PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范
 | Linux quality | AArch64 Ubuntu 上的完整 `make quality`，RV64 与 x86-64 产物经 QEMU 用户态运行 |
 | macOS check | 每周和手动运行：两个 Mach-O 目标的 `make check`，x86-64 经 Rosetta 运行 |
 | Windows x64 PE execution | 运行 Linux 任务交叉生成的 PE 回归程序 |
-| Bootstrap | 三个 Linux 目标从种子三代重建，两个 macOS 目标在每周和手动运行中重建，x86-64 macOS 在 Intel runner 和 Rosetta 上各一次。比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，比较宿主版与 Stage 3 的输出语料并跨任务汇总，按 CI 测试矩阵运行原生单测和 macOS Stage 3 的回归 |
+| Bootstrap | 三个 Linux 目标从种子三代重建，两个 macOS 目标在每周和手动运行中重建，x86-64 macOS 在 Apple 芯片上经 Rosetta 运行。比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，比较宿主版与 Stage 3 的输出语料并跨任务汇总，按 CI 测试矩阵运行原生单测和 macOS Stage 3 的回归 |
 
 1. 从 `main` 创建功能分支。首个可评审提交通过 `make quality` 后推送，随即创建目标为 `main` 的草稿 PR。此后推送前确认该分支仍有开放 PR。
 2. 每个提交照常先通过本地门禁，不必每个提交都推送并等待 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。某个提交较重要、不希望它的问题与后续提交混在一起时，推送到该提交为止，用 `gh pr checks --watch` 等到 CI 结果再推送后续提交。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。
