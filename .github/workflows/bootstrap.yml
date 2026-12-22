@@ -14,6 +14,10 @@ on:
         description: Preserve the verified Stage 3 and its bootstrap log
         type: boolean
         default: false
+      macos:
+        description: Bootstrap the macOS targets; pull requests leave them to the weekly run
+        type: boolean
+        default: true
     outputs:
       intel-runner:
         description: macOS runner for x86-64 package verification
@@ -40,6 +44,7 @@ jobs:
           # queued, and the Rosetta job takes over the full native tests. Move the date before
           # the first brownout that GitHub announces. See tests/CI.md.
           INTEL_UNTIL: '2027-07-01'
+          MACOS: ${{ inputs.macos }}
         shell: python3 {0}
         run: |
           import datetime, json, os
@@ -64,7 +69,9 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write("intel-runner=" + ("macos-15-intel" if intel else "macos-15") + "\n")
               output.write(f"macos={json.dumps({'include': macos})}\n")
-              output.write(f"corpora={' '.join([*linux, *(job['id'] for job in macos)])}\n")
+              # Without the macOS jobs only the Linux jobs upload corpora.
+              uploaded = [job["id"] for job in macos] if os.environ["MACOS"] == "true" else []
+              output.write(f"corpora={' '.join([*linux, *uploaded])}\n")
           print(json.dumps(macos, indent=2))
 
   linux:
@@ -215,6 +222,7 @@ jobs:
   macos:
     name: macOS ${{ matrix.name }}
     needs: plan
+    if: ${{ inputs.macos }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -399,11 +407,12 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           RESULTS: plan=${{ needs.plan.result }} linux=${{ needs.linux.result }} macos=${{ needs.macos.result }}
+          MACOS: ${{ inputs.macos }}
         run: |
           status=0
           for result in $RESULTS; do
-            case $result in
-              *=success) ;;
+            case $MACOS:$result in
+              *=success|false:macos=skipped) ;;
               *) printf '::error::bootstrap job %s\n' "$result"; status=1 ;;
             esac
           done

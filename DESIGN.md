@@ -814,9 +814,9 @@ LDFLAGS=-Wl,-ld_classic make quality \
 
 ### GitHub 合并门禁
 
-贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**macOS check**、**Windows x64 PE execution** 和 **Bootstrap** 下的检查通过。**Bootstrap / Compare outputs** 要求全部自举任务成功，包括不单独设为必需检查的 Intel 任务和 RV64 原生单测任务。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
+贡献者向 `main` 提交 Pull Request，由维护者审核。GitHub Ruleset 可要求 `.github/CODEOWNERS` 中指定的维护者批准，并要求 **Linux quality**、**Windows x64 PE execution** 和 **Bootstrap** 下 PR 运行的检查通过。GitHub 的 macOS arm64 runner 容量不足，**macOS check**、macOS 自举任务和发布演练不在 PR 中运行，改为每周对 `main` 运行一次，也可对任意分支手动运行。**Bootstrap / Compare outputs** 要求本次运行的全部自举任务成功，包括不单独设为必需检查的 RV64 原生单测任务，以及每周和手动运行中的 Intel 任务。启用推送新提交后撤销旧审批，可以确保维护者审核的是当前改动。[代码所有者](.github/CODEOWNERS) · [CI 工作流](.github/workflows/ci.yml)
 
-Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](tests/CI.md)
+Linux 任务在 AArch64 Ubuntu 上运行完整的 `make quality`。AArch64 ELF 本机运行，RV64 和 x86-64 ELF 由 QEMU 用户态运行器执行。macOS 任务在每周和手动运行中以完整的原生单测范围执行 `make check`，要求两个 Mach-O 架构都实际运行，x86-64 经 Rosetta 执行。两个任务均要求 Clang 对象互操作检查，日志可从 Actions 的运行详情下载。[CI 测试矩阵](tests/CI.md)
 
 Bootstrap 调用可复用的自举工作流。三个 Linux 目标、macOS 的 aarch64 目标，以及分别在 Intel runner 和 Rosetta 上运行的 x86-64 macOS 目标各自从种子三代重建，RV64 原生单测在另一个任务中并行运行。Linux 任务由宿主版交叉生成种子，运行 Linux 自举验证工具，并要求 Stage 2 与种子一致。Linux 任务用 GCC 构建宿主版，macOS 任务和本地 macOS 开发环境用 Clang，两者对函数实参的求值顺序可能不同。生成 IR 的调用不能同时出现在同一次调用的多个实参中，否则宿主版的输出取决于构建它的 C 编译器。[聚合复制顺序回归](tests/copy_order.sh)每个自举任务用 [输出语料工具](tools/output_corpus.py) 让宿主版和 Stage 3 为全部八个目标编译同一组单文件模块、文本 IR 和模块清单，生成 Wasm 可执行模块与 RV64 `virt` 镜像，并构建五个自举目标的编译器，两者的产物和诊断须逐字节一致。**Compare outputs** 汇总各任务的语料，要求它们完全相同，且各任务的 Stage 3 等于语料中该目标的编译器。因此每种宿主版和每个 Stage 3 都证明自己为全部目标生成的字节相同，产物是否正确只需由 Linux quality 和 macOS check 的回归核对。x86-64 Linux 由 Stage 3 执行完整原生单测。AArch64 Linux 的 Stage 3 只运行基线范围，完整范围由 Linux quality 运行。RV64 在 AArch64 Ubuntu 上经 binfmt_misc 注册的 QEMU 运行各代编译器。模拟运行的编译器执行全部原生单测耗时过长，因此由宿主版生成 RV64 测试程序并经 QEMU 执行。macOS 任务为各自架构生成种子，运行 macOS 自举验证工具。x86-64 的 Intel 任务运行完整原生单测，Rosetta 任务运行基线范围，`macos-15-intel` 退役后由 Rosetta 任务接替，见 [CI 测试矩阵](tests/CI.md#检查分类与放置)。各代摘要写入运行概要，`bootstrap.log`、进程追踪和语料清单作为产物上传。
 
@@ -894,6 +894,6 @@ docker cp ccx-qemu:/work/ccx/build/quality/. build/quality/
 
 发布 PR 使用 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`。合并后，维护者为 `main` 上的该提交创建附注 tag 并推送。仓库已启用不可变发布，并用 Ruleset 保护 `v*` tag。`main` 要求 `Change record` 通过，并允许 merge commit 和 squash merge。发布工作流再次核对提交与版本，保存通过自举的五个 Stage 3，核对摘要并打包。最终归档分别在对应平台解压并编译运行示例。通过后为归档和校验和生成构建来源证明，使用草稿上传并核对全部资源摘要，再公开 Release。公开步骤跨 tag 串行执行。新正式版只有高于所有已公开正式版本时才设为 latest。[发布规则](RELEASE.md#发布步骤)
 
-PR CI 在自举之后演练打包和归档验证。发布工作流合入默认分支后，还可用 `gh workflow run release.yml -f commit=COMMIT` 手动演练指定提交，下载 `release-packages-SHA` 产物。演练不创建 tag 或 Release。
+CI 的每周运行和手动运行在自举之后演练打包和归档验证。发布工作流合入默认分支后，还可用 `gh workflow run release.yml -f commit=COMMIT` 手动演练指定提交，下载 `release-packages-SHA` 产物。演练不创建 tag 或 Release。
 
 包的 `lib/ccx/targets/` 包含全部目标描述、重定位和平台库导入清单。安装器校验 SHA-256，验证新版本后用一次重命名切换 `PREFIX/bin/ccx` 链接，并保留上一版本。相同内容的重装仍会验证，并复用已验证的版本目录。修复同版本时先写入独立目录，原子切换后保留此前目录供恢复。Linux 的 `flock` 或 macOS 系统自带的 `perl` 以 `flock(2)` 限制并发安装，进程退出后系统自动释放锁。示例在版本的临时目录中编译和运行，不受系统临时目录禁止执行的影响。`BUILDINFO` 记录源码提交、自举命令、构建清单及种子和各代摘要。复建时需完整克隆仓库、检出对应提交，并按记录使用对应清单和目标构建。宿主版构建会调用固定历史版本，GitHub 的源码归档缺少这些提交。后续版本的自举种子由仓库的自举流程生成。
