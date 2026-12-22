@@ -1,0 +1,279 @@
+module ccx.ir_attributes;
+
+static unsigned inline_source_node(types::MetaPool *pool, unsigned symbol, unsigned ordinal,
+                                    types::MetaValue location, unsigned parent, source::Location loc)
+{
+    types::MetaField fields[] = {
+        {bytes(pool, "symbol", 6, loc), 0, {types::META_STRING, 0, symbol, 0}},
+        {bytes(pool, "ordinal", 7, loc), 0, {types::META_INT, 0, ordinal, 0}},
+        {bytes(pool, "loc", 3, loc), 0, location},
+    };
+    unsigned name = bytes(pool, "x.inline_source", sizeof "x.inline_source" - 1, loc);
+    return node(pool, name, record(pool, fields, 3, loc), 1, parent, loc);
+}
+
+static unsigned projected_anchor(const types::MetaPool *from, types::MetaPool *to, const unsigned *nodes,
+                                  unsigned first, unsigned id, source::Location loc)
+{
+    unsigned source = origin(from, id);
+    if (source <= first || !nodes[source - first - 1])
+        return 0;
+    unsigned copy = anchor(to, entity(from, id), loc);
+    abi::ir_meta_attach_source(to, copy, nodes[source - first - 1], loc);
+    return copy;
+}
+
+extern "C" void ir_inline_origins_project(const types::Module *source, types::Module *image, unsigned first)
+{
+    types::MetaPool *from = source->attributes;
+    unsigned count = from->nodes.count - first;
+    types::MetaMapKey *keys = zero_index(count, sizeof *keys);
+    unsigned *nodes = zero_index(count, sizeof *nodes);
+    source_keys(keys, from, image, first);
+    types::MetaPool *to = module_pool(image);
+    for (unsigned i = 0; i < count; ++i) {
+        if (!keys[i].symbol)
+            continue;
+        const types::MetaNode *entry = view_node(from, first + i + 1);
+        const types::MetaValue *position = source_field(from, entry, "loc");
+        if (!position)
+            continue;
+        source::Location loc = {0};
+        unsigned size;
+        const unsigned char *spelling = view_bytes(from, keys[i].symbol, &size);
+        unsigned symbol = bytes(to, spelling, size, loc);
+        spelling = view_bytes(from, (unsigned)position->a, &size);
+        types::MetaValue location = *position;
+        location.a = bytes(to, spelling, size, loc);
+        unsigned parent = entry->parent > first ? nodes[entry->parent - first - 1] : 0;
+        nodes[i] = inline_source_node(to, symbol, keys[i].ordinal, location, parent, loc);
+    }
+    for (unsigned i = 0; i < image->count; ++i) {
+        types::Function *f = image->functions[i];
+        f->anchor = projected_anchor(from, to, nodes, first, f->anchor, f->loc);
+        f->block[0].anchor = projected_anchor(from, to, nodes, first, f->block[0].anchor, f->block[0].loc);
+        for (unsigned j = 0; j < f->operations; ++j)
+            f->op[j].anchor = projected_anchor(from, to, nodes, first, f->op[j].anchor, f->op[j].loc);
+        for (unsigned j = 0; j < f->definitions; ++j)
+            f->def[j].anchor = projected_anchor(from, to, nodes, first, f->def[j].anchor, f->def[j].loc);
+    }
+    abi::host_resize(nodes, 0);
+    abi::host_resize(keys, 0);
+}
+
+enum {
+    INLINE_ORIGIN_VERSION = 1, INLINE_ORIGIN_HEADER = 8,
+    INLINE_ORIGIN_BODY_HEADER = 8, INLINE_ORIGIN_NODE = 16, INLINE_ORIGIN_OPERATION = 8,
+};
+
+static void inline_word(types::MetaBuffer *out, unsigned value, source::Location loc)
+{
+    reserve(out, 4, 1, loc);
+    unsigned char *word = (unsigned char *)out->data + out->count;
+    for (unsigned i = 0; i < 4; ++i)
+        word[i] = (unsigned char)(value >> (i * 8));
+    out->count += 4;
+}
+
+static unsigned definition_origin(const types::MetaPool *pool, const types::Function *f, unsigned i)
+{
+    unsigned result = f->op[i].result;
+    return result < f->definitions && f->def[result].order == (int)i ? origin(pool, f->def[result].anchor) : 0;
+}
+
+static void mark_inline_origin(const types::MetaPool *pool, types::MetaBuffer *reachable, unsigned *ids,
+                               unsigned id, source::Location loc)
+{
+    unsigned first = reachable->count;
+    for (; id && !ids[id - 1]; id = view_node(pool, id)->parent) {
+        reserve(reachable, 1, sizeof(unsigned), loc);
+        unsigned *order = reachable->data;
+        order[reachable->count++] = id;
+        ids[id - 1] = 1;
+    }
+    /* Reverse the newly discovered chain so each parent precedes its child. */
+    unsigned *order = reachable->data;
+    for (unsigned left = first, right = reachable->count; right - left > 1; ++left) {
+        unsigned node = order[--right];
+        order[right] = order[left];
+        order[left] = node;
+    }
+    for (unsigned i = first; i < reachable->count; ++i)
+        ids[order[i] - 1] = i + 1;
+}
+
+static void write_inline_origins(types::MetaBuffer *out, const types::MetaPool *pool, const types::Function *f,
+                                 unsigned *ids, types::MetaBuffer *reachable)
+{
+    reachable->count = 0;
+    for (unsigned i = 0; i < f->operations; ++i) {
+        mark_inline_origin(pool, reachable, ids, origin(pool, f->op[i].anchor), f->loc);
+        mark_inline_origin(pool, reachable, ids, definition_origin(pool, f, i), f->loc);
+    }
+    inline_word(out, f->operations, f->loc);
+    inline_word(out, reachable->count, f->loc);
+    const unsigned *order = reachable->data;
+    for (unsigned i = 0; i < reachable->count; ++i) {
+        const types::MetaNode *entry = view_node(pool, order[i]);
+        const types::MetaValue *ordinal = source_field(pool, entry, "ordinal");
+        const types::MetaValue *loc = source_field(pool, entry, "loc");
+        inline_word(out, entry->parent ? ids[entry->parent - 1] : 0, f->loc);
+        inline_word(out, (unsigned)ordinal->a, f->loc);
+        inline_word(out, (unsigned)(loc->b >> 32), f->loc);
+        inline_word(out, (unsigned)loc->b, f->loc);
+    }
+    for (unsigned i = 0; i < f->operations; ++i) {
+        unsigned op = origin(pool, f->op[i].anchor), def = definition_origin(pool, f, i);
+        inline_word(out, op ? ids[op - 1] : 0, f->loc);
+        inline_word(out, def ? ids[def - 1] : 0, f->loc);
+    }
+    for (unsigned i = 0; i < reachable->count; ++i)
+        ids[order[i] - 1] = 0;
+}
+
+extern "C" void ir_inline_origins_write(const types::Module *image, types::SourceModule *unit)
+{
+    const types::MetaPool *pool = image->attributes;
+    types::MetaBuffer out = {0};
+    source::Location loc = {unit->path, 1, 1};
+    inline_word(&out, INLINE_ORIGIN_VERSION, loc);
+    inline_word(&out, image->count, loc);
+    unsigned *ids = zero_index(pool->nodes.count, sizeof *ids);
+    types::MetaBuffer reachable = {0};
+    for (unsigned i = 0; i < image->count; ++i)
+        write_inline_origins(&out, pool, image->functions[i], ids, &reachable);
+    abi::host_resize(reachable.data, 0);
+    abi::host_resize(ids, 0);
+    unit->inline_origin_data = out.data;
+    unit->inline_origin_size = out.count;
+}
+
+static unsigned inline_read_word(const unsigned char *data)
+{
+    return (unsigned)data[0] | ((unsigned)data[1] << 8) |
+           ((unsigned)data[2] << 16) | ((unsigned)data[3] << 24);
+}
+
+static const unsigned char *inline_line_end(const unsigned char *line, const unsigned char *end)
+{
+    while (line < end && *line != '\n')
+        ++line;
+    return line;
+}
+
+/* Match each record to canonical inline text before restoring declarations.
+   The writer emits one block without checks and one indented line per operation. */
+static int inline_body_shape(const unsigned char **text, const unsigned char *end, const unsigned char *rows,
+                             unsigned operations)
+{
+    const unsigned char *line = *text;
+    while (line < end) {
+        const unsigned char *newline = inline_line_end(line, end);
+        if (newline == end)
+            return 0;
+        if (newline - line >= 6 && !abi::memcmp(line, "func @", 6))
+            break;
+        line = newline + 1;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned char *newline = inline_line_end(line, end);
+        if (newline == end)
+            return 0;
+        line = newline + 1;
+    }
+    for (unsigned i = 0; i < operations; ++i) {
+        const unsigned char *newline = inline_line_end(line, end);
+        if (newline == end || newline - line < 3 || line[0] != ' ' || line[1] != ' ' ||
+            (line[2] != '%' && inline_read_word(rows + i * INLINE_ORIGIN_OPERATION + 4)))
+            return 0;
+        line = newline + 1;
+    }
+    if (end - line < 2 || line[0] != '}' || line[1] != '\n')
+        return 0;
+    *text = line + 2;
+    return 1;
+}
+
+extern "C" int ir_inline_origins_valid(const unsigned char *data, types::size_t size,
+                                        const unsigned char *body, types::size_t body_size)
+{
+    if (!body_size)
+        return size == 0;
+    if (size < INLINE_ORIGIN_HEADER || body[body_size - 1] || abi::strlen((const char *)body) != body_size - 1 ||
+        inline_read_word(data) != INLINE_ORIGIN_VERSION)
+        return 0;
+    unsigned count = inline_read_word(data + 4);
+    if (!count || count > types::MAX_FUNCS)
+        return 0;
+    const unsigned char *end = data + size, *text = body, *text_end = body + body_size - 1;
+    data += INLINE_ORIGIN_HEADER;
+    for (unsigned i = 0; i < count; ++i) {
+        if (end - data < INLINE_ORIGIN_BODY_HEADER)
+            return 0;
+        unsigned operations = inline_read_word(data), nodes = inline_read_word(data + 4);
+        data += INLINE_ORIGIN_BODY_HEADER;
+        if (!operations || operations > types::MAX_IR_OPS || nodes > (end - data) / INLINE_ORIGIN_NODE)
+            return 0;
+        for (unsigned j = 0; j < nodes; ++j, data += INLINE_ORIGIN_NODE)
+            if (inline_read_word(data) > j || !inline_read_word(data + 4) || !inline_read_word(data + 8) ||
+                !inline_read_word(data + 12))
+                return 0;
+        if (operations > (end - data) / INLINE_ORIGIN_OPERATION ||
+            !inline_body_shape(&text, text_end, data, operations))
+            return 0;
+        for (unsigned j = 0; j < operations; ++j, data += INLINE_ORIGIN_OPERATION)
+            if (inline_read_word(data) > nodes || inline_read_word(data + 4) > nodes)
+                return 0;
+    }
+    return data == end && text == text_end;
+}
+
+extern "C" void ir_inline_origins_read(types::InlineOrigins *origins, const types::Module *image,
+                                        unsigned first, const types::SourceModule *unit)
+{
+    const unsigned char *data = unit->inline_origin_data + INLINE_ORIGIN_HEADER;
+    unsigned count = inline_read_word(unit->inline_origin_data + 4);
+    source::Location loc = {unit->path, 1, 1};
+    if (count != image->count - first)
+        abi::fail(loc, "inline origin count differs from body image", unit->name);
+    for (unsigned i = first; i < image->count; ++i) {
+        unsigned operations = inline_read_word(data), nodes = inline_read_word(data + 4);
+        if (operations != image->functions[i]->operations)
+            abi::fail(loc, "inline origin count differs from body operations", image->functions[i]->name);
+        origins[i].record = data;
+        data += INLINE_ORIGIN_BODY_HEADER + (types::size_t)nodes * INLINE_ORIGIN_NODE +
+                operations * INLINE_ORIGIN_OPERATION;
+    }
+}
+
+extern "C" void ir_inline_origins_import(types::MetaPool *pool, types::InlineOrigins *origins,
+                                          const char *path, const types::Function *body)
+{
+    const unsigned char *data = origins->record + INLINE_ORIGIN_BODY_HEADER;
+    unsigned count = inline_read_word(origins->record + 4);
+    origins->nodes = zero_index(count + 1, sizeof *origins->nodes);
+    source::Location loc = {path, 1, 1};
+    unsigned symbol = bytes(pool, body->name, (unsigned)abi::strlen(body->name), loc);
+    for (unsigned i = 1; i <= count; ++i, data += INLINE_ORIGIN_NODE) {
+        unsigned parent = inline_read_word(data);
+        unsigned ordinal = inline_read_word(data + 4);
+        loc.line = inline_read_word(data + 8);
+        loc.column = inline_read_word(data + 12);
+        origins->nodes[i] = inline_source_node(pool, symbol, ordinal, source_location(pool, loc),
+                                               origins->nodes[parent], loc);
+    }
+}
+
+extern "C" unsigned ir_inline_origin_anchor(types::MetaPool *pool, const types::InlineOrigins *origins,
+                                             unsigned slot, unsigned call, types::MetaEntity kind, source::Location loc)
+{
+    const unsigned char *record = origins->record;
+    unsigned nodes = inline_read_word(record + 4);
+    unsigned id = inline_read_word(record + INLINE_ORIGIN_BODY_HEADER + (types::size_t)nodes * INLINE_ORIGIN_NODE +
+                                   slot * 4);
+    if (!id)
+        return 0;
+    unsigned copy = anchor(pool, kind, loc);
+    abi::ir_meta_attach_source(pool, copy, inline_origin(pool, origins->nodes[id], call, loc), loc);
+    return copy;
+}

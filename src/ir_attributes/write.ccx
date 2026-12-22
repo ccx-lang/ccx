@@ -1,0 +1,480 @@
+module ccx.ir_attributes;
+
+typedef void (*AppendAttribute)(void *, const char *);
+
+static void write_unsigned(void *writer, AppendAttribute append, types::uint64_t value)
+{
+    char digits[24];
+    char *end = digits + sizeof digits;
+    *--end = 0;
+    do {
+        *--end = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    append(writer, end);
+}
+
+static void write_signed(void *writer, AppendAttribute append, types::uint64_t value)
+{
+    if ((types::int64_t)value < 0) {
+        append(writer, "-");
+        value = 0UL - value;
+    }
+    write_unsigned(writer, append, value);
+}
+
+static void write_bytes(const types::MetaPool *pool, unsigned id, void *writer, AppendAttribute append,
+                        int quoted, int hexadecimal)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned count;
+    const unsigned char *data = view_bytes(pool, id, &count);
+    if (quoted)
+        append(writer, hexadecimal ? "x\"" : "\"");
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned char ch = data[i];
+        if (hexadecimal) {
+            char text[3] = {hex[ch >> 4], hex[ch & 15], 0};
+            append(writer, text);
+        } else if (quoted && (ch == '"' || ch == '\\')) {
+            char text[3] = {'\\', (char)ch, 0};
+            append(writer, text);
+        } else if (quoted && (ch == '\n' || ch == '\r')) {
+            char text[3] = {'\\', ch == '\n' ? 'n' : 'r', 0};
+            append(writer, text);
+        } else if (quoted && ch == 0) {
+            append(writer, "\\x00");
+        } else {
+            char text[2] = {(char)ch, 0};
+            append(writer, text);
+        }
+    }
+    if (quoted)
+        append(writer, "\"");
+}
+
+static void write_value(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
+                        const types::MetaValue *value,
+                        void *writer, AppendAttribute append);
+
+static void write_record(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
+                         unsigned id, unsigned parent, const types::MetaMapKey *key,
+                         void *writer, AppendAttribute append)
+{
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, id, &count);
+    append(writer, "{");
+    for (unsigned i = 0; i < count; ++i) {
+        if (i)
+            append(writer, ", ");
+        write_bytes(pool, fields[i].name, writer, append, 0, 0);
+        append(writer, ": ");
+        write_value(pool, symbols, labels, &fields[i].value, writer, append);
+    }
+    if (parent) {
+        append(writer, count ? ", parent: !" : "parent: !");
+        write_unsigned(writer, append, labels[parent - 1]);
+    }
+    if (key && key->symbol) {
+        append(writer, count || parent ? ", key: {ordinal: " : "key: {ordinal: ");
+        write_unsigned(writer, append, key->ordinal);
+        append(writer, ", symbol: ");
+        write_bytes(pool, key->symbol, writer, append, 1, 0);
+        append(writer, "}");
+    }
+    append(writer, "}");
+}
+
+static void write_list(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels, unsigned id,
+                       void *writer, AppendAttribute append)
+{
+    unsigned count;
+    const types::MetaValue *values = view_list(pool, id, &count);
+    append(writer, "[");
+    for (unsigned i = 0; i < count; ++i) {
+        if (i)
+            append(writer, ", ");
+        write_value(pool, symbols, labels, &values[i], writer, append);
+    }
+    append(writer, "]");
+}
+
+static void write_anchor(const types::MetaPool *pool, const types::MetaTextBinding *symbols, unsigned anchor_id,
+                         void *writer, AppendAttribute append)
+{
+    types::MetaEntity kind = entity(pool, anchor_id);
+    if (kind == types::META_NO_ENTITY)
+        abi::fail((source::Location){0}, "IR attribute anchor has no text binding", nullptr);
+    const types::MetaTextBinding *binding = &symbols[anchor_id - 1];
+    if (!binding->name || !*binding->name)
+        abi::fail((source::Location){0}, "IR attribute anchor has no text binding", nullptr);
+    if (kind == types::META_OPERATION)
+        append(writer, "op(");
+    append(writer, "@");
+    if (binding->scope) {
+        append(writer, binding->scope);
+        append(writer, kind == types::META_BLOCK || binding->operation_in_block ? "^" : "%");
+    }
+    append(writer, binding->name);
+    if (binding->operation_in_block) {
+        append(writer, ":");
+        write_unsigned(writer, append, binding->operation_in_block - 1);
+    }
+    if (kind == types::META_OPERATION)
+        append(writer, ")");
+}
+
+static void write_value(const types::MetaPool *pool, const types::MetaTextBinding *symbols, const unsigned *labels,
+                        const types::MetaValue *value,
+                        void *writer, AppendAttribute append)
+{
+    switch (value->tag) {
+    case types::META_NONE: append(writer, "none"); break;
+    case types::META_BOOL: append(writer, value->a ? "true" : "false"); break;
+    case types::META_INT: write_signed(writer, append, value->a); break;
+    case types::META_UINT:
+        append(writer, "uint(");
+        write_unsigned(writer, append, value->a);
+        append(writer, ")");
+        break;
+    case types::META_RANGE:
+        write_signed(writer, append, value->a);
+        append(writer, "..");
+        write_signed(writer, append, value->b);
+        break;
+    case types::META_RATIO:
+        write_unsigned(writer, append, value->a);
+        append(writer, ":");
+        write_unsigned(writer, append, value->b);
+        break;
+    case types::META_STRING: write_bytes(pool, (unsigned)value->a, writer, append, 1, 0); break;
+    case types::META_BYTES: write_bytes(pool, (unsigned)value->a, writer, append, 1, 1); break;
+    case types::META_LOCATION:
+        write_bytes(pool, (unsigned)value->a, writer, append, 1, 0);
+        append(writer, ":");
+        write_unsigned(writer, append, value->b >> 32);
+        append(writer, ":");
+        write_unsigned(writer, append, (unsigned)value->b);
+        break;
+    case types::META_TYPE:
+        append(writer, "type(");
+        append(writer, abi::ir_type_name((types::Type)value->a));
+        append(writer, ")");
+        break;
+    case types::META_NODE:
+        append(writer, "!");
+        write_unsigned(writer, append, labels[value->a - 1]);
+        break;
+    case types::META_LIST: write_list(pool, symbols, labels, (unsigned)value->a, writer, append); break;
+    case types::META_RECORD: write_record(pool, symbols, labels, (unsigned)value->a, 0, nullptr, writer, append); break;
+    case types::META_ANCHOR: write_anchor(pool, symbols, (unsigned)value->a, writer, append); break;
+    }
+}
+
+typedef void (*MetaNodeVisitor)(void *, unsigned);
+
+static void visit_node_refs(const types::MetaPool *pool, const types::MetaValue *value,
+                            void *state, MetaNodeVisitor visit)
+{
+    if (value->tag == types::META_NODE) {
+        visit(state, (unsigned)value->a);
+    } else if (value->tag == types::META_RECORD) {
+        unsigned count;
+        const types::MetaField *fields = view_record(pool, (unsigned)value->a, &count);
+        for (unsigned i = 0; i < count; ++i)
+            visit_node_refs(pool, &fields[i].value, state, visit);
+    } else if (value->tag == types::META_LIST) {
+        unsigned count;
+        const types::MetaValue *values = view_list(pool, (unsigned)value->a, &count);
+        for (unsigned i = 0; i < count; ++i)
+            visit_node_refs(pool, &values[i], state, visit);
+    }
+}
+
+static void set_location(types::MetaLocation *locations, unsigned id, types::MetaEntity entity,
+                          unsigned function, unsigned block, unsigned index)
+{
+    if (id)
+        locations[id - 1] = (types::MetaLocation){entity, function, block, index};
+}
+
+static void index_locations(const types::Module *m, types::MetaLocation *locations)
+{
+    for (unsigned g = 0; g < m->global_count; ++g)
+        set_location(locations, m->globals[g].anchor, types::META_GLOBAL, 0, 0, g);
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = m->functions[i];
+        set_location(locations, f->anchor, types::META_FUNCTION, i, 0, i);
+        if (f->declared)
+            continue;
+        for (unsigned b = 0; b < f->blocks; ++b) {
+            const types::Block *block = &f->block[b];
+            set_location(locations, block->anchor, types::META_BLOCK, i, b, b);
+            for (unsigned op = block->first; op < block->end; ++op)
+                set_location(locations, f->op[op].anchor, types::META_OPERATION, i, b, op);
+        }
+        for (unsigned d = 0; d < f->definitions; ++d) {
+            const types::Definition *def = &f->def[d];
+            set_location(locations, def->anchor, types::META_DEFINITION, i, (unsigned)def->block, d);
+        }
+    }
+}
+
+typedef struct {
+    types::MetaBuffer *links;
+    unsigned *heads;
+    unsigned source;
+} MetaIndexLinks;
+
+static void index_node_ref(void *state, unsigned node)
+{
+    MetaIndexLinks *links = state;
+    unsigned head = links->heads[node - 1];
+    const unsigned *edges = links->links->data;
+    if (!head || edges[head - 1] != links->source)
+        add_attribute_user(links->links, links->heads, node, links->source);
+}
+
+static void *zero_index(unsigned count, types::size_t width)
+{
+    if (!count)
+        return nullptr;
+    if (count > (types::size_t)-1 / width)
+        abi::fail((source::Location){0}, "IR metadata index exceeds its size limit", nullptr);
+    types::size_t size = width * count;
+    void *data = abi::host_resize(nullptr, size);
+    abi::memset(data, 0, size);
+    return data;
+}
+
+static void source_keys(types::MetaMapKey *keys, types::MetaPool *pool, const types::Module *m, unsigned first)
+{
+    unsigned count = pool->nodes.count - first;
+    unsigned *roots = zero_index(count, sizeof *roots);
+    unsigned *ordinals = zero_index(count, sizeof *ordinals);
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = m->functions[i];
+        unsigned root = f->declared ? 0 : origin(pool, f->anchor);
+        if (root > first) {
+            unsigned at = root - first - 1;
+            keys[at].symbol = bytes(pool, f->name, (unsigned)abi::strlen(f->name), f->loc);
+            keys[at].ordinal = 1;
+            roots[at] = root;
+            ordinals[at] = 1;
+        }
+    }
+    /* The frontend creates lexical constructs before their children and adds
+       block/parameter/operation nodes during binding. Only lexical constructs
+       get ordinals. Lowered nodes keep the enclosing construct's key. */
+    for (unsigned i = 0; i < count; ++i) {
+        const types::MetaNode *entry = view_node(pool, first + i + 1);
+        unsigned parent = entry->parent;
+        if (parent <= first || entry->discarded || parent > first + i)
+            continue;
+        unsigned at = parent - first - 1;
+        unsigned root = roots[at];
+        if (!root)
+            continue;
+        roots[i] = root;
+        keys[i] = keys[at];
+        if (name_matches(pool, entry->kind, "src.construct")) {
+            const types::MetaValue *kind = source_field(pool, entry, "kind");
+            if (kind && !name_matches(pool, (unsigned)kind->a, "parameter") &&
+                !name_matches(pool, (unsigned)kind->a, "basic block"))
+                keys[i].ordinal = ++ordinals[root - first - 1];
+        }
+    }
+    abi::host_resize(roots, 0);
+    abi::host_resize(ordinals, 0);
+}
+
+extern "C" void ir_meta_register_source_keys(types::Module *m)
+{
+    types::MetaPool *pool = m->attributes;
+    if (pool && pool->nodes.count && !pool->source_keys.count) {
+        extend_zeroed(&pool->source_keys, pool->nodes.count, sizeof(types::MetaMapKey));
+        source_keys(pool->source_keys.data, pool, m, 0);
+    }
+}
+
+extern "C" void ir_meta_map_prepare(types::MetaMap *map, types::Module *m, const char *path)
+{
+    if (path) {
+        source::Location loc = {path, 0, 0};
+        types::MetaPool *pool = module_pool(m);
+        map->path = bytes(pool, path, (unsigned)abi::strlen(path), loc);
+    }
+}
+
+static const types::MetaMapKey *source_key(const types::MetaPool *pool, unsigned id)
+{
+    const types::MetaMapKey *keys = pool->source_keys.data;
+    return id && id <= pool->source_keys.count ? &keys[id - 1] : nullptr;
+}
+
+typedef struct {
+    unsigned path, symbol, ordinal;
+    unsigned block;
+    int ambiguous;
+    types::uint64_t count;
+} ProfileSample;
+
+static int profile_key_before(const types::MetaPool *pool, const ProfileSample *a, const ProfileSample *b)
+{
+    if (a->path != b->path)
+        return field_before(pool, a->path, b->path);
+    if (a->symbol != b->symbol)
+        return field_before(pool, a->symbol, b->symbol);
+    return a->ordinal < b->ordinal;
+}
+
+static unsigned profile_lower_bound(const types::MetaPool *pool, const types::MetaBuffer *samples,
+                                    const ProfileSample *key)
+{
+    const ProfileSample *rows = samples->data;
+    unsigned first = 0, last = samples->count;
+    while (first < last) {
+        unsigned middle = first + (last - first) / 2;
+        if (profile_key_before(pool, &rows[middle], key))
+            first = middle + 1;
+        else
+            last = middle;
+    }
+    return first;
+}
+
+static ProfileSample *profile_sample(const types::MetaPool *pool, const types::MetaBuffer *samples,
+                                     const ProfileSample *key)
+{
+    ProfileSample *rows = samples->data;
+    unsigned first = profile_lower_bound(pool, samples, key);
+    if (first < samples->count && !profile_key_before(pool, key, &rows[first]))
+        return &rows[first];
+    return nullptr;
+}
+
+static unsigned profile_bytes(types::MetaPool *pool, types::Parser *p)
+{
+    abi::expect(p, "x");
+    return quoted(pool, p, 1);
+}
+
+static void read_profile_samples(types::MetaPool *pool, types::MetaBuffer *samples, const char *path,
+                                 const char *target, int align)
+{
+    types::size_t size;
+    char *contents = (char *)abi::host_read_bounded(path, &size, 16 * 1024 * 1024, 0);
+    if (abi::memchr(contents, 0, size))
+        abi::fail((source::Location){path, 0, 0}, "NUL in profile feedback", nullptr);
+    types::Parser p;
+    abi::parser_init(&p, path, contents);
+    abi::expect(&p, align ? "ccx-loop-align" : "ccx-profile");
+    abi::expect(&p, "1");
+    abi::expect(&p, "target");
+    if (!abi::take(&p, target))
+        abi::fail(p.loc, "profile feedback target does not match compilation target", target);
+    if (!align) {
+        abi::expect(&p, "sha256");
+        unsigned digest = profile_bytes(pool, &p), width;
+        view_bytes(pool, digest, &width);
+        if (width != types::DIGEST_SIZE)
+            abi::fail(p.loc, "invalid profile feedback SHA-256", nullptr);
+    }
+    while (p.text[0]) {
+        source::Location loc = p.loc;
+        ProfileSample row = {0};
+        abi::expect(&p, align ? "loop" : "sample");
+        row.path = profile_bytes(pool, &p);
+        row.symbol = profile_bytes(pool, &p);
+        row.ordinal = abi::bounded(&p, 4294967295U);
+        row.count = align ? 1 : abi::unsigned_number(&p);
+        if (!valid_map_string(pool, row.path, 4294967295U) ||
+            !valid_map_string(pool, row.symbol, types::NAME_SIZE - 1) || !row.ordinal || !row.count)
+            abi::fail(loc, "invalid source key or count in profile feedback", nullptr);
+        reserve(samples, 1, sizeof row, loc);
+        ProfileSample *rows = samples->data;
+        if (samples->count && !profile_key_before(pool, &rows[samples->count - 1], &row))
+            abi::fail(loc, "profile feedback keys must be sorted and unique", nullptr);
+        rows[samples->count++] = row;
+    }
+    abi::host_resize(contents, 0);
+}
+
+static void bind_profile_blocks(types::Module *m, const types::MetaBuffer *samples, int align)
+{
+    types::MetaPool *pool = m->attributes;
+    for (unsigned i = 0; i < m->count; ++i) {
+        const types::Function *f = m->functions[i];
+        for (unsigned j = 0; !f->declared && j < f->blocks; ++j) {
+            const types::Block *block = &f->block[j];
+            if (align) {
+                if (!ir_meta_loop_id(pool, block->anchor))
+                    continue;
+            } else {
+                clear_attachment(pool, block->anchor, "prof.count");
+            }
+            unsigned id = origin(pool, block->anchor);
+            const types::MetaMapKey *key = source_key(pool, id);
+            /* Attribute a bucket only in its defining function. Inlined copies
+               and multiple lowered blocks sharing one source key are ambiguous. */
+            if (!key || !key->ordinal || !name_matches(pool, key->symbol, f->name))
+                continue;
+            const types::MetaNode *node = view_node(pool, id);
+            const types::MetaValue *loc = node ? source_field(pool, node, "loc") : nullptr;
+            if (!loc || loc->tag != types::META_LOCATION)
+                continue;
+            ProfileSample query = {(unsigned)loc->a, key->symbol, key->ordinal, 0, 0, 0};
+            ProfileSample *row = profile_sample(pool, samples, &query);
+            if (row) {
+                row->ambiguous |= row->block != 0;
+                row->block = block->anchor;
+            }
+        }
+    }
+}
+
+extern "C" void ir_meta_load_profile(types::Module *m, types::MetaBuffer *samples,
+                                     const char *path, const char *target, int align)
+{
+    read_profile_samples(module_pool(m), samples, path, target, align);
+}
+
+extern "C" void ir_meta_use_profile(types::Module *m, const types::MetaBuffer *samples, int align)
+{
+    source::Location loc = {0};
+    types::MetaPool *pool = m->attributes;
+    bind_profile_blocks(m, samples, align);
+    const char *name = align ? loop_alignment_hint : "prof.count";
+    unsigned kind = bytes(pool, name, (unsigned)abi::strlen(name), loc);
+    types::MetaTag tag = align ? types::META_BOOL : types::META_UINT;
+    const ProfileSample *rows = samples->data;
+    for (unsigned i = 0; i < samples->count; ++i)
+        if (rows[i].block && !rows[i].ambiguous)
+            set(pool, rows[i].block, kind, (types::MetaValue){tag, 0, rows[i].count, 0}, loc);
+}
+
+extern "C" void ir_meta_read_profile(types::Module *m, const char *path, const char *target)
+{
+    types::MetaBuffer samples = {0};
+    ir_meta_load_profile(m, &samples, path, target, 0);
+    ir_meta_use_profile(m, &samples, 0);
+    abi::host_resize(samples.data, 0);
+}
+
+extern "C" int ir_meta_visit_profile(types::MetaPool *pool, const types::MetaBuffer *samples,
+                                    const char *path, void *context,
+                                    void (*visit)(void *, const unsigned char *, unsigned, unsigned, types::uint64_t))
+{
+    ProfileSample key = {bytes(pool, path, (unsigned)abi::strlen(path), (source::Location){path, 0, 0}),
+                         0, 0, 0, 0, 0};
+    const ProfileSample *rows = samples->data;
+    unsigned first = profile_lower_bound(pool, samples, &key), i = first;
+    if (!visit)
+        return first < samples->count && rows[first].path == key.path;
+    for (; i < samples->count && rows[i].path == key.path; ++i) {
+        unsigned width;
+        const unsigned char *symbol = view_bytes(pool, rows[i].symbol, &width);
+        visit(context, symbol, width, rows[i].ordinal, rows[i].count);
+    }
+    return i != first;
+}

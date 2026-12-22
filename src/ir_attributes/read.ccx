@@ -1,0 +1,587 @@
+module ccx.ir_attributes;
+
+static unsigned hex_digit(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return (unsigned)(ch - '0');
+    if (ch >= 'a' && ch <= 'f')
+        return (unsigned)(ch - 'a') + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return (unsigned)(ch - 'A') + 10;
+    return 16;
+}
+
+static unsigned quoted(types::MetaPool *pool, types::Parser *p, int hexadecimal)
+{
+    source::Location loc = p->loc;
+    if (abi::strcmp(p->text, "\""))
+        abi::fail(loc, "expected quoted IR attribute value", nullptr);
+    const char *first = p->cursor;
+    const char *end = first;
+    while (*end && *end != '\n' && *end != '\r' && *end != '"') {
+        if (!hexadecimal && *end == '\\' && end[1] && end[1] != '\n' && end[1] != '\r')
+            ++end;
+        ++end;
+    }
+    if (*end != '"')
+        abi::fail(loc, "unterminated quoted IR attribute value", nullptr);
+    unsigned char *data = abi::host_resize(nullptr, (types::size_t)(end - first));
+    unsigned count = 0;
+    for (const char *at = first; at < end;) {
+        unsigned char ch = (unsigned char)*at++;
+        if (hexadecimal || ch == '\\') {
+            if (!hexadecimal) {
+                ch = (unsigned char)*at++;
+                switch (ch) {
+                case '"': case '\\': break;
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                case 'x': break;
+                default: abi::fail(loc, "invalid IR attribute string escape", nullptr);
+                }
+            }
+            if (hexadecimal || ch == 'x') {
+                if (hexadecimal)
+                    --at;
+                if (end - at < 2 || hex_digit(at[0]) >= 16 || hex_digit(at[1]) >= 16)
+                    abi::fail(loc, "invalid IR attribute hex byte", nullptr);
+                ch = (unsigned char)(hex_digit(at[0]) * 16 + hex_digit(at[1]));
+                at += 2;
+            }
+        }
+        data[count++] = ch;
+    }
+    unsigned id = bytes(pool, data, count, loc);
+    abi::host_resize(data, 0);
+    p->column += (unsigned)(end + 1 - first);
+    p->cursor = end + 1;
+    abi::next(p);
+    return id;
+}
+
+static types::MetaValue read_value(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth);
+
+static int valid_map_string(const types::MetaPool *pool, unsigned id, unsigned limit)
+{
+    unsigned size;
+    const unsigned char *name = view_bytes(pool, id, &size);
+    return size && size <= limit && !abi::memchr(name, 0, size);
+}
+
+/* The key names a source construct before optimization. Keep it with the
+   node identity without adding it to the interned record used by passes. */
+static void read_source_key(types::MetaPool *pool, types::Parser *p, types::MetaMapKey *key, unsigned depth)
+{
+    source::Location loc = p->loc;
+    if (key->symbol)
+        abi::fail(loc, "duplicate IR attribute field", nullptr);
+    if (!abi::take(p, "{"))
+        abi::fail(loc, "invalid IR stable source key", nullptr);
+    if (!abi::take(p, "}")) {
+        do {
+            unsigned field = read_name(pool, p);
+            abi::expect(p, ":");
+            types::MetaValue value = read_value(pool, p, nullptr, depth + 1);
+            if (!key->symbol && name_matches(pool, field, "symbol") && value.tag == types::META_STRING &&
+                valid_map_string(pool, (unsigned)value.a, types::NAME_SIZE - 1)) {
+                key->symbol = (unsigned)value.a;
+            } else if (!key->ordinal && name_matches(pool, field, "ordinal") && value.tag == types::META_INT &&
+                       value.a && value.a <= 4294967295U) {
+                key->ordinal = (unsigned)value.a;
+            } else {
+                abi::fail(loc, "invalid IR stable source key", nullptr);
+            }
+        } while (abi::take(p, ","));
+        abi::expect(p, "}");
+    }
+    if (!key->symbol || !key->ordinal)
+        abi::fail(loc, "invalid IR stable source key", nullptr);
+}
+
+static unsigned read_record(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth,
+                             types::MetaMapKey *key)
+{
+    source::Location loc = p->loc;
+    types::MetaBuffer fields = {0};
+    abi::expect(p, "{");
+    if (!abi::take(p, "}")) {
+        do {
+            unsigned name = read_name(pool, p);
+            abi::expect(p, ":");
+            if (key && name_matches(pool, name, "key")) {
+                read_source_key(pool, p, key, depth);
+                continue;
+            }
+            types::MetaValue value = read_value(pool, p, scope, depth);
+            reserve(&fields, 1, sizeof(types::MetaField), loc);
+            types::MetaField *data = fields.data;
+            data[fields.count++] = (types::MetaField){name, 0, value};
+        } while (abi::take(p, ","));
+        abi::expect(p, "}");
+    }
+    unsigned id = record(pool, fields.data, fields.count, loc);
+    abi::host_resize(fields.data, 0);
+    return id;
+}
+
+static unsigned read_list(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth)
+{
+    source::Location loc = p->loc;
+    types::MetaBuffer values = {0};
+    if (!abi::take(p, "]")) {
+        do {
+            types::MetaValue value = read_value(pool, p, scope, depth);
+            reserve(&values, 1, sizeof(types::MetaValue), loc);
+            types::MetaValue *data = values.data;
+            data[values.count++] = value;
+        } while (abi::take(p, ","));
+        abi::expect(p, "]");
+    }
+    unsigned id = list(pool, values.data, values.count, loc);
+    abi::host_resize(values.data, 0);
+    return id;
+}
+
+/* A wrapped i32 interval accepts values in either of its signed-negative
+   and unsigned-low parts. A full-width interval needs no runtime comparison. */
+extern "C" unsigned ir_check_range_mode(types::Type type, types::int64_t lower, types::int64_t upper)
+{
+    if (type == types::I64)
+        return (lower > -9223372036854775807LL - 1 ? types::CHECK_LOWER : 0) |
+               (upper < 9223372036854775807LL ? types::CHECK_UPPER : 0);
+    if (upper <= 2147483647L)
+        return (lower > -2147483648L ? types::CHECK_LOWER : 0) | (upper < 2147483647L ? types::CHECK_UPPER : 0);
+    if (lower >= 0) {
+        unsigned bounds = (lower > 0 ? types::CHECK_LOWER : 0) | (upper < 4294967295L ? types::CHECK_UPPER : 0);
+        return bounds ? bounds | types::CHECK_UNSIGNED : 0;
+    }
+    if (lower == -2147483648L || upper == 4294967295L)
+        return 0;
+    return types::CHECK_LOWER | types::CHECK_UPPER | types::CHECK_WRAP;
+}
+
+static types::MetaValue range_value(types::Parser *p, source::Location loc, types::int64_t first)
+{
+    types::int64_t last = abi::number(p);
+    if (last < first)
+        abi::fail(loc, "IR attribute range is reversed", nullptr);
+    return (types::MetaValue){types::META_RANGE, 0, (types::uint64_t)first, (types::uint64_t)last};
+}
+
+static types::MetaValue read_number(types::Parser *p)
+{
+    source::Location loc = p->loc;
+    char *dot = abi::strchr(p->text, '.');
+    if (dot && dot[1] == '.') {
+        /* The ordinary IR lexer permits dots within words. Split a numeric token locally. */
+        unsigned prefix = (unsigned)(dot - p->text);
+        *dot = 0;
+        p->cursor = p->token_start + prefix + 2;
+        p->column = loc.column + prefix + 2;
+        types::int64_t first = abi::number(p);
+        return range_value(p, loc, first);
+    }
+    int negative = p->text[0] == '-';
+    types::uint64_t raw = negative ? (types::uint64_t)abi::number(p) : abi::unsigned_number(p);
+    if (abi::take(p, ".")) {
+        abi::expect(p, ".");
+        if (!negative && raw > 9223372036854775807UL)
+            abi::fail(loc, "IR attribute range bound exceeds signed integer range", nullptr);
+        return range_value(p, loc, (types::int64_t)raw);
+    }
+    if (abi::take(p, ":")) {
+        types::uint64_t denominator = abi::unsigned_number(p);
+        if (negative || !denominator)
+            abi::fail(loc, "IR attribute ratio requires a nonnegative numerator and positive denominator", nullptr);
+        return (types::MetaValue){types::META_RATIO, 0, raw, denominator};
+    }
+    types::MetaTag tag = !negative && raw > 9223372036854775807UL ? types::META_UINT : types::META_INT;
+    return (types::MetaValue){tag, 0, raw, 0};
+}
+
+/* Parser-only reference form. Resolved values always use the actual entity kind. */
+enum { TEXT_OPERATION_POSITION = types::META_DEFINITION + 1 };
+
+static types::MetaValue read_anchor(types::MetaPool *pool, types::Parser *p)
+{
+    unsigned symbol = read_name(pool, p);
+    if (abi::take(p, "^"))
+        return (types::MetaValue){types::META_ANCHOR, types::META_BLOCK, symbol, read_name(pool, p)};
+    if (abi::take(p, "%"))
+        return (types::MetaValue){types::META_ANCHOR, types::META_DEFINITION, symbol, read_name(pool, p)};
+    return (types::MetaValue){types::META_ANCHOR, 0, symbol, 0};
+}
+
+static unsigned scoped_symbol(types::MetaPool *pool, types::Parser *p, const char *scope)
+{
+    if (!scope)
+        abi::fail(p->loc, "IR attribute local reference requires a function name", nullptr);
+    return bytes(pool, scope, (unsigned)abi::strlen(scope), p->loc);
+}
+
+static types::MetaValue read_scoped_anchor(types::MetaPool *pool, types::Parser *p,
+                                          const char *scope, types::MetaEntity kind)
+{
+    unsigned symbol = scoped_symbol(pool, p, scope);
+    return (types::MetaValue){types::META_ANCHOR, kind, symbol, read_name(pool, p)};
+}
+
+static types::MetaValue read_operation_anchor(types::MetaPool *pool, types::Parser *p, const char *scope)
+{
+    abi::expect(p, "(");
+    unsigned symbol = abi::take(p, "@") ? read_name(pool, p) : scoped_symbol(pool, p, scope);
+    types::MetaValue value = {types::META_ANCHOR, types::META_OPERATION, symbol, 0};
+    if (abi::take(p, "^")) {
+        unsigned block = read_name(pool, p);
+        abi::expect(p, ":");
+        types::uint64_t position = abi::bounded(p, types::MAX_IR_OPS - 1);
+        value.reserved = TEXT_OPERATION_POSITION;
+        value.b = (position << 32) | block;
+    } else {
+        abi::expect(p, "%");
+        value.b = read_name(pool, p);
+    }
+    abi::expect(p, ")");
+    return value;
+}
+
+static types::MetaValue read_value(types::MetaPool *pool, types::Parser *p, const char *scope, unsigned depth)
+{
+    source::Location loc = p->loc;
+    if (depth == META_NESTING_LIMIT)
+        abi::fail(loc, "IR attribute value nesting is too deep", nullptr);
+    if (abi::take(p, "none"))
+        return (types::MetaValue){types::META_NONE, 0, 0, 0};
+    if (abi::take(p, "true"))
+        return (types::MetaValue){types::META_BOOL, 0, 1, 0};
+    if (abi::take(p, "false"))
+        return (types::MetaValue){types::META_BOOL, 0, 0, 0};
+    if (abi::take(p, "!"))
+        return (types::MetaValue){types::META_NODE, 0, read_label(pool, p), 0};
+    if (abi::take(p, "@"))
+        return read_anchor(pool, p);
+    if (abi::take(p, "%"))
+        return read_scoped_anchor(pool, p, scope, types::META_DEFINITION);
+    if (abi::take(p, "^"))
+        return read_scoped_anchor(pool, p, scope, types::META_BLOCK);
+    if (abi::take(p, "op"))
+        return read_operation_anchor(pool, p, scope);
+    if (abi::take(p, "["))
+        return (types::MetaValue){types::META_LIST, 0, read_list(pool, p, scope, depth + 1), 0};
+    if (!abi::strcmp(p->text, "{"))
+        return (types::MetaValue){types::META_RECORD, 0, read_record(pool, p, scope, depth + 1, nullptr), 0};
+    if (abi::take(p, "x"))
+        return (types::MetaValue){types::META_BYTES, 0, quoted(pool, p, 1), 0};
+    if (!abi::strcmp(p->text, "\"")) {
+        unsigned path = quoted(pool, p, 0);
+        if (!abi::take(p, ":"))
+            return (types::MetaValue){types::META_STRING, 0, path, 0};
+        types::uint64_t line = abi::bounded(p, 4294967295U);
+        abi::expect(p, ":");
+        unsigned column = abi::bounded(p, 4294967295U);
+        if (!line || !column)
+            abi::fail(loc, "IR attribute location needs a positive line and column", nullptr);
+        return (types::MetaValue){types::META_LOCATION, 0, path, (line << 32) | column};
+    }
+    if (abi::take(p, "uint")) {
+        abi::expect(p, "(");
+        types::uint64_t value = abi::unsigned_number(p);
+        abi::expect(p, ")");
+        return (types::MetaValue){types::META_UINT, 0, value, 0};
+    }
+    if (abi::take(p, "type")) {
+        abi::expect(p, "(");
+        static const char *const names[] = {"i32", "i64", "ptr", "void"};
+        for (unsigned i = 0; i <= types::VOID; ++i)
+            if (abi::take(p, names[i])) {
+                abi::expect(p, ")");
+                return (types::MetaValue){types::META_TYPE, 0, i, 0};
+            }
+        abi::fail(p->loc, "unknown IR attribute type", p->text);
+    }
+    return read_number(p);
+}
+
+extern "C" void ir_read_attribute_node(types::Module *m, types::Parser *p)
+{
+    types::MetaPool *pool = module_pool(m);
+    source::Location loc = p->loc;
+    unsigned id = read_label(pool, p);
+    TextNode *nodes = pool->text_nodes.data;
+    if (nodes[id - 1].kind)
+        abi::fail(loc, "duplicate IR attribute node", nullptr);
+    abi::expect(p, "=");
+    unsigned flags = abi::take(p, "distinct") ? META_DISTINCT : 0;
+    source::Location kind_loc = p->loc;
+    unsigned kind = read_name(pool, p);
+    if (!node_kind(pool, kind, node_kinds) && !experimental(pool, kind))
+        abi::fail(kind_loc, "unknown IR attribute node kind", nullptr);
+    if (!(flags & META_DISTINCT) && source_node(pool, kind))
+        abi::fail(kind_loc, "IR source construct must be distinct", nullptr);
+    types::MetaMapKey key = {0};
+    unsigned fields = read_record(pool, p, nullptr, 0, source_node(pool, kind) ? &key : nullptr);
+    nodes = pool->text_nodes.data;
+    nodes[id - 1] = (TextNode){loc, kind, fields, 0, flags, 0, key};
+    reserve(&pool->text_order, 1, sizeof(unsigned), loc);
+    unsigned *order = pool->text_order.data;
+    order[pool->text_order.count++] = id;
+}
+
+extern "C" void ir_read_attachments(types::Module *m, types::Parser *p, types::uint32_t *owner,
+                                    types::MetaEntity entity, const char *scope)
+{
+    while (abi::take(p, "!")) {
+        source::Location loc = p->loc;
+        if (!owner)
+            abi::fail(loc, "IR attachment requires a definition in a function body", nullptr);
+        types::MetaPool *pool = module_pool(m);
+        if (!*owner)
+            *owner = anchor(pool, entity, loc);
+        unsigned kind = read_name(pool, p);
+        abi::expect(p, "(");
+        types::MetaValue value = read_value(pool, p, scope, 0);
+        abi::expect(p, ")");
+        reserve(&pool->text_attachments, 1, sizeof(TextAttachment), loc);
+        TextAttachment *rows = pool->text_attachments.data;
+        rows[pool->text_attachments.count++] = (TextAttachment){loc, *owner, kind, value};
+    }
+}
+
+static void resolve_value(types::Module *m, types::MetaValue *value, source::Location loc, unsigned depth);
+
+static unsigned resolve_record(types::Module *m, unsigned id, source::Location loc, unsigned depth)
+{
+    types::MetaPool *pool = m->attributes;
+    unsigned count;
+    const types::MetaField *stored = view_record(pool, id, &count);
+    types::size_t size = count * sizeof *stored;
+    types::MetaField *fields = abi::host_resize(nullptr, size);
+    if (count)
+        abi::memcpy(fields, stored, size);
+    for (unsigned i = 0; i < count; ++i)
+        resolve_value(m, &fields[i].value, loc, depth);
+    unsigned resolved = record(pool, fields, count, loc);
+    abi::host_resize(fields, 0);
+    return resolved;
+}
+
+static unsigned resolve_list(types::Module *m, unsigned id, source::Location loc, unsigned depth)
+{
+    types::MetaPool *pool = m->attributes;
+    unsigned count;
+    const types::MetaValue *stored = view_list(pool, id, &count);
+    types::size_t size = count * sizeof *stored;
+    types::MetaValue *values = abi::host_resize(nullptr, size);
+    if (count)
+        abi::memcpy(values, stored, size);
+    for (unsigned i = 0; i < count; ++i)
+        resolve_value(m, &values[i], loc, depth);
+    unsigned resolved = list(pool, values, count, loc);
+    abi::host_resize(values, 0);
+    return resolved;
+}
+
+static void copy_name(const types::MetaPool *pool, unsigned id, char spelling[types::NAME_SIZE])
+{
+    unsigned length;
+    const unsigned char *data = view_bytes(pool, id, &length);
+    abi::memcpy(spelling, data, length);
+    spelling[length] = 0;
+}
+
+static unsigned resolve_local_anchor(types::MetaPool *pool, types::Function *f, types::uint64_t reference,
+                                     unsigned format, source::Location loc)
+{
+    char spelling[types::NAME_SIZE];
+    copy_name(pool, (unsigned)reference, spelling);
+    types::MetaEntity kind = (types::MetaEntity)format;
+    types::uint32_t *binding;
+    if (format == types::META_BLOCK || format == TEXT_OPERATION_POSITION) {
+        int index = abi::ir_block(f, spelling);
+        if (index < 0)
+            abi::fail(loc, "unknown IR attribute block", spelling);
+        types::Block *block = &f->block[index];
+        binding = &block->anchor;
+        if (format == TEXT_OPERATION_POSITION) {
+            unsigned position = (unsigned)(reference >> 32);
+            if (position >= block->end - block->first)
+                abi::fail(loc, "IR attribute operation position is outside its block", spelling);
+            kind = types::META_OPERATION;
+            binding = &f->op[block->first + position].anchor;
+        }
+    } else {
+        int index = abi::ir_value(f, spelling);
+        if (index < 0)
+            abi::fail(loc, "unknown IR attribute definition", spelling);
+        types::Definition *def = &f->def[index];
+        binding = &def->anchor;
+        if (kind == types::META_OPERATION) {
+            if (def->order < 0 || (unsigned)def->order >= f->operations || f->op[def->order].result != (unsigned)index)
+                abi::fail(loc, "IR attribute operation requires an instruction result", spelling);
+            binding = &f->op[def->order].anchor;
+        }
+    }
+    if (!*binding)
+        *binding = anchor(pool, kind, loc);
+    return *binding;
+}
+
+static unsigned resolve_symbol_anchor(types::Module *m, const types::MetaValue *value, source::Location loc)
+{
+    types::MetaPool *pool = m->attributes;
+    char spelling[types::NAME_SIZE];
+    copy_name(pool, (unsigned)value->a, spelling);
+    int function = abi::ir_function(m, spelling);
+    if (value->reserved) {
+        if (function < 0 || m->functions[function]->declared)
+            abi::fail(loc, "IR attribute local reference requires a function body", spelling);
+        return resolve_local_anchor(pool, m->functions[function], value->b, value->reserved, loc);
+    }
+    if (function >= 0) {
+        types::Function *f = m->functions[function];
+        if (!f->anchor)
+            f->anchor = anchor(pool, types::META_FUNCTION, loc);
+        return f->anchor;
+    }
+    int global = abi::ir_global(m, spelling);
+    if (global < 0)
+        abi::fail(loc, "unknown IR attribute symbol", spelling);
+    types::Global *g = &m->globals[global];
+    if (!g->anchor)
+        g->anchor = anchor(pool, types::META_GLOBAL, loc);
+    return g->anchor;
+}
+
+static void resolve_value(types::Module *m, types::MetaValue *value, source::Location loc, unsigned depth)
+{
+    if (depth == META_NESTING_LIMIT)
+        abi::fail(loc, "IR attribute dependency nesting is too deep", nullptr);
+    if (value->tag == types::META_NODE) {
+        TextNode *nodes = m->attributes->text_nodes.data;
+        value->a = nodes[value->a - 1].resolved;
+    } else if (value->tag == types::META_ANCHOR) {
+        value->a = resolve_symbol_anchor(m, value, loc);
+        value->reserved = 0;
+        value->b = 0;
+    } else if (value->tag == types::META_LIST) {
+        value->a = resolve_list(m, (unsigned)value->a, loc, depth + 1);
+    } else if (value->tag == types::META_RECORD) {
+        value->a = resolve_record(m, (unsigned)value->a, loc, depth + 1);
+    }
+}
+
+static void find_shared_dependency(const types::MetaPool *pool, const types::MetaValue *value,
+                                   types::MetaBuffer *links, unsigned *heads, unsigned owner);
+
+static void find_shared_dependencies(const types::MetaPool *pool, unsigned id, types::MetaBuffer *links,
+                                     unsigned *heads, unsigned owner)
+{
+    unsigned count;
+    const types::MetaField *fields = view_record(pool, id, &count);
+    for (unsigned i = 0; i < count; ++i)
+        find_shared_dependency(pool, &fields[i].value, links, heads, owner);
+}
+
+static void find_shared_dependency(const types::MetaPool *pool, const types::MetaValue *value,
+                                   types::MetaBuffer *links, unsigned *heads, unsigned owner)
+{
+    unsigned id = (unsigned)value->a;
+    if (value->tag == types::META_NODE) {
+        TextNode *nodes = pool->text_nodes.data;
+        if (!(nodes[id - 1].flags & META_DISTINCT)) {
+            add_attribute_user(links, heads, id, owner);
+            ++nodes[owner - 1].pending;
+        }
+    } else if (value->tag == types::META_RECORD) {
+        find_shared_dependencies(pool, id, links, heads, owner);
+    } else if (value->tag == types::META_LIST) {
+        unsigned count;
+        const types::MetaValue *values = view_list(pool, id, &count);
+        for (unsigned i = 0; i < count; ++i)
+            find_shared_dependency(pool, &values[i], links, heads, owner);
+    }
+}
+
+static void resolve_shared_nodes(types::Module *m)
+{
+    types::MetaPool *pool = m->attributes;
+    TextNode *nodes = pool->text_nodes.data;
+    const unsigned *order = pool->text_order.data;
+    types::size_t size = pool->text_nodes.count * sizeof(unsigned);
+    unsigned *heads = abi::host_resize(nullptr, size);
+    unsigned *queue = abi::host_resize(nullptr, size);
+    abi::memset(heads, 0, size);
+    types::MetaBuffer links = {0};
+    unsigned count = 0;
+    for (unsigned i = 0; i < pool->text_order.count; ++i) {
+        TextNode *entry = &nodes[order[i] - 1];
+        if (entry->flags & META_DISTINCT)
+            continue;
+        find_shared_dependencies(pool, entry->fields, &links, heads, order[i]);
+        if (!entry->pending)
+            queue[count++] = order[i];
+    }
+    const unsigned *data = links.data;
+    for (unsigned i = 0; i < count; ++i) {
+        TextNode *entry = &nodes[queue[i] - 1];
+        unsigned fields = resolve_record(m, entry->fields, entry->loc, 0);
+        entry->resolved = node(pool, entry->kind, fields, 0, 0, entry->loc);
+        for (unsigned edge = heads[queue[i] - 1]; edge; edge = data[edge]) {
+            unsigned owner = data[edge - 1];
+            if (!--nodes[owner - 1].pending)
+                queue[count++] = owner;
+        }
+    }
+    for (unsigned i = 0; i < pool->text_nodes.count; ++i)
+        if (!nodes[i].resolved)
+            abi::fail(nodes[i].loc, "cycle between shared IR attribute nodes", nullptr);
+    abi::host_resize(links.data, 0);
+    abi::host_resize(queue, 0);
+    abi::host_resize(heads, 0);
+}
+
+static void resolve_text_nodes(types::Module *m)
+{
+    types::MetaPool *pool = m->attributes;
+    if (!pool->text_nodes.count)
+        return;
+    TextNode *nodes = pool->text_nodes.data;
+    const unsigned *order = pool->text_order.data;
+    for (unsigned i = 0; i < pool->text_nodes.count; ++i)
+        if (!nodes[i].kind)
+            abi::fail(nodes[i].loc, "undefined IR attribute node", nullptr);
+    for (unsigned i = 0; i < pool->text_order.count; ++i) {
+        TextNode *entry = &nodes[order[i] - 1];
+        if (entry->flags & META_DISTINCT) {
+            unsigned empty = record(pool, nullptr, 0, entry->loc);
+            entry->resolved = node(pool, entry->kind, empty, 1, 0, entry->loc);
+        }
+    }
+    resolve_shared_nodes(m);
+    for (unsigned i = 0; i < pool->text_order.count; ++i) {
+        TextNode *entry = &nodes[order[i] - 1];
+        if (entry->flags & META_DISTINCT) {
+            unsigned fields = resolve_record(m, entry->fields, entry->loc, 0);
+            replace_fields(pool, entry->resolved, fields, entry->loc);
+            if (entry->key.symbol) {
+                extend_zeroed(&pool->source_keys, entry->resolved, sizeof(types::MetaMapKey));
+                types::MetaMapKey *keys = pool->source_keys.data;
+                keys[entry->resolved - 1] = entry->key;
+            }
+        }
+    }
+    unsigned char *seen = abi::host_resize(nullptr, pool->nodes.count);
+    abi::memset(seen, 0, pool->nodes.count);
+    for (unsigned i = 0; i < pool->text_order.count; ++i) {
+        TextNode *entry = &nodes[order[i] - 1];
+        check_schema(pool, entry->kind, view_node(pool, entry->resolved)->fields, node_kinds, entry->loc, nullptr);
+        if (!seen[entry->resolved - 1]) {
+            seen[entry->resolved - 1] = 1;
+            reserve(&pool->declarations, 1, sizeof(unsigned), entry->loc);
+            unsigned *declarations = pool->declarations.data;
+            declarations[pool->declarations.count++] = entry->resolved;
+        }
+    }
+    abi::host_resize(seen, 0);
+}

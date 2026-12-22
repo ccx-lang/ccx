@@ -1,0 +1,362 @@
+module ccx.ir_attributes;
+
+extern "C" void ir_meta_map_add(types::MetaMap *map, unsigned first, unsigned end, unsigned anchor, unsigned origin)
+{
+    reserve(&map->ranges, 1, sizeof(types::MetaMapRange), (source::Location){0});
+    types::MetaMapRange *ranges = map->ranges.data;
+    ranges[map->ranges.count++] = (types::MetaMapRange){first, end, anchor, origin};
+}
+
+static const char map_field_separator[] = " ";
+static const char map_line_end[] = "\n";
+
+extern "C" void ir_meta_map_add_loop(types::MetaBuffer *loops, const types::MetaPool *pool,
+                                     const char *function, unsigned header, types::MetaLoopRange range)
+{
+    if (!pool)
+        return;
+    unsigned id = origin(pool, header);
+    const types::MetaMapKey *key = source_key(pool, id);
+    if (!key || !key->ordinal || !name_matches(pool, key->symbol, function))
+        return;
+    const types::MetaNode *node = view_node(pool, id);
+    const types::MetaValue *loc = node ? source_field(pool, node, "loc") : nullptr;
+    if (!loc || loc->tag != types::META_LOCATION || !valid_map_string(pool, (unsigned)loc->a, 4294967295U))
+        return;
+    range.path = (unsigned)loc->a;
+    range.key = *key;
+    reserve(loops, 1, sizeof range, (source::Location){0});
+    types::MetaLoopRange *rows = loops->data;
+    rows[loops->count++] = range;
+}
+
+extern "C" void ir_meta_map_loops(const types::MetaPool *pool, const types::MetaBuffer *loops, types::uint64_t base,
+                                  void *writer, AppendAttribute append)
+{
+    const types::MetaLoopRange *rows = loops->data;
+    for (unsigned i = 0; i < loops->count; ++i) {
+        const types::MetaLoopRange *row = &rows[i];
+        types::uint64_t start = base + *row->function_offset;
+        append(writer, "loop ");
+        write_unsigned(writer, append, start + row->entry);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, start + row->first);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, start + row->head);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, start + row->end);
+        append(writer, map_field_separator);
+        write_bytes(pool, row->key.symbol, writer, append, 0, 1);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, row->key.ordinal);
+        append(writer, map_field_separator);
+        write_bytes(pool, row->path, writer, append, 0, 1);
+        append(writer, map_line_end);
+    }
+}
+
+extern "C" void ir_meta_map_rows(const types::MetaPool *pool, const types::MetaMap *map, types::uint64_t base,
+                                 void *writer, AppendAttribute append)
+{
+    if (map->path) {
+        append(writer, "module ");
+        write_bytes(pool, map->path, writer, append, 0, 1);
+        append(writer, map_line_end);
+    }
+    const types::MetaMapRange *ranges = map->ranges.data;
+    for (unsigned i = 0; i < map->ranges.count; ++i) {
+        const types::MetaMapRange *range = &ranges[i];
+        unsigned id = range->origin;
+        const types::MetaNode *entry = view_node(pool, id);
+        /* Follow the callee's origin. Experimental text IR nodes can form cycles.
+           Compare against a checkpoint that advances at exponentially spaced steps. */
+        unsigned checkpoint = id, span = 1, steps = 0;
+        while (entry && name_matches(pool, entry->kind, "x.inline_origin")) {
+            const types::MetaValue *source = source_field(pool, entry, "source");
+            id = source && source->tag == types::META_NODE ? (unsigned)source->a : 0;
+            if (id == checkpoint) {
+                entry = nullptr;
+                break;
+            }
+            if (++steps == span) {
+                checkpoint = id;
+                span *= 2;
+                steps = 0;
+            }
+            entry = view_node(pool, id);
+        }
+        if (!entry)
+            continue;
+        types::MetaMapKey key = {0};
+        if (name_matches(pool, entry->kind, "x.inline_source")) {
+            const types::MetaValue *symbol = source_field(pool, entry, "symbol");
+            const types::MetaValue *ordinal = source_field(pool, entry, "ordinal");
+            if (symbol && symbol->tag == types::META_STRING &&
+                valid_map_string(pool, (unsigned)symbol->a, types::NAME_SIZE - 1) &&
+                ordinal && ordinal->tag == types::META_INT && ordinal->a <= 4294967295U)
+                key = (types::MetaMapKey){(unsigned)symbol->a, (unsigned)ordinal->a};
+        } else {
+            const types::MetaMapKey *stored = source_key(pool, id);
+            if (stored)
+                key = *stored;
+        }
+        if (!key.symbol || !key.ordinal)
+            continue;
+        const types::MetaValue *loc = source_field(pool, entry, "loc");
+        if (!loc || loc->tag != types::META_LOCATION ||
+            !valid_map_string(pool, (unsigned)loc->a, 4294967295U))
+            continue;
+        write_unsigned(writer, append, base + range->first);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, base + range->end);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, range->anchor);
+        append(writer, map_field_separator);
+        write_bytes(pool, key.symbol, writer, append, 0, 1);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, key.ordinal);
+        append(writer, map_field_separator);
+        write_bytes(pool, (unsigned)loc->a, writer, append, 0, 1);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, loc->b >> 32);
+        append(writer, map_field_separator);
+        write_unsigned(writer, append, (unsigned)loc->b);
+        append(writer, map_line_end);
+    }
+}
+
+/* Reverse queries take a verified module at a pass boundary. The pool owns
+   the index and invalidates it on attachment edits and IR changes. */
+static const types::MetaIndex *indexed(const types::Module *m)
+{
+    types::MetaPool *pool = m->attributes;
+    if (!pool->index) {
+        pool->index = abi::host_resize(nullptr, sizeof *pool->index);
+        *pool->index = (types::MetaIndex){0};
+    }
+    types::MetaIndex *index = pool->index;
+    if (index->valid)
+        return index;
+    release_index(index);
+    index->kind_count = pool->bytes.slices.count;
+    index->locations = zero_index(pool->anchors.count, sizeof *index->locations);
+    index->kinds = zero_index(index->kind_count, sizeof *index->kinds);
+    index->node_anchors = zero_index(pool->nodes.count, sizeof *index->node_anchors);
+    index->node_users = zero_index(pool->nodes.count, sizeof *index->node_users);
+    index_locations(m, index->locations);
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
+    for (unsigned id = pool->anchors.count; id; --id) {
+        MetaIndexLinks links = {&index->links, index->node_anchors, id};
+        for (unsigned at = anchors[id - 1].first; at; at = rows[at - 1].next) {
+            const types::MetaAttachment *row = &rows[at - 1];
+            add_attribute_user(&index->links, index->kinds, row->kind, id);
+            visit_node_refs(pool, &row->value, &links, index_node_ref);
+        }
+    }
+    const types::MetaNode *nodes = pool->nodes.data;
+    for (unsigned id = pool->nodes.count; id; --id) {
+        const types::MetaNode *entry = &nodes[id - 1];
+        if (entry->discarded)
+            continue;
+        MetaIndexLinks links = {&index->links, index->node_users, id};
+        if (entry->parent)
+            index_node_ref(&links, entry->parent);
+        types::MetaValue fields = {types::META_RECORD, 0, entry->fields, 0};
+        visit_node_refs(pool, &fields, &links, index_node_ref);
+    }
+    index->valid = 1;
+    return index;
+}
+
+/* Function parameters have block (unsigned)-1. For operations and definitions,
+   index is the slot in the corresponding function table. */
+export int locate(const types::Module *m, unsigned id, types::MetaLocation *location)
+{
+    const types::MetaPool *pool = m->attributes;
+    if (!pool || entity(pool, id) == types::META_NO_ENTITY)
+        return 0;
+    *location = indexed(m)->locations[id - 1];
+    return location->entity != types::META_NO_ENTITY;
+}
+
+extern "C" int ir_meta_locate(const types::Module *m, unsigned id, types::MetaLocation *location)
+{
+    return locate(m, id, location);
+}
+
+/* Return the total count. Write at most limit IDs, in anchor order. */
+export unsigned find(const types::Module *m, unsigned kind, const types::MetaValue *match,
+                      unsigned *out, unsigned limit)
+{
+    const types::MetaPool *pool = m->attributes;
+    if (!pool || !kind || !pool->attachments.count)
+        return 0;
+    const types::MetaIndex *index = indexed(m);
+    if (kind > index->kind_count)
+        return 0;
+    const unsigned *edges = index->links.data;
+    unsigned count = 0;
+    for (unsigned at = index->kinds[kind - 1]; at; at = edges[at]) {
+        unsigned id = edges[at - 1];
+        if (match && abi::memcmp(match, get(pool, id, kind), sizeof *match))
+            continue;
+        if (out && count < limit)
+            out[count] = id;
+        count++;
+    }
+    return count;
+}
+
+typedef struct {
+    unsigned char *seen;
+    unsigned *ids;
+    unsigned count;
+} MetaNodeQueue;
+
+static void add_visible_node(void *state, unsigned id)
+{
+    MetaNodeQueue *queue = state;
+    if (id && !queue->seen[id - 1]) {
+        queue->seen[id - 1] = 1;
+        queue->ids[queue->count++] = id;
+    }
+}
+
+/* Include references through attached node fields, even through distinct cycles. */
+export unsigned users(const types::Module *m, unsigned node, unsigned *out, unsigned limit)
+{
+    const types::MetaPool *pool = m->attributes;
+    const types::MetaNode *entry = pool ? view_node(pool, node) : nullptr;
+    if (!entry || entry->discarded || !pool->attachments.count)
+        return 0;
+    const types::MetaIndex *index = indexed(m);
+    const unsigned *edges = index->links.data;
+    MetaNodeQueue queue = {0};
+    queue.seen = zero_index(pool->nodes.count, 1);
+    queue.ids = zero_index(pool->nodes.count, sizeof *queue.ids);
+    unsigned char *hits = zero_index(pool->anchors.count, 1);
+    add_visible_node(&queue, node);
+    for (unsigned i = 0; i < queue.count; ++i) {
+        unsigned id = queue.ids[i];
+        for (unsigned at = index->node_anchors[id - 1]; at; at = edges[at])
+            hits[edges[at - 1] - 1] = 1;
+        for (unsigned at = index->node_users[id - 1]; at; at = edges[at])
+            add_visible_node(&queue, edges[at - 1]);
+    }
+    unsigned count = 0;
+    for (unsigned i = 0; i < pool->anchors.count; ++i) {
+        if (!hits[i])
+            continue;
+        if (out && count < limit)
+            out[count] = i + 1;
+        count++;
+    }
+    abi::host_resize(hits, 0);
+    abi::host_resize(queue.ids, 0);
+    abi::host_resize(queue.seen, 0);
+    return count;
+}
+
+static int attachment_visible(const types::MetaPool *pool, const types::MetaAttachment *row, types::MetaPrint level)
+{
+    if (level == types::META_PRINT_ALL)
+        return 1;
+    const types::MetaAttachmentKind *kind = attachment_kind(pool, row->kind);
+    return kind && (kind->category == types::META_LOOP ||
+                    ((kind->category == types::META_ORIGIN || kind->category == types::META_EDGE_SOURCE) &&
+                     level == types::META_PRINT_ORIGIN));
+}
+
+static unsigned char *visible_nodes(const types::MetaPool *pool, types::MetaPrint level)
+{
+    MetaNodeQueue queue = {0};
+    queue.seen = abi::host_resize(nullptr, pool->nodes.count);
+    queue.ids = abi::host_resize(nullptr, pool->nodes.count * sizeof *queue.ids);
+    abi::memset(queue.seen, 0, pool->nodes.count);
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
+    for (unsigned i = 0; i < pool->anchors.count; ++i)
+        for (unsigned at = anchors[i].first; at; at = rows[at - 1].next)
+            if (attachment_visible(pool, &rows[at - 1], level))
+                visit_node_refs(pool, &rows[at - 1].value, &queue, add_visible_node);
+    const types::MetaNode *nodes = pool->nodes.data;
+    for (unsigned i = 0; i < queue.count; ++i) {
+        const types::MetaNode *entry = &nodes[queue.ids[i] - 1];
+        add_visible_node(&queue, entry->parent);
+        types::MetaValue fields = {types::META_RECORD, 0, entry->fields, 0};
+        visit_node_refs(pool, &fields, &queue, add_visible_node);
+    }
+    abi::host_resize(queue.ids, 0);
+    return queue.seen;
+}
+
+extern "C" void ir_write_attribute_nodes(const types::Module *m, types::MetaTextOutput *text,
+                                         void *writer, AppendAttribute append)
+{
+    const types::MetaPool *pool = m->attributes;
+    if (!pool || (!pool->nodes.count && !pool->attachments.count))
+        return;
+    text->pool = pool;
+    text->symbols = bound_symbols(m, nullptr);
+    if (!pool->nodes.count)
+        return;
+    const types::MetaNode *nodes = pool->nodes.data;
+    types::size_t size = pool->nodes.count * sizeof(unsigned);
+    unsigned *labels = abi::host_resize(nullptr, size);
+    unsigned *order = abi::host_resize(nullptr, size);
+    text->labels = labels;
+    unsigned char *visible = text->level == types::META_PRINT_ALL ? nullptr : visible_nodes(pool, text->level);
+    abi::memset(labels, 0, size);
+    const unsigned *declarations = pool->declarations.data;
+    unsigned count = 0;
+    for (unsigned i = 0; i < pool->declarations.count; ++i) {
+        unsigned id = declarations[i];
+        if (!nodes[id - 1].discarded && (!visible || visible[id - 1])) {
+            order[count] = id;
+            labels[id - 1] = ++count;
+        }
+    }
+    for (unsigned i = 0; i < pool->nodes.count; ++i)
+        if (!labels[i] && !nodes[i].discarded && (!visible || visible[i])) {
+            order[count] = i + 1;
+            labels[i] = ++count;
+        }
+    for (unsigned i = 0; i < count; ++i) {
+        const types::MetaNode *entry = &nodes[order[i] - 1];
+        append(writer, "\n!");
+        write_unsigned(writer, append, i + 1);
+        append(writer, entry->distinct ? " = distinct " : " = ");
+        write_bytes(pool, entry->kind, writer, append, 0, 0);
+        append(writer, " ");
+        unsigned parent = source_node(pool, entry->kind) ? entry->parent : 0;
+        const types::MetaMapKey *key = text->level >= types::META_PRINT_ORIGIN ? source_key(pool, order[i]) : nullptr;
+        write_record(pool, text->symbols, labels, entry->fields, parent, key, writer, append);
+        append(writer, "\n");
+    }
+    abi::host_resize(order, 0);
+    abi::host_resize(visible, 0);
+}
+
+extern "C" void ir_write_attachments(const types::MetaTextOutput *text, unsigned owner, int conditional,
+                                     void *writer, AppendAttribute append)
+{
+    const types::MetaPool *pool = text->pool;
+    if (!pool || !owner)
+        return;
+    const types::MetaAnchor *anchors = pool->anchors.data;
+    const types::MetaAttachment *rows = pool->attachments.data;
+    for (unsigned at = anchors[owner - 1].first; at; at = rows[at - 1].next) {
+        const types::MetaAttachment *row = &rows[at - 1];
+        /* Scalar layout hints have no nodes to mark in visible_nodes. */
+        if (!attachment_visible(pool, row, text->level) && !name_matches(pool, row->kind, "hint.cold") &&
+            !name_matches(pool, row->kind, loop_alignment_hint) && !name_matches(pool, row->kind, "prof.count") &&
+            !(conditional && name_matches(pool, row->kind, "hint.prob")))
+            continue;
+        append(writer, " !");
+        write_bytes(pool, row->kind, writer, append, 0, 0);
+        append(writer, "(");
+        write_value(pool, text->symbols, text->labels, &row->value, writer, append);
+        append(writer, ")");
+    }
+}
