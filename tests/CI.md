@@ -1,6 +1,6 @@
 # CI 测试矩阵
 
-目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
+目标为 `main` 的 Pull Request 和合并队列会触发 [CI](../.github/workflows/ci.yml)。CI 每周六 09:00 UTC 还对 `main` 完整运行一次，也可用 `gh workflow run ci.yml --ref BRANCH` 对任意分支手动运行。GitHub 的 macOS arm64 runner 容量不足，PR 的 macOS 任务常常排队数小时，最后因拿不到 runner 被取消，PR 因此无法合并。2026-12-22 起，PR 和合并队列不运行 macOS check、macOS 自举任务和发布演练，这些任务只在每周运行和手动运行中执行。macOS 特有的问题最晚在当周的运行中发现，不再逐个 PR 拦截。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，合并前手动运行一次。每周运行失败时，GitHub 通知最后修改定时设置的人，修复另提 PR。Change record 只在 PR 和合并队列中运行。推送到 `main` 不触发 CI：Ruleset 要求分支与 `main` 同步后才能合并，且没有绕过者，合并后的树就是 PR 中测试过的树。关闭这项要求或增加绕过者时，恢复 `push` 触发。同一分支有新推送时，CI 取消旧的运行。CI 调用可复用的 [Bootstrap](../.github/workflows/bootstrap.yml) 工作流重建被测提交。[Bootstrap each commit](../.github/workflows/bootstrap-commits.yml) 需要手动运行 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH`，`--ref` 让它使用分支上的工作流。它对分支相对 `main` 新增的 1 到 20 个提交逐一运行 Bootstrap 的五个任务。修改工作流、开发门禁或自举验证工具时，同步更新本文件。
 
 `gh workflow run bootstrap-commits.yml --ref BRANCH -f head=BRANCH -f x86-allocation=true` 只运行原生 x86-64 Linux 的分配评估，以 `--ref` 对应的提交为固定输入。该入口用同一份源码和宿主编译器对照无分配、R13/R14 分配及附带目标专用直接复制规则的三档。它执行 SysV 互链与各档的 `-O1` 三代自举，分别对相邻的两档配置做整数负载配对计时，并上传代码节大小、原始样本与筛选理由。 [评估脚本](../tools/benchmark_x86_allocation.sh)
 
@@ -101,6 +101,8 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 | 自举 | 目标平台 | 三代重建，Stage 2、Stage 3 与种子逐字节一致，进程边界，产物格式、依赖或签名，两代示例与错误诊断 | 每个自举目标的 Bootstrap 任务。x86-64 macOS 在 Intel runner 和 Rosetta 上各自举一次，以发现原生运行与转译运行的差异 | 不运行 |
 | 输出一致 | 宿主版与自举产物 | 同一 runner 上的宿主版与 Stage 3 为固定语料生成的产物和诊断逐字节一致，语料覆盖全部目标。各任务语料摘要相同 | 每个 Bootstrap 任务，以及汇总任务 | 不运行 |
 
+表中的 macOS check、macOS 自举任务和发布演练只在每周运行和手动运行中执行，PR 的 Compare outputs 只汇总三个 Linux 自举任务的语料。
+
 每个编译器二进制都为全部目标交叉生成产物。编译器回归核对这些产物是否正确，输出一致检查证明各平台生成的字节相同。因此产物正确性只需核对一处，执行交给对应的目标平台。自举任务中只用于生成种子和语料基准的宿主版，由输出一致检查覆盖。
 
 命令行兼容性用例随 `tests/check.sh` 验证各个编译器二进制。通用参数解析器的原生单测随 `native_test.sh` 运行，完整范围同时要求检出全部比较及分支变异。[参数解析用例](native/support/args.ccx)
@@ -123,7 +125,7 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 4. 同一编译器二进制的同一检查只放在一个任务中。在另一个二进制、系统或平台上重复运行时，按上表说明它依赖的对象。
 5. 移动、合并或删除检查时，在提交说明中写明原有效果由哪项检查承接。
 
-提交前运行的 `make quality` 覆盖测试质量、本机宿主版的编译器回归、本机系统行为，以及本机运行器可执行的目标。CI 补齐其他宿主系统、其他目标平台、自举和输出一致。日常的 `make check` 运行同样的回归脚本，原生单测只运行基线、测试框架行为和变异冒烟，设置 `CCX_NATIVE_SCOPE=full` 时也运行变异得分。`make quality` 不受 shell 中 `CCX_NATIVE_SCOPE` 和 `CCX_NATIVE_TARGET` 的影响，总是在宿主目标上运行完整范围。
+提交前运行的 `make quality` 覆盖测试质量、本机宿主版的编译器回归、本机系统行为，以及本机运行器可执行的目标。CI 补齐其他宿主系统、其他目标平台、自举和输出一致，其中 macOS 部分在每周运行和手动运行中补齐。日常的 `make check` 运行同样的回归脚本，原生单测只运行基线、测试框架行为和变异冒烟，设置 `CCX_NATIVE_SCOPE=full` 时也运行变异得分。`make quality` 不受 shell 中 `CCX_NATIVE_SCOPE` 和 `CCX_NATIVE_TARGET` 的影响，总是在宿主目标上运行完整范围。
 
 ## 当前任务矩阵
 
@@ -131,20 +133,20 @@ GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 �
 | --- | --- | --- | --- | --- | --- | --- |
 | Change record | CI | `ubuntu-24.04` | 无 | 校验变更片段，普通 PR 保留旧片段并新增片段。PR 中改动代码的提交须带有相符的性能记录。发布分支名须为 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N`，还核对同名 tag 是否已存在、源码版本和基线变更，合并标题缺少 PR 编号时经 GitHub API 查询。合并队列检查格式。`main` 要求同名检查通过并禁用 Rebase 合并 | 5 分钟 | 无 |
 | Linux quality | CI | `ubuntu-24.04-arm` | AArch64 原生运行，RV64 和 x86-64 经 QEMU 用户态运行。要求 `riscv64 aarch64 x86_64 clang` 运行器 | 完整 `make quality`：CCX 单元测试、自举工具单元测试、原生单测与 IR 变异、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统回归、Wasm 验证与执行、IR 指令回归、九个整数基准的校验值、线程计时和机器码回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的 20,000 次输入、预定义源码变异。随后用 Clang 20 构建宿主版，交叉生成 Windows 回归程序 | 30 分钟 | `linux-quality`：门禁日志、覆盖率报告。`windows-x64-programs`：PE 程序 |
-| macOS check | CI | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
+| macOS check | CI，每周和手动运行 | `macos-15`，Xcode 26.1 | ARM64 原生运行，x86-64 经 Rosetta 运行。要求 `macos-arm64 macos-x86_64 clang` 运行器 | 先运行 macOS 安装器文件锁与中断恢复测试，再运行宿主版 `make check`：`build/unit`、`check.sh`、两个 Mach-O 目标的 `macho.sh`、`elf_interop.sh`、`coff.sh`、`pe.sh`、`optimize.sh`，`installed_targets.sh`，以及设 `CCX_NATIVE_SCOPE=full` 的完整 `native_test.sh` | 30 分钟 | `macos-check`：检查日志、变异日志 |
 | Windows x64 PE execution | CI，在 Linux quality 之后运行 | `windows-2025` | x64 原生运行 | 运行 Linux quality 生成的 `imports`、`modules`、`mixed`、`dllimport`、`boolean`、`nullptr`、`empty_initializers`、`static_assertions`、`managed-heap` 和 `call-registers`，退出状态须为 42。`call-registers` 覆盖跨调用寄存器与 Windows 展开。`unreachable` 须以 `STATUS_ILLEGAL_INSTRUCTION` 终止 | 10 分钟 | 无 |
-| Bootstrap / Plan macOS runners | Bootstrap | `ubuntu-24.04` | 无 | 按 `INTEL_UNTIL` 生成 macOS 任务矩阵和应有的语料列表，见上文 | 5 分钟 | 无 |
+| Bootstrap / Plan macOS runners | Bootstrap | `ubuntu-24.04` | 无 | 按 `INTEL_UNTIL` 生成 macOS 任务矩阵和应有的语料列表。不运行 macOS 任务时，语料列表只含 Linux 任务，见上文 | 5 分钟 | 无 |
 | Bootstrap / Linux x86-64-linux-lp64 | Bootstrap | `ubuntu-24.04` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_linux.py`](../tools/bootstrap_linux.py) 在空 `PATH` 和 `strace` 下三代重建，只允许各代编译器运行。产物须为静态 ELF。Stage 2 与 Stage 3、种子逐字节一致。两代分别运行单文件模块、文本 IR、模块清单和错误输入诊断，以及 `bare_elf.sh`、`wasm.sh --compile-only` 和 `virt` 构建，两代的 `virt.elf` 与 `memory.wasm` 一致。[`output_corpus.py`](../tools/output_corpus.py) 要求宿主版与 Stage 3 的输出语料逐字节一致。Stage 3 也从仓库外验证安装布局，再以完整范围运行 `native_test.sh` | 30 分钟 | `corpus-ID-SHA`：语料清单与 Stage 3 摘要。`bootstrap-ID-SHA`：`bootstrap.log`、进程追踪、语料清单、变异日志 |
 | Bootstrap / Linux aarch64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 原生运行 | 同 x86-64，Stage 3 以基线范围运行 `native_test.sh` | 30 分钟 | 同 x86-64 |
 | Bootstrap / Linux riscv64-linux-lp64 | Bootstrap | `ubuntu-24.04-arm` | 各代编译器经 binfmt_misc 注册的 QEMU 运行 | 自举检查和输出语料及安装布局检查同 x86-64，不运行原生单测 | 45 分钟 | 同 x86-64 |
 | Bootstrap / Linux riscv64-linux-lp64 native tests | Bootstrap | `ubuntu-24.04-arm` | 测试程序经 QEMU 用户态运行 | 宿主版以完整范围驱动 `native_test.sh`，与 RV64 自举并行 | 45 分钟 | `bootstrap-ID-SHA`：变异日志 |
-| Bootstrap / macOS aarch64-macos-lp64 | Bootstrap | `macos-15` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_macos.py`](../tools/bootstrap_macos.py) 用 kqueue 追踪三代重建，编译器不得创建或执行其他进程。检查 Mach-O 的 CPU 类型。Stage 2 与 Stage 3 逐字节一致。两代分别检查依赖仅有 `libSystem`、通过 `codesign --verify`，并运行单文件模块、文本 IR、模块清单和错误输入诊断。Stage 3 运行 `make check` 中除 `build/unit` 外的全部脚本，Bootstrap 另从仓库外验证安装布局，其中 `native_test.sh` 为基线范围。宿主版与 Stage 3 的输出语料逐字节一致 | 45 分钟 | `corpus-ID-SHA`：同 Linux。`bootstrap-ID-SHA`：`bootstrap.log`、语料清单、变异日志 |
-| Bootstrap / macOS x86-64-macos-lp64 | Bootstrap | `macos-15` | 经 Rosetta 运行，工具先验证 Rosetta 转译 | 同 aarch64。`native_test.sh` 测试 x86-64 Mach-O 目标，Intel 任务退役前为基线范围，之后为完整范围 | 45 分钟 | 同 aarch64 |
-| Bootstrap / macOS x86-64-macos-lp64 Intel | Bootstrap | `macos-15-intel` | x86-64 原生运行。要求 `macos-x86_64 clang` 运行器。此任务从通过 SHA-256 校验的 LLVM 20.1.7 官方 x86-64 macOS 包提取 Clang、`llvm-readobj`、`llvm-objdump` 和 `llvm-nm`。其余 macOS 任务使用 Homebrew 的 `llvm@20` | 同 aarch64，`native_test.sh` 为完整范围。由 Compare outputs 要求通过，本身不是必需检查。`INTEL_UNTIL` 之后不再运行 | 45 分钟 | 同 aarch64 |
-| Bootstrap / Compare outputs | Bootstrap | `ubuntu-24.04` | 无 | 要求以上全部任务成功。下载各自举任务的语料，要求清单完全相同，且每个任务的 Stage 3 摘要等于清单中该目标编译器的摘要 | 10 分钟 | 无 |
-| Release rehearsal / Pack Stage 3 | CI，在 Bootstrap 后运行。真实发布和手动演练复用 | `ubuntu-24.04` | 无 | 用自举日志核对五个 Stage 3 摘要，打包并生成 SHA256SUMS | 10 分钟 | `release-packages-SHA` |
-| Release rehearsal / Test archive | CI，在打包后运行。真实发布和手动演练复用 | Linux x86-64、AArch64、经 QEMU 的 RV64、macOS ARM64 与 x86-64 | 对应目标执行，Intel 退役后 x86-64 在 Rosetta 上执行 | 从仓库外检查最终归档、运行版本命令并编译执行示例。正式版及预发布版在原生 runner 上另用本地归档验证安装脚本 | 10 分钟 | 无 |
+| Bootstrap / macOS aarch64-macos-lp64 | Bootstrap，每周和手动运行 | `macos-15` | 原生运行 | 宿主版交叉生成种子。[`bootstrap_macos.py`](../tools/bootstrap_macos.py) 用 kqueue 追踪三代重建，编译器不得创建或执行其他进程。检查 Mach-O 的 CPU 类型。Stage 2 与 Stage 3 逐字节一致。两代分别检查依赖仅有 `libSystem`、通过 `codesign --verify`，并运行单文件模块、文本 IR、模块清单和错误输入诊断。Stage 3 运行 `make check` 中除 `build/unit` 外的全部脚本，Bootstrap 另从仓库外验证安装布局，其中 `native_test.sh` 为基线范围。宿主版与 Stage 3 的输出语料逐字节一致 | 45 分钟 | `corpus-ID-SHA`：同 Linux。`bootstrap-ID-SHA`：`bootstrap.log`、语料清单、变异日志 |
+| Bootstrap / macOS x86-64-macos-lp64 | Bootstrap，每周和手动运行 | `macos-15` | 经 Rosetta 运行，工具先验证 Rosetta 转译 | 同 aarch64。`native_test.sh` 测试 x86-64 Mach-O 目标，Intel 任务退役前为基线范围，之后为完整范围 | 45 分钟 | 同 aarch64 |
+| Bootstrap / macOS x86-64-macos-lp64 Intel | Bootstrap，每周和手动运行 | `macos-15-intel` | x86-64 原生运行。要求 `macos-x86_64 clang` 运行器。此任务从通过 SHA-256 校验的 LLVM 20.1.7 官方 x86-64 macOS 包提取 Clang、`llvm-readobj`、`llvm-objdump` 和 `llvm-nm`。其余 macOS 任务使用 Homebrew 的 `llvm@20` | 同 aarch64，`native_test.sh` 为完整范围。由 Compare outputs 要求通过，本身不是必需检查。`INTEL_UNTIL` 之后不再运行 | 45 分钟 | 同 aarch64 |
+| Bootstrap / Compare outputs | Bootstrap | `ubuntu-24.04` | 无 | 要求以上全部任务成功，PR 中不运行的 macOS 任务除外。下载各自举任务的语料，要求清单完全相同，且每个任务的 Stage 3 摘要等于清单中该目标编译器的摘要 | 10 分钟 | 无 |
+| Release rehearsal / Pack Stage 3 | CI 的每周和手动运行，在 Bootstrap 后运行。真实发布和手动演练复用 | `ubuntu-24.04` | 无 | 用自举日志核对五个 Stage 3 摘要，打包并生成 SHA256SUMS | 10 分钟 | `release-packages-SHA` |
+| Release rehearsal / Test archive | CI 的每周和手动运行，在打包后运行。真实发布和手动演练复用 | Linux x86-64、AArch64、经 QEMU 的 RV64、macOS ARM64 与 x86-64 | 对应目标执行，Intel 退役后 x86-64 在 Rosetta 上执行 | 从仓库外检查最终归档、运行版本命令并编译执行示例。正式版及预发布版在原生 runner 上另用本地归档验证安装脚本 | 10 分钟 | 无 |
 
-CI 和发布工作流请求 Bootstrap 另外上传 `stage3-ID-SHA`，内含通过验证的编译器和自举日志。打包阶段等待 Compare outputs 通过，macOS x86-64 包使用 Rosetta 任务的产物。
+CI 的每周运行和手动运行以及发布工作流请求 Bootstrap 另外上传 `stage3-ID-SHA`，内含通过验证的编译器和自举日志。打包阶段等待 Compare outputs 通过，macOS x86-64 包使用 Rosetta 任务的产物。
 
-每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。提交中还没有 `tools/output_corpus.py` 时，Bootstrap 照常三代自举并运行原生单测，跳过语料比较和汇总。该提交的 `native_test.sh` 不接受 macOS 目标时，Rosetta 任务改测 runner 架构的目标。Ruleset 要求除 Plan macOS runners、Linux riscv64-linux-lp64 native tests 和 Intel 任务外的全部检查，这三项由 Compare outputs 要求通过。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。
+每个 Bootstrap 任务在摘要页记录三代编译器的 SHA-256。提交中还没有 `tools/output_corpus.py` 时，Bootstrap 照常三代自举并运行原生单测，跳过语料比较和汇总。该提交的 `native_test.sh` 不接受 macOS 目标时，Rosetta 任务改测 runner 架构的目标。Ruleset 要求 PR 中运行的检查：Change record、Linux quality、Windows x64 PE execution、三个 Linux 自举任务和 Compare outputs。Plan macOS runners 和 Linux riscv64-linux-lp64 native tests 由 Compare outputs 要求通过。macOS check 和 macOS 自举任务不在 PR 中运行，不是必需检查。固定种子的迁移、过渡种子和独立重建记录不在 CI 中，按 [AGENTS.md](../AGENTS.md#自举流程与迁移验收) 在对应环境执行并记录。

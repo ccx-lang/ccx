@@ -174,11 +174,11 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 - 在隔离环境运行门禁时，从拟提交的 Git tree 导出到干净目录，并在运行前核对两端的树哈希。覆盖复制源码会遗漏删除操作，使重命名前的文件继续参与测试。
 - 并行验证宿主版与自举产物时，为各自的回归导出独立目录。`ccx test` 在当前目录下写入 `build/test`，`native_test.sh` 会清理旧报告，可能删除另一条验证仍在使用的测试程序。
 - 门禁工具属于开发验证环境。自举仍须按设计独立运行，门禁可检查自举产物并运行语义测试。LLVM 覆盖率报告记录插桩宿主版的执行情况。
-- 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后补齐这两项，见下节。额外的跨平台执行、多平台三代自举和发布包验证由 CI 运行。定位 CI 失败时，可在对应平台单独复现故障。
+- 本地门禁只在宿主目标上运行原生单测，不含五个目标的三代自举。PR 的 CI 在每次推送后为 Linux 目标补齐这两项，macOS 目标由 CI 的每周运行和手动运行补齐，见下节。额外的跨平台执行、多平台三代自举和发布包验证由 CI 运行。定位 CI 失败时，可在对应平台单独复现故障。
 
 ## 推送与 PR
 
-每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](RELEASE.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
+每项改动在功能分支上进行，经 PR 合入 `main`。普通 PR 在 `changes/` 新增一个 Markdown 变更片段，按 `- 部分 | 类型 | 内容` 记录改动，并保留目标分支已有的所有片段。合并日期和 PR 编号由发布工具取得。仓库及 `main` 的 Ruleset 只允许 GitHub merge commit 和 squash merge，合并时保留提交标题中的 PR 编号。提交前可用 `python3 tools/changelog.py check --base origin/main` 检查。发布分支 `release/vX.Y.Z` 或 `release/vX.Y.Z-rc.N` 按[发布规则](RELEASE.md#变更记录)验证，免加片段。预发布保留已有片段，正式发布将片段汇总进版本小节后移除。每次推送后，CI 验证分支最新提交与 `main` 合并后的结果。macOS 任务和发布演练不在 PR 中运行，每周六对 `main` 运行一次。改动 Mach-O、Darwin 运行时、`bootstrap-macos.ccx` 或 macOS 任务时，合并前用 `gh workflow run ci.yml --ref BRANCH` 手动运行完整 CI。各任务的平台、内容、超时和产物见 [CI 测试矩阵](tests/CI.md)。新增、移动或删除检查时，按[检查分类与放置](tests/CI.md#检查分类与放置)确定它在本地门禁和 CI 中的位置，不得减少原有覆盖。
 
 推送钩子 `tools/hooks/pre-push` 检查推送分支从与 `origin/main` 的分叉点起的每个提交：改动代码的提交须带有相符的性能记录，结论符合分支类型，分支头提交的记录包含历史对比。钩子拒绝推送 `size-opt/` 分支、合并提交，以及同时改动代码和负载或门禁工具（`benchmarks/`、基准清单引用的测试模块、`tools/performance_*`、`tools/benchmark_pair.py`、`tools/benchmark_loops.py`、`tools/benchmark_bootstrap.py` 和 `tools/hooks/`）的分支。CI 的 Change record 任务用 PR 基线修订版中的检查工具运行同样的检查，`--no-verify` 只能跳过本地钩子。
 
@@ -189,11 +189,11 @@ PR 标题遵循[提交标题格式](#提交格式与规范)，只写一个主范
 | CI 任务 | 内容 |
 | --- | --- |
 | Change record | 校验 PR 的变更片段和代码提交的性能记录，发布分支另验版本和发布说明 |
-| Release rehearsal | 自举和输出比对通过后打包五个 Stage 3，并在对应平台验证归档 |
+| Release rehearsal | 每周和手动运行：自举和输出比对通过后打包五个 Stage 3，并在对应平台验证归档 |
 | Linux quality | AArch64 Ubuntu 上的完整 `make quality`，RV64 与 x86-64 产物经 QEMU 用户态运行 |
-| macOS check | 两个 Mach-O 目标的 `make check`，x86-64 经 Rosetta 运行 |
+| macOS check | 每周和手动运行：两个 Mach-O 目标的 `make check`，x86-64 经 Rosetta 运行 |
 | Windows x64 PE execution | 运行 Linux 任务交叉生成的 PE 回归程序 |
-| Bootstrap | 三个 Linux 目标和两个 macOS 目标从种子三代重建，x86-64 macOS 在 Intel runner 和 Rosetta 上各一次。比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，比较宿主版与 Stage 3 的输出语料并跨任务汇总，按 CI 测试矩阵运行原生单测和 macOS Stage 3 的回归 |
+| Bootstrap | 三个 Linux 目标从种子三代重建，两个 macOS 目标在每周和手动运行中重建，x86-64 macOS 在 Intel runner 和 Rosetta 上各一次。比较 Stage 2 与 Stage 3，检查进程边界、产物依赖和两代语义，比较宿主版与 Stage 3 的输出语料并跨任务汇总，按 CI 测试矩阵运行原生单测和 macOS Stage 3 的回归 |
 
 1. 从 `main` 创建功能分支。首个可评审提交通过 `make quality` 后推送，随即创建目标为 `main` 的草稿 PR。此后推送前确认该分支仍有开放 PR。
 2. 每个提交照常先通过本地门禁，不必每个提交都推送并等待 CI。CI 只验证推送时分支的最新提交，同一分支的新推送会取消尚未结束的运行。某个提交较重要、不希望它的问题与后续提交混在一起时，推送到该提交为止，用 `gh pr checks --watch` 等到 CI 结果再推送后续提交。每次推送后确认最新提交的检查已经启动，与 `main` 冲突的 PR 不会触发 CI。

@@ -1,0 +1,1 @@
+- 开发流程 | 改进 | PR 和合并队列的 CI 不再运行 macOS check、macOS 自举任务和发布演练。这些任务改为每周六对 `main` 完整运行一次，也可用 `gh workflow run ci.yml --ref BRANCH` 对任意分支手动运行，macOS 特有的问题最晚在当周发现。

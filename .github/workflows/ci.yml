@@ -7,6 +7,11 @@ on:
     branches: [main]
   merge_group:
     types: [checks_requested]
+  # macOS runners are scarce, so pull requests leave the macOS jobs and the release rehearsal
+  # to a weekly run of main and to manual runs, which may name any branch. See tests/CI.md.
+  schedule:
+    - cron: '0 9 * * 6'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,6 +23,7 @@ concurrency:
 jobs:
   change-record:
     name: Change record
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -112,6 +118,7 @@ jobs:
 
   macos:
     name: macOS check
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -160,11 +167,13 @@ jobs:
     uses: ./.github/workflows/bootstrap.yml
     with:
       ref: ${{ github.sha }}
-      release-artifacts: true
+      release-artifacts: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+      macos: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
   release-rehearsal:
     name: Release rehearsal
     needs: bootstrap
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/package-release.yml
     with:
       ref: ${{ github.sha }}
