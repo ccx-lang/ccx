@@ -1,0 +1,1 @@
+- 开发流程 | 改进 | CI 提前停用 Intel macOS 任务，x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 运行。x86-64 Mach-O 的完整原生单测改由宿主版在与自举并行的任务中执行，正式版本不再在 Intel runner 上验证 x86-64 macOS 包的安装脚本。

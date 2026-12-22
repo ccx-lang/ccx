@@ -18,62 +18,11 @@ on:
         description: Bootstrap the macOS targets; pull requests leave them to the weekly run
         type: boolean
         default: true
-    outputs:
-      intel-runner:
-        description: macOS runner for x86-64 package verification
-        value: ${{ jobs.plan.outputs.intel-runner }}
 
 permissions:
   contents: read
 
 jobs:
-  plan:
-    name: Plan macOS runners
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      macos: ${{ steps.plan.outputs.macos }}
-      corpora: ${{ steps.plan.outputs.corpora }}
-      intel-runner: ${{ steps.plan.outputs.intel-runner }}
-    steps:
-      - name: Choose the x86-64 macOS runners
-        id: plan
-        env:
-          # macos-15-intel is GitHub's last x86-64 macOS image and retires around August 2027.
-          # From this date the Intel job no longer starts, so a retired label cannot leave it
-          # queued, and the Rosetta job takes over the full native tests. Move the date before
-          # the first brownout that GitHub announces. See tests/CI.md.
-          INTEL_UNTIL: '2027-07-01'
-          MACOS: ${{ inputs.macos }}
-        shell: python3 {0}
-        run: |
-          import datetime, json, os
-          intel = datetime.datetime.now(datetime.timezone.utc).date().isoformat() < os.environ["INTEL_UNTIL"]
-          both = "macos-arm64 macos-x86_64 clang"
-          macos = [
-              # Each name is a required check: Bootstrap / macOS NAME.
-              {"name": "aarch64-macos-lp64", "id": "macos-aarch64-macos-lp64", "runner": "macos-15",
-               "target": "aarch64-macos-lp64", "native-target": "", "native-scope": "baseline", "require": both},
-              {"name": "x86-64-macos-lp64", "id": "macos-x86-64-macos-lp64-rosetta", "runner": "macos-15",
-               "target": "x86-64-macos-lp64", "native-target": "x86-64-macos-lp64",
-               "native-scope": "baseline" if intel else "full", "require": both},
-          ]
-          if intel:
-              macos.append({"name": "x86-64-macos-lp64 Intel", "id": "macos-x86-64-macos-lp64-intel",
-                            "runner": "macos-15-intel", "target": "x86-64-macos-lp64", "native-target": "",
-                            "native-scope": "full", "require": "macos-x86_64 clang"})
-          else:
-              print(f"::warning::macos-15-intel was due to retire on {os.environ['INTEL_UNTIL']}. The Rosetta "
-                    "job runs the full x86-64 Mach-O native tests; remove the Intel job as tests/CI.md describes.")
-          linux = ["linux-x86-64-linux-lp64", "linux-aarch64-linux-lp64", "linux-riscv64-linux-lp64"]
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write("intel-runner=" + ("macos-15-intel" if intel else "macos-15") + "\n")
-              output.write(f"macos={json.dumps({'include': macos})}\n")
-              # Without the macOS jobs only the Linux jobs upload corpora.
-              uploaded = [job["id"] for job in macos] if os.environ["MACOS"] == "true" else []
-              output.write(f"corpora={' '.join([*linux, *uploaded])}\n")
-          print(json.dumps(macos, indent=2))
-
   linux:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -221,13 +170,37 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.name }}
-    needs: plan
     if: ${{ inputs.macos }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.macos) }}
+      matrix:
+        include:
+          # Pull requests skip these jobs; the weekly and manual CI runs run them. Both bootstraps
+          # run on Apple silicon: x86-64 runs through Rosetta, and Stage 3 drives the native tests
+          # at the baseline scope.
+          - name: aarch64-macos-lp64
+            id: macos-aarch64-macos-lp64
+            target: aarch64-macos-lp64
+            bootstrap: true
+            native-target: ''
+            native-scope: baseline
+          - name: x86-64-macos-lp64
+            id: macos-x86-64-macos-lp64-rosetta
+            target: x86-64-macos-lp64
+            bootstrap: true
+            native-target: x86-64-macos-lp64
+            native-scope: baseline
+          # The full x86-64 Mach-O native tests run through Rosetta beside the bootstrap; macOS
+          # check runs them for arm64. The corpus comparison shows that Stage 3 and the host build
+          # agree, so the faster host build drives them.
+          - name: x86-64-macos-lp64 native tests
+            id: macos-x86-64-macos-lp64-native
+            target: x86-64-macos-lp64
+            bootstrap: false
+            native-target: x86-64-macos-lp64
+            native-scope: full
     env:
       # The runner's default Xcode 16.4 SDK exposes MAX_INPUT to a pinned host seed.
       DEVELOPER_DIR: /Applications/Xcode_26.1.app/Contents/Developer
@@ -250,33 +223,14 @@ jobs:
             echo '::notice::This commit predates tools/output_corpus.py, so its outputs are not compared.'
             echo corpus=false >> "$GITHUB_OUTPUT"
           fi
-      - name: Install LLVM and verify Rosetta on Apple silicon
+      - name: Install LLVM and verify Rosetta
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
-          # Homebrew stopped building Intel macOS bottles in September 2026, so brew would build
-          # llvm@20 and its build tools from source and exceed the timeout. Intel runners use
-          # the last official x86-64 macOS package of LLVM 20 instead.
-          LLVM_X64: LLVM-20.1.7-macOS-X64
-          LLVM_X64_SHA256: ccf82ffe7e136ee49659cb57157856a7963d0950fac3d05aabba0db75bfba26f
         run: |
           uname -m
           xcodebuild -version
-          if [ "$(uname -m)" = x86_64 ]; then
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" \
-              "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/$LLVM_X64.tar.xz"
-            echo "$LLVM_X64_SHA256  $RUNNER_TEMP/llvm.tar.xz" | shasum -a 256 -c -
-            # Keep the driver, its resource directory and the object tools used by the tests together.
-            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP" "$LLVM_X64/bin/clang" \
-              "$LLVM_X64/bin/clang-20" "$LLVM_X64/bin/llvm-readobj" "$LLVM_X64/bin/llvm-objdump" \
-              "$LLVM_X64/bin/llvm-nm" "$LLVM_X64/lib/clang"
-            rm "$RUNNER_TEMP/llvm.tar.xz"
-            clang="$RUNNER_TEMP/$LLVM_X64/bin/clang"
-            # Homebrew's LLVM names the SDK in a configuration file. The release package has none.
-            echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          else
-            brew install llvm@20
-            clang="$(brew --prefix llvm@20)/bin/clang"
-          fi
+          brew install llvm@20
+          clang="$(brew --prefix llvm@20)/bin/clang"
           llvm_bin=$(dirname "$clang")
           for tool in llvm-readobj llvm-objdump llvm-nm; do
             if [ ! -x "$llvm_bin/$tool" ]; then
@@ -293,20 +247,18 @@ jobs:
           echo "CCX_TEST_CLANG=$clang" >> "$GITHUB_ENV"
           echo "CCX_MACHO_CLANG=$clang" >> "$GITHUB_ENV"
           echo "CCX_LLVM_OBJDUMP=$llvm_bin/llvm-objdump" >> "$GITHUB_ENV"
-          if [ "$(uname -m)" = arm64 ] && ! arch -x86_64 /usr/bin/true; then
+          if ! arch -x86_64 /usr/bin/true; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
           arch -x86_64 /usr/bin/true
-      - name: Build the host compiler and the seed
-        run: |
-          make ccx
-          mkdir -p build/bootstrap
-          ./ccx build bootstrap-macos.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
+      - name: Build the host compiler
+        run: make ccx
       - name: Rebuild three generations
+        if: ${{ matrix.bootstrap }}
         env:
           CCX_NATIVE_TARGET: ${{ matrix.native-target }}
           CCX_NATIVE_SCOPE: ${{ matrix.native-scope }}
-          CCX_REQUIRE_RUNNERS: ${{ matrix.require }}
+          CCX_REQUIRE_RUNNERS: macos-arm64 macos-x86_64 clang
         run: |
           # tests/native_test.sh of earlier commits rejects macOS targets before running any test.
           # Those commits test the target of the runner's architecture, as their own CI did.
@@ -319,30 +271,51 @@ jobs:
                 ;;
             esac
           fi
+          mkdir -p build/bootstrap
+          ./ccx build bootstrap-macos.ccx --target-file="targets/$TARGET.target" -o build/bootstrap/seed
           python3 tools/bootstrap_macos.py build/bootstrap/seed "$OUTPUT" --target "$TARGET"
       - name: Compare the outputs of the host build and Stage 3
-        if: ${{ steps.commit.outputs.corpus == 'true' }}
+        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
         run: python3 tools/output_corpus.py job ./ccx "$OUTPUT/ccx-stage3" "$TARGET" build/corpus
       - name: Upload the output corpus
-        if: ${{ steps.commit.outputs.corpus == 'true' }}
+        if: ${{ matrix.bootstrap && steps.commit.outputs.corpus == 'true' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: corpus-${{ matrix.id }}-${{ inputs.ref }}
           path: build/corpus/upload
           if-no-files-found: error
       - name: Verify installed target lookup
+        if: ${{ matrix.bootstrap }}
         run: |
           if [ -f tests/installed_targets.sh ]; then
             sh tests/installed_targets.sh "$OUTPUT/ccx-stage3"
           fi
+      - name: Run native tests
+        if: ${{ !matrix.bootstrap }}
+        env:
+          CCX_NATIVE_TARGET: ${{ matrix.native-target }}
+          CCX_NATIVE_SCOPE: ${{ matrix.native-scope }}
+          CCX_REQUIRE_RUNNERS: macos-x86_64 clang
+        run: |
+          # tests/native_test.sh of earlier commits rejects macOS targets before running any test.
+          # macOS check runs their native tests for the runner's architecture.
+          probe=$(sh tests/native_test.sh /nonexistent/ccx 2>&1 || true)
+          case $probe in
+            *"unsupported CCX_NATIVE_TARGET"*)
+              echo "::notice::tests/native_test.sh of this commit rejects $CCX_NATIVE_TARGET, so no x86-64 Mach-O native tests run."
+              exit 0
+              ;;
+          esac
+          sh tests/native_test.sh ./ccx
       - name: Record stage digests
+        if: ${{ matrix.bootstrap }}
         run: |
           {
             printf '### %s on %s\n\n| Stage | SHA-256 |\n| --- | --- |\n' "$TARGET" "$(uname -m)"
             sed -n 's/^stage \([123]\) \([0-9a-f]*\)$/| \1 | `\2` |/p' "$OUTPUT/bootstrap.log"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve verified Stage 3
-        if: ${{ inputs.release-artifacts }}
+        if: ${{ matrix.bootstrap && inputs.release-artifacts }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: stage3-${{ matrix.id }}-${{ inputs.ref }}
@@ -365,7 +338,7 @@ jobs:
   # that all host builds and Stage 3 compilers wrote the same corpus.
   compare:
     name: Compare outputs
-    needs: [plan, linux, macos]
+    needs: [linux, macos]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -394,19 +367,21 @@ jobs:
       - name: Compare the corpora and Stage 3 digests
         if: ${{ steps.commit.outputs.corpus == 'true' }}
         env:
-          CORPORA: ${{ needs.plan.outputs.corpora }}
+          # Every bootstrap job that ran uploads a corpus; the native test jobs do not.
+          CORPORA: >-
+            linux-x86-64-linux-lp64 linux-aarch64-linux-lp64 linux-riscv64-linux-lp64
+            ${{ inputs.macos && 'macos-aarch64-macos-lp64 macos-x86-64-macos-lp64-rosetta' || '' }}
           REF: ${{ inputs.ref }}
         run: |
           set --
           for id in $CORPORA; do
             set -- "$@" "corpus-$id-$REF"
           done
-          [ "$#" -gt 0 ] || { echo '::error::the plan job listed no corpora'; exit 1; }
           python3 tools/output_corpus.py aggregate build/corpora "$@"
       - name: Require every bootstrap job
         if: ${{ !cancelled() }}
         env:
-          RESULTS: plan=${{ needs.plan.result }} linux=${{ needs.linux.result }} macos=${{ needs.macos.result }}
+          RESULTS: linux=${{ needs.linux.result }} macos=${{ needs.macos.result }}
           MACOS: ${{ inputs.macos }}
         run: |
           status=0
