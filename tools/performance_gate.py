@@ -37,8 +37,8 @@ from benchmark_pair import HostLoad, LinuxLoad, cpu_availability, measurement, m
 import performance_build as build
 from performance_build import FROZEN_REVISION, BuildError
 import performance_records as records
-from performance_verdict import (COMPILE_ROUNDS, EXIT_CODES, LAYOUTS, ROUNDS, confirm, confirm_compile, judge_case,
-                                 judge_compile, overall, percent, size_status, trimmed_mean)
+from performance_verdict import (COMPILE_ROUNDS, EXIT_CODES, LAYOUTS, OUTLIER_PASSES, ROUNDS, confirm, confirm_compile,
+                                 judge_case, judge_compile, lone_outlier, overall, percent, size_status, trimmed_mean)
 
 ROOT = Path(__file__).resolve().parent.parent
 VARIANT_CASES = (
@@ -789,9 +789,10 @@ def gate(args, workspace, measure, run, report, log):
         return units
 
     results = {}
+    main_units = units_for(timed, set(history_of), True, True) if timed else []
     if timed:
         log(f"measuring {len(timed)} cases in {LAYOUTS} layouts for {ROUNDS} rounds")
-        results = timed_units(units_for(timed, set(history_of), True, True), images, ROUNDS, sample_ms, kept["main"])
+        results = timed_units(main_units, images, ROUNDS, sample_ms, kept["main"])
 
     def verdicts(results, shifts, history_names):
         case_verdicts, history_verdicts = {}, {}
@@ -817,7 +818,40 @@ def gate(args, workspace, measure, run, report, log):
                    {"status": "neutral", "reason": "nothing timed"})
         return case_verdicts, history_verdicts, control
 
-    case_verdicts, history_verdicts, control = verdicts(results, shifts, set(history_of))
+    too_noisy = lambda verdict: verdict["status"] == "unreliable" and verdict.get("reason") == "too noisy"
+
+    def remeasured(results, units, images, shifts, history_names, kept):
+        """The verdicts of RESULTS once the lone outlier pair of each comparison judged too noisy is measured
+        again, in at most OUTLIER_PASSES passes. A pass measures each unit with an outlier once more and
+        judges every comparison again; the pair it replaces stays in KEPT, excluded as an outlier."""
+        judged = verdicts(results, shifts, history_names)
+        labels = dict(units)
+        for _ in range(OUTLIER_PASSES):
+            cases, history, control = judged
+            noisy = [("main", name, "candidate", "base") for name, verdict in cases.items() if too_noisy(verdict)]
+            noisy += [("main", name, "candidate", f"history {history_of[name]}")
+                      for name, verdict in history.items() if too_noisy(verdict)]
+            if too_noisy(control):
+                noisy.append(("control", CONTROL_CASE[0], "control", "base"))
+            again = {}
+            for kind, case, numerator, denominator in noisy:
+                valid = [[pair for pair in results.get((kind, case, layout), []) if not pair["excluded"]]
+                         for layout in range(LAYOUTS)]
+                found = lone_outlier([ratios(pairs, numerator, denominator) for pairs in valid])
+                if found and (kind, case, found[0]) not in again:
+                    layout, index = found
+                    valid[layout][index]["excluded"].append("outlier")
+                    again[(kind, case, layout)] = labels[(kind, case, layout)]
+            if not again:
+                break
+            log(f"measuring {len(again)} outlier pair{'s' if len(again) > 1 else ''} again")
+            for key, pairs in timed_units(list(again.items()), images, 1, sample_ms, kept).items():
+                results.setdefault(key, []).extend(pairs)
+            judged = verdicts(results, shifts, history_names)
+        return judged
+
+    case_verdicts, history_verdicts, control = remeasured(results, main_units, images, shifts, set(history_of),
+                                                          kept["main"])
     for name, verdict in case_verdicts.items():
         reference = [] if identical else ratios(results.get(("main", name, 0), []), "candidate", "reference")
         verdict["reference_percent"] = percent(trimmed_mean(reference)) if reference else None
@@ -837,9 +871,10 @@ def gate(args, workspace, measure, run, report, log):
             second_images["base"] = second_images["candidate"]
         second_shifts = [entry["shift"] for entry in second_info["base"]]
         selected = [name for name in names if name in retest | retest_history]
-        second = timed_units(units_for(selected, retest_history, False, False), second_images, ROUNDS, sample_ms,
-                             kept["confirm"])
-        second_cases, second_history, _ = verdicts(second, second_shifts, retest_history)
+        second_units = units_for(selected, retest_history, False, False)
+        second = timed_units(second_units, second_images, ROUNDS, sample_ms, kept["confirm"])
+        second_cases, second_history, _ = remeasured(second, second_units, second_images, second_shifts,
+                                                     retest_history, kept["confirm"])
         for name in retest:
             case_verdicts[name] = confirm(case_verdicts[name], second_cases[name]) | {
                 "reference_percent": case_verdicts[name]["reference_percent"]}

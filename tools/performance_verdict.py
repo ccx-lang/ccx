@@ -8,7 +8,7 @@ that one layout far from the others cannot widen the interval enough to hide a s
 """
 
 import math
-from statistics import mean, stdev
+from statistics import mean, median, stdev
 
 LAYOUTS = 8
 ROUNDS = 3
@@ -20,6 +20,14 @@ MIN_IMPROVEMENT = 0.01
 MAX_NOISE = 0.01
 MAX_COMPILE_NOISE = 0.02
 LAYOUT_SENSITIVE = 0.01
+# A comparison judged too noisy has a pair measured again, at most OUTLIER_PASSES times, when that pair
+# alone is more than OUTLIER from its layout's median and the other pairs are quiet: their half-width is
+# at most OUTLIER_QUIET. In the records up to 2026-12-22, the four comparisons judged too noisy each had
+# one pair 10% to 14% away, and 0.16% to 0.42% without it; the median of the other comparisons is 0.22%.
+# Noise spread over all pairs either puts several pairs that far away or leaves the others noisy too.
+OUTLIER = 0.05
+OUTLIER_QUIET = MAX_NOISE / 2
+OUTLIER_PASSES = 2
 # Share of the layouts dropped from each end before the interval across layouts.
 LAYOUT_TRIM = 0.2
 SIZE_O1_REDUCTION = 0.01
@@ -92,6 +100,22 @@ def noise_half_width(groups):
         return None
     squares = sum((value - mean(group)) ** 2 for group in groups for value in group)
     return T_975[len(groups) - 2] * math.sqrt(squares / freedom) / math.sqrt(sum(map(len, groups)))
+
+
+def lone_outlier(layouts):
+    """(layout, index) of the only ratio more than OUTLIER from its layout's median, among the layouts with
+    at least three ratios, when the half-width of the other ratios is at most OUTLIER_QUIET; otherwise
+    None. Rounds of one layout differ only by noise, so one ratio far from quiet others points to a pair
+    that the host disturbed. Several such ratios, or noisy others, are noise that measuring a pair again
+    must not trim away."""
+    found = [(number, index) for number, ratios in enumerate(layouts) if len(ratios) >= 3
+             for index, ratio in enumerate(ratios) if abs(ratio - median(ratios)) > math.log(1 + OUTLIER)]
+    if len(found) != 1:
+        return None
+    number, index = found[0]
+    others = [ratios[:index] + ratios[index + 1:] if at == number else ratios for at, ratios in enumerate(layouts)]
+    noise = noise_half_width([ratios for ratios in others if len(ratios) >= MIN_LAYOUT_PAIRS])
+    return found[0] if noise is not None and noise <= math.log(1 + OUTLIER_QUIET) else None
 
 
 def judge_case(layouts):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check the performance gate's orchestration with a fake workspace and fake timings: the round
-plan, the C reference, confirmation, checksums, short kernels, busy hosts and pairs measured again,
+plan, the C reference, confirmation, checksums, short kernels, busy hosts, pairs and outliers measured again,
 interrupts, records and the historical, compile time and size verdicts."""
 
 from collections import Counter
@@ -27,7 +27,7 @@ from performance_build import BuildError, FROZEN_REVISION
 from performance_gate import (GATE_CASES, GateFailure, HostBusy, Pace, Workspace, default_jobs, main, measure_compile,
                               measure_units, plan_round, run_jobs, summary)
 from performance_records import validate_record
-from performance_verdict import COMPILE_ROUNDS, LAYOUTS, ROUNDS
+from performance_verdict import COMPILE_ROUNDS, LAYOUTS, OUTLIER_PASSES, ROUNDS
 
 
 def object_id(text):
@@ -209,11 +209,17 @@ class FakeWorkspace:
 
 
 class Timing:
-    """Fake measurement: SLOWER maps (side, case) to a relative change of the thread CPU time."""
+    """Fake measurement: SLOWER maps (side, case) to a relative change of the thread CPU time. SPIKES maps
+    (side, case, layout) to the extra relative changes of its first samples, one each, and ON_SAMPLE maps
+    (side, case, layout, n) to an action taken as sample n of that layout begins, counted from 0."""
 
     def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=(), noise=.0005,
-                 stalled_calls=None, on_call=None):
+                 stalled_calls=None, on_call=None, spikes=None, on_sample=None):
         self.noise = noise
+        self.spikes = {key: list(changes) for key, changes in (spikes or {}).items()}
+        self.on_sample = on_sample or {}
+        self.seen = Counter()
+        self.spike_lock = threading.Lock()
         # Actions to take when the sample of each number, counted from 1, begins.
         self.on_call = on_call or {}
         self.stalled = set(stalled)
@@ -237,11 +243,19 @@ class Timing:
         self.times.append(time.monotonic())
         if len(self.calls) in self.on_call:
             self.on_call[len(self.calls)]()
+        layout = int(image.name.split("-layout-")[1]) if "-layout-" in image.name else None
+        with self.spike_lock:
+            number = self.seen[(side, case, layout)]
+            self.seen[(side, case, layout)] += 1
+            changes = self.spikes.get((side, case, layout))
+            spike = changes.pop(0) if changes else 0
+        if (side, case, layout, number) in self.on_sample:
+            self.on_sample[(side, case, layout, number)]()
         if self.interrupt_after is not None and len(self.calls) > self.interrupt_after:
             raise KeyboardInterrupt
         jitter = random.uniform(-self.noise, self.noise)
         kernel = self.kernel.get(case, 10_000_000) if isinstance(self.kernel, dict) else self.kernel
-        ns = round(kernel * (1 + self.slower.get((side, case), 0) + jitter))
+        ns = round(kernel * (1 + self.slower.get((side, case), 0) + jitter) * (1 + spike))
         checksum = self.checksum.get((side, case), 42)
         stalled = (side, case) in self.stalled and self.stalled_calls != 0
         if stalled and self.stalled_calls is not None:
@@ -820,6 +834,109 @@ class GateTest(unittest.TestCase):
         warmup = report["samples"]["warmup"]
         self.assertEqual(warmup[0]["excluded"], ["too few CPU ticks"])
         self.assertEqual(sorted(pair["unit"][1] for pair in warmup if not pair["excluded"]), ["sort", "vm"])
+
+    def outlier_pairs(self, report, part="main"):
+        return [pair["unit"] for pair in report["samples"][part] if pair["excluded"] == ["outlier"]]
+
+    def test_outlier_pair_of_a_noisy_case_is_measured_again(self):
+        # One pair of vm runs 15% slow in layout 3 and its other pairs are steady: that alone makes vm too
+        # noisy, so the gate measures the pair's unit once more and judges vm on the new pair.
+        timing = Timing(spikes={("candidate", "vm", 3): [.15]})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(self.outlier_pairs(report), [["main", "vm", 3]])
+        self.assertEqual(Counter(case for side, case in timing.calls if side == "candidate")["vm"],
+                         1 + ROUNDS * LAYOUTS + 1)
+        self.assertIn("outlier 1", self.output)
+        self.assertIn("measuring 1 outlier pair again", self.log)
+        vm = report["cases"][0]
+        self.assertEqual((vm["name"], vm["status"], vm["layouts"][3]["excluded"]), ("vm", "neutral", 1))
+
+    def test_fast_outlier_pair_is_measured_again_too(self):
+        timing = Timing(spikes={("base", "vm", 5): [.15]})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(self.outlier_pairs(report), [["main", "vm", 5]])
+
+    def test_outlier_pair_of_a_neutral_case_is_kept(self):
+        # An 8% pair leaves vm under the noise limit, so nothing is measured again.
+        timing = Timing(spikes={("candidate", "vm", 3): [.08]})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(self.outlier_pairs(report), [])
+        self.assertEqual(Counter(case for side, case in timing.calls if side == "candidate")["vm"],
+                         1 + ROUNDS * LAYOUTS)
+
+    def test_two_disturbed_pairs_are_not_measured_again(self):
+        # Two pairs 15% slow in different layouts are noise, not one disturbed pair, so vm stays too noisy.
+        timing = Timing(spikes={("candidate", "vm", 3): [.15], ("candidate", "vm", 5): [.15]})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(report["cases"][0]["reason"], "too noisy")
+        self.assertEqual(self.outlier_pairs(report), [])
+
+    def test_noise_spread_over_all_pairs_stays_unreliable(self):
+        # 4% noise in every sample puts several pairs far from their layouts' medians, so measuring pairs
+        # again cannot trim the noise away: the case stays too noisy.
+        timing = Timing(noise=.04)
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(report["cases"][0]["reason"], "too noisy")
+        for part in ("main", "confirm"):
+            again = Counter(map(tuple, self.outlier_pairs(report, part)))
+            self.assertLessEqual(max(again.values(), default=0), OUTLIER_PASSES)
+        self.assertLessEqual(len([pair for pair in report["samples"]["main"] if pair["unit"][1] == "vm"]),
+                             ROUNDS * LAYOUTS + OUTLIER_PASSES * LAYOUTS)
+
+    def test_outlier_pair_of_the_control_is_measured_again(self):
+        timing = Timing(spikes={("control", "fib", 2): [.15]})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(report["control"]["status"], "neutral")
+        self.assertEqual(self.outlier_pairs(report), [["control", "fib", 2]])
+
+    def test_outlier_pair_of_a_historical_comparison_is_measured_again(self):
+        self.workspace.best = {"vm": "best"}
+        timing = Timing(spikes={("best", "vm", 4): [.15]})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        [comparison] = report["history"]["comparisons"]
+        self.assertEqual(comparison["cases"][0]["status"], "neutral")
+        self.assertEqual(self.outlier_pairs(report), [["main", "vm", 4]])
+
+    def test_outlier_pair_of_a_retest_is_measured_again(self):
+        # sort is 3% slower in the first run only, so it is retested. In the retest the change is gone, but
+        # its first sample in layout 3 runs 15% slow, which alone makes the retest too noisy; measured again,
+        # the retest is neutral and the slowdown is not confirmed. Layout 0 also runs the warm-up sample.
+        spikes = {("candidate", "sort", layout): [.03] * (ROUNDS + (layout == 0)) for layout in range(LAYOUTS)}
+        spikes[("candidate", "sort", 3)].append(.15)
+        timing = Timing(spikes=spikes)
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        sort = report["cases"][1]
+        self.assertEqual((sort["name"], sort["status"], sort["reason"], sort["first"]["status"]),
+                         ("sort", "neutral", "not confirmed", "slower"))
+        self.assertEqual(self.outlier_pairs(report, "confirm"), [["main", "sort", 3]])
+
+    def test_outlier_pair_measured_on_a_busy_host_is_measured_again(self):
+        # The host turns busy as the outlier's unit is measured again, so that pair is measured once more.
+        timing = Timing(spikes={("candidate", "vm", 3): [.15]},
+                        on_sample={("candidate", "vm", 3, ROUNDS): lambda: (self.workspace.made.busy_next(20),
+                                                                            time.sleep(.01))})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        again = [pair for pair in report["samples"]["main"] if pair["unit"] == ["main", "vm", 3]][ROUNDS:]
+        self.assertIn("CPU availability", again[0]["excluded"])
+        self.assertEqual(again[-1]["excluded"], [])
+
+    def test_host_busy_while_outliers_are_measured_again_stops_at_the_deadline(self):
+        self.workspace.remeasure_seconds = .2
+        timing = Timing(spikes={("candidate", "vm", 3): [.15]},
+                        on_sample={("candidate", "vm", 3, ROUNDS): lambda: self.workspace.made.busy_next(10 ** 9)})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertTrue(report["error"].startswith("host busy: "), report["error"])
+        self.assertEqual(self.records(), [])
 
     def test_unreliable_cases_name_their_cause(self):
         code, report = self.run_gate(Timing(noise=.04), "--case", "vm", "--case", "sort")
