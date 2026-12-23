@@ -1,0 +1,707 @@
+module ccx.mutate;
+
+/* The value of && or || that one operation reads: the parameter of the block that the jump of the
+   short-circuit side targets. */
+typedef struct {
+    source::Location loc;
+    unsigned reader, operand;
+    int disjunction;
+} LogicalValue;
+
+static int selects(const types::MutationSelection *selection, const types::Function *f,
+                   const types::SourceModule *owner)
+{
+    return (!selection->owner || selection->owner == owner) &&
+           (!selection->symbol[0] || !abi::strcmp(selection->symbol, f->name));
+}
+
+typedef struct Scan {
+    const types::Module *module;
+    const types::MutationInput *input;
+    const types::Function *fn;
+    const types::SourceModule *owner;
+    unsigned function, operation, groups;
+    unsigned char *matched;
+    /* Per operation of fn: whether it lies on a cycle, see mark_cycles. */
+    const unsigned char *cyclic;
+    /* The values of && and || in fn that the negate group can invert where they are read. */
+    const LogicalValue *logical;
+    unsigned logical_count;
+} Scan;
+
+impl Scan {
+    /* Record one candidate for every #mutate scope that selects its function and group. */
+    void offer(unsigned group, unsigned action, unsigned operand, types::int64_t value,
+               const char *opcode, const char *before, const char *after)
+    {
+        types::TestSuite *suite = self->input->suite;
+        types::Mutant *item;
+        unsigned char *tests = nullptr;
+        unsigned i;
+        if (!(self->groups & group))
+            return;
+        for (i = 0; i < suite->selection_count; ++i) {
+            const types::MutationSelection *selection = &suite->selections[i];
+            if ((selection->groups & group) && selects(selection, self->fn, self->owner)) {
+                if (!tests) {
+                    tests = abi::host_resize(nullptr, suite->count);
+                    abi::memset(tests, 0, suite->count);
+                }
+                tests[selection->test] = 1;
+                self->matched[i] = 1;
+            }
+        }
+        if (!tests)
+            return;
+        suite->mutants = abi::host_resize(suite->mutants, (suite->mutant_count + 1) * sizeof *suite->mutants);
+        item = &suite->mutants[suite->mutant_count++];
+        abi::memset(item, 0, sizeof *item);
+        item->loc = self->fn->op[self->operation].loc;
+        item->function = self->function;
+        item->operation = self->operation;
+        item->site = suite->site_count;
+        item->group = group;
+        item->action = action;
+        item->operand = operand;
+        item->value = value;
+        item->tests = tests;
+        abi::strcpy(item->symbol, self->fn->name);
+        text_put(item->opcode, opcode);
+        text_put(item->before, before);
+        text_put(item->after, after);
+    }
+
+    void rename(unsigned group, const char *before, const char *opcode, const char *after)
+    {
+        self->offer(group, MUTATE_RENAME, 0, 0, opcode, before, after);
+    }
+
+    void operators(const types::Operation *op, int is_unsigned)
+    {
+        char name[types::NAME_SIZE];
+        unsigned i;
+        if (op->kind == types::COMPARE) {
+            if (!abi::strcmp(op->name, "eq") || !abi::strcmp(op->name, "ne"))
+                self->rename(types::MUT_COMPARISON, op->name, op->name[0] == 'e' ? "ne" : "eq",
+                             op->name[0] == 'e' ? "ne" : "eq");
+            else if (!abi::strncmp(op->name, "lt.", 3))
+                self->offer(op->type == types::PTR ? types::MUT_POINTER : types::MUT_COMPARISON,
+                            MUTATE_INCLUSIVE, 0, 0, "", op->name, "lt-or-equal");
+            return;
+        }
+        for (i = 0; i < sizeof binary / sizeof binary[0]; ++i) {
+            if (abi::strncmp(op->name, binary[i].before, abi::strlen(binary[i].before)))
+                continue;
+            /* Shifting by zero is the identity in either direction. */
+            if (binary[i].group == types::MUT_SHIFT && is_literal(&op->args[1], 0))
+                continue;
+            name[0] = 0;
+            text_put(name, binary[i].after);
+            if (!abi::strcmp(binary[i].after, "div."))
+                text_put(name, is_unsigned ? "u." : "s.");
+            text_put(name, abi::ir_type_name(op->type));
+            if (self->becomes_identity(op, name))
+                continue;
+            if ((binary[i].group & (types::MUT_ARITHMETIC_EXTRA | types::MUT_BITWISE_EXTRA)) &&
+                !self->adds_mutant(op, name))
+                continue;
+            self->rename(binary[i].group, op->name, name, name);
+        }
+    }
+
+    /*
+     * Whether renaming OP to NAME in the arithmetic_extra or bitwise_extra group is safe and new. A
+     * division that the operation did not already perform needs a literal divisor other than 0, and
+     * other than -1 when signed, so that no target traps. A result that equals the original, such as
+     * x * 1 -> x / 1, is no mutant, and an identity such as x + 1 -> x * 1 repeats the x + 0 of the
+     * constant group when that group is also selected.
+     */
+    int adds_mutant(const types::Operation *op, const char *name)
+    {
+        int division = !abi::strncmp(name, "div.", 4) || !abi::strncmp(name, "rem.", 4);
+        int divided = !abi::strncmp(op->name, "div.", 4) || !abi::strncmp(op->name, "rem.", 4);
+        types::int64_t value;
+        unsigned k;
+        if (division && !divided) {
+            if (!literal_operand(self->fn, &op->args[1], &value))
+                return 0;
+            value = wrap(op->type, value);
+            if (!value || (value == -1 && !abi::strncmp(name, "div.s.", 6)))
+                return 0;
+        }
+        for (k = 0; k < 2; ++k) {
+            if (!literal_operand(self->fn, &op->args[k], &value) || !identity_operand(name, k, wrap(op->type, value)))
+                continue;
+            if (identity_operand(op->name, k, wrap(op->type, value)) || (self->groups & types::MUT_CONSTANT))
+                return 0;
+        }
+        return 1;
+    }
+
+    /*
+     * Reverse, negate or move by one a source comparison. The relational operators all lower to lt,
+     * with <= and > exchanging the operands and <= and >= negating the result, so exchanging the
+     * operands of lt turns < into >, <= into >= and back. Boundary changes leave comparisons with a
+     * literal, a named constant or a sum with a literal to the constant group. Of lt they only move
+     * the left operand up: moving it down or the right operand up gives the comparison group's <=,
+     * and moving the right operand down equals moving the left one up.
+     */
+    void relations(const types::Operation *op)
+    {
+        int relational = !abi::strncmp(op->name, "lt.", 3);
+        const types::Value *left = &op->args[0], *right = &op->args[1];
+        int same = left->name[0] ? !abi::strcmp(left->name, right->name)
+                                 : !right->name[0] && left->data.integer == right->data.integer;
+        if (relational && !same)
+            self->offer(types::MUT_DIRECTION, MUTATE_EXCHANGE, 0, 0, "", op->name, "swap operands");
+        /* Negating == and != repeats the comparison group. */
+        if (relational && (self->groups & types::MUT_NEGATE) && relation_used(self->module->attributes, self->fn, op))
+            self->offer(types::MUT_NEGATE, MUTATE_NEGATE, 0, 0, "", op->name, "negate");
+        if ((op->type != types::I32 && op->type != types::I64) || moved_by_constant(self->module, self->fn, left, 0) ||
+            moved_by_constant(self->module, self->fn, right, 0))
+            return;
+        if (relational) {
+            self->offer(types::MUT_BOUNDARY, MUTATE_ADJUST, 0, 1, "", op->name, "left + 1");
+        } else {
+            self->offer(types::MUT_BOUNDARY, MUTATE_ADJUST, 1, 1, "", op->name, "right + 1");
+            self->offer(types::MUT_BOUNDARY, MUTATE_ADJUST, 1, -1, "", op->name, "right - 1");
+        }
+    }
+
+    /* Move the element index of a subscript by one, unless the constant group already does. */
+    void subscript(const types::Operation *op)
+    {
+        unsigned k = op->kind == types::PTRADD;
+        if (moved_by_constant(self->module, self->fn, &op->args[k], 0))
+            return;
+        self->offer(types::MUT_BOUNDARY, MUTATE_ADJUST, k, 1, "", "subscript", "index + 1");
+        self->offer(types::MUT_BOUNDARY, MUTATE_ADJUST, k, -1, "", "subscript", "index - 1");
+    }
+
+    /* Negate the value of && or || at the operation that reads it, reported at the operator. */
+    void negate_logical(unsigned operation)
+    {
+        types::TestSuite *suite = self->input->suite;
+        unsigned i;
+        for (i = 0; i < self->logical_count; ++i) {
+            const LogicalValue *value = &self->logical[i];
+            unsigned first = suite->mutant_count;
+            if (value->reader != operation)
+                continue;
+            self->offer(types::MUT_NEGATE, MUTATE_INVERT, value->operand, 0, "", value->disjunction ? "||" : "&&",
+                        "negate");
+            if (suite->mutant_count != first)
+                suite->mutants[first].loc = value->loc;
+        }
+    }
+
+    /* Whether renaming OP to NAME inside a loop makes it return an operand unchanged. */
+    int becomes_identity(const types::Operation *op, const char *name)
+    {
+        unsigned k;
+        for (k = 0; self->cyclic[self->operation] && k < 2; ++k) {
+            types::int64_t value;
+            if (literal_operand(self->fn, &op->args[k], &value) &&
+                identity_operand(name, k, wrap(op->type, value)) &&
+                !identity_operand(op->name, k, wrap(op->type, value)))
+                return 1;
+        }
+        return 0;
+    }
+
+    /* Replace one integer literal operand by its neighbours and zero, keeping operations defined. */
+    void constants(const types::Operation *op)
+    {
+        int division = !abi::strncmp(op->name, "div.", 4) || !abi::strncmp(op->name, "rem.", 4);
+        int signed_division = !abi::strncmp(op->name, "div.s.", 6) || !abi::strncmp(op->name, "rem.s.", 6);
+        int shift = !abi::strncmp(op->name, "shl.", 4) || !abi::strncmp(op->name, "shr.", 4);
+        types::int64_t width = op->type == types::I32 ? 32 : 64;
+        unsigned k, i, j;
+        if (op->type == types::PTR)
+            return;
+        for (k = 0; k < 2; ++k) {
+            types::int64_t original, choices[4];
+            if (!literal_operand(self->fn, &op->args[k], &original))
+                continue;
+            original = wrap(op->type, original);
+            choices[0] = wrap(op->type, (types::int64_t)((types::uint64_t)original + 1));
+            choices[1] = wrap(op->type, (types::int64_t)((types::uint64_t)original - 1));
+            choices[2] = 0;
+            choices[3] = 1;
+            for (i = 0; i < 4; ++i) {
+                /* The value 1 belongs to constant_one; it repeats a constant choice only when both groups apply. */
+                unsigned group = i == 3 ? types::MUT_CONSTANT_ONE : types::MUT_CONSTANT;
+                types::int64_t value = choices[i];
+                char before[types::NAME_SIZE], after[types::NAME_SIZE];
+                int repeated = value == original;
+                for (j = 0; j < i; ++j)
+                    repeated |= choices[j] == value && (self->groups & types::MUT_CONSTANT);
+                if (repeated)
+                    continue;
+                /* A zero or -1 divisor and a minimal dividend can trap on some targets. */
+                if (division && k == 1 && (value == 0 || (signed_division && value == -1)))
+                    continue;
+                if (signed_division && k == 0 && value == minimum(op->type))
+                    continue;
+                if (shift && k == 1 && (value < 0 || value >= width))
+                    continue;
+                if (self->cyclic[self->operation] && identity_operand(op->name, k, value))
+                    continue;
+                before[0] = after[0] = 0;
+                text_put(before, op->name);
+                text_put(before, " ");
+                text_number(before, original);
+                text_put(after, op->name);
+                text_put(after, " ");
+                text_number(after, value);
+                self->offer(group, MUTATE_OPERAND, k, value, "", before, after);
+            }
+        }
+    }
+
+    /* A load of a read-only integer object is a named constant with a known value. */
+    void named_constant(const types::Operation *op)
+    {
+        const types::Global *object = constant_object(self->module, self->fn, op);
+        types::uint64_t bits = 0;
+        types::int64_t original, choices[4];
+        unsigned size = op->type == types::I32 ? 4 : 8, i, j;
+        if (!object)
+            return;
+        for (i = size; i; --i)
+            bits = (bits << 8) | object->initial[i - 1];
+        original = wrap(op->type, (types::int64_t)bits);
+        choices[0] = wrap(op->type, (types::int64_t)(bits + 1));
+        choices[1] = wrap(op->type, (types::int64_t)(bits - 1));
+        choices[2] = 0;
+        choices[3] = 1;
+        for (i = 0; i < 4; ++i) {
+            char before[types::NAME_SIZE], after[types::NAME_SIZE];
+            int repeated = choices[i] == original;
+            for (j = 0; j < i; ++j)
+                repeated |= choices[j] == choices[i] && (self->groups & types::MUT_CONSTANT);
+            if (repeated)
+                continue;
+            before[0] = after[0] = 0;
+            text_put(before, "load @");
+            text_put(before, object->name);
+            text_number(after, choices[i]);
+            self->offer(i == 3 ? types::MUT_CONSTANT_ONE : types::MUT_CONSTANT, MUTATE_VALUE, 0, choices[i], "",
+                        before, after);
+        }
+    }
+
+    void unary(const types::Operation *op)
+    {
+        char name[types::NAME_SIZE];
+        name[0] = 0;
+        if (op->kind == types::BINARY && !abi::strncmp(op->name, "sub.wrap.", 9) &&
+            is_literal(&op->args[0], 0) && !is_literal(&op->args[1], 0)) {
+            text_put(name, "add.wrap.");
+            text_put(name, abi::ir_type_name(op->type));
+            self->offer(types::MUT_UNARY, MUTATE_RENAME, 0, 0, name, "negate", "drop negation");
+        } else if (op->kind == types::BINARY && !abi::strncmp(op->name, "xor.", 4) && is_literal(&op->args[1], -1)) {
+            self->offer(types::MUT_UNARY, MUTATE_OPERAND, 1, 0, "", "complement", "drop complement");
+        } else if (op->kind == types::COMPARE && !abi::strcmp(op->name, "eq") && is_literal(&op->args[1], 0)) {
+            self->offer(types::MUT_UNARY, MUTATE_RENAME, 0, 0, "ne", "logical not", "drop logical not");
+        }
+    }
+
+    void deletion(const types::Operation *op)
+    {
+        char before[types::NAME_SIZE];
+        unsigned i;
+        before[0] = 0;
+        if (op->kind == types::STORE) {
+            if (local_address(self->fn, &op->args[0], 0))
+                return;
+            text_put(before, "store ");
+            text_put(before, op->name[0] ? op->name : abi::ir_type_name(op->type));
+        } else {
+            if (op->type != types::VOID || op->return_layout.size)
+                return;
+            if (abi::ir_machine_kind(op->kind) == types::CALL) {
+                int callee = abi::ir_function(self->module, op->name);
+                if (callee < 0 || self->module->functions[callee]->no_return)
+                    return;
+                text_put(before, "call @");
+                text_put(before, op->name);
+            } else {
+                text_put(before, "call indirect");
+            }
+            /* Without the call, the caller's own objects could stay uninitialized. */
+            for (i = 0; i < op->argc; ++i)
+                if (local_address(self->fn, abi::ir_argument(op, i), 0))
+                    return;
+        }
+        self->offer(types::MUT_DELETE, MUTATE_DELETE, 0, 0, "", before, "delete");
+    }
+
+    /* Return a default value at the entry of the function, before any of its body runs. */
+    void entry(const types::Operation *op)
+    {
+        types::TestSuite *suite = self->input->suite;
+        const types::Function *fn = self->fn;
+        unsigned first = suite->mutant_count, i;
+        /* A body that begins with a literal return already returns that value. */
+        int returns = op->kind == types::RET && !op->args[0].name[0];
+        if (fn->no_return || fn->return_layout.size)
+            return;
+        if (fn->result == types::VOID) {
+            if (op->kind != types::RET)
+                self->offer(types::MUT_FUNCTION, MUTATE_RETURN, 0, 0, "", "entry", "ret");
+        } else if (fn->result == types::PTR) {
+            if (!returns)
+                self->offer(types::MUT_FUNCTION, MUTATE_RETURN, 0, 0, "", "entry", "ret null");
+        } else {
+            for (i = 0; i < 3; ++i) {
+                types::int64_t value = i == 2 ? -1 : (types::int64_t)i;
+                char after[types::NAME_SIZE];
+                if (returns && wrap(fn->result, op->args[0].data.integer) == value)
+                    continue;
+                after[0] = 0;
+                text_put(after, "ret ");
+                text_number(after, value);
+                self->offer(types::MUT_FUNCTION, MUTATE_RETURN, 0, value, "", "entry", after);
+            }
+        }
+        for (i = first; i < suite->mutant_count; ++i)
+            suite->mutants[i].loc = fn->loc;
+    }
+
+    /* Force the condition of an if, a loop or ?:, or let a switch case comparison never match. */
+    void forced(const types::Operation *op, unsigned source)
+    {
+        int literal_test = !op->args[0].name[0];
+        const char *construct = source == types::SOURCE_IF ? "if" : source == types::SOURCE_LOOP ? "loop" : "?:";
+        if (source == types::SOURCE_CASE) {
+            const types::Operation *match = defining(self->fn, &op->args[0]);
+            char before[types::NAME_SIZE];
+            before[0] = 0;
+            text_put(before, "case");
+            if (match && match->kind == types::COMPARE && !match->args[1].name[0]) {
+                text_put(before, " ");
+                text_number(before, match->args[1].data.integer);
+            }
+            self->offer(types::MUT_CASE, MUTATE_OPERAND, 0, 0, "", before, "never matches");
+            return;
+        }
+        if (!(self->groups & types::MUT_CONDITION) ||
+            (source != types::SOURCE_IF && source != types::SOURCE_LOOP && source != types::SOURCE_CONDITIONAL))
+            return;
+        if (!literal_test || !op->args[0].data.integer)
+            self->offer(types::MUT_CONDITION, MUTATE_OPERAND, 0, 1, "", construct, "always true");
+        if (!literal_test || op->args[0].data.integer) {
+            int fallthrough, breaks;
+            const types::Operation *jump =
+                source == types::SOURCE_IF ? direct_loop_jump(self->module, self->function, op, &fallthrough, &breaks) : nullptr;
+            unsigned groups = types::MUT_CONDITION;
+            if (jump) {
+                if (repeats_loop_jump(self->fn, jump, &self->fn->block[fallthrough]) ||
+                    (breaks && !escape_after_break(self->fn, jump, (unsigned)fallthrough)))
+                    return;
+                /* Associate the single candidate with tests that selected either group. */
+                groups |= types::MUT_LOOP_JUMP;
+            }
+            self->offer(groups, MUTATE_OPERAND, 0, 0, "", construct, "always false");
+        }
+    }
+
+    /*
+     * A call with a scalar result yields zero or null instead: skipped, unless its arguments include
+     * the caller's own objects that it may fill, or performed with its result replaced.
+     */
+    void call_default(const types::Operation *op)
+    {
+        char before[types::NAME_SIZE];
+        int skippable = 1;
+        unsigned i;
+        if (op->type == types::VOID || op->return_layout.size)
+            return;
+        before[0] = 0;
+        if (abi::ir_machine_kind(op->kind) == types::CALL) {
+            int callee = abi::ir_function(self->module, op->name);
+            if (callee < 0 || self->module->functions[callee]->no_return)
+                return;
+            text_put(before, "call @");
+            text_put(before, op->name);
+        } else {
+            text_put(before, "call indirect");
+        }
+        for (i = 0; i < op->argc; ++i)
+            skippable &= !local_address(self->fn, abi::ir_argument(op, i), 0);
+        if (skippable)
+            self->offer(types::MUT_CALL, MUTATE_VALUE, 0, 0, "", before,
+                        op->type == types::PTR ? "skip call, null" : "skip call, 0");
+        /* An unused result makes the replacement equivalent. */
+        if ((self->groups & types::MUT_CALL_RESULT) && value_used(self->fn, self->fn->def[op->result].name, 0))
+            self->offer(types::MUT_CALL_RESULT, MUTATE_RESULT, 0, 0, "", before,
+                        op->type == types::PTR ? "call, then null" : "call, then 0");
+    }
+
+    /* Store zero or null instead of the value of a source assignment or of a parameter. */
+    void stored_default(const types::Operation *op, unsigned source)
+    {
+        char before[types::NAME_SIZE];
+        if (source == types::SOURCE_PARAMETER) {
+            self->offer(types::MUT_PARAMETER, MUTATE_OPERAND, 1, 0, "", "parameter",
+                        op->type == types::PTR ? "null" : "0");
+            return;
+        }
+        if (source != types::SOURCE_ASSIGNMENT || zero_value(self->fn, &op->args[1], 0))
+            return;
+        before[0] = 0;
+        text_put(before, "store ");
+        text_put(before, op->name[0] ? op->name : abi::ir_type_name(op->type));
+        self->offer(types::MUT_ASSIGNMENT, MUTATE_OPERAND, 1, 0, "", before,
+                    op->type == types::PTR ? "store null" : "store 0");
+    }
+
+    void logical_operator(const types::Operation *op, types::SourceOperation origin)
+    {
+        const types::Block *shortcut;
+        const types::Edge *edge;
+        const char *name;
+        int disjunction;
+        if (!(self->groups & types::MUT_LOGICAL))
+            return;
+        int target = source_index(self->module, self->function, origin.target, types::META_BLOCK);
+        int condition = source_index(self->module, self->function, origin.condition, types::META_OPERATION);
+        if (target < 0 || condition < 0)
+            return;
+        shortcut = &self->fn->block[target];
+        edge = &self->fn->op[shortcut->first].payload.edges[0];
+        disjunction = edge->args[0].data.integer != 0;
+        name = disjunction ? "||" : "&&";
+        if (op->kind == types::BR) {
+            const types::Operation *left = &self->fn->op[condition];
+            const types::Value *value = &op->payload.edges[0].args[0];
+            const types::Operation *truth = defining(self->fn, value);
+            types::int64_t literal;
+            int join = abi::ir_edge_block(self->fn, edge);
+            if (join < 0 || !value_used(self->fn, self->fn->def[self->fn->block[join].param_base].name, 0) ||
+                (literal_operand(self->fn, &left->args[0], &literal) && (literal != 0) == disjunction) ||
+                pure_logical_literal(self->fn, left, disjunction, op))
+                return;
+            if (!is_literal(value, !disjunction) &&
+                !(truth && truth->kind == types::COMPARE && !abi::strcmp(truth->name, "ne") &&
+                  is_literal(&truth->args[1], 0) && literal_operand(self->fn, &truth->args[0], &literal) &&
+                  (literal != 0) != disjunction))
+                self->offer(types::MUT_LOGICAL, MUTATE_EDGE_VALUE, 0, !disjunction, "", name, "ignore right");
+        } else {
+            const types::Operation *right = &self->fn->op[condition];
+            types::int64_t literal;
+            /* For a pure right literal, forcing its evaluation repeats the original or the swap. */
+            if (!literal_operand(self->fn, &op->args[0], &literal) &&
+                !pure_logical_literal(self->fn, op, disjunction, right))
+                self->offer(types::MUT_LOGICAL, MUTATE_OPERAND, 0, !disjunction, "", name, "ignore left");
+            /* The mutant bypasses the original shortcut block and supplies its new argument itself. */
+            self->offer(types::MUT_LOGICAL, MUTATE_LOGICAL, (unsigned)disjunction, !disjunction, edge->label,
+                        name, disjunction ? "&&" : "||");
+        }
+    }
+
+    void loop_jump(const types::Operation *op, types::SourceOperation origin)
+    {
+        int breaks = origin.kind == types::SOURCE_BREAK;
+        const char *name = breaks ? "break" : "continue";
+        if (!(self->groups & types::MUT_LOOP_JUMP) || op->payload.edges[0].argc)
+            return;
+        int target = source_index(self->module, self->function, origin.target, types::META_BLOCK);
+        int fallthrough = source_index(self->module, self->function, origin.fallthrough, types::META_BLOCK);
+        int condition = source_index(self->module, self->function, origin.condition, types::META_OPERATION);
+        if (target >= 0 && !self->fn->block[target].argc &&
+            (!breaks || escape_after_break(self->fn, op, (unsigned)target)))
+            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[target].name,
+                        name, breaks ? "continue" : "break");
+        if (fallthrough >= 0 && !self->fn->block[fallthrough].argc &&
+            !repeats_loop_jump(self->fn, op, &self->fn->block[fallthrough]) &&
+            (!(self->groups & types::MUT_CONDITION) || condition < 0 ||
+             is_literal(&self->fn->op[condition].args[0], 0)) &&
+            (!breaks || escape_after_break(self->fn, op, (unsigned)fallthrough)))
+            self->offer(types::MUT_LOOP_JUMP, MUTATE_JUMP, 0, 0, self->fn->block[fallthrough].name,
+                        name, "fall through");
+    }
+
+    void string_literal(const types::Operation *op)
+    {
+        const char *value;
+        const types::Global *object;
+        const types::Operation *reader;
+        unsigned at = 0;
+        int index;
+        if (!(self->groups & types::MUT_STRING))
+            return;
+        value = self->fn->def[op->result].name;
+        if (readers(self->fn, value, &at) == 1) {
+            reader = &self->fn->op[at];
+            /* Diagnostic text passed directly to the compiler's failure routine. */
+            if (abi::ir_machine_kind(reader->kind) == types::CALL && !abi::strcmp(reader->name, "fail") && reader->argc == 3 &&
+                (!abi::strcmp(reader->args[1].name, value) || !abi::strcmp(abi::ir_argument(reader, 2)->name, value)))
+                return;
+        }
+        index = abi::ir_global(self->module, op->name);
+        if (index < 0)
+            return;
+        object = &self->module->globals[index];
+        if (object->size > 1)
+            self->offer(types::MUT_STRING, MUTATE_RENAME, 0, object->size, string_objects[0],
+                        "string", "empty string");
+        if (object->size != sizeof other_string || abi::memcmp(object->initial, other_string, sizeof other_string))
+            self->offer(types::MUT_STRING, MUTATE_RENAME, 1, object->size, string_objects[1],
+                        "string", "other string");
+    }
+
+    void inspect(const types::Operation *op)
+    {
+        types::SourceOperation origin = abi::ir_meta_source_operation_at(self->module->attributes, op->anchor);
+        unsigned source = origin.kind;
+        types::Kind kind = abi::ir_machine_kind(op->kind);
+        if (source == types::SOURCE_EXPLICIT && (op->kind == types::BINARY || op->kind == types::COMPARE)) {
+            self->operators(op, origin.is_unsigned);
+            self->constants(op);
+            if (op->kind == types::COMPARE)
+                self->relations(op);
+        } else if (source == types::SOURCE_UNARY) {
+            self->unary(op);
+        } else if (source && op->kind == types::CBR) {
+            if (abi::strcmp(op->payload.edges[0].label, op->payload.edges[1].label)) {
+                self->offer(types::MUT_BRANCH, MUTATE_SWAP, 0, 0, "", "cbr", "swap successors");
+                self->forced(op, source);
+                if (source == types::SOURCE_LOGICAL)
+                    self->logical_operator(op, origin);
+            }
+        } else if (source == types::SOURCE_LOGICAL_RIGHT) {
+            self->logical_operator(op, origin);
+        } else if (source == types::SOURCE_BREAK || source == types::SOURCE_CONTINUE) {
+            self->loop_jump(op, origin);
+        } else if (source == types::SOURCE_STRING) {
+            self->string_literal(op);
+        } else if (source && op->kind == types::RET) {
+            if (self->fn->result == types::I32 || self->fn->result == types::I64) {
+                if (!is_literal(&op->args[0], 0))
+                    self->offer(types::MUT_RETURN, MUTATE_OPERAND, 0, 0, "", "ret", "ret 0");
+                if (!is_literal(&op->args[0], 1))
+                    self->offer(types::MUT_RETURN, MUTATE_OPERAND, 0, 1, "", "ret", "ret 1");
+            } else if (self->fn->result == types::PTR && !self->fn->return_layout.size &&
+                       !is_literal(&op->args[0], 0)) {
+                /* An aggregate result is also a pointer, but its callers read the object through it. */
+                self->offer(types::MUT_POINTER, MUTATE_OPERAND, 0, 0, "", "ret", "ret null");
+            }
+        } else if (source == types::SOURCE_PARAMETER) {
+            self->stored_default(op, source);
+        } else if (source && (kind == types::CALL || kind == types::ICALL || kind == types::STORE)) {
+            self->deletion(op);
+            if (op->kind == types::STORE)
+                self->stored_default(op, source);
+            else
+                self->call_default(op);
+        } else if (source == types::SOURCE_SUBSCRIPT) {
+            self->subscript(op);
+        } else if (kind == types::LOAD) {
+            self->named_constant(op);
+        }
+    }
+}
+
+/* Collect the values of && and || in FN that exactly one operation reads, and not as a condition. */
+static unsigned logical_values(const types::MetaPool *pool, const types::Function *fn, LogicalValue *out)
+{
+    unsigned i, k, count = 0;
+    for (i = 0; i < fn->operations; ++i) {
+        const types::Operation *op = &fn->op[i], *reader;
+        const char *value;
+        unsigned at = 0, n;
+        int join;
+        if (op->kind != types::BR || op->payload.edges[0].argc != 1 ||
+            abi::ir_meta_source_operation_at(pool, op->anchor).kind != types::SOURCE_LOGICAL)
+            continue;
+        join = abi::ir_edge_block(fn, &op->payload.edges[0]);
+        if (join < 0 || fn->block[join].argc != 1)
+            continue;
+        value = fn->def[fn->block[join].param_base].name;
+        if (readers(fn, value, &at) != 1 || !used_as_value(pool, fn, value))
+            continue;
+        /* A value passed on to another block, such as an arm of ?:, has no operand to invert. */
+        reader = &fn->op[at];
+        n = operand_count(reader);
+        for (k = 0; k < n && abi::strcmp(abi::ir_argument(reader, k)->name, value); ++k)
+            ;
+        if (k == n)
+            continue;
+        out[count].loc = op->loc;
+        out[count].reader = at;
+        out[count].operand = k;
+        out[count].disjunction = op->payload.edges[0].args[0].data.integer != 0;
+        ++count;
+    }
+    return count;
+}
+
+/*
+ * Enumerate every candidate of every #mutate scope in the manifest. The filter only chooses which
+ * tests run, so a mutant ID names the same change in every run of the same inputs.
+ */
+static void find_candidates(const types::Module *module, const types::MutationInput *input)
+{
+    types::TestSuite *suite = input->suite;
+    Scan scan = {0};
+    unsigned char cyclic[types::MAX_IR_OPS];
+    LogicalValue logical[types::MAX_BLOCKS];
+    unsigned i, f, o;
+    for (i = 0; i < suite->selection_count; ++i) {
+        const types::MutationSelection *selection = &suite->selections[i];
+        if (selection->symbol[0]) {
+            int which = abi::ir_function(module, selection->symbol);
+            if (which < 0 || module->functions[which]->declared || !input->owners->functions[which] ||
+                (selection->owner && input->modules[input->owners->functions[which] - 1] != selection->owner))
+                abi::fail(selection->loc, "mutation target has no CCX definition in the selected scope", selection->symbol);
+        }
+    }
+    scan.module = module;
+    scan.input = input;
+    scan.cyclic = cyclic;
+    scan.logical = logical;
+    scan.matched = abi::host_resize(nullptr, suite->selection_count + 1);
+    abi::memset(scan.matched, 0, suite->selection_count + 1);
+    for (f = 0; f < module->count; ++f) {
+        const types::Function *fn = module->functions[f];
+        unsigned entry;
+        if (fn->declared || !input->owners->functions[f] || !abi::strncmp(fn->name, "__ccx_test_", 11))
+            continue;
+        /* The early return of the function group follows the stack objects of the entry block. */
+        entry = fn->block[0].first;
+        while (entry + 1 < fn->block[0].end && fn->op[entry].kind == types::ALLOC)
+            ++entry;
+        scan.fn = fn;
+        scan.function = f;
+        scan.owner = input->modules[input->owners->functions[f] - 1];
+        if (scan.owner->test_source && fn->loc.path == scan.owner->test_source->path)
+            continue;
+        scan.groups = 0;
+        for (i = 0; i < suite->selection_count; ++i)
+            if (selects(&suite->selections[i], fn, scan.owner))
+                scan.groups |= suite->selections[i].groups;
+        if (scan.groups)
+            mark_cycles(fn, cyclic);
+        scan.logical_count = scan.groups & types::MUT_NEGATE ? logical_values(module->attributes, fn, logical) : 0;
+        for (o = 0; scan.groups && o < fn->operations; ++o) {
+            unsigned before_count = suite->mutant_count;
+            scan.operation = o;
+            if (o == entry)
+                scan.entry(&fn->op[o]);
+            scan.inspect(&fn->op[o]);
+            if (scan.logical_count)
+                scan.negate_logical(o);
+            if (suite->mutant_count != before_count)
+                suite->site_count++;
+        }
+    }
+    for (i = 0; i < suite->selection_count; ++i) {
+        const types::MutationSelection *selection = &suite->selections[i];
+        if (!scan.matched[i])
+            abi::fail(selection->loc, "mutation target has no candidates in the selected operator groups",
+                      selection->symbol[0] ? selection->symbol : selection->owner->name);
+    }
+    abi::host_resize(scan.matched, 0);
+}

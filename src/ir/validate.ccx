@@ -1,0 +1,275 @@
+module ccx.ir;
+
+typedef struct {
+    types::IRDominance tree;
+    int ready;
+} ValidationDominance;
+
+/* A cross-block use of a non-entry definition needs the full CFG query. */
+static int dominates_use(ValidationDominance *dom, const types::Function *f, unsigned definition, unsigned use)
+{
+    if (!dom->ready) {
+        types::IRGraph graph;
+        ir_graph(&graph, f, 1);
+        ir_analyze_dominance(&dom->tree, &graph);
+        dom->ready = 1;
+    }
+    return !dom->tree.first[use] || (definition < f->blocks && ir_dominates(&dom->tree, definition, use));
+}
+
+static void check_value(const types::Function *f, DefinitionNames *names, ValidationDominance *dom, unsigned block,
+                        unsigned order, types::Value *v, types::Type expected, const char *pass)
+{
+    int index;
+    const types::Definition *d;
+    if (expected == types::VOID)
+        invalid_ir(pass, v->loc, "void is not an operand type", nullptr);
+    if (!v->name[0]) {
+        if (expected == types::I32 && (v->data.integer < (-2147483647 - 1) || v->data.integer > 2147483647))
+            invalid_ir(pass, v->loc, "literal does not fit i32", nullptr);
+        if (expected == types::PTR && v->data.integer)
+            invalid_ir(pass, v->loc, "pointer literal must be null", nullptr);
+        return;
+    }
+    index = resolve_definition(names, f, v->name);
+    if (index < 0)
+        invalid_ir(pass, v->loc, "undefined SSA value", v->name);
+    v->data.definition = (unsigned)index + 1;
+    d = &f->def[index];
+    if (d->type != expected)
+        invalid_ir(pass, v->loc, "SSA value has wrong type", v->name);
+    if (d->order >= 0 && f->op[d->order].kind == types::ALLOC)
+        return;
+    if (d->block >= 0 && ((unsigned)d->block == block ? d->order >= (int)order :
+                        (d->block && !dominates_use(dom, f, (unsigned)d->block, block))))
+        invalid_ir(pass, v->loc, "SSA definition does not dominate use", v->name);
+}
+
+static int terminator(types::Kind kind)
+{
+    return kind == types::BR || kind == types::CBR || kind == types::RET || kind == types::UNREACHABLE;
+}
+
+static void validate_blocks(const types::Function *f, const char *pass)
+{
+    unsigned i, op;
+    if (!f->blocks || f->blocks > types::MAX_BLOCKS || f->blocks > f->block_capacity || f->operations > f->op_capacity ||
+        f->definitions > types::MAX_VALUES || f->definitions > f->def_capacity || f->argc > f->definitions)
+        invalid_ir(pass, f->loc, "invalid function tables", f->name);
+    for (i = 0; i < f->blocks; ++i) {
+        const types::Block *block = &f->block[i];
+        if (block->first >= block->end || block->end > f->operations ||
+            block->param_base > f->definitions || block->argc > f->definitions - block->param_base)
+            invalid_ir(pass, block->loc, "invalid basic block bounds", block->name);
+        for (op = block->first; op < block->end; ++op)
+            if (terminator(f->op[op].kind) != (op + 1 == block->end))
+                invalid_ir(pass, f->op[op].loc, "invalid basic block terminator", block->name);
+    }
+}
+
+static types::IRSymbol *symbol_entry(const types::IRSymbolIndex *symbols, const char *name)
+{
+    const types::Module *m = symbols->module;
+    unsigned hash = 2166136261U;
+    for (const char *p = name; *p; ++p)
+        hash = (hash ^ (unsigned char)*p) * 16777619U;
+    unsigned slot = hash & symbols->mask;
+    for (;;) {
+        types::IRSymbol *entry = &symbols->entries[slot];
+        if (!entry->function && !entry->object)
+            return entry;
+        const char *candidate = entry->function ? m->functions[entry->function - 1]->name :
+                                m->globals[entry->object - 1].name;
+        if (!abi::strcmp(candidate, name))
+            return entry;
+        slot = (slot + 1) & symbols->mask;
+    }
+}
+
+extern "C" void ir_extend_symbol_index(types::IRSymbolIndex *symbols)
+{
+    const types::Module *m = symbols->module;
+    unsigned capacity = symbols->mask + 1;
+    unsigned count = m->count + m->global_count;
+    if (!symbols->entries || capacity < 2 * count) {
+        while (capacity < 2 * count)
+            capacity *= 2;
+        symbols->entries = abi::host_resize(symbols->entries, capacity * sizeof *symbols->entries);
+        abi::memset(symbols->entries, 0, capacity * sizeof *symbols->entries);
+        symbols->mask = capacity - 1;
+        symbols->functions = symbols->globals = 0;
+    }
+    /* Keep both namespaces and the first match within each. */
+    for (unsigned i = symbols->functions; i < m->count; ++i) {
+        types::IRSymbol *entry = symbol_entry(symbols, m->functions[i]->name);
+        if (!entry->function)
+            entry->function = (types::uint16_t)(i + 1);
+    }
+    for (unsigned i = symbols->globals; i < m->global_count; ++i) {
+        types::IRSymbol *entry = symbol_entry(symbols, m->globals[i].name);
+        if (!entry->object)
+            entry->object = (types::uint16_t)(i + 1);
+    }
+    symbols->functions = m->count;
+    symbols->globals = m->global_count;
+}
+
+extern "C" void ir_index_symbols(types::IRSymbolIndex *symbols, const types::Module *m)
+{
+    *symbols = (types::IRSymbolIndex){0};
+    symbols->module = m;
+    ir_extend_symbol_index(symbols);
+}
+
+extern "C" const types::IRSymbol *ir_find_symbol(const types::IRSymbolIndex *symbols, const char *name)
+{
+    return symbol_entry(symbols, name);
+}
+
+static void check_managed_load(const types::Function *f, const types::Operation *op, const char *pass)
+{
+    const types::Operation *slot = nullptr;
+    if (op->args[0].name[0]) {
+        const types::Definition *def = &f->def[op->args[0].data.definition - 1];
+        if (def->order >= 0)
+            slot = &f->op[def->order];
+    }
+    if (!slot || slot->kind != types::ALLOC || slot->size != 8 ||
+        op->type != types::I64 || op->name[0] || op->volatile_access || !op->alignment ||
+        (op->alignment & (op->alignment - 1)) || op->alignment > slot->alignment)
+        invalid_ir(pass, op->loc, "heap.load requires an aligned eight-byte frame slot", nullptr);
+}
+
+static void check_managed_call(const types::Function *callee, const types::Operation *op, const char *pass)
+{
+    const ManagedCall *call = managed_call(op->kind);
+    if (!call)
+        return;
+    if (abi::strcmp(call->symbol, op->name) || callee->internal || callee->no_return || callee->return_layout.size ||
+        callee->argc != call->count || callee->result != call->result)
+        invalid_ir(pass, op->loc, "invalid managed runtime signature", call->symbol);
+    for (unsigned i = 0; i < callee->argc; ++i)
+        if (callee->def[i].type != call->arguments[i] ||
+            callee->def[i].narrow != types::ARG_DEFAULT || callee->def[i].byval.size)
+            invalid_ir(pass, op->loc, "invalid managed runtime signature", call->symbol);
+}
+
+static void validate_check(types::Function *f, types::IRCheck *check, DefinitionNames *names,
+                           ValidationDominance *dom, unsigned block, const char *pass)
+{
+    if (check->type == types::VOID)
+        invalid_ir(pass, check->value.loc, "IR check requires a value", nullptr);
+    if (check->kind == types::CHECK_RANGE) {
+        if (check->lower > check->upper || (check->type != types::I32 && check->type != types::I64) ||
+            (check->type == types::I32 && (check->lower < -2147483648L || check->upper > 4294967295L)))
+            invalid_ir(pass, check->value.loc, "IR check range does not fit its integer type", nullptr);
+        check->mode = abi::ir_check_range_mode(check->type, check->lower, check->upper);
+    }
+    check_value(f, names, dom, block, check->before, &check->value, check->type, pass);
+}
+
+static void validate(const types::IRSymbolIndex *symbols, types::Function *f, DefinitionNames *names, const char *pass)
+{
+    const types::Module *m = symbols->module;
+    ValidationDominance dom;
+    unsigned b, i, e, a, next_check = 0;
+    validate_blocks(f, pass);
+    if (f->check_count > f->check_capacity)
+        invalid_ir(pass, f->loc, "invalid IR check table", f->name);
+    names->capacity = 0;
+    resolve_edges(f, pass);
+    dom.ready = 0;
+    for (b = 0; b < f->blocks; ++b) {
+        for (i = f->block[b].first; i < f->block[b].end; ++i) {
+            while (next_check < f->check_count && f->checks[next_check].before == i)
+                validate_check(f, &f->checks[next_check++], names, &dom, b, pass);
+            types::Operation *op = &f->op[i];
+            if (op->kind == types::BINARY || op->kind == types::COMPARE) {
+                check_value(f, names, &dom, b, i, &op->args[0], op->type, pass);
+                check_value(f, names, &dom, b, i, &op->args[1], op->type, pass);
+                if (op->kind == types::COMPARE && abi::strcmp(op->name, "eq") &&
+                    abi::strcmp(op->name, "ne") && abi::strcmp(op->name, "lt.u") &&
+                    abi::strcmp(op->name, "gt.u") &&
+                    (op->type == types::PTR ||
+                     (abi::strcmp(op->name, "lt.s") && abi::strcmp(op->name, "gt.s"))))
+                    invalid_ir(pass, op->loc, "unsupported comparison", op->name);
+            } else if (op->kind == types::ALLOC) {
+                if (!op->size || !op->alignment || (op->alignment & (op->alignment - 1)))
+                    invalid_ir(pass, op->loc, "invalid stack object size or alignment", nullptr);
+            } else if (op->kind == types::ADDRESS) {
+                const types::IRSymbol *symbol = symbol_entry(symbols, op->name);
+                int object = (int)symbol->object - 1;
+                int function = (int)symbol->function - 1;
+                if (object < 0 && function < 0)
+                    invalid_ir(pass, op->loc, "unknown address symbol", op->name);
+                if ((object >= 0 && m->globals[object].internal && m->globals[object].declared) ||
+                    (function >= 0 && m->functions[function]->internal && m->functions[function]->declared))
+                    invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
+            } else if (op->kind == types::PTRADD) {
+                check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->args[1], types::I64, pass);
+            } else if (op->kind == types::PTRDIFF) {
+                check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
+                check_value(f, names, &dom, b, i, &op->args[1], types::PTR, pass);
+            } else if (op->kind == types::LOAD || op->kind == types::STORE || op->kind == types::HEAP_LOAD) {
+                if (op->type == types::VOID)
+                    invalid_ir(pass, op->loc, "memory access requires a value type", nullptr);
+                check_value(f, names, &dom, b, i, &op->args[0], types::PTR, pass);
+                if (op->kind == types::STORE)
+                    check_value(f, names, &dom, b, i, &op->args[1], op->type, pass);
+                if (op->kind == types::HEAP_LOAD)
+                    check_managed_load(f, op, pass);
+            } else if (op->kind == types::CAST) {
+                types::Type input;
+                if (!abi::strcmp(op->name, "inttoptr")) {
+                    if (op->type != types::PTR)
+                        invalid_ir(pass, op->loc, "inttoptr requires a pointer result", nullptr);
+                    input = types::I64;
+                } else {
+                    if (op->type != types::I32 && op->type != types::I64)
+                        invalid_ir(pass, op->loc, "integer conversion requires integer result", nullptr);
+                    input = !abi::strcmp(op->name, "ptrtoint") ? types::PTR :
+                            !abi::strcmp(op->name, "trunc") ? types::I64 : types::I32;
+                }
+                check_value(f, names, &dom, b, i, &op->args[0], input, pass);
+            } else if (ir_machine_kind(op->kind) == types::CALL) {
+                int id = (int)symbol_entry(symbols, op->name)->function - 1;
+                const types::Function *callee;
+                if (id < 0)
+                    invalid_ir(pass, op->loc, "undefined function", op->name);
+                callee = m->functions[id];
+                check_managed_call(callee, op, pass);
+                if (callee->internal && callee->declared)
+                    invalid_ir(pass, op->loc, "undefined internal symbol", op->name);
+                if (op->type != callee->result || op->argc != callee->argc ||
+                    op->return_layout.size != callee->return_layout.size ||
+                    op->return_layout.alignment != callee->return_layout.alignment)
+                    invalid_ir(pass, op->loc, "call does not match function signature", op->name);
+                if (op->return_layout.size)
+                    check_value(f, names, &dom, b, i, &op->payload.call.destination, types::PTR, pass);
+                for (a = 0; a < op->argc; ++a)
+                    check_value(f, names, &dom, b, i, ir_argument_ref(op, a), callee->def[a].type, pass);
+            } else if (op->kind == types::ICALL) {
+                check_value(f, names, &dom, b, i, &op->payload.call.callee, types::PTR, pass);
+                if (op->return_layout.size)
+                    check_value(f, names, &dom, b, i, &op->payload.call.destination, types::PTR, pass);
+                for (a = 0; a < op->argc; ++a)
+                    check_value(f, names, &dom, b, i, ir_argument_ref(op, a), op->payload.call.arg_layout[a].type, pass);
+            } else if (op->kind == types::RET && f->result != types::VOID) {
+                check_value(f, names, &dom, b, i, &op->args[0], f->result, pass);
+            } else if (op->kind == types::CBR) {
+                check_value(f, names, &dom, b, i, &op->args[0], op->type, pass);
+            }
+            for (e = 0; e < edges(op); ++e) {
+                types::Edge *edge = &op->payload.edges[e];
+                const types::Block *dest = &f->block[edge->block - 1];
+                if (edge->argc != dest->argc)
+                    invalid_ir(pass, op->loc, "branch argument count does not match block", edge->label);
+                for (a = 0; a < edge->argc; ++a)
+                    check_value(f, names, &dom, b, i, &edge->args[a], f->def[dest->param_base + a].type, pass);
+            }
+        }
+    }
+    if (next_check != f->check_count)
+        invalid_ir(pass, f->loc, "invalid IR check position", f->name);
+}

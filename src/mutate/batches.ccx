@@ -1,0 +1,228 @@
+module ccx.mutate;
+
+static types::Global *new_global(types::Module *module, source::Location loc, const char *name)
+{
+    types::Global *object = &module->globals[module->global_count++];
+    abi::memset(object, 0, sizeof *object);
+    object->loc = loc;
+    object->size = object->alignment = 4;
+    abi::strcpy(object->name, name);
+    return object;
+}
+
+/* The batch publishes its ID range, so its entry can reject IDs that it does not contain. */
+static void define_bound(types::Module *module, source::Location loc, const char *name, unsigned value)
+{
+    types::Global *bound = new_global(module, loc, name);
+    unsigned i;
+    bound->storage = types::RODATA;
+    bound->initial = abi::host_resize(nullptr, 4);
+    for (i = 0; i < 4; ++i)
+        bound->initial[i] = (unsigned char)(value >> (8 * i));
+}
+
+static unsigned replacement_size(const types::Mutant *item)
+{
+    unsigned size = (unsigned)item->value;
+    return item->operand && size < sizeof other_string ? sizeof other_string : size;
+}
+
+/* Keep one replacement per kind in the batch. Pad it so reads at original literal offsets
+   remain in bounds even when the replacement visible as a string is shorter. */
+static void define_strings(types::Module *module, const types::TestSuite *suite, unsigned first, unsigned end)
+{
+    source::Location loc = suite->mutants[first].loc;
+    unsigned sizes[2] = {0};
+    unsigned i;
+    for (i = first; i < end; ++i) {
+        const types::Mutant *item = &suite->mutants[i];
+        if (item->group == types::MUT_STRING) {
+            unsigned size = replacement_size(item);
+            if (sizes[item->operand] < size)
+                sizes[item->operand] = size;
+        }
+    }
+    if (module->global_count + (sizes[0] != 0) + (sizes[1] != 0) > types::MAX_GLOBALS)
+        abi::fail(loc, "no space for mutation string objects", nullptr);
+    for (i = 0; i < 2; ++i) {
+        if (sizes[i]) {
+            types::Global *object = new_global(module, loc, string_objects[i]);
+            object->size = sizes[i];
+            object->alignment = 1;
+            object->storage = types::RODATA;
+            object->internal = 1;
+            object->initial = abi::host_resize(nullptr, object->size);
+            abi::memset(object->initial, 0, object->size);
+            if (i)
+                abi::memcpy(object->initial, other_string, sizeof other_string);
+        }
+    }
+}
+
+static void declare_runtime(types::Module *module, source::Location loc, unsigned first, unsigned end)
+{
+    types::Function *hit;
+    types::Global *active;
+    if (module->count == types::MAX_FUNCS || module->global_count + MUTATION_RUNTIME_GLOBALS > types::MAX_GLOBALS)
+        abi::fail(loc, "no space for mutation runtime declarations", nullptr);
+    hit = abi::ir_append_function(module, loc);
+    hit->declared = 1;
+    hit->argc = 1;
+    hit->result = types::VOID;
+    abi::strcpy(hit->name, "__ccx_test_hit");
+    abi::ir_define(hit, loc, "site", types::I32, -1, -1);
+    active = new_global(module, loc, "__ccx_test_active");
+    active->declared = 1;
+    active->storage = types::BSS;
+    define_bound(module, loc, "__ccx_test_first", first + 1);
+    define_bound(module, loc, "__ccx_test_last", end);
+}
+
+typedef struct {
+    unsigned blocks, definitions, operations;
+} MutationBudget;
+
+static MutationBudget added_cost(const types::Function *function, const types::Mutant *item, int first_at_site)
+{
+    const types::Operation *op = &function->op[item->operation];
+    unsigned result = has_result(op) != 0, joined = result || !terminator(op->kind);
+    /* The mutant's path emits one operation unless it only merges a literal or skips the original.
+       An early return neither defines a result nor continues at the join block. Some actions add
+       one operation with a result: the comparison that makes a result inclusive or negates it, or
+       the addition or comparison that adjusts or inverts an operand. Logical swaps and loop
+       jumps only change edges of the copied terminator, so they do not add further operations. */
+    unsigned copied = item->action != MUTATE_VALUE && item->action != MUTATE_DELETE;
+    unsigned extra = item->action == MUTATE_INCLUSIVE || item->action == MUTATE_NEGATE ||
+                     item->action == MUTATE_ADJUST || item->action == MUTATE_INVERT;
+    unsigned early = item->action == MUTATE_RETURN;
+    unsigned defined = copied && result && !early, continues = joined && !early;
+    return (MutationBudget){2 + (first_at_site ? joined : 0),
+                            1 + defined + extra + (first_at_site ? 2 + result : 0),
+                            2 + copied + extra + continues + (first_at_site ? 3 + joined : 0)};
+}
+
+static int fits_mutant(const types::Function *function, MutationBudget used, MutationBudget cost)
+{
+    return function->blocks + used.blocks + cost.blocks <= types::MAX_BLOCKS &&
+           function->definitions + used.definitions + cost.definitions <= types::MAX_VALUES &&
+           function->operations + used.operations + cost.operations <= types::MAX_IR_OPS;
+}
+
+static int mask_rules(const types::Target *target, types::Type type)
+{
+    int wide = type == types::I64;
+    return abi::target_rule(target, wide ? "sub.wrap.i64.reg" : "sub.wrap.i32.reg") &&
+           abi::target_rule(target, wide ? "and.i64.reg" : "and.i32.reg") &&
+           abi::target_rule(target, wide ? "xor.i64.reg" : "xor.i32.reg") &&
+           (!wide || (abi::target_rule(target, "zext.i64.high") && abi::target_rule(target, "zext.i64.low")));
+}
+
+/* Use the same global order and alignment as compile. The two runtime bounds precede the
+   byte-aligned string replacements. Mach-O also links the test runtime's "wb" mode string. */
+static types::size_t mutation_rodata(const types::Module *module, const types::Target *target)
+{
+    types::size_t size = 0;
+    unsigned i;
+    for (i = 0; i < module->global_count; ++i) {
+        const types::Global *object = &module->globals[i];
+        if (!object->declared && object->storage == types::RODATA) {
+            size = (size + object->alignment - 1) & ~((types::size_t)object->alignment - 1);
+            size += object->size;
+        }
+    }
+    return ((size + 3) & ~(types::size_t)3) + 8 + (target->format == types::OBJECT_MACHO ? sizeof "wb" : 0);
+}
+
+static void plan_batches(const types::Module *module, const types::Target *target, const types::MutationInput *input)
+{
+    types::TestSuite *suite = input->suite;
+    unsigned first = 0;
+    types::size_t rodata = 0;
+    suite->batches = abi::host_resize(nullptr, suite->mutant_count * sizeof *suite->batches);
+    while (first < suite->mutant_count) {
+        types::MutationBatch *batch = &suite->batches[suite->batch_count++];
+        unsigned end = first, function = types::MAX_FUNCS, site = suite->site_count;
+        unsigned strings[2] = {0};
+        MutationBudget used = {0};
+        abi::memset(batch, 0, sizeof *batch);
+        batch->first = first;
+        while (end < suite->mutant_count && (!suite->batch_size || end - first < suite->batch_size)) {
+            types::Mutant *item = &suite->mutants[end];
+            MutationBudget cost = added_cost(module->functions[item->function], item, site != item->site);
+            if (function != item->function) {
+                function = item->function;
+                used = (MutationBudget){0};
+            }
+            const types::Function *fn = module->functions[function];
+            if (input->optimization == types::OPT_BASIC && (item->group & (types::MUT_BITWISE | types::MUT_BITWISE_EXTRA)) &&
+                item->action == MUTATE_RENAME && (!end || suite->mutants[end - 1].site != item->site) &&
+                (end + 1 == suite->mutant_count || suite->mutants[end + 1].site != item->site) &&
+                mask_rules(target, fn->op[item->operation].type)) {
+                unsigned wide = fn->op[item->operation].type == types::I64;
+                MutationBudget select = {0, 8 + wide, 9 + wide};
+                if (fits_mutant(fn, used, select)) {
+                    cost = select;
+                    item->select_result = 1;
+                }
+            }
+            if (!fits_mutant(fn, used, cost))
+                break;
+            if (item->group == types::MUT_STRING) {
+                unsigned kind = item->operand, size = replacement_size(item);
+                const char *limit = nullptr;
+                if (!rodata)
+                    rodata = mutation_rodata(module, target);
+                if (strings[kind] < size) {
+                    unsigned other = strings[!kind];
+                    if (module->global_count + MUTATION_RUNTIME_GLOBALS + 1 + (other != 0) > types::MAX_GLOBALS)
+                        limit = "no global slot for mutation string object";
+                    else if (rodata + size + other > types::MAX_INITIALIZED_DATA)
+                        limit = "mutation string object exceeds available read-only section capacity";
+                    if (limit) {
+                        if (end == first)
+                            abi::fail(item->loc, limit, item->symbol);
+                        break;
+                    }
+                    strings[kind] = size;
+                }
+            }
+            used.blocks += cost.blocks;
+            used.definitions += cost.definitions;
+            used.operations += cost.operations;
+            site = item->site;
+            end++;
+        }
+        if (end == first)
+            abi::fail(suite->mutants[first].loc, "IR function has no capacity for a mutation guard",
+                       suite->mutants[first].symbol);
+        batch->end = end;
+        first = end;
+    }
+}
+
+extern "C" void ir_plan_mutations(types::Module *module, const types::Target *target, void *state)
+{
+    const types::MutationInput *input = state;
+    types::TestSuite *suite = input->suite;
+    find_candidates(module, input);
+    if (!suite->mutant_count)
+        abi::fail((source::Location){0}, "no eligible mutation candidates", nullptr);
+    plan_batches(module, target, input);
+}
+
+extern "C" void ir_mutate(types::Module *module, const types::Target *target, void *state)
+{
+    const types::MutationInput *input = state;
+    const types::TestSuite *suite = input->suite;
+    unsigned first = input->first;
+    (void)target;
+    declare_runtime(module, suite->mutants[first].loc, input->first, input->end);
+    define_strings(module, suite, input->first, input->end);
+    while (first < input->end) {
+        unsigned function = suite->mutants[first].function, end = first + 1;
+        while (end < input->end && suite->mutants[end].function == function)
+            ++end;
+        rewrite_function(module->functions[function], suite, first, end);
+        first = end;
+    }
+}

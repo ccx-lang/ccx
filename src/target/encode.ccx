@@ -1,0 +1,106 @@
+module ccx.target;
+
+static types::int64_t operand(const types::RuleStep *step, const types::int64_t *args, unsigned index)
+{
+    if (step->dynamic & (1u << index))
+        return args[step->bindings[index]];
+    return step->bindings[index];
+}
+
+extern "C" const char *target_module_constant(const types::Target *target, types::ModuleKind kind, unsigned index, int *value)
+{
+    if (kind == types::MODULE_TARGET_LINUX && index < target->syscall_count) {
+        *value = (int)target->syscall_numbers[index];
+        return target->syscall_names[index];
+    }
+    if (kind == types::MODULE_TARGET_LAYOUT) {
+        if (index == 0) {
+            *value = 8;
+            return "CHAR_BIT";
+        }
+        if (index == 1) {
+            *value = target->char_signed ? -128 : 0;
+            return "CHAR_MIN";
+        }
+        if (index == 2) {
+            *value = target->char_signed ? 127 : 255;
+            return "CHAR_MAX";
+        }
+    }
+    return nullptr;
+}
+
+extern "C" unsigned target_pointer_size(const types::Target *t)
+{
+    return t->format == types::OBJECT_WASM ? 4 : 8;
+}
+
+extern "C" unsigned target_layout(const types::Target *t)
+{
+    /* The width flags preserve the existing LP64 and LLP64 layout IDs. */
+    unsigned pointer = t->format == types::OBJECT_WASM ? types::LAYOUT_POINTER32 : 0;
+    return pointer | ((t->long_size == 4 ? 1u : 0u) << 25) | (t->char_signed << 24) |
+           (t->int_align << 16) | (t->long_align << 8) | t->ptr_align;
+}
+
+static int step_fits(const types::Target *t, const types::RuleStep *step, const types::int64_t *args)
+{
+    const types::Instruction *insn = &t->instructions.entries[step->instruction];
+    unsigned i;
+    for (i = 0; i < insn->argc; ++i)
+        if (!fits(insn->constraints[i], operand(step, args, i)))
+            return 0;
+    return 1;
+}
+
+extern "C" int target_fits(const types::Target *t, const types::Rule *rule, const types::int64_t *args)
+{
+    unsigned i;
+    for (i = 0; i < rule->count; ++i)
+        if (!step_fits(t, &rule->steps[i], args))
+            return 0;
+    return 1;
+}
+
+static types::uint64_t encode_step(const types::Target *t, const types::Rule *rule, unsigned index,
+                            const types::int64_t *args, source::Location loc)
+{
+    const types::RuleStep *step = &rule->steps[index];
+    const types::Instruction *insn = &t->instructions.entries[step->instruction];
+    types::uint64_t word = insn->word;
+    unsigned i;
+    if (!step_fits(t, step, args))
+        abi::fail(loc, "operands outside target encoding range", rule->name);
+    for (i = 0; i < insn->fields; ++i) {
+        types::Field f = insn->field[i];
+        types::uint64_t bits = (types::uint64_t)operand(step, args, f.operand) >> f.src;
+        word |= (bits & mask(f.width)) << f.dst;
+    }
+    return word;
+}
+
+extern "C" unsigned target_bytes(const types::Target *t, const types::Rule *rule)
+{
+    unsigned i, bytes = 0;
+    for (i = 0; i < rule->count; ++i)
+        bytes += t->instructions.entries[rule->steps[i].instruction].bytes;
+    return bytes;
+}
+
+extern "C" void target_encode(const types::Target *t, const types::Rule *rule, const types::int64_t *args,
+                   source::Location loc, unsigned char *out)
+{
+    unsigned i;
+    for (i = 0; i < rule->count; ++i) {
+        unsigned size = t->instructions.entries[rule->steps[i].instruction].bytes;
+        abi::put_le(out, encode_step(t, rule, i, args, loc), size);
+        out += size;
+    }
+}
+
+extern "C" types::uint32_t target_word(const types::Target *t, const types::Rule *rule, const types::int64_t *args, source::Location loc)
+{
+    if (rule->count != 1 || abi::target_bytes(t, rule) != 4)
+        abi::fail(loc, "expected a single four-byte instruction", rule->name);
+    return (types::uint32_t)encode_step(t, rule, 0, args, loc);
+}
