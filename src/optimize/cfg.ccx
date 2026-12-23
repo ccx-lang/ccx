@@ -5,10 +5,35 @@ static int discardable(const types::Operation *op)
     return op->kind == types::ALLOC || op->kind == types::HEAP_LOAD || pure_expression(op, binary_operation(op));
 }
 
+/* ir_value scans the definitions for a name that is not a plain number. Liveness looks up every
+   operand, so a function with at least this many definitions indexes their names instead. */
+enum { INDEXED_DEFINITIONS = 16 };
+
 typedef struct Liveness {
     unsigned char live[types::MAX_IR_OPS], parameters[types::MAX_VALUES];
     unsigned work[types::MAX_IR_OPS + types::MAX_VALUES], count, queued;
+    /* Definitions by name, built on the first lookup of each analysis when indexed is clear. */
+    types::uint16_t names[SSA_BUCKETS];
+    int indexed;
 } Liveness;
+
+/* The definition ir_value gives NAME. A rewrite may leave two definitions of one name; ir_value
+   then chooses which one is live, so the index keeps its choice. */
+static unsigned live_definition(Liveness *l, const types::Function *f, const char *name)
+{
+    if (f->definitions < INDEXED_DEFINITIONS)
+        return (unsigned)abi::ir_value(f, name);
+    if (!l->indexed) {
+        abi::memset(l->names, 0, sizeof l->names);
+        for (unsigned i = 0; i < f->definitions; ++i) {
+            const char *defined = f->def[i].name;
+            unsigned at = definition_bucket(l->names, f, defined);
+            l->names[at] = (types::uint16_t)((l->names[at] ? abi::ir_value(f, defined) : (int)i) + 1);
+        }
+        l->indexed = 1;
+    }
+    return (unsigned)l->names[definition_bucket(l->names, f, name)] - 1;
+}
 
 impl Liveness {
     void mark(unsigned index)
@@ -32,7 +57,7 @@ impl Liveness {
     {
         if (!value->name[0])
             return;
-        unsigned id = (unsigned)abi::ir_value(f, value->name);
+        unsigned id = live_definition(self, f, value->name);
         const types::Definition *def = &f->def[id];
         if (def->order >= 0) {
             self->mark((unsigned)def->order);
@@ -150,6 +175,7 @@ static void mark_live_code(types::Function *f, PassState *state, const Reachabil
     abi::memset(l->live, 0, f->operations);
     abi::memset(l->parameters, 0, f->definitions);
     l->queued = l->count = 0;
+    l->indexed = 0;
     for (unsigned b = 0; b < r->count; ++b) {
         const types::Block *block = &f->block[r->sequence[b]];
         for (unsigned i = block->first; i < block->end; ++i)
