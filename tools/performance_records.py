@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-from performance_build import FROZEN_REVISION
+from performance_build import FROZEN_REVISION, MODULE_DIRECTIVES
 from performance_verdict import EXIT_CODES, GAINS, PASSING, SIZE_BRANCHES, allowed_verdicts
 
 RECORD_DIR = "performance/records"
@@ -124,8 +124,8 @@ def workload_modules(treeish, repo=None):
     for name in names:
         if name.endswith(".build"):
             for line in git("show", f"{treeish}:{name}", repo=repo).splitlines():
-                fields = line.split()
-                if len(fields) == 3 and fields[0] == "module" and fields[2].startswith("tests/"):
+                fields = line.rstrip().split(maxsplit=2)
+                if len(fields) == 3 and fields[0] in MODULE_DIRECTIVES and fields[2].startswith("tests/"):
                     modules.add(fields[2])
     return modules
 

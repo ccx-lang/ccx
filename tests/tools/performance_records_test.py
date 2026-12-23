@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import FROZEN_REVISION
-from performance_records import history_best, measured_tree, record_name, validate_record, write_record
+from performance_records import gate_paths, history_best, measured_tree, record_name, validate_record, write_record
 
 
 def sample_record(**changes):
@@ -72,6 +72,16 @@ class MeasuredTreeTest(Repository):
         plain = self.commit({"src/a.ccx": "a"})
         nested = self.commit({"docs/performance/x.md": "x"})
         self.assertNotEqual(measured_tree(plain, repo=self.repo), measured_tree(nested, repo=self.repo))
+
+
+class WorkloadPathsTest(Repository):
+    def test_manifest_parts_are_protected_workload_paths(self):
+        tree = self.commit({
+            "benchmarks/bench.build": ("module tests.bench tests/bench.ccx\n"
+                                       "module-part tests.bench tests/bench/part one.ccx\n"),
+        })
+        self.assertTrue(gate_paths(["tests/bench/part one.ccx"], [tree], self.repo))
+        self.assertFalse(gate_paths(["tests/other.ccx"], [tree], self.repo))
 
 
 class RecordTest(unittest.TestCase):

@@ -17,7 +17,7 @@ make performance
 make performance BASE=REV CANDIDATE=REV PERF_ARGS='--case vm'
 ```
 
-工具用 `git archive` 导出各修订号的被测 tree，以 `make ccx` 构建宿主编译器，再用它以 `-O1` 编译该树的自举清单，之后的构建和计时都使用得到的编译器。基准清单中 `benchmarks/` 和 `tests/` 下的负载取自运行门禁的树，运行时模块和目标包取自各编译器自己的树，因此两边测量同一份负载。冻结基准 `9f8c980` 是 [performance_build.py](../tools/performance_build.py) 中的常量，修改它需要单独的 PR。导出的树、编译器和每次运行的报告保存在 `build/performance/`。
+工具用 `git archive` 导出各修订号的被测 tree，以 `make ccx` 构建宿主编译器，再用它以 `-O1` 编译该树的自举清单，之后的构建和计时都使用得到的编译器。基准清单中 `benchmarks/` 和 `tests/` 下的负载取自运行门禁的树，运行时模块和目标包取自各编译器自己的树，因此两边测量同一份负载。编译时间和编译器体积对照的主模块与 `module-part` 都从被编译源码的修订版读取。布局试验复制负载分片时保留其原始内容，填充函数只写入主模块。冻结基准 `9f8c980` 是 [performance_build.py](../tools/performance_build.py) 中的常量，修改它需要单独的 PR。导出的树、编译器和每次运行的报告保存在 `build/performance/`。
 
 用例共 32 个：11 个默认整数负载、7 个扩展用例，以及 [integer_variants.ccx](../benchmarks/integer_variants.ccx) 中的 14 个矩阵、模板计算、细循环和前置块内核，规模写在 [performance_gate.py](../tools/performance_gate.py) 中。所有用例用线程 CPU 计时，进程启动不计入。基线单次内核计算不足 1 ms 的用例判为无法判定。用例、规模、布局数和轮数只能在单独的 PR 中调整。
 

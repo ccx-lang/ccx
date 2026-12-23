@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from benchmark_loops import EXTENDED_CASES, INTEGER_CASES, build_reference
 from benchmark_pair import HostLoad, LinuxLoad, cpu_availability, measurement, memory_reasons
 import performance_build as build
-from performance_build import FROZEN_REVISION, BuildError
+from performance_build import FROZEN_REVISION, MODULE_DIRECTIVES, BuildError
 import performance_records as records
 from performance_verdict import (COMPILE_ROUNDS, EXIT_CODES, LAYOUTS, OUTLIER_PASSES, ROUNDS, confirm, confirm_compile,
                                  judge_case, judge_compile, lone_outlier, overall, percent, size_status, trimmed_mean)
@@ -514,8 +514,8 @@ def tool_info():
     workloads = {path for path in (ROOT / "benchmarks").rglob("*") if path.is_file()}
     for manifest in (ROOT / "benchmarks").glob("*.build"):
         for line in manifest.read_text().splitlines():
-            fields = line.split()
-            if len(fields) == 3 and fields[0] == "module" and fields[2].startswith("tests/"):
+            fields = line.rstrip().split(maxsplit=2)
+            if len(fields) == 3 and fields[0] in MODULE_DIRECTIVES and fields[2].startswith("tests/"):
                 workloads.add(ROOT / fields[2])
     workloads = sorted(workloads)
     return {"sha256": files_digest([ROOT / name for name in TOOL_FILES]), "workloads": files_digest(workloads)}

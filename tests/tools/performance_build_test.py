@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import performance_build
 from performance_build import (BuildError, bench_manifest, build_layouts, entry_offset, export_tree,
                                module_pad_source, native_target, pad_constants, pad_source, pad_workload,
-                               program_manifest, program_text_bytes)
+                               program_manifest, program_text_bytes, workload_tree)
 
 
 def native_or_none():
@@ -31,8 +31,11 @@ SOURCE = """\
 target targets/aarch64-macos-lp64.target
 module runtime.heap_abi runtime/heap_abi.ccx
 module ccx.location src/location.ccx
+module-part ccx.location src/location/path.ccx
 module benchmarks.integer benchmarks/integer.ccx
+module-part benchmarks.integer benchmarks/integer/kernel part.ccx
 module tests.macho_hot_loop tests/language/macho_hot_loop.ccx
+module-part tests.macho_hot_loop tests/language/macho_hot_loop/kernel.ccx
 link runtime.heap_abi
 entry benchmarks.integer
 """
@@ -155,8 +158,9 @@ class ManifestTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         base = Path(folder.name)
         self.tool, self.compiler, self.empty = base / "tool", base / "compiler", base / "empty"
-        for root, paths in ((self.tool, ("benchmarks/integer.ccx", "tests/language/macho_hot_loop.ccx")),
-                            (self.compiler, ("runtime/heap_abi.ccx", "src/location.ccx",
+        for root, paths in ((self.tool, ("benchmarks/integer.ccx", "benchmarks/integer/kernel part.ccx",
+                                         "tests/language/macho_hot_loop.ccx", "tests/language/macho_hot_loop/kernel.ccx")),
+                            (self.compiler, ("runtime/heap_abi.ccx", "src/location.ccx", "src/location/path.ccx",
                                              "targets/aarch64-macos-lp64.target")),
                             (self.empty, ("targets/aarch64-macos-lp64.target",))):
             for path in paths:
@@ -174,6 +178,9 @@ class ManifestTest(unittest.TestCase):
         self.assertIn(f"module runtime.heap_abi {compiler}/runtime/heap_abi.ccx", lines)
         self.assertIn(f"module ccx.location {compiler}/src/location.ccx", lines)
         self.assertIn(f"module benchmarks.integer {tool}/benchmarks/integer.ccx", lines)
+        self.assertIn(f"module-part ccx.location {compiler}/src/location/path.ccx", lines)
+        self.assertIn(f"module-part benchmarks.integer {tool}/benchmarks/integer/kernel part.ccx", lines)
+        self.assertIn(f"module-part tests.macho_hot_loop {tool}/tests/language/macho_hot_loop/kernel.ccx", lines)
         self.assertIn(f"module tests.macho_hot_loop {tool}/tests/language/macho_hot_loop.ccx", lines)
         self.assertIn("link runtime.heap_abi", lines)
         self.assertIn("entry benchmarks.integer", lines)
@@ -189,13 +196,29 @@ class ManifestTest(unittest.TestCase):
 
     def test_program_manifest_takes_every_module_from_the_source_tree(self):
         source_root = self.tool
-        for path in ("runtime/heap_abi.ccx", "src/location.ccx"):
+        for path in ("runtime/heap_abi.ccx", "src/location.ccx", "src/location/path.ccx"):
             (source_root / path).parent.mkdir(parents=True, exist_ok=True)
             (source_root / path).write_text("")
         lines = program_manifest(self.source, source_root, self.compiler, "aarch64-macos-lp64").splitlines()
         self.assertEqual(lines[0], f"target {self.compiler}/targets/aarch64-macos-lp64.target")
         self.assertIn(f"module runtime.heap_abi {source_root}/runtime/heap_abi.ccx", lines)
         self.assertIn(f"module benchmarks.integer {source_root}/benchmarks/integer.ccx", lines)
+        self.assertIn(f"module-part ccx.location {source_root}/src/location/path.ccx", lines)
+
+    def test_padding_copies_parts_without_another_padding_function(self):
+        root = self.source.parent / "padded"
+        for name, module in (("benchmarks/integer.ccx", "benchmarks.integer"),
+                             ("tests/language/macho_hot_loop.ccx", "tests.macho_hot_loop")):
+            (self.tool / name).write_text(f"module {module};\n")
+        part = "benchmarks/integer/kernel part.ccx"
+        contents = b"module benchmarks.integer;\nint kernel(void) { return 42; }\n"
+        (self.tool / part).write_bytes(contents)
+        paths = workload_tree(self.source, self.tool, root, [5])
+        self.assertEqual(paths, ["benchmarks/integer.ccx", "tests/language/macho_hot_loop.ccx"])
+        self.assertEqual((root / part).read_bytes(), contents)
+        self.assertIn("AAA_pad_0", (root / paths[0]).read_text())
+        self.assertIn(f"module-part benchmarks.integer {root}/{part}",
+                      bench_manifest(self.source, root, self.compiler, "aarch64-macos-lp64", None))
 
 
 class EntryTest(unittest.TestCase):
@@ -235,6 +258,25 @@ class NativeTest(unittest.TestCase):
                 self.assertEqual(image["sha256"], hashlib.sha256(data).hexdigest())
                 output = subprocess.check_output([image["image"], "fib", "12"], text=True)
                 self.assertEqual(output.strip(), "144")
+
+    def test_program_reads_parts_from_the_same_tree_as_their_module(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            source, compiler = work / "source", work / "compiler"
+            source.mkdir()
+            compiler.mkdir()
+            (compiler / "targets").symlink_to(ROOT / "targets", target_is_directory=True)
+            (source / "main.ccx").write_text("module tests.parts;\nint answer(void);\nint main(void) { return answer(); }\n")
+            for root, answer in ((source, 42), (compiler, 91)):
+                (root / "part one.ccx").write_text(f"module tests.parts;\nint answer(void) {{ return {answer}; }}\n")
+            manifest = source / "original.build"
+            manifest.write_text(f"target targets/{native_target()}.target\n"
+                                "module tests.parts main.ccx\nmodule-part tests.parts part one.ccx\nentry tests.parts\n")
+            rebuilt = work / "rewritten.build"
+            rebuilt.write_text(program_manifest(manifest, source, compiler, native_target()))
+            program = work / "program"
+            subprocess.run([ROOT / "ccx", "build", rebuilt, "-o", program], cwd=compiler, check=True)
+            self.assertEqual(subprocess.run([program]).returncode, 42)
 
     def test_program_text_is_the_compiler_size(self):
         with tempfile.TemporaryDirectory() as folder:
