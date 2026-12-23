@@ -860,6 +860,66 @@ void refreshes_incoming_edges_when_only_a_duplicate_branch_folds(void)
 }
 
 #test
+#mutate[live_definition, arithmetic, comparison, bitwise, return, unary]
+void marks_the_definition_that_ir_value_chooses_for_a_repeated_name(void)
+{
+    types::Module *m = &inline_module;
+    types::Parser parser;
+    abi::parser_init(&parser, "liveness_names.ir",
+        "ir 1\ntarget riscv64-linux-lp64\n"
+        "func @f(%x: i64, %p: ptr) -> void {\nentry:\n"
+        "  %a0 = add.wrap.i64 %x, 1\n"
+        "  %a1 = add.wrap.i64 %x, 2\n"
+        "  %a2 = add.wrap.i64 %x, 3\n"
+        "  %a3 = add.wrap.i64 %x, 4\n"
+        "  %a4 = add.wrap.i64 %x, 5\n"
+        "  %a5 = add.wrap.i64 %x, 6\n"
+        "  %a6 = add.wrap.i64 %x, 7\n"
+        "  %a7 = add.wrap.i64 %x, 8\n"
+        "  %a8 = add.wrap.i64 %x, 9\n"
+        "  %a9 = add.wrap.i64 %x, 10\n"
+        "  %a10 = add.wrap.i64 %x, 11\n"
+        "  %a11 = add.wrap.i64 %x, 12\n"
+        "  %a12 = add.wrap.i64 %x, 13\n"
+        "  %a13 = add.wrap.i64 %x, 14\n"
+        "  %a14 = add.wrap.i64 %x, 15\n"
+        "  %a15 = add.wrap.i64 %x, 16\n"
+        "  store volatile i64 %p, %a14\n  store volatile i64 %p, %a15\n  ret\n}\n");
+    abi::ir_parse(m, &parser);
+    abi::ir_validate(m);
+    types::Function *f = m->functions[0];
+    PassState state = {0};
+    Liveness *l = abi::host_resize(nullptr, sizeof *l);
+    const Reachability *r = analyze_reachability(&state.flow, f);
+    unsigned first = (unsigned)abi::ir_value(f, "a2"), plain = (unsigned)abi::ir_value(f, "a14");
+    unsigned early = (unsigned)abi::ir_value(f, "a3"), numbered = (unsigned)abi::ir_value(f, "a15");
+    assert(f->definitions >= INDEXED_DEFINITIONS && numbered == 17 && first < plain && early < numbered);
+    mark_live_code(f, &state, r, l);
+    assert(l->live[f->def[plain].order] && l->live[f->def[numbered].order]);
+    assert(!l->live[f->def[first].order] && !l->live[f->def[early].order]);
+
+    /* A rewrite may leave two definitions of one name. ir_value takes the first one, unless the
+       name numbers the other; the next analysis must index the new names and choose the same. */
+    abi::strcpy(f->def[first].name, "dup");
+    abi::strcpy(f->def[plain].name, "dup");
+    abi::strcpy(f->def[early].name, "v17");
+    abi::strcpy(f->def[numbered].name, "v17");
+    for (unsigned i = 0; i < f->operations; ++i) {
+        types::Value *stored = &f->op[i].args[1];
+        if (!abi::strcmp(stored->name, "a14"))
+            abi::strcpy(stored->name, "dup");
+        else if (!abi::strcmp(stored->name, "a15"))
+            abi::strcpy(stored->name, "v17");
+    }
+    assert(abi::ir_value(f, "dup") == (int)first && abi::ir_value(f, "v17") == (int)numbered);
+    mark_live_code(f, &state, r, l);
+    assert(l->live[f->def[first].order] && l->live[f->def[numbered].order]);
+    assert(!l->live[f->def[plain].order] && !l->live[f->def[early].order]);
+    abi::host_resize(l, 0);
+    abi::ir_free_module(m);
+}
+
+#test
 #mutate[allocation_stride, arithmetic, comparison, bitwise, return, unary]
 void recognizes_constant_heap_strides_only_within_the_supported_width(void)
 {
