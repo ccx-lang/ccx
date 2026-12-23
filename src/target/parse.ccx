@@ -1,0 +1,749 @@
+module ccx.target;
+
+static int patched_rule(const char *name)
+{
+    return !abi::strcmp(name, "call") || !abi::strcmp(name, "jump") || !abi::strcmp(name, "branch.zero") ||
+           !abi::strcmp(name, "addr.high") || !abi::strcmp(name, "addr.low");
+}
+
+static void validate_split_transfer(const types::Target *target, const types::Rule *rule, source::Location loc)
+{
+    if (target->page_address || target->rip_address || target->pc_end || rule->count != 2 ||
+        rule_inputs(target, rule) != 3 ||
+        target->instructions.entries[rule->steps[0].instruction].bytes != 4 ||
+        target->instructions.entries[rule->steps[1].instruction].bytes != 4)
+        abi::fail(loc, "split transfer requires two four-byte instructions and PC-relative high and low inputs", rule->name);
+}
+
+static void validate_rules(types::Target *t, source::Location loc)
+{
+    static const struct {
+        const char *name;
+        unsigned inputs;
+    } required[] = {
+        {"const", 2}, {"const.more", 2}, {"shift8", 1}, {"adjust", 1}, {"load", 2},
+        {"store", 2}, {"stack.addr", 2}, {"stack.addr.dynamic", 1}, {"adjust.dynamic", 1},
+        {"stack.store.i8", 2}, {"mem.addr.dynamic", 2},
+        {"mem.load.off.i8u", 3}, {"mem.load.off.i64", 3},
+        {"mem.load.i32", 2}, {"mem.load.i64", 2},
+        {"mem.store.i32", 2}, {"mem.store.i64", 2}, {"trunc.i32", 1}, {"sext.i64", 1},
+        {"mem.load.i8s", 2}, {"mem.load.i8u", 2}, {"mem.store.i8", 2},
+        {"narrow.i8.high", 1}, {"narrow.i8s.low", 1}, {"narrow.i8u.low", 1},
+        {"zext.i64.high", 1}, {"zext.i64.low", 1},
+        {"cmp.diff", 2}, {"cmp.eqz", 1}, {"cmp.nz", 1}, {"cmp.lt.s", 2}, {"cmp.lt.u", 2},
+        {"return", 0}, {"call", 1}, {"call.indirect", 1}, {"jump", 1},
+        {"addr.high", 2}, {"addr.low", 2},
+        {"branch.zero", 2}, {"exit", 0}, {"exit.code", 0}, {"trap", 0}
+    };
+    unsigned i;
+    for (i = 0; i < sizeof required / sizeof required[0]; ++i) {
+        const types::Rule *rule = abi::target_rule(t, required[i].name);
+        if ((t->rip_address && !abi::strcmp(required[i].name, "addr.low")) ||
+            ((t->format == types::OBJECT_MACHO || !abi::strcmp(t->os, "none")) &&
+             !abi::strncmp(required[i].name, "exit", 4)))
+            continue;
+        if (!rule)
+            abi::fail(loc, "missing backend rule", required[i].name);
+        if (!abi::strcmp(rule->name, "call") && rule->count == 2) {
+            validate_split_transfer(t, rule, loc);
+            if (t->call_field)
+                abi::fail(loc, "split call relocation starts at the first instruction", nullptr);
+            continue;
+        }
+        if (rule_inputs(t, rule) != (t->branch_flags && !abi::strcmp(rule->name, "branch.zero")
+                                   ? 1u : (1u << required[i].inputs) - 1))
+            abi::fail(loc, "rule has unexpected input bindings", rule->name);
+        if (rule->count != 1 && patched_rule(rule->name))
+            abi::fail(loc, "relocation rule must encode one instruction", rule->name);
+    }
+    if (t->branch_flags) {
+        const types::Rule *test = abi::target_rule(t, "branch.test");
+        if (!test || rule_inputs(t, test) != 1)
+            abi::fail(loc, "flag-based branches require a one-input branch.test rule", nullptr);
+    }
+    if (t->short_call_reloc) {
+        const types::Rule *rule = abi::target_rule(t, "call.short");
+        if (!rule || rule->count != 1 || rule_inputs(t, rule) != 1 ||
+            abi::target_bytes(t, rule) != 4 || abi::target_rule(t, "call")->count != 2 ||
+            t->short_call_reloc == t->call_reloc || t->short_call_reloc == t->addr_hi_reloc ||
+            t->short_call_reloc == t->addr_lo_reloc || t->short_call_reloc == t->absolute_reloc)
+            abi::fail(loc, "invalid short call relocation description", nullptr);
+    }
+    {
+        const types::Rule *jump = abi::target_rule(t, "jump.long");
+        if (jump)
+            validate_split_transfer(t, jump, loc);
+    }
+    if (t->call_field + 4 > abi::target_bytes(t, abi::target_rule(t, "call")) ||
+        t->address_field + 4 > abi::target_bytes(t, abi::target_rule(t, "addr.high")))
+        abi::fail(loc, "relocation field exceeds its instruction size", nullptr);
+    if (!t->rip_address && (abi::target_bytes(t, abi::target_rule(t, "addr.high")) != 4 ||
+                            abi::target_bytes(t, abi::target_rule(t, "addr.low")) != 4))
+        abi::fail(loc, "paired address relocation requires two four-byte instructions", nullptr);
+    const types::Rule *register_move = abi::target_rule(t, "register.move");
+    t->rules.register_move = 0;
+    if (register_move) {
+        if (register_move->count != 1 || rule_inputs(t, register_move) != 3)
+            abi::fail(loc, "register.move requires one instruction with two input bindings", t->name);
+        const types::Instruction *instruction = &t->instructions.entries[register_move->steps[0].instruction];
+        if (instruction->implicit_uses || instruction->implicit_clobbers)
+            abi::fail(loc, "register.move cannot have implicit register effects", t->name);
+        unsigned index = (unsigned)(register_move - t->rules.entries) + 1;
+        if (index != t->optimization.register_move)
+            t->rules.register_move = index;
+    }
+    types::uint64_t implicit_registers = 0;
+    for (i = 0; i < t->rules.count; ++i) {
+        const types::Rule *rule = &t->rules.entries[i];
+        types::size_t len = abi::strlen(rule->name);
+        if (len >= 4 && (!abi::strcmp(rule->name + len - 4, ".reg") ||
+                         !abi::strcmp(rule->name + len - 4, ".imm"))) {
+            if (rule_inputs(t, rule) != 7)
+                abi::fail(loc, "arithmetic rule needs three input bindings", rule->name);
+        }
+        for (unsigned step = 0; step < rule->count; ++step) {
+            const types::Instruction *instruction = &t->instructions.entries[rule->steps[step].instruction];
+            implicit_registers |= instruction->implicit_uses | instruction->implicit_clobbers;
+        }
+    }
+    t->rules.implicit_registers = implicit_registers;
+}
+
+typedef struct {
+    unsigned instructions, rules;
+    const char *host_syscalls, *after_syscalls;
+} CoreRuleCounts;
+
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
+                         const char **profile_end, CoreRuleCounts *core);
+
+static void import_rules(types::Target *t, types::Parser *p)
+{
+    char id[types::NAME_SIZE], *path;
+    const char *slash = abi::strrchr(p->path, '/');
+    types::size_t directory = slash ? (types::size_t)(slash - p->path) + 1 : 0;
+    source::Location loc = p->loc;
+    types::Target *base = abi::host_resize(nullptr, sizeof *base);
+    types::Parser input;
+    types::Digest digest;
+    const char *imports[2], *profile_end;
+    CoreRuleCounts core = {0};
+    char *text;
+    abi::name(p, id);
+    abi::expect(p, ";");
+    if (abi::strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != abi::strlen(id))
+        abi::fail(loc, "invalid source target ID for machine rules", id);
+    path = abi::host_resize(nullptr, directory + abi::strlen(id) + sizeof ".target");
+    abi::memcpy(path, p->path, directory);
+    abi::strcpy(path + directory, id);
+    abi::strcat(path, ".target");
+    text = abi::host_read(path);
+    profile_end = text + abi::strlen(text);
+    abi::memset(base, 0, sizeof *base);
+    abi::parser_init(&input, path, text);
+    parse_target(base, &input, 0, imports, &profile_end, &core);
+    if (abi::strcmp(base->name, id) || !t->arch[0] || abi::strcmp(base->arch, t->arch))
+        abi::fail(loc, "source target for machine rules has a different identity or architecture", id);
+    t->register_classes = base->register_classes;
+    t->instructions = base->instructions;
+    t->instructions.count = core.instructions;
+    t->rules = base->rules;
+    t->rules.count = core.rules;
+    abi::strcpy(t->rules.source_target, id);
+    /* Allocation settings belong to the importing target. */
+    for (unsigned i = 0; i < t->instructions.count; ++i)
+        t->instructions.entries[i].direct = 0;
+    abi::digest_init(&digest);
+    /* The importing target does not expose the Linux compiler's host calls. */
+    if (core.host_syscalls) {
+        abi::digest_update(&digest, text, (types::size_t)(core.host_syscalls - text));
+        abi::digest_update(&digest, core.after_syscalls, (types::size_t)(profile_end - core.after_syscalls));
+    } else {
+        abi::digest_update(&digest, text, (types::size_t)(profile_end - text));
+    }
+    abi::digest_finish(&digest, t->rule_source);
+    abi::host_resize(text, 0);
+    abi::host_resize(path, 0);
+    abi::host_resize(base, 0);
+}
+
+static void validate_macho(const types::Target *t, source::Location loc)
+{
+    if (t->call_reloc != 2 || t->short_call_reloc || !t->absolute_reloc_supported || t->absolute_reloc)
+        abi::fail(loc, "invalid Mach-O relocation description", t->name);
+    if (t->machine == 0x01000007) {
+        if (!t->rip_address || !t->pc_end || t->addr_hi_reloc != 1 ||
+            t->call_field + 4 != abi::target_bytes(t, abi::target_rule(t, "call")) ||
+            t->address_field + 4 != abi::target_bytes(t, abi::target_rule(t, "addr.high")))
+            abi::fail(loc, "invalid x86-64 Mach-O relocation description", t->name);
+    } else if (!t->page_address || t->pc_end || t->call_field || t->address_field ||
+               t->addr_hi_reloc != 3 || t->addr_lo_reloc != 4 || t->addr_low_bits != 12) {
+        abi::fail(loc, "invalid ARM64 Mach-O relocation description", t->name);
+    }
+}
+
+static void validate_win64(const types::Target *t, source::Location loc)
+{
+    if (t->win64 && (abi::strcmp(t->arch, "x86_64") || t->registers.argc != 4 || t->registers.args[0] != 1 || t->registers.args[1] != 2 ||
+        t->registers.args[2] != 8 || t->registers.args[3] != 9 || t->stack != 4 || t->stack_return != 8 || t->alignment != 16 ||
+        t->result != 0 || t->second_result != 64 || t->indirect_result != 64 || t->aggregate_words != 1 ||
+        !t->return_pointer || t->aggregate_stack || t->packed_arguments || !t->branch_flags || !t->normalize_i32 ||
+        t->scratch[0] != 10 || t->scratch[1] != 11 || t->scratch[2] != 12 || !t->save_scratch))
+        abi::fail(loc, "invalid Win64 calling convention description", t->name);
+    if (t->format == types::OBJECT_COFF && (!t->win64 || t->long_size != 4 || t->int_align != 4 ||
+        t->long_align != 4 || t->ptr_align != 8 || !t->rip_address || !t->pc_end || t->short_call_reloc ||
+        t->call_reloc != 4 || t->addr_hi_reloc != 4 || t->call_field != 1 || t->address_field != 3 ||
+        !t->absolute_reloc_supported || t->absolute_reloc != 1 ||
+        t->call_field + 4 != abi::target_bytes(t, abi::target_rule(t, "call")) ||
+        t->address_field + 4 != abi::target_bytes(t, abi::target_rule(t, "addr.high"))))
+        abi::fail(loc, "invalid Windows COFF layout or relocation description", t->name);
+}
+
+static void parse_format(types::Target *t, types::Parser *p, source::Location loc)
+{
+    if (abi::take(p, "macho")) {
+        unsigned major, minor, patch;
+        t->format = types::OBJECT_MACHO;
+        t->machine = abi::bounded(p, 4294967295U);
+        t->flags = abi::bounded(p, 4294967295U);
+        major = abi::bounded(p, 65535);
+        minor = abi::bounded(p, 255);
+        patch = abi::bounded(p, 255);
+        t->min_os = (major << 16) | (minor << 8) | patch;
+        if (abi::strcmp(t->os, "macos") || major < 11 ||
+            (t->machine == 0x0100000c ? abi::strcmp(t->arch, "aarch64") :
+             t->machine != 0x01000007 || abi::strcmp(t->arch, "x86_64") || t->flags != 3))
+            abi::fail(loc, "Mach-O target requires ARM64 or x86-64 macOS 11 or later", t->name);
+    } else if (abi::take(p, "coff")) {
+        t->format = types::OBJECT_COFF;
+        t->machine = abi::bounded(p, 65535U);
+        if (t->machine != 0x8664 || abi::strcmp(t->os, "windows") || abi::strcmp(t->arch, "x86_64"))
+            abi::fail(loc, "COFF target requires x86-64 Windows", t->name);
+    } else {
+        if (!abi::take(p, "elf"))
+            abi::fail(p->loc, "unsupported target object format", t->name);
+        t->format = types::OBJECT_ELF;
+        t->machine = abi::bounded(p, 65535U);
+        t->flags = abi::bounded(p, 4294967295U);
+    }
+    abi::expect(p, ";");
+}
+
+static void read_dll_imports(types::Target *t, types::Parser *p)
+{
+    while (abi::take(p, "dll")) {
+        unsigned i, index = t->import_count;
+        if (t->format != types::OBJECT_COFF || index == types::MAX_TARGET_IMPORTS)
+            abi::fail(p->loc, "invalid Windows DLL import declaration", t->name);
+        abi::name(p, t->import_libraries[index]);
+        abi::name(p, t->imports[index]);
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->imports[i], t->imports[index]))
+                abi::fail(p->loc, "duplicate Windows DLL import", t->imports[index]);
+        ++t->import_count;
+        abi::expect(p, ";");
+    }
+}
+
+static void parse_layout(types::Target *t, types::Parser *p, source::Location loc)
+{
+    abi::expect(p, "layout");
+    t->int_align = abi::bounded(p, 4);
+    t->long_align = abi::bounded(p, 8);
+    t->ptr_align = abi::bounded(p, 8);
+    if (!t->int_align || (t->int_align & (t->int_align - 1)) ||
+        !t->long_align || (t->long_align & (t->long_align - 1)) ||
+        !t->ptr_align || (t->ptr_align & (t->ptr_align - 1)))
+        abi::fail(loc, "invalid data-layout alignment", nullptr);
+    abi::expect(p, ";");
+    t->long_size = 8;
+    source::Location long_layout = p->loc;
+    if (abi::take(p, "layout.long")) {
+        t->long_size = abi::bounded(p, 8);
+        if ((t->long_size != 4 && t->long_size != 8) || t->long_align > t->long_size)
+            abi::fail(long_layout, "invalid long size or alignment in data layout", nullptr);
+        abi::expect(p, ";");
+    }
+    abi::expect(p, "char");
+    if (abi::take(p, "signed"))
+        t->char_signed = 1;
+    else
+        abi::expect(p, "unsigned");
+    abi::expect(p, ";");
+}
+
+static void parse_wasm_target(types::Target *t, types::Parser *p, source::Location loc)
+{
+    t->format = types::OBJECT_WASM;
+    abi::expect(p, ";");
+    parse_layout(t, p, loc);
+    if (abi::strcmp(t->os, "none") || abi::strcmp(t->arch, "wasm32") || abi::strcmp(t->abi, "ilp32") ||
+        t->int_align != 4 || t->long_align != 4 || t->ptr_align != 4 || t->long_size != 4)
+        abi::fail(loc, "Wasm target requires the wasm32-none ILP32 layout", t->name);
+    abi::expect(p, "");
+}
+
+static void parse_target(types::Target *t, types::Parser *p, int allow_rule_source, const char *imports[2],
+                         const char **profile_end, CoreRuleCounts *core)
+{
+    unsigned i;
+    types::uint64_t regs = 0, reserved;
+    source::Location loc = p->loc;
+    abi::expect(p, "target");
+    abi::name(p, t->name);
+    if (abi::take(p, "1"))
+        t->description_version = 1;
+    else if (abi::take(p, "2"))
+        t->description_version = 2;
+    else
+        abi::fail(p->loc, "expected target description version 1 or 2", t->name);
+    abi::expect(p, declaration_end);
+    abi::expect(p, "endian");
+    abi::expect(p, "little");
+    abi::expect(p, declaration_end);
+    if (abi::take(p, "platform")) {
+        abi::name(p, t->os);
+        abi::name(p, t->arch);
+        abi::name(p, t->abi);
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "wasm")) {
+        parse_wasm_target(t, p, loc);
+        imports[0] = imports[1] = p->token_start;
+        return;
+    }
+    parse_format(t, p, loc);
+    t->text_align = 4;
+    if (abi::take(p, "text.align")) {
+        t->text_align = abi::bounded(p, 16);
+        if (!t->text_align || (t->text_align & (t->text_align - 1)))
+            abi::fail(loc, "text alignment must be a power of two", nullptr);
+        abi::expect(p, declaration_end);
+    }
+    abi::expect(p, "reloc.call");
+    t->call_reloc = abi::bounded(p, 4294967295U);
+    if (!t->call_reloc)
+        abi::fail(loc, "call relocation type must be nonzero", nullptr);
+    abi::expect(p, declaration_end);
+    if (abi::take(p, "reloc.call.short")) {
+        t->short_call_reloc = abi::bounded(p, 4294967295U);
+        if (!t->short_call_reloc)
+            abi::fail(loc, "short call relocation type must be nonzero", nullptr);
+        abi::expect(p, declaration_end);
+    }
+    abi::expect(p, "reloc.addr");
+    t->page_address = abi::take(p, "page");
+    t->rip_address = !t->page_address && abi::take(p, "relative");
+    t->addr_hi_reloc = abi::bounded(p, 4294967295U);
+    if (!t->rip_address) {
+        t->addr_lo_reloc = abi::bounded(p, 4294967295U);
+        t->addr_low_bits = abi::bounded(p, 31);
+        if (!t->addr_lo_reloc || !t->addr_low_bits || t->addr_hi_reloc == t->addr_lo_reloc ||
+            t->addr_lo_reloc == t->call_reloc)
+            abi::fail(loc, "invalid paired address relocation description", nullptr);
+    }
+    if (!t->addr_hi_reloc || (t->addr_hi_reloc == t->call_reloc && t->format != types::OBJECT_COFF))
+        abi::fail(loc, "invalid address relocation type", nullptr);
+    abi::expect(p, declaration_end);
+    if (abi::take(p, "reloc.absolute")) {
+        t->absolute_reloc = abi::bounded(p, 4294967295U);
+        t->absolute_reloc_supported = 1;
+        if ((!t->absolute_reloc && t->format == types::OBJECT_ELF) || t->absolute_reloc == t->call_reloc ||
+            t->absolute_reloc == t->addr_hi_reloc || (!t->rip_address && t->absolute_reloc == t->addr_lo_reloc))
+            abi::fail(loc, "invalid absolute address relocation description", nullptr);
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "reloc.pc.end")) {
+        t->pc_end = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "reloc.fields")) {
+        t->call_field = abi::bounded(p, 4);
+        t->address_field = abi::bounded(p, 4);
+        if (!t->rip_address && t->address_field)
+            abi::fail(loc, "paired address relocation starts at its instruction", nullptr);
+        abi::expect(p, declaration_end);
+    }
+    abi::expect(p, "stack");
+    t->stack = abi::bounded(p, 63);
+    t->alignment = abi::bounded(p, 256);
+    if (t->alignment < 8 || (t->alignment & (t->alignment - 1)))
+        abi::fail(loc, "stack alignment must be a power of two of at least 8", nullptr);
+    abi::expect(p, declaration_end);
+    if (abi::take(p, "stack.return")) {
+        t->stack_return = abi::bounded(p, 8);
+        if (t->stack_return && t->stack_return != 8)
+            abi::fail(loc, "stack return address must be eight bytes", nullptr);
+        abi::expect(p, declaration_end);
+    }
+    parse_layout(t, p, loc);
+    abi::expect(p, "abi.aggregate");
+    t->aggregate_words = abi::bounded(p, 2);
+    if (!t->aggregate_words)
+        abi::fail(loc, "aggregate word limit must be positive", nullptr);
+    abi::expect(p, declaration_end);
+    if (abi::take(p, "abi.aggregate.full")) {
+        t->aggregate_full = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "abi.aggregate.stack")) {
+        t->aggregate_stack = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "abi.return.pointer")) {
+        t->return_pointer = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "abi.normalize.i32")) {
+        t->normalize_i32 = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "abi.packed.stack")) {
+        t->packed_arguments = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "abi.win64")) {
+        t->win64 = 1;
+        abi::expect(p, declaration_end);
+    }
+    t->frame_register = 64;
+    if (abi::take(p, "abi.frame")) {
+        t->frame_register = abi::bounded(p, 63);
+        abi::expect(p, declaration_end);
+    }
+    while (abi::take(p, "abi.reserve")) {
+        unsigned reg = abi::bounded(p, 63);
+        regs |= 1UL << reg;
+        abi::expect(p, declaration_end);
+    }
+    abi::expect(p, "args");
+    while (!abi::take(p, ";")) {
+        if (t->registers.argc == types::MAX_REG_ARGS)
+            abi::fail(p->loc, "too many argument registers", nullptr);
+        t->registers.args[t->registers.argc++] = abi::bounded(p, 63);
+    }
+    abi::expect(p, "result");
+    t->result = abi::bounded(p, 63);
+    abi::expect(p, declaration_end);
+    t->second_result = 64;
+    if (abi::take(p, "result.second")) {
+        t->second_result = abi::bounded(p, 63);
+        abi::expect(p, declaration_end);
+    }
+    t->indirect_result = 64;
+    if (abi::take(p, "result.indirect")) {
+        t->indirect_result = abi::bounded(p, 63);
+        abi::expect(p, declaration_end);
+    }
+    abi::expect(p, "link");
+    t->link = abi::bounded(p, 63);
+    abi::expect(p, declaration_end);
+    abi::expect(p, "scratch");
+    t->scratch[0] = abi::bounded(p, 63);
+    t->scratch[1] = abi::bounded(p, 63);
+    t->scratch[2] = abi::bounded(p, 63);
+    abi::expect(p, declaration_end);
+    if (abi::take(p, "scratch.save.last")) {
+        t->save_scratch = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "syscall.stack")) {
+        t->syscall_stack = 1;
+        abi::expect(p, declaration_end);
+    }
+
+    if (t->stack == t->link || (regs & ((1UL << t->stack) | (1UL << t->link))))
+        abi::fail(loc, "stack or link register overlaps a reserved register", nullptr);
+    regs |= (1UL << t->stack) | (1UL << t->link);
+    if (t->frame_register < 64) {
+        types::uint64_t bit = 1UL << t->frame_register;
+        if (regs & bit)
+            abi::fail(loc, "frame register overlaps a reserved register", nullptr);
+        regs |= bit;
+    }
+    reserved = regs;
+    for (i = 0; i < t->registers.argc; ++i) {
+        types::uint64_t bit = 1UL << t->registers.args[i];
+        if (regs & bit)
+            abi::fail(loc, "overlapping argument register", nullptr);
+        regs |= bit;
+    }
+    if (reserved & (1UL << t->result))
+        abi::fail(loc, "result register overlaps a reserved register", nullptr);
+    regs |= 1UL << t->result;
+    if (t->second_result < 64) {
+        if (t->second_result == t->result || (reserved & (1UL << t->second_result)))
+            abi::fail(loc, "second result register overlaps a reserved register", nullptr);
+        regs |= 1UL << t->second_result;
+    }
+    if (t->indirect_result < 64) {
+        types::uint64_t bit = 1UL << t->indirect_result;
+        if (regs & bit)
+            abi::fail(loc, "indirect result register overlaps a reserved register", nullptr);
+        regs |= bit;
+    }
+    for (i = 0; i < 3; ++i) {
+        types::uint64_t bit = 1UL << t->scratch[i];
+        if (regs & bit)
+            abi::fail(loc, "overlapping scratch register", nullptr);
+        regs |= bit;
+    }
+    if (abi::take(p, "branch.flags")) {
+        t->branch_flags = 1;
+        abi::expect(p, declaration_end);
+    }
+    if (abi::take(p, "memory.unaligned")) {
+        t->unaligned_memory = 1;
+        abi::expect(p, declaration_end);
+    }
+    const char *host_syscalls = nullptr;
+    for (const char *declaration = p->token_start; abi::take(p, "syscall"); declaration = p->token_start) {
+        unsigned index = t->syscall_count++;
+        if (index == types::MAX_TARGET_SYSCALLS)
+            abi::fail(p->loc, "too many target system calls", t->name);
+        abi::name(p, t->syscall_names[index]);
+        if (abi::strcmp(t->os, "linux"))
+            abi::fail(p->loc, "system call declarations require a Linux platform", t->name);
+        if (!abi::strncmp(t->syscall_names[index], "SYS_HOST_", sizeof "SYS_HOST_" - 1)) {
+            if (!host_syscalls)
+                host_syscalls = declaration;
+        } else if (host_syscalls) {
+            abi::fail(p->loc, "host system calls must follow ordinary system calls", t->syscall_names[index]);
+        }
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->syscall_names[i], t->syscall_names[index]))
+                abi::fail(p->loc, "duplicate target system call", t->syscall_names[index]);
+        t->syscall_numbers[index] = abi::bounded(p, 2147483647);
+        abi::expect(p, declaration_end);
+    }
+    if (core) {
+        core->host_syscalls = host_syscalls;
+        core->after_syscalls = p->token_start;
+    }
+    imports[0] = p->token_start;
+    while (abi::take(p, "libsystem")) {
+        unsigned index = t->import_count;
+        if (t->format != types::OBJECT_MACHO || index == types::MAX_TARGET_IMPORTS)
+            abi::fail(p->loc, "invalid libSystem import declaration", t->name);
+        abi::name(p, t->imports[index]);
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->imports[i], t->imports[index]))
+                abi::fail(p->loc, "duplicate libSystem import", t->imports[index]);
+        ++t->import_count;
+        abi::expect(p, declaration_end);
+    }
+    read_dll_imports(t, p);
+    if (abi::take(p, "imports.from")) {
+        if (t->format == types::OBJECT_ELF || t->import_count)
+            abi::fail(p->loc, "imports.from requires Mach-O or COFF without inline imports", t->name);
+        abi::name(p, t->import_file);
+        abi::expect(p, declaration_end);
+    }
+    imports[1] = p->token_start;
+    if (abi::take(p, "rules.from")) {
+        if (!allow_rule_source)
+            abi::fail(p->loc, "nested source targets for machine rules are unsupported", t->name);
+        import_rules(t, p);
+    }
+    while (t->description_version == 2 && abi::take(p, "regclass"))
+        parse_register_class(t, p);
+    while (abi::take(p, "insn"))
+        parse_instruction(t, p);
+    while (abi::take(p, "rule"))
+        parse_rule(t, p);
+    if (core) {
+        core->instructions = t->instructions.count;
+        core->rules = t->rules.count;
+    }
+    const char *configuration = p->token_start;
+    if (abi::take(p, "abi.leaf.registers"))
+        parse_register_allocation(t, p, regs);
+    else if (abi::take(p, "abi.call.preserved")) {
+        source::Location reg_loc = p->loc;
+        int darwin = x86_64_macho_darwin(t), win64 = x86_64_coff_win64(t);
+        if (!darwin && !win64 && !x86_64_elf_sysv(t))
+            abi::fail(reg_loc, "preserved-only register allocation requires x86-64 SysV ELF, Darwin Mach-O or Win64 COFF",
+                      t->name);
+        if (!abi::target_rule(t, "add.wrap.i64.imm"))
+            abi::fail(reg_loc, "preserved-only register allocation requires add.wrap.i64.imm", t->name);
+        types::uint64_t allowed = (1ULL << 3) | (15ULL << 12);
+        /* Keep the caller's frame pointer live throughout Mach-O code without unwind records. */
+        if (!darwin)
+            allowed |= 1ULL << 5;
+        if (win64)
+            allowed |= (1ULL << 6) | (1ULL << 7);
+        parse_preserved_registers(t, p, regs, allowed);
+    }
+    parse_target_optimizations(t, p);
+    /* Optional allocation and optimization settings share the base object ABI. */
+    if (p->token_start != configuration)
+        *profile_end = configuration;
+    abi::expect(p, "");
+    validate_rules(t, loc);
+    if (t->format == types::OBJECT_MACHO)
+        validate_macho(t, loc);
+    validate_win64(t, loc);
+}
+
+static void read_elf_relocations(types::Target *t, const char *target_path)
+{
+    char *path = abi::host_resize(nullptr, abi::strlen(target_path) + sizeof ".reloc");
+    char *text;
+    types::Parser parser, *p = &parser;
+    abi::strcpy(path, target_path);
+    abi::strcat(path, ".reloc");
+    text = abi::host_read_optional(path);
+    if (text) {
+        abi::parser_init(p, path, text);
+        abi::expect(p, "relocations");
+        abi::expect(p, "1");
+        abi::expect(p, ";");
+        while (abi::take(p, "elf.reloc")) {
+            static const char *const kinds[] = {
+                "abs64", "abs32", "signed32", "pcrel32",
+                "arm.branch26", "arm.page21", "arm.lo12",
+                "rv.call", "rv.jal", "rv.hi20", "rv.lo12.i", "rv.lo12.s",
+                "rv.pcrel.hi20", "rv.pcrel.lo12.i", "rv.pcrel.lo12.s", "relax"
+            };
+            unsigned i, type = abi::bounded(p, 4294967295U);
+            char kind[types::NAME_SIZE];
+            types::ElfReloc *reloc;
+            if (!type || t->elf_reloc_count == types::MAX_ELF_RELOC_KINDS)
+                abi::fail(p->loc, "invalid external ELF relocation declaration", t->name);
+            for (i = 0; i < t->elf_reloc_count; ++i)
+                if (t->elf_relocs[i].type == type)
+                    abi::fail(p->loc, "duplicate external ELF relocation type", t->name);
+            reloc = &t->elf_relocs[t->elf_reloc_count++];
+            reloc->type = type;
+            abi::name(p, kind);
+            for (i = 0; i < sizeof kinds / sizeof kinds[0] && abi::strcmp(kinds[i], kind); ++i)
+                continue;
+            if (i == sizeof kinds / sizeof kinds[0])
+                abi::fail(p->loc, "unknown external ELF relocation operation", kind);
+            reloc->kind = (types::ElfRelocKind)i;
+            if (reloc->kind == types::ELF_ARM_LO12)
+                reloc->shift = abi::bounded(p, 4);
+            abi::expect(p, ";");
+        }
+        abi::expect(p, "");
+        abi::host_resize(text, 0);
+    }
+    abi::host_resize(path, 0);
+}
+
+extern "C" const char *target_libsystem_name(void)
+{
+    return "/usr/lib/libSystem.B.dylib";
+}
+
+extern "C" void target_reset(types::Target *t)
+{
+    abi::host_resize(t->register_classes.entries, 0);
+    abi::host_resize(t->instructions.entries, 0);
+    abi::host_resize(t->rules.entries, 0);
+    abi::memset(t, 0, sizeof *t);
+}
+
+extern "C" void target_parse(types::Target *t, types::Parser *p)
+{
+    const char *description = p->token_start;
+    const char *imports[2];
+    const char *profile_end = description + abi::strlen(description);
+    types::Digest digest;
+    target_reset(t);
+    parse_target(t, p, 1, imports, &profile_end, nullptr);
+    if (t->format == types::OBJECT_MACHO) {
+        abi::strcpy(t->macho_library, abi::target_libsystem_name());
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, description, (types::size_t)(profile_end - description));
+        abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
+        abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_LEGACY]);
+    }
+    if (t->format == types::OBJECT_ELF) {
+        read_elf_relocations(t, p->path);
+    } else {
+        /* Import declarations only affect the final link. Keep the compilation profile
+           stable across inline imports, sidecars and changes to the sidecar reference. */
+        abi::digest_init(&digest);
+        abi::digest_update(&digest, description, (types::size_t)(imports[0] - description));
+        abi::digest_update(&digest, imports[1], (types::size_t)(profile_end - imports[1]));
+        abi::digest_update(&digest, t->rule_source, sizeof t->rule_source);
+        abi::digest_finish(&digest, t->object_profiles[types::TARGET_PROFILE_COMPILE]);
+    }
+}
+
+extern "C" char *target_import_path(const types::Target *t, const char *target_path)
+{
+    const char *slash;
+    types::size_t directory;
+    char *path;
+    if (!t->import_file[0])
+        return nullptr;
+    slash = abi::strrchr(target_path, '/');
+    directory = slash ? (types::size_t)(slash - target_path) + 1 : 0;
+    path = abi::host_resize(nullptr, directory + sizeof t->import_file);
+    abi::memcpy(path, target_path, directory);
+    abi::strcpy(path + directory, t->import_file);
+    return path;
+}
+
+extern "C" void target_parse_imports(types::Target *t, types::Parser *p)
+{
+    char library[types::NAME_SIZE];
+    types::size_t length;
+    int macho = t->format == types::OBJECT_MACHO;
+    abi::expect(p, "imports");
+    abi::expect(p, "1");
+    abi::expect(p, ";");
+    if (!macho && t->format != types::OBJECT_COFF)
+        abi::fail(p->loc, "library imports require a Mach-O or COFF target", t->name);
+    abi::expect(p, macho ? "macho" : "dll");
+    if (abi::strcmp(p->text, "\"") || p->token_size < 3 || p->token_size - 2 >= sizeof library)
+        abi::fail(p->loc, "expected a quoted library name", nullptr);
+    length = p->token_size - 2;
+    abi::memcpy(library, p->token_start + 1, length);
+    library[length] = 0;
+    if (abi::strspn(library, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/@") != length ||
+        (!macho && abi::strchr(library, '/')))
+        abi::fail(p->loc, "invalid library name", library);
+    if (macho) {
+        if (t->import_count && abi::strcmp(t->macho_library, library))
+            abi::fail(p->loc, "multiple Mach-O libraries are unsupported", library);
+        abi::strcpy(t->macho_library, library);
+    }
+    abi::next(p);
+    abi::expect(p, ";");
+    abi::expect(p, "symbol");
+    do {
+        source::Location loc = p->loc;
+        char symbol[types::NAME_SIZE];
+        unsigned i, index = t->import_count;
+        abi::name(p, symbol);
+        abi::expect(p, ";");
+        if (index == types::MAX_TARGET_IMPORTS)
+            abi::fail(loc, "too many library imports", library);
+        for (i = 0; i < index; ++i)
+            if (!abi::strcmp(t->imports[i], symbol)) {
+                char detail[2 * types::NAME_SIZE + sizeof " in "];
+                abi::strcpy(detail, symbol);
+                abi::strcat(detail, " in ");
+                abi::strcat(detail, library);
+                abi::fail(loc, "duplicate library import", detail);
+            }
+        abi::strcpy(t->imports[index], symbol);
+        if (!macho)
+            abi::strcpy(t->import_libraries[index], library);
+        ++t->import_count;
+    } while (abi::take(p, "symbol"));
+    abi::expect(p, "");
+}
+
+extern "C" void target_read_imports(types::Target *t, const char *path)
+{
+    types::CSource input = {0};
+    types::Parser p;
+    input.text = abi::host_read(path);
+    abi::c_parser_init(&p, path, &input);
+    abi::target_parse_imports(t, &p);
+    abi::host_resize(input.text, 0);
+}

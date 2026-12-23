@@ -383,35 +383,35 @@ target_parse_imports lt.u -> lt-or-equal
 ROWS
 )
 [ "$(survivors "$result")" = "$expected" ] || fail "encoding survivors"
-implicit_steps=$(anchor src/target.ccx 'step < rule->count' 'step < rule->count' 5)
-shared_move_index=$(anchor src/target.ccx 'register_move - t->rules.entries' '+ 1;' 0)
-local_move_index=$(anchor src/target.ccx 't->optimization.register_move = (types::uint16_t)(index + 1);' '+ 1)' 0)
-local_move_win64=$(anchor src/target.ccx '!x86_64_elf_sysv(t) && !x86_64_macho_darwin(t) && !x86_64_coff_win64(t)' '!x86_64_coff_win64(t)' 0)
-win64_profile=$(anchor src/target.ccx 'return t->format == types::OBJECT_COFF && t->machine == 0x8664' 'return ' 0)
-indexed_binding=$(anchor src/target.ccx 't->optimization.memory_index[i] = ' '+ 1)' 0)
-offset_binding=$(anchor src/target.ccx 't->optimization.memory_offset[i] = ' '+ 1)' 0)
-offset_store_scratch=$(anchor src/target.ccx 't->scratch[i >= types::MEM_STORE_I8' '>= ' 0)
-extension_binding=$(anchor src/target.ccx 't->optimization.integer_extend[i] = ' '+ 1)' 0)
-logical_binding=$(anchor src/target.ccx 't->optimization.logical_immediate[i] = ' '+ 1)' 0)
-arithmetic_binding=$(anchor src/target.ccx 't->optimization.arithmetic_immediate[i] = ' '+ 1)' 0)
+implicit_steps=$(anchor src/target/parse.ccx 'step < rule->count' 'step < rule->count' 5)
+shared_move_index=$(anchor src/target/parse.ccx 'register_move - t->rules.entries' '+ 1;' 0)
+local_move_index=$(anchor src/target/optimizations.ccx 't->optimization.register_move = (types::uint16_t)(index + 1);' '+ 1)' 0)
+local_move_win64=$(anchor src/target/optimizations.ccx '!x86_64_elf_sysv(t) && !x86_64_macho_darwin(t) && !x86_64_coff_win64(t)' '!x86_64_coff_win64(t)' 0)
+win64_profile=$(anchor src/target/optimizations.ccx 'return t->format == types::OBJECT_COFF && t->machine == 0x8664' 'return ' 0)
+indexed_binding=$(anchor src/target/optimizations.ccx 't->optimization.memory_index[i] = ' '+ 1)' 0)
+offset_binding=$(anchor src/target/optimizations.ccx 't->optimization.memory_offset[i] = ' '+ 1)' 0)
+offset_store_scratch=$(anchor src/target/optimizations.ccx 't->scratch[i >= types::MEM_STORE_I8' '>= ' 0)
+extension_binding=$(anchor src/target/optimizations.ccx 't->optimization.integer_extend[i] = ' '+ 1)' 0)
+logical_binding=$(anchor src/target/optimizations.ccx 't->optimization.logical_immediate[i] = ' '+ 1)' 0)
+arithmetic_binding=$(anchor src/target/optimizations.ccx 't->optimization.arithmetic_immediate[i] = ' '+ 1)' 0)
 expect_rows "^KILLED [0-9]+ src/target\\.ccx:$upper [a-z.:]*fits lt\\.s -> lt-or-equal by tests\\.encoding::" \
-    "^KILLED [0-9]+ src/target\\.ccx:$implicit_steps ccx\\.target::validate_rules lt\\.u -> lt-or-equal by tests\\.encoding::encodes_riscv64 " \
+    "^KILLED [0-9]+ src/target/parse\\.ccx:$implicit_steps ccx\\.target::validate_rules lt\\.u -> lt-or-equal by tests\\.encoding::encodes_riscv64 " \
     ' ccx\.target::validate_rules logical not -> drop logical not by tests\.encoding::rejects_elf_target_without_exit' \
-    "^KILLED [0-9]+ src/target\\.ccx:$shared_move_index ccx\\.target::validate_rules add\\.wrap\\.i32 -> sub\\.wrap\\.i32 by tests\\.encoding::encodes_aarch64_and_x86_64" \
-    "^KILLED [0-9]+ src/target\\.ccx:$local_move_index ccx\\.target::parse_optimized_register_move add\\.wrap\\.i32 -> sub\\.wrap\\.i32 by tests\\.encoding::encodes_aarch64_and_x86_64" \
-    "^KILLED [0-9]+ src/target\\.ccx:$local_move_win64 ccx\\.target::parse_optimized_register_move logical not -> drop logical not by tests\\.encoding::encodes_riscv64 " \
+    "^KILLED [0-9]+ src/target/parse\\.ccx:$shared_move_index ccx\\.target::validate_rules add\\.wrap\\.i32 -> sub\\.wrap\\.i32 by tests\\.encoding::encodes_aarch64_and_x86_64" \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$local_move_index ccx\\.target::parse_optimized_register_move add\\.wrap\\.i32 -> sub\\.wrap\\.i32 by tests\\.encoding::encodes_aarch64_and_x86_64" \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$local_move_win64 ccx\\.target::parse_optimized_register_move logical not -> drop logical not by tests\\.encoding::encodes_riscv64 " \
     ' ccx\.target::aarch64_darwin_optimizations ret -> ret 1 by tests\.encoding::rejects_register_allocation_for_an_unrecognized_abi' \
     ' ccx\.target::x86_64_elf_sysv ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \
     ' ccx\.target::x86_64_macho_darwin ret -> ret 0 by tests\.encoding::encodes_aarch64_and_x86_64' \
     ' ccx\.target::x86_64_macho_darwin ret -> ret 1 by tests\.encoding::reads_x86_preserved_only_registers' \
-    "^KILLED [0-9]+ src/target\\.ccx:$win64_profile ccx\\.target::x86_64_coff_win64 ret -> ret 0 by tests\\.encoding::encodes_riscv64 " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$win64_profile ccx\\.target::x86_64_coff_win64 ret -> ret 0 by tests\\.encoding::encodes_riscv64 " \
     ' ccx\.target::x86_64_coff_win64 ret -> ret 1 by tests\.encoding::rejects_x86_preserved_pool_for_an_unrecognized_abi' \
-    "^KILLED [0-9]+ src/target\\.ccx:$indexed_binding ccx\\.target::parse_indexed_memory add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_aarch64_and_x86_64 " \
-    "^KILLED [0-9]+ src/target\\.ccx:$offset_binding ccx\\.target::parse_memory_offsets add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_constant_memory_offsets " \
-    "^KILLED [0-9]+ src/target\\.ccx:$offset_store_scratch ccx\\.target::parse_memory_offsets lt\\.u -> lt-or-equal by tests\\.encoding::rejects_memory_offset_store_without_data_scratch " \
-    "^KILLED [0-9]+ src/target\\.ccx:$extension_binding ccx\\.target::parse_integer_extensions add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_normalized_integer_extensions " \
-    "^KILLED [0-9]+ src/target\\.ccx:$logical_binding ccx\\.target::parse_logical_immediates add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_logical_immediates " \
-    "^KILLED [0-9]+ src/target\\.ccx:$arithmetic_binding ccx\\.target::parse_arithmetic_immediates add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_arithmetic_immediates " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$indexed_binding ccx\\.target::parse_indexed_memory add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_aarch64_and_x86_64 " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$offset_binding ccx\\.target::parse_memory_offsets add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_constant_memory_offsets " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$offset_store_scratch ccx\\.target::parse_memory_offsets lt\\.u -> lt-or-equal by tests\\.encoding::rejects_memory_offset_store_without_data_scratch " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$extension_binding ccx\\.target::parse_integer_extensions add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_normalized_integer_extensions " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$logical_binding ccx\\.target::parse_logical_immediates add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_logical_immediates " \
+    "^KILLED [0-9]+ src/target/optimizations\\.ccx:$arithmetic_binding ccx\\.target::parse_arithmetic_immediates add\\.wrap\\.i64 -> sub\\.wrap\\.i64 by tests\\.encoding::encodes_scalar_arithmetic_immediates " \
     ' ccx\.target::parse_preserved_registers and\.i64 -> or\.i64 by tests\.encoding::rejects_x86_preserved_register_outside_the_abi' \
     ' ccx\.target::parse_instruction mul\.wrap\.i64 -> add\.wrap\.i64 by tests\.encoding::reads_wasm32_layout' \
     ' ccx\.target::parse_rule mul\.wrap\.i32 -> add\.wrap\.i32 by tests\.encoding::reads_wasm32_layout' \
