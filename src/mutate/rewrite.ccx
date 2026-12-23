@@ -1,0 +1,324 @@
+module ccx.mutate;
+
+static void numbered(char *out, const char *prefix, unsigned number)
+{
+    char digits[16];
+    unsigned n = 0;
+    abi::strcpy(out, prefix);
+    out += abi::strlen(out);
+    do {
+        digits[n++] = (char)('0' + number % 10);
+        number /= 10;
+    } while (number);
+    while (n)
+        *out++ = digits[--n];
+    *out = 0;
+}
+
+typedef struct Path {
+    types::Function *fn;
+    unsigned block;
+} Path;
+
+impl Path {
+    unsigned new_block(source::Location loc)
+    {
+        unsigned index = self->fn->blocks;
+        types::Block *b = abi::ir_append_block(self->fn, loc);
+        numbered(b->name, "ccx.guard.b", index);
+        return index;
+    }
+
+    void enter(unsigned block)
+    {
+        self->block = block;
+        self->fn->block[block].first = self->fn->operations;
+    }
+
+    void end()
+    {
+        self->fn->block[self->block].end = self->fn->operations;
+    }
+
+    types::Operation *op(source::Location loc, types::Kind kind)
+    {
+        return abi::ir_append(self->fn, loc, kind);
+    }
+
+    types::Value result(types::Operation *op, types::Type type)
+    {
+        types::Value value = {0};
+        value.loc = op->loc;
+        numbered(value.name, "ccx.guard.v", self->fn->definitions);
+        op->result = abi::ir_define(self->fn, value.loc, value.name, type, (int)self->block,
+                                    (int)self->fn->operations - 1);
+        return value;
+    }
+
+    types::Value compare(source::Location loc, types::Type type, const char *name,
+                         types::Value a, types::Value b)
+    {
+        types::Operation *op = self->op(loc, types::COMPARE);
+        op->type = type;
+        abi::strcpy(op->name, name);
+        op->args[0] = a;
+        op->args[1] = b;
+        return self->result(op, types::I32);
+    }
+
+    types::Value binary(source::Location loc, types::Type type, const char *name, types::Value a, types::Value b)
+    {
+        types::Operation *op = self->op(loc, types::BINARY);
+        op->type = type;
+        abi::strcpy(op->name, name);
+        op->args[0] = a;
+        op->args[1] = b;
+        return self->result(op, type);
+    }
+
+    void condition(source::Location loc, types::Value value, unsigned yes, unsigned no)
+    {
+        types::Operation *op = self->op(loc, types::CBR);
+        op->type = types::I32;
+        op->args[0] = value;
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], yes);
+        abi::ir_set_edge(self->fn, &op->payload.edges[1], no);
+        self->end();
+    }
+
+    void jump(source::Location loc, unsigned join)
+    {
+        types::Operation *op = self->op(loc, types::BR);
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], join);
+        self->end();
+    }
+
+    void merge_result(source::Location loc, unsigned join, types::Value value)
+    {
+        types::Operation *op = self->op(loc, types::BR);
+        abi::ir_set_edge(self->fn, &op->payload.edges[0], join);
+        abi::ir_resize_edge(&self->fn->operand_pool, &op->payload.edges[0], 1);
+        op->payload.edges[0].args[0] = value;
+        self->end();
+    }
+
+    types::Operation *copy(const types::Operation *original)
+    {
+        types::Operation *op = self->op(original->loc, original->kind);
+        *op = *original;
+        abi::ir_copy_operands(&self->fn->operand_pool, op);
+        return op;
+    }
+
+    types::Value active(source::Location loc, unsigned site)
+    {
+        types::Operation *op = self->op(loc, types::CALL);
+        op->type = types::VOID;
+        abi::strcpy(op->name, "__ccx_test_hit");
+        op->argc = 1;
+        op->args[0] = literal(loc, (types::int64_t)site);
+
+        op = self->op(loc, types::ADDRESS);
+        op->type = types::PTR;
+        abi::strcpy(op->name, "__ccx_test_active");
+        types::Value address = self->result(op, types::PTR);
+        op = self->op(loc, types::LOAD);
+        op->type = types::I32;
+        op->alignment = 4;
+        op->args[0] = address;
+        return self->result(op, types::I32);
+    }
+
+    /* Both bitwise alternatives use the same already evaluated operands.
+       Select the value without adding control flow to the containing loop. */
+    void select_bitwise(const types::Operation *original, const types::Mutant *mutant, unsigned id, unsigned definition)
+    {
+        source::Location loc = original->loc;
+        types::Type type = original->type;
+        int wide = type == types::I64;
+        const char *xor_opcode = wide ? "xor.i64" : "xor.i32";
+        types::Value active = self->active(loc, mutant->site);
+        types::Value match = self->compare(loc, types::I32, "eq", active, literal(loc, id));
+        if (wide) {
+            types::Operation *cast = self->op(loc, types::CAST);
+            cast->type = type;
+            abi::strcpy(cast->name, "zext");
+            cast->args[0] = match;
+            match = self->result(cast, type);
+        }
+        types::Value mask = self->binary(loc, type, wide ? "sub.wrap.i64" : "sub.wrap.i32", literal(loc, 0), match);
+        types::Value value = self->binary(loc, type, original->name, original->args[0], original->args[1]);
+        types::Value changed = self->binary(loc, type, mutant->opcode, original->args[0], original->args[1]);
+        types::Value difference = self->binary(loc, type, xor_opcode, value, changed);
+        types::Value selected = self->binary(loc, type, wide ? "and.i64" : "and.i32", difference, mask);
+        types::Operation *result = self->op(loc, types::BINARY);
+        result->type = type;
+        abi::strcpy(result->name, xor_opcode);
+        result->args[0] = value;
+        result->args[1] = selected;
+        result->result = definition;
+        self->fn->def[definition].block = (int)self->block;
+        self->fn->def[definition].order = (int)self->fn->operations - 1;
+    }
+
+    /* Emit the original operation, or one mutant of it, and continue at the join block. */
+    void alternative(const types::Operation *original, const types::Mutant *mutant, int definition,
+                     int joined, unsigned join)
+    {
+        source::Location loc = original->loc;
+        types::Operation *op;
+        types::Value changed = {0};
+        if (mutant && mutant->action == MUTATE_VALUE) {
+            self->merge_result(loc, join, literal(loc, mutant->value));
+            return;
+        }
+        if (mutant && mutant->action == MUTATE_DELETE) {
+            self->jump(loc, join);
+            return;
+        }
+        if (mutant && mutant->action == MUTATE_RETURN) {
+            self->op(loc, types::RET)->args[0] = literal(loc, mutant->value);
+            self->end();
+            return;
+        }
+        /* An adjusted or inverted operand is computed before the copy of the operation that reads it. */
+        if (mutant && (mutant->action == MUTATE_ADJUST || mutant->action == MUTATE_INVERT)) {
+            types::Value input = *abi::ir_argument(original, mutant->operand);
+            types::Type type = self->fn->def[abi::ir_value(self->fn, input.name)].type;
+            char name[types::NAME_SIZE];
+            if (mutant->action == MUTATE_INVERT) {
+                changed = self->compare(loc, type, "eq", input, literal(loc, 0));
+            } else {
+                name[0] = 0;
+                text_put(name, "add.wrap.");
+                text_put(name, abi::ir_type_name(type));
+                changed = self->binary(loc, type, name, input, literal(loc, mutant->value));
+            }
+        }
+        op = self->copy(original);
+        if (mutant && (mutant->action == MUTATE_SWAP || mutant->action == MUTATE_LOGICAL)) {
+            types::Edge saved = op->payload.edges[0];
+            op->payload.edges[0] = op->payload.edges[1];
+            op->payload.edges[1] = saved;
+            if (mutant->action == MUTATE_LOGICAL) {
+                types::Edge *shortcut = &op->payload.edges[mutant->operand];
+                abi::strcpy(shortcut->label, mutant->opcode);
+                abi::ir_resize_edge(&self->fn->operand_pool, shortcut, 1);
+                shortcut->args[0] = literal(loc, mutant->value);
+            }
+        } else if (mutant && mutant->action == MUTATE_EDGE_VALUE) {
+            op->payload.edges[0].args[0] = literal(loc, mutant->value);
+        } else if (mutant && mutant->action == MUTATE_JUMP) {
+            abi::strcpy(op->payload.edges[0].label, mutant->opcode);
+        } else if (mutant && mutant->action == MUTATE_OPERAND) {
+            *abi::ir_argument_ref(op, mutant->operand) = literal(loc, mutant->value);
+            /* A literal branch condition is an integer; a pointer literal could only be null. */
+            if (op->kind == types::CBR)
+                op->type = types::I32;
+        } else if (mutant && mutant->action == MUTATE_RESULT) {
+            self->result(op, self->fn->def[definition].type);
+            self->merge_result(loc, join, literal(loc, mutant->value));
+            return;
+        } else if (mutant && mutant->action == MUTATE_INCLUSIVE) {
+            op->args[0] = original->args[1];
+            op->args[1] = original->args[0];
+            types::Value reversed = self->result(op, types::I32);
+            types::Value inclusive = self->compare(loc, types::I32, "eq", reversed, literal(loc, 0));
+            self->merge_result(loc, join, inclusive);
+            return;
+        } else if (mutant && mutant->action == MUTATE_EXCHANGE) {
+            op->args[0] = original->args[1];
+            op->args[1] = original->args[0];
+        } else if (mutant && mutant->action == MUTATE_NEGATE) {
+            types::Value value = self->result(op, types::I32);
+            self->merge_result(loc, join, self->compare(loc, types::I32, "eq", value, literal(loc, 0)));
+            return;
+        } else if (mutant && (mutant->action == MUTATE_ADJUST || mutant->action == MUTATE_INVERT)) {
+            *abi::ir_argument_ref(op, mutant->operand) = changed;
+        } else if (mutant) {
+            abi::strcpy(op->name, mutant->opcode);
+        }
+        if (definition >= 0) {
+            types::Value result = self->result(op, self->fn->def[definition].type);
+            self->merge_result(loc, join, result);
+        } else if (joined) {
+            self->jump(loc, join);
+        } else {
+            self->end();
+        }
+    }
+}
+
+static void rewrite_function(types::Function *function, const types::TestSuite *suite, unsigned first, unsigned end)
+{
+    unsigned mutation_at[types::MAX_IR_OPS] = {0};
+    int definition_at[types::MAX_IR_OPS];
+    types::Function old = *function;
+    Path path = {function, 0};
+    unsigned i, j, index;
+
+    abi::memset(definition_at, 255, sizeof definition_at);
+    for (i = 0; i < old.definitions; ++i)
+        if (old.def[i].order >= 0)
+            definition_at[old.def[i].order] = (int)i;
+    for (i = end; i != first; --i)
+        mutation_at[suite->mutants[i - 1].operation] = i;
+
+    function->op = nullptr;
+    function->block = nullptr;
+    /* The original function and its operands remain owned by the batch snapshot. */
+    function->operand_pool = (types::OperandPool){0};
+    function->def = abi::host_resize(nullptr, old.definitions * sizeof *old.def);
+    function->def_capacity = old.definitions;
+    abi::memcpy(function->def, old.def, old.definitions * sizeof *old.def);
+    function->operations = function->blocks = function->op_capacity = function->block_capacity = 0;
+    for (i = 0; i < old.blocks; ++i) {
+        types::Block *b = abi::ir_append_block(function, old.block[i].loc);
+        *b = old.block[i];
+    }
+    for (i = 0; i < old.blocks; ++i) {
+        path.enter(i);
+        for (j = old.block[i].first; j < old.block[i].end; ++j) {
+            const types::Operation *op = &old.op[j];
+            int definition = definition_at[j];
+            unsigned ordinal = mutation_at[j];
+            if (!ordinal) {
+                if (definition >= 0) {
+                    function->def[definition].block = (int)path.block;
+                    function->def[definition].order = (int)function->operations;
+                }
+                path.copy(op);
+                continue;
+            }
+            if (suite->mutants[ordinal - 1].select_result) {
+                path.select_bitwise(op, &suite->mutants[ordinal - 1], ordinal, (unsigned)definition);
+                continue;
+            }
+            /* Operations that fall through, with or without a result, continue in a join block. */
+            int joined = definition >= 0 || !terminator(op->kind);
+            unsigned join = joined ? path.new_block(op->loc) : 0;
+            types::Value active = path.active(op->loc, suite->mutants[ordinal - 1].site);
+            for (index = ordinal - 1; index < end && suite->mutants[index].operation == j; ++index) {
+                unsigned changed = path.new_block(op->loc), next = path.new_block(op->loc);
+                types::Value match = path.compare(op->loc, types::I32, "eq", active,
+                                                  literal(op->loc, (types::int64_t)index + 1));
+                path.condition(op->loc, match, changed, next);
+                path.enter(changed);
+                path.alternative(op, &suite->mutants[index], definition, joined, join);
+                path.enter(next);
+            }
+            path.alternative(op, nullptr, definition, joined, join);
+            if (joined) {
+                if (definition >= 0) {
+                    types::Block *block = &function->block[join];
+                    block->param_base = (unsigned)definition;
+                    block->argc = 1;
+                    function->def[definition].block = (int)join;
+                    function->def[definition].order = -1;
+                }
+                path.enter(join);
+            }
+        }
+        path.end();
+    }
+}
