@@ -24,8 +24,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_build import BuildError, FROZEN_REVISION
-from performance_gate import (GATE_CASES, GateFailure, HostBusy, Pace, Workspace, default_jobs, main, measure_compile,
-                              measure_units, plan_round, run_jobs, summary)
+from performance_gate import (CONTROL_RERUNS, GATE_CASES, REMEASURE_ATTEMPTS, GateFailure, HostBusy, Pace, Workspace,
+                              default_jobs, main, measure_compile, measure_units, plan_round, run_jobs, summary)
 from performance_records import validate_record
 from performance_verdict import COMPILE_ROUNDS, LAYOUTS, OUTLIER_PASSES, ROUNDS
 
@@ -135,10 +135,15 @@ class FakeWorkspace:
         self.compile_spike_change = .03
         # Compile times by (side, level), in place of self.compile.
         self.level_compile = {}
+        # Relative changes of the next candidate builds at each level, one per build.
+        self.compile_noise = {}
+        # Nanoseconds that the next builds take beyond their CPU time, one per build.
+        self.compile_stalls = []
         self.jobs = 1
         self.cpus = 10
         self.remeasure_seconds = 5
         self.quiet_seconds = 0
+        self.remeasure_quiet_seconds = 0
         self.busy = self.frozen = ()
         self.processes = [("hog", 97.0)]
 
@@ -198,14 +203,18 @@ class FakeWorkspace:
         image.write_text("c")
         return image
 
-    def compile_ns(self, compiler, compiler_root, source_root, level, directory):
+    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout):
         side = compiler.parent.name
         spike = 0
         if side == "candidate" and self.compile_spike:
             self.compile_spike -= 1
             spike = self.compile_spike_change
+        if side == "candidate" and self.compile_noise.get(level):
+            spike = self.compile_noise[level].pop(0)
+        stall = self.compile_stalls.pop(0) if self.compile_stalls else 0
         # Without jitter a compile verdict depends only on the configured times, never on the seed.
-        return self.level_compile.get((side, level), self.compile[side]) * (1 + spike)
+        cpu = round(self.level_compile.get((side, level), self.compile[side]) * (1 + spike))
+        return {"cpu_ns": cpu, "wall_ns": cpu + stall}
 
     def history(self, cases):
         return {case: self.best.get(case, "HEAD") for case in cases}
@@ -217,8 +226,10 @@ class Timing:
     (side, case, layout, n) to an action taken as sample n of that layout begins, counted from 0."""
 
     def __init__(self, slower=None, checksum=None, kernel=10_000_000, interrupt_after=None, stalled=(), noise=.0005,
-                 stalled_calls=None, on_call=None, spikes=None, on_sample=None):
+                 stalled_calls=None, on_call=None, spikes=None, on_sample=None, noisy=None):
         self.noise = noise
+        # The (side, case) pairs that NOISE applies to, all of them by default; the others vary by 0.05%.
+        self.noisy = noisy
         self.spikes = {key: list(changes) for key, changes in (spikes or {}).items()}
         self.on_sample = on_sample or {}
         self.seen = Counter()
@@ -256,7 +267,8 @@ class Timing:
             self.on_sample[(side, case, layout, number)]()
         if self.interrupt_after is not None and len(self.calls) > self.interrupt_after:
             raise KeyboardInterrupt
-        jitter = random.uniform(-self.noise, self.noise)
+        noise = self.noise if self.noisy is None or (side, case) in self.noisy else .0005
+        jitter = random.uniform(-noise, noise)
         kernel = self.kernel.get(case, 10_000_000) if isinstance(self.kernel, dict) else self.kernel
         ns = round(kernel * (1 + self.slower.get((side, case), 0) + jitter) * (1 + spike))
         checksum = self.checksum.get((side, case), 42)
@@ -467,6 +479,47 @@ class SamplerTest(unittest.TestCase):
 
 
 class PaceTest(unittest.TestCase):
+    def test_single_cpu_cannot_fit_a_sample_and_the_idle_reserve(self):
+        with self.assertRaisesRegex(HostBusy, "at least two CPUs"):
+            Pace(1, 1, 5)
+
+    def test_retry_concurrency_is_capped_at_idle_capacity(self):
+        pace = Pace(4, 2, 5)
+        pace.wait_for_quiet(FakeMachine(), 0, 1, lambda: "advice")
+        self.assertEqual((pace.quiet_jobs, pace.allowed), (1, 1))
+
+    def test_readings_without_new_ticks_cannot_establish_quiet(self):
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        machine = FakeMachine(frozen=range(2, 5))
+        pace = Pace(4, 10, 5, clock=lambda: now)
+        with mock.patch("performance_gate.time.sleep", side_effect=sleep):
+            pace.wait_for_quiet(machine, .02, 10, lambda: "advice")
+        self.assertEqual(machine.reads, 6)
+        self.assertAlmostEqual(now, .05)
+
+    def test_wait_for_quiet_needs_a_quiet_stretch_with_room_for_every_job(self):
+        # Reads 1 to 5 see a busy host. A window that still holds one of them leaves room for fewer than four
+        # units, so the wait ends only once a whole stretch of quiet readings lies behind it.
+        machine = FakeMachine(busy=range(1, 6))
+        pace = Pace(4, 10, 5)
+        pace.allowed = 1
+        pace.wait_for_quiet(machine, .02, 1, lambda: "advice")
+        self.assertGreater(machine.reads, 6)
+        self.assertEqual(pace.allowed, 4)
+        self.assertIsNotNone(pace.deadline)
+
+    def test_wait_for_quiet_ends_at_the_deadline(self):
+        pace = Pace(4, 10, .05)
+        with self.assertRaises(HostBusy) as raised:
+            pace.wait_for_quiet(FakeMachine(busy=range(1, 10 ** 9)), .01, 1, lambda: "Busiest other processes: hog.")
+        self.assertIn("no 0.01 seconds of a quiet host", str(raised.exception))
+        self.assertIn("Busiest other processes: hog.", str(raised.exception))
+
     def test_room_adds_back_the_units_that_ran(self):
         # On 10 CPUs a reading must keep 30% of them idle, and each unit of the gate takes one CPU; units that
         # ran for part of the time count for that part.
@@ -639,7 +692,7 @@ class ParallelTest(unittest.TestCase):
 
 
 class ConcurrentCompiles:
-    """compile_ns that takes 5 ms, returns a distinct time per build and records who built what, where."""
+    """compile_sample that takes 5 ms, returns a distinct time per build and records who built what, where."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -649,7 +702,7 @@ class ConcurrentCompiles:
         self.builds = {}
         self.sequence = Counter()
 
-    def compile_ns(self, compiler, compiler_root, source_root, level, directory):
+    def compile_sample(self, compiler, compiler_root, source_root, level, directory, machine, timeout):
         thread = threading.get_ident()
         with self.lock:
             if directory in self.active:
@@ -662,18 +715,20 @@ class ConcurrentCompiles:
             self.sequence[thread] += 1
             ns = 100_000_000 + len(self.builds)
             self.builds[ns] = (thread, self.sequence[thread], compiler.parent.name)
-        return ns
+        return {"cpu_ns": ns, "wall_ns": ns}
 
 
 class CompileTimingTest(unittest.TestCase):
     """Compile rounds run like units: one round's compilers back to back in one worker, rounds at once."""
 
-    def measure(self, workspace, jobs):
+    def measure(self, workspace, jobs, machine=None, kept=None):
         compilers = {tree: (Path(f"/compilers/{tree}/ccx"), Path(f"/trees/{tree}"))
                      for tree in ("frozen", "base", "candidate")}
+        args = SimpleNamespace(load_window_ms=2)
         with tempfile.TemporaryDirectory() as folder:
             return measure_compile(workspace, compilers, Path("/trees/frozen"), Path(folder), random.Random(1),
-                                   lambda message: None, jobs=jobs)
+                                   lambda message: None, machine or FakeMachine(), args, Pace(jobs, 10, 5, 0),
+                                   kept=kept, jobs=jobs)
 
     def test_compile_rounds_overlap_up_to_the_jobs(self):
         workspace = ConcurrentCompiles()
@@ -700,6 +755,25 @@ class CompileTimingTest(unittest.TestCase):
         workspace = ConcurrentCompiles()
         self.measure(workspace, jobs=4)
         self.assertEqual(workspace.shared, [])
+
+    def test_compile_round_built_on_a_busy_host_is_built_again(self):
+        kept = []
+        times = self.measure(ConcurrentCompiles(), jobs=2, machine=FakeMachine(busy=range(2, 30)), kept=kept)
+        self.assertIn(["CPU availability"], [pair["excluded"] for pair in kept])
+        self.assertEqual(len([pair for pair in kept if not pair["excluded"]]), 2 * COMPILE_ROUNDS)
+        self.assertNotIn(None, [value for level in times.values() for series in level.values() for value in series])
+
+    def test_compile_round_built_off_the_cpu_is_built_again(self):
+        # The first build takes 20 ms beyond its 1 ms of CPU time, so its round is built again.
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = FakeWorkspace(Path(folder))
+        workspace.compile = {"base": 1_000_000, "candidate": 1_000_000, "frozen": 1_000_000}
+        workspace.compile_stalls = [20_000_000]
+        kept = []
+        self.measure(workspace, jobs=1, kept=kept)
+        self.assertEqual(kept[0]["excluded"], ["time off the CPU"])
+        self.assertTrue(any(pair["unit"] == kept[0]["unit"] and not pair["excluded"] for pair in kept[1:]))
+        self.assertEqual(len([pair for pair in kept if not pair["excluded"]]), 2 * COMPILE_ROUNDS)
 
 
 class GateTest(unittest.TestCase):
@@ -776,12 +850,28 @@ class GateTest(unittest.TestCase):
         self.assertEqual(vm["status"], "slower")
         self.assertEqual(vm["first"]["status"], "slower")
 
-    def test_flagged_control_voids_the_run(self):
+    def test_flagged_control_measures_every_case_again(self):
+        # The control stays 3% slow, so both reruns of the main measurement flag it too.
         timing = Timing(slower={("control", "fib"): .03})
         code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
         self.assertEqual(report["control"]["status"], "slower")
-        self.assertEqual(Counter(side for side, _ in timing.calls)["control"], ROUNDS * LAYOUTS)
+        self.assertEqual(len(report["control"]["voided_runs"]), CONTROL_RERUNS)
+        self.assertEqual(Counter(side for side, _ in timing.calls)["control"], (1 + CONTROL_RERUNS) * ROUNDS * LAYOUTS)
+        self.assertEqual(Counter(case for side, case in timing.calls if side == "candidate")["vm"],
+                         1 + (1 + CONTROL_RERUNS) * ROUNDS * LAYOUTS)
+        self.assertIn("the environment control is slower; measuring every case again in full", self.log)
+        self.assertIn(f"control: slower, measured every case again {CONTROL_RERUNS} times", self.output)
+
+    def test_control_flag_that_a_rerun_does_not_find_again_is_voided(self):
+        # The control runs 3% slow in the main measurement only; the rerun judges every case anew.
+        timing = Timing(spikes={("control", "fib", layout): [.03] * ROUNDS for layout in range(LAYOUTS)})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(report["control"]["status"], "neutral")
+        self.assertEqual([run["status"] for run in report["control"]["voided_runs"]], ["slower"])
+        self.assertEqual(len([pair for pair in report["samples"]["rerun"] if pair["unit"][1] == "vm"]),
+                         ROUNDS * LAYOUTS)
 
     def test_noisy_host_is_unreliable(self):
         # 4% noise hides a 2% slowdown of vm; the gate must not call that run neutral.
@@ -791,7 +881,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(report["control"]["reason"], "too noisy")
 
     def test_host_busy_past_the_deadline_stops_the_run(self):
-        # Every read sees a busy host, so no pair is valid and the warm-up waits until the deadline.
+        # Every read sees a busy host, so no compile round is valid before the deadline.
         self.workspace.busy = range(1, 10 ** 9)
         self.workspace.remeasure_seconds = .2
         self.workspace.jobs = 4
@@ -815,13 +905,13 @@ class GateTest(unittest.TestCase):
                       "rerun once the host is quiet.", report["error"])
 
     def test_busy_warmup_pairs_are_measured_again(self):
-        # Reads 2 to 29 find the host busy. The gate waits for a quiet host, before or after the first pairs
-        # (depending on whether the first busy reading comes before them), and the pairs that the busy
-        # readings judge are measured again.
-        self.workspace.busy = range(2, 30)
-        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort", "--case", "fib", "--case", "sieve")
+        # The 28 reads from the first warm-up sample on find the host busy. The gate waits for a quiet host,
+        # and the pairs that the busy readings judge are measured again.
+        timing = Timing(on_call={1: lambda: (self.workspace.made.busy_next(28), time.sleep(.01))})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort", "--case", "fib", "--case", "sieve")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         warmup = report["samples"]["warmup"]
+        self.assertTrue(any(pair["excluded"] for pair in warmup))
         self.assertTrue(all(pair["excluded"] == ["CPU availability"] for pair in warmup if pair["excluded"]))
         self.assertEqual(sorted(pair["unit"][1] for pair in warmup if not pair["excluded"]),
                          ["fib", "sieve", "sort", "vm"])
@@ -829,10 +919,10 @@ class GateTest(unittest.TestCase):
         self.assertIn("the host has room again", self.log)
 
     def test_warmup_pairs_without_new_cpu_ticks_are_measured_again(self):
-        # Darwin updates CPU ticks once a second; readings without new ticks cannot judge a pair. Reads 2 to
-        # 49 see none.
-        self.workspace.frozen = range(2, 50)
-        code, report = self.run_gate(Timing(), "--case", "vm", "--case", "sort")
+        # Darwin updates CPU ticks once a second; readings without new ticks cannot judge a pair. The 48 reads
+        # from the first warm-up sample on see none.
+        timing = Timing(on_call={1: lambda: (self.workspace.made.freeze_next(48), time.sleep(.01))})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         warmup = report["samples"]["warmup"]
         self.assertEqual(warmup[0]["excluded"], ["too few CPU ticks"])
@@ -870,22 +960,115 @@ class GateTest(unittest.TestCase):
         self.assertEqual(Counter(case for side, case in timing.calls if side == "candidate")["vm"],
                          1 + ROUNDS * LAYOUTS)
 
-    def test_two_disturbed_pairs_are_not_measured_again(self):
-        # Two pairs 15% slow in different layouts are noise, not one disturbed pair, so vm stays too noisy.
+    def test_noisy_history_confirmation_measures_only_candidate_and_history(self):
+        self.workspace.best = {"vm": "best"}
+        # History is 2% faster. The main comparison flags it, but the confirmation has
+        # opposing layout shifts and broad within-layout noise. Only the history pair is retried.
+        spikes = {("best", "vm", layout): [0] * (ROUNDS + (layout == 0)) +
+                  [shift + .04, shift - .04, shift] for layout, shift in
+                  enumerate([.05, -.05] * (LAYOUTS // 2))}
+        code, report = self.run_gate(Timing(slower={("best", "vm"): -.02}, spikes=spikes), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        self.assertEqual(report["cases"][0]["status"], "neutral")
+        history = report["history"]["comparisons"][0]["cases"][0]
+        self.assertEqual((history["status"], history["first"]["status"]), ("slower", "slower"))
+        self.assertEqual([sample["status"] for sample in history["voided"]], ["unreliable", "slower"])
+        confirm = report["samples"]["confirm"]
+        self.assertEqual(len(confirm), 3 * ROUNDS * LAYOUTS)
+        self.assertTrue(all(set(pair["samples"]) == {"candidate", "history best"} for pair in confirm))
+
+    def test_disturbed_results_cannot_agree_to_accept_a_slowdown(self):
+        # Initial noise hides a 2% slowdown. The first two full retries appear neutral, but the
+        # sampler reports both as disturbed. Only the next two and the usual confirmation count.
+        noisy = [.08, -.08, 0]
+        timing = Timing(slower={("candidate", "vm"): .02},
+                        spikes={("candidate", "vm", layout): [0] * (layout == 0) +
+                                [shift + spike for spike in noisy] + [-.02] * (2 * ROUNDS)
+                                for layout, shift in enumerate([.06, -.06] * (LAYOUTS // 2))})
+        measured = measure_units
+        attempts = 0
+
+        def disturb(units, images, rounds, *args, **kwargs):
+            nonlocal attempts
+            results = measured(units, images, rounds, *args, **kwargs)
+            if rounds == ROUNDS and all(set(labels) == {"base", "candidate"} for _, labels in units):
+                attempts += 1
+                if attempts <= 2:
+                    args[-1].disturbed = True
+            return results
+
+        with mock.patch("performance_gate.measure_units", side_effect=disturb):
+            code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        discarded = report["cases"][0]["first"]["voided"]
+        self.assertEqual([sample["status"] for sample in discarded], ["unreliable", "neutral", "neutral", "slower"])
+        self.assertEqual([sample.get("discarded") for sample in discarded], [None, "host load", "host load", None])
+
+    def test_two_disturbed_pairs_are_measured_again_in_full(self):
+        # Two pairs 15% slow in different layouts are noise, not one disturbed pair, so no single pair is
+        # measured again. The whole comparison is, twice: the two remeasures agree, and vm is judged on the
+        # later one alone.
         timing = Timing(spikes={("candidate", "vm", 3): [.15], ("candidate", "vm", 5): [.15]})
         code, report = self.run_gate(timing, "--case", "vm")
-        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
-        self.assertEqual(report["cases"][0]["reason"], "too noisy")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
         self.assertEqual(self.outlier_pairs(report), [])
+        vm = report["cases"][0]
+        self.assertEqual((vm["status"], [(voided["status"], voided["reason"]) for voided in vm["voided"]]),
+                         ("neutral", [("unreliable", "too noisy"), ("neutral", None)]))
+        self.assertEqual(len([pair for pair in report["samples"]["remeasure"] if pair["unit"][1] == "vm"]),
+                         2 * ROUNDS * LAYOUTS)
+        self.assertIn("measuring vm again in full", self.log)
+        self.assertIn("measured again in full: vm 2", self.output)
+
+    def test_remeasure_that_the_next_one_does_not_reproduce_is_unreliable(self):
+        # Only the second and the fourth remeasure of vm are under the noise limit, so no two remeasures in a
+        # row agree: under noise that lasts, one remeasure under the limit is luck, not a verdict.
+        noisy, clean = [.04, -.04, 0], [0, 0, 0]
+        timing = Timing(spikes={("candidate", "vm", layout): [0] * (layout == 0) + noisy + noisy + clean + noisy +
+                                clean for layout in range(LAYOUTS)})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        vm = report["cases"][0]
+        self.assertEqual((vm["status"], vm["reason"]), ("unreliable", "not reproduced"))
+        self.assertEqual(len(vm["voided"]), REMEASURE_ATTEMPTS)
+        self.assertEqual([voided["status"] for voided in vm["voided"]],
+                         ["unreliable", "unreliable", "neutral", "unreliable"])
+        self.assertRegex(self.output, r"\nvm +unreliable .*not reproduced\n")
+
+    def test_slowdown_hidden_by_noise_is_found_by_the_remeasure(self):
+        # vm is 2% slower. In the main measurement each layout's samples also move by up to 9%, so vm is too
+        # noisy and its layouts disagree; measured again on a quiet host, the slowdown shows and is confirmed.
+        # Layout 0 also runs the warm-up sample.
+        spikes = {("candidate", "vm", layout): [0] * (layout == 0) + [shift + .04, shift - .04, shift]
+                  for layout, shift in enumerate([.05, -.05] * (LAYOUTS // 2))}
+        timing = Timing(slower={("candidate", "vm"): .02}, spikes=spikes)
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        vm = report["cases"][0]
+        self.assertEqual((vm["status"], vm["first"]["status"]), ("slower", "slower"))
+        self.assertEqual([voided["status"] for voided in vm["first"]["voided"]], ["unreliable", "slower"])
+
+    def test_disturbed_remeasure_does_not_count(self):
+        # Every measurement of vm is too noisy. The host turns busy as the first remeasure begins, so that
+        # remeasure does not count and the gate takes one more.
+        timing = Timing(noise=.08, noisy={("candidate", "vm")},
+                        on_sample={("candidate", "vm", 0, 1 + ROUNDS):
+                                   lambda: (self.workspace.made.busy_next(3), time.sleep(.01))})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(len(report["cases"][0]["voided"]), REMEASURE_ATTEMPTS + 1)
+        self.assertIn("a busy host disturbed the remeasure, so it does not count", self.log)
 
     def test_noise_spread_over_all_pairs_stays_unreliable(self):
         # 4% noise in every sample puts several pairs far from their layouts' medians, so measuring pairs
         # again cannot trim the noise away: the case stays too noisy.
-        timing = Timing(noise=.04)
+        timing = Timing(noise=.08, noisy={("candidate", "vm")})
         code, report = self.run_gate(timing, "--case", "vm")
         self.assertEqual((code, report["verdict"]), (2, "unreliable"))
-        self.assertEqual(report["cases"][0]["reason"], "too noisy")
-        for part in ("main", "confirm"):
+        self.assertIn(report["cases"][0]["reason"], ("too noisy", "not reproduced"))
+        # Measured again in full on a quiet host, vm never settles twice in a row.
+        self.assertEqual(len(report["cases"][0]["voided"]), REMEASURE_ATTEMPTS)
+        for part in ("main", "remeasure", "confirm"):
             again = Counter(map(tuple, self.outlier_pairs(report, part)))
             self.assertLessEqual(max(again.values(), default=0), OUTLIER_PASSES)
         self.assertLessEqual(len([pair for pair in report["samples"]["main"] if pair["unit"][1] == "vm"]),
@@ -961,6 +1144,33 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn(f"\nexcluded pairs: 0 of {ROUNDS * 3 * LAYOUTS}\n", self.output)
         self.assertNotIn("Busiest", self.output)
+
+    def test_noisy_compile_level_is_measured_again(self):
+        # The first 12 candidate -O0 builds move by 10% either way; the level is measured again in full.
+        self.workspace.compile_noise = {"O0": [.1, -.1] * (COMPILE_ROUNDS // 2)}
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        level = report["compile"][0]
+        self.assertEqual((level["level"], level["status"]), ("O0", "ok"))
+        self.assertEqual([voided["status"] for voided in level["voided"]], ["unreliable", "ok"])
+        self.assertIn("measuring compile -O0 again in full", self.log)
+        self.assertIn("measured again in full: compile -O0 2", self.output)
+
+    def test_compile_level_that_stays_noisy_is_unreliable(self):
+        self.workspace.compile_noise = {"O0": [.1, -.1] * ((1 + REMEASURE_ATTEMPTS) * COMPILE_ROUNDS // 2)}
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (2, "unreliable"))
+        self.assertEqual(len(report["compile"][0]["voided"]), REMEASURE_ATTEMPTS)
+
+    def test_noisy_compile_retest_is_measured_again(self):
+        # -O1 compiles 5% faster. Its retest builds move by 10% either way, so the retest is measured again.
+        self.workspace.level_compile = {("candidate", "O1"): 95_000_000}
+        self.workspace.compile_noise = {"O1": [0] * COMPILE_ROUNDS + [.1, -.1] * (COMPILE_ROUNDS // 2)}
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (12, "compile_faster"))
+        level = report["compile"][1]
+        self.assertEqual((level["level"], level["status"], level["first"]["status"]), ("O1", "faster", "faster"))
+        self.assertEqual([voided["status"] for voided in level["voided"]], ["unreliable", "faster"])
 
     def test_unreliable_compile_level_is_shown_as_unreliable(self):
         level = lambda status: {"level": "O0", "ok": status == "ok", "status": status,
