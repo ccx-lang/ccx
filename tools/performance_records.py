@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 from performance_build import FROZEN_REVISION
-from performance_verdict import EXIT_CODES, PASSING, SIZE_BRANCHES, allowed_verdicts
+from performance_verdict import EXIT_CODES, GAINS, PASSING, SIZE_BRANCHES, allowed_verdicts
 
 RECORD_DIR = "performance/records"
 SCHEMA = 1
@@ -32,6 +32,8 @@ OBJECT_ID = re.compile(r"[0-9a-f]{40}")
 ABSOLUTE = re.compile(r"^/|^[A-Za-z]:\\|/Users/|/home/")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SEPARATE = "workload or gate changes need a separate branch from code changes"
+# The title of a perf commit, which claims a gain whatever its branch.
+PERF_TITLE = re.compile(r"perf(\([^)]*\))?!?:")
 UNRELATED = "shares no history with origin/main; run git fetch --unshallow origin, or git fetch origin main"
 
 
@@ -231,6 +233,11 @@ def check_change(parent, new, branch, *, staged, require_history, repo=None, ame
         where = branch or "a detached HEAD"
         errors.append(f"{label}: verdict {record['verdict']} may not be committed on {where}; "
                       f"allowed: {', '.join(sorted(allowed)) or 'none'}")
+    elif (not staged and record["verdict"] not in GAINS
+          and PERF_TITLE.match(git("log", "-1", "--format=%s", new, repo=repo))):
+        # A staged change has no message yet, so the pre-push hook and CI check the commit type.
+        errors.append(f"{label}: verdict {record['verdict']} may not be committed as a perf change; "
+                      f"allowed: {', '.join(sorted(GAINS))}")
     if require_history and record["history"]["skipped"]:
         errors.append(f"{label}: head record lacks the historical comparison; run make performance without "
                       f"--skip-history")
