@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the performance verdicts with fixed log ratios: per-case layout statistics, confirmation,
+"""Check the performance verdicts with fixed log ratios: per-case layout statistics, outliers, confirmation,
 compile time, size, the overall order and the branch policy."""
 
 import math
@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from performance_verdict import (allowed_verdicts, confirm, confirm_compile, interval, judge_case, judge_compile,
-                                 overall, size_status, trimmed_interval, trimmed_mean)
+                                 lone_outlier, overall, size_status, trimmed_interval, trimmed_mean)
 
 L = math.log
 
@@ -98,6 +98,60 @@ class CaseTest(unittest.TestCase):
         v = judge_case(layouts([.0] * 5) + [[0.0]] * 3)
         self.assertEqual((v["status"], v["valid_layouts"]), ("unreliable", 5))
         self.assertEqual(v["reason"], "too few layouts")
+
+
+class OutlierTest(unittest.TestCase):
+    """A comparison judged too noisy has its pair measured again when that pair alone is more than 5% from
+    its layout's median."""
+
+    def test_pair_far_above_its_layout_median_is_an_outlier(self):
+        groups = layouts([0] * 8)
+        groups[3][2] = L(1.10)
+        self.assertEqual(lone_outlier(groups), (3, 2))
+
+    def test_pair_far_below_its_layout_median_is_an_outlier(self):
+        groups = layouts([.004] * 8)
+        groups[5][0] = L(.90)
+        self.assertEqual(lone_outlier(groups), (5, 0))
+
+    def test_pair_within_five_percent_is_kept(self):
+        groups = layouts([0] * 8)
+        groups[3][2] = L(1.045)
+        groups[6][0] = L(.955)
+        self.assertIsNone(lone_outlier(groups))
+
+    def test_far_pairs_in_two_layouts_are_noise(self):
+        groups = layouts([0] * 8)
+        groups[3][2] = L(1.10)
+        groups[4][1] = L(1.20)
+        self.assertIsNone(lone_outlier(groups))
+
+    def test_two_far_pairs_in_one_layout_are_noise(self):
+        groups = layouts([0] * 8)
+        groups[3] = [L(.85), 0.0, L(1.10)]
+        self.assertIsNone(lone_outlier(groups))
+
+    def test_far_pair_among_noisy_others_is_noise(self):
+        # Rounds 1.5% apart leave a half-width of about 0.7% without the far pair, above the 0.5% that
+        # quiet comparisons stay under, so the far pair is part of the noise.
+        groups = layouts([0] * 8, spread=(-.015, 0.0, .015))
+        groups[3][2] = L(1.10)
+        self.assertIsNone(lone_outlier(groups))
+        groups = layouts([0] * 8, spread=(-.005, 0.0, .005))
+        groups[3][2] = L(1.10)
+        self.assertEqual(lone_outlier(groups), (3, 2))
+
+    def test_layout_with_fewer_than_three_pairs_has_no_outlier(self):
+        groups = layouts([0] * 8)
+        groups[2] = [0.0, L(1.20)]
+        self.assertIsNone(lone_outlier(groups))
+
+    def test_one_outlier_pair_makes_an_otherwise_quiet_case_too_noisy(self):
+        groups = layouts([0] * 8)
+        groups[3][2] = L(1.15)
+        self.assertEqual(judge_case(groups)["reason"], "too noisy")
+        del groups[3][2]
+        self.assertEqual(judge_case(groups)["status"], "neutral")
 
 
 class ConfirmTest(unittest.TestCase):
