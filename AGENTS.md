@@ -24,7 +24,7 @@ macOS ARM64 与 x86-64 目标使用 [bootstrap-macos.ccx](bootstrap-macos.ccx) �
 | --- | --- |
 | 1000 行以内 | 照常修改。 |
 | 超过 1000 行 | 新增的职能放进新的分片，不再扩充原文件。 |
-| 超过 1500 行 | 先按职能拆分，再加入新功能。 |
+| 超过 1500 行 | 先按职能拆分，再加入新功能。`make quality` 拒绝这样的文件。 |
 
 拆分只在现有的连续边界处切开，分片按清单顺序拼接后与原文件相同。用同一编译器构建拆分前后的源码，五个目标的产物应逐字节相同。少量夹在别处的函数先原地保留，在 PR 中注明；确实需要挪动的代码单独提交，改为按函数比对优化后的 IR 并运行性能门禁。拆分 PR 每次处理一个文件，列出各分片的职能，同步列出该模块的全部清单、[DESIGN.md](DESIGN.md) 的分片说明和指向原文件的文档链接。
 
@@ -182,7 +182,7 @@ meta 事实只用于证明运行时检查冗余和改进诊断。消费者要明
 
 ## 提交门禁
 
-- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁只读取其中 `changes/` 下的变更片段，这类提交改动片段时，钩子用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
+- 每次创建 Git 提交前，必须对拟提交内容运行完整的 `make quality` 并通过。门禁按被测内容的 git tree 记录通过结果，启用 `git config core.hooksPath tools/hooks` 后，没有通过记录的暂存内容无法提交。相对 HEAD 只改动 Markdown 文件的提交不需要运行门禁。门禁只读取其中 `changes/` 下的变更片段，这类提交改动片段时，钩子用 `python3 tools/changelog.py check --tree` 校验暂存的片段。完整门禁包括 `src/` 与 `runtime/` 的源码行数上限、CCX 单元测试、CCX 原生单元测试与 IR 变异测试、RV64 Linux 执行回归、RV64 `virt` 的 QEMU 系统执行回归、Wasm 独立验证与执行回归、IR 指令回归、Clang 结构体布局对拍、LLVM 行与分支覆盖率、libFuzzer 与 ASan/UBSan 的默认 20,000 次输入，以及预定义的源码变异测试。`make check` 用于日常验证，原生单测默认不含变异得分。
 - 改动 `src/`、`targets/` 或 `runtime/` 的提交还要带上性能记录。运行 `make performance`，把它写入 `performance/records/` 的记录与改动放在同一个提交里。`make quality` 按被测 tree（提交 tree 去掉顶层 `performance/` 目录）登记通过结果，所以加入记录不影响已有的通过记录。提交钩子检查记录与暂存的改动是否相符、结论是否符合分支类型。运行性能门禁期间不要同时启动自己的其他重负载任务，例如 `make quality`。宿主上已有其他程序运行时照常运行门禁，不另设负载门槛等待：门禁按空闲 CPU 少开测量单元或暂停，受负载影响的配对在宿主空闲时重测，1 小时内仍测不完才判为 `unreliable` 并停止。只在判为 `unreliable` 时等宿主空闲后重跑，不结束或暂停其他程序。
 - 本地缺少 LLVM、QEMU 或 Wasm 验证与运行工具时，先补齐验证环境或在具备工具的环境中验证同一份改动。门禁失败或缺项时先保留改动，完成验证后再提交。提交前如有修改，重新运行门禁。实际命令和报告目录见 [DESIGN.md](DESIGN.md#开发门禁)。
 - 在隔离环境运行门禁时，从拟提交的 Git tree 导出到干净目录，并在运行前核对两端的树哈希。覆盖复制源码会遗漏删除操作，使重命名前的文件继续参与测试。

@@ -42,6 +42,10 @@ COVERAGE_TEST_MANIFEST = Path("tests/coverage/native_coverage_test.build")
 WARNINGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Isrc"]
 MIN_LINES = 88
 MIN_BRANCHES = 70
+# AGENTS.md (source organization): a compiler or runtime source over this many lines must be
+# split by responsibility before it gains new features.
+SOURCE_LIMIT = 1500
+LIMITED_SOURCES = ("src", "runtime")
 # Host-source mutations without an exact native counterpart. tests/native_mutation.sh requires the
 # native mutants that replaced min-integer (parse.ccx) and immediate-upper-bound (target.ccx) to
 # be killed.
@@ -73,6 +77,25 @@ MUTATIONS = (
 
 class GateError(Exception):
     pass
+
+
+def oversized_sources(root=ROOT, limit=SOURCE_LIMIT):
+    """The .ccx files under src/ and runtime/ of ROOT with more than LIMIT lines, as (path, lines)."""
+    found = []
+    for top in LIMITED_SOURCES:
+        for path in sorted((root / top).rglob("*.ccx")):
+            lines = len(path.read_bytes().splitlines())
+            if lines > limit:
+                found.append((path.relative_to(root).as_posix(), lines))
+    return found
+
+
+def check_source_lengths(root=ROOT):
+    found = oversized_sources(root)
+    if found:
+        listing = ", ".join(f"{path} ({lines} lines)" for path, lines in found)
+        raise GateError(f"sources over {SOURCE_LIMIT} lines must first be split by responsibility "
+                        f"(AGENTS.md, source organization): {listing}")
 
 
 def executable(program, llvm_bin=None):
@@ -1024,6 +1047,7 @@ def view_flags(views):
 
 
 def run(args, report):
+    check_source_lengths()
     clang = executable("clang", args.llvm_bin)
     cov = executable("llvm-cov", args.llvm_bin)
     profdata = executable("llvm-profdata", args.llvm_bin)
