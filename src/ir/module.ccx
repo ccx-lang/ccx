@@ -1,0 +1,187 @@
+module ccx.ir;
+
+static void parse_global(types::Module *m, types::Parser *p, int declared, int internal)
+{
+    types::Global *g;
+    unsigned i = 0;
+    source::Location loc = p->loc;
+    if (m->global_count == types::MAX_GLOBALS)
+        abi::fail(loc, "too many global objects", nullptr);
+    g = &m->globals[m->global_count];
+    g->loc = loc;
+    abi::expect(p, "@");
+    abi::name(p, g->name);
+    if (abi::ir_global(m, g->name) >= 0)
+        abi::fail(loc, "duplicate global object", g->name);
+    m->global_count++;
+    if (abi::take(p, "data"))
+        g->storage = types::DATA;
+    else if (abi::take(p, "rodata"))
+        g->storage = types::RODATA;
+    else {
+        abi::expect(p, "bss");
+        g->storage = types::BSS;
+    }
+    g->declared = declared;
+    g->internal = internal;
+    g->size = abi::bounded(p, types::MAX_GLOBAL_SIZE);
+    abi::expect(p, ",");
+    g->alignment = abi::bounded(p, 4096);
+    if (!g->size || !g->alignment || (g->alignment & (g->alignment - 1)))
+        abi::fail(loc, "invalid global object size or alignment", g->name);
+    if (abi::take(p, "=")) {
+        if (g->declared || g->storage == types::BSS || g->size > types::MAX_INITIALIZED_DATA)
+            abi::fail(loc, "invalid initializer for global object", g->name);
+        g->initial = abi::host_resize(nullptr, g->size);
+        abi::memset(g->initial, 0, g->size);
+        abi::expect(p, "{");
+        if (!abi::take(p, "}")) {
+            do {
+                if (i == g->size)
+                    abi::fail(p->loc, "too many initializer bytes", g->name);
+                g->initial[i++] = (unsigned char)abi::bounded(p, 255);
+            } while (abi::take(p, ","));
+            abi::expect(p, "}");
+        }
+    }
+    abi::ir_read_attachments(m, p, &g->anchor, types::META_GLOBAL, nullptr);
+    abi::expect(p, ";");
+}
+
+static void parse_data_relocation(types::Module *m, types::Parser *p)
+{
+    source::Location loc = p->loc;
+    char object[types::NAME_SIZE], symbol[types::NAME_SIZE];
+    unsigned offset;
+    types::int64_t addend;
+    abi::expect(p, "@");
+    abi::name(p, object);
+    abi::expect(p, ",");
+    offset = abi::bounded(p, types::MAX_INITIALIZED_DATA);
+    abi::expect(p, ",");
+    abi::expect(p, "@");
+    abi::name(p, symbol);
+    addend = abi::take(p, ",") ? abi::number(p) : 0;
+    abi::expect(p, ";");
+    abi::ir_data_relocation(m, loc, object, offset, symbol, addend);
+}
+
+extern "C" void ir_parse(types::Module *m, types::Parser *p)
+{
+    DefinitionNames names;
+    abi::expect(p, "ir");
+    abi::expect(p, "1");
+    abi::expect(p, "target");
+    abi::name(p, m->target);
+    if (abi::take(p, "layout")) {
+        m->layout = abi::bounded(p, 4294967295U);
+        if (!m->layout)
+            abi::fail(p->loc, "data-layout ID must be nonzero", nullptr);
+    }
+    while (*p->text) {
+        int internal, declared;
+        if (abi::take(p, "!")) {
+            abi::ir_read_attribute_node(m, p);
+            continue;
+        }
+        if (abi::take(p, "reloc")) {
+            parse_data_relocation(m, p);
+            continue;
+        }
+        internal = abi::take(p, "local");
+        declared = abi::take(p, "extern");
+        if (abi::take(p, "global")) {
+            parse_global(m, p, declared, internal);
+        } else {
+            if (!declared)
+                abi::expect(p, "func");
+            function(p, m, &names, declared, internal);
+        }
+    }
+    abi::ir_resolve_attribute_nodes(m);
+}
+
+static void validate_data_relocations(const types::IRSymbolIndex *symbols, const char *pass)
+{
+    const types::Module *m = symbols->module;
+    unsigned i, j;
+    unsigned width = m->layout & types::LAYOUT_POINTER32 ? 4 : 8;
+    for (i = 0; i < m->relocation_count; ++i) {
+        const types::DataRelocation *reloc = &m->relocations[i];
+        int object = (int)symbol_entry(symbols, reloc->object)->object - 1;
+        const types::IRSymbol *symbol = symbol_entry(symbols, reloc->symbol);
+        int data = (int)symbol->object - 1;
+        int function = (int)symbol->function - 1;
+        const types::Global *g;
+        if (object < 0)
+            invalid_ir(pass, reloc->loc, "unknown data relocation destination", reloc->object);
+        g = &m->globals[object];
+        if (g->declared || g->storage == types::BSS || reloc->offset > g->size || g->size - reloc->offset < width)
+            invalid_ir(pass, reloc->loc, "data relocation exceeds initialized storage", reloc->object);
+        if ((data < 0 && function < 0) ||
+            (data >= 0 && m->globals[data].internal && m->globals[data].declared) ||
+            (function >= 0 && m->functions[function]->internal && m->functions[function]->declared))
+            invalid_ir(pass, reloc->loc, "unknown data relocation symbol", reloc->symbol);
+        if (data < 0 && reloc->addend)
+            invalid_ir(pass, reloc->loc, "function pointer relocation cannot have an addend", reloc->symbol);
+        for (j = 0; j < i; ++j) {
+            const types::DataRelocation *other = &m->relocations[j];
+            if (!abi::strcmp(other->object, reloc->object) &&
+                other->offset < reloc->offset + width && reloc->offset < other->offset + width)
+                invalid_ir(pass, reloc->loc, "overlapping data relocations", reloc->object);
+        }
+        if (g->initial) {
+            const unsigned char zero[8] = {0};
+            if (abi::memcmp(g->initial + reloc->offset, zero, width))
+                invalid_ir(pass, reloc->loc, "data relocation requires zero initial bytes", reloc->object);
+        }
+    }
+}
+
+static void validate_module(types::Module *m, const char *pass)
+{
+    unsigned i;
+    types::IRSymbolIndex symbols;
+    DefinitionNames names;
+    ir_index_symbols(&symbols, m);
+    validate_data_relocations(&symbols, pass);
+    for (i = 0; i < m->global_count; ++i)
+        if (symbol_entry(&symbols, m->globals[i].name)->function)
+            invalid_ir(pass, m->globals[i].loc, "symbol is both a function and a global object", m->globals[i].name);
+    for (i = 0; i < m->count; ++i)
+        if (!m->functions[i]->declared)
+            validate(&symbols, m->functions[i], &names, pass);
+    abi::host_resize(symbols.entries, 0);
+    abi::ir_check_attribute_nodes(m, pass);
+}
+
+extern "C" void ir_validate(types::Module *m)
+{
+    validate_module(m, nullptr);
+}
+
+static void validate_step(types::Module *m, const char *pass, const types::IRProfile *profile)
+{
+    types::uint64_t begin = profile ? profile->clock() : 0;
+    validate_module(m, pass);
+    if (profile)
+        profile->record(profile->state, "validation", pass ? "output" : "input", 1, profile->clock() - begin);
+}
+
+extern "C" void ir_process_profiled(types::Module *m, const types::Target *target,
+                 const types::IRPass *passes, unsigned count, const types::IRProfile *profile)
+{
+    unsigned i;
+    validate_step(m, nullptr, profile);
+    for (i = 0; i < count; ++i) {
+        abi::ir_save_attribute_shapes(m);
+        passes[i].run(m, target, passes[i].state);
+        validate_step(m, passes[i].name, profile);
+    }
+}
+
+extern "C" void ir_process(types::Module *m, const types::Target *target,
+                            const types::IRPass *passes, unsigned count)
+{
+    ir_process_profiled(m, target, passes, count, nullptr);
+}
