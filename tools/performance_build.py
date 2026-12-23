@@ -28,6 +28,7 @@ PAD_MODULE = "aaa.layout_pad"
 MODULE_PAD = "AAA_pad_"
 PAD_ATTEMPTS = 16
 WORKLOAD_PREFIXES = ("benchmarks/", "tests/")
+MODULE_DIRECTIVES = ("module", "module-part")
 TARGETS = {
     "aarch64-macos-lp64": {"system": "Darwin", "machine": "arm64", "bootstrap": "bootstrap-macos.ccx",
                            "bench": "benchmarks/integer_macos.build"},
@@ -164,17 +165,20 @@ def pad_workload(text, block):
 
 
 def workload_tree(source, tool_root, directory, constants):
-    """Copy the workload modules of manifest SOURCE from TOOL_ROOT into DIRECTORY, each led by a
-    padding function with CONSTANTS. Returns their paths relative to the tree."""
+    """Copy the workload sources of manifest SOURCE from TOOL_ROOT into DIRECTORY.
+    Add a padding function with CONSTANTS to each primary module and return those paths."""
     paths = []
     for line in Path(source).read_text().splitlines():
-        fields = line.split()
-        if len(fields) == 3 and fields[0] == "module" and fields[2].startswith(WORKLOAD_PREFIXES):
+        fields = line.rstrip().split(maxsplit=2)
+        if len(fields) == 3 and fields[0] in MODULE_DIRECTIVES and fields[2].startswith(WORKLOAD_PREFIXES):
+            original = Path(tool_root) / fields[2]
             copy = Path(directory) / fields[2]
             copy.parent.mkdir(parents=True, exist_ok=True)
-            copy.write_text(pad_workload((Path(tool_root) / fields[2]).read_text(),
-                                         module_pad_source(constants, len(paths))))
-            paths.append(fields[2])
+            if fields[0] == "module-part":
+                shutil.copyfile(original, copy)
+            else:
+                copy.write_text(pad_workload(original.read_text(), module_pad_source(constants, len(paths))))
+                paths.append(fields[2])
     return paths
 
 
@@ -212,15 +216,15 @@ def module_shifts(sidecar, image, workloads, paths):
 def rewrite_manifest(source, target_file, root_for):
     lines = []
     for line in Path(source).read_text().splitlines():
-        fields = line.split()
+        fields = line.rstrip().split(maxsplit=2)
         if fields and fields[0] == "target":
             line = f"target {target_file}"
-        elif len(fields) == 3 and fields[0] == "module":
+        elif len(fields) == 3 and fields[0] in MODULE_DIRECTIVES:
             root = root_for(fields[2])
             path = root / fields[2]
             if not path.is_file():
                 raise FileNotFoundError(f"{fields[2]} is missing from {root}")
-            line = f"module {fields[1]} {path}"
+            line = f"{fields[0]} {fields[1]} {path}"
         lines.append(line)
     if not Path(target_file).is_file():
         raise FileNotFoundError(f"{target_file} is missing")
