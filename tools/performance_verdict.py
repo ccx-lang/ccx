@@ -36,8 +36,10 @@ O2_COMPILE_CUMULATIVE = 0.05
 COMPILE_ROUNDS = 12
 STRICT_LEVELS = ("O0", "O1")
 EXIT_CODES = {"faster": 0, "slower": 1, "failed": 1, "unreliable": 2, "neutral": 3, "compile_slower": 4,
-              "size_o1": 10, "size_local": 11}
-PASSING = frozenset({"faster", "size_o1", "size_local", "neutral"})
+              "size_o1": 10, "size_local": 11, "compile_faster": 12}
+PASSING = frozenset({"faster", "compile_faster", "size_o1", "size_local", "neutral"})
+# The verdicts that show a gain: a perf/ branch or a perf commit needs one of them.
+GAINS = frozenset({"faster", "compile_faster", "size_o1"})
 # Branches under this prefix keep size_local changes as local backups and are never pushed.
 SIZE_BRANCHES = "size-opt/"
 
@@ -155,10 +157,15 @@ def confirm(first, second):
 
 
 def confirm_compile(first, second):
-    """Combine a compile level's first verdict with the verdict of its retest."""
-    if first["status"] != "slower":
-        return first
-    return second | {"first": first} | ({"reason": "not confirmed"} if second["status"] == "ok" else {})
+    """Combine a compile level's first verdict with the verdict of its retest. A slowdown or a gain holds
+    only when the retest finds it again; otherwise the level passes as not confirmed."""
+    if first["status"] == "slower":
+        return second | {"first": first} | ({"reason": "not confirmed"} if second["status"] == "ok" else {})
+    if first["status"] == "faster":
+        if second["status"] in ("faster", "unreliable"):
+            return second | {"first": first}
+        return second | {"status": "ok", "ok": True, "first": first, "reason": "not confirmed"}
+    return first
 
 
 def judge_compile(level, product_faster, single, cumulative):
@@ -173,10 +180,13 @@ def judge_compile(level, product_faster, single, cumulative):
               cumulative_interval[2] <= math.log(1 + O2_COMPILE_CUMULATIVE))
     noisy = rule == "strict" and any((high - low) / 2 > math.log(1 + MAX_COMPILE_NOISE)
                                      for _, low, high in (single_interval, cumulative_interval))
-    status = "slower" if not ok else "unreliable" if noisy else "ok"
+    # A strict level compiles faster when the single change is a gain of at least MIN_IMPROVEMENT whose
+    # interval stays below zero; the cumulative change only has to pass, as above.
+    faster = rule == "strict" and single_interval[2] < 0 and single_interval[0] <= math.log(1 - MIN_IMPROVEMENT)
+    status = "slower" if not ok else "unreliable" if noisy else "faster" if faster else "ok"
     summary = lambda bounds: {"effect_percent": percent(bounds[0]), "low_percent": percent(bounds[1]),
                               "high_percent": percent(bounds[2])}
-    return {"level": level, "ok": status == "ok", "status": status, "rule": rule,
+    return {"level": level, "ok": status in ("ok", "faster"), "status": status, "rule": rule,
             "single": summary(single_interval), "cumulative": summary(cumulative_interval)}
 
 
@@ -205,6 +215,8 @@ def overall(cases, history, control, compile, size, failed=False):
         return "unreliable"
     if any(item["status"] == "faster" for item in cases):
         return "faster"
+    if any(level["status"] == "faster" for level in compile):
+        return "compile_faster"
     return size or "neutral"
 
 
@@ -215,5 +227,5 @@ def allowed_verdicts(branch):
     if branch.startswith(SIZE_BRANCHES):
         return frozenset()
     if branch.startswith("perf/"):
-        return frozenset({"faster", "size_o1"})
+        return GAINS
     return PASSING

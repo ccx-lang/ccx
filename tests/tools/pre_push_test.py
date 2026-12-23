@@ -52,7 +52,7 @@ class PrePushTest(unittest.TestCase):
 
     def record(self, verdict, history, base_tree, candidate_tree, attempts=()):
         self.time += 1
-        record = sample_record(verdict=verdict, exit_code={"faster": 0, "neutral": 3, "slower": 1}[verdict],
+        record = sample_record(verdict=verdict, exit_code={"faster": 0, "neutral": 3, "slower": 1, "compile_faster": 12}[verdict],
                                time=f"2026-12-19T00:00:{self.time:02d}Z", attempts=list(attempts))
         record["base"]["tree"] = base_tree
         record["candidate"]["tree"] = candidate_tree
@@ -61,7 +61,7 @@ class PrePushTest(unittest.TestCase):
         self.write(name, json.dumps(record))
         return name
 
-    def code_commit(self, record=None, history=True, candidate_tree=None, extra=None):
+    def code_commit(self, record=None, history=True, candidate_tree=None, extra=None, message=None):
         """Commit a change to src/ with a record of VERDICT measured against HEAD, and return its sha."""
         self.changes += 1
         self.write("src/a.ccx", f"{self.changes}\n")
@@ -72,7 +72,7 @@ class PrePushTest(unittest.TestCase):
         if record:
             self.record(record, history, measured_tree("HEAD", repo=self.repo), candidate_tree or tree)
             self.git("add", "-A")
-        self.git("commit", "-q", "-m", f"change {self.changes}")
+        self.git("commit", "-q", "-m", message or f"change {self.changes}")
         return self.git("rev-parse", "HEAD")
 
     def push(self, branch, ref=None, sha=None):
@@ -105,6 +105,29 @@ class PrePushTest(unittest.TestCase):
         self.code_commit(record="neutral")
         self.assertNotEqual(self.push("perf/x").returncode, 0)
         self.assertEqual(self.push("fix/x").returncode, 0, self.push("fix/x").stderr)
+
+    def test_perf_branch_accepts_a_compile_speedup(self):
+        self.code_commit(record="compile_faster")
+        result = self.push("perf/x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_perf_commit_needs_a_gain_on_any_branch(self):
+        sha = self.code_commit(record="neutral", message="perf(opt): Look up definitions by name")
+        result = self.push("fix/x")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{sha[:12]}: verdict neutral may not be committed as a perf change", result.stderr)
+        self.assertEqual(self.push("release/v0.1.0").returncode, 0)
+
+    def test_perf_commit_with_a_gain_is_accepted(self):
+        for verdict in ("compile_faster", "faster"):
+            self.code_commit(record=verdict, message="perf(opt)!: Look up definitions by name")
+            result = self.push("fix/x")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_other_commit_types_keep_the_branch_policy(self):
+        self.code_commit(record="neutral", message="refactor(opt): Note that perf(opt): is a type")
+        result = self.push("fix/x")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_slower_record_is_refused_everywhere(self):
         self.code_commit(record="slower")

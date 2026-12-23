@@ -889,11 +889,12 @@ def gate(args, workspace, measure, run, report, log):
         for rev, group in history_groups.items()]
     product_faster = any(case["status"] == "faster" for case in report["cases"])
     report["compile"] = compile_verdicts(times, base_tree, candidate_tree, frozen_tree, product_faster)
-    slower = [level["level"] for level in report["compile"] if level["status"] == "slower"]
-    if slower:
-        log(f"retesting the compile time of {', '.join('-' + level for level in slower)}")
-        second = compile_verdicts(measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log, slower,
-                                                  jobs), base_tree, candidate_tree, frozen_tree, product_faster)
+    flagged_levels = [level["level"] for level in report["compile"] if level["status"] in ("slower", "faster")]
+    if flagged_levels:
+        log(f"retesting the compile time of {', '.join('-' + level for level in flagged_levels)}")
+        second = compile_verdicts(measure_compile(workspace, compilers, frozen[1], run / "compile", rng, log,
+                                                  flagged_levels, jobs),
+                                  base_tree, candidate_tree, frozen_tree, product_faster)
         retested = {level["level"]: level for level in second}
         report["compile"] = [confirm_compile(level, retested[level["level"]]) if level["level"] in retested else level
                              for level in report["compile"]]

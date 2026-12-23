@@ -9,7 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from performance_verdict import (allowed_verdicts, confirm, confirm_compile, interval, judge_case, judge_compile,
+from performance_verdict import (EXIT_CODES, allowed_verdicts, confirm, confirm_compile, interval, judge_case,
+                                 judge_compile,
                                  lone_outlier, overall, size_status, trimmed_interval, trimmed_mean)
 
 L = math.log
@@ -178,6 +179,16 @@ class ConfirmTest(unittest.TestCase):
         passed = {"status": "ok", "ok": True}
         self.assertIs(confirm_compile(passed, {"status": "slower", "ok": False}), passed)
 
+    def test_compile_speedup_needs_confirmation(self):
+        first = {"status": "faster", "ok": True}
+        confirmed = confirm_compile(first, {"status": "faster", "ok": True})
+        self.assertEqual((confirmed["status"], confirmed["first"]), ("faster", first))
+        for second in ({"status": "ok", "ok": True}, {"status": "slower", "ok": False}):
+            unconfirmed = confirm_compile(first, second)
+            self.assertEqual((unconfirmed["status"], unconfirmed["ok"], unconfirmed["reason"], unconfirmed["first"]),
+                             ("ok", True, "not confirmed", first))
+        self.assertEqual(confirm_compile(first, {"status": "unreliable", "ok": False})["status"], "unreliable")
+
 
 class SizeTest(unittest.TestCase):
     def test_size_thresholds(self):
@@ -202,6 +213,25 @@ class CompileTest(unittest.TestCase):
         self.assertFalse(judge_compile("O1", False, self.pairs(0), self.pairs(.005))["ok"])
         self.assertTrue(judge_compile("O1", False, self.pairs(-.01), self.pairs(0))["ok"])
         self.assertEqual(judge_compile("O1", True, self.pairs(0), self.pairs(0))["rule"], "strict")
+
+    def test_strict_compile_speedup_of_one_percent_is_faster(self):
+        verdict = judge_compile("O1", False, self.pairs(-.015), self.pairs(-.015))
+        self.assertEqual((verdict["status"], verdict["ok"]), ("faster", True))
+        self.assertEqual(judge_compile("O0", True, self.pairs(-.015), self.pairs(0))["status"], "faster")
+
+    def test_compile_speedup_below_one_percent_is_ok(self):
+        self.assertEqual(judge_compile("O1", False, self.pairs(-.005), self.pairs(-.005))["status"], "ok")
+
+    def test_compile_speedup_whose_interval_reaches_zero_is_ok(self):
+        # Rounds 5% apart put the interval of a 1.2% gain at about [-2.9%, +0.5%], within the noise limit.
+        spread = [L(1 - .012) + delta for delta in (-.025, .025) * 6]
+        self.assertEqual(judge_compile("O1", False, spread, spread)["status"], "ok")
+
+    def test_compile_speedup_needs_a_cumulative_change_that_is_not_slower(self):
+        self.assertEqual(judge_compile("O1", False, self.pairs(-.015), self.pairs(.005))["status"], "slower")
+
+    def test_relaxed_level_is_never_a_compile_speedup(self):
+        self.assertEqual(judge_compile("O2", True, self.pairs(-.03), self.pairs(-.03))["status"], "ok")
 
     def test_noisy_compile_time_is_unreliable(self):
         noisy = [L(1.0) + delta for delta in (-.05, .05) * 6]
@@ -239,12 +269,27 @@ class OverallTest(unittest.TestCase):
         self.assertEqual(overall([c("neutral")], [], c("neutral"), ok, None), "neutral")
         self.assertEqual(overall([c("faster")], [], c("neutral"), ok, None, failed=True), "failed")
 
+    def test_compile_speedup(self):
+        c = lambda status: {"status": status}
+        fast, bad = {"ok": True, "status": "faster"}, {"ok": False, "status": "slower"}
+        ok, noisy = {"ok": True, "status": "ok"}, {"ok": False, "status": "unreliable"}
+        self.assertEqual(overall([c("neutral")], [], c("neutral"), [fast, ok], None), "compile_faster")
+        self.assertEqual(overall([c("neutral")], [], c("neutral"), [fast, ok], "size_o1"), "compile_faster")
+        self.assertEqual(overall([c("faster")], [], c("neutral"), [fast, ok], None), "faster")
+        self.assertEqual(overall([c("slower")], [], c("neutral"), [fast, ok], None), "slower")
+        self.assertEqual(overall([c("neutral")], [c("slower")], c("neutral"), [fast, ok], None), "slower")
+        self.assertEqual(overall([c("neutral")], [], c("neutral"), [fast, bad], None), "compile_slower")
+        self.assertEqual(overall([c("neutral")], [], c("neutral"), [fast, noisy], None), "unreliable")
+        self.assertEqual(overall([c("unreliable")], [], c("neutral"), [fast, ok], None), "unreliable")
+        self.assertEqual(overall([c("neutral")], [], c("faster"), [fast, ok], None), "unreliable")
+        self.assertEqual(EXIT_CODES["compile_faster"], 12)
+
 
 class PolicyTest(unittest.TestCase):
     def test_branch_policy(self):
-        self.assertEqual(allowed_verdicts("perf/x"), {"faster", "size_o1"})
-        self.assertEqual(allowed_verdicts("fix/x"), {"faster", "size_o1", "size_local", "neutral"})
-        self.assertEqual(allowed_verdicts("feat/x"), {"faster", "size_o1", "size_local", "neutral"})
+        self.assertEqual(allowed_verdicts("perf/x"), {"faster", "compile_faster", "size_o1"})
+        self.assertEqual(allowed_verdicts("fix/x"), {"faster", "compile_faster", "size_o1", "size_local", "neutral"})
+        self.assertEqual(allowed_verdicts("feat/x"), {"faster", "compile_faster", "size_o1", "size_local", "neutral"})
         self.assertEqual(allowed_verdicts("size-opt/cbz"), frozenset())
         self.assertIsNone(allowed_verdicts("release/v0.1.0"))
 

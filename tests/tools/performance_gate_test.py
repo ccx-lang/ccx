@@ -132,6 +132,9 @@ class FakeWorkspace:
         self.broken = None
         self.seed = 0
         self.compile_spike = 0
+        self.compile_spike_change = .03
+        # Compile times by (side, level), in place of self.compile.
+        self.level_compile = {}
         self.jobs = 1
         self.cpus = 10
         self.remeasure_seconds = 5
@@ -200,9 +203,9 @@ class FakeWorkspace:
         spike = 0
         if side == "candidate" and self.compile_spike:
             self.compile_spike -= 1
-            spike = .03
+            spike = self.compile_spike_change
         # Without jitter a compile verdict depends only on the configured times, never on the seed.
-        return self.compile[side] * (1 + spike)
+        return self.level_compile.get((side, level), self.compile[side]) * (1 + spike)
 
     def history(self, cases):
         return {case: self.best.get(case, "HEAD") for case in cases}
@@ -1151,6 +1154,38 @@ class GateTest(unittest.TestCase):
         self.assertEqual((code, report["verdict"]), (3, "neutral"))
         self.assertEqual([level["first"]["status"] for level in report["compile"]], ["slower", "slower"])
         self.assertEqual({level["reason"] for level in report["compile"]}, {"not confirmed"})
+
+    def test_compile_speedup_is_compile_faster(self):
+        self.workspace.compile["candidate"] = 97_000_000
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (12, "compile_faster"))
+        self.assertEqual([(level["status"], level["first"]["status"]) for level in report["compile"]],
+                         [("faster", "faster")] * 2)
+        self.assertIn("retesting the compile time of -O0, -O1", self.log)
+        self.assertIn("compile -O0: faster (single -3.00%", self.output)
+
+    def test_unconfirmed_compile_speedup_is_neutral(self):
+        self.workspace.compile_spike = 2 * COMPILE_ROUNDS
+        self.workspace.compile_spike_change = -.03
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual([level["first"]["status"] for level in report["compile"]], ["faster", "faster"])
+        self.assertEqual({(level["status"], level["reason"]) for level in report["compile"]}, {("ok", "not confirmed")})
+
+    def test_compile_speedup_at_one_level_and_slowdown_at_the_other_fails(self):
+        self.workspace.level_compile = {("candidate", "O0"): 103_000_000, ("candidate", "O1"): 97_000_000}
+        code, report = self.run_gate(Timing(), "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (4, "compile_slower"))
+
+    def test_runtime_gain_with_a_compile_speedup_is_faster(self):
+        self.workspace.compile["candidate"] = 97_000_000
+        code, report = self.run_gate(Timing(slower={("candidate", "vm"): -.03}), "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (0, "faster"))
+
+    def test_runtime_slowdown_with_a_compile_speedup_fails(self):
+        self.workspace.compile["candidate"] = 97_000_000
+        code, report = self.run_gate(Timing(slower={("candidate", "vm"): .03}), "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
 
     def test_size_reduction_without_speed_change(self):
         self.workspace.text["candidate"] = 995_000
