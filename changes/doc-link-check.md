@@ -1,0 +1,1 @@
+- 开发流程 | 新增 | `make check`、`make quality` 和提交钩子检查 Markdown 文档的相对链接与标题锚点，并拒绝会随代码改动过时的行号链接。

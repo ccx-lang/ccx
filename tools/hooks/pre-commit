@@ -2,8 +2,9 @@
 # Refuse a commit whose staged tree has not passed `make quality`, or whose code change lacks its
 # performance record. The gate records the measured tree, the staged tree without the top-level
 # performance/ directory, so the record that `make performance` adds afterwards keeps the pass.
-# A commit that changes only Markdown files needs no gate run. Of these files the gate reads only
-# the change fragments in changes/, so the hook checks the staged fragments itself.
+# A commit that changes only Markdown files needs no gate run. Of the gate's checks only the document
+# links and the change fragments in changes/ read these files, so the hook checks the links of the
+# staged tree and the staged fragments itself.
 # Enable with `git config core.hooksPath tools/hooks`; `git commit --no-verify` skips the check.
 set -eu
 tree=$(git write-tree)
@@ -16,6 +17,7 @@ fi
 # Markdown still needs a record.
 if git rev-parse -q --verify HEAD > /dev/null &&
     [ -z "$(git diff --cached --name-only --no-renames HEAD -- . ':(exclude)*.md')" ]; then
+    python3 -B tools/doc_links.py --tree "$tree" || exit 1
     if [ -n "$(git diff --cached --name-only --no-renames HEAD -- changes/)" ]; then
         python3 tools/changelog.py check --tree "$tree" || exit 1
     fi

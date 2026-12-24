@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Checks how the quality gate finds the module that a source file belongs to, and how it limits
-the length of compiler and runtime sources."""
+"""Checks how the quality gate finds the module that a source file belongs to, how it limits the
+length of compiler and runtime sources, and how it reports broken document links."""
 
 from pathlib import Path
 import sys
@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from quality_gate import GateError, check_source_lengths, module_file, oversized_sources  # noqa: E402
+from quality_gate import GateError, check_doc_links, check_source_lengths, module_file, oversized_sources  # noqa: E402
 
 
 class ModuleFileTest(unittest.TestCase):
@@ -72,6 +72,26 @@ class SourceLengthTest(unittest.TestCase):
         self.assertIn("runtime/linux.ccx (1501 lines)", message)
         self.assertIn("1500", message)
         self.assertIn("split", message)
+
+
+class DocLinkTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def test_valid_documents_pass(self):
+        (self.root / "a.md").write_text("# 标题\n[本文](#标题)\n")
+        check_doc_links(self.root)
+
+    def test_the_gate_lists_each_broken_link(self):
+        (self.root / "a.md").write_text("[缺失](missing.md)\n\n[行](a.md#L3)\n")
+        with self.assertRaises(GateError) as caught:
+            check_doc_links(self.root)
+        message = str(caught.exception)
+        self.assertIn("2 broken document links", message)
+        self.assertIn("a.md:1: missing file: missing.md", message)
+        self.assertIn("a.md:3: line-number link; link the file or a heading instead: a.md#L3", message)
 
 
 if __name__ == "__main__":
