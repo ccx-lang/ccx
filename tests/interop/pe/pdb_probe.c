@@ -48,6 +48,33 @@ static char main_name[] = "pdb!main";
 static char local_name[] = "ccx.module.tests.pdb_symbols.pdb_local";
 static char verify_name[] = "pdb_verify";
 
+int pdb_verify(int (*entry)(void), int (*local)(void));
+
+static int check_lookup(void *module, const WideChar *path, U64 entry, U64 local, unsigned options)
+{
+    /* DbgHelp accepts any unique nonzero handle for an offline symbol session. */
+    int result = 0;
+    void *session = &result;
+    SymSetOptions(options);
+    if (!SymInitializeW(session, 0, 0))
+        return 2;
+
+    SymbolInfo symbol;
+    symbol.size_of_struct = 88;
+    symbol.max_name_length = sizeof symbol.name;
+    if (!SymLoadModuleExW(session, 0, path, debug_name, (U64)module, 0, 0, 0))
+        result = 3;
+    else if (!SymFromName(session, main_name, &symbol) || symbol.address != entry)
+        result = 4;
+    else if (!check_address(session, local, local_name))
+        result = 5;
+    else if (!check_address(session, (U64)pdb_verify, verify_name))
+        result = 6;
+    if (!SymCleanup(session) && !result)
+        result = 7;
+    return result;
+}
+
 int pdb_verify(int (*entry)(void), int (*local)(void))
 {
     WideChar path[1024];
@@ -56,23 +83,10 @@ int pdb_verify(int (*entry)(void), int (*local)(void))
     if (!module || !length || length >= sizeof path / sizeof *path)
         return 1;
 
-    /* DbgHelp accepts any unique nonzero handle for an offline symbol session. */
-    void *session = &path;
-    SymSetOptions(SYMOPT_EXACT_SYMBOLS | SYMOPT_PUBLICS_ONLY | SYMOPT_NO_UNQUALIFIED_LOADS);
-    if (!SymInitializeW(session, 0, 0))
-        return 2;
-    if (!SymLoadModuleExW(session, 0, path, debug_name, (U64)module, 0, 0, 0))
-        return 3;
-    SymbolInfo symbol;
-    symbol.size_of_struct = 88;
-    symbol.max_name_length = sizeof symbol.name;
-    if (!SymFromName(session, main_name, &symbol) || symbol.address != (U64)entry)
-        return 4;
-    if (!check_address(session, (U64)local, local_name))
-        return 5;
-    if (!check_address(session, (U64)pdb_verify, verify_name))
-        return 6;
-    if (!SymCleanup(session))
-        return 7;
-    return local();
+    unsigned options = SYMOPT_EXACT_SYMBOLS | SYMOPT_NO_UNQUALIFIED_LOADS;
+    int result = check_lookup(module, path, (U64)entry, (U64)local, options);
+    if (result)
+        return result;
+    result = check_lookup(module, path, (U64)entry, (U64)local, options | SYMOPT_PUBLICS_ONLY);
+    return result ? result + 10 : local();
 }

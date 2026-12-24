@@ -485,7 +485,6 @@ Windows x64 的 `-g` 对上述四种链接入口生效。`-o program.exe` 同时
 
 PDB 使用 MSF 7 容器，记录参与链接的 COFF 函数定义及其最终节内地址。内部函数沿用 COFF 中的链接名，外部 C 对象的函数与 CCX 函数使用同一个名称索引和地址索引。当前提供函数级符号，源码行列用 `--meta-map` 导出，类型和局部变量没有写入 PDB。[PE 与 PDB 接合](src/pdb/pe.ccx) · [PDB 写出](src/pdb.ccx) · [数据流格式](https://llvm.org/docs/PDB/index.html)
 
-
 内置链接器接收包含普通代码、数据、BSS 和展开记录的 AMD64 COFF 对象，支持强符号及 `REL32`、`REL32_1` 至 `REL32_5`、`ADDR64` 和 `ADDR32NB` 重定位。同一输出节内按带 `$` 的输入节名排序，同名按输入顺序合并。链接时丢弃 CodeView 和 DWARF 调试节。当前对 COMDAT 节报出独立诊断，COMDAT 选择、TLS、弱符号和归档留待后续扩展。`tests/pe.sh` 检查 PE 结构、跨对象链接和失败诊断。GitHub Actions 在 Linux 上构建四个回归程序，再由 Windows x64 runner 检查退出码。[PE/COFF 格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#grouped-sections-object-only) · [PE 回归脚本](tests/pe.sh) · [CI 工作流](.github/workflows/ci.yml)
 
 Windows 原生套件核对导入描述符、ILT、IAT、入口和跳转桩字节、PE32+ 可选头及分组和页面边界。COFF 和 PE 全套变异门禁当前要求至少 81% 检出率，所有变异体都必须到达。PE 映像布局和写出函数另设 95% 门槛。八个已核实的等价存活项包括以下三种情况。
