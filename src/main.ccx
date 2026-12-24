@@ -178,13 +178,14 @@ static int run_link_command(const struct cli::CompileCommand *command)
         abi::fail(loc, "--input-meta-map requires native object linking", target.name);
     if (meta_map)
         abi::object_link_mapped(out, meta_map, &target, &module, &code, command->inputs, command->input_maps,
-                                command->input_count, bare ? &command->link : nullptr, command->elf_align);
+                                command->input_count, bare ? &command->link : nullptr, command->elf_align, command->debug_symbols);
     else if (command->elf_align)
         abi::elf_link_alignment_files(out, &target, &module, &code, command->inputs, command->input_count);
     else if (target.format == types::OBJECT_WASM)
         link_wasm_files(out, command->inputs, command->input_count, command->wasm_exports, command->wasm_export_count);
     else
-        abi::object_link_files(out, &target, &module, &code, command->inputs, command->input_count, bare ? &command->link : nullptr);
+        abi::object_link_files(out, &target, &module, &code, command->inputs, command->input_count,
+                               bare ? &command->link : nullptr, command->debug_symbols);
     abi::ir_free_module(&module);
     abi::code_reset(&code);
     return 0;
@@ -341,7 +342,7 @@ static int run_compile_command(const struct cli::CompileCommand *command)
     apply_compile_profile(command->profile);
 
     if (coverage_map) {
-        abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input);
+        abi::coverage_executable(out, coverage_map, &target, &module, &code, &coverage, input, command->debug_symbols);
     } else if (emit_ir) {
         abi::ir_write(out, &module, command->ir_meta);
     } else if (target.format == types::OBJECT_WASM) {
@@ -372,7 +373,8 @@ static int run_compile_command(const struct cli::CompileCommand *command)
         }
         abi::ir_free_module(&module);
         unsigned char *image = abi::object_link_image(out, &target, &module, &code, &object, 1,
-                                                      bare ? &command->link : nullptr, &size, meta_map ? &text : nullptr);
+                                                      bare ? &command->link : nullptr, command->debug_symbols,
+                                                      &size, meta_map ? &text : nullptr);
         abi::host_write(out, image, size, 1);
         if (meta_map) {
             write_meta_map(command, origins, &map, "vma", text, image, size);

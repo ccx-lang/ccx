@@ -295,6 +295,7 @@ SOURCE
 fi
 
 if find_macos_runner "$arch"; then
+    python3 tests/macho_symbols.py "$ccx" "$profile" "$arch" "$tmp/symbols" "$external_clang" --run
     sh tests/frontend_capacity.sh "$ccx" "$profile" --run /usr/bin/arch -"$arch"
     if [ "$arch" = arm64 ]; then
         sh tests/integer_workloads.sh "$ccx" "$profile"
@@ -348,4 +349,6 @@ if find_macos_runner "$arch"; then
     if codesign --verify --strict "$tmp/modified" 2>"$tmp/error"; then
         exit 1
     fi
+else
+    python3 tests/macho_symbols.py "$ccx" "$profile" "$arch" "$tmp/symbols" "$external_clang"
 fi

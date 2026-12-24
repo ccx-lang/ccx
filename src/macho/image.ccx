@@ -253,26 +253,39 @@ static int plan_hot_loop_padding(const MachLink *link, const types::ObjectImage 
 }
 
 static unsigned char *executable_image(const MachLink *link, types::size_t entry, types::size_t *size,
-                                       types::LinkedText *text)
+                                       types::LinkedText *text, int debug_symbols)
 {
     const types::Code *code = link->code;
     const types::Target *target = link->target;
     MachLayout layout = {0};
+    LinkedMachSymbols symbols = {0};
     const unsigned dyld_size = (unsigned)align_to(DYLINKER_COMMAND + sizeof dyld_path, 8);
     const types::size_t library_size = abi::strlen(target->macho_library) + 1;
     const unsigned dylib_size = (unsigned)align_to(DYLIB_COMMAND + library_size, 8);
-    const unsigned commands = executable_commands(dyld_size, dylib_size);
+    const unsigned ordinary_commands = executable_commands(dyld_size, dylib_size);
+    const unsigned commands = ordinary_commands + (debug_symbols ? SYMTAB_COMMAND + DYSYMTAB_COMMAND : 0);
+    /* Keep the full page-zero reservation. Slide debug sections by one page in the file and in VM. */
+    const types::size_t header_padding = debug_symbols ? VM_PAGE : 0;
     types::size_t bind_offset, signature_offset, total, linkedit_size;
     unsigned pages, directory_size, signature_size;
     unsigned char *image, *out, *uuid;
     types::Digest uuid_digest;
     unsigned char hash[types::DIGEST_SIZE];
-    layout_executable(&layout, code, commands);
+    layout_executable(&layout, code, align_to(MACH_HEADER + ordinary_commands, 16) + header_padding);
     if (text)
         text->base = layout.addr[MACH_TEXT];
     resolve_link(link, &layout);
-    bind_offset = layout.linkedit + align_to(layout.rebase.size, 8);
-    signature_offset = align_to(bind_offset + layout.bind.size, 16);
+    types::size_t rebase_size = align_to(layout.rebase.size, 8);
+    bind_offset = layout.linkedit + rebase_size;
+    types::size_t bind_size = align_to(layout.bind.size, 8);
+    types::size_t end = bind_offset + layout.bind.size;
+    if (debug_symbols) {
+        plan_linked_symbols(&symbols, link, bind_offset + bind_size);
+        end = symbols.strtab + symbols.strings;
+    }
+    signature_offset = align_to(end, 16);
+    if (signature_offset > max_linkedit_offset)
+        abi::fail((source::Location){0}, "Mach-O executable exceeds file offset limit", nullptr);
     pages = (unsigned)(align_to(signature_offset, SIGN_PAGE) / SIGN_PAGE);
     directory_size = SIGN_DIRECTORY + sizeof signature_id + pages * types::DIGEST_SIZE;
     signature_size = (unsigned)align_to(SIGN_SUPERBLOB + directory_size, 16);
@@ -285,7 +298,7 @@ static unsigned char *executable_image(const MachLink *link, types::size_t entry
     abi::put_le(image + 4, target->machine, 4);
     abi::put_le(image + 8, target->flags, 4);
     abi::put_le(image + 12, 2, 4); /* MH_EXECUTE */
-    abi::put_le(image + 16, 12, 4);
+    abi::put_le(image + 16, debug_symbols ? 14 : 12, 4);
     abi::put_le(image + 20, commands, 4);
     abi::put_le(image + 24, 0x200085, 4); /* MH_PIE | MH_TWOLEVEL | MH_DYLDLINK | MH_NOUNDEFS */
 
@@ -312,12 +325,13 @@ static unsigned char *executable_image(const MachLink *link, types::size_t entry
 
     if (layout.rebase.size) {
         abi::put_le(out + 8, layout.linkedit, 4);
-        abi::put_le(out + 12, layout.rebase.size, 4);
+        /* Include the zero opcode padding so strip can walk consecutive linkedit ranges. */
+        abi::put_le(out + 12, debug_symbols ? rebase_size : layout.rebase.size, 4);
         abi::memcpy(image + layout.linkedit, layout.rebase.bytes, layout.rebase.size);
     }
     if (layout.bind.size) {
         abi::put_le(out + 16, bind_offset, 4);
-        abi::put_le(out + 20, layout.bind.size, 4);
+        abi::put_le(out + 20, debug_symbols ? bind_size : layout.bind.size, 4);
         abi::memcpy(image + bind_offset, layout.bind.bytes, layout.bind.size);
     }
     out = load_command(out, 0x80000022U, DYLD_INFO_COMMAND);
@@ -339,7 +353,11 @@ static unsigned char *executable_image(const MachLink *link, types::size_t entry
     out = load_command(out, 0x80000028U, MAIN_COMMAND);
     abi::put_le(out + 8, signature_offset, 4);
     abi::put_le(out + 12, signature_size, 4);
-    load_command(out, LC_CODE_SIGNATURE, SIGNATURE_COMMAND);
+    out = load_command(out, LC_CODE_SIGNATURE, SIGNATURE_COMMAND);
+    if (debug_symbols) {
+        linked_symtab_commands(out, &symbols);
+        write_linked_symbols(image, &symbols, link, &layout);
+    }
 
     abi::memcpy(image + layout.file[MACH_TEXT], code->bytes, code->size);
     if (code->data[types::RODATA].size)
@@ -361,7 +379,7 @@ static unsigned char *executable_image(const MachLink *link, types::size_t entry
 
 extern "C" unsigned char *macho_image(const char *path, const types::Target *target, types::Code *code,
                                      const types::ObjectImage *objects, unsigned count, types::MachLinkMode mode,
-                                     types::size_t *size, types::LinkedText *text)
+                                     int debug_symbols, types::size_t *size, types::LinkedText *text)
 {
     MachLink *link;
     unsigned i, main_id;
@@ -397,7 +415,7 @@ extern "C" unsigned char *macho_image(const char *path, const types::Target *tar
     if (main_id == MAX_MACH_SYMBOLS || link->symbols[main_id].section != MACH_TEXT)
         abi::fail((source::Location){path, 0, 0}, "missing Mach-O entry function", entry);
     prepare_imports(link);
-    unsigned char *image = executable_image(link, link->symbols[main_id].offset, size, text);
+    unsigned char *image = executable_image(link, link->symbols[main_id].offset, size, text, debug_symbols);
     abi::host_resize(link->symbols, 0);
     abi::host_resize(link->relocations, 0);
     abi::host_resize(link, 0);
@@ -405,11 +423,11 @@ extern "C" unsigned char *macho_image(const char *path, const types::Target *tar
 }
 
 extern "C" void macho_link(const char *path, const types::Target *target, types::Code *code,
-                           const types::ObjectImage *objects, unsigned count, int coverage)
+                           const types::ObjectImage *objects, unsigned count, int coverage, int debug_symbols)
 {
     types::size_t size;
     types::MachLinkMode mode = coverage ? types::MACH_LINK_COVERAGE : types::MACH_LINK_OBJECTS;
-    unsigned char *image = macho_image(path, target, code, objects, count, mode, &size, nullptr);
+    unsigned char *image = macho_image(path, target, code, objects, count, mode, debug_symbols, &size, nullptr);
     abi::host_write(path, image, size, 1);
     abi::host_resize(image, 0);
 }

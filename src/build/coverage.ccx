@@ -454,12 +454,12 @@ static types::ObjectImage coverage_runtime(const types::Target *target, types::M
 }
 
 static void coverage_link(const char *output, const char *map_path, const types::Target *target, types::Module *module,
-                          types::Code *code, types::ObjectImage *objects, unsigned count, types::Coverage *coverage)
+                          types::Code *code, types::ObjectImage *objects, unsigned count, types::Coverage *coverage, int debug_symbols)
 {
     HostText map = coverage_mapping(coverage);
     objects[count] = coverage_runtime(target, module, code, coverage, &map);
     if (target->format == types::OBJECT_MACHO) {
-        abi::macho_link(output, target, code, objects, count + 1, 1);
+        abi::macho_link(output, target, code, objects, count + 1, 1, debug_symbols);
     } else {
         abi::elf_link_images(target, module, code, objects, count + 1, "ccx.coverage.start", nullptr);
         abi::elf_write(output, target, module, code, 1);
@@ -471,7 +471,7 @@ static void coverage_link(const char *output, const char *map_path, const types:
 }
 
 extern "C" void coverage_executable(const char *output, const char *map, const types::Target *target,
-                     types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path)
+                     types::Module *module, types::Code *code, types::Coverage *coverage, const char *source_path, int debug_symbols)
 {
     types::ObjectImage objects[2] = {{source_path, nullptr, 0}};
     coverage_entry(coverage, module);
@@ -479,6 +479,6 @@ extern "C" void coverage_executable(const char *output, const char *map, const t
     objects[0].bytes = abi::object_image(target, module, code, 0, &objects[0].size);
     abi::code_reset(code);
     abi::ir_free_module(module);
-    coverage_link(output, map, target, module, code, objects, 1, coverage);
+    coverage_link(output, map, target, module, code, objects, 1, coverage, debug_symbols);
     abi::host_resize(objects[0].bytes, 0);
 }

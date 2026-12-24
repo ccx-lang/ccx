@@ -1,0 +1,70 @@
+module ccx.macho;
+
+typedef struct {
+    types::size_t symtab, strtab, strings;
+    unsigned count, locals;
+} LinkedMachSymbols;
+
+static const types::size_t max_linkedit_offset = 0xffffffffU;
+
+static int is_image_symbol(const MachLink *link, unsigned id)
+{
+    const LinkedMachSymbol *symbol = &link->symbols[id];
+    unsigned section = symbol->section;
+    /* Mach-O assembly names beginning with lowercase l are linker-private. */
+    return section < MACH_SECTION_COUNT && link->section_anchors[section] != id + 1 &&
+           !(symbol->unprefixed && symbol->name[0] == 'l');
+}
+
+static void plan_linked_symbols(LinkedMachSymbols *table, const MachLink *link, types::size_t offset)
+{
+    table->strings = 1; /* String index zero is reserved. */
+    for (unsigned i = 0; i < link->count; ++i) {
+        if (!is_image_symbol(link, i))
+            continue;
+        const LinkedMachSymbol *symbol = &link->symbols[i];
+        unsigned suffix = symbol->unprefixed ? 1 : 2; /* NUL and optional underscore. */
+        types::size_t length = abi::strlen(symbol->name);
+        if (table->strings > max_linkedit_offset - suffix || length > max_linkedit_offset - suffix - table->strings)
+            abi::fail(symbol->loc, "Mach-O executable symbol strings exceed file offset limit", nullptr);
+        table->strings += length + suffix;
+        ++table->count;
+        if (!symbol->external)
+            ++table->locals;
+    }
+    table->symtab = align_to(offset, 8);
+    table->strtab = table->symtab + table->count * SYMBOL_RECORD;
+}
+
+static void linked_symtab_commands(unsigned char *out, const LinkedMachSymbols *table)
+{
+    abi::put_le(out, LC_SYMTAB, 4);
+    abi::put_le(out + 4, SYMTAB_COMMAND, 4);
+    abi::put_le(out + 8, table->symtab, 4);
+    abi::put_le(out + 12, table->count, 4);
+    abi::put_le(out + 16, table->strtab, 4);
+    abi::put_le(out + 20, table->strings, 4);
+    out += SYMTAB_COMMAND;
+    abi::put_le(out, LC_DYSYMTAB, 4);
+    abi::put_le(out + 4, DYSYMTAB_COMMAND, 4);
+    abi::put_le(out + 12, table->locals, 4);
+    abi::put_le(out + 16, table->locals, 4);
+    abi::put_le(out + 20, table->count - table->locals, 4);
+    abi::put_le(out + 24, table->count, 4);
+}
+
+static void write_linked_symbols(unsigned char *image, const LinkedMachSymbols *table,
+                                 const MachLink *link, const MachLayout *layout)
+{
+    types::size_t cursor = 1;
+    unsigned local = 0, external = table->locals;
+    for (unsigned i = 0; i < link->count; ++i) {
+        if (!is_image_symbol(link, i))
+            continue;
+        const LinkedMachSymbol *symbol = &link->symbols[i];
+        unsigned index = symbol->external ? external++ : local++;
+        symbol_record(image + table->symtab + index * SYMBOL_RECORD, (char *)image + table->strtab,
+                      &cursor, symbol->name, !symbol->unprefixed, symbol->section + 1, !symbol->external,
+                      layout->addr[symbol->section] + symbol->offset);
+    }
+}

@@ -782,23 +782,23 @@ extern "C" void build_compiler(const char *manifest, const char *output, const c
     abi::host_resize(requests.data, 0);
     link_start = stats.enabled ? abi::host_monotonic_ns() : 0;
     if (profile) {
-        coverage_link(output, options->coverage_map, t, m, code, objects, i, profile);
+        coverage_link(output, options->coverage_map, t, m, code, objects, i, profile, options->debug_symbols);
     } else if (wasm) {
         abi::wasm_link(output, t, m, objects, i, config.wasm_exports, config.wasm_export_count);
     } else if (t->format == types::OBJECT_MACHO) {
-        image = abi::macho_image(output, t, code, objects, i, types::MACH_LINK_BUILD, &image_size,
-                                images.maps ? &placed : nullptr);
+        image = abi::macho_image(output, t, code, objects, i, types::MACH_LINK_BUILD,
+                                options->debug_symbols, &image_size, images.maps ? &placed : nullptr);
         abi::host_write(output, image, image_size, 1);
     } else if (images.alternatives || images.maps) {
         if (images.alternatives) {
             image = abi::elf_link_aligned_image(t, m, code, objects, images.alternatives, i, &image_size,
                                                images.maps ? &placed : nullptr, &aligned);
         } else {
-            image = abi::object_link_image(output, t, m, code, objects, i, bare ? &config.elf : nullptr, &image_size, &placed);
+            image = abi::object_link_image(output, t, m, code, objects, i, bare ? &config.elf : nullptr, 0, &image_size, &placed);
         }
         abi::host_write(output, image, image_size, 1);
     } else {
-        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr);
+        abi::object_link_images(output, t, m, code, objects, i, bare ? &config.elf : nullptr, 0);
     }
     if (images.maps)
         check_build_map_outputs(options, output);
