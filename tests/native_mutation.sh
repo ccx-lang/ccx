@@ -469,7 +469,7 @@ expect_run 0 tests/native/support/digest.build
 expect_text "PASS tests.digest_volume::hashes_one_million_bytes"
 expect_text "Result: 5 passed, 0 failed, 0 errors"
 expect_run 0 tests/native/support/digest.build --filter='tests.digest::*' --mutate --min-mutation-score=95
-expect_text "Mutation score: 95% (186 killed, 9 survived, 0 uncovered, 0 errors)"
+expect_text "Mutation score: 95% (188 killed, 9 survived, 0 uncovered, 0 errors)"
 # The report names every selected operator group, including those outside the default set.
 report=$(printf '%s\n' "$result" | sed -n 's/^Tests: //p')
 grep -Fq "#mutate[module ccx.digest, arithmetic, comparison, bitwise, branch, return, shift, remainder, unary, constant, delete] at tests/native/support/digest.ccx:" \
