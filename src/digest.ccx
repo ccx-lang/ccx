@@ -20,7 +20,7 @@ static void digest_block(types::Digest *d)
         0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
         0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
     };
-    types::uint32_t words[64], work[8];
+    types::uint32_t words[64];
     unsigned i;
     for (i = 0; i < 16; ++i) {
         const unsigned char *bytes = d->block + i * 4;
@@ -28,28 +28,38 @@ static void digest_block(types::Digest *d)
                    ((types::uint32_t)bytes[2] << 8) | bytes[3];
     }
     for (; i < 64; ++i) {
-        types::uint32_t a = words[i - 15], b = words[i - 2];
-        types::uint32_t lower = rotate(a, 7) ^ rotate(a, 18) ^ (a >> 3);
-        types::uint32_t upper = rotate(b, 17) ^ rotate(b, 19) ^ (b >> 10);
+        types::uint32_t early = words[i - 15], late = words[i - 2];
+        types::uint32_t lower = rotate(early, 7) ^ rotate(early, 18) ^ (early >> 3);
+        types::uint32_t upper = rotate(late, 17) ^ rotate(late, 19) ^ (late >> 10);
         words[i] = words[i - 16] + lower + words[i - 7] + upper;
     }
-    abi::memcpy(work, d->state, sizeof work);
+    /* The working variables a to h of FIPS 180-4 stay in locals (d, which names the state here, is
+       fourth). Each round renames them instead of moving array slots, so they can live in registers. */
+    types::uint32_t a = d->state[0], b = d->state[1], c = d->state[2], e = d->state[4];
+    types::uint32_t f = d->state[5], g = d->state[6], h = d->state[7], fourth = d->state[3];
     for (i = 0; i < 64; ++i) {
-        types::uint32_t a = work[0], b = work[1], c = work[2];
-        types::uint32_t e = work[4], f = work[5], g = work[6];
         types::uint32_t choice = (e & f) ^ (~e & g);
         types::uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
         types::uint32_t upper = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
         types::uint32_t lower = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
-        types::uint32_t first = work[7] + upper + choice + constants[i] + words[i];
-        unsigned j;
-        for (j = 7; j; --j)
-            work[j] = work[j - 1];
-        work[4] += first;
-        work[0] = first + lower + majority;
+        types::uint32_t first = h + upper + choice + constants[i] + words[i];
+        h = g;
+        g = f;
+        f = e;
+        e = fourth + first;
+        fourth = c;
+        c = b;
+        b = a;
+        a = first + lower + majority;
     }
-    for (i = 0; i < 8; ++i)
-        d->state[i] += work[i];
+    d->state[0] += a;
+    d->state[1] += b;
+    d->state[2] += c;
+    d->state[3] += fourth;
+    d->state[4] += e;
+    d->state[5] += f;
+    d->state[6] += g;
+    d->state[7] += h;
     d->used = 0;
 }
 
