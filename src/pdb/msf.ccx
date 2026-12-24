@@ -1,0 +1,79 @@
+module ccx.pdb;
+
+enum { MSF_BLOCK = 4096, MSF_DIRECTORY_MAP = 3 };
+
+static unsigned msf_blocks(unsigned bytes)
+{
+    return (bytes + MSF_BLOCK - 1) / MSF_BLOCK;
+}
+
+static unsigned msf_next_block(unsigned *next)
+{
+    /* Two free-page map blocks are reserved in each interval. */
+    if (*next % MSF_BLOCK == 1)
+        *next += 2;
+    return (*next)++;
+}
+
+static void msf_write_stream(unsigned char *file, const PdbStream *stream,
+                             unsigned char *blocks, unsigned *next)
+{
+    for (unsigned at = 0; at < stream->size; at += MSF_BLOCK) {
+        unsigned block = msf_next_block(next);
+        unsigned remaining = stream->size - at;
+        abi::put_le(blocks, block, 4);
+        abi::memcpy(file + block * MSF_BLOCK, stream->bytes + at, remaining < MSF_BLOCK ? remaining : MSF_BLOCK);
+        blocks += 4;
+    }
+}
+
+static void msf_write(types::ObjectImage *pdb, const PdbStream *streams, unsigned count, source::Location loc)
+{
+    const char magic[] = "Microsoft C/C++ MSF 7.00\r\n\032DS\0\0";
+    unsigned data_blocks = 0;
+    for (unsigned i = 0; i < count; ++i)
+        data_blocks += msf_blocks(streams[i].size);
+    unsigned dir_size = 4 * (1 + count + data_blocks);
+    unsigned dir_blocks = msf_blocks(dir_size);
+    if (dir_blocks > MSF_BLOCK / 4)
+        abi::fail(loc, "PDB stream directory exceeds MSF block map capacity", nullptr);
+    unsigned next = MSF_DIRECTORY_MAP + 1;
+    for (unsigned i = 0; i < data_blocks + dir_blocks; ++i)
+        msf_next_block(&next);
+    unsigned file_blocks = next;
+    pdb->size = (types::size_t)file_blocks * MSF_BLOCK;
+    unsigned char *file = abi::host_resize(nullptr, pdb->size);
+    abi::memset(file, 0, pdb->size);
+    abi::memcpy(file, magic, sizeof magic);
+    abi::put_le(file + 32, MSF_BLOCK, 4);
+    abi::put_le(file + 36, 1, 4);
+    abi::put_le(file + 40, file_blocks, 4);
+    abi::put_le(file + 44, dir_size, 4);
+    abi::put_le(file + 52, MSF_DIRECTORY_MAP, 4);
+
+    /* Every block in this nonincremental file is allocated. Bits past EOF are free. */
+    for (unsigned i = 0; i < file_blocks; i += 8 * MSF_BLOCK) {
+        unsigned bits = file_blocks - i;
+        if (bits >= 8 * MSF_BLOCK)
+            continue;
+        for (unsigned copy = 1; copy <= 2; ++copy) {
+            unsigned char *map = file + (i / 8 + copy) * MSF_BLOCK;
+            map[bits / 8] = (unsigned char)(0xffU << (bits % 8));
+            abi::memset(map + bits / 8 + 1, 0xff, MSF_BLOCK - bits / 8 - 1);
+        }
+    }
+
+    unsigned char *dir = abi::host_resize(nullptr, dir_size);
+    abi::put_le(dir, count, 4);
+    unsigned char *blocks = dir + 4 * (count + 1);
+    next = MSF_DIRECTORY_MAP + 1;
+    for (unsigned i = 0; i < count; ++i) {
+        abi::put_le(dir + 4 * (i + 1), streams[i].size, 4);
+        msf_write_stream(file, &streams[i], blocks, &next);
+        blocks += 4 * msf_blocks(streams[i].size);
+    }
+    PdbStream directory = {dir, dir_size};
+    msf_write_stream(file, &directory, file + MSF_DIRECTORY_MAP * MSF_BLOCK, &next);
+    abi::host_resize(dir, 0);
+    pdb->bytes = file;
+}

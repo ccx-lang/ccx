@@ -75,33 +75,45 @@ extern "C" void object_write(const char *path, const types::Target *target, cons
 /* A requested placement has one offset slot per compiler-produced object. */
 extern "C" unsigned char *object_link_image(const char *path, const types::Target *target, types::Module *symbols,
                                     types::Code *code, const types::ObjectImage *images, unsigned count,
-                                    const types::ElfOptions *options, int debug_symbols, types::size_t *size, types::LinkedText *text)
+                                    const types::ElfOptions *options, types::LinkDebug *debug, types::size_t *size, types::LinkedText *text)
 {
     if (options)
         return abi::elf_bare_image(target, symbols, code, images, count, options, size, text);
     if (target->format == types::OBJECT_COFF)
-        return abi::pe_image(path, target, images, count, size, text);
+        return abi::pe_image(path, target, images, count, size, text, debug && debug->pdb.path ? &debug->pdb : nullptr);
     if (target->format == types::OBJECT_MACHO)
-        return abi::macho_image(path, target, code, images, count, types::MACH_LINK_OBJECTS, debug_symbols, size, text);
+        return abi::macho_image(path, target, code, images, count, types::MACH_LINK_OBJECTS, debug && debug->symbols, size, text);
     abi::elf_link_images(target, symbols, code, images, count, "main", text);
     if (text)
         text->base = abi::elf_executable_text_base();
     return abi::elf_image(target, symbols, code, 1, size);
 }
 
+extern "C" void object_write_executable(const char *path, const unsigned char *image, types::size_t size,
+                                          types::LinkDebug *debug)
+{
+    abi::host_write(path, image, size, 1);
+    if (debug && debug->pdb.bytes) {
+        abi::check_pdb_output(debug->pdb.path, path);
+        abi::host_write(debug->pdb.path, debug->pdb.bytes, debug->pdb.size, 0);
+        abi::host_resize(debug->pdb.bytes, 0);
+        debug->pdb.bytes = nullptr;
+    }
+}
+
 extern "C" void object_link_images(const char *path, const types::Target *target, types::Module *symbols,
                                     types::Code *code, const types::ObjectImage *images, unsigned count,
-                                    const types::ElfOptions *options, int debug_symbols)
+                                    const types::ElfOptions *options, types::LinkDebug *debug)
 {
     types::size_t size;
-    unsigned char *image = object_link_image(path, target, symbols, code, images, count, options, debug_symbols, &size, nullptr);
-    abi::host_write(path, image, size, 1);
+    unsigned char *image = object_link_image(path, target, symbols, code, images, count, options, debug, &size, nullptr);
+    object_write_executable(path, image, size, debug);
     abi::host_resize(image, 0);
 }
 
 extern "C" void object_link_files(const char *path, const types::Target *target, types::Module *symbols,
                                    types::Code *code, const char *const *inputs, unsigned count,
-                                   const types::ElfOptions *options, int debug_symbols)
+                                   const types::ElfOptions *options, types::LinkDebug *debug)
 {
     if (target->format != types::OBJECT_ELF || options) {
         types::ObjectImage images[types::MAX_INPUTS];
@@ -110,7 +122,7 @@ extern "C" void object_link_files(const char *path, const types::Target *target,
             images[i].path = inputs[i];
             images[i].bytes = abi::host_read_binary(inputs[i], &images[i].size);
         }
-        abi::object_link_images(path, target, symbols, code, images, count, options, debug_symbols);
+        abi::object_link_images(path, target, symbols, code, images, count, options, debug);
         for (i = 0; i < count; ++i)
             abi::host_resize(images[i].bytes, 0);
     } else {
@@ -156,6 +168,27 @@ extern "C" int meta_map_alias(const char *map, const char *other, int output_pai
     if (output_pair && (!left_size || !right_size))
         abi::fail((source::Location){0}, "cannot resolve meta map output paths", map);
     return left_size && left_size == right_size && !abi::memcmp(left, right, left_size);
+}
+
+extern "C" const char *pdb_output_path(const char *output)
+{
+    const char *slash = abi::strrchr(output, '/'), *name = slash ? slash + 1 : output;
+    types::size_t length = abi::strlen(output);
+    const char *ext = length >= 4 ? output + length - 4 : output;
+    if (ext > name && ext[0] == '.' && (ext[1] == 'e' || ext[1] == 'E') &&
+        (ext[2] == 'x' || ext[2] == 'X') && (ext[3] == 'e' || ext[3] == 'E'))
+        length -= 4;
+    char *path = abi::host_resize(nullptr, length + sizeof ".pdb");
+    abi::memcpy(path, output, length);
+    abi::memcpy(path + length, ".pdb", sizeof ".pdb");
+    abi::check_pdb_output(path, output);
+    return path;
+}
+
+extern "C" void check_pdb_output(const char *pdb, const char *other)
+{
+    if (pdb && other && meta_map_alias(pdb, other, 1))
+        abi::fail((source::Location){0}, "PDB path matches another output", pdb);
 }
 
 extern "C" void check_meta_map_input(const char *map, const char *input)
@@ -363,7 +396,7 @@ typedef struct {
 
 extern "C" void object_link_mapped(const char *path, const char *map, const types::Target *target,
                                     types::Module *symbols, types::Code *code, const char *const *inputs,
-                                    const char *const *maps, unsigned count, const types::ElfOptions *options, int align, int debug_symbols)
+                                    const char *const *maps, unsigned count, const types::ElfOptions *options, int align, types::LinkDebug *debug)
 {
     types::ObjectImage objects[types::MAX_INPUTS];
     types::MetaMapBlock blocks[types::MAX_INPUTS] = {0};
@@ -387,7 +420,7 @@ extern "C" void object_link_mapped(const char *path, const char *map, const type
     if (usable && alternatives)
         image = abi::elf_link_aligned_image(target, symbols, code, objects, alternatives, count, &size, &placement, &chosen);
     else
-        image = object_link_image(path, target, symbols, code, objects, count, options, debug_symbols, &size, &placement);
+        image = object_link_image(path, target, symbols, code, objects, count, options, debug, &size, &placement);
 
     types::MetaMapBlock *shifted = nullptr;
     if (chosen) {
@@ -412,11 +445,13 @@ extern "C" void object_link_mapped(const char *path, const char *map, const type
         abi::host_resize(image, 0);
         abi::ir_free_module(symbols);
         abi::code_reset(code);
-        image = object_link_image(path, target, symbols, code, objects, count, options, debug_symbols, &size, &placement);
+        image = object_link_image(path, target, symbols, code, objects, count, options, debug, &size, &placement);
         chosen = 0;
     }
 
-    abi::host_write(path, image, size, 1);
+    object_write_executable(path, image, size, debug);
+    if (debug)
+        check_pdb_output(debug->pdb.path, map);
     if (meta_map_alias(map, path, 1))
         abi::fail((source::Location){0}, "meta map path matches primary output", map);
     for (unsigned i = 0; i < count; ++i) {

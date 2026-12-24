@@ -43,6 +43,8 @@ qemu-riscv64 build/example-rv64
 
 macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
 
+Windows x64 链接时加上 `-g`，会在可执行文件旁生成匹配的 `.pdb`。调试器可用它按函数名和地址查询符号。将 `.exe` 和 `.pdb` 一起移到调试环境即可。[PE 调试符号](DESIGN.md#windows-可执行文件与调试符号)
+
 直接编译单文件模块时，为原生对象、裸码或 ELF、Mach-O、PE 可执行文件加上 `--meta-map=FILE` 可导出机器指令到源码行列的映射。[原生源码地址映射](DESIGN.md#原生源码地址映射)
 
 清单构建的原生可执行文件也支持 `ccx build MANIFEST --meta-map=FILE`。映射和对象一起写入模块缓存，重新链接时按实际放置计算各对象的基址。[清单地址映射](DESIGN.md#原生源码地址映射)
