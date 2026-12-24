@@ -112,7 +112,8 @@ static unsigned read_external_symbol(MachLink *link, const unsigned char *symbol
     const char *name;
     if ((type & 0xe0) || (section && section <= count && sections[section - 1].kind == MACH_UNDEFINED))
         return MAX_MACH_SYMBOLS;
-    name = external_symbol_name(strings, length, (unsigned)abi::get_le(symbol, 4), external, loc);
+    unsigned offset = (unsigned)abi::get_le(symbol, 4);
+    name = external_symbol_name(strings, length, offset, external, loc);
     if (descriptor & 0xc0)
         abi::fail(loc, "weak external Mach-O symbols are unsupported", name);
     if (!section && type == N_EXT) {
@@ -135,8 +136,11 @@ static unsigned read_external_symbol(MachLink *link, const unsigned char *symbol
         const InputSection *payload = &sections[section - 1];
         if (value < payload->address || value - payload->address > payload->size)
             abi::fail(loc, "external Mach-O symbol exceeds its section", name);
-        return register_symbol(link, name, loc, payload->kind,
-                               payload->merged + (value - payload->address), external);
+        unsigned id = register_symbol(link, name, loc, payload->kind,
+                                      payload->merged + (value - payload->address), external);
+        if (!external)
+            link->symbols[id].unprefixed = strings[offset] != '_';
+        return id;
     }
 }
 

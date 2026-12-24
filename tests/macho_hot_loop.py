@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from macho_symbols import VM_PAGE, object_symbols, same_layout
 from meta_map import mach_commands, read_map, text_section
 from rare_inner_spills import branch_target
 
@@ -99,8 +100,13 @@ entry tests.hot_entry
         assert any(word & 0xFF000010 == 0x54000000 and branch_target(word, head + offset, 19) < head
                    for offset, (word,) in zip(range(0, 80, 4), struct.iter_unpack("<I", loop)))
 
-    def build(opt, cache=False, mapped=True):
+    original_functions = {name[1:]: offset for name, _, section, offset in object_symbols(original)
+                          if section == b"__text" and name[1:] in MATRICES}
+
+    def build(opt, cache=False, mapped=True, debug=False):
         args = [f"--cache-dir={root / 'cache'}"] if cache else []
+        if debug:
+            args.append("-g")
         if mapped:
             args.append(f"--meta-map={sidecar}")
         subprocess.run([compiler, "build", manifest, opt, "-o", image, f"--stats={stats}", *args], check=True)
@@ -108,6 +114,7 @@ entry tests.hot_entry
 
     # Adjacent inputs cover phases that would exceed two lines even if the
     # executable aligned the start of its entire text section.
+    shifted_function = False
     for stores in range(16):
         provider.write_text('module tests.a_provider;\nstatic volatile int sink;\n'
                             'export extern "C" int leading(int n) {\n'
@@ -122,6 +129,18 @@ entry tests.hot_entry
                 symbol, f"{stores + 1} preceding stores, 80-byte loop at cache-line offset {start % 64}"
             )
         saved_map = sidecar.read_bytes()
+        debug = build("-O1", cache=True, debug=True)
+        linked_symbols = same_layout(candidate, debug)
+        debug_loops = loop_spans(*mapped_object(debug, sidecar, source), source)
+        placed_functions = {name[1:]: value for name, _, section, value in linked_symbols
+                            if section == b"__text" and name[1:] in MATRICES}
+        for symbol in MATRICES:
+            head, end, words = linked_loops[symbol]
+            assert debug_loops[symbol] == (head + VM_PAGE, end + VM_PAGE, words)
+            assert debug_loops[symbol][0] - placed_functions[symbol] == original_loops[symbol][0] - original_functions[symbol]
+        first, second = MATRICES
+        shifted_function |= (placed_functions[second] - placed_functions[first] !=
+                             original_functions[second] - original_functions[first])
         if stores in (0, 10, 15):
             assert build("-O1") == candidate and sidecar.read_bytes() == saved_map
             assert build("-O1", mapped=False) == candidate
@@ -131,6 +150,7 @@ entry tests.hot_entry
                 assert candidate_statuses == [subprocess.run([image] + ["x"] * reps).returncode for reps in (0, 1, 3)]
                 assert candidate_statuses[0] == 1 and candidate_statuses[1] != candidate_statuses[2]
                 assert 73 not in candidate_statuses
+    assert shifted_function
 
 
 def check_loop_dispatch(compiler, root):

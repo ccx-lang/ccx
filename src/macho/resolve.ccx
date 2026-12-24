@@ -97,12 +97,12 @@ static void prepare_imports(MachLink *link)
     }
 }
 
-static void layout_executable(MachLayout *layout, const types::Code *code, unsigned commands)
+static void layout_executable(MachLayout *layout, const types::Code *code, types::size_t text_offset)
 {
     unsigned bss_alignment = code->data[types::BSS].alignment;
     types::size_t ro_bytes = code->data[types::RODATA].size, data_bytes = code->data[types::DATA].size;
     types::size_t bss;
-    layout->file[MACH_TEXT] = align_to(MACH_HEADER + commands, 16);
+    layout->file[MACH_TEXT] = text_offset;
     layout->addr[MACH_TEXT] = image_base + layout->file[MACH_TEXT];
     layout->text_end = layout->file[MACH_TEXT] + code->size;
     layout->file[MACH_CONST] = align_to(layout->text_end, VM_PAGE);
