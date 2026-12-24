@@ -125,6 +125,7 @@ class FakeWorkspace:
         self.short_sample_ms = 7
         self.load_window_ms = 2
         self.same = False
+        self.same_history = {}
         self.seeds = Counter()
         self.text = {"base": 1_000_000, "candidate": 1_000_000}
         self.compile = {"base": 100_000_000, "candidate": 100_000_000, "frozen": 100_000_000}
@@ -186,7 +187,10 @@ class FakeWorkspace:
         images = []
         for layout in range(LAYOUTS):
             image = directory / f"{side}-layout-{layout}"
-            content = f"{'same' if self.same and side in ('base', 'candidate') else side} {seed} {layout}"
+            image_side = "candidate" if layout in self.same_history.get(side, ()) else side
+            if self.same and image_side in ("base", "candidate"):
+                image_side = "same"
+            content = f"{image_side} {seed} {layout}"
             image.write_text(content)
             images.append({"layout": layout, "image": image, "entry": 0x4000 + 4 * layout, "shift": 4 * layout,
                            "sha256": hashlib.sha256(content.encode()).hexdigest()})
@@ -1345,6 +1349,62 @@ class GateTest(unittest.TestCase):
         self.assertEqual(sides["base"], 0)
         self.assertEqual(sides["best"], 1 + 2 * ROUNDS * LAYOUTS)
         self.assertEqual(report["cases"][0]["reason"], "identical images")
+
+    def test_identical_history_cannot_report_a_slowdown(self):
+        self.workspace.same = True
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_history = {"best": range(LAYOUTS)}
+        timing = Timing(slower={("best", "vm"): -.02})
+        code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(timing.calls, [])
+        self.assertFalse(report["history"]["skipped"])
+        comparison, = report["history"]["comparisons"]
+        case, = comparison["cases"]
+        self.assertEqual((case["status"], case["reason"]), ("neutral", "identical images"))
+        self.assertEqual(case["valid_layouts"], 0)
+
+    def test_distinct_history_is_still_measured_when_another_image_matches(self):
+        self.workspace.best = {"vm": "best", "sort": "partly-matching"}
+        self.workspace.same_history = {"best": range(LAYOUTS), "partly-matching": range(LAYOUTS - 1)}
+        timing = Timing(slower={("best", "vm"): -.02, ("partly-matching", "sort"): -.03})
+        code, report = self.run_gate(timing, "--case", "vm", "--case", "sort")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        histories = {case["name"]: case for group in report["history"]["comparisons"] for case in group["cases"]}
+        self.assertEqual((histories["vm"]["status"], histories["vm"]["reason"]), ("neutral", "identical images"))
+        self.assertEqual(histories["sort"]["status"], "slower")
+        sides = Counter(side for side, _ in timing.calls)
+        self.assertEqual(sides["best"], 0)
+        self.assertEqual(sides["partly-matching"], 2 * ROUNDS * LAYOUTS)
+        self.assertEqual(report["control"]["status"], "neutral")
+
+    def test_measure_identical_also_measures_identical_history(self):
+        self.workspace.same = True
+        self.workspace.best = {"vm": "best"}
+        self.workspace.same_history = {"best": range(LAYOUTS)}
+        timing = Timing(slower={("best", "vm"): -.02})
+        code, report = self.run_gate(timing, "--case", "vm", "--measure-identical")
+        self.assertEqual((code, report["verdict"]), (1, "slower"))
+        self.assertEqual(Counter(side for side, _ in timing.calls)["best"], 2 * ROUNDS * LAYOUTS)
+
+    def test_identical_confirmation_cannot_confirm_history_slowdown(self):
+        self.workspace.same = True
+        self.workspace.best = {"vm": "best"}
+        layouts = self.workspace.layouts
+
+        def match_confirmation(compiler, root, seed, directory):
+            if directory.parent.name == "confirm":
+                self.workspace.same_history["best"] = range(LAYOUTS)
+            return layouts(compiler, root, seed, directory)
+
+        timing = Timing(slower={("best", "vm"): -.02})
+        with mock.patch.object(self.workspace, "layouts", side_effect=match_confirmation):
+            code, report = self.run_gate(timing, "--case", "vm")
+        self.assertEqual((code, report["verdict"]), (3, "neutral"))
+        self.assertEqual(report["samples"]["confirm"], [])
+        case = report["history"]["comparisons"][0]["cases"][0]
+        self.assertEqual((case["status"], case["reason"], case["first"]["status"]),
+                         ("neutral", "identical images", "slower"))
 
     def test_compile_slowdown_fails(self):
         self.workspace.compile["candidate"] = 103_000_000
