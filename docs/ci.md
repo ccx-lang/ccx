@@ -8,6 +8,13 @@
 
 加上 `-f x86-allocation-platform=windows` 会用同一份 CCX 交叉生成三档 Win64 COFF 和 PE，并在 Windows x64 上执行。各档核对 `-O0` 对象字节，用 Win64 调用和 `RtlVirtualUnwind` 探针验证保存寄存器、栈指针与返回地址，候选与基准双向互链。九个整数负载先与 `-O0` 校验值对照，再做三组直接配对，记录线程 CPU、进程 CPU、墙钟和峰值工作集。Windows 采样记录宿主 CPU 空闲比例和物理内存用量，剔除内存用量达到 90% 或缺少 CPU 计时的配对。[交叉构建](../tools/build_win64_allocation.sh) · [原生评估](../tools/benchmark_win64_allocation.py)
 
+## 目录
+
+- [本机性能门禁](#本机性能门禁)
+- [测试目录](#测试目录)
+- [检查分类与放置](#检查分类与放置)
+- [当前任务矩阵](#当前任务矩阵)
+
 ## 本机性能门禁
 
 `make performance` 从 git 修订号构建编译器，逐个用例判定候选相对基线的速度，并测量编译时间和编译器自身的代码体积。候选默认取工作区内容（按 `git add -A` 的结果），基线默认取 `HEAD`；工作区与 `HEAD` 相同时基线取 `HEAD^`。每份记录衡量一个提交相对其父提交的变化。
