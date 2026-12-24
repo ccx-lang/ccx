@@ -21,7 +21,7 @@ case "${CCX_NATIVE_TARGET:-}" in
         ;;
 esac
 # CCX_NATIVE_SCOPE=baseline leaves out the mutation-score suites of tests/native_mutation.sh. It is
-# for a further compiler binary on a target whose full scope already runs elsewhere; see tests/CI.md.
+# for a further compiler binary on a target whose full scope already runs elsewhere; see docs/ci.md.
 native_scope=${CCX_NATIVE_SCOPE:-full}
 case $native_scope in
     full|baseline) ;;

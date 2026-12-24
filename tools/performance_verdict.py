@@ -4,7 +4,7 @@
 Each ratio is log(candidate time / baseline time) for one interleaved pair. A case is measured in
 several code layouts, and the verdict uses the spread of the per-layout means, so that a layout that
 happens to suit one side cannot decide it. The most extreme layouts are trimmed from that spread, so
-that one layout far from the others cannot widen the interval enough to hide a steady change. See tests/CI.md#本机性能门禁 for the rules.
+that one layout far from the others cannot widen the interval enough to hide a steady change. See docs/ci.md#本机性能门禁 for the rules.
 """
 
 import math

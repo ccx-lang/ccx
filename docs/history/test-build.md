@@ -1,6 +1,6 @@
 # CCX 测试构建与发布隔离计划
 
-测试代码只写在测试文件中，生产模块的源码不含测试语法。验证私有实现的测试由清单项 `test-source` 归属到被测模块，在测试构建中获得该模块的私有访问权。验证公开接口的测试写成独立的测试模块。普通构建不读取测试文件，并拒绝生产模块中的测试语法。只给测试使用、却留在生产文件中的私有定义，由未引用定义诊断发现。测试执行、断言和 IR 变异沿用现有框架。[原生测试设计](TESTING_PLAN.md) · [语言参考](LANGUAGE.md#原生单元测试)
+测试代码只写在测试文件中，生产模块的源码不含测试语法。验证私有实现的测试由清单项 `test-source` 归属到被测模块，在测试构建中获得该模块的私有访问权。验证公开接口的测试写成独立的测试模块。普通构建不读取测试文件，并拒绝生产模块中的测试语法。只给测试使用、却留在生产文件中的私有定义，由未引用定义诊断发现。测试执行、断言和 IR 变异沿用现有框架。[原生测试设计](../design/native-tests.md) · [语言参考](../reference/language.md#原生单元测试)
 
 ## 规则
 
@@ -31,7 +31,7 @@
 
 第 1 阶段为普通单测增加 `-O1` 对拍。第 2 阶段实现 `test-source`，第 3 阶段把裸机 ELF 和 Wasm 的私有用例迁入独立文件。第 4 阶段让普通构建拒绝测试指令，第 5 阶段检查私有定义的可达性，包括缓存命中的模块。以下是项目在 `96e363e` 上的初始行为。
 
-- 普通 `ccx build` 检查 `#test` 的选项和函数头，函数体只扫描括号边界，不做语义分析，也不生成 IR。测试体调用未声明的函数时普通构建仍然通过，`ccx test --list` 报告未声明标识符。[前端实现](src/c.ccx)
+- 普通 `ccx build` 检查 `#test` 的选项和函数头，函数体只扫描括号边界，不做语义分析，也不生成 IR。测试体调用未声明的函数时普通构建仍然通过，`ccx test --list` 报告未声明标识符。[前端实现](../../src/c.ccx)
 - `#test` 只作用于紧随其后的函数。函数外的辅助函数和数据照常编译。编译器不删除未引用的定义，`-O0` 和 `-O1` 都把只被测试引用的私有函数和数据留在普通产物中。编译器没有警告机制，也没有未使用定义的诊断。
 - 门禁用 `-Wall -Wextra -Werror` 编译 `tools/*.ccx` 生成的宿主 C 投影，投影中未被使用的 `static` 函数会被 clang 报错。只互相引用的定义和不在投影中的模块不受这项检查。
 - 清单中的 `test` 登记会影响普通构建。登记的模块不单独作为构建根，只有被入口、`link` 或导入引用时才参与构建。宿主目标上，只有测试根把 `assert` 识别为断言，普通构建中测试根其余函数的断言以陷阱结束。模块缓存键包含测试根标记。`wasm32-none` 拒绝带 `test` 登记的清单。
@@ -57,7 +57,7 @@
 ## 1. 用 `-O1` 运行普通单测
 
 - `ccx test` 接受 `-O0` 和 `-O1`，默认 `-O0`。`-O1` 沿用 `ccx build` 的 IR 优化序列。
-- 首版 `-O1` 只用于普通测试运行。与 `--list`、`--mutate` 或 `--coverage-map` 同用时报用法错误，命令以状态 2 退出。变异的候选编号、到达判定和检出结果继续以 `-O0` 为基线。LANGUAGE.md 写明这些选项只接受 `-O0`。
+- 首版 `-O1` 只用于普通测试运行。与 `--list`、`--mutate` 或 `--coverage-map` 同用时报用法错误，命令以状态 2 退出。变异的候选编号、到达判定和检出结果继续以 `-O0` 为基线。docs/reference/language.md 写明这些选项只接受 `-O0`。
 - `ccx test` 目前没有持久对象缓存，不接受 `--cache-dir`。本阶段只验证独立的 `-O0` 和 `-O1` 测试构建。以后测试构建接入缓存时，缓存键须包含优化级别，届时再验证交替切换优化级别时的冷暖构建。
 - `tests/native_test.sh` 对每个原生套件不带 `--mutate` 再运行一次 `-O1`，去掉耗时后与 `-O0` 的结果行逐行比较，包括 `#test[exit=N, stderr="…"]` 用例。提供运行器的 Linux 目标同样执行。
 - 结果行一致无法说明 `-O1` 已生效。同一优化级别两次构建的测试程序 `suite` 逐字节相同。选一个含可折叠表达式的套件，比较 `-O0` 和 `-O1` 运行目录中的 `suite`，要求两者不同。
@@ -117,9 +117,9 @@ void parses_one_declaration(void)
   - 覆盖率映射登记测试文件的路径，对其中的定义沿用 `#test` 函数的现有口径。是否把测试代码排除出覆盖率会改变现有报告和原生覆盖率基线，需要单独决定。
 - **诊断**。诊断使用测试文件的真实路径和行号。
 - **文档**。
-  - LANGUAGE.md 的[原生单元测试](LANGUAGE.md#原生单元测试)说明 `test-source`、作用域和诊断，[模块与名称](LANGUAGE.md#模块与名称)中的清单指令表补上 `test` 和 `test-source`。
-  - TESTING_PLAN.md 同步清单示例，并说明 `#mutate` 的函数写法在测试文件中可以选中被测模块的私有函数。
-  - TODO.md 中“允许以函数名选择其他模块的私有函数”一项改为：有测试文件的模块已可按函数名选择，公开接口测试模块中的需求另行处理。
+  - docs/reference/language.md 的[原生单元测试](../reference/language.md#原生单元测试)说明 `test-source`、作用域和诊断，[模块与名称](../reference/language.md#模块与名称)中的清单指令表补上 `test` 和 `test-source`。
+  - docs/design/native-tests.md 同步清单示例，并说明 `#mutate` 的函数写法在测试文件中可以选中被测模块的私有函数。
+  - docs/plans/todo.md 中“允许以函数名选择其他模块的私有函数”一项改为：有测试文件的模块已可按函数名选择，公开接口测试模块中的需求另行处理。
 
 **验收**。
 
@@ -152,8 +152,8 @@ void parses_one_declaration(void)
 
 - 把 `tests/native/bare_elf.helpers.ccx` 和 `tests/native/wasm.helpers.ccx` 中的测试原样移到 `tests/native/private/elf.ccx` 和 `tests/native/private/wasm.ccx`，保留各自的 `#mutate`。helpers 文件以注释开头，没有模块声明，迁移时在文件开头加上 `module ccx.elf;` 和 `module ccx.wasm;`。测试继续使用被测模块已有的导入别名，例如 `abi::` 和 `types::`，不新增导入。
 - `tests/native/bare_elf.build` 和 `tests/native/wasm.build` 加上对应的 `test-source` 登记。删除 `with_private_tests` 和两个 helpers 文件。
-- 更新 TESTING_PLAN.md 的仓库用法：私有实现测试写在 `tests/native/private/`，公开接口测试写在 `tests/native/`。
-- 同步 FREESTANDING_WASM_PLAN.md 的[裸机与 Wasm 审核回归](FREESTANDING_WASM_PLAN.md#裸机与-wasm-审核回归)：其中两个指向 helpers 文件的链接改为指向新的测试文件，并删除“测试脚本把私有函数用例追加到临时源码副本，固定宿主种子仍从原始生产模块构建”一句。
+- 更新 docs/design/native-tests.md 的仓库用法：私有实现测试写在 `tests/native/private/`，公开接口测试写在 `tests/native/`。
+- 同步 docs/plans/freestanding-wasm.md 的[裸机与 Wasm 审核回归](../plans/freestanding-wasm.md#裸机与-wasm-审核回归)：其中两个指向 helpers 文件的链接改为指向新的测试文件，并删除“测试脚本把私有函数用例追加到临时源码副本，固定宿主种子仍从原始生产模块构建”一句。
 
 **验收**。
 
@@ -171,11 +171,11 @@ void parses_one_declaration(void)
   - 普通构建绑定 `#mutate` 目标的逻辑；
   - 普通构建把断言降为陷阱的逻辑。
 - 调整依赖普通构建接受 `#test` 的现有回归。
-- 更新 LANGUAGE.md 的[原生单元测试](LANGUAGE.md#原生单元测试)：
+- 更新 docs/reference/language.md 的[原生单元测试](../reference/language.md#原生单元测试)：
   - 写明两类测试文件；
   - 删除“常规 `ccx build` 跳过测试定义”和“普通构建中测试根其余函数的断言以陷阱结束”；
   - 把“测试函数可调用同模块的私有实现”改为经 `test-source` 访问。
-- 同步 TESTING_PLAN.md 的语法规则和对比表：删除“可以在业务模块内就地写测试”，以及常规构建中断言以陷阱结束、常规 `ccx build` 识别测试声明的说明。
+- 同步 docs/design/native-tests.md 的语法规则和对比表：删除“可以在业务模块内就地写测试”，以及常规构建中断言以陷阱结束、常规 `ccx build` 识别测试声明的说明。
 
 **验收**。
 
@@ -213,11 +213,11 @@ void parses_one_declaration(void)
 
 旧分支的 [PR #4](https://github.com/chinayangxiaowei/ccx/pull/4) 已关闭。新版从 `main` 整理到 `test/test-source-isolation`。
 
-- **保留 `ccb194e`（`-O1`）**。它对应第 1 阶段。保留 `b08fa99` 中的 `suite` 对拍，并在 LANGUAGE.md 中明确测试选项的限制。
+- **保留 `ccb194e`（`-O1`）**。它对应第 1 阶段。保留 `b08fa99` 中的 `suite` 对拍，并在 docs/reference/language.md 中明确测试选项的限制。
 - **撤回 `d2e6411`**。它把测试迁入 `src/`，与本计划的规则相反。它在 `HOST_VIEW_REVISIONS` 末尾追加的 `96e363e` 只为让种子投影含 `#test` 的源码，`src/` 不含测试语法后不再需要，一并撤回。
 - **撤回 `d4c4fd7`**。它对比普通构建中带与不带 `#test` 的产物，第 4 阶段后普通构建拒绝 `#test`，这项对拍不再适用。`tests/test_release.sh` 的对拍框架可改作第 2 阶段的 `test-source` 对拍。
 - 以 `main` 为基础重新整理第 1 阶段的提交。`main` 上的私有测试仍经 `with_private_tests` 运行。在第 3 阶段删除该函数之前，`-O1` 对拍也要覆盖它生成的两个临时套件。
 
 ## 提交与验证
 
-本计划随第 1 阶段提交，并从 TESTING_PLAN.md 链接。每个阶段完成后，更新“当前行为”。按第 1 至第 5 阶段的顺序实施，各阶段各自提交。每个提交都运行完整的 `make quality`。涉及编译器源码或构建驱动的改动，还要验证五个目标的三代自举，并在三个 Linux 目标上运行 `tests/native_test.sh`。各阶段都只在 `tests/` 下的清单中使用新清单项，`src/` 不使用新语法，因此不需要更新宿主种子。
+本计划随第 1 阶段提交，并从 docs/design/native-tests.md 链接。每个阶段完成后，更新“当前行为”。按第 1 至第 5 阶段的顺序实施，各阶段各自提交。每个提交都运行完整的 `make quality`。涉及编译器源码或构建驱动的改动，还要验证五个目标的三代自举，并在三个 Linux 目标上运行 `tests/native_test.sh`。各阶段都只在 `tests/` 下的清单中使用新清单项，`src/` 不使用新语法，因此不需要更新宿主种子。

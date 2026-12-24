@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/chinayangxiaowei/ccx/main/install.s
 
 手动下载时，先按 `SHA256SUMS` 校验所选归档，再解压并从包内启动 `bin/ccx`。macOS 浏览器下载的归档解压后若有隔离属性，可在校验摘要后对包目录运行 `xattr -dr com.apple.quarantine ccx-VERSION-TARGET`。卸载时删除安装前缀的 `bin/ccx` 链接及 `lib/ccx/` 目录。
 
-各版本的变更见 [CHANGELOG.md](CHANGELOG.md)，版本号、tag 和发布流程见 [RELEASE.md](RELEASE.md)。
+各版本的变更见 [CHANGELOG.md](CHANGELOG.md)，版本号、tag 和发布流程见 [docs/release.md](docs/release.md)。
 
 ## 构建宿主版与交叉编译
 
@@ -39,17 +39,17 @@ qemu-riscv64 build/example-rv64
 
 示例返回 42。在 RV64 Linux 上可直接执行 `build/example-rv64`。在 Apple Silicon macOS 上改用 `--target=aarch64-macos-lp64` 生成原生程序。宿主版通过 `make` 使用宿主 C 工具链构建。从可运行的 CCX 种子开始，可由 CCX 自己编译和链接各代编译器。
 
-从 macOS 或 Linux 交叉编译 Windows x64 命令行程序时可运行 `./ccx --target=x86-64-windows-llp64 --emit=exe tests/language/compile.ccx -o build/example.exe`。将 `--emit=exe` 改为 `--emit=obj` 可生成 COFF 对象。[Windows 对象与链接](DESIGN.md#windows-x64-coff)
+从 macOS 或 Linux 交叉编译 Windows x64 命令行程序时可运行 `./ccx --target=x86-64-windows-llp64 --emit=exe tests/language/compile.ccx -o build/example.exe`。将 `--emit=exe` 改为 `--emit=obj` 可生成 COFF 对象。[Windows 对象与链接](docs/design/compiler.md#windows-x64-coff)
 
-macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](DESIGN.md#平台库导入清单)
+macOS 和 Windows 的平台库符号由独立的导入清单提供。链接额外平台库时可用 `--import-library=FILE`，也可在构建清单中用 `import-library` 指定。[平台库导入清单](docs/design/compiler.md#平台库导入清单)
 
-Windows x64 链接时加上 `-g`，会在可执行文件旁生成匹配的 `.pdb`。调试器可用它按函数名和地址查询符号。将 `.exe` 和 `.pdb` 一起移到调试环境即可。[PE 调试符号](DESIGN.md#windows-可执行文件与调试符号)
+Windows x64 链接时加上 `-g`，会在可执行文件旁生成匹配的 `.pdb`。调试器可用它按函数名和地址查询符号。将 `.exe` 和 `.pdb` 一起移到调试环境即可。[PE 调试符号](docs/design/compiler.md#windows-可执行文件与调试符号)
 
-直接编译单文件模块时，为原生对象、裸码或 ELF、Mach-O、PE 可执行文件加上 `--meta-map=FILE` 可导出机器指令到源码行列的映射。[原生源码地址映射](DESIGN.md#原生源码地址映射)
+直接编译单文件模块时，为原生对象、裸码或 ELF、Mach-O、PE 可执行文件加上 `--meta-map=FILE` 可导出机器指令到源码行列的映射。[原生源码地址映射](docs/design/compiler.md#原生源码地址映射)
 
-清单构建的原生可执行文件也支持 `ccx build MANIFEST --meta-map=FILE`。映射和对象一起写入模块缓存，重新链接时按实际放置计算各对象的基址。[清单地址映射](DESIGN.md#原生源码地址映射)
+清单构建的原生可执行文件也支持 `ccx build MANIFEST --meta-map=FILE`。映射和对象一起写入模块缓存，重新链接时按实际放置计算各对象的基址。[清单地址映射](docs/design/compiler.md#原生源码地址映射)
 
-已有对象链接时，可用 `--input-meta-map=N:FILE` 为第 `N` 个对象附上侧车，并用 `--meta-map=FILE` 导出链接后的地址映射。[对象链接地址映射](DESIGN.md#原生源码地址映射)
+已有对象链接时，可用 `--input-meta-map=N:FILE` 为第 `N` 个对象附上侧车，并用 `--meta-map=FILE` 导出链接后的地址映射。[对象链接地址映射](docs/design/compiler.md#原生源码地址映射)
 
 ## 受管堆示例
 
@@ -118,7 +118,7 @@ python3 tools/benchmark_loops.py ./ccx-before build/loop-comparison --compare-co
 
 每次运行请使用新的输出目录。默认每个用例处理 100 万项，独立运行九次，可用 `--elements` 和 `--runs` 调整。计时驱动在每个进程中先预热，再计时和校验裸指针求和、串行整数运算、循环内调用，以及 CCX 的 `heap[i]`、`span[i]` 和 `foreach`。分配、填充、释放和校验在计时区间之外。三个受管用例共用同一数组，`span` 在计时前绑定，`foreach` 的进入借用计入遍历时间。各档轮换运行顺序，输出中位数、最短和最长耗时及校验值。
 
-输出目录保留对象和汇编。`report.json` 记录每轮数据、编译命令和耗时、编译器摘要及对象代码节大小。可用汇编核对热循环每次迭代的栈访问和调用次数。[分层优化计划](OPTIMIZATION_PLAN.md#实施顺序)
+输出目录保留对象和汇编。`report.json` 记录每轮数据、编译命令和耗时、编译器摘要及对象代码节大小。可用汇编核对热循环每次迭代的栈访问和调用次数。[分层优化计划](docs/plans/optimization.md#实施顺序)
 
 ### 九个整数内核
 
@@ -183,7 +183,7 @@ qemu-system-riscv64 -machine virt -accel tcg -cpu rv64 -smp 1 -m 32M \
     -device loader,file=build/rv64-virt.elf,cpu-num=0
 ```
 
-示例在串口输出 `rv64 virt: ok` 并退出。用 `make check-rv64-virt` 运行板级回归。应用也可通过 `startup none` 提供自己的入口，使用 `memory-layout` 指定板级内存布局。[裸机构建](LANGUAGE.md#裸机构建)
+示例在串口输出 `rv64 virt: ok` 并退出。用 `make check-rv64-virt` 运行板级回归。应用也可通过 `startup none` 提供自己的入口，使用 `memory-layout` 指定板级内存布局。[裸机构建](docs/reference/language.md#裸机构建)
 
 ## WebAssembly
 
@@ -194,21 +194,21 @@ qemu-system-riscv64 -machine virt -accel tcg -cpu rv64 -smp 1 -m 32M \
 node -e 'WebAssembly.instantiate(require("node:fs").readFileSync("build/sum.wasm")).then(({instance}) => console.log(instance.exports.sum(6)))'
 ```
 
-示例输出 `21`。用 `make check-wasm` 验证和执行回归，需要 `wasm-tools` 或 `wasm-validate`、Node.js，以及支持 `wasm32` 的 Clang。WASI 和标准 Wasm 可重定位对象互操作列在后续计划中。[Wasm 用法与支持范围](LANGUAGE.md#webassembly)
+示例输出 `21`。用 `make check-wasm` 验证和执行回归，需要 `wasm-tools` 或 `wasm-validate`、Node.js，以及支持 `wasm32` 的 Clang。WASI 和标准 Wasm 可重定位对象互操作列在后续计划中。[Wasm 用法与支持范围](docs/reference/language.md#webassembly)
 
 ## 文档
 
-- [语言参考](LANGUAGE.md) 提供可运行的模块示例、语法、类型、方法、目标配置和 C ABI。
-- [语言演进计划](LANGUAGE_PLAN.md) 记录语言的发展方向，以及对齐 C23、收紧编译期检查和引入 `span` 的分阶段安排。
-- [编译器设计](DESIGN.md) 说明 IR、优化策略、目标描述、链接及各平台自举流程。
-- [优化计划](OPTIMIZATION_PLAN.md#审核后的实施顺序) 记录各阶段进度、依赖与验收。
-- [meta 设计](META_DESIGN.md#当前实现边界) 说明各层的实现范围，以及[跨模块内联出处方案](META_DESIGN.md#43-跨模块内联出处)如何复用现有地址侧车。
-- [张量与 GPU/NPU 设计](TENSOR_GPU_DESIGN.md) 是由维护者另行决定定位的领域扩展提案。
-- [用 QEMU 测试](DESIGN.md#用-qemu-运行-linux-目标测试) 说明如何运行 Linux 目标回归、原生变异测试和完整门禁，以及如何在 macOS 上准备容器。
-- [迭代记录](EVOLUTION.md) 和 [macOS 计划](MACOS_PLAN.md) 记录语言迁移与原生输出的实施过程。
-- [裸机与 WebAssembly 计划](FREESTANDING_WASM_PLAN.md) 记录平台库拆分、裸机启动和 Wasm 后端的实施与验收。
-- [待办清单](TODO.md) 记录后续能力。[协作指南](AGENTS.md) 说明验收和提交门禁。
-- [GitHub 合并门禁](DESIGN.md#github-合并门禁) 说明 Pull Request 审核和 CI 检查。
+- [语言参考](docs/reference/language.md) 提供可运行的模块示例、语法、类型、方法、目标配置和 C ABI。
+- [语言演进计划](docs/plans/language.md) 记录语言的发展方向，以及对齐 C23、收紧编译期检查和引入 `span` 的分阶段安排。
+- [编译器设计](docs/design/compiler.md) 说明 IR、优化策略、目标描述、链接及各平台自举流程。
+- [优化计划](docs/plans/optimization.md#审核后的实施顺序) 记录各阶段进度、依赖与验收。
+- [meta 设计](docs/design/meta.md#当前实现边界) 说明各层的实现范围，以及[跨模块内联出处方案](docs/design/meta.md#43-跨模块内联出处)如何复用现有地址侧车。
+- [张量与 GPU/NPU 设计](docs/plans/tensor-gpu.md) 是由维护者另行决定定位的领域扩展提案。
+- [用 QEMU 测试](docs/design/compiler.md#用-qemu-运行-linux-目标测试) 说明如何运行 Linux 目标回归、原生变异测试和完整门禁，以及如何在 macOS 上准备容器。
+- [迭代记录](docs/plans/evolution.md) 和 [macOS 计划](docs/history/macos.md) 记录语言迁移与原生输出的实施过程。
+- [裸机与 WebAssembly 计划](docs/plans/freestanding-wasm.md) 记录平台库拆分、裸机启动和 Wasm 后端的实施与验收。
+- [待办清单](docs/plans/todo.md) 记录后续能力。[协作指南](AGENTS.md) 说明验收和提交门禁。
+- [GitHub 合并门禁](docs/design/compiler.md#github-合并门禁) 说明 Pull Request 审核和 CI 检查。
 
 ## 开源许可
 

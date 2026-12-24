@@ -112,22 +112,22 @@ Shell 回归入口及共用的 `runner.sh` 位于 `tests/` 根目录。回归输
 
 每个编译器二进制都为全部目标交叉生成产物。编译器回归核对这些产物是否正确，输出一致检查证明各平台生成的字节相同。因此产物正确性只需核对一处，执行交给对应的目标平台。自举任务中只用于生成种子和语料基准的宿主版，由输出一致检查覆盖。
 
-命令行兼容性用例随 `tests/check.sh` 验证各个编译器二进制。通用参数解析器的原生单测随 `native_test.sh` 运行，完整范围同时要求检出全部比较及分支变异。[参数解析用例](native/support/args.ccx)
+命令行兼容性用例随 `tests/check.sh` 验证各个编译器二进制。通用参数解析器的原生单测随 `native_test.sh` 运行，完整范围同时要求检出全部比较及分支变异。[参数解析用例](../tests/native/support/args.ccx)
 
 macOS 的 `check.sh` 在可用的 ARM64 和 x86-64 运行架构上执行受管堆用例。每个架构对拍 CCX 原生程序与 Clang 编译的宿主 C，包括清理顺序、十万节点释放、越界信号、C 聚合 ABI 和函数地址。x86-64 同时核对整型除零信号。该脚本通过原有的 Clang 检查选项使用同一宿主编译器。
 
 三个 Linux 目标在 `check.sh` 执行自定义分配器夹具。Linux 宿主也检查受管堆诊断的位置和 `foreach` 的地址解析，并用 Clang 执行共用的 C 聚合 ABI、函数地址、分配器及十万节点释放的宿主 C 投影。可运行 x86-64 产物时核对整型除零信号。Windows x64 PE 和 RV64 `virt` 使用同一夹具。WebAssembly 目标检查数组视图的 32 位布局与越界陷入。
 
-AArch64 Linux 的叶函数和跨调用寄存器回归由 `check.sh` 调用。它们用 Clang 生成独立的 ELF 调用方和探针，在 AArch64 Linux 宿主或 QEMU 中执行，并核对两档优化的结果、传统对象互链及缓存。[叶函数回归](leaf_registers.sh) · [跨调用回归](call_registers.sh)
+AArch64 Linux 的叶函数和跨调用寄存器回归由 `check.sh` 调用。它们用 Clang 生成独立的 ELF 调用方和探针，在 AArch64 Linux 宿主或 QEMU 中执行，并核对两档优化的结果、传统对象互链及缓存。[叶函数回归](../tests/leaf_registers.sh) · [跨调用回归](../tests/call_registers.sh)
 
-`check.sh` 还在 AArch64 Linux 上执行条件跳转夹具，通过 LLVM 反汇编验证使用 NZCV 的短跳，以及大于短跳范围时生成的跳转组合。[条件跳转回归](compare_branches.sh)
+`check.sh` 还在 AArch64 Linux 上执行条件跳转夹具，通过 LLVM 反汇编验证使用 NZCV 的短跳，以及大于短跳范围时生成的跳转组合。[条件跳转回归](../tests/compare_branches.sh)
 
 x86-64 macOS 的自举、回归和原生单测都在 Apple 芯片上经 Rosetta 运行。GitHub 的 `macos-15-intel` 是最后一个 x86-64 macOS 镜像，预计 2027 年 8 月退役，CI 已提前停用它：Rosetta 上运行正确的 x86-64 程序在 Intel 处理器上同样正确，原生 Intel 任务只能额外发现 Rosetta 转译本身的问题。手动运行的 x86-64 寄存器池评估仍可选用 Intel macOS，见上文。
 
 新增或调整检查时遵循以下规则：
 
 1. 先确定检查依赖什么，再放进对应类别的脚本或任务。不依赖平台的检查放进 `make check` 或 `make quality` 调用的脚本，本地门禁随之运行。
-2. 需要特定平台执行的检查用 [runner.sh](runner.sh) 选择运行器。本地缺少运行器时跳过，CI 对应任务用 `CCX_REQUIRE_RUNNERS` 要求运行。
+2. 需要特定平台执行的检查用 [runner.sh](../tests/runner.sh) 选择运行器。本地缺少运行器时跳过，CI 对应任务用 `CCX_REQUIRE_RUNNERS` 要求运行。
 3. 新增目标或输出格式时，加入输出一致语料，并为该目标指定完整原生单测和程序执行的位置。新增自举目标时，加入 Bootstrap 矩阵和汇总。
 4. 同一编译器二进制的同一检查只放在一个任务中。在另一个二进制、系统或平台上重复运行时，按上表说明它依赖的对象。
 5. 移动、合并或删除检查时，在提交说明中写明原有效果由哪项检查承接。

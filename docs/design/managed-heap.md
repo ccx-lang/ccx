@@ -1,6 +1,6 @@
 # CCX 受管堆与借用语法设计
 
-本文记录受管堆的语法与平台接入方式。实现包含堆声明、拥有型引用复制与返回、控制流清理、弱引用观察与提升、`span` 借用、受管结构体字段和递归清理。macOS 提供宿主分配器及宿主 C 对拍，自定义分配器用例覆盖 Linux 和 Windows 的原生接口与 RV64 裸机启动。[语言演进计划](LANGUAGE_PLAN.md#当前优先项受管堆和借用) · [受管堆运行时](DESIGN.md#受管堆运行时)
+本文记录受管堆的语法与平台接入方式。实现包含堆声明、拥有型引用复制与返回、控制流清理、弱引用观察与提升、`span` 借用、受管结构体字段和递归清理。macOS 提供宿主分配器及宿主 C 对拍，自定义分配器用例覆盖 Linux 和 Windows 的原生接口与 RV64 裸机启动。[语言演进计划](../plans/language.md#当前优先项受管堆和借用) · [受管堆运行时](compiler.md#受管堆运行时)
 
 ## 声明、分配与借用
 
@@ -81,7 +81,7 @@ int demo(void)
 
 `foreach (value in values)` 对 `heap` 或 `span` 建立一次借用，从前向后提供本轮元素。`foreach (i, value in values)` 同时提供从零开始的只读下标。元素绑定只在本轮作用域内有效。处理 `continue`、`break` 或 `return` 时，遵循现有的局部清理规则。循环控制内置于语句，首版提供这两种语法。
 
-可运行的示例覆盖初始化、嵌套遍历和引用失效，也提供堆分配和遍历的性能对照。[示例与基准运行方式](README.md#受管堆示例)
+可运行的示例覆盖初始化、嵌套遍历和引用失效，也提供堆分配和遍历的性能对照。[示例与基准运行方式](../../README.md#受管堆示例)
 
 ## 分阶段验收
 
@@ -97,8 +97,8 @@ int demo(void)
 
 前端记录元素类型、所有权类别和清理边；向运行时传递内部句柄。使用堆原语的接口要保留这些类型信息，宿主 C 投影也须保留相同清理与范围检查。源码级语义完整后再做跨目标验证、自举和 PR 门禁。
 
-macOS 构建清单用 `link runtime.heap_abi` 引入编译器调用的堆运行时，用 `link runtime.heap_hosted` 引入宿主分配器，并将 `runtime.heap_clear` 指向调用 libSystem `memset` 的实现。自定义分配器的构建清单用提供 `__ccx_heap_resize` 的模块替换宿主分配器，也可以选用独立的按字清零实现。普通源码可通过受管类型使用分配与借用，`extern "C"` 不能声明内部地址解析符号。[macOS 清单](tests/language/managed_heap_macos.build) · [源码回归脚本](tests/language/managed_heap_macos.sh)
+macOS 构建清单用 `link runtime.heap_abi` 引入编译器调用的堆运行时，用 `link runtime.heap_hosted` 引入宿主分配器，并将 `runtime.heap_clear` 指向调用 libSystem `memset` 的实现。自定义分配器的构建清单用提供 `__ccx_heap_resize` 的模块替换宿主分配器，也可以选用独立的按字清零实现。普通源码可通过受管类型使用分配与借用，`extern "C"` 不能声明内部地址解析符号。[macOS 清单](../../tests/language/managed_heap_macos.build) · [源码回归脚本](../../tests/language/managed_heap_macos.sh)
 
-裸机的启动代码、链接布局和设备访问可以使用普通静态存储、裸指针、`volatile` 和链接器提供的符号。`span` 从普通数组借用时不调用堆分配器。启用受管分配时，平台通过构建清单为 `runtime.heap_abi` 提供 `__ccx_heap_resize`，并在第一次分配前准备好分配器。当前全局句柄表须由单线程访问，内核的中断处理程序或其他 CPU 若要访问同一张表，需要额外的并发设计。[分配器接口](DESIGN.md#受管堆运行时)
+裸机的启动代码、链接布局和设备访问可以使用普通静态存储、裸指针、`volatile` 和链接器提供的符号。`span` 从普通数组借用时不调用堆分配器。启用受管分配时，平台通过构建清单为 `runtime.heap_abi` 提供 `__ccx_heap_resize`，并在第一次分配前准备好分配器。当前全局句柄表须由单线程访问，内核的中断处理程序或其他 CPU 若要访问同一张表，需要额外的并发设计。[分配器接口](compiler.md#受管堆运行时)
 
-自定义分配器回归覆盖三个 Linux 目标、Windows x64 PE 和 RV64 `virt` 裸机。原生执行回归检查分配失败、跨模块的受管结构体返回、`span` 借用、引用复制、弱引用提升与过期以及逆序释放。WebAssembly 回归使用数组支持的局部 `span` 验证 32 位指针布局及越界陷入。当前 WebAssembly 后端的间接调用和聚合 ABI 限制了堆运行时与 `span` 形参。[分配器夹具](tests/language/managed_heap_allocator.build) · [裸机清单](tests/virt/managed_heap.build)
+自定义分配器回归覆盖三个 Linux 目标、Windows x64 PE 和 RV64 `virt` 裸机。原生执行回归检查分配失败、跨模块的受管结构体返回、`span` 借用、引用复制、弱引用提升与过期以及逆序释放。WebAssembly 回归使用数组支持的局部 `span` 验证 32 位指针布局及越界陷入。当前 WebAssembly 后端的间接调用和聚合 ABI 限制了堆运行时与 `span` 形参。[分配器夹具](../../tests/language/managed_heap_allocator.build) · [裸机清单](../../tests/virt/managed_heap.build)

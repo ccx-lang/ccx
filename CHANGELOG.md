@@ -31,5 +31,5 @@ CCX 的首个正式版本。CCX 是可自举的编译器，接受带模块和结
 
 ### 文档
 
-- 改进：发布规则整理为 `RELEASE.md`，补充维护者的发布步骤和仓库的发布保护设置。（[#11](https://github.com/chinayangxiaowei/ccx/pull/11)，2026-12-08）
-- 新增：新增 `LANGUAGE_PLAN.md`，记录语言的发展方向，以及对齐 C23、收紧编译期检查和引入 `span` 的分阶段计划。（[#14](https://github.com/chinayangxiaowei/ccx/pull/14)，2026-12-08）
+- 改进：发布规则整理为 `docs/release.md`，补充维护者的发布步骤和仓库的发布保护设置。（[#11](https://github.com/chinayangxiaowei/ccx/pull/11)，2026-12-08）
+- 新增：新增 `docs/plans/language.md`，记录语言的发展方向，以及对齐 C23、收紧编译期检查和引入 `span` 的分阶段计划。（[#14](https://github.com/chinayangxiaowei/ccx/pull/14)，2026-12-08）
